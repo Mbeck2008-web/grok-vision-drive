@@ -124,6 +124,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"drive log not found: {path}", file=sys.stderr)
         return 2
     rows, bad = load_jsonl(path)
+    # The shadow header (``shadow_header``) is not a tick.
+    rows = [row for row in rows if row.get("header") is not True]
     if bad:
         print(f"skipped {bad} bad lines", file=sys.stderr)
     sys.stdout.write(format_report(rows))

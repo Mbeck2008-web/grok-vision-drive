@@ -1514,7 +1514,11 @@ def _scene_loss_body(
             gt_curbs = target["curbs"].to(device=device, dtype=dtype)
             curb_points = curb_points + functional.smooth_l1_loss(pred.curbs[curb_on].float(), gt_curbs[curb_on])
 
-    if "objects" in wanted:
+    objects_known = target.get("objects_known") if hasattr(target, "get") else None
+    objects_on = objects_known is None or float(objects_known.reshape(-1)[0]) > 0.5
+    # objects_known 0: this row's traffic is null or not time-matched (traffic_sync). Unknown is
+    # not "no cars", so neither the boxes nor object_valid pull.
+    if "objects" in wanted and objects_on:
         # Size is not supervised. Traffic rows also pass object_feat_keep,
         # which zeros partial and unseen_s. x, y, yaw, and speed still train.
         if "object_feat_keep" in target:

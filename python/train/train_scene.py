@@ -2822,6 +2822,17 @@ def train_directory(
     require_cache_matches_strips(cache, strip_count=len(strip_roots))
     refuse_holdout_cells_multi(multi=bool(source_meta.get("multi")), holdout_cells=bool(holdout_cells))
     print(f"[GVD] scene index: {len(state_rows)} state rows roots={len(strip_roots)}", flush=True)
+    # O14/O15: traffic boxes at the main image's capture stamp when the recording has one (same clock
+    # only, never extrapolated); null or unmatched traffic is unknown for the objects head, not "no cars".
+    # Run on the full recording rows so neighbouring samples are still there.
+    from python.train.traffic_sync import sync_traffic_rows
+
+    synced_rows, traffic_sync_counts = sync_traffic_rows(state_rows)
+    for _orig, _new in zip(state_rows, synced_rows):
+        for _k in ("traffic_sync", "objects_label_unsafe"):
+            if _k in _new:
+                _orig[_k] = _new[_k]
+    print(f"[GVD] traffic-sync: {dict(sorted(traffic_sync_counts.items()))}", flush=True)
     from python.train.event_mask import drop_masked, mask_file_sources, selection_line
 
     # Mask files are read on the full recording rows, before any frame is

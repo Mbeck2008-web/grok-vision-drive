@@ -279,16 +279,15 @@ def _wire_run(every: int, fail: bool, version: object) -> dict:
         _check_control_row(row, line, probed=not fail and k % every == 0)
     if fail:  # a failed probe or traffic read is null, never 0, and the row is still written
         assert all(r["traffic"] is None for r in rows), [r["traffic"] for r in rows]
-    else:
-        assert rows[0]["traffic"] == [TRAFFIC_ROW]
-    assert all(r["traffic"] is None for r in rows[1:])
+    else:  # traffic on every tick (O15)
+        assert all(r["traffic"] == [TRAFFIC_ROW] for r in rows), [r["traffic"] for r in rows]
     assert rows[0]["veh_meta"] == {"model": "etk800", "steer_lock_deg": 450.0, "wheelbase_m": 2.91}
     kinds = [[_kind(d) for d in frame] for frame in game.frames]
     ticks = sum(k.count("poll") for k in kinds)
     probes = sum(k.count("probe") for k in kinds)
     traffic = sum(k.count("traffic") for k in kinds)
     counts = (ticks, vehicle.polls, probes, vehicle.probes, traffic, bng.traffic_calls)
-    assert ticks == vehicle.polls and probes == vehicle.probes and traffic == bng.traffic_calls == 1, counts
+    assert ticks == vehicle.polls and probes == vehicle.probes and traffic == bng.traffic_calls == ticks, counts
     assert probes == (ticks + every - 1) // every, (probes, ticks)
     tick_frames = [k for k in kinds if {"poll", "probe", "traffic"} & set(k)]
     own_waits = sum(1 for k in tick_frames if "poll" not in k)
@@ -302,7 +301,7 @@ def check_probe_round_trips() -> None:
     """The control probe and the traffic read ride the sensor poll's round-trip.
 
     Per tick the collector polls the sensors once (one round-trip). On
-    BeamNGpy 1.36 (the dev PC reports "1.36") the probe and the 2 Hz traffic
+    BeamNGpy 1.36 (the dev PC reports "1.36") the probe and the per-tick traffic
     read must not add a wait of their own: each is answered in the same frame
     as that tick's poll. Every recorded field stays what the separate calls gave.
     """
@@ -337,7 +336,8 @@ def check_pipeline_version_gate() -> None:
 
 def check_ctl_null_counts() -> None:
     """collect.json and one end-of-run line count probe and traffic replies that came back null."""
-    cases = (("1.36", 1, False, 0, 0), ("1.36", 1, True, 4, 1), (None, 1, True, 4, 1), ("1.36", 2, False, 0, 0))
+    # Traffic is read every tick (O15), so a failing read is null on all 4 ticks.
+    cases = (("1.36", 1, False, 0, 0), ("1.36", 1, True, 4, 4), (None, 1, True, 4, 4), ("1.36", 2, False, 0, 0))
     for version, every, fail, probe_null, traffic_null in cases:
         r = _wire_run(every, fail, version)
         want = {"pipelined": version == "1.36", "probes": r["probes"], "probe_null": probe_null,
@@ -443,11 +443,9 @@ def check_probe_every_2_and_traffic_rate() -> None:
         assert len(rows) >= 3, len(rows)
         for k, (row, line) in enumerate(zip(rows, lines)):
             _check_control_row(row, line, probed=k % 2 == 0)
-        # The fake ticks are ms apart: traffic on the first row only (2 Hz).
-        assert rows[0]["traffic"] == [TRAFFIC_ROW] and all(r["traffic"] is None for r in rows[1:]), [
-            r["traffic"] for r in rows
-        ]
-        assert bng.traffic_calls == 1 and vehicle.probes == (len(rows) + 1) // 2, (bng.traffic_calls, vehicle.probes)
+        # Traffic on every written tick (O15); the 2 Hz cadence is only the lamp lookup.
+        assert all(r["traffic"] == [TRAFFIC_ROW] for r in rows), [r["traffic"] for r in rows]
+        assert bng.traffic_calls == len(rows) and vehicle.probes == (len(rows) + 1) // 2, (bng.traffic_calls, vehicle.probes)
         assert "veh_meta" in rows[0] and all("veh_meta" not in r for r in rows[1:])
         print(f"probe every 2 ok rows={len(rows)} probes={vehicle.probes} traffic_calls={bng.traffic_calls}")
 

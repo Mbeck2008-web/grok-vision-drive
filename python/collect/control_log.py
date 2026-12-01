@@ -66,7 +66,14 @@ VE_META_PROBE = (
     "return jsonEncode(r)"
 )
 
-TRAFFIC_EVERY_S = 0.5
+# Traffic positions are read on every tick (O15). The read rides the sensor poll's
+# round-trip (pipelined send-ahead), and the game answers it in the same frame as
+# the ego state, so the ego and every car share one sample time (O14).
+TRAFFIC_EVERY_S = 0.0
+# The brake-lamp lookup (``recorder_v4.with_brake_lights``) costs its own game
+# round-trips (vehicle list + player id), so it keeps the old 2 Hz cadence. On
+# other ticks ``brake_lights`` is null (masked, never "off").
+TRAFFIC_LAMPS_EVERY_S = 0.5
 # Walks every non-player object. It does not look companions up by name.
 # Recorder v2 adds the object id (``getID``) and its spawn-world oriented box
 # (``getSpawnWorldOOBB``: half extents + three axes), each in its own pcall so

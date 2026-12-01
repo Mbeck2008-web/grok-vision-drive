@@ -38,7 +38,7 @@ running and ``GVD_DATA_DIR`` is the data disk. One minute is the shortest
 schedule; create the STOP file after ``collect smoke ok`` to end early.
 ``signals.jsonl`` has one row per ``state.jsonl`` ``t``: the raw
 ``get_map_node_signals`` payload, or ``{t, err}`` when the API is missing.
-Non-null ``traffic`` rows (2 Hz) carry ``pos``, ``vel``, ``dir``, ``name``,
+Non-null ``traffic`` rows (every tick; null only when the read failed) carry ``pos``, ``vel``, ``dir``, ``name``,
 and ``brake_lights`` for every non-player object. ``brake_lights`` is that
 vehicle's Electrics value when the attach worked, otherwise null. A null
 is masked, not lights off. The collector logs the reason once
@@ -94,9 +94,10 @@ Row fields in ``state.jsonl`` written by this collector, besides the frame data:
   on the others). ``*_ai`` is the AI controller's command, and that controller
   uses information the cameras do not see. ``veh`` (electrics whitelist),
   ``ai_cmd`` (the AI commands this collector sent), ``road`` (fields already
-  computed for ``gt``), ``traffic`` (2 Hz, null on other rows; each
-  non-player object has ``pos``, ``vel``, ``dir``, ``name``, and
-  ``brake_lights``, null when Electrics cannot attach), and
+  computed for ``gt``), ``traffic`` (every tick, read in the ego state's game frame; null only
+  when the read failed; each non-player object has ``pos``, ``vel``, ``dir``,
+  ``name``, and ``brake_lights``, null when Electrics cannot attach or off
+  the 2 Hz lamp cadence), and
   ``veh_meta`` on the first row after each spawn. The probe and the traffic
   read are sent before the sensor poll and answered in the same game frame,
   so they add no round-trip of their own. A failed read is null; it
@@ -2963,6 +2964,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         ctl_ticks = 0
         ctl_traffic_at: float | None = None
+        ctl_lamps_at: float | None = None
         bngpy_version = _beamngpy_version()
         ctl_pipelined = _beamngpy_pipeline_ok(bngpy_version)
         if not ctl_pipelined:
@@ -3246,7 +3248,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     traffic_now = control_log.parse_traffic(traffic_reply)
                 except Exception:
                     traffic_now = None
-                if traffic_now is not None:
+                want_lamps = ctl_lamps_at is None or veh_mark - ctl_lamps_at >= control_log.TRAFFIC_LAMPS_EVERY_S
+                if traffic_now is not None and not want_lamps:
+                    traffic_now = [
+                        {**car, "brake_lights": None} if isinstance(car, dict) else car for car in traffic_now
+                    ]
+                elif traffic_now is not None:
+                    ctl_lamps_at = veh_mark
                     try:
                         traffic_now = with_brake_lights(traffic_now, bng)
                     except Exception:

@@ -4,8 +4,12 @@ The recorder stores each companion's world ``pos`` / ``vel`` / ``dir`` and,
 when Electrics answered, that vehicle's ``brake_lights``. This module turns
 one row into ego-frame object labels. It does not draw, plan, or export.
 
-A null traffic sample scores nothing: there is no interpolation, and
-``unseen_s`` is not a reason to invent a box. Length and width are left
+A null traffic sample is unknown, not "no cars": ``objects_known`` is 0 and
+``scene_loss`` skips the objects term for that row (before, the all-zero
+``object_valid`` trained "no object" on every off-tick of the 2 Hz read).
+When ``traffic_sync.sync_traffic_rows`` matched the row to its image's capture
+stamp, the boxes come from the interpolated ego and traffic; otherwise from the
+state-time row. ``unseen_s`` is not a reason to invent a box. Length and width are left
 unset. Brake lights are written beside the box. ``brake_lights: null`` is
 what the recorder stores when Electrics cannot attach to a Lua-spawned
 ``gvd_traffic_*`` scenetree object. That null is NaN and its mask stays 0,
@@ -161,8 +165,7 @@ def _empty() -> dict[str, np.ndarray]:
     }
 
 
-def _boxes(row: Mapping[str, Any], traffic: list[Any]) -> list[dict[str, Any]]:
-    ego_pos, ego_dir = _ego_pose(row)
+def _boxes(ego_pos: Any, ego_dir: Any, traffic: list[Any]) -> list[dict[str, Any]]:
     boxes: list[dict[str, Any]] = []
     for item in traffic:
         if len(boxes) >= N_OBJECTS:
@@ -203,22 +206,32 @@ def traffic_object_labels(
     """Object tensors for one state row.
 
     No ``traffic`` key leaves the dict empty so painted tracks stay as they
-    are. ``traffic: null`` (the off-ticks of the 2 Hz probe) scores nothing.
+    are. ``traffic: null`` (a failed read, or an off-tick of the old 2 Hz
+    probe) and a row ``traffic_sync`` could not time-match are
+    ``objects_known`` 0: the objects term does not run for them.
     Brake-light values are stored beside the box. ``scene_loss`` does not
     read them. ``brake_lights_valid`` is 1 only for an exact 0 or 1 when the
     head flag is on. Null and any other number are NaN with valid 0. A future
     brake head has to use ``where(mask, x, 0)`` rather than ``x * mask``:
     a masked NaN times 0 is still NaN.
     """
+    from python.train.traffic_sync import objects_known
+
     row = row or {}
     field = _traffic_field(row)
     if field is _ABSENT:
         return {}
-    if not isinstance(field, list):
-        return _empty()
-    boxes = _boxes(row, field)
+    if not objects_known(row) or not isinstance(field, list):
+        return {**_empty(), "objects_known": np.float32(0.0)}
+    sync = row.get("traffic_sync")
+    if isinstance(sync, Mapping) and sync.get("status") == "synced":
+        field = list(sync["traffic"])
+        ego_pos, ego_dir = sync["ego"]["pos"], sync["ego"]["dir"]
+    else:
+        ego_pos, ego_dir = _ego_pose(row)
+    boxes = _boxes(ego_pos, ego_dir, field)
     if not boxes:
-        return _empty()
+        return {**_empty(), "objects_known": np.float32(1.0)}
     packed = labels_from_tech({"objects": boxes})
     lamps = np.zeros((N_OBJECTS,), dtype=np.float32)
     seen = np.zeros((N_OBJECTS,), dtype=np.float32)
@@ -241,4 +254,5 @@ def traffic_object_labels(
         "object_feat_keep": feat_keep,
         "brake_lights": lamps,
         "brake_lights_valid": seen if open_head else np.zeros_like(seen),
+        "objects_known": np.float32(1.0),
     }

@@ -89,7 +89,7 @@ def check_schema() -> None:
     assert "getDirectionVector" in cl.TRAFFIC_CHUNK and "name" in cl.TRAFFIC_CHUNK
     assert "gvd_traffic_0" not in cl.TRAFFIC_CHUNK and "gvd_traffic_1" not in cl.TRAFFIC_CHUNK
     assert not hasattr(cl, "TRAFFIC_NAMES")
-    assert cl.TRAFFIC_EVERY_S == 0.5
+    assert cl.TRAFFIC_EVERY_S == 0.0 and cl.TRAFFIC_LAMPS_EVERY_S == 0.5  # positions every tick, lamps 2 Hz (O15)
     assert "return jsonEncode" in cl.TRAFFIC_CHUNK and "return jsonEncode" in cl.VE_PROBE
     assert "lastInputs" in cl.VE_PROBE and "gx2" in cl.VE_PROBE
     # Meta probe: lock and wheelbase, null on garbage.

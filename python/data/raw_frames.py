@@ -892,7 +892,7 @@ def _capture_of(raw: Any) -> dict[str, Any]:
     Old recordings and writers without the bracket add no keys, so their rows
     read as unstamped.
     """
-    if not isinstance(raw, dict) or "cap_est" not in raw:
+    if not isinstance(raw, dict) or "cap_hi" not in raw:
         return {}
     from python.data.capture_stamp import STAMP_KEYS
 

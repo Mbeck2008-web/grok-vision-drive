@@ -64,7 +64,17 @@ class MapLabels:
 
 def roads_to_ego(polys: Sequence[Any], ego_pos: Sequence[float], ego_dir: Sequence[float],
                  ego_up: Sequence[float] | None = None) -> list[MapRoad]:
-    """``RoadPoly`` (world) -> ``MapRoad`` (ego frame). Missing z -> None."""
+    """``RoadPoly`` (world) -> ``MapRoad`` (ego frame). Missing z -> None.
+
+    Ego x or y not finite: no roads (nothing can be placed). Ego z not finite:
+    every road takes the missing-z path (plan only, z None), never NaN points.
+    """
+    pos = np.asarray(ego_pos, dtype=np.float64).ravel()
+    if pos.size < 3 or not np.isfinite(pos[:2]).all():
+        return []
+    ego_z_ok = bool(np.isfinite(pos[2]))
+    if not ego_z_ok:
+        ego_pos = [float(pos[0]), float(pos[1]), 0.0]
     out = []
     for p in polys:
         xy = np.asarray(p.xy, dtype=np.float64).reshape(-1, 2)
@@ -72,6 +82,8 @@ def roads_to_ego(polys: Sequence[Any], ego_pos: Sequence[float], ego_dir: Sequen
             continue
         zs = getattr(p, "z", None)
         z = np.array([np.nan if v is None else float(v) for v in zs]) if zs is not None else np.full(len(xy), np.nan)
+        if not ego_z_ok:
+            z = np.full(len(xy), np.nan)
         e = world_to_ego(np.concatenate([xy, np.nan_to_num(z, nan=float(ego_pos[2]))[:, None]], 1), ego_pos, ego_dir, ego_up)
         out.append(MapRoad(e[:, :2], float(p.width_m), None if np.isnan(z).all() else e[:, 2]))
     return out

@@ -195,7 +195,36 @@ def test_missing_z_falls_back_to_2d() -> None:
     other = MapRoad(np.array([[12.0, -20.0], [12.0, 80.0]]), 6.0, None)
     both = build_map_labels([own, other]).drivable_keys
     assert np.setdiff1d(both, build_map_labels([own]).drivable_keys).size > 0  # no z: 2-D, kept
-    # (a NaN ego z in roads_to_ego makes every ego-frame point NaN: pre-existing, not gated here)
+
+
+def _finite_roads(roads) -> bool:
+    return all(np.isfinite(r.xy).all() and (r.z is None or np.isfinite(r.z).all()) for r in roads)
+
+
+def test_roads_to_ego_nonfinite_ego_pose() -> None:
+    """NaN / inf ego z: the missing-z path (plan only, z None). NaN / inf ego x or y: no roads. Never a NaN point.
+
+    Since b73f170 (#236/#237) a NaN ego z went into ``nan_to_num(z, nan=ego z)``
+    and ``world_to_ego``: every ego-frame x, y and z was NaN and
+    ``map_edges`` raised ``ValueError: arange: cannot compute length``.
+    """
+    own = RoadPoly("o", [(0.0, -20.0), (0.0, 80.0)], 6.0, z=[5.0, 5.0])
+    side = RoadPoly("s", [(12.0, -20.0), (12.0, 80.0)], 6.0, z=[8.0, 8.0])
+    flat_own = RoadPoly("o", [(0.0, -20.0), (0.0, 80.0)], 6.0)
+    flat_side = RoadPoly("s", [(12.0, -20.0), (12.0, 80.0)], 6.0)
+    ego_dir = [0.0, 1.0, 0.0]
+    for up in (None, [0.0, 0.0, 1.0], [0.0, -0.196, 0.98]):
+        want = roads_to_ego([flat_own, flat_side], [0.0, 0.0, 5.25], ego_dir, up)  # the missing-z path
+        for bad in (float("nan"), float("inf"), -float("inf")):
+            got = roads_to_ego([own, side], [0.0, 0.0, bad], ego_dir, up)
+            assert _finite_roads(got), (bad, up)
+            assert len(got) == len(want) and all(g.z is None for g in got), (bad, up)
+            for g, w in zip(got, want):
+                assert np.allclose(g.xy, w.xy), (bad, up, g.xy, w.xy)
+            labels = build_map_labels(got)  # raised ValueError before
+            assert np.array_equal(labels.drivable_keys, build_map_labels(want).drivable_keys), (bad, up)
+            for pos in ([bad, 0.0, 5.0], [0.0, bad, 5.0], [bad, bad, bad]):
+                assert roads_to_ego([own, side], pos, ego_dir, up) == [], (pos, up)
 
 
 def main() -> None:

@@ -227,6 +227,97 @@ def test_roads_to_ego_nonfinite_ego_pose() -> None:
                 assert roads_to_ego([own, side], pos, ego_dir, up) == [], (pos, up)
 
 
+# ------------------------------------------------------------------ audit M2 / M3 / G1
+# Poses: /workspace/shared-cache/gvd-visual-audit.md (raw/synth_scenes.jsonl, ego on
+# a nav road at ride 0.2 m, up = +z) and real clip_000 state rows f0 / f60.
+
+_POLYS = None
+_DECK_SCENES = {  # name: (pos, dir)
+    "garage_890810": ((-1466.99, -935.76, 100.56), (-0.698, -0.716, 0.0)),
+    "garage_890825": ((-1448.36, -956.86, 97.56), (0.735, -0.678, 0.0)),
+    "spiral_894606_k60": ((-718.5, 748.35, 91.42), (-0.103, -0.988, -0.113)),
+    "spiral_894606_k110": ((-703.06, 738.32, 88.49), (-0.001, 1.0, 0.0)),
+    "spiral_894606_k170": ((-706.53, 725.41, 85.49), (0.936, 0.353, 0.0)),
+}
+
+
+def _scene_roads(pos, ego_dir, radius=110.0):
+    global _POLYS
+    from python.collect.road_dump import load_road_dump
+
+    if _POLYS is None:
+        _POLYS = load_road_dump(FIXTURE)[0]
+    near = [p for p in _POLYS
+            if np.min(np.hypot(np.asarray(p.xy)[:, 0] - pos[0], np.asarray(p.xy)[:, 1] - pos[1])) < radius]
+    return near, roads_to_ego(near, list(pos), list(ego_dir), [0.0, 0.0, 1.0])
+
+
+def _kept_points(kept, step=0.5):
+    """Kept road surface points (ego frame, (M,3)), resampled every ``step`` m, inside the grid."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+
+    out = []
+    for r in kept:
+        if r.z is None:
+            continue
+        for a, b, za, zb in zip(r.xy[:-1], r.xy[1:], r.z[:-1], r.z[1:]):
+            n = max(1, int(np.ceil(np.hypot(*(b - a)) / step)))
+            t = np.linspace(0.0, 1.0, n + 1)[:, None]
+            out.append(np.c_[a + t * (b - a), za + t[:, 0] * (zb - za)])
+    P = np.vstack(out)
+    return P[(np.abs(P[:, 0]) < G.x_max) & (P[:, 1] > G.y_min) & (P[:, 1] < G.y_max)]
+
+
+def test_audit_m2_ramp_connected_level_not_kept() -> None:
+    """M2: the walk climbed the ramp to the garage level 3.0 m under the car (890825, 3.6 m
+    away) and the spiral laps over / under it (65-102 stacked pairs). No kept road more
+    than DECK_DZ_M off the car's ground within 5 m in plan, no two kept surfaces stacked."""
+    from python.debug.gt_geom import DECK_DZ_M, ego_ground_z
+    from python.train.occ_map_labels import deck_roads
+
+    g = ego_ground_z(0.0)
+    for name, (pos, d) in _DECK_SCENES.items():
+        _, mr = _scene_roads(pos, d)
+        P = _kept_points(deck_roads(mr))
+        plan = np.hypot(P[:, 0], P[:, 1])
+        bad = (plan < 5.0) & (np.abs(P[:, 2] - g) > DECK_DZ_M)
+        assert not bad.any(), (name, P[bad][:3])
+        assert ((plan < 1.0) & (np.abs(P[:, 2] - g) < DECK_DZ_M)).any(), name  # the car's own road stays
+        dxy = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1])
+        stack = (dxy < 1.5) & (np.abs(P[:, None, 2] - P[None, :, 2]) > DECK_DZ_M)
+        assert not stack.any(), (name, int(stack.sum()) // 2, P[np.argwhere(stack)[0]].round(1).tolist())
+
+
+def test_audit_m3_wide_same_height_road_joins() -> None:
+    """M3: 893446 (19 m wide, dz 0.0) ends 4.2 m from the through road's centreline, past
+    the fixed 4 m join: dropped, its lot black. Join radius scales by the road's width."""
+    from python.train.occ_map_labels import deck_roads
+
+    near, mr = _scene_roads((-189.79, -250.31, 118.98), (-0.863, -0.506, 0.0))
+    kept = deck_roads(mr)
+    k = [i for i, p in enumerate(near) if p.road_id in ("893446", "893446.0")]
+    assert k, "893446 not in the fixture"
+    r = mr[k[0]]
+    assert r.width_m > 15.0, r.width_m
+    assert any(np.min(np.hypot(*(r.xy - q.xy[0]).T)) < 1e-3 or np.min(np.hypot(*(q.xy - r.xy[0]).T)) < 1e-3
+               for q in kept if q.z is not None), "893446 dropped"
+
+
+def test_audit_g1_signal_far_off_deck_dropped() -> None:
+    """G1: the grade allowance alone (0.5 m per plan metre) never dropped a light.
+    stop 115 on the overpass 8.1 m over the car 30 m ahead (stacked_under 890836_6) and
+    clip_000 f0 stop 59 (+20.2 m, 110 m away) are dropped; clip_000 stop 148 seen from
+    the 26% hill it stands on (f60, 16.6 m away, 4.4 m off the line) stays."""
+    s115 = {"instance": "stop 115", "pos": {"x": -1117.454102, "y": -540.1702271, "z": 104.3589935}, "state": "basicStop"}
+    s59 = {"instance": "stop 59", "pos": {"x": -778.0122681, "y": 202.2620239, "z": 138.6791534}, "state": "basicStop"}
+    s148 = {"instance": "stop 148", "pos": {"x": -669.1719971, "y": 97.88362122, "z": 116.7414398}, "state": "basicStop"}
+    assert labels_from_signals([s115], [-1133.46, -565.18, 96.25], [0.48, 0.877, -0.028]) == []
+    assert labels_from_signals([s59], [-723.3416956504807, 105.90657091513276, 118.45723301084217],
+                               [0.8191359043121338, 0.573530375957489, -0.008898909203708172]) == []
+    assert len(labels_from_signals([s148], [-681.4911595731974, 86.74224096536636, 112.56271925196052],
+                                   [0.6825078725814819, -0.6827455163002014, -0.2608477473258972])) == 1
+
+
 def main() -> None:
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

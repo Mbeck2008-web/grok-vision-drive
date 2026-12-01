@@ -11,8 +11,9 @@ from the map instead, over the WHOLE grid, not masked to visible pixels:
   module is a training-label module and is unreachable from the runtime
   (``test_occ_runtime_imports``);
 * ``drivable``: ground-layer cells whose centre is within width/2 of a road
-  centerline on the car's deck (``deck_roads``: a garage level, spiral lap
-  or road stacked over / under the car adds no drivable cell); ``other``:
+  centerline on the car's deck (``deck_roads``: a spiral lap, a road stacked
+  over / under the car and a garage level within DECK_STACK_M of the car's
+  lanes add no drivable cell); ``other``:
   every other ground-layer cell of the grid;
 * ``edges``: road outlines (centerline offset by +-width/2, 0.4 m spacing),
   points that fall inside another road's surface dropped (junction mouths);
@@ -38,7 +39,21 @@ EDGE_STEP_M = 0.4
 VIS_STRIDE = 4
 # Deck filter, ego frame (ref node at z 0, ground at gt_geom.ego_ground_z(0.0)):
 DECK_SEED_M = 12.0  # roads this close to the car in plan can be its own road (gt_geom.OFF_NETWORK_M)
-DECK_JOIN_M = 4.0   # road ends this close meet (junction_grade.MERGE_M)
+DECK_JOIN_M = 4.0   # road ends this close meet (junction_grade.MERGE_M), past the joined road's half width
+# A road off the car's deck (not same_deck) by more than this per plan metre from
+# the car is never walked: no road climbs that steeply to it (drivable nav grade
+# p99 24.8% wcusa, 53.6% east_coast_usa; signal_labels.SIGNAL_GRADE_MAX). Cuts the
+# garage level 2.95 m under the car 3.6 m away (audit M2); keeps clip005's 22-29%
+# hill road (+1.76 m at 8.2 m).
+DECK_GRADE_MAX = 0.5
+# Walk budget in grid far corners (57 m): 2 covers the 90-110 m of roads callers pass, so
+# a road leaving the grid is not cut at 57 m (audit M3 render: 893454 / 892564 tails).
+DECK_BUDGET_CORNERS = 2.0
+DECK_STACK_STEP_M = 1.0    # kept surfaces are compared every this many metres along the road
+# Another road on the car's deck this close in plan and >= DECK_DZ_M apart in z: stacked.
+# Real hill junctions put such pairs at <= 0.33 m per plan metre (clip000/003/005/015/028,
+# notes/audit/slope.py), i.e. >= 4.5 m apart for 1.5 m: 4.0 m never fires on them.
+DECK_STACK_M = 4.0
 
 
 @dataclass
@@ -134,6 +149,8 @@ def _deck_walk(
     seed_m: float,
     join_m: float,
     budget_m: float,
+    half_w: np.ndarray | None = None,
+    grade_max: float | None = None,
 ) -> np.ndarray:
     """Segments (``a``->``b``, (N,3) xyz) on the car's deck by along-surface continuity.
 
@@ -142,15 +159,21 @@ def _deck_walk(
     an end of one is within ``join_m`` in plan of the other and on one deck
     with it there (``|dz| < DECK_DZ_M``, same_deck vectorised). A touching
     segment joins when one of its ends is reached within ``budget_m`` (plan
-    metres, straight hops from the car). Grade adds nothing (a road's next
-    segment starts where it ends); a deck stacked 3 m over the car never
-    touches the car's road; reaching it along the surface (next spiral lap,
-    ~75 m) is cut by the budget. ``deck`` None keeps every segment (2-D); an
-    end without z touches in plan only.
+    metres, straight hops from the car). ``half_w`` (per segment) widens the
+    join to ``join_m`` past the half width of the road an end lands on (a 19 m
+    lot whose end node stops at the through road's kerb). A segment whose
+    height at the plan foot is not same_deck with ``deck`` and more than
+    ``grade_max`` x its plan distance off it is never walked (a garage level
+    or ramp 3 m under / over the car beside it). Grade adds nothing (a road's
+    next segment starts where it ends); a deck stacked 3 m over the car never
+    touches the car's road, but a ramp can climb to it within the budget
+    (``deck_roads`` then drops the stacked surface). ``deck`` None keeps every segment (2-D);
+    an end without z touches in plan only.
     """
     n = len(a)
     if deck is None or n == 0:
         return np.ones(n, dtype=bool)
+    hw = np.zeros(n) if half_w is None else np.asarray(half_w, dtype=np.float64)
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
     o = np.asarray([float(origin_xy[0]), float(origin_xy[1]), 0.0])
@@ -159,6 +182,8 @@ def _deck_walk(
     t0 = np.clip(((o[:2] - a[:, :2]) * d).sum(1) / np.maximum((d ** 2).sum(1), 1e-12), 0.0, 1.0)
     foot = np.concatenate([a[:, :2] + t0[:, None] * d, zfoot[:, None]], 1)
     ends = np.stack([a, b], 1)  # (N, 2, 3)
+    lo, hi = np.minimum(a[:, :2], b[:, :2]), np.maximum(a[:, :2], b[:, :2])
+    reach = join_m + float(hw.max())  # no join past this in plan from a segment's box
     # cost to reach each end: along the seed segment from the foot, else straight hops
     cost = np.full((n, 2), np.inf)
     kept = np.zeros(n, dtype=bool)
@@ -171,6 +196,9 @@ def _deck_walk(
     # every cost is a sum of straight hops from the car, so a segment farther
     # than the budget in plan can never be reached: leave it out of the walk
     done = dist0 > budget_m
+    if grade_max is not None:
+        done |= np.asarray([math.isfinite(z) and not same_deck(float(z), deck) and abs(z - deck) > grade_max * d0
+                            for z, d0 in zip(zfoot, dist0)], bool)
     while heap:
         c, i = heapq.heappop(heap)
         if done[i] or c > min(cost[i].min(), dist0[i] if seed[i] else np.inf) + 1e-9:
@@ -181,17 +209,20 @@ def _deck_walk(
         cand = np.flatnonzero(~done)
         if not len(cand):
             break
+        cand = cand[((lo[cand] <= hi[i] + reach) & (hi[cand] >= lo[i] - reach)).all(1)]
+        if not len(cand):
+            continue
         m = len(cand)
         ca, cb = a[cand], b[cand]
         touch = np.zeros(m, dtype=bool)
         for e in (a[i], b[i]):  # an end of i on candidate j
             dd, zz = _pt_seg(np.repeat(e[None], m, 0), ca, cb)
             dz = np.abs(zz - e[2])
-            touch |= (dd <= join_m) & (~np.isfinite(dz) | (dz < DECK_DZ_M))
+            touch |= (dd <= join_m + hw[cand]) & (~np.isfinite(dz) | (dz < DECK_DZ_M))
         for k in (ca, cb):  # an end of candidate j on i
             dd, zz = _pt_seg(k, np.repeat(a[i][None], m, 0), np.repeat(b[i][None], m, 0))
             dz = np.abs(zz - k[:, 2])
-            touch |= (dd <= join_m) & (~np.isfinite(dz) | (dz < DECK_DZ_M))
+            touch |= (dd <= join_m + hw[i]) & (~np.isfinite(dz) | (dz < DECK_DZ_M))
         if not touch.any():
             continue
         js = cand[touch]
@@ -211,16 +242,68 @@ def _deck_walk(
     return kept
 
 
+def _stacked_off(a: np.ndarray, b: np.ndarray, half_w: np.ndarray, road: np.ndarray, kept: np.ndarray,
+                 deck: float) -> np.ndarray:
+    """Kept segments stacked over / under the car's deck: True = drop.
+
+    The walk follows a road up a ramp to the next garage level or spiral lap. A
+    kept point is dropped (1) when it is not ``gt_geom.same_deck`` with
+    ``deck`` and a kept point of another road on the car's deck, at least
+    DECK_DZ_M away in z, is within DECK_STACK_M in plan (a level over / under
+    the car's lanes); or (2) when a kept point of the same road, at least
+    DECK_DZ_M away in z and nearer the car's ground, is within the wider half
+    width (the spiral's lap over / under the car's lap). Points every
+    DECK_STACK_STEP_M; one dropped point drops its segment.
+    """
+    out = np.zeros(len(a), dtype=bool)
+    idx = np.flatnonzero(kept & np.isfinite(a[:, 2]) & np.isfinite(b[:, 2]))
+    if len(idx) < 2:
+        return out
+    pts, sid = [], []
+    for i in idx:
+        k = max(1, int(math.ceil(math.hypot(*(b[i, :2] - a[i, :2])) / DECK_STACK_STEP_M)))
+        t = np.linspace(0.0, 1.0, k + 1)[:, None]
+        pts.append(a[i] + t * (b[i] - a[i]))
+        sid.append(np.full(k + 1, i))
+    P, I = np.vstack(pts), np.concatenate(sid)
+    R = road[I]
+    off = np.abs(P[:, 2] - deck)
+    on = off < DECK_DZ_M
+    hit = np.zeros(len(P), dtype=bool)
+    # another road on the car's deck within DECK_STACK_M, >= DECK_DZ_M away in z
+    po, pn = np.flatnonzero(~on), np.flatnonzero(on)
+    for c0 in range(0, len(po), 256):
+        q = po[c0:c0 + 256]
+        near = np.hypot(P[q, None, 0] - P[None, pn, 0], P[q, None, 1] - P[None, pn, 1]) < DECK_STACK_M
+        near &= (np.abs(P[q, None, 2] - P[None, pn, 2]) >= DECK_DZ_M) & (R[q][:, None] != R[pn][None, :])
+        hit[q] = near.any(1)
+    # the same road's lap within the wider half width, >= DECK_DZ_M away and nearer the ground
+    for k in np.unique(R):
+        q = np.flatnonzero(R == k)
+        dxy = np.hypot(P[q, None, 0] - P[None, q, 0], P[q, None, 1] - P[None, q, 1])
+        r = np.maximum(half_w[I[q]][:, None], half_w[I[q]][None, :])
+        lap = (dxy < r) & (np.abs(P[q, None, 2] - P[None, q, 2]) >= DECK_DZ_M) & (off[q][None, :] < off[q][:, None])
+        hit[q] |= lap.any(1)
+    out[np.unique(I[hit])] = True
+    return out
+
+
 def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID) -> list[MapRoad]:
     """Only the road pieces on the car's deck (ego frame; a road without z is kept, 2-D).
 
     The car's ground is ``gt_geom.ego_ground_z(0.0)`` (the ref node is the ego
     origin). A segment stays when it is reached from road under the car on that
     ground along roads whose ends meet on one deck (``gt_geom.same_deck`` at
-    each join; ``_deck_walk``, budget = the grid's far corner). A garage level
-    or spiral lap 3.0 m up never meets the car's road on one deck; a ramp
-    climbing from it does, so its far end stays drivable. A road kept only in
-    part is split into runs.
+    each join; ``_deck_walk``, budget = DECK_BUDGET_CORNERS x the grid's far
+    corner; a join reaches DECK_JOIN_M past the joined road's half width). A
+    garage level or spiral lap 3.0 m up never meets the car's road on one
+    deck; a ramp climbing from it does. Two guards keep the walk on the car's
+    deck: a road off its ground (not same_deck at the plan foot) by more than
+    DECK_GRADE_MAX per plan metre from the car is never walked, and where two
+    kept surfaces stack (``_stacked_off``) the one off the car's deck, or
+    farther from its ground, is dropped. A ramp-connected level that no lane
+    of the car's level crosses within DECK_STACK_M stays (see DECK_STACK_M).
+    A road kept only in part is split into runs.
     """
     with_z = [r for r in roads if r.z is not None and len(r.z) == len(r.xy) and np.isfinite(r.z).any()]
     if not with_z:
@@ -234,8 +317,11 @@ def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID) -> lis
             segs.append((k, a[i][0], a[i][1], za[i], b[i][0], b[i][1], zb[i]))
     S = np.asarray(segs, dtype=np.float64).reshape(-1, 7)
     corner = float(max(np.hypot(x, y) for x in (grid.x_min, grid.x_max) for y in (grid.y_min, grid.y_max)))
+    hw = np.asarray([with_z[int(k)].width_m / 2.0 for k in S[:, 0]])
     keep = _deck_walk(S[:, 1:4], S[:, 4:7], (0.0, 0.0), ego_ground_z(0.0),
-                      seed_m=DECK_SEED_M, join_m=DECK_JOIN_M, budget_m=corner)
+                      seed_m=DECK_SEED_M, join_m=DECK_JOIN_M, budget_m=DECK_BUDGET_CORNERS * corner,
+                      half_w=hw, grade_max=DECK_GRADE_MAX)
+    keep &= ~_stacked_off(S[:, 1:4], S[:, 4:7], hw, S[:, 0], keep, ego_ground_z(0.0))
     ids = {id(r): k for k, r in enumerate(with_z)}
     out: list[MapRoad] = []
     for r in roads:

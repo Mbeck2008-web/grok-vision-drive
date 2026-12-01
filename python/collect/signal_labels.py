@@ -85,6 +85,15 @@ def _xy(value: Any) -> tuple[float, float] | None:
 # behind the car: 0.25 dropped it, 0.35 and 0.5 keep every clip_000 signal
 # (notes/deckassign2/signal_effect.log). 0.5 covers the east-coast p99.
 SIGNAL_GRADE_MAX = 0.5
+# Caps on that allowance (audit G1: with the grade alone 182/182 real signals within
+# 120 m stayed, 83 of them > 3 m off). Off the car's grade line a signal stays only
+# within SIGNAL_RANGE_M in plan and SIGNAL_DZ_MAX of the reference: 6.0 m = two
+# 3.0 m deck spacings. clip_000 stop 148 seen from its own 26% hill (f55-f79,
+# <= 33 m) is at most 4.61 m off; stop 115 on the overpass over stacked_under
+# 890836_6 is 8.35 m off at 30 m (notes/audit/sig_dist.py). 100 m is 2.5x the
+# stop_events window (40 m), past a 110 km/h stop at 0.5 g (95 m).
+SIGNAL_DZ_MAX = 6.0
+SIGNAL_RANGE_M = 100.0
 
 
 def _z(value: Any) -> float | None:
@@ -108,8 +117,11 @@ def on_ego_deck(sig_pos: Any, ego_pos: Any, ego_dir: Any) -> bool:
     (``gt_geom.ego_ground_z``) carried along the car's own grade line (the
     pitch of ``ego_dir``) to the signal's station, plus SIGNAL_GRADE_MAX per
     plan metre, so a light up the ramp the car is on stays and the light on
-    the road 10.5 m over the clip015 tunnel is dropped (out to 21 m). Signal z, ego z or a usable direction missing / NaN: kept
-    (2-D, as before).
+    the road 10.5 m over the clip015 tunnel is dropped (at every distance:
+    within 21 m by the grade allowance, past it by SIGNAL_DZ_MAX). Off the
+    grade line a signal also needs to be within SIGNAL_RANGE_M in plan and
+    SIGNAL_DZ_MAX of the reference. Signal z, ego z or a usable direction
+    missing / NaN: kept (2-D, as before).
     """
     ez, sz = _z(ego_pos), _z(sig_pos)
     sxy, exy, dxy = _xy(sig_pos), _xy(ego_pos), _xy(ego_dir)
@@ -135,7 +147,9 @@ def on_ego_deck(sig_pos: Any, ego_pos: Any, ego_dir: Any) -> bool:
     # Either reference: the grade line, or the flat ground (the car pitched on a
     # 26% slope at spawn put clip_000 "stop 148", 18 m back up its own hill,
     # 2.7-3.5 m over the ground but 4.4+ m off the line).
-    return min(abs(sz - line), abs(sz - ego_ground_z(ez))) < SIGNAL_GRADE_MAX * plan
+    if plan > SIGNAL_RANGE_M:
+        return False
+    return min(abs(sz - line), abs(sz - ego_ground_z(ez))) < min(SIGNAL_GRADE_MAX * plan, SIGNAL_DZ_MAX)
 
 
 def world_to_ego(

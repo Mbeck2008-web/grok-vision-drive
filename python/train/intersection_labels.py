@@ -52,6 +52,10 @@ def stop_line_target(bars: Any) -> tuple[np.ndarray, np.ndarray]:
             continue
         if str(bar.get("src") or "") != "stop_line" or bar.get("valid") is not True:
             continue
+        # Another approach's bar, or one the car turned away from (label_stoplines.flag_ego_lane).
+        # Unflagged (older sidecars) or unknown (None) bars keep the old rule.
+        if bar.get("ego_lane") is False:
+            continue
         try:
             y_m = float(bar["y_m"])
         except (KeyError, TypeError, ValueError):

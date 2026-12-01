@@ -23,6 +23,21 @@ guess.
 Paint more than ``Z_MAX_M`` above or below the car (a bridge deck, an
 underpass) and paint running more than ``HEADING_MAX_DEG`` off the car's
 heading (stop lines, crosswalk stripes) is ignored.
+
+Stop-line bars (``stop_lines_ahead``) are the painted segments that cross
+the ego centreline x=0 nearly perpendicular to the heading. Each bar is
+``{src, valid, y_m, x0, x1, xa, ya, xb, yb, slope, skew_deg, z, dz}``: ``y_m``
+is where the segment crosses x=0; ``(xa, ya)-(xb, yb)`` are the segment's own
+endpoints and ``slope`` its dy/dx, so y anywhere along it is exact (a bar is
+not a flat full-width rectangle); ``z`` is the decal's world height at the x=0
+crossing and ``dz`` that height minus the car's (the bar lies on the decal,
+not on the car's plane). Segments more than ``STOP_BAR_MAX_SKEW_DEG`` off
+perpendicular (curved or diagonal junction guides) are mask rows, not bars.
+
+Crosswalks are not labelled: ``crossing_white`` / ``crossing_yellow`` are not
+in ``LANE_LINE_MATERIALS``, so a zebra never becomes a lane line, a stop bar or
+a mask row. That gap is deliberate and tested (test_stopline_labels), not an
+unproven path.
 """
 
 from __future__ import annotations
@@ -311,12 +326,14 @@ class PaintedLanes:
         """Near-perpendicular paint in the ego corridor, labelled ``src=stop_line``.
 
         Parallel lane paint is unchanged: this uses a complementary heading
-        window and never writes ``lane_gt``.
+        window and never writes ``lane_gt``. Segments skewed more than
+        ``STOP_BAR_MAX_SKEW_DEG`` go to ``masked_cross_paint`` instead.
         """
         frame = self._frame(
             pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
         )
-        return _bars_from_frame(frame, src="stop_line", valid=True)
+        bars = _bars_from_frame(frame, src="stop_line", valid=True)
+        return self._with_z([b for b in bars if b["skew_deg"] <= STOP_BAR_MAX_SKEW_DEG], pos, direction)
 
     def masked_cross_paint(
         self,
@@ -325,7 +342,8 @@ class PaintedLanes:
         *,
         z_max_m: float | None = Z_MAX_M,
     ) -> list[dict[str, Any]]:
-        """Paint steeper than a lane line but shallower than a stop bar."""
+        """Paint steeper than a lane line but not a stop bar: 45-60 deg off the
+        heading, or a >=60 deg segment skewed past ``STOP_BAR_MAX_SKEW_DEG``."""
         frame = self._frame(
             pos,
             direction,
@@ -333,7 +351,49 @@ class PaintedLanes:
             heading_max_deg=STOP_LINE_MIN_DEG - 1e-3,
             heading_min_deg=HEADING_MAX_DEG + 1e-3,
         )
-        return _bars_from_frame(frame, src="mask", valid=False)
+        rows = _bars_from_frame(frame, src="mask", valid=False)
+        steep = self._frame(
+            pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
+        )
+        for bar in _bars_from_frame(steep, src="mask", valid=False):
+            if bar["skew_deg"] > STOP_BAR_MAX_SKEW_DEG:
+                rows.append(bar)
+        rows.sort(key=lambda r: r["y_m"])
+        return self._with_z(rows, pos, direction)
+
+    def _with_z(self, bars: list[dict[str, Any]], pos: Any, direction: Any) -> list[dict[str, Any]]:
+        """Attach the decal height at each bar's x=0 crossing (``z``) and ``dz`` to the car.
+
+        The crossing's world xy is looked up in the painted segments; of the segments within
+        ``BAR_Z_MATCH_M`` the one nearest the car's height wins (a stacked deck never outranks
+        the car's own). None when no segment matches or the pose has no z.
+        """
+        if not bars:
+            return bars
+        f = np.asarray([float(direction[0]), float(direction[1])])
+        f /= max(float(np.hypot(*f)), 1e-9)
+        p0 = np.asarray([float(pos[0]), float(pos[1])])
+        car_z = float(pos[2]) if len(pos) >= 3 and pos[2] is not None else None
+        for bar in bars:
+            w = p0 + float(bar["y_m"]) * f
+            cx, cy = int(w[0] // _CELL), int(w[1] // _CELL)
+            idx = [self.grid[(cx + a, cy + b)] for a in (-1, 0, 1) for b in (-1, 0, 1) if (cx + a, cy + b) in self.grid]
+            z = None
+            if idx:
+                s = self.segs[np.concatenate(idx)]
+                a, d = s[:, :2], s[:, 3:5] - s[:, :2]
+                den = np.maximum((d * d).sum(1), 1e-12)
+                t = np.clip(((w - a) * d).sum(1) / den, 0.0, 1.0)
+                q = a + d * t[:, None]
+                dist = np.hypot(*(q - w).T)
+                zz = s[:, 2] + (s[:, 5] - s[:, 2]) * t
+                ok = dist <= BAR_Z_MATCH_M
+                if ok.any():
+                    cand = zz[ok]
+                    z = float(cand[np.argmin(np.abs(cand - car_z))] if car_z is not None else cand[np.argmin(dist[ok])])
+            bar["z"] = z
+            bar["dz"] = None if z is None or car_z is None else z - car_z
+        return bars
 
 
 # SWITCH_MARGIN_M is a lateral lane-switch hysteresis margin, not a forward
@@ -581,6 +641,17 @@ def paint_heading_role(angle_deg: float) -> str:
     return "mask"
 
 
+# A stop bar runs across the car. A >=STOP_LINE_MIN_DEG segment that is still more than this off
+# perpendicular is a curved or diagonal junction guide / turn line (gvd-audits/pr297 issue03: 27 deg
+# strokes at f230), and flattening it to one y puts the label metres off the paint away from x=0.
+STOP_BAR_MAX_SKEW_DEG = 20.0
+# Crossings of x=0 closer than this are the same paint (adjacent spline pieces sharing an endpoint,
+# duplicated decals). Wider gaps are separate strokes and are never averaged together.
+BAR_DUP_M = 0.05
+# A painted segment within this of a bar's x=0 crossing gives the bar its height (decal width ~0.2 m).
+BAR_Z_MATCH_M = 0.3
+
+
 def _bars_from_frame(
     frame: tuple | None,
     *,
@@ -607,22 +678,34 @@ def _bars_from_frame(
             y = y0 + t * (y1 - y0)
         if y < y_min or y > y_max:
             continue
+        if x1 < x0:
+            x0, y0, x1, y1 = x1, y1, x0, y0
+        dx, dy = x1 - x0, y1 - y0
         out.append(
             {
                 "src": src,
                 "y_m": float(y),
-                "x0": float(min(x0, x1)),
-                "x1": float(max(x0, x1)),
+                "x0": float(x0),
+                "x1": float(x1),
+                # The painted segment itself (left end a, right end b) and its dy/dx.
+                "xa": float(x0),
+                "ya": float(y0),
+                "xb": float(x1),
+                "yb": float(y1),
+                "slope": float(dy / dx) if abs(dx) > 1e-9 else None,
+                "skew_deg": float(math.degrees(math.atan2(abs(dy), abs(dx)))),
                 "valid": bool(valid),
             }
         )
     merged: list[dict[str, Any]] = []
     for row in sorted(out, key=lambda r: r["y_m"]):
-        if merged and abs(row["y_m"] - merged[-1]["y_m"]) <= 0.5:
+        if merged and abs(row["y_m"] - merged[-1]["y_m"]) <= BAR_DUP_M:
             prev = merged[-1]
-            prev["x0"] = min(prev["x0"], row["x0"])
-            prev["x1"] = max(prev["x1"], row["x1"])
-            prev["y_m"] = 0.5 * (prev["y_m"] + row["y_m"])
+            if row["x0"] < prev["xa"]:
+                prev["xa"], prev["ya"] = row["xa"], row["ya"]
+            if row["x1"] > prev["xb"]:
+                prev["xb"], prev["yb"] = row["xb"], row["yb"]
+            prev["x0"], prev["x1"] = prev["xa"], prev["xb"]
             continue
         merged.append(dict(row))
     return merged

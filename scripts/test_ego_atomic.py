@@ -5,8 +5,11 @@ land on an empty or cut-off file. Two halves are pinned here:
 
 * Lua (scripts/test_m6_lua_cmd.lua section 16): the echo is written to gvd_ego.json.tmp and
   renamed over the target; never written in place while FS:renameFile exists.
-* Python: read_ego_feedback() reads again (bounded, a few ms) when the file exists but does
-  not parse yet, instead of dropping that tick's echo.
+* Python: no reader retry. python/control/actuate.py is sha-pinned (hand-rule guard in
+  scripts/test_trainer2_stop_events.py), and the Lua rename already makes the file atomic.
+  The reader contract is unchanged and pinned here as a regression guard (passes on main
+  too): a file that does not parse (older mod, or the mod's in-place fallback) is None for
+  that tick, with no retry/sleep; a missing file is None.
 
 Run: python scripts/test_ego_atomic.py   (or pytest)
 """
@@ -49,7 +52,7 @@ def _with_ego(texts: list[str]):
     return tmp, p, calls, fake_read_text
 
 
-def test_torn_ego_read_is_read_again() -> None:
+def test_torn_ego_is_none_without_retry() -> None:
     full = json.dumps(GOOD)
     for torn in ("", full[: len(full) // 2]):
         tmp, p, calls, fake = _with_ego([torn, full])
@@ -59,32 +62,15 @@ def test_torn_ego_read_is_read_again() -> None:
                 fb = actuate.read_ego_feedback(now=time.time())
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
-        assert fb is not None, f"torn read ({torn!r:.20}) dropped the echo for the tick"
-        assert abs(fb.speed_mps - 6.5) < 1e-9 and fb.applied_seq == 12, fb
+        assert fb is None, f"torn read ({torn!r:.20}) must be None for the tick, got {fb}"
+        assert calls["n"] == 1, f"read {calls['n']} times; the pinned reader does not retry"
 
 
-def test_persistently_bad_ego_is_none_and_bounded() -> None:
-    tmp, p, calls, fake = _with_ego(["{\"speed_mps\": 6."])
-    try:
-        with mock.patch.object(actuate, "ego_path", return_value=p), \
-             mock.patch.object(Path, "read_text", fake):
-            t0 = time.perf_counter()
-            fb = actuate.read_ego_feedback(now=time.time())
-            dt = time.perf_counter() - t0
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    assert fb is None
-    assert calls["n"] <= 3, f"read {calls['n']} times; bound is 3"
-    assert dt < 0.020, f"bad file cost {dt * 1000:.1f} ms (tick budget; see #143)"
-
-
-def test_missing_ego_is_none_without_retry() -> None:
+def test_missing_ego_is_none() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="gvd123_"))
     try:
         with mock.patch.object(actuate, "ego_path", return_value=tmp / "gvd_ego.json"):
-            t0 = time.perf_counter()
             assert actuate.read_ego_feedback() is None
-            assert time.perf_counter() - t0 < 0.005
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -102,8 +88,8 @@ def test_lua_ego_write_is_atomic() -> None:
 
 
 def main() -> None:
-    for fn in (test_torn_ego_read_is_read_again, test_persistently_bad_ego_is_none_and_bounded,
-               test_missing_ego_is_none_without_retry, test_lua_ego_write_is_atomic):
+    for fn in (test_torn_ego_is_none_without_retry, test_missing_ego_is_none,
+               test_lua_ego_write_is_atomic):
         fn()
         print(f"ok   {fn.__name__}")
     print("test_ego_atomic: OK")

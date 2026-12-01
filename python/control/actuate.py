@@ -147,32 +147,16 @@ def _echo_seq(v: Any) -> int | None:
     return None
 
 
-# #123: the mod now renames gvd_ego.json into place, but an older mod (or a fallback
-# in-place write) can still be caught mid-write. A file that exists but does not parse
-# is read again a couple of times before the tick goes without an echo. Bounded and
-# short (worst case ~4 ms) so the supervisor tick cannot stall on it (see #143).
-EGO_READ_ATTEMPTS = 3
-EGO_READ_RETRY_S = 0.002
-
-
 def read_ego_feedback(now: float | None = None) -> EgoFeedback | None:
-    """Parse gvd_ego.json. Missing → None. A torn read is retried briefly, then None."""
+    """Parse gvd_ego.json (Lua writes it non-atomically; a torn read just returns None)."""
     p = ego_path()
-    data = None
-    mtime = 0.0
-    for attempt in range(EGO_READ_ATTEMPTS):
-        try:
-            if not p.is_file():
-                return None
-            data = json.loads(p.read_text(encoding="utf-8"))
-            mtime = p.stat().st_mtime
-            break
-        except (json.JSONDecodeError, UnicodeError, ValueError):
-            if attempt + 1 >= EGO_READ_ATTEMPTS:
-                return None
-            time.sleep(EGO_READ_RETRY_S)
-        except Exception:
+    try:
+        if not p.is_file():
             return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        mtime = p.stat().st_mtime
+    except Exception:
+        return None
     if not isinstance(data, dict):
         return None
     t = now if now is not None else time.time()

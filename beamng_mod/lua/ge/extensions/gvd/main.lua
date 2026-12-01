@@ -197,9 +197,30 @@ local function busesSame(pythonBus, luaBus)
   return a == b
 end
 
-local function writeText(path, data)
+-- atomic (#123): write `<path>.tmp` next to the target, then rename it over the target, so
+-- a reader sees the whole old file or the whole new one, never a truncated one.
+-- FS:renameFile returns 0 on success (BeamNG's own jsonWriteFile atomicWrite path uses it
+-- the same way). If the rename will not replace an existing file (Windows rename), remove
+-- the target and rename once more: that gap is a missing file, which readers already
+-- treat as "no echo". No FS:renameFile, or both renames failed: drop the tmp and fall
+-- back to the in-place write below so the echo never stops. Bounded: two renames, no sleeps.
+-- (No new top-level locals: main.lua's main chunk is at Lua 5.1's 200-local limit.)
+local function writeText(path, data, atomic)
   if not path or data == nil then return false end
   local raw = tostring(path):gsub('\\', '/')
+  if atomic and FS and FS.renameFile then
+    local tmp = raw .. '.tmp'
+    if writeText(tmp, data) then
+      local ok, r = pcall(function() return FS:renameFile(tmp, raw) end)
+      if ok and (r == 0 or r == true) then return true end
+      if FS.removeFile then
+        pcall(function() FS:removeFile(raw) end)
+        ok, r = pcall(function() return FS:renameFile(tmp, raw) end)
+        if ok and (r == 0 or r == true) then return true end
+      end
+      if FS.removeFile then pcall(function() FS:removeFile(tmp) end) end
+    end
+  end
   -- Relative dir only (Documents/GVD/…). A bare name would land in cwd.
   -- An absolute LOCALAPPDATA path is refused.
   if _isAbsDiskPath(raw) or not raw:find('/', 1, true) then return false end
@@ -1436,7 +1457,7 @@ local function writeEgoFile()
     np > 0 and 'true' or 'false',
     tonumber(egoFb.pSteer) or 0, tonumber(egoFb.pThr) or 0, tonumber(egoFb.pBrk) or 0,
     M.MOD_VERSION, bus)
-  writeText(gvdFile('gvd_ego.json'), payload)
+  writeText(gvdFile('gvd_ego.json'), payload, true)
 end
 
 -- Called from vehicle Lua (VE_FEEDBACK) via obj:queueGameEngineLua.

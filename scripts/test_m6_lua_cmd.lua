@@ -636,6 +636,80 @@ check(not M.isEngaged(), 'supervisor OFF still wins after a heartbeat')
 local stayed = readFileAll(engagePath)
 check(stayed and stayed:find('"engaged": false', 1, true), 'heartbeat did not rewrite supervisor OFF (' .. tostring(stayed) .. ')')
 
+-- 16) #123: gvd_ego.json is written next to the target and renamed over it, never
+-- truncated in place, so the supervisor cannot read an empty or half-written echo.
+do
+  local egoTmp = egoPath .. '.tmp'
+  local realWriteFile = writeFile
+  local writes, renames, removes = {}, {}, {}
+  writeFile = function(p, s2)
+    writes[#writes + 1] = busRel(p)
+    return realWriteFile(p, s2)
+  end
+  local winRename = false   -- true: refuse to replace an existing target (C rename on Windows)
+  FS.renameFile = function(_, src, dst)
+    src, dst = busRel(src), busRel(dst)
+    renames[#renames + 1] = src .. '>' .. dst
+    if vfsBus[src] == nil then return -1 end
+    if winRename and vfsBus[dst] ~= nil then return -1 end
+    vfsBus[dst], vfsBus[src] = vfsBus[src], nil
+    return 0
+  end
+  FS.removeFile = function(_, p)
+    removes[#removes + 1] = busRel(p)
+    vfsBus[busRel(p)] = nil
+    return 0
+  end
+  local function echoOnce(speed)
+    writes, renames, removes = {}, {}, {}
+    electricsValues.wheelspeed = speed
+    M.onUpdate(0.11)
+    drainGE()
+  end
+  local function wroteInPlace()
+    for _, w in ipairs(writes) do if w == egoPath then return true end end
+    return false
+  end
+  local function renamed()
+    for _, r in ipairs(renames) do if r == egoTmp .. '>' .. egoPath then return true end end
+    return false
+  end
+
+  echoOnce(7.25)
+  local e1 = readFileAll(egoPath)
+  check(not wroteInPlace(), '#123 gvd_ego.json is never written in place when FS:renameFile exists ('
+    .. table.concat(writes, ',') .. ')')
+  check(renamed(), '#123 gvd_ego.json lands by renaming gvd_ego.json.tmp over it (' .. table.concat(renames, ',') .. ')')
+  check(e1 and e1:find('"speed_mps":7.250', 1, true), '#123 renamed echo carries the new sample (' .. tostring(e1) .. ')')
+  check(vfsBus[egoTmp] == nil, '#123 no gvd_ego.json.tmp left behind')
+
+  winRename = true
+  echoOnce(8.5)
+  local e2 = readFileAll(egoPath)
+  check(not wroteInPlace() and renamed() and #removes == 1 and removes[1] == egoPath,
+    '#123 rename that will not replace: remove target, rename once more ('
+      .. table.concat(removes, ',') .. ' / ' .. table.concat(renames, ',') .. ')')
+  check(e2 and e2:find('"speed_mps":8.500', 1, true), '#123 Windows-style rename still lands the new sample')
+  check(vfsBus[egoTmp] == nil, '#123 no tmp left after remove+rename')
+
+  FS.renameFile = function(_, src, dst)
+    renames[#renames + 1] = busRel(src) .. '>' .. busRel(dst)
+    return -1
+  end
+  echoOnce(9.75)
+  local e3 = readFileAll(egoPath)
+  check(e3 and e3:find('"speed_mps":9.750', 1, true) and vfsBus[egoTmp] == nil,
+    '#123 rename always failing falls back to the in-place write, tmp cleaned (' .. tostring(e3) .. ')')
+  check(#renames == 2, '#123 bounded: two rename attempts, no loop (' .. #renames .. ')')
+
+  FS.renameFile, FS.removeFile = nil, nil
+  echoOnce(4.0)
+  local e4 = readFileAll(egoPath)
+  check(wroteInPlace() and e4 and e4:find('"speed_mps":4.000', 1, true),
+    '#123 no FS:renameFile: old in-place write keeps the echo alive')
+  writeFile = realWriteFile
+end
+
 -- 12) chrome check on everything we push to the vehicle / HUD
 for _, e in ipairs(logs) do assert(not e:lower():find('tesla') and not e:find('FSD'), 'chrome in log: ' .. e) end
 

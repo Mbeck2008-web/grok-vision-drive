@@ -40,8 +40,8 @@ TH = 2
 ROW_H = 32
 TAB_H = 36
 PAD_X = 16
-# yolox-nano-onnx is 164px at FS_BODY; keep pad so shipped ids are not clipped.
-VAL_COL_W = 172
+# yolox-nano-onnx is 164px at FS_BODY on OpenCV 5.0 and 174px on 5.1 (CI); keep pad so shipped ids are not clipped.
+VAL_COL_W = 180
 # DRIVE tab pedal history. Newest sample is the right edge. Path length uses a 40 m full scale.
 PEDAL_TRACE_N = 60
 PEDAL_GRAPH_H = 168

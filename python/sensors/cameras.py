@@ -559,7 +559,8 @@ def soft_esc_colour_main_only() -> bool:
     on the tick. The flag only chooses the grab note. It does not skip a
     camera and it does not keep an older frame.
     """
-    from python.control.actuate import read_engage_flag, soft_esc_sensors_every_tick
+    from python.control.actuate import soft_esc_sensors_every_tick
+    from python.control.engage_io import read_engage_flag
 
     if soft_esc_sensors_every_tick():
         return False

@@ -201,46 +201,6 @@ def read_ego_feedback(now: float | None = None) -> EgoFeedback | None:
     )
 
 
-# #143 rework: gvd_engage.json is held open by Lua while the Alt+G latch is on, so a forced
-# disengage can hit PermissionError for longer than the 10 ms tick budget. Engage/disengage
-# writes get their own budget, and a disengage that still does not land is kept pending:
-# the readers report OFF and retry it every tick until it lands. Never silent.
-ENGAGE_WRITE_BUDGET_S = 0.030
-ENGAGE_WRITE_ATTEMPTS = 20
-_pending_disengage: dict[str, tuple[Path, dict]] = {}
-
-
-def _reset_pending_engage() -> None:
-    _pending_disengage.clear()
-
-
-def _write_engage_file(key: str, path: Path, payload: dict) -> bool:
-    ok = atomic_write_json(
-        path, payload, indent=None, attempts=ENGAGE_WRITE_ATTEMPTS, budget_s=ENGAGE_WRITE_BUDGET_S
-    )
-    if ok:
-        _pending_disengage.pop(key, None)
-    elif not payload.get("engaged", False):
-        if key not in _pending_disengage:
-            print(f"[GVD][PY] disengage write to {path.name} did not land; pending, retry every tick", flush=True)
-        _pending_disengage[key] = (path, dict(payload))
-    return ok
-
-
-def _flush_pending_disengage(key: str) -> bool:
-    """Retry a pending disengage on the tick budget. True while it is still pending."""
-    item = _pending_disengage.get(key)
-    if item is None:
-        return False
-    path, payload = item
-    payload = dict(payload, mtime=time.time())
-    if atomic_write_json(path, payload, indent=None):
-        _pending_disengage.pop(key, None)
-        print(f"[GVD][PY] pending disengage landed in {path.name}", flush=True)
-        return False
-    return True
-
-
 def read_engage_flag(default: bool = False, *, now: float | None = None) -> bool:
     """Mirror Lua Alt+G. ``engaged:true`` counts only while ``mtime`` is fresh.
 
@@ -251,10 +211,7 @@ def read_engage_flag(default: bool = False, *, now: float | None = None) -> bool
     Lua rewrites the stamp while the in-game latch is on. A file left true after a
     crash is not a new human engage — Tech must not call ``vehicle.control`` from it.
     ``engaged:false`` is always off. A missing file returns *default*.
-    A forced disengage that has not landed yet is off too (it is retried here).
     """
-    if _flush_pending_disengage("engage"):
-        return False
     p = engage_path()
     if not p.is_file():
         return default
@@ -275,14 +232,14 @@ def read_engage_flag(default: bool = False, *, now: float | None = None) -> bool
     return age <= ENGAGE_FRESH_S
 
 
-def write_engage_flag(engaged: bool, disengage_reason: str | None = None) -> bool:
+def write_engage_flag(engaged: bool, disengage_reason: str | None = None) -> None:
     """Write gvd_engage.json. On engage clear reason to none; on disengage pass reason when known."""
     payload: dict = {"engaged": bool(engaged), "mtime": time.time()}
     if engaged or disengage_reason is None:
         payload["disengage_reason"] = "none"
     else:
         payload["disengage_reason"] = str(disengage_reason)
-    return _write_engage_file("engage", engage_path(), payload)
+    atomic_write_json(engage_path(), payload, indent=None)
 
 
 def _read_bot_engage() -> dict | None:
@@ -321,7 +278,7 @@ def bot_engage_fresh(now: float | None = None) -> bool:
 def write_bot_engage(engaged: bool, *, mtime: float | None = None) -> float:
     """One write engages or clears. ``mtime`` must be fresh for a new engage."""
     stamp = time.time() if mtime is None else float(mtime)
-    _write_engage_file("bot", bot_engage_path(), {"engaged": bool(engaged), "mtime": stamp})
+    atomic_write_json(bot_engage_path(), {"engaged": bool(engaged), "mtime": stamp}, indent=None)
     return float(json.loads(json.dumps(stamp)))
 
 
@@ -341,9 +298,6 @@ class BotEngage:
 
     def poll(self, now: float | None = None) -> bool:
         now_s = time.time() if now is None else float(now)
-        if _flush_pending_disengage("bot"):
-            self.latched = False
-            return False
         data = _read_bot_engage()
         if not data or "mtime" not in data:
             return self.latched

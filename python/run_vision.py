@@ -27,8 +27,6 @@ from python.control.actuate import (
     make_actuator,
     read_ego_feedback,
     read_electrics_inputs,
-    BotEngage,
-    read_engage_flag,
     soft_esc_state_write_due,
     soft_esc_state_write_mark,
     soft_esc_state_write_skips,
@@ -39,6 +37,7 @@ from python.control.actuate import (
     latch_aeb_park_hold,
 )
 from python.control.ego_speed import UNKNOWN_EGO_REASONS, engage_gate, resolve_ego
+from python.control.engage_io import BotEngage, read_engage_flag  # #143: OFF while a disengage is pending
 from python.sensors.tech import (
     VehicleData,
     apply_nav_missing,

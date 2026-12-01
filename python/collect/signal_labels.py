@@ -147,6 +147,43 @@ def _as_signal_list(raw: Any) -> list[Any]:
     return []
 
 
+def _signal_entries(raw: Any, path: tuple[str, ...] = ()) -> list[tuple[Any, str | None]]:
+    """``_as_signal_list`` that keeps each entry's approach.
+
+    ``get_map_node_signals`` nests entries as ``{from_node: {to_node: [entry, ...]}}``: the pair is
+    the approach the signal controls (clip000: ``DR94_2>wpTown_6``). Any other shape has no approach
+    (``None``); it is never guessed.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        if any(k in raw for k in ("pos", "position", "cls", "name", "type")):
+            return [(raw, ">".join(path) if len(path) == 2 else None)]
+        out: list[tuple[Any, str | None]] = []
+        for key, value in raw.items():
+            out.extend(_signal_entries(value, path + (str(key),)))
+        return out
+    if isinstance(raw, (list, tuple)):
+        out = []
+        for item in raw:
+            out.extend(_signal_entries(item, path))
+        return out
+    return []
+
+
+def _z(value: Any) -> float | None:
+    if isinstance(value, dict):
+        z = value.get("z")
+    elif isinstance(value, (list, tuple)) and len(value) >= 3:
+        z = value[2]
+    else:
+        z = None
+    try:
+        return None if z is None else float(z)
+    except (TypeError, ValueError):
+        return None
+
+
 def sign_id(cls: str, world_xy: tuple[float, float]) -> str:
     """``<cls>@<x>,<y>`` from the world position (0.1 m grid): the same sign has the same id on every tick."""
     # ``+ 0.0`` turns a rounded -0.0 into 0.0: -0.04 and 0.04 are the same place, so the same id
@@ -156,7 +193,8 @@ def sign_id(cls: str, world_xy: tuple[float, float]) -> str:
 def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, Any]]:
     """Ego-frame signs. Unknown class or pose is dropped, not guessed."""
     out: list[dict[str, Any]] = []
-    for item in _as_signal_list(raw):
+    ego_z = _z(ego_pos)
+    for item, approach in _signal_entries(raw):
         if not isinstance(item, dict):
             continue
         cls = _norm_cls(
@@ -168,9 +206,11 @@ def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, 
         )
         if cls is None or cls not in SIGN_CLASSES:
             continue
-        pos = _xy(item.get("pos") or item.get("position") or item.get("xyz"))
+        raw_pos = item.get("pos") or item.get("position") or item.get("xyz")
+        pos = _xy(raw_pos)
         if pos is None:
             continue
+        z = _z(raw_pos)
         ego = world_to_ego(pos, ego_pos, ego_dir)
         if ego is None:
             continue
@@ -184,6 +224,14 @@ def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, 
                 "y": float(ego[1]),
                 "state": _norm_lamp(item.get("state") or item.get("lamp") or item.get("signal"), cls=cls),
                 "src": "traffic_signals",
+                # The approach this signal controls (from>to map nodes); None when the dump has no nesting.
+                # ``pos`` is BeamNG's stop point for that approach, not the lamp head: on clip000 the
+                # rendered heads sit 9-15 m past it (gvd-audits/pr297 issue05). Use ``approach`` /
+                # ``ego_approach`` to pick the ego's lamp, not lateral distance to ``pos``.
+                "approach": approach,
+                # World height and height relative to the car (None when either is missing).
+                "z": z,
+                "dz": None if z is None or ego_z is None else z - ego_z,
             }
         )
     out.sort(key=lambda row: (row["y"], row["x"], row["cls"]))
@@ -196,6 +244,94 @@ def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, 
 # inequality, so tightening LINE_TOL_M never changes which signs count as behind; loosening it past
 # 1.0 m fails the test instead of silently cutting stop events short.
 SIGN_BEHIND_M = 1.0
+
+
+# A signal is on the ego's approach when the car's own later track passes within this distance of its
+# stop point. clip000 (logs p297_approach_trace.txt): the ego's own heads/stops pass at 1.37-1.68 m,
+# the opposing / cross approaches at >= 5.6 m. Half a 3.5 m lane plus margin.
+APPROACH_TOL_M = 2.0
+
+
+def _track_distance(point: tuple[float, float], track: list[tuple[float, float]]) -> float | None:
+    """Shortest distance from ``point`` to the polyline ``track``; None for an empty track."""
+    if not track:
+        return None
+    if len(track) == 1:
+        return math.hypot(point[0] - track[0][0], point[1] - track[0][1])
+    best = math.inf
+    for (ax, ay), (bx, by) in zip(track[:-1], track[1:]):
+        dx, dy = bx - ax, by - ay
+        den = dx * dx + dy * dy
+        t = 0.0 if den < 1e-12 else max(0.0, min(1.0, ((point[0] - ax) * dx + (point[1] - ay) * dy) / den))
+        best = min(best, math.hypot(point[0] - (ax + t * dx), point[1] - (ay + t * dy)))
+    return best
+
+
+def _track_length(track: list[tuple[float, float]]) -> float:
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(track[:-1], track[1:]))
+
+
+def on_ego_track(
+    point: tuple[float, float], track: list[tuple[float, float]], reach_m: float, tol_m: float,
+) -> bool | None:
+    """Hindsight: does the car's own later ``track`` pass within ``tol_m`` of ``point``?
+
+    None when the recording ends before the car could have reached it (remaining track shorter than
+    ``reach_m``, the distance to the point) and it was not passed: unknown, never guessed.
+    """
+    d = _track_distance(point, track)
+    if d is None:
+        return None
+    if d <= tol_m:
+        return True
+    if _track_length(track) < reach_m:
+        return None
+    return False
+
+
+def _ego_to_world(x: float, y: float, pos: Any, direction: Any) -> tuple[float, float] | None:
+    p, d = _xy(pos), _xy(direction)
+    if p is None or d is None:
+        return None
+    n = math.hypot(d[0], d[1])
+    if n < 1e-6:
+        return None
+    fx, fy = d[0] / n, d[1] / n
+    return p[0] + x * fy + y * fx, p[1] - x * fx + y * fy
+
+
+def flag_ego_approach(
+    sign_rows: list[dict[str, Any]], state_rows: list[dict[str, Any]], tol_m: float = APPROACH_TOL_M,
+) -> list[dict[str, Any]]:
+    """Set ``ego_approach`` on every sign: True / False / None (see ``on_ego_track``), from hindsight.
+
+    Rows are aligned by index with ``state_rows`` (the export writes one sign row per state row).
+    Offline train/eval only: it reads the car's future poses, which the live path never has.
+    """
+    track: list[tuple[float, float]] = []
+    for state in state_rows:
+        pose = ego_pose(state)
+        xy = _xy(pose[0]) if pose is not None else None
+        track.append(xy if xy is not None else (math.nan, math.nan))
+    out: list[dict[str, Any]] = []
+    for k, row in enumerate(sign_rows):
+        state = state_rows[k] if k < len(state_rows) else None
+        pose = ego_pose(state)
+        if not isinstance(row, dict) or not isinstance(row.get("signs"), list) or pose is None:
+            out.append(row)
+            continue
+        future = [p for p in track[k:] if not math.isnan(p[0])]
+        signs = []
+        for sign in row["signs"]:
+            sign = dict(sign)
+            world = _ego_to_world(float(sign["x"]), float(sign["y"]), pose[0], pose[1])
+            reach = math.hypot(float(sign["x"]), float(sign["y"]))
+            sign["ego_approach"] = None if world is None else on_ego_track(world, future, reach, tol_m)
+            signs.append(sign)
+        row = dict(row)
+        row["signs"] = signs
+        out.append(row)
+    return out
 
 
 def ego_pose(row: Any) -> tuple[Any, Any] | None:

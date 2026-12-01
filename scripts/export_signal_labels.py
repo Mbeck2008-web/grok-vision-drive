@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from python.collect.signal_labels import ego_pose, label_signs, sidecar_row  # noqa: E402
+from python.collect.signal_labels import ego_pose, flag_ego_approach, label_signs, sidecar_row  # noqa: E402
 from python.collect.static_signs import (  # noqa: E402
     STATIC_SIGNS_NAME,
     load_static_catalog,
@@ -96,6 +96,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"[GVD] stop-sign source: absent on {root.name}: unrecognized {STATIC_SIGNS_NAME}",
                 flush=True,
             )
+    # Hindsight: which signs sit on the car's own approach (its later track passes their stop point).
+    labelled = flag_ego_approach(labelled, state_rows)
     with out.open("w", encoding="utf-8") as dest:
         for row in labelled:
             dest.write(json.dumps(row, sort_keys=True) + "\n")

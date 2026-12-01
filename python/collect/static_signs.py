@@ -41,7 +41,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from python.collect.signal_labels import ego_pose, world_to_ego
+from python.collect.signal_labels import SIGN_BEHIND_M, ego_pose, world_to_ego
 
 STATIC_SIGNS_NAME = "static_signs.json"
 DEDUPE_M = 2.0
@@ -435,6 +435,10 @@ def _project_world(signs: Any, state: Any) -> list[dict[str, Any]]:
             continue
         ego = world_to_ego((pos[0], pos[1]), ego_pos, ego_dir)
         if ego is None:
+            continue
+        # G3, same rule as signal rows (signal_labels.sidecar_row): past the car by more than
+        # SIGN_BEHIND_M is dropped.
+        if ego[1] < -SIGN_BEHIND_M:
             continue
         out.append(_sign_row(cls, ego))
     return out

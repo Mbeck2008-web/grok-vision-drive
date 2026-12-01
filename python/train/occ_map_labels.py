@@ -46,9 +46,6 @@ DECK_JOIN_M = 4.0   # road ends this close meet (junction_grade.MERGE_M), past t
 # garage level 2.95 m under the car 3.6 m away (audit M2); keeps clip005's 22-29%
 # hill road (+1.76 m at 8.2 m).
 DECK_GRADE_MAX = 0.5
-# Walk budget in grid far corners (57 m): 2 covers the 90-110 m of roads callers pass, so
-# a road leaving the grid is not cut at 57 m (audit M3 render: 893454 / 892564 tails).
-DECK_BUDGET_CORNERS = 2.0
 DECK_STACK_STEP_M = 1.0    # kept surfaces are compared every this many metres along the road
 # Another road on the car's deck this close in plan and >= DECK_DZ_M apart in z: stacked.
 # Real hill junctions put such pairs at <= 0.33 m per plan metre (clip000/003/005/015/028,
@@ -294,8 +291,8 @@ def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID) -> lis
     The car's ground is ``gt_geom.ego_ground_z(0.0)`` (the ref node is the ego
     origin). A segment stays when it is reached from road under the car on that
     ground along roads whose ends meet on one deck (``gt_geom.same_deck`` at
-    each join; ``_deck_walk``, budget = DECK_BUDGET_CORNERS x the grid's far
-    corner; a join reaches DECK_JOIN_M past the joined road's half width). A
+    each join; ``_deck_walk``, budget = the grid's far corner; a join reaches
+    DECK_JOIN_M past the joined road's half width). A
     garage level or spiral lap 3.0 m up never meets the car's road on one
     deck; a ramp climbing from it does. Two guards keep the walk on the car's
     deck: a road off its ground (not same_deck at the plan foot) by more than
@@ -319,8 +316,7 @@ def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID) -> lis
     corner = float(max(np.hypot(x, y) for x in (grid.x_min, grid.x_max) for y in (grid.y_min, grid.y_max)))
     hw = np.asarray([with_z[int(k)].width_m / 2.0 for k in S[:, 0]])
     keep = _deck_walk(S[:, 1:4], S[:, 4:7], (0.0, 0.0), ego_ground_z(0.0),
-                      seed_m=DECK_SEED_M, join_m=DECK_JOIN_M, budget_m=DECK_BUDGET_CORNERS * corner,
-                      half_w=hw, grade_max=DECK_GRADE_MAX)
+                      seed_m=DECK_SEED_M, join_m=DECK_JOIN_M, budget_m=corner, half_w=hw, grade_max=DECK_GRADE_MAX)
     keep &= ~_stacked_off(S[:, 1:4], S[:, 4:7], hw, S[:, 0], keep, ego_ground_z(0.0))
     ids = {id(r): k for k, r in enumerate(with_z)}
     out: list[MapRoad] = []

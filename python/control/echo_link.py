@@ -36,11 +36,9 @@ wheel stale.
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
-from typing import Any
-
 import math
+from typing import Any
 
 ECHO_STALE_MS = 300.0
 # Fresh echoes in a row that each skipped some: the filter re-seeds on every one, so it is blind.
@@ -246,24 +244,43 @@ class EchoRateMeter:
     """#130 measurement: supervisor tick interval vs the mod's echo rate, read-only.
 
     Fed once per tick with the gate's read. It never changes a gate decision; it only records
-    what the issue asks a live session to report: tick interval (median/p95/max), echo_seq
-    advance per second, skipped counts, the longest run of fresh reads with a gap, and each
-    `echo_stale` split into gap run (since_ms 0) vs timer (since_ms > 0). The window is the
-    last `window` ticks so a long drive stays O(1) memory.
+    what the issue asks a live session to report, over the whole session (every engaged tick
+    on the echo bus since the supervisor started, across engagements): tick interval
+    median/p95/max, echo_seq advance per second, skipped counts, the longest run of fresh reads
+    with a gap, and each `echo_stale` split into gap run (since_ms 0) vs timer (since_ms > 0).
+
+    Memory is O(1) for any drive length: tick intervals go into fixed 1 ms bins (quantiles are
+    the bin's upper edge, so within 1 ms; anything past the last bin is still exact in
+    tick_max_ms), and the echo rate is the sum of seq advances over the sum of engaged
+    intervals. A seq step back (mod reload restarts its counter) counts as one new echo, never
+    as a negative advance, so it cannot drag the rate or the skipped count down.
+
+    `step` is the per-tick entry point: it observes while active and pauses otherwise, and on
+    the tick the meter goes inactive (any disengage: echo_stale, override, shutdown) it returns
+    the summary so the caller can persist it. `finish` does the same at supervisor exit.
     """
 
-    def __init__(self, window: int = 1200) -> None:
-        self._ticks: deque[float] = deque(maxlen=max(2, int(window)))
-        self._seqs: deque[tuple[float, int]] = deque(maxlen=max(2, int(window)))
+    BIN_MS = 1.0
+    BINS = 2000  # 0..2 s in 1 ms bins; longer intervals land in the last bin
+
+    def __init__(self) -> None:
         self.reset()
 
     def reset(self) -> None:
-        self._ticks.clear()
-        self._seqs.clear()
+        self._hist = [0] * self.BINS
+        self._n = 0
+        self._tick_max = 0.0
+        self._elapsed = 0.0
+        self._advanced = 0
         self._last_t: float | None = None
+        self._last_seq: int | None = None
+        self._active = False
+        self._stale_seen = False
+        self.engagements = 0
         self.fresh = 0
         self.gap_reads = 0
         self.skipped_total = 0
+        self.seq_resets = 0
         self.gap_run = 0
         self.longest_gap_run = 0
         self.stale_gap_run = 0
@@ -272,18 +289,33 @@ class EchoRateMeter:
     def pause(self) -> None:
         """Not engaged on the echo bus this tick: the next interval starts fresh (no idle gap)."""
         self._last_t = None
+        self._last_seq = None
+        self._stale_seen = False
         self.gap_run = 0
 
     def observe(self, read: EchoRead, now: float) -> None:
         t = float(now)
         if self._last_t is not None and t >= self._last_t:
-            self._ticks.append(t - self._last_t)
+            dt = t - self._last_t
+            self._hist[min(self.BINS - 1, int(dt * 1000.0 / self.BIN_MS))] += 1
+            self._n += 1
+            self._elapsed += dt
+            self._tick_max = max(self._tick_max, dt)
         self._last_t = t
+        self._stale_seen = read.status == STATUS_STALE
         moved = read.status == STATUS_FRESH or (read.status == STATUS_STALE and read.since_ms == 0.0 and read.seq is not None)
         if moved:
             self.fresh += 1
             if read.seq is not None:
-                self._seqs.append((t, int(read.seq)))
+                seq = int(read.seq)
+                if self._last_seq is not None and seq > self._last_seq:
+                    self._advanced += seq - self._last_seq
+                else:
+                    # first echo seen this engagement, or a reload restarted the counter
+                    self._advanced += 1
+                    if self._last_seq is not None:
+                        self.seq_resets += 1
+                self._last_seq = seq
             if read.skipped != 0:
                 self.gap_reads += 1
                 self.skipped_total += max(0, int(read.skipped))
@@ -298,25 +330,59 @@ class EchoRateMeter:
                 self.stale_timer += 1
             self.gap_run = 0
 
+    def step(self, read: EchoRead, now: float, active: bool, trip: EchoRead | None = None) -> dict[str, Any] | None:
+        """One supervisor tick. Returns the session summary on the tick the meter goes inactive.
+
+        `trip` is the other echo gate's read this tick (the session echo, read earlier in the
+        tick). When that gate's stale read is what disengaged, this gate already reads ``off``
+        and never sees it; `trip` lets the meter count that read once, so the echo_stale
+        split and the longest gap run name the read that actually ended the engagement.
+        """
+        if active:
+            if not self._active:
+                self.engagements += 1
+            self._active = True
+            self.observe(read, now)
+            return None
+        if self._active:
+            if trip is not None and trip.status == STATUS_STALE and not self._stale_seen:
+                self.observe(trip, now)
+            self.pause()
+            self._active = False
+            return self.summary()
+        self.pause()
+        return None
+
+    def finish(self) -> dict[str, Any] | None:
+        """Supervisor exit: the summary if anything was measured this session, else None."""
+        self._active = False
+        self.pause()
+        return self.summary() if self.engagements else None
+
+    def _q(self, f: float) -> float | None:
+        if not self._n:
+            return None
+        need = max(1, int(math.ceil(f * self._n)))
+        acc = 0
+        for i, c in enumerate(self._hist):
+            acc += c
+            if acc >= need:
+                return round(min((i + 1) * self.BIN_MS, self._tick_max * 1000.0), 1)
+        return round(self._tick_max * 1000.0, 1)
+
     def summary(self) -> dict[str, Any]:
-        iv = sorted(self._ticks)
-
-        def q(f: float) -> float | None:
-            return round(iv[min(len(iv) - 1, int(math.ceil(f * len(iv))) - 1)] * 1000.0, 1) if iv else None
-
-        echo_hz = None
-        if len(self._seqs) >= 2:
-            (t0, s0), (t1, s1) = self._seqs[0], self._seqs[-1]
-            if t1 > t0 and s1 >= s0:
-                echo_hz = round((s1 - s0) / (t1 - t0), 2)
         return {
-            "tick_med_ms": q(0.5),
-            "tick_p95_ms": q(0.95),
-            "tick_max_ms": round(iv[-1] * 1000.0, 1) if iv else None,
-            "echo_hz": echo_hz,
+            "scope": "session",
+            "ticks": self._n,
+            "engagements": self.engagements,
+            "tick_med_ms": self._q(0.5),
+            "tick_p95_ms": self._q(0.95),
+            "tick_max_ms": round(self._tick_max * 1000.0, 1) if self._n else None,
+            "echo_hz": round(self._advanced / self._elapsed, 2) if self._elapsed > 0 else None,
             "fresh": self.fresh,
             "gap_reads": self.gap_reads,
             "skipped_total": self.skipped_total,
+            "seq_resets": self.seq_resets,
             "longest_gap_run": self.longest_gap_run,
             "gap_run_max": GAP_RUN_MAX,
             "stale_gap_run": self.stale_gap_run,

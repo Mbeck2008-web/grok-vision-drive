@@ -23,6 +23,7 @@ bus) and drives that rule from the fake mod, the same way on a fast or a slow ru
 """
 from __future__ import annotations
 
+import json
 import sys
 import traceback
 from pathlib import Path
@@ -37,6 +38,7 @@ from gvd_test_env import isolated_home  # noqa: E402
 from python.control.actuate import cmd_path, write_engage_flag  # noqa: E402
 from python.control.echo_link import GAP_RUN_MAX  # noqa: E402
 from python.runtime.state_io import state_path  # noqa: E402
+from python.run_vision import echo_rates_path  # noqa: E402
 
 ENGAGE_AT_S = 0.5
 SETTLE_S = 1.0  # engaged this long on clean echoes before the control run starts
@@ -118,6 +120,8 @@ def _run() -> tuple[list[dict], dict, _SkipMod]:
             return "read_all" in mark and snap["t"] >= mark["read_all"] + 1.0
 
         seen = T._session(HANG_GUARD_S, mod, step, until=until, clock=SimClock())
+        rp = echo_rates_path()
+        mark["rates_file"] = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else None
     return seen, mark, mod
 
 
@@ -167,6 +171,24 @@ def check_gap_run_disengages_supervisor() -> None:
            and tele.get("seq") == last and int(tele.get("skipped") or 0) >= 1 and tele.get("since_ms") == 0.0]
     assert hit, ("no gate read stale at the last skip with since_ms 0 and skipped >= 1", last, gates)
     T._refusal([s for s in seen if s["t"] >= mark["inject"]], "echo_stale", "gap run")
+
+    # 3. #130 wiring: the rate meter runs only while engaged on the echo bus, its session stats
+    # ride on gvd_state.echo.rates every tick, and the disengage writes the summary file.
+    rates = [(s["t"], s["state"]["echo"].get("rates")) for s in seen if isinstance(s["state"].get("echo"), dict)]
+    assert rates and all(isinstance(r, dict) for _t, r in rates), ("echo.rates missing from gvd_state", rates[:2])
+    before_on = [r["ticks"] for t, r in rates if t < mark["on"]]
+    assert all(n == 0 for n in before_on), ("meter counted ticks before engage", before_on[:5])
+    live = [r for t, r in rates if mark["control"] <= t <= mark["inject"]]
+    assert live and live[-1]["ticks"] > live[0]["ticks"] and live[-1]["fresh"] > 0, ("meter idle while engaged", live[:1], live[-1:])
+    assert live[-1]["longest_gap_run"] == GAP_RUN_MAX - 1, ("control run longest gap run", live[-1])
+    after = [r["ticks"] for t, r in rates if t >= off[0]["t"] + 0.2]
+    assert after and len(set(after)) == 1, ("meter kept counting after the disengage", after[:5])
+    f = mark.get("rates_file")
+    assert isinstance(f, dict) and f.get("written_at") == "disengaged", ("no echo rate summary written on disengage", f)
+    # The read that disengaged (whichever gate saw it first) is counted once, as a gap-run trip.
+    assert f["engagements"] == 1 and f["ticks"] == after[0], f
+    assert f["longest_gap_run"] == GAP_RUN_MAX and f["stale_gap_run"] == 1 and f["stale_timer"] == 0, f
+    print(f"  echo rates file: {f}")
 
 
 CHECKS = (check_gap_run_disengages_supervisor,)

@@ -88,6 +88,7 @@ from python.runtime.hw_probe import ema_hz, gpu_vram_used_gb, probe, refuse_live
 from python.runtime.models import ModelRuntime
 from python.runtime.shadow import ShadowConfig, load_shadow_config, shadow_tick
 from python.runtime.state_io import (
+    atomic_write_json,
     default_state,
     load_paint_state,
     print_py_bus,
@@ -762,6 +763,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Level key when --route-graph has multiple levels (or GVD_ROUTE_LEVEL).",
     )
     return ap
+
+
+def echo_rates_path() -> Path:
+    """#130 per-session echo rate summary, next to gvd_state.json."""
+    return state_path().with_name("gvd_echo_rates.json")
+
+
+def _persist_echo_rates(summary: dict, when: str) -> None:
+    """Print and save the session's echo rate summary (telemetry only; never raises)."""
+    try:
+        print(f"[GVD] echo rates ({when}): {summary}", flush=True)
+        atomic_write_json(echo_rates_path(), {**summary, "written_at": when, "wall": time.time()})
+    except Exception:
+        pass
 
 
 def main(clock=None) -> None:
@@ -1755,10 +1770,14 @@ def main(clock=None) -> None:
             # only a fresh echo is a new sample. BeamNGpy polls electrics itself every tick.
             echo_bus = vehicle is None and not owns_axes
             echo = echo_gate.observe(engaged=bool(engaged) and echo_bus, ego_fb=ego_fb, now=time.monotonic())
-            if bool(engaged) and echo_bus:
-                echo_rates.observe(echo, time.monotonic())
-            else:
-                echo_rates.pause()
+            rates_done = echo_rates.step(
+                echo,
+                time.monotonic(),
+                active=bool(engaged) and echo_bus,
+                trip=session_echo.read if vehicle is None else None,
+            )
+            if rates_done is not None:
+                _persist_echo_rates(rates_done, "disengaged")
             echo_fault = echo.fault if engaged else None
             if echo_fault:
                 # Link fault (echo frozen while engaged) or a mod too old to stamp its echo.
@@ -1778,7 +1797,6 @@ def main(clock=None) -> None:
                             else "every recent echo arrived after a gap"
                         )
                         print(f"[GVD] DISENGAGED: {echo_fault} ({why})", flush=True)
-                        print(f"[GVD] echo rates: {echo_rates.summary()}", flush=True)
             echo_fault_prev = echo_fault
             if owns_axes:
                 ovr_steer, ovr_thr, ovr_brk, ovr_dev = steer_in, throttle_in, brake_in, False
@@ -2493,6 +2511,12 @@ def main(clock=None) -> None:
     except KeyboardInterrupt:
         print("[GVD] stopped.")
     finally:
+        try:
+            rates_end = echo_rates.finish()
+            if rates_end is not None:
+                _persist_echo_rates(rates_end, "exit")
+        except Exception:
+            pass
         try:
             if hasattr(actuator, "note_engaged"):
                 actuator.note_engaged(False)  # cmd_json: Lua releases the car at once

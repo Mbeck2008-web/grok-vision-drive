@@ -49,8 +49,33 @@ import python.runtime.state_io as S  # noqa: E402
 from python.runtime.state_io import atomic_write_json  # noqa: E402
 
 HEARTBEAT_P_S = 1.0 / 15.0
-# Scheduler/CI slack on top of the documented bound (generous, CPU-only box).
-SLACK_S = 0.015
+# Only the single wall-clock smoke test uses real time; it checks "returns, no hang", not ms.
+WALLCLOCK_SMOKE_S = 0.5
+
+
+class FakeClock:
+    """Deterministic stand-in for state_io's ``time`` module (#143 Skeptic Minor: wall-clock
+    bounds flake under load). monotonic() only advances by sleep() and injected per-attempt
+    latency, so the A4 bounds are exact, not scheduler-dependent."""
+
+    def __init__(self, real) -> None:
+        self._real = real
+        self.now = 1000.0
+        self.sleeps: list[tuple[float, float]] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, s: float) -> None:
+        assert s >= 0, f"negative sleep {s}"
+        self.sleeps.append((self.now, s))
+        self.now += s
+
+    def advance(self, s: float) -> None:
+        self.now += s
+
+    def __getattr__(self, name):  # time.time() etc. stay real
+        return getattr(self._real, name)
 
 
 def _budget() -> float:
@@ -63,7 +88,9 @@ def _faults(*, replace_fail: int = 0, write_fail: int = 0, exc: type = Permissio
     """Patch os.replace / Path.write_text: each attempt costs latency_s; first N raise."""
     real_replace, real_write = os.replace, Path.write_text
     calls = {"replace": 0, "write": 0, "sleep": []}
-    real_sleep = time.sleep
+    real_time = S.time
+    clock = FakeClock(real_time)
+    calls["clock"] = clock
 
     def mk(e):
         return e(err, os.strerror(err)) if err is not None else e("injected")
@@ -71,7 +98,7 @@ def _faults(*, replace_fail: int = 0, write_fail: int = 0, exc: type = Permissio
     def fake_write(self, *a, **kw):
         calls["write"] += 1
         if latency_s:
-            real_sleep(latency_s)
+            clock.advance(latency_s)
         if calls["write"] <= write_fail:
             real_write(self, "{\"partial\": ", encoding="utf-8")  # half-written tmp
             raise mk(exc)
@@ -83,17 +110,14 @@ def _faults(*, replace_fail: int = 0, write_fail: int = 0, exc: type = Permissio
             raise mk(exc)
         return real_replace(src, dst, *a, **kw)
 
-    def spy_sleep(s):
-        calls["sleep"].append((time.perf_counter(), s))
-        real_sleep(s)
-
+    calls["sleep"] = clock.sleeps
     os.replace, Path.write_text = fake_replace, fake_write
-    S.time.sleep = spy_sleep  # state_io uses `time.sleep`
+    S.time = clock  # state_io's module-level `time` only; the real module is untouched
     try:
         yield calls
     finally:
         os.replace, Path.write_text = real_replace, real_write
-        S.time.sleep = real_sleep
+        S.time = real_time
 
 
 def _leftovers(d: Path, target: Path) -> list[str]:
@@ -108,18 +132,19 @@ def check_bounded_time_persistent_failure() -> None:
             p.write_text('{"old": 1}', encoding="utf-8")
             kw = {"replace_fail": 10**6} if kind == "replace" else {"write_fail": 10**6}
             with _faults(exc=exc, err=err, **kw) as calls:
-                t0 = time.perf_counter()
+                t0 = calls["clock"].monotonic()
                 ok = atomic_write_json(p, {"new": 2})
-                dt = time.perf_counter() - t0
+                dt = calls["clock"].monotonic() - t0
             assert ok is False, (exc, ok)
-            assert dt <= _budget() + SLACK_S, f"A4 {exc.__name__}: {dt*1e3:.1f} ms > budget {_budget()*1e3:.0f} ms"
+            assert dt <= _budget() + 1e-9, f"A4 {exc.__name__}: {dt*1e3:.1f} ms > budget {_budget()*1e3:.0f} ms"
             end = t0 + dt
             if calls["sleep"]:
                 last_t, last_s = calls["sleep"][-1]
                 attempts = calls[kind]
                 # A4: no trailing sleep: the last action before returning is an attempt.
                 assert attempts >= len(calls["sleep"]) + 1, f"A4 trailing sleep: {attempts} attempts, {len(calls['sleep'])} sleeps"
-                assert last_t + last_s <= t0 + _budget() + 0.002, "A4 slept past the deadline"
+                assert last_t + last_s <= t0 + _budget() + 1e-9, "A4 slept past the deadline"
+                assert sum(x for _, x in calls["sleep"]) <= _budget() + 1e-9, "A4 total sleep over budget"
             assert p.read_text(encoding="utf-8") == '{"old": 1}', "A6 old content lost"
             assert _leftovers(Path(td), p) == [], f"A7 leaked {_leftovers(Path(td), p)}"
             del end
@@ -131,12 +156,13 @@ def check_slow_fs_bound() -> None:
     lat = 0.020
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "gvd_state.json"
-        with _faults(replace_fail=10**6, latency_s=lat):
-            t0 = time.perf_counter()
+        with _faults(replace_fail=10**6, latency_s=lat) as calls:
+            t0 = calls["clock"].monotonic()
             ok = atomic_write_json(p, {"x": 1})
-            dt = time.perf_counter() - t0
+            dt = calls["clock"].monotonic() - t0
         assert ok is False
-        assert dt <= _budget() + lat + SLACK_S, f"A4 slow fs: {dt*1e3:.1f} ms > {(_budget()+lat)*1e3:.0f} ms"
+        assert calls["write"] == 1 and calls["sleep"] == [], "A4 slow fs: retried/slept past the deadline"
+        assert dt <= _budget() + lat + 1e-9, f"A4 slow fs: {dt*1e3:.1f} ms > {(_budget()+lat)*1e3:.0f} ms"
         assert _leftovers(Path(td), p) == [], f"A7 leaked {_leftovers(Path(td), p)}"
     print("check_slow_fs_bound: OK")
 
@@ -145,12 +171,12 @@ def check_three_writes_fit_heartbeat() -> None:
     """A4 at tick level: cmd + state + sensors all failing still fits inside P."""
     with tempfile.TemporaryDirectory() as td:
         names = ("gvd_cmd.json", "gvd_state.json", "gvd_sensors.json")
-        with _faults(replace_fail=10**6):
-            t0 = time.perf_counter()
+        with _faults(replace_fail=10**6, latency_s=0.001) as calls:
+            t0 = calls["clock"].monotonic()
             for n in names:
                 atomic_write_json(Path(td) / n, {"n": n})
-            dt = time.perf_counter() - t0
-        assert dt < HEARTBEAT_P_S, f"A4 tick: 3 failing writes took {dt*1e3:.1f} ms >= P {HEARTBEAT_P_S*1e3:.1f} ms"
+            dt = calls["clock"].monotonic() - t0
+        assert dt <= 3 * (_budget() + 0.001) + 1e-9 and dt < HEARTBEAT_P_S, f"A4 tick: 3 failing writes took {dt*1e3:.1f} ms >= P {HEARTBEAT_P_S*1e3:.1f} ms"
     print("check_three_writes_fit_heartbeat: OK")
 
 
@@ -339,11 +365,13 @@ def _build_props():
             p = Path(td) / "gvd_cmd.json"
             p.write_text('{"old": true}', encoding="utf-8")
             kw = {"replace_fail": fails} if kind == "replace" else {"write_fail": fails}
-            with _faults(exc=exc, latency_s=lat_ms / 1000.0, **kw):
-                t0 = time.perf_counter()
+            with _faults(exc=exc, latency_s=lat_ms / 1000.0, **kw) as calls:
+                t0 = calls["clock"].monotonic()
                 ok = atomic_write_json(p, {"new": fails}, attempts=attempts)
-                dt = time.perf_counter() - t0
-            assert dt <= _budget() + lat_ms / 1000.0 + SLACK_S, f"{dt*1e3:.1f} ms"
+                dt = calls["clock"].monotonic() - t0
+            assert dt <= _budget() + lat_ms / 1000.0 + 1e-9, f"{dt*1e3:.3f} ms"
+            assert len(calls["sleep"]) <= max(0, calls[kind] - 1), "A4 trailing sleep"
+            assert sum(x for _, x in calls["sleep"]) <= _budget() + 1e-9, "A4 total sleep over budget"
             body = json.loads(p.read_text(encoding="utf-8"))
             assert body == ({"new": fails} if ok else {"old": True}), (ok, body)
             assert _leftovers(Path(td), p) == [], _leftovers(Path(td), p)
@@ -436,6 +464,26 @@ def test_transient_oserror_lands() -> None:
 
 def test_two_writer_threads() -> None:
     check_two_writer_threads()
+
+
+def test_wallclock_smoke_no_hang() -> None:
+    """Loose, real-clock smoke (non-precise): persistent PermissionError returns quickly."""
+    real_replace = os.replace
+
+    def deny(src, dst, *a, **kw):
+        raise PermissionError("held")
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "gvd_cmd.json"
+        os.replace = deny
+        try:
+            t0 = time.perf_counter()
+            ok = atomic_write_json(p, {"a": 1})
+            dt = time.perf_counter() - t0
+        finally:
+            os.replace = real_replace
+        assert ok is False and dt < WALLCLOCK_SMOKE_S, f"{dt*1e3:.1f} ms"
+        assert _leftovers(Path(td), p) == []
 
 
 def test_hypothesis_props() -> None:

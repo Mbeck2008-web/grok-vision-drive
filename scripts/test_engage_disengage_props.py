@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import python.control.actuate as act  # noqa: E402
+import python.runtime.state_io as _S  # noqa: E402
 
 _REAL_REPLACE = Path.replace
 
@@ -52,7 +53,7 @@ def bus(monkey_dir: Path):
 @contextmanager
 def held(target_name: str, *, fails: int | None = None, seconds: float | None = None):
     """Lua holds ``target_name``: replace onto it raises PermissionError."""
-    state = {"left": fails, "until": None if seconds is None else time.monotonic() + seconds, "on": True}
+    state = {"left": fails, "until": None if seconds is None else _S.time.monotonic() + seconds, "on": True}
 
     def fake(self, dst):
         d = Path(dst)
@@ -60,7 +61,7 @@ def held(target_name: str, *, fails: int | None = None, seconds: float | None = 
             if state["left"] is not None and state["left"] > 0:
                 state["left"] -= 1
                 raise PermissionError(13, "held by Lua", str(d))
-            if state["until"] is not None and time.monotonic() < state["until"]:
+            if state["until"] is not None and _S.time.monotonic() < state["until"]:
                 raise PermissionError(13, "held by Lua", str(d))
             if state["left"] is None and state["until"] is None:
                 raise PermissionError(13, "held by Lua", str(d))  # held until released
@@ -71,6 +72,32 @@ def held(target_name: str, *, fails: int | None = None, seconds: float | None = 
         yield state
     finally:
         Path.replace = _REAL_REPLACE
+
+
+class _FakeClock:
+    """state_io's clock for D3: advances only by sleep(), so the hold vs budget is exact."""
+
+    def __init__(self, real) -> None:
+        self._real, self.now = real, 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, s: float) -> None:
+        self.now += s
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@contextmanager
+def fake_clock():
+    real = _S.time
+    _S.time = _FakeClock(real)
+    try:
+        yield _S.time
+    finally:
+        _S.time = real
 
 
 def lua_latch_on(eng: Path) -> None:
@@ -105,8 +132,8 @@ def test_hold_longer_than_tick_budget_lands() -> None:
     """D3: a 20 ms hold (2x the 10 ms tick budget) lands in the same call."""
     with tempfile.TemporaryDirectory() as d, bus(Path(d)) as (eng, _bot):
         lua_latch_on(eng)
-        with held("gvd_engage.json", seconds=0.020):
-            act.write_engage_flag(False, disengage_reason="override")
+        with fake_clock(), held("gvd_engage.json", seconds=0.020):
+            assert act.write_engage_flag(False, disengage_reason="override") is True
         assert on_disk(eng) is False
 
 

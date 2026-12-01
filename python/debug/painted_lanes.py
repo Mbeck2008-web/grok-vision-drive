@@ -20,14 +20,18 @@ lines, so curves are modelled and no lookahead picks a different lane. A
 one side means the slot is invalid (NaN, mask 0), never a synthetic 3.5 m
 guess.
 
-Paint more than ``Z_MAX_M`` above or below the car (a bridge deck, an
-underpass) and paint running more than ``HEADING_MAX_DEG`` off the car's
-heading (stop lines, crosswalk stripes) is ignored.
+Paint on another deck (a bridge overhead, the road under an overpass, the
+garage level or spiral lap above / below) and paint running more than
+``HEADING_MAX_DEG`` off the car's heading (stop lines, crosswalk stripes) is
+ignored. The deck gate is the road-surface rule of ``gt_geom`` (``ego_ground_z``,
+``same_deck``), followed along the paint so a ramp keeps its own paint ahead;
+see ``PaintedLanes._ego_deck``.
 """
 
 from __future__ import annotations
 
 import gzip
+import heapq
 import json
 import math
 import os
@@ -37,6 +41,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import numpy as np
+
+from python.debug import gt_geom
 
 LOOKAHEADS_M = (5.0, 10.0, 20.0, 30.0)
 # The collector's car (etk800), bbox width as vehicle_half_width logs it.
@@ -50,8 +56,29 @@ LANE_MIN_M = EGO_WIDTH_M
 LANE_MAX_M = 5.0
 DOUBLE_LINE_M = 0.6
 SEARCH_M = 12.0
-# Paint on another deck: a bridge overhead or the road under an overpass.
-Z_MAX_M = 3.0
+# Paint on another deck: a bridge overhead, the road under an overpass, a
+# garage level or spiral lap 3.00 m away. Not a threshold of its own: the gate
+# is gt_geom's road-surface rule (ego_ground_z, same_deck: strictly within
+# gt_geom.DECK_DZ_M). The old raw-ego-z |dz| <= 3.0 kept the level 3.00 m up
+# (it reads 3.0 - ride) and dropped a 20% ramp's own paint past 15 m.
+# ``z_max_m=None`` turns the gate off (diagnostics); any other value must be
+# this one.
+Z_MAX_M = gt_geom.DECK_DZ_M
+# Deck gate along the paint (``PaintedLanes._ego_deck``). Paint that touches
+# paint already on the ego's surface, within one lane (LANE_MAX_M) in plan and
+# on one deck there, is on that surface too: a ramp's next piece, the next
+# lane line. At the 20% max measured grade (wcusa spiral 894606) 5 m of plan
+# is 1.0 m of height, under DECK_DZ_M.
+JOIN_M = LANE_MAX_M
+# Paint within one CONFLICT_CELL_M cell neighbourhood (2.0-5.7 m in plan) of
+# paint already kept, and not on one deck with it, is a deck stacked over or
+# under it (the spiral lap above, the garage level above reached up the ramp).
+# 2.0 m covers half of a 4 m lane, so a stacked line that would split the ego
+# lane is always caught; 5.7 m at 20% is 1.1 m of height, under DECK_DZ_M.
+CONFLICT_CELL_M = 2.0
+# Paint that is on the ego's ground height but farther than SEARCH_M from the
+# car and not reached along the paint is seeded only after everything reached.
+_FAR_ARC_M = 1.0e6
 # A lane line runs with the car. Stop lines and crosswalk bars run across it.
 HEADING_MAX_DEG = 45.0
 # Near-perpendicular paint is a stop line / crosswalk, not a lane.
@@ -88,6 +115,14 @@ LANE_LINE_MATERIALS = frozenset(
 def is_paint(material: Any) -> bool:
     """True for a lane-line material (``LANE_LINE_MATERIALS``), case-insensitive."""
     return str(material or "").strip().lower() in LANE_LINE_MATERIALS
+
+
+def _plan_foot(px: Any, py: Any, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Plan distance from ``(px, py)`` to each segment row ``(ax, ay, az, bx, by, bz)``, and its height there."""
+    ax, ay, az, bx, by, bz = (s[..., i] for i in range(6))
+    dx, dy = bx - ax, by - ay
+    t = np.clip(((px - ax) * dx + (py - ay) * dy) / np.maximum(dx * dx + dy * dy, 1e-12), 0.0, 1.0)
+    return np.hypot(px - (ax + t * dx), py - (ay + t * dy)), az + t * (bz - az)
 
 
 def _catmull_rom(nodes: list[list[float]], k: int = 4) -> np.ndarray:
@@ -162,6 +197,116 @@ class PaintedLanes:
         for j, (x, y) in enumerate(mid):
             grid[(int(x // _CELL), int(y // _CELL))].append(j)
         self.grid = {k: np.asarray(v) for k, v in grid.items()}
+        self._mid = mid
+        # Static per-segment geometry for the deck gate, filled on first use.
+        self._nbrs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._pts: dict[int, list[tuple[float, list[tuple[int, int]], tuple[int, int]]]] = {}
+        # Last gate result: lane_at, stop_lines_ahead and masked_cross_paint at one pose reuse it.
+        self._last_deck: tuple[tuple[float, float, float], np.ndarray] | None = None
+
+    def _near(self, j: int) -> np.ndarray:
+        """Segments whose midpoint is within two grid cells of segment ``j``'s."""
+        cx, cy = int(self._mid[j, 0] // _CELL), int(self._mid[j, 1] // _CELL)
+        idx = [self.grid[(cx + a, cy + b)] for a in range(-2, 3) for b in range(-2, 3) if (cx + a, cy + b) in self.grid]
+        return np.concatenate(idx)
+
+    def _neighbours(self, j: int) -> tuple[np.ndarray, np.ndarray]:
+        """Segments joined to ``j`` (within ``JOIN_M`` in plan, ``same_deck`` at that closest point) and the hop to each."""
+        got = self._nbrs.get(j)
+        if got is None:
+            c = self._near(j)
+            c = c[c != j]
+            sj, sc = self.segs[j], self.segs[c]
+            ok = np.zeros(len(c), dtype=bool)
+            for k in (0, 3):  # j's ends against each candidate, each candidate's ends against j
+                d, zf = _plan_foot(sj[k], sj[k + 1], sc)
+                ok |= (d <= JOIN_M) & gt_geom.same_deck(zf, sj[k + 2])
+                d, zf = _plan_foot(sc[:, k], sc[:, k + 1], sj[None, :])
+                ok |= (d <= JOIN_M) & gt_geom.same_deck(zf, sc[:, k + 2])
+            c = c[ok]
+            got = self._nbrs[j] = (c, np.hypot(*(self._mid[c] - self._mid[j]).T))
+        return got
+
+    def _points(self, j: int) -> list[tuple[float, list[tuple[int, int]], tuple[int, int]]]:
+        """Points along segment ``j``, at most ``CONFLICT_CELL_M`` apart, ends included:
+        ``(z, the 3x3 CONFLICT_CELL_M cells around it, its own cell)``."""
+        got = self._pts.get(j)
+        if got is None:
+            a, b = self.segs[j, :3], self.segs[j, 3:]
+            n = max(2, int(math.ceil(float(np.hypot(*(b[:2] - a[:2]))) / CONFLICT_CELL_M)) + 1)
+            got = []
+            for x, y, z in a + np.linspace(0.0, 1.0, n)[:, None] * (b - a):
+                cx, cy = int(math.floor(x / CONFLICT_CELL_M)), int(math.floor(y / CONFLICT_CELL_M))
+                got.append((float(z), [(cx + u, cy + v) for u in (-1, 0, 1) for v in (-1, 0, 1)], (cx, cy)))
+            self._pts[j] = got
+        return got
+
+    def _ego_deck(self, idx: np.ndarray, pos: Any) -> np.ndarray:
+        """Mask over ``self.segs[idx]``: paint on the ego's own road surface.
+
+        Same rule as the road snap (``gt_geom``): the car's ground is
+        ``ego_ground_z(z)``, and paint is on it when ``same_deck``. Raw dz to
+        the car cannot tell a 20% ramp's paint 15 m ahead (3 m up, the ego's
+        own road) from the garage level 3.00 m up, so the comparison is made
+        where the paint is, against the ego road there, by following the road:
+
+        - seeds: paint whose plan-nearest point to the car, within SEARCH_M,
+          is ``same_deck`` with the car's ground;
+        - grow: paint joined to kept paint (``_neighbours``: within JOIN_M,
+          same deck at the join) is on the same surface, so a ramp, a crest
+          or a sag carries its own profile with it;
+        - stacked: growth runs nearest-first along the road (Dijkstra on plan
+          arc from the car), and paint within a CONFLICT_CELL_M neighbourhood
+          of kept paint but not ``same_deck`` with it is dropped and not grown
+          from: the ego's own lap / level is reached first, the lap or level
+          stacked over it only by going around or up the ramp;
+        - paint on the car's ground height that nothing reached (farther than
+          SEARCH_M, no paint between) is seeded last, under the same check.
+        """
+        pose = (float(pos[0]), float(pos[1]), float(pos[2]))
+        last = self._last_deck
+        if last is not None and last[0] == pose:  # the window is a function of x, y
+            return last[1].copy()
+        n = len(idx)
+        kept = np.zeros(n, dtype=bool)
+        if not n:
+            return kept
+        s = self.segs[idx]
+        ground = gt_geom.ego_ground_z(float(pos[2]))
+        dist, zf = _plan_foot(float(pos[0]), float(pos[1]), s)
+        seed = np.flatnonzero(gt_geom.same_deck(zf, ground))
+        best = np.full(n, np.inf)
+        best[seed] = dist[seed] + np.where(dist[seed] <= SEARCH_M, 0.0, _FAR_ARC_M)
+        heap = [(float(best[k]), int(k)) for k in seed]
+        heapq.heapify(heap)
+        local = np.full(len(self.segs), -1, dtype=np.int64)
+        local[idx] = np.arange(n)
+        done = np.zeros(n, dtype=bool)
+        cells: dict[tuple[int, int], list[float]] = {}  # kept paint per plan cell: [zmin, zmax]
+        while heap:
+            arc, k = heapq.heappop(heap)
+            if done[k] or arc > best[k]:
+                continue
+            done[k] = True
+            g = int(idx[k])
+            pts = self._points(g)
+            if any(not (gt_geom.same_deck(z, c[0]) and gt_geom.same_deck(z, c[1]))
+                   for z, around, _ in pts for c in map(cells.get, around) if c is not None):
+                continue  # stacked over / under paint already kept
+            kept[k] = True
+            for z, _, key in pts:
+                c = cells.setdefault(key, [z, z])
+                c[0], c[1] = min(c[0], z), max(c[1], z)
+            nb, hop = self._neighbours(g)
+            m = local[nb]
+            on = m >= 0
+            m, arcs = m[on], arc + hop[on]
+            better = (arcs < best[m]) & ~done[m]
+            for mm, cc in zip(m[better].tolist(), arcs[better].tolist()):
+                best[mm] = cc
+                heapq.heappush(heap, (cc, mm))
+        self._last_deck = (pose, kept.copy())
+        return kept
 
     def __bool__(self) -> bool:
         return len(self.segs) > 0
@@ -185,11 +330,13 @@ class PaintedLanes:
         idx = [self.grid[(cx + a, cy + b)] for a in range(-2, 3) for b in range(-2, 3) if (cx + a, cy + b) in self.grid]
         if not idx:
             return None
-        s = self.segs[np.concatenate(idx)]
+        ids = np.concatenate(idx)
+        s = self.segs[ids]
         keep = np.ones(len(s), dtype=bool)
         if z_max_m is not None and len(pos) >= 3 and pos[2] is not None:
-            zmid = 0.5 * (s[:, 2] + s[:, 5])
-            keep &= np.abs(zmid - float(pos[2])) <= float(z_max_m)
+            if float(z_max_m) != gt_geom.DECK_DZ_M:
+                raise ValueError(f"z_max_m is the gt_geom deck gate ({gt_geom.DECK_DZ_M}) or None, not {z_max_m}")
+            keep &= self._ego_deck(ids, pos)
         if heading_max_deg is not None or heading_min_deg is not None:
             d = s[:, 3:5] - s[:, :2]
             dl = np.hypot(d[:, 0], d[:, 1])

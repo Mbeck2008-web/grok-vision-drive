@@ -6,7 +6,8 @@ One sample is a run of tar members sharing a key (WebDataset convention):
 * ``<key>.keys.npy``    int64 occupied cell keys (sparse labels)
 * ``<key>.cls.npy``     uint8 coarse class per key
 * ``<key>.free.npy``    float16 free-space points (ego frame)
-* ``<key>.meta.json``   t, session, recovery flag, cameras, label cameras
+* ``<key>.meta.json``   t, session, recovery flag, cameras, label cameras,
+  per-camera frame age (held frames), rig source, map-label flag
 
 Beside each shard, ``<shard>.idx.json`` stores member offsets so a reader
 seeks straight to one sample. Shards are capped at ``SHARD_MAX_BYTES`` (under
@@ -263,6 +264,101 @@ class OccShardDataset:
         self._fh = {}
 
 
+# O11: the recorder staggers the rig (front cams every tick, pillars ~1/3,
+# repeaters / rear ~1/5 of ticks). A tick is written when these cams have a
+# frame on it; every other cam contributes its last frame (held), with its age.
+FRESH_CAMS = ("main",)
+# Held frames older than this are omitted from the sample (meta lists them).
+# PROPOSED: real clips (clip000/003/005/008/028) max held age 0.95-1.14 s, p95
+# 0.78-1.01 s (repeaters / rear), so 1.2 s keeps the normal stagger and drops
+# a cam that stopped recording.
+MAX_HELD_AGE_S = 1.2
+# O12: no recorded rig (cameras.json nor config/cameras.yaml) fits the
+# repeaters (best fit x +-1.2..1.8, y +2.25..2.5, z 0.9 at the search edge; see
+# the gvd-visual-audit pass 2). Their depth is NOT turned into labels until the
+# mount is measured; their RGB is still model input.
+UNRELIABLE_DEPTH_CAMS = ("repeatL", "repeatR")
+# O19: map roads within this plan distance of the ego feed the ground layer
+# (grid corner is ~57 m away). Road points more than MAP_DZ_MAX_M above / below
+# the ego are other decks (over/underpasses), not this ground layer. PROPOSED.
+MAP_RADIUS_M = 70.0
+MAP_DZ_MAX_M = 4.0
+MAP_GROUND_Z = 0.2  # ego-frame road surface: depth on clip000 puts it at ~+0.1 m (z cell 5)
+
+
+def recording_rig(root: Path | str, cams_cfg: Mapping[str, Any] | None) -> tuple[dict[str, Any], str]:
+    """Rig geometry for one recording: its own ``cameras.json`` (what the recorder
+    actually mounted), else ``cams_cfg`` (the yaml) as a logged fallback."""
+    import logging
+
+    from python.perception.occ_geometry import cam_from_sidecar, rig_cams
+    from python.sensors.cameras import CAM_IDS
+
+    path = Path(root) / "cameras.json"
+    if path.is_file():
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        recs = payload.get("cameras") if isinstance(payload, Mapping) else None
+        geo = {str(r["id"]): cam_from_sidecar(r) for r in recs or [] if isinstance(r, Mapping) and str(r.get("id")) in CAM_IDS}
+        if geo:
+            return geo, "cameras.json"
+    logging.getLogger(__name__).warning("%s has no usable cameras.json; projecting with the yaml rig", root)
+    return {c.cam_id: c for c in rig_cams(cams_cfg)}, "yaml_fallback"
+
+
+def recording_map_name(root: Path | str, rows: Sequence[Mapping[str, Any]] = ()) -> str | None:
+    """Map of a recording: a row's ``map``, else ``clip_tags.json`` / ``collect.json`` ``map``."""
+    for row in rows:
+        name = row.get("map") if isinstance(row, Mapping) else None
+        if isinstance(name, str) and name:
+            return name
+    for fname in ("clip_tags.json", "collect.json"):
+        path = Path(root) / fname
+        if path.is_file():
+            try:
+                name = json.loads(path.read_text(encoding="utf-8")).get("map")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(name, str) and name:
+                return name
+    return None
+
+
+def map_roads_near(polys: Sequence[Any], ego: Mapping[str, Any] | None) -> list[Any] | None:
+    """World ``RoadPoly`` list -> ego-frame ``MapRoad`` runs near the ego on its deck.
+
+    None when the row has no pose (no map labels for that tick)."""
+    from python.train.occ_labels import world_to_ego
+    from python.train.occ_map_labels import MapRoad
+
+    if not isinstance(ego, Mapping) or ego.get("pos") is None or ego.get("dir") is None:
+        return None
+    pos = np.asarray(ego["pos"], dtype=np.float64)
+    out = []
+    for p in polys:
+        xy = np.asarray(p.xy, dtype=np.float64).reshape(-1, 2)
+        if xy.shape[0] < 2:
+            continue
+        zs = getattr(p, "z", None)
+        z = np.array([np.nan if v is None else float(v) for v in zs]) if zs is not None else np.full(len(xy), np.nan)
+        near = np.hypot(xy[:, 0] - pos[0], xy[:, 1] - pos[1]) <= MAP_RADIUS_M + float(p.width_m)
+        deck = np.isnan(z) | (np.abs(z - pos[2]) <= MAP_DZ_MAX_M)
+        # keep a segment when one end is near: a long segment can cross the grid with both ends outside
+        seg = (near[:-1] | near[1:]) & deck[:-1] & deck[1:]
+        if not seg.any():
+            continue
+        keep = np.zeros(len(xy), bool)
+        keep[:-1] |= seg
+        keep[1:] |= seg
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], keep.astype(np.int8), [0]])))
+        for a, b in zip(edges[::2], edges[1::2]):
+            if b - a < 2:
+                continue
+            zz = np.nan_to_num(z[a:b], nan=float(pos[2]))
+            e = world_to_ego(np.concatenate([xy[a:b], zz[:, None]], 1), pos, ego["dir"], ego.get("up"))
+            out.append(MapRoad(e[:, :2], float(p.width_m), None if np.isnan(z[a:b]).all() else e[:, 2]))
+    return out
+
+
 def recording_to_shards(
     root: Path | str,
     out_dir: Path | str,
@@ -271,25 +367,60 @@ def recording_to_shards(
     rgb_cams: Sequence[str] | None = None,
     max_bytes: int = SHARD_MAX_BYTES,
     limit: int | None = None,
+    fresh_cams: Sequence[str] | None = None,
+    max_held_age_s: float | None = MAX_HELD_AGE_S,
+    label_skip_cams: Sequence[str] = UNRELIABLE_DEPTH_CAMS,
+    map_labels: bool = True,
+    roads: Sequence[Any] | None = None,
 ) -> list[Path]:
     """Offline: one recording's loose frames + depth/sem/traffic -> shards.
 
-    A tick is written when every ``rgb_cams`` frame is present; labels use
-    every ``<cam>_depth`` / ``<cam>_sem`` plane recorded on that tick.
+    * Rig: the recording's ``cameras.json``; the yaml ``cams_cfg`` only when it
+      is missing (``meta['rig_source']`` says which).
+    * A tick is written when every ``fresh_cams`` frame (default ``main``) is on
+      it. Other ``rgb_cams`` use their last frame; ``meta['cam_age_s']`` /
+      ``['cam_age_ticks']`` give each frame's age (cam ``t`` minus the fresh
+      cam's ``t``; same-tick cams 0 ticks). A held frame older than
+      ``max_held_age_s`` is left out (``meta['cams_dropped_age']``).
+    * Labels use only the ``<cam>_depth`` / ``<cam>_sem`` planes recorded on that
+      tick (a held plane is from another pose), minus ``label_skip_cams``. A
+      tick with no plane is not written.
+    * ``map_labels``: the map ground layer (``occ_map_labels``) is merged over
+      the whole grid; ``roads`` overrides the road dump resolved from the
+      recording's map. ``meta['map_labels']`` is False when it cannot be built.
     """
+    import logging
+
     from python.data.raw_frames import read_image_file
     from python.data.strip_writer import read_state_jsonl
-    from python.perception.occ_geometry import rig_cams
+    from python.perception.occ_geometry import DEFAULT_GRID
     from python.train.occ_labels import build_occ_labels, vehicles_in_ego
+    from python.train.occ_map_labels import build_map_labels, merge_targets
     from python.train.sensor_aux import read_sem_classes
 
+    log = logging.getLogger(__name__)
     root = Path(root)
-    geo = {c.cam_id: c for c in rig_cams(cams_cfg)}
+    geo, rig_source = recording_rig(root, cams_cfg)
     want = tuple(rgb_cams) if rgb_cams else tuple(geo)
+    fresh = tuple(fresh_cams) if fresh_cams else (tuple(c for c in FRESH_CAMS if c in want) or want[:1])
+    skip = tuple(c for c in label_skip_cams if c in geo)
     sem_classes = read_sem_classes(root)
     rows = read_state_jsonl(root / "state.jsonl")
+    map_name = None
+    if map_labels and roads is None:
+        map_name = recording_map_name(root, rows)
+        if map_name:
+            from python.collect.road_dump import load_road_dump
+            from python.collect.spawn_mix import spawn_roads_path
+
+            path = spawn_roads_path(map_name)
+            roads = load_road_dump(path)[0] if path else None
+        if not roads:
+            log.warning("%s: no road dump for map %r; shards carry camera labels only", root, map_name)
+    nz = DEFAULT_GRID.shape[2]
+    held: dict[str, tuple[int, float | None, np.ndarray]] = {}
     with ShardWriter(out_dir, max_bytes=max_bytes) as w:
-        for row in rows:
+        for k, row in enumerate(rows):
             if limit is not None and w.samples >= int(limit):
                 break
             files = row.get("cams") or {}
@@ -297,17 +428,21 @@ def recording_to_shards(
                 ent = files.get(name)
                 f = ent.get("file") if isinstance(ent, Mapping) else None
                 return (root / f) if f else None
-            imgs = {}
+            def t_of(name: str) -> float | None:
+                ent = files.get(name)
+                t = ent.get("t") if isinstance(ent, Mapping) else None
+                return float(t) if t is not None else (float(row["t"]) if row.get("t") is not None else None)
             for cam in want:
                 p = path_of(cam)
                 img = read_image_file(p) if p else None
-                if img is None:
-                    break
-                imgs[cam] = img
-            if len(imgs) != len(want):
+                if img is not None:
+                    held[cam] = (k, t_of(cam), img)
+            if any(held.get(c, (None,))[0] != k for c in fresh):
                 continue
             planes = {}
             for cam in geo:
+                if cam in skip:
+                    continue
                 dp, sp = path_of(f"{cam}_depth"), path_of(f"{cam}_sem")
                 d = read_image_file(dp) if dp else None
                 if d is None:
@@ -316,13 +451,39 @@ def recording_to_shards(
                 planes[cam] = (d, s)
             if not planes:
                 continue
+            t_ref = held[fresh[0]][1]
+            imgs, age_s, age_ticks, dropped = {}, {}, {}, []
+            for cam in want:
+                if cam not in held:
+                    continue
+                hk, ht, img = held[cam]
+                a = (t_ref - ht) if (t_ref is not None and ht is not None) else None
+                if hk != k and max_held_age_s is not None and (a is None or a > float(max_held_age_s)):
+                    dropped.append(cam)
+                    continue
+                imgs[cam], age_ticks[cam] = img, k - hk
+                age_s[cam] = round(a, 6) if a is not None else None
             tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
             veh = vehicles_in_ego(tags.get("traffic"), row.get("ego"))
             lab = build_occ_labels(planes, geo, sem_classes=sem_classes, vehicles=veh,
                                    rng=np.random.default_rng(int(row.get("i") or 0)))
+            arrays = lab.as_arrays()
             meta = {"t": row.get("t"), "i": row.get("i"), "session": row.get("session"),
-                    "recovery": is_recovery(row), "label_cams": list(lab.cams)}
-            w.write(f"{root.name.replace('.', '_')}_{int(row.get('i') or 0):08d}", imgs, lab.as_arrays(), meta)
+                    "recovery": is_recovery(row), "label_cams": list(lab.cams), "label_cams_skipped": list(skip),
+                    "rig_source": rig_source, "cam_age_s": age_s, "cam_age_ticks": age_ticks,
+                    "cams_dropped_age": dropped, "map_labels": False, "map_name": map_name}
+            near = map_roads_near(roads, row.get("ego")) if (map_labels and roads) else None
+            if near is not None:
+                ml = build_map_labels(near, ground_z=MAP_GROUND_Z)
+                cam_cols = np.unique(np.asarray(arrays["keys"], np.int64) // nz)
+                drv = ml.drivable_keys
+                arrays["keys"], arrays["cls"] = merge_targets(arrays["keys"], arrays["cls"], ml)
+                fr = np.asarray(arrays["free"])
+                if fr.size:  # as in build_occ_labels: no free sample inside a labelled cell
+                    arrays["free"] = fr[~np.isin(DEFAULT_GRID.keys_of(fr), arrays["keys"])]
+                meta.update(map_labels=True, map_drivable=int(drv.size),
+                            map_drivable_beyond_cam=int((~np.isin(drv // nz, cam_cols)).sum()))
+            w.write(f"{root.name.replace('.', '_')}_{int(row.get('i') or 0):08d}", imgs, arrays, meta)
     return w.paths
 
 
@@ -335,14 +496,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="recording (loose frames + depth/sem) -> occupancy tar shards")
     ap.add_argument("recording", type=Path)
     ap.add_argument("out_dir", type=Path)
-    ap.add_argument("--cameras", type=Path, default=Path(__file__).resolve().parents[2] / "config" / "cameras.yaml")
+    ap.add_argument("--cameras", type=Path, default=Path(__file__).resolve().parents[2] / "config" / "cameras.yaml",
+                    help="fallback rig; the recording's cameras.json wins when present")
     ap.add_argument("--rgb-cams", default="", help="comma list; default all 8 rig cams")
     ap.add_argument("--max-mb", type=int, default=SHARD_MAX_BYTES // 2 ** 20)
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--no-map", action="store_true", help="camera labels only (no map ground layer)")
     a = ap.parse_args(argv)
     cfg = yaml.safe_load(a.cameras.read_text(encoding="utf-8"))
     rgb = [c for c in a.rgb_cams.split(",") if c] or None
-    paths = recording_to_shards(a.recording, a.out_dir, cfg, rgb_cams=rgb, max_bytes=a.max_mb * 2 ** 20, limit=a.limit)
+    paths = recording_to_shards(a.recording, a.out_dir, cfg, rgb_cams=rgb, max_bytes=a.max_mb * 2 ** 20, limit=a.limit,
+                                map_labels=not a.no_map)
     n = sum(len(_scan_index(p)) for p in paths) if paths else 0
     print(json.dumps({"shards": [str(p) for p in paths], "samples": n}))
     return 0 if paths else 1

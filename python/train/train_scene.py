@@ -2833,6 +2833,11 @@ def train_directory(
             if _k in _new:
                 _orig[_k] = _new[_k]
     print(f"[GVD] traffic-sync: {dict(sorted(traffic_sync_counts.items()))}", flush=True)
+    from python.train.traffic_sync import describe_mask, mask_summary
+
+    traffic_mask = mask_summary(state_rows)  # per clip: objects-term masked rows and their share
+    for _line in describe_mask(traffic_mask):
+        print(_line, flush=True)
     from python.train.event_mask import drop_masked, mask_file_sources, selection_line
 
     # Mask files are read on the full recording rows, before any frame is

@@ -195,7 +195,9 @@ def check_labeler_never_extrapolates() -> None:
     out, _ = sync_traffic_rows(rows)
     assert out[0]["traffic_sync"]["status"] == "unsynced" and out[5]["traffic_sync"]["status"] == "unsynced"
     assert out[0]["objects_label_unsafe"] == "traffic_unsynced"
-    assert float(traffic_object_labels(out[0])["objects_known"]) == 0.0
+    assert out[5]["objects_label_unsafe"] == "traffic_unsynced"
+    assert float(traffic_object_labels(out[0])["objects_known"]) == 0.0  # before the first sample
+    assert float(traffic_object_labels(out[5])["objects_known"]) == 0.0  # after the last sample
     g, _ = sync_traffic_rows(gap)
     assert g[3]["traffic_sync"]["status"] == "unsynced", g[3]["traffic_sync"]  # i=4, stamp in (0.3, 0.4)
     # A car seen in only one of the two samples is not guessed.
@@ -246,6 +248,78 @@ def check_null_traffic_is_unknown_not_empty() -> None:
     assert float(l_empty["total"]) > 0.0          # a real empty sample still teaches "no cars"
 
 
+def check_offtick_brake_lights_masked_not_off() -> None:
+    """Skeptic 1: a 2 Hz lamp-cadence row's null brake_lights is masked, never a 0/'off' target."""
+    import torch
+
+    import python.collect.recorder_v4 as collect  # the collector imports with_brake_lights from here per run
+    from python.train.scene_net import N_OBJECTS, OBJECT_CLASSES, OBJECT_FEAT, ScenePrediction, scene_loss
+    from python.train.vehicle_labels import traffic_object_labels
+
+    real = collect.with_brake_lights
+    calls = {"n": 0}
+
+    def _lamp_on(cars, bng):  # a connected car whose lamp reads 1 on lamp ticks
+        calls["n"] += 1
+        return [{**c, "brake_lights": 1.0} for c in cars]
+
+    collect.with_brake_lights = _lamp_on
+    try:
+        rows, _n, _g, _t = _run_fake(stop_after=12, wire=False)
+    finally:
+        collect.with_brake_lights = real
+    lamps = [r["traffic"][0]["brake_lights"] for r in rows]
+    on, null = lamps.count(1.0), lamps.count(None)
+    print(f"  lamps: lamp ticks={on} off-cadence null={null} of {len(rows)} (lookups={calls['n']})")
+    assert on == calls["n"] >= 1 and null >= 1 and on + null == len(rows), lamps  # never 0 / False
+    ego = {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}
+    for lamp in (None, 1.0):
+        row = {"ego": ego, "traffic": [{**rows[0]["traffic"][0], "pos": [0.0, 20.0, 0.5], "brake_lights": lamp}]}
+        lab = traffic_object_labels(row, brake_light_head=True)
+        if lamp is None:
+            assert float(lab["brake_lights_valid"][0]) == 0.0 and math.isnan(float(lab["brake_lights"][0])), lab
+        else:
+            assert float(lab["brake_lights_valid"][0]) == 1.0 and float(lab["brake_lights"][0]) == 1.0
+    # scene_loss never reads the lamp channel: a masked NaN lamp cannot become a target or a NaN loss.
+    pred = ScenePrediction(
+        lanes=torch.zeros(4, 10, 2), lane_valid=torch.full((4,), 0.5), curbs=torch.zeros(2, 10, 2),
+        curb_valid=torch.full((2,), 0.5), objects=torch.zeros(N_OBJECTS, OBJECT_FEAT),
+        object_class=torch.zeros(N_OBJECTS, len(OBJECT_CLASSES)), object_valid=torch.full((N_OBJECTS,), 0.5),
+        signs=torch.zeros(8, 4), sign_class=torch.zeros(8, 4), sign_state=torch.zeros(8, 4), sign_valid=torch.zeros(8))
+    row = {"ego": ego, "traffic": [{**rows[0]["traffic"][0], "pos": [0.0, 20.0, 0.5], "brake_lights": None}]}
+    lab = traffic_object_labels(row, brake_light_head=True)
+    off = dict(lab, brake_lights=np.zeros_like(lab["brake_lights"]), brake_lights_valid=np.ones_like(lab["brake_lights"]))
+    a = scene_loss(pred, {k: torch.as_tensor(v) for k, v in lab.items()}, ("objects",))["total"]
+    b = scene_loss(pred, {k: torch.as_tensor(v) for k, v in off.items()}, ("objects",))["total"]
+    assert math.isfinite(float(a)) and float(a) == float(b), (float(a), float(b))
+
+
+def check_mask_summary_per_clip() -> None:
+    """Skeptic 3: masked objects rows are counted per clip with their share, so a silent mask is visible."""
+    from python.train.traffic_sync import describe_mask, mask_summary, sync_traffic_rows
+
+    a = _clip()
+    for r in a:
+        r["source"] = "clipA"
+    a[2]["traffic"] = None
+    a[0]["cams"]["main"]["cap_est"] = -0.05  # before the first sample: unsynced
+    b = _clip(4)
+    for r in b:
+        r["source"] = "clipB"
+        r["cams"]["main"].pop("cap_est")
+    c = [{"i": 0, "source": "clipC", "ego": {"pos": [0, 0, 0], "dir": [0, 1, 0]}}]  # no traffic key
+    rows, _ = sync_traffic_rows(a + b + c)
+    summ = mask_summary(rows)
+    lines = describe_mask(summ)
+    print("\n".join("  " + x for x in lines))
+    # clipA: row0 unsynced; null row 2 -> rows 2 and 3 have no bracket (row 2's own image, row 3's stamp needs row 2).
+    assert summ["clipA"]["rows"] == 6 and summ["clipA"]["objects_masked"] == 3, summ["clipA"]
+    assert summ["clipA"]["masked_share"] == 0.5 and summ["clipA"]["status"]["unsynced"] == 3, summ["clipA"]
+    assert summ["clipB"] == {"rows": 4, "objects_masked": 0, "status": {"unstamped": 4}, "masked_share": 0.0}
+    assert summ["clipC"]["status"] == {"absent": 1} and summ["clipC"]["objects_masked"] == 0
+    assert len(lines) == 3 and "clip=clipA rows=6 objects_masked=3 share=50.0%" in lines[0], lines
+
+
 CHECKS = [
     check_recorder_traffic_every_tick,
     check_recorder_traffic_same_frame_as_ego,
@@ -253,6 +327,8 @@ CHECKS = [
     check_labeler_one_clock_no_offset,
     check_labeler_never_extrapolates,
     check_null_traffic_is_unknown_not_empty,
+    check_offtick_brake_lights_masked_not_off,
+    check_mask_summary_per_clip,
 ]
 
 

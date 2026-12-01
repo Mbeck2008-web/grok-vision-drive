@@ -239,3 +239,42 @@ def objects_known(row: Mapping[str, Any]) -> bool:
         return sync.get("status") in ("synced", "unstamped")
     field = traffic_field(row)
     return field == _ABSENT or isinstance(field, list)
+
+
+def clip_key(row: Mapping[str, Any]) -> str:
+    """The recording a row came from: multi-root ``source``, else ``source_root``, else one root."""
+    for key in ("source", "source_root"):
+        if row.get(key) not in (None, ""):
+            return str(row[key])
+    return "<root>"
+
+
+def mask_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per clip: rows, rows whose objects term is masked, their share, and the status counts.
+
+    Rows without a traffic key are not counted as masked (their objects come from tech, if any).
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        c = out.setdefault(clip_key(row), {"rows": 0, "objects_masked": 0, "status": {}})
+        c["rows"] += 1
+        sync = row.get("traffic_sync")
+        status = sync.get("status") if isinstance(sync, Mapping) else "absent"
+        c["status"][status] = c["status"].get(status, 0) + 1
+        if row.get("objects_label_unsafe"):
+            c["objects_masked"] += 1
+    for c in out.values():
+        c["masked_share"] = round(c["objects_masked"] / c["rows"], 4) if c["rows"] else 0.0
+    return out
+
+
+def describe_mask(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """One log line per clip (the loader prints these)."""
+    lines = []
+    for clip in sorted(summary):
+        c = summary[clip]
+        st = ",".join(f"{k}={v}" for k, v in sorted(c["status"].items()))
+        lines.append(f"[GVD] traffic-sync clip={clip} rows={c['rows']} objects_masked={c['objects_masked']} "
+                     f"share={c['masked_share']:.1%} {st}")
+    return lines
+

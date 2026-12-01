@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -182,25 +184,43 @@ def default_state(**overrides: Any) -> dict[str, Any]:
     st.update(overrides)
     return st
 
+# #143: retry budget per write. The tick writes cmd + state + sensors, so three failing
+# writes must stay well inside the heartbeat period P = 66.7 ms.
+ATOMIC_WRITE_BUDGET_S = 0.010
+
+
 def atomic_write_json(p: Path, payload: Any, *, indent: int | None = 2, attempts: int = 6) -> bool:
     """Write JSON via tmp + replace so GELua never reads a half-written file.
 
     On Windows `replace` fails with PermissionError while Lua has the target open for
     reading (it polls gvd_cmd.json at 20 Hz), so retry briefly instead of crashing the
-    supervisor. Returns False when the tick had to be skipped.
+    supervisor. Retries stop at ATOMIC_WRITE_BUDGET_S and never sleep after the last
+    attempt. An OS error returns False (the tick skips that write) and removes the tmp.
+    The tmp name is per process and thread, so two writers on one target never share it.
     """
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
     text = json.dumps(payload, indent=indent)
-    for i in range(max(1, attempts)):
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            tmp.replace(p)
-            return True
-        except PermissionError:
-            time.sleep(0.002 * (i + 1))
-        except OSError:
-            time.sleep(0.002 * (i + 1))
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    deadline = time.monotonic() + ATOMIC_WRITE_BUDGET_S
+    n = max(1, attempts)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        for i in range(n):
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                tmp.replace(p)
+                return True
+            except OSError:  # includes PermissionError
+                pass
+            left = deadline - time.monotonic()
+            if i == n - 1 or left <= 0:
+                break
+            time.sleep(min(0.002 * (i + 1), left))
+    except OSError:
+        pass
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
     return False
 
 

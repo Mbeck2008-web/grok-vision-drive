@@ -7,7 +7,10 @@ and ``masked_cross_paint``) runs inside the live tick with ``--drive-log-gt``
 nearest-first search over the whole 125 m window per call and filled per-segment
 join / stack geometry on first use: on west_coast_usa's road network as paint
 (Skeptic's probe) p99 238 ms, max 4.1 s per call. The gate now builds that
-geometry at load and bounds the search (``_DECK_WORK_MAX``).
+geometry at load and bounds the search for the LIVE caller only: ``PaintLaneGt`` builds
+``PaintedLanes(decals, deck_work_max=_DECK_WORK_MAX)``; every offline labeller builds
+``PaintedLanes(decals)`` and runs exact (r4 Fix 3: a global budget dropped real stop bars in
+label_stoplines). A capped call sets ``last_deck_capped`` (the result is incomplete).
 
 Real network subset: every west_coast_usa road with an edge in a 500 m box around
 its densest paint (cell (10, 36): 12.8k segments in one window), both edges as
@@ -22,9 +25,18 @@ Checks:
 - same masks as the reference: the ca5cb5e algorithm (per-segment joins,
   CONFLICT_CELL_M cells, Dijkstra over the window), written out here, on real
   dense / spiral / garage poses.
+- stop / cross under the budget (r4 Fix 2): on stacked scenes at every budget, stop_lines_ahead /
+  masked_cross_paint are a subset of the exact result with no other-deck bar, an uncapped call is
+  exact, and a capped call is flagged.
+- budget scope (r4 Fix 3): offline default is exact (even if the live constant were 0);
+  label_stoplines on the real-network case where the live budget loses stop bars writes the exact
+  bars; a capped label row is marked incomplete; the live caller (PaintLaneGt) passes the budget and
+  withholds a capped tick's label.
 P6 (hypothesis): random scenes (ego road with a ramp, up to 3 decks -12..12 m off it at any
    angle, random paint): without the budget the mask is the reference's; with any budget it is a
    subset of it and no two kept segments are stacked.
+P7 (hypothesis): the same scenes plus stop bars / cross stripes on any deck, any budget 0..400:
+   stop / cross are a subset of the exact result, and equal to it when the call is not flagged capped.
 """
 from __future__ import annotations
 
@@ -58,6 +70,7 @@ WCUSA = ROOT / "tests" / "fixtures" / "roads" / "west_coast_usa.json.gz"
 BOX = (262.0, 912.0, 250.0)  # centre x, y and half size, m
 P99_MS, MAX_MS = 100.0, 250.0
 NO_BUDGET = 10 ** 12
+NORTH = (0.0, 1.0, 0.0)
 
 
 def _decal(points, material="line_white"):
@@ -103,7 +116,7 @@ def _subset():
         if any(abs(e["middle"][0] - cx) <= half and abs(e["middle"][1] - cy) <= half for e in ed):
             paint += _edge_paint(ed)
             roads.append((rid, ed))
-    lanes = PaintedLanes(paint)
+    lanes = PaintedLanes(paint, deck_work_max=pl._DECK_WORK_MAX)  # the live caller's budget
     roads.sort(key=lambda x: (-len(x[1]), x[0]))
     poses = [((m[0], m[1], m[2] + 0.25), d) for _rid, ed in roads[:12] for _i, m, d in _poses(ed)
              if abs(m[0] - cx) <= half and abs(m[1] - cy) <= half]
@@ -128,16 +141,16 @@ def _window(lanes, pos):
 
 
 def _mask(lanes, pos, budget=None):
+    """Gate mask over the window; ``budget`` None: the instance's own, else that work budget for this call."""
     idx = _window(lanes, pos)
-    old = getattr(pl, "_DECK_WORK_MAX", None)
+    old = lanes.deck_work_max
     if budget is not None:
-        pl._DECK_WORK_MAX = budget
+        lanes.deck_work_max = budget
     try:
         lanes._last_deck = None
         return idx, lanes._ego_deck(idx, pos)
     finally:
-        if budget is not None:
-            pl._DECK_WORK_MAX = old
+        lanes.deck_work_max = old
 
 
 class _Reference:
@@ -253,7 +266,7 @@ def check_cost_real_network() -> None:
         skip_check("paint_cost_real", "west_coast_usa road fixture missing")
         return
     lanes, poses = sub
-    budget = getattr(pl, "_DECK_WORK_MAX", None)
+    budget = lanes.deck_work_max
     deg = int(np.diff(lanes._jptr).max(initial=0) + np.diff(lanes._sptr).max(initial=0)) + 2 if budget else 0
     ts, over = [], []
     lanes._last_deck = None
@@ -269,7 +282,7 @@ def check_cost_real_network() -> None:
     print(f"  {len(lanes.segs)} segs, {len(poses)} poses: p50 {np.median(t):.1f} p99 {p99:.1f} max {t.max():.1f} ms;"
           f" >100 ms {(t > 100).sum()}, >250 ms {(t > 250).sum()}", flush=True)
     assert p99 <= P99_MS and t.max() <= MAX_MS, f"per-call p99 {p99:.0f} ms (<= {P99_MS:.0f}), max {t.max():.0f} ms (<= {MAX_MS:.0f})"
-    assert budget is not None, "the deck gate has no per-call budget (_DECK_WORK_MAX)"
+    assert budget == pl._DECK_WORK_MAX, "the live deck gate has no per-call budget (_DECK_WORK_MAX)"
     assert not over, f"{len(over)} calls over the work budget, e.g. {over[:2]}"
 
 
@@ -282,16 +295,17 @@ def check_budget_keeps_lanes_only_drops() -> None:
     lanes, poses = sub
     bad, capped = [], 0
     for p, d in poses[::5]:
-        old = getattr(pl, "_DECK_WORK_MAX", None)
+        old = lanes.deck_work_max
         lanes._last_deck = None
         got = lanes.lane_at(p, d)
-        capped += old is not None and lanes.last_deck_work >= old
-        pl._DECK_WORK_MAX = NO_BUDGET
+        capped += lanes.last_deck_capped
+        lanes.deck_work_max = None
         try:
             lanes._last_deck = None
             want = lanes.lane_at(p, d)
+            assert not lanes.last_deck_capped
         finally:
-            pl._DECK_WORK_MAX = old
+            lanes.deck_work_max = old
         _idx, a = _mask(lanes, p)
         _idx, b = _mask(lanes, p, NO_BUDGET)
         if got != want or (a & ~b).any():
@@ -315,7 +329,7 @@ def check_matches_reference_real() -> None:
             e = (net.get(f"{rid}.0") or net.get(rid))["edges"]
             paint += _edge_paint(e)
             poses += [(m[0], m[1], m[2] + h) for _i, m, _d in _poses(e, every=7) for h in (0.11, 0.42)]
-        lanes = PaintedLanes(paint)
+        lanes = PaintedLanes(paint, deck_work_max=pl._DECK_WORK_MAX)
         cases += [(lanes, p) for p in poses]
     refs: dict = {}
     bad = []
@@ -358,8 +372,213 @@ def check_rule_edges_match_reference() -> None:
     assert not bad, f"{len(bad)} rule edges differ from the reference, e.g. {bad[:3]}"
 
 
+# ------------------------------------------------------------ stop / cross under the budget, budget scope (r4)
+
+
+def _key(bars):
+    return sorted((round(b["y_m"], 2), round(b["x0"], 2), round(b["x1"], 2)) for b in bars)
+
+
+def _bar(y0, y1, z, x=3.0):
+    """Paint across the car at y0 (x=-x) .. y1 (x=+x): a stop bar (y0 == y1) or a ~56 deg stripe (y1 = y0 + 4)."""
+    return _decal([(-x, y0, z), (x, y1, z)])
+
+
+def _capped_scenes():
+    """(paint, pos, other-deck bar ys). Ego lane +-1.75 at z=0 (or 20% grade); another deck dz off it, either
+    the same lane over the car (seeds stacked) or only over y >= 30 (seeds clear, far paint stacked); stop
+    bars and cross stripes on both decks."""
+    out = []
+    for dz in (3.0, -3.0, 6.0):
+        for grade in (0.0, 0.2):
+            for far in (False, True):
+                z = (lambda g: (lambda y: g * y))(grade)
+                y0 = 30.0 if far else -20.0
+                paint = [_decal([(x, y, z(y)) for y in range(-20, 81, 5)]) for x in (-1.75, 1.75)]
+                paint += [_decal([(x, y, z(y) + dz) for y in range(int(y0), 81, 5)]) for x in (-1.75, 1.75)]
+                other = (52.0, 62.0) if far else (20.0, 30.0)
+                paint += [_bar(other[0], other[0], z(other[0]) + dz), _bar(other[1], other[1] + 4.0, z(other[1]) + dz)]
+                paint += [_bar(12.0, 12.0, z(12.0)), _bar(40.0, 44.0, z(42.0))]
+                out.append((paint, (0.0, 0.0, 0.25), (other[0], other[1] + 2.0)))
+    return out
+
+
+def check_capped_stop_cross_subset_flagged() -> None:
+    """r4 Fix 2: at budgets 0..39, ~80 steps up to the exact work and work-2..work+1, on stacked scenes: stop_lines_ahead / masked_cross_paint are a
+    subset of the exact (no budget) result, never hold the other deck's bar / stripe, equal it when the call is not
+    flagged capped; capped calls happen and their ungated paint would hold the other deck's bar (the check is live).
+    Kills r4 Q3 / Q4 (capped -> ungated)."""
+    bad, n_capped, live = [], 0, 0
+    for paint, pos, other_ys in _capped_scenes():
+        exact = PaintedLanes(paint)
+        e_stop, e_cross = _key(exact.stop_lines_ahead(pos, NORTH)), _key(exact.masked_cross_paint(pos, NORTH))
+        work = exact.last_deck_work
+        assert not exact.last_deck_capped
+        if any(abs(b[0] - y) < 1.0 for b in e_stop + e_cross for y in other_ys):
+            bad.append(("exact holds the other deck", pos, e_stop, e_cross))
+        lanes = PaintedLanes(paint, deck_work_max=0)
+        raw = PaintedLanes(paint)
+        raw_other = any(abs(b[0] - y) < 1.0 for b in _key(raw.stop_lines_ahead(pos, NORTH, z_max_m=None))
+                        for y in other_ys)
+        budgets = sorted({*range(0, 40), *range(0, work + 3, max(1, work // 80)), work - 2, work - 1, work, work + 1})
+        for budget in budgets:
+            lanes.deck_work_max, lanes._last_deck = budget, None
+            stop = _key(lanes.stop_lines_ahead(pos, NORTH))
+            capped_s = lanes.last_deck_capped
+            cross = _key(lanes.masked_cross_paint(pos, NORTH))
+            capped = lanes.last_deck_capped
+            if capped != capped_s:
+                bad.append(("flag differs between the two calls at one pose", budget))
+            if not set(stop) <= set(e_stop) or not set(cross) <= set(e_cross):
+                bad.append(("not a subset", budget, stop, e_stop, cross, e_cross))
+            if any(abs(b[0] - y) < 1.0 for b in stop + cross for y in other_ys):
+                bad.append(("other deck's bar", budget, stop, cross))
+            if not capped and (stop != e_stop or cross != e_cross):
+                bad.append(("unflagged but not exact", budget, stop, e_stop, cross, e_cross))
+            if capped:
+                n_capped += 1
+                live += raw_other
+    print(f"  {len(_capped_scenes())} scenes, {n_capped} capped calls, {live} with the other deck's bar ungated",
+          flush=True)
+    assert not bad, f"{len(bad)} budget cases wrong, e.g. {bad[:3]}"
+    assert n_capped >= 20 and live >= 20, (n_capped, live)
+
+
+# Skeptic's r4 q2 rows: whole wcusa network as paint, the live budget drops these stop bars (logs/q2_net.txt).
+NET_CASE = (-718.7, 742.3, 150.0)  # centre x, y; half size of the road box, m
+
+
+def _net_case():
+    net = _net()
+    if net is None:
+        return None
+    cx, cy, half = NET_CASE
+    paint, roads = [], []
+    for rid in sorted(net):
+        r = net[rid]
+        ed = r.get("edges") if isinstance(r, dict) else None
+        if ed and len(ed) >= 2 and any(abs(e["middle"][0] - cx) <= half and abs(e["middle"][1] - cy) <= half
+                                       for e in ed):
+            paint += _edge_paint(ed)
+            roads.append(ed)
+    poses = [((m[0], m[1], m[2] + 0.25), d) for ed in roads for _i, m, d in _poses(ed)
+             if abs(m[0] - cx) <= 40.0 and abs(m[1] - cy) <= 40.0]
+    return paint, poses
+
+
+def check_offline_default_exact_even_if_live_budget_zero() -> None:
+    """r4 Fix 3: an offline PaintedLanes(decals) never reads the live budget: with _DECK_WORK_MAX forced to 0 it
+    still gives the exact stop / cross / lanes and never flags; the live budget is opt-in per instance."""
+    old = pl._DECK_WORK_MAX
+    bad = []
+    try:
+        for paint, pos, _ys in _capped_scenes():
+            want = PaintedLanes(paint)
+            w = (_key(want.stop_lines_ahead(pos, NORTH)), _key(want.masked_cross_paint(pos, NORTH)),
+                 want.lane_at(pos, NORTH))
+            pl._DECK_WORK_MAX = 0
+            got = PaintedLanes(paint)
+            g = (_key(got.stop_lines_ahead(pos, NORTH)), _key(got.masked_cross_paint(pos, NORTH)),
+                 got.lane_at(pos, NORTH))
+            pl._DECK_WORK_MAX = old
+            if got.deck_work_max is not None or got.last_deck_capped or g != w:
+                bad.append((pos, got.deck_work_max, g, w))
+    finally:
+        pl._DECK_WORK_MAX = old
+    assert not bad, f"offline default read the live budget: {bad[:2]}"
+    for v in (-1, 1.5, True, "8"):
+        try:
+            PaintedLanes([], deck_work_max=v)
+        except (ValueError, TypeError):
+            continue
+        raise AssertionError(f"deck_work_max={v!r} accepted")
+
+
+def check_label_stoplines_exact_on_capped_case() -> None:
+    """r4 Fix 3: on the real-network case where the live budget drops stop bars (Skeptic's q2 rows, e.g. the bar
+    at 18.75 m from (-718.7, 742.3, 84.5)), scripts/label_stoplines.py writes the exact bars on every pose and no
+    row is marked incomplete; the same rows labelled with a budgeted paint are marked incomplete."""
+    import tempfile
+
+    import label_stoplines
+
+    case = _net_case()
+    if case is None:
+        skip_check("paint_cost_label_stoplines", "west_coast_usa road fixture missing")
+        return
+    paint, poses = case
+    exact = PaintedLanes(paint)
+    live = PaintedLanes(paint, deck_work_max=pl._DECK_WORK_MAX)
+    lost, flagged, unflagged_lost = 0, 0, 0
+    rows = []
+    for t, (p, d) in enumerate(poses):
+        row = {"t": t, "map": "west_coast_usa", "pos": list(p), "dir": list(d)}
+        rows.append(row)
+        want = label_stoplines.label_row(exact, row)
+        got = label_stoplines.label_row(live, row)
+        assert "incomplete" not in want, want
+        if _key(got["bars"]) != _key(want["bars"]):
+            lost += 1
+            unflagged_lost += "incomplete" not in got
+            assert set(_key(got["bars"])) <= set(_key(want["bars"])), (p, got, want)
+        flagged += "incomplete" in got
+    assert lost >= 1, "the case no longer loses a bar under the live budget (fixture changed?)"
+    assert unflagged_lost == 0, f"{unflagged_lost} budgeted rows lost bars without being marked incomplete"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        (root / "decals.json").write_text(json.dumps(paint), encoding="utf-8")
+        assert label_stoplines.main([str(root), "--decals", str(root / "decals.json")]) == 0
+        out = [json.loads(x) for x in (root / "stoplines.jsonl").read_text(encoding="utf-8").splitlines() if x]
+    assert len(out) == len(rows)
+    bad = [(r["t"], o) for r, o in zip(rows, out)
+           if "incomplete" in o or o["bars"] != label_stoplines.label_row(exact, r)["bars"]]
+    print(f"  {len(poses)} poses, {lost} lose bars under the live budget ({flagged} rows flagged), writer exact",
+          flush=True)
+    assert not bad, f"{len(bad)} written rows are not the exact labels, e.g. {bad[:2]}"
+
+
+def check_live_caller_budgeted_and_withholds_capped() -> None:
+    """r4 Fix 3: the live caller (drive_log.PaintLaneGt, run_vision's tick with --drive-log-gt) loads the paint with
+    deck_work_max=_DECK_WORK_MAX; a tick whose gate hit the budget logs no label (None, counted), never a label
+    from incomplete paint; the same tick unbudgeted logs the exact label."""
+    import types
+
+    from python.collect import road_loader
+    from python.debug import drive_log, gt_logger
+
+    paint = [_decal([(x, y, 0.0) for y in range(-20, 81, 5)]) for x in (-1.75, 1.75)]
+    paint += [_decal([(x, y, 3.0) for y in range(30, 81, 5)]) for x in (-1.75, 1.75)]
+    saved = (pl.load_painted_decals, gt_logger.current_level, road_loader.current_level)
+    try:
+        pl.load_painted_decals = lambda level, roads=None: paint
+        gt_logger.current_level = road_loader.current_level = lambda bng: "west_coast_usa"
+        gt = drive_log.PaintLaneGt()
+        gt.load(object())
+    finally:
+        pl.load_painted_decals, gt_logger.current_level, road_loader.current_level = saved
+    assert gt._paint is not None and gt._paint.deck_work_max == pl._DECK_WORK_MAX, gt._paint
+    vd = types.SimpleNamespace(pos=(0.0, 0.0, 0.25), dir=NORTH, model="")
+    exact = drive_log.PaintLaneGt(painted=PaintedLanes(paint))
+    want, _ = exact.sample(vd)
+    assert want is not None and exact.capped_ticks == 0, want
+    for budget in (0, 1, 2, 5):
+        capped = drive_log.PaintLaneGt(painted=PaintedLanes(paint, deck_work_max=budget))
+        got, _ = capped.sample(vd)
+        assert capped._paint.last_deck_capped, budget
+        # The withheld value: the incomplete paint does give a centre here, so None is the flag, not a miss.
+        raw = drive_log.lane_x_8m_from_paint(PaintedLanes(paint, deck_work_max=budget), vd.pos, vd.dir)
+        assert raw is not None, (budget, raw)
+        assert got is None and capped.capped_ticks == 1, (budget, got)
+    roomy = drive_log.PaintLaneGt(painted=PaintedLanes(paint, deck_work_max=pl._DECK_WORK_MAX))
+    got, _ = roomy.sample(vd)
+    assert got == want and roomy.capped_ticks == 0, (got, want)
+
+
 CHECKS = [check_cost_real_network, check_budget_keeps_lanes_only_drops, check_matches_reference_real,
-          check_rule_edges_match_reference]
+          check_rule_edges_match_reference, check_capped_stop_cross_subset_flagged,
+          check_offline_default_exact_even_if_live_budget_zero, check_label_stoplines_exact_on_capped_case,
+          check_live_caller_budgeted_and_withholds_capped]
 PROPS: list = []
 
 # ------------------------------------------------------------ properties (hypothesis)
@@ -398,7 +617,25 @@ if given is not None:
         assert not (small & ~want).any()
         assert _no_stacked_pair(lanes, idx, small)
 
-    PROPS = [prop_p6_matches_reference]
+    @SET
+    @given(grade=st.floats(-0.2, 0.2), ramp_at=st.floats(-20.0, 60.0),
+           decks=st.lists(st.tuples(st.floats(-12.0, 12.0), st.floats(-6.0, 6.0), st.floats(0.0, 90.0)), max_size=3),
+           bars=st.lists(st.tuples(st.floats(-1.0, 70.0), st.sampled_from((0.0, 4.0)), st.floats(-12.0, 12.0)),
+                         min_size=1, max_size=4),
+           x=st.floats(-6.0, 6.0), y=st.floats(-30.0, 40.0), h=st.floats(0.0, 0.42),
+           budget=st.integers(0, 400))
+    def prop_p7_capped_stop_cross_subset(grade, ramp_at, decks, bars, x, y, h, budget):
+        paint = _scene(grade, decks, ramp_at, [])
+        paint += [_bar(by, by + rise, dz + grade * min(by, ramp_at)) for by, rise, dz in bars]
+        pos = (x, y, grade * min(y, ramp_at) + h)
+        exact, lanes = PaintedLanes(paint), PaintedLanes(paint, deck_work_max=budget)
+        e_stop, e_cross = _key(exact.stop_lines_ahead(pos, NORTH)), _key(exact.masked_cross_paint(pos, NORTH))
+        stop, cross = _key(lanes.stop_lines_ahead(pos, NORTH)), _key(lanes.masked_cross_paint(pos, NORTH))
+        assert set(stop) <= set(e_stop) and set(cross) <= set(e_cross), (stop, e_stop, cross, e_cross)
+        if not lanes.last_deck_capped:
+            assert stop == e_stop and cross == e_cross, (stop, e_stop, cross, e_cross)
+
+    PROPS = [prop_p6_matches_reference, prop_p7_capped_stop_cross_subset]
 
 
 def main() -> None:

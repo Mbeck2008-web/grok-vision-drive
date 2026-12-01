@@ -28,12 +28,22 @@ def _pose(row: dict[str, Any]) -> tuple[Any, Any] | None:
 
 
 def label_row(paint: PaintedLanes, row: dict[str, Any]) -> dict[str, Any]:
+    """Bars at one state row. ``main`` builds the paint exact (no deck-gate budget). A paint
+    built with a budget (``deck_work_max``) that hit it marks the row ``incomplete``: its bars
+    may be missing ones, so "no bar" there is not a label."""
     pose = _pose(row)
     bars: list[dict[str, Any]] = []
+    capped = False
     if pose is not None:
         pos, direction = pose
-        bars = paint.stop_lines_ahead(pos, direction) + paint.masked_cross_paint(pos, direction)
-    return {"t": row.get("t"), "map": row.get("map"), "bars": bars}
+        bars = paint.stop_lines_ahead(pos, direction)
+        capped = bool(getattr(paint, "last_deck_capped", False))
+        bars += paint.masked_cross_paint(pos, direction)
+        capped = capped or bool(getattr(paint, "last_deck_capped", False))
+    out: dict[str, Any] = {"t": row.get("t"), "map": row.get("map"), "bars": bars}
+    if capped:
+        out["incomplete"] = "deck_gate_capped"
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -58,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         print("label_stoplines: --decals is required (level-zip path is a later hook)", flush=True)
         return 2
     decals = json.loads(Path(args.decals).read_text(encoding="utf-8"))
-    paint = PaintedLanes(decals)
+    paint = PaintedLanes(decals)  # exact deck gate: offline, no tick to protect (#291)
     with state.open(encoding="utf-8") as fh, out.open("w", encoding="utf-8") as dest:
         for line in fh:
             line = line.strip()

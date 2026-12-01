@@ -181,6 +181,8 @@ class PaintLaneGt:
         self._prev: tuple[float, float] | None = None
         self._level_try = 0.0
         self._noted = False
+        # Ticks whose label was withheld because the bounded deck gate hit its budget.
+        self.capped_ticks = 0
         if painted is not None:
             from python.debug.painted_lanes import LaneTracker
 
@@ -206,6 +208,11 @@ class PaintLaneGt:
 
         ``bng`` and ``socket_busy`` are accepted so a caller can pass the
         live session, and ignored: paint was loaded by ``load``.
+
+        The paint's deck gate is bounded per call here (live tick). A call
+        that hit the bound (``last_deck_capped``) may be missing paint, so its
+        label is incomplete: it is withheld as a miss (``None``) and counted
+        in ``capped_ticks``, never written as a complete label.
         """
         del bng, socket_busy
         self._resolve_offset(vdata)
@@ -226,6 +233,9 @@ class PaintLaneGt:
             origin=ORIGIN_CENTRELINE if self._centreline else ORIGIN_REF_NODE,
             ref_right_of_origin_m=float(self._ref_right),
         )
+        if got is not None and bool(getattr(self._paint, "last_deck_capped", False)):
+            self.capped_ticks += 1
+            return None, label
         return got, label
 
     def _maybe_reset(self, pos: Any) -> None:
@@ -271,7 +281,7 @@ class PaintLaneGt:
             # current_level is re-exported by gt_logger. road_loader stays
             # imported only by gt_logger and level_session.
             from python.debug.gt_logger import current_level
-            from python.debug.painted_lanes import LaneTracker, PaintedLanes, load_painted_decals
+            from python.debug.painted_lanes import _DECK_WORK_MAX, LaneTracker, PaintedLanes, load_painted_decals
 
             level = current_level(bng) or ""
             if not level:
@@ -284,7 +294,9 @@ class PaintLaneGt:
                     roads = roads_dir()
             except Exception:
                 roads = None
-            paint = PaintedLanes(load_painted_decals(level, roads))
+            # The live tick is the one caller that bounds the deck gate (#291); a capped call is
+            # withheld in ``sample`` (no label), never logged as a complete one.
+            paint = PaintedLanes(load_painted_decals(level, roads), deck_work_max=_DECK_WORK_MAX)
         except Exception as exc:
             if not self._noted:
                 print(f"[GVD] drive-log GT paint: {exc}", flush=True)

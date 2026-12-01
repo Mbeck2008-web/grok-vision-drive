@@ -335,6 +335,151 @@ def check_garage_890825_vs_890810() -> None:
     assert not bad, f"{len(bad)} of {n} garage poses differ from 890825 alone, e.g. {bad[:2]}"
 
 
+# ------------------------------------------------------------ stop / cross paint on stacked decks (#291 r4 Fix 1)
+
+
+def _bar_key(bars):
+    return sorted((round(b["y_m"], 2), round(b["x0"], 2), round(b["x1"], 2)) for b in bars)
+
+
+def _stop_cross_scene(dz, grade=0.0):
+    """Skeptic's r4 counterexample, generalised: the ego lane (+-1.75) at ``grade``, the same lane ``dz`` above
+    / below; on the OTHER deck only, a stop bar at y=20 and a ~56 deg cross stripe at y=30..34; on the EGO deck
+    only, a stop bar at y=12 and a ~56 deg cross stripe at y=40..44."""
+    z = lambda y: grade * y  # noqa: E731
+    out = _pair(z, y0=-20.0, y1=60.0) + _pair(lambda y: z(y) + dz, y0=-20.0, y1=60.0)
+    out += [_decal([(-3.0, 20.0, z(20.0) + dz), (3.0, 20.0, z(20.0) + dz)]),
+            _decal([(-3.0, 30.0, z(30.0) + dz), (3.0, 34.0, z(34.0) + dz)])]
+    out += [_decal([(-3.0, 12.0, z(12.0)), (3.0, 12.0, z(12.0))]),
+            _decal([(-3.0, 40.0, z(40.0)), (3.0, 44.0, z(44.0))])]
+    return out
+
+
+def check_stop_cross_other_deck_dropped() -> None:
+    """stop_lines_ahead / masked_cross_paint are deck-gated: a stop bar / cross stripe on a deck 2.5-6 m above or
+    below the ego's road (same lane in plan) is never an ego label; the ego deck's own bar / stripe is, from
+    either deck. Ungated (z_max_m=None) emits both decks' paint (the scene is live). Kills r4 Q1 / Q2 / Q6."""
+    bad = []
+    for d in SPACINGS + (6.0,):
+        for up in (True, False):
+            for grade in (0.0, 0.2, -0.2):
+                dz = d if up else -d
+                for h in RIDES:
+                    lanes = PaintedLanes(_stop_cross_scene(dz, grade))
+                    pos = (0.0, 0.0, h)
+                    stop, cross = lanes.stop_lines_ahead(pos, NORTH), lanes.masked_cross_paint(pos, NORTH)
+                    ys = [round(b["y_m"], 1) for b in stop]
+                    yc = [round(b["y_m"], 1) for b in cross]
+                    if ys != [12.0] or yc != [42.0]:
+                        bad.append(("ego", dz, grade, h, ys, yc))
+                    # From the other deck: its own bar / stripe only.
+                    other = PaintedLanes(_stop_cross_scene(dz, grade))
+                    up_pos = (0.0, 0.0, dz + h)
+                    ys = [round(b["y_m"], 1) for b in other.stop_lines_ahead(up_pos, NORTH)]
+                    yc = [round(b["y_m"], 1) for b in other.masked_cross_paint(up_pos, NORTH)]
+                    if ys != [20.0] or yc != [32.0]:
+                        bad.append(("other", dz, grade, h, ys, yc))
+                    raw = PaintedLanes(_stop_cross_scene(dz, grade))
+                    ys = [round(b["y_m"], 1) for b in raw.stop_lines_ahead(pos, NORTH, z_max_m=None)]
+                    yc = [round(b["y_m"], 1) for b in raw.masked_cross_paint(pos, NORTH, z_max_m=None)]
+                    if ys != [12.0, 20.0] or yc != [32.0, 42.0]:
+                        bad.append(("ungated control", dz, grade, h, ys, yc))
+    assert not bad, f"{len(bad)} stop/cross deck cases wrong, e.g. {bad[:3]}"
+
+
+def _arc(e):
+    s = [0.0]
+    for a, b in zip(e, e[1:]):
+        s.append(s[-1] + math.hypot(b["middle"][0] - a["middle"][0], b["middle"][1] - a["middle"][1]))
+    return s
+
+
+def _cross_bar(edge, deg=56.0, half=3.0):
+    """A stripe through ``edge``'s middle, ``deg`` off the road direction (left -> right is across it)."""
+    m, lft, rgt = edge["middle"], edge["left"], edge["right"]
+    ax, ay = rgt[0] - lft[0], rgt[1] - lft[1]
+    n = math.hypot(ax, ay) or 1.0
+    ax, ay = ax / n, ay / n  # across the road
+    fx, fy = -ay, ax  # along it
+    t = math.radians(90.0 - deg)
+    ux, uy = ax * math.cos(t) + fx * math.sin(t), ay * math.cos(t) + fy * math.sin(t)
+    z = 0.5 * (lft[2] + rgt[2])
+    return _decal([(m[0] - half * ux, m[1] - half * uy, z), (m[0] + half * ux, m[1] + half * uy, z)])
+
+
+def _stacked_targets(own, others, s, i, ahead=(10.0, 16.0, 22.0)):
+    """(own edge t ahead of pose i, other-deck edge k stacked over / under t) pairs: plan <= 1.5 m, |dz| >= 2.5."""
+    out = []
+    for a in ahead:
+        t = next((k for k in range(i, len(own)) if s[k] >= s[i] + a), None)
+        if t is None:
+            continue
+        mt = own[t]["middle"]
+        for e in others:
+            for k, ed in enumerate(e):
+                mk = ed["middle"]
+                if math.hypot(mk[0] - mt[0], mk[1] - mt[1]) <= 1.5 and abs(mk[2] - mt[2]) >= 2.5:
+                    out.append((t, e, k))
+                    break
+    return out
+
+
+def check_stop_cross_spiral_garage_other_deck() -> None:
+    """Real wcusa spiral 894606 (laps 3.000 m apart) and garage 890825 / 890810, their edges as paint: a stop bar /
+    cross stripe across the lap or level stacked over / under the car's road 10-22 m ahead is not an ego label
+    (bars == the road-only bars), the same bar on the car's own road is. Ungated it is emitted (control)."""
+    edges = _wcusa_edges("894606", "890825", "890810")
+    if edges is None:
+        skip_check("paint_stop_cross_real", "west_coast_usa road fixture missing")
+        return
+    sp, lo, hi = edges["894606"], edges["890825"], edges["890810"]
+    sp_road, gar_road = _edge_paint(sp), _edge_paint(lo) + _edge_paint(hi)
+    cases = []
+    s = _arc(sp)
+    for i, m, d in _poses(sp, every=6):
+        cases += [(sp_road, m, d, sp, t, e, k) for t, e, k in _stacked_targets(sp, [sp], s, i)
+                  if abs(s[k] - s[t]) > 20.0]  # another lap, not the car's own lap
+    s = _arc(lo)
+    for i, m, d in _poses(lo, every=3):
+        for sgn in (1.0, -1.0):
+            dd = (sgn * d[0], sgn * d[1], 0.0)
+            if sgn > 0:
+                cases += [(gar_road, m, dd, lo, t, e, k)
+                          for t, e, k in _stacked_targets(lo, [hi], s, i)]
+    bad, live, own_live = [], 0, 0
+    bases = {id(sp_road): PaintedLanes(sp_road), id(gar_road): PaintedLanes(gar_road)}
+    for road, m, d, own, t, e, k in cases:
+        pos = (m[0], m[1], m[2] + SPEC_RIDE_M)
+        stop_bar = _decal([tuple(e[k]["left"]), tuple(e[k]["right"])])
+        own_bar = _decal([tuple(own[t]["left"]), tuple(own[t]["right"])])
+        base = bases[id(road)]
+        b_stop, b_cross = _bar_key(base.stop_lines_ahead(pos, d)), _bar_key(base.masked_cross_paint(pos, d))
+        other = PaintedLanes(road + [stop_bar, _cross_bar(e[k])])
+        g_stop, g_cross = _bar_key(other.stop_lines_ahead(pos, d)), _bar_key(other.masked_cross_paint(pos, d))
+        u_stop = _bar_key(other.stop_lines_ahead(pos, d, z_max_m=None))
+        u_cross = _bar_key(other.masked_cross_paint(pos, d, z_max_m=None))
+        live += u_stop != b_stop and u_cross != b_cross
+        # (Where ungated == road-only, the other deck's paint is out of the corridor: nothing to gate, still checked.)
+        if g_stop != b_stop or g_cross != b_cross:
+            bad.append(("other deck kept", pos, g_stop, b_stop, g_cross, b_cross))
+        mine = PaintedLanes(road + [own_bar, _cross_bar(own[t])])
+        m_stop, m_cross = _bar_key(mine.stop_lines_ahead(pos, d)), _bar_key(mine.masked_cross_paint(pos, d))
+        # Oracle for the own bar / stripe: where they cross the car's corridor, alone (no deck question).
+        solo = PaintedLanes([own_bar, _cross_bar(own[t])])
+        w_stop = _bar_key(solo.stop_lines_ahead(pos, d, z_max_m=None))
+        w_cross = _bar_key(solo.masked_cross_paint(pos, d, z_max_m=None))
+        own_live += bool(w_stop) and bool(w_cross)
+        if not set(w_stop) <= set(m_stop) or not set(w_cross) <= set(m_cross):
+            bad.append(("own deck dropped", pos, m_stop, w_stop, m_cross, w_cross))
+    print(f"  {len(cases)} stacked bar cases (spiral + garage), {live} emit the other deck's bar and stripe ungated, "
+          f"{own_live} own-road bar and stripe in the corridor",
+          flush=True)
+    assert not bad, f"{len(bad)} of {len(cases)} real stacked stop/cross cases wrong, e.g. {bad[:2]}"
+    # Live: enough cases where ungated paint WOULD put the other deck's bar and stripe in the labels.
+    assert live >= 20 and own_live >= 10, (len(cases), live, own_live)
+    assert not bad, f"{len(bad)} of {len(cases)} real stacked stop/cross cases wrong, e.g. {bad[:2]}"
+
+
 CHECKS = [
     check_spec_gate_is_gt_geom,
     check_seed_boundary_ground_referenced,
@@ -347,6 +492,8 @@ CHECKS = [
     check_join_and_stack_boundary,
     check_spiral_894606_own_lap,
     check_garage_890825_vs_890810,
+    check_stop_cross_other_deck_dropped,
+    check_stop_cross_spiral_garage_other_deck,
 ]
 
 

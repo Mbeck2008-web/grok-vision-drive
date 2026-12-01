@@ -79,9 +79,14 @@ CONFLICT_CELL_M = 2.0
 # Paint that is on the ego's ground height but farther than SEARCH_M from the
 # car and not reached along the paint is seeded only after everything reached.
 _FAR_ARC_M = 1.0e6
-# Per-call bound of the deck gate's nearest-first search (``PaintedLanes._ego_deck``): segments
-# popped plus joins and stacked pairs scanned. Past it the stacked paint not yet decided is
-# dropped (fewer labels, never another deck's). ~10-20 ms of CPU on this box.
+# Per-call bound of the deck gate's nearest-first search (``PaintedLanes._ego_deck``) for the LIVE
+# caller only: segments popped plus joins and stacked pairs scanned, ~10-20 ms of CPU on this box.
+# Opt-in: ``PaintedLanes(decals, deck_work_max=_DECK_WORK_MAX)`` is passed by ``drive_log.PaintLaneGt``
+# (run_vision's tick with --drive-log-gt), where a stall would delay the next command. Every other
+# caller (label_stoplines, collect_scene_lanes, relabel_*, spawn_mix) builds ``PaintedLanes(decals)``
+# and runs exact: no budget, nothing dropped. Past the budget the stacked paint not yet decided is
+# dropped (never another deck's), and the call is flagged: ``PaintedLanes.last_deck_capped`` is True,
+# so the result is incomplete and the caller must not write it as a complete label.
 _DECK_WORK_MAX = 80000
 # A lane line runs with the car. Stop lines and crosswalk bars run across it.
 HEADING_MAX_DEG = 45.0
@@ -440,7 +445,14 @@ def _reaches(n: int, cell: np.ndarray, I: np.ndarray, J: np.ndarray, subsets: li
 class PaintedLanes:
     """Grid of painted segments for one map."""
 
-    def __init__(self, decals: Iterable[dict[str, Any]]) -> None:
+    def __init__(self, decals: Iterable[dict[str, Any]], *, deck_work_max: int | None = None) -> None:
+        """``deck_work_max``: None (default) runs the deck gate exact; an int bounds each call's
+        search (live caller only, see ``_DECK_WORK_MAX``) and flags a capped call
+        (``last_deck_capped``)."""
+        if deck_work_max is not None and (isinstance(deck_work_max, bool) or int(deck_work_max) != deck_work_max
+                                          or deck_work_max < 0):
+            raise ValueError(f"deck_work_max is None (exact) or a work count >= 0, not {deck_work_max!r}")
+        self.deck_work_max = None if deck_work_max is None else int(deck_work_max)
         segs = []
         for d in decals:
             nodes = d.get("nodes")
@@ -474,10 +486,15 @@ class PaintedLanes:
             n, cell, I, J, [np.ones(len(I), dtype=bool), ~self._stacked[I] & ~self._stacked[J]])
         self._loc = np.full(n, -1, dtype=np.int64)  # global -> window index, for _loc_idx
         self._loc_idx: np.ndarray | None = None
-        # Last gate result: lane_at, stop_lines_ahead and masked_cross_paint at one pose reuse it.
-        self._last_deck: tuple[tuple[float, float, float], np.ndarray] | None = None
-        # Work of the last gate call's search, as counted against _DECK_WORK_MAX (0: no search).
+        # Last gate result: lane_at, stop_lines_ahead and masked_cross_paint at one pose reuse it
+        # (pose, mask, capped).
+        self._last_deck: tuple[tuple[float, float, float], np.ndarray, bool] | None = None
+        # Work of the last gate call's search, as counted against deck_work_max (0: no search).
         self.last_deck_work = 0
+        # The last lane_at / stop_lines_ahead / masked_cross_paint call hit deck_work_max: stacked
+        # paint was left undecided and dropped, so its result is INCOMPLETE (fewer labels, never
+        # another deck's). Always False when deck_work_max is None.
+        self.last_deck_capped = False
 
     def _window_loc(self, idx: np.ndarray) -> np.ndarray:
         """``self._loc`` set to the window ``idx`` (global segment -> window index, else -1)."""
@@ -517,15 +534,19 @@ class PaintedLanes:
         is kept without a search: nothing can drop it. Otherwise the
         nearest-first search runs only until every stacked paint it can reach
         is decided, then the rest is kept by connectivity among unstacked
-        paint; past ``_DECK_WORK_MAX`` (segments popped + joins and stacked
-        pairs scanned) the stacked paint not yet decided is dropped (fewer
-        labels, never another deck's).
+        paint. With ``deck_work_max`` set (live caller only), past it
+        (segments popped + joins and stacked pairs scanned) the stacked paint
+        not yet decided is dropped (fewer labels, never another deck's) and
+        ``last_deck_capped`` is set: the result is incomplete. Without it
+        (offline labellers, the default) the search runs to the end: exact.
         """
         pose = (float(pos[0]), float(pos[1]), float(pos[2]))
         last = self._last_deck
         if last is not None and last[0] == pose:  # the window is a function of x, y
+            self.last_deck_capped = last[2]
             return last[1].copy()
         self.last_deck_work = 0
+        self.last_deck_capped = False
         n = len(idx)
         kept = np.zeros(n, dtype=bool)
         if not n:
@@ -537,7 +558,7 @@ class PaintedLanes:
         dist, zf = _plan_foot(float(pos[0]), float(pos[1]), s)
         seed = np.flatnonzero(gt_geom.same_deck(zf, ground))
         if not len(seed):
-            self._last_deck = (pose, kept.copy())
+            self._last_deck = (pose, kept.copy(), False)
             return kept
         reached = self._reach_all.reach(idx, loc, center, seed)
         stacked = self._stacked[idx]
@@ -545,7 +566,7 @@ class PaintedLanes:
         cand = np.flatnonzero(reached & stacked)
         _, at = _expand(self._sptr[idx[cand]], self._sptr[idx[cand] + 1])
         if not len(at) or not (loc[self._sto[at]] >= 0).any():
-            self._last_deck = (pose, reached.copy())
+            self._last_deck = (pose, reached.copy(), False)
             return reached
         best = np.full(n, np.inf)
         best[seed] = dist[seed] + np.where(dist[seed] <= SEARCH_M, 0.0, _FAR_ARC_M)
@@ -555,7 +576,8 @@ class PaintedLanes:
         pending = len(cand)  # stacked paint reached, not decided yet
         jptr, jto, jhop, sptr, sto = self._jptr, self._jto, self._jhop, self._sptr, self._sto
         work = 0
-        while heap and pending and work < _DECK_WORK_MAX:
+        budget = self.deck_work_max
+        while heap and pending and (budget is None or work < budget):
             arc, k = heapq.heappop(heap)
             if done[k] or arc > best[k]:
                 continue
@@ -577,6 +599,9 @@ class PaintedLanes:
                 best[mm] = cc
                 heapq.heappush(heap, (cc, mm))
         self.last_deck_work = work
+        # Stopped by the budget with stacked paint still undecided: that paint is dropped below.
+        capped = budget is not None and bool(heap) and pending > 0 and work >= budget
+        self.last_deck_capped = capped
         if heap:
             # Search stopped: every reached stacked paint is decided (or the pop budget ran out:
             # the undecided stacked paint is dropped). Unstacked paint is kept when joined to
@@ -587,7 +612,7 @@ class PaintedLanes:
             nb = nb[nb >= 0]
             src = np.concatenate([np.flatnonzero(kept & ~stacked), seed[~stacked[seed]], nb[~stacked[nb]]])
             kept = (kept & stacked) | (self._reach_flat.reach(idx, loc, center, src) & ~stacked)
-        self._last_deck = (pose, kept.copy())
+        self._last_deck = (pose, kept.copy(), capped)
         return kept
 
     def __bool__(self) -> bool:
@@ -602,6 +627,7 @@ class PaintedLanes:
         heading_min_deg: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
         """Nearby paint segments in the vehicle frame: ``(p0, f, r, ax, ay, bx, by)``."""
+        self.last_deck_capped = False
         f = np.asarray([float(direction[0]), float(direction[1])])
         norm = float(np.hypot(*f))
         if norm < 1e-6:

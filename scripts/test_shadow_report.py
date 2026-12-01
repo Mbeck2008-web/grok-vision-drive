@@ -215,6 +215,63 @@ def check_cli(tmp: Path) -> None:
     print("cli: refused exits 2 without UNPROVEN; scored exits 0, report-only, json written")
 
 
+def check_bad_lines(tmp: Path) -> None:
+    """A torn or non-object line mid-file refuses (it could be an engaged tick); a torn last line
+    (crash tail) is reported and does not."""
+    import shadow_report
+
+    rows = [_header()] + _rows()
+    lines = [json.dumps(r) for r in rows]
+    cases = {
+        "torn mid": lines[:10] + ['{"wall": 1.0, "engaged": tr'] + lines[10:],
+        "non-object mid": lines[:10] + ["[1, 2]"] + lines[10:],
+    }
+    from python.debug import shadow_summary
+
+    real = shadow_summary.git_is_descendant
+    shadow_summary.git_is_descendant = lambda sha: True
+    try:
+        for name, body in cases.items():
+            path = tmp / f"bad_{name.replace(' ', '_')}.jsonl"
+            path.write_text("\n".join(body) + "\n", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = shadow_report.main([str(path)])
+            assert rc == 2 and "REFUSED" in out.getvalue() and "unreadable" in out.getvalue(), (name, rc, out.getvalue())
+        tail = tmp / "bad_tail.jsonl"
+        tail.write_text("\n".join(lines + ['{"wall": 9.9, "frame_'] ) + "\n", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = shadow_report.main([str(tail), "--json", str(tmp / "tail.json")])
+        text = out.getvalue()
+        assert rc == 0 and "UNPROVEN (report-only)" in text and "torn last line" in text, (rc, text)
+        assert json.loads((tmp / "tail.json").read_text(encoding="utf-8"))["bad_lines"] == [len(lines) + 1]
+    finally:
+        shadow_summary.git_is_descendant = real
+    print("bad lines: torn / non-object mid-file refuses; a torn last line is reported, not refused")
+
+
+def check_caveats() -> None:
+    from python.debug.shadow_summary import render
+
+    rows = [_header()] + _rows()
+    for i, r in enumerate(rows[1:]):
+        r["frame_age_s"] = 0.01 * (i % 10)  # 0.00 .. 0.09 s
+    rep = _grade(rows)
+    text = render(rep)
+    first = text.splitlines()[0]
+    assert "first look (live GT), not spec baseline" in first, first
+    assert rep["label"] == "first look (live GT), not spec baseline"
+    assert any("tick pose" in c and "frame_t" in c for c in rep["caveats"]), rep["caveats"]
+    assert any("hop mask" in c for c in rep["caveats"]), rep["caveats"]
+    fa = rep["frame_age_s"]
+    ages = sorted(0.01 * (i % 10) for i, _r in enumerate(rows[1:]) if i not in {3, 6, 10} | set(range(20, N)) and i not in (4, 5))
+    assert fa["n"] == len(ages) and math.isclose(fa["median"], ages[len(ages) // 2] if len(ages) % 2 else (ages[len(ages) // 2 - 1] + ages[len(ages) // 2]) / 2), (fa, ages)
+    assert fa["p90"] is not None and fa["max"] == max(ages), fa
+    assert "frame_age_s" in text and "tick pose" in text, text
+    print("caveats: first-look label, tick-pose and hop-mask caveats, frame_age_s over scored ticks")
+
+
 def check_git_ancestry() -> None:
     from gvd_test_env import skip_check
     from python.debug.shadow_summary import A2_MERGE, git_is_descendant
@@ -314,6 +371,8 @@ def main() -> int:
         check_score()
         check_refusals()
         check_cli(t)
+        check_bad_lines(t)
+        check_caveats()
         check_git_ancestry()
         check_drive_log_fields(t)
         check_live_scene_header(t)

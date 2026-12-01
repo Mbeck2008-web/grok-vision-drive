@@ -37,6 +37,37 @@ MAP = "west_coast_usa"
 # Merge of PR #169 (A2): GVD_LIVE_TONE opt-in removed. Logs from older commits are refused.
 A2_MERGE = "df4798de7878b04827a4eca3f548311c56348f80"
 NOT_MASKED = ("junction", "near_black")
+LABEL = "first look (live GT), not spec baseline"
+CAVEATS = (
+    "live paint labels, no hop mask: not comparable to hop-masked training metrics",
+    "tick pose, not the pose at frame_t (B1): GT is labelled at the tick, so frame age adds a lateral "
+    "error of about 8 m x yaw_rate x frame_age_s at the 8 m point (frame_age_s printed below)",
+    "junction and near-black frames are not masked",
+)
+
+
+def load_log(path: Path | str) -> tuple[list[dict], list[int], int]:
+    """``(rows, bad line numbers, last non-empty line number)``. A bad line is not JSON or not an object."""
+    rows: list[dict] = []
+    bad: list[int] = []
+    last = 0
+    import json
+
+    for n, line in enumerate(Path(path).read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+        text = line.strip()
+        if not text:
+            continue
+        last = n
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError:
+            bad.append(n)
+            continue
+        if isinstance(raw, dict):
+            rows.append(raw)
+        else:
+            bad.append(n)
+    return rows, bad, last
 CMD_KEYS = ("steer_cmd", "throttle", "brake")
 
 
@@ -188,7 +219,13 @@ def _row_masks(rows: list[dict]) -> list[list[str]]:
     return out
 
 
-def grade(rows: Iterable[dict], *, is_descendant: Callable[[Any], bool | None] = None) -> dict:
+def grade(
+    rows: Iterable[dict],
+    *,
+    is_descendant: Callable[[Any], bool | None] = None,
+    bad_lines: Iterable[int] = (),
+    last_line: int = 0,
+) -> dict:
     from python.debug.lane_targets import score_centers
 
     rows = [r for r in rows if isinstance(r, dict)]
@@ -196,10 +233,15 @@ def grade(rows: Iterable[dict], *, is_descendant: Callable[[Any], bool | None] =
     ticks = rows[1:] if header is not None else rows
     check = is_descendant if is_descendant is not None else git_is_descendant
     refused = refusals(header, ticks, check)
+    bad_lines = sorted(int(n) for n in bad_lines)
+    # A crash can tear the final line; anything torn before it could hide an engaged or applied tick.
+    mid = [n for n in bad_lines if n != int(last_line)]
+    if mid:
+        refused.append(f"unreadable line(s) mid-file: {', '.join(str(n) for n in mid[:10])}")
     masks = _row_masks(ticks)
     masked: dict[str, int] = {}
     unscored = {"no_pred": 0, "no_gt": 0}
-    pred, truth = [], []
+    pred, truth, ages = [], [], []
     for row, reasons in zip(ticks, masks):
         for r in reasons:
             masked[r] = masked.get(r, 0) + 1
@@ -213,6 +255,9 @@ def grade(rows: Iterable[dict], *, is_descendant: Callable[[Any], bool | None] =
         else:
             pred.append(p)
             truth.append(g)
+            age = _num(row.get("frame_age_s"))
+            if age is not None:
+                ages.append(age)
     err = sorted(abs(a - b) for a, b in zip(pred, truth))
     if ticks and not pred and not refused:
         refused.append("no scored ticks (every tick masked, or no prediction / no paint GT)")
@@ -222,11 +267,15 @@ def grade(rows: Iterable[dict], *, is_descendant: Callable[[Any], bool | None] =
             return None
         return err[min(len(err) - 1, int(round(q * (len(err) - 1))))]
 
+    ages.sort()
     walls = [w for w in (_num(r.get("wall")) for r in ticks) if w is not None]
     span = walls[-1] - walls[0] if len(walls) > 1 else 0.0
     h = header or {}
     return {
+        "label": LABEL,
         "refused": refused,
+        "bad_lines": bad_lines,
+        "torn_last_line": bool(bad_lines) and bad_lines[-1] == int(last_line),
         "ticks": len(ticks),
         "span_s": span,
         "hz": (len(walls) - 1) / span if span > 0 else None,
@@ -241,8 +290,23 @@ def grade(rows: Iterable[dict], *, is_descendant: Callable[[Any], bool | None] =
         "score": None if refused else score_centers(pred, truth),
         "abs_err_m": None if refused else {"median": _pct(0.5), "p90": _pct(0.9), "max": err[-1] if err else None},
         "cmd_reasons": _count(str(r.get("cmd_reason")) for r in ticks),
-        "caveat": "live paint labels, no hop mask: not comparable to hop-masked training metrics",
+        "frame_age_s": {"n": len(ages), "median": _median(ages), "p90": _q(ages, 0.9), "max": ages[-1] if ages else None},
+        "caveats": list(CAVEATS),
     }
+
+
+def _median(v: list[float]) -> float | None:
+    if not v:
+        return None
+    m = len(v) // 2
+    return v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2.0
+
+
+def _q(v: list[float], q: float) -> float | None:
+    """Nearest-rank on sorted ``v``."""
+    if not v:
+        return None
+    return v[min(len(v) - 1, int(round(q * (len(v) - 1))))]
 
 
 def _count(items: Iterable[str]) -> dict[str, int]:
@@ -259,11 +323,13 @@ def _f(v: Any) -> str:
 def render(rep: dict) -> str:
     h = rep["header"]
     lines = [
-        f"[GVD] shadow report: {rep['ticks']} ticks over {rep['span_s']:.1f} s ({_f(rep['hz'])} Hz)",
+        f"[GVD] shadow report, {rep['label']}: {rep['ticks']} ticks over {rep['span_s']:.1f} s ({_f(rep['hz'])} Hz)",
         f"  map={h.get('map')} model={h.get('model_path')} sha256={h.get('model_sha256')} cams={h.get('model_cams')}",
         f"  gvd_gt_origin={rep['gvd_gt_origin']} gt_origin={h.get('gt_origin')} commit={h.get('commit')} "
         f"declared_driver={h.get('declared_driver')} no_engage={h.get('no_engage')}",
     ]
+    if rep.get("torn_last_line"):
+        lines.append(f"  torn last line {rep['bad_lines'][-1]} (crash tail): skipped")
     if rep["refused"]:
         lines += [f"  REFUSED: {why}" for why in rep["refused"]]
         lines.append("  no score")
@@ -279,7 +345,9 @@ def render(rep: dict) -> str:
         f"  lane_x 8 m vs paint: n={s['n']} rms={_f(s['rms'])} bias={_f(s['bias'])} r={_f(s['r'])} "
         f"rms_mean={_f(s['rms_mean'])} |err| median={_f(e['median'])} p90={_f(e['p90'])} max={_f(e['max'])} m"
     )
+    fa = rep["frame_age_s"]
+    lines.append(f"  frame_age_s over scored ticks: n={fa['n']} median={_f(fa['median'])} p90={_f(fa['p90'])} max={_f(fa['max'])}")
     lines.append(f"  cmd reasons: {rep['cmd_reasons']}")
-    lines.append(f"  caveat: {rep['caveat']}")
+    lines += [f"  caveat: {c}" for c in rep["caveats"]]
     lines.append("  UNPROVEN (report-only)")
     return "\n".join(lines)

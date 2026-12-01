@@ -23,14 +23,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", default="", help="Write the report here.")
     args = p.parse_args(argv)
     from python.debug import shadow_summary
-    from python.debug.drive_log_report import load_jsonl
 
-    rows, bad = load_jsonl(Path(args.log))
-    rep = shadow_summary.grade(rows, is_descendant=shadow_summary.git_is_descendant)
-    rep["bad_lines"] = bad
+    rows, bad, last = shadow_summary.load_log(Path(args.log))
+    rep = shadow_summary.grade(rows, is_descendant=shadow_summary.git_is_descendant, bad_lines=bad, last_line=last)
     print(shadow_summary.render(rep), flush=True)
-    if bad:
-        print(f"  unreadable lines: {bad}", flush=True)
     if args.json:
         Path(args.json).write_text(json.dumps(rep, indent=1) + "\n", encoding="utf-8")
     return 2 if rep["refused"] else 0

@@ -273,6 +273,115 @@ def check_stateful_predictor_advances_on_masked_and_resets_on_clip() -> None:
     print("stateful stub: masked/no-paint advance state; prefix change and wall jump reset; dt from wall OK")
 
 
+
+def check_reset_selector_state_and_cli_hook() -> None:
+    """A dirty fake runtime is restored to cold start; the CLI hook does that work."""
+    from types import SimpleNamespace
+
+    from eval_lane_vs_hough import default_predictors
+    from python.train.scene_lane_runtime import RESIDUAL_S
+
+    fill = float(RESIDUAL_S) + 1.0
+
+    def dirty():
+        return SimpleNamespace(
+            h=np.full((1, 1, 8), 7.0, dtype=np.float32),
+            tokens=np.full((1, 4, 3), -2.0, dtype=np.float32),
+            mask=np.zeros((1, 4), dtype=np.float32),
+        )
+
+    def assert_cold(rt, tag):
+        assert np.array_equal(rt.h, np.zeros((1, 1, 8), dtype=np.float32)), (tag, rt.h)
+        assert np.array_equal(rt.tokens, np.zeros((1, 4, 3), dtype=np.float32)), (tag, rt.tokens)
+        assert np.array_equal(rt.mask, np.full((1, 4), fill, dtype=np.float32)), (tag, rt.mask, fill)
+        assert rt.h.dtype == np.float32 and rt.h.shape == (1, 1, 8)
+
+    rt = dirty()
+    ev.reset_selector_state(SimpleNamespace(runtime=rt))
+    assert_cold(rt, "helper")
+    ev.reset_selector_state(SimpleNamespace(runtime=None))  # no-op, no throw
+
+    preds, _model = default_predictors("")
+    learned = preds["learned"]
+    assert callable(getattr(learned, "reset", None)), "CLI learned predictor has no reset hook"
+    selector = None
+    for cell in learned.reset.__closure__ or ():
+        val = cell.cell_contents
+        if hasattr(val, "runtime"):
+            selector = val
+            break
+    assert selector is not None, "CLI learned.reset does not close over the selector"
+
+    rt = dirty()
+    selector.runtime = rt
+    learned.reset()
+    assert_cold(rt, "cli-hook")
+
+    # evaluate() must invoke that hook on a clip-prefix change, not only at the first frame.
+    n = {"resets": 0}
+    orig = learned.reset
+
+    def counting():
+        n["resets"] += 1
+        if n["resets"] == 1:
+            orig()
+            rt.h[...] = 7.0
+            rt.tokens[...] = -2.0
+            rt.mask[...] = 0.0
+        else:
+            orig()
+
+    learned.reset = counting
+    selector.select = lambda *a, **k: SimpleNamespace(
+        result=LaneResult(conf=0.9, lanes_bev=lines(straight(), 0.2), curvature=0.0),
+        source="learned",
+    )
+    samples = [
+        {"_name": "a00", "main": BRIGHT, "lane_gt": gt_vec(straight()), "has_paint": True, "_centers": straight(), "wall": 1.0},
+        {"_name": "b00", "main": BRIGHT, "lane_gt": gt_vec(straight()), "has_paint": True, "_centers": straight(), "wall": 2.0},
+    ]
+    ev.evaluate(samples, {"learned": learned, "hough": stub_predictors()["hough"]})
+    assert n["resets"] == 2, n  # first frame + prefix change a -> b
+    assert_cold(rt, "clip-change")
+    print("reset_selector_state: fake runtime returns to cold start; CLI hook runs on clip change OK")
+
+
+def check_hit_boundary_is_strict_lt() -> None:
+    """This module's hit is |err| < HIT_M, not <= (lane_head_eval uses <=)."""
+    # 0.5 and 0.25 are dyadic and exactly representable; the midpoint stays exact.
+    assert ev.HIT_M == 0.5
+    assert ev.HIT_M == 0.25 + 0.25
+    samples = [{
+        "_name": "h00",
+        "main": BRIGHT,
+        "lane_gt": gt_vec(straight(0.0)),
+        "has_paint": True,
+        "_centers": straight(0.0),
+    }]
+
+    def learned(s):
+        return LaneResult(conf=0.9, lanes_bev=lines(s["_centers"], ev.HIT_M), curvature=0.0)
+
+    def hough(s):
+        return LaneResult(conf=0.4, lanes_bev=lines(s["_centers"], 0.25), curvature=0.0)
+
+    rep = ev.evaluate(samples, {"learned": learned, "hough": hough})
+    L, H = rep["methods"]["learned"], rep["methods"]["hough"]
+    close(L["at_8m"]["abs_err_median_m"], ev.HIT_M)
+    close(L["at_8m"]["rms_m"], ev.HIT_M)
+    close(L["at_8m"]["bias_m"], ev.HIT_M)
+    assert L["at_8m"]["n_scored"] == 1
+    # |err| == HIT_M is not a hit under the documented strict <.
+    assert L["at_8m"]["hit_rate"] == 0.0, L["at_8m"]
+    # conf 0.9 lands in bin 9; the |err| == HIT_M frame is a miss there too.
+    assert L["calibration"]["n"] == 1 and L["calibration"]["bins"][9]["n"] == 1
+    assert L["calibration"]["bins"][9]["hit_rate"] == 0.0, L["calibration"]
+    close(H["at_8m"]["abs_err_median_m"], 0.25)
+    assert H["at_8m"]["hit_rate"] == 1.0, H["at_8m"]
+    assert "|err| <" in rep["definitions"]["hit"] and "|err| <=" not in rep["definitions"]["hit"]
+    print("hit boundary: |err| == HIT_M (0.5, exact) is a miss under |err| < HIT_M OK")
+
+
 def check_splits() -> None:
     rep = ev.evaluate(fixture(), stub_predictors())
     sp = rep["splits"]
@@ -383,6 +492,8 @@ def main() -> None:
     check_calibration_analytic()
     check_identical_frames_and_mask()
     check_stateful_predictor_advances_on_masked_and_resets_on_clip()
+    check_reset_selector_state_and_cli_hook()
+    check_hit_boundary_is_strict_lt()
     check_splits()
     check_cli_real_hough_deterministic()
     check_not_in_live_path()

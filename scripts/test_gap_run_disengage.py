@@ -191,7 +191,48 @@ def check_gap_run_disengages_supervisor() -> None:
     print(f"  echo rates file: {f}")
 
 
-CHECKS = (check_gap_run_disengages_supervisor,)
+def _run_exit_engaged() -> tuple[list[dict], dict]:
+    """Engage on clean echoes, then end the session while still engaged (normal shutdown)."""
+    mark: dict = {}
+    with isolated_home(prefix="gvd-rates-exit-"):
+        write_engage_flag(False)
+        mod = _SkipMod()
+
+        def step(t: float) -> None:
+            if "on" not in mark and t >= ENGAGE_AT_S:
+                mark["on"] = t
+                write_engage_flag(True)
+
+        def until(snap: dict) -> bool:
+            if snap["state"].get("engaged") is True:
+                mark.setdefault("live", snap["t"])
+            return "live" in mark and snap["t"] >= mark["live"] + 2.0
+
+        seen = T._session(HANG_GUARD_S, mod, step, until=until, clock=SimClock(), graceful=True)
+        rp = echo_rates_path()
+        mark["rates_file"] = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else None
+    return seen, mark
+
+
+def check_exit_while_engaged_writes_summary() -> None:
+    # #130 / Skeptic faefbdf Minor: the supervisor exits while engaged; the exit path writes the summary.
+    seen, mark = _run_exit_engaged()
+    assert "live" in mark, ("never engaged", sorted({str(s["state"].get("disengage_reason")) for s in seen}))
+    dropped = [(round(s["t"], 2), s["state"].get("disengage_reason")) for s in seen
+               if s["t"] >= mark["live"] and s["state"].get("engaged") is not True]
+    assert not dropped, ("disengaged before the exit", dropped[:3])
+    f = mark.get("rates_file")
+    assert isinstance(f, dict) and f.get("written_at") == "exit", ("no echo rate summary written at exit", f)
+    assert f["engagements"] == 1 and f["ticks"] > 0 and f["fresh"] > 0, f
+    assert f["stale_gap_run"] == 0 and f["stale_timer"] == 0 and f["gap_reads"] == 0, f
+    # The meter steps on the supervisor's time.monotonic() while this harness runs the gate on
+    # the fake mod's clock, so the rate here is wall-paced. Its exact value is pinned by
+    # test_echo_rates.check_echo_hz_exact; this check owns the exit write.
+    assert f["echo_hz"] is not None and f["echo_hz"] > 0, f
+    print(f"  echo rates file at exit: {f}")
+
+
+CHECKS = (check_gap_run_disengages_supervisor, check_exit_while_engaged_writes_summary)
 
 
 def main() -> None:

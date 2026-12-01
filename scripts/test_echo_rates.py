@@ -117,7 +117,7 @@ def check_stall_in_long_drive_shows_in_tick_max() -> None:
     assert 1999.0 <= s["tick_max_ms"] <= 2001.0, s
     assert s["tick_med_ms"] == 67.0 and s["tick_p95_ms"] == 67.0, s  # 1 ms bins: upper edge
     assert s["skipped_total"] == 19 and s["gap_reads"] == 1, s
-    assert abs(s["echo_hz"] - 10.0) < 0.05, s
+    assert s["echo_hz"] == 10.0, s
 
 
 def check_p95_and_max_are_distinct() -> None:
@@ -175,7 +175,28 @@ def check_mod_reload_keeps_rate_and_counts() -> None:
     assert s["gap_reads"] == 1 and s["longest_gap_run"] == 1, s   # the step back is a gap read
     assert s["skipped_total"] == 0, s                             # never negative
     assert s["fresh"] == 400, s
-    assert abs(s["echo_hz"] - 10.0) < 0.05, s
+    assert s["echo_hz"] == 10.0, s
+
+
+def check_echo_hz_exact() -> None:
+    # Skeptic faefbdf Nit: the first echo of an engagement anchors the count (0 echoes, no
+    # interval behind it); every later echo counts its seq advance, a reload counts 1.
+    m = EchoRateMeter()
+    for e in range(2):
+        for k in range(1, 21):
+            t = 10.0 * e + 0.125 * k  # binary-exact ticks, one echo each
+            m.step(EchoRead(status=STATUS_FRESH, seq=100 * e + k), t, True)
+        m.step(EchoRead(), 10.0 * e + 2.75, False)
+    s = m.summary()
+    assert s["engagements"] == 2 and s["ticks"] == 38, s
+    assert s["echo_hz"] == 8.0, s  # 38 echoes over 38 x 0.125 s; counting each first echo gives 8.42
+    m = EchoRateMeter()
+    for k in range(1, 41):
+        seq = k if k <= 20 else k - 20  # the mod reloads at k=21: echo_seq restarts at 1
+        m.observe(EchoRead(status=STATUS_FRESH, seq=seq), 0.125 * k)
+    s = m.summary()
+    assert s["seq_resets"] == 1 and s["ticks"] == 39, s
+    assert s["echo_hz"] == 8.0, s  # 19 + 1 (reload) + 19 = 39 echoes over 39 x 0.125 s
 
 
 def check_step_reports_on_every_deactivation() -> None:
@@ -268,6 +289,7 @@ CHECKS = [
     check_p95_and_max_are_distinct,
     check_quantiles_track_exact_within_bin,
     check_mod_reload_keeps_rate_and_counts,
+    check_echo_hz_exact,
     check_step_reports_on_every_deactivation,
     check_trip_from_other_gate_counted_once,
     check_edges_bins_reengage_and_runs,

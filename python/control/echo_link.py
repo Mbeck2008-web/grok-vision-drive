@@ -308,13 +308,14 @@ class EchoRateMeter:
             self.fresh += 1
             if read.seq is not None:
                 seq = int(read.seq)
-                if self._last_seq is not None and seq > self._last_seq:
+                if self._last_seq is None:
+                    pass  # first echo this engagement: anchors the count, no interval behind it
+                elif seq > self._last_seq:
                     self._advanced += seq - self._last_seq
                 else:
-                    # first echo seen this engagement, or a reload restarted the counter
+                    # a reload restarted the counter: one echo arrived since the last one
                     self._advanced += 1
-                    if self._last_seq is not None:
-                        self.seq_resets += 1
+                    self.seq_resets += 1
                 self._last_seq = seq
             if read.skipped != 0:
                 self.gap_reads += 1

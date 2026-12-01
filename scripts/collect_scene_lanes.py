@@ -3226,6 +3226,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if want_traffic:
                 ctl_traffic_at = veh_mark
             # The probe and the traffic read share the sensor poll's round-trip.
+            ego_pc0 = time.perf_counter()
             sample, probe_reply, traffic_reply = _read_vehicle_ctl(
                 vehicle,
                 bng,
@@ -3233,6 +3234,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 control_log.TRAFFIC_CHUNK if want_traffic else None,
                 pipelined=ctl_pipelined,
             )
+            ego_pc1 = time.perf_counter()
             if want_probe:
                 run.ctl_reads["probes"] += 1
                 run.ctl_reads["probe_null"] += probe_reply is None
@@ -3264,6 +3266,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             pos = sample.get("pos")
             direction = sample.get("dir")
             now = time.time()
+            # Same perf_counter clock as cams.<cid>.cap_est (python/data/capture_stamp.py).
+            tick_pc = round(time.perf_counter(), 6)
             if sample.get("yaw_rate") is None:
                 sample["yaw_rate"] = yaw_rate_from_dirs(
                     prev_dir, direction, 0.0 if prev_dir_t is None else now - prev_dir_t,
@@ -3854,6 +3858,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             }
             if spawn_kind:
                 tags["spawn_type"] = spawn_kind
+            if _CAPTURE_BRACKET["on"]:
+                tags["tick_pc"] = tick_pc
                 tags["spawn_paint_cov"] = None if spawn_cov is None else round(float(spawn_cov), 3)
             if mark_recover:
                 tags["recover"] = True
@@ -3905,6 +3911,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     "y": None if pos is None else pos[1],
                     "vel": sample.get("vel"),
                     "sim_t": sample.get("sim_t"),
+                    **({"pc_before": round(ego_pc0, 6), "pc_after": round(ego_pc1, 6)}
+                       if _CAPTURE_BRACKET["on"] else {}),
                 },
                 wheel={
                     "steer": sample.get("steer"),
@@ -4262,6 +4270,7 @@ def _attach_cameras(bng: Any, vehicle: Any, cfg: dict[str, Any]) -> dict[str, An
         transport = _CAM_TRANSPORT["mode"]
         attached[cid] = Camera(f"gvd_collect_{cid}", bng, vehicle, **_camera_kwargs_for_transport(kwargs, transport))
         _mark_transport(attached[cid], transport)
+        _mark_update_s(attached[cid], kwargs.get("requested_update_time"))
         if spec.get("train_gt"):
             _attach_sem_palette(attached[cid], bng)
     chase = cfg.get("chase_camera")
@@ -4292,11 +4301,20 @@ def _attach_cameras(bng: Any, vehicle: Any, cfg: dict[str, Any]) -> dict[str, An
         transport = _CAM_TRANSPORT["mode"]
         attached[cid] = Camera(f"gvd_collect_{cid}", bng, vehicle, **_camera_kwargs_for_transport(kwargs, transport))
         _mark_transport(attached[cid], transport)
+        _mark_update_s(attached[cid], kwargs.get("requested_update_time"))
         if chase.get("train_gt"):
             _attach_sem_palette(attached[cid], bng)
     if "main" not in attached:
         raise RuntimeError("main camera did not attach")
     return attached
+
+
+def _mark_update_s(cam: Any, update_s: Any) -> None:
+    """The camera's requested_update_time, for the capture-stamp estimate (U/2 rule)."""
+    try:
+        cam.gvd_update_s = update_s
+    except Exception:  # noqa: BLE001 — no update time means the bracket midpoint rule
+        pass
 
 
 def _mark_transport(cam: Any, transport: str) -> None:
@@ -4422,6 +4440,10 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
     """
     window: dict[str, Any] = {}
     image, reason, raw = _read_camera(cid, cam, window)
+    if image is not None and _CAPTURE_BRACKET["on"]:
+        from python.data.capture_stamp import content_sig
+
+        window["sig"] = content_sig(image)
     gt: dict[str, Any] = {}
     gt_exc: BaseException | None = None
     if image is not None and (
@@ -4433,7 +4455,17 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
             gt = dict(raw_frames.train_gt_from_raw(str(cid), cam, raw))
         except Exception as exc:  # noqa: BLE001 — reported by _poll_cameras
             gt_exc = exc
-    return {"image": image, "reason": reason, "raw": raw, "window": window, "gt": gt, "gt_exc": gt_exc}
+    return {"image": image, "reason": reason, "raw": raw, "window": window, "gt": gt, "gt_exc": gt_exc,
+            "how": _cam_how(cam)}
+
+
+def _cam_how(cam: Any) -> str:
+    """Which BeamNG call ``_read_camera`` uses for this camera (same order as there)."""
+    if getattr(cam, "gvd_transport", "shmem") == "socket" and callable(getattr(cam, "poll_raw", None)):
+        return "poll_raw"
+    if callable(getattr(cam, "stream_raw", None)):
+        return "stream_raw"
+    return "poll"
 
 
 def parallel_safe(cams: dict[str, Any]) -> bool:
@@ -4461,6 +4493,13 @@ def _fetch_pool(n: int) -> Any:
         _FETCH_POOL["pool"] = ThreadPoolExecutor(max_workers=max(1, n), thread_name_prefix="gvd-cam-fetch")
         _FETCH_POOL["n"] = n
     return _FETCH_POOL["pool"]
+
+
+# Capture bracket (python/data/capture_stamp.py): per-camera perf_counter window,
+# pixel signature, and the previous read's state. "on" is a switch for the
+# same-run timing comparison (probe), not a CLI flag. _CAP_PREV is per camera id.
+_CAPTURE_BRACKET: dict[str, bool] = {"on": True}
+_CAP_PREV: dict[str, dict[str, Any]] = {}
 
 
 # --cam-fetch (set by main). Module state, so a test that swaps in its own
@@ -4529,6 +4568,18 @@ def _poll_cameras(
             "call_s": None if perf0 is None or perf1 is None else round(perf1 - perf0, 6),
             "sensor_t": sensor_t,
         }
+        if _CAPTURE_BRACKET["on"]:
+            try:
+                from python.data.capture_stamp import capture_bracket
+
+                fields, keep = capture_bracket(
+                    _CAP_PREV.get(str(cid)), perf0, perf1, window.get("sig"),
+                    how=str(got.get("how") or "stream_raw"), update_s=getattr(cam, "gvd_update_s", None),
+                )
+                _CAP_PREV[str(cid)] = keep
+                stamps[cid].update(fields)
+            except Exception:  # noqa: BLE001 — a failed bracket is an unstamped frame, never a stalled tick
+                _CAP_PREV.pop(str(cid), None)
     return frames, stamps, reasons
 
 

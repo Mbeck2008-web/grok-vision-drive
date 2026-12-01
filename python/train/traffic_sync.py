@@ -43,9 +43,18 @@ FIELD_CLOCKS: dict[str, str] = {
 
 # Image stamps tried in order: (cams.<cid> key, clock). Default: capture stamps only.
 CAPTURE_STAMPS: tuple[tuple[str, str], ...] = (("cap_est", "perf"),)
+# Under --stepped the capture stamp and the traffic/ego sample must be sim time, not
+# perf or wall: a slow step stretches wall/perf, and the gap check would count that
+# wait and mask good rows. The recorder that writes cap_est under --stepped is not
+# on this branch (do not add capture_stamp here); callers pass STEPPED_STAMPS.
+STEPPED_STAMPS: tuple[tuple[str, str], ...] = (("cap_est", "sim_state"),)
 # Opt-in: the buffer-read wall time. Not proven to be capture time (T2); never the default.
 READ_STAMPS: tuple[tuple[str, str], ...] = (("t", "wall"),)
 
+# Max gap between the two samples of a bracket, in the stamp's declared clock.
+# A gap of exactly MAX_BRACKET_S still syncs; anything above is traffic_unsynced.
+# (The 2 Hz stub's 4 traffic rows are not rejected by this limit: brackets only
+# join consecutive-index rows, and those samples have nulls between them.)
 MAX_BRACKET_S = 0.5
 SEARCH_ROWS = 6  # rows either side of k searched for the bracketing pair
 OBJECTS_UNSAFE = {"missing": "traffic_missing", "unsynced": "traffic_unsynced"}
@@ -189,6 +198,7 @@ def sync_row(
         hi += 1
     for j0 in range(lo, hi):
         a, b = rows[j0], rows[j0 + 1]
+        # Gap is tb-ta in `clock` (the stamp's declared clock), never a mixed perf/wall delta.
         ta, tb = sample_time(a, clock), sample_time(b, clock)
         if ta is None or tb is None or not (ta <= t_img <= tb) or tb - ta > max_bracket_s:
             continue

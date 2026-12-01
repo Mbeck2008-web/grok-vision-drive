@@ -368,6 +368,71 @@ def check_every_tick_stub_clip_is_synced() -> None:
         assert not r.get("objects_label_unsafe")
 
 
+def _two_row_gap(gap: float) -> list[dict]:
+    """Two consecutive rows, perf samples ``gap`` s apart, image stamp in the open interval."""
+    rows = []
+    for k, tp in enumerate((0.0, gap)):
+        rows.append({
+            "i": k, "segment": "s#0", "source": "gap",
+            "t": 1000.0 + tp,
+            "ego": {"pos": [0.0, 10.0 * tp, 0.0], "dir": [0.0, 1.0, 0.0],
+                    "pc_before": tp - 0.001, "pc_after": tp + 0.001},
+            "cams": {"main": {"cap_est": 0.5 * gap}},  # strictly inside (0, gap)
+            "traffic": [{"name": "gvd_traffic_0", "id": 7, "pos": [0.0, 30.0 + 20.0 * tp, 0.5],
+                         "vel": [0.0, 20.0, 0.0], "dir": [0.0, 1.0, 0.0]}],
+        })
+    return rows
+
+
+def check_bracket_gap_at_limit() -> None:
+    """Skeptic r4: MAX_BRACKET_S is the gap limit. gap == limit and limit-eps sync; limit+eps is unsynced."""
+    from python.train.traffic_sync import MAX_BRACKET_S, sync_traffic_rows
+
+    eps = 1e-6
+    cases = ((MAX_BRACKET_S, "synced"), (MAX_BRACKET_S - eps, "synced"), (MAX_BRACKET_S + eps, "unsynced"))
+    for gap, want in cases:
+        out, counts = sync_traffic_rows(_two_row_gap(gap))
+        # The image stamp sits between the two samples; both rows share that one bracket.
+        got = [r["traffic_sync"]["status"] for r in out]
+        print(f"  gap={gap:.9f} (limit={MAX_BRACKET_S}) want={want} statuses={got} counts={counts}")
+        assert all(s == want for s in got), (gap, want, got)
+        if want == "unsynced":
+            assert all(r.get("objects_label_unsafe") == "traffic_unsynced" for r in out), out
+
+
+def check_stepped_gap_uses_sim_clock() -> None:
+    """Skeptic r4: under --stepped the gap is in sim time, not perf/wall.
+
+    Synthetic only (no recorder change, no capture_stamp module). Sim dt is 0.1 s while
+    perf/wall dt is 0.6 s (a slow step). 0.6 > MAX_BRACKET_S, so a mutant that measures
+    the gap on perf or wall masks every row. On STEPPED_STAMPS (cap_est in sim_state)
+    every row syncs. (A perf dt of exactly 0.5 s would still pass the '>' check.)
+    """
+    from python.train.traffic_sync import MAX_BRACKET_S, STEPPED_STAMPS, sync_traffic_rows
+    from python.train.vehicle_labels import traffic_object_labels
+
+    sim_dt, perf_dt, lag, n = 0.1, 0.6, 0.04, 8
+    assert perf_dt > MAX_BRACKET_S >= sim_dt
+    rows = []
+    for k in range(n):
+        sim_t, perf_t = k * sim_dt, k * perf_dt
+        rows.append({
+            "i": k, "segment": "s#0", "source": "stepped_stub",
+            "t": 5000.0 + perf_t,
+            "ego": {"pos": [0.0, 10.0 * sim_t, 0.0], "dir": [0.0, 1.0, 0.0], "sim_t": sim_t,
+                    "pc_before": perf_t - 0.001, "pc_after": perf_t + 0.001},
+            "cams": {"main": {"t": 5000.0 + perf_t, "cap_est": max(0.0, sim_t - lag)}},
+            "traffic": [{"name": "gvd_traffic_0", "id": 7, "pos": [0.0, 30.0 + 20.0 * sim_t, 0.5],
+                         "vel": [0.0, 20.0, 0.0], "dir": [0.0, 1.0, 0.0]}],
+        })
+    out, counts = sync_traffic_rows(rows, stamps=STEPPED_STAMPS)
+    statuses = [r["traffic_sync"]["status"] for r in out]
+    print(f"  stepped sim_dt={sim_dt} perf_dt={perf_dt} statuses={statuses} counts={counts}")
+    assert all(s == "synced" for s in statuses), (statuses, counts)
+    assert all((r["traffic_sync"]["clock"] == "sim_state") for r in out)
+    assert all(float(traffic_object_labels(r)["objects_known"]) == 1.0 for r in out)
+
+
 CHECKS = [
     check_recorder_traffic_every_tick,
     check_recorder_traffic_same_frame_as_ego,
@@ -378,6 +443,8 @@ CHECKS = [
     check_offtick_brake_lights_masked_not_off,
     check_mask_summary_per_clip,
     check_every_tick_stub_clip_is_synced,
+    check_bracket_gap_at_limit,
+    check_stepped_gap_uses_sim_clock,
 ]
 
 

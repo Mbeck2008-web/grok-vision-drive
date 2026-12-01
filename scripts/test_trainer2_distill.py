@@ -9,7 +9,7 @@ check_kd_bev_masks_unknown, check_kd_cache_train_only,
 check_kd_refused_without_teacher, check_kd_off_bit_identical,
 check_teacher_train_vram_est_le_9_5, check_kd_ab_same_holdout_seed_epochs_cache,
 check_student_live_vram_est_le_4, check_teacher_frozen, check_kd_deterministic,
-check_shape_mismatch_raises.
+check_shape_mismatch_raises, check_recipe_off_omits_kd_teacher_flags.
 """
 from __future__ import annotations
 
@@ -243,6 +243,52 @@ def check_kd_refused_without_teacher() -> None:
         raise AssertionError("validate_kd_enabled must refuse an empty teacher path")
 
 
+
+def check_recipe_off_omits_kd_teacher_flags() -> None:
+    """Recipe-off argparse must stay bit-identical: PR 8 teacher flags are SUPPRESS.
+
+    ``check_recipe_off_is_bit_identical`` in test_trainer2_recipe.py and
+    test_trainer2_ssl.py pins the added keys to recipe/ssl/``kd`` only.
+    ``kd_teacher``, ``kd_teacher_preset``, ``kd_grad_ckpt``, and ``kd_amp``
+    must not appear on ``parse_args([])`` (or ``--no-ssl-pretrain`` alone).
+    """
+    from python.train.train_scene import build_parser
+    from python.train.trainer2_recipe import RecipeRefused, validate_recipe_args
+
+    hidden = ("kd_teacher", "kd_teacher_preset", "kd_grad_ckpt", "kd_amp")
+    off = vars(build_parser().parse_args([]))
+    for key in hidden:
+        if key in off:
+            raise AssertionError(f"recipe-off parse_args([]) must omit {key}, got {off[key]!r}")
+    if off.get("kd") is not False:
+        raise AssertionError(f"existing --kd default must stay False, got {off.get('kd')!r}")
+    ssl_off = vars(build_parser().parse_args(["--no-ssl-pretrain"]))
+    for key in hidden:
+        if key in ssl_off:
+            raise AssertionError(f"--no-ssl-pretrain must still omit {key}")
+
+    # Flags appear only when passed, and --kd under trainer2 still needs a teacher.
+    on = build_parser().parse_args(
+        [
+            "--recipe", "trainer2", "--no-augment",
+            "--kd", "--kd-teacher", "/tmp/gvd-teacher-cache",
+            "--kd-teacher-preset", "xl", "--kd-grad-ckpt", "--kd-amp",
+        ]
+    )
+    assert on.kd is True
+    assert on.kd_teacher == "/tmp/gvd-teacher-cache"
+    assert on.kd_teacher_preset == "xl"
+    assert on.kd_grad_ckpt is True
+    assert on.kd_amp is True
+    try:
+        validate_recipe_args(build_parser().parse_args(["--recipe", "trainer2", "--no-augment", "--kd"]))
+    except (RecipeRefused, distill.DistillError) as exc:
+        if "PR 8" not in str(exc):
+            raise AssertionError(exc) from exc
+    else:
+        raise AssertionError("--kd without --kd-teacher must still be refused")
+
+
 def check_kd_off_bit_identical() -> None:
     import numpy as np
 
@@ -454,6 +500,7 @@ _CHECKS = (
     check_kd_bev_masks_unknown,
     check_kd_cache_train_only,
     check_kd_refused_without_teacher,
+    check_recipe_off_omits_kd_teacher_flags,
     check_kd_off_bit_identical,
     check_teacher_train_vram_est_le_9_5,
     check_kd_ab_same_holdout_seed_epochs_cache,

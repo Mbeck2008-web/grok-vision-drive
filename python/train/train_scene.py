@@ -747,23 +747,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--kd-teacher",
-        default="",
+        default=argparse.SUPPRESS,
         help="Frozen teacher checkpoint or feature-cache path for --kd. Required when --kd is set.",
     )
     parser.add_argument(
         "--kd-teacher-preset",
-        default="",
+        default=argparse.SUPPRESS,
         choices=("", "large", "xl"),
         help="Teacher size for the 9.5 GB train-VRAM estimate gate. Empty picks a fitting preset.",
     )
     parser.add_argument(
         "--kd-grad-ckpt",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Include grad checkpointing in the teacher train-VRAM estimate (memory lever).",
     )
     parser.add_argument(
         "--kd-amp",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Include AMP/fp16 in the teacher train-VRAM estimate (memory only; not a Pascal speed win).",
     )
     return parser

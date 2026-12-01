@@ -56,7 +56,7 @@ from python.control.override import (
     config_mirror,
     load_override_config,
 )
-from python.control.echo_link import MIN_MOD_VERSION, STATUS_OUTDATED, EchoGate, SessionEcho, outdated_message
+from python.control.echo_link import MIN_MOD_VERSION, STATUS_OUTDATED, EchoGate, EchoRateMeter, SessionEcho, outdated_message
 from python.data.record import ClipRecorder, choose_encoder
 from python.perception.pipeline import ModularPerception
 from python.perception.lane_select import (
@@ -1011,6 +1011,7 @@ def main(clock=None) -> None:
     # Retail echo freshness: the filter only eats new echoes; a frozen or pre-contract echo
     # disengages / refuses instead of reading as "no override".
     echo_gate = EchoGate()
+    echo_rates = EchoRateMeter()  # #130: tick vs echo rate, telemetry only
     echo_fault_prev: str | None = None
 
     allow_nvenc = args.encode == "nvenc"
@@ -1754,6 +1755,10 @@ def main(clock=None) -> None:
             # only a fresh echo is a new sample. BeamNGpy polls electrics itself every tick.
             echo_bus = vehicle is None and not owns_axes
             echo = echo_gate.observe(engaged=bool(engaged) and echo_bus, ego_fb=ego_fb, now=time.monotonic())
+            if bool(engaged) and echo_bus:
+                echo_rates.observe(echo, time.monotonic())
+            else:
+                echo_rates.pause()
             echo_fault = echo.fault if engaged else None
             if echo_fault:
                 # Link fault (echo frozen while engaged) or a mod too old to stamp its echo.
@@ -1773,6 +1778,7 @@ def main(clock=None) -> None:
                             else "every recent echo arrived after a gap"
                         )
                         print(f"[GVD] DISENGAGED: {echo_fault} ({why})", flush=True)
+                        print(f"[GVD] echo rates: {echo_rates.summary()}", flush=True)
             echo_fault_prev = echo_fault
             if owns_axes:
                 ovr_steer, ovr_thr, ovr_brk, ovr_dev = steer_in, throttle_in, brake_in, False
@@ -2146,7 +2152,7 @@ def main(clock=None) -> None:
                 "fresh": bool(ovr.fresh),
                 "gap_hold": bool(ovr.gap_hold),
             }
-            st["echo"] = {**echo.telemetry(), "min_mod_version": MIN_MOD_VERSION}
+            st["echo"] = {**echo.telemetry(), "min_mod_version": MIN_MOD_VERSION, "rates": echo_rates.summary()}
             if echo.status == STATUS_OUTDATED:
                 st["echo"]["message"] = outdated_message(ego_fb)
             st["shadow"] = {

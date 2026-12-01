@@ -36,8 +36,11 @@ wheel stale.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
+
+import math
 
 ECHO_STALE_MS = 300.0
 # Fresh echoes in a row that each skipped some: the filter re-seeds on every one, so it is blind.
@@ -237,3 +240,85 @@ class SessionEcho:
         out["baseline_seq"] = self._baseline_seq
         out["advanced"] = bool(self._advanced)
         return out
+
+
+class EchoRateMeter:
+    """#130 measurement: supervisor tick interval vs the mod's echo rate, read-only.
+
+    Fed once per tick with the gate's read. It never changes a gate decision; it only records
+    what the issue asks a live session to report: tick interval (median/p95/max), echo_seq
+    advance per second, skipped counts, the longest run of fresh reads with a gap, and each
+    `echo_stale` split into gap run (since_ms 0) vs timer (since_ms > 0). The window is the
+    last `window` ticks so a long drive stays O(1) memory.
+    """
+
+    def __init__(self, window: int = 1200) -> None:
+        self._ticks: deque[float] = deque(maxlen=max(2, int(window)))
+        self._seqs: deque[tuple[float, int]] = deque(maxlen=max(2, int(window)))
+        self.reset()
+
+    def reset(self) -> None:
+        self._ticks.clear()
+        self._seqs.clear()
+        self._last_t: float | None = None
+        self.fresh = 0
+        self.gap_reads = 0
+        self.skipped_total = 0
+        self.gap_run = 0
+        self.longest_gap_run = 0
+        self.stale_gap_run = 0
+        self.stale_timer = 0
+
+    def pause(self) -> None:
+        """Not engaged on the echo bus this tick: the next interval starts fresh (no idle gap)."""
+        self._last_t = None
+        self.gap_run = 0
+
+    def observe(self, read: EchoRead, now: float) -> None:
+        t = float(now)
+        if self._last_t is not None and t >= self._last_t:
+            self._ticks.append(t - self._last_t)
+        self._last_t = t
+        moved = read.status == STATUS_FRESH or (read.status == STATUS_STALE and read.since_ms == 0.0 and read.seq is not None)
+        if moved:
+            self.fresh += 1
+            if read.seq is not None:
+                self._seqs.append((t, int(read.seq)))
+            if read.skipped != 0:
+                self.gap_reads += 1
+                self.skipped_total += max(0, int(read.skipped))
+                self.gap_run += 1
+                self.longest_gap_run = max(self.longest_gap_run, self.gap_run)
+            else:
+                self.gap_run = 0
+        if read.status == STATUS_STALE:
+            if read.since_ms == 0.0:
+                self.stale_gap_run += 1
+            else:
+                self.stale_timer += 1
+            self.gap_run = 0
+
+    def summary(self) -> dict[str, Any]:
+        iv = sorted(self._ticks)
+
+        def q(f: float) -> float | None:
+            return round(iv[min(len(iv) - 1, int(math.ceil(f * len(iv))) - 1)] * 1000.0, 1) if iv else None
+
+        echo_hz = None
+        if len(self._seqs) >= 2:
+            (t0, s0), (t1, s1) = self._seqs[0], self._seqs[-1]
+            if t1 > t0 and s1 >= s0:
+                echo_hz = round((s1 - s0) / (t1 - t0), 2)
+        return {
+            "tick_med_ms": q(0.5),
+            "tick_p95_ms": q(0.95),
+            "tick_max_ms": round(iv[-1] * 1000.0, 1) if iv else None,
+            "echo_hz": echo_hz,
+            "fresh": self.fresh,
+            "gap_reads": self.gap_reads,
+            "skipped_total": self.skipped_total,
+            "longest_gap_run": self.longest_gap_run,
+            "gap_run_max": GAP_RUN_MAX,
+            "stale_gap_run": self.stale_gap_run,
+            "stale_timer": self.stale_timer,
+        }

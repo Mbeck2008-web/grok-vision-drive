@@ -25,8 +25,8 @@ Landmarks file (JSON list), one observed pixel per entry on one frame:
   position.
 
 Per observation the error is computed with the ego pose at the bracket's low,
-middle and high ends (``capture_stamp.pose_bracket``); the grade uses the
-WORST of the three (``p95_worst_m``). ``--fit`` also scans a time offset s
+middle and high ends (``capture_stamp.pose_bracket``); only the WORST of the
+three is reported and graded (``p95_worst_m``). ``--fit`` also scans a time offset s
 relative to the row's ego read (pose at ego_mid + s) and reports the s with the
 lowest median error and whether it falls inside the brackets.
 
@@ -160,7 +160,6 @@ def _prepared(rows: list[dict[str, Any]], marks: list[dict[str, Any]]):
 
 def reproj(rows: list[dict[str, Any]], marks: list[dict[str, Any]], offset_m: float = 0.0) -> dict[str, Any]:
     worst: list[float] = []
-    mid: list[float] = []
     row_pose: list[float] = []
     by_type: dict[str, list[float]] = {}
     skipped = {"no_row_or_cam": 0, "unstamped": 0, "not_visible": 0}
@@ -179,11 +178,10 @@ def reproj(rows: list[dict[str, Any]], marks: list[dict[str, Any]], offset_m: fl
             skipped["not_visible"] += 1
             continue
         row_pose.append(e_row)
-        mid.append(errs[1])  # type: ignore[arg-type]
         worst.append(max(errs))  # type: ignore[type-var]
         by_type.setdefault(str(m.get("type") or "stop_bar"), []).append(max(errs))  # type: ignore[type-var]
     w = _stats(worst)
-    return {"n": w["n"], "p95_worst_m": w["p95_m"], "worst": w, "bracket_mid": _stats(mid), "row_pose": _stats(row_pose),
+    return {"n": w["n"], "p95_worst_m": w["p95_m"], "worst": w, "row_pose": _stats(row_pose),
             "by_type_worst": {t: _stats(v) for t, v in sorted(by_type.items())}, "skipped": skipped,
             "origin_offset_m": offset_m}
 

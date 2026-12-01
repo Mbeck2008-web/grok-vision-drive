@@ -3856,10 +3856,10 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 "map": map_name or None,
                 "excursion": move.as_tag(),
             }
-            if spawn_kind:
-                tags["spawn_type"] = spawn_kind
             if _CAPTURE_BRACKET["on"]:
                 tags["tick_pc"] = tick_pc
+            if spawn_kind:
+                tags["spawn_type"] = spawn_kind
                 tags["spawn_paint_cov"] = None if spawn_cov is None else round(float(spawn_cov), 3)
             if mark_recover:
                 tags["recover"] = True

@@ -887,27 +887,12 @@ def _window_of(raw: Any) -> tuple[float | None, float | None]:
 
 
 def _capture_of(raw: Any) -> dict[str, Any]:
-    """Capture bracket fields (python/data/capture_stamp.py), only when the recorder sent them.
-
-    Old recordings and writers without the bracket add no keys, so their rows
-    read as unstamped.
-    """
+    """Capture bracket fields (python/data/capture_stamp.py) as the recorder sent them; none for old writers."""
     if not isinstance(raw, dict) or "cap_hi" not in raw:
         return {}
     from python.data.capture_stamp import STAMP_KEYS
 
-    out: dict[str, Any] = {}
-    for key in STAMP_KEYS:
-        value = raw.get(key)
-        if key == "cap_how":
-            out[key] = None if value is None else str(value)
-            continue
-        try:
-            value = None if value is None else round(float(value), 6)
-        except (TypeError, ValueError):
-            value = None
-        out[key] = value if value is None or math.isfinite(value) else None
-    return out
+    return {key: raw.get(key) for key in STAMP_KEYS}
 
 
 def _call_s_of(raw: Any) -> float | None:

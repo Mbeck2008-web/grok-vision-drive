@@ -629,6 +629,29 @@ raise `--workers`.
 Real data: `python -m python.data.occ_shards <recording> <nvme>/occ_shards/<name>`
 then `python -m python.train.occ_train <nvme>/occ_shards --out <ckpt> --amp fp16`.
 
+Shard build rules (audit O11 / O12 / O19; `occ_shards.recording_to_shards`):
+
+- **Rig fails closed.** The recording's `cameras.json` is the rig. Missing, empty or
+  lacking any requested camera (default all 8) raises `RigError`. A recording WITHOUT
+  the file is projected with `config/cameras.yaml` only with `--allow-yaml-rig`
+  (`meta.rig_source = yaml_fallback`); an empty or partial file never falls back.
+- **Stagger = the live hold rule.** A tick is written when `main` has a frame on it.
+  Every other camera is `python/data/cam_hold.py`'s pick: last earlier frame, age
+  quantised to 15 Hz, no look-ahead, black past `HOLD_CAP_S` (1.5 s), forgotten at a
+  session / segment / respawn / recover. Every sample carries all 8 cameras; a black
+  one is zeros with age -1 (`meta.cam_age_s`, `cams_black`).
+- **The trainer reads the ages.** `occ_train.QueryDataset` turns `cam_age_s` into the
+  net's per-camera fusion weights (`occ_sparse.cam_weights`: `exp(-age/0.5)`, 0 for
+  black); `train()` passes them to the net (`cam_drop` multiplies a random dropout on
+  top). A sample missing a rig camera's age is an error; one with no `cam_age_s` at
+  all (pre-stagger / synthetic) weighs every camera 1.
+- **Map ground at the road's own height.** Each map cell takes the z of the nearest
+  road (`occ_map_labels.road_ground`, dump z + `MAP_ROAD_Z_BIAS_M`); a cell with no
+  known height (no road z, farther than 3 m from a road edge, or outside the grid's z
+  range) is UNKNOWN: not written, neither drivable nor other. `occ_shards.map_ground`
+  is the one seam for a better height source (road-network centerline z, past-pose
+  slope). Roads more than 4 m above / below the ego are other decks and are dropped.
+
 ## Risks
 
 - Never trained on real data; edges/objects are only as good as the occupancy.

@@ -139,9 +139,18 @@ def check_refusals() -> None:
     cases["frame unavailable"] = [_header()] + r
     r = _rows(); r[12]["throttle"] = 0.3
     cases["nonzero cmd"] = [_header()] + r
+    want = {
+        "no header": "no header", "map": "map", "cams": "main-camera", "ctl": "gvd_ctl_cond",
+        "origin missing": "gvd_gt_origin", "origin unknown": "gvd_gt_origin", "origin mixed": "gvd_gt_origin",
+        "tone": "GVD_LIVE_TONE", "commit unknown": "cannot be checked", "commit none": "cannot be checked",
+        "engaged": "engaged", "engaged missing": "no engaged field", "frame mismatch": "GT frame",
+        "frame unavailable": "GT frame", "nonzero cmd": "nonzero",
+    }
+    assert set(want) == set(cases)
     for name, rows in cases.items():
         rep = _grade(rows)
         assert rep["refused"], name
+        assert any(want[name] in why for why in rep["refused"]), (name, rep["refused"])
         assert rep["score"] is None, name
     print(f"refusals: {len(cases)} cases refuse with no score")
 
@@ -224,6 +233,55 @@ def check_drive_log_fields(tmp: Path) -> None:
     print("drive log: header and engaged/model_conf/cmd_reason/scene_state fields")
 
 
+def check_live_scene_header(tmp: Path) -> None:
+    """Stub supervisor with a main-camera --scene-onnx stamped body_centreline: the header
+    records the model and the drive-log GT takes the model's frame, not the ref node.
+
+    The stub has no vehicle jbeam, so the centreline frame resolves to
+    ``body_centreline_unavailable`` (GT null), which the grader refuses as a frame mismatch.
+    """
+    import hashlib
+
+    from gvd_test_env import skip_check
+
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        skip_check("shadow_report live scene header", "torch not installed")
+        return
+    from test_live_default_path import run_supervisor
+
+    from python.train.scene_net import SceneNet, export_scene_onnx
+
+    model = tmp / "scene_main.onnx"
+    torch.manual_seed(0)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        export_scene_onnx(model, SceneNet(cams=("main",)), cams=("main",), heads=("lane_gt",),
+                          gt_frame={"gvd_gt_origin": ORIGIN, "gvd_gt_labeler": "v103"})
+    log = tmp / "shadow.jsonl"
+    text, _states = run_supervisor(
+        ["--lane-source", "scene", "--scene-onnx", str(model), "--no-engage", "--drive-log", str(log),
+         "--drive-log-gt", "--declared-driver", "beamng_ai"],
+        seconds=2.0,
+    )
+    rows = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if x.strip()]
+    head = rows[0]
+    assert head.get("header") is True, (head, text[-1500:])
+    assert head["model_cams"] == ["main"] and head["onnx_meta"].get("gvd_gt_origin") == ORIGIN, head
+    assert head["model_sha256"] == hashlib.sha256(model.read_bytes()).hexdigest(), head
+    assert head["no_engage"] is True and head["declared_driver"] == "beamng_ai", head
+    assert head["gt_origin"] == "body_centreline_unavailable", head
+    ticks = rows[1:]
+    assert ticks and all(r["engaged"] is False for r in ticks), ticks[:2]
+    # The stub's NullActuator.stop is a brake-1 stop_command; Tech's BeamNGPyActuator.stop
+    # returns the brake-0 release. Only the reason is common to both.
+    assert all(r["cmd_reason"] == "not_engaged" for r in ticks), ticks[:2]
+    assert all(r["gt_origin"] == "body_centreline_unavailable" and r["gt_lane_x"] is None for r in ticks)
+    rep = _grade(rows)
+    assert any("GT frame" in why for why in rep["refused"]), rep["refused"]
+    print(f"live: {len(ticks)} stub ticks; header records the main-cam model; GT takes the model's frame")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
@@ -232,6 +290,7 @@ def main() -> int:
         check_cli(t)
         check_git_ancestry()
         check_drive_log_fields(t)
+        check_live_scene_header(t)
     print("shadow report OK")
     return 0
 

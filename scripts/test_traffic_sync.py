@@ -320,6 +320,54 @@ def check_mask_summary_per_clip() -> None:
     assert len(lines) == 3 and "clip=clipA rows=6 objects_masked=3 share=50.0%" in lines[0], lines
 
 
+def stamp_perf(rows: list[dict], *, dt: float = 0.1, lag: float = 0.04, source: str = "stub_every_tick") -> list[dict]:
+    """Write ``cams.main.cap_est`` and ``ego.pc_*`` on the perf clock (the default stamp clock).
+
+    The image is ``lag`` s before the row's sample, clamped to the first sample so the first
+    row still has a bracket (no extrapolation). Same named clock for traffic, ego, and the image.
+    """
+    for k, row in enumerate(rows):
+        tp = k * dt
+        ego = dict(row.get("ego") or {})
+        ego["pc_before"] = tp - 0.001
+        ego["pc_after"] = tp + 0.001
+        row["ego"] = ego
+        cams = dict(row.get("cams") or {})
+        main = dict(cams.get("main") or {})
+        main["cap_est"] = max(0.0, tp - lag)
+        cams["main"] = main
+        row["cams"] = cams
+        row["source"] = source
+    return rows
+
+
+def check_every_tick_stub_clip_is_synced() -> None:
+    """Skeptic r3: a clip from the every-tick recorder, with capture stamps, must not be hidden by the mask.
+
+    The branch recorder writes traffic on every tick (fake beamngpy, no live game). Stamps are
+    on the perf clock. Masked share must stay under 5%, and every non-null row is synced
+    (objects_known=1). A mask that hides everything fails this.
+    """
+    from python.train.traffic_sync import describe_mask, mask_summary, sync_traffic_rows
+    from python.train.vehicle_labels import traffic_object_labels
+
+    rows, _n, _g, _t = _run_fake(stop_after=24, wire=False)
+    assert len(rows) >= 20, len(rows)
+    assert all(isinstance(r.get("traffic"), list) for r in rows), [r.get("traffic") for r in rows]
+    out, counts = sync_traffic_rows(stamp_perf(rows))
+    summ = mask_summary(out)
+    lines = describe_mask(summ)
+    non_null = [r for r in out if isinstance(r.get("traffic"), list)]
+    synced = [r for r in out if (r.get("traffic_sync") or {}).get("status") == "synced"]
+    c = next(iter(summ.values()))
+    print(f"  stub every-tick: {lines[0]} synced={len(synced)} non_null={len(non_null)} counts={counts}")
+    assert c["masked_share"] < 0.05, c
+    assert len(synced) == len(non_null) == len(out), (len(synced), len(non_null), len(out), counts)
+    for r in synced:
+        assert float(traffic_object_labels(r)["objects_known"]) == 1.0
+        assert not r.get("objects_label_unsafe")
+
+
 CHECKS = [
     check_recorder_traffic_every_tick,
     check_recorder_traffic_same_frame_as_ego,
@@ -329,6 +377,7 @@ CHECKS = [
     check_null_traffic_is_unknown_not_empty,
     check_offtick_brake_lights_masked_not_off,
     check_mask_summary_per_clip,
+    check_every_tick_stub_clip_is_synced,
 ]
 
 

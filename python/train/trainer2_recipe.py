@@ -175,8 +175,12 @@ def validate_live_export_recipe(
     scale: float,
     augment: bool,
     kd: bool = False,
+    kd_teacher: str = "",
+    kd_teacher_preset: str = "",
+    kd_grad_ckpt: bool = False,
+    kd_amp: bool = False,
 ) -> None:
-    """Refuse unknown recipes, and for trainer2 refuse train-only input transforms and --kd."""
+    """Refuse unknown recipes, and for trainer2 refuse train-only input transforms and bare --kd."""
     name = "" if recipe is None else str(recipe).strip()
     if not name or name in ("off", "false", "0"):
         return
@@ -191,7 +195,20 @@ def validate_live_export_recipe(
             "--recipe trainer2 refuses --augment (train-only photometric jitter; this recipe is meant for a live export)"
         )
     if kd:
-        raise RecipeRefused("--kd is PR 8 (optional teacher KD) and is not enabled in PR 6")
+        teacher = "" if kd_teacher is None else str(kd_teacher).strip()
+        if not teacher:
+            raise RecipeRefused("--kd is PR 8 and needs a teacher path")
+        from python.train.trainer2_distill import DistillError, validate_kd_enabled
+
+        try:
+            validate_kd_enabled(
+                teacher_path=teacher,
+                teacher_preset=kd_teacher_preset or None,
+                grad_ckpt=bool(kd_grad_ckpt),
+                amp=bool(kd_amp),
+            )
+        except DistillError as exc:
+            raise RecipeRefused(str(exc)) from exc
 
 
 def validate_recipe_args(args: Any) -> None:
@@ -202,6 +219,10 @@ def validate_recipe_args(args: Any) -> None:
         scale=1.0 if getattr(args, "scale", None) is None else float(args.scale),
         augment=bool(getattr(args, "augment", False)),
         kd=bool(getattr(args, "kd", False)),
+        kd_teacher=str(getattr(args, "kd_teacher", "") or ""),
+        kd_teacher_preset=str(getattr(args, "kd_teacher_preset", "") or ""),
+        kd_grad_ckpt=bool(getattr(args, "kd_grad_ckpt", False)),
+        kd_amp=bool(getattr(args, "kd_amp", False)),
     )
     if recipe and recipe not in ("off", "false", "0"):
         parse_stage_filter(getattr(args, "stage", "") or "")

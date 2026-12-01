@@ -720,7 +720,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Trainer 2.0 curriculum (docs/specs/trainer_2.md, PR 6). Default off (spec proposal). "
             "trainer2 runs stages 0-2 / 2b, skip-logs 3-6 until Reality View is built and integrated, "
             "then the joint stage. This recipe is meant for a live export: --scale < 1 and --augment "
-            "are refused (pass --no-augment). --kd is PR 8 and is refused."
+            "are refused (pass --no-augment). --kd is PR 8 and needs --kd-teacher."
         ),
     )
     parser.add_argument(
@@ -743,7 +743,28 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--kd",
         action="store_true",
-        help="Optional teacher KD (Appendix C PR 8). Refused under --recipe trainer2 in this PR.",
+        help="Optional teacher KD (Appendix C PR 8). Under --recipe trainer2 this needs --kd-teacher.",
+    )
+    parser.add_argument(
+        "--kd-teacher",
+        default="",
+        help="Frozen teacher checkpoint or feature-cache path for --kd. Required when --kd is set.",
+    )
+    parser.add_argument(
+        "--kd-teacher-preset",
+        default="",
+        choices=("", "large", "xl"),
+        help="Teacher size for the 9.5 GB train-VRAM estimate gate. Empty picks a fitting preset.",
+    )
+    parser.add_argument(
+        "--kd-grad-ckpt",
+        action="store_true",
+        help="Include grad checkpointing in the teacher train-VRAM estimate (memory lever).",
+    )
+    parser.add_argument(
+        "--kd-amp",
+        action="store_true",
+        help="Include AMP/fp16 in the teacher train-VRAM estimate (memory only; not a Pascal speed win).",
     )
     return parser
 

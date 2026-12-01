@@ -1,21 +1,17 @@
-"""Stale-frame detection and known label-grade flags (training / offline only).
+"""Stale-frame detection (training / offline only).
 
 Runtime (``run_vision.py``, ``perception/*``, ``planning/*``) must not import this
 module. This never rewrites labels or sidecars; it only reports and, when the
 caller applies clip-QC masks, marks rows in memory.
 
-* Stale frames: sha256 of each of the eight rig cameras (``CAM_IDS``) is
-  compared to the previous row of the same camera. The training mask is the
-  **main** camera (the label image). Other cameras are reported, not used as
-  the official mask (side/wide cameras can repeat for other reasons).
-* Known not-label-grade recordings (clip000, clip015, measured 2026-12-01):
-  row-pose vs RGB-D VO residual p95 > 0.25 m. Wording: "fails against VO",
-  never "ground truth". Identified by (first state ``t``, row count), not by
-  folder name alone. The loader always reports ``label_grade=False`` /
-  ``clean=False`` for these; exclusion from training is opt-in
-  (``require_label_grade``, default off).
-* clip015 frames 99/102/105: unresolved pose-vs-VO intervals (possible stall).
-  Masked through the same training-mask path when clip QC masks are applied.
+* sha256 of each of the eight rig cameras (``CAM_IDS``) is compared to the
+  previous row of the same camera, and every camera is reported.
+* The training mask is the **main** camera only (the label image). A duplicate on
+  another camera is reported, not masked: side/wide cameras can repeat for other
+  reasons and are not label images.
+* sha256 only catches byte-identical files. The recorder writes lossless PNGs
+  (``python/data/raw_frames.py`` ``_png_bytes``), so a repeated BeamNG buffer is
+  byte-identical. A stall that was re-encoded afterwards would be missed.
 """
 from __future__ import annotations
 
@@ -25,47 +21,7 @@ from typing import Any, Iterable, Mapping
 
 from python.sensors.cameras import CAM_IDS
 
-# first state t at 6 decimal places, row count. clip000 and clip015 as measured
-# on 2026-12-01. A different recording with a similar folder name will not match.
-_NOT_LABEL_GRADE: dict[tuple[str, int], str] = {
-    ("1795496803.805202", 269): "fails against VO",  # clip000
-    ("1795583939.698087", 206): "fails against VO",  # clip015
-}
-# clip015 only: frame indices (state ``i``) whose pose-vs-VO interval is unresolved.
-_UNRESOLVED_VO_STALL: dict[tuple[str, int], frozenset[int]] = {
-    ("1795583939.698087", 206): frozenset({99, 102, 105}),
-}
-
 STALE_REASON = "stale_frame"
-UNRESOLVED_VO_REASON = "unresolved_vo_stall"
-NOT_LABEL_GRADE_REASON = "not_label_grade"
-
-
-def recording_fingerprint(rows: Iterable[Mapping[str, Any]]) -> tuple[str, int] | None:
-    rows = list(rows)
-    if not rows:
-        return None
-    t = rows[0].get("t")
-    try:
-        return f"{float(t):.6f}", len(rows)
-    except (TypeError, ValueError):
-        return None
-
-
-def label_grade_status(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Whether this recording is label-grade. Never reports clip000/clip015 as clean."""
-    fp = recording_fingerprint(rows)
-    reason = _NOT_LABEL_GRADE.get(fp) if fp is not None else None
-    if reason:
-        return {"label_grade": False, "clean": False, "reason": reason}
-    return {"label_grade": True, "clean": True, "reason": None}
-
-
-def unresolved_vo_stall_is(rows: Iterable[Mapping[str, Any]]) -> frozenset[int]:
-    fp = recording_fingerprint(rows)
-    if fp is None:
-        return frozenset()
-    return _UNRESOLVED_VO_STALL.get(fp, frozenset())
 
 
 def file_digest(path: Path) -> str:
@@ -147,35 +103,23 @@ def apply_row_image_masks(
     analysis: dict[str, Any],
     clip_dir: Path | str | None,
     rows: Iterable[Mapping[str, Any]],
-    *,
-    include_unresolved_vo: bool = False,
 ) -> dict[str, Any]:
-    """Add stale (and optional unresolved-VO) reasons to an ``analyze_rows`` result in place."""
+    """Add the ``stale_frame`` reason (main camera only) to an ``analyze_rows`` result in place."""
     rows = list(rows)
     report = stale_frame_report(clip_dir, rows)
     analysis["stale_frames"] = report
     counts = analysis.setdefault("reason_counts", {})
     stale_set = set(report["mask_is"])
-    vo_set = set(unresolved_vo_stall_is(rows)) if include_unresolved_vo else set()
     for idx, item in enumerate(analysis.get("rows") or []):
         rid = item.get("i")
         if not isinstance(rid, int) or isinstance(rid, bool):
             rid = _row_id(rows[idx], idx) if idx < len(rows) else idx
-        reasons = list(item.get("reasons") or [])
-        added = False
-        if rid in stale_set and STALE_REASON not in reasons:
-            reasons.append(STALE_REASON)
-            added = True
-        if rid in vo_set and UNRESOLVED_VO_REASON not in reasons:
-            reasons.append(UNRESOLVED_VO_REASON)
-            added = True
-        if added:
+        if rid in stale_set:
+            reasons = list(item.get("reasons") or [])
+            if STALE_REASON not in reasons:
+                reasons.append(STALE_REASON)
             item["reasons"] = reasons
             item["masked"] = True
     counts[STALE_REASON] = sum(1 for r in analysis.get("rows") or [] if STALE_REASON in (r.get("reasons") or []))
-    if include_unresolved_vo:
-        counts[UNRESOLVED_VO_REASON] = sum(
-            1 for r in analysis.get("rows") or [] if UNRESOLVED_VO_REASON in (r.get("reasons") or [])
-        )
     _recompute_usable(analysis, len(rows))
     return report

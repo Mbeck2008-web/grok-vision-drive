@@ -514,10 +514,18 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--keep-garage-decks",
+        action="store_true",
+        help=(
+            "Keep frames whose ego is in a multi-deck garage / parking structure "
+            "(label_unsafe=garage_deck, found from the road dump). Default: dropped."
+        ),
+    )
+    parser.add_argument(
         "--road-dump",
         default="",
         help=(
-            "Road-network dump for the wrong-way filter (the collect road_dump json/json.gz). "
+            "Road-network dump for the wrong-way and garage-deck filters (the collect road_dump json/json.gz). "
             "Default: <data>/roads/<map>.json.gz from the recording's map field."
         ),
     )
@@ -2686,6 +2694,7 @@ def train_directory(
     road_dump: str = "",
     max_road_clip: float = -1.0,
     require_road_dump: bool = False,
+    drop_garage: bool = False,
     ckpt_dir: Path | None = None,
     ckpt_min_free_gb: float | None = None,
     cam_age: bool = False,
@@ -2888,7 +2897,7 @@ def train_directory(
         if clip_qc_drop and qc_stats["masked_ids"]:
             rows = [r for r in rows if not r.get("clip_qc_masked")]
             rows = recompute_dt(rows)
-    if drop_wrong_way or float(max_road_clip) >= 0.0:
+    if drop_wrong_way or float(max_road_clip) >= 0.0 or drop_garage:
         from python.train.frame_quality import (
             ROAD_CLIP_SIDECAR,
             FrameQualityError,
@@ -2909,6 +2918,7 @@ def train_directory(
                 max_road_clip=float(max_road_clip),
                 road_dump=road_dump or None,
                 require_road_dump=bool(require_road_dump),
+                drop_garage=bool(drop_garage),
                 cams=train_cams,
                 cache=cache,
                 clip_sidecar=sidecar,
@@ -4596,6 +4606,7 @@ def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[s
         road_dump=road_dump,
         max_road_clip=max_road_clip,
         require_road_dump=require_road_dump,
+        drop_garage=not bool(getattr(args, "keep_garage_decks", False)),
         ckpt_dir=Path(args.ckpt_dir) if args.ckpt_dir else None,
         ckpt_min_free_gb=args.ckpt_min_free_gb,
         cam_age=bool(args.cam_age),
@@ -5165,6 +5176,7 @@ def main(argv: list[str] | None = None) -> None:
                 road_dump=road_dump,
                 max_road_clip=max_road_clip,
                 require_road_dump=require_road_dump,
+                drop_garage=not bool(getattr(args, "keep_garage_decks", False)),
                 ckpt_dir=Path(args.ckpt_dir) if args.ckpt_dir else None,
                 ckpt_min_free_gb=args.ckpt_min_free_gb,
                 cam_age=bool(args.cam_age),

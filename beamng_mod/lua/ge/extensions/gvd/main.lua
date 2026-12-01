@@ -1627,9 +1627,12 @@ local function applyCmdJson(dt)
   local staleUs = math.floor(cmdStaleAcc * 1e6 + 0.5)
   -- A file left over from an old session has heartbeat_mtime far behind the wall clock.
   local ancient = hb ~= nil and (M._cmdWallClock() - hb) > CMD_DEAD_S
+  -- An explicit engaged=false is the supervisor's clean hands-off, not a dead driver. Anything else
+  -- (engaged=true, or no readable file: missing / empty / torn) falls to the dead-man (#126).
+  local handoff = cmd ~= nil and cmd.engaged == false
   if staleUs >= CMD_DEAD_S * 1e6 or ancient then
-    if applying then
-      -- Dead-man: the stream died while we held the car. Release it and disengage; Alt+G re-arms.
+    if applying or not handoff then
+      -- Dead-man: the stream died. Release it (if held) and disengage; Alt+G re-arms.
       releaseInputs('command stream dead')
       engaged = false
       fadeAcc = 0
@@ -1640,6 +1643,8 @@ local function applyCmdJson(dt)
     end
     return
   end
+  -- Stale and not a clean handoff (e.g. unreadable file) skips the release below: brake hold (#126).
+  local stale = staleUs >= CMD_STALE_S * 1e6
   if not cmd or cmd.engaged ~= true then
     -- An AEB/reverse park hold is written with engaged=false and hold_park=true.
     -- Apply that hold even if this tick still thinks we are engaged.
@@ -1652,11 +1657,13 @@ local function applyCmdJson(dt)
       end
       return
     end
-    -- Supervisor is not driving (has not read Alt+G yet / vetoed / shutting down): hands off.
-    releaseInputs('supervisor not driving')
-    return
+    -- Supervisor not driving (no Alt+G yet / veto / shutdown): hands off.
+    if handoff or not stale then
+      releaseInputs('supervisor not driving')
+      return
+    end
   end
-  if cmd.heartbeat_only == true and staleUs < CMD_STALE_S * 1e6 then
+  if not stale and cmd.heartbeat_only == true then
     -- Tech: BeamNGpy drives with vehicle.control; this file is its heartbeat only. Fresh: hands
     -- off (drop a stale hold). Stale and dead below act exactly as on retail.
     releaseInputs('tech heartbeat fresh')
@@ -1679,7 +1686,7 @@ local function applyCmdJson(dt)
       return
     end
   end
-  if staleUs >= CMD_STALE_S * 1e6 then
+  if stale then
     -- Stream hiccup: straighten + brake, no throttle, until fresh commands resume.
     applying = true
     applyInputs(veh, 0, 0, 1)

@@ -510,13 +510,13 @@ Combined main-only cache estimate ≈ 19.15 GiB aggregate on E: (many ≤ 3.5 GB
 
 ### Recommended maps
 
-The default collect pool is still `west_coast_usa`, `italy`, and `east_coast_usa`. These extra maps are unofficial community mods from the [official BeamNG Repository](https://www.beamng.com/resources/). They are not shipped with this repo. Install them yourself in BeamNG (in-game Repository, or the zip in the BeamNG mods folder). Use them only locally for training; do not add map files to this repository.
+The default collect pool is still `west_coast_usa`, `italy`, and `east_coast_usa`. These extra maps are unofficial community mods from the [official BeamNG Repository](https://www.beamng.com/resources/). They are not shipped with this repo. Install them yourself in BeamNG (in-game Repository, or the zip in the BeamNG mods folder). Install them locally, follow each author's terms, and do not add map files or assets to this repository.
 
 GVD is pinned to BeamNG.tech 0.39. Confirm a map loads on that version, and that DecalRoads, the AI navgraph (`map.nodes`), and any signals you care about are present, before a long collect.
 
 - **[Autobahn 57k](https://www.beamng.com/resources/autobahn-57k.33295/)** by Grille. About 57 km of looping German Autobahn with fast AI traffic, ramps, and rest stops. Best first install for long-highway data; version 1.6 targets 0.39.
-- **[MBWR City](https://www.beamng.com/resources/mbwr-city.34330/)** by Grille. Dense New York–style downtown with wide roads, highway bridges, tunnels, and traffic support. Last updated 2025-06-23, so confirm it loads on Tech 0.39 before a long collect. Traffic lights are not advertised on the resource page.
-- **[Polish Roads](https://www.beamng.com/resources/polish-roads.5846/)** by mcct. Semi-realistic Polish city, industrial, and countryside roads with remastered traffic lights, signs, and traffic that follows speed limits. Current 3.4 requires BeamNG 0.40 (ahead of GVD's 0.39 pin) and is a large, RAM-heavy download. Install only after a 0.39-era zip is confirmed, or after GVD moves Tech to 0.40. The author does not allow using or selling their assets or modifying the map; local training only, never redistribute.
+- **[MBWR City](https://www.beamng.com/resources/mbwr-city.34330/)** by Grille, a port from Mercedes-Benz World Racing (2003, Unique Games). Dense New York–style downtown with wide roads, highway bridges, tunnels, and traffic support. Last updated 2025-06-23, so confirm it loads on Tech 0.39 before a long collect. Traffic lights are not advertised on the resource page.
+- **[Polish Roads](https://www.beamng.com/resources/polish-roads.5846/)** by mcct. Semi-realistic map based on Poland, with the atmosphere of Silesian estates and countryside, and traffic that follows the speed limits. Current 3.4 requires BeamNG 0.40 (ahead of GVD's 0.39 pin) and is a large, RAM-heavy download. Install only after a 0.39-era zip is confirmed, or after GVD moves Tech to 0.40. The author does not allow using or selling their assets or modifying the map; never redistribute it.
 
 ### Training flags
 

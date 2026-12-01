@@ -16,7 +16,8 @@ D1  A forced disengage that cannot land right away is kept pending, and the enga
 D2  The pending disengage is retried on every read and lands as soon as the file is free.
     After that, the file on disk says ``engaged:false``.
 D3  A transient hold longer than the tick budget (15 ms) still lands inside the first call.
-D4  A newer engage write supersedes a pending disengage only once it lands.
+D4  A newer engage write supersedes a pending disengage only once it lands; a dropped
+    engage is never kept pending and never replaces a pending disengage (D4b, D4c).
 D5  No production module reads Alt+G / the bot latch through ``actuate`` directly.
 """
 from __future__ import annotations
@@ -77,6 +78,23 @@ def held(target_name: str, *, fails: int | None = None, seconds: float | None = 
         Path.replace = _REAL_REPLACE
 
 
+@contextmanager
+def held_also(target_name: str):
+    """A second held file on top of ``held`` (wraps whatever Path.replace is now)."""
+    inner = Path.replace
+
+    def fake(self, dst):
+        if Path(dst).name == target_name:
+            raise PermissionError(13, "held by Lua", str(dst))
+        return inner(self, dst)
+
+    Path.replace = fake
+    try:
+        yield
+    finally:
+        Path.replace = inner
+
+
 class _FakeClock:
     """state_io's clock for D3: advances only by sleep(), so the hold vs budget is exact."""
 
@@ -116,6 +134,10 @@ def on_disk(p: Path) -> bool | None:
 
 def pending(name: str = "gvd_engage.json") -> bool:
     return _S.disengage_pending(name)
+
+
+def pending_payload(name: str = "gvd_engage.json") -> dict:
+    return _S._pending_disengage[name][1]
 
 
 def landed_engage(engaged: bool, **kw) -> bool:
@@ -194,9 +216,74 @@ def test_engage_supersedes_pending_only_when_landed() -> None:
             act.write_engage_flag(False, disengage_reason="reverse")
             act.write_engage_flag(True)  # cannot land either
             assert pending() is True, "an engage that did not land dropped the pending disengage"
+            assert pending_payload()["engaged"] is False, "a failed engage replaced the pending disengage"
             assert eio.read_engage_flag() is False
+        # Released: the flush lands the old disengage, never the failed engage.
+        assert eio.read_engage_flag() is False
+        assert on_disk(eng) is False, "flush wrote engaged:true (a failed engage was retried)"
+        assert pending() is False
         act.write_engage_flag(True)
         assert eio.read_engage_flag() is True
+        # A landed engage supersedes a pending disengage directly (no flush in between).
+        with held("gvd_engage.json"):
+            act.write_engage_flag(False, disengage_reason="reverse")
+            assert pending() is True
+        act.write_engage_flag(True)
+        assert pending() is False, "a landed engage left the old disengage pending"
+        assert eio.read_engage_flag() is True
+
+
+def test_failed_engage_is_never_pending() -> None:
+    """D4b (Skeptic cda8e07 Nit): a dropped engaged:true write is NOT kept for retry. Storing it
+    would be a delayed engage with no fresh user action."""
+    with tempfile.TemporaryDirectory() as d, bus(Path(d)) as (eng, bot):
+        act.write_engage_flag(False, disengage_reason="none")
+        act.write_bot_engage(False)
+        be = eio.BotEngage()
+        assert be.poll() is False
+        with held("gvd_engage.json"), held_also("gvd_bot_engage.json"):
+            act.write_engage_flag(True)
+            act.write_bot_engage(True)
+            assert pending("gvd_engage.json") is False, "a failed engage was kept pending"
+            assert pending("gvd_bot_engage.json") is False, "a failed bot engage was kept pending"
+            assert _S._pending_disengage == {}
+        # Released: no phantom flush brings the engage back.
+        assert eio.read_engage_flag() is False
+        assert be.poll() is False
+        assert on_disk(eng) is False and on_disk(bot) is False, "a failed engage landed later"
+
+
+def test_hypothesis_pending_is_only_ever_a_disengage() -> None:
+    """D4c: any sequence of dropped engage/disengage writes leaves pending = the disengage (if any
+    was dropped), never an engage; after release one read lands engaged:false or touches nothing."""
+    from hypothesis import given, settings, strategies as hs
+
+    @settings(max_examples=40, deadline=None, derandomize=True)
+    @given(ops=hs.lists(hs.booleans(), min_size=1, max_size=8), bot=hs.booleans())
+    def prop(ops: list[bool], bot: bool) -> None:
+        with tempfile.TemporaryDirectory() as d, bus(Path(d)) as (eng, botp):
+            name = "gvd_bot_engage.json" if bot else "gvd_engage.json"
+            path = botp if bot else eng
+            be = eio.BotEngage()
+            if bot:
+                act.write_bot_engage(False)
+            else:
+                act.write_engage_flag(False, disengage_reason="none")
+            with held(name):
+                for engage in ops:
+                    if bot:
+                        act.write_bot_engage(engage)
+                    else:
+                        act.write_engage_flag(engage, disengage_reason=None if engage else "crash")
+                    if pending(name):
+                        assert pending_payload(name)["engaged"] is False, ops
+                assert pending(name) is (False in ops), ops
+            on = be.poll() if bot else eio.read_engage_flag()
+            assert on is False, ops
+            assert on_disk(path) is False, f"flush landed an engage: {ops}"
+            assert pending(name) is False
+
+    prop()
 
 
 def test_hypothesis_disengage_eventually_lands() -> None:

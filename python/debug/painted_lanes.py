@@ -88,6 +88,20 @@ _FAR_ARC_M = 1.0e6
 # dropped (never another deck's), and the call is flagged: ``PaintedLanes.last_deck_capped`` is True,
 # so the result is incomplete and the caller must not write it as a complete label.
 _DECK_WORK_MAX = 80000
+# ROAD_CARRIERS (#297 Fix 3, Skeptic's clip000 152-bar case). A road with no lane paint under the car (clip000
+# f54-f74 / f187-f213: a 13-15 deg descent painted only at the stop bars) gave the deck gate no seed, so the ego
+# road's own bars 30-55 m ahead were dropped (60 of the 64 on-road drops). ``PaintedLanes(..., roads=...)`` adds
+# the map's road network centrelines (BeamNG's evaluated edges, ``middle`` xyz every few metres; the same road
+# dump gt_geom snaps to, ``tests/fixtures/roads/<map>.json.gz``) to the deck graph as carriers: seeded, joined and
+# stacked exactly like paint (gt_geom's rule, no other threshold), so the gate follows the road's own z to the bar
+# and a deck stacked over / under it is still dropped. Carriers are never output (``_frame`` keeps paint only).
+# Without ``roads`` (default; every live caller) nothing changes. Not the DecalRoad ``road_invisible`` nodes:
+# their chords span up to 74 m and miss a sag by 2.2 m (clip000 f60), which stacks the road's own paint. Paint
+# with no carrier and no paint at the car's height is never guessed (GROUND_FALLBACK below).
+# GROUND_FALLBACK: with no paint / carrier at the car's height, ``stop_lines_ahead(..., past=)`` seeds from
+# gt_geom.ego_ground_at's past-slope ground (the car's own grade over its last 10 m) within PAST_SLOPE_RANGE_M
+# (3.5 m, clip000's worst curvature) only; bars it cannot decide are ``last_unknown_bars`` (withheld, flagged),
+# not dropped as another deck's.
 # A lane line runs with the car. Stop lines and crosswalk bars run across it.
 HEADING_MAX_DEG = 45.0
 # Near-perpendicular paint is a stop line / crosswalk, not a lane.
@@ -124,6 +138,11 @@ LANE_LINE_MATERIALS = frozenset(
 def is_paint(material: Any) -> bool:
     """True for a lane-line material (``LANE_LINE_MATERIALS``), case-insensitive."""
     return str(material or "").strip().lower() in LANE_LINE_MATERIALS
+
+
+def road_centrelines(roads: Any) -> list[np.ndarray]:
+    """``ROAD_CARRIERS``: ``gt_geom.road_centrelines`` (the shared ground-source parser) as (n, 3) arrays."""
+    return [np.asarray(p, dtype=float) for p in gt_geom.road_centrelines(roads)]
 
 
 def _plan_foot(px: Any, py: Any, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -445,10 +464,13 @@ def _reaches(n: int, cell: np.ndarray, I: np.ndarray, J: np.ndarray, subsets: li
 class PaintedLanes:
     """Grid of painted segments for one map."""
 
-    def __init__(self, decals: Iterable[dict[str, Any]], *, deck_work_max: int | None = None) -> None:
+    def __init__(
+        self, decals: Iterable[dict[str, Any]], *, deck_work_max: int | None = None, roads: Any = None,
+    ) -> None:
         """``deck_work_max``: None (default) runs the deck gate exact; an int bounds each call's
         search (live caller only, see ``_DECK_WORK_MAX``) and flags a capped call
-        (``last_deck_capped``)."""
+        (``last_deck_capped``). ``roads``: the map's road network (``ROAD_CARRIERS``), deck gate
+        only; None (default) is paint alone."""
         if deck_work_max is not None and (isinstance(deck_work_max, bool) or int(deck_work_max) != deck_work_max
                                           or deck_work_max < 0):
             raise ValueError(f"deck_work_max is None (exact) or a work count >= 0, not {deck_work_max!r}")
@@ -460,7 +482,12 @@ class PaintedLanes:
                 continue
             p = _catmull_rom(nodes)
             segs.append(np.hstack([p[:-1], p[1:]]))
+        n_paint = sum(len(x) for x in segs)
+        for p in road_centrelines(roads):
+            segs.append(np.hstack([p[:-1], p[1:]]))
         self.segs = np.vstack(segs) if segs else np.zeros((0, 6))
+        # Per segment: lane paint (True) or a road-centreline carrier (False, ROAD_CARRIERS): never output.
+        self._paint = np.arange(len(self.segs)) < n_paint
         grid: dict[tuple[int, int], list[int]] = defaultdict(list)
         mid = (self.segs[:, :2] + self.segs[:, 3:5]) * 0.5
         for j, (x, y) in enumerate(mid):
@@ -487,8 +514,12 @@ class PaintedLanes:
         self._loc = np.full(n, -1, dtype=np.int64)  # global -> window index, for _loc_idx
         self._loc_idx: np.ndarray | None = None
         # Last gate result: lane_at, stop_lines_ahead and masked_cross_paint at one pose reuse it
-        # (pose, mask, capped).
-        self._last_deck: tuple[tuple[float, float, float], np.ndarray, bool] | None = None
+        # (pose[+past], mask, capped, seedless).
+        self._last_deck: tuple[tuple[float, ...], np.ndarray, bool, bool] | None = None
+        # The last gated call had no paint / road carrier at the car's height (GROUND_FALLBACK).
+        self.last_deck_seedless = False
+        self.last_unknown_bars: list[dict[str, Any]] = []
+        self._dir = (0.0, 1.0)
         # Work of the last gate call's search, as counted against deck_work_max (0: no search).
         self.last_deck_work = 0
         # The last lane_at / stop_lines_ahead / masked_cross_paint call hit deck_work_max: stacked
@@ -506,7 +537,15 @@ class PaintedLanes:
             self._loc_idx = idx
         return self._loc
 
-    def _ego_deck(self, idx: np.ndarray, pos: Any) -> np.ndarray:
+    @staticmethod
+    def _foot_xy(px: float, py: float, s: np.ndarray) -> list[tuple[float, float]]:
+        """Plan foot of (px, py) on each segment row of ``s``."""
+        ax, ay, bx, by = s[:, 0], s[:, 1], s[:, 3], s[:, 4]
+        dx, dy = bx - ax, by - ay
+        t = np.clip(((px - ax) * dx + (py - ay) * dy) / np.maximum(dx * dx + dy * dy, 1e-12), 0.0, 1.0)
+        return list(zip((ax + t * dx).tolist(), (ay + t * dy).tolist()))
+
+    def _ego_deck(self, idx: np.ndarray, pos: Any, past: Any = None) -> np.ndarray:
         """Mask over ``self.segs[idx]``: paint on the ego's own road surface.
 
         Same rule as the road snap (``gt_geom``): the car's ground is
@@ -541,12 +580,16 @@ class PaintedLanes:
         (offline labellers, the default) the search runs to the end: exact.
         """
         pose = (float(pos[0]), float(pos[1]), float(pos[2]))
+        if past is not None:  # the past-slope ground (no seed at the car) depends on the history too
+            pose = pose + tuple(float(v) for q in past for v in q[:3])
         last = self._last_deck
         if last is not None and last[0] == pose:  # the window is a function of x, y
             self.last_deck_capped = last[2]
+            self.last_deck_seedless = last[3]
             return last[1].copy()
         self.last_deck_work = 0
         self.last_deck_capped = False
+        self.last_deck_seedless = False
         n = len(idx)
         kept = np.zeros(n, dtype=bool)
         if not n:
@@ -558,7 +601,17 @@ class PaintedLanes:
         dist, zf = _plan_foot(float(pos[0]), float(pos[1]), s)
         seed = np.flatnonzero(gt_geom.same_deck(zf, ground))
         if not len(seed):
-            self._last_deck = (pose, kept.copy(), False)
+            # No paint / road carrier at the car's height (GROUND_FALLBACK): the car's own past grade,
+            # gt_geom.ego_ground_at, within PAST_SLOPE_RANGE_M ahead only. Nothing else is seeded.
+            self.last_deck_seedless = True
+            if past is not None:
+                fxy = self._foot_xy(float(pos[0]), float(pos[1]), s)
+                gz, src = gt_geom.ego_ground_at(fxy, pos, self._dir, past=past)
+                ok = np.asarray([k == "past_slope" for k in src], dtype=bool)
+                gz = np.asarray(gz, dtype=float)
+                seed = np.flatnonzero(ok & (np.abs(zf - np.where(ok, gz, 0.0)) < gt_geom.DECK_DZ_M))
+        if not len(seed):
+            self._last_deck = (pose, kept.copy(), False, self.last_deck_seedless)
             return kept
         reached = self._reach_all.reach(idx, loc, center, seed)
         stacked = self._stacked[idx]
@@ -566,10 +619,13 @@ class PaintedLanes:
         cand = np.flatnonzero(reached & stacked)
         _, at = _expand(self._sptr[idx[cand]], self._sptr[idx[cand] + 1])
         if not len(at) or not (loc[self._sto[at]] >= 0).any():
-            self._last_deck = (pose, reached.copy(), False)
+            self._last_deck = (pose, reached.copy(), False, self.last_deck_seedless)
             return reached
         best = np.full(n, np.inf)
-        best[seed] = dist[seed] + np.where(dist[seed] <= SEARCH_M, 0.0, _FAR_ARC_M)
+        # Nearest first in 3D (plan distance and height above / below the car's ground), not plan distance alone:
+        # two decks both within DECK_DZ_M of the car's ground are told apart by which one the car is on.
+        d3 = np.hypot(dist[seed], zf[seed] - ground)
+        best[seed] = d3 + np.where(dist[seed] <= SEARCH_M, 0.0, _FAR_ARC_M)
         heap = [(float(best[k]), int(k)) for k in seed]
         heapq.heapify(heap)
         done = np.zeros(n, dtype=bool)
@@ -612,11 +668,11 @@ class PaintedLanes:
             nb = nb[nb >= 0]
             src = np.concatenate([np.flatnonzero(kept & ~stacked), seed[~stacked[seed]], nb[~stacked[nb]]])
             kept = (kept & stacked) | (self._reach_flat.reach(idx, loc, center, src) & ~stacked)
-        self._last_deck = (pose, kept.copy(), capped)
+        self._last_deck = (pose, kept.copy(), capped, self.last_deck_seedless)
         return kept
 
     def __bool__(self) -> bool:
-        return len(self.segs) > 0
+        return bool(self._paint.any())
 
     def _frame(
         self,
@@ -625,9 +681,11 @@ class PaintedLanes:
         z_max_m: float | None,
         heading_max_deg: float | None,
         heading_min_deg: float | None = None,
+        past: Any = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
         """Nearby paint segments in the vehicle frame: ``(p0, f, r, ax, ay, bx, by)``."""
         self.last_deck_capped = False
+        self.last_deck_seedless = False
         f = np.asarray([float(direction[0]), float(direction[1])])
         norm = float(np.hypot(*f))
         if norm < 1e-6:
@@ -640,11 +698,12 @@ class PaintedLanes:
             return None
         ids = np.concatenate(idx)
         s = self.segs[ids]
-        keep = np.ones(len(s), dtype=bool)
+        keep = self._paint[ids].copy()  # road carriers decide the deck; only paint is output
         if z_max_m is not None and len(pos) >= 3 and pos[2] is not None:
             if float(z_max_m) != gt_geom.DECK_DZ_M:
                 raise ValueError(f"z_max_m is the gt_geom deck gate ({gt_geom.DECK_DZ_M}) or None, not {z_max_m}")
-            keep &= self._ego_deck(ids, pos)
+            self._dir = (float(direction[0]), float(direction[1]))
+            keep &= self._ego_deck(ids, pos, past)
         if heading_max_deg is not None or heading_min_deg is not None:
             d = s[:, 3:5] - s[:, :2]
             dl = np.hypot(d[:, 0], d[:, 1])
@@ -762,16 +821,38 @@ class PaintedLanes:
         direction: Any,
         *,
         z_max_m: float | None = Z_MAX_M,
+        past: Any = None,
     ) -> list[dict[str, Any]]:
         """Near-perpendicular paint in the ego corridor, labelled ``src=stop_line``.
 
         Parallel lane paint is unchanged: this uses a complementary heading
         window and never writes ``lane_gt``.
+
+        ``past``: the car's earlier ref-node positions (time order), for the past-slope ground when no paint /
+        road carrier is at the car's height (GROUND_FALLBACK). ``last_unknown_bars``: after a gated call with no
+        seed at the car, the corridor bars the gate could not decide (not on the past-slope ground within
+        PAST_SLOPE_RANGE_M): withheld from the result, never decided as another deck's.
         """
         frame = self._frame(
-            pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
+            pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG, past=past,
         )
-        return _bars_from_frame(frame, src="stop_line", valid=True)
+        bars = _bars_from_frame(frame, src="stop_line", valid=True)
+        self.last_unknown_bars = []
+        if z_max_m is not None and self.last_deck_seedless:
+            capped = self.last_deck_capped
+            raw = _bars_from_frame(
+                self._frame(pos, direction, None, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG),
+                src="stop_line", valid=False,
+            )
+            self.last_deck_capped, self.last_deck_seedless = capped, True
+            have = [b["y_m"] for b in bars]
+            fallback = past is not None
+            self.last_unknown_bars = [
+                dict(b, deck="unknown") for b in raw
+                if all(abs(b["y_m"] - y) > 0.5 for y in have)
+                and not (fallback and 0.0 <= b["y_m"] <= gt_geom.PAST_SLOPE_RANGE_M)
+            ]
+        return bars
 
     def masked_cross_paint(
         self,

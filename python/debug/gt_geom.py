@@ -1511,3 +1511,199 @@ def update_curve_preview(
         lost=bool(discontinuous or jumped or memory.age_s > PREVIEW_LOST_S),
         road_id=memory.road_id,
     )
+
+
+# ---------------------------------------------------------------- ego-deck ground height (#297 Fix 3)
+#
+# ``ego_ground_at``: the height of the EGO's road surface at query plan points, from the best source there:
+#   1. "centreline": the map's road network (``road_centrelines``) followed from the car, nearest-first along the
+#      roads (a road joins another where a vertex is within GROUND_JOIN_M in plan and same_deck there); the query
+#      takes the reached centreline whose plan foot is within GROUND_QUERY_M, smallest arc from the car (a deck
+#      stacked over / under the ego road is reached only around / up a ramp, so later).
+#   2. "future": offline only, the ego's own later poses (time order), the first within GROUND_FUTURE_M in plan.
+#   3. "past_slope": the ego's own grade over its last PAST_SLOPE_WINDOW_M of travel (past poses, NOT body pitch),
+#      extrapolated along the heading, only 0 <= ahead <= range_m (PAST_SLOPE_RANGE_M).
+#   4. "unknown": none of the above (height NaN). Callers must not decide a deck there (withhold, flag).
+# PAST_SLOPE_RANGE_M: clip000's worst vertical curvature (ego z over plan arc, quadratic fit over 10 m,
+# curvature_clip000.py) is kappa = 0.0306 1/m (s = 310 m). The secant slope over the last W m is z' at W/2 behind
+# the car, so the error R ahead is <= 0.5 * kappa * (R^2 + R * W). Held under DECK_DZ_M / 2 = 0.75 m with W = 10:
+# R = (-W + sqrt(W^2 + 8 * 0.75 / kappa)) / 2 = 3.60 m -> 3.5 m. (15 m would err 5.7 m; 0.5*kappa*15^2 alone 3.4 m.)
+GROUND_SOURCES = ("centreline", "future", "past_slope", "unknown")
+GROUND_JOIN_M = 3.0
+GROUND_QUERY_M = 5.0
+GROUND_SEED_M = 5.0
+GROUND_FUTURE_M = 2.0
+PAST_SLOPE_WINDOW_M = 10.0
+PAST_SLOPE_KAPPA_MAX = 0.0306
+PAST_SLOPE_RANGE_M = 3.5
+
+
+def road_centrelines(roads: object) -> list[list[tuple[float, float, float]]]:
+    """Each road's edge ``middle`` points (x, y, z), n >= 2, from a road dump / fixture payload
+    (``{"road_network": {...}}``), its ``road_network`` dict (id -> {"edges": [{"middle": [x, y, z]}]}), or None."""
+    if isinstance(roads, dict) and isinstance(roads.get("road_network"), dict):
+        roads = roads["road_network"]
+    if not isinstance(roads, dict):
+        return []
+    out: list[list[tuple[float, float, float]]] = []
+    for rid in sorted(roads, key=str):
+        road = roads[rid]
+        edges = road.get("edges") if isinstance(road, dict) else None
+        pts = []
+        for e in edges or ():
+            m = e.get("middle") if isinstance(e, dict) else None
+            if isinstance(m, (list, tuple)) and len(m) >= 3:
+                q = (float(m[0]), float(m[1]), float(m[2]))
+                if all(math.isfinite(v) for v in q):
+                    pts.append(q)
+        if len(pts) >= 2:
+            out.append(pts)
+    return out
+
+
+def _foot(px: float, py: float, a: tuple, b: tuple) -> tuple[float, float, float]:
+    """(plan distance, t, z) of (px, py)'s foot on segment a-b."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    t = ((px - a[0]) * dx + (py - a[1]) * dy) / max(dx * dx + dy * dy, 1e-12)
+    t = min(1.0, max(0.0, t))
+    return math.hypot(px - (a[0] + t * dx), py - (a[1] + t * dy)), t, a[2] + t * (b[2] - a[2])
+
+
+def _centreline_ground(points, pos, lines, reach_m):
+    import heapq
+
+    ground = ego_ground_z(float(pos[2]))
+    px, py = float(pos[0]), float(pos[1])
+    lines = [ln for ln in lines if any(math.hypot(p[0] - px, p[1] - py) <= reach_m for p in ln)]
+    verts = [(li, k) for li, ln in enumerate(lines) for k in range(len(ln))]
+    index = {v: n for n, v in enumerate(verts)}
+    best = [math.inf] * len(verts)
+    heap = []
+    for li, ln in enumerate(lines):
+        for k in range(len(ln) - 1):
+            d, t, z = _foot(px, py, ln[k], ln[k + 1])
+            if d <= GROUND_SEED_M and same_deck(z, ground):
+                d3 = math.hypot(d, z - ground)  # nearest in 3D: the car's height counts, not plan distance alone
+                for kk, w in ((k, t), (k + 1, 1.0 - t)):
+                    seg = math.hypot(ln[k + 1][0] - ln[k][0], ln[k + 1][1] - ln[k][1])
+                    c = d3 + w * seg
+                    n = index[(li, kk)]
+                    if c < best[n]:
+                        best[n] = c
+                        heapq.heappush(heap, (c, n))
+    # joins between roads: vertex pairs within GROUND_JOIN_M in plan, same deck
+    cell: dict = {}
+    for n, (li, k) in enumerate(verts):
+        p = lines[li][k]
+        cell.setdefault((int(p[0] // GROUND_JOIN_M), int(p[1] // GROUND_JOIN_M)), []).append(n)
+    done = [False] * len(verts)
+    while heap:
+        c, n = heapq.heappop(heap)
+        if done[n] or c > best[n]:
+            continue
+        done[n] = True
+        li, k = verts[n]
+        p = lines[li][k]
+        nbrs = []
+        for kk in (k - 1, k + 1):
+            if 0 <= kk < len(lines[li]):
+                q = lines[li][kk]
+                nbrs.append((index[(li, kk)], math.hypot(q[0] - p[0], q[1] - p[1])))
+        cx, cy = int(p[0] // GROUND_JOIN_M), int(p[1] // GROUND_JOIN_M)
+        for a in (-1, 0, 1):
+            for b in (-1, 0, 1):
+                for m in cell.get((cx + a, cy + b), ()):
+                    lj, kj = verts[m]
+                    if lj == li:
+                        continue
+                    q = lines[lj][kj]
+                    dd = math.hypot(q[0] - p[0], q[1] - p[1])
+                    if dd <= GROUND_JOIN_M and same_deck(q[2], p[2]):
+                        nbrs.append((m, dd))
+        for m, w in nbrs:
+            if not done[m] and c + w < best[m]:
+                best[m] = c + w
+                heapq.heappush(heap, (c + w, m))
+    out = []
+    for qx, qy in points:
+        cand = []
+        for li, ln in enumerate(lines):
+            for k in range(len(ln) - 1):
+                ba, bb = best[index[(li, k)]], best[index[(li, k + 1)]]
+                if not (math.isfinite(ba) and math.isfinite(bb)):
+                    continue
+                d, t, z = _foot(qx, qy, ln[k], ln[k + 1])
+                if d <= GROUND_QUERY_M:
+                    cand.append((ba + t * (bb - ba), d, z))
+        if not cand:
+            out.append(None)
+            continue
+        # The deck: the one reached first along the roads (smallest arc). The height: that deck's road nearest in 3D.
+        deck = min(cand)[2]
+        # (3D: where two roads of one deck lie 1 m apart in z, the one at the deck's height wins, not the plan-nearer.)
+        out.append(min((math.hypot(d, z - deck), z) for _arc, d, z in cand if same_deck(z, deck))[1])
+    return out
+
+
+def ego_ground_at(
+    points: object,
+    pos: object,
+    direction: object,
+    *,
+    centrelines: object = None,
+    future: object = None,
+    past: object = None,
+    range_m: float = PAST_SLOPE_RANGE_M,
+) -> tuple[list[float], list[str]]:
+    """Ego-road surface height at each query plan point ``points`` [(x, y), ...] for the car at ``pos`` (x, y, z ref
+    node) heading ``direction``. Returns (heights, sources): one height (NaN when unknown) and one of
+    GROUND_SOURCES per point, first source that answers: centreline -> future -> past_slope -> unknown.
+
+    ``centrelines``: a road dump / ``road_network`` dict / list of [(x, y, z), ...] polylines (None: skip).
+    ``future``: the ego's later ref-node positions, time order (offline labellers only; None: skip).
+    ``past``: the ego's earlier ref-node positions, time order, oldest first, not including ``pos`` (None: skip).
+    ``range_m``: past-slope extrapolation limit ahead (default PAST_SLOPE_RANGE_M; points behind or past it are
+    not extrapolated)."""
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    n = len(pts)
+    z: list[float] = [math.nan] * n
+    src: list[str] = ["unknown"] * n
+    if pos is None or len(pos) < 3 or pos[2] is None:
+        return z, src
+    if centrelines is not None:
+        lines = centrelines if isinstance(centrelines, list) else road_centrelines(centrelines)
+        reach = max([math.hypot(x - float(pos[0]), y - float(pos[1])) for x, y in pts] + [0.0]) + 60.0
+        for i, g in enumerate(_centreline_ground(pts, pos, lines, reach)):
+            if g is not None:
+                z[i], src[i] = g, "centreline"
+    if future is not None:
+        fut = [(float(q[0]), float(q[1]), float(q[2])) for q in future if q is not None and len(q) >= 3]
+        for i, (x, y) in enumerate(pts):
+            if src[i] != "unknown":
+                continue
+            for q in fut:
+                if math.hypot(q[0] - x, q[1] - y) <= GROUND_FUTURE_M:
+                    z[i], src[i] = ego_ground_z(q[2]), "future"
+                    break
+    if past is not None:
+        hist = [(float(q[0]), float(q[1]), float(q[2])) for q in past if q is not None and len(q) >= 3]
+        arc, prev, then = 0.0, (float(pos[0]), float(pos[1]), float(pos[2])), None
+        for q in reversed(hist):
+            arc += math.hypot(q[0] - prev[0], q[1] - prev[1])
+            prev = q
+            if arc >= PAST_SLOPE_WINDOW_M:
+                then = q
+                break
+        fx, fy = float(direction[0]), float(direction[1])
+        norm = math.hypot(fx, fy)
+        if then is not None and norm > 1e-6:
+            slope = (float(pos[2]) - then[2]) / arc
+            fx, fy = fx / norm, fy / norm
+            g0 = ego_ground_z(float(pos[2]))
+            for i, (x, y) in enumerate(pts):
+                if src[i] != "unknown":
+                    continue
+                ahead = (x - float(pos[0])) * fx + (y - float(pos[1])) * fy
+                if 0.0 <= ahead <= float(range_m):
+                    z[i], src[i] = g0 + slope * ahead, "past_slope"
+    return z, src

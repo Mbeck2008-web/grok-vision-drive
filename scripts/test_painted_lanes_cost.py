@@ -23,7 +23,7 @@ Checks:
 - the budget never changes a lane and only ever drops paint (mask with the
   budget is a subset of the mask without it).
 - same masks as the reference: the ca5cb5e algorithm (per-segment joins,
-  CONFLICT_CELL_M cells, Dijkstra over the window), written out here, on real
+  CONFLICT_CELL_M cells, Dijkstra over the window, seeds nearest first in 3D), written out here, on real
   dense / spiral / garage poses.
 - stop / cross under the budget (r4 Fix 2): on stacked scenes at every budget, stop_lines_ahead /
   masked_cross_paint are a subset of the exact result with no other-deck bar, an uncapped call is
@@ -204,7 +204,9 @@ class _Reference:
         dist, zf = pl._plan_foot(float(pos[0]), float(pos[1]), s)
         seed = np.flatnonzero(gt_geom.same_deck(zf, ground))
         best = np.full(n, np.inf)
-        best[seed] = dist[seed] + np.where(dist[seed] <= pl.SEARCH_M, 0.0, pl._FAR_ARC_M)
+        # Seeds nearest first in 3D (#297 Fix 3): plan distance and height from the car's ground. The ca5cb5e plan-only
+        # order picked the other level at one real garage pose (89.0 m vs the car's own 91.29 m road, 3.2 m off).
+        best[seed] = np.hypot(dist[seed], zf[seed] - ground) + np.where(dist[seed] <= pl.SEARCH_M, 0.0, pl._FAR_ARC_M)
         heap = [(float(best[k]), int(k)) for k in seed]
         heapq.heapify(heap)
         local = np.full(len(self.segs), -1, dtype=np.int64)

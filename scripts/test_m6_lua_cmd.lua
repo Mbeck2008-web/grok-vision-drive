@@ -377,7 +377,8 @@ clearEvents()
 writeCmd(true, 0.9, 0.9, 0.0, -100)
 M.onUpdate(0.06)
 check(#events == 0, 'ancient cmd (old session) ignored')
-M.toggleEngage()
+-- #126: the dead-man disengages even though it never held the car (no Alt+G needed to clear it).
+check(not M.isEngaged(), 'ancient cmd at Alt+G → dead-man disengaged, never stuck ON')
 
 -- 11) player switches vehicle while GVD holds the wheel → old vehicle released, new one driven (+arcade)
 M.toggleEngage()

@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+from cam_stamp_fixture import stamped  # noqa: E402  (#297 Fix 1a: camera pose == row pose)
 
 EGO_POS = (0.0, 0.0, 0.0)
 EGO_DIR = (0.0, 1.0, 0.0)
@@ -305,7 +306,7 @@ def check_export_merges_static_catalog() -> None:
             "dir": [0.0, 1.0, 0.0],
             "tags": {"map": "west_coast_usa"},
         }
-        (root / "state.jsonl").write_text(json.dumps(state) + "\n", encoding="utf-8")
+        (root / "state.jsonl").write_text(json.dumps(stamped(state)) + "\n", encoding="utf-8")
         signals = {
             "t": 1.0,
             "signals": [{"cls": "traffic_light", "pos": [2.0, 10.0, 0.0], "state": "red"}],
@@ -357,7 +358,7 @@ def check_default_path_skips_scenetree() -> None:
             "dir": [0.0, 1.0, 0.0],
             "tags": {"map": "west_coast_usa"},
         }
-        (root / "state.jsonl").write_text(json.dumps(state) + "\n", encoding="utf-8")
+        (root / "state.jsonl").write_text(json.dumps(stamped(state)) + "\n", encoding="utf-8")
         signals = {
             "t": 1.0,
             "signals": [{"cls": "traffic_light", "pos": [2.0, 10.0, 0.0], "state": "red"}],

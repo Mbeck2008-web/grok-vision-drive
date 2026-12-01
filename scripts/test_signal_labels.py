@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+from cam_stamp_fixture import stamped  # noqa: E402  (#297 Fix 1a: camera pose == row pose)
 
 
 def check_isolation() -> None:
@@ -171,7 +172,7 @@ def check_export_cli() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "state.jsonl").write_text(
-            json.dumps({"t": 1.0, "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}) + "\n",
+            json.dumps(stamped({"t": 1.0, "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]})) + "\n",
             encoding="utf-8",
         )
         dump = root / "signals.json"
@@ -274,7 +275,7 @@ def check_export_cli_reads_recorder_rows() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        (root / "state.jsonl").write_text(json.dumps(CLIP000_F0_STATE) + "\n", encoding="utf-8")
+        (root / "state.jsonl").write_text(json.dumps(stamped(CLIP000_F0_STATE)) + "\n", encoding="utf-8")
         (root / "signals.jsonl").write_text(json.dumps(CLIP000_F0_SIGNALS) + "\n", encoding="utf-8")
         code = ex.main([str(root), "--signals", str(root / "signals.jsonl"), "--out", "signs.jsonl"])
         assert code == 0, code

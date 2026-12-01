@@ -301,11 +301,17 @@ def _ego_to_world(x: float, y: float, pos: Any, direction: Any) -> tuple[float, 
 
 
 def flag_ego_approach(
-    sign_rows: list[dict[str, Any]], state_rows: list[dict[str, Any]], tol_m: float = APPROACH_TOL_M,
+    sign_rows: list[dict[str, Any]],
+    state_rows: list[dict[str, Any]],
+    tol_m: float = APPROACH_TOL_M,
+    *,
+    pose_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Set ``ego_approach`` on every sign: True / False / None (see ``on_ego_track``), from hindsight.
 
     Rows are aligned by index with ``state_rows`` (the export writes one sign row per state row).
+    ``pose_rows`` (default ``state_rows``) is the pose each sign row was placed at; the track is always
+    the recorded ``state_rows``.
     Offline train/eval only: it reads the car's future poses, which the live path never has.
     """
     track: list[tuple[float, float]] = []
@@ -315,7 +321,8 @@ def flag_ego_approach(
         track.append(xy if xy is not None else (math.nan, math.nan))
     out: list[dict[str, Any]] = []
     for k, row in enumerate(sign_rows):
-        state = state_rows[k] if k < len(state_rows) else None
+        at = state_rows if pose_rows is None else pose_rows  # the pose the signs were placed at
+        state = at[k] if k < len(at) else None
         pose = ego_pose(state)
         if not isinstance(row, dict) or not isinstance(row.get("signs"), list) or pose is None:
             out.append(row)

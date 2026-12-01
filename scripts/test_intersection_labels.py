@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+from cam_stamp_fixture import stamped  # noqa: E402  (#297 Fix 1a: camera pose == row pose)
 sys.path.insert(0, str(ROOT / "tests"))
 
 from gvd_test_env import skip_check  # noqa: E402
@@ -279,7 +280,7 @@ def check_signs_cli_reads_per_tick_dump() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         with (root / "state.jsonl").open("w", encoding="utf-8") as fh:
-            for row in state:
+            for row in stamped(state):
                 fh.write(json.dumps(row) + "\n")
         dump = root / "signals.jsonl"
         with dump.open("w", encoding="utf-8") as fh:
@@ -320,7 +321,7 @@ def check_stop_line_scalar_masks_invalid() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "state.jsonl").write_text(
-            json.dumps({"t": 1.0, "map": "synth", "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}) + "\n",
+            json.dumps(stamped({"t": 1.0, "map": "synth", "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]})) + "\n",
             encoding="utf-8",
         )
         decal_path = root / "decals.json"

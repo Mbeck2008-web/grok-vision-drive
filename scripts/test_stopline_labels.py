@@ -14,6 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+from cam_stamp_fixture import stamped  # noqa: E402  (#297 Fix 1a: camera pose == row pose)
 
 from python.debug.painted_lanes import HEADING_MAX_DEG, LOOKAHEADS_M, PaintedLanes  # noqa: E402
 
@@ -232,7 +233,7 @@ def check_cli_sidecar() -> None:
         state = root / "state.jsonl"
         # One synthetic pose. The CLI labels from --decals JSON, not a level zip.
         state.write_text(
-            json.dumps({"t": 1.0, "map": "synth", "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}) + "\n",
+            json.dumps(stamped({"t": 1.0, "map": "synth", "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]})) + "\n",
             encoding="utf-8",
         )
         decals = _through_road() + [_line([(-2.0, 15.0), (2.0, 15.0)])]
@@ -259,7 +260,7 @@ def check_cli_reads_recorder_pose() -> None:
             {"t": 1.0 + 0.1 * k, "map": "synth", "ego": {"pos": [0.0, float(k), 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 10.0}}
             for k in range(3)
         ]
-        (root / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        (root / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in stamped(rows)), encoding="utf-8")
         decal_path = root / "decals.json"
         decal_path.write_text(json.dumps(_through_road() + [_line([(-2.0, 15.0), (2.0, 15.0)])]), encoding="utf-8")
         code = ls.main([str(root), "--decals", str(decal_path), "--out", "stoplines.jsonl"])
@@ -345,7 +346,7 @@ def check_ego_lane_flag() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         rows = [{"t": 1.0 + k, "map": "synth", "ego": {"pos": [0.0, 2.0 * k, 0.0], "dir": [0.0, 1.0, 0.0]}} for k in range(20)]
-        (root / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        (root / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in stamped(rows)), encoding="utf-8")
         (root / "decals.json").write_text(json.dumps(decals), encoding="utf-8")
         assert ls.main([str(root), "--decals", str(root / "decals.json"), "--out", "s.jsonl"]) == 0
         out = [json.loads(x) for x in (root / "s.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -357,7 +358,7 @@ def check_ego_lane_flag() -> None:
         root2.mkdir()
         turn = [{"t": 1.0 + k, "map": "synth", "ego": {"pos": [0.0, 2.0 * k, 0.0] if k <= 5 else [2.0 * (k - 5), 10.0, 0.0],
                  "dir": [0.0, 1.0, 0.0] if k <= 5 else [1.0, 0.0, 0.0]}} for k in range(20)]
-        (root2 / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in turn), encoding="utf-8")
+        (root2 / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in stamped(turn)), encoding="utf-8")
         assert ls.main([str(root2), "--decals", str(root / "decals.json"), "--out", "s.jsonl"]) == 0
         out2 = [json.loads(x) for x in (root2 / "s.jsonl").read_text(encoding="utf-8").splitlines()]
         b15 = next(b for b in out2[0]["bars"] if round(b["y_m"]) == 15)

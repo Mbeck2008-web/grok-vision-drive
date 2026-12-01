@@ -112,7 +112,7 @@ def attach_sign_labels(rows: list[dict[str, Any]], *, default_root: Path | str |
     nothing is invented. Join stays inside ``source_root`` (or ``default_root`` for a single-root run).
     """
     caches: dict[str, dict[str, dict[str, Any]] | None] = {}
-    counts = {"parsed": 0, "masked": 0, "absent": 0}
+    counts = {"parsed": 0, "masked": 0, "absent": 0, "untrainable": 0}
     for name in SIGN_CLASSES:
         counts[name] = 0
     for row in rows:
@@ -130,6 +130,12 @@ def attach_sign_labels(rows: list[dict[str, Any]], *, default_root: Path | str |
             counts["absent"] += 1
             continue
         rec = index.get(_tkey(row.get("t")))
+        if isinstance(rec, dict) and rec.get("trainable") is False:
+            # #297 Fix 1a: no capture-time pose for this image (cam_pose.py); its signs are unknown.
+            _write_signs(row, None)
+            counts["masked"] += 1
+            counts["untrainable"] += 1
+            continue
         if not isinstance(rec, dict) or rec.get("err") or "signs" not in rec:
             _write_signs(row, None)
             counts["masked"] += 1
@@ -153,7 +159,7 @@ def _write_stop(row: dict[str, Any], values: np.ndarray, mask: np.ndarray) -> No
 def attach_stop_lines(rows: list[dict[str, Any]], *, default_root: Path | str | None = None) -> dict[str, int]:
     """Join ``stoplines.jsonl``. Missing file or tick: mask 0, not a guessed bar."""
     caches: dict[str, dict[str, dict[str, Any]] | None] = {}
-    counts = {"valid": 0, "masked": 0, "absent": 0}
+    counts = {"valid": 0, "masked": 0, "absent": 0, "untrainable": 0}
     for row in rows:
         # A single-root run has no ``source_root`` on its rows; ``default_root`` (the recipe passes its strip root) is the
         # recording the sidecar lives in. Without either there is nothing to join.
@@ -171,6 +177,12 @@ def attach_stop_lines(rows: list[dict[str, Any]], *, default_root: Path | str | 
             counts["absent"] += 1
             continue
         rec = index.get(_tkey(row.get("t")))
+        if isinstance(rec, dict) and rec.get("trainable") is False:
+            # #297 Fix 1a: no capture-time pose; mask 0 (an empty bar list would train "no stop line").
+            _write_stop(row, *stop_line_target(None))
+            counts["masked"] += 1
+            counts["untrainable"] += 1
+            continue
         bars = rec.get("bars") if isinstance(rec, dict) else None
         values, mask = stop_line_target(bars)
         _write_stop(row, values, mask)
@@ -183,13 +195,13 @@ def attach_stop_lines(rows: list[dict[str, Any]], *, default_root: Path | str | 
 
 def sign_counts_line(counts: Mapping[str, int]) -> str:
     """Row joins, then how many sign objects of each class were copied on."""
-    parts = " ".join(f"{name}={int(counts.get(name, 0))}" for name in ("parsed", "masked", "absent"))
+    parts = " ".join(f"{name}={int(counts.get(name, 0))}" for name in ("parsed", "masked", "absent", "untrainable"))
     classes = " ".join(f"{name}={int(counts.get(name, 0))}" for name in SIGN_CLASSES)
     return f"[GVD] signs: {parts} {classes}"
 
 
 def stop_counts_line(counts: Mapping[str, int]) -> str:
-    parts = " ".join(f"{name}={int(counts.get(name, 0))}" for name in ("valid", "masked", "absent"))
+    parts = " ".join(f"{name}={int(counts.get(name, 0))}" for name in ("valid", "masked", "absent", "untrainable"))
     return f"[GVD] stop-line: {parts}"
 
 

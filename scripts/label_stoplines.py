@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
 
 from python.debug.painted_lanes import PaintedLanes  # noqa: E402
 from python.collect.signal_labels import ego_pose, on_ego_track  # noqa: E402
+from python.collect.cam_pose import camera_rows, mark_trainable, untrainable  # noqa: E402
 from python.debug.painted_lanes import EGO_WIDTH_M  # noqa: E402
 
 # A bar is the ego's stop line when it spans the car's width at x=0 (half the car each side) and the
@@ -43,6 +44,27 @@ def label_row(paint: PaintedLanes, row: dict[str, Any]) -> dict[str, Any]:
     return {"t": row.get("t"), "map": row.get("map"), "bars": bars, "masks": masks}
 
 
+def label_rows(paint: PaintedLanes, state_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every row labelled at its camera's capture pose (python/collect/cam_pose.py), Fix 1a.
+
+    A row without a usable ``cams.main.cap_est`` in the pose's clock (every old clip) gets no bars and
+    ``trainable: false`` with the reason; the paired tick pose is never used instead.
+    """
+    cams = camera_rows(state_rows)
+    pose_rows = [moved for moved, _ in cams]
+    out = [label_row(paint, moved) if moved is not None else {} for moved in pose_rows]
+    out = flag_ego_lane(out, state_rows, pose_rows) if out else out
+    final = []
+    for row, state, (moved, status) in zip(out, state_rows, cams):
+        if moved is None:
+            stub = untrainable(state.get("t"), status)
+            stub["map"] = state.get("map")
+            final.append(stub)
+        else:
+            final.append(mark_trainable(row, status))
+    return final
+
+
 def _xy(pos: Any) -> tuple[float, float] | None:
     try:
         return float(pos[0]), float(pos[1])
@@ -50,11 +72,16 @@ def _xy(pos: Any) -> tuple[float, float] | None:
         return None
 
 
-def flag_ego_lane(out_rows: list[dict[str, Any]], state_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def flag_ego_lane(
+    out_rows: list[dict[str, Any]],
+    state_rows: list[dict[str, Any]],
+    pose_rows: list[dict[str, Any] | None] | None = None,
+) -> list[dict[str, Any]]:
     """Set ``ego_lane`` on every bar: True / False / None, from the car's own later track (hindsight).
 
     False when the bar does not span the car (a cross-street or opposing-approach bar) or the car's
     track turns away from it; None when the recording ends before the car could reach it.
+    ``pose_rows`` (default ``state_rows``) is the pose each label row was computed at (the camera pose).
     """
     half = 0.5 * EGO_WIDTH_M
     track: list[tuple[float, float] | None] = []
@@ -62,7 +89,8 @@ def flag_ego_lane(out_rows: list[dict[str, Any]], state_rows: list[dict[str, Any
         pose = _pose(state)
         track.append(_xy(pose[0]) if pose is not None else None)
     for k, row in enumerate(out_rows):
-        pose = _pose(state_rows[k]) if k < len(state_rows) else None
+        rows_at = state_rows if pose_rows is None else pose_rows
+        pose = _pose(rows_at[k]) if k < len(rows_at) and rows_at[k] is not None else None
         if pose is None:
             continue
         p0 = _xy(pose[0])
@@ -72,7 +100,7 @@ def flag_ego_lane(out_rows: list[dict[str, Any]], state_rows: list[dict[str, Any
             continue
         fx, fy = d[0] / norm, d[1] / norm
         future = [p for p in track[k:] if p is not None]
-        for bar in row["bars"]:
+        for bar in row.get("bars") or []:
             y = float(bar["y_m"])
             spans = float(bar["x0"]) <= -half and float(bar["x1"]) >= half
             seen = on_ego_track((p0[0] + y * fx, p0[1] + y * fy), future, abs(y), EGO_LANE_TRACK_TOL_M)
@@ -105,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     paint = PaintedLanes(decals)
     with state.open(encoding="utf-8") as fh:
         state_rows = [json.loads(line) for line in fh if line.strip()]
-    rows = flag_ego_lane([label_row(paint, row) for row in state_rows], state_rows)
+    rows = label_rows(paint, state_rows)
     with out.open("w", encoding="utf-8") as dest:
         for row in rows:
             dest.write(json.dumps(row, sort_keys=True) + "\n")

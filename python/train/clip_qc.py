@@ -73,6 +73,7 @@ REASON_ORDER = (
     "abrupt_turn",
     "over_line_corner",
     "wrong_way",
+    "stale_frame",
 )
 
 
@@ -1009,6 +1010,9 @@ def analyze_clip(
         warmup_s=warmup_s,
         signal_radius_m=signal_radius_m,
     )
+    from python.train.stale_frame_qc import apply_row_image_masks
+
+    apply_row_image_masks(analysis, clip, rows)
     clip_class, reason_codes = classify_clip(
         clip,
         analysis,
@@ -1030,6 +1034,7 @@ def analyze_clip(
         "reason_counts": analysis["reason_counts"],
         "highway_lane_spread": analysis["highway_lane_spread"],
         "excluded_target_fields": list(EXCLUDED_TARGET_FIELDS),
+        "stale_frames": analysis.get("stale_frames"),
         "rows": analysis["rows"],
     }
 
@@ -1114,6 +1119,9 @@ def apply_clip_qc_masks(
             warmup_s=warmup_s,
             signal_radius_m=signal_radius_m,
         )
+        from python.train.stale_frame_qc import apply_row_image_masks
+
+        apply_row_image_masks(analysis, src_dir, sub)
         for name, cnt in analysis["reason_counts"].items():
             agg_counts[name] = agg_counts.get(name, 0) + int(cnt)
         total_masked += int(analysis["masked_rows"])

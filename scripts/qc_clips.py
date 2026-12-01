@@ -101,10 +101,13 @@ def main(argv: list[str] | None = None) -> int:
         results.append({k: v for k, v in res.items() if k != "rows"})
         rc = ",".join(res["reason_codes"]) or "ok"
         masks = ",".join(f"{k}={v}" for k, v in res["reason_counts"].items() if v) or "none"
+        stale = res.get("stale_frames") or {}
+        cams = stale.get("cameras") or {}
+        per_cam = ",".join(f"{k}={cams[k]['stale_n']}" for k in cams) or "none"
         print(
             f"{res['clip']}: class={res['clip_class']} rows={res['total_rows']} "
             f"usable={res['usable_train_rows']} ({res['usable_train_s']:.1f}s) "
-            f"reasons=[{rc}] masks=[{masks}]"
+            f"reasons=[{rc}] masks=[{masks}] stale_main={stale.get('mask_n', 0)} stale_cams=[{per_cam}]"
         )
 
     session_spread = merge_highway_spreads(spreads)

@@ -39,7 +39,7 @@ Every head trains on the same stitched 8-cam strip the live model receives, wide
 
 - **Safety path untouched**: heartbeat, AEB and engage (`python/control/actuate.py`, `python/control/ego_speed.py`, `python/sensors/live_hold.py`, `python/control/echo_link.py`, `python/perception/cipv.py`, `beamng_mod/.../gvd/main.lua`). No trainer module is imported by them (`check_safety_path_no_trainer_imports`).
 - No live change except the `--scene-ckpt` 8-cam switch named above. Heartbeat / AEB / engage stay as they are. The ONNX export contract stays student-only, `tiny`/`small`.
-- No new heavy backbone live. The deployed model is `tiny`/`small` (`python/train/model_size.PRESETS`), YOLOv8n stays for objects, and no new deps.
+- No new heavy backbone live. The deployed model is `tiny`/`small` (`python/train/model_size.PRESETS`), the shipped YOLOX-Nano stays for objects, and no new deps.
 - **BEV / temporal / 3DGS / refine stages stay skipped and logged until Reality View is built and integrated**, then they get implemented (**decided by Michael 2026-11-25**). Entry is gated on that, not on master-spec Phases 5/6/9.
 - No checkpoint is ever deleted: old 8-cam `.npz`/ONNX and epoch snapshots are kept. The trainer writes new files only.
 - No GT, sim depth or teacher on any live path. Runtime stays camera-only.

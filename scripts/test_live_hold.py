@@ -753,7 +753,7 @@ def check_backend_tuniq() -> None:
 
 def _capture_lines(*, hold: bool, n: int = 900, flash_every: int = 0, jump_every: int = 0, skip_at: int = -1,
                    dt_hi: bool = False, scene_hi: bool = False, engaged_at: int = -1, untrained: bool = True,
-                   stale_at: tuple[int, ...] = (), no_detect_at: int = -1, detector: str = "yolov8n-onnx",
+                   stale_at: tuple[int, ...] = (), no_detect_at: int = -1, detector: str = "yolox-nano-onnx",
                    black: dict | None = None, same: dict | None = None,
                    taken_same: dict | None = None) -> list[str]:
     """Synthetic run_vision cam-age log. ``black``: {cam: every} -> that camera is black (-1) on every n-th tick.
@@ -869,6 +869,8 @@ def check_capture_script() -> None:
     assert not got["bars"]["stale_ego"]["pass"] and not got["bars"]["engage_off"]["pass"]
     # a different detector fails compute; swapped logs fail mode; short logs fail duration; looser dt bars pass.
     assert not grade(parse_log(_capture_lines(hold=True, detector="yolox-onnx", **good)), base, train)["bars"]["compute"]["pass"]
+    # Optional YOLOv8n still satisfies the compute-bar accept path.
+    assert grade(parse_log(_capture_lines(hold=True, detector="yolov8n-onnx", **good)), base, train)["pass"]
     assert not grade(on, on, train)["bars"]["mode"]["pass"]
     assert not grade(parse_log(_capture_lines(hold=True, n=300, **good)), base, train)["bars"]["duration"]["pass"]
     assert grade(parse_log(_capture_lines(hold=True, dt_hi=True, **good)), base, train, dt_p50_ms=300, dt_p95_ms=400)["pass"]

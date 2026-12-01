@@ -189,7 +189,9 @@ def default_state(**overrides: Any) -> dict[str, Any]:
 ATOMIC_WRITE_BUDGET_S = 0.010
 
 
-def atomic_write_json(p: Path, payload: Any, *, indent: int | None = 2, attempts: int = 6) -> bool:
+def atomic_write_json(
+    p: Path, payload: Any, *, indent: int | None = 2, attempts: int = 6, budget_s: float | None = None
+) -> bool:
     """Write JSON via tmp + replace so GELua never reads a half-written file.
 
     On Windows `replace` fails with PermissionError while Lua has the target open for
@@ -197,10 +199,11 @@ def atomic_write_json(p: Path, payload: Any, *, indent: int | None = 2, attempts
     supervisor. Retries stop at ATOMIC_WRITE_BUDGET_S and never sleep after the last
     attempt. An OS error returns False (the tick skips that write) and removes the tmp.
     The tmp name is per process and thread, so two writers on one target never share it.
+    ``budget_s`` overrides the tick budget for rare event writes (forced disengage).
     """
     text = json.dumps(payload, indent=indent)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    deadline = time.monotonic() + ATOMIC_WRITE_BUDGET_S
+    deadline = time.monotonic() + (ATOMIC_WRITE_BUDGET_S if budget_s is None else float(budget_s))
     n = max(1, attempts)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)

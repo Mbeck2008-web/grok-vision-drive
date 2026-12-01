@@ -638,11 +638,20 @@ def test_sidecars_stay_byte_identical() -> None:
 REAL_CLIP000 = Path("/workspace/rv-preview/sgt_slice/clip_000_cut_in_west_coast_usa")
 # Measured on main e8cabb2 (no new QC reasons) with the real loader/mask path:
 # 269 rows kept, 144 masked, 125 rows with driving_target_valid, 18 rows with lane labels.
+# Those 144/125 numbers hold only when no west_coast_usa road dump sits beside the
+# clip (as on this host). With the dump present, PR and main-with-map both give
+# 146 masked / 123 driving_valid (lane rows stay 18). See
+# test_map_none_road_dump_matches_map_set_masks.
 REAL_CLIP000_MAIN = {"masked": 144, "driving_valid": 125, "lane_rows": 18, "lane_rows_unmasked": 27}
 
 
 def test_real_clip000_mask_path_matches_main() -> None:
-    """Fix 1 real-clip regression: clip_000 (state map=None on 269/269) keeps the label rows main keeps."""
+    """Fix 1 real-clip regression: clip_000 (state map=None on 269/269) keeps the label rows main keeps.
+
+    The 144 masked / 125 driving_valid pin holds only when no west_coast_usa
+    road dump is beside the clip. With that dump, the same path is 146 / 123
+    (lane rows stay 18) — equal to main once the map is filled in.
+    """
     if not (REAL_CLIP000 / "state.jsonl").is_file():
         gvd_test_env.skip_check("real_clip000_mask_path", f"{REAL_CLIP000} not on this host")
         return
@@ -669,6 +678,157 @@ def test_real_clip000_mask_path_matches_main() -> None:
     assert not qc["reason_counts"].get("map_missing") and not qc["reason_counts"].get("off_road")
 
 
+
+def test_map_none_road_dump_matches_map_set_masks() -> None:
+    """Pin: a map=None clip with a road dump beside it gets the same
+    wrong_way / over_line_corner masks as the same rows with ``map`` set.
+
+    apply_clip_qc_masks resolves the clip map from clip_tags so the dump is
+    found; those two reasons are pre-existing masks, not QC flags. The
+    real-clip 144 masked / 125 driving_valid figure for clip_000 holds only
+    when no dump is beside it (146 masked / 123 driving_valid with the
+    west_coast_usa dump; lane rows stay 18).
+    """
+    import copy
+
+    from python.train.clip_qc import apply_clip_qc_masks
+
+    with tempfile.TemporaryDirectory() as td:
+        clip = Path(td) / "clip_map_none_dump"
+        clip.mkdir()
+        _write_road(clip / "synth_map.json.gz", width_m=8.0)
+        rows: list[dict] = []
+        # i=0..9: right-lane +Y, gentle curve — neither reason.
+        for i in range(10):
+            rows.append(
+                _make_row(
+                    i, 100.0 + i * 0.2, 2.0, float(i * 2),
+                    map_name=None, speed=10.0, yaw=0.0, yaw_rate=0.02,
+                    road={"road_id": "1"},
+                )
+            )
+        # i=10..14: +Y on the left side — two-way opposing lane = wrong_way.
+        for i in range(10, 15):
+            rows.append(
+                _make_row(
+                    i, 100.0 + i * 0.2, -2.0, float(i * 2),
+                    map_name=None, speed=10.0, yaw=0.0, yaw_rate=0.02,
+                    road={"road_id": "1"},
+                )
+            )
+        # i=15..19: tight curve on the centerline — over_line_corner.
+        for i in range(15, 20):
+            rows.append(
+                _make_row(
+                    i, 100.0 + i * 0.2, 0.0, float(i * 2),
+                    map_name=None, speed=10.0, yaw=0.0, yaw_rate=0.4,
+                    road={"road_id": "1"},
+                )
+            )
+        _write_jsonl(clip / "state.jsonl", rows)
+        (clip / "clip_tags.json").write_text(
+            json.dumps({"kind": "gvd_clip_tags", "map": "synth_map", "quality": "train", "reasons": []}),
+            encoding="utf-8",
+        )
+
+        def _reason_sets(src: list[dict]) -> tuple[dict[str, int], set[int], set[int]]:
+            state = copy.deepcopy(src)
+            kept = copy.deepcopy(src)
+            qc = apply_clip_qc_masks(state, kept, root=clip, warmup_s=0.0, settle_s=0.0)
+            ww: set[int] = set()
+            ol: set[int] = set()
+            for rec in state:
+                reasons = rec.get("clip_qc_reasons") or []
+                if "wrong_way" in reasons:
+                    ww.add(int(rec["i"]))
+                if "over_line_corner" in reasons:
+                    ol.add(int(rec["i"]))
+            counts = {
+                "wrong_way": int(qc["reason_counts"].get("wrong_way") or 0),
+                "over_line_corner": int(qc["reason_counts"].get("over_line_corner") or 0),
+            }
+            return counts, ww, ol
+
+        none_counts, none_ww, none_ol = _reason_sets(rows)
+        filled = [dict(r, map="synth_map") for r in rows]
+        set_counts, set_ww, set_ol = _reason_sets(filled)
+        assert none_ww and none_ol, (none_ww, none_ol)
+        assert none_counts == set_counts, (none_counts, set_counts)
+        assert none_ww == set_ww, (none_ww, set_ww)
+        assert none_ol == set_ol, (none_ol, set_ol)
+        assert all(r.get("map") is None for r in rows), "source rows keep map=None"
+
+
+def test_d5_offroad_frames_get_no_sharp_curve_credit_default_mode() -> None:
+    """D5: D1-geometric and gt.off_road frames get no sharp_curve credit in default mode.
+
+    Uses a road that is not None so D4 does not independently block credit.
+    off_road lives in flags, not reasons, unless enforce_flags is set; both
+    classify_clip and analyze_clip must read flags (a reasons lookup would
+    credit these frames).
+    """
+    from python.train.clip_qc import analyze_clip
+
+    d1_is = {10, 11, 12}
+    gt_is = {20, 21, 22}
+    off_is = d1_is | gt_is
+
+    with tempfile.TemporaryDirectory() as td:
+        clip = Path(td) / "clip_d5_flags"
+        clip.mkdir()
+        _write_road(clip / "west_coast_usa.json.gz", width_m=8.0)
+        rows: list[dict] = []
+        for i in range(80):
+            x, speed, yr = 0.0, 10.0, 0.02
+            if i in d1_is:
+                # Geometrically off the pavement (x=6 > half-width 4), tight r=3 m.
+                x, speed, yr = 6.0, 6.0, 6.0 / 3.0
+            elif i in gt_is:
+                # On the pavement, tight r=3 m; gt.off_road is the only off-road signal.
+                speed, yr = 6.0, 6.0 / 3.0
+            rows.append(
+                _make_row(
+                    i, 100.0 + i * 0.2, x, float(i * 2),
+                    speed=speed, yaw_rate=yr, road={"road_id": "1"},
+                )
+            )
+        _write_jsonl(clip / "state.jsonl", rows)
+        _write_jsonl(
+            clip / "gt.jsonl",
+            [{"i": i, "off_road": (i in gt_is)} for i in range(80)],
+        )
+        (clip / "clip_tags.json").write_text(
+            json.dumps({
+                "kind": "gvd_clip_tags",
+                "map": "west_coast_usa",
+                "edge_case": "sharp_curve",
+                "edge_case_observed": True,
+                "edge_case_note": "sharp_curve: tightest radius 3 m (need <= 50 m)",
+                "quality": "train",
+                "reasons": [],
+                "duration_s": 16.0,
+            }),
+            encoding="utf-8",
+        )
+        # Default mode: no enforce_flags.
+        res = analyze_clip(clip, check_images=False, warmup_s=0.0, settle_s=0.0)
+        by = _by_i(res)
+        for i in off_is:
+            assert "off_road" in by[i]["flags"], (i, by[i]["flags"])
+            assert "off_road" not in (by[i]["reasons"] or []), (i, by[i]["reasons"])
+            assert rows[i].get("road") == {"road_id": "1"}
+        for i in (0, 40):
+            assert "off_road" not in by[i]["flags"], (i, by[i]["flags"])
+
+        # analyze_clip site
+        curve = res.get("sharp_curve") or {}
+        assert curve.get("observed") is False, curve
+        assert curve.get("i") not in off_is, curve
+
+        # classify_clip site
+        assert "edge_case_not_observed" in res["reason_codes"], res["reason_codes"]
+
+
 def test_hand_rule_pins_untouched() -> None:
     from test_trainer2_stop_events import check_hand_rule_untouched
 
@@ -689,6 +849,8 @@ def main() -> int:
         test_enforce_flags_is_explicit_and_map_missing_never_enforceable,
         test_sidecars_stay_byte_identical,
         test_real_clip000_mask_path_matches_main,
+        test_map_none_road_dump_matches_map_set_masks,
+        test_d5_offroad_frames_get_no_sharp_curve_credit_default_mode,
         test_hand_rule_pins_untouched,
     ]
     for fn in tests:

@@ -231,6 +231,60 @@ def check_empty_and_no_valid() -> None:
         _accounting_ok(rep)
 
 
+def check_empty_slice_metrics_none() -> None:
+    """On a scored log, an empty slice or empty axis yes/no bucket has metrics None, never a 0.0 rms.
+
+    I5/_metrics_null only cover the whole-log invalid path (ok is False, so _metrics is
+    not called). A mutant that fills zeros for an empty bucket on an otherwise scored
+    log must not look like a perfect score.
+    """
+    def assert_none(m, label):
+        assert m is None, (label, m)
+        if isinstance(m, dict) and m.get("rms") == 0.0:
+            raise AssertionError(f"{label}: invented 0.0 rms {m}")
+
+    # scored log, exclusive slice with n_frames == 0 (missing traffic -> all unknown)
+    rows = [_header()] + [{k: v for k, v in _tick(i).items() if k not in ("traffic",)} for i in range(40)]
+    rep = _eval(rows)
+    assert rep["status"] == "scored", rep["reasons"]
+    assert rep["overall"]["scored"] > 0 and rep["overall"]["metrics"] is not None
+    assert rep["slices"]["straight"]["n_frames"] == 0
+    assert_none(rep["slices"]["straight"]["metrics"], "straight n_frames==0")
+    assert rep["slices"]["straight"]["metrics_reason"] == "no scored frames in this slice"
+    for name, s in rep["slices"].items():
+        if s["scored"] == 0:
+            assert_none(s["metrics"], name)
+            assert s["metrics_reason"] == "no scored frames in this slice", (name, s["metrics_reason"])
+
+    # scored log, slice with ticks but zero scored frames (tunnel ticks all stale)
+    rows = [_header()]
+    rows += [_tick(i) for i in range(10)]  # straight, scored
+    rows += [_tick(i, odd_tunnel_deck=True, frame_age_s=0.9) for i in range(10, 15)]
+    rep = _eval(rows)
+    assert rep["status"] == "scored", rep["reasons"]
+    tun = rep["slices"]["tunnel_deck"]
+    assert tun["n_frames"] == 5 and tun["scored"] == 0, tun
+    assert_none(tun["metrics"], "tunnel_deck unscored")
+    assert tun["metrics_reason"] == "no scored frames in this slice"
+    assert rep["slices"]["straight"]["metrics"] is not None
+
+    # scored log, every axis yes-bucket empty (all axes are 'no' -> exclusive straight)
+    rows = [_header()] + [
+        _tick(i, yaw_rate=0.0, traffic=[], odd_tunnel_deck=False, dir=[1.0, 0.0, 0.0])
+        for i in range(10)
+    ]
+    rep = _eval(rows)
+    assert rep["status"] == "scored", rep["reasons"]
+    for axis in ev.AXES:
+        ax = rep["axes"][axis]
+        assert ax["counts"]["yes"] == 0 and ax["scored"]["yes"] == 0, (axis, ax)
+        assert_none(ax["metrics"]["yes"], f"{axis}.yes")
+        assert ax["metrics"]["no"] is not None, (axis, ax)
+    for name in ("tunnel_deck", "traffic_cut_in", "curve"):
+        assert rep["slices"][name]["n_frames"] == 0, name
+        assert_none(rep["slices"][name]["metrics"], name)
+
+
 def check_refused() -> None:
     """I9: shadow_summary refusals null every metric, counts stay."""
     rows = _fixture()
@@ -418,7 +472,8 @@ def check_live_path_untouched() -> None:
     assert got.returncode == 0, got.stdout + got.stderr
 
 
-CHECKS = [check_constants, check_fixture, check_age_boundary, check_empty_and_no_valid, check_refused,
+CHECKS = [check_constants, check_fixture, check_age_boundary, check_empty_and_no_valid,
+          check_empty_slice_metrics_none, check_refused,
           check_missing_signal_unknown, check_priority, check_curve_rule, check_recording_dir, check_tie_order, check_cli_deterministic,
           check_live_path_untouched]
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -182,26 +184,110 @@ def default_state(**overrides: Any) -> dict[str, Any]:
     st.update(overrides)
     return st
 
-def atomic_write_json(p: Path, payload: Any, *, indent: int | None = 2, attempts: int = 6) -> bool:
+# #143: retry budget per write. The tick writes cmd + state + sensors, so three failing
+# writes must stay well inside the heartbeat period P = 66.7 ms.
+ATOMIC_WRITE_BUDGET_S = 0.010
+
+
+def atomic_write_json(
+    p: Path, payload: Any, *, indent: int | None = 2, attempts: int = 6, budget_s: float | None = None
+) -> bool:
     """Write JSON via tmp + replace so GELua never reads a half-written file.
 
     On Windows `replace` fails with PermissionError while Lua has the target open for
     reading (it polls gvd_cmd.json at 20 Hz), so retry briefly instead of crashing the
-    supervisor. Returns False when the tick had to be skipped.
+    supervisor. Retries stop at ATOMIC_WRITE_BUDGET_S and never sleep after the last
+    attempt. An OS error returns False (the tick skips that write) and removes the tmp.
+    The tmp name is per process and thread, so two writers on one target never share it.
+    ``budget_s`` overrides the tick budget for rare event writes (forced disengage).
+    Engage-file writes (``ENGAGE_FILES`` with an ``engaged`` key) go through
+    ``_write_engage_file``: their own budget, and a dropped disengage is kept pending.
     """
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
+    if p.name in ENGAGE_FILES and isinstance(payload, dict) and "engaged" in payload:
+        return _write_engage_file(p, payload, indent=indent, budget_s=budget_s)
+    return _atomic_write(p, payload, indent=indent, attempts=attempts, budget_s=budget_s)
+
+
+def _atomic_write(
+    p: Path, payload: Any, *, indent: int | None = 2, attempts: int = 6, budget_s: float | None = None
+) -> bool:
     text = json.dumps(payload, indent=indent)
-    for i in range(max(1, attempts)):
-        try:
-            tmp.write_text(text, encoding="utf-8")
-            tmp.replace(p)
-            return True
-        except PermissionError:
-            time.sleep(0.002 * (i + 1))
-        except OSError:
-            time.sleep(0.002 * (i + 1))
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    deadline = time.monotonic() + (ATOMIC_WRITE_BUDGET_S if budget_s is None else float(budget_s))
+    n = max(1, attempts)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        for i in range(n):
+            try:
+                tmp.write_text(text, encoding="utf-8")
+                tmp.replace(p)
+                return True
+            except OSError:  # includes PermissionError
+                pass
+            left = deadline - time.monotonic()
+            if i == n - 1 or left <= 0:
+                break
+            time.sleep(min(0.002 * (i + 1), left))
+    except OSError:
+        pass
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
     return False
+
+
+# #143 rework 3: gvd_engage.json / gvd_bot_engage.json are held open by Lua while the
+# latch is on, so a forced disengage can hit PermissionError for longer than the 10 ms
+# tick budget. Engage-file writes get their own budget, and a disengage that still does
+# not land is kept pending here: python.control.engage_io reports OFF and retries it on
+# every read until it lands. Never silent. (Lives here so actuate.py, pinned by the
+# hand-rule guard, stays byte-identical to main: its writers already call
+# atomic_write_json.)
+ENGAGE_FILES = frozenset({"gvd_engage.json", "gvd_bot_engage.json"})
+ENGAGE_WRITE_BUDGET_S = 0.030
+ENGAGE_WRITE_ATTEMPTS = 20
+_pending_disengage: dict[str, tuple[Path, dict, int | None]] = {}
+
+
+def reset_pending_disengage() -> None:
+    _pending_disengage.clear()
+
+
+def disengage_pending(name: str) -> bool:
+    """True while a forced disengage to the engage file ``name`` has not landed."""
+    return name in _pending_disengage
+
+
+def _write_engage_file(p: Path, payload: dict, *, indent: int | None, budget_s: float | None) -> bool:
+    ok = _atomic_write(
+        p,
+        payload,
+        indent=indent,
+        attempts=ENGAGE_WRITE_ATTEMPTS,
+        budget_s=ENGAGE_WRITE_BUDGET_S if budget_s is None else budget_s,
+    )
+    if ok:
+        _pending_disengage.pop(p.name, None)
+    elif not bool(payload["engaged"]):
+        if p.name not in _pending_disengage:
+            print(f"[GVD][PY] disengage write to {p.name} did not land; pending, retry every tick", flush=True)
+        _pending_disengage[p.name] = (p, dict(payload), indent)
+    return ok
+
+
+def flush_pending_disengage(name: str) -> bool:
+    """Retry a pending disengage on the tick budget. True while it is still pending."""
+    item = _pending_disengage.get(name)
+    if item is None:
+        return False
+    path, payload, indent = item
+    payload = dict(payload, mtime=time.time())
+    if _atomic_write(path, payload, indent=indent):
+        _pending_disengage.pop(name, None)
+        print(f"[GVD][PY] pending disengage landed in {path.name}", flush=True)
+        return False
+    return True
 
 
 def attach_bus_identity(state: dict[str, Any]) -> dict[str, Any]:

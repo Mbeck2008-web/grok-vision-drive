@@ -1869,9 +1869,9 @@ class TechSession:
         """
         from python.control.actuate import (
             bot_engage_fresh,
-            read_engage_flag,
             soft_esc_sensors_every_tick,
         )
+        from python.control.engage_io import read_engage_flag
 
         if soft_esc_sensors_every_tick():
             return True

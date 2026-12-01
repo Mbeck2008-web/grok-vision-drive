@@ -45,7 +45,6 @@ This list matches `main` as of the commit that last updated this README. Feature
 - Trainer 2.0 `--recipe trainer2` curriculum runner (PR #269).
 - A BEV LSS head (PR #241).
 - Optional long highway clips in the recorder (PR #276).
-- A license change to PolyForm Noncommercial (PR #192). `LICENSE` on main is still MIT.
 
 ## Quick start
 
@@ -448,7 +447,7 @@ Every number in this section is a code default or a code constant on this branch
 | Capture | One supervisor tick reads all eight cameras from shared memory. A camera not read this tick is missing; an older frame is not reused. Companions update offscreen; a bright-blue flash frame is not stored. | Offline smoke only |
 | Stitch | 2272x192 canvas: six 256x192 sectors (repeatL, pillarL, main, narrow, pillarR, repeatR), two 340x192 sectors (wide, rear), seven 8 px gaps. No pose warp. A missing camera is an empty sector. Repeater ego-body columns are cleared. | Offline smoke only |
 | Supervisor | `python/run_vision.py`: capture, perception (Hough lanes by default, YOLOX-Nano detector), path planner, safety vetoes, actuator, viz, clips. The detector feeds tracks, CIPV and AEB; its quality and GPU VRAM are UNPROVEN (see Detector). | Unproven |
-| Detector | Shipped default: YOLOX-Nano (`models/yolox_nano.onnx`, Apache-2.0, 416 px; licence text in `models/LICENSE-YOLOX.txt`). Published COCO val mAP 0.5:0.95 is 25.8 at 416, versus 37.3 at 640 for YOLOv8n (the previous AGPL default, not shipped) and 32.8 at 416 for YOLOX-Tiny (Apache-2.0, optional, not shipped). Those figures are not GVD measurements; input sizes also differ. Detections feed tracks, CIPV and AEB. Detection quality on GVD data and GPU VRAM use are UNPROVEN. Once labeled images exist, compare vehicle and pedestrian precision/recall with `py -3 scripts\eval_detect.py --images DIR --labels labels.jsonl` (optional `--yolox-tiny` / `--yolov8n` local weights). | UNPROVEN |
+| Detector | Shipped default: YOLOX-Nano (`models/yolox_nano.onnx`, Apache-2.0, 416 px; licence text in `models/LICENSE-YOLOX.txt`). Published COCO val mAP 0.5:0.95 is 25.8 at 416, versus 37.3 at 640 for YOLOv8n (the previous AGPL default, not shipped) and 32.8 at 416 for YOLOX-Tiny (Apache-2.0, optional, not shipped). Those figures are not GVD measurements; input sizes also differ. Detections feed tracks, CIPV and AEB. Detection quality on GVD data and GPU VRAM use are UNPROVEN. Once labeled images exist, compare vehicle precision/recall with `py -3 scripts\eval_detect.py --images DIR --labels labels.jsonl` (optional `--yolox-tiny` / `--yolov8n` local weights). | UNPROVEN |
 | Scene net | `python/train/scene_net.py`, trained from scratch: a per-sector conv stem (GroupNorm), a 512-wide token, a one-layer GRU (hidden 512) stepped with the real seconds since the previous strip, 15 s of memory, and a short residual skip. | Offline smoke only |
 | Backbones | `--backbone scratch\|imagenet-resnet18\|mobilenetv3` (default `scratch`, merged in PR #87). `scratch` is the GRU scene net above. The two ImageNet choices are a single-frame baseline (`python/train/pretrained_net.py`): a torchvision backbone per frame, no GRU. | Unproven |
 | Heads | Linear heads on the GRU output: lanes (6 x 16 points), lane valid, curbs (2 x 16), curb valid, objects (16 x 8 with class and valid), signs (8 x 4 with class, lamp state and valid), and `lane_gt` (14 values). Optional ctl head (offline only): `--heads lane_gt,ctl` adds steer, throttle and brake targets at 0-5 s horizons for offline evaluation; nothing drives from it. `--ctl-cond` (off by default) also feeds that head the previous row's speed, controls and yaw rate; the live runtime refuses such a model. `--ctl-loss l1` (default `huber`) trains its steer and throttle on L1 instead of smooth-L1. The path planner turns the scene into the path. | Offline smoke only |
@@ -582,7 +581,7 @@ Before the first step the trainer measures free VRAM and shrinks the batch until
 - `scripts/gvd_status.py`: one-screen status (above).
 - `scripts/validate_scene_lanes.py`, `python/debug/dataset_check.py`: check a recording.
 - `scripts/eval_scene_lanes.py`: score lane centers on the time holdout.
-- `scripts/eval_detect.py`: vehicle and pedestrian precision/recall for YOLOX-Nano vs optional YOLOX-Tiny and YOLOv8n, once labeled images exist. Detection quality and GPU VRAM stay UNPROVEN until that run.
+- `scripts/eval_detect.py`: vehicle precision/recall for YOLOX-Nano vs optional YOLOX-Tiny and YOLOv8n, once labeled images exist. Detection quality and GPU VRAM stay UNPROVEN until that run.
 - `--gt-log` or `GVD_GT_LOG=1`: per-tick ground truth under `logs/gt_<stamp>.jsonl`; `scripts/gt_report.py` summarizes it.
 - `--drive-log PATH` (and optional `--drive-log-gt`): per-tick scene-ckpt drive log; `python -m python.debug.drive_log_report` scores it. Does not change the command. See [docs/DRIVE_LOG.md](docs/DRIVE_LOG.md).
 - `--lane-source gt`: drive on road-network lanes to test the controller alone.
@@ -631,7 +630,7 @@ GVD uses these outside projects. Each one is its authors' work.
 
 ## License
 
-GVD-authored code and models are licensed under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) (`LICENSE`; SPDX `PolyForm-Noncommercial-1.0.0`). Third-party files and assets keep their own licenses; see `models/NOTICE.txt`. Assets in `cpp/viz/assets/` are CC BY 4.0 (see `ATTRIBUTION.txt` in that folder when it is present). This README does not narrow `LICENSE`.
+GVD-authored code and models are licensed under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0) (`LICENSE`; SPDX `PolyForm-Noncommercial-1.0.0`). Third-party files and assets keep their own licenses; see `models/NOTICE.txt`. Assets in `cpp/viz/assets/` are CC BY 4.0 (see `ATTRIBUTION.txt` in that folder). This README does not narrow `LICENSE`.
 
 ### Commercial use
 
@@ -639,6 +638,6 @@ Commercial use of GVD-authored code and models needs a separate license from Mic
 
 **Paid and ad-supported services (a statement from Michael Beck, not a change to `LICENSE`).** This applies only to GVD-authored code and models, not to third-party files or assets (see `models/NOTICE.txt`), including `cpp/viz/assets/` (CC BY 4.0). CC BY 4.0 does not allow extra restrictions, so this note does not apply to those third-party assets. A service that is free, with no advertisements, no sponsorship, and no paid product behind it, may use GVD-authored code and models without asking first, even if it requires a free account. A service that charges money (including a subscription, a paywall, paid tiers, or a paid API), runs ads or sponsorships, or is a free front door to a paid product needs Michael Beck's written permission first. This does not narrow `LICENSE`. Organizations that `LICENSE` already permits (for example educational institutions or charities, even when they charge a fee) stay permitted. If this note and `LICENSE` ever disagree, `LICENSE` controls.
 
-The last MIT-licensed commit is [`e8cabb2`](https://github.com/Mbeck2008-web/grok-vision-drive/commit/e8cabb2). Those MIT grants are not revoked. Versions from this release on (`VERSION` 1.7.14) are PolyForm Noncommercial 1.0.0.
+Every commit before the commit that adds this license (the PR #192 merge) is MIT; those grants are not revoked. Versions from `VERSION` 1.7.14 on are PolyForm Noncommercial 1.0.0.
 
 The optional `ultralytics` package and `UltraYoloDetector` path are AGPL-3.0 and are not shipped. If you add them yourself, their license applies to that combination.

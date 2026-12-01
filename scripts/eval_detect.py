@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline vehicle/pedestrian precision-recall for the shipped and optional detectors.
+"""Offline vehicle precision/recall for the shipped and optional detectors.
 
 Compares YOLOX-Nano (shipped), optional YOLOX-Tiny, and an optional
 user-supplied YOLOv8n once labeled images exist. Tiny and YOLOv8n weights
@@ -21,9 +21,9 @@ like-for-like comparison.
 Labels JSONL, one image or one box per line:
 
   {"image": "frame.jpg", "boxes": [{"cls": "vehicle", "xyxy": [x1,y1,x2,y2]}]}
-  {"image": "frame.jpg", "cls": "pedestrian", "xyxy": [x1,y1,x2,y2]}
+  {"image": "frame.jpg", "cls": "vehicle", "xyxy": [x1,y1,x2,y2]}
 
-Classes scored: vehicle, pedestrian. Other labels and predictions are ignored.
+Classes scored: vehicle. Other labels and predictions are ignored.
 Default IoU threshold is 0.5; default score cutoff is the live detector's 0.35.
 A missing weight is reported as SKIPPED, not as a score.
 """
@@ -40,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-SCORED_CLASSES = ("vehicle", "pedestrian")
+SCORED_CLASSES = ("vehicle",)
 DEFAULT_IOU = 0.5
 DEFAULT_CONF = 0.35
 
@@ -251,7 +251,7 @@ def format_report(
     conf: float,
 ) -> str:
     lines = [
-        "GVD detector eval: vehicle and pedestrian precision/recall.",
+        "GVD detector eval: vehicle precision/recall.",
         "Detection quality on GVD data and GPU VRAM use are UNPROVEN.",
         "Published COCO val mAP 0.5:0.95 (not this dataset): "
         "YOLOX-Nano 25.8 at 416, YOLOX-Tiny 32.8 at 416, YOLOv8n 37.3 at 640.",
@@ -372,7 +372,7 @@ def evaluate(
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--images", type=Path, default=None, help="Directory of labeled images (or omit when --preds-json is set).")
-    ap.add_argument("--labels", type=Path, required=True, help="JSONL labels (vehicle / pedestrian xyxy).")
+    ap.add_argument("--labels", type=Path, required=True, help="JSONL labels (vehicle xyxy).")
     ap.add_argument("--iou", type=float, default=DEFAULT_IOU, help="IoU threshold (default 0.5).")
     ap.add_argument("--conf", type=float, default=DEFAULT_CONF, help="Score cutoff (default 0.35, the live detector default).")
     ap.add_argument("--yolox-nano", type=Path, default=ROOT / "models" / "yolox_nano.onnx")
@@ -406,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[GVD] eval_detect: failed to read labels: {e}", file=sys.stderr)
         return 2
     if not labels:
-        print("[GVD] eval_detect: labels file has no scored vehicle/pedestrian boxes", file=sys.stderr)
+        print("[GVD] eval_detect: labels file has no scored vehicle boxes", file=sys.stderr)
         return 2
 
     preds = None

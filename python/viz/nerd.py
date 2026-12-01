@@ -40,8 +40,9 @@ TH = 2
 ROW_H = 32
 TAB_H = 36
 PAD_X = 16
-# yolox-nano-onnx is 164px at FS_BODY on OpenCV 5.0 and 174px on 5.1 (CI); keep pad so shipped ids are not clipped.
-VAL_COL_W = 180
+# Shipped MODEL-tab detector ids that must fit the value column. VAL_COL_W is
+# derived from their measured width after _text_size is defined.
+SHIPPED_DETECTOR_IDS = ("yolox-nano-onnx",)
 # DRIVE tab pedal history. Newest sample is the right edge. Path length uses a 40 m full scale.
 PEDAL_TRACE_N = 60
 PEDAL_GRAPH_H = 168
@@ -104,6 +105,11 @@ def scene_note(s: dict[str, Any]) -> str:
 def _text_size(text: str, scale: float, thick: int = TH) -> tuple[int, int]:
     (tw, th), _ = cv2.getTextSize(text or " ", FONT, scale, thick)
     return int(tw), int(th)
+
+
+# Pad 16 px past the longest shipped id so an OpenCV bump cannot silently clip it.
+# scripts/test_gvd_viz_stage.py keeps `<= VAL_COL_W - 4` (not loosened).
+VAL_COL_W = max(_text_size(i, FS_BODY, TH)[0] for i in SHIPPED_DETECTOR_IDS) + 16
 
 
 def _fit(text: str, max_w: int, scale: float, thick: int = TH) -> str:

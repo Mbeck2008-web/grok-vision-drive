@@ -66,6 +66,7 @@ def test_pr_perfect_miss_and_fp() -> None:
 
 
 def test_classes_are_separate() -> None:
+    # Unscored labels (including leftover pedestrian boxes) are ignored.
     gts = {
         "a.png": [
             {"cls": "vehicle", "xyxy": [10.0, 10.0, 50.0, 50.0]},
@@ -78,17 +79,19 @@ def test_classes_are_separate() -> None:
         ]
     }
     m = ev.per_class_metrics(preds, gts, iou_thr=0.5)
+    assert list(m) == list(ev.SCORED_CLASSES)
+    assert "pedestrian" not in m
     assert m["vehicle"]["tp"] == 1 and m["vehicle"]["fn"] == 0
-    assert m["pedestrian"]["tp"] == 0 and m["pedestrian"]["fn"] == 1
-    # A vehicle pred must not close a pedestrian GT even if the box overlaps.
+    # A vehicle pred must not close a vehicle GT it does not overlap, even if it
+    # overlaps an unscored pedestrian label.
     overlap_pred = {
         "a.png": [
             {"cls": "vehicle", "xyxy": [80.0, 80.0, 100.0, 120.0], "conf": 0.99},
         ]
     }
     m2 = ev.per_class_metrics(overlap_pred, gts, iou_thr=0.5)
+    assert "pedestrian" not in m2
     assert m2["vehicle"]["fp"] == 1 and m2["vehicle"]["fn"] == 1
-    assert m2["pedestrian"]["tp"] == 0 and m2["pedestrian"]["fn"] == 1
 
 
 def _write_fixture(td: Path) -> tuple[Path, Path]:
@@ -99,7 +102,6 @@ def _write_fixture(td: Path) -> tuple[Path, Path]:
                 "image": "a.png",
                 "boxes": [
                     {"cls": "vehicle", "xyxy": [10, 10, 50, 50]},
-                    {"cls": "pedestrian", "xyxy": [80, 80, 100, 120]},
                 ],
             }
         )
@@ -115,13 +117,11 @@ def _write_fixture(td: Path) -> tuple[Path, Path]:
         "yolox-tiny": {
             "a.png": [
                 {"cls": "vehicle", "xyxy": [11, 11, 49, 49], "conf": 0.91},
-                {"cls": "pedestrian", "xyxy": [80, 80, 100, 120], "conf": 0.8},
             ]
         },
         "yolov8n": {
             "a.png": [
                 {"cls": "vehicle", "xyxy": [11, 11, 49, 49], "conf": 0.88},
-                {"cls": "pedestrian", "xyxy": [200, 200, 220, 240], "conf": 0.7},
             ]
         },
     }
@@ -154,9 +154,11 @@ def test_cli_synthetic_fixture(tmp_path: Path) -> None:
     tiny = payload["results"]["yolox-tiny"]["metrics"]
     v8 = payload["results"]["yolov8n"]["metrics"]
     assert nano["vehicle"]["precision"] == 1.0 and nano["vehicle"]["recall"] == 1.0
-    assert nano["pedestrian"]["recall"] == 0.0 and nano["pedestrian"]["fn"] == 1
-    assert tiny["vehicle"]["recall"] == 1.0 and tiny["pedestrian"]["recall"] == 1.0
-    assert v8["vehicle"]["tp"] == 1 and v8["pedestrian"]["fp"] == 1 and v8["pedestrian"]["fn"] == 1
+    assert "pedestrian" not in nano
+    assert tiny["vehicle"]["recall"] == 1.0 and tiny["vehicle"]["precision"] == 1.0
+    assert "pedestrian" not in tiny
+    assert v8["vehicle"]["tp"] == 1 and v8["vehicle"]["fp"] == 0
+    assert "pedestrian" not in v8
 
 
 def test_cli_skips_missing_weights(tmp_path: Path) -> None:
@@ -188,6 +190,35 @@ def test_cli_skips_missing_weights(tmp_path: Path) -> None:
     assert "SKIPPED" in text
 
 
+def test_scored_classes_are_emittable() -> None:
+    """Every SCORED_CLASS must be a class OnnxYoloxDetector.detect can emit."""
+    import numpy as np
+    from python.perception.detect import OnnxYoloxDetector, coco_class_name
+
+    n = 52 * 52 + 26 * 26 + 13 * 13  # 416 px, strides 8/16/32
+    raw = np.zeros((1, n, 85), np.float32)
+    for cls_id in range(80):
+        raw[0, cls_id, 4] = 1.0  # objectness
+        raw[0, cls_id, 5 + cls_id] = 1.0
+
+    class _Stub:
+        def run(self, *_a, **_k):
+            return [raw]
+
+    det = OnnxYoloxDetector.__new__(OnnxYoloxDetector)
+    det.conf, det.nms_thr, det.in_h, det.in_w = 0.35, 0.45, 416, 416
+    det.session, det.input_name = _Stub(), "images"
+    img = np.zeros((416, 416, 3), np.uint8)
+    emitted = {d.cls for d in det.detect(img)}
+    assert ev.SCORED_CLASSES, "SCORED_CLASSES must not be empty"
+    missing = [c for c in ev.SCORED_CLASSES if c not in emitted]
+    assert not missing, f"SCORED_CLASSES not emittable by detect(): {missing}; emitted={sorted(emitted)}"
+    # People class was dropped; do not re-add it to make eval pass.
+    assert "pedestrian" not in ev.SCORED_CLASSES
+    assert coco_class_name(0) is None
+    assert "pedestrian" not in emitted
+
+
 def test_cli_bad_labels(tmp_path: Path) -> None:
     def run(argv: list[str]) -> int:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -208,6 +239,7 @@ def main() -> None:
     test_iou_and_threshold()
     test_pr_perfect_miss_and_fp()
     test_classes_are_separate()
+    test_scored_classes_are_emittable()
     with tempfile.TemporaryDirectory() as td:
         test_cli_synthetic_fixture(Path(td))
     with tempfile.TemporaryDirectory() as td:

@@ -62,7 +62,7 @@ Audit sources: `README.md`, `docs/SHADOW_GATE.md`, `docs/SPEC_intersections.md`,
 
 Default scene heads on `main`: `lanes`, `curbs`, `objects`, `signs`, `lane_gt`. Optional / training-only: `ctl` (offline only; `--ctl-cond` stays refused live), `road_edge` (PR #179, separate from paint), `aux_depth` / `aux_sem` (train-only). Sign classes the net can name: `stop_sign`, `yield`, `traffic_light`, `speed_limit`. Lamp states: `unknown`, `red`, `yellow`, `green`. Object classes include `pedestrian` and `bike`; those stay unused for data and evaluation.
 
-The shipped detector is YOLOv8n (`models/yolov8n.onnx`) with a COCO map: vehicles, `traffic_light` (9), `stop_sign` (11). There is **no lamp-colour classifier**; `docs/gvd_state_schema.md` says light `state` is `unknown`. The hardcoded planner will end a path at a stop sign, a yield, or a **red** light if those signs reach it; an unknown lamp is not treated as red (`path_predictor.py`).
+The shipped detector is YOLOX-Nano (`models/yolox_nano.onnx`, 416 px, Apache-2.0, quality/VRAM UNPROVEN) with a COCO map: vehicles, `traffic_light` (9), `stop_sign` (11). There is **no lamp-colour classifier**; `docs/gvd_state_schema.md` says light `state` is `unknown`. The hardcoded planner will end a path at a stop sign, a yield, or a **red** light if those signs reach it; an unknown lamp is not treated as red (`path_predictor.py`).
 
 | Feature | Code today | Data / labels | Status | Live gate |
 | --- | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ The shipped detector is YOLOv8n (`models/yolov8n.onnx`) with a COCO map: vehicle
 | Recording / data diversity | CLI collector live-proven (rec2/rec3). Combined multi-root training (#180). ~4 h of driving is the current bottleneck (order of magnitude from project notes, not re-measured this audit). Maps in the AUTO list: WCUSA, italy, east_coast_usa, utah, jungle_rock_island. README: treat models as WCUSA-only; spawn deck is WCUSA-only. Highway speeds: spawn mix includes highway; collector speed range is configurable (AUTO default 8–17 m/s, cap 30). | Lossless `raw/` PNGs + `state.jsonl` + `gt.jsonl`. JPEG strips are not training data. | Recording: live-proven. Diversity: insufficient for "mostly works." | New recordings after collector gaps (junctions, signs, cones, night) are listed in Phase C. |
 | Eval / holdout | `--holdout-blocks` / cells (#187), `--mask-events`, `scripts/eval_onnx_holdout.py`, `eval_scene_lanes.py`. | Same recordings. ep11 re-score is queued, result UNPROVEN until the log exists. | offline-tested | Compare models only on the same holdout and mask set. |
 | Model-size presets | Missing on `main`. In flight on Cloud. | n/a | missing / in flight | Startup probe picks a size from latency, then VRAM; INT8 on Pascal; step-down if the game stutters. |
-| Packaging / release | `install.bat`, `play_gvd.bat`, `play_gvd_tech.bat`, BeamNG mod, VERSION 1.7.13 alpha. Shipped weights: `models/yolov8n.onnx` only. No GitHub Release of scene checkpoints or model cards. | n/a | missing (baselines) | Phase F. |
+| Packaging / release | `install.bat`, `play_gvd.bat`, `play_gvd_tech.bat`, BeamNG mod, VERSION 1.7.13 alpha. Shipped weights: `models/yolox_nano.onnx` only (YOLOX-Nano, 416 px, Apache-2.0, quality/VRAM UNPROVEN). No GitHub Release of scene checkpoints or model cards. | n/a | missing (baselines) | Phase F. |
 
 ### Status counts (22 rows above)
 

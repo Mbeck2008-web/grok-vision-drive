@@ -36,6 +36,14 @@ Against a first, foot-only gate (road z at the clamped foot only), also shrunk:
   J3: d=4.0 below, grade=0.0625 -> the tunnel pose 16 m past the node matched the flat
       side road's clamped end. Hence: compare with the plan-nearest incident edge only.
 After: every check and property holds.
+
+gvd/label-deck-assign (2026-12-01): the 3 m boundary is gone. Measured wcusa
+garage / spiral decks are exactly 3.0 m apart, so |ref z - road z| <= 3.0 took
+the level above (3.0 - ref height). Now ``python.debug.deck``: surface z = ref z
+- 0.2 m, deck = nearest road surface under the car (within 2.0 m), same deck
+within 1.5 m of it. check_gate_boundary / check_junction_boundary /
+check_both_heights_gate / prop_j2 moved to those values (SAME_DECK_M,
+ASSIGN_M, H_REF_M below); every other check and property is unchanged.
 """
 from __future__ import annotations
 
@@ -62,6 +70,11 @@ from python.debug.gt_geom import RoadFollow, RoadPoly  # noqa: E402
 
 SPEC_DZ_M = 3.0  # the spec value, not read from gt_geom, so a changed constant fails here
 MARGIN_M = 0.5  # stacked decks are generated at >= SPEC_DZ_M + this
+# gvd/label-deck-assign (python.debug.deck): measured wcusa garage / spiral decks
+# are exactly 3.0 m apart, so the boundary moved. Spec values, not read from the module:
+SAME_DECK_M = 1.5  # same deck within this of the car's deck (half the 3.0 m spacing)
+ASSIGN_M = 2.0  # a lone road under the car is its deck within this of its surface z
+H_REF_M = 0.2  # ref node above the road surface (measured p50 0.11 / 0.24 m)
 
 
 def _takes_z(fn) -> bool:
@@ -167,10 +180,14 @@ def check_garage_levels_rejected() -> None:
 
 
 def check_gate_boundary() -> None:
-    """|dz| <= 3.0 is the same deck, > 3.0 is not (both signs)."""
+    """Lone road: surface z (ref z - H_REF_M) within ASSIGN_M is its deck, beyond is not (both signs, +-0.01 m).
+
+    Was |ref z - road z| <= 3.0, which took the garage level 3.0 m above (deck-assign).
+    """
     road = _line("r", 3, 10.0, 0.0, z0=10.0)
-    for dz, ok in ((3.0, True), (-3.0, True), (3.01, False), (-3.01, False), (2.99, True), (0.0, True)):
-        hit = gt_geom.project_road([road], 5.0, 0.0, 0.0, z=10.0 + dz)
+    for dz, ok in ((ASSIGN_M - 0.01, True), (-ASSIGN_M + 0.01, True), (ASSIGN_M + 0.01, False), (-ASSIGN_M - 0.01, False),
+                   (3.0, False), (-3.0, False), (0.0, True)):
+        hit = gt_geom.project_road([road], 5.0, 0.0, 0.0, z=10.0 + H_REF_M + dz)
         assert (hit is not None) is ok, (dz, hit)
 
 
@@ -236,13 +253,18 @@ def check_flat_network_unchanged() -> None:
 
 
 def check_junction_boundary() -> None:
-    """Ends exactly 3.0 m apart in z are one deck; 3.01 m are two (both signs)."""
-    for dz, joined in ((3.0, True), (-3.0, True), (3.01, False), (-3.01, False)):
+    """Ends SAME_DECK_M apart in z are one deck; +0.01 m are two (both signs); 3.0 m never joins.
+
+    A pose is inside when its surface z (ref z - H_REF_M) is within SAME_DECK_M.
+    """
+    for dz, joined in ((SAME_DECK_M, True), (-SAME_DECK_M, True), (SAME_DECK_M + 0.01, False),
+                       (-SAME_DECK_M - 0.01, False), (3.0, False), (-3.0, False)):
         g = jg.graph_from_network(_junction_net(dz))
         assert (len(g.junctions()) == 1) is joined, (dz, g.junctions())
     g = jg.graph_from_network(_junction_net(0.0))
-    for dz, inside in ((3.0, True), (-3.0, True), (3.01, False), (-3.01, False)):
-        got = jg.crossings(_drive_rows(lambda x, dz=dz: dz), g)
+    for dz, inside in ((SAME_DECK_M - 0.01, True), (-SAME_DECK_M + 0.01, True), (SAME_DECK_M + 0.01, False),
+                       (-SAME_DECK_M - 0.01, False), (3.0, False), (-3.0, False)):
+        got = jg.crossings(_drive_rows(lambda x, dz=dz: H_REF_M + dz), g)
         assert (len(got) == 1) is inside, (dz, got)
 
 
@@ -313,8 +335,10 @@ def check_both_heights_gate() -> None:
             assert hit is not None and hit.road_id == "own", (name, sign, hit)
     seg = RoadPoly("s", [(0.0, 0.0), (10.0, 0.0)], 8.0, z=[0.0, 1.5])
     # (t_raw, t, z, gated): foot 1.5 / line 3.0 at the car's station x=20.
+    # ``z`` here is the deck height (gt_geom.deck_z), compared within SAME_DECK_M.
     for t_raw, t, z, gated in ((2.0, 1.0, 3.0, False), (2.0, 1.0, 4.6, True), (2.0, 1.0, -0.1, True),
-                               (0.5, 0.5, 0.75 + 3.0, False), (0.5, 0.5, 0.75 - 3.01, True)):
+                               (0.5, 0.5, 0.75 + SAME_DECK_M, False), (0.5, 0.5, 0.75 - SAME_DECK_M - 0.01, True),
+                               (0.5, 0.5, 0.75 + 3.0, True)):
         assert gt_geom._off_deck(seg, 0, t_raw, t, z) is gated, (t_raw, z)
     assert gt_geom._off_deck(seg, 0, 0.5, 0.5, None) is False
     assert gt_geom.project_road([_line("hi", 3, 10.0, 0.0, z0=10.0)], 5.0, 0.0, 0.0, z=True) is not None
@@ -522,7 +546,7 @@ if given is not None:
         assert len(g.edges) == 2 and len({n for pair in ends for n in pair}) == 4, ends
 
     @SET
-    @given(dz=st.floats(-SPEC_DZ_M + MARGIN_M, SPEC_DZ_M - MARGIN_M),
+    @given(dz=st.floats(-SAME_DECK_M + MARGIN_M, SAME_DECK_M - MARGIN_M),
            x0=st.floats(30.0, 170.0), y0=st.floats(0.0, 3.5), grade=grades, side_grade=grades)
     def prop_j2_same_level_still_merges(dz, x0, y0, grade, side_grade):
         g = jg.graph_from_network(_junction_net(dz, x0, y0, grade, side_grade))

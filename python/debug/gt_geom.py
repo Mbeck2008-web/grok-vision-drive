@@ -10,6 +10,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from python.debug.deck import DECK_SAME_M, ego_deck
+
 LANE_W_M = 3.5
 SHOULDER_M = 0.6
 # Farther than this from every centerline, the car is not on the mapped road.
@@ -78,6 +80,12 @@ CURVATURE_CAP = 0.125
 # on the right road is the ref-node height (~0.3-1.5 m) plus cross-slope over
 # the lateral offset (6 m x 10% = 0.6 m).
 DECK_DZ_M = 3.0
+# Which deck the car is on (python.debug.deck): ref-node z minus H_REF_M is the
+# car's surface z; the nearest road surface under it is its deck; a segment is
+# the same deck only within DECK_SAME_M (1.5 m) of that deck. DECK_DZ_M alone
+# took the garage / spiral level 3.0 m above as the car's road (3.0 - h < 3.0;
+# measured wcusa 894606, 890825/890810). DECK_DZ_M stays exported for callers.
+DECK_NEAR_M = 2.0  # a road surface counts as under the car within width/2 + this
 
 
 @dataclass
@@ -392,9 +400,10 @@ def lane_center_offsets(width_m: float, lanes: int | None = None) -> list[float]
 
 
 def _off_deck(road: RoadPoly, segment: int, t_raw: float, t: float, z: float | None) -> bool:
-    """True when ``segment`` of ``road`` is another deck than the car at height ``z``.
+    """True when ``segment`` of ``road`` is another deck than the car's deck height ``z``.
 
-    Two heights must both be within DECK_DZ_M of the car: the road at the
+    ``z`` is the deck (``deck_z``), not the ref node. Two heights must both be
+    within DECK_SAME_M of it: the road at the
     foot point (``t``, clamped to the segment) and the segment's grade line
     at the car's own station (``t_raw``, unclamped). The second stops a
     stacked road that climbs or drops toward the car from being taken at a
@@ -409,7 +418,38 @@ def _off_deck(road: RoadPoly, segment: int, t_raw: float, t: float, z: float | N
     if at_foot is None:
         return False
     at_car = _z_on(road, segment, t_raw)
-    return abs(at_foot - z) > DECK_DZ_M or abs(at_car - z) > DECK_DZ_M  # type: ignore[operator]
+    return abs(at_foot - z) > DECK_SAME_M or abs(at_car - z) > DECK_SAME_M  # type: ignore[operator]
+
+
+def deck_z(roads: list[RoadPoly], x: float, y: float, z: object) -> float | None:
+    """The car's deck height from its ref-node ``z`` (None/NaN: None, 2-D).
+
+    Surface z is ``z - deck.H_REF_M``. Candidates are the road surfaces under
+    the car in plan (foot within width/2 + DECK_NEAR_M); the nearest one is the deck (``python.debug.deck.ego_deck``). Garage
+    level 3.0 m over the car is a candidate too, it just is not the nearest.
+    """
+    if _ego_z(z) is None:
+        return None
+    px, py = float(x), float(y)
+    zs: list[float] = []
+    for road in roads:  # not _road_grid: its cache is keyed on id(roads) and can be stale
+        pts = road.xy
+        reach = road.width_m * 0.5 + DECK_NEAR_M
+        for i in range(len(pts) - 1):
+            ax, ay = pts[i]
+            bx, by = pts[i + 1]
+            dx, dy = bx - ax, by - ay
+            length2 = dx * dx + dy * dy
+            if length2 < 1e-6:
+                continue
+            t = ((px - ax) * dx + (py - ay) * dy) / length2
+            t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+            if math.hypot(px - (ax + t * dx), py - (ay + t * dy)) > reach:
+                continue
+            got = _z_on(road, i, t)
+            if got is not None:
+                zs.append(got)
+    return ego_deck(z, zs)
 
 
 def _project_onto(
@@ -503,8 +543,9 @@ def project_road(
 
     This is the raw nearest polyline. Through a junction it will pick a
     crossing road. ``project_follow`` stays on the one the car is already on.
-    ``z`` (the car's height) drops roads on another deck; see ``DECK_DZ_M``.
+    ``z`` (the car's ref-node height) drops roads on another deck; see ``deck_z``.
     """
+    z = deck_z(roads, x, y, z)
     best: RoadHit | None = None
     for road in roads:
         hit = _project_onto(road, x, y, heading_rad, z)
@@ -526,8 +567,9 @@ def _acquire(
 
     A narrow spline beside the carriageway can be closer than the road
     center. Prefer a centerline the car actually sits inside, aligned with
-    its heading, and closest to a lane center.
+    its heading, and closest to a lane center. ``z``: ref-node height (``deck_z``).
     """
+    z = deck_z(roads, x, y, z)
     nearest: RoadHit | None = None
     inside: RoadHit | None = None
     inside_key: tuple[float, float, float] | None = None
@@ -1134,6 +1176,7 @@ def label_edge(
     if heading_rad is None or not roads:
         return None
     heading = float(heading_rad)
+    z = deck_z(roads, x, y, z)
     grid = _road_grid(roads)
     bag = _cell_roads(grid, x, y)
     current = next((road for road in roads if road.road_id == follow.road_id), None) if follow.road_id else None
@@ -1301,7 +1344,10 @@ def project_follow(
     still beside it. When that mesh runs out it takes a road that leaves
     the tip along the same heading, and otherwise marks the hit
     discontinuous so the caller brakes without adopting the cross street.
+    ``z`` is the car's ref-node height (``deck_z``).
     """
+    ref_z = z
+    z = deck_z(roads, x, y, z)
     current = None
     if follow.road_id:
         for road in roads:
@@ -1338,7 +1384,7 @@ def project_follow(
                 return hit
             hit.discontinuous = True
             return hit
-    nearest = _acquire(roads, x, y, heading_rad, z)
+    nearest = _acquire(roads, x, y, heading_rad, ref_z)
     if nearest is None:
         return None
     road_h = _road_heading(heading_rad, nearest.heading_err_rad)

@@ -44,18 +44,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from python.debug.gt_geom import DECK_DZ_M, parse_road_edges, pose_z  # noqa: E402
+from python.debug.deck import DECK_SAME_M, surface_z  # noqa: E402
+from python.debug.gt_geom import parse_road_edges, pose_z  # noqa: E402
 
 THROUGH_DEG = 20.0  # |heading change| below this is "through"
 NEAR_M = 20.0  # a pose this close to a junction node is inside the junction
 LEAD_M = 25.0  # how far along a road its direction at a node is measured
 MERGE_M = 4.0  # road ends this close together are one node
 JUMP_M = 30.0  # a pose step longer than this is a respawn, not driving
-# Road ends / a pose more than DECK_DZ_M (3 m, gt_geom) apart in height are on
-# different decks (overpass over a through road, tunnel under a junction):
-# never one node, never a split, never "inside". Over MERGE_M of plan distance
-# a 15% grade is only 0.6 m, so real same-level junctions still merge. A point
-# without a height is judged in plan only, as before.
+# Road ends / a pose (its surface z, python.debug.deck) more than DECK_SAME_M
+# (1.5 m) apart in height are on different decks (garage level 3.0 m up,
+# overpass over a through road, tunnel under a junction): never one node,
+# never a split, never "inside". Over MERGE_M of plan distance a 15% grade is
+# only 0.6 m, so real same-level junctions still merge. A point without a
+# height is judged in plan only, as before.
 CLASSES = ("left", "through", "right")
 
 
@@ -101,8 +103,8 @@ class Graph:
 
 
 def _same_deck(za: float | None, zb: float | None) -> bool:
-    """False only when both heights are known and differ by more than DECK_DZ_M."""
-    return za is None or zb is None or abs(za - zb) <= DECK_DZ_M
+    """False only when both heights are known and differ by more than DECK_SAME_M."""
+    return za is None or zb is None or abs(za - zb) <= DECK_SAME_M
 
 
 def _lerp_z(za: float | None, zb: float | None, t: float) -> float | None:
@@ -351,13 +353,14 @@ def _on_junction_deck(incident: list[Edge], x: float, y: float, z: float | None)
     road 16 m away does not count). With no pose height or no road height
     there, plan distance only (as before).
     """
+    z = surface_z(z)
     if z is None:
         return True
     near = [got for got in (_edge_dz(e, x, y, z) for e in incident) if got is not None]
     if not near:
         return True
     _d, dz = min(near, key=lambda item: item[0])
-    return dz is None or dz <= DECK_DZ_M
+    return dz is None or dz <= DECK_SAME_M
 
 
 def crossings(rows: list[dict[str, Any]], graph: Graph) -> list[dict[str, Any]]:

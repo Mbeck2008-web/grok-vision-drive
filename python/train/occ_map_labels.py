@@ -11,7 +11,9 @@ from the map instead, over the WHOLE grid, not masked to visible pixels:
   module is a training-label module and is unreachable from the runtime
   (``test_occ_runtime_imports``);
 * ``drivable``: ground-layer cells whose centre is within width/2 of a road
-  centerline; ``other``: every other ground-layer cell of the grid;
+  centerline on the car's deck (``deck_roads``: a garage level, spiral lap
+  or road stacked over / under the car adds no drivable cell); ``other``:
+  every other ground-layer cell of the grid;
 * ``edges``: road outlines (centerline offset by +-width/2, 0.4 m spacing),
   points that fall inside another road's surface dropped (junction mouths);
 * ``visible``: sparse keys of every cell a camera ray crosses up to and
@@ -25,12 +27,17 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from python.debug.deck import DECK_SAME_M, continuous_mask, ego_deck, same_deck_far
 from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, PinholeCam, backproject
 from python.train.occ_labels import FAR_FRAC, world_to_ego
 
 DRIVABLE, OTHER = 1, 0
 EDGE_STEP_M = 0.4
 VIS_STRIDE = 4
+# Deck filter (python.debug.deck), ego frame (car ref node at z 0):
+DECK_SEED_M = 12.0  # roads this close to the car in plan can be its own road (gt_geom.OFF_NETWORK_M)
+DECK_JOIN_M = 4.0   # road ends this close meet (junction_grade.MERGE_M)
+DECK_UNDER_M = 2.0  # a road surface is under the car within width/2 + this (gt_geom.DECK_NEAR_M)
 
 
 @dataclass
@@ -96,8 +103,66 @@ def _ground_layer(grid: OccGrid) -> np.ndarray:
     return np.stack([grid.x_min + (ix.ravel() + 0.5) * v, grid.y_min + (iy.ravel() + 0.5) * v], 1), ix.ravel(), iy.ravel()
 
 
+def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID) -> list[MapRoad]:
+    """Only the road pieces on the car's deck (ego frame; roads without z are kept, 2-D).
+
+    The car's deck is the nearest road surface under it (``deck.ego_deck`` from
+    z 0, the ref node). A segment stays when it is reached from that surface
+    along roads whose ends meet within ``DECK_SAME_M`` in height
+    (``deck.continuous_mask``, budget = the grid's far corner) and its height
+    is within ``DECK_SAME_M`` + ``GRADE_MAX`` per plan metre of the deck at its
+    point nearest the car. A road kept only in part is split into runs.
+    """
+    with_z = [r for r in roads if r.z is not None and len(r.z) == len(r.xy)]
+    if not with_z:
+        return list(roads)
+    segs = []
+    for k, r in enumerate(with_z):
+        z = np.asarray(r.z, dtype=np.float64)
+        za, zb = (z, np.roll(z, -1)) if r.closed else (z[:-1], z[1:])
+        a, b = _segments(r)
+        for i in range(len(a)):
+            segs.append((k, i, a[i][0], a[i][1], za[i], b[i][0], b[i][1], zb[i]))
+    S = np.asarray(segs, dtype=np.float64).reshape(-1, 8)
+    A, B = S[:, 2:5], S[:, 5:8]
+    d = B[:, :2] - A[:, :2]
+    t = np.clip((-(A[:, :2] * d).sum(1)) / np.maximum((d ** 2).sum(1), 1e-12), 0.0, 1.0)
+    foot = A[:, :2] + t[:, None] * d
+    dist0 = np.hypot(foot[:, 0], foot[:, 1])
+    zfoot = A[:, 2] + t * (B[:, 2] - A[:, 2])
+    width = np.asarray([with_z[int(k)].width_m for k in S[:, 0]])
+    deck = ego_deck(0.0, zfoot[dist0 <= width / 2.0 + DECK_UNDER_M])
+    corner = float(max(np.hypot(x, y) for x in (grid.x_min, grid.x_max) for y in (grid.y_min, grid.y_max)))
+    keep = continuous_mask(A, B, (0.0, 0.0), deck, seed_m=DECK_SEED_M, join_m=DECK_JOIN_M,
+                           budget_m=corner, tol=DECK_SAME_M)
+    keep &= np.asarray([same_deck_far(zf, deck, dd) for zf, dd in zip(zfoot, dist0)], dtype=bool)
+    out: list[MapRoad] = []
+    k = -1
+    for r in roads:
+        if r.z is None or len(r.z) != len(r.xy):
+            out.append(r)
+            continue
+        k += 1
+        m = keep[S[:, 0] == k]
+        if m.all():
+            out.append(r)
+            continue
+        z = np.asarray(r.z, dtype=np.float64)
+        n = len(r.xy)
+        run: list[int] = []
+        for i, ok in enumerate(m):
+            if ok:
+                run.append(i)
+            if run and (not ok or i == len(m) - 1):
+                idx = [j % n for j in range(run[0], run[-1] + 2)]
+                out.append(MapRoad(r.xy[idx], r.width_m, z[idx]))
+                run = []
+    return out
+
+
 def build_map_labels(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground_z: float = 0.2) -> MapLabels:
-    """Ground-layer drivable / other over the whole grid + edge points (ego frame)."""
+    """Ground-layer drivable / other over the whole grid + edge points (ego frame), car's deck only."""
+    roads = deck_roads(roads, grid=grid)
     xy, ix, iy = _ground_layer(grid)
     gk = int(np.clip(np.floor((ground_z - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1))
     drv = np.zeros(xy.shape[0], bool)

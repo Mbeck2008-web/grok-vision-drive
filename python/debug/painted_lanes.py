@@ -20,9 +20,12 @@ lines, so curves are modelled and no lookahead picks a different lane. A
 one side means the slot is invalid (NaN, mask 0), never a synthetic 3.5 m
 guess.
 
-Paint more than ``Z_MAX_M`` above or below the car (a bridge deck, an
-underpass) and paint running more than ``HEADING_MAX_DEG`` off the car's
-heading (stop lines, crosswalk stripes) is ignored.
+Paint on another deck (a bridge deck, an underpass, the garage level or
+spiral lap 3.0 m up) and paint running more than ``HEADING_MAX_DEG`` off the
+car's heading (stop lines, crosswalk stripes) is ignored. The deck test is
+along-surface continuity from the paint under the car
+(``python.debug.deck.continuous_mask``), not a raw height difference from the
+car, so paint 20-30 m up a 20% ramp is kept.
 """
 
 from __future__ import annotations
@@ -38,6 +41,8 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from python.debug.deck import DECK_SAME_M, continuous_mask, ego_deck
+
 LOOKAHEADS_M = (5.0, 10.0, 20.0, 30.0)
 # The collector's car (etk800), bbox width as vehicle_half_width logs it.
 EGO_WIDTH_M = 2.02
@@ -50,8 +55,15 @@ LANE_MIN_M = EGO_WIDTH_M
 LANE_MAX_M = 5.0
 DOUBLE_LINE_M = 0.6
 SEARCH_M = 12.0
-# Paint on another deck: a bridge overhead or the road under an overpass.
-Z_MAX_M = 3.0
+# Paint on another deck: a bridge overhead, the road under an overpass, a
+# garage level 3.0 m up. Same-deck tolerance at each join of the continuity
+# walk (deck.DECK_SAME_M, half the smallest measured deck spacing). It was a
+# raw |paint z - car z| <= 3.0 m, which kept the level above (3.0 - ref
+# height) and dropped paint 20 m up a 20% ramp (4 m).
+Z_MAX_M = DECK_SAME_M
+# Paint walk budget (plan metres from the car): the farthest lookahead plus
+# the lateral search. One lap of the wcusa spiral (894606) is ~80 m.
+DECK_WALK_M = max(LOOKAHEADS_M) + SEARCH_M
 # A lane line runs with the car. Stop lines and crosswalk bars run across it.
 HEADING_MAX_DEG = 45.0
 # Near-perpendicular paint is a stop line / crosswalk, not a lane.
@@ -187,9 +199,12 @@ class PaintedLanes:
             return None
         s = self.segs[np.concatenate(idx)]
         keep = np.ones(len(s), dtype=bool)
-        if z_max_m is not None and len(pos) >= 3 and pos[2] is not None:
-            zmid = 0.5 * (s[:, 2] + s[:, 5])
-            keep &= np.abs(zmid - float(pos[2])) <= float(z_max_m)
+        deck = ego_deck(pos[2]) if z_max_m is not None and len(pos) >= 3 else None
+        if deck is not None:
+            keep &= continuous_mask(
+                s[:, :3], s[:, 3:6], (float(pos[0]), float(pos[1])), deck,
+                seed_m=SEARCH_M, join_m=LANE_MAX_M, budget_m=DECK_WALK_M, tol=float(z_max_m),
+            )
         if heading_max_deg is not None or heading_min_deg is not None:
             d = s[:, 3:5] - s[:, :2]
             dl = np.hypot(d[:, 0], d[:, 1])

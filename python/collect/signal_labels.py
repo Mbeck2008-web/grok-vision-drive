@@ -9,6 +9,8 @@ import math
 import re
 from typing import Any
 
+from python.debug.deck import ego_deck, same_deck_far
+
 SIGN_CLASSES = ("stop_sign", "yield", "traffic_light", "speed_limit")
 LAMP_STATES = ("unknown", "red", "yellow", "green")
 
@@ -75,6 +77,31 @@ def _xy(value: Any) -> tuple[float, float] | None:
     if isinstance(value, (list, tuple)) and len(value) >= 2 and value[0] is not None and value[1] is not None:
         return float(value[0]), float(value[1])
     return None
+
+
+def _z(value: Any) -> Any:
+    """The z of a ``pos`` dict / list, else None (no deck gate)."""
+    if isinstance(value, dict):
+        return value.get("z")
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        return value[2]
+    return None
+
+
+def on_ego_deck(sig_pos: Any, ego_pos: Any) -> bool:
+    """False for a signal on another deck than the car (python.debug.deck).
+
+    Signal ``pos.z`` sits on its road (measured |z - nav| <= 0.91 m, all 331
+    wcusa signals; notes/zgate/signal_z.json). Compared with the car's surface
+    z plus ``GRADE_MAX`` per plan metre, so a light up a grade stays and a
+    light on the road 10.5 m over the clip015 tunnel is dropped out to 36 m.
+    Either z missing / NaN: kept (2-D, as before).
+    """
+    deck = ego_deck(_z(ego_pos))
+    sxy, exy = _xy(sig_pos), _xy(ego_pos)
+    if deck is None or sxy is None or exy is None:
+        return True
+    return same_deck_far(_z(sig_pos), deck, math.hypot(sxy[0] - exy[0], sxy[1] - exy[1]))
 
 
 def world_to_ego(
@@ -150,7 +177,7 @@ def sign_id(cls: str, world_xy: tuple[float, float]) -> str:
 
 
 def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, Any]]:
-    """Ego-frame signs. Unknown class or pose is dropped, not guessed."""
+    """Ego-frame signs on the car's deck (``on_ego_deck``). Unknown class or pose is dropped, not guessed."""
     out: list[dict[str, Any]] = []
     for item in _as_signal_list(raw):
         if not isinstance(item, dict):
@@ -164,8 +191,9 @@ def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, 
         )
         if cls is None or cls not in SIGN_CLASSES:
             continue
-        pos = _xy(item.get("pos") or item.get("position") or item.get("xyz"))
-        if pos is None:
+        raw_pos = item.get("pos") or item.get("position") or item.get("xyz")
+        pos = _xy(raw_pos)
+        if pos is None or not on_ego_deck(raw_pos, ego_pos):
             continue
         ego = world_to_ego(pos, ego_pos, ego_dir)
         if ego is None:

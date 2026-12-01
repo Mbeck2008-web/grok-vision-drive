@@ -68,16 +68,21 @@ PAST_TIP_M = 3.0
 # is clamped; that is already near full lock.
 CURVATURE_AHEAD_M = 12.0
 CURVATURE_CAP = 0.125
-# Height gate for the road snap (label audit bug 1). A road sample whose
-# surface height at the car's foot point differs from the car's z by more
-# than this is another deck: the surface road 10.5 m over the clip_015
-# tunnel, a bridge, a garage level ~4 m up. Same value as
-# painted_lanes.Z_MAX_M. The height is the road's own, interpolated at the
-# perpendicular foot of the car's xy, so a grade along the road adds
-# nothing: the foot is at the car's station, not a point ahead. What is left
-# on the right road is the ref-node height (~0.3-1.5 m) plus cross-slope over
-# the lateral offset (6 m x 10% = 0.6 m).
-DECK_DZ_M = 3.0
+# Height gate for the road snap (label audit bug 1). The car is compared by
+# its GROUND height, z - EGO_RIDE_M: the ref node rides above the nav
+# surface (measured p50 +0.11 / +0.24 m, p95 +0.32 / +0.42 m on wcusa clips,
+# gvd-research-data-labels.md section 1). A road whose own height at the
+# car's plan foot point is not strictly within DECK_DZ_M of that ground is
+# another deck. DECK_DZ_M is half the smallest measured deck spacing
+# (west_coast_usa spiral 894606 laps and garage 890825 / 890810 levels are
+# 3.00 m apart), so the deck above or below fails it by the same margin.
+# Raw ego z with 3.0 took the level 3.0 m up (it reads 3.0 - ride < 3.0).
+# On the car's own road: ride error <= ~0.2 m + cross-slope over the
+# lateral offset (~0.6 m) + node chord vs the true vertical curve (p99
+# 0.19 m) ~ 1.0 m < 1.5. Grade along the road adds nothing: the foot is at
+# the car's own station, not a point ahead.
+DECK_DZ_M = 1.5
+EGO_RIDE_M = 0.25
 
 
 @dataclass
@@ -162,6 +167,16 @@ def _z3(raw: object) -> float | None:
 def pose_z(pos: object) -> float | None:
     """Finite z of an ``[x, y, z]`` pose, else None (no height gate)."""
     return _z3(pos)
+
+
+def ego_ground_z(z: float) -> float:
+    """The road surface under a car whose ref node is at height ``z``."""
+    return z - EGO_RIDE_M
+
+
+def same_deck(za: float, zb: float) -> bool:
+    """Two road-surface heights on one deck: strictly within DECK_DZ_M."""
+    return abs(za - zb) < DECK_DZ_M
 
 
 def _ego_z(z: object) -> float | None:
@@ -394,14 +409,16 @@ def lane_center_offsets(width_m: float, lanes: int | None = None) -> list[float]
 def _off_deck(road: RoadPoly, segment: int, t_raw: float, t: float, z: float | None) -> bool:
     """True when ``segment`` of ``road`` is another deck than the car at height ``z``.
 
-    Two heights must both be within DECK_DZ_M of the car: the road at the
-    foot point (``t``, clamped to the segment) and the segment's grade line
-    at the car's own station (``t_raw``, unclamped). The second stops a
-    stacked road that climbs or drops toward the car from being taken at a
-    clamped end 10-20 m along it (shrunk: lower deck 4 m down on a 12.5%
-    grade, accepted 10 m ahead). On the car's own road the foot is at its
-    station, so the two agree and grade adds nothing. No ego height, or a
-    segment end without a height, is not gated (2-D).
+    ``z`` is the car's ref-node height; it is compared by its ground,
+    ``ego_ground_z(z)``. Two road heights must both be on that deck
+    (``same_deck``: strictly within DECK_DZ_M): the road at the foot point
+    (``t``, clamped to the segment) and the segment's grade line at the
+    car's own station (``t_raw``, unclamped). The second stops a stacked road
+    that climbs or drops toward the car from being taken at a clamped end
+    10-20 m along it (shrunk: lower deck 4 m down on a 12.5% grade, accepted
+    10 m ahead). On the car's own road the foot is at its station, so the two
+    agree and grade adds nothing. No ego height, or a segment end without a
+    height, is not gated (2-D).
     """
     if z is None:
         return False
@@ -409,7 +426,7 @@ def _off_deck(road: RoadPoly, segment: int, t_raw: float, t: float, z: float | N
     if at_foot is None:
         return False
     at_car = _z_on(road, segment, t_raw)
-    return abs(at_foot - z) > DECK_DZ_M or abs(at_car - z) > DECK_DZ_M  # type: ignore[operator]
+    return not (same_deck(at_foot, ego_ground_z(z)) and same_deck(at_car, ego_ground_z(z)))  # type: ignore[arg-type]
 
 
 def _project_onto(

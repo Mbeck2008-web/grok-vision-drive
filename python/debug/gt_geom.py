@@ -68,6 +68,16 @@ PAST_TIP_M = 3.0
 # is clamped; that is already near full lock.
 CURVATURE_AHEAD_M = 12.0
 CURVATURE_CAP = 0.125
+# Height gate for the road snap (label audit bug 1). A road sample whose
+# surface height at the car's foot point differs from the car's z by more
+# than this is another deck: the surface road 10.5 m over the clip_015
+# tunnel, a bridge, a garage level ~4 m up. Same value as
+# painted_lanes.Z_MAX_M. The height is the road's own, interpolated at the
+# perpendicular foot of the car's xy, so a grade along the road adds
+# nothing: the foot is at the car's station, not a point ahead. What is left
+# on the right road is the ref-node height (~0.3-1.5 m) plus cross-slope over
+# the lateral offset (6 m x 10% = 0.6 m).
+DECK_DZ_M = 3.0
 
 
 @dataclass
@@ -144,6 +154,21 @@ def _z3(raw: object) -> float | None:
         return None
     try:
         value = float(raw[2])
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def pose_z(pos: object) -> float | None:
+    """Finite z of an ``[x, y, z]`` pose, else None (no height gate)."""
+    return _z3(pos)
+
+
+def _ego_z(z: object) -> float | None:
+    if z is None or isinstance(z, bool):
+        return None
+    try:
+        value = float(z)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
     return value if math.isfinite(value) else None
@@ -366,15 +391,43 @@ def lane_center_offsets(width_m: float, lanes: int | None = None) -> list[float]
     return [-float(width_m) / 2.0 + (i + 0.5) * lane_w for i in range(n)]
 
 
+def _off_deck(road: RoadPoly, segment: int, t_raw: float, t: float, z: float | None) -> bool:
+    """True when ``segment`` of ``road`` is another deck than the car at height ``z``.
+
+    Two heights must both be within DECK_DZ_M of the car: the road at the
+    foot point (``t``, clamped to the segment) and the segment's grade line
+    at the car's own station (``t_raw``, unclamped). The second stops a
+    stacked road that climbs or drops toward the car from being taken at a
+    clamped end 10-20 m along it (shrunk: lower deck 4 m down on a 12.5%
+    grade, accepted 10 m ahead). On the car's own road the foot is at its
+    station, so the two agree and grade adds nothing. No ego height, or a
+    segment end without a height, is not gated (2-D).
+    """
+    if z is None:
+        return False
+    at_foot = _z_on(road, segment, t)
+    if at_foot is None:
+        return False
+    at_car = _z_on(road, segment, t_raw)
+    return abs(at_foot - z) > DECK_DZ_M or abs(at_car - z) > DECK_DZ_M  # type: ignore[operator]
+
+
 def _project_onto(
     road: RoadPoly,
     x: float,
     y: float,
     heading_rad: float | None,
+    z: float | None = None,
 ) -> RoadHit | None:
-    """Closest sample on one polyline. None when the road has no segment."""
+    """Closest sample on one polyline. None when the road has no segment.
+
+    With the car's ``z``, a segment whose surface at the foot point is more
+    than ``DECK_DZ_M`` off is skipped, so a road stacked above or below is
+    not snapped (and a road with only such segments here returns None).
+    """
     best: tuple[float, int, float, float] | None = None
     px, py = float(x), float(y)
+    ez = _ego_z(z)
     pts = road.xy
     for i in range(len(pts) - 1):
         ax, ay = pts[i]
@@ -383,8 +436,10 @@ def _project_onto(
         length2 = dx * dx + dy * dy
         if length2 < 1e-6:
             continue
-        t = ((px - ax) * dx + (py - ay) * dy) / length2
-        t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+        t_raw = ((px - ax) * dx + (py - ay) * dy) / length2
+        t = 0.0 if t_raw < 0.0 else 1.0 if t_raw > 1.0 else t_raw
+        if _off_deck(road, i, t_raw, t, ez):
+            continue
         cx = ax + t * dx
         cy = ay + t * dy
         dist = math.hypot(px - cx, py - cy)
@@ -436,6 +491,7 @@ def project_road(
     x: float,
     y: float,
     heading_rad: float | None,
+    z: float | None = None,
 ) -> RoadHit | None:
     """Nearest centerline sample for a vehicle at ``(x, y)``.
 
@@ -447,10 +503,11 @@ def project_road(
 
     This is the raw nearest polyline. Through a junction it will pick a
     crossing road. ``project_follow`` stays on the one the car is already on.
+    ``z`` (the car's height) drops roads on another deck; see ``DECK_DZ_M``.
     """
     best: RoadHit | None = None
     for road in roads:
-        hit = _project_onto(road, x, y, heading_rad)
+        hit = _project_onto(road, x, y, heading_rad, z)
         if hit is None:
             continue
         if best is None or hit.dist_m < best.dist_m:
@@ -463,6 +520,7 @@ def _acquire(
     x: float,
     y: float,
     heading_rad: float | None,
+    z: float | None = None,
 ) -> RoadHit | None:
     """The road the car is in, not merely the nearest centerline.
 
@@ -474,7 +532,7 @@ def _acquire(
     inside: RoadHit | None = None
     inside_key: tuple[float, float, float] | None = None
     for road in roads:
-        hit = _project_onto(road, x, y, heading_rad)
+        hit = _project_onto(road, x, y, heading_rad, z)
         if hit is None:
             continue
         if nearest is None or hit.dist_m < nearest.dist_m:
@@ -805,10 +863,12 @@ def _segment_views(
     x: float,
     y: float,
     heading_rad: float,
+    z: float | None = None,
 ) -> list[tuple[float, float, float, float]]:
-    """``(dist, heading_err, offset, road_heading)`` for each segment."""
+    """``(dist, heading_err, offset, road_heading)`` for each segment on the car's deck."""
     vx, vy = math.cos(heading_rad), math.sin(heading_rad)
     out: list[tuple[float, float, float, float]] = []
+    ez = _ego_z(z)
     pts = road.xy
     for i in range(len(pts) - 1):
         ax, ay = pts[i]
@@ -817,8 +877,10 @@ def _segment_views(
         length2 = dx * dx + dy * dy
         if length2 < 1e-6:
             continue
-        t = ((x - ax) * dx + (y - ay) * dy) / length2
-        t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+        t_raw = ((x - ax) * dx + (y - ay) * dy) / length2
+        t = 0.0 if t_raw < 0.0 else 1.0 if t_raw > 1.0 else t_raw
+        if _off_deck(road, i, t_raw, t, ez):
+            continue
         cx = ax + t * dx
         cy = ay + t * dy
         dist = math.hypot(x - cx, y - cy)
@@ -838,6 +900,7 @@ def _beside_view(
     x: float,
     y: float,
     heading_rad: float | None,
+    z: float | None = None,
 ) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]] | None:
     """Closest foot on ``road``, and the nearby segment that best matches heading.
 
@@ -846,7 +909,7 @@ def _beside_view(
     """
     if heading_rad is None or not math.isfinite(float(heading_rad)):
         return None
-    views = _segment_views(road, x, y, float(heading_rad))
+    views = _segment_views(road, x, y, float(heading_rad), z)
     if not views:
         return None
     foot = min(views, key=lambda item: item[0])
@@ -865,6 +928,7 @@ def _chord_heading(
     y: float,
     heading_rad: float,
     half_m: float = 8.0,
+    z: float | None = None,
 ) -> float | None:
     """Heading of the centerline across ``half_m`` behind and ahead of the car.
 
@@ -873,6 +937,7 @@ def _chord_heading(
     """
     pts = road.xy
     best: tuple[float, int, float] | None = None
+    ez = _ego_z(z)
     for i in range(len(pts) - 1):
         ax, ay = pts[i]
         bx, by = pts[i + 1]
@@ -880,8 +945,10 @@ def _chord_heading(
         length2 = dx * dx + dy * dy
         if length2 < 1e-6:
             continue
-        t = ((x - ax) * dx + (y - ay) * dy) / length2
-        t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+        t_raw = ((x - ax) * dx + (y - ay) * dy) / length2
+        t = 0.0 if t_raw < 0.0 else 1.0 if t_raw > 1.0 else t_raw
+        if _off_deck(road, i, t_raw, t, ez):
+            continue
         dist = math.hypot(x - (ax + t * dx), y - (ay + t * dy))
         if best is None or dist < best[0]:
             best = (dist, i, t)
@@ -1039,9 +1106,10 @@ def _hit_from_view(
     y: float,
     heading_rad: float,
     herr: float,
+    z: float | None = None,
 ) -> RoadHit | None:
     """Lane numbers from the foot of the perpendicular, heading from ``herr``."""
-    hit = _project_onto(road, x, y, heading_rad)
+    hit = _project_onto(road, x, y, heading_rad, z)
     if hit is None:
         return None
     hit.heading_err_rad = float(herr)
@@ -1055,6 +1123,7 @@ def label_edge(
     y: float,
     heading_rad: float | None,
     follow: RoadFollow,
+    z: float | None = None,
 ) -> RoadHit | None:
     """The edge the car is on, or None when that edge is ambiguous.
 
@@ -1071,7 +1140,7 @@ def label_edge(
     chosen: RoadPoly | None = None
     view = None
     if current is not None:
-        view = _beside_view(current, x, y, heading)
+        view = _beside_view(current, x, y, heading, z)
         if view is not None:
             chosen = current
         else:
@@ -1079,7 +1148,7 @@ def label_edge(
             for road in bag:
                 if road.road_id == current.road_id or not _roads_meet(current, road):
                     continue
-                got = _beside_view(road, x, y, heading)
+                got = _beside_view(road, x, y, heading, z)
                 if got is None or abs(got[1][1]) > LABEL_ALIGN_RAD:
                     continue
                 successors.append((abs(got[1][1]), got[0][0], road, got))
@@ -1104,7 +1173,7 @@ def label_edge(
     if chosen is None or view is None:
         ranked = []
         for road in bag:
-            got = _beside_view(road, x, y, heading)
+            got = _beside_view(road, x, y, heading, z)
             if got is None or abs(got[1][1]) > LABEL_ALIGN_RAD:
                 continue
             centers = lane_center_offsets(road.width_m, road.lanes)
@@ -1121,7 +1190,7 @@ def label_edge(
             follow.lane_id = None
             follow.lane_center_m = None
     _foot, aligned = view
-    chord = _chord_heading(chosen, x, y, heading, 8.0)
+    chord = _chord_heading(chosen, x, y, heading, 8.0, z)
     if chord is None:
         aligned_err, road_h = aligned[1], aligned[3]
     else:
@@ -1137,7 +1206,7 @@ def label_edge(
     follow.road_id = chosen.road_id
     if herr is None:
         return None
-    return _hit_from_view(chosen, x, y, heading, herr)
+    return _hit_from_view(chosen, x, y, heading, herr, z)
 
 
 def follow_label(
@@ -1148,18 +1217,20 @@ def follow_label(
     follow: RoadFollow,
     speed_mps: float = 0.0,
     last: RoadHit | None = None,
+    z: float | None = None,
 ) -> tuple[RoadHit | None, RoadHit | None, bool]:
     """Project the car onto the locked edge this tick.
 
     Returns ``(label, memory, refused)``. The lane id sticks across the
     painted line. A tick whose edge is ambiguous or points the wrong way
     returns no label, and does not adopt that edge. ``speed_mps`` and
-    ``last`` stay in the signature so older callers keep working.
+    ``last`` stay in the signature so older callers keep working. ``z`` is
+    the car's height: roads on another deck are not labels (``DECK_DZ_M``).
     """
     del speed_mps, last
     prev_road = follow.road_id
     prev_off = follow.last_lane_off
-    hit = label_edge(roads, x, y, heading_rad, follow)
+    hit = label_edge(roads, x, y, heading_rad, follow, z)
     if hit is None or hit.off_road or hit.lane_offset_m is None:
         follow.label_fresh = False
         return hit, None, hit is None
@@ -1219,6 +1290,7 @@ def project_follow(
     heading_rad: float | None,
     follow: RoadFollow,
     speed_mps: float = 0.0,
+    z: float | None = None,
 ) -> RoadHit | None:
     """Stay on the polyline we are already following, then its continuation.
 
@@ -1237,7 +1309,7 @@ def project_follow(
                 current = road
                 break
     if current is not None:
-        hit = _project_onto(current, x, y, heading_rad)
+        hit = _project_onto(current, x, y, heading_rad, z)
         if hit is not None and lane_still_beside(hit):
             # ahead_m stops growing at the curvature lookahead, so a full
             # walk means the end is not in sight. A short walk is the real
@@ -1250,7 +1322,7 @@ def project_follow(
                 return hit
             nxt = _successor(roads, current, x, y, heading_rad)
             if nxt is not None:
-                chained = _project_onto(nxt, x, y, heading_rad)
+                chained = _project_onto(nxt, x, y, heading_rad, z)
                 if (
                     chained is not None
                     and chained.heading_err_rad is not None
@@ -1266,7 +1338,7 @@ def project_follow(
                 return hit
             hit.discontinuous = True
             return hit
-    nearest = _acquire(roads, x, y, heading_rad)
+    nearest = _acquire(roads, x, y, heading_rad, z)
     if nearest is None:
         return None
     road_h = _road_heading(heading_rad, nearest.heading_err_rad)

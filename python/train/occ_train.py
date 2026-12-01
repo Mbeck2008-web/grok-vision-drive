@@ -192,6 +192,28 @@ def prep_image(img_bgr: np.ndarray, cam: PinholeCam) -> np.ndarray:
     return np.ascontiguousarray(img_bgr[..., ::-1].transpose(2, 0, 1), dtype=np.float32) / 255.0
 
 
+def shard_cam_weights(cam_ids: Sequence[str], meta: Mapping[str, Any]) -> np.ndarray:
+    """(K,) fusion weights from a shard sample's recorded per-camera frame ages.
+
+    ``meta['cam_age_s']`` is ``cam_hold``'s age (-1 = black sector); the weight is
+    the net's own ``cam_weights`` (``exp(-age/tau)``, 0 for black / past 1.5 s). A
+    sample that lacks the age of one of the rig cams is an error: a held frame must
+    never be trained as current. Only a sample with NO ``cam_age_s`` at all (a
+    synthetic / pre-stagger shard, every frame of its own tick) weighs 1 per cam.
+    """
+    from python.perception.occ_sparse import cam_weights
+
+    ages = meta.get("cam_age_s")
+    if ages is None:
+        return np.ones((len(cam_ids),), np.float32)
+    if not isinstance(ages, Mapping):
+        raise ValueError(f"shard sample cam_age_s is not a mapping: {ages!r}")
+    lost = [c for c in cam_ids if c not in ages]
+    if lost:
+        raise ValueError(f"shard sample has no frame age for cameras {lost}")
+    return cam_weights(list(cam_ids), ages_s=ages)
+
+
 class QueryDataset:
     """Shard sample -> (per-camera images, sparse queries)."""
 
@@ -212,6 +234,7 @@ class QueryDataset:
         rng = np.random.default_rng((self.seed, int(i), self.calls))
         out = sample_queries(s["keys"], s["cls"], s["free"], rng, grid=self.grid, vis_keys=s.get("vis"), **self.q)
         out["images"] = [prep_image(s["images"][c.cam_id], c) for c in self.cams]
+        out["cam_w"] = shard_cam_weights([c.cam_id for c in self.cams], s["meta"])
         out["recovery"] = bool(s["meta"].get("recovery"))
         return out
 
@@ -221,6 +244,8 @@ def collate(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
     out = {k: torch.from_numpy(np.stack([b[k] for b in batch])) for k in ("pts", "occ", "occ_w", "any", "any_w", "cls", "vis")}
     out["images"] = [torch.from_numpy(np.stack([b["images"][k] for b in batch])) for k in range(len(batch[0]["images"]))]
+    if "cam_w" in batch[0]:
+        out["cam_w"] = torch.from_numpy(np.stack([b["cam_w"] for b in batch]).astype(np.float32))
     out["recovery"] = torch.tensor([b["recovery"] for b in batch])
     return out
 
@@ -283,12 +308,14 @@ def peak_rss_mb() -> float | None:
     return float(r) / (1024.0 if sys.platform != "darwin" else 1024.0 * 1024.0)
 
 
-def train_cam_weights(cam_ids: Sequence[str], batch: int, p_drop: float, rng: Any) -> np.ndarray:
+def train_cam_weights(cam_ids: Sequence[str], batch: int, p_drop: float, rng: Any, *, random_age: bool = True) -> np.ndarray:
     """(B, K) fusion weights for training: the live rig will not have every cam fresh.
 
     main and wide (``CAM_PRESETS["min"]``) are always on at weight 1. Every other
     camera is dropped (weight 0) with ``p_drop``, else given the age weight of a
     random age in [0, AGE_MAX_S] (the 1-2 Hz cams are up to a second old).
+    ``random_age=False``: only the drop (weight 1 or 0); the real recorded ages
+    come from the shard (``shard_cam_weights``) and are multiplied in by the caller.
     """
     from python.perception.occ_sparse import AGE_MAX_S, AGE_TAU_S, CAM_PRESETS
 
@@ -299,7 +326,7 @@ def train_cam_weights(cam_ids: Sequence[str], batch: int, p_drop: float, rng: An
             continue
         drop = rng.random(int(batch)) < float(p_drop)
         age = rng.uniform(0.0, AGE_MAX_S, int(batch))
-        w[:, k] = np.where(drop, 0.0, np.exp(-age / AGE_TAU_S)).astype(np.float32)
+        w[:, k] = np.where(drop, 0.0, np.exp(-age / AGE_TAU_S) if random_age else 1.0).astype(np.float32)
     return w
 
 
@@ -345,9 +372,12 @@ def train(
     for step, batch in enumerate(dl):
         t_data = time.perf_counter()
         batch = {k: ([t.to(dev, non_blocking=True) for t in v] if k == "images" else v.to(dev)) for k, v in batch.items()}
-        cw = None
+        # real recorded frame ages (a held frame is not current); cam_drop only adds dropout
+        cw = batch.get("cam_w")
         if cam_drop > 0.0:
-            cw = torch.from_numpy(train_cam_weights(net.cam_ids, int(batch["pts"].shape[0]), cam_drop, drop_rng)).to(dev)
+            drop = torch.from_numpy(train_cam_weights(net.cam_ids, int(batch["pts"].shape[0]), cam_drop, drop_rng,
+                                                      random_age=cw is None)).to(dev)
+            cw = drop if cw is None else cw * drop
         with torch.autocast(device_type=dev.type, dtype=torch.float16, enabled=use_amp):
             out = net(batch["images"], batch["pts"], cw)
         loss, stats = occ_loss(out, batch)

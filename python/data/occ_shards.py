@@ -2,12 +2,13 @@
 
 One sample is a run of tar members sharing a key (WebDataset convention):
 
-* ``<key>.<cam>.png``   lossless RGB of each rig camera present this tick
+* ``<key>.<cam>.png``   lossless RGB of each requested rig camera (held by ``cam_hold``,
+  or zeros when it has no usable frame; see ``meta['cam_age_s']``)
 * ``<key>.keys.npy``    int64 occupied cell keys (sparse labels)
 * ``<key>.cls.npy``     uint8 coarse class per key
 * ``<key>.free.npy``    float16 free-space points (ego frame)
 * ``<key>.meta.json``   t, session, recovery flag, cameras, label cameras,
-  per-camera frame age (held frames), rig source, map-label flag
+  per-camera frame age (``cam_hold``; -1 = black), rig source, map-label flag
 
 Beside each shard, ``<shard>.idx.json`` stores member offsets so a reader
 seeks straight to one sample. Shards are capped at ``SHARD_MAX_BYTES`` (under
@@ -265,14 +266,12 @@ class OccShardDataset:
 
 
 # O11: the recorder staggers the rig (front cams every tick, pillars ~1/3,
-# repeaters / rear ~1/5 of ticks). A tick is written when these cams have a
-# frame on it; every other cam contributes its last frame (held), with its age.
-FRESH_CAMS = ("main",)
-# Held frames older than this are omitted from the sample (meta lists them).
-# PROPOSED: real clips (clip000/003/005/008/028) max held age 0.95-1.14 s, p95
-# 0.78-1.01 s (repeaters / rear), so 1.2 s keeps the normal stagger and drops
-# a cam that stopped recording.
-MAX_HELD_AGE_S = 1.2
+# repeaters / rear ~1/5 of ticks). A tick is written when ``main`` has a frame
+# on it; every other cam contributes its last EARLIER frame by the one shared
+# rule ``python.data.cam_hold`` (trainer and live): ages quantised to 15 Hz, no
+# look-ahead, black + age -1 past ``HOLD_CAP_S`` (1.5 s), memory reset at a
+# session / segment / respawn boundary. A black sector is still a member of the
+# sample (zeros) so every sample carries every rig cam.
 # O12: no recorded rig (cameras.json nor config/cameras.yaml) fits the
 # repeaters (best fit x +-1.2..1.8, y +2.25..2.5, z 0.9 at the search edge; see
 # the gvd-visual-audit pass 2). Their depth is NOT turned into labels until the
@@ -283,26 +282,67 @@ UNRELIABLE_DEPTH_CAMS = ("repeatL", "repeatR")
 # the ego are other decks (over/underpasses), not this ground layer. PROPOSED.
 MAP_RADIUS_M = 70.0
 MAP_DZ_MAX_M = 4.0
-MAP_GROUND_Z = 0.2  # ego-frame road surface: depth on clip000 puts it at ~+0.1 m (z cell 5)
+MAP_GROUND_Z = 0.2  # legacy flat layer (``build_map_labels(ground=None)``); shards no longer use it
+# The dump's road z is the road centre; in the ego frame the camera-seen surface is
+# this much higher (clip000 sem-road GT minus road z: median +0.16 m, p10..p90
+# +0.15..+0.18 on a flat frame, +0.17 on another). PROPOSED, one clip.
+MAP_ROAD_Z_BIAS_M = 0.16
 
 
-def recording_rig(root: Path | str, cams_cfg: Mapping[str, Any] | None) -> tuple[dict[str, Any], str]:
+class RigError(ValueError):
+    """The recording's rig is missing, empty or partial; shards are not built from a guess."""
+
+
+def recording_rig(
+    root: Path | str,
+    cams_cfg: Mapping[str, Any] | None,
+    *,
+    allow_yaml_rig: bool = False,
+    need: Sequence[str] | None = None,
+) -> tuple[dict[str, Any], str]:
     """Rig geometry for one recording: its own ``cameras.json`` (what the recorder
-    actually mounted), else ``cams_cfg`` (the yaml) as a logged fallback."""
+    actually mounted). Fails closed:
+
+    * no ``cameras.json``: ``RigError``, unless ``allow_yaml_rig`` (explicit; then
+      the yaml ``cams_cfg`` is used and the source is ``"yaml_fallback"``);
+    * a ``cameras.json`` that is empty, or lacks any camera in ``need`` (default:
+      all 8 rig cams): ``RigError`` naming the missing ids. Never falls back to
+      the yaml for a file that exists, never shrinks the rig.
+    """
     import logging
 
     from python.perception.occ_geometry import cam_from_sidecar, rig_cams
     from python.sensors.cameras import CAM_IDS
 
+    need = tuple(CAM_IDS if need is None else need)
     path = Path(root) / "cameras.json"
-    if path.is_file():
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        recs = payload.get("cameras") if isinstance(payload, Mapping) else None
-        geo = {str(r["id"]): cam_from_sidecar(r) for r in recs or [] if isinstance(r, Mapping) and str(r.get("id")) in CAM_IDS}
-        if geo:
-            return geo, "cameras.json"
-    logging.getLogger(__name__).warning("%s has no usable cameras.json; projecting with the yaml rig", root)
-    return {c.cam_id: c for c in rig_cams(cams_cfg)}, "yaml_fallback"
+    if not path.is_file():
+        if not allow_yaml_rig:
+            raise RigError(f"{path} is missing: the recording's mounted rig is unknown. "
+                           "Pass allow_yaml_rig=True (CLI --allow-yaml-rig) to project with the yaml rig instead.")
+        if cams_cfg is None:
+            raise RigError(f"{path} is missing and no yaml rig config was given")
+        logging.getLogger(__name__).warning("%s has no cameras.json; projecting with the yaml rig (explicit)", root)
+        geo = {c.cam_id: c for c in rig_cams(cams_cfg)}
+        lost = [c for c in need if c not in geo]
+        if lost:
+            raise RigError(f"yaml rig lacks cameras {lost}")
+        return geo, "yaml_fallback"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    recs = payload.get("cameras") if isinstance(payload, Mapping) else None
+    if not isinstance(recs, list) or not recs:
+        raise RigError(f"{path} lists no cameras")
+    geo = {}
+    for r in recs:
+        if not isinstance(r, Mapping) or "id" not in r:
+            raise RigError(f"{path} has a camera record without an id: {r!r}")
+        if str(r["id"]) in CAM_IDS:
+            geo[str(r["id"])] = cam_from_sidecar(r)
+    lost = [c for c in need if c not in geo]
+    if lost:
+        raise RigError(f"{path} lacks rig cameras {lost} (has {sorted(geo)}); "
+                       "build a smaller rig only explicitly, with rgb_cams")
+    return geo, "cameras.json"
 
 
 def recording_map_name(root: Path | str, rows: Sequence[Mapping[str, Any]] = ()) -> str | None:
@@ -323,6 +363,14 @@ def recording_map_name(root: Path | str, rows: Sequence[Mapping[str, Any]] = ())
     return None
 
 
+def _seg_point_dist(pt: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """(S,) distance from the point ``pt`` (2,) to each segment a[i]->b[i]."""
+    d = b - a
+    L2 = np.maximum((d ** 2).sum(-1), 1e-12)
+    t = np.clip(((pt[None, :] - a) * d).sum(-1) / L2, 0.0, 1.0)
+    return np.hypot(*(a + t[:, None] * d - pt[None, :]).T)
+
+
 def map_roads_near(polys: Sequence[Any], ego: Mapping[str, Any] | None) -> list[Any] | None:
     """World ``RoadPoly`` list -> ego-frame ``MapRoad`` runs near the ego on its deck.
 
@@ -340,10 +388,10 @@ def map_roads_near(polys: Sequence[Any], ego: Mapping[str, Any] | None) -> list[
             continue
         zs = getattr(p, "z", None)
         z = np.array([np.nan if v is None else float(v) for v in zs]) if zs is not None else np.full(len(xy), np.nan)
-        near = np.hypot(xy[:, 0] - pos[0], xy[:, 1] - pos[1]) <= MAP_RADIUS_M + float(p.width_m)
         deck = np.isnan(z) | (np.abs(z - pos[2]) <= MAP_DZ_MAX_M)
-        # keep a segment when one end is near: a long segment can cross the grid with both ends outside
-        seg = (near[:-1] | near[1:]) & deck[:-1] & deck[1:]
+        # keep a segment when the SEGMENT is near (not just an end): a long one can cross the grid with both ends outside
+        near_seg = _seg_point_dist(pos[:2], xy[:-1], xy[1:]) <= MAP_RADIUS_M + float(p.width_m)
+        seg = near_seg & deck[:-1] & deck[1:]
         if not seg.any():
             continue
         keep = np.zeros(len(xy), bool)
@@ -355,54 +403,72 @@ def map_roads_near(polys: Sequence[Any], ego: Mapping[str, Any] | None) -> list[
                 continue
             zz = np.nan_to_num(z[a:b], nan=float(pos[2]))
             e = world_to_ego(np.concatenate([xy[a:b], zz[:, None]], 1), pos, ego["dir"], ego.get("up"))
-            out.append(MapRoad(e[:, :2], float(p.width_m), None if np.isnan(z[a:b]).all() else e[:, 2]))
+            ez = np.where(np.isnan(z[a:b]), np.nan, e[:, 2])  # a point with no height stays unknown (not the ego's z)
+            out.append(MapRoad(e[:, :2], float(p.width_m), None if np.isnan(ez).all() else ez))
     return out
+
+
+def map_ground(roads: Sequence[Any]) -> Any:
+    """Surface-height source for the map ground layer: ``f(xy) -> z`` (NaN = unknown).
+
+    One small seam: each map road's own z (``occ_map_labels.road_ground``). A better
+    source (road-network centerline z, past-pose slope) drops in here and nowhere else.
+    Cells it has no height for are UNKNOWN (not written), never drivable at a guess.
+    """
+    from python.train.occ_map_labels import road_ground
+
+    return road_ground(roads, z_bias_m=MAP_ROAD_Z_BIAS_M)
 
 
 def recording_to_shards(
     root: Path | str,
     out_dir: Path | str,
-    cams_cfg: Mapping[str, Any],
+    cams_cfg: Mapping[str, Any] | None,
     *,
     rgb_cams: Sequence[str] | None = None,
     max_bytes: int = SHARD_MAX_BYTES,
     limit: int | None = None,
-    fresh_cams: Sequence[str] | None = None,
-    max_held_age_s: float | None = MAX_HELD_AGE_S,
     label_skip_cams: Sequence[str] = UNRELIABLE_DEPTH_CAMS,
     map_labels: bool = True,
     roads: Sequence[Any] | None = None,
+    allow_yaml_rig: bool = False,
 ) -> list[Path]:
     """Offline: one recording's loose frames + depth/sem/traffic -> shards.
 
-    * Rig: the recording's ``cameras.json``; the yaml ``cams_cfg`` only when it
-      is missing (``meta['rig_source']`` says which).
-    * A tick is written when every ``fresh_cams`` frame (default ``main``) is on
-      it. Other ``rgb_cams`` use their last frame; ``meta['cam_age_s']`` /
-      ``['cam_age_ticks']`` give each frame's age (cam ``t`` minus the fresh
-      cam's ``t``; same-tick cams 0 ticks). A held frame older than
-      ``max_held_age_s`` is left out (``meta['cams_dropped_age']``).
+    * Rig: the recording's ``cameras.json``, which must list every ``rgb_cams``
+      camera (default all 8). Missing / empty / partial raises ``RigError``; the
+      yaml ``cams_cfg`` is used only for a missing file and only with
+      ``allow_yaml_rig`` (``meta['rig_source']`` says which).
+    * A tick is written when ``main`` has a frame on it (``main`` is never held).
+      Every other ``rgb_cams`` cam is picked by ``cam_hold`` (the live rule): its
+      last earlier frame, age quantised to 15 Hz, no look-ahead, black past 1.5 s,
+      forgotten at a session / segment / respawn. Every sample carries every cam;
+      a black one is zeros with age -1. ``meta['cam_age_s']`` is the age (-1 =
+      black), ``['cam_age_ticks']`` the rows since the source frame (-1 = black),
+      ``['cams_black']`` the black cams.
     * Labels use only the ``<cam>_depth`` / ``<cam>_sem`` planes recorded on that
       tick (a held plane is from another pose), minus ``label_skip_cams``. A
       tick with no plane is not written.
-    * ``map_labels``: the map ground layer (``occ_map_labels``) is merged over
-      the whole grid; ``roads`` overrides the road dump resolved from the
-      recording's map. ``meta['map_labels']`` is False when it cannot be built.
+    * ``map_labels``: the map ground layer (``occ_map_labels``) at each road's own
+      surface z (``map_ground``); cells with no known height are unknown (not
+      written). ``roads`` overrides the road dump resolved from the recording's
+      map. ``meta['map_labels']`` is False when it cannot be built.
     """
     import logging
 
+    from python.data.cam_hold import HOLD_CAP_S, NO_FRAME_AGE, CamHold, respawn_starts, row_now
     from python.data.raw_frames import read_image_file
     from python.data.strip_writer import read_state_jsonl
     from python.perception.occ_geometry import DEFAULT_GRID
+    from python.sensors.cameras import CAM_IDS
     from python.train.occ_labels import build_occ_labels, vehicles_in_ego
     from python.train.occ_map_labels import build_map_labels, merge_targets
     from python.train.sensor_aux import read_sem_classes
 
     log = logging.getLogger(__name__)
     root = Path(root)
-    geo, rig_source = recording_rig(root, cams_cfg)
-    want = tuple(rgb_cams) if rgb_cams else tuple(geo)
-    fresh = tuple(fresh_cams) if fresh_cams else (tuple(c for c in FRESH_CAMS if c in want) or want[:1])
+    want = tuple(rgb_cams) if rgb_cams else tuple(CAM_IDS)
+    geo, rig_source = recording_rig(root, cams_cfg, allow_yaml_rig=allow_yaml_rig, need=want)
     skip = tuple(c for c in label_skip_cams if c in geo)
     sem_classes = read_sem_classes(root)
     rows = read_state_jsonl(root / "state.jsonl")
@@ -418,11 +484,15 @@ def recording_to_shards(
         if not roads:
             log.warning("%s: no road dump for map %r; shards carry camera labels only", root, map_name)
     nz = DEFAULT_GRID.shape[2]
-    held: dict[str, tuple[int, float | None, np.ndarray]] = {}
+    hold = CamHold(tuple(dict.fromkeys(("main",) + want)))  # main's stamp is the tick's "now"
+    prev: Mapping[str, Any] | None = None
     with ShardWriter(out_dir, max_bytes=max_bytes) as w:
         for k, row in enumerate(rows):
             if limit is not None and w.samples >= int(limit):
                 break
+            if respawn_starts(row, prev):
+                hold.reset()  # a frame from before a respawn / new session is never shown after it
+            prev = row
             files = row.get("cams") or {}
             def path_of(name: str) -> Path | None:
                 ent = files.get(name)
@@ -432,13 +502,18 @@ def recording_to_shards(
                 ent = files.get(name)
                 t = ent.get("t") if isinstance(ent, Mapping) else None
                 return float(t) if t is not None else (float(row["t"]) if row.get("t") is not None else None)
-            for cam in want:
+            for cam in hold.cams:
                 p = path_of(cam)
-                img = read_image_file(p) if p else None
-                if img is not None:
-                    held[cam] = (k, t_of(cam), img)
-            if any(held.get(c, (None,))[0] != k for c in fresh):
-                continue
+                if cam in want:
+                    img = read_image_file(p) if p else None
+                    got = (k, img) if img is not None else None
+                else:  # main outside rgb_cams: only its stamp matters
+                    got = (k, None) if p else None
+                if got is not None:
+                    hold.note(cam, t_of(cam), got)
+            picks = hold.pick(row_now(row))
+            if picks["main"][0] is None:
+                continue  # no main frame on this tick (main is never held): not written
             planes = {}
             for cam in geo:
                 if cam in skip:
@@ -451,18 +526,15 @@ def recording_to_shards(
                 planes[cam] = (d, s)
             if not planes:
                 continue
-            t_ref = held[fresh[0]][1]
-            imgs, age_s, age_ticks, dropped = {}, {}, {}, []
+            imgs, age_s, age_ticks, black = {}, {}, {}, []
             for cam in want:
-                if cam not in held:
-                    continue
-                hk, ht, img = held[cam]
-                a = (t_ref - ht) if (t_ref is not None and ht is not None) else None
-                if hk != k and max_held_age_s is not None and (a is None or a > float(max_held_age_s)):
-                    dropped.append(cam)
-                    continue
-                imgs[cam], age_ticks[cam] = img, k - hk
-                age_s[cam] = round(a, 6) if a is not None else None
+                frame, age = picks[cam]
+                if frame is None:
+                    c = geo[cam]
+                    imgs[cam], age_s[cam], age_ticks[cam] = np.zeros((int(c.height), int(c.width), 3), np.uint8), NO_FRAME_AGE, -1
+                    black.append(cam)
+                else:
+                    imgs[cam], age_s[cam], age_ticks[cam] = frame[1], float(age), k - frame[0]
             tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
             veh = vehicles_in_ego(tags.get("traffic"), row.get("ego"))
             lab = build_occ_labels(planes, geo, sem_classes=sem_classes, vehicles=veh,
@@ -471,17 +543,19 @@ def recording_to_shards(
             meta = {"t": row.get("t"), "i": row.get("i"), "session": row.get("session"),
                     "recovery": is_recovery(row), "label_cams": list(lab.cams), "label_cams_skipped": list(skip),
                     "rig_source": rig_source, "cam_age_s": age_s, "cam_age_ticks": age_ticks,
-                    "cams_dropped_age": dropped, "map_labels": False, "map_name": map_name}
+                    "cams_black": black, "hold_cap_s": HOLD_CAP_S, "map_labels": False, "map_name": map_name}
             near = map_roads_near(roads, row.get("ego")) if (map_labels and roads) else None
             if near is not None:
-                ml = build_map_labels(near, ground_z=MAP_GROUND_Z)
+                ml = build_map_labels(near, ground=map_ground(near))
                 cam_cols = np.unique(np.asarray(arrays["keys"], np.int64) // nz)
                 drv = ml.drivable_keys
                 arrays["keys"], arrays["cls"] = merge_targets(arrays["keys"], arrays["cls"], ml)
-                fr = np.asarray(arrays["free"])
+                fr = np.asarray(arrays["free"]).astype(np.float16)  # the stored precision: a cell boundary can move on the cast
                 if fr.size:  # as in build_occ_labels: no free sample inside a labelled cell
-                    arrays["free"] = fr[~np.isin(DEFAULT_GRID.keys_of(fr), arrays["keys"])]
-                meta.update(map_labels=True, map_drivable=int(drv.size),
+                    arrays["free"] = fr[~np.isin(DEFAULT_GRID.keys_of(fr.astype(np.float64)), arrays["keys"])]
+                nx, ny, _ = DEFAULT_GRID.shape
+                meta.update(map_labels=True, map_drivable=int(drv.size), map_cells=int(ml.keys.size),
+                            map_unknown_cells=int(nx * ny - ml.keys.size),
                             map_drivable_beyond_cam=int((~np.isin(drv // nz, cam_cols)).sum()))
             w.write(f"{root.name.replace('.', '_')}_{int(row.get('i') or 0):08d}", imgs, arrays, meta)
     return w.paths
@@ -497,16 +571,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("recording", type=Path)
     ap.add_argument("out_dir", type=Path)
     ap.add_argument("--cameras", type=Path, default=Path(__file__).resolve().parents[2] / "config" / "cameras.yaml",
-                    help="fallback rig; the recording's cameras.json wins when present")
+                    help="yaml rig, read only with --allow-yaml-rig")
+    ap.add_argument("--allow-yaml-rig", action="store_true",
+                    help="a recording WITHOUT cameras.json is projected with the yaml rig (default: refuse)")
     ap.add_argument("--rgb-cams", default="", help="comma list; default all 8 rig cams")
     ap.add_argument("--max-mb", type=int, default=SHARD_MAX_BYTES // 2 ** 20)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--no-map", action="store_true", help="camera labels only (no map ground layer)")
     a = ap.parse_args(argv)
-    cfg = yaml.safe_load(a.cameras.read_text(encoding="utf-8"))
+    cfg = yaml.safe_load(a.cameras.read_text(encoding="utf-8")) if a.allow_yaml_rig else None
     rgb = [c for c in a.rgb_cams.split(",") if c] or None
     paths = recording_to_shards(a.recording, a.out_dir, cfg, rgb_cams=rgb, max_bytes=a.max_mb * 2 ** 20, limit=a.limit,
-                                map_labels=not a.no_map)
+                                map_labels=not a.no_map, allow_yaml_rig=a.allow_yaml_rig)
     n = sum(len(_scan_index(p)) for p in paths) if paths else 0
     print(json.dumps({"shards": [str(p) for p in paths], "samples": n}))
     return 0 if paths else 1

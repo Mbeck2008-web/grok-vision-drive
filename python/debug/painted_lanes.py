@@ -79,6 +79,10 @@ CONFLICT_CELL_M = 2.0
 # Paint that is on the ego's ground height but farther than SEARCH_M from the
 # car and not reached along the paint is seeded only after everything reached.
 _FAR_ARC_M = 1.0e6
+# Per-call bound of the deck gate's nearest-first search (``PaintedLanes._ego_deck``): segments
+# popped plus joins and stacked pairs scanned. Past it the stacked paint not yet decided is
+# dropped (fewer labels, never another deck's). ~10-20 ms of CPU on this box.
+_DECK_WORK_MAX = 80000
 # A lane line runs with the car. Stop lines and crosswalk bars run across it.
 HEADING_MAX_DEG = 45.0
 # Near-perpendicular paint is a stop line / crosswalk, not a lane.
@@ -180,6 +184,259 @@ def load_painted_decals(map_name: str, roads_dir: Path | str | None = None) -> l
     return []
 
 
+
+# Load-time deck-gate graphs (``PaintedLanes.__init__``), numpy only. Cells are
+# packed into one int64 key: kx * _KEY + ky + _KEY // 2 (|k| < 2**20 cells).
+_KEY = 1 << 21
+
+
+def _cell_key(kx: np.ndarray, ky: np.ndarray) -> np.ndarray:
+    return np.asarray(kx, dtype=np.int64) * _KEY + (np.asarray(ky, dtype=np.int64) + _KEY // 2)
+
+
+def _expand(lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Ranges ``[lo[i], hi[i])`` flattened: ``(i for each position, position)``."""
+    cnt = np.asarray(hi, dtype=np.int64) - np.asarray(lo, dtype=np.int64)
+    i = np.repeat(np.arange(len(cnt)), cnt)
+    start = np.cumsum(cnt) - cnt
+    return i, np.arange(int(cnt.sum())) - np.repeat(start - np.asarray(lo, dtype=np.int64), cnt)
+
+
+def _csr(n: int, rows: np.ndarray, cols: np.ndarray, *vals: np.ndarray) -> tuple[np.ndarray, ...]:
+    """``(indptr, cols, *vals)`` with rows sorted (stable)."""
+    order = np.argsort(rows, kind="stable")
+    ptr = np.zeros(n + 1, dtype=np.int64)
+    np.cumsum(np.bincount(rows, minlength=n), out=ptr[1:])
+    return (ptr, cols[order], *(v[order] for v in vals))
+
+
+def _close_pairs(pa: np.ndarray, pb: np.ndarray, r: float, same: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Pairs ``(i, j)`` with ``|pa[i] - pb[j]| <= r`` in plan; ``same``: pa is pb and i < j."""
+    out_i: list[np.ndarray] = []
+    out_j: list[np.ndarray] = []
+    if not len(pa) or not len(pb):
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    ka, kb = np.floor(pa / r).astype(np.int64), np.floor(pb / r).astype(np.int64)
+    keyb = _cell_key(kb[:, 0], kb[:, 1])
+    order = np.argsort(keyb, kind="stable")
+    sk = keyb[order]
+    step = 1 << 15
+    for s0 in range(0, len(pa), step):
+        kx, ky = ka[s0:s0 + step, 0], ka[s0:s0 + step, 1]
+        for du in (-1, 0, 1):
+            for dv in (-1, 0, 1):
+                q = _cell_key(kx + du, ky + dv)
+                i, pos = _expand(np.searchsorted(sk, q, "left"), np.searchsorted(sk, q, "right"))
+                i, j = i + s0, order[pos]
+                if same:
+                    keep = i < j
+                    i, j = i[keep], j[keep]
+                d = pa[i] - pb[j]
+                keep = d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] <= r * r
+                out_i.append(i[keep])
+                out_j.append(j[keep])
+    return np.concatenate(out_i), np.concatenate(out_j)
+
+
+def _join_pairs(segs: np.ndarray, mid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Every joined pair ``(i, j)``, i != j, once: an end of one within ``JOIN_M`` in plan of the
+    other and ``same_deck`` at that closest point, among segments whose midpoints are within two
+    ``_CELL`` grid cells (the deck gate's join rule)."""
+    n = len(segs)
+    none = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
+    if n < 2:
+        return none
+    ln = np.hypot(segs[:, 3] - segs[:, 0], segs[:, 4] - segs[:, 1])
+    ok = np.isfinite(mid).all(axis=1) & np.isfinite(ln)
+    if not ok.any():
+        return none
+    # Candidates by midpoint distance: an end within JOIN_M of the other segment puts the
+    # midpoints within JOIN_M + half of each length. Length classes keep that radius tight.
+    edges = [0.0, 1.0, 4.0, 16.0, 64.0, max(64.0, float(ln[ok].max())) + 1.0]
+    cls = np.clip(np.searchsorted(edges, ln, side="left"), 1, len(edges) - 1) - 1
+    groups = [np.flatnonzero(ok & (cls == c)) for c in range(len(edges) - 1)]
+    I_: list[np.ndarray] = []
+    J_: list[np.ndarray] = []
+    for a in range(len(groups)):
+        for c in range(a, len(groups)):
+            ga, gc = groups[a], groups[c]
+            if not len(ga) or not len(gc):
+                continue
+            r = JOIN_M + 0.5 * (edges[a + 1] + edges[c + 1]) + 1e-6
+            i, j = _close_pairs(mid[ga], mid[gc], r, same=a == c)
+            I_.append(ga[i])
+            J_.append(gc[j])
+    I, J = np.concatenate(I_), np.concatenate(J_)
+    cell = np.floor_divide(mid, _CELL)
+    keep = (np.abs(cell[I] - cell[J]) <= 2).all(axis=1) & (I != J)
+    I, J = I[keep], J[keep]
+    out = np.zeros(len(I), dtype=bool)
+    step = 1 << 18
+    for s0 in range(0, len(I), step):
+        si, sj = segs[I[s0:s0 + step]], segs[J[s0:s0 + step]]
+        hit = np.zeros(len(si), dtype=bool)
+        for k in (0, 3):  # each one's ends against the other
+            d, zf = _plan_foot(si[:, k], si[:, k + 1], sj)
+            hit |= (d <= JOIN_M) & gt_geom.same_deck(zf, si[:, k + 2])
+            d, zf = _plan_foot(sj[:, k], sj[:, k + 1], si)
+            hit |= (d <= JOIN_M) & gt_geom.same_deck(zf, sj[:, k + 2])
+        out[s0:s0 + step] = hit
+    return I[out], J[out]
+
+
+def _stack_pairs(segs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Every stacked pair ``(i, j)``, i < j: a point of one (points along it at most
+    ``CONFLICT_CELL_M`` apart, ends included) in the 3x3 ``CONFLICT_CELL_M`` cells around a point
+    of the other, not ``same_deck`` with it. Kept paint drops a segment stacked with it."""
+    n = len(segs)
+    none = (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
+    if n < 2:
+        return none
+    a, b = segs[:, :3], segs[:, 3:]
+    ln = np.hypot(b[:, 0] - a[:, 0], b[:, 1] - a[:, 1])
+    ln = np.where(np.isfinite(ln), ln, 0.0)
+    npt = np.maximum(2, np.ceil(ln / CONFLICT_CELL_M).astype(np.int64) + 1)
+    sid = np.repeat(np.arange(n), npt)
+    k = np.arange(len(sid)) - np.repeat(np.cumsum(npt) - npt, npt)
+    t = k * (1.0 / (npt[sid] - 1))  # == np.linspace(0, 1, npt)
+    t[k == npt[sid] - 1] = 1.0
+    p = a[sid] + t[:, None] * (b[sid] - a[sid])
+    fin = np.isfinite(p[:, :2]).all(axis=1)
+    sid, p = sid[fin], p[fin]
+    z = p[:, 2]
+    key = _cell_key(np.floor(p[:, 0] / CONFLICT_CELL_M), np.floor(p[:, 1] / CONFLICT_CELL_M))
+    order = np.argsort(key, kind="stable")
+    uk, first = np.unique(key[order], return_index=True)
+    zs = z[order]
+    cmin, cmax = np.minimum.reduceat(zs, first), np.maximum.reduceat(zs, first)  # NaN propagates
+    lo, hi = cmin.copy(), cmax.copy()
+    for du in (-1, 0, 1):
+        for dv in (-1, 0, 1):
+            q = uk + du * _KEY + dv
+            at = np.minimum(np.searchsorted(uk, q), len(uk) - 1)
+            hit = uk[at] == q
+            lo[hit] = np.minimum(lo[hit], cmin[at[hit]])
+            hi[hit] = np.maximum(hi[hit], cmax[at[hit]])
+    cell = np.searchsorted(uk, key)
+    D = gt_geom.DECK_DZ_M
+    cand = np.flatnonzero(~((np.abs(z - lo[cell]) < D) & (np.abs(z - hi[cell]) < D)))
+    if not len(cand):
+        return none
+    ck = key[cand]
+    order = np.argsort(ck, kind="stable")
+    sk = ck[order]
+    I_: list[np.ndarray] = []
+    J_: list[np.ndarray] = []
+    for du in (-1, 0, 1):
+        for dv in (-1, 0, 1):
+            q = ck + du * _KEY + dv
+            i, pos = _expand(np.searchsorted(sk, q, "left"), np.searchsorted(sk, q, "right"))
+            pi, qi = cand[i], cand[order[pos]]
+            bad = (sid[pi] != sid[qi]) & ~(np.abs(z[pi] - z[qi]) < D)
+            I_.append(sid[pi[bad]])
+            J_.append(sid[qi[bad]])
+    I, J = np.concatenate(I_), np.concatenate(J_)
+    lo_, hi_ = np.minimum(I, J), np.maximum(I, J)
+    pair = np.unique(lo_ * n + hi_)
+    return pair // n, pair % n
+
+
+class _Reach:
+    """Window-exact connectivity of a join graph, small.
+
+    The join graph inside a ``_frame`` window (5 x 5 ``_CELL`` cells) is the union, over the
+    pairs of grid cells both in the window, of the joins between those two cells (a join never
+    spans more than two cells apart). Each such per-cell-pair edge set is replaced by its
+    connected components: paint is linked to a component, and two paint segments are connected in
+    the window exactly when a chain of components of in-window cell pairs links them. A few links
+    per segment instead of every join (up to ~200 per segment where many roads overlap).
+    Built by ``_reaches``.
+    """
+
+    def __init__(self, n: int, node: np.ndarray, comp: np.ndarray, cells: np.ndarray) -> None:
+        ncomp = len(cells)
+        w = max(ncomp, 1)
+        nc = np.unique(node * w + comp)
+        self.n2c_ptr, self.n2c = _csr(n, nc // w, nc % w)
+        self.c2n_ptr, self.c2n = _csr(ncomp, comp, node)
+        self.cells = cells
+        self.seen = np.zeros(ncomp, dtype=bool)
+
+    def reach(self, idx: np.ndarray, loc: np.ndarray, center: tuple[int, int], src: np.ndarray) -> np.ndarray:
+        """Mask over ``idx`` (window around grid cell ``center``; ``loc`` maps global -> window
+        index): paint connected to ``src`` (window indices) by joins inside the window."""
+        seen = np.zeros(len(idx), dtype=bool)
+        front = np.unique(np.asarray(src, dtype=np.int64))
+        seen[front] = True
+        touched: list[np.ndarray] = []
+        cx, cy = center
+        try:
+            while len(front):
+                g = idx[front]
+                _, pos = _expand(self.n2c_ptr[g], self.n2c_ptr[g + 1])
+                c = self.n2c[pos]
+                cl = self.cells[c]
+                ok = ((np.abs(cl[:, 0] - cx) <= 2) & (np.abs(cl[:, 1] - cy) <= 2)
+                      & (np.abs(cl[:, 2] - cx) <= 2) & (np.abs(cl[:, 3] - cy) <= 2) & ~self.seen[c])
+                c = np.unique(c[ok])
+                self.seen[c] = True
+                touched.append(c)
+                _, pos = _expand(self.c2n_ptr[c], self.c2n_ptr[c + 1])
+                m = loc[self.c2n[pos]]
+                m = m[m >= 0]
+                m = np.unique(m[~seen[m]])
+                seen[m] = True
+                front = m
+        finally:
+            for c in touched:
+                self.seen[c] = False
+        return seen
+
+
+def _reaches(n: int, cell: np.ndarray, I: np.ndarray, J: np.ndarray, subsets: list[np.ndarray]) -> list[_Reach]:
+    """One ``_Reach`` per edge subset (bool masks over the joins ``(I, J)``)."""
+    cell = np.asarray(cell, dtype=np.int64)
+    ck = _cell_key(cell[:, 0], cell[:, 1])
+    swap = ck[J] < ck[I]
+    A, B = np.where(swap, J, I), np.where(swap, I, J)
+    code = (cell[B, 0] - cell[A, 0] + 2) * 5 + (cell[B, 1] - cell[A, 1] + 2)  # the other cell, |dx|, |dy| <= 2
+    _, gfirst, group = np.unique(ck[A] * 32 + code, return_index=True, return_inverse=True)
+    del code, swap
+    gcells = np.concatenate([cell[A[gfirst]], cell[B[gfirst]]], axis=1)  # per cell pair: ax, ay, bx, by
+    del A, B
+    group = group.ravel().astype(np.int64)
+    # One copy of a segment per cell pair it has joins in; components over the copies.
+    uc, inv = np.unique(np.concatenate([group * n + I, group * n + J]), return_inverse=True)
+    del group
+    inv = inv.ravel()
+    ea, eb = inv[:len(I)], inv[len(I):]
+    del inv
+    node, gr = uc % n, uc // n
+    del uc
+    out = []
+    for sub in subsets:
+        a, b = ea[sub], eb[sub]
+        lab = np.arange(len(node))
+        while len(a):
+            la, lb = lab[a], lab[b]
+            if (la == lb).all():
+                break
+            m = np.minimum(la, lb)
+            for x in (la, lb, a, b):
+                np.minimum.at(lab, x, m)
+            while True:
+                nxt = lab[lab]
+                if (nxt == lab).all():
+                    break
+                lab = nxt
+        used = np.zeros(len(node), dtype=bool)
+        used[a] = True
+        used[b] = True
+        root, comp = np.unique(lab[used], return_inverse=True)
+        out.append(_Reach(n, node[used], comp.ravel(), gcells[gr[root]]))
+    return out
+
+
 class PaintedLanes:
     """Grid of painted segments for one map."""
 
@@ -198,48 +455,39 @@ class PaintedLanes:
             grid[(int(x // _CELL), int(y // _CELL))].append(j)
         self.grid = {k: np.asarray(v) for k, v in grid.items()}
         self._mid = mid
-        # Static per-segment geometry for the deck gate, filled on first use.
-        self._nbrs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        self._pts: dict[int, list[tuple[float, list[tuple[int, int]], tuple[int, int]]]] = {}
+        # Deck-gate graphs, built once here (load time, outside any tick), numpy only:
+        # joins (``_join_pairs``) as CSR with the plan hop between midpoints, stacked pairs
+        # (``_stack_pairs``), and window-exact connectivity (``_Reach``) of all joins and of the
+        # joins between unstacked paint. A call is then bounded (``_ego_deck``).
+        n = len(self.segs)
+        I, J = _join_pairs(self.segs, mid)
+        hop = np.hypot(*(mid[J] - mid[I]).T) if len(I) else np.zeros(0)
+        self._jptr, self._jto, self._jhop = _csr(n, np.concatenate([I, J]), np.concatenate([J, I]).astype(np.int32),
+                                                 np.concatenate([hop, hop]))
+        del hop
+        si, sj = _stack_pairs(self.segs)
+        self._sptr, self._sto = _csr(n, np.concatenate([si, sj]), np.concatenate([sj, si]))
+        self._stacked = np.diff(self._sptr) > 0
+        cell = np.floor_divide(mid, _CELL) if n else np.zeros((0, 2))
+        cell = np.where(np.isfinite(cell), cell, 0).astype(np.int64)
+        self._reach_all, self._reach_flat = _reaches(
+            n, cell, I, J, [np.ones(len(I), dtype=bool), ~self._stacked[I] & ~self._stacked[J]])
+        self._loc = np.full(n, -1, dtype=np.int64)  # global -> window index, for _loc_idx
+        self._loc_idx: np.ndarray | None = None
         # Last gate result: lane_at, stop_lines_ahead and masked_cross_paint at one pose reuse it.
         self._last_deck: tuple[tuple[float, float, float], np.ndarray] | None = None
+        # Work of the last gate call's search, as counted against _DECK_WORK_MAX (0: no search).
+        self.last_deck_work = 0
 
-    def _near(self, j: int) -> np.ndarray:
-        """Segments whose midpoint is within two grid cells of segment ``j``'s."""
-        cx, cy = int(self._mid[j, 0] // _CELL), int(self._mid[j, 1] // _CELL)
-        idx = [self.grid[(cx + a, cy + b)] for a in range(-2, 3) for b in range(-2, 3) if (cx + a, cy + b) in self.grid]
-        return np.concatenate(idx)
-
-    def _neighbours(self, j: int) -> tuple[np.ndarray, np.ndarray]:
-        """Segments joined to ``j`` (within ``JOIN_M`` in plan, ``same_deck`` at that closest point) and the hop to each."""
-        got = self._nbrs.get(j)
-        if got is None:
-            c = self._near(j)
-            c = c[c != j]
-            sj, sc = self.segs[j], self.segs[c]
-            ok = np.zeros(len(c), dtype=bool)
-            for k in (0, 3):  # j's ends against each candidate, each candidate's ends against j
-                d, zf = _plan_foot(sj[k], sj[k + 1], sc)
-                ok |= (d <= JOIN_M) & gt_geom.same_deck(zf, sj[k + 2])
-                d, zf = _plan_foot(sc[:, k], sc[:, k + 1], sj[None, :])
-                ok |= (d <= JOIN_M) & gt_geom.same_deck(zf, sc[:, k + 2])
-            c = c[ok]
-            got = self._nbrs[j] = (c, np.hypot(*(self._mid[c] - self._mid[j]).T))
-        return got
-
-    def _points(self, j: int) -> list[tuple[float, list[tuple[int, int]], tuple[int, int]]]:
-        """Points along segment ``j``, at most ``CONFLICT_CELL_M`` apart, ends included:
-        ``(z, the 3x3 CONFLICT_CELL_M cells around it, its own cell)``."""
-        got = self._pts.get(j)
-        if got is None:
-            a, b = self.segs[j, :3], self.segs[j, 3:]
-            n = max(2, int(math.ceil(float(np.hypot(*(b[:2] - a[:2]))) / CONFLICT_CELL_M)) + 1)
-            got = []
-            for x, y, z in a + np.linspace(0.0, 1.0, n)[:, None] * (b - a):
-                cx, cy = int(math.floor(x / CONFLICT_CELL_M)), int(math.floor(y / CONFLICT_CELL_M))
-                got.append((float(z), [(cx + u, cy + v) for u in (-1, 0, 1) for v in (-1, 0, 1)], (cx, cy)))
-            self._pts[j] = got
-        return got
+    def _window_loc(self, idx: np.ndarray) -> np.ndarray:
+        """``self._loc`` set to the window ``idx`` (global segment -> window index, else -1)."""
+        cur = self._loc_idx
+        if cur is not idx and not (cur is not None and len(cur) == len(idx) and np.array_equal(cur, idx)):
+            if cur is not None:
+                self._loc[cur] = -1
+            self._loc[idx] = np.arange(len(idx))
+            self._loc_idx = idx
+        return self._loc
 
     def _ego_deck(self, idx: np.ndarray, pos: Any) -> np.ndarray:
         """Mask over ``self.segs[idx]``: paint on the ego's own road surface.
@@ -252,59 +500,93 @@ class PaintedLanes:
 
         - seeds: paint whose plan-nearest point to the car, within SEARCH_M,
           is ``same_deck`` with the car's ground;
-        - grow: paint joined to kept paint (``_neighbours``: within JOIN_M,
+        - grow: paint joined to kept paint (``_join_pairs``: within JOIN_M,
           same deck at the join) is on the same surface, so a ramp, a crest
           or a sag carries its own profile with it;
         - stacked: growth runs nearest-first along the road (Dijkstra on plan
           arc from the car), and paint within a CONFLICT_CELL_M neighbourhood
-          of kept paint but not ``same_deck`` with it is dropped and not grown
-          from: the ego's own lap / level is reached first, the lap or level
-          stacked over it only by going around or up the ramp;
+          of kept paint but not ``same_deck`` with it (``_stack_pairs``) is
+          dropped and not grown from: the ego's own lap / level is reached
+          first, the lap or level stacked over it only by going around or up
+          the ramp;
         - paint on the car's ground height that nothing reached (farther than
           SEARCH_M, no paint between) is seeded last, under the same check.
+
+        Cost is bounded per call. All geometry is precomputed at load. Paint
+        the seeds reach (``_Reach``) with nothing stacked with it in the window
+        is kept without a search: nothing can drop it. Otherwise the
+        nearest-first search runs only until every stacked paint it can reach
+        is decided, then the rest is kept by connectivity among unstacked
+        paint; past ``_DECK_WORK_MAX`` (segments popped + joins and stacked
+        pairs scanned) the stacked paint not yet decided is dropped (fewer
+        labels, never another deck's).
         """
         pose = (float(pos[0]), float(pos[1]), float(pos[2]))
         last = self._last_deck
         if last is not None and last[0] == pose:  # the window is a function of x, y
             return last[1].copy()
+        self.last_deck_work = 0
         n = len(idx)
         kept = np.zeros(n, dtype=bool)
         if not n:
             return kept
+        center = (int(float(pos[0]) // _CELL), int(float(pos[1]) // _CELL))
+        loc = self._window_loc(idx)
         s = self.segs[idx]
         ground = gt_geom.ego_ground_z(float(pos[2]))
         dist, zf = _plan_foot(float(pos[0]), float(pos[1]), s)
         seed = np.flatnonzero(gt_geom.same_deck(zf, ground))
+        if not len(seed):
+            self._last_deck = (pose, kept.copy())
+            return kept
+        reached = self._reach_all.reach(idx, loc, center, seed)
+        stacked = self._stacked[idx]
+        # Stacked with other paint in this window (a pair with both ends here).
+        cand = np.flatnonzero(reached & stacked)
+        _, at = _expand(self._sptr[idx[cand]], self._sptr[idx[cand] + 1])
+        if not len(at) or not (loc[self._sto[at]] >= 0).any():
+            self._last_deck = (pose, reached.copy())
+            return reached
         best = np.full(n, np.inf)
         best[seed] = dist[seed] + np.where(dist[seed] <= SEARCH_M, 0.0, _FAR_ARC_M)
         heap = [(float(best[k]), int(k)) for k in seed]
         heapq.heapify(heap)
-        local = np.full(len(self.segs), -1, dtype=np.int64)
-        local[idx] = np.arange(n)
         done = np.zeros(n, dtype=bool)
-        cells: dict[tuple[int, int], list[float]] = {}  # kept paint per plan cell: [zmin, zmax]
-        while heap:
+        pending = len(cand)  # stacked paint reached, not decided yet
+        jptr, jto, jhop, sptr, sto = self._jptr, self._jto, self._jhop, self._sptr, self._sto
+        work = 0
+        while heap and pending and work < _DECK_WORK_MAX:
             arc, k = heapq.heappop(heap)
             if done[k] or arc > best[k]:
                 continue
             done[k] = True
             g = int(idx[k])
-            pts = self._points(g)
-            if any(not (gt_geom.same_deck(z, c[0]) and gt_geom.same_deck(z, c[1]))
-                   for z, around, _ in pts for c in map(cells.get, around) if c is not None):
-                continue  # stacked over / under paint already kept
+            if stacked[k]:
+                pending -= 1
+                other = loc[sto[sptr[g]:sptr[g + 1]]]
+                work += 1 + len(other)
+                if kept[other[other >= 0]].any():
+                    continue  # stacked over / under paint already kept
             kept[k] = True
-            for z, _, key in pts:
-                c = cells.setdefault(key, [z, z])
-                c[0], c[1] = min(c[0], z), max(c[1], z)
-            nb, hop = self._neighbours(g)
-            m = local[nb]
+            work += 1 + int(jptr[g + 1] - jptr[g])
+            m = loc[jto[jptr[g]:jptr[g + 1]]]
             on = m >= 0
-            m, arcs = m[on], arc + hop[on]
+            m, arcs = m[on], arc + jhop[jptr[g]:jptr[g + 1]][on]
             better = (arcs < best[m]) & ~done[m]
             for mm, cc in zip(m[better].tolist(), arcs[better].tolist()):
                 best[mm] = cc
                 heapq.heappush(heap, (cc, mm))
+        self.last_deck_work = work
+        if heap:
+            # Search stopped: every reached stacked paint is decided (or the pop budget ran out:
+            # the undecided stacked paint is dropped). Unstacked paint is kept when joined to
+            # kept paint through unstacked paint in the window.
+            ks = np.flatnonzero(kept & stacked)
+            _, at = _expand(jptr[idx[ks]], jptr[idx[ks] + 1])
+            nb = loc[jto[at]]
+            nb = nb[nb >= 0]
+            src = np.concatenate([np.flatnonzero(kept & ~stacked), seed[~stacked[seed]], nb[~stacked[nb]]])
+            kept = (kept & stacked) | (self._reach_flat.reach(idx, loc, center, src) & ~stacked)
         self._last_deck = (pose, kept.copy())
         return kept
 

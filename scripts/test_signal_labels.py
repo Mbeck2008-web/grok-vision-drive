@@ -280,6 +280,8 @@ def check_export_cli_reads_recorder_rows() -> None:
         assert code == 0, code
         rows = [json.loads(line) for line in (root / "signs.jsonl").read_text(encoding="utf-8").splitlines()]
         assert len(rows) == 1 and "err" not in rows[0] and len(rows[0]["signs"]) == 4, rows
+        # Fix 5: the export flags every sign (one row: the car never moves, so unknown -> None)
+        assert all("ego_approach" in s for s in rows[0]["signs"]), rows
         # one dump for every tick (.json): same pose read
         (root / "dump.json").write_text(json.dumps(CLIP000_F0_SIGNALS["signals"]), encoding="utf-8")
         code = ex.main([str(root), "--signals", str(root / "dump.json"), "--out", "signs2.jsonl"])

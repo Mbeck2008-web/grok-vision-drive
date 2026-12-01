@@ -307,7 +307,13 @@ def check_bars_carry_z() -> None:
     bar_decal = {"material": "line_white", "nodes": [[-2.0, 15.0, 1.5, 0.15], [2.0, 15.0, 1.5, 0.15]]}
     bars = PaintedLanes(_through_road() + [bar_decal]).stop_lines_ahead((0.0, 0.0, 0.5), (0.0, 1.0, 0.0))
     assert len(bars) == 1 and abs(bars[0]["z"] - 1.5) < 1e-6 and abs(bars[0]["dz"] - 1.0) < 1e-6, bars
-    print("  bar z=1.5 (dz=+1.0 to the car)")
+    # Stacked decks: the same plan bar painted at z=0 and z=5; a car at z=4.5 gets the deck it is on.
+    low = {"material": "line_white", "nodes": [[-2.0, 15.0, 0.0, 0.15], [2.0, 15.0, 0.0, 0.15]]}
+    high = {"material": "line_white", "nodes": [[-2.0, 15.0, 5.0, 0.15], [2.0, 15.0, 5.0, 0.15]]}
+    for order in ([low, high], [high, low]):
+        got = PaintedLanes(_through_road() + order).stop_lines_ahead((0.0, 0.0, 4.5), (0.0, 1.0, 0.0), z_max_m=None)
+        assert got and all(abs(b["z"] - 5.0) < 1e-6 for b in got), got
+    print("  bar z=1.5 (dz=+1.0 to the car); stacked bar takes the car's deck height")
 
 
 def check_masks_are_split_from_bars() -> None:

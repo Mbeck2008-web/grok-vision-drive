@@ -176,12 +176,12 @@ def test_d1_off_road_flagged() -> None:
         )
         by = _by_i(res)
         for i in range(5):
-            assert "off_road" not in by[i]["reasons"], (i, by[i]["reasons"])
+            assert "off_road" not in by[i]["flags"], (i, by[i]["flags"])
         for i in range(5, 10):
-            assert "off_road" in by[i]["reasons"], (i, by[i]["reasons"])
-        assert "off_road" not in by[10]["reasons"], by[10]["reasons"]
-        assert "off_road" in by[11]["reasons"], by[11]["reasons"]
-        assert "off_road" in by[12]["reasons"], by[12]["reasons"]
+            assert "off_road" in by[i]["flags"], (i, by[i]["flags"])
+        assert "off_road" not in by[10]["flags"], by[10]["flags"]
+        assert "off_road" in by[11]["flags"], by[11]["flags"]
+        assert "off_road" in by[12]["flags"], by[12]["flags"]
 
 
 def test_d2_overexposure_flagged() -> None:
@@ -227,10 +227,10 @@ def test_d2_overexposure_flagged() -> None:
         _write_jsonl(clip / "state.jsonl", rows)
         res = analyze_clip(clip, check_images=True, warmup_s=0.0, settle_s=0.0)
         by = _by_i(res)
-        assert "overexposed" not in by[0]["reasons"], by[0]["reasons"]
-        assert "overexposed" not in by[1]["reasons"], by[1]["reasons"]
-        assert "overexposed" in by[2]["reasons"], by[2]["reasons"]
-        assert "overexposed" not in by[3]["reasons"], by[3]["reasons"]
+        assert "overexposed" not in by[0]["flags"], by[0]["flags"]
+        assert "overexposed" not in by[1]["flags"], by[1]["flags"]
+        assert "overexposed" in by[2]["flags"], by[2]["flags"]
+        assert "overexposed" not in by[3]["flags"], by[3]["flags"]
 
 
 def test_o1_sem_background_road_gate() -> None:
@@ -288,9 +288,9 @@ def test_o1_sem_background_road_gate() -> None:
             },
         )
         by = _by_i(res)
-        assert "sem_background_road" not in by[0]["reasons"], by[0]["reasons"]
-        assert "sem_background_road" in by[1]["reasons"], by[1]["reasons"]
-        assert "sem_background_road" not in by[2]["reasons"], by[2]["reasons"]
+        assert "sem_background_road" not in by[0]["flags"], by[0]["flags"]
+        assert "sem_background_road" in by[1]["flags"], by[1]["flags"]
+        assert "sem_background_road" not in by[2]["flags"], by[2]["flags"]
 
 
 def test_q1_state_map_equals_clip_map() -> None:
@@ -312,7 +312,7 @@ def test_q1_state_map_equals_clip_map() -> None:
         assert res.get("clip_map") == "west_coast_usa"
         by = _by_i(res)
         for i in range(5):
-            assert "map_missing" in by[i]["reasons"], (i, by[i]["reasons"])
+            assert "map_missing" in by[i]["flags"], (i, by[i]["flags"])
         filled = attach_clip_map(rows, clip)
         assert all(r["map"] == "west_coast_usa" for r in filled)
         assert all(r.get("map") is None for r in rows), "attach_clip_map must not mutate source rows"
@@ -348,16 +348,16 @@ def test_d4_road_none_is_off_road() -> None:
         _write_jsonl(clip / "state.jsonl", rows)
         res = analyze_clip(clip, road_dump=str(road_path), check_images=False, warmup_s=0.0, settle_s=0.0)
         by = _by_i(res)
-        assert "off_road" not in by[0]["reasons"], by[0]["reasons"]
-        assert "off_road" not in by[1]["reasons"], by[1]["reasons"]
+        assert "off_road" not in by[0]["flags"], by[0]["flags"]
+        assert "off_road" not in by[1]["flags"], by[1]["flags"]
         for i in range(2, 7):
-            assert "off_road" in by[i]["reasons"], (i, by[i]["reasons"])
-        assert "off_road" in by[7]["reasons"], by[7]["reasons"]
-        assert "off_road" in by[8]["reasons"], by[8]["reasons"]
-        assert by[8]["reasons"].count("off_road") == 1
-        assert "off_road" not in by[9]["reasons"], by[9]["reasons"]
+            assert "off_road" in by[i]["flags"], (i, by[i]["flags"])
+        assert "off_road" in by[7]["flags"], by[7]["flags"]
+        assert "off_road" in by[8]["flags"], by[8]["flags"]
+        assert by[8]["flags"].count("off_road") == 1
+        assert "off_road" not in by[9]["flags"], by[9]["flags"]
         # cap uses unique frames: 2..8 is 7 flagged, not 8
-        assert res["reason_counts"]["off_road"] == 7
+        assert res["flag_counts"]["off_road"] == 7
 
 
 def test_d5_sharp_curve_not_from_offroad_or_reverse() -> None:
@@ -415,8 +415,6 @@ def test_d5_sharp_curve_not_from_offroad_or_reverse() -> None:
         res = analyze_clip(clip, check_images=False, warmup_s=0.0, settle_s=0.0)
         assert res.get("sharp_curve", {}).get("observed") is False
         assert "edge_case_not_observed" in res["reason_codes"]
-        # the stale tag must not keep the clip at train when off-road was the only curve
-        assert res["clip_class"] != "train" or "edge_case_not_observed" in res["reason_codes"]
 
 
 def test_d5_recover_key_written() -> None:
@@ -448,6 +446,229 @@ def test_d5_recover_key_written() -> None:
     assert "recover" not in rows[6]
 
 
+
+def _png(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (16, 12), (40, 80, 120)).save(path)
+
+
+def _lane_tech() -> dict:
+    valid = [1.0] * 13 + [1.0]
+    return {"lane_gt": [0.1] * 13 + [0.0], "lane_gt_valid": valid, "off_road": None}
+
+
+def _q1_clip(td: str, n: int = 80, *, with_gt: bool = True) -> Path:
+    """Q1-like clip: state map=None everywhere, clip_tags has the map, row.road=None on some rows."""
+    clip = Path(td) / "clip_q1"
+    clip.mkdir()
+    rows = []
+    for i in range(n):
+        rel = f"raw/main/000/{i:06d}.png"
+        _png(clip / rel)
+        road = None if 10 <= i < 20 else {"road_id": "1", "lanes_here": 2}
+        rows.append(_make_row(i, 100.0 + i * 0.2, 0.0, float(i * 2), map_name=None, speed=8.0, road=road, cam_path=rel))
+    _write_jsonl(clip / "state.jsonl", rows)
+    if with_gt:
+        _write_jsonl(clip / "gt.jsonl", [{"i": i, "t": 100.0 + i * 0.2, "tech": _lane_tech()} for i in range(n)])
+    (clip / "raw_layout.json").write_text(
+        json.dumps({"kind": "gvd_raw_layout", "raw_frames_per_dir": 10000}), encoding="utf-8"
+    )
+    (clip / "clip_tags.json").write_text(
+        json.dumps({"kind": "gvd_clip_tags", "map": "west_coast_usa", "quality": "train", "reasons": []}),
+        encoding="utf-8",
+    )
+    return clip
+
+
+def _tree_digest(clip: Path, skip: set[str]) -> dict[str, str]:
+    import hashlib
+
+    out: dict[str, str] = {}
+    for f in sorted(p for p in clip.rglob("*") if p.is_file()):
+        rel = f.relative_to(clip).as_posix()
+        if rel in skip:
+            continue
+        out[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+    return out
+
+
+def test_q1_mask_path_keeps_labels_and_flags_never_mask() -> None:
+    """Fix 1: QC flags (map_missing, off_road incl. D4) never mask training labels by default.
+
+    Real loader path: load_multi_source_rows -> select_training_rows ->
+    apply_clip_qc_masks -> labels_for_row, on a clip with state map=None.
+    """
+    import numpy as np
+
+    from python.train.clip_qc import apply_clip_qc_masks
+    from python.train.scene_loader import select_training_rows
+    from python.train.scene_net import labels_for_row
+    from python.train.strip_sources import load_multi_source_rows
+
+    with tempfile.TemporaryDirectory() as td:
+        clip = _q1_clip(td)
+        state_rows, _meta = load_multi_source_rows([clip])
+        assert all(r.get("map") is None for r in state_rows)
+        rows, missing, _ex = select_training_rows(clip, state_rows, cams=("main",))
+        assert len(rows) == len(state_rows) and missing == 0
+        qc = apply_clip_qc_masks(state_rows, rows, root=clip, warmup_s=0.0, settle_s=0.0)
+        assert qc["masked_rows"] == 0, qc
+        assert qc["masked_ids"] == set()
+        for name in ("map_missing", "off_road", "overexposed", "sem_background_road"):
+            assert not qc["reason_counts"].get(name), (name, qc["reason_counts"])
+        assert not any(r.get("clip_qc_masked") or r.get("driving_target_masked") for r in rows)
+        assert all(r.get("map") is None for r in state_rows), "state rows must not be rewritten"
+        for r in rows:
+            lab = labels_for_row(r)
+            assert float(lab["driving_target_valid"]) == 1.0, r["i"]
+            assert float(np.asarray(lab["lane_gt_valid"])[:-1].sum()) == 13.0, r["i"]
+        # the flags are still computed and reported
+        from python.train.clip_qc import analyze_clip
+
+        res = analyze_clip(clip, check_images=False, warmup_s=0.0, settle_s=0.0)
+        assert res["flag_counts"]["map_missing"] == len(rows)
+        assert res["flag_counts"]["off_road"] == 10
+        assert res["masked_rows"] == 0
+        assert res["clip_class"] == "train", (res["clip_class"], res["reason_codes"])
+
+
+def test_apply_masks_on_map_none_rows_resolves_clip_map() -> None:
+    """Fix 1/2: apply_clip_qc_masks on map=None rows resolves the map from clip_tags (road dump found)."""
+    from python.train.clip_qc import apply_clip_qc_masks
+
+    with tempfile.TemporaryDirectory() as td:
+        clip = _q1_clip(td, n=20)
+        _write_road(clip / "west_coast_usa.json.gz", width_m=8.0)
+        rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
+        # wrong-way heading on a one-way-less road is not needed: put 5 rows far off the road
+        # (geometric D1) and make sure they are a flag, not a mask.
+        for i in range(5, 10):
+            rows[i]["ego"]["pos"] = [30.0, float(i * 2), 0.0]
+            rows[i]["road"] = {"road_id": "1"}
+        qc = apply_clip_qc_masks(rows, rows, root=clip, warmup_s=0.0, settle_s=0.0)
+        assert qc["masked_rows"] == 0, qc
+        assert qc["flag_counts"]["off_road"] >= 5, qc["flag_counts"]  # map resolved -> road dump found
+        assert qc["flag_counts"]["map_missing"] == 0, qc["flag_counts"]  # clip map attached on copies
+        assert all(r.get("map") is None for r in rows), "source rows keep map=None (no mutation)"
+
+
+def test_enforce_flags_is_explicit_and_map_missing_never_enforceable() -> None:
+    """Fix 3: thresholds are PROPOSED; default reports only. enforce_flags opts in, map_missing never."""
+    from python.train.clip_qc import (
+        ENFORCEABLE_FLAGS,
+        MAX_TRAIN_OFF_ROAD_SHARE,
+        analyze_clip,
+        apply_clip_qc_masks,
+    )
+
+    assert "map_missing" not in ENFORCEABLE_FLAGS
+    assert set(ENFORCEABLE_FLAGS) == {"off_road", "overexposed", "sem_background_road"}
+    assert MAX_TRAIN_OFF_ROAD_SHARE == 0.10
+
+    with tempfile.TemporaryDirectory() as td:
+        clip = _q1_clip(td, n=60)
+        # 20/60 = 33% road=None rows: over the proposed 0.10 cap
+        rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
+        for i in range(10, 30):
+            rows[i]["road"] = None
+        _write_jsonl(clip / "state.jsonl", rows)
+        (clip / "clip_tags.json").write_text(
+            json.dumps({"kind": "gvd_clip_tags", "map": "west_coast_usa", "duration_s": 12.0, "edge_case_observed": True}),
+            encoding="utf-8",
+        )
+        base = analyze_clip(clip, check_images=False, warmup_s=0.0, settle_s=0.0)
+        assert base["flag_counts"]["off_road"] == 20
+        assert base["masked_rows"] == 0
+        assert "excessive_off_road" not in base["reason_codes"], base["reason_codes"]
+        assert all(not r["masked"] for r in base["rows"])
+
+        on = analyze_clip(clip, check_images=False, warmup_s=0.0, settle_s=0.0, enforce_flags=("off_road",))
+        assert on["masked_rows"] == 20, on["masked_rows"]
+        assert "excessive_off_road" in on["reason_codes"], on["reason_codes"]
+        assert on["clip_class"] == "pretrain_only"
+        assert all(r["masked"] == (10 <= r["i"] < 30) for r in on["rows"])
+
+        # exposure / sem gates are also report-only until enforced
+        ox_off = analyze_clip(
+            clip, check_images=False, warmup_s=0.0, settle_s=0.0,
+            sem_background_by_i={3: (0.9, 500)},
+        )
+        assert ox_off["flag_counts"]["sem_background_road"] == 1 and ox_off["masked_rows"] == 0
+        ox_on = analyze_clip(
+            clip, check_images=False, warmup_s=0.0, settle_s=0.0,
+            sem_background_by_i={3: (0.9, 500)}, enforce_flags=("sem_background_road",),
+        )
+        assert ox_on["reason_counts"]["sem_background_road"] == 1
+        assert [r["i"] for r in ox_on["rows"] if r["masked"]] == [3]
+
+        for bad in (("map_missing",), ("nope",)):
+            try:
+                analyze_clip(clip, check_images=False, enforce_flags=bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"enforce_flags={bad} must raise ValueError")
+
+        rows2 = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
+        qc = apply_clip_qc_masks(rows2, rows2, root=clip, warmup_s=0.0, settle_s=0.0, enforce_flags=("off_road",))
+        assert qc["masked_rows"] == 20 and qc["reason_counts"]["off_road"] == 20
+
+
+def test_sidecars_stay_byte_identical() -> None:
+    """Fix 2: analyze_clip / write_clip_qc / apply_clip_qc_masks touch only their own two outputs."""
+    from python.train.clip_qc import analyze_clip, apply_clip_qc_masks, write_clip_qc
+
+    with tempfile.TemporaryDirectory() as td:
+        clip = _q1_clip(td, n=30)
+        _write_jsonl(clip / "stoplines.jsonl", [{"i": i, "bars": []} for i in range(30)])
+        own = {"clip_qc.json", "clip_qc_mask.jsonl"}
+        before = _tree_digest(clip, own)
+        assert "gt.jsonl" in before and "state.jsonl" in before and "stoplines.jsonl" in before
+        res = analyze_clip(clip, check_images=True, warmup_s=0.0, settle_s=0.0, enforce_flags=("off_road",))
+        write_clip_qc(clip, res)
+        rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
+        apply_clip_qc_masks(rows, rows, root=clip, warmup_s=0.0, settle_s=0.0, enforce_flags=("off_road",))
+        after = _tree_digest(clip, own)
+        assert after == before, sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+        written = {p.name for p in clip.iterdir() if p.is_file()} - {k for k in before if "/" not in k}
+        assert written == own, written
+
+
+
+REAL_CLIP000 = Path("/workspace/rv-preview/sgt_slice/clip_000_cut_in_west_coast_usa")
+# Measured on main e8cabb2 (no new QC reasons) with the real loader/mask path:
+# 269 rows kept, 144 masked, 125 rows with driving_target_valid, 18 rows with lane labels.
+REAL_CLIP000_MAIN = {"masked": 144, "driving_valid": 125, "lane_rows": 18, "lane_rows_unmasked": 27}
+
+
+def test_real_clip000_mask_path_matches_main() -> None:
+    """Fix 1 real-clip regression: clip_000 (state map=None on 269/269) keeps the label rows main keeps."""
+    if not (REAL_CLIP000 / "state.jsonl").is_file():
+        gvd_test_env.skip_check("real_clip000_mask_path", f"{REAL_CLIP000} not on this host")
+        return
+    import numpy as np
+
+    from python.train.clip_qc import apply_clip_qc_masks
+    from python.train.scene_loader import select_training_rows
+    from python.train.scene_net import labels_for_row
+    from python.train.strip_sources import load_multi_source_rows
+
+    state_rows, _meta = load_multi_source_rows([REAL_CLIP000])
+    assert len(state_rows) == 269 and all(r.get("map") is None for r in state_rows)
+    rows, _missing, _ex = select_training_rows(REAL_CLIP000, state_rows, cams=("main",))
+
+    def lane_rows(rs):
+        return sum(int(bool(np.asarray(labels_for_row(r)["lane_gt_valid"])[:-1].any())) for r in rs)
+
+    assert lane_rows(rows) == REAL_CLIP000_MAIN["lane_rows_unmasked"]
+    qc = apply_clip_qc_masks(state_rows, rows, root=REAL_CLIP000)
+    drv = sum(int(float(labels_for_row(r)["driving_target_valid"]) > 0.5) for r in rows)
+    assert qc["masked_rows"] == REAL_CLIP000_MAIN["masked"], qc["masked_rows"]
+    assert drv == REAL_CLIP000_MAIN["driving_valid"], drv
+    assert lane_rows(rows) == REAL_CLIP000_MAIN["lane_rows"], lane_rows(rows)
+    assert not qc["reason_counts"].get("map_missing") and not qc["reason_counts"].get("off_road")
+
+
 def test_hand_rule_pins_untouched() -> None:
     from test_trainer2_stop_events import check_hand_rule_untouched
 
@@ -463,6 +684,11 @@ def main() -> int:
         test_d4_road_none_is_off_road,
         test_d5_sharp_curve_not_from_offroad_or_reverse,
         test_d5_recover_key_written,
+        test_q1_mask_path_keeps_labels_and_flags_never_mask,
+        test_apply_masks_on_map_none_rows_resolves_clip_map,
+        test_enforce_flags_is_explicit_and_map_missing_never_enforceable,
+        test_sidecars_stay_byte_identical,
+        test_real_clip000_mask_path_matches_main,
         test_hand_rule_pins_untouched,
     ]
     for fn in tests:

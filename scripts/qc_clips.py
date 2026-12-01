@@ -53,7 +53,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--road-dump", default="", help="Optional single <map>.json.gz road dump.")
     ap.add_argument("--skip-images", action="store_true", help="Skip raw PNG readability check.")
     ap.add_argument("--write", action="store_true", help="Write clip_qc.json and clip_qc_mask.jsonl per clip.")
+    ap.add_argument(
+        "--enforce-flags",
+        default="",
+        help="Comma list of PROPOSED QC flags to enforce as masks / demotion (off_road,overexposed,sem_background_road). "
+        "Default: none; flags are only reported. map_missing is never enforceable.",
+    )
     args = ap.parse_args(argv)
+    enforce = tuple(x.strip() for x in args.enforce_flags.split(",") if x.strip())
 
     target = Path(args.path)
     if not target.exists():
@@ -73,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     for clip in clips:
         m = clip_map_name(clip)
         roads = single_roads if single_roads is not None else (roads_by_map.get(m) if m else None)
-        res = analyze_clip(clip, roads=roads, check_images=not args.skip_images)
+        res = analyze_clip(clip, roads=roads, check_images=not args.skip_images, enforce_flags=enforce)
         if args.write:
             write_clip_qc(clip, res)
         counts[res["clip_class"]] = counts.get(res["clip_class"], 0) + 1
@@ -81,10 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         results.append({k: v for k, v in res.items() if k != "rows"})
         rc = ",".join(res["reason_codes"]) or "ok"
         masks = ",".join(f"{k}={v}" for k, v in res["reason_counts"].items() if v) or "none"
+        flags = ",".join(f"{k}={v}" for k, v in res["flag_counts"].items() if v) or "none"
         print(
             f"{res['clip']}: class={res['clip_class']} rows={res['total_rows']} "
             f"usable={res['usable_train_rows']} ({res['usable_train_s']:.1f}s) "
-            f"reasons=[{rc}] masks=[{masks}]"
+            f"reasons=[{rc}] masks=[{masks}] flags=[{flags}]"
         )
 
     session_spread = merge_highway_spreads(spreads)

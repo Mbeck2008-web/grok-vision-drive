@@ -212,8 +212,8 @@ CLIP000_F0_SIGNALS = {"t": 1795496803.805202, "signals": {
 
 
 def check_recorder_row_pose_is_read() -> None:
-    """S1: the recorder keeps the pose under row["ego"]; a real row must label, not err."""
-    from python.collect.signal_labels import ego_pose, signs_for_state
+    """S1 through the entry point: a real recorder row (pose under row["ego"]) must label, not err."""
+    from python.collect.signal_labels import signs_for_state
 
     row = signs_for_state(CLIP000_F0_STATE, CLIP000_F0_SIGNALS)
     assert "err" not in row, row
@@ -226,12 +226,25 @@ def check_recorder_row_pose_is_read() -> None:
     assert tl1["state"] == "green", tl1
     states = sorted(s["state"] for s in lights)
     assert states == ["green", "green", "red", "red"], states
-    # The old top-level form still reads; a row with neither is masked, never guessed.
+    assert signs_for_state({"t": 2.0, "ego": {}}, CLIP000_F0_SIGNALS) == {"err": "missing ego pose", "t": 2.0}
+    print("  recorder row: pose read from ego, 4 heads labelled, tl1 10.5 m ahead")
+
+
+def check_ego_pose_wins_over_top_level() -> None:
+    """A row carrying both a top-level pose and row["ego"] is read from ego; top-level is fallback only."""
+    from python.collect.signal_labels import ego_pose, signs_for_state
+
+    both = dict(CLIP000_F0_STATE)
+    both["pos"] = [0.0, 0.0, 0.0]          # stale/synthetic top-level pose, far from the lights
+    both["dir"] = [1.0, 0.0, 0.0]
+    row = signs_for_state(both, CLIP000_F0_SIGNALS)
+    tl1 = next(s for s in row["signs"] if s["id"].endswith("@-710.4,105.7"))
+    assert abs(tl1["y"] - 10.5) < 0.2 and abs(tl1["x"] - 7.6) < 0.2, tl1
+    assert ego_pose(both) == (both["ego"]["pos"], both["ego"]["dir"])
     flat = {"t": 1.0, "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}
     assert ego_pose(flat) == (flat["pos"], flat["dir"])
     assert ego_pose({"t": 1.0, "ego": {"speed_mps": 3.0}}) is None
-    assert signs_for_state({"t": 2.0, "ego": {}}, CLIP000_F0_SIGNALS) == {"err": "missing ego pose", "t": 2.0}
-    print("  recorder row: pose read from ego, 4 heads labelled, tl1 10.5 m ahead")
+    print("  both poses present: ego wins; top-level read only as fallback")
 
 
 def check_signs_behind_the_car_are_dropped() -> None:
@@ -239,7 +252,8 @@ def check_signs_behind_the_car_are_dropped() -> None:
     from python.collect.signal_labels import SIGN_BEHIND_M, sidecar_row
     from python.train.stop_events import LINE_TOL_M
 
-    assert SIGN_BEHIND_M == LINE_TOL_M, (SIGN_BEHIND_M, LINE_TOL_M)
+    # invariant, not alias: a sign must outlive stage 2b's tracking window past the line
+    assert SIGN_BEHIND_M >= LINE_TOL_M, (SIGN_BEHIND_M, LINE_TOL_M)
     row_f0 = sidecar_row(t=0.0, raw=CLIP000_F0_SIGNALS["signals"], err=None,
                          ego_pos=CLIP000_F0_STATE["ego"]["pos"], ego_dir=CLIP000_F0_STATE["ego"]["dir"])
     assert not any(s["cls"] == "stop_sign" for s in row_f0["signs"]), row_f0  # stop 31, 121 m back
@@ -251,7 +265,7 @@ def check_signs_behind_the_car_are_dropped() -> None:
     ]
     row = sidecar_row(t=0.0, raw=raw, err=None, ego_pos=[0.0, 0.0, 0.0], ego_dir=[0.0, 1.0, 0.0])
     assert [(s["cls"], s["y"]) for s in row["signs"]] == [("stop_sign", -0.5), ("yield", 12.0)], row
-    print(f"  behind the car: dropped past {SIGN_BEHIND_M} m (= stop_events.LINE_TOL_M), kept at the line")
+    print(f"  behind the car: dropped past {SIGN_BEHIND_M} m (>= stop_events.LINE_TOL_M), kept at the line")
 
 
 def check_export_cli_reads_recorder_rows() -> None:
@@ -285,6 +299,7 @@ def main() -> None:
     check_unrecognized_payload_is_err_row()
     check_export_cli()
     check_recorder_row_pose_is_read()
+    check_ego_pose_wins_over_top_level()
     check_signs_behind_the_car_are_dropped()
     check_export_cli_reads_recorder_rows()
     print("test_signal_labels: OK")

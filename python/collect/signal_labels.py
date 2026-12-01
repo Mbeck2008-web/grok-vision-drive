@@ -190,8 +190,11 @@ def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, 
     return out
 
 
-# Signs and lamps this far behind the car are dropped. It matches stop_events.LINE_TOL_M: stage 2b
-# still sees a target until it is past the line, so a stop event is not cut short.
+# Signs and lamps more than this far behind the car are dropped. Its own constant, not an alias of
+# stop_events.LINE_TOL_M: the invariant is SIGN_BEHIND_M >= LINE_TOL_M (stage 2b keeps tracking a
+# target until y < -LINE_TOL_M, so the sign must outlive that window). test_signal_labels pins the
+# inequality, so tightening LINE_TOL_M never changes which signs count as behind; loosening it past
+# 1.0 m fails the test instead of silently cutting stop events short.
 SIGN_BEHIND_M = 1.0
 
 

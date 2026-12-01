@@ -31,7 +31,7 @@ import re
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
 
@@ -103,6 +103,50 @@ def serialise(weights: Mapping[str, Any], meta: Mapping[str, Any]) -> bytes:
     return buffer.getvalue()
 
 
+def ensure_free_space(
+    parent: Path | str,
+    size: int,
+    min_free_bytes: int,
+    disk_free: Callable[[Path], int] | None = None,
+) -> int:
+    """Create ``parent`` if needed; refuse when writing ``size`` bytes would leave less than the floor.
+
+    Returns the free bytes before the write. Shared by every checkpoint writer.
+    """
+    parent = Path(parent)
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        probe = disk_free or (lambda p: int(shutil.disk_usage(p).free))
+        free = int(probe(parent))
+    except OSError as exc:
+        raise EpochCkptRefused(f"cannot check free space at {parent}: {exc}") from exc
+    if free - size < int(min_free_bytes):
+        raise EpochCkptRefused(
+            f"low space: {parent} has {free / GB:.2f} GB free; this {size / 1e6:.1f} MB checkpoint "
+            f"would leave {(free - size) / GB:.2f} GB < floor {int(min_free_bytes) / GB:.2f} GB"
+        )
+    return free
+
+
+def may_unlink_partial(path: Path | str, *, owned_partials: Iterable[Path | str]) -> bool:
+    """True only for a ``.partial`` file this writer owns; an existing checkpoint is never unlinked."""
+    p = Path(path)
+    try:
+        owned = {Path(x).resolve() for x in owned_partials}
+        return ".partial" in p.name and p.resolve() in owned
+    except OSError:
+        return False
+
+
+def unlink_own_partial(path: Path | str, *, owned_partials: Iterable[Path | str]) -> None:
+    """Unlink ``path`` only if :func:`may_unlink_partial` allows it; refuses (``EpochCkptRefused``) otherwise."""
+    p = Path(path)
+    if not may_unlink_partial(p, owned_partials=owned_partials):
+        raise EpochCkptRefused(f"refusing to unlink existing checkpoint {p}")
+    if p.exists():
+        p.unlink()
+
+
 def write_epoch_ckpt(
     path: Path | str,
     weights: Mapping[str, Any],
@@ -127,17 +171,7 @@ def write_epoch_ckpt(
         raise EpochCkptRefused(f"{path} already exists (create-only)")
     blob = serialise(weights, meta)
     size = len(blob)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        probe = disk_free or (lambda p: int(shutil.disk_usage(p).free))
-        free = int(probe(path.parent))
-    except OSError as exc:
-        raise EpochCkptRefused(f"cannot check free space at {path.parent}: {exc}") from exc
-    if free - size < int(min_free_bytes):
-        raise EpochCkptRefused(
-            f"low space: {path.parent} has {free / GB:.2f} GB free; this {size / 1e6:.1f} MB checkpoint "
-            f"would leave {(free - size) / GB:.2f} GB < floor {int(min_free_bytes) / GB:.2f} GB"
-        )
+    free = ensure_free_space(path.parent, size, min_free_bytes, disk_free)
     try:
         handle = open(path, "xb")
     except FileExistsError as exc:
@@ -171,15 +205,27 @@ def sha256_file(path: Path | str) -> str:
     return digest.hexdigest()
 
 
-def load_epoch_ckpt(path: Path | str) -> dict[str, Any]:
-    """``{"meta": {...}, "weights": {name: ndarray}}``. Checks the embedded step/epoch against the name."""
+def load_epoch_ckpt(path: Path | str, data: bytes | None = None) -> dict[str, Any]:
+    """``{"meta": {...}, "weights": {name: ndarray}}``. Checks the embedded step/epoch against the name.
+
+    ``data`` (optional) is the file's bytes already in memory: they are parsed instead of re-reading ``path``,
+    which is then only used for the name check.
+    """
     path = Path(path)
-    with np.load(path, allow_pickle=False) as blob:
+    with np.load(io.BytesIO(data) if data is not None else path, allow_pickle=False) as blob:
         meta = json.loads(str(blob["meta"].item() if blob["meta"].shape == () else blob["meta"]))
+        if not isinstance(meta, dict):
+            raise ValueError(f"{path.name}: meta must be a JSON object, not {type(meta).__name__}")
         if meta.get("format") != FORMAT:
             raise ValueError(f"{path.name}: not a {FORMAT} file")
         meta.setdefault("exact_epochs", None)  # written by --exact-epochs runs; older files read as null
-        names = list(meta.get("weight_names") or [])
+        raw_names = meta.get("weight_names")
+        if raw_names is None:
+            names = []
+        elif not (isinstance(raw_names, list) and all(isinstance(name, str) for name in raw_names)):
+            raise ValueError(f"{path.name}: weight_names must be a list of str")
+        else:
+            names = list(raw_names)
         weights = {name: np.array(blob[f"w{index}"], copy=True) for index, name in enumerate(names)}
     parsed = parse_ckpt_name(path)
     if parsed is not None and (parsed["epoch"] != int(meta.get("epoch", -1)) or parsed["step"] != int(meta.get("step", -1))):
@@ -234,7 +280,11 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
     backbone = str(meta.get("backbone") or "scratch")
     aux = _arch_flag(meta, weights, "aux_sensors", ("aux_depth_head.", "aux_sem_head."), ":aux=")
     road = _arch_flag(meta, weights, "road_edge", ("road_edge_head.",), ":road_edge=")
+    stop_line_on = _arch_flag(meta, weights, "stop_line", ("stop_line_head.",), ":stop_line=")
+    route = _arch_flag(meta, weights, "route_cond", ("route_proj.",), ":route_cond=")
+    depth_hi = _arch_flag(meta, weights, "depth_hires", ("depth_hires_head.",), ":depth_hi=")
     if backbone in ("", "scratch"):
+        from python.train.model_size import checkpoint_preset, scene_net_kwargs
         from python.train.scene_net import SceneNet
 
         return SceneNet(
@@ -245,9 +295,13 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
             cond_dim=int(meta.get("ctl_cond_dim") or 0),
             aux_sensors=aux,
             road_edge=road,
+            stop_line=stop_line_on,
+            route_cond=route,
+            depth_hires=depth_hi,
+            **scene_net_kwargs(checkpoint_preset(meta)),
         )
-    if meta.get("cam_age") or meta.get("ctl") or aux or road:
-        raise ValueError("a --cam-age, ctl, aux, or road_edge checkpoint is a scratch-net checkpoint; this one names a backbone")
+    if meta.get("cam_age") or meta.get("ctl") or aux or road or route or stop_line_on:
+        raise ValueError("a --cam-age, ctl, aux, road_edge, or route_cond checkpoint is a scratch-net checkpoint; this one names a backbone")
     from python.train.pretrained_net import build_scene_net
 
     return build_scene_net(cams, scale, backbone, freeze=bool(meta.get("freeze_backbone")))
@@ -262,6 +316,9 @@ def load_into_net(net: Any, weights: Mapping[str, Any]) -> None:
     missing = [key for key in current if key not in weights]
     if extra or missing:
         raise KeyError(f"checkpoint does not match the net: extra={extra[:3]} missing={missing[:3]}")
+    from python.train.scene_net import check_object_class_head
+
+    check_object_class_head(weights, "epoch checkpoint")
     mapped = {
         key: torch.tensor(np.array(value, copy=True), dtype=current[key].dtype, device=current[key].device)
         for key, value in weights.items()
@@ -309,7 +366,8 @@ def export_epoch_onnx(ckpt: Path | str, out: Path | str, *, trace: Any = None) -
         link_or_copy_new(partial, out)
     finally:
         if partial.exists():
-            partial.unlink()
+            # Only this call's own .partial file may be unlinked (Trainer 2.0 retention rule).
+            unlink_own_partial(partial, owned_partials=(partial,))
     return {
         "onnx": str(out),
         "onnx_sha256": sha256_file(out),

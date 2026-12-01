@@ -10,12 +10,16 @@ The phase is a tag on the tick. The pixels stay the raw camera frames.
 from __future__ import annotations
 
 import math
+import random
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from python.debug.gt_geom import CURVATURE_AHEAD_M, RoadPoly, lane_center_offsets, road_ahead_split
 
 PHASES = ("cruise", "weave", "lane_change", "recover", "abort")
 ACTIVE = ("weave", "lane_change", "recover")
+# Cruise before each excursion. A collect run may draw uniformly in a wider
+# range (``--excursion-gap-min-s`` / ``--excursion-gap-max-s``); both default here.
 CRUISE_S = 60.0
 WEAVE_S = 12.0
 LANE_CHANGE_S = 8.0
@@ -474,10 +478,51 @@ def unsafe_reason(
     return ""
 
 
-class ExcursionClock:
-    """Cruise, then weave / lane-change / recover, then cruise again."""
+def excursion_seed(value: object) -> int:
+    """Integer seed for the cruise-gap draw. Rejects anything that is not a base-10 integer."""
+    if isinstance(value, bool):
+        raise ValueError(f"excursion seed {value!r} is not an integer")
+    text = str(value).strip()
+    if (text[:1] in "+-" and text[1:].isdigit()) or text.isdigit():
+        return int(text, 10)
+    raise ValueError(f"excursion seed {value!r} is not an integer")
 
-    def __init__(self) -> None:
+
+def excursion_gap_bounds(min_s: float, max_s: float) -> tuple[float, float]:
+    """Cruise seconds ``[min, max]``. ``min < 0`` or ``min > max`` is an error."""
+    try:
+        lo = float(min_s)
+        hi = float(max_s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"excursion gap min={min_s!r} max={max_s!r} are not numbers") from exc
+    if not math.isfinite(lo) or not math.isfinite(hi):
+        raise ValueError(f"excursion gap min={lo} max={hi} must be finite")
+    if lo < 0.0:
+        raise ValueError(f"excursion gap min={lo} is below 0")
+    if lo > hi:
+        raise ValueError(f"excursion gap min={lo} is above max={hi}")
+    return lo, hi
+
+
+class ExcursionClock:
+    """Cruise, then weave / lane-change / recover, then cruise again.
+
+    The cruise before each start is one draw from ``[gap_min_s, gap_max_s]``
+    (both default to ``CRUISE_S``). The first draw is on the first cruise
+    check. The next draw is when the clock returns to cruise: after a weave,
+    after a recover, and after an abort (``_to_cruise`` only). ``relocate``
+    keeps the elapsed cruise, the armed gap, and ``_kind``; a move in
+    progress ends in cruise, which is that one new draw. ``rng`` left unset
+    is ``Random(0)``. Equal bounds do not consume it, so the default 60 s
+    cruise does not depend on the generator.
+    """
+
+    def __init__(
+        self,
+        gap_min_s: float | None = None,
+        gap_max_s: float | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
         self.phase = "cruise"
         self.phase_t = 0.0
         self.direction = 1
@@ -485,6 +530,31 @@ class ExcursionClock:
         self.reason = ""
         self._saw_offset = False
         self.speed_mps: float | None = None
+        self.gap_min_s, self.gap_max_s = excursion_gap_bounds(
+            CRUISE_S if gap_min_s is None else gap_min_s,
+            CRUISE_S if gap_max_s is None else gap_max_s,
+        )
+        # Seed 0 when the caller does not pass the run's generator. Equal
+        # bounds never draw, so this does not move a shared generator.
+        self._rng = rng if rng is not None else random.Random(0)
+        self._gap_s: float | None = None
+
+    def _draw_gap(self) -> float:
+        lo, hi = self.gap_min_s, self.gap_max_s
+        if hi <= lo:
+            return lo
+        return float(self._rng.uniform(lo, hi))
+
+    @property
+    def gap_s(self) -> float:
+        """Cruise seconds armed for this gap. The first read draws it."""
+        if self._gap_s is None:
+            self._gap_s = self._draw_gap()
+        return self._gap_s
+
+    def gap_log(self) -> str:
+        """``gap=60.0s`` for the excursion start line. The cruise just waited."""
+        return f"gap={self.gap_s:.1f}s"
 
     def update(
         self,
@@ -558,6 +628,19 @@ class ExcursionClock:
             self._saw_offset = False
         return self._sample(None)
 
+    def relocate(self) -> None:
+        """Keep this clock across a teleport, respawn, or segment load.
+
+        Cruise elapsed time, the armed gap, and ``_kind`` stay. A weave, lane
+        change, recover, or abort ends in cruise, which draws one new gap in
+        ``_to_cruise``. Already cruising does not draw and does not zero the timer.
+        """
+        if self.phase == "cruise":
+            return
+        if self.phase != "abort":
+            self.force_abort("relocate")
+        self._to_cruise()
+
     def _advance(
         self,
         offset_m: float | None,
@@ -568,10 +651,10 @@ class ExcursionClock:
         window_ok: bool = True,
         start_kind: str | None = None,
     ) -> None:
-        if self.phase == "cruise" and self.phase_t >= CRUISE_S and not self.reason:
+        if self.phase == "cruise" and self.phase_t >= self.gap_s and not self.reason:
             if not window_ok:
                 # The timer elapsed on a curve or a junction. Look again shortly.
-                self.phase_t = max(0.0, CRUISE_S - 2.0)
+                self.phase_t = max(0.0, self.gap_s - 2.0)
                 return
             self._start_next(lane_width_m, traffic, n_lanes, chosen=start_kind)
         elif self.phase == "weave" and self.phase_t >= WEAVE_S:
@@ -635,6 +718,8 @@ class ExcursionClock:
         self.phase_t = 0.0
         self.reason = ""
         self._saw_offset = False
+        # A finished weave, recover, or abort. The next start waits a new draw.
+        self._gap_s = self._draw_gap()
 
     def _sample(self, lane_width_m: float | None) -> Excursion:
         if self.phase in ("cruise", "abort"):
@@ -725,9 +810,9 @@ def excursion_commands(
     direction: int,
     *,
     traffic: bool = False,
-    path: list[tuple[float, float]] | None = None,
-) -> list[str]:
-    """AI lines for this phase. A path leaves lane-keeping; cruise puts it back."""
+    path: list[tuple[float, float]] | list[tuple[float, float, float]] | None = None,
+) -> list[object]:
+    """AI commands for this phase. A path leaves lane-keeping; cruise puts it back."""
     speed = float(speed_mps)
     if phase in ACTIVE and path:
         return [
@@ -735,7 +820,7 @@ def excursion_commands(
             'ai.driveInLane("off")',
             'ai.setSpeedMode("limit")',
             f"ai.setSpeed({speed})",
-            lua_set_line(path, speed),
+            set_line_command(path, speed, cling=True),
         ]
     mode = "traffic" if traffic else "span"
     lines = [
@@ -752,13 +837,44 @@ def excursion_commands(
     return lines
 
 
-def lua_set_line(points: list[tuple[float, float]], speed_mps: float) -> str:
-    """One ``ai.setLine`` call. ``cling`` keeps the line on the road surface."""
-    speed = float(speed_mps)
-    body = ",".join(
-        f"{{pos={{{x:.2f},{y:.2f},0}},speed={speed:.2f}}}" for x, y in points
+def is_set_line(cmd: object) -> bool:
+    """True for the structured command dispatched to ``vehicle.ai.set_line``."""
+    return (
+        isinstance(cmd, tuple)
+        and len(cmd) == 3
+        and cmd[0] == "set_line"
+        and isinstance(cmd[1], list)
+        and isinstance(cmd[2], bool)
     )
-    return f"ai.setLine({{{body}}}, true)"
+
+
+def set_line_command(
+    points: list[tuple[float, float]] | list[tuple[float, float, float]] | list,
+    speed_mps: float | Sequence[float],
+    *,
+    cling: bool = True,
+) -> tuple[str, list[dict[str, object]], bool]:
+    """A ``vehicle.ai.set_line(line, cling=True)`` command: pos is an (x, y, z) 3-tuple.
+
+    Route windows pass the route's own z. A 2-D excursion path uses z=0 and
+    relies on cling to snap the polyline to the ground (Tech 0.39 techCore).
+    ``speed_mps`` is one speed for every node, or one speed per point (route
+    kind caps: setScriptedPath clears setSpeed, so the node speeds govern).
+    """
+    if isinstance(speed_mps, Sequence) and not isinstance(speed_mps, (str, bytes)):
+        speeds = [float(s) for s in speed_mps]
+        if len(speeds) != len(points):
+            raise ValueError(f"set_line speeds ({len(speeds)}) must match points ({len(points)})")
+    else:
+        speeds = [float(speed_mps)] * len(points)
+    line: list[dict[str, object]] = []
+    for p, speed in zip(points, speeds):
+        if len(p) < 2:
+            raise ValueError(f"set_line point needs x, y: {p!r}")
+        x, y = float(p[0]), float(p[1])
+        z = float(p[2]) if len(p) > 2 else 0.0
+        line.append({"pos": (x, y, z), "speed": speed})
+    return ("set_line", line, bool(cling))
 
 
 def near_junction(
@@ -1291,7 +1407,7 @@ def excursion_path(
     half_width_m: float | None = None,
     info: dict | None = None,
 ) -> tuple[list[tuple[float, float]] | None, int]:
-    """World points for ``ai.setLine``, and the direction that stays on the road.
+    """World points for ``set_line``, and the direction that stays on the road.
 
     The second value flips when the requested lane change would leave the
     pavement and the other side would not. ``(None, direction)`` means do

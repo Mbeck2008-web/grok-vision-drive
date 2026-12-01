@@ -232,17 +232,44 @@ def check_paths_stay_on_the_road() -> None:
     )
     assert missing is None
 
+    def _is_set_line(cmd: object) -> bool:
+        return (
+            isinstance(cmd, tuple)
+            and len(cmd) == 3
+            and cmd[0] == "set_line"
+            and isinstance(cmd[1], list)
+            and cmd[2] is True
+        )
+
+    def _no_ai_setline(cmds: list[object]) -> None:
+        for cmd in cmds:
+            text = cmd if isinstance(cmd, str) else repr(cmd)
+            assert "ai.setLine(" not in text, cmd
+
     cruise = excursion_commands(10.0, "cruise", 1)
-    assert any('setMode("span")' in line for line in cruise)
-    assert any('driveInLane("on")' in line for line in cruise)
-    assert all("setLine" not in line for line in cruise)
+    assert any(isinstance(line, str) and 'setMode("span")' in line for line in cruise)
+    assert any(isinstance(line, str) and 'driveInLane("on")' in line for line in cruise)
+    _no_ai_setline(cruise)
+    assert not any(_is_set_line(line) for line in cruise)
     lined = excursion_commands(10.0, "weave", 1, path=points)
-    assert any('setMode("manual")' in line for line in lined)
-    assert any('driveInLane("off")' in line for line in lined)
-    assert any(line.startswith("ai.setLine(") and line.endswith(", true)") for line in lined)
+    _no_ai_setline(lined)
+    assert any(isinstance(line, str) and 'setMode("manual")' in line for line in lined)
+    assert any(isinstance(line, str) and 'driveInLane("off")' in line for line in lined)
+    set_lines = [c for c in lined if _is_set_line(c)]
+    assert len(set_lines) == 1, lined
+    assert "ai.setSpeed(10.0)" in lined
+    assert lined.index("ai.setSpeed(10.0)") < lined.index(set_lines[0])
+    line, cling = set_lines[0][1], set_lines[0][2]
+    assert cling is True
+    assert line, "weave set_line window is not empty"
+    for node in line:
+        pos = node["pos"]
+        assert isinstance(pos, tuple) and len(pos) == 3, pos
+        assert node["speed"] == 10.0, node
     abort = excursion_commands(10.0, "abort", 1)
-    assert any('driveInLane("on")' in line for line in abort)
-    assert all("setLine" not in line for line in abort)
+    assert any(isinstance(line, str) and 'driveInLane("on")' in line for line in abort)
+    _no_ai_setline(abort)
+    assert not any(_is_set_line(line) for line in abort)
 
 
 def _segment_rows(names: list[str], count: int = 30) -> list[dict[str, object]]:
@@ -419,7 +446,7 @@ def check_smoke_rate_and_flags() -> None:
     opts = AutoOptions(minutes=120, maps=",".join(DEFAULT_MAPS), excursions=True, smoke_s=60, vary_env=True)
     argv = collect_argv(opts, "collect_scene_lanes.py", python="py")
     text = " ".join(argv)
-    assert "--maps" in argv and "jungle_rock_island" in text
+    assert "--maps" in argv and "east_coast_usa" in text and "utah" not in text
     assert "--segment-min" in argv and "--smoke-s" in argv
     assert "--no-excursions" not in argv and "--no-vary-env" not in argv
     opts.excursions = False
@@ -505,8 +532,16 @@ class _NoVehicle(Exception):
 _NoVehicle.__name__ = "BNGError"
 
 
+class _EgoAi:
+    def set_line(self, line, cling=True) -> None:
+        del line, cling
+
+
 class _Ego:
     model = "etk800"  # no get_bbox: the collector logs the etk800 width
+
+    def __init__(self) -> None:
+        self.ai = _EgoAi()
 
     def connect(self, bng: object) -> None:
         del bng
@@ -641,7 +676,8 @@ def check_level_load_spawns_and_switches() -> None:
     spawn = choose_spawn("italy", roads)
     assert spawn is not None
     (x, y, z), rot = spawn
-    assert abs(x) < 1e-6 and 100.0 < y < 250.0 and z > 20.0
+    # 7 m two-lane road: the right-hand lane center is 1.75 m east of the centerline.
+    assert 1.5 < x < 2.0 and 100.0 < y < 250.0 and z > 20.0
     assert abs(rot[2] - math.sin(math.pi / 4.0)) < 1e-6
 
     missing, skipped = select_maps(("west_coast_usa", "italy", "utah"), {"italy", "jungle_rock_island"})
@@ -694,7 +730,8 @@ def check_level_load_spawns_and_switches() -> None:
         assert opened.vehicle is host.ego
         assert opened.roads and len(opened.cameras) == 8
         assert opened.spawn_source == "known"
-        assert abs(float(opened.spawn[0]) + 717.121) < 0.05
+        # 14 m road, no lane tags: four lanes, rightmost center 5.25 m east of x=-717.121.
+        assert abs(float(opened.spawn[0]) + 711.871) < 0.05
         assert host.scenario.starts == 1
         assert host.scenario.loaded and getattr(host.scenario.loaded[-1], "level", "") == "west_coast_usa"
         started_at = getattr(host.scenario.loaded[0], "pos", None)
@@ -822,7 +859,8 @@ def check_missing_level_and_bng_error_are_status() -> None:
                 sys.stdout = old_out
             assert code == 2, (code, buf.getvalue())
             assert dead.player_calls > 1
-            assert dead.scenario.starts == 1
+            # A first-map load with no vehicle is retried, then stops.
+            assert dead.scenario.starts == collect.LEVEL_LOAD_ATTEMPTS
             assert dead.early_road is False
             status = json.loads((root / "status" / "collect.json").read_text(encoding="utf-8"))
             crash = (root / "status" / "collect_crash.txt").read_text(encoding="utf-8")

@@ -77,11 +77,19 @@ def check_schema() -> None:
     # Traffic: GE reply list, empty Lua table, garbage.
     car = {"name": "gvd_traffic_0", "pos": [1, 2, 3], "vel": [0, 9.5, 0], "dir": [0, 1, 0]}
     assert cl.parse_traffic(json.dumps([car])) == [
-        {"name": "gvd_traffic_0", "pos": [1.0, 2.0, 3.0], "vel": [0.0, 9.5, 0.0], "dir": [0.0, 1.0, 0.0]}
+        {"name": "gvd_traffic_0", "id": None, "pos": [1.0, 2.0, 3.0], "vel": [0.0, 9.5, 0.0],
+         "dir": [0.0, 1.0, 0.0], "heading_rad": math.pi / 2, "length_m": None, "width_m": None,
+         "height_m": None, "dims_source": None}
     ]
     assert cl.parse_traffic("{}") == [] and cl.parse_traffic("[]") == []
     assert cl.parse_traffic(None) is None and cl.parse_traffic("nope") is None
-    assert "gvd_traffic_0" in cl.TRAFFIC_CHUNK and "gvd_traffic_1" in cl.TRAFFIC_CHUNK
+    # Every non-player object, not a hardcoded pair of companion names.
+    assert "getObjectCount" in cl.TRAFFIC_CHUNK and "getPlayerVehicle" in cl.TRAFFIC_CHUNK
+    assert "getPosition" in cl.TRAFFIC_CHUNK and "getVelocity" in cl.TRAFFIC_CHUNK
+    assert "getDirectionVector" in cl.TRAFFIC_CHUNK and "name" in cl.TRAFFIC_CHUNK
+    assert "gvd_traffic_0" not in cl.TRAFFIC_CHUNK and "gvd_traffic_1" not in cl.TRAFFIC_CHUNK
+    assert not hasattr(cl, "TRAFFIC_NAMES")
+    assert cl.TRAFFIC_EVERY_S == 0.5
     assert "return jsonEncode" in cl.TRAFFIC_CHUNK and "return jsonEncode" in cl.VE_PROBE
     assert "lastInputs" in cl.VE_PROBE and "gx2" in cl.VE_PROBE
     # Meta probe: lock and wheelbase, null on garbage.
@@ -93,7 +101,11 @@ def check_schema() -> None:
     for line in collect.ai_commands(12.0, None):
         state = cl.ai_cmd_state(state, line)
     assert state == {"mode": "span", "set_speed_mps": 12.0, "speed_mode": "limit", "line_active": False}, state
-    for line in ('ai.setMode("manual")', "ai.setSpeed(9.5)", "ai.setLine({{pos={1,2,3}}}, true)"):
+    for line in (
+        'ai.setMode("manual")',
+        "ai.setSpeed(9.5)",
+        ("set_line", [{"pos": (1.0, 2.0, 3.0), "speed": 9.5}], True),
+    ):
         state = cl.ai_cmd_state(state, line)
     assert state == {"mode": "manual", "set_speed_mps": 9.5, "speed_mode": "limit", "line_active": True}, state
     state = cl.ai_cmd_state(state, 'ai.setMode("span")')

@@ -8,7 +8,9 @@ on:
 jobs:
   offline:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      GVD_REQUIRE_LIVE: "1"
     steps:
       - name: Put /tmp on disk
         # ubuntu-26.04 mounts /tmp as a RAM tmpfs (about 7.8 GB). The suite writes
@@ -39,6 +41,24 @@ jobs:
       - name: Lua 5.1 and a display
         run: sudo apt-get update && sudo apt-get install -y lua5.1 xvfb
 
+      - name: C++ viz toolchain (CMake, Ninja, Mesa EGL, X11 for GLFW)
+        # xorg-dev turns GVD_VIZ_GLFW on; libglfw3-dev supplies a system GLFW
+        # so CI does not have to compile the pinned 3.4 tarball (which would
+        # need wayland-scanner). Offline renders still use EGL surfaceless;
+        # ctest is wrapped in xvfb only so glfwCreateWindow has a display.
+        run: sudo apt-get install -y cmake ninja-build g++ libegl1 libegl-mesa0 libgl1-mesa-dri xorg-dev libglfw3-dev
+
+      - name: C++ viz build + ctest (headless EGL + GLFW under xvfb)
+        # docs/specs/viz_cpp.md. glad/stb are vendored; glm + nlohmann_json are
+        # pinned FetchContent tarballs. Renders on Mesa llvmpipe (no GPU).
+        working-directory: cpp/viz
+        run: |
+          cmake --preset linux-release
+          cmake --build --preset linux-release --parallel
+          ./build/linux-release/gvd_viz --info --offline tests/scenes/basic.jsonl --png build/ci_basic.png
+          echo "GVD_REQUIRE_LIVE=${GVD_REQUIRE_LIVE}"
+          xvfb-run -a ctest --preset linux-release
+
       - name: Python packages
         run: |
           python -m pip install --upgrade pip
@@ -47,6 +67,9 @@ jobs:
           # Same torch / torchvision / scipy versions as the dev PC, without the +cu126 suffix.
           python -m pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install scipy==1.18.1
+          # Dev-only: property/fuzz tests (scripts/test_learned_lanes_props.py,
+          # scripts/test_rv_c_proto.py). Not a runtime dep. test_rv_c_proto fails if missing under CI.
+          python -m pip install -r requirements-dev.txt
 
       - name: Disk guard (22 GB free on /tmp)
         run: |
@@ -62,4 +85,32 @@ jobs:
       - name: Offline suite
         # opencv's Qt build only ships the xcb plugin. A headless runner aborts
         # in cv2.namedWindow (the train panel). xvfb is a display, not offscreen Qt.
-        run: xvfb-run -a python scripts/run_offline_suite.py
+        env:
+          GVD_VIZ_BUILD_DIR: ${{ github.workspace }}/cpp/viz/build/linux-release
+          GVD_REQUIRE_LIVE: "1"
+        run: |
+          echo "GVD_REQUIRE_LIVE=${GVD_REQUIRE_LIVE}"
+          xvfb-run -a python scripts/run_offline_suite.py
+
+
+  rv-contract-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements-viz.txt
+            .github/workflows/tests.yml
+
+      - name: Install test_rv_contract dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "numpy>=1.23" "opencv-python-headless>=4.8" "PyYAML>=6.0"
+
+      - name: Reality View contract tests
+        run: python scripts/test_rv_contract.py

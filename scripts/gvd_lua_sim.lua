@@ -5,7 +5,8 @@
 --
 --   GVD_SIM_USER=<userfolder> lua5.1 scripts/gvd_lua_sim.lua      (cwd = repo root)
 --
--- stdin, one command per line:  step <dt_s> [<wall_s>] | engage | quit
+-- stdin, one command per line:  step <dt_s> [<wall_s>] | engage | speed <m/s> | quit
+-- speed sets the car's electrics wheelspeed (what the mod's ego echo reads).
 -- With <wall_s> (sim wall time at the end of that frame, Unix seconds) the mod's wall clock
 -- follows the sim (whole seconds, like os.time) instead of the host's os.time.
 -- stdout per command: "ev <input> <value>" for each new input.event, then
@@ -159,6 +160,8 @@ for line in io.stdin:lines() do
   if cmd == 'quit' then break end
   if cmd == 'engage' then
     M.toggleEngage()
+  elseif cmd == 'speed' then
+    electricsValues.wheelspeed = tonumber(arg) or 0
   elseif cmd == 'step' then
     local wall = tonumber(arg2)
     if wall then

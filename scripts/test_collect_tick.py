@@ -8,6 +8,7 @@ against a fake BeamNG session.
 """
 from __future__ import annotations
 
+import math
 import json
 import sys
 import tempfile
@@ -33,11 +34,23 @@ PROBE_REPLY = {
     "w": {"yaw": 0.02, "pitch": 0.0, "roll": 0.0},
 }
 TRAFFIC_CAR = {"name": "gvd_traffic_0", "pos": [0.4, 40.0, 0.5], "vel": [0.0, 9.0, 0.0], "dir": [0.0, 1.0, 0.0]}
+# The fake session does not connect the scenetree car, so Electrics stays masked.
+# Recorder v2 actor fields: heading from dir; no id/OOBB from the fake chunk, so null dims.
+TRAFFIC_ROW = {
+    "name": "gvd_traffic_0", "id": None, **{k: TRAFFIC_CAR[k] for k in ("pos", "vel", "dir")},
+    "heading_rad": math.pi / 2.0, "length_m": None, "width_m": None, "height_m": None,
+    "dims_source": None, "brake_lights": None,
+}
 # Old row keys, in their order before the control fields: these stay byte-identical.
 OLD_EGO = ["speed_mps", "yaw_rate", "damage", "pos", "dir", "up", "x", "y"]
 OLD_CAPTURE = ["t", "dt_s", "steer", "throttle", "brake", "speed_mps", "yaw_rate", "pos", "dir", "driver", "gt"]
 OLD_TOP = ["i", "t", "dt_s", "driver", "ego", "wheel", "pedals", "capture", "cams", "segment", "map", "excursion"]
 NEW_TOP = ["veh", "imu", "ai_in_src", "ai_cmd", "road", "traffic"]
+
+
+class _TickAi:
+    def set_line(self, line, cling=True) -> None:
+        del line, cling
 
 
 class _Vehicle:
@@ -49,6 +62,7 @@ class _Vehicle:
         self.commands: list[str] = []
         self.probes = 0
         self.polls = 0
+        self.ai = _TickAi()
         self.state = {
             "pos": [0.4, 12.0, 0.5],
             "dir": [0.0, 1.0, 0.0],
@@ -110,7 +124,7 @@ class _Bng:
         self.traffic_calls = 0
 
     def queue_lua_command(self, command: str, *args: object) -> object:
-        if "gvd_traffic_" in command and args and args[0]:
+        if "getObjectCount" in command and args and args[0]:
             self.traffic_calls += 1
             return json.dumps([TRAFFIC_CAR])
         return None
@@ -209,7 +223,7 @@ class _WireBng(_Bng):
 
     def _answer(self, data: dict) -> object:
         assert data["type"] == "QueueLuaCommandGE", data
-        if self.fail_lua and "gvd_traffic_" in str(data.get("chunk")):
+        if self.fail_lua and "getObjectCount" in str(data.get("chunk")):
             self.traffic_calls += 1
             return RuntimeError("bngError: lua")
         return {"type": "ExecutedLuaChunkGE", "resp": _Bng.queue_lua_command(self, data["chunk"], data["resp"])}
@@ -228,7 +242,7 @@ def _kind(data: dict) -> str:
         return "poll"
     if "lastInputs" in chunk:
         return "probe"
-    if "gvd_traffic_" in chunk:
+    if "getObjectCount" in chunk:
         return "traffic"
     return "other"
 
@@ -266,7 +280,7 @@ def _wire_run(every: int, fail: bool, version: object) -> dict:
     if fail:  # a failed probe or traffic read is null, never 0, and the row is still written
         assert all(r["traffic"] is None for r in rows), [r["traffic"] for r in rows]
     else:
-        assert rows[0]["traffic"] == [TRAFFIC_CAR]
+        assert rows[0]["traffic"] == [TRAFFIC_ROW]
     assert all(r["traffic"] is None for r in rows[1:])
     assert rows[0]["veh_meta"] == {"model": "etk800", "steer_lock_deg": 450.0, "wheelbase_m": 2.91}
     kinds = [[_kind(d) for d in frame] for frame in game.frames]
@@ -378,7 +392,7 @@ def check_one_tick() -> None:
         assert pngs, sorted(p.name for p in out.rglob("*") if p.is_file())
         print(f"state steer={wheel.get('steer')} png={pngs[0].name}")
         _check_control_row(row, line, probed=True)
-        assert row["traffic"] == [TRAFFIC_CAR], row["traffic"]
+        assert row["traffic"] == [TRAFFIC_ROW], row["traffic"]
         assert row["veh_meta"] == {"model": "etk800", "steer_lock_deg": 450.0, "wheelbase_m": 2.91}, row["veh_meta"]
         print(f"control row ok steer_ai={wheel['steer_ai']} deg={wheel['steer_angle_deg']} traffic=1")
 
@@ -430,7 +444,7 @@ def check_probe_every_2_and_traffic_rate() -> None:
         for k, (row, line) in enumerate(zip(rows, lines)):
             _check_control_row(row, line, probed=k % 2 == 0)
         # The fake ticks are ms apart: traffic on the first row only (2 Hz).
-        assert rows[0]["traffic"] == [TRAFFIC_CAR] and all(r["traffic"] is None for r in rows[1:]), [
+        assert rows[0]["traffic"] == [TRAFFIC_ROW] and all(r["traffic"] is None for r in rows[1:]), [
             r["traffic"] for r in rows
         ]
         assert bng.traffic_calls == 1 and vehicle.probes == (len(rows) + 1) // 2, (bng.traffic_calls, vehicle.probes)
@@ -452,7 +466,19 @@ def _collect(root: Path, out: Path, bng: "_Bng", extra: list[str]) -> int:
         del session, veh, cfg
         return {"main": _Cam()}
 
-    collect.time.sleep = lambda _seconds: None
+    # Advance the collector clock by the requested sleep so 10 Hz cameras
+    # stay due each tick. A no-op sleep left only the first row with
+    # cameras, and later ticks were correctly skipped as empty.
+    _mono = [collect.time.monotonic()]
+
+    def _sleep(seconds: object) -> None:
+        _mono[0] += max(0.0, float(seconds or 0.0))
+
+    def _monotonic() -> float:
+        return _mono[0]
+
+    collect.time.sleep = _sleep
+    collect.time.monotonic = _monotonic
     import python.debug.gt_logger as gt_logger
     import python.sensors.tech as tech
 
@@ -530,6 +556,65 @@ def check_all_cameras_dead() -> None:
     print(f"outage={message}")
 
 
+
+def check_empty_due_is_not_a_drop() -> None:
+    """A tick with nothing due is not a queue-full drop (c8664f9).
+
+    It must not log ``writer queue full``, must not call ``cam_sched.undo()``,
+    and must report ``row=False`` in ticks.jsonl. Always submitting an empty
+    due list would set row=True because empty submit returns True.
+    """
+    import io
+    from python.data.raw_frames import CameraSchedule
+    from python.collect.tick_log import TICKS_FILE
+
+    undo_on_empty = [0]
+    last_empty = [False]
+    real_tick = CameraSchedule.tick
+    real_undo = CameraSchedule.undo
+    ticks_n = [0]
+
+    def tick(self, now_s, cams):
+        ticks_n[0] += 1
+        # After the first due tick, force one empty due list.
+        if ticks_n[0] == 3:
+            last_empty[0] = True
+            return []
+        last_empty[0] = False
+        return real_tick(self, now_s, cams)
+
+    def undo(self, cams=None):
+        if last_empty[0]:
+            undo_on_empty[0] += 1
+        return real_undo(self, cams)
+
+    CameraSchedule.tick = tick
+    CameraSchedule.undo = undo
+    try:
+        with collect_root() as root:
+            out = root / "scene"
+            vehicle = _Vehicle(stop_file(out), stop_after=6)
+            bng = _Bng(vehicle)
+            # Capture stdout for the drop line
+            import contextlib
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = _collect(root, out, bng, ["--no-excursions", "--smoke-s", "0"])
+            text = buf.getvalue()
+            assert code == 0, (code, text[-2000:])
+            assert "writer queue full" not in text, text[-2000:]
+            assert undo_on_empty[0] == 0, undo_on_empty
+            tick_path = out / TICKS_FILE
+            rows = [json.loads(ln) for ln in tick_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            empty = [r for r in rows if int(r.get("cams") or 0) == 0]
+            assert empty, rows
+            assert all(r.get("row") is False for r in empty), empty
+    finally:
+        CameraSchedule.tick = real_tick
+        CameraSchedule.undo = real_undo
+    print(f"empty due is not a drop ok: empty_ticks={len(empty)} undo_on_empty={undo_on_empty[0]}")
+
+
 def main() -> None:
     check_read_vehicle()
     check_stream_raw_not_poll()
@@ -537,6 +622,7 @@ def main() -> None:
     check_all_cameras_dead()
     check_one_tick()
     check_probe_every_2_and_traffic_rate()
+    check_empty_due_is_not_a_drop()
     check_probe_round_trips()
     check_pipeline_version_gate()
     check_ctl_null_counts()

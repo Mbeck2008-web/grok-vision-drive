@@ -58,10 +58,82 @@ N_SIGNS = 8
 SIGN_FEAT = 4
 
 # Columns of objects[16, 8]: x, y, yaw, length, width, speed, partial, unseen_s.
+# Length and width are not labels. A missing size stays 0, and the loss
+# ignores those two columns (object_feature_keep). 4.5 m x 1.8 m was a filler.
 # Columns of signs[8, 4]: x, y, misses, seen fraction.
-OBJECT_CLASSES = ("vehicle", "car", "truck", "bus", "pedestrian", "bike")
+# Recorder/labels v2 (Michael, 2026-11-23): no people class. Five classes, so
+# object_class_head is N_OBJECTS * 5 = 80 outputs. A pre-v2 checkpoint or ONNX
+# has 96 (six classes); ``check_object_class_head`` refuses it by name.
+OBJECT_CLASSES = ("vehicle", "car", "truck", "bus", "bike")
+OBJECT_CLASSES_PRE_V2 = 6
+OBJECT_SIZE_COLS = (3, 4)
 SIGN_CLASSES = ("stop_sign", "yield", "traffic_light", "speed_limit")
 LAMP_STATES = ("unknown", "red", "yellow", "green")
+
+
+class ObjectClassCountError(ValueError):
+    """A checkpoint / output built for a different object class list."""
+
+
+def _object_class_message(got: int, where: str) -> str:
+    want = N_OBJECTS * len(OBJECT_CLASSES)
+    old = N_OBJECTS * OBJECT_CLASSES_PRE_V2
+    why = (
+        f" {got} = {N_OBJECTS} slots x {OBJECT_CLASSES_PRE_V2} classes is the pre-v2 list that still had "  # gvd-allow-pedestrian-word
+        "'pedestrian'; that class was removed, so these weights cannot be mapped onto the new head. Retrain."  # gvd-allow-pedestrian-word
+        if got == old
+        else ""
+    )
+    return (
+        f"{where}: object_class has {got} outputs, this build expects {want} "
+        f"({N_OBJECTS} x {len(OBJECT_CLASSES)} classes {OBJECT_CLASSES}).{why}"
+    )
+
+
+def check_object_class_head(weights: Mapping[str, Any], where: str = "checkpoint") -> None:
+    """Refuse weights whose object_class_head is not N_OBJECTS * len(OBJECT_CLASSES) wide."""
+    want = N_OBJECTS * len(OBJECT_CLASSES)
+    for key in ("object_class_head.weight", "object_class_head.bias"):
+        if key not in weights:
+            continue
+        shape = getattr(weights[key], "shape", None)
+        if shape is None:
+            shape = np.shape(np.asarray(weights[key]))
+        rows = int(shape[0]) if len(shape) else 0
+        if rows != want:
+            raise ObjectClassCountError(_object_class_message(rows, f"{where} {key}"))
+
+
+def object_feature_keep(n: int = OBJECT_FEAT) -> np.ndarray:
+    """1 on supervised object columns. Length and width stay 0."""
+    keep = np.ones((int(n),), dtype=np.float64)
+    for col in OBJECT_SIZE_COLS:
+        if 0 <= int(col) < keep.shape[0]:
+            keep[int(col)] = 0.0
+    return keep
+
+
+def _fold_object_yaw(objects: np.ndarray) -> np.ndarray:
+    """Keep yaw in (-pi, pi] after the float32 cast.
+
+    ``atan2`` returns -pi on one side of the cut; the label uses +pi.
+    ``float32(pi)`` is one ulp above pi, so the cast itself leaves the
+    interval. Both become the greatest float32 that is still <= pi.
+    """
+    if objects.ndim != 2 or objects.shape[0] == 0 or objects.shape[-1] < 3:
+        return objects
+    yaw = objects[:, 2]
+    # Compare in float64. A float32 compare casts pi down to float32(pi),
+    # which hides the ulp the cast just added.
+    yaw64 = yaw.astype(np.float64)
+    cap = np.nextafter(np.float32(math.pi), np.float32(0.0))
+    pos = np.float32(math.pi)
+    neg = np.float32(-math.pi)
+    on_pos = (yaw == pos) & (yaw64 > math.pi)
+    on_neg = (yaw == neg) & (yaw64 <= -math.pi)
+    objects[:, 2] = np.where(on_pos | on_neg, cap, yaw)
+    return objects
+
 
 _CLASS_ALIASES = {
     "stop": "stop_sign",
@@ -200,14 +272,16 @@ def groupnorm_parameter_count(num_channels: int) -> int:
     return 2 * int(num_channels)
 
 
-def stem_spec() -> tuple[tuple[str, int, int], ...]:
+def stem_spec(channels: tuple[int, ...] | None = None) -> tuple[tuple[str, int, int], ...]:
     """Shared stem as Conv, GroupNorm, ReLU for each width.
 
     BatchNorm is not in this stack. A batch of one strip is a legal step.
+    ``channels`` defaults to ``STEM_CHANNELS``, which is the exported net.
     """
     rows: list[tuple[str, int, int]] = []
     cin = 3
-    for cout in STEM_CHANNELS:
+    widths = STEM_CHANNELS if channels is None else tuple(int(width) for width in channels)
+    for cout in widths:
         width = int(cout)
         if width % STEM_GROUPS != 0:
             raise ValueError(f"stem width {width} is not divisible by {STEM_GROUPS} groups")
@@ -539,6 +613,27 @@ def _apply_valid(valid: np.ndarray, given: Any) -> np.ndarray:
     return out
 
 
+def _optional_metric(obj: Mapping[str, Any], *keys: str) -> float | None:
+    """A finite measurement, or None when the key was not stored.
+
+    Missing length/width must not become the 4.5 m x 1.8 m filler. That pair
+    is not a label.
+    """
+    for key in keys:
+        if key not in obj:
+            continue
+        value = obj[key]
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(out):
+            return out
+    return None
+
+
 def _object_matrix(value: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     points = np.zeros((N_OBJECTS, OBJECT_FEAT), dtype=np.float64)
     classes = np.zeros((N_OBJECTS,), dtype=np.int64)
@@ -570,12 +665,14 @@ def _object_matrix(value: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if isinstance(partial, bool):
             partial = 1.0 if partial else 0.0
         speed = obj.get("speed_mps", obj.get("speed", 0.0))
+        length = _optional_metric(obj, "length", "length_m")
+        width = _optional_metric(obj, "width", "width_m")
         points[slot] = (
             float(obj.get("x", 0.0)),
             float(obj.get("y", 0.0)),
             float(obj.get("yaw", obj.get("heading", 0.0))),
-            float(obj.get("length", obj.get("length_m", 4.5))),
-            float(obj.get("width", obj.get("width_m", 1.8))),
+            0.0 if length is None else length,
+            0.0 if width is None else width,
             float(speed or 0.0),
             float(partial or 0.0),
             float(obj.get("unseen_s", 0.0) or 0.0),
@@ -669,6 +766,100 @@ def _index_vector(value: Any, table: tuple[str, ...], n: int, fallback: np.ndarr
     return out
 
 
+# Human-confirmed annotation names that may become curb polylines.
+# Empty until someone copies a name out of a real sem_classes.json.
+# A string that merely looks like a curb ("CURB", "kerb", "guardrail") is not proof.
+CURB_NAME_ALLOWLIST: frozenset[str] = frozenset()
+
+
+def _palette_names(sem_classes: Mapping[str, Any] | None) -> list[str]:
+    """Annotation names from a ``sem_classes.json`` payload, id order, skipping 0."""
+    if not isinstance(sem_classes, Mapping):
+        return []
+    classes = sem_classes.get("classes")
+    if not isinstance(classes, Mapping):
+        return []
+    named: list[tuple[int, str]] = []
+    for key, name in classes.items():
+        try:
+            idx = int(key)
+        except (TypeError, ValueError):
+            continue
+        if idx <= 0 or not isinstance(name, str):
+            continue
+        text = name.strip()
+        if not text or text.lower() == "unknown":
+            continue
+        named.append((idx, text))
+    named.sort()
+    return [name for _idx, name in named]
+
+
+def confirmed_curb_names(
+    sem_classes: Mapping[str, Any] | None,
+    allowlist: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """Palette names a human copied onto the curb allowlist.
+
+    The default allowlist is empty. Matching is the exact string from
+    ``sem_classes.json``, not a guess from the letters in the name.
+    """
+    allowed = CURB_NAME_ALLOWLIST if allowlist is None else frozenset(allowlist)
+    if not allowed:
+        return ()
+    return tuple(name for name in _palette_names(sem_classes) if name in allowed)
+
+
+def curb_targets(
+    sem_classes: Mapping[str, Any] | None = None,
+    *,
+    points: Any = None,
+    allowlist: frozenset[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(curbs [N_CURBS, LANE_POINTS, 2], curb_valid [N_CURBS])``.
+
+    Point labels are written only after palette proof. Without a confirmed
+    name both arrays stay zero, including when ``points`` holds road-edge
+    xs. This function does not read ``road_edge`` or ``lane_gt``.
+    """
+    zeros = np.zeros((N_CURBS, LANE_POINTS, 2), dtype=np.float32)
+    valid = np.zeros((N_CURBS,), dtype=np.float32)
+    if not confirmed_curb_names(sem_classes, allowlist=allowlist) or points is None:
+        return zeros, valid
+    packed, flags = _polys_to_slots(points, N_CURBS)
+    return packed.astype(np.float32), flags.astype(np.float32)
+
+
+def _read_curb_palette(root: Path | str | None) -> dict[str, Any] | None:
+    """``sem_classes.json`` for the curb gate. Missing or invalid → no proof."""
+    if root is None:
+        return None
+    from python.train.sensor_aux import AuxTargetError, read_sem_classes
+
+    try:
+        payload = read_sem_classes(root)
+    except AuxTargetError:
+        return None
+    return dict(payload) if payload else None
+
+
+def curb_palette_for_training(roots: Any) -> Mapping[str, Any] | None:
+    """One palette when every recording has a confirmed curb name, else None.
+
+    An explicit ``--heads curbs`` checks this palette. An empty ``--heads``
+    still omits ``curbs``: a name match does not label a curb.
+    """
+    if not roots:
+        return None
+    chosen: Mapping[str, Any] | None = None
+    for root in roots:
+        payload = _read_curb_palette(root)
+        if not confirmed_curb_names(payload):
+            return None
+        chosen = payload
+    return chosen
+
+
 def labels_from_tech(tech: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
     """Fixed-shape scene labels from a Tech dict, or zeros when labels are absent."""
     tech = tech or {}
@@ -695,7 +886,7 @@ def labels_from_tech(tech: Mapping[str, Any] | None) -> dict[str, np.ndarray]:
         "lane_valid": lane_valid.astype(np.float32),
         "curbs": curbs.astype(np.float32),
         "curb_valid": curb_valid.astype(np.float32),
-        "objects": objects.astype(np.float32),
+        "objects": _fold_object_yaw(objects.astype(np.float32)),
         "object_class": object_class.astype(np.int64),
         "object_valid": object_valid.astype(np.float32),
         "signs": signs.astype(np.float32),
@@ -712,13 +903,22 @@ def labels_for_row(
     aux_depth: bool = False,
     aux_sem: bool = False,
     road_edge: bool = False,
+    aux_cache: Any = None,
+    stop_line: bool = False,
+    brake_light_head: bool | None = None,
+    depth_hires: bool = False,
 ) -> dict[str, np.ndarray]:
     """Scene labels plus the ground-truth lane vector when the row has one.
 
     Old strips without ``lane_gt`` still train the polyline heads. Invalid
     geometry is NaN and its mask is clear, so that term does not pull.
     ``road_edge`` is attached as a separate vector (never copied into paint).
-    Depth/sem aux load only when ``root`` is set and the matching flag is on.
+    ``stop_line`` is the training-only ``(y_m, valid)`` scalar. It is not
+    written into ``lane_gt``. Depth/sem aux load only when ``root`` is set
+    and the matching flag is on.
+    A row with ``traffic`` replaces object slots from that probe (ego frame).
+    ``brake_light_head`` opens the mask only for a finite brake_lights value.
+    A null (failed Electrics attach) stays masked, and the flag adds no ONNX output.
     """
     from pathlib import Path as _Path
 
@@ -730,10 +930,22 @@ def labels_for_row(
     values, mask = lane_gt_from_record(tech if isinstance(tech, Mapping) else None)
     labels["lane_gt"] = values
     labels["lane_gt_valid"] = mask
+    # Curbs are a semantic boundary, not a copy of the mapped road edge or of paint.
+    # A palette name on CURB_NAME_ALLOWLIST is not a polyline. Nothing here sets
+    # curb_valid from that class id, so stuffed tech curbs stay off.
+    curbs, curb_valid = curb_targets(None)
+    labels["curbs"] = curbs
+    labels["curb_valid"] = curb_valid
     # ctl targets exist only on rows the trainer attached them to (--heads ...,ctl).
     if "ctl" in row and "ctl_valid" in row:
         labels["ctl"] = np.asarray(row["ctl"], dtype=np.float32).reshape(3, CTL_K)
         labels["ctl_valid"] = np.asarray(row["ctl_valid"], dtype=np.float32).reshape(3, CTL_K)
+    qc_masked = bool(row.get("clip_qc_masked")) or bool(row.get("driving_target_masked"))
+    labels["driving_target_valid"] = np.float32(0.0 if qc_masked else 1.0)
+    if qc_masked:
+        labels["lane_gt_valid"] = np.zeros_like(labels["lane_gt_valid"])
+        if "ctl_valid" in labels:
+            labels["ctl_valid"] = np.zeros_like(labels["ctl_valid"])
     # Separate road-edge capability only when the head is requested. Not paint.
     if road_edge:
         record: dict[str, Any] = {}
@@ -743,6 +955,12 @@ def labels_for_row(
         re_v, re_m = road_edge_from_record(record)
         labels["road_edge"] = re_v
         labels["road_edge_valid"] = re_m
+    if stop_line:
+        from python.train.intersection_labels import stop_line_arrays
+
+        stop_y, stop_m = stop_line_arrays(row if isinstance(row, Mapping) else None)
+        labels["stop_line"] = stop_y
+        labels["stop_line_valid"] = stop_m
     if root is not None and (aux_depth or aux_sem) and row.get("i") is not None:
         labels = attach_aux_to_labels(
             labels,
@@ -752,7 +970,12 @@ def labels_for_row(
             want_depth=bool(aux_depth),
             want_sem=bool(aux_sem),
             want_road_edge=False,
+            aux_cache=aux_cache,
+            want_depth_hires=bool(depth_hires),
         )
+    from python.train.vehicle_labels import traffic_object_labels
+
+    labels.update(traffic_object_labels(row, brake_light_head=brake_light_head))
     return labels
 
 
@@ -803,6 +1026,10 @@ def scene_to_predict_kwargs(scene: Any, *, ego_speed_mps: float = 0.0) -> dict[s
     curb_valid = _numpy(_field(scene, "curb_valid")).reshape(-1)
     objects = _numpy(_field(scene, "objects"))
     object_class = _numpy(_field(scene, "object_class"))
+    if object_class.ndim >= 2 and int(object_class.shape[-1]) != len(OBJECT_CLASSES):
+        raise ObjectClassCountError(
+            _object_class_message(int(object_class.shape[-1]) * N_OBJECTS, "scene output")
+        )
     object_valid = _numpy(_field(scene, "object_valid")).reshape(-1)
     signs = _numpy(_field(scene, "signs"))
     sign_class = _field(scene, "sign_class")
@@ -973,8 +1200,12 @@ class ScenePrediction:
     ctl_brake: Any = None
     # Training-only aux / road_edge (never default ONNX outputs).
     aux_depth: Any = None
+    # depth_hires only: (B, 1, 48, 64) far/sky logit beside the 48x64 aux_depth.
+    aux_depth_far: Any = None
     aux_sem_logits: Any = None
     road_edge: Any = None
+    # Training-only stop-line scalar (y_m, valid). Not an ONNX output.
+    stop_line: Any = None
 
     def as_dict(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in OUTPUT_FIELDS}
@@ -1027,7 +1258,12 @@ def _lane_gt_parts(
     goal = target["lane_gt"].to(device=device, dtype=dtype).reshape(-1, LANE_GT_DIM)
     mask = target["lane_gt_valid"].to(device=device, dtype=dtype).reshape(-1, LANE_GT_DIM)
     conf = pred_v[:, -1].clamp(1e-6, 1.0 - 1e-6)
-    bce = functional.binary_cross_entropy(conf, goal[:, -1])
+    if "driving_target_valid" in target:
+        drive_valid = target["driving_target_valid"].to(device=device, dtype=dtype).reshape(-1)
+        bce_per = functional.binary_cross_entropy(conf, goal[:, -1], reduction="none") * drive_valid
+        bce = bce_per.sum() / drive_valid.sum().clamp(min=1.0)
+    else:
+        bce = functional.binary_cross_entropy(conf, goal[:, -1])
     values = torch.nan_to_num(pred_v[:, :-1], nan=0.0)
     goal_v = torch.nan_to_num(goal[:, :-1], nan=0.0)
     value_mask = mask[:, :-1]
@@ -1138,12 +1374,56 @@ class LaneGtCoverage:
 
 
 def head_names(heads: tuple[str, ...] | list[str] | None) -> frozenset[str]:
-    """Which scene heads contribute loss. Empty means every head."""
+    """Which scene heads contribute loss. ``None`` means every default head.
+
+    An empty tuple or list trains none of the named scene heads (``aux_depth`` /
+    ``aux_sem`` still pull when their weights are > 0). Used by ``--recipe trainer2``
+    stage 1 (depth/sem only).
+    """
     from python.train.cam_strip import parse_heads
 
-    if not heads:
+    if heads is None:
         return frozenset(HEAD_NAMES)
+    if len(tuple(heads)) == 0:
+        return frozenset()
     return frozenset(parse_heads(",".join(str(name) for name in heads)))
+
+
+def resolve_train_heads(
+    text: str | None,
+    sem_classes: Mapping[str, Any] | None = None,
+    *,
+    allowlist: frozenset[str] | None = None,
+) -> tuple[str, ...]:
+    """Loss heads for a ``--heads`` string.
+
+    ``ctl`` and ``road_edge`` are included only when named. An empty string
+    trains every default head except ``curbs``. A palette name on
+    ``CURB_NAME_ALLOWLIST`` does not put ``curbs`` back: no labeler sets
+    ``curb_valid`` from that class id, and an all-zero mask must not be the
+    BCE target for ticks that were never labeled.
+
+    An explicit ``curbs`` (``--heads curbs`` or ``lane_gt,curbs``) raises
+    ``ValueError`` until a labeler sets ``curb_valid`` from a
+    ``CURB_NAME_ALLOWLIST`` class id. A name match is not that labeler, so
+    the zero mask is not a BCE target for "never a curb".
+    """
+    from python.train.cam_strip import parse_heads
+
+    names = parse_heads(text)
+    explicit = bool(str(text or "").strip())
+    if explicit and "curbs" in names:
+        confirmed = confirmed_curb_names(sem_classes, allowlist=allowlist)
+        matched = ", ".join(confirmed) if confirmed else "none"
+        raise ValueError(
+            "refusing --heads curbs until a labeler sets curb_valid from a "
+            f"CURB_NAME_ALLOWLIST class id (match: {matched})"
+        )
+    # Empty --heads never restores curbs on a name match. There is no labeler
+    # that writes curb_valid from the allowlisted class id.
+    if not explicit:
+        names = tuple(name for name in names if name != "curbs")
+    return names
 
 
 def _ctl_loss(pred: Any, goal: Any, valid: Any, kind: str = "huber") -> Any:
@@ -1235,6 +1515,16 @@ def _scene_loss_body(
             curb_points = curb_points + functional.smooth_l1_loss(pred.curbs[curb_on].float(), gt_curbs[curb_on])
 
     if "objects" in wanted:
+        # Size is not supervised. Traffic rows also pass object_feat_keep,
+        # which zeros partial and unseen_s. x, y, yaw, and speed still train.
+        if "object_feat_keep" in target:
+            feature_keep = target["object_feat_keep"].to(device=device, dtype=dtype)
+        else:
+            feature_keep = torch.as_tensor(
+                object_feature_keep(int(pred.objects.shape[-1])),
+                device=device,
+                dtype=dtype,
+            )
         obj_points, classes, obj_valid = _match_continuous(
             functional,
             pred.objects,
@@ -1250,6 +1540,7 @@ def _scene_loss_body(
             state_logits=None,
             gt_state=None,
             lamps=None,
+            feature_keep=feature_keep,
         )
     if "signs" in wanted:
         sign_points, classes, sign_valid, lamps = _match_continuous(
@@ -1287,7 +1578,7 @@ def _scene_loss_body(
         ctl_term = zero.clone()
     # A lane-only run (with or without ctl) must not backprop the other heads.
     # Those zeros are fresh tensors, not a slice of the polyline or the match loss.
-    if wanted - {"ctl", "road_edge"} == frozenset({"lane_gt"}):
+    if wanted - {"ctl", "road_edge", "stop_line"} == frozenset({"lane_gt"}):
         points = zero.detach().clone()
         classes = zero.detach().clone()
         lamps = zero.detach().clone()
@@ -1307,35 +1598,62 @@ def _scene_loss_body(
             diff = functional.smooth_l1_loss(pred_re, torch.nan_to_num(goal_re, nan=0.0), reduction="none")
             road_edge_term = (diff * mask_re).sum() / mask_re.sum().clamp(min=1.0)
         total = total + float(road_edge_weight) * road_edge_term
+    # stop_line: training-only (y_m, valid). Mask 0 (missing sidecar or a mask
+    # bar) adds nothing. Not an OUTPUT_FIELDS entry.
+    stop_line_term = zero.clone()
+    if (
+        "stop_line" in wanted
+        and getattr(pred, "stop_line", None) is not None
+        and "stop_line" in target
+        and "stop_line_valid" in target
+    ):
+        from python.train.intersection_labels import stop_line_loss
+
+        stop_line_term = stop_line_loss(pred.stop_line, target["stop_line"], target["stop_line_valid"])
+        total = total + stop_line_term
     # Dense aux (depth/sem): weight 0 keeps default totals identical.
     aux_depth_term = zero.clone()
     aux_sem_term = zero.clone()
     if float(aux_depth_weight) > 0.0 and getattr(pred, "aux_depth", None) is not None and "aux_depth" in target and "aux_depth_valid" in target:
         from python.train.sensor_aux import AuxTargetError
 
-        pd = pred.aux_depth.to(device=device, dtype=dtype)
-        gd = target["aux_depth"].to(device=device, dtype=dtype)
-        md = target["aux_depth_valid"].to(device=device, dtype=dtype)
-        # Depth head is N1HW. _prediction_at drops N, leaving 1HW.
-        # Labeler targets are HW (or NHW when stacked). Align all three to NHW.
-        if pd.dim() >= 3 and pd.shape[-3] == 1:
-            pd = pd.squeeze(-3)
-        if gd.dim() >= 3 and gd.shape[-3] == 1:
-            gd = gd.squeeze(-3)
-        if md.dim() >= 3 and md.shape[-3] == 1:
-            md = md.squeeze(-3)
-        if pd.dim() == 2:
-            pd = pd.unsqueeze(0)
-        if gd.dim() == 2:
-            gd = gd.unsqueeze(0)
-        if md.dim() == 2:
-            md = md.unsqueeze(0)
-        if tuple(pd.shape) != tuple(gd.shape) or tuple(pd.shape) != tuple(md.shape):
-            raise AuxTargetError(
-                f"aux_depth shape mismatch pred={tuple(pd.shape)} goal={tuple(gd.shape)} mask={tuple(md.shape)}"
-            )
-        if bool((md > 0.5).any()):
-            aux_depth_term = (functional.smooth_l1_loss(pd, gd, reduction="none") * md).sum() / md.sum().clamp(min=1.0)
+        if getattr(pred, "aux_depth_far", None) is not None:
+            # depth_hires: log-metre smooth-L1 on valid cells + far/sky BCE (python/train/depth_hires.py).
+            from python.train.depth_hires import depth_hires_loss
+
+            if "aux_depth_far" not in target or "aux_depth_far_valid" not in target:
+                raise AuxTargetError("depth_hires prediction needs aux_depth_far / aux_depth_far_valid targets")
+            try:
+                depth_part, far_part = depth_hires_loss(
+                    pred.aux_depth.to(device=device, dtype=dtype), pred.aux_depth_far.to(device=device, dtype=dtype), target
+                )
+            except ValueError as exc:
+                raise AuxTargetError(str(exc)) from exc
+            aux_depth_term = depth_part + far_part
+        else:
+            pd = pred.aux_depth.to(device=device, dtype=dtype)
+            gd = target["aux_depth"].to(device=device, dtype=dtype)
+            md = target["aux_depth_valid"].to(device=device, dtype=dtype)
+            # Depth head is N1HW. _prediction_at drops N, leaving 1HW.
+            # Labeler targets are HW (or NHW when stacked). Align all three to NHW.
+            if pd.dim() >= 3 and pd.shape[-3] == 1:
+                pd = pd.squeeze(-3)
+            if gd.dim() >= 3 and gd.shape[-3] == 1:
+                gd = gd.squeeze(-3)
+            if md.dim() >= 3 and md.shape[-3] == 1:
+                md = md.squeeze(-3)
+            if pd.dim() == 2:
+                pd = pd.unsqueeze(0)
+            if gd.dim() == 2:
+                gd = gd.unsqueeze(0)
+            if md.dim() == 2:
+                md = md.unsqueeze(0)
+            if tuple(pd.shape) != tuple(gd.shape) or tuple(pd.shape) != tuple(md.shape):
+                raise AuxTargetError(
+                    f"aux_depth shape mismatch pred={tuple(pd.shape)} goal={tuple(gd.shape)} mask={tuple(md.shape)}"
+                )
+            if bool((md > 0.5).any()):
+                aux_depth_term = (functional.smooth_l1_loss(pd, gd, reduction="none") * md).sum() / md.sum().clamp(min=1.0)
         total = total + float(aux_depth_weight) * aux_depth_term
     if float(aux_sem_weight) > 0.0 and getattr(pred, "aux_sem_logits", None) is not None and "aux_sem" in target and "aux_sem_valid" in target:
         from python.train.sensor_aux import AuxTargetError
@@ -1372,6 +1690,7 @@ def _scene_loss_body(
         # Always present; 0 unless the ctl head is on. Not in LOSS_TERMS.
         "ctl": ctl_term,
         "road_edge": road_edge_term,
+        "stop_line": stop_line_term,
         "aux_depth": aux_depth_term,
         "aux_sem": aux_sem_term,
         "total": total,
@@ -1400,6 +1719,7 @@ def _match_continuous(
     state_logits: Any,
     gt_state: Any,
     lamps: Any,
+    feature_keep: Any = None,
 ) -> tuple[Any, Any, Any] | tuple[Any, Any, Any, Any]:
     if torch is None:
         raise ImportError("PyTorch is not installed")
@@ -1418,10 +1738,32 @@ def _match_continuous(
         local_g = torch.tensor([g for _p, g in pairs], device=device, dtype=torch.long)
         gt_i = gt_on[local_g]
         target_valid[pred_i] = 1
-        points = points + functional.smooth_l1_loss(pred_cont[pred_i].float(), gt_cont[gt_i].float())
+        pred_f = pred_cont[pred_i].float()
+        gt_f = gt_cont[gt_i].float()
+        if feature_keep is None:
+            points = points + functional.smooth_l1_loss(pred_f, gt_f)
+        else:
+            per = functional.smooth_l1_loss(pred_f, gt_f, reduction="none")
+            keep = feature_keep.to(device=per.device, dtype=per.dtype)
+            if keep.ndim == 1:
+                keep = keep.reshape(1, -1)
+                per = per * keep
+                denom = keep.sum() * per.shape[0]
+            else:
+                # (slot, feature) mask, indexed by the matched ground-truth slot.
+                keep = keep[gt_i]
+                per = per * keep
+                denom = keep.sum()
+            points = points + per.sum() / denom.clamp(min=1.0)
         classes = classes + functional.cross_entropy(pred_class[pred_i].float(), gt_class[gt_i])
         if state_logits is not None and gt_state is not None and lamps is not None:
-            lamps = lamps + functional.cross_entropy(state_logits[pred_i].float(), gt_state[gt_i])
+            # LAMP_STATES[0] is unknown. Lamp CE is only red / yellow / green.
+            # The sign stays valid so position loss still runs.
+            known = gt_state[gt_i] > 0
+            if bool(known.any()):
+                lamps = lamps + functional.cross_entropy(
+                    state_logits[pred_i][known].float(), gt_state[gt_i][known]
+                )
     valid = valid + bce(pred_valid, target_valid)
     if lamps is None:
         return points, classes, valid
@@ -1475,10 +1817,11 @@ if torch is not None:
         still changes the vector.
         """
 
-        def __init__(self) -> None:
+        def __init__(self, channels: tuple[int, ...] | None = None) -> None:
             super().__init__()
             layers: list[nn.Module] = []
-            for kind, left, right in stem_spec():
+            spec = stem_spec() if channels is None else stem_spec(channels)
+            for kind, left, right in spec:
                 if kind == "conv":
                     layers.append(nn.Conv2d(left, right, kernel_size=3, stride=2, padding=1, bias=True))
                 elif kind == "groupnorm":
@@ -1488,7 +1831,8 @@ if torch is not None:
                 else:
                     raise RuntimeError(f"stem has no {kind} layer")
             self.conv = nn.Sequential(*layers)
-            self.fc = nn.Linear(STEM_CHANNELS[-1] * HORIZ_BINS, SECTOR_FEAT)
+            self.out_channels = STEM_CHANNELS[-1] if channels is None else int(tuple(channels)[-1])
+            self.fc = nn.Linear(self.out_channels * HORIZ_BINS, SECTOR_FEAT)
 
         def features(self, x: Any) -> Any:
             """Spatial stem map (C x H x W) before the sector token pool."""
@@ -1516,6 +1860,13 @@ if torch is not None:
             cond_dim: int = 0,
             aux_sensors: bool = False,
             road_edge: bool = False,
+            stop_line: bool = False,
+            route_cond: bool = False,
+            *,
+            depth_hires: bool = False,
+            stem_channels: tuple[int, ...] | None = None,
+            gru_hidden: int | None = None,
+            preset: str = "small",
         ) -> None:
             super().__init__()
             from python.data.cam_hold import CAM_AGE_N
@@ -1544,15 +1895,17 @@ if torch is not None:
             if self.ctl:
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams)) + f":ctl=3x{CTL_K}"
                 self.pause_arch = arch + (f":cond={self.cond_dim}" if self.cond_dim else "")
-            self.stem = SharedStem()
+            self.preset = str(preset or "small")
+            self.gru_hidden = GRU_HIDDEN if gru_hidden is None else int(gru_hidden)
+            self.stem = SharedStem() if stem_channels is None else SharedStem(tuple(int(c) for c in stem_channels))
             # The dropped tensor is the GRU input. ``state.h`` is not dropped.
             self.gru_in_drop = nn.Dropout(p=GRU_IN_DROPOUT)
-            self.gru = nn.GRU(self.token_dim + 1, GRU_HIDDEN, num_layers=1, batch_first=True)
+            self.gru = nn.GRU(self.token_dim + 1, self.gru_hidden, num_layers=1, batch_first=True)
             # Eight cameras make a 512-d token, the same width as the GRU.
             # A subset is narrower. The skip has to land in hidden space or
             # ``gru_out + residual`` raises before the first step.
-            self.skip = None if self.token_dim == GRU_HIDDEN else nn.Linear(self.token_dim, GRU_HIDDEN)
-            hidden = GRU_HIDDEN
+            self.skip = None if self.token_dim == self.gru_hidden else nn.Linear(self.token_dim, self.gru_hidden)
+            hidden = self.gru_hidden
             for name, out in scene_head_sizes():
                 setattr(self, name, nn.Linear(hidden, out))
             if self.ctl:
@@ -1565,16 +1918,48 @@ if torch is not None:
             self.aux_h = int(AUX_H)
             self.aux_w = int(AUX_W)
             self.sem_class_max = int(SEM_CLASS_MAX)
+            # Trainer 2.0 Reality View: a 48x64 depth + far FPN decoder replaces the
+            # 1x1 12x16 depth head. Needs aux_sensors (--aux-depth). Off by default.
+            self.depth_hires = bool(depth_hires)
+            if self.depth_hires and not self.aux_sensors:
+                raise ValueError("depth_hires needs aux_sensors (--aux-depth)")
             if self.aux_sensors:
-                cin = int(STEM_CHANNELS[-1])
-                self.aux_depth_head = nn.Conv2d(cin, 1, kernel_size=1, bias=True)
+                cin = int(getattr(self.stem, "out_channels", STEM_CHANNELS[-1]))
+                if self.depth_hires:
+                    from python.train.depth_hires import ARCH_TOKEN, build_depth_hires_head
+
+                    stage_channels = tuple(int(m.out_channels) for m in self.stem.conv if isinstance(m, nn.Conv2d))
+                    self.depth_hires_head = build_depth_hires_head(stage_channels)
+                else:
+                    self.aux_depth_head = nn.Conv2d(cin, 1, kernel_size=1, bias=True)
                 self.aux_sem_head = nn.Conv2d(cin, self.sem_class_max, kernel_size=1, bias=True)
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":aux={self.aux_h}x{self.aux_w}"
+                if self.depth_hires:
+                    self.pause_arch += ARCH_TOKEN
             if self.road_edge:
                 self.road_edge_head = nn.Linear(hidden, int(ROAD_EDGE_DIM))
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":road_edge={int(ROAD_EDGE_DIM)}"
+            # Training-only (y_m, valid). Off unless --heads names stop_line.
+            # Not exported: _OnnxScene returns OUTPUT_FIELDS only.
+            self.stop_line = bool(stop_line)
+            if self.stop_line:
+                self.stop_line_head = nn.Linear(hidden, 2)
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                self.pause_arch = arch + ":stop_line=2"
+            # --route-cond: additive nav-command embedding. Off by default so
+            # old checkpoints load unchanged. This is not --ctl-cond.
+            self.route_cond = bool(route_cond)
+            if self.route_cond:
+                from python.train.route_cond import ROUTE_COND_DIM
+
+                self.route_proj = nn.Linear(int(ROUTE_COND_DIM), hidden)
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                self.pause_arch = arch + f":route_cond={int(ROUTE_COND_DIM)}"
+            if self.preset not in ("", "small"):
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                self.pause_arch = arch + f":preset={self.preset}"
 
         def initial_state(self, device: Any = None, dtype: Any = None, batch: int = 1) -> SceneState:
             device = device or torch.device("cpu")
@@ -1582,13 +1967,13 @@ if torch is not None:
             width = max(1, int(batch))
             empty_age = float(RESIDUAL_S) + 1.0
             return SceneState(
-                h=torch.zeros(1, width, GRU_HIDDEN, device=device, dtype=dtype),
+                h=torch.zeros(1, width, self.gru_hidden, device=device, dtype=dtype),
                 tokens=torch.zeros(width, RESIDUAL_TOKENS, self.token_dim, device=device, dtype=dtype),
                 mask=torch.full((width, RESIDUAL_TOKENS), empty_age, device=device, dtype=dtype),
             )
 
         def forward(
-            self, strip: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None
+            self, strip: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None, route: Any = None
         ) -> tuple[ScenePrediction, SceneState]:
             """One strip, seconds since the previous strip, and the GRU state.
 
@@ -1598,20 +1983,100 @@ if torch is not None:
             ``cond_dim`` net needs ``cond`` (``ctl_targets.COND_FIELDS``).
             """
             image = _strip_nchw(strip, width=self.canvas_w, height=self.canvas_h)
-            pred, new_state = self._forward_batched(image, dt, state, ages, cond)
+            pred, new_state = self._forward_batched(image, dt, state, ages, cond, route)
             return _prediction_at(pred, 0), new_state
 
         def forward_batch(
-            self, strip: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None
+            self, strip: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None, route: Any = None
         ) -> tuple[ScenePrediction, SceneState]:
             """Several strips in one step. Outputs keep the batch dimension."""
             image = _strip_nchw(strip, allow_batch=True, width=self.canvas_w, height=self.canvas_h)
-            return self._forward_batched(image, dt, state, ages, cond)
+            return self._forward_batched(image, dt, state, ages, cond, route)
+
+        def forward_window(
+            self,
+            strips: Any,
+            dts: Any,
+            state: SceneState,
+            ages: Any = None,
+            cond: Any = None,
+            route: Any = None,
+        ) -> tuple[ScenePrediction, SceneState, SceneState]:
+            """One stem launch and one GRU over T ticks.
+
+            ``strips`` is (B, T, H, W, 3) or (B, T, 3, H, W). Predictions are
+            flattened to batch ``B*T`` in row-major order (tick t of window b
+            is index ``b * T + t``). Returns ``(pred, end_state, end_state)``
+            so callers that used to keep a mid-window stride mark can take the
+            final state when every train window starts from a reset.
+
+            Dropout uses a fresh train-mode mask per tick (``GRU_IN_DROPOUT``),
+            matching T separate ``forward_batch`` calls. A single (B, T, D)
+            dropout would be a different regularizer. Eval and
+            ``gru_in_drop.p = 0`` match the loop as well.
+            """
+            if not torch.is_tensor(strips):
+                strips = torch.from_numpy(np.ascontiguousarray(strips))
+            if strips.dim() != 5:
+                raise ValueError(f"window strips must be B,T,H,W,C or B,T,C,H,W, got {tuple(strips.shape)}")
+            if int(strips.shape[-1]) == 3:
+                batch, ticks = int(strips.shape[0]), int(strips.shape[1])
+                flat = strips.reshape(batch * ticks, *strips.shape[2:])
+            elif int(strips.shape[2]) == 3:
+                batch, ticks = int(strips.shape[0]), int(strips.shape[1])
+                flat = strips.reshape(batch * ticks, *strips.shape[2:])
+            else:
+                raise ValueError(f"window strips must have 3 channels, got {tuple(strips.shape)}")
+            image = _strip_nchw(flat, allow_batch=True, width=self.canvas_w, height=self.canvas_h)
+            if ticks < 1:
+                raise ValueError("forward_window needs T >= 1")
+            cond = _window_cond(self, cond, image, batch, ticks)
+            ages_col = _window_ages(self, ages, image, batch, ticks)
+            route = _window_route(self, route, image, batch, ticks)
+            state = _state_on(state, image[:batch] if batch > 0 else image)
+            token, main_feat = self._encode(image)
+            token = token.reshape(batch, ticks, 1, token.shape[-1]).squeeze(2)
+            if self.cam_age:
+                token = torch.cat([token, ages_col], dim=-1)
+            elif ages is not None:
+                raise ValueError("this scene net has no cam-age input; ages were given")
+            if not torch.is_tensor(dts):
+                dts = torch.as_tensor(np.asarray(dts, dtype=np.float32))
+            dts = dts.to(device=image.device, dtype=image.dtype).reshape(batch, ticks)
+            dropped = torch.stack(
+                [self.gru_in_drop(token[:, tick]) for tick in range(ticks)],
+                dim=1,
+            )
+            gru_in = torch.cat([dropped, dts.unsqueeze(-1)], dim=-1)
+            gru_out, h_new = self.gru(gru_in, state.h)
+            tokens_ring = state.tokens
+            mask_ring = state.mask
+            feats = []
+            zeros = torch.zeros(batch, 1, device=image.device, dtype=image.dtype)
+            for tick in range(ticks):
+                dt_col = dts[:, tick].reshape(batch, 1)
+                aged = mask_ring + dt_col
+                mask_ring = torch.cat([aged[:, 1:], zeros], dim=1)
+                tokens_ring = torch.cat([tokens_ring[:, 1:], token[:, tick : tick + 1]], dim=1)
+                in_span = (mask_ring <= float(RESIDUAL_S)).to(dtype=image.dtype)
+                denom = in_span.sum(dim=1, keepdim=True).clamp(min=1.0)
+                residual = (tokens_ring * in_span.unsqueeze(-1)).sum(dim=1) / denom
+                if self.skip is not None:
+                    residual = self.skip(residual)
+                feats.append(gru_out[:, tick, :] + residual)
+            feat = torch.stack(feats, dim=1).reshape(batch * ticks, -1)
+            feat = _apply_route(self, feat, route)
+            pred = _heads_batch(self, feat, cond)
+            if bool(getattr(self, "aux_sensors", False)) and main_feat is not None:
+                _aux_dense(self, main_feat, pred)
+            end_state = SceneState(h=h_new, tokens=tokens_ring, mask=mask_ring)
+            return pred, end_state, end_state
 
         def _forward_batched(
-            self, image: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None
+            self, image: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None, route: Any = None
         ) -> tuple[ScenePrediction, SceneState]:
             cond = _cond_rows(self, cond, image)
+            route = _route_rows(self, route, image)
             state = _state_on(state, image)
             token, main_feat = self._encode(image)
             if self.cam_age:
@@ -1635,16 +2100,10 @@ if torch is not None:
             if self.skip is not None:
                 residual = self.skip(residual)
             feat = gru_out[:, 0, :] + residual
+            feat = _apply_route(self, feat, route)
             pred = _heads_batch(self, feat, cond)
             if bool(getattr(self, "aux_sensors", False)) and main_feat is not None:
-                import torch.nn.functional as functional
-
-                depth = self.aux_depth_head(main_feat)
-                sem = self.aux_sem_head(main_feat)
-                depth = functional.adaptive_avg_pool2d(depth, (self.aux_h, self.aux_w))
-                sem = functional.adaptive_avg_pool2d(sem, (self.aux_h, self.aux_w))
-                pred.aux_depth = depth
-                pred.aux_sem_logits = sem
+                _aux_dense(self, main_feat, pred)
             return pred, SceneState(h=h_new, tokens=new_tokens, mask=new_mask)
 
         def _encode(self, image: Any) -> Any:
@@ -1669,12 +2128,33 @@ if torch is not None:
                     narrow = 256 if self.scale >= 0.999 else max(1, int(round(256 * self.scale)))
                     crop = _letterbox_wide(crop, self.canvas_h, narrow)
                 if bool(getattr(self, "aux_sensors", False)) and str(sec.cam_id) == "main":
-                    feat_map = self.stem.features(crop)
+                    if bool(getattr(self, "depth_hires", False)):
+                        from python.train.depth_hires import stem_pyramid
+
+                        # Same ops as stem.features; every stage kept for the decoder.
+                        main_feat = stem_pyramid(self.stem, crop)
+                        feat_map = main_feat[-1]
+                    else:
+                        feat_map = self.stem.features(crop)
+                        main_feat = feat_map
                     parts.append(self.stem.embed(feat_map))
-                    main_feat = feat_map
                 else:
                     parts.append(self.stem(crop))
             return torch.cat(parts, dim=-1).unsqueeze(1), main_feat
+
+    def _aux_dense(net: SceneNet, main_feat: Any, pred: ScenePrediction) -> None:
+        """Training-only dense heads on the main-sector stem: depth (12x16, or 48x64 + far) and 12x16 sem."""
+        import torch.nn.functional as functional
+
+        if bool(getattr(net, "depth_hires", False)):
+            depth, far = net.depth_hires_head(main_feat)
+            pred.aux_depth = depth
+            pred.aux_depth_far = far
+            top = main_feat[-1]
+        else:
+            top = main_feat
+            pred.aux_depth = functional.adaptive_avg_pool2d(net.aux_depth_head(top), (net.aux_h, net.aux_w))
+        pred.aux_sem_logits = functional.adaptive_avg_pool2d(net.aux_sem_head(top), (net.aux_h, net.aux_w))
 
     def _lane_gt_output(net: SceneNet, feat: Any) -> Any:
         raw = net.lane_gt_head(feat)
@@ -1685,6 +2165,58 @@ if torch is not None:
         if not bool(getattr(net, "road_edge", False)):
             return None
         return net.road_edge_head(feat)
+
+    def _stop_line_output(net: SceneNet, feat: Any) -> Any:
+        """``(B, 2)`` metres and a valid probability. None when the head is off."""
+        if not bool(getattr(net, "stop_line", False)):
+            return None
+        raw = net.stop_line_head(feat)
+        return torch.cat([raw[..., :1], torch.sigmoid(raw[..., 1:])], dim=-1)
+
+    def _apply_route(net: SceneNet, feat: Any, route: Any) -> Any:
+        if not bool(getattr(net, "route_cond", False)):
+            return feat
+        return feat + net.route_proj(route)
+
+    def _route_rows(net: SceneNet, route: Any, image: Any) -> Any:
+        """``(B, 5)`` nav command, or None when the net has no route input. Missing route is follow."""
+        if not bool(getattr(net, "route_cond", False)):
+            if route is not None:
+                raise ValueError("this scene net has no route-cond input; route was given")
+            return None
+        from python.train.route_cond import ROUTE_COND_DIM, encode_route
+
+        dim = int(ROUTE_COND_DIM)
+        width = int(image.shape[0])
+        if route is None:
+            follow = encode_route("follow", None)
+            route = torch.as_tensor(follow, device=image.device, dtype=image.dtype).reshape(1, dim)
+            return route.expand(width, dim).contiguous()
+        if not torch.is_tensor(route):
+            route = torch.as_tensor(np.asarray(route, dtype=np.float32))
+        route = route.to(device=image.device, dtype=image.dtype).reshape(-1, dim)
+        if int(route.shape[0]) == 1 and width != 1:
+            route = route.expand(width, dim)
+        if int(route.shape[0]) != width:
+            raise ValueError(f"route batch {int(route.shape[0])} does not match strips {width}")
+        return route
+
+    def _window_route(net: SceneNet, route: Any, image: Any, batch: int, ticks: int) -> Any:
+        if not bool(getattr(net, "route_cond", False)):
+            if route is not None:
+                raise ValueError("this scene net has no route-cond input; route was given")
+            return None
+        from python.train.route_cond import ROUTE_COND_DIM, encode_route
+
+        dim = int(ROUTE_COND_DIM)
+        if route is None:
+            follow = encode_route("follow", None)
+            route = torch.as_tensor(follow, device=image.device, dtype=image.dtype).reshape(1, 1, dim)
+            return route.expand(batch, ticks, dim).reshape(batch * ticks, dim).contiguous()
+        if not torch.is_tensor(route):
+            route = torch.as_tensor(np.asarray(route, dtype=np.float32))
+        route = route.to(device=image.device, dtype=image.dtype).reshape(batch, ticks, dim)
+        return route.reshape(batch * ticks, dim)
 
     def _cond_rows(net: SceneNet, cond: Any, image: Any) -> Any:
         """``(B, cond_dim)`` on the image's device, or None for a net without cond. Missing cond is an error."""
@@ -1719,6 +2251,7 @@ if torch is not None:
             sign_valid=torch.sigmoid(net.sign_valid_head(feat)).view(width, N_SIGNS),
             lane_gt=_lane_gt_output(net, feat),
             road_edge=_road_edge_output(net, feat),
+            stop_line=_stop_line_output(net, feat),
             **_ctl_outputs(net, feat, cond),
         )
 
@@ -1741,7 +2274,7 @@ if torch is not None:
 
     def _prediction_at(pred: ScenePrediction, index: int) -> ScenePrediction:
         extra = {name: getattr(pred, name)[index] for name in CTL_OUTPUT_FIELDS if getattr(pred, name) is not None}
-        for name in ("aux_depth", "aux_sem_logits", "road_edge"):
+        for name in ("aux_depth", "aux_depth_far", "aux_sem_logits", "road_edge", "stop_line"):
             value = getattr(pred, name, None)
             if value is not None:
                 extra[name] = value[index]
@@ -1787,6 +2320,35 @@ if torch is not None:
             if float(strip.detach().max()) > 1.5:
                 strip = strip / 255.0
         return strip
+
+    def _window_ages(net: SceneNet, ages: Any, image: Any, batch: int, ticks: int) -> Any:
+        """``(B, T, 8)`` ages, or None when the net has no cam-age input."""
+        if not net.cam_age:
+            if ages is not None:
+                raise ValueError("this scene net has no cam-age input; ages were given")
+            return None
+        from python.data.cam_hold import CAM_AGE_N
+
+        if ages is None:
+            raise ValueError("this scene net was trained with --cam-age and needs the 8 per-camera ages")
+        if not torch.is_tensor(ages):
+            ages = torch.as_tensor(np.asarray(ages, dtype=np.float32))
+        ages = ages.to(device=image.device, dtype=image.dtype).reshape(batch, ticks, CAM_AGE_N)
+        return ages
+
+    def _window_cond(net: SceneNet, cond: Any, image: Any, batch: int, ticks: int) -> Any:
+        """``(B*T, cond_dim)`` matching flattened window predictions."""
+        dim = int(getattr(net, "cond_dim", 0) or 0)
+        if not dim:
+            if cond is not None:
+                raise ValueError("this scene net has no ctl cond input; cond was given")
+            return None
+        if cond is None:
+            raise ValueError(f"this scene net was trained with --ctl-cond and needs cond ({dim} floats from t-dt)")
+        if not torch.is_tensor(cond):
+            cond = torch.as_tensor(np.asarray(cond, dtype=np.float32))
+        cond = cond.to(device=image.device, dtype=image.dtype).reshape(batch, ticks, dim)
+        return cond.reshape(batch * ticks, dim)
 
     def _ages_column(ages: Any, image: Any) -> Any:
         """``(B, 1, 8)`` ages on the image's device. Missing ages are an error."""
@@ -1844,12 +2406,13 @@ if torch is not None:
             extra = list(extra)
             ages = extra.pop(0) if bool(getattr(self.net, "cam_age", False)) else None
             cond = extra.pop(0) if int(getattr(self.net, "cond_dim", 0) or 0) else None
+            route = extra.pop(0) if bool(getattr(self.net, "route_cond", False)) else None
             if extra:
                 raise ValueError(f"unexpected extra ONNX inputs: {len(extra)}")
-            if ages is None and cond is None:
+            if ages is None and cond is None and route is None:
                 pred, state = self.net(strip, dt, state_in)
             else:
-                pred, state = self.net(strip, dt, state_in, ages, cond)
+                pred, state = self.net(strip, dt, state_in, ages, cond, route)
             fields = tuple(getattr(pred, name) for name in OUTPUT_FIELDS)
             if bool(getattr(self.net, "ctl", False)):
                 fields = fields + tuple(getattr(pred, name).reshape(1, CTL_K) for name in CTL_OUTPUT_FIELDS)
@@ -1869,6 +2432,8 @@ if torch is not None:
             input_names.append("ages")
         if int(getattr(model, "cond_dim", 0) or 0):
             input_names.append("cond")
+        if bool(getattr(model, "route_cond", False)):
+            input_names.append("route")
         export_kwargs = dict(
             input_names=input_names,
             output_names=output_names,
@@ -1941,6 +2506,10 @@ def cpu_export_inputs(net: Any, zeros: Any) -> tuple[Any, tuple[Any, ...]]:
     cond_dim = int(getattr(model, "cond_dim", 0) or 0)
     if cond_dim:
         args = args + (zeros(1, cond_dim, device="cpu"),)
+    if bool(getattr(model, "route_cond", False)):
+        from python.train.route_cond import ROUTE_COND_DIM
+
+        args = args + (zeros(1, int(ROUTE_COND_DIM), device="cpu"),)
     return model, args
 
 

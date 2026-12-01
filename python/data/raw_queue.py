@@ -3,7 +3,10 @@
 Several threads encode lossless PNG. One commit keeps state lines in
 capture order. The queue is bounded by item count and by the bytes of
 the arrays still waiting, so a slow disk does not grow without a limit.
-A full queue drops the tick, counts it, and the caller logs it.
+A full queue drops the tick, counts it, and the caller logs it: the
+capture loop never waits on disk. ``close`` flushes everything still queued;
+``flush_report`` says whether every enqueued tick reached disk, and the
+collector stops with ``writer_failed`` when it did not.
 """
 
 from __future__ import annotations
@@ -38,6 +41,8 @@ class RawWriteQueue:
         self.dropped = 0
         self.enqueued = 0
         self.written = 0
+        self.failed = 0
+        self.error: str | None = None
         self._peak = 0
         self._queued = 0
         self._encoding = 0
@@ -49,6 +54,9 @@ class RawWriteQueue:
         self._next = 1
         self._ready: dict[int, tuple[Any, dict[str, Any], int]] = {}
         self._stops = 0
+        self._closed = False
+        self._close_failed = False
+        self._unflushed = 0
         # Seconds the last encode and the last commit took, and the slowest
         # commit. The collector logs them per tick (ticks.jsonl).
         self._encode_s_last = 0.0
@@ -78,6 +86,8 @@ class RawWriteQueue:
                 arr = np.ascontiguousarray(image)
                 copied[str(cam_id)] = arr
                 nbytes += int(arr.nbytes)
+        if not copied:
+            return True
         with self._lock:
             if self._inflight() >= self.max_depth or self._bytes + nbytes > self.max_bytes:
                 self.dropped += 1
@@ -102,6 +112,8 @@ class RawWriteQueue:
                 "dropped_frames": int(self.dropped),
                 "enqueued": int(self.enqueued),
                 "written": int(self.written),
+                "failed": int(self.failed),
+                "error": self.error,
                 "bytes_written": int(getattr(self.writer, "stored_bytes", 0) or 0),
                 "encode_s_last": round(float(self._encode_s_last), 4),
                 "commit_s_last": round(float(self._commit_s_last), 4),
@@ -113,20 +125,67 @@ class RawWriteQueue:
         deadline = time.monotonic() + max(0.0, float(timeout_s))
         while True:
             with self._lock:
-                idle = self._inflight() == 0 and int(self.written) >= int(self.enqueued)
+                idle = self._inflight() == 0 and int(self.written) + int(self.failed) >= int(self.enqueued)
             if idle:
                 return True
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.01)
 
-    def close(self, timeout_s: float = 120.0) -> None:
+    def close(self, timeout_s: float = 120.0) -> dict[str, Any]:
+        """Flush every queued tick, stop the threads, close the writer. Idempotent.
+
+        Returns ``flush_report()``. It does not raise: the caller checks
+        ``flush_report()["ok"]`` and fails the run loudly (``writer_failed``).
+        Ticks still in flight when ``timeout_s`` runs out count as
+        ``unflushed``; a writer ``close`` error becomes ``error``.
+        """
+        if self._closed:
+            return self.flush_report()
+        self._closed = True
         for _ in self._threads:
             self._q.put(_STOP)
-        deadline = timeout_s
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
         for thread in self._threads:
-            thread.join(timeout=max(0.1, float(deadline)))
-        self._commit.join(timeout=max(0.1, float(deadline)))
+            thread.join(timeout=max(0.1, deadline - time.monotonic()))
+        self._commit.join(timeout=max(0.1, deadline - time.monotonic()))
+        with self._lock:
+            self._unflushed = self._inflight()
+            if self._commit.is_alive() or any(t.is_alive() for t in self._threads):
+                self._unflushed = max(1, self._unflushed)
+        closer = getattr(self.writer, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception as exc:  # noqa: BLE001 — reported, never swallowed silently
+                with self._lock:
+                    if not self.error:
+                        self.error = f"writer close {type(exc).__name__}: {exc}"
+                    self._close_failed = True
+                print(f"collect write failed: writer close {type(exc).__name__}: {exc}", flush=True)
+        return self.flush_report()
+
+    def flush_report(self) -> dict[str, Any]:
+        """``ok`` only when every enqueued tick was written and nothing failed."""
+        with self._lock:
+            unflushed = int(self._unflushed if self._closed else self._inflight())
+            ok = (
+                self.error is None
+                and int(self.failed) == 0
+                and unflushed == 0
+                and not self._close_failed
+                and int(self.written) == int(self.enqueued)
+            )
+            return {
+                "ok": bool(ok),
+                "closed": bool(self._closed),
+                "enqueued": int(self.enqueued),
+                "written": int(self.written),
+                "failed": int(self.failed),
+                "dropped": int(self.dropped),
+                "unflushed": unflushed,
+                "error": self.error,
+            }
 
     def _encode(self) -> None:
         while True:
@@ -146,7 +205,11 @@ class RawWriteQueue:
                     payload: Any = encode_cameras(frames) if self._encoded else frames
                 except Exception as exc:
                     print(f"collect encode failed: {type(exc).__name__}: {exc}", flush=True)
-                    payload = [] if self._encoded else {}
+                    payload = None
+                else:
+                    if self._encoded and not payload:
+                        print("collect encode failed: no camera bytes", flush=True)
+                        payload = None
                 spent = time.monotonic() - began
                 with self._cv:
                     self._encode_s_last = spent
@@ -169,20 +232,29 @@ class RawWriteQueue:
                 self._committing += 1
                 self._next += 1
             began = time.monotonic()
+            ok = False
+            err: str | None = None
             try:
-                try:
-                    if self._encoded:
-                        self.writer.write_encoded(payload, **kwargs)
-                    else:
-                        self.writer.write(payload, **kwargs)
-                except Exception as exc:
-                    print(f"collect write failed: {exc}", flush=True)
-                    raise
-            finally:
-                spent = time.monotonic() - began
-                with self._lock:
-                    self._commit_s_last = spent
-                    self._commit_s_max = max(self._commit_s_max, spent)
-                    self._committing -= 1
-                    self._bytes = max(0, self._bytes - nbytes)
+                if payload is None:
+                    err = "encode failed: no camera bytes"
+                elif self._encoded:
+                    self.writer.write_encoded(payload, **kwargs)
+                    ok = True
+                else:
+                    self.writer.write(payload, **kwargs)
+                    ok = True
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                print(f"collect write failed: {exc}", flush=True)
+            spent = time.monotonic() - began
+            with self._lock:
+                self._commit_s_last = spent
+                self._commit_s_max = max(self._commit_s_max, spent)
+                self._committing -= 1
+                self._bytes = max(0, self._bytes - nbytes)
+                if ok:
                     self.written += 1
+                else:
+                    self.failed += 1
+                    if err and not self.error:
+                        self.error = err

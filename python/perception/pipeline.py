@@ -10,6 +10,7 @@ import numpy as np
 
 from python.perception.cipv import select_cipv
 from python.perception.detect import STATIC_CLASSES
+from python.perception.lane_select import HOUGH_ONLY_TELEMETRY
 from python.perception.lanes import LaneResult, lanes_from_view
 from python.perception.track import IoUTracker
 from python.planning.path_predictor import (
@@ -23,6 +24,35 @@ from python.planning.path_predictor import (
 MAX_SIGNS = 8
 SIGN_KEEP = 8
 SIGN_MATCH_M = 3.0
+
+
+def fuse_planner_cipv(
+    *,
+    plan_aeb: str | None,
+    plan_ttc: float | None,
+    plan_target_v: float | None,
+    plan_stop_reason: str | None,
+    cipv: Any,
+) -> tuple[str | None, float | None, float | None]:
+    """Merge CIPV into the planner's AEB.
+
+    CIPV aeb=brake always wins. A soft planner scene stop (stop_reason set,
+    aeb!=brake) must not silence a signed-closing CIPV hard brake — that was
+    the PR #184 Safety failure when the planner still used abs(speed_mps).
+
+    When the planner has no scene stop (none/yield/missing), CIPV may still
+    fill in a missing lead TTC. plan_stop_reason is kept for callers/tests.
+    """
+    _ = plan_stop_reason  # documented; fuse no longer gates on it
+    ttc = plan_ttc if plan_ttc is not None else getattr(cipv, "ttc_lead", None)
+    aeb = plan_aeb
+    target_v = plan_target_v
+    if getattr(cipv, "aeb", None) == "brake" and aeb != "brake":
+        aeb = "brake"
+        target_v = 0.0
+        if plan_ttc is None:
+            ttc = getattr(cipv, "ttc_lead", None)
+    return aeb, ttc, target_v
 
 
 @dataclass
@@ -48,6 +78,9 @@ class PerceptionOut:
     lane_source: str = "none"
     # Seconds since the windshield/pillar pixels last changed. 0 on a new frame.
     frame_age_s: float = 0.0
+    # Which lane source fed the planner this tick, and why (lane_select).
+    # Flag off: {"mode": "hough", ...}. Never empty, so a fallback is never silent.
+    lane_head: dict[str, Any] = field(default_factory=lambda: dict(HOUGH_ONLY_TELEMETRY))
 
 
 class ModularPerception:
@@ -65,6 +98,9 @@ class ModularPerception:
         self._last_plan: Any = None
         self._last_lanes: LaneResult | None = None
         self._clock = clock  # test-only (scripts/gvd_clock_child.py); None is time.monotonic
+        # --learned-lanes: a lane_select.LearnedLaneSelector. None keeps Hough only.
+        self.lane_selector: Any = None
+        self._lane_head: dict[str, Any] = dict(HOUGH_ONLY_TELEMETRY)
 
     def arm_lane_seed(self) -> None:
         """Drop any center fit before engage. The next pair may seed it.
@@ -105,6 +141,7 @@ class ModularPerception:
         steer_deg: float = 0.0,
         yaw_rate: float = 0.0,
         dt_s: float | None = None,
+        lane_strip: np.ndarray | None = None,
     ) -> PerceptionOut:
         # The wheel is for the override residual and the ego display. The route
         # is predicted from lanes, vehicles, and signs, then followed.
@@ -147,7 +184,14 @@ class ModularPerception:
         pixel_age = 0.0 if fresh else max(0.0, now - self._lane_mono)
         dt = 0.05 if dt_s is None or dt_s <= 0.0 else float(dt_s)
         if fresh or self._last_plan is None:
-            lanes = lanes_from_view(main_bgr, stitch_bgr)
+            if self.lane_selector is not None:
+                # Learned lane head first; Hough only as the reported fallback.
+                selection = self.lane_selector.select(main_bgr, stitch_bgr, strip=lane_strip, dt_s=dt_s)
+                lanes = selection.result
+                self._lane_head = selection.telemetry()
+            else:
+                lanes = lanes_from_view(main_bgr, stitch_bgr)
+                self._lane_head = dict(HOUGH_ONLY_TELEMETRY)
             self._last_lanes = lanes
         else:
             # Same windshield and pillar pixels. Do not treat the old fit as a
@@ -205,12 +249,13 @@ class ModularPerception:
         cipv_id = plan.cipv_id
         if cipv_id is None and cipv.track is not None:
             cipv_id = cipv.track.get("id")
-        ttc = plan.ttc_lead if plan.ttc_lead is not None else cipv.ttc_lead
-        aeb = plan.aeb
-        target_v = plan.target_v
-        if cipv.aeb == "brake" and aeb != "brake":
-            aeb = "brake"
-            target_v = 0.0
+        aeb, ttc, target_v = fuse_planner_cipv(
+            plan_aeb=plan.aeb,
+            plan_ttc=plan.ttc_lead,
+            plan_target_v=plan.target_v,
+            plan_stop_reason=plan.stop_reason,
+            cipv=cipv,
+        )
         missing = list(self.missing)
         if main_bgr is None:
             missing.append("cam_main_frame")
@@ -261,6 +306,7 @@ class ModularPerception:
             detector_name=self.detector.name,
             lane_source=plan.lane_source,
             frame_age_s=frame_age_s,
+            lane_head=dict(self._lane_head),
         )
 
 

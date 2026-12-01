@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import functools
+import json
+import math
 import os
 import sys
 import time
@@ -25,8 +27,6 @@ from python.control.actuate import (
     make_actuator,
     read_ego_feedback,
     read_electrics_inputs,
-    BotEngage,
-    read_engage_flag,
     soft_esc_state_write_due,
     soft_esc_state_write_mark,
     soft_esc_state_write_skips,
@@ -34,8 +34,10 @@ from python.control.actuate import (
     release_command,
     stop_command,
     write_engage_flag,
+    latch_aeb_park_hold,
 )
 from python.control.ego_speed import UNKNOWN_EGO_REASONS, engage_gate, resolve_ego
+from python.control.engage_io import BotEngage, read_engage_flag  # #143: OFF while a disengage is pending
 from python.sensors.tech import (
     VehicleData,
     apply_nav_missing,
@@ -45,6 +47,7 @@ from python.sensors.tech import (
     run_probe,
 )
 from python.sensors.extras import ExtraSensors, load_sensors_config, nav_hint_from_bundle, write_sensors_snapshot
+from python.sensors.route_intent import Graph, intent_from_pose, merge_nav_intent
 from python.viz.foxglove_bridge import FoxgloveBridge
 from python.control.e2e import make_e2e
 from python.control.override import (
@@ -55,6 +58,11 @@ from python.control.override import (
 from python.control.echo_link import MIN_MOD_VERSION, STATUS_OUTDATED, EchoGate, SessionEcho, outdated_message
 from python.data.record import ClipRecorder, choose_encoder
 from python.perception.pipeline import ModularPerception
+from python.perception.lane_select import (
+    build_lane_selector,
+    lane_strip_for,
+    log_lane_head_change,
+)
 from python.perception.stitch360 import stitch_frames
 from python.perception.road_model import lanes_ext_for_live, road_edges
 from python.viz.debug_draw import cabin_drive_word
@@ -73,7 +81,7 @@ from python.viz.nerd import image_point_from_window_mouse
 # the supervisor only needs torch-free helpers here. The scene runtime is imported lazily below.
 from python.train.scene_live import SCENE_SHAPE_HOLD, live_strip_fields
 from python.viz.stage import drawn_lane_records
-from python.sensors.cameras import CAM_IDS, CamHealth, bundle_tick_frames
+from python.sensors.cameras import CAM_IDS, CamHealth, CameraFrameBundle, bundle_tick_frames
 from python.runtime.debug_opts import apply_to_command, apply_to_perception
 from python.runtime.hw_probe import ema_hz, gpu_vram_used_gb, probe, refuse_live_start, unique_frame_hz_inst
 from python.runtime.models import ModelRuntime
@@ -89,6 +97,21 @@ from python.runtime.state_io import (
 )
 from python.runtime.paths import bus_identity
 from python.sensors.cameras import camera_ge_socket_busy, make_backend, resolve_backend_name
+from python.sensors.frame_slot import (
+    AgeWindow,
+    CapturePump,
+    LatestFrameSlot,
+    bundle_frame_age_s,
+    format_latency_line,
+    process_rss_mb,
+)
+from python.runtime.frame_gate import (
+    DEFAULT_MAX_FRAME_AGE_MS,
+    STALE_CAPTION,
+    frame_is_stale,
+    gate_drive_command,
+    require_max_frame_age_ms,
+)
 from python.sensors.live_hold import (
     RespawnWatch,
     StaleEgo,
@@ -102,6 +125,7 @@ from python.sensors.live_hold import (
 from python.data.cam_hold import CAM_AGE_ORDER
 from python.viz.monitors import place_opencv_window
 from python.viz.stage import STAGE_W, STAGE_H, VizUI, render_stage, smoke
+from python.viz.view_select import ViewChoice, render_main_view, resolve_view
 
 
 
@@ -118,17 +142,8 @@ def _load_control_yaml() -> dict:
 
 
 def _rss_mb() -> float:
-    try:
-        import resource
-
-        return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
-    except Exception:
-        try:
-            import psutil  # type: ignore
-
-            return psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
-        except Exception:
-            return 0.0
+    """Current supervisor RSS in MiB. Linux statm, Windows working set, then psutil."""
+    return process_rss_mb()
 
 
 
@@ -235,6 +250,111 @@ def _ui_request_is_live(prefs: dict, start_unix: float) -> bool:
         return False
 
 
+def _finite_xy(x: Any, y: Any) -> tuple[float, float] | None:
+    try:
+        fx, fy = float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(fx) and math.isfinite(fy):
+        return fx, fy
+    return None
+
+
+def load_route_graph(path: str | None, level: str | None = None) -> Graph | None:
+    """Optional offline graph for #203 ``intent_from_pose``. None if unset or unreadable."""
+    raw = str(path or "").strip()
+    if not raw:
+        return None
+    try:
+        data = json.loads(Path(raw).read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "levels" in data:
+            name = (level or "").strip() or next(iter(data["levels"]))
+            return Graph.from_fixture(data, name)
+        nodes = {str(k): (float(v[0]), float(v[1])) for k, v in data["nodes"].items()}
+        edges = tuple((str(e["a"]), str(e["b"]), bool(e.get("oneway", False))) for e in data["edges"])
+        return Graph(nodes=nodes, edges=edges)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        print(f"[GVD] WARNING: route graph unreadable ({raw}): {exc}", flush=True)
+        return None
+
+
+def ego_xy_for_intent(vdata: Any, extras_bundle: Any, nav: dict[str, Any] | None) -> tuple[float, float] | None:
+    """Pose for ``intent_from_pose``: vehicle pose, then GPS metres, then nav hint."""
+    if vdata is not None:
+        pos = getattr(vdata, "pos", None)
+        if isinstance(pos, (list, tuple)) and len(pos) >= 2:
+            xy = _finite_xy(pos[0], pos[1])
+            if xy is not None:
+                return xy
+        xy = _finite_xy(getattr(vdata, "gps_x", None), getattr(vdata, "gps_y", None))
+        if xy is not None:
+            return xy
+    if extras_bundle is not None:
+        gps = getattr(extras_bundle, "gps", None)
+        if gps is not None:
+            xy = _finite_xy(getattr(gps, "x", None), getattr(gps, "y", None))
+            if xy is not None:
+                return xy
+    if isinstance(nav, dict):
+        gps = nav.get("gps") if isinstance(nav.get("gps"), dict) else None
+        if isinstance(gps, dict):
+            xy = _finite_xy(gps.get("x"), gps.get("y"))
+            if xy is not None:
+                return xy
+    return None
+
+
+def goal_from_pin(graph: Graph, nav: dict[str, Any] | None, vdata: Any = None) -> str | None:
+    """Route pin / named goal if it is a graph node. Not a planner target."""
+    candidates: list[Any] = []
+    if isinstance(nav, dict):
+        pin = nav.get("pin") if isinstance(nav.get("pin"), dict) else {}
+        candidates.extend([nav.get("goal"), pin.get("name") if isinstance(pin, dict) else None, nav.get("pin_name")])
+    if vdata is not None:
+        candidates.append(getattr(vdata, "pin_name", None))
+    for raw in candidates:
+        name = str(raw or "").strip()
+        if name and name in graph.nodes:
+            return name
+    return None
+
+
+def heading_rad_for_intent(vdata: Any, ego_fb: Any = None) -> float | None:
+    direc = getattr(vdata, "dir", None) if vdata is not None else None
+    if isinstance(direc, (list, tuple)) and len(direc) >= 2:
+        try:
+            dx, dy = float(direc[0]), float(direc[1])
+        except (TypeError, ValueError):
+            dx, dy = 0.0, 0.0
+        if math.hypot(dx, dy) > 1e-6:
+            return math.atan2(dy, dx)
+    deg = nav_heading_from_sources(vdata, ego_fb)
+    if deg is None:
+        return None
+    try:
+        value = float(deg)
+    except (TypeError, ValueError):
+        return None
+    return math.radians(value) if math.isfinite(value) else None
+
+
+def live_route_intent(
+    graph: Graph | None,
+    vdata: Any,
+    extras_bundle: Any,
+    nav: dict[str, Any] | None,
+    ego_fb: Any = None,
+) -> dict[str, Any] | None:
+    """#203 intent from pose + pin. None when the graph, pose, or pin is missing."""
+    if graph is None:
+        return None
+    xy = ego_xy_for_intent(vdata, extras_bundle, nav)
+    goal = goal_from_pin(graph, nav, vdata)
+    if xy is None or goal is None:
+        return None
+    return intent_from_pose(graph, xy, goal=goal, heading=heading_rad_for_intent(vdata, ego_fb))
+
+
 def _ms_text(value: Any) -> str:
     return "na" if value is None else f"{float(value):.3f}"
 
@@ -261,10 +381,179 @@ def detector_runtime(detector: Any) -> str:
     return name
 
 
-def main(clock=None) -> None:
-    """`clock` is test-only (scripts/gvd_clock_child.py). None keeps every stdlib clock call."""
+def cpp_viz_unlocked(args: argparse.Namespace, cameras: dict[str, Any] | None = None) -> bool:
+    """Whether the disabled C++ early-FSD-beta viewer may open.
+
+    Same pattern as classic view: ``--enable-viz-cpp`` or
+    ``viz.cpp_viz_enabled: true`` (literal True only). No env path.
+    Unknown or garbage config is a safe off and never raises.
+    """
+    if bool(getattr(args, "enable_viz_cpp", False)):
+        return True
+    if cameras is None:
+        try:
+            from python.viz.stage import _load_viz_files
+
+            cameras, _ = _load_viz_files()
+        except Exception:
+            return False
+    viz = cameras.get("viz") if isinstance(cameras, dict) else None
+    return isinstance(viz, dict) and viz.get("cpp_viz_enabled") is True
+
+
+def start_cpp_viz(args: argparse.Namespace, cameras: dict[str, Any] | None = None) -> Any:
+    """``--viz-cpp``: a CppVizPublisher (and gvd_viz if built), else None.
+
+    The C++ early-FSD-beta viewer stays off unless explicitly opted in
+    (``--enable-viz-cpp`` or ``viz.cpp_viz_enabled: true``). ``--viz-cpp``
+    alone does not open it. Fail-safe: any error here leaves the C++ viz off
+    and the supervisor running.
+    """
+    if not bool(getattr(args, "viz_cpp", False)):
+        return None
+    if not cpp_viz_unlocked(args, cameras):
+        print(
+            "[GVD] viz-cpp: disabled (pass --enable-viz-cpp or viz.cpp_viz_enabled: true)",
+            flush=True,
+        )
+        return None
+    try:
+        from python.viz.cpp_publisher import CppVizPublisher
+
+        pub = CppVizPublisher(port=int(getattr(args, "viz_cpp_port", 47800) or 47800))
+        import atexit
+
+        atexit.register(pub.close)  # also stops gvd_viz if setup fails before the loop's finally
+        if not bool(getattr(args, "viz_cpp_no_launch", False)):
+            pub.launch(str(getattr(args, "viz_cpp_exe", "") or "") or None)
+        print(f"[GVD] {pub.note or 'viz-cpp: publishing to udp://127.0.0.1:%d' % pub.addr[1]}", flush=True)
+        return pub
+    except Exception as exc:  # noqa: BLE001 - the viz must never stop the supervisor
+        print(f"[GVD] viz-cpp: off ({exc!r})", flush=True)
+        return None
+
+
+def _reality_view_flag_on(args: argparse.Namespace, cameras: dict[str, Any] | None = None) -> bool:
+    """Resolve RV live-boundary flag (literal True only, no env bypass) without importing rv_contract."""
+    if getattr(args, "reality_view", False) is True:
+        return True
+    if cameras is None:
+        from python.viz.stage import _load_viz_files
+
+        cameras, _vram = _load_viz_files()
+    from collections.abc import Mapping
+
+    if not isinstance(cameras, Mapping):
+        return False
+    viz = cameras.get("viz")
+    return isinstance(viz, Mapping) and viz.get("reality_view_enabled") is True
+
+
+def start_reality_view(args: argparse.Namespace, cameras: dict[str, Any] | None = None) -> Any:
+    """``--reality-view`` / ``viz.reality_view_enabled``: separate RV child or None.
+
+    Default OFF (returns None; viz pane stays the bit-identical #242 placeholder).
+    When enabled, spawns only a separate child process (no in-process renderer)
+    and never blocks or stops the supervisor.
+    """
+    if not _reality_view_flag_on(args, cameras):
+        return None
+    try:
+        import atexit
+        from python.viz.rv_contract import RvClient, reality_view_enabled
+
+        if cameras is None:
+            from python.viz.stage import _load_viz_files
+
+            cameras, _vram = _load_viz_files()
+        if not reality_view_enabled(cameras, cli_reality_view=getattr(args, "reality_view", False) is True):
+            return None
+        client = RvClient()
+        atexit.register(client.close)
+        client.launch()
+        if client.note:
+            print(f"[GVD] {client.note}", flush=True)
+        return client
+    except Exception as exc:  # noqa: BLE001 - viz never stops the supervisor
+        print(f"[GVD] reality-view: off ({exc!r})", flush=True)
+        return None
+
+
+def resolve_main_view(args: argparse.Namespace) -> ViewChoice:
+    """Main view from config/cameras.yaml viz.* and --view / --enable-classic-view."""
+    from python.viz.stage import _load_viz_files
+
+    cams, _vram = _load_viz_files()
+    return resolve_view(
+        cams,
+        cli_view=getattr(args, "view", None),
+        cli_enable_classic=bool(getattr(args, "enable_classic_view", False)),
+    )
+
+
+def draw_vision_frame(
+    view_choice: ViewChoice,
+    paint: dict[str, Any],
+    ui: Any,
+    main: Any,
+    bundle: Any,
+    pout: Any,
+) -> Any:
+    """Live GVD VISION frame. Window width and hit-testing match classic.
+
+    Always uses STAGE_W x STAGE_H for the main pane and forwards main_frame,
+    cam_frames and dets so the PIP, PIP boxes and camera tiles stay intact.
+    """
+    return render_main_view(
+        view_choice,
+        paint,
+        render_stage,
+        width=STAGE_W,
+        height=STAGE_H,
+        ui=ui,
+        main_frame=main,
+        cam_frames=getattr(bundle, "frames", None),
+        dets=getattr(pout, "dets", None),
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """CLI for ``python.run_vision``. Default ``--no-conf-gate`` is off."""
     ap = argparse.ArgumentParser(description="GVD supervisor + M2/M3/M4/M5")
     ap.add_argument("--viz", action="store_true")
+    ap.add_argument(
+        "--view",
+        default=None,
+        choices=["reality", "classic"],
+        help="Main view for --viz. Default: viz.main_view in config/cameras.yaml, else reality. "
+        "classic is the old stage view and needs --enable-classic-view (or viz.classic_view_enabled).",
+    )
+    ap.add_argument(
+        "--enable-classic-view",
+        action="store_true",
+        help="Allow the disabled classic stage view (off by default; Reality View is the main view).",
+    )
+    ap.add_argument(
+        "--viz-cpp",
+        action="store_true",
+        help="Request the C++ visualizer (gvd_viz) over localhost UDP. "
+        "Disabled unless also passed --enable-viz-cpp (or viz.cpp_viz_enabled: true). Never "
+        "blocks the loop; frames drop when the renderer is slow or absent (docs/specs/viz_cpp.md).",
+    )
+    ap.add_argument(
+        "--enable-viz-cpp",
+        action="store_true",
+        help="Allow the disabled C++ visualizer (gvd_viz). Off by default; "
+        "--viz-cpp does nothing unless this flag or viz.cpp_viz_enabled: true is set.",
+    )
+    ap.add_argument("--viz-cpp-port", type=int, default=47800, help="UDP port for --viz-cpp (127.0.0.1 only)")
+    ap.add_argument("--viz-cpp-exe", default="", help="gvd_viz path for --viz-cpp (default: cpp/viz/build)")
+    ap.add_argument("--viz-cpp-no-launch", action="store_true", help="--viz-cpp: publish only, do not start gvd_viz")
+    ap.add_argument(
+        "--reality-view",
+        action="store_true",
+        help="Enable Reality View separate-process boundary (default OFF; viz.reality_view_enabled: true or --reality-view).",
+    )
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--hz", type=float, default=15.0)
     ap.add_argument("--backend", default="auto", choices=["auto", "beamngpy", "window", "stub"])
@@ -339,12 +628,48 @@ def main(clock=None) -> None:
         help="Sim ground truth JSONL under logs/ (or set GVD_GT_LOG=1). Off in normal play.",
     )
     ap.add_argument(
+        "--drive-log",
+        default="",
+        help="Append one JSONL row per supervisor tick (lane_x, steer, pose, BeamNG applied steer). "
+        "Off unless a path is set. Does not change the command.",
+    )
+    ap.add_argument(
+        "--drive-log-gt",
+        action="store_true",
+        help="With --drive-log, also record the painted-lane center at 8 m "
+        "(the training-label geometry). Logged only: not a steer, pedal, or viz input. "
+        "Visualizer ground truth stays behind --debug-gt.",
+    )
+    ap.add_argument(
+        "--declared-driver",
+        default="",
+        help="With --drive-log, what drives the car this run (for example beamng_ai), "
+        "written to the log header for scripts/shadow_report.py. Logged only.",
+    )
+    ap.add_argument(
+        "--debug-gt",
+        action="store_true",
+        help="DEBUG ONLY, off by default: draw sim/map overlays that use BeamNG ground "
+        "truth, the game vehicle pose, or the AI/map path (for example path_world). "
+        "Clips and the default viz never show them. This is not a driving signal.",
+    )
+    ap.add_argument(
         "--lane-source",
         default=os.environ.get("GVD_LANE_SOURCE", "hough"),
         choices=["hough", "scene", "gt"],
         help="hough keeps the pixel lane finder. scene reads lane_x from models/e2e_scene.onnx "
         "and stops when that confidence is low. gt feeds the road-network center at 8 m "
         "as lane_x (GVD_LANE_SOURCE=gt). A missing road hit stops.",
+    )
+    ap.add_argument(
+        "--learned-lanes",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="With --lane-source hough: feed the planner the SceneNet lane head (lanes/lane_valid, "
+        "painted lanes only; curbs kept apart) and use Hough only as a reported fallback "
+        "(missing/refused model, low confidence, non-finite output). A paint gate vetoes lines "
+        "on frames with no painted stripe. Default OFF (env GVD_LEARNED_LANES=1): no trained "
+        "lane weights or held-out eval vs Hough exist yet (scripts/eval_learned_lanes.py).",
     )
     ap.add_argument(
         "--scene-onnx",
@@ -354,8 +679,42 @@ def main(clock=None) -> None:
     ap.add_argument(
         "--scene-ckpt",
         default="",
-        help="Shadow-only: load a train_scene epoch .npz, run SceneNet on the main camera "
-        "(CPU), and draw lane_gt. Engage is blocked. The prediction never actuates.",
+        help="Load a train_scene epoch .npz and run SceneNet on the live camera frames the checkpoint lists (all 8 for an 8-cam ckpt; CPU). "
+        "Default is shadow: draw lane_gt, block engage, never actuate. "
+        "Pass --scene-ckpt-drive to let lane_x steer through the modular controller.",
+    )
+    ap.add_argument(
+        "--scene-ckpt-drive",
+        action="store_true",
+        help="Opt-in: feed --scene-ckpt lane_x into the modular lateral controller. "
+        "Heartbeat, AEB/CIPV, and the confidence veto stay live. Shadow remains the default. "
+        "Never feeds ctl-cond.",
+    )
+    ap.add_argument(
+        "--scene-ckpt-drive-speed",
+        type=float,
+        default=15.0,
+        help="Conservative speed cap in m/s while --scene-ckpt-drive is on (default 15).",
+    )
+    ap.add_argument(
+        "--live-long-side",
+        type=int,
+        default=0,
+        help="Override hardware.yaml live_input_long_side (pixels). 0 keeps the yaml value. "
+        "320-480 lowers camera resolution to raise loop Hz.",
+    )
+    ap.add_argument(
+        "--clip-pre-s",
+        type=float,
+        default=0.0,
+        help="Seconds of ring buffer kept before a clip trigger (0 = default 4). "
+        "Use ~90 to capture a continuous minute-plus drive.",
+    )
+    ap.add_argument(
+        "--clip-post-s",
+        type=float,
+        default=0.0,
+        help="Seconds after a clip trigger before flush (0 = default 2).",
     )
     ap.add_argument(
         "--no-engage",
@@ -377,8 +736,88 @@ def main(clock=None) -> None:
         default=0.0,
         help="Stop the supervisor loop after this many seconds (0 = run until stopped). For captures.",
     )
-    args = ap.parse_args()
-    if str(getattr(args, "scene_ckpt", "") or "").strip():
+    ap.add_argument(
+        "--no-conf-gate",
+        action="store_true",
+        default=False,
+        help="Opt-in: do not let low perception/lane/path confidence block Engage "
+        "or force a hold/stop. The model keeps steering so you can watch what it "
+        "does (sim toy). AEB, heartbeat, frame-staleness, missing-frame stops, "
+        "user disengage, and Soft Esc stay on. Default off (today's vetoes).",
+    )
+    ap.add_argument(
+        "--max-frame-age-ms",
+        type=float,
+        default=DEFAULT_MAX_FRAME_AGE_MS,
+        help="Do not drive on a camera frame older than this (default 300). "
+        "The tick is captioned STALE and logged. Heartbeat, AEB, and engage are unchanged.",
+    )
+    from python.train.model_size import add_model_size_args
+
+    add_model_size_args(ap)
+    ap.add_argument(
+        "--route-graph",
+        default=os.environ.get("GVD_ROUTE_GRAPH", ""),
+        help="Optional road-graph JSON for GPS route intent (intent_from_pose). "
+        "Empty keeps follow. Also GVD_ROUTE_GRAPH.",
+    )
+    ap.add_argument(
+        "--route-level",
+        default=os.environ.get("GVD_ROUTE_LEVEL", ""),
+        help="Level key when --route-graph has multiple levels (or GVD_ROUTE_LEVEL).",
+    )
+    return ap
+
+
+def main(clock=None) -> None:
+    """`clock` is test-only (scripts/gvd_clock_child.py). None keeps every stdlib clock call."""
+    args = build_parser().parse_args()
+    args.max_frame_age_ms = require_max_frame_age_ms(args.max_frame_age_ms)
+    if bool(getattr(args, "no_conf_gate", False)):
+        from python.runtime.conf_gate import STARTUP_WARNING
+
+        print(STARTUP_WARNING, flush=True)
+    route_graph = load_route_graph(getattr(args, "route_graph", None), getattr(args, "route_level", None))
+    from python.train.model_size import plan_from_namespace
+
+    try:
+        size_plan = plan_from_namespace(args, detect=None)
+    except Exception as exc:
+        print(f"[GVD] model-size: {exc}; staying on small", flush=True)
+        size_plan = None
+    else:
+        from python.train.model_size import _sizing_requested
+
+        if _sizing_requested(args):
+            print(size_plan.line, flush=True)
+            for warning in size_plan.warnings:
+                print(f"[GVD] model-size warning: {warning}", flush=True)
+        else:
+            print("[GVD] model-size small (default; today's net)", flush=True)
+        if str(getattr(args, "model_size", "small")) == "auto":
+            from python.train.model_size import apply_runtime_knobs, detect_gpu
+
+            seen = detect_gpu()
+            for note in apply_runtime_knobs(seen.capability, seen.name, enabled=True):
+                print(f"[GVD] model-size {note}", flush=True)
+        asked = int(getattr(args, "live_input_long_side", 0) or 0)
+        if asked > 0 and int(getattr(args, "live_long_side", 0) or 0) <= 0:
+            args.live_long_side = asked
+        elif (
+            str(getattr(args, "model_size", "small")) == "auto"
+            and int(getattr(args, "live_long_side", 0) or 0) <= 0
+            and asked <= 0
+        ):
+            args.live_long_side = int(size_plan.long_side)
+    scene_ckpt_path = str(getattr(args, "scene_ckpt", "") or "").strip()
+    if bool(getattr(args, "scene_ckpt_drive", False)) and not scene_ckpt_path:
+        print("[GVD] --scene-ckpt-drive requires --scene-ckpt <epoch.npz>", flush=True)
+        raise SystemExit(2)
+    drive_log_path = str(getattr(args, "drive_log", "") or "").strip()
+    if bool(getattr(args, "drive_log_gt", False)) and not drive_log_path:
+        print("[GVD] --drive-log-gt requires --drive-log PATH", flush=True)
+        raise SystemExit(2)
+    if scene_ckpt_path and not bool(getattr(args, "scene_ckpt_drive", False)):
         args.no_engage = True
 
     from python.data.data_root import DataDriveError, ensure_cache_dirs
@@ -394,15 +833,34 @@ def main(clock=None) -> None:
         from python.train.scene_ckpt_runtime import SceneCkptRuntime
 
         try:
-            scene_ckpt = SceneCkptRuntime(args.scene_ckpt)
+            pinned = None if size_plan is None else size_plan.preset
+            scene_ckpt = SceneCkptRuntime(args.scene_ckpt, requested_preset=pinned)
+            if str(getattr(args, "model_size", "small")) == "auto" and size_plan is not None:
+                from python.train.model_size import prepare_backend
+
+                wrapped, used, notes = prepare_backend(scene_ckpt.net, size_plan.backend)
+                scene_ckpt.net = wrapped
+                for note in notes:
+                    print(f"[GVD] model-size backend: {note}", flush=True)
+                if used != "eager":
+                    print(f"[GVD] model-size backend {used}", flush=True)
         except (OSError, ValueError, KeyError) as exc:
             print(f"[GVD] scene-ckpt: {exc}", flush=True)
             raise SystemExit(2)
-        print(
-            f"[GVD] scene-ckpt shadow: {scene_ckpt.path} CPU; "
-            "engage blocked; prediction never actuates",
-            flush=True,
-        )
+        if bool(getattr(args, "scene_ckpt_drive", False)):
+            print(
+                f"[GVD] scene-ckpt DRIVE: {scene_ckpt.path} CPU; "
+                "lane_x steers via the modular controller; "
+                f"speed cap {float(args.scene_ckpt_drive_speed):.1f} m/s; "
+                "engage allowed; AEB/veto/heartbeat live",
+                flush=True,
+            )
+        else:
+            print(
+                f"[GVD] scene-ckpt shadow: {scene_ckpt.path} CPU; "
+                "engage blocked; prediction never actuates",
+                flush=True,
+            )
 
     if args.vision_only:
         os.environ["GVD_VISION_ONLY"] = "1"
@@ -507,12 +965,28 @@ def main(clock=None) -> None:
             )
             raise SystemExit(1)
 
-    backend = make_backend(backend_name if args.backend != "auto" else backend_name)
+    long_side = None
+    if int(getattr(args, "live_long_side", 0) or 0) > 0:
+        long_side = int(args.live_long_side)
+        if long_side < 160 or long_side > 1920:
+            print(f"[GVD] --live-long-side {long_side} is out of range (160-1920)", flush=True)
+            raise SystemExit(2)
+        print(f"[GVD] live_input_long_side={long_side} (--live-long-side)", flush=True)
+    backend = make_backend(backend_name if args.backend != "auto" else backend_name, long_side=long_side)
+    if scene_ckpt is not None and hasattr(backend, "set_needed_cameras"):
+        # The ckpt's own cams: all 8 for an 8-cam ckpt (pinned by scripts/test_scene_ckpt_8cam.py).
+        needed = tuple(getattr(scene_ckpt, "cams", ()) or ("main",))
+        backend.set_needed_cameras(needed)
+        print(
+            f"[GVD] capture cameras={','.join(needed)} (active model; other rig cameras stay off)",
+            flush=True,
+        )
     backend.open()
     from python.sensors.tech import exit_if_tech_connect_failed
 
     exit_if_tech_connect_failed(backend, backend_name)
     perc = ModularPerception(allow_synthetic=args.allow_synthetic_detect, clock=clock)
+    perc.lane_selector = build_lane_selector(args)
     e2e_policy = make_e2e()
     ui = VizUI()
     ui.record_browser = _ask_strip_folder
@@ -535,6 +1009,7 @@ def main(clock=None) -> None:
             "[GVD] Tech did not yield a vehicle.control handle; falling back to cmd_json "
             "(mod Lua). Cameras may still be missing until a vehicle is spawned."
         )
+    _ctrl_yaml = _load_control_yaml()
     shadow_cfg = load_shadow_config(_ctrl_yaml)
     override_cfg = load_override_config(_ctrl_yaml)
     override = OverrideDetector(override_cfg)
@@ -550,12 +1025,21 @@ def main(clock=None) -> None:
         prefer = "cpu"
     else:
         prefer = "qsv"
+    rec_pre = float(getattr(args, "clip_pre_s", 0.0) or 0.0)
+    rec_post = float(getattr(args, "clip_post_s", 0.0) or 0.0)
     recorder = ClipRecorder(
         encode_prefer=prefer,
         allow_nvenc=allow_nvenc,
         hz=args.hz,
         dry_run=False,
+        **({"pre_s": rec_pre} if rec_pre > 0 else {}),
+        **({"post_s": rec_post} if rec_post > 0 else {}),
     )
+    if rec_pre > 0 or rec_post > 0:
+        print(
+            f"[GVD] clip ring pre_s={recorder.pre_s:.1f} post_s={recorder.post_s:.1f}",
+            flush=True,
+        )
 
     print(f"[GVD] camera backend={backend.name} detector={perc.detector.name} actuator={actuator.name}")
     ident0 = bus_identity() if clock is None else bus_identity(now=clock.wall())
@@ -594,7 +1078,12 @@ def main(clock=None) -> None:
     extras = ExtraSensors(sensors_cfg)
     fox = FoxgloveBridge(sensors_cfg)
 
+    cpp_viz = start_cpp_viz(args)
+    rv_client = start_reality_view(args)
     win = "GVD VISION" if args.viz else None
+    view_choice = resolve_main_view(args)
+    if win is not None:
+        print(f"[GVD] viz main view: {view_choice.view}" + (f" ({view_choice.note})" if view_choice.note else ""), flush=True)
     viz_screen_active = str(args.viz_screen)
     viz_note = ""
     if win:
@@ -655,10 +1144,29 @@ def main(clock=None) -> None:
     lane_steer = LaneSteerState()
     launch_guard = LaunchGuard()
     gt_log = None
+    drive_log = None
+    drive_gt = None
     if gt_log_enabled(bool(args.gt_log)) or args.lane_source == "gt":
         gt_log = GroundTruthLogger.open()
         print(f"[GVD] ground truth -> {gt_log.path}", flush=True)
+    if drive_log_path:
+        from python.debug.drive_log import DriveLog, PaintLaneGt
+
+        drive_log = DriveLog(drive_log_path)
+        print(f"[GVD] drive log -> {drive_log.path}", flush=True)
+        # A --scene-onnx model's label frame is read from its ONNX metadata after it loads (below).
+        if bool(getattr(args, "drive_log_gt", False)) and not (scene_ckpt is None and args.lane_source == "scene"):
+            ckpt_origin = None
+            if scene_ckpt is not None:
+                ckpt_origin = str((getattr(scene_ckpt, "meta", None) or {}).get("gvd_gt_origin") or "") or None
+            drive_gt = PaintLaneGt(origin=ckpt_origin)
+            drive_gt.load(bng)
+            print("[GVD] drive-log GT: painted 8 m center, log only", flush=True)
+    capture_slot = LatestFrameSlot()
+    capture_pump: CapturePump | None = None
+    age_window = AgeWindow()
     try:
+        pressure_mon = None
         scene_lane = None
         scene_guard = None
         # Hold-last side cameras (a gvd_cam_age=1 scene model on BeamNG).
@@ -669,6 +1177,7 @@ def main(clock=None) -> None:
         # poll_vehicle handing back last-good (coalesced) ego: counted every tick;
         # engaged past one tick it takes the existing heartbeat_stale stop.
         stale_ego = StaleEgo()
+        lane_head_seen = None
         prev_main_frame = None
         would_skip_control = False
         compose_ms = 0.0
@@ -730,7 +1239,61 @@ def main(clock=None) -> None:
                 )
         elif args.lane_source == "gt":
             print("[GVD] lane source=gt road-network center at 8 m", flush=True)
+        if drive_log is not None:
+            from python.debug.drive_log import PaintLaneGt, repo_commit, shadow_header
+            from python.debug.gt_logger import current_level
+
+            onnx_meta: dict = {}
+            if args.lane_source == "scene" and getattr(scene_lane, "session", None) is not None:
+                try:
+                    onnx_meta = dict(scene_lane.session.get_modelmeta().custom_metadata_map)
+                except Exception:
+                    onnx_meta = {}
+            if bool(getattr(args, "drive_log_gt", False)) and drive_gt is None:
+                # Same frame the scene net was trained in (E0 stamp), else the ref node.
+                drive_gt = PaintLaneGt(origin=str(onnx_meta.get("gvd_gt_origin") or "") or None)
+                drive_gt.load(bng)
+                print("[GVD] drive-log GT: painted 8 m center, log only", flush=True)
+            try:
+                level = current_level(bng)
+            except Exception:
+                level = None
+            drive_log.write(
+                shadow_header(
+                    level=level,
+                    model_path=getattr(scene_lane, "path", None) if args.lane_source == "scene" else None,
+                    onnx_meta=onnx_meta,
+                    model_cams=getattr(scene_lane, "cams", ()) if args.lane_source == "scene" else (),
+                    no_engage=bool(args.no_engage),
+                    declared_driver=str(getattr(args, "declared_driver", "") or "") or None,
+                    gt_origin=None if drive_gt is None else drive_gt.origin_label(),
+                    commit=repo_commit(ROOT),
+                )
+            )
+        active_preset = "small" if size_plan is None else size_plan.preset
+        last_pressure = time.perf_counter()
+        last_infer_ms = None
+        pressure_target = float(getattr(args, "target_hz", 10.0) or 10.0)
+        pressure_limit = None if size_plan is None else size_plan.limit_ms
+        if getattr(args, "max_infer_ms", None):
+            pressure_limit = float(args.max_infer_ms)
+        pressure_mon = None
+        try:
+            from python.train.model_size import GpuPressureMonitor
+
+            pressure_mon = GpuPressureMonitor(interval_s=5.0)
+            pressure_mon.start()
+        except Exception as exc:
+            print(f"[GVD] model-size pressure monitor skipped: {exc}", flush=True)
+        prev_nav: dict[str, Any] = {}
+        if clock is None:
+            # Capture stays off the control thread. The slot keeps one frame;
+            # a slower infer loop drops the ones it did not take. The step
+            # clock used by tests stays synchronous so a tick is one grab.
+            capture_pump = CapturePump(capture_slot, backend.grab, idle_s=0.002)
+            capture_pump.start()
         while True:
+            steer_law = None
             if run_deadline is not None and time.monotonic() >= run_deadline:
                 print(f"[GVD] --run-seconds {float(args.run_seconds):g} reached; stopping", flush=True)
                 break
@@ -759,10 +1322,26 @@ def main(clock=None) -> None:
                     )
 
             t_grab = time.perf_counter()
-            bundle = backend.grab()
+            if capture_pump is not None:
+                held = capture_slot.take()
+                if held is None and capture_slot.wait(0.05):
+                    held = capture_slot.take()
+                if held is None:
+                    bundle = CameraFrameBundle(
+                        backend=getattr(backend, "name", "stub"),
+                        note="capture: waiting",
+                    )
+                else:
+                    bundle = held.payload
+            else:
+                bundle = backend.grab()
             grab_ms = float(getattr(bundle, "grab_ms", 0.0) or 0.0)
             if grab_ms <= 0:
                 grab_ms = (time.perf_counter() - t_grab) * 1000.0
+            # Take-time age feeds the speed cap. The drive decision is recomputed
+            # immediately before gate_drive_command, after AEB has already run
+            # on this same bundle.
+            frame_age_s_cap = bundle_frame_age_s(bundle)
             grab_phase = int(getattr(bundle, "grab_phase", -1))
             grab_poll_free = bool(getattr(bundle, "grab_poll_free", True))
             main = bundle.main_bgr()
@@ -783,6 +1362,30 @@ def main(clock=None) -> None:
                 except Exception:
                     vdata = None
             ego_stale = stale_ego.observe(vdata)
+            if time.perf_counter() - last_pressure >= 5.0:
+                last_pressure = time.perf_counter()
+                try:
+                    from python.train.model_size import drive_loop_pressure_tick
+
+                    game_fps = getattr(vdata, "fps", None) if vdata is not None else None
+                    nxt, stepped, why = drive_loop_pressure_tick(
+                        pressure_mon,
+                        active_preset,
+                        game_fps=game_fps,
+                        infer_ms=last_infer_ms,
+                        loop_hz=loop_hz_ema if frame_i > 0 else None,
+                        max_infer_ms=pressure_limit,
+                        target_hz=pressure_target,
+                    )
+                    if stepped and nxt != active_preset:
+                        print(
+                            f"[GVD] model-size step-down {active_preset} -> {nxt}: {why}. "
+                            "The loaded net stays up; the next launch uses the smaller size.",
+                            flush=True,
+                        )
+                        active_preset = nxt
+                except Exception as exc:
+                    print(f"[GVD] model-size step-down skipped: {exc}", flush=True)
             if cam_age_live:
                 # A respawn or reset drops every held side frame; this tick's grab
                 # (taken before the edge was seen) keeps main only.
@@ -834,6 +1437,8 @@ def main(clock=None) -> None:
             extras_bundle.foxglove = fox.note if fox.enabled else "off"
             fox.publish(extras_bundle, frames=getattr(bundle, "frames", None))
             write_sensors_snapshot(extras_bundle)
+            nav_now = prev_nav if isinstance(prev_nav, dict) else {}
+            route_intent_result = live_route_intent(route_graph, vdata, extras_bundle, nav_now, ego_fb)
 
             # The one rule: ego speed is this session's fresh measurement, or None.
             if vehicle is None:
@@ -874,8 +1479,10 @@ def main(clock=None) -> None:
                 steer_deg=steer,
                 yaw_rate=yaw_rate,
                 dt_s=tick_dt,
+                lane_strip=lane_strip_for(perc, bundle),
             )
             pout = apply_to_perception(ui.debug, pout)
+            lane_head_seen = log_lane_head_change(lane_head_seen, getattr(pout, "lane_head", None))
 
             if ui.debug.force_engage and not prev_force:
                 print("[GVD] DEBUG force engage ON (sim toy; not Alt+G)", flush=True)
@@ -957,6 +1564,7 @@ def main(clock=None) -> None:
                     steer_deg=steer,
                     yaw_rate=yaw_rate,
                     dt_s=tick_dt,
+                    lane_strip=lane_strip_for(perc, bundle),
                 )
                 pout = apply_to_perception(ui.debug, pout)
             disengage_reason = "none" if ident.matched else "bus_mismatch"
@@ -982,6 +1590,7 @@ def main(clock=None) -> None:
                 min_accept_hz=shadow_cfg.min_accept_hz,
                 engage_hz_grace_s=shadow_cfg.engage_hz_grace_s,
                 engage_hz_grace_floor=shadow_cfg.engage_hz_grace_floor,
+                no_conf_gate=bool(getattr(args, "no_conf_gate", False)),
             )
 
             scene_stop = False
@@ -1032,13 +1641,20 @@ def main(clock=None) -> None:
                 strip = compose_strip(frames if isinstance(frames, dict) else None)
                 compose_ms = (time.perf_counter() - t_compose) * 1000.0
                 was_hold = scene_guard.hold is not None
-                lane_hat, conf = scene_guard.observe(scene_lane, strip, tick_dt, engaged=engaged, ages=tick_ages)
+                route_vec = None
+                if getattr(scene_lane, "wants_route", False):
+                    from python.train.route_cond import runtime_route_vec
+
+                    route_vec = runtime_route_vec(
+                        st.get("nav") if isinstance(st.get("nav"), dict) else {}, route_intent_result
+                    )
+                lane_hat, conf = scene_guard.observe(scene_lane, strip, tick_dt, engaged=engaged, ages=tick_ages, route=route_vec)
                 scene_hold = scene_guard.hold is not None
                 if scene_hold and not was_hold and engaged:
                     print(f"[GVD] HOLD: scene_input_shape {scene_guard.hold}", flush=True)
                 scene_lane_x = lane_hat
                 scene_conf = conf
-                if scene_lane_decision(lane_hat, conf) != "lane":
+                if scene_lane_decision(lane_hat, conf, no_conf_gate=bool(getattr(args, "no_conf_gate", False))) != "lane":
                     scene_stop = True
                     pout.path_ego = []
                     pout.lane_conf = float(conf)
@@ -1051,6 +1667,53 @@ def main(clock=None) -> None:
                     pout.path_conf = float(conf)
                     pout.lane_source = "scene"
                     pout.path_debug_preview = False
+            ckpt_pred = None
+            ckpt_stop = False
+            if scene_ckpt is not None:
+                from python.train.scene_ckpt_runtime import (
+                    SceneCkptInputError,
+                    apply_scene_ckpt_lane,
+                    prepare_scene_ckpt_drive_speed,
+                )
+
+                try:
+                    route_vec = None
+                    if getattr(scene_ckpt, "wants_route", False):
+                        from python.train.route_cond import runtime_route_vec
+
+                        route_vec = runtime_route_vec(
+                            st.get("nav") if isinstance(st.get("nav"), dict) else {}, route_intent_result
+                        )
+                    ckpt_frames = getattr(bundle, "frames", None)
+                    ckpt_pred = scene_ckpt.observe(ckpt_frames, tick_dt, route=route_vec)
+                except SceneCkptInputError as exc:
+                    print(f"[GVD] scene-ckpt input: {exc}", flush=True)
+                    ckpt_pred = None
+                if bool(getattr(args, "scene_ckpt_drive", False)):
+                    # same-tick observe then apply_scene_ckpt_lane(pout, ckpt_pred, drive=True)
+                    if apply_scene_ckpt_lane(pout, ckpt_pred, drive=True, no_conf_gate=bool(getattr(args, "no_conf_gate", False))) == "stop":
+                        ckpt_stop = True
+                    else:
+                        # Soft Esc / not-engaged grab note, not a stall
+                        # flag (cameras.soft_esc_colour_main_only). The
+                        # repeated-buffer / stall guard is unique_gpu_n.
+                        hitch = "soft_esc_colour=hitch" in str(getattr(bundle, "note", "") or "")
+                        prepare_scene_ckpt_drive_speed(
+                            pout,
+                            float(args.scene_ckpt_drive_speed),
+                            ego_speed_mps=ego_v,
+                            unique_gpu_n=unique_gpu_n,
+                            hitch=hitch,
+                            frame_fresh=not frame_is_stale(
+                                frame_age_s_cap, float(args.max_frame_age_ms)
+                            ),
+                        )
+                # frame_age_s from the pixel fitter is how long the hough lane
+                # has been a non-take. This checkpoint is the lane, so the
+                # stale-speed cap must see the camera content age instead.
+                # A fresh main frame stays near 0. A repeated buffer climbs
+                # and the cap still holds speed. Heartbeat and AEB are untouched.
+                pout.frame_age_s = frame_age_s_cap
             cmd_seq += 1
             wide = None
             try:
@@ -1084,6 +1747,8 @@ def main(clock=None) -> None:
                 cmd = stop_command(seq=cmd_seq, reason=SCENE_SHAPE_HOLD)
             elif scene_stop:
                 cmd = stop_command(seq=cmd_seq, reason="scene_lane_low")
+            elif ckpt_stop:
+                cmd = stop_command(seq=cmd_seq, reason="scene_ckpt_low")
             elif gt_stop:
                 cmd = stop_command(seq=cmd_seq, reason="gt_lane_missing")
 
@@ -1101,6 +1766,7 @@ def main(clock=None) -> None:
                 disengage_reason = "scene_input_shape"
             elif tick.should_disengage:
                 veto_name = str(tick.veto_reason or "veto")
+                latch_aeb_park_hold(actuator, veto_name)
                 if ui.debug.ignore_veto_disengage and veto_name != "heartbeat_stale":
                     disengage_reason = veto_name if veto_name != "none" else "veto"
                 else:
@@ -1191,7 +1857,15 @@ def main(clock=None) -> None:
                     except (TypeError, ValueError):
                         frame_ts = None
                     break
-            frame_cmd_ms = (time.time() - frame_ts) * 1000.0 if frame_ts is not None else -1.0
+            if (
+                frame_ts is None
+                or frame_ts != frame_ts
+                or frame_ts <= 0.0
+                or frame_ts == float("inf")
+            ):
+                frame_cmd_ms = -1.0
+            else:
+                frame_cmd_ms = (time.monotonic() - frame_ts) * 1000.0
             # A missing sample, a point closer than 4 m, or a heading past a
             # lane, is not a command to center the wheel. Hold the last steer
             # (creeping toward 0) and say why. preview_blocked still brakes;
@@ -1240,6 +1914,8 @@ def main(clock=None) -> None:
             # Debug gain, invert, and the steer cap still have the last word
             # before the launch cap. A crash after that brakes and disengages.
             cmd = apply_to_command(ui.debug, cmd)
+            # Lane-law output, before launch yaw may replace it. Logged only.
+            steer_law = float(cmd.steer)
             hdg = None
             dmg = None
             pos_xy = None
@@ -1320,6 +1996,22 @@ def main(clock=None) -> None:
             # Actuators only when engaged + command ok (path / tracks / shadow already on this tick).
             # cmd_json: Lua applies whatever we write only while `engaged` rides along in the payload.
             # beamngpy: note_engaged(False) makes stop() release once, then not call vehicle.control.
+            # Decision-time age, not the sample taken at grab. A missing stamp is inf.
+            frame_age_s_cap = bundle_frame_age_s(bundle)
+            frame_age_ms = frame_age_s_cap * 1000.0
+            frame_stale = frame_is_stale(frame_age_s_cap, float(args.max_frame_age_ms))
+            if scene_ckpt is not None:
+                pout.frame_age_s = frame_age_s_cap
+            cmd, frame_gated = gate_drive_command(
+                cmd, engaged=bool(engaged), stale=bool(frame_stale), holding=bool(holding),
+            )
+            if frame_gated:
+                holding = False
+                print(
+                    f"[GVD] frame stale age_ms={frame_age_ms:.0f} "
+                    f"max_ms={float(args.max_frame_age_ms):.0f} caption={STALE_CAPTION}",
+                    flush=True,
+                )
             if hasattr(actuator, "note_engaged"):
                 actuator.note_engaged(engaged)
             if hasattr(actuator, "note_ack"):
@@ -1358,6 +2050,10 @@ def main(clock=None) -> None:
                 gpu_vram_total_gb=float(hw.dgpu_vram_gb or 11.0),
                 gpu_vram_used_gb=gpu_vram_used_gb(),
             )
+            try:
+                last_infer_ms = float(pout.infer_ms)
+            except (TypeError, ValueError):
+                last_infer_ms = None
             st["ego"]["speed_mps"] = ego_v
             if not engaged and disengage_reason not in ("none", "not_engaged"):
                 last_refusal_reason = disengage_reason  # sticky; not_engaged never overwrites it
@@ -1387,6 +2083,10 @@ def main(clock=None) -> None:
                 # Tech attach has no gvd_ego.json; ego_fb stays None until Lua retail echo.
                 heading = nav_heading_from_sources(vdata, ego_fb)
                 st["nav"] = nav_hint_from_bundle(extras_bundle, heading_deg=heading)
+            st["nav"] = merge_nav_intent(
+                st.get("nav") if isinstance(st.get("nav"), dict) else {}, route_intent_result
+            )
+            prev_nav = st["nav"] if isinstance(st.get("nav"), dict) else {}
             st["sensors"] = extras_bundle.health()
             # Real planner path wins. The 36 m steer preview is only the empty-path stand-in.
             st["path_ego"] = list(pout.path_ego) if pout.path_ego else steer_preview_path_ego(steer, length_m=36.0)
@@ -1424,6 +2124,7 @@ def main(clock=None) -> None:
             st["viz_window"] = win is not None
             st["viz_screen"] = viz_screen_active
             st["viz_note"] = viz_note
+            st["debug_gt"] = bool(getattr(args, "debug_gt", False))
             st["detector"] = pout.detector_name
             st["actuator"] = actuator.name
             st["cmd_seq"] = int(applied.seq)
@@ -1431,26 +2132,28 @@ def main(clock=None) -> None:
             st["cmd_applied"] = bool(applied.applied)
             if scene_guard is not None:
                 st["scene_lane"] = scene_guard.status()
-            shadow_pred = None
             if scene_ckpt is not None:
                 from python.train.scene_ckpt_runtime import (
-                    SceneCkptInputError,
                     apply_scene_ckpt_to_command,
                     draw_scene_ckpt_overlay,
+                    scene_ckpt_as_state,
                 )
 
-                try:
-                    shadow_pred = scene_ckpt.observe(main, tick_dt)
-                except SceneCkptInputError as exc:
-                    print(f"[GVD] scene-ckpt shadow input: {exc}", flush=True)
-                    shadow_pred = None
-                applied = apply_scene_ckpt_to_command(applied, shadow_pred)
-                st["scene_ckpt"] = (
-                    shadow_pred.as_state()
-                    if shadow_pred is not None
-                    else {"shadow": True, "source": "scene_ckpt", "lane_x": None, "confidence": 0.0}
+                applied = apply_scene_ckpt_to_command(applied, ckpt_pred)
+                st["scene_ckpt"] = scene_ckpt_as_state(
+                    ckpt_pred,
+                    drive=bool(getattr(args, "scene_ckpt_drive", False)),
+                    engaged=bool(engaged),
+                    steer=float(applied.steer),
+                    frame_stale=bool(frame_stale),
                 )
-                main = draw_scene_ckpt_overlay(main, shadow_pred)
+                st["frame_stale"] = bool(frame_stale)
+                main = draw_scene_ckpt_overlay(
+                    main,
+                    ckpt_pred,
+                    drive=bool(getattr(args, "scene_ckpt_drive", False)),
+                    frame_stale=bool(frame_stale),
+                )
             st["lane_hold"] = {
                 "lateral_m": None if lane_x is None else float(lane_x),
                 "lookahead_y_m": None if lane_y is None else float(lane_y),
@@ -1459,6 +2162,7 @@ def main(clock=None) -> None:
                 "why": lane_steer.reason,
                 "source": getattr(pout, "lane_source", "none"),
             }
+            st["lane_head"] = dict(getattr(pout, "lane_head", None) or {})
             st["ego_source"] = ego_source
             st["cmd_ack_seq"] = int(ego_fb.applied_seq) if ego_fb is not None else -1
             st["lua_applying"] = bool(ego_fb.applying and ego_fb.fresh) if ego_fb is not None else False
@@ -1489,6 +2193,7 @@ def main(clock=None) -> None:
             }
             st["e2e_ok"] = bool(tick.e2e_ok)
             st["veto_reason"] = str(tick.veto_reason or "none")
+            st["no_conf_gate"] = bool(getattr(args, "no_conf_gate", False))
             st["e2e_backend"] = e2e_policy.backend
             st["debug"] = ui.debug.as_dict()
             st["encode_backend"] = recorder.encoder
@@ -1613,10 +2318,24 @@ def main(clock=None) -> None:
                 brake=float(brake_in or 0.0),
                 override_reason=ovr.reason,
             )
+            strip_t = time.time()
+            _strip_stamps = getattr(bundle, "timestamps", None) or {}
+            _main_stamp = _strip_stamps.get("main", _strip_stamps.get("cam_main"))
+            try:
+                _main_stamp_f = float(_main_stamp)
+            except (TypeError, ValueError):
+                _main_stamp_f = None
+            if (
+                _main_stamp_f is not None
+                and _main_stamp_f == _main_stamp_f
+                and _main_stamp_f > 0.0
+                and _main_stamp_f != float("inf")
+            ):
+                strip_t = _main_stamp_f
             ui.feed_strip(
                 getattr(bundle, "frames", None),
                 timestamps=getattr(bundle, "timestamps", None),
-                t=time.time(),
+                t=strip_t,
                 engaged=bool(engaged),
                 ego={"speed_mps": ego_v},
                 wheel=fields["wheel"],
@@ -1644,9 +2363,106 @@ def main(clock=None) -> None:
 
             # Call-site coalesce only. write_state itself still stamps the beat.
             # Mark after the write so the 100 ms cap is on the file, not the check.
+            stage_frame = None
+            if win is not None:
+                # Reuse this tick's bus check. A second bus_identity() would
+                # move the clock seam the retail tests count.
+                paint = st if ident.matched else load_paint_state()
+                stage_frame = draw_vision_frame(
+                    view_choice,
+                    paint,
+                    ui,
+                    main,
+                    bundle,
+                    pout,
+                )
+                st["viz_ms"] = float(paint.get("viz_ms") or 0.0)
+            if cpp_viz is not None:
+                cpp_viz.publish(st)  # non-blocking UDP; never raises
+            age_window.add(frame_age_ms)
+            tick_now = clock.perf() if clock is not None else time.perf_counter()
+            print(
+                format_latency_line(
+                    capture_ms=grab_ms,
+                    infer_ms=float(pout.infer_ms),
+                    viz_ms=float(st.get("viz_ms") or 0.0),
+                    total_ms=(tick_now - loop_t0) * 1000.0,
+                    frame_age_ms=frame_age_ms,
+                    frame_age_p50_ms=age_window.p50(),
+                    frame_age_p90_ms=age_window.p90(),
+                    rss_mb=float(st.get("rss_mb") or 0.0),
+                    dropped=int(capture_slot.dropped),
+                ),
+                flush=True,
+            )
             if state_due:
                 write_state(st)
                 soft_esc_state_write_mark()
+
+            if drive_log is not None:
+                from python.debug.drive_log import record_drive_tick
+
+                gt_x = None
+                gt_origin = None
+                if drive_gt is not None:
+                    # After the command is applied. The return value is the log row only.
+                    gt_x, gt_origin = drive_gt.sample(
+                        vdata,
+                        bng,
+                        socket_busy=bool(getattr(bundle, "grab_read_blocked", False)),
+                    )
+                model_x = None
+                if ckpt_pred is not None and getattr(ckpt_pred, "lane_x", None) is not None:
+                    model_x = getattr(ckpt_pred, "lane_x", None)
+                elif scene_lane_x is not None:
+                    model_x = scene_lane_x
+                launch_yaw = None
+                if (
+                    launch_guard.active
+                    and launch_guard.heading is not None
+                    and launch_guard.heading0 is not None
+                ):
+                    launch_yaw = float(launch_guard.heading) - float(launch_guard.heading0)
+                gear = getattr(vdata, "gear", None) if vdata is not None else None
+                pose = getattr(vdata, "pos", None) if vdata is not None else None
+                record_drive_tick(
+                    drive_log,
+                    applied,
+                    {
+                        "wall": time.time(),
+                        "frame_id": int(frame_i),
+                        "frame_age_s": frame_age_s_cap,
+                        "lane_x": lane_x,
+                        "lane_y": lane_y,
+                        "steer_cmd": float(applied.steer),
+                        "steer_why": lane_steer.reason,
+                        "throttle": float(applied.throttle),
+                        "brake": float(applied.brake),
+                        "gear": gear,
+                        "speed_mps": ego_v,
+                        "yaw_rad": hdg,
+                        "pos": pose,
+                        "applied_steer": steer_in,
+                        "loop_hz": None if frame_i == 0 else loop_hz_ema,
+                        "camera_hz": None if frame_i == 0 else cam_hz_ema,
+                        "model_lane_x": model_x,
+                        "steer_law": steer_law,
+                        "launch_yaw_rad": launch_yaw,
+                        "engaged": bool(engaged),
+                        "model_conf": scene_conf,
+                        "cmd_reason": str(applied.reason),
+                        "cmd_applied": bool(getattr(applied, "applied", False)),
+                        "scene_state": (
+                            "refused" if scene_guard is not None and scene_guard.refused is not None
+                            else "hold" if scene_hold
+                            else "stop" if scene_stop
+                            else None
+                        ),
+                    },
+                    include_gt=drive_gt is not None,
+                    gt_lane_x=gt_x,
+                    gt_origin=gt_origin,
+                )
 
             if gt_log is not None:
                 gt_log.write(
@@ -1680,18 +2496,10 @@ def main(clock=None) -> None:
                 cmd_reason=str(st.get("cmd_reason") or ""),
             )
 
-            if win is not None:
+            if win is not None and stage_frame is not None:
                 import cv2
 
-                paint = load_paint_state()
-                frame = render_stage(
-                    paint,
-                    ui=ui,
-                    main_frame=main,
-                    cam_frames=getattr(bundle, "frames", None),
-                    dets=getattr(pout, "dets", None),
-                )
-                cv2.imshow(win, frame)
+                cv2.imshow(win, stage_frame)
                 # Full key code. waitKey() & 0xFF folds Qt Up (65362) into 82,
                 # which is also ASCII R, so Up toggled review capture.
                 raw_key = cv2.waitKeyEx(1)
@@ -1737,11 +2545,27 @@ def main(clock=None) -> None:
             write_engage_flag(False, disengage_reason="shutdown")
         except Exception:
             pass
+        if pressure_mon is not None:
+            try:
+                pressure_mon.stop()
+            except Exception:
+                pass
+        if capture_pump is not None:
+            capture_pump.stop()
+        if drive_log is not None:
+            try:
+                drive_log.close()
+            except Exception:
+                pass
         backend.close()
         try:
             fox.close()
         except Exception:
             pass
+        if cpp_viz is not None:
+            cpp_viz.close()
+        if rv_client is not None:
+            rv_client.close()
         if win is not None:
             import cv2
 

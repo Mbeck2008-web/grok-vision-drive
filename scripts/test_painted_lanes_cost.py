@@ -433,6 +433,8 @@ def check_capped_stop_cross_subset_flagged() -> None:
                 bad.append(("not a subset", budget, stop, e_stop, cross, e_cross))
             if any(abs(b[0] - y) < 1.0 for b in stop + cross for y in other_ys):
                 bad.append(("other deck's bar", budget, stop, cross))
+            if capped and budget >= work:
+                bad.append(("flagged capped at a budget the exact search fits in", budget, work))
             if not capped and (stop != e_stop or cross != e_cross):
                 bad.append(("unflagged but not exact", budget, stop, e_stop, cross, e_cross))
             if capped:
@@ -575,10 +577,32 @@ def check_live_caller_budgeted_and_withholds_capped() -> None:
     assert got == want and roomy.capped_ticks == 0, (got, want)
 
 
+def check_capped_flag_not_stale_on_ungated_calls() -> None:
+    """The flag describes the LAST call: after a capped call, a call that runs no gate (z_max_m=None, a pose without
+    a z, no paint in the window) is exact and must read not-capped; a cache hit repeats the flag of its call."""
+    paint, pos, _ys = _capped_scenes()[1]
+    lanes = PaintedLanes(paint, deck_work_max=0)
+    lanes.stop_lines_ahead(pos, NORTH)
+    assert lanes.last_deck_capped, "scene is not capped at budget 0"
+    lanes.stop_lines_ahead(pos, NORTH, z_max_m=None)
+    assert not lanes.last_deck_capped, "ungated call reads capped (stale flag)"
+    lanes.stop_lines_ahead(pos, NORTH)
+    assert lanes.last_deck_capped
+    lanes.lane_at(pos[:2], NORTH)
+    assert not lanes.last_deck_capped, "pose without z reads capped (stale flag)"
+    lanes.masked_cross_paint(pos, NORTH)
+    assert lanes.last_deck_capped
+    lanes.lane_at((5000.0, 5000.0, 0.0), NORTH)
+    assert not lanes.last_deck_capped, "empty window reads capped (stale flag)"
+    lanes.lane_at(pos, NORTH)
+    lanes.lane_at(pos, NORTH)  # cache hit
+    assert lanes.last_deck_capped
+
+
 CHECKS = [check_cost_real_network, check_budget_keeps_lanes_only_drops, check_matches_reference_real,
           check_rule_edges_match_reference, check_capped_stop_cross_subset_flagged,
           check_offline_default_exact_even_if_live_budget_zero, check_label_stoplines_exact_on_capped_case,
-          check_live_caller_budgeted_and_withholds_capped]
+          check_live_caller_budgeted_and_withholds_capped, check_capped_flag_not_stale_on_ungated_calls]
 PROPS: list = []
 
 # ------------------------------------------------------------ properties (hypothesis)

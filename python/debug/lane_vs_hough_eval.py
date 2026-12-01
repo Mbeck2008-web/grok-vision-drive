@@ -20,8 +20,16 @@ Sample: one ``.npz`` per frame, the ``python/debug/lane_head_eval.py`` format
 (``main``, optional ``stitch`` / ``strip``, ``lane_gt`` float[14],
 ``has_paint``) plus optional ``lane_gt_valid`` float[14], and the B4 grader's
 row fields ``mask`` / ``scene_state`` / ``wall`` / ``pos`` / ``speed_mps`` and
-an optional ``road_type`` label (``python.collect.spawn_mix``). Frames are
-processed in file-name order (the learned runtime is stateful).
+an optional ``road_type`` label (``python.collect.spawn_mix``). Every sample is
+fed to each predictor in file-name order (the learned runtime is stateful):
+masked, no-paint, and no-GT samples still advance GRU state, and only the
+frames that pass the shared mask are scored. A clip change — a name prefix
+change (trailing frame index stripped) or a wall-clock jump of more than
+``WALL_JUMP_S`` (or a non-positive delta) — resets the learned selector
+before that sample. ``dt`` is the wall delta when two consecutive in-clip
+walls are present and finite, else ``DEFAULT_DT_S`` (0.05). Predictors see
+``_dt_s`` and ``_clip_reset`` on a shallow copy of the sample; a callable
+``predictor.reset`` is invoked on a clip change when present.
 
 One shared validity mask, computed from GT and the sample only, never from a
 prediction, before any method runs:
@@ -66,6 +74,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
@@ -92,6 +101,9 @@ CURVE_KAPPA_1PM = 0.004
 TUNNEL_LUMA = 50.0
 PAINT_BINS = ((0.0, 0.5, "lt50"), (0.5, 0.75, "50_74"), (0.75, 1.0, "75_99"), (1.0, 1.0001, "full"))
 ROUND = 4
+DEFAULT_DT_S = 0.05
+# A wall gap longer than this, or a non-positive delta, is a new clip / session.
+WALL_JUMP_S = 1.0
 METHODS = ("learned", "hough", "hough_gated")
 CONF_KIND = {
     "learned": "model head confidence (lane_valid max, capped by the head conf)",
@@ -382,24 +394,101 @@ def _split_values(frames: list[dict[str, Any]], key: str) -> list[str]:
     return sorted({f[key] for f in frames})
 
 
+
+def clip_prefix(name: str) -> str:
+    """Clip id: filename stem with a trailing frame index stripped.
+
+    ``f00``, ``s99.npz``, ``clip000_084.npz``, and ``clip_000_usa_000084``
+    become ``f``, ``s``, ``clip000``, and ``clip_000_usa``.
+    """
+    stem = str(name).replace("\\", "/").rsplit("/", 1)[-1]
+    if stem.lower().endswith(".npz"):
+        stem = stem[:-4]
+    return re.sub(r"(?:[_-]f?\d+|\d+)$", "", stem, flags=re.IGNORECASE)
+
+
+def _sample_wall(sample: Mapping[str, Any]) -> float | None:
+    return _finite(_scalar(sample.get("wall")))
+
+
+def feed_plan(samples: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Per-sample feed record: ``dt_s`` and whether to reset before the call."""
+    plan: list[dict[str, Any]] = []
+    prev_prefix: str | None = None
+    prev_wall: float | None = None
+    for idx, s in enumerate(samples):
+        name = str(s.get("_name", idx))
+        prefix = clip_prefix(name)
+        wall = _sample_wall(s)
+        prefix_change = prev_prefix is not None and prefix != prev_prefix
+        jump = False
+        if prev_wall is not None and wall is not None:
+            delta = wall - prev_wall
+            jump = (not math.isfinite(delta)) or delta <= 0.0 or delta > WALL_JUMP_S
+        reset = prev_prefix is None or prefix_change or jump
+        if (not reset) and prev_wall is not None and wall is not None:
+            dt = float(wall - prev_wall)
+        else:
+            dt = DEFAULT_DT_S
+        plan.append({"index": idx, "name": name, "clip": prefix, "dt_s": dt, "reset": reset})
+        prev_prefix = prefix
+        prev_wall = wall if reset else (wall if wall is not None else prev_wall)
+    return plan
+
+
+def reset_selector_state(selector: Any) -> None:
+    """Cold-start a ``LearnedLaneSelector`` runtime's GRU state (h / tokens / mask)."""
+    rt = getattr(selector, "runtime", None)
+    if rt is None:
+        return
+    if getattr(rt, "h", None) is not None:
+        rt.h = np.zeros_like(rt.h)
+    if getattr(rt, "tokens", None) is not None:
+        rt.tokens = np.zeros_like(rt.tokens)
+    if getattr(rt, "mask", None) is not None:
+        fill = 1.0
+        try:
+            from python.train.scene_lane_runtime import RESIDUAL_S
+
+            fill = float(RESIDUAL_S) + 1.0
+        except Exception:
+            pass
+        rt.mask = np.full_like(rt.mask, fill)
+
+
+def _call_predictor(pred: Callable[[Mapping[str, Any]], Any], sample: Mapping[str, Any],
+                    *, dt_s: float, reset: bool) -> tuple[Any, str]:
+    if reset:
+        hook = getattr(pred, "reset", None)
+        if callable(hook):
+            hook()
+    fed: dict[str, Any] = dict(sample)
+    fed["_dt_s"] = dt_s
+    fed["_clip_reset"] = reset
+    r = pred(fed)
+    return r if isinstance(r, tuple) else (r, "")
+
+
 def evaluate(samples: list[Mapping[str, Any]], predictors: Mapping[str, Callable[[Mapping[str, Any]], Any]],
              *, model: str = "") -> dict[str, Any]:
     """``predictors[name](sample)`` -> LaneResult-like, None, or ``(result, reason)``."""
     built = build_frames(samples)
     frames = built["frames"]
+    plan = feed_plan(samples)
+    scored_indices = [f["index"] for f in frames]
+    fed_indices = [step["index"] for step in plan]
     outputs: dict[str, list[tuple[Any, str]]] = {}
-    frame_ids: dict[str, str] = {}
+    per_method_scored: dict[str, list[int]] = {}
+    per_method_fed: dict[str, list[int]] = {}
     for name in sorted(predictors):
-        got: list[tuple[Any, str]] = []
-        ids = []
-        for f in frames:
-            r = predictors[name](samples[f["index"]])
-            got.append(r if isinstance(r, tuple) else (r, ""))
-            ids.append(f["name"])
-        outputs[name] = got
-        frame_ids[name] = hashlib.sha256("\n".join(ids).encode()).hexdigest()
-    if len(set(frame_ids.values())) > 1:
-        raise AssertionError("methods were not scored on identical frames")
+        pred = predictors[name]
+        full = [_call_predictor(pred, samples[step["index"]], dt_s=step["dt_s"], reset=step["reset"])
+                for step in plan]
+        outputs[name] = [full[i] for i in scored_indices]
+        per_method_scored[name] = list(scored_indices)
+        per_method_fed[name] = list(fed_indices)
+    if len({tuple(v) for v in per_method_scored.values()}) > 1 or len({tuple(v) for v in per_method_fed.values()}) > 1:
+        raise AssertionError("methods were not fed or scored on identical frames")
     methods = {name: score_method(frames, outputs[name]) for name in sorted(outputs)}
     for name in methods:
         methods[name]["conf_kind"] = CONF_KIND.get(name, "unknown")
@@ -425,7 +514,9 @@ def evaluate(samples: list[Mapping[str, Any]], predictors: Mapping[str, Callable
             "masked": built["masked"],
             "frames_sha256": built["frames_sha256"],
             "identical_frames": True,
-            "per_method_frame_sha256": dict(sorted(frame_ids.items())),
+            "fed_indices": fed_indices,
+            "scored_indices": scored_indices,
+            "per_method_scored_indices": dict(sorted(per_method_scored.items())),
             "tunnel_source": dict(sorted(tsrc.items())),
             "names": [f["name"] for f in frames],
         },
@@ -445,6 +536,9 @@ def evaluate(samples: list[Mapping[str, Any]], predictors: Mapping[str, Callable
             "paint": "share of 8 GT boundary slots valid; bins " + ", ".join(n for _a, _b, n in PAINT_BINS),
             "learned_source": "offline inference through LearnedLaneSelector; fallback or paint-gated tick = miss",
             "hough_source": "offline lanes_from_view on recorded pixels (drive log has no Hough lane x in scene mode)",
+            "feed": "every sample in file order is fed to each predictor; only mask-passing frames are scored",
+            "clip_reset": f"name prefix change or wall jump (delta <= 0 or > {WALL_JUMP_S} s) resets the learned selector",
+            "dt_s": f"wall delta for consecutive in-clip frames with a finite wall, else {DEFAULT_DT_S}",
         },
     })
 
@@ -481,7 +575,7 @@ def to_md(report: Mapping[str, Any]) -> str:
         "",
         f"Scored frames: {fr['n_scored_frames']} of {fr['counts']['samples']} samples "
         f"(masked {fr['counts']['masked']}, no paint {fr['counts']['no_paint']}, no GT {fr['counts']['no_gt_array']}). "
-        f"Mask reasons: {fr['masked'] or 'none'}. Frame set sha256 `{fr['frames_sha256'][:16]}`, identical for every method. "
+        f"Mask reasons: {fr['masked'] or 'none'}. Frame set sha256 `{fr['frames_sha256'][:16]}`; scored indices identical across methods. "
         f"Tunnel source: {fr['tunnel_source']}.",
         "",
         "| method | y | n GT | n scored | miss rate | rms m | bias m | abs err p50 | abs err p90 | hit rate |",

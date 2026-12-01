@@ -6,8 +6,13 @@
 Writes ``<prefix>.json`` and ``<prefix>.md`` (deterministic: no clock in either).
 Hough runs offline on the recorded pixels (``lanes_from_view``; the drive log has
 no Hough lane x in scene mode). The learned head is offline inference through
-``LearnedLaneSelector``; without a usable ``--onnx`` every learned frame is a
-miss. Report-only: exit 0 on a completed eval. Sample format and definitions:
+``LearnedLaneSelector``. If ``--onnx`` is omitted, ``LearnedLaneSelector(None)``
+loads ``default_onnx_path()`` when that file exists (the report's ``model``
+field names it); pass ``--onnx`` to pick a model. A missing or unusable model
+makes every learned frame a miss. Every sample is fed in file order (dt from
+the wall delta when present, else 0.05; the selector is reset on a clip
+change); only mask-passing frames are scored. Report-only: exit 0 on a
+completed eval. Sample format and definitions:
 ``python/debug/lane_vs_hough_eval.py``.
 """
 from __future__ import annotations
@@ -26,6 +31,7 @@ from python.debug.lane_vs_hough_eval import evaluate, to_json, to_md  # noqa: E4
 
 
 def default_predictors(onnx: str | None) -> tuple[dict, str]:
+    from python.debug.lane_vs_hough_eval import DEFAULT_DT_S, reset_selector_state
     from python.perception.lane_select import LearnedLaneSelector
     from python.perception.lanes import lanes_from_view
 
@@ -33,9 +39,14 @@ def default_predictors(onnx: str | None) -> tuple[dict, str]:
     gated = LearnedLaneSelector(None, runtime_factory=lambda _p: None)  # Hough + paint gate
 
     def learned(s):
-        sel = selector.select(s.get("main"), s.get("stitch"), strip=s.get("strip"), dt_s=0.05)
+        if s.get("_clip_reset"):
+            reset_selector_state(selector)
+        dt = s.get("_dt_s", DEFAULT_DT_S)
+        sel = selector.select(s.get("main"), s.get("stitch"), strip=s.get("strip"), dt_s=dt)
         # A fallback or paint-gated tick is not a learned prediction.
         return (sel.result, "") if sel.source == "learned" else (None, str(sel.source))
+
+    learned.reset = lambda: reset_selector_state(selector)
 
     def hough(s):
         return lanes_from_view(s.get("main"), s.get("stitch"))

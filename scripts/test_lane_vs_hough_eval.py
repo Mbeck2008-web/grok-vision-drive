@@ -7,7 +7,7 @@ Seam: ``evaluate(samples, predictors)`` takes the predictors. The analytic check
 stub both methods with exact polylines (learned = GT + 0.6 m, hough = GT - 0.2 m)
 so rms / bias / ECE are known in closed form. The CLI checks run the real Hough
 (``lanes_from_view``) on tiny synthetic painted frames (lane_fuzz_frames.painted)
-and the real LearnedLaneSelector with no model (every learned frame a miss).
+and the real LearnedLaneSelector with no --onnx (a miss only if the default model path is missing).
 
 On main before this change the import fails.
 
@@ -152,21 +152,125 @@ def check_identical_frames_and_mask() -> None:
     calls: list = []
     rep = ev.evaluate(fixture(), stub_predictors(calls))
     fr = rep["frames"]
+    all_names = [s["_name"] for s in fixture()]
     scored = ["f00", "f01", "f02", "f03", "f04", "f05", "f06", "f07", "f10"]
     assert fr["names"] == scored, fr["names"]
-    assert [n for m, n in calls if m == "learned"] == scored
-    assert [n for m, n in calls if m == "hough"] == scored
-    assert len(set(fr["per_method_frame_sha256"].values())) == 1
+    assert [n for m, n in calls if m == "learned"] == all_names, calls
+    assert [n for m, n in calls if m == "hough"] == all_names, calls
+    assert fr["scored_indices"] == [0, 1, 2, 3, 4, 5, 6, 7, 10], fr["scored_indices"]
+    assert fr["fed_indices"] == list(range(11)), fr["fed_indices"]
+    sets = fr["per_method_scored_indices"]
+    assert set(sets) == set(rep["methods"])
+    assert len({tuple(v) for v in sets.values()}) == 1
+    assert next(iter(sets.values())) == fr["scored_indices"]
+    assert "per_method_frame_sha256" not in fr
     assert fr["counts"] == {"samples": 11, "masked": 1, "no_paint": 1, "no_gt_array": 0}, fr["counts"]
     assert fr["masked"] == {"junction": 1}, fr["masked"]
     # The mask is built from GT only: a predictor cannot move it.
     junk = {"learned": lambda s: None, "hough": lambda s: LaneResult(0.0, [], 0.0)}
     rep2 = ev.evaluate(fixture(), junk)
     assert rep2["frames"]["frames_sha256"] == fr["frames_sha256"]
+    assert rep2["frames"]["scored_indices"] == fr["scored_indices"]
     assert rep2["methods"]["learned"]["at_8m"]["n_gt_valid"] == rep2["methods"]["hough"]["at_8m"]["n_gt_valid"] == 9
     assert rep2["methods"]["learned"]["at_8m"]["miss_rate"] == 1.0
     assert rep2["methods"]["learned"]["at_8m"]["rms_m"] is None
-    print("identical frames: both methods called on the same 9 frames in order; mask independent of output OK")
+    print("identical frames: both methods fed all 11 samples in order, scored the same 9; mask independent of output OK")
+
+
+
+def check_stateful_predictor_advances_on_masked_and_resets_on_clip() -> None:
+    """Masked / no-paint frames advance recurrent state; a clip change resets it.
+
+    A stub whose offset is 0.1 m times ticks-since-reset must be called on every
+    sample in file order (including the masked and no-paint frames), and
+    ``predictor.reset()`` must run at a name-prefix change or a wall-clock jump.
+    """
+    # clip a: a00 scored, a01 masked, a02 no-paint, a03 scored
+    # clip c: c00 / c01 continuous walls (dt 0.20), c02 wall jump
+    # clip d: name-prefix change
+    spec = [
+        ("a00", {}, {"wall": 1.00}),
+        ("a01", {"mask": np.array("junction")}, {"wall": 1.05}),
+        ("a02", {"has_paint": False}, {"wall": 1.10}),
+        ("a03", {}, {"wall": 1.15}),
+        ("c00", {}, {"wall": 10.00}),
+        ("c01", {}, {"wall": 10.20}),
+        ("c02", {}, {"wall": 25.00}),
+        ("d00", {}, {"wall": 25.05}),
+    ]
+    samples = []
+    for name, extra, more in spec:
+        s = {"_name": name, "main": BRIGHT, "lane_gt": gt_vec(straight()), "has_paint": True, "_centers": straight()}
+        s.update(extra)
+        s.update(more)
+        samples.append(s)
+
+    log: list = []
+    state = {"n": 0}
+
+    def reset() -> None:
+        state["n"] = 0
+        log.append(("reset", None, None))
+
+    def learned(s):
+        state["n"] += 1
+        log.append(("learned", s["_name"], {"n": state["n"], "dt": s.get("_dt_s"), "clip_reset": s.get("_clip_reset")}))
+        return LaneResult(conf=0.9, lanes_bev=lines(s["_centers"], 0.1 * state["n"]), curvature=0.0)
+
+    def hough(s):
+        log.append(("hough", s["_name"], {"dt": s.get("_dt_s"), "clip_reset": s.get("_clip_reset")}))
+        return LaneResult(conf=0.4, lanes_bev=lines(s["_centers"], -0.2), curvature=0.0)
+
+    learned.reset = reset  # type: ignore[attr-defined]
+    ev.evaluate(samples, {"learned": learned, "hough": hough})
+
+    order = [name for kind, name, _info in log if kind == "learned"]
+    names = [s["_name"] for s in samples]
+    assert order == names, order
+    assert [name for kind, name, _info in log if kind == "hough"] == names
+
+    def info(name):
+        hits = [i for kind, n, i in log if kind == "learned" and n == name]
+        assert hits, name
+        return hits[0]
+
+    assert info("a00")["n"] == 1
+    # Masked + no-paint must have advanced state: if they were skipped, a03 would be 2.
+    assert info("a01")["n"] == 2 and info("a02")["n"] == 3
+    assert info("a03")["n"] == 4
+    # Prefix change a -> c resets.
+    assert info("c00")["n"] == 1
+    assert info("c01")["n"] == 2
+    # Wall jump 10.20 -> 25.00 resets.
+    assert info("c02")["n"] == 1
+    # Prefix change c -> d resets.
+    assert info("d00")["n"] == 1
+
+    assert info("a00")["dt"] == ev.DEFAULT_DT_S and info("a00")["clip_reset"] is True
+    close(info("a01")["dt"], 0.05)
+    close(info("a02")["dt"], 0.05)
+    close(info("a03")["dt"], 0.05)
+    assert info("a01")["clip_reset"] is False and info("a03")["clip_reset"] is False
+    assert info("c00")["clip_reset"] is True and info("c00")["dt"] == ev.DEFAULT_DT_S
+    close(info("c01")["dt"], 0.20)
+    assert info("c01")["clip_reset"] is False
+    assert info("c02")["clip_reset"] is True and info("c02")["dt"] == ev.DEFAULT_DT_S
+    assert info("d00")["clip_reset"] is True and info("d00")["dt"] == ev.DEFAULT_DT_S
+
+    resets_before = []
+    n_reset = 0
+    for kind, name, _info in log:
+        if kind == "reset":
+            n_reset += 1
+        elif kind == "learned":
+            resets_before.append((name, n_reset))
+    # reset() once before a00, c00, c02, d00 (not before in-clip frames).
+    assert dict(resets_before) == {"a00": 1, "a01": 1, "a02": 1, "a03": 1, "c00": 2, "c01": 2, "c02": 3, "d00": 4}, resets_before
+
+    assert ev.clip_prefix("a00") == "a" and ev.clip_prefix("c02") == "c"
+    assert ev.clip_prefix("clip000_084.npz") == "clip000"
+    assert ev.clip_prefix("s00.npz") == ev.clip_prefix("s99.npz") == "s"
+    print("stateful stub: masked/no-paint advance state; prefix change and wall jump reset; dt from wall OK")
 
 
 def check_splits() -> None:
@@ -241,7 +345,7 @@ def check_cli_real_hough_deterministic() -> None:
         assert h8["n_scored"] == len(pred), (h8, pred)
         close(h8["bias_m"], sum(pred) / len(pred))
         close(h8["rms_m"], math.sqrt(sum(p * p for p in pred) / len(pred)))
-        # No model: every learned frame is a miss, counted, not dropped.
+        # Default onnx path is missing here, so every learned frame is a miss, counted, not dropped.
         l8 = rep["methods"]["learned"]["at_8m"]
         assert l8["n_gt_valid"] == 4 and l8["n_scored"] == 0 and l8["miss_rate"] == 1.0, l8
         assert set(rep["methods"]) == {"learned", "hough", "hough_gated"}
@@ -278,6 +382,7 @@ def main() -> None:
     check_constant_offset_analytic()
     check_calibration_analytic()
     check_identical_frames_and_mask()
+    check_stateful_predictor_advances_on_masked_and_resets_on_clip()
     check_splits()
     check_cli_real_hough_deterministic()
     check_not_in_live_path()

@@ -55,7 +55,7 @@ from python.control.override import (
     config_mirror,
     load_override_config,
 )
-from python.control.echo_link import MIN_MOD_VERSION, STATUS_OUTDATED, EchoGate, SessionEcho, outdated_message
+from python.control.echo_link import MIN_MOD_VERSION, STATUS_OUTDATED, EchoGate, EchoRateMeter, SessionEcho, outdated_message
 from python.data.record import ClipRecorder, choose_encoder
 from python.perception.pipeline import ModularPerception
 from python.perception.lane_select import (
@@ -87,6 +87,7 @@ from python.runtime.hw_probe import ema_hz, gpu_vram_used_gb, probe, refuse_live
 from python.runtime.models import ModelRuntime
 from python.runtime.shadow import ShadowConfig, load_shadow_config, shadow_tick
 from python.runtime.state_io import (
+    atomic_write_json,
     default_state,
     load_paint_state,
     print_py_bus,
@@ -769,6 +770,20 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def echo_rates_path() -> Path:
+    """#130 per-session echo rate summary, next to gvd_state.json."""
+    return state_path().with_name("gvd_echo_rates.json")
+
+
+def _persist_echo_rates(summary: dict, when: str) -> None:
+    """Print and save the session's echo rate summary (telemetry only; never raises)."""
+    try:
+        print(f"[GVD] echo rates ({when}): {summary}", flush=True)
+        atomic_write_json(echo_rates_path(), {**summary, "written_at": when, "wall": time.time()})
+    except Exception:
+        pass
+
+
 def main(clock=None) -> None:
     """`clock` is test-only (scripts/gvd_clock_child.py). None keeps every stdlib clock call."""
     args = build_parser().parse_args()
@@ -1016,6 +1031,7 @@ def main(clock=None) -> None:
     # Retail echo freshness: the filter only eats new echoes; a frozen or pre-contract echo
     # disengages / refuses instead of reading as "no override".
     echo_gate = EchoGate()
+    echo_rates = EchoRateMeter()  # #130: tick vs echo rate, telemetry only
     echo_fault_prev: str | None = None
 
     allow_nvenc = args.encode == "nvenc"
@@ -1791,6 +1807,14 @@ def main(clock=None) -> None:
             # only a fresh echo is a new sample. BeamNGpy polls electrics itself every tick.
             echo_bus = vehicle is None and not owns_axes
             echo = echo_gate.observe(engaged=bool(engaged) and echo_bus, ego_fb=ego_fb, now=time.monotonic())
+            rates_done = echo_rates.step(
+                echo,
+                time.monotonic(),
+                active=bool(engaged) and echo_bus,
+                trip=session_echo.read if vehicle is None else None,
+            )
+            if rates_done is not None:
+                _persist_echo_rates(rates_done, "disengaged")
             echo_fault = echo.fault if engaged else None
             if echo_fault:
                 # Link fault (echo frozen while engaged) or a mod too old to stamp its echo.
@@ -2183,7 +2207,7 @@ def main(clock=None) -> None:
                 "fresh": bool(ovr.fresh),
                 "gap_hold": bool(ovr.gap_hold),
             }
-            st["echo"] = {**echo.telemetry(), "min_mod_version": MIN_MOD_VERSION}
+            st["echo"] = {**echo.telemetry(), "min_mod_version": MIN_MOD_VERSION, "rates": echo_rates.summary()}
             if echo.status == STATUS_OUTDATED:
                 st["echo"]["message"] = outdated_message(ego_fb)
             st["shadow"] = {
@@ -2534,6 +2558,12 @@ def main(clock=None) -> None:
     except KeyboardInterrupt:
         print("[GVD] stopped.")
     finally:
+        try:
+            rates_end = echo_rates.finish()
+            if rates_end is not None:
+                _persist_echo_rates(rates_end, "exit")
+        except Exception:
+            pass
         try:
             if hasattr(actuator, "note_engaged"):
                 actuator.note_engaged(False)  # cmd_json: Lua releases the car at once

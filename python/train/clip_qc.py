@@ -12,7 +12,7 @@ from typing import Any, Iterable, Mapping
 
 import numpy as np
 
-from python.collect.clip_mode import MIN_MAIN_HZ, MIN_MOVING_MPS, SHARP_CURVE_PER_M
+from python.collect.clip_mode import MIN_MAIN_HZ, MIN_MOVING_MPS, SHARP_CURVE_MIN_MPS, SHARP_CURVE_PER_M
 from python.collect.liveness import STALL_SPEED_MPS, TELEPORT_SETTLE_S, bad_row_reasons
 from python.collect.signal_labels import _as_signal_list, _norm_cls, _xy
 from python.collect.static_signs import load_static_catalog, world_signs
@@ -320,6 +320,132 @@ def attach_clip_map(
         if rec.get("map") in (None, ""):
             rec["map"] = name
     return row_list
+
+
+
+def _row_id(row: Mapping[str, Any], idx: int) -> int:
+    rid = row.get("i")
+    if isinstance(rid, int) and not isinstance(rid, bool):
+        return int(rid)
+    return int(idx)
+
+
+def row_road_none_signal(row: Mapping[str, Any]) -> bool:
+    """True when the recorder wrote ``road`` but it is not a road segment.
+
+    A missing ``road`` key is legacy/absent, not this signal (D4).
+    """
+    if "road" not in row:
+        return False
+    road = row.get("road")
+    if road is None:
+        return True
+    if isinstance(road, Mapping):
+        return road.get("road_id") in (None, "")
+    return True
+
+
+def row_is_reverse(row: Mapping[str, Any]) -> bool:
+    veh = row.get("veh") if isinstance(row.get("veh"), Mapping) else {}
+    gear = veh.get("gear") if isinstance(veh, Mapping) else None
+    if gear in (None, ""):
+        tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
+        if isinstance(tags, Mapping):
+            tveh = tags.get("veh") if isinstance(tags.get("veh"), Mapping) else {}
+            gear = tveh.get("gear") if isinstance(tveh, Mapping) else tags.get("gear")
+    return str(gear or "").strip().upper().startswith("R")
+
+
+def _settle_source_of(row: Mapping[str, Any]) -> str:
+    src = row.get("settle_source")
+    if src not in (None, ""):
+        return str(src)
+    window = row.get("settle_window")
+    if isinstance(window, Mapping) and window.get("source") not in (None, ""):
+        return str(window.get("source"))
+    return ""
+
+
+def _truthy_recover_flag(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("1", "true"):
+        return True
+    return False
+
+
+def attach_recover(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Write a boolean ``recover`` key on copies of ``rows``.
+
+    (proposed) ``recover`` is a post-impact respawn settle, not the initial
+    spawn and not ``excursion.phase == "recover"``. A copied row is True when
+    it already has a truthy ``recover`` (top-level or ``tags.recover``), or
+    when ``settle_source`` / ``settle_window.source`` is ``"recover"``.
+    Does not rewrite ``state.jsonl``.
+    """
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        rec = dict(row)
+        flag = _truthy_recover_flag(rec.get("recover"))
+        tags = rec.get("tags") if isinstance(rec.get("tags"), Mapping) else {}
+        if isinstance(tags, Mapping) and _truthy_recover_flag(tags.get("recover")):
+            flag = True
+        if _settle_source_of(rec) == "recover":
+            flag = True
+        rec["recover"] = bool(flag)
+        out.append(rec)
+    return out
+
+
+def sharp_curve_credit(
+    rows: Iterable[Mapping[str, Any]],
+    off_road_is: Iterable[int] | None = None,
+) -> dict[str, Any]:
+    """Credit sharp_curve only on forward, on-road motion (D5).
+
+    Uses the existing clip_mode floors: ``SHARP_CURVE_PER_M`` (50 m) and
+    ``SHARP_CURVE_MIN_MPS`` (5.0). Frames in ``off_road_is``, frames with the
+    D4 ``road=None`` signal, and reverse gear are skipped.
+    """
+    blocked = {int(i) for i in (off_road_is or [])}
+    best_curv = 0.0
+    best_i: int | None = None
+    best_speed: float | None = None
+    n_elig = 0
+    for idx, row in enumerate(rows):
+        key = _row_id(row, idx)
+        if key in blocked or row_road_none_signal(row) or row_is_reverse(row):
+            continue
+        ego = row.get("ego") if isinstance(row.get("ego"), Mapping) else {}
+        yr, sp = _num(ego.get("yaw_rate") if isinstance(ego, Mapping) else None), _num(
+            ego.get("speed_mps") if isinstance(ego, Mapping) else None
+        )
+        if yr is None or sp is None or sp < float(SHARP_CURVE_MIN_MPS):
+            continue
+        curv = abs(yr) / sp
+        n_elig += 1
+        if curv > best_curv:
+            best_curv = curv
+            best_i = key
+            best_speed = sp
+    observed = best_curv >= float(SHARP_CURVE_PER_M)
+    radius = math.inf if best_curv <= 0.0 else 1.0 / best_curv
+    if observed:
+        note = f"sharp_curve: tightest radius {radius:.0f} m at i={best_i} (need <= {1.0 / SHARP_CURVE_PER_M:.0f} m, on-road forward)"
+    else:
+        if best_curv > 0.0:
+            note = f"sharp_curve: tightest on-road forward radius {radius:.0f} m (need <= {1.0 / SHARP_CURVE_PER_M:.0f} m)"
+        else:
+            note = "sharp_curve: no on-road forward sample at speed"
+    return {
+        "observed": bool(observed),
+        "note": note,
+        "i": best_i,
+        "radius_m": None if not math.isfinite(radius) else float(radius),
+        "curv_per_m": float(best_curv),
+        "speed_mps": best_speed,
+        "n_eligible": n_elig,
+    }
 
 
 def _resolve_clip_file(clip_dir: Path, rel: str) -> Path | None:
@@ -1196,7 +1322,7 @@ def analyze_rows(
                         break
         start = end
 
-    # D1/D2/O1/Q1 QC flags (off-road, overexposure, sem BACKGROUND, missing map)
+    # D1/D4/D2/O1/Q1 QC flags (off-road including road=None, overexposure, sem BACKGROUND, missing map)
     ox_set: set[int] = set()
     if overexposed_by_i is not None:
         if isinstance(overexposed_by_i, Mapping):
@@ -1215,6 +1341,10 @@ def analyze_rows(
 
         gt_row = gt_map.get(rid_int) if rid_int is not None else None
         if gt_row and gt_row.get("off_road") is True:
+            reasons_per_row[idx].add("off_road")
+        elif row_road_none_signal(row):
+            # D4: recorder wrote road=None (sidewalk / embankment). Same reason
+            # as D1 so a frame that also fails the half-width test counts once.
             reasons_per_row[idx].add("off_road")
         else:
             info = road_info[idx]
@@ -1376,7 +1506,15 @@ def classify_clip(
     ):
         pretrain_reasons.append("ego_damaged_or_impact")
 
-    if tags.get("edge_case_observed") is False:
+    observed = tags.get("edge_case_observed")
+    if str(tags.get("edge_case") or "") == "sharp_curve":
+        off_is = {
+            int(item["i"])
+            for item in (analysis.get("rows") or [])
+            if "off_road" in (item.get("reasons") or []) and item.get("i") is not None
+        }
+        observed = sharp_curve_credit(raw_rows, off_road_is=off_is)["observed"]
+    if observed is False:
         pretrain_reasons.append("edge_case_not_observed")
 
     if stuck_share > MAX_TRAIN_STUCK_SHARE:
@@ -1462,12 +1600,22 @@ def analyze_clip(
         collect=collect,
         check_images=check_images,
     )
+    off_is = {
+        int(item["i"])
+        for item in (analysis.get("rows") or [])
+        if "off_road" in (item.get("reasons") or []) and item.get("i") is not None
+    }
+    curve = sharp_curve_credit(rows, off_road_is=off_is)
+    recover_rows = attach_recover(rows)
+    recover_n = sum(1 for r in recover_rows if r.get("recover"))
     return {
         "kind": "gvd_clip_qc",
         "clip": clip.name,
         "clip_map": map_name,
         "clip_class": clip_class,
         "reason_codes": reason_codes,
+        "sharp_curve": curve,
+        "recover_rows": recover_n,
         "total_rows": len(rows),
         "masked_rows": analysis["masked_rows"],
         "usable_train_rows": analysis["usable_train_rows"],

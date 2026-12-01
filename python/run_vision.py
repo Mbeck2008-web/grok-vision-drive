@@ -642,6 +642,12 @@ def build_parser() -> argparse.ArgumentParser:
         "Visualizer ground truth stays behind --debug-gt.",
     )
     ap.add_argument(
+        "--declared-driver",
+        default="",
+        help="With --drive-log, what drives the car this run (for example beamng_ai), "
+        "written to the log header for scripts/shadow_report.py. Logged only.",
+    )
+    ap.add_argument(
         "--debug-gt",
         action="store_true",
         help="DEBUG ONLY, off by default: draw sim/map overlays that use BeamNG ground "
@@ -1149,7 +1155,8 @@ def main(clock=None) -> None:
 
         drive_log = DriveLog(drive_log_path)
         print(f"[GVD] drive log -> {drive_log.path}", flush=True)
-        if bool(getattr(args, "drive_log_gt", False)):
+        # A --scene-onnx model's label frame is read from its ONNX metadata after it loads (below).
+        if bool(getattr(args, "drive_log_gt", False)) and not (scene_ckpt is None and args.lane_source == "scene"):
             ckpt_origin = None
             if scene_ckpt is not None:
                 ckpt_origin = str((getattr(scene_ckpt, "meta", None) or {}).get("gvd_gt_origin") or "") or None
@@ -1233,6 +1240,37 @@ def main(clock=None) -> None:
                 )
         elif args.lane_source == "gt":
             print("[GVD] lane source=gt road-network center at 8 m", flush=True)
+        if drive_log is not None:
+            from python.debug.drive_log import PaintLaneGt, repo_commit, shadow_header
+            from python.debug.gt_logger import current_level
+
+            onnx_meta: dict = {}
+            if args.lane_source == "scene" and getattr(scene_lane, "session", None) is not None:
+                try:
+                    onnx_meta = dict(scene_lane.session.get_modelmeta().custom_metadata_map)
+                except Exception:
+                    onnx_meta = {}
+            if bool(getattr(args, "drive_log_gt", False)) and drive_gt is None:
+                # Same frame the scene net was trained in (E0 stamp), else the ref node.
+                drive_gt = PaintLaneGt(origin=str(onnx_meta.get("gvd_gt_origin") or "") or None)
+                drive_gt.load(bng)
+                print("[GVD] drive-log GT: painted 8 m center, log only", flush=True)
+            try:
+                level = current_level(bng)
+            except Exception:
+                level = None
+            drive_log.write(
+                shadow_header(
+                    level=level,
+                    model_path=getattr(scene_lane, "path", None) if args.lane_source == "scene" else None,
+                    onnx_meta=onnx_meta,
+                    model_cams=getattr(scene_lane, "cams", ()) if args.lane_source == "scene" else (),
+                    no_engage=bool(args.no_engage),
+                    declared_driver=str(getattr(args, "declared_driver", "") or "") or None,
+                    gt_origin=None if drive_gt is None else drive_gt.origin_label(),
+                    commit=repo_commit(ROOT),
+                )
+            )
         active_preset = "small" if size_plan is None else size_plan.preset
         last_pressure = time.perf_counter()
         last_infer_ms = None
@@ -2411,6 +2449,16 @@ def main(clock=None) -> None:
                         "model_lane_x": model_x,
                         "steer_law": steer_law,
                         "launch_yaw_rad": launch_yaw,
+                        "engaged": bool(engaged),
+                        "model_conf": scene_conf,
+                        "cmd_reason": str(applied.reason),
+                        "cmd_applied": bool(getattr(applied, "applied", False)),
+                        "scene_state": (
+                            "refused" if scene_guard is not None and scene_guard.refused is not None
+                            else "hold" if scene_hold
+                            else "stop" if scene_stop
+                            else None
+                        ),
                     },
                     include_gt=drive_gt is not None,
                     gt_lane_x=gt_x,

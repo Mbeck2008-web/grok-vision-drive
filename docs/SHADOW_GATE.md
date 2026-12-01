@@ -39,8 +39,21 @@ Real names on main:
 
 - The full shadow-gate row (masks, commit, model hash). `--drive-log` / `--drive-log-gt` (`docs/DRIVE_LOG.md`) writes the model 8 m `lane_x` and, when the GT flag is on, the painted-lane center at 8 m for that same tick. The older `--gt-log` `gt_center_x` is still the road network, not paint. The drive-log GT value is not a control or viz input.
 - A junction mask in the live log.
-- A respawn / reset flag in the GT log rows.
-- A grader for a shadow log.
+- A respawn / reset flag in the GT log rows (the grader derives one offline).
+- A near-black mask in the live log.
+- Offline paint relabeling of a shadow log (`relabel_shadow.py`, spec B2b).
+
+## Grader (built, report-only)
+
+`scripts/shadow_report.py <drive log>` grades one `run_vision --lane-source scene --scene-onnx <model> --no-engage --drive-log PATH --drive-log-gt --declared-driver <who>` log. It scores `model_lane_x` against the painted 8 m center with `score_centers` over unmasked ticks and prints `UNPROVEN (report-only)` (exit 0). It refuses, with exit 2 and no score, when the header is missing; the map is not west_coast_usa; the model is not main-camera only or carries `gvd_ctl_cond`; the model has no single `gvd_gt_origin`; the header is not `--no-engage`; `GVD_LIVE_TONE` was set; the commit is not a descendant of the A2 merge, or that cannot be checked; any tick is engaged, applied, has a nonzero command, or has a `cmd_reason` that is not a not-engaged release; a GT value has no frame or another frame; a line before the last cannot be read (a torn last line, a crash tail, is reported and skipped); or no tick is scored. The report is labelled `first look (live GT), not spec baseline`, prints the caveats below, and prints `frame_age_s` median / p90 / max over scored ticks so the tick-pose lag can be sized.
+
+Masks: the row's own `mask`, the scene guard state (stop / hold / refused), and respawn, settle and impact derived offline from the logged pose and speed (`RespawnWatch`, `SETTLE_FLAG_S`, `ImpactWatch`).
+
+Known deviations from the shadow-run spec:
+
+- GT is the live `--drive-log-gt` paint label (same labeler code), not an offline relabel. There is no hop mask, so the baseline is not comparable to hop-masked training metrics.
+- Junction and near-black frames are not masked. The report lists them as not masked.
+- Rows carry the tick's pose, not a pose interpolated at the frame capture time (`frame_t`).
 
 ## What the log must contain
 

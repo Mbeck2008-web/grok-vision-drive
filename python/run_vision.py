@@ -2452,6 +2452,7 @@ def main(clock=None) -> None:
                         "engaged": bool(engaged),
                         "model_conf": scene_conf,
                         "cmd_reason": str(applied.reason),
+                        "cmd_applied": bool(getattr(applied, "applied", False)),
                         "scene_state": (
                             "refused" if scene_guard is not None and scene_guard.refused is not None
                             else "hold" if scene_hold

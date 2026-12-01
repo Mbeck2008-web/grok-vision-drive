@@ -53,6 +53,7 @@ ROW_FIELDS = (
     "engaged",
     "model_conf",
     "cmd_reason",
+    "cmd_applied",
     "scene_state",
 )
 
@@ -110,7 +111,7 @@ def build_drive_row(
     for key in ROW_FIELDS:
         if key == "pos":
             row[key] = _pos(src.get(key))
-        elif key == "engaged":
+        elif key in ("engaged", "cmd_applied"):
             value = src.get(key)
             row[key] = value if isinstance(value, bool) else None
         elif key in ("gear", "steer_why", "frame_id", "cmd_reason", "scene_state"):

@@ -70,9 +70,10 @@ def _rows():
             "wall": t, "frame_id": i, "pos": pos, "speed_mps": speed,
             "model_lane_x": 0.1 * (i % 5), "gt_lane_x": 0.2, "gt_origin": ORIGIN,
             "engaged": False, "steer_cmd": 0.0, "throttle": 0.0, "brake": 0.0,
-            "cmd_reason": "not_engaged", "model_conf": 0.9, "scene_state": None,
+            "cmd_reason": "not_engaged", "cmd_applied": False, "model_conf": 0.9, "scene_state": None,
         })
     rows[3]["scene_state"] = "stop"
+    rows[3]["cmd_reason"] = "scene_lane_low"  # a guard stop while disengaged is a release, allowed
     rows[4]["gt_lane_x"] = None  # no paint: invalid, not a centered lane
     rows[5]["model_lane_x"] = None
     rows[6]["mask"] = "junction"
@@ -139,12 +140,37 @@ def check_refusals() -> None:
     cases["frame unavailable"] = [_header()] + r
     r = _rows(); r[12]["throttle"] = 0.3
     cases["nonzero cmd"] = [_header()] + r
+    r = _rows()
+    for row in r:
+        row["gt_lane_x"] = None
+    cases["no scored ticks"] = [_header()] + r
+    cases["no_engage false"] = [_header(no_engage=False)] + _rows()
+    h = _header(); del h["no_engage"]
+    cases["no_engage missing"] = [h] + _rows()
+    r = _rows(); del r[13]["gt_origin"]
+    cases["gt no frame"] = [_header()] + r
+    r = _rows(); r[14]["gt_origin"] = None
+    cases["gt null frame"] = [_header()] + r
+    r = _rows(); r[15]["cmd_applied"] = True
+    cases["applied"] = [_header()] + r
+    r = _rows(); del r[16]["cmd_applied"]
+    cases["applied missing"] = [_header()] + r
+    r = _rows(); r[17]["cmd_reason"] = "ok"
+    cases["reason ok"] = [_header()] + r
+    r = _rows(); r[18]["cmd_reason"] = "aeb_brake"
+    cases["reason aeb"] = [_header()] + r
+    r = _rows(); r[19]["cmd_reason"] = None
+    cases["reason missing"] = [_header()] + r
     want = {
         "no header": "no header", "map": "map", "cams": "main-camera", "ctl": "gvd_ctl_cond",
         "origin missing": "gvd_gt_origin", "origin unknown": "gvd_gt_origin", "origin mixed": "gvd_gt_origin",
         "tone": "GVD_LIVE_TONE", "commit unknown": "cannot be checked", "commit none": "cannot be checked",
         "engaged": "engaged", "engaged missing": "no engaged field", "frame mismatch": "GT frame",
         "frame unavailable": "GT frame", "nonzero cmd": "nonzero",
+        "no scored ticks": "no scored ticks", "no_engage false": "--no-engage", "no_engage missing": "--no-engage",
+        "gt no frame": "no gt_origin", "gt null frame": "no gt_origin", "applied": "applied",
+        "applied missing": "applied", "reason ok": "cmd_reason", "reason aeb": "cmd_reason",
+        "reason missing": "cmd_reason",
     }
     assert set(want) == set(cases)
     for name, rows in cases.items():
@@ -207,7 +233,7 @@ def check_drive_log_fields(tmp: Path) -> None:
 
     log = DriveLog(tmp / "d2.jsonl")
     row = record_drive_tick(log, DriveCommand(steer=0.0, throttle=0.0, brake=0.0, seq=1, reason="not_engaged"), {})
-    for key in ("engaged", "model_conf", "cmd_reason", "scene_state"):
+    for key in ("engaged", "model_conf", "cmd_reason", "cmd_applied", "scene_state"):
         assert key in row and row[key] is None, (key, row)
     row = record_drive_tick(
         log, DriveCommand(steer=0.0, throttle=0.0, brake=0.0, seq=2, reason="not_engaged"),
@@ -275,7 +301,7 @@ def check_live_scene_header(tmp: Path) -> None:
     assert ticks and all(r["engaged"] is False for r in ticks), ticks[:2]
     # The stub's NullActuator.stop is a brake-1 stop_command; Tech's BeamNGPyActuator.stop
     # returns the brake-0 release. Only the reason is common to both.
-    assert all(r["cmd_reason"] == "not_engaged" for r in ticks), ticks[:2]
+    assert all(r["cmd_reason"] == "not_engaged" and r["cmd_applied"] is False for r in ticks), ticks[:2]
     assert all(r["gt_origin"] == "body_centreline_unavailable" and r["gt_lane_x"] is None for r in ticks)
     rep = _grade(rows)
     assert any("GT frame" in why for why in rep["refused"]), rep["refused"]

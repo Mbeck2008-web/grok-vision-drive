@@ -40,6 +40,23 @@ NOT_MASKED = ("junction", "near_black")
 CMD_KEYS = ("steer_cmd", "throttle", "brake")
 
 
+def not_engaged_reasons() -> frozenset[str]:
+    """Command reasons a disengaged tick may carry: all are releases (brake 0 on Tech).
+
+    ``not_engaged`` (``may_drive``), the run_vision guard stops that a disengaged
+    ``BeamNGPyActuator.stop`` turns into a release, and the unknown-ego releases.
+    Anything else (``ok``, an AEB hold, ``reverse``, an override, missing) is refused:
+    those are the reasons that drive, or park-hold the car with brake 1.
+    """
+    from python.control.ego_speed import UNKNOWN_EGO_REASONS
+    from python.train.scene_live import SCENE_SHAPE_HOLD
+
+    return frozenset(
+        {"not_engaged", "scene_lane_low", SCENE_SHAPE_HOLD, "scene_ckpt_low", "gt_lane_missing", "bus_mismatch"}
+        | set(UNKNOWN_EGO_REASONS)
+    )
+
+
 def git_is_descendant(sha: Any) -> bool | None:
     """True when ``sha`` contains the A2 merge; None when it cannot be checked."""
     text = str(sha or "").strip()
@@ -97,6 +114,8 @@ def refusals(header: dict | None, ticks: list[dict], is_descendant: Callable[[An
     origin = _single(meta.get("gvd_gt_origin"))
     if origin is None:
         out.append(f"model label frame gvd_gt_origin={meta.get('gvd_gt_origin')!r} is missing, unknown or mixed (E0)")
+    if header.get("no_engage") is not True:
+        out.append(f"header no_engage={header.get('no_engage')!r}: the run was not --no-engage")
     if str(header.get("gvd_live_tone") or "").strip():
         out.append("GVD_LIVE_TONE was set")
     anc = is_descendant(header.get("commit"))
@@ -110,6 +129,9 @@ def refusals(header: dict | None, ticks: list[dict], is_descendant: Callable[[An
         out.append(f"{engaged} tick(s) engaged")
     if unknown:
         out.append(f"{unknown} tick(s) with no engaged field")
+    no_frame = sum(1 for r in ticks if _num(r.get("gt_lane_x")) is not None and not r.get("gt_origin"))
+    if no_frame:
+        out.append(f"{no_frame} tick(s) with a GT value and no gt_origin")
     frames = sorted({str(r.get("gt_origin")) for r in ticks if r.get("gt_origin") is not None})
     bad = [f for f in frames if f != origin]
     if origin is not None and bad:
@@ -117,6 +139,13 @@ def refusals(header: dict | None, ticks: list[dict], is_descendant: Callable[[An
     nonzero = sum(1 for r in ticks if any((_num(r.get(k)) or 0.0) != 0.0 for k in CMD_KEYS))
     if nonzero:
         out.append(f"{nonzero} tick(s) with a nonzero steer/throttle/brake command")
+    applied = sum(1 for r in ticks if r.get("cmd_applied") is not False)
+    if applied:
+        out.append(f"{applied} tick(s) with cmd_applied not false (applied or not logged)")
+    allowed = not_engaged_reasons()
+    reasons = sorted({str(r.get("cmd_reason")) for r in ticks if r.get("cmd_reason") not in allowed})
+    if reasons:
+        out.append(f"cmd_reason not a not-engaged release: {', '.join(reasons)}")
     if not ticks:
         out.append("no tick rows")
     return out
@@ -185,6 +214,8 @@ def grade(rows: Iterable[dict], *, is_descendant: Callable[[Any], bool | None] =
             pred.append(p)
             truth.append(g)
     err = sorted(abs(a - b) for a, b in zip(pred, truth))
+    if ticks and not pred and not refused:
+        refused.append("no scored ticks (every tick masked, or no prediction / no paint GT)")
 
     def _pct(q: float) -> float | None:
         if not err:

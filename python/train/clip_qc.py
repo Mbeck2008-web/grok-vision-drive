@@ -977,14 +977,8 @@ def analyze_clip(
     settle_s: float = TELEPORT_MASK_S,
     warmup_s: float = MAP_LOAD_WARMUP_S,
     signal_radius_m: float = SIGNAL_MASK_RADIUS_M,
-    require_label_grade: bool = False,
 ) -> dict[str, Any]:
-    """Run full read-only offline QC on one Recorder v2 clip directory.
-
-    ``require_label_grade`` (default off) demotes a clip that is not
-    label-grade out of ``train``. Reporting (``label_grade`` / ``clean``)
-    always reflects the measured status and does not depend on this flag.
-    """
+    """Run full read-only offline QC on one Recorder v2 clip directory."""
     clip = Path(clip_dir)
     rows = _read_jsonl(clip / "state.jsonl")
     collect = _read_json(clip / "collect.json")
@@ -1017,7 +1011,7 @@ def analyze_clip(
         warmup_s=warmup_s,
         signal_radius_m=signal_radius_m,
     )
-    from python.train.stale_frame_qc import apply_row_image_masks, label_grade_status
+    from python.train.stale_frame_qc import apply_row_image_masks
 
     apply_row_image_masks(analysis, clip, rows, include_unresolved_vo=True)
     clip_class, reason_codes = classify_clip(
@@ -1028,10 +1022,6 @@ def analyze_clip(
         collect=collect,
         check_images=check_images,
     )
-    grade = label_grade_status(rows)
-    if require_label_grade and not grade["label_grade"] and clip_class != "reject":
-        reason_codes = list(dict.fromkeys([*reason_codes, "not_label_grade"]))
-        clip_class = "pretrain_only"
     return {
         "kind": "gvd_clip_qc",
         "clip": clip.name,
@@ -1046,9 +1036,6 @@ def analyze_clip(
         "highway_lane_spread": analysis["highway_lane_spread"],
         "excluded_target_fields": list(EXCLUDED_TARGET_FIELDS),
         "stale_frames": analysis.get("stale_frames"),
-        "label_grade": grade["label_grade"],
-        "clean": grade["clean"],
-        "label_grade_reason": grade["reason"],
         "rows": analysis["rows"],
     }
 
@@ -1078,13 +1065,8 @@ def apply_clip_qc_masks(
     settle_s: float = TELEPORT_MASK_S,
     warmup_s: float = MAP_LOAD_WARMUP_S,
     signal_radius_m: float = SIGNAL_MASK_RADIUS_M,
-    require_label_grade: bool = False,
 ) -> dict[str, Any]:
-    """Mark driving-target mask flags in-place on ``state_rows`` and ``kept_rows``.
-
-    ``require_label_grade`` (default off) also masks every row of a clip that
-    is not label-grade. Default inclusion is unchanged.
-    """
+    """Mark driving-target mask flags in-place on ``state_rows`` and ``kept_rows``."""
     full = list(state_rows)
     if not full:
         return {"total_rows": 0, "masked_rows": 0, "reason_counts": {k: 0 for k in REASON_ORDER}}
@@ -1141,20 +1123,6 @@ def apply_clip_qc_masks(
         from python.train.stale_frame_qc import apply_row_image_masks
 
         apply_row_image_masks(analysis, src_dir, sub, include_unresolved_vo=True)
-        if require_label_grade:
-            from python.train.stale_frame_qc import label_grade_status, NOT_LABEL_GRADE_REASON
-
-            if not label_grade_status(sub)["label_grade"]:
-                for item in analysis["rows"]:
-                    reasons = list(item.get("reasons") or [])
-                    if NOT_LABEL_GRADE_REASON not in reasons:
-                        reasons.append(NOT_LABEL_GRADE_REASON)
-                    item["reasons"] = reasons
-                    item["masked"] = True
-                analysis["reason_counts"][NOT_LABEL_GRADE_REASON] = len(analysis["rows"])
-                from python.train.stale_frame_qc import _recompute_usable
-
-                _recompute_usable(analysis, len(sub))
         for name, cnt in analysis["reason_counts"].items():
             agg_counts[name] = agg_counts.get(name, 0) + int(cnt)
         total_masked += int(analysis["masked_rows"])

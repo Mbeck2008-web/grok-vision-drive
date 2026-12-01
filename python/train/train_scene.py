@@ -486,12 +486,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="When --mask-clip-qc is set, drop masked rows before holdout instead of target-level masking.",
     )
     parser.add_argument(
-        "--require-label-grade",
-        action="store_true",
-        help="Exclude clips that are not label-grade (fails against VO) from training. "
-        "Off by default: those clips are reported as not clean but still included.",
-    )
-    parser.add_argument(
         "--mask-files",
         default="",
         help=(
@@ -2688,7 +2682,6 @@ def train_directory(
     mask_files: str = "",
     mask_clip_qc: bool = False,
     clip_qc_drop: bool = False,
-    require_label_grade: bool = False,
     drop_wrong_way: bool = False,
     road_dump: str = "",
     max_road_clip: float = -1.0,
@@ -2882,14 +2875,11 @@ def train_directory(
         rows, mask_sources = apply_mask_files_multi(strip_roots, rows, mask_files)
     elif mask_sources:
         rows = drop_masked(rows, set().union(*(source["ids"] for source in mask_sources)))
-    if mask_clip_qc or require_label_grade:
+    if mask_clip_qc:
         from python.train.clip_qc import apply_clip_qc_masks
         from python.train.scene_loader import recompute_dt
 
-        qc_stats = apply_clip_qc_masks(
-            state_rows, rows, root=root, road_dump=road_dump or None,
-            require_label_grade=require_label_grade,
-        )
+        qc_stats = apply_clip_qc_masks(state_rows, rows, root=root, road_dump=road_dump or None)
         print(
             f"[GVD] clip-qc: masked={qc_stats['masked_rows']}/{qc_stats['total_rows']} "
             f"reasons={ {k: v for k, v in qc_stats['reason_counts'].items() if v} }",
@@ -4602,7 +4592,6 @@ def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[s
         mask_files=str(args.mask_files or ""),
         mask_clip_qc=bool(getattr(args, "mask_clip_qc", False)),
         clip_qc_drop=bool(getattr(args, "clip_qc_drop", False)),
-        require_label_grade=bool(getattr(args, "require_label_grade", False)),
         drop_wrong_way=drop_wrong_way,
         road_dump=road_dump,
         max_road_clip=max_road_clip,
@@ -5172,7 +5161,6 @@ def main(argv: list[str] | None = None) -> None:
                 mask_files=str(args.mask_files or ""),
                 mask_clip_qc=bool(getattr(args, "mask_clip_qc", False)),
                 clip_qc_drop=bool(getattr(args, "clip_qc_drop", False)),
-        require_label_grade=bool(getattr(args, "require_label_grade", False)),
                 drop_wrong_way=drop_wrong_way,
                 road_dump=road_dump,
                 max_road_clip=max_road_clip,

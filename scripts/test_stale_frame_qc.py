@@ -215,113 +215,6 @@ def test_mutant_unresolved_vo_list() -> None:
         sf._UNRESOLVED_VO_STALL.update(orig)
 
 
-def test_clip000_clip015_never_clean() -> None:
-    """(a) clip000 and clip015 are never reported as clean / label-grade."""
-    from python.train.stale_frame_qc import include_clip_in_training, label_grade_status
-
-    for name, path in (("clip000", CLIP000), ("clip015", CLIP015)):
-        clip = _require(path, name)
-        if clip is None:
-            continue
-        rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
-        st = label_grade_status(rows)
-        assert st["label_grade"] is False, name
-        assert st["clean"] is False, name
-        assert st["reason"] == "fails against VO", st
-        res = analyze_clip(clip, check_images=False)
-        assert res["label_grade"] is False
-        assert res["clean"] is False
-        assert res["label_grade_reason"] == "fails against VO"
-        # default inclusion is unchanged: require_label_grade off does not demote by this flag
-        res_opt = analyze_clip(clip, check_images=False, require_label_grade=True)
-        assert res["clip_class"] != "pretrain_only" or "not_label_grade" not in res["reason_codes"]
-        assert include_clip_in_training(res, require_label_grade=False) == (res["clip_class"] == "train")
-        assert include_clip_in_training(res_opt, require_label_grade=True) is False
-        if res["clip_class"] != "reject":
-            assert res_opt["clip_class"] == "pretrain_only"
-            assert "not_label_grade" in res_opt["reason_codes"]
-
-
-def test_default_loading_unchanged() -> None:
-    """(b) default apply_clip_qc_masks / analyze_clip inclusion does not mask the whole clip."""
-    for name, path, whole in (("clip000", CLIP000, 269), ("clip015", CLIP015, 206)):
-        clip = _require(path, name)
-        if clip is None:
-            continue
-        res = analyze_clip(clip, check_images=False)
-        # not-label-grade is reported, but default class is not flipped by that report
-        assert "not_label_grade" not in res["reason_codes"]
-        rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
-        kept = [dict(r) for r in rows]
-        stats = apply_clip_qc_masks(rows, kept, root=clip)  # default: require_label_grade=False
-        assert stats["masked_rows"] < whole, (name, stats["masked_rows"])
-        assert not all(r.get("clip_qc_masked") for r in rows)
-        assert all("not_label_grade" not in (r.get("clip_qc_reasons") or []) for r in rows)
-
-
-def test_require_label_grade_excludes() -> None:
-    """(c) with --require-label-grade, clip000 and clip015 are excluded; others are not."""
-    from python.train.stale_frame_qc import include_clip_in_training
-
-    for name, path in (("clip000", CLIP000), ("clip015", CLIP015)):
-        clip = _require(path, name)
-        if clip is None:
-            continue
-        res = analyze_clip(clip, check_images=False, require_label_grade=True)
-        assert include_clip_in_training(res, require_label_grade=True) is False
-        rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
-        kept = [dict(r) for r in rows]
-        stats = apply_clip_qc_masks(rows, kept, root=clip, require_label_grade=True)
-        assert stats["masked_rows"] == len(rows), (name, stats["masked_rows"], len(rows))
-        assert all(r.get("clip_qc_masked") for r in rows)
-        assert all("not_label_grade" in (r.get("clip_qc_reasons") or []) for r in rows)
-
-    for name, path in (("clip003", CLIP003), ("clip028", CLIP028)):
-        clip = _require(path, name)
-        if clip is None:
-            continue
-        res_d = analyze_clip(clip, check_images=False)
-        res_o = analyze_clip(clip, check_images=False, require_label_grade=True)
-        assert res_d["label_grade"] is True
-        assert res_d["clean"] is True
-        assert res_d["label_grade_reason"] is None
-        assert res_d["clip_class"] == res_o["clip_class"]
-        assert res_d["reason_codes"] == res_o["reason_codes"]
-        assert "not_label_grade" not in res_o["reason_codes"]
-        assert include_clip_in_training(res_o, require_label_grade=True) == (res_o["clip_class"] == "train")
-
-
-def test_name_alone_does_not_flag_label_grade() -> None:
-    """A different recording named clip_000_* is not flagged."""
-    from python.train.stale_frame_qc import label_grade_status
-
-    rows = [{"i": i, "t": 100.0 + i * 0.2, "ego": {"pos": [0, i, 0], "dir": [1, 0, 0], "speed_mps": 8}} for i in range(180)]
-    st = label_grade_status(rows)
-    assert st["label_grade"] is True and st["clean"] is True
-
-
-def test_mutant_label_grade_always_clean() -> None:
-    from python.train import stale_frame_qc as sf
-
-    clip = _require(CLIP000, "clip000")
-    if clip is None:
-        return
-    rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
-    orig = dict(sf._NOT_LABEL_GRADE)
-    sf._NOT_LABEL_GRADE.clear()
-    try:
-        st = sf.label_grade_status(rows)
-        assert st["clean"] is True  # mutant: empty table
-        assert st["clean"] is False, "empty known table must not be treated as the real status for clip000"
-    except AssertionError:
-        pass
-    else:
-        raise AssertionError("mutant (no known clips) was not caught")
-    finally:
-        sf._NOT_LABEL_GRADE.update(orig)
-    assert sf.label_grade_status(rows)["clean"] is False
-
-
 def main() -> int:
     tests = [
         test_clip015_real_stale_frames_masked,
@@ -331,11 +224,6 @@ def main() -> int:
         test_clip015_unresolved_vo_stall_masked,
         test_unresolved_vo_stall_does_not_flag_other_clips,
         test_mutant_unresolved_vo_list,
-        test_clip000_clip015_never_clean,
-        test_default_loading_unchanged,
-        test_require_label_grade_excludes,
-        test_name_alone_does_not_flag_label_grade,
-        test_mutant_label_grade_always_clean,
     ]
     for fn in tests:
         fn()

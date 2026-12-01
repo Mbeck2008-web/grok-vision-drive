@@ -179,39 +179,3 @@ def apply_row_image_masks(
         )
     _recompute_usable(analysis, len(rows))
     return report
-
-
-def include_clip_in_training(result: Mapping[str, Any], *, require_label_grade: bool = False) -> bool:
-    """Whether a clip-QC result is accepted as training data.
-
-    Default (``require_label_grade=False``) follows ``clip_class == "train"``
-    only, so clip000/clip015 stay included if they otherwise classify as train.
-    With the opt-in, a clip that is not label-grade is excluded.
-    """
-    if require_label_grade and not result.get("label_grade", True):
-        return False
-    return result.get("clip_class") == "train"
-
-
-def mask_clip_not_label_grade(
-    state_rows: list[dict[str, Any]],
-    kept_rows: list[dict[str, Any]],
-    rows_in_clip: list[dict[str, Any]] | None = None,
-) -> bool:
-    """If this recording is not label-grade, mark every row masked. Returns True if it did.
-
-    In-memory only. Does not change default inclusion unless the caller uses
-    this under ``require_label_grade``.
-    """
-    probe = rows_in_clip if rows_in_clip is not None else state_rows
-    status = label_grade_status(probe)
-    if status["label_grade"]:
-        return False
-    reason = [NOT_LABEL_GRADE_REASON]
-    for row in list(state_rows) + list(kept_rows):
-        row["clip_qc_masked"] = True
-        row["driving_target_masked"] = True
-        prev = list(row.get("clip_qc_reasons") or [])
-        if NOT_LABEL_GRADE_REASON not in prev:
-            row["clip_qc_reasons"] = prev + reason
-    return True

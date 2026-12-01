@@ -156,7 +156,9 @@ def _deck_walk(
     an end of one is within ``join_m`` in plan of the other and on one deck
     with it there (``|dz| < DECK_DZ_M``, same_deck vectorised). A touching
     segment joins when one of its ends is reached within ``budget_m`` (plan
-    metres, straight hops from the car). ``half_w`` (per segment) widens the
+    metres, straight hops from the car); a segment on the car's level at both
+    ends (|dz| < DECK_DZ_M) joins when it touches and lies within ``budget_m``
+    of the car in plan (no path-cost cut for same-level roads). ``half_w`` (per segment) widens the
     join to ``join_m`` past the half width of the road an end lands on (a 19 m
     lot whose end node stops at the through road's kerb). A segment whose
     height at the plan foot is not same_deck with ``deck`` and more than

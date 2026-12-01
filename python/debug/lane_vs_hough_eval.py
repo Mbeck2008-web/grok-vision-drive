@@ -484,7 +484,7 @@ def to_md(report: Mapping[str, Any]) -> str:
         f"Mask reasons: {fr['masked'] or 'none'}. Frame set sha256 `{fr['frames_sha256'][:16]}`, identical for every method. "
         f"Tunnel source: {fr['tunnel_source']}.",
         "",
-        "| method | y | n GT | n scored | miss rate | rms m | bias m | |err| p50 | |err| p90 | hit rate |",
+        "| method | y | n GT | n scored | miss rate | rms m | bias m | abs err p50 | abs err p90 | hit rate |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, m in sorted(report["methods"].items()):

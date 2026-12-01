@@ -645,7 +645,7 @@ def _help_lines() -> list[str]:
         "  j/k  select row   h/l nudge",
         "  Enter / click  toggle",
         "  0  clean cabin (stage only)",
-        "  1  occupancy (from tracks)",
+        "  1  occupancy (tracks)",
         "  2  detector boxes in PIP",
         "  3  lane polynomials",
         "  4  camera FOV wedges",

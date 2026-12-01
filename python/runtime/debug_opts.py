@@ -179,7 +179,7 @@ VIZ_ROWS: tuple[dict[str, Any], ...] = (
     {
         "id": "viz_occ",
         "kind": "bool",
-        "label": "1 occupancy (from tracks)",
+        "label": "1 occupancy (tracks)",
         "attr": "viz_occ",
         "hint": "not a learned grid",
     },

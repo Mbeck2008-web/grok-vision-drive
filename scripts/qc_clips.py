@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 
 from python.train.clip_qc import (  # noqa: E402
     analyze_clip,
+    clip_map_name,
     format_highway_spread,
     merge_highway_spreads,
     write_clip_qc,
@@ -45,27 +46,6 @@ def _roads_for_dir(roads_dir: Path | None) -> dict[str, list]:
     return cache
 
 
-def _clip_map_name(clip_dir: Path) -> str | None:
-    tags_p = clip_dir / "clip_tags.json"
-    if tags_p.is_file():
-        try:
-            m = json.loads(tags_p.read_text(encoding="utf-8")).get("map")
-            if m:
-                return str(m)
-        except Exception:
-            pass
-    st = clip_dir / "state.jsonl"
-    if st.is_file():
-        for line in st.read_text(encoding="utf-8", errors="replace").splitlines()[:5]:
-            try:
-                m = json.loads(line).get("map")
-                if m:
-                    return str(m)
-            except Exception:
-                continue
-    return None
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Offline Recorder v2 clip QC and target mask generator.")
     ap.add_argument("path", help="Path to one clip directory or a session directory containing clip_* folders.")
@@ -91,7 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     spreads = []
     results = []
     for clip in clips:
-        m = _clip_map_name(clip)
+        m = clip_map_name(clip)
         roads = single_roads if single_roads is not None else (roads_by_map.get(m) if m else None)
         res = analyze_clip(clip, roads=roads, check_images=not args.skip_images)
         if args.write:

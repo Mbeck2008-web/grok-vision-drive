@@ -11,7 +11,9 @@ from the map instead, over the WHOLE grid, not masked to visible pixels:
   module is a training-label module and is unreachable from the runtime
   (``test_occ_runtime_imports``);
 * ``drivable``: ground-layer cells whose centre is within width/2 of a road
-  centerline; ``other``: every other ground-layer cell of the grid;
+  centerline on the car's deck (``deck_roads``: a garage level, spiral lap
+  or road stacked over / under the car adds no drivable cell); ``other``:
+  every other ground-layer cell of the grid;
 * ``edges``: road outlines (centerline offset by +-width/2, 0.4 m spacing),
   points that fall inside another road's surface dropped (junction mouths);
 * ``visible``: sparse keys of every cell a camera ray crosses up to and
@@ -20,17 +22,23 @@ from the map instead, over the WHOLE grid, not masked to visible pixels:
 """
 from __future__ import annotations
 
+import heapq
+import math
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from python.debug.gt_geom import DECK_DZ_M, ego_ground_z, same_deck
 from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, PinholeCam, backproject
 from python.train.occ_labels import FAR_FRAC, world_to_ego
 
 DRIVABLE, OTHER = 1, 0
 EDGE_STEP_M = 0.4
 VIS_STRIDE = 4
+# Deck filter, ego frame (ref node at z 0, ground at gt_geom.ego_ground_z(0.0)):
+DECK_SEED_M = 12.0  # roads this close to the car in plan can be its own road (gt_geom.OFF_NETWORK_M)
+DECK_JOIN_M = 4.0   # road ends this close meet (junction_grade.MERGE_M)
 
 
 @dataclass
@@ -96,8 +104,153 @@ def _ground_layer(grid: OccGrid) -> np.ndarray:
     return np.stack([grid.x_min + (ix.ravel() + 0.5) * v, grid.y_min + (iy.ravel() + 0.5) * v], 1), ix.ravel(), iy.ravel()
 
 
+def _pt_seg(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Plan distance from points ``p`` (M,3) to segments ``a``->``b`` (M,3), and the segment z at the foot."""
+    d = b[:, :2] - a[:, :2]
+    l2 = np.maximum((d ** 2).sum(1), 1e-12)
+    t = np.clip(((p[:, :2] - a[:, :2]) * d).sum(1) / l2, 0.0, 1.0)
+    foot = a[:, :2] + t[:, None] * d
+    return np.hypot(*(p[:, :2] - foot).T), a[:, 2] + t * (b[:, 2] - a[:, 2])
+
+
+def _deck_walk(
+    a: np.ndarray,
+    b: np.ndarray,
+    origin_xy: tuple[float, float],
+    deck: float | None,
+    *,
+    seed_m: float,
+    join_m: float,
+    budget_m: float,
+) -> np.ndarray:
+    """Segments (``a``->``b``, (N,3) xyz) on the car's deck by along-surface continuity.
+
+    Seeds: segments within ``seed_m`` of the car in plan whose height at the
+    plan foot is ``gt_geom.same_deck`` with ``deck``. Two segments touch when
+    an end of one is within ``join_m`` in plan of the other and on one deck
+    with it there (``|dz| < DECK_DZ_M``, same_deck vectorised). A touching
+    segment joins when one of its ends is reached within ``budget_m`` (plan
+    metres, straight hops from the car). Grade adds nothing (a road's next
+    segment starts where it ends); a deck stacked 3 m over the car never
+    touches the car's road; reaching it along the surface (next spiral lap,
+    ~75 m) is cut by the budget. ``deck`` None keeps every segment (2-D); an
+    end without z touches in plan only.
+    """
+    n = len(a)
+    if deck is None or n == 0:
+        return np.ones(n, dtype=bool)
+    a = np.asarray(a, dtype=np.float64)
+    b = np.asarray(b, dtype=np.float64)
+    o = np.asarray([float(origin_xy[0]), float(origin_xy[1]), 0.0])
+    dist0, zfoot = _pt_seg(np.repeat(o[None], n, 0), a, b)
+    d = b[:, :2] - a[:, :2]
+    t0 = np.clip(((o[:2] - a[:, :2]) * d).sum(1) / np.maximum((d ** 2).sum(1), 1e-12), 0.0, 1.0)
+    foot = np.concatenate([a[:, :2] + t0[:, None] * d, zfoot[:, None]], 1)
+    ends = np.stack([a, b], 1)  # (N, 2, 3)
+    # cost to reach each end: along the seed segment from the foot, else straight hops
+    cost = np.full((n, 2), np.inf)
+    kept = np.zeros(n, dtype=bool)
+    seed = (dist0 <= seed_m) & np.asarray([not math.isfinite(z) or same_deck(float(z), deck) for z in zfoot], bool)
+    heap: list[tuple[float, int]] = []
+    for i in np.flatnonzero(seed):
+        cost[i] = np.hypot(*(ends[i, :, :2] - o[:2]).T)
+        kept[i] = True
+        heapq.heappush(heap, (float(dist0[i]), int(i)))
+    # every cost is a sum of straight hops from the car, so a segment farther
+    # than the budget in plan can never be reached: leave it out of the walk
+    done = dist0 > budget_m
+    while heap:
+        c, i = heapq.heappop(heap)
+        if done[i] or c > min(cost[i].min(), dist0[i] if seed[i] else np.inf) + 1e-9:
+            continue
+        done[i] = True
+        if c > budget_m:
+            continue
+        cand = np.flatnonzero(~done)
+        if not len(cand):
+            break
+        m = len(cand)
+        ca, cb = a[cand], b[cand]
+        touch = np.zeros(m, dtype=bool)
+        for e in (a[i], b[i]):  # an end of i on candidate j
+            dd, zz = _pt_seg(np.repeat(e[None], m, 0), ca, cb)
+            dz = np.abs(zz - e[2])
+            touch |= (dd <= join_m) & (~np.isfinite(dz) | (dz < DECK_DZ_M))
+        for k in (ca, cb):  # an end of candidate j on i
+            dd, zz = _pt_seg(k, np.repeat(a[i][None], m, 0), np.repeat(b[i][None], m, 0))
+            dz = np.abs(zz - k[:, 2])
+            touch |= (dd <= join_m) & (~np.isfinite(dz) | (dz < DECK_DZ_M))
+        if not touch.any():
+            continue
+        js = cand[touch]
+        # from i's reached points (its ends; a seed's foot too) straight to j's ends
+        pts_i = np.vstack([ends[i], foot[i][None]])  # (3, 3)
+        cst_i = np.r_[cost[i], dist0[i] if seed[i] else np.inf]
+        hop = np.hypot(ends[js][:, None, :, 0] - pts_i[None, :, None, 0],
+                       ends[js][:, None, :, 1] - pts_i[None, :, None, 1])  # (J, 3 of i, 2 of j)
+        new = (cst_i[None, :, None] + hop).min(1)  # (J, 2)
+        for j, nc in zip(js, new):
+            better = nc < cost[j]
+            if better.any():
+                cost[j] = np.minimum(cost[j], nc)
+                if cost[j].min() <= budget_m:
+                    kept[j] = True
+                heapq.heappush(heap, (float(cost[j].min()), int(j)))
+    return kept
+
+
+def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID) -> list[MapRoad]:
+    """Only the road pieces on the car's deck (ego frame; a road without z is kept, 2-D).
+
+    The car's ground is ``gt_geom.ego_ground_z(0.0)`` (the ref node is the ego
+    origin). A segment stays when it is reached from road under the car on that
+    ground along roads whose ends meet on one deck (``gt_geom.same_deck`` at
+    each join; ``_deck_walk``, budget = the grid's far corner). A garage level
+    or spiral lap 3.0 m up never meets the car's road on one deck; a ramp
+    climbing from it does, so its far end stays drivable. A road kept only in
+    part is split into runs.
+    """
+    with_z = [r for r in roads if r.z is not None and len(r.z) == len(r.xy) and np.isfinite(r.z).any()]
+    if not with_z:
+        return list(roads)
+    segs = []
+    for k, r in enumerate(with_z):
+        z = np.asarray(r.z, dtype=np.float64)
+        za, zb = (z, np.roll(z, -1)) if r.closed else (z[:-1], z[1:])
+        a, b = _segments(r)
+        for i in range(len(a)):
+            segs.append((k, a[i][0], a[i][1], za[i], b[i][0], b[i][1], zb[i]))
+    S = np.asarray(segs, dtype=np.float64).reshape(-1, 7)
+    corner = float(max(np.hypot(x, y) for x in (grid.x_min, grid.x_max) for y in (grid.y_min, grid.y_max)))
+    keep = _deck_walk(S[:, 1:4], S[:, 4:7], (0.0, 0.0), ego_ground_z(0.0),
+                      seed_m=DECK_SEED_M, join_m=DECK_JOIN_M, budget_m=corner)
+    ids = {id(r): k for k, r in enumerate(with_z)}
+    out: list[MapRoad] = []
+    for r in roads:
+        k = ids.get(id(r))
+        if k is None:
+            out.append(r)
+            continue
+        m = keep[S[:, 0] == k]
+        if m.all():
+            out.append(r)
+            continue
+        z = np.asarray(r.z, dtype=np.float64)
+        n = len(r.xy)
+        run: list[int] = []
+        for i, ok in enumerate(m):
+            if ok:
+                run.append(i)
+            if run and (not ok or i == len(m) - 1):
+                idx = [j % n for j in range(run[0], run[-1] + 2)]
+                out.append(MapRoad(r.xy[idx], r.width_m, z[idx]))
+                run = []
+    return out
+
+
 def build_map_labels(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground_z: float = 0.2) -> MapLabels:
-    """Ground-layer drivable / other over the whole grid + edge points (ego frame)."""
+    """Ground-layer drivable / other over the whole grid + edge points (ego frame), car's deck only."""
+    roads = deck_roads(roads, grid=grid)
     xy, ix, iy = _ground_layer(grid)
     gk = int(np.clip(np.floor((ground_z - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1))
     drv = np.zeros(xy.shape[0], bool)

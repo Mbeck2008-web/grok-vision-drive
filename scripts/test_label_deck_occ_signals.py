@@ -241,7 +241,7 @@ _DECK_SCENES = {  # name: (pos, dir)
 }
 
 
-def _scene_roads(pos, ego_dir, radius=110.0):
+def _scene_roads(pos, ego_dir, radius=110.0, up=(0.0, 0.0, 1.0)):
     global _POLYS
     from python.collect.road_dump import load_road_dump
 
@@ -249,7 +249,7 @@ def _scene_roads(pos, ego_dir, radius=110.0):
         _POLYS = load_road_dump(FIXTURE)[0]
     near = [p for p in _POLYS
             if np.min(np.hypot(np.asarray(p.xy)[:, 0] - pos[0], np.asarray(p.xy)[:, 1] - pos[1])) < radius]
-    return near, roads_to_ego(near, list(pos), list(ego_dir), [0.0, 0.0, 1.0])
+    return near, roads_to_ego(near, list(pos), list(ego_dir), list(up))
 
 
 def _kept_points(kept, step=0.5):
@@ -316,6 +316,43 @@ def test_audit_g1_signal_far_off_deck_dropped() -> None:
                                [0.8191359043121338, 0.573530375957489, -0.008898909203708172]) == []
     assert len(labels_from_signals([s148], [-681.4911595731974, 86.74224096536636, 112.56271925196052],
                                    [0.6825078725814819, -0.6827455163002014, -0.2608477473258972])) == 1
+
+
+def test_audit_m4_same_level_road_stable_across_ticks() -> None:
+    """M4: a same-level road joined to the car's road only through a long path dropped out
+    when the walk's path cost passed the budget: clip028 f254 -> f255 (890064 / 890073 /
+    890074, dz +0.04..+0.17 m) and clip003 f323 -> f324 (895671 / 895901), 44-49% of the
+    drivable cells gone in one tick. Real ego rows (pos, dir, up) of both ticks."""
+    from python.train.occ_map_labels import deck_roads
+
+    cases = {
+        "clip028_f254": (((-188.70338848233223, 1686.026943743229, 75.12046828866005),
+                          (-0.614637553691864, 0.7887462377548218, 0.009993971325457096),
+                          (-0.012103810906410217, -0.021869443356990814, 0.9996874928474426)),
+                         ((-190.14365473389626, 1687.8702311515808, 75.17858604341745),
+                          (-0.6145193576812744, 0.788826048374176, 0.010928461328148842),
+                          (-0.012195269577205181, -0.023234998807311058, 0.9996556639671326)),
+                         ("890064", "890073", "890074")),
+        "clip003_f323": (((978.352456741035, -370.49164593219757, 157.32763068564236),
+                          (0.24402840435504913, 0.9677958488464355, -0.0618155412375927),
+                          (0.018852783367037773, 0.05915316566824913, 0.9980708360671997)),
+                         ((978.8683827221394, -368.1363990306854, 157.21658322773874),
+                          (0.22031202912330627, 0.9734805822372437, -0.06162980571389198),
+                          (0.018975887447595596, 0.05908290669322014, 0.9980726838111877)),
+                         ("895671", "895901")),
+    }
+    for name, (t0, t1, rids) in cases.items():
+        got = []
+        for pos, d, up in (t0, t1):
+            near, mr = _scene_roads(pos, d, radius=90.0, up=up)
+            kept = deck_roads(mr)
+            ids = {p.road_id.split(".")[0] for p, r in zip(near, mr)
+                   if r.z is not None and any(np.min(np.hypot(*(r.xy - k.xy[0]).T)) < 1e-6 for k in kept if k.z is not None)}
+            got.append((ids, build_map_labels(mr).drivable_keys.size))
+        for rid in rids:
+            assert (rid in got[0][0]) == (rid in got[1][0]), (name, rid, rid in got[0][0], rid in got[1][0])
+            assert rid in got[1][0], (name, rid)
+        assert got[1][1] >= 0.8 * got[0][1], (name, got[0][1], got[1][1])
 
 
 def main() -> None:

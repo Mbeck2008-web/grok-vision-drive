@@ -193,6 +193,10 @@ def _deck_walk(
     # every cost is a sum of straight hops from the car, so a segment farther
     # than the budget in plan can never be reached: leave it out of the walk
     done = dist0 > budget_m
+    # on the car's level at both ends: the budget is plan distance from the car only
+    # (audit M4: path cost over a long segment flipped a same-level road in / out per tick)
+    level = np.asarray([all(not math.isfinite(z) or abs(z - deck) < DECK_DZ_M for z in (za, zb))
+                        for za, zb in zip(a[:, 2], b[:, 2])], bool)
     if grade_max is not None:
         done |= np.asarray([math.isfinite(z) and not same_deck(float(z), deck) and abs(z - deck) > grade_max * d0
                             for z, d0 in zip(zfoot, dist0)], bool)
@@ -201,7 +205,7 @@ def _deck_walk(
         if done[i] or c > min(cost[i].min(), dist0[i] if seed[i] else np.inf) + 1e-9:
             continue
         done[i] = True
-        if c > budget_m:
+        if c > budget_m and not level[i]:
             continue
         cand = np.flatnonzero(~done)
         if not len(cand):
@@ -233,7 +237,7 @@ def _deck_walk(
             better = nc < cost[j]
             if better.any():
                 cost[j] = np.minimum(cost[j], nc)
-                if cost[j].min() <= budget_m:
+                if level[j] or cost[j].min() <= budget_m:
                     kept[j] = True
                 heapq.heappush(heap, (float(cost[j].min()), int(j)))
     return kept

@@ -204,28 +204,72 @@ def test_mutants_hash_and_main_mask() -> None:
         rows = _state_rows(clip)
         real = sf.stale_frame_report(clip, rows)
         assert real["mask_is"] == [10, 21]
-        orig = sf.file_digest
+        orig = sf.frame_signature
         n = [0]
 
         def unique(_p: Path) -> str:
             n[0] += 1
             return f"u{n[0]}"
 
-        sf.file_digest = unique  # type: ignore[assignment]
+        sf.frame_signature = unique  # type: ignore[assignment]
         try:
             assert sf.stale_frame_report(clip, rows)["mask_is"] == []  # mutant: never equal
         finally:
-            sf.file_digest = orig
-        sf.file_digest = lambda _p: "same"  # type: ignore[assignment]
+            sf.frame_signature = orig
+        sf.frame_signature = lambda _p: "same"  # type: ignore[assignment]
         try:
             assert len(sf.stale_frame_report(clip, rows)["mask_is"]) == N_ROWS - 1  # mutant: always equal
         finally:
-            sf.file_digest = orig
+            sf.frame_signature = orig
         # mutant: mask taken from any camera would also mask row 12 (pillarL only)
         any_cam = sorted({i for c in real["cameras"].values() for i in c["stale_is"]})
         assert any_cam == [10, 12, 21] and real["mask_is"] != any_cam
         # mutant: previous-row check ignoring adjacency (compare to last seen) is not used: a gap resets
         assert sf.stale_frame_report(clip, rows[:5])["mask_is"] == []
+
+
+def test_signature_is_pixel_not_file_bytes() -> None:
+    """File-bytes and pixel signature agree on an identical re-saved PNG; a changed pixel differs."""
+    import cv2
+
+    from python.train.stale_frame_qc import frame_signature
+
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        img = _frame("main", 3)
+        ok, b1 = cv2.imencode(".png", img, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+        ok2, b9 = cv2.imencode(".png", img, [int(cv2.IMWRITE_PNG_COMPRESSION), 9])
+        assert ok and ok2 and b1.tobytes() != b9.tobytes(), "re-save must change the encoded bytes"
+        (d / "a.png").write_bytes(b1.tobytes())
+        (d / "b.png").write_bytes(b9.tobytes())
+        assert hashlib.sha256((d / "a.png").read_bytes()).hexdigest() != hashlib.sha256((d / "b.png").read_bytes()).hexdigest()
+        sig = frame_signature(d / "a.png")
+        assert sig == frame_signature(d / "b.png") == frame_signature(img) == frame_signature(str(d / "a.png"))
+        np.save(d / "c.npy", img)
+        assert frame_signature(d / "c.npy") == sig
+        other = img.copy()
+        other[0, 0, 0] = np.uint8((int(other[0, 0, 0]) + 1) % 256)
+        assert frame_signature(other) != sig
+        # same bytes, different shape or dtype must not collide
+        assert frame_signature(img.reshape(SHAPE[0] * 2, SHAPE[1] // 2, 3)) != sig
+        assert frame_signature(img.astype(np.int8)) != sig
+        (d / "bad.png").write_bytes(b"not a png")
+        assert frame_signature(d / "bad.png").startswith("bytes:")
+
+
+def test_resaved_duplicate_is_still_a_duplicate() -> None:
+    """A main duplicate whose second PNG was re-saved at another compression level is still stale."""
+    import cv2
+
+    with tempfile.TemporaryDirectory() as td:
+        clip = make_clip(Path(td) / "c", {"main": [10]})
+        rows = _state_rows(clip)
+        f = clip / rows[10]["cams"]["main"]["file"]
+        img = cv2.imdecode(np.fromfile(f, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        ok, buf = cv2.imencode(".png", img, [int(cv2.IMWRITE_PNG_COMPRESSION), 9])
+        f.write_bytes(buf.tobytes())
+        res = analyze_clip(clip, check_images=False)
+        assert res["stale_frames"]["mask_is"] == [10]
 
 
 def main() -> int:
@@ -236,6 +280,8 @@ def main() -> int:
         test_write_qc_does_not_touch_sidecars,
         test_not_byte_identical_stall_is_missed,
         test_mutants_hash_and_main_mask,
+        test_signature_is_pixel_not_file_bytes,
+        test_resaved_duplicate_is_still_a_duplicate,
     ]
     for fn in tests:
         fn()

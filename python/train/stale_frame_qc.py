@@ -9,9 +9,15 @@ caller applies clip-QC masks, marks rows in memory.
 * The training mask is the **main** camera only (the label image). A duplicate on
   another camera is reported, not masked: side/wide cameras can repeat for other
   reasons and are not label images.
-* sha256 only catches byte-identical files. The recorder writes lossless PNGs
-  (``python/data/raw_frames.py`` ``_png_bytes``), so a repeated BeamNG buffer is
-  byte-identical. A stall that was re-encoded afterwards would be missed.
+* ``frame_signature`` is the canonical duplicate signature: sha256 over the decoded
+  pixel array (shape + dtype + bytes), not the file bytes, so a lossless re-save of a
+  PNG cannot split a duplicate. Other code (e.g. the recorder capture stamp) should
+  import it instead of keeping its own.
+* The recorder writes colour as lossless PNG and depth/sem as ``.npy``
+  (``python/data/raw_frames.py:636-672`` ``encode_cameras`` / ``_png_bytes``, PNG
+  compression level 1), so a repeated BeamNG buffer has an identical pixel array.
+  A frame that was lossily re-encoded (JPEG, video) afterwards has different pixels
+  and is not detected.
 """
 from __future__ import annotations
 
@@ -19,13 +25,46 @@ import hashlib
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+import numpy as np
+
 from python.sensors.cameras import CAM_IDS
 
 STALE_REASON = "stale_frame"
 
 
-def file_digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def frame_signature(source: "Path | str | np.ndarray") -> str:
+    """Canonical duplicate signature of one camera frame.
+
+    sha256 over ``shape`` + ``dtype`` + the pixel bytes of the decoded array
+    (C order). ``source`` is a decoded array, an image path (PNG etc., decoded
+    unchanged: no channel drop or conversion), or a ``.npy`` path. Two files that
+    decode to the same pixels have the same signature even if their encoded bytes
+    differ (PNG re-save, different compression level).
+
+    A file that does not decode falls back to ``"bytes:"`` + sha256 of the file
+    bytes, so one corrupt frame neither crashes QC nor matches a decoded frame.
+    """
+    if isinstance(source, np.ndarray):
+        arr = source
+    else:
+        path = Path(source)
+        arr = None
+        if path.suffix.lower() == ".npy":
+            try:
+                arr = np.load(path, allow_pickle=False)
+            except (OSError, ValueError):
+                arr = None
+        else:
+            from python.data.raw_frames import read_image_file
+
+            arr = read_image_file(path)
+        if arr is None:
+            return "bytes:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    arr = np.ascontiguousarray(arr)
+    h = hashlib.sha256()
+    h.update(repr((tuple(int(v) for v in arr.shape), arr.dtype.str)).encode("ascii"))
+    h.update(arr.tobytes())
+    return h.hexdigest()
 
 
 def resolve_frame_path(clip_dir: Path | str | None, rel: str | None) -> Path | None:
@@ -68,7 +107,7 @@ def stale_frame_report(clip_dir: Path | str | None, rows: Iterable[Mapping[str, 
                 missing_file += 1
                 prev = None
                 continue
-            digest = file_digest(path)
+            digest = frame_signature(path)
             hashed += 1
             if prev is not None and prev[0] == idx - 1 and prev[1] == digest:
                 rid = row.get("i")

@@ -74,7 +74,6 @@ REASON_ORDER = (
     "over_line_corner",
     "wrong_way",
     "stale_frame",
-    "unresolved_vo_stall",
 )
 
 
@@ -1013,7 +1012,7 @@ def analyze_clip(
     )
     from python.train.stale_frame_qc import apply_row_image_masks
 
-    apply_row_image_masks(analysis, clip, rows, include_unresolved_vo=True)
+    apply_row_image_masks(analysis, clip, rows)
     clip_class, reason_codes = classify_clip(
         clip,
         analysis,
@@ -1122,7 +1121,7 @@ def apply_clip_qc_masks(
         )
         from python.train.stale_frame_qc import apply_row_image_masks
 
-        apply_row_image_masks(analysis, src_dir, sub, include_unresolved_vo=True)
+        apply_row_image_masks(analysis, src_dir, sub)
         for name, cnt in analysis["reason_counts"].items():
             agg_counts[name] = agg_counts.get(name, 0) + int(cnt)
         total_masked += int(analysis["masked_rows"])

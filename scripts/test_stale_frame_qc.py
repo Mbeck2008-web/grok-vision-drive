@@ -154,76 +154,12 @@ def test_mutants_hash_and_main_mask() -> None:
     assert real["mask_is"] != wide
 
 
-UNRESOLVED_CLIP015 = [99, 102, 105]
-
-
-def test_clip015_unresolved_vo_stall_masked() -> None:
-    """clip015 f99/102/105 are not label-grade (unresolved pose-vs-VO / possible stall)."""
-    clip = _require(CLIP015, "clip015")
-    if clip is None:
-        return
-    sidecar_paths = [clip / n for n in ("state.jsonl", "gt.jsonl", "signals.jsonl", "signs.jsonl", "stoplines.jsonl")]
-    before = {p: (p.stat().st_mtime_ns, p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()) for p in sidecar_paths if p.is_file()}
-    res = analyze_clip(clip, check_images=False)
-    got = [int(r["i"]) for r in res["rows"] if "unresolved_vo_stall" in (r.get("reasons") or [])]
-    assert got == UNRESOLVED_CLIP015, got
-    assert res["reason_counts"].get("unresolved_vo_stall") == 3
-    for r in res["rows"]:
-        if r["i"] in UNRESOLVED_CLIP015:
-            assert r["masked"] is True
-            assert "unresolved_vo_stall" in r["reasons"]
-            assert "stale_frame" not in r["reasons"]
-    # stale frames are a disjoint set and still masked
-    assert _stale_is(res) == EXPECTED_MAIN["clip015"]
-    rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
-    kept = [dict(r) for r in rows]
-    stats = apply_clip_qc_masks(rows, kept, root=clip)
-    assert set(UNRESOLVED_CLIP015) <= set(stats["masked_ids"])
-    after = {p: (p.stat().st_mtime_ns, p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()) for p in before}
-    assert after == before, "must not rewrite labels or sidecars"
-
-
-def test_unresolved_vo_stall_does_not_flag_other_clips() -> None:
-    for name, path in (("clip000", CLIP000), ("clip003", CLIP003), ("clip028", CLIP028)):
-        clip = _require(path, name)
-        if clip is None:
-            continue
-        res = analyze_clip(clip, check_images=False)
-        assert res["reason_counts"].get("unresolved_vo_stall", 0) == 0
-        assert all("unresolved_vo_stall" not in (r.get("reasons") or []) for r in res["rows"])
-
-
-def test_mutant_unresolved_vo_list() -> None:
-    from python.train import stale_frame_qc as sf
-
-    clip = _require(CLIP015, "clip015")
-    if clip is None:
-        return
-    rows = [json.loads(l) for l in (clip / "state.jsonl").read_text().splitlines() if l.strip()]
-    assert set(sf.unresolved_vo_stall_is(rows)) == set(UNRESOLVED_CLIP015)
-    orig = dict(sf._UNRESOLVED_VO_STALL)
-    sf._UNRESOLVED_VO_STALL.clear()
-    try:
-        from python.train.stale_frame_qc import apply_row_image_masks
-        from python.train.clip_qc import analyze_rows
-
-        analysis = analyze_rows(rows)
-        apply_row_image_masks(analysis, clip, rows, include_unresolved_vo=True)
-        got = [r["i"] for r in analysis["rows"] if "unresolved_vo_stall" in (r.get("reasons") or [])]
-        assert got == [], "empty known list must not mask f99/102/105"
-    finally:
-        sf._UNRESOLVED_VO_STALL.update(orig)
-
-
 def main() -> int:
     tests = [
         test_clip015_real_stale_frames_masked,
         test_stale_counts_main_four_clips,
         test_write_qc_does_not_touch_sidecars,
         test_mutants_hash_and_main_mask,
-        test_clip015_unresolved_vo_stall_masked,
-        test_unresolved_vo_stall_does_not_flag_other_clips,
-        test_mutant_unresolved_vo_list,
     ]
     for fn in tests:
         fn()

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from python.collect.signal_labels import label_signs, sidecar_row  # noqa: E402
+from python.collect.signal_labels import ego_pose, label_signs, sidecar_row  # noqa: E402
 from python.collect.static_signs import (  # noqa: E402
     STATIC_SIGNS_NAME,
     load_static_catalog,
@@ -79,16 +79,13 @@ def main(argv: list[str] | None = None) -> int:
     if kind == "ticks":
         labelled = label_signs(state_rows, payload)
     else:
-        labelled = [
-            sidecar_row(
-                t=row.get("t"),
-                raw=payload,
-                err=None,
-                ego_pos=row.get("pos"),
-                ego_dir=row.get("dir") or row.get("direction"),
-            )
-            for row in state_rows
-        ]
+        labelled = []
+        for row in state_rows:
+            pose = ego_pose(row)
+            if pose is None:
+                labelled.append({"err": "missing ego pose", "t": row.get("t")})
+                continue
+            labelled.append(sidecar_row(t=row.get("t"), raw=payload, err=None, ego_pos=pose[0], ego_dir=pose[1]))
     if args.static_signs:
         catalog_path = root / STATIC_SIGNS_NAME
         catalog = load_static_catalog(catalog_path)

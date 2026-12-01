@@ -249,6 +249,29 @@ def check_cli_sidecar() -> None:
     print("  CLI writes stoplines.jsonl beside state and leaves gt.jsonl alone")
 
 
+def check_cli_reads_recorder_pose() -> None:
+    """S2: recorder rows keep the pose under "ego"; the CLI must label them, not write empty bars."""
+    import label_stoplines as ls
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        rows = [
+            {"t": 1.0 + 0.1 * k, "map": "synth", "ego": {"pos": [0.0, float(k), 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 10.0}}
+            for k in range(3)
+        ]
+        (root / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        decal_path = root / "decals.json"
+        decal_path.write_text(json.dumps(_through_road() + [_line([(-2.0, 15.0), (2.0, 15.0)])]), encoding="utf-8")
+        code = ls.main([str(root), "--decals", str(decal_path), "--out", "stoplines.jsonl"])
+        assert code == 0, code
+        out = [json.loads(line) for line in (root / "stoplines.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(out) == 3, out
+        for k, row in enumerate(out):
+            found = [b for b in row["bars"] if b["src"] == "stop_line"]
+            assert found and abs(float(found[0]["y_m"]) - (15.0 - k)) < 0.3, (k, row)
+    print("  CLI reads the recorder's ego-nested pose: a bar on every row")
+
+
 def main() -> None:
     check_isolation()
     check_heading_roles()
@@ -258,6 +281,7 @@ def main() -> None:
     check_tight_curves_and_corner_are_not_stop_lines()
     check_writer_refuses_gt_jsonl()
     check_cli_sidecar()
+    check_cli_reads_recorder_pose()
     print("test_stopline_labels: OK")
 
 

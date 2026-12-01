@@ -16,15 +16,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from python.debug.painted_lanes import PaintedLanes  # noqa: E402
+from python.collect.signal_labels import ego_pose  # noqa: E402
 
 
 def _pose(row: dict[str, Any]) -> tuple[Any, Any] | None:
-    pos, direction = row.get("pos"), row.get("dir") or row.get("direction")
-    if not isinstance(pos, (list, tuple)) or len(pos) < 2:
-        return None
-    if not isinstance(direction, (list, tuple)) or len(direction) < 2:
-        return None
-    return pos, direction
+    # The recorder nests the pose under row["ego"]; the top-level form is the old synthetic one.
+    return ego_pose(row)
 
 
 def label_row(paint: PaintedLanes, row: dict[str, Any]) -> dict[str, Any]:

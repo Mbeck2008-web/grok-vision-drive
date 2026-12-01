@@ -33,6 +33,10 @@ _LAMP_ALIASES = {
     "r": "red",
     "y": "yellow",
     "g": "green",
+    # BeamNG get_map_node_signals state names (clip000: red/green/yellowTrafficLight, basicStop)
+    "redtrafficlight": "red",
+    "yellowtrafficlight": "yellow",
+    "greentrafficlight": "green",
 }
 
 
@@ -186,6 +190,28 @@ def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, 
     return out
 
 
+# Signs and lamps this far behind the car are dropped. It matches stop_events.LINE_TOL_M: stage 2b
+# still sees a target until it is past the line, so a stop event is not cut short.
+SIGN_BEHIND_M = 1.0
+
+
+def ego_pose(row: Any) -> tuple[Any, Any] | None:
+    """``(pos, dir)`` of the car in one ``state.jsonl`` row, or None.
+
+    The recorder keeps the pose under ``row["ego"]`` (``pos``, ``dir``). Older and synthetic rows
+    carry it at the top level; those still read.
+    """
+    if not isinstance(row, dict):
+        return None
+    ego = row.get("ego")
+    src = ego if isinstance(ego, dict) and ego.get("pos") is not None else row
+    pos = src.get("pos")
+    direction = src.get("dir") if src.get("dir") is not None else src.get("direction")
+    if _xy(pos) is None or _xy(direction) is None:
+        return None
+    return pos, direction
+
+
 def sidecar_row(
     *,
     t: Any,
@@ -198,7 +224,8 @@ def sidecar_row(
         return {"err": str(err), "t": t}
     if not recognized_payload(raw):
         return {"err": "unrecognized traffic_signals payload", "t": t}
-    return {"t": t, "signs": labels_from_signals(raw, ego_pos, ego_dir)}
+    signs = [row for row in labels_from_signals(raw, ego_pos, ego_dir) if row["y"] >= -SIGN_BEHIND_M]
+    return {"t": t, "signs": signs}
 
 
 def _tkey(stamp: Any) -> str:
@@ -237,13 +264,10 @@ def signs_for_state(state_row: Any, signal_row: Any) -> dict[str, Any]:
     raw, err = signal_payload(signal_row)
     if err:
         return {"err": err, "t": t}
-    ego_pos = state_row.get("pos") if isinstance(state_row, dict) else None
-    ego_dir = None
-    if isinstance(state_row, dict):
-        ego_dir = state_row.get("dir") if state_row.get("dir") is not None else state_row.get("direction")
-    if _xy(ego_pos) is None or _xy(ego_dir) is None:
+    pose = ego_pose(state_row)
+    if pose is None:
         return {"err": "missing ego pose", "t": t}
-    return sidecar_row(t=t, raw=raw, err=None, ego_pos=ego_pos, ego_dir=ego_dir)
+    return sidecar_row(t=t, raw=raw, err=None, ego_pos=pose[0], ego_dir=pose[1])
 
 
 def label_signs(state_rows: Any, signal_rows: Any) -> list[dict[str, Any]]:

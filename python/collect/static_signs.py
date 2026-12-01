@@ -41,7 +41,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from python.collect.signal_labels import world_to_ego
+from python.collect.signal_labels import ego_pose, world_to_ego
 
 STATIC_SIGNS_NAME = "static_signs.json"
 DEDUPE_M = 2.0
@@ -419,8 +419,10 @@ def _catalog_entry(state: Any, maps: dict[str, Any]) -> dict[str, Any] | None:
 def _project_world(signs: Any, state: Any) -> list[dict[str, Any]]:
     if not isinstance(state, dict):
         return []
-    ego_pos = state.get("pos")
-    ego_dir = state.get("dir") if state.get("dir") is not None else state.get("direction")
+    pose = ego_pose(state)
+    if pose is None:
+        return []
+    ego_pos, ego_dir = pose
     out: list[dict[str, Any]] = []
     for item in signs or []:
         if not isinstance(item, dict):

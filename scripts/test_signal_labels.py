@@ -191,6 +191,90 @@ def check_export_cli() -> None:
     print("  export CLI writes signs.jsonl and refuses gt.jsonl")
 
 
+# clip000 f0 (rv-preview/sgt_slice/clip_000_cut_in_west_coast_usa): the recorder's state row, pose
+# under "ego", and five of that tick's signals (four heads at the junction ahead, one stop 121 m back).
+CLIP000_F0_STATE = {
+    "t": 1795496803.805202,
+    "map": None,
+    "ego": {
+        "pos": [-723.3416956504807, 105.90657091513276, 118.45723301084217],
+        "dir": [0.8191359043121338, 0.573530375957489, -0.008898909203708172],
+        "up": [0.01265760324895382, -0.00222484371624887, 0.9999174475669861],
+    },
+}
+CLIP000_F0_SIGNALS = {"t": 1795496803.805202, "signals": {
+    "DR311_2": {"wpTown_6": [{"action": 0.0, "instance": "trafficLight 2", "pos": {"x": -701.586853, "y": 125.7940521, "z": 118.3676224}, "state": "greenTrafficLight"}]},
+    "DR320_8": {"DR320_9": [{"action": 2.0, "instance": "trafficLight 3", "pos": {"x": -716.6714478, "y": 122.6875916, "z": 118.3746948}, "state": "redTrafficLight"}]},
+    "DR558_7": {"DR687_1": [{"action": 3.0, "instance": "stop 31", "pos": {"x": -799.7785034, "y": 3.873301744, "z": 117.3072357}, "state": "basicStop"}]},
+    "DR687_1": {"wpTown_6": [{"action": 0.0, "instance": "trafficLight 1", "pos": {"x": -710.4320068, "y": 105.6923981, "z": 118.3527527}, "state": "greenTrafficLight"}]},
+    "DR94_2": {"wpTown_6": [{"action": 2.0, "instance": "trafficLight 4", "pos": {"x": -695.5675049, "y": 109.4028244, "z": 118.3132553}, "state": "redTrafficLight"}]},
+}}
+
+
+def check_recorder_row_pose_is_read() -> None:
+    """S1: the recorder keeps the pose under row["ego"]; a real row must label, not err."""
+    from python.collect.signal_labels import ego_pose, signs_for_state
+
+    row = signs_for_state(CLIP000_F0_STATE, CLIP000_F0_SIGNALS)
+    assert "err" not in row, row
+    lights = [s for s in row["signs"] if s["cls"] == "traffic_light"]
+    assert len(lights) == 4, row
+    tl1 = next(s for s in lights if s["id"].endswith("@-710.4,105.7"))
+    # 10.5 m ahead, 7.6 m right of the car (hand-checked from the world pose and heading)
+    assert abs(tl1["y"] - 10.5) < 0.2 and abs(tl1["x"] - 7.6) < 0.2, tl1
+    # BeamNG's own lamp names ("greenTrafficLight", ...) map to the lamp, not "unknown"
+    assert tl1["state"] == "green", tl1
+    states = sorted(s["state"] for s in lights)
+    assert states == ["green", "green", "red", "red"], states
+    # The old top-level form still reads; a row with neither is masked, never guessed.
+    flat = {"t": 1.0, "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}
+    assert ego_pose(flat) == (flat["pos"], flat["dir"])
+    assert ego_pose({"t": 1.0, "ego": {"speed_mps": 3.0}}) is None
+    assert signs_for_state({"t": 2.0, "ego": {}}, CLIP000_F0_SIGNALS) == {"err": "missing ego pose", "t": 2.0}
+    print("  recorder row: pose read from ego, 4 heads labelled, tl1 10.5 m ahead")
+
+
+def check_signs_behind_the_car_are_dropped() -> None:
+    """G3: a sign more than SIGN_BEHIND_M behind the car is not labelled."""
+    from python.collect.signal_labels import SIGN_BEHIND_M, sidecar_row
+    from python.train.stop_events import LINE_TOL_M
+
+    assert SIGN_BEHIND_M == LINE_TOL_M, (SIGN_BEHIND_M, LINE_TOL_M)
+    row_f0 = sidecar_row(t=0.0, raw=CLIP000_F0_SIGNALS["signals"], err=None,
+                         ego_pos=CLIP000_F0_STATE["ego"]["pos"], ego_dir=CLIP000_F0_STATE["ego"]["dir"])
+    assert not any(s["cls"] == "stop_sign" for s in row_f0["signs"]), row_f0  # stop 31, 121 m back
+    raw = [
+        {"cls": "stop_sign", "pos": [0.0, -0.5, 0.0]},   # at the line: kept for stage 2b
+        {"cls": "stop_sign", "pos": [0.5, -1.5, 0.0]},   # past it: dropped
+        {"cls": "traffic_light", "pos": [3.0, -60.0, 0.0], "state": "red"},
+        {"cls": "yield", "pos": [1.0, 12.0, 0.0]},
+    ]
+    row = sidecar_row(t=0.0, raw=raw, err=None, ego_pos=[0.0, 0.0, 0.0], ego_dir=[0.0, 1.0, 0.0])
+    assert [(s["cls"], s["y"]) for s in row["signs"]] == [("stop_sign", -0.5), ("yield", 12.0)], row
+    print(f"  behind the car: dropped past {SIGN_BEHIND_M} m (= stop_events.LINE_TOL_M), kept at the line")
+
+
+def check_export_cli_reads_recorder_rows() -> None:
+    """S1 through the CLI: a recorder state.jsonl and a per-tick signals.jsonl."""
+    import export_signal_labels as ex
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "state.jsonl").write_text(json.dumps(CLIP000_F0_STATE) + "\n", encoding="utf-8")
+        (root / "signals.jsonl").write_text(json.dumps(CLIP000_F0_SIGNALS) + "\n", encoding="utf-8")
+        code = ex.main([str(root), "--signals", str(root / "signals.jsonl"), "--out", "signs.jsonl"])
+        assert code == 0, code
+        rows = [json.loads(line) for line in (root / "signs.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 1 and "err" not in rows[0] and len(rows[0]["signs"]) == 4, rows
+        # one dump for every tick (.json): same pose read
+        (root / "dump.json").write_text(json.dumps(CLIP000_F0_SIGNALS["signals"]), encoding="utf-8")
+        code = ex.main([str(root), "--signals", str(root / "dump.json"), "--out", "signs2.jsonl"])
+        assert code == 0, code
+        rows = [json.loads(line) for line in (root / "signs2.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 1 and len(rows[0]["signs"]) == 4, rows
+    print("  export CLI: recorder rows label on both the per-tick and the single-dump path")
+
+
 def main() -> None:
     check_isolation()
     check_missing_api_is_masked()
@@ -200,6 +284,9 @@ def main() -> None:
     check_list_instances_trafficLight_1()
     check_unrecognized_payload_is_err_row()
     check_export_cli()
+    check_recorder_row_pose_is_read()
+    check_signs_behind_the_car_are_dropped()
+    check_export_cli_reads_recorder_rows()
     print("test_signal_labels: OK")
 
 

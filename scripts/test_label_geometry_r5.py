@@ -41,7 +41,7 @@ def _straight(n=40, step=2.0, z=0.0):
 def _flag(decals, states):
     import label_stoplines as ls
 
-    return ls.flag_ego_lane([ls.label_row(PaintedLanes(decals), states[0])], states)[0]
+    return ls.flag_ego_lane([ls.label_row(PaintedLanes(decals), states[0])], states, deck_dz_m=1.5)[0]
 
 
 def _bar(row, y):
@@ -51,23 +51,34 @@ def _bar(row, y):
 
 
 def check_other_deck_bar_is_not_ego_lane() -> None:
-    """Fix 4 (Breaker I20): a perpendicular bar under the car's track on another deck is not ego_lane."""
+    """Fix 4 (Breaker I20): a perpendicular bar under/over the car's track on another deck is not ego_lane.
+
+    The deck separation is passed explicitly (deck_dz_m=1.5, gt_geom on #291): the gate is half of it."""
     import label_stoplines as ls
 
-    for dz, y in ((-1.0, 5.0), (-2.7, 20.0), (-0.5, 12.0), (+0.6, 8.0)):
-        b = _bar(_flag(_road(0.0) + [_line([(-2.5, y), (2.5, y)], z=dz)], _straight()), y)
+    def flag(decals, states, deck):
+        return ls.flag_ego_lane([ls.label_row(PaintedLanes(decals), states[0])], states, deck_dz_m=deck)[0]
+
+    for dz, y in ((-1.0, 5.0), (-2.7, 20.0), (-0.76, 12.0), (+0.8, 8.0)):  # Breaker's minimal case first
+        b = _bar(flag(_road(0.0) + [_line([(-2.5, y), (2.5, y)], z=dz)], _straight(), 1.5), y)
         assert b["ego_lane"] is False, (dz, y, b)
-    # The ego road's own bar (ref node ~0.15 m above the paint) stays True; the gate is the measured one.
-    for dz in (-0.15, -0.39, +0.39):
-        b = _bar(_flag(_road(0.0) + [_line([(-2.5, 15.0), (2.5, 15.0)], z=dz)], _straight()), 15.0)
+    for dz in (-0.15, -0.74, +0.56, +0.74):  # the ego road (+0.56: clip003 f192, measured)
+        b = _bar(flag(_road(0.0) + [_line([(-2.5, 15.0), (2.5, 15.0)], z=dz)], _straight(), 1.5), 15.0)
         assert b["ego_lane"] is True, (dz, b)
-    assert ls.BAR_TRACK_DZ_M < 4.0 / 2  # below DECK_DZ_M / 2: one bar can never match two decks
+    assert ls.same_deck(0.0, 0.75, deck_dz_m=1.5) and not ls.same_deck(0.0, 0.751, deck_dz_m=1.5)
+    assert not ls.same_deck(-1.0, 0.0, deck_dz_m=1.5) and ls.same_deck(-1.0, 0.0, deck_dz_m=4.0)
+    # The gate is opt-in at the call site: without deck_dz_m the 2-D rule is unchanged.
+    b = _bar(flag(_road(0.0) + [_line([(-2.5, 5.0), (2.5, 5.0)], z=-1.0)], _straight(), None), 5.0)
+    assert b["ego_lane"] is True, b
     # On a 10% grade the gate follows the track, not the car's own height.
     ramp = [{"t": float(k), "ego": {"pos": [0.0, 2.0 * k, 0.2 * k], "dir": [0.0, 1.0, 0.0]}} for k in range(40)]
-    road = [_line([(-HALF, y), (-HALF, y + 2.0)], z=0.0) for y in range(0, 2)]  # only the start: lookups need no lanes
-    b = _bar(_flag(road + [_line([(-2.5, 20.0), (2.5, 20.0)], z=2.0 - 0.15)], ramp), 20.0)
+    b = _bar(flag([_line([(-2.5, 20.0), (2.5, 20.0)], z=2.0 - 0.15)], ramp, 1.5), 20.0)
     assert b["ego_lane"] is True, b
-    print("  deck bars dz -2.7/-1.0/-0.5/+0.6 m under/over the track: ego_lane False; ego road (and ramp) True")
+    # The CLI is the one place the value lives (TODO(#291) gt_geom.DECK_DZ_M = 1.5).
+    src = (ROOT / "scripts" / "label_stoplines.py").read_text(encoding="utf-8")
+    assert src.count("deck_dz_m=1.5") == 1 and "TODO(#291): gt_geom.DECK_DZ_M" in src
+    assert "spawn_mix" not in src
+    print("  deck_dz_m=1.5: dz -1.0/-2.7/-0.76/+0.8 under/over the track -> False; -0.74..+0.74 and the ramp -> True")
 
 
 def check_multinode_stop_line_is_one_bar() -> None:

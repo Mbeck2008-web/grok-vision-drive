@@ -25,12 +25,17 @@ from python.debug.painted_lanes import EGO_WIDTH_M  # noqa: E402
 # car's own later track passes within this of its x=0 crossing (half a 3.5 m lane plus margin; the
 # same tolerance as signal_labels.APPROACH_TOL_M).
 EGO_LANE_TRACK_TOL_M = 2.0
-# ...and the bar's own decal height must be the road the car drove there: |bar z - track z| at the
-# crossing within this. Measured on the 4 wcusa clips (logs/p297r5/trace_egolane_track_dz.txt): ego-road
-# bars sit -0.24..-0.01 m from the ref-node track (clip000 -0.17..-0.05). Far below DECK_DZ_M / 2
-# (spawn_mix DECK_DZ_M = 4.0), so no bar can match two decks; a bar 0.5 m+ under or over the track is
-# another deck / a raised curb, never the ego's stop line (Breaker I20).
-BAR_TRACK_DZ_M = 0.4
+
+
+def same_deck(bar_z: float, track_z: float, *, deck_dz_m: float) -> bool:
+    """3-D ego_lane gate (Breaker I20): the bar's own decal is on the road the car drove there.
+
+    Decks are at least ``deck_dz_m`` apart, so a bar belongs to the track's deck when it is within half of
+    that of the track height at the crossing. Measured ego-road bars sit -0.24..+0.56 m from the ref-node
+    track on the 4 wcusa clips (logs/p297r5/trace_egolane_track_dz.txt). No module constant: the caller
+    passes the deck separation.
+    """
+    return abs(float(bar_z) - float(track_z)) <= 0.5 * float(deck_dz_m)
 
 
 def _pose(row: dict[str, Any]) -> tuple[Any, Any] | None:
@@ -66,7 +71,8 @@ def label_rows(paint: PaintedLanes, state_rows: list[dict[str, Any]]) -> list[di
     cams = camera_rows(state_rows)
     pose_rows = [moved for moved, _ in cams]
     out = [label_row(paint, moved) if moved is not None else {} for moved in pose_rows]
-    out = flag_ego_lane(out, state_rows, pose_rows) if out else out
+    # TODO(#291): gt_geom.DECK_DZ_M (1.5 on Breaker's #291 stack, not on main yet); the one place this value lives.
+    out = flag_ego_lane(out, state_rows, pose_rows, deck_dz_m=1.5) if out else out
     final = []
     for row, state, (moved, status) in zip(out, state_rows, cams):
         if moved is None:
@@ -115,12 +121,15 @@ def flag_ego_lane(
     out_rows: list[dict[str, Any]],
     state_rows: list[dict[str, Any]],
     pose_rows: list[dict[str, Any] | None] | None = None,
+    *,
+    deck_dz_m: float | None = None,
 ) -> list[dict[str, Any]]:
     """Set ``ego_lane`` on every bar: True / False / None, from the car's own later track (hindsight).
 
     False when the bar does not span the car (a cross-street or opposing-approach bar) or the car's
     track turns away from it; None when the recording ends before the car could reach it.
     ``pose_rows`` (default ``state_rows``) is the pose each label row was computed at (the camera pose).
+    ``deck_dz_m``: deck separation for the 3-D gate (``same_deck``); None skips the gate (2-D only).
     """
     half = 0.5 * EGO_WIDTH_M
     track: list[tuple[float, float, float | None] | None] = []
@@ -146,9 +155,9 @@ def flag_ego_lane(
             spans = float(bar["x0"]) <= -half and float(bar["x1"]) >= half
             point = (p0[0] + y * fx, p0[1] + y * fy)
             seen = on_ego_track(point, future2, abs(y), EGO_LANE_TRACK_TOL_M)
-            if seen is True and bar.get("z") is not None:
+            if seen is True and deck_dz_m is not None and bar.get("z") is not None:
                 tz = _track_z(point, future, EGO_LANE_TRACK_TOL_M)
-                if tz is not None and abs(float(bar["z"]) - tz) > BAR_TRACK_DZ_M:
+                if tz is not None and not same_deck(float(bar["z"]), tz, deck_dz_m=deck_dz_m):
                     seen = False  # the track passes over/under it: another deck, not the ego's line
             bar["ego_lane"] = False if not spans or seen is False else seen
     return out_rows

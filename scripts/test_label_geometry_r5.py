@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+from synth_roads_fixture import write_roads  # noqa: E402  (the CLI fails closed without lane ribbons)
 
 import python.collect.signal_labels as sl  # noqa: E402
 import python.debug.painted_lanes as pl  # noqa: E402
@@ -200,7 +201,7 @@ def check_nan_inputs() -> None:
         (root / "d.json").write_text(json.dumps(_road() + [_line([(-2.5, 20.0), (2.5, 20.0)])]), encoding="utf-8")
         buf = io.StringIO()
         with redirect_stdout(buf):
-            assert ls.main([str(root), "--decals", str(root / "d.json"), "--out", "s.jsonl"]) == 0
+            assert ls.main([str(root), "--decals", str(root / "d.json"), "--roads", str(write_roads(root)), "--map", "synth", "--out", "s.jsonl"]) == 0
         out = [json.loads(x) for x in (root / "s.jsonl").read_text(encoding="utf-8").splitlines()]
         assert len(out) == 4 and out[2]["trainable"] is False and out[2]["untrainable_reason"] == "no_pose", out[2]
         assert out[0]["trainable"] is True and out[3]["trainable"] is True

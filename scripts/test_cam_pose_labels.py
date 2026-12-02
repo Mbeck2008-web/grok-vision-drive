@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+from synth_roads_fixture import write_roads  # noqa: E402  (the CLI fails closed without lane ribbons)
 
 BAR_Y = 15.0
 SIGN_Y = 20.0
@@ -66,7 +67,7 @@ def _run(rows: list[dict]) -> tuple[list[dict], list[dict], Path, tempfile.Tempo
     tmp = tempfile.TemporaryDirectory()
     root = Path(tmp.name)
     _write(root, rows)
-    assert ls.main([str(root), "--decals", str(root / "decals.json"), "--out", "stoplines.jsonl"]) == 0
+    assert ls.main([str(root), "--decals", str(root / "decals.json"), "--roads", str(write_roads(root)), "--out", "stoplines.jsonl"]) == 0
     assert ex.main([str(root), "--signals", str(root / "signals.jsonl"), "--out", "signs.jsonl"]) == 0
     stops = [json.loads(x) for x in (root / "stoplines.jsonl").read_text(encoding="utf-8").splitlines()]
     signs = [json.loads(x) for x in (root / "signs.jsonl").read_text(encoding="utf-8").splitlines()]

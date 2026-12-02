@@ -326,7 +326,8 @@ def check_stop_line_scalar_masks_invalid() -> None:
         )
         decal_path = root / "decals.json"
         decal_path.write_text(json.dumps(decals), encoding="utf-8")
-        code = label_stoplines.main([str(root), "--decals", str(decal_path), "--out", "stoplines.jsonl"])
+        from synth_roads_fixture import write_roads  # the CLI fails closed without lane ribbons
+        code = label_stoplines.main([str(root), "--decals", str(decal_path), "--roads", str(write_roads(root)), "--out", "stoplines.jsonl"])
         assert code == 0, code
         assert not (root / "gt.jsonl").exists()
         sidecar = [json.loads(line) for line in (root / "stoplines.jsonl").read_text(encoding="utf-8").splitlines()]

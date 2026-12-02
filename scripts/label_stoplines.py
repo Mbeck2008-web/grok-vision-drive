@@ -20,11 +20,13 @@ from python.debug.painted_lanes import PaintedLanes, load_lane_ribbons  # noqa: 
 from python.collect.signal_labels import ego_pose, future_track, on_ego_track  # noqa: E402
 from python.collect.cam_pose import camera_rows, mark_trainable, untrainable  # noqa: E402
 from python.debug.painted_lanes import EGO_WIDTH_M  # noqa: E402
+from python.data.data_root import roads_dir  # noqa: E402
 
 # A bar is the ego's stop line when it spans the car's width at x=0 (half the car each side) and the
 # car's own later track passes within this of its x=0 crossing (half a 3.5 m lane plus margin; the
 # same tolerance as signal_labels.APPROACH_TOL_M).
 EGO_LANE_TRACK_TOL_M = 2.0
+NO_LANE_RIBBONS = "no_lane_ribbons"
 
 
 def _track_crossing(
@@ -106,7 +108,14 @@ def label_rows(paint: PaintedLanes, state_rows: list[dict[str, Any]]) -> list[di
 
     A row without a usable ``cams.main.cap_est`` in the pose's clock (every old clip) gets no bars and
     ``trainable: false`` with the reason; the paired tick pose is never used instead.
+    ``paint`` must carry the map's lane ribbons (``PaintedLanes(decals, lanes=load_lane_ribbons(...))``); without them
+    every row is untrainable with ``untrainable_reason: no_lane_ribbons`` and no bars (fail closed).
     """
+    if not getattr(paint, "_lanes", None):
+        # Fail closed (#297 r5): without the map's lane ribbons a stop bar cannot be held to its own approach lane
+        # (StopBarMap._clip_to_lane), so no bars are written at all, never the unclipped painted chord.
+        return [{"t": s.get("t"), "map": s.get("map"), "trainable": False, "untrainable_reason": NO_LANE_RIBBONS}
+                for s in state_rows]
     cams = camera_rows(state_rows)
     pose_rows = [moved for moved, _ in cams]
     out = [label_row(paint, moved) if moved is not None else {} for moved in pose_rows]
@@ -217,8 +226,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Label stop lines from painted decals (sidecar only)")
     ap.add_argument("root", help="Recording folder with state.jsonl")
     ap.add_argument("--decals", help="JSON list of synthetic or cached decals")
-    ap.add_argument("--roads", help="roads dir holding <map>.json.gz (road_network): holds each stop bar to its own approach lane")
-    ap.add_argument("--map", default="west_coast_usa", help="map name for --roads")
+    ap.add_argument("--roads", help="roads dir holding <map>.json.gz (road_network), used to hold each stop bar to its own "
+                    "approach lane; default: the data root's roads dir (python/data/data_root.roads_dir). Required: with no "
+                    "lane ribbons for the map the CLI refuses to label (exit 2)")
+    ap.add_argument("--map", help="map name; default: the state rows' map (must be one map)")
     ap.add_argument("--out", default="stoplines.jsonl")
     args = ap.parse_args(argv)
     root = Path(args.root)
@@ -237,10 +248,20 @@ def main(argv: list[str] | None = None) -> int:
         print("label_stoplines: --decals is required (level-zip path is a later hook)", flush=True)
         return 2
     decals = json.loads(Path(args.decals).read_text(encoding="utf-8"))
-    lanes = load_lane_ribbons(args.map, args.roads) if args.roads else None
-    paint = PaintedLanes(decals, lanes=lanes)
     with state.open(encoding="utf-8") as fh:
         state_rows = [json.loads(line) for line in fh if line.strip()]
+    maps = sorted({str(r["map"]) for r in state_rows if isinstance(r, dict) and r.get("map")})
+    map_name = args.map or (maps[0] if len(maps) == 1 else None)
+    if not map_name:
+        print(f"label_stoplines: no single map in {state} (found {maps}); pass --map. Refusing to label (fail closed)", flush=True)
+        return 2
+    roads = Path(args.roads) if args.roads else roads_dir()
+    lanes = load_lane_ribbons(map_name, roads)
+    if not lanes:
+        print(f"label_stoplines: no lane ribbons for map {map_name!r} ({roads / (map_name + '.json.gz')} missing or has no "
+              f"road_network); stop bars cannot be held to their own lane. Refusing to label (fail closed)", flush=True)
+        return 2
+    paint = PaintedLanes(decals, lanes=lanes)
     rows = label_rows(paint, state_rows)
     with out.open("w", encoding="utf-8") as dest:
         for row in rows:

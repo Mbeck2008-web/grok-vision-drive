@@ -91,6 +91,16 @@ def _send_player_id_ahead(bng: Any, api: Any) -> Any:
         return None
 
 
+def _drain(pending: Any) -> None:
+    """Read and drop a sent-ahead reply. Any failure is ignored."""
+    if pending is None:
+        return
+    try:
+        pending.recv("getPlayerVehicleID")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _ask_player_id(api: Any) -> Any:
     ident = getattr(api, "get_player_vehicle_id", None) if api is not None else None
     return ident() if callable(ident) else None
@@ -122,6 +132,10 @@ def _connected_by_name(bng: Any) -> dict[str, Any]:
         if isinstance(cur, dict):
             current = {str(key): value for key, value in cur.items() if value is not None}
     except Exception:
+        # beamngpy 1.36 matches replies by request id (connection.py:237-259), so a reply
+        # left unread is buffered, not handed to the next call. Read it anyway so the
+        # buffer does not grow by one entry per failed lookup.
+        _drain(player_ahead)
         return {}
     player_ids: set[str] = set()
     player = None

@@ -252,12 +252,164 @@ def check_non_dict_rows_dropped_without_lookup() -> None:
     print("None / non-dict traffic: [] and no lookup")
 
 
+class Conn:
+    """beamngpy 1.36 ``Connection`` wire, reduced: ids from ``send``, the game answers in send order,
+    ``recv(req_id)`` buffers replies for other ids (connection.py:237-259; Response.recv :305-313)."""
+
+    def __init__(self, handler) -> None:
+        self.handler = handler
+        self.req_id = 0
+        self.wire: list[tuple[int, object]] = []
+        self.received_messages: dict[int, object] = {}
+
+    def send(self, data: dict) -> "Resp":
+        rid = self.req_id
+        self.req_id += 1
+        self.wire.append((rid, self.handler(dict(data))))
+        return Resp(self, rid)
+
+    def recv(self, req_id: int):
+        if req_id in self.received_messages:
+            return self.received_messages.pop(req_id)
+        while self.wire:
+            rid, msg = self.wire.pop(0)
+            if rid == req_id:
+                return msg
+            self.received_messages[rid] = msg
+        raise AssertionError(f"no reply for request {req_id}: would block forever")
+
+
+class Resp:
+    def __init__(self, conn: Conn, req_id: int) -> None:
+        self.conn, self.req_id = conn, req_id
+
+    def recv(self, type: str | None = None) -> dict:  # noqa: A002 - beamngpy's name
+        msg = self.conn.recv(self.req_id)
+        if isinstance(msg, Exception):
+            raise msg
+        if type and msg["type"] != type:
+            raise ValueError(f"Got {msg['type']} but expected {type}")
+        return msg
+
+
+class WireBng:
+    """GE socket shared by the traffic Lua read, GetCurrentVehicles and GetPlayerVehicleID."""
+
+    def __init__(self, fail_current: bool) -> None:
+        self.fail_current = fail_current
+        self.tick = 0
+        self.conn = Conn(self._answer)
+        self.vehicles = types.SimpleNamespace(get_current=self._get_current,
+                                              get_player_vehicle_id=self._player)
+        self.ego = WireEgo()
+
+    def _answer(self, data: dict):
+        kind = data["type"]
+        if kind == "GetPlayerVehicleID":
+            return {"type": "getPlayerVehicleID", "id": "0", "vid": "ego"}
+        if kind == "GetCurrentVehicles":
+            if self.fail_current:
+                return BNGError("GetCurrentVehicles failed")
+            return {"type": "GetCurrentVehicles", "result": {"ego": {}, "gvd_traffic_0": {}}}
+        if kind == "QueueLuaCommandGE":
+            blob = [{"name": "gvd_traffic_0", "pos": [1.0, float(self.tick), 0.5],
+                     "vel": [0.0, 1.0, 0.0], "dir": [0.0, 1.0, 0.0]}]
+            return {"type": "ExecutedLuaChunkGE", "resp": json.dumps(blob)}
+        raise AssertionError(kind)
+
+    def _send(self, data: dict) -> Resp:
+        return self.conn.send(data)
+
+    def _get_current(self, include_config: bool = True) -> dict:
+        resp = self.conn.send({"type": "GetCurrentVehicles"}).recv("GetCurrentVehicles")
+        return {vid: TrafficVeh(Frames(), vid, 0, False) for vid in resp["result"]}
+
+    def _player(self) -> dict:
+        resp = self.conn.send({"type": "GetPlayerVehicleID"}).recv("getPlayerVehicleID")
+        return {"id": int(resp["id"]), "vid": resp["vid"]}
+
+
+class WireEgo:
+    def __init__(self) -> None:
+        self.vid = "ego"
+        self.state: dict = {}
+        self.n = 0
+        self.conn = Conn(lambda d: {"type": "ExecutedLuaChunkVE", "resp": json.dumps({"n": self.n})})
+
+    def _send(self, data: dict) -> Resp:
+        return self.conn.send(data)
+
+    def poll_sensors(self) -> None:
+        self.n += 1
+        self.state = {"pos": [0.0, float(self.n), 0.0], "dir": [0.0, 1.0, 0.0], "vel": [0.0, 1.0, 0.0],
+                      "time": float(self.n)}
+
+
+def check_failed_lookup_leaves_no_orphan_reply() -> None:
+    """get_current raises after the player id was sent ahead; the next ego/traffic reads stay right."""
+    with _beamngpy():
+        bng = WireBng(fail_current=True)
+        for tick_no in range(3):
+            bng.tick = tick_no
+            sample, probe, reply = collect._read_vehicle_ctl(
+                bng.ego, bng, control_log.VE_PROBE, control_log.TRAFFIC_CHUNK, pipelined=True,
+            )
+            traffic = control_log.parse_traffic(reply)
+            assert traffic is not None and traffic[0]["pos"][1] == float(tick_no), (tick_no, reply)
+            assert sample.get("sim_t") == float(tick_no + 1), sample
+            assert json.loads(probe) == {"n": tick_no}, probe  # answered for the request sent this tick
+            rows = rec.with_brake_lights(traffic, bng)
+            assert [r["brake_lights"] for r in rows] == [None]
+            assert bng.conn.received_messages == {}, f"orphan reply buffered: {bng.conn.received_messages}"
+            assert bng.conn.wire == []
+        bng.fail_current = False
+        bng.tick = 9
+        _s, _p, reply = collect._read_vehicle_ctl(bng.ego, bng, None, control_log.TRAFFIC_CHUNK, pipelined=True)
+        assert control_log.parse_traffic(reply)[0]["pos"][1] == 9.0
+        handles = rec._connected_by_name(bng)
+        assert set(handles) == {"gvd_traffic_0"}, handles  # player id from the sent-ahead reply
+        assert bng.conn.received_messages == {} and bng.conn.wire == []
+    print("failed get_current: sent-ahead player id drained; next ego/probe/traffic replies match their requests")
+
+
+# Rows from main 6bbddf0 recorder_v4.with_brake_lights for fallback_rows() (beamngpy 1.35.1, no
+# send-ahead). Regenerate only with /workspace/swarm/swarm-2/probes/vehpoll_fallback_golden.py.
+MAIN_6BBDDF0_FALLBACK = (
+    '{"calls": ["get_current", "get_player_vehicle_id"], "rows": [{"brake_lights": 0, "dims_source": "oobb", "heading_rad": 0.0, "height_m": 1.5, "id": 10, "length_m": 4.5, "name": "gvd_traffic_0", "pos": [0.5, 0.0, 0.25], "vel": [0.0, 2.0, 0.0], "width_m": 1.9}, {"brake_lights": 2, "dims_source": "oobb", "heading_rad": 0.1, "height_m": 1.5, "id": 11, "length_m": 4.5, "name": "gvd_traffic_1", "pos": [0.5, 1.0, 0.25], "vel": [0.0, 2.0, 0.0], "width_m": 1.9}, {"brake_lights": 0, "dims_source": "oobb", "heading_rad": 0.2, "height_m": 1.5, "id": 12, "length_m": 4.5, "name": "gvd_traffic_2", "pos": [0.5, 2.0, 0.25], "vel": [0.0, 2.0, 0.0], "width_m": 1.9}, {"brake_lights": 2, "dims_source": "oobb", "heading_rad": 0.30000000000000004, "height_m": 1.5, "id": 13, "length_m": 4.5, "name": "gvd_traffic_3", "pos": [0.5, 3.0, 0.25], "vel": [0.0, 2.0, 0.0], "width_m": 1.9}, {"brake_lights": null, "id": 99, "name": "ego"}, {"brake_lights": null, "id": 100, "name": ""}, {"brake_lights": null, "id": 101, "name": "ghost"}], "sent": []}'
+)
+
+
+def fallback_rows(module) -> str:
+    """Serialized traffic rows and the lookup call order with a non-1.36 beamngpy."""
+    bng = Bng(4, connected=True)
+    api = bng.vehicles
+    calls: list[str] = []
+    real_current, real_player = api.get_current, api.get_player_vehicle_id
+    api.get_current = lambda **kw: (calls.append("get_current"), real_current(**kw))[1]
+    api.get_player_vehicle_id = lambda: (calls.append("get_player_vehicle_id"), real_player())[1]
+    cars = [{"name": c.name, "id": 10 + i, "pos": [0.5, float(i), 0.25], "vel": [0.0, 2.0, 0.0],
+             "heading_rad": 0.1 * i, "length_m": 4.5, "width_m": 1.9, "height_m": 1.5, "dims_source": "oobb"}
+            for i, c in enumerate(bng.cars)]
+    cars += [{"name": "ego", "id": 99}, {"name": "", "id": 100}, "junk", {"name": "ghost", "id": 101}]
+    rows = module.with_brake_lights(cars, bng)
+    return json.dumps({"rows": rows, "calls": calls, "sent": bng.sent}, sort_keys=True)
+
+
+def check_fallback_is_byte_identical_to_main() -> None:
+    with _beamngpy("1.35.1"):
+        got = fallback_rows(rec)
+    assert got == MAIN_6BBDDF0_FALLBACK, f"\n got: {got}\nmain: {MAIN_6BBDDF0_FALLBACK}"
+    print("beamngpy 1.35.1: rows and lookup calls byte-identical to main 6bbddf0")
+
+
 def main() -> None:
     check_empty_traffic_read_costs_no_extra_frame()
     check_traffic_read_bounded_by_count()
     check_lamps_same_on_both_paths()
     check_player_id_reply_failure_falls_back()
     check_non_dict_rows_dropped_without_lookup()
+    check_failed_lookup_leaves_no_orphan_reply()
+    check_fallback_is_byte_identical_to_main()
     print("test_recorder_veh_poll: OK")
 
 

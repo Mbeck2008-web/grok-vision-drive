@@ -3009,6 +3009,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         ctl_traffic_at: float | None = None
         bngpy_version = _beamngpy_version()
         ctl_pipelined = _beamngpy_pipeline_ok(bngpy_version)
+        print(f"collect beamngpy __version__={bngpy_version!r} pipelined={'true' if ctl_pipelined else 'false'}",
+              flush=True)
         if not ctl_pipelined:
             print(f"collect ctl pipeline off: beamngpy __version__={bngpy_version!r} is not 1.36.x; "
                   "probe and traffic reads use separate round-trips", flush=True)

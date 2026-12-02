@@ -723,6 +723,8 @@ def check_short_collect_writes_recorder_files() -> None:
         )
         text = buf.getvalue()
         assert code == 0, text[-2000:]
+        # The live log names the BeamNGpy wire in use (this fake module has no __version__).
+        assert "collect beamngpy __version__=None pipelined=false" in text, text[:2000]
         _assert_short_collect(out, made, bng, lead, parked)
     finally:
         sys.stdout = old_out

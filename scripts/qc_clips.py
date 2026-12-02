@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
 
 from python.train.clip_qc import (  # noqa: E402
     analyze_clip,
+    clip_map_name,
     format_highway_spread,
     merge_highway_spreads,
     write_clip_qc,
@@ -45,27 +46,6 @@ def _roads_for_dir(roads_dir: Path | None) -> dict[str, list]:
     return cache
 
 
-def _clip_map_name(clip_dir: Path) -> str | None:
-    tags_p = clip_dir / "clip_tags.json"
-    if tags_p.is_file():
-        try:
-            m = json.loads(tags_p.read_text(encoding="utf-8")).get("map")
-            if m:
-                return str(m)
-        except Exception:
-            pass
-    st = clip_dir / "state.jsonl"
-    if st.is_file():
-        for line in st.read_text(encoding="utf-8", errors="replace").splitlines()[:5]:
-            try:
-                m = json.loads(line).get("map")
-                if m:
-                    return str(m)
-            except Exception:
-                continue
-    return None
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Offline Recorder v2 clip QC and target mask generator.")
     ap.add_argument("path", help="Path to one clip directory or a session directory containing clip_* folders.")
@@ -73,7 +53,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--road-dump", default="", help="Optional single <map>.json.gz road dump.")
     ap.add_argument("--skip-images", action="store_true", help="Skip raw PNG readability check.")
     ap.add_argument("--write", action="store_true", help="Write clip_qc.json and clip_qc_mask.jsonl per clip.")
+    ap.add_argument(
+        "--enforce-flags",
+        default="",
+        help="Comma list of PROPOSED QC flags to enforce as masks / demotion (off_road,overexposed,sem_background_road). "
+        "Default: none; flags are only reported. map_missing is never enforceable.",
+    )
     args = ap.parse_args(argv)
+    enforce = tuple(x.strip() for x in args.enforce_flags.split(",") if x.strip())
 
     target = Path(args.path)
     if not target.exists():
@@ -91,9 +78,9 @@ def main(argv: list[str] | None = None) -> int:
     spreads = []
     results = []
     for clip in clips:
-        m = _clip_map_name(clip)
+        m = clip_map_name(clip)
         roads = single_roads if single_roads is not None else (roads_by_map.get(m) if m else None)
-        res = analyze_clip(clip, roads=roads, check_images=not args.skip_images)
+        res = analyze_clip(clip, roads=roads, check_images=not args.skip_images, enforce_flags=enforce)
         if args.write:
             write_clip_qc(clip, res)
         counts[res["clip_class"]] = counts.get(res["clip_class"], 0) + 1
@@ -101,10 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         results.append({k: v for k, v in res.items() if k != "rows"})
         rc = ",".join(res["reason_codes"]) or "ok"
         masks = ",".join(f"{k}={v}" for k, v in res["reason_counts"].items() if v) or "none"
+        flags = ",".join(f"{k}={v}" for k, v in res["flag_counts"].items() if v) or "none"
         print(
             f"{res['clip']}: class={res['clip_class']} rows={res['total_rows']} "
             f"usable={res['usable_train_rows']} ({res['usable_train_s']:.1f}s) "
-            f"reasons=[{rc}] masks=[{masks}]"
+            f"reasons=[{rc}] masks=[{masks}] flags=[{flags}]"
         )
 
     session_spread = merge_highway_spreads(spreads)

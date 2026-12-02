@@ -13,6 +13,7 @@ for after the IQU45 check shows the field stays null.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -68,10 +69,52 @@ def _object_name(veh: Any, vid: str) -> str:
     return str(vid)
 
 
+def _beamngpy_136() -> bool:
+    """Send-ahead only on BeamNGpy 1.36.x, the wire it was checked against (as the tick's ego poll)."""
+    try:
+        import beamngpy  # type: ignore
+
+        version = getattr(beamngpy, "__version__", None)
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(version, str) and re.fullmatch(r"1\.36(?:\.\d+)?", version.strip()) is not None
+
+
+def _send_player_id_ahead(bng: Any, api: Any) -> Any:
+    """Write beamngpy's ``GetPlayerVehicleID`` request without waiting (``None`` if it cannot)."""
+    send = getattr(bng, "_send", None)
+    if api is None or not callable(send) or not _beamngpy_136():
+        return None
+    try:
+        return send({"type": "GetPlayerVehicleID"})
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ask_player_id(api: Any) -> Any:
+    ident = getattr(api, "get_player_vehicle_id", None) if api is not None else None
+    return ident() if callable(ident) else None
+
+
+def _reply_or_ask(pending: Any, ask: Any) -> Any:
+    """The sent-ahead player id (``{id, vid}`` as beamngpy 1.36 returns), else ``ask()``."""
+    if pending is not None:
+        try:
+            resp = pending.recv("getPlayerVehicleID")
+            return {"id": int(resp["id"]), "vid": resp["vid"]}
+        except Exception:  # noqa: BLE001
+            pass
+    return ask()
+
+
 def _connected_by_name(bng: Any) -> dict[str, Any]:
     """Non-player beamngpy vehicles keyed by name. The player is never included."""
     api = getattr(bng, "vehicles", None)
     current: dict[str, Any] = {}
+    # The player id is written before get_current waits, so the game answers both on
+    # one frame (one GE round-trip, not two). Same request and reply as beamngpy 1.36
+    # ``get_player_vehicle_id``; any failure falls back to that call.
+    player_ahead = _send_player_id_ahead(bng, api)
     try:
         getter = getattr(api, "get_current", None) if api is not None else None
         # Names only. include_config would pull each vehicle's jbeam.
@@ -83,8 +126,7 @@ def _connected_by_name(bng: Any) -> dict[str, Any]:
     player_ids: set[str] = set()
     player = None
     try:
-        ident = getattr(api, "get_player_vehicle_id", None) if api is not None else None
-        info = ident() if callable(ident) else None
+        info = _reply_or_ask(player_ahead, lambda: _ask_player_id(api))
         vid = info.get("vid") or info.get("name") if isinstance(info, dict) else info
         if vid:
             player_ids.add(str(vid))
@@ -186,15 +228,21 @@ def _brake_lights_for(name: str, handles: dict[str, Any]) -> Any:
 
 
 def with_brake_lights(cars: list[dict[str, Any]] | None, bng: Any) -> list[dict[str, Any]]:
-    """Copy each traffic row and store that vehicle's ``brake_lights`` (or null)."""
+    """Copy each traffic row and store that vehicle's ``brake_lights`` (or null).
+
+    No traffic rows means no lamp to read, so the vehicle lookup (two GE round-trips
+    every traffic read, IQU45 bench 2026-12-02: always ``[]``) is skipped. The
+    output is the same ``[]`` either way.
+    """
+    rows = [car for car in list(cars or []) if isinstance(car, dict)]
+    if not rows:
+        return []
     try:
         handles = _connected_by_name(bng)
     except Exception:
         handles = {}
     out: list[dict[str, Any]] = []
-    for car in list(cars or []):
-        if not isinstance(car, dict):
-            continue
+    for car in rows:
         name = str(car.get("name") or "")
         # Every parsed field rides along (id, heading, dims from recorder v2).
         out.append({**car, "name": name, "brake_lights": _brake_lights_for(name, handles)})

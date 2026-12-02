@@ -82,8 +82,11 @@ def _beamngpy_136() -> bool:
 
 def _send_player_id_ahead(bng: Any, api: Any) -> Any:
     """Write beamngpy's ``GetPlayerVehicleID`` request without waiting (``None`` if it cannot)."""
+    # Version gate first: on any other BeamNGpy the private ``_send`` is not even looked up.
+    if api is None or not _beamngpy_136() or not _pipeline_open():
+        return None
     send = getattr(bng, "_send", None)
-    if api is None or not callable(send) or not _beamngpy_136() or not _pipeline_open():
+    if not callable(send):
         return None
     try:
         return send({"type": "GetPlayerVehicleID"})
@@ -104,7 +107,12 @@ _ABANDONED_MAX = 64
 
 
 def _sweep_abandoned() -> None:
-    """Drop buffered replies of abandoned requests. Never touches the socket."""
+    """Drop buffered replies of abandoned requests. Never touches the socket.
+
+    BeamNGpy 1.36.x only: ``received_messages`` is that version's private buffer.
+    """
+    if not _beamngpy_136():
+        return
     keep: list[tuple[Any, int]] = []
     for conn, req_id in _ABANDONED:
         buf = getattr(conn, "received_messages", None)
@@ -121,7 +129,9 @@ def _pipeline_open() -> bool:
 
 
 def _abandon(pending: Any) -> None:
-    """Give up on a sent-ahead reply without reading it (no blocking recv)."""
+    """Give up on a sent-ahead reply without reading it (no blocking recv). 1.36.x only."""
+    if not _beamngpy_136():
+        return
     conn = getattr(pending, "connection", None)
     req_id = getattr(pending, "req_id", None)
     if conn is None or req_id is None:

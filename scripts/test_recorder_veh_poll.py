@@ -551,6 +551,124 @@ def check_abandoned_cap_goes_serial_then_resumes() -> None:
     print("abandoned cap: N -> (max stale+abandoned, serial calls at cap, sent-ahead on recovery):", summary)
 
 
+class Spy:
+    """Public attributes only. ANY get or set of an underscore name (other than dunders) or of
+    ``received_messages`` is logged in ``touched`` and raises: on a non-1.36 BeamNGpy the
+    recorder must not reach into private connection state."""
+
+    def __init__(self, label: str, touched: list, **public) -> None:
+        object.__setattr__(self, "__dict__", {"label__": label, "touched__": touched, **public})
+
+    def __getattribute__(self, name: str):
+        if name.startswith("__") and name.endswith("__"):
+            return object.__getattribute__(self, name)
+        d = object.__getattribute__(self, "__dict__")
+        if name.startswith("_") or name == "received_messages":
+            d["touched__"].append(f"get {d['label__']}.{name}")
+            raise AssertionError(f"private access {d['label__']}.{name}")
+        if name in d:
+            return d[name]
+        raise AttributeError(name)
+
+    def __setattr__(self, name: str, value) -> None:
+        d = object.__getattribute__(self, "__dict__")
+        if name.startswith("_") or name == "received_messages":
+            d["touched__"].append(f"set {d['label__']}.{name}")
+            raise AssertionError(f"private write {d['label__']}.{name}")
+        d[name] = value
+
+
+def _spy_world(touched: list, n_cars: int, fail_current: bool):
+    state = {"fail": fail_current, "player_calls": 0}
+
+    def traffic_veh(i: int) -> Spy:
+        sensors = Sensors()
+        sensors["electrics"] = types.SimpleNamespace(data={})
+        veh = Spy(f"traffic{i}", touched, name=f"gvd_traffic_{i}", vid=f"gvd_traffic_{i}", sensors=sensors)
+        def poll() -> None:
+            sensors["electrics"].data["brake_lights"] = i % 2 * 2
+        veh.poll_sensors = poll
+        return veh
+
+    cars = {f"gvd_traffic_{i}": traffic_veh(i) for i in range(n_cars)}
+
+    def get_current(include_config: bool = True) -> dict:
+        if state["fail"]:
+            raise BNGError("GetCurrentVehicles failed")
+        return {"ego": object(), **cars}
+
+    def player() -> dict:
+        state["player_calls"] += 1
+        return {"id": 0, "vid": "ego"}
+
+    blob = json.dumps([{"name": n, "pos": [1.0, 2.0, 0.5], "vel": [0.0, 1.0, 0.0], "dir": [0.0, 1.0, 0.0]}
+                       for n in cars])
+    bng = Spy("bng", touched,
+              vehicles=Spy("bng.vehicles", touched, get_current=get_current, get_player_vehicle_id=player),
+              queue_lua_command=lambda cmd, resp=False: blob if "getObjectCount" in cmd else None)
+    ego_state: dict = {}
+    ego = Spy("ego", touched, vid="ego", state=ego_state,
+              queue_lua_command=lambda cmd, resp=False: json.dumps({}))
+    ego.poll_sensors = lambda: ego_state.update({"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0],
+                                                 "vel": [0.0, 1.0, 0.0], "time": 1.0})
+    return bng, ego, state
+
+
+class _NoBeamngpy:
+    """``import beamngpy`` raises ImportError (no BeamNGpy installed)."""
+
+    def __enter__(self):
+        self.old = {k: sys.modules.get(k) for k in ("beamngpy", "beamngpy.sensors")}
+        sys.modules["beamngpy"] = None  # type: ignore[assignment]
+        sys.modules["beamngpy.sensors"] = None  # type: ignore[assignment]
+        return self
+
+    def __exit__(self, *exc) -> None:
+        for key, value in self.old.items():
+            if value is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = value
+
+
+def check_fallback_never_touches_private_connection() -> None:
+    """Non-1.36 BeamNGpy (1.35.1, None, garbage, not installed): traffic reads with 0 and 2 cars and a
+    failing get_current never get/set an underscore attribute or ``received_messages``; a pre-seeded
+    abandoned entry (as after a version flip) is left alone."""
+    abandoned = getattr(rec, "_ABANDONED", None)
+    seen = []
+    try:
+        for version in ("1.35.1", None, "garbage", "1.36x", "", "missing"):
+            touched: list[str] = []
+            seed_conn = Spy("seeded_connection", touched)
+            if abandoned is not None:
+                abandoned[:] = [(seed_conn, 5)]
+            ctx = _NoBeamngpy() if version == "missing" else _beamngpy(version)  # type: ignore[arg-type]
+            with ctx:
+                pipelined = collect._beamngpy_pipeline_ok(None if version == "missing" else version)
+                assert pipelined is False
+                for n_cars, fail in ((0, False), (2, False), (2, True), (2, False)):
+                    bng, ego, state = _spy_world(touched, n_cars, fail)
+                    sample, _probe, reply = collect._read_vehicle_ctl(
+                        ego, bng, control_log.VE_PROBE, control_log.TRAFFIC_CHUNK, pipelined=pipelined)
+                    traffic = control_log.parse_traffic(reply)
+                    assert traffic is not None and len(traffic) == n_cars, (version, n_cars, reply)
+                    rows = rec.with_brake_lights(traffic, bng)
+                    lamps = [r["brake_lights"] for r in rows]
+                    want = [None] * n_cars if fail else [i % 2 * 2 for i in range(n_cars)]
+                    assert lamps == want, (version, n_cars, fail, lamps)
+                    assert state["player_calls"] == (1 if n_cars and not fail else 0), (version, state)
+                assert rec.with_brake_lights(None, bng) == [] and rec.with_brake_lights([], bng) == []
+            assert touched == [], f"version {version!r}: private access {touched}"
+            if abandoned is not None:
+                assert abandoned == [(seed_conn, 5)], (version, abandoned)
+            seen.append(version)
+    finally:
+        if abandoned is not None:
+            abandoned.clear()  # never leak the seeded entry into later cases
+    print(f"fallback (beamngpy {seen}): no private attribute or received_messages touched; seeded entry untouched")
+
+
 # Rows from main 6bbddf0 recorder_v4.with_brake_lights for fallback_rows() (beamngpy 1.35.1, no
 # send-ahead). Regenerate only with /workspace/swarm/swarm-2/probes/vehpoll_fallback_golden.py.
 MAIN_6BBDDF0_FALLBACK = (
@@ -592,6 +710,7 @@ def main() -> None:
     check_player_reply_past_bound_dropped()
     check_abandoned_cap_goes_serial_then_resumes()
     check_fallback_is_byte_identical_to_main()
+    check_fallback_never_touches_private_connection()
     print("test_recorder_veh_poll: OK")
 
 

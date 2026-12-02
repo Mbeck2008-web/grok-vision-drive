@@ -292,7 +292,7 @@ class Conn:
         self.handler = handler
         self.req_id = 0
         self.wire: list[tuple[int, object]] = []
-        self.held: list[tuple[int, object]] = []  # written late (on the next send)
+        self.held: list[tuple[int, object, int]] = []  # written late: (rid, msg, sends to skip)
         self.received_messages: dict[int, object] = {}
         self.cond = threading.Condition()
 
@@ -305,15 +305,16 @@ class Conn:
         rid = self.req_id
         self.req_id += 1
         with self.cond:
-            late, self.held = self.held, []
+            late = [(r, m) for r, m, skip in self.held if skip <= 0]
+            self.held = [(r, m, skip - 1) for r, m, skip in self.held if skip > 0]
         for item in late:  # a held reply reaches the socket before this request's reply
             self.deliver(*item)
         how, msg = self.handler(dict(data), rid)
         if how == "now":
             self.deliver(rid, msg)
-        elif how == "next":
+        elif how == "next":  # skip the failing get_current; lands after the NEXT TICK's first request
             with self.cond:
-                self.held.append((rid, msg))
+                self.held.append((rid, msg, 1))
         # "never" / "timer": the handler delivers (or not) itself
         return Resp(self, rid)
 
@@ -454,7 +455,8 @@ def check_lost_player_reply_does_not_block() -> None:
 
 @watchdog
 def check_late_player_reply_dropped() -> None:
-    """(b) the player-id reply reaches the socket after the next request was written."""
+    """(b) the player-id reply reaches the socket only after the next tick's traffic request,
+    i.e. after the lookup gave up on it; it must be dropped, never read as another reply."""
     getattr(rec, "_ABANDONED", []).clear()  # module state from earlier cases (absent on main)
     with _beamngpy():
         bng = WireBng("next")

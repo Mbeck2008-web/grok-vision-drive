@@ -280,6 +280,8 @@ UNRELIABLE_DEPTH_CAMS = ("repeatL", "repeatR")
 # O19: map roads within this plan distance of the ego feed the ground layer
 # (grid corner is ~57 m away). Road points more than MAP_DZ_MAX_M above / below
 # the ego are other decks (over/underpasses), not this ground layer. PROPOSED.
+# MAP_DZ_MAX_M is this module's own pre-filter. It is NOT ``spawn_mix.DECK_DZ_M`` (4.0, main) nor
+# ``gt_geom.DECK_DZ_M`` (1.5, #291): neither is imported or used here.
 MAP_RADIUS_M = 70.0
 MAP_DZ_MAX_M = 4.0
 MAP_GROUND_Z = 0.2  # ego-frame road surface the camera sees on a flat road: depth on clip000 puts it at ~+0.1 m (z cell 5)

@@ -14,8 +14,8 @@ that same State.time (``row["stepped"]["sim_t"]`` is a copy of ``row["ego"]["sim
 ``check_one_clock`` rejects a row that mixes in any other clock.
 
 Signature: ``python.train.stale_frame_qc.frame_signature`` when it is importable
-(not on main yet); else a local sha256 over shape, dtype and bytes, the same
-definition. TODO: drop ``_local_signature`` once stale_frame_qc is on main.
+(not on main yet); else ``_local_signature``, the same definition byte for byte
+(sha256 over repr((shape, dtype.str)) + bytes). TODO: drop ``_local_signature`` once stale_frame_qc is on main.
 """
 from __future__ import annotations
 
@@ -41,10 +41,10 @@ def steps_per_tick(period_s: float, fps: int = DEFAULT_FPS) -> int:
 
 
 def _local_signature(frame: Any) -> str:
+    """stale_frame_qc.frame_signature on an array (origin/gvd/stale-frame-qc 399e655), byte for byte."""
     arr = np.ascontiguousarray(frame)
     h = hashlib.sha256()
-    h.update(repr(tuple(arr.shape)).encode())
-    h.update(str(arr.dtype).encode())
+    h.update(repr((tuple(int(v) for v in arr.shape), arr.dtype.str)).encode("ascii"))
     h.update(arr.tobytes())
     return h.hexdigest()
 
@@ -56,7 +56,7 @@ def signature_fn() -> tuple[Callable[[Any], str], str]:
 
         return frame_signature, "python.train.stale_frame_qc.frame_signature"
     except Exception:
-        return _local_signature, "local_sha256(shape,dtype,bytes) (swap to stale_frame_qc.frame_signature when on main)"
+        return _local_signature, "local twin of stale_frame_qc.frame_signature (sha256 repr((shape,dtype.str))+bytes)"
 
 
 class Stepper:
@@ -85,7 +85,8 @@ class Stepper:
             "signature": sig_name,
             "clock": CLOCK,
             "stamp_mode": "stepped_sim_t",
-            "bracket": "none: paused read, stamp is the pose row's sim_t; a frame not settled is flagged",
+            "bracket": "cams.<cid>.cap_lo=cap_est=cap_hi=ego.sim_t, cap_unc_s 0, cap_clock sim_state "
+                       "(capture_stamp.stepped_stamp); unsettled or stale frames unstamped",
             "ticks": 0,
             "unsettled_frames": 0,
             "max_reads_seen": 0,

@@ -2,16 +2,19 @@
 """Recorder capture stamp: a bracket that contains the true render, and its consumers.
 
 beamngpy gives a camera frame no sim time (logs/stamp_beamngpy_clock.txt), so
-the stamp is a host perf_counter bracket [cap_lo, cap_hi], never a point.
+the unstepped stamp is a host perf_counter bracket [cap_lo, cap_hi] with cap_est
+its middle and cap_unc_s its half width (declared, never fitted). The stepped
+clock (sim_state) is tested in test_capture_clock.py.
 
 * A deterministic stub GE renders at known instants; the recorder's own
   ``_poll_cameras`` + ``RawFrameWriter`` must store brackets that contain
   every render, and repeats must keep their bracket.
-* The recorder's repeat test is stale-frame QC's ``frame_signature`` on the
-  same pixels the PNG holds (one definition).
-* Synthetic clip with a known skew: ``stamp_reproj_check`` recovers the skew
-  for stop bars, crosswalk edges and signal lamps, and grades on the worst
-  case over the bracket (fail-closed).
+* The recorder's repeat test is stale-frame QC's ``frame_signature`` definition
+  on the same pixels the PNG holds (one definition).
+* Synthetic clip with a known skew: the true capture lies inside every
+  bracket for stop bars, crosswalk edges and signal lamps, and
+  ``stamp_reproj_check`` grades on the worst case over the bracket (fail-closed).
+  No offset is fitted.
 * A failed or missing bracket is unstamped: row pose, no raise, no wait.
 
 Each check runs on its own so a failure on main shows which part is missing.
@@ -82,13 +85,14 @@ def check_bracket_contains_render() -> None:
         for cid in ("main", "wide"):
             meta = row["cams"][cid]
             assert "cap_lo" in meta and "cap_hi" in meta, f"no capture bracket in row: {sorted(meta)}"
-            assert "cap_est" not in meta, "a point estimate must not be stored"
             if k == 0:
                 assert meta["cap_lo"] is None and meta["cap_how"] == "first", meta
+                assert meta["cap_est"] is None and meta["cap_clock"] is None, meta
                 continue
             lo, hi = meta["cap_lo"], meta["cap_hi"]
             assert lo is not None and lo - 1e-6 <= tr[cid] <= hi + 1e-6, f"tick {k} {cid}: render {tr[cid]:.6f} outside {lo}..{hi}"
             assert abs(meta["cap_unc_s"] - 0.5 * (hi - lo)) < 2e-6, meta
+            assert meta["cap_clock"] == "perf" and abs(meta["cap_est"] - 0.5 * (lo + hi)) < 2e-6, meta
             if k % 4 == 3:
                 prev = rows[k - 1]["cams"][cid]
                 assert meta["cap_how"] == "repeat" and (lo, hi) == (prev["cap_lo"], prev["cap_hi"]), (k, cid, meta)
@@ -96,7 +100,14 @@ def check_bracket_contains_render() -> None:
 
 
 def check_signature_is_stale_frame_qc() -> None:
-    from python.train.stale_frame_qc import frame_signature
+    try:
+        from python.train.stale_frame_qc import frame_signature  # type: ignore[import-not-found]
+    except ImportError:  # not on main yet: the recorder uses its byte-identical twin
+        from python.collect.stepped import _local_signature
+        from python.data.raw_frames import read_image_file
+
+        def frame_signature(src):  # type: ignore[no-redef]
+            return _local_signature(src if isinstance(src, np.ndarray) else read_image_file(src))
 
     _reset()
     ge = _GE()
@@ -106,7 +117,7 @@ def check_signature_is_stale_frame_qc() -> None:
         row = RawFrameWriter(d, []).write({"main": got["image"]}, t=time.time(), timestamps={"main": 1.0})
         on_disk = frame_signature(Path(d) / row["cams"]["main"]["file"])
     assert got["window"]["sig"] == frame_signature(got["image"]) == on_disk, (got["window"].get("sig"), on_disk)
-    print("  recorder signature == stale_frame_qc.frame_signature of the written PNG")
+    print("  recorder signature == stale_frame_qc.frame_signature (definition) of the written PNG")
 
 
 # ---- synthetic clip: ego at v m/s along +x, ego read every 0.2 s, true capture DELTA before it ----
@@ -123,7 +134,9 @@ def _clip(v: float, skew: float = DELTA, n: int = 12) -> list[dict]:
             "ego": {"pos": [v * (e - 10.0), 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "pc_before": e - 0.005, "pc_after": e + 0.005},
             # cams.t lies on purpose; the bracket is [previous read start, this read end].
             "cams": {"main": {**MOUNT, "t": 1000.0 + 0.2 * k + 0.03, "cap_lo": None if k == 0 else round(e - 0.2 - 0.1, 6),
-                              "cap_hi": round(e - 0.1 + 1e-5, 6), "cap_how": "first" if k == 0 else "changed"}},
+                              "cap_hi": round(e - 0.1 + 1e-5, 6), "cap_how": "first" if k == 0 else "changed",
+                              "cap_est": None if k == 0 else round(e - 0.2 + 1e-5 / 2, 6),
+                              "cap_clock": None if k == 0 else "perf"}},
         })
     return rows
 
@@ -148,24 +161,31 @@ def _marks(rows: list[dict], v: float, skew: float = DELTA) -> list[dict]:
     return marks
 
 
-def check_known_skew_recovered() -> None:
-    from scripts.stamp_reproj_check import fit_offset, reproj
+def check_true_capture_inside_bracket() -> None:
+    """Known skew: the true capture time is inside every stamped bracket; no offset is fitted or applied."""
+    from python.data.capture_stamp import pose_bracket
+    from scripts.stamp_reproj_check import obs_error, reproj, _prepared
 
-    TOL_S = 0.004
     for v in (10.0, 3.0):
         rows = _clip(v)
         marks = _marks(rows, v)
-        for kind in ("stop_bar", "crosswalk_edge", "signal_lamp"):
-            sub = [m for m in marks if m["type"] == kind]
-            fit = fit_offset(rows, sub)
-            assert fit["offset_s"] is not None and abs(fit["offset_s"] - DELTA) <= TOL_S, (v, kind, fit)
-            assert fit["median_err_m"] < 0.01 and fit["inside_bracket"] == fit["of"] == len(sub), (v, kind, fit)
+        for m, k, cam in _prepared(rows, marks):
+            pb = pose_bracket(rows, k, "main")
+            assert pb["how"] == "stamped" and pb["clock"] == "perf", pb
+            t_true = 10.0 + 0.2 * k + DELTA
+            assert pb["lo"] <= t_true <= pb["hi"], (k, pb["lo"], t_true, pb["hi"])
+            e = [obs_error(m, cam, p, 0.0) for p in pb["poses"]]
+            truth = obs_error(m, cam, {"pos": [v * (0.2 * k + DELTA), 0.0, 0.0], "dir": [1.0, 0.0, 0.0]}, 0.0)
+            assert truth is not None and truth < 0.01 and max(e) >= truth, (m["type"], e, truth)
         rep = reproj(rows, marks)
         assert rep["n"] == len(marks) and rep["p95_worst_m"] is not None, rep
         assert set(rep["by_type_worst"]) == {"stop_bar", "crosswalk_edge", "signal_lamp"}, rep
         # Row pose (the tick read) is off by v*|DELTA| along track.
         assert abs(rep["row_pose"]["p50_m"] - v * abs(DELTA)) < 0.05 * v, rep["row_pose"]
-    print(f"  skew {DELTA} s recovered within {TOL_S} s for stop_bar / crosswalk_edge / signal_lamp at 10 and 3 m/s")
+    import scripts.stamp_reproj_check as src
+
+    assert not hasattr(src, "fit_offset"), "no fitted offset anywhere"
+    print(f"  true capture (skew {DELTA} s) inside every bracket for stop_bar / crosswalk_edge / signal_lamp at 10 and 3 m/s")
 
 
 def check_grade_uses_bracket_worst_case() -> None:
@@ -259,7 +279,7 @@ def check_runtime_does_not_import() -> None:
 
 def main() -> int:
     failed = 0
-    for check in (check_bracket_contains_render, check_signature_is_stale_frame_qc, check_known_skew_recovered,
+    for check in (check_bracket_contains_render, check_signature_is_stale_frame_qc, check_true_capture_inside_bracket,
                   check_grade_uses_bracket_worst_case, check_failed_bracket_falls_back, check_label_grade_fail_closed,
                   check_latency_report, check_runtime_does_not_import):
         try:

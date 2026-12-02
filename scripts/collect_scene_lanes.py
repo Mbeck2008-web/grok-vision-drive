@@ -1842,6 +1842,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     )
     from python.collect.tick_log import TICKS_FILE, TickLog
     from python.collect.stepped import settle_frames, stepped_block
+    from python.data.capture_stamp import stepped_stamp
     from python.data.raw_queue import RawWriteQueue
     from python.debug.gt_geom import RoadFollow, follow_label, heading_from_dir
     from python.debug.gt_logger import load_road_polys
@@ -3280,6 +3281,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 # gvd/traffic-label-sync must be added in this block, after this guard) is read while still
                 # paused after the settle, so it shares the cams' sim time. Its stamp is sample["sim_t"]
                 # (State.time), the same value the row writes as ego.sim_t. No second clock.
+                # Capture-worker hook (Redesigner, behind his flag): frames from latest(cid) enter here only
+                # through capture_stamp.admit_captured (stale seq / >1 sim frame off -> recorded missing).
                 stepper.require_settled("vehicle/traffic poll")
             veh_mark = time.monotonic()
             want_probe = ctl_ticks % int(args.ctl_probe_every) == 0
@@ -3948,6 +3951,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 tags["stepped"] = stepped_block(
                     sample.get("sim_t"), stepper.steps, {c: i for c, i in settle_info.items() if c in due}, stepped_prev_sig,
                 )
+                # Capture stamp on the pose's clock (python/data/capture_stamp.stepped_stamp): the settled,
+                # paused frame is stamped with this row's ego.sim_t (cap_clock sim_state); unsettled or stale
+                # frames are unstamped. Replaces the per-read perf bracket for these cameras (and their GT,
+                # which share the stamp dict).
+                for cid, cam_info in tags["stepped"]["cams"].items():
+                    if isinstance(due_stamps.get(cid), dict):
+                        due_stamps[cid].update(stepped_stamp(sample.get("sim_t"), cam_info, speed_mps_f))
             if ctl_meta_for != spawn_seq:
                 meta = control_log.parse_ve_meta(_ask_vehicle(vehicle, control_log.VE_META_PROBE))
                 # A spawned ego is the model the spawn asked for; the live object (maybe None)

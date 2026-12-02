@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Landmark reprojection per clip over the capture bracket, plus a time-offset fit.
+"""Landmark reprojection per clip over the capture bracket (no fitted offset).
 
-For FRESH stamped recordings (``cams.<cid>.cap_lo/cap_hi``). Pre-stamp clips
+For FRESH stamped recordings (``cams.<cid>.cap_lo/cap_est/cap_hi`` + ``cap_clock``). Pre-stamp clips
 have no bracket and print "unprovable" instead of a number.
 
 Landmarks file (JSON list), one observed pixel per entry on one frame:
@@ -26,9 +26,8 @@ Landmarks file (JSON list), one observed pixel per entry on one frame:
 
 Per observation the error is computed with the ego pose at the bracket's low,
 middle and high ends (``capture_stamp.pose_bracket``); only the WORST of the
-three is reported and graded (``p95_worst_m``). ``--fit`` also scans a time offset s
-relative to the row's ego read (pose at ego_mid + s) and reports the s with the
-lowest median error and whether it falls inside the brackets.
+three is reported and graded (``p95_worst_m``). No time offset is fitted or applied
+(GVD 2026-12-01): a clip whose bracket is too wide fails, it is not tuned.
 
 Frame conventions (self-consistent in tests; confirm on the first fresh clip):
 ``cams.<cid>.pos_m`` is the ``lanes.project_pose_pixel`` ego frame (x right,
@@ -51,8 +50,7 @@ sys.path.insert(0, str(ROOT))
 from python.data.capture_stamp import (  # noqa: E402
     QC_FILE,
     _q,
-    ego_pose_at,
-    ego_window,
+    cap_unc_summary,
     label_grade,
     pose_bracket,
     stamp_latency_ms,
@@ -186,53 +184,18 @@ def reproj(rows: list[dict[str, Any]], marks: list[dict[str, Any]], offset_m: fl
             "origin_offset_m": offset_m}
 
 
-def fit_offset(rows: list[dict[str, Any]], marks: list[dict[str, Any]], offset_m: float = 0.0,
-               lo_s: float = -0.5, hi_s: float = 0.2, step_s: float = 0.002) -> dict[str, Any]:
-    """Offset s (pose at the row's ego-read middle + s) with the lowest median error, and whether it sits in the brackets."""
-    prepared = [(m, k, cam) for m, k, cam in _prepared(rows, marks) if k is not None and cam is not None]
-    best: tuple[float, float, int] | None = None
-    n_steps = int(round((hi_s - lo_s) / step_s))
-    for j in range(n_steps + 1):
-        s = lo_s + j * step_s
-        errs = []
-        for m, k, cam in prepared:
-            win = ego_window(rows[k])
-            pose = None if win is None else ego_pose_at(rows, k, 0.5 * sum(win) + s)
-            e = None if pose is None else obs_error(m, cam, pose, offset_m)
-            if e is not None:
-                errs.append(e)
-        if len(errs) < max(1, len(prepared) // 2):
-            continue
-        med = _q(errs, 0.5)
-        if best is None or med < best[1]:
-            best = (s, med, len(errs))
-    if best is None:
-        return {"offset_s": None, "note": "too few observations with ego reads around them"}
-    inside = 0
-    total = 0
-    for m, k, cam in prepared:
-        pb = pose_bracket(rows, k, str(m["cam"]))
-        win = ego_window(rows[k])
-        if pb is None or pb["how"] != "stamped" or win is None:
-            continue
-        total += 1
-        inside += int(pb["lo"] <= 0.5 * sum(win) + best[0] <= pb["hi"])
-    return {"offset_s": round(best[0], 4), "median_err_m": round(best[1], 4), "n": best[2], "step_s": step_s,
-            "inside_bracket": inside, "of": total}
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("clip", type=Path)
     ap.add_argument("--landmarks", type=Path, help="JSON list of observed landmarks (see module doc)")
     ap.add_argument("--origin-offset-m", type=float, default=0.0)
-    ap.add_argument("--fit", action="store_true", help="also fit a time offset against the ego reads")
     ap.add_argument("--write", action="store_true", help=f"write <clip>/{QC_FILE}")
     args = ap.parse_args(argv)
     rows = [json.loads(line) for line in (args.clip / "state.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     has_bracket = any("cap_hi" in (meta or {}) for r in rows for meta in (r.get("cams") or {}).values())
     out: dict[str, Any] = {"clip": str(args.clip), "rows": len(rows), "bracket": has_bracket,
-                           "latency_ms": stamp_latency_ms(rows) if has_bracket else None}
+                           "latency_ms": stamp_latency_ms(rows) if has_bracket else None,
+                           "cap_unc": cap_unc_summary(rows) if has_bracket else None}
     if not has_bracket:
         out["reproj"] = {"n": 0, "p95_worst_m": None, "note": "no capture bracket in this recording (pre-stamp clip): unprovable"}
     elif args.landmarks is None:
@@ -240,8 +203,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         marks = json.loads(args.landmarks.read_text(encoding="utf-8"))
         out["reproj"] = reproj(rows, marks, args.origin_offset_m)
-        if args.fit:
-            out["fit"] = fit_offset(rows, marks, args.origin_offset_m)
     out["grade"] = label_grade(out["reproj"].get("p95_worst_m"), out["reproj"].get("n"))
     text = json.dumps(out, indent=2, sort_keys=True)
     print(text)

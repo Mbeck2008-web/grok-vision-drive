@@ -191,6 +191,10 @@ def sign_id(cls: str, world_xy: tuple[float, float]) -> str:
     return f"{cls}@{round(float(world_xy[0]), 1) + 0.0:.1f},{round(float(world_xy[1]), 1) + 0.0:.1f}"
 
 
+POS_KIND_STOP_POINT = "stop_point"
+POS_KIND_SIGN_OBJECT = "sign_object"
+
+
 def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, Any]]:
     """Ego-frame signs. Unknown class or pose is dropped, not guessed."""
     out: list[dict[str, Any]] = []
@@ -225,6 +229,10 @@ def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, 
                 "y": float(ego[1]),
                 "state": _norm_lamp(item.get("state") or item.get("lamp") or item.get("signal"), cls=cls),
                 "src": "traffic_signals",
+                # What x/y IS: BeamNG's stop point for the approach (where the car stops), never the sign
+                # face or lamp head (gvd-audits/pass3 P3-09/P3-10 compared it to heads 4.8-10.9 m away).
+                # The map payload carries no head/face position (keys action/instance/pos/state).
+                "pos_kind": POS_KIND_STOP_POINT,
                 # The approach this signal controls (from>to map nodes); None when the dump has no nesting.
                 # ``pos`` is BeamNG's stop point for that approach, not the lamp head: on clip000 the
                 # rendered heads sit 9-15 m past it (gvd-audits/pr297 issue05). Use ``approach`` /

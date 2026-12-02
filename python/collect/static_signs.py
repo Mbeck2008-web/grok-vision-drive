@@ -138,6 +138,7 @@ def _sign_row(cls: str, ego: tuple[float, float]) -> dict[str, Any]:
         "y": float(ego[1]),
         "state": "unknown",
         "src": "scenetree",
+        "pos_kind": "sign_object",  # the scenetree sign mesh itself (signal_labels.POS_KIND_SIGN_OBJECT)
     }
 
 

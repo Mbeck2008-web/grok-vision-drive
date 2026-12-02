@@ -267,7 +267,21 @@ def check_only_solid_white_is_a_stop_bar() -> None:
     print("  dashed / yellow / reflector strokes across the road: mask only; solid white: stop bar")
 
 
+def check_sign_positions_say_what_they_are() -> None:
+    """P3-09/P3-10: map-signal x/y is the approach's stop point, scenetree x/y is the sign object."""
+    from python.collect.static_signs import _project_world
+
+    raw = [{"action": 3.0, "instance": "stop 70", "pos": {"x": 0.0, "y": 19.5, "z": 0.0}, "state": "basicStop"},
+           {"instance": "trafficLight 1", "pos": [1.0, 30.0, 0.0], "state": "red"}]
+    rows = sl.labels_from_signals(raw, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    assert len(rows) == 2 and all(r["pos_kind"] == sl.POS_KIND_STOP_POINT == "stop_point" for r in rows), rows
+    static = _project_world([{"cls": "stop_sign", "pos": [5.9, 16.9, 2.6]}], {"ego": {"pos": [0, 0, 0], "dir": [0, 1, 0]}})
+    assert static and static[0]["pos_kind"] == sl.POS_KIND_SIGN_OBJECT, static
+    print("  signal labels: pos_kind=stop_point; scenetree labels: pos_kind=sign_object")
+
+
 def main() -> None:
+    check_sign_positions_say_what_they_are()
     check_only_solid_white_is_a_stop_bar()
     check_other_deck_bar_is_not_ego_lane()
     check_multinode_stop_line_is_one_bar()

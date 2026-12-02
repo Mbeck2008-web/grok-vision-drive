@@ -228,10 +228,13 @@ def check_signature() -> None:
     assert stepped._local_signature(a) != stepped._local_signature(a.astype(np.int16))
     assert stepped._local_signature(a) != stepped._local_signature(a.reshape(2, 8, 3))
     fn, name = stepped.signature_fn()
-    if "stale_frame_qc" in name:
-        assert fn(a) == stepped._local_signature(a), "stale_frame_qc and the local signature must agree"
+    try:
+        from python.train.stale_frame_qc import frame_signature as qc_signature
+    except ImportError:
+        skip_check("signature agrees with stale_frame_qc", "python.train.stale_frame_qc is not on main yet")
     else:
-        skip_check("signature agrees with stale_frame_qc", "python.train.stale_frame_qc is not on main yet; local sha256 in use")
+        for arr in (a, b, a.astype(np.int16), a.reshape(2, 8, 3)):
+            assert qc_signature(arr) == fn(arr), "stale_frame_qc and the recorder signature must agree"
     print(f"signature ok: {name}")
 
 

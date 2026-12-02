@@ -60,11 +60,9 @@ def frame_signature(source: "Path | str | np.ndarray") -> str:
             arr = read_image_file(path)
         if arr is None:
             return "bytes:" + hashlib.sha256(path.read_bytes()).hexdigest()
-    arr = np.ascontiguousarray(arr)
-    h = hashlib.sha256()
-    h.update(repr((tuple(int(v) for v in arr.shape), arr.dtype.str)).encode("ascii"))
-    h.update(arr.tobytes())
-    return h.hexdigest()
+    from python.data.frame_signature import frame_signature as _array_signature
+
+    return _array_signature(arr)  # one array definition, shared with the recorder (python.data)
 
 
 def resolve_frame_path(clip_dir: Path | str | None, rel: str | None) -> Path | None:

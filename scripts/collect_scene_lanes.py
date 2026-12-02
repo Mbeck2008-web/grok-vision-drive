@@ -657,6 +657,18 @@ def build_parser() -> argparse.ArgumentParser:
             "Frames are kept."
         ),
     )
+    parser.add_argument(
+        "--stepped",
+        action="store_true",
+        help=(
+            "Pause BeamNG (set_deterministic + pause) and advance each 0.1 s tick with control.step(N, wait=True) "
+            "instead of the wall sleep; re-read each camera until two reads match (python/collect/stepped.py). "
+            "Off (default): the recording is unchanged."
+        ),
+    )
+    parser.add_argument("--step-fps", type=int, default=60, help="--stepped: set_deterministic fps; steps per tick = 0.1 s x fps (60 -> 6).")
+    parser.add_argument("--stepped-max-reads", type=int, default=6, help="--stepped: cap on camera reads per tick; a camera still changing is flagged unsettled.")
+    parser.add_argument("--stepped-gap-s", type=float, default=0.1, help="--stepped: wall seconds between settle re-reads (shared-memory re-reads need real time to change).")
     return parser
 
 
@@ -1783,6 +1795,13 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None, run: RunStop) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.stepped:
+        from python.collect.stepped import steps_per_tick
+
+        try:
+            steps_per_tick(0.1, args.step_fps)
+        except ValueError as exc:
+            parser.error(f"--step-fps: {exc}")
     from python.collect.excursion import excursion_gap_bounds, excursion_seed
 
     try:
@@ -1822,6 +1841,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         yaw_rate_from_dirs,
     )
     from python.collect.tick_log import TICKS_FILE, TickLog
+    from python.collect.stepped import settle_frames, stepped_block
+    from python.data.capture_stamp import stepped_stamp
     from python.data.raw_queue import RawWriteQueue
     from python.debug.gt_geom import RoadFollow, follow_label, heading_from_dir
     from python.debug.gt_logger import load_road_polys
@@ -1985,6 +2006,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     widen_socket_timeout(bng, 120.0)
     writer = None
     ticks = TickLog(None)
+    stepper = None
+    if args.stepped:
+        from python.collect.stepped import Stepper
+
+        stepper = Stepper(bng, period_s=0.1, fps=args.step_fps, max_reads=args.stepped_max_reads, gap_s=args.stepped_gap_s)
+        run.pin["stepped"] = stepper.meta
+        print(f"collect stepped {json.dumps(stepper.meta, sort_keys=True)}", flush=True)
     try:
         skipped_levels: list[str] = []
         if map_names:
@@ -2205,6 +2233,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         # Stall respawns in a row with no recorded row, and done_s at the last one.
         stall_streak: list[float] = [0, -1.0]
         tick_dt = 0.1
+        stepped_prev_sig: dict[str, str] = {}
         # Phase-scheduled capture (raw_frames.CameraSchedule). Reset on
         # respawn and level load; the first tick after is the new anchor.
         cam_sched = CameraSchedule(cam_rates)
@@ -2284,12 +2313,19 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             write_collect_status(status_root, payload)
 
         def _tick_sleep(mark: float) -> None:
-            """Sleep the rest of the 0.1 s period and log how long the sleep took."""
+            """Sleep the rest of the 0.1 s period and log how long the sleep took (--stepped: step the sim)."""
             began = time.monotonic()
-            time.sleep(tick_sleep_s(began - mark, 0.1))
+            if stepper is not None:
+                stepper.step()
+            else:
+                time.sleep(tick_sleep_s(began - mark, 0.1))
             done = time.monotonic()
             ticks.add("sleep_s", done - began)
             ticks.end(done)
+
+        def _tick_elapsed(mark: float) -> float:
+            """Seconds this tick covered: wall time, or the stepped sim period."""
+            return stepper.period_s if stepper is not None else max(1e-3, time.monotonic() - mark)
 
         def _hz() -> float:
             try:
@@ -2330,6 +2366,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         def _wait_for_level_settle(label: str) -> int | None:
             nonlocal last_error
+            if stepper is not None:
+                stepper.release()  # the settle waits on a live frame rate
             if not cams:
                 return None
             hold_s = LEVEL_SETTLE_HOLD_S if SETTLE_S > 0.0 else 0.0
@@ -2388,6 +2426,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         def _settle_after_teleport(source: str) -> tuple[float, float, float]:
             nonlocal impact_respawn_due
+            if stepper is not None:
+                stepper.release()
             impact_respawn_due = False
             min_wait = TELEPORT_SETTLE_S if SETTLE_S > 0.0 else 0.0
             hold_s = TELEPORT_RATE_HOLD_S if SETTLE_S > 0.0 else 0.0
@@ -2427,6 +2467,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             nonlocal segment_open, follow, label_hit, mark_recover, done_s, recover_lost_s
             nonlocal schedule_cut, last_end_done, stuck_ends, loaded_index, spawn_mark, recheck_mark
             segment_aborts += 1
+            if stepper is not None:
+                stepper.release()  # a teleport runs on a live sim; the next tick's step() pauses again
             print(f"collect abort {reason} segment={segment_id}", flush=True)
             last_error = f"{segment_id} {reason}"
             stall_s = max(0.0, float(live.slow_s)) if reason in ("stationary", "impact") else 0.0
@@ -2612,6 +2654,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 return None
             if not force and (respawn_s <= 0.0 or done_s - spawn_mark < respawn_s):
                 return None
+            if stepper is not None:
+                stepper.release()  # the teleport and its settle run on a live sim
             if spawn_deck is not None and spawn_deck_map != map_name:
                 spawn_deck = None
                 spawn_deck_map = ""
@@ -3074,6 +3118,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 print(f"collect segment {segment_id}", flush=True)
                 opened = None
                 reloaded = False
+                if stepper is not None:
+                    stepper.release()
                 if needs_level_reload(loaded_map, map_name):
                     # enter_map drops the live cameras before begin_level.
                     # A failed new-map load must not restore those already-dropped
@@ -3184,10 +3230,20 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     print(f"collect stop {last_error}", flush=True)
                     run.stop("vehicle_width", width_note)
                     return 2
+            if stepper is not None:
+                stepper.engage()  # after the car settled; a no-op while already paused
             tick_mark = time.monotonic()
             ticks.start(tick_mark)
             try:
-                frames, stamps, cam_reasons = _poll_cameras(cams)
+                if stepper is not None:
+                    frames, stamps, cam_reasons, settle_info = settle_frames(
+                        lambda: _poll_cameras(cams), stepper.sig, sleep=time.sleep, now=time.monotonic,
+                        max_reads=stepper.max_reads, gap_s=stepper.gap_s,
+                    )
+                    stepper.note(settle_info)
+                    stepper.mark_settled()
+                else:
+                    frames, stamps, cam_reasons = _poll_cameras(cams)
                 ticks.add("poll_s", time.monotonic() - tick_mark)
             except Exception as exc:
                 if not is_session_error(exc):
@@ -3219,6 +3275,15 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 print(f"collect stop {outage}", flush=True)
                 run.stop("camera_outage", outage)
                 return 4
+            if stepper is not None:
+                # --stepped tick order: step (end of last tick) -> settle cams -> THIS POLL BLOCK -> row.
+                # Everything read per tick (vehicle state/pose below; the per-tick traffic read from
+                # gvd/traffic-label-sync must be added in this block, after this guard) is read while still
+                # paused after the settle, so it shares the cams' sim time. Its stamp is sample["sim_t"]
+                # (State.time), the same value the row writes as ego.sim_t. No second clock.
+                # Capture-worker hook (Redesigner, behind his flag): frames from latest(cid) enter here only
+                # through capture_stamp.admit_captured (stale seq / >1 sim frame off -> recorded missing).
+                stepper.require_settled("vehicle/traffic poll")
             veh_mark = time.monotonic()
             want_probe = ctl_ticks % int(args.ctl_probe_every) == 0
             ctl_ticks += 1
@@ -3226,6 +3291,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if want_traffic:
                 ctl_traffic_at = veh_mark
             # The probe and the traffic read share the sensor poll's round-trip.
+            ego_pc0 = time.perf_counter()
             sample, probe_reply, traffic_reply = _read_vehicle_ctl(
                 vehicle,
                 bng,
@@ -3233,6 +3299,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 control_log.TRAFFIC_CHUNK if want_traffic else None,
                 pipelined=ctl_pipelined,
             )
+            ego_pc1 = time.perf_counter()
             if want_probe:
                 run.ctl_reads["probes"] += 1
                 run.ctl_reads["probe_null"] += probe_reply is None
@@ -3261,9 +3328,14 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 sim_t=sample.get("sim_t"),
                 cam_t=main_stamp.get("sensor_t") if isinstance(main_stamp, dict) else None,
             )
+            if stepper is not None:
+                ticks.note(reads=max((e["reads"] for e in settle_info.values()), default=0),
+                           settle_s=max((e["settle_s"] for e in settle_info.values()), default=0.0))
             pos = sample.get("pos")
             direction = sample.get("dir")
             now = time.time()
+            # Same perf_counter clock as cams.<cid>.cap_lo/cap_hi (python/data/capture_stamp.py).
+            tick_pc = round(time.perf_counter(), 6)
             if sample.get("yaw_rate") is None:
                 sample["yaw_rate"] = yaw_rate_from_dirs(
                     prev_dir, direction, 0.0 if prev_dir_t is None else now - prev_dir_t,
@@ -3315,7 +3387,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         run.stop("camera_warmup", message)
                         return 4
                     _tick_sleep(tick_mark)
-                    tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                    tick_dt = _tick_elapsed(tick_mark)
                     continue
             mono = time.monotonic()
             due: dict[str, Any] = {}
@@ -3397,7 +3469,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                             if code is not None:
                                 return code
                             _tick_sleep(tick_mark)
-                            tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                            tick_dt = _tick_elapsed(tick_mark)
                             continue
                     elif last_ai is None:
                         for command in ai_commands(speed, waypoint, traffic=False):
@@ -3430,17 +3502,17 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                             why = "stationary"
                         else:
                             _tick_sleep(tick_mark)
-                            tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                            tick_dt = _tick_elapsed(tick_mark)
                             continue
                     if why:
                         code = _abort(why)
                         if code is not None:
                             return code
                         _tick_sleep(tick_mark)
-                        tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                        tick_dt = _tick_elapsed(tick_mark)
                         continue
                     _tick_sleep(tick_mark)
-                    tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                    tick_dt = _tick_elapsed(tick_mark)
                     continue
             # A crash shows as a speed drop between two ticks. Stop the move now
             # and respawn if the car stays stopped, instead of the 10 s stall.
@@ -3852,6 +3924,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 "map": map_name or None,
                 "excursion": move.as_tag(),
             }
+            if _CAPTURE_BRACKET["on"]:
+                tags["tick_pc"] = tick_pc
             if spawn_kind:
                 tags["spawn_type"] = spawn_kind
                 tags["spawn_paint_cov"] = None if spawn_cov is None else round(float(spawn_cov), 3)
@@ -3872,6 +3946,18 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             tags["road"] = control_log.road_tag(hit, lanes_here)
             tags["traffic"] = traffic_now
             tags["gt_stride"] = int(gt_gate.stride)
+            if stepper is not None:
+                # sim_t is the very value written as ego.sim_t below: one clock (State.time).
+                tags["stepped"] = stepped_block(
+                    sample.get("sim_t"), stepper.steps, {c: i for c, i in settle_info.items() if c in due}, stepped_prev_sig,
+                )
+                # Capture stamp on the pose's clock (python/data/capture_stamp.stepped_stamp): the settled,
+                # paused frame is stamped with this row's ego.sim_t (cap_clock sim_state); unsettled or stale
+                # frames are unstamped. Replaces the per-read perf bracket for these cameras (and their GT,
+                # which share the stamp dict).
+                for cid, cam_info in tags["stepped"]["cams"].items():
+                    if isinstance(due_stamps.get(cid), dict):
+                        due_stamps[cid].update(stepped_stamp(sample.get("sim_t"), cam_info, speed_mps_f))
             if ctl_meta_for != spawn_seq:
                 meta = control_log.parse_ve_meta(_ask_vehicle(vehicle, control_log.VE_META_PROBE))
                 # A spawned ego is the model the spawn asked for; the live object (maybe None)
@@ -3905,6 +3991,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     "y": None if pos is None else pos[1],
                     "vel": sample.get("vel"),
                     "sim_t": sample.get("sim_t"),
+                    **({"pc_before": round(ego_pc0, 6), "pc_after": round(ego_pc1, 6)}
+                       if _CAPTURE_BRACKET["on"] else {}),
                 },
                 wheel={
                     "steer": sample.get("steer"),
@@ -4121,7 +4209,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     tick_dt = 0.1
                     continue
             _tick_sleep(tick_mark)
-            tick_dt = max(1e-3, time.monotonic() - tick_mark)
+            tick_dt = _tick_elapsed(tick_mark)
             done_s += tick_dt
             if not smoke_ok and done_s >= float(args.smoke_s):
                 if not writer.wait_empty(30.0):
@@ -4199,6 +4287,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if isinstance(report, dict) and not report.get("ok", True):
                 print(f"collect WARNING writer flush report {json.dumps(report, sort_keys=True)}", flush=True)
         ticks.close()
+        if stepper is not None:
+            stepper.close()  # always resume, also on an exception
         release_tech_beamngpy(bng)
 
 
@@ -4422,6 +4512,10 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
     """
     window: dict[str, Any] = {}
     image, reason, raw = _read_camera(cid, cam, window)
+    if image is not None and _CAPTURE_BRACKET["on"]:
+        from python.data.capture_stamp import frame_sig
+
+        window["sig"] = frame_sig(image)  # stale_frame_qc.frame_signature: one duplicate definition
     gt: dict[str, Any] = {}
     gt_exc: BaseException | None = None
     if image is not None and (
@@ -4461,6 +4555,13 @@ def _fetch_pool(n: int) -> Any:
         _FETCH_POOL["pool"] = ThreadPoolExecutor(max_workers=max(1, n), thread_name_prefix="gvd-cam-fetch")
         _FETCH_POOL["n"] = n
     return _FETCH_POOL["pool"]
+
+
+# Capture bracket (python/data/capture_stamp.py): per-camera perf_counter window,
+# pixel signature, and the previous read's state. "on" is a switch for the
+# same-run timing comparison (probe), not a CLI flag. _CAP_PREV is per camera id.
+_CAPTURE_BRACKET: dict[str, bool] = {"on": True}
+_CAP_PREV: dict[str, dict[str, Any]] = {}
 
 
 # --cam-fetch (set by main). Module state, so a test that swaps in its own
@@ -4529,6 +4630,15 @@ def _poll_cameras(
             "call_s": None if perf0 is None or perf1 is None else round(perf1 - perf0, 6),
             "sensor_t": sensor_t,
         }
+        if _CAPTURE_BRACKET["on"]:
+            try:
+                from python.data.capture_stamp import capture_bracket
+
+                fields, keep = capture_bracket(_CAP_PREV.get(str(cid)), perf0, perf1, window.get("sig"))
+                _CAP_PREV[str(cid)] = keep
+                stamps[cid].update(fields)
+            except Exception:  # noqa: BLE001 — a failed bracket is an unstamped frame, never a stalled tick
+                _CAP_PREV.pop(str(cid), None)
     return frames, stamps, reasons
 
 

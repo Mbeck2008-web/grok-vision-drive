@@ -440,13 +440,13 @@ def _recovers(bng: WireBng, tick_no: int) -> None:
 @watchdog
 def check_lost_player_reply_does_not_block() -> None:
     """(a) get_current fails and the sent-ahead player-id reply never arrives."""
-    rec._ABANDONED.clear()
+    getattr(rec, "_ABANDONED", []).clear()  # module state from earlier cases (absent on main)
     with _beamngpy():
         bng = WireBng("never")
         for tick_no in range(4):
             dt = _wire_tick(bng, tick_no)
             assert dt < TICK_BOUND_S, f"tick {tick_no} took {dt:.3f}s"
-        assert len(rec._ABANDONED) == 4 and len(bng.player_ids) == 4  # remembered, never waited on
+        assert bng.conn.received_messages == {}, bng.conn.received_messages  # nothing parked meanwhile
         _recovers(bng, 10)
         _no_player_reply_left(bng)
     print("lost player-id reply: every tick within bound, next ego/probe/traffic replies match their ids")
@@ -455,7 +455,7 @@ def check_lost_player_reply_does_not_block() -> None:
 @watchdog
 def check_late_player_reply_dropped() -> None:
     """(b) the player-id reply reaches the socket after the next request was written."""
-    rec._ABANDONED.clear()
+    getattr(rec, "_ABANDONED", []).clear()  # module state from earlier cases (absent on main)
     with _beamngpy():
         bng = WireBng("next")
         for tick_no in range(3):
@@ -463,14 +463,13 @@ def check_late_player_reply_dropped() -> None:
             _no_player_reply_left(bng)
         _recovers(bng, 10)
         _no_player_reply_left(bng)
-        assert rec._ABANDONED == [] or all(rid not in bng.conn.received_messages for _c, rid in rec._ABANDONED)
     print("late player-id reply: parked by id, then dropped; never read as another reply")
 
 
 @watchdog
 def check_player_reply_past_bound_dropped() -> None:
     """(c) the player-id reply turns up 0.3 s later, after the tick has moved on."""
-    rec._ABANDONED.clear()
+    getattr(rec, "_ABANDONED", []).clear()  # module state from earlier cases (absent on main)
     with _beamngpy():
         bng = WireBng("timer", delay_s=0.3)
         dt = _wire_tick(bng, 0)

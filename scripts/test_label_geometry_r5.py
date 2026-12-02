@@ -253,7 +253,22 @@ def check_track_tolerances_are_pinned() -> None:
     print("  track at 2.00 m: on the approach; 2.01 m: not (signs and bars)")
 
 
+def check_only_solid_white_is_a_stop_bar() -> None:
+    """P3-06 / r5 chaining: a dashed, yellow or reflector stroke across the road is a mask, never a stop bar."""
+    car = ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+    assert pl.STOP_BAR_MATERIALS == frozenset({"line_white", "m_line_white"})
+    for mat in ("line_dashed_short", "line_dashed_short_yellow", "line_yellow", "line_reflectors", "line_dashed_long"):
+        p = PaintedLanes(_road() + [_line([(-11.7, 26.3), (0.0, 26.5), (10.2, 26.7)], material=mat)])
+        bars, masks = p.stop_lines_ahead(*car), p.masked_cross_paint(*car)
+        assert bars == [] and len(masks) == 1 and masks[0]["valid"] is False, (mat, bars, masks)
+        assert masks[0]["x0"] < -11.0 and masks[0]["x1"] > 10.0, masks  # the whole stroke, flagged no-loss
+    p = PaintedLanes(_road() + [_line([(-11.7, 26.3), (0.0, 26.5), (10.2, 26.7)], material="m_line_white")])
+    assert len(p.stop_lines_ahead(*car)) == 1 and p.masked_cross_paint(*car) == []
+    print("  dashed / yellow / reflector strokes across the road: mask only; solid white: stop bar")
+
+
 def main() -> None:
+    check_only_solid_white_is_a_stop_bar()
     check_other_deck_bar_is_not_ego_lane()
     check_multinode_stop_line_is_one_bar()
     check_right_to_left_two_node_bar()

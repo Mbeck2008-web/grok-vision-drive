@@ -163,7 +163,8 @@ def load_painted_decals(map_name: str, roads_dir: Path | str | None = None) -> l
 class PaintedLanes:
     """Grid of painted segments for one map."""
 
-    def __init__(self, decals: Iterable[dict[str, Any]]) -> None:
+    def __init__(self, decals: Iterable[dict[str, Any]], *, _stop_only: bool = False) -> None:
+        decals = list(decals)
         segs = []
         for d in decals:
             nodes = d.get("nodes")
@@ -177,6 +178,12 @@ class PaintedLanes:
         for j, (x, y) in enumerate(mid):
             grid[(int(x // _CELL), int(y // _CELL))].append(j)
         self.grid = {k: np.asarray(v) for k, v in grid.items()}
+        # Stop bars come only from solid white paint (STOP_BAR_MATERIALS); a dashed, yellow or
+        # reflector stroke across the road is a lane line of the cross street or a curve, never a stop
+        # line (gvd-audits/pass3 P3-06), so it can only be a mask.
+        self._stop = self if _stop_only else PaintedLanes(
+            [d for d in decals if str(d.get("material") or "").strip().lower() in STOP_BAR_MATERIALS], _stop_only=True,
+        )
 
     def __bool__(self) -> bool:
         return len(self.segs) > 0
@@ -329,7 +336,9 @@ class PaintedLanes:
         window and never writes ``lane_gt``. Segments skewed more than
         ``STOP_BAR_MAX_SKEW_DEG`` go to ``masked_cross_paint`` instead.
         """
-        frame = self._frame(
+        if not self._stop:
+            return []
+        frame = self._stop._frame(
             pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
         )
         bars = _bars_from_frame(frame, src="stop_line", valid=True)
@@ -355,8 +364,13 @@ class PaintedLanes:
         steep = self._frame(
             pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
         )
+        stop_frame = self._stop._frame(
+            pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
+        ) if self._stop else None
+        stop_keys = {_bar_key(b) for b in _bars_from_frame(stop_frame, src="mask", valid=False)}
         for bar in _bars_from_frame(steep, src="mask", valid=False):
-            if bar["skew_deg"] > STOP_BAR_MAX_SKEW_DEG:
+            # Skewed past a stop bar, or not stop-bar paint (dashed / yellow / reflectors): no loss.
+            if bar["skew_deg"] > STOP_BAR_MAX_SKEW_DEG or _bar_key(bar) not in stop_keys:
                 rows.append(bar)
         rows.sort(key=lambda r: r["y_m"])
         return self._with_z(rows, pos, direction)
@@ -657,6 +671,8 @@ BAR_Z_MATCH_M = 0.3
 # previous piece's end point and runs within this of the crossing piece's direction (a straight 3+-node
 # DecalRoad is one bar, not its 0.75 m middle piece; a curving stroke stops where it bends).
 BAR_CHAIN_DEG = 5.0
+# The only paint a stop line is drawn with (solid white). See PaintedLanes.__init__.
+STOP_BAR_MATERIALS = frozenset({"line_white", "m_line_white"})
 # Plan distance under which two candidate segments count as the same place for the z lookup: within
 # it the one nearest the car's height wins (identical-plan stacked decks), otherwise the bar's own
 # segment (nearest in plan) gives its z.
@@ -726,6 +742,10 @@ def _bars_from_frame(
             continue
         merged.append(dict(row))
     return merged
+
+
+def _bar_key(bar: dict[str, Any]) -> tuple[float, float, float]:
+    return round(bar["y_m"], 6), round(bar["x0"], 6), round(bar["x1"], 6)
 
 
 def _chain_stroke(

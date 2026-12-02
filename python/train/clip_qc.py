@@ -12,7 +12,7 @@ from typing import Any, Iterable, Mapping
 
 import numpy as np
 
-from python.collect.clip_mode import MIN_MAIN_HZ, MIN_MOVING_MPS, SHARP_CURVE_PER_M
+from python.collect.clip_mode import MIN_MAIN_HZ, MIN_MOVING_MPS, SHARP_CURVE_MIN_MPS, SHARP_CURVE_PER_M
 from python.collect.liveness import STALL_SPEED_MPS, TELEPORT_SETTLE_S, bad_row_reasons
 from python.collect.signal_labels import _as_signal_list, _norm_cls, _xy
 from python.collect.static_signs import load_static_catalog, world_signs
@@ -62,8 +62,29 @@ MIN_TRAIN_SPAN_S = 5.0
 MAX_TRAIN_STUCK_SHARE = 0.25
 MAX_TRAIN_WRONG_WAY_SHARE = 0.10
 MAX_TRAIN_UTURN_SHARE = 0.25
+# (proposed) D1: flag when centerline dist > half the road width. Measured:
+# clip003 i=106..168 is 63/63 (18.9% of 333); clip000 is 2/269. Same share
+# cap as MAX_TRAIN_WRONG_WAY_SHARE.
+MAX_TRAIN_OFF_ROAD_SHARE = 0.10
 
-REASON_ORDER = (
+# (proposed) D2: audit "bottom half more than 30% at 255", main camera only.
+# Comparison is strict ``>``. clip000 measures 28/269 at all-channels >=255;
+# archived exposure.json sat30=36/269 matches all-channels >=250 instead.
+OVEREXPOSE_SAT_VALUE = 255
+OVEREXPOSE_FRAC = 0.30
+
+# (proposed) O1: audit "fraction of the map-drivable footprint that sem calls
+# BACKGROUND must be < 5%". Census kept frames with n>200 road pixels.
+SEM_BACKGROUND_MAX = 0.05
+MIN_SEM_ROAD_PX = 200
+SEM_ROAD_RANGE_MIN_M = 4.0
+SEM_ROAD_RANGE_MAX_M = 30.0
+SEM_ROAD_GROUND_Z_MAX_M = 0.6
+SEM_ROAD_STRIDE = 2
+BACKGROUND_SEM_NAME = "BACKGROUND"
+
+# Driving-target mask reasons (these zero labels in training via apply_clip_qc_masks).
+MASK_REASON_ORDER = (
     "settle_5s",
     "map_warmup",
     "impact",
@@ -74,6 +95,30 @@ REASON_ORDER = (
     "over_line_corner",
     "wrong_way",
 )
+# QC flags: computed and reported per row (``flags``, ``flag_counts``). They are
+# NOT mask reasons. The thresholds behind them (off_road 0.10 cap, exposure
+# 255/>30%, BACKGROUND >=5% n>=200) are PROPOSED and not approved, so by default
+# a flag never masks a row, never demotes a clip and never reaches
+# ``labels_for_row``. ``enforce_flags`` opts one in explicitly.
+FLAG_ORDER = ("off_road", "overexposed", "sem_background_road", "map_missing")
+# ``map_missing`` is a data-quality note about the state file (Q1), never a mask.
+ENFORCEABLE_FLAGS = ("off_road", "overexposed", "sem_background_road")
+# Keys of ``reason_counts`` / per-row ``reasons``: mask reasons, plus any
+# enforced flag (always 0 unless enforced).
+REASON_ORDER = MASK_REASON_ORDER + ENFORCEABLE_FLAGS
+
+
+def _enforce_set(enforce_flags: Iterable[str] | None) -> frozenset[str]:
+    """Validate ``enforce_flags``; ``map_missing`` and unknown names raise ValueError."""
+    if enforce_flags is None:
+        return frozenset()
+    if isinstance(enforce_flags, str):
+        enforce_flags = [enforce_flags]
+    names = frozenset(str(x) for x in enforce_flags)
+    bad = sorted(names - set(ENFORCEABLE_FLAGS))
+    if bad:
+        raise ValueError(f"cannot enforce {bad}; enforceable QC flags: {list(ENFORCEABLE_FLAGS)}")
+    return names
 
 
 def _num(value: Any) -> float | None:
@@ -231,20 +276,501 @@ def _load_sidecar_by_row(clip_dir: Path, filename: str) -> tuple[dict[int, dict[
     return by_i, True
 
 
-def _resolve_road_dump(clip_dir: Path, rows: list[Mapping[str, Any]], road_dump: Path | str | None) -> Path | None:
+
+def _map_from_argv(argv: Any) -> str | None:
+    if not isinstance(argv, list):
+        return None
+    for i, tok in enumerate(argv):
+        if not isinstance(tok, str):
+            continue
+        if tok in ("--map", "--maps") and i + 1 < len(argv):
+            val = str(argv[i + 1]).strip()
+            if val and not val.startswith("-"):
+                return val.split(",")[0].strip() or None
+        if tok.startswith("--map=") or tok.startswith("--maps="):
+            return tok.split("=", 1)[1].strip().split(",")[0].strip() or None
+    return None
+
+
+def clip_map_name(
+    clip_dir: Path | str,
+    *,
+    tags: Mapping[str, Any] | None = None,
+    collect: Mapping[str, Any] | None = None,
+    rows: Iterable[Mapping[str, Any]] | None = None,
+) -> str | None:
+    """Clip-level map name: tags, then collect argv, then the first state row."""
+    clip = Path(clip_dir)
+    if tags is None and (clip / "clip_tags.json").is_file():
+        tags = _read_json(clip / "clip_tags.json")
+    if isinstance(tags, Mapping) and tags.get("map") not in (None, ""):
+        return str(tags["map"])
+    if collect is None and (clip / "collect.json").is_file():
+        collect = _read_json(clip / "collect.json")
+    if isinstance(collect, Mapping):
+        if collect.get("map") not in (None, ""):
+            return str(collect["map"])
+        mapped = _map_from_argv(collect.get("argv"))
+        if mapped:
+            return mapped
+    if rows is None and (clip / "state.jsonl").is_file():
+        rows = _read_jsonl(clip / "state.jsonl")
+    if rows is not None:
+        for row in rows:
+            if row.get("map") not in (None, ""):
+                return str(row["map"])
+    return None
+
+
+def attach_clip_map(
+    rows: Iterable[Mapping[str, Any]],
+    clip_dir: Path | str | None = None,
+    map_name: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return copies of ``rows`` with missing ``map`` filled from the clip map.
+
+    Does not rewrite ``state.jsonl``. Rows that already have a map are left as-is.
+    """
+    name = map_name
+    row_list = [dict(r) for r in rows]
+    if not name and clip_dir is not None:
+        name = clip_map_name(clip_dir, rows=row_list)
+    if not name:
+        return row_list
+    for rec in row_list:
+        if rec.get("map") in (None, ""):
+            rec["map"] = name
+    return row_list
+
+
+
+def _row_id(row: Mapping[str, Any], idx: int) -> int:
+    rid = row.get("i")
+    if isinstance(rid, int) and not isinstance(rid, bool):
+        return int(rid)
+    return int(idx)
+
+
+def row_road_none_signal(row: Mapping[str, Any]) -> bool:
+    """True when the recorder wrote ``road`` but it is not a road segment.
+
+    A missing ``road`` key is legacy/absent, not this signal (D4).
+    """
+    if "road" not in row:
+        return False
+    road = row.get("road")
+    if road is None:
+        return True
+    if isinstance(road, Mapping):
+        return road.get("road_id") in (None, "")
+    return True
+
+
+def row_is_reverse(row: Mapping[str, Any]) -> bool:
+    veh = row.get("veh") if isinstance(row.get("veh"), Mapping) else {}
+    gear = veh.get("gear") if isinstance(veh, Mapping) else None
+    if gear in (None, ""):
+        tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
+        if isinstance(tags, Mapping):
+            tveh = tags.get("veh") if isinstance(tags.get("veh"), Mapping) else {}
+            gear = tveh.get("gear") if isinstance(tveh, Mapping) else tags.get("gear")
+    return str(gear or "").strip().upper().startswith("R")
+
+
+def _settle_source_of(row: Mapping[str, Any]) -> str:
+    src = row.get("settle_source")
+    if src not in (None, ""):
+        return str(src)
+    window = row.get("settle_window")
+    if isinstance(window, Mapping) and window.get("source") not in (None, ""):
+        return str(window.get("source"))
+    return ""
+
+
+def _truthy_recover_flag(value: Any) -> bool:
+    if value is True:
+        return True
+    if isinstance(value, str) and value.strip().lower() in ("1", "true"):
+        return True
+    return False
+
+
+def attach_recover(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Write a boolean ``recover`` key on copies of ``rows``.
+
+    (proposed) ``recover`` is a post-impact respawn settle, not the initial
+    spawn and not ``excursion.phase == "recover"``. A copied row is True when
+    it already has a truthy ``recover`` (top-level or ``tags.recover``), or
+    when ``settle_source`` / ``settle_window.source`` is ``"recover"``.
+    Does not rewrite ``state.jsonl``.
+    """
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        rec = dict(row)
+        flag = _truthy_recover_flag(rec.get("recover"))
+        tags = rec.get("tags") if isinstance(rec.get("tags"), Mapping) else {}
+        if isinstance(tags, Mapping) and _truthy_recover_flag(tags.get("recover")):
+            flag = True
+        if _settle_source_of(rec) == "recover":
+            flag = True
+        rec["recover"] = bool(flag)
+        out.append(rec)
+    return out
+
+
+def sharp_curve_credit(
+    rows: Iterable[Mapping[str, Any]],
+    off_road_is: Iterable[int] | None = None,
+) -> dict[str, Any]:
+    """Credit sharp_curve only on forward, on-road motion (D5).
+
+    Uses the existing clip_mode floors: ``SHARP_CURVE_PER_M`` (50 m) and
+    ``SHARP_CURVE_MIN_MPS`` (5.0). Frames in ``off_road_is``, frames with the
+    D4 ``road=None`` signal, and reverse gear are skipped.
+    """
+    blocked = {int(i) for i in (off_road_is or [])}
+    best_curv = 0.0
+    best_i: int | None = None
+    best_speed: float | None = None
+    n_elig = 0
+    for idx, row in enumerate(rows):
+        key = _row_id(row, idx)
+        if key in blocked or row_road_none_signal(row) or row_is_reverse(row):
+            continue
+        ego = row.get("ego") if isinstance(row.get("ego"), Mapping) else {}
+        yr, sp = _num(ego.get("yaw_rate") if isinstance(ego, Mapping) else None), _num(
+            ego.get("speed_mps") if isinstance(ego, Mapping) else None
+        )
+        if yr is None or sp is None or sp < float(SHARP_CURVE_MIN_MPS):
+            continue
+        curv = abs(yr) / sp
+        n_elig += 1
+        if curv > best_curv:
+            best_curv = curv
+            best_i = key
+            best_speed = sp
+    observed = best_curv >= float(SHARP_CURVE_PER_M)
+    radius = math.inf if best_curv <= 0.0 else 1.0 / best_curv
+    if observed:
+        note = f"sharp_curve: tightest radius {radius:.0f} m at i={best_i} (need <= {1.0 / SHARP_CURVE_PER_M:.0f} m, on-road forward)"
+    else:
+        if best_curv > 0.0:
+            note = f"sharp_curve: tightest on-road forward radius {radius:.0f} m (need <= {1.0 / SHARP_CURVE_PER_M:.0f} m)"
+        else:
+            note = "sharp_curve: no on-road forward sample at speed"
+    return {
+        "observed": bool(observed),
+        "note": note,
+        "i": best_i,
+        "radius_m": None if not math.isfinite(radius) else float(radius),
+        "curv_per_m": float(best_curv),
+        "speed_mps": best_speed,
+        "n_eligible": n_elig,
+    }
+
+
+def _resolve_clip_file(clip_dir: Path, rel: str) -> Path | None:
+    """Resolve a state-row file path, including nested ``clipXXX/raw`` packaging."""
+    if not rel:
+        return None
+    clip = Path(clip_dir)
+    direct = clip / rel
+    if direct.is_file():
+        return direct
+    parent = clip / Path(rel)
+    if parent.is_file():
+        return parent
+    if not (clip / "raw").is_dir():
+        for child in sorted(p for p in clip.iterdir() if p.is_dir()):
+            cand = child / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def overexposure_fraction(image: Any, sat_value: int = OVEREXPOSE_SAT_VALUE) -> float:
+    """Share of lower-half pixels with every RGB channel ``>= sat_value``."""
+    frame = np.asarray(image)
+    if frame.ndim != 3 or frame.shape[0] < 2 or frame.size == 0:
+        return 0.0
+    lower = frame[frame.shape[0] // 2 :]
+    if lower.size == 0:
+        return 0.0
+    return float(np.all(lower >= int(sat_value), axis=-1).mean())
+
+
+def sem_background_road_fraction(
+    sem: Any,
+    drivable_mask: Any,
+    id_to_name: Mapping[int, str],
+    *,
+    background_name: str = BACKGROUND_SEM_NAME,
+) -> tuple[float, int]:
+    """BACKGROUND share of pixels inside the map-drivable mask, plus the pixel count."""
+    labels = np.asarray(sem)
+    if labels.ndim > 2:
+        labels = labels[..., 0]
+    mask = np.asarray(drivable_mask, dtype=bool)
+    if mask.shape != labels.shape:
+        raise ValueError(f"sem shape {labels.shape} != drivable mask {mask.shape}")
+    ids = labels[mask]
+    n = int(ids.size)
+    if n == 0:
+        return 0.0, 0
+    bg_ids = {int(i) for i, name in id_to_name.items() if str(name) == background_name}
+    if not bg_ids:
+        return 0.0, n
+    return float(np.isin(ids, list(bg_ids)).mean()), n
+
+
+def _sem_id_to_name(clip_dir: Path) -> dict[int, str]:
+    payload = _read_json(clip_dir / "sem_classes.json")
+    classes = payload.get("classes") if isinstance(payload, Mapping) else None
+    if not isinstance(classes, Mapping):
+        classes = payload if isinstance(payload, Mapping) else {}
+    out: dict[int, str] = {}
+    for key, name in classes.items():
+        try:
+            out[int(key)] = str(name)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _load_cameras_by_id(clip_dir: Path) -> dict[str, dict[str, Any]]:
+    for cand in (clip_dir / "cameras.json", *(p / "cameras.json" for p in sorted(clip_dir.iterdir()) if p.is_dir())):
+        if not cand.is_file():
+            continue
+        payload = _read_json(cand)
+        cams = payload.get("cameras") if isinstance(payload, Mapping) else None
+        if not isinstance(cams, list):
+            continue
+        out: dict[str, dict[str, Any]] = {}
+        for rec in cams:
+            if isinstance(rec, Mapping) and rec.get("id"):
+                out[str(rec["id"])] = dict(rec)
+        if out:
+            return out
+    return {}
+
+
+def _cam_record_for_row(clip_dir: Path, row: Mapping[str, Any], cam_id: str = "main") -> dict[str, Any] | None:
+    rec = _load_cameras_by_id(clip_dir).get(cam_id)
+    if rec is None:
+        raw = (row.get("cams") or {}).get(cam_id) if isinstance(row.get("cams"), Mapping) else None
+        if isinstance(raw, Mapping):
+            rec = dict(raw)
+            rec.setdefault("id", cam_id)
+    if not rec:
+        return None
+    if rec.get("direction") is None or rec.get("up") is None:
+        try:
+            yaw = math.radians(float(rec.get("yaw_deg") or 0.0))
+            pitch = math.radians(float(rec.get("pitch_deg") or 0.0))
+        except (TypeError, ValueError):
+            return rec
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        cp, sp = math.cos(pitch), math.sin(pitch)
+        rec = dict(rec)
+        rec.setdefault("id", cam_id)
+        rec["direction"] = [sy * cp, cy * cp, sp]
+        rec["up"] = [sy * (-sp), cy * (-sp), cp]
+    rec.setdefault("near_m", 0.05)
+    rec.setdefault("far_m", 300.0)
+    if rec.get("resolution") is None and rec.get("shape"):
+        shape = rec["shape"]
+        if isinstance(shape, (list, tuple)) and len(shape) >= 2:
+            rec["resolution"] = [int(shape[1]), int(shape[0])]
+    rec.setdefault("fov_v", rec.get("fov_v") or rec.get("fov_v_deg"))
+    rec.setdefault("pos_m", rec.get("pos_m") or [0.0, 0.0, 0.0])
+    return rec
+
+
+def _ego_points_to_world(pts: np.ndarray, pose: tuple[float, float, float, float | None]) -> np.ndarray:
+    ex, ey, heading, ez = pose
+    c, s = math.cos(heading), math.sin(heading)
+    px = pts[:, 0]
+    py = pts[:, 1]
+    pz = pts[:, 2] if pts.shape[1] >= 3 else np.zeros(len(pts))
+    wx = ex + s * px + c * py
+    wy = ey + (-c) * px + s * py
+    wz = (0.0 if ez is None else ez) + pz
+    return np.stack([wx, wy, wz], axis=-1)
+
+
+def _polyline_min_dist(xy: np.ndarray, verts: np.ndarray) -> np.ndarray:
+    mins = np.full(len(xy), np.inf, dtype=np.float64)
+    if verts.shape[0] < 2 or len(xy) == 0:
+        return mins
+    for i in range(len(verts) - 1):
+        a = verts[i]
+        d = verts[i + 1] - a
+        length2 = float(d @ d)
+        if length2 < 1e-12:
+            dist = np.linalg.norm(xy - a, axis=1)
+        else:
+            t = np.clip(((xy - a) @ d) / length2, 0.0, 1.0)
+            proj = a + t[:, None] * d
+            dist = np.linalg.norm(xy - proj, axis=1)
+        mins = np.minimum(mins, dist)
+    return mins
+
+
+def _points_on_paved(world_xyz: np.ndarray, roads: list[QualityRoad], ego_xy: tuple[float, float], near_m: float = 60.0) -> np.ndarray:
+    on = np.zeros(len(world_xyz), dtype=bool)
+    if not roads or len(world_xyz) == 0:
+        return on
+    ex, ey = ego_xy
+    xy = world_xyz[:, :2]
+    for road in roads:
+        verts = np.asarray(road.xy, dtype=np.float64)
+        if verts.size == 0:
+            continue
+        if float(np.min(np.hypot(verts[:, 0] - ex, verts[:, 1] - ey))) > float(near_m):
+            continue
+        dist = _polyline_min_dist(xy, verts)
+        on |= dist <= (float(road.width_m) * 0.5)
+    return on
+
+
+def _depth_m(depth: np.ndarray) -> np.ndarray:
+    arr = np.asarray(depth)
+    if arr.dtype == np.uint16 or (arr.size and float(np.nanmax(arr)) > 20.0):
+        return arr.astype(np.float64) / 100.0
+    return arr.astype(np.float64)
+
+
+def map_drivable_sem_background_frac(
+    clip_dir: Path | str,
+    row: Mapping[str, Any],
+    roads: list[QualityRoad] | None,
+    id_to_name: Mapping[int, str] | None = None,
+) -> tuple[float, int] | None:
+    """BACKGROUND share of the map-drivable footprint for one state row, or None if unmeasurable."""
+    if not roads:
+        return None
+    clip = Path(clip_dir)
+    cams = row.get("cams") if isinstance(row.get("cams"), Mapping) else {}
+    sem_rel = (cams.get("main_sem") or {}).get("file") if isinstance(cams.get("main_sem"), Mapping) else None
+    dep_rel = (cams.get("main_depth") or {}).get("file") if isinstance(cams.get("main_depth"), Mapping) else None
+    if not sem_rel or not dep_rel:
+        return None
+    sem_path = _resolve_clip_file(clip, str(sem_rel))
+    dep_path = _resolve_clip_file(clip, str(dep_rel))
+    if sem_path is None or dep_path is None:
+        return None
+    from python.data.raw_frames import read_image_file
+    from python.perception.occ_geometry import backproject, cam_from_sidecar
+
+    sem = read_image_file(sem_path)
+    depth = read_image_file(dep_path)
+    if sem is None or depth is None:
+        return None
+    sem_arr = np.asarray(sem)
+    if sem_arr.ndim > 2:
+        sem_arr = sem_arr[..., 0]
+    dep_m = _depth_m(np.asarray(depth))
+    if dep_m.shape[:2] != sem_arr.shape[:2]:
+        return None
+    rec = _cam_record_for_row(clip, row, "main")
+    if rec is None:
+        return None
+    try:
+        cam = cam_from_sidecar(rec)
+    except Exception:
+        return None
+    pose = pose_from_row(row)
+    if pose is None:
+        return None
+    names = dict(id_to_name or _sem_id_to_name(clip))
+    if not names:
+        return None
+    h, w = sem_arr.shape[:2]
+    stride = int(SEM_ROAD_STRIDE)
+    vs, us = np.mgrid[h // 2 : h : stride, 0:w:stride]
+    vs = vs.ravel()
+    us = us.ravel()
+    dm = dep_m[vs, us]
+    ok = (dm > 0.0) & (dm < 290.0)
+    if not np.any(ok):
+        return 0.0, 0
+    pts = backproject(cam, dm[ok], us[ok], vs[ok])
+    rng = np.hypot(pts[:, 0], pts[:, 1])
+    keep = (rng > float(SEM_ROAD_RANGE_MIN_M)) & (rng < float(SEM_ROAD_RANGE_MAX_M)) & (pts[:, 2] < float(SEM_ROAD_GROUND_Z_MAX_M))
+    if not np.any(keep):
+        return 0.0, 0
+    pts = pts[keep]
+    sc = sem_arr[vs[ok][keep], us[ok][keep]]
+    world = _ego_points_to_world(pts, pose)
+    on = _points_on_paved(world, roads, (pose[0], pose[1]))
+    if not np.any(on):
+        return 0.0, 0
+    mask_ids = np.zeros(sem_arr.shape, dtype=bool)
+    # Build a pixel mask of the kept-on-paved samples for the shared fraction helper.
+    yy = vs[ok][keep][on]
+    xx = us[ok][keep][on]
+    mask_ids[yy, xx] = True
+    return sem_background_road_fraction(sem_arr, mask_ids, names)
+
+
+def _collect_overexposed_is(clip_dir: Path, rows: list[Mapping[str, Any]]) -> set[int]:
+    flagged: set[int] = set()
+    from python.data.raw_frames import read_image_file
+
+    for idx, row in enumerate(rows):
+        cams = row.get("cams") if isinstance(row.get("cams"), Mapping) else {}
+        info = cams.get("main") if isinstance(cams, Mapping) else None
+        rel = info.get("file") if isinstance(info, Mapping) else None
+        if not rel:
+            continue
+        path = _resolve_clip_file(clip_dir, str(rel))
+        if path is None:
+            continue
+        image = read_image_file(path)
+        if image is None:
+            continue
+        if overexposure_fraction(image) > float(OVEREXPOSE_FRAC):
+            rid = row.get("i")
+            flagged.add(int(rid) if isinstance(rid, int) and not isinstance(rid, bool) else idx)
+    return flagged
+
+
+def _collect_sem_background_by_i(
+    clip_dir: Path,
+    rows: list[Mapping[str, Any]],
+    roads: list[QualityRoad] | None,
+) -> dict[int, tuple[float, int]]:
+    out: dict[int, tuple[float, int]] = {}
+    if not roads:
+        return out
+    names = _sem_id_to_name(clip_dir)
+    if not names:
+        return out
+    for idx, row in enumerate(rows):
+        got = map_drivable_sem_background_frac(clip_dir, row, roads, names)
+        if got is None:
+            continue
+        rid = row.get("i")
+        key = int(rid) if isinstance(rid, int) and not isinstance(rid, bool) else idx
+        out[key] = got
+    return out
+
+
+def _resolve_road_dump(
+    clip_dir: Path,
+    rows: list[Mapping[str, Any]],
+    road_dump: Path | str | None,
+    map_name: str | None = None,
+) -> Path | None:
     if road_dump is not None:
         cand = Path(road_dump)
         return cand if cand.is_file() else None
-    map_name = None
-    for r in rows:
-        if r.get("map"):
-            map_name = str(r["map"])
-            break
-    if not map_name:
+    name = map_name or clip_map_name(clip_dir, rows=rows)
+    if not name:
         return None
     for base in (clip_dir, clip_dir.parent, clip_dir.parent / "roads", clip_dir.parent.parent / "roads"):
         for ext in (".json.gz", ".json"):
-            cand = base / f"{map_name}{ext}"
+            cand = base / f"{name}{ext}"
             if cand.is_file():
                 return cand
     return None
@@ -423,14 +949,24 @@ def analyze_rows(
     settle_s: float = TELEPORT_MASK_S,
     warmup_s: float = MAP_LOAD_WARMUP_S,
     signal_radius_m: float = SIGNAL_MASK_RADIUS_M,
+    overexposed_by_i: Mapping[int, Any] | Iterable[int] | None = None,
+    sem_background_by_i: Mapping[int, Any] | None = None,
+    enforce_flags: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute per-row driving-target mask reasons and road/highway metadata."""
+    """Compute per-row driving-target mask reasons, QC flags and road/highway metadata.
+
+    A row is masked only by a mask reason, or by a flag named in ``enforce_flags``
+    (default none).
+    """
+    enforce = _enforce_set(enforce_flags)
     n = len(rows)
     reasons_per_row: list[set[str]] = [set() for _ in range(n)]
     if n == 0:
         return {
             "rows": [],
             "reason_counts": {k: 0 for k in REASON_ORDER},
+            "flag_counts": {k: 0 for k in FLAG_ORDER},
+            "enforce_flags": sorted(enforce),
             "masked_rows": 0,
             "usable_train_rows": 0,
             "usable_train_s": 0.0,
@@ -815,15 +1351,75 @@ def analyze_rows(
                         break
         start = end
 
+    # D1/D4/D2/O1/Q1 QC flags (off-road including road=None, overexposure, sem BACKGROUND, missing map)
+    ox_set: set[int] = set()
+    if overexposed_by_i is not None:
+        if isinstance(overexposed_by_i, Mapping):
+            ox_set = {int(k) for k, v in overexposed_by_i.items() if v}
+        else:
+            ox_set = {int(k) for k in overexposed_by_i}
+    sb_map: Mapping[int, Any] = sem_background_by_i or {}
+    flags_per_row: list[set[str]] = [set() for _ in range(n)]
+
+    for idx, row in enumerate(rows):
+        rid = row.get("i")
+        rid_int = rid if isinstance(rid, int) and not isinstance(rid, bool) else None
+        key = rid_int if rid_int is not None else idx
+
+        if row.get("map") in (None, ""):
+            flags_per_row[idx].add("map_missing")
+
+        gt_row = gt_map.get(rid_int) if rid_int is not None else None
+        if gt_row and gt_row.get("off_road") is True:
+            flags_per_row[idx].add("off_road")
+        elif row_road_none_signal(row):
+            # D4: recorder wrote road=None (sidewalk / embankment). Same reason
+            # as D1 so a frame that also fails the half-width test counts once.
+            flags_per_row[idx].add("off_road")
+        else:
+            info = road_info[idx]
+            if info is not None:
+                if str(info.get("reason") or "") == "off_network":
+                    flags_per_row[idx].add("off_road")
+                else:
+                    width = _num(info.get("width_m"))
+                    dist = _num(info.get("dist_m"))
+                    if width is not None and dist is not None and dist > width * 0.5:
+                        flags_per_row[idx].add("off_road")
+
+        if key in ox_set or idx in ox_set:
+            flags_per_row[idx].add("overexposed")
+
+        if key in sb_map or idx in sb_map:
+            val = sb_map[key] if key in sb_map else sb_map[idx]
+            frac = n_px = None
+            if isinstance(val, (tuple, list)) and len(val) >= 2:
+                try:
+                    frac = float(val[0])
+                    n_px = int(val[1])
+                except (TypeError, ValueError):
+                    frac = n_px = None
+            if frac is not None and n_px is not None:
+                if n_px >= int(MIN_SEM_ROAD_PX) and frac >= float(SEM_BACKGROUND_MAX):
+                    flags_per_row[idx].add("sem_background_road")
+            elif val:
+                flags_per_row[idx].add("sem_background_road")
+
     # Build summary
+    for idx in range(n):
+        reasons_per_row[idx] |= flags_per_row[idx] & enforce
     reason_counts = {name: 0 for name in REASON_ORDER}
+    flag_counts = {name: 0 for name in FLAG_ORDER}
     out_rows: list[dict[str, Any]] = []
     masked_rows = 0
     usable_ts: list[float] = []
     for idx, row in enumerate(rows):
         ordered = [r for r in REASON_ORDER if r in reasons_per_row[idx]]
+        flags = [f for f in FLAG_ORDER if f in flags_per_row[idx]]
         for r in ordered:
             reason_counts[r] += 1
+        for f in flags:
+            flag_counts[f] += 1
         masked = bool(ordered)
         if masked:
             masked_rows += 1
@@ -836,6 +1432,7 @@ def analyze_rows(
                 "t": ts[idx],
                 "masked": masked,
                 "reasons": ordered,
+                "flags": flags,
             }
         )
 
@@ -846,6 +1443,8 @@ def analyze_rows(
     return {
         "rows": out_rows,
         "reason_counts": reason_counts,
+        "flag_counts": flag_counts,
+        "enforce_flags": sorted(enforce),
         "masked_rows": int(masked_rows),
         "usable_train_rows": int(usable_train_rows),
         "usable_train_s": round(usable_train_s, 3),
@@ -946,7 +1545,15 @@ def classify_clip(
     ):
         pretrain_reasons.append("ego_damaged_or_impact")
 
-    if tags.get("edge_case_observed") is False:
+    observed = tags.get("edge_case_observed")
+    if str(tags.get("edge_case") or "") == "sharp_curve":
+        off_is = {
+            int(item["i"])
+            for item in (analysis.get("rows") or [])
+            if "off_road" in (item.get("flags") or []) and item.get("i") is not None
+        }
+        observed = sharp_curve_credit(raw_rows, off_road_is=off_is)["observed"]
+    if observed is False:
         pretrain_reasons.append("edge_case_not_observed")
 
     if stuck_share > MAX_TRAIN_STUCK_SHARE:
@@ -955,6 +1562,11 @@ def classify_clip(
         pretrain_reasons.append("excessive_wrong_way")
     if uturn_share > MAX_TRAIN_UTURN_SHARE:
         pretrain_reasons.append("excessive_uturn")
+    # (proposed, off by default) off-road demotion: only when off_road is enforced.
+    if "off_road" in (analysis.get("enforce_flags") or ()):
+        off_road_share = float((analysis.get("flag_counts") or {}).get("off_road") or 0) / float(n)
+        if off_road_share > MAX_TRAIN_OFF_ROAD_SHARE:
+            pretrain_reasons.append("excessive_off_road")
 
     usable_rows = int(analysis.get("usable_train_rows") or 0)
     usable_s = float(analysis.get("usable_train_s") or 0.0)
@@ -975,8 +1587,15 @@ def analyze_clip(
     settle_s: float = TELEPORT_MASK_S,
     warmup_s: float = MAP_LOAD_WARMUP_S,
     signal_radius_m: float = SIGNAL_MASK_RADIUS_M,
+    sem_background_by_i: Mapping[int, Any] | None = None,
+    enforce_flags: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Run full read-only offline QC on one Recorder v2 clip directory."""
+    """Run full read-only offline QC on one Recorder v2 clip directory.
+
+    Writes nothing. ``enforce_flags`` (default none) opts proposed QC flags into
+    masking / demotion; see ``ENFORCEABLE_FLAGS``.
+    """
+    enforce = _enforce_set(enforce_flags)
     clip = Path(clip_dir)
     rows = _read_jsonl(clip / "state.jsonl")
     collect = _read_json(clip / "collect.json")
@@ -988,11 +1607,20 @@ def analyze_clip(
     gt_by_i, _ = _load_sidecar_by_row(clip, "gt.jsonl")
     intent_by_i, _ = _load_sidecar_by_row(clip, "intent.jsonl")
 
+    map_name = clip_map_name(clip, tags=tags, collect=collect, rows=rows)
+
     loaded_roads = roads
     if loaded_roads is None:
-        rd_path = _resolve_road_dump(clip, rows, road_dump)
+        rd_path = _resolve_road_dump(clip, rows, road_dump, map_name=map_name)
         if rd_path is not None:
             loaded_roads = load_quality_roads(rd_path)
+
+    overexposed_is: set[int] = set()
+    sem_fracs: dict[int, Any] = dict(sem_background_by_i or {})
+    if check_images:
+        overexposed_is = _collect_overexposed_is(clip, rows)
+        if loaded_roads and not sem_fracs:
+            sem_fracs = _collect_sem_background_by_i(clip, rows, loaded_roads)
 
     analysis = analyze_rows(
         rows,
@@ -1008,6 +1636,9 @@ def analyze_clip(
         settle_s=settle_s,
         warmup_s=warmup_s,
         signal_radius_m=signal_radius_m,
+        overexposed_by_i=overexposed_is,
+        sem_background_by_i=sem_fracs or None,
+        enforce_flags=enforce,
     )
     clip_class, reason_codes = classify_clip(
         clip,
@@ -1017,17 +1648,30 @@ def analyze_clip(
         collect=collect,
         check_images=check_images,
     )
+    off_is = {
+        int(item["i"])
+        for item in (analysis.get("rows") or [])
+        if "off_road" in (item.get("flags") or []) and item.get("i") is not None
+    }
+    curve = sharp_curve_credit(rows, off_road_is=off_is)
+    recover_rows = attach_recover(rows)
+    recover_n = sum(1 for r in recover_rows if r.get("recover"))
     return {
         "kind": "gvd_clip_qc",
         "clip": clip.name,
+        "clip_map": map_name,
         "clip_class": clip_class,
         "reason_codes": reason_codes,
+        "sharp_curve": curve,
+        "recover_rows": recover_n,
         "total_rows": len(rows),
         "masked_rows": analysis["masked_rows"],
         "usable_train_rows": analysis["usable_train_rows"],
         "usable_train_s": analysis["usable_train_s"],
         "span_s": analysis["span_s"],
         "reason_counts": analysis["reason_counts"],
+        "flag_counts": analysis["flag_counts"],
+        "enforce_flags": analysis["enforce_flags"],
         "highway_lane_spread": analysis["highway_lane_spread"],
         "excluded_target_fields": list(EXCLUDED_TARGET_FIELDS),
         "rows": analysis["rows"],
@@ -1059,11 +1703,24 @@ def apply_clip_qc_masks(
     settle_s: float = TELEPORT_MASK_S,
     warmup_s: float = MAP_LOAD_WARMUP_S,
     signal_radius_m: float = SIGNAL_MASK_RADIUS_M,
+    enforce_flags: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """Mark driving-target mask flags in-place on ``state_rows`` and ``kept_rows``."""
+    """Mark driving-target mask flags in-place on ``state_rows`` and ``kept_rows``.
+
+    Only mask reasons (and flags named in ``enforce_flags``, default none) mask a
+    row. The clip map is resolved from ``clip_tags`` / ``collect`` for rows whose
+    state ``map`` is None (Q1) on copies, so ``state_rows`` keep ``map=None``.
+    """
+    enforce = _enforce_set(enforce_flags)
     full = list(state_rows)
     if not full:
-        return {"total_rows": 0, "masked_rows": 0, "reason_counts": {k: 0 for k in REASON_ORDER}}
+        return {
+            "total_rows": 0,
+            "masked_rows": 0,
+            "reason_counts": {k: 0 for k in REASON_ORDER},
+            "flag_counts": {k: 0 for k in FLAG_ORDER},
+            "masked_ids": set(),
+        }
 
     # Group by source_root when multi-strip training passes combined rows
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -1073,6 +1730,7 @@ def apply_clip_qc_masks(
 
     masked_keys: dict[tuple[str, int], list[str]] = {}
     agg_counts = {k: 0 for k in REASON_ORDER}
+    agg_flags = {k: 0 for k in FLAG_ORDER}
     total_masked = 0
     roads_cache: dict[str, list[QualityRoad] | None] = {}
 
@@ -1086,8 +1744,12 @@ def apply_clip_qc_masks(
         gt_i, _ = _load_sidecar_by_row(src_dir, "gt.jsonl") if src_dir else ({}, False)
         intent_i, _ = _load_sidecar_by_row(src_dir, "intent.jsonl") if src_dir else ({}, False)
         loaded_roads = None
+        map_name = None
         if src_dir is not None:
-            rd = _resolve_road_dump(src_dir, sub, road_dump)
+            map_name = clip_map_name(
+                src_dir, tags=_read_json(src_dir / "clip_tags.json"), collect=collect, rows=sub
+            )
+            rd = _resolve_road_dump(src_dir, sub, road_dump, map_name=map_name)
             if rd is not None:
                 rd_s = str(rd)
                 if rd_s not in roads_cache:
@@ -1100,7 +1762,7 @@ def apply_clip_qc_masks(
             loaded_roads = roads_cache.get(rd_s)
 
         analysis = analyze_rows(
-            sub,
+            attach_clip_map(sub, map_name=map_name) if map_name else sub,
             collect=collect,
             impacts=impacts,
             world_signals=world_sigs,
@@ -1113,9 +1775,12 @@ def apply_clip_qc_masks(
             settle_s=settle_s,
             warmup_s=warmup_s,
             signal_radius_m=signal_radius_m,
+            enforce_flags=enforce,
         )
         for name, cnt in analysis["reason_counts"].items():
             agg_counts[name] = agg_counts.get(name, 0) + int(cnt)
+        for name, cnt in analysis["flag_counts"].items():
+            agg_flags[name] = agg_flags.get(name, 0) + int(cnt)
         total_masked += int(analysis["masked_rows"])
         for row_obj, item in zip(sub, analysis["rows"]):
             if item["masked"]:
@@ -1140,5 +1805,6 @@ def apply_clip_qc_masks(
         "total_rows": len(full),
         "masked_rows": int(total_masked),
         "reason_counts": agg_counts,
+        "flag_counts": agg_flags,
         "masked_ids": {rid for _src, rid in masked_keys},
     }

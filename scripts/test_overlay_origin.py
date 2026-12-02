@@ -152,8 +152,40 @@ def test_second_orientation_separates_lateral_and_forward() -> None:
             assert abs(r["median"]) <= TOL_M, (label, r)
 
 
+CAM_AGREE_M = 0.30  # AC 2: wide/main and chase agree within this at v = 0
+
+
+def test_v0_cameras_agree_with_the_decal_and_each_other() -> None:
+    """AC 2. Car stopped (v < 0.05 m/s, no camera-time lag): the same yellow decal read from the wide camera (z 2.7-4.8 m,
+    frames 10 and 12 = the same pose) and from the chase camera (z 8-11 m) must land on the decal, so the cameras agree.
+    Before the origin shift each reads +0.77-0.87 m (red); there is no forward-camera term on top of it."""
+    ref = sbr_ref()
+    got = {label: residual(CASES[label], ref)["median"] for label in ("f12_v0_near", "f10_v0_wide", "f10_v0_far")}
+    for label, m in got.items():
+        assert CASES[label]["speed_mps"] < 0.05, label
+        assert abs(m) <= CAM_AGREE_M, f"{label}: {m:+.3f} m is more than {CAM_AGREE_M} m off its decal"
+    assert abs(got["f10_v0_wide"] - got["f10_v0_far"]) <= CAM_AGREE_M, got  # wide vs chase, same frame, same pose
+    assert abs(got["f12_v0_near"] - got["f10_v0_far"]) <= CAM_AGREE_M, got
+    assert abs(got["f12_v0_near"] - got["f10_v0_wide"]) <= 0.10, got  # two frames, one pose: repeatable
+    # the same cameras with the ref node as the origin: all off by the origin term, none within the gate
+    for label in got:
+        assert residual(CASES[label], (0.0, 0.0, 0.0))["median"] > CAM_AGREE_M, label
+
+
+def test_origin_term_is_camera_independent() -> None:
+    """The origin offset moves every camera's world pose by the same vector, so it cannot make wide and chase read
+    different amounts of one label. With NO shift and with the lateral-only shift a probe used (0.33 m, no forward part)
+    wide and chase read the same residual to 0.15 m (+0.86 / +0.77, +0.60 / +0.51): a 1.4 m wide-vs-chase split, as
+    in logs/p297r5/crosscheck.md, is not this term and not a camera mount."""
+    for name, shift in (("no shift", (0.0, 0.0, 0.0)), ("lateral only", (0.33, 0.0, 0.0))):
+        w = residual(CASES["f10_v0_wide"], shift)["median"]
+        c = residual(CASES["f10_v0_far"], shift)["median"]
+        assert w > 0.4 and c > 0.4, (name, w, c)
+        assert abs(w - c) <= 0.15, f"{name}: wide {w:+.3f} vs chase {c:+.3f}"
+
+
 def _f12_passes(world_to_origin, ref) -> bool:
-    for label in ("f12_v0_near", "f10_v0_far"):
+    for label in ("f12_v0_near", "f10_v0_wide", "f10_v0_far"):
         if abs(residual(CASES[label], ref, world_to_origin)["median"]) > TOL_M:
             return False
     return True
@@ -205,6 +237,8 @@ def main() -> None:
     test_f12_v0_residual_at_both_ranges()
     test_ref_node_as_origin_is_the_bug()
     test_second_orientation_separates_lateral_and_forward()
+    test_v0_cameras_agree_with_the_decal_and_each_other()
+    test_origin_term_is_camera_independent()
     test_mutants_die()
     print("test_overlay_origin: OK")
 

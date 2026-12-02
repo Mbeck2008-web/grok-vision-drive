@@ -185,11 +185,46 @@ def check_clock_mismatch_guard() -> None:
     print("  perf stamp vs wall/sim rows, a declared foreign clock: untrainable (clock_mismatch); no offset")
 
 
+def check_recorder_cap_clock_contract() -> None:
+    """(5) The recorder's own field (gvd/recorder-capture-stamp b542917): ``cams.<cid>.cap_clock`` names the
+    clock of cap_est, and the labeler picks the pose samples in THAT clock (never converted)."""
+    from python.collect.cam_pose import CLOCK_MISMATCH, camera_pose
+
+    # --stepped clip: cap_lo = cap_est = cap_hi = ego.sim_t, cap_clock sim_state. Default stamps (the CLI).
+    st = _rows(cap={3: 5.15})
+    for r in st:
+        r["cams"]["main"]["cap_clock"] = "sim_state"
+    got = camera_pose(st, 3)
+    assert got["status"] == "camera" and got["clock"] == "sim_state" and abs(got["ego"]["pos"][1] - 1.5) < 1e-9, got
+    # Unstepped: cap_clock perf pairs with the pc_before/pc_after middle.
+    pf = _rows(cap={3: 100.35})
+    pf[3]["cams"]["main"]["cap_clock"] = "perf"
+    got = camera_pose(pf, 3)
+    assert got["status"] == "camera" and got["clock"] == "perf" and abs(got["ego"]["pos"][1] - 3.5) < 1e-9, got
+    # A clock no pose sample is in (or an unknown name): untrainable, never mapped.
+    for bad in ("wall_ns", "timer", "state.time"):
+        x = _rows(cap={3: 5.15})
+        x[3]["cams"]["main"]["cap_clock"] = bad
+        assert camera_pose(x, 3)["reason"] == CLOCK_MISMATCH, bad
+    # cap_clock sim_state but the rows carry no ego.sim_t: no sample in that clock.
+    ns = _rows(cap={3: 5.15})
+    for r in ns:
+        r["ego"].pop("sim_t")
+    ns[3]["cams"]["main"]["cap_clock"] = "sim_state"
+    assert camera_pose(ns, 3)["reason"] == CLOCK_MISMATCH
+    # End to end through both CLIs: a stepped clip is trainable at the sim-time pose.
+    stops, signs, root, tmp = _run(st)
+    with tmp:
+        assert stops[3].get("trainable") is True and stops[3].get("pose_src") == "camera:sim_state", stops[3]
+    print("  cap_clock sim_state -> ego.sim_t pose, perf -> pc middle; unknown/absent clock -> clock_mismatch")
+
+
 def main() -> None:
     check_labels_at_interpolated_camera_pose()
     check_no_extrapolation_beyond_bracketing_rows()
     check_missing_cap_est_is_not_trainable()
     check_clock_mismatch_guard()
+    check_recorder_cap_clock_contract()
     print("test_cam_pose_labels: OK")
 
 

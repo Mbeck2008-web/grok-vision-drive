@@ -8,7 +8,9 @@ pose sits metres off the paint in the pixels.
 
 Rule (GVD ruling, 2026-12-01; same idea as Historian's traffic_sync, copied, not imported):
 
-* The image stamp is ``cams.<cid>.cap_est`` in a declared clock (``CAPTURE_STAMPS``: perf).
+* The image stamp is ``cams.<cid>.cap_est`` in the clock the recorder declares in ``cams.<cid>.cap_clock``
+  (gvd/recorder-capture-stamp: ``perf`` unstepped, ``sim_state`` under --stepped); a clock not in
+  ``CAPTURE_STAMPS`` is a mismatch. An undeclared stamp is taken as the first listed clock (perf).
 * The pose samples are taken in the SAME clock (perf: the middle of ``ego.pc_before/pc_after``;
   sim_state: ``ego.sim_t``; wall: ``row.t``). Two clocks are never joined with an offset (live
   ``ego.sim_t`` runs 0.667 s ahead of the Timer sensor; ``row.t`` is wall time).
@@ -22,8 +24,10 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping, Sequence
 
-# (cams.<cid> key, clock). Default: the capture stamp on the recorder host's perf_counter.
-CAPTURE_STAMPS: tuple[tuple[str, str], ...] = (("cap_est", "perf"),)
+# (cams.<cid> key, clock) pairs the labeler accepts; the recorder's cap_clock picks one. First = undeclared default.
+CAPTURE_STAMPS: tuple[tuple[str, str], ...] = (("cap_est", "perf"), ("cap_est", "sim_state"))
+# The recorder's declared-clock field (python/data/capture_stamp.STAMP_KEYS on the stamp branch).
+CLOCK_FIELD = "cap_clock"
 # Under --stepped the stamp and the pose samples are sim time (a slow step stretches perf/wall).
 STEPPED_STAMPS: tuple[tuple[str, str], ...] = (("cap_est", "sim_state"),)
 MAX_BRACKET_S = 0.5
@@ -79,14 +83,18 @@ def image_stamp(row: Mapping[str, Any], cam: str, stamps: Sequence[tuple[str, st
     meta = cams.get(cam) if isinstance(cams, Mapping) else None
     if not isinstance(meta, Mapping):
         return NO_CAP_EST
+    declared = meta.get(CLOCK_FIELD)
+    stamped = False
     for key, clock in stamps:
         t = _f(meta.get(key))
         if t is None:
             continue
-        declared = meta.get(f"{key}_clock")
-        if declared is not None and str(declared) != clock:
-            return CLOCK_MISMATCH  # the recorder says the stamp is in another clock: never converted
-        return t, clock
+        stamped = True
+        said = declared if declared is not None else meta.get(f"{key}_clock")
+        if said is None or str(said) == clock:
+            return t, clock
+    if stamped:
+        return CLOCK_MISMATCH  # the recorder says the stamp is in a clock we do not pair: never converted
     if meta.get("cap_lo") is not None or meta.get("cap_hi") is not None:
         return CAP_BRACKET_ONLY
     return NO_CAP_EST

@@ -1888,6 +1888,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         from python.collect.auto_mode import DEFAULT_MAPS
 
         map_names = tuple(DEFAULT_MAPS)
+    if not (args.list_levels or args.check_maps or args.dump_roads):
+        from python.collect.traffic_gate import traffic_unplaceable_reason
+
+        why_no_traffic = traffic_unplaceable_reason(args.traffic, map_names)
+        if why_no_traffic:
+            print(f"collect stop reason=traffic_unplaceable {why_no_traffic}", flush=True)
+            return 2
     segment_s = max(60.0, float(args.segment_min) * 60.0)
     excursions_on = not bool(args.no_excursions)
     route_driver = None
@@ -2217,6 +2224,9 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         # The lane change in progress: road covered since its line was sent,
         # against the planned ramp (None between lane changes).
         lane_change_run: dict[str, float] | None = None
+        from python.collect.traffic_gate import TrafficGate
+
+        traffic_gate = TrafficGate()  # requested vs placed vs seen companion cars
         spawn_deck = None
         spawn_deck_map = ""
         spawn_kind = ""
@@ -2789,7 +2799,17 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     f"(want ahead={float(args.traffic_ahead_m):.0f}m behind={float(args.traffic_behind_m):.0f}m along the road)",
                     flush=True,
                 )
-            queue_companion_traffic(ge, picked, count, slots)
+            sent = queue_companion_traffic(ge, picked, count, slots)
+            if count:
+                # A bng without queue_lua_command sends nothing: that is zero cars placed, not len(slots).
+                queued = len(slots) if sent else 0
+                print(f"collect traffic requested={count} placed={queued} segment={segment_id}", flush=True)
+                traffic_gate.placement(count, queued, done_s)
+                if source in ("spawn", "segment") and traffic_gate.first_placement_empty(count, queued):
+                    return (
+                        f"{map_name}: --traffic {count} placed 0 cars at the first spawn "
+                        f"({'; '.join(notes) or ('no queue_lua_command' if not sent else 'no slots')})"
+                    )
             print(
                 f"collect spawn {segment_id} {picked.kind} "
                 f"({picked.pos[0]:.1f},{picked.pos[1]:.1f},{picked.pos[2]:.1f}) "
@@ -3322,6 +3342,17 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                             {**car, "brake_lights": None} if isinstance(car, dict) else car
                             for car in traffic_now
                         ]
+            if traffic_now is not None:
+                traffic_gate.read(len(traffic_now))
+                missing = traffic_gate.unseen_reason(done_s)
+                if missing:
+                    last_error = missing
+                    _save_progress(done_s, done_s if target_s == float("inf") else target_s)
+                    _publish(None, speed, waypoint)
+                    _write_collect_crash(status_root, last_error, {})
+                    print(f"collect stop {last_error}", flush=True)
+                    run.stop("traffic_missing", last_error)
+                    return 2
             ticks.add("veh_s", time.monotonic() - veh_mark)
             main_stamp = stamps.get("main") if isinstance(stamps, dict) else None
             ticks.note(

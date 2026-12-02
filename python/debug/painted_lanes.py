@@ -389,6 +389,9 @@ class PaintedLanes:
                 zz = s[:, 2] + (s[:, 5] - s[:, 2]) * t
                 ok = dist <= BAR_Z_MATCH_M
                 if ok.any():
+                    # The bar's own segment (nearest in plan) gives its z; only segments at the same plan
+                    # point (identical-plan stacked decks) fall back to the one nearest the car's height.
+                    ok &= dist <= float(dist[ok].min()) + BAR_Z_SAME_PLAN_M
                     cand = zz[ok]
                     z = float(cand[np.argmin(np.abs(cand - car_z))] if car_z is not None else cand[np.argmin(dist[ok])])
             bar["z"] = z
@@ -650,6 +653,14 @@ STOP_BAR_MAX_SKEW_DEG = 20.0
 BAR_DUP_M = 0.05
 # A painted segment within this of a bar's x=0 crossing gives the bar its height (decal width ~0.2 m).
 BAR_Z_MATCH_M = 0.3
+# Spline pieces of one painted stroke are chained into the whole bar while each next piece shares the
+# previous piece's end point and runs within this of the crossing piece's direction (a straight 3+-node
+# DecalRoad is one bar, not its 0.75 m middle piece; a curving stroke stops where it bends).
+BAR_CHAIN_DEG = 5.0
+# Plan distance under which two candidate segments count as the same place for the z lookup: within
+# it the one nearest the car's height wins (identical-plan stacked decks), otherwise the bar's own
+# segment (nearest in plan) gives its z.
+BAR_Z_SAME_PLAN_M = 0.01
 
 
 def _bars_from_frame(
@@ -663,8 +674,13 @@ def _bars_from_frame(
     if frame is None:
         return []
     _p0, _f, _r, ax, ay, bx, by = frame
+    pieces = list(zip(ax.tolist(), ay.tolist(), bx.tolist(), by.tolist()))
+    ends: dict[tuple[float, float], list[int]] = defaultdict(list)
+    for j, (px0, py0, px1, py1) in enumerate(pieces):
+        ends[(round(px0, 6), round(py0, 6))].append(j)
+        ends[(round(px1, 6), round(py1, 6))].append(j)
     out: list[dict[str, Any]] = []
-    for x0, y0, x1, y1 in zip(ax.tolist(), ay.tolist(), bx.tolist(), by.tolist()):
+    for i, (x0, y0, x1, y1) in enumerate(pieces):
         x0, y0, x1, y1 = float(x0), float(y0), float(x1), float(y1)
         # Keep only strokes that cross the ego centerline (x=0). Same-side
         # curved or corner lane paint is not a stop bar, even when the local
@@ -680,6 +696,7 @@ def _bars_from_frame(
             continue
         if x1 < x0:
             x0, y0, x1, y1 = x1, y1, x0, y0
+        x0, y0, x1, y1 = _chain_stroke(pieces, ends, i, (x0, y0, x1, y1))
         dx, dy = x1 - x0, y1 - y0
         out.append(
             {
@@ -709,6 +726,51 @@ def _bars_from_frame(
             continue
         merged.append(dict(row))
     return merged
+
+
+def _chain_stroke(
+    pieces: list[tuple[float, float, float, float]],
+    ends: dict[tuple[float, float], list[int]],
+    start: int,
+    seg: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Extend the crossing piece ``seg`` (left end first, the caller swaps) along the pieces it shares end points with,
+    while each runs within ``BAR_CHAIN_DEG`` of its direction. Returns the whole stroke, left end first."""
+    x0, y0, x1, y1 = seg
+    ux, uy = x1 - x0, y1 - y0
+    n = math.hypot(ux, uy)
+    if n < 1e-9:
+        return seg
+    ux, uy = ux / n, uy / n
+    cos_max = math.cos(math.radians(BAR_CHAIN_DEG))
+    used = {start}
+
+    def walk(px: float, py: float, sign: float) -> tuple[float, float]:
+        while True:
+            nxt = None
+            for j in ends.get((round(px, 6), round(py, 6)), ()):
+                if j in used:
+                    continue
+                qx0, qy0, qx1, qy1 = pieces[j]
+                # orient the piece away from (px, py)
+                if (round(qx0, 6), round(qy0, 6)) == (round(px, 6), round(py, 6)):
+                    fx, fy = qx1, qy1
+                else:
+                    fx, fy = qx0, qy0
+                vx, vy = fx - px, fy - py
+                m = math.hypot(vx, vy)
+                if m < 1e-9 or (vx * ux + vy * uy) * sign / m < cos_max:
+                    continue
+                nxt = (j, fx, fy)
+                break
+            if nxt is None:
+                return px, py
+            used.add(nxt[0])
+            px, py = nxt[1], nxt[2]
+
+    lx, ly = walk(x0, y0, -1.0)
+    rx, ry = walk(x1, y1, 1.0)
+    return lx, ly, rx, ry  # seg is left end first and the walks keep that order
 
 
 def heading_from_centers(c5: float | None, c10: float | None) -> float | None:

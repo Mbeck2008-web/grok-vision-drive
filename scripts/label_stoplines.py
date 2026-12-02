@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from python.debug.painted_lanes import PaintedLanes  # noqa: E402
-from python.collect.signal_labels import ego_pose, on_ego_track  # noqa: E402
+from python.collect.signal_labels import ego_pose, future_track, on_ego_track  # noqa: E402
 from python.collect.cam_pose import camera_rows, mark_trainable, untrainable  # noqa: E402
 from python.debug.painted_lanes import EGO_WIDTH_M  # noqa: E402
 
@@ -25,6 +25,12 @@ from python.debug.painted_lanes import EGO_WIDTH_M  # noqa: E402
 # car's own later track passes within this of its x=0 crossing (half a 3.5 m lane plus margin; the
 # same tolerance as signal_labels.APPROACH_TOL_M).
 EGO_LANE_TRACK_TOL_M = 2.0
+# ...and the bar's own decal height must be the road the car drove there: |bar z - track z| at the
+# crossing within this. Measured on the 4 wcusa clips (logs/p297r5/trace_egolane_track_dz.txt): ego-road
+# bars sit -0.24..-0.01 m from the ref-node track (clip000 -0.17..-0.05). Far below DECK_DZ_M / 2
+# (spawn_mix DECK_DZ_M = 4.0), so no bar can match two decks; a bar 0.5 m+ under or over the track is
+# another deck / a raised curb, never the ego's stop line (Breaker I20).
+BAR_TRACK_DZ_M = 0.4
 
 
 def _pose(row: dict[str, Any]) -> tuple[Any, Any] | None:
@@ -33,15 +39,22 @@ def _pose(row: dict[str, Any]) -> tuple[Any, Any] | None:
 
 
 def label_row(paint: PaintedLanes, row: dict[str, Any]) -> dict[str, Any]:
-    """``bars``: stop lines only (``src=stop_line``). ``masks``: no-loss cross paint, in its own list."""
+    """``bars``: stop lines only (``src=stop_line``). ``masks``: no-loss cross paint, in its own list.
+
+    A row with no finite pose (missing, NaN or inf: ``ego_pose`` refuses it) gets no geometry and
+    ``skip_reason``; it never reaches ``PaintedLanes`` (whose grid index would raise on NaN).
+    """
     pose = _pose(row)
     bars: list[dict[str, Any]] = []
     masks: list[dict[str, Any]] = []
-    if pose is not None:
-        pos, direction = pose
-        bars = paint.stop_lines_ahead(pos, direction)
-        masks = paint.masked_cross_paint(pos, direction)
-    return {"t": row.get("t"), "map": row.get("map"), "bars": bars, "masks": masks}
+    out = {"t": row.get("t"), "map": row.get("map"), "bars": bars, "masks": masks}
+    if pose is None:
+        out["skip_reason"] = "no_finite_pose"
+        return out
+    pos, direction = pose
+    out["bars"] = paint.stop_lines_ahead(pos, direction)
+    out["masks"] = paint.masked_cross_paint(pos, direction)
+    return out
 
 
 def label_rows(paint: PaintedLanes, state_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -72,6 +85,32 @@ def _xy(pos: Any) -> tuple[float, float] | None:
         return None
 
 
+def _xyz(pos: Any) -> tuple[float, float, float | None] | None:
+    xy = _xy(pos)
+    if xy is None:
+        return None
+    try:
+        z = float(pos[2]) if len(pos) > 2 and pos[2] is not None else None
+    except (TypeError, ValueError):
+        z = None
+    return xy[0], xy[1], z
+
+
+def _track_z(point: tuple[float, float], track: list[tuple[float, float, float | None]], tol: float) -> float | None:
+    """Height of the car's track where it passes nearest ``point`` (within ``tol``); None if unknown."""
+    best, z_at = math.inf, None
+    pts = track if len(track) > 1 else track * 2
+    for (ax, ay, az), (bx, by, bz) in zip(pts[:-1], pts[1:]):
+        dx, dy = bx - ax, by - ay
+        den = dx * dx + dy * dy
+        t = 0.0 if den < 1e-12 else max(0.0, min(1.0, ((point[0] - ax) * dx + (point[1] - ay) * dy) / den))
+        d = math.hypot(point[0] - (ax + t * dx), point[1] - (ay + t * dy))
+        if d < best:
+            best = d
+            z_at = None if az is None or bz is None else az + t * (bz - az)
+    return z_at if best <= tol else None
+
+
 def flag_ego_lane(
     out_rows: list[dict[str, Any]],
     state_rows: list[dict[str, Any]],
@@ -84,10 +123,10 @@ def flag_ego_lane(
     ``pose_rows`` (default ``state_rows``) is the pose each label row was computed at (the camera pose).
     """
     half = 0.5 * EGO_WIDTH_M
-    track: list[tuple[float, float] | None] = []
+    track: list[tuple[float, float, float | None] | None] = []
     for state in state_rows:
         pose = _pose(state)
-        track.append(_xy(pose[0]) if pose is not None else None)
+        track.append(_xyz(pose[0]) if pose is not None else None)  # dropped rows keep their slot
     for k, row in enumerate(out_rows):
         rows_at = state_rows if pose_rows is None else pose_rows
         pose = _pose(rows_at[k]) if k < len(rows_at) and rows_at[k] is not None else None
@@ -99,11 +138,18 @@ def flag_ego_lane(
         if p0 is None or norm < 1e-6:
             continue
         fx, fy = d[0] / norm, d[1] / norm
-        future = [p for p in track[k:] if p is not None]
+        # Rows k.. only (never the past), cut at a respawn / teleport / clock jump (TRACK_JUMP_M).
+        future2 = future_track([None if p is None else p[:2] for p in track], k)
+        future = [p for p in track[k:] if p is not None and math.isfinite(p[0]) and math.isfinite(p[1])][: len(future2)]
         for bar in row.get("bars") or []:
             y = float(bar["y_m"])
             spans = float(bar["x0"]) <= -half and float(bar["x1"]) >= half
-            seen = on_ego_track((p0[0] + y * fx, p0[1] + y * fy), future, abs(y), EGO_LANE_TRACK_TOL_M)
+            point = (p0[0] + y * fx, p0[1] + y * fy)
+            seen = on_ego_track(point, future2, abs(y), EGO_LANE_TRACK_TOL_M)
+            if seen is True and bar.get("z") is not None:
+                tz = _track_z(point, future, EGO_LANE_TRACK_TOL_M)
+                if tz is not None and abs(float(bar["z"]) - tz) > BAR_TRACK_DZ_M:
+                    seen = False  # the track passes over/under it: another deck, not the ego's line
             bar["ego_lane"] = False if not spans or seen is False else seen
     return out_rows
 
@@ -137,6 +183,11 @@ def main(argv: list[str] | None = None) -> int:
     with out.open("w", encoding="utf-8") as dest:
         for row in rows:
             dest.write(json.dumps(row, sort_keys=True) + "\n")
+    reasons: dict[str, int] = {}
+    for row in rows:
+        key = "trainable" if row.get("trainable") else f"untrainable:{row.get('untrainable_reason')}"
+        reasons[key] = reasons.get(key, 0) + 1
+    print(f"[GVD] stop-line rows: " + " ".join(f"{k}={v}" for k, v in sorted(reasons.items())), flush=True)
     print(f"wrote {out}", flush=True)
     return 0
 

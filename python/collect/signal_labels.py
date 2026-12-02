@@ -98,7 +98,8 @@ def world_to_ego(
     fx, fy = fx / norm, fy / norm
     rx, ry = fy, -fx
     dx, dy = world_xy[0] - pos[0], world_xy[1] - pos[1]
-    return dx * rx + dy * ry, dx * fx + dy * fy
+    x, y = dx * rx + dy * ry, dx * fx + dy * fy
+    return (x, y) if math.isfinite(x) and math.isfinite(y) else None
 
 
 def _looks_like_entry(item: Any) -> bool:
@@ -279,6 +280,8 @@ def on_ego_track(
     None when the recording ends before the car could have reached it (remaining track shorter than
     ``reach_m``, the distance to the point) and it was not passed: unknown, never guessed.
     """
+    if not (math.isfinite(point[0]) and math.isfinite(point[1]) and math.isfinite(reach_m)):
+        return None  # a NaN/inf target is unknown, never a definite False (Breaker I6)
     d = _track_distance(point, track)
     if d is None:
         return None
@@ -289,6 +292,25 @@ def on_ego_track(
     return False
 
 
+# A step between consecutive poses longer than this is a respawn, teleport or clock jump, not driving
+# (40 m/s at the 0.3 s worst tick is 12 m). The hindsight track stops there: the chord across a jump
+# was never driven (Breaker I7/I21).
+TRACK_JUMP_M = 15.0
+
+
+def future_track(track: list[Any], k: int) -> list[tuple[float, float]]:
+    """The car's track from row ``k`` on: rows without a pose skipped (their slots keep the index), cut
+    at the first jump longer than ``TRACK_JUMP_M``. Never includes rows before ``k``."""
+    out: list[tuple[float, float]] = []
+    for p in track[k:]:
+        if p is None or not (math.isfinite(p[0]) and math.isfinite(p[1])):
+            continue
+        if out and math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) > TRACK_JUMP_M:
+            break
+        out.append((float(p[0]), float(p[1])))
+    return out
+
+
 def _ego_to_world(x: float, y: float, pos: Any, direction: Any) -> tuple[float, float] | None:
     p, d = _xy(pos), _xy(direction)
     if p is None or d is None:
@@ -297,7 +319,8 @@ def _ego_to_world(x: float, y: float, pos: Any, direction: Any) -> tuple[float, 
     if n < 1e-6:
         return None
     fx, fy = d[0] / n, d[1] / n
-    return p[0] + x * fy + y * fx, p[1] - x * fx + y * fy
+    wx, wy = p[0] + x * fy + y * fx, p[1] - x * fx + y * fy
+    return (wx, wy) if math.isfinite(wx) and math.isfinite(wy) else None
 
 
 def flag_ego_approach(
@@ -327,12 +350,16 @@ def flag_ego_approach(
         if not isinstance(row, dict) or not isinstance(row.get("signs"), list) or pose is None:
             out.append(row)
             continue
-        future = [p for p in track[k:] if not math.isnan(p[0])]
+        future = future_track(track, k)
         signs = []
         for sign in row["signs"]:
             sign = dict(sign)
-            world = _ego_to_world(float(sign["x"]), float(sign["y"]), pose[0], pose[1])
-            reach = math.hypot(float(sign["x"]), float(sign["y"]))
+            try:
+                sx, sy = float(sign["x"]), float(sign["y"])
+            except (KeyError, TypeError, ValueError):
+                sx, sy = math.nan, math.nan
+            world = _ego_to_world(sx, sy, pose[0], pose[1])
+            reach = math.hypot(sx, sy)
             sign["ego_approach"] = None if world is None else on_ego_track(world, future, reach, tol_m)
             signs.append(sign)
         row = dict(row)
@@ -353,9 +380,23 @@ def ego_pose(row: Any) -> tuple[Any, Any] | None:
     src = ego if isinstance(ego, dict) and ego.get("pos") is not None else row
     pos = src.get("pos")
     direction = src.get("dir") if src.get("dir") is not None else src.get("direction")
-    if _xy(pos) is None or _xy(direction) is None:
-        return None
+    if not _finite_vec(pos) or not _finite_vec(direction):
+        return None  # a NaN/inf pose is no pose (Breaker I2): the row is skipped, never labelled
     return pos, direction
+
+
+def _finite_vec(value: Any) -> bool:
+    """x and y (and z when given) present and finite."""
+    if _xy(value) is None:
+        return False
+    if isinstance(value, dict):
+        comps = [value.get("x"), value.get("y")] + ([value["z"]] if value.get("z") is not None else [])
+    else:
+        comps = [v for v in list(value)[:3] if v is not None] if len(value) > 2 else list(value)[:2]
+    try:
+        return all(math.isfinite(float(v)) for v in comps)
+    except (TypeError, ValueError):
+        return False
 
 
 def sidecar_row(

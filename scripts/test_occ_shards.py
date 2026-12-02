@@ -1081,6 +1081,77 @@ def check_r3_traffic_at_capture(tmp: Path) -> None:
     print("r3 traffic at capture: box lerped to cap_est (31.0 m, row would put it at 32.0); no stamp / no bracket -> no boxes OK")
 
 
+def _brow(i, pc, ego_y, car_y=None, stamp=None, unc=0.0, **extra):
+    r = {"i": i, "t": 100.0 + 0.2 * i, "ego": {"pos": [0.0, ego_y, 0.0], "dir": [0.0, 1.0, 0.0], "pc_before": pc - 0.001,
+         "pc_after": pc + 0.001}, "cams": {"main": {"file": "x", "t": 100.0 + 0.2 * i}}}
+    if car_y is not None:
+        r["tags"] = {"traffic": [{"name": "A", "pos": [3.0, car_y, 0.0], "dir": [0.0, 1.0, 0.0], "length": 4.5, "width": 2.0,
+                                  "height": 1.5}]}
+    if stamp is not None:
+        r["cams"]["main"].update(cap_est=stamp, cap_lo=stamp - unc, cap_hi=stamp + unc, cap_unc_s=unc, cap_clock="perf")
+    r.update(extra)
+    return r
+
+
+def check_r3_bracket_rules(tmp: Path) -> None:
+    """Pose / traffic brackets: never across a respawn (session change), never over a gap wider than the declared
+    limit (pose 0.5 s, traffic 0.6 s), never with a negative stamp uncertainty."""
+    from python.data.occ_shards import image_pose, image_traffic
+
+    ok = [_brow(0, 500.0, 0.0, 30.0), _brow(1, 500.2, 2.0, 34.0, stamp=500.1), _brow(2, 500.4, 4.0, 38.0)]
+    pose, info = image_pose(ok, 1)
+    assert pose is not None and abs(pose["pos"][1] - 1.0) < 1e-9, info
+    assert image_traffic(ok, 1, pose)[1] == "stamped:perf"
+    # a respawn between the two pose reads that bracket the stamp
+    rs = [_brow(0, 500.0, 0.0, session="a"), _brow(1, 500.2, 50.0, stamp=500.1, session="b"), _brow(2, 500.4, 52.0, session="b")]
+    assert image_pose(rs, 1) == (None, {"map_pose": "no_bracket"}), image_pose(rs, 1)
+    # pose reads 0.8 s apart (> MAP_POSE_MAX_BRACKET_S)
+    gap = [_brow(0, 500.0, 0.0), _brow(1, 500.8, 8.0, stamp=500.4)]
+    assert image_pose(gap, 1) == (None, {"map_pose": "no_bracket"}), image_pose(gap, 1)
+    # negative uncertainty
+    neg = [_brow(0, 500.0, 0.0), _brow(1, 500.2, 2.0, stamp=500.1), _brow(2, 500.4, 4.0)]
+    neg[1]["cams"]["main"]["cap_unc_s"] = -0.01
+    assert image_pose(neg, 1) == (None, {"map_pose": "bad_bracket"}), image_pose(neg, 1)
+    # traffic rows 1.0 s apart around the stamp (> TRAFFIC_MAX_GAP_S) while the pose brackets fine
+    tg = [_brow(0, 499.6, -4.0, 30.0)] + [_brow(i, 499.6 + 0.2 * i, -4.0 + 2.0 * i, stamp=(500.1 if i == 3 else None))
+                                           for i in range(1, 5)] + [_brow(5, 500.6, 6.0, 40.0)]
+    pose, info = image_pose(tg, 3)
+    assert pose is not None, info
+    assert image_traffic(tg, 3, pose) == ([], "no_traffic_bracket"), image_traffic(tg, 3, pose)
+    print("r3 brackets: respawn / 0.8 s pose gap / negative unc -> no pose; 1.0 s traffic gap -> no boxes OK")
+
+
+def check_r3_ray_state(tmp: Path) -> None:
+    """``ray_state`` per probe: sky rays are FREE (not hits); a probe beyond the ray's hit but in the SAME cell is
+    HIT (the ray ends in that cell); one beyond the hit in another cell is BEHIND; outside the frustum OUT."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G, pixel_rays
+    from python.train.occ_labels import FAR_FRAC, RAY_BEHIND, RAY_FREE, RAY_HIT, RAY_OUT, ray_state
+
+    cam = [c for c in rig_cams(_small_cfg()) if c.cam_id == "main"][0]
+    sky = np.full((cam.height, cam.width), int(cam.far_m * 100), np.uint16)
+    o = np.asarray(cam.pos, np.float64)
+    r = pixel_rays(cam, np.array([cam.width // 2]), np.array([cam.height // 2]))[0]  # one pixel's centre ray, planar scale
+    u = r / np.linalg.norm(r)
+    p_far = o + r * 20.0
+    assert ray_state(p_far[None], G.keys_of(p_far[None]), {"main": (sky, None)}, {"main": cam})[0] == RAY_FREE
+    # a wall at planar depth d; probe 0.25 m (planar) beyond it in the same cell / 1.5 m beyond (another cell)
+    for d in np.arange(18.0, 22.0, 0.05):
+        hit = o + r * d
+        k = G.keys_of(hit[None])[0]
+        same = o + r * (d + 0.25)
+        if G.keys_of(same[None])[0] == k:
+            break
+    else:
+        raise AssertionError("no depth with hit and probe in one cell")
+    wall = np.full((cam.height, cam.width), int(round(d * 100)), np.uint16)
+    far = o + r * (d + 1.5)
+    pts = np.stack([same, far, o - 30.0 * u])
+    st = ray_state(pts, G.keys_of(pts), {"main": (wall, None)}, {"main": cam})
+    assert st.tolist() == [RAY_HIT, RAY_BEHIND, RAY_OUT], st
+    assert FAR_FRAC < 1.0
+    print("r3 ray_state: sky FREE, same-cell beyond-hit HIT, other-cell BEHIND, out of frustum OUT OK")
+
+
 def check_r3_shard_schema(tmp: Path) -> None:
     """Contract: shard schema 2 carries ``hid`` per key; the trainer refuses an old-version sample, a sample without
     ``hid`` and a misaligned / out-of-range ``hid`` (no silent default to 0), and passes ``hid`` to its queries."""
@@ -1173,7 +1244,7 @@ def check_r3_no_fitted_bias(tmp: Path) -> None:
 
 R3_CHECKS = (check_r3_image_pose, check_r3_pose_fails_closed, check_r3_crest_depth_gate, check_r3_camera_beats_map_other,
              check_r3_walltop_contradicted, check_r3_no_fitted_bias, check_r3_dip_floor_contradicted, check_r3_hidden_cells, check_r3_traffic_at_capture,
-             check_r3_shard_schema)
+             check_r3_shard_schema, check_r3_bracket_rules, check_r3_ray_state)
 
 
 def main() -> int:

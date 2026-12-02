@@ -33,7 +33,8 @@ def label_row(paint: PaintedLanes, row: dict[str, Any], past: Any = None) -> dic
     built with a budget (``deck_work_max``) that hit it marks the row ``incomplete``: its bars
     may be missing ones, so "no bar" there is not a label. ``past``: the earlier rows' positions (time order),
     the deck gate's past-slope ground when no paint / road is at the car's height; corridor bars it cannot decide
-    are written as ``bars_unknown`` (withheld from ``bars``, never decided as another deck's)."""
+    are written as ``bars_unknown`` (withheld from ``bars``, never decided as another deck's; the trainer join,
+    ``intersection_labels.stop_line_target``, masks a row whose withheld bar is nearer than its nearest kept bar)."""
     pose = _pose(row)
     bars: list[dict[str, Any]] = []
     capped = False

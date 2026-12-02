@@ -45,14 +45,23 @@ G13 (hypothesis) unpainted road 0-20 deg either way, 1-4 bars 5-55 m, a second r
 G12 real clip000 (tests/fixtures/painted/clip000_grade_bars.json.gz: Skeptic's poses + paint, 82 on-road bars in
    56 frames incl. the 64 of Breaker's first census) with the wcusa road fixture: every one is kept; and
    ``label_stoplines --roads`` writes all 82 (none without it).
-G14 gt_geom.ego_ground_at API: centreline (incl. stacked decks and a garage), future, past_slope, unknown;
-   precedence; the past slope is the secant over >= 10 m of past travel, not body pitch, not the last 2 m.
-G17 stacked roads: the ego road is the nearest in 3D, not in plan (z=0 / +7 m over one plan line, ego on each; a merge lane
-    1 m apart in z; stacked paint both within DECK_DZ_M of the car).
+G14 gt_geom.ego_ground_at API (#291: past_slope / unknown only; the centreline and later-pose sources return with
+   their consumer in #298): the past slope is the secant over >= 10 m of past travel, not body pitch, not the last
+   2 m; a NaN / inf car or past height is "unknown" with a NaN height, never "past_slope" (r6 Fix 4).
+G17 stacked paint both within DECK_DZ_M of the car: the nearer in 3D is the ego's, not the plan-nearer.
 G18 the deck tolerance is gt_geom.DECK_DZ_M (1.5), not spawn_mix.DECK_DZ_M (4.0).
-G15 PAST_SLOPE_RANGE_M (3.5 m) from clip000's worst vertical curvature (0.0306 1/m): err < DECK_DZ_M / 2; 15 m fails.
+G15 PAST_SLOPE_RANGE_M (2.3 m) from the worst vertical curvature of every recorded clip on the box (clip_005's crest,
+   0.0514 1/m): err < DECK_DZ_M / 2; the old 3.5 m and 15 m fail.
+G19 real clip_005 crest (tests/fixtures/painted/clip005_crest_poses.json), the labeller's own history: every
+   past_slope height within PAST_SLOPE_RANGE_M is within DECK_DZ_M / 2 of the car's later road; at 3.5 m it is not.
 G16 no seed at the car: bar at exactly R kept via the past slope, at R + 0.01 UNKNOWN (withheld, flagged, not
    dropped); no past -> unknown; decided other-deck bars (seeded, or off the past-slope ground) are dropped.
+G20 (r6 Fix 1) the fallback never guesses: (a) a flat bar off the car's ground beyond R (the past slope says 50% up)
+   is UNKNOWN, not a bar; (b) the fallback follows the car's heading (east / south-west, not north); (c) the
+   fallback's own boundary: paint 1.49 m from the past-slope ground is kept, 1.50 m (= DECK_DZ_M) dropped, both signs.
+G21 (r6 Nit 6) the deck cache key includes the past: same pose, another past -> another answer.
+G22 (r6 Fix 5) label_stoplines rows through the trainer join: a withheld (bars_unknown) bar nearer than the nearest
+   kept bar masks the row's stop-line target; a farther one does not.
 """
 from __future__ import annotations
 
@@ -412,32 +421,12 @@ def check_label_stoplines_roads_flag() -> None:
 
 
 def check_ground_helper_api() -> None:
-    """gt_geom.ego_ground_at(points, pos, direction, *, centrelines, future, past, range_m) -> (z, source)."""
+    """gt_geom.ego_ground_at(points, pos, direction, *, past, range_m) -> (z, source)."""
+    import inspect
+
     g = gt_geom
-    assert g.GROUND_SOURCES == ("centreline", "future", "past_slope", "unknown")
-    ramp = _net(_road(lambda y: 0.25 * y))
-    z, src = g.ego_ground_at([(0.0, 10.0), (0.0, 60.0), (40.0, 0.0)], (0.0, 0.0, 0.25), NORTH, centrelines=ramp)
-    assert src == ["centreline", "centreline", "unknown"] and abs(z[0] - 2.5) < 1e-6 and abs(z[1] - 15.0) < 1e-6
-    assert math.isnan(z[2])
-    # two parallel roads 3.0 m apart in z at the same plan: the car's own deck, from either deck
-    two = _net(_road(lambda y: 0.0), _road(lambda y: 3.0, x=0.3))
-    for car_z, want in ((0.25, 0.0), (3.25, 3.0)):
-        z, src = g.ego_ground_at([(0.0, 30.0)], (0.0, 0.0, car_z), NORTH, centrelines=two)
-        assert src == ["centreline"] and abs(z[0] - want) < 1e-6, (car_z, z)
-    # garage: the ego road ramps up to the upper level, which runs back over the car: still the ego's own deck
-    net, ego, other = _two_deck_net(0.0, 3.0, True)
-    z, src = g.ego_ground_at([(0.0, 20.0)], (0.0, 0.0, 0.25), NORTH, centrelines=net)
-    assert src == ["centreline"] and abs(z[0]) < 1e-6, z
-    # ... even where the upper level (x = 0.5) is the plan-nearest road: the deck is the one reached first
-    z, src = g.ego_ground_at([(0.4, 20.0)], (0.0, 0.0, 0.25), NORTH, centrelines=net)
-    assert src == ["centreline"] and abs(z[0]) < 1e-6, ("plan-nearest deck", z)
-    # precedence: centreline > future > past_slope; future = first later pose within 2 m
-    fut = [(0.0, 5.0, 1.25), (0.0, 10.0, 2.25), (0.0, 10.0, 9.25)]
-    past = [(0.0, -12.0, -2.75), (0.0, -6.0, -1.25)]
-    z, src = g.ego_ground_at([(0.0, 10.0), (0.0, 2.0)], (0.0, 0.0, 0.25), NORTH, future=fut, past=past)
-    assert src == ["future", "past_slope"] and abs(z[0] - 2.0) < 1e-6 and abs(z[1] - 0.5) < 1e-6, (z, src)
-    z, src = g.ego_ground_at([(0.0, 10.0)], (0.0, 0.0, 0.25), NORTH, centrelines=ramp, future=fut)
-    assert src == ["centreline"], src
+    assert g.GROUND_SOURCES == ("past_slope", "unknown")
+    assert list(inspect.signature(g.ego_ground_at).parameters) == ["points", "pos", "direction", "past", "range_m"]
     # past slope: secant over the first sample >= PAST_SLOPE_WINDOW_M back (not the last 2 m, not body pitch)
     kink = [(0.0, -10.0, -4.75), (0.0, -2.0, 0.25)]  # 50% over 10 m, flat over the last 2 m
     pitched = (0.0, 1.0, -0.6)  # body pitch says downhill: must be ignored
@@ -448,39 +437,114 @@ def check_ground_helper_api() -> None:
     assert src == ["unknown"], src
     z, src = g.ego_ground_at([(0.0, 2.0)], (0.0, 0.0, None), NORTH, past=kink)
     assert src == ["unknown"] and math.isnan(z[0])
+    z, src = g.ego_ground_at([(0.0, 2.0)], (0.0, 0.0, 0.25), NORTH)  # no past
+    assert src == ["unknown"] and math.isnan(z[0])
+
+
+def check_ground_helper_nonfinite_unknown() -> None:
+    """r6 Fix 4: a NaN / inf car height or past height gives "unknown" (height NaN), never "past_slope" with a
+    non-finite height (GROUND_SOURCES: unknown <=> NaN)."""
+    g = gt_geom
+    nan, inf = math.nan, math.inf
+    kink = [(0.0, -10.0, -4.75), (0.0, -2.0, 0.25)]
+    cases = {
+        "pos z NaN": ((0.0, 0.0, nan), kink),
+        "pos z inf": ((0.0, 0.0, inf), kink),
+        "pos z -inf": ((0.0, 0.0, -inf), kink),
+        "past z NaN": ((0.0, 0.0, 0.25), [(0.0, -10.0, nan), (0.0, -2.0, 0.25)]),
+        "past z inf": ((0.0, 0.0, 0.25), [(0.0, -10.0, inf), (0.0, -2.0, 0.25)]),
+        "past xy NaN": ((0.0, 0.0, 0.25), [(nan, -10.0, -4.75), (0.0, -2.0, 0.25)]),
+    }
+    for name, (pos, past) in cases.items():
+        z, src = g.ego_ground_at([(0.0, 1.0), (0.0, 2.0)], pos, NORTH, past=past)
+        assert src == ["unknown", "unknown"] and all(math.isnan(v) for v in z), (name, z, src)
+    z, src = g.ego_ground_at([(0.0, 1.0)], (0.0, 0.0, 0.25), (nan, nan, 0.0), past=kink)
+    assert src == ["unknown"] and math.isnan(z[0]), ("dir NaN", z, src)
+    # the contract over random finite / non-finite inputs: past_slope <=> finite height
+    import random
+
+    rnd = random.Random(291)
+    vals = (0.25, -4.75, 3.0, nan, inf, -inf)
+    for _ in range(300):
+        pos = (0.0, 0.0, rnd.choice(vals))
+        past = [(0.0, -12.0, rnd.choice(vals)), (0.0, -6.0, rnd.choice(vals)), (0.0, -1.0, rnd.choice(vals))]
+        z, src = g.ego_ground_at([(0.0, 0.5), (0.0, 2.0)], pos, NORTH, past=past)
+        for h, k in zip(z, src):
+            assert k in g.GROUND_SOURCES and (k == "past_slope") == math.isfinite(h), (pos, past, z, src)
+
+
+def _err_fn(k, W):
+    return lambda r: 0.5 * k * (r * r + r * W)
 
 
 def check_fallback_range_from_curvature() -> None:
-    """PAST_SLOPE_RANGE_M holds the past-slope error under DECK_DZ_M / 2 at clip000's worst vertical curvature:
-    err(R) = 0.5 * kappa * (R^2 + R * W) (secant slope = z' at W/2 behind the car). 15 m would not."""
+    """PAST_SLOPE_RANGE_M holds the past-slope error under DECK_DZ_M / 2 at the worst vertical curvature of every
+    recorded clip on the box (clip_005's crest, 0.0514 1/m; swarm-4/label-z/r6/range_derivation.md):
+    err(R) = 0.5 * kappa * (R^2 + R * W) (secant slope = z' at W/2 behind the car). The old 3.5 m and 15 m would not."""
     g = gt_geom
     k, W, D = g.PAST_SLOPE_KAPPA_MAX, g.PAST_SLOPE_WINDOW_M, g.DECK_DZ_M / 2.0
-    err = lambda r: 0.5 * k * (r * r + r * W)  # noqa: E731
+    err = _err_fn(k, W)
     r_max = (-W + math.sqrt(W * W + 8.0 * D / k)) / 2.0
-    assert abs(k - 0.0306) < 1e-9 and W == 10.0
-    assert err(g.PAST_SLOPE_RANGE_M) < D <= err(15.0) and g.PAST_SLOPE_RANGE_M <= r_max < g.PAST_SLOPE_RANGE_M + 0.5
-    assert 0.5 * k * 15.0 ** 2 > D  # the simple form fails at 15 m too
+    assert abs(k - 0.0514) < 1e-9 and W == 10.0
+    assert err(g.PAST_SLOPE_RANGE_M) < D <= err(3.5) < err(15.0)
+    assert g.PAST_SLOPE_RANGE_M <= r_max < g.PAST_SLOPE_RANGE_M + 0.1, r_max
+    assert _err_fn(0.0306, W)(g.PAST_SLOPE_RANGE_M) < D  # clip000's worst (the r5 basis) is still inside
+
+
+CLIP005_CREST = ROOT / "tests" / "fixtures" / "painted" / "clip005_crest_poses.json"
+
+
+def _crest_worst(range_m):
+    """Replay the labeller's past-slope ground on clip_005's crest: at each row, history = earlier rows (label_stoplines:
+    history[-40:]), query points on the car's own later path 0.1..range_m ahead (linear in plan arc); the worst
+    |past_slope height - ego_ground_z(later z)| and how many heights were checked."""
+    rows = json.loads(CLIP005_CREST.read_text(encoding="utf-8"))["rows"]
+    P = [tuple(r["pos"]) for r in rows]
+    worst, n = 0.0, 0
+    for i in range(1, len(P)):
+        arc, path = [0.0], [P[i]]
+        for q in P[i + 1:]:
+            arc.append(arc[-1] + math.hypot(q[0] - path[-1][0], q[1] - path[-1][1]))
+            path.append(q)
+            if arc[-1] > range_m + 1.0:
+                break
+        if arc[-1] < range_m:
+            continue
+        aa = [0.1 * k for k in range(1, int(round(range_m * 10)) + 1)]
+
+        def at(a, c):
+            for j in range(1, len(arc)):
+                if arc[j] >= a:
+                    t = (a - arc[j - 1]) / max(arc[j] - arc[j - 1], 1e-9)
+                    return path[j - 1][c] + t * (path[j][c] - path[j - 1][c])
+            return path[-1][c]
+
+        pts = [(at(a, 0), at(a, 1)) for a in aa]
+        z, src = gt_geom.ego_ground_at(pts, P[i], rows[i]["dir"], past=P[max(0, i - 40):i], range_m=range_m)
+        for a, h, k in zip(aa, z, src):
+            if k == "past_slope":
+                n += 1
+                worst = max(worst, abs(h - gt_geom.ego_ground_z(at(a, 2))))
+    return worst, n
+
+
+def check_fallback_range_clip005_crest() -> None:
+    """r6 Fix 3: on the real clip_005 crest every past_slope height within PAST_SLOPE_RANGE_M is within DECK_DZ_M / 2 of
+    the car's own later road; at the old 3.5 m it is not (the premise, asserted)."""
+    D = gt_geom.DECK_DZ_M / 2.0
+    worst, n = _crest_worst(gt_geom.PAST_SLOPE_RANGE_M)
+    old, n_old = _crest_worst(3.5)
+    print(f"  clip_005 crest: worst past-slope error {worst:.2f} m at R={gt_geom.PAST_SLOPE_RANGE_M} ({n} heights); "
+          f"{old:.2f} m at 3.5 m ({n_old})", flush=True)
+    assert n >= 500 and n_old >= 500, (n, n_old)
+    assert worst <= D, f"past-slope error {worst:.2f} m > {D} m on clip_005's crest at R={gt_geom.PAST_SLOPE_RANGE_M}"
+    assert old > D, old
 
 
 def check_stacked_roads_nearest_in_3d() -> None:
-    """Where roads stack, the ego road is the one nearest in 3D, not in plan. (a) two centrelines over the same plan
-    line, z = 0 and +7 m: the ego on each in turn gets its own deck's z, on a flat road and on a 13 deg grade, whatever
-    the plan offset of the query. (b) two roads of ONE deck 1 m apart in z (a merge lane), the other one the plan-nearer
-    to the query: the road at the car's height still wins. (c) PaintedLanes: two stacked decks that both pass
-    same_deck of the car's ground (z -0.95 and +0.55 around a car at 0): the nearer in 3D is the ego's, kept, and the
-    other is dropped as stacked over it, though the other is the plan-nearer."""
-    g = gt_geom
-    for slope in (0.0, math.tan(math.radians(13.0))):
-        net = _net(_road(lambda y, s=slope: s * y), _road(lambda y, s=slope: s * y + 7.0))
-        for car_z, base in ((0.25, 0.0), (7.25, 7.0)):
-            for qx in (-0.4, 0.0, 0.4):
-                z, src = g.ego_ground_at([(qx, 6.0), (qx, 30.0)], (0.0, 0.0, car_z), NORTH, centrelines=net)
-                want = [base + slope * 6.0, base + slope * 30.0]
-                assert src == ["centreline"] * 2 and all(abs(a - b) < 1e-6 for a, b in zip(z, want)), (slope, car_z, qx, z)
-    two = _net(_road(lambda y: 0.0), _road(lambda y: 1.0, x=0.5))  # 1 m apart in z: one deck (< DECK_DZ_M)
-    for car, qx, want in (((0.5, 0.0, 1.25), 0.1, 1.0), ((0.0, 0.0, 0.25), 0.4, 0.0)):  # the other road is plan-nearer
-        z, src = g.ego_ground_at([(qx, 30.0)], car, NORTH, centrelines=two)
-        assert src == ["centreline"] and abs(z[0] - want) < 1e-6, ("merge", car, qx, z)
+    """Where paint stacks, the ego's is the one nearest in 3D, not in plan: two stacked decks that both pass same_deck of
+    the car's ground (z -0.95 and +0.55 around a car at 0): the nearer in 3D is the ego's, kept, and the other is
+    dropped as stacked over it, though the other is the plan-nearer."""
     near = [_decal([(-3.0, 0.9, -0.95), (3.0, 0.9, -0.95)]), _decal([(-3.0, 1.0, 0.55), (3.0, 1.0, 0.55)])]
     got = _ys(PaintedLanes(near).stop_lines_ahead((0.0, 0.0, 0.25), NORTH))
     assert len(got) == 1 and abs(got[0] - 1.0) < 0.05, ("paint nearest in 3D", got)
@@ -501,9 +565,12 @@ def check_deck_threshold_is_gt_geom() -> None:
     assert "DECK_DZ_M" in (root / "scripts/test_label_grade_bars.py").read_text(encoding="utf-8").replace("spawn_mix.DECK_DZ_M", "")
 
 
+STEEP = 1.0  # 100%: the bar at R (2.3 m) is 2.3 m over the car's ground, so it does not seed at the car
+
+
 def _steep(ys):
-    """A 50% ramp painted only at bars ``ys`` (no paint at the car's height: no seed)."""
-    return _bars_on(lambda y: 0.5 * y, ys)
+    """A STEEP ramp painted only at bars ``ys`` (no paint at the car's height: no seed)."""
+    return _bars_on(lambda y: STEEP * y, ys)
 
 
 def check_fallback_boundary_unknown_not_dropped() -> None:
@@ -511,7 +578,8 @@ def check_fallback_boundary_unknown_not_dropped() -> None:
     at R + 0.01 it is UNKNOWN (withheld: in last_unknown_bars, not in bars), never dropped; without a past every
     undecidable bar is unknown. With a seed at the car, a dropped bar is decided (no unknown)."""
     R = gt_geom.PAST_SLOPE_RANGE_M
-    past = [(0.0, -10.0, -4.75), (0.0, -2.0, 0.25)]
+    assert not gt_geom.same_deck(STEEP * R, 0.0)  # the premise: nothing seeds at the car
+    past = [(0.0, -10.0, 0.25 - 10.0 * STEEP), (0.0, -2.0, 0.25)]  # STEEP over 10 m, flat over the last 2 m
     for y, kept in ((R, True), (R + 0.01, False)):
         lanes = PaintedLanes(_steep((y, 20.0)))
         got = _ys(lanes.stop_lines_ahead((0.0, 0.0, 0.25), NORTH, past=past))
@@ -522,13 +590,125 @@ def check_fallback_boundary_unknown_not_dropped() -> None:
     lanes = PaintedLanes(_steep((R, 20.0)))
     got = _ys(lanes.stop_lines_ahead((0.0, 0.0, 0.25), NORTH))
     assert got == [] and _ys(lanes.last_unknown_bars) == [round(R, 1), 20.0], (got, lanes.last_unknown_bars)
-    # past slope says 50% up, the paint at R is on a different deck (5 m under it): decided -> dropped, not unknown
-    lanes = PaintedLanes([_decal([(-3.0, R, 0.5 * R - 5.0), (3.0, R, 0.5 * R - 5.0)])])
+    # past slope says STEEP up, the paint at R is on a different deck (5 m under it): decided -> dropped, not unknown
+    lanes = PaintedLanes([_decal([(-3.0, R, STEEP * R - 5.0), (3.0, R, STEEP * R - 5.0)])])
     assert _ys(lanes.stop_lines_ahead((0.0, 0.0, 0.25), NORTH, past=past)) == []
     # seeded (lane paint at the car): another deck's bar is decided -> dropped, nothing unknown
     lanes = PaintedLanes(_grade_scene(0.0, (12.0,), 3.0, (30.0,)))
     assert _ys(lanes.stop_lines_ahead((0.0, 0.0, 0.25), NORTH, past=past)) == [12.0]
     assert lanes.last_unknown_bars == []
+
+
+EAST, SOUTHWEST = (1.0, 0.0, 0.0), (-math.sqrt(0.5), -math.sqrt(0.5), 0.0)
+
+
+def _past_along(f, slope, car_z=0.25):
+    """Two past ref-node positions 10 m and 2 m behind the car along heading f, on a grade ``slope`` (secant over 10 m)."""
+    return [(-10.0 * f[0], -10.0 * f[1], car_z - 10.0 * slope), (-2.0 * f[0], -2.0 * f[1], car_z - 2.0 * slope)]
+
+
+def _cross_bar(f, ahead, z, half=3.0):
+    """A bar across heading f, ``ahead`` m in front of the car at the origin, at height z."""
+    cx, cy, rx, ry = f[0] * ahead, f[1] * ahead, f[1], -f[0]
+    return _decal([(cx - half * rx, cy - half * ry, z), (cx + half * rx, cy + half * ry, z)])
+
+
+def check_fallback_never_guesses() -> None:
+    """r6 Fix 1 (a): no paint / road at the car's height, the past slope says 50% up. A flat bar off the car's ground
+    (exactly DECK_DZ_M above it, so nothing seeds at the car) beyond R: the gate cannot decide it, so it is UNKNOWN
+    (withheld, flagged), not a bar, and not decided against either. Within R the same flat bar is decided by the
+    past-slope ground (50% up says 0.5 * y), kept where that is within DECK_DZ_M, never by the car's own height."""
+    R = gt_geom.PAST_SLOPE_RANGE_M
+    past = _past_along(NORTH, 0.5)
+    for y in (R + 0.5, R + 3.0, 9.0):
+        lanes = PaintedLanes([_cross_bar(NORTH, y, gt_geom.DECK_DZ_M)])
+        got = _ys(lanes.stop_lines_ahead((0.0, 0.0, 0.25), NORTH, past=past))
+        assert lanes.last_deck_seedless, y
+        assert got == [] and _ys(lanes.last_unknown_bars) == [round(y, 1)], ("beyond R", y, got, lanes.last_unknown_bars)
+    lanes = PaintedLanes([_cross_bar(NORTH, 2.0, gt_geom.DECK_DZ_M)])  # within R: past-slope ground 1.0 there
+    assert _ys(lanes.stop_lines_ahead((0.0, 0.0, 0.25), NORTH, past=past)) == [2.0]
+    assert lanes.last_unknown_bars == []
+
+
+def check_fallback_follows_heading() -> None:
+    """r6 Fix 1 (b): the past-slope fallback extrapolates along the car's heading (every other test drives north). Car
+    heading east / south-west, no paint at its height, past poses behind it on a 100% grade: the bar across the
+    heading 2 m ahead, on that grade (2 m above the car's ground), is kept. Read along north instead it is 0 m /
+    -1.4 m ahead (ground = the car's, 2 m off: dropped; or behind: not extrapolated)."""
+    for f in (EAST, SOUTHWEST):
+        lanes = PaintedLanes([_cross_bar(f, 2.0, 2.0)])
+        got = _ys(lanes.stop_lines_ahead((0.0, 0.0, 0.25), f, past=_past_along(f, 1.0)))
+        assert lanes.last_deck_seedless and got == [2.0], (f, got, lanes.last_unknown_bars)
+        assert lanes.last_unknown_bars == []
+
+
+def check_fallback_deck_boundary() -> None:
+    """r6 Fix 1 (c): the fallback's own threshold. No seed at the car; the past slope says +-50%; a bar 2 m ahead
+    1.49 m from the past-slope ground (1.0 / -1.0 m there) is kept, 1.50 m (= DECK_DZ_M) is dropped (strict
+    gt_geom.same_deck, the only threshold), above and below it. Dropped in range = decided (not unknown)."""
+    D = gt_geom.DECK_DZ_M
+    for slope in (0.5, -0.5):
+        past = _past_along(NORTH, slope)
+        gz = slope * 2.0
+        for off, kept in ((1.49, True), (D, False)):
+            for sign in (1.0, -1.0):
+                z = gz + sign * off
+                if gt_geom.same_deck(z, 0.0):
+                    continue  # the car's own ground would seed it: not the fallback
+                lanes = PaintedLanes([_cross_bar(NORTH, 2.0, z)])
+                got = _ys(lanes.stop_lines_ahead((0.0, 0.0, 0.25), NORTH, past=past))
+                assert lanes.last_deck_seedless, (slope, off, sign)
+                assert got == ([2.0] if kept else []) and lanes.last_unknown_bars == [], (slope, off, sign, got)
+    # both signs at each slope are exercised at least once (1.49 above at +50%, 1.49 below at -50%, ...)
+    hits = {(s, o, g) for s in (0.5, -0.5) for o in (1.49, D) for g in (1.0, -1.0) if not gt_geom.same_deck(s * 2.0 + g * o, 0.0)}
+    assert {(0.5, 1.49, 1.0), (0.5, D, 1.0), (-0.5, 1.49, -1.0), (-0.5, D, -1.0)} <= hits, hits
+
+
+def check_deck_cache_keys_past() -> None:
+    """r6 Nit 6: the deck mask cache is keyed on the past too (the past-slope ground depends on it): the same pose with
+    a 100% past grade keeps the bar 2 m ahead at +2 m; then with a flat past (ground 0 there, 2 m off) it is dropped."""
+    lanes = PaintedLanes([_cross_bar(NORTH, 2.0, 2.0)])
+    pos = (0.0, 0.0, 0.25)
+    assert _ys(lanes.stop_lines_ahead(pos, NORTH, past=_past_along(NORTH, 1.0))) == [2.0]
+    assert _ys(lanes.stop_lines_ahead(pos, NORTH, past=_past_along(NORTH, 0.0))) == [], "cached deck mask reused"
+    assert _ys(lanes.stop_lines_ahead(pos, NORTH, past=_past_along(NORTH, 1.0))) == [2.0]
+
+
+def check_unknown_nearer_masks_target() -> None:
+    """r6 Fix 5: bars_unknown is read by the trainer join. label_stoplines rows -> attach_stop_lines: a row whose withheld
+    (bars_unknown) bar is nearer than its nearest kept bar gets mask 0 (the nearest stop line is not known); a withheld
+    bar farther than the kept one leaves the target; and the label_row of a real fallback scene round-trips."""
+    import tempfile
+
+    import label_stoplines
+    from python.train.intersection_labels import attach_stop_lines, stop_line_arrays, stop_line_target
+
+    kept = {"src": "stop_line", "y_m": 12.0, "x0": -2.0, "x1": 2.0, "valid": True}
+    near = dict(kept, y_m=6.0, valid=False, deck="unknown")
+    far = dict(kept, y_m=20.0, valid=False, deck="unknown")
+    v, m = stop_line_target([kept])
+    assert float(m[0]) == 1.0 and abs(float(v[0]) - 12.0) < 1e-6
+    v, m = stop_line_target([kept], [near])
+    assert float(m.sum()) == 0.0 and float(v.sum()) == 0.0, (v, m)
+    v, m = stop_line_target([kept], [far])
+    assert float(m[0]) == 1.0 and abs(float(v[0]) - 12.0) < 1e-6
+    v, m = stop_line_arrays({"bars": [kept], "bars_unknown": [near]})
+    assert float(m.sum()) == 0.0
+    # a real fallback row (no seed at the car, 100% past grade): bar at 2 m on the grade kept, a bar at R + 3 withheld
+    R = gt_geom.PAST_SLOPE_RANGE_M
+    lanes = PaintedLanes([_cross_bar(NORTH, 2.0, 2.0), _cross_bar(NORTH, R + 3.0, -2.0)])
+    row = label_stoplines.label_row(lanes, {"t": 1.0, "pos": [0.0, 0.0, 0.25], "dir": [0.0, 1.0, 0.0]},
+                                    past=_past_along(NORTH, 1.0))
+    assert _ys(row["bars"]) == [2.0] and _ys(row["bars_unknown"]) == [round(R + 3.0, 1)], row
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        recs = [row, {"t": 2.0, "bars": [kept], "bars_unknown": [near]}, {"t": 3.0, "bars": [kept], "bars_unknown": [far]}]
+        (root / "stoplines.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+        rows = [{"t": 1.0}, {"t": 2.0}, {"t": 3.0}]
+        counts = attach_stop_lines(rows, default_root=root)
+        got = [(float(r["stop_line_valid"][0]), round(float(r["stop_line"][0]), 1)) for r in rows]
+        assert got == [(1.0, 2.0), (0.0, 0.0), (1.0, 12.0)], got
+        assert counts["valid"] == 2 and counts["masked"] == 1, counts
 
 
 CHECKS = [
@@ -545,10 +725,17 @@ CHECKS = [
     check_real_clip000_grade_bars,
     check_label_stoplines_roads_flag,
     check_ground_helper_api,
+    check_ground_helper_nonfinite_unknown,
     check_stacked_roads_nearest_in_3d,
     check_deck_threshold_is_gt_geom,
     check_fallback_range_from_curvature,
+    check_fallback_range_clip005_crest,
     check_fallback_boundary_unknown_not_dropped,
+    check_fallback_never_guesses,
+    check_fallback_follows_heading,
+    check_fallback_deck_boundary,
+    check_deck_cache_keys_past,
+    check_unknown_nearer_masks_target,
 ]
 
 PROPS: list = []

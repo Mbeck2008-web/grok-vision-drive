@@ -204,8 +204,11 @@ class _Reference:
         dist, zf = pl._plan_foot(float(pos[0]), float(pos[1]), s)
         seed = np.flatnonzero(gt_geom.same_deck(zf, ground))
         best = np.full(n, np.inf)
-        # Seeds nearest first in 3D (#297 Fix 3): plan distance and height from the car's ground. The ca5cb5e plan-only
-        # order picked the other level at one real garage pose (89.0 m vs the car's own 91.29 m road, 3.2 m off).
+        # Seeds nearest first in 3D (#297 Fix 3): plan distance and height from the car's ground. At one of the 113
+        # real poses (-713.66, 752.20, 91.71) on spiral 894606 the plan-order reference differs: both pieces are the
+        # car's OWN road (91.29 m: behind the car on its own level, spiral node #15; 88.29 m: one lap down, ahead, #91).
+        # Plan order kept the road-arc-farther lap by a 0.07 m paint-arc tie; the 3D order keeps the road-arc-nearer
+        # piece (38.7 vs 39.4 m along the road; Skeptic r5 logs/garage_roadarc.txt).
         best[seed] = np.hypot(dist[seed], zf[seed] - ground) + np.where(dist[seed] <= pl.SEARCH_M, 0.0, pl._FAR_ARC_M)
         heap = [(float(best[k]), int(k)) for k in seed]
         heapq.heapify(heap)

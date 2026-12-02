@@ -34,9 +34,12 @@ class _SlowShm:
 
     def __init__(self, data: bytes) -> None:
         self._data = data
+        self.read_start = self.read_done = None  # perf_counter instants of the read
 
     def __buffer__(self, flags: int) -> memoryview:
+        self.read_start = time.perf_counter()
         time.sleep(DELAY_S)
+        self.read_done = time.perf_counter()  # the bytes are handed over right after this
         return memoryview(self._data)
 
 
@@ -85,17 +88,52 @@ def check_injected_delay_is_measured() -> None:
     print(f"injected {DELAY_S * 1e3:.0f} ms read: call_s {st['call_s'] * 1e3:.3f} ms")
 
 
-def check_pixels_are_the_pixels_read_in_the_window() -> None:
-    """The frame returned is a copy taken inside the window: a later write to the shared buffer cannot change it."""
-    shm = bytearray(b"\x10" * (64 * 48 * 4))
-    cam = _ViewCam(memoryview(shm))
+def check_stamps_are_taken_after_the_read() -> None:
+    """Ordering lock: ``pc_after`` / ``cap_hi`` (#299 stamps) are taken after the bytes were read.
+
+    A stamp taken before the copy would say "the pixels existed by then" while
+    they were still being read. The slow exporter logs when it handed its bytes
+    over; both stamps must be at or after that instant, and ``pc_before`` before the read began.
+    """
+    data = np.full((480, 640, 4), 7, np.uint8).tobytes()
+    collect._CAP_PREV.clear()
+    for tick in range(3):  # tick 0 = first read (cap_hi = pc_after); later ticks = changed/repeat brackets
+        shm = _SlowShm(bytes([tick + 1]) + data[1:])  # a different picture each tick (byte 0 is a colour byte)
+        cam = _ViewCam(shm)
+        _, stamps, reasons = collect._poll_cameras({"main": cam})
+        assert reasons == {}, reasons
+        st = stamps["main"]
+        assert shm.read_done is not None
+        assert st["pc_before"] <= shm.read_start, (tick, st, shm.read_start)
+        assert st["pc_after"] >= shm.read_done, (tick, "pc_after taken before the read finished", st, shm.read_done)
+        assert st["cap_hi"] >= shm.read_done, (tick, "cap_hi taken before the read finished", st, shm.read_done)
+        assert st["pc_after"] - st["pc_before"] >= 0.75 * DELAY_S, (tick, st)
+        assert abs((st["pc_after"] - st["pc_before"]) - st["call_s"]) < 1e-5, st
+
+
+def check_raw_is_a_snapshot() -> None:
+    """The reading handed on (GT depth/annotation) is a copy as of the read: a later write to the shared buffer cannot change it.
+
+    This is a snapshot, not a lock: a write DURING the copy is not prevented
+    (beamngpy's shared memory has no lock), so the window is narrowed, not closed.
+    """
+    n = 64 * 48
+    colour, depth = bytearray(b"\x10" * (n * 4)), bytearray(b"\x01" * (n * 4))
+
+    class _Cam3(_ViewCam):
+        def stream_raw(self) -> dict:
+            return {"colour": memoryview(colour), "depth": memoryview(depth)}
+
+    cam = _Cam3(None)
     cam.resolution = (64, 48)
-    frames, _, reasons = collect._poll_cameras({"main": cam})
-    assert reasons == {}, reasons
-    first = frames["main"].copy()
-    shm[:] = b"\x90" * len(shm)  # the game renders the next frame
-    assert np.array_equal(frames["main"], first)
-    assert int(frames["main"][0, 0, 0]) == 0x10
+    image, reason, raw = collect._read_camera("main", cam, {})
+    assert reason == "" and image is not None, reason
+    depth[:] = b"\x77" * len(depth)  # the game renders the next frame
+    colour[:] = b"\x90" * len(colour)
+    assert bytes(raw["depth"]) == b"\x01" * len(depth), "raw reading changed after the read returned"
+    assert int(image[0, 0, 0]) == 0x10, "image changed after the read returned"
+    got = collect._fetch_camera("main", _Cam3(None))
+    assert "colour" not in got["raw"] and "depth" in got["raw"], sorted(got["raw"])  # no second pixel copy kept to the end of the tick
 
 
 def check_non_buffers_pass_through() -> None:
@@ -109,7 +147,8 @@ def check_non_buffers_pass_through() -> None:
 def main() -> None:
     check_real_memoryview_read_is_inside_window()
     check_injected_delay_is_measured()
-    check_pixels_are_the_pixels_read_in_the_window()
+    check_stamps_are_taken_after_the_read()
+    check_raw_is_a_snapshot()
     check_non_buffers_pass_through()
     print("test_cam_read_time OK")
 

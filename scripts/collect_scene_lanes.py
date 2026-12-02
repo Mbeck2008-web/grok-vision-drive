@@ -4537,6 +4537,10 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
     """
     window: dict[str, Any] = {}
     image, reason, raw = _read_camera(cid, cam, window)
+    if image is not None and isinstance(raw, dict):
+        # The pixels are in ``image``; keep the rest of the reading (timestamp, depth,
+        # annotation) but not a second copy of the colour bytes until the tick ends.
+        raw = {k: v for k, v in raw.items() if k not in ("colour", "color", "image")}
     if image is not None and _CAPTURE_BRACKET["on"]:
         from python.data.capture_stamp import frame_sig
 

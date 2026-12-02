@@ -645,17 +645,30 @@ Shard build rules (audit O11 / O12 / O19; `occ_shards.recording_to_shards`):
   black); `train()` passes them to the net (`cam_drop` multiplies a random dropout on
   top). A sample missing a rig camera's age is an error; one with no `cam_age_s` at
   all (pre-stagger / synthetic) weighs every camera 1.
-- **Map ground on the ego's deck only.** The map layer is flat in the ego frame
-  (`MAP_GROUND_Z`, the car's own grade line). It is written only where the map road's
-  surface (dump z + `MAP_ROAD_Z_BIAS_M`, linear between vertices) lies in that layer's
-  voxel (`occ_map_labels.deck_roads`, called from `occ_shards.map_deck_roads`): drivable
-  inside such a road, other within `OTHER_REACH_M` (3 m) of its edge. Every other cell is
-  UNKNOWN: not written, neither drivable nor other. That covers a descent / crest ahead,
-  stairs, another deck, a road without z. Roads more than 4 m above / below the ego are
-  dropped first. This is the idea of the signal `on_ego_deck` (car grade line vs surface z)
-  with the voxel as tolerance, written fresh here and tighter (no grade / 6 m allowance:
-  a flat cell wrong by more than a voxel is the bug). `map_deck_roads` is the one seam for
-  #291's `gt_geom` ground helper (centreline z, then past-pose slope).
+- **Map ground at the image pose.** The map is world truth, so it is put in the ego
+  frame of the pose the car had when `main` was captured: `cams.main.cap_est` in the
+  clock the recorder declares in `cams.main.cap_clock` (`perf`: paired with the middle of
+  `ego.pc_before/pc_after`; `sim_state`: with `ego.sim_t`), interpolated between the two
+  adjacent pose reads of one drive that bracket it (`occ_shards.image_pose`). Never the
+  row pose, `row.t` or `cams.<cid>.t`, never a fitted lag, never extrapolated, never two
+  clocks joined. No stamp, an undeclared / other clock, a stamp outside its
+  `[cap_lo, cap_hi]`, no bracket, or a capture window over which the pose moves the
+  ground layer by more than half a voxel (`MAP_POSE_LAYER_TOL_M`): no map labels on that
+  sample (camera labels only; `meta.map_pose` names the reason). Clips recorded before
+  the capture stamp (all of them today, clip_000 included) therefore carry camera labels
+  only. `meta.map_pose_lag_s` is the row pose read minus the stamp.
+- **Map ground never contradicts the sample's own depth.** The layer is flat in the ego
+  frame (`MAP_GROUND_Z`). Its height is not a clip-fitted bias: each sample measures one
+  offset (camera surface minus map z) over the columns where its label cameras see road
+  in the ground voxel (`occ_map_labels.sample_offset`). A road is kept only if the image
+  supports it (`surface_deck_roads`): >= 4 agreeing road columns, and >= 80 % of its
+  evidence agreeing (evidence = camera-seen columns of the road, plus unseen ones where a
+  free camera ray went more than 0.15 m below the map surface); it is then clipped to the
+  stretch within 0.15 m of the measured surface, square ends, and each piece is checked
+  again. Then the map writes only columns no label camera sees and no free ray crossed
+  below the voxel (`unseen_only`), and `merge_targets` keeps every camera cell as the
+  camera labelled it. Everything else is UNKNOWN: not written, neither drivable nor
+  other. `map_deck_roads` stays the one seam for #291's `gt_geom` ground helper.
 
 ## Risks
 

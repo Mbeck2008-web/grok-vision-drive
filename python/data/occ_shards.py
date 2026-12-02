@@ -285,11 +285,139 @@ UNRELIABLE_DEPTH_CAMS = ("repeatL", "repeatR")
 MAP_RADIUS_M = 70.0
 MAP_DZ_MAX_M = 4.0
 MAP_GROUND_Z = 0.2  # ego-frame road surface the camera sees on a flat road: depth on clip000 puts it at ~+0.1 m (z cell 5)
-# The dump's road z is the road centre; in the ego frame the camera-seen surface is
-# this much higher (clip000 sem-road GT minus road z: median +0.16 m, p10..p90
-# +0.15..+0.18 on a flat frame, +0.17 on another). Used only to judge whether a road
-# is on the layer's deck, never to place a cell. PROPOSED, one clip.
-MAP_ROAD_Z_BIAS_M = 0.16
+# The map's height is NOT a clip-fitted bias (#298 r2 Fix 4): every sample measures its
+# own offset from its own camera surface (``occ_map_labels.surface_deck_roads``).
+
+# Image pose (#298 r2 Fix 1, room ruling): the map is a world-frame truth, so it is put in
+# the ego frame of the pose the car had when ``main`` was CAPTURED: the recorder's
+# ``cams.main.cap_est`` in the clock it declares in ``cams.main.cap_clock``, interpolated
+# between the two adjacent pose reads of one drive that bracket it, in the SAME clock
+# (``perf``: the middle of ``ego.pc_before/pc_after``; ``sim_state``: ``ego.sim_t``).
+# Never the row pose, never ``row.t`` / ``cams.<cid>.t``, never a fitted lag, never
+# extrapolated, never two clocks joined. Anything else fails closed: no map labels on
+# that sample (camera labels only, ``meta['map_pose']`` names the reason).
+STAMP_FIELDS = ("cap_est", "cap_lo", "cap_hi", "cap_unc_s", "cap_clock")
+STAMP_CLOCKS = ("perf", "sim_state")
+MAP_POSE_MAX_BRACKET_S = 0.5   # two pose reads further apart than this do not bracket a stamp
+MAP_POSE_SEARCH_ROWS = 6
+# The stamp is only known to [cap_lo, cap_hi]. If the pose over that window moves the
+# ground layer by more than half a voxel in z anywhere on the grid, the sample's map
+# layer could be a voxel off: skipped (UNKNOWN), never guessed.
+MAP_POSE_LAYER_TOL_M = 0.2
+
+
+def _fin(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        out = float(v)
+    except (TypeError, ValueError):
+        return None
+    return out if np.isfinite(out) else None
+
+
+def _pose_time(row: Mapping[str, Any], clock: str) -> float | None:
+    ego = row.get("ego") if isinstance(row.get("ego"), Mapping) else {}
+    if clock == "perf":
+        a, b = _fin(ego.get("pc_before")), _fin(ego.get("pc_after"))
+        return None if a is None or b is None or b < a else 0.5 * (a + b)
+    if clock == "sim_state":
+        return _fin(ego.get("sim_t"))
+    return None
+
+
+def _same_drive(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    from python.data.cam_hold import respawn_starts
+
+    ia, ib = a.get("i"), b.get("i")
+    if isinstance(ia, int) and isinstance(ib, int) and ib != ia + 1:
+        return False
+    return not respawn_starts(b, a)
+
+
+def _vec3(v: Any) -> np.ndarray | None:
+    if not isinstance(v, (list, tuple)) or len(v) != 3:
+        return None
+    out = [_fin(x) for x in v]
+    return None if any(x is None for x in out) else np.asarray(out, np.float64)
+
+
+def _pose_at(rows: Sequence[Mapping[str, Any]], k: int, t: float, clock: str) -> dict[str, Any] | None:
+    """Ego pose at ``t`` (in ``clock``), lerp pos / nlerp dir+up between two adjacent reads of one drive."""
+    lo = k
+    while lo > 0 and k - lo < MAP_POSE_SEARCH_ROWS and _same_drive(rows[lo - 1], rows[lo]):
+        lo -= 1
+    hi = k
+    while hi + 1 < len(rows) and hi - k < MAP_POSE_SEARCH_ROWS and _same_drive(rows[hi], rows[hi + 1]):
+        hi += 1
+    pairs = [(j, j) for j in range(lo, hi + 1) if _pose_time(rows[j], clock) == t]  # the stamp IS a pose read
+    for j, j1 in pairs + [(j, j + 1) for j in range(lo, hi)]:
+        ta, tb = _pose_time(rows[j], clock), _pose_time(rows[j1], clock)
+        if ta is None or tb is None or not (ta <= t <= tb) or tb - ta > MAP_POSE_MAX_BRACKET_S:
+            continue
+        ea, eb = rows[j]["ego"], rows[j1]["ego"]
+        pa, pb, da, db = _vec3(ea.get("pos")), _vec3(eb.get("pos")), _vec3(ea.get("dir")), _vec3(eb.get("dir"))
+        if pa is None or pb is None or da is None or db is None:
+            return None
+        w = 0.0 if tb == ta else (t - ta) / (tb - ta)
+        ua, ub = _vec3(ea.get("up")), _vec3(eb.get("up"))
+        ua = np.array([0.0, 0.0, 1.0]) if ua is None else ua
+        ub = np.array([0.0, 0.0, 1.0]) if ub is None else ub
+        d, u = da + w * (db - da), ua + w * (ub - ua)
+        if np.linalg.norm(d) < 1e-9 or np.linalg.norm(u) < 1e-9:
+            return None
+        return {"pos": (pa + w * (pb - pa)).tolist(), "dir": (d / np.linalg.norm(d)).tolist(),
+                "up": (u / np.linalg.norm(u)).tolist()}
+    return None
+
+
+def _layer_shift_z(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
+    """Max |z| change of the ground layer's grid points (corners + centre at MAP_GROUND_Z) between ego frames a and b."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+    from python.train.occ_labels import world_to_ego
+
+    xs, ys = (G.x_min, 0.0, G.x_max), (G.y_min, 0.0, G.y_max)
+    pa = np.array([[x, y, MAP_GROUND_Z] for x in xs for y in ys])
+    f = np.asarray(a["dir"], np.float64)
+    u = np.asarray(a["up"], np.float64)
+    r = np.cross(f, u)
+    r /= np.linalg.norm(r)
+    u = np.cross(r, f)
+    world = np.asarray(a["pos"], np.float64) + pa @ np.stack([r, f, u])
+    pb = world_to_ego(world, b["pos"], b["dir"], b["up"])
+    return float(np.abs(pb[:, 2] - pa[:, 2]).max())
+
+
+def image_pose(rows: Sequence[Mapping[str, Any]], k: int, cam: str = "main") -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """(ego pose at ``rows[k]``'s ``cam`` capture stamp, or None; info). See STAMP_FIELDS / STAMP_CLOCKS."""
+    cams = rows[k].get("cams") if isinstance(rows[k].get("cams"), Mapping) else {}
+    st = cams.get(cam) if isinstance(cams, Mapping) else None
+    st = st if isinstance(st, Mapping) else {}
+    if _fin(st.get("cap_est")) is None:
+        return None, {"map_pose": "no_cap_est"}
+    clock = st.get("cap_clock")
+    if clock not in STAMP_CLOCKS:
+        return None, {"map_pose": "clock_mismatch"}
+    est, c_lo, c_hi, unc = (_fin(st.get(f)) for f in ("cap_est", "cap_lo", "cap_hi", "cap_unc_s"))
+    if c_lo is None or c_hi is None or unc is None or unc < 0 or not (c_lo <= est <= c_hi):
+        return None, {"map_pose": "bad_bracket"}
+    ego = _pose_at(rows, k, est, clock)
+    if ego is None:
+        return None, {"map_pose": "no_bracket"}
+    info: dict[str, Any] = {"map_pose": f"stamped:{clock}", "map_cap_unc_s": unc}
+    t_row = _pose_time(rows[k], clock)
+    if t_row is not None:
+        info["map_pose_lag_s"] = round(t_row - est, 6)  # row pose read minus capture: what the row pose would be off by
+    shift = 0.0
+    for t in (c_lo, c_hi):
+        e2 = _pose_at(rows, k, t, clock)
+        if e2 is None:
+            return None, {"map_pose": "no_bracket_window"}
+        shift = max(shift, _layer_shift_z(ego, e2))
+    info["map_layer_shift_m"] = round(shift, 4)
+    if shift > MAP_POSE_LAYER_TOL_M:
+        return None, dict(info, map_pose="pose_uncertain")
+    return ego, info
 
 
 class RigError(ValueError):
@@ -411,19 +539,18 @@ def map_roads_near(polys: Sequence[Any], ego: Mapping[str, Any] | None) -> list[
     return out
 
 
-def map_deck_roads(roads: Sequence[Any]) -> list[Any]:
-    """The map roads that are on the ego's deck, i.e. whose surface sits in the flat ground layer.
+def map_deck_roads(roads: Sequence[Any], surface: Any) -> list[Any]:
+    """The map roads that are on the ego's deck, at the height THIS sample's camera sees.
 
-    The ONE seam for the map's height source: the ground layer is flat at
-    ``MAP_GROUND_Z`` and this says where that is true. A road off the layer (a
-    descent / crest ahead, a stairwell, a road without z) is not returned, so its
-    cells are UNKNOWN (not written), never drivable at a guess. #291's public
-    ``gt_geom`` ground helper (centreline z, then past-pose slope) replaces the body
-    here and nowhere else; this one needs no road height beyond the vertex z.
+    The ONE seam for the map's height source. Today: ``surface_deck_roads`` (each road's
+    offset and band from the sample's own ``camera_surface``; a piece the camera does not
+    support is not returned, so its cells are UNKNOWN, never drivable at a guess). #291's
+    public ``gt_geom`` ground helper (centreline z, then past-pose slope) replaces the
+    body here and nowhere else; the camera-support gate stays.
     """
-    from python.train.occ_map_labels import deck_roads
+    from python.train.occ_map_labels import surface_deck_roads
 
-    return deck_roads(roads, ground_z=MAP_GROUND_Z, z_bias_m=MAP_ROAD_Z_BIAS_M)
+    return surface_deck_roads(roads, surface, ground_z=MAP_GROUND_Z)
 
 
 def drop_free_in_labelled(free: Any, keys: Any) -> np.ndarray:
@@ -468,9 +595,13 @@ def recording_to_shards(
     * Labels use only the ``<cam>_depth`` / ``<cam>_sem`` planes recorded on that
       tick (a held plane is from another pose), minus ``label_skip_cams``. A
       tick with no plane is not written.
-    * ``map_labels``: the flat map ground layer (``occ_map_labels``) on the ego's
-      deck only (``map_deck_roads``): cells beside / on a road whose surface is in
-      the layer, else UNKNOWN (not written; neither drivable nor other). ``roads`` overrides the road dump resolved from the recording's
+    * ``map_labels``: the flat map ground layer (``occ_map_labels``), placed at the pose
+      of main's capture stamp (``image_pose``; no stamp / bad clock / no bracket /
+      pose uncertain over [cap_lo, cap_hi]: no map labels, ``meta['map_pose']`` says
+      why), on the ego's deck at the height the sample's own depth measures
+      (``map_deck_roads``), only on road pieces the camera supports, and only in
+      ground columns no label camera sees (the camera wins; ``merge_targets``).
+      Everything else is UNKNOWN (not written; neither drivable nor other). ``roads`` overrides the road dump resolved from the recording's
       map. ``meta['map_labels']`` is False when it cannot be built.
     """
     import logging
@@ -481,7 +612,7 @@ def recording_to_shards(
     from python.perception.occ_geometry import DEFAULT_GRID
     from python.sensors.cameras import CAM_IDS
     from python.train.occ_labels import build_occ_labels, vehicles_in_ego
-    from python.train.occ_map_labels import OTHER_REACH_M, build_map_labels, merge_targets
+    from python.train.occ_map_labels import OTHER_REACH_M, build_map_labels, camera_surface, merge_targets, unseen_only
     from python.train.sensor_aux import read_sem_classes
 
     log = logging.getLogger(__name__)
@@ -563,9 +694,16 @@ def recording_to_shards(
                     "recovery": is_recovery(row), "label_cams": list(lab.cams), "label_cams_skipped": list(skip),
                     "rig_source": rig_source, "cam_age_s": age_s, "cam_age_ticks": age_ticks,
                     "cams_black": black, "hold_cap_s": HOLD_CAP_S, "map_labels": False, "map_name": map_name}
-            near = map_roads_near(roads, row.get("ego")) if (map_labels and roads) else None
+            if map_labels and roads:
+                pose, pinfo = image_pose(rows, k)  # the pose at main's capture stamp, or None (fail closed)
+                meta.update(pinfo)
+                near = map_roads_near(roads, pose) if pose is not None else None
+            else:
+                near = None
             if near is not None:
-                ml = build_map_labels(map_deck_roads(near), ground_z=MAP_GROUND_Z, reach_m=OTHER_REACH_M)
+                surf = camera_surface({c: planes[c] for c in lab.cams}, geo, sem_classes=sem_classes, ground_z=MAP_GROUND_Z)
+                ml = unseen_only(build_map_labels(map_deck_roads(near, surf), ground_z=MAP_GROUND_Z, reach_m=OTHER_REACH_M,
+                                                   caps=False), surf)
                 cam_cols = np.unique(np.asarray(arrays["keys"], np.int64) // nz)
                 drv = ml.drivable_keys
                 arrays["keys"], arrays["cls"] = merge_targets(arrays["keys"], arrays["cls"], ml)

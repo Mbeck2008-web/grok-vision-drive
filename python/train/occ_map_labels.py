@@ -25,7 +25,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, PinholeCam, backproject
+from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, PinholeCam, backproject, pixel_rays
 from python.train.occ_labels import FAR_FRAC, world_to_ego
 
 DRIVABLE, OTHER = 1, 0
@@ -89,6 +89,22 @@ def _seg_dist(pts: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return best
 
 
+def _seg_dist_nocap(pts: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Like ``_seg_dist`` but a point counts only where it projects INSIDE a segment (no
+    round end caps): a clipped piece ends square, never a width/2 cap past its last vertex."""
+    best = np.full(pts.shape[0], np.inf)
+    for i in range(0, a.shape[0], 64):
+        aa, bb = a[i:i + 64], b[i:i + 64]
+        d = bb - aa
+        L2 = np.maximum((d ** 2).sum(-1), 1e-12)
+        t = ((pts[:, None, :] - aa[None]) * d[None]).sum(-1) / L2[None]
+        q = aa[None] + np.clip(t, 0.0, 1.0)[..., None] * d[None]
+        dist = np.sqrt(((pts[:, None, :] - q) ** 2).sum(-1))
+        dist = np.where((t >= 0.0) & (t <= 1.0), dist, np.inf)
+        best = np.minimum(best, dist.min(1))
+    return best
+
+
 def _ground_layer(grid: OccGrid) -> np.ndarray:
     v = float(grid.voxel_m)
     nx, ny, _ = grid.shape
@@ -102,7 +118,7 @@ OTHER_REACH_M = 3.0
 
 
 def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground_z: float = 0.2,
-               z_bias_m: float = 0.0) -> list[MapRoad]:
+               z_bias_m: float = 0.0, band: tuple[float, float] | None = None) -> list[MapRoad]:
     """The pieces of ``roads`` that are on the car's deck: surface inside the ground layer's voxel.
 
     The ground layer is written at ``ground_z`` (the ego frame follows the car's
@@ -118,10 +134,13 @@ def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground
     by at most one voxel, so no allowance (grade, 6 m cap) is granted. It writes no
     height: the one place for a better source (road-network centreline z, past-pose
     slope, #291's ``gt_geom`` helper) is its caller, ``occ_shards.map_deck_roads``.
+    ``band=(lo, hi)``: a narrower surface band inside that voxel (``surface_deck_roads``).
     """
     gk = int(np.floor((ground_z - grid.z_min) / grid.voxel_m))
     lo = grid.z_min + gk * grid.voxel_m
     hi = lo + grid.voxel_m
+    if band is not None:
+        lo, hi = max(lo, float(band[0])), min(hi, float(band[1]))
     bias = float(z_bias_m)
     out: list[MapRoad] = []
     for r in roads:
@@ -167,13 +186,15 @@ def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground
 
 
 def build_map_labels(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground_z: float = 0.2,
-                     reach_m: float | None = None) -> MapLabels:
+                     reach_m: float | None = None, caps: bool = True) -> MapLabels:
     """Ground-layer drivable / other + edge points (ego frame).
 
     ``reach_m=None``: the flat layer over the WHOLE grid (``roads`` are trusted to
     sit on it). ``reach_m=r``: only cells within ``r`` of a road's edge are written
     (drivable inside the road, other beside it); every other cell is UNKNOWN (not
     written, neither drivable nor other). Pass the on-deck pieces (``deck_roads``).
+    ``caps=False``: a piece ends square at its end vertices (a clipped piece's surface is
+    only known up to its ends; a round width/2 cap would run past them).
     """
     xy, ix, iy = _ground_layer(grid)
     gk = int(np.clip(np.floor((ground_z - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1))
@@ -187,7 +208,7 @@ def build_map_labels(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, 
         near = (xy[:, 0] >= lo[0]) & (xy[:, 0] <= hi[0]) & (xy[:, 1] >= lo[1]) & (xy[:, 1] <= hi[1])
         if near.any():
             idx = np.flatnonzero(near)
-            d = _seg_dist(xy[idx], a, b)
+            d = _seg_dist(xy[idx], a, b) if caps else _seg_dist_nocap(xy[idx], a, b)
             drv[idx[d <= r.width_m / 2.0]] = True
             if reach_m is not None:
                 known[idx[d <= r.width_m / 2.0 + pad]] = True
@@ -257,17 +278,282 @@ def visible_keys(planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str
     return np.unique(np.concatenate(out)) if out else np.zeros(0, np.int64)
 
 
-def merge_targets(cam_keys: np.ndarray, cam_cls: np.ndarray, ml: MapLabels) -> tuple[np.ndarray, np.ndarray]:
-    """Camera hits + map ground layer over the whole grid. On the ground layer the
-    map class wins, except a vehicle cell (traffic box / vehicle hit) stays vehicle."""
-    from python.train.occ_labels import OCC_CLASSES
+# --- camera-consistency gate (#298 r3): the map ground layer never contradicts the sample's own depth ---
+# Declared tolerances (not fitted to a clip):
+SUPPORT_MIN_COLS = 4     # a road piece needs at least this many columns where the camera sees its road in the layer
+SUPPORT_FRAC = 0.8       # ... and that many of ALL the piece's camera-seen columns (else the image disagrees with it)
+SURF_TOL_M = 0.15        # unseen stretches only where the map surface stays this close to the camera-measured one
+SURF_PCTL = 10           # a column's surface = the 10th percentile z of its non-vehicle hits (the lowest solid seen)
 
-    veh = OCC_CLASSES.index("vehicle")
+
+@dataclass
+class CamSurface:
+    """What this sample's own depth says about each ground column (ego frame, at the image)."""
+    cols: np.ndarray   # sorted int64 column ids (ix * ny + iy) with a non-vehicle hit
+    z: np.ndarray      # surface z per column (SURF_PCTL of its non-vehicle hits)
+    road: np.ndarray   # bool: surface in the ground voxel AND the hits in that voxel are mostly road
+    xy: np.ndarray     # (n, 2) column centres
+    lo: float = 0.0    # the ground voxel's z bounds
+    hi: float = 0.0
+    free_cols: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))  # sorted columns a free ray crossed below hi
+    free_z: np.ndarray = field(default_factory=lambda: np.zeros(0))               # lowest z a free ray reached in each
+
+
+FREE_STRIDE = 2          # every 2nd label pixel also casts its free run (a gate, not a label)
+FREE_STEP_M = 0.2        # free-run sample spacing in plan (half a voxel)
+
+
+def _free_low(cam: PinholeCam, us: np.ndarray, vs: np.ndarray, dm: np.ndarray, grid: OccGrid, hi_z: float) -> np.ndarray:
+    """(n, 2) [column id, z] samples of camera rays in FREE space (from the lens to FREE_MARGIN_M
+    before the hit; sky / far rays to the grid edge) where the ray is below ``hi_z``: a ray that
+    passes there proves there is no ground above that z in that column."""
+    from python.train.occ_labels import FREE_MARGIN_M, _box_exit, _ego_clear
+
+    ok = dm > 0.0
+    if not ok.any():
+        return np.zeros((0, 2))
+    us, vs, dm = us[ok], vs[ok], dm[ok]
+    rays = pixel_rays(cam, us, vs)
+    o = np.asarray(cam.pos, np.float64)
+    L = np.linalg.norm(rays, axis=1)
+    hit = dm < FAR_FRAC * cam.far_m
+    t_end = np.minimum(np.where(hit, dm - FREE_MARGIN_M / L, np.inf), _box_exit(o, rays, grid))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t_hi = np.where(rays[:, 2] < 0, (hi_z - o[2]) / rays[:, 2], np.inf)  # below hi_z from here on (descending rays)
+    t0 = np.maximum(np.maximum(t_hi, cam.near_m), 0.0)
+    sel = t_end > t0
+    if not sel.any():
+        return np.zeros((0, 2))
+    rays, t0, t_end = rays[sel], t0[sel], t_end[sel]
+    dt = FREE_STEP_M / np.maximum(np.hypot(rays[:, 0], rays[:, 1]), 1e-6)
+    n = np.minimum(np.ceil((t_end - t0) / dt).astype(np.int64) + 1, 4096)
+    ridx = np.repeat(np.arange(n.size), n)
+    k = np.arange(ridx.size) - np.repeat(np.cumsum(n) - n, n)
+    t = np.minimum(t0[ridx] + k * dt[ridx], t_end[ridx])
+    pts = o + rays[ridx] * t[:, None]
+    keep = grid.inside(pts) & ~_ego_clear(pts)
+    pts = pts[keep]
+    cell = grid.cell_of(pts)
+    return np.stack([(cell[:, 0] * grid.shape[1] + cell[:, 1]).astype(np.float64), pts[:, 2]], 1)
+
+
+def camera_surface(planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str, PinholeCam], *,
+                   sem_classes: Mapping[str, Any] | None = None, grid: OccGrid = DEFAULT_GRID,
+                   ground_z: float = 0.2, stride: int | None = None) -> CamSurface:
+    """Per ground column, the surface the label cameras' depth sees, with the pixel set
+    ``build_occ_labels`` uses (same stride / centre offset / ego clear), so a "seen"
+    column here is a column the camera labels have a hit in. Vehicles are not ground."""
+    from python.train.occ_labels import OCC_CLASSES, PIXEL_STRIDE, _ego_clear, class_lut
+
+    lut = class_lut(sem_classes)
+    veh, drv = OCC_CLASSES.index("vehicle"), OCC_CLASSES.index("drivable")
+    s = max(1, int(PIXEL_STRIDE if stride is None else stride))
+    gk0 = int(np.clip(np.floor((ground_z - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1))
+    hi_z = grid.z_min + (gk0 + 1) * grid.voxel_m
+    pts_l, cls_l, free_l = [], [], []
+    for cid, (depth_cm, sem) in planes.items():
+        cam = cams[cid]
+        d = np.asarray(depth_cm)
+        if (d.shape[1], d.shape[0]) != (cam.width, cam.height):
+            cam = cam.scaled(max(d.shape))
+        vs, us = np.mgrid[s // 2: d.shape[0]: s, s // 2: d.shape[1]: s]
+        us, vs = us.reshape(-1), vs.reshape(-1)
+        dm = d[vs, us].astype(np.float64) / 100.0
+        hit = (dm > 0.0) & (dm < FAR_FRAC * cam.far_m)
+        p = backproject(cam, dm[hit], us[hit], vs[hit])
+        keep = grid.inside(p) & ~_ego_clear(p)
+        c = lut[np.asarray(sem)[vs[hit], us[hit]]][keep] if sem is not None else np.zeros(int(keep.sum()), np.uint8)
+        pts_l.append(p[keep])
+        cls_l.append(c)
+        fr = _free_low(cam, us[::FREE_STRIDE], vs[::FREE_STRIDE], dm[::FREE_STRIDE], grid, hi_z)
+        if fr.size:
+            free_l.append(fr)
+    gk = int(np.clip(np.floor((ground_z - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1))
+    lo = grid.z_min + gk * grid.voxel_m
+    hi = lo + grid.voxel_m
+    if free_l:
+        fr = np.concatenate(free_l)
+        o = np.lexsort((fr[:, 1], fr[:, 0]))
+        fc, fz = fr[o, 0].astype(np.int64), fr[o, 1]
+        fcols, fst = np.unique(fc, return_index=True)
+        fzmin = fz[fst]
+    else:
+        fcols, fzmin = np.zeros(0, np.int64), np.zeros(0)
+    empty = CamSurface(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, bool), np.zeros((0, 2)), lo, hi, fcols, fzmin)
+    if not pts_l:
+        return empty
+    p, c = np.concatenate(pts_l), np.concatenate(cls_l)
+    nv = c != veh
+    p, c = p[nv], c[nv]
+    if not p.shape[0]:
+        return empty
+    cell = grid.cell_of(p)
+    col = cell[:, 0] * grid.shape[1] + cell[:, 1]
+    o = np.lexsort((p[:, 2], col))
+    col, z, c, iz = col[o], p[o, 2], c[o], cell[o, 2]
+    u, st = np.unique(col, return_index=True)
+    n = np.diff(np.r_[st, col.size])
+    q = st + (SURF_PCTL / 100.0) * (n - 1)          # linear percentile on the sorted z of each column
+    f = np.floor(q).astype(np.int64)
+    zs = z[f] + (q - f) * (z[np.minimum(f + 1, st + n - 1)] - z[f])
+    at = iz == gk
+    n_at = np.add.reduceat(at.astype(np.int64), st)
+    n_rd = np.add.reduceat((at & (c == drv)).astype(np.int64), st)
+    road = (zs >= lo) & (zs < hi) & (n_at > 0) & (2 * n_rd >= n_at)
+    v = float(grid.voxel_m)
+    xy = np.stack([grid.x_min + (u // grid.shape[1] + 0.5) * v, grid.y_min + (u % grid.shape[1] + 0.5) * v], 1)
+    return CamSurface(u.astype(np.int64), zs, road, xy, lo, hi, fcols, fzmin)
+
+
+def _seg_nearest_z(pts: np.ndarray, xy: np.ndarray, z: np.ndarray, closed: bool) -> tuple[np.ndarray, np.ndarray]:
+    """(distance, road z) of each point at its nearest centreline point (z linear along the segment)."""
+    if closed:
+        xy, z = np.concatenate([xy, xy[:1]]), np.concatenate([z, z[:1]])
+    a, b, za, zb = xy[:-1], xy[1:], z[:-1], z[1:]
+    best = np.full(pts.shape[0], np.inf)
+    bz = np.full(pts.shape[0], np.nan)
+    for i in range(0, a.shape[0], 64):
+        aa, bb = a[i:i + 64], b[i:i + 64]
+        d = bb - aa
+        L2 = np.maximum((d ** 2).sum(-1), 1e-12)
+        t = np.clip(((pts[:, None, :] - aa[None]) * d[None]).sum(-1) / L2[None], 0.0, 1.0)
+        q = aa[None] + t[..., None] * d[None]
+        dist = np.sqrt(((pts[:, None, :] - q) ** 2).sum(-1))
+        j = dist.argmin(1)
+        dj = dist[np.arange(pts.shape[0]), j]
+        zj = za[i:i + 64][j] + t[np.arange(pts.shape[0]), j] * (zb[i:i + 64][j] - za[i:i + 64][j])
+        better = dj < best
+        best[better], bz[better] = dj[better], zj[better]
+    return best, bz
+
+
+def _in_road(xy: np.ndarray, r: MapRoad) -> np.ndarray:
+    """Indices of the plan points ``xy`` inside road ``r`` (centre within width/2, no end caps)."""
+    if not xy.shape[0]:
+        return np.zeros(0, np.int64)
+    a, b = _segments(r)
+    lo = np.minimum(a, b).min(0) - r.width_m
+    hi = np.maximum(a, b).max(0) + r.width_m
+    idx = np.flatnonzero((xy[:, 0] >= lo[0]) & (xy[:, 0] <= hi[0]) & (xy[:, 1] >= lo[1]) & (xy[:, 1] <= hi[1]))
+    if not idx.size:
+        return idx
+    return idx[_seg_dist_nocap(xy[idx], a, b) <= r.width_m / 2.0]
+
+
+def _col_xy(cols: np.ndarray, grid: OccGrid = DEFAULT_GRID) -> np.ndarray:
+    v = float(grid.voxel_m)
+    return np.stack([grid.x_min + (cols // grid.shape[1] + 0.5) * v, grid.y_min + (cols % grid.shape[1] + 0.5) * v], 1)
+
+
+def _footprint(surf: CamSurface, r: MapRoad) -> np.ndarray:
+    """Indices into ``surf`` of the camera-seen columns inside road ``r``."""
+    return _in_road(surf.xy, r)
+
+
+def _agree(surf: CamSurface, idx: np.ndarray, r: MapRoad, off: float) -> tuple[int, int, int]:
+    """Over road ``r`` moved by ``off``: (agree, support, evidence).
+
+    A camera-SEEN column of the road AGREES when its surface is within ``SURF_TOL_M`` of the
+    map surface (z + off): on the layer, below it on a descent, above it on a climb. SUPPORT
+    = agreeing columns that show road in the ground voxel. EVIDENCE = seen columns plus the
+    unseen columns of the road where a FREE camera ray passed more than ``SURF_TOL_M`` below
+    the map surface (a crest the map does not have: the ray went where the map says ground)."""
+    xy, z = np.asarray(r.xy, np.float64), np.asarray(r.z, np.float64)
+    n_ag = n_sup = 0
+    if idx.size:
+        _, rz = _seg_nearest_z(surf.xy[idx], xy, z, r.closed)
+        ag = np.abs(surf.z[idx] - (rz + off)) <= SURF_TOL_M  # NaN map z never agrees
+        n_ag, n_sup = int(ag.sum()), int((ag & surf.road[idx]).sum())
+    n_contra = 0
+    if surf.free_cols.size:
+        fu = ~np.isin(surf.free_cols, surf.cols)
+        fcols, fz = surf.free_cols[fu], surf.free_z[fu]
+        fi = _in_road(_col_xy(fcols), r)
+        if fi.size:
+            _, fz_map = _seg_nearest_z(_col_xy(fcols[fi]), xy, z, r.closed)
+            n_contra = int((fz[fi] < fz_map + off - SURF_TOL_M).sum())
+    return n_ag, n_sup, int(idx.size) + n_contra
+
+
+def _supported(n_agree: int, n_support: int, n_evidence: int) -> bool:
+    return n_support >= SUPPORT_MIN_COLS and n_agree >= SUPPORT_FRAC * n_evidence
+
+
+def sample_offset(roads: Sequence[MapRoad], surf: CamSurface) -> tuple[float, float, int] | None:
+    """THIS sample's map-height offset, from its own depth: (offset, surface z, columns) or None.
+
+    Over every column where the camera sees road in the ground voxel inside a map road:
+    ``offset`` = median(camera surface z - map z), ``surface z`` = median camera surface z.
+    One value per sample (the dump's z is one surface; two roads that need different
+    offsets are not both this deck). None with fewer than ``SUPPORT_MIN_COLS`` columns."""
+    res, zs = [], []
+    for r in roads:
+        if r.z is None:
+            continue
+        idx = _footprint(surf, r)
+        sup = idx[surf.road[idx]]
+        if not sup.size:
+            continue
+        _, rz = _seg_nearest_z(surf.xy[sup], np.asarray(r.xy, np.float64), np.asarray(r.z, np.float64), r.closed)
+        ok = np.isfinite(rz)
+        res.append(surf.z[sup][ok] - rz[ok])
+        zs.append(surf.z[sup][ok])
+    n = int(sum(x.size for x in res))
+    if n < SUPPORT_MIN_COLS:
+        return None
+    return float(np.median(np.concatenate(res))), float(np.median(np.concatenate(zs))), n
+
+
+def surface_deck_roads(roads: Sequence[MapRoad], surf: CamSurface, *, grid: OccGrid = DEFAULT_GRID,
+                       ground_z: float = 0.2) -> list[MapRoad]:
+    """On-deck road pieces whose height comes from THIS sample's camera surface, not a constant.
+
+    The map z is moved by the sample's own offset (``sample_offset``). A seen column of a
+    road AGREES when its camera surface is within ``SURF_TOL_M`` of the moved map surface.
+    A road must be supported: ``SUPPORT_MIN_COLS`` agreeing road-in-layer columns, and
+    ``SUPPORT_FRAC`` of ALL its camera-seen columns agreeing; else the image contradicts
+    the map there (wrong deck, wall top, crest the map does not have) and it is dropped.
+    The moved road is clipped (``deck_roads``) to the band ``s +- SURF_TOL_M`` (s = the
+    camera-measured surface) inside the voxel, and each piece must be supported again
+    on its own seen columns. Never seen, seen as wall / air / not road, or no z:
+    dropped, its cells stay UNKNOWN."""
+    got = sample_offset(roads, surf)
+    if got is None:
+        return []
+    off, s0, _ = got
+    out: list[MapRoad] = []
+    for r in roads:
+        if r.z is None or not _supported(*_agree(surf, _footprint(surf, r), r, off)):
+            continue
+        moved = MapRoad(np.asarray(r.xy, np.float64), r.width_m, np.asarray(r.z, np.float64) + off, r.closed)
+        for piece in deck_roads([moved], grid=grid, ground_z=ground_z, band=(s0 - SURF_TOL_M, s0 + SURF_TOL_M)):
+            if _supported(*_agree(surf, _footprint(surf, piece), piece, 0.0)):
+                out.append(piece)
+    return out
+
+
+def unseen_only(ml: MapLabels, surf: CamSurface, *, grid: OccGrid = DEFAULT_GRID) -> MapLabels:
+    """The map writes only ground columns the cameras do not contradict or already label:
+    in a SEEN column the sample's own depth+sem labels are the truth (the map adds nothing,
+    drivable or other); in a column a FREE ray crossed below the ground voxel, there is no
+    ground in that voxel (the map's cell would be air): dropped too."""
+    nz = grid.shape[2]
+    col = ml.keys // nz
+    keep = ~np.isin(col, surf.cols)
+    if surf.free_cols.size:
+        low = surf.free_cols[surf.free_z < surf.lo]
+        keep &= ~np.isin(col, low)
+    return MapLabels(ml.keys[keep], ml.cls[keep], ml.edges, ml.ground_k)
+
+
+def merge_targets(cam_keys: np.ndarray, cam_cls: np.ndarray, ml: MapLabels) -> tuple[np.ndarray, np.ndarray]:
+    """Camera hits + map ground layer. The camera wins: every camera-labelled cell keeps
+    its camera class (road, other or vehicle); the map adds only cells the camera did
+    not label. The map never turns a camera cell into another class (#298 r2 Fix 2)."""
     cam_keys = np.asarray(cam_keys, np.int64)
     cam_cls = np.asarray(cam_cls, np.uint8)
-    keep = ~np.isin(cam_keys, ml.keys) | (cam_cls == veh)
-    mk = ~np.isin(ml.keys, cam_keys[cam_cls == veh])
-    keys = np.concatenate([cam_keys[keep], ml.keys[mk]])
-    cls = np.concatenate([cam_cls[keep], ml.cls[mk]])
-    o = np.argsort(keys)
+    mk = ~np.isin(ml.keys, cam_keys)
+    keys = np.concatenate([cam_keys, ml.keys[mk]])
+    cls = np.concatenate([cam_cls, ml.cls[mk]])
+    o = np.argsort(keys, kind="stable")
     return keys[o], cls[o]

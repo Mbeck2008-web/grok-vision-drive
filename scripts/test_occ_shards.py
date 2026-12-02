@@ -187,12 +187,15 @@ STAGGER = {"main": 1, "narrow": 1, "wide": 1, "pillarL": 3, "pillarR": 3, "repea
 
 
 def _write_rec(rec: Path, cams: dict, ticks: int, *, every=None, ego=None, dt=0.2, start=None, shift=None, row_extra=None,
-               cameras_json: bool = False) -> None:
+               cameras_json: bool = False, stamp: bool = True, renderer=None) -> None:
     """Loose-frame recording. ``every[cam]``: that cam (RGB + depth + sem) lands on ticks i % n == 0.
     ``start[cam]``: the cam has no frame before that tick. ``shift[(cam, i)]``: that frame is stamped that many
     seconds after its tick (look-ahead). ``row_extra(i)``: extra state.jsonl keys (session, recover, ...).
-    The RGB of tick i is the rendered frame + i, so a held frame is identifiable."""
-    base = {cid: render(cam) for cid, cam in cams.items()}
+    The RGB of tick i is the rendered frame + i, so a held frame is identifiable.
+    ``stamp``: rows carry the recorder's capture-stamp contract (``ego.pc_before/pc_after`` and
+    ``cams.main.cap_est/cap_lo/cap_hi/cap_unc_s/cap_clock='perf'``), main captured at this row's
+    pose read (no lag, no uncertainty)."""
+    base = {cid: (renderer or render)(cam) for cid, cam in cams.items()}
     rows = []
     for i in range(ticks):
         files = {}
@@ -206,6 +209,10 @@ def _write_rec(rec: Path, cams: dict, ticks: int, *, every=None, ego=None, dt=0.
                 cv2.imwrite(str(rec / rel), arr)
                 files[f"{cid}{kind}"] = {"file": rel, "t": 100.0 + dt * i + (shift or {}).get((cid, i), 0.0)}
         row = {"i": i, "t": 100.0 + dt * i, "cams": files, "ego": ego if ego is not None else {"pos": [0, 0, 0], "dir": [0, 1, 0]}}
+        if stamp and isinstance(row["ego"], dict) and "main" in files:
+            pc = 500.0 + dt * i
+            row["ego"] = dict(row["ego"], pc_before=pc - 0.001, pc_after=pc + 0.001)
+            files["main"].update(cap_est=pc, cap_lo=pc, cap_hi=pc, cap_unc_s=0.0, cap_clock="perf")
         row.update(row_extra(i) if row_extra else {})
         rows.append(row)
     (rec / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -444,11 +451,62 @@ def _poly(xy, z, width=7.0):
 EGO0 = {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}
 
 
-def _map_shards(tmp: Path, name: str, roads, *, ticks: int = 1, cams=("main", "narrow", "wide")):
-    """One-tick recording of the synthetic scene (flat ground at ego z 0.2) built with ``roads`` and without the map."""
+def _ego_rot(pose) -> np.ndarray:
+    f = np.asarray(pose["dir"], np.float64)
+    u = np.asarray(pose.get("up") or (0.0, 0.0, 1.0), np.float64)
+    r = np.cross(f, u)
+    r /= np.linalg.norm(r)
+    return np.stack([r, f / np.linalg.norm(f), np.cross(r, f / np.linalg.norm(f))])
+
+
+def _render_world(cam, pose=None, prof=((-1e3, 0.2), (1e3, 0.2)), *, wall=None, road_x=None):
+    """(depth_cm, sem, bgr) of a world ground ``z = prof(y)`` (piecewise linear, flat past its ends), ASPHALT
+    (GRASS outside ``road_x`` = (x0, x1)), plus an optional ``wall`` box (lo, hi) in the WORLD frame (GRASS: a
+    non-road solid), seen by ``cam`` (ego frame) from ego ``pose`` (None: ego frame = world)."""
+    from python.perception.occ_geometry import pixel_rays
+    from synthetic_occ import SEM_GRASS, SEM_GROUND, SEM_SKY, _box_hit
+
+    vs, us = np.mgrid[0:cam.height, 0:cam.width]
+    d = pixel_rays(cam, us.reshape(-1), vs.reshape(-1))
+    o = np.asarray(cam.pos, np.float64)
+    if pose is not None:
+        R = _ego_rot(pose)
+        o, d = np.asarray(pose["pos"], np.float64) + o @ R, d @ R
+    P = np.asarray(prof, np.float64)
+    P = np.concatenate([[[-1e4, P[0, 1]]], P, [[1e4, P[-1, 1]]]])
+    t = np.full(d.shape[0], np.inf)
+    for (ya, za), (yb, zb) in zip(P[:-1], P[1:]):
+        sl = (zb - za) / (yb - ya)
+        den = d[:, 2] - sl * d[:, 1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tt = (za + sl * (o[1] - ya) - o[2]) / den
+        y = o[1] + tt * d[:, 1]
+        ok = np.isfinite(tt) & (tt > 0) & (y >= ya) & (y <= yb)
+        t = np.where(ok & (tt < t), tt, t)
+    sem = np.full(d.shape[0], SEM_GROUND, np.int64)
+    if wall is not None:
+        tw = _box_hit(o[None, :], d, wall[0], wall[1])
+        sem = np.where(tw < t, SEM_GRASS, sem)
+        t = np.minimum(t, tw)
+    p = o + d * np.where(np.isfinite(t), t, 0.0)[:, None]
+    if road_x is not None:
+        sem = np.where((sem == SEM_GROUND) & ((p[:, 0] < road_x[0]) | (p[:, 0] > road_x[1])), SEM_GRASS, sem)
+    sky = ~np.isfinite(t) | (t >= cam.far_m)
+    sem = np.where(sky, SEM_SKY, sem)
+    cm = np.clip(np.rint(np.where(sky, cam.far_m, t) * 100.0), 0, 65535).astype(np.uint16)
+    bgr = np.zeros((d.shape[0], 3), np.uint8)
+    bgr[sem == SEM_GROUND] = (90, 90, 90)
+    bgr[sem == SEM_GRASS] = (40, 140, 40)
+    bgr[sky] = (230, 180, 120)
+    shape = (cam.height, cam.width)
+    return cm.reshape(shape), sem.astype(np.uint8).reshape(shape), bgr.reshape(shape + (3,))
+
+
+def _map_shards(tmp: Path, name: str, roads, *, ticks: int = 1, cams=("main", "narrow", "wide"), renderer=None):
+    """One-tick recording of the synthetic scene (flat ground at ego z 0.2, or ``renderer``) built with ``roads`` and without the map."""
     cfg = _small_cfg()
     rec = tmp / name
-    _write_rec(rec, {c.cam_id: c for c in rig_cams(cfg) if c.cam_id in cams}, ticks, ego=EGO0, cameras_json=True)
+    _write_rec(rec, {c.cam_id: c for c in rig_cams(cfg) if c.cam_id in cams}, ticks, ego=EGO0, cameras_json=True, renderer=renderer)
     on = OccShardDataset(recording_to_shards(rec, tmp / f"{name}_map", cfg, rgb_cams=["main"], roads=roads))
     off = OccShardDataset(recording_to_shards(rec, tmp / f"{name}_cam", cfg, rgb_cams=["main"], map_labels=False))
     return on, off
@@ -458,7 +516,6 @@ def check_map_ground(tmp: Path) -> None:
     """O19: the flat map ground layer is written on the ego's deck only; off-deck / unknown-height cells are UNKNOWN."""
     from python.data.occ_shards import map_roads_near
 
-    MAP_ROAD_Z_BIAS_M = getattr(occ_shards, "MAP_ROAD_Z_BIAS_M", 0.16)
     from python.perception.occ_geometry import DEFAULT_GRID as G
     from python.train.occ_labels import OCC_CLASSES
 
@@ -467,13 +524,14 @@ def check_map_ground(tmp: Path) -> None:
     ys = np.arange(-20.0, 61.0, 5.0)
     zs = np.where(ys <= 15.0, 0.0, -(0.4 + 1.5 * (ys - 15.0) / 40.0))
     zs[ys == 15.0] = -0.4
-    on, off = _map_shards(tmp, "downhill", [_poly([(0, y) for y in ys], zs)])
+    # the camera sees the same descent (the ego frame's ground is 0.2 above the road z, as in the flat scene)
+    on, off = _map_shards(tmp, "downhill", [_poly([(0, y) for y in ys], zs)], renderer=lambda cam: _render_world(cam, prof=list(zip(ys, zs + 0.2))))
     s, c = on[0], off[0]
     new = ~np.isin(s["keys"], c["keys"])
     ctr = G.centers_of_keys(s["keys"])
     mapd = (s["cls"] == drv) & new
     assert mapd.sum() > 100, f"the flat part of the road must still be labelled: {int(mapd.sum())}"
-    # the road surface (z + bias) leaves the layer voxel at y = 12 (z -0.16 at y 12, -0.4 at y 15): the piece ends there, plus its end cap
+    # the measured surface (0.2) +- SURF_TOL_M (0.15) is left at z -0.15 (y 11.9): the piece ends there, plus its end cap
     assert ctr[new, 1].max() <= 12.0 + 3.5 + 3.0 + G.voxel_m, f"map cell at y={ctr[new, 1].max():.1f}: past the deck (the road is 0.4-1.9 m below the layer from y 15)"
     assert not (mapd & (ctr[:, 1] > 12.0 + 3.5 + G.voxel_m)).any(), "map-drivable cells on the descent (air over the road)"
     assert (mapd & (ctr[:, 1] > 8.0)).any(), "the stretch of the road still in the layer (y <= 12) is labelled, not dropped with its far vertex"
@@ -485,9 +543,11 @@ def check_map_ground(tmp: Path) -> None:
     assert (flat.cls == 1).any() and (G.centers_of_keys(flat.drivable_keys)[:, 1] > 40.0).any(), "precondition: the flat layer labels the descent"
     assert s["meta"]["map_unknown_cells"] + s["meta"]["map_cells"] == G.shape[0] * G.shape[1] and s["meta"]["map_unknown_cells"] > 0
     on.close(); off.close()
-    # (2) a 5.7 deg climb (10 %): only the stretch whose surface is in the layer's voxel (y -1.6..2.4) is labelled, at the layer cell
+    # (2) flat, then a 5.7 deg climb (10 %) from y 3, seen by the camera: the road is labelled up to where its surface
+    # leaves the measured one by SURF_TOL_M (0.15 m: y 4.5), at the layer cell; beside it OTHER within reach
     cy = np.arange(-20.0, 36.0, 1.0)
-    on, off = _map_shards(tmp, "slope", [_poly([(0, y) for y in cy], 0.1 * cy)])
+    cz = np.where(cy <= 3.0, 0.0, 0.1 * (cy - 3.0))
+    on, off = _map_shards(tmp, "slope", [_poly([(0, y) for y in cy], cz)], renderer=lambda cam: _render_world(cam, prof=list(zip(cy, cz + 0.2))))
     s, c = on[0], off[0]
     cells = G.cell_of_key(s["keys"])
     ctr = G.centers_of_keys(s["keys"])
@@ -496,10 +556,14 @@ def check_map_ground(tmp: Path) -> None:
     assert mapd.sum() > 20, int(mapd.sum())
     assert (cells[new, 2] == 5).all()
     assert (new & (s["cls"] != drv)).sum() > 20, "other cells beside the on-deck road (within reach) are written"
-    assert ctr[mapd, 1].max() <= 2.4 + 3.5 + G.voxel_m and ctr[mapd, 1].min() >= -1.6 - 3.5 - G.voxel_m, "map drivable off the road piece that is on the deck"
+    assert ctr[mapd, 1].max() <= 4.5 + 3.5 + G.voxel_m, "map drivable on the climb past the measured surface band"
+    on.close(); off.close()
+    # (2b) the same map with a FLAT camera ground: the image contradicts the map's climb, the road is not written at all
+    on, off = _map_shards(tmp, "slope_flatcam", [_poly([(0, y) for y in cy], 0.1 * cy)])  # a climb from y 0 the camera does not see
+    assert on[0]["meta"]["map_labels"] is True and on[0]["meta"]["map_cells"] == 0, on[0]["meta"]["map_cells"]
     on.close(); off.close()
     # (3) a flat road that matches the camera ground (z 0.2 in the ego frame) removes no camera cell; free samples inside a labelled cell go
-    flat_r = [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], [0.2 - MAP_ROAD_Z_BIAS_M] * 16)]
+    flat_r = [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], [0.0] * 16)]
     on, off = _map_shards(tmp, "flat", flat_r)
     fk = G.keys_of(off[0]["free"].astype(np.float64))
     gone = np.isin(fk, on[0]["keys"])  # free samples that sit in a labelled cell
@@ -510,11 +574,15 @@ def check_map_ground(tmp: Path) -> None:
     assert np.isin(off[0]["keys"], on[0]["keys"]).all(), "map removed camera-labelled cells"
     assert on[0]["meta"]["map_drivable"] > 100
     on.close(); off.close()
-    # (4) a road ABOVE / BELOW the layer is not this ground: no map cell at all
+    # (4) a second road 1 m ABOVE / BELOW the ego's road (another deck: the camera sees flat ground there) writes no cell
+    ego_r = _poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], [0.0] * 16)
     for z in (1.0, -1.0):
-        on, off = _map_shards(tmp, f"off{z:+.0f}", [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], [z] * 16)])
-        assert on[0]["meta"]["map_labels"] is True and on[0]["meta"]["map_cells"] == 0, z
-        assert np.array_equal(on[0]["keys"], off[0]["keys"]) and np.array_equal(on[0]["cls"], off[0]["cls"]), z
+        side = _poly([(12, y) for y in np.arange(-20.0, 60.0, 5.0)], [z] * 16)
+        on, off = _map_shards(tmp, f"off{z:+.0f}", [ego_r, side])
+        ctr = G.centers_of_keys(on[0]["keys"])
+        new = ~np.isin(on[0]["keys"], off[0]["keys"])
+        assert on[0]["meta"]["map_labels"] is True and on[0]["meta"]["map_drivable"] > 0, z
+        assert not ((on[0]["cls"] == drv) & new & (ctr[:, 0] > 8.4)).any(), f"road on another deck ({z:+} m) labelled drivable"
         on.close(); off.close()
     # (5) heights unknown: a road without z, or a point without z, writes no map cell (never a guessed flat one)
     on, off = _map_shards(tmp, "noz", [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], None)])
@@ -523,7 +591,10 @@ def check_map_ground(tmp: Path) -> None:
     on.close(); off.close()
     part = map_roads_near([_poly([(0, 0), (0, 10), (0, 20)], [0.0, None, 0.0])], EGO0)
     assert len(part) == 1 and np.isnan(part[0].z[1]) and np.isfinite(part[0].z[[0, 2]]).all(), "a point with no height stays unknown"
-    assert occ_shards.map_deck_roads(part) == [], "a road with a z-less vertex has no 2-point run on the deck"
+    from python.train.occ_map_labels import CamSurface
+
+    nosurf = CamSurface(np.zeros(0, np.int64), np.zeros(0), np.zeros(0, bool), np.zeros((0, 2)), 0.0, 0.4)
+    assert occ_shards.map_deck_roads(part, nosurf) == [], "no camera surface: nothing is on the deck"
     # (6) deck gate: other decks (over / underpasses) are not this ground layer; the same road within the gate is
     for z, kept in ((6.0, 0), (-6.0, 0), (3.0, 1), (-3.0, 1), (0.0, 1)):
         got = map_roads_near([_poly([(0, 0), (0, 30)], [z, z])], EGO0)
@@ -639,6 +710,267 @@ def check_trainer_reads_age(tmp: Path) -> None:
     print("trainer: every staggered sample loads (no KeyError); cam_w == cam_weights(recorded ages); train() passes them to the net, with and without cam_drop OK")
 
 
+# ---------------- #298 r3 (Skeptic r2 verdict on e3b8353: Fix 1-4) ----------------
+
+def _cam_rows(tmp: Path, name: str, poses, frames, *, stamps, cams=("main", "narrow", "wide"), roads=None, extra=None):
+    """Recording whose row k has ego pose ``poses[k]`` (+ ``ego.pc_before/pc_after``, ``ego.sim_t``) and images
+    ``frames(k, cid, cam)``; ``stamps(k)`` -> the main stamp fields (cap_*) or {}. Returns (map shards, camera shards)."""
+    cfg = _small_cfg()
+    geo = {c.cam_id: c for c in rig_cams(cfg) if c.cam_id in cams}
+    rec = tmp / name
+    rows = []
+    for k, pose in enumerate(poses):
+        files = {}
+        for cid, cam in geo.items():
+            d, sm, bgr = frames(k, cid, cam)
+            for kind, arr in (("", bgr), ("_depth", d), ("_sem", sm)):
+                rel = f"raw/{cid}{kind}/{k:06d}.png"
+                (rec / rel).parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(rec / rel), arr)
+                files[f"{cid}{kind}"] = {"file": rel, "t": 100.0 + 0.1 * k}
+        files["main"].update(stamps(k))
+        ego = dict(pose, pc_before=500.0 + 0.1 * k - 0.001, pc_after=500.0 + 0.1 * k + 0.001, sim_t=20.0 + 0.1 * k)
+        row = {"i": k, "t": 100.0 + 0.1 * k + 0.17, "cams": files, "ego": ego}
+        row.update((extra or {}).get(k, {}))
+        rows.append(row)
+    (rec / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (rec / "sem_classes.json").write_text(json.dumps(SEM_CLASSES))
+    from python.data.raw_frames import camera_sidecar
+
+    (rec / "cameras.json").write_text(json.dumps({"kind": "gvd_raw_cameras", "cameras": [dict(r) for r in camera_sidecar(cfg)]}))
+    on = OccShardDataset(recording_to_shards(rec, tmp / f"{name}_map", cfg, rgb_cams=["main"], roads=roads))
+    off = OccShardDataset(recording_to_shards(rec, tmp / f"{name}_cam", cfg, rgb_cams=["main"], map_labels=False))
+    return on, off, rec
+
+
+def _ego_to_world(pose, pts):
+    return np.asarray(pose["pos"], np.float64) + np.asarray(pts, np.float64) @ _ego_rot(pose)
+
+
+def _prof_z(prof, y):
+    P = np.asarray(prof, np.float64)
+    return np.interp(y, P[:, 0], P[:, 1])
+
+
+def _seg_dist2(pts, xy):
+    from python.train.occ_map_labels import _seg_dist
+
+    xy = np.asarray(xy, np.float64)
+    return _seg_dist(np.asarray(pts, np.float64)[:, :2], xy[:-1], xy[1:])
+
+
+def _map_added(on, off, j):
+    a, b = on[j], off[j]
+    new = ~np.isin(a["keys"], b["keys"])
+    return a["keys"][new], a["cls"][new], a, b
+
+
+# A pitched drive: flat world road (y < 0) then an 8 % climb; a cross road at y = 14 (world). The car runs at
+# 15 m/s; every row's main image was CAPTURED 0.25 s (2.5 rows) BEFORE that row's pose read, at a pitch
+# 1.5 deg different from the row's (pitch transition). Ground truth = the continuous pose at the capture time.
+R3_PROF = [(-200.0, 0.0), (0.0, 0.0), (200.0, 16.0)]
+R3_CROSS_Y = 14.0
+R3_LAG = 0.25
+
+
+def _r3_pose(t_s: float) -> dict:
+    y = -6.0 + 15.0 * t_s
+    g = 0.08 * float(np.clip((y + 1.5) / 3.0, 0.0, 1.0))  # the body pitches onto the grade over its 3 m wheelbase
+    pitch = np.arctan(g) + np.radians(1.5) * np.sin(4.0 * t_s)  # body pitch oscillates on top of the grade
+    f = np.array([0.0, np.cos(pitch), np.sin(pitch)])
+    u = np.array([0.0, -np.sin(pitch), np.cos(pitch)])
+    pos = np.array([0.0, y, _prof_z(R3_PROF, y)]) - 0.2 * u  # the camera ground sits at ego z +0.2 (as synthetic_occ)
+    return {"pos": pos.tolist(), "dir": f.tolist(), "up": u.tolist()}
+
+
+def _r3_roads():
+    ys = np.arange(-60.0, 121.0, 2.0)
+    main = _poly([(0, y) for y in ys], _prof_z(R3_PROF, ys))
+    xs = np.arange(-60.0, 61.0, 4.0)
+    cross = _poly([(x, R3_CROSS_Y) for x in xs], [float(_prof_z(R3_PROF, R3_CROSS_Y))] * len(xs))
+    return [main, cross]
+
+
+def _stamp(clock="perf", lag=R3_LAG, unc=0.0):
+    def f(k):
+        t = (500.0 if clock == "perf" else 20.0) + 0.1 * k - lag
+        return {"cap_est": t, "cap_lo": t - unc, "cap_hi": t + unc, "cap_unc_s": unc, "cap_clock": clock}
+    return f
+
+
+def _r3_drive(tmp: Path, name: str, stamps, n: int = 8):
+    poses = [_r3_pose(0.1 * k) for k in range(n)]
+    frames = lambda k, cid, cam: _render_world(cam, _r3_pose(0.1 * k - R3_LAG), R3_PROF)  # noqa: E731
+    return _cam_rows(tmp, name, poses, frames, stamps=stamps, roads=_r3_roads())
+
+
+def check_r3_image_pose(tmp: Path) -> None:
+    """Fix 1 (blocker): map labels are built at the CAPTURE pose of the image (cams.main.cap_est in its declared
+    clock, interpolated between the bracketing pose reads), not at the row pose. Pitched synthetic drive, frame stamp
+    0.25 s behind the row: every map cell written must match the image-time world (road / not road, ground in the cell)."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+    from python.train.occ_labels import OCC_CLASSES
+
+    drv = OCC_CLASSES.index("drivable")
+    roads = _r3_roads()
+    checked = 0
+    for clock, unc in (("perf", 0.0), ("sim_state", 0.0), ("perf", 0.02)):
+        on, off, _ = _r3_drive(tmp, f"r3pose_{clock}{unc}", _stamp(clock, unc=unc))
+        late_k = []
+        for j in range(len(on)):
+            m = on[j]["meta"]
+            k = int(m["i"])
+            if k < 3:  # the stamp is before the first pose read: no bracket, never extrapolated
+                late_k.append((k, m.get("map_labels"), m.get("map_pose")))
+                continue
+            if unc > 0 and m.get("map_pose") == "pose_uncertain":  # the pitch transition inside the window: skipped
+                assert m.get("map_labels") is False and float(m["map_layer_shift_m"]) > 0.2, m
+                continue
+            keys, cls, _, _ = _map_added(on, off, j)
+            assert (cls == drv).sum() > 50, f"row {k}: too few map drivable cells to judge ({int((cls == drv).sum())})"
+            truth = _r3_pose(0.1 * k - R3_LAG)
+            ctr = G.centers_of_keys(keys)
+            w = _ego_to_world(truth, ctr)
+            dmin = np.min([_seg_dist2(w, r.xy) for r in roads], axis=0)
+            vox = G.voxel_m * 0.71
+            bad_d = (cls == drv) & (dmin > 3.5 + vox)
+            bad_o = (cls != drv) & (dmin < 3.5 - vox)
+            assert not bad_d.any(), f"row {k} ({clock}): {int(bad_d.sum())} map-drivable cells off the road at the image pose"
+            assert not bad_o.any(), f"row {k} ({clock}): {int(bad_o.sum())} map-other cells on the road at the image pose"
+            # the image-time ground under each cell (along the cell's ego z axis) is in the cell's z range +- 0.1
+            col = ctr.copy()
+            for _ in range(3):  # walk the ego z of the column onto the world surface
+                ww = _ego_to_world(truth, col)
+                col[:, 2] -= (ww[:, 2] - _prof_z(R3_PROF, ww[:, 1])) / _ego_rot(truth)[2, 2]
+            lo = G.z_min + G.cell_of_key(keys)[:, 2] * G.voxel_m
+            off_z = (col[:, 2] < lo - 0.1) | (col[:, 2] >= lo + G.voxel_m + 0.1)
+            assert not off_z.any(), f"row {k} ({clock}): {int(off_z.sum())} map cells a voxel off the image-time ground"
+            assert m.get("map_labels") is True and m.get("map_pose") == f"stamped:{clock}", (k, m)
+            assert abs(float(m["map_pose_lag_s"]) - R3_LAG) < 1e-6, m
+            checked += 1
+        assert late_k and all(lab is False and why == "no_bracket" for _, lab, why in late_k), late_k
+        on.close(); off.close()
+    assert checked >= 10, checked
+    print(f"r3 image pose: {checked} pitched samples (stamp {R3_LAG} s behind the row, perf + sim_state): map cells match the capture-pose world OK")
+
+
+def check_r3_pose_fails_closed(tmp: Path) -> None:
+    """Fix 1: no stamp / undeclared or unknown clock / stamp outside [cap_lo, cap_hi] / a capture window whose pose
+    spread moves the layer > half a voxel: NO map labels on that sample (camera labels unchanged), reason in meta."""
+    cases = {
+        "nostamp": (lambda k: {}, "no_cap_est"),
+        "wall": (lambda k: dict(_stamp()(k), cap_clock="wall"), "clock_mismatch"),
+        "noclock": (lambda k: {key: v for key, v in _stamp()(k).items() if key != "cap_clock"}, "clock_mismatch"),
+        "outside": (lambda k: dict(_stamp()(k), cap_hi=_stamp()(k)["cap_est"] - 0.01), "bad_bracket"),
+        "wide": (_stamp(unc=0.12), "pose_uncertain"),
+    }
+    for name, (st, why) in cases.items():
+        on, off, _ = _r3_drive(tmp, f"r3fc_{name}", st, n=6)
+        late = [on[j] for j in range(len(on)) if on[j]["meta"]["i"] >= 3]
+        assert late and all(s["meta"]["map_labels"] is False for s in late), (name, [s["meta"].get("map_pose") for s in late])
+        got = [s["meta"].get("map_pose") for s in late]
+        if name == "wide":  # the first rows' window starts before the first pose read: no bracket for it either
+            assert set(got) <= {why, "no_bracket_window"} and why in got, (name, got)
+        else:
+            assert all(g == why for g in got), (name, why, got)
+        for j in range(len(on)):
+            assert np.array_equal(on[j]["keys"], off[j]["keys"]) and np.array_equal(on[j]["cls"], off[j]["cls"]), name
+        on.close(); off.close()
+    print("r3 pose fails closed: no stamp / wall or undeclared clock / stamp outside its window / pose-uncertain window -> camera labels only OK")
+
+
+def check_r3_crest_depth_gate(tmp: Path) -> None:
+    """Fix 1b: the map says flat, the camera sees a crest (the road drops 8 % from y 10, 0.2-0.4 m below the map
+    at 13-15 m, as clip_000 i=46/48). No map cell may sit where the sample's own depth puts the ground below it, and the
+    one-voxel bias gate is gone: the image decides."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+
+    prof = [(-100.0, 0.2), (10.0, 0.2), (100.0, 0.2 - 0.08 * 90.0)]
+    road = _poly([(0, y) for y in np.arange(-40.0, 80.0, 2.0)], [0.0] * 60)
+    on, off = _map_shards(tmp, "r3crest", [road], renderer=lambda cam: _render_world(cam, prof=prof))
+    keys, cls, a, _ = _map_added(on, off, 0)
+    ctr = G.centers_of_keys(keys)
+    ground = _prof_z(prof, ctr[:, 1])
+    lo = G.z_min + G.cell_of_key(keys)[:, 2] * G.voxel_m
+    below = ground < lo - 0.1
+    assert not below.any(), f"{int(below.sum())} map cells over the crest: the ground is >0.1 m below them (max {float((lo - ground)[below].max()):.2f} m)"
+    assert a["meta"]["map_labels"] is True and a["meta"]["map_pose"] == "stamped:perf", a["meta"]  # the gate, not the pose
+    print(f"r3 crest: map flat, camera crest -> {keys.size} map cells, 0 with the ground below the cell OK")
+    on.close(); off.close()
+
+
+def check_r3_camera_beats_map_other(tmp: Path) -> None:
+    """Fix 2: a cell the camera labels drivable is never turned OTHER by the map (nor any camera class changed)."""
+    from python.train.occ_labels import OCC_CLASSES
+    from python.train.occ_map_labels import MapLabels, merge_targets
+
+    drv, oth = OCC_CLASSES.index("drivable"), OCC_CLASSES.index("other")
+    ck = np.array([10, 20, 30], np.int64)
+    cc = np.array([drv, oth, OCC_CLASSES.index("vehicle")], np.uint8)
+    k, c = merge_targets(ck, cc, MapLabels(np.array([10, 20, 30, 40], np.int64), np.array([0, 1, 1, 1], np.uint8)))
+    got = dict(zip(k.tolist(), c.tolist()))
+    assert got == {10: drv, 20: oth, 30: OCC_CLASSES.index("vehicle"), 40: 1}, f"merge_targets let the map change camera cells: {got}"
+    # a narrow map road (4 m) inside a wide camera-seen asphalt (16 m): map OTHER beside it lands on camera road
+    road = _poly([(0, y) for y in np.arange(-40.0, 80.0, 2.0)], [0.0] * 60, width=4.0)
+    on, off = _map_shards(tmp, "r3d2o", [road], renderer=lambda cam: _render_world(cam, road_x=(-8.0, 8.0)))
+    a, b = on[0], off[0]
+    pos = np.searchsorted(a["keys"], b["keys"])
+    assert np.array_equal(a["keys"][pos], b["keys"]), "a camera cell vanished"
+    d2o = int(((b["cls"] == drv) & (a["cls"][pos] != drv)).sum())
+    changed = int((a["cls"][pos] != b["cls"]).sum())
+    assert d2o == 0 and changed == 0, f"map overrode {changed} camera cells ({d2o} camera-drivable -> other)"
+    assert a["meta"]["map_cells"] > 0, "precondition: the map wrote cells"
+    on.close(); off.close()
+    print("r3 camera beats map: 0 camera-drivable cells turned OTHER, 0 camera classes changed OK")
+
+
+def check_r3_walltop_unsupported(tmp: Path) -> None:
+    """Fix 3: a 3 m map piece behind / on top of a retaining wall (clip_000 i=46): the camera sees only the wall
+    (non-road solid above the layer) or nothing there, so no map drivable cell on it; the ego's road is still labelled."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+    from python.train.occ_labels import OCC_CLASSES
+
+    drv = OCC_CLASSES.index("drivable")
+    ego_r = _poly([(0, y) for y in np.arange(-40.0, 80.0, 2.0)], [0.0] * 60)
+    path = _poly([(-12.0, y) for y in np.arange(14.0, 40.0, 2.0)], [0.0] * 13, width=3.0)  # same map z as the ego road
+    wall = ((-13.0, 14.0, 0.2), (-10.5, 40.0, 2.6))
+    on, off = _map_shards(tmp, "r3wall", [ego_r, path], renderer=lambda cam: _render_world(cam, wall=wall, road_x=(-3.5, 3.5)))
+    keys, cls, a, _ = _map_added(on, off, 0)
+    ctr = G.centers_of_keys(keys)
+    on_path = (cls == drv) & (ctr[:, 0] < -9.0)
+    assert (cls == drv).sum() > 50, "precondition: the ego road is labelled"
+    assert not on_path.any(), f"{int(on_path.sum())} map drivable cells on the wall-top path"
+    on.close(); off.close()
+    print(f"r3 wall top: path behind the wall unsupported by depth -> 0 drivable cells; ego road {int((cls == drv).sum())} OK")
+
+
+def check_r3_no_fitted_bias(tmp: Path) -> None:
+    """Fix 4: no clip-fitted road-z bias constant. The map height is the sample's own camera surface: a dump whose
+    z is off by +0.9 or -0.7 m (another clip, another map export) still lands on the deck the camera sees, and a
+    second road that needs a different offset (another deck) is not written."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+    from python.train.occ_labels import OCC_CLASSES
+
+    drv = OCC_CLASSES.index("drivable")
+    for dz in (0.9, -0.7):
+        ego_r = _poly([(0, y) for y in np.arange(-40.0, 80.0, 2.0)], [dz] * 60)
+        other = _poly([(12, y) for y in np.arange(-40.0, 80.0, 2.0)], [dz + 1.0] * 60)
+        on, off = _map_shards(tmp, f"r3bias{dz:+.1f}", [ego_r, other])
+        keys, cls, a, _ = _map_added(on, off, 0)
+        ctr = G.centers_of_keys(keys)
+        behind = (cls == drv) & (np.abs(ctr[:, 0]) < 3.0) & (ctr[:, 1] < -3.0)
+        assert behind.sum() > 30, f"dz {dz}: the ego road behind the car is not labelled ({int(behind.sum())})"
+        assert (G.cell_of_key(keys)[:, 2] == 5).all()
+        assert not ((cls == drv) & (ctr[:, 0] > 8.4)).any(), f"dz {dz}: the other-deck road was written"
+        on.close(); off.close()
+    assert not hasattr(occ_shards, "MAP_ROAD_Z_BIAS_M"), "a clip-fitted bias constant is still there"
+    print("r3 no fitted bias: dump z +0.9 / -0.7 m both land on the camera's deck; the other deck is not written OK")
+
+
+R3_CHECKS = (check_r3_image_pose, check_r3_pose_fails_closed, check_r3_crest_depth_gate, check_r3_camera_beats_map_other,
+             check_r3_walltop_unsupported, check_r3_no_fitted_bias)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -653,6 +985,8 @@ def main() -> int:
         check_cameras_json(tmp)
         check_map_labels(tmp)
         check_map_ground(tmp)
+        for chk in R3_CHECKS:
+            chk(tmp)
     print("test_occ_shards: all OK")
     return 0
 

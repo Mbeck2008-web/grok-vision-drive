@@ -4409,6 +4409,30 @@ def _camera_resolution(cam: Any) -> tuple[int, int] | None:
     return width, height
 
 
+def _own_buffers(raw: Any) -> Any:
+    """``raw`` with every shared-memory view copied out, so the read is done when this returns.
+
+    BeamNGpy 1.36 ``stream_raw`` / ``poll_raw`` return ``ShmemHandle.read()``,
+    a ``memoryview`` slice of the live buffer: nothing is copied in that call
+    (~4 us). The pixels were first read later, in ``colour_to_bgr``, outside the
+    ``perf_before``/``perf_after`` window: ``call_s`` logged ~0, ``cap_hi`` was
+    stamped before the pixels were read, and the game could overwrite them
+    mid-read. Copying here puts the real read inside the window.
+    """
+    import numpy as np
+
+    if isinstance(raw, dict):
+        return {k: _own_buffers(v) for k, v in raw.items()}
+    if raw is None or isinstance(raw, (bytes, str, int, float, bool, np.generic)):
+        return raw
+    if isinstance(raw, np.ndarray):
+        return raw if raw.flags.owndata else raw.copy()
+    try:
+        return bytes(memoryview(raw))
+    except TypeError:  # not a buffer: nothing to copy
+        return raw
+
+
 def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tuple[Any, str, Any]:
     """One picture, why it was dropped, and the raw reading for its timestamp.
 
@@ -4428,7 +4452,8 @@ def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tu
     # call, and time.time() after it. The frame was captured inside it.
     # ``perf_before``/``perf_after`` (time.perf_counter(), inside the
     # monotonic pair) only time the call: on Windows the monotonic pair can
-    # read equal (15.6 ms clock).
+    # read equal (15.6 ms clock). The call includes ``_own_buffers``: the
+    # shared-memory read itself, not just taking a view of it.
     window = {} if window is None else window
     if getattr(cam, "gvd_transport", "shmem") == "socket" and callable(getattr(cam, "poll_raw", None)):
         # --cam-transport socket: the picture comes back in the PollCamera reply
@@ -4437,7 +4462,7 @@ def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tu
         window["mono_before"] = time.monotonic()
         window["perf_before"] = time.perf_counter()
         try:
-            raw = cam.poll_raw()
+            raw = _own_buffers(cam.poll_raw())
         except Exception as exc:
             return None, f"poll_raw {type(exc).__name__}: {exc}", None
         finally:
@@ -4449,7 +4474,7 @@ def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tu
         window["mono_before"] = time.monotonic()
         window["perf_before"] = time.perf_counter()
         try:
-            raw = cam.stream_raw()
+            raw = _own_buffers(cam.stream_raw())
         except Exception as exc:
             return None, f"stream_raw {type(exc).__name__}: {exc}", None
         finally:

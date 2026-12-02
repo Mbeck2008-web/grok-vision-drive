@@ -91,7 +91,7 @@ def _heads_from_depth(root: Path, i: int, cams: dict, ref_right_m: float) -> lis
     ok = (Z > 0.5) & (Z < 80.0)
     vs, us, Z = vs[ok], us[ok], Z[ok]
     pv = cp + ((us + 0.5 - K["cx"]) * Z / K["fx"])[:, None] * cr - ((vs + 0.5 - K["cy"]) * Z / K["fy"])[:, None] * cu + Z[:, None] * cd
-    pv[:, 0] += ref_right_m  # body-centre x -> ref-node x (the ref node is ref_right_m right of the centreline)
+    pv[:, 0] -= ref_right_m  # body-centre x -> ref-node x (x_ref = x_body - ref_right_m: the ref node is ref_right_m right of the centreline)
     cells: dict[tuple[int, int], list[np.ndarray]] = {}
     for q in pv:
         cells.setdefault((int(q[0] // 2.0), int(q[1] // 2.0)), []).append(q)

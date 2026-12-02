@@ -119,10 +119,23 @@ def _gate(tag: str, bars, decals, ids, p0, f, r) -> list[tuple]:
     return rows
 
 
+def _labeler(tag: str) -> dict:
+    """The real labeler (scripts/label_stoplines.label_row) on the frame's recorded pose and its decals."""
+    fr, ids, decals, paint, p0, f, r = _frame(tag)
+    return ls.label_row(paint, {"t": 0.0, "map": "west_coast_usa", "ego": {"pos": fr["pos"], "dir": fr["dir"]}})
+
+
 def check_f1_highway_lines_are_not_bars() -> None:
     """f1 clip003 f204: the curving highway's lane lines crossing the view at 53-71 m (decals 3947 dashed, 4026
-    centre, 5681 edge, 4177 dashed, 4270 edge) are never bars. Any bar in the frame must sit at a map stop point."""
-    fr, ids, decals, bars, p0, f, r = _bars("f1")
+    centre, 5681 edge, 4177 dashed, 4270 edge) are never STOP BARS in the labeler's output. Only src=stop_line rows
+    count: a mask row (src=mask) is no bar and is not credit for a pass. Any stop bar in the frame must sit at a map
+    stop point, and none may lie in the 52-72 m band the audit flagged. (This frame has map stop points at 37-55 m
+    on three side roads, so bars at those are correct; see michael_frames_gate.md for the 'no junction' conflict.)"""
+    fr, ids, decals, _bars_unused, p0, f, r = _bars("f1")
+    out = _labeler("f1")
+    bars = [b for b in out["bars"] if b.get("src") == "stop_line"]
+    masks = out.get("masks", [])
+    assert all(m.get("src") != "stop_line" for m in masks), masks
     flagged = {3947, 4026, 5681, 4177, 4270}
     stops = _stops_in_view(fr, p0, f, r)
     for b in bars:
@@ -132,7 +145,7 @@ def check_f1_highway_lines_are_not_bars() -> None:
         assert not (52.0 <= b["y_m"] <= 72.0), ("f1 bar in the 53-71 m dash band", b)
         assert any(_seg_dist(s, A, B) <= APPROACH_M for _, s in stops), ("f1 bar not at a map stop point", b)
     _gate("f1", bars, decals, ids, p0, f, r)
-    print(f"  f1: 0 bars on the 53-71 m highway lines; {len(bars)} bar(s), each at a map stop point ({[n for n, _ in stops]})")
+    print(f"  f1: labeler emits {len(bars)} stop bar(s), 0 on the 53-71 m highway lines, each at a map stop point ({[n for n, _ in stops]}); {len(masks)} mask row(s) not counted")
 
 
 def check_f2_one_bar_per_approach_on_paint_inbound_only() -> None:

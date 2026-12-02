@@ -282,10 +282,11 @@ UNRELIABLE_DEPTH_CAMS = ("repeatL", "repeatR")
 # the ego are other decks (over/underpasses), not this ground layer. PROPOSED.
 MAP_RADIUS_M = 70.0
 MAP_DZ_MAX_M = 4.0
-MAP_GROUND_Z = 0.2  # legacy flat layer (``build_map_labels(ground=None)``); shards no longer use it
+MAP_GROUND_Z = 0.2  # ego-frame road surface the camera sees on a flat road: depth on clip000 puts it at ~+0.1 m (z cell 5)
 # The dump's road z is the road centre; in the ego frame the camera-seen surface is
 # this much higher (clip000 sem-road GT minus road z: median +0.16 m, p10..p90
-# +0.15..+0.18 on a flat frame, +0.17 on another). PROPOSED, one clip.
+# +0.15..+0.18 on a flat frame, +0.17 on another). Used only to judge whether a road
+# is on the layer's deck, never to place a cell. PROPOSED, one clip.
 MAP_ROAD_Z_BIAS_M = 0.16
 
 
@@ -408,16 +409,32 @@ def map_roads_near(polys: Sequence[Any], ego: Mapping[str, Any] | None) -> list[
     return out
 
 
-def map_ground(roads: Sequence[Any]) -> Any:
-    """Surface-height source for the map ground layer: ``f(xy) -> z`` (NaN = unknown).
+def map_deck_roads(roads: Sequence[Any]) -> list[Any]:
+    """The map roads that are on the ego's deck, i.e. whose surface sits in the flat ground layer.
 
-    One small seam: each map road's own z (``occ_map_labels.road_ground``). A better
-    source (road-network centerline z, past-pose slope) drops in here and nowhere else.
-    Cells it has no height for are UNKNOWN (not written), never drivable at a guess.
+    The ONE seam for the map's height source: the ground layer is flat at
+    ``MAP_GROUND_Z`` and this says where that is true. A road off the layer (a
+    descent / crest ahead, a stairwell, a road without z) is not returned, so its
+    cells are UNKNOWN (not written), never drivable at a guess. #291's public
+    ``gt_geom`` ground helper (centreline z, then past-pose slope) replaces the body
+    here and nowhere else; this one needs no road height beyond the vertex z.
     """
-    from python.train.occ_map_labels import road_ground
+    from python.train.occ_map_labels import deck_roads
 
-    return road_ground(roads, z_bias_m=MAP_ROAD_Z_BIAS_M)
+    return deck_roads(roads, ground_z=MAP_GROUND_Z, z_bias_m=MAP_ROAD_Z_BIAS_M)
+
+
+def drop_free_in_labelled(free: Any, keys: Any) -> np.ndarray:
+    """float16 ``free`` points (ego frame) minus those inside a labelled cell (``keys``), as in ``build_occ_labels``.
+
+    Judged at the STORED precision (float16): a point on a cell boundary can move into
+    the labelled cell on the cast, so the check must see the cast value."""
+    from python.perception.occ_geometry import DEFAULT_GRID
+
+    fr = np.asarray(free).astype(np.float16)
+    if not fr.size:
+        return fr
+    return fr[~np.isin(DEFAULT_GRID.keys_of(fr.astype(np.float64)), np.asarray(keys, np.int64))]
 
 
 def recording_to_shards(
@@ -449,9 +466,9 @@ def recording_to_shards(
     * Labels use only the ``<cam>_depth`` / ``<cam>_sem`` planes recorded on that
       tick (a held plane is from another pose), minus ``label_skip_cams``. A
       tick with no plane is not written.
-    * ``map_labels``: the map ground layer (``occ_map_labels``) at each road's own
-      surface z (``map_ground``); cells with no known height are unknown (not
-      written). ``roads`` overrides the road dump resolved from the recording's
+    * ``map_labels``: the flat map ground layer (``occ_map_labels``) on the ego's
+      deck only (``map_deck_roads``): cells beside / on a road whose surface is in
+      the layer, else UNKNOWN (not written; neither drivable nor other). ``roads`` overrides the road dump resolved from the recording's
       map. ``meta['map_labels']`` is False when it cannot be built.
     """
     import logging
@@ -462,7 +479,7 @@ def recording_to_shards(
     from python.perception.occ_geometry import DEFAULT_GRID
     from python.sensors.cameras import CAM_IDS
     from python.train.occ_labels import build_occ_labels, vehicles_in_ego
-    from python.train.occ_map_labels import build_map_labels, merge_targets
+    from python.train.occ_map_labels import OTHER_REACH_M, build_map_labels, merge_targets
     from python.train.sensor_aux import read_sem_classes
 
     log = logging.getLogger(__name__)
@@ -546,13 +563,11 @@ def recording_to_shards(
                     "cams_black": black, "hold_cap_s": HOLD_CAP_S, "map_labels": False, "map_name": map_name}
             near = map_roads_near(roads, row.get("ego")) if (map_labels and roads) else None
             if near is not None:
-                ml = build_map_labels(near, ground=map_ground(near))
+                ml = build_map_labels(map_deck_roads(near), ground_z=MAP_GROUND_Z, reach_m=OTHER_REACH_M)
                 cam_cols = np.unique(np.asarray(arrays["keys"], np.int64) // nz)
                 drv = ml.drivable_keys
                 arrays["keys"], arrays["cls"] = merge_targets(arrays["keys"], arrays["cls"], ml)
-                fr = np.asarray(arrays["free"]).astype(np.float16)  # the stored precision: a cell boundary can move on the cast
-                if fr.size:  # as in build_occ_labels: no free sample inside a labelled cell
-                    arrays["free"] = fr[~np.isin(DEFAULT_GRID.keys_of(fr.astype(np.float64)), arrays["keys"])]
+                arrays["free"] = drop_free_in_labelled(arrays["free"], arrays["keys"])
                 nx, ny, _ = DEFAULT_GRID.shape
                 meta.update(map_labels=True, map_drivable=int(drv.size), map_cells=int(ml.keys.size),
                             map_unknown_cells=int(nx * ny - ml.keys.size),

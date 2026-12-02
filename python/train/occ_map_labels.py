@@ -21,7 +21,7 @@ from the map instead, over the WHOLE grid, not masked to visible pixels:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -96,106 +96,104 @@ def _ground_layer(grid: OccGrid) -> np.ndarray:
     return np.stack([grid.x_min + (ix.ravel() + 0.5) * v, grid.y_min + (iy.ravel() + 0.5) * v], 1), ix.ravel(), iy.ravel()
 
 
-# A ground cell farther than this from a road's edge has no known surface height
-# (the map has road z only): it is UNKNOWN (not written), not "other" at a guessed z.
+# A ground cell farther than this from a deck road's edge has no known surface height
+# (the map has road z only on the road itself): with ``reach_m`` set it is UNKNOWN.
 OTHER_REACH_M = 3.0
 
-GroundFn = Callable[[np.ndarray], np.ndarray]
 
+def deck_roads(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground_z: float = 0.2,
+               z_bias_m: float = 0.0) -> list[MapRoad]:
+    """The pieces of ``roads`` that are on the car's deck: surface inside the ground layer's voxel.
 
-def _seg_nearest(pts: np.ndarray, a: np.ndarray, b: np.ndarray, za: np.ndarray, zb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """(N,) distance and surface z at the nearest point of the polyline segments a->b (chunked)."""
-    best = np.full(pts.shape[0], np.inf)
-    bz = np.full(pts.shape[0], np.nan)
-    for i in range(0, a.shape[0], 64):
-        aa, bb = a[i:i + 64], b[i:i + 64]
-        d = bb - aa
-        L2 = np.maximum((d ** 2).sum(-1), 1e-12)
-        t = np.clip(((pts[:, None, :] - aa[None]) * d[None]).sum(-1) / L2[None], 0.0, 1.0)
-        q = aa[None] + t[..., None] * d[None]
-        dist = np.sqrt(((pts[:, None, :] - q) ** 2).sum(-1))
-        j = dist.argmin(1)
-        rows = np.arange(pts.shape[0])
-        dj = dist[rows, j]
-        zj = za[i:i + 64][j] + t[rows, j] * (zb[i:i + 64][j] - za[i:i + 64][j])
-        better = dj < best
-        best = np.where(better, dj, best)
-        bz = np.where(better, zj, bz)
-    return best, bz
+    The ground layer is written at ``ground_z`` (the ego frame follows the car's
+    pitch, so that is the car's own grade line). A road is on the deck where its
+    surface (``z + z_bias_m``, linear between two vertices) is in that layer's voxel;
+    each segment is clipped to that stretch and touching stretches are one piece. A
+    road with no z, or a segment with a NaN end, is NOT evidence of ground at this
+    height: dropped. Everything else (a descent / crest ahead, a stairwell, another
+    deck) is not this layer.
 
-
-def road_ground(roads: Sequence[MapRoad], *, reach_m: float = OTHER_REACH_M, z_bias_m: float = 0.0) -> GroundFn:
-    """Ground z source for ``build_map_labels``: each map road's OWN surface z.
-
-    ``f(xy (N,2)) -> z (N,)`` in the ego frame: the z of the nearest road that has
-    a z (interpolated along its segment); NaN (unknown) when no such road is within
-    ``reach_m`` of its edge. ``z_bias_m`` is added to every z (dump road z to the
-    camera-seen surface in the ego frame). This is the place for a better height source (road-network
-    centerline z / past-pose slope): it only has to keep this signature.
+    This is the idea of ``on_ego_deck`` (the car's grade line vs. the surface z)
+    with the layer's voxel as the tolerance: a cell written at ``ground_z`` is wrong
+    by at most one voxel, so no allowance (grade, 6 m cap) is granted. It writes no
+    height: the one place for a better source (road-network centreline z, past-pose
+    slope, #291's ``gt_geom`` helper) is its caller, ``occ_shards.map_deck_roads``.
     """
-    zroads = [r for r in roads if r.z is not None and np.isfinite(np.asarray(r.z, np.float64)).any()]
+    gk = int(np.floor((ground_z - grid.z_min) / grid.voxel_m))
+    lo = grid.z_min + gk * grid.voxel_m
+    hi = lo + grid.voxel_m
+    bias = float(z_bias_m)
+    out: list[MapRoad] = []
+    for r in roads:
+        if r.z is None:
+            continue
+        xy, z = np.asarray(r.xy, np.float64), np.asarray(r.z, np.float64)
+        if r.closed:  # a ring: walk it with its first vertex repeated, as an open run
+            xy, z = np.concatenate([xy, xy[:1]]), np.concatenate([z, z[:1]])
+        pts: list[np.ndarray] = []
+        zs: list[float] = []
+        end_full = False  # the open piece ends at its segment's end vertex (the next segment can join it)
 
-    def ground(xy: np.ndarray) -> np.ndarray:
-        xy = np.asarray(xy, np.float64).reshape(-1, 2)
-        best = np.full(xy.shape[0], np.inf)
-        z = np.full(xy.shape[0], np.nan)
-        for r in zroads:
-            a, b = _segments(r)
-            za, zb = (np.asarray(r.z, np.float64), np.roll(np.asarray(r.z, np.float64), -1)) if r.closed else (np.asarray(r.z, np.float64)[:-1], np.asarray(r.z, np.float64)[1:])
-            lo = np.minimum(a, b).min(0) - r.width_m / 2.0 - reach_m
-            hi = np.maximum(a, b).max(0) + r.width_m / 2.0 + reach_m
-            near = (xy[:, 0] >= lo[0]) & (xy[:, 0] <= hi[0]) & (xy[:, 1] >= lo[1]) & (xy[:, 1] <= hi[1])
-            if not near.any():
+        def flush() -> None:
+            if len(pts) >= 2:
+                out.append(MapRoad(np.asarray(pts), r.width_m, np.asarray(zs)))
+            pts.clear()
+            zs.clear()
+
+        for k in range(xy.shape[0] - 1):
+            za, zb = z[k] + bias, z[k + 1] + bias
+            if not (np.isfinite(za) and np.isfinite(zb)):
+                flush()
+                end_full = False
                 continue
-            idx = np.flatnonzero(near)
-            d, zz = _seg_nearest(xy[idx], a, b, za, zb)
-            margin = d - r.width_m / 2.0
-            better = (margin <= reach_m) & (margin < best[idx])
-            best[idx[better]] = margin[better]
-            z[idx[better]] = zz[better]
-        return z + float(z_bias_m)
-
-    return ground
+            if za == zb:
+                t0, t1 = (0.0, 1.0) if lo <= za < hi else (1.0, 0.0)
+            else:
+                ta, tb = (lo - za) / (zb - za), (hi - za) / (zb - za)
+                t0, t1 = max(0.0, min(ta, tb)), min(1.0, max(ta, tb))
+            if t1 <= t0:
+                flush()
+                end_full = False
+                continue
+            if not (end_full and t0 == 0.0):
+                flush()
+                pts.append(xy[k] + t0 * (xy[k + 1] - xy[k]))
+                zs.append(z[k] + t0 * (z[k + 1] - z[k]))
+            pts.append(xy[k] + t1 * (xy[k + 1] - xy[k]))
+            zs.append(z[k] + t1 * (z[k + 1] - z[k]))
+            end_full = t1 == 1.0
+        flush()
+    return out
 
 
 def build_map_labels(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground_z: float = 0.2,
-                     ground: GroundFn | None = None) -> MapLabels:
-    """Ground-layer drivable / other over the grid + edge points (ego frame).
+                     reach_m: float | None = None) -> MapLabels:
+    """Ground-layer drivable / other + edge points (ego frame).
 
-    ``ground=None``: the legacy flat layer at ``ground_z`` over the whole grid.
-    ``ground=f``: each cell takes the surface z ``f`` gives for its centre, and a
-    cell whose z is unknown (NaN) or outside the grid's z range is UNKNOWN: it is
-    not written at all (neither drivable nor other). Drivable cells are those
-    within width/2 of a road that has a z.
+    ``reach_m=None``: the flat layer over the WHOLE grid (``roads`` are trusted to
+    sit on it). ``reach_m=r``: only cells within ``r`` of a road's edge are written
+    (drivable inside the road, other beside it); every other cell is UNKNOWN (not
+    written, neither drivable nor other). Pass the on-deck pieces (``deck_roads``).
     """
     xy, ix, iy = _ground_layer(grid)
-    if ground is None:
-        gz = np.full(xy.shape[0], float(ground_z))
-        use = roads
-    else:
-        gz = np.asarray(ground(xy), np.float64)
-        use = [r for r in roads if r.z is not None and np.isfinite(np.asarray(r.z, np.float64)).any()]
+    gk = int(np.clip(np.floor((ground_z - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1))
     drv = np.zeros(xy.shape[0], bool)
-    for r in use:
+    known = np.ones(xy.shape[0], bool) if reach_m is None else np.zeros(xy.shape[0], bool)
+    pad = 0.0 if reach_m is None else float(reach_m)
+    for r in roads:
         a, b = _segments(r)
-        lo = np.minimum(a, b).min(0) - r.width_m
-        hi = np.maximum(a, b).max(0) + r.width_m
+        lo = np.minimum(a, b).min(0) - r.width_m - pad
+        hi = np.maximum(a, b).max(0) + r.width_m + pad
         near = (xy[:, 0] >= lo[0]) & (xy[:, 0] <= hi[0]) & (xy[:, 1] >= lo[1]) & (xy[:, 1] <= hi[1])
         if near.any():
             idx = np.flatnonzero(near)
-            drv[idx[_seg_dist(xy[idx], a, b) <= r.width_m / 2.0]] = True
-    kz = np.floor((gz - grid.z_min) / grid.voxel_m)
-    if ground is None:
-        kz = np.clip(kz, 0, grid.shape[2] - 1)
-        ok = np.ones(xy.shape[0], bool)
-    else:
-        ok = np.isfinite(kz) & (kz >= 0) & (kz < grid.shape[2])
-        kz = np.where(ok, kz, 0)
-    cells = np.stack([ix, iy, kz.astype(np.int64)], 1)[ok]
-    keys = grid.key_of_cell(cells)
-    cls = np.where(drv, DRIVABLE, OTHER).astype(np.uint8)[ok]
+            d = _seg_dist(xy[idx], a, b)
+            drv[idx[d <= r.width_m / 2.0]] = True
+            if reach_m is not None:
+                known[idx[d <= r.width_m / 2.0 + pad]] = True
+    keys = grid.key_of_cell(np.stack([ix, iy, np.full(ix.shape, gk)], 1))[known]
+    cls = np.where(drv, DRIVABLE, OTHER).astype(np.uint8)[known]
     order = np.argsort(keys)
-    gk = int(np.clip(np.floor((ground_z - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1)) if ground is None else -1
     return MapLabels(keys[order], cls[order], map_edges(roads, grid=grid), gk)
 
 

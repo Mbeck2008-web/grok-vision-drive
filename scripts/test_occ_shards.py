@@ -455,7 +455,7 @@ def _map_shards(tmp: Path, name: str, roads, *, ticks: int = 1, cams=("main", "n
 
 
 def check_map_ground(tmp: Path) -> None:
-    """O19: the map ground layer sits at each road's own z, off-deck / unknown-height cells are UNKNOWN (not written)."""
+    """O19: the flat map ground layer is written on the ego's deck only; off-deck / unknown-height cells are UNKNOWN."""
     from python.data.occ_shards import map_roads_near
 
     MAP_ROAD_Z_BIAS_M = getattr(occ_shards, "MAP_ROAD_Z_BIAS_M", 0.16)
@@ -463,81 +463,114 @@ def check_map_ground(tmp: Path) -> None:
     from python.train.occ_labels import OCC_CLASSES
 
     drv = OCC_CLASSES.index("drivable")
-    nz = G.shape[2]
-    # (1) a 5.7 deg climb (10 %): drivable cells sit at the road z cell of their own y, not on the flat cell 5
-    ys = np.arange(-20.0, 36.0, 5.0)
-    on, off = _map_shards(tmp, "slope", [_poly([(0, y) for y in ys], 0.1 * ys)])
+    # (1) clip_000 i=44-50 downhill: the ego lane is 0.4 m (y 15) to 1.9 m (y 55) BELOW the layer. Flat before y 15.
+    ys = np.arange(-20.0, 61.0, 5.0)
+    zs = np.where(ys <= 15.0, 0.0, -(0.4 + 1.5 * (ys - 15.0) / 40.0))
+    zs[ys == 15.0] = -0.4
+    on, off = _map_shards(tmp, "downhill", [_poly([(0, y) for y in ys], zs)])
+    s, c = on[0], off[0]
+    new = ~np.isin(s["keys"], c["keys"])
+    ctr = G.centers_of_keys(s["keys"])
+    mapd = (s["cls"] == drv) & new
+    assert mapd.sum() > 100, f"the flat part of the road must still be labelled: {int(mapd.sum())}"
+    # the road surface (z + bias) leaves the layer voxel at y = 12 (z -0.16 at y 12, -0.4 at y 15): the piece ends there, plus its end cap
+    assert ctr[new, 1].max() <= 12.0 + 3.5 + 3.0 + G.voxel_m, f"map cell at y={ctr[new, 1].max():.1f}: past the deck (the road is 0.4-1.9 m below the layer from y 15)"
+    assert not (mapd & (ctr[:, 1] > 12.0 + 3.5 + G.voxel_m)).any(), "map-drivable cells on the descent (air over the road)"
+    assert (mapd & (ctr[:, 1] > 8.0)).any(), "the stretch of the road still in the layer (y <= 12) is labelled, not dropped with its far vertex"
+    far = (G.centers_of_keys(c["keys"])[:, 1] > 20.0)
+    assert np.isin(c["keys"][far], s["keys"]).all(), "the map removed camera cells on the descent"
+    from python.train.occ_map_labels import MapRoad, build_map_labels
+
+    flat = build_map_labels([MapRoad(np.array([[0.0, y] for y in ys]), 7.0, zs)])  # the flat layer ignores z
+    assert (flat.cls == 1).any() and (G.centers_of_keys(flat.drivable_keys)[:, 1] > 40.0).any(), "precondition: the flat layer labels the descent"
+    assert s["meta"]["map_unknown_cells"] + s["meta"]["map_cells"] == G.shape[0] * G.shape[1] and s["meta"]["map_unknown_cells"] > 0
+    on.close(); off.close()
+    # (2) a 5.7 deg climb (10 %): only the stretch whose surface is in the layer's voxel (y -1.6..2.4) is labelled, at the layer cell
+    cy = np.arange(-20.0, 36.0, 1.0)
+    on, off = _map_shards(tmp, "slope", [_poly([(0, y) for y in cy], 0.1 * cy)])
     s, c = on[0], off[0]
     cells = G.cell_of_key(s["keys"])
     ctr = G.centers_of_keys(s["keys"])
     new = ~np.isin(s["keys"], c["keys"])
-    mapd = (s["cls"] == drv) & new & (np.abs(ctr[:, 0]) <= 3.5)
-    assert mapd.sum() > 300, int(mapd.sum())
-    want = np.floor((0.1 * ctr[mapd, 1] + MAP_ROAD_Z_BIAS_M - G.z_min) / G.voxel_m).astype(int)
-    bad = cells[mapd, 2] != want
-    assert not bad.any(), f"{int(bad.sum())}/{int(mapd.sum())} map drivable cells are not at the road's own z cell"
-    far = mapd & (ctr[:, 1] > 25.0)
-    assert far.any() and (cells[far, 2] > 5).all(), "the climb must leave the flat z cell 5"
-    # unknown, not other: no map cell farther than the reach (3 m) beyond the road edge (3.5 m)
-    assert np.abs(ctr[new, 0]).max() <= 3.5 + 3.0 + G.voxel_m, f"map cells {np.abs(ctr[new, 0]).max():.1f} m off the road: height unknown"
-    assert s["meta"]["map_unknown_cells"] + s["meta"]["map_cells"] == G.shape[0] * G.shape[1] and s["meta"]["map_unknown_cells"] > 0
+    mapd = (s["cls"] == drv) & new
+    assert mapd.sum() > 20, int(mapd.sum())
+    assert (cells[new, 2] == 5).all()
+    assert (new & (s["cls"] != drv)).sum() > 20, "other cells beside the on-deck road (within reach) are written"
+    assert ctr[mapd, 1].max() <= 2.4 + 3.5 + G.voxel_m and ctr[mapd, 1].min() >= -1.6 - 3.5 - G.voxel_m, "map drivable off the road piece that is on the deck"
     on.close(); off.close()
-    # (2) a flat road that matches the camera ground (z 0.2 in the ego frame) removes no free sample and no camera cell
-    flat = [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], [0.2 - MAP_ROAD_Z_BIAS_M] * 16)]
-    on, off = _map_shards(tmp, "flat", flat)
+    # (3) a flat road that matches the camera ground (z 0.2 in the ego frame) removes no camera cell; free samples inside a labelled cell go
+    flat_r = [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], [0.2 - MAP_ROAD_Z_BIAS_M] * 16)]
+    on, off = _map_shards(tmp, "flat", flat_r)
     fk = G.keys_of(off[0]["free"].astype(np.float64))
-    gone = np.isin(fk, on[0]["keys"])  # free samples that sit in a labelled cell (all of them are dropped, none else)
+    gone = np.isin(fk, on[0]["keys"])  # free samples that sit in a labelled cell
+    assert gone.any(), "precondition: camera free samples fall in the map cells"
     assert on[0]["free"].shape[0] == int((~gone).sum()), "the map removed free samples that are not inside a labelled cell"
+    assert not np.isin(G.keys_of(on[0]["free"].astype(np.float64)), on[0]["keys"]).any(), "a free sample is left inside a labelled cell"
     assert (G.cell_of_key(fk[gone])[:, 2] == 5).all(), "only free samples in the ground cell itself (z 0.0-0.4) may go on a matching road"
-    cam_keys = off[0]["keys"]
-    assert np.isin(cam_keys, on[0]["keys"]).all(), "map removed camera-labelled cells"
+    assert np.isin(off[0]["keys"], on[0]["keys"]).all(), "map removed camera-labelled cells"
+    assert on[0]["meta"]["map_drivable"] > 100
     on.close(); off.close()
-    # (3) free filter: a road ABOVE the camera ground puts map cells where camera rays passed; no free sample may stay inside a labelled cell
-    hi = [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], [1.0 - MAP_ROAD_Z_BIAS_M] * 16)]
-    on, off = _map_shards(tmp, "hi", hi)
-    keys_on = on[0]["keys"]
-    assert np.isin(G.keys_of(off[0]["free"].astype(np.float64)), keys_on).any(), "precondition: camera free samples fall in the map cells"
-    inside = np.isin(G.keys_of(on[0]["free"].astype(np.float64)), keys_on)
-    assert not inside.any(), f"{int(inside.sum())} free samples left inside labelled cells"
-    on.close(); off.close()
-    # (4) heights unknown: a road without z, or a point without z, writes no map cell (never a guessed flat one)
+    # (4) a road ABOVE / BELOW the layer is not this ground: no map cell at all
+    for z in (1.0, -1.0):
+        on, off = _map_shards(tmp, f"off{z:+.0f}", [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], [z] * 16)])
+        assert on[0]["meta"]["map_labels"] is True and on[0]["meta"]["map_cells"] == 0, z
+        assert np.array_equal(on[0]["keys"], off[0]["keys"]) and np.array_equal(on[0]["cls"], off[0]["cls"]), z
+        on.close(); off.close()
+    # (5) heights unknown: a road without z, or a point without z, writes no map cell (never a guessed flat one)
     on, off = _map_shards(tmp, "noz", [_poly([(0, y) for y in np.arange(-20.0, 60.0, 5.0)], None)])
     assert on[0]["meta"]["map_labels"] is True and on[0]["meta"]["map_cells"] == 0
     assert np.array_equal(on[0]["keys"], off[0]["keys"]) and np.array_equal(on[0]["cls"], off[0]["cls"]), "a road with no z must not label the flat layer"
     on.close(); off.close()
     part = map_roads_near([_poly([(0, 0), (0, 10), (0, 20)], [0.0, None, 0.0])], EGO0)
     assert len(part) == 1 and np.isnan(part[0].z[1]) and np.isfinite(part[0].z[[0, 2]]).all(), "a point with no height stays unknown"
-    # (5) deck gate: other decks (over / underpasses) are not this ground layer; the same road within the gate is
+    assert occ_shards.map_deck_roads(part) == [], "a road with a z-less vertex has no 2-point run on the deck"
+    # (6) deck gate: other decks (over / underpasses) are not this ground layer; the same road within the gate is
     for z, kept in ((6.0, 0), (-6.0, 0), (3.0, 1), (-3.0, 1), (0.0, 1)):
         got = map_roads_near([_poly([(0, 0), (0, 30)], [z, z])], EGO0)
         assert len(got) == kept, (z, len(got))
-    assert len(map_roads_near([_poly([(0, 0), (0, 30)], [None, None])], EGO0)) == 1  # no z: judged in plan only
-    # (6) radius: a long segment crossing the grid with both ends far away is kept (distance to the SEGMENT), a far road is not
+    assert len(map_roads_near([_poly([(0, 0), (0, 30)], [None, None])], EGO0)) == 1  # no z: judged in plan only here, then unknown
+    # (7) radius: a long segment crossing the grid with both ends far away is kept (distance to the SEGMENT), a far road is not
     assert len(map_roads_near([_poly([(-60, 20), (60, 20)], [0, 0])], EGO0)) == 1
     assert len(map_roads_near([_poly([(-300, 20), (300, 20)], [0, 0])], EGO0)) == 1, "crosses the grid, ends at 300 m"
     assert len(map_roads_near([_poly([(-60, 200), (60, 200)], [0, 0])], EGO0)) == 0
-    # (7) the height source is one seam: any f(xy) -> z drops into build_map_labels; NaN / out-of-range cells are unknown
-    from python.train.occ_map_labels import MapRoad, build_map_labels
-    from python.train.occ_map_labels import road_ground
+    # (7b) the free filter sees the stored float16 value: 0.4000001 is z cell 6 as float32 but 0.3999 (cell 5) once stored
+    key5 = G.keys_of(np.array([[1.0, 1.0, 0.2]]))
+    kept = occ_shards.drop_free_in_labelled(np.array([[1.0, 1.0, 0.4000001], [1.0, 1.0, 1.0], [1.0, 1.0, 0.2]], np.float32), key5)
+    assert kept.dtype == np.float16 and kept.shape == (1, 3) and float(kept[0, 2]) > 0.9, kept
+    assert occ_shards.drop_free_in_labelled(np.zeros((0, 3), np.float32), key5).shape == (0, 3)
+    # (8) the seam: deck_roads clips each segment to the stretch whose surface is in the layer voxel [lo, lo+0.4)
+    from python.train.occ_map_labels import deck_roads
 
-    road = MapRoad(np.array([[0.0, 0.0], [0.0, 40.0]]), 6.0, np.array([0.0, 4.0]))
-    g = road_ground([road], z_bias_m=0.0)
-    got = g(np.array([[0.0, 0.0], [0.0, 10.0], [1.0, 20.0], [0.0, 40.0], [6.0, 20.0], [20.0, 20.0]]))
-    assert np.allclose(got[:4], [0.0, 1.0, 2.0, 4.0], atol=1e-9) and np.isfinite(got[4]) and np.isnan(got[5]), got
-    ml = build_map_labels([road], ground=lambda xy: np.full(len(xy), 1.0))
-    assert (G.cell_of_key(ml.keys)[:, 2] == int((1.0 - G.z_min) // G.voxel_m)).all() and ml.keys.size == G.shape[0] * G.shape[1]
-    up = build_map_labels([MapRoad(road.xy, 6.0, np.array([9.0, 9.0]))], ground=road_ground([MapRoad(road.xy, 6.0, np.array([9.0, 9.0]))]))
-    assert up.keys.size == 0, "a road above the grid's z range is off-deck: no cells (not clipped onto the top cell)"
-    # a road with no z is not evidence of drivable ground, even where a neighbouring road gives the cell a height
-    bare = MapRoad(np.array([[6.0, 0.0], [6.0, 40.0]]), 3.0, None)
-    mixed = build_map_labels([road, bare], ground=road_ground([road, bare]))
-    ctr_m = G.centers_of_keys(mixed.keys)
-    shoulder = (np.abs(ctr_m[:, 0] - 5.6) < 0.25) & (ctr_m[:, 1] > 5) & (ctr_m[:, 1] < 30)
-    assert shoulder.any() and (mixed.cls[shoulder] == 0).all(), "a z-less road made shoulder cells drivable"
-    flat_ml = build_map_labels([road])  # legacy: flat layer over the whole grid
+    lo = G.z_min + 5 * G.voxel_m
+    v = G.voxel_m
+
+    def spans(zv, ys=None, **kw):
+        ys = np.arange(len(zv), dtype=float) * 12.0 if ys is None else ys
+        got = deck_roads([MapRoad(np.array([[0.0, y] for y in ys]), 6.0, np.asarray(zv, float))], **kw)
+        return [(round(float(g.xy[0, 1]), 6), round(float(g.xy[-1, 1]), 6)) for g in got]
+
+    assert spans([lo - v, lo + 2 * v]) == [(4.0, 8.0)], spans([lo - v, lo + 2 * v])  # crosses the voxel: clipped at 1/3..2/3
+    assert spans([lo + 2 * v, lo - v]) == [(4.0, 8.0)], "descending"
+    assert spans([lo - 2 * v, lo + 0.5 * v, lo + 0.6 * v, lo + 3 * v]) == [(9.6, 26.0)], "clipped at both ends, the full segment between joins them"
+    assert spans([lo + 0.1, lo + 0.2, lo + 0.3]) == [(0.0, 24.0)], "touching stretches are one piece"
+    assert spans([lo, lo]) == [(0.0, 12.0)] and spans([lo + v - 1e-6, lo + v - 1e-6]) == [(0.0, 12.0)], "voxel bounds: low inclusive"
+    assert spans([lo - 1e-6, lo - 1e-6]) == [] and spans([lo + v, lo + v]) == [], "voxel bounds: high exclusive, below out"
+    assert spans([lo + 0.1, np.nan, lo + 0.1]) == [] and spans([lo + 0.1, lo + 0.1, np.nan, lo + 0.1, lo + 0.1]) == [(0.0, 12.0), (36.0, 48.0)], "NaN ends a piece"
+    assert spans([lo + 0.2, lo + 0.2], z_bias_m=0.3) == [] and spans([lo - 0.3, lo - 0.3], z_bias_m=0.3) == [(0.0, 12.0)], "the bias moves the surface"
+    assert deck_roads([MapRoad(np.array([[0.0, 0.0], [0.0, 12.0]]), 6.0, None)]) == [], "no z: not on the deck"
+    ring = MapRoad(np.array([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]), 4.0, np.full(4, lo + 0.1), closed=True)
+    assert len(deck_roads([ring])) == 1 and deck_roads([ring])[0].xy.shape[0] == 5, "a closed ring stays one run (first vertex repeated)"
+    road = MapRoad(np.array([[0.0, 0.0], [0.0, 40.0]]), 6.0, np.array([lo + 0.1, lo + 0.1]))
+    ml = build_map_labels([road], reach_m=3.0)
+    xs = G.centers_of_keys(ml.keys)
+    assert (G.cell_of_key(ml.keys)[:, 2] == 5).all() and 0 < ml.keys.size < G.shape[0] * G.shape[1]
+    assert np.abs(xs[:, 0]).max() <= 3.0 + 3.0 + G.voxel_m and (ml.cls[np.abs(xs[:, 0]) > 3.0 + G.voxel_m] == 0).all(), "other cells only beside the road, within reach"
+    assert (ml.cls[(np.abs(xs[:, 0]) < 2.5) & (xs[:, 1] > 2) & (xs[:, 1] < 38)] == 1).all()
+    assert build_map_labels([road], reach_m=0.0).keys.size < ml.keys.size
+    flat_ml = build_map_labels([road])  # reach None: the flat layer over the whole grid
     assert flat_ml.keys.size == G.shape[0] * G.shape[1] and (G.cell_of_key(flat_ml.keys)[:, 2] == 5).all()
-    print(f"map ground: climb cells at their own z ({int(mapd.sum())} drivable), unknown beyond reach / no z, deck gate +-3 in / +-6 out, "
-          "segment radius, free filter, seam OK")
+    print("map ground: clip_000 downhill unlabelled past the deck (flat before), 10% climb only its on-deck piece, "
+          "off-deck / no-z roads write nothing, free filter, deck gate +-3 in / +-6 out, radius, seam OK")
 
 
 def check_trainer_reads_age(tmp: Path) -> None:

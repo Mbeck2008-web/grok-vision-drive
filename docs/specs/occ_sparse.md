@@ -645,12 +645,17 @@ Shard build rules (audit O11 / O12 / O19; `occ_shards.recording_to_shards`):
   black); `train()` passes them to the net (`cam_drop` multiplies a random dropout on
   top). A sample missing a rig camera's age is an error; one with no `cam_age_s` at
   all (pre-stagger / synthetic) weighs every camera 1.
-- **Map ground at the road's own height.** Each map cell takes the z of the nearest
-  road (`occ_map_labels.road_ground`, dump z + `MAP_ROAD_Z_BIAS_M`); a cell with no
-  known height (no road z, farther than 3 m from a road edge, or outside the grid's z
-  range) is UNKNOWN: not written, neither drivable nor other. `occ_shards.map_ground`
-  is the one seam for a better height source (road-network centerline z, past-pose
-  slope). Roads more than 4 m above / below the ego are other decks and are dropped.
+- **Map ground on the ego's deck only.** The map layer is flat in the ego frame
+  (`MAP_GROUND_Z`, the car's own grade line). It is written only where the map road's
+  surface (dump z + `MAP_ROAD_Z_BIAS_M`, linear between vertices) lies in that layer's
+  voxel (`occ_map_labels.deck_roads`, called from `occ_shards.map_deck_roads`): drivable
+  inside such a road, other within `OTHER_REACH_M` (3 m) of its edge. Every other cell is
+  UNKNOWN: not written, neither drivable nor other. That covers a descent / crest ahead,
+  stairs, another deck, a road without z. Roads more than 4 m above / below the ego are
+  dropped first. This is the idea of the signal `on_ego_deck` (car grade line vs surface z)
+  with the voxel as tolerance, written fresh here and tighter (no grade / 6 m allowance:
+  a flat cell wrong by more than a voxel is the bug). `map_deck_roads` is the one seam for
+  #291's `gt_geom` ground helper (centreline z, then past-pose slope).
 
 ## Risks
 

@@ -291,6 +291,40 @@ def check_sign_positions_say_what_they_are() -> None:
     print("  signal labels: pos_kind=stop_point; scenetree labels: pos_kind=sign_object")
 
 
+def check_static_g3_boundary_is_pinned() -> None:
+    """Skeptic r4 item 9 / F8b: a scenetree sign exactly SIGN_BEHIND_M (1.0 m) behind is kept, 1.05 m dropped."""
+    from python.collect.static_signs import merge_static_into_rows
+
+    state = {"t": 1.0, "tags": {"map": "west_coast_usa"}, "ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}}
+    catalog = {"src": "scenetree", "maps": {"west_coast_usa": {"matches": 2, "signs": [
+        {"cls": "stop_sign", "pos": [10.0, -1.0, 0.0], "shapeName": "/art/shapes/objects/s_sign_stop.dae"},
+        {"cls": "yield", "pos": [-10.0, -1.05, 0.0], "shapeName": "/art/shapes/objects/s_sign_yield.dae"},
+    ]}}}
+    rows = merge_static_into_rows([{"t": 1.0, "signs": []}], [state], catalog)
+    got = [(s["cls"], round(float(s["y"]), 2)) for s in rows[0]["signs"]]
+    assert got == [("stop_sign", -1.0)], rows
+    print("  static G3: y=-1.00 kept, y=-1.05 dropped")
+
+
+def check_deck_gate_uses_future_track_only() -> None:
+    """Skeptic r4 item 8 / F4e: the 3-D gate reads the track height from row k on, never the past.
+
+    The car first drove south UNDER the bar's plan point on a lower deck (z -2), looped, and now drives
+    north on the bar's own road (z 0). The past pass must not make the bar 'another deck'."""
+    import label_stoplines as ls
+
+    south = [{"t": float(i), "ego": {"pos": [0.0, 40.0 - 2.0 * i, -2.0], "dir": [0.0, -1.0, 0.0]}} for i in range(30)]
+    north = [{"t": float(30 + j), "ego": {"pos": [0.0, -16.0 + 2.0 * j, 0.0], "dir": [0.0, 1.0, 0.0]}} for j in range(40)]
+    states = south + north
+    k = 38
+    assert states[k]["ego"]["pos"][1] == 0.0
+    paint = PaintedLanes(_road(0.0) + [_line([(-2.5, 15.0), (2.5, 15.0)], z=0.0)])
+    out = [ls.label_row(paint, st) if i == k else {"t": st["t"], "bars": []} for i, st in enumerate(states)]
+    b = _bar(ls.flag_ego_lane(out, states, deck_dz_m=1.5)[k], 15.0)
+    assert b["ego_lane"] is True, b
+    print("  deck gate: an earlier pass under the bar (z -2) does not count; future track z 0 -> True")
+
+
 def main() -> None:
     check_sign_positions_say_what_they_are()
     check_only_solid_white_is_a_stop_bar()
@@ -305,6 +339,8 @@ def main() -> None:
     check_past_track_is_not_the_approach()
     check_dropped_pose_keeps_index()
     check_track_tolerances_are_pinned()
+    check_static_g3_boundary_is_pinned()
+    check_deck_gate_uses_future_track_only()
     print("test_label_geometry_r5: OK")
 
 

@@ -1044,6 +1044,7 @@ class RawFrameWriter:
                 "mono_before": mono_before,
                 "mono_after": mono_after,
                 "call_s": _call_s_of(stamp),
+                "cam_read_mode": stamp.get("cam_read_mode") if isinstance(stamp, dict) else None,
                 **_capture_of(stamp),
                 "dt_s": cam_dt,
                 "shape": [int(v) for v in shape],

@@ -144,12 +144,110 @@ def check_non_buffers_pass_through() -> None:
     assert got["colour"].shape == (4, 4, 3)
 
 
+def _with_mode(on: bool):
+    class _Ctx:
+        def __enter__(self):
+            self.old = collect._CAM_OWN["on"]
+            collect._CAM_OWN["on"] = on
+
+        def __exit__(self, *exc):
+            collect._CAM_OWN["on"] = self.old
+
+    return _Ctx()
+
+
+def check_flag_on_labels_and_copies() -> None:
+    import tempfile
+
+    from python.data.raw_frames import RawFrameWriter
+
+    shm = bytearray(b"\x10" * (64 * 48 * 4))
+    cam = _ViewCam(memoryview(shm))
+    cam.resolution = (64, 48)
+    with _with_mode(True), tempfile.TemporaryDirectory() as d:
+        frames, stamps, reasons = collect._poll_cameras({"main": cam})
+        assert reasons == {} and stamps["main"]["cam_read_mode"] == "copy", stamps
+        row = RawFrameWriter(d, []).write(frames, t=time.time(), timestamps=stamps)
+        assert row["cams"]["main"]["cam_read_mode"] == "copy", row["cams"]["main"]
+
+
+def check_flag_off_is_slice_only_and_labelled() -> None:
+    """OFF = main's behaviour: a view, no copy. call_s is then the ~4 us slice and says so (``cam_read_mode``)."""
+    import tempfile
+
+    from python.data.raw_frames import RawFrameWriter
+
+    w, h = 1280, 960
+    shm = bytearray(b"\x20" * (w * h * 4))
+    cam = _ViewCam(memoryview(shm))
+    cam.resolution = (w, h)
+    copies = []
+    for _ in range(7):
+        t0 = time.perf_counter()
+        bytes(memoryview(shm))
+        copies.append(time.perf_counter() - t0)
+    with _with_mode(False), tempfile.TemporaryDirectory() as d:
+        frames, stamps, reasons = collect._poll_cameras({"main": cam})
+        assert reasons == {} and "main" in frames, reasons
+        st = stamps["main"]
+        assert st["cam_read_mode"] == "slice", st
+        assert st["call_s"] < 0.5 * min(copies), ("slice-only call_s should be the view, not the copy", st["call_s"], min(copies))
+        row = RawFrameWriter(d, []).write(frames, t=time.time(), timestamps=stamps)
+        assert row["cams"]["main"]["cam_read_mode"] == "slice", row["cams"]["main"]
+        # no copy was made: the reading is still the live view, and the colour key is not dropped
+        image, reason, raw = collect._read_camera("main", cam, {})
+        assert isinstance(raw["colour"], memoryview), type(raw["colour"])
+        got = collect._fetch_camera("main", cam)
+        assert "colour" in got["raw"], sorted(got["raw"])
+        assert got["window"]["read_mode"] == "slice"
+
+
+def check_poll_branch_is_labelled_poll() -> None:
+    class _PollOnly:
+        resolution = (8, 6)
+
+        def poll(self) -> object:
+            return {"colour": np.full((6, 8, 3), 40, np.uint8)}
+
+    for on in (True, False):
+        with _with_mode(on):
+            _, stamps, reasons = collect._poll_cameras({"main": _PollOnly()})
+            assert reasons == {} and stamps["main"]["cam_read_mode"] == "poll", stamps
+
+
+def check_flag_resolution() -> None:
+    f = collect.own_buffers_setting
+    env = collect.OWN_BUFFERS_ENV
+    assert f(None, {}) is True  # default ON
+    assert f(None, {env: "off"}) is False and f(None, {env: "0"}) is False and f(None, {env: "FALSE"}) is False
+    assert f(None, {env: "on"}) is True and f(None, {env: "1"}) is True
+    assert f("off", {env: "on"}) is False and f("on", {env: "off"}) is True  # CLI beats env
+    assert f(None, {env: "banana"}) is True  # unreadable env: default, with a warning
+    ns = collect.build_parser().parse_args([])
+    assert ns.cam_own_buffers is None
+    assert collect.build_parser().parse_args(["--cam-own-buffers", "off"]).cam_own_buffers == "off"
+    import contextlib
+    import io
+
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            collect.build_parser().parse_args(["--cam-own-buffers", "maybe"])
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("bad --cam-own-buffers value accepted")
+
+
 def main() -> None:
     check_real_memoryview_read_is_inside_window()
     check_injected_delay_is_measured()
     check_stamps_are_taken_after_the_read()
     check_raw_is_a_snapshot()
     check_non_buffers_pass_through()
+    check_flag_on_labels_and_copies()
+    check_flag_off_is_slice_only_and_labelled()
+    check_poll_branch_is_labelled_poll()
+    check_flag_resolution()
     print("test_cam_read_time OK")
 
 

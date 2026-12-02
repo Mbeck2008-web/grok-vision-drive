@@ -184,6 +184,27 @@ def test_origin_term_is_camera_independent() -> None:
         assert abs(w - c) <= 0.15, f"{name}: wide {w:+.3f} vs chase {c:+.3f}"
 
 
+def test_height_term_removes_the_below_surface_offset() -> None:
+    """The ref node is 0.14 m above the sbr origin (up part of ``ref_in_origin_m``). Recorded depth sees the road surface;
+    the decal laid in the origin frame without that term sits 0.09-0.18 m below it on every camera (the gallery's
+    0.1-0.15 m shared constant), with it <= 0.07 m. Depth cannot see paint, so this says nothing about along-road."""
+    ref = sbr_ref()
+    for label in ("straight_main", "straight_narrow", "straight_main_b", "straight_chase", "straight_wide"):
+        c = CASES[label]
+        med = {}
+        for name, r in (("none", (0.0, 0.0, 0.0)), ("full", ref)):
+            dec = VO.world_to_origin_frame(_decal_world(c), c["ego"]["pos"], c["ego"]["dir"], c["ego"]["up"], r)
+            pts, _ = _image_points(c)
+            d2 = np.hypot(pts[:, None, 0] - dec[None, :, 0], pts[:, None, 1] - dec[None, :, 1])
+            j = d2.argmin(1)
+            m = d2[np.arange(len(pts)), j] < 0.5
+            assert m.sum() >= 10, (label, name)
+            med[name] = float(np.median(pts[m, 2] - dec[j[m], 2]))
+        assert med["none"] >= 0.08, (label, med)
+        assert abs(med["full"]) <= 0.07, (label, med)
+        assert med["none"] - med["full"] >= 0.10, (label, med)  # the shift moves it by about the 0.14 m up part
+
+
 def _f12_passes(world_to_origin, ref) -> bool:
     for label in ("f12_v0_near", "f10_v0_wide", "f10_v0_far"):
         if abs(residual(CASES[label], ref, world_to_origin)["median"]) > TOL_M:
@@ -239,6 +260,7 @@ def main() -> None:
     test_second_orientation_separates_lateral_and_forward()
     test_v0_cameras_agree_with_the_decal_and_each_other()
     test_origin_term_is_camera_independent()
+    test_height_term_removes_the_below_surface_offset()
     test_mutants_die()
     print("test_overlay_origin: OK")
 

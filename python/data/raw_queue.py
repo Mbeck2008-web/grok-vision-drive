@@ -33,6 +33,7 @@ class RawWriteQueue:
         *,
         max_bytes: int = DEFAULT_QUEUE_BYTES,
         workers: int = DEFAULT_WORKERS,
+        gt_worker: Any = None,
     ) -> None:
         self.writer = writer
         self.max_depth = max(1, int(max_depth))
@@ -64,6 +65,15 @@ class RawWriteQueue:
         self._commit_s_max = 0.0
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
+        # Off-tick train-gt: expected / resolved keys per submit seq, plus
+        # decoded planes waiting to merge into the same write as the colour.
+        self._gt = None
+        self._gt_owned = False
+        self._gt_expect: dict[int, set[str]] = {}
+        self._gt_done: dict[int, set[str]] = {}
+        self._gt_ready: dict[int, dict[str, Any]] = {}
+        self._gt_stamps: dict[int, dict[str, Any]] = {}
+        self._gt_dropped: dict[int, set[str]] = {}
         nworkers = max(1, int(workers))
         self._nworkers = nworkers
         self._threads = [
@@ -74,11 +84,18 @@ class RawWriteQueue:
         for thread in self._threads:
             thread.start()
         self._commit.start()
+        if gt_worker is not None:
+            self._gt = gt_worker
+            self._gt_owned = False
+            if getattr(self._gt, "on_result", None) is None:
+                self._gt.on_result = self._on_gt_result
+            if getattr(self._gt, "on_fail", None) is None:
+                self._gt.on_fail = self._on_gt_fail
 
     def _inflight(self) -> int:
         return int(self._queued + self._encoding + self._ready_n + self._committing)
 
-    def submit(self, frames: Any, **kwargs: Any) -> bool:
+    def submit(self, frames: Any, *, gt_jobs: Any = None, **kwargs: Any) -> bool:
         copied = {}
         nbytes = 0
         for cam_id, image in dict(frames or {}).items():
@@ -88,6 +105,7 @@ class RawWriteQueue:
                 nbytes += int(arr.nbytes)
         if not copied:
             return True
+        jobs = list(gt_jobs or [])
         with self._lock:
             if self._inflight() >= self.max_depth or self._bytes + nbytes > self.max_bytes:
                 self.dropped += 1
@@ -98,12 +116,103 @@ class RawWriteQueue:
             self._bytes += nbytes
             self.enqueued += 1
             self._peak = max(self._peak, self._inflight())
+            if jobs:
+                self._gt_expect[seq] = {str(job.cam_id) for job in jobs}
+                self._gt_done[seq] = set()
+                self._gt_ready[seq] = {}
+                self._gt_stamps[seq] = {}
+                self._gt_dropped[seq] = set()
+        if jobs:
+            self._ensure_gt()
+            for job in jobs:
+                job.seq = seq
+                if not self._gt.try_submit(job):
+                    self._mark_gt_resolved(seq, str(job.cam_id), dropped=True)
+                    print(
+                        f"collect drop train_gt queue full cam={job.cam_id} seq={seq}",
+                        flush=True,
+                    )
         self._q.put((seq, copied, kwargs, nbytes))
         return True
 
+    def _ensure_gt(self) -> None:
+        if self._gt is not None:
+            return
+        import os
+
+        from python.data.gt_offtick import DEFAULT_MAX_BYTES, TrainGtOfftick
+
+        # Match writer depth so a deep test queue (fake collect) does not
+        # drop labels. Byte cap is one 640x480 depth+ann plane-pair (~2.5 MiB)
+        # times that job budget, hard-capped at 8 GiB so a mocked 100k-deep
+        # loop cannot try to hold terabytes. The default 512 MiB only covers
+        # ~25 ticks of 8-cam snaps and would starve GT while colour still fits.
+        job_budget = max(64, int(self.max_depth) * 8)
+        per_job = 640 * 480 * 8
+        max_bytes = min(8 * 1024 * 1024 * 1024, max(int(DEFAULT_MAX_BYTES), job_budget * per_job))
+        nworkers = max(2, min(8, int(os.cpu_count() or 4)))
+        self._gt = TrainGtOfftick(
+            max_depth=job_budget,
+            max_bytes=max_bytes,
+            workers=nworkers,
+            on_result=self._on_gt_result,
+            on_fail=self._on_gt_fail,
+        )
+        self._gt_owned = True
+
+    def _on_gt_result(self, job: Any, planes: dict[str, Any]) -> None:
+        seq = int(job.seq)
+        with self._cv:
+            ready = self._gt_ready.setdefault(seq, {})
+            ready.update(dict(planes or {}))
+            if job.stamp is not None:
+                stamps = self._gt_stamps.setdefault(seq, {})
+                for key in planes or {}:
+                    stamps[str(key)] = job.stamp
+            self._gt_done.setdefault(seq, set()).add(str(job.cam_id))
+            self._cv.notify_all()
+
+    def _on_gt_fail(self, job: Any, exc: BaseException) -> None:
+        from python.data.gt_offtick import note_decode_failure
+
+        n = note_decode_failure()
+        if n == 1:
+            print(
+                f"collect WARNING train_gt decode failed for {job.cam_id} "
+                f"({type(exc).__name__}: {exc}); GT skipped, colour kept "
+                "(count in train_gt_failures)",
+                flush=True,
+            )
+        self._mark_gt_resolved(int(job.seq), str(job.cam_id), dropped=False)
+
+    def _mark_gt_resolved(self, seq: int, cam_id: str, *, dropped: bool) -> None:
+        with self._cv:
+            self._gt_done.setdefault(int(seq), set()).add(str(cam_id))
+            if dropped:
+                self._gt_dropped.setdefault(int(seq), set()).add(str(cam_id))
+            self._cv.notify_all()
+
+    def _gt_complete(self, seq: int) -> bool:
+        expect = self._gt_expect.get(int(seq))
+        if not expect:
+            return True
+        return expect <= self._gt_done.get(int(seq), set())
+
+    def _wait_gt(self, seq: int) -> tuple[dict[str, Any], dict[str, Any], set[str]]:
+        """Block the encode thread (not the tick) until this seq's GT is resolved."""
+        with self._cv:
+            while not self._gt_complete(seq):
+                self._cv.wait(timeout=0.05)
+            planes = dict(self._gt_ready.pop(int(seq), {}) or {})
+            stamps = dict(self._gt_stamps.pop(int(seq), {}) or {})
+            dropped = set(self._gt_dropped.pop(int(seq), set()) or set())
+            self._gt_expect.pop(int(seq), None)
+            self._gt_done.pop(int(seq), None)
+            return planes, stamps, dropped
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            return {
+            out = {
                 "queue_depth": self._inflight(),
                 "queue_max": int(self.max_depth),
                 "queue_bytes": int(self._bytes),
@@ -119,6 +228,9 @@ class RawWriteQueue:
                 "commit_s_last": round(float(self._commit_s_last), 4),
                 "commit_s_max": round(float(self._commit_s_max), 4),
             }
+        if self._gt is not None:
+            out.update(self._gt.stats())
+        return out
 
     def wait_empty(self, timeout_s: float = 30.0) -> bool:
         """Block until every submitted frame has been committed, or time runs out."""
@@ -143,6 +255,12 @@ class RawWriteQueue:
         if self._closed:
             return self.flush_report()
         self._closed = True
+        if self._gt is not None:
+            try:
+                self._gt.close(timeout_s=max(0.1, float(timeout_s)))
+            except Exception as exc:  # noqa: BLE001 — reported in flush_report
+                if not self.error:
+                    self.error = f"gt close {type(exc).__name__}: {exc}"
         for _ in self._threads:
             self._q.put(_STOP)
         deadline = time.monotonic() + max(0.1, float(timeout_s))
@@ -176,7 +294,7 @@ class RawWriteQueue:
                 and not self._close_failed
                 and int(self.written) == int(self.enqueued)
             )
-            return {
+            report = {
                 "ok": bool(ok),
                 "closed": bool(self._closed),
                 "enqueued": int(self.enqueued),
@@ -186,6 +304,31 @@ class RawWriteQueue:
                 "unflushed": unflushed,
                 "error": self.error,
             }
+        if self._gt is not None:
+            report.update(self._gt.stats())
+            report["gt_attempts"] = int(report.get("gt_enqueued") or 0) + int(report.get("gt_dropped") or 0)
+        return report
+
+    def _merge_gt(self, seq: int, payload: Any, kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        planes, stamps, dropped = self._wait_gt(int(seq))
+        if planes:
+            if self._encoded:
+                payload = list(payload or [])
+                payload.extend(encode_cameras(planes))
+            elif isinstance(payload, dict):
+                payload = dict(payload)
+                payload.update(planes)
+        if stamps or dropped:
+            kwargs = dict(kwargs or {})
+        if stamps:
+            ts = dict(kwargs.get("timestamps") or {})
+            ts.update(stamps)
+            kwargs["timestamps"] = ts
+        if dropped:
+            tags = dict(kwargs.get("tags") or {})
+            tags["gt_dropped_cams"] = sorted(dropped)
+            kwargs["tags"] = tags
+        return payload, kwargs
 
     def _encode(self) -> None:
         while True:
@@ -210,6 +353,8 @@ class RawWriteQueue:
                     if self._encoded and not payload:
                         print("collect encode failed: no camera bytes", flush=True)
                         payload = None
+                if payload is not None:
+                    payload, kwargs = self._merge_gt(seq, payload, kwargs)
                 spent = time.monotonic() - began
                 with self._cv:
                     self._encode_s_last = spent

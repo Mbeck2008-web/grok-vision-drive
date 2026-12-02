@@ -657,18 +657,37 @@ Shard build rules (audit O11 / O12 / O19; `occ_shards.recording_to_shards`):
   sample (camera labels only; `meta.map_pose` names the reason). Clips recorded before
   the capture stamp (all of them today, clip_000 included) therefore carry camera labels
   only. `meta.map_pose_lag_s` is the row pose read minus the stamp.
-- **Map ground never contradicts the sample's own depth.** The layer is flat in the ego
-  frame (`MAP_GROUND_Z`). Its height is not a clip-fitted bias: each sample measures one
-  offset (camera surface minus map z) over the columns where its label cameras see road
-  in the ground voxel (`occ_map_labels.sample_offset`). A road is kept only if the image
-  supports it (`surface_deck_roads`): >= 4 agreeing road columns, and >= 80 % of its
-  evidence agreeing (evidence = camera-seen columns of the road, plus unseen ones where a
-  free camera ray went more than 0.15 m below the map surface); it is then clipped to the
-  stretch within 0.15 m of the measured surface, square ends, and each piece is checked
-  again. Then the map writes only columns no label camera sees and no free ray crossed
-  below the voxel (`unseen_only`), and `merge_targets` keeps every camera cell as the
-  camera labelled it. Everything else is UNKNOWN: not written, neither drivable nor
-  other. `map_deck_roads` stays the one seam for #291's `gt_geom` ground helper.
+- **Map ground: deck / z from the sample's own depth, dropped only where depth contradicts it.**
+  The layer is flat in the ego frame (`MAP_GROUND_Z`). Its height is not a clip-fitted
+  bias: each sample measures one offset (camera surface minus map z) over the columns
+  where its label cameras see road in the ground voxel (`occ_map_labels.sample_offset`;
+  fewer than 4 such columns: no map roads, the height is unknown). Each road is moved by
+  that offset and clipped to the stretch within 0.15 m of the measured surface, square
+  ends (the deck / z selection, `surface_deck_roads`). A road or piece is dropped only
+  when the image CONTRADICTS it: >= 4 of its evidence columns disagree and < 80 % agree
+  (evidence = camera-seen columns of the road, plus columns where a free camera ray went
+  more than 0.15 m below the map surface). A road the cameras never see is NOT dropped.
+- **Per-ray visibility (`hid`, shard schema 2).** Every key of a sample carries `hid`
+  (uint8): `0` seen, `1` hidden, `2` out_of_view (`occ_labels.ray_state`). A probe point
+  is projected into each label camera and compared with that pixel's depth ray: the ray
+  ENDS in the probe's cell (or within 0.2 m of it) = hit; the ray passes the point before
+  its hit (sky rays to the far plane) = free; the point lies beyond the ray's first hit =
+  behind; outside the frustum / depth 0 = out. Over cameras: hit > free > behind > out.
+  Camera hit cells are `0`; a traffic-box cell is probed at its centre (free / hit `0`,
+  behind `1`, out `2`). A map ground cell is probed at its floor, centre and top: floor
+  FREE with no ray ending in the cell = a ray passed below the claimed ground, the depth
+  contradicts it: dropped (UNKNOWN). Otherwise any hit `0`, else any behind `1` (hidden:
+  the map label is kept), else `2` (out of every camera's view: kept, tagged, not called
+  seen). `merge_targets_hid` keeps every camera cell as the camera labelled it.
+- **Traffic boxes at the capture stamp.** Sized traffic boxes use the image pose AND the
+  traffic lerped (per car name) between the two traffic rows of one drive that bracket
+  `cap_est` (<= 0.6 s apart, `occ_shards.image_traffic`). No stamp / no bracket: no boxes
+  (`meta.traffic_pose` names why); visible cars are still `vehicle` from semantics.
+- **Schema contract.** `meta.shard_schema == 2` and `hid.npy` aligned with `keys.npy`. The
+  writer refuses a sample without a valid `hid`; `occ_train.QueryDataset` raises
+  `ShardSchemaError` for any other version, a missing / misaligned / out-of-range `hid`
+  (never a default to seen), and tags each query with its cell's `hid` (`-1` unlabelled).
+  `map_deck_roads` stays the one seam for #291's `gt_geom` ground helper.
 
 ## Risks
 

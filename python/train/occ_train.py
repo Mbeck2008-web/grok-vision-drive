@@ -99,6 +99,7 @@ def sample_queries(
     levels: Sequence[int] = LEVELS,
     vis_keys: np.ndarray | None = None,
     visible_only: bool = False,
+    hid: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Fixed-size sparse query set + targets for one labelled tick.
 
@@ -113,6 +114,10 @@ def sample_queries(
     the visible / occluded split. ``visible_only=True`` reproduces the old
     camera-masked loss (occluded queries weight 0) and exists for the trace
     test only.
+
+    ``hid`` (shard schema 2, per key: 0 seen / 1 hidden / 2 out_of_view) tags each query
+    with its cell's value (``-1``: not a labelled cell). Hidden cells are targets like any
+    other; the tag is for the seen / hidden split.
     """
     keys = np.asarray(keys, dtype=np.int64)
     coarse_grids = [grid.coarse(f) for f in levels]
@@ -179,8 +184,20 @@ def sample_queries(
     any_w = np.ones(anyt.shape, np.float32)
     if visible_only:
         W = np.where(vis, W, 0.0); C = np.where(vis, C, -1); any_w[~vis] = 0.0
-    return {"pts": P.astype(np.float32), "occ": O.astype(np.float32), "occ_w": W.astype(np.float32),
-            "any": anyt.astype(np.float32), "any_w": any_w, "cls": C.astype(np.int64), "vis": vis.astype(np.float32)}
+    out = {"pts": P.astype(np.float32), "occ": O.astype(np.float32), "occ_w": W.astype(np.float32),
+           "any": anyt.astype(np.float32), "any_w": any_w, "cls": C.astype(np.int64), "vis": vis.astype(np.float32)}
+    if hid is not None:
+        h = np.asarray(hid)
+        if h.shape != keys.shape:
+            raise ValueError(f"hid {h.shape} does not match keys {keys.shape}")
+        tag = np.full(P.shape[0], -1, np.int8)
+        if keys.size:
+            qk = grid.keys_of(P.astype(np.float64))
+            pos = np.clip(np.searchsorted(keys, qk), 0, keys.size - 1)
+            lab = keys[pos] == qk
+            tag[lab] = h[pos[lab]].astype(np.int8)
+        out["hid"] = tag
+    return out
 
 
 def prep_image(img_bgr: np.ndarray, cam: PinholeCam) -> np.ndarray:
@@ -229,10 +246,16 @@ class QueryDataset:
         return len(self.shards)
 
     def __getitem__(self, i: int) -> dict[str, Any]:
+        from python.data.occ_shards import SHARD_SCHEMA, ShardSchemaError, check_hid
+
         s = self.shards[i]
+        ver = s["meta"].get("shard_schema")
+        if ver != SHARD_SCHEMA:  # an old shard has no per-key visibility: refused, never defaulted to seen
+            raise ShardSchemaError(f"sample {i}: shard_schema {ver!r} != {SHARD_SCHEMA}; rebuild the shards")
+        hid = check_hid(s["keys"], s.get("hid"))
         self.calls += 1
         rng = np.random.default_rng((self.seed, int(i), self.calls))
-        out = sample_queries(s["keys"], s["cls"], s["free"], rng, grid=self.grid, vis_keys=s.get("vis"), **self.q)
+        out = sample_queries(s["keys"], s["cls"], s["free"], rng, grid=self.grid, vis_keys=s.get("vis"), hid=hid, **self.q)
         out["images"] = [prep_image(s["images"][c.cam_id], c) for c in self.cams]
         out["cam_w"] = shard_cam_weights([c.cam_id for c in self.cams], s["meta"])
         out["recovery"] = bool(s["meta"].get("recovery"))
@@ -242,7 +265,8 @@ class QueryDataset:
 def collate(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     import torch
 
-    out = {k: torch.from_numpy(np.stack([b[k] for b in batch])) for k in ("pts", "occ", "occ_w", "any", "any_w", "cls", "vis")}
+    names = ("pts", "occ", "occ_w", "any", "any_w", "cls", "vis") + (("hid",) if "hid" in batch[0] else ())
+    out = {k: torch.from_numpy(np.stack([b[k] for b in batch])) for k in names}
     out["images"] = [torch.from_numpy(np.stack([b["images"][k] for b in batch])) for k in range(len(batch[0]["images"]))]
     if "cam_w" in batch[0]:
         out["cam_w"] = torch.from_numpy(np.stack([b["cam_w"] for b in batch]).astype(np.float32))
@@ -274,8 +298,12 @@ def occ_loss(out: Mapping[str, Any], batch: Mapping[str, Any]) -> tuple[Any, dic
         tgt = batch["occ"][m] > 0.5
         inter = float((pred & tgt).sum())
         union = float((pred | tgt).sum())
-    return total, {"loss": float(total.detach()), "occ": float(l_occ.detach()), "any": float(l_any.detach()),
-                   "cls": float(l_cls.detach()), "iou": inter / union if union else 0.0}
+    stats = {"loss": float(total.detach()), "occ": float(l_occ.detach()), "any": float(l_any.detach()),
+             "cls": float(l_cls.detach()), "iou": inter / union if union else 0.0}
+    if "hid" in batch:  # share of occupied targets that no camera saw (hidden / out of view)
+        pos_q = batch["occ"] > 0.5
+        stats["occ_hidden_frac"] = float((batch["hid"][pos_q] > 0).float().mean()) if bool(pos_q.any()) else 0.0
+    return total, stats
 
 
 def resolve_amp(mode: str, device: Any) -> bool:

@@ -36,6 +36,24 @@ SHARD_MAX_BYTES = 1 << 30
 SHARD_PATTERN = "occ-{:06d}.tar"
 INDEX_SUFFIX = ".idx.json"
 INDEX_KIND = "gvd_occ_shard_index_1"
+# Sample schema (``meta['shard_schema']``). 2 (#298 r3): every sample carries ``hid.npy``,
+# uint8 per key: 0 seen, 1 hidden (beyond a ray's first depth hit), 2 out_of_view
+# (``occ_labels.HID_*``). Readers that train refuse anything else (``ShardSchemaError``).
+SHARD_SCHEMA = 2
+
+
+class ShardSchemaError(ValueError):
+    """A sample is not of ``SHARD_SCHEMA`` (old version, or no / bad ``hid`` field)."""
+
+
+def check_hid(keys: np.ndarray, hid: Any) -> np.ndarray:
+    """``hid`` aligned with ``keys`` and in {0, 1, 2}, else ``ShardSchemaError`` (never a default)."""
+    if hid is None:
+        raise ShardSchemaError("sample has no 'hid' field (per-key visibility, shard schema 2)")
+    h = np.asarray(hid)
+    if h.shape != np.asarray(keys).shape or (h.size and (h.dtype.kind not in "ui" or int(h.min()) < 0 or int(h.max()) > 2)):
+        raise ShardSchemaError(f"'hid' {h.dtype}{h.shape} is not one of 0/1/2 per key {np.asarray(keys).shape}")
+    return h.astype(np.uint8)
 
 
 class ShardOnlyError(ValueError):
@@ -124,10 +142,12 @@ class ShardWriter:
         members.append((f"{key}.keys.npy", _npy_bytes(np.asarray(labels["keys"], dtype=np.int64))))
         members.append((f"{key}.cls.npy", _npy_bytes(np.asarray(labels["cls"], dtype=np.uint8))))
         members.append((f"{key}.free.npy", _npy_bytes(np.asarray(labels["free"], dtype=np.float16))))
+        members.append((f"{key}.hid.npy", _npy_bytes(check_hid(labels["keys"], labels.get("hid")))))
         if labels.get("vis") is not None:  # optional: camera-ray visibility keys (metric split only)
             members.append((f"{key}.vis.npy", _npy_bytes(np.asarray(labels["vis"], dtype=np.int64))))
         m = dict(meta)
         m["cams"] = sorted(images)
+        m["shard_schema"] = SHARD_SCHEMA
         members.append((f"{key}.meta.json", json.dumps(m, sort_keys=True).encode("utf-8")))
         size = sum(len(b) + 1024 for _, b in members)
         if self._tar is None or (int(self._tar.offset) + size > self.max_bytes and self._index):
@@ -257,6 +277,8 @@ class OccShardDataset:
                "free": load("free.npy").astype(np.float32), "meta": meta}
         if "vis.npy" in blobs:
             out["vis"] = load("vis.npy")
+        if "hid.npy" in blobs:
+            out["hid"] = load("hid.npy")
         return out
 
     def close(self) -> None:
@@ -369,6 +391,77 @@ def _pose_at(rows: Sequence[Mapping[str, Any]], k: int, t: float, clock: str) ->
         return {"pos": (pa + w * (pb - pa)).tolist(), "dir": (d / np.linalg.norm(d)).tolist(),
                 "up": (u / np.linalg.norm(u)).tolist()}
     return None
+
+
+# Traffic (2 Hz rows, world frame) at main's capture stamp (#298 r3 hidden-cell rule 3): each car
+# is lerped between the two traffic rows of one drive that bracket the stamp (pose clock), no
+# more than this far apart; a car missing from either row, or no bracket: not boxed.
+TRAFFIC_MAX_GAP_S = 0.6
+TRAFFIC_SEARCH_ROWS = 24
+
+
+def _traffic_of(row: Mapping[str, Any]) -> list[Any] | None:
+    tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
+    tr = tags.get("traffic")
+    return list(tr) if isinstance(tr, (list, tuple)) else None
+
+
+def _traffic_at(rows: Sequence[Mapping[str, Any]], k: int, t: float, clock: str) -> list[dict[str, Any]] | None:
+    """World-frame traffic at ``t`` (``clock``), or None when no two traffic rows bracket it."""
+    cand = [k]
+    j = k
+    while j > 0 and k - j < TRAFFIC_SEARCH_ROWS and _same_drive(rows[j - 1], rows[j]):
+        j -= 1
+        cand.append(j)
+    j = k
+    while j + 1 < len(rows) and j - k < TRAFFIC_SEARCH_ROWS and _same_drive(rows[j], rows[j + 1]):
+        j += 1
+        cand.append(j)
+    a = b = None
+    for j in cand:
+        tj = _pose_time(rows[j], clock)
+        if tj is None or _traffic_of(rows[j]) is None:
+            continue
+        if tj <= t and (a is None or tj > a[0]):
+            a = (tj, j)
+        if tj >= t and (b is None or tj < b[0]):
+            b = (tj, j)
+    if a is None or b is None or b[0] - a[0] > TRAFFIC_MAX_GAP_S:
+        return None
+    ta_list, tb_list = _traffic_of(rows[a[1]]), _traffic_of(rows[b[1]])
+    if a[1] == b[1]:
+        return [dict(c) for c in ta_list if isinstance(c, Mapping)]
+    w = (t - a[0]) / (b[0] - a[0])
+    by_name = {str(c.get("name")): c for c in tb_list if isinstance(c, Mapping) and c.get("name")}
+    out = []
+    for ca in ta_list:
+        if not isinstance(ca, Mapping) or not ca.get("name"):
+            continue
+        cb = by_name.get(str(ca["name"]))
+        pa, pb = _vec3(ca.get("pos")), _vec3(cb.get("pos")) if cb else None
+        if cb is None or pa is None or pb is None:
+            continue
+        car = dict(ca)
+        car["pos"] = (pa + w * (pb - pa)).tolist()
+        da, db = _vec3(ca.get("dir")), _vec3(cb.get("dir"))
+        if da is not None and db is not None and np.linalg.norm(da + w * (db - da)) > 1e-9:
+            car["dir"] = (da + w * (db - da)).tolist()
+        out.append(car)
+    return out
+
+
+def image_traffic(rows: Sequence[Mapping[str, Any]], k: int, pose: Mapping[str, Any] | None,
+                  cam: str = "main") -> tuple[list[dict[str, Any]], str]:
+    """Ego-frame traffic boxes at main's capture stamp, or [] (fail closed) and the reason."""
+    from python.train.occ_labels import vehicles_in_ego
+
+    if pose is None:
+        return [], "no_image_pose"
+    st = rows[k]["cams"][cam]
+    tr = _traffic_at(rows, k, float(st["cap_est"]), st["cap_clock"])
+    if tr is None:
+        return [], "no_traffic_bracket"
+    return vehicles_in_ego(tr, pose), f"stamped:{st['cap_clock']}"
 
 
 def _layer_shift_z(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
@@ -599,9 +692,13 @@ def recording_to_shards(
       of main's capture stamp (``image_pose``; no stamp / bad clock / no bracket /
       pose uncertain over [cap_lo, cap_hi]: no map labels, ``meta['map_pose']`` says
       why), on the ego's deck at the height the sample's own depth measures
-      (``map_deck_roads``), only on road pieces the camera supports, and only in
-      ground columns no label camera sees (the camera wins; ``merge_targets``).
-      Everything else is UNKNOWN (not written; neither drivable nor other). ``roads`` overrides the road dump resolved from the recording's
+      (``map_deck_roads``), minus road pieces the image contradicts, minus cells a
+      camera ray passes below (``map_visibility``); the camera wins every cell it
+      labelled (``merge_targets_hid``). Everything dropped is UNKNOWN (not written).
+    * Traffic boxes are placed at the same capture stamp (``image_traffic``); no
+      stamp / no traffic bracket: no boxes (``meta['traffic_pose']``).
+    * Every key carries ``hid`` (shard schema 2): 0 seen, 1 hidden (beyond a ray's
+      first hit), 2 out_of_view (``occ_labels.ray_state``). ``roads`` overrides the road dump resolved from the recording's
       map. ``meta['map_labels']`` is False when it cannot be built.
     """
     import logging
@@ -611,8 +708,8 @@ def recording_to_shards(
     from python.data.strip_writer import read_state_jsonl
     from python.perception.occ_geometry import DEFAULT_GRID
     from python.sensors.cameras import CAM_IDS
-    from python.train.occ_labels import build_occ_labels, vehicles_in_ego
-    from python.train.occ_map_labels import OTHER_REACH_M, build_map_labels, camera_surface, merge_targets, unseen_only
+    from python.train.occ_labels import build_occ_labels
+    from python.train.occ_map_labels import OTHER_REACH_M, build_map_labels, camera_surface, map_visibility, merge_targets_hid
     from python.train.sensor_aux import read_sem_classes
 
     log = logging.getLogger(__name__)
@@ -633,7 +730,6 @@ def recording_to_shards(
             roads = load_road_dump(path)[0] if path else None
         if not roads:
             log.warning("%s: no road dump for map %r; shards carry camera labels only", root, map_name)
-    nz = DEFAULT_GRID.shape[2]
     hold = CamHold(tuple(dict.fromkeys(("main",) + want)))  # main's stamp is the tick's "now"
     prev: Mapping[str, Any] | None = None
     with ShardWriter(out_dir, max_bytes=max_bytes) as w:
@@ -685,33 +781,33 @@ def recording_to_shards(
                     black.append(cam)
                 else:
                     imgs[cam], age_s[cam], age_ticks[cam] = frame[1], float(age), k - frame[0]
-            tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
-            veh = vehicles_in_ego(tags.get("traffic"), row.get("ego"))
+            pose, pinfo = image_pose(rows, k)  # the pose at main's capture stamp, or None (fail closed)
+            veh, traffic_pose = image_traffic(rows, k, pose)  # traffic at that stamp too, never at row.t
             lab = build_occ_labels(planes, geo, sem_classes=sem_classes, vehicles=veh,
                                    rng=np.random.default_rng(int(row.get("i") or 0)))
             arrays = lab.as_arrays()
-            meta = {"t": row.get("t"), "i": row.get("i"), "session": row.get("session"),
+            meta = {"traffic_pose": traffic_pose, "traffic_boxes": len(veh),"t": row.get("t"), "i": row.get("i"), "session": row.get("session"),
                     "recovery": is_recovery(row), "label_cams": list(lab.cams), "label_cams_skipped": list(skip),
                     "rig_source": rig_source, "cam_age_s": age_s, "cam_age_ticks": age_ticks,
                     "cams_black": black, "hold_cap_s": HOLD_CAP_S, "map_labels": False, "map_name": map_name}
+            near = None
             if map_labels and roads:
-                pose, pinfo = image_pose(rows, k)  # the pose at main's capture stamp, or None (fail closed)
                 meta.update(pinfo)
                 near = map_roads_near(roads, pose) if pose is not None else None
-            else:
-                near = None
             if near is not None:
-                surf = camera_surface({c: planes[c] for c in lab.cams}, geo, sem_classes=sem_classes, ground_z=MAP_GROUND_Z)
-                ml = unseen_only(build_map_labels(map_deck_roads(near, surf), ground_z=MAP_GROUND_Z, reach_m=OTHER_REACH_M,
-                                                   caps=False), surf)
-                cam_cols = np.unique(np.asarray(arrays["keys"], np.int64) // nz)
+                lplanes = {c: planes[c] for c in lab.cams}
+                surf = camera_surface(lplanes, geo, sem_classes=sem_classes, ground_z=MAP_GROUND_Z)
+                ml, ml_hid = map_visibility(build_map_labels(map_deck_roads(near, surf), ground_z=MAP_GROUND_Z,
+                                                             reach_m=OTHER_REACH_M, caps=False), lplanes, geo)
                 drv = ml.drivable_keys
-                arrays["keys"], arrays["cls"] = merge_targets(arrays["keys"], arrays["cls"], ml)
+                arrays["keys"], arrays["cls"], arrays["hid"] = merge_targets_hid(arrays["keys"], arrays["cls"], arrays["hid"],
+                                                                                 ml, ml_hid)
                 arrays["free"] = drop_free_in_labelled(arrays["free"], arrays["keys"])
                 nx, ny, _ = DEFAULT_GRID.shape
+                dh = ml_hid[ml.cls == 1]
                 meta.update(map_labels=True, map_drivable=int(drv.size), map_cells=int(ml.keys.size),
                             map_unknown_cells=int(nx * ny - ml.keys.size),
-                            map_drivable_beyond_cam=int((~np.isin(drv // nz, cam_cols)).sum()))
+                            map_drivable_hidden=int((dh == 1).sum()), map_drivable_out_of_view=int((dh == 2).sum()))
             w.write(f"{root.name.replace('.', '_')}_{int(row.get('i') or 0):08d}", imgs, arrays, meta)
     return w.paths
 

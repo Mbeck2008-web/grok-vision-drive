@@ -38,8 +38,8 @@ import numpy as np  # noqa: E402
 import yaml  # noqa: E402
 
 from python.perception.occ_geometry import DEFAULT_GRID, rig_cams  # noqa: E402
-from python.train.occ_labels import build_occ_labels  # noqa: E402
-from python.train.occ_map_labels import build_map_labels, merge_targets, visible_keys, _segments  # noqa: E402
+from python.train.occ_labels import build_occ_labels, cell_hidden  # noqa: E402
+from python.train.occ_map_labels import build_map_labels, merge_targets_hid, visible_keys, _segments  # noqa: E402
 import synthetic_scenes as ss  # noqa: E402
 from synthetic_occ import GROUND_Z  # noqa: E402
 
@@ -54,9 +54,9 @@ def frame_labels(scene, rcams):
     lab = build_occ_labels(planes, rcams, sem_classes=ss.SEM_CLASSES, stride=1)
     vis = visible_keys(planes, rcams, stride=2)
     ml = build_map_labels(scene.roads, ground_z=GROUND_Z)
-    keys, cls = merge_targets(lab.keys, lab.cls, ml)
+    keys, cls, hid = merge_targets_hid(lab.keys, lab.cls, lab.hid, ml, cell_hidden(ml.keys, planes, rcams))
     return {"images": {cid: r[2] for cid, r in rend.items()}, "keys": keys, "cls": cls, "free": lab.free,
-            "vis": vis, "ml": ml, "lab": lab}
+            "vis": vis, "hid": hid, "ml": ml, "lab": lab}
 
 
 def build_shards(out_dir, seeds, rcams, frames, dt):
@@ -69,7 +69,7 @@ def build_shards(out_dir, seeds, rcams, frames, dt):
                 for t, sc in ss.clip(fn(s), frames=frames, dt=dt):
                     f = frame_labels(sc, rcams)
                     w.write(f"{kind}{s}f{int(round(t * 100)):04d}", f["images"],
-                            {"keys": f["keys"], "cls": f["cls"], "free": f["free"], "vis": f["vis"]},
+                            {"keys": f["keys"], "cls": f["cls"], "free": f["free"], "vis": f["vis"], "hid": f["hid"]},
                             {"recovery": n % 4 == 0, "synthetic": kind})
                     n += 1
     return n

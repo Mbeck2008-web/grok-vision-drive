@@ -280,8 +280,8 @@ def visible_keys(planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str
 
 # --- camera-consistency gate (#298 r3): the map ground layer never contradicts the sample's own depth ---
 # Declared tolerances (not fitted to a clip):
-SUPPORT_MIN_COLS = 4     # a road piece needs at least this many columns where the camera sees its road in the layer
-SUPPORT_FRAC = 0.8       # ... and that many of ALL the piece's camera-seen columns (else the image disagrees with it)
+SUPPORT_MIN_COLS = 4     # the sample's height offset needs this many road-in-layer columns; a road is contradicted by >= this many disagreeing ones
+SUPPORT_FRAC = 0.8       # ... and then dropped only if fewer than this share of its evidence columns agree
 SURF_TOL_M = 0.15        # unseen stretches only where the map surface stays this close to the camera-measured one
 SURF_PCTL = 10           # a column's surface = the 10th percentile z of its non-vehicle hits (the lowest solid seen)
 
@@ -476,7 +476,10 @@ def _agree(surf: CamSurface, idx: np.ndarray, r: MapRoad, off: float) -> tuple[i
 
 
 def _supported(n_agree: int, n_support: int, n_evidence: int) -> bool:
-    return n_support >= SUPPORT_MIN_COLS and n_agree >= SUPPORT_FRAC * n_evidence
+    """A road is dropped only when the image CONTRADICTS it: at least ``SUPPORT_MIN_COLS``
+    evidence columns disagree and fewer than ``SUPPORT_FRAC`` of its evidence agrees. No
+    evidence (never seen) is not a contradiction: its cells stay, hidden / out of view."""
+    return n_evidence - n_agree < SUPPORT_MIN_COLS or n_agree >= SUPPORT_FRAC * n_evidence
 
 
 def sample_offset(roads: Sequence[MapRoad], surf: CamSurface) -> tuple[float, float, int] | None:
@@ -510,13 +513,14 @@ def surface_deck_roads(roads: Sequence[MapRoad], surf: CamSurface, *, grid: OccG
 
     The map z is moved by the sample's own offset (``sample_offset``). A seen column of a
     road AGREES when its camera surface is within ``SURF_TOL_M`` of the moved map surface.
-    A road must be supported: ``SUPPORT_MIN_COLS`` agreeing road-in-layer columns, and
-    ``SUPPORT_FRAC`` of ALL its camera-seen columns agreeing; else the image contradicts
-    the map there (wrong deck, wall top, crest the map does not have) and it is dropped.
-    The moved road is clipped (``deck_roads``) to the band ``s +- SURF_TOL_M`` (s = the
-    camera-measured surface) inside the voxel, and each piece must be supported again
-    on its own seen columns. Never seen, seen as wall / air / not road, or no z:
-    dropped, its cells stay UNKNOWN."""
+    A road is dropped only where the image CONTRADICTS it (``_supported``: >= ``SUPPORT_MIN_COLS``
+    evidence columns disagree and < ``SUPPORT_FRAC`` agree: wrong deck, wall top, a crest
+    the map does not have). The moved road is clipped (``deck_roads``) to the band
+    ``s +- SURF_TOL_M`` (s = the camera-measured surface) inside the voxel (the deck / z
+    selection), and each piece is checked for contradiction again. A road never seen is
+    kept (its cells are hidden / out of view, ``map_visibility``). No z: dropped. No
+    measurable offset in the sample (< ``SUPPORT_MIN_COLS`` road-in-layer columns): no
+    roads (the height is unknown)."""
     got = sample_offset(roads, surf)
     if got is None:
         return []
@@ -532,18 +536,46 @@ def surface_deck_roads(roads: Sequence[MapRoad], surf: CamSurface, *, grid: OccG
     return out
 
 
-def unseen_only(ml: MapLabels, surf: CamSurface, *, grid: OccGrid = DEFAULT_GRID) -> MapLabels:
-    """The map writes only ground columns the cameras do not contradict or already label:
-    in a SEEN column the sample's own depth+sem labels are the truth (the map adds nothing,
-    drivable or other); in a column a FREE ray crossed below the ground voxel, there is no
-    ground in that voxel (the map's cell would be air): dropped too."""
-    nz = grid.shape[2]
-    col = ml.keys // nz
-    keep = ~np.isin(col, surf.cols)
-    if surf.free_cols.size:
-        low = surf.free_cols[surf.free_z < surf.lo]
-        keep &= ~np.isin(col, low)
-    return MapLabels(ml.keys[keep], ml.cls[keep], ml.edges, ml.ground_k)
+def map_visibility(ml: MapLabels, planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str, PinholeCam], *,
+                   grid: OccGrid = DEFAULT_GRID) -> tuple[MapLabels, np.ndarray]:
+    """Per-ray visibility of each map ground cell; drops only cells the depth CONTRADICTS.
+
+    Each cell is probed at its floor (voxel bottom), centre and top by every label camera
+    (``occ_labels.ray_state``):
+
+    * floor FREE (a ray passed below the claimed ground, no ray ended in the cell): the cell
+      is air, the map is contradicted there -> dropped (UNKNOWN);
+    * a ray ENDS in the cell (any probe HIT): seen, ``hid`` 0 (``merge_targets`` keeps the
+      camera's own label wherever the camera labelled the cell);
+    * else beyond some ray's first hit (any probe BEHIND): hidden, ``hid`` 1, map label kept;
+    * else in no label camera's view: out_of_view, ``hid`` 2, map label kept.
+    No camera support is NOT a reason to drop: it is what hidden / out_of_view mean."""
+    from python.train.occ_labels import HID_HIDDEN, HID_OUT_OF_VIEW, HID_SEEN, RAY_BEHIND, RAY_FREE, RAY_HIT, ray_state
+
+    keys = np.asarray(ml.keys, np.int64)
+    if not keys.size:
+        return ml, np.zeros(0, np.uint8)
+    c = grid.centers_of_keys(keys)
+    h = 0.5 * grid.voxel_m - 0.02
+    st = [ray_state(c + np.array([0.0, 0.0, dz]), keys, planes, cams, grid=grid) for dz in (-h, 0.0, h)]
+    seen = np.any([x == RAY_HIT for x in st], axis=0)
+    contra = (st[0] == RAY_FREE) & ~seen
+    behind = np.any([x == RAY_BEHIND for x in st], axis=0)
+    hid = np.where(seen, HID_SEEN, np.where(behind, HID_HIDDEN, HID_OUT_OF_VIEW)).astype(np.uint8)
+    keep = ~contra
+    return MapLabels(keys[keep], ml.cls[keep], ml.edges, ml.ground_k), hid[keep]
+
+
+def merge_targets_hid(cam_keys: np.ndarray, cam_cls: np.ndarray, cam_hid: np.ndarray, ml: MapLabels,
+                      ml_hid: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``merge_targets`` carrying the per-key ``hid`` (camera cells keep theirs)."""
+    cam_keys = np.asarray(cam_keys, np.int64)
+    mk = ~np.isin(ml.keys, cam_keys)
+    keys = np.concatenate([cam_keys, ml.keys[mk]])
+    cls = np.concatenate([np.asarray(cam_cls, np.uint8), ml.cls[mk]])
+    hid = np.concatenate([np.asarray(cam_hid, np.uint8), np.asarray(ml_hid, np.uint8)[mk]])
+    o = np.argsort(keys, kind="stable")
+    return keys[o], cls[o], hid[o]
 
 
 def merge_targets(cam_keys: np.ndarray, cam_cls: np.ndarray, ml: MapLabels) -> tuple[np.ndarray, np.ndarray]:

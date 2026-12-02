@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import builtins
+import io
 import json
 import sys
 import tempfile
@@ -48,7 +49,7 @@ CFG = yaml.safe_load((ROOT / "config" / "cameras.yaml").read_text(encoding="utf-
 def _sample(rng, i):
     imgs = {"main": rng.integers(0, 255, (24, 32, 3), dtype=np.uint8), "rear": rng.integers(0, 255, (18, 32, 3), dtype=np.uint8)}
     lab = {"keys": np.sort(rng.choice(10 ** 6, 50, replace=False)).astype(np.int64), "cls": rng.integers(0, 3, 50).astype(np.uint8),
-           "free": rng.normal(size=(40, 3)).astype(np.float32)}
+           "free": rng.normal(size=(40, 3)).astype(np.float32), "hid": rng.integers(0, 3, 50).astype(np.uint8)}
     return imgs, lab, {"t": float(i), "recovery": i % 4 == 0}
 
 
@@ -434,7 +435,9 @@ def check_map_labels(tmp: Path) -> None:
     cells = G.cell_of_key(s0["keys"])
     behind = (cells[:, 2] == ground) & (s0["cls"] == drv) & (G.centers_of_keys(s0["keys"])[:, 1] < -2.0)
     assert behind.sum() > 50, f"map drivable behind the ego (beyond the front cams): {int(behind.sum())}"
-    assert s0["meta"]["map_drivable_beyond_cam"] > 0
+    assert s0["meta"]["map_drivable_out_of_view"] > 0  # behind the ego: no front cam sees it (hid 2)
+    hb = s0["hid"][behind]
+    assert (hb == 2).all(), np.bincount(hb, minlength=3)
     assert s1["meta"]["map_labels"] is False and s1["keys"].size > 0
     cam_only = G.centers_of_keys(s1["keys"])[:, 1]
     assert (cam_only < -2.0).sum() == 0, "no-pose row must stay camera-only"
@@ -459,12 +462,12 @@ def _ego_rot(pose) -> np.ndarray:
     return np.stack([r, f / np.linalg.norm(f), np.cross(r, f / np.linalg.norm(f))])
 
 
-def _render_world(cam, pose=None, prof=((-1e3, 0.2), (1e3, 0.2)), *, wall=None, road_x=None):
+def _render_world(cam, pose=None, prof=((-1e3, 0.2), (1e3, 0.2)), *, wall=None, road_x=None, cars=()):
     """(depth_cm, sem, bgr) of a world ground ``z = prof(y)`` (piecewise linear, flat past its ends), ASPHALT
     (GRASS outside ``road_x`` = (x0, x1)), plus an optional ``wall`` box (lo, hi) in the WORLD frame (GRASS: a
     non-road solid), seen by ``cam`` (ego frame) from ego ``pose`` (None: ego frame = world)."""
     from python.perception.occ_geometry import pixel_rays
-    from synthetic_occ import SEM_GRASS, SEM_GROUND, SEM_SKY, _box_hit
+    from synthetic_occ import SEM_BOX, SEM_GRASS, SEM_GROUND, SEM_SKY, _box_hit
 
     vs, us = np.mgrid[0:cam.height, 0:cam.width]
     d = pixel_rays(cam, us.reshape(-1), vs.reshape(-1))
@@ -488,6 +491,10 @@ def _render_world(cam, pose=None, prof=((-1e3, 0.2), (1e3, 0.2)), *, wall=None, 
         tw = _box_hit(o[None, :], d, wall[0], wall[1])
         sem = np.where(tw < t, SEM_GRASS, sem)
         t = np.minimum(t, tw)
+    for lo, hi in cars:  # world boxes, semantic CAR
+        tc = _box_hit(o[None, :], d, lo, hi)
+        sem = np.where(tc < t, SEM_BOX, sem)
+        t = np.minimum(t, tc)
     p = o + d * np.where(np.isfinite(t), t, 0.0)[:, None]
     if road_x is not None:
         sem = np.where((sem == SEM_GROUND) & ((p[:, 0] < road_x[0]) | (p[:, 0] > road_x[1])), SEM_GRASS, sem)
@@ -497,16 +504,18 @@ def _render_world(cam, pose=None, prof=((-1e3, 0.2), (1e3, 0.2)), *, wall=None, 
     bgr = np.zeros((d.shape[0], 3), np.uint8)
     bgr[sem == SEM_GROUND] = (90, 90, 90)
     bgr[sem == SEM_GRASS] = (40, 140, 40)
+    bgr[sem == SEM_BOX] = (30, 30, 200)
     bgr[sky] = (230, 180, 120)
     shape = (cam.height, cam.width)
     return cm.reshape(shape), sem.astype(np.uint8).reshape(shape), bgr.reshape(shape + (3,))
 
 
-def _map_shards(tmp: Path, name: str, roads, *, ticks: int = 1, cams=("main", "narrow", "wide"), renderer=None):
+def _map_shards(tmp: Path, name: str, roads, *, ticks: int = 1, cams=("main", "narrow", "wide"), renderer=None, row_extra=None):
     """One-tick recording of the synthetic scene (flat ground at ego z 0.2, or ``renderer``) built with ``roads`` and without the map."""
     cfg = _small_cfg()
     rec = tmp / name
-    _write_rec(rec, {c.cam_id: c for c in rig_cams(cfg) if c.cam_id in cams}, ticks, ego=EGO0, cameras_json=True, renderer=renderer)
+    _write_rec(rec, {c.cam_id: c for c in rig_cams(cfg) if c.cam_id in cams}, ticks, ego=EGO0, cameras_json=True, renderer=renderer,
+               row_extra=row_extra)
     on = OccShardDataset(recording_to_shards(rec, tmp / f"{name}_map", cfg, rgb_cams=["main"], roads=roads))
     off = OccShardDataset(recording_to_shards(rec, tmp / f"{name}_cam", cfg, rgb_cams=["main"], map_labels=False))
     return on, off
@@ -924,24 +933,219 @@ def check_r3_camera_beats_map_other(tmp: Path) -> None:
     print("r3 camera beats map: 0 camera-drivable cells turned OTHER, 0 camera classes changed OK")
 
 
-def check_r3_walltop_unsupported(tmp: Path) -> None:
-    """Fix 3: a 3 m map piece behind / on top of a retaining wall (clip_000 i=46): the camera sees only the wall
-    (non-road solid above the layer) or nothing there, so no map drivable cell on it; the ego's road is still labelled."""
+def check_r3_walltop_contradicted(tmp: Path) -> None:
+    """Fix 3 (hidden-cell rule): a 3 m map path ON a retaining wall (clip_000 i=46): the camera sees the wall's
+    top / face (a solid non-road surface 2.4 m above the layer) in the path's columns, so the depth CONTRADICTS
+    the path and it gets no drivable cell. The same path BEHIND the wall (never seen, nothing contradicts it) is
+    NOT dropped: its cells keep drivable with hid=1 (no support is not a reason to drop)."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+    from python.train.occ_labels import HID_HIDDEN, OCC_CLASSES
+
+    drv = OCC_CLASSES.index("drivable")
+    ego_r = _poly([(0, y) for y in np.arange(-40.0, 80.0, 2.0)], [0.0] * 60)
+    wall = ((-13.0, 14.0, 0.2), (-10.5, 40.0, 2.6))
+    on_wall = _poly([(-12.0, y) for y in np.arange(14.0, 40.0, 2.0)], [0.0] * 13, width=3.0)  # same map z as the ego road
+    behind = _poly([(-16.0, y) for y in np.arange(16.0, 38.0, 2.0)], [0.0] * 11, width=3.0)
+    on, off = _map_shards(tmp, "r3wall", [ego_r, on_wall, behind],
+                          renderer=lambda cam: _render_world(cam, wall=wall, road_x=(-3.5, 3.5)))
+    keys, cls, a, _ = _map_added(on, off, 0)
+    ctr = G.centers_of_keys(keys)
+    assert (cls == drv).sum() > 50, "precondition: the ego road is labelled"
+    top = (cls == drv) & (ctr[:, 0] < -10.0) & (ctr[:, 0] > -13.4)
+    assert not top.any(), f"{int(top.sum())} map drivable cells on the wall top (depth contradicts them)"
+    s0 = on[0]
+    pos = np.searchsorted(s0["keys"], keys)
+    hid = s0["hid"][pos]
+    hp = (cls == drv) & (ctr[:, 0] < -14.4) & (ctr[:, 0] > -17.6) & (ctr[:, 1] > 18.0) & (ctr[:, 1] < 36.0)
+    assert hp.sum() >= 20, f"the hidden path behind the wall was dropped ({int(hp.sum())} drivable cells)"
+    assert (hid[hp] == HID_HIDDEN).all(), np.bincount(hid[hp], minlength=3)
+    on.close(); off.close()
+    print(f"r3 wall top: path on the wall contradicted by depth -> 0 drivable; path behind it kept, {int(hp.sum())} cells hid=1; "
+          f"ego road {int((cls == drv).sum())} OK")
+
+
+def check_r3_dip_floor_contradicted(tmp: Path) -> None:
+    """Contradiction per cell: a 3 m dip (0.8 m deep) across a long straight road the map calls flat. The road as
+    a whole agrees with the camera (kept); over the dip the cameras' rays pass BELOW the claimed ground cell (its
+    floor is free space), so those map cells are dropped, not kept as drivable air."""
     from python.perception.occ_geometry import DEFAULT_GRID as G
     from python.train.occ_labels import OCC_CLASSES
 
     drv = OCC_CLASSES.index("drivable")
-    ego_r = _poly([(0, y) for y in np.arange(-40.0, 80.0, 2.0)], [0.0] * 60)
-    path = _poly([(-12.0, y) for y in np.arange(14.0, 40.0, 2.0)], [0.0] * 13, width=3.0)  # same map z as the ego road
-    wall = ((-13.0, 14.0, 0.2), (-10.5, 40.0, 2.6))
-    on, off = _map_shards(tmp, "r3wall", [ego_r, path], renderer=lambda cam: _render_world(cam, wall=wall, road_x=(-3.5, 3.5)))
+    road = _poly([(0, y) for y in np.arange(-40.0, 80.0, 2.0)], [0.0] * 60)
+    prof = ((-1e3, 0.2), (9.0, 0.2), (9.01, -0.6), (12.0, -0.6), (12.01, 0.2), (1e3, 0.2))
+    on, off = _map_shards(tmp, "r3dip", [road], renderer=lambda cam: _render_world(cam, prof=prof, road_x=(-3.5, 3.5)))
     keys, cls, a, _ = _map_added(on, off, 0)
     ctr = G.centers_of_keys(keys)
-    on_path = (cls == drv) & (ctr[:, 0] < -9.0)
-    assert (cls == drv).sum() > 50, "precondition: the ego road is labelled"
-    assert not on_path.any(), f"{int(on_path.sum())} map drivable cells on the wall-top path"
+    over = (cls == drv) & (np.abs(ctr[:, 0]) < 3.0) & (ctr[:, 1] > 10.6) & (ctr[:, 1] < 11.8)
+    past = (cls == drv) & (np.abs(ctr[:, 0]) < 3.0) & (ctr[:, 1] > 13.0)
+    assert past.sum() > 20, f"precondition: the road past the dip is still labelled ({int(past.sum())})"
+    assert not over.any(), f"{int(over.sum())} map drivable cells over the dip, where camera rays pass below the cell"
     on.close(); off.close()
-    print(f"r3 wall top: path behind the wall unsupported by depth -> 0 drivable cells; ego road {int((cls == drv).sum())} OK")
+    print(f"r3 dip: map drivable over the dip 0 (rays pass below the cell); road past it {int(past.sum())} cells OK")
+
+
+R3_CAR_A = ((-1.0, 7.75, 0.2), (1.0, 12.25, 2.0))   # front car (world box, ego frame = world)
+R3_CAR_B = ((-0.9, 15.0, 0.2), (0.9, 19.0, 1.4))    # rear car, lower and narrower: fully behind A
+
+
+def _r3_traffic(i):
+    def car(name, box):
+        (x0, y0, z0), (x1, y1, z1) = box
+        return {"name": name, "pos": [0.5 * (x0 + x1), 0.5 * (y0 + y1), z0], "dir": [0.0, 1.0, 0.0],
+                "length": y1 - y0, "width": x1 - x0, "height": z1 - z0}
+    return {"tags": {"traffic": [car("A", R3_CAR_A), car("B", R3_CAR_B)]}}
+
+
+def check_r3_hidden_cells(tmp: Path) -> None:
+    """Hidden-cell rule, per depth ray: (a) the road behind a car keeps drivable with hid=1; (b) a car behind a car:
+    the rear car's box cells keep vehicle with hid=1; (c) a camera-seen road cell beside them and the front car's
+    visible face are hid=0. Out of every view (behind the ego) is hid=2."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+    from python.train.occ_labels import HID_HIDDEN, HID_OUT_OF_VIEW, HID_SEEN, OCC_CLASSES, _box_cells
+
+    drv, veh = OCC_CLASSES.index("drivable"), OCC_CLASSES.index("vehicle")
+    road = _poly([(0, y) for y in np.arange(-40.0, 80.0, 2.0)], [0.0] * 60)
+    on, off = _map_shards(tmp, "r3hid", [road], row_extra=_r3_traffic,
+                          renderer=lambda cam: _render_world(cam, road_x=(-3.5, 3.5), cars=(R3_CAR_A, R3_CAR_B)))
+    s = on[0]
+    assert s["meta"]["traffic_pose"] == "stamped:perf" and s["meta"]["traffic_boxes"] == 2, s["meta"]
+    lab = dict(zip(s["keys"].tolist(), zip(s["cls"].tolist(), s["hid"].tolist())))
+
+    def at(x, y, z):
+        return lab.get(int(G.keys_of(np.array([[x, y, z]]))[0]))
+
+    # (a) road right behind car A (y 12.25..15): map drivable, hidden by A
+    gz = 0.2
+    behind_a = [at(x, y, gz) for x in (-0.6, -0.2, 0.2, 0.6) for y in (12.6, 13.0, 13.4, 13.8, 14.2, 14.6)]
+    assert all(v == (drv, HID_HIDDEN) for v in behind_a), f"road behind the car: {behind_a}"
+    # (b) every box cell of car B: vehicle, hidden
+    b_center = {"center": np.array([0.0, 17.0, 0.2]), "size": (4.0, 1.8, 1.2), "yaw": 0.0}
+    bk = _box_cells(G, b_center)
+    bk = bk[bk >= 0]
+    got_b = [lab.get(int(k)) for k in bk]
+    assert len(bk) > 20 and all(v == (veh, HID_HIDDEN) for v in got_b), f"rear car: {got_b[:8]} ..."
+    # (c) seen: road beside car A, and A's face toward the ego
+    beside = at(2.6, 9.8, gz)
+    assert beside == (drv, HID_SEEN), f"seen road beside the car: {beside}"
+    face = [at(x, 7.9, z) for x in (-0.6, 0.2) for z in (0.6, 1.0)]
+    assert all(v == (veh, HID_SEEN) for v in face), f"front car's visible face: {face}"
+    # out of view: map road behind the ego
+    assert at(0.2, -12.0, gz) == (drv, HID_OUT_OF_VIEW), at(0.2, -12.0, gz)
+    # map OTHER only within OTHER_REACH_M (3 m) of the road edge (x = +-3.5)
+    keys, cls, _, _ = _map_added(on, off, 0)
+    ox = np.abs(G.centers_of_keys(keys[cls == OCC_CLASSES.index("other")])[:, 0])
+    assert ox.size and ox.max() <= 3.5 + 3.0 + G.voxel_m, f"map OTHER {ox.max():.1f} m from the centre line"
+    on.close(); off.close()
+    print(f"r3 hidden cells: road behind a car drivable hid=1 ({len(behind_a)}), rear car {len(bk)} cells vehicle hid=1, "
+          "seen road / front face hid=0, behind the ego hid=2 OK")
+
+
+def check_r3_traffic_at_capture(tmp: Path) -> None:
+    """Hidden-cell rule 3: traffic boxes are placed at main's capture stamp (pose AND traffic lerped to cap_est),
+    never at the row; no stamp or no traffic bracket: no boxes (fail closed)."""
+    from python.data.occ_shards import image_pose, image_traffic
+
+    def row(i, pc, ego_y, car_y, stamp=None):
+        r = {"i": i, "t": 100.0 + 0.2 * i, "ego": {"pos": [0.0, ego_y, 0.0], "dir": [0.0, 1.0, 0.0], "pc_before": pc - 0.001,
+             "pc_after": pc + 0.001}, "cams": {"main": {"file": "x", "t": 100.0 + 0.2 * i}},
+             "tags": {"traffic": [{"name": "A", "pos": [3.0, car_y, 0.0], "dir": [0.0, 1.0, 0.0], "length": 4.5, "width": 2.0,
+                                   "height": 1.5}]}}
+        if stamp is not None:
+            r["cams"]["main"].update(cap_est=stamp, cap_lo=stamp, cap_hi=stamp, cap_unc_s=0.0, cap_clock="perf")
+        return r
+    # ego at 10 m/s, car at 20 m/s; main captured 0.1 s before row 1's pose read
+    rows = [row(0, 500.0, 0.0, 30.0), row(1, 500.2, 2.0, 34.0, stamp=500.1), row(2, 500.4, 4.0, 38.0)]
+    pose, info = image_pose(rows, 1)
+    veh, why = image_traffic(rows, 1, pose)
+    assert why == "stamped:perf" and len(veh) == 1, (why, veh, info)
+    c = veh[0]["center"]
+    assert abs(c[1] - (32.0 - 1.0)) < 1e-6 and abs(c[0] - 3.0) < 1e-6, f"box at {c}: not at the capture stamp (row would be 32.0)"
+    rows[1]["cams"]["main"] = {"file": "x", "t": 100.2}
+    pose, info = image_pose(rows, 1)
+    assert image_traffic(rows, 1, pose) == ([], "no_image_pose"), info
+    rows = [row(0, 500.0, 0.0, 30.0), row(1, 500.2, 2.0, 34.0, stamp=500.1), row(2, 500.4, 4.0, 38.0)]
+    for r in (rows[0], rows[2]):
+        r["tags"] = {}
+    pose, _ = image_pose(rows, 1)
+    assert image_traffic(rows, 1, pose) == ([], "no_traffic_bracket")
+    # end to end: an unstamped recording gets no traffic boxes
+    cfg = _small_cfg()
+    rec = tmp / "r3nostamp_tr2"
+    _write_rec(rec, {c.cam_id: c for c in rig_cams(cfg) if c.cam_id in ("main",)}, 1, ego=EGO0, cameras_json=True, stamp=False,
+               row_extra=_r3_traffic, renderer=lambda cam: _render_world(cam, cars=(R3_CAR_A, R3_CAR_B)))
+    ds = OccShardDataset(recording_to_shards(rec, tmp / "r3nostamp_tr2_sh", cfg, rgb_cams=["main"], map_labels=False))
+    m = ds[0]["meta"]
+    assert m["traffic_boxes"] == 0 and m["traffic_pose"] == "no_image_pose", m
+    ds.close()
+    print("r3 traffic at capture: box lerped to cap_est (31.0 m, row would put it at 32.0); no stamp / no bracket -> no boxes OK")
+
+
+def check_r3_shard_schema(tmp: Path) -> None:
+    """Contract: shard schema 2 carries ``hid`` per key; the trainer refuses an old-version sample, a sample without
+    ``hid`` and a misaligned / out-of-range ``hid`` (no silent default to 0), and passes ``hid`` to its queries."""
+    import tarfile
+
+    from python.data.occ_shards import SHARD_SCHEMA, ShardSchemaError, _npy_bytes
+    from python.train.occ_train import QueryDataset
+
+    assert SHARD_SCHEMA == 2
+    rng = np.random.default_rng(3)
+    im, lab, meta = _sample(rng, 0)
+    lab["keys"] = np.sort(rng.choice(128 * 160 * 16, 50, replace=False)).astype(np.int64)  # inside the grid
+    bad = dict(lab)
+    bad.pop("hid")
+    try:
+        ShardWriter(tmp / "schema_nohid").write("k0", im, bad, meta)
+        raise AssertionError("writer accepted a sample without hid")
+    except ShardSchemaError:
+        pass
+    with ShardWriter(tmp / "schema_ok") as w:
+        w.write("k0", im, lab, meta)
+    ds = OccShardDataset(tmp / "schema_ok")
+    assert ds[0]["meta"]["shard_schema"] == 2 and np.array_equal(ds[0]["hid"], lab["hid"])
+    ncams = [c.scaled(32) for c in rig_cams(CFG) if c.cam_id in ("main", "rear")]
+    q = QueryDataset(ds, ncams, n_occ=32, n_free=16, n_coarse=8)[0]
+    assert q["hid"].shape == (56,) and set(np.unique(q["hid"]).tolist()) <= {-1, 0, 1, 2}
+    occ_tag = q["hid"][:32]
+    k_of = G_keys(q["pts"][:32])
+    want = lab["hid"][np.searchsorted(lab["keys"], k_of)]
+    assert np.array_equal(occ_tag, want.astype(np.int8)), "query hid is not its cell's hid"
+    ds.close()
+    # an old (schema 1) shard: no hid member, no shard_schema
+    old = tmp / "schema_old"
+    old.mkdir()
+    with tarfile.open(old / "occ-000000.tar", "w", format=tarfile.USTAR_FORMAT) as tar:
+        for name, payload in (("k0.main.png", cv2.imencode(".png", im["main"])[1].tobytes()),
+                              ("k0.rear.png", cv2.imencode(".png", im["rear"])[1].tobytes()),
+                              ("k0.keys.npy", _npy_bytes(lab["keys"])), ("k0.cls.npy", _npy_bytes(lab["cls"])),
+                              ("k0.free.npy", _npy_bytes(lab["free"].astype(np.float16))),
+                              ("k0.meta.json", json.dumps(dict(meta, cams=["main", "rear"])).encode())):
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+    ds = OccShardDataset(old)
+    refused = []
+    fakes = {"old_version": ds[0],
+             "no_hid": dict(ds[0], meta=dict(ds[0]["meta"], shard_schema=2)),
+             "short_hid": dict(ds[0], meta=dict(ds[0]["meta"], shard_schema=2), hid=lab["hid"][:-1]),
+             "bad_value": dict(ds[0], meta=dict(ds[0]["meta"], shard_schema=2), hid=np.full(50, 7, np.uint8)),
+             "future": dict(ds[0], meta=dict(ds[0]["meta"], shard_schema=3), hid=lab["hid"])}
+    for name, smp in fakes.items():
+        try:
+            QueryDataset([smp], ncams, n_occ=32, n_free=16, n_coarse=8)[0]
+        except ShardSchemaError:
+            refused.append(name)
+    ds.close()
+    assert refused == list(fakes), f"trainer accepted {sorted(set(fakes) - set(refused))}"
+    print("r3 shard schema: v2 carries hid; writer refuses no-hid; trainer refuses old / no-hid / short / bad / future, "
+          "queries carry their cell's hid OK")
+
+
+def G_keys(pts):
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+
+    return G.keys_of(np.asarray(pts, np.float64))
 
 
 def check_r3_no_fitted_bias(tmp: Path) -> None:
@@ -968,7 +1172,8 @@ def check_r3_no_fitted_bias(tmp: Path) -> None:
 
 
 R3_CHECKS = (check_r3_image_pose, check_r3_pose_fails_closed, check_r3_crest_depth_gate, check_r3_camera_beats_map_other,
-             check_r3_walltop_unsupported, check_r3_no_fitted_bias)
+             check_r3_walltop_contradicted, check_r3_no_fitted_bias, check_r3_dip_floor_contradicted, check_r3_hidden_cells, check_r3_traffic_at_capture,
+             check_r3_shard_schema)
 
 
 def main() -> int:

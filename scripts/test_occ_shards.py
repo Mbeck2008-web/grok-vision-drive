@@ -1242,9 +1242,174 @@ def check_r3_no_fitted_bias(tmp: Path) -> None:
     print("r3 no fitted bias: dump z +0.9 / -0.7 m both land on the camera's deck; the other deck is not written OK")
 
 
+
+# --- r3 survivor kills: targeted unit checks of the road-level gate (#298 r3, mutants_r3 survivors) ---
+def _hand_surf(groups, *, free_cols=None, free_z=None):
+    """A CamSurface built by hand: ``groups`` = [(xs, ys, z, road)], one column per (x, y) column centre."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+    from python.train.occ_map_labels import CamSurface, _col_xy
+
+    cols, zs, rd = [], [], []
+    for xs, ys, z, road in groups:
+        for x in xs:
+            for y in ys:
+                c = G.cell_of(np.array([[x, y, 0.2]]))[0]
+                cols.append(int(c[0] * G.shape[1] + c[1])); zs.append(float(z)); rd.append(bool(road))
+    cols = np.asarray(cols, np.int64)
+    o = np.argsort(cols)
+    assert np.unique(cols).size == cols.size, "one column per point"
+    gk = int(np.floor((0.2 - G.z_min) / G.voxel_m))
+    lo = G.z_min + gk * G.voxel_m
+    kw = {} if free_cols is None else {"free_cols": np.asarray(free_cols, np.int64), "free_z": np.asarray(free_z, np.float64)}
+    return CamSurface(cols[o], np.asarray(zs)[o], np.asarray(rd)[o], _col_xy(cols[o]), lo, lo + G.voxel_m, **kw)
+
+
+R4_XS = (-1.0, -0.2, 0.6)                         # column centres (x_min -25.6, 0.4 m cells)
+
+
+def _ys(a, b):
+    return tuple(-12.6 + 0.4 * k for k in range(int(round((a + 12.6) / 0.4)), int(round((b + 12.6) / 0.4)) + 1))
+
+
+def check_r3_deck_band_clip(tmp: Path) -> None:
+    """``deck_roads(band=...)`` clips a road to the camera-measured surface band, not to the whole voxel: a ramp
+    z 0.0 -> 0.4 over y 0..10 with band (0.1, 0.2) keeps y 2.5..5.0 only (the rest is another height)."""
+    from python.train.occ_map_labels import MapRoad, deck_roads
+
+    r = MapRoad(np.array([[0.0, 0.0], [0.0, 10.0]]), 7.0, np.array([0.0, 0.4]))
+    whole = deck_roads([r], ground_z=0.2)
+    assert len(whole) == 1 and abs(whole[0].xy[0, 1]) < 1e-9, [p.xy for p in whole]
+    got = deck_roads([r], ground_z=0.2, band=(0.1, 0.2))
+    assert len(got) == 1, [p.xy for p in got]
+    y = got[0].xy[:, 1]
+    assert abs(y.min() - 2.5) < 1e-6 and abs(y.max() - 5.0) < 1e-6, y
+    assert np.allclose(got[0].z, [0.1, 0.2]), got[0].z
+    print("r3 deck band clip: ramp clipped to the surface band (y 2.5..5.0), not the whole voxel OK")
+
+
+def check_r3_agree_tolerance(tmp: Path) -> None:
+    """A seen column AGREES with the map only within SURF_TOL_M (0.15 m) on EITHER side: +0.05 agrees, +0.4 m
+    (a kerb / wall top) and -0.4 m (a dip) do not, and a road seen only 0.4 m above or below is contradicted."""
+    from python.train.occ_map_labels import MapRoad, SURF_TOL_M, _agree, _footprint, _supported
+
+    assert SURF_TOL_M == 0.15
+    road = MapRoad(np.array([[0.0, -10.0], [0.0, 30.0]]), 7.0, np.array([0.2, 0.2]))
+    for dz, want in ((0.05, True), (-0.1, True), (0.4, False), (-0.4, False), (0.3, False), (-0.3, False)):
+        s = _hand_surf([(R4_XS, _ys(0.0, 6.0), 0.2 + dz, True)])
+        n_ag, n_sup, n_ev = _agree(s, _footprint(s, road), road, 0.0)
+        assert n_ev == s.cols.size > 10, (dz, n_ev)
+        assert (n_ag == n_ev) is want and (n_ag == 0) is (not want), f"dz {dz:+.2f}: {n_ag}/{n_ev} agree"
+        assert _supported(n_ag, n_sup, n_ev) is want, dz
+    print("r3 agree tolerance: +-0.15 m both sides; +-0.3 / +-0.4 m columns contradict the road OK")
+
+
+def check_r3_piece_recheck(tmp: Path) -> None:
+    """``surface_deck_roads`` re-checks every clipped piece: a road that agrees overall (150 of 170 seen columns)
+    but whose far piece (after a hump the band cuts out) sits 0.6 m below the camera surface keeps only its near
+    piece; the contradicted far piece is not written."""
+    from python.train.occ_map_labels import MapRoad, surface_deck_roads
+
+    ys = np.arange(-20.0, 41.0, 1.0)
+    z = np.interp(ys, [-20, 10, 14, 18, 22, 40], [0.2, 0.2, 1.2, 1.2, 0.2, 0.2])
+    road = MapRoad(np.c_[np.zeros_like(ys), ys], 7.0, z)
+    s = _hand_surf([(R4_XS, _ys(-9.8, 9.8), 0.2, True), ((-0.2, 0.6), _ys(24.2, 27.8), 0.8, False)])
+    got = surface_deck_roads([road], s)
+    assert got, "the near piece (agreeing) was dropped"
+    ymax = max(float(p.xy[:, 1].max()) for p in got)
+    ymin = min(float(p.xy[:, 1].min()) for p in got)
+    assert ymin <= -19.0 and ymax < 12.0, f"pieces span y {ymin:.1f}..{ymax:.1f}: the contradicted far piece was kept"
+    print(f"r3 piece re-check: near piece kept (y {ymin:.1f}..{ymax:.1f}), contradicted far piece dropped OK")
+
+
+def check_r3_surface_rules(tmp: Path) -> None:
+    """``camera_surface`` on rendered depth: (1) vehicles are not ground (a car's roof is no column surface);
+    (2) a column's surface is its LOWEST solid seen (10th pct), not a wall's top; (3) road needs mostly road hits
+    (grass at road height is not road); (4) sky rays below the horizon are FREE: over a drop-off the map road
+    ahead is contradicted by free rays (no hit at all)."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G
+    from python.train.occ_map_labels import MapRoad, _agree, _footprint, _supported, camera_surface
+
+    cam = [c for c in rig_cams(_small_cfg()) if c.cam_id == "main"][0]
+    cams = {"main": cam}
+
+    def surf(**kw):
+        d, sem, _ = _render_world(cam, **kw)
+        return camera_surface({"main": (d, sem)}, cams, sem_classes=SEM_CLASSES, ground_z=0.2)
+
+    def in_box(s, lo, hi):
+        return (s.xy[:, 0] > lo[0]) & (s.xy[:, 0] < hi[0]) & (s.xy[:, 1] > lo[1]) & (s.xy[:, 1] < hi[1])
+
+    # (1) a car (roof 1.0 m) on the road: none of its columns gets a surface above the ground voxel
+    car = ((-1.2, 6.0, 0.2), (1.2, 10.0, 1.0))
+    s = surf(cars=[car])
+    assert s.cols.size > 100
+    assert s.z.max() < s.hi, f"a vehicle hit became ground: max column surface {s.z.max():.2f} m"
+    inside = in_box(s, (-1.0, 6.2), (1.0, 9.8))
+    assert not inside.any(), f"{int(inside.sum())} columns under the car roof have a surface"
+    # (2) a wall (z 0.2..2.0) face mid-cell: its columns' surface is the low end, not the top
+    wall = ((-3.0, 8.2, 0.2), (3.0, 8.6, 2.0))
+    s = surf(wall=wall, road_x=(-3.5, 3.5))
+    w = in_box(s, (-2.8, 8.0), (2.8, 8.4))
+    assert w.sum() >= 8, int(w.sum())
+    assert s.z[w].max() < 0.8, f"wall columns' surface {s.z[w].max():.2f} m: not the lowest solid seen"
+    # (3) road class: asphalt in the road band is road, grass at the same height is not
+    s = surf(road_x=(-3.5, 3.5))
+    on, off = np.abs(s.xy[:, 0]) < 3.0, np.abs(s.xy[:, 0]) > 4.0
+    assert on.sum() > 50 and off.sum() > 50
+    assert s.road[on].mean() > 0.95 and not s.road[off].any(), (s.road[on].mean(), int(s.road[off].sum()))
+    # (4) all sky (a drop-off: no surface anywhere): free rays pass below the map road -> contradicted
+    sky = np.full((cam.height, cam.width), int(cam.far_m * 100), np.uint16)
+    s = camera_surface({"main": (sky, None)}, cams, ground_z=0.2)
+    assert s.cols.size == 0 and s.free_cols.size > 50, (s.cols.size, s.free_cols.size)
+    assert float(s.free_z.min()) < 0.0, s.free_z.min()
+    road = MapRoad(np.array([[0.0, 2.0], [0.0, 40.0]]), 7.0, np.array([0.2, 0.2]))
+    n_ag, n_sup, n_ev = _agree(s, _footprint(s, road), road, 0.0)
+    assert n_ag == 0 and n_ev >= 4 and not _supported(n_ag, n_sup, n_ev), (n_ag, n_ev)
+    print("r3 camera surface: car roof is not ground, wall column = lowest solid, grass is not road, "
+          f"sky rays free ({n_ev} free columns contradict the road over a drop-off) OK")
+
+
+def check_r3_hit_cells_seen(tmp: Path) -> None:
+    """A cell a depth ray ENDS in is seen (hid 0) even when its centre would probe as behind something: a wall at
+    15 m, one pixel (the cell centre's pixel) covered by a 5 m occluder. The centre probe says hidden; the cell
+    still has hits from other pixels, so it is seen."""
+    from python.perception.occ_geometry import DEFAULT_GRID as G, backproject, project
+    from python.train.occ_labels import HID_HIDDEN, PIXEL_STRIDE, build_occ_labels, cell_hidden
+
+    cam = [c for c in rig_cams(_small_cfg()) if c.cam_id == "main"][0]
+    cams = {"main": cam}
+    wall = np.full((cam.height, cam.width), 1500, np.uint16)
+    s = PIXEL_STRIDE
+    vs, us = np.mgrid[s // 2: cam.height: s, s // 2: cam.width: s]
+    us, vs = us.reshape(-1), vs.reshape(-1)
+    pk = G.keys_of(backproject(cam, np.full(us.size, 15.0), us, vs))
+    base = build_occ_labels({"main": (wall, None)}, cams)
+    assert (base.hid == 0).all()
+    for k in base.keys[::7]:
+        uv, _, ok = project(cam, G.centers_of_keys(np.array([k])))
+        if not ok[0]:
+            continue
+        u, v = int(np.floor(uv[0, 0])), int(np.floor(uv[0, 1]))
+        if not (2 <= u < cam.width - 2 and 2 <= v < cam.height - 2):
+            continue
+        mine = (pk == k) & ~((us == u) & (vs == v))
+        if mine.sum() >= 2:
+            break
+    else:
+        raise AssertionError("no cell with >= 2 other hit pixels")
+    occ = wall.copy()
+    occ[v, u] = 500
+    assert cell_hidden(np.array([k]), {"main": (occ, None)}, cams)[0] == HID_HIDDEN, "probe not sensitive"
+    lab = build_occ_labels({"main": (occ, None)}, cams)
+    i = np.searchsorted(lab.keys, k)
+    assert i < lab.keys.size and lab.keys[i] == k
+    assert lab.hid[i] == 0, f"a cell with {int(mine.sum())} ray ends in it is tagged hid {int(lab.hid[i])}"
+    print(f"r3 hit cells seen: a cell {int(mine.sum())} rays end in stays seen though its centre probes hidden OK")
+
 R3_CHECKS = (check_r3_image_pose, check_r3_pose_fails_closed, check_r3_crest_depth_gate, check_r3_camera_beats_map_other,
              check_r3_walltop_contradicted, check_r3_no_fitted_bias, check_r3_dip_floor_contradicted, check_r3_hidden_cells, check_r3_traffic_at_capture,
-             check_r3_shard_schema, check_r3_bracket_rules, check_r3_ray_state)
+             check_r3_shard_schema, check_r3_bracket_rules, check_r3_ray_state, check_r3_deck_band_clip, check_r3_agree_tolerance,
+             check_r3_piece_recheck, check_r3_surface_rules, check_r3_hit_cells_seen)
 
 
 def main() -> int:

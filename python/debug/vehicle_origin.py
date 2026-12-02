@@ -18,6 +18,16 @@ does not move with asymmetric parts (mirrors, tow hooks). The midpoint of the
 extreme left/right nodes is computed too, as a check.
 
 Frames here are GVD vehicle frames: x right, y forward.
+
+Camera mounts (``config/cameras.yaml`` / ``cameras.json`` ``pos_m``) are metres from the
+jbeam ORIGIN (0, 0, 0), not from the ref node. The ref node is a point
+``ref_in_origin_m`` = (right, forward, up) from that origin, read from the jbeam of the
+car that was actually driven: ``-x, -y, +z`` of the ``ref:`` node (jbeam +x is left, +y is
+backward). It is a full 3-D vector and it is per model: etk800 f2r is (0.33, 0.23, 0.23),
+sbr f1r is (0.33, 0.92, 0.14), so the 0.33 m lateral part is the same and the forward part
+is not. ``world_to_origin_frame`` is the one place that adds it; a projection that uses the
+state ``pos`` as the origin lands every camera ray that far off. The model comes from the
+clip's ``collect.json`` ``ego.model`` (``ego_model_from_collect``), never from a default.
 """
 from __future__ import annotations
 
@@ -25,7 +35,9 @@ import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable, Mapping, Sequence
+
+import numpy as np
 
 _NODE = re.compile(r'^\s*\[\s*"([A-Za-z0-9_]+)"\s*,\s*(-?\d+(?:\.\d*)?)\s*,\s*(-?\d+(?:\.\d*)?)\s*,\s*(-?\d+(?:\.\d*)?)')
 _STR = re.compile(r'"([^"]*)"')
@@ -38,16 +50,18 @@ class RefOffset:
     ref_right_of_centre_m: float  # > 0: the ref node is right of the body centreline
     extremes_ref_right_of_centre_m: float | None
     source: str
+    # (right, forward, up) metres from the jbeam origin to the ref node, GVD frame; None if the node row had no y/z.
+    ref_in_origin_m: tuple[float, float, float] | None = None
 
 
 def parse_ref_offset(text: str, source: str = "") -> RefOffset | None:
     """The ref node's lateral offset from the body centre in one jbeam file, or None."""
     lines = text.splitlines()
-    nodes: dict[str, float] = {}
+    nodes: dict[str, tuple[float, float, float]] = {}
     for line in lines:
         m = _NODE.match(line)
         if m:
-            nodes.setdefault(m.group(1), float(m.group(2)))
+            nodes.setdefault(m.group(1), (float(m.group(2)), float(m.group(3)), float(m.group(4))))
     for k, line in enumerate(lines):
         if '"refNodes"' not in line:
             continue
@@ -65,11 +79,14 @@ def parse_ref_offset(text: str, source: str = "") -> RefOffset | None:
         if ref not in nodes or left not in nodes:
             return None
         # jbeam +x is left, GVD +x is right.
-        ref_x, left_x = -nodes[ref], -nodes[left]
+        ref_x, left_x = -nodes[ref][0], -nodes[left][0]
         centre = 0.5 * (ref_x + left_x)
-        xs = [-v for v in nodes.values()]
+        xs = [-v[0] for v in nodes.values()]
         ext = ref_x - 0.5 * (min(xs) + max(xs)) if xs else None
-        return RefOffset(ref, left, round(ref_x - centre, 4), None if ext is None else round(ext, 4), f"{source}:{k + 1}")
+        # jbeam: +x left, +y backward, +z up  ->  GVD: x right, y forward, z up, from the jbeam origin.
+        jx, jy, jz = nodes[ref]
+        ref_xyz = (round(-jx, 4) + 0.0, round(-jy, 4) + 0.0, round(jz, 4) + 0.0)
+        return RefOffset(ref, left, round(ref_x - centre, 4), None if ext is None else round(ext, 4), f"{source}:{k + 1}", ref_xyz)
     return None
 
 
@@ -95,6 +112,16 @@ def _agree(found: Iterable[RefOffset], model: str) -> RefOffset:
     vals = {f.ref_right_of_centre_m for f in found}
     if len(vals) != 1:
         raise ValueError(f"{model}: bodies disagree on the ref node offset {sorted(vals)}; pick the config")
+    return found[0]
+
+
+def _agree_xyz(found: Iterable[RefOffset], model: str) -> RefOffset:
+    found = [f for f in found if f.ref_in_origin_m is not None]
+    if not found:
+        raise ValueError(f"no refNodes with node coordinates for {model}")
+    vals = {f.ref_in_origin_m for f in found}
+    if len(vals) != 1:
+        raise ValueError(f"{model}: bodies disagree on the ref node position {sorted(vals)}; pick the config")
     return found[0]
 
 
@@ -130,3 +157,75 @@ def ref_right_of_centre_m(
 def centreline_origin_right_m(model: str, vehicle_zip: Path | str | None = None, *, jbeam: Path | str | None = None) -> float:
     """``origin_right_m`` for ``PaintedLanes.lane_at`` that puts x = 0 on the body centreline."""
     return -ref_right_of_centre_m(model, vehicle_zip, jbeam=jbeam)[0]
+
+
+def ref_in_origin_frame_m(
+    model: str,
+    vehicle_zip: Path | str | None = None,
+    *,
+    jbeam: Path | str | None = None,
+) -> tuple[tuple[float, float, float], str]:
+    """``((right, forward, up) metres from the jbeam origin to the ref node, source)``.
+
+    The camera mounts are about that origin; the BeamNG state ``pos`` is this node. Read
+    from the jbeam of ``model`` only: no table, no default, and etk800 numbers are not
+    sbr numbers. Every body jbeam in the zip that defines refNodes must agree.
+    """
+    if jbeam is not None:
+        got = ref_offset_from_jbeam_file(jbeam)
+        if got.ref_in_origin_m is None:
+            raise ValueError(f"{Path(jbeam).name}: ref node row has no coordinates")
+    elif vehicle_zip is not None and Path(vehicle_zip).is_file():
+        found: list[RefOffset] = []
+        with zipfile.ZipFile(vehicle_zip) as z:
+            for name in sorted(z.namelist()):
+                if not name.endswith(".jbeam") or f"vehicles/{model}/" not in name:
+                    continue
+                text = z.read(name).decode("utf-8", "replace")
+                if '"refNodes"' in text:
+                    one = parse_ref_offset(text, name)
+                    if one is not None:
+                        found.append(one)
+        got = _agree_xyz(found, model)
+    else:
+        raise ValueError(f"no jbeam for {model}: pass its vehicle zip (content/vehicles/{model}.zip)")
+    assert got.ref_in_origin_m is not None
+    return got.ref_in_origin_m, f"jbeam {got.source} ref={got.ref_node}"
+
+
+def ego_model_from_collect(collect: Mapping[str, Any]) -> str:
+    """The driven car's model from a clip's ``collect.json`` (``ego.model``). No default."""
+    ego = collect.get("ego") if isinstance(collect, Mapping) else None
+    model = ego.get("model") if isinstance(ego, Mapping) else None
+    if not isinstance(model, str) or not model:
+        raise ValueError("collect.json has no ego.model; cannot choose the jbeam (etk800 is not a default)")
+    return model
+
+
+def _ego_rotation(ego_dir: Sequence[float], ego_up: Sequence[float] | None) -> np.ndarray:
+    fwd = np.asarray(ego_dir, dtype=np.float64)
+    fwd = fwd / np.linalg.norm(fwd)
+    up = np.asarray(ego_up if ego_up is not None else (0.0, 0.0, 1.0), dtype=np.float64)
+    right = np.cross(fwd, up)
+    right /= np.linalg.norm(right)
+    up = np.cross(right, fwd)
+    return np.stack([right, fwd, up])
+
+
+def world_to_origin_frame(
+    points: Any,
+    ego_pos: Sequence[float],
+    ego_dir: Sequence[float],
+    ego_up: Sequence[float] | None,
+    ref_in_origin_m: Sequence[float],
+) -> np.ndarray:
+    """World points -> the vehicle-ORIGIN frame the camera mounts are in (x right, y forward, z up).
+
+    ``ego_pos`` is the BeamNG state ``pos`` (the ref node), so a point's coordinates about the
+    origin are its offset from the ref node, rotated into the body axes, plus where the ref node
+    sits from the origin (``ref_in_origin_frame_m``). Without that last term the frame origin is
+    the ref node and every projection through ``pos_m`` is off by ``ref_in_origin_m``.
+    """
+    rot = _ego_rotation(ego_dir, ego_up)
+    rel = np.asarray(points, dtype=np.float64) - np.asarray(ego_pos, dtype=np.float64)
+    return rel @ rot.T + np.asarray(ref_in_origin_m, dtype=np.float64)

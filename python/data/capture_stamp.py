@@ -28,8 +28,8 @@ follow ``python/train/traffic_sync.FIELD_CLOCKS``:
   reprojection over the whole bracket says so (``clip_label_grade``).
 
 "Identical" is stale-frame QC's ``frame_signature`` definition (sha256 over
-repr((shape, dtype.str)) + pixel bytes), via ``python.collect.stepped.signature_fn``
-(the QC module when importable, else the same definition locally).
+repr((shape, dtype.str)) + pixel bytes), via ``python.data.frame_signature.frame_signature``
+(a dependency-free module, the same definition as stale_frame_qc).
 
 A missing, non-finite, inverted or other-clock stamp is an unstamped frame:
 consumers fall back to the row pose marked "unstamped"; nothing raises, waits,
@@ -42,6 +42,8 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+
+from python.data.frame_signature import frame_signature
 
 # Label-grade gate (Skeptic AC): worst-case landmark reprojection p95 over the
 # bracket above this, or missing, is not label-grade. Fail-closed.
@@ -69,11 +71,9 @@ def _finite(value: Any) -> float | None:
 
 
 def frame_sig(image: Any) -> str | None:
-    """Stale-frame QC's signature definition (module or local twin); None when it fails (no lower bound, never a crash)."""
+    """Stale-frame QC's signature definition; None when it fails (no lower bound, never a crash)."""
     try:
-        from python.collect.stepped import signature_fn
-
-        return str(signature_fn()[0](image))
+        return str(frame_signature(image))
     except Exception:  # noqa: BLE001
         return None
 

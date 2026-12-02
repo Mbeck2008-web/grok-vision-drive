@@ -13,16 +13,16 @@ It runs a constant ~0.667 s ahead of the Timer sensor. Every stepped stamp uses
 that same State.time (``row["stepped"]["sim_t"]`` is a copy of ``row["ego"]["sim_t"]``);
 ``check_one_clock`` rejects a row that mixes in any other clock.
 
-Signature: ``python.train.stale_frame_qc.frame_signature`` when it is importable
-(not on main yet); else ``_local_signature``, the same definition byte for byte
-(sha256 over repr((shape, dtype.str)) + bytes). TODO: drop ``_local_signature`` once stale_frame_qc is on main.
+Signature: ``python.data.frame_signature.frame_signature`` (sha256 over repr((shape, dtype.str)) + bytes), the same
+definition as stale_frame_qc.frame_signature, in a dependency-free module so no python.train import is reachable from here.
 """
 from __future__ import annotations
 
-import hashlib
 from typing import Any, Callable
 
 import numpy as np
+
+from python.data.frame_signature import SIGNATURE_NAME, frame_signature
 
 CLOCK = "state.time"
 SETTLE_RULE = "two_consecutive_equal_signatures"
@@ -41,22 +41,13 @@ def steps_per_tick(period_s: float, fps: int = DEFAULT_FPS) -> int:
 
 
 def _local_signature(frame: Any) -> str:
-    """stale_frame_qc.frame_signature on an array (origin/gvd/stale-frame-qc 399e655), byte for byte."""
-    arr = np.ascontiguousarray(frame)
-    h = hashlib.sha256()
-    h.update(repr((tuple(int(v) for v in arr.shape), arr.dtype.str)).encode("ascii"))
-    h.update(arr.tobytes())
-    return h.hexdigest()
+    """Kept name: the one signature definition, python.data.frame_signature.frame_signature."""
+    return frame_signature(frame)
 
 
 def signature_fn() -> tuple[Callable[[Any], str], str]:
-    """(signature function, name). stale_frame_qc's when importable, else the local sha256."""
-    try:
-        from python.train.stale_frame_qc import frame_signature  # type: ignore[import-not-found]
-
-        return frame_signature, "python.train.stale_frame_qc.frame_signature"
-    except Exception:
-        return _local_signature, "local twin of stale_frame_qc.frame_signature (sha256 repr((shape,dtype.str))+bytes)"
+    """(signature function, name). Always the dependency-free python.data.frame_signature."""
+    return frame_signature, SIGNATURE_NAME
 
 
 class Stepper:

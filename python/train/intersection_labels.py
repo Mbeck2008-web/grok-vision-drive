@@ -38,11 +38,22 @@ def _index_jsonl(path: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
-def stop_line_target(bars: Any) -> tuple[np.ndarray, np.ndarray]:
+def _bar_y(bar: Any) -> float | None:
+    try:
+        y_m = float(bar["y_m"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return y_m if math.isfinite(y_m) else None
+
+
+def stop_line_target(bars: Any, unknown: Any = None) -> tuple[np.ndarray, np.ndarray]:
     """``(y_m, valid)`` and a loss mask. Only a ``src=stop_line`` bar trains.
 
     The nearest valid bar (smallest ``y_m``) is the scalar. A mask bar, a
     missing list, or a non-finite distance leaves the mask at 0.
+
+    ``unknown``: the row's ``bars_unknown`` (label_stoplines: bars the deck gate withheld, undecided). One nearer
+    than the nearest valid bar may be the real nearest stop line, so the farther bar is not the target: mask 0.
     """
     values = np.zeros((STOP_LINE_DIM,), dtype=np.float32)
     mask = np.zeros((STOP_LINE_DIM,), dtype=np.float32)
@@ -52,16 +63,17 @@ def stop_line_target(bars: Any) -> tuple[np.ndarray, np.ndarray]:
             continue
         if str(bar.get("src") or "") != "stop_line" or bar.get("valid") is not True:
             continue
-        try:
-            y_m = float(bar["y_m"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if not math.isfinite(y_m):
+        y_m = _bar_y(bar)
+        if y_m is None:
             continue
         if nearest is None or y_m < nearest:
             nearest = y_m
     if nearest is None:
         return values, mask
+    for bar in unknown or []:
+        y_u = _bar_y(bar) if isinstance(bar, dict) else None
+        if y_u is not None and y_u < nearest:
+            return values, mask  # a withheld bar is nearer: the nearest stop line is not known
     values[0] = float(nearest)
     values[1] = 1.0
     mask[:] = 1.0
@@ -81,7 +93,7 @@ def stop_line_arrays(row: Mapping[str, Any] | None) -> tuple[np.ndarray, np.ndar
         out_m[:n] = valid[:n]
         return out_v, out_m
     if isinstance(row.get("bars"), list):
-        return stop_line_target(row.get("bars"))
+        return stop_line_target(row.get("bars"), row.get("bars_unknown"))
     return stop_line_target(None)
 
 
@@ -168,7 +180,7 @@ def attach_stop_lines(rows: list[dict[str, Any]], *, default_root: Path | str | 
             continue
         rec = index.get(_tkey(row.get("t")))
         bars = rec.get("bars") if isinstance(rec, dict) else None
-        values, mask = stop_line_target(bars)
+        values, mask = stop_line_target(bars, rec.get("bars_unknown") if isinstance(rec, dict) else None)
         _write_stop(row, values, mask)
         if float(mask[0]) > 0.5:
             counts["valid"] += 1

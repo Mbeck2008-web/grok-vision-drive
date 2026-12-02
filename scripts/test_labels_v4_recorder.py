@@ -89,8 +89,10 @@ def check_traffic_chunk_walks_non_player_objects() -> None:
     assert "gvd_traffic_0" not in chunk and "gvd_traffic_1" not in chunk
     for banned in ("truck", "bus", "pedestrian", "bike"):
         assert banned not in chunk, banned
-    assert cl.TRAFFIC_EVERY_S == 0.5
-    print("traffic chunk reads every non-player object at 2 Hz")
+    # O15: traffic rides every tick (0.0); only the brake-lamp read stays at 2 Hz
+    assert cl.TRAFFIC_EVERY_S == 0.0
+    assert cl.TRAFFIC_LAMPS_EVERY_S == 0.5
+    print("traffic chunk reads every non-player object every tick, lamps at 2 Hz")
 
 
 def check_missing_signal_api_is_err_row() -> None:
@@ -774,16 +776,23 @@ def _assert_short_collect(out: Path, made: dict, bng: _Bng, lead: _Vehicle, park
     assert all(row.get("signals") == PAYLOAD and "err" not in row and "signs" not in row for row in signals[1:])
     assert bng.traffic_signals.calls == len(state)
 
-    filled = [row for row in state if row.get("traffic")]
-    blank = [row for row in state if row.get("traffic") is None]
-    assert filled and blank and len(filled) < len(state)
-    for row in filled:
+    # O15: traffic rides every tick, so no row is blank; only the brake lamps keep
+    # the 2 Hz cadence and read null off-cadence
+    assert all(row.get("traffic") for row in state)
+    lamp_rows, unlit_rows = [], []
+    for row in state:
         by = {car["name"]: car for car in row["traffic"]}
         assert set(by) == {"gvd_traffic_0", "parked_bus"}
-        assert by["gvd_traffic_0"]["brake_lights"] == 0
-        assert by["parked_bus"]["brake_lights"] == 1
         for car in by.values():
             assert len(car["pos"]) == 3 and len(car["vel"]) == 3 and len(car["dir"]) == 3
+        if by["parked_bus"]["brake_lights"] is None:
+            assert by["gvd_traffic_0"]["brake_lights"] is None
+            unlit_rows.append(row)
+        else:
+            assert by["gvd_traffic_0"]["brake_lights"] == 0
+            assert by["parked_bus"]["brake_lights"] == 1
+            lamp_rows.append(row)
+    assert lamp_rows and unlit_rows and len(lamp_rows) < len(state)
     assert any("getObjectCount" in cmd for cmd in bng.commands)
     assert "electrics" in lead.sensors and "electrics" in parked.sensors
 
@@ -805,7 +814,7 @@ def _assert_short_collect(out: Path, made: dict, bng: _Bng, lead: _Vehicle, park
     assert depth.dtype == np.uint16 and int(depth[0, 0]) == 3000  # 0.1 * 300 m * 100 cm
     assert sem.dtype == np.uint8 and sem.ndim == 2 and int(sem.max()) > 0
     print(
-        f"short collect rows={len(state)} traffic={len(filled)} "
+        f"short collect rows={len(state)} traffic={len(state)} lamps={len(lamp_rows)} "
         f"signals={len(signals)} depth_cm={int(depth[0, 0])}"
     )
 

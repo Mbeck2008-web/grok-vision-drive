@@ -258,8 +258,11 @@ WATCHDOG_S = 5.0  # per case; a hang fails the case instead of stalling the suit
 TICK_BOUND_S = 0.5  # one recorder tick incl. a failed lookup must finish within this
 
 
-def watchdog(fn):
-    """Run one case on a daemon thread; fail if it does not finish within WATCHDOG_S."""
+def watchdog(fn=None, *, limit_s: float = WATCHDOG_S):
+    """Run one case on a daemon thread; fail if it does not finish within ``limit_s``."""
+    if fn is None:
+        return lambda f: watchdog(f, limit_s=limit_s)
+
     def run() -> None:
         box: dict = {}
 
@@ -271,9 +274,9 @@ def watchdog(fn):
 
         th = threading.Thread(target=body, name=fn.__name__, daemon=True)
         th.start()
-        th.join(WATCHDOG_S)
+        th.join(limit_s)
         if th.is_alive():
-            raise AssertionError(f"{fn.__name__}: hung > {WATCHDOG_S}s (blocking recv?)")
+            raise AssertionError(f"{fn.__name__}: hung > {limit_s}s (blocking recv?)")
         if "exc" in box:
             raise box["exc"]
     run.__name__ = fn.__name__
@@ -359,14 +362,25 @@ class WireBng:
                                               get_player_vehicle_id=self._player)
         self.ego = WireEgo()
         self.player_ids: list[int] = []
+        self.parked: list[tuple[int, object]] = []  # "hold": replies the game has not written yet
+        self.sent_types: list[str] = []
+
+    def release(self) -> None:
+        """The stalled sim catches up: every held player-id reply reaches the socket."""
+        parked, self.parked = self.parked, []
+        for rid, msg in parked:
+            self.conn.deliver(rid, msg)
 
     def _answer(self, data: dict, rid: int):
         kind = data["type"]
+        self.sent_types.append(kind)
         if kind == "GetPlayerVehicleID":
             msg = {"type": "getPlayerVehicleID", "id": "0", "vid": "ego"}
             self.player_ids.append(rid)
             if self.player == "timer":
                 threading.Timer(self.delay_s, self.conn.deliver, (rid, msg)).start()
+            if self.player == "hold":
+                self.parked.append((rid, msg))
             return self.player, msg
         if kind == "GetCurrentVehicles":
             if self.fail_current:
@@ -484,6 +498,59 @@ def check_player_reply_past_bound_dropped() -> None:
     print("player-id reply past the bound: tick did not wait; reply dropped when it arrived")
 
 
+CAP = 64
+
+
+def _stale(bng: WireBng) -> int:
+    return sum(1 for m in bng.conn.received_messages.values()
+               if isinstance(m, dict) and m.get("type") == "getPlayerVehicleID")
+
+
+def _lookup_once(bng: WireBng) -> bool:
+    """One traffic lookup; True when the player id was sent ahead of get_current."""
+    k = len(bng.sent_types)
+    rec.with_brake_lights([{"name": "gvd_traffic_0", "pos": [0.0, 1.0, 0.0]}], bng)
+    sent = bng.sent_types[k:]
+    return "GetPlayerVehicleID" in sent and "GetCurrentVehicles" in sent and \
+        sent.index("GetPlayerVehicleID") < sent.index("GetCurrentVehicles")
+
+
+@watchdog(limit_s=120.0)
+def check_abandoned_cap_goes_serial_then_resumes() -> None:
+    """N faults (replies held by a stalled sim, released every 97): stale + abandoned <= 64 after
+    every call; serial while at the cap; pipelined again once the set drains."""
+    summary = {}
+    for n in (63, 64, 65, 200, 10000):
+        abandoned = getattr(rec, "_ABANDONED", [])
+        abandoned.clear()
+        with _beamngpy():
+            bng = WireBng("hold")
+            worst = serial_calls = 0
+            for i in range(n):
+                if i and i % 97 == 0:
+                    bng.release()
+                at_cap = len(getattr(rec, "_ABANDONED", [])) >= CAP
+                ahead = _lookup_once(bng)
+                total = _stale(bng) + len(getattr(rec, "_ABANDONED", []))
+                worst = max(worst, total)
+                assert total <= CAP, f"N={n} fault {i}: stale+abandoned={total} > {CAP}"
+                if at_cap:
+                    assert not ahead, f"N={n} fault {i}: sent ahead while at the cap"
+                    serial_calls += 1
+                else:
+                    assert ahead, f"N={n} fault {i}: below the cap but not pipelined"
+            bng.release()
+            bng.fail_current = False
+            bng.player = "now"
+            first = _lookup_once(bng)  # parks the released replies, sweeps them
+            resumed = _lookup_once(bng)
+            assert _stale(bng) == 0 and len(getattr(rec, "_ABANDONED", [])) == 0, (n, _stale(bng))
+            assert resumed, f"N={n}: pipelining did not resume after the set drained"
+            assert set(rec._connected_by_name(bng)) == {"gvd_traffic_0"}
+        summary[n] = (worst, serial_calls, first)
+    print("abandoned cap: N -> (max stale+abandoned, serial calls at cap, sent-ahead on recovery):", summary)
+
+
 # Rows from main 6bbddf0 recorder_v4.with_brake_lights for fallback_rows() (beamngpy 1.35.1, no
 # send-ahead). Regenerate only with /workspace/swarm/swarm-2/probes/vehpoll_fallback_golden.py.
 MAIN_6BBDDF0_FALLBACK = (
@@ -523,6 +590,7 @@ def main() -> None:
     check_lost_player_reply_does_not_block()
     check_late_player_reply_dropped()
     check_player_reply_past_bound_dropped()
+    check_abandoned_cap_goes_serial_then_resumes()
     check_fallback_is_byte_identical_to_main()
     print("test_recorder_veh_poll: OK")
 

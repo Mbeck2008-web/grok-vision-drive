@@ -83,7 +83,7 @@ def _beamngpy_136() -> bool:
 def _send_player_id_ahead(bng: Any, api: Any) -> Any:
     """Write beamngpy's ``GetPlayerVehicleID`` request without waiting (``None`` if it cannot)."""
     send = getattr(bng, "_send", None)
-    if api is None or not callable(send) or not _beamngpy_136():
+    if api is None or not callable(send) or not _beamngpy_136() or not _pipeline_open():
         return None
     try:
         return send({"type": "GetPlayerVehicleID"})
@@ -96,8 +96,11 @@ def _send_player_id_ahead(bng: Any, api: Any) -> Any:
 # id in ``received_messages`` (connection.py:238-259), so a late reply is never handed
 # to another read; it would just sit there. ``_sweep_abandoned`` pops those ids from
 # that dict. Plain dict pops, no socket read, no wait, no timeout change.
+# At the cap the lookup stops sending ahead (serial, as before this change) until
+# replies turn up and the set drains below the cap. Nothing is ever evicted: an
+# evicted id whose reply later arrived would stay in the buffer for good.
 _ABANDONED: list[tuple[Any, int]] = []
-_ABANDONED_MAX = 64  # bound on what one run can remember; older ids are forgotten
+_ABANDONED_MAX = 64
 
 
 def _sweep_abandoned() -> None:
@@ -109,7 +112,12 @@ def _sweep_abandoned() -> None:
             buf.pop(req_id, None)
         elif isinstance(buf, dict):
             keep.append((conn, req_id))
-    _ABANDONED[:] = keep[-_ABANDONED_MAX:]
+    _ABANDONED[:] = keep
+
+
+def _pipeline_open() -> bool:
+    """Send ahead only while fewer than ``_ABANDONED_MAX`` replies are outstanding."""
+    return len(_ABANDONED) < _ABANDONED_MAX
 
 
 def _abandon(pending: Any) -> None:
@@ -277,6 +285,8 @@ def with_brake_lights(cars: list[dict[str, Any]] | None, bng: Any) -> list[dict[
         handles = _connected_by_name(bng)
     except Exception:
         handles = {}
+    # get_current may have parked a late abandoned reply; drop it now, not next call.
+    _sweep_abandoned()
     out: list[dict[str, Any]] = []
     for car in rows:
         name = str(car.get("name") or "")

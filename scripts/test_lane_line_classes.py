@@ -126,7 +126,23 @@ def check_cli_real_clip028_default_path() -> None:
             assert r.returncode == 2 and not out.exists(), (why, r.returncode, r.stdout)
             want = {"no decal source": "is required", "unreadable": "cannot read decals", "no lane paint": "no lane-line paint"}[why]
             assert want in r.stdout, (why, r.stdout)  # refused for the right reason
-    print("  CLI default path: f200 one double; missing / unreadable / paint-less decals exit 2 with no file")
+        # overwrite / gt.jsonl / missing state.jsonl: exit 2, no write (docstring: never overwrites an
+        # existing file or gt.jsonl). Locks Skeptic E1, E2, E3, E1+E10.
+        out = rec / "lane_lines.jsonl"
+        first = out.read_bytes()
+        r = subprocess.run(cli + ["--decals", str(dfile)], capture_output=True, text=True)
+        assert r.returncode == 2 and out.read_bytes() == first, (r.returncode, r.stdout, r.stderr)
+        assert "refusing to overwrite" in r.stdout, r.stdout
+        r = subprocess.run(cli + ["--decals", str(dfile), "--out", "gt.jsonl"], capture_output=True, text=True)
+        assert r.returncode == 2 and not (rec / "gt.jsonl").exists(), (r.returncode, r.stdout, r.stderr)
+        assert "refusing to overwrite" in r.stdout, r.stdout
+        nostate = Path(td) / "nostate"
+        nostate.mkdir()
+        r = subprocess.run(cli[:2] + [str(nostate), "--decals", str(dfile), "--out", "lane_lines.jsonl"],
+                           capture_output=True, text=True)
+        assert r.returncode == 2 and not (nostate / "lane_lines.jsonl").exists(), (r.returncode, r.stdout, r.stderr)
+        assert "missing" in r.stdout, r.stdout
+    print("  CLI default path: f200 one double; missing / unreadable / paint-less decals, overwrite, gt.jsonl, missing state: exit 2 with no file")
 
 
 # ---------------------------------------------------------------- positives
@@ -198,7 +214,12 @@ def check_close_lines_of_two_roads_do_not_merge() -> None:
     # (6) a duplicate decal on top of a line (0.05 m) is not a double
     dup = [_line("line_yellow", 0.0, -20, 0.0, 40, pid="D1"), _line("line_yellow", 0.05, -20, 0.05, 40, pid="D2")]
     assert not _doubles([{"cls": c} for c, _ in _classes(dup)]), _classes(dup)
-    print("  junction-converging, cross-deck, white pair, real 0.84 m pair, real hatch, duplicate: no double")
+    # (7) inward-converging: gap 0.90 m -> 0 over 30 m (slope -0.030 m/m). A mutant that drops abs()
+    #     and keeps "slope <= 0.01" (Skeptic T4) would accept every inward pair.
+    inw = [_line("line_yellow", 0.0, 0.0, 0.0, 30.0, pid="I1"),
+           _diverging("line_yellow", 0.0, 0.90, -0.030, 0.0, 30.0)]
+    assert not _doubles([{"cls": c} for c, _ in _classes(inw)]), _classes(inw)
+    print("  junction-converging, inward-converging, cross-deck, white pair, real 0.84 m pair, real hatch, duplicate: no double")
 
 
 # ---------------------------------------------------------------- boundaries (just inside / just outside)
@@ -226,6 +247,19 @@ def check_boundaries() -> None:
         d = [_line("line_yellow", 0.0, 0, 0.0, 28, pid="A"), _diverging("line_yellow", 0.0, 0.22, slope, 0, 28)]
         got = any(f["cls"] == "double_solid_yellow" for f in LL.LaneLineMap(d).features)
         assert got == want, (slope, got)
+    # the rule is abs(slope): a closing pair at -0.008 still pairs, -0.012 does not (locks T4).
+    # length 16 m, start gap 0.40 m so both stay inside the 0.20-0.60 m band (0.40±0.128 / 0.40±0.192).
+    for slope, want in ((-0.008, True), (-0.012, False)):
+        d = [_line("line_yellow", 0.0, 0, 0.0, 16, pid="A"), _diverging("line_yellow", 0.0, 0.40, slope, 0, 16)]
+        got = any(f["cls"] == "double_solid_yellow" for f in LL.LaneLineMap(d).features)
+        assert got == want, (slope, got)
+    # mixed widths 0.20 / 0.30: lower bound is the mean (0.25 m). 0.26 pairs, 0.24 does not
+    # (locks S4 "width_a only" and S5 "max width").
+    for gap, want in ((0.26, True), (0.24, False)):
+        d = [_line("line_yellow", -gap / 2, -20, -gap / 2, 40, w=0.20, n=61, pid="A"),
+             _line("line_yellow", gap / 2, -20, gap / 2, 40, w=0.30, n=61, pid="B")]
+        got = any(f["cls"] == "double_solid_yellow" for f in LL.LaneLineMap(d).features)
+        assert got == want, ("mixed-width", gap, got)
     # same surface: 0.4 m apart in height pairs, 0.6 m does not
     for dz, want in ((0.4, True), (0.6, False)):
         d = [_line("line_yellow", -0.15, -20, -0.15, 40, pid="A"), _line("line_yellow", 0.15, -20, 0.15, 40, z=dz, pid="B")]
@@ -237,8 +271,8 @@ def check_boundaries() -> None:
         got = _classes(d)
         joined = got == [("double_solid_yellow", ("Y", "S"))]
         assert joined == want, (off, got)
-    print("  boundaries: spacing 0.59/0.61, 0.21/0.19 (0.36/0.29 at 0.3 m width), overlap 3.5/2.5 m, "
-          "slope 0.008/0.012, dz 0.4/0.6, band 0.28/0.32: inside pairs, outside does not")
+    print("  boundaries: spacing 0.59/0.61, 0.21/0.19 (0.36/0.29 at 0.3 m width; mixed 0.20/0.30: 0.26/0.24), "
+          "overlap 3.5/2.5 m, slope ±0.008/±0.012, dz 0.4/0.6, band 0.28/0.32: inside pairs, outside does not")
 
 
 # ---------------------------------------------------------------- consumers fail closed
@@ -269,6 +303,21 @@ def check_consumers_fail_closed() -> None:
     rejects(lambda: LL.validate_lane_lines_row(one), "double_solid_yellow needs")
     white = json.loads(json.dumps(row)); white["lines"][0]["strokes"][1]["material"] = "line_white"
     rejects(lambda: LL.validate_lane_lines_row(white), "double_solid_yellow needs")
+    extra = json.loads(json.dumps(row)); extra["extra"] = 1
+    rejects(lambda: LL.validate_lane_lines_row(extra), "unknown")
+    line_extra = json.loads(json.dumps(row)); line_extra["lines"][0]["foo"] = 1
+    rejects(lambda: LL.validate_lane_lines_row(line_extra), "keys must be")
+    stroke_extra = json.loads(json.dumps(row)); stroke_extra["lines"][0]["strokes"][0]["foo"] = 1
+    rejects(lambda: LL.validate_lane_lines_row(stroke_extra), "strokes must be")
+    two_solid = json.loads(json.dumps(row)); two_solid["lines"][0]["cls"] = "solid_yellow"
+    rejects(lambda: LL.validate_lane_lines_row(two_solid), "solid_yellow has")
+    band_white = json.loads(json.dumps(row))
+    band_white["lines"][0]["strokes"][0]["material"] = "line_yellowblack"
+    band_white["lines"][0]["strokes"][1]["material"] = "line_white"
+    rejects(lambda: LL.validate_lane_lines_row(band_white), "double_solid_yellow needs")
+    three = json.loads(json.dumps(row))
+    three["lines"][0]["strokes"].append({"decal": 3, "pid": "c", "material": "line_yellow"})
+    rejects(lambda: LL.validate_lane_lines_row(three), "double_solid_yellow needs")
     rejects(lambda: LL.render_role("double_dashed_yellow"), "no render role")
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "lane_lines.jsonl"

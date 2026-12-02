@@ -27,6 +27,45 @@ from python.debug.painted_lanes import EGO_WIDTH_M  # noqa: E402
 EGO_LANE_TRACK_TOL_M = 2.0
 
 
+def _track_crossing(
+    a: tuple[float, float], b: tuple[float, float], track: list[tuple[float, float]],
+    travel: tuple[float, float] | None = None,
+) -> tuple[float, float] | None:
+    """Where the car's later ``track`` (polyline) first crosses the bar segment a-b, or None. With ``travel``
+    (the approach's direction into the junction) only a crossing made driving that way counts: leaving a junction
+    over another approach's bar is not stopping at it."""
+    ex, ey = b[0] - a[0], b[1] - a[1]
+    for (px, py), (qx, qy) in zip(track[:-1], track[1:]):
+        dx, dy = qx - px, qy - py
+        if travel is not None and dx * travel[0] + dy * travel[1] <= 0.0:
+            continue
+        den = dx * ey - dy * ex
+        if abs(den) < 1e-12:
+            continue
+        t = ((a[0] - px) * ey - (a[1] - py) * ex) / den  # along the track step
+        u = ((a[0] - px) * dy - (a[1] - py) * dx) / den  # along the bar
+        if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0:
+            return (px + t * dx, py + t * dy)
+    return None
+
+
+def _world_bar_seen(bar: dict[str, Any], p0, fx: float, fy: float, future2) -> tuple[bool | None, tuple[float, float]]:
+    """A world-frame approach bar (#297 r5: its own ends, any angle, possibly not across x=0) is the ego's when the
+    car's later track drives over it; None when the recording ends before the car could reach it."""
+    def w(x: float, y: float) -> tuple[float, float]:
+        return (p0[0] + x * fy + y * fx, p0[1] - x * fx + y * fy)
+    a, b = w(float(bar["xa"]), float(bar["ya"])), w(float(bar["xb"]), float(bar["yb"]))
+    tv = bar.get("travel")
+    travel = None if tv is None else (float(tv[0]) * fy + float(tv[1]) * fx, -float(tv[0]) * fx + float(tv[1]) * fy)
+    hit = _track_crossing(a, b, future2, travel)
+    mid = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]))
+    if hit is not None:
+        return True, hit
+    reach = math.hypot(mid[0] - p0[0], mid[1] - p0[1])
+    length = sum(math.hypot(q[0] - p[0], q[1] - p[1]) for p, q in zip(future2[:-1], future2[1:]))
+    return (None if length < reach else False), mid
+
+
 def same_deck(bar_z: float, track_z: float, *, deck_dz_m: float) -> bool:
     """3-D ego_lane gate (Breaker I20): the bar's own decal is on the road the car drove there.
 
@@ -151,6 +190,17 @@ def flag_ego_lane(
         future2 = future_track([None if p is None else p[:2] for p in track], k)
         future = [p for p in track[k:] if p is not None and math.isfinite(p[0]) and math.isfinite(p[1])][: len(future2)]
         for bar in row.get("bars") or []:
+            if bar.get("evidence") not in (None, "ego_cross"):
+                seen, point = _world_bar_seen(bar, p0, fx, fy, future2)
+                if seen is True and deck_dz_m is not None and bar.get("z") is not None:
+                    tz = _track_z(point, future, EGO_LANE_TRACK_TOL_M)
+                    if tz is not None and not same_deck(float(bar["z"]), tz, deck_dz_m=deck_dz_m):
+                        seen = False
+                spans = float(bar["x0"]) <= -half and float(bar["x1"]) >= half and bool(bar.get("crosses_ego"))
+                # as for the legacy bars: one that does not span the car at x=0 is not its stop line (y_m is the
+                # distance along the heading only for a bar across the car)
+                bar["ego_lane"] = False if not spans else seen
+                continue
             y = float(bar["y_m"])
             spans = float(bar["x0"]) <= -half and float(bar["x1"]) >= half
             point = (p0[0] + y * fx, p0[1] + y * fy)

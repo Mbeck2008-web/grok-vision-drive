@@ -160,12 +160,33 @@ def load_painted_decals(map_name: str, roads_dir: Path | str | None = None) -> l
     return []
 
 
-class PaintedLanes:
-    """Grid of painted segments for one map."""
+def load_lane_ribbons(map_name: str, roads_dir: Path | str | None = None) -> list[dict[str, Any]]:
+    """Lane ribbons of the map (``road_network`` of ``<roads_dir>/<map>.json.gz``): ``{"id", "left", "right", "middle"}``,
+    each an xyz list. Empty when the file is missing; stop bars then keep their painted ends."""
+    if roads_dir is None:
+        return []
+    path = Path(roads_dir) / f"{map_name}.json.gz"
+    if not path.is_file():
+        return []
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
+        net = json.load(fh).get("road_network") or {}
+    out = []
+    for k, rn in net.items():
+        ed = rn.get("edges") or []
+        if len(ed) >= 2:
+            out.append({"id": str(k), "left": [e["left"][:3] for e in ed], "right": [e["right"][:3] for e in ed],
+                        "middle": [e["middle"][:3] for e in ed]})
+    return out
 
-    def __init__(self, decals: Iterable[dict[str, Any]], *, _stop_only: bool = False) -> None:
+
+class PaintedLanes:
+    """Grid of painted segments for one map. ``lanes`` (optional, ``load_lane_ribbons``): lets a stop bar be held to
+    its own approach lane (see ``StopBarMap._clip_to_lane``); without it bars keep the painted ends."""
+
+    def __init__(self, decals: Iterable[dict[str, Any]], *, lanes: Iterable[dict[str, Any]] | None = None, _stop_only: bool = False) -> None:
         decals = list(decals)
         self._decals = decals
+        self._lanes = list(lanes) if lanes is not None else None
         self._stop_map: StopBarMap | None = None
         segs = []
         for d in decals:
@@ -361,7 +382,7 @@ class PaintedLanes:
     def stop_bar_map(self) -> "StopBarMap":
         """World-frame stop-bar analysis of this map's stop paint (built once, on first use)."""
         if getattr(self, "_stop_map", None) is None:
-            self._stop_map = StopBarMap(self._decals)
+            self._stop_map = StopBarMap(self._decals, lanes=getattr(self, "_lanes", None))
         return self._stop_map
 
     def masked_cross_paint(
@@ -852,6 +873,13 @@ BAR_SIBLING_LEN_FRAC = 0.3
 BAR_PATTERN_MIN = 3
 # The inbound lanes end at the centre line (right-hand traffic: inbound lanes are right of the travel direction).
 CENTRE_MATERIALS = frozenset({"line_yellow", "m_line_yellow", "line_yellowblack", "line_dashed_short_yellow"})
+# Lane clip (needs lane ribbons): a bar is held to ITS OWN approach lane, in the world frame. Own lane = the ribbon of lane
+# scale (width <= BAR_LANE_MAX_W_M; a wider one is a junction-throat flare whose edges are not lane lines) whose middle line
+# passes within BAR_LANE_ON_M of the bar's middle at >= BAR_CROSS_MIN_DEG. A bar end past the lane edge is cut back to the
+# edge unless a solid lane line crosses the bar within BAR_EDGE_SNAP_M of that edge (then the paint IS the bound).
+BAR_LANE_MAX_W_M = 9.0
+BAR_LANE_ON_M = 1.0
+BAR_EDGE_SNAP_M = 1.2
 # A bar is labelled while part of it is in this ego y window (the legacy x=0 window) and its midpoint within
 # BAR_VIEW_X_M sideways (a junction's width): clip000 f238's right approach bar runs y -7.0..3.8 beside the car.
 BAR_VIEW_Y_M = (-1.0, 80.0)
@@ -911,10 +939,11 @@ class StopBarMap:
     ``bar`` (approach evidence), ``ego_cross`` (no evidence: only the legacy x=0 rule may label it),
     ``box_edge`` / ``pattern`` / ``in_junction`` (never a bar). ``world[k]`` holds an approach bar's final ends."""
 
-    def __init__(self, decals: Iterable[dict[str, Any]]) -> None:
+    def __init__(self, decals: Iterable[dict[str, Any]], lanes: Iterable[dict[str, Any]] | None = None) -> None:
         cands: dict[int, dict[str, Any]] = {}
         lines: list[np.ndarray] = []
         centres: list[np.ndarray] = []
+        bounds: list[np.ndarray] = []
         for k, d in enumerate(decals):
             nodes = d.get("nodes")
             mat = str(d.get("material") or "").strip().lower()
@@ -931,6 +960,13 @@ class StopBarMap:
             lines.append(poly)
             if mat in CENTRE_MATERIALS:
                 centres.append(poly)
+            if mat in CENTRE_MATERIALS or mat in STOP_BAR_MATERIALS:
+                bounds.append(poly[:, :2])  # solid lane / centre / edge paint (never a dash)
+        self.bounds = bounds
+        self.ribbons = []
+        for rb in lanes or ():
+            L, R, M = (np.asarray([q[:2] for q in rb[k]], dtype=np.float64) for k in ("left", "right", "middle"))
+            self.ribbons.append({"id": rb["id"], "L": L, "R": R, "M": M, "lo": M.min(axis=0) - 12.0, "hi": M.max(axis=0) + 12.0})
         self.cands = cands
         self.lines = lines
         self.centres = centres
@@ -1015,7 +1051,7 @@ class StopBarMap:
                 self.status[k] = "ego_cross"
                 continue
             self.status[k] = "bar"
-            self.world[k] = self._inbound(c, ev, side)
+            self.world[k] = self._clip_to_lane(c, self._inbound(c, ev, side))
 
     def _patterns(self, box_edges: set[int]) -> set[int]:
         """Candidates in a group of >= BAR_PATTERN_MIN parallel siblings (stalls, hatching); a pair is not a pattern."""
@@ -1138,6 +1174,62 @@ class StopBarMap:
         return {"a": np.asarray([pa[0], pa[1], za + (zb - za) * s0 / L]),
                 "b": np.asarray([pb[0], pb[1], za + (zb - za) * s1 / L]),
                 "evidence": ev, "inbound": split, "side": side, "travel": travel}
+
+    def _own_lane(self, mid: np.ndarray, u: np.ndarray) -> dict[str, Any] | None:
+        best = None
+        for rb in self.ribbons:
+            if np.any(mid < rb["lo"]) or np.any(mid > rb["hi"]):
+                continue
+            M = rb["M"]
+            d = min(_seg_dist(mid, p, q)[0] for p, q in zip(M[:-1], M[1:]))
+            if d > BAR_LANE_ON_M or (best is not None and d >= best[0]):
+                continue
+            j = int(np.argmin(np.hypot(*(M - mid).T)))
+            dv = M[min(len(M) - 1, j + 1)] - M[max(0, j - 1)]
+            if _angle_deg(dv, u) < BAR_CROSS_MIN_DEG or float(np.hypot(*(rb["L"][j] - rb["R"][j]))) > BAR_LANE_MAX_W_M:
+                continue
+            best = (d, rb)
+        return None if best is None else best[1]
+
+    def _clip_to_lane(self, c: dict[str, Any], w: dict[str, Any]) -> dict[str, Any]:
+        """Hold the bar to its own approach lane, in the world frame (never at an ego-forward crossing): an end past the
+        lane's edge is cut back to the edge, unless solid lane paint crosses the bar within BAR_EDGE_SNAP_M of the edge
+        (that paint is then the end's bounding line and the end stays on it). No ribbons / no own lane: unchanged."""
+        if not self.ribbons:
+            return w
+        a, b = w["a"][:2], w["b"][:2]
+        L = float(np.hypot(*(b - a)))
+        if L < 1e-9:
+            return w
+        u = (b - a) / L
+        rb = self._own_lane(0.5 * (a + b), u)
+        if rb is None:
+            return w
+        lo, hi = 0.0, L
+        for edge in (rb["L"], rb["R"]):
+            hits = [h for p, q in zip(edge[:-1], edge[1:]) if (h := _line_hit(a, u, p, q)) is not None and -3.0 <= h <= L + 3.0]
+            if not hits:
+                continue
+            s_e = min(hits, key=lambda h: min(abs(h), abs(h - L)))
+            if not (0.0 < s_e < L):
+                continue
+            if any((h := _line_hit(a, u, p, q)) is not None and abs(h - s_e) <= BAR_EDGE_SNAP_M
+                   for poly in self.bounds for p, q in zip(poly[:-1], poly[1:])):
+                continue  # painted bounding line near the edge: the end stays on the paint
+            if s_e < 0.5 * L:
+                lo = max(lo, s_e)
+            else:
+                hi = min(hi, s_e)
+        if hi - lo < BAR_MIN_LEN_M or (lo <= 0.0 and hi >= L):
+            return w
+        za, zb = float(w["a"][2]), float(w["b"][2])
+        pa, pb = a + u * lo, a + u * hi
+        out = dict(w)
+        out["a"] = np.asarray([pa[0], pa[1], za + (zb - za) * lo / L])
+        out["b"] = np.asarray([pb[0], pb[1], za + (zb - za) * hi / L])
+        out["lane"] = rb["id"]
+        out["lane_clip"] = (round(lo, 3), round(L - hi, 3))
+        return out
 
     # per row ----------------------------------------------------------------------------------------------
     def decal_at_crossing(self, pos: Any, direction: Any, y: float) -> int | None:

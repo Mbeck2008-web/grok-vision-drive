@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from python.debug.painted_lanes import PaintedLanes  # noqa: E402
+from python.debug.painted_lanes import PaintedLanes, load_lane_ribbons  # noqa: E402
 from python.collect.signal_labels import ego_pose, future_track, on_ego_track  # noqa: E402
 from python.collect.cam_pose import camera_rows, mark_trainable, untrainable  # noqa: E402
 from python.debug.painted_lanes import EGO_WIDTH_M  # noqa: E402
@@ -217,6 +217,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Label stop lines from painted decals (sidecar only)")
     ap.add_argument("root", help="Recording folder with state.jsonl")
     ap.add_argument("--decals", help="JSON list of synthetic or cached decals")
+    ap.add_argument("--roads", help="roads dir holding <map>.json.gz (road_network): holds each stop bar to its own approach lane")
+    ap.add_argument("--map", default="west_coast_usa", help="map name for --roads")
     ap.add_argument("--out", default="stoplines.jsonl")
     args = ap.parse_args(argv)
     root = Path(args.root)
@@ -235,7 +237,8 @@ def main(argv: list[str] | None = None) -> int:
         print("label_stoplines: --decals is required (level-zip path is a later hook)", flush=True)
         return 2
     decals = json.loads(Path(args.decals).read_text(encoding="utf-8"))
-    paint = PaintedLanes(decals)
+    lanes = load_lane_ribbons(args.map, args.roads) if args.roads else None
+    paint = PaintedLanes(decals, lanes=lanes)
     with state.open(encoding="utf-8") as fh:
         state_rows = [json.loads(line) for line in fh if line.strip()]
     rows = label_rows(paint, state_rows)

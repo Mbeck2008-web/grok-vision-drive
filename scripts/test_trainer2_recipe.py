@@ -473,7 +473,8 @@ def check_recipe_off_is_bit_identical() -> None:
     assert not (removed or changed), f"pre-existing train_scene defaults drifted: removed={removed} changed={changed}"
     new = {k: got[k] for k in added}
     want_new = {"no_ssl_pretrain": False, "ssl_epochs": 1, "ssl_max_rows": 4000,
-                "recipe": "", "stage": "", "accum": 0, "kd": False}
+                "recipe": "", "stage": "", "accum": 0, "kd": False,
+                "keep_garage_decks": False}  # #294 garage mask opt-out, off by default
     assert new == want_new, new
     print(f"recipe off: {len(want)} pre-existing train_scene argparse defaults == main 8ce34d5 pin OK "
           f"({len(added)} newer flag(s) pinned exactly: {added})")

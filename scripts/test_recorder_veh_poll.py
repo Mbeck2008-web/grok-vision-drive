@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -252,39 +254,90 @@ def check_non_dict_rows_dropped_without_lookup() -> None:
     print("None / non-dict traffic: [] and no lookup")
 
 
+WATCHDOG_S = 5.0  # per case; a hang fails the case instead of stalling the suite
+TICK_BOUND_S = 0.5  # one recorder tick incl. a failed lookup must finish within this
+
+
+def watchdog(fn):
+    """Run one case on a daemon thread; fail if it does not finish within WATCHDOG_S."""
+    def run() -> None:
+        box: dict = {}
+
+        def body() -> None:
+            try:
+                fn()
+            except BaseException as exc:  # noqa: BLE001
+                box["exc"] = exc
+
+        th = threading.Thread(target=body, name=fn.__name__, daemon=True)
+        th.start()
+        th.join(WATCHDOG_S)
+        if th.is_alive():
+            raise AssertionError(f"{fn.__name__}: hung > {WATCHDOG_S}s (blocking recv?)")
+        if "exc" in box:
+            raise box["exc"]
+    run.__name__ = fn.__name__
+    run.__doc__ = fn.__doc__
+    return run
+
+
 class Conn:
-    """beamngpy 1.36 ``Connection`` wire, reduced: ids from ``send``, the game answers in send order,
-    ``recv(req_id)`` buffers replies for other ids (connection.py:237-259; Response.recv :305-313)."""
+    """beamngpy 1.36 ``Connection`` reduced to its wire: ``send`` stamps an id; the game writes
+    replies onto the socket in the order it answers; ``recv(req_id)`` returns a buffered reply
+    for that id, else BLOCKS reading the socket, returns its own id and parks every other id in
+    ``received_messages`` (connection.py:237-259; Response.recv :305-313). No timeout: a reply
+    that never comes blocks forever, as on a stalled sim."""
 
     def __init__(self, handler) -> None:
         self.handler = handler
         self.req_id = 0
         self.wire: list[tuple[int, object]] = []
+        self.held: list[tuple[int, object]] = []  # written late (on the next send)
         self.received_messages: dict[int, object] = {}
+        self.cond = threading.Condition()
+
+    def deliver(self, rid: int, msg: object) -> None:
+        with self.cond:
+            self.wire.append((rid, msg))
+            self.cond.notify_all()
 
     def send(self, data: dict) -> "Resp":
         rid = self.req_id
         self.req_id += 1
-        self.wire.append((rid, self.handler(dict(data))))
+        with self.cond:
+            late, self.held = self.held, []
+        for item in late:  # a held reply reaches the socket before this request's reply
+            self.deliver(*item)
+        how, msg = self.handler(dict(data), rid)
+        if how == "now":
+            self.deliver(rid, msg)
+        elif how == "next":
+            with self.cond:
+                self.held.append((rid, msg))
+        # "never" / "timer": the handler delivers (or not) itself
         return Resp(self, rid)
 
     def recv(self, req_id: int):
         if req_id in self.received_messages:
             return self.received_messages.pop(req_id)
-        while self.wire:
-            rid, msg = self.wire.pop(0)
+        while True:
+            with self.cond:
+                while not self.wire:
+                    self.cond.wait()
+                rid, msg = self.wire.pop(0)
             if rid == req_id:
                 return msg
             self.received_messages[rid] = msg
-        raise AssertionError(f"no reply for request {req_id}: would block forever")
 
 
 class Resp:
-    def __init__(self, conn: Conn, req_id: int) -> None:
-        self.conn, self.req_id = conn, req_id
+    """beamngpy 1.36 ``Response``: same attribute names (``connection``, ``req_id``)."""
+
+    def __init__(self, connection: Conn, req_id: int) -> None:
+        self.connection, self.req_id = connection, req_id
 
     def recv(self, type: str | None = None) -> dict:  # noqa: A002 - beamngpy's name
-        msg = self.conn.recv(self.req_id)
+        msg = self.connection.recv(self.req_id)
         if isinstance(msg, Exception):
             raise msg
         if type and msg["type"] != type:
@@ -293,28 +346,35 @@ class Resp:
 
 
 class WireBng:
-    """GE socket shared by the traffic Lua read, GetCurrentVehicles and GetPlayerVehicleID."""
+    """GE socket shared by the traffic Lua read, GetCurrentVehicles and GetPlayerVehicleID.
+    ``player`` = how the player-id reply comes: now | next (after the next request) | never | timer."""
 
-    def __init__(self, fail_current: bool) -> None:
-        self.fail_current = fail_current
+    def __init__(self, player: str, delay_s: float = 0.0) -> None:
+        self.player, self.delay_s = player, delay_s
+        self.fail_current = True
         self.tick = 0
         self.conn = Conn(self._answer)
         self.vehicles = types.SimpleNamespace(get_current=self._get_current,
                                               get_player_vehicle_id=self._player)
         self.ego = WireEgo()
+        self.player_ids: list[int] = []
 
-    def _answer(self, data: dict):
+    def _answer(self, data: dict, rid: int):
         kind = data["type"]
         if kind == "GetPlayerVehicleID":
-            return {"type": "getPlayerVehicleID", "id": "0", "vid": "ego"}
+            msg = {"type": "getPlayerVehicleID", "id": "0", "vid": "ego"}
+            self.player_ids.append(rid)
+            if self.player == "timer":
+                threading.Timer(self.delay_s, self.conn.deliver, (rid, msg)).start()
+            return self.player, msg
         if kind == "GetCurrentVehicles":
             if self.fail_current:
-                return BNGError("GetCurrentVehicles failed")
-            return {"type": "GetCurrentVehicles", "result": {"ego": {}, "gvd_traffic_0": {}}}
+                return "now", BNGError("GetCurrentVehicles failed (sim stalled)")
+            return "now", {"type": "GetCurrentVehicles", "result": {"ego": {}, "gvd_traffic_0": {}}}
         if kind == "QueueLuaCommandGE":
             blob = [{"name": "gvd_traffic_0", "pos": [1.0, float(self.tick), 0.5],
                      "vel": [0.0, 1.0, 0.0], "dir": [0.0, 1.0, 0.0]}]
-            return {"type": "ExecutedLuaChunkGE", "resp": json.dumps(blob)}
+            return "now", {"type": "ExecutedLuaChunkGE", "resp": json.dumps(blob)}
         raise AssertionError(kind)
 
     def _send(self, data: dict) -> Resp:
@@ -334,7 +394,7 @@ class WireEgo:
         self.vid = "ego"
         self.state: dict = {}
         self.n = 0
-        self.conn = Conn(lambda d: {"type": "ExecutedLuaChunkVE", "resp": json.dumps({"n": self.n})})
+        self.conn = Conn(lambda d, rid: ("now", {"type": "ExecutedLuaChunkVE", "resp": json.dumps({"n": self.n})}))
 
     def _send(self, data: dict) -> Resp:
         return self.conn.send(data)
@@ -345,31 +405,82 @@ class WireEgo:
                       "time": float(self.n)}
 
 
-def check_failed_lookup_leaves_no_orphan_reply() -> None:
-    """get_current raises after the player id was sent ahead; the next ego/traffic reads stay right."""
+def _wire_tick(bng: WireBng, tick_no: int) -> float:
+    """One recorder poll block on the wire fake; returns its wall time. Replies must match their ids."""
+    bng.tick = tick_no
+    t0 = time.perf_counter()
+    sample, probe, reply = collect._read_vehicle_ctl(
+        bng.ego, bng, control_log.VE_PROBE, control_log.TRAFFIC_CHUNK, pipelined=True,
+    )
+    traffic = control_log.parse_traffic(reply)
+    assert traffic is not None and traffic[0]["pos"][1] == float(tick_no), (tick_no, reply)
+    assert sample.get("sim_t") == float(bng.ego.n), sample
+    assert json.loads(probe) == {"n": bng.ego.n - 1}, probe  # answered for this tick's request
+    rows = rec.with_brake_lights(traffic, bng)
+    assert [r["brake_lights"] for r in rows] == [None]
+    return time.perf_counter() - t0
+
+
+def _no_player_reply_left(bng: WireBng) -> None:
+    left = {rid for rid in bng.conn.received_messages if rid in bng.player_ids}
+    assert not left, f"abandoned player-id reply still buffered: {left}"
+    assert not any(isinstance(m, dict) and m.get("type") == "getPlayerVehicleID"
+                   for m in bng.conn.received_messages.values()), bng.conn.received_messages
+
+
+def _recovers(bng: WireBng, tick_no: int) -> None:
+    """Lookup works again; its own player id is read, nothing stale is used."""
+    bng.fail_current = False
+    bng.player = "now"
+    _wire_tick(bng, tick_no)
+    handles = rec._connected_by_name(bng)
+    assert set(handles) == {"gvd_traffic_0"}, handles
+
+
+@watchdog
+def check_lost_player_reply_does_not_block() -> None:
+    """(a) get_current fails and the sent-ahead player-id reply never arrives."""
+    rec._ABANDONED.clear()
     with _beamngpy():
-        bng = WireBng(fail_current=True)
+        bng = WireBng("never")
+        for tick_no in range(4):
+            dt = _wire_tick(bng, tick_no)
+            assert dt < TICK_BOUND_S, f"tick {tick_no} took {dt:.3f}s"
+        assert len(rec._ABANDONED) == 4 and len(bng.player_ids) == 4  # remembered, never waited on
+        _recovers(bng, 10)
+        _no_player_reply_left(bng)
+    print("lost player-id reply: every tick within bound, next ego/probe/traffic replies match their ids")
+
+
+@watchdog
+def check_late_player_reply_dropped() -> None:
+    """(b) the player-id reply reaches the socket after the next request was written."""
+    rec._ABANDONED.clear()
+    with _beamngpy():
+        bng = WireBng("next")
         for tick_no in range(3):
-            bng.tick = tick_no
-            sample, probe, reply = collect._read_vehicle_ctl(
-                bng.ego, bng, control_log.VE_PROBE, control_log.TRAFFIC_CHUNK, pipelined=True,
-            )
-            traffic = control_log.parse_traffic(reply)
-            assert traffic is not None and traffic[0]["pos"][1] == float(tick_no), (tick_no, reply)
-            assert sample.get("sim_t") == float(tick_no + 1), sample
-            assert json.loads(probe) == {"n": tick_no}, probe  # answered for the request sent this tick
-            rows = rec.with_brake_lights(traffic, bng)
-            assert [r["brake_lights"] for r in rows] == [None]
-            assert bng.conn.received_messages == {}, f"orphan reply buffered: {bng.conn.received_messages}"
-            assert bng.conn.wire == []
-        bng.fail_current = False
-        bng.tick = 9
-        _s, _p, reply = collect._read_vehicle_ctl(bng.ego, bng, None, control_log.TRAFFIC_CHUNK, pipelined=True)
-        assert control_log.parse_traffic(reply)[0]["pos"][1] == 9.0
-        handles = rec._connected_by_name(bng)
-        assert set(handles) == {"gvd_traffic_0"}, handles  # player id from the sent-ahead reply
-        assert bng.conn.received_messages == {} and bng.conn.wire == []
-    print("failed get_current: sent-ahead player id drained; next ego/probe/traffic replies match their requests")
+            assert _wire_tick(bng, tick_no) < TICK_BOUND_S
+            _no_player_reply_left(bng)
+        _recovers(bng, 10)
+        _no_player_reply_left(bng)
+        assert rec._ABANDONED == [] or all(rid not in bng.conn.received_messages for _c, rid in rec._ABANDONED)
+    print("late player-id reply: parked by id, then dropped; never read as another reply")
+
+
+@watchdog
+def check_player_reply_past_bound_dropped() -> None:
+    """(c) the player-id reply turns up 0.3 s later, after the tick has moved on."""
+    rec._ABANDONED.clear()
+    with _beamngpy():
+        bng = WireBng("timer", delay_s=0.3)
+        dt = _wire_tick(bng, 0)
+        assert dt < 0.3 * 0.5, f"tick waited for the delayed reply: {dt:.3f}s"
+        time.sleep(0.45)  # now it is on the socket
+        assert _wire_tick(bng, 1) < TICK_BOUND_S
+        _no_player_reply_left(bng)
+        _recovers(bng, 10)
+        _no_player_reply_left(bng)
+    print("player-id reply past the bound: tick did not wait; reply dropped when it arrived")
 
 
 # Rows from main 6bbddf0 recorder_v4.with_brake_lights for fallback_rows() (beamngpy 1.35.1, no
@@ -408,7 +519,9 @@ def main() -> None:
     check_lamps_same_on_both_paths()
     check_player_id_reply_failure_falls_back()
     check_non_dict_rows_dropped_without_lookup()
-    check_failed_lookup_leaves_no_orphan_reply()
+    check_lost_player_reply_does_not_block()
+    check_late_player_reply_dropped()
+    check_player_reply_past_bound_dropped()
     check_fallback_is_byte_identical_to_main()
     print("test_recorder_veh_poll: OK")
 

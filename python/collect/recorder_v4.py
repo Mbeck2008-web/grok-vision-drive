@@ -91,14 +91,35 @@ def _send_player_id_ahead(bng: Any, api: Any) -> Any:
         return None
 
 
-def _drain(pending: Any) -> None:
-    """Read and drop a sent-ahead reply. Any failure is ignored."""
-    if pending is None:
+# Sent-ahead player-id requests whose reply was given up on: (connection, req_id).
+# beamngpy 1.36 Connection.recv(req_id) returns only its own id and parks every other
+# id in ``received_messages`` (connection.py:238-259), so a late reply is never handed
+# to another read; it would just sit there. ``_sweep_abandoned`` pops those ids from
+# that dict. Plain dict pops, no socket read, no wait, no timeout change.
+_ABANDONED: list[tuple[Any, int]] = []
+_ABANDONED_MAX = 64  # bound on what one run can remember; older ids are forgotten
+
+
+def _sweep_abandoned() -> None:
+    """Drop buffered replies of abandoned requests. Never touches the socket."""
+    keep: list[tuple[Any, int]] = []
+    for conn, req_id in _ABANDONED:
+        buf = getattr(conn, "received_messages", None)
+        if isinstance(buf, dict) and req_id in buf:
+            buf.pop(req_id, None)
+        elif isinstance(buf, dict):
+            keep.append((conn, req_id))
+    _ABANDONED[:] = keep[-_ABANDONED_MAX:]
+
+
+def _abandon(pending: Any) -> None:
+    """Give up on a sent-ahead reply without reading it (no blocking recv)."""
+    conn = getattr(pending, "connection", None)
+    req_id = getattr(pending, "req_id", None)
+    if conn is None or req_id is None:
         return
-    try:
-        pending.recv("getPlayerVehicleID")
-    except Exception:  # noqa: BLE001
-        pass
+    _ABANDONED.append((conn, req_id))
+    _sweep_abandoned()
 
 
 def _ask_player_id(api: Any) -> Any:
@@ -132,10 +153,10 @@ def _connected_by_name(bng: Any) -> dict[str, Any]:
         if isinstance(cur, dict):
             current = {str(key): value for key, value in cur.items() if value is not None}
     except Exception:
-        # beamngpy 1.36 matches replies by request id (connection.py:237-259), so a reply
-        # left unread is buffered, not handed to the next call. Read it anyway so the
-        # buffer does not grow by one entry per failed lookup.
-        _drain(player_ahead)
+        # get_current may have raised because the sim stalled or the socket dropped, so
+        # do not wait for the sent-ahead reply: mark it abandoned and drop it from the
+        # buffer whenever it turns up (see _ABANDONED).
+        _abandon(player_ahead)
         return {}
     player_ids: set[str] = set()
     player = None
@@ -248,6 +269,7 @@ def with_brake_lights(cars: list[dict[str, Any]] | None, bng: Any) -> list[dict[
     every traffic read, IQU45 bench 2026-12-02: always ``[]``) is skipped. The
     output is the same ``[]`` either way.
     """
+    _sweep_abandoned()
     rows = [car for car in list(cars or []) if isinstance(car, dict)]
     if not rows:
         return []

@@ -236,7 +236,7 @@ def load_main_collect():
 def _norm_line(line: str) -> str:
     """Drop run-to-run noise: temp paths, SHAs, PIDs, timestamps, settle hz/polls.
 
-    collect_root names a fresh gvd-collect-<id> under GVD_TEST_DATA_DIR when that
+    collect_root names a fresh gvd-collect-<id> under the suite test-data root when that
     is set (the Windows IQU45 lane: E:\\...\\gvd-collect-<id>\\...), else
     under tempfile.gettempdir() (/tmp/gvd-collect-<id> on this box). Only the
     directory id is run-to-run noise; match it in any path shape.
@@ -259,7 +259,7 @@ def stdout_tail(text: str, n: int = TAIL_N) -> str:
 
 
 def test_norm_line_collect_paths() -> None:
-    """collect dir ids must collapse on Unix temp paths and Windows GVD_TEST_DATA_DIR paths.
+    """collect dir ids must collapse on Unix temp paths and Windows test-data-root paths.
 
     IQU45 brk-benchsum-suite-70c968c failed test_entry_without_flag_is_unchanged
     on the moving case because _norm_line only rewrote /tmp/gvd-collect-*.

@@ -55,7 +55,7 @@ class _CarsBng(tick._WireBng):
         return {"type": "ExecutedLuaChunkGE", "resp": resp}
 
 
-def _run(cars, version, ticks=6) -> dict:
+def _run(cars, version, ticks=6, extra=None) -> dict:
     """Collector on the fake wire. ``lookups``: traffic vehicle lookups (the brake-lamp handles),
     not the session setup's own ``get_current``."""
     from python.collect import recorder_v4 as rec
@@ -77,7 +77,7 @@ def _run(cars, version, ticks=6) -> dict:
             bng = _CarsBng(vehicle, game, cars)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                code = tick._collect(root, out, bng, [])
+                code = tick._collect(root, out, bng, list(extra or []))
             assert code == 0, (code, buf.getvalue()[-1500:])
             rows = [json.loads(x) for x in (out / "state.jsonl").read_text(encoding="utf-8").splitlines()]
     finally:
@@ -113,6 +113,13 @@ def check_labels_every_row_at_frame_cap_est() -> None:
             stamped += 1
             assert pose["ts_cam"] == "main" and pose["ts_clock"] == cap["cap_clock"], pose
         assert pose["read_pc"] is not None and pose["read_pc"][0] <= pose["read_pc"][1], pose["read_pc"]
+        # poll_t is the poll's own time on ts_clock, not a copy of cap_est.
+        assert "poll_t" in pose and "dt_pose_cam" in pose, sorted(pose)
+        if cap.get("cap_est") is not None:
+            assert pose["poll_t"] is not None, pose
+            assert pose["dt_pose_cam"] == round(pose["poll_t"] - pose["ts"], 6)
+            # Same tick on the batched 1.36 path: |dt| stays inside one collector period.
+            assert abs(pose["dt_pose_cam"]) < 0.1, pose
         cars = pose["cars"]
         assert [c["id"] for c in cars] == [7, 8], cars
         for car, src in zip(cars, CARS):
@@ -177,7 +184,10 @@ def check_stepped_ts_is_sim_t() -> None:
         pose = row["traffic_pose"]
         assert pose["ts"] == row["cams"]["main"]["cap_est"] == row["ego"]["sim_t"], (pose, row["ego"]["sim_t"])
         assert pose["ts_clock"] == "sim_state", pose
-    print(f"--stepped: traffic_pose ts == cams.main.cap_est == ego.sim_t on {len(labelled)} rows")
+        # Paused tick: the poll is State.time, the same clock and value as cap_est.
+        assert pose["poll_t"] == pose["ts"] == row["ego"]["sim_t"], pose
+        assert pose["dt_pose_cam"] == 0.0, pose
+    print(f"--stepped: poll_t == ts == ego.sim_t, dt_pose_cam=0 on {len(labelled)} rows")
 
 
 def check_stamp_pick() -> None:
@@ -191,9 +201,81 @@ def check_stamp_pick() -> None:
     got = rec.traffic_pose_labels(cars, {"main": {"cap_est": None}, **{"wide": st["wide"]}}, ["main", "wide"])
     assert (got["ts"], got["ts_cam"]) == (4.0, "wide") and got["read_pc"] is None, got
     got = rec.traffic_pose_labels([], {}, [])
-    assert got == {"ts": None, "ts_cam": None, "ts_clock": None, "read_pc": None, "cars": []}, got
+    assert got == {"ts": None, "ts_cam": None, "ts_clock": None, "poll_t": None, "dt_pose_cam": None,
+                    "read_pc": None, "cars": []}, got
     assert rec.traffic_pose_labels(None, st, ["main"]) is None
     print("stamp pick: main, then first due cam; no stamp -> ts null")
+
+
+def check_poll_t_not_silently_relabeled() -> None:
+    """poll_t is the poll's time, never rewritten as the camera's cap_est; a stale poll has nonzero dt."""
+    from python.collect import recorder_v4 as rec
+
+    cars = cl.parse_traffic(json.dumps(CARS))
+    st = {"main": {"cap_est": 10.0, "cap_clock": "sim_state"}}
+    # Same-tick poll (stepped): poll_t == ts, dt 0.
+    same = rec.traffic_pose_labels(cars, st, ["main"], poll_t=10.0)
+    assert same["poll_t"] == same["ts"] == 10.0 and same["dt_pose_cam"] == 0.0, same
+    # Older/stale poll: dt is negative and poll_t stays the older time (not relabeled to 10.0).
+    stale = rec.traffic_pose_labels(cars, st, ["main"], read_pc=(1.0, 2.0), poll_t=9.7)
+    assert stale["ts"] == 10.0 and stale["poll_t"] == 9.7, stale
+    assert stale["dt_pose_cam"] == round(9.7 - 10.0, 6) and stale["dt_pose_cam"] != 0.0, stale
+    assert stale["read_pc"] == [1.0, 2.0]  # raw perf window; not used as the stamp-clock poll_t
+    # Unstepped, no explicit poll_t: mid(read_pc) on the perf clock, dt = mid - cap_est.
+    perf = {"main": {"cap_est": 4.0, "cap_clock": "perf"}}
+    mid = rec.traffic_pose_labels(cars, perf, ["main"], read_pc=(5.0, 5.2))
+    assert mid["poll_t"] == 5.1 and mid["dt_pose_cam"] == round(5.1 - 4.0, 6), mid
+    # Passing only read_pc with a sim_state stamp must not treat perf_counter as sim time.
+    mixed = rec.traffic_pose_labels(cars, st, ["main"], (1.0, 2.0))
+    assert mixed["poll_t"] is None and mixed["dt_pose_cam"] is None, mixed
+    print("poll_t kept distinct from ts; stale poll -> nonzero dt_pose_cam, never relabeled")
+
+
+def check_reader_never_forward_fills_null() -> None:
+    """A consumer must not copy a previous traffic_pose onto a null/missing row (non-1.36 2 Hz gaps)."""
+    from python.collect import recorder_v4 as rec
+
+    rows = [
+        {"i": 0, "traffic_pose": {"ts": 1.0, "poll_t": 1.0, "cars": [{"id": 7, "pos": [1, 2, 3]}]}},
+        {"i": 1, "traffic_pose": None},
+        {"i": 2},  # field missing
+        {"i": 3, "tags": {"traffic_pose": None}},
+        {"i": 4, "traffic_pose": {"ts": 2.0, "poll_t": 2.0, "cars": [{"id": 8, "pos": [4, 5, 6]}]}},
+    ]
+    got = [rec.traffic_pose_of(row) for row in rows]
+    assert got[0]["cars"][0]["id"] == 7 and got[4]["cars"][0]["id"] == 8
+    assert got[1] is None and got[2] is None and got[3] is None, got
+    # The sequential (non-1.36) collector path already writes null on off-cadence rows.
+    r = _run(CARS, None)
+    poses = [rec.traffic_pose_of(row) for row in r["rows"]]
+    assert poses[0] is not None and poses[0]["cars"], poses
+    assert all(p is None for p in poses[1:]), poses
+    print(f"traffic_pose_of never forward-fills: 3 nulls stay None, sequential clip nulls={sum(p is None for p in poses)}")
+
+
+def check_2hz_flag_keeps_cadence_on_136() -> None:
+    """GVD_TRAFFIC_POSE_2HZ / --traffic-pose-2hz force the 2 Hz read on a pipelined 1.36 wire."""
+    import os
+
+    try:
+        r = _run(CARS, "1.36", extra=["--traffic-pose-2hz"])
+    except SystemExit as exc:
+        raise AssertionError("--traffic-pose-2hz was not accepted") from exc
+    assert r["traffic_calls"] == 1 and r["own_waits"] == 0, (r["traffic_calls"], r["kinds"])
+    assert _pose(r["rows"][0])["cars"]
+    assert all(row.get("traffic_pose") is None for row in r["rows"][1:]), [row.get("traffic_pose") for row in r["rows"]]
+    old = os.environ.get("GVD_TRAFFIC_POSE_2HZ")
+    os.environ["GVD_TRAFFIC_POSE_2HZ"] = "1"
+    try:
+        env_r = _run(CARS, "1.36")
+    finally:
+        if old is None:
+            os.environ.pop("GVD_TRAFFIC_POSE_2HZ", None)
+        else:
+            os.environ["GVD_TRAFFIC_POSE_2HZ"] = old
+    assert env_r["traffic_calls"] == 1, env_r["traffic_calls"]
+    assert all(row.get("traffic_pose") is None for row in env_r["rows"][1:])
+    print("2 Hz flag/env: 1 traffic read on 1.36, later rows traffic_pose=null")
 
 
 def check_chunk_reports_up_in_lua() -> None:
@@ -248,6 +330,9 @@ def main() -> None:
         check_failed_read_is_null,
         check_stepped_ts_is_sim_t,
         check_stamp_pick,
+        check_poll_t_not_silently_relabeled,
+        check_reader_never_forward_fills_null,
+        check_2hz_flag_keeps_cadence_on_136,
         check_chunk_reports_up_in_lua,
     ]
     failed = []

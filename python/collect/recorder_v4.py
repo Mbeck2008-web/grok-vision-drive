@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -318,19 +319,72 @@ TRAFFIC_POSE_KEYS = (
 )
 
 
+def _finite_t(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def traffic_pose_2hz_forced(flag: bool = False) -> bool:
+    """True when the every-tick traffic_pose read is forced back to 2 Hz (IQU45 A/B).
+
+    ``flag`` is ``--traffic-pose-2hz``. The env ``GVD_TRAFFIC_POSE_2HZ`` (1/true/yes/on)
+    has the same effect. Default is off: on BeamNGpy 1.36 the chunk still rides every tick.
+    """
+    if flag:
+        return True
+    env = os.environ.get("GVD_TRAFFIC_POSE_2HZ", "").strip().lower()
+    return env in {"1", "true", "yes", "on"}
+
+
+def traffic_pose_of(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """This row's ``traffic_pose`` only. ``None`` if the field is missing or null.
+
+    A null row is unknown (not read, failed, or off the 2 Hz cadence on a
+    non-pipelined wire, or with ``--traffic-pose-2hz``). This helper never
+    copies a previous row's pose. Walk a clip with
+    ``(traffic_pose_of(row) for row in rows)``.
+    """
+    if not isinstance(row, Mapping):
+        return None
+    got = row.get("traffic_pose")
+    if got is None and isinstance(row.get("tags"), Mapping):
+        got = row["tags"].get("traffic_pose")
+    return got if isinstance(got, dict) else None
+
+
 def traffic_pose_labels(
     cars: list[dict[str, Any]] | None,
     stamps: Mapping[str, Any] | None,
     cams: Iterable[str] | None,
     read_pc: tuple[float, float] | list[float] | None = None,
+    poll_t: float | None = None,
 ) -> dict[str, Any] | None:
-    """One row's traffic labels: each car's id, pose and size, stamped with the row's frame ``cap_est``.
+    """One row's traffic labels: each car's id, pose and size, plus honest poll and camera times.
 
     ``cars`` is ``control_log.parse_traffic`` output read in this tick's poll; ``None`` (no read
     this tick, or a failed one) stays ``None``: unknown, never an empty road. ``[]`` is no cars.
-    ``ts`` is ``cap_est`` of the row's ``main`` camera, else of the first camera in ``cams`` (the
-    cameras written in this row) that has one; ``ts_cam`` / ``ts_clock`` name which and on what
-    clock. ``read_pc`` is the perf_counter window of the poll that read the cars.
+
+    Field clocks and meanings:
+
+    * ``ts``: this row's frame ``cap_est`` (``cams.main``, else the first written camera
+      that has one). Time of the PICTURE, not of the vehicle poll.
+    * ``ts_cam`` / ``ts_clock``: which camera, and the clock of ``ts``, ``poll_t``, and
+      ``dt_pose_cam``. ``sim_state`` in ``--stepped`` (BeamNG State.time == ``ego.sim_t``);
+      ``perf`` unstepped (host ``time.perf_counter()``, same as ``cap_est`` / ``ego.pc_*``).
+    * ``poll_t``: the vehicle/traffic poll's own time on ``ts_clock``. In ``--stepped``
+      this is ``ego.sim_t`` of the paused tick that produced the cars. Unstepped, the
+      midpoint of ``read_pc``. An explicit ``poll_t`` is stored as given; it is never
+      rewritten as ``ts``. A stale/older poll therefore keeps a nonzero ``dt_pose_cam``.
+    * ``dt_pose_cam``: ``poll_t - ts`` (null if either is missing). 0 (or inside one
+      collector period, 0.1 s) means the cars and the picture are the same tick.
+    * ``read_pc``: always the host ``time.perf_counter()`` window ``[before, after]`` of
+      the poll. Diagnostic only: in ``--stepped`` it is not the stamp clock. Do not use
+      it in place of ``poll_t`` when ``ts_clock`` is ``sim_state``.
     """
     if cars is None:
         return None
@@ -340,13 +394,22 @@ def traffic_pose_labels(
     for cid in (["main"] if "main" in order else []) + order:
         stamp = stamps.get(cid)
         est = stamp.get("cap_est") if isinstance(stamp, Mapping) else None
-        if isinstance(est, (int, float)) and not isinstance(est, bool) and math.isfinite(est):
-            ts, ts_cam, ts_clock = est, str(cid), stamp.get("cap_clock")
+        got = _finite_t(est)
+        if got is not None:
+            ts, ts_cam, ts_clock = got, str(cid), stamp.get("cap_clock")
             break
+    poll = _finite_t(poll_t)
+    if poll is None and ts_clock != "sim_state" and read_pc is not None and len(read_pc) >= 2:
+        a, b = _finite_t(read_pc[0]), _finite_t(read_pc[1])
+        if a is not None and b is not None:
+            poll = round(0.5 * (a + b), 6)
+    dt = None if ts is None or poll is None else round(poll - ts, 6)
     return {
         "ts": ts,
         "ts_cam": ts_cam,
         "ts_clock": ts_clock,
+        "poll_t": poll,
+        "dt_pose_cam": dt,
         "read_pc": None if read_pc is None else [float(read_pc[0]), float(read_pc[1])],
         "cars": [{k: car.get(k) for k in TRAFFIC_POSE_KEYS} for car in cars if isinstance(car, dict)],
     }

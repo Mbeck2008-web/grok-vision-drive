@@ -98,11 +98,20 @@ Row fields in ``state.jsonl`` written by this collector, besides the frame data:
   non-player object has ``pos``, ``vel``, ``dir``, ``name``, and
   ``brake_lights``, null when Electrics cannot attach), ``traffic_pose``
   (``recorder_v4.traffic_pose_labels``: ``ts`` = this row's ``cams.main.cap_est``
-  (else the first written camera's), ``ts_cam``, ``ts_clock``, ``read_pc``, and per
+  (else the first written camera's) — the picture's stamp, not the poll's;
+  ``ts_cam`` / ``ts_clock`` name the camera and the clock of ``ts``, ``poll_t``,
+  and ``dt_pose_cam`` (``sim_state`` in ``--stepped``, ``perf`` otherwise);
+  ``poll_t`` is the vehicle/traffic poll's own time on that clock (``ego.sim_t``
+  when stepped, midpoint of ``read_pc`` unstepped); ``dt_pose_cam`` = ``poll_t - ts``
+  (a stale poll stays nonzero, never rewritten as ``ts``); ``read_pc`` is the host
+  perf_counter window of the poll (not the stamp clock when stepped); and per
   non-player object ``id``, ``name``, ``pos``, ``dir``, ``up``, ``heading_rad``,
-  ``length_m``/``width_m``/``height_m``, ``dims_source``; every row on BeamNGpy 1.36,
-  where the read rides the poll's frame; on other versions only the 2 Hz ``traffic``
-  rows, null on the others; null = not read or failed, ``cars: []`` = no cars), and
+  ``length_m``/``width_m``/``height_m``, ``dims_source``. Every row on BeamNGpy 1.36,
+  where the read rides the poll's frame, unless ``--traffic-pose-2hz`` /
+  ``GVD_TRAFFIC_POSE_2HZ=1`` forces the 2 Hz cadence; on other versions only the
+  2 Hz ``traffic`` rows, null on the others. Read a clip with
+  ``recorder_v4.traffic_pose_of``: a null row stays unknown, never a copy of the
+  previous pose. null = not read or failed, ``cars: []`` = no cars), and
   ``veh_meta`` on the first row after each spawn. The probe and the traffic
   read are sent before the sensor poll and answered in the same game frame,
   so they add no round-trip of their own. A failed read is null; it
@@ -536,6 +545,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ctl-probe-every", type=int, default=1, choices=[1, 2],
         help="Read the AI command, IMU, and input sources every Nth tick. Other rows hold nulls.",
+    )
+    parser.add_argument(
+        "--traffic-pose-2hz",
+        action="store_true",
+        help="Force traffic_pose reads to the 2 Hz traffic cadence even on BeamNGpy 1.36 "
+             "(IQU45 A/B of the every-tick GE Lua walk). Default is every tick on the "
+             "pipelined wire. Same effect as GVD_TRAFFIC_POSE_2HZ=1.",
     )
     parser.add_argument(
         "--check-maps",
@@ -3010,7 +3026,12 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         # Control-input fields (python/collect/control_log.py): probe count, last traffic
         # read, the spawn_seq veh_meta was sent for, and the AI commands sent so far.
-        from python.collect.recorder_v4 import append_signal_tick, traffic_pose_labels, with_brake_lights
+        from python.collect.recorder_v4 import (
+            append_signal_tick,
+            traffic_pose_2hz_forced,
+            traffic_pose_labels,
+            with_brake_lights,
+        )
 
         ctl_ticks = 0
         ctl_traffic_at: float | None = None
@@ -3023,7 +3044,14 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                   "probe and traffic reads use separate round-trips", flush=True)
         # traffic_pose on every row only where the traffic read rides the sensor poll's frame
         # (send-ahead); elsewhere a per-tick read would be a serial round-trip, so it keeps 2 Hz.
-        pose_every_tick = ctl_pipelined and callable(getattr(bng, "_send", None))
+        # --traffic-pose-2hz / GVD_TRAFFIC_POSE_2HZ=1 forces the 2 Hz cadence for an IQU45 A/B.
+        pose_2hz = traffic_pose_2hz_forced(bool(getattr(args, "traffic_pose_2hz", False)))
+        pose_every_tick = ctl_pipelined and callable(getattr(bng, "_send", None)) and not pose_2hz
+        if pose_every_tick:
+            print("collect traffic_pose every-tick (rides the poll frame)", flush=True)
+        else:
+            why = "GVD_TRAFFIC_POSE_2HZ/--traffic-pose-2hz" if pose_2hz else "wire not pipelined"
+            print(f"collect traffic_pose 2 Hz ({why})", flush=True)
         run.ctl_reads = {"pipelined": ctl_pipelined, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0,
                          "lamps_skipped": 0}
         ctl_meta_for: int | None = None
@@ -3977,8 +4005,12 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         due_stamps[cid].update(stepped_stamp(sample.get("sim_t"), cam_info, speed_mps_f))
             try:
                 # After the stepped stamp: ts is the cap_est this row's frames are written with.
+                # poll_t is on the same clock as ts: ego.sim_t when stepped, else mid(read_pc) (perf).
+                # Never set poll_t = ts; a stale poll must show a nonzero dt_pose_cam.
+                poll_t = sample.get("sim_t") if stepper is not None else None
                 tags["traffic_pose"] = traffic_pose_labels(
                     traffic_seen, due_stamps, list(due), (round(ego_pc0, 6), round(ego_pc1, 6)),
+                    poll_t=poll_t,
                 )
             except Exception:  # noqa: BLE001 - a label never stops collection
                 tags["traffic_pose"] = None

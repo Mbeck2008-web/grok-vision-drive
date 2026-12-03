@@ -186,7 +186,8 @@ def check_stepped_ts_is_sim_t() -> None:
         assert pose["ts_clock"] == "sim_state", pose
         # Paused tick: the poll is State.time, the same clock and value as cap_est.
         assert pose["poll_t"] == pose["ts"] == row["ego"]["sim_t"], pose
-        assert pose["dt_pose_cam"] == 0.0, pose
+        assert pose["ts_clock"] == pose["poll_clock"] == "sim_state", pose
+        assert pose["dt_pose_cam"] == 0.0 and pose["clock_mismatch"] is False, pose
     print(f"--stepped: poll_t == ts == ego.sim_t, dt_pose_cam=0 on {len(labelled)} rows")
 
 
@@ -201,8 +202,8 @@ def check_stamp_pick() -> None:
     got = rec.traffic_pose_labels(cars, {"main": {"cap_est": None}, **{"wide": st["wide"]}}, ["main", "wide"])
     assert (got["ts"], got["ts_cam"]) == (4.0, "wide") and got["read_pc"] is None, got
     got = rec.traffic_pose_labels([], {}, [])
-    assert got == {"ts": None, "ts_cam": None, "ts_clock": None, "poll_t": None, "dt_pose_cam": None,
-                    "read_pc": None, "cars": []}, got
+    assert got == {"ts": None, "ts_cam": None, "ts_clock": None, "poll_t": None, "poll_clock": None,
+                    "dt_pose_cam": None, "clock_mismatch": False, "read_pc": None, "cars": []}, got
     assert rec.traffic_pose_labels(None, st, ["main"]) is None
     print("stamp pick: main, then first due cam; no stamp -> ts null")
 
@@ -214,20 +215,23 @@ def check_poll_t_not_silently_relabeled() -> None:
     cars = cl.parse_traffic(json.dumps(CARS))
     st = {"main": {"cap_est": 10.0, "cap_clock": "sim_state"}}
     # Same-tick poll (stepped): poll_t == ts, dt 0.
-    same = rec.traffic_pose_labels(cars, st, ["main"], poll_t=10.0)
+    same = rec.traffic_pose_labels(cars, st, ["main"], poll_t=10.0, poll_clock="sim_state")
     assert same["poll_t"] == same["ts"] == 10.0 and same["dt_pose_cam"] == 0.0, same
+    assert same["poll_clock"] == same["ts_clock"] == "sim_state" and same["clock_mismatch"] is False, same
     # Older/stale poll: dt is negative and poll_t stays the older time (not relabeled to 10.0).
-    stale = rec.traffic_pose_labels(cars, st, ["main"], read_pc=(1.0, 2.0), poll_t=9.7)
+    stale = rec.traffic_pose_labels(cars, st, ["main"], read_pc=(1.0, 2.0), poll_t=9.7, poll_clock="sim_state")
     assert stale["ts"] == 10.0 and stale["poll_t"] == 9.7, stale
     assert stale["dt_pose_cam"] == round(9.7 - 10.0, 6) and stale["dt_pose_cam"] != 0.0, stale
-    assert stale["read_pc"] == [1.0, 2.0]  # raw perf window; not used as the stamp-clock poll_t
-    # Unstepped, no explicit poll_t: mid(read_pc) on the perf clock, dt = mid - cap_est.
+    assert stale["clock_mismatch"] is False and stale["read_pc"] == [1.0, 2.0], stale
+    # Unstepped, no explicit poll_t: mid(read_pc) tagged perf, dt = mid - cap_est.
     perf = {"main": {"cap_est": 4.0, "cap_clock": "perf"}}
     mid = rec.traffic_pose_labels(cars, perf, ["main"], read_pc=(5.0, 5.2))
-    assert mid["poll_t"] == 5.1 and mid["dt_pose_cam"] == round(5.1 - 4.0, 6), mid
-    # Passing only read_pc with a sim_state stamp must not treat perf_counter as sim time.
+    assert mid["poll_t"] == 5.1 and mid["poll_clock"] == "perf" and mid["dt_pose_cam"] == round(5.1 - 4.0, 6), mid
+    assert mid["clock_mismatch"] is False, mid
+    # read_pc-derived poll is tagged perf: vs a sim_state cam stamp, dt is null (not 1.5-10).
     mixed = rec.traffic_pose_labels(cars, st, ["main"], (1.0, 2.0))
-    assert mixed["poll_t"] is None and mixed["dt_pose_cam"] is None, mixed
+    assert mixed["poll_t"] == 1.5 and mixed["poll_clock"] == "perf", mixed
+    assert mixed["dt_pose_cam"] is None and mixed["clock_mismatch"] is True, mixed
     print("poll_t kept distinct from ts; stale poll -> nonzero dt_pose_cam, never relabeled")
 
 
@@ -276,6 +280,54 @@ def check_2hz_flag_keeps_cadence_on_136() -> None:
     assert env_r["traffic_calls"] == 1, env_r["traffic_calls"]
     assert all(row.get("traffic_pose") is None for row in env_r["rows"][1:])
     print("2 Hz flag/env: 1 traffic read on 1.36, later rows traffic_pose=null")
+
+
+def check_clock_mismatch_nulls_dt() -> None:
+    """A cam stamp on sim_state and a poll on perf must not emit a cross-clock dt."""
+    from python.collect import recorder_v4 as rec
+
+    cars = cl.parse_traffic(json.dumps(CARS))
+    st = {"main": {"cap_est": 10.0, "cap_clock": "sim_state"}}
+    got = rec.traffic_pose_labels(cars, st, ["main"], read_pc=(5.0, 5.2), poll_t=5.1, poll_clock="perf")
+    assert got["ts"] == 10.0 and got["ts_clock"] == "sim_state", got
+    assert got["poll_t"] == 5.1 and got["poll_clock"] == "perf", got
+    assert got["dt_pose_cam"] is None, ("cross-clock dt must be null, not a number", got["dt_pose_cam"])
+    assert got["clock_mismatch"] is True, got
+    # Same values, matching tags: a number is allowed (and required).
+    ok = rec.traffic_pose_labels(cars, st, ["main"], poll_t=10.0, poll_clock="sim_state")
+    assert ok["dt_pose_cam"] == 0.0 and ok["clock_mismatch"] is False, ok
+    print("clock mismatch: dt_pose_cam=null, clock_mismatch=true (matched clocks still compute dt)")
+
+
+def check_unstepped_cap_est_and_poll_t_are_perf() -> None:
+    """Unstepped 1.36 path: cams.main.cap_est and poll_t are both on the perf clock."""
+    r = _run(CARS, "1.36")
+    stamped = 0
+    for row in r["rows"]:
+        pose = _pose(row)
+        cap = row["cams"]["main"]
+        if cap.get("cap_est") is None:
+            continue
+        stamped += 1
+        assert cap.get("cap_clock") == "perf", cap
+        assert pose["ts_clock"] == "perf" and pose["poll_clock"] == "perf", pose
+        assert pose["ts"] == cap["cap_est"]
+        assert pose["poll_t"] is not None and pose["dt_pose_cam"] is not None, pose
+        assert pose["clock_mismatch"] is False, pose
+    assert stamped >= 1, [row.get("traffic_pose") for row in r["rows"]]
+    print(f"unstepped: cap_est and poll_t both cap_clock/ts_clock/poll_clock=perf on {stamped} rows")
+
+
+def check_ts_clock_present_on_every_row() -> None:
+    """Every traffic_pose object carries ts_clock, including cars=[] and an unstamped first frame."""
+    for cars in (CARS, []):
+        r = _run(cars, "1.36")
+        assert r["rows"], cars
+        for row in r["rows"]:
+            pose = _pose(row)  # 1.36 every-tick: a dict on every row
+            assert "ts_clock" in pose, ("ts_clock missing", sorted(pose), row["i"])
+            # The key is present even when the value is null (first frame has no cap_est).
+    print("ts_clock present on every traffic_pose object (1.36, cars and empty)")
 
 
 def check_chunk_reports_up_in_lua() -> None:
@@ -333,6 +385,9 @@ def main() -> None:
         check_poll_t_not_silently_relabeled,
         check_reader_never_forward_fills_null,
         check_2hz_flag_keeps_cadence_on_136,
+        check_clock_mismatch_nulls_dt,
+        check_unstepped_cap_est_and_poll_t_are_perf,
+        check_ts_clock_present_on_every_row,
         check_chunk_reports_up_in_lua,
     ]
     failed = []

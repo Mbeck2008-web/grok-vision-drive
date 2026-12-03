@@ -363,6 +363,7 @@ def traffic_pose_labels(
     cams: Iterable[str] | None,
     read_pc: tuple[float, float] | list[float] | None = None,
     poll_t: float | None = None,
+    poll_clock: str | None = None,
 ) -> dict[str, Any] | None:
     """One row's traffic labels: each car's id, pose and size, plus honest poll and camera times.
 
@@ -373,18 +374,23 @@ def traffic_pose_labels(
 
     * ``ts``: this row's frame ``cap_est`` (``cams.main``, else the first written camera
       that has one). Time of the PICTURE, not of the vehicle poll.
-    * ``ts_cam`` / ``ts_clock``: which camera, and the clock of ``ts``, ``poll_t``, and
-      ``dt_pose_cam``. ``sim_state`` in ``--stepped`` (BeamNG State.time == ``ego.sim_t``);
-      ``perf`` unstepped (host ``time.perf_counter()``, same as ``cap_est`` / ``ego.pc_*``).
-    * ``poll_t``: the vehicle/traffic poll's own time on ``ts_clock``. In ``--stepped``
-      this is ``ego.sim_t`` of the paused tick that produced the cars. Unstepped, the
-      midpoint of ``read_pc``. An explicit ``poll_t`` is stored as given; it is never
-      rewritten as ``ts``. A stale/older poll therefore keeps a nonzero ``dt_pose_cam``.
-    * ``dt_pose_cam``: ``poll_t - ts`` (null if either is missing). 0 (or inside one
-      collector period, 0.1 s) means the cars and the picture are the same tick.
+    * ``ts_cam`` / ``ts_clock``: which camera, and the clock of ``ts``, taken from that
+      camera's ``cap_clock``. ``sim_state`` in ``--stepped`` (BeamNG State.time ==
+      ``ego.sim_t``); ``perf`` unstepped (host ``time.perf_counter()``, set by
+      ``capture_stamp.capture_bracket``). The ``ts_clock`` key is present on every
+      emitted ``traffic_pose`` object, even when the value is null (unstamped first
+      frame) or ``cars`` is ``[]``.
+    * ``poll_t`` / ``poll_clock``: the vehicle/traffic poll's own time and its clock
+      tag. In ``--stepped`` this is ``ego.sim_t`` / ``sim_state``. Unstepped, the
+      midpoint of ``read_pc`` / ``perf`` (same ``time.perf_counter()`` clock as
+      unstepped ``cap_est``). An explicit ``poll_t`` is stored as given; it is never
+      rewritten as ``ts``. A ``read_pc``-derived poll is always tagged ``perf``.
+    * ``dt_pose_cam``: ``poll_t - ts`` only when ``ts_clock`` and ``poll_clock`` are
+      present and equal and both times are finite. A clock mismatch sets
+      ``dt_pose_cam`` to null and ``clock_mismatch`` to true: never a number across
+      clocks. A stale/older poll on the *same* clock keeps a nonzero ``dt_pose_cam``.
     * ``read_pc``: always the host ``time.perf_counter()`` window ``[before, after]`` of
-      the poll. Diagnostic only: in ``--stepped`` it is not the stamp clock. Do not use
-      it in place of ``poll_t`` when ``ts_clock`` is ``sim_state``.
+      the poll. Diagnostic only: in ``--stepped`` it is not the stamp clock.
     """
     if cars is None:
         return None
@@ -396,20 +402,30 @@ def traffic_pose_labels(
         est = stamp.get("cap_est") if isinstance(stamp, Mapping) else None
         got = _finite_t(est)
         if got is not None:
-            ts, ts_cam, ts_clock = got, str(cid), stamp.get("cap_clock")
+            clock = stamp.get("cap_clock")
+            ts, ts_cam, ts_clock = got, str(cid), clock if isinstance(clock, str) and clock else None
             break
     poll = _finite_t(poll_t)
-    if poll is None and ts_clock != "sim_state" and read_pc is not None and len(read_pc) >= 2:
+    clock_p = poll_clock if isinstance(poll_clock, str) and poll_clock else None
+    if poll is None and read_pc is not None and len(read_pc) >= 2:
         a, b = _finite_t(read_pc[0]), _finite_t(read_pc[1])
         if a is not None and b is not None:
             poll = round(0.5 * (a + b), 6)
-    dt = None if ts is None or poll is None else round(poll - ts, 6)
+            if clock_p is None:
+                clock_p = "perf"  # derived from a perf_counter window
+    mismatch = bool(ts_clock and clock_p and ts_clock != clock_p)
+    if mismatch or ts is None or poll is None or not ts_clock or not clock_p:
+        dt = None
+    else:
+        dt = round(poll - ts, 6)
     return {
         "ts": ts,
         "ts_cam": ts_cam,
         "ts_clock": ts_clock,
         "poll_t": poll,
+        "poll_clock": clock_p,
         "dt_pose_cam": dt,
+        "clock_mismatch": mismatch,
         "read_pc": None if read_pc is None else [float(read_pc[0]), float(read_pc[1])],
         "cars": [{k: car.get(k) for k in TRAFFIC_POSE_KEYS} for car in cars if isinstance(car, dict)],
     }

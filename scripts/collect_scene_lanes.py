@@ -101,10 +101,14 @@ Row fields in ``state.jsonl`` written by this collector, besides the frame data:
   (else the first written camera's) — the picture's stamp, not the poll's;
   ``ts_cam`` / ``ts_clock`` name the camera and the clock of ``ts``, ``poll_t``,
   and ``dt_pose_cam`` (``sim_state`` in ``--stepped``, ``perf`` otherwise);
-  ``poll_t`` is the vehicle/traffic poll's own time on that clock (``ego.sim_t``
-  when stepped, midpoint of ``read_pc`` unstepped); ``dt_pose_cam`` = ``poll_t - ts``
-  (a stale poll stays nonzero, never rewritten as ``ts``); ``read_pc`` is the host
-  perf_counter window of the poll (not the stamp clock when stepped); and per
+  ``poll_t`` / ``poll_clock`` are the vehicle/traffic poll's own time and clock
+  tag (``ego.sim_t`` / ``sim_state`` when stepped, midpoint of ``read_pc`` / ``perf``
+  unstepped); ``dt_pose_cam`` = ``poll_t - ts`` only when ``ts_clock`` equals
+  ``poll_clock`` (a mismatch stores ``dt_pose_cam`` null and ``clock_mismatch``
+  true, counted in ``ctl_reads.clock_mismatch``; a stale poll on the same clock
+  stays nonzero, never rewritten as ``ts``); ``ts_clock`` is present on every
+  emitted ``traffic_pose`` object; ``read_pc`` is the host perf_counter window of
+  the poll (not the stamp clock when stepped); and per
   non-player object ``id``, ``name``, ``pos``, ``dir``, ``up``, ``heading_rad``,
   ``length_m``/``width_m``/``height_m``, ``dims_source``. Every row on BeamNGpy 1.36,
   where the read rides the poll's frame, unless ``--traffic-pose-2hz`` /
@@ -1780,7 +1784,7 @@ class RunStop:
             c = self.ctl_reads
             print(f"collect ctl_reads pipelined={'true' if c['pipelined'] else 'false'} probes={c['probes']} "
                   f"probe_null={c['probe_null']} traffic_reads={c['traffic_reads']} traffic_null={c['traffic_null']} "
-                  f"lamps_skipped={c.get('lamps_skipped', 0)}",
+                  f"lamps_skipped={c.get('lamps_skipped', 0)} clock_mismatch={c.get('clock_mismatch', 0)}",
                   flush=True)
         print(f"collect stop reason={reason} code={code} done_s={done:.1f} target_s={target_txt}{tail}", flush=True)
         extra = {"stop_reason": reason, "stop_detail": self.detail or None, "stop_code": code, "stopped": time.time(), **self.pin}
@@ -3053,7 +3057,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             why = "GVD_TRAFFIC_POSE_2HZ/--traffic-pose-2hz" if pose_2hz else "wire not pipelined"
             print(f"collect traffic_pose 2 Hz ({why})", flush=True)
         run.ctl_reads = {"pipelined": ctl_pipelined, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0,
-                         "lamps_skipped": 0}
+                         "lamps_skipped": 0, "clock_mismatch": 0}
         ctl_meta_for: int | None = None
         ai_cmd = control_log.ai_cmd_state()
         static_done: set[str] = set()
@@ -4005,13 +4009,20 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         due_stamps[cid].update(stepped_stamp(sample.get("sim_t"), cam_info, speed_mps_f))
             try:
                 # After the stepped stamp: ts is the cap_est this row's frames are written with.
-                # poll_t is on the same clock as ts: ego.sim_t when stepped, else mid(read_pc) (perf).
-                # Never set poll_t = ts; a stale poll must show a nonzero dt_pose_cam.
-                poll_t = sample.get("sim_t") if stepper is not None else None
-                tags["traffic_pose"] = traffic_pose_labels(
+                # poll_t carries its own clock tag. Stepped: ego.sim_t / sim_state.
+                # Unstepped: mid(read_pc) tagged perf, the same time.perf_counter clock as
+                # unstepped cap_est (capture_stamp.capture_bracket). Never set poll_t = ts.
+                if stepper is not None:
+                    poll_t, poll_clock = sample.get("sim_t"), "sim_state"
+                else:
+                    poll_t, poll_clock = None, "perf"
+                pose = traffic_pose_labels(
                     traffic_seen, due_stamps, list(due), (round(ego_pc0, 6), round(ego_pc1, 6)),
-                    poll_t=poll_t,
+                    poll_t=poll_t, poll_clock=poll_clock,
                 )
+                tags["traffic_pose"] = pose
+                if isinstance(pose, dict) and pose.get("clock_mismatch"):
+                    run.ctl_reads["clock_mismatch"] = int(run.ctl_reads.get("clock_mismatch") or 0) + 1
             except Exception:  # noqa: BLE001 - a label never stops collection
                 tags["traffic_pose"] = None
             if ctl_meta_for != spawn_seq:

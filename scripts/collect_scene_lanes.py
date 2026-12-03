@@ -50,7 +50,7 @@ Electrics. Do not copy the ego lamp onto other rows. Also expect
 ``raw/main_depth``, ``raw/main_sem``, ``raw/wide_depth``, ``raw/wide_sem``,
 and ``sem_classes.json``. LiDAR and radar stay off.
 
-    py -3 scripts\\collect_scene_lanes.py --minutes 1 --no-excursions --traffic 2 --smoke-s 15 --ctl-probe-every 1
+    py -3 scripts\\collect_scene_lanes.py --minutes 1 --maps west_coast_usa --no-excursions --traffic 2 --smoke-s 15 --ctl-probe-every 1
 
 West-coast spawns skip roads whose next 300 m has painted lanes on less than
 ``--min-paint-cov`` of the probes (default 0.5, 0 disables). The weave guard

@@ -42,7 +42,8 @@ class _Proc:
 def check_options_and_status() -> None:
     opts = AutoOptions(map_name="west_coast_usa", route="random", waypoints="a,b", minutes=30, traffic=True)
     argv = collect_argv(opts, ROOT / "scripts" / "collect_scene_lanes.py", python="py")
-    assert "--map" in argv and "west_coast_usa" in argv
+    # Traffic uses a one-map rotation, not --map (the deck spawn is what places cars).
+    assert "--map" not in argv and argv[argv.index("--maps") + 1] == "west_coast_usa"
     assert "--route" in argv and "random" in argv
     assert "--traffic" in argv
     assert "--minutes" in argv and "30.0" in argv
@@ -131,10 +132,78 @@ def check_default_maps_have_a_dump() -> None:
     assert "utah" in MAPS and "jungle_rock_island" in MAPS, MAPS
 
 
+def _collector_traffic_reason(argv: list[str]):
+    """Parse collect_argv output the way the collector gate does."""
+    import scripts.collect_scene_lanes as collect
+    from python.collect.traffic_gate import traffic_unplaceable_reason
+
+    start = next(i for i, part in enumerate(argv) if str(part).startswith("--"))
+    args = collect.build_parser().parse_args(argv[start:])
+    maps = tuple(part.strip() for part in str(args.maps).split(",") if part.strip())
+    return traffic_unplaceable_reason(args.traffic, maps)
+
+
+def check_traffic_argv_is_placeable() -> None:
+    """Traffic on must emit a command the collector can place cars for, or fail at plan time.
+
+    Automatic Mode has no current-level name (empty map_name means 'whatever is
+    already loaded'). With traffic on and no map, collect_argv raises rather than
+    silently dropping traffic or emitting an argv the gate would reject with exit 2.
+    """
+    opts = AutoOptions(map_name="west_coast_usa", traffic=True, minutes=30)
+    argv = collect_argv(opts, "collect_scene_lanes.py", python="py")
+    assert "--map" not in argv, argv
+    assert argv[argv.index("--maps") + 1] == "west_coast_usa", argv
+    assert "--traffic" in argv
+    # One segment: the collector default of 12 min would teleport mid-run and,
+    # with vary_env, rewrite the user's sky. --no-vary-env keeps time/weather.
+    assert float(argv[argv.index("--segment-min") + 1]) >= 30.0, argv
+    assert "--no-vary-env" in argv
+    assert _collector_traffic_reason(argv) is None, argv
+
+    off = collect_argv(AutoOptions(map_name="west_coast_usa", traffic=False), "collect_scene_lanes.py", python="py")
+    assert off[off.index("--map") + 1] == "west_coast_usa" and "--maps" not in off, off
+    assert "--traffic" not in off
+    assert _collector_traffic_reason(off) is None, off
+
+    rot = collect_argv(
+        AutoOptions(maps="west_coast_usa,italy", traffic=True, segment_min=12.0, vary_env=True),
+        "collect_scene_lanes.py",
+        python="py",
+    )
+    assert "--map" not in rot, rot
+    assert rot[rot.index("--maps") + 1] == "west_coast_usa,italy", rot
+    assert rot[rot.index("--segment-min") + 1] == "12.0", rot
+    assert "--no-vary-env" not in rot  # user opted into the rotation's env mix
+    assert _collector_traffic_reason(rot) is None, rot
+
+    try:
+        collect_argv(AutoOptions(traffic=True), "collect_scene_lanes.py", python="py")
+    except ValueError as exc:
+        msg = str(exc).lower()
+        assert "traffic" in msg and "map" in msg, exc
+    else:
+        raise AssertionError("expected ValueError when traffic is on and no map is set")
+
+    session = AutoSession(script=ROOT / "scripts" / "collect_scene_lanes.py")
+    session.options.traffic = True
+    launched: list[list[str]] = []
+
+    def popen(cmd):
+        launched.append(list(cmd))
+        return _Proc()
+
+    assert session.start(popen=popen) is False
+    assert launched == []
+    assert "traffic" in session.error.lower() and "map" in session.error.lower(), session.error
+    print("auto_mode traffic argv is placeable (no-map fails at plan time)")
+
+
 def main() -> None:
     check_options_and_status()
     check_stop_and_panel()
     check_default_maps_have_a_dump()
+    check_traffic_argv_is_placeable()
     print("automatic mode ok")
 
 

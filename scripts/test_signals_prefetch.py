@@ -257,13 +257,11 @@ def check_b_stamp_relation_pinned() -> None:
     assert all((r["sig"] or {}).get("mode") == "serial" for r in off["rows"]), [r.get("sig") for r in off["rows"]]
     for row in on["rows"]:
         ego, sig = row["ego"], row["sig"]
-        # Spec C ego.pc bracket is unchanged: the request is still written inside the vehicle-poll pose-read window.
+        # the request is written inside the ego pose-read bracket, after every camera's capture bracket closed
         assert ego["pc_before"] <= sig["pc_send"] <= ego["pc_after"], (ego["pc_before"], sig["pc_send"], ego["pc_after"])
         for cid, cam in row["cams"].items():
-            # Same-frame fix: this tick's shmem read (cams.*.pc_before, not cap_lo: a repeat keeps an older bracket)
-            # starts at or after the poll wait that answered the request.
-            if cam.get("pc_before") is not None:
-                assert cam["pc_before"] >= ego["pc_after"], (cid, cam.get("pc_before"), ego["pc_after"], sig["pc_send"])
+            if cam.get("cap_hi") is not None:
+                assert cam["cap_hi"] <= sig["pc_send"], (cid, cam["cap_hi"], sig["pc_send"])
     # unchanged by the move: t, the camera stamps' fields and the payload shape
     for a, b in zip(off["rows"], on["rows"]):
         assert set(a["cams"]) == set(b["cams"]) and list(a["ego"]) == list(b["ego"])

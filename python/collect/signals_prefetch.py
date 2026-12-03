@@ -15,11 +15,11 @@ which does not wait) right before the vehicle poll, so the game answers it on th
 wait; ``finish`` writes it with the same ``append_signal_row`` main uses, so ``signals.jsonl`` bytes
 do not change on the normal path.
 
-STAMP: the snapshot is sampled in the SAME game frame as the tick's vehicle poll / ego pose
-(``ego.pc_before <= sig.pc_send <= ego.pc_after``, unchanged from Spec C). Non-stepped cameras are
-read AFTER that wait (call site only; ``_poll_cameras`` internals untouched) so ``stream_raw`` sees
-the same completed game frame (offset 0). Main / ``serial`` is two frames newer. Pinned by
-``scripts/test_signals_prefetch.py`` (``check_h_light_flip_pairing``).
+STAMP: the snapshot is sampled in the SAME game frame as the tick's vehicle poll / ego pose, where
+main sampled it one frame later. Cameras are read BEFORE that poll (untouched ``_poll_cameras``,
+shared-memory / stub: the last already-completed game frame), so the label is one game frame newer
+than the image on this path, and two frames newer on main. Pinned by
+``scripts/test_signals_prefetch.py`` (light-flip at a frame boundary).
 
 Bounded wait: BeamNGpy's ``PrefixedLengthSocket._recv_exactly`` reconnects on any ``socket.error``,
 including ``socket.timeout`` (``beamngpy/connection/prefixed_length_socket.py``), so this does not

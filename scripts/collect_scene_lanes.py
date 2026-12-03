@@ -448,6 +448,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Override GVD_DATA_DIR for this process. Refuses C: and D:.",
     )
+    parser.add_argument(
+        "--bench-summary",
+        action="store_true",
+        help="Recorder bench: after a run that exited 0, write OUT/summary.json (scripts/bench_summary.py) "
+        "and exit 2 with one 'bench FAIL' line if it is missing, unparseable, or incomplete.",
+    )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument(
@@ -1674,6 +1680,7 @@ class RunStop:
         self.segment: str | None = None
         self.done_s = 0.0
         self.pin: dict[str, Any] = {}
+        self.bench_summary = False
         self.ctl_reads: dict[str, Any] | None = None  # control probe / traffic reply counts
         self._beat_m: float | None = None
 
@@ -1787,7 +1794,12 @@ def main(argv: list[str] | None = None) -> int:
             run.stop("exception", f"{type(exc).__name__}: {exc}")
             run.finish(None)
             raise
-        return run.finish(code)  # type: ignore[return-value]
+        code = run.finish(code)
+        if run.bench_summary and code == 0:
+            from scripts.bench_summary import finalize_bench
+
+            code = finalize_bench(run.out)
+        return code  # type: ignore[return-value]
     finally:
         sys.stdout = old
 
@@ -1795,6 +1807,7 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None, run: RunStop) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    run.bench_summary = bool(args.bench_summary)
     if args.stepped:
         from python.collect.stepped import steps_per_tick
 

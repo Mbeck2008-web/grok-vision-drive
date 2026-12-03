@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Round C: ``train_gt_from_raw`` costs the same work whatever the palette size.
+
+What the function has to guarantee (first principles):
+
+1. Output dict, keys, dtypes, shapes and bytes are identical to the algorithm
+   main shipped through 6bbddf0 (frozen below as ``_ref_train_gt``), for every
+   input that version accepts. That includes NaN/inf depth, off-palette
+   colours, duplicate palette colours (the later class id wins), more than
+   255 classes (ids clamp at 255), 3- or 4-channel and non-contiguous
+   annotations, and non-uint8 annotation arrays.
+2. Bad palettes raise where main raised. The caller counts that as a soft
+   decode failure.
+3. Input buffers are never written to, because they are shmem or snapshot
+   copies.
+4. Safe to call from the parallel fetch pool's threads.
+5. Speed property: the number of full-frame passes does not grow with the
+   palette size, and depth allocates no float64 temporaries beyond the one
+   working copy.
+
+5 fails on main, where there is one ``key == colour`` pass per class and
+nan_to_num/rint/clip copies. 1-4 pin that the fast path changes nothing.
+Speed is shown only by the IQU45 live A/B, never by this box test.
+"""
+from __future__ import annotations
+
+import sys
+import threading
+import tracemalloc
+from pathlib import Path
+from typing import Any, Mapping
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from python.data import raw_frames  # noqa: E402
+from python.data.raw_frames import DEPTH_CM_MAX, _plane, sem_class_ids, train_gt_from_raw  # noqa: E402
+
+
+def _ref_train_gt(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
+    """Verbatim copy of main 6bbddf0 ``train_gt_from_raw`` (reference only)."""
+    if not isinstance(raw, Mapping):
+        return {}
+    res = getattr(cam, "resolution", None)
+    try:
+        w, h = int(res[0]), int(res[1])
+    except Exception:
+        return {}
+    out: dict[str, np.ndarray] = {}
+    if getattr(cam, "is_render_depth", False):
+        depth = _plane(raw.get("depth"), np.float32, (h, w))
+        if depth is not None:
+            far = float((getattr(cam, "near_far_planes", None) or (0.0, 0.0))[1])
+            cm = np.nan_to_num(depth.astype(np.float64) * far * 100.0, nan=DEPTH_CM_MAX, posinf=DEPTH_CM_MAX)
+            out[f"{cam_id}_depth"] = np.clip(np.rint(cm), 0, DEPTH_CM_MAX).astype(np.uint16)
+    if getattr(cam, "is_render_annotations", False):
+        ann = raw.get("annotation")
+        arr = None
+        if isinstance(ann, np.ndarray) and ann.ndim == 3:
+            arr = ann
+        elif ann is not None:
+            arr = _plane(ann, np.uint8, (h, w, 4))
+        if arr is not None:
+            rgb = arr[..., :3].astype(np.int32)
+            key = (rgb[..., 0] << 16) | (rgb[..., 1] << 8) | rgb[..., 2]
+            sem = np.zeros(key.shape, dtype=np.uint8)
+            palette = dict(getattr(cam, "gvd_sem_palette", None) or {})
+            for name, cid in sem_class_ids(palette).items():
+                r, g, b = (int(v) for v in list(palette[name])[:3])
+                sem[key == ((r << 16) | (g << 8) | b)] = min(cid, 255)
+            out[f"{cam_id}_sem"] = sem
+    return out
+
+
+class _Cam:
+    def __init__(self, w: int, h: int, palette: Any, far: float = 1000.0, depth: bool = True, ann: bool = True):
+        self.resolution = (w, h)
+        self.near_far_planes = (0.05, far)
+        self.is_render_depth = depth
+        self.is_render_annotations = ann
+        self.gvd_sem_palette = palette
+
+
+def _palette(rng: np.random.Generator, n: int) -> dict[str, tuple[int, int, int]]:
+    cols = rng.integers(0, 256, (n, 3))
+    return {f"class_{i:03d}": (int(c[0]), int(c[1]), int(c[2])) for i, c in enumerate(cols)}
+
+
+def _ann(rng: np.random.Generator, w: int, h: int, palette: Mapping[str, Any], noise: float = 0.2) -> np.ndarray:
+    cols = np.array([list(v)[:3] for v in palette.values()] or [[0, 0, 0]], dtype=np.uint8)
+    pick = rng.integers(0, len(cols), (h, w))
+    out = np.empty((h, w, 4), dtype=np.uint8)
+    out[..., :3] = cols[pick]
+    off = rng.random((h, w)) < noise
+    out[off, :3] = rng.integers(0, 256, (int(off.sum()), 3), dtype=np.uint8)
+    out[..., 3] = rng.integers(0, 256, (h, w), dtype=np.uint8)
+    return out
+
+
+def _depth(rng: np.random.Generator, w: int, h: int) -> np.ndarray:
+    d = rng.random((h, w), dtype=np.float32) * np.float32(1.5) - np.float32(0.2)
+    flat = d.reshape(-1)
+    k = max(1, flat.size // 50)
+    flat[rng.integers(0, flat.size, k)] = np.nan
+    flat[rng.integers(0, flat.size, k)] = np.inf
+    flat[rng.integers(0, flat.size, k)] = -np.inf
+    flat[rng.integers(0, flat.size, k)] = np.float32(3.4e38)
+    flat[:4] = (np.float32(0.0065535), np.float32(0.00655355), np.float32(-0.0), np.float32(5e-6))
+    return d
+
+
+def _same(a: dict, b: dict, what: str) -> None:
+    assert set(a) == set(b), (what, sorted(a), sorted(b))
+    for k in a:
+        assert a[k].dtype == b[k].dtype and a[k].shape == b[k].shape, (what, k, a[k].dtype, b[k].dtype)
+        assert a[k].tobytes() == b[k].tobytes(), (what, k)
+
+
+def _both(cam: _Cam, raw: Any, what: str) -> dict:
+    ref = _ref_train_gt("main", cam, raw)
+    got = train_gt_from_raw("main", cam, raw)
+    _same(got, ref, what)
+    return got
+
+
+def check_byte_identical_random() -> None:
+    rng = np.random.default_rng(1234)
+    for trial in range(40):
+        w, h = int(rng.integers(1, 97)), int(rng.integers(1, 61))
+        pal = _palette(rng, int(rng.integers(0, 40)))
+        far = float(rng.choice([1.0, 50.0, 300.0, 1000.0, 2000.0, 0.0]))
+        cam = _Cam(w, h, pal, far=far)
+        d, a = _depth(rng, w, h), _ann(rng, w, h, pal)
+        _both(cam, {"depth": d, "annotation": a}, f"arrays {trial}")
+        _both(cam, {"depth": d.tobytes(), "annotation": a.tobytes()}, f"bytes {trial}")
+        _both(cam, {"depth": bytearray(d.tobytes()), "annotation": memoryview(a.tobytes())}, f"buffers {trial}")
+        _both(cam, {"depth": np.frombuffer(d.tobytes(), np.uint8), "annotation": a.reshape(-1)}, f"flat {trial}")
+    w, h = 640, 480
+    pal = _palette(rng, 30)
+    _both(_Cam(w, h, pal), {"depth": _depth(rng, w, h), "annotation": _ann(rng, w, h, pal)}, "640x480")
+    print("byte-identical vs main on random arrays, bytes, buffers, flat views, 640x480")
+
+
+def check_byte_identical_edges() -> None:
+    rng = np.random.default_rng(7)
+    w, h = 32, 24
+    a = _ann(rng, w, h, {"x": (1, 2, 3)})
+    # Duplicate colours: the later sorted name wins, as main's loop did.
+    dup = {"b": (10, 20, 30), "a": (10, 20, 30), "c": (1, 2, 3), "d": (1, 2, 3)}
+    a2 = a.copy()
+    a2[: h // 2, :, :3] = (10, 20, 30)
+    got = _both(_Cam(w, h, dup), {"annotation": a2}, "duplicates")
+    assert int(got["main_sem"][0, 0]) == sem_class_ids(dup)["b"]
+    # More than 255 classes: ids clamp at 255.
+    big = _palette(rng, 300)
+    got = _both(_Cam(w, h, big), {"annotation": _ann(rng, w, h, big, noise=0.0)}, ">255 classes")
+    assert int(got["main_sem"].max()) == 255
+    # RGBA / list palette values, out-of-range and negative components (main's packed key).
+    odd = {"rgba": [5, 6, 7, 255], "list": [9, 9, 9], "g256": (1, 256, 3), "neg": (-1, 0, 0),
+           "huge": (1 << 30, 0, 0), "np": (np.uint8(4), np.int64(4), np.float64(4.0))}
+    a3 = a.copy()
+    a3[0, :4, :3] = ((5, 6, 7), (9, 9, 9), (2, 0, 3), (4, 4, 4))
+    _both(_Cam(w, h, odd), {"annotation": a3}, "odd palette values")
+    # Empty / None palette, no palette attribute.
+    _both(_Cam(w, h, {}), {"annotation": a}, "empty palette")
+    _both(_Cam(w, h, None), {"annotation": a}, "None palette")
+    # 3-channel, non-contiguous, transposed-strides, non-uint8 annotation arrays.
+    _both(_Cam(w, h, odd), {"annotation": np.ascontiguousarray(a3[..., :3])}, "rgb 3ch")
+    wide = np.zeros((h, w * 2, 4), np.uint8)
+    wide[:, ::2] = a3
+    _both(_Cam(w, h, odd), {"annotation": wide[:, ::2]}, "strided")
+    _both(_Cam(w, h, odd), {"annotation": np.asfortranarray(a3)}, "fortran")
+    _both(_Cam(w, h, odd), {"annotation": a3.astype(np.uint16) * 3}, "uint16 ann")
+    _both(_Cam(w, h, odd), {"annotation": a3.astype(np.float32) + 0.7}, "float ann")
+    # Short or missing planes, flags off, bad inputs.
+    _both(_Cam(w, h, odd), {"depth": b"\x00" * 7, "annotation": b"\x00" * 9}, "short")
+    _both(_Cam(w, h, odd, depth=False), {"depth": _depth(rng, w, h), "annotation": a}, "depth off")
+    _both(_Cam(w, h, odd, ann=False), {"depth": _depth(rng, w, h), "annotation": a}, "ann off")
+    _both(_Cam(w, h, odd), {}, "no planes")
+    _both(_Cam(w, h, odd), None, "raw None")
+    bad = _Cam(w, h, odd)
+    bad.resolution = "bad"
+    _both(bad, {"annotation": a}, "bad resolution")
+    depth64 = _depth(rng, w, h).astype(np.float64)
+    _both(_Cam(w, h, odd), {"depth": depth64}, "float64 depth")
+    print("byte-identical vs main on duplicates, >255 classes, odd palettes, odd layouts, flags")
+
+
+def check_bad_palette_raises_like_main() -> None:
+    a = np.zeros((4, 4, 4), np.uint8)
+    for pal in ({"short": (1, 2)}, {"text": ("r", "g", "b")}, {"none": None}):
+        errs = []
+        for fn in (_ref_train_gt, train_gt_from_raw):
+            try:
+                fn("main", _Cam(4, 4, pal), {"annotation": a})
+            except Exception as exc:  # noqa: BLE001 - comparing classes
+                errs.append(type(exc))
+            else:
+                errs.append(None)
+        assert errs[0] is not None and errs[0] == errs[1], (pal, errs)
+    print("bad palettes raise the same exception class as main")
+
+
+def check_inputs_not_mutated() -> None:
+    rng = np.random.default_rng(3)
+    w, h = 64, 48
+    pal = _palette(rng, 30)
+    d, a = _depth(rng, w, h), _ann(rng, w, h, pal)
+    d0, a0 = d.copy(), a.copy()
+    pal0 = dict(pal)
+    for _ in range(3):
+        train_gt_from_raw("main", _Cam(w, h, pal), {"depth": d, "annotation": a})
+        d64 = d.astype(np.float64)
+        d640 = d64.copy()
+        train_gt_from_raw("main", _Cam(w, h, pal), {"depth": d64, "annotation": a})
+        assert d64.tobytes() == d640.tobytes()
+    assert d.tobytes() == d0.tobytes() and a.tobytes() == a0.tobytes() and pal == pal0
+    print("depth/annotation buffers and palette unchanged after decode")
+
+
+def check_threads_match_serial() -> None:
+    rng = np.random.default_rng(11)
+    w, h = 160, 120
+    pals = [_palette(rng, 30), _palette(rng, 5), _palette(rng, 30)]
+    jobs = [(_Cam(w, h, pals[i % 3]), {"depth": _depth(rng, w, h), "annotation": _ann(rng, w, h, pals[i % 3])})
+            for i in range(16)]
+    want = [_ref_train_gt("main", c, r) for c, r in jobs]
+    got: list[Any] = [None] * len(jobs)
+    errors: list[BaseException] = []
+
+    def run(i: int) -> None:
+        try:
+            for _ in range(5):
+                got[i] = train_gt_from_raw("main", *jobs[i])
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    ts = [threading.Thread(target=run, args=(i,)) for i in range(len(jobs))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errors, errors
+    for i in range(len(jobs)):
+        _same(got[i], want[i], f"thread {i}")
+    print("16 threads x 3 palettes == serial main")
+
+
+class _Counted(np.ndarray):
+    """Counts ufunc calls that touch a full annotation frame."""
+
+    calls = 0
+    min_size = 0
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        if any(isinstance(x, np.ndarray) and x.size >= _Counted.min_size for x in inputs):
+            _Counted.calls += 1
+        args = [x.view(np.ndarray) if isinstance(x, _Counted) else x for x in inputs]
+        if "out" in kwargs:
+            kwargs["out"] = tuple(o.view(np.ndarray) if isinstance(o, _Counted) else o for o in kwargs["out"])
+        res = getattr(ufunc, method)(*args, **kwargs)
+        # Keep counting what is derived from the frame (main's ``key`` is).
+        return res.view(_Counted) if isinstance(res, np.ndarray) and "out" not in kwargs else res
+
+
+def _sem_passes(n_classes: int) -> int:
+    rng = np.random.default_rng(5)
+    w, h = 64, 48
+    pal = _palette(rng, n_classes)
+    a = _ann(rng, w, h, pal).view(_Counted)
+    _Counted.min_size = w * h
+    _Counted.calls = 0
+    train_gt_from_raw("main", _Cam(w, h, pal, depth=False), {"annotation": a})
+    return _Counted.calls
+
+
+def check_sem_passes_do_not_grow_with_palette() -> None:
+    few, many = _sem_passes(1), _sem_passes(200)
+    assert many == few, f"full-frame sem passes grow with palette size: 1 class {few}, 200 classes {many}"
+    print(f"sem full-frame passes: 1 class {few}, 200 classes {many} (palette-size independent)")
+
+
+def check_depth_one_float64_working_copy() -> None:
+    w, h = 320, 240
+    d = _depth(np.random.default_rng(9), w, h)
+    cam = _Cam(w, h, {}, ann=False)
+    train_gt_from_raw("main", cam, {"depth": d})  # warm caches/imports
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        base = tracemalloc.get_traced_memory()[0]
+        train_gt_from_raw("main", cam, {"depth": d})
+        peak = tracemalloc.get_traced_memory()[1] - base
+    finally:
+        tracemalloc.stop()
+    f64 = w * h * 8
+    out16 = w * h * 2
+    # One float64 working copy + the uint16 output + nan_to_num's three bool
+    # masks (nan / +inf / -inf, 1 B/px each) + slack. Main peaks near 3 float64 frames.
+    limit = f64 + out16 + 3 * w * h + 64 * 1024
+    assert peak <= limit, f"depth decode peak {peak} B > {limit} B (one float64 copy is {f64} B)"
+    print(f"depth decode peak {peak} B <= {limit} B (single float64 working copy)")
+
+
+def check_lut_cache_bounded() -> None:
+    info = getattr(raw_frames, "_sem_lut", None)
+    assert info is not None and hasattr(info, "cache_info"), "raw_frames._sem_lut (lru_cache) missing"
+    maxsize = info.cache_info().maxsize
+    assert maxsize is not None and maxsize <= 4, maxsize
+    print(f"sem LUT cache bounded (maxsize {maxsize}, 16 MiB each at most)")
+
+
+def main() -> None:
+    check_byte_identical_random()
+    check_byte_identical_edges()
+    check_bad_palette_raises_like_main()
+    check_inputs_not_mutated()
+    check_threads_match_serial()
+    failures = []
+    for check in (check_sem_passes_do_not_grow_with_palette, check_depth_one_float64_working_copy, check_lut_cache_bounded):
+        try:
+            check()
+        except AssertionError as exc:
+            failures.append(f"FAIL {check.__name__}: {exc}")
+            print(failures[-1])
+    if failures:
+        raise SystemExit(1)
+    print("train_gt fast ok")
+
+
+if __name__ == "__main__":
+    main()

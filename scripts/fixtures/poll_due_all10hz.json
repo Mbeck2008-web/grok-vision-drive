@@ -1,0 +1,2508 @@
+{
+  "collect": {
+    "ai_aggression": {
+      "abort": 0.2,
+      "reset_on": "cruise",
+      "reset_to": 0.3
+    },
+    "argv": [
+      "/workspace/skeptic/venv312/bin/python",
+      "/workspace/swarm/swarm-3/poll-speedup/scripts/collect_scene_lanes.py",
+      "--minutes",
+      "1",
+      "--data-dir",
+      "<path>",
+      "--out",
+      "<path>",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "1",
+      "--no-excursions",
+      "--smoke-s",
+      "0",
+      "--gt-thin",
+      "off",
+      "--cameras",
+      "main,rear,wide",
+      "--rates",
+      "main=10,rear=10,wide=10"
+    ],
+    "ctl_reads": {
+      "pipelined": false,
+      "probe_null": 0,
+      "probes": 10,
+      "traffic_null": 0,
+      "traffic_reads": 2
+    },
+    "done_s": 1.0000000000002274,
+    "ego": {
+      "camera_overrides": {},
+      "camera_rig_model": "etk800",
+      "model": "sbr",
+      "paint": null,
+      "part_config": "vehicles/sbr/electric_800.pc",
+      "spawned": false
+    },
+    "impact_respawn": {
+      "abort_same_tick": 0,
+      "deck": 0,
+      "impacts": 0,
+      "on": true,
+      "recover": 0
+    },
+    "lane_change_tag": "peak_so_far",
+    "notes": {
+      "lane_change_tag": "peak_so_far: a lane-change row's target_heading_rad is the peak heading the sent line has reached so far; older recordings used the full-ramp peak",
+      "weave_stats": {
+        "aborted": "moves that had started and were ended early, by phase then reason (overspeed)",
+        "lane_change_complete": "lane changes whose recover began after the car covered the planned ramp",
+        "lane_change_incomplete": "lane changes whose recover began (after LANE_CHANGE_S) before the car covered the planned ramp; their label heading is the peak the line reached",
+        "refused": "blocked stretches, by the first refusal reason of the stretch: a run of consecutive refused start attempts, ended by an excursion start, the segment end or a respawn",
+        "refused_attempts": "every refused start attempt, by reason (the gate retries about every 2 s)",
+        "started": "moves whose shaped line was sent, by phase (weave, lane_change, recover)"
+      }
+    },
+    "segment_carry": {
+      "carried_s": 0.0,
+      "owed_s": 0.0
+    },
+    "speed_ranges": {
+      "current#0": [
+        {
+          "done_s": 0.0,
+          "kind": "level",
+          "range": [
+            8.0,
+            17.0
+          ],
+          "src": "default"
+        }
+      ]
+    },
+    "stop_code": 0,
+    "stop_detail": "<stop-file>",
+    "stop_reason": "requested",
+    "target_s": 60.0,
+    "weave_stats": {
+      "aborted": {},
+      "aborted_total": 0,
+      "by_speed_band": {
+        "12-18": {
+          "aborted": 0,
+          "refused": 0,
+          "refused_attempts": 0,
+          "started": 0
+        },
+        "18-24": {
+          "aborted": 0,
+          "refused": 0,
+          "refused_attempts": 0,
+          "started": 0
+        },
+        "<12": {
+          "aborted": 0,
+          "refused": 0,
+          "refused_attempts": 0,
+          "started": 0
+        },
+        ">=24": {
+          "aborted": 0,
+          "refused": 0,
+          "refused_attempts": 0,
+          "started": 0
+        }
+      },
+      "half_wave_sides": {
+        "left": 0,
+        "right": 0
+      },
+      "lane_change_complete": 0,
+      "lane_change_incomplete": 0,
+      "recover_overspeed_logged": 0,
+      "refused": {},
+      "refused_attempts": {},
+      "refused_attempts_total": 0,
+      "refused_total": 0,
+      "started": {},
+      "started_total": 0
+    }
+  },
+  "labels": [
+    {
+      "i": 0,
+      "t": 1000.0,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 1,
+      "t": 1000.1,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 2,
+      "t": 1000.2,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 3,
+      "t": 1000.3,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 4,
+      "t": 1000.4,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 5,
+      "t": 1000.5,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 6,
+      "t": 1000.6,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 7,
+      "t": 1000.7,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 8,
+      "t": 1000.8,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    },
+    {
+      "i": 9,
+      "t": 1000.9,
+      "tech": {
+        "gt_lookahead_m": [
+          5.0,
+          10.0,
+          20.0,
+          30.0
+        ],
+        "heading_err_rad": null,
+        "lane_gt": [
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          NaN,
+          0.0
+        ],
+        "lane_gt_valid": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "lanes": [],
+        "off_road": null
+      }
+    }
+  ],
+  "rows": [
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": null,
+          "cap_est": null,
+          "cap_hi": 1000.0,
+          "cap_how": "first",
+          "cap_lo": null,
+          "cap_unc_s": null,
+          "dt_s": null,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000000",
+          "mono_after": 1000.0,
+          "mono_before": 1000.0,
+          "pc_after": 1000.0,
+          "pc_before": 1000.0,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.0
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": null,
+          "cap_est": null,
+          "cap_hi": 1000.0,
+          "cap_how": "first",
+          "cap_lo": null,
+          "cap_unc_s": null,
+          "dt_s": null,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000000",
+          "mono_after": 1000.0,
+          "mono_before": 1000.0,
+          "pc_after": 1000.0,
+          "pc_before": 1000.0,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.0
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": null,
+          "cap_est": null,
+          "cap_hi": 1000.0,
+          "cap_how": "first",
+          "cap_lo": null,
+          "cap_unc_s": null,
+          "dt_s": null,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000000",
+          "mono_after": 1000.0,
+          "mono_before": 1000.0,
+          "pc_after": 1000.0,
+          "pc_before": 1000.0,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.0
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": null,
+          "cap_est": null,
+          "cap_hi": 1000.0,
+          "cap_how": "first",
+          "cap_lo": null,
+          "cap_unc_s": null,
+          "dt_s": null,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000000",
+          "mono_after": 1000.0,
+          "mono_before": 1000.0,
+          "pc_after": 1000.0,
+          "pc_before": 1000.0,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.0
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": null,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.0,
+        "throttle": 0.4,
+        "yaw_rate": null
+      },
+      "dt_s": null,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.0,
+        "pc_before": 1000.0,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": null
+      },
+      "i": 0,
+      "t": 1000.0
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.05,
+          "cap_hi": 1000.1,
+          "cap_how": "changed",
+          "cap_lo": 1000.0,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000001",
+          "mono_after": 1000.1,
+          "mono_before": 1000.1,
+          "pc_after": 1000.1,
+          "pc_before": 1000.1,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.1
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.05,
+          "cap_hi": 1000.1,
+          "cap_how": "changed",
+          "cap_lo": 1000.0,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000001",
+          "mono_after": 1000.1,
+          "mono_before": 1000.1,
+          "pc_after": 1000.1,
+          "pc_before": 1000.1,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.1
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.05,
+          "cap_hi": 1000.1,
+          "cap_how": "changed",
+          "cap_lo": 1000.0,
+          "cap_unc_s": 0.05,
+          "dt_s": null,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000001",
+          "mono_after": 1000.1,
+          "mono_before": 1000.1,
+          "pc_after": 1000.1,
+          "pc_before": 1000.1,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.1
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.05,
+          "cap_hi": 1000.1,
+          "cap_how": "changed",
+          "cap_lo": 1000.0,
+          "cap_unc_s": 0.05,
+          "dt_s": null,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000001",
+          "mono_after": 1000.1,
+          "mono_before": 1000.1,
+          "pc_after": 1000.1,
+          "pc_before": 1000.1,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.1
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.05,
+          "cap_hi": 1000.1,
+          "cap_how": "changed",
+          "cap_lo": 1000.0,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000001",
+          "mono_after": 1000.1,
+          "mono_before": 1000.1,
+          "pc_after": 1000.1,
+          "pc_before": 1000.1,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.1
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.05,
+          "cap_hi": 1000.1,
+          "cap_how": "changed",
+          "cap_lo": 1000.0,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000001",
+          "mono_after": 1000.1,
+          "mono_before": 1000.1,
+          "pc_after": 1000.1,
+          "pc_before": 1000.1,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.1
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.1,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.1,
+        "pc_before": 1000.1,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 1,
+      "t": 1000.1
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.15,
+          "cap_hi": 1000.2,
+          "cap_how": "changed",
+          "cap_lo": 1000.1,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000002",
+          "mono_after": 1000.2,
+          "mono_before": 1000.2,
+          "pc_after": 1000.2,
+          "pc_before": 1000.2,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.2
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.15,
+          "cap_hi": 1000.2,
+          "cap_how": "changed",
+          "cap_lo": 1000.1,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000002",
+          "mono_after": 1000.2,
+          "mono_before": 1000.2,
+          "pc_after": 1000.2,
+          "pc_before": 1000.2,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.2
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.15,
+          "cap_hi": 1000.2,
+          "cap_how": "changed",
+          "cap_lo": 1000.1,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000002",
+          "mono_after": 1000.2,
+          "mono_before": 1000.2,
+          "pc_after": 1000.2,
+          "pc_before": 1000.2,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.2
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.15,
+          "cap_hi": 1000.2,
+          "cap_how": "changed",
+          "cap_lo": 1000.1,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000002",
+          "mono_after": 1000.2,
+          "mono_before": 1000.2,
+          "pc_after": 1000.2,
+          "pc_before": 1000.2,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.2
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.15,
+          "cap_hi": 1000.2,
+          "cap_how": "changed",
+          "cap_lo": 1000.1,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000002",
+          "mono_after": 1000.2,
+          "mono_before": 1000.2,
+          "pc_after": 1000.2,
+          "pc_before": 1000.2,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.2
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.15,
+          "cap_hi": 1000.2,
+          "cap_how": "changed",
+          "cap_lo": 1000.1,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000002",
+          "mono_after": 1000.2,
+          "mono_before": 1000.2,
+          "pc_after": 1000.2,
+          "pc_before": 1000.2,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.2
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.2,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.2,
+        "pc_before": 1000.2,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 2,
+      "t": 1000.2
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.25,
+          "cap_hi": 1000.3,
+          "cap_how": "changed",
+          "cap_lo": 1000.2,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000003",
+          "mono_after": 1000.3,
+          "mono_before": 1000.3,
+          "pc_after": 1000.3000000000001,
+          "pc_before": 1000.3000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.3000000000001
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.25,
+          "cap_hi": 1000.3,
+          "cap_how": "changed",
+          "cap_lo": 1000.2,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000003",
+          "mono_after": 1000.3,
+          "mono_before": 1000.3,
+          "pc_after": 1000.3000000000001,
+          "pc_before": 1000.3000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.3000000000001
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.25,
+          "cap_hi": 1000.3,
+          "cap_how": "changed",
+          "cap_lo": 1000.2,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000003",
+          "mono_after": 1000.3,
+          "mono_before": 1000.3,
+          "pc_after": 1000.3000000000001,
+          "pc_before": 1000.3000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.3000000000001
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.25,
+          "cap_hi": 1000.3,
+          "cap_how": "changed",
+          "cap_lo": 1000.2,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000003",
+          "mono_after": 1000.3,
+          "mono_before": 1000.3,
+          "pc_after": 1000.3000000000001,
+          "pc_before": 1000.3000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.3000000000001
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.25,
+          "cap_hi": 1000.3,
+          "cap_how": "changed",
+          "cap_lo": 1000.2,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000003",
+          "mono_after": 1000.3,
+          "mono_before": 1000.3,
+          "pc_after": 1000.3000000000001,
+          "pc_before": 1000.3000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.3000000000001
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.25,
+          "cap_hi": 1000.3,
+          "cap_how": "changed",
+          "cap_lo": 1000.2,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000003",
+          "mono_after": 1000.3,
+          "mono_before": 1000.3,
+          "pc_after": 1000.3000000000001,
+          "pc_before": 1000.3000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.3000000000001
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.3,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.3,
+        "pc_before": 1000.3,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 3,
+      "t": 1000.3
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.35,
+          "cap_hi": 1000.4,
+          "cap_how": "changed",
+          "cap_lo": 1000.3,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000004",
+          "mono_after": 1000.4,
+          "mono_before": 1000.4,
+          "pc_after": 1000.4000000000001,
+          "pc_before": 1000.4000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.4000000000001
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.35,
+          "cap_hi": 1000.4,
+          "cap_how": "changed",
+          "cap_lo": 1000.3,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000004",
+          "mono_after": 1000.4,
+          "mono_before": 1000.4,
+          "pc_after": 1000.4000000000001,
+          "pc_before": 1000.4000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.4000000000001
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.35,
+          "cap_hi": 1000.4,
+          "cap_how": "changed",
+          "cap_lo": 1000.3,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000004",
+          "mono_after": 1000.4,
+          "mono_before": 1000.4,
+          "pc_after": 1000.4000000000001,
+          "pc_before": 1000.4000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.4000000000001
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.35,
+          "cap_hi": 1000.4,
+          "cap_how": "changed",
+          "cap_lo": 1000.3,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000004",
+          "mono_after": 1000.4,
+          "mono_before": 1000.4,
+          "pc_after": 1000.4000000000001,
+          "pc_before": 1000.4000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.4000000000001
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.35,
+          "cap_hi": 1000.4,
+          "cap_how": "changed",
+          "cap_lo": 1000.3,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000004",
+          "mono_after": 1000.4,
+          "mono_before": 1000.4,
+          "pc_after": 1000.4000000000001,
+          "pc_before": 1000.4000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.4000000000001
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.35,
+          "cap_hi": 1000.4,
+          "cap_how": "changed",
+          "cap_lo": 1000.3,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000004",
+          "mono_after": 1000.4,
+          "mono_before": 1000.4,
+          "pc_after": 1000.4000000000001,
+          "pc_before": 1000.4000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.4000000000001
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.4,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.4,
+        "pc_before": 1000.4,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 4,
+      "t": 1000.4
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.45,
+          "cap_hi": 1000.5,
+          "cap_how": "changed",
+          "cap_lo": 1000.4,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000005",
+          "mono_after": 1000.5,
+          "mono_before": 1000.5,
+          "pc_after": 1000.5000000000001,
+          "pc_before": 1000.5000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.5000000000001
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.45,
+          "cap_hi": 1000.5,
+          "cap_how": "changed",
+          "cap_lo": 1000.4,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000005",
+          "mono_after": 1000.5,
+          "mono_before": 1000.5,
+          "pc_after": 1000.5000000000001,
+          "pc_before": 1000.5000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.5000000000001
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.45,
+          "cap_hi": 1000.5,
+          "cap_how": "changed",
+          "cap_lo": 1000.4,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000005",
+          "mono_after": 1000.5,
+          "mono_before": 1000.5,
+          "pc_after": 1000.5000000000001,
+          "pc_before": 1000.5000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.5000000000001
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.45,
+          "cap_hi": 1000.5,
+          "cap_how": "changed",
+          "cap_lo": 1000.4,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000005",
+          "mono_after": 1000.5,
+          "mono_before": 1000.5,
+          "pc_after": 1000.5000000000001,
+          "pc_before": 1000.5000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.5000000000001
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.45,
+          "cap_hi": 1000.5,
+          "cap_how": "changed",
+          "cap_lo": 1000.4,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000005",
+          "mono_after": 1000.5,
+          "mono_before": 1000.5,
+          "pc_after": 1000.5000000000001,
+          "pc_before": 1000.5000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.5000000000001
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.45,
+          "cap_hi": 1000.5,
+          "cap_how": "changed",
+          "cap_lo": 1000.4,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000005",
+          "mono_after": 1000.5,
+          "mono_before": 1000.5,
+          "pc_after": 1000.5000000000001,
+          "pc_before": 1000.5000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.5000000000001
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.5,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.5,
+        "pc_before": 1000.5,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 5,
+      "t": 1000.5
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.55,
+          "cap_hi": 1000.6,
+          "cap_how": "changed",
+          "cap_lo": 1000.5,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000006",
+          "mono_after": 1000.6,
+          "mono_before": 1000.6,
+          "pc_after": 1000.6000000000001,
+          "pc_before": 1000.6000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.6000000000001
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.55,
+          "cap_hi": 1000.6,
+          "cap_how": "changed",
+          "cap_lo": 1000.5,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000006",
+          "mono_after": 1000.6,
+          "mono_before": 1000.6,
+          "pc_after": 1000.6000000000001,
+          "pc_before": 1000.6000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.6000000000001
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.55,
+          "cap_hi": 1000.6,
+          "cap_how": "changed",
+          "cap_lo": 1000.5,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000006",
+          "mono_after": 1000.6,
+          "mono_before": 1000.6,
+          "pc_after": 1000.6000000000001,
+          "pc_before": 1000.6000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.6000000000001
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.55,
+          "cap_hi": 1000.6,
+          "cap_how": "changed",
+          "cap_lo": 1000.5,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000006",
+          "mono_after": 1000.6,
+          "mono_before": 1000.6,
+          "pc_after": 1000.6000000000001,
+          "pc_before": 1000.6000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.6000000000001
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.55,
+          "cap_hi": 1000.6,
+          "cap_how": "changed",
+          "cap_lo": 1000.5,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000006",
+          "mono_after": 1000.6,
+          "mono_before": 1000.6,
+          "pc_after": 1000.6000000000001,
+          "pc_before": 1000.6000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.6000000000001
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.55,
+          "cap_hi": 1000.6,
+          "cap_how": "changed",
+          "cap_lo": 1000.5,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000006",
+          "mono_after": 1000.6,
+          "mono_before": 1000.6,
+          "pc_after": 1000.6000000000001,
+          "pc_before": 1000.6000000000001,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.6000000000001
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.6,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.6,
+        "pc_before": 1000.6,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 6,
+      "t": 1000.6
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.65,
+          "cap_hi": 1000.7,
+          "cap_how": "changed",
+          "cap_lo": 1000.6,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000007",
+          "mono_after": 1000.7,
+          "mono_before": 1000.7,
+          "pc_after": 1000.7000000000002,
+          "pc_before": 1000.7000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.7000000000002
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.65,
+          "cap_hi": 1000.7,
+          "cap_how": "changed",
+          "cap_lo": 1000.6,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000007",
+          "mono_after": 1000.7,
+          "mono_before": 1000.7,
+          "pc_after": 1000.7000000000002,
+          "pc_before": 1000.7000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.7000000000002
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.65,
+          "cap_hi": 1000.7,
+          "cap_how": "changed",
+          "cap_lo": 1000.6,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000007",
+          "mono_after": 1000.7,
+          "mono_before": 1000.7,
+          "pc_after": 1000.7000000000002,
+          "pc_before": 1000.7000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.7000000000002
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.65,
+          "cap_hi": 1000.7,
+          "cap_how": "changed",
+          "cap_lo": 1000.6,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000007",
+          "mono_after": 1000.7,
+          "mono_before": 1000.7,
+          "pc_after": 1000.7000000000002,
+          "pc_before": 1000.7000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.7000000000002
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.65,
+          "cap_hi": 1000.7,
+          "cap_how": "changed",
+          "cap_lo": 1000.6,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000007",
+          "mono_after": 1000.7,
+          "mono_before": 1000.7,
+          "pc_after": 1000.7000000000002,
+          "pc_before": 1000.7000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.7000000000002
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.65,
+          "cap_hi": 1000.7,
+          "cap_how": "changed",
+          "cap_lo": 1000.6,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000007",
+          "mono_after": 1000.7,
+          "mono_before": 1000.7,
+          "pc_after": 1000.7000000000002,
+          "pc_before": 1000.7000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.7000000000002
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.7,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.7,
+        "pc_before": 1000.7,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 7,
+      "t": 1000.7
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.75,
+          "cap_hi": 1000.8,
+          "cap_how": "changed",
+          "cap_lo": 1000.7,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000008",
+          "mono_after": 1000.8,
+          "mono_before": 1000.8,
+          "pc_after": 1000.8000000000002,
+          "pc_before": 1000.8000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.8000000000002
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.75,
+          "cap_hi": 1000.8,
+          "cap_how": "changed",
+          "cap_lo": 1000.7,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000008",
+          "mono_after": 1000.8,
+          "mono_before": 1000.8,
+          "pc_after": 1000.8000000000002,
+          "pc_before": 1000.8000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.8000000000002
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.75,
+          "cap_hi": 1000.8,
+          "cap_how": "changed",
+          "cap_lo": 1000.7,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000008",
+          "mono_after": 1000.8,
+          "mono_before": 1000.8,
+          "pc_after": 1000.8000000000002,
+          "pc_before": 1000.8000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.8000000000002
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.75,
+          "cap_hi": 1000.8,
+          "cap_how": "changed",
+          "cap_lo": 1000.7,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000008",
+          "mono_after": 1000.8,
+          "mono_before": 1000.8,
+          "pc_after": 1000.8000000000002,
+          "pc_before": 1000.8000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.8000000000002
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.75,
+          "cap_hi": 1000.8,
+          "cap_how": "changed",
+          "cap_lo": 1000.7,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000008",
+          "mono_after": 1000.8,
+          "mono_before": 1000.8,
+          "pc_after": 1000.8000000000002,
+          "pc_before": 1000.8000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.8000000000002
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.75,
+          "cap_hi": 1000.8,
+          "cap_how": "changed",
+          "cap_lo": 1000.7,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000008",
+          "mono_after": 1000.8,
+          "mono_before": 1000.8,
+          "pc_after": 1000.8000000000002,
+          "pc_before": 1000.8000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.8000000000002
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.8,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.8,
+        "pc_before": 1000.8,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 8,
+      "t": 1000.8
+    },
+    {
+      "cams": {
+        "main": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.85,
+          "cap_hi": 1000.9,
+          "cap_how": "changed",
+          "cap_lo": 1000.8,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "main",
+          "file_stem": "000009",
+          "mono_after": 1000.9,
+          "mono_before": 1000.9,
+          "pc_after": 1000.9000000000002,
+          "pc_before": 1000.9000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.9000000000002
+        },
+        "main_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.85,
+          "cap_hi": 1000.9,
+          "cap_how": "changed",
+          "cap_lo": 1000.8,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "main_depth",
+          "file_stem": "000009",
+          "mono_after": 1000.9,
+          "mono_before": 1000.9,
+          "pc_after": 1000.9000000000002,
+          "pc_before": 1000.9000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.9000000000002
+        },
+        "rear": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.85,
+          "cap_hi": 1000.9,
+          "cap_how": "changed",
+          "cap_lo": 1000.8,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "rear",
+          "file_stem": "000009",
+          "mono_after": 1000.9,
+          "mono_before": 1000.9,
+          "pc_after": 1000.9000000000002,
+          "pc_before": 1000.9000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.9000000000002
+        },
+        "rear_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.85,
+          "cap_hi": 1000.9,
+          "cap_how": "changed",
+          "cap_lo": 1000.8,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "rear_depth",
+          "file_stem": "000009",
+          "mono_after": 1000.9,
+          "mono_before": 1000.9,
+          "pc_after": 1000.9000000000002,
+          "pc_before": 1000.9000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.9000000000002
+        },
+        "wide": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.85,
+          "cap_hi": 1000.9,
+          "cap_how": "changed",
+          "cap_lo": 1000.8,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint8",
+          "file_cam": "wide",
+          "file_stem": "000009",
+          "mono_after": 1000.9,
+          "mono_before": 1000.9,
+          "pc_after": 1000.9000000000002,
+          "pc_before": 1000.9000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8,
+            3
+          ],
+          "t": 1000.9000000000002
+        },
+        "wide_depth": {
+          "call_s": 0.0,
+          "cap_clock": "perf",
+          "cap_est": 1000.85,
+          "cap_hi": 1000.9,
+          "cap_how": "changed",
+          "cap_lo": 1000.8,
+          "cap_unc_s": 0.05,
+          "dt_s": 0.1,
+          "dtype": "uint16",
+          "file_cam": "wide_depth",
+          "file_stem": "000009",
+          "mono_after": 1000.9,
+          "mono_before": 1000.9,
+          "pc_after": 1000.9000000000002,
+          "pc_before": 1000.9000000000002,
+          "sensor_t": null,
+          "shape": [
+            8,
+            8
+          ],
+          "t": 1000.9000000000002
+        }
+      },
+      "capture": {
+        "brake": 0.0,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "driver": "beamng_ai",
+        "dt_s": 0.1,
+        "gt": "gt.jsonl",
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "speed_mps": 8.0,
+        "steer": 0.15,
+        "t": 1000.9,
+        "throttle": 0.4,
+        "yaw_rate": 0.0
+      },
+      "dt_s": 0.1,
+      "ego": {
+        "damage": null,
+        "dir": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "pc_after": 1000.9,
+        "pc_before": 1000.9,
+        "pos": [
+          0.4,
+          12.0,
+          0.5
+        ],
+        "sim_t": null,
+        "speed_mps": 8.0,
+        "up": null,
+        "vel": [
+          0.0,
+          8.0,
+          0.0
+        ],
+        "x": 0.4,
+        "y": 12.0,
+        "yaw_rate": 0.0
+      },
+      "i": 9,
+      "t": 1000.9
+    }
+  ]
+}

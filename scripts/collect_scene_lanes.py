@@ -3234,16 +3234,28 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 stepper.engage()  # after the car settled; a no-op while already paused
             tick_mark = time.monotonic()
             ticks.start(tick_mark)
+            # After warmup, fetch only the cameras this tick will write.
+            # Peek one tick period ahead so the poll set is a superset of
+            # what tick() takes *after* poll/settle (main's write contract).
+            # Peeking at pre-poll now misses 10 Hz cams when poll_s is more
+            # than about 1/3 of the period (live 40-80 ms; --stepped settle
+            # sleeps). tick() below uses a fresh time.monotonic(), not a
+            # frozen pre-poll stamp and not perf_counter.
+            if cams_ready:
+                due_ids = cam_sched.peek(time.monotonic() + 0.1, list(cams))
+                poll_cams = {cid: cams[cid] for cid in due_ids if cid in cams}
+            else:
+                poll_cams = cams
             try:
                 if stepper is not None:
                     frames, stamps, cam_reasons, settle_info = settle_frames(
-                        lambda: _poll_cameras(cams), stepper.sig, sleep=time.sleep, now=time.monotonic,
+                        lambda: _poll_cameras(poll_cams), stepper.sig, sleep=time.sleep, now=time.monotonic,
                         max_reads=stepper.max_reads, gap_s=stepper.gap_s,
                     )
                     stepper.note(settle_info)
                     stepper.mark_settled()
                 else:
-                    frames, stamps, cam_reasons = _poll_cameras(cams)
+                    frames, stamps, cam_reasons = _poll_cameras(poll_cams)
                 ticks.add("poll_s", time.monotonic() - tick_mark)
             except Exception as exc:
                 if not is_session_error(exc):

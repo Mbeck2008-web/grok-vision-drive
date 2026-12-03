@@ -37,7 +37,7 @@ TRAFFIC_CAR = {"name": "gvd_traffic_0", "pos": [0.4, 40.0, 0.5], "vel": [0.0, 9.
 # The fake session does not connect the scenetree car, so Electrics stays masked.
 # Recorder v2 actor fields: heading from dir; no id/OOBB from the fake chunk, so null dims.
 TRAFFIC_ROW = {
-    "name": "gvd_traffic_0", "id": None, **{k: TRAFFIC_CAR[k] for k in ("pos", "vel", "dir")},
+    "name": "gvd_traffic_0", "id": None, **{k: TRAFFIC_CAR[k] for k in ("pos", "vel", "dir")}, "up": None,
     "heading_rad": math.pi / 2.0, "length_m": None, "width_m": None, "height_m": None,
     "dims_source": None, "brake_lights": None,
 }
@@ -288,7 +288,9 @@ def _wire_run(every: int, fail: bool, version: object) -> dict:
     probes = sum(k.count("probe") for k in kinds)
     traffic = sum(k.count("traffic") for k in kinds)
     counts = (ticks, vehicle.polls, probes, vehicle.probes, traffic, bng.traffic_calls)
-    assert ticks == vehicle.polls and probes == vehicle.probes and traffic == bng.traffic_calls == 1, counts
+    # Pipelined: the traffic read rides every tick's poll frame (traffic_pose); else the 2 Hz read only.
+    want_traffic = ticks if collect._beamngpy_pipeline_ok(version) else 1
+    assert ticks == vehicle.polls and probes == vehicle.probes and traffic == bng.traffic_calls == want_traffic, counts
     assert probes == (ticks + every - 1) // every, (probes, ticks)
     tick_frames = [k for k in kinds if {"poll", "probe", "traffic"} & set(k)]
     own_waits = sum(1 for k in tick_frames if "poll" not in k)
@@ -337,7 +339,8 @@ def check_pipeline_version_gate() -> None:
 
 def check_ctl_null_counts() -> None:
     """collect.json and one end-of-run line count probe and traffic replies that came back null."""
-    cases = (("1.36", 1, False, 0, 0), ("1.36", 1, True, 4, 1), (None, 1, True, 4, 1), ("1.36", 2, False, 0, 0))
+    # traffic_null counts every failed read: 4 per-tick reads on 1.36, the one 2 Hz read otherwise.
+    cases = (("1.36", 1, False, 0, 0), ("1.36", 1, True, 4, 4), (None, 1, True, 4, 1), ("1.36", 2, False, 0, 0))
     for version, every, fail, probe_null, traffic_null in cases:
         r = _wire_run(every, fail, version)
         want = {"pipelined": version == "1.36", "probes": r["probes"], "probe_null": probe_null,

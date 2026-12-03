@@ -13,7 +13,9 @@ for after the IQU45 check shows the field stays null.
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -309,3 +311,42 @@ def with_brake_lights(
         # Every parsed field rides along (id, heading, dims from recorder v2).
         out.append({**car, "name": name, "brake_lights": _brake_lights_for(name, handles)})
     return out
+
+
+TRAFFIC_POSE_KEYS = (
+    "id", "name", "pos", "dir", "up", "heading_rad", "length_m", "width_m", "height_m", "dims_source",
+)
+
+
+def traffic_pose_labels(
+    cars: list[dict[str, Any]] | None,
+    stamps: Mapping[str, Any] | None,
+    cams: Iterable[str] | None,
+    read_pc: tuple[float, float] | list[float] | None = None,
+) -> dict[str, Any] | None:
+    """One row's traffic labels: each car's id, pose and size, stamped with the row's frame ``cap_est``.
+
+    ``cars`` is ``control_log.parse_traffic`` output read in this tick's poll; ``None`` (no read
+    this tick, or a failed one) stays ``None``: unknown, never an empty road. ``[]`` is no cars.
+    ``ts`` is ``cap_est`` of the row's ``main`` camera, else of the first camera in ``cams`` (the
+    cameras written in this row) that has one; ``ts_cam`` / ``ts_clock`` name which and on what
+    clock. ``read_pc`` is the perf_counter window of the poll that read the cars.
+    """
+    if cars is None:
+        return None
+    ts = ts_cam = ts_clock = None
+    stamps = stamps if isinstance(stamps, Mapping) else {}
+    order = list(cams or [])
+    for cid in (["main"] if "main" in order else []) + order:
+        stamp = stamps.get(cid)
+        est = stamp.get("cap_est") if isinstance(stamp, Mapping) else None
+        if isinstance(est, (int, float)) and not isinstance(est, bool) and math.isfinite(est):
+            ts, ts_cam, ts_clock = est, str(cid), stamp.get("cap_clock")
+            break
+    return {
+        "ts": ts,
+        "ts_cam": ts_cam,
+        "ts_clock": ts_clock,
+        "read_pc": None if read_pc is None else [float(read_pc[0]), float(read_pc[1])],
+        "cars": [{k: car.get(k) for k in TRAFFIC_POSE_KEYS} for car in cars if isinstance(car, dict)],
+    }

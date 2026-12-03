@@ -206,8 +206,9 @@ def check_impact_watch() -> None:
             hits.append((i, round(got, 1), watch.pre_window()))
         watch.note_row(t, i)
     # 14 -> 9 m/s in 0.1 s is 50 m/s^2. 15 -> 14.5 (5 m/s^2) is braking, not an impact.
-    # 8 -> 0.2 a tick later is inside the 2 s debounce.
-    assert [h[0] for h in hits] == [41], hits
+    # 8 -> 0.2 two ticks later is near a stop: it confirms the 14 -> 9 drop.
+    # The 9 m/s tick (41) is the hard decel; the stop at 0.2 (43) confirms it. The run-up counts from 41.
+    assert [h[0] for h in hits] == [43], hits
     assert hits[0][1] == 50.0
     pre_t, pre_i = hits[0][2]
     assert pre_i == 41 - int(round(PRE_IMPACT_S / 0.1)), hits  # first row inside the 3 s run-up
@@ -219,10 +220,10 @@ def check_impact_watch() -> None:
     assert gap.update(1.0, 0.0) is None and not gap.open
     # Driving on after an impact closes it.
     on = ImpactWatch()
-    on.update(0.1, 12.0)
-    assert on.update(0.1, 9.0) is not None
+    on.update(0.1, 12.0, damage=0.0)
+    assert on.update(0.1, 9.0, damage=20.0) is not None  # damage rose on the drop
     for _ in range(85):
-        on.update(0.1, 9.0)
+        on.update(0.1, 9.0, damage=20.0)
     assert on.drove_off() and not on.should_respawn()
     on.close()
     assert not on.open

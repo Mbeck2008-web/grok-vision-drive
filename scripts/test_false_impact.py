@@ -57,8 +57,10 @@ def check_real_impacts() -> None:
     dmg = [0.0] * 12 + [40.0] * 19
     assert _replay(trace, dmg) == [(12, 50.0, "damage")]
     # Damage after the window is not tied to the bump.
-    late = [0.0] * (11 + int(IMPACT_CONFIRM_S / DT) + 2) + [40.0] * 10
-    assert _replay(trace + [8.0] * 10, late[: len(trace) + 10]) == []
+    longer = trace + [8.0] * 10
+    first_late = 10 + int(IMPACT_CONFIRM_S / DT) + 2
+    late = [0.0] * first_late + [40.0] * (len(longer) - first_late)
+    assert _replay(longer, late) == []
     # Hard decel into a stop in one tick, damage unread.
     assert _replay([14.0] * 10 + [0.4] + [0.0] * 10) == [(10, 136.0, "near_stop")]
     # Sustained hard decel that ends in a near-stop, no damage reading.
@@ -72,16 +74,17 @@ def check_runup_anchor() -> None:
     # The run-up is counted from the hard-decel tick, not from the later confirmation.
     watch = ImpactWatch()
     hit = None
-    for k in range(40):
+    for k in range(60):
         watch.note_row(100.0 + DT * k, k)
-        speed = 12.0 if k < 20 else (6.0 if k == 20 else (3.0 if k == 21 else 0.2))
+        speed = 12.0 if k < 50 else (6.0 if k == 50 else (3.0 if k == 51 else 0.2))
         got = watch.update(DT, speed)
         if got is not None:
             hit = (k, watch.pre_window())
             break
-    assert hit is not None and hit[0] == 22, hit
+    assert hit is not None and hit[0] == 52, hit
     _t0, i0 = hit[1]
-    assert i0 == 20 - int(round(PRE_IMPACT_S / DT)) + 1 or i0 == 0, hit
+    # Hard decel on tick 50 (clock 5.1 s): the first row inside 3 s is row 21, not row 23 (3 s before the stop).
+    assert i0 == 21, hit
     print("run-up anchored at the hard-decel tick OK")
 
 

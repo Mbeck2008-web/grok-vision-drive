@@ -304,17 +304,93 @@ def _write_link_atomic(folder: Path, payload: str) -> None:
     tmp = folder / "gvd_link.json.tmp"
     tmp.write_text(payload, encoding="utf-8")
     _stamp_file(tmp)
-    for attempt in range(LINK_REPLACE_ATTEMPTS):
-        try:
-            os.replace(tmp, folder / "gvd_link.json")
-            return
-        except PermissionError:
-            if attempt + 1 >= LINK_REPLACE_ATTEMPTS:
-                raise
-            time.sleep(0.001)
+    _replace_locked(tmp, folder / "gvd_link.json")
 
 
 LINK_REPLACE_ATTEMPTS = 50
+LINK_REPLACE_SLEEP_S = 0.001
+
+
+def _replace_locked(src: Path | str, dst: Path | str) -> None:
+    """os.replace with a bounded PermissionError retry (Windows sharing violation).
+
+    Needed for a *live* reader: _write_clock cannot wait the supervisor out,
+    because gvd_echo_clock_child must keep polling echo_clock.json
+    (Path.read_text at scripts/gvd_echo_clock_child.py:34). Waiting is not
+    enough here. Same policy as the original gvd_link writer. Log each retry;
+    re-raise if still held after LINK_REPLACE_ATTEMPTS (~50 ms).
+    """
+    src_s, dst_s = os.fspath(src), os.fspath(dst)
+    for attempt in range(LINK_REPLACE_ATTEMPTS):
+        try:
+            os.replace(src_s, dst_s)
+        except PermissionError:
+            if attempt + 1 >= LINK_REPLACE_ATTEMPTS:
+                raise
+            time.sleep(LINK_REPLACE_SLEEP_S)
+            continue
+        if attempt:
+            print(
+                f"  retried os.replace({src_s} -> {dst_s}) after {attempt} PermissionError(s)",
+                flush=True,
+            )
+        return
+
+
+def _unlink_locked(path: Path, *, missing_ok: bool = False) -> None:
+    """Unlink after the supervisor child has exited, with a short PermissionError retry.
+
+    _kill_supervisor confirms proc.poll() is not None before _run_supervisor
+    returns. IQU45 still failed ego unlink after the old kill+wait (which
+    swallowed TimeoutExpired and did not check the exit). Windows can hold a
+    share lock for a beat after exit (actuate.py:156 / paths.py:288 were the
+    last readers). Retry is only for that lag, and only after a confirmed
+    exit. Log each retry; re-raise if still held.
+    """
+    for attempt in range(LINK_REPLACE_ATTEMPTS):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            if missing_ok or attempt:
+                return
+            raise
+        except PermissionError:
+            if attempt + 1 >= LINK_REPLACE_ATTEMPTS:
+                raise
+            time.sleep(LINK_REPLACE_SLEEP_S)
+            continue
+        if attempt:
+            print(
+                f"  retried unlink({path}) after {attempt} PermissionError(s)",
+                flush=True,
+            )
+        return
+
+
+def _write_clock(clock_file: Path, t: float) -> None:
+    """Publish the fake-mod echo clock via tmp + os.replace (same shape as gvd_link)."""
+    tmp = clock_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"t": t}), encoding="utf-8")
+    _replace_locked(tmp, clock_file)
+
+
+def _kill_supervisor(proc: subprocess.Popen) -> None:
+    """SIGKILL and wait until the child has actually exited.
+
+    Do not replace or unlink bus files (or the echo-clock dir) while it may
+    still be alive. A timed-out wait is retried once; if poll() is still
+    None, raise.
+    """
+    proc.kill()  # SIGKILL: the child's `finally` stop never runs, so the last tick's files survive
+    for _ in range(2):
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            continue
+        break
+    if proc.poll() is None:
+        raise AssertionError("run_vision still running after SIGKILL + 10s wait")
 
 
 # The fake mod plays gvd_main's meaning of echo_seq: its own counter, +1 per echo written
@@ -572,31 +648,23 @@ def _run_supervisor(
     clock_file = Path(clock_dir) / "echo_clock.json" if clock_dir else None
     mod_t = 0.0
 
-    def _write_clock(t: float) -> None:
-        tmp = clock_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"t": t}), encoding="utf-8")
-        os.replace(tmp, clock_file)
+    def _write_clock_tick(t: float) -> None:
+        _write_clock(clock_file, t)
 
     if clock_file is not None:
-        _write_clock(mod_t)
+        _write_clock_tick(mod_t)
         env["GVD_TEST_ECHO_CLOCK_FILE"] = str(clock_file)
     _touch_lua_bus()
     # A previous run's command / state must not be read as this run's (the mod would hold and
     # echo an old command; the latch would take an old refusal).
     for stale in (cmd_path(), state_path()):
-        try:
-            stale.unlink()
-        except FileNotFoundError:
-            pass
+        _unlink_locked(stale, missing_ok=True)
     # Alt+G comes after this supervisor is up, never before it: a latch already on at spawn
     # belongs to a previous session. A caller's engage:true is held off the bus until this
     # supervisor's first tick, then written fresh (the player's press).
     engage_after_start = _read_json(engage_path()).get("engaged") is True
     if engage_after_start:
-        try:
-            engage_path().unlink()
-        except FileNotFoundError:
-            pass
+        _unlink_locked(engage_path(), missing_ok=True)
     t_spawn = time.time()  # wall: compared with the files' own stamps
     m_spawn = time.monotonic()  # monotonic: every deadline and window below
     # Never PIPE. A full pipe freezes the supervisor (engaged, cmd_json_pending), and
@@ -650,7 +718,7 @@ def _run_supervisor(
         next_echo = max(next_echo + FAKE_ECHO_PERIOD_S, mnow + FAKE_ECHO_PERIOD_S / 2)
         if clock_file is not None:
             mod_t += FAKE_ECHO_PERIOD_S  # one echo = one mod echo period, however late it is
-            _write_clock(mod_t)
+            _write_clock_tick(mod_t)
         if held_cmd is None:
             # The mod echoes at 10 Hz whether or not a command has arrived yet: the car's
             # speed with nothing applied (applied_seq 0, not applying). The old harness only
@@ -828,17 +896,16 @@ def _run_supervisor(
                     pass
             time.sleep(0.01)
     finally:
-        proc.kill()  # SIGKILL: the `finally` stop never runs, so the last tick's files survive for assertions
         try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        if clock_dir is not None:
-            shutil.rmtree(clock_dir, ignore_errors=True)
-        out_fh.close()
-        if report is not None:
-            report["stdout"] = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
-        shutil.rmtree(out_dir, ignore_errors=True)
+            _kill_supervisor(proc)
+        finally:
+            if clock_dir is not None:
+                shutil.rmtree(clock_dir, ignore_errors=True)
+            if not out_fh.closed:
+                out_fh.close()
+            if report is not None:
+                report["stdout"] = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
+            shutil.rmtree(out_dir, ignore_errors=True)
     return latched if latched is not None else loose
 
 
@@ -870,8 +937,7 @@ def check_run_vision_e2e() -> None:
     assert cmd["engaged"] is True and cmd["brake"] == 1.0 and cmd["throttle"] == 0.0 and cmd["reason"] == "preview_blocked", cmd
 
     # No echo this session: --force-engage refuses with ego_unknown, thr 0 / brk 0 (#125).
-    if ego_path().exists():
-        ego_path().unlink()
+    _unlink_locked(ego_path(), missing_ok=True)
     _run_supervisor(["--force-engage"], seconds=2.0)
     cmd = json.loads(cmd_path().read_text(encoding="utf-8"))
     assert cmd["engaged"] is False and cmd["brake"] == 0.0 and cmd["throttle"] == 0.0 and cmd["reason"] == "ego_unknown", cmd
@@ -902,7 +968,7 @@ def check_run_vision_e2e() -> None:
     assert st.get("path_debug_preview") is True, st.get("path_debug_preview")
 
     write_engage_flag(False)
-    ego_path().unlink()
+    _unlink_locked(ego_path(), missing_ok=True)
 
 
 def check_synthetic_lanes_drive() -> None:
@@ -1035,6 +1101,130 @@ def _ffb_chatter_keeps_driving(step_sleep_s: float = 0.0) -> None:
     assert st["cmd_applied"] is True and st["cmd_reason"] == "cmd_json_applied", st["cmd_reason"]
 
 
+
+def check_winlock_retry() -> None:
+    """Bounded PermissionError retry for _write_clock and post-exit _unlink_locked.
+
+    Monkeypatches os.replace / Path.unlink (and records time.sleep without
+    waiting) the same way check_link_writer_replace_retries pins gvd_link.
+    One PermissionError then success must land; a persistent hold re-raises
+    after exactly LINK_REPLACE_ATTEMPTS; any other OSError is not retried.
+    """
+    attempts = LINK_REPLACE_ATTEMPTS
+
+    def _run_replace(replace_fn):
+        calls = {"n": 0}
+        sleeps: list[float] = []
+        folder = Path(tempfile.mkdtemp(prefix="gvd-m6-winlock-"))
+        clock = folder / "echo_clock.json"
+        clock.write_text(json.dumps({"t": 0.0}), encoding="utf-8")
+        real_replace, real_sleep = os.replace, time.sleep
+
+        def counting(src, dst, *args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] > attempts:
+                raise RuntimeError(f"replace continued past {attempts} attempts")
+            return replace_fn(calls["n"], src, dst, *args, **kwargs)
+
+        os.replace = counting  # type: ignore[method-assign]
+        time.sleep = lambda s: sleeps.append(s)  # type: ignore[assignment]
+        try:
+            try:
+                _write_clock(clock, 1.25)
+                exc = None
+            except BaseException as err:  # noqa: BLE001 - the check records the error
+                exc = err
+        finally:
+            os.replace = real_replace  # type: ignore[method-assign]
+            time.sleep = real_sleep  # type: ignore[assignment]
+        return exc, calls["n"], sleeps, clock, folder
+
+    real_replace = os.replace
+
+    def pe_once(n, src, dst, *args, **kwargs):
+        if n == 1:
+            raise PermissionError("simulated lock")
+        return real_replace(src, dst, *args, **kwargs)
+
+    exc, n, sleeps, clock, folder = _run_replace(pe_once)
+    try:
+        assert exc is None, exc
+        assert n == 2, n
+        assert sleeps == [LINK_REPLACE_SLEEP_S], sleeps
+        assert json.loads(clock.read_text(encoding="utf-8"))["t"] == 1.25
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+    def always_pe(n, src, dst, *args, **kwargs):
+        raise PermissionError("simulated lock")
+
+    exc, n, sleeps, clock, folder = _run_replace(always_pe)
+    shutil.rmtree(folder, ignore_errors=True)
+    assert isinstance(exc, PermissionError), exc
+    assert n == attempts, n
+    assert sleeps == [LINK_REPLACE_SLEEP_S] * (attempts - 1), len(sleeps)
+
+    def boom(n, src, dst, *args, **kwargs):
+        raise OSError("not a permission error")
+
+    exc, n, sleeps, clock, folder = _run_replace(boom)
+    shutil.rmtree(folder, ignore_errors=True)
+    assert isinstance(exc, OSError) and not isinstance(exc, PermissionError), exc
+    assert n == 1 and sleeps == [], (n, sleeps)
+
+    # _unlink_locked: same contract, after a confirmed-exit lag.
+    folder = Path(tempfile.mkdtemp(prefix="gvd-m6-winlock-un-"))
+    ego = folder / "gvd_ego.json"
+    ego.write_text("{}", encoding="utf-8")
+    real_unlink, real_sleep = Path.unlink, time.sleep
+    calls = {"n": 0}
+
+    def pe_un(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("simulated lock")
+        return real_unlink(self, *args, **kwargs)
+
+    Path.unlink = pe_un  # type: ignore[method-assign]
+    time.sleep = lambda s: None  # type: ignore[assignment]
+    try:
+        _unlink_locked(ego)
+    finally:
+        Path.unlink = real_unlink  # type: ignore[method-assign]
+        time.sleep = real_sleep  # type: ignore[assignment]
+    assert not ego.exists()
+    assert calls["n"] == 2, calls["n"]
+    shutil.rmtree(folder, ignore_errors=True)
+
+    folder = Path(tempfile.mkdtemp(prefix="gvd-m6-winlock-un-"))
+    ego = folder / "gvd_ego.json"
+    ego.write_text("{}", encoding="utf-8")
+    calls["n"] = 0
+
+    def always_un(self, *args, **kwargs):
+        calls["n"] += 1
+        raise PermissionError("simulated lock")
+
+    Path.unlink = always_un  # type: ignore[method-assign]
+    time.sleep = lambda s: None  # type: ignore[assignment]
+    try:
+        try:
+            _unlink_locked(ego)
+            raised = False
+        except PermissionError:
+            raised = True
+    finally:
+        Path.unlink = real_unlink  # type: ignore[method-assign]
+        time.sleep = real_sleep  # type: ignore[assignment]
+    assert raised and calls["n"] == attempts, (raised, calls["n"])
+    shutil.rmtree(folder, ignore_errors=True)
+    print(
+        f"  winlock retry: 1 PermissionError then land, "
+        f"{attempts} exhausted re-raise, other OSError on attempt 1 OK",
+        flush=True,
+    )
+
+
 def check_ffb_override_live() -> None:
     """Whole loop with a wheel on the echo: chatter keeps driving, a real driver gets the car."""
     _ffb_chatter_keeps_driving()
@@ -1089,7 +1279,7 @@ def check_ffb_override_live() -> None:
     assert read_state()["override_cfg"] == want, read_state()["override_cfg"]
 
     write_engage_flag(False)
-    ego_path().unlink()
+    _unlink_locked(ego_path(), missing_ok=True)
 
 
 def check_ffb_override_live_slow_host() -> None:
@@ -1299,7 +1489,7 @@ def check_supervisor_clock_default() -> None:
         assert paths.bus_identity().note != "ok", paths.bus_identity().note
         actuate.write_bot_engage(False, mtime=fc.now)
         write_engage_flag(False)
-        ego_path().unlink()
+        _unlink_locked(ego_path(), missing_ok=True)
 
     # 8. Nothing in python/ reads a test-clock env var or patches `time`.
     for path in (ROOT / "python").rglob("*.py"):
@@ -1399,7 +1589,7 @@ def check_echo_outdated_refuses_engage() -> None:
     # No silent fallback: nothing was judged on the old filter path while it was refused.
     assert snap["state"].get("disengage_reason") in ("lua_echo_outdated", "not_engaged"), snap["state"]
     write_engage_flag(False)
-    ego_path().unlink()
+    _unlink_locked(ego_path(), missing_ok=True)
 
 
 def check_echo_stale_disengages() -> None:
@@ -1433,7 +1623,7 @@ def check_echo_stale_disengages() -> None:
     print(f"  echo_stale {after * 1000.0:.0f} ms after the last advancing echo{seen}")
     assert 0.0 < after < 1.5, f"echo_stale took {after:.2f}s after the echo froze"
     write_engage_flag(False)
-    ego_path().unlink()
+    _unlink_locked(ego_path(), missing_ok=True)
 
 
 def check_echo_old_mod_version_refused() -> None:
@@ -1465,7 +1655,7 @@ def check_echo_old_mod_version_refused() -> None:
     msg = str(refusal.get("line", ""))
     assert "mod 1.7.12" in msg and f"mod {MIN_MOD_VERSION} or newer is required" in msg, msg
     write_engage_flag(False)
-    ego_path().unlink()
+    _unlink_locked(ego_path(), missing_ok=True)
 
 
 CMD_BLIND_S = (1.2, 2.4)  # commands stop reaching the mod in this window (seconds after start)
@@ -1525,7 +1715,7 @@ def check_echo_cmd_blind_not_stale() -> None:
     assert eng.get("engaged") is True, eng
     assert (st.get("echo") or {}).get("status") in ("fresh", "repeat"), st.get("echo")
     write_engage_flag(False)
-    ego_path().unlink()
+    _unlink_locked(ego_path(), missing_ok=True)
 
 
 def _pct(values: list[float], q: float) -> float | None:
@@ -1571,8 +1761,7 @@ def check_supervisor_tick_latency_report() -> None:
     finally:
         with contextlib.suppress(Exception):
             write_engage_flag(False)
-        with contextlib.suppress(FileNotFoundError):
-            ego_path().unlink()
+        _unlink_locked(ego_path(), missing_ok=True)
 
 
 def check_lua_harness() -> None:
@@ -1722,6 +1911,7 @@ def main() -> None:
         check_lua_harness,
         check_run_vision_e2e,
         check_synthetic_lanes_drive,
+        check_winlock_retry,
         check_ffb_override_live,
         check_ffb_override_live_slow_host,
         check_echo_gate_clock_default,

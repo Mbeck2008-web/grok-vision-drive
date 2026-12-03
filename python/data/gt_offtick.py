@@ -96,6 +96,7 @@ class GtJob:
     cap_est: float | None = None
     stamp: dict[str, Any] | None = None
     nbytes: int = 0
+    drop_reason: str | None = None
 
 
 def snapshot_nbytes(raw: dict[str, Any] | None) -> int:
@@ -180,6 +181,8 @@ class TrainGtOfftick:
         self.enqueued = 0
         self.labeled = 0
         self.dropped = 0
+        self.dropped_job_cap = 0
+        self.dropped_byte_cap = 0
         self.failed = 0
         self.peak = 0
         self._closed = False
@@ -201,6 +204,8 @@ class TrainGtOfftick:
                 "gt_enqueued": int(self.enqueued),
                 "gt_labeled": int(self.labeled),
                 "gt_dropped": int(self.dropped),
+                "gt_dropped_job_cap": int(self.dropped_job_cap),
+                "gt_dropped_byte_cap": int(self.dropped_byte_cap),
                 "gt_failed": int(self.failed),
             }
 
@@ -209,8 +214,20 @@ class TrainGtOfftick:
         nbytes = int(job.nbytes or snapshot_nbytes(job.raw))
         job.nbytes = nbytes
         with self._lock:
-            if self._closed or self._queued >= self.max_depth or self._bytes + nbytes > self.max_bytes:
+            if self._closed:
+                reason = "closed"
+            elif self._queued >= self.max_depth:
+                reason = "job_cap"
+            elif self._bytes + nbytes > self.max_bytes:
+                reason = "byte_cap"
+            else:
+                reason = None
+            if reason is not None:
                 self.dropped += 1
+                if reason == "job_cap":
+                    self.dropped_job_cap += 1
+                elif reason == "byte_cap":
+                    self.dropped_byte_cap += 1
                 accepted = False
             else:
                 self._queued += 1
@@ -219,6 +236,7 @@ class TrainGtOfftick:
                 self.peak = max(self.peak, self._queued)
                 accepted = True
         if not accepted:
+            job.drop_reason = reason
             if self.on_drop is not None:
                 try:
                     self.on_drop(job)
@@ -233,6 +251,8 @@ class TrainGtOfftick:
                 self._bytes = max(0, self._bytes - nbytes)
                 self.enqueued = max(0, self.enqueued - 1)
                 self.dropped += 1
+                self.dropped_job_cap += 1
+            job.drop_reason = "job_cap"
             if self.on_drop is not None:
                 try:
                     self.on_drop(job)

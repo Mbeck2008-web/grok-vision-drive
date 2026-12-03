@@ -74,6 +74,8 @@ class RawWriteQueue:
         self._gt_ready: dict[int, dict[str, Any]] = {}
         self._gt_stamps: dict[int, dict[str, Any]] = {}
         self._gt_dropped: dict[int, set[str]] = {}
+        self._gt_drop_reasons: dict[int, dict[str, str]] = {}
+        self._gt_drop_counts: dict[int, dict[str, int]] = {}
         nworkers = max(1, int(workers))
         self._nworkers = nworkers
         self._threads = [
@@ -122,14 +124,16 @@ class RawWriteQueue:
                 self._gt_ready[seq] = {}
                 self._gt_stamps[seq] = {}
                 self._gt_dropped[seq] = set()
+                self._gt_drop_reasons[seq] = {}
         if jobs:
             self._ensure_gt()
             for job in jobs:
                 job.seq = seq
                 if not self._gt.try_submit(job):
-                    self._mark_gt_resolved(seq, str(job.cam_id), dropped=True)
+                    reason = str(getattr(job, "drop_reason", None) or "job_cap")
+                    self._mark_gt_resolved(seq, str(job.cam_id), dropped=True, reason=reason)
                     print(
-                        f"collect drop train_gt queue full cam={job.cam_id} seq={seq}",
+                        f"collect drop train_gt queue full cam={job.cam_id} seq={seq} reason={reason}",
                         flush=True,
                     )
         self._q.put((seq, copied, kwargs, nbytes))
@@ -185,11 +189,22 @@ class RawWriteQueue:
             )
         self._mark_gt_resolved(int(job.seq), str(job.cam_id), dropped=False)
 
-    def _mark_gt_resolved(self, seq: int, cam_id: str, *, dropped: bool) -> None:
+    def _mark_gt_resolved(
+        self, seq: int, cam_id: str, *, dropped: bool, reason: str | None = None
+    ) -> None:
         with self._cv:
             self._gt_done.setdefault(int(seq), set()).add(str(cam_id))
             if dropped:
                 self._gt_dropped.setdefault(int(seq), set()).add(str(cam_id))
+                if reason:
+                    self._gt_drop_reasons.setdefault(int(seq), {})[str(cam_id)] = str(reason)
+                if self._gt is not None:
+                    st = self._gt.stats()
+                    self._gt_drop_counts[int(seq)] = {
+                        "gt_dropped_n": int(st.get("gt_dropped") or 0),
+                        "gt_dropped_job_cap": int(st.get("gt_dropped_job_cap") or 0),
+                        "gt_dropped_byte_cap": int(st.get("gt_dropped_byte_cap") or 0),
+                    }
             self._cv.notify_all()
 
     def _gt_complete(self, seq: int) -> bool:
@@ -198,7 +213,9 @@ class RawWriteQueue:
             return True
         return expect <= self._gt_done.get(int(seq), set())
 
-    def _wait_gt(self, seq: int) -> tuple[dict[str, Any], dict[str, Any], set[str]]:
+    def _wait_gt(
+        self, seq: int
+    ) -> tuple[dict[str, Any], dict[str, Any], set[str], dict[str, str], dict[str, int]]:
         """Block the encode thread (not the tick) until this seq's GT is resolved."""
         with self._cv:
             while not self._gt_complete(seq):
@@ -206,9 +223,11 @@ class RawWriteQueue:
             planes = dict(self._gt_ready.pop(int(seq), {}) or {})
             stamps = dict(self._gt_stamps.pop(int(seq), {}) or {})
             dropped = set(self._gt_dropped.pop(int(seq), set()) or set())
+            reasons = dict(self._gt_drop_reasons.pop(int(seq), {}) or {})
+            counts = dict(self._gt_drop_counts.pop(int(seq), {}) or {})
             self._gt_expect.pop(int(seq), None)
             self._gt_done.pop(int(seq), None)
-            return planes, stamps, dropped
+            return planes, stamps, dropped, reasons, counts
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -310,7 +329,7 @@ class RawWriteQueue:
         return report
 
     def _merge_gt(self, seq: int, payload: Any, kwargs: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
-        planes, stamps, dropped = self._wait_gt(int(seq))
+        planes, stamps, dropped, reasons, counts = self._wait_gt(int(seq))
         if planes:
             if self._encoded:
                 payload = list(payload or [])
@@ -325,8 +344,16 @@ class RawWriteQueue:
             ts.update(stamps)
             kwargs["timestamps"] = ts
         if dropped:
+            # Extend the existing gt_dropped_cams tag; do not invent a clip_qc
+            # mask reason (MASK_REASON_ORDER is driving-target QC, not train-gt).
             tags = dict(kwargs.get("tags") or {})
+            tags["gt_dropped"] = True
             tags["gt_dropped_cams"] = sorted(dropped)
+            if reasons:
+                tags["gt_dropped_reason"] = {str(k): str(v) for k, v in reasons.items()}
+            for key in ("gt_dropped_n", "gt_dropped_job_cap", "gt_dropped_byte_cap"):
+                if key in counts:
+                    tags[key] = int(counts[key])
             kwargs["tags"] = tags
         return payload, kwargs
 

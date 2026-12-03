@@ -2970,6 +2970,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         "enqueued": int(st.get("gt_enqueued") or 0),
                         "labeled": int(st.get("gt_labeled") or 0),
                         "dropped": int(st.get("gt_dropped") or 0),
+                        "dropped_job_cap": int(st.get("gt_dropped_job_cap") or 0),
+                        "dropped_byte_cap": int(st.get("gt_dropped_byte_cap") or 0),
                         "failed": int(st.get("gt_failed") or 0),
                     }
             if ego_width:

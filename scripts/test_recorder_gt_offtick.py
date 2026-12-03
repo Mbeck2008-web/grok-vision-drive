@@ -16,6 +16,10 @@ if the worker re-reads live buffers, if put blocks, or if drops are silent):
 4. Shutdown flush: a clean close writes every queued label.
 5. Byte cap: big frames drop on ``max_bytes`` before the job-count cap
    is reached (fails if try_submit ignores the byte cap).
+6. A frame whose GT was dropped is marked on the state row
+   (``gt_dropped``, ``gt_dropped_cams``, ``gt_dropped_reason``, running
+   counters) and is never emitted as labeled (no unpaired colour row
+   without the mark). Fails if drop marking is stripped.
 """
 from __future__ import annotations
 
@@ -418,6 +422,111 @@ def check_byte_cap_drops_before_job_count() -> None:
     )
 
 
+
+def _gt_row_status(row: dict, cam: str = "main") -> str:
+    """labeled / dropped / silent for one camera's train-gt on a state row."""
+    cams = row.get("cams") or {}
+    has_planes = f"{cam}_depth" in cams or f"{cam}_sem" in cams
+    marked = bool(row.get("gt_dropped")) and cam in (row.get("gt_dropped_cams") or [])
+    if has_planes and not marked:
+        return "labeled"
+    if (not has_planes) and marked:
+        return "dropped"
+    return "silent"
+
+
+def check_dropped_gt_row_is_marked_not_labeled() -> None:
+    """A dropped-GT colour row is marked and never looks labeled.
+
+    Covers both job_cap and byte_cap. A mutant that strips gt_dropped*
+    tags leaves an unpaired colour row (status=silent) and fails.
+    """
+    hold = threading.Event()
+    started = threading.Event()
+
+    def _run(cam, worker, attempts, reason):
+        hold.clear()
+        started.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            queue = RawWriteQueue(
+                RawFrameWriter(root, [{"id": "main"}]),
+                max_depth=32,
+                gt_worker=worker,
+            )
+            orig = queue._on_gt_result
+
+            def held(job, planes):
+                started.set()
+                hold.wait(5.0)
+                orig(job, planes)
+
+            worker.on_result = held
+            worker.on_fail = queue._on_gt_fail
+            buf = io.StringIO()
+            try:
+                with redirect_stdout(buf):
+                    assert _write_tick(queue, cam, 1)
+                    assert started.wait(2.0)
+                    for i in range(2, attempts + 1):
+                        assert _write_tick(queue, cam, i)
+                hold.set()
+                report = queue.close(timeout_s=10.0)
+            finally:
+                hold.set()
+                queue.close(timeout_s=10.0)
+                worker.close(timeout_s=5.0)
+            state = [
+                __import__("json").loads(line)
+                for line in (root / "state.jsonl").read_text().splitlines()
+                if line.strip()
+            ]
+            assert len(state) == attempts, (len(state), attempts, report)
+            dropped_rows = [r for r in state if _gt_row_status(r) != "labeled"]
+            assert dropped_rows, (report, [_gt_row_status(r) for r in state])
+            prev_n = 0
+            for row in dropped_rows:
+                status = _gt_row_status(row)
+                assert status == "dropped", (
+                    f"unpaired colour row passed as {status}: { {k: row.get(k) for k in ('gt_dropped','gt_dropped_cams','gt_dropped_reason','cams')} }"
+                )
+                assert "main" in row["cams"]
+                assert "main_depth" not in row["cams"] and "main_sem" not in row["cams"]
+                reasons = row.get("gt_dropped_reason") or {}
+                assert reasons.get("main") == reason, (reason, reasons, row)
+                n = int(row.get("gt_dropped_n") or 0)
+                assert n > prev_n, (prev_n, n, row)
+                prev_n = n
+                if reason == "job_cap":
+                    assert int(row.get("gt_dropped_job_cap") or 0) >= 1
+                else:
+                    assert int(row.get("gt_dropped_byte_cap") or 0) >= 1
+            text = buf.getvalue()
+            assert "collect drop train_gt queue full" in text
+            assert f"reason={reason}" in text, text
+            return report, dropped_rows
+
+    # job_cap: 2-deep worker, small frames, 6 attempts (2 labeled, 4 dropped).
+    cam = _LiveCam()
+    worker = TrainGtOfftick(max_depth=2, workers=1)
+    report, dropped = _run(cam, worker, 6, "job_cap")
+    assert int(report.get("gt_dropped_job_cap") or 0) == len(dropped)
+    assert int(report.get("gt_dropped") or 0) == len(dropped)
+
+    # byte_cap: 32-job cap, only 3 x 640x480 snaps fit.
+    per = 640 * 480 * 8
+    cam_big = _LiveCam(w=640, h=480)
+    worker = TrainGtOfftick(max_depth=32, max_bytes=per * 3 + 100, workers=1)
+    report, dropped = _run(cam_big, worker, 8, "byte_cap")
+    assert int(report.get("gt_dropped_byte_cap") or 0) == len(dropped)
+    assert len(dropped) == 5, (len(dropped), report)
+    print(
+        "dropped GT marked, not labeled: "
+        f"job_cap and byte_cap rows have gt_dropped/reason/counters, "
+        f"no unpaired colour row passed as labeled"
+    )
+
+
 def check_shutdown_flush_keeps_queued_labels() -> None:
     import scripts.collect_scene_lanes as collect
 
@@ -630,6 +739,34 @@ def check_mutants_are_caught() -> None:
     assert caught_bytes, "byte-cap-ignored mutant was not caught"
     print("mutant caught: ignore byte cap")
 
+    # 5) Strip drop marks so an unpaired colour row looks unlabeled-but-unmarked.
+    real_merge = RawWriteQueue._merge_gt
+
+    def strip_drop_marks(self, seq, payload, kwargs):
+        payload, kwargs = real_merge(self, seq, payload, kwargs)
+        tags = dict((kwargs or {}).get("tags") or {})
+        for key in list(tags):
+            if str(key).startswith("gt_dropped"):
+                tags.pop(key)
+        kwargs = dict(kwargs or {})
+        if tags:
+            kwargs["tags"] = tags
+        else:
+            kwargs.pop("tags", None)
+        return payload, kwargs
+
+    RawWriteQueue._merge_gt = strip_drop_marks  # type: ignore[method-assign]
+    try:
+        caught_mark = False
+        try:
+            check_dropped_gt_row_is_marked_not_labeled()
+        except AssertionError:
+            caught_mark = True
+    finally:
+        RawWriteQueue._merge_gt = real_merge  # type: ignore[method-assign]
+    assert caught_mark, "drop-mark-stripped mutant was not caught"
+    print("mutant caught: strip gt_dropped marks")
+
 
 def check_take_train_gt_compat_still_decodes() -> None:
     """Existing tests call take_train_gt() after poll and still get arrays."""
@@ -652,6 +789,7 @@ def main() -> None:
     check_bounded_queue_counts_and_logs_drops()
     check_full_queue_submit_never_blocks()
     check_byte_cap_drops_before_job_count()
+    check_dropped_gt_row_is_marked_not_labeled()
     check_shutdown_flush_keeps_queued_labels()
     check_take_train_gt_compat_still_decodes()
     check_mutants_are_caught()

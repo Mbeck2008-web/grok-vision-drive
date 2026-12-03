@@ -18,8 +18,8 @@ Pinned here, one fail-first check per Skeptic AC item:
 (d) failure     an error reply writes the same ``{t, err}`` row as main; a hang is a bounded wait (no socket-timeout
                 change) that marks ``sig.mode == "timeout"``, never retries, leaves no stale reply behind, and the
                 next tick pairs its own reply.
-(h) light-flip  a lamp changes at game frame k (a boundary). After warmup, head's label is 1 game frame newer than
-                the shmem/stub image (main: 2). Head is closer; the residual 1-frame offset is reported, not hidden.
+(h) light-flip  a lamp changes at game frame k (a boundary). After warmup, head's label is the SAME game frame as
+                the shmem/stub image (offset 0). Main stays at offset 2. A flip at k is visible on the same tick's image and label.
 (e) consumers   every reader that pairs signal state with a state row/cam frame still gets its row (labels, QC world
                 signals, intersection signs); the reader inventory is pinned so a new reader needs a review.
 (f) version     rows written by this change are told from older ones by ``sig`` (``row_signals_mode``).
@@ -581,9 +581,8 @@ def _sig_frame(sig_row: dict) -> int:
 
 
 def check_h_light_flip_pairing() -> None:
-    """A lamp flips at game frame k. Head is closer to the image than main, but not the same frame: report both."""
-    # Mid-run after the warmup 'other' frames: probe showed head offset 1, main offset 2, stable from row 2.
-    # Flip at a head sig/poll frame in that region (frame 10 in the 8-tick stub).
+    """A lamp flips at game frame k. Head samples the lamp on the same game frame as the shmem/stub image (offset 0). Main stays at 2."""
+    # Mid-run after the warmup 'other' frames. Flip at a head sig/poll frame in that region (frame 10 in the 8-tick stub).
     FLIP = 10
     on = _run_with_cam_frames("on", flip_at=FLIP, ticks=8)
     off = _run_with_cam_frames("off", flip_at=FLIP, ticks=8)
@@ -607,24 +606,26 @@ def check_h_light_flip_pairing() -> None:
         assert stable, out
         for rec in stable:
             assert rec["sig_frame"] - rec["cam_frame"] == expect_offset, rec
-            assert rec["sig_frame"] == rec["poll_frame"] + (0 if expect_offset == 1 else 1), rec
+            # main (offset 2) answers signals on a wait after the veh poll; head (0) shares the veh-poll frame.
+            assert rec["sig_frame"] == rec["poll_frame"] + (1 if expect_offset == 2 else 0), rec
             want_norm = "red" if rec["label_state"] == "red" else "green"
             assert rec["signs_state"] == want_norm, rec
         return out
 
-    on_rows = pairs(on, 1)
+    on_rows = pairs(on, 0)
     off_rows = pairs(off, 2)
-    # Residual: head's row whose sig_frame == FLIP has cam_frame == FLIP-1,
-    # so the image still showed red and the label (and signs.jsonl, by t) is green.
+    # Same-frame: the head row whose sig_frame == FLIP has cam_frame == FLIP, so the image and the label flip together.
     boundary = [r for r in on_rows if r["sig_frame"] == FLIP]
     assert len(boundary) == 1, (on_rows, FLIP)
     b = boundary[0]
-    assert b["cam_frame"] == FLIP - 1 and b["image_state"] == "red" and b["label_state"] == "green" and not b["match"], b
+    assert b["cam_frame"] == FLIP and b["image_state"] == "green" and b["label_state"] == "green" and b["match"], b
     after = [r for r in on_rows if r["cam_frame"] >= FLIP]
     assert after and all(r["image_state"] == r["label_state"] == "green" and r["match"] for r in after), after
+    before = [r for r in on_rows[2:] if r["sig_frame"] < FLIP]
+    assert before and all(r["image_state"] == r["label_state"] == "red" and r["match"] for r in before), before
     main_b = [r for r in off_rows if r["sig_frame"] == FLIP]
     assert len(main_b) == 1 and main_b[0]["cam_frame"] == FLIP - 2 and not main_b[0]["match"], main_b
-    assert all(r["sig_frame"] - r["cam_frame"] == 1 for r in on_rows[2:])
+    assert all(r["sig_frame"] - r["cam_frame"] == 0 for r in on_rows[2:])
     assert all(r["sig_frame"] - r["cam_frame"] == 2 for r in off_rows[2:])
 
 

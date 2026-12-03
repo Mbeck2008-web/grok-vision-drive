@@ -275,13 +275,15 @@ def recording_to_shards(
     """Offline: one recording's loose frames + depth/sem/traffic -> shards.
 
     A tick is written when every ``rgb_cams`` frame is present; labels use
-    every ``<cam>_depth`` / ``<cam>_sem`` plane recorded on that tick.
+    every ``<cam>_depth`` / ``<cam>_sem`` plane on that tick except cameras
+    listed in the row's ``gt_dropped_cams`` (leftover files are not fused).
+    A tick with no remaining label planes is skipped.
     """
     from python.data.raw_frames import read_image_file
     from python.data.strip_writer import read_state_jsonl
     from python.perception.occ_geometry import rig_cams
     from python.train.occ_labels import build_occ_labels, vehicles_in_ego
-    from python.train.sensor_aux import read_sem_classes
+    from python.train.sensor_aux import dropped_train_gt_cams, read_sem_classes
 
     root = Path(root)
     geo = {c.cam_id: c for c in rig_cams(cams_cfg)}
@@ -306,8 +308,11 @@ def recording_to_shards(
                 imgs[cam] = img
             if len(imgs) != len(want):
                 continue
+            dropped = dropped_train_gt_cams(row)
             planes = {}
             for cam in geo:
+                if cam in dropped:
+                    continue
                 dp, sp = path_of(f"{cam}_depth"), path_of(f"{cam}_sem")
                 d = read_image_file(dp) if dp else None
                 if d is None:

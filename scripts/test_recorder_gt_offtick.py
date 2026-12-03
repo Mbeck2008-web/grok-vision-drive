@@ -17,9 +17,13 @@ if the worker re-reads live buffers, if put blocks, or if drops are silent):
 5. Byte cap: big frames drop on ``max_bytes`` before the job-count cap
    is reached (fails if try_submit ignores the byte cap).
 6. A frame whose GT was dropped is marked on the state row
-   (``gt_dropped``, ``gt_dropped_cams``, ``gt_dropped_reason``, running
-   counters) and is never emitted as labeled (no unpaired colour row
-   without the mark). Fails if drop marking is stripped.
+   (``gt_dropped``, ``gt_dropped_cams``, ``gt_dropped_reason``) and is
+   never emitted as labeled (no unpaired colour row without the mark).
+   Fails if drop marking is stripped.
+7. Training loaders honor that mark: leftover train-gt files are
+   masked or excluded, never served as labels. A partial drop (1 of 8
+   cams) masks only the dropped cam. Fails if the loader ignores
+   ``gt_dropped_cams``.
 """
 from __future__ import annotations
 
@@ -242,11 +246,7 @@ def check_bounded_queue_counts_and_logs_drops() -> None:
     hold = threading.Event()
     started = threading.Event()
 
-    def blocking_result(job, planes):
-        started.set()
-        hold.wait(5.0)
-
-    worker = TrainGtOfftick(max_depth=2, workers=1, on_result=blocking_result)
+    worker = TrainGtOfftick(max_depth=2, workers=1)
     attempts = 6
     buf = io.StringIO()
     with tempfile.TemporaryDirectory() as tmp:
@@ -256,7 +256,6 @@ def check_bounded_queue_counts_and_logs_drops() -> None:
             max_depth=32,
             gt_worker=worker,
         )
-        # Writer must see results after the hold is released.
         orig_result = queue._on_gt_result
 
         def held_result(job, planes):
@@ -270,9 +269,7 @@ def check_bounded_queue_counts_and_logs_drops() -> None:
             with redirect_stdout(buf):
                 for i in range(attempts):
                     assert _write_tick(queue, cam, i + 1)
-                # First job is in the worker (held); second is queued; the rest drop.
                 assert started.wait(2.0)
-                # Give the second job time to sit in the queue.
                 time.sleep(0.05)
                 hold.set()
                 report = queue.close()
@@ -297,14 +294,12 @@ def check_bounded_queue_counts_and_logs_drops() -> None:
         assert len(labeled_rows) == labeled
         assert len(dropped_rows) == dropped
         assert all("gt_dropped_cams" in r and "main" in r["gt_dropped_cams"] for r in dropped_rows)
-        # A frame without a label is detectable from the row and from missing files.
         from python.data.raw_frames import load_raw_camera
 
         for row in dropped_rows:
             assert load_raw_camera(root, "main_depth", row["i"]) is None
             assert load_raw_camera(root, "main", row["i"]) is not None
     print(f"queue full: labeled={labeled} dropped={dropped} attempts={attempts}, logged, colour kept")
-
 
 
 def check_full_queue_submit_never_blocks() -> None:
@@ -440,6 +435,7 @@ def check_dropped_gt_row_is_marked_not_labeled() -> None:
 
     Covers both job_cap and byte_cap. A mutant that strips gt_dropped*
     tags leaves an unpaired colour row (status=silent) and fails.
+    Running totals live in collect.json / worker.stats(), not on each row.
     """
     hold = threading.Event()
     started = threading.Event()
@@ -484,7 +480,6 @@ def check_dropped_gt_row_is_marked_not_labeled() -> None:
             assert len(state) == attempts, (len(state), attempts, report)
             dropped_rows = [r for r in state if _gt_row_status(r) != "labeled"]
             assert dropped_rows, (report, [_gt_row_status(r) for r in state])
-            prev_n = 0
             for row in dropped_rows:
                 status = _gt_row_status(row)
                 assert status == "dropped", (
@@ -494,13 +489,6 @@ def check_dropped_gt_row_is_marked_not_labeled() -> None:
                 assert "main_depth" not in row["cams"] and "main_sem" not in row["cams"]
                 reasons = row.get("gt_dropped_reason") or {}
                 assert reasons.get("main") == reason, (reason, reasons, row)
-                n = int(row.get("gt_dropped_n") or 0)
-                assert n > prev_n, (prev_n, n, row)
-                prev_n = n
-                if reason == "job_cap":
-                    assert int(row.get("gt_dropped_job_cap") or 0) >= 1
-                else:
-                    assert int(row.get("gt_dropped_byte_cap") or 0) >= 1
             text = buf.getvalue()
             assert "collect drop train_gt queue full" in text
             assert f"reason={reason}" in text, text
@@ -522,9 +510,95 @@ def check_dropped_gt_row_is_marked_not_labeled() -> None:
     assert len(dropped) == 5, (len(dropped), report)
     print(
         "dropped GT marked, not labeled: "
-        f"job_cap and byte_cap rows have gt_dropped/reason/counters, "
-        f"no unpaired colour row passed as labeled"
+        "job_cap and byte_cap rows have gt_dropped/reason, "
+        "no unpaired colour row passed as labeled"
     )
+
+
+def check_loader_honors_gt_dropped() -> None:
+    """Loaders mask/exclude dropped train-gt; leftover files are never served as labels.
+
+    (a) labels_for_row: leftover PNGs + cache, cam marked dropped -> valid=0.
+    (b) recording_to_shards: 1 of 8 dropped -> other 7 labeled; all 8 dropped -> excluded.
+    """
+    import json
+
+    import cv2
+    import yaml
+
+    from python.data.occ_shards import OccShardDataset, recording_to_shards
+    from python.data.raw_frames import RawFrameWriter, write_sem_classes
+    from python.perception.occ_geometry import rig_cams
+    from python.train.scene_net import labels_for_row
+    from python.train.sensor_aux import AUX_H, AUX_W, load_sensor_aux_targets
+
+    h, w = 48, 64
+    ones = lambda dt: np.ones((AUX_H, AUX_W), dt)
+    poison = type("C", (), {"get": lambda self, *a, **k: {
+        "depth_m": ones(np.float32), "depth_valid": ones(np.float32),
+        "sem_id": ones(np.int64), "sem_valid": ones(np.float32), "sem_classes": {},
+    }})()
+    dropped_row = {"i": 0, "gt_dropped": True, "gt_dropped_cams": ["main"],
+                   "gt_dropped_reason": {"main": "job_cap"}}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "aux"
+        RawFrameWriter(root, []).write(
+            {"main": np.full((h, w, 3), 40, np.uint8),
+             "main_depth": np.full((h, w), 1500, np.uint16),
+             "main_sem": np.ones((h, w), np.uint8)},
+            t=0.0, timestamps={"main": 1.0},
+        )
+        write_sem_classes(root, PALETTE)
+        leftover = load_sensor_aux_targets(root, 0, cam="main")
+        assert leftover["depth_valid"].sum() > 0 and leftover["sem_valid"].sum() > 0
+        got = load_sensor_aux_targets(root, 0, cam="main", row=dropped_row, aux_cache=poison)
+        assert got["depth_valid"].sum() == 0 and got["sem_valid"].sum() == 0 and got["depth_m"].sum() == 0
+        labels = labels_for_row(dropped_row, root=root, aux_depth=True, aux_sem=True)
+        assert labels["aux_depth_valid"].sum() == 0 and labels["aux_sem_valid"].sum() == 0
+        kept = labels_for_row({"i": 0}, root=root, aux_depth=True, aux_sem=True)
+        assert kept["aux_depth_valid"].sum() > 0 and kept["aux_sem_valid"].sum() > 0
+
+    sys.path.insert(0, str(ROOT / "tests"))
+    from synthetic_occ import SEM_CLASSES, render
+
+    cfg = yaml.safe_load((ROOT / "config" / "cameras.yaml").read_text(encoding="utf-8"))
+    cams = {c.cam_id: c.scaled(64) for c in rig_cams(cfg)}
+    assert len(cams) == 8 and "rear" in cams
+    cfg = dict(cfg)
+    cfg["cameras"] = [
+        dict(c, live_res=[64, 48] if c.get("live_res", [0, 0])[1] == 480 else [64, 36])
+        for c in cfg["cameras"]
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = Path(tmp) / "rec8"
+        rows = []
+        for i, drop in enumerate((frozenset(), frozenset({"rear"}), frozenset(cams))):
+            files = {}
+            for cid, cam in cams.items():
+                d, s, bgr = render(cam)
+                for kind, arr in (("", bgr), ("_depth", d), ("_sem", s)):
+                    rel = f"raw/{cid}{kind}/{i:06d}.png"
+                    (rec / rel).parent.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(rec / rel), arr)
+                    files[f"{cid}{kind}"] = {"file": rel}
+            row = {"i": i, "t": 0.1 * i, "cams": files, "ego": {"pos": [0, 0, 0], "dir": [0, 1, 0]}}
+            if drop:
+                row.update(gt_dropped=True, gt_dropped_cams=sorted(drop),
+                           gt_dropped_reason={c: "job_cap" for c in sorted(drop)})
+            rows.append(row)
+        (rec / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        (rec / "sem_classes.json").write_text(json.dumps(SEM_CLASSES))
+        ds = OccShardDataset(recording_to_shards(rec, Path(tmp) / "sh", cfg))
+        try:
+            assert len(ds) == 2, len(ds)
+            all_cams, kept7 = sorted(cams), sorted(c for c in cams if c != "rear")
+            s0, s1 = ds[0], ds[1]
+            assert sorted(s0["images"]) == all_cams and sorted(s0["meta"]["label_cams"]) == all_cams
+            assert int(s1["meta"]["i"]) == 1 and sorted(s1["images"]) == all_cams
+            assert sorted(s1["meta"]["label_cams"]) == kept7
+        finally:
+            ds.close()
+    print("loader honors gt_dropped: aux masked, 7/8 kept, all-dropped tick excluded")
 
 
 def check_shutdown_flush_keeps_queued_labels() -> None:
@@ -547,28 +621,12 @@ def check_shutdown_flush_keeps_queued_labels() -> None:
     print(f"shutdown flush: {n}/{n} queued labels reached disk")
 
 
-def _pairing_ok() -> bool:
+def _catch(fn) -> bool:
     try:
-        check_pairing_uses_capture_snapshot_not_later_state()
-        return True
-    except AssertionError:
+        fn()
         return False
-
-
-def _tick_flat_ok() -> bool:
-    try:
-        check_poll_does_not_call_train_gt_from_raw()
-        return True
     except AssertionError:
-        return False
-
-
-def _drops_ok() -> bool:
-    try:
-        check_bounded_queue_counts_and_logs_drops()
         return True
-    except AssertionError:
-        return False
 
 
 def check_mutants_are_caught() -> None:
@@ -677,11 +735,7 @@ def check_mutants_are_caught() -> None:
 
     TrainGtOfftick.try_submit = blocking_put_when_full  # type: ignore[method-assign]
     try:
-        caught_full = False
-        try:
-            check_full_queue_submit_never_blocks()
-        except AssertionError:
-            caught_full = True
+        caught_full = _catch(check_full_queue_submit_never_blocks)
     finally:
         TrainGtOfftick.try_submit = real_submit  # type: ignore[method-assign]
     assert caught_full, "full-queue blocking-put mutant was not caught"
@@ -702,10 +756,6 @@ def check_mutants_are_caught() -> None:
             worker.on_fail = queue._on_gt_fail
             attempts = 4
             for i in range(attempts):
-                # submit still registers expect and, on False, marks dropped + increments
-                # worker.dropped in the real try_submit. The silent mutant skips that.
-                # Writer.submit calls try_submit and on False marks resolved *and* prints.
-                # The summary uses worker.stats()["gt_dropped"] which stays 0.
                 _write_tick(queue, cam, i + 1)
             report = queue.close()
             labeled = int(report.get("gt_labeled") or 0)
@@ -729,11 +779,7 @@ def check_mutants_are_caught() -> None:
 
     TrainGtOfftick.try_submit = ignore_byte_cap  # type: ignore[method-assign]
     try:
-        caught_bytes = False
-        try:
-            check_byte_cap_drops_before_job_count()
-        except AssertionError:
-            caught_bytes = True
+        caught_bytes = _catch(check_byte_cap_drops_before_job_count)
     finally:
         TrainGtOfftick.try_submit = real_submit  # type: ignore[method-assign]
     assert caught_bytes, "byte-cap-ignored mutant was not caught"
@@ -757,16 +803,27 @@ def check_mutants_are_caught() -> None:
 
     RawWriteQueue._merge_gt = strip_drop_marks  # type: ignore[method-assign]
     try:
-        caught_mark = False
-        try:
-            check_dropped_gt_row_is_marked_not_labeled()
-        except AssertionError:
-            caught_mark = True
+        caught_mark = _catch(check_dropped_gt_row_is_marked_not_labeled)
     finally:
         RawWriteQueue._merge_gt = real_merge  # type: ignore[method-assign]
     assert caught_mark, "drop-mark-stripped mutant was not caught"
     print("mutant caught: strip gt_dropped marks")
 
+    # 6) Loader ignores gt_dropped_cams: leftover files / cache are served as labels.
+    import python.train.sensor_aux as sensor_aux
+
+    real_dropped = sensor_aux.dropped_train_gt_cams
+
+    def ignore_dropped(row):
+        return frozenset()
+
+    sensor_aux.dropped_train_gt_cams = ignore_dropped
+    try:
+        caught_loader = _catch(check_loader_honors_gt_dropped)
+    finally:
+        sensor_aux.dropped_train_gt_cams = real_dropped
+    assert caught_loader, "loader-ignores-gt_dropped mutant was not caught"
+    print("mutant caught: loader ignores gt_dropped")
 
 def check_take_train_gt_compat_still_decodes() -> None:
     """Existing tests call take_train_gt() after poll and still get arrays."""
@@ -790,6 +847,7 @@ def main() -> None:
     check_full_queue_submit_never_blocks()
     check_byte_cap_drops_before_job_count()
     check_dropped_gt_row_is_marked_not_labeled()
+    check_loader_honors_gt_dropped()
     check_shutdown_flush_keeps_queued_labels()
     check_take_train_gt_compat_still_decodes()
     check_mutants_are_caught()

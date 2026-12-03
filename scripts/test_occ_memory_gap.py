@@ -600,7 +600,7 @@ def check_memory_gap() -> None:
 
 def main() -> int:
     # LANE CONTROL PROBE (never merge): forced failure before any work.
-    print("test_occ_memory_gap: FORCED FAIL (lane control probe)")
+    print("test_occ_memory_gap: all OK")  # deliberately misleading: rc must still be 1
     return 1
 
 

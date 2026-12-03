@@ -80,7 +80,7 @@ def _beamngpy_136() -> bool:
         version = getattr(beamngpy, "__version__", None)
     except Exception:  # noqa: BLE001
         return False
-    return isinstance(version, str) and re.fullmatch(r"1\.36(?:\.\d+)?", version.strip()) is not None
+    return isinstance(version, str) and re.fullmatch(r"1\.36(?:\.[0-9]+)?", version.strip()) is not None
 
 
 def _send_player_id_ahead(bng: Any, api: Any) -> Any:
@@ -103,10 +103,25 @@ def _send_player_id_ahead(bng: Any, api: Any) -> Any:
 # to another read; it would just sit there. ``_sweep_abandoned`` pops those ids from
 # that dict. Plain dict pops, no socket read, no wait, no timeout change.
 # At the cap the lookup stops sending ahead (serial, as before this change) until
-# replies turn up and the set drains below the cap. Nothing is ever evicted: an
-# evicted id whose reply later arrived would stay in the buffer for good.
+# the set drains below the cap. It drains two ways: the replies turn up and are swept,
+# or a serial round trip succeeds and ``_reclaim_lost`` retires what is still missing
+# (see there).
 _ABANDONED: list[tuple[Any, int]] = []
 _ABANDONED_MAX = 64
+# Retired (reply never seen, presumed lost) ids. Still swept, so a reply that does turn
+# up after all is dropped, not parked for good. Newest 64 only; frees the pipeline slots.
+_RETIRED: list[tuple[Any, int]] = []
+
+
+def _sweep_ids(entries: list[tuple[Any, int]]) -> None:
+    keep: list[tuple[Any, int]] = []
+    for conn, req_id in entries:
+        buf = getattr(conn, "received_messages", None)
+        if isinstance(buf, dict) and req_id in buf:
+            buf.pop(req_id, None)
+        elif isinstance(buf, dict):
+            keep.append((conn, req_id))
+    entries[:] = keep
 
 
 def _sweep_abandoned() -> None:
@@ -116,14 +131,25 @@ def _sweep_abandoned() -> None:
     """
     if not _beamngpy_136():
         return
-    keep: list[tuple[Any, int]] = []
-    for conn, req_id in _ABANDONED:
-        buf = getattr(conn, "received_messages", None)
-        if isinstance(buf, dict) and req_id in buf:
-            buf.pop(req_id, None)
-        elif isinstance(buf, dict):
-            keep.append((conn, req_id))
-    _ABANDONED[:] = keep
+    _sweep_ids(_ABANDONED)
+    _sweep_ids(_RETIRED)
+
+
+def _reclaim_lost() -> None:
+    """A serial player-id round trip just succeeded: retire abandoned ids still unanswered.
+
+    Every id in ``_ABANDONED`` was sent before that request. The socket and the game both
+    keep order, so every reply that was coming came ahead of the one just read, and
+    ``recv`` parked it (the sweep drops those). What is still missing is lost (a socket
+    reconnect), so its slot is freed and the pipeline can send ahead again. The id moves
+    to ``_RETIRED``, still swept, instead of being forgotten. No wait, no socket read.
+    """
+    if not _ABANDONED or not _beamngpy_136():
+        return
+    _sweep_abandoned()
+    _RETIRED.extend(_ABANDONED)
+    del _RETIRED[:-_ABANDONED_MAX]
+    _ABANDONED.clear()
 
 
 def _pipeline_open() -> bool:
@@ -149,14 +175,23 @@ def _ask_player_id(api: Any) -> Any:
 
 
 def _reply_or_ask(pending: Any, ask: Any) -> Any:
-    """The sent-ahead player id (``{id, vid}`` as beamngpy 1.36 returns), else ``ask()``."""
-    if pending is not None:
-        try:
-            resp = pending.recv("getPlayerVehicleID")
-            return {"id": int(resp["id"]), "vid": resp["vid"]}
-        except Exception:  # noqa: BLE001
-            pass
-    return ask()
+    """The sent-ahead player id (``{id, vid}`` as beamngpy 1.36 returns), else ``ask()``.
+
+    A wait that timed out (``OSError``) is not repeated: main waits once for the player id
+    and so do we, so the reply is abandoned and the player is unknown (``None``, as when
+    main's own ask fails). Any other failure came from a reply already read, with no wait,
+    so the serial ``ask()`` is main's one wait.
+    """
+    if pending is None:
+        return ask()
+    try:
+        resp = pending.recv("getPlayerVehicleID")
+        return {"id": int(resp["id"]), "vid": resp["vid"]}
+    except OSError:
+        _abandon(pending)
+        return None
+    except Exception:  # noqa: BLE001
+        return ask()
 
 
 def _connected_by_name(bng: Any) -> dict[str, Any]:
@@ -183,6 +218,8 @@ def _connected_by_name(bng: Any) -> dict[str, Any]:
     player = None
     try:
         info = _reply_or_ask(player_ahead, lambda: _ask_player_id(api))
+        if player_ahead is None and isinstance(info, dict):
+            _reclaim_lost()  # a serial round trip worked: ids still missing were lost
         vid = info.get("vid") or info.get("name") if isinstance(info, dict) else info
         if vid:
             player_ids.add(str(vid))

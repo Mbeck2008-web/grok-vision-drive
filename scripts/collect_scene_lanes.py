@@ -4748,7 +4748,7 @@ def _beamngpy_version() -> Any:
 
 def _beamngpy_pipeline_ok(version: Any) -> bool:
     """Send-ahead is only used on BeamNGpy 1.36.x ("1.36" or "1.36.N"): the wire it was built and tested for."""
-    return isinstance(version, str) and re.fullmatch(r"1\.36(?:\.\d+)?", version.strip()) is not None
+    return isinstance(version, str) and re.fullmatch(r"1\.36(?:\.[0-9]+)?", version.strip()) is not None
 
 
 def _read_vehicle_ctl(

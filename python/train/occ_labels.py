@@ -29,7 +29,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, PinholeCam, backproject, pixel_rays
+from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, PinholeCam, backproject, pixel_rays, project
 from python.train.sensor_aux import DRIVABLE_CLASS_ALLOWLIST
 
 # Coarse classes of an occupied cell. 0 is "other" (occupied, class unknown).
@@ -54,6 +54,16 @@ VEHICLE_MAX_Z_M = 2.5
 # Ego clear box (drop, never label): |x| <= 1.1, -2.6 <= y <= 2.6, z <= 2.0.
 EGO_CLEAR = (1.1, -2.6, 2.6, 2.0)
 
+# Per-cell visibility (#298 r3 hidden-cell rule), stored per key as ``hid`` (uint8):
+#   0 seen        a label camera's ray ends in the cell or passes through it,
+#   1 hidden      in some label camera's view, but only beyond that ray's first depth hit,
+#   2 out_of_view in no label camera's view (outside every frustum / invalid depth).
+# A cell is seen if ANY label camera sees it; else hidden if any has it behind a hit.
+HID_SEEN, HID_HIDDEN, HID_OUT_OF_VIEW = 0, 1, 2
+# Ray state of one probe point (combined over cameras: HIT > FREE > BEHIND > OUT).
+RAY_OUT, RAY_BEHIND, RAY_FREE, RAY_HIT = 0, 1, 2, 3
+VIS_MARGIN_M = 0.2   # a probe within half a voxel (along depth) of its pixel's hit is AT the hit
+
 
 @dataclass
 class OccLabels:
@@ -61,9 +71,89 @@ class OccLabels:
     cls: np.ndarray         # uint8 (K,) coarse class per key
     free: np.ndarray        # float32 (M,3) free-space points (ego frame)
     cams: tuple[str, ...]   # cameras that contributed
+    hid: np.ndarray | None = None  # uint8 (K,) HID_SEEN / HID_HIDDEN / HID_OUT_OF_VIEW per key
 
     def as_arrays(self) -> dict[str, np.ndarray]:
-        return {"keys": self.keys, "cls": self.cls, "free": self.free}
+        out = {"keys": self.keys, "cls": self.cls, "free": self.free}
+        if self.hid is not None:
+            out["hid"] = self.hid
+        return out
+
+
+def _plane_cam(cid: str, cam: PinholeCam, d: np.ndarray) -> PinholeCam:
+    if d.ndim != 2:
+        raise ValueError(f"{cid} depth must be 2-D")
+    if (d.shape[1], d.shape[0]) != (cam.width, cam.height):
+        cam = cam.scaled(max(d.shape))
+        if (d.shape[1], d.shape[0]) != (cam.width, cam.height):
+            raise ValueError(f"{cid} depth {d.shape} does not match camera {cam.width}x{cam.height}")
+    return cam
+
+
+def ray_state(pts: np.ndarray, pkeys: np.ndarray, planes: Mapping[str, tuple[np.ndarray, Any]],
+              cams: Mapping[str, PinholeCam], *, grid: OccGrid = DEFAULT_GRID, radial: bool = False) -> np.ndarray:
+    """Per probe point (ego frame) in cell ``pkeys``: what the label cameras' depth says.
+
+    Each camera projects the point to its pixel and reads that pixel's depth ray:
+    RAY_HIT the ray's first hit lies in the probe's own cell, or the probe is within
+    ``VIS_MARGIN_M`` of it; RAY_FREE the ray passes the probe before its hit (sky rays
+    are free to the far plane); RAY_BEHIND the probe lies beyond the ray's first hit
+    (in another cell); RAY_OUT outside the camera's frustum or on invalid depth (0).
+    Combined over cameras by HIT > FREE > BEHIND > OUT."""
+    pts = np.asarray(pts, np.float64).reshape(-1, 3)
+    pkeys = np.asarray(pkeys, np.int64).reshape(-1)
+    hit = np.zeros(len(pts), bool)
+    free = np.zeros(len(pts), bool)
+    behind = np.zeros(len(pts), bool)
+    for cid, (depth_cm, _sem) in planes.items():
+        if cid not in cams:
+            raise KeyError(f"no camera geometry for {cid}")
+        d = np.asarray(depth_cm)
+        cam = _plane_cam(cid, cams[cid], d)
+        uv, z, ok = project(cam, pts)
+        idx = np.flatnonzero(ok)
+        if not idx.size:
+            continue
+        u = np.clip(np.floor(uv[idx, 0]).astype(np.int64), 0, cam.width - 1)
+        v = np.clip(np.floor(uv[idx, 1]).astype(np.int64), 0, cam.height - 1)
+        dm = d[v, u].astype(np.float64) / 100.0
+        val = dm > 0.0
+        idx, u, v, dm = idx[val], u[val], v[val], dm[val]
+        if not idx.size:
+            continue
+        o = np.asarray(cam.pos, np.float64)
+        dp = np.linalg.norm(pts[idx] - o, axis=1) if radial else z[idx]
+        sky = dm >= FAR_FRAC * cam.far_m
+        q = backproject(cam, np.where(sky, cam.far_m * 0.5, dm), u, v, radial=radial)
+        own = ~sky & (grid.keys_of(q) == pkeys[idx])
+        f = ~own & (sky | (dp < dm - VIS_MARGIN_M))
+        b = ~own & ~sky & (dp > dm + VIS_MARGIN_M)
+        hit[idx[~f & ~b]] = True
+        free[idx[f]] = True
+        behind[idx[b]] = True
+    out = np.full(len(pts), RAY_OUT, np.uint8)
+    out[behind] = RAY_BEHIND
+    out[free] = RAY_FREE
+    out[hit] = RAY_HIT
+    return out
+
+
+def hid_of_state(state: np.ndarray) -> np.ndarray:
+    """RAY_* of a cell's probe -> HID_* (hit / free = seen)."""
+    state = np.asarray(state)
+    out = np.full(state.shape, HID_OUT_OF_VIEW, np.uint8)
+    out[state == RAY_BEHIND] = HID_HIDDEN
+    out[(state == RAY_FREE) | (state == RAY_HIT)] = HID_SEEN
+    return out
+
+
+def cell_hidden(keys: np.ndarray, planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str, PinholeCam], *,
+                grid: OccGrid = DEFAULT_GRID, radial: bool = False) -> np.ndarray:
+    """HID_* per cell key, probed at the cell centre."""
+    keys = np.asarray(keys, np.int64)
+    if not keys.size:
+        return np.zeros(0, np.uint8)
+    return hid_of_state(ray_state(grid.centers_of_keys(keys), keys, planes, cams, grid=grid, radial=radial))
 
 
 def class_lut(sem_classes: Mapping[str, Any] | None) -> np.ndarray:
@@ -202,14 +292,8 @@ def build_occ_labels(
     for cid, (depth_cm, sem) in planes.items():
         if cid not in cams:
             raise KeyError(f"no camera geometry for {cid}")
-        cam = cams[cid]
         d = np.asarray(depth_cm)
-        if d.ndim != 2:
-            raise ValueError(f"{cid} depth must be 2-D")
-        if (d.shape[1], d.shape[0]) != (cam.width, cam.height):
-            cam = cam.scaled(max(d.shape))
-            if (d.shape[1], d.shape[0]) != (cam.width, cam.height):
-                raise ValueError(f"{cid} depth {d.shape} does not match camera {cam.width}x{cam.height}")
+        cam = _plane_cam(cid, cams[cid], d)
         vs, us = np.mgrid[s // 2 : d.shape[0] : s, s // 2 : d.shape[1] : s]
         us, vs = us.reshape(-1), vs.reshape(-1)
         dm = d[vs, us].astype(np.float64) / 100.0
@@ -249,6 +333,7 @@ def build_occ_labels(
     keys = np.concatenate(all_keys) if all_keys else np.zeros((0,), dtype=np.int64)
     cls = np.concatenate(all_cls) if all_cls else np.zeros((0,), dtype=np.uint8)
     keys, cls = _majority(keys, cls)
+    hit_keys = keys.copy()  # a depth ray ENDS in each of these: seen
     # Vehicle rows: sized boxes add cells; unsized rows relabel nearby observed cells.
     for v in vehicles:
         if "size" in v:
@@ -271,7 +356,12 @@ def build_occ_labels(
         pos = np.searchsorted(keys, fk)
         pos = np.clip(pos, 0, keys.size - 1)
         fr = fr[keys[pos] != fk]
-    return OccLabels(keys.astype(np.int64), cls.astype(np.uint8), fr.astype(np.float32), tuple(used))
+    # Visibility per key: a hit cell is seen; a box cell is probed per ray (seen / behind a hit / out of view).
+    hid = np.zeros(keys.shape, np.uint8)
+    other = ~np.isin(keys, hit_keys)
+    if other.any():
+        hid[other] = cell_hidden(keys[other], {c: planes[c] for c in used}, cams, grid=grid, radial=radial)
+    return OccLabels(keys.astype(np.int64), cls.astype(np.uint8), fr.astype(np.float32), tuple(used), hid)
 
 
 def sparse_ratio(labels: OccLabels, grid: OccGrid = DEFAULT_GRID) -> float:

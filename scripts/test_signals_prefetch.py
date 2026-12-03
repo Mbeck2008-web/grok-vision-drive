@@ -15,8 +15,11 @@ Pinned here, one fail-first check per Skeptic AC item:
                 stamps and the payload are unchanged; each new row carries ``sig = {mode, pc_send}``.
 (c) wire        socket calls on a fake BeamNGpy wire: no wait of its own per tick, one request and one reply per row,
                 replies matched by request id whatever order the game answers (no cross-talk with probe, traffic or poll).
-(d) failure     an error or timed-out reply writes the same ``{t, err}`` row as main, never retries or waits a second
-                time, leaves no stale reply behind, and the next tick pairs its own reply.
+(d) failure     an error reply writes the same ``{t, err}`` row as main; a hang is a bounded wait (no socket-timeout
+                change) that marks ``sig.mode == "timeout"``, never retries, leaves no stale reply behind, and the
+                next tick pairs its own reply.
+(h) light-flip  a lamp changes at game frame k (a boundary). After warmup, head's label is 1 game frame newer than
+                the shmem/stub image (main: 2). Head is closer; the residual 1-frame offset is reported, not hidden.
 (e) consumers   every reader that pairs signal state with a state row/cam frame still gets its row (labels, QC world
                 signals, intersection signs); the reader inventory is pinned so a new reader needs a review.
 (f) version     rows written by this change are told from older ones by ``sig`` (``row_signals_mode``).
@@ -25,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import numpy as np
 import itertools
 import json
 import os
@@ -335,17 +339,21 @@ def check_d_timeout_and_send_failure_unit() -> None:
     import tempfile
 
     with tempfile.TemporaryDirectory() as d:
-        # timeout: the game never answers. Same err row as main, one request only, nothing left buffered, next tick pairs.
+        # timeout: the game never answers. Bounded wait, no recv, mode timeout, {t, err}, one request only.
         conn = _BufConn()
         bng = _Fake(conn)
-        sp = SignalsPrefetch(True)
-        sp.send(bng)
+        sp = SignalsPrefetch(True, wait_s=0.0)
+        assert sp.send(bng)
+        assert sp.settle() == "timeout" and conn.skt_recvs == 0  # never called recv (would be BeamNGpy's unbounded wait)
         p = Path(d) / "t.jsonl"
-        sp.finish(p, bng, 1.0, True)
-        main_p = Path(d) / "main.jsonl"
-        append_signal_tick(main_p, _Fake(_BufConn()), 1.0)
-        assert p.read_bytes() == main_p.read_bytes() and b"timed out" in p.read_bytes(), p.read_bytes()
-        assert len(conn.sent) == 1 and sp.pending is None and not conn.received_messages
+        assert sp.finish(p, bng, 1.0, True) == "timeout"
+        row = json.loads(p.read_text(encoding="utf-8"))
+        assert row == {"err": "get_map_node_signals failed: timed out", "t": 1.0}, row
+        assert len(conn.sent) == 1 and sp.pending is None and not conn.received_messages and conn.skt_recvs == 0
+        tagged = SignalsPrefetch(True, wait_s=0.0)
+        tagged.send(_Fake(_BufConn()))
+        tagged.settle()
+        assert tagged.tag()["mode"] == "timeout"
         conn.inbox = [_reply(1, {"stale": True})]  # the dead tick's reply finally shows up...
         assert sp.send(bng)
         conn.inbox.append(_reply(2, {"N1": {"N2": [_entry(2)]}}))
@@ -452,6 +460,7 @@ def check_f_version_marker_tells_old_from_new() -> None:
     assert {row_signals_mode(r) for r in off["rows"]} == {"serial"}
     legacy = {k: v for k, v in on["rows"][0].items() if k != "sig"}
     assert row_signals_mode(legacy) == "legacy_after_submit"  # recorded before this change: sampled one frame after the poll
+    assert row_signals_mode({"sig": {"mode": "timeout"}}) == "timeout"
     assert row_signals_mode({"sig": "junk"}) == "legacy_after_submit" and row_signals_mode({}) == "legacy_after_submit"
     # also on the tick log, to read a run without opening state.jsonl
     assert {t.get("sig_mode") for t in on["ticks_jsonl"] if "sig_mode" in t} == {"veh_frame"}
@@ -470,6 +479,154 @@ def check_g_safety_files_untouched() -> None:
         print("  (no origin/main ref here: safety diff check skipped)")
         return
     assert changed.stdout.split() == [], changed.stdout
+
+
+def check_d_bounded_timeout_does_not_touch_normal_bytes() -> None:
+    """A ready reply is still the same signals.jsonl bytes as the serial path."""
+    from python.collect.recorder_v4 import append_signal_tick
+    from python.collect.signals_prefetch import SignalsPrefetch
+    import tempfile
+
+    payload = {"N1": {"N2": [_entry(1)]}}
+    with tempfile.TemporaryDirectory() as d:
+        conn = _BufConn()
+        conn.inbox = [_reply(1, payload)]
+        sp = SignalsPrefetch(True, wait_s=0.0)
+        sp.send(_Fake(conn))
+        assert sp.settle() == "veh_frame"
+        p = Path(d) / "on.jsonl"
+        assert sp.finish(p, _Fake(conn), 1.0, True) == "veh_frame"
+        main_p = Path(d) / "main.jsonl"
+        c2 = _BufConn()
+        c2.inbox = [_reply(1, payload)]
+        append_signal_tick(main_p, _Fake(c2), 1.0)
+        assert p.read_bytes() == main_p.read_bytes(), (p.read_bytes(), main_p.read_bytes())
+
+
+def _entry_state(state: str, frame: int) -> dict:
+    return {"instance": "trafficLight 1", "pos": {"x": 0.4, "y": 20.0, "z": 0.5},
+            "state": state, "action": 1.0, "frame": frame}
+
+
+def _run_with_cam_frames(mode: str, *, flip_at: int, ticks: int = 8) -> dict:
+    """Like run(), but cameras record the last completed game frame at capture, and the lamp flips at flip_at."""
+    cam_frames: list[int] = []
+
+    class FrameCam:
+        resolution = (8, 8)
+
+        def __init__(self, game) -> None:
+            self.game = game
+
+        def stream_raw(self):
+            # shmem / stub: the picture is whatever the last completed wait already rendered. This path does not wait.
+            fr = len(self.game.frames) - 1
+            cam_frames.append(fr)
+            image = np.zeros((8, 8, 3), dtype=np.uint8)
+            image[0, 0] = (8, 16, 24)
+            return {"colour": image, "game_frame": fr}
+
+    class FlipBng(SigBng):
+        def _answer(self, data):
+            if data["type"] != SIG_TYPE:
+                return super(SigBng, self)._answer(data)
+            self.sig_calls += 1
+            frame = len(self.game.frames)
+            state = "red" if frame < flip_at else "green"
+            return {"type": SIG_REPLY, "data": {"N1": {"N2": [_entry_state(state, frame)]}}}
+
+    real_version = collect._beamngpy_version
+    orig_main = collect.main
+    collect._beamngpy_version = lambda: "1.36"  # type: ignore[assignment]
+    game_holder: list = [None]
+
+    def main_hook(argv):
+        collect._attach_cameras = lambda session, veh, cfg: {"main": FrameCam(game_holder[0])}
+        return orig_main(argv)
+
+    try:
+        collect.main = main_hook  # type: ignore[assignment]
+        with collect_root() as root:
+            out = root / "scene"
+            game = T._Game()
+            game_holder[0] = game
+            vehicle = T._WireVehicle(stop_file(out), game, stop_after=ticks)
+            bng = FlipBng(vehicle, game, frame_in_payload=True)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                flag = [] if os.environ.get("SIGPF_MAIN_BASELINE") else ["--signals-prefetch", mode]
+                code = T._collect(root, out, bng, ["--ctl-probe-every", "1"] + flag)
+            text = buf.getvalue()
+            assert code == 0, (code, text[-1500:])
+            rows = [json.loads(x) for x in (out / "state.jsonl").read_text(encoding="utf-8").splitlines()]
+            sig = [json.loads(x) for x in (out / "signals.jsonl").read_text(encoding="utf-8").splitlines()]
+            kinds = [[_kind(d) for d in fr] for fr in game.frames]
+    finally:
+        collect._beamngpy_version = real_version  # type: ignore[assignment]
+        collect.main = orig_main  # type: ignore[assignment]
+    assert len(cam_frames) == len(rows) == len(sig), (cam_frames, len(rows), len(sig))
+    from python.collect.signal_labels import label_signs
+    flat = [{**r, "pos": r["ego"]["pos"], "dir": r["ego"]["dir"]} for r in rows]
+    signs = label_signs(flat, sig)
+    return {"rows": rows, "sig": sig, "kinds": kinds, "cam_frames": cam_frames, "signs": signs,
+            "polls": [i for i, k in enumerate(kinds) if "poll" in k]}
+
+
+def _lamp(sig_row: dict) -> str:
+    return sig_row["signals"]["N1"]["N2"][0]["state"]
+
+
+def _sig_frame(sig_row: dict) -> int:
+    return sig_row["signals"]["N1"]["N2"][0]["frame"]
+
+
+def check_h_light_flip_pairing() -> None:
+    """A lamp flips at game frame k. Head is closer to the image than main, but not the same frame: report both."""
+    # Mid-run after the warmup 'other' frames: probe showed head offset 1, main offset 2, stable from row 2.
+    # Flip at a head sig/poll frame in that region (frame 10 in the 8-tick stub).
+    FLIP = 10
+    on = _run_with_cam_frames("on", flip_at=FLIP, ticks=8)
+    off = _run_with_cam_frames("off", flip_at=FLIP, ticks=8)
+
+    def shown(cam_frame: int) -> str:
+        # The shmem image is the last completed frame; a flip at k is first visible in an image with cam_frame >= k.
+        return "red" if cam_frame < FLIP else "green"
+
+    def pairs(res, expect_offset):
+        out = []
+        for i, (row, s, cam_fr) in enumerate(zip(res["rows"], res["sig"], res["cam_frames"])):
+            sig_fr = _sig_frame(s)
+            label = _lamp(s)
+            image = shown(cam_fr)
+            rec = {"i": i, "t": row["t"], "cam_frame": cam_fr, "sig_frame": sig_fr,
+                   "poll_frame": res["polls"][i], "image_state": image, "label_state": label,
+                   "match": image == label, "mode": (row.get("sig") or {}).get("mode"),
+                   "signs_state": (res["signs"][i]["signs"][0]["state"] if res["signs"][i].get("signs") else None)}
+            out.append(rec)
+        stable = out[2:]
+        assert stable, out
+        for rec in stable:
+            assert rec["sig_frame"] - rec["cam_frame"] == expect_offset, rec
+            assert rec["sig_frame"] == rec["poll_frame"] + (0 if expect_offset == 1 else 1), rec
+            want_norm = "red" if rec["label_state"] == "red" else "green"
+            assert rec["signs_state"] == want_norm, rec
+        return out
+
+    on_rows = pairs(on, 1)
+    off_rows = pairs(off, 2)
+    # Residual: head's row whose sig_frame == FLIP has cam_frame == FLIP-1,
+    # so the image still showed red and the label (and signs.jsonl, by t) is green.
+    boundary = [r for r in on_rows if r["sig_frame"] == FLIP]
+    assert len(boundary) == 1, (on_rows, FLIP)
+    b = boundary[0]
+    assert b["cam_frame"] == FLIP - 1 and b["image_state"] == "red" and b["label_state"] == "green" and not b["match"], b
+    after = [r for r in on_rows if r["cam_frame"] >= FLIP]
+    assert after and all(r["image_state"] == r["label_state"] == "green" and r["match"] for r in after), after
+    main_b = [r for r in off_rows if r["sig_frame"] == FLIP]
+    assert len(main_b) == 1 and main_b[0]["cam_frame"] == FLIP - 2 and not main_b[0]["match"], main_b
+    assert all(r["sig_frame"] - r["cam_frame"] == 1 for r in on_rows[2:])
+    assert all(r["sig_frame"] - r["cam_frame"] == 2 for r in off_rows[2:])
+
 
 
 CHECKS = [v for k, v in sorted(globals().items()) if k.startswith("check_")]

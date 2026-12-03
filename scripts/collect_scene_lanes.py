@@ -3311,6 +3311,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 pipelined=ctl_pipelined,
             )
             ego_pc1 = time.perf_counter()
+            sig_prefetch.settle()  # bounded take; normally already in the poll's buffer. Does not set a socket timeout.
             if want_probe:
                 run.ctl_reads["probes"] += 1
                 run.ctl_reads["probe_null"] += probe_reply is None

@@ -11,6 +11,8 @@ if the worker re-reads live buffers, if put blocks, or if drops are silent):
    decode sleeps 200 ms (fails on main, where decode is inside the poll).
 3. Bounded queue full: drops are counted, logged, and in the summary;
    labeled + dropped + failed == attempts; colour still written.
+   Overflow submits return without blocking the capture tick (fails if
+   try_submit blocks only when the queue is full).
 4. Shutdown flush: a clean close writes every queued label.
 """
 from __future__ import annotations
@@ -298,6 +300,66 @@ def check_bounded_queue_counts_and_logs_drops() -> None:
     print(f"queue full: labeled={labeled} dropped={dropped} attempts={attempts}, logged, colour kept")
 
 
+
+def check_full_queue_submit_never_blocks() -> None:
+    """Overflow puts on a full GT queue must not block the capture tick.
+
+    Fills a 2-deep worker (one job held in the worker, one queued), then
+    times later submits. Each must return quickly and still write colour.
+    A try_submit that sleeps only when the queue is full fails this check.
+    """
+    cam = _LiveCam()
+    hold = threading.Event()
+    started = threading.Event()
+
+    worker = TrainGtOfftick(max_depth=2, workers=1)
+    times: list[float] = []
+    dropped_before = 0
+    dropped_after = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        queue = RawWriteQueue(
+            RawFrameWriter(root, [{"id": "main"}]),
+            max_depth=32,
+            gt_worker=worker,
+        )
+        orig_result = queue._on_gt_result
+
+        def held_result(job, planes):
+            started.set()
+            hold.wait(5.0)
+            orig_result(job, planes)
+
+        worker.on_result = held_result
+        worker.on_fail = queue._on_gt_fail
+        try:
+            assert _write_tick(queue, cam, 1)
+            assert started.wait(2.0), "worker never picked up the first job"
+            assert _write_tick(queue, cam, 2)
+            time.sleep(0.05)
+            dropped_before = int(worker.stats().get("gt_dropped") or 0)
+            for i in range(3, 9):
+                t0 = time.perf_counter()
+                ok = _write_tick(queue, cam, i)
+                times.append(time.perf_counter() - t0)
+                assert ok, f"colour submit failed on overflow tick {i}"
+            dropped_after = int(worker.stats().get("gt_dropped") or 0)
+            assert dropped_after - dropped_before >= 1, worker.stats()
+            assert max(times) < 0.08, (
+                f"full-queue submit blocked the tick: overflow times_s={times}"
+            )
+        finally:
+            hold.set()
+            queue.close(timeout_s=10.0)
+            worker.close(timeout_s=5.0)
+    print(
+        "full-queue submit never blocks: "
+        f"overflow n={len(times)} max={max(times)*1000:.2f} ms "
+        f"mean={sum(times)/len(times)*1000:.2f} ms "
+        f"dropped=+{dropped_after - dropped_before}"
+    )
+
+
 def check_shutdown_flush_keeps_queued_labels() -> None:
     import scripts.collect_scene_lanes as collect
 
@@ -432,6 +494,32 @@ def check_mutants_are_caught() -> None:
     assert caught_block, f"blocking-put mutant was not caught (tick spent {spent:.3f}s)"
     print("mutant caught: blocking put")
 
+    # 2b) Blocking put only when the queue is full. The empty-queue tick
+    # budget still passes; check_full_queue_submit_never_blocks must fail.
+    def blocking_put_when_full(self, job):
+        nbytes = int(job.nbytes or 0)
+        with self._lock:
+            full = (
+                self._closed
+                or self._queued >= self.max_depth
+                or self._bytes + nbytes > self.max_bytes
+            )
+        if full:
+            time.sleep(0.2)
+        return real_submit(self, job)
+
+    TrainGtOfftick.try_submit = blocking_put_when_full  # type: ignore[method-assign]
+    try:
+        caught_full = False
+        try:
+            check_full_queue_submit_never_blocks()
+        except AssertionError:
+            caught_full = True
+    finally:
+        TrainGtOfftick.try_submit = real_submit  # type: ignore[method-assign]
+    assert caught_full, "full-queue blocking-put mutant was not caught"
+    print("mutant caught: blocking put when queue is full")
+
     # 3) Silent drop: try_submit rejects without incrementing dropped.
     def silent_drop(self, job):
         return False
@@ -482,6 +570,7 @@ def main() -> None:
     check_submit_does_not_wait_for_slow_gt()
     check_pairing_uses_capture_snapshot_not_later_state()
     check_bounded_queue_counts_and_logs_drops()
+    check_full_queue_submit_never_blocks()
     check_shutdown_flush_keeps_queued_labels()
     check_take_train_gt_compat_still_decodes()
     check_mutants_are_caught()

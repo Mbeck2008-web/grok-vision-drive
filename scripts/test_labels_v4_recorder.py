@@ -725,6 +725,8 @@ def check_short_collect_writes_recorder_files() -> None:
         assert code == 0, text[-2000:]
         # The live log names the BeamNGpy wire in use (this fake module has no __version__).
         assert "collect beamngpy __version__=None pipelined=false" in text, text[:2000]
+        # Per-run ctl_reads summary carries the empty-traffic lamp skip counter (traffic here is not empty).
+        assert " lamps_skipped=0" in text, [ln for ln in text.splitlines() if "ctl_reads" in ln]
         _assert_short_collect(out, made, bng, lead, parked)
     finally:
         sys.stdout = old_out

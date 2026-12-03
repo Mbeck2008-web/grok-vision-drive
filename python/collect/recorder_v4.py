@@ -280,16 +280,22 @@ def _brake_lights_for(name: str, handles: dict[str, Any]) -> Any:
         return None
 
 
-def with_brake_lights(cars: list[dict[str, Any]] | None, bng: Any) -> list[dict[str, Any]]:
+def with_brake_lights(
+    cars: list[dict[str, Any]] | None, bng: Any, stats: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """Copy each traffic row and store that vehicle's ``brake_lights`` (or null).
 
     No traffic rows means no lamp to read, so the vehicle lookup (two GE round-trips
     every traffic read, IQU45 bench 2026-12-02: always ``[]``) is skipped. The
-    output is the same ``[]`` either way.
+    output is the same ``[]`` either way. Each such skip adds 1 to
+    ``stats["lamps_skipped"]`` when a ``stats`` dict is given (the recorder's
+    ``ctl_reads``, printed and saved per run).
     """
     _sweep_abandoned()
     rows = [car for car in list(cars or []) if isinstance(car, dict)]
     if not rows:
+        if isinstance(stats, dict):
+            stats["lamps_skipped"] = int(stats.get("lamps_skipped") or 0) + 1
         return []
     try:
         handles = _connected_by_name(bng)

@@ -1757,7 +1757,8 @@ class RunStop:
         if self.ctl_reads is not None:  # an all-null probe or traffic run shows here
             c = self.ctl_reads
             print(f"collect ctl_reads pipelined={'true' if c['pipelined'] else 'false'} probes={c['probes']} "
-                  f"probe_null={c['probe_null']} traffic_reads={c['traffic_reads']} traffic_null={c['traffic_null']}",
+                  f"probe_null={c['probe_null']} traffic_reads={c['traffic_reads']} traffic_null={c['traffic_null']} "
+                  f"lamps_skipped={c.get('lamps_skipped', 0)}",
                   flush=True)
         print(f"collect stop reason={reason} code={code} done_s={done:.1f} target_s={target_txt}{tail}", flush=True)
         extra = {"stop_reason": reason, "stop_detail": self.detail or None, "stop_code": code, "stopped": time.time(), **self.pin}
@@ -3014,7 +3015,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         if not ctl_pipelined:
             print(f"collect ctl pipeline off: beamngpy __version__={bngpy_version!r} is not 1.36.x; "
                   "probe and traffic reads use separate round-trips", flush=True)
-        run.ctl_reads = {"pipelined": ctl_pipelined, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0}
+        run.ctl_reads = {"pipelined": ctl_pipelined, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0,
+                         "lamps_skipped": 0}
         ctl_meta_for: int | None = None
         ai_cmd = control_log.ai_cmd_state()
         static_done: set[str] = set()
@@ -3317,7 +3319,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     traffic_now = None
                 if traffic_now is not None:
                     try:
-                        traffic_now = with_brake_lights(traffic_now, bng)
+                        traffic_now = with_brake_lights(traffic_now, bng, run.ctl_reads)
                     except Exception:
                         # The helper already masks. This only runs if it raises.
                         traffic_now = [

@@ -669,6 +669,25 @@ def check_fallback_never_touches_private_connection() -> None:
     print(f"fallback (beamngpy {seen}): no private attribute or received_messages touched; seeded entry untouched")
 
 
+def check_lamps_skipped_counted() -> None:
+    """Each empty-traffic skip (no dict rows -> no lookup) adds 1 to stats["lamps_skipped"]."""
+    with _beamngpy():
+        bng = Bng(2, connected=True)
+        stats: dict = {"traffic_reads": 0, "lamps_skipped": 0}
+        assert rec.with_brake_lights([], bng, stats) == []
+        assert rec.with_brake_lights(None, bng, stats=stats) == []
+        assert rec.with_brake_lights(["junk", 3], bng, stats) == []
+        assert stats["lamps_skipped"] == 3, stats
+        rows = rec.with_brake_lights([{"name": "gvd_traffic_0"}], bng, stats)
+        assert [r["brake_lights"] for r in rows] == [0]
+        assert stats["lamps_skipped"] == 3, stats  # a real lookup is not a skip
+        fresh: dict = {}
+        rec.with_brake_lights([], bng, fresh)
+        assert fresh == {"lamps_skipped": 1}, fresh
+        assert rec.with_brake_lights([], bng) == []  # stats stays optional
+    print("lamps_skipped counts empty-traffic skips only")
+
+
 # Rows from main 6bbddf0 recorder_v4.with_brake_lights for fallback_rows() (beamngpy 1.35.1, no
 # send-ahead). Regenerate only with /workspace/swarm/swarm-2/probes/vehpoll_fallback_golden.py.
 MAIN_6BBDDF0_FALLBACK = (
@@ -711,6 +730,7 @@ def main() -> None:
     check_abandoned_cap_goes_serial_then_resumes()
     check_fallback_is_byte_identical_to_main()
     check_fallback_never_touches_private_connection()
+    check_lamps_skipped_counted()
     print("test_recorder_veh_poll: OK")
 
 

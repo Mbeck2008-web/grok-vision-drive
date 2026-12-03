@@ -15,6 +15,8 @@ with no connection, so ``poll_sensors`` raises before any wait ("unconnected").
 from __future__ import annotations
 
 import json
+import re
+import socket
 import sys
 import threading
 import time
@@ -298,6 +300,8 @@ class Conn:
         self.held: list[tuple[int, object, int]] = []  # written late: (rid, msg, sends to skip)
         self.received_messages: dict[int, object] = {}
         self.cond = threading.Condition()
+        self.timeout_s: float | None = None  # socket timeout: a wait that expires raises socket.timeout
+        self.blocking = 0  # recv calls that found the wire empty (a real wait)
 
     def deliver(self, rid: int, msg: object) -> None:
         with self.cond:
@@ -326,6 +330,10 @@ class Conn:
             return self.received_messages.pop(req_id)
         while True:
             with self.cond:
+                if not self.wire:
+                    self.blocking += 1
+                    if self.timeout_s is not None and not self.cond.wait_for(lambda: bool(self.wire), self.timeout_s):
+                        raise socket.timeout("timed out")
                 while not self.wire:
                     self.cond.wait()
                 rid, msg = self.wire.pop(0)
@@ -551,6 +559,78 @@ def check_abandoned_cap_goes_serial_then_resumes() -> None:
     print("abandoned cap: N -> (max stale+abandoned, serial calls at cap, sent-ahead on recovery):", summary)
 
 
+def _clear_module_state() -> None:
+    for name in ("_ABANDONED", "_RETIRED"):
+        getattr(rec, name, []).clear()  # module state from earlier cases (absent on main)
+
+
+def _healthy(bng: WireBng) -> None:
+    bng.fail_current = False
+    bng.player = "now"
+
+
+@watchdog
+def check_lost_replies_free_their_slots() -> None:
+    """F1 (Breaker: _stalled_and_lost(64)). 64 player-id replies are lost for good (socket reset),
+    then the sim is healthy. The set must not stay full: one serial round trip retires the lost
+    ids, the next lookup sends ahead again; nothing stale is ever matched or left parked."""
+    _clear_module_state()
+    with _beamngpy():
+        bng = WireBng("never")
+        for tick_no in range(CAP):
+            assert _wire_tick(bng, tick_no) < TICK_BOUND_S
+        assert len(rec._ABANDONED) == CAP, len(rec._ABANDONED)
+        _healthy(bng)
+        _wire_tick(bng, 100)  # at the cap: serial lookup, replies match their own ids
+        assert len(rec._ABANDONED) <= CAP and len(getattr(rec, "_RETIRED", [])) <= CAP
+        resumed = _lookup_once(bng)
+        assert resumed, f"still serial after a good round trip, len(_ABANDONED)={len(rec._ABANDONED)}"
+        assert len(rec._ABANDONED) == 0, len(rec._ABANDONED)
+        _wire_tick(bng, 101)  # ego/probe/traffic replies still match their ids on the next ticks
+        _no_player_reply_left(bng)
+        # a retired id whose reply does turn up after all is swept, not parked for good
+        late = bng.player_ids[0]
+        bng.conn.deliver(late, {"type": "getPlayerVehicleID", "id": "0", "vid": "ego"})
+        bng.conn.send({"type": "QueueLuaCommandGE"}).recv()  # another reader parks it
+        rec.with_brake_lights([{"name": "gvd_traffic_0", "pos": [0.0, 1.0, 0.0]}], bng)
+        assert late not in bng.conn.received_messages, "late reply of a retired id left parked"
+    print("lost replies: set full at 64, one serial round trip frees it, pipelining resumes, no stale match")
+
+
+@watchdog
+def check_player_wait_timeout_is_not_waited_twice() -> None:
+    """F2 (Breaker). get_current answers, the sent-ahead player-id wait times out. Main waits once
+    for the player id; so must we: no second (serial) blocking wait, reply abandoned not read."""
+    _clear_module_state()
+    with _beamngpy():
+        bng = WireBng("never")
+        bng.fail_current = False
+        bng.conn.timeout_s = 0.05
+        handles = rec._connected_by_name(bng)
+        assert bng.conn.blocking <= 1, f"{bng.conn.blocking} blocking waits for the player id (main: 1)"
+        assert bng.sent_types.count("GetPlayerVehicleID") == 1, bng.sent_types  # no serial retry sent
+        assert len(rec._ABANDONED) == 1, rec._ABANDONED  # the lost reply is tracked, not leaked
+        # player unknown, as when main's own ask fails: the ego is not excluded, but a traffic row
+        # only ever looks up its own name
+        assert "gvd_traffic_0" in handles, handles
+        # a reply that turns up later is parked by id and swept; never read as another reply
+        bng.conn.deliver(bng.player_ids[0], {"type": "getPlayerVehicleID", "id": "0", "vid": "ego"})
+        _healthy(bng)
+        _wire_tick(bng, 5)
+        _no_player_reply_left(bng)
+    print("player-id wait timeout: one blocking wait (as main), reply abandoned, next ticks match their ids")
+
+
+def check_version_gate_is_ascii_only() -> None:
+    """F3 (Breaker): ``\\d`` accepts non-ASCII digits, so '1.36.\u0663' passed as 1.36.x."""
+    for version, ok in (("1.36", True), ("1.36.0", True), (" 1.36.12 ", True), ("1.36.\u0663", False),
+                        ("1.36.\u0661\u0662", False), ("1.35.1", False), ("1.360", False)):
+        with _beamngpy(version):
+            assert rec._beamngpy_136() is ok, (version, "recorder")
+        assert collect._beamngpy_pipeline_ok(version) is ok, (version, "collect")
+    print("version gate: ASCII digits only (recorder and collect agree)")
+
+
 class Spy:
     """Public attributes only. ANY get or set of an underscore name (other than dunders) or of
     ``received_messages`` is logged in ``touched`` and raises: on a non-1.36 BeamNGpy the
@@ -728,6 +808,9 @@ def main() -> None:
     check_late_player_reply_dropped()
     check_player_reply_past_bound_dropped()
     check_abandoned_cap_goes_serial_then_resumes()
+    check_lost_replies_free_their_slots()
+    check_player_wait_timeout_is_not_waited_twice()
+    check_version_gate_is_ascii_only()
     check_fallback_is_byte_identical_to_main()
     check_fallback_never_touches_private_connection()
     check_lamps_skipped_counted()

@@ -144,25 +144,42 @@ def check_zero_cars_empty_list_no_lookup() -> None:
 
 def check_no_extra_serial_waits() -> None:
     """Traffic rides every tick's poll frame: one wait per tick, none of its own; lamps stay 2 Hz."""
+    # The fake collector clock advances 0.1 s per tick (the 10 Hz period). Five ticks
+    # stay inside one TRAFFIC_EVERY_S (0.5 s) lamp period. Six ticks land on the 0.5 s
+    # float edge (IQU45: a second lamp sample; this host's uptime rounded the other way).
     for cars in ([], CARS):
-        r = _run(cars, "1.36")
+        r = _run(cars, "1.36", ticks=5)
         assert r["own_waits"] == 0 and r["tick_waits"] == r["polls"], r["kinds"]
         assert r["traffic_calls"] == r["polls"], (r["traffic_calls"], r["polls"])
         lamp_rows = [row for row in r["rows"] if row.get("traffic") is not None]
-        assert len(lamp_rows) == 1, [row.get("traffic") for row in r["rows"]]  # fake ticks are ms apart: 2 Hz -> 1
+        assert len(lamp_rows) == 1, [row.get("traffic") for row in r["rows"]]
         # The lamp lookup (get_current + player id) runs on the 2 Hz rows only, never per tick.
         assert r["lookups"] == (1 if cars else 0), r["lookups"]
+    # A later tick past 0.5 s takes a second lamp sample (index 5 or 6: 5*0.1 is
+    # the same float edge), still no extra serial wait.
+    r = _run(CARS, "1.36", ticks=7)
+    assert r["own_waits"] == 0 and r["tick_waits"] == r["polls"], r["kinds"]
+    lamps = [i for i, row in enumerate(r["rows"]) if row.get("traffic") is not None]
+    assert lamps[0] == 0 and lamps[1] in (5, 6) and len(lamps) == 2, lamps
+    assert r["lookups"] == 2, r["lookups"]
     print("traffic read every tick in the poll frame: own_waits=0, lamp lookup 2 Hz only")
 
 
 def check_sequential_wire_keeps_cadence() -> None:
     """No pipelined wire: no per-tick read (it would wait its own frame); other rows are null, not []."""
-    r = _run(CARS, None)
+    r = _run(CARS, None, ticks=5)
     rows = r["rows"]
     traffic_frames = sum(1 for k in r["kinds"] if "traffic" in k)
     assert r["traffic_calls"] == 1 and traffic_frames == 1, (r["traffic_calls"], r["kinds"])
     assert _pose(rows[0])["cars"] and rows[0]["traffic_pose"]["ts"] == rows[0]["cams"]["main"]["cap_est"]
     assert all(row.get("traffic_pose", "missing") is None for row in rows[1:]), [row.get("traffic_pose") for row in rows]
+    # A later tick past 0.5 s takes a second sample (index 5 or 6: 5*0.1 is the
+    # same float edge); the gap rows stay null, not forward-filled or [].
+    r2 = _run(CARS, None, ticks=7)
+    poses = [row.get("traffic_pose") for row in r2["rows"]]
+    on = [i for i, p in enumerate(poses) if p is not None]
+    assert r2["traffic_calls"] == 2, (r2["traffic_calls"], r2["kinds"])
+    assert on[0] == 0 and on[1] in (5, 6) and len(on) == 2, on
     print("sequential wire: 2 Hz read kept, other rows traffic_pose=null")
 
 
@@ -250,10 +267,16 @@ def check_reader_never_forward_fills_null() -> None:
     assert got[0]["cars"][0]["id"] == 7 and got[4]["cars"][0]["id"] == 8
     assert got[1] is None and got[2] is None and got[3] is None, got
     # The sequential (non-1.36) collector path already writes null on off-cadence rows.
-    r = _run(CARS, None)
+    # ticks=5 stays inside one 0.5 s period (see check_no_extra_serial_waits).
+    r = _run(CARS, None, ticks=5)
     poses = [rec.traffic_pose_of(row) for row in r["rows"]]
     assert poses[0] is not None and poses[0]["cars"], poses
     assert all(p is None for p in poses[1:]), poses
+    r2 = _run(CARS, None, ticks=7)
+    poses2 = [rec.traffic_pose_of(row) for row in r2["rows"]]
+    on = [i for i, p in enumerate(poses2) if p is not None]
+    assert on[0] == 0 and on[1] in (5, 6) and len(on) == 2, on
+    assert poses2[on[0]]["cars"] and poses2[on[1]]["cars"], poses2
     print(f"traffic_pose_of never forward-fills: 3 nulls stay None, sequential clip nulls={sum(p is None for p in poses)}")
 
 
@@ -262,7 +285,7 @@ def check_2hz_flag_keeps_cadence_on_136() -> None:
     import os
 
     try:
-        r = _run(CARS, "1.36", extra=["--traffic-pose-2hz"])
+        r = _run(CARS, "1.36", ticks=5, extra=["--traffic-pose-2hz"])
     except SystemExit as exc:
         raise AssertionError("--traffic-pose-2hz was not accepted") from exc
     assert r["traffic_calls"] == 1 and r["own_waits"] == 0, (r["traffic_calls"], r["kinds"])
@@ -271,7 +294,7 @@ def check_2hz_flag_keeps_cadence_on_136() -> None:
     old = os.environ.get("GVD_TRAFFIC_POSE_2HZ")
     os.environ["GVD_TRAFFIC_POSE_2HZ"] = "1"
     try:
-        env_r = _run(CARS, "1.36")
+        env_r = _run(CARS, "1.36", ticks=5)
     finally:
         if old is None:
             os.environ.pop("GVD_TRAFFIC_POSE_2HZ", None)
@@ -279,6 +302,11 @@ def check_2hz_flag_keeps_cadence_on_136() -> None:
             os.environ["GVD_TRAFFIC_POSE_2HZ"] = old
     assert env_r["traffic_calls"] == 1, env_r["traffic_calls"]
     assert all(row.get("traffic_pose") is None for row in env_r["rows"][1:])
+    r7 = _run(CARS, "1.36", ticks=7, extra=["--traffic-pose-2hz"])
+    poses = [row.get("traffic_pose") for row in r7["rows"]]
+    on = [i for i, p in enumerate(poses) if p is not None]
+    assert r7["traffic_calls"] == 2 and r7["own_waits"] == 0, (r7["traffic_calls"], r7["kinds"])
+    assert on[0] == 0 and on[1] in (5, 6) and len(on) == 2, on
     print("2 Hz flag/env: 1 traffic read on 1.36, later rows traffic_pose=null")
 
 

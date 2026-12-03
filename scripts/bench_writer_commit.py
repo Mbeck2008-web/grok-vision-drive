@@ -19,6 +19,10 @@ Phases (each in its own dir under <out>/bwc_<stamp>/, removed afterwards unless 
      tick by tick. Shows what parallel plane writes would buy on this disk.
   P3 product queue: ``RawWriteQueue`` with 1 and 4 ENCODE workers: (a) flood with back-pressure -> max sustained
      end-to-end ticks/s; (b) paced at --feed-hz (default 10) -> drops, queue peak, commit_s under encode contention.
+     Every commit is timed (n == written is checked). Queue depth is sampled every 50 ms over the WHOLE run (feed + drain) and
+     at every commit end, split into ready (encoded, waiting for the single commit thread: growing = the WRITER is the cap) and
+     queued (waiting for an encode worker: growing = ENCODE is the cap); thirds + slope + growing/flat verdict (a verdict on
+     a span < 60 s is marked indicative; use --paced-n 900 for 90 s).
 
 Default (no args) is lane-safe for ``run_job.ps1 -Job scripts:bench_writer_commit.py`` (300 s limit, no args): it fits a
 200 s budget by shrinking each phase. Larger runs: --n 500 --p2-n 150 --p3-n 200 --budget-s 900 --out E:\\GVD_data\\probes.
@@ -61,6 +65,32 @@ def stats(xs: list[float]) -> dict[str, float]:
         return {"n": 0, "mean": float("nan"), "p50": float("nan"), "p95": float("nan"), "max": float("nan")}
     s = sorted(xs)
     return {"n": len(xs), "mean": statistics.fmean(xs), "p50": s[len(s) // 2], "p95": s[min(len(s) - 1, int(0.95 * (len(s) - 1)))], "max": s[-1]}
+
+
+def trend(ts: list[float], vs: list[float]) -> dict[str, Any]:
+    """Growing vs flat: least-squares slope and first-third vs last-third mean. Growing = last third higher by >2 items and 25% of max."""
+    n = len(vs)
+    if n < 9:
+        return {"n": n, "verdict": "too few samples"}
+    third = n // 3
+    first, last = statistics.fmean(vs[:third]), statistics.fmean(vs[-third:])
+    mt, mv = statistics.fmean(ts), statistics.fmean(vs)
+    den = sum((t - mt) ** 2 for t in ts) or 1e-12
+    slope = sum((t - mt) * (v - mv) for t, v in zip(ts, vs)) / den
+    growing = (last - first) > max(2.0, 0.25 * max(vs)) and slope > 0
+    span = ts[-1] - ts[0]
+    verdict = "GROWING" if growing else "flat/bounded"
+    if span < 60.0:
+        verdict += f" [span {span:.0f} s < 60 s: indicative only]"
+    return {"n": n, "span_s": span, "first_third_mean": first, "last_third_mean": last, "slope_per_min": slope * 60.0, "max": max(vs), "verdict": verdict}
+
+
+def peek(q: Any) -> dict[str, int]:
+    """Read-only look at RawWriteQueue's counters (under its own lock): depth = queued + encoding + ready + committing.
+    ``ready`` = encoded, waiting for the single commit thread => growing means the WRITER is the cap;
+    ``queued`` = still waiting for an encode worker => growing means ENCODE is the cap."""
+    with q._lock:
+        return {"depth": int(q._inflight()), "queued": int(q._queued), "encoding": int(q._encoding), "ready": int(q._ready_n), "committing": int(q._committing)}
 
 
 def f_ms(x: float) -> str:
@@ -270,6 +300,8 @@ class TimedWriter:
         self._inner = inner
         self.commit_s: list[float] = []
         self.done_t: list[float] = []
+        self.depth: list[dict[str, int]] = []
+        self.q: Any = None
 
     def write_encoded(self, enc: Any, **kw: Any) -> Any:
         t0 = PC()
@@ -279,6 +311,7 @@ class TimedWriter:
             t1 = PC()
             self.commit_s.append(t1 - t0)
             self.done_t.append(t1)
+            self.depth.append(peek(self.q) if self.q is not None else {"depth": -1, "queued": -1, "ready": -1})
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -289,8 +322,19 @@ def phase_queue(root: Path, raws: list, n: int, workers: int, feed_hz: float, de
 
     tw = TimedWriter(new_writer(root))
     q = RawWriteQueue(tw, max_depth=64, workers=workers)
+    tw.q = q
     submitted = 0
     t_start = PC()
+    samples: list[tuple[float, dict[str, int]]] = []
+    stop_s = threading.Event()
+
+    def sampler() -> None:  # queue depth over the WHOLE run (feed + drain), every 50 ms
+        while not stop_s.is_set():
+            samples.append((PC() - t_start, peek(q)))
+            stop_s.wait(0.05)
+
+    sth = threading.Thread(target=sampler, name="bwc-qdepth", daemon=True)
+    sth.start()
     period = 1.0 / feed_hz if feed_hz > 0 else 0.0
     nxt = t_start
     sub_t: list[float] = []
@@ -313,8 +357,11 @@ def phase_queue(root: Path, raws: list, n: int, workers: int, feed_hz: float, de
         if q.submit(raws[i % len(raws)], **fake_tick_kwargs(i)):
             submitted += 1
     t_sub_end = PC()
+    t_feed_end = PC()
     drained = q.wait_empty(timeout_s=120.0)
     t_done = PC()
+    stop_s.set()
+    sth.join(timeout=1.0)
     st = q.stats()
     rep = q.close(timeout_s=60.0)
     total = t_done - t_start
@@ -322,11 +369,34 @@ def phase_queue(root: Path, raws: list, n: int, workers: int, feed_hz: float, de
     out = {"encode_workers": workers, "feed": f"paced {feed_hz:g} Hz" if period else "flood (back-pressure at depth 60 / queue bytes)", "submitted_ok": submitted,
            "dropped": st["dropped_frames"], "written": st["written"], "queue_peak": st["queue_peak"], "drained": drained,
            "flush_ok": rep["ok"], "commit_s": s, "wall_s": total, "end_to_end_ticks_per_s": st["written"] / total if total else 0.0,
-           "feed_wall_s": t_sub_end - t_start}
+           "feed_wall_s": t_sub_end - t_start,
+           "commit_s_all": {"n": len(tw.commit_s), "mean": s["mean"], "p95": s["p95"], "p50": s["p50"], "max": s["max"], "equals_written": len(tw.commit_s) == st["written"]},
+           "queue_depth_run": {"samples": len(samples), "at_commit": stats([float(d["depth"]) for d in tw.depth]),
+                               **{f"{key}": {"stats": stats([float(v[key]) for _t, v in samples]),
+                                             "trend_feed_phase": trend([t for t, _v in samples if t <= t_feed_end - t_start], [float(v[key]) for t, v in samples if t <= t_feed_end - t_start]),
+                                             "trend_whole_run": trend([t for t, _v in samples], [float(v[key]) for _t, v in samples])}
+                                  for key in ("depth", "ready", "queued")}},
+           "queue_depth_series_50ms": [[round(t, 3), v["depth"], v["ready"], v["queued"]] for t, v in samples][:4000]}
     if tw.done_t and len(tw.done_t) > 10:
         span = tw.done_t[-1] - tw.done_t[len(tw.done_t) // 4]
         out["steady_ticks_per_s"] = (len(tw.done_t) - len(tw.done_t) // 4 - 1) / span if span > 0 else 0.0
     return out
+
+
+def print_q(r: dict[str, Any]) -> None:
+    c = r["commit_s_all"]
+    print(f"   commit_s over EVERY commit: n={c['n']} (== written: {c['equals_written']}) mean {f_ms(c['mean'])} p95 {f_ms(c['p95'])} ms", flush=True)
+    q = r["queue_depth_run"]
+    for key, what in (("depth", "total in flight"), ("ready", "ENCODED, waiting for the commit thread (growing = writer is the cap)"),
+                      ("queued", "waiting for an encode worker (growing = encode is the cap)")):
+        t = q[key]["trend_feed_phase"]
+        w = q[key]["trend_whole_run"]
+        if t.get("verdict") == "too few samples":
+            print(f"   queue {key} ({what}): too few samples", flush=True)
+            continue
+        print(f"   queue {key:6} ({what}): feed phase thirds {t['first_third_mean']:.1f} -> {t['last_third_mean']:.1f}, max {t['max']:.0f}, slope {t['slope_per_min']:+.1f}/min => {t['verdict']}; whole run incl. drain slope {w.get('slope_per_min', float('nan')):+.1f}/min", flush=True)
+    a = q["at_commit"]
+    print(f"   queue depth at every commit end: mean {a['mean']:.1f} p95 {a['p95']:.0f} max {a['max']:.0f}; sampled {q['samples']}x @50 ms (series [t_s, depth, ready, queued] in the json). Flood runs saturate the queue by design: read the PACED runs.", flush=True)
 
 
 def rm_tree(p: Path, marker: Path) -> None:
@@ -418,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
             res.setdefault("p3_flood", {})[f"encode_workers_{wk}"] = r = phase_queue(d, raws, args.p3_n, wk, 0.0, PC() + 0.4 * max(10.0, left() / 2))
             print(f"\nP3a RawWriteQueue flood, {wk} encode worker(s): written {r['written']} dropped {r['dropped']} flush_ok {r['flush_ok']} peak depth {r['queue_peak']}", flush=True)
             print(row("commit_s (under encode contention)", r["commit_s"]), flush=True)
+            print_q(r)
             print(f"   end-to-end {r['end_to_end_ticks_per_s']:.2f} ticks/s over {r['wall_s']:.1f} s; steady (after first 25%) {r.get('steady_ticks_per_s', 0):.2f} ticks/s", flush=True)
             if not args.keep:
                 rm_tree(d, marker)
@@ -428,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
             res.setdefault("p3_paced", {})[f"encode_workers_{wk}"] = r = phase_queue(d, raws, n, wk, args.feed_hz, PC() + max(15.0, left() / 2))
             print(f"\nP3b RawWriteQueue paced {args.feed_hz:g} Hz, {wk} encode worker(s): submitted {r['submitted_ok']} DROPPED {r['dropped']} written {r['written']} peak depth {r['queue_peak']} flush_ok {r['flush_ok']}", flush=True)
             print(row("commit_s", r["commit_s"]), flush=True)
+            print_q(r)
             if not args.keep:
                 rm_tree(d, marker)
     if "traced" not in skip and left() > 15:

@@ -21,9 +21,11 @@ if the worker re-reads live buffers, if put blocks, or if drops are silent):
    never emitted as labeled (no unpaired colour row without the mark).
    Fails if drop marking is stripped.
 7. Training loaders honor that mark: leftover train-gt files are
-   masked or excluded, never served as labels. A partial drop (1 of 8
-   cams) masks only the dropped cam. Fails if the loader ignores
+   masked, never served as labels. Fails if the loader ignores
    ``gt_dropped_cams``.
+8. ``recording_to_shards`` skips a dropped cam (1 of 8: other 7 kept)
+   and excludes a tick whose 8 cams were all dropped. Fails if
+   ``recording_to_shards`` ignores ``gt_dropped``.
 """
 from __future__ import annotations
 
@@ -516,19 +518,12 @@ def check_dropped_gt_row_is_marked_not_labeled() -> None:
 
 
 def check_loader_honors_gt_dropped() -> None:
-    """Loaders mask/exclude dropped train-gt; leftover files are never served as labels.
+    """labels_for_row / load_sensor_aux_targets mask a dropped cam.
 
-    (a) labels_for_row: leftover PNGs + cache, cam marked dropped -> valid=0.
-    (b) recording_to_shards: 1 of 8 dropped -> other 7 labeled; all 8 dropped -> excluded.
+    Leftover PNGs and a populated aux cache must not be served as labels
+    (same all-masked tensors as a missing file).
     """
-    import json
-
-    import cv2
-    import yaml
-
-    from python.data.occ_shards import OccShardDataset, recording_to_shards
     from python.data.raw_frames import RawFrameWriter, write_sem_classes
-    from python.perception.occ_geometry import rig_cams
     from python.train.scene_net import labels_for_row
     from python.train.sensor_aux import AUX_H, AUX_W, load_sensor_aux_targets
 
@@ -557,6 +552,17 @@ def check_loader_honors_gt_dropped() -> None:
         assert labels["aux_depth_valid"].sum() == 0 and labels["aux_sem_valid"].sum() == 0
         kept = labels_for_row({"i": 0}, root=root, aux_depth=True, aux_sem=True)
         assert kept["aux_depth_valid"].sum() > 0 and kept["aux_sem_valid"].sum() > 0
+    print("loader honors gt_dropped: leftover aux masked")
+
+
+def _occ_recording_with_drops(tmp: Path):
+    """3 ticks x 8 cams: none dropped, rear only, all 8. Leftover planes stay on disk."""
+    import json
+
+    import cv2
+    import yaml
+
+    from python.perception.occ_geometry import rig_cams
 
     sys.path.insert(0, str(ROOT / "tests"))
     from synthetic_occ import SEM_CLASSES, render
@@ -569,36 +575,61 @@ def check_loader_honors_gt_dropped() -> None:
         dict(c, live_res=[64, 48] if c.get("live_res", [0, 0])[1] == 480 else [64, 36])
         for c in cfg["cameras"]
     ]
+    rec = Path(tmp) / "rec8"
+    rows = []
+    for i, drop in enumerate((frozenset(), frozenset({"rear"}), frozenset(cams))):
+        files = {}
+        for cid, cam in cams.items():
+            d, s, bgr = render(cam)
+            for kind, arr in (("", bgr), ("_depth", d), ("_sem", s)):
+                rel = f"raw/{cid}{kind}/{i:06d}.png"
+                (rec / rel).parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(rec / rel), arr)
+                files[f"{cid}{kind}"] = {"file": rel}
+        row = {"i": i, "t": 0.1 * i, "cams": files, "ego": {"pos": [0, 0, 0], "dir": [0, 1, 0]}}
+        if drop:
+            row.update(gt_dropped=True, gt_dropped_cams=sorted(drop),
+                       gt_dropped_reason={c: "job_cap" for c in sorted(drop)})
+        rows.append(row)
+    (rec / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    (rec / "sem_classes.json").write_text(json.dumps(SEM_CLASSES))
+    return rec, cfg, cams
+
+
+def _assert_occ_partial_drop(ds, cams) -> None:
+    """(a) 1 of 8 dropped: leftover rear plane skipped, other 7 kept, RGB intact."""
+    by_i = {int(ds[i]["meta"]["i"]): ds[i] for i in range(len(ds))}
+    assert 1 in by_i, sorted(by_i)
+    s1 = by_i[1]
+    kept7 = sorted(c for c in cams if c != "rear")
+    assert sorted(s1["images"]) == sorted(cams)
+    assert "rear" not in s1["meta"]["label_cams"]
+    assert sorted(s1["meta"]["label_cams"]) == kept7
+
+
+def _assert_occ_full_drop(ds) -> None:
+    """(b) All 8 dropped: that tick is excluded (no sample)."""
+    by_i = {int(ds[i]["meta"]["i"]): ds[i] for i in range(len(ds))}
+    assert 2 not in by_i, "all-dropped tick was emitted as a labeled sample"
+    assert len(ds) == 2, len(ds)
+
+
+def check_occ_shards_honor_gt_dropped() -> None:
+    """recording_to_shards must not fuse leftover planes for gt_dropped cams."""
+    from python.data.occ_shards import OccShardDataset, recording_to_shards
+
     with tempfile.TemporaryDirectory() as tmp:
-        rec = Path(tmp) / "rec8"
-        rows = []
-        for i, drop in enumerate((frozenset(), frozenset({"rear"}), frozenset(cams))):
-            files = {}
-            for cid, cam in cams.items():
-                d, s, bgr = render(cam)
-                for kind, arr in (("", bgr), ("_depth", d), ("_sem", s)):
-                    rel = f"raw/{cid}{kind}/{i:06d}.png"
-                    (rec / rel).parent.mkdir(parents=True, exist_ok=True)
-                    cv2.imwrite(str(rec / rel), arr)
-                    files[f"{cid}{kind}"] = {"file": rel}
-            row = {"i": i, "t": 0.1 * i, "cams": files, "ego": {"pos": [0, 0, 0], "dir": [0, 1, 0]}}
-            if drop:
-                row.update(gt_dropped=True, gt_dropped_cams=sorted(drop),
-                           gt_dropped_reason={c: "job_cap" for c in sorted(drop)})
-            rows.append(row)
-        (rec / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        (rec / "sem_classes.json").write_text(json.dumps(SEM_CLASSES))
+        rec, cfg, cams = _occ_recording_with_drops(Path(tmp))
         ds = OccShardDataset(recording_to_shards(rec, Path(tmp) / "sh", cfg))
         try:
-            assert len(ds) == 2, len(ds)
-            all_cams, kept7 = sorted(cams), sorted(c for c in cams if c != "rear")
-            s0, s1 = ds[0], ds[1]
-            assert sorted(s0["images"]) == all_cams and sorted(s0["meta"]["label_cams"]) == all_cams
-            assert int(s1["meta"]["i"]) == 1 and sorted(s1["images"]) == all_cams
-            assert sorted(s1["meta"]["label_cams"]) == kept7
+            s0 = ds[0]
+            assert int(s0["meta"]["i"]) == 0
+            assert sorted(s0["meta"]["label_cams"]) == sorted(cams)
+            _assert_occ_partial_drop(ds, cams)
+            _assert_occ_full_drop(ds)
         finally:
             ds.close()
-    print("loader honors gt_dropped: aux masked, 7/8 kept, all-dropped tick excluded")
+    print("occ shards honor gt_dropped: 7/8 kept, all-dropped tick excluded")
 
 
 def check_shutdown_flush_keeps_queued_labels() -> None:
@@ -619,6 +650,26 @@ def check_shutdown_flush_keeps_queued_labels() -> None:
         assert len(state) == n
         assert all("main_depth" in r["cams"] and "main_sem" in r["cams"] for r in state)
     print(f"shutdown flush: {n}/{n} queued labels reached disk")
+
+
+
+def _occ_mutant_case(which: str) -> None:
+    """Run one occ assertion through the currently patched recording_to_shards."""
+    from python.data.occ_shards import OccShardDataset
+    import python.data.occ_shards as occ_shards
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rec, cfg, cams = _occ_recording_with_drops(Path(tmp))
+        ds = OccShardDataset(occ_shards.recording_to_shards(rec, Path(tmp) / "sh", cfg))
+        try:
+            if which == "partial":
+                _assert_occ_partial_drop(ds, cams)
+            elif which == "full":
+                _assert_occ_full_drop(ds)
+            else:
+                raise ValueError(which)
+        finally:
+            ds.close()
 
 
 def _catch(fn) -> bool:
@@ -825,6 +876,30 @@ def check_mutants_are_caught() -> None:
     assert caught_loader, "loader-ignores-gt_dropped mutant was not caught"
     print("mutant caught: loader ignores gt_dropped")
 
+    # 7) recording_to_shards ignores gt_dropped: leftover planes are fused.
+    import python.data.occ_shards as occ_shards
+    import python.train.sensor_aux as sensor_aux_occ
+
+    real_rts = occ_shards.recording_to_shards
+
+    def ignore_occ_dropped(root, out_dir, cams_cfg, **kwargs):
+        saved = sensor_aux_occ.dropped_train_gt_cams
+        sensor_aux_occ.dropped_train_gt_cams = lambda row: frozenset()
+        try:
+            return real_rts(root, out_dir, cams_cfg, **kwargs)
+        finally:
+            sensor_aux_occ.dropped_train_gt_cams = saved
+
+    occ_shards.recording_to_shards = ignore_occ_dropped
+    try:
+        caught_partial = _catch(lambda: _occ_mutant_case("partial"))
+        caught_full = _catch(lambda: _occ_mutant_case("full"))
+    finally:
+        occ_shards.recording_to_shards = real_rts
+    assert caught_partial, "occ-ignore-gt_dropped mutant was not caught on partial 1-of-8 drop"
+    assert caught_full, "occ-ignore-gt_dropped mutant was not caught on full-drop exclusion"
+    print("mutant caught: recording_to_shards ignores gt_dropped (partial and full)")
+
 def check_take_train_gt_compat_still_decodes() -> None:
     """Existing tests call take_train_gt() after poll and still get arrays."""
     import scripts.collect_scene_lanes as collect
@@ -848,6 +923,7 @@ def main() -> None:
     check_byte_cap_drops_before_job_count()
     check_dropped_gt_row_is_marked_not_labeled()
     check_loader_honors_gt_dropped()
+    check_occ_shards_honor_gt_dropped()
     check_shutdown_flush_keeps_queued_labels()
     check_take_train_gt_compat_still_decodes()
     check_mutants_are_caught()

@@ -3409,7 +3409,6 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             mono = time.monotonic()
             due: dict[str, Any] = {}
             due_stamps: dict[str, Any] = {}
-            gt_jobs: list[Any] = []
             for cid in cam_sched.tick(mono, list(frames)):
                 due[cid] = frames[cid]
                 if cid in stamps:

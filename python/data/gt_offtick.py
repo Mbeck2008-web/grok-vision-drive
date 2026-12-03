@@ -27,7 +27,6 @@ DEFAULT_WORKERS = 2
 
 OnResult = Callable[["GtJob", dict[str, Any]], None]
 OnFail = Callable[["GtJob", BaseException], None]
-OnDrop = Callable[["GtJob"], None]
 
 _DECODE_FAIL = {"n": 0}
 
@@ -40,7 +39,6 @@ def decode_failures() -> int:
 def note_decode_failure() -> int:
     _DECODE_FAIL["n"] = int(_DECODE_FAIL["n"]) + 1
     return int(_DECODE_FAIL["n"])
-
 
 
 def _owned(value: Any) -> Any:
@@ -167,13 +165,11 @@ class TrainGtOfftick:
         workers: int = DEFAULT_WORKERS,
         on_result: OnResult | None = None,
         on_fail: OnFail | None = None,
-        on_drop: OnDrop | None = None,
     ) -> None:
         self.max_depth = max(1, int(max_depth))
         self.max_bytes = max(1, int(max_bytes))
         self.on_result = on_result
         self.on_fail = on_fail
-        self.on_drop = on_drop
         self._q: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
         self._bytes = 0
@@ -237,28 +233,9 @@ class TrainGtOfftick:
                 accepted = True
         if not accepted:
             job.drop_reason = reason
-            if self.on_drop is not None:
-                try:
-                    self.on_drop(job)
-                except Exception:
-                    pass
             return False
-        try:
-            self._q.put_nowait(job)
-        except queue.Full:
-            with self._lock:
-                self._queued = max(0, self._queued - 1)
-                self._bytes = max(0, self._bytes - nbytes)
-                self.enqueued = max(0, self.enqueued - 1)
-                self.dropped += 1
-                self.dropped_job_cap += 1
-            job.drop_reason = "job_cap"
-            if self.on_drop is not None:
-                try:
-                    self.on_drop(job)
-                except Exception:
-                    pass
-            return False
+        # Queue is unbounded; the bound is the check above (never blocks).
+        self._q.put_nowait(job)
         return True
 
     def close(self, timeout_s: float = 120.0) -> dict[str, Any]:

@@ -100,8 +100,6 @@ def check_bracket_contains_render() -> None:
 
 
 def check_signature_is_stale_frame_qc() -> None:
-    from python.data.raw_frames import read_image_file
-
     try:
         from python.train.stale_frame_qc import frame_signature  # type: ignore[import-not-found]
     except ImportError:  # not on main yet: the recorder uses its byte-identical twin
@@ -118,14 +116,8 @@ def check_signature_is_stale_frame_qc() -> None:
     with tempfile.TemporaryDirectory() as d:
         row = RawFrameWriter(d, []).write({"main": got["image"]}, t=time.time(), timestamps={"main": 1.0})
         on_disk = frame_signature(Path(d) / row["cams"]["main"]["file"])
-        disk_img = read_image_file(Path(d) / row["cams"]["main"]["file"])
-    # The written PNG is the signed frame (stale_frame_qc definition, full frame) ...
-    assert frame_signature(got["image"]) == on_disk, on_disk
-    # ... and the bracket sig is the strided sig of those same pixels (gvd-cam-fetch-parallel AC3).
-    from python.data.capture_stamp import frame_sig_strided
-
-    assert got["window"]["sig"] == frame_sig_strided(got["image"]) == frame_sig_strided(disk_img), got["window"].get("sig")
-    print("  written PNG == stale_frame_qc.frame_signature of the frame; bracket sig == frame_sig_strided of it")
+    assert got["window"]["sig"] == frame_signature(got["image"]) == on_disk, (got["window"].get("sig"), on_disk)
+    print("  recorder signature == stale_frame_qc.frame_signature (definition) of the written PNG")
 
 
 # ---- synthetic clip: ego at v m/s along +x, ego read every 0.2 s, true capture DELTA before it ----

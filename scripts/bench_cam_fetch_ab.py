@@ -105,21 +105,23 @@ def rss_mb() -> tuple[float | None, float | None]:
 
 
 class Legacy:
-    """Put origin/main's per-cam work back (numpy BGR, full sha256 sig) for the legacy modes."""
+    """Put origin/main's per-cam work back (numpy BGR) for the legacy modes.
+
+    The recorder already signs with full ``frame_sig`` (same as main); only the
+    fused cv2 BGR path has to be disabled to recover main's numpy colour path.
+    """
 
     def __init__(self) -> None:
-        from python.data import capture_stamp
         from python.sensors import cameras
 
-        self.cs, self.cam = capture_stamp, cameras
-        self.real = (capture_stamp.frame_sig_strided, cameras._rgb_to_bgr_fused)
+        self.cam = cameras
+        self.real = cameras._rgb_to_bgr_fused
 
     def __enter__(self) -> None:
-        self.cs.frame_sig_strided = lambda image, *a, **k: self.cs.frame_sig(image)
         self.cam._rgb_to_bgr_fused = lambda arr: None
 
     def __exit__(self, *exc: Any) -> None:
-        self.cs.frame_sig_strided, self.cam._rgb_to_bgr_fused = self.real
+        self.cam._rgb_to_bgr_fused = self.real
 
 
 def pct(xs: list[float], q: float) -> float:

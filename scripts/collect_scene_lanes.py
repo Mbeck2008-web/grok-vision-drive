@@ -4532,8 +4532,9 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
     if image is not None and _CAPTURE_BRACKET["on"]:
         from python.data import capture_stamp
 
-        # Strided sample (capture_stamp.SIG_STRIDE): catches any change covering one stride x stride block.
-        window["sig"] = capture_stamp.frame_sig_strided(image)
+        # Full-frame sig, same definition as stale_frame_qc / main. The changed-or-repeat
+        # decision and the capture brackets stay byte-identical to main (AC4; CE2).
+        window["sig"] = capture_stamp.frame_sig(image)
     gt: dict[str, Any] = {}
     gt_exc: BaseException | None = None
     if image is not None and (

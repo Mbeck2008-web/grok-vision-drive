@@ -11,9 +11,10 @@
   _shutdown_fetch_pool (called from _main's finally: exit and Ctrl-C).
 * colour_to_bgr: pixel-identical to the old numpy path and to cv2.cvtColor for every input
   kind its callers pass; RGBA/RGB uint8 goes through one fused cv2 pass.
-* frame_sig_strided: guaranteed to catch any change that alters every pixel of one
-  SIG_STRIDE x SIG_STRIDE block, anywhere; identical frame -> same sig; a block one pixel
-  smaller placed between the samples is NOT guaranteed (documented bound, shown here).
+* capture brackets use the full frame_sig (same definition as main / stale_frame_qc).
+  CE2: one 4x4 cam, frames A, A, then A with pixel (0,1)=255, gives main's changed [10,21].
+  serial-vs-N (N in 0,1,2,8,16) stays byte-identical — including 1x1, 3x3 and thin-strip
+  changes — to serial and to main's capture_bracket(frame_sig) stamps.
 """
 from __future__ import annotations
 
@@ -455,88 +456,215 @@ def check_bgr_consumers_pixel_identical() -> None:
     print(f"bgr consumers: {len(got) + 1} call sites pixel-identical to cv2 RGBA->BGR; writer PNG bytes unchanged")
 
 
-# ----------------------------------------------------------------- AC3 sig
+# ----------------------------------------------------------------- AC4 / CE2: full-frame sig brackets
 
-def check_strided_sig_bound() -> None:
-    from python.data.capture_stamp import SIG_STRIDE, capture_bracket, frame_sig_strided
+def check_ce2_sub_bound_change_matches_main_brackets() -> None:
+    """One 4x4 cam, reads at [0,1], [10,11], [20,21] of A, A, A with pixel (0,1)=255.
 
-    s = SIG_STRIDE
-    assert s >= 2
-    rng = np.random.default_rng(11)
-    shapes = [(48, 64, 3), (23, 37, 3), (480, 640, 3), (s, s, 3), (2 * s + 1, 3 * s - 1, 3)]
-    caught = missed_below = trials_below = 0
-    for shape in shapes:
-        img = rng.integers(0, 256, size=shape, dtype=np.uint8)
-        sig = frame_sig_strided(img)
-        assert sig is not None and frame_sig_strided(img.copy()) == sig  # identical -> same
-        h, w = shape[:2]
-        for _ in range(120):
-            # at the bound or larger: every pixel of a >= s x s block changed, anywhere
-            bh, bw = int(rng.integers(s, min(h, 3 * s) + 1)), int(rng.integers(s, min(w, 3 * s) + 1))
-            y, x = int(rng.integers(0, h - bh + 1)), int(rng.integers(0, w - bw + 1))
-            ch = int(rng.integers(0, 3))
-            mod = img.copy()
-            mod[y : y + bh, x : x + bw, ch] ^= np.uint8(int(rng.integers(1, 256)))
-            assert frame_sig_strided(mod) != sig, (shape, (y, x, bh, bw, ch))
-            caught += 1
-        # one below the bound, placed fully between the samples: not guaranteed (documents the bound)
-        if h > s and w > s:
-            for y in range(1, h - (s - 1) + 1, s):
-                for x in range(1, w - (s - 1) + 1, s):
-                    if y + s - 1 > h or x + s - 1 > w:
-                        continue
-                    mod = img.copy()
-                    mod[y : y + s - 1, x : x + s - 1] ^= np.uint8(0xFF)
-                    trials_below += 1
-                    missed_below += frame_sig_strided(mod) == sig
-                    if trials_below > 400:
-                        break
-                if trials_below > 400:
-                    break
-    assert trials_below and missed_below == trials_below, (missed_below, trials_below)
-    # shape/dtype change is a change
-    img = rng.integers(0, 256, size=(48, 64, 3), dtype=np.uint8)
-    assert frame_sig_strided(img) != frame_sig_strided(img[:, :-1])
-    assert frame_sig_strided(img) != frame_sig_strided(img.astype(np.uint16))
-    assert frame_sig_strided(None) is None or isinstance(frame_sig_strided(None), str)
-    # no fresh frame flagged stale: a sequence where every frame changes by >= one s x s block
-    prev = None
-    frame = img.copy()
-    for i in range(200):
-        y, x = int(rng.integers(0, 48 - s + 1)), int(rng.integers(0, 64 - s + 1))
-        frame = frame.copy()
-        frame[y : y + s, x : x + s] ^= np.uint8(1 + i % 255)
-        fields, prev = capture_bracket(prev, 10.0 + i, 10.0 + i + 0.001, frame_sig_strided(frame))
-        if i:
-            assert fields["cap_how"] == "changed", (i, fields)
-    # and an identical re-read is a repeat with the same bracket
-    fields2, _ = capture_bracket(prev, 300.0, 300.001, frame_sig_strided(frame.copy()))
-    assert fields2["cap_how"] == "repeat" and fields2["cap_lo"] == prev["cap_lo"], fields2
-    print(f"sig: stride {s} catches every >= {s}x{s} changed block ({caught} fuzzed), identical -> same, "
-          f"{missed_below}/{trials_below} {s - 1}x{s - 1} between-sample blocks missed (bound is tight); "
-          "no fresh frame flagged repeat over 200 reads")
+    Main's full frame_sig gives changed [10, 21] on the third read. The recorder
+    path must match that exactly (Skeptic: Major under AC4). Base A is filled
+    with 1 so _read_camera does not drop an all-zero frame as unrendered; the
+    sampled stride-4 grid still misses pixel (0,1), which is what 292b14e did.
+    """
+    import scripts.collect_scene_lanes as collect
+    from python.data.capture_stamp import capture_bracket, frame_sig
+
+    class _SeqClock:
+        def __init__(self, perfs: list[float]) -> None:
+            self.perfs = list(perfs)
+            self.i = 0
+
+        def perf_counter(self) -> float:
+            v = self.perfs[self.i]
+            self.i += 1
+            return v
+
+        def monotonic(self) -> float:
+            return 100.0
+
+        def time(self) -> float:
+            return 1.7e9
+
+        @staticmethod
+        def sleep(s: float) -> None:
+            return None
+
+    class _Cam:
+        def __init__(self) -> None:
+            self.name = "gvd_collect_main"
+            self.resolution = (4, 4)
+            self.is_render_depth = False
+            self.is_render_annotations = False
+            self.gvd_transport = "shmem"
+            self.rgba = np.ones((4, 4, 4), np.uint8)
+            self.rgba[..., 3] = 255
+
+        def set_third(self) -> None:
+            self.rgba = self.rgba.copy()
+            self.rgba[0, 1, :3] = 255
+
+        def stream_raw(self):
+            return {"colour": self.rgba.tobytes()}
+
+    cam = _Cam()
+    clock = _SeqClock([0.0, 1.0, 10.0, 11.0, 20.0, 21.0])
+    real_time = collect.time
+    collect.time = clock  # type: ignore[assignment]
+    collect._CAP_PREV.clear()
+    stamps = []
+    frames = []
+    try:
+        for i in range(3):
+            if i == 2:
+                cam.set_third()
+            fr, st, reasons = collect._poll_cameras({"main": cam}, threads=0)
+            assert not reasons, reasons
+            frames.append(fr["main"])
+            s = st["main"]
+            stamps.append((s.get("cap_how"), s.get("cap_lo"), s.get("cap_hi")))
+    finally:
+        collect.time = real_time
+        collect._CAP_PREV.clear()
+
+    want = [("first", None, 1.0), ("changed", 0.0, 11.0), ("changed", 10.0, 21.0)]
+    assert stamps == want, stamps
+    prev: dict = {}
+    ref = []
+    for i, img in enumerate(frames):
+        f, prev = capture_bracket(prev, 10.0 * i, 10.0 * i + 1, frame_sig(img))
+        ref.append((f["cap_how"], f["cap_lo"], f["cap_hi"]))
+    assert ref == want, ref
+    # The zero-base min repro (Breaker's script) is the same third bracket via frame_sig.
+    a = np.zeros((4, 4, 3), np.uint8)
+    b = a.copy()
+    b[0, 1] = 255
+    prev = {}
+    zero_out = []
+    for i, img in enumerate((a, a, b)):
+        f, prev = capture_bracket(prev, 10.0 * i, 10.0 * i + 1, frame_sig(img))
+        zero_out.append((f["cap_how"], f["cap_lo"], f["cap_hi"]))
+    assert zero_out == want, zero_out
+    print("CE2: 4x4 cam A, A, A-with-pixel-(0,1)=255 -> changed [10, 21] (matches main)")
 
 
-def check_fetch_uses_strided_sig() -> None:
+def check_fetch_uses_full_frame_sig() -> None:
     import scripts.collect_scene_lanes as collect
     from python.data import capture_stamp
+    from python.data.capture_stamp import frame_sig
 
+    assert not hasattr(capture_stamp, "frame_sig_strided"), "strided sig must stay deleted"
     cams = _rig()
     seen = []
-    real = capture_stamp.frame_sig_strided
+    real = capture_stamp.frame_sig
 
     def spy(img, *a, **k):
         seen.append(img.shape)
         return real(img, *a, **k)
 
-    capture_stamp.frame_sig_strided = spy
+    capture_stamp.frame_sig = spy
     try:
-        collect._poll_cameras(cams, threads=0)
+        frames, stamps, _r = collect._poll_cameras(cams, threads=0)
     finally:
-        capture_stamp.frame_sig_strided = real
+        capture_stamp.frame_sig = real
     collect.take_train_gt()
     assert len(seen) == len(CIDS), seen
-    print("fetch: _fetch_camera signs with frame_sig_strided")
+    for cid, img in frames.items():
+        assert stamps[cid].get("cap_how") in {"first", "changed", "repeat"}
+        # first tick: every cam is "first"; the window sig still equals full frame_sig
+        fields, _ = capture_stamp.capture_bracket(None, stamps[cid]["pc_before"], stamps[cid]["pc_after"], frame_sig(img))
+        for key, val in fields.items():
+            assert stamps[cid][key] == val, (cid, key, stamps[cid][key], val)
+    print("fetch: _fetch_camera signs with full frame_sig; frame_sig_strided is gone")
+
+
+def check_threads_match_serial_and_main_with_sub_bound_changes() -> None:
+    """N in {0,1,2,8,16}: bytes, cap stamps and row order match serial and main
+    when some ticks change only a 1x1, a 3x3, or a thin strip (sub-bound).
+    """
+    import scripts.collect_scene_lanes as collect
+    from python.data.capture_stamp import capture_bracket, frame_sig
+
+    class _SubCam(_Cam):
+        def _make(self, t: int) -> bytes:
+            w, h = self.resolution
+            rng = np.random.default_rng(1000 * self.idx)
+            base = rng.integers(1, 256, size=(h, w, 4), dtype=np.uint8)
+            # Apply t cumulative mutations so the picture is a function of t only.
+            img = base
+            for k in range(1, t + 1):
+                img = img.copy()
+                kind = (k + self.idx) % 6
+                if kind == 0:
+                    continue  # repeat previous
+                if kind == 1:
+                    img[0, 1, :3] ^= np.uint8(0xFF)  # 1x1, missed by stride 4
+                elif kind == 2:
+                    img[0:3, 1:4, :3] ^= np.uint8(0xFF)  # 3x3 between samples
+                elif kind == 3:
+                    img[1:4, :, :3] ^= np.uint8(0xFF)  # 3-row full-width strip
+                elif kind == 4:
+                    img[:, 1:4, :3] ^= np.uint8(0xFF)  # 3-col full-height strip
+                else:
+                    img[0:8, 0:8, :3] ^= np.uint8(0xFF)  # >=4x4
+            return img.tobytes()
+
+        def set_tick(self, t: int) -> None:
+            self.tick = t
+            self._frame = self._make(t)
+
+    def run(threads: int, ticks: int = 36):
+        clock = _Clock()
+        cams = {cid: _SubCam(cid, i) for i, cid in enumerate(CIDS)}
+        real_time, real_fetch = collect.time, collect._fetch_camera
+
+        def fetch(cid, cam):
+            _LOCAL.cid, _LOCAL.k = cid, 0
+            try:
+                return real_fetch(cid, cam)
+            finally:
+                _LOCAL.cid = None
+
+        collect.time = clock  # type: ignore[assignment]
+        collect._fetch_camera = fetch
+        collect._CAP_PREV.clear()
+        out = []
+        try:
+            for t in range(ticks):
+                clock.tick = t
+                for cam in cams.values():
+                    cam.set_tick(t)
+                frames, stamps, reasons = collect._poll_cameras(cams, threads=threads)
+                out.append((frames, stamps, reasons, collect.take_train_gt()))
+        finally:
+            collect.time = real_time
+            collect._fetch_camera = real_fetch
+            collect._CAP_PREV.clear()
+            collect._shutdown_fetch_pool()
+        return out
+
+    ref = run(0)
+    hows = {s.get("cap_how") for _f, st, _r, _g in ref for s in st.values()}
+    assert {"first", "changed", "repeat"} <= hows, hows
+    for n in (1, 2, 8, 16):
+        got = run(n)
+        assert len(got) == len(ref)
+        for t, (a, b) in enumerate(zip(ref, got)):
+            _same(a, b, f"sub-bound threads={n} tick={t}")
+    # threads=0 equals main: capture_bracket on the full frame_sig of each BGR frame
+    prev: dict = {}
+    clock_cams = {cid: _SubCam(cid, i) for i, cid in enumerate(CIDS)}
+    for t, (frames, stamps, _r, _g) in enumerate(ref):
+        for cid, cam in clock_cams.items():
+            cam.set_tick(t)
+            want = _old_bgr(cam._frame, cam.resolution)
+            assert frames[cid].tobytes() == want.tobytes(), (t, cid)
+            st = stamps[cid]
+            fields, prev[cid] = capture_bracket(prev.get(cid), st["pc_before"], st["pc_after"], frame_sig(want))
+            for key, val in fields.items():
+                assert st[key] == val, (t, cid, key, st[key], val)
+            assert list(stamps) == list(CIDS)
+    print("identity (sub-bound): threads 0/1/2/8/16 same bytes, cap stamps and order over 36 ticks "
+          "with 1x1, 3x3, 3-row, 3-col and 8x8 changes; threads=0 == main (full frame_sig brackets)")
 
 
 # ----------------------------------------------------------------- pytest
@@ -565,12 +693,16 @@ def test_bgr_consumers_pixel_identical() -> None:
     check_bgr_consumers_pixel_identical()
 
 
-def test_strided_sig_bound() -> None:
-    check_strided_sig_bound()
+def test_ce2_sub_bound_change_matches_main_brackets() -> None:
+    check_ce2_sub_bound_change_matches_main_brackets()
 
 
-def test_fetch_uses_strided_sig() -> None:
-    check_fetch_uses_strided_sig()
+def test_fetch_uses_full_frame_sig() -> None:
+    check_fetch_uses_full_frame_sig()
+
+
+def test_threads_match_serial_and_main_with_sub_bound_changes() -> None:
+    check_threads_match_serial_and_main_with_sub_bound_changes()
 
 
 CHECKS = (
@@ -580,8 +712,9 @@ CHECKS = (
     check_pool_created_once_no_growth_and_shutdown,
     check_colour_to_bgr_pixel_identical,
     check_bgr_consumers_pixel_identical,
-    check_strided_sig_bound,
-    check_fetch_uses_strided_sig,
+    check_ce2_sub_bound_change_matches_main_brackets,
+    check_fetch_uses_full_frame_sig,
+    check_threads_match_serial_and_main_with_sub_bound_changes,
 )
 
 

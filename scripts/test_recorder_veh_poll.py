@@ -621,6 +621,62 @@ def check_player_wait_timeout_is_not_waited_twice() -> None:
     print("player-id wait timeout: one blocking wait (as main), reply abandoned, next ticks match their ids")
 
 
+@watchdog(limit_s=60.0)
+def check_reclaim_keeps_older_lost_ids_tracked() -> None:
+    """Breaker mutant m016. A reclaim first sweeps the abandoned replies that did arrive, then retires
+    only what is still missing. Arrived replies must not take ``_RETIRED`` slots (newest 64 kept)
+    from older ids still unanswered, or those ids are forgotten and their late reply stays parked."""
+    _clear_module_state()
+    with _beamngpy():
+        bng = WireBng("never")
+        for tick_no in range(CAP):  # batch A: 64 replies lost for good
+            _wire_tick(bng, tick_no)
+        lost = list(bng.player_ids)
+        _healthy(bng)
+        _wire_tick(bng, 100)  # serial round trip at the cap: A retired
+        assert sorted(r for _c, r in rec._RETIRED) == sorted(lost), rec._RETIRED
+        bng.fail_current, bng.player = True, "hold"
+        for tick_no in range(CAP):  # batch B: 64 more faults, replies held by a stalled sim
+            _wire_tick(bng, 200 + tick_no)
+        assert len(rec._ABANDONED) == CAP, len(rec._ABANDONED)
+        held = bng.player_ids[-CAP:]
+        bng.release()  # B replies reach the socket, behind nothing
+        _healthy(bng)
+        assert not _lookup_once(bng)  # at the cap: serial; get_current parks every B reply, then reclaim
+        retired = sorted(r for _c, r in rec._RETIRED)
+        assert retired == sorted(lost), f"older lost ids dropped from _RETIRED: {len(set(lost) - set(retired))}"
+        assert len(rec._ABANDONED) == 0 and not set(held) & set(bng.conn.received_messages)
+        late = lost[0]  # a batch-A reply turns up after all: still swept, not parked for good
+        bng.conn.deliver(late, {"type": "getPlayerVehicleID", "id": "0", "vid": "ego"})
+        bng.conn.send({"type": "QueueLuaCommandGE"}).recv()  # another reader parks it
+        rec.with_brake_lights([{"name": "gvd_traffic_0", "pos": [0.0, 1.0, 0.0]}], bng)
+        assert late not in bng.conn.received_messages, "late reply of an older retired id left parked"
+        _no_player_reply_left(bng)
+    print("reclaim: arrived replies swept first; all 64 older lost ids stay retired and their late reply is swept")
+
+
+@watchdog
+def check_failed_serial_ask_frees_no_slot() -> None:
+    """Breaker mutant m089. Only a serial player-id round trip that WORKED proves the missing replies
+    lost. At the cap with no player-id reply (API without ``get_player_vehicle_id``) nothing is
+    retired: the set stays full and lookups stay serial until a real round trip succeeds."""
+    _clear_module_state()
+    with _beamngpy():
+        bng = WireBng("never")
+        for tick_no in range(CAP):
+            _wire_tick(bng, tick_no)
+        _healthy(bng)
+        bng.vehicles = types.SimpleNamespace(get_current=bng._get_current)  # no player-id call at all
+        for _ in range(2):
+            assert not _lookup_once(bng), "sent ahead while at the cap"
+            assert len(rec._ABANDONED) == CAP and rec._RETIRED == [], (len(rec._ABANDONED), len(rec._RETIRED))
+        bng.vehicles.get_player_vehicle_id = bng._player  # a real serial round trip works
+        assert not _lookup_once(bng)
+        assert len(rec._ABANDONED) == 0 and len(rec._RETIRED) == CAP, (len(rec._ABANDONED), len(rec._RETIRED))
+        assert _lookup_once(bng), "pipelining did not resume after a working round trip"
+    print("failed serial ask: no slot freed (64 stay abandoned, serial); a working round trip frees them")
+
+
 def check_version_gate_is_ascii_only() -> None:
     """F3 (Breaker): ``\\d`` accepts non-ASCII digits, so '1.36.\u0663' passed as 1.36.x."""
     for version, ok in (("1.36", True), ("1.36.0", True), (" 1.36.12 ", True), ("1.36.\u0663", False),
@@ -628,6 +684,8 @@ def check_version_gate_is_ascii_only() -> None:
         with _beamngpy(version):
             assert rec._beamngpy_136() is ok, (version, "recorder")
         assert collect._beamngpy_pipeline_ok(version) is ok, (version, "collect")
+    with _NoBeamngpy():  # Breaker mutant m070: the gate is a real bool, also with no BeamNGpy installed
+        assert rec._beamngpy_136() is False
     print("version gate: ASCII digits only (recorder and collect agree)")
 
 
@@ -810,6 +868,8 @@ def main() -> None:
     check_abandoned_cap_goes_serial_then_resumes()
     check_lost_replies_free_their_slots()
     check_player_wait_timeout_is_not_waited_twice()
+    check_reclaim_keeps_older_lost_ids_tracked()
+    check_failed_serial_ask_frees_no_slot()
     check_version_gate_is_ascii_only()
     check_fallback_is_byte_identical_to_main()
     check_fallback_never_touches_private_connection()

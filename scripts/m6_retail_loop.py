@@ -1,36 +1,23 @@
 #!/usr/bin/env python3
 """IQU45 repro loop for the test_m6_retail Windows file-lock flake.
 
-The IQU45 failures were:
+Fix-agnostic: imports only the two checks that failed on IQU45
+(check_ffb_override_live, check_echo_old_mod_version_refused) and runs each
+``--times`` times (default 5). That is the same count on main and on the
+fix ref. 30 live iterations would miss the lane's 300 s per-script cap
+(the full test_m6_retail file is already ~55 s on a warm Linux box; each
+check_ffb_override_live spawns run_vision more than once).
 
-* check_ffb_override_live — WinError 5 on os.replace of echo_clock.tmp ->
-  echo_clock.json in _write_clock, racing the supervisor child's Path.read_text
-  (scripts/gvd_echo_clock_child.py:34).
-* check_echo_old_mod_version_refused — WinError 32 on gvd_ego.json unlink after
-  the supervisor was killed, racing a lingering read handle
-  (python/control/actuate.py:156 / python/runtime/paths.py:288).
-
-This script:
-
-* Runs those two live checks ``--live`` times (default 1). Each check spawns
-  run_vision, so 30 live iterations would miss the lane's 300 s per-script cap.
-* Runs a tight two-process race of the same replace/unlink operations
-  ``--times`` times (default 30). The child polls both files with Path.read_text
-  the way the supervisor does; the parent writes the clock and unlinks ego.
-
-Prints a pass/fail count and any traceback. Exits 1 on a failure, or if the
-wall budget (default 290 s) is hit before the requested work finishes. Import
-of the retry helpers falls back to bare os.replace / unlink so a cherry-picked
-copy of this file can still expose the flake on main.
+Wraps os.replace / os.unlink / os.remove to count PermissionError, and
+counts ``retried os.replace`` / ``retried unlink`` lines the fix prints.
+On main those retry logs stay 0 and a sharing violation fails the check.
+Exits 1 on any failed check or if the wall budget is hit early.
 """
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import subprocess
 import sys
-import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -42,141 +29,117 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from gvd_test_env import isolated_home  # noqa: E402
-
-try:
-    from test_m6_retail import (  # noqa: E402
-        _unlink_locked,
-        _write_clock,
-        check_echo_old_mod_version_refused,
-        check_ffb_override_live,
-    )
-except ImportError:  # main, or a tree from before the retry helpers
-    from test_m6_retail import (  # noqa: E402
-        check_echo_old_mod_version_refused,
-        check_ffb_override_live,
-    )
-
-    def _write_clock(clock_file: Path, t: float) -> None:
-        tmp = clock_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"t": t}), encoding="utf-8")
-        os.replace(tmp, clock_file)
-
-    def _unlink_locked(path: Path, *, missing_ok: bool = False) -> None:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            if missing_ok:
-                return
-            raise
-
+from test_m6_retail import (  # noqa: E402
+    check_echo_old_mod_version_refused,
+    check_ffb_override_live,
+)
 
 LIVE_CHECKS = (
     check_ffb_override_live,
     check_echo_old_mod_version_refused,
 )
 
-_READER = r"""
-import sys
-from pathlib import Path
-
-clock = Path(sys.argv[1])
-ego = Path(sys.argv[2])
-while True:
-    for path in (clock, ego):
-        try:
-            path.read_text(encoding="utf-8")
-        except (OSError, ValueError, UnicodeError):
-            pass
-"""
+# Shared default for both the fix ref and the main baseline ref.
+DEFAULT_TIMES = 5
+DEFAULT_BUDGET_S = 290.0
 
 
-def _race_round(folder: Path, writes: int) -> None:
-    clock = folder / "echo_clock.json"
-    ego = folder / "gvd_ego.json"
-    _write_clock(clock, 0.0)
-    ego.write_text(json.dumps({"k": 0}), encoding="utf-8")
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _READER, str(clock), str(ego)],
-        cwd=str(ROOT),
-    )
-    try:
-        for i in range(writes):
-            _write_clock(clock, float(i + 1))
-            ego.write_text(json.dumps({"k": i + 1}), encoding="utf-8")
-            _unlink_locked(ego, missing_ok=True)
-            ego.write_text(json.dumps({"k": i + 1}), encoding="utf-8")
-        got = json.loads(clock.read_text(encoding="utf-8"))
-        if got.get("t") != float(writes):
-            raise AssertionError(f"clock ended at {got!r}, want t={float(writes)}")
-    finally:
-        proc.kill()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        _unlink_locked(ego, missing_ok=True)
-        _unlink_locked(clock, missing_ok=True)
-        _unlink_locked(clock.with_suffix(".tmp"), missing_ok=True)
+def _install_counters(stats: dict) -> tuple:
+    real_replace = os.replace
+    real_unlink = os.unlink
+    real_remove = os.remove
+    real_stdout = sys.stdout
+
+    def _count_pe(fn):
+        def wrapped(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except PermissionError:
+                stats["permission_errors"] += 1
+                raise
+
+        return wrapped
+
+    class _Tee:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def write(self, data):
+            text = data if isinstance(data, str) else str(data)
+            if "retried os.replace" in text:
+                stats["retry_logs"] += text.count("retried os.replace")
+            if "retried unlink" in text:
+                stats["retry_logs"] += text.count("retried unlink")
+            return self.stream.write(data)
+
+        def flush(self):
+            return self.stream.flush()
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    os.replace = _count_pe(real_replace)  # type: ignore[method-assign]
+    os.unlink = _count_pe(real_unlink)  # type: ignore[method-assign]
+    os.remove = _count_pe(real_remove)  # type: ignore[method-assign]
+    sys.stdout = _Tee(real_stdout)  # type: ignore[assignment]
+    return real_replace, real_unlink, real_remove, real_stdout
+
+
+def _restore_counters(saved) -> None:
+    os.replace, os.unlink, os.remove, sys.stdout = saved
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-n", "--times", type=int, default=30, help="tight race rounds (default 30)")
     parser.add_argument(
-        "--live",
+        "-n",
+        "--times",
         type=int,
-        default=1,
-        help="how many times to run the two live checks (default 1; 30 would miss the 300 s cap)",
+        default=DEFAULT_TIMES,
+        help=f"runs of each live check (default {DEFAULT_TIMES}; same on both refs)",
     )
-    parser.add_argument("--writes", type=int, default=40, help="replace/unlink ops per race round")
-    parser.add_argument("--budget", type=float, default=290.0, help="wall-seconds budget (lane cap is 300)")
+    parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET_S, help="wall-seconds budget (lane cap is 300)")
     args = parser.parse_args(argv)
 
+    stats = {"permission_errors": 0, "retry_logs": 0}
+    saved = _install_counters(stats)
     started = time.monotonic()
     deadline = started + args.budget
     passed = 0
     failed = 0
     unfinished = 0
-
-    def remaining() -> float:
-        return deadline - time.monotonic()
-
-    def run(name: str, fn) -> None:
-        nonlocal passed, failed, unfinished
-        if remaining() <= 0:
-            unfinished += 1
-            print(f"SKIP {name}: budget exhausted", flush=True)
-            return
-        t0 = time.monotonic()
-        try:
-            fn()
-        except Exception:
-            failed += 1
-            print(f"FAIL {name} ({time.monotonic() - t0:.2f}s)", flush=True)
-            traceback.print_exc()
-            return
-        passed += 1
-        print(f"PASS {name} ({time.monotonic() - t0:.2f}s)", flush=True)
-
-    for i in range(1, args.live + 1):
-        for fn in LIVE_CHECKS:
-            def _live(fn=fn):
-                with isolated_home(prefix=f"gvd-m6loop-{fn.__name__}-"):
-                    fn()
-
-            run(f"live {fn.__name__} #{i}", _live)
-
-    for i in range(1, args.times + 1):
-        def _race(i=i):
-            with tempfile.TemporaryDirectory(prefix="gvd-m6loop-race-") as td:
-                _race_round(Path(td), args.writes)
-
-        run(f"race #{i}", _race)
+    total = args.times * len(LIVE_CHECKS)
+    print(
+        f"m6_retail_loop: times={args.times} checks={len(LIVE_CHECKS)} total={total} budget_s={args.budget:g}",
+        flush=True,
+    )
+    try:
+        for i in range(1, args.times + 1):
+            for fn in LIVE_CHECKS:
+                name = f"{fn.__name__} #{i}"
+                if time.monotonic() >= deadline:
+                    unfinished += 1
+                    print(f"SKIP {name}: budget exhausted", flush=True)
+                    continue
+                t0 = time.monotonic()
+                try:
+                    with isolated_home(prefix=f"gvd-m6loop-{fn.__name__}-"):
+                        fn()
+                except Exception:
+                    failed += 1
+                    print(f"FAIL {name} ({time.monotonic() - t0:.2f}s)", flush=True)
+                    traceback.print_exc()
+                    continue
+                passed += 1
+                print(f"PASS {name} ({time.monotonic() - t0:.2f}s)", flush=True)
+    finally:
+        _restore_counters(saved)
 
     wall = time.monotonic() - started
     print(
         f"m6_retail_loop: passed={passed} failed={failed} unfinished={unfinished} "
-        f"wall_s={wall:.1f} budget_s={args.budget:g}",
+        f"total={total} permission_errors={stats['permission_errors']} "
+        f"retry_logs={stats['retry_logs']} wall_s={wall:.1f} budget_s={args.budget:g}",
         flush=True,
     )
     if failed or unfinished:

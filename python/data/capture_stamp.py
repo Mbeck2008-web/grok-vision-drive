@@ -27,9 +27,11 @@ follow ``python/train/traffic_sync.FIELD_CLOCKS``:
   visible to the host, so an unstepped clip is label-grade only if landmark
   reprojection over the whole bracket says so (``clip_label_grade``).
 
-"Identical" is stale-frame QC's ``frame_signature`` definition (sha256 over
-repr((shape, dtype.str)) + pixel bytes), via ``python.data.frame_signature.frame_signature``
-(a dependency-free module, the same definition as stale_frame_qc).
+The recorder's bracket ("changed" vs "repeat") uses ``frame_sig``, stale-frame QC's
+full ``frame_signature`` definition (sha256 over repr((shape, dtype.str)) + pixel bytes),
+via ``python.data.frame_signature.frame_signature`` (a dependency-free module, the same
+definition as stale_frame_qc). Capture stamps stay byte-identical to main, including
+when the only change is smaller than 4 px on one axis (CE2 / AC4).
 
 A missing, non-finite, inverted or other-clock stamp is an unstamped frame:
 consumers fall back to the row pose marked "unstamped"; nothing raises, waits,

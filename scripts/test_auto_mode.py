@@ -177,13 +177,42 @@ def check_traffic_argv_is_placeable() -> None:
     assert "--no-vary-env" not in rot  # user opted into the rotation's env mix
     assert _collector_traffic_reason(rot) is None, rot
 
+    # Chosen behavior: fail loudly at plan/argv-build time.
+    # Auto Mode has no current-level name (empty map_name means "whatever is
+    # already loaded", and nothing in AutoOptions stores a real level), so we
+    # do not invent west_coast_usa / DEFAULT_MAPS as a fallback.
+    from python.collect.auto_mode import DEFAULT_MAPS, MAPS
+
+    bare = AutoOptions(traffic=True)
+    assert bare.map_name == "" and bare.maps == "", (bare.map_name, bare.maps)
+    argv = None
+    err: BaseException | None = None
     try:
-        collect_argv(AutoOptions(traffic=True), "collect_scene_lanes.py", python="py")
+        argv = collect_argv(bare, "collect_scene_lanes.py", python="py")
     except ValueError as exc:
-        msg = str(exc).lower()
-        assert "traffic" in msg and "map" in msg, exc
-    else:
-        raise AssertionError("expected ValueError when traffic is on and no map is set")
+        err = exc
+
+    # Negative: the rejected alternative (invent a level so argv has --maps
+    # <level>, silently drop --traffic, or emit a 0-car unplaceable command)
+    # cannot happen. These pins run if collect_argv returns, and name why.
+    if argv is not None:
+        flags = " ".join(str(x) for x in argv)
+        invented = {name for name in (*DEFAULT_MAPS, *MAPS) if name}
+        maps_val = argv[argv.index("--maps") + 1] if "--maps" in argv else ""
+        assert "--traffic" in argv, f"no-map + traffic silently dropped traffic: {flags}"
+        assert _collector_traffic_reason(argv) is None, (
+            f"no-map + traffic emitted an unplaceable 0-car command: {flags}"
+        )
+        assert not any(part in invented for part in maps_val.split(",") if part), (
+            f"no-map + traffic invented a level {maps_val!r}; Auto Mode has no current-level name"
+        )
+        raise AssertionError(f"no-map + traffic must fail at plan time, got {argv}")
+
+    # Chosen behavior: fail loudly at plan/argv-build time with a clear reason.
+    assert err is not None, "expected ValueError when traffic is on and no map is set"
+    msg = str(err).lower()
+    assert "traffic" in msg and "map" in msg, err
+    assert argv is None
 
     session = AutoSession(script=ROOT / "scripts" / "collect_scene_lanes.py")
     session.options.traffic = True
@@ -196,6 +225,8 @@ def check_traffic_argv_is_placeable() -> None:
     assert session.start(popen=popen) is False
     assert launched == []
     assert "traffic" in session.error.lower() and "map" in session.error.lower(), session.error
+    # Negative: start() must not launch a collector (0-car run or invented map).
+    assert all("--traffic" not in " ".join(cmd) or "--maps" in cmd for cmd in launched)
     print("auto_mode traffic argv is placeable (no-map fails at plan time)")
 
 

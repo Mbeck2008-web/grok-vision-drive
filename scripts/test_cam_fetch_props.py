@@ -722,6 +722,85 @@ def check_pool_once_bounded_shutdown() -> None:
     collect.take_train_gt()
 
 
+
+
+def check_pool_contracts() -> None:
+    """Pin the pool/default contracts the first pass left unguarded: resize on N change, 1 vs 2 cams,
+    threads=0 / parallel=False / module-state 0 are serial, _fetch_pool clamps to >=1, shutdown leaves n=0,
+    import-time defaults are serial and empty."""
+    collect, _ = _collect()
+    collect._shutdown_fetch_pool()
+    assert collect._FETCH_POOL["n"] == 0 and collect._FETCH_POOL["pool"] is None
+    cams8 = {cid: StubCam(cid, i, 9, 7, 3, "big") for i, cid in enumerate(CIDS)}
+    cams2 = {c: cams8[c] for c in CIDS[:2]}
+    cams1 = {c: cams8[c] for c in CIDS[:1]}
+
+    def tick(cams, **kw):
+        for cam in cams.values():
+            cam.set_tick(0)
+        collect._poll_cameras(cams, **kw)
+        collect.take_train_gt()
+
+    # 2 cams + threads=2 builds a 2-worker pool (the >1 bound is tight)
+    tick(cams2, threads=2)
+    assert collect._FETCH_POOL["pool"] is not None and collect._FETCH_POOL["n"] == 2, collect._FETCH_POOL
+    # changing N without shutdown rebuilds (or, not and)
+    tick(cams8, threads=8)
+    assert collect._FETCH_POOL["n"] == 8, collect._FETCH_POOL
+    tick(cams2, threads=2)
+    assert collect._FETCH_POOL["n"] == 2, "pool did not shrink when N changed without shutdown"
+    collect._shutdown_fetch_pool()
+    assert collect._FETCH_POOL["n"] == 0 and collect._FETCH_POOL["pool"] is None
+
+    # 1 cam stays serial even with threads=8
+    tick(cams1, threads=8)
+    assert collect._FETCH_POOL["pool"] is None, "single camera must not build a pool"
+
+    # threads=0 and parallel=False never build a pool
+    tick(cams8, threads=0)
+    assert collect._FETCH_POOL["pool"] is None
+    tick(cams8, parallel=False)
+    assert collect._FETCH_POOL["pool"] is None
+
+    # parallel=True is one worker per camera
+    tick(cams8, parallel=True)
+    assert collect._FETCH_POOL["n"] == 8, collect._FETCH_POOL
+    collect._shutdown_fetch_pool()
+
+    saved = dict(collect._CAM_FETCH)
+    try:
+        collect._CAM_FETCH.update(parallel=False, threads=0)
+        tick(cams8)
+        assert collect._FETCH_POOL["pool"] is None, "module-state threads=0 must stay serial"
+        collect._CAM_FETCH.clear()
+        collect._CAM_FETCH["parallel"] = False  # threads key missing: default 0
+        tick(cams8)
+        assert collect._FETCH_POOL["pool"] is None, "missing threads key must default to serial"
+    finally:
+        collect._CAM_FETCH.clear()
+        collect._CAM_FETCH.update(saved)
+
+    # _fetch_pool clamps n to >= 1
+    collect._shutdown_fetch_pool()
+    pool = collect._fetch_pool(0)
+    assert pool is not None and collect._FETCH_POOL["n"] == 1, collect._FETCH_POOL
+    collect._shutdown_fetch_pool()
+    assert collect._FETCH_POOL["n"] == 0
+
+    # import-time literals (fresh interpreter)
+    code = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[1] + '/scripts')\n"
+        "import scripts.collect_scene_lanes as c\n"
+        "print(json.dumps({'n': c._FETCH_POOL['n'], 'last_n': c._FETCH_POOL['last_n'],"
+        " 'parallel': c._CAM_FETCH['parallel'], 'threads': c._CAM_FETCH['threads']}))\n"
+    )
+    p = subprocess.run([PY, "-c", code, str(ROOT)], capture_output=True, text=True, timeout=60,
+                       env={k: v for k, v in os.environ.items() if k != "GVD_CAM_FETCH_THREADS"})
+    assert p.returncode == 0, p.stderr[-400:]
+    got = json.loads(p.stdout.strip().splitlines()[-1])
+    assert got == {"n": 0, "last_n": 0, "parallel": False, "threads": 0}, got
+
+
 def check_pool_ctrl_c_main_thread() -> None:
     """KeyboardInterrupt delivered to the main thread while it waits on the pool (real Ctrl-C shape),
     in a loop shaped like _main (try/finally: _shutdown_fetch_pool) -> surfaces, no worker survives."""
@@ -978,7 +1057,7 @@ CHECKS = [
     check_threads_equivalent_inprocess, check_threads_env_mirror_and_module_state,
     check_threads0_matches_main_serial_big_changes,
     check_fault_isolation_and_loud, check_fault_slow_camera_no_reorder,
-    check_pool_once_bounded_shutdown, check_pool_ctrl_c_main_thread, check_main_wires_flag_and_env,
+    check_pool_once_bounded_shutdown, check_pool_contracts, check_pool_ctrl_c_main_thread, check_main_wires_flag_and_env,
     check_main_finally_covers_poll_sites,
     check_bgr_consumers_pixel_identical, check_bgr_fused_path_taken, check_bgr_tone_path_unchanged,
 ]

@@ -824,9 +824,10 @@ def check_cap_values_and_serial_at_cap() -> None:
             assert not sim.conn.received_messages
             # healthy sim now. W5: at cap -> serial, no ahead send, output == main's
             ahead0, serial0 = sim.ahead_sends, sim.serial_calls
+            # read at_cap BEFORE the call: an F1 fix may free slots inside the call
+            at_cap = len(rec._ABANDONED) >= CAP
             sim.begin_call(None)
             out = rec.with_brake_lights([{"name": "car0"}, {"name": "nope"}], sim.bng)
-            at_cap = len(rec._ABANDONED) >= CAP
             main_sim = Sim([("car0", 1)])
             ref = base.with_brake_lights([{"name": "car0"}, {"name": "nope"}], main_sim.bng)
             assert dumps(out) == dumps(ref), (n, out, ref)

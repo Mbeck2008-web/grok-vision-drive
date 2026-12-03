@@ -119,6 +119,9 @@ class TickLog:
         for key, value in parts.items():
             line[key] = round(float(value), 4)
         line.update(self._notes)
+        if "ob_sum_s" in self._notes:
+            # PROBE (gvd/swarm2-otherprobe): other_s not covered by the ob_<block>_s timers (probe overhead + unmarked gaps).
+            line["ob_resid_s"] = round(parts["other_s"] - float(self._notes["ob_sum_s"]), 6)
         sim_t = self._notes.get("sim_t")
         if isinstance(sim_t, (int, float)):
             if self._last_sim_t is not None:

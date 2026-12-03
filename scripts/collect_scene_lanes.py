@@ -438,6 +438,15 @@ def build_parser() -> argparse.ArgumentParser:
             "Timing uses time.perf_counter, not monotonic. Also on if GVD_PROFILE_STAGES=1."
         ),
     )
+    parser.add_argument(
+        "--other-probe",
+        action="store_true",
+        help=(
+            "PROBE ONLY (gvd/swarm2-otherprobe): split other_s into ob_<block>_s sub-block timers, GC pauses and "
+            "loop-thread CPU on ticks.jsonl. Implies --profile-stages. Also on if GVD_OTHERPROBE=1. "
+            "GVD_OTHERPROBE_GIL=1 adds a 1 ms watchdog thread (GIL lateness)."
+        ),
+    )
     parser.add_argument("--rates", default="", help="Overrides, for example main=10,rear=1")
     parser.add_argument(
         "--traffic",
@@ -1962,6 +1971,11 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     _ATTACH_ONLY["ids"] = frozenset(attach_only) if attach_only else None
     env_prof = str(__import__("os").environ.get("GVD_PROFILE_STAGES", "")).strip().lower()
     _PROFILE_STAGES["on"] = bool(getattr(args, "profile_stages", False)) or env_prof in ("1", "true", "yes", "on")
+    env_op = str(os.environ.get("GVD_OTHERPROBE", "")).strip().lower()
+    if bool(getattr(args, "other_probe", False)) or env_op in ("1", "true", "yes", "on"):
+        _PROFILE_STAGES["on"] = True
+        _MARKS.enable(gil_gauge=str(os.environ.get("GVD_OTHERPROBE_GIL", "")).strip() in ("1", "true", "yes", "on"))
+        print(f"collect other_probe on gil_gauge={_MARKS._gil_thread is not None}", flush=True)
     print(
         f"collect cameras transport={_CAM_TRANSPORT['mode']} fetch={'parallel' if cam_parallel else 'serial'}"
         f" attach_only={sorted(attach_only) if attach_only else 'all'}"
@@ -2341,6 +2355,9 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         def _tick_sleep(mark: float) -> None:
             """Sleep the rest of the 0.1 s period and log how long the sleep took (--stepped: step the sim)."""
+            if _MARKS.on:
+                _MARKS.mark("pre_sleep")
+                ticks.note(**_MARKS.fields())
             began = time.perf_counter()
             if stepper is not None:
                 stepper.step()
@@ -2349,6 +2366,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             done = time.perf_counter()
             ticks.add("sleep_s", done - began)
             ticks.end(done)
+            _MARKS.skip()
 
         def _tick_elapsed(mark: float) -> float:
             """Seconds this tick covered: wall time, or the stepped sim period."""
@@ -3260,7 +3278,10 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if stepper is not None:
                 stepper.engage()  # after the car settled; a no-op while already paused
             tick_mark = time.perf_counter()
+            _tl_pc0 = time.perf_counter()
             ticks.start(tick_mark)
+            _tl_pc1 = time.perf_counter()
+            _MARKS.begin(tick_mark)
             try:
                 if stepper is not None:
                     frames, stamps, cam_reasons, settle_info = settle_frames(
@@ -3272,6 +3293,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 else:
                     frames, stamps, cam_reasons = _poll_cameras(cams)
                 ticks.add("poll_s", time.perf_counter() - tick_mark)
+                _MARKS.skip()
                 if _PROFILE_STAGES["on"] and _POLL_STAGES:
                     ticks.note(
                         fetch_s=_POLL_STAGES.get("fetch_s"),
@@ -3284,6 +3306,9 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         gt_sum_s=_POLL_STAGES.get("gt_sum_s"),
                         cam_stages=_POLL_STAGES.get("per_cam"),
                     )
+                if _MARKS.on:
+                    ticks.note(ob_tlstart_s=round(_tl_pc1 - _tl_pc0, 6))  # TickLog.start (prev line json+write): inside poll_s
+                _mk("poll_notes")
             except Exception as exc:
                 if not is_session_error(exc):
                     raise
@@ -3323,6 +3348,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 # Capture-worker hook (Redesigner, behind his flag): frames from latest(cid) enter here only
                 # through capture_stamp.admit_captured (stale seq / >1 sim frame off -> recorded missing).
                 stepper.require_settled("vehicle/traffic poll")
+            _mk("pre_veh")
             veh_mark = time.monotonic()
             veh_pc0 = time.perf_counter()
             want_probe = ctl_ticks % int(args.ctl_probe_every) == 0
@@ -3366,6 +3392,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         ]
             lights_pc1 = time.perf_counter()
             ticks.add("veh_s", lights_pc1 - veh_pc0)
+            _MARKS.skip()
             _vs = dict(_VEH_SPANS)
             if _PROFILE_STAGES["on"]:
               ticks.note(
@@ -3397,6 +3424,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if stepper is not None:
                 ticks.note(reads=max((e["reads"] for e in settle_info.values()), default=0),
                            settle_s=max((e["settle_s"] for e in settle_info.values()), default=0.0))
+            _mk("veh_notes")
             pos = sample.get("pos")
             direction = sample.get("dir")
             now = time.time()
@@ -3455,6 +3483,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     _tick_sleep(tick_mark)
                     tick_dt = _tick_elapsed(tick_mark)
                     continue
+            _mk("sample_derive")
             mono = time.monotonic()
             due: dict[str, Any] = {}
             due_stamps: dict[str, Any] = {}
@@ -3462,7 +3491,9 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 due[cid] = frames[cid]
                 if cid in stamps:
                     due_stamps[cid] = stamps[cid]
+            _mk("cam_sched")
             train_gt = take_train_gt()
+            _mk("take_train_gt")
             gt_dt = None if gt_prev_mono[0] is None else mono - gt_prev_mono[0]
             gt_prev_mono[0] = mono
             gt_bases = sorted({gid.rsplit("_", 1)[0] for gid in train_gt} & set(due))
@@ -3478,6 +3509,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
                         write_sem_classes(out, getattr(cams.get(base), "gvd_sem_palette", None))
                         sem_classes_written = True
+            _mk("gt_gate")
             if meter.frames == 0 and due:
                 print(
                     f"collect first tick cams={sorted(due)} bytes={frame_nbytes(due)}",
@@ -3500,6 +3532,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 )
             if _PROFILE_STAGES["on"]:
                 ticks.note(label_s=round(time.perf_counter() - label_pc0, 6))
+            _mk("label")
             driving = car_is_driving(speed_mps_f, dir_z, up_z, TIP_DIR_Z_LIVE)
             if not segment_open:
                 if driving:
@@ -3583,6 +3616,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     _tick_sleep(tick_mark)
                     tick_dt = _tick_elapsed(tick_mark)
                     continue
+            _mk("driving_pre_impact")
             # A crash shows as a speed drop between two ticks. Stop the move now
             # and respawn if the car stays stopped, instead of the 10 s stall.
             impact_decel = impact.update(tick_dt, speed_mps_f, settling=settle.active(done_s))
@@ -3647,6 +3681,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         print(f"collect excursion {segment_id} {clock.phase} line end, back to lane", flush=True)
                         clock.force_abort("line_end")
                         line_left_m = None
+            _mk("impact_excursion_pre")
             # LATERAL FRAME: ref node (state pos), gt_origin state_pos_ref_node. This live label
             # stays ref-frame; training labels are relabelled offline in the body-centreline
             # frame (scripts/relabel_v103.py, python/debug/vehicle_origin.py).
@@ -3684,6 +3719,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 None if pos is None else float(pos[1]),
                 heading,
             )
+            _mk("tech_paint_junction")
             window_ok = True
             start_kind: str | None = None
             if (
@@ -3735,6 +3771,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     print(f"collect gate {segment_id} {kind} {word} v_plan={v_plan:.1f}", flush=True)
                     gate_note = gate
                     gate_log_t = now_gate
+            _mk("gate")
             if excursions_on and not waypoint and driving:
                 paved = road_for(roads, hit) if hit is not None else None
                 move = clock.update(
@@ -3762,6 +3799,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 )
             else:
                 move = Excursion("cruise", 0.0, 0.0, 1, "")
+            _mk("clock_update")
             if lane_change_run is not None and clock.phase != "lane_change":
                 if clock.phase == "recover":
                     # LANE_CHANGE_S is up. A slow car has not reached the end of the ramp.
@@ -3855,6 +3893,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     clock.direction = int(used)
                     resolved = Excursion(move.phase, float(spec[0]), float(spec[1]), int(used), move.reason)
                 ai_key = (round(speed, 3), waypoint, resolved.phase, resolved.direction, map_name)
+            _mk("ai_plan")
             send_ai = last_ai != ai_key
             if not driving and not waypoint and last_ai is not None:
                 send_ai = False
@@ -3890,6 +3929,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         return code
                     tick_dt = 0.1
                     continue
+            _mk("route_driver")
             if send_ai:
                 commands = (
                     excursion_commands(
@@ -3919,6 +3959,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     f"excursion={resolved.phase}{gap_note}",
                     flush=True,
                 )
+            _mk("send_ai")
             move = resolved
             if lane_change_run is not None and move.phase == "lane_change":
                 # The label heading is the peak the sent line has reached so far:
@@ -3944,6 +3985,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 tip_z=TIP_DIR_Z_LIVE,
             )
             why = defer_stationary(why, stall_respawn_s, live.slow_s, _can_stall_respawn())
+            _mk("live_update")
             if impact_respawn_due:
                 # Logged impact on the previous tick (its row is written):
                 # respawn now instead of driving on damaged.
@@ -3988,6 +4030,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     return code
                 tick_dt = 0.1
                 continue
+            _mk("why_checks")
             tags = {
                 "segment": segment_id,
                 "map": map_name or None,
@@ -4027,6 +4070,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 for cid, cam_info in tags["stepped"]["cams"].items():
                     if isinstance(due_stamps.get(cid), dict):
                         due_stamps[cid].update(stepped_stamp(sample.get("sim_t"), cam_info, speed_mps_f))
+            _mk("tags")
             if ctl_meta_for != spawn_seq:
                 meta = control_log.parse_ve_meta(_ask_vehicle(vehicle, control_log.VE_META_PROBE))
                 # A spawned ego is the model the spawn asked for; the live object (maybe None)
@@ -4038,10 +4082,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     rig_warned.add(model_now)
                     print(f"collect WARNING camera rig calibrated on {camera_rig}, ego model is {model_now}: "
                           "config/cameras.yaml mounts are unproven on this car", flush=True)
+            _mk("veh_meta")
             row_i = None if row_base is None else int(row_base) + int(getattr(writer, "enqueued", 0) or 0)
             if settle_on and due:
                 settle.stamp(tags, done_s, now, row_i)
+            _mk("row_i_settle")
             q_before = writer.stats()
+            _mk("stats_before")
             submit_mark = time.perf_counter()
             queued = False
             if due:
@@ -4085,7 +4132,9 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 tags=tags,
             )
             ticks.add("submit_s", time.perf_counter() - submit_mark)
+            _MARKS.skip()
             q_after_stats = writer.stats() or {}
+            _mk("stats_after")
             write_err = q_after_stats.get("error")
             if write_err:
                 _save_progress(done_s, done_s if target_s == float("inf") else target_s)
@@ -4101,15 +4150,18 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 enc_s=q_before.get("encode_s_last"),
                 commit_s=q_before.get("commit_s_last"),
             )
+            _mk("q_notes")
             if impact_event is not None:
                 impact_event["i"] = row_i if queued else last_row_i
                 impact_event["i_row"] = "impact" if queued else "previous"
                 append_jsonl(out / IMPACTS_FILE, impact_event)
                 impact_respawn_due = impact_respawn_on
+            _mk("impact_io")
             yield_fire = False
             if queued:
                 sig_pc0 = time.perf_counter()
                 append_signal_tick(out / SIGNALS_FILE, bng, round(float(now), 6))
+                _mk("signals")
                 if _PROFILE_STAGES["on"]:
                     ticks.note(signals_s=round(time.perf_counter() - sig_pc0, 6))
                 if "veh_meta" in tags:
@@ -4121,6 +4173,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 yield_fire = yield_guard.update(
                     tick_dt, speed_mps_f, label_valid_at(tech, 10.0), settle.active(done_s)
                 )
+            _mk("post_row")
             if damage_f is not None:
                 damage_seen = True
             elif not damage_seen and not damage_warned and meter.frames >= DAMAGE_WARN_ROWS:
@@ -4144,6 +4197,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             except TypeError:
                 gt_ok = False
             meter.note(set(frames), gt_ok)
+            _mk("damage_meter")
             if yield_fire:
                 # Cut the spawn or segment, never its rows. See --min-live-yield.
                 rate = yield_guard.rate or 0.0
@@ -4282,6 +4336,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 if plan == "respawn":
                     tick_dt = 0.1
                     continue
+            _mk("yield_recheck")
             _tick_sleep(tick_mark)
             tick_dt = _tick_elapsed(tick_mark)
             done_s += tick_dt
@@ -4688,6 +4743,10 @@ _ATTACH_ONLY: dict[str, frozenset[str] | None] = {"ids": None}
 # Last _poll_cameras perf_counter sub-spans (seconds), wall and per-cam sum/max.
 _POLL_STAGES: dict[str, float] = {}
 _PROFILE_STAGES: dict[str, bool] = {"on": False}
+from python.collect.tick_marks import TickMarks  # noqa: E402  (probe only)
+
+_MARKS = TickMarks()
+_mk = _MARKS.mark
 
 
 def _poll_cameras(

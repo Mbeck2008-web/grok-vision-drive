@@ -234,8 +234,14 @@ def load_main_collect():
 
 
 def _norm_line(line: str) -> str:
-    """Drop run-to-run noise: temp paths, SHAs, PIDs, timestamps, settle hz/polls."""
-    line = re.sub(r"/tmp/gvd-collect-[A-Za-z0-9_]+", "/tmp/gvd-collect-<id>", line)
+    """Drop run-to-run noise: temp paths, SHAs, PIDs, timestamps, settle hz/polls.
+
+    collect_root names a fresh gvd-collect-<id> under GVD_TEST_DATA_DIR when that
+    is set (the Windows IQU45 lane: E:\\...\\gvd-collect-<id>\\...), else
+    under tempfile.gettempdir() (/tmp/gvd-collect-<id> on this box). Only the
+    directory id is run-to-run noise; match it in any path shape.
+    """
+    line = re.sub(r"gvd-collect-[A-Za-z0-9_]+", "gvd-collect-<id>", line)
     line = re.sub(r"\bpid=\d+", "pid=<pid>", line)
     line = re.sub(r"\b[0-9a-f]{40}\b", "<sha>", line)
     line = re.sub(r"\bhz=\d+(?:\.\d+)?", "hz=<hz>", line)
@@ -250,6 +256,50 @@ def _norm_line(line: str) -> str:
 
 def stdout_tail(text: str, n: int = TAIL_N) -> str:
     return "\n".join(_norm_line(line) for line in text.splitlines()[-n:])
+
+
+def test_norm_line_collect_paths() -> None:
+    """collect dir ids must collapse on Unix temp paths and Windows GVD_TEST_DATA_DIR paths.
+
+    IQU45 brk-benchsum-suite-70c968c failed test_entry_without_flag_is_unchanged
+    on the moving case because _norm_line only rewrote /tmp/gvd-collect-*.
+    These tails are the exact head vs main 6bbddf0 stdout from that job log.
+    """
+    unix_a = "collect status=/tmp/gvd-collect-abc123/status/collect.json"
+    unix_b = "collect status=/tmp/gvd-collect-xyz789/status/collect.json"
+    assert _norm_line(unix_a) == _norm_line(unix_b) == "collect status=/tmp/gvd-collect-<id>/status/collect.json"
+    win_a = (
+        r"collect status=E:\GVD_data\testlane\data\brk-benchsum-suite-70c968c"
+        r"\gvd-suite-b2j8gcfh\gvd-collect-8v591cb1\status\collect.json"
+    )
+    win_b = (
+        r"collect status=E:\GVD_data\testlane\data\brk-benchsum-suite-70c968c"
+        r"\gvd-suite-b2j8gcfh\gvd-collect-9ictc8ue\status\collect.json"
+    )
+    assert _norm_line(win_a) == _norm_line(win_b)
+    assert "gvd-collect-<id>" in _norm_line(win_a) and "gvd-collect-8v591cb1" not in _norm_line(win_a)
+    # Mixed separators also appear if a Path is printed with as_posix().
+    mixed = "collect status=E:/GVD_data/tmp/gvd-collect-aaaa/status/collect.json"
+    assert _norm_line(mixed) == "collect status=E:/GVD_data/tmp/gvd-collect-<id>/status/collect.json"
+
+    head = (
+        r"collect status=E:\GVD_data\testlane\data\brk-benchsum-suite-70c968c\gvd-suite-b2j8gcfh\gvd-collect-8v591cb1\status\collect.json"
+        "\ncollect ctl pipeline off: beamngpy __version__=None is not 1.36.x; probe and traffic reads use separate round-trips"
+        "\ncollect speed_range seg=current#0 kind=level range=8-17 src=default"
+        "\ncollect vehicle width current#0 source=etk800 width=1.80m half=0.90m (no get_bbox)"
+        "\ncollect cam drop wide=poll unrendered (all zeros)"
+        "\ncollect cameras live ['main', 'wide']"
+        "\ncollect first tick cams=['main', 'wide'] bytes=384"
+        "\ncollect driving current#0"
+        "\ncollect ai speed=8 m/s route=span excursion=cruise"
+        "\ncollect stop requested"
+        "\ncollect ctl_reads pipelined=false probes=2 probe_null=2 traffic_reads=1 traffic_null=1"
+        "\ncollect stop reason=requested code=0 done_s=0.0 target_s=60.0 stop file "
+        r"E:\GVD_data\testlane\data\brk-benchsum-suite-70c968c\gvd-suite-b2j8gcfh\gvd-collect-8v591cb1\scene\STOP"
+    )
+    main = head.replace("gvd-collect-8v591cb1", "gvd-collect-9ictc8ue")
+    assert stdout_tail(head) == stdout_tail(main)
+    assert "gvd-collect-8v591cb1" not in stdout_tail(head)
 
 
 MOVING = {

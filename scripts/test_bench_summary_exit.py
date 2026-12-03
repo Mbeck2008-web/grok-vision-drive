@@ -9,8 +9,11 @@ keeps its own code. Without the flag nothing changes.
 """
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
+import re
+import subprocess
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -114,16 +117,62 @@ def test_write_from_collect_dir_then_ok() -> None:
 
 # --- the real entry point: scripts/collect_scene_lanes.py main(), stub BeamNG (test_liveness rig) ---
 
-def run_collect(extra: list[str], state: dict, *, stop_on: int = 0, before=None) -> tuple[int, str, dict[str, str]]:
-    """collect.main() against the test_liveness fake session; returns (code, stdout, {file: text} of the out dir)."""
+def run_collect(
+    extra: list[str],
+    state: dict,
+    *,
+    stop_on: int = 0,
+    before=None,
+    collect: object | None = None,
+) -> tuple[int, str, dict[str, str]]:
+    """collect.main() against the test_liveness fake session; returns (code, stdout, {file: text} of the out dir).
+
+    ``collect`` defaults to the HEAD ``scripts.collect_scene_lanes`` module.
+    Pass main's module (see ``load_main_collect``) to pin the no-flag path.
+    """
     import test_liveness as L
+    import python.debug.gt_logger as gt_logger
+    import python.sensors.tech as tech
     from python.collect.auto_mode import stop_file
+    from python.debug.gt_geom import RoadPoly
     from gvd_test_env import collect_root
+
+    if collect is None:
+        import scripts.collect_scene_lanes as collect  # type: ignore[no-redef]
 
     with collect_root() as root:
         out = root / "scene"
         vehicle = L._Vehicle(state, stop_file(out) if stop_on else None, stop_on=stop_on)
-        collect, previous, tech = L._install_session(L._Bng(vehicle), {"main": L._Cam(1), "wide": L._Cam(2)})
+        bng = L._Bng(vehicle)
+        cams = {"main": L._Cam(1), "wide": L._Cam(2)}
+        previous = (
+            tech.open_tech_beamngpy,
+            tech.widen_socket_timeout,
+            tech.release_tech_beamngpy,
+            gt_logger.load_road_polys,
+            collect._attach_cameras,
+            collect.time.sleep,
+            collect.time.monotonic,
+            collect.tick_sleep_s,
+        )
+
+        def _open(*args: object, **kwargs: object):
+            del args, kwargs
+            return bng
+
+        def _roads(session: object):
+            del session
+            return [RoadPoly("r", [(0.0, 0.0), (0.0, 80.0)], 7.0)], ""
+
+        def _cams(session: object, veh: object, cfg: object):
+            del session, veh, cfg
+            return cams
+
+        tech.open_tech_beamngpy = _open  # type: ignore[assignment]
+        tech.widen_socket_timeout = lambda *a, **k: None  # type: ignore[assignment]
+        tech.release_tech_beamngpy = lambda *a, **k: None  # type: ignore[assignment]
+        gt_logger.load_road_polys = _roads  # type: ignore[assignment]
+        collect._attach_cameras = _cams  # type: ignore[method-assign]
         collect.time.sleep = lambda _s: None  # type: ignore[method-assign]
         if before:
             before(out)
@@ -136,9 +185,71 @@ def run_collect(extra: list[str], state: dict, *, stop_on: int = 0, before=None)
             code = collect.main(argv)
         finally:
             sys.stdout = old
-            L._restore(collect, previous, tech, None)
+            (
+                tech.open_tech_beamngpy,
+                tech.widen_socket_timeout,
+                tech.release_tech_beamngpy,
+                gt_logger.load_road_polys,
+                collect._attach_cameras,
+                collect.time.sleep,
+                collect.time.monotonic,
+                collect.tick_sleep_s,
+            ) = previous
         files = {p.name: p.read_text(encoding="utf-8") for p in out.glob("*") if p.is_file()}
         return code, buf.getvalue(), files
+
+
+MAIN_SHA = "6bbddf0"
+_MAIN_COLLECT = None
+TAIL_N = 12
+_SCRATCH = Path("/workspace/swarm/swarm-4/scratch")
+
+
+def load_main_collect():
+    """Main's collect_scene_lanes.py (git show 6bbddf0) as a temp module. ROOT stays this checkout."""
+    global _MAIN_COLLECT
+    if _MAIN_COLLECT is not None:
+        return _MAIN_COLLECT
+    src = subprocess.check_output(
+        ["git", "show", f"{MAIN_SHA}:scripts/collect_scene_lanes.py"],
+        cwd=ROOT,
+        text=True,
+    )
+    needle = "ROOT = Path(__file__).resolve().parents[1]"
+    if src.count(needle) != 1:
+        raise AssertionError(f"baseline {MAIN_SHA} ROOT assignment not unique")
+    src = src.replace(needle, f"ROOT = Path({str(ROOT)!r})", 1)
+    _SCRATCH.mkdir(parents=True, exist_ok=True)
+    path = _SCRATCH / "collect_scene_lanes_6bbddf0.py"
+    path.write_text(src, encoding="utf-8")
+    name = "collect_scene_lanes_6bbddf0"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise AssertionError(f"could not load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    _MAIN_COLLECT = mod
+    return mod
+
+
+def _norm_line(line: str) -> str:
+    """Drop run-to-run noise: temp paths, SHAs, PIDs, timestamps, settle hz/polls."""
+    line = re.sub(r"/tmp/gvd-collect-[A-Za-z0-9_]+", "/tmp/gvd-collect-<id>", line)
+    line = re.sub(r"\bpid=\d+", "pid=<pid>", line)
+    line = re.sub(r"\b[0-9a-f]{40}\b", "<sha>", line)
+    line = re.sub(r"\bhz=\d+(?:\.\d+)?", "hz=<hz>", line)
+    line = re.sub(r"\bpolls=\d+", "polls=<n>", line)
+    line = re.sub(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?",
+        "<ts>",
+        line,
+    )
+    return line
+
+
+def stdout_tail(text: str, n: int = TAIL_N) -> str:
+    return "\n".join(_norm_line(line) for line in text.splitlines()[-n:])
 
 
 MOVING = {
@@ -161,10 +272,19 @@ def test_entry_writes_valid_summary() -> None:
 
 
 def test_entry_without_flag_is_unchanged() -> None:
-    code, text, files = run_collect([], MOVING, stop_on=2)
-    assert code == 0, (code, text)
-    assert "summary.json" not in files
-    assert "bench FAIL" not in text
+    """No --bench-summary: same exit code and stdout tail as main 6bbddf0; no summary.json.
+
+    Pins both a successful moving run and the tipped-car nonzero-rc path.
+    """
+    baseline = load_main_collect()
+    cases = (("moving", MOVING, 2), ("tipped", TIPPED, 0))
+    for name, state, stop_on in cases:
+        code, text, files = run_collect([], state, stop_on=stop_on)
+        want_code, want_text, _ = run_collect([], state, stop_on=stop_on, collect=baseline)
+        assert "summary.json" not in files, (name, sorted(files))
+        assert code == want_code, (name, code, want_code, text[-800:], want_text[-800:])
+        got, want = stdout_tail(text), stdout_tail(want_text)
+        assert got == want, (name, f"head rc={code}\n{got}", f"main rc={want_code}\n{want}")
 
 
 def test_entry_fails_closed_when_summary_missing_or_bad() -> None:

@@ -420,6 +420,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Clamp every spawn-type speed range to this ceiling. Unset: the spawn type's range (17 m/s off the deck).",
     )
     parser.add_argument("--cameras", default="", help="Comma list. Empty keeps every camera at its plan rate.")
+    parser.add_argument(
+        "--attach-only",
+        default="",
+        help=(
+            "Comma list of cameras to attach. Empty attaches every yaml camera. "
+            "A cam-count GPU sweep MUST use this (and --cameras with the same list): "
+            "--cameras alone still attaches all yaml cameras, so BeamNG keeps rendering them."
+        ),
+    )
+    parser.add_argument(
+        "--profile-stages",
+        action="store_true",
+        help=(
+            "Log perf_counter sub-spans on ticks.jsonl (fetch/decode/sig/gt, "
+            "veh_poll/lights, signals_s, label_s, cap_how counts, q/q_after). "
+            "Timing uses time.perf_counter, not monotonic. Also on if GVD_PROFILE_STAGES=1."
+        ),
+    )
     parser.add_argument("--rates", default="", help="Overrides, for example main=10,rear=1")
     parser.add_argument(
         "--traffic",
@@ -1940,7 +1958,16 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     _CAM_TRANSPORT["mode"] = str(getattr(args, "cam_transport", "shmem") or "shmem")
     cam_parallel = str(getattr(args, "cam_fetch", "parallel")) == "parallel"
     _CAM_FETCH["parallel"] = cam_parallel
-    print(f"collect cameras transport={_CAM_TRANSPORT['mode']} fetch={'parallel' if cam_parallel else 'serial'}", flush=True)
+    attach_only = [part.strip() for part in str(getattr(args, "attach_only", "") or "").split(",") if part.strip()]
+    _ATTACH_ONLY["ids"] = frozenset(attach_only) if attach_only else None
+    env_prof = str(__import__("os").environ.get("GVD_PROFILE_STAGES", "")).strip().lower()
+    _PROFILE_STAGES["on"] = bool(getattr(args, "profile_stages", False)) or env_prof in ("1", "true", "yes", "on")
+    print(
+        f"collect cameras transport={_CAM_TRANSPORT['mode']} fetch={'parallel' if cam_parallel else 'serial'}"
+        f" attach_only={sorted(attach_only) if attach_only else 'all'}"
+        f" profile_stages={_PROFILE_STAGES['on']}",
+        flush=True,
+    )
     base_cam_cfg = load_camera_config()
     cam_cfg = rig_for_model(base_cam_cfg, rig_for)
     camera_rig = rig_model(base_cam_cfg, rig_for)
@@ -2314,18 +2341,18 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         def _tick_sleep(mark: float) -> None:
             """Sleep the rest of the 0.1 s period and log how long the sleep took (--stepped: step the sim)."""
-            began = time.monotonic()
+            began = time.perf_counter()
             if stepper is not None:
                 stepper.step()
             else:
                 time.sleep(tick_sleep_s(began - mark, 0.1))
-            done = time.monotonic()
+            done = time.perf_counter()
             ticks.add("sleep_s", done - began)
             ticks.end(done)
 
         def _tick_elapsed(mark: float) -> float:
             """Seconds this tick covered: wall time, or the stepped sim period."""
-            return stepper.period_s if stepper is not None else max(1e-3, time.monotonic() - mark)
+            return stepper.period_s if stepper is not None else max(1e-3, time.perf_counter() - mark)
 
         def _hz() -> float:
             try:
@@ -3232,7 +3259,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     return 2
             if stepper is not None:
                 stepper.engage()  # after the car settled; a no-op while already paused
-            tick_mark = time.monotonic()
+            tick_mark = time.perf_counter()
             ticks.start(tick_mark)
             try:
                 if stepper is not None:
@@ -3244,7 +3271,19 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     stepper.mark_settled()
                 else:
                     frames, stamps, cam_reasons = _poll_cameras(cams)
-                ticks.add("poll_s", time.monotonic() - tick_mark)
+                ticks.add("poll_s", time.perf_counter() - tick_mark)
+                if _PROFILE_STAGES["on"] and _POLL_STAGES:
+                    ticks.note(
+                        fetch_s=_POLL_STAGES.get("fetch_s"),
+                        decode_s=_POLL_STAGES.get("decode_s"),
+                        sig_s=_POLL_STAGES.get("sig_s"),
+                        gt_s=_POLL_STAGES.get("gt_s"),
+                        fetch_sum_s=_POLL_STAGES.get("fetch_sum_s"),
+                        decode_sum_s=_POLL_STAGES.get("decode_sum_s"),
+                        sig_sum_s=_POLL_STAGES.get("sig_sum_s"),
+                        gt_sum_s=_POLL_STAGES.get("gt_sum_s"),
+                        cam_stages=_POLL_STAGES.get("per_cam"),
+                    )
             except Exception as exc:
                 if not is_session_error(exc):
                     raise
@@ -3285,6 +3324,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 # through capture_stamp.admit_captured (stale seq / >1 sim frame off -> recorded missing).
                 stepper.require_settled("vehicle/traffic poll")
             veh_mark = time.monotonic()
+            veh_pc0 = time.perf_counter()
             want_probe = ctl_ticks % int(args.ctl_probe_every) == 0
             ctl_ticks += 1
             want_traffic = ctl_traffic_at is None or veh_mark - ctl_traffic_at >= control_log.TRAFFIC_EVERY_S
@@ -3308,11 +3348,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 run.ctl_reads["traffic_null"] += traffic_reply is None
             probe = control_log.parse_ve_probe(probe_reply) if want_probe else control_log.probe_nulls()
             traffic_now = None
+            lights_pc0 = time.perf_counter()
             if want_traffic:
                 try:
                     traffic_now = control_log.parse_traffic(traffic_reply)
                 except Exception:
                     traffic_now = None
+                lamp_pc0 = time.perf_counter()
                 if traffic_now is not None:
                     try:
                         traffic_now = with_brake_lights(traffic_now, bng)
@@ -3322,11 +3364,35 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                             {**car, "brake_lights": None} if isinstance(car, dict) else car
                             for car in traffic_now
                         ]
-            ticks.add("veh_s", time.monotonic() - veh_mark)
+            lights_pc1 = time.perf_counter()
+            ticks.add("veh_s", lights_pc1 - veh_pc0)
+            _vs = dict(_VEH_SPANS)
+            if _PROFILE_STAGES["on"]:
+              ticks.note(
+                veh_send_s=round(_vs.get("send_s", 0.0), 6),
+                ego_read_s=round(_vs.get("ego_read_s", 0.0), 6),
+                probe_reply_s=round(_vs.get("probe_reply_s", 0.0), 6),
+                traffic_read_s=round(_vs.get("traffic_read_s", 0.0), 6),
+                traffic_parse_s=round(lamp_pc0 - lights_pc0, 6) if want_traffic else 0.0,
+                lamp_s=round(lights_pc1 - lamp_pc0, 6) if want_traffic else 0.0,
+                n_traffic=len(traffic_now) if isinstance(traffic_now, list) else 0,
+            )
             main_stamp = stamps.get("main") if isinstance(stamps, dict) else None
+            sim_t = sample.get("sim_t")
             ticks.note(
-                sim_t=sample.get("sim_t"),
+                sim_t=sim_t,
                 cam_t=main_stamp.get("sensor_t") if isinstance(main_stamp, dict) else None,
+                veh_poll_s=round(ego_pc1 - ego_pc0, 6),
+                lights_s=round(lights_pc1 - lights_pc0, 6) if want_traffic else 0.0,
+                traffic_wanted=bool(want_traffic),
+                probe_wanted=bool(want_probe),
+            )
+            hows = [s.get("cap_how") for s in (stamps or {}).values() if isinstance(s, dict)]
+            ticks.note(
+                n_sig_repeat=sum(1 for h in hows if h == "repeat"),
+                n_sig_changed=sum(1 for h in hows if h == "changed"),
+                n_sig_first=sum(1 for h in hows if h == "first"),
+                n_cams_stamped=len(hows),
             )
             if stepper is not None:
                 ticks.note(reads=max((e["reads"] for e in settle_info.values()), default=0),
@@ -3418,6 +3484,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     flush=True,
                 )
             heading = None
+            label_pc0 = time.perf_counter()
             if direction is not None:
                 heading = heading_from_dir(direction[0], direction[1])
             hit = None
@@ -3431,6 +3498,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     speed_mps_f or 0.0,
                     label_hit,
                 )
+            if _PROFILE_STAGES["on"]:
+                ticks.note(label_s=round(time.perf_counter() - label_pc0, 6))
             driving = car_is_driving(speed_mps_f, dir_z, up_z, TIP_DIR_Z_LIVE)
             if not segment_open:
                 if driving:
@@ -3973,7 +4042,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if settle_on and due:
                 settle.stamp(tags, done_s, now, row_i)
             q_before = writer.stats()
-            submit_mark = time.monotonic()
+            submit_mark = time.perf_counter()
             queued = False
             if due:
                 queued = writer.submit(
@@ -4015,8 +4084,9 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 driver="beamng_ai",
                 tags=tags,
             )
-            ticks.add("submit_s", time.monotonic() - submit_mark)
-            write_err = (writer.stats() or {}).get("error")
+            ticks.add("submit_s", time.perf_counter() - submit_mark)
+            q_after_stats = writer.stats() or {}
+            write_err = q_after_stats.get("error")
             if write_err:
                 _save_progress(done_s, done_s if target_s == float("inf") else target_s)
                 print(f"collect stop writer_failed {write_err}", flush=True)
@@ -4026,6 +4096,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 row=bool(queued),
                 cams=len(due),
                 q=int(q_before.get("queue_depth") or 0),
+                q_after=int(q_after_stats.get("queue_depth") or 0),
                 q_mb=round(float(q_before.get("queue_bytes") or 0) / (1024.0 ** 2), 1),
                 enc_s=q_before.get("encode_s_last"),
                 commit_s=q_before.get("commit_s_last"),
@@ -4037,7 +4108,10 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 impact_respawn_due = impact_respawn_on
             yield_fire = False
             if queued:
+                sig_pc0 = time.perf_counter()
                 append_signal_tick(out / SIGNALS_FILE, bng, round(float(now), 6))
+                if _PROFILE_STAGES["on"]:
+                    ticks.note(signals_s=round(time.perf_counter() - sig_pc0, 6))
                 if "veh_meta" in tags:
                     ctl_meta_for = spawn_seq
                 impact.note_row(now, row_i)
@@ -4326,6 +4400,9 @@ def _attach_cameras(bng: Any, vehicle: Any, cfg: dict[str, Any]) -> dict[str, An
         cid = str(spec.get("id") or "")
         if cid not in CAM_IDS:
             continue
+        keep = _ATTACH_ONLY["ids"]
+        if keep is not None and cid not in keep:
+            continue
         pos = list(spec.get("pos_m") or [0.0, 1.2, 1.2])
         pos = [float(pos[0]) + float(origin[0]), float(pos[1]) + float(origin[1]), float(pos[2]) + float(origin[2])]
         yaw = float(spec.get("yaw_deg") or 0.0)
@@ -4409,7 +4486,23 @@ def _camera_resolution(cam: Any) -> tuple[int, int] | None:
     return width, height
 
 
+def _own_probe_buffers(raw: Any) -> Any:
+    """Probe-only owning copy of stream_raw memoryviews / non-owning arrays."""
+    import numpy as np
+
+    if isinstance(raw, memoryview):
+        return bytes(raw)
+    if isinstance(raw, (bytearray, bytes)):
+        return bytes(raw)
+    if isinstance(raw, np.ndarray):
+        return np.array(raw, copy=True)
+    if isinstance(raw, dict):
+        return {k: _own_probe_buffers(v) for k, v in raw.items()}
+    return raw
+
+
 def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tuple[Any, str, Any]:
+
     """One picture, why it was dropped, and the raw reading for its timestamp.
 
     Live grab reads shared memory with ``stream_raw``. ``poll`` is a
@@ -4471,12 +4564,28 @@ def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tu
         return None, "no stream_raw or poll", None
     if raw is None:
         return None, f"{how} returned None", None
+    # Probe: time the zero-copy slice vs an owning copy separately. On main,
+    # stream_raw is a live memoryview (~4 µs); the first real pixel read is
+    # later, in colour_to_bgr. When --profile-stages, copy buffers here so
+    # fetch_s is the memcpy and decode_s is colour_to_bgr alone.
+    pb, pa = window.get("perf_before"), window.get("perf_after")
+    window["slice_s"] = None if pb is None or pa is None else round(pa - pb, 6)
+    if _PROFILE_STAGES["on"]:
+        tcopy = time.perf_counter()
+        raw = _own_probe_buffers(raw)
+        window["copy_s"] = round(time.perf_counter() - tcopy, 6)
+        window["perf_after"] = time.perf_counter()
+    else:
+        window["copy_s"] = 0.0
+    window["fetch_s"] = round((window.get("slice_s") or 0.0) + (window.get("copy_s") or 0.0), 6)
+    tdec = time.perf_counter()
     if isinstance(raw, np.ndarray):
         image = colour_to_bgr(raw, resolution, tone=False)
     elif isinstance(raw, dict):
         image = colour_to_bgr(_colour(raw), resolution, tone=False)
     else:
         return None, f"{how} returned {type(raw).__name__}", raw
+    window["decode_s"] = round(time.perf_counter() - tdec, 6)
     if image is None:
         keys = ",".join(sorted(raw)) if isinstance(raw, dict) else ""
         return None, f"{how} had no colour array" + (f" keys={keys}" if keys else ""), raw
@@ -4515,9 +4624,14 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
     if image is not None and _CAPTURE_BRACKET["on"]:
         from python.data.capture_stamp import frame_sig
 
+        tsig = time.perf_counter()
         window["sig"] = frame_sig(image)  # stale_frame_qc.frame_signature: one duplicate definition
+        window["sig_s"] = round(time.perf_counter() - tsig, 6)
+    else:
+        window["sig_s"] = 0.0
     gt: dict[str, Any] = {}
     gt_exc: BaseException | None = None
+    tgt = time.perf_counter()
     if image is not None and (
         getattr(cam, "is_render_depth", False) is True or getattr(cam, "is_render_annotations", False) is True
     ):
@@ -4527,6 +4641,7 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
             gt = dict(raw_frames.train_gt_from_raw(str(cid), cam, raw))
         except Exception as exc:  # noqa: BLE001 — reported by _poll_cameras
             gt_exc = exc
+    window["gt_s"] = round(time.perf_counter() - tgt, 6)
     return {"image": image, "reason": reason, "raw": raw, "window": window, "gt": gt, "gt_exc": gt_exc}
 
 
@@ -4567,6 +4682,12 @@ _CAP_PREV: dict[str, dict[str, Any]] = {}
 # --cam-fetch (set by main). Module state, so a test that swaps in its own
 # ``_poll_cameras(cams)`` keeps working.
 _CAM_FETCH: dict[str, bool] = {"parallel": False}
+
+# Probe-only: restrict _attach_cameras to this set (None = all yaml cams).
+_ATTACH_ONLY: dict[str, frozenset[str] | None] = {"ids": None}
+# Last _poll_cameras perf_counter sub-spans (seconds), wall and per-cam sum/max.
+_POLL_STAGES: dict[str, float] = {}
+_PROFILE_STAGES: dict[str, bool] = {"on": False}
 
 
 def _poll_cameras(
@@ -4639,6 +4760,31 @@ def _poll_cameras(
                 stamps[cid].update(fields)
             except Exception:  # noqa: BLE001 — a failed bracket is an unstamped frame, never a stalled tick
                 _CAP_PREV.pop(str(cid), None)
+    # Probe stage roll-up: max ≈ parallel wall; sum = serial work.
+    _POLL_STAGES.clear()
+    for key in ("fetch_s", "decode_s", "sig_s", "gt_s", "slice_s", "copy_s"):
+        vals = [
+            float(got["window"][key])
+            for got in results
+            if isinstance(got.get("window"), dict) and got["window"].get(key) is not None
+        ]
+        if vals:
+            _POLL_STAGES[key] = round(max(vals), 6)
+            _POLL_STAGES[f"{key[:-2]}_sum_s"] = round(sum(vals), 6)
+    per_cam: dict[str, dict[str, float]] = {}
+    for (cid, _cam), got in zip(items, results):
+        window = got.get("window") if isinstance(got, dict) else None
+        if not isinstance(window, dict):
+            continue
+        rec = {
+            k: float(window[k])
+            for k in ("fetch_s", "decode_s", "sig_s", "gt_s", "slice_s", "copy_s")
+            if window.get(k) is not None
+        }
+        if rec:
+            per_cam[str(cid)] = rec
+    if per_cam:
+        _POLL_STAGES["per_cam"] = per_cam  # type: ignore[assignment]
     return frames, stamps, reasons
 
 
@@ -4699,12 +4845,16 @@ def _read_vehicle_ctl(
     this BeamNGpy has no ``_send``, the calls run one after another, as before. Returns ``(sample, probe reply, traffic reply)``;
     a reply is ``None`` when not asked or when it failed.
     """
+    _t0 = time.perf_counter()
     ve = _send_ahead(vehicle, "QueueLuaCommandVE", probe_chunk) if pipelined else None
     ge = _send_ahead(bng, "QueueLuaCommandGE", traffic_chunk) if pipelined else None
+    _t1 = time.perf_counter()
     sample = _read_vehicle(vehicle)
+    _t2 = time.perf_counter()
     probe = None
     if probe_chunk is not None:
         probe = _reply_of(ve, "ExecutedLuaChunkVE") if ve is not None else _ask_vehicle(vehicle, probe_chunk)
+    _t3 = time.perf_counter()
     traffic = None
     if traffic_chunk is not None:
         if ge is not None:
@@ -4716,7 +4866,17 @@ def _read_vehicle_ctl(
                 traffic = lua_call(bng, traffic_chunk)
             except Exception:
                 traffic = None
+    _t4 = time.perf_counter()
+    # PROBE (--profile-stages): sub-spans of veh_poll_s; read by the tick loop.
+    _VEH_SPANS.clear()
+    _VEH_SPANS.update(
+        send_s=_t1 - _t0, ego_read_s=_t2 - _t1, probe_reply_s=_t3 - _t2,
+        traffic_read_s=(_t4 - _t3) if traffic_chunk is not None else 0.0,
+    )
     return sample, probe, traffic
+
+
+_VEH_SPANS: dict[str, float] = {}
 
 
 def _settled_xyz(vehicle: Any) -> tuple[float, float, float] | None:

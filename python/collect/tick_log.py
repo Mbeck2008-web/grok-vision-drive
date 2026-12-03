@@ -6,6 +6,11 @@ time itself:
 
 ``poll_s``    BeamNG camera poll (shared-memory reads)
 ``veh_s``     BeamNG vehicle sensor poll
+
+Durations must be measured with ``time.perf_counter`` (Windows ``time.monotonic``
+steps 15.6 ms). Optional ``note()`` fields: ``fetch_s``, ``decode_s``, ``sig_s``,
+``gt_s`` (poll sub-spans), ``veh_poll_s``, ``lights_s``, ``traffic_wanted``,
+``n_sig_repeat`` / ``n_sig_changed`` / ``n_sig_first``, ``sim_hz``.
 ``submit_s``  hand-off to the writer queue (array copies)
 ``sleep_s``   the planned sleep to the 0.1 s period
 ``top_s``     loop top before the poll (respawns, level loads, status)

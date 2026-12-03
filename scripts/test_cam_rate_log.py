@@ -12,6 +12,8 @@
 * C7  sink / echo failures counted, never raised.
 * C8  recorder hook (``collect_scene_lanes._poll_cameras``): stub shared-memory cams, only 'main'
       attached, no per-tick getter call, unconfigured = no-op, a raising getter cannot stop a poll.
+* C9  ``_main`` itself (stub/offline cameras, no BeamNG): writes ``cam_rate.jsonl`` with attach rows.
+      The AST pin of ``cam_rate_log.configure`` is kept, but is not enough on its own.
 """
 from __future__ import annotations
 
@@ -395,8 +397,126 @@ def check_recorder_hook() -> None:
     print("  hook: only attached cams, getters not per poll, no-op when unconfigured, raising getter harmless")
 
 
+
+def check_main_writes_attach_rows() -> None:
+    """Run ``collect_scene_lanes._main`` on stub cameras and require attach rows in cam_rate.jsonl."""
+    import io
+
+    import python.sensors.tech as tech
+    import scripts.collect_scene_lanes as collect
+    from gvd_test_env import collect_root
+    from python.collect.auto_mode import stop_file
+    from python.collect.level_session import OpenedLevel
+    from python.debug.gt_geom import RoadPoly
+
+    class _Veh:
+        model = "etk800"
+
+        def __init__(self, stop: Path, stop_on: int = 6) -> None:
+            self.state = {
+                "pos": [0.4, 12.0, 0.5],
+                "dir": [0.0, 1.0, 0.0],
+                "vel": [0.0, 10.0, 0.0],
+                "electrics": {
+                    "wheelspeed": 10.0,
+                    "steering_input": 0.0,
+                    "throttle_input": 0.2,
+                    "brake_input": 0.0,
+                },
+            }
+            self.stop = stop
+            self.stop_on = stop_on
+            self.polls = 0
+
+        def poll_sensors(self) -> None:
+            self.polls += 1
+            if self.polls >= self.stop_on:
+                self.stop.write_text("stop", encoding="utf-8")
+
+        def queue_lua_command(self, command: str, *args: object) -> None:
+            del command, args
+
+        def connect(self, bng: object) -> None:
+            del bng
+
+        def is_connected(self) -> bool:
+            return True
+
+    class _Bng:
+        def queue_lua_command(self, command: str, *args: object) -> None:
+            del command, args
+
+    CR.reset()
+    collect._CAP_PREV.clear()
+    cam = _ShmCam()
+    with collect_root() as root:
+        out = root / "scene"
+        veh = _Veh(stop_file(out), stop_on=6)
+        bng = _Bng()
+        roads = [RoadPoly("r", [(0.0, 0.0), (0.0, 80.0)], 7.0)]
+
+        def _enter(session, level, cfg, cams):
+            del session, level, cfg, cams
+            return OpenedLevel(vehicle=veh, roads=roads, spawn=(0.4, 12.0, 0.5), cameras={"main": cam})
+
+        previous = (
+            tech.open_tech_beamngpy,
+            tech.widen_socket_timeout,
+            tech.release_tech_beamngpy,
+            collect.enter_map,
+            collect.time.sleep,
+            collect.tick_sleep_s,
+        )
+        tech.open_tech_beamngpy = lambda *a, **k: bng  # type: ignore[assignment]
+        tech.widen_socket_timeout = lambda *a, **k: None  # type: ignore[assignment]
+        tech.release_tech_beamngpy = lambda *a, **k: None  # type: ignore[assignment]
+        collect.enter_map = _enter  # type: ignore[assignment]
+        collect.time.sleep = lambda _s: None  # type: ignore[method-assign]
+        collect.tick_sleep_s = lambda *_a, **_k: 0.0  # type: ignore[assignment]
+        buf = io.StringIO()
+        argv = [
+            "--minutes", "1", "--smoke-s", "0", "--no-excursions", "--min-paint-cov", "0",
+            "--data-dir", str(root), "--out", str(out), "--host", "127.0.0.1", "--port", "1",
+        ]
+        old = sys.stdout
+        sys.stdout = buf
+        code = None
+        try:
+            run = collect.RunStop()
+            run.pin = collect.code_pin(argv=argv)
+            code = collect._main(argv, run)
+            run.finish(code)
+        finally:
+            sys.stdout = old
+            (
+                tech.open_tech_beamngpy,
+                tech.widen_socket_timeout,
+                tech.release_tech_beamngpy,
+                collect.enter_map,
+                collect.time.sleep,
+                collect.tick_sleep_s,
+            ) = previous
+            leftover = CR.current()
+            CR.reset()
+            collect._CAP_PREV.clear()
+            del leftover
+        sink = out / "cam_rate.jsonl"
+        text_out = buf.getvalue()
+        assert sink.is_file(), f"_main did not write cam_rate.jsonl (code={code}): {text_out[-2000:]}"
+        rows = _rows(sink)
+        att = _ev(rows, "attach")
+        assert att, f"no attach rows in cam_rate.jsonl: {rows!r}\n{text_out[-2000:]}"
+        assert {r["cam"] for r in att} == {"main"}, att
+        a = att[0]
+        assert a["kind"] == "cam_rate" and a["ev"] == "attach", a
+        assert a["requested_update_s"] == 0.1 and a["update_priority"] == 0.0, a
+        assert a["getters"] == {"rut": True, "prio": True}, a
+        assert (cam.rut_calls, cam.prio_calls) == (1, 1), (cam.rut_calls, cam.prio_calls)
+    print("  _main() writes cam_rate.jsonl attach rows on a stub offline run")
+
+
 def check_main_configures_the_log() -> None:
-    """The recorder run (``_main``) turns the log on beside state.jsonl (static: it needs BeamNG to run)."""
+    """AST pin: ``_main`` must call ``cam_rate_log.configure(out / "cam_rate.jsonl")`` once. Behavioral cover is ``check_main_writes_attach_rows``."""
     import ast
 
     tree = ast.parse((ROOT / "scripts" / "collect_scene_lanes.py").read_text(encoding="utf-8"))
@@ -410,14 +530,15 @@ def check_main_configures_the_log() -> None:
                     and a.left.id == "out" and isinstance(a.right, ast.Constant) and a.right.value == "cam_rate.jsonl"):
                 hits.append(n)
     assert len(hits) == 1, "_main() must call cam_rate_log.configure(out / 'cam_rate.jsonl') once"
-    print("  _main() configures the log at out/cam_rate.jsonl (static; live run unproven)")
+    print("  _main() configures the log at out/cam_rate.jsonl (AST pin; see also check_main_writes_attach_rows)")
 
 
 def main() -> int:
     failed = 0
     for check in (check_attach_row, check_cadence_fake_clock, check_getters_raising, check_old_beamngpy_no_getters,
                   check_repeat_window_exact, check_repeat_property, check_parity_with_cap_how,
-                  check_render_unmeasured_and_getter, check_sink_and_echo_failures, check_recorder_hook, check_main_configures_the_log):
+                  check_render_unmeasured_and_getter, check_sink_and_echo_failures, check_recorder_hook,
+                  check_main_configures_the_log, check_main_writes_attach_rows):
         try:
             check()
             print(f"ok   {check.__name__}")
@@ -476,3 +597,7 @@ def test_recorder_hook() -> None:
 
 def test_main_configures_the_log() -> None:
     check_main_configures_the_log()
+
+
+def test_main_writes_attach_rows() -> None:
+    check_main_writes_attach_rows()

@@ -629,6 +629,32 @@ def check_h_light_flip_pairing() -> None:
 
 
 
+def check_h_nonstepped_has_no_game_frame_id() -> None:
+    """Hard gate: non-stepped rows must not invent a game frame id on the image or the lamp sample."""
+    on = run("on")
+    off = run("off")
+    for res in (on, off):
+        for row, sig in zip(res["rows"], res["sig"]):
+            assert "frame" not in sig and "game_frame" not in sig and "sim_t" not in sig, sig
+            if "signals" in sig:
+                # payload entries also have no game frame (API: instance/pos/state/action)
+                def walk(obj):
+                    if isinstance(obj, dict):
+                        assert "frame" not in obj and "game_frame" not in obj, obj
+                        for v in obj.values():
+                            walk(v)
+                    elif isinstance(obj, list):
+                        for v in obj:
+                            walk(v)
+                walk(sig["signals"])
+            for cid, cam in (row.get("cams") or {}).items():
+                assert cam.get("sensor_t") is None, (cid, cam)
+                assert "game_frame" not in cam and "frame" not in cam, (cid, cam)
+            # state row has no invented pair of ids
+            assert "sig_frame" not in row and (row.get("sig") or {}).get("frame") is None
+
+
+
 CHECKS = [v for k, v in sorted(globals().items()) if k.startswith("check_")]
 
 

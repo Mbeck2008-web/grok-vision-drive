@@ -14,6 +14,8 @@ if the worker re-reads live buffers, if put blocks, or if drops are silent):
    Overflow submits return without blocking the capture tick (fails if
    try_submit blocks only when the queue is full).
 4. Shutdown flush: a clean close writes every queued label.
+5. Byte cap: big frames drop on ``max_bytes`` before the job-count cap
+   is reached (fails if try_submit ignores the byte cap).
 """
 from __future__ import annotations
 
@@ -360,6 +362,62 @@ def check_full_queue_submit_never_blocks() -> None:
     )
 
 
+
+def check_byte_cap_drops_before_job_count() -> None:
+    """Big frames must drop on max_bytes while still under max_depth.
+
+    A 32-job queue with a byte cap that only fits 3 x 640x480 snapshots
+    must accept 3 and drop the rest. A try_submit that ignores max_bytes
+    accepts all 8 and fails this check.
+    """
+    hold = threading.Event()
+    started = threading.Event()
+
+    def held(_job, _planes):
+        started.set()
+        hold.wait(5.0)
+
+    per = 640 * 480 * 8
+    max_depth = 32
+    max_bytes = per * 3 + 100  # 3 jobs fit; the 4th exceeds the byte cap
+    worker = TrainGtOfftick(
+        max_depth=max_depth,
+        max_bytes=max_bytes,
+        workers=1,
+        on_result=held,
+    )
+    cam = _LiveCam(w=640, h=480)
+    accepted = 0
+    dropped = 0
+    try:
+        for i in range(8):
+            job = snapshot_train_gt("main", cam, {"depth": cam.depth, "annotation": cam.ann})
+            assert job is not None and job.nbytes == per, (job.nbytes if job else None, per)
+            job.seq = i
+            if worker.try_submit(job):
+                accepted += 1
+            else:
+                dropped += 1
+            if i == 0:
+                assert started.wait(2.0), "worker never picked up the first job"
+        st = worker.stats()
+        assert accepted == 3, (accepted, dropped, st)
+        assert dropped == 5, (accepted, dropped, st)
+        assert accepted < max_depth
+        assert int(st.get("gt_dropped") or 0) == dropped
+        assert int(st.get("gt_enqueued") or 0) == accepted
+        assert int(st.get("gt_queue_bytes") or 0) <= max_bytes
+        assert int(st.get("gt_queue_peak") or 0) <= accepted
+    finally:
+        hold.set()
+        worker.close(timeout_s=5.0)
+    print(
+        f"byte cap: accepted={accepted} dropped={dropped} "
+        f"max_depth={max_depth} max_bytes={max_bytes} per_job={per} "
+        f"(dropped on bytes before job count)"
+    )
+
+
 def check_shutdown_flush_keeps_queued_labels() -> None:
     import scripts.collect_scene_lanes as collect
 
@@ -550,6 +608,28 @@ def check_mutants_are_caught() -> None:
     assert caught_silent, f"silent-drop mutant was not caught (labeled={labeled} dropped={dropped} failed={failed})"
     print("mutant caught: silent drop")
 
+    # 4) Ignore the byte cap: raise max_bytes during try_submit so only the
+    # job-count cap can fire. check_byte_cap_drops_before_job_count must fail.
+    def ignore_byte_cap(self, job):
+        saved = self.max_bytes
+        self.max_bytes = 2**62
+        try:
+            return real_submit(self, job)
+        finally:
+            self.max_bytes = saved
+
+    TrainGtOfftick.try_submit = ignore_byte_cap  # type: ignore[method-assign]
+    try:
+        caught_bytes = False
+        try:
+            check_byte_cap_drops_before_job_count()
+        except AssertionError:
+            caught_bytes = True
+    finally:
+        TrainGtOfftick.try_submit = real_submit  # type: ignore[method-assign]
+    assert caught_bytes, "byte-cap-ignored mutant was not caught"
+    print("mutant caught: ignore byte cap")
+
 
 def check_take_train_gt_compat_still_decodes() -> None:
     """Existing tests call take_train_gt() after poll and still get arrays."""
@@ -571,6 +651,7 @@ def main() -> None:
     check_pairing_uses_capture_snapshot_not_later_state()
     check_bounded_queue_counts_and_logs_drops()
     check_full_queue_submit_never_blocks()
+    check_byte_cap_drops_before_job_count()
     check_shutdown_flush_keeps_queued_labels()
     check_take_train_gt_compat_still_decodes()
     check_mutants_are_caught()

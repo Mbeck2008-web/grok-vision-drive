@@ -532,6 +532,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read the AI command, IMU, and input sources every Nth tick. Other rows hold nulls.",
     )
     parser.add_argument(
+        "--signals-prefetch", choices=["on", "off"], default="on",
+        help="on: write the per-tick whole-map signal request before the vehicle poll so the game answers it on the "
+             "poll's frame (BeamNGpy 1.36.x only); off: ask after the row is submitted, one extra frame wait (the old order).",
+    )
+    parser.add_argument(
         "--check-maps",
         action="store_true",
         help="Load each map, print spawn, road edges, and cameras, then exit.",
@@ -3003,7 +3008,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         # Control-input fields (python/collect/control_log.py): probe count, last traffic
         # read, the spawn_seq veh_meta was sent for, and the AI commands sent so far.
-        from python.collect.recorder_v4 import append_signal_tick, with_brake_lights
+        from python.collect.recorder_v4 import with_brake_lights
+        from python.collect.signals_prefetch import SignalsPrefetch
 
         ctl_ticks = 0
         ctl_traffic_at: float | None = None
@@ -3013,6 +3019,9 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             print(f"collect ctl pipeline off: beamngpy __version__={bngpy_version!r} is not 1.36.x; "
                   "probe and traffic reads use separate round-trips", flush=True)
         run.ctl_reads = {"pipelined": ctl_pipelined, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0}
+        # The whole-map signal request rides the vehicle poll's frame on the same wire the control probe does.
+        sig_prefetch = SignalsPrefetch(enabled=ctl_pipelined and getattr(args, "signals_prefetch", "on") == "on")
+        print(f"collect signals_prefetch {'on' if sig_prefetch.enabled else 'off'}", flush=True)
         ctl_meta_for: int | None = None
         ai_cmd = control_log.ai_cmd_state()
         static_done: set[str] = set()
@@ -3232,6 +3241,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     return 2
             if stepper is not None:
                 stepper.engage()  # after the car settled; a no-op while already paused
+            sig_prefetch.drain()  # a request whose tick aborted before its row: take its reply now, before the polls
             tick_mark = time.monotonic()
             ticks.start(tick_mark)
             try:
@@ -3292,6 +3302,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 ctl_traffic_at = veh_mark
             # The probe and the traffic read share the sensor poll's round-trip.
             ego_pc0 = time.perf_counter()
+            sig_prefetch.send(bng)  # written now, answered on the poll's frame, read after the row is submitted
             sample, probe_reply, traffic_reply = _read_vehicle_ctl(
                 vehicle,
                 bng,
@@ -3945,6 +3956,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             tags["ai_cmd"] = dict(ai_cmd)
             tags["road"] = control_log.road_tag(hit, lanes_here)
             tags["traffic"] = traffic_now
+            tags["sig"] = sig_prefetch.tag()  # absent on rows recorded before signals_prefetch (row_signals_mode)
             tags["gt_stride"] = int(gt_gate.stride)
             if stepper is not None:
                 # sim_t is the very value written as ego.sim_t below: one clock (State.time).
@@ -4036,8 +4048,10 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 append_jsonl(out / IMPACTS_FILE, impact_event)
                 impact_respawn_due = impact_respawn_on
             yield_fire = False
+            sig_mark = time.perf_counter()
+            sig_mode = sig_prefetch.finish(out / SIGNALS_FILE, bng, round(float(now), 6), bool(queued))
+            ticks.note(sig_s=round(time.perf_counter() - sig_mark, 4), sig_mode=sig_mode)
             if queued:
-                append_signal_tick(out / SIGNALS_FILE, bng, round(float(now), 6))
                 if "veh_meta" in tags:
                     ctl_meta_for = spawn_seq
                 impact.note_row(now, row_i)

@@ -441,6 +441,50 @@ def check_sig_tiny_and_shape() -> None:
     assert sw.sum() == img.sum() and _sig(sw) != _sig(img)
 
 
+def check_sig_depends_exactly_on_samples() -> None:
+    """The documented design: the sig reads only rows/cols 0, 4, 8, ... (all channels) plus shape/dtype.
+    Changing every NON-sampled pixel keeps the sig (bound is tight, sample is as cheap as stated);
+    changing any ONE sampled pixel in any channel changes it."""
+    @_st(200)
+    @given(st.integers(1, 41), st.integers(1, 41), st.sampled_from([None, 1, 3, 4]), st.integers(0, 2**31 - 1),
+           st.integers(1, 255), st.data())
+    def prop(h, w, ch, seed, d, data):
+        shape = (h, w) if ch is None else (h, w, ch)
+        img = np.random.default_rng(seed).integers(0, 256, size=shape, dtype=np.uint8)
+        mask = np.ones((h, w), bool)
+        mask[::STRIDE_BOUND, ::STRIDE_BOUND] = False
+        off = img.copy()
+        off[mask] = ((off[mask].astype(np.int32) + d) % 256).astype(np.uint8)
+        assert _sig(off) == _sig(img), "a non-sampled change altered the sig (sample is not the stated stride grid)"
+        y = STRIDE_BOUND * data.draw(st.integers(0, (h - 1) // STRIDE_BOUND))
+        x = STRIDE_BOUND * data.draw(st.integers(0, (w - 1) // STRIDE_BOUND))
+        one = img.copy()
+        if ch is None:
+            one[y, x] = (int(one[y, x]) + d) % 256
+        else:
+            c = data.draw(st.integers(0, ch - 1))
+            one[y, x, c] = (int(one[y, x, c]) + d) % 256
+        assert _sig(one) != _sig(img), f"sampled pixel ({y},{x}) change missed"
+    prop()
+
+
+def check_sig_stride_arg_and_degenerate() -> None:
+    from python.data import capture_stamp
+    img = np.random.default_rng(1).integers(0, 256, size=(9, 7, 3), dtype=np.uint8)
+    one = img.copy()
+    one[5, 3, 1] ^= 1
+    s1 = capture_stamp.frame_sig_strided(img, 1)
+    assert s1 is not None and s1 != capture_stamp.frame_sig_strided(one, 1), "stride 1 must see every pixel"
+    assert s1 != capture_stamp.frame_sig_strided(img, 4), "stride is part of the sig"
+    for bad in (0, -1, -4):
+        assert capture_stamp.frame_sig_strided(img, bad) is None, f"stride {bad} must give None"
+    for arr in (np.zeros(16, np.uint8), np.array(3, np.uint8), None, "x", object()):
+        assert capture_stamp.frame_sig_strided(arr) is None, repr(arr)[:40]
+    assert capture_stamp.frame_sig_strided(np.zeros((0, 0, 3), np.uint8)) is not None
+    assert capture_stamp.frame_sig_strided([[1, 2], [3, 4]]) == capture_stamp.frame_sig_strided(
+        np.asarray([[1, 2], [3, 4]]))
+
+
 def check_fresh_frame_never_stale() -> None:
     """capture_bracket: a frame changed by a >= bound block is 'changed', never 'repeat'; identical is 'repeat'."""
     from python.data import capture_stamp
@@ -711,6 +755,49 @@ def check_pool_ctrl_c_main_thread() -> None:
     collect.take_train_gt()
 
 
+def check_main_wires_flag_and_env() -> None:
+    """Run the real _main up to the camera config (stubbed to stop there): _CAM_FETCH + the startup line
+    reflect --cam-fetch-threads / GVD_CAM_FETCH_THREADS / --cam-fetch serial; a bad env exits 2."""
+    import shutil
+    code = (
+        "import sys, json; sys.path.insert(0, sys.argv[1]); sys.path.insert(0, sys.argv[1] + '/scripts')\n"
+        "import scripts.collect_scene_lanes as c, python.sensors.cameras as cam\n"
+        "class Stop(BaseException): pass\n"
+        "def boom(*a, **k): raise Stop()\n"
+        "cam.load_camera_config = boom\n"
+        "try:\n    c.main(json.loads(sys.argv[2]))\nexcept Stop:\n    print('STATE', json.dumps(c._CAM_FETCH))\n"
+    )
+    cases = [
+        ([], None, {"parallel": True, "threads": None}, "fetch=parallel threads=per_camera"),
+        ([], "5", {"parallel": True, "threads": 5}, "fetch=parallel threads=5"),
+        ([], "0", {"parallel": False, "threads": 0}, "fetch=serial threads=0"),
+        (["--cam-fetch-threads", "3"], "0", {"parallel": True, "threads": 3}, "fetch=parallel threads=3"),
+        (["--cam-fetch-threads", "0"], "8", {"parallel": False, "threads": 0}, "fetch=serial threads=0"),
+        (["--cam-fetch", "serial"], "8", {"parallel": False, "threads": 0}, "fetch=serial threads=0"),
+    ]
+    tmp = tempfile.mkdtemp(prefix="breaker-camfetch-main-")
+    try:
+        for i, (argv, env_val, want, line) in enumerate(cases):
+            env = {k: v for k, v in os.environ.items() if k != "GVD_CAM_FETCH_THREADS"}
+            if env_val is not None:
+                env["GVD_CAM_FETCH_THREADS"] = env_val
+            full = ["--data-dir", f"{tmp}/d{i}", "--out", f"{tmp}/o{i}", *argv]
+            p = subprocess.run([PY, "-c", code, str(ROOT), json.dumps(full)], capture_output=True, text=True,
+                               timeout=180, env=env, cwd=tmp)
+            txt = p.stdout + p.stderr
+            st_lines = [ln for ln in p.stdout.splitlines() if ln.startswith("STATE ")]
+            assert st_lines, f"case {argv} env={env_val}: _main did not reach the camera config: {txt[-800:]}"
+            got = json.loads(st_lines[-1][6:])
+            assert got == want, f"case {argv} env={env_val}: _CAM_FETCH {got} != {want}"
+            assert line in txt, f"case {argv} env={env_val}: startup line missing {line!r}"
+        env = {**os.environ, "GVD_CAM_FETCH_THREADS": "x"}
+        p = subprocess.run([PY, "-c", code, str(ROOT), json.dumps(["--data-dir", f"{tmp}/dx", "--out", f"{tmp}/ox"])],
+                           capture_output=True, text=True, timeout=180, env=env, cwd=tmp)
+        assert p.returncode == 2 and "GVD_CAM_FETCH_THREADS" in p.stderr, (p.returncode, p.stderr[-400:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def check_main_finally_covers_poll_sites() -> None:
     """_main: every _poll_cameras call is inside a try whose finally calls _shutdown_fetch_pool."""
     src = (ROOT / "scripts" / "collect_scene_lanes.py").read_text(encoding="utf-8")
@@ -831,6 +918,45 @@ def camera_poll_is_adhoc(cameras) -> bool:
         return True
 
 
+def check_bgr_fused_path_taken() -> None:
+    """AC2 claim: C-contiguous uint8 RGB/RGBA goes through ONE fused cv2 pass (colour_to_bgr returns that array);
+    anything else (float, non-contiguous, >4 ch) falls back to numpy with the same pixels."""
+    import python.sensors.cameras as cameras
+    real = cameras._rgb_to_bgr_fused
+    seen = []
+
+    def spy(arr):
+        out = real(arr)
+        seen.append(out)
+        return out
+    cameras._rgb_to_bgr_fused = spy
+    try:
+        @_st(120)
+        @given(st.integers(1, 50), st.integers(1, 40), st.sampled_from([3, 4]), st.integers(0, 2**31 - 1))
+        def prop(w, h, ch, seed):
+            arr = np.random.default_rng(seed).integers(0, 256, size=(h, w, ch), dtype=np.uint8)
+            for src in (arr, arr.tobytes()):
+                seen.clear()
+                out = cameras.colour_to_bgr(src, (w, h))
+                assert len(seen) == 1 and seen[0] is not None, "fused cv2 path not taken for contiguous uint8"
+                assert out is seen[0], "colour_to_bgr did not return the fused result (extra pass)"
+                assert np.array_equal(out, _ref_bgr(arr))
+            for odd in (arr.astype(np.float32), _strided_view(arr) if w > 1 else None):
+                if odd is None:
+                    continue
+                seen.clear()
+                out = cameras.colour_to_bgr(odd, (w, h))
+                assert seen == [None], "fused path must decline non-uint8 / non-contiguous input"
+                assert np.array_equal(out, _ref_bgr(arr))
+            five = np.concatenate([arr, arr[..., :1]], axis=2) if ch == 4 else None
+            if five is not None:
+                assert real(five) is None
+                assert np.array_equal(cameras.colour_to_bgr(five, (w, h)), five[:, :, :3][:, :, ::-1])
+        prop()
+    finally:
+        cameras._rgb_to_bgr_fused = real
+
+
 def check_bgr_tone_path_unchanged() -> None:
     import python.sensors.cameras as cameras
 
@@ -847,12 +973,14 @@ def check_bgr_tone_path_unchanged() -> None:
 
 CHECKS = [
     check_sig_identical_same, check_sig_block_ge_bound_detected, check_sig_bound_edges_exhaustive,
-    check_sig_tiny_and_shape, check_fresh_frame_never_stale,
+    check_sig_tiny_and_shape, check_sig_depends_exactly_on_samples, check_sig_stride_arg_and_degenerate,
+    check_fresh_frame_never_stale,
     check_threads_equivalent_inprocess, check_threads_env_mirror_and_module_state,
     check_threads0_matches_main_serial_big_changes,
     check_fault_isolation_and_loud, check_fault_slow_camera_no_reorder,
-    check_pool_once_bounded_shutdown, check_pool_ctrl_c_main_thread, check_main_finally_covers_poll_sites,
-    check_bgr_consumers_pixel_identical, check_bgr_tone_path_unchanged,
+    check_pool_once_bounded_shutdown, check_pool_ctrl_c_main_thread, check_main_wires_flag_and_env,
+    check_main_finally_covers_poll_sites,
+    check_bgr_consumers_pixel_identical, check_bgr_fused_path_taken, check_bgr_tone_path_unchanged,
 ]
 XFAILS = [xfail_sig_sub_bound_block_can_be_missed, xfail_stamps_vs_main_sub_bound_changes]
 

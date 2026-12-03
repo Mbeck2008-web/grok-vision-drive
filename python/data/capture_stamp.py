@@ -27,7 +27,9 @@ follow ``python/train/traffic_sync.FIELD_CLOCKS``:
   visible to the host, so an unstepped clip is label-grade only if landmark
   reprojection over the whole bracket says so (``clip_label_grade``).
 
-"Identical" is stale-frame QC's ``frame_signature`` definition (sha256 over
+The recorder's bracket ("changed" vs "repeat") uses ``frame_sig_strided``: every
+SIG_STRIDE-th row/column, guaranteed to catch a change that covers one SIG_STRIDE x
+SIG_STRIDE block (see SIG_STRIDE). ``frame_sig`` stays stale-frame QC's full ``frame_signature`` definition (sha256 over
 repr((shape, dtype.str)) + pixel bytes), via ``python.data.frame_signature.frame_signature``
 (a dependency-free module, the same definition as stale_frame_qc).
 
@@ -74,6 +76,38 @@ def frame_sig(image: Any) -> str | None:
     """Stale-frame QC's signature definition; None when it fails (no lower bound, never a crash)."""
     try:
         return str(frame_signature(image))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# frame_sig_strided samples every SIG_STRIDE-th row and column (all channels). Guaranteed
+# bound: any change that alters every pixel of one SIG_STRIDE x SIG_STRIDE block (anywhere,
+# any alignment) changes the sig, because such a block always holds one sampled pixel. A
+# change that touches no sampled pixel (e.g. a (SIG_STRIDE-1)^2 block between samples) is
+# NOT caught; it reads as "repeat" and keeps the previous bracket.
+SIG_STRIDE = 4
+
+
+def frame_sig_strided(image: Any, stride: int = SIG_STRIDE) -> str | None:
+    """sha256 over (stride, full shape, dtype) + the pixels at rows/cols 0, s, 2s, ...; None on failure.
+
+    The recorder's capture-bracket sig (_fetch_camera). Not stale_frame_qc's full-frame
+    ``frame_sig``: the two values are never compared with each other.
+    """
+    try:
+        import hashlib
+
+        import numpy as np
+
+        s = int(stride)
+        arr = np.asarray(image)
+        if s < 1 or arr.ndim < 2:
+            return None
+        sample = np.ascontiguousarray(arr[::s, ::s])
+        h = hashlib.sha256()
+        h.update(repr(("strided", s, tuple(int(v) for v in arr.shape), arr.dtype.str)).encode("ascii"))
+        h.update(sample.tobytes())
+        return h.hexdigest()
     except Exception:  # noqa: BLE001
         return None
 

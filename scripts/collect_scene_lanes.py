@@ -402,7 +402,14 @@ def build_parser() -> argparse.ArgumentParser:
         default="parallel",
         choices=["parallel", "serial"],
         help="parallel (default): read + decode the shared-memory cameras on a thread pool, "
-        "one reading per camera per tick. serial: one after another.",
+        "one reading per camera per tick. serial: one after another (same as --cam-fetch-threads 0).",
+    )
+    parser.add_argument(
+        "--cam-fetch-threads",
+        type=_nonneg_int,
+        default=None,
+        help="Worker threads for the shared-memory camera fetch (env GVD_CAM_FETCH_THREADS). "
+        "0 = serial. Unset: one per camera (the --cam-fetch parallel pool). --cam-fetch serial forces 0.",
     )
     parser.add_argument(
         "--gt-thin",
@@ -1938,9 +1945,18 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     # run drives the car already there and keeps the base rig.
     rig_for = ego["model"] if (map_names or args.reload_level) else None
     _CAM_TRANSPORT["mode"] = str(getattr(args, "cam_transport", "shmem") or "shmem")
-    cam_parallel = str(getattr(args, "cam_fetch", "parallel")) == "parallel"
+    try:
+        fetch_threads = resolve_cam_fetch_threads(args, os.environ, None)
+    except ValueError as exc:
+        parser.error(str(exc))
+    cam_parallel = fetch_threads != 0
     _CAM_FETCH["parallel"] = cam_parallel
-    print(f"collect cameras transport={_CAM_TRANSPORT['mode']} fetch={'parallel' if cam_parallel else 'serial'}", flush=True)
+    _CAM_FETCH["threads"] = fetch_threads
+    print(
+        f"collect cameras transport={_CAM_TRANSPORT['mode']} fetch={'parallel' if cam_parallel else 'serial'} "
+        f"threads={'per_camera' if fetch_threads is None else fetch_threads}",
+        flush=True,
+    )
     base_cam_cfg = load_camera_config()
     cam_cfg = rig_for_model(base_cam_cfg, rig_for)
     camera_rig = rig_model(base_cam_cfg, rig_for)
@@ -4282,6 +4298,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         run.done_s = float(done_s)
         return 0
     finally:
+        _shutdown_fetch_pool()  # exit, exception and Ctrl-C: no camera worker outlives the run
         if writer is not None:
             report = writer.close()
             if isinstance(report, dict) and not report.get("ok", True):
@@ -4513,9 +4530,10 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
     window: dict[str, Any] = {}
     image, reason, raw = _read_camera(cid, cam, window)
     if image is not None and _CAPTURE_BRACKET["on"]:
-        from python.data.capture_stamp import frame_sig
+        from python.data import capture_stamp
 
-        window["sig"] = frame_sig(image)  # stale_frame_qc.frame_signature: one duplicate definition
+        # Strided sample (capture_stamp.SIG_STRIDE): catches any change covering one stride x stride block.
+        window["sig"] = capture_stamp.frame_sig_strided(image)
     gt: dict[str, Any] = {}
     gt_exc: BaseException | None = None
     if image is not None and (
@@ -4543,18 +4561,56 @@ def parallel_safe(cams: dict[str, Any]) -> bool:
     return True
 
 
-_FETCH_POOL: dict[str, Any] = {"pool": None, "n": 0}
+# "last_n": size of the last pool built this process (kept after shutdown; tests read it).
+_FETCH_POOL: dict[str, Any] = {"pool": None, "n": 0, "last_n": 0}
+CAM_FETCH_THREADS_ENV = "GVD_CAM_FETCH_THREADS"
+
+
+def _nonneg_int(text: str) -> int:
+    value = str(text).strip()
+    if not value.isdigit():
+        raise argparse.ArgumentTypeError(f"expected an integer >= 0, got {text!r}")
+    return int(value)
+
+
+def resolve_cam_fetch_threads(args: Any, env: Any, n_cams: int | None) -> int | None:
+    """Fetch worker count: --cam-fetch serial -> 0; else --cam-fetch-threads; else env; else ``n_cams``.
+
+    ``n_cams`` None means one worker per attached camera, sized at the first poll (main's
+    --cam-fetch parallel pool since 533be8f). A bad env value raises ValueError.
+    """
+    if str(getattr(args, "cam_fetch", "parallel")) == "serial":
+        return 0
+    cli = getattr(args, "cam_fetch_threads", None)
+    if cli is not None:
+        return int(cli)
+    raw = str((env or {}).get(CAM_FETCH_THREADS_ENV, "") or "").strip()
+    if raw:
+        if not raw.isdigit():
+            raise ValueError(f"{CAM_FETCH_THREADS_ENV}={raw!r}: expected an integer >= 0")
+        return int(raw)
+    return n_cams
 
 
 def _fetch_pool(n: int) -> Any:
+    """The one fetch pool, ``n`` workers. Reused every tick; rebuilt only if ``n`` changes."""
     from concurrent.futures import ThreadPoolExecutor
 
-    if _FETCH_POOL["pool"] is None or _FETCH_POOL["n"] < n:
+    n = max(1, int(n))
+    if _FETCH_POOL["pool"] is None or _FETCH_POOL["n"] != n:
         if _FETCH_POOL["pool"] is not None:
             _FETCH_POOL["pool"].shutdown(wait=True)
-        _FETCH_POOL["pool"] = ThreadPoolExecutor(max_workers=max(1, n), thread_name_prefix="gvd-cam-fetch")
-        _FETCH_POOL["n"] = n
+        _FETCH_POOL["pool"] = ThreadPoolExecutor(max_workers=n, thread_name_prefix="gvd-cam-fetch")
+        _FETCH_POOL["n"] = _FETCH_POOL["last_n"] = n
     return _FETCH_POOL["pool"]
+
+
+def _shutdown_fetch_pool() -> None:
+    """Stop the fetch pool's workers (idempotent). Called from _main's finally."""
+    pool = _FETCH_POOL["pool"]
+    _FETCH_POOL["pool"], _FETCH_POOL["n"] = None, 0
+    if pool is not None:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 # Capture bracket (python/data/capture_stamp.py): per-camera perf_counter window,
@@ -4566,11 +4622,11 @@ _CAP_PREV: dict[str, dict[str, Any]] = {}
 
 # --cam-fetch (set by main). Module state, so a test that swaps in its own
 # ``_poll_cameras(cams)`` keeps working.
-_CAM_FETCH: dict[str, bool] = {"parallel": False}
+_CAM_FETCH: dict[str, Any] = {"parallel": False, "threads": 0}
 
 
 def _poll_cameras(
-    cams: dict[str, Any], *, parallel: bool | None = None
+    cams: dict[str, Any], *, parallel: bool | None = None, threads: int | None = None
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
     """Pictures as the sensor returned them, plus why each camera was dropped.
 
@@ -4579,17 +4635,31 @@ def _poll_cameras(
     are back, so the tick still holds one reading per camera, each with its own
     capture window. Results merge in camera order: same frames, stamps and GT
     as the serial path.
+
+    ``threads`` (``--cam-fetch-threads``): pool size, 0 = serial. When neither keyword
+    is given, module state set by main decides (None there = one worker per camera).
+    A camera whose decode raises re-raises here after every camera's work is done, in
+    camera order, same as the serial path.
     """
     frames: dict[str, Any] = {}
     stamps: dict[str, Any] = {}
     reasons: dict[str, str] = {}
     _TRAIN_GT.clear()
-    if parallel is None:
-        parallel = bool(_CAM_FETCH["parallel"])
     items = list(cams.items())
-    if parallel and len(items) > 1 and parallel_safe(cams):
-        pool = _fetch_pool(len(items))
+    if threads is None:
+        if parallel is not None:
+            threads = len(items) if parallel else 0
+        else:
+            threads = _CAM_FETCH.get("threads", 0)
+            if threads is None:
+                threads = len(items)
+    threads = int(threads)
+    if threads > 0 and len(items) > 1 and parallel_safe(cams):
+        from concurrent.futures import wait
+
+        pool = _fetch_pool(threads)
         futures = [pool.submit(_fetch_camera, str(cid), cam) for cid, cam in items]
+        wait(futures)  # every camera done before anything is merged or raised
         results = [f.result() for f in futures]
     else:
         results = [_fetch_camera(str(cid), cam) for cid, cam in items]

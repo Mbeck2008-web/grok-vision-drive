@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """IQU45 repro loop for the test_m6_retail Windows file-lock flake.
 
-Fix-agnostic: imports the three checks that failed on IQU45
-(check_ffb_override_live, check_echo_old_mod_version_refused,
-check_echo_outdated_refuses_engage).
+Fix-agnostic: imports the four checks that failed on IQU45
+with a Windows sharing violation (check_ffb_override_live,
+check_echo_old_mod_version_refused, check_echo_outdated_refuses_engage,
+check_ffb_stale_engage_heartbeat).
 
 A ``scripts:`` lane job cannot pass argv (run_subset.py runs
 ``python scripts/m6_retail_loop.py`` with no flags, and
@@ -43,12 +44,14 @@ from test_m6_retail import (  # noqa: E402
     check_echo_old_mod_version_refused,
     check_echo_outdated_refuses_engage,
     check_ffb_override_live,
+    check_ffb_stale_engage_heartbeat,
 )
 
 LIVE_CHECKS = (
     check_ffb_override_live,
     check_echo_old_mod_version_refused,
     check_echo_outdated_refuses_engage,
+    check_ffb_stale_engage_heartbeat,
 )
 
 # Fill the 300 s scripts: cap unless the caller passes --count. 10_000 is "no
@@ -61,6 +64,7 @@ FIRST_CHECK_RESERVE_S = {
     "check_ffb_override_live": 90.0,
     "check_echo_old_mod_version_refused": 45.0,
     "check_echo_outdated_refuses_engage": 45.0,
+    "check_ffb_stale_engage_heartbeat": 90.0,
 }
 SLACK_S = 2.0
 

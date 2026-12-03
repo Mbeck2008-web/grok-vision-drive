@@ -560,9 +560,14 @@ def _canonicalize(art: dict[str, Any]) -> dict[str, Any]:
                 skip = True
             else:
                 cleaned.append(a)
-        # argv[0] may be the collector path
-        if cleaned and str(cleaned[0]).endswith("collect_scene_lanes.py"):
-            cleaned[0] = "scripts/collect_scene_lanes.py"
+        # Interpreter and collector paths are host/checkout-specific
+        # (CI, IQU45 and reviewer checkouts differ): keep only their role.
+        for j, a in enumerate(cleaned):
+            name = str(a).replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if name.endswith("collect_scene_lanes.py"):
+                cleaned[j] = "scripts/collect_scene_lanes.py"
+            elif name.startswith("python") and (name.endswith(".exe") or "." not in name or name.replace(".", "").replace("python", "").isdigit()):
+                cleaned[j] = "<python>"
         status["argv"] = cleaned
 
     def _cam(meta: dict[str, Any]) -> dict[str, Any]:
@@ -615,10 +620,11 @@ def check_all_10hz_byte_equal_to_main() -> None:
         for r in art["rows"][first:]:
             assert _cam_meta(r, cid) is not None, (cid, r["i"], list(r.get("cams") or {}))
     canon = _canonicalize(art)
-    FIXTURE.parent.mkdir(parents=True, exist_ok=True)
+    # The fixture is main's (6bbddf0) output, captured once; it cannot be
+    # regenerated from this tree because the claim is head == main. Never
+    # auto-write it here: a missing fixture is a failure, not a new baseline.
     if not FIXTURE.is_file():
-        FIXTURE.write_text(json.dumps(canon, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        raise AssertionError(f"wrote main fixture at {FIXTURE}; re-run to compare")
+        raise AssertionError(f"missing main fixture {FIXTURE}")
     want = json.loads(FIXTURE.read_text(encoding="utf-8"))
     got_s = json.dumps(canon, indent=2, sort_keys=True)
     want_s = json.dumps(want, indent=2, sort_keys=True)

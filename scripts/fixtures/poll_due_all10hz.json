@@ -6,8 +6,8 @@
       "reset_to": 0.3
     },
     "argv": [
-      "/workspace/skeptic/venv312/bin/python",
-      "/workspace/swarm/swarm-3/poll-speedup/scripts/collect_scene_lanes.py",
+      "<python>",
+      "scripts/collect_scene_lanes.py",
       "--minutes",
       "1",
       "--data-dir",

@@ -96,7 +96,26 @@ Row fields in ``state.jsonl`` written by this collector, besides the frame data:
   ``ai_cmd`` (the AI commands this collector sent), ``road`` (fields already
   computed for ``gt``), ``traffic`` (2 Hz, null on other rows; each
   non-player object has ``pos``, ``vel``, ``dir``, ``name``, and
-  ``brake_lights``, null when Electrics cannot attach), and
+  ``brake_lights``, null when Electrics cannot attach), ``traffic_pose``
+  (``recorder_v4.traffic_pose_labels``: ``ts`` = this row's ``cams.main.cap_est``
+  (else the first written camera's) — the picture's stamp, not the poll's;
+  ``ts_cam`` / ``ts_clock`` name the camera and the clock of ``ts``, ``poll_t``,
+  and ``dt_pose_cam`` (``sim_state`` in ``--stepped``, ``perf`` otherwise);
+  ``poll_t`` / ``poll_clock`` are the vehicle/traffic poll's own time and clock
+  tag (``ego.sim_t`` / ``sim_state`` when stepped, midpoint of ``read_pc`` / ``perf``
+  unstepped); ``dt_pose_cam`` = ``poll_t - ts`` only when ``ts_clock`` equals
+  ``poll_clock`` (a mismatch stores ``dt_pose_cam`` null and ``clock_mismatch``
+  true, counted in ``ctl_reads.clock_mismatch``; a stale poll on the same clock
+  stays nonzero, never rewritten as ``ts``); ``ts_clock`` is present on every
+  emitted ``traffic_pose`` object; ``read_pc`` is the host perf_counter window of
+  the poll (not the stamp clock when stepped); and per
+  non-player object ``id``, ``name``, ``pos``, ``dir``, ``up``, ``heading_rad``,
+  ``length_m``/``width_m``/``height_m``, ``dims_source``. Every row on BeamNGpy 1.36,
+  where the read rides the poll's frame, unless ``--traffic-pose-2hz`` /
+  ``GVD_TRAFFIC_POSE_2HZ=1`` forces the 2 Hz cadence; on other versions only the
+  2 Hz ``traffic`` rows, null on the others. Read a clip with
+  ``recorder_v4.traffic_pose_of``: a null row stays unknown, never a copy of the
+  previous pose. null = not read or failed, ``cars: []`` = no cars), and
   ``veh_meta`` on the first row after each spawn. The probe and the traffic
   read are sent before the sensor poll and answered in the same game frame,
   so they add no round-trip of their own. A failed read is null; it
@@ -530,6 +549,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ctl-probe-every", type=int, default=1, choices=[1, 2],
         help="Read the AI command, IMU, and input sources every Nth tick. Other rows hold nulls.",
+    )
+    parser.add_argument(
+        "--traffic-pose-2hz",
+        action="store_true",
+        help="Force traffic_pose reads to the 2 Hz traffic cadence even on BeamNGpy 1.36 "
+             "(IQU45 A/B of the every-tick GE Lua walk). Default is every tick on the "
+             "pipelined wire. Same effect as GVD_TRAFFIC_POSE_2HZ=1.",
     )
     parser.add_argument(
         "--check-maps",
@@ -1757,7 +1783,8 @@ class RunStop:
         if self.ctl_reads is not None:  # an all-null probe or traffic run shows here
             c = self.ctl_reads
             print(f"collect ctl_reads pipelined={'true' if c['pipelined'] else 'false'} probes={c['probes']} "
-                  f"probe_null={c['probe_null']} traffic_reads={c['traffic_reads']} traffic_null={c['traffic_null']}",
+                  f"probe_null={c['probe_null']} traffic_reads={c['traffic_reads']} traffic_null={c['traffic_null']} "
+                  f"lamps_skipped={c.get('lamps_skipped', 0)} clock_mismatch={c.get('clock_mismatch', 0)}",
                   flush=True)
         print(f"collect stop reason={reason} code={code} done_s={done:.1f} target_s={target_txt}{tail}", flush=True)
         extra = {"stop_reason": reason, "stop_detail": self.detail or None, "stop_code": code, "stopped": time.time(), **self.pin}
@@ -3003,16 +3030,34 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         # Control-input fields (python/collect/control_log.py): probe count, last traffic
         # read, the spawn_seq veh_meta was sent for, and the AI commands sent so far.
-        from python.collect.recorder_v4 import append_signal_tick, with_brake_lights
+        from python.collect.recorder_v4 import (
+            append_signal_tick,
+            traffic_pose_2hz_forced,
+            traffic_pose_labels,
+            with_brake_lights,
+        )
 
         ctl_ticks = 0
         ctl_traffic_at: float | None = None
         bngpy_version = _beamngpy_version()
         ctl_pipelined = _beamngpy_pipeline_ok(bngpy_version)
+        print(f"collect beamngpy __version__={bngpy_version!r} pipelined={'true' if ctl_pipelined else 'false'}",
+              flush=True)
         if not ctl_pipelined:
             print(f"collect ctl pipeline off: beamngpy __version__={bngpy_version!r} is not 1.36.x; "
                   "probe and traffic reads use separate round-trips", flush=True)
-        run.ctl_reads = {"pipelined": ctl_pipelined, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0}
+        # traffic_pose on every row only where the traffic read rides the sensor poll's frame
+        # (send-ahead); elsewhere a per-tick read would be a serial round-trip, so it keeps 2 Hz.
+        # --traffic-pose-2hz / GVD_TRAFFIC_POSE_2HZ=1 forces the 2 Hz cadence for an IQU45 A/B.
+        pose_2hz = traffic_pose_2hz_forced(bool(getattr(args, "traffic_pose_2hz", False)))
+        pose_every_tick = ctl_pipelined and callable(getattr(bng, "_send", None)) and not pose_2hz
+        if pose_every_tick:
+            print("collect traffic_pose every-tick (rides the poll frame)", flush=True)
+        else:
+            why = "GVD_TRAFFIC_POSE_2HZ/--traffic-pose-2hz" if pose_2hz else "wire not pipelined"
+            print(f"collect traffic_pose 2 Hz ({why})", flush=True)
+        run.ctl_reads = {"pipelined": ctl_pipelined, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0,
+                         "lamps_skipped": 0, "clock_mismatch": 0}
         ctl_meta_for: int | None = None
         ai_cmd = control_log.ai_cmd_state()
         static_done: set[str] = set()
@@ -3290,32 +3335,36 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             want_traffic = ctl_traffic_at is None or veh_mark - ctl_traffic_at >= control_log.TRAFFIC_EVERY_S
             if want_traffic:
                 ctl_traffic_at = veh_mark
+            read_traffic = want_traffic or pose_every_tick
             # The probe and the traffic read share the sensor poll's round-trip.
             ego_pc0 = time.perf_counter()
             sample, probe_reply, traffic_reply = _read_vehicle_ctl(
                 vehicle,
                 bng,
                 control_log.VE_PROBE if want_probe else None,
-                control_log.TRAFFIC_CHUNK if want_traffic else None,
+                control_log.TRAFFIC_CHUNK if read_traffic else None,
                 pipelined=ctl_pipelined,
             )
             ego_pc1 = time.perf_counter()
             if want_probe:
                 run.ctl_reads["probes"] += 1
                 run.ctl_reads["probe_null"] += probe_reply is None
-            if want_traffic:
+            if read_traffic:
                 run.ctl_reads["traffic_reads"] += 1
                 run.ctl_reads["traffic_null"] += traffic_reply is None
             probe = control_log.parse_ve_probe(probe_reply) if want_probe else control_log.probe_nulls()
             traffic_now = None
-            if want_traffic:
+            traffic_seen = None  # this tick's parsed read (traffic_pose); traffic_now keeps the 2 Hz lamp rows
+            if read_traffic:
                 try:
-                    traffic_now = control_log.parse_traffic(traffic_reply)
+                    traffic_seen = control_log.parse_traffic(traffic_reply)
                 except Exception:
-                    traffic_now = None
+                    traffic_seen = None
+            if want_traffic:
+                traffic_now = traffic_seen
                 if traffic_now is not None:
                     try:
-                        traffic_now = with_brake_lights(traffic_now, bng)
+                        traffic_now = with_brake_lights(traffic_now, bng, run.ctl_reads)
                     except Exception:
                         # The helper already masks. This only runs if it raises.
                         traffic_now = [
@@ -3958,6 +4007,24 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 for cid, cam_info in tags["stepped"]["cams"].items():
                     if isinstance(due_stamps.get(cid), dict):
                         due_stamps[cid].update(stepped_stamp(sample.get("sim_t"), cam_info, speed_mps_f))
+            try:
+                # After the stepped stamp: ts is the cap_est this row's frames are written with.
+                # poll_t carries its own clock tag. Stepped: ego.sim_t / sim_state.
+                # Unstepped: mid(read_pc) tagged perf, the same time.perf_counter clock as
+                # unstepped cap_est (capture_stamp.capture_bracket). Never set poll_t = ts.
+                if stepper is not None:
+                    poll_t, poll_clock = sample.get("sim_t"), "sim_state"
+                else:
+                    poll_t, poll_clock = None, "perf"
+                pose = traffic_pose_labels(
+                    traffic_seen, due_stamps, list(due), (round(ego_pc0, 6), round(ego_pc1, 6)),
+                    poll_t=poll_t, poll_clock=poll_clock,
+                )
+                tags["traffic_pose"] = pose
+                if isinstance(pose, dict) and pose.get("clock_mismatch"):
+                    run.ctl_reads["clock_mismatch"] = int(run.ctl_reads.get("clock_mismatch") or 0) + 1
+            except Exception:  # noqa: BLE001 - a label never stops collection
+                tags["traffic_pose"] = None
             if ctl_meta_for != spawn_seq:
                 meta = control_log.parse_ve_meta(_ask_vehicle(vehicle, control_log.VE_META_PROBE))
                 # A spawned ego is the model the spawn asked for; the live object (maybe None)
@@ -4681,7 +4748,7 @@ def _beamngpy_version() -> Any:
 
 def _beamngpy_pipeline_ok(version: Any) -> bool:
     """Send-ahead is only used on BeamNGpy 1.36.x ("1.36" or "1.36.N"): the wire it was built and tested for."""
-    return isinstance(version, str) and re.fullmatch(r"1\.36(?:\.\d+)?", version.strip()) is not None
+    return isinstance(version, str) and re.fullmatch(r"1\.36(?:\.[0-9]+)?", version.strip()) is not None
 
 
 def _read_vehicle_ctl(

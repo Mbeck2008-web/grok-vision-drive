@@ -741,6 +741,57 @@ def check_ego_lamp_never_on_traffic_row() -> None:
         assert (new.ahead_sends == 1) == (version == "1.36.0")
 
 
+def check_counter_collector_wiring() -> None:
+    """K3 at the collector: with the real ``parse_traffic``, reads = skipped + lookups + null replies, and the
+    collector hands its own ``ctl_reads`` dict (the one that is printed) to with_brake_lights."""
+    if not HAS_STATS:
+        return
+    text = (SRC / "scripts" / "collect_scene_lanes.py").read_text(encoding="utf-8")
+    assert "with_brake_lights(traffic_now, bng, run.ctl_reads)" in text, "collector no longer passes ctl_reads"
+    assert '"lamps_skipped": 0' in text and "lamps_skipped={c.get('lamps_skipped', 0)}" in text, "counter not initialised/printed"
+    if not _need_hyp():
+        return
+    from python.collect import control_log  # noqa: PLC0415
+
+    car = {"name": "car0", "pos": [1, 2, 3], "vel": [0, 0, 0], "dir": [0, 1, 0]}
+    reply = st.sampled_from([None, "", "garbage", {}, [], [car], [car, 5, None, car], [5], {"resp": "[]"},
+                             {"resp": json.dumps([car])}, {"resp": "{}"}, {"resp": "not json"}])
+
+    @props(max_examples=max(N, 120))
+    @given(replies=st.lists(reply, max_size=30))
+    def run(replies):
+        reset(rec)
+        sim = Sim([("car0", 1)])
+        ctl = {"pipelined": True, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0, "lamps_skipped": 0}
+        lookups, last = 0, 0
+        with fake_beamngpy("1.36.0"), quiet():
+            for r in replies:
+                ctl["traffic_reads"] += 1
+                ctl["traffic_null"] += r is None
+                try:
+                    now = control_log.parse_traffic(r)
+                except Exception:
+                    now = None
+                if now is not None:
+                    before = len(sim.log)
+                    rec.with_brake_lights(now, sim.bng, ctl)
+                    lookups += any(x == "get_current" or x == "_send" for x in sim.log[before:]) or 0
+                assert ctl["lamps_skipped"] >= last >= 0
+                last = ctl["lamps_skipped"]
+        parsed_none = sum(1 for r in replies if _parse_none(control_log, r))
+        assert ctl["lamps_skipped"] + lookups + parsed_none == ctl["traffic_reads"], (ctl, lookups, parsed_none)
+        assert ctl["lamps_skipped"] <= ctl["traffic_reads"] - ctl["traffic_null"]
+
+    run()
+
+
+def _parse_none(control_log, r) -> bool:
+    try:
+        return control_log.parse_traffic(r) is None
+    except Exception:
+        return True
+
+
 def _lost_reply_world(n_lost: int):
     """n_lost calls whose get_current stalls and whose held reply is dropped (lost). Returns (sim, outs)."""
     sim = Sim([("car0", 1)])
@@ -986,6 +1037,7 @@ CHECKS = [
     check_helper_contracts,
     check_late_reply_swept_by_the_next_nonempty_call,
     check_ego_lamp_never_on_traffic_row,
+    check_counter_collector_wiring,
     check_sweep_before_empty_shortcut_and_resume,
     check_no_recv_on_abandoned_when_get_current_fails,
     check_real_thread_never_late_past_bound,

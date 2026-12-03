@@ -301,6 +301,20 @@ def test_norm_line_collect_paths() -> None:
     assert stdout_tail(head) == stdout_tail(main)
     assert "gvd-collect-8v591cb1" not in stdout_tail(head)
 
+    # Negative: only the id inside the gvd-collect-<id> segment collapses. Tails that
+    # differ anywhere else (parent dir, file name, subdir, extension) must stay different.
+    for other in (
+        head.replace("\\gvd-suite-b2j8gcfh\\", "\\gvd-suite-OTHERDIR\\"),
+        head.replace("\\status\\collect.json", "\\status\\collect2.json"),
+        head.replace("\\status\\collect.json", "\\stat\\collect.json"),
+        head.replace("\\scene\\STOP", "\\scene\\STOP.txt"),
+        head.replace("brk-benchsum-suite-70c968c", "brk-benchsum-suite-WRONG"),
+    ):
+        assert other != head, "negative case must actually change the tail"
+        assert stdout_tail(other) != stdout_tail(main), other
+    assert _norm_line("a/gvd-collect-x1/b.json") != _norm_line("a/gvd-collect-x1/c.json")
+    assert _norm_line("p/gvd-collect-x1/f") != _norm_line("q/gvd-collect-x2/f")
+
 
 MOVING = {
     "pos": [0.4, 12.0, 0.5],

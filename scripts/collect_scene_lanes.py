@@ -3244,56 +3244,62 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             sig_prefetch.drain()  # a request whose tick aborted before its row: take its reply now, before the polls
             tick_mark = time.monotonic()
             ticks.start(tick_mark)
-            try:
-                if stepper is not None:
-                    frames, stamps, cam_reasons, settle_info = settle_frames(
-                        lambda: _poll_cameras(cams), stepper.sig, sleep=time.sleep, now=time.monotonic,
-                        max_reads=stepper.max_reads, gap_s=stepper.gap_s,
-                    )
-                    stepper.note(settle_info)
-                    stepper.mark_settled()
-                else:
-                    frames, stamps, cam_reasons = _poll_cameras(cams)
-                ticks.add("poll_s", time.monotonic() - tick_mark)
-            except Exception as exc:
-                if not is_session_error(exc):
-                    raise
-                last_error = session_text(exc)
-                _publish(None, speed, waypoint)
-                _write_collect_crash(status_root, last_error, {})
-                print(f"collect session {last_error}", flush=True)
-                session_faults += 1
-                if session_faults >= 3:
+            frames, stamps, cam_reasons = {}, {}, {}
+            # Prefetch on, non-stepped: delay the shmem read until after the vehicle-poll wait so
+            # stream_raw sees the same completed game frame that answered the signal request (offset 0).
+            # Off / serial and stepped keep the existing order (main offset 2; stepped already same sim time).
+            early_cams = stepper is not None or not sig_prefetch.enabled
+            if early_cams:
+                try:
+                    if stepper is not None:
+                        frames, stamps, cam_reasons, settle_info = settle_frames(
+                            lambda: _poll_cameras(cams), stepper.sig, sleep=time.sleep, now=time.monotonic,
+                            max_reads=stepper.max_reads, gap_s=stepper.gap_s,
+                        )
+                        stepper.note(settle_info)
+                        stepper.mark_settled()
+                    else:
+                        frames, stamps, cam_reasons = _poll_cameras(cams)
+                    ticks.add("poll_s", time.monotonic() - tick_mark)
+                except Exception as exc:
+                    if not is_session_error(exc):
+                        raise
+                    last_error = session_text(exc)
+                    _publish(None, speed, waypoint)
+                    _write_collect_crash(status_root, last_error, {})
+                    print(f"collect session {last_error}", flush=True)
+                    session_faults += 1
+                    if session_faults >= 3:
+                        _save_progress(done_s, done_s if target_s == float("inf") else target_s)
+                        run.stop("session_faults", f"3 camera polls in a row failed: {last_error}")
+                        return 2
+                    time.sleep(0.5)
+                    continue
+                session_faults = 0
+                reason_line = ", ".join(f"{cid}={cam_reasons[cid]}" for cid in sorted(cam_reasons))
+                if reason_line and reason_line != last_reason_line:
+                    print(f"collect cam drop {reason_line}", flush=True)
+                    last_reason_line = reason_line
+                all_stale_since, outage = camera_outage(
+                    all_stale_since, time.monotonic(), bool(frames), cam_reasons,
+                )
+                if outage:
+                    last_error = outage
                     _save_progress(done_s, done_s if target_s == float("inf") else target_s)
-                    run.stop("session_faults", f"3 camera polls in a row failed: {last_error}")
-                    return 2
-                time.sleep(0.5)
-                continue
-            session_faults = 0
-            reason_line = ", ".join(f"{cid}={cam_reasons[cid]}" for cid in sorted(cam_reasons))
-            if reason_line and reason_line != last_reason_line:
-                print(f"collect cam drop {reason_line}", flush=True)
-                last_reason_line = reason_line
-            all_stale_since, outage = camera_outage(
-                all_stale_since, time.monotonic(), bool(frames), cam_reasons,
-            )
-            if outage:
-                last_error = outage
-                _save_progress(done_s, done_s if target_s == float("inf") else target_s)
-                _publish(None, speed, waypoint)
-                _write_collect_crash(status_root, outage, cam_reasons)
-                print(f"collect stop {outage}", flush=True)
-                run.stop("camera_outage", outage)
-                return 4
-            if stepper is not None:
-                # --stepped tick order: step (end of last tick) -> settle cams -> THIS POLL BLOCK -> row.
-                # Everything read per tick (vehicle state/pose below; the per-tick traffic read from
-                # gvd/traffic-label-sync must be added in this block, after this guard) is read while still
-                # paused after the settle, so it shares the cams' sim time. Its stamp is sample["sim_t"]
-                # (State.time), the same value the row writes as ego.sim_t. No second clock.
-                # Capture-worker hook (Redesigner, behind his flag): frames from latest(cid) enter here only
-                # through capture_stamp.admit_captured (stale seq / >1 sim frame off -> recorded missing).
-                stepper.require_settled("vehicle/traffic poll")
+                    _publish(None, speed, waypoint)
+                    _write_collect_crash(status_root, outage, cam_reasons)
+                    print(f"collect stop {outage}", flush=True)
+                    run.stop("camera_outage", outage)
+                    return 4
+                if stepper is not None:
+                    # --stepped tick order: step (end of last tick) -> settle cams -> THIS POLL BLOCK -> row.
+                    # Everything read per tick (vehicle state/pose below; the per-tick traffic read from
+                    # gvd/traffic-label-sync must be added in this block, after this guard) is read while still
+                    # paused after the settle, so it shares the cams' sim time. Its stamp is sample["sim_t"]
+                    # (State.time), the same value the row writes as ego.sim_t. No second clock.
+                    # Capture-worker hook (Redesigner, behind his flag): frames from latest(cid) enter here only
+                    # through capture_stamp.admit_captured (stale seq / >1 sim frame off -> recorded missing).
+                    stepper.require_settled("vehicle/traffic poll")
             veh_mark = time.monotonic()
             want_probe = ctl_ticks % int(args.ctl_probe_every) == 0
             ctl_ticks += 1
@@ -3302,7 +3308,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 ctl_traffic_at = veh_mark
             # The probe and the traffic read share the sensor poll's round-trip.
             ego_pc0 = time.perf_counter()
-            sig_prefetch.send(bng)  # written now, answered on the poll's frame, read after the row is submitted
+            sig_prefetch.send(bng)  # written now, answered on the poll's frame; non-stepped cams are read after that wait
             sample, probe_reply, traffic_reply = _read_vehicle_ctl(
                 vehicle,
                 bng,
@@ -3335,6 +3341,43 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                             for car in traffic_now
                         ]
             ticks.add("veh_s", time.monotonic() - veh_mark)
+            if not early_cams:
+                # stream_raw does not wait (6f6cd32): the picture is the last completed game frame.
+                # That frame just ran: the vehicle-poll wait that also answered the signal request.
+                poll_mark = time.monotonic()
+                try:
+                    frames, stamps, cam_reasons = _poll_cameras(cams)
+                    ticks.add("poll_s", time.monotonic() - poll_mark)
+                except Exception as exc:
+                    if not is_session_error(exc):
+                        raise
+                    last_error = session_text(exc)
+                    _publish(None, speed, waypoint)
+                    _write_collect_crash(status_root, last_error, {})
+                    print(f"collect session {last_error}", flush=True)
+                    session_faults += 1
+                    if session_faults >= 3:
+                        _save_progress(done_s, done_s if target_s == float("inf") else target_s)
+                        run.stop("session_faults", f"3 camera polls in a row failed: {last_error}")
+                        return 2
+                    time.sleep(0.5)
+                    continue
+                session_faults = 0
+                reason_line = ", ".join(f"{cid}={cam_reasons[cid]}" for cid in sorted(cam_reasons))
+                if reason_line and reason_line != last_reason_line:
+                    print(f"collect cam drop {reason_line}", flush=True)
+                    last_reason_line = reason_line
+                all_stale_since, outage = camera_outage(
+                    all_stale_since, time.monotonic(), bool(frames), cam_reasons,
+                )
+                if outage:
+                    last_error = outage
+                    _save_progress(done_s, done_s if target_s == float("inf") else target_s)
+                    _publish(None, speed, waypoint)
+                    _write_collect_crash(status_root, outage, cam_reasons)
+                    print(f"collect stop {outage}", flush=True)
+                    run.stop("camera_outage", outage)
+                    return 4
             main_stamp = stamps.get("main") if isinstance(stamps, dict) else None
             ticks.note(
                 sim_t=sample.get("sim_t"),

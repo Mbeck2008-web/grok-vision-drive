@@ -21,7 +21,7 @@ Phases (each in its own dir under <out>/bwc_<stamp>/, removed afterwards unless 
      end-to-end ticks/s; (b) paced at --feed-hz (default 10) -> drops, queue peak, commit_s under encode contention.
 
 Default (no args) is lane-safe for ``run_job.ps1 -Job scripts:bench_writer_commit.py`` (300 s limit, no args): it fits a
-240 s budget by shrinking each phase. Larger runs: --n 500 --p2-n 150 --p3-n 200 --budget-s 900 --out E:\\GVD_data\\probes.
+200 s budget by shrinking each phase. Larger runs: --n 500 --p2-n 150 --p3-n 200 --budget-s 900 --out E:\\GVD_data\\probes.
 Output dir must be on a non-system drive with >= 20 GB free (``data_root.check_data_path``).
 Exit codes: 0 ok, 2 too few commits measured / write failure, 3 usage or unsafe output dir.
 """
@@ -355,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--feed-hz", type=float, default=10.0)
     ap.add_argument("--unique", type=int, default=12, help="distinct synthetic ticks cycled (even number)")
     ap.add_argument("--mix", choices=("AB", "A"), default="AB", help="AB alternates 20/12-plane ticks (as in 7f3a58e); A = always 20 planes")
-    ap.add_argument("--budget-s", type=float, default=235.0, help="stop early (phases shrink) to stay under this wall time; lane kills at 300 s")
+    ap.add_argument("--budget-s", type=float, default=200.0, help="stop early (phases shrink) to stay under this wall time; lane kills at 300 s")
     ap.add_argument("--skip", default="", help="comma list of phases to skip: p1,traced,p2,p3flood,p3paced")
     ap.add_argument("--min-free-gb", type=float, default=20.0, help="free-space floor after the biggest phase; 20 = the product data-drive floor (box smoke only: lower it)")
     ap.add_argument("--keep", action="store_true", help="keep the replay dirs (they are large: ~5 MB/tick)")

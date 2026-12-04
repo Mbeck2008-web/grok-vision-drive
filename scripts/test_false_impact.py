@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gvd_test_env  # noqa: E402,F401
+import python.collect.liveness as liveness  # noqa: E402
 from python.collect.liveness import IMPACT_DEBOUNCE_S, PRE_IMPACT_S, ImpactWatch  # noqa: E402
 from python.train.clip_qc import analyze_rows, classify_clip, real_impact  # noqa: E402
 
@@ -237,6 +238,24 @@ def check_thresholds() -> None:
     print("thresholds, settle, first reading, debounce, speed_before OK")
 
 
+
+def check_exact_damage_min_boundary() -> None:
+    """A rise of exactly IMPACT_DAMAGE_MIN is not an impact (`>`, not `>=`).
+
+    0.05 is not exact in binary, so the module constant is patched to 0.25
+    (exact) for this case and restored after.
+    """
+    old = liveness.IMPACT_DAMAGE_MIN
+    liveness.IMPACT_DAMAGE_MIN = 0.25
+    try:
+        drop = [14.0] * 10 + [9.0] + [8.0] * 12
+        assert _replay(drop, [0.0] * 10 + [0.25] * (len(drop) - 10)) == []
+        assert _replay(drop, [0.0] * 10 + [0.3] * (len(drop) - 10)) == [(10, 50.0, "damage")]
+    finally:
+        liveness.IMPACT_DAMAGE_MIN = old
+    print("exact damage-min 0.25 is not an impact, 0.3 is OK")
+
+
 def check_real_impact_branches() -> None:
     def rows(speed: float = 6.0, damage: float = 0.0, flag: bool = False) -> list[dict]:
         row: dict = {"i": 0, "t": 1.0, "ego": {"speed_mps": speed, "damage": damage}}
@@ -278,6 +297,7 @@ def main() -> None:
     check_expired_bump_then_delayed_confirm()
     check_runup_rows_kept_through_confirm_delay()
     check_thresholds()
+    check_exact_damage_min_boundary()
     check_real_impact_branches()
     check_clip_qc_demotion()
     print("false impact ok")

@@ -144,6 +144,7 @@ def check_thresholds() -> None:
     # Near-stop: 0.9 m/s after the hard decel counts, 1.1 m/s does not.
     assert _replay([14.0] * 10 + [0.9] + [0.9] * 5) == [(10, 131.0, "near_stop")]
     assert _replay([14.0] * 10 + [1.1] + [1.1] * 15) == []
+    assert _replay([14.0] * 10 + [1.0] + [1.0] * 15) == [], "exactly 1.0 m/s is not a stop (STALL_SPEED_MPS is a strict bound)"
     # A first damage reading (or None until the decel tick) is not a rise.
     assert _replay(drop, [None] * 10 + [30.0] * (len(drop) - 10)) == []
     assert _replay(drop, [30.0] * len(drop)) == []

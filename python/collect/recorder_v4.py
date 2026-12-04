@@ -9,10 +9,41 @@ Lua-spawned ``gvd_traffic_*`` cars are scenetree objects
 ``brake_lights: null`` and the reason is logged once. Connecting each
 traffic vehicle via beamngpy, then attaching Electrics, is a follow-up
 for after the IQU45 check shows the field stays null.
+
+Cost (``gvd/recorder-veh-fast``). The vehicle lookup behind the lamps is two
+serial game-frame waits (``vehicles.get_current`` + ``get_player_vehicle_id``).
+On main it ran on every 0.5 s traffic read, even with no cars, and on
+beamngpy 1.36 every handle it returns is unconnected, so the lamp read that
+follows raises ``Not connected`` before it sends anything. Now:
+
+* no traffic rows: no lookup (0 waits);
+* a car whose lamp cannot be read (no handle, unconnected handle, attach
+  failure, no lamp key) is not asked again for ``LAMP_RETRY_S``; while every
+  car is in that state there is no lookup at all;
+* the name -> handle map is reused for ``HANDLE_TTL_S`` unless a car it does
+  not know shows up or a read on a handle fails.
+
+A lookup waits at most ``LOOKUP_TIMEOUT_S`` for its replies (the engine
+socket's timeout is lowered for the lookup and restored after it; main
+waited the whole widened socket timeout, or forever on a socket without one).
+A lookup that times out or raises backs off (``LOOKUP_BACKOFF_S``, doubling
+per failure in a row, max ``LAMP_RETRY_S``); reads meanwhile write null lamps
+and blame no car.
+
+Lamp values are never cached. A value is only written by the call that read
+it, and ``brake_lights_t`` is that car's own sim time from the same sensor
+poll (beamngpy's State ``time``, read in one request with Electrics), i.e.
+the frame the lamp came from, which can be later than the row's ego.sim_t.
+A lamp not read in this call is ``brake_lights: null`` and
+``brake_lights_t: null``, never the last value. A lamp read from a handle
+that reports no sim time keeps its value with ``brake_lights_t: null``
+(unstamped, as every lamp was on main).
 """
 from __future__ import annotations
 
 import json
+import socket
+import time
 from pathlib import Path
 from typing import Any
 
@@ -68,8 +99,12 @@ def _object_name(veh: Any, vid: str) -> str:
     return str(vid)
 
 
-def _connected_by_name(bng: Any) -> dict[str, Any]:
-    """Non-player beamngpy vehicles keyed by name. The player is never included."""
+def _connected_by_name(bng: Any, strict: bool = False) -> dict[str, Any]:
+    """Non-player beamngpy vehicles keyed by name. The player is never included.
+
+    ``strict`` re-raises a failed or timed-out ``get_current`` /
+    ``get_player_vehicle_id`` (the caller backs off) instead of masking it.
+    """
     api = getattr(bng, "vehicles", None)
     current: dict[str, Any] = {}
     try:
@@ -79,6 +114,8 @@ def _connected_by_name(bng: Any) -> dict[str, Any]:
         if isinstance(cur, dict):
             current = {str(key): value for key, value in cur.items() if value is not None}
     except Exception:
+        if strict:
+            raise
         return {}
     player_ids: set[str] = set()
     player = None
@@ -89,6 +126,10 @@ def _connected_by_name(bng: Any) -> dict[str, Any]:
         if vid:
             player_ids.add(str(vid))
             player = current.get(str(vid))
+    except (OSError, TimeoutError, socket.timeout):
+        if strict:
+            raise  # a lost reply: do not trust (or block on) this socket again soon
+        player = None
     except Exception:
         player = None
     found: dict[str, Any] = {}
@@ -153,8 +194,118 @@ def _read_brake_lights(veh: Any) -> tuple[Any, str | None]:
     return None, "brake_lights absent after Electrics attach"
 
 
-def _brake_lights_for(name: str, handles: dict[str, Any]) -> Any:
-    """This vehicle's lamp, or None when Electrics cannot be read. Never the ego lamp."""
+# A car whose lamp cannot be read is asked again after this long (s).
+LAMP_RETRY_S = 30.0
+# The name -> handle map from one lookup is reused this long (s).
+HANDLE_TTL_S = 5.0
+# Longest wait for one lookup reply (s).
+LOOKUP_TIMEOUT_S = 2.0
+# After a failed lookup, wait this long before the next one; doubles per failure in a
+# row, capped at LAMP_RETRY_S. A session that comes back gets its lamps within seconds.
+LOOKUP_BACKOFF_S = 2.5
+
+# Run totals for the collector's end-of-run ``collect lamp_reads`` line.
+LAMP_STATS: dict[str, int] = {
+    "calls": 0, "lookups": 0, "lookup_fail": 0, "car_reads": 0,
+    "skipped_empty": 0, "skipped_unreadable": 0, "skipped_lookup_down": 0,
+}
+
+
+class _LampCache:
+    """Per-``bng`` lookup state. A new ``bng`` (a reconnect, another test) starts empty."""
+
+    def __init__(self, bng: Any) -> None:
+        self.bng = bng
+        self.handles: dict[str, Any] | None = None
+        self.handles_at = 0.0
+        self.lookup_down_until = float("-inf")
+        self.lookup_fails = 0  # failed lookups in a row
+        self.unreadable: dict[str, float] = {}  # name -> monotonic time to ask again
+
+
+_CACHE: list[_LampCache] = []
+
+
+def _cache_for(bng: Any) -> _LampCache:
+    if _CACHE and _CACHE[0].bng is bng:
+        return _CACHE[0]
+    _CACHE[:] = [_LampCache(bng)]
+    return _CACHE[0]
+
+
+def reset_lamp_cache() -> None:
+    """Forget every cached handle and unreadable car (tests; a new clip)."""
+    _CACHE.clear()
+
+
+def _engine_socket(bng: Any) -> Any:
+    """The engine connection's OS socket (beamngpy 1.36: ``bng.connection.skt.skt``), or None."""
+    conn = getattr(bng, "connection", None)
+    wrapped = getattr(conn, "skt", None) if conn is not None else None
+    sock = getattr(wrapped, "skt", wrapped)
+    if callable(getattr(sock, "settimeout", None)) and callable(getattr(sock, "gettimeout", None)):
+        return sock
+    return None
+
+
+def _bounded_lookup(bng: Any) -> dict[str, Any]:
+    """``_connected_by_name`` with each reply wait capped at ``LOOKUP_TIMEOUT_S``.
+
+    Raises on a timeout (or any lookup failure) so the caller can back off.
+    The socket's own timeout is put back afterwards, even on a raise.
+    """
+    sock = _engine_socket(bng)
+    old: Any = None
+    if sock is not None:
+        try:
+            old = sock.gettimeout()
+            if old is None or old > LOOKUP_TIMEOUT_S:
+                sock.settimeout(LOOKUP_TIMEOUT_S)
+            else:
+                sock = None  # already at least as tight: leave it alone
+        except Exception:  # noqa: BLE001
+            sock = None
+    try:
+        return _connected_by_name(bng, strict=True)
+    finally:
+        if sock is not None:
+            try:
+                sock.settimeout(old)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _is_unconnected(veh: Any) -> bool:
+    """True only when the handle says so. beamngpy 1.36 ``get_current`` handles do."""
+    probe = getattr(veh, "is_connected", None)
+    if not callable(probe):
+        return False
+    try:
+        return probe() is False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _own_sim_t(veh: Any) -> float | None:
+    """The car's sim time from the poll that just read its lamp (State ``time``), or None."""
+    try:
+        state = getattr(veh, "state", None)
+        value = state.get("time") if isinstance(state, dict) else None
+        if isinstance(value, bool) or value is None:
+            return None
+        out = float(value)
+        return out if out == out else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _read_lamp(name: str, handles: dict[str, Any]) -> tuple[Any, bool, float | None, str | None]:
+    """``(value, read, sim_t, why)`` for one car. ``read`` is True only for a lamp read now.
+
+    ``why`` is ``"unreadable"`` when asking again soon cannot help (no handle,
+    unconnected handle, attach failure, lamp key absent) and ``"failed"`` when the
+    read raised on a handle that may work next time.
+    """
     label = name or "(unnamed)"
     veh = handles.get(name)
     if veh is None:
@@ -163,7 +314,15 @@ def _brake_lights_for(name: str, handles: dict[str, Any]) -> Any:
             f"no connected beamngpy vehicle for scenetree traffic ({label}); "
             f"brake_lights null. {_FOLLOWUP}",
         )
-        return None
+        return None, False, None, "unreadable"
+    if _is_unconnected(veh):
+        # beamngpy raises "Not connected to the vehicle!" before it sends anything.
+        _log_once(
+            "unconnected",
+            f"beamngpy handle for {label} is not connected (Not connected to the vehicle); "
+            f"brake_lights null, asked again every {LAMP_RETRY_S:.0f} s. {_FOLLOWUP}",
+        )
+        return None, False, None, "unreadable"
     try:
         why = _try_attach(veh)
         if why:
@@ -171,31 +330,88 @@ def _brake_lights_for(name: str, handles: dict[str, Any]) -> Any:
                 "attach",
                 f"{why} for {label}; brake_lights null. {_FOLLOWUP}",
             )
-            return None
+            return None, False, None, "unreadable"
+        LAMP_STATS["car_reads"] += 1
         value, missing = _read_brake_lights(veh)
         if missing:
             _log_once("absent", f"{missing} for {label}; brake_lights null.")
-            return None
-        return value
+            gone = "Not connected" in missing or "brake_lights absent" in missing
+            return None, False, None, "unreadable" if gone else "failed"
+        return value, True, _own_sim_t(veh), None
     except Exception as exc:  # noqa: BLE001
         _log_once(
             "error",
             f"{type(exc).__name__}: {exc} for {label}; brake_lights null. {_FOLLOWUP}",
         )
-        return None
+        return None, False, None, "failed"
 
 
-def with_brake_lights(cars: list[dict[str, Any]] | None, bng: Any) -> list[dict[str, Any]]:
-    """Copy each traffic row and store that vehicle's ``brake_lights`` (or null)."""
-    try:
-        handles = _connected_by_name(bng)
-    except Exception:
-        handles = {}
+def _brake_lights_for(name: str, handles: dict[str, Any]) -> Any:
+    """This vehicle's lamp, or None when Electrics cannot be read. Never the ego lamp."""
+    return _read_lamp(name, handles)[0]
+
+
+def with_brake_lights(
+    cars: list[dict[str, Any]] | None, bng: Any, now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Copy each traffic row and store that vehicle's ``brake_lights`` (or null).
+
+    ``brake_lights_t`` is the car's own sim time of the poll that read the lamp
+    in this call, otherwise null. ``now`` is the monotonic clock for the retry
+    and handle timers (tests pass a fake one).
+    """
+    LAMP_STATS["calls"] += 1
+    rows = [car for car in list(cars or []) if isinstance(car, dict)]
+    if not rows:
+        LAMP_STATS["skipped_empty"] += 1
+        return []
+    clock = time.monotonic() if now is None else float(now)
+    cache = _cache_for(bng)
+    names = [str(car.get("name") or "") for car in rows]
+    due = {name for name in names if clock >= cache.unreadable.get(name, clock)}
+    if not due:
+        LAMP_STATS["skipped_unreadable"] += 1
+    elif clock < cache.lookup_down_until and cache.handles is None:
+        LAMP_STATS["skipped_lookup_down"] += 1
+        due = set()  # the last lookup failed: no lamp reads, and no car is blamed
+    else:
+        stale = (
+            cache.handles is None
+            or clock - cache.handles_at >= HANDLE_TTL_S
+            or any(name not in cache.handles for name in due)
+        )
+        if stale:
+            LAMP_STATS["lookups"] += 1
+            try:
+                cache.handles = _bounded_lookup(bng)
+                cache.handles_at = clock
+                cache.lookup_fails = 0
+            except Exception as exc:  # noqa: BLE001 — timeout, disconnect, bad reply
+                LAMP_STATS["lookup_fail"] += 1
+                cache.handles = None
+                cache.lookup_fails += 1
+                backoff = min(LAMP_RETRY_S, LOOKUP_BACKOFF_S * 2 ** (cache.lookup_fails - 1))
+                cache.lookup_down_until = clock + backoff
+                due = set()
+                _log_once(
+                    "lookup",
+                    f"vehicle lookup failed ({type(exc).__name__}: {exc}); brake_lights null, "
+                    f"lookup retried after {LOOKUP_BACKOFF_S:g} s (doubling, max {LAMP_RETRY_S:.0f} s).",
+                )
     out: list[dict[str, Any]] = []
-    for car in list(cars or []):
-        if not isinstance(car, dict):
-            continue
-        name = str(car.get("name") or "")
+    for car, name in zip(rows, names):
+        value, read, sim_t = None, False, None
+        if name in due:
+            value, read, sim_t, why = _read_lamp(name, cache.handles or {})
+            if why == "unreadable":
+                cache.unreadable[name] = clock + LAMP_RETRY_S
+            else:
+                cache.unreadable.pop(name, None)
+                if why == "failed":
+                    cache.handles = None  # look the handles up again next read
         # Every parsed field rides along (id, heading, dims from recorder v2).
-        out.append({**car, "name": name, "brake_lights": _brake_lights_for(name, handles)})
+        out.append({
+            **car, "name": name, "brake_lights": value if read else None,
+            "brake_lights_t": sim_t if read else None,
+        })
     return out

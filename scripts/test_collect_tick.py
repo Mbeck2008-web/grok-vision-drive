@@ -39,7 +39,7 @@ TRAFFIC_CAR = {"name": "gvd_traffic_0", "pos": [0.4, 40.0, 0.5], "vel": [0.0, 9.
 TRAFFIC_ROW = {
     "name": "gvd_traffic_0", "id": None, **{k: TRAFFIC_CAR[k] for k in ("pos", "vel", "dir")},
     "heading_rad": math.pi / 2.0, "length_m": None, "width_m": None, "height_m": None,
-    "dims_source": None, "brake_lights": None,
+    "dims_source": None, "brake_lights": None, "brake_lights_t": None,
 }
 # Old row keys, in their order before the control fields: these stay byte-identical.
 OLD_EGO = ["speed_mps", "yaw_rate", "damage", "pos", "dir", "up", "x", "y"]

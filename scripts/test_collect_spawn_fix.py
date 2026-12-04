@@ -206,23 +206,28 @@ def check_impact_watch() -> None:
             hits.append((i, round(got, 1), watch.pre_window()))
         watch.note_row(t, i)
     # 14 -> 9 m/s in 0.1 s is 50 m/s^2. 15 -> 14.5 (5 m/s^2) is braking, not an impact.
-    # 8 -> 0.2 a tick later is inside the 2 s debounce.
-    assert [h[0] for h in hits] == [41], hits
+    # 8 -> 0.2 two ticks later is near a stop: it confirms the 14 -> 9 drop.
+    # The 9 m/s tick (41) is the hard decel; the stop at 0.2 (43) confirms it. The run-up counts from 41.
+    assert [h[0] for h in hits] == [43], hits
     assert hits[0][1] == 50.0
     pre_t, pre_i = hits[0][2]
     assert pre_i == 41 - int(round(PRE_IMPACT_S / 0.1)), hits  # first row inside the 3 s run-up
     assert abs(pre_t - (pre_i + 1) * 0.1) < 1e-6
     assert watch.should_respawn() and watch.stall_s >= IMPACT_STALL_S
+    # A second hard stop inside the 2 s debounce is not a new impact (the old 8 -> 0.2 coverage).
+    deb = ImpactWatch()
+    again = [deb.update(0.1, sp) for sp in [14.0] * 5 + [0.4, 14.0, 0.4, 14.0, 0.4]]
+    assert [i for i, h in enumerate(again) if h is not None] == [5], again
     # A long gap (teleport, a stall in the loop) is not a deceleration.
     gap = ImpactWatch()
     gap.update(0.1, 20.0)
     assert gap.update(1.0, 0.0) is None and not gap.open
     # Driving on after an impact closes it.
     on = ImpactWatch()
-    on.update(0.1, 12.0)
-    assert on.update(0.1, 9.0) is not None
+    on.update(0.1, 12.0, damage=0.0)
+    assert on.update(0.1, 9.0, damage=20.0) is not None  # damage rose on the drop
     for _ in range(85):
-        on.update(0.1, 9.0)
+        on.update(0.1, 9.0, damage=20.0)
     assert on.drove_off() and not on.should_respawn()
     on.close()
     assert not on.open
@@ -571,6 +576,35 @@ def _run_collector(vehicle_args: dict, extra: list[str], root: Path | None = Non
         ) = previous
         raw_queue.RawWriteQueue = base_queue  # type: ignore[misc]
     return code, buf.getvalue(), out
+
+
+def check_collector_damage_and_bump() -> None:
+    """Collector wiring: a damage rise with the car still moving is an impact (``confirmed`` damage,
+    ``speed_before_mps`` is the speed before the hard-decel tick); the same drop with no damage is a bump."""
+    code, text, out = _run_collector(
+        {"speed_at": lambda n: 6.0 if n >= 61 else 10.0,
+         "damage_at": lambda n: 30.0 if n >= 61 else 0.0, "stop_at": 90},
+        ["--no-excursions", "--no-impact-respawn"],
+    )
+    assert code == 0, (code, text[-1500:])
+    assert "collect impact current#0 decel=40.0 m/s2 v=10.0->6.0" in text, text
+    events = [json.loads(x) for x in (out / "impacts.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    hits = [e for e in events if e.get("kind") == "impact"]
+    assert len(hits) == 1, events
+    assert hits[0]["confirmed"] == "damage" and hits[0]["speed_before_mps"] == 10.0, hits[0]
+    assert hits[0]["speed_after_mps"] == 6.0 and hits[0]["decel_mps2"] == 40.0, hits[0]
+    # The same drop with damage 0 in every row (the smoke-2 bump): no impact, no impacts.jsonl line, no tag.
+    code, text, out = _run_collector(
+        {"speed_at": lambda n: 6.0 if n >= 61 else 10.0, "damage_at": lambda n: 0.0, "stop_at": 90},
+        ["--no-excursions", "--no-impact-respawn"],
+    )
+    assert code == 0, (code, text[-1500:])
+    assert "collect impact " not in text, text
+    path = out / "impacts.jsonl"
+    assert not path.exists() or not path.read_text(encoding="utf-8").strip(), path.read_text(encoding="utf-8")
+    rows = [json.loads(x) for x in (out / "state.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert rows and not any(r.get("impact") for r in rows)
+    print("collector: damage rise confirms an impact (confirmed=damage, speed_before 10.0); a bump does not OK")
 
 
 def check_collector_impact_rows() -> None:
@@ -1375,6 +1409,7 @@ def main() -> None:
     check_spawn_mix_summary()
     check_damage_and_up_are_read()
     check_collector_impact_rows()
+    check_collector_damage_and_bump()
     check_impact_on_an_abort_tick_names_a_row()
     check_yield_guard()
     check_yield_guard_runs()

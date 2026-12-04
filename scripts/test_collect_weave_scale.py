@@ -224,7 +224,7 @@ def check_impact_runup() -> None:
     for k in range(60):
         watch.note_row(100.0 + 0.1 * k, k)
         watch.update(0.1, 15.0)
-    assert watch.update(0.1, 2.0) is not None
+    assert watch.update(0.1, 0.5) is not None  # a hard stop, so a real impact
     t0, i0 = watch.pre_window()
     # The impact tick is clock 6.1 s (row t 106.1): the first row inside 3 s is 103.1.
     assert i0 == 31 and abs(t0 - (106.1 - PRE_IMPACT_S)) < 1e-9, (t0, i0)

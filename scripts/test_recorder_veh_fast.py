@@ -377,6 +377,389 @@ def check_tight_socket_timeout_left_alone() -> None:
     print("a socket timeout already under LOOKUP_TIMEOUT_S is not touched")
 
 
+# ---- real sockets: beamngpy 1.36 recv/reconnect path (Skeptic F1-F3 on 8ded236) ----
+#
+# A loopback TCP server plays the engine. Two clients run the same scenarios:
+# * "beamngpy": the installed beamngpy 1.36 Connection (skipped, visibly, when
+#   beamngpy is not importable, as on Linux CI; GVD_REQUIRE_REAL_BEAMNGPY=1 fails instead);
+# * "replica": _Replica* below, beamngpy 1.36's PrefixedLengthSocket
+#   (_recv_exactly / recv / reconnect) and Connection.send / recv copied line for
+#   line (MIT, beamngpy/connection/*.py), with JSON instead of msgpack, so CI runs
+#   the same swallow-and-reconnect path without beamngpy.
+
+import os  # noqa: E402
+import struct  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+
+REAL_T0 = 10.0       # BeamNGpy(socket_timeout=...) default: the Connection timeout
+REAL_WIDE = 120.0    # widen_socket_timeout in the collector
+REAL_SLACK_S = 0.75  # scheduling slack on top of a bound
+
+
+class _ReplicaDisconnected(Exception):
+    pass
+
+
+class _ReplicaPLS:
+    """beamngpy 1.36 PrefixedLengthSocket: same _recv_exactly / recv / reconnect logic."""
+
+    HEADER_BYTES = 4
+
+    @staticmethod
+    def _initialize_socket(timeout=None):
+        skt = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        skt.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        skt.settimeout(timeout)
+        return skt
+
+    def _recv_exactly(self, length):
+        recv_buffer = self.recv_buffer
+        recv_buffer.clear()
+        while length > 0:
+            try:
+                received = self.skt.recv(min(196608, length))
+            except socket.error:
+                self.reconnect()
+                received = self.skt.recv(min(196608, length))
+            if not received:
+                raise _ReplicaDisconnected("The simulator ended the connection.")
+            recv_buffer.append(received)
+            length -= len(received)
+        return b"".join(recv_buffer)
+
+    def __init__(self, host, port, reconnect_tries=5, timeout=None):
+        self.host, self.port, self.reconnect_tries, self.timeout = host, port, reconnect_tries, timeout
+        self.SEND_LOCK = threading.Lock()
+        self.RECV_LOCK = threading.Lock()
+        self.recv_buffer = []
+        self.skt = self._initialize_socket(timeout)
+        self.skt.connect((host, port))
+
+    def send(self, data):
+        with self.SEND_LOCK:
+            self.skt.sendall(struct.pack("!I", len(data)) + data)
+
+    def recv(self):
+        with self.RECV_LOCK:
+            length = struct.unpack("!I", self._recv_exactly(self.HEADER_BYTES))[0]
+            return self._recv_exactly(length)
+
+    def close(self):
+        self.skt.close()
+
+    def reconnect(self):
+        self.skt = self._initialize_socket(self.timeout)
+        sleep_time, tries = 0, self.reconnect_tries
+        while tries > 0:
+            try:
+                self.skt.connect((self.host, self.port))
+                return
+            except (ConnectionRefusedError, ConnectionAbortedError):
+                time.sleep(sleep_time)
+                sleep_time, tries = 0.5, tries - 1
+        raise _ReplicaDisconnected("Connecting to the simulator failed.")
+
+
+class _ReplicaConnection:
+    """beamngpy 1.36 Connection.send / recv (replies matched by _id, others stashed)."""
+
+    def __init__(self, host, port, timeout=None):
+        self.host, self.port, self.timeout = host, port, timeout
+        self.req_id = 0
+        self.received_messages: dict = {}
+        self.skt = _ReplicaPLS(host, port, timeout=timeout)
+
+    def send(self, data):
+        self.req_id += 1
+        req_id = self.req_id
+        packed = json.dumps({**data, "_id": req_id}).encode()
+        try:
+            self.skt.send(packed)
+        except socket.error:
+            self.skt.reconnect()
+            self.skt.send(packed)
+        return types.SimpleNamespace(recv=lambda type=None, _i=req_id: self.recv(_i))
+
+    def recv(self, req_id):
+        if req_id in self.received_messages:
+            return self.received_messages.pop(req_id)
+        while True:
+            message = json.loads(self.skt.recv())
+            _id = int(message.pop("_id"))
+            if _id == req_id:
+                return message
+            self.received_messages[_id] = message
+
+    def message(self, req, **kwargs):
+        kwargs["type"] = req
+        return self.send(kwargs).recv(type=req).get("result")
+
+
+class _Engine:
+    """Loopback engine. Per-request behaviour by message type; counts TCP connections."""
+
+    def __init__(self, codec: str) -> None:
+        self.codec = codec
+        self.srv = socket.socket()
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(8)
+        self.port = self.srv.getsockname()[1]
+        self.accepts = 0
+        self.plan: dict = {}  # type -> ("reply", delay) | ("silent",) | ("partial",) | ("reset",)
+        self.reply_current: dict = {}
+        self.conns: list = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _pack(self, d: dict) -> bytes:
+        if self.codec == "msgpack":
+            import msgpack
+            b = msgpack.packb(d, use_bin_type=True)
+        else:
+            b = json.dumps(d).encode()
+        return struct.pack("!I", len(b)) + b
+
+    def _unpack(self, b: bytes) -> dict:
+        if self.codec == "msgpack":
+            import msgpack
+            return msgpack.unpackb(b, raw=False)
+        return json.loads(b)
+
+    @staticmethod
+    def _rd(c, n):
+        b = b""
+        while len(b) < n:
+            x = c.recv(n - len(b))
+            if not x:
+                raise EOFError
+            b += x
+        return b
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            self.accepts += 1
+            self.conns.append(c)
+            threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+
+    def _handle(self, c) -> None:
+        try:
+            while True:
+                n = struct.unpack("!I", self._rd(c, 4))[0]
+                m = self._unpack(self._rd(c, n))
+                kind = m.get("type")
+                if kind == "Hello":
+                    from beamngpy.connection.connection import Connection
+                    c.sendall(self._pack({"type": "Hello", "protocolVersion": Connection.PROTOCOL_VERSION, "_id": m["_id"]}))
+                    continue
+                if kind == "GetCurrentVehicles":
+                    body = {"type": kind, "result": dict(self.reply_current), "_id": m["_id"]}
+                else:  # GetPlayerVehicleID
+                    body = {"type": "getPlayerVehicleID", "vid": "ego", "id": 1, "_id": m["_id"]}
+                how = self.plan.get(kind, ("reply", 0.0))
+                if how[0] == "reply":
+                    if how[1]:
+                        time.sleep(how[1])
+                    c.sendall(self._pack(body))
+                elif how[0] == "partial":
+                    c.sendall(self._pack(body)[:2])  # 2 header bytes, then nothing
+                elif how[0] == "header_only":
+                    c.sendall(self._pack(body)[:4])  # the whole header, no body
+                elif how[0] == "reset":
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    c.close()  # RST: the client's recv raises ConnectionResetError
+                    return
+                # "silent": swallow it
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self) -> None:
+        self.srv.close()
+        for c in self.conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+
+class _RealVehicles:
+    """bng.vehicles over a Connection, as beamngpy 1.36 Vehicles does it."""
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def get_current(self, include_config=False):
+        return self.conn.message("GetCurrentVehicles", include_config=include_config) or {}
+
+    def get_player_vehicle_id(self):
+        return self.conn.send({"type": "GetPlayerVehicleID"}).recv("getPlayerVehicleID")
+
+
+def _real_client(backend: str, engine: _Engine):
+    if backend == "beamngpy":
+        from beamngpy.connection.connection import Connection
+        conn = Connection("127.0.0.1", engine.port, timeout=REAL_T0)
+        assert conn.connect_to_beamng(tries=1, log_tries=False)
+    else:
+        conn = _ReplicaConnection("127.0.0.1", engine.port, timeout=REAL_T0)
+    conn.skt.skt.settimeout(REAL_WIDE)  # what widen_socket_timeout does
+    return types.SimpleNamespace(connection=conn, vehicles=_RealVehicles(conn))
+
+
+def _timed_lookup(bng):
+    t = time.monotonic()
+    try:
+        out, err = rec._bounded_lookup(bng), None
+    except BaseException as exc:  # noqa: BLE001
+        out, err = None, exc
+    return out, err, time.monotonic() - t
+
+
+def _assert_restored(bng, label: str) -> None:
+    wrapped = bng.connection.skt
+    assert wrapped.skt.gettimeout() == REAL_WIDE, (label, wrapped.skt.gettimeout())  # live socket
+    assert wrapped.timeout == REAL_T0, (label, wrapped.timeout)  # beamngpy's reconnect timeout
+    assert "reconnect" not in vars(wrapped) and "_recv_exactly" not in vars(wrapped), label
+
+
+def _real_socket_scenarios(backend: str) -> dict:
+    """Return measured elapsed seconds per scenario; asserts the bounds."""
+    L = rec.LOOKUP_TIMEOUT_S
+    codec = "msgpack" if backend == "beamngpy" else "json"
+    got: dict = {}
+    disconnected = (TimeoutError, OSError, _ReplicaDisconnected)
+    if backend == "beamngpy":
+        from beamngpy.logging import BNGDisconnectedError
+        disconnected = disconnected + (BNGDisconnectedError,)
+
+    # 1. Engine replies: the lookup works and nothing is left changed.
+    eng = _Engine(codec)
+    try:
+        bng = _real_client(backend, eng)
+        eng.reply_current = {"ego": {"name": "ego"}, "lead": {"name": "lead"}}
+        out, err, dt = _timed_lookup(bng)
+        assert err is None and set(out) == {"lead"}, (backend, out, err)
+        _assert_restored(bng, "ok")
+        got["reply"] = dt
+
+        # 2. Engine goes silent: raises after L on the SAME socket, one TCP connection.
+        sock_before = bng.connection.skt.skt
+        eng.plan = {"GetCurrentVehicles": ("silent",)}
+        out, err, dt = _timed_lookup(bng)
+        assert isinstance(err, TimeoutError), (backend, err)
+        assert L - 0.1 <= dt <= L + REAL_SLACK_S, (backend, "silent", dt)
+        assert eng.accepts == 1, (backend, "silent: a second TCP connection", eng.accepts)
+        assert bng.connection.skt.skt is sock_before, backend
+        _assert_restored(bng, "silent")
+        got["silent"] = dt
+
+        # 3. A reply that comes after the timeout lands on the same socket later. It is
+        #    stashed by its _id and never answers a later request (no desync).
+        eng.plan = {}
+        out, err, dt = _timed_lookup(bng)
+        assert err is None and set(out) == {"lead"}, (backend, "after silent", out, err)
+        eng.reply_current = {"ego": {"name": "ego"}, "stale": {"name": "stale"}}
+        eng.plan = {"GetCurrentVehicles": ("reply", L + 1.0)}
+        out, err, dt = _timed_lookup(bng)
+        assert isinstance(err, TimeoutError) and dt <= L + REAL_SLACK_S, (backend, "late", err, dt)
+        got["late_reply"] = dt
+        time.sleep(1.5)  # the late reply is now in the socket buffer
+        eng.plan = {}
+        eng.reply_current = {"ego": {"name": "ego"}, "lead": {"name": "lead"}}
+        out, err, dt = _timed_lookup(bng)
+        assert err is None and set(out) == {"lead"}, (backend, "after late", out, err)
+        assert eng.accepts == 1, (backend, "late: a second TCP connection", eng.accepts)
+        _assert_restored(bng, "late")
+        got["after_late"] = dt
+
+        # 4. get_current replies just inside L, the player id never: < 2 x L in total.
+        eng.plan = {"GetCurrentVehicles": ("reply", L - 0.5), "GetPlayerVehicleID": ("silent",)}
+        out, err, dt = _timed_lookup(bng)
+        assert isinstance(err, TimeoutError), (backend, err)
+        assert 2 * L - 0.6 <= dt <= 2 * L + REAL_SLACK_S, (backend, "late+silent", dt)
+        assert eng.accepts == 1, (backend, "late+silent: a second TCP connection", eng.accepts)
+        _assert_restored(bng, "late+silent")
+        got["late_then_silent"] = dt
+    finally:
+        eng.close()
+
+    # 5. Half a frame, then silence: beamngpy's own reconnect is kept (no desync), its new
+    #    socket is bounded too, the live (new) socket gets the widened timeout back and the
+    #    orphan is closed.
+    eng = _Engine(codec)
+    try:
+        bng = _real_client(backend, eng)
+        old_sock = bng.connection.skt.skt
+        eng.plan = {"GetCurrentVehicles": ("partial",)}
+        out, err, dt = _timed_lookup(bng)
+        assert isinstance(err, disconnected), (backend, err)
+        assert dt <= 2 * L + REAL_SLACK_S, (backend, "partial", dt)
+        assert eng.accepts == 2, (backend, "partial: beamngpy reconnect expected", eng.accepts)
+        assert bng.connection.skt.skt is not old_sock and old_sock.fileno() == -1, backend
+        _assert_restored(bng, "partial")
+        got["partial_frame"] = dt
+    finally:
+        eng.close()
+
+    # 5b. Whole header, no body: the frame has started, so the same (beamngpy reconnect).
+    eng = _Engine(codec)
+    try:
+        bng = _real_client(backend, eng)
+        old_sock = bng.connection.skt.skt
+        eng.plan = {"GetCurrentVehicles": ("header_only",)}
+        out, err, dt = _timed_lookup(bng)
+        assert isinstance(err, disconnected), (backend, err)
+        assert dt <= 2 * L + REAL_SLACK_S, (backend, "header_only", dt)
+        assert eng.accepts == 2, (backend, "header_only: beamngpy reconnect expected", eng.accepts)
+        assert bng.connection.skt.skt is not old_sock and old_sock.fileno() == -1, backend
+        _assert_restored(bng, "header_only")
+        got["header_only"] = dt
+    finally:
+        eng.close()
+
+    # 6. Connection reset (not a timeout): still beamngpy's reconnect, bounded by L on the
+    #    new socket; the live socket gets the widened timeout back.
+    eng = _Engine(codec)
+    try:
+        bng = _real_client(backend, eng)
+        eng.plan = {"GetCurrentVehicles": ("reset",)}
+        out, err, dt = _timed_lookup(bng)
+        assert err is not None, backend
+        assert dt <= L + REAL_SLACK_S, (backend, "reset", dt)
+        assert eng.accepts == 2, (backend, "reset: beamngpy reconnect expected", eng.accepts)
+        _assert_restored(bng, "reset")
+        got["reset"] = dt
+    finally:
+        eng.close()
+    return got
+
+
+def check_real_socket_lookup_bound() -> None:
+    """Real recv/reconnect path: a silent engine costs LOOKUP_TIMEOUT_S, not 2 s + 10 s."""
+    try:
+        import beamngpy  # noqa: F401
+        import msgpack  # noqa: F401
+        have_real = True
+    except Exception:  # noqa: BLE001
+        have_real = False
+    backends = ["replica"]
+    if have_real:
+        backends.append("beamngpy")
+    elif os.environ.get("GVD_REQUIRE_REAL_BEAMNGPY") == "1":
+        raise AssertionError("GVD_REQUIRE_REAL_BEAMNGPY=1 but beamngpy/msgpack is not importable")
+    else:
+        from gvd_test_env import skip_check
+        skip_check("check_real_socket_lookup_bound[beamngpy]", "beamngpy not installed (replica ran)")
+    for backend in backends:
+        got = _real_socket_scenarios(backend)
+        print(f"real-socket lookup [{backend}] LOOKUP_TIMEOUT_S={rec.LOOKUP_TIMEOUT_S}: "
+              + ", ".join(f"{k}={v:.2f}s" for k, v in got.items()))
+
+
 # ---- collector level: collect.main on the BeamNGpy 1.36 wire fake ----
 
 FRAME_S = 0.033
@@ -609,6 +992,7 @@ def main() -> None:
     check_new_bng_starts_fresh()
     check_lost_lookup_reply_is_bounded()
     check_tight_socket_timeout_left_alone()
+    check_real_socket_lookup_bound()
     check_collector_round_trips()
     check_collector_lamp_stamp()
     check_collector_lamp_skew_bounded()

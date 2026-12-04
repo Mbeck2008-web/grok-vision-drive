@@ -23,9 +23,22 @@ follows raises ``Not connected`` before it sends anything. Now:
 * the name -> handle map is reused for ``HANDLE_TTL_S`` unless a car it does
   not know shows up or a read on a handle fails.
 
-A lookup waits at most ``LOOKUP_TIMEOUT_S`` for its replies (the engine
-socket's timeout is lowered for the lookup and restored after it; main
-waited the whole widened socket timeout, or forever on a socket without one).
+A lookup reply that never starts arriving is waited for at most
+``LOOKUP_TIMEOUT_S`` (main waited the whole widened socket timeout, then
+another ~10 s after beamngpy's reconnect, or forever on a socket without
+one). For the lookup the engine socket's timeout is lowered to
+``LOOKUP_TIMEOUT_S`` and beamngpy 1.36's swallow-and-reconnect on a recv
+timeout is suppressed, so the first silent wait raises on the same socket
+(no second TCP connection). A frame that had started arriving keeps
+beamngpy's own reconnect (a half-read frame would desync the stream), with
+the new socket also at ``LOOKUP_TIMEOUT_S``. Bounds (real beamngpy 1.36
+Connection, loopback, ``scripts/test_recorder_veh_fast.py``): silent engine
+<= ``LOOKUP_TIMEOUT_S`` per lookup; both replies late but each just inside
+the limit < 2 x ``LOOKUP_TIMEOUT_S``; a half-sent frame then silence
+<= 2 x ``LOOKUP_TIMEOUT_S`` for that wait. A peer that trickles a byte
+every < ``LOOKUP_TIMEOUT_S`` is not bounded by any socket timeout. The live
+socket's own timeout (the collector's widened 120 s) and beamngpy's
+reconnect timeout are put back afterwards, on the socket beamngpy uses then.
 A lookup that times out backs off (``LOOKUP_BACKOFF_S``, doubling per
 timeout in a row, max ``LAMP_RETRY_S``); reads meanwhile write null lamps and
 blame no car. A lookup that fails at once (disconnect) costs no wait and is
@@ -44,6 +57,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -249,14 +263,80 @@ def _engine_socket(bng: Any) -> Any:
     return None
 
 
+def _quiet_timeout_guard(wrapped: Any) -> Any:
+    """Make beamngpy 1.36's ``PrefixedLengthSocket`` raise a quiet recv timeout.
+
+    ``_recv_exactly`` catches ``socket.error`` (``socket.timeout`` included),
+    calls ``reconnect()`` and recv's again on a new socket with the
+    Connection's constructor timeout (10 s by default), so the first timeout
+    never reached the caller. While installed, a timeout with no byte of the
+    current frame received raises ``TimeoutError`` on the same socket instead.
+    A frame that had started (header partly or fully read) still goes through
+    beamngpy's own reconnect: dropping its tail would desync the stream.
+
+    Returns an undo callable, or None when ``wrapped`` is not shaped like 1.36
+    (nothing is patched then). Only instance attributes are set; undo removes them.
+    """
+    cls_attrs = ("_recv_exactly", "reconnect", "recv_buffer", "HEADER_BYTES")
+    if wrapped is None or not all(hasattr(wrapped, name) for name in cls_attrs):
+        return None
+    own = vars(wrapped) if hasattr(wrapped, "__dict__") else None
+    if own is None or "_recv_exactly" in own or "reconnect" in own:
+        return None  # already patched (or not a plain object): leave it alone
+    orig_exact = wrapped._recv_exactly
+    orig_reconnect = wrapped.reconnect
+    state = {"header_next": True, "in_header": False}
+
+    def recv_exactly(length: int) -> bytes:
+        # beamngpy's recv() reads one frame as two calls: header, then body.
+        state["in_header"] = state["header_next"]
+        state["header_next"] = not state["header_next"]
+        try:
+            return orig_exact(length)
+        except BaseException:
+            state["header_next"] = True  # the frame is abandoned
+            raise
+
+    def reconnect() -> None:
+        exc = sys.exc_info()[1]
+        quiet = (
+            isinstance(exc, TimeoutError)  # socket.timeout is TimeoutError (3.10+)
+            and state["in_header"]
+            and not wrapped.recv_buffer  # no byte of this frame arrived
+        )
+        if quiet:
+            raise TimeoutError(f"no engine reply within {LOOKUP_TIMEOUT_S:g} s") from exc
+        orig_reconnect()
+
+    wrapped._recv_exactly = recv_exactly
+    wrapped.reconnect = reconnect
+
+    def undo() -> None:
+        for name in ("_recv_exactly", "reconnect"):
+            vars(wrapped).pop(name, None)
+
+    return undo
+
+
 def _bounded_lookup(bng: Any) -> dict[str, Any]:
-    """``_connected_by_name`` with each reply wait capped at ``LOOKUP_TIMEOUT_S``.
+    """``_connected_by_name`` with a silent reply wait capped at ``LOOKUP_TIMEOUT_S``.
 
     Raises on a timeout (or any lookup failure) so the caller can back off.
-    The socket's own timeout is put back afterwards, even on a raise.
+    The engine socket's timeout is lowered for the lookup and beamngpy's
+    swallow-and-reconnect on a quiet recv timeout is suppressed
+    (``_quiet_timeout_guard``), so a lookup against an engine that stops
+    replying raises after ``LOOKUP_TIMEOUT_S`` on the same socket. Measured on
+    real beamngpy 1.36 (loopback): see the module docstring for the bounds.
+    Afterwards, even on a raise, the socket timeout is put back on the socket
+    beamngpy is using then (it may have replaced the old one on the
+    half-frame reconnect path), and beamngpy's reconnect timeout is restored.
     """
     sock = _engine_socket(bng)
+    conn = getattr(bng, "connection", None)
+    wrapped = getattr(conn, "skt", None) if conn is not None else None
     old: Any = None
+    undo = None
+    wrapped_timeout: Any = None
     if sock is not None:
         try:
             old = sock.gettimeout()
@@ -266,14 +346,38 @@ def _bounded_lookup(bng: Any) -> dict[str, Any]:
                 sock = None  # already at least as tight: leave it alone
         except Exception:  # noqa: BLE001
             sock = None
+    if sock is not None and wrapped is not None and wrapped is not sock:
+        undo = _quiet_timeout_guard(wrapped)
+        if undo is not None:
+            # A half-frame reconnect makes its new socket with this: keep that one bounded too.
+            wrapped_timeout = wrapped.timeout if hasattr(wrapped, "timeout") else None
+            try:
+                wrapped.timeout = LOOKUP_TIMEOUT_S
+            except Exception:  # noqa: BLE001
+                pass
     try:
         return _connected_by_name(bng, strict=True)
     finally:
-        if sock is not None:
+        if undo is not None:
+            undo()
             try:
-                sock.settimeout(old)
+                wrapped.timeout = wrapped_timeout
             except Exception:  # noqa: BLE001
                 pass
+        if sock is not None:
+            live = _engine_socket(bng)
+            for target in (live, sock) if live is not sock else (sock,):
+                if target is None:
+                    continue
+                try:
+                    target.settimeout(old)
+                except Exception:  # noqa: BLE001
+                    pass
+            if live is not None and live is not sock:
+                try:
+                    sock.close()  # orphaned by beamngpy's reconnect, which never closes it
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _is_unconnected(veh: Any) -> bool:

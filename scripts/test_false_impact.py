@@ -27,11 +27,13 @@ from python.train.clip_qc import analyze_rows, classify_clip, real_impact  # noq
 DT = 0.1
 
 
-def _replay(speeds: list[float], damage: list[float] | None = None) -> list[tuple[int, float, str | None]]:
+def _replay(
+    speeds: list[float], damage: list[float] | None = None, dt: float = DT
+) -> list[tuple[int, float, str | None]]:
     watch = ImpactWatch()
     hits = []
     for i, speed in enumerate(speeds):
-        got = watch.update(DT, speed, damage=None if damage is None else damage[i])
+        got = watch.update(dt, speed, damage=None if damage is None else damage[i])
         if got is not None:
             hits.append((i, round(got, 1), watch.how))
     return hits
@@ -61,6 +63,13 @@ def check_real_impacts() -> None:
     longer = trace + [8.0] * 10
     assert _replay(longer, [0.0] * 18 + [40.0] * (len(longer) - 18)) == [(18, 50.0, "damage")]
     assert _replay(longer, [0.0] * 22 + [40.0] * (len(longer) - 22)) == []
+    # Tighter, on a 0.05 s tick: damage 0.95 s after counts, 1.05 s after does not (window is 1.0 s).
+    fine = [14.0] * 10 + [9.0] + [8.0] * 40
+    assert _replay(fine, [0.0] * 29 + [40.0] * 22, dt=0.05) == [(29, 100.0, "damage")]
+    assert _replay(fine, [0.0] * 31 + [40.0] * 20, dt=0.05) == []
+    # The decel threshold is 15 m/s^2: 14 does not start a candidate, 16 does (damage on the same tick).
+    assert _replay([10.0] * 5 + [8.6] * 5, [0.0] * 5 + [40.0] * 5) == []
+    assert [h[0] for h in _replay([10.0] * 5 + [8.4] * 5, [0.0] * 5 + [40.0] * 5)] == [5]
     # Hard decel into a stop in one tick, damage unread.
     assert _replay([14.0] * 10 + [0.4] + [0.0] * 10) == [(10, 136.0, "near_stop")]
     # Sustained hard decel that ends in a near-stop, no damage reading.

@@ -155,6 +155,14 @@ def check_thresholds() -> None:
     assert watch.update(DT, 9.0, damage=0.0) is None  # candidate
     assert watch.update(DT, 9.0, settling=True, damage=0.0) is None  # settle clears it
     assert watch.update(DT, 9.0, damage=40.0) is None
+    # reset() (a new segment) drops a pending candidate too.
+    watch = ImpactWatch()
+    for k in range(10):
+        watch.update(DT, 14.0, damage=0.0)
+    assert watch.update(DT, 9.0, damage=0.0) is None
+    watch.reset()
+    watch.update(DT, 9.0, damage=0.0)
+    assert watch.update(DT, 9.0, damage=40.0) is None
     # Back-to-back stops: the second inside the 2 s debounce is not a new impact, one after it is.
     watch = ImpactWatch()
     hits = []

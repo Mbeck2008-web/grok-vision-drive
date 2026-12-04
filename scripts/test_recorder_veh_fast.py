@@ -113,6 +113,8 @@ class _Api:
         assert include_config is False
         self.bng.rt += 1
         self.bng.calls.append("get_current")
+        if self.bng.down:
+            raise ConnectionResetError("GE socket closed")  # fails at once, no wait
         if self.bng.lose_lookup:
             sock = self.bng.connection.skt.skt
             if sock.timeout is None or sock.timeout > HANG_BOUND_S:
@@ -160,6 +162,7 @@ class _RtBng:
     def __init__(self, cars: dict[str, str], socket_timeout=300.0) -> None:
         self.cars = dict(cars)  # name -> connected | unconnected | missing
         self.lose_lookup = False
+        self.down = False
         self.hangs = 0
         self.epoch = 0  # bumped on a GE reconnect: older handles are dead
         sock = _Sock(socket_timeout)
@@ -302,6 +305,22 @@ def check_stale_handle_after_reconnect_recovers() -> None:
     assert [r[0]["brake_lights_t"] for r in back] == [1.5, 2.0], back
     assert bng.calls.count("get_current") == 2, bng.calls
     print("stale handle after a reconnect: one null read, then lamps again")
+
+
+def check_outage_then_reconnect_recovers_next_read() -> None:
+    """A lookup that fails at once (GE down) is not backed off: lamps return on the first read after."""
+    rec.reset_lamp_cache()
+    bng = _RtBng({"lead": "connected"})
+    _reads(bng, ["lead"], [0.0])
+    bng.epoch += 1
+    bng.down = True  # outage: cached handle dead, lookup raises ConnectionResetError
+    out = _reads(bng, ["lead"], [0.5, 1.0, 1.5])
+    assert all(r[0]["brake_lights"] is None and r[0]["brake_lights_t"] is None for r in out), out
+    bng.down = False
+    back = _reads(bng, ["lead"], [2.0])[0][0]
+    assert back["brake_lights_t"] == 2.0 and back["brake_lights"] == _lamp(2.0), back
+    assert bng.hangs == 0
+    print("GE outage then reconnect: lamps back on the first read after")
 
 
 def check_new_bng_starts_fresh() -> None:
@@ -546,6 +565,7 @@ def main() -> None:
     check_new_car_looks_up_now()
     check_lamp_stamp_is_the_reads_frame()
     check_stale_handle_after_reconnect_recovers()
+    check_outage_then_reconnect_recovers_next_read()
     check_new_bng_starts_fresh()
     check_lost_lookup_reply_is_bounded()
     check_tight_socket_timeout_left_alone()

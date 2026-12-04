@@ -26,9 +26,10 @@ follows raises ``Not connected`` before it sends anything. Now:
 A lookup waits at most ``LOOKUP_TIMEOUT_S`` for its replies (the engine
 socket's timeout is lowered for the lookup and restored after it; main
 waited the whole widened socket timeout, or forever on a socket without one).
-A lookup that times out or raises backs off (``LOOKUP_BACKOFF_S``, doubling
-per failure in a row, max ``LAMP_RETRY_S``); reads meanwhile write null lamps
-and blame no car.
+A lookup that times out backs off (``LOOKUP_BACKOFF_S``, doubling per
+timeout in a row, max ``LAMP_RETRY_S``); reads meanwhile write null lamps and
+blame no car. A lookup that fails at once (disconnect) costs no wait and is
+simply tried again on the next read, so a reconnect gets lamps back at once.
 
 Lamp values are never cached. A value is only written by the call that read
 it, and ``brake_lights_t`` is that car's own sim time from the same sensor
@@ -394,10 +395,13 @@ def with_brake_lights(
             except Exception as exc:  # noqa: BLE001 — timeout, disconnect, bad reply
                 LAMP_STATS["lookup_fail"] += 1
                 cache.handles = None
-                cache.lookup_fails += 1
-                backoff = min(LAMP_RETRY_S, LOOKUP_BACKOFF_S * 2 ** (cache.lookup_fails - 1))
-                cache.lookup_down_until = clock + backoff
                 due = set()
+                if isinstance(exc, TimeoutError):  # socket.timeout too: a wait was paid
+                    cache.lookup_fails += 1
+                    backoff = min(LAMP_RETRY_S, LOOKUP_BACKOFF_S * 2 ** (cache.lookup_fails - 1))
+                    cache.lookup_down_until = clock + backoff
+                # Any other failure raised without waiting (disconnect, bad reply): it costs
+                # no frame, so the next read simply looks up again (a reconnect recovers).
                 _log_once(
                     "lookup",
                     f"vehicle lookup failed ({type(exc).__name__}: {exc}); brake_lights null, "

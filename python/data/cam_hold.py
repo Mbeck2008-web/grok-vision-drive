@@ -194,9 +194,24 @@ def respawn_starts(row: Mapping[str, Any], prev: Mapping[str, Any] | None) -> bo
     return False
 
 
-def plan_labels(plan: Iterable[Mapping[str, Any]]) -> dict[int, str]:
-    """Row index -> ``train`` or ``hold:<n>`` (one label per holdout item) from a pass plan."""
-    labels: dict[int, str] = {}
+def row_key(row: Mapping[str, Any]) -> int | tuple[str, int] | None:
+    """Identity of a row across recordings: ``(source, i)`` when ``source`` is set, else bare ``i``.
+
+    The same rule as ``ctl_targets._row_id``. Frame index is per recording, so a
+    multi-root run (``strip_sources.load_multi_source_rows`` stamps ``source``)
+    must not join two roots on ``i`` alone.
+    """
+    try:
+        i = int(row["i"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    src = row.get("source")
+    return (str(src), i) if src is not None and str(src) != "" else i
+
+
+def plan_labels(plan: Iterable[Mapping[str, Any]]) -> dict[int | tuple[str, int], str]:
+    """Row key (:func:`row_key`) -> ``train`` or ``hold:<n>`` (one label per holdout item) from a pass plan."""
+    labels: dict[int | tuple[str, int], str] = {}
     n_hold = 0
     for item in plan:
         if item.get("kind") == "holdout":
@@ -205,18 +220,17 @@ def plan_labels(plan: Iterable[Mapping[str, Any]]) -> dict[int, str]:
         else:
             label = "train"
         for row in item.get("rows") or []:
-            try:
-                labels[int(row["i"])] = label
-            except (KeyError, TypeError, ValueError):
-                continue
+            key = row_key(row) if isinstance(row, Mapping) else None
+            if key is not None:
+                labels[key] = label
     return labels
 
 
 def hold_plan(
     state_rows: Iterable[Mapping[str, Any]],
-    labels: Mapping[int, str] | None = None,
-) -> dict[int, dict[str, list[Any]]]:
-    """Per row index: ``{cam: [source row index or None, age]}``.
+    labels: Mapping[Any, str] | None = None,
+) -> dict[int | tuple[str, int], dict[str, list[Any]]]:
+    """Per row key (:func:`row_key`): ``{cam: [source row index or None, age]}``.
 
     ``state_rows`` is the whole recording in file order (respawn markers live
     on rows a mask may drop). ``labels`` (``plan_labels``) restricts sources and
@@ -226,21 +240,29 @@ def hold_plan(
     ``labels=None`` treats every row as one label.
     """
     hold = CamHold()
-    out: dict[int, dict[str, list[Any]]] = {}
+    out: dict[int | tuple[str, int], dict[str, list[Any]]] = {}
+    seen_session: dict[int, Any] = {}
     prev: Mapping[str, Any] | None = None
     run_label: str | None = None
     for row in state_rows:
         if not isinstance(row, Mapping):
             continue
-        try:
-            index = int(row.get("i"))
-        except (TypeError, ValueError):
+        key = row_key(row)
+        if key is None:
             continue
+        index = int(row["i"])
+        if isinstance(key, int):
+            if key in seen_session and seen_session[key] != row.get("session"):
+                raise ValueError(
+                    f"hold plan key i={key} is ambiguous without row['source'] "
+                    f"(sessions {seen_session[key]!r} and {row.get('session')!r}); refusing frame-only match"
+                )
+            seen_session[key] = row.get("session")
         if respawn_starts(row, prev):
             hold.reset()
             run_label = None
         prev = row
-        label = "all" if labels is None else labels.get(index)
+        label = "all" if labels is None else labels.get(key)
         if label is None:
             continue
         if run_label is not None and label != run_label:
@@ -251,7 +273,7 @@ def hold_plan(
             if t is not None:
                 hold.note(cam, t, index)
         picks = hold.pick(row_now(row))
-        out[index] = {cam: [picks[cam][0], float(picks[cam][1])] for cam in CAM_AGE_ORDER}
+        out[key] = {cam: [picks[cam][0], float(picks[cam][1])] for cam in CAM_AGE_ORDER}
     return out
 
 
@@ -264,10 +286,8 @@ def annotate_hold(
     table = hold_plan(state_rows, plan_labels(plan))
     n = 0
     for row in rows:
-        try:
-            got = table.get(int(row["i"]))
-        except (KeyError, TypeError, ValueError):
-            got = None
+        key = row_key(row)
+        got = table.get(key) if key is not None else None
         if got is None:
             got = {cam: [None, NO_FRAME_AGE] for cam in CAM_AGE_ORDER}
         else:

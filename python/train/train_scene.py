@@ -3009,8 +3009,15 @@ def train_directory(
     ctl_b1: dict[str, Any] = {}
     ctl_lock: float | None = None
     if use_ctl:
-        from python.data.cam_hold import plan_labels
-        from python.train.ctl_targets import CtlDataError, attach_ctl, b1_constants, lag_line, lag_stats, mask_line
+        from python.train.ctl_targets import (
+            CtlDataError,
+            attach_ctl,
+            b1_constants,
+            lag_line,
+            lag_stats,
+            mask_line,
+            plan_train_rows,
+        )
         from python.train.event_mask import read_impacts
 
         lag = lag_stats(state_rows)
@@ -3025,9 +3032,9 @@ def train_directory(
 
             print(cond_line(), flush=True)
         ctl_lock = ctl_counts.get("lock_deg")
-        train_ids = {i for i, label in plan_labels(startup_plan).items() if label == "train"}
-        # b1_constants keeps only loss_mask rows, as the training loss does.
-        ctl_b1 = b1_constants([row for row in rows if row.get("i") in train_ids])
+        # b1_constants keeps only loss_mask rows, as the training loss does. Joined on (source, i): root A's holdout
+        # frame must not select root B's train frame of the same i.
+        ctl_b1 = b1_constants(plan_train_rows(rows, startup_plan))
     from python.train.intersection_labels import (
         attach_sign_labels,
         attach_stop_lines,

@@ -87,13 +87,14 @@ class _Car:
 
     def __init__(self, bng: "_RtBng", name: str, connected: bool) -> None:
         self.bng, self.name, self.connected = bng, name, connected
+        self.epoch = bng.epoch
         self.sensors = _Sensors()
 
     def is_connected(self) -> bool:
-        return self.connected
+        return self.connected  # a stale handle still says True (its socket object exists)
 
     def poll_sensors(self) -> None:
-        if not self.connected:  # beamngpy 1.36 Vehicle._send: raises before sending
+        if not self.connected or self.epoch != self.bng.epoch:  # 1.36: raises before sending
             raise BNGError("Not connected to the vehicle!")
         self.bng.rt += 1
         self.bng.calls.append(f"car:{self.name}")
@@ -122,6 +123,8 @@ class _Api:
         for name, kind in self.bng.cars.items():
             if kind != "missing":
                 out[name] = _Car(self.bng, name, kind == "connected")
+                if kind == "noflag":  # no usable is_connected(): only the poll says "Not connected"
+                    out[name].is_connected = None
         return out
 
     def get_player_vehicle_id(self):
@@ -158,6 +161,7 @@ class _RtBng:
         self.cars = dict(cars)  # name -> connected | unconnected | missing
         self.lose_lookup = False
         self.hangs = 0
+        self.epoch = 0  # bumped on a GE reconnect: older handles are dead
         sock = _Sock(socket_timeout)
         self.connection = types.SimpleNamespace(skt=types.SimpleNamespace(skt=sock))
         self.rt = 0
@@ -171,12 +175,15 @@ def _rows(names) -> list[dict]:
     return [{"name": n, "pos": [0.0, 1.0, 0.0], "vel": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]} for n in names]
 
 
-def _reads(bng: _RtBng, names, times):
+def _reads(bng: _RtBng, names, times, log: list | None = None):
     out = []
-    with _fake_beamngpy(), contextlib.redirect_stdout(io.StringIO()):
+    buf = io.StringIO()
+    with _fake_beamngpy(), contextlib.redirect_stdout(buf):
         for t in times:
             bng.sim_t = t
             out.append(rec.with_brake_lights(_rows(names), bng, now=t))
+    if log is not None:
+        log.extend(buf.getvalue().splitlines())
     return out
 
 
@@ -198,7 +205,11 @@ def check_unconnected_not_requeried() -> None:
     rec.reset_lamp_cache()
     names = [f"gvd_traffic_{i}" for i in range(4)]
     bng = _RtBng({n: "unconnected" for n in names})
-    got = _reads(bng, names, TIMES_30S)
+    rec._ELECTRICS_LOGGED.clear()
+    log: list = []
+    got = _reads(bng, names, TIMES_30S, log)
+    # Caught from is_connected() before any attach/poll: one clear line, no poll failure.
+    assert [x for x in log if "is not connected" in x] and not [x for x in log if "poll failed" in x], log
     assert bng.rt == 2, (bng.rt, bng.calls)  # one lookup for 60 reads
     for rows in got:
         assert [r["name"] for r in rows] == names
@@ -206,6 +217,16 @@ def check_unconnected_not_requeried() -> None:
     _reads(bng, names, [rec.LAMP_RETRY_S])  # retry is due: one more lookup
     assert bng.rt == 4, bng.calls
     print(f"4 unconnected cars: 60 reads in 30 s, round-trips=2 (main: 120)")
+
+
+def check_noflag_unconnected_not_requeried() -> None:
+    """A handle with no is_connected() whose poll raises Not connected is backed off too."""
+    rec.reset_lamp_cache()
+    bng = _RtBng({"gvd_traffic_0": "noflag"})
+    got = _reads(bng, ["gvd_traffic_0"], TIMES_30S)
+    assert bng.rt == 2, bng.calls
+    assert all(r[0]["brake_lights"] is None and r[0]["brake_lights_t"] is None for r in got)
+    print("unconnected handle without is_connected: 60 reads, round-trips=2")
 
 
 def check_missing_handle_not_requeried() -> None:
@@ -267,6 +288,20 @@ def check_lamp_stamp_is_the_reads_frame() -> None:
     assert len({rows[0]["brake_lights"] for rows in got if rows[0]["brake_lights"] is not None}) == 2
     assert bng.calls.count("get_current") == 2, bng.calls  # failed read -> fresh handles next read
     print("lamp values carry their own read's stamp; a failed read is null/null")
+
+
+def check_stale_handle_after_reconnect_recovers() -> None:
+    """Cached handles die on a GE reconnect; the next read looks up again, lamps come back."""
+    rec.reset_lamp_cache()
+    bng = _RtBng({"lead": "connected"})
+    _reads(bng, ["lead"], [0.0, 0.5])
+    bng.epoch += 1  # reconnect: cached handle now raises Not connected
+    dead = _reads(bng, ["lead"], [1.0])[0][0]
+    assert dead["brake_lights"] is None and dead["brake_lights_t"] is None, dead
+    back = _reads(bng, ["lead"], [1.5, 2.0])
+    assert [r[0]["brake_lights_t"] for r in back] == [1.5, 2.0], back
+    assert bng.calls.count("get_current") == 2, bng.calls
+    print("stale handle after a reconnect: one null read, then lamps again")
 
 
 def check_new_bng_starts_fresh() -> None:
@@ -506,9 +541,11 @@ def main() -> None:
     check_empty_traffic_no_lookup()
     check_unconnected_not_requeried()
     check_missing_handle_not_requeried()
+    check_noflag_unconnected_not_requeried()
     check_connected_counts()
     check_new_car_looks_up_now()
     check_lamp_stamp_is_the_reads_frame()
+    check_stale_handle_after_reconnect_recovers()
     check_new_bng_starts_fresh()
     check_lost_lookup_reply_is_bounded()
     check_tight_socket_timeout_left_alone()

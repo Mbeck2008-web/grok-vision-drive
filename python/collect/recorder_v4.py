@@ -303,8 +303,10 @@ def _read_lamp(name: str, handles: dict[str, Any]) -> tuple[Any, bool, float | N
     """``(value, read, sim_t, why)`` for one car. ``read`` is True only for a lamp read now.
 
     ``why`` is ``"unreadable"`` when asking again soon cannot help (no handle,
-    unconnected handle, attach failure, lamp key absent) and ``"failed"`` when the
-    read raised on a handle that may work next time.
+    unconnected handle, attach failure, lamp key absent), ``"not_connected"``
+    when a handle that said it was connected raised "Not connected" (stale after a
+    reconnect, or never connected), and ``"failed"`` when the read raised on a
+    handle that may work next time.
     """
     label = name or "(unnamed)"
     veh = handles.get(name)
@@ -335,8 +337,9 @@ def _read_lamp(name: str, handles: dict[str, Any]) -> tuple[Any, bool, float | N
         value, missing = _read_brake_lights(veh)
         if missing:
             _log_once("absent", f"{missing} for {label}; brake_lights null.")
-            gone = "Not connected" in missing or "brake_lights absent" in missing
-            return None, False, None, "unreadable" if gone else "failed"
+            if "Not connected" in missing:
+                return None, False, None, "not_connected"
+            return None, False, None, "unreadable" if "brake_lights absent" in missing else "failed"
         return value, True, _own_sim_t(veh), None
     except Exception as exc:  # noqa: BLE001
         _log_once(
@@ -369,6 +372,7 @@ def with_brake_lights(
     cache = _cache_for(bng)
     names = [str(car.get("name") or "") for car in rows]
     due = {name for name in names if clock >= cache.unreadable.get(name, clock)}
+    fresh = False  # handles come from a lookup made in this call
     if not due:
         LAMP_STATS["skipped_unreadable"] += 1
     elif clock < cache.lookup_down_until and cache.handles is None:
@@ -381,6 +385,7 @@ def with_brake_lights(
             or any(name not in cache.handles for name in due)
         )
         if stale:
+            fresh = True
             LAMP_STATS["lookups"] += 1
             try:
                 cache.handles = _bounded_lookup(bng)
@@ -403,6 +408,10 @@ def with_brake_lights(
         value, read, sim_t = None, False, None
         if name in due:
             value, read, sim_t, why = _read_lamp(name, cache.handles or {})
+            if why == "not_connected":
+                # A cached handle can go stale (GE reconnect): look up again next read.
+                # A handle from this call's own lookup cannot be read: back off.
+                why = "unreadable" if fresh else "failed"
             if why == "unreadable":
                 cache.unreadable[name] = clock + LAMP_RETRY_S
             else:

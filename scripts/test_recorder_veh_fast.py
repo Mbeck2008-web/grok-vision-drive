@@ -391,14 +391,15 @@ def _lamp_at(t: float) -> int:
     return int(round(t / FRAME_S)) % 2  # flips every frame
 
 
-def _wire_counts(cars: str, ticks: int) -> dict:
+def _wire_counts(cars: str, ticks: int, n: int = 1) -> dict:
     import test_collect_tick as tick
     import scripts.collect_scene_lanes as collect
     from gvd_test_env import collect_root
     from python.collect.auto_mode import stop_file
 
-    traffic = {"none": [], "unconnected": [dict(tick.TRAFFIC_CAR)],
-               "connected": [dict(tick.TRAFFIC_CAR)]}[cars]
+    names = [f"gvd_traffic_{i}" for i in range(n)]
+    many = [{**tick.TRAFFIC_CAR, "name": name} for name in names]
+    traffic = {"none": [], "unconnected": many, "connected": many}[cars]
 
     class _Veh(tick._WireVehicle):
         def _answer(self, data: dict) -> object:
@@ -410,8 +411,8 @@ def _wire_counts(cars: str, ticks: int) -> dict:
     class _TrafficCar:
         """A traffic handle behind the same game. Unconnected: beamngpy 1.36 get_current."""
 
-        def __init__(self, game, ego) -> None:
-            self.name, self.ego, self.game = "gvd_traffic_0", ego, game
+        def __init__(self, game, ego, name: str = "gvd_traffic_0") -> None:
+            self.name, self.ego, self.game = name, ego, game
             self.sensors = _Sensors()
             self.connection = tick._Conn(game, self._answer) if cars == "connected" else None
 
@@ -436,7 +437,9 @@ def _wire_counts(cars: str, ticks: int) -> dict:
 
         def get_current(self, include_config: bool = True):
             self.bng._send({"type": "GetCurrentVehicles"}).recv("GetCurrentVehicles")
-            return {"ego": self.bng.ego, "gvd_traffic_0": _TrafficCar(self.bng.game, self.bng.ego)}
+            out = {"ego": self.bng.ego}
+            out.update({name: _TrafficCar(self.bng.game, self.bng.ego, name) for name in names})
+            return out
 
         def get_player_vehicle_id(self):
             self.bng._send({"type": "GetPlayerVehicleID"}).recv("getPlayerVehicleID")
@@ -559,6 +562,40 @@ def check_collector_lamp_stamp() -> None:
           f"lamp-minus-pose frames={lags}; {_brief(r)}")
 
 
+def check_collector_lamp_skew_bounded() -> None:
+    """Lamp-minus-pose skew with 6 connected cars is never worse than main's +3..+8 frames.
+
+    Not frame-synced: lamps are read after the ego/traffic pose frame, one serial wait
+    per car (a known label skew, stamped per car in brake_lights_t). Main paid the
+    2-wait lookup on every read before the lamps (skew 2+1 .. 2+N). Here the lookup
+    only runs on the first read / handle refresh, so steady reads are 1 .. N.
+    """
+    n = 6
+    r = _wire_counts("connected", 60, n=n)
+    filled = [row for row in r["rows"] if row.get("traffic")]
+    assert len(filled) >= 8, _brief(r)
+    worst, steady_worst, lookup_reads = 0, 0, 0
+    for row in filled:
+        sim_t = row["ego"]["sim_t"]
+        lags = []
+        for car in row["traffic"]:
+            assert car["brake_lights_t"] is not None and car["brake_lights"] == _lamp_at(car["brake_lights_t"]), car
+            lags.append(round((car["brake_lights_t"] - sim_t) / FRAME_S))
+        assert min(lags) >= 1, lags  # never older than the pose
+        worst = max(worst, max(lags))
+        if min(lags) == 1:  # no lookup before the lamps on this read
+            steady_worst = max(steady_worst, max(lags))
+        else:  # a lookup ran first (first read, HANDLE_TTL_S refresh): 2 more waits
+            assert min(lags) == 3, lags
+            lookup_reads += 1
+    span = filled[-1]["ego"]["sim_t"] - filled[0]["ego"]["sim_t"]
+    assert worst <= 2 + n, worst  # main's max (+8 for 6 cars)
+    assert steady_worst <= n, steady_worst
+    assert 1 <= lookup_reads <= 2 + int(span // rec.HANDLE_TTL_S) < len(filled), (lookup_reads, len(filled))
+    print(f"collector 6 connected cars: lamp-minus-pose max {worst} frames (main 8), steady max {steady_worst}; "
+          f"{lookup_reads}/{len(filled)} reads paid the lookup (main: all)")
+
+
 def main() -> None:
     check_empty_traffic_no_lookup()
     check_unconnected_not_requeried()
@@ -574,6 +611,7 @@ def main() -> None:
     check_tight_socket_timeout_left_alone()
     check_collector_round_trips()
     check_collector_lamp_stamp()
+    check_collector_lamp_skew_bounded()
     print("recorder veh-fast ok")
 
 

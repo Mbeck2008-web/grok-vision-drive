@@ -71,9 +71,11 @@ def check_real_impacts() -> None:
     quarter = [14.0] * 4 + [10.0] + [9.0] * 8
     assert _replay(quarter, [0.0] * 8 + [40.0] * 5, dt=0.25) == [(8, 16.0, "damage")]
     assert _replay(quarter, [0.0] * 9 + [40.0] * 4, dt=0.25) == []
-    # The decel threshold is 15 m/s^2: 14 does not start a candidate, 16 does (damage on the same tick).
+    # The decel threshold is 15 m/s^2, exclusive (`>`, inherited from main): 14 does not
+    # start a candidate, 16 does, and exactly 15.0 does not. 3.75/0.25 is exact in binary.
     assert _replay([10.0] * 5 + [8.6] * 5, [0.0] * 5 + [40.0] * 5) == []
     assert [h[0] for h in _replay([10.0] * 5 + [8.4] * 5, [0.0] * 5 + [40.0] * 5)] == [5]
+    assert _replay([10.0] * 5 + [6.25] * 5, [0.0] * 5 + [40.0] * 5, dt=0.25) == []
     # Hard decel into a stop in one tick, damage unread.
     assert _replay([14.0] * 10 + [0.4] + [0.0] * 10) == [(10, 136.0, "near_stop")]
     # Sustained hard decel that ends in a near-stop, no damage reading.
@@ -82,6 +84,24 @@ def check_real_impacts() -> None:
     assert _replay([10.0] * 20, [0.0] * 10 + [30.0] * 10) == []
     print("real damage and hard stop: impact kept OK")
 
+
+
+
+def check_expired_bump_then_delayed_confirm() -> None:
+    """pending_s is reset to 0 when a new candidate starts.
+
+    An expired bump leaves pending_s > IMPACT_CONFIRM_S. Without zeroing it, the
+    next hard-decel's delayed damage confirm is dropped (pending_s is still over
+    the window on the next tick). Probe: speeds [10]*5+[7]+[7]*14+[10]*3+[7]+[7]*10,
+    damage rising 3 ticks after the second decel (tick 23) -> [(26, "damage")].
+    """
+    speeds = [10.0] * 5 + [7.0] + [7.0] * 14 + [10.0] * 3 + [7.0] + [7.0] * 10
+    damage = [0.0] * len(speeds)
+    # Second decel is at index 23; damage from index 26.
+    for k in range(26, len(speeds)):
+        damage[k] = 40.0
+    assert _replay(speeds, damage) == [(26, 30.0, "damage")]
+    print("expired bump then delayed confirm on a later crash OK")
 
 
 def check_runup_rows_kept_through_confirm_delay() -> None:
@@ -255,6 +275,7 @@ def main() -> None:
     check_bump_is_not_impact()
     check_real_impacts()
     check_runup_anchor()
+    check_expired_bump_then_delayed_confirm()
     check_runup_rows_kept_through_confirm_delay()
     check_thresholds()
     check_real_impact_branches()

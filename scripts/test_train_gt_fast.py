@@ -5,7 +5,10 @@ What the function has to guarantee (first principles):
 
 1. Output dict, keys, dtypes, shapes and bytes are identical to the algorithm
    main shipped through 6bbddf0 (frozen below as ``_ref_train_gt``), for every
-   input that version accepts. That includes NaN/inf depth, off-palette
+   input that version accepts, except one deliberate change: depth encoding
+   follows depth-sentinel 91cc1fd (NaN, +/-inf and negative depth -> 0 =
+   unknown, never the 65535 far-plane clamp); the reference carries 91cc1fd's
+   depth lines verbatim. That includes NaN/inf depth, off-palette
    colours, duplicate palette colours (the later class id wins), more than
    255 classes (ids clamp at 255), 3- or 4-channel and non-contiguous
    annotations, and non-uint8 annotation arrays.
@@ -45,7 +48,9 @@ from python.data.raw_frames import DEPTH_CM_MAX, _plane, sem_class_ids, train_gt
 
 
 def _ref_train_gt(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
-    """Verbatim copy of main 6bbddf0 ``train_gt_from_raw`` (reference only)."""
+    """Reference ``train_gt_from_raw`` (reference only): main 6bbddf0 with the depth
+    lines of depth-sentinel 91cc1fd (NaN/+-inf -> 0, see ``_REF_DEPTH_LINES``).
+    Everything else is verbatim main 6bbddf0 (the slow per-class sem loop)."""
     if not isinstance(raw, Mapping):
         return {}
     res = getattr(cam, "resolution", None)
@@ -58,7 +63,9 @@ def _ref_train_gt(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
         depth = _plane(raw.get("depth"), np.float32, (h, w))
         if depth is not None:
             far = float((getattr(cam, "near_far_planes", None) or (0.0, 0.0))[1])
-            cm = np.nan_to_num(depth.astype(np.float64) * far * 100.0, nan=DEPTH_CM_MAX, posinf=DEPTH_CM_MAX)
+            # Verbatim from depth-sentinel 91cc1fd (python/data/raw_frames.py, train_gt_from_raw).
+            with np.errstate(invalid="ignore", over="ignore"):
+                cm = np.where(np.isfinite(depth), depth.astype(np.float64) * far * 100.0, 0.0)
             out[f"{cam_id}_depth"] = np.clip(np.rint(cm), 0, DEPTH_CM_MAX).astype(np.uint16)
     if getattr(cam, "is_render_annotations", False):
         ann = raw.get("annotation")
@@ -191,6 +198,125 @@ def check_byte_identical_edges() -> None:
     depth64 = _depth(rng, w, h).astype(np.float64)
     _both(_Cam(w, h, odd), {"depth": depth64}, "float64 depth")
     print("byte-identical vs main on duplicates, >255 classes, odd palettes, odd layouts, flags")
+
+
+_REF_SHA = "91cc1fd"
+
+
+def _depth_adversarial(rng: np.random.Generator, w: int, h: int) -> list[np.ndarray]:
+    """Depth planes that hit every encoder branch (float32, (h, w))."""
+    n = h * w
+    one = np.float32
+    specials = np.array([np.nan, np.inf, -np.inf, 0.0, -0.0, -1.0, -1e-9, 1.0, 1.0000001, 1.5, 3.4e38,
+                         -3.4e38, 0.0065535, 0.00655355, 5e-6, 0.375, 0.99999994], dtype=np.float32)
+    out = []
+    out.append(np.resize(specials, n).reshape(h, w))                      # every special, tiled
+    out.append(np.full((h, w), np.nan, np.float32))                       # all NaN
+    out.append(np.full((h, w), np.inf, np.float32))                       # all +inf
+    out.append(np.full((h, w), -np.inf, np.float32))                      # all -inf
+    out.append(np.full((h, w), -0.5, np.float32))                         # all negative
+    out.append(np.zeros((h, w), np.float32))                              # all 0
+    out.append(np.full((h, w), one(1.0), np.float32))                     # far-plane pixel
+    out.append(np.full((h, w), one(2.0), np.float32))                     # > far
+    out.append(rng.random((h, w), dtype=np.float32))                      # plain [0,1)
+    out.append((rng.random((h, w), dtype=np.float32) * one(3.0) - one(1.0)))
+    rnd = rng.random((h, w), dtype=np.float32)
+    rnd.reshape(-1)[rng.integers(0, n, max(1, n // 7))] = np.nan
+    rnd.reshape(-1)[rng.integers(0, n, max(1, n // 7))] = np.inf
+    rnd.reshape(-1)[rng.integers(0, n, max(1, n // 7))] = -np.inf
+    out.append(rnd)
+    big = np.zeros((h, 2 * w), np.float32)                                # non-contiguous views
+    big[:, ::2] = out[0]
+    out.append(big[:, ::2])
+    out.append(np.asfortranarray(out[-3]))
+    out.append(out[0].T.copy().T)                                         # transposed strides
+    return out
+
+
+def _depth_cases(rng: np.random.Generator) -> list[tuple[str, int, int, float, Any]]:
+    cases = []
+    for far in (300.0, 800.0, 1000.0, 655.35, 100.0, 0.0, -300.0):        # main 300 m, narrow 800 m, ...
+        for (w, h) in ((1, 1), (7, 5), (64, 48)):
+            for i, d in enumerate(_depth_adversarial(rng, w, h)):
+                cases.append((f"far={far} {w}x{h} adv{i}", w, h, far, d))
+    return cases
+
+
+def _encode_both(ref_fn: Any, label: str, cases: list) -> int:
+    n = 0
+    for what, w, h, far, d in cases:
+        cam = _Cam(w, h, {}, far=far, ann=False)
+        for form, raw_depth in (("array", d), ("bytes", np.ascontiguousarray(d).tobytes())):
+            raw = {"depth": raw_depth}
+            before = None if not isinstance(raw_depth, np.ndarray) else raw_depth.copy()
+            got = train_gt_from_raw("main", cam, raw)
+            ref = ref_fn("main", cam, raw)
+            _same(got, ref, f"{label} {what} {form}")
+            if before is not None:
+                assert np.array_equal(before, raw_depth, equal_nan=True), ("input mutated", what)
+            n += 1
+    return n
+
+
+def check_depth_equals_91cc1fd_reference() -> None:
+    """Our in-place depth path == 91cc1fd's encoder (verbatim lines in ``_ref_train_gt``)."""
+    rng = np.random.default_rng(91)
+    cases = _depth_cases(rng)
+    n = _encode_both(_ref_train_gt, "vendored 91cc1fd", cases)
+    # Semantics the sentinel exists for, asserted directly (not only via the reference).
+    for far in (300.0, 800.0):
+        cam = _Cam(4, 1, {}, far=far, ann=False)
+        d = np.array([[np.nan, np.inf, -np.inf, -0.25]], np.float32)
+        got = train_gt_from_raw("main", cam, {"depth": d})["main_depth"]
+        assert got.tolist() == [[0, 0, 0, 0]], (far, got)          # unknown, not 65535
+        far_px = np.array([[1.0, 2.0, 0.0, 0.5]], np.float32)
+        got = train_gt_from_raw("main", cam, {"depth": far_px})["main_depth"]
+        exp_far = min(int(round(far * 100)), DEPTH_CM_MAX)
+        assert got.tolist() == [[exp_far, DEPTH_CM_MAX if far * 200 >= DEPTH_CM_MAX else int(far * 200), 0,
+                                 min(int(far * 50), DEPTH_CM_MAX)]], (far, got)
+    print(f"depth == {_REF_SHA} vendored reference over {n} adversarial/random cases (main 300 m, narrow 800 m, ...)")
+
+
+def _old_encoder(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
+    """Mutant: the pre-91cc1fd encoder (NaN/+inf -> 65535). Must NOT equal the reference."""
+    far = float(cam.near_far_planes[1])
+    depth = _plane(raw.get("depth"), np.float32, cam.resolution[::-1])
+    cm = np.nan_to_num(depth.astype(np.float64) * far * 100.0, nan=DEPTH_CM_MAX, posinf=DEPTH_CM_MAX)
+    return {f"{cam_id}_depth": np.clip(np.rint(cm), 0, DEPTH_CM_MAX).astype(np.uint16)}
+
+
+def check_equivalence_catches_old_nan_encoding() -> None:
+    cases = _depth_cases(np.random.default_rng(91))
+    try:
+        _encode_both(_old_encoder, "mutant", cases)
+    except AssertionError:
+        print("mutant (nan/posinf -> DEPTH_CM_MAX) is caught by the equivalence cases")
+        return
+    raise AssertionError("old NaN->65535 encoder passed the equivalence cases: they prove nothing")
+
+
+def _git_reference_module() -> Any | None:
+    """91cc1fd's raw_frames.py via ``git show``; None when git or the object is unavailable."""
+    import importlib.util
+    import subprocess
+    try:
+        src = subprocess.run(["git", "show", f"{_REF_SHA}:python/data/raw_frames.py"], cwd=str(ROOT),
+                             capture_output=True, check=True, timeout=60).stdout.decode("utf-8")
+    except Exception:
+        return None
+    spec = importlib.util.spec_from_loader("_raw_frames_ref_91cc1fd", loader=None)
+    mod = importlib.util.module_from_spec(spec)
+    exec(compile(src, f"<git:{_REF_SHA}:raw_frames.py>", "exec"), mod.__dict__)
+    return mod
+
+
+def check_depth_equals_git_show_module() -> None:
+    mod = _git_reference_module()
+    if mod is None:
+        print(f"SKIP depth vs git show {_REF_SHA}: git or the object is not available (vendored reference ran)")
+        return
+    n = _encode_both(mod.train_gt_from_raw, f"git show {_REF_SHA}", _depth_cases(np.random.default_rng(92)))
+    print(f"depth == git show {_REF_SHA}:python/data/raw_frames.py over {n} cases")
 
 
 def check_bad_palette_raises_like_main() -> None:
@@ -502,6 +628,9 @@ def check_noncontiguous_fallback() -> None:
 def main() -> None:
     check_byte_identical_random()
     check_byte_identical_edges()
+    check_depth_equals_91cc1fd_reference()
+    check_equivalence_catches_old_nan_encoding()
+    check_depth_equals_git_show_module()
     check_bad_palette_raises_like_main()
     check_inputs_not_mutated()
     check_threads_match_serial()

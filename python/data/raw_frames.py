@@ -868,8 +868,12 @@ def train_gt_from_raw(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
 
     Depth is BeamNG's float32 buffer in [0, 1], scaled by the camera far
     plane (assumed linear; unverified until the live spot-check) and
-    clamped at 65535 cm (655.35 m). Annotation RGB is looked up in the
-    palette from ``get_annotations()``; an unknown colour is class 0.
+    clamped at 65535 cm (655.35 m). NaN, +/-inf and negative samples are not
+    measurements: they are written as 0 (invalid / unknown), never as the
+    clamp, which readers take as the far plane (sky, free space). A far plane
+    past 655.35 m (narrow is 800 m) saturates at 65535 and still means far.
+    Annotation RGB is looked up in the palette from ``get_annotations()``; an
+    unknown colour is class 0.
     """
     if not isinstance(raw, Mapping):
         return {}
@@ -883,11 +887,17 @@ def train_gt_from_raw(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
         depth = _plane(raw.get("depth"), np.float32, (h, w))
         if depth is not None:
             far = float((getattr(cam, "near_far_planes", None) or (0.0, 0.0))[1])
-            # Same float64 ops in the same order as before, in one working copy.
-            cm = depth.astype(np.float64, copy=True)
-            cm *= far
-            cm *= 100.0
-            np.nan_to_num(cm, copy=False, nan=DEPTH_CM_MAX, posinf=DEPTH_CM_MAX)
+            # One float64 working copy. NaN, +/-inf and negative samples are not
+            # measurements: NaN/+/-inf in the *input* become 0 (unknown), never
+            # the 65535 clamp that readers take as the far plane (same encoding
+            # as depth-sentinel 91cc1fd); negatives clip to 0 below.
+            bad = np.isfinite(depth)
+            np.logical_not(bad, out=bad)
+            with np.errstate(invalid="ignore", over="ignore"):
+                cm = depth.astype(np.float64, copy=True)
+                cm *= far
+                cm *= 100.0
+            np.putmask(cm, bad, 0.0)
             np.rint(cm, out=cm)
             np.clip(cm, 0, DEPTH_CM_MAX, out=cm)
             out[f"{cam_id}_depth"] = cm.astype(np.uint16)

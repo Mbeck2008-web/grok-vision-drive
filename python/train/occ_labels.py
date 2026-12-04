@@ -11,7 +11,12 @@ coarse class per key, and a set of free-space points sampled on the observed
 rays in front of each hit. No dense grid is allocated.
 
 Rules (``docs/specs/labels_v4.md``):
-* depth 0 is invalid; depth at the far plane is sky / no hit (free ray, no cell).
+* depth 0 is invalid (NaN / inf / negative are written as 0 by the recorder), so it
+  supervises nothing: no cell and no free point. Depth at the far plane is sky /
+  no hit (free ray, no cell). The uint16 plane saturates at 65535 cm (655.35 m):
+  on a camera whose far plane is past that (narrow, 800 m) the clamp IS the far
+  plane; on a nearer camera (main 300 m) the clamp cannot be a reading, it is the
+  old NaN encoding, so it is invalid.
 * coarse class names come from fixed allowlists only. Drivable is
   ``sensor_aux.DRIVABLE_CLASS_ALLOWLIST`` plus ``STREET`` and
   ``DRIVING_INSTRUCTIONS`` (palette proof: the real main frame of fixture
@@ -45,6 +50,8 @@ OCC_DRIVABLE_ALLOWLIST = DRIVABLE_CLASS_ALLOWLIST | frozenset({"STREET", "DRIVIN
 PIXEL_STRIDE = 2
 # A hit this close to the far plane is the far plane (sky): ray is free, no cell.
 FAR_FRAC = 0.995
+# The recorder's uint16 depth cm plane saturates here (python/data/raw_frames.py DEPTH_CM_MAX).
+DEPTH_CM_MAX = 65535
 # Free samples stop this far before the hit so they never sit in the hit cell.
 FREE_MARGIN_M = 0.6
 FREE_PER_CAM = 2048
@@ -53,6 +60,21 @@ VEHICLE_RADIUS_M = 2.0
 VEHICLE_MAX_Z_M = 2.5
 # Ego clear box (drop, never label): |x| <= 1.1, -2.6 <= y <= 2.6, z <= 2.0.
 EGO_CLEAR = (1.1, -2.6, 2.6, 2.0)
+
+
+def depth_valid_far(cam: PinholeCam, depth_cm: np.ndarray) -> tuple[np.ndarray, float]:
+    """``(valid, far_eff_m)`` for uint16 cm samples of ``cam``.
+
+    ``valid`` drops 0 (unknown) and, on a camera whose far plane is nearer than the
+    uint16 clamp, the clamp itself (old NaN encoding, not a reading). ``far_eff_m``
+    is the far plane the plane can represent: ``min(far_m, 655.35)``. A sample at or
+    past ``FAR_FRAC * far_eff_m`` is far (sky), not a hit.
+    """
+    cm = np.asarray(depth_cm)
+    valid = cm > 0
+    if cam.far_m * 100.0 < DEPTH_CM_MAX - 1:
+        valid = valid & (cm != DEPTH_CM_MAX)
+    return valid, min(float(cam.far_m), DEPTH_CM_MAX / 100.0)
 
 
 @dataclass
@@ -213,8 +235,8 @@ def build_occ_labels(
         vs, us = np.mgrid[s // 2 : d.shape[0] : s, s // 2 : d.shape[1] : s]
         us, vs = us.reshape(-1), vs.reshape(-1)
         dm = d[vs, us].astype(np.float64) / 100.0
-        valid = dm > 0.0
-        hit = valid & (dm < FAR_FRAC * cam.far_m)
+        valid, far_eff = depth_valid_far(cam, d[vs, us])
+        hit = valid & (dm < FAR_FRAC * far_eff)
         used.append(cid)
         # Occupied cells from hits.
         if np.any(hit):

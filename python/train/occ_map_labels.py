@@ -26,7 +26,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, PinholeCam, backproject
-from python.train.occ_labels import FAR_FRAC, world_to_ego
+from python.train.occ_labels import FAR_FRAC, depth_valid_far, world_to_ego
 
 DRIVABLE, OTHER = 1, 0
 EDGE_STEP_M = 0.4
@@ -156,8 +156,8 @@ def visible_keys(planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str
         d = np.asarray(depth_cm, dtype=np.float64)[::stride, ::stride] / 100.0
         vs, us = np.mgrid[0:depth_cm.shape[0]:stride, 0:depth_cm.shape[1]:stride]
         vs, us, d = vs.ravel(), us.ravel(), d.ravel()
-        ok = d > 0.0
-        d = np.where(d >= FAR_FRAC * cam.far_m, cam.far_m, d)
+        ok, far_eff = depth_valid_far(cam, np.asarray(depth_cm)[::stride, ::stride].ravel())
+        d = np.where(d >= FAR_FRAC * far_eff, cam.far_m, d)
         hit = backproject(cam, d[ok], us[ok], vs[ok])
         o = np.asarray(cam.pos, dtype=np.float64)
         vec = hit - o

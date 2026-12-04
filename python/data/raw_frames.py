@@ -809,8 +809,12 @@ def train_gt_from_raw(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
 
     Depth is BeamNG's float32 buffer in [0, 1], scaled by the camera far
     plane (assumed linear; unverified until the live spot-check) and
-    clamped at 65535 cm (655.35 m). Annotation RGB is looked up in the
-    palette from ``get_annotations()``; an unknown colour is class 0.
+    clamped at 65535 cm (655.35 m). NaN, +/-inf and negative samples are not
+    measurements: they are written as 0 (invalid / unknown), never as the
+    clamp, which readers take as the far plane (sky, free space). A far plane
+    past 655.35 m (narrow is 800 m) saturates at 65535 and still means far.
+    Annotation RGB is looked up in the palette from ``get_annotations()``; an
+    unknown colour is class 0.
     """
     if not isinstance(raw, Mapping):
         return {}
@@ -824,7 +828,8 @@ def train_gt_from_raw(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
         depth = _plane(raw.get("depth"), np.float32, (h, w))
         if depth is not None:
             far = float((getattr(cam, "near_far_planes", None) or (0.0, 0.0))[1])
-            cm = np.nan_to_num(depth.astype(np.float64) * far * 100.0, nan=DEPTH_CM_MAX, posinf=DEPTH_CM_MAX)
+            with np.errstate(invalid="ignore", over="ignore"):
+                cm = np.where(np.isfinite(depth), depth.astype(np.float64) * far * 100.0, 0.0)
             out[f"{cam_id}_depth"] = np.clip(np.rint(cm), 0, DEPTH_CM_MAX).astype(np.uint16)
     if getattr(cam, "is_render_annotations", False):
         ann = raw.get("annotation")

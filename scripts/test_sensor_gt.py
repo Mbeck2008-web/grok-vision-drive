@@ -95,6 +95,32 @@ def _expect(gt: dict) -> None:
     assert int(s[3, 3]) == ids["ROAD"] and int(s[0, 5]) == ids["SKY"] and int(s[2, 2]) == 0
 
 
+def check_depth_invalid_is_zero_not_far() -> None:
+    """NaN, +inf, -inf, 0 and negative depth are unknown (0 cm), never the 65535 far clamp."""
+    def enc(value: float, far_m: float = FAR_M) -> int:
+        class _Cam(_StubCam):
+            near_far_planes = (0.05, far_m)
+
+        depth = np.full((H, W), 0.2, dtype=np.float32)
+        depth[1, 1] = value
+        gt = train_gt_from_raw("main", _Cam({}), {"depth": depth})
+        return int(gt["main_depth"][1, 1])
+
+    with np.errstate(all="ignore"):
+        assert enc(float("nan")) == 0, "NaN depth must be 0 (unknown)"
+        assert enc(float("inf")) == 0, "+inf depth must be 0 (unknown)"
+        assert enc(float("-inf")) == 0, "-inf depth must be 0 (unknown)"
+        assert enc(0.0) == 0, "0 depth stays 0 (unknown)"
+        assert enc(-0.5) == 0, "negative depth must be 0 (unknown)"
+    # a true far-plane reading stays far, not unknown
+    assert enc(1.0, 300.0) == 30000, "far plane on a 300 m cam is 30000 cm"
+    assert enc(0.5, 300.0) == 15000
+    # the narrow cam's 800 m far plane overflows uint16: it saturates at the clamp, which is far
+    assert enc(1.0, 800.0) == 65535, "narrow far plane saturates at 65535 cm"
+    assert enc(0.5, 800.0) == 40000, "narrow 400 m is below the clamp and stays exact"
+    print("depth: NaN / inf / 0 / negative -> 0 (unknown); true far stays far OK")
+
+
 def check_gt_from_arrays_and_bytes() -> None:
     depth, ann, colour = _arrays()
     _expect(train_gt_from_raw("main", _StubCam({}), {"colour": colour, "depth": depth, "annotation": ann}))
@@ -247,6 +273,7 @@ def check_gt_failure_is_soft() -> None:
 def main() -> None:
     check_kwargs_default_off()
     check_gt_from_arrays_and_bytes()
+    check_depth_invalid_is_zero_not_far()
     check_poll_keeps_gt_out_of_frames()
     check_writer_and_exclusions()
     check_collect_attach_flips_with_yaml()

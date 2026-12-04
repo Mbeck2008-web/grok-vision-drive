@@ -26,7 +26,7 @@ import yaml  # noqa: E402
 
 from python.train import occ_labels  # noqa: E402
 
-from python.perception.occ_geometry import DEFAULT_GRID, backproject, project, rig_cams  # noqa: E402
+from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, backproject, project, rig_cams  # noqa: E402
 from python.train.occ_labels import (  # noqa: E402
     OCC_DRIVABLE, OCC_OTHER, OCC_VEHICLE, build_occ_labels, class_lut, sparse_ratio, vehicles_in_ego, world_to_ego,
 )
@@ -113,6 +113,92 @@ def check_invalid_depth() -> None:
     print("depth 0 -> no label; far-plane depth -> free ray, no cell OK")
 
 
+def _flat_depth(cam, cm: int):
+    return np.full((cam.height, cam.width), cm, dtype=np.uint16)
+
+
+def _labels_for(cid: str, cams, depth, sem, **kw):
+    keep = occ_labels.EGO_CLEAR
+    occ_labels.EGO_CLEAR = (-1.0, 0.0, 0.0, -99.0)  # off: the camera origin is inside the ego box
+    try:
+        return build_occ_labels({cid: (depth, sem)}, cams, sem_classes=SEM_CLASSES, **kw)
+    finally:
+        occ_labels.EGO_CLEAR = keep
+
+
+def check_nan_inf_zero_are_unknown_not_free() -> None:
+    """A NaN / inf / 0 depth frame, as the recorder encodes it, supervises nothing: no cell and no free point."""
+    from python.data.raw_frames import train_gt_from_raw
+
+    cam = CAMS["main"]
+    _d, s, _ = render(cam, box=False)
+
+    class _RawCam:
+        is_render_depth = True
+        is_render_annotations = False
+        resolution = (cam.width, cam.height)
+        near_far_planes = (cam.near_m, cam.far_m)
+
+    for name, value in (("NaN", np.nan), ("+inf", np.inf), ("-inf", -np.inf), ("0", 0.0)):
+        raw = np.full((cam.height, cam.width), value, dtype=np.float32)
+        with np.errstate(all="ignore"):
+            cm = train_gt_from_raw("main", _RawCam(), {"depth": raw})["main_depth"]
+        lab = _labels_for("main", CAMS, cm, s)
+        assert lab.keys.size == 0, (name, lab.keys.size)
+        assert lab.free.shape[0] == 0, f"{name} frame produced {lab.free.shape[0]} free points (unknown must not be free)"
+    print("depth NaN / +inf / -inf / 0 frames -> no cells and no free points OK")
+
+
+def check_legacy_65535_on_short_far_is_unknown() -> None:
+    """Shards recorded before the sentinel fix wrote NaN as 65535 cm. On a 300 m cam that is impossible, so it is unknown."""
+    cam = CAMS["main"]
+    assert cam.far_m < 655.0, cam.far_m
+    _d, s, _ = render(cam, box=False)
+    lab = _labels_for("main", CAMS, _flat_depth(cam, 65535), s)
+    assert lab.keys.size == 0 and lab.free.shape[0] == 0, (lab.keys.size, lab.free.shape)
+    # the real far plane of that cam is still a free ray, so unknown and far differ
+    lab = _labels_for("main", CAMS, _flat_depth(cam, int(round(cam.far_m * 100))), s)
+    assert lab.keys.size == 0 and lab.free.shape[0] > 100, (lab.keys.size, lab.free.shape)
+    print("legacy 65535 on a 300 m cam -> unknown; true far plane -> free ray OK")
+
+
+def check_narrow_far_plane_is_not_a_655m_hit() -> None:
+    """narrow far_m is 800: its far plane saturates at 65535 cm (655.35 m), which must read as far, never as a hit."""
+    cam = CAMS["narrow"]
+    assert cam.far_m == 800.0, cam.far_m
+    _d, s, _ = render(cam, box=False)
+    # a grid that reaches 655 m, so a fake hit would show up as an occupied cell
+    big = OccGrid(-819.2, 819.2, -12.8, 819.2, -2.0, 4.4, 6.4)
+    sky = _flat_depth(cam, 65535)
+    lab = _labels_for("narrow", CAMS, sky, s, grid=big)
+    assert lab.keys.size == 0, f"narrow far plane produced {lab.keys.size} fake hit cells at ~655 m"
+    assert lab.free.shape[0] > 100, "narrow far plane is valid sky and must still be a free ray"
+    # a true hit well inside the clamp is still a hit
+    hit = _flat_depth(cam, 4000)  # 40 m
+    lab = _labels_for("narrow", CAMS, hit, s)
+    assert lab.keys.size > 10, lab.keys.size
+    print("narrow far plane (65535 cm) -> sky, no 655 m hit cells; 40 m hit stays a hit OK")
+
+
+def check_visible_keys_ignore_unknown_depth() -> None:
+    """The visible-vs-occluded split must not count unknown depth (legacy NaN clamp) as a seen free ray."""
+    from python.train.occ_map_labels import visible_keys
+
+    main_cam = CAMS["main"]
+    _d, s, _ = render(main_cam, box=False)
+    legacy_nan = {"main": (_flat_depth(main_cam, 65535), s)}
+    assert visible_keys(legacy_nan, CAMS, stride=4).size == 0, "legacy NaN clamp on main marked cells visible"
+    zero = {"main": (_flat_depth(main_cam, 0), s)}
+    assert visible_keys(zero, CAMS, stride=4).size == 0, "depth 0 marked cells visible"
+    far = {"main": (_flat_depth(main_cam, int(round(main_cam.far_m * 100))), s)}
+    assert visible_keys(far, CAMS, stride=4).size > 0, "true far plane is a seen free ray"
+    nar = CAMS["narrow"]
+    _d, s, _ = render(nar, box=False)
+    sky = {"narrow": (_flat_depth(nar, 65535), s)}
+    assert visible_keys(sky, CAMS, stride=4).size > 0, "narrow far plane (saturated) is a seen free ray"
+    print("visible_keys: unknown depth sees nothing; true far and narrow saturated far are seen free rays OK")
+
+
 def check_all_eight() -> None:
     planes = _planes(list(CAMS))
     lab = build_occ_labels(planes, CAMS, sem_classes=SEM_CLASSES)
@@ -175,6 +261,10 @@ def main() -> int:
     check_ground_voxels()
     check_box_and_sparse()
     check_invalid_depth()
+    check_nan_inf_zero_are_unknown_not_free()
+    check_legacy_65535_on_short_far_is_unknown()
+    check_narrow_far_plane_is_not_a_655m_hit()
+    check_visible_keys_ignore_unknown_depth()
     check_all_eight()
     check_vehicle_rows()
     check_class_lut()

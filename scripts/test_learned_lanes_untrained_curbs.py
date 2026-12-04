@@ -218,7 +218,7 @@ def check_lanes_untrained_falls_back_loudly() -> None:
             warns = [r for r in handler.records if r.levelno >= logging.WARNING]
             assert len(warns) == 1 and "lanes_untrained: lanes" in warns[0].getMessage(), [r.getMessage() for r in handler.records]
             assert "Hough" in warns[0].getMessage(), warns[0].getMessage()
-            # Same reason again: no log flood. A recovery then a new reason logs again.
+            # Same reason again: no log flood. Recovery + a new reason: check_fallback_warn_rate_limit.
             sel.select(painted_frame(), strip=live_strip())
             assert len([r for r in handler.records if r.levelno >= logging.WARNING]) == 1
         handler.records.clear()
@@ -295,7 +295,163 @@ def check_parse_ignores_untrained_curbs() -> None:
     print("parse_learned_lanes(curbs_trained=False): curbs ignored, lanes still validated, default strict OK")
 
 
+def _valid_outs(lane_p: float = 0.95) -> dict:
+    lanes = np.zeros((ls.N_LANES, ls.LANE_POINTS, 2))
+    valid = np.zeros(ls.N_LANES)
+    for i, x in enumerate((-1.75, 1.75)):
+        lanes[i] = np.asarray(_lane_poly(x))
+        valid[i] = lane_p
+    return {"lanes": lanes, "lane_valid": valid}
+
+
+class UntrainedOutputError(Exception):
+    """Name must match SceneLaneRuntime's so _learned can skip untrained curbs."""
+
+
+class FakeUntrainedCurbsRuntime:
+    """Ready runtime whose curb outputs raise UntrainedOutputError (no ONNX)."""
+
+    def __init__(self, *, lane_p: float = 0.95, head_conf: float = 0.95) -> None:
+        self.ready = True
+        self.path = "fake-untrained-curbs.onnx"
+        self.untrained = ("curbs", "curb_valid")
+        self.reason = ""
+        self.lane_p = lane_p
+        self.head_conf = head_conf
+
+    def observe(self, strip, dt):
+        return np.zeros((1,), dtype=np.float32), self.head_conf
+
+    def output(self, name):
+        if name in self.untrained:
+            raise UntrainedOutputError(name)
+        outs = _valid_outs(self.lane_p)
+        if name == "lanes":
+            return outs["lanes"]
+        if name == "lane_valid":
+            return outs["lane_valid"]
+        raise AssertionError(name)
+
+
+def check_fallback_warn_rate_limit() -> None:
+    """WARNING on a new reason immediately; same reason only again after 5 s.
+
+    Clock is monkeypatched (no sleeps). Also asserts: a recovery tick is silent,
+    then a new reason logs again.
+    """
+    handler, lg = with_capture()
+    clock = {"t": 1000.0}
+    real_mono = ls.time.monotonic
+
+    def warn_msgs() -> list:
+        return [
+            r.getMessage()
+            for r in handler.records
+            if r.levelno >= logging.WARNING and "unusable" in r.getMessage()
+        ]
+
+    try:
+        ls.time.monotonic = lambda: clock["t"]
+        sel = ls.LearnedLaneSelector(
+            str(Path(tempfile.gettempdir()) / "gvd_no_such_rate_limit.onnx"),
+            hough=Tripwire(),
+        )
+        handler.records.clear()  # drop the ctor model_missing WARNING
+
+        sel._warn_fallback("reason_A")
+        sel._warn_fallback("reason_A")
+        assert len(warn_msgs()) == 1 and "reason_A" in warn_msgs()[0], warn_msgs()
+
+        # New reason immediately, no clock advance (kills M5b).
+        sel._warn_fallback("reason_B")
+        assert len(warn_msgs()) == 2 and "reason_B" in warn_msgs()[1], warn_msgs()
+
+        # A recovery then a new reason logs again (same selector, through select).
+        handler.records.clear()
+        sel._warned_reason = "reason_A"
+        sel._warned_at = clock["t"]
+        recovered = ls.parse_learned_lanes(_valid_outs(), 0.9, curbs_trained=False)
+        assert recovered.result is not None and recovered.reason == "", recovered
+        new_fail = ls.LearnedParse(None, reason="reason_C", curbs_status=ls.STATUS_CURBS_UNTRAINED)
+        seq = [recovered, new_fail]
+
+        def next_learned(*_a, **_k):
+            return seq.pop(0)
+
+        sel._learned = next_learned  # type: ignore[method-assign]
+        dummy = np.zeros((16, 16, 3), dtype=np.uint8)
+        ok = sel.select(painted_frame(), strip=dummy)
+        assert ok.source == ls.SOURCE_LEARNED and not ok.fallback, ok.telemetry()
+        assert warn_msgs() == [], warn_msgs()
+        nxt = sel.select(painted_frame(), strip=dummy)
+        assert nxt.source == ls.SOURCE_FALLBACK and nxt.fallback_reason == "reason_C", nxt.telemetry()
+        assert len(warn_msgs()) == 1 and "reason_C" in warn_msgs()[0], warn_msgs()
+
+        # Same reason, clock + FALLBACK_WARN_EVERY_S: second WARNING (kills M5).
+        n = len(warn_msgs())
+        sel._warn_fallback("reason_C")
+        assert len(warn_msgs()) == n, warn_msgs()
+        clock["t"] += ls.FALLBACK_WARN_EVERY_S
+        sel._warn_fallback("reason_C")
+        assert len(warn_msgs()) == n + 1 and "reason_C" in warn_msgs()[-1], warn_msgs()
+        clock["t"] += ls.FALLBACK_WARN_EVERY_S - 1e-9
+        sel._warn_fallback("reason_C")
+        assert len(warn_msgs()) == n + 1, warn_msgs()
+    finally:
+        ls.time.monotonic = real_mono
+        lg.removeHandler(handler)
+    print("fallback WARNING: A,A->1; A then B immediately->2; +5s same reason->2; recovery then new reason logs again OK")
+
+
+def check_lane_head_log_carries_curbs_status() -> None:
+    """[GVD] lane head: line and change key carry curbs=curbs_untrained (M8/M8b)."""
+    lines: list[str] = []
+
+    def rec(*a, **_k):
+        lines.append(" ".join(str(x) for x in a))
+
+    base = {"source": "learned", "reason": "none", "paint_gated": False, "learned_conf": 0.9}
+    seen = ls.log_lane_head_change(None, dict(base), print_fn=rec)
+    assert len(lines) == 1 and lines[0].startswith("[GVD] lane head:"), lines
+    assert "curbs=" not in lines[0], lines[0]
+    # Only the curbs field changes: must re-print, and the line must carry the status.
+    seen = ls.log_lane_head_change(seen, dict(base, curbs="curbs_untrained"), print_fn=rec)
+    assert len(lines) == 2, lines
+    assert " curbs=curbs_untrained" in lines[1], lines[1]
+    seen = ls.log_lane_head_change(seen, dict(base, curbs="curbs_untrained"), print_fn=rec)
+    assert len(lines) == 2, lines
+    seen = ls.log_lane_head_change(seen, dict(base, curbs="other"), print_fn=rec)
+    assert len(lines) == 3 and " curbs=other" in lines[2], lines
+    print("[GVD] lane head: change key carries curbs; line prints curbs=curbs_untrained OK")
+
+
+def check_curbs_status_survives_low_conf_fallback() -> None:
+    """low_conf return keeps curbs_status; fallback tick telemetry has curbs= (M13)."""
+    parsed = ls.parse_learned_lanes(_valid_outs(0.3), curbs_trained=False)
+    assert parsed.reason == ls.REASON_LOW_CONF and parsed.result is None, parsed
+    assert parsed.curbs_status == ls.STATUS_CURBS_UNTRAINED, parsed
+    parsed_h = ls.parse_learned_lanes(_valid_outs(0.95), 0.2, curbs_trained=False)
+    assert parsed_h.reason == ls.REASON_LOW_CONF, parsed_h
+    assert parsed_h.curbs_status == ls.STATUS_CURBS_UNTRAINED, parsed_h
+
+    sel = ls.LearnedLaneSelector(
+        "fake.onnx",
+        runtime_factory=lambda _p: FakeUntrainedCurbsRuntime(lane_p=0.3),
+        hough=Tripwire(),
+    )
+    assert sel.ready and sel.curbs_untrained
+    out = sel.select(painted_frame(), strip=np.zeros((16, 16, 3), dtype=np.uint8))
+    assert out.source == ls.SOURCE_FALLBACK and out.fallback_reason == ls.REASON_LOW_CONF, out.telemetry()
+    assert out.curbs_status == ls.STATUS_CURBS_UNTRAINED, out
+    tel = out.telemetry()
+    assert tel.get("curbs") == "curbs_untrained" and tel["reason"] == ls.REASON_LOW_CONF, tel
+    print("low_conf fallback tick keeps curbs_status / telemetry curbs=curbs_untrained OK")
+
+
 def main() -> None:
+    check_fallback_warn_rate_limit()
+    check_lane_head_log_carries_curbs_status()
+    check_curbs_status_survives_low_conf_fallback()
     if not _onnx_ready():
         skip_check("learned_lanes_untrained_curbs", "onnx / onnxruntime not installed")
         print("test_learned_lanes_untrained_curbs: SKIPPED (onnx/onnxruntime missing)")

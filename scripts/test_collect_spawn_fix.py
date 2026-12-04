@@ -214,6 +214,10 @@ def check_impact_watch() -> None:
     assert pre_i == 41 - int(round(PRE_IMPACT_S / 0.1)), hits  # first row inside the 3 s run-up
     assert abs(pre_t - (pre_i + 1) * 0.1) < 1e-6
     assert watch.should_respawn() and watch.stall_s >= IMPACT_STALL_S
+    # A second hard stop inside the 2 s debounce is not a new impact (the old 8 -> 0.2 coverage).
+    deb = ImpactWatch()
+    again = [deb.update(0.1, sp) for sp in [14.0] * 5 + [0.4, 14.0, 0.4, 14.0, 0.4]]
+    assert [i for i, h in enumerate(again) if h is not None] == [5], again
     # A long gap (teleport, a stall in the loop) is not a deceleration.
     gap = ImpactWatch()
     gap.update(0.1, 20.0)
@@ -572,6 +576,35 @@ def _run_collector(vehicle_args: dict, extra: list[str], root: Path | None = Non
         ) = previous
         raw_queue.RawWriteQueue = base_queue  # type: ignore[misc]
     return code, buf.getvalue(), out
+
+
+def check_collector_damage_and_bump() -> None:
+    """Collector wiring: a damage rise with the car still moving is an impact (``confirmed`` damage,
+    ``speed_before_mps`` is the speed before the hard-decel tick); the same drop with no damage is a bump."""
+    code, text, out = _run_collector(
+        {"speed_at": lambda n: 6.0 if n >= 61 else 10.0,
+         "damage_at": lambda n: 30.0 if n >= 61 else 0.0, "stop_at": 90},
+        ["--no-excursions", "--no-impact-respawn"],
+    )
+    assert code == 0, (code, text[-1500:])
+    assert "collect impact current#0 decel=40.0 m/s2 v=10.0->6.0" in text, text
+    events = [json.loads(x) for x in (out / "impacts.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    hits = [e for e in events if e.get("kind") == "impact"]
+    assert len(hits) == 1, events
+    assert hits[0]["confirmed"] == "damage" and hits[0]["speed_before_mps"] == 10.0, hits[0]
+    assert hits[0]["speed_after_mps"] == 6.0 and hits[0]["decel_mps2"] == 40.0, hits[0]
+    # The same drop with damage 0 in every row (the smoke-2 bump): no impact, no impacts.jsonl line, no tag.
+    code, text, out = _run_collector(
+        {"speed_at": lambda n: 6.0 if n >= 61 else 10.0, "damage_at": lambda n: 0.0, "stop_at": 90},
+        ["--no-excursions", "--no-impact-respawn"],
+    )
+    assert code == 0, (code, text[-1500:])
+    assert "collect impact " not in text, text
+    path = out / "impacts.jsonl"
+    assert not path.exists() or not path.read_text(encoding="utf-8").strip(), path.read_text(encoding="utf-8")
+    rows = [json.loads(x) for x in (out / "state.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert rows and not any(r.get("impact") for r in rows)
+    print("collector: damage rise confirms an impact (confirmed=damage, speed_before 10.0); a bump does not OK")
 
 
 def check_collector_impact_rows() -> None:
@@ -1376,6 +1409,7 @@ def main() -> None:
     check_spawn_mix_summary()
     check_damage_and_up_are_read()
     check_collector_impact_rows()
+    check_collector_damage_and_bump()
     check_impact_on_an_abort_tick_names_a_row()
     check_yield_guard()
     check_yield_guard_runs()

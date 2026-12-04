@@ -288,7 +288,11 @@ class ImpactWatch:
 
     Not every crash is seen: only a longitudinal speed drop counts, so a
     sideswipe that keeps the speed is missed, a crash that neither costs
-    damage nor stops the car is missed, and a tick gap outside
+    damage nor stops the car is missed, damage that rises on the tick before
+    the hard-decel tick (with the car still moving) is missed, a candidate
+    still pending at a reset or at the end of the clip is dropped silently,
+    confirmation only counts within IMPACT_CONFIRM_S of tick time (the sum of
+    the ``dt_s`` passed in), and a tick gap outside
     [IMPACT_DT_MIN_S, IMPACT_DT_MAX_S] (over 0.5 s) is never scored.
     """
 

@@ -21,8 +21,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import gvd_test_env  # noqa: E402,F401
-from python.collect.liveness import IMPACT_CONFIRM_S, PRE_IMPACT_S, ImpactWatch  # noqa: E402
-from python.train.clip_qc import analyze_rows, classify_clip  # noqa: E402
+from python.collect.liveness import IMPACT_DEBOUNCE_S, PRE_IMPACT_S, ImpactWatch  # noqa: E402
+from python.train.clip_qc import analyze_rows, classify_clip, real_impact  # noqa: E402
 
 DT = 0.1
 
@@ -56,11 +56,11 @@ def check_real_impacts() -> None:
     # Damage lands two ticks after the speed drop (still inside the window).
     dmg = [0.0] * 12 + [40.0] * 19
     assert _replay(trace, dmg) == [(12, 50.0, "damage")]
-    # Damage after the window is not tied to the bump.
+    # The confirm window is 1.0 s, written as literals: damage 0.8 s after the decel tick counts,
+    # damage 1.2 s after does not (the constant is not read here).
     longer = trace + [8.0] * 10
-    first_late = 10 + int(IMPACT_CONFIRM_S / DT) + 2
-    late = [0.0] * first_late + [40.0] * (len(longer) - first_late)
-    assert _replay(longer, late) == []
+    assert _replay(longer, [0.0] * 18 + [40.0] * (len(longer) - 18)) == [(18, 50.0, "damage")]
+    assert _replay(longer, [0.0] * 22 + [40.0] * (len(longer) - 22)) == []
     # Hard decel into a stop in one tick, damage unread.
     assert _replay([14.0] * 10 + [0.4] + [0.0] * 10) == [(10, 136.0, "near_stop")]
     # Sustained hard decel that ends in a near-stop, no damage reading.
@@ -123,10 +123,86 @@ def check_clip_qc_demotion() -> None:
     print("clip_qc: bump masks rows only; damage or a real impact demotes OK")
 
 
+def check_thresholds() -> None:
+    """Boundaries written as literals: damage 0.05, stop 1.0 m/s, settle, first reading, debounce, speed_before."""
+    drop = [14.0] * 10 + [9.0] + [8.0] * 12
+
+    def dmg(step: float) -> list[float]:
+        return [0.0] * 10 + [step] * (len(drop) - 10)
+
+    assert _replay(drop, dmg(0.04)) == [], "a 0.04 damage change is noise"
+    assert _replay(drop, dmg(0.06)) == [(10, 50.0, "damage")], "a 0.06 damage rise counts"
+    # Near-stop: 0.9 m/s after the hard decel counts, 1.1 m/s does not.
+    assert _replay([14.0] * 10 + [0.9] + [0.9] * 5) == [(10, 131.0, "near_stop")]
+    assert _replay([14.0] * 10 + [1.1] + [1.1] * 15) == []
+    # A first damage reading (or None until the decel tick) is not a rise.
+    assert _replay(drop, [None] * 10 + [30.0] * (len(drop) - 10)) == []
+    assert _replay(drop, [30.0] * len(drop)) == []
+    # Settling drops the pending candidate: a rise after the settle tick is not tied to the old decel.
+    watch = ImpactWatch()
+    for k in range(10):
+        watch.update(DT, 14.0, damage=0.0)
+    assert watch.update(DT, 9.0, damage=0.0) is None  # candidate
+    assert watch.update(DT, 9.0, settling=True, damage=0.0) is None  # settle clears it
+    assert watch.update(DT, 9.0, damage=40.0) is None
+    # Back-to-back stops: the second inside the 2 s debounce is not a new impact, one after it is.
+    watch = ImpactWatch()
+    hits = []
+    cycle = [14.0] * 5 + [0.4]  # decel into a stop on the last tick
+    seq = cycle + [14.0, 0.4]  # 0.2 s later: inside the debounce
+    seq += [14.0] * int(IMPACT_DEBOUNCE_S / DT) + [0.4]  # 2.0 s later: outside it
+    for i, sp in enumerate(seq):
+        if watch.update(DT, sp) is not None:
+            hits.append(i)
+    assert hits == [5, len(seq) - 1], (hits, len(seq))
+    # speed_before is the speed before the hard-decel tick, not before the confirming tick.
+    watch = ImpactWatch()
+    for sp in [14.0] * 10 + [9.0, 4.0]:
+        watch.update(DT, sp)
+    assert watch.update(DT, 0.5) is not None and watch.speed_before == 14.0, watch.speed_before
+    print("thresholds, settle, first reading, debounce, speed_before OK")
+
+
+def check_real_impact_branches() -> None:
+    def rows(speed: float = 6.0, damage: float = 0.0, flag: bool = False) -> list[dict]:
+        row: dict = {"i": 0, "t": 1.0, "ego": {"speed_mps": speed, "damage": damage}}
+        if flag:
+            row["impact"] = True
+        return [row]
+
+    def rec(**kw) -> dict:
+        return {"kind": "impact", "t": 1.0, **kw}
+
+    assert not real_impact(rows(), [])
+    assert real_impact(rows(damage=0.5), [])  # row damage
+    # confirmed records demote even with the car moving and no row damage
+    assert real_impact(rows(), [rec(confirmed="damage", speed_after_mps=6.0)])
+    assert real_impact(rows(), [rec(confirmed="near_stop", speed_after_mps=6.0)])
+    # legacy records (no `confirmed`): stopped demotes, moving does not, unknown speed demotes
+    assert real_impact(rows(), [rec(speed_after_mps=0.2)])
+    assert real_impact(rows(), [rec(speed_after_mps=0.9)])
+    assert not real_impact(rows(), [rec(speed_after_mps=1.1)])
+    assert not real_impact(rows(), [rec(speed_after_mps=6.7)])
+    assert real_impact(rows(), [rec()])
+    # only kind == impact counts
+    assert not real_impact(rows(), [{"kind": "impact_end", "t": 1.0, "speed_after_mps": 0.2}])
+    assert not real_impact(rows(), [{"kind": "impact_end", "t": 1.0, "confirmed": "damage"}])
+    # row impact flag: demotes when the ego is stopped (or unread), not when it keeps moving; no flag, no demotion
+    assert real_impact(rows(speed=0.2, flag=True), [])
+    assert real_impact(rows(speed=0.9, flag=True), [])
+    assert not real_impact(rows(speed=1.1, flag=True), [])
+    assert not real_impact(rows(speed=6.0, flag=True), [])
+    assert real_impact([{"i": 0, "t": 1.0, "impact": True, "ego": {}}], [])
+    assert not real_impact(rows(speed=0.2), [])
+    print("real_impact branches OK")
+
+
 def main() -> None:
     check_bump_is_not_impact()
     check_real_impacts()
     check_runup_anchor()
+    check_thresholds()
+    check_real_impact_branches()
     check_clip_qc_demotion()
     print("false impact ok")
 

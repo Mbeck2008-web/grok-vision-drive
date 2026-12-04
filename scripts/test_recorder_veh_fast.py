@@ -294,17 +294,20 @@ def check_lamp_stamp_is_the_reads_frame() -> None:
 
 
 def check_stale_handle_after_reconnect_recovers() -> None:
-    """Cached handles die on a GE reconnect; the next read looks up again, lamps come back."""
+    """Cached handles die on a GE reconnect: that read looks up once more and every car's lamp is read."""
     rec.reset_lamp_cache()
-    bng = _RtBng({"lead": "connected"})
-    _reads(bng, ["lead"], [0.0, 0.5])
-    bng.epoch += 1  # reconnect: cached handle now raises Not connected
-    dead = _reads(bng, ["lead"], [1.0])[0][0]
-    assert dead["brake_lights"] is None and dead["brake_lights_t"] is None, dead
-    back = _reads(bng, ["lead"], [1.5, 2.0])
-    assert [r[0]["brake_lights_t"] for r in back] == [1.5, 2.0], back
+    names = ["a", "b", "c"]
+    bng = _RtBng({n: "connected" for n in names})
+    _reads(bng, names, [0.0, 0.5])
+    bng.epoch += 1  # reconnect: every cached handle now raises Not connected
+    now = _reads(bng, names, [1.0])[0]
+    assert [r["brake_lights_t"] for r in now] == [1.0] * 3, now  # no car blamed or left null
+    assert all(r["brake_lights"] == _lamp(1.0) for r in now), now
     assert bng.calls.count("get_current") == 2, bng.calls
-    print("stale handle after a reconnect: one null read, then lamps again")
+    later = _reads(bng, names, [1.5, 2.0])
+    assert all(r["brake_lights_t"] == t for t, rows in zip([1.5, 2.0], later) for r in rows), later
+    assert bng.calls.count("get_current") == 2, bng.calls  # the new handles are reused
+    print("stale handles after a reconnect: one extra lookup on that read, all lamps read")
 
 
 def check_outage_then_reconnect_recovers_next_read() -> None:

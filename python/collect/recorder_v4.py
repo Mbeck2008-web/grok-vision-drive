@@ -373,55 +373,79 @@ def with_brake_lights(
     cache = _cache_for(bng)
     names = [str(car.get("name") or "") for car in rows]
     due = {name for name in names if clock >= cache.unreadable.get(name, clock)}
-    fresh = False  # handles come from a lookup made in this call
+
+    def lookup() -> bool:
+        """One bounded lookup into the cache. False (and maybe a backoff) when it fails."""
+        LAMP_STATS["lookups"] += 1
+        try:
+            cache.handles = _bounded_lookup(bng)
+            cache.handles_at = clock
+            cache.lookup_fails = 0
+            return True
+        except Exception as exc:  # noqa: BLE001 — timeout, disconnect, bad reply
+            LAMP_STATS["lookup_fail"] += 1
+            cache.handles = None
+            if isinstance(exc, TimeoutError):  # socket.timeout too: a wait was paid
+                cache.lookup_fails += 1
+                backoff = min(LAMP_RETRY_S, LOOKUP_BACKOFF_S * 2 ** (cache.lookup_fails - 1))
+                cache.lookup_down_until = clock + backoff
+            # Any other failure raised without waiting (disconnect, bad reply): it costs
+            # no frame, so the next read simply looks up again (a reconnect recovers).
+            _log_once(
+                "lookup",
+                f"vehicle lookup failed ({type(exc).__name__}: {exc}); brake_lights null, "
+                f"lookup retried after {LOOKUP_BACKOFF_S:g} s (doubling, max {LAMP_RETRY_S:.0f} s).",
+            )
+            return False
+
+    fresh = False  # cache.handles come from a lookup made in this call
     if not due:
         LAMP_STATS["skipped_unreadable"] += 1
     elif clock < cache.lookup_down_until and cache.handles is None:
         LAMP_STATS["skipped_lookup_down"] += 1
-        due = set()  # the last lookup failed: no lamp reads, and no car is blamed
-    else:
-        stale = (
-            cache.handles is None
-            or clock - cache.handles_at >= HANDLE_TTL_S
-            or any(name not in cache.handles for name in due)
-        )
-        if stale:
-            fresh = True
-            LAMP_STATS["lookups"] += 1
-            try:
-                cache.handles = _bounded_lookup(bng)
-                cache.handles_at = clock
-                cache.lookup_fails = 0
-            except Exception as exc:  # noqa: BLE001 — timeout, disconnect, bad reply
-                LAMP_STATS["lookup_fail"] += 1
-                cache.handles = None
-                due = set()
-                if isinstance(exc, TimeoutError):  # socket.timeout too: a wait was paid
-                    cache.lookup_fails += 1
-                    backoff = min(LAMP_RETRY_S, LOOKUP_BACKOFF_S * 2 ** (cache.lookup_fails - 1))
-                    cache.lookup_down_until = clock + backoff
-                # Any other failure raised without waiting (disconnect, bad reply): it costs
-                # no frame, so the next read simply looks up again (a reconnect recovers).
-                _log_once(
-                    "lookup",
-                    f"vehicle lookup failed ({type(exc).__name__}: {exc}); brake_lights null, "
-                    f"lookup retried after {LOOKUP_BACKOFF_S:g} s (doubling, max {LAMP_RETRY_S:.0f} s).",
-                )
+        due = set()  # the last lookup timed out: no lamp reads, and no car is blamed
+    elif (
+        cache.handles is None
+        or clock - cache.handles_at >= HANDLE_TTL_S
+        or any(name not in cache.handles for name in due)
+    ):
+        fresh = lookup()
+        if not fresh:
+            due = set()  # no car is blamed for a failed lookup
+    results: dict[str, tuple[Any, bool, float | None, str | None]] = {}
+    handles = cache.handles or {}  # one map for every car of this call
+    stale: list[str] = []
+    for name in names:
+        if name in due and name not in results:
+            results[name] = _read_lamp(name, handles)
+            if results[name][3] == "not_connected" and not fresh:
+                stale.append(name)
+    if stale:
+        # Cached handles that say "Not connected" went stale (a GE reconnect): one fresh
+        # lookup now, and those cars once more on the new handles.
+        if lookup():
+            fresh, handles = True, cache.handles or {}
+            for name in stale:
+                results[name] = _read_lamp(name, handles)
+        else:
+            for name in stale:
+                results[name] = (None, False, None, None)
+    refresh = False
+    for name, (_value, _read, _t, why) in results.items():
+        if why == "not_connected":
+            # Only left on a handle from this call's own lookup (stale ones were looked
+            # up again above): it cannot be read. Back off.
+            why = "unreadable"
+        if why == "unreadable":
+            cache.unreadable[name] = clock + LAMP_RETRY_S
+        else:
+            cache.unreadable.pop(name, None)
+            refresh = refresh or why == "failed"
+    if refresh:
+        cache.handles = None  # look the handles up again next read
     out: list[dict[str, Any]] = []
     for car, name in zip(rows, names):
-        value, read, sim_t = None, False, None
-        if name in due:
-            value, read, sim_t, why = _read_lamp(name, cache.handles or {})
-            if why == "not_connected":
-                # A cached handle can go stale (GE reconnect): look up again next read.
-                # A handle from this call's own lookup cannot be read: back off.
-                why = "unreadable" if fresh else "failed"
-            if why == "unreadable":
-                cache.unreadable[name] = clock + LAMP_RETRY_S
-            else:
-                cache.unreadable.pop(name, None)
-                if why == "failed":
-                    cache.handles = None  # look the handles up again next read
+        value, read, sim_t, _why = results.get(name, (None, False, None, None))
         # Every parsed field rides along (id, heading, dims from recorder v2).
         out.append({
             **car, "name": name, "brake_lights": value if read else None,

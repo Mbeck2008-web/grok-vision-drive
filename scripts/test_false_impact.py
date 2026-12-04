@@ -83,6 +83,38 @@ def check_real_impacts() -> None:
     print("real damage and hard stop: impact kept OK")
 
 
+
+def check_runup_rows_kept_through_confirm_delay() -> None:
+    """The deque keeps PRE_IMPACT_S + IMPACT_CONFIRM_S + 1 s of rows.
+
+    A confirm 1 s after the hard-decel tick still names the 3 s run-up after the
+    confirm tick (and the next one) are noted. A window of only PRE_IMPACT_S + 1 s
+    evicts the first run-up row once the clock is more than 4 s past it.
+    """
+    watch = ImpactWatch()
+    for k in range(80):
+        watch.update(DT, 14.0, damage=0.0)
+        watch.note_row(10.0 + DT * k, k)
+    assert watch.update(DT, 8.0, damage=0.0) is None  # candidate; clock 8.1
+    watch.note_row(18.0, 80)
+    for k in range(9):
+        watch.update(DT, 8.0, damage=0.0)
+        watch.note_row(18.1 + DT * k, 81 + k)
+    assert watch.update(DT, 8.0, damage=40.0) is not None  # confirm at 1.0 s
+    t0, i0 = watch.pre_window()
+    # Run-up starts 3 s before the hard-decel tick (clock 8.1): first row at clock 5.1, i=50.
+    assert i0 == 50, (t0, i0)
+    watch.note_row(19.1, 90)
+    # One more tick (clock 9.2): a window of only PRE_IMPACT_S+1 s evicts clock 5.1;
+    # PRE_IMPACT_S+IMPACT_CONFIRM_S+1 s still keeps it. pre_window is only called on
+    # the confirm tick, so this asserts the deque itself.
+    watch.update(DT, 8.0, damage=40.0)
+    watch.note_row(19.2, 91)
+    kept = [i for _c, _t, i in watch.rows]
+    assert 50 in kept, kept[:8]
+    print("run-up rows kept through a 1 s confirm delay OK")
+
+
 def check_runup_anchor() -> None:
     # The run-up is counted from the hard-decel tick, not from the later confirmation.
     watch = ImpactWatch()
@@ -223,6 +255,7 @@ def main() -> None:
     check_bump_is_not_impact()
     check_real_impacts()
     check_runup_anchor()
+    check_runup_rows_kept_through_confirm_delay()
     check_thresholds()
     check_real_impact_branches()
     check_clip_qc_demotion()

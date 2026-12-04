@@ -30,7 +30,9 @@ hazy stripe that it misses gives no lanes (a stop, not a guess).
 
 from __future__ import annotations
 
+import logging
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
@@ -38,6 +40,10 @@ import cv2
 import numpy as np
 
 from python.perception.lanes import LaneResult, lanes_from_view
+
+_LOG = logging.getLogger("gvd.perception.lane_select")
+# One warning per change of fallback reason, and at most one per this many seconds for a repeat.
+FALLBACK_WARN_EVERY_S = 5.0
 
 LEARNED_LANES_ENV = "GVD_LEARNED_LANES"
 LEARNED_LANES_DEFAULT = False
@@ -68,6 +74,8 @@ PAINT_MAX_WIDTH_PX = 2 * max(PAINT_TAUS)
 PAINT_MIN_ROWS = 5
 
 LEARNED_OUTPUTS = ("lanes", "lane_valid", "curbs", "curb_valid")
+# A model that marks only these untrained (Trainer 2.0 never trains curbs) still drives its lanes.
+CURB_OUTPUTS = ("curbs", "curb_valid")
 
 SOURCE_LEARNED = "learned"
 SOURCE_FALLBACK = "hough_fallback"
@@ -78,6 +86,8 @@ REASON_MODEL_REFUSED = "model_refused"
 REASON_NO_FRAME = "no_frame"
 REASON_RUNTIME_ERROR = "runtime_error"
 REASON_UNTRAINED = "lanes_untrained"
+# Status, not a fallback: lanes are used, curbs are absent.
+STATUS_CURBS_UNTRAINED = "curbs_untrained"
 REASON_BAD_SHAPE = "bad_shape"
 REASON_NONFINITE = "nonfinite_output"
 REASON_OUT_OF_RANGE = "out_of_range"
@@ -249,20 +259,30 @@ class LearnedParse:
     curbs_bev: list = field(default_factory=list)
     conf: float = 0.0
     reason: str = ""
+    curbs_status: str = ""
 
 
-def parse_learned_lanes(outputs: Mapping[str, Any], head_conf: Any = None) -> LearnedParse:
+def parse_learned_lanes(outputs: Mapping[str, Any], head_conf: Any = None, *, curbs_trained: bool = True) -> LearnedParse:
     """SceneNet ``lanes/lane_valid/curbs/curb_valid`` → painted lanes + curbs.
 
     Pure. Painted lanes come only from ``lanes``; ``curbs`` go to
     ``curbs_bev`` and never into ``lanes_bev`` (I2). ``result`` is None with
     a reason when the output must not be used.
+
+    ``curbs_trained=False`` (the model marks the curb outputs untrained): the
+    curb arrays are never read or validated, ``curbs_bev`` is empty and
+    ``curbs_status`` is ``curbs_untrained``. Lanes are checked as always.
     """
+    curbs_status = "" if curbs_trained else STATUS_CURBS_UNTRAINED
     try:
         lanes = np.asarray(outputs.get("lanes"), dtype=np.float64)
         lane_valid = np.asarray(outputs.get("lane_valid"), dtype=np.float64)
-        curbs = np.asarray(outputs.get("curbs"), dtype=np.float64)
-        curb_valid = np.asarray(outputs.get("curb_valid"), dtype=np.float64)
+        if curbs_trained:
+            curbs = np.asarray(outputs.get("curbs"), dtype=np.float64)
+            curb_valid = np.asarray(outputs.get("curb_valid"), dtype=np.float64)
+        else:
+            curbs = np.zeros((N_CURBS, LANE_POINTS, 2), dtype=np.float64)
+            curb_valid = np.zeros((N_CURBS,), dtype=np.float64)
     except (TypeError, ValueError):
         return LearnedParse(None, reason=REASON_BAD_SHAPE)
     if (
@@ -304,10 +324,10 @@ def parse_learned_lanes(outputs: Mapping[str, Any], head_conf: Any = None) -> Le
     if hc is not None:
         conf = min(conf, float(min(1.0, max(0.0, hc))))
     if not keep or conf < LEARNED_LANE_MIN_CONF:
-        return LearnedParse(None, curbs_bev=curbs_bev, conf=conf, reason=REASON_LOW_CONF)
+        return LearnedParse(None, curbs_bev=curbs_bev, conf=conf, reason=REASON_LOW_CONF, curbs_status=curbs_status)
     polys = [lanes[i] for i in keep]
     res = LaneResult(conf=conf, lanes_bev=[_poly_dicts(p) for p in polys], curvature=_curvature(polys))
-    return LearnedParse(res, curbs_bev=curbs_bev, conf=conf, reason="")
+    return LearnedParse(res, curbs_bev=curbs_bev, conf=conf, reason="", curbs_status=curbs_status)
 
 
 @dataclass
@@ -319,13 +339,14 @@ class LaneSelection:
     curbs_bev: list = field(default_factory=list)
     paint_px: int = 0
     paint_gated: bool = False
+    curbs_status: str = ""
 
     @property
     def fallback(self) -> bool:
         return bool(self.fallback_reason)
 
     def telemetry(self) -> dict[str, Any]:
-        return {
+        tel = {
             "mode": "learned",
             "source": self.source,
             "fallback": self.fallback,
@@ -335,6 +356,9 @@ class LaneSelection:
             "paint_gated": bool(self.paint_gated),
             "curbs_n": len(self.curbs_bev),
         }
+        if self.curbs_status:
+            tel["curbs"] = self.curbs_status
+        return tel
 
 
 HOUGH_ONLY_TELEMETRY = {"mode": "hough", "source": "hough", "fallback": False, "reason": "flag_off"}
@@ -365,6 +389,18 @@ class LearnedLaneSelector:
         self.runtime: Any = None
         self.load_reason = ""
         self.disabled_reason = ""
+        self._warned_reason = ""
+        self._warned_at = 0.0
+        self._load_runtime(onnx_path, runtime_factory)
+        if self.runtime is None:
+            _LOG.warning("learned lanes ON but %s; Hough fallback every tick", self.load_reason)
+        elif self.curbs_untrained:
+            _LOG.warning(
+                "learned lanes ON; model marks %s untrained (%s): its lanes are used, curbs are absent",
+                "/".join(CURB_OUTPUTS), STATUS_CURBS_UNTRAINED,
+            )
+
+    def _load_runtime(self, onnx_path: Any, runtime_factory: Callable[[Any], Any] | None) -> None:
         factory = runtime_factory or _default_runtime_factory
         try:
             rt = factory(onnx_path)
@@ -384,10 +420,21 @@ class LearnedLaneSelector:
     def ready(self) -> bool:
         return self.runtime is not None and not self.disabled_reason
 
+    @property
+    def curbs_untrained(self) -> bool:
+        """The loaded model marks a curb output untrained (curbs are then never read)."""
+        if self.runtime is None:
+            return False
+        try:
+            return bool(set(CURB_OUTPUTS) & set(getattr(self.runtime, "untrained", ()) or ()))
+        except TypeError:
+            return False
+
     def describe(self) -> str:
         if self.runtime is None:
             return f"learned lanes ON, model not usable ({self.load_reason}); Hough fallback every tick"
-        return f"learned lanes ON, model ready ({getattr(self.runtime, 'path', '?')})"
+        tail = f"; {STATUS_CURBS_UNTRAINED} (curbs absent, lanes used)" if self.curbs_untrained else ""
+        return f"learned lanes ON, model ready ({getattr(self.runtime, 'path', '?')}){tail}"
 
     def _learned(self, main_bgr: Any, strip: Any, dt_s: Any) -> LearnedParse:
         if self.runtime is None:
@@ -409,16 +456,29 @@ class LearnedLaneSelector:
         if _lane_x is None:
             return LearnedParse(None, reason=REASON_RUNTIME_ERROR)
         outs: dict[str, Any] = {}
+        curbs_trained = True
         for name in LEARNED_OUTPUTS:
             try:
                 outs[name] = self.runtime.output(name)
             except Exception as exc:
                 if type(exc).__name__ == "UntrainedOutputError":
+                    if name in CURB_OUTPUTS:
+                        # Random-init curbs are never read; the trained lanes still drive.
+                        curbs_trained = False
+                        continue
                     return LearnedParse(None, reason=f"{REASON_UNTRAINED}: {name}")
                 return LearnedParse(None, reason=f"{REASON_RUNTIME_ERROR}: {type(exc).__name__}")
             if outs[name] is None:
                 return LearnedParse(None, reason=REASON_BAD_SHAPE)
-        return parse_learned_lanes(outs, head_conf)
+        return parse_learned_lanes(outs, head_conf, curbs_trained=curbs_trained)
+
+    def _warn_fallback(self, reason: str) -> None:
+        """Hough fallback is never silent: WARNING on a new reason, or a repeat every FALLBACK_WARN_EVERY_S."""
+        now = time.monotonic()
+        if reason != self._warned_reason or now - self._warned_at >= FALLBACK_WARN_EVERY_S:
+            self._warned_reason = reason
+            self._warned_at = now
+            _LOG.warning("learned lanes unusable (%s); using Hough fallback", reason or "unknown")
 
     def select(self, main_bgr: Any, stitch_bgr: Any = None, *, strip: Any = None, dt_s: Any = None) -> LaneSelection:
         parsed = self._learned(main_bgr, strip, dt_s)
@@ -427,6 +487,7 @@ class LearnedLaneSelector:
             result = parsed.result
         else:
             source = SOURCE_FALLBACK
+            self._warn_fallback(parsed.reason)
             result = self.hough(main_bgr, stitch_bgr)
         result = sanitize_result(result)
         paint = paint_evidence_px(forward_image(main_bgr, stitch_bgr))
@@ -443,6 +504,7 @@ class LearnedLaneSelector:
             curbs_bev=list(parsed.curbs_bev),
             paint_px=int(paint),
             paint_gated=bool(gated),
+            curbs_status=parsed.curbs_status,
         )
 
 
@@ -485,11 +547,12 @@ def log_lane_head_change(prev: Any, head: Any, *, print_fn: Callable[..., Any] =
     """Print one line whenever the lane source or fallback reason changes."""
     if not isinstance(head, dict):
         return prev
-    key = (head.get("source"), head.get("reason"), bool(head.get("paint_gated", False)))
+    curbs = head.get("curbs") or ""
+    key = (head.get("source"), head.get("reason"), bool(head.get("paint_gated", False)), curbs)
     if key != prev:
         print_fn(
             f"[GVD] lane head: source={key[0]} reason={key[1]} paint_gated={int(key[2])} "
-            f"learned_conf={head.get('learned_conf', 'na')}",
+            f"learned_conf={head.get('learned_conf', 'na')}" + (f" curbs={curbs}" if curbs else ""),
             flush=True,
         )
     return key

@@ -806,9 +806,13 @@ def sem_class_ids(palette: Mapping[str, Any] | None) -> dict[str, int]:
 
 
 def _palette_keys(palette: Mapping[str, Any]) -> tuple[tuple[int, int], ...]:
-    """(packed ``r<<16|g<<8|b`` key, class id clamped at 255) in class-id order.
+    """Immutable snapshot of palette contents: ``(packed r<<16|g<<8|b, cid)``.
 
-    Raises on a malformed entry exactly where the per-class loop did.
+    Rebuilt from the current RGB ints and class ids on every call, in
+    class-id order. In-place mutation of palette lists or ndarrays changes
+    this tuple, so it is a safe ``lru_cache`` key (the cache never hashes
+    the palette object or any other mutable). Raises on a malformed entry
+    exactly where the per-class loop did.
     """
     out = []
     for name, cid in sem_class_ids(palette).items():
@@ -825,12 +829,17 @@ def _sem_lut(keys: tuple[tuple[int, int], ...]) -> np.ndarray:
     off. Later entries overwrite earlier ones (the loop's last-wins). A packed
     key outside 0..2**24-1 can never equal a uint8 pixel's key and is skipped.
     16 MiB per palette; one palette per session, cache of 2.
+
+    ``functools.lru_cache`` only inserts after this function returns, so a
+    reader never sees a half-built LUT (two threads may each build a
+    complete copy; one is stored). The array is then ``setflags(write=False)``
+    so no caller can mutate a cached LUT. The LUT is not written after insert.
     """
     lut = np.zeros(1 << 24, dtype=np.uint8)
     for key, cid in keys:
         if 0 <= key < (1 << 24):
             lut[((key >> 16) & 0xFF) | (key & 0xFF00) | ((key & 0xFF) << 16)] = cid
-    lut.flags.writeable = False
+    lut.setflags(write=False)
     return lut
 
 

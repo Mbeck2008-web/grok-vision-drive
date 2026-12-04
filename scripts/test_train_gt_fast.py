@@ -21,6 +21,11 @@ What the function has to guarantee (first principles):
 5 fails on main, where there is one ``key == colour`` pass per class and
 nan_to_num/rint/clip copies. 1-4 pin that the fast path changes nothing.
 Speed is shown only by the IQU45 live A/B, never by this box test.
+
+Also pinned here, with a mutant that must fail: in-place palette mutation
+does not keep a stale LUT (the cache key is an immutable snapshot of the
+colour contents); the cached LUT is read-only and untorn under 8 threads;
+non-contiguous / 3-channel annotations use the explicit packing fallback.
 """
 from __future__ import annotations
 
@@ -312,12 +317,198 @@ def check_lut_cache_bounded() -> None:
     print(f"sem LUT cache bounded (maxsize {maxsize}, 16 MiB each at most)")
 
 
+
+def check_inplace_palette_mutation_matches_main() -> None:
+    """Mutating palette colours in place must not keep a stale LUT.
+
+    The cache key is a freshly built tuple of (packed rgb, cid) ints, not the
+    palette object. After an in-place write to a colour list or ndarray,
+    decode must still match main's frozen algorithm.
+    """
+    w, h = 16, 8
+    pal = {"car": [200, 10, 10], "road": [10, 20, 30]}
+    a = np.zeros((h, w, 4), np.uint8)
+    a[..., :3] = (10, 20, 30)
+    a[0, :2, :3] = (200, 10, 10)
+    cam = _Cam(w, h, pal, depth=False)
+    got = _both(cam, {"annotation": a}, "list palette before inplace mutation")
+    assert int(got["main_sem"][1, 0]) == sem_class_ids(pal)["road"]
+    assert int(got["main_sem"][0, 0]) == sem_class_ids(pal)["car"]
+
+    # Same dict, same list objects, new RGB. Old road colour is now unknown.
+    pal["road"][:] = [1, 2, 3]
+    a2 = a.copy()
+    a2[2, :3, :3] = (1, 2, 3)
+    got = _both(cam, {"annotation": a2}, "list palette after inplace mutation")
+    assert int(got["main_sem"][1, 0]) == 0
+    assert int(got["main_sem"][2, 0]) == sem_class_ids(pal)["road"]
+    assert int(got["main_sem"][0, 0]) == sem_class_ids(pal)["car"]
+
+    pal_np = {
+        "car": np.array([200, 10, 10], dtype=np.int32),
+        "road": np.array([10, 20, 30], dtype=np.int32),
+    }
+    cam_np = _Cam(w, h, pal_np, depth=False)
+    _both(cam_np, {"annotation": a}, "ndarray palette before inplace mutation")
+    pal_np["road"][...] = [1, 2, 3]
+    _both(cam_np, {"annotation": a2}, "ndarray palette after inplace mutation")
+    print("in-place palette mutation still matches main (list and ndarray values)")
+
+
+def check_stale_key_mutant_is_caught() -> None:
+    """The in-place mutation test fails if the LUT is cached without snapshotting colours.
+
+    Mutant key: ``(sorted name, id(value))`` — stable under in-place writes to
+    the value object. After mutating a colour list, the mutant reuses the
+    stale LUT and diverges from main. That is the fail-first for the key.
+    """
+    w, h = 16, 8
+    pal = {"car": [200, 10, 10], "road": [10, 20, 30]}
+    a = np.zeros((h, w, 4), np.uint8)
+    a[..., :3] = (10, 20, 30)
+    a[0, :2, :3] = (200, 10, 10)
+    cam = _Cam(w, h, pal, depth=False)
+    ref_before = _ref_train_gt("main", cam, {"annotation": a})
+
+    stale: dict[tuple[tuple[str, int], ...], np.ndarray] = {}
+
+    def stale_sem_ids(arr: np.ndarray, palette: Mapping[str, Any]) -> np.ndarray:
+        key = tuple((n, id(palette[n])) for n in sorted(palette))
+        if key not in stale:
+            stale[key] = raw_frames._sem_lut(raw_frames._palette_keys(palette))
+        lut = stale[key]
+        idx = arr.view("<u4")[..., 0] & np.uint32(0xFFFFFF)
+        return np.take(lut, idx)
+
+    got_before = stale_sem_ids(a, pal)
+    assert got_before.tobytes() == ref_before["main_sem"].tobytes()
+
+    pal["road"][:] = [1, 2, 3]
+    a2 = a.copy()
+    a2[2, :3, :3] = (1, 2, 3)
+    ref_after = _ref_train_gt("main", cam, {"annotation": a2})
+    got_after = stale_sem_ids(a2, pal)
+    assert got_after.tobytes() != ref_after["main_sem"].tobytes(), (
+        "stale-key mutant unexpectedly matched main; the mutation test would not catch it"
+    )
+    _same(train_gt_from_raw("main", cam, {"annotation": a2}), ref_after, "real path after mutation")
+    print("stale-key mutant diverges from main after in-place palette mutation (test catches it)")
+
+
+def check_lut_is_readonly_and_untorn_under_threads() -> None:
+    """Cached LUTs are write=False; 8 threads never see a half-built LUT."""
+    pal = {"a": (1, 2, 3), "b": (4, 5, 6), "c": (7, 8, 9)}
+    keys = raw_frames._palette_keys(pal)
+    raw_frames._sem_lut.cache_clear()
+
+    ref = np.zeros(1 << 24, dtype=np.uint8)
+    for key, cid in keys:
+        if 0 <= key < (1 << 24):
+            ref[((key >> 16) & 0xFF) | (key & 0xFF00) | ((key & 0xFF) << 16)] = cid
+
+    n = 8
+    luts: list[Any] = [None] * n
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(n)
+
+    def run(i: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            lut = raw_frames._sem_lut(keys)
+            luts[i] = lut
+            if int(lut[0]) != 0:
+                raise AssertionError("index 0 must be unknown=0")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    ts = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errors, errors
+    for i, lut in enumerate(luts):
+        assert lut is not None
+        assert lut.dtype == np.uint8 and lut.shape == (1 << 24,)
+        assert not lut.flags.writeable, f"thread {i} LUT is writable"
+        assert lut.tobytes() == ref.tobytes(), f"thread {i} LUT bytes differ from a fully built LUT"
+        try:
+            lut[0] = 1
+        except (ValueError, RuntimeError):
+            pass
+        else:
+            raise AssertionError(f"thread {i} cached LUT accepted a write")
+    hit = raw_frames._sem_lut(keys)
+    assert not hit.flags.writeable
+    try:
+        hit[0] = 1
+    except (ValueError, RuntimeError):
+        pass
+    else:
+        raise AssertionError("cached LUT hit accepted a write")
+    print("cached LUT is read-only; 8 threads all saw a fully built LUT")
+
+
+def check_noncontiguous_fallback() -> None:
+    """Non-contiguous / 3-channel annotations use the explicit packing path.
+
+    Pass: those layouts are byte-identical to main on this branch.
+    Fail-first: a mutant that drops the fallback and always takes the
+    C-contiguous ``uint32`` view raises or mismatches on fortran and 3-channel
+    inputs (the view is illegal there). Horizontal 4-channel stride can still
+    view correctly, so the mutant is judged on fortran + 3ch layouts.
+    """
+    rng = np.random.default_rng(7)
+    w, h = 32, 24
+    pal = {"rgba": [5, 6, 7, 255], "list": [9, 9, 9], "other": [4, 4, 4]}
+    a = _ann(rng, w, h, pal)
+    wide = np.zeros((h, w * 2, 4), np.uint8)
+    wide[:, ::2] = a
+    layouts = {
+        "strided": wide[:, ::2],
+        "fortran": np.asfortranarray(a),
+        "rgb 3ch": np.ascontiguousarray(a[..., :3]),
+        "strided 3ch": wide[:, ::2, :3],
+    }
+    cam = _Cam(w, h, pal, depth=False)
+    for name, arr in layouts.items():
+        assert not (arr.shape[-1] == 4 and arr.flags.c_contiguous), (name, arr.shape, arr.flags.c_contiguous)
+        _both(cam, {"annotation": arr}, name)
+
+    def dropped_fallback(arr: np.ndarray, palette: Mapping[str, Any]) -> np.ndarray:
+        # Mutant: no explicit packing path — always the contiguous uint32 view.
+        keys = raw_frames._palette_keys(palette)
+        idx = arr.view("<u4")[..., 0] & np.uint32(0xFFFFFF)
+        return np.take(raw_frames._sem_lut(keys), idx)
+
+    failed: list[tuple[str, str]] = []
+    for name, arr in layouts.items():
+        ref = _ref_train_gt("main", cam, {"annotation": arr})
+        try:
+            got = dropped_fallback(arr, pal)
+        except Exception as exc:  # noqa: BLE001 - mutant is expected to blow up
+            failed.append((name, type(exc).__name__))
+            continue
+        if got.tobytes() != ref["main_sem"].tobytes():
+            failed.append((name, "mismatch"))
+    must_fail = {"fortran", "rgb 3ch", "strided 3ch"}
+    failed_names = {n for n, _ in failed}
+    missing = must_fail - failed_names
+    assert not missing, f"dropped-fallback mutant unexpectedly matched main on {sorted(missing)}"
+    shown = ", ".join(f"{n} ({k})" for n, k in failed if n in must_fail)
+    print(f"noncontiguous fallback matches main; dropped-fallback mutant fails on {shown}")
+
+
 def main() -> None:
     check_byte_identical_random()
     check_byte_identical_edges()
     check_bad_palette_raises_like_main()
     check_inputs_not_mutated()
     check_threads_match_serial()
+    check_inplace_palette_mutation_matches_main()
+    check_stale_key_mutant_is_caught()
+    check_lut_is_readonly_and_untorn_under_threads()
+    check_noncontiguous_fallback()
     failures = []
     for check in (check_sem_passes_do_not_grow_with_palette, check_depth_one_float64_working_copy, check_lut_cache_bounded):
         try:

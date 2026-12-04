@@ -250,6 +250,12 @@ def _plan_row_labels(plan: Iterable[Mapping[str, Any]]) -> dict[int | tuple[str,
     return labels
 
 
+def plan_train_rows(rows: Iterable[Mapping[str, Any]], plan: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """``rows`` the plan labels ``train``, joined on :func:`_row_id` (so root A's holdout ``i`` never selects root B's)."""
+    labels = _plan_row_labels(plan)
+    return [row for row in rows if labels.get(_row_id(row)) == "train"]
+
+
 def _refuse_ambiguous_bare_keys(kept_rows: Iterable[Mapping[str, Any]]) -> None:
     """Raise if a missing ``source`` would join two kept rows by frame index alone.
 

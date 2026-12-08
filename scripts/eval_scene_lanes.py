@@ -11,6 +11,7 @@ the script only checks that the recording has lane targets.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -51,8 +52,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _rows(root: Path) -> list[dict]:
     rows = load_scene_rows(root)
-    rows.sort(key=lambda row: float(row.get("t") or 0.0))
+    rows.sort(key=_sort_t)
     return rows
+
+
+def _sort_t(row: dict) -> float:
+    """Sort key: ``t``; a missing, NaN or inf ``t`` sorts first (as a missing one always did)."""
+    try:
+        t = float(row.get("t") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return t if math.isfinite(t) else 0.0
 
 
 def _centers(rows: list[dict]) -> list[float]:

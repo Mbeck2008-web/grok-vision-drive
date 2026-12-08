@@ -37,17 +37,26 @@ def _vec(values: Any) -> list[float | None] | None:
 
 
 class WorstFrames:
-    """Keep the ``n`` highest-loss frames. Ties keep the earlier frame."""
+    """Keep the ``n`` highest-loss frames. Ties keep the earlier frame.
+
+    A NaN loss is not a rank (it compares false with everything and corrupts the
+    heap order), so that frame is refused and counted in ``nan_loss``; the dump
+    reports the count. It is not "scored". +inf is a legal worst and stays ranked.
+    """
 
     def __init__(self, n: int) -> None:
         self.n = max(0, min(int(n), MAX_N))
         self._heap: list[tuple[float, int, dict[str, Any]]] = []
         self._seen = 0
+        self.nan_loss = 0
 
     def note(self, loss: float, row: Mapping[str, Any], pred: Any, gt: Any, gt_mask: Any) -> None:
         if self.n <= 0:
             return
         value = float(loss)
+        if math.isnan(value):
+            self.nan_loss += 1
+            return
         self._seen += 1
         # -seen: on equal loss the earlier frame ranks higher and stays.
         key = (value, -self._seen)
@@ -102,6 +111,7 @@ class WorstFrames:
             "step": int(step),
             "n": len(frames),
             "scored": self._seen,
+            "nan_loss": self.nan_loss,
             "frames": frames,
         }
         if png:

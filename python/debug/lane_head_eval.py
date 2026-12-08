@@ -11,6 +11,10 @@ Sample (one ``.npz`` per frame):
   lane_gt   float[14] in ``python.debug.lane_targets`` layout: per lookahead
             (5, 10, 20, 30 m) center/left/right x, then heading, then conf.
             NaN where a boundary has no painted line.
+  lane_gt_valid  optional float[14] mask, same layout. A boundary slot counts
+            only when its mask is > 0.5 (and its value is finite). Without
+            the mask, finite is the only test. A mask shorter than 14 leaves
+            the slots it does not cover invalid.
   has_paint bool: any painted lane line visible (False: a no-paint frame)
 
 Metrics per predictor, over painted boundaries at each lookahead:
@@ -72,11 +76,19 @@ def score(samples: Iterable[Mapping[str, Any]], predict: Callable[[Mapping[str, 
         gt = np.asarray(sample.get("lane_gt"), dtype=np.float64).reshape(-1)
         if gt.size < LANE_GT_DIM:
             continue
+        valid_raw = sample.get("lane_gt_valid")
+        valid = None
+        if valid_raw is not None:
+            valid = np.zeros((LANE_GT_DIM,), dtype=np.float64)
+            got = np.asarray(valid_raw, dtype=np.float64).reshape(-1)[:LANE_GT_DIM]
+            valid[: got.size] = got
         for k, y in enumerate(LOOKAHEADS_M):
             pred_l, pred_r = ego_boundaries(lanes, float(y))
             for slot, pred in ((SLOT_LEFT, pred_l), (SLOT_RIGHT, pred_r)):
-                g = float(gt[lookahead_slot(k, slot)])
-                if not math.isfinite(g):
+                idx = lookahead_slot(k, slot)
+                g = float(gt[idx])
+                # A masked slot is not a boundary, whatever number it holds (0.0 reads as a lane at 0 m).
+                if not math.isfinite(g) or (valid is not None and not valid[idx] > 0.5):
                     continue
                 n_gt += 1
                 if pred is None:

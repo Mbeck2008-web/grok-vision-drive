@@ -82,7 +82,9 @@ Row fields in ``state.jsonl`` written by this collector, besides the frame data:
 * ``stall``, ``stall_s``: the car is under 1 m/s while the AI should move,
   and for how long so far. A stop at a sign is a short stall.
 * ``impact``, ``impact_decel_mps2``: the speed fell faster than 15 m/s^2
-  since the previous tick. The excursion is aborted; 2 s stopped respawns.
+  between two ticks and ``ego.damage`` rose, or the car then stopped (under
+  1 m/s) within 1 s. A drop with no damage that leaves the car moving (a map
+  bump) is not an impact. The excursion is aborted; 2 s stopped respawns.
 * ``spawn_type``, ``spawn_paint_cov``: the west-coast spawn kind and its
   measured paint coverage ahead (null when not measured).
 * ``ego.up``: the State sensor's up vector. ``ego.damage``: Damage sensor total.
@@ -117,8 +119,10 @@ current abort phase began when the impact lands in an abort, else null.
 The trainer (``--mask-events``) masks from the earliest of those to the
 last row before the next respawn (recover / new settle run), past
 ``impact_end``; rows are masked, never deleted.
-``impacts.jsonl`` is not a complete crash list: it only sees a longitudinal
-speed drop, so a sideswipe or a scrape that keeps the speed is missed, and a
+``confirmed`` is ``damage`` or ``near_stop``. ``impacts.jsonl`` is not a
+complete crash list: it only sees a longitudinal speed drop, so a sideswipe or
+a scrape that keeps the speed is missed, as is a drop with no damage that
+leaves the car moving, and a
 gap between ticks over 0.5 s (a stalled loop, a teleport) is never scored.
 
 The spawn deck logs ``select_ms`` on every spawn and a ``collect spawn mix``
@@ -3516,7 +3520,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     continue
             # A crash shows as a speed drop between two ticks. Stop the move now
             # and respawn if the car stays stopped, instead of the 10 s stall.
-            impact_decel = impact.update(tick_dt, speed_mps_f, settling=settle.active(done_s))
+            impact_decel = impact.update(tick_dt, speed_mps_f, settling=settle.active(done_s), damage=damage_f)
             impact_event: dict[str, Any] | None = None
             if impact_decel is not None:
                 pre_t, pre_i = impact.pre_window()
@@ -3527,6 +3531,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     "pre_t0": None if pre_t is None else round(float(pre_t), 6),
                     "pre_i0": pre_i,
                     "decel_mps2": round(float(impact_decel), 2),
+                    "confirmed": impact.how,
                     "speed_before_mps": impact.speed_before,
                     "speed_after_mps": speed_mps_f,
                     "segment": segment_id,

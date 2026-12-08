@@ -624,7 +624,9 @@ def check_stale_impact_respawn_due_cleared_on_spawn() -> None:
         # On poll 61 (done_s >= 6.0s), respawn_due fires _apply_spawn(False), which must clear
         # impact_respawn_due so it does NOT immediately chain into _impact_respawn on the same tick!
         def speed_at(n: int) -> float:
-            return 2.0 if n == 60 else 10.0
+            # 10 -> 0.5 -> 10: a hard stop (under 1 m/s), so a real impact. A drop to 2.0 with no
+            # damage is a bump, which no longer fires an impact.
+            return 0.5 if n == 60 else 10.0
 
         code, text, out = sf._run_collector(
             {"speed_at": speed_at, "stop_at": 130},

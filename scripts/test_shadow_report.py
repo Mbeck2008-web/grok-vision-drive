@@ -77,8 +77,11 @@ def _rows():
     rows[4]["gt_lane_x"] = None  # no paint: invalid, not a centered lane
     rows[5]["model_lane_x"] = None
     rows[6]["mask"] = "junction"
-    # impact: 15 -> 13 m/s in 0.1 s is 20 m/s^2 > 15 (dv 2 m/s stays under RespawnWatch's reset rule)
+    # impact: 15 -> 13 m/s in 0.1 s is 20 m/s^2 > 15 (dv 2 m/s stays under RespawnWatch's reset rule),
+    # with damage rising on that tick (a speed drop alone is a bump, not an impact)
+    rows[9]["damage"] = 0.0
     rows[10]["speed_mps"] = 13.0
+    rows[10]["damage"] = 30.0
     return rows
 
 

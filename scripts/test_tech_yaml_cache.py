@@ -246,8 +246,8 @@ def test_default_path_matches_repo_file_and_ref_ll() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# Skeptic REWORK on d5278c6 (verdict_d5278c6.md, Fix list 1-4 + 6). Each test below targets one
-# skeptic mutant of python/sensors/tech.py (/workspace/skeptic/techyaml/mutants/).
+# Review follow-up on d5278c6 (Fix list 1-4 + 6). Each test below targets one
+# mutant of python/sensors/tech.py.
 # ---------------------------------------------------------------------------------------------
 
 SAME_LEN_A = "gps:\n  ref_lat: 53.0793\n  ref_lon: 8.8017\n"
@@ -398,7 +398,7 @@ class _TrackedLock:
 
 
 def test_restat_before_store_drops_entry_changed_during_read() -> None:
-    """Fix 5/6 (m9 no re-stat before store): deterministic mid-read change. Wrap yaml.safe_load so the
+    """Fix 6 (m9 no re-stat before store): deterministic mid-read change. Wrap yaml.safe_load so the
     file is edited right AFTER the read returns and BEFORE the store. The re-stat before the store must
     see the new (mtime_ns, size) and not cache the copy read under the old key. Then restore the file's
     original mtime: the next call must return the current file content, not the old copy.

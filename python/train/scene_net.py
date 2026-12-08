@@ -1264,9 +1264,16 @@ def _lane_gt_parts(
         bce = bce_per.sum() / drive_valid.sum().clamp(min=1.0)
     else:
         bce = functional.binary_cross_entropy(conf, goal[:, -1])
-    values = torch.nan_to_num(pred_v[:, :-1], nan=0.0)
-    goal_v = torch.nan_to_num(goal[:, :-1], nan=0.0)
-    value_mask = mask[:, :-1]
+    # A slot is supervised only when its mask is on AND its stored goal is finite.
+    # A NaN goal under mask 1 is a corrupt record, not "a lane at 0 m": it leaves
+    # the mean. The goal is swapped to 0 only so the masked slot's (zeroed)
+    # gradient cannot turn into NaN * 0. The prediction is NOT sanitised: a NaN
+    # head output stays a NaN loss instead of being hidden as a finite number.
+    goal_raw = goal[:, :-1]
+    goal_ok = torch.isfinite(goal_raw)
+    values = pred_v[:, :-1]
+    goal_v = torch.where(goal_ok, goal_raw, torch.zeros_like(goal_raw))
+    value_mask = mask[:, :-1] * goal_ok.to(dtype)
     denom = value_mask.sum().clamp(min=1.0)
     kind = str(lane_loss or "huber").strip().lower()
     if kind in ("mse", "l2"):

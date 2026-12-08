@@ -234,12 +234,20 @@ def tech_from_painted(
 
 
 def lane_gt_from_record(record: Mapping[str, Any] | None) -> tuple[np.ndarray, np.ndarray]:
-    """Read a stored tech dict, or pack it from the scalar GT fields."""
+    """Read a stored tech dict, or pack it from the scalar GT fields.
+
+    A stored vector shorter than ``LANE_GT_DIM`` fills only its own prefix.
+    The unfilled value slots are NaN with mask 0 (a missing lane is not a lane
+    at 0 m), the same convention as ``pack_lane_gt``. The last slot is the
+    confidence target, not a position: unfilled it is 0.0, "no lane", as in
+    ``pack_lane_gt`` (it feeds a BCE term that must stay finite).
+    """
     record = record or {}
     raw = record.get("lane_gt")
     mask = record.get("lane_gt_valid")
     if raw is not None and mask is not None:
-        values = np.zeros((LANE_GT_DIM,), dtype=np.float32)
+        values = np.full((LANE_GT_DIM,), np.nan, dtype=np.float32)
+        values[-1] = 0.0
         valid = np.zeros((LANE_GT_DIM,), dtype=np.float32)
         src = np.asarray(raw, dtype=np.float32).reshape(-1)
         msrc = np.asarray(mask, dtype=np.float32).reshape(-1)

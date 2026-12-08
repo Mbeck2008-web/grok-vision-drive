@@ -11,7 +11,10 @@ Synthetic pinhole cameras only (no recorded data needed):
      injections 2^17 m, 150 km, 167,772.15 m, 167,773 m, 2^24 cm -1/0/+1, 1e6 m, 42,949 km -0.01, u32-cm max; asserts on the DECODER'S
      actual f64 depth output (o["depth"]) and f64 xyz, bit-exact vs the quantized f64 reference; above the u32-cm max -> sentinel (skipped)
   D  density: decoded point count == reference point count
-The reference pieces of rv_far_view are vendored in python/viz/rvcomp/_rv_far_ref.py (rv_far_view itself lives on origin/gvd/rv-far-visualizer).
+The reference pieces of rv_far_view are vendored in python/viz/rvcomp/_rv_far_ref.py (kept deliberately; rv_far_view has been on
+origin/main since #323).
+  E8 empty-frame decode contract: decode/reference of an empty blob return every documented key, "depth" (0,) f64 included
+  O  independent literal oracle for the sentinel boundaries C2 / C5 / C6 (hard-coded inputs and outputs, no codec helpers)
 """
 from __future__ import annotations
 import io, math, pickle, sys
@@ -19,11 +22,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-try:
-    from python.viz.rvcomp import _rv_far_ref as F
-except ImportError as e:  # pragma: no cover
-    print(f"SKIP: python.viz.rv_far_view unavailable on this branch ({e}); it lives on origin/gvd/rv-far-visualizer")
-    sys.exit(0)
+from python.viz.rvcomp import _rv_far_ref as F  # ships in this branch: an ImportError must fail the test, not SKIP with rc 0
 from python.viz.rvcomp import pixlean_u16hyb as HY
 
 res = []
@@ -138,35 +137,53 @@ for dist in (200_000.0, 1_000_000.0, 42_949_672.95):
     check(f"E u24cm refuses {dist/1e3:.0f} km", refused)
 
 # ---------------- P: u32-cm escape contract ----------------
-def kept_input(items):
-    _, _, _, _, dep, valid, kept = HY._kept_data(items[0][1], None)
-    return np.asarray(dep, np.float64)
+# Independent oracle (replaces the codec's own HY._kept_data / HY.storable_depth_mask as the P-test oracle, which was circular).
+# Kept pixels and expected decoded depth come from the SPEC applied to the vendored rv_far_view geometry (F.*), never from HY:
+#   kept = valid (finite raw depth > 0, keep mask) & outside ego body & rint(d*100) >= 1 (C2) & rint(d*100) <= 2^32-1 (C5)
+#          & raw f64 foot <= 65504 (C6)
+ORACLE_U32_CM_MAX = 4294967295      # 2^32-1 cm = 42,949,672.95 m
+ORACLE_F16_MAX = 65504.0
 
-def qcm(x):
-    return np.maximum(np.rint(np.asarray(x, np.float64) * 100.0), 1.0)
+def oracle_kept(fr):
+    """-> (kept HxW bool over the image, raw depth of kept px, (ys, xs) of kept px) in raster order."""
+    d = np.asarray(fr.depth_m, np.float64)
+    p, c, foot = F.unproject_unbounded(fr)
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(d) & (d > 0)
+    if fr.keep_mask is not None:
+        valid &= np.asarray(fr.keep_mask, bool)
+    with np.errstate(invalid="ignore", over="ignore"):
+        q = np.rint(d * 100.0)
+        ok_depth = valid & (q >= 1.0) & (q <= float(ORACLE_U32_CM_MAX))
+        foot_ok = np.zeros(d.shape, bool); foot_ok[valid] = np.isfinite(foot) & (np.abs(foot) <= ORACLE_F16_MAX)
+    body_ok = np.zeros(d.shape, bool); body_ok[valid] = F.outside_ego_body(p)
+    kept = ok_depth & body_ok & foot_ok
+    return kept, d[kept], np.nonzero(kept)
+
+def qcm_oracle(x):
+    """Spec (a) quantization: numpy rint (half-to-even) to cm. No 1 cm floor: callers pass only oracle-kept depths."""
+    return np.rint(np.asarray(x, np.float64) * 100.0)
+
+def kept_input(items):
+    return oracle_kept(items[0][1])[1]
 
 def inject(vals, seed):
     d = synth_depth(h, w, rng, offgrid=True)
     items = [("main", frame(cam, d), None)]
-    _, _, _, _, dep, valid, kept = HY._kept_data(items[0][1], None)
-    ys, xs = np.nonzero(kept)
+    _, _, (ys, xs) = oracle_kept(items[0][1])
     pick = np.random.default_rng(seed).choice(ys.size, size=len(vals), replace=False)
     d2 = np.array(d, np.float64, copy=True); d2[ys[pick], xs[pick]] = vals
-    return [("main", frame(cam, d2), None)], (ys[pick], xs[pick]), int(kept.sum())
+    return [("main", frame(cam, d2), None)], (ys[pick], xs[pick]), int(ys.size)
 
 def verify(label, items, expect_mode=None):
     b = HY.encode(items); o = HY.decode(b)
     mode = int(b["cams"]["main"]["mode"][0])
     din = kept_input(items)
-    store = HY.storable_depth_mask(din)
-    exp = qcm(din[store]) / 100.0
-    # quantized-f64 reference xyz: same kept pixels as the codec (kept decided on raw depth), depth = quantized f64, same unprojection
+    exp = qcm_oracle(din) / 100.0          # independent oracle: spec quantization of the oracle-kept raw depths
+    # quantized-f64 reference xyz: oracle-kept pixels, depth = quantized f64, same pinhole unprojection (camera basis from F)
     fr = items[0][1]; cam_ = fr.cam
-    d_img = np.asarray(fr.depth_m)
-    _, _, _, _, dep, valid, kept = HY._kept_data(fr, None)
-    kp = kept[valid]
-    qdep = qcm(np.asarray(dep, np.float64)) / 100.0
-    ys, xs = np.nonzero(kept)
+    kept, _, (ys, xs) = oracle_kept(fr)
+    qdep = exp
     xg = (xs + 0.5 - cam_.cx) / cam_.fx * qdep
     yg = -(ys + 0.5 - cam_.cy) / cam_.fy * qdep
     ref_pts = np.asarray(cam_.pos, np.float64) + np.stack([xg, yg, qdep], axis=-1) @ cam_.rotation_matrix()
@@ -178,7 +195,7 @@ def verify(label, items, expect_mode=None):
     print(f"  [{label}] mode={'u24cm' if mode else 'u16esc'} n_dec={dd.shape[0]} n_expected={exp.shape[0]} depth dtype={dd.dtype} pts dtype={o['pts'].dtype} "
           f"max depth err {err*100:.3e} cm  max xyz err {xerr*100:.3e} cm")
     check(f"P {label}: decoder depth + pts output dtype float64", dd.dtype == np.float64 and o["pts"].dtype == np.float64)
-    check(f"P {label}: decoded count == storable kept count (sentinels skipped, nothing lost)", same)
+    check(f"P {label}: decoded count == independent-oracle kept count (sentinels skipped, nothing lost)", same)
     check(f"P {label}: decoded depth bit-exact == quantized f64 cm grid", same and bool(np.array_equal(dd, exp)))
     check(f"P {label}: depth error <= 0.005 m", err <= 0.005)
     check(f"P {label}: decoded xyz bit-exact == quantized f64 reference xyz", xerr == 0.0)
@@ -199,8 +216,8 @@ for label, v in (("exactly 2^17 m", 131072.0), ("150 km", 150000.0), ("167,772.1
     items, pos, _ = inject([v], seed=5)
     b, o = verify(f"inject {label}", items)
     kept, _ = kept_depth_decoded(b, "main")
-    check(f"P inject {label}: pixel stored + value {qcm([v])[0]/100!r} m in decoder depth output",
-          bool(kept[pos[0][0], pos[1][0]]) and bool(np.any(o["depth"] == qcm([v])[0] / 100.0)))
+    check(f"P inject {label}: pixel stored + value {qcm_oracle([v])[0]/100!r} m in decoder depth output",
+          bool(kept[pos[0][0], pos[1][0]]) and bool(np.any(o["depth"] == qcm_oracle([v])[0] / 100.0)))
 
 # ---------------- B: Breaker gate cases C2 / C5 / C6 / C8 + exact kept/8 boundary ----------------
 print("\n=== B: Breaker gate cases")
@@ -248,7 +265,7 @@ def inject5(vals, seed):
     pick = np.random.default_rng(seed).choice(cand, size=len(vals), replace=False)
     d.ravel()[pick] = vals
     it = [("main", frame5(d), None)]
-    _, _, _, _, _, _, kept = HY._kept_data(it[0][1], None)
+    kept = oracle_kept(it[0][1])[0]
     return it, (ys.ravel()[pick], xs.ravel()[pick]), int(kept.sum())
 _, _, nk5 = inject5([], 0)
 
@@ -336,6 +353,73 @@ for label, delta, exp_mode in (("kept/8 - 1", -1, 0), ("exactly kept/8", 0, 0), 
     mode = int(b2["cams"]["main"]["mode"][0])
     check(f"B threshold {label} (kept={nk2} divisible by 8, escapes={esc}, 8*esc={8*esc}): mode {'u24cm' if mode else 'u16esc'} expected {'u24cm' if exp_mode else 'u16esc'}",
           esc == k and mode == exp_mode)
+
+# ---------------- E8: empty-frame decode contract (module docstring: decode -> {... "depth" (N,) f64 ...}) ----------------
+# Fail-first for the _assemble empty-parts path, which used to drop the "depth" key.
+DOC_KEYS = ("pts", "cols", "foot", "labels", "cam_index", "depth")
+for label, it in (("encode([])", []),
+                  ("all-NaN frame", [("main", frame5(np.full((h, w), np.nan)), None)]),
+                  ("all depth 0.004 m (C2 sentinel) frame", [("main", frame5(np.full((h, w), 0.004)), None)])):
+    b = HY.encode(it)
+    for what, o in (("decode", HY.decode(b)), ("reference", HY.reference(it))):
+        has = "depth" in o
+        check(f"E8 {label}: {what} returns every documented key incl. 'depth'", tuple(k for k in DOC_KEYS if k in o) == DOC_KEYS,
+              f"keys={list(o.keys())}")
+        check(f"E8 {label}: {what} 'depth' is empty f64 (0,)",
+              has and o["depth"].shape == (0,) and o["depth"].dtype == np.float64 and o["pts"].shape == (0, 3),
+              f"depth shape={o['depth'].shape if has else 'MISSING'} dtype={o['depth'].dtype if has else '-'}")
+
+# ---------------- O: independent literal oracle for the sentinel boundaries (C2 / C5 / C6) ----------------
+# Hard-coded inputs and hard-coded expected outputs. The expected values are typed in from the spec, NOT computed with
+# HY.storable_depth_mask / HY._kept_data / HY.quantize_cm, so a boundary mutant cannot move the oracle with the codec.
+# Spec (rulings): sentinel = not stored, never decoded, when
+#   C2: rint(d*100) == 0, i.e. d <= 0.005 m (0.005*100 = 0.5 -> half-to-even -> 0); the next f64 above 0.005 is stored as 0.01
+#   C5: rint(d*100) > 2^32-1 cm, i.e. d >= 42,949,672.955 m (the half-cm point rounds up to 2^32); NaN / +-inf / <= 0
+#   C6: raw f64 foot > 65504 (f16 max). On a constant-depth frame the foot is the lateral size d / min(fx, fy),
+#       so wide f=92: 6,026,368 m -> foot exactly 65504 (stored), the next f64 above -> dropped.
+# Camera at z = 5 m so no pixel falls in the ego-body box.
+def o_cam(cid, f, W, H):
+    return F.CameraPose(cam_id=cid, pos=(0.0, 0.0, 5.0), right=(1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0), fwd=(0.0, 1.0, 0.0),
+                        width=W, height=H, fx=f, fy=f, cx=W / 2, cy=H / 2, near_m=0.1, far_m=1e6)
+
+def o_run(cam_, d):
+    fr = F.SourceFrame(cam=cam_, rgb=np.zeros(d.shape + (3,), np.uint8), depth_m=np.asarray(d, np.float64), keep_mask=None, stride=1, labels=None)
+    b = HY.encode([(cam_.cam_id, fr, None)])
+    o = HY.decode(b)
+    cb = b["cams"].get(cam_.cam_id)
+    stored = (np.unpackbits(cb["kmask"], count=d.size).reshape(d.shape).astype(bool) if cb is not None else np.zeros(d.shape, bool))
+    return b, o, stored.ravel().astype(int).tolist()
+
+C5_HALF_UP = np.nextafter(np.float64(42949672.955), 0.0)       # largest f64 below 42,949,672.955 m -> rint = 2^32-1 cm
+# O1: depth-sentinel boundaries, f = 1e13 so the foot is ~0 and C6 cannot interfere
+O1_IN = np.array([[0.001, 0.004999999, 0.005, 0.005000000000000001, 0.0051, 0.01, 0.015, 0.105],
+                  [0.1, 20.0, C5_HALF_UP, 42949672.955, 1e300, np.inf, np.nan, -3.0]], np.float64)
+O1_STORED = [0, 0, 0, 1, 1, 1, 1, 1,
+             1, 1, 1, 0, 0, 0, 0, 0]
+O1_DEPTH = [0.01, 0.01, 0.01, 0.02, 0.1, 0.1, 20.0, 42949672.95]
+b, o, stored = o_run(o_cam("main", 1e13, 8, 2), O1_IN)
+check("O1 depth boundaries: stored-pixel mask (raster order) == literal [C2 <=0.005 dropped; >0.005 kept; C5 >=42,949,672.955 / 1e300 / inf / NaN / -3 dropped]",
+      stored == O1_STORED, f"stored={stored}")
+check("O1 depth boundaries: decoded 'depth' == literal [0.01,0.01,0.01,0.02,0.1,0.1,20.0,42949672.95] (raster order, f64)",
+      "depth" in o and o["depth"].dtype == np.float64 and o["depth"].tolist() == O1_DEPTH, f"depth={o.get('depth', 'MISSING')!s}")
+check("O1 depth boundaries: decoded point count == 8 (literal)", o["pts"].shape[0] == 8, f"n={o['pts'].shape[0]}")
+
+# O2: exactly 42,949,672.95 m (2^32-1 cm) is storable (C5 upper bound is inclusive)
+b, o, stored = o_run(o_cam("main", 1e13, 2, 2), np.array([[42949672.95, 20.0], [20.0, 20.0]]))
+check("O2 raw 42,949,672.95 m: stored, decoded depth literal [42949672.95, 20.0, 20.0, 20.0]",
+      stored == [1, 1, 1, 1] and o.get("depth", np.array([])).tolist() == [42949672.95, 20.0, 20.0, 20.0],
+      f"stored={stored} depth={o.get('depth', 'MISSING')!s}")
+
+# O3: C6 f16 foot boundary on constant-depth wide (f=92) frames: foot = d / 92
+C6_EQ = 6026368.0                                   # 65504 * 92: foot exactly 65504 -> stored
+C6_GT = np.nextafter(np.float64(6026368.0), np.inf)  # foot just above 65504 -> dropped
+for v, exp_n, exp_depth in ((1000000.0, 4, [1000000.0] * 4), (6026367.0, 4, [6026367.0] * 4), (C6_EQ, 4, [6026368.0] * 4),
+                            (C6_GT, 0, []), (6026369.0, 0, []), (7000000.0, 0, [])):
+    b, o, stored = o_run(o_cam("wide", 92.0, 2, 2), np.full((2, 2), v))
+    got_depth = o["depth"].tolist() if "depth" in o else None
+    check(f"O3 C6 wide f=92 constant depth {v!r} m: stored {exp_n}/4, decoded depth == literal {exp_depth}, 'depth' key present",
+          sum(stored) == exp_n and got_depth == exp_depth and o["pts"].shape[0] == exp_n,
+          f"stored={sum(stored)} depth={got_depth if got_depth is not None else 'MISSING'}")
 
 print(f"\nchecks {len(res)}, fails {sum(not r for r in res)}")
 sys.exit(1 if not all(res) else 0)

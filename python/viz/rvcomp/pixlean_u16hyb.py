@@ -21,7 +21,14 @@ the f16 relative error vs the raw f64 foot exceeds 4.9e-4 (Breaker C7: 1.6e-2 at
 Decode -> {"pts" (N,3) f64, "depth" (N,) f64 planar metres (quantized, exact on the cm grid), "cols", "foot", "labels", "cam_index"}
 in the order of rv_far_view.merge_cameras.
 
-Requires python.viz.rv_far_view (branch origin/gvd/rv-far-visualizer, reference 49be807); origin/main does not contain it.
+Geometry comes from the vendored copy python/viz/rvcomp/_rv_far_ref.py (from origin/gvd/rv-far-visualizer @ 49be807).
+python/viz/rv_far_view.py has been on origin/main since #323 (c193e8f); the vendored copy is kept deliberately so this codec does
+not depend on that module (it AST-matches main's rv_far_view; see _rv_far_ref.py).
+
+C2 near-clip contract (GVD ruling): the codec drops only depth with rint(depth*100) == 0, i.e. raw depth <= 0.005 m. It does NOT
+apply cam.near_m. The RV producers do not near-filter either: rv_far_view.unproject_unbounded states "No near/far range test", and
+scripts/rv_far_preview.gather builds its keep mask from sky/road semantics only. So a depth between 0.005 m and cam.near_m is
+encoded and decoded as a point. The first caller that needs near-plane filtering owns that filtering.
 """
 from __future__ import annotations
 import numpy as np
@@ -93,7 +100,8 @@ def _assemble(parts, order):
         out["cam_index"].append(np.full(d["pts"].shape[0], ORDER[cid], np.int8))
     empty = {"pts": np.empty((0, 3)), "cols": np.empty((0, 3), np.uint8), "foot": np.empty(0), "labels": np.empty(0, np.uint8),
              "cam_index": np.empty(0, np.int8), "depth": np.empty(0)}
-    return {k: (np.concatenate(v) if v else empty[k]) for k, v in out.items() if k != "depth" or v}
+    # Always return every key, "depth" included: with no parts (empty frame / every pixel a sentinel) "depth" is empty[k] = (0,).
+    return {k: (np.concatenate(v) if v else empty[k]) for k, v in out.items()}
 
 U16_MAX = 65535
 U24_MAX = (1 << 24) - 1

@@ -203,7 +203,9 @@ def check_rule_unit() -> None:
     assert f({}, "clip_b", 10.0) is not None
     assert f({"holdout_clips": "clip_b"}, "", 10.0) is not None
     assert f({"holdout_clips": "clip_b", "holdout_buffer_m": 10.0}, "clip_b", 5.0) is not None
-    assert f({}, "", 5.0) is not None  # buffer alone changes nothing of the old split but is a different flag value
+    # flag off on both sides: the buffer is not read by the old split, so a buffer value alone is not a split change
+    assert f({}, "", 5.0) is None
+    assert f({"holdout_buffer_m": 5.0}, "", 10.0) is None
     print("R5 refusal rule: old file = flag off ('' / 10.0), order-free clip list, buffer compared OK")
 
 

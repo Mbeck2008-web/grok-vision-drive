@@ -191,6 +191,45 @@ def exact_epochs_resume_refusal(saved: Mapping[str, Any] | None, exact_epochs: i
     return f"--exact-epochs {int(exact_epochs)} does not match the paused run (saved: {shown})"
 
 
+def _clip_list(text: Any) -> tuple[str, ...]:
+    return tuple(sorted(c.strip() for c in str(text or "").split(",") if c.strip()))
+
+
+def holdout_split_resume_refusal(
+    saved: Mapping[str, Any] | None, holdout_clips: Any, holdout_buffer_m: float = 10.0
+) -> str | None:
+    """Why a resume cannot continue this pause file because its holdout split differs, or None.
+
+    A pause file without ``holdout_clips`` / ``holdout_buffer_m`` (written before these fields existed) is the
+    flag-off split: ``""`` and 10.0. Clip order does not matter. The buffer is compared only when either side
+    names holdout clips (it is not read by the old split). Same shape as ``exact_epochs_resume_refusal``.
+    """
+    if saved is None:
+        return None
+    saved_clips = _clip_list(saved.get("holdout_clips"))
+    now_clips = _clip_list(holdout_clips)
+    try:
+        saved_buf = float(saved.get("holdout_buffer_m", 10.0))
+    except (TypeError, ValueError):
+        saved_buf = float("nan")
+    now_buf = float(holdout_buffer_m)
+    if saved_clips == now_clips and (not (saved_clips or now_clips) or saved_buf == now_buf):
+        return None
+    return (
+        f"--holdout-clips {','.join(now_clips) or '(off)'} --holdout-buffer-m {now_buf:g} does not match the paused run "
+        f"(saved: holdout_clips={','.join(saved_clips) or '(off)'}, holdout_buffer_m={saved_buf:g}); "
+        "resuming would score weights trained under another holdout split. Start fresh (--no-resume) or use the saved flags"
+    )
+
+
+def holdout_split_fields(holdout_clips: Any, holdout_buffer_m: float) -> dict[str, Any]:
+    """The split provenance a pause file / epoch checkpoint records."""
+    return {
+        "holdout_clips": ",".join(c.strip() for c in str(holdout_clips or "").split(",") if c.strip()),
+        "holdout_buffer_m": float(holdout_buffer_m),
+    }
+
+
 def resume_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Step, loss, and weights a Start continues from.
 

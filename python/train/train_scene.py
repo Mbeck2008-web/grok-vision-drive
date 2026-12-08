@@ -2431,6 +2431,7 @@ def _save_pause(
     recommended: bool,
     pause_dir: Path | None = None,
     exact_epochs: int | None = None,
+    split_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Save weights before the loop stops. Strip files are not rewritten."""
     used_cams = tuple(getattr(net, "cams", ()) or ()) or None
@@ -2450,6 +2451,7 @@ def _save_pause(
             "optimizer": _to_numpy_tree(opt.state_dict()),
             "scaler": None if scaler is None else _to_numpy_tree(scaler.state_dict()),
             "exact_epochs": None if exact_epochs is None else int(exact_epochs),
+            **dict(split_fields or {}),
         },
         used_cams,
         getattr(net, "pause_arch", None),
@@ -3444,6 +3446,7 @@ def train_directory(
                 recommended=recommended,
                 pause_dir=pause_dir,
                 exact_epochs=exact_n,
+                split_fields=split_provenance,
             )
             last_ckpt = now
             print(f"[GVD] checkpoint step={done}", flush=True)
@@ -3458,6 +3461,10 @@ def train_directory(
             for key, value in blob.items()
         }
         net.load_state_dict(mapped)
+
+    from python.train.checkpoint import holdout_split_fields
+
+    split_provenance = holdout_split_fields(",".join(holdout_clips or ()), float(holdout_buffer_m))
 
     def _write_epoch_ckpt(scored: Mapping[str, Any]) -> dict[str, Any] | None:
         """Save the weights behind this val row (create-only). A refusal is logged; training goes on."""
@@ -3488,6 +3495,7 @@ def train_directory(
             "mask_events": bool(mask_events),
             "holdout_blocks": int(holdout_blocks),
             "holdout_cells": bool(holdout_cells),
+            **split_provenance,
             "lr": float(holder.get("lr", lr)),
             "batch": int(batch),
             "exact_epochs": exact_n,
@@ -3526,6 +3534,7 @@ def train_directory(
             recommended=recommended,
             pause_dir=pause_dir,
             exact_epochs=exact_n,
+            split_fields=split_provenance,
         )
         view.mark_paused(payload)
         if not _wait_for_start(view):
@@ -4253,6 +4262,11 @@ def train_directory(
         else:
             existing = load_checkpoint(root, pause_dir=pause_dir) if resume else None
             refused = exact_epochs_resume_refusal(existing, exact_n)
+            if refused:
+                raise ExactEpochsMismatch(refused)
+            from python.train.checkpoint import holdout_split_resume_refusal
+
+            refused = holdout_split_resume_refusal(existing, ",".join(holdout_clips or ()), float(holdout_buffer_m))
             if refused:
                 raise ExactEpochsMismatch(refused)
             if existing is not None:
@@ -5022,6 +5036,12 @@ def main(argv: list[str] | None = None) -> None:
             except (OSError, ValueError, KeyError):
                 saved = None
             refused = exact_epochs_resume_refusal(saved, args.exact_epochs)
+            if refused:
+                print(f"[GVD] scene train: {refused}", flush=True)
+                sys.exit(2)
+            from python.train.checkpoint import holdout_split_resume_refusal
+
+            refused = holdout_split_resume_refusal(saved, ",".join(holdout_clips), float(args.holdout_buffer_m))
             if refused:
                 print(f"[GVD] scene train: {refused}", flush=True)
                 sys.exit(2)

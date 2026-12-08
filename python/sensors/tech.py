@@ -19,6 +19,7 @@ vehicle space is +X left, +Y backward, +Z up. Convert at attach.
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import inspect
 import math
@@ -342,9 +343,29 @@ def path_ego_to_world(
         return None
 
 
-def load_tech_config(path: Path | None = None) -> dict[str, Any]:
-    cfg_path = path or (ROOT / "config" / "tech.yaml")
+# tech.yaml parse cache (perf research rec #3: ref_ll() -> load_tech_config() re-parsed
+# config/tech.yaml on almost every supervisor tick). The file is read + parsed once per
+# path and reused until its reload key (st_mtime_ns, st_size) changes. Each call still
+# does one os.stat. Every call returns a fresh deep copy, as the uncached code did (each
+# call parsed a new dict), so a caller that mutates the result cannot poison the cache.
+# Errors are never cached and a cache hit on a file that is no longer readable returns {},
+# so missing / unreadable / invalid files behave as the uncached code did.
+_TECH_CONFIG_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+_TECH_CONFIG_CACHE_LOCK = threading.Lock()
+
+
+def _tech_config_reload_key(cfg_path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(cfg_path)
+    except (OSError, ValueError):
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _read_tech_config(cfg_path: Path) -> tuple[dict[str, Any], bool]:
+    """Uncached read + parse, byte-for-byte the origin/main logic. Returns (data, errored)."""
     data: dict[str, Any] = {}
+    errored = False
     try:
         import yaml  # type: ignore
 
@@ -352,8 +373,33 @@ def load_tech_config(path: Path | None = None) -> dict[str, Any]:
             data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     except Exception:
         data = {}
+        errored = True
     if not isinstance(data, dict):
         data = {}
+    return data, errored
+
+
+def load_tech_config(path: Path | None = None) -> dict[str, Any]:
+    cfg_path = path or (ROOT / "config" / "tech.yaml")
+    try:
+        cache_id = os.path.abspath(cfg_path)
+    except Exception:
+        return _read_tech_config(cfg_path)[0]
+    key = _tech_config_reload_key(cfg_path)
+    if key is not None:
+        with _TECH_CONFIG_CACHE_LOCK:
+            hit = _TECH_CONFIG_CACHE.get(cache_id)
+        if hit is not None and hit[0] == key:
+            if os.access(cfg_path, os.R_OK):
+                return copy.deepcopy(hit[1])
+            return {}
+    data, errored = _read_tech_config(cfg_path)
+    with _TECH_CONFIG_CACHE_LOCK:
+        if key is not None and not errored and _tech_config_reload_key(cfg_path) == key:
+            _TECH_CONFIG_CACHE[cache_id] = (key, copy.deepcopy(data))
+        else:
+            # Missing, unreadable, invalid, or changed while being read: do not keep a copy.
+            _TECH_CONFIG_CACHE.pop(cache_id, None)
     return data
 
 

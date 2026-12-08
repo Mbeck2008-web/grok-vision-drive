@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Adversarial properties of the data / eval pipeline, plus the five fixes they found.
+"""Adversarial properties of the data / eval pipeline, plus the fixes they found.
+
+Jitter (photometric_jitter) checks moved to branch gvd/photometric-jitter-fix.
 
 Moved from the research branch (commit e779ecf, ``research_tests/test_data_eval_props.py``).
 Each ``check_*`` names its invariant. Hypothesis is a dev-only dep
@@ -13,7 +15,6 @@ Fixed here (each check failed on main before its fix):
   the row stays on the train side (as a missing ``t`` already did); both splits are never emptied.
 * ``WorstFrames``: a NaN loss is not ranked. It is refused and counted (``nan_loss`` in the dump).
 * ``score_centers``: finite but huge inputs (1e200) no longer raise OverflowError.
-* ``photometric_jitter``: identity params are the identity on uint8; a uint8 frame is always 0..255.
 
 The ``lane_gt_from_record`` short-vector pad is its own change (``test_lane_gt_nan_pad.py``).
 """
@@ -33,7 +34,6 @@ from gvd_test_env import skip_check  # noqa: E402
 from python.debug.lane_head_eval import score as lh_score  # noqa: E402
 from python.debug.lane_targets import LANE_GT_DIM, pack_lane_gt, score_centers, time_holdout  # noqa: E402
 from python.train.continual import holdout_mask  # noqa: E402
-from python.train.cam_strip import photometric_jitter  # noqa: E402
 from python.train.val_worst import WorstFrames  # noqa: E402
 
 try:
@@ -48,14 +48,6 @@ NAN = float("nan")
 def _settings(n: int):
     return settings(max_examples=n, deadline=None, derandomize=True, database=None,
                     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
-
-
-class _FixedRng:
-    def __init__(self, vals):
-        self.vals = list(vals)
-
-    def uniform(self, a, b):
-        return self.vals.pop(0)
 
 
 # --------------------------------------------------- I1 time_holdout / NaN t
@@ -245,81 +237,6 @@ def check_worst_frames_topn_property() -> None:
     prop()
 
 
-# ------------------------------------------------ I6 photometric_jitter
-
-def check_jitter_shape_dtype_range() -> None:
-    rng = np.random.RandomState(0)
-    for dt in (np.uint8, np.float32):
-        img = (rng.rand(12, 16, 3) * (255 if dt == np.uint8 else 1)).astype(dt)
-        out = photometric_jitter(img, np.random.RandomState(1))
-        assert out.shape == img.shape and out.dtype == img.dtype
-        assert out.min() >= 0 and out.max() <= (255 if dt == np.uint8 else 1)
-
-
-def check_jitter_identity_params_are_identity_on_uint8() -> None:
-    img = np.arange(256, dtype=np.uint8).reshape(16, 16, 1)
-    out = photometric_jitter(img, _FixedRng([0.0, 1.0, 1.0]))
-    bad = np.flatnonzero(out.astype(int) - img.astype(int))
-    assert bad.size == 0, f"changed {bad.size}/256: {img.ravel()[bad[:5]].tolist()} -> {out.ravel()[bad[:5]].tolist()}"
-    f = np.linspace(0, 1, 64, dtype=np.float32).reshape(8, 8, 1)
-    assert np.allclose(photometric_jitter(f, _FixedRng([0.0, 1.0, 1.0])), f, atol=1e-6)
-
-
-def check_jitter_uint8_rounds_to_nearest() -> None:
-    img = np.full((2, 2, 1), 100, np.uint8)
-    up = photometric_jitter(img, _FixedRng([0.55 / 255.0, 1.0, 1.0]))  # +0.55 DN: nearest is 101
-    down = photometric_jitter(img, _FixedRng([0.45 / 255.0, 1.0, 1.0]))  # +0.45 DN: nearest is 100
-    assert int(up.min()) == int(up.max()) == 101 and int(down.min()) == int(down.max()) == 100, (up.ravel(), down.ravel())
-
-
-def check_jitter_dark_uint8_frame_is_still_0_255() -> None:
-    img = np.ones((4, 4, 3), np.uint8)  # max == 1: was misread as a [0, 1] float frame
-    out = photometric_jitter(img, _FixedRng([0.08, 1.0, 1.0]))
-    assert out.dtype == np.uint8 and int(out.max()) >= 20, int(out.max())  # +0.08 of 255 is ~20 DN
-    black = np.zeros((4, 4, 3), np.uint8)  # an all-black frame: brightness +0.08 must still lift it
-    assert int(photometric_jitter(black, _FixedRng([0.08, 1.0, 1.0])).max()) >= 20
-
-
-def check_jitter_float_0_255_frame_keeps_its_scale() -> None:
-    f = (np.arange(64, dtype=np.float32) * 4.0).reshape(8, 8, 1)  # a float frame in 0..252
-    out = photometric_jitter(f, _FixedRng([0.0, 1.0, 1.0]))
-    assert np.allclose(out, f, atol=1e-3), (out.max(), f.max())
-
-
-def check_jitter_float_frame_scale_guess_boundary() -> None:
-    f = np.full((2, 2, 1), 2.0, np.float32)  # max 2.0 > 1.5: a 0..255 float frame, +0.08 -> about +20
-    out = photometric_jitter(f, _FixedRng([0.08, 1.0, 1.0]))
-    assert float(out.max()) > 20.0, float(out.max())
-    g = np.full((2, 2, 1), 1.0, np.float32)  # max 1.0 <= 1.5: a [0, 1] float frame, clipped to 1
-    assert float(photometric_jitter(g, _FixedRng([0.08, 1.0, 1.0])).max()) <= 1.0
-
-
-def check_jitter_uint8_monotone_and_bounded_property() -> None:
-    if given is None:
-        skip_check("jitter_property", "hypothesis not installed (dev-only dep; CI installs it)")
-        return
-
-    @_settings(150)
-    @given(st.integers(0, 255), st.floats(-0.08, 0.08), st.floats(0.85, 1.15), st.floats(0.8, 1.2))
-    def prop(v, b, c, g):
-        a = np.full((2, 2, 3), v, np.uint8)
-        out = photometric_jitter(a, _FixedRng([b, c, g]))
-        assert out.dtype == np.uint8 and out.shape == a.shape and len(set(out.ravel().tolist())) == 1
-        # brightness 0 / contrast 1 / gamma 1 round-trips every level
-        assert int(photometric_jitter(a, _FixedRng([0.0, 1.0, 1.0])).max()) == v
-
-    prop()
-
-    @_settings(100)
-    @given(st.floats(-0.08, 0.08), st.floats(0.85, 1.15), st.floats(0.8, 1.2))
-    def mono(b, c, g):  # the jitter is a monotone map of the grey level
-        ramp = np.arange(256, dtype=np.uint8).reshape(1, 256, 1)
-        out = photometric_jitter(ramp, _FixedRng([b, c, g])).ravel().astype(int)
-        assert (np.diff(out) >= 0).all()
-
-    mono()
-
-
 # ------------------------------------------- I7 lane_head_eval valid mask
 
 class _Res:
@@ -406,9 +323,6 @@ CHECKS = [
     check_score_centers_properties,
     check_worst_frames_nan_loss_is_refused_and_counted, check_worst_frames_dump_reports_nan_count,
     check_worst_frames_topn_property,
-    check_jitter_shape_dtype_range, check_jitter_identity_params_are_identity_on_uint8,
-    check_jitter_uint8_rounds_to_nearest, check_jitter_dark_uint8_frame_is_still_0_255, check_jitter_float_0_255_frame_keeps_its_scale, check_jitter_float_frame_scale_guess_boundary,
-    check_jitter_uint8_monotone_and_bounded_property,
     check_lane_head_eval_respects_valid_mask, check_lane_head_eval_without_a_mask_is_unchanged,
     check_lane_head_eval_mask_property, check_pack_lane_gt_properties,
 ]

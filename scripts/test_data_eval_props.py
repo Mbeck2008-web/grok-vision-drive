@@ -263,13 +263,12 @@ def check_lane_head_eval_respects_valid_mask() -> None:
     valid[[0, 12, 13]] = 1.0
     assert _lh({"lane_gt": np.zeros(LANE_GT_DIM), "lane_gt_valid": valid})["n_boundaries"] == 0
     # A mask shorter than the vector is malformed: the whole sample is dropped,
-    # the same policy as lane_vs_hough_eval._gt_arrays (which returns None).
+    # the same policy as the Hough grader's _gt_arrays (which returns None). That side is pinned in the
+    # Hough grader's own test (check_short_mask_drop_matches_lane_head_eval), kept there so its live-path
+    # guard's allowlist stays unchanged.
     assert _lh({"lane_gt": np.zeros(LANE_GT_DIM), "lane_gt_valid": [1.0]})["n_boundaries"] == 0
     assert _lh({"lane_gt": np.zeros(LANE_GT_DIM), "lane_gt_valid": [1.0, 1.0]})["n_boundaries"] == 0
     assert _lh({"lane_gt": np.zeros(LANE_GT_DIM), "lane_gt_valid": np.ones(LANE_GT_DIM - 1)})["n_boundaries"] == 0
-    from python.debug import lane_vs_hough_eval as _lvh
-    for short in ([1.0], [1.0, 1.0], np.ones(LANE_GT_DIM - 1)):
-        assert _lvh._gt_arrays({"lane_gt": np.zeros(LANE_GT_DIM), "lane_gt_valid": short}) is None
 
 
 def check_lane_head_eval_without_a_mask_is_unchanged() -> None:

@@ -690,29 +690,48 @@ def check_r4_registry_add_is_atomic(tmp: Path) -> None:
 
 
 def check_r5_validate_never_raises() -> None:
-    from python.collect.scenario_gen import BOUNDS, validate
+    from python.collect.scenario_gen import validate
 
     base = _first("cut_in")
-    inputs = [None, 1, "x", [], [base], {}, {"family": None}, {"family": []}, {"family": {}}]
+    inputs = [(("whole",), x) for x in (None, 1, "x", [], [base], {}, {"family": None}, {"family": []}, {"family": {}})]
+    junks = (None, 1, "s", [], [None], [1], {}, 2.5, True, float("nan"), float("inf"))
     for key in ("ego", "actors", "weather", "map", "traffic", "tod_h", "spawn_kind", "schema"):
-        for junk in (None, 1, "s", [], [None], [1], {}, 2.5, True, float("nan"), float("inf")):
+        for junk in junks:
             sc = copy.deepcopy(base)
             sc[key] = junk
-            inputs.append(sc)
-    for junk in (None, 1, "s", [], {}, [None], float("nan"), True):
-        for actors in ([junk], [dict(base["actors"][0], **{k: junk}) for k in base["actors"][0]]):
+            inputs.append(((key,), sc))
+    for junk in junks:
+        sc = copy.deepcopy(base)
+        sc["actors"] = [junk]
+        inputs.append((("actors", "[junk]"), sc))
+        for k in base["actors"][0]:
             sc = copy.deepcopy(base)
-            sc["actors"] = actors
-            inputs.append(sc)
+            sc["actors"][0][k] = junk
+            inputs.append((("actors", k), sc))
         for k in base["ego"]:
             sc = copy.deepcopy(base)
             sc["ego"][k] = junk
-            inputs.append(sc)
-    for sc in inputs:
-        out = validate(sc, maps=MAPS, max_traffic=6, geometry=True)
-        assert isinstance(out, list) and out, f"validate({sc!r:.80}) -> {out!r}"
-    assert BOUNDS
-    print(f"R5: validate returned a non-empty problem list for {len(inputs)} malformed inputs and never raised")
+            inputs.append((("ego", k), sc))
+    empties = set()
+    for where, sc in inputs:
+        out = validate(sc, maps=MAPS, max_traffic=6, geometry=True)  # must return, never raise
+        assert isinstance(out, list), (where, out)
+        if not out:
+            val = sc if where == ("whole",) else _lookup_path(sc, where)
+            empties.add((where, repr(val)))
+    # the only junk values that are legal values for their field (a clock hour, a null spawn kind on a non-deck map, ...)
+    legal = {(("tod_h",), "1"), (("tod_h",), "2.5"), (("spawn_kind",), "None"), (("schema",), "1"), (("actors", "side"), "1"),
+             (("ego", "route_t_s"), "1"), (("ego", "speed_change_t_s"), "1"), (("ego", "route_t_s"), "2.5"),
+             (("ego", "speed_change_t_s"), "2.5"), (("actors", "trigger_t_s"), "2.5"), (("actors", "maneuver_s"), "2.5")}
+    assert empties == legal, f"malformed input that validated clean: {sorted(empties - legal)}; legal values rejected: {sorted(legal - empties)}"
+    print(f"R5: validate returned a list for {len(inputs)} malformed inputs (never raised); only the {len(legal)} legal values came back clean")
+
+
+def _lookup_path(sc, where):
+    if where[0] == "actors":
+        item = sc["actors"][0]
+        return item if where[1] == "[junk]" else item[where[1]]
+    return sc[where[0]] if len(where) == 1 else sc[where[0]][where[1]]
 
 
 def check_validate_strict_types_and_grid() -> None:

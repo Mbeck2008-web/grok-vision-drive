@@ -463,7 +463,9 @@ def write_scenario(clip: Path | str, scenario: Mapping[str, Any], *, seed: int, 
     return path
 
 
-def write_scenario_coverage(session: Path | str, registry: "_sg.Registry", maps: Iterable[str]) -> Path:
+def write_scenario_coverage(
+    session: Path | str, registry: "_sg.Registry", maps: Iterable[str], max_traffic: int = _sg.TRAFFIC_MAX
+) -> Path:
     """``scenario_coverage.json`` in the session folder: the cumulative coverage table at this moment."""
     path = Path(session) / SCENARIO_COVERAGE_FILE
     tmp = path.with_suffix(".json.tmp")
@@ -473,7 +475,7 @@ def write_scenario_coverage(session: Path | str, registry: "_sg.Registry", maps:
         "accepted": registry.accepted,
         "rejected_duplicates": registry.rejected,
         "coverage": {f: dict(sorted(b.items())) for f, b in sorted(registry.coverage.items())},
-        "report": registry.report(tuple(maps)),
+        "report": registry.report(tuple(maps), max_traffic),
     }
     tmp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
     tmp.replace(path)
@@ -975,6 +977,7 @@ def run_clips(
             payload["scenario_gen"] = {
                 "seed": scenario_gen.seed,
                 "families": list(scenario_gen.families),
+                "skipped_families": list(scenario_gen.skipped_families),
                 "max_traffic": scenario_gen.max_traffic,
                 "registry": str(scenario_registry.path),
             }
@@ -1003,6 +1006,9 @@ def run_clips(
             break
         if scenario_gen is not None:
             scenario = scenario_gen.next(index, scenario_registry)
+            problems = _sg.validate(scenario, maps=scenario_gen.maps, max_traffic=scenario_gen.max_traffic, geometry=True)
+            if problems:  # validate before planning: an invalid scenario never reaches the registry, a clip folder or the collector
+                raise ValueError(f"scenario for clip {index} is invalid: {problems}")
             scenario_registry.add(scenario)
             scenario_registry.save()
             plan = scenario_clip_plan(scenario, index, scenario_gen.seed)
@@ -1019,7 +1025,7 @@ def run_clips(
         clip = new_clip_dir(session, plan)
         if scenario is not None:
             write_scenario(clip, scenario, seed=scenario_gen.seed, index=index)
-            write_scenario_coverage(session, scenario_registry, maps)
+            write_scenario_coverage(session, scenario_registry, scenario_gen.maps, scenario_gen.max_traffic)
         route = plan_route(plan)
         route_file = write_route_plan(session, clip, route) if route is not None else None
         argv = clip_argv(plan, clip, chase=chase, extra=extra, route_plan=route_file)

@@ -238,6 +238,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--scenario-gen replaces --edge-cases; pass one or the other")
         if args.max_traffic > TRAFFIC_MAX:
             parser.error(f"--scenario-gen supports --max-traffic up to {TRAFFIC_MAX}")
+        try:
+            args.scenario_generator = ScenarioGenerator(
+                args.seed, args.maps, families=args.scenario_families or SCENARIO_FAMILIES,
+                max_traffic=args.max_traffic, min_s=args.min_s, max_s=args.max_s,
+            )
+        except ValueError as exc:
+            parser.error(f"--scenario-gen: {exc}")
+        if args.scenario_generator.skipped_families:
+            print(f"--scenario-gen: skipping {', '.join(args.scenario_generator.skipped_families)} "
+                  f"(needs more traffic cars than --max-traffic {args.max_traffic})", file=sys.stderr)
     if args.stop_file is None:
         args.stop_file = args.out / "STOP"
     elif not str(args.stop_file).strip():
@@ -269,12 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         del plan, qc
         return watchdog.after_clip(clip, exit_code=code)
 
-    scenario_gen = None
-    if args.scenario_gen:
-        scenario_gen = ScenarioGenerator(
-            args.seed, args.maps, families=args.scenario_families or SCENARIO_FAMILIES,
-            max_traffic=args.max_traffic, min_s=args.min_s, max_s=args.max_s,
-        )
+    scenario_gen = args.scenario_generator if args.scenario_gen else None
     session = run_clips(
         args.out,
         clips=args.clips,

@@ -79,7 +79,7 @@ def mode_of(b, cid="main"):
 
 # ---------------------------------------------------------------- Q: off-grid depth (hypothesis)
 print("codec:", HY.__name__)
-@given(st.lists(st.one_of(st.floats(2.5, 655.0), st.floats(0.0, 655.0).map(lambda x: round(x, 2) + 0.005)), min_size=1, max_size=24))
+@given(st.lists(st.one_of(st.floats(2.5, 655.0), st.floats(0.01, 655.0).map(lambda x: round(x, 2) + 0.005)), min_size=1, max_size=24))
 @S(300)
 def prop_q_offgrid(vals):
     d = scene(vals); items, b, o, ref = roundtrip(d)
@@ -92,12 +92,12 @@ def run_prop(name, fn):
 
 run_prop("Q1 off-grid + near-tie depth in [2.5,655] m: planar err <= 0.005 (+1e-12)", prop_q_offgrid)
 
-@given(st.lists(st.floats(0.005, 2.5), min_size=1, max_size=24))
+@given(st.lists(st.floats(0.0050001, 2.5), min_size=1, max_size=24))
 @S(150)
 def prop_q_low(vals):
     d = scene(vals); items, b, o, ref = roundtrip(d)
     assert np.nanmax(np.abs(grid_depth(d, o) - d)) <= 0.005 + 1e-12, vals
-run_prop("Q2 depth in [0.005,2.5] m: planar err <= 0.005 (floor not engaged)", prop_q_low)
+run_prop("Q2 depth in (0.005,2.5] m: planar err <= 0.005 (v2: raw <= 0.005 m is a sentinel, see S1)", prop_q_low)
 
 # on-grid recorded-like input
 @given(st.lists(st.integers(1, 65535), min_size=1, max_size=24))
@@ -250,6 +250,59 @@ for lo, hi, nm in ((2.5, 10, "<10 m"), (10, 50, "10-50 m"), (50, 600, ">=50 m"))
         check(f"FT2 foot bucket {nm} f={f}: max rel <= 4.9e-4 and min foot >= f16 normal min 6.1e-5", bool(rel.max() <= 4.9e-4 and o["foot"].min() >= F16_NORMAL_MIN))
 d = scene([0.1] * 8 + [0.5] * 8 + [3.0] * 8); items, b, o, ref = roundtrip(d, f=635.0)
 check("FT3 narrow cam, depth >= 0.1 m: min decoded foot in f16 normal range", bool(o["foot"].min() >= F16_NORMAL_MIN), f"min {o['foot'].min():.3e}")
+
+# ---------------------------------------------------------------- v2 (ruling 12-08): sentinel path + u32 escapes. Pass on d310013, NOT on fb8fc3a.
+def n_rows(depth, f=400.0, keep=None):
+    items, b, o, ref = roundtrip(depth, f=f, keep=keep); return o["pts"].shape[0], o, b
+
+@given(st.lists(st.one_of(st.floats(1e-300, 0.005), st.sampled_from([0.005, 0.0049999999, 0.004999, 1e-9, 5e-324])), min_size=1, max_size=24))
+@S(120)
+def prop_s1(vals):
+    n, o, b = n_rows(scene(vals))
+    assert n == 24 * 32 - len(vals), (n, vals)             # every raw depth <= 0.005 m (rint == 0 cm) is dropped, none aliased
+    assert bool((o["pts"][:, 1] >= 0.01 - 1e-12).all()), float(o["pts"][:, 1].min())
+run_prop("S1 raw depth in (0,0.005] m (rint -> 0 cm): sentinel, never decoded, no 1 cm floor", prop_s1)
+
+@given(st.lists(st.one_of(st.floats(U32_MAX_M + 0.006, 1e300), st.sampled_from([U32_MAX_M + 0.01, 1e8, 9.3e16, 1e17, 1.7e308])), min_size=1, max_size=24))
+@S(120)
+def prop_s2(vals):
+    n, o, b = n_rows(scene(vals))
+    assert n == 24 * 32 - len(vals), (n, vals)             # above u32 cm max (or int64-overflow): dropped, never aliased to a small depth
+    assert bool((np.abs(o["pts"][:, 1] - 20.0) <= 0.005).all())
+run_prop("S2 raw depth > u32 max 42,949,672.95 m (incl. int64-overflow range): sentinel, never decoded", prop_s2)
+n, o, b = n_rows(np.full((24, 32), 9.3e16))
+check("S2b all-pixels 9.3e16 m frame: no cam, pts (0,3)", n == 0 and o["pts"].shape == (0, 3) and len(b["cams"]) == 0, f"pts {o['pts'].shape}")
+
+# f=1e4 px so the raw foot (<= 6*depth/f) stays inside f16 up to the u32 max; larger-foot pixels are C6 sentinels (S3), not E-property failures
+@given(st.lists(st.integers(65536, (1 << 32) - 1), min_size=1, max_size=24))
+@S(300)
+def prop_e5(cms):
+    vals = np.array(cms) / 100.0
+    n, o, b = n_rows(scene(vals), f=1e4)
+    assert n == 768
+    got = o["pts"][12 * 32:12 * 32 + len(vals), 1]
+    assert np.max(np.abs(got - vals)) <= 8 * np.spacing(vals.max()), float(np.max(np.abs(got - vals)))
+    if "depth" in o:
+        assert np.array_equal(o["depth"][12 * 32:12 * 32 + len(vals)], np.rint(vals * 100) / 100.0) or np.max(np.abs(o["depth"][12*32:12*32+len(vals)] - vals)) <= 8 * np.spacing(vals.max())
+run_prop("E5 on-grid escapes 655.36 .. 42,949,672.95 m (escapes<=kept/8): decode exact in the real f64 output (err <= 8 ulp of depth)", prop_e5)
+
+@given(st.lists(st.floats(655.36, 4.2e7), min_size=1, max_size=24))
+@S(300)
+def prop_e6(vals):
+    vals = np.array(vals); n, o, b = n_rows(scene(vals), f=1e4)
+    got = o["pts"][12 * 32:12 * 32 + len(vals), 1] if n == 768 else None
+    assert got is not None, n
+    assert np.max(np.abs(got - vals) - 8 * np.spacing(vals)) <= 0.005, float(np.max(np.abs(got - vals)))
+run_prop("E6 OFF-grid escapes 655.36 .. 4.2e7 m: planar err <= 0.005 (no double rounding) + 8 ulp", prop_e6)
+for tag, v in (("2^17 m", 131072.0), ("150 km", 150000.0), ("167,772.15", U24_MAX_M), ("167,772.16", U24_MAX_M + 0.01), ("1e6", 1e6), ("u32 max exact", U32_MAX_M)):
+    n, o, b = n_rows(scene([v]), f=1e4)
+    check(f"E7 injected {tag} ({v!r}) round-trips within 0.5 cm in real f64 output", n == 768 and abs(o["pts"][12 * 32, 1] - v) <= 0.005 and o["pts"].dtype == np.float64, f"got {o['pts'][12*32,1]!r}")
+
+# C6: foot overflow -> sentinel, never inf, never clamped
+for f_, v in ((92.0, 6.0e6), (92.0, 1e7), (400.0, 2.7e7), (635.0, 4.2e7), (635.0, U32_MAX_M)):
+    d = scene([v]); n, o, b = n_rows(d, f=f_)
+    rf = None
+    check(f"S3 foot overflow f={f_:g} depth {v:g}: all decoded feet finite and < 65504 (no inf, no clamp)", bool(np.isfinite(o["foot"]).all() and (o["foot"] < 65504).all()), f"rows {n}, max foot {o['foot'].max():.4g}")
 
 print(f"\nchecks {len(res)}, fails {sum(not r for r in res)}")
 sys.exit(1 if not all(res) else 0)

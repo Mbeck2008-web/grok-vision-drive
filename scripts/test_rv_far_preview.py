@@ -156,7 +156,7 @@ def main() -> None:
         assert chase.pos == (0.0, -14.0, 7.0) and math.isclose(math.degrees(math.asin(chase.fwd[2])), -11.0, abs_tol=1e-9)
         assert chase.far_m >= 1e5 and chase.width == 960 and chase.height == 540
         args = P.parse_args(["--clip", "x", "--out", "y", "--start", "0"])
-        assert args.mask == "all" and args.ribbon == "green" and args.fps == 10.0
+        assert args.mask == "all" and args.ribbon == "green" and args.fps is None  # MP4 plays at the target fps unless --fps is given
         assert P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--ribbon", "ice"]).ribbon == "ice"
         assert P.STYLE == "photo"
 
@@ -248,8 +248,8 @@ def main() -> None:
         tt = 100.0 + 0.12 * np.arange(300)
         sel = P.select_ticks(tt, 0, 300, 2.0)
         gaps = np.diff(tt[sel])
-        assert sel[0] == 0 and 0.48 <= gaps.min() and gaps.max() <= 1.0 and 1.9 < P.output_fps(tt, sel) <= 2.1, (gaps.min(), gaps.max())
-        assert abs(len(sel) - 36 / 0.5) <= 2, "about 2 frames per recorded second at the default target"
+        assert sel[0] == 0 and 0.48 - 1e-6 <= gaps.min() and gaps.max() <= 0.5 + 1e-9 and 2.0 - 1e-9 <= P.output_fps(tt, sel) <= 2.2, (gaps.min(), gaps.max())
+        assert abs(len(sel) - 36 / 0.48) <= 3, "about 2 frames per recorded second at the default target"
         for tgt in (0.2, 0.5, 0.99):  # a target below the floor is clamped to it: still >= 1 frame per recorded second
             sel_f = P.select_ticks(tt, 0, 300, tgt)
             assert np.diff(tt[sel_f]).max() <= 1.0 + 1e-9 and P.output_fps(tt, sel_f) >= 1.0 - 1e-9, tgt

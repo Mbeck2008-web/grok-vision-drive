@@ -20,7 +20,7 @@ only, labels every frame "GT DEPTH PREVIEW", and is not part of any live path. L
 placeholder until a depth head is exported (docs/specs/reality_view_3dgs.md step 0).
 
   python3 scripts/rv_far_preview.py --clip <clip dir> --out <dir> --start 600 --frames 100 \
-      --stills 0,50,99 --mask all --fps 10 [--ribbon green|ice] [--ribbon-check]
+      --stills 0,50,99 --mask all --target-fps 2 [--ribbon green|ice] [--ribbon-check]
 """
 from __future__ import annotations
 
@@ -64,6 +64,8 @@ STRIDE = 1  # every pixel; a stride would drop pixels while the budget below is 
 POINT_BUDGET = 6_000_000
 MEMORY_WARMUP_TICKS = 12
 HOLE_FILL_PX = 9
+DEFAULT_TARGET_FPS = 2.0  # output frames per RECORDED second (Michael 11:18 PM: 1-2 fps is enough, spend on quality)
+MIN_OUTPUT_FPS = 1.0  # floor: never fewer than 1 output frame per recorded second
 
 
 def sem_ids(clip: Path) -> dict[str, int]:
@@ -560,11 +562,14 @@ def parse_args(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--start", type=int, required=True)
     ap.add_argument("--frames", type=int, default=100)
-    ap.add_argument("--stills", default="0")
+    ap.add_argument("--stills", default="0", help="recorded-tick offsets from --start that are always rendered and saved as stills")
     ap.add_argument("--mask", choices=("all", "road"), default="all")
     ap.add_argument("--ribbon", choices=tuple(F.RIBBON_STYLES), default=F.DEFAULT_RIBBON_STYLE)
     ap.add_argument("--ribbon-check", action="store_true", help="write ribbon-in-source-cam overlays for the stills")
-    ap.add_argument("--fps", type=float, default=10.0)
+    ap.add_argument("--fps", type=float, default=None, help="MP4 playback rate (default: --target-fps = real time)")
+    ap.add_argument("--target-fps", type=float, default=DEFAULT_TARGET_FPS,
+                    help="output frames per RECORDED second (renders every Nth recorded frame; the memory ingests all; "
+                         f"never below {MIN_OUTPUT_FPS:g})")
     ap.add_argument("--width", type=int, default=960, help="output frame width (not the input density)")
     ap.add_argument("--height", type=int, default=540, help="output frame height")
     ap.add_argument("--stride", type=int, default=STRIDE, help="input pixel stride per camera (1 = every pixel)")
@@ -580,11 +585,45 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
+def select_ticks(t, start: int, end: int, target_fps: float = DEFAULT_TARGET_FPS,
+                 floor_fps: float = MIN_OUTPUT_FPS, force=()) -> list[int]:
+    """Recorded ticks to render, in [start, end): every Nth frame so that output runs at ``target_fps``.
+
+    Cadence is in recorded time, not wall time. The output rate is >= ``target_fps`` (every Nth recorded frame, N the
+    largest that keeps the gap within the interval). A target below ``floor_fps`` is clamped to it, so the output keeps
+    at least one frame per recorded second (provided the recording itself has a tick at least that often).
+    ``force`` ticks are always rendered. The memory ingests every tick regardless (see ``main``).
+    """
+    if not (target_fps > 0 and floor_fps > 0):
+        raise ValueError("target_fps and floor_fps must be positive")
+    interval = min(1.0 / target_fps, 1.0 / floor_fps)
+    forced = {int(k) for k in force}
+    sel = [start]
+    last = start
+    for k in range(start + 1, end):
+        # take the LAST tick that is still within the interval of the previous output frame, so the output
+        # rate is >= the target (every Nth recorded frame with N = floor(tick rate / target))
+        due = t[k] - t[last] >= interval - 1e-9
+        late = k + 1 < end and t[k + 1] - t[last] > interval + 1e-9
+        if due or late or k in forced:
+            sel.append(k)
+            last = k
+    return sel
+
+
+def output_fps(t, sel: list[int]) -> float:
+    """Worst-case output rate in frames per recorded second (1 / the longest gap between output frames)."""
+    if len(sel) < 2:
+        return float("inf")
+    return float(1.0 / max(np.diff(np.asarray(t, np.float64)[sel])))
+
+
 def _median(xs):
     return float(np.median(xs)) if len(xs) else 0.0
 
 
-def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: float, enh: Enhance | None) -> dict:
+def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: float, enh: Enhance | None,
+              cadence: dict | None = None) -> dict:
     """Per-run summary.json: points, density, layer tags (count and %), memory age, RSS, timing with box load."""
     f = metrics
     s = {
@@ -600,6 +639,14 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
         "box_load_1min_median_per_frame": _median([m.get("box_load_1min", 0.0) for m in f]),
         "peak_rss_mb": _peak_rss_mb(),
     }
+    if cadence is not None:
+        s.update(cadence)
+        wall = [m["wall_s"] for m in f if "wall_s" in m]
+        s["wall_s_per_frame_median"] = _median(wall)
+        s["achieved_fps_wall"] = round(len(f) / max(cadence["wall_total_s"], 1e-9), 4)
+        s["realtime_factor_wall"] = round((clip.t[f[-1]["i"]] - clip.t[f[0]["i"]]) / max(cadence["wall_total_s"], 1e-9), 4)
+        s["fps_note"] = ("cadence is per RECORDED second; achieved_fps_wall is measured on this box CPU at the stated load, "
+                         "so it is contaminated when the load is high")
     if enh is not None and "px_total" in f[0]:
         tot = f[0]["px_total"]
         for key in ("observed", "retex", "hole", "memory", "sky", "shadow", "unfilled"):
@@ -634,16 +681,40 @@ def main(argv=None) -> None:
     load_start = os.getloadavg()[0]
     if enh is not None and enh.memory is not None:
         warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road)
+    if a.fps is None:
+        a.fps = a.target_fps
     stills = {int(s) for s in a.stills.split(",") if s.strip()}
     end = min(len(clip.rows), a.start + a.frames)
     drive_s = clip.t[end - 1] - clip.t[a.start]
-    playback = drive_s / max((end - a.start) / a.fps, 1e-9)
+    still_ticks = {a.start + k for k in stills}
+    sel = select_ticks(clip.t, a.start, end, a.target_fps, force=still_ticks)
+    selset = set(sel)
+    playback = drive_s / max(len(sel) / a.fps, 1e-9)
     metrics, checks = [], {}
-    for n, i in enumerate(range(a.start, end)):
+    ingested = 0
+    pending_ingest_s = 0.0
+    wall0 = time.time()
+    for i in range(a.start, end):
+        if i not in selset:
+            # not rendered, but the world memory still ingests this recorded frame
+            if enh is not None and enh.memory is not None:
+                t_in = time.time()
+                cloud, _ = gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget)
+                update_memory(enh, clip, i, cloud)
+                pending_ingest_s += time.time() - t_in
+                ingested += 1
+            continue
+        n = len(metrics)
+        t_f = time.time()
         img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback, enh=enh,
                              stride=a.stride, budget=a.point_budget)
+        if enh is not None and enh.memory is not None:
+            ingested += 1
+        m["ingest_s_before"] = round(pending_ingest_s, 2)
+        m["wall_s"] = round(time.time() - t_f + pending_ingest_s, 2)
+        pending_ingest_s = 0.0
         cv2.imwrite(str(out / "frames" / f"{n:04d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
-        if n in stills:
+        if (i - a.start) in stills:
             cv2.imwrite(str(out / f"still_tick{i:05d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
             if a.ribbon_check:
                 panel, fr = ribbon_check_image(clip, i, road, a.ribbon)
@@ -653,9 +724,16 @@ def main(argv=None) -> None:
                 checks[str(i)] = fr
         metrics.append(m)
         print(json.dumps(m), flush=True)
+    cadence = {
+        "target_fps": a.target_fps, "min_output_fps_floor": MIN_OUTPUT_FPS, "recorded_ticks_in_window": end - a.start,
+        "output_frames": len(sel), "ticks_ingested_into_memory": ingested,
+        "min_output_fps_recorded": round(output_fps(clip.t, sel), 4),
+        "max_gap_recorded_s": round(float(np.diff(clip.t[sel]).max()), 4) if len(sel) > 1 else 0.0,
+        "wall_total_s": round(time.time() - wall0, 2),
+    }
     (out / "metrics.json").write_text(json.dumps({
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
-        "ribbon_style": a.ribbon, "fps": a.fps, "stride": a.stride, "point_budget": a.point_budget,
+        "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
         "width": a.width, "height": a.height, "legacy": bool(a.legacy),
         "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
                                             "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
@@ -663,7 +741,7 @@ def main(argv=None) -> None:
         "ref_source": clip.ref_src, "chase": {"pos": FAR_CHASE_POS_M, "pitch": FAR_CHASE_PITCH_DEG, "vfov": FAR_CHASE_FOV_V_DEG,
                                               "far_m": chase.far_m},
         "ribbon_vs_sem_in_source_cams": checks, "frames": metrics}, indent=1))
-    (out / "summary.json").write_text(json.dumps(summarize(a, clip, metrics, load_start, os.getloadavg()[0], enh), indent=1))
+    (out / "summary.json").write_text(json.dumps(summarize(a, clip, metrics, load_start, os.getloadavg()[0], enh, cadence), indent=1))
     if shutil.which("ffmpeg"):
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(a.fps), "-i", str(out / "frames" / "%04d.png"),
                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", str(out / "rv_far.mp4")], check=True)

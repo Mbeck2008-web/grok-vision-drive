@@ -215,6 +215,7 @@ def main() -> None:
         assert math.isclose(m["max_planar_depth_m"], 155.0, abs_tol=0.05), m["max_planar_depth_m"]
         assert m["max_ray_dist_m"] > m["max_planar_depth_m"] and m["max_ray_dist_m"] < 2.5 * m["max_planar_depth_m"]
         assert m["max_point_dist_xy_m"] <= m["max_ray_dist_m"] + 1e-6 and m["max_point_dist_m"] == m["max_point_dist_xy_m"]
+        assert m["max_ray_dist_m"] > m["max_point_dist_xy_m"], "ray (3D) must exceed the ground-plane xy distance for an elevated farthest point"
         out = tmp / "out"
         P.main(["--clip", str(clip_dir), "--out", str(out), "--start", "2", "--frames", "2", "--stills", "0,1",
                 "--fps", "10", "--width", "320", "--height", "180", "--ribbon-check"])
@@ -303,6 +304,7 @@ def main() -> None:
         for tgt in (0.2, 0.5, 0.99):  # a target below the floor is clamped to it: still >= 1 frame per recorded second
             sel_f = P.select_ticks(tt, 0, 300, tgt)
             assert np.diff(tt[sel_f]).max() <= 1.0 + 1e-9 and P.output_fps(tt, sel_f) >= 1.0 - 1e-9, tgt
+            assert abs(P.output_fps(np.array([0.0, 0.5, 2.0]), [0, 1, 2]) - 1.0 / 1.5) < 1e-9, "output_fps is 1 / the LONGEST gap"
         assert P.select_ticks(tt, 0, 300, 1000.0) == list(range(300)), "a high target renders every recorded frame"
         jit = 100.0 + np.cumsum(np.random.default_rng(1).uniform(0.05, 0.45, 300))
         for tgt in (1.0, 2.0, 5.0, 0.3):

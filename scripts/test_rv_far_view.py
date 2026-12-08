@@ -696,7 +696,7 @@ def check_memory_fills_only_unobserved() -> None:
     chase = C.chase_pose_preset("far", 160, 90)
     h, w = chase.height, chase.width
     g, gc = _mem_ground(x0=-6.0, x1=6.0, y0=0.0, y1=40.0, step=0.1, colour=(10, 220, 30))
-    foot = np.full(len(g), 0.25)
+    foot = np.full(len(g), 0.01)  # real source-pixel scale (cm), not a 0.25 m footprint that hides the voxel gaps
     age = np.full(len(g), 2.5)
     obs = np.zeros((h, w), bool)
     obs[:, : w // 2] = True                                  # the left half is fresh geometry
@@ -719,6 +719,52 @@ def check_memory_fills_only_unobserved() -> None:
     # empty memory
     l3 = F.render_memory(np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty(0), np.empty(0), chase, obs)
     assert l3.point_count == 0 and not F.fill_unobserved(img, obs, l3)[1].any()
+
+
+def _ground_hit_xy(chase) -> np.ndarray:
+    """Ground-plane (z = 0) hit point (x, y) of every chase pixel; NaN where the ray misses the ground."""
+    dirs = F.chase_ray_dirs(chase)
+    dz = dirs[..., 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(dz < -1e-6, (0.0 - chase.pos[2]) / dz, np.nan)
+    return np.stack([chase.pos[0] + t * dirs[..., 0], chase.pos[1] + t * dirs[..., 1]], axis=-1)
+
+
+def check_memory_footprint_covers_voxel_pitch_under_ego() -> None:
+    """Skeptic Minor (PR #323 @97b6201): memory stores one point per 0.1 m voxel but kept the source pixel's
+    cm-scale footprint, so voxel-pitch gaps were painted as the "never seen" shadow (dotted shadow under the ego).
+    A stored ground patch must render solid at the output size, and a never-stored strip must stay unfilled."""
+    chase = C.chase_pose_preset("far", 960, 540)
+    h, w = chase.height, chase.width
+    xy = _ground_hit_xy(chase)
+
+    def region(x0, x1, y0, y1):
+        return (xy[..., 0] >= x0) & (xy[..., 0] <= x1) & (xy[..., 1] >= y0) & (xy[..., 1] <= y1)
+
+    rng = np.random.default_rng(7)
+    for jitter in (False, True):
+        stored, _ = _mem_ground(x0=-5.0, x1=5.0, y0=-4.0, y1=10.0, step=0.1, colour=(90, 140, 70))
+        if jitter:  # a stored point sits anywhere inside its voxel
+            stored[:, :2] += rng.uniform(-0.049, 0.049, stored[:, :2].shape)
+        never, _ = _mem_ground(x0=6.0, x1=9.0, y0=-4.0, y1=10.0, step=0.05)  # 1 m away, never stored
+        mem = F.WorldMemory()
+        mem.add(stored, np.tile(np.array([90, 140, 70], np.uint8), (len(stored), 1)), np.full(len(stored), 0.01), 1.0)
+        pos, rgb, foot, t_seen = mem.points(1.0)
+        assert len(pos) > 1000 and float(np.max(foot)) <= 0.011, "the stored footprint is the cm-scale source footprint"
+        obs = np.zeros((h, w), bool)
+        layer = F.render_memory(pos, rgb, foot, np.full(len(pos), 2.0), chase, obs)
+        img = np.zeros((h, w, 3), np.uint8)
+        img, filled = F.fill_unobserved(img, obs, layer)
+        _, shadow = F.shadow_fill(img, filled, chase, (90, 140, 70))
+        under_ego = region(-4.0, 4.0, -3.0, 9.0)          # the ground under and around the ego, inside the patch
+        assert under_ego.sum() > 1000
+        holes = under_ego & ~filled
+        assert not holes.any(), (f"memory gaps under the ego at voxel pitch: {int(holes.sum())} px "
+                                 f"(jitter={jitter})")
+        assert not (under_ego & shadow).any(), "no 'never seen' shadow inside stored memory"
+        strip = region(6.4, 8.6, -3.0, 9.0)               # inside the never-stored strip, away from its edges
+        assert strip.sum() > 200
+        assert (strip & filled).sum() <= 0.001 * strip.sum(), "memory must not spill into a never-seen strip"
 
 
 def check_shadow_fallback_is_plain_and_local() -> None:
@@ -793,6 +839,7 @@ def main() -> None:
     check_sky_fill_never_overwrites_geometry()
     check_world_memory_excludes_vehicles_and_ages()
     check_memory_fills_only_unobserved()
+    check_memory_footprint_covers_voxel_pitch_under_ego()
     check_shadow_fallback_is_plain_and_local()
     check_default_merge_keeps_every_valid_pixel()
     print("test_rv_far_view: OK")
@@ -880,6 +927,7 @@ def test_world_memory_excludes_vehicles_and_ages() -> None:
 
 def test_memory_fills_only_unobserved() -> None:
     check_memory_fills_only_unobserved()
+    check_memory_footprint_covers_voxel_pitch_under_ego()
 
 
 def test_shadow_fallback_is_plain_and_local() -> None:

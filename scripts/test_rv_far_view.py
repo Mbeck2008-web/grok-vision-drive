@@ -18,6 +18,11 @@ AC6 No distance limit (Michael 2026-12-07 7:16 PM): points at 150 / 400 / 650 m 
     drops the sensor's no-return sentinel, and the point budget downsample is per pixel, never by
     distance (far-point share unchanged).
 AC7 Determinism: identical inputs give byte-identical output.
+AC8 Photo style default, ribbon restyled to the ansr42 planner-ribbon look (solid glowing green
+    band, fading with distance, never hidden); ice-blue stays selectable (``style="ice"``).
+AC9 All 8 rig cameras are merged and rendered (``merge_cameras``), uniform budget only, stale
+    cameras are motion-compensated by a rigid transform (``stale_transform``).
+AC10 Pins for painter order, keep-mask / label alignment, boundary constants, ribbon colours.
 """
 from __future__ import annotations
 
@@ -126,7 +131,7 @@ def check_ribbon_on_road() -> None:
     assert geo.shape[1] == 3 and geo.shape[0] > 100
     assert np.all(np.abs(geo[:, 2] - F.RIBBON_LIFT_M) < 1e-9)
     assert F.RIBBON_LIFT_M <= 0.05 and np.all(np.abs(geo[:, 0]) <= F.RIBBON_WIDTH_M / 2 + 1e-9)
-    rgb, alpha, rdepth = F.render_ribbon_layer(track, cam, scene.depth_m, scene.observed)
+    rgb, alpha, rdepth = F.render_ribbon_layer(track, cam, scene.depth_m, scene.observed, style=F.RIBBON_ICE)
     on = alpha > 0
     assert on.sum() > 200, on.sum()
     frac_on_road = float((scene.observed & on).sum()) / float(on.sum())
@@ -137,7 +142,7 @@ def check_ribbon_on_road() -> None:
     assert np.all(rgb[on].astype(int).sum(axis=1) > 0)
     # From the nose (2.4 m) the ribbon still draws over ground no camera saw (not occluded by a hole).
     nose = np.stack([np.zeros(20), np.linspace(2.4, 4.4, 20), np.zeros(20)], axis=1)
-    _, alpha_n, _ = F.render_ribbon_layer(nose, cam, scene.depth_m, scene.observed)
+    _, alpha_n, _ = F.render_ribbon_layer(nose, cam, scene.depth_m, scene.observed, style=F.RIBBON_ICE)
     assert (alpha_n > 0).sum() > 20
     # Coarse road splats at the ribbon's own height must not cut the ribbon into bands (the
     # far-road "ladder"): on an open flat road with the height buffer, >= 99% of the ribbon shows.
@@ -149,20 +154,20 @@ def check_ribbon_on_road() -> None:
         long_track = np.stack([np.zeros(200), np.linspace(4.5, 120.0, 200), np.zeros(200)], axis=1)
         geo_l = F.ribbon_samples(long_track)
         raw = F.render_splats(geo_l, np.zeros((geo_l.shape[0], 3), np.uint8), np.full(geo_l.shape[0], F.RIBBON_STEP_M * 1.5), big)
-        _, a_h, _ = F.render_ribbon_layer(long_track, big, rs.depth_m, rs.observed, scene_height_m=rs.height_m)
+        _, a_h, _ = F.render_ribbon_layer(long_track, big, rs.depth_m, rs.observed, scene_height_m=rs.height_m, style=F.RIBBON_ICE)
         shown = float((a_h > 0).sum()) / float(raw.observed.sum())
         assert shown >= 0.99, (res, shown)
     # A tall occluder (2 m high, nearer) still hides the ribbon when heights are given.
     tall_h = np.full(scene.depth_m.shape, 2.0, np.float32)
     _, alpha3, _ = F.render_ribbon_layer(track, cam, np.full(scene.depth_m.shape, 5.0, np.float32),
-                                         np.ones(scene.depth_m.shape, bool), scene_height_m=tall_h)
+                                         np.ones(scene.depth_m.shape, bool), scene_height_m=tall_h, style=F.RIBBON_ICE)
     assert alpha3.sum() == 0
     # Lifted-in-the-air ribbon must not pass as "on the road": a wall in front occludes it.
     wall = scene.depth_m.copy()
     obs = scene.observed.copy()
     wall[:, :] = 5.0
     obs[:, :] = True
-    _, alpha2, _ = F.render_ribbon_layer(track, cam, wall, obs)
+    _, alpha2, _ = F.render_ribbon_layer(track, cam, wall, obs, style=F.RIBBON_ICE)
     assert alpha2.sum() == 0, "ribbon must be depth-tested against nearer scene"
 
 
@@ -305,6 +310,267 @@ def check_ego_cut_and_motion_comp() -> None:
     assert np.allclose(out, pts @ rot.T + t)
 
 
+# ------------------------------------------------------------------ AC8-AC10 (Skeptic 723a440 + restyle)
+def _ray_pt(cam: C.CameraPose, dist: float) -> np.ndarray:
+    return np.asarray(cam.pos, np.float64) + np.asarray(cam.fwd, np.float64) * dist
+
+
+def check_painter_nearest_wins() -> None:
+    cam = C.chase_pose_preset("far", 64, 48)
+    near, far = _ray_pt(cam, 20.0), _ray_pt(cam, 40.0)
+    red, blue = np.array([255, 0, 0], np.uint8), np.array([0, 0, 255], np.uint8)
+    for order in ((0, 1), (1, 0)):
+        pts = np.stack([[near, far][k] for k in order])
+        cols = np.stack([[red, blue][k] for k in order])
+        r = F.render_splats(pts, cols, np.array([0.01, 0.01]), cam)
+        u, v = int(cam.cx), int(cam.cy)
+        assert r.observed[v, u] and tuple(r.rgb[v, u]) == (255, 0, 0), (order, r.rgb[v, u])
+        assert math.isclose(float(r.depth_m[v, u]), 20.0, rel_tol=1e-3)
+
+
+def check_keep_mask_and_label_alignment() -> None:
+    cam = C.camera_from_angles("main", (0.0, 1.2, 1.26), 0.0, -6.0, 34.0, 40, 30, near_m=0.05, far_m=F.RV_FAR_UNBOUNDED_M)
+    h, w = 30, 40
+    depth = np.full((h, w), 50.0, np.float32)
+    ys, xs = np.mgrid[0:h, 0:w]
+    labels = (ys * 1000 + xs).astype(np.int32)
+    rgb = np.zeros((h, w, 3), np.uint8)
+    rgb[..., 0] = xs
+    rgb[..., 1] = ys
+    keep = np.zeros((h, w), bool)
+    keep[5:25, 8:30] = True
+    keep[10:12, :] = False
+    for stride in (1, 2, 3):
+        view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, keep_mask=keep, stride=stride, labels=labels)
+        pts, cols, foot = F.unproject_unbounded(view)
+        lab = F.unproject_labels(view)
+        grid = np.zeros((h, w), bool)
+        grid[::stride, ::stride] = True
+        want = keep & grid
+        assert pts.shape[0] == int(want.sum()) == lab.shape[0], (stride, pts.shape, want.sum())
+        # label (row, col) and colour (col, row) written per pixel must agree with the point's own pixel
+        assert np.all(lab // 1000 == cols[:, 1]) and np.all(lab % 1000 == cols[:, 0])
+        rel = (pts - np.asarray(cam.pos)) @ cam.rotation_matrix().T
+        u = np.floor(cam.cx + cam.fx * rel[:, 0] / rel[:, 2]).astype(int)
+        v = np.floor(cam.cy - cam.fy * rel[:, 1] / rel[:, 2]).astype(int)
+        assert np.all(u == lab % 1000) and np.all(v == lab // 1000)
+        assert not np.any(want.reshape(-1)[:0])  # shape sanity
+        assert not np.any(np.isin(lab // 1000, [10, 11])), "keep_mask hole leaked"
+    n_full = F.unproject_unbounded(F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth))[0].shape[0]
+    assert n_full == h * w
+    n_s2 = F.unproject_unbounded(F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, stride=2))[0].shape[0]
+    assert n_s2 == math.ceil(h / 2) * math.ceil(w / 2)
+
+
+def check_no_minimum_range() -> None:
+    cam = C.camera_from_angles("main", (0.0, 1.2, 1.26), 0.0, 0.0, 34.0, 8, 6, near_m=0.05, far_m=F.RV_FAR_UNBOUNDED_M)
+    depth = np.full((6, 8), np.nan, np.float32)
+    depth[0, 0], depth[0, 1], depth[0, 2], depth[0, 3] = 0.3, 1.0, 1.9, 2.1
+    rgb = np.full((6, 8, 3), 90, np.uint8)
+    pts, _, _ = F.unproject_unbounded(F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth))
+    assert pts.shape[0] == 4, "close returns (< 2 m) must be kept: no range limit at either end"
+
+
+def check_ego_cut_boundaries() -> None:
+    e = 0.02
+    inside = [
+        (F.EGO_CUT_HALF_W - e, 0.0, 0.8), (-(F.EGO_CUT_HALF_W - e), 0.0, 0.8),
+        (0.0, F.EGO_CUT_Y0 + e, 0.8), (0.0, F.EGO_CUT_Y1 - e, 0.8),
+        (0.0, 0.0, F.EGO_CUT_Z0 + e), (0.0, 0.0, F.EGO_CUT_Z1 - e),
+    ]
+    outside = [
+        (F.EGO_CUT_HALF_W + e, 0.0, 0.8), (-(F.EGO_CUT_HALF_W + e), 0.0, 0.8),
+        (0.0, F.EGO_CUT_Y0 - e, 0.8), (0.0, F.EGO_CUT_Y1 + e, 0.8),
+        (0.0, 0.0, F.EGO_CUT_Z0 - e), (0.0, 0.0, F.EGO_CUT_Z1 + e),
+    ]
+    assert not F.outside_ego_body(np.array(inside)).any()
+    assert F.outside_ego_body(np.array(outside)).all()
+    # The cut stays on the car: pinned numbers (rv_ego_model box is 0.95 half width, -2.35..2.3, 1.45 high).
+    assert (F.EGO_CUT_HALF_W, F.EGO_CUT_Y0, F.EGO_CUT_Y1, F.EGO_CUT_Z0, F.EGO_CUT_Z1) == (1.05, -2.45, 2.4, 0.15, 1.6)
+    assert F.EGO_CUT_HALF_W < 1.5 and F.EGO_CUT_Y1 < 3.0
+
+
+def _flat_ribbon_scene(cam, track):
+    geo = F.ribbon_samples(track)
+    raw = F.render_splats(geo, np.zeros((geo.shape[0], 3), np.uint8), np.full(geo.shape[0], F.RIBBON_STEP_M * 1.5), cam)
+    return raw
+
+
+def check_ribbon_occlusion_boundaries() -> None:
+    cam = C.chase_pose_preset("far", W, H)
+    track = np.stack([np.zeros(100), np.linspace(4.5, 60.0, 100), np.zeros(100)], axis=1)
+    raw = _flat_ribbon_scene(cam, track)
+    obs = np.ones(raw.depth_m.shape, bool)
+    base = raw.observed.sum()
+    # depth tolerance: a scene only 1% nearer is the same surface, 20% nearer is in front.
+    for scale, hidden in ((0.99, False), (0.80, True)):
+        sd = np.where(raw.observed, raw.depth_m * scale, 50.0).astype(np.float32)
+        _, a, d = F.render_ribbon_layer(track, cam, sd, obs, style=F.RIBBON_ICE)
+        shown = int((a > 0).sum())
+        assert (shown < 0.05 * base) == hidden, (scale, shown, base)
+    # occluder height: 0.3 m above the ribbon is road texture, 0.6 m above is an object.
+    near_sd = np.where(raw.observed, raw.depth_m * 0.5, 50.0).astype(np.float32)
+    for dh, hidden in ((0.3, False), (0.6, True)):
+        hgt = np.where(raw.observed, raw.height_m + dh, 0.0).astype(np.float32)
+        _, a, d = F.render_ribbon_layer(track, cam, near_sd, obs, scene_height_m=hgt, style=F.RIBBON_ICE)
+        assert ((a > 0).sum() < 0.05 * base) == hidden, (dh, int((a > 0).sum()), base)
+    assert F.RIBBON_OCCLUDER_MIN_HEIGHT_M == 0.4 and F.RIBBON_DEPTH_TOL_REL == 0.03 and F.RIBBON_DEPTH_TOL_ABS_M == 0.3
+
+
+def check_ribbon_ice_colours_and_composite() -> None:
+    cam = C.chase_pose_preset("far", W, H)
+    track = np.stack([np.zeros(100), np.linspace(4.5, 60.0, 100), np.zeros(100)], axis=1)
+    raw = _flat_ribbon_scene(cam, track)
+    zeros_d = np.zeros(raw.depth_m.shape, np.float32)
+    rgb, a, d = F.render_ribbon_layer(track, cam, zeros_d, np.zeros(zeros_d.shape, bool), style=F.RIBBON_ICE)
+    on = a > 0
+    fill = on & (a == np.float32(F.RIBBON_FILL_ALPHA))
+    edge = on & (a == np.float32(F.RIBBON_EDGE_ALPHA))
+    assert fill.sum() > 50 and edge.sum() > 50 and (fill | edge).sum() == on.sum()
+    assert np.all(rgb[fill] == np.array(F.ICE_FILL_RGB, np.uint8)) and np.all(rgb[edge] == np.array(F.ICE_EDGE_RGB, np.uint8))
+    assert F.ICE_FILL_RGB[2] > F.ICE_FILL_RGB[0] and F.ICE_EDGE_RGB[2] >= F.ICE_EDGE_RGB[1] >= F.ICE_EDGE_RGB[0]
+    # composite: 50% blend of 200 over 100 is 150; alpha 0 leaves the base; in place.
+    base = np.full((4, 4, 3), 100, np.uint8)
+    layer = np.full((4, 4, 3), 200, np.uint8)
+    alpha = np.zeros((4, 4), np.float32)
+    alpha[1, 1] = 0.5
+    alpha[2, 2] = 1.0
+    out = F.composite_ribbon(base, layer, alpha)
+    assert out is base and base[1, 1, 0] == 150 and base[2, 2, 0] == 200 and base[0, 0, 0] == 100
+
+
+def check_ribbon_green_glow_fade() -> None:
+    assert F.DEFAULT_RIBBON_STYLE == F.RIBBON_GREEN == "green" and F.RIBBON_ICE == "ice"
+    assert set(F.RIBBON_STYLES) == {"green", "ice"}
+    g, i = F.RIBBON_STYLES["green"], F.RIBBON_STYLES["ice"]
+    fr, fg, fb = g["fill"]
+    assert fg > fr + 40 and fg > fb + 40, "ansr42 planner ribbon is green"
+    assert all(abs(a - b) <= 30 for a, b in zip(g["fill"], (104, 172, 90))), "sampled from the ansr42 panel (102,171,91)"
+    assert g["width"] > i["width"] >= 1.5 and g["glow"] > 0 and i["glow"] == 0 and g["fade"] and not i["fade"]
+    cam = C.chase_pose_preset("far", 960, 540)
+    track = np.stack([np.zeros(300), np.linspace(2.4, 110.0, 300), np.zeros(300)], axis=1)
+    raw = _flat_ribbon_scene(cam, track)
+    sd = np.zeros(raw.depth_m.shape, np.float32)
+    ob = np.zeros(sd.shape, bool)
+    rgb, a, d = F.render_ribbon_layer(track, cam, sd, ob)  # default style
+    core = d > 0
+    glow_only = (a > 0) & ~core
+    assert core.sum() > 500 and glow_only.sum() > 100, (core.sum(), glow_only.sum())
+    assert float(a[core].max()) >= 0.8 and float(a[glow_only].max()) < float(a[core].max())
+    # fades with distance, never to nothing (no cap)
+    rows = np.nonzero(core.any(axis=1))[0]
+    near_row, far_row = rows.max(), rows.min()
+    a_near = float(a[near_row][core[near_row]].mean())
+    a_far = float(a[far_row][core[far_row]].mean())
+    assert 0.05 < a_far < 0.7 * a_near, (a_near, a_far)
+    assert d[core].max() > 90.0, "ribbon reaches the far end of the track"
+    # solid green band, brighter edge, lane-ish width: wider than the ice ribbon at the same depth
+    cr = rgb[core].astype(int)
+    assert np.all(cr[:, 1] > cr[:, 0]) and np.all(cr[:, 1] > cr[:, 2])
+    rgb_i, a_i, d_i = F.render_ribbon_layer(track, cam, sd, ob, style="ice")
+    assert (d > 0).sum() > (d_i > 0).sum()
+    assert not ((a_i > 0) & ~(d_i > 0)).any(), "ice style has no glow"
+    # core on the road with a real scene (AC3 for the default style) and nothing when fully occluded
+    view = _road_view(160, 120)
+    pts, cols, foot = F.unproject_unbounded(view)
+    scene = F.render_splats(pts, cols, foot, C.chase_pose_preset("far", W, H))
+    tr2 = np.stack([np.zeros(200), np.linspace(4.5, 80.0, 200), np.zeros(200)], axis=1)
+    _, a2, d2 = F.render_ribbon_layer(tr2, C.chase_pose_preset("far", W, H), scene.depth_m, scene.observed,
+                                      scene_height_m=scene.height_m)
+    on = d2 > 0
+    assert on.sum() > 200 and float((scene.observed & on).sum()) / float(on.sum()) >= 0.98
+    wall = np.full(scene.depth_m.shape, 5.0, np.float32)
+    _, a3, d3 = F.render_ribbon_layer(tr2, C.chase_pose_preset("far", W, H), wall, np.ones(wall.shape, bool))
+    assert a3.sum() == 0 and d3.sum() == 0, "glow must not outlive an occluded ribbon"
+    try:
+        F.render_ribbon_layer(tr2, C.chase_pose_preset("far", W, H), wall, np.ones(wall.shape, bool), style="neon")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown ribbon style must raise")
+
+
+def _rig_items(n_far: int = 6):
+    rng = np.random.default_rng(3)
+    items = []
+    for k, cid in enumerate(F.RV_FAR_RIG):
+        cam = C.camera_from_angles(cid, (0.3 * k - 1.0, 1.0, 1.2), 0.0, -5.0, 40.0, 32, 24,
+                                   near_m=0.05, far_m=F.RV_FAR_UNBOUNDED_M)
+        depth = np.full((24, 32), np.nan, np.float32)
+        depth[2, :n_far] = 160.0 + 60.0 * k  # beyond 150 m on every camera
+        depth[10, :4] = 25.0 + k  # near points
+        rgb = rng.integers(0, 255, (24, 32, 3), dtype=np.uint8)
+        items.append((cid, F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, labels=np.full((24, 32), k, np.int32)), None))
+    return items
+
+
+def check_all_eight_cams_in_render_path() -> None:
+    from python.viz.rv_contract import RV_RIG_CAMERAS
+    assert tuple(F.RV_FAR_RIG) == tuple(RV_RIG_CAMERAS) and len(F.RV_FAR_RIG) == 8
+    items = _rig_items()
+    cloud = F.merge_cameras(items, budget=1_000_000)
+    assert cloud.used_cams == F.RV_FAR_RIG
+    assert sorted(set(cloud.cam_index.tolist())) == list(range(8))
+    for k in range(8):
+        assert int((cloud.cam_index == k).sum()) == 6 + 4, k
+    assert cloud.pts.shape[0] == 80 and cloud.cols.shape == (80, 3) and cloud.foot.shape == (80,) and cloud.labels.shape == (80,)
+    dist = np.linalg.norm(cloud.pts[:, :2] - np.array([0.0, 0.0]), axis=1)
+    for k in range(8):
+        assert int(((cloud.cam_index == k) & (dist > 150.0)).sum()) == 6, "far points of every camera kept (no distance limit)"
+    # the render path draws every camera: label = camera index, all 8 appear in the chase render
+    chase = C.chase_pose_preset("far", 960, 540)
+    r = F.render_splats(cloud.pts, cloud.cols, cloud.foot, chase, labels=cloud.cam_index.astype(np.int32))
+    assert sorted(set(r.label[r.observed].tolist())) == list(range(8)), sorted(set(r.label[r.observed].tolist()))
+    # a missing camera is reported, never silently replaced; an unknown id is an error
+    c7 = F.merge_cameras([it for it in items if it[0] != "rear"], budget=1_000_000)
+    assert "rear" not in c7.used_cams and len(c7.used_cams) == 7 and sorted(set(c7.cam_index.tolist())) == list(range(7))
+    try:
+        F.merge_cameras([("gt_depth", items[0][1], None)], budget=10)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown camera id must raise")
+    # budget: under the cap nothing is dropped; over it the cut is uniform (every camera keeps its share)
+    assert F.merge_cameras(items, budget=80).pts.shape[0] == 80
+    small = F.merge_cameras(items, budget=40)
+    assert small.pts.shape[0] == 40
+    counts = np.bincount(small.cam_index, minlength=8)
+    assert counts.min() >= 3 and counts.max() <= 7, counts
+    far_share = float((np.linalg.norm(small.pts[:, :2], axis=1) > 150).mean())
+    assert abs(far_share - 60.0 / 80.0) <= 0.15, far_share
+
+
+def check_stale_transform() -> None:
+    rng = np.random.default_rng(5)
+
+    def rot(yaw):
+        c, s = math.cos(yaw), math.sin(yaw)
+        # rows: right, forward, up of the ego in world
+        return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]).T @ np.eye(3)
+
+    ref = np.array([0.33, 0.92, 0.14])
+    for _ in range(5):
+        ri, rj = rot(rng.uniform(-3, 3)), rot(rng.uniform(-3, 3))
+        pi, pj = rng.uniform(-50, 50, 3), rng.uniform(-50, 50, 3)
+        pts = rng.uniform(-300, 300, (40, 3))
+        R, t = F.stale_transform(ri, pi, rj, pj, ref)
+        world = (pts - ref) @ rj + pj
+        want = (world - pi) @ ri.T + ref
+        assert np.allclose(F.rigid(pts, R, t), want, atol=1e-9)
+    R, t = F.stale_transform(rot(0.4), np.array([1.0, 2.0, 3.0]), rot(0.4), np.array([1.0, 2.0, 3.0]), ref)
+    assert np.allclose(R, np.eye(3), atol=1e-12) and np.allclose(t, 0.0, atol=1e-12)
+    # merge_cameras applies the per-camera transform
+    items = _rig_items()
+    shift = (np.eye(3), np.array([0.0, -5.0, 0.0]))
+    moved = [(cid, fr, shift if cid == "rear" else None) for cid, fr, _ in items]
+    a = F.merge_cameras(items, budget=1_000_000)
+    b = F.merge_cameras(moved, budget=1_000_000)
+    k = F.RV_FAR_RIG.index("rear")
+    assert np.allclose(b.pts[b.cam_index == k], a.pts[a.cam_index == k] + np.array([0.0, -5.0, 0.0]))
+    assert np.allclose(b.pts[b.cam_index != k], a.pts[a.cam_index != k])
+
+
+
 def main() -> None:
     check_preset_pose_math()
     check_ego_lower_third()
@@ -314,6 +580,15 @@ def main() -> None:
     check_no_distance_limit()
     check_deterministic()
     check_ego_cut_and_motion_comp()
+    check_painter_nearest_wins()
+    check_keep_mask_and_label_alignment()
+    check_no_minimum_range()
+    check_ego_cut_boundaries()
+    check_ribbon_occlusion_boundaries()
+    check_ribbon_ice_colours_and_composite()
+    check_ribbon_green_glow_fade()
+    check_all_eight_cams_in_render_path()
+    check_stale_transform()
     print("test_rv_far_view: OK")
 
 
@@ -351,3 +626,39 @@ def test_deterministic() -> None:
 
 def test_ego_cut_and_motion_comp() -> None:
     check_ego_cut_and_motion_comp()
+
+
+def test_painter_nearest_wins() -> None:
+    check_painter_nearest_wins()
+
+
+def test_keep_mask_and_label_alignment() -> None:
+    check_keep_mask_and_label_alignment()
+
+
+def test_no_minimum_range() -> None:
+    check_no_minimum_range()
+
+
+def test_ego_cut_boundaries() -> None:
+    check_ego_cut_boundaries()
+
+
+def test_ribbon_occlusion_boundaries() -> None:
+    check_ribbon_occlusion_boundaries()
+
+
+def test_ribbon_ice_colours_and_composite() -> None:
+    check_ribbon_ice_colours_and_composite()
+
+
+def test_ribbon_green_glow_fade() -> None:
+    check_ribbon_green_glow_fade()
+
+
+def test_all_eight_cams_in_render_path() -> None:
+    check_all_eight_cams_in_render_path()
+
+
+def test_stale_transform() -> None:
+    check_stale_transform()

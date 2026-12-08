@@ -93,8 +93,7 @@ def check_eval_scene_lanes_rows_survive_nan_t() -> None:
         lines.append('{"i": 9, "t": NaN, "tech": {}}')
         (root / "state.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
         rows = _rows(root)
-    finite = [r["t"] for r in rows if math.isfinite(float(r["t"] or 0.0))]
-    assert finite == sorted(finite), [r["t"] for r in rows]
+    assert [r["i"] for r in rows] == [9, 1, 2, 3], [(r["i"], r["t"]) for r in rows]  # unknown t sorts first, the rest by time
     tr, ho = time_holdout(rows, 0.2)
     assert len(tr) + len(ho) == 4 and ho, (len(tr), len(ho))
 
@@ -287,6 +286,14 @@ def check_jitter_float_0_255_frame_keeps_its_scale() -> None:
     assert np.allclose(out, f, atol=1e-3), (out.max(), f.max())
 
 
+def check_jitter_float_frame_scale_guess_boundary() -> None:
+    f = np.full((2, 2, 1), 2.0, np.float32)  # max 2.0 > 1.5: a 0..255 float frame, +0.08 -> about +20
+    out = photometric_jitter(f, _FixedRng([0.08, 1.0, 1.0]))
+    assert float(out.max()) > 20.0, float(out.max())
+    g = np.full((2, 2, 1), 1.0, np.float32)  # max 1.0 <= 1.5: a [0, 1] float frame, clipped to 1
+    assert float(photometric_jitter(g, _FixedRng([0.08, 1.0, 1.0])).max()) <= 1.0
+
+
 def check_jitter_uint8_monotone_and_bounded_property() -> None:
     if given is None:
         skip_check("jitter_property", "hypothesis not installed (dev-only dep; CI installs it)")
@@ -400,7 +407,7 @@ CHECKS = [
     check_worst_frames_nan_loss_is_refused_and_counted, check_worst_frames_dump_reports_nan_count,
     check_worst_frames_topn_property,
     check_jitter_shape_dtype_range, check_jitter_identity_params_are_identity_on_uint8,
-    check_jitter_uint8_rounds_to_nearest, check_jitter_dark_uint8_frame_is_still_0_255, check_jitter_float_0_255_frame_keeps_its_scale,
+    check_jitter_uint8_rounds_to_nearest, check_jitter_dark_uint8_frame_is_still_0_255, check_jitter_float_0_255_frame_keeps_its_scale, check_jitter_float_frame_scale_guess_boundary,
     check_jitter_uint8_monotone_and_bounded_property,
     check_lane_head_eval_respects_valid_mask, check_lane_head_eval_without_a_mask_is_unchanged,
     check_lane_head_eval_mask_property, check_pack_lane_gt_properties,

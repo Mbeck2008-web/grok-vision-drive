@@ -120,7 +120,8 @@ def check_ribbon_on_road() -> None:
     view = _road_view()
     pts, cols, foot = F.unproject_unbounded(view)
     scene = F.render_splats(pts, cols, foot, cam)
-    track = np.stack([np.zeros(200), np.linspace(2.4, 80.0, 200), np.zeros(200)], axis=1)
+    # The synthetic front camera first sees the road ~4.2 m ahead, so the on-road check starts at 4.5 m.
+    track = np.stack([np.zeros(200), np.linspace(4.5, 80.0, 200), np.zeros(200)], axis=1)
     geo = F.ribbon_samples(track)
     assert geo.shape[1] == 3 and geo.shape[0] > 100
     assert np.all(np.abs(geo[:, 2] - F.RIBBON_LIFT_M) < 1e-9)
@@ -134,6 +135,10 @@ def check_ribbon_on_road() -> None:
     rel = np.abs(rdepth[both] - scene.depth_m[both]) / scene.depth_m[both]
     assert float(np.median(rel)) <= 0.02, float(np.median(rel))
     assert np.all(rgb[on].astype(int).sum(axis=1) > 0)
+    # From the nose (2.4 m) the ribbon still draws over ground no camera saw (not occluded by a hole).
+    nose = np.stack([np.zeros(20), np.linspace(2.4, 4.4, 20), np.zeros(20)], axis=1)
+    _, alpha_n, _ = F.render_ribbon_layer(nose, cam, scene.depth_m, scene.observed)
+    assert (alpha_n > 0).sum() > 20
     # Lifted-in-the-air ribbon must not pass as "on the road": a wall in front occludes it.
     wall = scene.depth_m.copy()
     obs = scene.observed.copy()
@@ -155,8 +160,8 @@ def check_no_nan() -> None:
     bad = F.SourceFrame(cam=view.cam, rgb=view.rgb, depth_m=d)
     pts, cols, foot = F.unproject_unbounded(bad)
     assert np.all(np.isfinite(pts)) and np.all(np.isfinite(foot))
-    good_count = int(np.isfinite(d).sum() - (d <= 0).sum())
-    assert pts.shape[0] == good_count - int(((d > 0) & np.isinf(d)).sum()), (pts.shape, good_count)
+    good_count = int((np.isfinite(d) & (d > 0)).sum())
+    assert pts.shape[0] == good_count, (pts.shape, good_count)
     r = F.render_splats(pts, cols, foot, cam)
     assert np.all(np.isfinite(r.depth_m)) and r.rgb.dtype == np.uint8
     assert np.all(r.depth_m[~r.observed] == 0.0)

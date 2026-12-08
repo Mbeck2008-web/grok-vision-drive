@@ -40,6 +40,22 @@ DEFAULT_CHASE_FOV_V_DEG: float = 60.0
 DEFAULT_CHASE_NEAR_M: float = 0.05
 DEFAULT_CHASE_FAR_M: float = 100.0
 
+# Far chase (ansr42 look, "a lot farther away"; spec /workspace/shared-cache/gvd-rv-far-visualizer-spec.md).
+# Pitch -11 (not -24): at (0, -14, 7) a -24 pitch aims at the car itself, putting it mid-frame and the
+# horizon at the top edge; -11 keeps the ego in the lower third and the far road in view.
+FAR_CHASE_POS_M: tuple[float, float, float] = (0.0, -14.0, 7.0)
+FAR_CHASE_PITCH_DEG: float = -11.0
+FAR_CHASE_FOV_V_DEG: float = 50.0
+# No distance limit on the RV presets: the far plane sits beyond any recorded depth (uint16 cm = 655 m).
+RV_PRESET_FAR_M: float = 1.0e6
+
+# name -> (pos_m, pitch_deg, fov_v_deg). "near" is RV stills pose A, "default" the chase_camera pose.
+RV_CHASE_PRESETS: dict[str, tuple[tuple[float, float, float], float, float]] = {
+    "near": ((0.0, -4.0, 2.6), -12.0, 60.0),
+    "default": (DEFAULT_CHASE_POS_M, DEFAULT_CHASE_PITCH_DEG, DEFAULT_CHASE_FOV_V_DEG),
+    "far": (FAR_CHASE_POS_M, FAR_CHASE_PITCH_DEG, FAR_CHASE_FOV_V_DEG),
+}
+
 
 @dataclass(frozen=True)
 class CameraPose:
@@ -227,6 +243,24 @@ def chase_pose_default(width: int = 320, height: int = 180) -> CameraPose:
         height=height,
         near_m=DEFAULT_CHASE_NEAR_M,
         far_m=DEFAULT_CHASE_FAR_M,
+    )
+
+
+def chase_pose_preset(name: str, width: int = 320, height: int = 180) -> CameraPose:
+    """Named RV chase pose (``near`` / ``default`` / ``far``), far plane beyond any scene depth."""
+    if name not in RV_CHASE_PRESETS:
+        raise ValueError(f"unknown chase preset {name!r}; expected one of {sorted(RV_CHASE_PRESETS)}")
+    pos, pitch, fov_v = RV_CHASE_PRESETS[name]
+    return camera_from_angles(
+        cam_id="chase",
+        pos_m=pos,
+        yaw_deg=0.0,
+        pitch_deg=pitch,
+        fov_v_deg=fov_v,
+        width=width,
+        height=height,
+        near_m=DEFAULT_CHASE_NEAR_M,
+        far_m=RV_PRESET_FAR_M,
     )
 
 

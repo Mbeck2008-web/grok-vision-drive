@@ -209,6 +209,12 @@ else:
         got = grid_depth(d, o); e = float(np.nanmax(np.abs(got - d)))
         want_mode = 1 if v <= U24_MAX_M + 1e-9 else 0
         check(f"T6 >1/8 escapes + one px at {tag}: mode {want_mode} and every depth within 0.005 (no u24 wrap)", mode_of(b) == want_mode and e <= 0.005 + 1e-12, f"mode {mode_of(b)} max err {e*100:.4f} cm")
+    # u16 range boundary: 65535 cm (655.35 m) is NOT an escape, 65536 cm (655.36 m) IS
+    for v, k_, want, tag in ((655.36, 600, 0, "600/4800 at exactly 655.36 m"), (655.36, 601, 1, "601/4800 at exactly 655.36 m"), (655.35, 4800, 0, "100% at 655.35 m (not escapes)")):
+        d = esc_frame(4800, k_, esc_depth=v); items, b, o, ref = roundtrip(d)
+        nb = HY.blob_nbytes(b)
+        check(f"T7 u16 boundary {tag}: mode {want}, depth within 0.005, bytes <= 9.15 B/pt + 1", mode_of(b) == want and float(np.nanmax(np.abs(grid_depth(d, o) - d))) <= 0.005 + 1e-12 and nb <= 9.15 * 4800 + 1,
+              f"mode {mode_of(b)} {nb/4800:.4f} B/pt")
     # mixed frame: narrow u24cm, main u16esc, wide u24cm; header round-trip through pickle
     cams = {}; dd = {}
     items = []

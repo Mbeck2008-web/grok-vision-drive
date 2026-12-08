@@ -41,6 +41,9 @@ RIBBON_LIFT_M: float = 0.03
 RIBBON_STEP_M: float = 0.2
 RIBBON_DEPTH_TOL_REL: float = 0.03
 RIBBON_DEPTH_TOL_ABS_M: float = 0.3
+# With a scene height buffer, only splats standing this far above the ribbon (cars, walls, poles)
+# hide it; coarse road splats at the ribbon's own height never cut it into bands.
+RIBBON_OCCLUDER_MIN_HEIGHT_M: float = 0.4
 
 # Ego body cut (ego frame, metres): splats from the car's own hood / trunk / mirrors. The road
 # under the car (z < 0.15) is kept. Same footprint as rv_ego_model's box, plus a small margin.
@@ -70,6 +73,7 @@ class SplatRender:
     observed: np.ndarray
     label: np.ndarray | None
     point_count: int
+    height_m: np.ndarray | None = None
 
 
 def recorded_depth_to_m(depth_cm: np.ndarray, sensor_far_m: float) -> np.ndarray:
@@ -226,10 +230,11 @@ def render_splats(
     out_depth = np.zeros((h, w), np.float32)
     out_obs = np.zeros((h, w), bool)
     out_lab = np.full((h, w), -1, np.int32) if labels is not None else None
+    out_hgt = np.zeros((h, w), np.float32)
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     n0 = p.shape[0]
     if n0 == 0:
-        return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0)
+        return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0, out_hgt)
     c = (p - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
     zc = c[:, 2]
     foot = np.asarray(foot_m, np.float64).reshape(-1)
@@ -237,7 +242,7 @@ def render_splats(
         ok = np.all(np.isfinite(c), axis=1) & np.isfinite(foot) & (zc > chase.near_m) & (zc <= chase.far_m)
     idx = np.nonzero(ok)[0]
     if idx.size == 0:
-        return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0)
+        return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0, out_hgt)
     c = c[idx]
     zc = c[:, 2]
     u = np.floor(chase.cx + chase.fx * c[:, 0] / zc).astype(np.int64)
@@ -245,7 +250,7 @@ def render_splats(
     inside = (u >= 0) & (u < w) & (v >= 0) & (v < h)
     idx, u, v, zc = idx[inside], u[inside], v[inside], zc[inside]
     if idx.size == 0:
-        return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0)
+        return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0, out_hgt)
     size = chase.fy * foot[idx] / zc
     rad = np.clip(np.floor(size * 0.5 + 0.25), 0, int(max_radius_px)).astype(np.int64)
     ys_l, xs_l, zs_l, src_l = [], [], [], []
@@ -273,7 +278,8 @@ def render_splats(
     out_obs[ys, xs] = True
     if out_lab is not None:
         out_lab[ys, xs] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
-    return SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size))
+    out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
+    return SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size), out_hgt)
 
 
 def _finite_runs(track: np.ndarray) -> list[np.ndarray]:
@@ -336,11 +342,14 @@ def render_ribbon_layer(
     scene_depth: np.ndarray,
     scene_observed: np.ndarray,
     *,
+    scene_height_m: np.ndarray | None = None,
     width_m: float = RIBBON_WIDTH_M,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Ice-blue ribbon layer: (rgb uint8, alpha float32, depth float32), depth-tested vs the scene.
 
-    A ribbon pixel is hidden where an observed scene splat is clearly nearer (a car, a wall).
+    A ribbon pixel is hidden where an observed scene splat is clearly nearer (a car, a wall). With
+    ``scene_height_m`` (``SplatRender.height_m``) that splat must also stand at least
+    ``RIBBON_OCCLUDER_MIN_HEIGHT_M`` above the ribbon there, so the road under the ribbon never hides it.
     """
     h, w = int(chase.height), int(chase.width)
     geo = ribbon_samples(track, width_m=width_m)
@@ -354,6 +363,9 @@ def render_ribbon_layer(
     sd = np.asarray(scene_depth, np.float64)
     so = np.asarray(scene_observed, bool)
     occluded = so & (r.depth_m > sd * (1.0 + RIBBON_DEPTH_TOL_REL) + RIBBON_DEPTH_TOL_ABS_M)
+    if scene_height_m is not None:
+        sh = np.asarray(scene_height_m, np.float64)
+        occluded &= sh > r.height_m + RIBBON_OCCLUDER_MIN_HEIGHT_M
     vis = r.observed & ~occluded
     if not vis.any():
         return rgb, alpha, depth

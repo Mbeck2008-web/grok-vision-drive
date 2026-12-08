@@ -139,6 +139,24 @@ def check_ribbon_on_road() -> None:
     nose = np.stack([np.zeros(20), np.linspace(2.4, 4.4, 20), np.zeros(20)], axis=1)
     _, alpha_n, _ = F.render_ribbon_layer(nose, cam, scene.depth_m, scene.observed)
     assert (alpha_n > 0).sum() > 20
+    # Coarse road splats at the ribbon's own height must not cut the ribbon into bands (the
+    # far-road "ladder"): on an open flat road with the height buffer, >= 99% of the ribbon shows.
+    big = C.chase_pose_preset("far", 960, 540)
+    for res in ((160, 120), (64, 48)):
+        rv = _road_view(*res)
+        rp, rc, rf = F.unproject_unbounded(rv)
+        rs = F.render_splats(rp, rc, rf, big)
+        long_track = np.stack([np.zeros(200), np.linspace(4.5, 120.0, 200), np.zeros(200)], axis=1)
+        geo_l = F.ribbon_samples(long_track)
+        raw = F.render_splats(geo_l, np.zeros((geo_l.shape[0], 3), np.uint8), np.full(geo_l.shape[0], F.RIBBON_STEP_M * 1.5), big)
+        _, a_h, _ = F.render_ribbon_layer(long_track, big, rs.depth_m, rs.observed, scene_height_m=rs.height_m)
+        shown = float((a_h > 0).sum()) / float(raw.observed.sum())
+        assert shown >= 0.99, (res, shown)
+    # A tall occluder (2 m high, nearer) still hides the ribbon when heights are given.
+    tall_h = np.full(scene.depth_m.shape, 2.0, np.float32)
+    _, alpha3, _ = F.render_ribbon_layer(track, cam, np.full(scene.depth_m.shape, 5.0, np.float32),
+                                         np.ones(scene.depth_m.shape, bool), scene_height_m=tall_h)
+    assert alpha3.sum() == 0
     # Lifted-in-the-air ribbon must not pass as "on the road": a wall in front occludes it.
     wall = scene.depth_m.copy()
     obs = scene.observed.copy()

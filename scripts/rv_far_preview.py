@@ -222,7 +222,7 @@ def main() -> None:
         sc = F.render_splats(pts, cols, foot, chase, labels=labs)
         img = sc.rgb.copy()
         tr = future_track(clip, i)
-        rrgb, ralpha, _ = F.render_ribbon_layer(tr, chase, sc.depth_m, sc.observed)
+        rrgb, ralpha, _ = F.render_ribbon_layer(tr, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m)
         F.composite_ribbon(img, rrgb, ralpha)
         if ego_layer is not None:
             composite(img, ego_layer)

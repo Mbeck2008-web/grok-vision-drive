@@ -184,6 +184,25 @@ def main() -> None:
         wall_d = np.full((H, W), 1.0, np.float32)  # a wall 1 m ahead hides every ribbon sample
         nw, fw, hw = P.ribbon_road_fraction(cam, track, np.full((H, W), NATURE, np.uint8), road, "green", wall_d)
         assert nw == 0 and hw == n and math.isnan(fw)
+        # D7b the hidden test: 5 % + 0.5 m tolerance, and a +-2 row window for grazing pixels
+        geo = F.ribbon_samples(track, width_m=float(F.RIBBON_STYLES["green"]["width"]))
+        zc = ((geo - np.asarray(cam.pos)) @ cam.rotation_matrix().T)[:, 2]
+        u0, v0, ok0, _ = P.project_ribbon(cam, track, "green")
+        D = 15.0
+        _, _, _, h15 = P.project_ribbon(cam, track, "green", np.full((H, W), D, np.float32))
+        want = ok0 & (zc > D * 1.05 + 0.5)
+        assert np.array_equal(h15, want) and h15.any() and (~h15 & ok0).any()
+        inside_tol = ok0 & (zc > D) & (zc <= D * 1.05 + 0.5)
+        assert inside_tol.any() and not h15[inside_tol].any(), "samples within the depth tolerance stay visible"
+        k = int(np.flatnonzero(ok0)[len(np.flatnonzero(ok0)) // 2])
+        thin = np.full((H, W), 1000.0, np.float32)
+        thin[v0[k], :] = 1.0  # one near row between far rows is a grazing pixel, not an occluder
+        assert not P.project_ribbon(cam, track, "green", thin)[3][k]
+        thick = np.full((H, W), 1000.0, np.float32)
+        thick[max(v0[k] - 2, 0):v0[k] + 3, :] = 1.0  # a nearer surface over the whole window hides it
+        assert P.project_ribbon(cam, track, "green", thick)[3][k]
+        nan_d = np.full((H, W), np.nan, np.float32)  # no-return depth never hides a sample
+        assert not P.project_ribbon(cam, track, "green", nan_d)[3].any()
         canvas = np.zeros((480, 640, 3), np.uint8)
         big = clip.source_pose("main")
         big = type(big)(**{**big.__dict__, "width": 640, "height": 480, "fx": big.fx * 40, "fy": big.fy * 40,

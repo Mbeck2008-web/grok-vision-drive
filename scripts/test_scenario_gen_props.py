@@ -392,6 +392,7 @@ def prop_stream_registry_recount():
             assert row["count"] == sum(recount.get(fam, {}).values())
             assert row["covered"] == len(recount.get(fam, {})) <= row["total"] == sg.bucket_universe(g.maps) or len(set(g.maps)) != len(g.maps)
             assert 0.0 <= row["fraction"] <= 1.0 or len(set(g.maps)) != len(g.maps)
+            assert row["fraction"] == round(row["covered"] / row["total"], 6), "fraction is not covered buckets / total buckets"
     t()
 
 

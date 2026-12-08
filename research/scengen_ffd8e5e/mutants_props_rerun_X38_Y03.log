@@ -1,0 +1,5 @@
+baseline copy: historian rc=0 props rc=0
+X38_fraction_counts_not_buckets      KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount'] AssertionError
+Y03_write_scenario_overwrites        KILLED    by=['props'] props_failed=['wiring_write_scenario_x_mode'] 
+mutants: 2 run, 2 killed, 0 survived [], invalid/bad []
+killed by historian only 0, props only 1, both 1

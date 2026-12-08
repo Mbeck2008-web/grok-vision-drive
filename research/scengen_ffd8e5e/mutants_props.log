@@ -1,0 +1,65 @@
+baseline copy: historian rc=0 props rc=0
+X01_q_truncates                      KILLED    by=['hist', 'props'] props_failed=['draw_valid', 'draw_no_float_noise', 'distribution'] AssertionError: ('cut_in:actors.0.d1_m', 0.4, 0.0, 0.5)
+X02_day_lower_exclusive              KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount', 'bucket_edges'] AssertionError: ('italy|dawn_dusk|clear|mid|fast', 'italy|day|clear|mi
+X03_day_upper_inclusive              KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount', 'bucket_edges'] AssertionError: ('small_island|day|clear|high|fast', 'small_island|daw
+X04_night_morning_edge               KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount', 'bucket_edges'] AssertionError: ('east_coast_usa|night|rain|low|mid', 'east_coast_usa|
+X05_density_none_edge                KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount', 'bucket_edges'] AssertionError: ('italy|dawn_dusk|fog|low|mid', 'italy|dawn_dusk|fog|n
+X06_density_mid_edge                 KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount', 'bucket_edges'] AssertionError: ('small_island|day|clear|high|fast', 'small_island|day
+X07_speed_fast_edge                  KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount', 'bucket_edges'] AssertionError: ('small_island|night|clear|low|mid', 'small_island|nig
+X08_bucket_uses_speed1               KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount', 'bucket_edges'] AssertionError: ('east_coast_usa|day|clear|high|fast', 'east_coast_usa
+X09_validate_nan_unchecked           KILLED    by=['props'] props_failed=['hash_rejects_nan', 'validate_bounds_exact_and_outside'] 
+X10_validate_bool_unchecked          KILLED    by=['props'] props_failed=['validate_junk_never_passes'] 
+X11_actors_len_lt1                   KILLED    by=['props'] props_failed=['validate_enums'] 
+X12_scope_inverted                   KILLED    by=['hist', 'props'] props_failed=['draw_valid', 'roundtrip_lossless', 'validate_bounds_exact_and_outside', 'validate_max_traffic', 'validate_coupled_rules', 'validate_enums'] AssertionError: (0, ['red_light_runner:actors.0.s0_m 13.5 outside [15.
+X13_rl_d1_unchecked                  KILLED    by=['props'] props_failed=['validate_coupled_rules'] 
+X14_stalled_d1_unchecked             KILLED    by=['props'] props_failed=['validate_coupled_rules'] 
+X15_brake_edge                       KILLED    by=['hist', 'props'] props_failed=['draw_valid', 'roundtrip_lossless', 'validate_coupled_rules', 'wiring_run_clips'] AssertionError: (5, ['cut_in:brake speed1 must be in [speed0-4, speed0
+X16_side_zero_allowed                KILLED    by=['props'] props_failed=['validate_enums', 'validate_junk_never_passes'] 
+X17_spawn_seed_above_max             KILLED    by=['hist', 'props'] props_failed=['draw_valid', 'roundtrip_lossless', 'validate_max_traffic', 'wiring_run_clips'] AssertionError: (0, ['spawn_seed 3817122014 outside [1, 2147483646]'],
+X18_cutin_relspeed_floor_removed     SURVIVED  by=[] props_failed=[] 
+X19_rl_trigger_unclamped             KILLED    by=['hist', 'props'] props_failed=['draw_valid', 'roundtrip_lossless', 'validate_max_traffic', 'wiring_run_clips'] AssertionError: (21, ['red_light_runner:actors.0.trigger_t_s -2.0 outs
+X20_rl_span_unclamped                SURVIVED  by=[] props_failed=[] 
+X21_route_t_always_zero              KILLED    by=['hist', 'props'] props_failed=['ego_speed', 'distribution'] AssertionError: ('ego.route_t_s', 0.0, 0.0, 10.0)
+X22_weather_uniform                  KILLED    by=['hist', 'props'] props_failed=['distribution'] AssertionError: ('red_light_runner:actors.0.trigger_t_s', 10.0, 0.0, 1
+X23_deck_inverted                    KILLED    by=['props'] props_failed=['draw_valid'] 
+X24_load_skips_coverage_sum          KILLED    by=['props'] props_failed=['registry_load_fuzz', 'registry_load_structure_fuzz'] 
+X25_save_not_atomic                  KILLED    by=['props'] props_failed=['registry_atomic_save'] 
+X26_linear_not_smoothstep            KILLED    by=['props'] props_failed=['actor_track_shape'] 
+X27_zero_duration_div                KILLED    by=['hist', 'props'] props_failed=['actor_track_bounds', 'actor_track_monotone_continuous', 'actor_track_endpoints'] ZeroDivisionError: float division by zero
+X28_ramp_distance_wrong              KILLED    by=['props'] props_failed=['actor_track_shape'] 
+X29_cross_same_side                  KILLED    by=['hist', 'props'] props_failed=['actor_track_endpoints', 'actor_track_shape'] AssertionError: a runner must end on the other side of the ego path
+X30_next_63_attempts                 KILLED    by=['props'] props_failed=['next_oracle'] 
+X31_speed_dist_t_le_t0               SURVIVED  by=[] props_failed=[] 
+X32_ctor_min_traffic_1               KILLED    by=['props'] props_failed=['constructor_rejects_bad'] 
+X33_ctor_min_lt_max                  KILLED    by=['props'] props_failed=['determinism', 'draw_valid', 'draw_no_float_noise', 'roundtrip_lossless', 'hash_every_leaf', 'hash_rejects_nan'] 
+X34_get_index_off_by_one             KILLED    by=['props'] props_failed=['validate_enums'] 
+X35_json_ensure_ascii_off            KILLED    by=['props'] props_failed=['determinism', 'roundtrip_lossless', 'hash_every_leaf', 'stream_registry_recount', 'registry_roundtrip', 'registry_atomic_save'] 
+X36_hash_15_hex                      KILLED    by=['props'] props_failed=['hash_every_leaf'] 
+X37_universe_no_weather              KILLED    by=['hist', 'props'] props_failed=['bucket_universe_contains_draws'] AssertionError: 144
+X38_fraction_counts_not_buckets      KILLED    by=['hist'] props_failed=[] AssertionError
+X39_coverage_one_family              KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount'] AssertionError
+X40_ego_speed_jump_8                 KILLED    by=['props'] props_failed=['ego_speed'] 
+X41_cutin_v1_floor_removed           KILLED    by=['hist', 'props'] props_failed=['draw_valid', 'roundtrip_lossless', 'validate_bounds_exact_and_outside', 'validate_enums'] AssertionError: (420, ['cut_in:actors.0.speed1_mps -1.0 outside [2.0, 
+X42_normal_v0_cap_removed            KILLED    by=['hist', 'props'] props_failed=['draw_valid', 'validate_max_traffic'] AssertionError: (70, ['normal_traffic:actors.0.speed0_mps 30.5 outside
+X43_tod_to_24                        KILLED    by=['hist', 'props'] props_failed=['roundtrip_lossless', 'wiring_run_clips'] AssertionError: (281, ['tod_h 24.0 outside [0.0, 23.75]'], {'schema': 
+X44_rl_spawn_highway                 KILLED    by=['hist', 'props'] props_failed=['draw_valid'] AssertionError
+X45_seed_concat_ambiguity            KILLED    by=['hist', 'props'] props_failed=['key_injective_small_grid'] AssertionError
+X46_provenance_seed_zero             KILLED    by=['hist', 'props'] props_failed=['roundtrip_lossless', 'wiring_run_clips'] AssertionError
+X47_dup_hash_registered_twice        KILLED    by=['hist', 'props'] props_failed=['stream_registry_recount', 'registry_roundtrip', 'registry_atomic_save', 'wiring_run_clips'] AssertionError
+X48_actor_speed_swapped              KILLED    by=['props'] props_failed=['actor_track_endpoints', 'actor_track_shape'] 
+X49_trigger_ignored_in_track         KILLED    by=['hist', 'props'] props_failed=['actor_track_endpoints', 'actor_track_shape'] AssertionError
+X50_ego_speed_max_min                KILLED    by=['hist', 'props'] props_failed=['ego_speed', 'wiring_clip_plan'] AssertionError
+Y01_plan_duration_plus1              KILLED    by=['hist', 'props'] props_failed=['wiring_clip_plan'] AssertionError
+Y02_plan_tags_drop_family            KILLED    by=['hist', 'props'] props_failed=['wiring_clip_plan'] AssertionError
+Y03_write_scenario_overwrites        BAD_EDIT  by=None props_failed=None 
+Y04_coverage_rejected_is_accepted    KILLED    by=['props'] props_failed=['wiring_run_clips'] 
+Y05_long_clips_gt1_allowed           KILLED    by=['props'] props_failed=['wiring_rejects_long_clips'] 
+Y06_plan_seed_session_seed           SURVIVED  by=[] props_failed=[] 
+Y07_write_scenario_seed_zero         KILLED    by=['hist', 'props'] props_failed=['wiring_run_clips'] AssertionError
+Y08_registry_saved_only_end          KILLED    by=['hist', 'props'] props_failed=['wiring_run_clips'] AssertionError
+Y09_coverage_file_not_written        KILLED    by=['hist', 'props'] props_failed=['wiring_run_clips'] FileNotFoundError: [Errno 2] No such file or directory: '/tmp/gvd-coll
+Y10_traffic_ahead_d0                 KILLED    by=['hist', 'props'] props_failed=['wiring_clip_plan'] AssertionError
+Y11_plan_tod_dropped                 KILLED    by=['props'] props_failed=['wiring_clip_plan'] 
+Y12_plan_weather_clear               KILLED    by=['hist', 'props'] props_failed=['wiring_clip_plan'] AssertionError
+mutants: 62 run, 57 killed, 4 survived ['X18_cutin_relspeed_floor_removed', 'X20_rl_span_unclamped', 'X31_speed_dist_t_le_t0', 'Y06_plan_seed_session_seed'], invalid/bad ['Y03_write_scenario_overwrites']
+killed by historian only 1, props only 22, both 34

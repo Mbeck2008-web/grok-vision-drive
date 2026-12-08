@@ -1,0 +1,30 @@
+[K1] ScenarioGenerator(0, maps, families=('cut_in',), max_traffic=0).draw(0): traffic=0; validate -> ['cut_in:traffic 0 outside [2, 8]']
+[K1] ScenarioGenerator(0, maps, families=('cut_in',), max_traffic=1).draw(0): traffic=1; validate -> ['cut_in:traffic 1 outside [2, 8]']
+[K2] session #65 (1 clip each, seed 0, shared registry): ScenarioSpaceExhausted: index 0: 64 draws were all already registered
+[K3] min_s=30.75 max_s=30.85 -> durations [31.0]
+[K3] min_s=59.8 max_s=59.9 -> durations [60.0]
+[K4] actors=[None]: RAISES AttributeError: 'NoneType' object has no attribute 'get'
+[K4] actors=[1]: RAISES AttributeError: 'int' object has no attribute 'get'
+[K4] ego=1: RAISES AttributeError: 'int' object has no attribute 'get'
+[K4] ego='abc': RAISES AttributeError: 'str' object has no attribute 'get'
+[K4] cut_in actors.0.speed0_mps='x': RAISES TypeError: unsupported operand type(s) for -: 'str' and 'float'
+[K5] traffic=3.5 -> []
+[K5] traffic=3.0 -> []; hash(3)!=hash(3.0): True (K11)
+[K5] spawn_seed=5.5 -> []
+[K5c] tod_h off the 0.25 grid -> []
+[K15] schema=True -> []
+[K15] side=True -> []
+[K6] add(no ego) raised KeyError
+[K6] after the failed add: hashes=1 accepted=0 coverage={'cut_in': {}}
+[K6] reload -> RegistryError: abl/r.json: hashes, coverage and accepted disagree
+[K7] loaded: hashes={'not a hash'} coverage={'cut_in': {'a': 5, 'b': -4}}
+[K8] 1716/5000 cut_in draws (seed 0) have the cut-in car BEHIND the ego at mid lane-change; worst gap -65.2 m at index 4689, t=14.0 s
+[K8] worst scenario ego={'route': 'lane_follow', 'route_t_s': 0.0, 'speed0_mps': 19.5, 'speed1_mps': 22.0, 'speed_change_t_s': 4.5} actor={'role': 'cut_in_car', 'maneuver': 'lane_change', 'side': 1, 's0_m': 19.0, 'd0_m': 3.8, 'd1_m': 0.1, 'speed0_mps': 13.5, 'speed1_mps': 13.0, 'trigger_t_s': 12.0, 'maneuver_s': 4.0}
+[K9] cut_in reaches 81 of 108 buckets in 30000 draws (density 'none' unreachable) -> fraction caps at 0.750
+[K10] ScenarioGenerator(0, 'italy').maps = ('i', 't', 'a', 'l', 'y')
+[K12] ScenarioGenerator(inf, maps, **{}) -> OverflowError: cannot convert float infinity to integer
+[K12] ScenarioGenerator(0, maps, **{'max_traffic': inf}) -> OverflowError: cannot convert float infinity to integer
+[K13] draw(1.9) == draw(1): True
+[K14] actor_track(a, nan) = (nan, 0.4, nan)
+[K16] speed0=14.0 speed1=19.0 -> speeds over time [14.0]
+[M1] red_light_runner |t_runner_at_ego_path - t_ego_reaches_conflict| (ego const speed0): n=4924 max=4.34s, >2s: 265

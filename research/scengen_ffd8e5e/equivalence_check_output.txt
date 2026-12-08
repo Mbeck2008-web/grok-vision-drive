@@ -1,0 +1,3 @@
+X18_cutin_relspeed_floor_removed: draw() differs in 0/300000 draws; actor_track differs in 0/100000 valid-domain evaluations (incl. t == trigger and t == trigger+maneuver)
+X20_rl_span_unclamped: draw() differs in 0/300000 draws; actor_track differs in 0/100000 valid-domain evaluations (incl. t == trigger and t == trigger+maneuver)
+X31_speed_dist_t_le_t0: draw() differs in 0/300000 draws; actor_track differs in 0/100000 valid-domain evaluations (incl. t == trigger and t == trigger+maneuver)

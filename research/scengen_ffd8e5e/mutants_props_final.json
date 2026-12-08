@@ -1,0 +1,941 @@
+[
+ {
+  "name": "X01_q_truncates",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid",
+   "draw_no_float_noise",
+   "distribution"
+  ],
+  "hist_detail": "AssertionError: ('cut_in:actors.0.d1_m', 0.4, 0.0, 0.5)",
+  "note": "grid snap truncates",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X02_day_lower_exclusive",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount",
+   "bucket_edges"
+  ],
+  "hist_detail": "AssertionError: ('italy|dawn_dusk|clear|mid|fast', 'italy|day|clear|mid|fast')",
+  "note": "< edge",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X03_day_upper_inclusive",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount",
+   "bucket_edges"
+  ],
+  "hist_detail": "AssertionError: ('small_island|day|clear|high|fast', 'small_island|dawn_dusk|clear|high|fast')",
+  "note": "<= edge",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X04_night_morning_edge",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount",
+   "bucket_edges"
+  ],
+  "hist_detail": "AssertionError: ('east_coast_usa|night|rain|low|mid', 'east_coast_usa|dawn_dusk|rain|low|mid')",
+  "note": "5.0 edge",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X05_density_none_edge",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount",
+   "bucket_edges"
+  ],
+  "hist_detail": "AssertionError: ('italy|dawn_dusk|fog|low|mid', 'italy|dawn_dusk|fog|none|mid')",
+  "note": "0 traffic -> low",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X06_density_mid_edge",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount",
+   "bucket_edges"
+  ],
+  "hist_detail": "AssertionError: ('small_island|day|clear|high|fast', 'small_island|day|clear|mid|fast')",
+  "note": "4 traffic -> high",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X07_speed_fast_edge",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount",
+   "bucket_edges"
+  ],
+  "hist_detail": "AssertionError: ('small_island|night|clear|low|mid', 'small_island|night|clear|low|fast')",
+  "note": "18.0 edge",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X08_bucket_uses_speed1",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount",
+   "bucket_edges"
+  ],
+  "hist_detail": "AssertionError: ('east_coast_usa|day|clear|high|fast', 'east_coast_usa|day|clear|high|mid')",
+  "note": "wrong ego speed in bucket",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X09_validate_nan_unchecked",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "hash_rejects_nan",
+   "validate_bounds_exact_and_outside"
+  ],
+  "hist_detail": "",
+  "note": "NaN passes bounds? (nan<lo False)",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X10_validate_bool_unchecked",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "validate_junk_never_passes"
+  ],
+  "hist_detail": "",
+  "note": "bool as number",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X11_actors_len_lt1",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "validate_enums"
+  ],
+  "hist_detail": "",
+  "note": "2 actors accepted",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X12_scope_inverted",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid",
+   "roundtrip_lossless",
+   "validate_bounds_exact_and_outside",
+   "validate_max_traffic",
+   "validate_coupled_rules",
+   "validate_enums"
+  ],
+  "hist_detail": "AssertionError: (0, ['red_light_runner:actors.0.s0_m 13.5 outside [15.0, 60.0]', 'red_light_runner:actors.0.d0",
+  "note": "family scoping inverted",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X13_rl_d1_unchecked",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "validate_coupled_rules"
+  ],
+  "hist_detail": "",
+  "note": "rule dropped",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X14_stalled_d1_unchecked",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "validate_coupled_rules"
+  ],
+  "hist_detail": "",
+  "note": "rule dropped",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X15_brake_edge",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid",
+   "roundtrip_lossless",
+   "validate_coupled_rules",
+   "wiring_run_clips"
+  ],
+  "hist_detail": "AssertionError: (5, ['cut_in:brake speed1 must be in [speed0-4, speed0]'], {'schema': 1, 'family': 'cut_in', '",
+  "note": "> -> >= on 4.0 m/s brake",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X16_side_zero_allowed",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "validate_enums",
+   "validate_junk_never_passes"
+  ],
+  "hist_detail": "",
+  "note": "side 0 accepted",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X17_spawn_seed_above_max",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid",
+   "roundtrip_lossless",
+   "validate_max_traffic",
+   "wiring_run_clips"
+  ],
+  "hist_detail": "AssertionError: (0, ['spawn_seed 3817122014 outside [1, 2147483646]'], {'schema': 1, 'family': 'cut_in', 'map'",
+  "note": "draw beyond bound",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X18_cutin_relspeed_floor_removed",
+  "result": "SURVIVED",
+  "by": [],
+  "props_failed": [],
+  "hist_detail": "",
+  "note": "redundant clamp?",
+  "hist_rc": 0,
+  "props_rc": 0
+ },
+ {
+  "name": "X19_rl_trigger_unclamped",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid",
+   "roundtrip_lossless",
+   "validate_max_traffic",
+   "wiring_run_clips"
+  ],
+  "hist_detail": "AssertionError: (21, ['red_light_runner:actors.0.trigger_t_s -2.0 outside [0.0, 12.0]'], {'schema': 1, 'family",
+  "note": "clamp dropped",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X20_rl_span_unclamped",
+  "result": "SURVIVED",
+  "by": [],
+  "props_failed": [],
+  "hist_detail": "",
+  "note": "clamp redundant?",
+  "hist_rc": 0,
+  "props_rc": 0
+ },
+ {
+  "name": "X21_route_t_always_zero",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "ego_speed",
+   "distribution"
+  ],
+  "hist_detail": "AssertionError: ('ego.route_t_s', 0.0, 0.0, 10.0)",
+  "note": "turn routes at t=0",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X22_weather_uniform",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "distribution"
+  ],
+  "hist_detail": "AssertionError: ('red_light_runner:actors.0.trigger_t_s', 10.0, 0.0, 12.0)",
+  "note": "weights ignored",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X23_deck_inverted",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid"
+  ],
+  "hist_detail": "",
+  "note": "spawn kinds on wrong map",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X24_load_skips_coverage_sum",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "registry_load_fuzz",
+   "registry_load_structure_fuzz"
+  ],
+  "hist_detail": "",
+  "note": "coverage/accepted check dropped",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X25_save_not_atomic",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "registry_atomic_save"
+  ],
+  "hist_detail": "",
+  "note": "direct write",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X26_linear_not_smoothstep",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "actor_track_shape"
+  ],
+  "hist_detail": "",
+  "note": "lane change profile",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X27_zero_duration_div",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "actor_track_bounds",
+   "actor_track_monotone_continuous",
+   "actor_track_endpoints"
+  ],
+  "hist_detail": "ZeroDivisionError: float division by zero",
+  "note": "dur=0 divides",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X28_ramp_distance_wrong",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "actor_track_shape"
+  ],
+  "hist_detail": "",
+  "note": "distance not the integral",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X29_cross_same_side",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "actor_track_endpoints",
+   "actor_track_shape"
+  ],
+  "hist_detail": "AssertionError: a runner must end on the other side of the ego path",
+  "note": "runner never crosses",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X30_next_63_attempts",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "next_oracle"
+  ],
+  "hist_detail": "",
+  "note": "off by one",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X31_speed_dist_t_le_t0",
+  "result": "SURVIVED",
+  "by": [],
+  "props_failed": [],
+  "hist_detail": "",
+  "note": "equivalent at t==t0?",
+  "hist_rc": 0,
+  "props_rc": 0
+ },
+ {
+  "name": "X32_ctor_min_traffic_1",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "constructor_rejects_bad"
+  ],
+  "hist_detail": "",
+  "note": "max_traffic 0 rejected",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X33_ctor_min_lt_max",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "determinism",
+   "draw_valid",
+   "draw_no_float_noise",
+   "roundtrip_lossless",
+   "hash_every_leaf",
+   "hash_rejects_nan"
+  ],
+  "hist_detail": "",
+  "note": "equal range rejected",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X34_get_index_off_by_one",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "validate_enums"
+  ],
+  "hist_detail": "",
+  "note": "IndexError",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X35_json_ensure_ascii_off",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "determinism",
+   "roundtrip_lossless",
+   "hash_every_leaf",
+   "stream_registry_recount",
+   "registry_roundtrip",
+   "registry_atomic_save"
+  ],
+  "hist_detail": "",
+  "note": "non-ASCII map breaks hash encode",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X36_hash_15_hex",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "hash_every_leaf"
+  ],
+  "hist_detail": "",
+  "note": "hash length",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X37_universe_no_weather",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "bucket_universe_contains_draws"
+  ],
+  "hist_detail": "AssertionError: 144",
+  "note": "bucket total wrong",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X38_fraction_counts_not_buckets",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "fraction > 1",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X39_coverage_one_family",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "per-family lost",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X40_ego_speed_jump_8",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "ego_speed"
+  ],
+  "hist_detail": "",
+  "note": "ego profile too wild",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X41_cutin_v1_floor_removed",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid",
+   "roundtrip_lossless",
+   "validate_bounds_exact_and_outside",
+   "validate_enums"
+  ],
+  "hist_detail": "AssertionError: (420, ['cut_in:actors.0.speed1_mps -1.0 outside [2.0, 30.0]'], {'schema': 1, 'family': 'cut_in",
+  "note": "floor 2.0 dropped",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X42_normal_v0_cap_removed",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid",
+   "validate_max_traffic"
+  ],
+  "hist_detail": "AssertionError: (70, ['normal_traffic:actors.0.speed0_mps 30.5 outside [3.0, 30.0]'], {'schema': 1, 'family': ",
+  "note": "30 m/s cap dropped",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X43_tod_to_24",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "roundtrip_lossless",
+   "wiring_run_clips"
+  ],
+  "hist_detail": "AssertionError: (281, ['tod_h 24.0 outside [0.0, 23.75]'], {'schema': 1, 'family': 'stalled_car', 'map': 'west",
+  "note": "tod above 23.75",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X44_rl_spawn_highway",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "draw_valid"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "runner on a highway",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X45_seed_concat_ambiguity",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "key_injective_small_grid"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "(1,11) == (11,1)",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X46_provenance_seed_zero",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "roundtrip_lossless",
+   "wiring_run_clips"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "provenance wrong",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X47_dup_hash_registered_twice",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "stream_registry_recount",
+   "registry_roundtrip",
+   "registry_atomic_save",
+   "wiring_run_clips"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "extra hash per add",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X48_actor_speed_swapped",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "actor_track_endpoints",
+   "actor_track_shape"
+  ],
+  "hist_detail": "",
+  "note": "speeds swapped",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "X49_trigger_ignored_in_track",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "actor_track_endpoints",
+   "actor_track_shape"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "lateral move ignores trigger",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "X50_ego_speed_max_min",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "ego_speed",
+   "wiring_clip_plan"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "clamp swapped",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "Y01_plan_duration_plus1",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "wiring_clip_plan"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "plan length wrong",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "Y02_plan_tags_drop_family",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "wiring_clip_plan"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "tag lost",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "Y03_write_scenario_overwrites",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "wiring_write_scenario_x_mode"
+  ],
+  "hist_detail": "",
+  "note": "x-mode lost",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "Y04_coverage_rejected_is_accepted",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "wiring_run_clips"
+  ],
+  "hist_detail": "",
+  "note": "wrong counter in coverage file",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "Y05_long_clips_gt1_allowed",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "wiring_rejects_long_clips"
+  ],
+  "hist_detail": "",
+  "note": "1 long clip allowed",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "Y06_plan_seed_session_seed",
+  "result": "SURVIVED",
+  "by": [],
+  "props_failed": [],
+  "hist_detail": "",
+  "note": "plan.seed = run seed (== gen seed via CLI)",
+  "hist_rc": 0,
+  "props_rc": 0
+ },
+ {
+  "name": "Y07_write_scenario_seed_zero",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "wiring_run_clips"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "provenance seed wrong",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "Y08_registry_saved_only_end",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "wiring_run_clips"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "no cross-session dedupe (== Historian D10)",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "Y09_coverage_file_not_written",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "wiring_run_clips"
+  ],
+  "hist_detail": "FileNotFoundError: [Errno 2] No such file or directory: '/tmp/gvd-collect-16mxiwn5/clips_sg1/scenario_coverage",
+  "note": "coverage file absent",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "Y10_traffic_ahead_d0",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "wiring_clip_plan"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "wrong field",
+  "hist_rc": 1,
+  "props_rc": 1
+ },
+ {
+  "name": "Y11_plan_tod_dropped",
+  "result": "KILLED",
+  "by": [
+   "props"
+  ],
+  "props_failed": [
+   "wiring_clip_plan"
+  ],
+  "hist_detail": "",
+  "note": "time of day ignored",
+  "hist_rc": 0,
+  "props_rc": 1
+ },
+ {
+  "name": "Y12_plan_weather_clear",
+  "result": "KILLED",
+  "by": [
+   "hist",
+   "props"
+  ],
+  "props_failed": [
+   "wiring_clip_plan"
+  ],
+  "hist_detail": "AssertionError",
+  "note": "weather ignored",
+  "hist_rc": 1,
+  "props_rc": 1
+ }
+]

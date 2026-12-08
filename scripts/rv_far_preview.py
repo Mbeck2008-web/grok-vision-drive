@@ -200,7 +200,7 @@ def draw_ribbon_overlay(img_rgb: np.ndarray, cam: CameraPose, track: np.ndarray,
     u, v, ok = project_ribbon(cam, track, style)
     layer = np.zeros(img_rgb.shape[:2], np.uint8)
     for uu, vv in zip(u[ok], v[ok]):
-        cv2.circle(layer, (int(uu), int(vv)), 2, 255, -1)
+        cv2.circle(layer, (int(uu), int(vv)), 4, 255, -1)
     m = layer > 0
     color = np.asarray(F.RIBBON_STYLES[style]["fill"], np.float32)
     img_rgb[m] = np.clip(img_rgb[m].astype(np.float32) * 0.25 + color * 0.75, 0, 255).astype(np.uint8)

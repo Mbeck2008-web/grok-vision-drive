@@ -349,18 +349,29 @@ Desktop-IQU45. Tests for 4 and 7 are written first and skip (or assert
 ## Far chase preset and far view (offline, 2026-12-07)
 Michael's target look is the ansr42 "realism view" (camera-pixel splats, ego from behind, flat
 ribbon on the road), "just a lot farther away", with **no distance limit**: draw everything the
-cameras see, out to the full depth they see, from all 8 cameras.
+cameras see, out to the full depth they see, from all 8 cameras. After seeing both, Michael chose
+the **photo** style (the camera's own pixel colours) as the default; the AI/diffusion refinement
+of that look is a separate track and not part of this section.
 - Presets: `reality_view_c.RV_CHASE_PRESETS` = `near` (0, −4, 2.6) −12° vfov 60, `default`
-  (0, −8, 4) −20° vfov 60, `far` (0, −14, 7) **−11°** vfov 50 (ego in the lower third, horizon at
-  ~0.29 H; −24° would aim at the car and cut the far road). All presets use a far plane of 1e6 m.
-  `chase_pose_default` is unchanged.
+  (0, −8, 4) −20° vfov 60, `far` (0, −14, 7) **−11°** vfov 50. Pitch choice: −24° aims at the car
+  itself (car mid-frame, horizon off the top edge, far road lost); −11° keeps the whole ego in the
+  lower third (centre at ~0.75 H, test range 0.667–0.85 H) **and** the horizon at ~0.29 H, so the
+  road runs to the horizon. All presets use a far plane of 1e6 m. `chase_pose_default` is unchanged.
 - `python/viz/rv_far_view.py`: unbounded unprojection (pixels dropped only for non-finite / ≤ 0
   depth or the caller's keep mask; the clip decoder maps the sensor no-return sentinel to NaN),
-  surface-following square splats, ego-body cut, depth-tested ice-blue ribbon. A point budget is a
-  uniform per-pixel stride, never a distance cut.
+  `merge_cameras` over the 8 rig cameras (`RV_FAR_RIG`, same set as `rv_contract.RV_RIG_CAMERAS`),
+  rigid motion compensation of stale cameras (`stale_transform`), surface-following square splats,
+  ego-body cut, depth- and height-tested ribbon. A point budget is a uniform per-point stride,
+  never a distance cut, and the preview driver uses stride 1 (every pixel) under a 2M budget.
+- Ribbon: restyled to the ansr42 planner ribbon: a solid band in that panel's green (RGB ≈ 104,172,90),
+  2.4 m wide, with a glow, its alpha fading with distance down to a floor of 0.12 (never hidden).
+  GVD ice-blue stays selectable (`style="ice"` / `--ribbon ice`). It is the **recorded future ego
+  path** (next 10 s from state.jsonl), not a planner output, and is labelled that way on every frame.
 - `scripts/rv_far_preview.py`: offline GT DEPTH PREVIEW from box clips (sim depth + sem, labelled
-  on every frame). Live stays the placeholder (`RV_FAR_LIVE_ENABLED = False`) until step 0.
-- Tests: `scripts/test_rv_far_view.py` (AC1–AC7 in the module docstring).
+  on every frame; `--ribbon-check` projects the ribbon into the source cameras and scores it against
+  sim sem). Live stays the placeholder (`RV_FAR_LIVE_ENABLED = False`) until step 0.
+- Tests: `scripts/test_rv_far_view.py` (library, AC1–AC10) and `scripts/test_rv_far_preview.py`
+  (driver, on a synthetic 8-camera clip).
 
 ## Step 8 quality rubric (proposed, unmeasured)
 

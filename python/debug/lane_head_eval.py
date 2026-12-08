@@ -13,8 +13,9 @@ Sample (one ``.npz`` per frame):
             NaN where a boundary has no painted line.
   lane_gt_valid  optional float[14] mask, same layout. A boundary slot counts
             only when its mask is > 0.5 (and its value is finite). Without
-            the mask, finite is the only test. A mask shorter than 14 leaves
-            the slots it does not cover invalid.
+            the mask, finite is the only test. A mask shorter than 14 is a
+            malformed record and the whole sample is dropped, the same policy
+            as lane_vs_hough_eval._gt_arrays.
   has_paint bool: any painted lane line visible (False: a no-paint frame)
 
 Metrics per predictor, over painted boundaries at each lookahead:
@@ -79,9 +80,10 @@ def score(samples: Iterable[Mapping[str, Any]], predict: Callable[[Mapping[str, 
         valid_raw = sample.get("lane_gt_valid")
         valid = None
         if valid_raw is not None:
-            valid = np.zeros((LANE_GT_DIM,), dtype=np.float64)
-            got = np.asarray(valid_raw, dtype=np.float64).reshape(-1)[:LANE_GT_DIM]
-            valid[: got.size] = got
+            got = np.asarray(valid_raw, dtype=np.float64).reshape(-1)
+            if got.size < LANE_GT_DIM:
+                continue  # malformed mask: drop the sample, as lane_vs_hough_eval._gt_arrays does
+            valid = got[:LANE_GT_DIM]
         for k, y in enumerate(LOOKAHEADS_M):
             pred_l, pred_r = ego_boundaries(lanes, float(y))
             for slot, pred in ((SLOT_LEFT, pred_l), (SLOT_RIGHT, pred_r)):

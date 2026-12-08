@@ -336,6 +336,24 @@ def main() -> None:
         assert "box_load_1min_median_per_frame" in sm and mm["target_fps"] == 1.0
         assert [f["i"] for f in mm["frames"]] == [2, 4, 6, 8]
 
+        # playback factor: a single-tick (still / legacy "before") window is not "x0.0"
+        tt_p = 100.0 + 0.5 * np.arange(12)
+        assert P.recorded_span_s(tt_p, 3, 4) == 0.5, "one tick covers one recorded tick interval"
+        assert P.recorded_span_s(tt_p, 11, 12) == 0.5, "last tick: the interval from the previous tick"
+        assert P.recorded_span_s(tt_p, 2, 10) == 3.5
+        outl = tmp / "out_legacy_still"
+        P.main(["--clip", str(clip_dir), "--out", str(outl), "--start", "4", "--frames", "1", "--legacy",
+                "--width", "160", "--height", "90", "--fps", "10"])
+        ml = json.loads((outl / "metrics.json").read_text())
+        assert ml["drive_s"] == 0.5 and ml["playback_x"] == 5.0, (ml["drive_s"], ml["playback_x"])
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.suppress(SystemExit):
+            P.parse_args(["--help"])
+        hlp = " ".join(buf.getvalue().split())
+        assert "= real time" not in hlp and "RECORDED time" in hlp and "x0.69" in hlp, "the --fps help must not claim real time"
+
         # D8 density and resolution
         assert P.POINT_BUDGET is None, "no default budget: every valid pixel of every camera, every tick"
         a0 = P.parse_args(["--clip", "x", "--out", "y", "--start", "0"])

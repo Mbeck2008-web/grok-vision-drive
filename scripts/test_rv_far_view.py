@@ -612,6 +612,15 @@ def check_sky_fill_never_overwrites_geometry() -> None:
     # colour follows the ray elevation, smoothly (no flat fill)
     top, near_h = out[2, 20].astype(int), out[hz - 1, 20].astype(int)
     assert not np.array_equal(top, near_h)
+    # the open top of the picture below the horizon (nothing observed above it) is sky; so is a pixel above the
+    # horizon that sits under a building (rule: at/above the horizon OR open to the top)
+    assert mask[hz + 2:hz + 7, :60].all() and mask[hz + 2:hz + 7, 100:].all(), "unobserved rows open to the top are sky even just below the horizon"
+    assert mask[hz - 2, 80], "above the horizon counts as sky even with geometry higher up the column"
+    # colour follows the ray azimuth too: green sky to the left, blue to the right of the view
+    dirs2, cols2 = _sky_samples(colour=lambda d: np.array([40.0, 200.0, 60.0]) if d[0] < 0 else np.array([40.0, 60.0, 200.0]))
+    out_az, m_az = F.sky_fill(img, obs, chase, F.SkyModel.from_samples(dirs2, cols2))
+    left, right = out_az[:hz - 25 + 12, :20][m_az[:hz - 25 + 12, :20]], out_az[:hz - 25 + 12, -20:][m_az[:hz - 25 + 12, -20:]]
+    assert left[:, 1].mean() > left[:, 2].mean() and right[:, 2].mean() > right[:, 1].mean(), "sky follows the ray azimuth"
     # fallback gradient when the cameras saw no sky at all: smooth, never black
     fb = F.SkyModel.from_samples(np.empty((0, 3)), np.empty((0, 3), np.uint8))
     assert fb.source == "fallback_gradient"
@@ -639,7 +648,7 @@ def _car_pts(cx, cy, colour=(255, 0, 0)):
 def check_world_memory_excludes_vehicles_and_ages() -> None:
     mem = F.WorldMemory(voxel_m=0.1, max_age_s=5.0, max_voxels=100_000, veh_margin_m=1.5)
     g, gc = _mem_ground()
-    car, cc = _car_pts(10.0, 5.0)
+    car, cc = _car_pts(4.0, 10.0)
     pts = np.concatenate([g, car])
     cols = np.concatenate([gc, cc])
     is_car = np.r_[np.zeros(len(g), bool), np.ones(len(car), bool)]
@@ -651,22 +660,23 @@ def check_world_memory_excludes_vehicles_and_ages() -> None:
     assert d.min() >= 1.5 - 1e-6, "points within the vehicle margin are not stored either"
     # the car drives away; the ground where it stood is real and now stored; it is still not in memory anywhere
     car2, cc2 = _car_pts(-5.0, 12.0)
-    g2, gc2 = _mem_ground(x0=7.0, x1=13.0, y0=2.0, y1=8.0)
+    g2, gc2 = _mem_ground(x0=3.2, x1=6.0, y0=8.0, y1=12.0)
     pts2 = np.concatenate([g, g2, car2])
     cols2 = np.concatenate([gc, gc2, cc2])
     is_car2 = np.r_[np.zeros(len(g) + len(g2), bool), np.ones(len(car2), bool)]
     mem.add(pts2, cols2, np.full(len(pts2), 0.2), 1.0, vehicle=is_car2)
     pos, rgb, _, t = mem.points()
     assert not (rgb == np.array([255, 0, 0], np.uint8)).all(axis=1).any(), "a moved car leaves no ghost"
-    in_old = (np.abs(pos[:, 0] - 10.0) < 1.0) & (np.abs(pos[:, 1] - 5.0) < 2.0) & (pos[:, 2] > 0.1)
+    in_old = (np.abs(pos[:, 0] - 4.0) < 1.0) & (np.abs(pos[:, 1] - 10.0) < 2.0) & (pos[:, 2] > 0.1)
     in_new = (np.abs(pos[:, 0] + 5.0) < 1.0) & (np.abs(pos[:, 1] - 12.0) < 2.0) & (pos[:, 2] > 0.1)
     assert not in_old.any() and not in_new.any()
-    assert ((np.abs(pos[:, 0] - 10.0) < 2.0) & (np.abs(pos[:, 1] - 5.0) < 2.0) & (pos[:, 2] < 0.1)).any(), \
+    assert ((np.abs(pos[:, 0] - 4.0) < 1.5) & (np.abs(pos[:, 1] - 10.0) < 1.5) & (pos[:, 2] < 0.1)).any(), \
         "ground a car no longer covers is stored from the fresh frame"
     # latest observation wins per voxel, age follows it
     assert float(t.max()) == 1.0 and (t == 1.0).sum() >= len(g) * 0.9
     assert F.WorldMemory.age_s(t, 3.0).max() <= 3.0
     n = len(mem)
+    assert len(mem.points(3.0)[0]) == n and len(mem.points(7.0)[0]) == 0, "points(t_now) hides entries past max_age_s"
     mem.prune(5.5)
     assert 0 < len(mem) <= n and mem.points()[3].min() >= 0.5 - 1e-9, "ages beyond max_age_s are dropped"
     mem.prune(7.0)

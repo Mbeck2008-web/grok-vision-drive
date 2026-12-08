@@ -14,6 +14,8 @@ D7 Ribbon-vs-sem check: fraction on road classes, overlay drawn in the ribbon co
 D8 Density/resolution (Michael 10:15 PM): stride 1 on every camera at native resolution, a budget above
    the native pixel count, output frame size honoured (not raised), stride/budget flags honoured.
 D9 Research pass A: <= 9 px hole fill only; real-pixel re-texture with a per-camera visibility test.
+D11 Frame cadence (Michael 11:18 PM): target fps (default 2) renders every Nth recorded frame, the memory still
+   ingests EVERY recorded frame, and the output never falls below the 1 fps floor (>= 1 frame per recorded second).
 D10 Sky / memory / shadow layers (Michael 10:12-10:13 PM): fresh observations always win, memory is
    world-anchored and never holds a vehicle, per-layer pixel tags land in metrics.json and summary.json.
 """
@@ -238,6 +240,49 @@ def main() -> None:
         lit = canvas.reshape(-1, 3).astype(int)
         lit = lit[lit.sum(axis=1) > 0]
         assert lit.shape[0] > 200 and np.all(lit[:, 1] >= lit[:, 0]) and np.all(lit[:, 1] >= lit[:, 2])
+
+        # D11 frame cadence: target fps, 1 fps floor, memory ingests every recorded frame
+        assert P.DEFAULT_TARGET_FPS == 2.0 and P.MIN_OUTPUT_FPS == 1.0
+        assert P.parse_args(["--clip", "x", "--out", "y", "--start", "0"]).target_fps == 2.0
+        assert P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--target-fps", "4"]).target_fps == 4.0
+        tt = 100.0 + 0.12 * np.arange(300)
+        sel = P.select_ticks(tt, 0, 300, 2.0)
+        gaps = np.diff(tt[sel])
+        assert sel[0] == 0 and 0.48 <= gaps.min() and gaps.max() <= 1.0 and 1.9 < P.output_fps(tt, sel) <= 2.1, (gaps.min(), gaps.max())
+        assert abs(len(sel) - 36 / 0.5) <= 2, "about 2 frames per recorded second at the default target"
+        for tgt in (0.2, 0.5, 0.99):  # a target below the floor is clamped to it: still >= 1 frame per recorded second
+            sel_f = P.select_ticks(tt, 0, 300, tgt)
+            assert np.diff(tt[sel_f]).max() <= 1.0 + 1e-9 and P.output_fps(tt, sel_f) >= 1.0 - 1e-9, tgt
+        assert P.select_ticks(tt, 0, 300, 1000.0) == list(range(300)), "a high target renders every recorded frame"
+        jit = 100.0 + np.cumsum(np.random.default_rng(1).uniform(0.05, 0.45, 300))
+        for tgt in (1.0, 2.0, 5.0, 0.3):
+            assert np.diff(jit[P.select_ticks(jit, 0, 300, tgt)]).max() <= 1.0 + 1e-9, tgt
+        assert {40, 41, 97} <= set(P.select_ticks(tt, 0, 300, 2.0, force=(40, 41, 97)))
+        assert np.diff(tt[P.select_ticks(tt, 0, 300, 2.0, force=(40, 41, 97))]).max() <= 1.0
+        for bad in (0.0, -1.0):
+            try:
+                P.select_ticks(tt, 0, 10, bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("target fps must be positive")
+        seen: list[int] = []
+        real_update = P.update_memory
+        P.update_memory = lambda enh_, clip_, k_, cloud_: (seen.append(k_), real_update(enh_, clip_, k_, cloud_))[1]
+        try:
+            outc = tmp / "out_cadence"
+            P.main(["--clip", str(clip_dir), "--out", str(outc), "--start", "2", "--frames", "8", "--stills", "0",
+                    "--width", "160", "--height", "90", "--target-fps", "1", "--fps", "1", "--memory-warmup", "2"])
+        finally:
+            P.update_memory = real_update
+        assert set(range(2, 10)) <= set(seen), ("the memory must ingest every recorded tick", sorted(set(seen)))
+        sm = json.loads((outc / "summary.json").read_text())
+        mm = json.loads((outc / "metrics.json").read_text())
+        assert sm["target_fps"] == 1.0 and sm["frames"] == 4 and sm["recorded_ticks_in_window"] == 8
+        assert sm["ticks_ingested_into_memory"] == 8 and sm["min_output_fps_recorded"] >= 1.0 - 1e-9
+        assert sm["max_gap_recorded_s"] <= 1.0 + 1e-9 and sm["wall_s_per_frame_median"] > 0 and sm["achieved_fps_wall"] > 0
+        assert "box_load_1min_median_per_frame" in sm and mm["target_fps"] == 1.0
+        assert [f["i"] for f in mm["frames"]] == [2, 4, 6, 8]
 
         # D8 density and resolution
         assert P.POINT_BUDGET >= 8 * 640 * 480, "the budget must never thin native 8-cam stride-1 input"

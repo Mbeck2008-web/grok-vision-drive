@@ -23,6 +23,11 @@ AC8 Photo style default, ribbon restyled to the ansr42 planner-ribbon look (soli
 AC9 All 8 rig cameras are merged and rendered (``merge_cameras``), uniform budget only, stale
     cameras are motion-compensated by a rigid transform (``stale_transform``).
 AC10 Pins for painter order, keep-mask / label alignment, boundary constants, ribbon colours.
+AC11 Sky fill (Michael 10:12 PM): unobserved pixels above the horizon / open to the top get the cameras'
+    own sky colour along the ray (smooth gradient fallback, never black); sky never overwrites geometry.
+AC12 World-anchored memory: fills only pixels no current frame observes; fresh observations always win;
+    vehicles (GT labels) are never stored, so a moved car leaves no ghost; entries age out; pixels no
+    frame ever saw stay unfilled (plain soft shadow fallback only near the ego, never invented).
 """
 from __future__ import annotations
 
@@ -571,6 +576,164 @@ def check_stale_transform() -> None:
 
 
 
+def _sky_samples(n_az: int = 72, n_el: int = 40, colour=None):
+    az = np.radians(np.linspace(-180.0, 180.0, n_az, endpoint=False))
+    el = np.radians(np.linspace(-20.0, 85.0, n_el))
+    a, e = np.meshgrid(az, el)
+    dirs = np.stack([np.sin(a) * np.cos(e), np.cos(a) * np.cos(e), np.sin(e)], axis=-1).reshape(-1, 3)
+    return dirs, np.stack([colour(d) for d in dirs]).astype(np.uint8)
+
+
+def check_sky_fill_never_overwrites_geometry() -> None:
+    chase = C.chase_pose_preset("far", 160, 90)
+    # camera sky: blue ahead (+y), red behind; brighter with elevation
+    def col(d):
+        base = np.array([30.0, 60.0, 200.0]) if d[1] > 0 else np.array([200.0, 60.0, 30.0])
+        return np.clip(base + 40.0 * d[2], 0, 255)
+
+    dirs, cols = _sky_samples(colour=col)
+    model = F.SkyModel.from_samples(dirs, cols)
+    assert model.source == "camera"
+    h, w = chase.height, chase.width
+    hz = int(F.horizon_v(chase))
+    rng = np.random.default_rng(3)
+    img = rng.integers(30, 200, (h, w, 3), dtype=np.uint8)
+    obs = np.zeros((h, w), bool)
+    obs[hz + 8:, :] = True                       # ground below the horizon
+    obs[hz - 20:hz - 5, 60:100] = True           # a building above the horizon
+    obs[hz + 20:hz + 26, 20:40] = False          # an enclosed hole in the ground (geometry above it)
+    out, mask = F.sky_fill(img, obs, chase, model)
+    assert np.array_equal(out[obs], img[obs]), "sky must never overwrite a pixel that has geometry"
+    assert not (mask & obs).any() and mask.any()
+    assert not mask[hz + 20:hz + 26, 20:40].any(), "an enclosed hole under geometry is not sky"
+    assert mask[:hz - 25, :].all(), "everything open to the top above the horizon is sky"
+    assert (out[mask].astype(int).sum(axis=1) > 0).all() and tuple(out[0, 80]) != tuple(F.UNKNOWN_RGB)
+    assert float(out[mask][:, 2].mean()) > float(out[mask][:, 0].mean()), "forward rays take the forward (blue) sky"
+    # colour follows the ray elevation, smoothly (no flat fill)
+    top, near_h = out[2, 80].astype(int), out[max(hz - 26, 3), 80].astype(int)
+    assert not np.array_equal(top, near_h)
+    # fallback gradient when the cameras saw no sky at all: smooth, never black
+    fb = F.SkyModel.from_samples(np.empty((0, 3)), np.empty((0, 3), np.uint8))
+    assert fb.source == "fallback_gradient"
+    out2, m2 = F.sky_fill(img, obs, chase, fb)
+    assert np.array_equal(out2[obs], img[obs]) and (out2[m2].astype(int).sum(axis=1) > 60).all()
+    assert not np.array_equal(out2[2, 80], out2[hz - 26 if hz > 30 else 20, 80])
+    # nothing unobserved -> nothing changes
+    full = np.ones((h, w), bool)
+    o3, m3 = F.sky_fill(img, full, chase, model)
+    assert np.array_equal(o3, img) and not m3.any()
+
+
+def _mem_ground(x0=-3.0, x1=3.0, y0=0.0, y1=20.0, step=0.2, colour=(90, 140, 70)):
+    xs, ys = np.meshgrid(np.arange(x0, x1, step), np.arange(y0, y1, step))
+    p = np.stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)], axis=1)
+    return p, np.tile(np.asarray(colour, np.uint8), (p.shape[0], 1))
+
+
+def _car_pts(cx, cy, colour=(255, 0, 0)):
+    xs, ys, zs = np.meshgrid(np.arange(-1.0, 1.01, 0.2), np.arange(-2.0, 2.01, 0.2), np.arange(0.2, 1.5, 0.2))
+    p = np.stack([xs.ravel() + cx, ys.ravel() + cy, zs.ravel()], axis=1)
+    return p, np.tile(np.asarray(colour, np.uint8), (p.shape[0], 1))
+
+
+def check_world_memory_excludes_vehicles_and_ages() -> None:
+    mem = F.WorldMemory(voxel_m=0.1, max_age_s=5.0, max_voxels=100_000, veh_margin_m=1.5)
+    g, gc = _mem_ground()
+    car, cc = _car_pts(10.0, 5.0)
+    pts = np.concatenate([g, car])
+    cols = np.concatenate([gc, cc])
+    is_car = np.r_[np.zeros(len(g), bool), np.ones(len(car), bool)]
+    foot = np.full(len(pts), 0.2)
+    mem.add(pts, cols, foot, 0.0, vehicle=is_car)
+    pos, rgb, _, t = mem.points()
+    assert len(mem) == len(pos) > 0 and not (rgb == np.array([255, 0, 0], np.uint8)).all(axis=1).any(), "a car is never memory"
+    d = np.linalg.norm(pos[:, None, :2] - car[None, ::7, :2], axis=2).min(axis=1)
+    assert d.min() >= 1.5 - 1e-6, "points within the vehicle margin are not stored either"
+    # the car drives away; the ground where it stood is real and now stored; it is still not in memory anywhere
+    car2, cc2 = _car_pts(-5.0, 12.0)
+    g2, gc2 = _mem_ground(x0=7.0, x1=13.0, y0=2.0, y1=8.0)
+    pts2 = np.concatenate([g, g2, car2])
+    cols2 = np.concatenate([gc, gc2, cc2])
+    is_car2 = np.r_[np.zeros(len(g) + len(g2), bool), np.ones(len(car2), bool)]
+    mem.add(pts2, cols2, np.full(len(pts2), 0.2), 1.0, vehicle=is_car2)
+    pos, rgb, _, t = mem.points()
+    assert not (rgb == np.array([255, 0, 0], np.uint8)).all(axis=1).any(), "a moved car leaves no ghost"
+    in_old = (np.abs(pos[:, 0] - 10.0) < 1.0) & (np.abs(pos[:, 1] - 5.0) < 2.0) & (pos[:, 2] > 0.1)
+    in_new = (np.abs(pos[:, 0] + 5.0) < 1.0) & (np.abs(pos[:, 1] - 12.0) < 2.0) & (pos[:, 2] > 0.1)
+    assert not in_old.any() and not in_new.any()
+    assert ((np.abs(pos[:, 0] - 10.0) < 2.0) & (np.abs(pos[:, 1] - 5.0) < 2.0) & (pos[:, 2] < 0.1)).any(), \
+        "ground a car no longer covers is stored from the fresh frame"
+    # latest observation wins per voxel, age follows it
+    assert float(t.max()) == 1.0 and (t == 1.0).sum() >= len(g) * 0.9
+    assert F.WorldMemory.age_s(t, 3.0).max() <= 3.0
+    n = len(mem)
+    mem.prune(5.5)
+    assert 0 < len(mem) <= n and mem.points()[3].min() >= 0.5 - 1e-9, "ages beyond max_age_s are dropped"
+    mem.prune(7.0)
+    assert len(mem) == 0
+    # non-finite and absurd coordinates are dropped, never raise
+    bad = np.array([[np.nan, 0, 0], [0, np.inf, 0], [1e12, 0, 0], [1.0, 1.0, 0.0]])
+    assert mem.add(bad, np.zeros((4, 3), np.uint8), np.full(4, 0.1), 8.0) == 1
+    # RAM cap keeps the newest
+    small = F.WorldMemory(voxel_m=0.1, max_age_s=100.0, max_voxels=500)
+    for k in range(4):
+        gg, cg = _mem_ground(x0=k * 10.0, x1=k * 10.0 + 5.0, y0=0.0, y1=5.0, step=0.1)
+        small.add(gg, cg, np.full(len(gg), 0.1), float(k))
+    assert len(small) <= 500 and small.points()[3].min() >= 2.0
+
+
+def check_memory_fills_only_unobserved() -> None:
+    chase = C.chase_pose_preset("far", 160, 90)
+    h, w = chase.height, chase.width
+    g, gc = _mem_ground(x0=-6.0, x1=6.0, y0=0.0, y1=40.0, step=0.1, colour=(10, 220, 30))
+    foot = np.full(len(g), 0.25)
+    age = np.full(len(g), 2.5)
+    obs = np.zeros((h, w), bool)
+    obs[:, : w // 2] = True                                  # the left half is fresh geometry
+    img = np.zeros((h, w, 3), np.uint8)
+    img[obs] = (200, 40, 40)
+    layer = F.render_memory(g, gc, foot, age, chase, obs)
+    out, filled = F.fill_unobserved(img, obs, layer)
+    assert np.array_equal(out[obs], img[obs]), "memory never overwrites a currently observed pixel"
+    assert not (filled & obs).any() and filled.any()
+    assert (out[filled] == np.array([10, 220, 30], np.uint8)).all()
+    assert (layer.label[filled] == 2500).all(), "per-pixel memory age (ms) is carried"
+    unseen = ~obs & ~layer.observed
+    assert unseen.any() and np.array_equal(out[unseen], img[unseen]), "pixels no frame ever saw are not invented"
+    assert not filled[unseen].any()
+    # fully observed frame: memory contributes nothing
+    full = np.ones((h, w), bool)
+    l2 = F.render_memory(g, gc, foot, age, chase, full)
+    o2, f2 = F.fill_unobserved(img, full, l2)
+    assert l2.point_count == 0 and not f2.any() and np.array_equal(o2, img)
+    # empty memory
+    l3 = F.render_memory(np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty(0), np.empty(0), chase, obs)
+    assert l3.point_count == 0 and not F.fill_unobserved(img, obs, l3)[1].any()
+
+
+def check_shadow_fallback_is_plain_and_local() -> None:
+    chase = C.chase_pose_preset("far", 160, 90)
+    h, w = chase.height, chase.width
+    img = np.zeros((h, w, 3), np.uint8)
+    taken = np.zeros((h, w), bool)
+    taken[:4, :] = True
+    taken[:, :10] = True
+    img[taken] = (9, 9, 9)
+    out, mask = F.shadow_fill(img, taken, chase, (100, 100, 100))
+    assert np.array_equal(out[taken], img[taken]) and not (mask & taken).any()
+    assert mask.any() and (out[mask].max(axis=1) <= 56).all(), "a darkened road colour, never brighter than the road"
+    assert (out[mask].min(axis=1) > 0).all()
+    hz = int(F.horizon_v(chase))
+    assert not mask[:hz, :].any(), "no ground shadow above the horizon"
+    rest = ~taken & ~mask
+    assert rest.any() and np.array_equal(out[rest], img[rest]), "beyond the shadow radius pixels stay unfilled"
+    # soft: strongest near the ego, fading outward
+    dirs = F.chase_ray_dirs(chase)
+    t = (0.0 - chase.pos[2]) / np.where(dirs[..., 2] < -1e-6, dirs[..., 2], np.nan)
+    r = np.hypot(chase.pos[0] + t * dirs[..., 0], chase.pos[1] + t * dirs[..., 1])
+    assert float(out[mask & (r < 4)].mean()) > float(out[mask & (r > 0.8 * F.SHADOW_RADIUS_M)].mean())
+
+
 def main() -> None:
     check_preset_pose_math()
     check_ego_lower_third()
@@ -589,6 +752,10 @@ def main() -> None:
     check_ribbon_green_glow_fade()
     check_all_eight_cams_in_render_path()
     check_stale_transform()
+    check_sky_fill_never_overwrites_geometry()
+    check_world_memory_excludes_vehicles_and_ages()
+    check_memory_fills_only_unobserved()
+    check_shadow_fallback_is_plain_and_local()
     print("test_rv_far_view: OK")
 
 
@@ -662,3 +829,19 @@ def test_all_eight_cams_in_render_path() -> None:
 
 def test_stale_transform() -> None:
     check_stale_transform()
+
+
+def test_sky_fill_never_overwrites_geometry() -> None:
+    check_sky_fill_never_overwrites_geometry()
+
+
+def test_world_memory_excludes_vehicles_and_ages() -> None:
+    check_world_memory_excludes_vehicles_and_ages()
+
+
+def test_memory_fills_only_unobserved() -> None:
+    check_memory_fills_only_unobserved()
+
+
+def test_shadow_fallback_is_plain_and_local() -> None:
+    check_shadow_fallback_is_plain_and_local()

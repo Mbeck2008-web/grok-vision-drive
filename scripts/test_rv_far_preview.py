@@ -11,6 +11,11 @@ D4 Stale cameras are motion-compensated into the current ego frame by the record
 D5 The chase is the far preset; the default style is photo with the green planner-style ribbon.
 D6 render_tick draws the splats and the ribbon; CLI main() writes frames, stills, metrics, MP4.
 D7 Ribbon-vs-sem check: fraction on road classes, overlay drawn in the ribbon colour.
+D8 Density/resolution (Michael 10:15 PM): stride 1 on every camera at native resolution, a budget above
+   the native pixel count, output frame size honoured (not raised), stride/budget flags honoured.
+D9 Research pass A: <= 9 px hole fill only; real-pixel re-texture with a per-camera visibility test.
+D10 Sky / memory / shadow layers (Michael 10:12-10:13 PM): fresh observations always win, memory is
+   world-anchored and never holds a vehicle, per-layer pixel tags land in metrics.json and summary.json.
 """
 from __future__ import annotations
 
@@ -167,6 +172,14 @@ def main() -> None:
         assert metrics["style"] == "photo" and metrics["ribbon_style"] == "green" and len(metrics["frames"]) == 2
         assert (out / "frames" / "0000.png").is_file() and (out / "still_tick00002.png").is_file()
         assert list(out.glob("ribbon_check_tick*.jpg")), "ribbon check overlays written for stills"
+        f0 = cv2.imread(str(out / "frames" / "0000.png"))
+        assert f0.shape == (180, 320, 3), "the requested output size is honoured"
+        assert (metrics["width"], metrics["height"], metrics["stride"], metrics["point_budget"]) == (320, 180, 1, P.POINT_BUDGET)
+        summ = json.loads((out / "summary.json").read_text())
+        assert summ["frames"] == 2 and summ["stride"] == 1 and summ["peak_rss_mb"] > 0
+        assert summ["memory_filled_px_total"] == sum(f["px_memory"] for f in metrics["frames"])
+        assert summ["sky_px_total"] == sum(f["px_sky"] for f in metrics["frames"])
+        assert 0.0 <= summ["memory_pct_of_pixels_median"] <= 100.0 and "memory_age_max_s" in summ
         if shutil.which("ffmpeg"):
             assert (out / "rv_far.mp4").stat().st_size > 1000
 
@@ -214,6 +227,94 @@ def main() -> None:
         lit = canvas.reshape(-1, 3).astype(int)
         lit = lit[lit.sum(axis=1) > 0]
         assert lit.shape[0] > 200 and np.all(lit[:, 1] >= lit[:, 0]) and np.all(lit[:, 1] >= lit[:, 2])
+
+        # D8 density and resolution
+        assert P.POINT_BUDGET >= 8 * 640 * 480, "the budget must never thin native 8-cam stride-1 input"
+        a0 = P.parse_args(["--clip", "x", "--out", "y", "--start", "0"])
+        assert a0.stride == 1 and (a0.width, a0.height) == (960, 540) and a0.point_budget == P.POINT_BUDGET
+        a1 = P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--stride", "2", "--point-budget", "123",
+                           "--width", "320", "--height", "180", "--no-memory", "--no-sky", "--no-retex", "--no-shadow"])
+        assert (a1.stride, a1.point_budget, a1.width, a1.height) == (2, 123, 320, 180)
+        assert a1.no_memory and a1.no_sky and a1.no_retex and a1.no_shadow and a0.memory_warmup >= 1
+        full1, _ = P.gather(clip, i, "all", road, stride=1)
+        full2, _ = P.gather(clip, i, "all", road, stride=2)
+        assert full1.pts.shape[0] == 8 * PER_CAM_ALL and full2.pts.shape[0] == 8 * 3 * (W // 2), full2.pts.shape
+        thin, _ = P.gather(clip, i, "all", road, budget=100)
+        assert 50 <= thin.pts.shape[0] <= 100
+        d_all = np.linalg.norm(full1.pts[:, :2], axis=1)
+        d_thin = np.linalg.norm(thin.pts[:, :2], axis=1)
+        assert abs(float((d_thin > 150).mean()) - float((d_all > 150).mean())) < 0.1, "budget thinning is not by distance"
+
+        # D9 pass A: small-hole fill and re-texture
+        obs = np.ones((60, 80), bool)
+        obs[10:15, 10:15] = False     # 5 px hole
+        obs[25:55, 30:70] = False     # large unseen area
+        base = np.zeros((60, 80, 3), np.uint8)
+        base[obs] = (50, 60, 70)
+        filled_img, hole = P.small_hole_fill(base, obs)
+        assert hole[10:15, 10:15].all() and not hole[28:52, 33:67].any(), "only holes <= 9 px are closed"
+        assert np.array_equal(filled_img[obs], base[obs]) and not (hole & obs).any()
+        assert np.abs(filled_img[10:15, 10:15].astype(int) - np.array([50, 60, 70])).max() <= 1
+        assert (filled_img[28:52, 33:67] == 0).all(), "a large unseen area is never invented"
+
+        chase_s = P.make_chase(320, 180)
+        cache: dict = {}
+        cl_s, _ = P.gather(clip, i, "all", road, cache=cache)
+        assert set(cache) == set(F.RV_FAR_RIG) and all(len(v) == 3 for v in cache.values())
+        sc = F.render_splats(cl_s.pts, cl_s.cols, cl_s.foot, chase_s, labels=cl_s.labels)
+        only_main = {"main": (cache["main"][0], np.full_like(cache["main"][1], (10, 200, 30)), cache["main"][2])}
+        vs, us, col, src = P.retexture(clip, i, chase_s, sc.depth_m, sc.observed, sc.height_m, only_main)
+        got = src >= 0
+        assert vs.size == int(sc.observed.sum()) and got.any()
+        assert (np.rint(col[got]) == np.array([10, 200, 30])).all() and (src[got] == F.RV_FAR_RIG.index("main")).all()
+        wall = {"main": (cache["main"][0], only_main["main"][1], np.full_like(cache["main"][2], 1.0))}
+        assert not (P.retexture(clip, i, chase_s, sc.depth_m, sc.observed, sc.height_m, wall)[3] >= 0).any(), \
+            "a source pixel whose own depth says something nearer is in front is never sampled"
+
+        # D10 layers: fresh wins, disjoint tags, memory never holds a vehicle
+        enh = P.make_enhance(clip)
+        assert enh.memory is not None and enh.sky and enh.shadow and enh.retex
+        P.warm_memory(clip, enh, 0, 3, "all", road)
+        assert len(enh.memory) > 0
+        for k in (3, 4, 5):
+            img_on, m_on = P.render_tick(clip, k, chase_s, None, "all", road, "green", 10.0, enh=enh)
+            L = enh.last
+            img_off, m_off = P.render_tick(clip, k, chase_s, None, "all", road, "green", 10.0)
+            tags = ("observed", "hole", "memory", "sky", "shadow")
+            for a_ in tags:
+                for b_ in tags:
+                    if a_ < b_:
+                        assert not (L[a_] & L[b_]).any(), (k, a_, b_)
+            touched = L["hole"] | L["memory"] | L["sky"] | L["shadow"]
+            assert not (touched & L["observed"]).any(), "fresh observations always win"
+            mid = slice(60, 118)
+            same = ~(touched | L["observed"])[mid]
+            assert np.array_equal(img_on[mid][same], img_off[mid][same]), "untouched pixels are identical"
+            for key in ("memory", "sky", "shadow", "hole"):
+                assert m_on[f"px_{key}"] == int(L[key].sum())
+            assert m_on["px_total"] == 320 * 180 and m_on["px_observed"] == int(L["observed"].sum())
+            assert m_on["px_unfilled"] == int((~(L["observed"] | touched)).sum())
+            assert 0.0 <= m_on["memory_pct_of_pixels"] <= 100.0 and m_on["memory_pct_of_unobserved"] <= 100.0
+            assert m_on["memory_age_max_s"] <= enh.memory.max_age_s + 1e-9 and "peak_rss_mb" in m_on
+            assert "px_memory" not in m_off
+            assert m_on["sky_source"] in ("camera", "fallback_gradient")
+            assert (img_on[L["sky"]].astype(int).sum(axis=1) > 0).all()
+        # a car is never stored, at either position
+        enh.vehicle_ids = frozenset({5})
+        enh.memory = F.WorldMemory()
+        red = np.array([255, 0, 0], np.uint8)
+        for k, cy in ((6, 20.0), (7, 30.0)):
+            xs, ys, zs = np.meshgrid(np.arange(-1, 1.1, 0.2), np.arange(-2, 2.1, 0.2), np.arange(0.2, 1.5, 0.2))
+            carp = np.stack([xs.ravel(), ys.ravel() + cy, zs.ravel()], axis=1)
+            roadp = np.stack([np.random.default_rng(k).uniform(-5, 5, 400), np.random.default_rng(k + 1).uniform(5, 40, 400),
+                              np.zeros(400)], axis=1)
+            pts = np.concatenate([roadp, carp])
+            cols = np.concatenate([np.tile(np.array([80, 90, 80], np.uint8), (400, 1)), np.tile(red, (len(carp), 1))])
+            labs = np.r_[np.full(400, ASPHALT), np.full(len(carp), 5)].astype(np.int32)
+            cloud = F.MergedCloud(pts, cols, np.full(len(pts), 0.2), labs, np.zeros(len(pts), np.int8), ("main",))
+            P.update_memory(enh, clip, k, cloud)
+            pos, rgb_m, _, _ = enh.memory.points()
+            assert len(pos) > 0 and not (rgb_m == red).all(axis=1).any(), "no vehicle in memory"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("test_rv_far_preview: OK")

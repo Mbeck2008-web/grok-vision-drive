@@ -8,6 +8,7 @@ python.train.clip_qc and are justified from measured clip data.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
 import sys
@@ -449,7 +450,11 @@ def test_d5_recover_key_written() -> None:
 
 def _png(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (16, 12), (40, 80, 120)).save(path)
+    img = Image.new("RGB", (16, 12), (40, 80, 120))
+    # Distinct pixels per filename so a moving-pose fixture is not flagged stale_frame.
+    tag = int(hashlib.md5(path.name.encode()).hexdigest()[:6], 16)
+    img.putpixel((0, 0), ((tag >> 16) & 255, (tag >> 8) & 255, tag & 255))
+    img.save(path)
 
 
 def _lane_tech() -> dict:
@@ -481,8 +486,6 @@ def _q1_clip(td: str, n: int = 80, *, with_gt: bool = True) -> Path:
 
 
 def _tree_digest(clip: Path, skip: set[str]) -> dict[str, str]:
-    import hashlib
-
     out: dict[str, str] = {}
     for f in sorted(p for p in clip.rglob("*") if p.is_file()):
         rel = f.relative_to(clip).as_posix()

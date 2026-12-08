@@ -94,6 +94,7 @@ MASK_REASON_ORDER = (
     "abrupt_turn",
     "over_line_corner",
     "wrong_way",
+    "stale_frame",
 )
 # QC flags: computed and reported per row (``flags``, ``flag_counts``). They are
 # NOT mask reasons. The thresholds behind them (off_road 0.10 cap, exposure
@@ -1640,6 +1641,9 @@ def analyze_clip(
         sem_background_by_i=sem_fracs or None,
         enforce_flags=enforce,
     )
+    from python.train.stale_frame_qc import apply_row_image_masks
+
+    apply_row_image_masks(analysis, clip, rows)
     clip_class, reason_codes = classify_clip(
         clip,
         analysis,
@@ -1674,6 +1678,7 @@ def analyze_clip(
         "enforce_flags": analysis["enforce_flags"],
         "highway_lane_spread": analysis["highway_lane_spread"],
         "excluded_target_fields": list(EXCLUDED_TARGET_FIELDS),
+        "stale_frames": analysis.get("stale_frames"),
         "rows": analysis["rows"],
     }
 
@@ -1777,6 +1782,9 @@ def apply_clip_qc_masks(
             signal_radius_m=signal_radius_m,
             enforce_flags=enforce,
         )
+        from python.train.stale_frame_qc import apply_row_image_masks
+
+        apply_row_image_masks(analysis, src_dir, sub)
         for name, cnt in analysis["reason_counts"].items():
             agg_counts[name] = agg_counts.get(name, 0) + int(cnt)
         for name, cnt in analysis["flag_counts"].items():

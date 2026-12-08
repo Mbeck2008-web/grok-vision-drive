@@ -142,6 +142,8 @@ def check_score_centers_huge_finite_inputs() -> None:
     s = score_centers([1e200, 0.0, 1.0], [-1e200, 0.0, 2.0])
     assert s["n"] == 3 and all(s[k] is not None and math.isfinite(s[k]) for k in ("rms", "bias", "rms_mean")), s
     assert abs(s["rms"] / 2e200 - math.sqrt(1.0 / 3.0)) < 1e-9, s["rms"]
+    assert abs(s["bias"] / 1e200 - 2.0 / 3.0) < 1e-9, s["bias"]  # err = [2e200, 0, -1]
+    assert abs(s["rms_mean"] / 1e200 - math.sqrt(2.0 / 9.0)) < 1e-9, s["rms_mean"]  # truth = [-1e200, 0, 2]
     # The 1e200 pair dominates and is anti-correlated: r is -1 to within the 1.0 vs 2.0 tail.
     assert s["r"] is not None and abs(s["r"] + 1.0) < 1e-6, s["r"]
     # r is scale-invariant: the same shape scaled by 1e200 gives the same r as at ordinary scale.

@@ -182,6 +182,17 @@ def main() -> None:
         assert 0.0 <= summ["memory_pct_of_pixels_median"] <= 100.0 and "memory_age_max_s" in summ
         if shutil.which("ffmpeg"):
             assert (out / "rv_far.mp4").stat().st_size > 1000
+        # CI has no ffmpeg: the MP4 is optional, everything else is still written (PR #323 CI failure at 53dcc10..8afc832)
+        import os
+        out2 = tmp / "out_noffmpeg"
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(tmp / "empty_bin")
+        try:
+            P.main(["--clip", str(clip_dir), "--out", str(out2), "--start", "2", "--frames", "1", "--stills", "0",
+                    "--width", "160", "--height", "90"])
+        finally:
+            os.environ["PATH"] = old_path
+        assert (out2 / "summary.json").is_file() and (out2 / "metrics.json").is_file() and not (out2 / "rv_far.mp4").exists()
 
         # D7 ribbon vs sem (visible samples only; samples behind a nearer surface are hidden, not scored)
         cam = clip.source_pose("main")

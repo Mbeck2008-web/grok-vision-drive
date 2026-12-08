@@ -1147,6 +1147,154 @@ def check_geometry_validator_agrees_and_rejects() -> None:
     print("validate(geometry=True): accepts every draw, rejects a far-behind cut-in, an overrun lead and a late/early runner; off by default")
 
 
+def check_mutant_gap_closers(tmp: Path) -> None:
+    """Behaviours the first mutant run left unpinned: atomic save, exact exhaustion budget, message shapes, ego delta,
+    atomic add at every step, nested numeric hash, report() arguments."""
+    import python.collect.scenario_gen as sg
+
+    # 1. save() is write-to-temp-then-replace: a failing replace leaves the old file whole (Breaker X25)
+    reg = sg.Registry()
+    reg.add(_first("normal_traffic"))
+    path = tmp / "atomic.json"
+    reg.save(path)
+    before = path.read_text(encoding="utf-8")
+    reg.add(_first("stalled_car"))
+    real_replace = os.replace
+    def boom(*_a, **_k):
+        raise OSError("disk full")
+    os.replace = boom
+    try:
+        try:
+            reg.save(path)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("save() did not go through os.replace (not atomic)")
+    finally:
+        os.replace = real_replace
+    assert path.read_text(encoding="utf-8") == before, "a failed save damaged the registry file"
+    assert sg.Registry.load(path).accepted == 1
+
+    # 2. exhaustion: exactly len(hashes) + MAX_ATTEMPTS attempts are tried and all counted as rejected (Breaker X30)
+    g = sg.ScenarioGenerator(3, MAPS)
+    pool = [g.draw(0, a) for a in range(3)]
+    calls: list[int] = []
+    def cyc(index, attempt=0):
+        calls.append(attempt)
+        return pool[attempt % 3]
+    g.draw = cyc  # a degenerate space: only 3 distinct scenarios
+    full = sg.Registry()
+    for sc in pool:
+        full.add(sc)
+    try:
+        g.next(0, full)
+    except sg.ScenarioSpaceExhausted:
+        pass
+    else:
+        raise AssertionError("a degenerate space must exhaust")
+    want = 3 + sg.MAX_ATTEMPTS
+    assert calls == list(range(want)) and full.rejected == want, (len(calls), full.rejected, want)
+
+    # 3. message shapes (Breaker X34 and the dict guard)
+    sc = _first("cut_in")
+    sc["actors"] = []
+    probs = sg.validate(sc, maps=MAPS)
+    assert probs and not any(pr.startswith("malformed") for pr in probs), probs  # an empty actors list is a clean problem, not a caught IndexError
+    assert any("not a dict" in pr for pr in sg.validate(None)), sg.validate(None)
+    ci = _first("cut_in")
+    ci["actors"][0]["s0_m"] = -1.0
+    assert any("starts behind" in pr for pr in sg.geometry_problems(ci)), sg.geometry_problems(ci)
+
+    # 4. the ego's speed change is at most 4 m/s (plus the 0.5 grid), whatever the constant says (Breaker X40)
+    assert sg.EGO_SPEED_DELTA == 4.0
+    g2 = sg.ScenarioGenerator(5, MAPS)
+    worst = max(abs(d["ego"]["speed1_mps"] - d["ego"]["speed0_mps"]) for d in (g2.draw(i) for i in range(3000)))
+    assert worst <= 4.0 + 1e-9, worst
+    assert worst >= 3.0, f"the ego speed change never gets near its 4 m/s limit ({worst})"
+
+    # 5. Registry.add is atomic even if a late step fails (bucket_of raising after the hash was computed)
+    reg2 = sg.Registry()
+    reg2.add(_first("normal_traffic"))
+    state = (set(reg2.hashes), json.dumps(reg2.coverage, sort_keys=True), reg2.accepted)
+    real_bucket = sg.bucket_of
+    def bad_bucket(_sc):
+        raise RuntimeError("boom")
+    sg.bucket_of = bad_bucket
+    try:
+        try:
+            reg2.add(_first("stalled_car"))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected the bucket failure to surface")
+    finally:
+        sg.bucket_of = real_bucket
+    assert (set(reg2.hashes), json.dumps(reg2.coverage, sort_keys=True), reg2.accepted) == state, "half-registered after a late failure"
+
+    # 6. 3 == 3.0 inside the actors list too (a list is normalised element by element)
+    one = _first("normal_traffic")
+    two = copy.deepcopy(one)
+    one["actors"][0]["s0_m"] = 30.0
+    two["actors"][0]["s0_m"] = 30
+    assert sg.scenario_hash(one) == sg.scenario_hash(two)
+    two["actors"][0]["s0_m"] = 31
+    assert sg.scenario_hash(one) != sg.scenario_hash(two)
+
+    # 7. report(maps, max_traffic) counts only buckets of those maps and of densities reachable at that max_traffic
+    reg3 = sg.Registry()
+    gg = sg.ScenarioGenerator(9, MAPS, families=("stalled_car",))
+    for i in range(400):
+        reg3.add(gg.next(i, reg3))
+    full_rep = reg3.report(MAPS, 6)["stalled_car"]
+    one_map = reg3.report(MAPS[:1], 6)["stalled_car"]
+    assert one_map["total"] * len(MAPS) == full_rep["total"] and one_map["covered"] < full_rep["covered"], (one_map, full_rep)
+    assert one_map["covered"] == sum(1 for k in reg3.coverage["stalled_car"] if k.rsplit("|", 4)[0] == MAPS[0])
+    low = reg3.report(MAPS, 2)["stalled_car"]  # only none/low densities are reachable at max_traffic 2
+    assert low["covered"] == sum(1 for k in reg3.coverage["stalled_car"] if k.rsplit("|", 4)[3] in ("none", "low")), low
+    assert low["covered"] < full_rep["covered"]
+    # 8. the lead's smallest gap can sit INSIDE a speed ramp (actor speeds up through the ego's speed): the vertex is checked
+    lead = _first("normal_traffic")
+    lead["ego"].update(speed0_mps=20.0, speed1_mps=20.0, speed_change_t_s=5.0)
+    lead["duration_s"] = 30.0
+    lead["actors"][0].update(s0_m=5.0, speed0_mps=10.0, speed1_mps=30.0, trigger_t_s=0.0, maneuver_s=10.0)
+    gp = sg.geometry_problems(lead)
+    assert any("lead gap falls to -20.00" in pr for pr in gp), gp  # min 5 - 10 t + t^2 = -20 at t = 5, between every breakpoint
+
+    # 9. run_clips applies the GEOMETRY rulings (the registry only checks structure): a structurally valid but overrun lead never runs
+    from python.collect.clip_mode import run_clips
+
+    class Overrun(sg.ScenarioGenerator):
+        def draw(self, index, attempt=0):
+            sc = super().draw(index, attempt)
+            sc.update(family="normal_traffic", spawn_kind=None, traffic=2)
+            sc["ego"] = {"route": "lane_follow", "route_t_s": 0.0, "speed0_mps": 25.0, "speed1_mps": 25.0, "speed_change_t_s": 10.0}
+            sc["actors"] = [{"role": "lead", "maneuver": "follow", "side": 1, "s0_m": 20.0, "d0_m": 0.0, "d1_m": 0.0,
+                             "speed0_mps": 5.0, "speed1_mps": 5.0, "trigger_t_s": 0.0, "maneuver_s": 5.0}]
+            return sc
+
+    probe = Overrun(1, MAPS).draw(0)
+    assert sg.validate(probe, maps=MAPS) == [], sg.validate(probe, maps=MAPS)  # structurally fine
+    assert sg.geometry_problems(probe), "the stub must break the lead ruling"
+    calls: list = []
+    try:
+        run_clips(tmp, clips=1, seed=1, maps=MAPS, max_traffic=6, runner=lambda a: calls.append(a) or 0,
+                  session_id="geo", log=lambda m: None, scenario_gen=Overrun(1, MAPS))
+    except ValueError as exc:
+        assert "normal_traffic:gap" in str(exc), exc
+    else:
+        raise AssertionError("run_clips ran a scenario that breaks the geometry rulings")
+    assert not calls and not (tmp / "scenario_registry.json").exists() or sg.Registry.load(tmp / "scenario_registry.json").accepted == 0
+    # 10. cut-in: the mid-lane-change check judges the ego at its FASTEST speed. A generated cut-in never speeds up (speed1 <= speed0, so the
+    #     gap is concave and its minimum is at an end); this hand-built one accelerates through the ego, dips behind it in the middle and
+    #     ends 8+ m ahead, so only the mid-maneuver check can see it (and only with the fast ego: with the slow one the car stays ahead).
+    ci = _first("cut_in")
+    ci["ego"].update(speed0_mps=20.0, speed1_mps=16.0, speed_change_t_s=0.0)
+    ci["actors"][0].update(s0_m=5.0, speed0_mps=10.0, speed1_mps=32.0, trigger_t_s=0.0, maneuver_s=6.0)
+    gp = sg.geometry_problems(ci)
+    assert len(gp) == 1 and "falls behind the ego during the lane change (ego at 20.0 m/s)" in gp[0], gp
+    print("mutant gaps: atomic save, exact exhaustion budget, message shapes, ego delta <= 4, late-failure atomic add, nested 3 == 3.0, report(maps, max_traffic)")
+
+
 def main() -> None:
     from gvd_test_env import collect_root
 
@@ -1200,6 +1348,8 @@ def main() -> None:
     check_ruling_lead_never_overrun()
     check_ruling_runner_arrival_within_tolerance()
     check_geometry_validator_agrees_and_rejects()
+    with collect_root() as root:
+        check_mutant_gap_closers(Path(root))
     print("test_scenario_gen: OK")
 
 

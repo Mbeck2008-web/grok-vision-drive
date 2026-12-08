@@ -19,7 +19,7 @@ H7  Defaults: {clip_026_long, clip_015_night}, configurable; an unknown holdout 
     raises (a typo must not silently give an empty holdout).
 H8  Property test (derandomized hypothesis, dev-only dep): H1-H4 on random rows.
 H9  Flag: ``split_tagged_rows`` keeps the old split unless ``holdout_clips`` is given;
-    ``train_scene --holdout-clips`` is read by --exp-distill-feats and refused elsewhere.
+    ``train_scene --holdout-clips`` exits 2 on a clip that is not in --strips.
 """
 from __future__ import annotations
 
@@ -325,7 +325,7 @@ def check_cli_flag() -> None:
     assert ns.holdout_clips == "" and ns.holdout_buffer_m == 10.0, (ns.holdout_clips, ns.holdout_buffer_m)
     ns = T.build_parser().parse_args(["--holdout-clips", "clip_026_long,clip_015_night", "--holdout-buffer-m", "7.5"])
     assert ns.holdout_clips == "clip_026_long,clip_015_night" and ns.holdout_buffer_m == 7.5
-    # a path that does not read the flag refuses instead of silently using the old split
+    # a clip that names no strip root exits 2 with a message (every trainer path reads the flag now)
     with tempfile.TemporaryDirectory() as td:
         buf = io.StringIO()
         try:
@@ -334,9 +334,9 @@ def check_cli_flag() -> None:
         except SystemExit as exc:
             assert exc.code == 2, exc.code
         else:
-            raise AssertionError("--holdout-clips without --exp-distill-feats must exit 2")
-        assert "only wired into --exp-distill-feats" in buf.getvalue(), buf.getvalue()
-    print("cli: --holdout-clips default empty (old split), buffer 10.0; unwired path refuses with exit 2 OK")
+            raise AssertionError("an unknown --holdout-clips name must exit 2")
+        assert "not in --strips" in buf.getvalue(), buf.getvalue()
+    print("cli: --holdout-clips default empty (old split), buffer 10.0; unknown clip name exits 2 OK")
 
 
 CHECKS = [

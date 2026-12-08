@@ -38,6 +38,55 @@ class SplitResult:
     report: dict[str, Any] = field(default_factory=dict)
 
 
+def dir_label(full: str, map_: Any) -> str:
+    """Clip name of a recording folder: the folder name without its ``_<map>`` suffix."""
+    if map_ and full.endswith(f"_{map_}"):
+        return full[: -len(str(map_)) - 1]
+    return full
+
+
+def root_clip_names(root: Path | str) -> tuple[str, str]:
+    """``(label, full)`` of a strip root. The map comes from the first ``state.jsonl`` row (as the rows carry it)."""
+    root = Path(root)
+    map_ = None
+    try:
+        with open(root / "state.jsonl", encoding="utf-8") as fh:
+            map_ = json.loads(fh.readline() or "{}").get("map")
+    except (OSError, ValueError):
+        pass
+    return dir_label(root.name, map_), root.name
+
+
+def check_holdout_roots(roots: Iterable[Path | str], holdout_clips: Iterable[str]) -> None:
+    """Refuse, before any row is read, a holdout that names no strip root or leaves no train root."""
+    wanted = {str(c) for c in holdout_clips}
+    roots = [Path(r) for r in roots]
+    names = [root_clip_names(r) for r in roots]
+    missing = sorted(w for w in wanted if not any(w in pair for pair in names))
+    if missing:
+        raise ValueError(f"holdout clip(s) not in --strips: {', '.join(missing)}")
+    if wanted and all(any(n in wanted for n in pair) for pair in names):
+        raise ValueError("the holdout clips cover every --strips root: no train rows would be left")
+
+
+def ensure_clip_ids(rows: Sequence[Mapping[str, Any]], roots: Iterable[Path | str] | None = None) -> list[Mapping[str, Any]]:
+    """``rows`` with a clip identity on every row; the input rows are not changed.
+
+    Multi-root loader rows already carry ``source_root``. Single-root rows from
+    ``load_multi_source_rows`` carry no ``clip`` / ``source_root`` / ``source``: with exactly one strip root
+    in ``roots`` their clip is that root. Anything else stays unlabelled (-> ``excluded`` / ``no_clip``).
+    """
+    out = list(rows)
+    root_list = [Path(r) for r in (roots or ())]
+    if len(root_list) != 1 or all(clip_label(r) for r in out):
+        return out
+    label, full = root_clip_names(root_list[0])
+    for k, row in enumerate(out):
+        if not clip_label(row):
+            out[k] = dict(row, clip=label, clip_full=full)
+    return out
+
+
 def clip_names(row: Mapping[str, Any]) -> tuple[str, str]:
     """``(label, full)``: ``label`` is the clip name without the map suffix, ``full`` the folder name.
 
@@ -45,15 +94,11 @@ def clip_names(row: Mapping[str, Any]) -> tuple[str, str]:
     """
     explicit = row.get("clip")
     if explicit:
-        return str(explicit), str(explicit)
+        return str(explicit), str(row.get("clip_full") or explicit)
     root = row.get("source_root")
     if root:
         full = Path(str(root)).name
-        label = full
-        map_ = row.get("map")
-        if map_ and full.endswith(f"_{map_}"):
-            label = full[: -len(str(map_)) - 1]
-        return label, full
+        return dir_label(full, row.get("map")), full
     src = row.get("source")
     return (str(src), str(src)) if src else ("", "")
 
@@ -214,9 +259,72 @@ def split_rows_by_clip(
     rows: Sequence[Mapping[str, Any]],
     holdout_clips: Iterable[str] = DEFAULT_HOLDOUT_CLIPS,
     buffer_m: float = DEFAULT_BUFFER_M,
+    roots: Iterable[Path | str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], SplitResult]:
-    """``(train_rows, holdout_rows, result)`` tagged with ``kind`` like ``split_tagged_rows``."""
+    """``(train_rows, holdout_rows, result)`` tagged with ``kind`` like ``split_tagged_rows``.
+
+    ``roots`` (the strip roots) labels single-root rows; ``result`` indexes the input order.
+    """
+    rows = ensure_clip_ids(rows, roots)
     res = split_by_clip(rows, holdout_clips, buffer_m)
     train = [dict(rows[k], kind="train") for k in res.train]
     hold = [dict(rows[k], kind="holdout") for k in res.eval]
     return train, hold, res
+
+
+def clip_holdout_plan(
+    rows: Sequence[Mapping[str, Any]],
+    length: int,
+    stride: int,
+    holdout_clips: Iterable[str],
+    buffer_m: float = DEFAULT_BUFFER_M,
+    *,
+    roots: Iterable[Path | str] | None = None,
+    memory_s: float | None = None,
+    split: SplitResult | None = None,
+) -> list[dict[str, Any]]:
+    """``continual.pass_plan``-shaped plan for the whole-clip split: train chunks, then one holdout item per eval run.
+
+    Same shape as the spatial ``cells`` plan: contiguous train runs are chunked train-only (no time holdout inside
+    them), each eval run (one clip at a time) is a ``holdout`` item with ``incoming="reset"``. Buffer-dropped and
+    excluded rows are in no item. ``split`` is a ``split_by_clip`` result on these exact rows (a caller that plans
+    every epoch computes it once). Raises ``ValueError`` when no train row is left.
+    """
+    from python.train.continual import MEMORY_S, _train_only_plan
+
+    mem = MEMORY_S if memory_s is None else float(memory_s)
+    rows = ensure_clip_ids(rows, roots)
+    res = split if split is not None else split_by_clip(rows, holdout_clips, buffer_m)
+    if not res.train:
+        raise ValueError(
+            f"the holdout split leaves no train rows ({len(res.eval)} eval, {len(res.dropped_buffer)} dropped by the "
+            f"{res.report.get('buffer_m')} m buffer, {len(res.excluded)} excluded)"
+        )
+    label = {k: "train" for k in res.train}
+    label.update({k: "hold" for k in res.eval})
+    pieces: list[tuple[str, list[Mapping[str, Any]]]] = []
+    cur: list[Mapping[str, Any]] = []
+    cur_key: tuple[str, str] | None = None
+    for k, row in enumerate(rows):
+        lab = label.get(k)
+        key = None if lab is None else (lab, clip_label(row))
+        if key != cur_key:
+            if cur and cur_key is not None:
+                pieces.append((cur_key[0], cur))
+            cur, cur_key = [], key
+        if key is not None:
+            cur.append(row)
+    if cur and cur_key is not None:
+        pieces.append((cur_key[0], cur))
+    plan: list[dict[str, Any]] = []
+    for lab, part in pieces:
+        if lab != "train":
+            continue
+        plain = [dict(r) for r in part]
+        for r in plain:
+            r.pop("segment", None)
+        plan.extend(_train_only_plan(plain, length, stride, memory_s=mem))
+    for lab, part in pieces:
+        if lab == "hold":
+            plan.append({"kind": "holdout", "rows": list(part), "incoming": "reset", "stride": 0, "grad_frames": 0})
+    return plan

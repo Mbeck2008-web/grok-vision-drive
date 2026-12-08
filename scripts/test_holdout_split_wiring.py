@@ -35,6 +35,7 @@ from test_epoch_ckpt import N_ROWS, _fixture, _train  # noqa: E402
 
 MAP = "west_coast_usa"
 X0 = {"clip_a": 0.0, "clip_b": 5000.0, "clip_c": 3.0}
+T0 = {"clip_a": 0.0, "clip_b": 10000.0, "clip_c": 20000.0}
 
 
 def _make_clip(parent: Path, name: str) -> Path:
@@ -46,6 +47,9 @@ def _make_clip(parent: Path, name: str) -> Path:
         row = json.loads(raw)
         row["ego"] = {"pos": [X0[name] + float(row["i"]), 0.0, 100.0], "speed_mps": 10.0}
         row["map"] = MAP
+        row["t"] = float(row["t"]) + T0[name]  # clips are recorded one after another: distinct times (the SSL 4 s purge is by time)
+        for cam in row["cams"].values():
+            cam["t"] = float(cam["t"]) + T0[name]
         lines.append(json.dumps(row))
     (root / "state.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return root
@@ -296,7 +300,8 @@ def check_main_forwarding_and_refusals() -> None:
 
         def fake_td(root, **kw):
             got.update(kw)
-            return {"windows": 0}
+            return {"strips": 2, "windows": 0, "supervised": 0, "steps_per_epoch": 0, "precision": "fp32", "device": "cpu",
+                    "batch": 1, "recommended": True, "export": None}
 
         T.train_directory = fake_td
         try:
@@ -323,7 +328,7 @@ def check_main_forwarding_and_refusals() -> None:
         R.legacy_split_rows = spy_split
         try:
             try:
-                _run_main(["--strips", strips, "--recipe", "trainer2", "--stage", "1", "--ckpt-dir", str(tmp / "ck"),
+                _run_main(["--strips", strips, "--recipe", "trainer2", "--stage", "1", "--no-augment", "--ckpt-dir", str(tmp / "ck"),
                            "--holdout-clips", "clip_b", "--holdout-buffer-m", "6.5"])
             except _Stop:
                 pass
@@ -342,7 +347,7 @@ def check_main_forwarding_and_refusals() -> None:
         R.ensure_recipe_manifest = spy_man
         try:
             try:
-                _run_main(["--strips", strips, "--recipe", "trainer2", "--stage", "1", "--ckpt-dir", str(tmp / "ck2"),
+                _run_main(["--strips", strips, "--recipe", "trainer2", "--stage", "1", "--no-augment", "--ckpt-dir", str(tmp / "ck2"),
                            "--holdout-clips", "clip_b", "--holdout-buffer-m", "6.5"])
             except _Stop:
                 pass

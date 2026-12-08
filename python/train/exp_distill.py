@@ -117,7 +117,7 @@ def split_tagged_rows(
     if holdout_clips is not None:
         from python.train.holdout_split import split_rows_by_clip, write_split
 
-        train_rows, hold_rows, res = split_rows_by_clip(list(rows), holdout_clips, buffer_m)
+        train_rows, hold_rows, res = split_rows_by_clip(list(rows), holdout_clips, buffer_m, roots=(source_meta or {}).get("roots"))
         if report_dir is not None:
             write_split(res, list(rows), report_dir)
         return train_rows, hold_rows

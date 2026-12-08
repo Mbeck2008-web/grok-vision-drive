@@ -24,7 +24,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 # --- proposal / decided constants (do not retune in this PR) -----------------
 
@@ -1025,7 +1025,8 @@ def _tag_source(rows: Iterable[Mapping[str, Any]], source: str) -> list[dict[str
     return out
 
 
-def legacy_split_rows(strip_roots: Iterable[Path | str], holdout_root: Path | str, *, holdout_blocks: int) -> tuple[list, list]:
+def legacy_split_rows(strip_roots: Iterable[Path | str], holdout_root: Path | str, *, holdout_blocks: int,
+                      holdout_clips: Sequence[str] | None = None, buffer_m: float = 10.0) -> tuple[list, list]:
     """``(train, holdout)`` rows of the #187 split ``train_directory`` uses, tagged with ``source``.
 
     The train rows are the manifest's: those within the 4 s purge of a holdout row (``trainer2_split.build_split_manifest``)
@@ -1033,7 +1034,8 @@ def legacy_split_rows(strip_roots: Iterable[Path | str], holdout_root: Path | st
     """
     from python.train.trainer2_split import filter_rows
 
-    train, hold = _unpurged_split_rows(strip_roots, holdout_root, holdout_blocks=holdout_blocks)
+    train, hold = _unpurged_split_rows(strip_roots, holdout_root, holdout_blocks=holdout_blocks,
+                                       holdout_clips=holdout_clips, buffer_m=buffer_m)
     manifest = _manifest_of(train, hold)
     return filter_rows(train, manifest, "train"), hold
 
@@ -1079,21 +1081,26 @@ def restrict_train_windows(steps: list[dict[str, Any]], keys: frozenset[tuple[st
     return out, len(removed)
 
 
-def _unpurged_split_rows(strip_roots: Iterable[Path | str], holdout_root: Path | str, *, holdout_blocks: int) -> tuple[list, list]:
+def _unpurged_split_rows(strip_roots: Iterable[Path | str], holdout_root: Path | str, *, holdout_blocks: int,
+                         holdout_clips: Sequence[str] | None = None, buffer_m: float = 10.0) -> tuple[list, list]:
     from python.train.exp_distill import split_tagged_rows
     from python.train.strip_sources import load_multi_source_rows
 
     roots = tuple(Path(r) for r in strip_roots)
     rows, meta = load_multi_source_rows(roots, holdout_source=Path(holdout_root))
-    train, hold = split_tagged_rows(rows, meta, holdout_blocks=int(holdout_blocks))
+    # ``holdout_clips`` None (the default) is the #187 split, call for call as before; set, it is the whole-clip split.
+    clip_kw = {} if holdout_clips is None else {"holdout_clips": holdout_clips, "buffer_m": float(buffer_m)}
+    train, hold = split_tagged_rows(rows, meta, holdout_blocks=int(holdout_blocks), **clip_kw)
     src = str(Path(holdout_root).resolve())
     return _tag_source(train, src), _tag_source(hold, src)
 
 
 def build_recipe_split(strip_roots: Iterable[Path | str], holdout_root: Path | str, *, holdout_blocks: int,
-                       heldout_map: str | None = None) -> dict[str, Any]:
+                       heldout_map: str | None = None, holdout_clips: Sequence[str] | None = None,
+                       buffer_m: float = 10.0) -> dict[str, Any]:
     """Split manifest from the same #187 split the trainer uses (``trainer2_split.build_split_manifest``)."""
-    train, hold = _unpurged_split_rows(strip_roots, holdout_root, holdout_blocks=holdout_blocks)
+    train, hold = _unpurged_split_rows(strip_roots, holdout_root, holdout_blocks=holdout_blocks,
+                                       holdout_clips=holdout_clips, buffer_m=buffer_m)
     return _manifest_of(train, hold, heldout_map=heldout_map)
 
 
@@ -1122,7 +1129,8 @@ def _repo_git_sha() -> str:
 
 
 def ensure_recipe_manifest(ckpt_dir: Path | str | None, *, strip_roots: Iterable[Path | str], holdout_root: Path | str,
-                           holdout_blocks: int, seed: int, ssl_pretrain: bool, git_sha: str | None = None) -> bool:
+                           holdout_blocks: int, seed: int, ssl_pretrain: bool, git_sha: str | None = None,
+                           holdout_clips: Sequence[str] | None = None, buffer_m: float = 10.0) -> bool:
     """Pre-register the run on the real CLI path. True when it wrote the manifests, False when ``--ckpt-dir`` had one.
 
     Writes ``split_manifest.json`` (the #187 split ``train_directory`` uses) and ``run_manifest.json``
@@ -1139,7 +1147,8 @@ def ensure_recipe_manifest(ckpt_dir: Path | str | None, *, strip_roots: Iterable
     out = Path(ckpt_dir)
     if (out / RUN_MANIFEST).exists():
         return False
-    split = build_recipe_split(strip_roots, holdout_root, holdout_blocks=int(holdout_blocks))
+    split = build_recipe_split(strip_roots, holdout_root, holdout_blocks=int(holdout_blocks),
+                               holdout_clips=holdout_clips, buffer_m=buffer_m)
     out.mkdir(parents=True, exist_ok=True)
     split_path = write_split_manifest(out / "split_manifest.json", split)
     preregister_recipe_run(out, split_path=split_path, git_sha=git_sha or _repo_git_sha(), seed=int(seed),

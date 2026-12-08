@@ -610,7 +610,7 @@ def check_sky_fill_never_overwrites_geometry() -> None:
     assert (out[mask].astype(int).sum(axis=1) > 0).all() and tuple(out[0, 80]) != tuple(F.UNKNOWN_RGB)
     assert float(out[mask][:, 2].mean()) > float(out[mask][:, 0].mean()), "forward rays take the forward (blue) sky"
     # colour follows the ray elevation, smoothly (no flat fill)
-    top, near_h = out[2, 80].astype(int), out[max(hz - 26, 3), 80].astype(int)
+    top, near_h = out[2, 20].astype(int), out[hz - 1, 20].astype(int)
     assert not np.array_equal(top, near_h)
     # fallback gradient when the cameras saw no sky at all: smooth, never black
     fb = F.SkyModel.from_samples(np.empty((0, 3)), np.empty((0, 3), np.uint8))

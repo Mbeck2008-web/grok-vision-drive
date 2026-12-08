@@ -513,3 +513,326 @@ def composite_ribbon(img_rgb: np.ndarray, rgb: np.ndarray, alpha: np.ndarray) ->
     a = np.asarray(alpha, np.float32)[..., None]
     img_rgb[:] = np.clip(np.round(img_rgb * (1.0 - a) + rgb * a), 0, 255).astype(np.uint8)
     return img_rgb
+
+
+# ---------------------------------------------------------------------------------------------
+# Sky, world-anchored memory and the plain shadow fallback (Michael 2026-12-07 10:12-10:15 PM)
+#
+# Layer order in the driver: fresh splats (+ real-pixel re-texture, <= 9 px hole fill) > memory of
+# earlier frames > sky > plain shadow. Every layer fills only pixels that nothing above it observed,
+# so a fresh observation always wins and nothing is ever painted over geometry. Pixels that no frame
+# ever saw, and that are not sky or near the ego, stay unfilled: nothing is invented.
+# ---------------------------------------------------------------------------------------------
+SKY_AZ_BINS: int = 72
+SKY_EL_BINS: int = 40
+SKY_EL_MIN_DEG: float = -30.0
+SKY_EL_MAX_DEG: float = 90.0
+SKY_MIN_SAMPLES: int = 50
+SKY_FALLBACK_HORIZON_RGB: tuple[int, int, int] = (196, 218, 238)
+SKY_FALLBACK_ZENITH_RGB: tuple[int, int, int] = (88, 138, 208)
+
+MEMORY_VOXEL_M: float = 0.1
+MEMORY_MAX_AGE_S: float = 10.0
+MEMORY_MAX_VOXELS: int = 12_000_000
+MEMORY_VEHICLE_MARGIN_M: float = 1.5
+MEMORY_DILATE_PX: int = 8
+_VOX_BITS = 21
+_VOX_OFFSET = 1 << (_VOX_BITS - 1)
+
+SHADOW_RADIUS_M: float = 25.0
+SHADOW_DARKEN: float = 0.55
+SHADOW_MIN_ALPHA: float = 0.04
+
+
+def chase_ray_dirs(chase: CameraPose) -> np.ndarray:
+    """Unit ray direction (ego frame) through every pixel centre of ``chase``: (H, W, 3)."""
+    h, w = int(chase.height), int(chase.width)
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
+    xc = (xs + 0.5 - chase.cx) / chase.fx
+    yc = -(ys + 0.5 - chase.cy) / chase.fy
+    rot = np.asarray(chase.rotation_matrix(), np.float64)  # rows: right, up, forward (ego frame)
+    d = xc[..., None] * rot[0] + yc[..., None] * rot[1] + rot[2]
+    return d / np.linalg.norm(d, axis=-1, keepdims=True)
+
+
+class SkyModel:
+    """Sky colour as a function of ray direction, built from the cameras' own sky pixels.
+
+    Samples are the real colours of source pixels whose ray found no surface (sky class or the
+    sensor's no-return sentinel), binned by azimuth / elevation in the ego frame. Empty bins take
+    their elevation row's mean, then neighbouring rows. With no sky sample at all the model is a
+    smooth horizon-to-zenith gradient (``source == "fallback_gradient"``), never flat black.
+    """
+
+    def __init__(self, grid: np.ndarray, source: str):
+        self.grid = grid  # (EL, AZ, 3) float32
+        self.source = source
+
+    @staticmethod
+    def _bins(dirs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        d = np.asarray(dirs, np.float64).reshape(-1, 3)
+        n = np.maximum(np.linalg.norm(d, axis=1), 1e-12)
+        el = np.degrees(np.arcsin(np.clip(d[:, 2] / n, -1.0, 1.0)))
+        az = np.degrees(np.arctan2(d[:, 0], d[:, 1]))
+        fe = (el - SKY_EL_MIN_DEG) / ((SKY_EL_MAX_DEG - SKY_EL_MIN_DEG) / SKY_EL_BINS)
+        fa = (az + 180.0) / (360.0 / SKY_AZ_BINS)
+        return fe, fa
+
+    @classmethod
+    def from_samples(cls, dirs: np.ndarray, rgb: np.ndarray) -> "SkyModel":
+        d = np.asarray(dirs, np.float64).reshape(-1, 3)
+        c = np.asarray(rgb, np.float64).reshape(-1, 3)
+        ok = np.all(np.isfinite(d), axis=1) & (np.linalg.norm(d, axis=1) > 0) if d.size else np.zeros(0, bool)
+        if int(ok.sum()) < SKY_MIN_SAMPLES:
+            return cls._fallback()
+        fe, fa = cls._bins(d[ok])
+        ei = np.clip(np.floor(fe).astype(np.int64), 0, SKY_EL_BINS - 1)
+        ai = np.clip(np.floor(fa).astype(np.int64), 0, SKY_AZ_BINS - 1)
+        flat = ei * SKY_AZ_BINS + ai
+        n = SKY_EL_BINS * SKY_AZ_BINS
+        cnt = np.bincount(flat, minlength=n).astype(np.float64)
+        sums = np.stack([np.bincount(flat, weights=c[ok][:, k], minlength=n) for k in range(3)], axis=1)
+        cnt = cnt.reshape(SKY_EL_BINS, SKY_AZ_BINS)
+        sums = sums.reshape(SKY_EL_BINS, SKY_AZ_BINS, 3)
+        grid = np.full((SKY_EL_BINS, SKY_AZ_BINS, 3), np.nan)
+        has = cnt > 0
+        grid[has] = sums[has] / cnt[has][:, None]
+        row_n = cnt.sum(axis=1)
+        rows = np.nonzero(row_n > 0)[0]
+        for r in rows:  # empty azimuth bins take the row mean
+            miss = ~has[r]
+            if miss.any():
+                grid[r, miss] = sums[r].sum(axis=0) / row_n[r]
+        for r in range(SKY_EL_BINS):  # rows without any sample: interpolate across elevation
+            if row_n[r] == 0:
+                for a in range(SKY_AZ_BINS):
+                    for k in range(3):
+                        grid[r, a, k] = np.interp(r, rows, grid[rows, a, k])
+        for _ in range(2):  # circular azimuth smoothing
+            grid = (np.roll(grid, 1, axis=1) + 2.0 * grid + np.roll(grid, -1, axis=1)) / 4.0
+        return cls(grid.astype(np.float32), "camera")
+
+    @classmethod
+    def _fallback(cls) -> "SkyModel":
+        el = SKY_EL_MIN_DEG + (np.arange(SKY_EL_BINS) + 0.5) * ((SKY_EL_MAX_DEG - SKY_EL_MIN_DEG) / SKY_EL_BINS)
+        s = np.clip(el / 90.0, 0.0, 1.0)[:, None]
+        hz = np.asarray(SKY_FALLBACK_HORIZON_RGB, np.float64)[None, :]
+        zn = np.asarray(SKY_FALLBACK_ZENITH_RGB, np.float64)[None, :]
+        col = hz * (1.0 - s) + zn * s
+        return cls(np.repeat(col[:, None, :], SKY_AZ_BINS, axis=1).astype(np.float32), "fallback_gradient")
+
+    def colors(self, dirs: np.ndarray) -> np.ndarray:
+        """Bilinear lookup for ray directions (N, 3) -> uint8 (N, 3)."""
+        fe, fa = self._bins(dirs)
+        fe = np.clip(fe - 0.5, 0.0, SKY_EL_BINS - 1.0)
+        fa = fa - 0.5
+        e0 = np.floor(fe).astype(np.int64)
+        e1 = np.minimum(e0 + 1, SKY_EL_BINS - 1)
+        we = (fe - e0)[:, None]
+        a0 = np.floor(fa).astype(np.int64)
+        wa = (fa - a0)[:, None]
+        a0 %= SKY_AZ_BINS
+        a1 = (a0 + 1) % SKY_AZ_BINS
+        g = self.grid
+        top = g[e0, a0] * (1.0 - wa) + g[e0, a1] * wa
+        bot = g[e1, a0] * (1.0 - wa) + g[e1, a1] * wa
+        return np.clip(np.rint(top * (1.0 - we) + bot * we), 0, 255).astype(np.uint8)
+
+
+def sky_fill(img_rgb: np.ndarray, observed: np.ndarray, chase: CameraPose, model: SkyModel):
+    """Fill unobserved pixels that look at the sky: ``(image, mask)``; observed pixels are never touched.
+
+    A pixel is sky when nothing observes it and its ray is at or above the ego-frame horizon, or no
+    observed pixel lies above it in its image column (the open top of the picture).
+    """
+    obs = np.asarray(observed, bool)
+    out = np.array(img_rgb, copy=True)
+    dirs = chase_ray_dirs(chase)
+    open_top = np.cumsum(obs, axis=0) == 0
+    mask = ~obs & ((dirs[..., 2] >= 0.0) | open_top)
+    if mask.any():
+        out[mask] = model.colors(dirs[mask])
+    return out, mask
+
+
+def _dilate(mask: np.ndarray, r: int) -> np.ndarray:
+    m = np.asarray(mask, bool)
+    if r <= 0:
+        return m.copy()
+    h, w = m.shape
+    pad = np.pad(m, ((r, r), (0, 0)))
+    rows = np.zeros_like(m)
+    for k in range(2 * r + 1):
+        rows |= pad[k:k + h]
+    pad = np.pad(rows, ((0, 0), (r, r)))
+    out = np.zeros_like(m)
+    for k in range(2 * r + 1):
+        out |= pad[:, k:k + w]
+    return out
+
+
+class WorldMemory:
+    """Rolling world-anchored voxel memory of what earlier frames saw (one coloured point per voxel).
+
+    Points are stored in WORLD coordinates (the caller maps ego/origin frame -> world with the recorded
+    pose and back), so they stay put while the car moves. The newest observation of a voxel wins;
+    entries older than ``max_age_s`` are dropped; ``max_voxels`` bounds RAM (oldest dropped first).
+    Vehicles are moving or movable: points the caller labels as vehicle, and every point within
+    ``veh_margin_m`` of one, are never stored, so a moved car leaves no ghost.
+    """
+
+    def __init__(self, voxel_m: float = MEMORY_VOXEL_M, max_age_s: float = MEMORY_MAX_AGE_S,
+                 max_voxels: int = MEMORY_MAX_VOXELS, veh_margin_m: float = MEMORY_VEHICLE_MARGIN_M):
+        if not (voxel_m > 0 and max_age_s > 0 and max_voxels > 0 and veh_margin_m > 0):
+            raise ValueError("memory parameters must be positive")
+        self.voxel_m, self.max_age_s, self.max_voxels, self.veh_margin_m = (
+            float(voxel_m), float(max_age_s), int(max_voxels), float(veh_margin_m))
+        self._keys = np.empty(0, np.int64)
+        self._pos = np.empty((0, 3), np.float32)
+        self._rgb = np.empty((0, 3), np.uint8)
+        self._foot = np.empty(0, np.float32)
+        self._t = np.empty(0, np.float64)
+
+    def __len__(self) -> int:
+        return int(self._keys.shape[0])
+
+    @staticmethod
+    def _cells(p: np.ndarray, size: float) -> tuple[np.ndarray, np.ndarray]:
+        q = np.floor(p / size).astype(np.int64) + _VOX_OFFSET
+        ok = np.all((q >= 0) & (q < (1 << _VOX_BITS)), axis=1)
+        return q, ok
+
+    @staticmethod
+    def _pack(q: np.ndarray) -> np.ndarray:
+        return (q[:, 0] << (2 * _VOX_BITS)) | (q[:, 1] << _VOX_BITS) | q[:, 2]
+
+    def add(self, world_pts, rgb, foot, t_s: float, vehicle=None) -> int:
+        """Store points seen at time ``t_s``; returns how many were kept (before voxel de-duplication)."""
+        p = np.asarray(world_pts, np.float64).reshape(-1, 3)
+        c = np.asarray(rgb, np.uint8).reshape(-1, 3)
+        f = np.asarray(foot, np.float64).reshape(-1)
+        if not (p.shape[0] == c.shape[0] == f.shape[0]):
+            raise ValueError("points / colours / footprints disagree")
+        veh = np.zeros(p.shape[0], bool) if vehicle is None else np.asarray(vehicle, bool).reshape(-1)
+        good = np.all(np.isfinite(p), axis=1)
+        pp = np.where(good[:, None], p, 0.0)
+        q, ok = self._cells(pp, self.voxel_m)
+        good &= ok
+        if veh.any():
+            vq, vok = self._cells(pp[veh & good], self.veh_margin_m)
+            vq = vq[vok.astype(bool)] if vq.size else vq
+            if vq.shape[0]:
+                vq = np.unique(vq, axis=0)
+                shifts = np.array([[a, b, d] for a in (-1, 0, 1) for b in (-1, 0, 1) for d in (-1, 0, 1)], np.int64)
+                near = np.unique((vq[:, None, :] + shifts[None, :, :]).reshape(-1, 3), axis=0)
+                near = near[np.all((near >= 0) & (near < (1 << _VOX_BITS)), axis=1)]
+                cq, cok = self._cells(pp, self.veh_margin_m)
+                good &= ~np.isin(self._pack(np.where(cok[:, None], cq, 0)), self._pack(near))
+        good &= ~veh
+        n_keep = int(good.sum())
+        if n_keep == 0:
+            self.prune(t_s)
+            return 0
+        keys = self._pack(q[good])
+        # newest write per voxel inside the batch, then newest overall
+        rev = keys[::-1]
+        _, first = np.unique(rev, return_index=True)
+        sel = (keys.shape[0] - 1 - first)
+        new_keys = keys[sel]
+        pw, cw, fw = p[good][sel], c[good][sel], f[good][sel]
+        all_keys = np.concatenate([self._keys, new_keys])
+        order_rev = all_keys[::-1]
+        _, first = np.unique(order_rev, return_index=True)
+        pick = np.sort(all_keys.shape[0] - 1 - first)
+        self._keys = all_keys[pick]
+        self._pos = np.concatenate([self._pos, pw.astype(np.float32)])[pick]
+        self._rgb = np.concatenate([self._rgb, cw])[pick]
+        self._foot = np.concatenate([self._foot, fw.astype(np.float32)])[pick]
+        self._t = np.concatenate([self._t, np.full(new_keys.shape[0], float(t_s))])[pick]
+        self.prune(t_s)
+        return n_keep
+
+    def prune(self, t_now: float) -> None:
+        keep = (float(t_now) - self._t) <= self.max_age_s
+        if self._t.shape[0] - int(keep.sum()) > 0 or self._t.shape[0] > self.max_voxels:
+            if int(keep.sum()) > self.max_voxels:
+                idx = np.nonzero(keep)[0]
+                newest = idx[np.argpartition(-self._t[idx], self.max_voxels - 1)[: self.max_voxels]]
+                keep = np.zeros_like(keep)
+                keep[newest] = True
+            self._keys, self._pos, self._rgb, self._foot, self._t = (
+                self._keys[keep], self._pos[keep], self._rgb[keep], self._foot[keep], self._t[keep])
+
+    def points(self, t_now: float | None = None):
+        """``(world positions (N, 3) float64, rgb uint8, footprint m, time seen s)``.
+
+        With ``t_now`` only entries no older than ``max_age_s`` at that time are returned.
+        """
+        if t_now is None:
+            return self._pos.astype(np.float64), self._rgb, self._foot, self._t
+        k = (float(t_now) - self._t) <= self.max_age_s
+        return self._pos[k].astype(np.float64), self._rgb[k], self._foot[k], self._t[k]
+
+    @staticmethod
+    def age_s(t_seen, t_now: float) -> np.ndarray:
+        return float(t_now) - np.asarray(t_seen, np.float64)
+
+
+def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray,
+                  dilate_px: int = MEMORY_DILATE_PX) -> SplatRender:
+    """Splat memory points (already in the chase's frame) only near pixels nothing observes.
+
+    ``label`` of the result is the age in milliseconds. Memory far from any unobserved pixel is not
+    rendered at all (it could not be used), which bounds the splat count at full memory density.
+    """
+    p = np.asarray(pts, np.float64).reshape(-1, 3)
+    h, w = int(chase.height), int(chase.width)
+    if p.shape[0] == 0:
+        return render_splats(p, np.empty((0, 3), np.uint8), np.empty(0), chase, labels=np.empty(0, np.int32))
+    c = (p - np.asarray(chase.pos, np.float64)[None, :]) @ np.asarray(chase.rotation_matrix(), np.float64).T
+    zc = c[:, 2]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ok = np.all(np.isfinite(c), axis=1) & (zc > chase.near_m) & (zc <= chase.far_m)
+        zs = np.where(ok, zc, 1.0)
+        u = np.floor(chase.cx + chase.fx * c[:, 0] / zs)
+        v = np.floor(chase.cy - chase.fy * c[:, 1] / zs)
+    ok &= (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    near = _dilate(~np.asarray(observed, bool), dilate_px)
+    ui, vi = np.where(ok, u, 0).astype(np.int64), np.where(ok, v, 0).astype(np.int64)
+    sel = np.nonzero(ok & near[vi, ui])[0]
+    labels = np.rint(np.asarray(age_s, np.float64).reshape(-1)[sel] * 1000.0).astype(np.int32)
+    return render_splats(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel],
+                         np.asarray(foot, np.float64).reshape(-1)[sel], chase, labels=labels)
+
+
+def fill_unobserved(img_rgb: np.ndarray, observed: np.ndarray, layer: SplatRender):
+    """Paint ``layer`` into pixels nothing observes: ``(image, filled mask)``. Observed pixels never change."""
+    filled = ~np.asarray(observed, bool) & np.asarray(layer.observed, bool)
+    out = np.array(img_rgb, copy=True)
+    out[filled] = layer.rgb[filled]
+    return out, filled
+
+
+def shadow_fill(img_rgb: np.ndarray, taken: np.ndarray, chase: CameraPose, ground_rgb,
+                radius_m: float = SHADOW_RADIUS_M, ground_z: float = 0.0, darken: float = SHADOW_DARKEN):
+    """Soft road-coloured shadow where no frame ever saw the ground near the ego: ``(image, mask)``.
+
+    Only pixels not ``taken`` by any layer whose ray hits the ground plane within ``radius_m`` of the
+    ego are touched, darkened and feathered toward the radius. It states "not observed", it invents no
+    detail.
+    """
+    tk = np.asarray(taken, bool)
+    out = np.array(img_rgb, copy=True)
+    dirs = chase_ray_dirs(chase)
+    dz = dirs[..., 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(dz < -1e-6, (ground_z - chase.pos[2]) / dz, np.nan)
+        r = np.hypot(chase.pos[0] + t * dirs[..., 0], chase.pos[1] + t * dirs[..., 1])
+        alpha = np.clip((radius_m - r) / (0.4 * radius_m), 0.0, 1.0)
+    alpha = np.where(np.isfinite(alpha), alpha, 0.0)
+    mask = ~tk & (alpha >= SHADOW_MIN_ALPHA)
+    if mask.any():
+        col = np.asarray(ground_rgb, np.float64) * float(darken)
+        a = alpha[mask][:, None]
+        out[mask] = np.clip(np.rint(out[mask].astype(np.float64) * (1.0 - a) + col[None, :] * a), 0, 255).astype(np.uint8)
+    return out, mask

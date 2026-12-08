@@ -9,6 +9,12 @@ is rendered with the ego mesh and a ribbon along the recorded future ego track (
 recording, not a planner). The ribbon is the ansr42 planner-ribbon look (solid glowing green band that
 fades with distance) by default; ``--ribbon ice`` selects GVD ice-blue.
 
+Pass A (research, no AI): every observed chase pixel is re-textured from the real camera pixel with
+the smallest footprint (visibility-tested against that camera's own depth) and only holes <= 9 px are
+closed. Pixels still unobserved are then filled, in this order and only where nothing above observed
+them: world-anchored MEMORY of earlier frames (never a vehicle), SKY from the cameras' own sky pixels,
+and a plain soft road shadow near the ego. Pixels no frame ever saw stay unfilled.
+
 Style is ``photo`` (camera pixel colours). Sim depth and sem are ground truth: this tool is offline
 only, labels every frame "GT DEPTH PREVIEW", and is not part of any live path. Live RV stays the
 placeholder until a depth head is exported (docs/specs/reality_view_3dgs.md step 0).
@@ -20,9 +26,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import resource
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,9 +55,14 @@ RIG = F.RV_FAR_RIG
 STYLE = "photo"
 RIBBON_HORIZON_S = 10.0
 MAX_STALE_S = 3.0
+VEHICLE_CLASSES = ("CAR", "TRUCK", "TRUCK_TRAILERS")
 NOSE_Y_M = 2.4
 STRIDE = 1  # every pixel; a stride would drop pixels while the budget below is unused
-POINT_BUDGET = 2_000_000  # uniform per-point thinning only if the merged cloud exceeds this (never by distance)
+# Uniform per-point thinning only if the merged cloud exceeds this (never by distance). The 8 native
+# cameras are 8 x 640 x 480 = 2.46M pixels at most, so by default nothing is ever thinned.
+POINT_BUDGET = 6_000_000
+MEMORY_WARMUP_TICKS = 12
+HOLE_FILL_PX = 9
 
 
 def sem_ids(clip: Path) -> dict[str, int]:
@@ -125,9 +139,30 @@ def make_chase(width: int, height: int) -> CameraPose:
     return chase_pose_preset("far", width, height)
 
 
-def gather(clip: Clip, i: int, mask_mode: str, road: set[int]):
-    """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks})."""
+def _sky_rays(cam: CameraPose, sample: np.ndarray, tf) -> np.ndarray:
+    """Ego-frame ray directions (current tick) through the pixels where ``sample`` is True."""
+    ys, xs = np.nonzero(sample)
+    xc = (xs + 0.5 - cam.cx) / cam.fx
+    yc = -(ys + 0.5 - cam.cy) / cam.fy
+    rot = np.asarray(cam.rotation_matrix(), np.float64)
+    d = xc[:, None] * rot[0] + yc[:, None] * rot[1] + rot[2]
+    if tf is not None:
+        d = d @ np.asarray(tf[0], np.float64).T
+    return d / np.linalg.norm(d, axis=1, keepdims=True)
+
+
+SKY_SAMPLE_STEP = 3  # every 3rd pixel in x and y is enough to colour a smooth sky
+
+
+def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
+           budget: int | None = None, cache: dict | None = None, sky_out: list | None = None):
+    """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks}).
+
+    ``cache`` receives ``{cam: (frame tick, RGB, planar depth m)}`` for re-texturing; ``sky_out`` receives
+    ``(ray dirs, RGB)`` of the cameras' own sky pixels (sky class or sensor no-return).
+    """
     sky = clip.sem.get("SKY", -999)
+    stride = STRIDE if stride is None else int(stride)
     items, used = [], {}
     for cid in RIG:
         js = [j for j in clip.avail[cid] if j <= i]
@@ -142,15 +177,155 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int]):
         if bgr is None or dcm is None or sem is None:
             continue
         depth = F.recorded_depth_to_m(dcm, clip.cams[cid]["far_m"])
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         keep = sem != sky
         if mask_mode == "road":
             keep &= np.isin(sem, list(road))
-        view = F.SourceFrame(cam=clip.source_pose(cid), rgb=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), depth_m=depth,
-                             keep_mask=keep, stride=STRIDE, labels=sem)
+        cam = clip.source_pose(cid)
+        view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, keep_mask=keep, stride=stride, labels=sem)
         tf = None if j == i else F.stale_transform(clip.rot[i], clip.pos[i], clip.rot[j], clip.pos[j], clip.ref)
         items.append((cid, view, tf))
         used[cid] = int(i - j)
-    return F.merge_cameras(items, POINT_BUDGET), used
+        if cache is not None:
+            cache[cid] = (j, rgb, depth)
+        if sky_out is not None:
+            grid = np.zeros(sem.shape, bool)
+            grid[::SKY_SAMPLE_STEP, ::SKY_SAMPLE_STEP] = True
+            pick = grid & ((sem == sky) | ~np.isfinite(depth))
+            if pick.any():
+                sky_out.append((_sky_rays(cam, pick, tf), rgb[pick]))
+    return F.merge_cameras(items, POINT_BUDGET if budget is None else int(budget)), used
+
+
+def small_hole_fill(rgb: np.ndarray, obs: np.ndarray, k: int = HOLE_FILL_PX):
+    """Close holes <= k px only (morphological closing), by normalised convolution of observed pixels.
+
+    Returns (image, hole mask). Large unseen areas are not closed and never invented.
+    """
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    closed = cv2.morphologyEx(obs.astype(np.uint8), cv2.MORPH_CLOSE, ker).astype(bool)
+    hole = closed & ~obs
+    out = rgb.astype(np.float32).copy()
+    w = obs.astype(np.float32)
+    cur = out.copy()
+    for sg in (1.5, 3.0, 6.0):
+        num = cv2.GaussianBlur(cur * w[..., None], (0, 0), sg)
+        den = cv2.GaussianBlur(w, (0, 0), sg)
+        todo = hole & (den > 1e-3)
+        out[todo] = num[todo] / den[todo, None]
+        cur = out.copy()
+        w = w.copy()
+        w[todo] = 1.0
+        hole = hole & ~todo
+    return np.clip(np.rint(out), 0, 255).astype(np.uint8), closed & ~obs
+
+
+def retexture(clip: Clip, i: int, chase: CameraPose, depth: np.ndarray, obs: np.ndarray, hgt, cache: dict):
+    """Pass A: real camera colour for every observed chase pixel.
+
+    Back-project the (median-smoothed) chase depth, plus the ray's hit on the splat's own height plane
+    for road-like surfaces, reproject into each cached source camera (motion-compensated to its frame
+    tick), keep a candidate only if that camera's own depth agrees (visibility test), and take the
+    bilinear camera pixel of the smallest footprint. Returns (rows, cols, rgb float32, source cam index
+    or -1 where the splat colour is kept).
+    """
+    d = np.where(obs, depth, 0.0).astype(np.float32)
+    dm = cv2.medianBlur(d, 5)
+    dm = np.where(obs & (dm > 0), dm, d)
+    vs, us = np.nonzero(obs)
+    z = dm[vs, us].astype(np.float64)
+    x = (us + 0.5 - chase.cx) / chase.fx * z
+    y = -(vs + 0.5 - chase.cy) / chase.fy * z
+    rot = np.asarray(chase.rotation_matrix(), np.float64)
+    p_depth = np.asarray(chase.pos) + np.stack([x, y, z], 1) @ rot
+    best = np.full(z.shape, np.inf)
+    col = np.zeros((z.size, 3), np.float32)
+    src = np.full(z.shape, -1, np.int8)
+    cands = [p_depth]
+    if hgt is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dirs = np.stack([x / z, y / z, np.ones_like(z)], 1) @ rot
+            hz = np.asarray(hgt)[vs, us].astype(np.float64)
+            t = (hz - chase.pos[2]) / dirs[:, 2]
+            t = np.where((dirs[:, 2] < -1e-6) & (t > 0) & (np.abs(t - z) < 0.25 * z + 1.0), t, np.nan)
+        cands.append(np.asarray(chase.pos) + dirs * t[:, None])
+    for p_i in cands:
+        _retex_sample(clip, i, p_i, cache, best, col, src)
+    return vs, us, col, src
+
+
+def _retex_sample(clip, i, p_i, cache, best, col, src) -> None:
+    ok0 = np.all(np.isfinite(p_i), 1)
+    pw = clip.to_world(np.where(ok0[:, None], p_i, 0.0), i)
+    for k, cid in enumerate(RIG):
+        if cid not in cache:
+            continue
+        j, rgb, sd = cache[cid]
+        cam = clip.source_pose(cid)
+        pj = clip.to_origin(pw, j) if j != i else p_i
+        c = (pj - np.asarray(cam.pos)) @ cam.rotation_matrix().T
+        zc = c[:, 2]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u = cam.cx + cam.fx * c[:, 0] / zc - 0.5
+            v = cam.cy - cam.fy * c[:, 1] / zc - 0.5
+            ok = ok0 & (zc > 0.05) & (u >= 0) & (u <= cam.width - 1) & (v >= 0) & (v <= cam.height - 1)
+        ii = np.nonzero(ok)[0]
+        if ii.size == 0:
+            continue
+        un, vn = np.rint(u[ii]).astype(int), np.rint(v[ii]).astype(int)
+        ds = sd[vn, un]
+        vis = np.isfinite(ds) & (np.abs(ds - zc[ii]) < 0.05 * zc[ii] + 0.3)
+        ii = ii[vis]
+        if ii.size == 0:
+            continue
+        score = zc[ii] / cam.fx + 0.02 * (i - j)  # footprint (m/px) + staleness
+        better = score < best[ii]
+        ii, score = ii[better], score[better]
+        if ii.size == 0:
+            continue
+        best[ii] = score
+        n, wd = ii.size, 8192
+        pad = (-n) % wd
+        mx = np.pad(u[ii].astype(np.float32), (0, pad)).reshape(-1, wd)
+        my = np.pad(v[ii].astype(np.float32), (0, pad)).reshape(-1, wd)
+        samp = cv2.remap(np.ascontiguousarray(rgb), mx, my, cv2.INTER_LINEAR).reshape(-1, 3)[:n]
+        col[ii] = samp
+        src[ii] = k
+
+
+@dataclass
+class Enhance:
+    """Optional layers over the splat render (pass A, memory, sky, shadow) and the memory state."""
+
+    retex: bool = True
+    sky: bool = True
+    shadow: bool = True
+    memory: F.WorldMemory | None = None
+    vehicle_ids: frozenset = frozenset()
+    last: dict = field(default_factory=dict)
+
+
+def make_enhance(clip: Clip, *, retex: bool = True, memory: bool = True, sky: bool = True,
+                 shadow: bool = True) -> Enhance:
+    veh = frozenset(clip.sem[n] for n in VEHICLE_CLASSES if n in clip.sem)
+    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=F.WorldMemory() if memory else None, vehicle_ids=veh)
+
+
+def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> None:
+    """Store this tick's points in world coordinates; GT vehicle-labelled points (and their margin) are not."""
+    if enh.memory is None or cloud.pts.shape[0] == 0:
+        return
+    veh = np.isin(cloud.labels, list(enh.vehicle_ids)) if enh.vehicle_ids else None
+    enh.memory.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh)
+
+
+def warm_memory(clip: Clip, enh: Enhance, first: int, count: int, mask_mode: str, road: set[int]) -> None:
+    """Prime the memory with ticks first..first+count-1 (earlier frames, nothing rendered)."""
+    if enh.memory is None:
+        return
+    for k in range(max(0, first), min(len(clip.rows), first + count)):
+        cloud, _ = gather(clip, k, mask_mode, road)
+        update_memory(enh, clip, k, cloud)
 
 
 def future_track(clip: Clip, i: int) -> np.ndarray:
@@ -242,14 +417,62 @@ def hud(img: np.ndarray, lines_tl, line_tr, lines_bl) -> None:
         cv2.putText(img, t, (14, h - 14 - 20 * (len(lines_bl) - 1 - k)), font, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
 
 
+def _peak_rss_mb() -> float:
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)  # Linux: KiB
+
+
 def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str, road: set[int],
-                ribbon_style: str, playback: float):
-    """One preview frame: (RGB uint8 image, metrics dict)."""
+                ribbon_style: str, playback: float, enh: Enhance | None = None,
+                stride: int | None = None, budget: int | None = None):
+    """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow."""
     t0 = time.time()
-    cloud, used = gather(clip, i, mask_mode, road)
+    cache = {} if enh is not None and enh.retex else None
+    sky_out: list | None = [] if enh is not None and enh.sky else None
+    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out)
     pts = cloud.pts
     sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()
+    h, w = sc.observed.shape
+    layers: dict = {}
+    if enh is not None:
+        obs = sc.observed
+        n_retex = 0
+        hole = np.zeros_like(obs)
+        if enh.retex and obs.any():
+            vs, us, col, src = retexture(clip, i, chase, sc.depth_m, obs, sc.height_m, cache)
+            got = src >= 0
+            img[vs[got], us[got]] = np.clip(np.rint(col[got]), 0, 255).astype(np.uint8)
+            n_retex = int(got.sum())
+            img, hole = small_hole_fill(img, obs)
+        taken = obs | hole
+        mem = np.zeros_like(obs)
+        ages = np.empty(0)
+        if enh.memory is not None and len(enh.memory) > 0:
+            pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
+            age = float(clip.t[i]) - mt
+            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
+            img, mem = F.fill_unobserved(img, taken, layer)
+            ages = layer.label[mem].astype(np.float64) / 1000.0
+        taken = taken | mem
+        skym = np.zeros_like(obs)
+        sky_source = "off"
+        if enh.sky:
+            if sky_out:
+                model = F.SkyModel.from_samples(np.concatenate([a for a, _ in sky_out]),
+                                                np.concatenate([c for _, c in sky_out]))
+            else:
+                model = F.SkyModel.from_samples(np.empty((0, 3)), np.empty((0, 3), np.uint8))
+            sky_source = model.source
+            img, skym = F.sky_fill(img, taken, chase, model)
+        taken = taken | skym
+        shm = np.zeros_like(obs)
+        if enh.shadow:
+            g = obs & (sc.height_m < 0.3) & (sc.depth_m > 0) & (sc.depth_m < 40.0)
+            ground = np.median(sc.rgb[g], axis=0) if g.sum() > 20 else np.array([70, 70, 72])
+            img, shm = F.shadow_fill(img, taken, chase, ground)
+        layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "shadow": shm}
+        enh.last = layers
+        update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames
     tr = future_track(clip, i)
     rrgb, ralpha, rdepth = F.render_ribbon_layer(tr, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m,
                                                  style=ribbon_style)
@@ -273,13 +496,32 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         "rgb_finite": bool(np.isfinite(sc.depth_m).all()), "speed_mps": round(spd, 2),
         "style": STYLE, "ribbon_style": ribbon_style, "render_s": None,
     }
+    fill_line = ""
+    if enh is not None:
+        touched = layers["hole"] | layers["memory"] | layers["sky"] | layers["shadow"]
+        n_obs = int(layers["observed"].sum())
+        n_mem = int(layers["memory"].sum())
+        m.update({
+            "px_total": h * w, "px_observed": n_obs, "px_retex": n_retex, "px_hole": int(layers["hole"].sum()),
+            "px_memory": n_mem, "px_sky": int(layers["sky"].sum()), "px_shadow": int(layers["shadow"].sum()),
+            "px_unfilled": int((~(layers["observed"] | touched)).sum()),
+            "memory_pct_of_pixels": round(100.0 * n_mem / (h * w), 3),
+            "memory_pct_of_unobserved": round(100.0 * n_mem / max(h * w - n_obs, 1), 3),
+            "memory_age_max_s": round(float(ages.max()), 3) if ages.size else 0.0,
+            "memory_age_median_s": round(float(np.median(ages)), 3) if ages.size else 0.0,
+            "memory_voxels": len(enh.memory) if enh.memory is not None else 0,
+            "sky_source": sky_source, "peak_rss_mb": _peak_rss_mb(),
+            "box_load_1min": round(os.getloadavg()[0], 2),
+        })
+        fill_line = (f"   fill: memory {m['memory_pct_of_pixels']:.1f}% (max age {m['memory_age_max_s']:.1f} s)"
+                     f"  sky {100.0 * m['px_sky'] / (h * w):.1f}%  shadow {100.0 * m['px_shadow'] / (h * w):.1f}%")
     hud(
         img,
         [f"REALITY VIEW  far chase {FAR_CHASE_POS_M} m  pitch {FAR_CHASE_PITCH_DEG:g}  vfov {FAR_CHASE_FOV_V_DEG:g}",
          f"{spd * 2.23694:4.0f} mph   {clip.dir.name}  tick {i}"],
         "GT DEPTH PREVIEW (sim depth) - offline, not live",
         [f"{len(used)} cams  {pts.shape[0]:,} pts  farthest {m['max_point_dist_m']:.0f} m  >150 m: {m['points_over_150m']:,}  no distance limit  mask: {'road only' if mask_mode == 'road' else 'all but sky'}",
-         f"ribbon = recorded future ego path (next {RIBBON_HORIZON_S:g} s), not a planner   playback x{playback:.1f}"],
+         f"ribbon = recorded future ego path (next {RIBBON_HORIZON_S:g} s), not a planner   playback x{playback:.1f}{fill_line}"],
     )
     m["render_s"] = round(time.time() - t0, 2)
     return img, m
@@ -322,9 +564,59 @@ def parse_args(argv=None):
     ap.add_argument("--ribbon", choices=tuple(F.RIBBON_STYLES), default=F.DEFAULT_RIBBON_STYLE)
     ap.add_argument("--ribbon-check", action="store_true", help="write ribbon-in-source-cam overlays for the stills")
     ap.add_argument("--fps", type=float, default=10.0)
-    ap.add_argument("--width", type=int, default=960)
-    ap.add_argument("--height", type=int, default=540)
+    ap.add_argument("--width", type=int, default=960, help="output frame width (not the input density)")
+    ap.add_argument("--height", type=int, default=540, help="output frame height")
+    ap.add_argument("--stride", type=int, default=STRIDE, help="input pixel stride per camera (1 = every pixel)")
+    ap.add_argument("--point-budget", type=int, default=POINT_BUDGET,
+                    help="uniform per-point thinning only above this many merged points (never by distance)")
+    ap.add_argument("--memory-warmup", type=int, default=MEMORY_WARMUP_TICKS,
+                    help="earlier ticks that prime the world memory before --start")
+    ap.add_argument("--no-retex", action="store_true", help="skip pass A (re-texture + <= 9 px hole fill)")
+    ap.add_argument("--no-memory", action="store_true", help="skip the world-anchored memory fill")
+    ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
+    ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
+    ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
+
+
+def _median(xs):
+    return float(np.median(xs)) if len(xs) else 0.0
+
+
+def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: float, enh: Enhance | None) -> dict:
+    """Per-run summary.json: points, density, layer tags (count and %), memory age, RSS, timing with box load."""
+    f = metrics
+    s = {
+        "clip": clip.dir.name, "frames": len(f), "start": a.start, "width": a.width, "height": a.height,
+        "stride": a.stride, "point_budget": a.point_budget, "style": STYLE, "ribbon_style": a.ribbon,
+        "points_median": int(_median([m["points"] for m in f])), "points_max": max(m["points"] for m in f),
+        "farthest_point_m": max(m["max_point_dist_m"] for m in f),
+        "over150_median": int(_median([m["points_over_150m"] for m in f])),
+        "min_cams": min(len(m["cams"]) for m in f),
+        "render_s_median": _median([m["render_s"] for m in f]),
+        "timing_note": "box timing is contaminated when load is high; see box_load",
+        "box_load_1min_start": round(load_start, 2), "box_load_1min_end": round(load_end, 2),
+        "box_load_1min_median_per_frame": _median([m.get("box_load_1min", 0.0) for m in f]),
+        "peak_rss_mb": _peak_rss_mb(),
+    }
+    if enh is not None and "px_total" in f[0]:
+        tot = f[0]["px_total"]
+        for key in ("observed", "retex", "hole", "memory", "sky", "shadow", "unfilled"):
+            v = [m[f"px_{key}"] for m in f]
+            s[f"{key}_px_total"] = int(sum(v))
+            s[f"{key}_px_median"] = int(_median(v))
+            s[f"{key}_pct_of_pixels_median"] = round(100.0 * _median(v) / tot, 3)
+        s["memory_filled_px_total"] = s["memory_px_total"]
+        s["memory_pct_of_pixels_median"] = round(_median([m["memory_pct_of_pixels"] for m in f]), 3)
+        s["memory_pct_of_pixels_max"] = max(m["memory_pct_of_pixels"] for m in f)
+        s["memory_pct_of_unobserved_median"] = round(_median([m["memory_pct_of_unobserved"] for m in f]), 3)
+        s["memory_age_max_s"] = max(m["memory_age_max_s"] for m in f)
+        s["memory_age_median_s"] = round(_median([m["memory_age_median_s"] for m in f if m["px_memory"]]), 3)
+        s["memory_max_age_allowed_s"] = enh.memory.max_age_s if enh.memory is not None else None
+        s["memory_voxels_max"] = max(m["memory_voxels"] for m in f)
+        s["sky_source"] = sorted({m["sky_source"] for m in f})
+        s["layer_order"] = "fresh splats > pass A re-texture > <=9 px hole fill > memory > sky > shadow; unfilled stays unfilled"
+    return s
 
 
 def main(argv=None) -> None:
@@ -336,13 +628,19 @@ def main(argv=None) -> None:
     mesh = load_ego_mesh()
     ego_layer = render_ego_layer(mesh, chase) if mesh is not None else None
     road = road_classes(clip.sem)
+    enh = None if a.legacy else make_enhance(clip, retex=not a.no_retex, memory=not a.no_memory, sky=not a.no_sky,
+                                             shadow=not a.no_shadow)
+    load_start = os.getloadavg()[0]
+    if enh is not None and enh.memory is not None:
+        warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road)
     stills = {int(s) for s in a.stills.split(",") if s.strip()}
     end = min(len(clip.rows), a.start + a.frames)
     drive_s = clip.t[end - 1] - clip.t[a.start]
     playback = drive_s / max((end - a.start) / a.fps, 1e-9)
     metrics, checks = [], {}
     for n, i in enumerate(range(a.start, end)):
-        img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback)
+        img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback, enh=enh,
+                             stride=a.stride, budget=a.point_budget)
         cv2.imwrite(str(out / "frames" / f"{n:04d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
         if n in stills:
             cv2.imwrite(str(out / f"still_tick{i:05d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
@@ -356,11 +654,15 @@ def main(argv=None) -> None:
         print(json.dumps(m), flush=True)
     (out / "metrics.json").write_text(json.dumps({
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
-        "ribbon_style": a.ribbon, "fps": a.fps, "stride": STRIDE, "point_budget": POINT_BUDGET,
+        "ribbon_style": a.ribbon, "fps": a.fps, "stride": a.stride, "point_budget": a.point_budget,
+        "width": a.width, "height": a.height, "legacy": bool(a.legacy),
+        "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
+                                            "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),
         "ref_source": clip.ref_src, "chase": {"pos": FAR_CHASE_POS_M, "pitch": FAR_CHASE_PITCH_DEG, "vfov": FAR_CHASE_FOV_V_DEG,
                                               "far_m": chase.far_m},
         "ribbon_vs_sem_in_source_cams": checks, "frames": metrics}, indent=1))
+    (out / "summary.json").write_text(json.dumps(summarize(a, clip, metrics, load_start, os.getloadavg()[0], enh), indent=1))
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(a.fps), "-i", str(out / "frames" / "%04d.png"),
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", str(out / "rv_far.mp4")], check=True)
     print("wrote", out / "rv_far.mp4")

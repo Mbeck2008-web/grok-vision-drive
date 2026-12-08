@@ -171,6 +171,22 @@ def build_parser() -> argparse.ArgumentParser:
             "Must match one of the listed strip roots. Other roots are train-only."
         ),
     )
+    parser.add_argument(
+        "--holdout-clips",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated clip names (e.g. clip_026_long,clip_015_night) held out WHOLE, with a "
+            "--holdout-buffer-m spatial buffer (python/train/holdout_split.py). Default empty: the old "
+            "#187 tail-block split. Only the --exp-distill-feats path reads it for now; any other path refuses."
+        ),
+    )
+    parser.add_argument(
+        "--holdout-buffer-m",
+        type=float,
+        default=10.0,
+        help="With --holdout-clips: train rows within this many metres of a holdout row (same map) are dropped from train.",
+    )
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument(
         "--exact-epochs",
@@ -4846,6 +4862,11 @@ def main(argv: list[str] | None = None) -> None:
     except ValueError as exc:
         print(f"[GVD] scene train: {exc}")
         sys.exit(2)
+    holdout_clips = tuple(c.strip() for c in str(args.holdout_clips or "").split(",") if c.strip())
+    if holdout_clips and not bool(getattr(args, "exp_distill_feats", False)):
+        print("[GVD] scene train: --holdout-clips is only wired into --exp-distill-feats; refusing rather than "
+              "silently using the old split", flush=True)
+        sys.exit(2)
     try:
         head_names = heads_for_run(args.heads, strip_roots)
     except ValueError as exc:
@@ -4990,6 +5011,9 @@ def main(argv: list[str] | None = None) -> None:
                     state_rows,
                     source_meta,
                     holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
+                    holdout_clips=holdout_clips or None,
+                    buffer_m=float(args.holdout_buffer_m),
+                    report_dir=cache_dir if holdout_clips else None,
                 )
                 written = build_feat_cache(
                     cache_dir,

@@ -18,7 +18,8 @@ H6  Report: per-clip counts, dropped-by-buffer, min train<->eval distance; writt
 H7  Defaults: {clip_026_long, clip_015_night}, configurable; an unknown holdout clip
     raises (a typo must not silently give an empty holdout).
 H8  Property test (derandomized hypothesis, dev-only dep): H1-H4 on random rows.
-H9  Flag: ``split_tagged_rows`` keeps the old split unless ``holdout_clips`` is given.
+H9  Flag: ``split_tagged_rows`` keeps the old split unless ``holdout_clips`` is given;
+    ``train_scene --holdout-clips`` is read by --exp-distill-feats and refused elsewhere.
 """
 from __future__ import annotations
 
@@ -309,6 +310,35 @@ def check_flag_on_split_tagged_rows() -> None:
     print("split_tagged_rows: default unchanged (026 prefix leaks into train); flag gives whole-clip holdout OK")
 
 
+def check_cli_flag() -> None:
+    import contextlib
+    import io
+
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        skip_check("cli_flag", "torch not installed (train_scene imports it)")
+        return
+    from python.train import train_scene as T
+
+    ns = T.build_parser().parse_args([])
+    assert ns.holdout_clips == "" and ns.holdout_buffer_m == 10.0, (ns.holdout_clips, ns.holdout_buffer_m)
+    ns = T.build_parser().parse_args(["--holdout-clips", "clip_026_long,clip_015_night", "--holdout-buffer-m", "7.5"])
+    assert ns.holdout_clips == "clip_026_long,clip_015_night" and ns.holdout_buffer_m == 7.5
+    # a path that does not read the flag refuses instead of silently using the old split
+    with tempfile.TemporaryDirectory() as td:
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                T.main(["--strips", td, "--holdout-clips", "clip_026_long"])
+        except SystemExit as exc:
+            assert exc.code == 2, exc.code
+        else:
+            raise AssertionError("--holdout-clips without --exp-distill-feats must exit 2")
+        assert "only wired into --exp-distill-feats" in buf.getvalue(), buf.getvalue()
+    print("cli: --holdout-clips default empty (old split), buffer 10.0; unwired path refuses with exit 2 OK")
+
+
 CHECKS = [
     check_whole_clips_and_buffer,
     check_buffer_edge_and_maps,
@@ -319,6 +349,7 @@ CHECKS = [
     check_defaults_and_config,
     check_hypothesis_props,
     check_flag_on_split_tagged_rows,
+    check_cli_flag,
 ]
 
 
@@ -367,3 +398,7 @@ def test_hypothesis_props() -> None:
 
 def test_flag_on_split_tagged_rows() -> None:
     check_flag_on_split_tagged_rows()
+
+
+def test_cli_flag() -> None:
+    check_cli_flag()

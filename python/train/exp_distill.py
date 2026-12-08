@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -101,12 +101,26 @@ def split_tagged_rows(
     holdout_blocks: int = 1,
     length: int | None = None,
     stride: int | None = None,
+    holdout_clips: Sequence[str] | None = None,
+    buffer_m: float = 10.0,
+    report_dir: Path | str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Tag train/holdout rows from the #187 ``pass_plan`` / ``combined_pass_plan`` split.
 
     Gap frames never appear in the plan. Raw strip rows typically have no
     ``kind``; kinds are taken from the window, not defaulted on the raw row.
+
+    ``holdout_clips`` (default ``None``: the split above, unchanged) switches to the
+    whole-clip split of ``python.train.holdout_split`` with a ``buffer_m`` spatial
+    buffer; ``report_dir`` then gets ``holdout_split.json`` and its report.
     """
+    if holdout_clips is not None:
+        from python.train.holdout_split import split_rows_by_clip, write_split
+
+        train_rows, hold_rows, res = split_rows_by_clip(list(rows), holdout_clips, buffer_m)
+        if report_dir is not None:
+            write_split(res, list(rows), report_dir)
+        return train_rows, hold_rows
     from python.train.continual import CHUNK_MAX, pass_plan
     from python.train.strip_sources import combined_pass_plan
 

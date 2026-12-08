@@ -730,6 +730,9 @@ def _ground_hit_xy(chase) -> np.ndarray:
     return np.stack([chase.pos[0] + t * dirs[..., 0], chase.pos[1] + t * dirs[..., 1]], axis=-1)
 
 
+# Spill upper bound (metres past the stored patch edge). Scope: checked on the LATERAL (left/right) sides only,
+# within ground y in [-2, 6] m. The far and near edges are deliberately not checked: near the horizon one chase
+# pixel spans many ground metres, so a pixel-level 0.2 m bound there is not measurable.
 SPILL_LIMIT_M = 0.2
 
 

@@ -341,6 +341,9 @@ def main() -> None:
         assert P.recorded_span_s(tt_p, 3, 4) == 0.5, "one tick covers one recorded tick interval"
         assert P.recorded_span_s(tt_p, 11, 12) == 0.5, "last tick: the interval from the previous tick"
         assert P.recorded_span_s(tt_p, 2, 10) == 3.5
+        tu = np.array([0.0, 0.1, 0.5, 0.6, 1.4])  # uneven tick spacing: the single tick uses the NEXT interval
+        assert abs(P.recorded_span_s(tu, 2, 3) - 0.1) < 1e-9, P.recorded_span_s(tu, 2, 3)
+        assert abs(P.recorded_span_s(tu, 4, 5) - 0.8) < 1e-9, "last tick: the interval from the previous tick"
         outl = tmp / "out_legacy_still"
         P.main(["--clip", str(clip_dir), "--out", str(outl), "--start", "4", "--frames", "1", "--legacy",
                 "--width", "160", "--height", "90", "--fps", "10"])

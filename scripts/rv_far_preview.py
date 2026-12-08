@@ -172,34 +172,54 @@ def future_track(clip: Clip, i: int) -> np.ndarray:
     return tr
 
 
-def project_ribbon(cam: CameraPose, track: np.ndarray, style: str):
-    """Ribbon ground samples in the source camera's image: (u, v) ints and the in-image mask."""
+def project_ribbon(cam: CameraPose, track: np.ndarray, style: str, depth_m: np.ndarray | None = None):
+    """Ribbon ground samples in the source camera image: (u, v, in-image mask, hidden mask).
+
+    With the camera's own planar depth, a sample is *hidden* when something nearer stands in front of
+    it in that view (a wall, a car): it is on the ground path but not visible there, so it is not
+    scored against sem.
+    """
     geo = F.ribbon_samples(track, width_m=float(F.RIBBON_STYLES[style]["width"]))
     if geo.shape[0] == 0:
-        return np.empty(0, int), np.empty(0, int), np.empty(0, bool)
+        e = np.empty(0, int)
+        return e, e, np.empty(0, bool), np.empty(0, bool)
     c = (geo - np.asarray(cam.pos)) @ cam.rotation_matrix().T
     ok = c[:, 2] > 0.1
     z = np.where(ok, c[:, 2], 1.0)
     u = np.floor(cam.cx + cam.fx * c[:, 0] / z).astype(int)
     v = np.floor(cam.cy - cam.fy * c[:, 1] / z).astype(int)
     ok &= (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
-    return u, v, ok
+    hidden = np.zeros(ok.shape, bool)
+    if depth_m is not None:
+        d = np.asarray(depth_m, np.float64)
+        uu = np.clip(u, 0, cam.width - 1)
+        # A pixel at a grazing angle spans many metres of ground, so compare against the farthest depth
+        # in a +-2 row window: only a surface that is nearer over the whole window hides a sample.
+        win = np.stack([d[np.clip(v + k, 0, cam.height - 1), uu] for k in range(-2, 3)])
+        with np.errstate(invalid="ignore"):
+            dd = np.where(np.isfinite(win).any(axis=0), np.nanmax(np.where(np.isfinite(win), win, -np.inf), axis=0), np.nan)
+            hidden = ok & np.isfinite(dd) & (z > dd * 1.05 + 0.5)
+    return u, v, ok, hidden
 
 
-def ribbon_road_fraction(cam: CameraPose, track: np.ndarray, sem: np.ndarray, road: set[int], style: str = "green"):
-    """(ribbon samples inside the image, fraction of them on road-class sem pixels) in one source camera."""
-    u, v, ok = project_ribbon(cam, track, style)
-    n = int(ok.sum())
+def ribbon_road_fraction(cam: CameraPose, track: np.ndarray, sem: np.ndarray, road: set[int], style: str = "green",
+                         depth_m: np.ndarray | None = None):
+    """(visible ribbon samples in the image, fraction on road-class sem pixels, samples hidden behind nearer surfaces)."""
+    u, v, ok, hidden = project_ribbon(cam, track, style, depth_m)
+    vis = ok & ~hidden
+    n = int(vis.sum())
     if n == 0:
-        return 0, float("nan")
-    return n, float(np.isin(np.asarray(sem)[v[ok], u[ok]], list(road)).mean())
+        return 0, float("nan"), int(hidden.sum())
+    return n, float(np.isin(np.asarray(sem)[v[vis], u[vis]], list(road)).mean()), int(hidden.sum())
 
 
-def draw_ribbon_overlay(img_rgb: np.ndarray, cam: CameraPose, track: np.ndarray, style: str = "green") -> np.ndarray:
-    """Paint the ribbon (opaque dots, blended 75%) into a source-camera RGB image, in place."""
-    u, v, ok = project_ribbon(cam, track, style)
+def draw_ribbon_overlay(img_rgb: np.ndarray, cam: CameraPose, track: np.ndarray, style: str = "green",
+                        depth_m: np.ndarray | None = None) -> np.ndarray:
+    """Paint the visible ribbon (opaque dots, blended 75%) into a source-camera RGB image, in place."""
+    u, v, ok, hidden = project_ribbon(cam, track, style, depth_m)
+    vis = ok & ~hidden
     layer = np.zeros(img_rgb.shape[:2], np.uint8)
-    for uu, vv in zip(u[ok], v[ok]):
+    for uu, vv in zip(u[vis], v[vis]):
         cv2.circle(layer, (int(uu), int(vv)), 4, 255, -1)
     m = layer > 0
     color = np.asarray(F.RIBBON_STYLES[style]["fill"], np.float32)
@@ -274,12 +294,15 @@ def ribbon_check_image(clip: Clip, i: int, road: set[int], style: str):
             continue
         cam = clip.source_pose(cid)
         sem = cv2.imread(str(clip.frame_file(cid, i, "_sem")), cv2.IMREAD_UNCHANGED)
-        n, frac = ribbon_road_fraction(cam, tr, sem, road, style)
-        fr[cid] = {"samples_in_image": n, "on_road_frac": None if n == 0 else round(frac, 4)}
+        depth = F.recorded_depth_to_m(cv2.imread(str(clip.frame_file(cid, i, "_depth")), cv2.IMREAD_UNCHANGED),
+                                      clip.cams[cid]["far_m"])
+        n, frac, n_hid = ribbon_road_fraction(cam, tr, sem, road, style, depth)
+        fr[cid] = {"visible_samples": n, "hidden_behind_nearer_surface": n_hid,
+                   "on_road_frac_of_visible": None if n == 0 else round(frac, 4)}
         rgb = cv2.cvtColor(cv2.imread(str(clip.frame_file(cid, i)), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-        draw_ribbon_overlay(rgb, cam, tr, style)
-        cv2.putText(rgb, f"{cid} tick {i}: ribbon on road px {fr[cid]['on_road_frac']} (n={n})", (6, 16),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        draw_ribbon_overlay(rgb, cam, tr, style, depth)
+        cv2.putText(rgb, f"{cid} tick {i}: visible ribbon on road {fr[cid]['on_road_frac_of_visible']} (n={n}, hidden {n_hid})",
+                    (6, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
         panels.append(rgb)
     if not panels:
         return None, fr

@@ -170,20 +170,28 @@ def main() -> None:
         if shutil.which("ffmpeg"):
             assert (out / "rv_far.mp4").stat().st_size > 1000
 
-        # D7 ribbon vs sem
+        # D7 ribbon vs sem (visible samples only; samples behind a nearer surface are hidden, not scored)
         cam = clip.source_pose("main")
         track = np.stack([np.zeros(30), np.linspace(3.0, 40.0, 30), np.zeros(30)], axis=1)
-        n, frac = P.ribbon_road_fraction(cam, track, np.full((H, W), ASPHALT, np.uint8), road)
-        assert n > 0 and frac == 1.0, (n, frac)
-        n2, frac2 = P.ribbon_road_fraction(cam, track, np.full((H, W), NATURE, np.uint8), road)
+        n, frac, hid = P.ribbon_road_fraction(cam, track, np.full((H, W), ASPHALT, np.uint8), road)
+        assert n > 0 and frac == 1.0 and hid == 0, (n, frac, hid)
+        n2, frac2, _ = P.ribbon_road_fraction(cam, track, np.full((H, W), NATURE, np.uint8), road)
         assert n2 == n and frac2 == 0.0
         behind = np.stack([np.zeros(5), np.linspace(-30.0, -10.0, 5), np.zeros(5)], axis=1)
         assert P.ribbon_road_fraction(cam, behind, np.full((H, W), ASPHALT, np.uint8), road)[0] == 0
+        far_d = np.full((H, W), 1000.0, np.float32)
+        assert P.ribbon_road_fraction(cam, track, np.full((H, W), ASPHALT, np.uint8), road, "green", far_d) == (n, 1.0, 0)
+        wall_d = np.full((H, W), 1.0, np.float32)  # a wall 1 m ahead hides every ribbon sample
+        nw, fw, hw = P.ribbon_road_fraction(cam, track, np.full((H, W), NATURE, np.uint8), road, "green", wall_d)
+        assert nw == 0 and hw == n and math.isnan(fw)
         canvas = np.zeros((480, 640, 3), np.uint8)
         big = clip.source_pose("main")
         big = type(big)(**{**big.__dict__, "width": 640, "height": 480, "fx": big.fx * 40, "fy": big.fy * 40,
                            "cx": 320.0, "cy": 240.0})
         P.draw_ribbon_overlay(canvas, big, track, "green")
+        hidden_canvas = np.zeros((480, 640, 3), np.uint8)
+        P.draw_ribbon_overlay(hidden_canvas, big, track, "green", np.full((480, 640), 1.0, np.float32))
+        assert hidden_canvas.sum() == 0, "hidden ribbon samples are not drawn"
         lit = canvas.reshape(-1, 3).astype(int)
         lit = lit[lit.sum(axis=1) > 0]
         assert lit.shape[0] > 200 and np.all(lit[:, 1] >= lit[:, 0]) and np.all(lit[:, 1] >= lit[:, 2])

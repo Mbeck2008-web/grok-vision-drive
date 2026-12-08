@@ -736,9 +736,10 @@ def _ground_hit_xy(chase) -> np.ndarray:
 # checked for the mirror-image reason: the ground just behind the chase camera (14 m back, 7 m up) is seen at a
 # steep angle close to the bottom of the frame, where a splat's screen footprint and the ground-distance-per-pixel
 # vary strongly with depth, so a fixed 0.2 m ground bound is not a stable pixel test there either.
-# Both edges, and every other side, are still bounded by the exact-footprint pin below
-# (memory_render_footprint([0.01]) == 2.0 * MEMORY_VOXEL_M): the splat footprint itself cannot exceed 2 voxel
-# pitches (0.2 m), so the memory layer cannot reach further than that plus pixel quantisation in any direction.
+# No test bounds spill on the far or near edge. The exact-footprint pin below
+# (memory_render_footprint([0.01]) == 2.0 * MEMORY_VOXEL_M) only checks the FLOOR: memory_render_footprint is an
+# np.maximum, so a splat is at least 2 voxel pitches wide, with no upper cap. Any spill bound on those edges is
+# untested here.
 SPILL_LIMIT_M = 0.2
 
 

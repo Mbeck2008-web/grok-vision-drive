@@ -141,7 +141,7 @@ def label_for(recording: str, item: dict) -> str:
         parts.append(f"loss={float(item['loss']):.4f}")
     if item.get("pred") is not None and item.get("gt") is not None:
         a, b = lane_x_from_vector(item["pred"]), lane_x_from_vector(item["gt"])
-        if a is not None and b is not None:
+        if a is not None and b is not None and math.isfinite(float(a)) and math.isfinite(float(b)):
             parts.append(f"err8={abs(float(a) - float(b)):.2f}m")
     return " ".join(parts) + f"\ngt_origin={item.get('gt_origin') or 'unknown'}"
 

@@ -26,6 +26,11 @@ def _center_at(values: Any, index: int) -> float | None:
     return float(arr[slot])
 
 
+def _finite_or_none(value: Any) -> float | None:
+    """``lane_x_from_vector`` returns NaN for a NaN (missing) slot; a report row wants None."""
+    return None if value is None or not math.isfinite(float(value)) else float(value)
+
+
 def _heading(values: Any) -> float | None:
     arr = np.asarray(values, dtype=np.float64).reshape(-1)
     if arr.size <= HEADING_INDEX or not math.isfinite(float(arr[HEADING_INDEX])):
@@ -75,8 +80,8 @@ def prediction_records(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     for row in rows:
         pred = row.get("pred")
         gt = row.get("gt")
-        pred_x = lane_x_from_vector(pred) if pred is not None else None
-        gt_x = lane_x_from_vector(gt) if gt is not None else None
+        pred_x = _finite_or_none(lane_x_from_vector(pred)) if pred is not None else None
+        gt_x = _finite_or_none(lane_x_from_vector(gt)) if gt is not None else None
         err = None
         if pred_x is not None and gt_x is not None:
             err = float(pred_x) - float(gt_x)

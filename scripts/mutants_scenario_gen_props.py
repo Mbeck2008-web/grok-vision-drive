@@ -36,14 +36,14 @@ MUT = [
     ("X06_density_mid_edge", SG, '"mid" if traffic <= 4 else "high"', '"mid" if traffic < 4 else "high"', "4 traffic -> high"),
     ("X07_speed_fast_edge", SG, '("mid" if v < 18.0 else "fast")', '("mid" if v <= 18.0 else "fast")', "18.0 edge"),
     ("X08_bucket_uses_speed1", SG, 'speed_bucket(float(scenario["ego"]["speed0_mps"])),', 'speed_bucket(float(scenario["ego"]["speed1_mps"])),', "wrong ego speed in bucket"),
-    ("X09_validate_nan_unchecked", SG, "or not isinstance(val, (int, float)) or val != val:", "or not isinstance(val, (int, float)):", "NaN passes bounds? (nan<lo False)"),
-    ("X10_validate_bool_unchecked", SG, "if val is None or isinstance(val, bool) or not isinstance", "if val is None or not isinstance", "bool as number"),
+    ('X09_validate_nan_unchecked', SG, 'if not _is_num(val) or val != val:', 'if not _is_num(val):', "NaN passes bounds? (nan<lo False)"),  # retargeted by Historian after the R1-R5 rewrite
+    ('X10_validate_bool_unchecked', SG, 'return isinstance(v, (int, float)) and not isinstance(v, bool)', 'return isinstance(v, (int, float))', "bool as number"),  # retargeted by Historian after the R1-R5 rewrite
     ("X11_actors_len_lt1", SG, "len(actors) != 1:", "len(actors) < 1:", "2 actors accepted"),
     ("X12_scope_inverted", SG, "if scope and scope != fam:", "if scope and scope == fam:", "family scoping inverted"),
     ("X13_rl_d1_unchecked", SG, 'if fam == "red_light_runner" and a.get("d1_m") != a.get("d0_m"):', "if False:", "rule dropped"),
     ("X14_stalled_d1_unchecked", SG, 'if fam == "stalled_car" and a.get("d1_m") != a.get("d0_m"):', "if False:", "rule dropped"),
     ("X15_brake_edge", SG, "- a.get(\"speed1_mps\", 0.0) > CUT_IN_MAX_BRAKE:", "- a.get(\"speed1_mps\", 0.0) >= CUT_IN_MAX_BRAKE:", "> -> >= on 4.0 m/s brake"),
-    ("X16_side_zero_allowed", SG, 'if a.get("side") not in (-1, 1):', 'if a.get("side") not in (-1, 0, 1):', "side 0 accepted"),
+    ('X16_side_zero_allowed', SG, 'or a.get("side") not in (-1, 1):', 'or a.get("side") not in (-1, 0, 1):', "side 0 accepted"),  # retargeted by Historian after the R1-R5 rewrite
     ("X17_spawn_seed_above_max", SG, "rng.randrange(1, SEED_MAX + 1)", "rng.randrange(1, 2 * SEED_MAX)", "draw beyond bound"),
     ("X18_cutin_relspeed_floor_removed", SG, '        v0 = max(v0, _qk(ego_v + CUT_IN_REL_SPEED[0], "speed0_mps"))\n', "", "redundant clamp?"),
     ("X19_rl_trigger_unclamped", SG, 'trigger = _qk(min(hi, max(lo, s0 / ego_v - span / 2.0 + margin)), "trigger_t_s")', 'trigger = _qk(s0 / ego_v - span / 2.0 + margin, "trigger_t_s")', "clamp dropped"),
@@ -57,9 +57,9 @@ MUT = [
     ("X27_zero_duration_div", SG, "u = 1.0 if dur <= 0.0 else min(", "u = 1.0 if dur < 0.0 else min(", "dur=0 divides"),
     ("X28_ramp_distance_wrong", SG, "return v, v0 * t0 + (v0 + v) / 2.0 * u", "return v, v0 * t0 + v * u", "distance not the integral"),
     ("X29_cross_same_side", SG, "side * d0 + (-side * d1 - side * d0) * u,", "side * d0 + (side * d1 - side * d0) * u,", "runner never crosses"),
-    ("X30_next_63_attempts", SG, "for attempt in range(MAX_ATTEMPTS):", "for attempt in range(MAX_ATTEMPTS - 1):", "off by one"),
+    ('X30_next_63_attempts', SG, 'limit = len(registry.hashes) + MAX_ATTEMPTS', 'limit = len(registry.hashes) + MAX_ATTEMPTS - 1', "off by one"),  # retargeted by Historian after the R1-R5 rewrite
     ("X31_speed_dist_t_le_t0", SG, "    if t <= t0:\n        return v0, v0 * max(t, 0.0)", "    if t < t0:\n        return v0, v0 * max(t, 0.0)", "equivalent at t==t0?"),
-    ("X32_ctor_min_traffic_1", SG, "if not (0 <= self.max_traffic <= TRAFFIC_MAX):", "if not (1 <= self.max_traffic <= TRAFFIC_MAX):", "max_traffic 0 rejected"),
+    ('X32_ctor_min_traffic_1', SG, 'not (0 <= max_traffic <= TRAFFIC_MAX)', 'not (1 <= max_traffic <= TRAFFIC_MAX)', "max_traffic 0 rejected"),  # retargeted by Historian after the R1-R5 rewrite
     ("X33_ctor_min_lt_max", SG, "if not (lo <= self.min_s <= self.max_s <= hi):", "if not (lo <= self.min_s < self.max_s <= hi):", "equal range rejected"),
     ("X34_get_index_off_by_one", SG, "obj = obj[i] if i < len(obj) else None", "obj = obj[i] if i <= len(obj) else None", "IndexError"),
     ("X35_json_ensure_ascii_off", SG, "ensure_ascii=True, allow_nan=False", "ensure_ascii=False, allow_nan=False", "non-ASCII map breaks hash encode"),
@@ -67,7 +67,7 @@ MUT = [
     ("X37_universe_no_weather", SG, "* len(WEATHERS) * len(DENSITY_BUCKETS)", "* len(DENSITY_BUCKETS)", "bucket total wrong"),
     ("X38_fraction_counts_not_buckets", SG, '"fraction": round(len(buckets) / total, 6) if total else 0.0,', '"fraction": round(sum(buckets.values()) / total, 6) if total else 0.0,', "fraction > 1"),
     ("X39_coverage_one_family", SG, 'fam = self.coverage.setdefault(str(scenario["family"]), {})', 'fam = self.coverage.setdefault("all", {})', "per-family lost"),
-    ("X40_ego_speed_jump_8", SG, "v0 + rng.uniform(-4.0, 4.0)", "v0 + rng.uniform(-8.0, 8.0)", "ego profile too wild"),
+    ('X40_ego_speed_jump_8', SG, 'EGO_SPEED_DELTA = 4.0', 'EGO_SPEED_DELTA = 8.0', "ego profile too wild"),  # retargeted by Historian after the R1-R5 rewrite
     ("X41_cutin_v1_floor_removed", SG, 'v1 = _qk(max(2.0, v0 - rng.uniform(0.0, CUT_IN_MAX_BRAKE)), "speed1_mps")', 'v1 = _qk(v0 - rng.uniform(0.0, CUT_IN_MAX_BRAKE), "speed1_mps")', "floor 2.0 dropped"),
     ("X42_normal_v0_cap_removed", SG, 'v0 = _qk(min(30.0, max(3.0, ego_v + rng.uniform(-3.0, 3.0))), "speed0_mps")', 'v0 = _qk(max(3.0, ego_v + rng.uniform(-3.0, 3.0)), "speed0_mps")', "30 m/s cap dropped"),
     ("X43_tod_to_24", SG, 'tod = _qk(rng.uniform(*BOUNDS["tod_h"]), "tod_h")', 'tod = _qk(rng.uniform(0.0, 24.0), "tod_h")', "tod above 23.75"),
@@ -75,7 +75,7 @@ MUT = [
     ("X45_seed_concat_ambiguity", SG, 'f"gvd-scenario:{self.seed}:{int(index)}:{int(attempt)}"', 'f"gvd-scenario:{self.seed}{int(index)}:{int(attempt)}"', "(1,11) == (11,1)"),
     ("X46_provenance_seed_zero", SG, '"provenance": {"seed": int(seed),', '"provenance": {"seed": 0,', "provenance wrong"),
     ("X47_dup_hash_registered_twice", SG, "        self.hashes.add(h)\n        fam =", "        self.hashes.add(h)\n        self.hashes.add(h[::-1])\n        fam =", "extra hash per add"),
-    ("X48_actor_speed_swapped", SG, 'v0, v1 = float(a["speed0_mps"]), float(a["speed1_mps"])', 'v1, v0 = float(a["speed0_mps"]), float(a["speed1_mps"])', "speeds swapped"),
+    ('X48_actor_speed_swapped', SG, 'v0, v1 = float(a["speed0_mps"]), float(a["speed1_mps"])\n    t0, dur = float(a["trigger_t_s"]), float(a["maneuver_s"])\n    if t <= t0:', 'v1, v0 = float(a["speed0_mps"]), float(a["speed1_mps"])\n    t0, dur = float(a["trigger_t_s"]), float(a["maneuver_s"])\n    if t <= t0:', "speeds swapped"),  # retargeted by Historian after the R1-R5 rewrite
     ("X49_trigger_ignored_in_track", SG, 't0, dur = float(actor["trigger_t_s"]), float(actor["maneuver_s"])\n    m = actor["maneuver"]', 't0, dur = 0.0, float(actor["maneuver_s"])\n    m = actor["maneuver"]', "lateral move ignores trigger"),
     ("X50_ego_speed_max_min", SG, "return min(e[\"speed0_mps\"], e[\"speed1_mps\"]), max(e[\"speed0_mps\"], e[\"speed1_mps\"])", "return max(e[\"speed0_mps\"], e[\"speed1_mps\"]), min(e[\"speed0_mps\"], e[\"speed1_mps\"])", "clamp swapped"),
     ("Y01_plan_duration_plus1", CM, 'duration_s=float(scenario["duration_s"]),', 'duration_s=float(scenario["duration_s"]) + 1.0,', "plan length wrong"),

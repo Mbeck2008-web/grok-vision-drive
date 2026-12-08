@@ -439,8 +439,8 @@ class ScenarioGenerator:
         if not (lo <= self.min_s <= self.max_s <= hi):
             raise ValueError(f"clip length range {min_s}-{max_s} s must sit inside {lo}-{hi}")
         step = STEPS["duration_s"]
-        self._k_lo = math.ceil(self.min_s / step - 1e-9)
-        self._k_hi = math.floor(self.max_s / step + 1e-9)
+        self._k_lo = math.ceil(self.min_s / step)
+        self._k_hi = math.floor(self.max_s / step)
         if self._k_lo > self._k_hi:
             raise ValueError(f"no {step} s grid point inside the clip length range {min_s}-{max_s} s")
 

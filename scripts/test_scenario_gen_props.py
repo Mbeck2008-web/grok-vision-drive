@@ -96,6 +96,7 @@ def generators(draw, min_traffic=2):
     fams = draw(FAMILY_SETS)
     mt = draw(st.integers(min_traffic, sg.TRAFFIC_MAX))
     a, b = sorted((draw(FLOAT_30_60), draw(FLOAT_30_60)))
+    a = math.floor(a * 2) / 2  # a clip-length range must hold a 0.5 s grid point (R3); [a, b] now always does
     if draw(st.booleans()):
         a = b = draw(st.sampled_from([30.0, 45.0, 60.0]))
     return sg.ScenarioGenerator(seed, maps, families=fams, max_traffic=mt, min_s=a, max_s=b)
@@ -240,7 +241,8 @@ def prop_draw_no_float_noise():
         tick("draw_no_float_noise")
         sc = g.draw(i, a)
         text = canon(sc)  # allow_nan=False: raises on NaN/inf
-        assert "-0.0" not in text and "NaN" not in text and "Infinity" not in text
+        numeric = canon({**sc, "map": ""})  # the map NAME may legitimately spell "Infinity"/"NaN"; only the numbers are checked
+        assert "-0.0" not in numeric and "NaN" not in numeric and "Infinity" not in numeric, numeric[:600]
         for path, v in leaves(sc):
             if isinstance(v, float):
                 assert math.isfinite(v)
@@ -336,23 +338,17 @@ def prop_hash_stream_distinct():
 
 # ================================================================ 4. dedupe via Registry / next()
 def prop_next_oracle():
+    """next() walks attempts per clip: with attempts `pre` registered it returns the first attempt not in `pre` (no 64-attempt cap, R2)."""
     @S(250)
-    @given(SEEDS, INDEXES, st.integers(0, sg.MAX_ATTEMPTS + 2), st.lists(st.integers(0, sg.MAX_ATTEMPTS + 3), max_size=8))
+    @given(SEEDS, INDEXES, st.integers(0, 150), st.lists(st.integers(0, 200), max_size=8))
     def t(seed, i, k, extra):
         tick("next_oracle")
         g = sg.ScenarioGenerator(seed, MAPS)
         reg = sg.Registry()
-        pre = set(range(min(k, sg.MAX_ATTEMPTS))) | {a for a in extra if a < sg.MAX_ATTEMPTS}
+        pre = set(range(k)) | set(extra)
         for a in sorted(pre):
             reg.hashes.add(sg.scenario_hash(g.draw(i, a)))
-        exp = next((a for a in range(sg.MAX_ATTEMPTS) if a not in pre), None)
-        if exp is None:
-            try:
-                g.next(i, reg)
-            except sg.ScenarioSpaceExhausted:
-                assert reg.rejected == sg.MAX_ATTEMPTS
-                return
-            raise AssertionError("no raise with all 64 attempts registered")
+        exp = next(a for a in range(len(pre) + 1) if a not in pre)
         got = g.next(i, reg)
         assert got == g.draw(i, exp), (exp,)
         assert sg.scenario_hash(got) not in reg.hashes
@@ -387,10 +383,10 @@ def prop_stream_registry_recount():
             recount[s["family"]][oracle_bucket(s)] += 1
         assert reg.coverage == recount, "coverage differs from an independent recount"
         assert sum(sum(b.values()) for b in reg.coverage.values()) == reg.accepted
-        rep = reg.report(g.maps)
+        rep = reg.report(g.maps, g.max_traffic)
         for fam, row in rep.items():
             assert row["count"] == sum(recount.get(fam, {}).values())
-            assert row["covered"] == len(recount.get(fam, {})) <= row["total"] == sg.bucket_universe(g.maps) or len(set(g.maps)) != len(g.maps)
+            assert row["covered"] == len(recount.get(fam, {})) <= row["total"] == sg.bucket_universe(g.maps, fam, g.max_traffic)
             assert 0.0 <= row["fraction"] <= 1.0 or len(set(g.maps)) != len(g.maps)
             assert row["fraction"] == round(row["covered"] / row["total"], 6), "fraction is not covered buckets / total buckets"
     t()
@@ -765,6 +761,11 @@ def _tracks():
 TIMES = st.floats(-50.0, 200.0, allow_nan=False, allow_infinity=False)
 
 
+def _v1(a) -> float:
+    """The actor's end speed; a red-light runner has no speed1 (it crosses at constant speed0)."""
+    return a["speed1_mps"] if "speed1_mps" in a else a["speed0_mps"]
+
+
 def prop_actor_track_bounds():
     @S(500)
     @given(_tracks(), TIMES)
@@ -772,7 +773,7 @@ def prop_actor_track_bounds():
         tick("actor_track_bounds")
         s, d, v = sg.actor_track(a, tm)
         assert all(math.isfinite(x) for x in (s, d, v))
-        v0, v1 = a["speed0_mps"], a["speed1_mps"]
+        v0, v1 = a["speed0_mps"], _v1(a)
         assert min(v0, v1) - EPS <= v <= max(v0, v1) + EPS and v >= 0.0
         side, d0, d1 = a["side"], a["d0_m"], a["d1_m"]
         end = -side * d1 if a["maneuver"] == "cross" else side * d1
@@ -793,7 +794,7 @@ def prop_actor_track_monotone_continuous():
         tick("actor_track_monotone")
         ts = sorted(ts)
         prev = None
-        vmax = max(a["speed0_mps"], a["speed1_mps"])
+        vmax = max(a["speed0_mps"], _v1(a))
         for tm in ts:
             cur = sg.actor_track(a, tm)
             if prev is not None:
@@ -802,7 +803,7 @@ def prop_actor_track_monotone_continuous():
                 assert cur[0] - prev[1][0] <= vmax * dt + 1e-7, "s jumped faster than max speed"
                 dur = a["maneuver_s"]
                 if dur > 0:
-                    assert abs(cur[2] - prev[1][2]) <= abs(a["speed1_mps"] - a["speed0_mps"]) / dur * dt + 1e-7
+                    assert abs(cur[2] - prev[1][2]) <= abs(_v1(a) - a["speed0_mps"]) / dur * dt + 1e-7
                     dmax = (2.0 * a["d0_m"] if a["maneuver"] == "cross" else 1.5 * abs(a["d1_m"] - a["d0_m"])) / dur
                     assert abs(cur[1] - prev[1][1]) <= (dmax * dt if dmax else 0.0) + 1e-7 or a["maneuver"] == "cross" and abs(cur[1] - prev[1][1]) <= (a["d0_m"] + a["d1_m"]) / dur * dt + 1e-7
             prev = (tm, cur)
@@ -820,10 +821,10 @@ def prop_actor_track_endpoints():
         assert d == side * d0 and v == a["speed0_mps"]  # (cross: speed is speed0 throughout; speed1 is ignored, see K16)
         s2, d2, v2 = sg.actor_track(a, t0 + dur + x)
         end = -side * d1 if a["maneuver"] == "cross" else side * d1
-        assert abs(d2 - end) <= 1e-9 and v2 == (a["speed0_mps"] if a["maneuver"] == "cross" else a["speed1_mps"])
+        assert abs(d2 - end) <= 1e-9 and v2 == (a["speed0_mps"] if a["maneuver"] == "cross" else _v1(a))
         if a["maneuver"] != "hold" and a["maneuver"] != "cross":
-            ramp = a["speed0_mps"] * t0 + (a["speed0_mps"] + a["speed1_mps"]) / 2.0 * dur
-            assert abs(s2 - (a["s0_m"] + ramp + a["speed1_mps"] * x)) <= 1e-7
+            ramp = a["speed0_mps"] * t0 + (a["speed0_mps"] + _v1(a)) / 2.0 * dur
+            assert abs(s2 - (a["s0_m"] + ramp + _v1(a) * x)) <= 1e-7
     t()
 
 
@@ -845,7 +846,7 @@ def prop_actor_track_shape():
             sm = u * u * (3 - 2 * u)
             assert abs(d - (side * d0 + (side * d1 - side * d0) * sm)) <= 1e-9
         if a["maneuver"] != "cross":
-            assert abs(v - (a["speed0_mps"] + (a["speed1_mps"] - a["speed0_mps"]) * u)) <= 1e-9
+            assert abs(v - (a["speed0_mps"] + (_v1(a) - a["speed0_mps"]) * u)) <= 1e-9
         if a["maneuver"] not in ("hold", "cross"):
             # distance = integral of speed: numeric trapezoid over [0, t0 + u*dur]
             T = t0 + u * dur
@@ -1100,13 +1101,21 @@ def prop_distribution():
 
 # ================================================================ KNOWN DEFECTS / SPEC QUESTIONS (DEFECT unless STRICT)
 def defect_k1_cut_in_low_max_traffic():
+    """R1 (GVD): a family whose minimum traffic is above --max-traffic is skipped; none left is an error. Never a cut-in below 2 cars."""
     @S(50)
     @given(st.integers(0, 1), SEEDS, INDEXES)
     def t(mt, seed, i):
         tick("K1_cut_in_max_traffic_lt_2")
-        g = sg.ScenarioGenerator(seed, MAPS, families=("cut_in",), max_traffic=mt)
+        try:
+            sg.ScenarioGenerator(seed, MAPS, families=("cut_in",), max_traffic=mt)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("cut_in alone with max_traffic < 2 was accepted")
+        g = sg.ScenarioGenerator(seed, MAPS, max_traffic=mt)
+        assert tuple(g.skipped_families) == ("cut_in",) and "cut_in" not in g.families
         sc = g.draw(i)
-        assert sg.validate(sc, maps=MAPS, max_traffic=mt) == [], (mt, sc["traffic"])
+        assert sc["family"] != "cut_in" and sg.validate(sc, maps=MAPS, max_traffic=mt, geometry=True) == [], (mt, sc["traffic"])
     t()
 
 
@@ -1115,17 +1124,21 @@ def defect_k2_session_exhaustion():
     g = sg.ScenarioGenerator(0, MAPS)  # default --seed 0
     reg = sg.Registry()
     for k in range(1, 80):
-        reg.add(g.next(0, reg))  # index 0 of session k (one clip per session)
-    # 79 sessions of ONE clip each, same seed, shared registry: must not raise ScenarioSpaceExhausted
+        reg.add(g.next(0, reg))  # index 0 of session k (one clip per session): must not raise ScenarioSpaceExhausted
 
 
 def defect_k3_duration_outside_requested():
+    """R3: the clip length stays inside [min_s, max_s]; a range with no 0.5 s grid point is a ValueError."""
     @S(60)
     @given(st.floats(30.0, 59.9), SEEDS)
     def t(lo, seed):
         tick("K3_duration_vs_min_max_s")
         hi = min(60.0, lo + 0.1)
-        g = sg.ScenarioGenerator(seed, MAPS, min_s=lo, max_s=hi)
+        try:
+            g = sg.ScenarioGenerator(seed, MAPS, min_s=lo, max_s=hi)
+        except ValueError:
+            assert math.ceil(lo * 2) > math.floor(hi * 2), (lo, hi)  # only when no grid point fits
+            return
         for i in range(8):
             d = g.draw(i)["duration_s"]
             assert lo <= d <= hi, (lo, hi, d)
@@ -1177,18 +1190,50 @@ def defect_k7_registry_load_accepts_garbage():
         raise AssertionError("registry with negative bucket count and a non-hex 'hash' loaded")
 
 
-def defect_k8_cut_in_behind_ego():
+def prop_ruling_cut_in():
+    """GVD ruling: the cut-in car starts alongside/ahead and finishes its lane change 8-40 m ahead; never behind (ego at its fastest)."""
     @S(300)
     @given(SEEDS, INDEXES)
     def t(seed, i):
-        tick("K8_cut_in_behind_ego")
+        tick("ruling_cut_in")
         sc = sg.ScenarioGenerator(seed, MAPS, families=("cut_in",)).draw(i)
         a, e = sc["actors"][0], sc["ego"]
-        tm = a["trigger_t_s"] + a["maneuver_s"] / 2
-        s_actor, _, _ = sg.actor_track(a, tm)
-        gap = s_actor - e["speed0_mps"] * tm  # ego holds speed0 (the most favourable simple ego model is the slower of v0/v1)
-        gap = s_actor - min(e["speed0_mps"], e["speed1_mps"]) * tm
-        assert gap > 0.0, f"cut-in car is {-gap:.1f} m BEHIND the ego mid-maneuver (t={tm}s)"
+        vmin, vmax = min(e["speed0_mps"], e["speed1_mps"]), max(e["speed0_mps"], e["speed1_mps"])
+        t_end = a["trigger_t_s"] + a["maneuver_s"]
+        assert a["s0_m"] >= 0.0
+        for k in range(41):
+            tm = t_end * k / 40
+            assert sg.actor_track(a, tm)[0] - vmax * tm >= -1e-6, f"cut-in car behind the ego at t={tm}"
+        s_end = sg.actor_track(a, t_end)[0]
+        lo, hi = sg.CUT_IN_END_GAP_M
+        assert s_end - vmax * t_end >= lo - 1e-6 and s_end - vmin * t_end <= hi + 1e-6
+    t()
+
+
+def prop_ruling_lead_never_overrun():
+    @S(300)
+    @given(SEEDS, INDEXES)
+    def t(seed, i):
+        tick("ruling_lead")
+        sc = sg.ScenarioGenerator(seed, MAPS, families=("normal_traffic",)).draw(i)
+        a, e = sc["actors"][0], sc["ego"]
+        vmax = max(e["speed0_mps"], e["speed1_mps"])
+        for k in range(61):
+            tm = sc["duration_s"] * k / 60
+            assert sg.actor_track(a, tm)[0] - vmax * tm >= sg.LEAD_MIN_GAP_M - 1e-6 > 0.0, f"lead overrun at t={tm}"
+    t()
+
+
+def prop_ruling_runner_arrival():
+    @S(300)
+    @given(SEEDS, INDEXES)
+    def t(seed, i):
+        tick("ruling_runner")
+        sc = sg.ScenarioGenerator(seed, MAPS, families=("red_light_runner",)).draw(i)
+        a = sc["actors"][0]
+        t_run = a["trigger_t_s"] + a["maneuver_s"] / 2.0
+        assert abs(sg.actor_track(a, t_run)[1]) <= 1e-9, "runner is not on the ego path half way through its crossing"
+        assert abs(t_run - sg.ego_arrival_time(sc["ego"], a["s0_m"])) <= sg.RUNNER_ARRIVAL_TOL_S + 1e-9
     t()
 
 
@@ -1196,7 +1241,7 @@ def defect_k9_coverage_total_unreachable():
     tick()
     g = sg.ScenarioGenerator(0, MAPS[:1], families=("cut_in",))
     reached = {sg.bucket_of(g.draw(i)) for i in range(30000)}
-    total = sg.bucket_universe(MAPS[:1])
+    total = sg.bucket_universe(MAPS[:1], "cut_in", 6)
     assert len(reached) == total, f"cut_in can reach only {len(reached)} of the {total} buckets report() divides by (fraction can never be 1.0)"
 
 
@@ -1237,17 +1282,18 @@ def defect_k15_schema_bool():
 
 
 def defect_k16_cross_speed1_ignored():
+    """The runner's unused speed1_mps was dropped from the params and the hash: it crosses at constant speed0."""
     tick()
     a = dict(first_of_family("red_light_runner")["actors"][0])
-    a["speed1_mps"] = a["speed0_mps"] + 5.0
+    assert "speed1_mps" not in a, "red_light_runner still carries a speed1_mps"
+    assert not [k for k in sg.BOUNDS if "red_light_runner" in str(k) and "speed1_mps" in str(k)]
     sp = {sg.actor_track(a, t)[2] for t in (0.0, a["trigger_t_s"] + 0.5 * a["maneuver_s"], 100.0)}
-    assert len(sp) > 1 and a["speed1_mps"] in sp, f"red_light_runner speed1_mps={a['speed1_mps']} never appears in actor_track (speeds seen {sp}); a hashed param with no effect"
+    assert sp == {a["speed0_mps"]}, sp
 
 
 def defect_k13_index_alias():
     tick()
     g = sg.ScenarioGenerator(0, MAPS)
-    assert g.draw(1.9) != g.draw(1) or True
     try:
         other = g.draw(1.9)
     except (TypeError, ValueError):
@@ -1265,7 +1311,7 @@ def main() -> int:
         prop_validate_junk_never_passes, prop_actor_track_bounds,
         prop_actor_track_monotone_continuous, prop_actor_track_endpoints, prop_actor_track_shape, prop_ego_speed,
         prop_bucket_edges, prop_bucket_universe_contains_draws, prop_constructor_rejects_bad, prop_wiring_run_clips,
-        prop_wiring_clip_plan, prop_wiring_write_scenario_x_mode, prop_wiring_rejects_long_clips, prop_distribution,
+        prop_wiring_clip_plan, prop_wiring_write_scenario_x_mode, prop_wiring_rejects_long_clips, prop_distribution, prop_ruling_cut_in, prop_ruling_lead_never_overrun, prop_ruling_runner_arrival,
     ]
     defects = [
         (defect_k1_cut_in_low_max_traffic, "K1"), (defect_k2_session_exhaustion, "K2"), (defect_k3_duration_outside_requested, "K3"),
@@ -1273,7 +1319,7 @@ def main() -> int:
         (defect_k15_schema_bool, "K15"), (defect_k16_cross_speed1_ignored, "K16"), (defect_k4_validate_raises, "K4b validate(actors=[None]) raises"),
         (defect_k5_non_integer_counts, "K5"), (prop_validate_integers_only, "K5b non-integer traffic/spawn_seed"),
         (prop_validate_unquantised, "K5c off-grid tod/duration"), (defect_k6_registry_add_atomicity, "K6"),
-        (defect_k7_registry_load_accepts_garbage, "K7"), (defect_k8_cut_in_behind_ego, "K8"), (defect_k9_coverage_total_unreachable, "K9"),
+        (defect_k7_registry_load_accepts_garbage, "K7"), (defect_k9_coverage_total_unreachable, "K9"),
         (defect_k10_maps_string_and_duplicates, "K10"), (defect_k11_hash_int_float, "K11"), (defect_k12_ctor_overflow, "K12"),
         (defect_k13_index_alias, "K13"), (prop_actor_track_nan_time, "K14 actor_track(NaN) returns a number"),
     ]
@@ -1285,8 +1331,8 @@ def main() -> int:
     g = sg.ScenarioGenerator(0, MAPS)
     n = 20000
     sc = [g.draw(i) for i in range(n)]
-    rl = [abs(s["actors"][0]["trigger_t_s"] + s["actors"][0]["maneuver_s"] / 2 - s["actors"][0]["s0_m"] / s["ego"]["speed0_mps"]) for s in sc if s["family"] == "red_light_runner"]
-    measure("red_light_runner |t_cross - t_ego_arrives| (ego const speed0)", f"n={len(rl)} max={max(rl):.2f}s p95={sorted(rl)[int(len(rl)*.95)]:.2f}s >2s: {sum(x > 2 for x in rl)}")
+    rl = [abs(s["actors"][0]["trigger_t_s"] + s["actors"][0]["maneuver_s"] / 2 - sg.ego_arrival_time(s["ego"], s["actors"][0]["s0_m"])) for s in sc if s["family"] == "red_light_runner"]
+    measure("red_light_runner |t_cross - t_ego_arrives| (ego speed profile, GVD limit 1.0 s)", f"n={len(rl)} max={max(rl):.2f}s p95={sorted(rl)[int(len(rl)*.95)]:.2f}s >2s: {sum(x > 2 for x in rl)}")
     ci = [s for s in sc if s["family"] == "cut_in"]
     behind = 0
     for s in ci:

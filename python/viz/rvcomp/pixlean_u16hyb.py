@@ -4,14 +4,17 @@ runtime, safety or control path.
 Layout (per camera, per frame), pixel-implicit: pixel index is implicit in raster order over the kept mask.
   kmask   : packbits of kept pixels (valid depth and outside the ego body)            1 bit / px
   depth   : quantized PLANAR depth on the 1 cm grid (numpy rint = round-half-to-even, minimum 1 cm), stored as
-              u16esc : u16 cm + escape list (u32 index + f32 metres) for quantized depth > 655.35 m
+              u16esc : u16 cm + escape list (u32 index + u32 cm on the same rint grid) for quantized depth > 655.35 m; u32 cm is exact up to
+                       2^32-1 cm = 42,949,672.95 m. Decoded depth is f64 metres (integer cm / 100)
               u24cm  : 3-byte cm
             mode byte (uint8, 0 = u16esc, 1 = u24cm) per camera-frame; u24cm iff quantized escapes > kept/8 AND
             max quantized depth <= 2^24-1 cm (167,772.15 m).
   cols    : rgb uint8 x3 ; labels: uint8
   foot    : f16 splat footprint computed from the RAW f64 depth BEFORE quantization (default path, +2 B/pt)
-NaN / +-inf / <=0 depth and sky-masked pixels are never stored and never decoded as points.
-Decode -> {"pts" (N,3) f64, "cols", "foot", "labels", "cam_index"} in the order of rv_far_view.merge_cameras.
+NaN / +-inf / <=0 depth, sky-masked pixels, and depths above the u32-cm max (quantized cm > 4,294,967,295) take the SENTINEL
+path: never stored and never decoded as points.
+Decode -> {"pts" (N,3) f64, "depth" (N,) f64 planar metres (quantized, exact on the cm grid), "cols", "foot", "labels", "cam_index"}
+in the order of rv_far_view.merge_cameras.
 
 Requires python.viz.rv_far_view (branch origin/gvd/rv-far-visualizer, reference 49be807); origin/main does not contain it.
 """
@@ -25,6 +28,15 @@ def cam_points(frame, tf):
     """-> (pts f64 (n,3), cols u8, foot f64, lab u8, depth f32 planar, valid_mask HxW, cut_over_valid bool[nv])."""
     if int(frame.stride) != 1:
         raise ValueError("stride must be 1 (same density = every pixel)")
+    # SENTINEL path for depths above the u32-cm max (42,949,672.95 m): treated exactly like NaN / +-inf (not a point).
+    d0 = np.asarray(frame.depth_m)
+    ok_store = storable_depth_mask(d0)
+    with np.errstate(invalid="ignore"):
+        raw_valid = np.isfinite(d0.astype(np.float64)) & (d0 > 0)
+    if not bool(np.all(ok_store[raw_valid])):
+        d_s = np.array(d0, dtype=np.float64, copy=True)
+        d_s[raw_valid & ~ok_store] = np.nan
+        frame = F.SourceFrame(cam=frame.cam, rgb=frame.rgb, depth_m=d_s, keep_mask=frame.keep_mask, stride=frame.stride, labels=frame.labels)
     p, c, f = F.unproject_unbounded(frame)
     lab = F.unproject_labels(frame) if frame.labels is not None else np.full(p.shape[0], 255, np.uint8)
     d = np.asarray(frame.depth_m)
@@ -58,15 +70,19 @@ def blob_nbytes(b) -> int:
 
 
 def _assemble(parts, order):
-    out = {k: [] for k in ("pts", "cols", "foot", "labels", "cam_index")}
+    out = {k: [] for k in ("pts", "cols", "foot", "labels", "cam_index", "depth")}
     for cid, d in parts:
+        if "depth" in d:
+            out["depth"].append(d["depth"])
         for k in ("pts", "cols", "foot", "labels"):
             out[k].append(d[k])
         out["cam_index"].append(np.full(d["pts"].shape[0], ORDER[cid], np.int8))
-    return {k: (np.concatenate(v) if v else np.empty(0)) for k, v in out.items()}
+    res = {k: (np.concatenate(v) if v else np.empty(0)) for k, v in out.items() if k != "depth" or v}
+    return res
 
 U16_MAX = 65535
 U24_MAX = (1 << 24) - 1
+U32_CM_MAX = (1 << 32) - 1          # 4,294,967,295 cm = 42,949,672.95 m: largest depth an escape (u32 cm) can hold
 
 def _kept_data(fr, tf):
     d = np.asarray(fr.depth_m)
@@ -86,11 +102,24 @@ def _u24_read(b):
 class UnstorableDepth(ValueError):
     """A depth no code of this codec can hold: the frame is refused, never clipped/wrapped/aliased."""
 
+def _qcm_raw(dep):
+    """rint(depth_m * 100) as float64 (may be huge / non-finite for absurd inputs); callers mask invalid px."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        return np.rint(np.asarray(dep, np.float64) * 100.0)
+
+def storable_depth_mask(dep):
+    """True where a depth is a storable point: finite, > 0, and quantized cm <= U32_CM_MAX (42,949,672.95 m).
+    Above that the pixel takes the SENTINEL path (like NaN / +-inf / <=0 / sky): skipped, never decoded as a finite point."""
+    d = np.asarray(dep, np.float64)
+    q = _qcm_raw(d)
+    with np.errstate(invalid="ignore"):
+        return np.isfinite(d) & (d > 0) & np.isfinite(q) & (q <= U32_CM_MAX)
+
 def quantize_cm(dep):
     """SPEC (a): quantize depth (m) to the 1 cm grid BEFORE encoding. Rounding = round-half-to-even (numpy rint).
-    Result is an integer number of cm (int64), >= 1 (a sub-0.5 cm depth becomes 1 cm so the pixel stays a point)."""
-    cm = np.asarray(dep, np.float64) * 100.0
-    return np.maximum(np.rint(cm), 1.0).astype(np.int64)
+    Result is an integer number of cm (int64), >= 1 (a sub-0.5 cm depth becomes 1 cm so the pixel stays a point).
+    Callers only pass storable depths (see storable_depth_mask)."""
+    return np.maximum(_qcm_raw(dep), 1.0).astype(np.int64)
 
 def quantize_depth_m(dep):
     """Quantized depth in metres as f64 (integer cm / 100 is exact in f64 up to 2^53 cm)."""
@@ -101,7 +130,9 @@ def _esc_count(dep):
     return int((quantize_cm(dep) > U16_MAX).sum())
 
 def _enc_depth_q(codec, qcm):
-    """Encode already-quantized integer-cm depths (spec a)."""
+    """Encode already-quantized integer-cm depths (spec a). Escapes are u32 cm on the same rint grid (4 B, exact to 42,949,672.95 m)."""
+    if qcm.size and int(qcm.max()) > U32_CM_MAX:
+        raise UnstorableDepth("quantized depth exceeds u32-cm range")
     if codec == "u24cm":
         if qcm.max() > U24_MAX:
             raise UnstorableDepth("quantized depth exceeds u24-cm range")
@@ -110,19 +141,25 @@ def _enc_depth_q(codec, qcm):
         over = qcm > U16_MAX
         q = np.minimum(qcm, U16_MAX).astype(np.uint16)
         idx = np.nonzero(over)[0].astype(np.uint32)
-        return {"depth": q, "esc_idx": idx, "esc_val": (qcm[idx].astype(np.float64) / 100.0).astype(np.float32)}
+        return {"depth": q, "esc_idx": idx, "esc_val": qcm[idx].astype(np.uint32)}
     raise ValueError(codec)
 
 def _dec_depth_q(codec, cb):
-    """-> f64 depth in metres (quantized, exact at cm)."""
+    """-> f64 depth in METRES, exact on the 1 cm grid (integer cm / 100)."""
     if codec == "u24cm":
         return _u24_read(cb["depth"]).astype(np.float64) / 100.0
     if codec == "u16esc":
         d = cb["depth"].astype(np.float64) / 100.0
         if cb["esc_idx"].size:
-            d[cb["esc_idx"]] = cb["esc_val"].astype(np.float64)
+            d[cb["esc_idx"]] = cb["esc_val"].astype(np.float64) / 100.0
         return d
     raise ValueError(codec)
+
+def decoded_depth_cm(blob, cid):
+    """Integer-cm depth of the kept pixels of one camera, in raster order (int64)."""
+    cb = blob["cams"][cid]
+    codec = "u24cm" if int(cb["mode"][0]) == 1 else "u16esc"
+    return np.rint(_dec_depth_q(codec, cb) * 100.0).astype(np.int64)
 
 def enc_pixlean_u16hyb(items):
     """SPEC (a) + FINAL FOOT RULING (default path):
@@ -160,7 +197,7 @@ def dec_pixlean_u16hyb(blob, pts_dtype=np.float64):
         if cb["tf"] is not None:
             p = F.rigid(p, cb["tf"][0], cb["tf"][1])
         parts.append((cid, {"pts": p.astype(pts_dtype, copy=False), "cols": cb["cols"], "foot": cb["foot"].astype(np.float64),
-                            "labels": cb["labels"]}))
+                            "labels": cb["labels"], "depth": np.asarray(d, np.float64)}))
     return _assemble(parts, None)
 
 encode, decode = enc_pixlean_u16hyb, dec_pixlean_u16hyb

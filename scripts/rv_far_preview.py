@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import resource
+import shutil
 import subprocess
 import sys
 import time
@@ -663,9 +664,12 @@ def main(argv=None) -> None:
                                               "far_m": chase.far_m},
         "ribbon_vs_sem_in_source_cams": checks, "frames": metrics}, indent=1))
     (out / "summary.json").write_text(json.dumps(summarize(a, clip, metrics, load_start, os.getloadavg()[0], enh), indent=1))
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(a.fps), "-i", str(out / "frames" / "%04d.png"),
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", str(out / "rv_far.mp4")], check=True)
-    print("wrote", out / "rv_far.mp4")
+    if shutil.which("ffmpeg"):
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(a.fps), "-i", str(out / "frames" / "%04d.png"),
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", str(out / "rv_far.mp4")], check=True)
+        print("wrote", out / "rv_far.mp4")
+    else:
+        print("ffmpeg not found: MP4 skipped (frames/*.png and metrics are written)")
 
 
 if __name__ == "__main__":

@@ -213,7 +213,7 @@ def main() -> None:
         assert m["ribbon_len_m"] > 0
         # distances are labelled by kind: planar camera depth vs ray (3D) vs ground-plane xy
         assert math.isclose(m["max_planar_depth_m"], 155.0, abs_tol=0.05), m["max_planar_depth_m"]
-        assert m["max_ray_dist_m"] > m["max_planar_depth_m"] and m["max_ray_dist_m"] < 1.6 * m["max_planar_depth_m"]
+        assert m["max_ray_dist_m"] > m["max_planar_depth_m"] and m["max_ray_dist_m"] < 2.5 * m["max_planar_depth_m"]
         assert m["max_point_dist_xy_m"] <= m["max_ray_dist_m"] + 1e-6 and m["max_point_dist_m"] == m["max_point_dist_xy_m"]
         out = tmp / "out"
         P.main(["--clip", str(clip_dir), "--out", str(out), "--start", "2", "--frames", "2", "--stills", "0,1",

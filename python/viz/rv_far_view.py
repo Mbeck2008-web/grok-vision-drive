@@ -8,8 +8,9 @@ NO DISTANCE LIMIT (Michael, 2026-12-07): nothing here drops a point for being fa
 is skipped only when its depth is non-finite or <= 0 (the clip decoder maps the sensor's own
 no-return sentinel to NaN), or when the caller's keep mask says so (sky, ego body). The chase far
 plane is ``RV_FAR_UNBOUNDED_M``, beyond any recorded depth. Points thin out with distance only
-because the source pixels get sparse; a point budget is met by a uniform per-pixel stride
-(``budget_indices``), never by distance.
+because the source pixels get sparse. There is NO default point budget: every valid pixel of every camera
+is kept on every frame (Skeptic, PR #323). A level-of-detail cut exists only as an explicit opt-in
+(``merge_cameras(..., budget=N)``), is a uniform stride (``budget_indices``) and is never by distance.
 
 Style: the default ("photo") draws the camera's own pixel colours. The ribbon is styled after the
 ansr42 planner ribbon (solid glowing green band that fades with distance); GVD ice-blue stays
@@ -128,12 +129,13 @@ def stale_transform(rot_i, pos_i, rot_j, pos_j, ref) -> tuple[np.ndarray, np.nda
     return m.T, t
 
 
-def merge_cameras(items, budget: int) -> MergedCloud:
+def merge_cameras(items, budget: int | None = None) -> MergedCloud:
     """Merge (cam_id, SourceFrame, (R, t) | None) from the rig into one cloud.
 
     Every valid pixel of every camera is kept; ego-body points are cut; ``(R, t)`` moves a stale
-    camera into the current ego frame. Only if the total exceeds ``budget`` is the cloud thinned,
-    by a uniform stride over the points (``budget_indices``), never by distance.
+    camera into the current ego frame. ``budget`` is None by default: nothing is thinned. Only an explicit
+    ``budget`` (an opt-in level-of-detail cut) thins the cloud when the total exceeds it, by a uniform stride over
+    the points (``budget_indices``), never by distance.
     """
     order = {c: k for k, c in enumerate(RV_FAR_RIG)}
     for cid, _, _ in items:
@@ -159,7 +161,7 @@ def merge_cameras(items, budget: int) -> MergedCloud:
         return MergedCloud(np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty((0,)), np.empty((0,), np.int32),
                            np.empty((0,), np.int8), ())
     pts = np.concatenate(pts_l)
-    keep = budget_indices(pts.shape[0], budget)
+    keep = np.arange(pts.shape[0]) if budget is None else budget_indices(pts.shape[0], int(budget))
     return MergedCloud(
         pts[keep], np.concatenate(col_l)[keep], np.concatenate(foot_l)[keep],
         np.concatenate(lab_l)[keep], np.concatenate(idx_l)[keep], tuple(used),

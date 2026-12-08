@@ -59,9 +59,9 @@ MAX_STALE_S = 3.0
 VEHICLE_CLASSES = ("CAR", "TRUCK", "TRUCK_TRAILERS")
 NOSE_Y_M = 2.4
 STRIDE = 1  # every pixel; a stride would drop pixels while the budget below is unused
-# Uniform per-point thinning only if the merged cloud exceeds this (never by distance). The 8 native
-# cameras are 8 x 640 x 480 = 2.46M pixels at most, so by default nothing is ever thinned.
-POINT_BUDGET = 6_000_000
+# No default point budget: every valid pixel of every camera, every tick (Skeptic Major on PR #323: a 2M budget thinned
+# real pixels on frames above 2M points). ``--point-budget N`` is an explicit opt-in level-of-detail cut (uniform, never by distance).
+POINT_BUDGET: int | None = None
 MEMORY_WARMUP_TICKS = 12
 HOLE_FILL_PX = 9
 DEFAULT_TARGET_FPS = 2.0  # output frames per RECORDED second (Michael 11:18 PM: 1-2 fps is enough, spend on quality)
@@ -158,7 +158,8 @@ SKY_SAMPLE_STEP = 3  # every 3rd pixel in x and y is enough to colour a smooth s
 
 
 def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
-           budget: int | None = None, cache: dict | None = None, sky_out: list | None = None):
+           budget: int | None = None, cache: dict | None = None, sky_out: list | None = None,
+           stats: dict | None = None):
     """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks}).
 
     ``cache`` receives ``{cam: (frame tick, RGB, planar depth m)}`` for re-texturing; ``sky_out`` receives
@@ -191,6 +192,9 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
         used[cid] = int(i - j)
         if cache is not None:
             cache[cid] = (j, rgb, depth)
+        if stats is not None:  # planar camera depth (z along the optical axis) of the pixels that become points
+            ok = keep & np.isfinite(depth) & (depth > 0)
+            stats[cid] = float(depth[ok].max()) if ok.any() else 0.0
         if sky_out is not None:
             grid = np.zeros(sem.shape, bool)
             grid[::SKY_SAMPLE_STEP, ::SKY_SAMPLE_STEP] = True
@@ -431,7 +435,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     t0 = time.time()
     cache = {} if enh is not None and enh.retex else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
-    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out)
+    pstats: dict = {}
+    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)
     pts = cloud.pts
     sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()
@@ -485,12 +490,15 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     core = rdepth > 0
     on_obs = core & sc.observed
     on_road = on_obs & np.isin(sc.label, list(road))
-    dist = np.linalg.norm(pts[:, :2], axis=1) if pts.shape[0] else np.zeros(1)
+    dist = np.linalg.norm(pts[:, :2], axis=1) if pts.shape[0] else np.zeros(1)  # ground-plane xy distance from the ego
+    ray = np.linalg.norm(pts, axis=1) if pts.shape[0] else np.zeros(1)  # 3D ray distance from the ego origin
     spd = float(clip.rows[i]["ego"]["speed_mps"])
     n_core = int(core.sum())
     m = {
         "i": i, "t_s": round(float(clip.t[i] - clip.t[0]), 3), "points": int(pts.shape[0]),
         "rendered_points": sc.point_count, "max_point_dist_m": round(float(dist.max()), 1),
+        "max_point_dist_xy_m": round(float(dist.max()), 1), "max_ray_dist_m": round(float(ray.max()), 1),
+        "max_planar_depth_m": round(max(pstats.values()) if pstats else 0.0, 2),
         "points_over_150m": int((dist > 150).sum()), "points_over_300m": int((dist > 300).sum()),
         "cams": used, "ribbon_core_px": n_core, "ribbon_on_observed_px": int(on_obs.sum()),
         "ribbon_unobserved_frac": round(1.0 - float(on_obs.sum()) / max(n_core, 1), 4) if n_core else 0.0,
@@ -523,7 +531,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         [f"REALITY VIEW  far chase {FAR_CHASE_POS_M} m  pitch {FAR_CHASE_PITCH_DEG:g}  vfov {FAR_CHASE_FOV_V_DEG:g}",
          f"{spd * 2.23694:4.0f} mph   {clip.dir.name}  tick {i}"],
         "GT DEPTH PREVIEW (sim depth) - offline, not live",
-        [f"{len(used)} cams  {pts.shape[0]:,} pts  farthest {m['max_point_dist_m']:.0f} m  >150 m: {m['points_over_150m']:,}  no distance limit  mask: {'road only' if mask_mode == 'road' else 'all but sky'}",
+        [f"{len(used)} cams  {pts.shape[0]:,} pts  farthest {m['max_ray_dist_m']:.0f} m ray / {m['max_planar_depth_m']:.0f} m planar  >150 m: {m['points_over_150m']:,}  no distance limit  mask: {'road only' if mask_mode == 'road' else 'all but sky'}",
          f"ribbon = recorded future ego path (next {RIBBON_HORIZON_S:g} s), not a planner   playback x{playback:.1f}{fill_line}"],
     )
     m["render_s"] = round(time.time() - t0, 2)
@@ -574,7 +582,8 @@ def parse_args(argv=None):
     ap.add_argument("--height", type=int, default=540, help="output frame height")
     ap.add_argument("--stride", type=int, default=STRIDE, help="input pixel stride per camera (1 = every pixel)")
     ap.add_argument("--point-budget", type=int, default=POINT_BUDGET,
-                    help="uniform per-point thinning only above this many merged points (never by distance)")
+                    help="OPT-IN level-of-detail cut: uniform per-point thinning above this many merged points "
+                         "(never by distance). Default: off, every valid pixel is kept")
     ap.add_argument("--memory-warmup", type=int, default=MEMORY_WARMUP_TICKS,
                     help="earlier ticks that prime the world memory before --start")
     ap.add_argument("--no-retex", action="store_true", help="skip pass A (re-texture + <= 9 px hole fill)")
@@ -630,7 +639,10 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
         "clip": clip.dir.name, "frames": len(f), "start": a.start, "width": a.width, "height": a.height,
         "stride": a.stride, "point_budget": a.point_budget, "style": STYLE, "ribbon_style": a.ribbon,
         "points_median": int(_median([m["points"] for m in f])), "points_max": max(m["points"] for m in f),
-        "farthest_point_m": max(m["max_point_dist_m"] for m in f),
+        "farthest_ray_dist_m": max(m["max_ray_dist_m"] for m in f),
+        "farthest_planar_depth_m": max(m["max_planar_depth_m"] for m in f),
+        "farthest_xy_dist_m": max(m["max_point_dist_xy_m"] for m in f),
+        "distance_labels": "ray = 3D distance from the ego origin; planar = camera depth along the optical axis; xy = ground-plane distance",
         "over150_median": int(_median([m["points_over_150m"] for m in f])),
         "min_cams": min(len(m["cams"]) for m in f),
         "render_s_median": _median([m["render_s"] for m in f]),

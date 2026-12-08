@@ -363,8 +363,12 @@ of that look is a separate track and not part of this section.
   rigid motion compensation of stale cameras (`stale_transform`), surface-following square splats,
   ego-body cut, depth- and height-tested ribbon. A point budget is a uniform per-point stride,
   never a distance cut, and the preview driver uses stride 1 (every pixel of every camera at its native
-  recorded resolution) under a 6M budget, above the 8 x 640 x 480 = 2.46M native pixel count, so
-  nothing is thinned by default. Output frame size (default 960x540) is independent of input density.
+  recorded resolution) with **no default point budget** (every valid pixel of every camera on every tick, even above 2M
+  points; a level-of-detail cut exists only as the explicit opt-in `--point-budget`/`merge_cameras(budget=)`,
+  uniform, never by distance), so nothing is thinned by default. Distances are labelled by kind in
+  `summary.json`: `farthest_ray_dist_m` (3D from the ego origin), `farthest_planar_depth_m` (camera depth
+  along the optical axis) and `farthest_xy_dist_m` (ground plane). The preview driver renders every Nth
+  recorded frame (`--target-fps`, default 2, floor 1 per recorded second) while the memory ingests every frame. Output frame size (default 960x540) is independent of input density.
 - Ribbon: restyled to the ansr42 planner ribbon: a solid band in that panel's green (RGB ≈ 104,172,90),
   2.4 m wide, with a glow, its alpha fading with distance down to a floor of 0.12 (never hidden).
   GVD ice-blue stays selectable (`style="ice"` / `--ribbon ice`). It is the **recorded future ego

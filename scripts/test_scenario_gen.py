@@ -379,9 +379,11 @@ def check_coverage_counts() -> None:
     assert set(reg.coverage) <= set(FAMILIES)
     uni = bucket_universe(MAPS)
     assert uni == len(MAPS) * 3 * 3 * 4 * 3, uni
-    rep = reg.report(MAPS)
+    rep = reg.report(MAPS, 6)
     for fam in FAMILIES:
-        assert rep[fam]["covered"] == len(exp[fam]) and rep[fam]["total"] == uni
+        # cut-in always has >= 2 traffic cars, so its "none" density buckets are unreachable and not counted
+        want_total = uni if fam != "cut_in" else len(MAPS) * 3 * 3 * 3 * 3
+        assert rep[fam]["covered"] == len(exp[fam]) and rep[fam]["total"] == want_total, (fam, rep[fam])
         assert rep[fam]["count"] == sum(exp[fam].values())
         assert 0.0 < rep[fam]["fraction"] <= 1.0
     print(f"coverage: per-family/bucket counts match an independent recount ({reg.accepted} scenarios, {uni} buckets/family)")
@@ -547,6 +549,585 @@ def check_cli_flags(tmp: Path) -> None:
     print("cli: --scenario-gen/--scenario-families parse; conflicting flags exit 2")
 
 
+# ======================================================================================================
+# Follow-up (Breaker props on ffd8e5e, GVD rulings): R1-R5, hash numerics, runner speed1, coverage
+# reachability, geometry rulings, and the 23 gaps Breaker's mutants found in the first suite.
+# ======================================================================================================
+def _first(fam: str, seed: int = 11, maps=MAPS, **kw):
+    from python.collect.scenario_gen import ScenarioGenerator
+
+    return ScenarioGenerator(seed, maps, families=(fam,), **kw).draw(0)
+
+
+def check_r1_min_traffic_families() -> None:
+    """Families whose minimum traffic is above max_traffic are skipped; none left is an error; no cut-in below 2 cars."""
+    from python.collect.scenario_gen import FAMILIES, ScenarioGenerator, validate
+
+    for mt in (0, 1):
+        try:
+            ScenarioGenerator(0, MAPS, families=("cut_in",), max_traffic=mt)
+        except ValueError as exc:
+            assert "cut_in" in str(exc), exc
+        else:
+            raise AssertionError(f"cut_in alone with max_traffic={mt} must be an error, not a silent clamp")
+        g = ScenarioGenerator(0, MAPS, max_traffic=mt)
+        assert "cut_in" not in g.families and g.skipped_families == ("cut_in",), (g.families, g.skipped_families)
+        assert set(g.families) == set(FAMILIES) - {"cut_in"}
+        for i in range(1500):
+            sc = g.draw(i)
+            assert sc["family"] != "cut_in" and sc["traffic"] <= mt
+            assert validate(sc, maps=MAPS, max_traffic=mt, geometry=True) == []
+    g = ScenarioGenerator(0, MAPS, max_traffic=2)
+    assert g.skipped_families == () and "cut_in" in g.families
+    assert min(g.draw(i)["traffic"] for i in range(1500) if g.draw(i)["family"] == "cut_in") >= 2
+    print("R1: cut_in is skipped (or the ctor raises when nothing is left) when max_traffic < 2; never a cut-in with < 2 cars")
+
+
+def check_r1_run_clips_validates_before_planning(tmp: Path) -> None:
+    from python.collect.clip_mode import run_clips
+    from python.collect.scenario_gen import ScenarioGenerator
+
+    class Bad(ScenarioGenerator):
+        def draw(self, index, attempt=0):
+            sc = super().draw(index, attempt)
+            sc["weather"] = "snow"
+            return sc
+
+    calls = []
+    try:
+        run_clips(tmp, clips=2, seed=1, maps=MAPS, max_traffic=6, runner=lambda a: calls.append(a) or 0,
+                  session_id="bad", log=lambda m: None, scenario_gen=Bad(1, MAPS))
+    except ValueError as exc:
+        assert "weather" in str(exc), exc
+    else:
+        raise AssertionError("an invalid scenario must stop run_clips before planning")
+    assert not calls, "the collector ran for an invalid scenario"
+    assert not [p for p in (tmp / "clips_bad").iterdir() if p.is_dir()], "a clip folder was made for an invalid scenario"
+    print("R1: run_clips validates (with geometry) before planning; an invalid scenario never reaches the collector")
+
+
+def check_r1_cli(tmp: Path) -> None:
+    import collect_clips
+
+    for argv in (["--scenario-families", "cut_in", "--max-traffic", "1"], ["--scenario-families", "cut_in", "--max-traffic", "0"]):
+        try:
+            collect_clips.parse_args(["--out", str(tmp), "--scenario-gen", *argv])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError(f"cut_in with {argv} accepted")
+    a = collect_clips.parse_args(["--out", str(tmp), "--scenario-gen", "--max-traffic", "1"])
+    assert a.scenario_generator.skipped_families == ("cut_in",)
+    print("R1 cli: cut_in alone with --max-traffic < 2 exits 2; all families skips cut_in")
+
+
+def check_r2_many_sessions_same_seed(tmp: Path) -> None:
+    """65+ sessions on one seed share a registry: attempts are per clip, not burned per session."""
+    from python.collect.clip_mode import run_clips
+    from python.collect.scenario_gen import Registry, ScenarioGenerator, scenario_hash
+
+    g = ScenarioGenerator(0, MAPS)
+    reg = Registry()
+    seen = []
+    for k in range(1, 131):
+        sc = g.next(0, reg)  # index 0 of session k, one clip per session, --seed 0
+        seen.append(reg.add(sc))
+    assert len(set(seen)) == 130
+    assert scenario_hash(g.draw(0, 0)) == seen[0], "session 1 must still be the plain attempt-0 draw"
+    argvs: list = []
+    for k in range(70):
+        run_clips(tmp, clips=1, seed=0, maps=MAPS, max_traffic=6, runner=_fake_runner_factory(argvs),
+                  session_id=f"s{k:03d}", log=lambda m: None, scenario_gen=ScenarioGenerator(0, MAPS))
+    assert len(argvs) == 70
+    reg = Registry.load(tmp / "scenario_registry.json")
+    assert reg.accepted == 70 and len(reg.hashes) == 70
+    print("R2: 130 same-seed sessions through next() and 70 through run_clips (seed 0, one clip each): no ScenarioSpaceExhausted")
+
+
+def check_r3_duration_inside_requested_range() -> None:
+    from python.collect.scenario_gen import ScenarioGenerator
+
+    for lo, hi in ((30.75, 30.85), (30.1, 30.2), (59.6, 59.9)):
+        try:
+            ScenarioGenerator(0, MAPS, min_s=lo, max_s=hi)
+        except ValueError as exc:
+            assert "grid" in str(exc), exc
+        else:
+            raise AssertionError(f"[{lo}, {hi}] holds no 0.5 s grid point: must raise a clear error")
+    for lo, hi, want in ((30.4, 30.6, {30.5}), (59.8, 60.0, {60.0}), (30.0, 30.0, {30.0}), (44.5, 45.5, {44.5, 45.0, 45.5}),
+                         (30.26, 31.4, {30.5, 31.0})):
+        g = ScenarioGenerator(3, MAPS, min_s=lo, max_s=hi)
+        got = {g.draw(i)["duration_s"] for i in range(400)}
+        assert got <= want and (len(want) > 3 or got == want), (lo, hi, got, want)
+        assert all(lo <= d <= hi for d in got)
+    print("R3: clip length stays inside [min_s, max_s] (grid-aligned); a range with no 0.5 s grid point raises")
+
+
+def check_r4_registry_add_is_atomic(tmp: Path) -> None:
+    from python.collect.scenario_gen import Registry
+
+    reg = Registry()
+    good = _first("normal_traffic")
+    reg.add(good)
+    state = (set(reg.hashes), json.dumps(reg.coverage, sort_keys=True), reg.accepted, reg.rejected)
+    bad_ego = _first("cut_in")
+    del bad_ego["ego"]
+    nan = _first("stalled_car")
+    nan["tod_h"] = float("nan")
+    wrong = _first("red_light_runner")
+    wrong["map"] = None
+    for bad in (bad_ego, nan, wrong, None, [], "x", {"family": "cut_in"}):
+        try:
+            reg.add(bad)
+        except Exception:  # noqa: BLE001 - any failure is fine, a half-registered hash is not
+            pass
+        else:
+            raise AssertionError(f"registry accepted {bad!r}")
+        assert (set(reg.hashes), json.dumps(reg.coverage, sort_keys=True), reg.accepted, reg.rejected) == state, f"half-registered after {bad!r}"
+    reg.save(tmp / "r.json")
+    assert Registry.load(tmp / "r.json").hashes == reg.hashes
+    print("R4: a failed Registry.add leaves hashes, coverage and counters untouched; the saved file still loads")
+
+
+def check_r5_validate_never_raises() -> None:
+    from python.collect.scenario_gen import BOUNDS, validate
+
+    base = _first("cut_in")
+    inputs = [None, 1, "x", [], [base], {}, {"family": None}, {"family": []}, {"family": {}}]
+    for key in ("ego", "actors", "weather", "map", "traffic", "tod_h", "spawn_kind", "schema"):
+        for junk in (None, 1, "s", [], [None], [1], {}, 2.5, True, float("nan"), float("inf")):
+            sc = copy.deepcopy(base)
+            sc[key] = junk
+            inputs.append(sc)
+    for junk in (None, 1, "s", [], {}, [None], float("nan"), True):
+        for actors in ([junk], [dict(base["actors"][0], **{k: junk}) for k in base["actors"][0]]):
+            sc = copy.deepcopy(base)
+            sc["actors"] = actors
+            inputs.append(sc)
+        for k in base["ego"]:
+            sc = copy.deepcopy(base)
+            sc["ego"][k] = junk
+            inputs.append(sc)
+    for sc in inputs:
+        out = validate(sc, maps=MAPS, max_traffic=6, geometry=True)
+        assert isinstance(out, list) and out, f"validate({sc!r:.80}) -> {out!r}"
+    assert BOUNDS
+    print(f"R5: validate returned a non-empty problem list for {len(inputs)} malformed inputs and never raised")
+
+
+def check_validate_strict_types_and_grid() -> None:
+    from python.collect.scenario_gen import validate
+
+    for fam in ("cut_in", "red_light_runner", "stalled_car", "normal_traffic"):
+        base = _first(fam)
+        assert validate(base, maps=MAPS) == []
+        for path, bad in ((("traffic",), 3.5), (("traffic",), 3.0), (("traffic",), True), (("spawn_seed",), 5.5), (("spawn_seed",), 5.0),
+                          (("schema",), True), (("schema",), 1.0), (("actors", 0, "side"), True), (("actors", 0, "side"), 1.0),
+                          (("tod_h",), base["tod_h"] + 0.013), (("duration_s",), base["duration_s"] + 0.013),
+                          (("ego", "speed0_mps"), base["ego"]["speed0_mps"] + 0.01), (("actors", 0, "s0_m"), base["actors"][0]["s0_m"] + 0.013)):
+            sc = copy.deepcopy(base)
+            _set(sc, path, bad)
+            assert validate(sc, maps=MAPS), (fam, path, bad)
+    print("validate: integers only for traffic/spawn_seed/schema/side (no bool, no float), off-grid floats rejected")
+
+
+def check_hash_normalises_numbers() -> None:
+    from python.collect.scenario_gen import Registry, scenario_hash
+
+    sc = _first("normal_traffic")
+    a, b = copy.deepcopy(sc), copy.deepcopy(sc)
+    a["traffic"], b["traffic"] = 3, 3.0
+    assert scenario_hash(a) == scenario_hash(b)
+    c = copy.deepcopy(sc)
+    c["tod_h"] = 12.0
+    d = copy.deepcopy(sc)
+    d["tod_h"] = 12
+    assert scenario_hash(c) == scenario_hash(d)
+    e, f = copy.deepcopy(sc), copy.deepcopy(sc)
+    e["ego"]["route_t_s"], f["ego"]["route_t_s"] = 0.0, -0.0
+    assert scenario_hash(e) == scenario_hash(f)
+    # distinct values and true/1 stay distinct
+    g = copy.deepcopy(sc)
+    g["traffic"] = 3.5
+    assert scenario_hash(g) != scenario_hash(a)
+    h = copy.deepcopy(sc)
+    h["actors"][0]["side"] = True
+    i = copy.deepcopy(sc)
+    i["actors"][0]["side"] = 1
+    assert scenario_hash(h) != scenario_hash(i)
+    reg = Registry()
+    reg.add(a)
+    try:
+        reg.add(b)
+    except Exception as exc:  # noqa: BLE001
+        assert type(exc).__name__ == "DuplicateScenario"
+    else:
+        raise AssertionError("3 and 3.0 are one scenario: second add must be a duplicate")
+    print("hash: 3 == 3.0, 12 == 12.0, -0.0 == 0.0; 3.5 and true stay distinct; registry sees one scenario")
+
+
+def check_runner_has_no_speed1() -> None:
+    from python.collect.scenario_gen import BOUNDS, actor_track, scenario_hash
+
+    sc = _first("red_light_runner")
+    a = sc["actors"][0]
+    assert "speed1_mps" not in a, "the runner crosses at constant speed0: speed1_mps was dropped from params and hash"
+    assert not [k for k in BOUNDS if k.startswith("red_light_runner:") and k.endswith("speed1_mps")]
+    speeds = {actor_track(a, t)[2] for t in (0.0, a["trigger_t_s"], a["trigger_t_s"] + a["maneuver_s"] / 2, 99.0)}
+    assert speeds == {a["speed0_mps"]}, speeds
+    other = copy.deepcopy(sc)
+    other["actors"][0]["speed1_mps"] = 9.5  # an unknown extra field still changes the hash (no whitelist)
+    assert scenario_hash(other) != scenario_hash(sc)
+    print("runner speed1_mps removed: constant speed0 across the crossing; params, BOUNDS and hash carry no speed1")
+
+
+def check_coverage_reaches_one() -> None:
+    from python.collect.scenario_gen import FAMILIES, Registry, ScenarioGenerator, bucket_universe
+
+    one = ("west_coast_usa",)
+    for fam in FAMILIES:
+        g = ScenarioGenerator(2, one, families=(fam,), max_traffic=6)
+        reg = Registry()
+        i = 0
+        while i < 40000:
+            reg.add(g.next(i, reg))
+            i += 1
+            if i % 500 == 0 and reg.report(one, 6)[fam]["fraction"] >= 1.0:
+                break
+        rep = reg.report(one, 6)[fam]
+        assert rep["fraction"] == 1.0 and rep["covered"] == rep["total"] == bucket_universe(one, fam, 6), (fam, rep, i)
+    assert bucket_universe(one, "cut_in", 6) == 81 and bucket_universe(one, "normal_traffic", 6) == 108
+    assert bucket_universe(one, "cut_in", 2) == 27 and bucket_universe(one, "normal_traffic", 0) == 27
+    assert bucket_universe(("a", "a", "b"), "stalled_car", 6) == 2 * 108, "duplicate maps must not double the universe"
+    print("coverage: every family's sweep reaches fraction 1.0 (cut-in total counts reachable buckets only: 81 of 108/map)")
+
+
+def check_maps_arg_normalised() -> None:
+    from python.collect.scenario_gen import ScenarioGenerator
+
+    assert ScenarioGenerator(0, "italy").maps == ("italy",)
+    assert ScenarioGenerator(0, ["italy", "italy", "small_island"]).maps == ("italy", "small_island")
+    for kw in (dict(seed=float("inf")), dict(seed=0, max_traffic=float("inf")), dict(seed=0.5), dict(seed=True), dict(seed="x")):
+        kw = dict(kw)
+        seed = kw.pop("seed")
+        try:
+            ScenarioGenerator(seed, MAPS, **kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted {seed!r} {kw}")
+    g = ScenarioGenerator(0, MAPS)
+    for bad in (1.9, "1", None, True, float("nan")):
+        try:
+            g.draw(bad)
+        except (TypeError, ValueError):
+            pass
+        else:
+            raise AssertionError(f"draw({bad!r}) accepted")
+    print("ctor/draw: single map string, duplicate maps, non-int seed/index rejected with ValueError/TypeError")
+
+
+def check_registry_load_strict(tmp: Path) -> None:
+    from python.collect.scenario_gen import Registry, RegistryError, ScenarioGenerator
+
+    g = ScenarioGenerator(5, MAPS)
+    reg = Registry()
+    reg.add(g.draw(0))
+    doc = reg.to_dict()
+    fam = next(iter(doc["coverage"]))
+    bk = next(iter(doc["coverage"][fam]))
+    cases = {
+        "negative count": dict(doc, coverage={fam: {bk: 5, "x|y|z|w|v": -4}}),
+        "non-hex hash": dict(doc, hashes=["not a hash"]),
+        "upper-case hash": dict(doc, hashes=[doc["hashes"][0].upper()]),
+        "bad bucket key": dict(doc, coverage={fam: {"nope": 1}}),
+        "unknown family": dict(doc, coverage={"ghost": doc["coverage"][fam]}),
+        "bool count": dict(doc, coverage={fam: {bk: True}}),
+        "coverage sum != accepted": dict(doc, coverage={fam: {bk: 2}}),
+        "negative rejected": dict(doc, rejected_duplicates=-1),
+    }
+    p = tmp / "strict.json"
+    for name, bad in cases.items():
+        p.write_text(json.dumps(bad), encoding="utf-8")
+        try:
+            Registry.load(p)
+        except RegistryError:
+            pass
+        else:
+            raise AssertionError(f"registry with {name} loaded")
+    print(f"registry load: {len(cases)} kinds of well-formed-but-wrong content raise RegistryError")
+
+
+def check_actor_track_nan_and_shape() -> None:
+    from python.collect.scenario_gen import actor_track
+
+    cut = _first("cut_in")["actors"][0]
+    for bad in (float("nan"), "x", None):
+        try:
+            actor_track(cut, bad)
+        except (ValueError, TypeError):
+            pass
+        else:
+            raise AssertionError(f"actor_track accepted t={bad!r}")
+    t0, dur = cut["trigger_t_s"], cut["maneuver_s"]
+    side, d0, d1 = cut["side"], cut["d0_m"], cut["d1_m"]
+    # smoothstep at u = 0.25 and 0.75 (linear would give 0.25 / 0.75 of the way)
+    for u, sm in ((0.25, 0.15625), (0.5, 0.5), (0.75, 0.84375)):
+        _s, d, _v = actor_track(cut, t0 + u * dur)
+        assert abs(d - (side * d0 + (side * d1 - side * d0) * sm)) < 1e-9, (u, d)
+    # speeds: speed0 before the trigger, speed1 after, a straight ramp between; s is the integral of v
+    assert actor_track(cut, t0 - 1.0)[2] == cut["speed0_mps"] and actor_track(cut, t0 + dur + 1.0)[2] == cut["speed1_mps"]
+    for fam in ("cut_in", "normal_traffic"):
+        a = _first(fam, seed=17)["actors"][0]
+        end = a["trigger_t_s"] + a["maneuver_s"] + 3.0
+        n = 4000
+        dt = end / n
+        s_num = a["s0_m"]
+        for k in range(n):
+            tm = (k + 0.5) * dt
+            s_num += actor_track(a, tm)[2] * dt
+        assert abs(actor_track(a, end)[0] - s_num) < 0.02, (fam, actor_track(a, end)[0], s_num)
+        lo, hi = sorted((a["speed0_mps"], a["speed1_mps"]))
+        assert all(lo - 1e-9 <= actor_track(a, k * end / 50)[2] <= hi + 1e-9 for k in range(51))
+    print("actor_track: NaN time rejected; smoothstep lateral profile; speed0 -> ramp -> speed1; distance = integral of speed")
+
+
+def check_deck_spawn_kinds_and_ego_delta() -> None:
+    from python.collect.scenario_gen import DECK_MAP, EGO_SPEED_DELTA, ScenarioGenerator
+
+    assert DECK_MAP == "west_coast_usa"
+    g = ScenarioGenerator(8, MAPS)
+    seen = {}
+    for i in range(3000):
+        sc = g.draw(i)
+        fam, deck = sc["family"], sc["map"] == DECK_MAP
+        seen.setdefault((fam, deck), set()).add(sc["spawn_kind"])
+        assert abs(sc["ego"]["speed1_mps"] - sc["ego"]["speed0_mps"]) <= EGO_SPEED_DELTA + 1e-9
+    assert seen[("cut_in", True)] == {"highway"} and seen[("cut_in", False)] == {None}
+    assert seen[("red_light_runner", True)] == seen[("red_light_runner", False)] == {"city"}
+    assert seen[("stalled_car", True)] == {"city", "highway"} and seen[("stalled_car", False)] == {"city"}
+    assert seen[("normal_traffic", True)] == seen[("normal_traffic", False)] == {None}
+    print(f"spawn kinds follow the deck rule per family; ego speed1 within +-{EGO_SPEED_DELTA} m/s of speed0")
+
+
+def check_validate_nan_bool_and_actor_rules() -> None:
+
+    from python.collect.scenario_gen import BOUNDS, validate
+
+    for fam in ("cut_in", "red_light_runner", "stalled_car", "normal_traffic"):
+        base = _first(fam)
+        for key in BOUNDS:
+            scope, _, path = key.rpartition(":")
+            if scope and scope != fam:
+                continue
+            parts = [int(x) if x.isdigit() else x for x in path.split(".")]
+            for junk in (float("nan"), float("inf"), -float("inf"), True, False, "7", None):
+                sc = copy.deepcopy(base)
+                _set(sc, parts, junk)
+                assert [p for p in validate(sc, maps=MAPS) if p.startswith(key + " ")], (fam, key, junk)
+        for acts in ([], [base["actors"][0], base["actors"][0]]):
+            sc = copy.deepcopy(base)
+            sc["actors"] = acts
+            assert validate(sc, maps=MAPS), (fam, len(acts))
+        for side in (0, 2, -2, True):
+            sc = copy.deepcopy(base)
+            sc["actors"][0]["side"] = side
+            assert validate(sc, maps=MAPS), (fam, side)
+    for fam in ("red_light_runner", "stalled_car"):
+        sc = _first(fam)
+        a = sc["actors"][0]
+        a["d1_m"] = round(a["d0_m"] - 0.1, 6) if a["d0_m"] >= 0.1 + min(BOUNDS[f"{fam}:actors.0.d0_m"]) else round(a["d0_m"] + 0.1, 6)
+        assert any("d1_m" in p for p in validate(sc, maps=MAPS)), fam
+    print("validate: NaN/inf/bool/str/None in every bounded field, bad actor count/side, d1 != d0 (runner/stalled) all produce problems")
+
+
+def check_hash_shape_and_nonascii() -> None:
+    import re
+
+    from python.collect.scenario_gen import ScenarioGenerator, scenario_hash
+
+    g = ScenarioGenerator(3, ("Zürich", "東京", "naïve map"))
+    hs = [scenario_hash(g.draw(i)) for i in range(300)]
+    assert all(re.fullmatch(r"[0-9a-f]{16}", h) for h in hs) and len(set(hs)) == 300
+    print("hash: 16 lowercase hex, non-ASCII map names hash fine")
+
+
+def check_next_has_no_session_attempt_cap() -> None:
+    """The attempt walk skips any number of registered attempts (the old cap was 64 per index across sessions)."""
+    from python.collect.scenario_gen import Registry, ScenarioGenerator, scenario_hash
+
+    g = ScenarioGenerator(4, MAPS)
+    for k in (0, 1, 63, 64, 65, 200):
+        reg = Registry()
+        for a in range(k):
+            reg.hashes.add(scenario_hash(g.draw(7, a)))
+        got = g.next(7, reg)
+        assert got == g.draw(7, k), k
+        assert reg.rejected == k
+    print("next: with k attempts already registered it returns attempt k (checked k = 0, 1, 63, 64, 65, 200)")
+
+
+def check_run_clips_edges(tmp: Path) -> None:
+    """Breaker Y04/Y05/Y03: coverage-file counters, long clips refused, scenario.json never overwritten, plan fields."""
+    from python.collect.clip_mode import run_clips, scenario_clip_plan, write_scenario
+    from python.collect.scenario_gen import ScenarioGenerator
+
+    gen = ScenarioGenerator(9, MAPS)
+    for sid in ("a", "b"):
+        run_clips(tmp, clips=4, seed=9, maps=MAPS, max_traffic=6, runner=_fake_runner_factory([]), session_id=sid,
+                  log=lambda m: None, scenario_gen=ScenarioGenerator(9, MAPS))
+    cov = json.loads((tmp / "clips_b" / "scenario_coverage.json").read_text(encoding="utf-8"))
+    assert cov["accepted"] == 8 and cov["rejected_duplicates"] == 4, cov
+    for kw in (dict(long_clips=1), dict(long_clips=2)):
+        try:
+            run_clips(tmp, clips=3, seed=1, maps=MAPS, max_traffic=6, runner=lambda a: 0, session_id="L", log=lambda m: None,
+                      scenario_gen=gen, **kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"scenario_gen with {kw} accepted")
+    folder = tmp / "w"
+    folder.mkdir()
+    sc = gen.draw(0)
+    write_scenario(folder, sc, seed=9, index=0)
+    try:
+        write_scenario(folder, sc, seed=9, index=0)
+    except FileExistsError:
+        pass
+    else:
+        raise AssertionError("scenario.json was overwritten")
+    plan = scenario_clip_plan(sc, 0, 9)
+    assert plan.time_of_day_h == sc["tod_h"] and plan.weather == sc["weather"] and plan.duration_s == sc["duration_s"]
+    assert plan.tags == ["scenario_gen", sc["family"]] and plan.seed == 9
+    print("run_clips: coverage file counters right, long clips refused, scenario.json x-mode, plan fields from the scenario")
+
+
+# ---------------------------------------------------------------- geometry rulings (GVD, spec AC 8-10)
+def _ego_x(ego, t, ramp):
+    """Independent ego model: v0 until route_t... no: speed_change_t_s, then a linear ramp to v1 over `ramp`, then v1."""
+    v0, v1, tc = ego["speed0_mps"], ego["speed1_mps"], ego["speed_change_t_s"]
+    if t <= tc:
+        return v0 * t
+    u = min(t - tc, ramp)
+    x = v0 * tc + v0 * u + (v1 - v0) * u * u / (2.0 * ramp)
+    return x + v1 * max(0.0, t - tc - ramp)
+
+
+def _ego_arrival(ego, s, ramp):
+    lo, hi = 0.0, 200.0
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if _ego_x(ego, mid, ramp) < s:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _draws(fam, n, seed=5, **kw):
+    from python.collect.scenario_gen import ScenarioGenerator
+
+    g = ScenarioGenerator(seed, MAPS, families=(fam,), **kw)
+    return [g.draw(i) for i in range(n)]
+
+
+def check_ruling_constants() -> None:
+    from python.collect import scenario_gen as sg
+
+    assert sg.CUT_IN_END_GAP_M == (8.0, 40.0)
+    assert sg.RUNNER_ARRIVAL_TOL_S == 1.0
+    assert sg.LEAD_MIN_GAP_M > 0.0
+    assert sg.EGO_RAMP_S > 0.0
+    print("ruling constants are named and set: cut-in end gap 8-40 m, runner +-1.0 s, lead gap > 0, ego ramp")
+
+
+def check_ruling_cut_in_ends_8_to_40_ahead_never_behind() -> None:
+    from python.collect.scenario_gen import CUT_IN_END_GAP_M, actor_track
+
+    lo_gap, hi_gap = CUT_IN_END_GAP_M
+    worst = [1e9, -1e9]
+    for sc in _draws("cut_in", 3000):
+        a, e = sc["actors"][0], sc["ego"]
+        vmin, vmax = min(e["speed0_mps"], e["speed1_mps"]), max(e["speed0_mps"], e["speed1_mps"])
+        t_end = a["trigger_t_s"] + a["maneuver_s"]
+        assert a["s0_m"] >= 0.0, "starts alongside or ahead"
+        # ego fastest = worst case for "never behind"; slowest = worst case for "not too far ahead"
+        n = int(t_end / 0.05) + 1
+        for k in range(n + 1):
+            t = min(t_end, k * 0.05)
+            assert actor_track(a, t)[0] - vmax * t >= -1e-6, ("behind the ego", t, sc)
+        gap_fast = actor_track(a, t_end)[0] - vmax * t_end
+        gap_slow = actor_track(a, t_end)[0] - vmin * t_end
+        assert gap_fast >= lo_gap - 1e-6 and gap_slow <= hi_gap + 1e-6, (gap_fast, gap_slow, sc)
+        worst[0], worst[1] = min(worst[0], gap_fast), max(worst[1], gap_slow)
+    print(f"ruling cut-in: 3000 draws never behind; lane change ends {worst[0]:.1f}..{worst[1]:.1f} m ahead (limits {lo_gap}-{hi_gap})")
+
+
+def check_ruling_lead_never_overrun() -> None:
+    from python.collect.scenario_gen import LEAD_MIN_GAP_M, actor_track
+
+    worst = 1e9
+    for sc in _draws("normal_traffic", 3000):
+        a, e = sc["actors"][0], sc["ego"]
+        vmax = max(e["speed0_mps"], e["speed1_mps"])
+        n = int(sc["duration_s"] / 0.05)
+        for k in range(n + 1):
+            t = k * 0.05
+            g = actor_track(a, t)[0] - vmax * t
+            assert g > 0.0 and g >= LEAD_MIN_GAP_M - 1e-6, ("overrun", t, g, sc)
+            worst = min(worst, g)
+    print(f"ruling lead: 3000 draws, gap stays > 0 (min {worst:.2f} m, floor {LEAD_MIN_GAP_M} m) over the whole clip with the ego at its fastest")
+
+
+def check_ruling_runner_arrival_within_tolerance() -> None:
+    from python.collect.scenario_gen import EGO_RAMP_S, RUNNER_ARRIVAL_TOL_S, actor_track
+
+    worst = 0.0
+    for sc in _draws("red_light_runner", 3000):
+        a = sc["actors"][0]
+        # runner is at the conflict point when its lateral offset crosses 0 (found by bisection on actor_track, not by formula)
+        lo, hi = a["trigger_t_s"], a["trigger_t_s"] + a["maneuver_s"]
+        d_lo = actor_track(a, lo)[1]
+        for _ in range(80):
+            mid = (lo + hi) / 2
+            if (actor_track(a, mid)[1] > 0) == (d_lo > 0):
+                lo = mid
+            else:
+                hi = mid
+        t_run = (lo + hi) / 2
+        t_ego = _ego_arrival(sc["ego"], a["s0_m"], EGO_RAMP_S)
+        worst = max(worst, abs(t_run - t_ego))
+        assert abs(t_run - t_ego) <= RUNNER_ARRIVAL_TOL_S + 1e-6, (t_run, t_ego, sc)
+    print(f"ruling runner: 3000 draws, max |runner - ego arrival| = {worst:.3f} s (limit {RUNNER_ARRIVAL_TOL_S} s)")
+
+
+def check_geometry_validator_agrees_and_rejects() -> None:
+    from python.collect.scenario_gen import validate
+
+    for fam in ("cut_in", "red_light_runner", "stalled_car", "normal_traffic"):
+        for sc in _draws(fam, 500, seed=21):
+            assert validate(sc, maps=MAPS, max_traffic=6, geometry=True) == [], (fam, validate(sc, maps=MAPS, geometry=True))
+    ci = _draws("cut_in", 1, seed=2)[0]
+    ci["actors"][0]["s0_m"] = 10.0
+    ci["actors"][0]["trigger_t_s"] = 12.0
+    ci["actors"][0]["maneuver_s"] = 4.0
+    ci["actors"][0]["speed0_mps"] = max(3.0, ci["ego"]["speed0_mps"] - 6.0)
+    ci["actors"][0]["speed1_mps"] = max(2.0, ci["actors"][0]["speed0_mps"] - 4.0)
+    assert any(p.startswith("cut_in:gap") for p in validate(ci, maps=MAPS, geometry=True)), "slow cut-in that ends far behind must fail"
+    assert not any(p.startswith("cut_in:gap") for p in validate(ci, maps=MAPS, geometry=False)), "geometry is opt-in"
+    lead = _draws("normal_traffic", 1, seed=2)[0]
+    lead["ego"].update(speed0_mps=30.0, speed1_mps=30.0)
+    lead["actors"][0].update(s0_m=20.0, speed0_mps=3.0, speed1_mps=3.0)
+    assert any(p.startswith("normal_traffic:gap") for p in validate(lead, maps=MAPS, geometry=True))
+    run = _draws("red_light_runner", 1, seed=2)[0]
+    run["actors"][0]["trigger_t_s"] = 0.0
+    run["actors"][0]["maneuver_s"] = 1.5
+    run["ego"].update(speed0_mps=5.0, speed1_mps=5.0)
+    run["actors"][0]["s0_m"] = 60.0
+    assert any(p.startswith("red_light_runner:arrival") for p in validate(run, maps=MAPS, geometry=True))
+    print("validate(geometry=True): accepts every draw, rejects a far-behind cut-in, an overrun lead and a late/early runner; off by default")
+
+
 def main() -> None:
     from gvd_test_env import collect_root
 
@@ -569,6 +1150,37 @@ def main() -> None:
         check_opt_in_run_clips(Path(root))
     with collect_root() as root:
         check_cli_flags(Path(root))
+    # ---- follow-up: Breaker props findings R1-R5, GVD geometry rulings, ported mutant gaps
+    check_r1_min_traffic_families()
+    with collect_root() as root:
+        check_r1_run_clips_validates_before_planning(Path(root))
+    with collect_root() as root:
+        check_r1_cli(Path(root))
+    with collect_root() as root:
+        check_r2_many_sessions_same_seed(Path(root))
+    check_r3_duration_inside_requested_range()
+    with collect_root() as root:
+        check_r4_registry_add_is_atomic(Path(root))
+    check_r5_validate_never_raises()
+    check_validate_strict_types_and_grid()
+    check_hash_normalises_numbers()
+    check_runner_has_no_speed1()
+    check_coverage_reaches_one()
+    check_maps_arg_normalised()
+    with collect_root() as root:
+        check_registry_load_strict(Path(root))
+    check_actor_track_nan_and_shape()
+    check_deck_spawn_kinds_and_ego_delta()
+    check_validate_nan_bool_and_actor_rules()
+    check_hash_shape_and_nonascii()
+    check_next_has_no_session_attempt_cap()
+    with collect_root() as root:
+        check_run_clips_edges(Path(root))
+    check_ruling_constants()
+    check_ruling_cut_in_ends_8_to_40_ahead_never_behind()
+    check_ruling_lead_never_overrun()
+    check_ruling_runner_arrival_within_tolerance()
+    check_geometry_validator_agrees_and_rejects()
     print("test_scenario_gen: OK")
 
 

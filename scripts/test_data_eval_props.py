@@ -266,6 +266,13 @@ def check_jitter_identity_params_are_identity_on_uint8() -> None:
     assert np.allclose(photometric_jitter(f, _FixedRng([0.0, 1.0, 1.0])), f, atol=1e-6)
 
 
+def check_jitter_uint8_rounds_to_nearest() -> None:
+    img = np.full((2, 2, 1), 100, np.uint8)
+    up = photometric_jitter(img, _FixedRng([0.55 / 255.0, 1.0, 1.0]))  # +0.55 DN: nearest is 101
+    down = photometric_jitter(img, _FixedRng([0.45 / 255.0, 1.0, 1.0]))  # +0.45 DN: nearest is 100
+    assert int(up.min()) == int(up.max()) == 101 and int(down.min()) == int(down.max()) == 100, (up.ravel(), down.ravel())
+
+
 def check_jitter_dark_uint8_frame_is_still_0_255() -> None:
     img = np.ones((4, 4, 3), np.uint8)  # max == 1: was misread as a [0, 1] float frame
     out = photometric_jitter(img, _FixedRng([0.08, 1.0, 1.0]))
@@ -393,7 +400,7 @@ CHECKS = [
     check_worst_frames_nan_loss_is_refused_and_counted, check_worst_frames_dump_reports_nan_count,
     check_worst_frames_topn_property,
     check_jitter_shape_dtype_range, check_jitter_identity_params_are_identity_on_uint8,
-    check_jitter_dark_uint8_frame_is_still_0_255, check_jitter_float_0_255_frame_keeps_its_scale,
+    check_jitter_uint8_rounds_to_nearest, check_jitter_dark_uint8_frame_is_still_0_255, check_jitter_float_0_255_frame_keeps_its_scale,
     check_jitter_uint8_monotone_and_bounded_property,
     check_lane_head_eval_respects_valid_mask, check_lane_head_eval_without_a_mask_is_unchanged,
     check_lane_head_eval_mask_property, check_pack_lane_gt_properties,

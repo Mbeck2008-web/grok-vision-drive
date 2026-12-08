@@ -730,6 +730,9 @@ def _ground_hit_xy(chase) -> np.ndarray:
     return np.stack([chase.pos[0] + t * dirs[..., 0], chase.pos[1] + t * dirs[..., 1]], axis=-1)
 
 
+SPILL_LIMIT_M = 0.2
+
+
 def check_memory_footprint_covers_voxel_pitch_under_ego() -> None:
     """Skeptic Minor (PR #323 @97b6201): memory stores one point per 0.1 m voxel but kept the source pixel's
     cm-scale footprint, so voxel-pitch gaps were painted as the "never seen" shadow (dotted shadow under the ego).
@@ -765,6 +768,18 @@ def check_memory_footprint_covers_voxel_pitch_under_ego() -> None:
         strip = region(6.4, 8.6, -3.0, 9.0)               # inside the never-stored strip, away from its edges
         assert strip.sum() > 200
         assert (strip & filled).sum() <= 0.001 * strip.sum(), "memory must not spill into a never-seen strip"
+        # Upper bound (Skeptic Minor @56f7ff4): the memory footprint must not grow past 2 voxel pitches. On the lateral
+        # sides of the stored patch, away from the near edge and the horizon, no memory pixel may lie more than
+        # SPILL_LIMIT_M past the patch's lateral edge (edge points are stored along the whole side).
+        lateral_edge = max(float(pos[:, 0].max()), -float(pos[:, 0].min()))
+        beyond = np.abs(xy[..., 0]) - lateral_edge
+        lateral = ((xy[..., 0] > 5.0) | (xy[..., 0] < -5.0)) & (xy[..., 1] >= -2.0) & (xy[..., 1] <= 6.0)
+        spill = lateral & filled & (beyond > SPILL_LIMIT_M)
+        assert not spill.any(), (f"memory spills {int(spill.sum())} px more than {SPILL_LIMIT_M} m past the stored "
+                                 f"patch edge (jitter={jitter})")
+    fp = F.memory_render_footprint(np.array([0.01]))
+    assert fp.shape == (1,) and abs(float(fp[0]) - 2.0 * F.MEMORY_VOXEL_M) < 1e-9, (
+        "a cm-scale stored footprint renders at exactly 2 voxel pitches", fp)
 
 
 def check_shadow_fallback_is_plain_and_local() -> None:

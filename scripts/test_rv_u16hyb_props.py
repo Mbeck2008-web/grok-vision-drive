@@ -203,6 +203,12 @@ else:
     d = esc_frame(4800, 700, esc_depth=700.0); d[np.nonzero(~np.isnan(d))[0][0], np.nonzero(~np.isnan(d))[1][0]] = 1e6
     items, b, o, ref = roundtrip(d)
     check("T5 >1/8 escapes but one pixel at 1e6 m (> U24 max): not u24cm (mode 0), still finite", mode_of(b) == 0 and bool(np.isfinite(o["pts"]).all()))
+    for v, tag in ((U24_MAX_M + 0.01, "2^24 cm = 167,772.16"), (U24_MAX_M + 0.02, "2^24+1 cm"), (U24_MAX_M - 0.01, "2^24-1 cm -1")):
+        d = esc_frame(4800, 700, esc_depth=700.0); ii = np.nonzero(~np.isnan(d)); d[ii[0][0], ii[1][0]] = v
+        items, b, o, ref = roundtrip(d)
+        got = grid_depth(d, o); e = float(np.nanmax(np.abs(got - d)))
+        want_mode = 1 if v <= U24_MAX_M + 1e-9 else 0
+        check(f"T6 >1/8 escapes + one px at {tag}: mode {want_mode} and every depth within 0.005 (no u24 wrap)", mode_of(b) == want_mode and e <= 0.005 + 1e-12, f"mode {mode_of(b)} max err {e*100:.4f} cm")
     # mixed frame: narrow u24cm, main u16esc, wide u24cm; header round-trip through pickle
     cams = {}; dd = {}
     items = []
@@ -263,13 +269,17 @@ def prop_s1(vals):
     assert bool((o["pts"][:, 1] >= 0.01 - 1e-12).all()), float(o["pts"][:, 1].min())
 run_prop("S1 raw depth in (0,0.005] m (rint -> 0 cm): sentinel, never decoded, no 1 cm floor", prop_s1)
 
-@given(st.lists(st.one_of(st.floats(U32_MAX_M + 0.006, 1e300), st.sampled_from([U32_MAX_M + 0.01, 1e8, 9.3e16, 1e17, 1.7e308])), min_size=1, max_size=24))
+@given(st.lists(st.one_of(st.floats(U32_MAX_M + 0.006, 1e17), st.sampled_from([U32_MAX_M + 0.01, U32_MAX_M + 0.02, 1e8, 9.3e16, 1e17])), min_size=1, max_size=24))
 @S(120)
 def prop_s2(vals):
-    n, o, b = n_rows(scene(vals))
-    assert n == 24 * 32 - len(vals), (n, vals)             # above u32 cm max (or int64-overflow): dropped, never aliased to a small depth
+    # f=1e13: raw foot <= 6*depth/f <= 6e4 < 65504 up to 1e17 m, so ONLY the u32 / int64 sentinel can drop these pixels (not the C6 foot sentinel)
+    n, o, b = n_rows(scene(vals), f=1e13)
+    assert n == 24 * 32 - len(vals), (n, vals)             # above u32 cm max (or int64-overflow range): dropped, never aliased to a small depth
     assert bool((np.abs(o["pts"][:, 1] - 20.0) <= 0.005).all())
-run_prop("S2 raw depth > u32 max 42,949,672.95 m (incl. int64-overflow range): sentinel, never decoded", prop_s2)
+run_prop("S2 raw depth > u32 max 42,949,672.95 m up to 1e17 (incl. int64-overflow range; f=1e13 so the foot sentinel cannot mask it): sentinel, never decoded", prop_s2)
+for v in (U32_MAX_M + 0.01, 1e8):
+    n, o, b = n_rows(scene([v]), f=400.0)
+    check(f"S2c raw {v!r} m at f=400 (u32 + foot sentinels both apply): dropped", n == 767)
 n, o, b = n_rows(np.full((24, 32), 9.3e16))
 check("S2b all-pixels 9.3e16 m frame: no cam, pts (0,3)", n == 0 and o["pts"].shape == (0, 3) and len(b["cams"]) == 0, f"pts {o['pts'].shape}")
 

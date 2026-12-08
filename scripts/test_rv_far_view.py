@@ -744,6 +744,34 @@ def check_shadow_fallback_is_plain_and_local() -> None:
     assert float(out[mask & (r < 4)].mean()) > float(out[mask & (r > 0.8 * F.SHADOW_RADIUS_M)].mean())
 
 
+def check_default_merge_keeps_every_valid_pixel() -> None:
+    """Skeptic Major (PR #323): no default budget; H x W valid points per camera on every frame, even above 2M."""
+    rig = {  # id: (pos, yaw, pitch, fov_v, W, H) at the real recorded sizes
+        "narrow": ((0.03, 1.2, 1.28), 0.0, -4.0, 21.4, 640, 480), "main": ((0.0, 1.2, 1.26), 0.0, -6.0, 34.0, 640, 480),
+        "wide": ((-0.03, 1.2, 1.24), 0.0, -8.0, 88.7, 640, 360), "pillarL": ((-0.88, 0.4, 1.18), -78.0, -6.0, 65.3, 640, 480),
+        "pillarR": ((0.88, 0.4, 1.18), 78.0, -6.0, 65.3, 640, 480), "repeatL": ((-1.1, 0.0, 0.9), -150.0, -8.0, 55.4, 640, 480),
+        "repeatR": ((1.1, 0.0, 0.9), 150.0, -8.0, 55.4, 640, 480), "rear": ((0.0, -2.25, 0.78), 180.0, -10.0, 80.0, 640, 360),
+    }
+    items, expect = [], 0
+    for cid, (pos, yaw, pitch, fov, w, h) in rig.items():
+        cam = C.camera_from_angles(cid, pos, yaw, pitch, fov, w, h, near_m=0.05, far_m=F.RV_FAR_UNBOUNDED_M)
+        fr = F.SourceFrame(cam=cam, rgb=np.full((h, w, 3), 90, np.uint8), depth_m=np.full((h, w), 60.0))
+        p, _, _ = F.unproject_unbounded(fr)
+        assert p.shape[0] == w * h, "every valid pixel unprojects"
+        expect += int(F.outside_ego_body(p).sum())
+        items.append((cid, fr, None))
+    total_px = sum(w * h for *_, w, h in rig.values())
+    assert total_px > 2_000_000 and expect > 2_000_000, "the frame is above the old 2M budget"
+    cloud = F.merge_cameras(items)  # defaults: no budget
+    assert cloud.pts.shape[0] == expect, (cloud.pts.shape[0], expect)
+    for k in range(8):
+        assert int((cloud.cam_index == k).sum()) > 0.97 * (list(rig.values())[k][4] * list(rig.values())[k][5]), k
+    # a level-of-detail cut exists only as an explicit opt-in, and is uniform (never by distance)
+    lod = F.merge_cameras(items, budget=1_000_000)
+    assert 0 < lod.pts.shape[0] <= 1_000_000
+    assert F.merge_cameras(items, budget=None).pts.shape[0] == expect
+
+
 def main() -> None:
     check_preset_pose_math()
     check_ego_lower_third()
@@ -766,6 +794,7 @@ def main() -> None:
     check_world_memory_excludes_vehicles_and_ages()
     check_memory_fills_only_unobserved()
     check_shadow_fallback_is_plain_and_local()
+    check_default_merge_keeps_every_valid_pixel()
     print("test_rv_far_view: OK")
 
 
@@ -855,3 +884,7 @@ def test_memory_fills_only_unobserved() -> None:
 
 def test_shadow_fallback_is_plain_and_local() -> None:
     check_shadow_fallback_is_plain_and_local()
+
+
+def test_default_merge_keeps_every_valid_pixel() -> None:
+    check_default_merge_keeps_every_valid_pixel()

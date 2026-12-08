@@ -106,6 +106,50 @@ def build_clip(root: Path) -> Path:
     return clip
 
 
+DENSE_EXPECT: list[int] = [0, 0]
+
+
+def build_dense_clip(root: Path) -> Path:
+    """One tick, 8 cameras at the real recorded sizes with every pixel valid (> 2M points)."""
+    from python.viz.reality_view_c import camera_from_angles
+
+    sizes = {"wide": (640, 360), "rear": (640, 360)}
+    clip = root / "clip_dense"
+    cams_json, total, inside = [], 0, 0
+    clip.mkdir(parents=True)
+    for cid, (pos, yaw, pitch, fov, _) in CAMS.items():
+        w, h = sizes.get(cid, (640, 480))
+        p = camera_from_angles(cid, pos, yaw, pitch, fov, w, h)
+        cams_json.append({
+            "id": cid, "pos_m": list(pos), "yaw_deg": yaw, "pitch_deg": pitch, "fov_v": fov, "far_m": FAR_M,
+            "resolution": [w, h], "direction": list(p.fwd), "up": list(p.up),
+            "intrinsics": {"model": "pinhole", "fx": p.fx, "fy": p.fy, "cx": p.cx, "cy": p.cy},
+        })
+        from python.viz import rv_far_view as F
+        view = F.SourceFrame(cam=p, rgb=np.zeros((h, w, 3), np.uint8), depth_m=np.full((h, w), 60.0))
+        pts, _, _ = F.unproject_unbounded(view)
+        total += pts.shape[0]
+        inside += int((~F.outside_ego_body(pts)).sum())
+    DENSE_EXPECT[0], DENSE_EXPECT[1] = total, inside
+    (clip / "cameras.json").write_text(json.dumps({"cameras": cams_json}))
+    (clip / "collect.json").write_text(json.dumps({"ego": {"model": "sbr"}}))
+    (clip / "sem_classes.json").write_text(json.dumps({"classes": {"0": "unknown", "2": "ASPHALT", "21": "SKY"}}))
+    cams = {}
+    for cid, c in zip(CAMS, cams_json):
+        w, h = c["resolution"]
+        for kind, arr in (("", np.full((h, w, 3), 120, np.uint8)), ("_depth", np.full((h, w), 6000, np.uint16)),
+                          ("_sem", np.full((h, w), 2, np.uint8))):
+            rel = f"raw/{cid}{kind}/000/000000.png"
+            f = clip / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            assert cv2.imwrite(str(f), arr)
+            cams[cid + kind] = {"file": rel}
+    row = {"i": 0, "t": 100.0, "ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0], "speed_mps": 1.0},
+           "cams": cams}
+    (clip / "state.jsonl").write_text(json.dumps(row) + "\n")
+    return clip
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("driver", "cv2 not installed")
@@ -128,7 +172,7 @@ def main() -> None:
         assert used == {"narrow": 0, "main": 0, "wide": 0, "pillarL": 1, "pillarR": 1, "repeatL": 3, "repeatR": 3, "rear": 3}, used
         assert cloud.used_cams == F.RV_FAR_RIG
         assert cloud.pts.shape[0] == 8 * PER_CAM_ALL, cloud.pts.shape  # every valid pixel, none of the sky
-        assert P.POINT_BUDGET >= 2_000_000
+        assert P.POINT_BUDGET is None, "no point budget by default (Skeptic Major: the 2M budget thinned real pixels)"
         assert sorted(set(cloud.cam_index.tolist())) == list(range(8))
         for k in range(8):
             assert int((cloud.cam_index == k).sum()) == PER_CAM_ALL, k
@@ -167,6 +211,10 @@ def main() -> None:
         assert m["ribbon_core_px"] > 100 and m["ribbon_style"] == "green" and m["style"] == "photo"
         assert 0.0 <= m["ribbon_unobserved_frac"] <= 1.0 and m["rgb_finite"]
         assert m["ribbon_len_m"] > 0
+        # distances are labelled by kind: planar camera depth vs ray (3D) vs ground-plane xy
+        assert math.isclose(m["max_planar_depth_m"], 155.0, abs_tol=0.05), m["max_planar_depth_m"]
+        assert m["max_ray_dist_m"] > m["max_planar_depth_m"] and m["max_ray_dist_m"] < 1.6 * m["max_planar_depth_m"]
+        assert m["max_point_dist_xy_m"] <= m["max_ray_dist_m"] + 1e-6 and m["max_point_dist_m"] == m["max_point_dist_xy_m"]
         out = tmp / "out"
         P.main(["--clip", str(clip_dir), "--out", str(out), "--start", "2", "--frames", "2", "--stills", "0,1",
                 "--fps", "10", "--width", "320", "--height", "180", "--ribbon-check"])
@@ -178,7 +226,9 @@ def main() -> None:
         assert f0.shape == (180, 320, 3), "the requested output size is honoured"
         assert (metrics["width"], metrics["height"], metrics["stride"], metrics["point_budget"]) == (320, 180, 1, P.POINT_BUDGET)
         summ = json.loads((out / "summary.json").read_text())
-        assert summ["frames"] == 2 and summ["stride"] == 1 and summ["peak_rss_mb"] > 0
+        assert summ["frames"] == 2 and summ["stride"] == 1 and summ["peak_rss_mb"] > 0 and summ["point_budget"] is None
+        assert summ["farthest_planar_depth_m"] <= summ["farthest_ray_dist_m"] and "farthest_xy_dist_m" in summ
+        assert "farthest_point_m" not in summ, "ambiguous distance label removed"
         assert summ["memory_filled_px_total"] == sum(f["px_memory"] for f in metrics["frames"])
         assert summ["sky_px_total"] == sum(f["px_sky"] for f in metrics["frames"])
         assert 0.0 <= summ["memory_pct_of_pixels_median"] <= 100.0 and "memory_age_max_s" in summ
@@ -285,7 +335,7 @@ def main() -> None:
         assert [f["i"] for f in mm["frames"]] == [2, 4, 6, 8]
 
         # D8 density and resolution
-        assert P.POINT_BUDGET >= 8 * 640 * 480, "the budget must never thin native 8-cam stride-1 input"
+        assert P.POINT_BUDGET is None, "no default budget: every valid pixel of every camera, every tick"
         a0 = P.parse_args(["--clip", "x", "--out", "y", "--start", "0"])
         assert a0.stride == 1 and (a0.width, a0.height) == (960, 540) and a0.point_budget == P.POINT_BUDGET
         a1 = P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--stride", "2", "--point-budget", "123",
@@ -295,6 +345,14 @@ def main() -> None:
         full1, _ = P.gather(clip, i, "all", road, stride=1)
         full2, _ = P.gather(clip, i, "all", road, stride=2)
         assert full1.pts.shape[0] == 8 * PER_CAM_ALL and full2.pts.shape[0] == 8 * 3 * (W // 2), full2.pts.shape
+        # a frame above 2M points keeps H x W valid points per camera with the defaults
+        dense = build_dense_clip(tmp)
+        dclip = P.Clip(dense)
+        dcloud, dused = P.gather(dclip, 0, "all", set())
+        assert len(dused) == 8 and dcloud.pts.shape[0] > 2_000_000, dcloud.pts.shape
+        assert dcloud.pts.shape[0] == DENSE_EXPECT[0] - DENSE_EXPECT[1], (dcloud.pts.shape[0], DENSE_EXPECT)
+        dlod, _ = P.gather(dclip, 0, "all", set(), budget=2_000_000)  # explicit LOD flag only
+        assert dlod.pts.shape[0] <= 2_000_000 < dcloud.pts.shape[0]
         thin, _ = P.gather(clip, i, "all", road, budget=100)
         assert 50 <= thin.pts.shape[0] <= 100
         d_all = np.linalg.norm(full1.pts[:, :2], axis=1)

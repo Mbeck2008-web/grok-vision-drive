@@ -382,12 +382,21 @@ def o_cam(cid, f, W, H):
     return F.CameraPose(cam_id=cid, pos=(0.0, 0.0, 5.0), right=(1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0), fwd=(0.0, 1.0, 0.0),
                         width=W, height=H, fx=f, fy=f, cx=W / 2, cy=H / 2, near_m=0.1, far_m=1e6)
 
-def o_run(cam_, d):
-    fr = F.SourceFrame(cam=cam_, rgb=np.zeros(d.shape + (3,), np.uint8), depth_m=np.asarray(d, np.float64), keep_mask=None, stride=1, labels=None)
-    b = HY.encode([(cam_.cam_id, fr, None)])
-    o = HY.decode(b)
-    cb = b["cams"].get(cam_.cam_id)
-    stored = (np.unpackbits(cb["kmask"], count=d.size).reshape(d.shape).astype(bool) if cb is not None else np.zeros(d.shape, bool))
+def o_run(check_id, cam_, d):
+    """Encode + decode one O-oracle frame.
+    An unexpected exception (e.g. UnstorableDepth raised by a boundary mutant) is NOT allowed to abort the file with a traceback:
+    it is recorded as a FAIL line naming the check and the exception type/message, and this returns sentinel results
+    ({} / no 'depth' key / pts (0,3) / stored []) that make every following literal comparison of that check FAIL as well.
+    Expected-exception assertions elsewhere (section E) do not use o_run and are unaffected."""
+    try:
+        fr = F.SourceFrame(cam=cam_, rgb=np.zeros(d.shape + (3,), np.uint8), depth_m=np.asarray(d, np.float64), keep_mask=None, stride=1, labels=None)
+        b = HY.encode([(cam_.cam_id, fr, None)])
+        o = HY.decode(b)
+        cb = b["cams"].get(cam_.cam_id)
+        stored = (np.unpackbits(cb["kmask"], count=d.size).reshape(d.shape).astype(bool) if cb is not None else np.zeros(d.shape, bool))
+    except Exception as ex:
+        check(f"{check_id}: unexpected exception in o_run (encode/decode): {type(ex).__name__}: {ex}", False)
+        return {}, {"pts": np.empty((0, 3))}, []
     return b, o, stored.ravel().astype(int).tolist()
 
 C5_HALF_UP = np.nextafter(np.float64(42949672.955), 0.0)       # largest f64 below 42,949,672.955 m -> rint = 2^32-1 cm
@@ -397,7 +406,7 @@ O1_IN = np.array([[0.001, 0.004999999, 0.005, 0.005000000000000001, 0.0051, 0.01
 O1_STORED = [0, 0, 0, 1, 1, 1, 1, 1,
              1, 1, 1, 0, 0, 0, 0, 0]
 O1_DEPTH = [0.01, 0.01, 0.01, 0.02, 0.1, 0.1, 20.0, 42949672.95]
-b, o, stored = o_run(o_cam("main", 1e13, 8, 2), O1_IN)
+b, o, stored = o_run("O1", o_cam("main", 1e13, 8, 2), O1_IN)
 check("O1 depth boundaries: stored-pixel mask (raster order) == literal [C2 <=0.005 dropped; >0.005 kept; C5 >=42,949,672.955 / 1e300 / inf / NaN / -3 dropped]",
       stored == O1_STORED, f"stored={stored}")
 check("O1 depth boundaries: decoded 'depth' == literal [0.01,0.01,0.01,0.02,0.1,0.1,20.0,42949672.95] (raster order, f64)",
@@ -405,7 +414,7 @@ check("O1 depth boundaries: decoded 'depth' == literal [0.01,0.01,0.01,0.02,0.1,
 check("O1 depth boundaries: decoded point count == 8 (literal)", o["pts"].shape[0] == 8, f"n={o['pts'].shape[0]}")
 
 # O2: exactly 42,949,672.95 m (2^32-1 cm) is storable (C5 upper bound is inclusive)
-b, o, stored = o_run(o_cam("main", 1e13, 2, 2), np.array([[42949672.95, 20.0], [20.0, 20.0]]))
+b, o, stored = o_run("O2", o_cam("main", 1e13, 2, 2), np.array([[42949672.95, 20.0], [20.0, 20.0]]))
 check("O2 raw 42,949,672.95 m: stored, decoded depth literal [42949672.95, 20.0, 20.0, 20.0]",
       stored == [1, 1, 1, 1] and o.get("depth", np.array([])).tolist() == [42949672.95, 20.0, 20.0, 20.0],
       f"stored={stored} depth={o.get('depth', 'MISSING')!s}")
@@ -415,7 +424,7 @@ C6_EQ = 6026368.0                                   # 65504 * 92: foot exactly 6
 C6_GT = np.nextafter(np.float64(6026368.0), np.inf)  # foot just above 65504 -> dropped
 for v, exp_n, exp_depth in ((1000000.0, 4, [1000000.0] * 4), (6026367.0, 4, [6026367.0] * 4), (C6_EQ, 4, [6026368.0] * 4),
                             (C6_GT, 0, []), (6026369.0, 0, []), (7000000.0, 0, [])):
-    b, o, stored = o_run(o_cam("wide", 92.0, 2, 2), np.full((2, 2), v))
+    b, o, stored = o_run("O3", o_cam("wide", 92.0, 2, 2), np.full((2, 2), v))
     got_depth = o["depth"].tolist() if "depth" in o else None
     check(f"O3 C6 wide f=92 constant depth {v!r} m: stored {exp_n}/4, decoded depth == literal {exp_depth}, 'depth' key present",
           sum(stored) == exp_n and got_depth == exp_depth and o["pts"].shape[0] == exp_n,

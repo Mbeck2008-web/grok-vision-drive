@@ -538,6 +538,9 @@ MEMORY_MAX_AGE_S: float = 10.0
 MEMORY_MAX_VOXELS: int = 12_000_000
 MEMORY_VEHICLE_MARGIN_M: float = 1.5
 MEMORY_DILATE_PX: int = 8
+MEMORY_FOOT_VOXEL_FACTOR: float = 2.0  # a stored memory point covers at least 2 voxel pitches (worst case: points in
+# neighbouring voxels sit at opposite voxel corners, almost 2 pitches apart; diagonal sqrt(2) x that in 3D is
+# foreshortened on the ground), so voxel-pitch gaps are not painted as the "never seen" shadow
 _VOX_BITS = 21
 _VOX_OFFSET = 1 << (_VOX_BITS - 1)
 
@@ -780,9 +783,17 @@ class WorldMemory:
         return float(t_now) - np.asarray(t_seen, np.float64)
 
 
+def memory_render_footprint(foot, voxel_m: float = MEMORY_VOXEL_M) -> np.ndarray:
+    """Memory splat footprint (m): the stored source footprint, but never below the voxel-pitch minimum."""
+    return np.maximum(np.asarray(foot, np.float64).reshape(-1), MEMORY_FOOT_VOXEL_FACTOR * float(voxel_m))
+
+
 def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray,
-                  dilate_px: int = MEMORY_DILATE_PX) -> SplatRender:
+                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M) -> SplatRender:
     """Splat memory points (already in the chase's frame) only near pixels nothing observes.
+
+    Each point is splatted with at least ``MEMORY_FOOT_VOXEL_FACTOR * voxel_m`` so the one-point-per-voxel
+    store renders solid (no voxel-pitch gaps that the shadow would call "never seen").
 
     ``label`` of the result is the age in milliseconds. Memory far from any unobserved pixel is not
     rendered at all (it could not be used), which bounds the splat count at full memory density.
@@ -804,7 +815,7 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
     sel = np.nonzero(ok & near[vi, ui])[0]
     labels = np.rint(np.asarray(age_s, np.float64).reshape(-1)[sel] * 1000.0).astype(np.int32)
     return render_splats(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel],
-                         np.asarray(foot, np.float64).reshape(-1)[sel], chase, labels=labels)
+                         memory_render_footprint(foot, voxel_m)[sel], chase, labels=labels)
 
 
 def fill_unobserved(img_rgb: np.ndarray, observed: np.ndarray, layer: SplatRender):

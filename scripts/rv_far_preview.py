@@ -574,7 +574,11 @@ def parse_args(argv=None):
     ap.add_argument("--mask", choices=("all", "road"), default="all")
     ap.add_argument("--ribbon", choices=tuple(F.RIBBON_STYLES), default=F.DEFAULT_RIBBON_STYLE)
     ap.add_argument("--ribbon-check", action="store_true", help="write ribbon-in-source-cam overlays for the stills")
-    ap.add_argument("--fps", type=float, default=None, help="MP4 playback rate (default: --target-fps = real time)")
+    ap.add_argument("--fps", type=float, default=None,
+                    help="MP4 playback rate in video frames per second (default: --target-fps). The rate is in RECORDED "
+                         "time, not wall time, and is not real time: with --target-fps 2 the selected ticks average about "
+                         "2.9 output frames per recorded second, so on this box the MP4 plays at about x0.69 (clip_026) / "
+                         "x0.76 (clip_015) of recorded speed (metrics.json playback_x)")
     ap.add_argument("--target-fps", type=float, default=DEFAULT_TARGET_FPS,
                     help="output frames per RECORDED second (renders every Nth recorded frame; the memory ingests all; "
                          f"never below {MIN_OUTPUT_FPS:g})")
@@ -618,6 +622,20 @@ def select_ticks(t, start: int, end: int, target_fps: float = DEFAULT_TARGET_FPS
             sel.append(k)
             last = k
     return sel
+
+
+def recorded_span_s(t, start: int, end: int) -> float:
+    """Recorded seconds covered by the ticks [start, end): last minus first tick. A single-tick window (a still, e.g.
+    the legacy before render) has no span of its own, so it covers one recorded tick interval (to the next tick, or
+    from the previous one at the end of the clip) instead of 0, which made the HUD read "playback x0.0"."""
+    t = np.asarray(t, np.float64)
+    if end - start >= 2:
+        return float(t[end - 1] - t[start])
+    if start + 1 < t.shape[0]:
+        return float(t[start + 1] - t[start])
+    if start - 1 >= 0:
+        return float(t[start] - t[start - 1])
+    return 0.0
 
 
 def output_fps(t, sel: list[int]) -> float:
@@ -697,7 +715,7 @@ def main(argv=None) -> None:
         a.fps = a.target_fps
     stills = {int(s) for s in a.stills.split(",") if s.strip()}
     end = min(len(clip.rows), a.start + a.frames)
-    drive_s = clip.t[end - 1] - clip.t[a.start]
+    drive_s = recorded_span_s(clip.t, a.start, end)
     still_ticks = {a.start + k for k in stills}
     sel = select_ticks(clip.t, a.start, end, a.target_fps, force=still_ticks)
     selset = set(sel)

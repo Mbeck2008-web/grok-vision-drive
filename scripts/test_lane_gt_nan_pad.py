@@ -122,6 +122,11 @@ def check_lookahead_table_and_csv_skip_the_pad() -> None:
     rec = prediction_records(rows)[0]
     assert rec["gt_c10"] is None and rec["gt_center_8m"] is None and rec["err_8m"] is None
     assert rec["abs_err_8m"] is None, rec["abs_err_8m"]
+    # A NaN prediction against a real GT: no NaN error either (abs_err_8m is not routed through json_num).
+    good_gt = lane_gt_from_record(tech_from_hit(-0.4, 0.2, 3.5, False))[0]
+    rec_nan_pred = prediction_records([{"i": 2, "t": 2.0, "pred": np.full((LANE_GT_DIM,), np.nan), "gt": good_gt, "conf": 0.1}])[0]
+    assert rec_nan_pred["pred_center_8m"] is None and rec_nan_pred["err_8m"] is None and rec_nan_pred["abs_err_8m"] is None
+    assert rec_nan_pred["gt_center_8m"] is not None
     with tempfile.TemporaryDirectory() as tmp:
         path = write_predictions_csv(Path(tmp) / "p.csv", rows)
         text = path.read_text(encoding="utf-8").lower()

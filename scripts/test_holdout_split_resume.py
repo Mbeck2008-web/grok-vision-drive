@@ -9,10 +9,18 @@ R2  a resume whose flags differ from the saved ones is refused: exit 2, message 
 R3  a matching resume proceeds (same clips and buffer; flag off after flag off).
 R4  an old pause file / epoch checkpoint without the fields + flag off resumes as before (missing = "" / 10.0).
 R5  the refusal rule itself (unit level), including buffer mismatches.
+
+Skeptic ruling 15:16 CT on 2ad5923 (Minor): the two resume guards sit in series (``main`` before dispatch, and
+``train_directory`` before resume) and call the same ``holdout_split_resume_refusal``, so they mask each other and
+mutants G1 / G2 / G17 survive. Both guards are kept; each is pinned on its own:
+R6  ``train_directory`` guard alone (main's guard stubbed): exit 2 + refuse text from ``train_directory``  [G2, G17].
+R7  ``main`` guard alone (the train_directory-side guard stubbed): exit 2 + refuse text, before any dispatch  [G1].
 """
 # gvd-ci: requires torch
 from __future__ import annotations
 
+import contextlib
+import inspect
 import os
 import sys
 import tempfile
@@ -209,6 +217,111 @@ def check_rule_unit() -> None:
     print("R5 refusal rule: old file = flag off ('' / 10.0), order-free clip list, buffer compared OK")
 
 
+# --- R6 / R7: pin each of the two resume guards on its own (Skeptic ruling on 2ad5923) -----------------------
+
+_DISPATCH = (("python.train.train_scene", "train_directory"), ("python.train.train_scene", "_run_trainer2_recipe"),
+             ("python.train.train_scene", "_default_ssl_stage"), ("python.train.exp_ssl", "ssl_plan"))
+
+
+@contextlib.contextmanager
+def _guard_stubbed_for(caller: str, log: list):
+    """Replace ``python.train.checkpoint.holdout_split_resume_refusal`` with a wrapper that returns None (no refusal)
+    only when its direct caller is ``caller``, and runs the real rule for every other caller. Both guards import the
+    function from the checkpoint module at call time, so this reaches them; the caller's name picks which guard is
+    stubbed. ``log`` records (caller, saved-is-not-None, result) per call."""
+    import python.train.checkpoint as ckpt
+
+    real = ckpt.holdout_split_resume_refusal
+
+    def selective(saved, holdout_clips, holdout_buffer_m=10.0):
+        name = inspect.currentframe().f_back.f_code.co_name
+        out = None if name == caller else real(saved, holdout_clips, holdout_buffer_m)
+        log.append((name, saved is not None, out))
+        return out
+
+    ckpt.holdout_split_resume_refusal = selective
+    try:
+        yield
+    finally:
+        ckpt.holdout_split_resume_refusal = real
+
+
+@contextlib.contextmanager
+def _dispatch_spy(log: list):
+    """Record calls from ``main`` into the stage functions that come after its resume guard."""
+    import importlib
+
+    saved = {key: getattr(importlib.import_module(key[0]), key[1]) for key in _DISPATCH}
+
+    def wrap(n, f):
+        def spy(*a, **k):
+            log.append(n)
+            return f(*a, **k)
+        return spy
+
+    for key, f in saved.items():
+        setattr(importlib.import_module(key[0]), key[1], wrap(key[1], f))
+    try:
+        yield
+    finally:
+        for key, f in saved.items():
+            setattr(importlib.import_module(key[0]), key[1], f)
+
+
+def _paused_flag_off(base: Path):
+    """Two clips; a pause file written flag off (saved holdout_clips '' / buffer 10.0) in ``base/run/pause``."""
+    c = _clips(base / "data", ("clip_a", "clip_b"))
+    _pause(_cli(c["clip_a"], c["clip_a"], c["clip_b"], ckpt=base / "run/ck", pause=base / "run/pause"))
+    saved = _load_pause(c["clip_a"], base / "run/pause")
+    assert saved is not None and saved.get("holdout_clips", "") == "", saved
+    return c
+
+
+def _resume_clip_b(c, base: Path) -> list[str]:
+    return _cli(c["clip_a"], c["clip_a"], c["clip_b"], ckpt=base / "run/ck", pause=base / "run/pause", holdout="clip_b")
+
+
+def check_train_directory_guard_alone() -> None:
+    """R6 [G2, G17]: main's guard is stubbed, so only train_directory's guard can refuse the mismatched resume."""
+    base = _tmp()
+    c = _paused_flag_off(base)
+    calls: list = []
+    dispatch: list = []
+    before = _listing(base)
+    with _guard_stubbed_for("main", calls), _dispatch_spy(dispatch):
+        code, text = E._main_code(_resume_clip_b(c, base))
+    after = _listing(base)
+    _restore_view()
+    # control: main did not refuse, it dispatched into train_directory (so the refusal below is train_directory's)
+    assert "train_directory" in dispatch, (dispatch, calls, text[-1500:])
+    assert code == 2, (code, dispatch, calls, text[-1500:])
+    assert "does not match the paused run" in text and "--holdout-clips clip_b" in text, text[-1500:]
+    assert before == after, set(after) ^ set(before)
+    print("R6 train_directory guard alone (main guard stubbed): dispatched, train_directory refused: exit 2, "
+          "refuse text, nothing written OK")
+
+
+def check_main_guard_alone_before_dispatch() -> None:
+    """R7 [G1]: the train_directory-side guard is stubbed, so only main's guard can refuse; it must do so before
+    any dispatch."""
+    base = _tmp()
+    c = _paused_flag_off(base)
+    calls: list = []
+    dispatch: list = []
+    before = _listing(base)
+    with _guard_stubbed_for("train_directory", calls), _dispatch_spy(dispatch):
+        code, text = E._main_code(_resume_clip_b(c, base))
+    after = _listing(base)
+    _restore_view()
+    assert code == 2, (code, calls, dispatch, text[-1500:])
+    assert "does not match the paused run" in text and "--holdout-clips clip_b" in text, text[-1500:]
+    assert not dispatch, (dispatch, text[-1500:])
+    assert "no panel" not in text and "ssl-pretrain" not in text, text[-1500:]
+    assert before == after, set(after) ^ set(before)
+    print("R7 main guard alone (train_directory guard stubbed): exit 2, refuse text, no dispatch "
+          "(train_directory / recipe / SSL not called), nothing written OK")
+
+
 CHECKS = [
     check_meta_records_split,
     check_resume_mismatch_exit2,
@@ -216,6 +329,8 @@ CHECKS = [
     check_matching_resume_proceeds,
     check_old_pause_without_fields_flag_off,
     check_rule_unit,
+    check_train_directory_guard_alone,
+    check_main_guard_alone_before_dispatch,
 ]
 
 
@@ -262,3 +377,11 @@ def test_old_pause_without_fields_flag_off() -> None:
 
 def test_rule_unit() -> None:
     check_rule_unit()
+
+
+def test_train_directory_guard_alone() -> None:
+    check_train_directory_guard_alone()
+
+
+def test_main_guard_alone_before_dispatch() -> None:
+    check_main_guard_alone_before_dispatch()

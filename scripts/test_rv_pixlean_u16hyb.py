@@ -195,12 +195,35 @@ for tag, nfar in (("escapes <= kept/8", thr), ("escapes > kept/8", thr + 1 + 500
 
 for label, v in (("exactly 2^17 m", 131072.0), ("150 km", 150000.0), ("167,772.15 m", 167772.15), ("167,773 m", 167773.0),
                  ("2^24 cm - 1", (2**24 - 1) / 100), ("2^24 cm", 2**24 / 100), ("2^24 cm + 1", (2**24 + 1) / 100),
-                 ("1e6 m", 1e6), ("42,949 km - 0.01 m", 42949672.94), ("u32-cm max 42,949,672.95 m", 42949672.95)):
+                 ("1e6 m", 1e6)):
     items, pos, _ = inject([v], seed=5)
     b, o = verify(f"inject {label}", items)
     kept, _ = kept_depth_decoded(b, "main")
     check(f"P inject {label}: pixel stored + value {qcm([v])[0]/100!r} m in decoder depth output",
           bool(kept[pos[0][0], pos[1][0]]) and bool(np.any(o["depth"] == qcm([v])[0] / 100.0)))
+
+# ---------------- B: Breaker gate cases C2 / C5 / C6 / C8 + exact kept/8 boundary ----------------
+print("\n=== B: Breaker gate cases")
+def raw_foot_of(items, y, x):
+    """raw f64 foot as rv_far_view computes it on the ORIGINAL depth plane (no sentinel filtering)."""
+    fr = items[0][1]
+    p, c, f = F.unproject_unbounded(fr)
+    d = np.asarray(fr.depth_m, np.float64)
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(d) & (d > 0)
+    if fr.keep_mask is not None:
+        valid &= np.asarray(fr.keep_mask, bool)
+    vy, vx = np.nonzero(valid)
+    k = np.nonzero((vy == y) & (vx == x))[0]
+    return float(f[k[0]]) if k.size else None
+
+for label, v in (("42,949 km - 0.01 m", 42949672.94), ("u32-cm max 42,949,672.95 m", 42949672.95)):
+    items, pos, _ = inject([v], seed=5)
+    rf = raw_foot_of(items, pos[0][0], pos[1][0])
+    b = HY.encode(items); o = HY.decode(b)
+    kept, _ = kept_depth_decoded(b, "main")
+    check(f"B C6 {label}: main cam f={cam.fx:g}, raw foot {rf:.4g} m > f16 max 65504 -> SENTINEL (pixel dropped, no clamp)",
+          rf > HY.F16_MAX and not bool(kept[pos[0][0], pos[1][0]]) and bool(np.isfinite(o["foot"]).all()), f"raw foot {rf:.6g}")
 
 for label, v in (("42,949 km + 0.01 m", 42949672.96), ("1e8 m", 1e8), ("1e12 m", 1e12), ("+inf", np.inf), ("NaN", np.nan)):
     items, pos, _ = inject([v], seed=9)
@@ -212,6 +235,107 @@ for label, v in (("42,949 km + 0.01 m", 42949672.96), ("1e8 m", 1e8), ("1e12 m",
     check(f"P sentinel {label}: never decoded as a finite point; count == sentinel-aware reference",
           bool(np.isfinite(o["pts"]).all()) and bool(np.all(o["depth"] < 4.2949672951e7)) and o["pts"].shape[0] == ref["pts"].shape[0] == len(kept_input(items)),
           f"n_dec={o['pts'].shape[0]} n_ref={ref['pts'].shape[0]}")
+
+# C2 / C5 use a camera at z = 5 m (like Breaker's): at z = 1.5 m the ego-body cut would remove near pixels for another reason
+cam5 = F.CameraPose(cam_id="main", pos=(0.0, 0.0, 5.0), right=(1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0), fwd=(0.0, 1.0, 0.0),
+                    width=w, height=h, fx=cam.fx, fy=cam.fy, cx=cam.cx, cy=cam.cy, near_m=0.1, far_m=1e6)
+def frame5(depth):
+    return F.SourceFrame(cam=cam5, rgb=np.zeros(depth.shape + (3,), np.uint8), depth_m=depth, keep_mask=None, stride=1, labels=None)
+def inject5(vals, seed):
+    d = np.full((h, w), 20.0)
+    ys, xs = np.mgrid[0:h, 0:w]
+    cand = np.nonzero((ys.ravel() != 12))[0]
+    pick = np.random.default_rng(seed).choice(cand, size=len(vals), replace=False)
+    d.ravel()[pick] = vals
+    it = [("main", frame5(d), None)]
+    _, _, _, _, _, _, kept = HY._kept_data(it[0][1], None)
+    return it, (ys.ravel()[pick], xs.ravel()[pick]), int(kept.sum())
+_, _, nk5 = inject5([], 0)
+
+# C2: below the 1 cm near clip (rint -> 0 cm) -> sentinel, never decoded as 1 cm
+for v in (1e-9, 1e-4, 0.001, 0.003, 0.0049, 0.004999999, 0.005):
+    items, pos, k_before = inject5([v], seed=2)
+    b = HY.encode(items); o = HY.decode(b)
+    kept, _ = kept_depth_decoded(b, "main")
+    check(f"B C2 raw {v!r} m (below 1 cm near clip): pixel not stored, no 1 cm point decoded",
+          not bool(kept[pos[0][0], pos[1][0]]) and o["pts"].shape[0] == nk5 - 1 and not bool(np.any(o["depth"] == 0.01)),
+          f"n_dec={o['pts'].shape[0]} expected {nk5-1}")
+items, pos, k_before = inject5([0.0051], seed=2)
+b = HY.encode(items); o = HY.decode(b); kept, _ = kept_depth_decoded(b, "main")
+check("B C2 raw 0.0051 m (rint -> 1 cm): stored and decoded as 0.01 m", bool(kept[pos[0][0], pos[1][0]]) and o["pts"].shape[0] == k_before and bool(np.any(o["depth"] == 0.01)))
+
+# C5: above u32-cm max / int64 overflow / 9.3e16: sentinel, nothing decodes at or near 0 m
+for v in (42949672.96, 1e8, 1e9, 1e12, 9.3e16, 1e17, 1e300):
+    items, pos, k_before = inject5([v], seed=4)
+    b = HY.encode(items); o = HY.decode(b)
+    kept, _ = kept_depth_decoded(b, "main")
+    near0 = int((o["depth"] < 0.5).sum())
+    check(f"B C5 raw {v!r} m: pixel dropped, decoded count {nk5-1}, no decoded depth near 0 m, all finite",
+          not bool(kept[pos[0][0], pos[1][0]]) and o["pts"].shape[0] == nk5 - 1 and near0 == 0 and bool(np.isfinite(o["pts"]).all()),
+          f"n_dec={o['pts'].shape[0]} near-0={near0}")
+dall = np.full((h, w), 9.3e16)
+it = [("main", frame5(dall), None)]
+b = HY.encode(it); o = HY.decode(b)
+check("B C5 every pixel 9.3e16 m: empty cloud pts (0,3), no exception", o["pts"].shape == (0, 3) and b["cams"] == {}, str(o["pts"].shape))
+
+# C6: f16 foot overflow -> sentinel (no clamp), per camera; and no decoded point has non-finite foot
+for cid_, fl in (("wide", 92.0), ("main", 392.5), ("narrow", 635.0)):
+    cm_ = CAMS[cid_]
+    for v in (6e6, 1e7, 2.7e7, 4.2e7, 42949672.95):
+        d0_ = synth_depth(cm_.height, cm_.width, rng, offgrid=False)
+        it0 = [(cid_, frame(cm_, d0_), None)]
+        _, _, _, _, _, _, kept0 = HY._kept_data(it0[0][1], None)
+        yy, xx = np.nonzero(kept0)
+        y_, x_ = int(yy[yy.size // 2]), int(xx[xx.size // 2])
+        d1_ = d0_.copy(); d1_[y_, x_] = v
+        it1 = [(cid_, frame(cm_, d1_), None)]
+        rf = raw_foot_of(it1, y_, x_)
+        b = HY.encode(it1); o = HY.decode(b)
+        cb = b["cams"].get(cid_)
+        kept1 = np.unpackbits(cb["kmask"], count=d1_.size).reshape(d1_.shape).astype(bool) if cb is not None else np.zeros_like(d1_, bool)
+        stored = bool(kept1[y_, x_])
+        exp_stored = rf <= HY.F16_MAX
+        check(f"B C6 [{cid_} f={fl:g}] depth {v:g} m: raw foot {rf:.5g} -> {'stored' if exp_stored else 'sentinel'}; decoded foot all finite",
+              stored == exp_stored and bool(np.isfinite(o["foot"]).all()) and (cb is None or cb["foot"].dtype == np.float16 and bool(np.isfinite(cb["foot"]).all())),
+              f"stored={stored}")
+
+# C8: empty frames
+for label, dv in (("all-NaN", np.nan), ("all +inf", np.inf), ("all 0", 0.0), ("all 1e12", 1e12)):
+    it = [("main", frame(cam, np.full((h, w), dv)), None)]
+    try:
+        r = HY.reference(it); okr = r["pts"].shape == (0, 3)
+    except Exception as ex:
+        okr = False; r = None
+    b = HY.encode(it); o = HY.decode(b)
+    check(f"B C8 [{label}] reference() returns empty cloud pts (0,3) without raising; decode(empty blob) pts (0,3); cam_index int8",
+          okr and o["pts"].shape == (0, 3) and o["cam_index"].dtype == np.int8 and o["foot"].shape == (0,),
+          f"decode pts {o['pts'].shape}")
+b = HY.encode([]); o = HY.decode(b)
+check("B C8 encode([]) -> decode pts (0,3)", o["pts"].shape == (0, 3))
+
+# Mutant guard: exactly kept/8 escapes with kept divisible by 8 -> u16esc (kills '>' -> '>=')
+d0_ = synth_depth(h, w, rng, offgrid=True)
+it0 = [("main", frame(cam, d0_), None)]
+_, _, _, _, _, _, kept0 = HY._kept_data(it0[0][1], None)
+yy, xx = np.nonzero(kept0)
+km = kept0.copy()
+for i in range(int(kept0.sum()) % 8):
+    km[yy[i], xx[i]] = False
+for label, delta, exp_mode in (("kept/8 - 1", -1, 0), ("exactly kept/8", 0, 0), ("kept/8 + 1", 1, 1)):
+    it1 = [("main", frame(cam, d0_, km), None)]
+    _, _, _, _, _, _, k2 = HY._kept_data(it1[0][1], None)
+    nk2 = int(k2.sum()); assert nk2 % 8 == 0
+    k = nk2 // 8 + delta
+    y2, x2 = np.nonzero(k2)
+    pick = rng.choice(nk2, size=k, replace=False)
+    d3 = d0_.copy(); d3[y2[pick], x2[pick]] = 700.0 + rng.uniform(0, 4000, size=k)
+    it3 = [("main", frame(cam, d3, km), None)]
+    b = HY.encode(it3)
+    b2 = pickle.loads(pickle.dumps(b))
+    esc = HY._esc_count(HY._kept_data(it3[0][1], None)[4])
+    mode = int(b2["cams"]["main"]["mode"][0])
+    check(f"B threshold {label} (kept={nk2} divisible by 8, escapes={esc}, 8*esc={8*esc}): mode {'u24cm' if mode else 'u16esc'} expected {'u24cm' if exp_mode else 'u16esc'}",
+          esc == k and mode == exp_mode)
 
 print(f"\nchecks {len(res)}, fails {sum(not r for r in res)}")
 sys.exit(1 if not all(res) else 0)

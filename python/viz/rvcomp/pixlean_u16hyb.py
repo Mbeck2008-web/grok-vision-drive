@@ -12,7 +12,12 @@ Layout (per camera, per frame), pixel-implicit: pixel index is implicit in raste
   cols    : rgb uint8 x3 ; labels: uint8
   foot    : f16 splat footprint computed from the RAW f64 depth BEFORE quantization (default path, +2 B/pt)
 NaN / +-inf / <=0 depth, sky-masked pixels, and depths above the u32-cm max (quantized cm > 4,294,967,295) take the SENTINEL
-path: never stored and never decoded as points.
+path: never stored and never decoded as points. The same sentinel path applies to (C2) depths below the 1 cm near clip
+(rint(depth*100) == 0, i.e. raw depth <= 0.005 m) and (C6) kept pixels whose RAW f64 foot does not fit in f16 (> 65504 m, would
+become inf). There is no 1 cm floor and no foot clamp.
+C7 limit (documented, no code change): the stored f16 foot is subnormal below 6.1e-5 m, i.e. for planar depth below about
+6.1e-5 * min(fx, fy) m (narrow f=635: ~0.039 m; main f=392.5: ~0.024 m; wide f=92: ~0.0056 m, already below the near clip). There
+the f16 relative error vs the raw f64 foot exceeds 4.9e-4 (Breaker C7: 1.6e-2 at 0.001 m narrow, which is now itself a sentinel).
 Decode -> {"pts" (N,3) f64, "depth" (N,) f64 planar metres (quantized, exact on the cm grid), "cols", "foot", "labels", "cam_index"}
 in the order of rv_far_view.merge_cameras.
 
@@ -47,22 +52,31 @@ def cam_points(frame, tf):
     dep = d[valid]
     body = F.outside_ego_body(p)
     p, c, f, lab, dep = p[body], c[body], f[body], lab[body], dep[body]
+    cut_valid = ~body                                   # over the valid pixels (raster order)
+    # C6 (ruling: NO clamp): a kept pixel whose RAW f64 foot does not fit in f16 (would be +-inf) takes the SENTINEL path.
+    with np.errstate(invalid="ignore", over="ignore"):
+        foot_ok = np.isfinite(np.asarray(f, np.float64)) & (np.abs(np.asarray(f, np.float64)) <= F16_MAX)
+    if not bool(foot_ok.all()):
+        bad_valid = np.zeros(body.shape[0], bool)       # over the valid pixels (raster order)
+        bad_valid[np.nonzero(body)[0][~foot_ok]] = True
+        vy, vx = np.nonzero(valid)
+        valid[vy[bad_valid], vx[bad_valid]] = False
+        p, c, f, lab, dep = p[foot_ok], c[foot_ok], f[foot_ok], lab[foot_ok], dep[foot_ok]
+        cut_valid = cut_valid[~bad_valid]
     if tf is not None:
         p = F.rigid(p, tf[0], tf[1])
-    return p, c, f, lab, dep, valid, ~body
+    return p, c, f, lab, dep, valid, cut_valid
 
 
 def reference(items):
     """Reference cloud + per-point planar depth (same order as merge_cameras with an unlimited budget)."""
-    pts, cols, foot, lab, cam, dep = [], [], [], [], [], []
+    parts = []
     for cid, fr, tf in sorted(items, key=lambda it: ORDER[it[0]]):
         p, c, f, l, d, _, _ = cam_points(fr, tf)
         if p.shape[0] == 0:
             continue
-        pts.append(p); cols.append(c); foot.append(f); lab.append(l); dep.append(d)
-        cam.append(np.full(p.shape[0], ORDER[cid], np.int8))
-    cat = lambda x: np.concatenate(x)
-    return {"pts": cat(pts), "cols": cat(cols), "foot": cat(foot), "labels": cat(lab), "cam_index": cat(cam), "depth": cat(dep)}
+        parts.append((cid, {"pts": p, "cols": c, "foot": f, "labels": l, "depth": np.asarray(d, np.float64)}))
+    return _assemble(parts, None)   # empty frame -> pts (0,3), no exception
 
 
 def blob_nbytes(b) -> int:
@@ -77,8 +91,9 @@ def _assemble(parts, order):
         for k in ("pts", "cols", "foot", "labels"):
             out[k].append(d[k])
         out["cam_index"].append(np.full(d["pts"].shape[0], ORDER[cid], np.int8))
-    res = {k: (np.concatenate(v) if v else np.empty(0)) for k, v in out.items() if k != "depth" or v}
-    return res
+    empty = {"pts": np.empty((0, 3)), "cols": np.empty((0, 3), np.uint8), "foot": np.empty(0), "labels": np.empty(0, np.uint8),
+             "cam_index": np.empty(0, np.int8), "depth": np.empty(0)}
+    return {k: (np.concatenate(v) if v else empty[k]) for k, v in out.items() if k != "depth" or v}
 
 U16_MAX = 65535
 U24_MAX = (1 << 24) - 1
@@ -107,19 +122,26 @@ def _qcm_raw(dep):
     with np.errstate(invalid="ignore", over="ignore"):
         return np.rint(np.asarray(dep, np.float64) * 100.0)
 
+F16_MAX = float(np.finfo(np.float16).max)   # 65504
+
 def storable_depth_mask(dep):
-    """True where a depth is a storable point: finite, > 0, and quantized cm <= U32_CM_MAX (42,949,672.95 m).
-    Above that the pixel takes the SENTINEL path (like NaN / +-inf / <=0 / sky): skipped, never decoded as a finite point."""
+    """True where a depth is a storable point. All checks are in float64 BEFORE any integer cast:
+      - finite and > 0 (NaN / +-inf / <= 0 are sentinels),
+      - quantized cm = rint(depth * 100) >= 1: below the 1 cm near clip (raw depth <= 0.005 m, where rint gives 0 and the old
+        max(rint, 1) floor decoded 1 cm) -> SENTINEL,
+      - quantized cm <= U32_CM_MAX (2^32-1 cm = 42,949,672.95 m), which also excludes everything that would overflow int64.
+    Sentinel = skipped, never decoded as a finite point."""
     d = np.asarray(dep, np.float64)
     q = _qcm_raw(d)
     with np.errstate(invalid="ignore"):
-        return np.isfinite(d) & (d > 0) & np.isfinite(q) & (q <= U32_CM_MAX)
+        return np.isfinite(d) & (d > 0) & np.isfinite(q) & (q >= 1.0) & (q <= U32_CM_MAX)
 
 def quantize_cm(dep):
     """SPEC (a): quantize depth (m) to the 1 cm grid BEFORE encoding. Rounding = round-half-to-even (numpy rint).
-    Result is an integer number of cm (int64), >= 1 (a sub-0.5 cm depth becomes 1 cm so the pixel stays a point).
-    Callers only pass storable depths (see storable_depth_mask)."""
-    return np.maximum(_qcm_raw(dep), 1.0).astype(np.int64)
+    Result is an integer number of cm (int64). No floor: callers only pass storable depths (rint >= 1 cm, <= U32_CM_MAX), which the
+    sentinel filter in cam_points guarantees, so the int64 cast cannot overflow."""
+    q = _qcm_raw(dep)
+    return q.astype(np.int64)
 
 def quantize_depth_m(dep):
     """Quantized depth in metres as f64 (integer cm / 100 is exact in f64 up to 2^53 cm)."""

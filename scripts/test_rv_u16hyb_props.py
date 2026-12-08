@@ -309,10 +309,16 @@ for tag, v in (("2^17 m", 131072.0), ("150 km", 150000.0), ("167,772.15", U24_MA
     check(f"E7 injected {tag} ({v!r}) round-trips within 0.5 cm in real f64 output", n == 768 and abs(o["pts"][12 * 32, 1] - v) <= 0.005 and o["pts"].dtype == np.float64, f"got {o['pts'][12*32,1]!r}")
 
 # C6: foot overflow -> sentinel, never inf, never clamped
-for f_, v in ((92.0, 6.0e6), (92.0, 1e7), (400.0, 2.7e7), (635.0, 4.2e7), (635.0, U32_MAX_M)):
+for f_, v in ((92.0, 1.5e6), (92.0, 6.0e6), (92.0, 1e7), (400.0, 2.7e7), (635.0, 4.2e7), (635.0, U32_MAX_M)):
     d = scene([v]); n, o, b = n_rows(d, f=f_)
     rf = None
     check(f"S3 foot overflow f={f_:g} depth {v:g}: all decoded feet finite and < 65504 (no inf, no clamp)", bool(np.isfinite(o["foot"]).all() and (o["foot"] < 65504).all()), f"rows {n}, max foot {o['foot'].max():.4g}")
+
+# C6 boundary: raw foot EXACTLY 65504 (f=1, constant depth 65504 => lateral == step == 65504.0) is kept; just above is the sentinel
+n, o, b = n_rows(np.full((8, 8), 65504.0), f=1.0)
+check("S3b raw foot exactly 65504.0 (f16 max): kept, decoded foot == 65504", n == 64 and bool((o["foot"] == 65504.0).all()), f"rows {n}")
+n, o, b = n_rows(np.full((8, 8), 65504.5), f=1.0)
+check("S3c raw foot 65504.5 (> f16 max): sentinel (dropped), never inf/clamped", n == 0, f"rows {n}")
 
 print(f"\nchecks {len(res)}, fails {sum(not r for r in res)}")
 sys.exit(1 if not all(res) else 0)

@@ -732,7 +732,13 @@ def _ground_hit_xy(chase) -> np.ndarray:
 
 # Spill upper bound (metres past the stored patch edge). Scope: checked on the LATERAL (left/right) sides only,
 # within ground y in [-2, 6] m. The far and near edges are deliberately not checked: near the horizon one chase
-# pixel spans many ground metres, so a pixel-level 0.2 m bound there is not measurable.
+# pixel spans many ground metres, so a pixel-level 0.2 m bound there is not measurable. The near edge is not
+# checked for the mirror-image reason: the ground just behind the chase camera (14 m back, 7 m up) is seen at a
+# steep angle close to the bottom of the frame, where a splat's screen footprint and the ground-distance-per-pixel
+# vary strongly with depth, so a fixed 0.2 m ground bound is not a stable pixel test there either.
+# Both edges, and every other side, are still bounded by the exact-footprint pin below
+# (memory_render_footprint([0.01]) == 2.0 * MEMORY_VOXEL_M): the splat footprint itself cannot exceed 2 voxel
+# pitches (0.2 m), so the memory layer cannot reach further than that plus pixel quantisation in any direction.
 SPILL_LIMIT_M = 0.2
 
 
@@ -836,6 +842,54 @@ def check_default_merge_keeps_every_valid_pixel() -> None:
     assert F.merge_cameras(items, budget=None).pts.shape[0] == expect
 
 
+
+def check_memory_default_max_age_is_10s() -> None:
+    """Mutant N06 (MEMORY_MAX_AGE_S 10 -> 100): the default memory max age is 10 s (spec AC12)."""
+    assert F.MEMORY_MAX_AGE_S == 10.0, F.MEMORY_MAX_AGE_S
+    mem = F.WorldMemory()                                   # default-constructed: must use the 10 s default
+    assert mem.max_age_s == 10.0, mem.max_age_s
+    g, gc = _mem_ground()
+    mem.add(g, gc, np.full(len(g), 0.1), 0.0)
+    n = len(mem)
+    assert n > 0
+    assert len(mem.points(9.0)[0]) == n, "a 9 s old point is kept under the 10 s default"
+    assert len(mem.points(11.0)[0]) == 0, "an 11 s old point is dropped under the 10 s default"
+
+
+def check_shadow_radius_is_25m() -> None:
+    """Mutant N12 (SHADOW_RADIUS_M 25 -> 250): the plain shadow fallback reaches at most 25 m from the ego (AC12);
+    never-seen ground at 30 m gets no shadow, ground at 10 m does."""
+    assert F.SHADOW_RADIUS_M == 25.0, F.SHADOW_RADIUS_M
+    chase = C.chase_pose_preset("far", 960, 540)
+    xy = _ground_hit_xy(chase)
+    r = np.hypot(xy[..., 0], xy[..., 1])
+    img = np.full((chase.height, chase.width, 3), 120, np.uint8)
+    _, mask = F.shadow_fill(img, np.zeros((chase.height, chase.width), bool), chase, (100, 100, 100))
+    at10 = np.isfinite(r) & (np.abs(r - 10.0) < 0.5)
+    at30 = np.isfinite(r) & (np.abs(r - 30.0) < 0.5)
+    assert at10.sum() > 100 and at30.sum() > 100
+    assert mask[at10].all(), "ground 10 m from the ego gets the shadow"
+    assert not mask[at30].any(), "ground 30 m from the ego gets no shadow (radius 25 m)"
+
+
+def check_memory_splat_centred_on_observed_pixel_fills_adjacent_unobserved() -> None:
+    """Mutant N16 (MEMORY_DILATE_PX 8 -> 0): a memory point whose centre pixel is observed must still be splatted
+    when its splat (at least 0.2 m) covers an adjacent unobserved pixel."""
+    W, H = 960, 540
+    chase = C.chase_pose_preset("far", W, H)
+    rot = np.asarray(chase.rotation_matrix(), np.float64)
+    p = np.array([[0.0, -2.0, 0.0]])
+    c = (p - np.asarray(chase.pos, np.float64)[None, :]) @ rot.T
+    u = int(np.floor(chase.cx + chase.fx * c[0, 0] / c[0, 2]))
+    v = int(np.floor(chase.cy - chase.fy * c[0, 1] / c[0, 2]))
+    obs = np.ones((H, W), bool)
+    obs[v, u + 3] = False                                   # the only unobserved pixel, 3 px from the point centre
+    assert obs[v, u]
+    layer = F.render_memory(p, np.array([[10, 220, 30]], np.uint8), np.array([0.01]), np.array([1.0]), chase, obs)
+    assert layer.point_count == 1, "the memory point is kept by the prefilter"
+    img, filled = F.fill_unobserved(np.zeros((H, W, 3), np.uint8), obs, layer)
+    assert filled[v, u + 3], "the adjacent unobserved pixel is filled from the memory splat"
+
 def main() -> None:
     check_preset_pose_math()
     check_ego_lower_third()
@@ -860,6 +914,9 @@ def main() -> None:
     check_memory_footprint_covers_voxel_pitch_under_ego()
     check_shadow_fallback_is_plain_and_local()
     check_default_merge_keeps_every_valid_pixel()
+    check_memory_default_max_age_is_10s()
+    check_shadow_radius_is_25m()
+    check_memory_splat_centred_on_observed_pixel_fills_adjacent_unobserved()
     print("test_rv_far_view: OK")
 
 

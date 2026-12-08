@@ -357,6 +357,25 @@ def main() -> None:
         hlp = " ".join(buf.getvalue().split())
         assert "= real time" not in hlp and "RECORDED time" in hlp and "x0.69" in hlp, "the --fps help must not claim real time"
 
+        # Mutant N14 (memory updated before render): the memory used to render tick i holds only ticks < i,
+        # so every stored memory point is at least one recorded tick (0.5 s here) older than the rendered tick.
+        ages_n14: list[float] = []
+        real_rm = P.F.render_memory
+
+        def spy_rm(pts_, rgb_, foot_, age_s_, chase_, observed_, *a_, **k_):
+            if len(age_s_):
+                ages_n14.append(float(np.min(age_s_)))
+            return real_rm(pts_, rgb_, foot_, age_s_, chase_, observed_, *a_, **k_)
+
+        P.F.render_memory = spy_rm
+        try:
+            P.main(["--clip", str(clip_dir), "--out", str(tmp / "out_n14"), "--start", "2", "--frames", "8",
+                    "--width", "160", "--height", "90", "--target-fps", "1000", "--memory-warmup", "0"])
+        finally:
+            P.F.render_memory = real_rm
+        assert len(ages_n14) >= 5, ages_n14
+        assert min(ages_n14) >= 0.5 - 1e-6, ("memory rendered for tick i must contain only earlier ticks", ages_n14)
+
         # D8 density and resolution
         assert P.POINT_BUDGET is None, "no default budget: every valid pixel of every camera, every tick"
         a0 = P.parse_args(["--clip", "x", "--out", "y", "--start", "0"])

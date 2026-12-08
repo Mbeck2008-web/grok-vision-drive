@@ -11,6 +11,11 @@ plane is ``RV_FAR_UNBOUNDED_M``, beyond any recorded depth. Points thin out with
 because the source pixels get sparse; a point budget is met by a uniform per-pixel stride
 (``budget_indices``), never by distance.
 
+Style: the default ("photo") draws the camera's own pixel colours. The ribbon is styled after the
+ansr42 planner ribbon (solid glowing green band that fades with distance); GVD ice-blue stays
+selectable (``style="ice"``). It is the recorded future path, not a planner output. Nothing here
+fades or hides a *point* by distance: the ribbon fade only dims the ribbon's own alpha, with a floor.
+
 Isolation: offline / test process only. NumPy + stdlib, no GT reads (the caller passes arrays),
 no control-loop or safety-path imports, live stays OFF (``RV_FAR_LIVE_ENABLED``; the live pane is the
 view_select placeholder until a depth head exists).
@@ -25,6 +30,8 @@ import numpy as np
 from python.viz.reality_view_c import RV_PRESET_FAR_M, UNKNOWN_RGB, CameraPose
 
 RV_FAR_LIVE_ENABLED: bool = False
+# The 8 rig cameras, merged in this order (same set as rv_contract.RV_RIG_CAMERAS, pinned by a test).
+RV_FAR_RIG: tuple[str, ...] = ("narrow", "main", "wide", "pillarL", "pillarR", "repeatL", "repeatR", "rear")
 RV_FAR_UNBOUNDED_M: float = RV_PRESET_FAR_M
 RV_FAR_MAX_SPLAT_RADIUS_PX: int = 8
 # Surface-following splat footprint is capped at this multiple of the pixel's lateral footprint
@@ -37,6 +44,24 @@ ICE_FILL_RGB: tuple[int, int, int] = (120, 196, 240)
 RIBBON_FILL_ALPHA: float = 0.62
 RIBBON_EDGE_ALPHA: float = 0.95
 RIBBON_WIDTH_M: float = 1.8
+# ansr42 planner ribbon, sampled from its panel (near RGB ~(102,171,91), far ~(73,115,46)).
+GREEN_FILL_RGB: tuple[int, int, int] = (104, 172, 90)
+GREEN_EDGE_RGB: tuple[int, int, int] = (150, 214, 130)
+GREEN_GLOW_RGB: tuple[int, int, int] = (120, 200, 100)
+RIBBON_GREEN: str = "green"
+RIBBON_ICE: str = "ice"
+DEFAULT_RIBBON_STYLE: str = RIBBON_GREEN
+RIBBON_STYLES: dict[str, dict] = {
+    RIBBON_ICE: {"fill": ICE_FILL_RGB, "edge": ICE_EDGE_RGB, "glow_rgb": ICE_EDGE_RGB, "fill_alpha": RIBBON_FILL_ALPHA,
+                 "edge_alpha": RIBBON_EDGE_ALPHA, "width": RIBBON_WIDTH_M, "glow": 0.0, "fade": False},
+    RIBBON_GREEN: {"fill": GREEN_FILL_RGB, "edge": GREEN_EDGE_RGB, "glow_rgb": GREEN_GLOW_RGB, "fill_alpha": 0.85,
+                   "edge_alpha": 1.0, "width": 2.4, "glow": 0.55, "fade": True},
+}
+# Ribbon-only fade with chase depth (alpha 1 up to FADE_NEAR_M, FADE_FLOOR beyond FADE_FAR_M). Never to 0.
+RIBBON_FADE_NEAR_M: float = 20.0
+RIBBON_FADE_FAR_M: float = 120.0
+RIBBON_FADE_FLOOR: float = 0.12
+RIBBON_GLOW_RADIUS_FRAC: float = 1.0 / 60.0  # of image height
 RIBBON_LIFT_M: float = 0.03
 RIBBON_STEP_M: float = 0.2
 RIBBON_DEPTH_TOL_REL: float = 0.03
@@ -74,6 +99,71 @@ class SplatRender:
     label: np.ndarray | None
     point_count: int
     height_m: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class MergedCloud:
+    """Points merged from the rig cameras (ego frame), with the source camera of each point."""
+
+    pts: np.ndarray
+    cols: np.ndarray
+    foot: np.ndarray
+    labels: np.ndarray
+    cam_index: np.ndarray
+    used_cams: tuple[str, ...]
+
+
+def stale_transform(rot_i, pos_i, rot_j, pos_j, ref) -> tuple[np.ndarray, np.ndarray]:
+    """``(R, t)`` with ``rigid(p, R, t)``: origin-frame points seen at tick j -> origin frame of tick i.
+
+    ``rot_*`` rows are the ego axes (right, forward, up) in world, ``pos_*`` the recorded ref-node
+    positions, ``ref`` the ref node in the origin frame. Same as world = (p-ref)@rot_j+pos_j, then
+    back through tick i.
+    """
+    ri = np.asarray(rot_i, np.float64)
+    rj = np.asarray(rot_j, np.float64)
+    ref = np.asarray(ref, np.float64)
+    m = rj @ ri.T
+    t = ref - ref @ m + (np.asarray(pos_j, np.float64) - np.asarray(pos_i, np.float64)) @ ri.T
+    return m.T, t
+
+
+def merge_cameras(items, budget: int) -> MergedCloud:
+    """Merge (cam_id, SourceFrame, (R, t) | None) from the rig into one cloud.
+
+    Every valid pixel of every camera is kept; ego-body points are cut; ``(R, t)`` moves a stale
+    camera into the current ego frame. Only if the total exceeds ``budget`` is the cloud thinned,
+    by a uniform stride over the points (``budget_indices``), never by distance.
+    """
+    order = {c: k for k, c in enumerate(RV_FAR_RIG)}
+    for cid, _, _ in items:
+        if cid not in order:
+            raise ValueError(f"camera {cid!r} is not in the rig {RV_FAR_RIG}")
+    pts_l, col_l, foot_l, lab_l, idx_l, used = [], [], [], [], [], []
+    for cid, frame, tf in sorted(items, key=lambda it: order[it[0]]):
+        p, c, f = unproject_unbounded(frame)
+        lab = unproject_labels(frame) if frame.labels is not None else np.full(p.shape[0], -1, np.int32)
+        body = outside_ego_body(p)
+        p, c, f, lab = p[body], c[body], f[body], lab[body]
+        if tf is not None:
+            p = rigid(p, tf[0], tf[1])
+        if p.shape[0] == 0:
+            continue
+        pts_l.append(p)
+        col_l.append(c)
+        foot_l.append(f)
+        lab_l.append(lab)
+        idx_l.append(np.full(p.shape[0], order[cid], np.int8))
+        used.append(cid)
+    if not pts_l:
+        return MergedCloud(np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty((0,)), np.empty((0,), np.int32),
+                           np.empty((0,), np.int8), ())
+    pts = np.concatenate(pts_l)
+    keep = budget_indices(pts.shape[0], budget)
+    return MergedCloud(
+        pts[keep], np.concatenate(col_l)[keep], np.concatenate(foot_l)[keep],
+        np.concatenate(lab_l)[keep], np.concatenate(idx_l)[keep], tuple(used),
+    )
 
 
 def recorded_depth_to_m(depth_cm: np.ndarray, sensor_far_m: float) -> np.ndarray:
@@ -336,6 +426,23 @@ def ribbon_samples(
     return np.concatenate(out, axis=0)
 
 
+def _box_blur(a: np.ndarray, r: int) -> np.ndarray:
+    """Separable box blur of radius ``r`` (zero outside), float32 in, float32 out."""
+    if r < 1:
+        return a.astype(np.float32)
+    out = a.astype(np.float64)
+    k = 2 * r + 1
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (r + 1, r)
+        cs = np.cumsum(np.pad(out, pad), axis=axis)
+        n = out.shape[axis]
+        hi = np.take(cs, np.arange(k, k + n), axis=axis)
+        lo = np.take(cs, np.arange(0, n), axis=axis)
+        out = (hi - lo) / k
+    return out.astype(np.float32)
+
+
 def render_ribbon_layer(
     track: np.ndarray,
     chase: CameraPose,
@@ -343,22 +450,30 @@ def render_ribbon_layer(
     scene_observed: np.ndarray,
     *,
     scene_height_m: np.ndarray | None = None,
-    width_m: float = RIBBON_WIDTH_M,
+    width_m: float | None = None,
+    style: str = DEFAULT_RIBBON_STYLE,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Ice-blue ribbon layer: (rgb uint8, alpha float32, depth float32), depth-tested vs the scene.
+    """Ribbon layer: (rgb uint8, alpha float32, core depth float32), depth-tested vs the scene.
 
-    A ribbon pixel is hidden where an observed scene splat is clearly nearer (a car, a wall). With
-    ``scene_height_m`` (``SplatRender.height_m``) that splat must also stand at least
-    ``RIBBON_OCCLUDER_MIN_HEIGHT_M`` above the ribbon there, so the road under the ribbon never hides it.
+    ``style`` ``green`` (default) is the ansr42 planner-ribbon look: a solid band with a glow, its
+    alpha fading with chase depth (floor ``RIBBON_FADE_FLOOR``, never hidden). ``ice`` is the GVD
+    ice-blue band (no glow, no fade). A ribbon pixel is hidden where an observed scene splat is
+    clearly nearer (a car, a wall); with ``scene_height_m`` (``SplatRender.height_m``) that splat
+    must also stand at least ``RIBBON_OCCLUDER_MIN_HEIGHT_M`` above the ribbon there, so the road
+    under the ribbon never hides it. The returned depth is non-zero only on the ribbon core, so
+    ``depth > 0`` is the core mask and alpha outside it is glow.
     """
+    if style not in RIBBON_STYLES:
+        raise ValueError(f"unknown ribbon style {style!r}; expected one of {sorted(RIBBON_STYLES)}")
+    st = RIBBON_STYLES[style]
     h, w = int(chase.height), int(chase.width)
-    geo = ribbon_samples(track, width_m=width_m)
+    geo = ribbon_samples(track, width_m=float(st["width"] if width_m is None else width_m))
     rgb = np.zeros((h, w, 3), np.uint8)
     alpha = np.zeros((h, w), np.float32)
     depth = np.zeros((h, w), np.float32)
     if geo.shape[0] == 0:
         return rgb, alpha, depth
-    cols = np.tile(np.asarray(ICE_FILL_RGB, np.uint8), (geo.shape[0], 1))
+    cols = np.tile(np.asarray(st["fill"], np.uint8), (geo.shape[0], 1))
     r = render_splats(geo, cols, np.full(geo.shape[0], RIBBON_STEP_M * 1.5), chase)
     sd = np.asarray(scene_depth, np.float64)
     so = np.asarray(scene_observed, bool)
@@ -372,11 +487,24 @@ def render_ribbon_layer(
     pad = np.pad(vis, 1, constant_values=False)
     interior = pad[:-2, 1:-1] & pad[2:, 1:-1] & pad[1:-1, :-2] & pad[1:-1, 2:]
     edge = vis & ~interior
-    rgb[vis] = np.asarray(ICE_FILL_RGB, np.uint8)
-    rgb[edge] = np.asarray(ICE_EDGE_RGB, np.uint8)
-    alpha[vis] = RIBBON_FILL_ALPHA
-    alpha[edge] = RIBBON_EDGE_ALPHA
+    fade = np.ones((h, w), np.float32)
+    if st["fade"]:
+        span = RIBBON_FADE_FAR_M - RIBBON_FADE_NEAR_M
+        fade = np.clip(1.0 - (r.depth_m - RIBBON_FADE_NEAR_M) / span, RIBBON_FADE_FLOOR, 1.0).astype(np.float32)
+    rgb[vis] = np.asarray(st["fill"], np.uint8)
+    rgb[edge] = np.asarray(st["edge"], np.uint8)
+    alpha[vis] = np.float32(st["fill_alpha"])
+    alpha[edge] = np.float32(st["edge_alpha"])
+    alpha[vis] *= fade[vis]
     depth[vis] = r.depth_m[vis]
+    glow = float(st["glow"])
+    if glow > 0.0:
+        radius = max(2, int(round(h * RIBBON_GLOW_RADIUS_FRAC)))
+        halo = _box_blur(_box_blur(np.where(vis, fade, 0.0).astype(np.float32), radius), radius)
+        g_alpha = (glow * np.clip(halo * 2.0, 0.0, 1.0)).astype(np.float32)
+        outside = ~vis & (g_alpha > 0.01)
+        rgb[outside] = np.asarray(st["glow_rgb"], np.uint8)
+        alpha[outside] = g_alpha[outside]
     return rgb, alpha, depth
 
 

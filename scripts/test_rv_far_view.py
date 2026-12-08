@@ -537,7 +537,7 @@ def check_all_eight_cams_in_render_path() -> None:
     counts = np.bincount(small.cam_index, minlength=8)
     assert counts.min() >= 3 and counts.max() <= 7, counts
     far_share = float((np.linalg.norm(small.pts[:, :2], axis=1) > 150).mean())
-    assert abs(far_share - 60.0 / 80.0) <= 0.15, far_share
+    assert abs(far_share - 48.0 / 80.0) <= 0.15, far_share
 
 
 def check_stale_transform() -> None:

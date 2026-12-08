@@ -2,23 +2,24 @@
 """Offline far-chase Reality View preview from a recorded box clip (GT DEPTH PREVIEW, not live).
 
 Reads all 8 cameras (RGB + the recorder's sim planar depth + sim sem) of a ``collect_scene_lanes``
-clip, unprojects every returned pixel (no distance limit: only the sensor's no-return sentinel,
-sky and the ego body are skipped), motion-compensates slower cameras into the current ego frame
-with the recorded state pose, and renders the ``far`` chase preset with the ego mesh and an
-ice-blue ribbon along the recorded future ego track (next 10 s; a recording, not a planner).
+clip and unprojects EVERY returned pixel (stride 1; no distance limit: only the sensor's no-return
+sentinel, sky class and the ego body are skipped). Slower cameras use their latest frame and are
+motion-compensated into the current ego frame with the recorded state pose. The ``far`` chase preset
+is rendered with the ego mesh and a ribbon along the recorded future ego track (next 10 s; a
+recording, not a planner). The ribbon is the ansr42 planner-ribbon look (solid glowing green band that
+fades with distance) by default; ``--ribbon ice`` selects GVD ice-blue.
 
-Sim depth and sem are ground truth: this tool is offline only, labels every frame
-"GT DEPTH PREVIEW", and is not part of any live path. Live RV stays the placeholder until a
-depth head is exported (docs/specs/reality_view_3dgs.md step 0).
+Style is ``photo`` (camera pixel colours). Sim depth and sem are ground truth: this tool is offline
+only, labels every frame "GT DEPTH PREVIEW", and is not part of any live path. Live RV stays the
+placeholder until a depth head is exported (docs/specs/reality_view_3dgs.md step 0).
 
   python3 scripts/rv_far_preview.py --clip <clip dir> --out <dir> --start 600 --frames 100 \
-      --stills 0,50,99 --mask all --fps 10
+      --stills 0,50,99 --mask all --fps 10 [--ribbon green|ice] [--ribbon-check]
 """
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import subprocess
 import sys
 import time
@@ -39,14 +40,15 @@ from python.viz.reality_view_c import (  # noqa: E402
     CameraPose,
     chase_pose_preset,
 )
-from python.viz.rv_ego_model import load_ego_mesh, render_ego_layer, composite  # noqa: E402
+from python.viz.rv_ego_model import composite, load_ego_mesh, render_ego_layer  # noqa: E402
 
-RIG = ("narrow", "main", "wide", "pillarL", "pillarR", "repeatL", "repeatR", "rear")
+RIG = F.RV_FAR_RIG
+STYLE = "photo"
 RIBBON_HORIZON_S = 10.0
 MAX_STALE_S = 3.0
 NOSE_Y_M = 2.4
-STRIDE = 2
-POINT_BUDGET = 2_000_000
+STRIDE = 1  # every pixel; a stride would drop pixels while the budget below is unused
+POINT_BUDGET = 2_000_000  # uniform per-point thinning only if the merged cloud exceeds this (never by distance)
 
 
 def sem_ids(clip: Path) -> dict[str, int]:
@@ -66,7 +68,8 @@ def ego_rot(d, u) -> np.ndarray:
 
 class Clip:
     def __init__(self, clip: Path):
-        self.dir = clip
+        self.dir = Path(clip)
+        clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
         if [r["i"] for r in self.rows] != list(range(len(self.rows))):
             raise ValueError("state.jsonl rows are not 0..N-1 in order")
@@ -117,9 +120,15 @@ def road_classes(sem: dict[str, int]) -> set[int]:
     return {sem[n] for n in names if n in sem}
 
 
+def make_chase(width: int, height: int) -> CameraPose:
+    """The far chase preset ((0,-14,7), pitch -11, vfov 50; far plane 1e6 m)."""
+    return chase_pose_preset("far", width, height)
+
+
 def gather(clip: Clip, i: int, mask_mode: str, road: set[int]):
-    pts_l, col_l, foot_l, lab_l, used = [], [], [], [], {}
+    """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks})."""
     sky = clip.sem.get("SKY", -999)
+    items, used = [], {}
     for cid in RIG:
         js = [j for j in clip.avail[cid] if j <= i]
         if not js:
@@ -138,23 +147,10 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int]):
             keep &= np.isin(sem, list(road))
         view = F.SourceFrame(cam=clip.source_pose(cid), rgb=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), depth_m=depth,
                              keep_mask=keep, stride=STRIDE, labels=sem)
-        p, c, f = F.unproject_unbounded(view)
-        lab = F.unproject_labels(view)
-        body = F.outside_ego_body(p)
-        p, c, f, lab = p[body], c[body], f[body], lab[body]
-        if j != i:
-            p = clip.to_origin(clip.to_world(p, j), i)
-        pts_l.append(p)
-        col_l.append(c)
-        foot_l.append(f)
-        lab_l.append(lab)
+        tf = None if j == i else F.stale_transform(clip.rot[i], clip.pos[i], clip.rot[j], clip.pos[j], clip.ref)
+        items.append((cid, view, tf))
         used[cid] = int(i - j)
-    pts = np.concatenate(pts_l)
-    cols = np.concatenate(col_l)
-    foot = np.concatenate(foot_l)
-    labs = np.concatenate(lab_l)
-    keep = F.budget_indices(pts.shape[0], POINT_BUDGET)
-    return pts[keep], cols[keep], foot[keep], labs[keep], used
+    return F.merge_cameras(items, POINT_BUDGET), used
 
 
 def future_track(clip: Clip, i: int) -> np.ndarray:
@@ -176,6 +172,41 @@ def future_track(clip: Clip, i: int) -> np.ndarray:
     return tr
 
 
+def project_ribbon(cam: CameraPose, track: np.ndarray, style: str):
+    """Ribbon ground samples in the source camera's image: (u, v) ints and the in-image mask."""
+    geo = F.ribbon_samples(track, width_m=float(F.RIBBON_STYLES[style]["width"]))
+    if geo.shape[0] == 0:
+        return np.empty(0, int), np.empty(0, int), np.empty(0, bool)
+    c = (geo - np.asarray(cam.pos)) @ cam.rotation_matrix().T
+    ok = c[:, 2] > 0.1
+    z = np.where(ok, c[:, 2], 1.0)
+    u = np.floor(cam.cx + cam.fx * c[:, 0] / z).astype(int)
+    v = np.floor(cam.cy - cam.fy * c[:, 1] / z).astype(int)
+    ok &= (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
+    return u, v, ok
+
+
+def ribbon_road_fraction(cam: CameraPose, track: np.ndarray, sem: np.ndarray, road: set[int], style: str = "green"):
+    """(ribbon samples inside the image, fraction of them on road-class sem pixels) in one source camera."""
+    u, v, ok = project_ribbon(cam, track, style)
+    n = int(ok.sum())
+    if n == 0:
+        return 0, float("nan")
+    return n, float(np.isin(np.asarray(sem)[v[ok], u[ok]], list(road)).mean())
+
+
+def draw_ribbon_overlay(img_rgb: np.ndarray, cam: CameraPose, track: np.ndarray, style: str = "green") -> np.ndarray:
+    """Paint the ribbon (opaque dots, blended 75%) into a source-camera RGB image, in place."""
+    u, v, ok = project_ribbon(cam, track, style)
+    layer = np.zeros(img_rgb.shape[:2], np.uint8)
+    for uu, vv in zip(u[ok], v[ok]):
+        cv2.circle(layer, (int(uu), int(vv)), 2, 255, -1)
+    m = layer > 0
+    color = np.asarray(F.RIBBON_STYLES[style]["fill"], np.float32)
+    img_rgb[m] = np.clip(img_rgb[m].astype(np.float32) * 0.25 + color * 0.75, 0, 255).astype(np.uint8)
+    return img_rgb
+
+
 def hud(img: np.ndarray, lines_tl, line_tr, lines_bl) -> None:
     h, w = img.shape[:2]
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -191,7 +222,73 @@ def hud(img: np.ndarray, lines_tl, line_tr, lines_bl) -> None:
         cv2.putText(img, t, (14, h - 14 - 20 * (len(lines_bl) - 1 - k)), font, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
 
 
-def main() -> None:
+def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str, road: set[int],
+                ribbon_style: str, playback: float):
+    """One preview frame: (RGB uint8 image, metrics dict)."""
+    t0 = time.time()
+    cloud, used = gather(clip, i, mask_mode, road)
+    pts = cloud.pts
+    sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+    img = sc.rgb.copy()
+    tr = future_track(clip, i)
+    rrgb, ralpha, rdepth = F.render_ribbon_layer(tr, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m,
+                                                 style=ribbon_style)
+    F.composite_ribbon(img, rrgb, ralpha)
+    if ego_layer is not None:
+        composite(img, ego_layer)
+    core = rdepth > 0
+    on_obs = core & sc.observed
+    on_road = on_obs & np.isin(sc.label, list(road))
+    dist = np.linalg.norm(pts[:, :2], axis=1) if pts.shape[0] else np.zeros(1)
+    spd = float(clip.rows[i]["ego"]["speed_mps"])
+    n_core = int(core.sum())
+    m = {
+        "i": i, "t_s": round(float(clip.t[i] - clip.t[0]), 3), "points": int(pts.shape[0]),
+        "rendered_points": sc.point_count, "max_point_dist_m": round(float(dist.max()), 1),
+        "points_over_150m": int((dist > 150).sum()), "points_over_300m": int((dist > 300).sum()),
+        "cams": used, "ribbon_core_px": n_core, "ribbon_on_observed_px": int(on_obs.sum()),
+        "ribbon_unobserved_frac": round(1.0 - float(on_obs.sum()) / max(n_core, 1), 4) if n_core else 0.0,
+        "ribbon_on_road_frac_of_observed": round(float(on_road.sum()) / max(int(on_obs.sum()), 1), 4),
+        "ribbon_len_m": round(float(np.sum(np.linalg.norm(np.diff(tr[:, :2], axis=0), axis=1))) if len(tr) > 1 else 0.0, 1),
+        "rgb_finite": bool(np.isfinite(sc.depth_m).all()), "speed_mps": round(spd, 2),
+        "style": STYLE, "ribbon_style": ribbon_style, "render_s": None,
+    }
+    hud(
+        img,
+        [f"REALITY VIEW  far chase {FAR_CHASE_POS_M} m  pitch {FAR_CHASE_PITCH_DEG:g}  vfov {FAR_CHASE_FOV_V_DEG:g}",
+         f"{spd * 2.23694:4.0f} mph   {clip.dir.name}  tick {i}"],
+        "GT DEPTH PREVIEW (sim depth) - offline, not live",
+        [f"{len(used)} cams  {pts.shape[0]:,} pts  farthest {m['max_point_dist_m']:.0f} m  >150 m: {m['points_over_150m']:,}  no distance limit  mask: {'road only' if mask_mode == 'road' else 'all but sky'}",
+         f"ribbon = recorded future ego path (next {RIBBON_HORIZON_S:g} s), not a planner   playback x{playback:.1f}"],
+    )
+    m["render_s"] = round(time.time() - t0, 2)
+    return img, m
+
+
+def ribbon_check_image(clip: Clip, i: int, road: set[int], style: str):
+    """Ribbon painted into the fresh windshield cams + per-cam road-class fraction (vs sim sem)."""
+    tr = future_track(clip, i)
+    panels, fr = [], {}
+    for cid in ("narrow", "main", "wide"):
+        if i not in clip.avail[cid]:
+            continue
+        cam = clip.source_pose(cid)
+        sem = cv2.imread(str(clip.frame_file(cid, i, "_sem")), cv2.IMREAD_UNCHANGED)
+        n, frac = ribbon_road_fraction(cam, tr, sem, road, style)
+        fr[cid] = {"samples_in_image": n, "on_road_frac": None if n == 0 else round(frac, 4)}
+        rgb = cv2.cvtColor(cv2.imread(str(clip.frame_file(cid, i)), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+        draw_ribbon_overlay(rgb, cam, tr, style)
+        cv2.putText(rgb, f"{cid} tick {i}: ribbon on road px {fr[cid]['on_road_frac']} (n={n})", (6, 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        panels.append(rgb)
+    if not panels:
+        return None, fr
+    hmax = max(p.shape[0] for p in panels)
+    panels = [np.pad(p, ((0, hmax - p.shape[0]), (0, 0), (0, 0))) for p in panels]
+    return np.hstack(panels), fr
+
+
+def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--clip", required=True)
     ap.add_argument("--out", required=True)
@@ -199,15 +296,20 @@ def main() -> None:
     ap.add_argument("--frames", type=int, default=100)
     ap.add_argument("--stills", default="0")
     ap.add_argument("--mask", choices=("all", "road"), default="all")
+    ap.add_argument("--ribbon", choices=tuple(F.RIBBON_STYLES), default=F.DEFAULT_RIBBON_STYLE)
+    ap.add_argument("--ribbon-check", action="store_true", help="write ribbon-in-source-cam overlays for the stills")
     ap.add_argument("--fps", type=float, default=10.0)
     ap.add_argument("--width", type=int, default=960)
     ap.add_argument("--height", type=int, default=540)
-    a = ap.parse_args()
+    return ap.parse_args(argv)
 
+
+def main(argv=None) -> None:
+    a = parse_args(argv)
     clip = Clip(Path(a.clip))
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
-    chase = chase_pose_preset("far", a.width, a.height)
+    chase = make_chase(a.width, a.height)
     mesh = load_ego_mesh()
     ego_layer = render_ego_layer(mesh, chase) if mesh is not None else None
     road = road_classes(clip.sem)
@@ -215,51 +317,27 @@ def main() -> None:
     end = min(len(clip.rows), a.start + a.frames)
     drive_s = clip.t[end - 1] - clip.t[a.start]
     playback = drive_s / max((end - a.start) / a.fps, 1e-9)
-    metrics = []
+    metrics, checks = [], {}
     for n, i in enumerate(range(a.start, end)):
-        t0 = time.time()
-        pts, cols, foot, labs, used = gather(clip, i, a.mask, road)
-        sc = F.render_splats(pts, cols, foot, chase, labels=labs)
-        img = sc.rgb.copy()
-        tr = future_track(clip, i)
-        rrgb, ralpha, _ = F.render_ribbon_layer(tr, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m)
-        F.composite_ribbon(img, rrgb, ralpha)
-        if ego_layer is not None:
-            composite(img, ego_layer)
-        on = ralpha > 0
-        on_obs = on & sc.observed
-        on_road = on_obs & np.isin(sc.label, list(road))
-        dist = np.linalg.norm(pts[:, :2], axis=1)
-        spd = float(clip.rows[i]["ego"]["speed_mps"])
-        m = {
-            "i": i, "t_s": round(float(clip.t[i] - clip.t[0]), 3), "points": int(pts.shape[0]),
-            "rendered_points": sc.point_count, "max_point_dist_m": round(float(dist.max()), 1),
-            "points_over_150m": int((dist > 150).sum()), "points_over_300m": int((dist > 300).sum()),
-            "cams": used, "ribbon_px": int(on.sum()), "ribbon_on_observed_px": int(on_obs.sum()),
-            "ribbon_on_road_frac_of_observed": round(float(on_road.sum()) / max(int(on_obs.sum()), 1), 4),
-            "ribbon_len_m": round(float(np.sum(np.linalg.norm(np.diff(tr[:, :2], axis=0), axis=1))) if len(tr) > 1 else 0.0, 1),
-            "rgb_finite": bool(np.isfinite(sc.depth_m).all()), "speed_mps": round(spd, 2),
-            "render_s": None,
-        }
-        hud(
-            img,
-            [f"REALITY VIEW  far chase {FAR_CHASE_POS_M} m  pitch {FAR_CHASE_PITCH_DEG:g}  vfov {FAR_CHASE_FOV_V_DEG:g}",
-             f"{spd * 2.23694:4.0f} mph   {clip.dir.name}  tick {i}"],
-            "GT DEPTH PREVIEW (sim depth) - offline, not live",
-            [f"{len(used)} cams  {pts.shape[0]:,} pts  farthest {m['max_point_dist_m']:.0f} m  >150 m: {m['points_over_150m']:,}  no distance limit  mask: {'road only' if a.mask == 'road' else 'all but sky'}",
-             f"ribbon = recorded future ego path (next {RIBBON_HORIZON_S:g} s), not a planner   playback x{playback:.1f}"],
-        )
+        img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback)
         cv2.imwrite(str(out / "frames" / f"{n:04d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
         if n in stills:
             cv2.imwrite(str(out / f"still_tick{i:05d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
-        m["render_s"] = round(time.time() - t0, 2)
+            if a.ribbon_check:
+                panel, fr = ribbon_check_image(clip, i, road, a.ribbon)
+                if panel is not None:
+                    cv2.imwrite(str(out / f"ribbon_check_tick{i:05d}.jpg"), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR),
+                                [cv2.IMWRITE_JPEG_QUALITY, 90])
+                checks[str(i)] = fr
         metrics.append(m)
         print(json.dumps(m), flush=True)
     (out / "metrics.json").write_text(json.dumps({
-        "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "fps": a.fps,
+        "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
+        "ribbon_style": a.ribbon, "fps": a.fps, "stride": STRIDE, "point_budget": POINT_BUDGET,
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),
         "ref_source": clip.ref_src, "chase": {"pos": FAR_CHASE_POS_M, "pitch": FAR_CHASE_PITCH_DEG, "vfov": FAR_CHASE_FOV_V_DEG,
-                                              "far_m": chase.far_m}, "frames": metrics}, indent=1))
+                                              "far_m": chase.far_m},
+        "ribbon_vs_sem_in_source_cams": checks, "frames": metrics}, indent=1))
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(a.fps), "-i", str(out / "frames" / "%04d.png"),
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", str(out / "rv_far.mp4")], check=True)
     print("wrote", out / "rv_far.mp4")

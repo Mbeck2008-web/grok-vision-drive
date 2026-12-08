@@ -112,7 +112,7 @@ def main() -> None:
         clip_dir = build_clip(tmp)
         clip = P.Clip(clip_dir)
         road = P.road_classes(clip.sem)
-        i = 11
+        i = 3  # ticks 3..11 give a 8 m recorded path ahead; side cams are 1-3 ticks stale
 
         # D1 / D2 / D3
         assert tuple(P.RIG) == tuple(F.RV_FAR_RIG) and len(P.RIG) == 8
@@ -133,7 +133,7 @@ def main() -> None:
         assert np.isin(cloud_r.labels, [ASPHALT]).all()
         assert not np.any(cloud.labels == SKY)
 
-        # D4 stale cameras are motion compensated by the recorded pose (ego moved +1 m/tick along +y)
+        # D4 stale cameras are motion compensated by the recorded pose (ego moves +1 m/tick along +y)
         for cid, lag in used.items():
             k = F.RV_FAR_RIG.index(cid)
             j = i - lag
@@ -161,11 +161,11 @@ def main() -> None:
         assert 0.0 <= m["ribbon_unobserved_frac"] <= 1.0 and m["rgb_finite"]
         assert m["ribbon_len_m"] > 0
         out = tmp / "out"
-        P.main(["--clip", str(clip_dir), "--out", str(out), "--start", "8", "--frames", "2", "--stills", "0,1",
+        P.main(["--clip", str(clip_dir), "--out", str(out), "--start", "2", "--frames", "2", "--stills", "0,1",
                 "--fps", "10", "--width", "320", "--height", "180", "--ribbon-check"])
         metrics = json.loads((out / "metrics.json").read_text())
         assert metrics["style"] == "photo" and metrics["ribbon_style"] == "green" and len(metrics["frames"]) == 2
-        assert (out / "frames" / "0000.png").is_file() and (out / "still_tick00008.png").is_file()
+        assert (out / "frames" / "0000.png").is_file() and (out / "still_tick00002.png").is_file()
         assert list(out.glob("ribbon_check_tick*.jpg")), "ribbon check overlays written for stills"
         if shutil.which("ffmpeg"):
             assert (out / "rv_far.mp4").stat().st_size > 1000

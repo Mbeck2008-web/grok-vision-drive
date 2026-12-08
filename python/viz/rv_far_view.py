@@ -27,6 +27,9 @@ from python.viz.reality_view_c import RV_PRESET_FAR_M, UNKNOWN_RGB, CameraPose
 RV_FAR_LIVE_ENABLED: bool = False
 RV_FAR_UNBOUNDED_M: float = RV_PRESET_FAR_M
 RV_FAR_MAX_SPLAT_RADIUS_PX: int = 8
+# Surface-following splat footprint is capped at this multiple of the pixel's lateral footprint
+# (d / f): enough to close grazing-angle road gaps without turning foliage edges into big blocks.
+RV_FAR_FOOT_MAX_STRETCH: float = 6.0
 
 # GVD ice-blue (stage.py ICE_HI is BGR (248, 238, 214) -> RGB (214, 238, 248)).
 ICE_EDGE_RGB: tuple[int, int, int] = (214, 238, 248)
@@ -180,6 +183,7 @@ def unproject_unbounded(view: SourceFrame) -> tuple[np.ndarray, np.ndarray, np.n
         with np.errstate(invalid="ignore"):
             step = np.fmin(fwd, bwd)
             foot = np.where(np.isfinite(step), np.fmax(foot, step), foot)
+    foot = np.fmin(foot, lateral * RV_FAR_FOOT_MAX_STRETCH)
     gys, gxs = ys // s, xs // s
     return grid_pts[gys, gxs], rgb[ys, xs].astype(np.uint8), foot[gys, gxs]
 

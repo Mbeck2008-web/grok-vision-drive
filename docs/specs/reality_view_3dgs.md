@@ -346,6 +346,22 @@ Desktop-IQU45. Tests for 4 and 7 are written first and skip (or assert
    C-from-GT passed. If step 0 is still a no-go, nothing graduates live.
    If isolation (step 3 or 7) failed, Reality View stays a placeholder.
 
+## Far chase preset and far view (offline, 2026-12-07)
+Michael's target look is the ansr42 "realism view" (camera-pixel splats, ego from behind, flat
+ribbon on the road), "just a lot farther away", with **no distance limit**: draw everything the
+cameras see, out to the full depth they see, from all 8 cameras.
+- Presets: `reality_view_c.RV_CHASE_PRESETS` = `near` (0, −4, 2.6) −12° vfov 60, `default`
+  (0, −8, 4) −20° vfov 60, `far` (0, −14, 7) **−11°** vfov 50 (ego in the lower third, horizon at
+  ~0.29 H; −24° would aim at the car and cut the far road). All presets use a far plane of 1e6 m.
+  `chase_pose_default` is unchanged.
+- `python/viz/rv_far_view.py`: unbounded unprojection (pixels dropped only for non-finite / ≤ 0
+  depth or the caller's keep mask; the clip decoder maps the sensor no-return sentinel to NaN),
+  surface-following square splats, ego-body cut, depth-tested ice-blue ribbon. A point budget is a
+  uniform per-pixel stride, never a distance cut.
+- `scripts/rv_far_preview.py`: offline GT DEPTH PREVIEW from box clips (sim depth + sem, labelled
+  on every frame). Live stays the placeholder (`RV_FAR_LIVE_ENABLED = False`) until step 0.
+- Tests: `scripts/test_rv_far_view.py` (AC1–AC7 in the module docstring).
+
 ## Step 8 quality rubric (proposed, unmeasured)
 
 Numeric gates in `check_useful_view_metrics` (C-from-GT) and

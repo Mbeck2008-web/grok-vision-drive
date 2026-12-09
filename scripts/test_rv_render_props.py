@@ -330,9 +330,14 @@ def _build_props() -> list:
         assert same(c, fr.rgb[valid]), "colour/point misaligned"
         lab = F.unproject_labels(fr)
         assert same(lab, fr.labels[valid]), "label/point misaligned"
-        if n:  # round trip: the camera-frame z of every point is its depth
+        if n:  # round trip: the camera-frame z of every point is its depth, and it reprojects to its own pixel centre
             z = (p - np.asarray(fr.cam.pos)) @ fr.cam.rotation_matrix().T
             assert np.allclose(z[:, 2], d[valid], rtol=1e-9, atol=1e-12 * (1.0 + np.abs(p).max() + np.abs(fr.cam.pos).max()))
+            ys, xs = np.nonzero(valid)
+            mid = (d[valid] >= 1e-3) & (d[valid] <= 1e6)  # beyond that, pos + d*k loses the pixel in float64
+            u = fr.cam.cx + fr.cam.fx * z[:, 0] / z[:, 2]
+            v = fr.cam.cy - fr.cam.fy * z[:, 1] / z[:, 2]
+            assert np.allclose(u[mid], xs[mid] + 0.5, atol=1e-6) and np.allclose(v[mid], ys[mid] + 0.5, atol=1e-6), "pixel centre"
         (p2, c2, f2), _ = quiet(F.unproject_unbounded, fr)
         assert same(p, p2) and same(c, c2) and same(f, f2), "not deterministic"
         assert same(fr.rgb, snap[0]) and same(fr.depth_m, snap[1]), "input mutated"
@@ -663,6 +668,159 @@ def _build_props() -> list:
         assert same(out[~filled], before[~filled])
         layer2, _ = quiet(F.render_memory, pts, rgb, foot, age, chase, obs, dil)
         assert same_obj(layer, layer2)
+
+    # --- pixel-anchored oracles (points are built from chase pixels, so frustum edges are exercised) ---
+    @st.composite
+    def pixel_points(draw, chase):
+        """World points that project to chase pixel centres (u, v in -2..w+1, so edge pixels and just-outside ones occur)."""
+        n = draw(st.integers(0, 40))
+        w, h = chase.width, chase.height
+        us = np.array(draw(st.lists(st.integers(-2, w + 1), min_size=n, max_size=n)), np.float64).reshape(n)
+        vs = np.array(draw(st.lists(st.integers(-2, h + 1), min_size=n, max_size=n)), np.float64).reshape(n)
+        zs = np.array(draw(st.lists(st.one_of(st.floats(0.5, 50.0), st.sampled_from([0.04, 0.06, 1e3])), min_size=n, max_size=n)),
+                      np.float64).reshape(n)
+        cam = np.stack([(us + 0.5 - chase.cx) / chase.fx * zs, -(vs + 0.5 - chase.cy) / chase.fy * zs, zs], axis=1)
+        pts = np.asarray(chase.pos) + cam @ chase.rotation_matrix()
+        return pts, us.astype(np.int64), vs.astype(np.int64), zs
+
+    @add
+    @SETTINGS(100)
+    @given(chase=chase_cams(24), data=st.data())
+    def prop_render_splats_pixel_oracle(chase, data):
+        """Points built on pixel centres land exactly there: in-frame iff 0<=u<w, 0<=v<h and near<z<=far; nearest wins."""
+        pts, us, vs, zs = data.draw(pixel_points(chase))
+        cols = data.draw(hnp.arrays(np.uint8, (len(pts), 3)))
+        labels = data.draw(hnp.arrays(np.int32, (len(pts),)))
+        res, _ = quiet(F.render_splats, pts, cols, np.zeros(len(pts)), chase, labels=labels)
+        best: dict[tuple[int, int], int] = {}
+        n_in = 0
+        for i in range(len(pts)):
+            z = zs[i]
+            if abs(z - chase.near_m) < 1e-6 or abs(z - chase.far_m) < 1e-6 * max(1.0, z):
+                assume(False)
+            if not (chase.near_m < z <= chase.far_m and 0 <= us[i] < chase.width and 0 <= vs[i] < chase.height):
+                continue
+            n_in += 1
+            k = (int(vs[i]), int(us[i]))
+            if k not in best or z < zs[best[k]] or (z == zs[best[k]] and i > best[k]):
+                best[k] = i
+            elif abs(z - zs[best[k]]) <= 1e-9 * max(1.0, z) and z != zs[best[k]]:
+                assume(False)
+        assert res.point_count == n_in
+        assert int(res.observed.sum()) == len(best)
+        for (v, u), i in best.items():
+            assert res.observed[v, u] and (res.rgb[v, u] == cols[i]).all() and res.label[v, u] == labels[i]
+            assert abs(float(res.depth_m[v, u]) - zs[i]) <= 1e-6 * max(1.0, zs[i])
+
+    @add
+    @SETTINGS(80)
+    @given(chase=chase_cams(24), dil=st.sampled_from([0, 2]), data=st.data())
+    def prop_render_memory_equals_splats_on_unobserved(chase, dil, data):
+        """render_memory == render_splats of exactly the points whose pixel is within ``dil`` of an unobserved pixel."""
+        pts, us, vs, zs = data.draw(pixel_points(chase))
+        n = len(pts)
+        rgb = data.draw(hnp.arrays(np.uint8, (n, 3)))
+        foot = data.draw(hnp.arrays(np.float64, (n,), elements=st.floats(0.0, 1.0)))
+        age = data.draw(hnp.arrays(np.float64, (n,), elements=st.floats(-50.0, 50.0)))
+        obs = data.draw(hnp.arrays(np.bool_, (chase.height, chase.width)))
+        for z in zs:
+            if abs(z - chase.near_m) < 1e-6 or abs(z - chase.far_m) < 1e-6 * max(1.0, z):
+                assume(False)
+        layer, _ = quiet(F.render_memory, pts, rgb, foot, age, chase, obs, dil)
+        h, w = chase.height, chase.width
+        sel = []
+        for i in range(n):
+            if chase.near_m < zs[i] <= chase.far_m and 0 <= us[i] < w and 0 <= vs[i] < h:
+                v0, v1, u0, u1 = max(0, vs[i] - dil), min(h, vs[i] + dil + 1), max(0, us[i] - dil), min(w, us[i] + dil + 1)
+                if (~obs[v0:v1, u0:u1]).any():  # a pixel within dil (Chebyshev) is unobserved
+                    sel.append(i)
+        sel = np.array(sel, np.int64)
+        want, _ = quiet(F.render_splats, pts[sel], rgb[sel], np.maximum(foot[sel], F.MEMORY_FOOT_VOXEL_FACTOR * F.MEMORY_VOXEL_M), chase,
+                        labels=np.rint(age[sel] * 1000.0).astype(np.int32))
+        assert same_obj(layer, want), "render_memory is not splats of the near-unobserved memory points"
+
+    @add
+    @SETTINGS(60)
+    @given(chase=chase_cams(30), radius=st.sampled_from([1.0, 25.0, 300.0]), gz=st.sampled_from([0.0, -2.0, 1.5]),
+           dk=st.sampled_from([0.0, 0.55, 1.0]), data=st.data())
+    def prop_shadow_oracle(chase, radius, gz, dk, data):
+        h, w = chase.height, chase.width
+        taken = data.draw(hnp.arrays(np.bool_, (h, w)))
+        img = data.draw(uint8_img(h, w))
+        col = np.array(data.draw(st.tuples(*[st.integers(0, 255)] * 3)), np.float64)
+        out, mask = F.shadow_fill(img, taken, chase, tuple(col), radius, gz, dk)
+        # independent geometry: ray through each pixel centre, ground-plane hit, horizontal distance from the ego origin
+        ys, xs = np.mgrid[0:h, 0:w].astype(np.float64)
+        d = ((xs + 0.5 - chase.cx) / chase.fx)[..., None] * np.asarray(chase.right) + (-(ys + 0.5 - chase.cy) / chase.fy)[..., None] * np.asarray(chase.up) + np.asarray(chase.fwd)
+        d /= np.linalg.norm(d, axis=-1, keepdims=True)
+        hit = d[..., 2] < -1e-6
+        t = np.where(hit, (gz - chase.pos[2]) / np.where(hit, d[..., 2], 1.0), 0.0)
+        gx, gy = chase.pos[0] + t * d[..., 0], chase.pos[1] + t * d[..., 1]
+        r = np.hypot(gx, gy)
+        alpha = np.where(hit, np.clip((radius - r) / (0.4 * radius), 0.0, 1.0), 0.0)
+        edge = np.abs(alpha - F.SHADOW_MIN_ALPHA) < 1e-9
+        want = ~taken & (alpha >= F.SHADOW_MIN_ALPHA)
+        assert (mask[~edge] == want[~edge]).all(), "shadow mask differs from the ground-plane geometry"
+        # default arguments are the documented constants
+        o3, m3 = F.shadow_fill(img, taken, chase, tuple(col), F.SHADOW_RADIUS_M, 0.0, F.SHADOW_DARKEN)
+        o4, m4 = F.shadow_fill(img, taken, chase, tuple(col))
+        assert same(o3, o4) and same(m3, m4), "shadow_fill defaults differ from SHADOW_RADIUS_M / ground_z=0 / SHADOW_DARKEN"
+        sel = mask & ~edge
+        if sel.any():  # the blend is a convex combination of the pixel and the darkened ground colour
+            lo = np.minimum(img[sel].astype(np.float64), col * dk) - 1.0
+            hi = np.maximum(img[sel].astype(np.float64), col * dk) + 1.0
+            assert ((out[sel] >= lo) & (out[sel] <= hi)).all()
+
+    @add
+    @SETTINGS(60)
+    @given(r1=st.integers(0, F.SKY_EL_BINS - 1), r2=st.integers(0, F.SKY_EL_BINS - 1), ca=st.tuples(*[st.integers(0, 255)] * 3),
+           cb=st.tuples(*[st.integers(0, 255)] * 3))
+    def prop_sky_two_bands(r1, r2, ca, cb):
+        """Sky samples at two elevation rows come back as those colours at the row centres; rows between blend between them."""
+        assume(abs(r1 - r2) >= 2)
+        binw = (F.SKY_EL_MAX_DEG - F.SKY_EL_MIN_DEG) / F.SKY_EL_BINS
+
+        def ring(row, col, n=F.SKY_MIN_SAMPLES):
+            el = math.radians(F.SKY_EL_MIN_DEG + (row + 0.5) * binw)
+            az = np.linspace(-math.pi + 0.01, math.pi - 0.01, n)
+            d = np.stack([np.cos(el) * np.sin(az), np.cos(el) * np.cos(az), np.full(n, math.sin(el))], axis=1)
+            return d, np.tile(np.asarray(col, np.uint8), (n, 1))
+
+        da, ra = ring(r1, ca)
+        db, rb = ring(r2, cb)
+        model = F.SkyModel.from_samples(np.concatenate([da, db]), np.concatenate([ra, rb]))
+        assert model.source == "camera"
+        got_a = model.colors(da[:1]).astype(int)[0]
+        got_b = model.colors(db[:1]).astype(int)[0]
+        assert (np.abs(got_a - np.asarray(ca)) <= 1).all() and (np.abs(got_b - np.asarray(cb)) <= 1).all(), (got_a, ca, got_b, cb)
+        lo, hi = np.minimum(ca, cb) - 1, np.maximum(ca, cb) + 1
+        mid_row = (r1 + r2) // 2
+        dm, _ = ring(mid_row, ca)
+        gm = model.colors(dm[:1]).astype(int)[0]
+        assert ((gm >= lo) & (gm <= hi)).all(), "interpolated sky left the [A, B] colour interval"
+
+    @add
+    @SETTINGS(60)
+    @given(src=source_cams(max_side=8), data=st.data(), black=st.booleans())
+    def prop_c_self_render_identity(src, data, black):
+        """Rendering a view from its own pose (radius 0) gives back every valid pixel exactly (observed, rgb, depth)."""
+        h, w = src.height, src.width
+        depth = data.draw(hnp.arrays(np.float32, (h, w), elements=depth_elem))
+        rgb = data.draw(black_img(h, w) if black else uint8_img(h, w))
+        mask = data.draw(st.one_of(st.none(), hnp.arrays(np.bool_, (h, w))))
+        view = C.DepthColorView(src, rgb, depth, mask)
+        chase = replace(src, cam_id="chase", near_m=src.near_m * 0.5, far_m=src.far_m * 2.0)
+        d = depth.astype(np.float64)
+        valid = np.isfinite(d) & (d > 0) & (d >= src.near_m) & (d <= src.far_m)
+        if mask is not None:
+            valid &= mask
+        # depths that fall within float noise of the chase clip planes or that are too small/large to survive
+        # the float64 round trip are skipped (the chase is the same camera, so only near/far differ)
+        assume(not (valid & ((d < 1e-3) | (d > 1e6))).any())
+        res, _ = quiet(C.render_chase_depth_billboards, [view], chase, billboard_radius_px=0)
+        assert (res.observed == valid).all(), "observed != valid pixels"
+        assert same(res.rgb[valid], rgb[valid]) and (res.depth_m[valid] > 0).all()
+        assert np.allclose(res.depth_m[valid].astype(np.float64), d[valid], rtol=1e-5)
 
     # --- rv_a_gen (path A): small sizes, python splat loop -----------------------------------
     @add

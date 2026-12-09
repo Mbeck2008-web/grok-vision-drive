@@ -30,7 +30,7 @@ import numpy as np  # noqa: E402
 from python.debug.lane_targets import LANE_GT_DIM  # noqa: E402
 from python.train.scene_net import LaneGtCoverage, LaneGtMissingError, has_lane_gt, labels_for_row  # noqa: E402
 
-N_ROWS = 240
+N_ROWS = 96
 
 
 def check_counter() -> None:

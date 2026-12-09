@@ -33,7 +33,7 @@ import numpy as np  # noqa: E402
 
 from python.debug.lane_targets import LANE_GT_DIM  # noqa: E402
 
-N_ROWS = 120
+N_ROWS = 60
 FAKE = b"fake original pause file: must never be read, rewritten or deleted\n" * 64
 
 

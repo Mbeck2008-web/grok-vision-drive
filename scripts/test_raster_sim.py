@@ -26,6 +26,7 @@ I17 Guards: bad dt, bad action index raise; NaN spawn raises.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
@@ -754,6 +755,230 @@ def check_real_fixture_and_clips() -> None:
     print(f"  real: 1461 drivable roads; clip_026 splits at 981/1247; clip_008 replay matches rows (t0={t0:.1f})")
 
 
+# ----------------------------------------------------------------------------- Skeptic rework (r2)
+def _road_state(road) -> dict:
+    """Snapshot of a RoadIndex: every array and scalar attribute, for 'index unchanged' checks."""
+    out = {}
+    for k, v in vars(road).items():
+        out[k] = v.copy() if isinstance(v, np.ndarray) else v
+    return out
+
+
+def _same_road_state(a: dict, b: dict) -> bool:
+    if set(a) != set(b):
+        return False
+    for k in a:
+        x, y = a[k], b[k]
+        if isinstance(x, np.ndarray) or isinstance(y, np.ndarray):
+            if not (isinstance(x, np.ndarray) and isinstance(y, np.ndarray) and x.shape == y.shape and x.dtype == y.dtype
+                    and np.array_equal(x, y)):
+                return False
+        elif x != y:
+            return False
+    return True
+
+
+def _stacked(z_lo=0.0, z_hi=3.0):
+    return [straight_road(length=400.0, hw=4.0, z=z_lo), straight_road(length=400.0, hw=4.0, z=z_hi)]
+
+
+def check_zgate_per_env_no_shared_mutation() -> None:
+    road = S.RoadIndex(_stacked())
+    before = _road_state(road)
+    # ego at z=1.5: 1.5 m from both decks; gate 1.0 -> neither deck (off-road), gate 2.0 -> on road
+    cases = [(1.0, False), (2.0, True)]
+    acts = [ZERO, 10, 7, ZERO, 8]
+    for gate, want_on in cases:
+        ref_road = S.RoadIndex(_stacked())
+        ref = S.RasterSim(ref_road, S.SimParams(z_gate=gate))
+        shared = S.RasterSim(road, S.SimParams(z_gate=gate))
+        out = []
+        for env in (ref, shared):
+            env.reset(scenario=scen(y=-2.0, z=1.5, v=5.0), seed=0)
+            seq = []
+            for a in acts:
+                obs, r, term, trunc, info = env.step(a)
+                seq.append((r, term, trunc, info["events"]["offroad"], obs["ego"].copy()))
+                if term or trunc:
+                    break
+            out.append(seq)
+        assert len(out[0]) == len(out[1])
+        for (r0, t0, u0, o0, e0), (r1, t1, u1, o1, e1) in zip(*out):
+            assert r0 == r1 and t0 == t1 and u0 == u1 and o0 == o1 and np.array_equal(e0, e1), (gate, out)
+        assert out[1][0][3] == (not want_on), (gate, out[1][0])
+    # two batch envs with different gates on one index, interleaved with scalar envs
+    b_small = S.BatchSim(road, 2, S.SimParams(z_gate=1.0))
+    b_big = S.BatchSim(road, 2, S.SimParams(z_gate=2.0))
+    for b in (b_small, b_big):
+        b.reset_env(0, scen(y=-2.0, z=1.5, v=5.0))
+        b.reset_env(1, scen(y=-2.0, z=0.0, v=5.0))
+    _, _, te_s, _, _ = b_small.step(np.array([ZERO, ZERO]))
+    _, _, te_b, _, _ = b_big.step(np.array([ZERO, ZERO]))
+    assert te_s.tolist() == [True, False] and te_b.tolist() == [False, False], (te_s, te_b)
+    assert _same_road_state(before, _road_state(road)), "shared RoadIndex was mutated"
+    # direct query: explicit gate vs index default
+    q1 = road.query(np.array([[10.0, 0.0]]), np.array([1.5]), 1.0)
+    q2 = road.query(np.array([[10.0, 0.0]]), np.array([1.5]), 2.0)
+    assert q1["on_road"].tolist() == [False] and q2["on_road"].tolist() == [True]
+    assert _same_road_state(before, _road_state(road))
+    print("  z-gate per env: shared index == own index for gates 1.0/2.0 (scalar + batch), index unchanged")
+
+
+def check_centerline_tie() -> None:
+    from hypothesis import given, settings, strategies as st, HealthCheck
+
+    road = S.RoadIndex([straight_road(hw=4.0)])  # two-way, 1 lane each side, 4 m lanes
+    p = S.SimParams()
+    co = p.center_offset
+    # right lane centre, aligned: reference lane term
+    env = S.RasterSim(road)
+    env.reset(scenario=scen(y=-2.0, v=10.0, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    ref = info["terms"]["lane"]
+    for y in (0.0, 1e-9, -1e-9):
+        env.reset(scenario=scen(y=y, v=10.0, limit=20.0), seed=0)  # box centre exactly on the centre line
+        obs, _, _, _, info = env.step(ZERO)
+        assert info["terms"]["lane"] > -1.0, (y, info["terms"])
+        assert obs["ego"][5] == 0.0, (y, obs["ego"][5])  # theta to lane
+    # driving backwards on the centre line: the oncoming-direction lane is the aligned one
+    env.reset(scenario=scen(x=100.0, y=0.0, psi=math.pi, v=10.0, limit=20.0), seed=0)
+    obs, _, _, _, info = env.step(ZERO)
+    assert info["terms"]["lane"] > -1.0, info["terms"]
+    # clearly inside the oncoming lane and going the road's +x way: still wrong-way
+    env.reset(scenario=scen(y=2.0, v=10.0, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    assert info["terms"]["lane"] < -1.0, info["terms"]
+
+    fin = lambda lo, hi: st.floats(lo, hi, allow_nan=False, allow_infinity=False)  # noqa: E731
+
+    @settings(max_examples=300, derandomize=True, deadline=None, suppress_health_check=list(HealthCheck))
+    @given(fin(-1e-6, 1e-6), fin(-0.3, 0.3), st.just(0.0))
+    def prop(dy, dpsi, v):
+        # rear-axle y chosen so the box centre (0.3*length ahead) sits dy from the centre line
+        obs = env.reset(scenario=scen(y=dy - co * math.sin(dpsi), psi=dpsi, v=v, limit=20.0), seed=0)
+        obs1, r, _, _, info = env.step(ZERO)
+        # zero jerk, at rest: nothing moves, so the step's reward sees the same lane as the reset obs
+        assert np.allclose(obs["ego"], obs1["ego"], rtol=0, atol=1e-12) and np.allclose(obs["pose"], obs1["pose"], rtol=0, atol=1e-12)
+        assert info["terms"]["lane"] > -1.0, (dy, dpsi, v, info["terms"])
+        assert abs(obs["ego"][5]) <= 0.3 + 1e-9, (dy, dpsi, obs["ego"][5])
+
+    prop()
+    # query-level: on the centre line, heading decides; 1 cm off, geometry decides
+    hd = np.array([0.0, math.pi, math.pi, 0.0, 0.3])
+    q = road.query(np.array([[5.0, 0.0], [5.0, 0.0], [5.0, -0.01], [5.0, 0.01], [5.0, 0.0]]), np.zeros(5), heading=hd)
+    th = _wrap_np(hd - q["lane_head"])
+    # [on line, +x] [on line, -x] [1 cm right, -x] [1 cm left, +x] [on line, 0.3 rad]
+    assert np.allclose(np.cos(th), [1.0, 1.0, -1.0, -1.0, math.cos(0.3)]), th
+    # without a heading the query keeps the geometric lane (left of centre line = oncoming)
+    q = road.query(np.array([[5.0, 0.0]]), np.zeros(1))
+    assert np.allclose(np.abs(_wrap_np(q["lane_head"])), math.pi), q["lane_head"]
+    print("  centre-line tie: ego on the centre line is not wrong-way (heading-aligned lane), 300 prop cases")
+
+
+def _wrap_np(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def _many_agents(n_far=20, n_near=20):
+    rows = []
+    for t in np.arange(0.0, 61.0, 0.5):
+        tr = []
+        for j in range(n_far):
+            tr.append({"id": j, "pos": [300.0 + 5.0 * j, 50.0, 0.0], "heading_rad": 0.0, "length_m": 4.6, "width_m": 2.0})
+        for j in range(n_near):
+            tr.append({"id": 1000 + j, "pos": [15.0 + 2.0 * j, -2.0, 0.0], "heading_rad": 0.0, "length_m": 4.6, "width_m": 2.0})
+        rows.append({"t": float(t), "traffic": tr})
+    return S.TrafficLog.from_rows(rows)
+
+
+def check_traffic_cap_nearest() -> None:
+    road = S.RoadIndex([straight_road(hw=4.0)])
+    log = _many_agents()
+    p = S.SimParams(max_agents=8)
+    sc = scen(y=-2.0, v=5.0, traffic=log)
+    g = sc.traffic_grid(p)
+    co = p.center_offset
+    ego = np.array([co, -2.0])
+    # expected: the 8 agents with the smallest closest approach to the ego spawn
+    best = {}
+    for aid, tr in log.tracks.items():
+        best[aid] = float(np.hypot(*(tr[:, 1:3] - ego).T).min())
+    want = sorted(best, key=lambda a: (best[a], str(a)))[:8]
+    assert sorted(g["ids"]) == sorted(want), (sorted(g["ids"]), sorted(want))
+    assert all(a >= 1000 for a in g["ids"]), g["ids"]
+    # collision with a near high-id car still happens through the capped grid
+    env = S.RasterSim(road, S.SimParams(max_agents=8, max_steps=40))
+    env.reset(scenario=scen(y=-2.0, v=10.0, traffic=log), seed=0)
+    hit = False
+    for _ in range(20):
+        _, _, term, _, info = env.step(ZERO)
+        hit |= info["events"]["collision"]
+        if term:
+            break
+    assert hit
+    # under budget: nothing dropped
+    g2 = sc.traffic_grid(S.SimParams(max_agents=64))
+    assert len(g2["ids"]) == 40
+    print("  traffic cap keeps the 8 agents nearest the ego spawn (far low ids dropped)")
+
+
+def _excess(road, P):
+    """Distance from points P (N,3) to the nearest road corridor edge on the same deck (brute force)."""
+    p = P[:, :2]
+    rel = p[:, None, :] - road.a[None]
+    t = np.clip((rel * road.u[None]).sum(2) / road.len[None], 0.0, 1.0)
+    cp = road.a[None] + (road.b - road.a)[None] * t[..., None]
+    d = np.hypot(*(p[:, None, :] - cp).transpose(2, 0, 1))
+    hw = road.wa[None] + t * (road.wb - road.wa)[None]
+    z = road.za[None] + t * (road.zb - road.za)[None]
+    return np.where(np.abs(z - P[:, 2][:, None]) < 3.0, d - hw, np.inf).min(1)
+
+
+def check_width_margin_synthetic() -> None:
+    # two corridors of half-width 4 m with a 20 m gap between them: a true map gap
+    roads = [straight_road(length=200.0, hw=4.0, x0=0.0, y=0.0), straight_road(length=200.0, hw=4.0, x0=0.0, y=28.0)]
+    pts = np.array([[100.0, 5.0], [100.0, 6.0], [100.0, 14.0], [100.0, 22.0]])
+    z = np.zeros(4)
+    r0 = S.RoadIndex(roads)
+    r25 = S.RoadIndex(roads, width_margin=2.5)
+    assert r0.query(pts, z)["on_road"].tolist() == [False, False, False, False]
+    assert r25.query(pts, z)["on_road"].tolist() == [True, True, False, True]  # gap middle stays off-road
+    ex = _excess(r0, np.column_stack([pts, z]))
+    assert np.allclose(ex, [1.0, 2.0, 10.0, 2.0]), ex
+    assert np.all(ex[~r25.query(pts, z)["on_road"]] > 2.5)
+    print("  width_margin 2.5: covers a 2 m corridor shortfall, not a 10 m map gap (synthetic)")
+
+
+def check_width_margin_real() -> None:
+    if not CLIPS.is_dir():
+        skip_check("check_width_margin_real", f"{CLIPS} not on this host")
+        return
+    clip = CLIPS / "clip_008_heavy_traffic_west_coast_usa"
+    rows = [json.loads(l) for l in open(clip / "state.jsonl")]
+    sel = [x for x in rows if 247 <= x["i"] <= 270]
+    P = np.array([x["ego"]["pos"] for x in sel])
+    res = {}
+    for wm in (0.0, 2.5):
+        road = S.RoadIndex.from_fixture(ROADS, width_margin=wm)
+        res[wm] = road.query(P[:, :2], P[:, 2])["on_road"]
+        ex = _excess(road, P)
+    assert len(sel) == 24
+    assert not res[0.0].any() and not res[2.5].any(), (res[0.0].sum(), res[2.5].sum())
+    far = ex > 2.5
+    assert far.sum() == 22, far.sum()
+    assert np.all(~res[2.5][far])
+    tot = on = 0
+    road = S.RoadIndex.from_fixture(ROADS, width_margin=2.5)
+    for d in sorted(CLIPS.glob("clip_*")):
+        rr = [json.loads(l) for l in open(d / "state.jsonl")]
+        Q = np.array([x["ego"]["pos"] for x in rr])
+        on += int(road.query(Q[:, :2], Q[:, 2])["on_road"].sum())
+        tot += len(rr)
+    assert tot == 3580 and on == 3430, (on, tot)
+    print(f"  width_margin 2.5 real: clip_008 i=247-270 all off-road (22/24 > 2.5 m outside the corridor, "
+          f"max {ex.max():.1f} m); all clips on-road {on}/{tot}")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_actions()
@@ -775,6 +1000,11 @@ def main() -> int:
     check_render_hook()
     check_bounds_property()
     check_real_fixture_and_clips()
+    check_zgate_per_env_no_shared_mutation()
+    check_centerline_tie()
+    check_traffic_cap_nearest()
+    check_width_margin_synthetic()
+    check_width_margin_real()
     print(f"test_raster_sim: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

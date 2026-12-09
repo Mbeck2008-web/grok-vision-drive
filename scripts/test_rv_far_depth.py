@@ -108,6 +108,11 @@ def test_far_depth() -> None:
     r_s, c_s = 26, 64
     assert scd.observed[r_s, c_s] and abs(scd.depth_m[r_s, c_s] - D.SKY_DOME_M) / D.SKY_DOME_M < 0.01
     assert tuple(scd.rgb[r_s, c_s]) == (90, 150, 230), "the dome keeps the camera's own sky colour"
+    # a sky-masked pixel where the head sees a metric surface (30 m) is not trusted as sky: dropped, never on the dome
+    sky_m = np.zeros(HW, bool)
+    sky_m[60:70, 20:40] = True
+    o_m = D.hires_depth_source(d, lg, sky_m, 800.0, HW, cam=cam, far_to_cap=True)
+    assert np.isnan(o_m[62:68, 22:38]).all(), "metric surface under a coarse sky block must not go to the dome"
     d2, lg2 = _head(30.0)
     d2[5, 5], d2[6, 6], lg2[7, 7], d2[8, 8] = np.nan, np.inf, np.nan, -3.0
     for flag in (False, True):
@@ -236,6 +241,15 @@ def test_far_footprint() -> None:
     rd = np.floor(chase.fy * D.limit_far_foot(np.array([50.0]), dome, chase)[0] / cz_d * 0.5 + 0.25)
     assert D.FAR_SPLAT_MAX_RADIUS_PX < rd <= D.DOME_SPLAT_MAX_RADIUS_PX, rd
 
+    # F11b the dome has no pinholes: a wide camera's sky at the dome depth renders gap-free from the chase camera
+    wide_full = camera_from_angles("wide", (0.0, 1.2, 1.24), 0.0, -8.0, 88.7, 640, 360, near_m=0.05, far_m=1e6)  # the real wide resolution
+    wd = np.full((360, 640), D.SKY_DOME_M, np.float32)
+    dp, dc, df = F.unproject_unbounded(F.SourceFrame(cam=wide_full, rgb=np.full((360, 640, 3), 120, np.uint8), depth_m=wd, stride=1))
+    sc = D.render_far(dp, dc, df, chase, fade=False)
+    rows, cols_ = np.nonzero(sc.observed)
+    r0, r1, c0, c1 = rows.min(), rows.max(), cols_.min(), cols_.max()
+    inner = sc.observed[r0 + 6:r1 - 5, c0 + 6:c1 - 5]
+    assert inner.size > 5000 and inner.all(), f"{int((~inner).sum())} pinholes in the dome"
     print("test_rv_far_depth: footprint OK")
 
 
@@ -254,6 +268,8 @@ def test_occluder_fade() -> None:
     assert float(D.occluder_alpha(off_ray[None], chase)[0]) == 1.0
     beyond = np.array([[0.0, 300.0, 6.0]])
     assert float(D.occluder_alpha(beyond, chase)[0]) == 1.0, "a point behind every target blocks nothing"
+    car = np.array([[0.0, 23.0, 1.2]])  # a lead car just short of the 25 m road target, inside the cone
+    assert float(D.occluder_alpha(car, chase)[0]) == 1.0, "cars and other low content never fade"
     road = on_ray.copy()
     road[2] = 0.2
     assert float(D.occluder_alpha(road[None], chase, targets=((0.0, 0.0, 0.2),))[0]) == 1.0, "the road itself never fades"

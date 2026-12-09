@@ -43,9 +43,10 @@ FADE_TARGETS: tuple[tuple[float, float, float], ...] = ((0.0, 0.0, 0.8), (0.0, 1
 FADE_HALF_ANGLE_DEG: float = 6.0  # a point blocks the line of sight when it is within this cone half-angle (or FADE_MIN_RADIUS_M) of the ray
 FADE_MIN_RADIUS_M: float = 0.75
 FADE_ALPHA_FLOOR: float = 0.1  # smooth fade, never a hard delete: alpha runs from this (on the ray) to 1 (at the cone edge)
-FADE_MIN_HEIGHT_M: float = 0.5  # points below this (the road itself) never fade
+FADE_MIN_HEIGHT_M: float = 2.5  # points below this (the road, cars, trucks, signs) never fade: only overhead structure (ceilings, overhangs, canopies)
 FAR_FOOT_BEYOND_M: float = 120.0  # limit_far_foot: points farther than this from the chase camera ...
 FAR_SPLAT_MAX_RADIUS_PX: int = 1  # ... splat at most (2R+1)^2 = 3x3 px, so a coarse far pixel reads as a dot, never a tile
+DOME_FOOT_GAIN: float = 1.6  # dome splats are drawn a bit oversize so source-pixel spacing (not a multiple of the chase pixel) leaves no pinholes
 DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 
 __all__ = [
@@ -180,7 +181,11 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     out = np.where(far_up & ~drawn & ~sk, np.nan, out)  # a far cell that failed a guard is not drawn at the far range
     out = np.where(bad_up & ~sk, np.nan, out)
     sky_px = sk | guard_sky  # sky: on the dome (own colour) or dropped
-    return np.where(sky_px, np.float32(np.nan if sky_dome_m is None else sky_dome_m), out).astype(np.float32)
+    # the sky mask is coarse (12x16): a sky-masked pixel in a cell where the head sees a metric surface is not trusted as sky
+    # (a tree at 40 m must not land on the dome); it is dropped, like the legacy rule
+    metric_px = _nearest_up(cell_ok & ~cell_far, out_hw)
+    dome = np.float32(np.nan if sky_dome_m is None else sky_dome_m)
+    return np.where(sky_px, np.where(metric_px, np.float32(np.nan), dome), out).astype(np.float32)
 
 
 def _nearest_up(a: np.ndarray, out_hw: tuple[int, int]) -> np.ndarray:
@@ -263,7 +268,10 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     is behind them (never over something nearer). Returns a SplatRender (labels / height from the opaque layer)."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
-    foot = limit_far_foot(foot, pts, chase) if limit_foot else np.asarray(foot, np.float64)
+    foot = np.asarray(foot, np.float64)
+    if limit_foot:
+        zc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2] if len(pts) else np.zeros(0)
+        foot = limit_far_foot(np.where(zc > 0.9 * SKY_DOME_M, foot * DOME_FOOT_GAIN, foot), pts, chase)
     alpha = occluder_alpha(pts, chase) if fade else np.ones(len(pts), np.float32)
     solid = alpha >= 0.999
     base = _F.render_splats(pts[solid], cols[solid], foot[solid], chase, labels=None if labels is None else np.asarray(labels)[solid])

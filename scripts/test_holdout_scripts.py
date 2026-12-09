@@ -232,6 +232,115 @@ def check_report_builds_plan_once() -> None:
     print("S5 cam_hold_report: one pass_plan call (selection + split built once) OK")
 
 
+def _mid_gap_clip(tmp: Path) -> Path:
+    """clip_a with rows 90..99 without a usable ego pose: #326 excludes them, so the eval rows are two runs (0..89, 100..199)."""
+    root = _clips(tmp, ("clip_a",))["clip_a"]
+    path = root / "state.jsonl"
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    for row in lines[90:100]:
+        row["ego"] = {"pos": [float("nan"), 0.0, 100.0]}
+    path.write_text("\n".join(json.dumps(r) for r in lines) + "\n", encoding="utf-8")
+    return root
+
+
+class _FakeOnnx:
+    """Stands in for OnnxRows: no graph, lane_gt output zeros. Records nothing but lets evaluate() run its row loop."""
+
+    def __init__(self, path) -> None:
+        self.meta: dict = {}
+        self.inputs: dict = {}
+        self.outputs = ["lane_gt"]
+        self.scale = 1.0
+        self.cam_age = False
+        self.cond_dim = 0
+
+    def fresh(self) -> dict:
+        return {}
+
+    def step(self, frame, row, state):
+        import numpy as np
+
+        return {"lane_gt": np.zeros(14, dtype=np.float32)}, {}
+
+
+def check_evaluate_forwards_clips() -> None:
+    """M16: evaluate(holdout_clips=...) scores the #326 whole-clip holdout, not the old #187 tail block."""
+    import eval_onnx_holdout as E
+
+    real = E.OnnxRows
+    E.OnnxRows = _FakeOnnx
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = _clips(Path(td), ("clip_a",))["clip_a"]
+            rows, res = _expected(root, ("clip_a",))
+            on = E.evaluate(root, "fake.onnx", cams=("main",), holdout_blocks=1, holdout_clips=("clip_a",))
+            off = E.evaluate(root, "fake.onnx", cams=("main",), holdout_blocks=1)
+    finally:
+        E.OnnxRows = real
+    assert on["holdout_rows"] == len(res.eval) == len(rows), (on["holdout_rows"], len(res.eval))
+    assert off["holdout_rows"] < on["holdout_rows"], (off["holdout_rows"], on["holdout_rows"])
+    print(f"S7 evaluate: holdout_clips=clip_a -> holdout_rows={on['holdout_rows']} == split_by_clip eval; flag off {off['holdout_rows']} OK")
+
+
+def check_eval_main_forwards_clips_and_refuses_cells() -> None:
+    """M18: eval main passes --holdout-clips to evaluate(). M12: eval main exits 2 for --holdout-clips + --holdout-cells-file."""
+    import eval_onnx_holdout as E
+
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("eval_main_forwards_clips_and_refuses_cells", "cv2 not installed (train_scene imports it)")
+        return
+    seen: list[dict] = []
+    stub_result = {"selection": "stub", "holdout_rows": 0, "slices": 0, "rows_sha": "x", "step": 0, "epoch": 0, "n": 0,
+                   "r": 0.0, "rms": 0.0, "rms_mean": 0.0, "bias": 0.0, "pred_mean": 0.0, "pred_std": 0.0, "eval_chunk": 16}
+
+    def stub(*args, **kwargs):
+        seen.append(kwargs)
+        return dict(stub_result)
+
+    real = E.evaluate
+    with tempfile.TemporaryDirectory() as td:
+        root = str(_clips(Path(td), ("clip_a",))["clip_a"])
+        E.evaluate = stub
+        try:
+            rc, text = _cli(E.main, ["--strips", root, "--onnx", "fake.onnx", "--holdout-clips", "clip_a",
+                                     "--holdout-buffer-m", "7.5"])
+        finally:
+            E.evaluate = real
+        assert rc == 0 and len(seen) == 1, (rc, text, seen)
+        assert tuple(seen[0].get("holdout_clips") or ()) == ("clip_a",), seen[0].get("holdout_clips")
+        assert float(seen[0].get("holdout_buffer_m")) == 7.5, seen[0].get("holdout_buffer_m")
+        cells = Path(td) / "cells.json"
+        cells.write_text("{}", encoding="utf-8")
+        rc, text = _cli(E.main, ["--strips", root, "--onnx", "missing.onnx", "--holdout-clips", "clip_a",
+                                 "--holdout-cells-file", str(cells)])
+        assert rc == 2 and "separate modes" in text, (rc, text)
+    print("S8 eval main: --holdout-clips/--holdout-buffer-m reach evaluate(); clips + cells-file -> exit 2 OK")
+
+
+def check_mid_gap_two_holdout_runs() -> None:
+    """M07 / M08 / C10: a no-pose gap inside the holdout clip splits the eval rows into two holdout runs."""
+    from cam_hold_report import report
+    from eval_onnx_holdout import holdout_rows
+    from python.data.cam_hold import plan_labels
+
+    with tempfile.TemporaryDirectory() as td:
+        root = _mid_gap_clip(Path(td))
+        rows, res = _expected(root, ("clip_a",))
+        shared: dict = {}
+        slices, _ = holdout_rows(root, cams=("main",), holdout_blocks=1, holdout_clips=("clip_a",), plan_out=shared)
+        sizes = [len(s) for s in slices]
+        assert sizes == [90, 100], sizes
+        assert sum(sizes) == len(res.eval) == 190, (sizes, len(res.eval))
+        labels = plan_labels(shared["plan"])
+        assert labels.get(89) != labels.get(100), (labels.get(89), labels.get(100))
+        out = report(root, cams=("main",), holdout_blocks=1, holdout_clips=("clip_a",))
+        assert out["rows"]["holdout"] == 190, out["rows"]
+    print(f"S9 mid-gap: holdout slices {sizes} (2 runs, cam-hold label changes across the gap); report holdout "
+          f"{out['rows']['holdout']} == both runs OK")
+
+
 CHECKS = [
     check_eval_onnx_holdout_clip_split,
     check_cam_hold_report_clip_split,
@@ -239,6 +348,9 @@ CHECKS = [
     check_cli_flags_and_refusals,
     check_report_builds_plan_once,
     check_cam_hold_report_excluded_not_train,
+    check_evaluate_forwards_clips,
+    check_eval_main_forwards_clips_and_refuses_cells,
+    check_mid_gap_two_holdout_runs,
 ]
 
 
@@ -274,3 +386,15 @@ def test_report_builds_plan_once() -> None:
 
 def test_cam_hold_report_excluded_not_train() -> None:
     check_cam_hold_report_excluded_not_train()
+
+
+def test_evaluate_forwards_clips() -> None:
+    check_evaluate_forwards_clips()
+
+
+def test_eval_main_forwards_clips_and_refuses_cells() -> None:
+    check_eval_main_forwards_clips_and_refuses_cells()
+
+
+def test_mid_gap_two_holdout_runs() -> None:
+    check_mid_gap_two_holdout_runs()

@@ -15,6 +15,7 @@ W6 Update rule: sharpest (smallest footprint) wins in a batch and against the ma
 W7 Carve unit: seen-through voxels (incl. sky / no-return) deleted; within tolerance, behind the surface, off-image, behind the
    camera and next to a nearer edge (3x3 min filter) kept.
 W8 Preview: default --memory-mode is rolling and byte-identical with the world module poisoned; world mode uses WorldMap.
+W8b Preview hooks: world mode carves only with this tick's frames, through the recorded pose (yawed ego), and masks vehicles.
 W9 Metric harness: unseen fraction, masked MAE / PSNR / coverage, ghost voxels on hand-computed inputs.
 W10 Isolation + determinism: numpy-only module, no safety / control words; identical inputs give identical maps.
 """
@@ -266,6 +267,9 @@ def check_update_rule() -> None:
     batch = np.array([[0.02, 0.03, 0.05], [0.05, 0.05, 0.05], [0.08, 0.07, 0.05]])
     m.add(batch, np.array([[1, 0, 0], [2, 0, 0], [3, 0, 0]], np.uint8), np.array([0.3, 0.05, 0.2]), 0.0)
     assert len(m) == 1 and int(m.points(0.0)[1][0, 0]) == 2, "sharpest in batch wins"
+    tie = WM.WorldMap()
+    tie.add(batch, np.array([[1, 0, 0], [2, 0, 0], [3, 0, 0]], np.uint8), np.array([0.05, 0.3, 0.05]), 0.0)
+    assert int(tie.points(0.0)[1][0, 0]) == 3, "equal sharpness inside a batch -> the later point wins"
     m.add(v, np.array([[4, 0, 0]], np.uint8), np.array([0.2]), 1.0)
     pos, rgb, foot, tc = m.points(1.0)
     assert int(rgb[0, 0]) == 2 and float(tc[0]) == 1.0, "blurrier view confirms but does not replace"
@@ -384,6 +388,51 @@ def check_preview_default_unchanged() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_preview_world_hooks() -> None:
+    """W8b: world-mode update_memory carves with THIS tick's frames in the right frame and masks vehicles."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:  # pragma: no cover
+        from gvd_test_env import skip_check
+        skip_check("preview_hooks", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+    WM = _wm()
+    tmp = Path(tempfile.mkdtemp(prefix="rvwm_h_"))
+    try:
+        clip = P.Clip(TP.build_clip(tmp))
+        # a yawed, offset ego pose (the synthetic clip drives straight up +y), so a transposed or skipped transform shows
+        yaw = math.radians(37.0)
+        rot = np.array([[math.cos(yaw), math.sin(yaw), 0.0], [-math.sin(yaw), math.cos(yaw), 0.0], [0.0, 0.0, 1.0]])
+        clip.rot[:] = rot
+        clip.pos[:] = clip.pos + np.array([120.0, -40.0, 3.0])
+        pts = np.array([[1.0, 5.0, 0.5], [-3.0, 20.0, 2.0], [7.0, -4.0, 1.0]])
+        for j in (0, 5):
+            r, t = P.world_to_origin(clip, j)
+            assert np.allclose(clip.to_world(pts, j) @ np.asarray(r).T + t, pts, atol=1e-9)
+        i = 4
+        cam = clip.source_pose("main")
+        p_org = np.asarray(cam.pos) + 10.0 * np.asarray(cam.fwd)
+        far = np.full((cam.height, cam.width), 50.0, np.float32)
+        empty = F.MergedCloud(np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty(0), np.empty(0, np.int32),
+                              np.empty(0, np.int8), ())
+        for j, expect in ((i, 0), (i - 1, 1)):  # a stale frame was used at its own tick; it must not carve again
+            enh = P.make_enhance(clip, memory_mode="world")
+            enh.memory.add(clip.to_world(p_org[None, :], i), np.zeros((1, 3), np.uint8), np.array([0.02]), float(clip.t[i]))
+            P.update_memory(enh, clip, i, empty, {"main": (j, None, far)})
+            assert len(enh.memory) == expect, (j, len(enh.memory))
+            assert enh.mem_stats["carved"] == 1 - expect
+        enh = P.make_enhance(clip, memory_mode="world")
+        enh.vehicle_ids = frozenset({CAR})
+        cloud = F.MergedCloud(np.array([[0.0, 30.0, 0.5], [6.0, 30.0, 0.0]]), np.array([[1, 1, 1], [2, 2, 2]], np.uint8),
+                              np.array([0.05, 0.05]), np.array([CAR, GROUND], np.int32), np.zeros(2, np.int8), ("main",))
+        P.update_memory(enh, clip, i, cloud, {})
+        assert len(enh.memory) == 1 and enh.memory.labels().tolist() == [GROUND], enh.memory.labels().tolist()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ----------------------------------------------------------------------------- W9
 def check_metric_harness() -> None:
     import rv_world_memory_eval as E
@@ -455,7 +504,8 @@ def check_isolation_and_determinism() -> None:
 
 CHECKS = [
     check_occlusion_fill, check_labelled_mover_stores_nothing, check_unlabelled_mover_carved, check_cap_and_bytes,
-    check_decay, check_update_rule, check_carve_unit, check_preview_default_unchanged, check_metric_harness,
+    check_decay, check_update_rule, check_carve_unit, check_preview_default_unchanged, check_preview_world_hooks,
+    check_metric_harness,
     check_isolation_and_determinism,
 ]
 
@@ -510,6 +560,10 @@ def test_carve_unit() -> None:
 
 def test_preview_default_unchanged() -> None:
     check_preview_default_unchanged()
+
+
+def test_preview_world_hooks() -> None:
+    check_preview_world_hooks()
 
 
 def test_metric_harness() -> None:

@@ -43,6 +43,7 @@ import numpy as np  # noqa: E402
 
 from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
+from python.viz import rv_world_memory as WM  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
     FAR_CHASE_FOV_V_DEG,
     FAR_CHASE_PITCH_DEG,
@@ -66,6 +67,10 @@ MEMORY_WARMUP_TICKS = 12
 HOLE_FILL_PX = 9
 DEFAULT_TARGET_FPS = 2.0  # output frames per RECORDED second (Michael 11:18 PM: 1-2 fps is enough, spend on quality)
 MIN_OUTPUT_FPS = 1.0  # floor: never fewer than 1 output frame per recorded second
+# Memory modes: "rolling" = rv_far_view.WorldMemory (default, unchanged); "world" = rv_world_memory.WorldMap (opt-in:
+# sharpest-wins, confidence decay, free-space carve; spec /workspace/shared-cache/gvd-rv-world-memory-spec.md).
+MEMORY_MODES = ("rolling", "world")
+DEFAULT_MEMORY_MODE = "rolling"
 
 
 def sem_ids(clip: Path) -> dict[str, int]:
@@ -159,8 +164,10 @@ SKY_SAMPLE_STEP = 3  # every 3rd pixel in x and y is enough to colour a smooth s
 
 def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
            budget: int | None = None, cache: dict | None = None, sky_out: list | None = None,
-           stats: dict | None = None):
+           stats: dict | None = None, cams: tuple | None = None):
     """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks}).
+
+    ``cams`` restricts the rig (default None = all 8; the held-out camera metric drops one).
 
     ``cache`` receives ``{cam: (frame tick, RGB, planar depth m)}`` for re-texturing; ``sky_out`` receives
     ``(ray dirs, RGB)`` of the cameras' own sky pixels (sky class or sensor no-return).
@@ -169,6 +176,8 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
     stride = STRIDE if stride is None else int(stride)
     items, used = [], {}
     for cid in RIG:
+        if cams is not None and cid not in cams:
+            continue
         js = [j for j in clip.avail[cid] if j <= i]
         if not js:
             continue
@@ -307,20 +316,50 @@ class Enhance:
     retex: bool = True
     sky: bool = True
     shadow: bool = True
-    memory: F.WorldMemory | None = None
+    memory: F.WorldMemory | WM.WorldMap | None = None
     vehicle_ids: frozenset = frozenset()
     last: dict = field(default_factory=dict)
+    memory_mode: str = DEFAULT_MEMORY_MODE
+    mem_stats: dict = field(default_factory=dict)
 
 
 def make_enhance(clip: Clip, *, retex: bool = True, memory: bool = True, sky: bool = True,
-                 shadow: bool = True) -> Enhance:
+                 shadow: bool = True, memory_mode: str = DEFAULT_MEMORY_MODE) -> Enhance:
+    if memory_mode not in MEMORY_MODES:
+        raise ValueError(f"memory_mode must be one of {MEMORY_MODES}, got {memory_mode!r}")
     veh = frozenset(clip.sem[n] for n in VEHICLE_CLASSES if n in clip.sem)
-    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=F.WorldMemory() if memory else None, vehicle_ids=veh)
+    mem = None
+    if memory:
+        mem = WM.WorldMap() if memory_mode == "world" else F.WorldMemory()
+    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=mem, vehicle_ids=veh, memory_mode=memory_mode)
 
 
-def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> None:
-    """Store this tick's points in world coordinates; GT vehicle-labelled points (and their margin) are not."""
-    if enh.memory is None or cloud.pts.shape[0] == 0:
+def world_to_origin(clip: Clip, j: int):
+    """(R, t) with origin(j) = world @ R.T + t (same map as ``Clip.to_origin``)."""
+    return clip.rot[j], clip.ref - clip.pos[j] @ clip.rot[j].T
+
+
+def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud, views: dict | None = None) -> None:
+    """Store this tick's points in world coordinates; GT vehicle-labelled points (and their margin) are not.
+
+    World mode first carves the map with every camera frame captured at this tick (``views`` = gather's cache).
+    """
+    if enh.memory is None:
+        return
+    if isinstance(enh.memory, WM.WorldMap):
+        t0 = time.perf_counter()
+        carved = 0
+        for cid, (j, _rgb, depth) in sorted((views or {}).items()):
+            if j == i:
+                carved += enh.memory.carve(clip.source_pose(cid), depth, world_to_origin(clip, j), float(clip.t[i]),
+                                           no_return_m=float(clip.cams[cid]["far_m"]))
+        if cloud.pts.shape[0]:
+            veh = np.isin(cloud.labels, list(enh.vehicle_ids)) if enh.vehicle_ids else None
+            enh.memory.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh,
+                           labels=cloud.labels)
+        enh.mem_stats = {"update_ms": (time.perf_counter() - t0) * 1000.0, "carved": carved}
+        return
+    if cloud.pts.shape[0] == 0:
         return
     veh = np.isin(cloud.labels, list(enh.vehicle_ids)) if enh.vehicle_ids else None
     enh.memory.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh)
@@ -330,9 +369,15 @@ def warm_memory(clip: Clip, enh: Enhance, first: int, count: int, mask_mode: str
     """Prime the memory with ticks first..first+count-1 (earlier frames, nothing rendered)."""
     if enh.memory is None:
         return
+    world = isinstance(enh.memory, WM.WorldMap)
     for k in range(max(0, first), min(len(clip.rows), first + count)):
-        cloud, _ = gather(clip, k, mask_mode, road)
-        update_memory(enh, clip, k, cloud)
+        if world:  # the rolling path keeps its exact main-branch calls
+            views: dict = {}
+            cloud, _ = gather(clip, k, mask_mode, road, cache=views)
+            update_memory(enh, clip, k, cloud, views)
+        else:
+            cloud, _ = gather(clip, k, mask_mode, road)
+            update_memory(enh, clip, k, cloud)
 
 
 def future_track(clip: Clip, i: int) -> np.ndarray:
@@ -433,7 +478,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
                 stride: int | None = None, budget: int | None = None):
     """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow."""
     t0 = time.time()
-    cache = {} if enh is not None and enh.retex else None
+    world = enh is not None and isinstance(enh.memory, WM.WorldMap)
+    cache = {} if enh is not None and (enh.retex or world) else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
     cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)
@@ -455,12 +501,14 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         taken = obs | hole
         mem = np.zeros_like(obs)
         ages = np.empty(0)
+        t_mem = time.perf_counter()
         if enh.memory is not None and len(enh.memory) > 0:
             pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
             layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
             img, mem = F.fill_unobserved(img, taken, layer)
             ages = layer.label[mem].astype(np.float64) / 1000.0
+        mem_render_ms = (time.perf_counter() - t_mem) * 1000.0
         taken = taken | mem
         skym = np.zeros_like(obs)
         sky_source = "off"
@@ -480,7 +528,11 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             img, shm = F.shadow_fill(img, taken, chase, ground)
         layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "shadow": shm}
         enh.last = layers
-        update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames
+        # after rendering: memory only ever holds earlier frames
+        if world:
+            update_memory(enh, clip, i, cloud, cache)
+        else:
+            update_memory(enh, clip, i, cloud)
     tr = future_track(clip, i)
     rrgb, ralpha, rdepth = F.render_ribbon_layer(tr, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m,
                                                  style=ribbon_style)
@@ -524,7 +576,14 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             "sky_source": sky_source, "peak_rss_mb": _peak_rss_mb(),
             "box_load_1min": round(os.getloadavg()[0], 2),
         })
-        fill_line = (f"   fill: memory {m['memory_pct_of_pixels']:.1f}% (max age {m['memory_age_max_s']:.1f} s)"
+        if world:
+            m.update({
+                "memory_mode": "world", "memory_update_ms": round(enh.mem_stats.get("update_ms", 0.0), 1),
+                "memory_carved": int(enh.mem_stats.get("carved", 0)), "memory_render_ms": round(mem_render_ms, 1),
+                "memory_mb": round(enh.memory.nbytes / 1e6, 1),
+                "px_unseen": int((~(layers["observed"] | layers["hole"] | layers["memory"] | layers["sky"])).sum()),
+            })
+        fill_line = (f"   fill: {'world ' if world else ''}memory {m['memory_pct_of_pixels']:.1f}% (max age {m['memory_age_max_s']:.1f} s)"
                      f"  sky {100.0 * m['px_sky'] / (h * w):.1f}%  shadow {100.0 * m['px_shadow'] / (h * w):.1f}%")
     hud(
         img,
@@ -592,6 +651,9 @@ def parse_args(argv=None):
                     help="earlier ticks that prime the world memory before --start")
     ap.add_argument("--no-retex", action="store_true", help="skip pass A (re-texture + <= 9 px hole fill)")
     ap.add_argument("--no-memory", action="store_true", help="skip the world-anchored memory fill")
+    ap.add_argument("--memory-mode", choices=MEMORY_MODES, default=DEFAULT_MEMORY_MODE,
+                    help="rolling = 10 s newest-wins memory (default, unchanged); world = opt-in world map: sharpest "
+                         "observation wins, confidence decay (tau 30 s), free-space carve, 8M-voxel / 288 MB cap")
     ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
     ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
@@ -707,7 +769,8 @@ def main(argv=None) -> None:
     ego_layer = render_ego_layer(mesh, chase) if mesh is not None else None
     road = road_classes(clip.sem)
     enh = None if a.legacy else make_enhance(clip, retex=not a.no_retex, memory=not a.no_memory, sky=not a.no_sky,
-                                             shadow=not a.no_shadow)
+                                             shadow=not a.no_shadow, memory_mode=a.memory_mode)
+    world = enh is not None and isinstance(enh.memory, WM.WorldMap)
     load_start = os.getloadavg()[0]
     if enh is not None and enh.memory is not None:
         warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road)
@@ -729,8 +792,13 @@ def main(argv=None) -> None:
             # not rendered, but the world memory still ingests this recorded frame
             if enh is not None and enh.memory is not None:
                 t_in = time.time()
-                cloud, _ = gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget)
-                update_memory(enh, clip, i, cloud)
+                if world:
+                    views: dict = {}
+                    cloud, _ = gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget, cache=views)
+                    update_memory(enh, clip, i, cloud, views)
+                else:
+                    cloud, _ = gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget)
+                    update_memory(enh, clip, i, cloud)
                 pending_ingest_s += time.time() - t_in
                 ingested += 1
             continue
@@ -770,8 +838,17 @@ def main(argv=None) -> None:
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),
         "ref_source": clip.ref_src, "chase": {"pos": FAR_CHASE_POS_M, "pitch": FAR_CHASE_PITCH_DEG, "vfov": FAR_CHASE_FOV_V_DEG,
                                               "far_m": chase.far_m},
-        "ribbon_vs_sem_in_source_cams": checks, "frames": metrics}, indent=1))
-    (out / "summary.json").write_text(json.dumps(summarize(a, clip, metrics, load_start, os.getloadavg()[0], enh, cadence), indent=1))
+        "ribbon_vs_sem_in_source_cams": checks, "frames": metrics, **({"memory_mode": "world"} if world else {})}, indent=1))
+    summ = summarize(a, clip, metrics, load_start, os.getloadavg()[0], enh, cadence)
+    if world and metrics:
+        summ.update({
+            "memory_mode": "world", "memory_update_ms_median": round(_median([m["memory_update_ms"] for m in metrics]), 1),
+            "memory_render_ms_median": round(_median([m["memory_render_ms"] for m in metrics]), 1),
+            "memory_mb_max": max(m["memory_mb"] for m in metrics), "memory_carved_total": enh.memory.carved_total,
+            "memory_evicted_total": enh.memory.evicted_total,
+            "px_unseen_frac_median": round(_median([m["px_unseen"] / m["px_total"] for m in metrics]), 5),
+        })
+    (out / "summary.json").write_text(json.dumps(summ, indent=1))
     if shutil.which("ffmpeg"):
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(a.fps), "-i", str(out / "frames" / "%04d.png"),
                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", str(out / "rv_far.mp4")], check=True)

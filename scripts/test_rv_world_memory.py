@@ -47,7 +47,7 @@ def ground_rgb(x, y):
     """Smooth, position-unique ground colour (so a misplaced memory point shows up as a colour error)."""
     x = np.asarray(x, np.float64)
     y = np.asarray(y, np.float64)
-    r = 60.0 + 60.0 * (1.0 + np.sin(0.9 * x))
+    r = 60.0 + 60.0 * (1.0 + np.sin(0.3 * x))
     g = 60.0 + 4.0 * np.mod(y, 40.0)
     b = np.full_like(r, 90.0)
     return np.clip(np.rint(np.stack([r, g, b], -1)), 0, 255).astype(np.uint8)
@@ -113,26 +113,28 @@ def _wm():
 # ----------------------------------------------------------------------------- W1
 def check_occlusion_fill() -> None:
     WM = _wm()
-    wall = ((-1.0, 8.0, 0.0), (1.0, 9.0, 2.0), (200, 200, 40), STATIC)
-    s0, s1 = src_cam(0.0), src_cam(1.0)
+    # source cams 3 m up (ground seen at <= 5x grazing, inside rv_far_view's 6x footprint stretch, so the tick-0 ground
+    # splats tile without row gaps); the wall is taller than the camera so its shadow on the ground is unbounded
+    wall = ((-1.0, 8.0, 0.0), (1.0, 9.0, 4.0), (200, 200, 40), STATIC)
+    s0, s1 = src_cam(0.0, w=192, h=128, z=3.0, pitch=-15.0), src_cam(1.0, w=192, h=128, z=3.0, pitch=-15.0)
     p0, c0, f0, l0, d0 = observe(s0)
     p1, c1, f1, l1, d1 = observe(s1, [wall])
     top = top_cam()
     fresh = F.render_splats(p1, c1, f1, top, labels=l1)
-    # region R: ground pixels of the top view behind the wall (y 9.6..14, |x| < 0.7) that tick 1 does not observe
+    # region R: ground pixels of the top view behind the wall (y 9.6..14, |x| < 0.9) that tick 1 does not observe
     rgb_t, dep_t, lab_t = cast(top, [wall])
     ys, xs = np.mgrid[0:top.height, 0:top.width].astype(np.float64)
     rot = np.asarray(top.rotation_matrix(), np.float64)
     dd = ((xs + 0.5 - top.cx) / top.fx)[..., None] * rot[0] + (-(ys + 0.5 - top.cy) / top.fy)[..., None] * rot[1] + rot[2]
     gp = np.asarray(top.pos) + dd * dep_t[..., None]
-    reg = (lab_t == GROUND) & (np.abs(gp[..., 0]) < 0.7) & (gp[..., 1] > 9.6) & (gp[..., 1] < 14.0) & ~fresh.observed
+    reg = (lab_t == GROUND) & (np.abs(gp[..., 0]) < 0.9) & (gp[..., 1] > 9.6) & (gp[..., 1] < 14.0) & ~fresh.observed
     assert reg.sum() >= 60, int(reg.sum())
     # OFF: nothing fills the region
     m = WM.WorldMap()
     assert int(m.add(p0, c0, f0, 0.0, labels=l0)) > 0
-    before = _count_in(m, 0.0, lambda q: (np.abs(q[:, 0]) < 0.7) & (q[:, 1] > 9.6) & (q[:, 1] < 14.0))
+    before = _count_in(m, 0.0, lambda q: (np.abs(q[:, 0]) < 0.9) & (q[:, 1] > 9.6) & (q[:, 1] < 14.0))
     m.carve(s1, d1, None, 0.2)
-    after = _count_in(m, 0.2, lambda q: (np.abs(q[:, 0]) < 0.7) & (q[:, 1] > 9.6) & (q[:, 1] < 14.0))
+    after = _count_in(m, 0.2, lambda q: (np.abs(q[:, 0]) < 0.9) & (q[:, 1] > 9.6) & (q[:, 1] < 14.0))
     assert before > 50 and after == before, ("carve must keep occluded voxels", before, after)
     m.add(p1, c1, f1, 0.2, labels=l1)
     pos, rgb, foot, tc = m.points(0.2)
@@ -169,10 +171,18 @@ def check_labelled_mover_stores_nothing() -> None:
     assert pos.shape[0] > 0
     assert not np.any(labs == CAR), "a vehicle point was stored"
     assert float(pos[:, 2].max()) < 0.05, float(pos[:, 2].max())
-    # margin: no voxel within 0.45 m of the car at tick 5 (its footprint x 1..3 + margin)
-    lo, hi = np.array([1.0 - 0.45, 8.0 - 0.45]), np.array([3.0 + 0.45, 10.0 + 0.45])
-    near5 = np.all((pos[:, :2] > lo) & (pos[:, :2] < hi), axis=1)
-    assert not near5.any(), int(near5.sum())
+    # margin: a single tick with the car stores no voxel within 0.45 m of it (footprint x -4..-2, y 8..10)
+    one = WM.WorldMap()
+    p, c, f, lab, d = observe(cam, [_car(0)])
+    one.add(p, c, f, 0.0, vehicle=lab == CAR, labels=lab)
+    q = one.points(0.0)[0]
+    lo, hi = np.array([-4.0 - 0.45, 8.0 - 0.45]), np.array([-2.0 + 0.45, 10.0 + 0.45])
+    near0 = np.all((q[:, :2] > lo) & (q[:, :2] < hi), axis=1)
+    assert q.shape[0] > 100 and not near0.any(), int(near0.sum())
+    # same tick without the vehicle mask stores those points (the margin check can fail)
+    raw = WM.WorldMap()
+    raw.add(p, c, f, 0.0, labels=lab)
+    assert int(np.all((raw.points(0.0)[0][:, :2] > lo) & (raw.points(0.0)[0][:, :2] < hi), axis=1).sum()) > 20
     # the ground the car uncovered at tick 0 (x -4..-2, front strip y 8..8.6) is stored after it left
     unc = (pos[:, 0] > -3.8) & (pos[:, 0] < -2.2) & (pos[:, 1] > 8.0) & (pos[:, 1] < 8.6)
     assert unc.sum() > 3, int(unc.sum())
@@ -188,8 +198,8 @@ def _run_unlabelled(carve: bool):
             m.carve(cam, d, None, 0.2 * k)
         m.add(p, c, f, 0.2 * k, labels=lab)
     pos = m.points(1.0)[0]
-    vac = (pos[:, 2] > 0.3) & (pos[:, 0] < 1.9)
-    cur = (pos[:, 2] > 0.3) & (pos[:, 0] > 2.05)
+    vac = (pos[:, 2] > 0.3) & (pos[:, 0] < 0.85)
+    cur = (pos[:, 2] > 0.3) & (pos[:, 0] > 1.05)
     return int(vac.sum()), int(cur.sum())
 
 
@@ -240,9 +250,10 @@ def check_decay() -> None:
     cut = 30.0 * math.log(5.0)
     assert m.points(cut - 0.05)[0].shape[0] == 1
     assert m.points(cut + 0.05)[0].shape[0] == 0
-    m.add(one, np.array([[1, 1, 1]], np.uint8), np.array([0.5]), 40.0)  # re-seen (blurrier): confirmed, colour kept
-    assert m.points(80.0)[0].shape[0] == 1
-    assert int(m.points(80.0)[1][0, 0]) == 9
+    m.add(one, np.array([[1, 1, 1]], np.uint8), np.array([0.5]), 15.0)  # re-seen (blurrier, conf 0.61): confirmed, colour kept
+    assert m.points(15.0 + cut - 0.05)[0].shape[0] == 1, "re-observation refreshed the confidence"
+    assert int(m.points(60.0)[1][0, 0]) == 9
+    assert m.points(15.0 + cut + 0.05)[0].shape[0] == 0
     m.add(np.array([[50.05, 0.05, 0.05]]), np.array([[2, 2, 2]], np.uint8), np.array([0.1]), 100.0)
     assert len(m) == 1, "decayed voxel pruned"
 
@@ -312,6 +323,14 @@ def check_carve_unit() -> None:
     m2.add(pts + np.array([100.0, 0.0, 0.0]), np.zeros((8, 3), np.uint8), np.full(8, 0.01), 0.0)
     n2 = m2.carve(cam, depth, (np.eye(3), np.array([-100.0, 0.0, 0.0])), 0.1)
     assert n2 == 3 and len(m2) == 5
+    # no-return is free space only up to the sensor range: a 25 m sensor cannot carve a voxel at 30 m on a sky pixel
+    m3 = WM.WorldMap(voxel_m=0.1)
+    m3.add(pts[[0, 4]], np.zeros((2, 3), np.uint8), np.full(2, 0.01), 0.0)
+    assert m3.carve(cam, depth, None, 0.1, no_return_m=25.0) == 1 and len(m3) == 1
+    assert np.allclose(m3.points(0.1)[0][0], pts[4], atol=1e-4)
+    m4 = WM.WorldMap(voxel_m=0.1)
+    m4.add(pts[[4]], np.zeros((1, 3), np.uint8), np.full(1, 0.01), 0.0)
+    assert m4.carve(cam, depth, None, 0.1, no_return_m=40.0) == 1
 
 
 # ----------------------------------------------------------------------------- W8

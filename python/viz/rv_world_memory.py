@@ -1,0 +1,250 @@
+"""Reality View world-anchored memory map (offline CPU, opt-in ``--memory-mode world``).
+
+Spec/AC: /workspace/shared-cache/gvd-rv-world-memory-spec.md. Independent first-principles design (no third-party code).
+
+One record per 0.10 m WORLD voxel (recorded ego pose maps ego <-> world, so the map stays put while the car moves):
+  * sharpest / nearest observation wins: a voxel's point + colour come from the source pixel with the smallest footprint
+    (m/px); every observation of a voxel confirms it, but replaces it only if at least as sharp, or if the stored one has
+    decayed below ``WM_CONF_REFRESH``;
+  * confidence decay: ``conf = exp(-(t - t_confirmed) / tau)``; below ``WM_CONF_MIN`` a voxel is neither returned nor kept;
+  * movers excluded: vehicle-labelled points and everything within the ``WM_MOVER_MARGIN_M`` cell neighbourhood of one are
+    never stored;
+  * free-space carve: a voxel that a camera saw *through* (its depth clearly in front of what the camera observed on that
+    pixel, 3x3 min-filtered) is deleted; a voxel merely hidden behind a nearer surface is kept (that is what memory is for);
+  * hard cap ``WM_MAX_VOXELS`` x ``WM_BYTES_PER_VOXEL`` (288 MB): lowest confidence evicted first, ties -> blurrier first.
+
+Rendering reuses ``rv_far_view.render_memory`` (``points()`` has the same shape as ``WorldMemory.points``).
+NumPy + stdlib only; no GT reads (the caller passes arrays); offline / test processes only, nothing live.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from python.viz.reality_view_c import CameraPose
+
+WM_VOXEL_M: float = 0.10
+WM_MAX_VOXELS: int = 8_000_000
+# key int64 8 + point float32x3 12 + rgb uint8x3 3 + label uint8 1 + footprint float32 4 + confirmed-time float64 8
+WM_BYTES_PER_VOXEL: int = 36
+WM_CONF_TAU_S: float = 30.0
+WM_CONF_MIN: float = 0.2  # -> a voxel lives tau * ln(5) = 48.3 s without being seen again
+WM_CONF_REFRESH: float = 0.5  # below this a blurrier fresh view may replace the stored colour
+WM_MOVER_MARGIN_M: float = 0.5
+WM_CARVE_REL: float = 0.05
+WM_CARVE_ABS_M: float = 0.3
+WM_CARVE_WIN_PX: int = 1  # min-filter radius (3x3): never carve right next to a nearer edge
+WM_LABEL_NONE: int = 255
+
+_BITS = 21
+_OFF = 1 << (_BITS - 1)
+_SHIFTS = np.array([[a, b, c] for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)], np.int64)
+
+
+def _cells(p: np.ndarray, size: float) -> tuple[np.ndarray, np.ndarray]:
+    q = np.floor(p / size).astype(np.int64) + _OFF
+    ok = np.all((q >= 0) & (q < (1 << _BITS)), axis=1)
+    return q, ok
+
+
+def _pack(q: np.ndarray) -> np.ndarray:
+    return (q[:, 0] << (2 * _BITS)) | (q[:, 1] << _BITS) | q[:, 2]
+
+
+def min_filter(depth: np.ndarray, r: int = WM_CARVE_WIN_PX) -> np.ndarray:
+    """Planar depth with no-return (NaN / <= 0) as +inf, min over a (2r+1)^2 window (edges padded with +inf)."""
+    d = np.asarray(depth, np.float32).copy()
+    with np.errstate(invalid="ignore"):
+        d[~np.isfinite(d) | (d <= 0)] = np.inf
+    if r <= 0:
+        return d
+    h, w = d.shape
+    pad = np.pad(d, r, constant_values=np.inf)
+    out = np.full_like(d, np.inf)
+    for dy in range(2 * r + 1):
+        for dx in range(2 * r + 1):
+            np.minimum(out, pad[dy:dy + h, dx:dx + w], out=out)
+    return out
+
+
+class WorldMap:
+    """World-anchored voxel map with sharpest-wins update, confidence decay, mover exclusion, carve and a RAM cap."""
+
+    def __init__(self, voxel_m: float = WM_VOXEL_M, max_voxels: int = WM_MAX_VOXELS, tau_s: float = WM_CONF_TAU_S,
+                 conf_min: float = WM_CONF_MIN, conf_refresh: float = WM_CONF_REFRESH,
+                 mover_margin_m: float = WM_MOVER_MARGIN_M):
+        if not (voxel_m > 0 and max_voxels > 0 and tau_s > 0 and 0 < conf_min < conf_refresh <= 1 and mover_margin_m > 0):
+            raise ValueError("bad world-map parameters")
+        self.voxel_m, self.max_voxels, self.tau_s = float(voxel_m), int(max_voxels), float(tau_s)
+        self.conf_min, self.conf_refresh, self.mover_margin_m = float(conf_min), float(conf_refresh), float(mover_margin_m)
+        self.max_age_s = self.tau_s * math.log(1.0 / self.conf_min)
+        self._keys = np.empty(0, np.int64)  # sorted ascending (invariant)
+        self._pos = np.empty((0, 3), np.float32)
+        self._rgb = np.empty((0, 3), np.uint8)
+        self._lab = np.empty(0, np.uint8)
+        self._foot = np.empty(0, np.float32)
+        self._tc = np.empty(0, np.float64)
+        self.carved_total = 0
+        self.evicted_total = 0
+
+    # ------------------------------------------------------------------ state
+    def _arrays(self):
+        return (self._keys, self._pos, self._rgb, self._lab, self._foot, self._tc)
+
+    def _set(self, arrs) -> None:
+        self._keys, self._pos, self._rgb, self._lab, self._foot, self._tc = arrs
+
+    def _keep(self, mask: np.ndarray) -> None:
+        self._set(tuple(a[mask] for a in self._arrays()))
+
+    def __len__(self) -> int:
+        return int(self._keys.shape[0])
+
+    @property
+    def nbytes(self) -> int:
+        return int(sum(a.nbytes for a in self._arrays()))
+
+    def confidence(self, t_now: float) -> np.ndarray:
+        return np.exp(-(float(t_now) - self._tc) / self.tau_s).astype(np.float32)
+
+    def _alive(self, t_now: float) -> np.ndarray:
+        return np.exp(-(float(t_now) - self._tc) / self.tau_s) >= self.conf_min
+
+    # ------------------------------------------------------------------ update
+    def _mover_free(self, pp: np.ndarray, good: np.ndarray, veh: np.ndarray) -> np.ndarray:
+        """``good`` minus vehicle points and every point in the 27-cell margin neighbourhood of one."""
+        good = good & ~veh
+        vsel = veh & np.all(np.isfinite(pp), axis=1)
+        if not vsel.any():
+            return good
+        vq, vok = _cells(pp[vsel], self.mover_margin_m)
+        vq = vq[vok]
+        if vq.shape[0] == 0:
+            return good
+        near = np.unique(_pack(np.clip((np.unique(vq, axis=0)[:, None, :] + _SHIFTS[None]).reshape(-1, 3), 0,
+                                       (1 << _BITS) - 1)))
+        cq, cok = _cells(pp, self.mover_margin_m)
+        return good & ~(cok & np.isin(_pack(np.where(cok[:, None], cq, 0)), near))
+
+    def add(self, world_pts, rgb, foot, t_s: float, vehicle=None, labels=None) -> int:
+        """Ingest points seen at ``t_s`` (world frame). Returns how many survived the mover filter (before voxel merge)."""
+        p = np.asarray(world_pts, np.float64).reshape(-1, 3)
+        c = np.asarray(rgb, np.uint8).reshape(-1, 3)
+        f = np.asarray(foot, np.float64).reshape(-1)
+        n = p.shape[0]
+        if not (c.shape[0] == n and f.shape[0] == n):
+            raise ValueError("points / colours / footprints disagree")
+        lab = (np.full(n, WM_LABEL_NONE, np.uint8) if labels is None
+               else np.clip(np.asarray(labels).reshape(-1), 0, WM_LABEL_NONE).astype(np.uint8))
+        veh = np.zeros(n, bool) if vehicle is None else np.asarray(vehicle, bool).reshape(-1)
+        if lab.shape[0] != n or veh.shape[0] != n:
+            raise ValueError("labels / vehicle mask disagree with points")
+        t = float(t_s)
+        good = np.all(np.isfinite(p), axis=1) & np.isfinite(f) & (f > 0)
+        pp = np.where(good[:, None], p, 0.0)
+        q, ok = _cells(pp, self.voxel_m)
+        good &= ok
+        good = self._mover_free(pp, good, veh)
+        n_keep = int(good.sum())
+        if n_keep:
+            idx = np.nonzero(good)[0]
+            keys = _pack(q[idx])
+            fk = f[idx]
+            # sharpest per voxel inside the batch (tie -> later point)
+            order = np.lexsort((-idx, fk, keys))
+            ks = keys[order]
+            first = np.ones(ks.shape[0], bool)
+            first[1:] = ks[1:] != ks[:-1]
+            win = idx[order[first]]
+            nk = ks[first]
+            nf = f[win].astype(np.float32)
+            at = np.searchsorted(self._keys, nk)
+            hit = at < self._keys.shape[0]
+            hit[hit] = self._keys[at[hit]] == nk[hit]
+            hi = at[hit]
+            if hi.size:
+                old_conf = np.exp(-(t - self._tc[hi]) / self.tau_s)
+                rep = (nf[hit] <= self._foot[hi]) | (old_conf < self.conf_refresh)
+                ri, wi = hi[rep], win[hit][rep]
+                self._pos[ri] = p[wi].astype(np.float32)
+                self._rgb[ri] = c[wi]
+                self._lab[ri] = lab[wi]
+                self._foot[ri] = nf[hit][rep]
+                self._tc[hi] = t  # every observation confirms
+            miss = ~hit
+            if miss.any():
+                wm, am = win[miss], at[miss]
+                self._set((
+                    np.insert(self._keys, am, nk[miss]),
+                    np.insert(self._pos, am, p[wm].astype(np.float32), axis=0),
+                    np.insert(self._rgb, am, c[wm], axis=0),
+                    np.insert(self._lab, am, lab[wm]),
+                    np.insert(self._foot, am, nf[miss]),
+                    np.insert(self._tc, am, np.full(wm.shape[0], t)),
+                ))
+        self.prune(t)
+        return n_keep
+
+    def prune(self, t_now: float) -> None:
+        """Drop voxels below ``conf_min``; over the cap evict lowest confidence first (tie -> blurrier first)."""
+        alive = self._alive(t_now)
+        if not alive.all():
+            self._keep(alive)
+        extra = len(self) - self.max_voxels
+        if extra > 0:
+            order = np.lexsort((self._foot, -self._tc))  # newest first, then sharpest
+            keep = np.zeros(len(self), bool)
+            keep[order[: self.max_voxels]] = True
+            self._keep(keep)
+            self.evicted_total += int(extra)
+
+    def carve(self, cam: CameraPose, depth_m: np.ndarray, world_to_origin=None, t_s: float | None = None,
+              no_return_m: float | None = None) -> int:
+        """Delete voxels the camera saw through. ``world_to_origin`` = (R, t): origin = world @ R.T + t (None = identity).
+
+        ``cam`` is in that origin frame; ``depth_m`` is its planar depth. A no-return pixel (NaN) is free space only up to
+        the sensor range ``no_return_m`` (None = unbounded): a 100 m camera says nothing about a voxel at 150 m.
+        """
+        if len(self) == 0:
+            return 0
+        d = min_filter(depth_m)
+        if no_return_m is not None:
+            d = np.minimum(d, np.float32(no_return_m))
+        h, w = d.shape
+        if (h, w) != (int(cam.height), int(cam.width)):
+            raise ValueError("depth / camera size mismatch")
+        p = self._pos.astype(np.float64)
+        if world_to_origin is not None:
+            r, tt = world_to_origin
+            p = p @ np.asarray(r, np.float64).T + np.asarray(tt, np.float64)[None, :]
+        cc = (p - np.asarray(cam.pos, np.float64)[None, :]) @ np.asarray(cam.rotation_matrix(), np.float64).T
+        z = cc[:, 2]
+        ok = z > float(cam.near_m)
+        zs = np.where(ok, z, 1.0)
+        u = np.floor(cam.cx + cam.fx * cc[:, 0] / zs)
+        v = np.floor(cam.cy - cam.fy * cc[:, 1] / zs)
+        ok &= (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        sel = np.nonzero(ok)[0]
+        if sel.size == 0:
+            return 0
+        dv = d[v[sel].astype(np.int64), u[sel].astype(np.int64)].astype(np.float64)
+        cut = z[sel] < dv * (1.0 - WM_CARVE_REL) - WM_CARVE_ABS_M
+        n = int(cut.sum())
+        if n:
+            keep = np.ones(len(self), bool)
+            keep[sel[cut]] = False
+            self._keep(keep)
+            self.carved_total += n
+        return n
+
+    # ------------------------------------------------------------------ read
+    def points(self, t_now: float | None = None):
+        """``(world positions (N, 3) float64, rgb uint8, footprint m, last-confirmed time s)``; with ``t_now`` only conf >= min."""
+        if t_now is None:
+            return self._pos.astype(np.float64), self._rgb, self._foot, self._tc
+        k = self._alive(t_now)
+        return self._pos[k].astype(np.float64), self._rgb[k], self._foot[k], self._tc[k]
+
+    def labels(self, t_now: float | None = None) -> np.ndarray:
+        return self._lab if t_now is None else self._lab[self._alive(t_now)]

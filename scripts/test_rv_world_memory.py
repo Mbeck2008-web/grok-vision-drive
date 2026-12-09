@@ -342,13 +342,16 @@ def check_carve_unit() -> None:
     r = WM.carve_radius_px(tele)
     assert r == math.ceil(0.01 * tele.fy) and 12 <= r <= 16, r
     rt = np.asarray(tele.rotation_matrix())
-    for off, carved in ((10, 0), (20, 1)):
+    for off, carved, axis in ((10, 0, 1), (20, 1, 1), (10, 0, 0), (20, 1, 0)):
         dt = np.full((480, 640), 40.0, np.float32)
-        dt[:, 320 + off:] = 12.0  # a nearer wall starting `off` px right of the voxel's column
+        if axis:
+            dt[:, 320 + off:] = 12.0  # a nearer wall starting `off` px right of the voxel's column
+        else:
+            dt[240 + off:, :] = 12.0  # a nearer surface starting `off` rows below the voxel's row
         q = np.asarray(tele.pos) + np.array([(320 + 0.5 - tele.cx) / tele.fx * 20.0, -(240 + 0.5 - tele.cy) / tele.fy * 20.0, 20.0]) @ rt
         mt = WM.WorldMap()
         mt.add(q[None, :], np.zeros((1, 3), np.uint8), np.array([0.01]), 0.0)
-        assert mt.carve(tele, dt, None, 0.1) == carved, (off, carved)
+        assert mt.carve(tele, dt, None, 0.1) == carved, (off, carved, axis)
     assert WM.WorldMap().prefer == "sharpest"
 
 

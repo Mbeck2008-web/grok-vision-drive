@@ -520,11 +520,47 @@ def check_isolation_and_determinism() -> None:
     assert outs[0] == outs[1]
 
 
+def check_nonfinite_timestamp_keeps_store() -> None:
+    """A NaN / +-inf frame timestamp must not wipe the store (rolling WorldMemory and world WorldMap).
+
+    The frame is skipped: ``add`` returns 0, the store is byte-identical to before, ``skipped_nonfinite_ts`` counts it.
+    """
+    from python.viz import rv_world_memory as WM
+    rng = np.random.default_rng(3)
+    pts = rng.uniform(-5, 5, (60, 3))
+    rgb = rng.integers(0, 255, (60, 3), dtype=np.uint8)
+    foot = np.full(60, 0.05)
+    for cls in (F.WorldMemory, WM.WorldMap):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            m = cls()
+            m.add(pts, rgb, foot, 1.0)
+            before = [a.copy() for a in m._arrays()] if hasattr(m, "_arrays") else [
+                m._keys.copy(), m._pos.copy(), m._rgb.copy(), m._foot.copy(), m._t.copy()]
+            n0 = len(m)
+            assert n0 > 0
+            ret = m.add(pts + 20.0, rgb, foot, bad)
+            after = list(m._arrays()) if hasattr(m, "_arrays") else [m._keys, m._pos, m._rgb, m._foot, m._t]
+            assert ret == 0, (cls.__name__, bad, "add returned", ret)
+            assert len(m) == n0, (cls.__name__, bad, "store size", n0, "->", len(m))
+            for b, a in zip(before, after):
+                assert np.array_equal(b, a), (cls.__name__, bad, "store contents changed")
+            assert getattr(m, "skipped_nonfinite_ts", None) == 1, (cls.__name__, bad, "counter",
+                                                                    getattr(m, "skipped_nonfinite_ts", None))
+        # a finite timestamp after the bad ones still works and does not count
+        m2_ret = m.add(pts + 1.0, rgb, foot, 1.5)
+        assert m.skipped_nonfinite_ts == 1 and m2_ret > 0
+
+
+def test_nonfinite_timestamp_keeps_store() -> None:
+    check_nonfinite_timestamp_keeps_store()
+
+
 CHECKS = [
     check_occlusion_fill, check_labelled_mover_stores_nothing, check_unlabelled_mover_carved, check_cap_and_bytes,
     check_decay, check_update_rule, check_carve_unit, check_preview_default_unchanged, check_preview_world_hooks,
     check_metric_harness,
     check_isolation_and_determinism,
+    check_nonfinite_timestamp_keeps_store,
 ]
 
 

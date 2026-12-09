@@ -3,9 +3,9 @@
 
 Scenarios: spawns every ``--every`` rows of the recorded west_coast_usa clips (``--clips``), road
 index with ``--width-margin`` (2.5 m: nav corridor is narrower than the road, see
-/workspace/shared-cache/argus-sim.md). Spawns that are off-road, wrong-way against the nav lane
-direction, or have no goal are dropped (counted in the output). Train/eval split is spatial: a
-spawn whose 250 m cell hashes to 0 mod 5 is held out for eval. Without clips, the synthetic
+/workspace/shared-cache/argus-sim.md). Every spawn is used (off-road, wrong-way and goal-less ones are
+counted in the output, not dropped). Train/eval split is spatial: whole 250 m cells are held out (fixed hash order, >= 20% of spawns).
+Without clips, the synthetic
 curvy-road world from ``policy.synthetic_world`` is used.
 
 Prints one JSON line per eval (random, scripted, expert, bc) plus the training log; writes the
@@ -75,16 +75,15 @@ def clip_world(clips: Path, every: int, width_margin: float, max_steps: int):
     on = obs["ego"][:, 6] > 0.5
     wrong = on & (np.abs(obs["ego"][:, 5]) > math.pi / 2)
     nog = env.n_goals == 0
-    keep = on & ~wrong & ~nog
+    # EVERY spawn is used (train and eval): off-road, wrong-way and goal-less spawns are counted, not dropped.
     cx, cy = env._center()
-    kept = np.flatnonzero(keep)
-    cells = [cell_of(cx[k], cy[k]) for k in kept]
+    cells = [cell_of(cx[k], cy[k]) for k in range(len(scs))]
     held = holdout_cells(cells)
     tr, ev = [], []
-    for k, c in zip(kept, cells):
+    for k, c in enumerate(cells):
         (ev if c in held else tr).append(scs[k])
     stats = {"spawns": len(scs), "offroad_at_spawn": int((~on).sum()), "wrongway_at_spawn": int(wrong.sum()),
-             "no_goal": int((nog & on & ~wrong).sum()), "train": len(tr), "eval": len(ev),
+             "no_goal": int(nog.sum()), "train": len(tr), "eval": len(ev),
              "cells": len(set(cells)), "eval_cells": len(held)}
     return road, tr, ev, params, stats
 

@@ -508,6 +508,8 @@ def check_expert_oracle() -> None:
            S.Scenario(ego=(10.0 - co, -3.2, 0.0, -0.15, 14.0), goals=np.array([[80.0, -2.0, 0.0]]), traffic=tl),
            S.Scenario(ego=(380.0 - co, -2.0, 0.0, 0.0, 15.0), traffic=tl),
            S.Scenario(ego=(30.0 - co, 2.0, 0.0, 0.0, 6.0), goals=np.array([[90.0, -2.0, 0.0]]))]
+    # wrong-way in the oncoming lane near the edge, slow: ending off-road is cheap unless penalised
+    scs += [S.Scenario(ego=(150.0 + 20 * i - co, 3.0, 0.0, 0.1, v)) for i, v in enumerate((1.0, 2.0, 3.0, 5.0))]
     env = S.BatchSim(road, len(scs), p)
     env.reset_all(scs)
     ex = P.LookaheadExpert(road, p, horizon=6, chunk=3)     # chunk 3 < 4 slots: two chunks, padded la slots
@@ -567,12 +569,12 @@ def check_train_pipeline_seed() -> None:
 def check_preview_more() -> None:
     p = S.SimParams(max_steps=30)
     roads = [S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 350, 41)], 4.0),
-             S.road_from_centerline([(1000.0, y, 0.0) for y in np.linspace(-50, 350, 41)], 4.0)]
+             S.road_from_centerline([(1000.0 + d, d, 0.0) for d in np.linspace(-50, 350, 41)], 4.0)]
     road = S.RoadIndex(roads)
     co = p.center_offset
     m = len(P.PREVIEW_S)
     scs = [S.Scenario(ego=(320.0 - co, -2.0, 0.0, 0.0, 5.0), goals=np.array([[328.0, -2.0, 0.0]])),  # 1 goal, route runs out
-           S.Scenario(ego=(1000.0, 0.0 - co, 0.0, math.pi / 2, 5.0)),                                  # road along +y
+           S.Scenario(ego=(1000.0 - co * math.sqrt(0.5), -co * math.sqrt(0.5), 0.0, math.pi / 4, 5.0)),  # road at 45 deg
            S.Scenario(ego=(100.0 - co, 0.0, 0.0, 0.0, 5.0))]                                           # exactly on the centre line
     env = S.BatchSim(road, len(scs), p)
     env.reset_all(scs)
@@ -583,7 +585,7 @@ def check_preview_more() -> None:
     assert np.all(ahead[1] == 1) and np.all(on[1] == 1) and np.allclose(cs[1], 1.0), F[1]
     # centre-line tie resolved by the route heading -> own lane, not oncoming
     assert np.allclose(cs[2], 1.0), F[2]
-    print("  r2 preview: route extends past the last goal, heading-rotated ahead points, centre-line tie by heading")
+    print("  r2 preview: route extends past the last goal, 45-deg heading ahead points, centre-line tie by heading")
 
 
 def main() -> int:

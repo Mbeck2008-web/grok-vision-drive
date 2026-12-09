@@ -204,7 +204,10 @@ def main() -> None:
         for cam_id in CAMS:
             allc = [p for p in cp.pairs if p.cam == cam_id and p.pos is not None]
             cand = occ_sample(allc, a.occ_n)  # occlusion / sem cross-check sample
-            lat = set(id(p) for p in sample([p for p in allc if p.i in gt and any(recorded_lines(gt[p.i]))], a.n))
+            # lateral: rows whose gt has ego-lane lines, same stride rule, and (as at 02175c4) only those that are also in the
+            # evenly spaced --n frames; independent of --occ-n so the lateral numbers do not move with the cross-check sample
+            even = set(id(p) for p in sample(allc, a.n))
+            lat = set(id(p) for p in sample([p for p in allc if p.i in gt and any(recorded_lines(gt[p.i]))], a.n)) & even
             o = occ.setdefault((clip.name, cam_id), {"frames": 0, "leaks": 0,
                                                       "fwd_twin_traffic_px": 0, "fwd_sem_vehicle": 0,
                                                       "rev_sem_vehicle_px": 0, "rev_twin_traffic": 0,

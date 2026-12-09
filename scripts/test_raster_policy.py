@@ -396,6 +396,196 @@ def check_preview() -> None:
     print("  P10 preview: along=+1, against/oncoming=-1, road end and off-route bends off-road, no env mutation")
 
 
+
+# ----------------------------------------------------------------------------- r2 (mutation survivors)
+def check_feature_values() -> None:
+    """Every one of the 27 obs features against a hand computation."""
+    ego = np.array([[12.0, -1.5, 2.0, 0.1, -0.8, 0.4, 1.0, 25.0], [3.0, 0.0, 0.0, 0.0, 0.0, -2.9, 0.0, 13.0]])
+    goals = np.array([[[30.0, 8.0, 0.5], [60.0, 10.0, 0.0], [90.0, -4.0, 1.0]],
+                      [[-5.0, -20.0, 0.0], [7.0, 7.0, 7.0], [1.0, 1.0, 1.0]]])
+    mask = np.array([[1.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+    X = P.obs_features({"ego": ego, "goals": goals, "goal_mask": mask})
+    for r in range(2):
+        e, g, m = ego[r], goals[r], mask[r] > 0.5
+        want = [e[0] / 20, e[1] / 5, e[2] / 4, e[3] / 0.55, e[4] / 5, e[5] / math.pi, e[6], e[7] / 30]
+        for j in range(3):
+            want += [g[j, c] / 50 if m[j] else 0.0 for c in range(3)]
+        want += [float(v) for v in m]
+        gx, gy = g[0, 0], g[0, 1]
+        d = math.hypot(gx, gy)
+        kap = 2 * gy / max(d * d, 4.0)
+        want += [math.cos(e[5]), math.sin(e[5]), d / 50, math.cos(math.atan2(gy, gx)), math.sin(math.atan2(gy, gx)),
+                 20 * kap, e[0] ** 2 * kap / 4]
+        want = np.clip(want, -10, 10)
+        assert np.allclose(X[r], want, rtol=0, atol=1e-12), (r, X[r] - want)
+    mask0 = mask.copy(); mask0[:, 0] = 0.0
+    X0 = P.obs_features({"ego": ego, "goals": goals, "goal_mask": mask0})
+    assert np.all(X0[:, P.OBS_DIM - 5:] == 0.0) and np.all(X0[:, 8:11] == 0.0)   # no goal 0 -> no goal-0 features
+    for bad_mask in (np.zeros((2, 1)), np.zeros((2, 3, 1))):
+        try:
+            P.obs_features({"ego": ego, "goals": goals, "goal_mask": bad_mask})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"mask shape {bad_mask.shape} accepted")
+    print("  r2 feature values == hand computation (27 columns, 2 rows); mask (N,1) refused")
+
+
+def check_scripted_controller() -> None:
+    def obs(v, gx, gy, al=0.0, at=0.0, lim=30.0):
+        return {"ego": np.array([[v, al, at, 0.0, 0.0, 0.0, 1.0, lim]]), "goals": np.array([[[gx, gy, 0.0]] * 3]),
+                "goal_mask": np.array([[1.0, 1.0, 1.0]])}
+    a = lambda o: int(P.scripted_controller(o)[0])  # noqa: E731
+    assert a(obs(10.0, 20.0, 5.0)) % 3 == 2, "goal left -> +lat jerk"
+    assert a(obs(10.0, 20.0, -5.0)) % 3 == 0, "goal right -> -lat jerk"
+    assert a(obs(10.0, 40.0, 0.0)) % 3 == 1, "goal ahead -> no lat jerk"
+    assert a(obs(0.0, 40.0, 0.0)) // 3 == 3, "standing, goal ahead -> accelerate"
+    assert a(obs(30.0, 200.0, 0.0)) // 3 == 0, "30 m/s over the 20 m/s cap -> hard brake"
+    assert a(obs(15.0, 200.0, 0.0, lim=15.0)) // 3 == 2, "at the limit -> hold"
+    print("  r2 scripted controller: steer left/right/straight, accelerate, brake, hold")
+
+
+def check_mlp_edges() -> None:
+    pol = P.MLPPolicy(seed=0, hidden=(8,))
+    sd = pol.state_dict()
+    big = {k: (v * 1e3 if k.startswith("W") else v) for k, v in sd.items()}
+    pol.load_state_dict(big)
+    X = np.random.default_rng(0).normal(size=(20, P.FEAT_DIM)) * 5
+    loss, grads = pol.loss_and_grads(X, np.zeros(20, np.int64))
+    assert math.isfinite(loss) and all(np.all(np.isfinite(g)) for g in grads.values()), loss
+    s = pol.act(X, greedy=False, rng=np.random.default_rng(0))
+    assert np.all((s >= 0) & (s < 12))
+
+    class One:
+        def random(self, n):
+            return np.ones(n)
+    s = P.MLPPolicy(seed=0).act(X, greedy=False, rng=One())
+    assert np.all((s >= 0) & (s < 12)), s
+    # meta must match the policy even when every array shape does
+    sd = P.MLPPolicy(seed=0, hidden=(8,)).state_dict()
+    for meta in ([P.FEAT_DIM, 12, 9], [P.FEAT_DIM, 13, 8], [P.FEAT_DIM + 1, 12, 8]):
+        try:
+            P.MLPPolicy(seed=0, hidden=(8,)).load_state_dict(dict(sd, meta=np.array(meta, np.int64)))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"meta {meta} accepted")
+    print("  r2 MLP: 1e3-scaled weights keep loss/grads/sampling finite; u=1 sampling stays < 12; meta checked")
+
+
+def _oracle_expert(env, H, penalty=10.0, prog=0.02, pref=0.2):
+    import copy
+    base = P.scripted_controller(env.observe(), dt=env.p.dt)
+    out = np.full(env.n, P.ZERO_ACTION, np.int64)
+    for k in np.flatnonzero(~env.done):
+        sc = []
+        for a in range(P.N_ACTIONS):
+            e = copy.deepcopy(env, memo={id(env.road): env.road})
+            odo0 = float(e.odo[k])
+            acts = np.full(e.n, P.ZERO_ACTION); acts[k] = a
+            score, bad = 0.0, False
+            obs, r, te, tr, info = e.step(acts)
+            score += r[k]; bad |= bool(info["events"]["offroad"][k] or info["events"]["collision"][k])
+            for _ in range(H - 1):
+                if e.done[k]:
+                    break
+                obs, r, te, tr, info = e.step(P.scripted_controller(obs, dt=e.p.dt))
+                score += r[k]; bad |= bool(info["events"]["offroad"][k] or info["events"]["collision"][k])
+            sc.append(score + prog * (float(e.odo[k]) - odo0) - penalty * bad + (pref if a == base[k] else 0.0))
+        out[k] = int(np.argmax(sc))
+    return out
+
+
+def check_expert_oracle() -> None:
+    """LookaheadExpert == brute force (deepcopy the env, try all 12 actions) with moving traffic."""
+    p = S.SimParams(max_steps=200)
+    road = S.RoadIndex([S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 400, 46)], 4.0)])
+    co = p.center_offset
+    crossing = {1: [(0.3 * i, 22.0, 9.0 - 3.0 * i * 0.3 * 2.0, 0.0, -math.pi / 2, 4.6, 1.9) for i in range(30)],
+                2: [(0.3 * i, 60.0 - 4.0 * i * 0.3, -2.0, 0.0, math.pi, 4.6, 1.9) for i in range(30)]}
+    tl = S.TrafficLog(crossing)
+    scs = [S.Scenario(ego=(0.0 - co, -2.0, 0.0, 0.0, 12.0), goals=np.array([[60.0, -2.0, 0.0], [120.0, -2.0, 0.0]]), traffic=tl),
+           S.Scenario(ego=(10.0 - co, -3.2, 0.0, -0.15, 14.0), goals=np.array([[80.0, -2.0, 0.0]]), traffic=tl),
+           S.Scenario(ego=(380.0 - co, -2.0, 0.0, 0.0, 15.0), traffic=tl),
+           S.Scenario(ego=(30.0 - co, 2.0, 0.0, 0.0, 6.0), goals=np.array([[90.0, -2.0, 0.0]]))]
+    env = S.BatchSim(road, len(scs), p)
+    env.reset_all(scs)
+    ex = P.LookaheadExpert(road, p, horizon=6, chunk=3)     # chunk 3 < 4 slots: two chunks, padded la slots
+    n_cmp = 0
+    for _ in range(10):
+        if env.done.all():
+            break
+        a = ex(env)
+        assert np.array_equal(a, _oracle_expert(env, 6)), (a, _oracle_expert(env, 6), env.k)
+        n_cmp += int((~env.done).sum())
+        env.step(a)
+    print(f"  r2 expert == brute-force deepcopy planner on {n_cmp} slot-steps (moving traffic, road end, 2 chunks)")
+
+
+def check_eval_oracle() -> None:
+    road, train_s, eval_s, params = P.synthetic_world(seed=3, n_train=4, n_eval=6, max_steps=40)
+    # the expert plans each slot on its own, so a one-slot env must give the same episode
+    ex = P.LookaheadExpert(road, params, horizon=3)
+    actor = P.expert_actor(road, params, horizon=3)
+    m = P.evaluate(actor, road, eval_s, params)
+    per = []
+    for sc in eval_s:      # one-slot envs, by hand
+        env = S.BatchSim(road, 1, params)
+        obs = env.reset_all([sc])
+        ret = goals = steps = 0.0
+        off = coll = done = False
+        while not env.done[0]:
+            obs, r, te, tr, info = env.step(ex(env))
+            ret += r[0]; goals += info["goals_reached"][0]; steps += 1
+            off |= bool(info["events"]["offroad"][0]); coll |= bool(info["events"]["collision"][0])
+            done |= bool(info["events"]["route_done"][0])
+        per.append((ret, off, coll, goals, done, steps, float(env.odo[0])))
+    per = np.array(per, float)
+    want = dict(zip(("return", "offroad", "collision", "goals", "route_done", "steps", "progress_m"), per.mean(0)))
+    for k, v in want.items():
+        assert abs(m[k] - v) < 1e-9, (k, m[k], v)
+    assert 0 < want["offroad"] < 1, want     # both kinds of episode present
+    ra = P.random_actor(seed=5)
+    assert P.evaluate(ra, road, eval_s, params) == P.evaluate(ra, road, eval_s, params)   # actor is reset
+    st, (X, y) = P._run(P.random_actor(seed=2), road, eval_s, params, labeler=P.random_actor(seed=9))
+    assert len(X) == len(y) == int(st["steps"].sum()), (len(X), st["steps"].sum())
+    print(f"  r2 evaluate == per-episode hand loop ({len(eval_s)} episodes); reused actor reset; data rows == live steps")
+
+
+def check_train_pipeline_seed() -> None:
+    road, train_s, _, params = P.synthetic_world(seed=4, n_train=4, n_eval=1, max_steps=20)
+    res = P.train_bc_dagger(road, train_s, params, seed=13, dagger_iters=0, epochs=2, horizon=3)
+    ex = P.expert_actor(road, params, horizon=3)
+    _, (X, y) = P._run(ex, road, train_s, params, labeler=ex)
+    pol = P.MLPPolicy(seed=13)
+    P.fit_bc(pol, X, y, epochs=2, seed=13 * 1000)
+    a, b = res["policy"].state_dict(), pol.state_dict()
+    assert all(np.array_equal(a[k], b[k]) for k in a)
+    print("  r2 train_bc_dagger(seed) == MLPPolicy(seed) + fit_bc on expert rollouts")
+
+
+def check_preview_more() -> None:
+    p = S.SimParams(max_steps=30)
+    roads = [S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 350, 41)], 4.0),
+             S.road_from_centerline([(1000.0, y, 0.0) for y in np.linspace(-50, 350, 41)], 4.0)]
+    road = S.RoadIndex(roads)
+    co = p.center_offset
+    m = len(P.PREVIEW_S)
+    scs = [S.Scenario(ego=(320.0 - co, -2.0, 0.0, 0.0, 5.0), goals=np.array([[328.0, -2.0, 0.0]])),  # 1 goal, route runs out
+           S.Scenario(ego=(1000.0, 0.0 - co, 0.0, math.pi / 2, 5.0)),                                  # road along +y
+           S.Scenario(ego=(100.0 - co, 0.0, 0.0, 0.0, 5.0))]                                           # exactly on the centre line
+    env = S.BatchSim(road, len(scs), p)
+    env.reset_all(scs)
+    F = P.preview_features(env)
+    on, cs, ahead = F[:, :m], F[:, m:2 * m], F[:, 2 * m:]
+    # route past the only goal continues straight (along the last heading) and leaves the road end at x=350
+    assert on[0].tolist() == [1.0, 1.0, 1.0, 0.0], F[0]
+    assert np.all(ahead[1] == 1) and np.all(on[1] == 1) and np.allclose(cs[1], 1.0), F[1]
+    # centre-line tie resolved by the route heading -> own lane, not oncoming
+    assert np.allclose(cs[2], 1.0), F[2]
+    print("  r2 preview: route extends past the last goal, heading-rotated ahead points, centre-line tie by heading")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_features()
@@ -407,6 +597,13 @@ def main() -> int:
     check_expert()
     check_preview()
     check_eval_and_learning()
+    check_feature_values()
+    check_scripted_controller()
+    check_mlp_edges()
+    check_expert_oracle()
+    check_eval_oracle()
+    check_train_pipeline_seed()
+    check_preview_more()
     print(f"test_raster_policy: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

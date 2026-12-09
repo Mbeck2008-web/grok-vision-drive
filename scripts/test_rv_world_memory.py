@@ -608,7 +608,7 @@ def check_evict_past_cap_by_distance() -> None:
             assert len(m) <= cap, len(m)
         pos = m.points(4.5)[0]
         n_far = int((pos[:, 0] > 150.0).sum())
-        near = int(((pos[:, 0] > 11.0) & (pos[:, 0] < 21.0) & (pos[:, 2] < 0.05)).sum())  # strips k=6..9 (x 12..20)
+        near = int(((pos[:, 0] > 12.0) & (pos[:, 0] < 20.0) & (pos[:, 2] < 0.05)).sum())  # strips k=6..9 (x 12..20)
         if ego_kw:
             assert n_far == 0, ("far residue kept past the cap", n_far)
             assert near == 1600, ("near ground evicted", near)

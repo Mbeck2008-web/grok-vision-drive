@@ -273,8 +273,11 @@ class RoadIndex:
         found = (idx < len(self.keys)) & (self.keys[idx_c] == k) if len(self.keys) else np.zeros(len(k), bool)
         return self.table[np.where(found, idx_c, len(self.table) - 1)]
 
-    def query(self, xy, z) -> dict:
-        """On-road test + lane frame for points ``xy`` (N,2) at heights ``z`` (N,)."""
+    def query(self, xy, z, z_gate: float | None = None, heading=None) -> dict:
+        """On-road test + lane frame for points ``xy`` (N,2) at heights ``z`` (N,).
+
+        ``z_gate``: deck gate in m for this query (None = the index default). The index is never
+        mutated by a query. ``heading`` (N,): ego heading, used only to break lane ties (see below)."""
         xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
         z = np.asarray(z, dtype=np.float64).reshape(-1)
         n = len(xy)
@@ -301,7 +304,8 @@ class RoadIndex:
         up = self.u_prev[c]
         past_prev = rel[..., 0] * up[..., 0] + rel[..., 1] * up[..., 1] > 0.0
         capa = (t < 0.0) & self.cap_a[c] & past_prev & (da <= self.wa[c] + wm)
-        cover = ok & (rect | capa) & (dz <= self.z_gate_q)
+        gate = self.z_gate_q if z_gate is None else float(z_gate)
+        cover = ok & (rect | capa) & (dz <= gate)
         score = np.where(cover, dz + 1e-3 * np.abs(d) / np.maximum(hw, 1e-6), np.inf)
         j = np.argmin(score, axis=1)
         rows = np.arange(n)
@@ -311,16 +315,40 @@ class RoadIndex:
         ll, lr = self.lanes_left[s], self.lanes_right[s]
         nl = ll + lr
         lw = 2.0 * hwj / nl
-        k = np.clip(np.floor((dj + hwj) / np.maximum(lw, 1e-9)), 0, nl - 1)
+        f = (dj + hwj) / np.maximum(lw, 1e-9)
+        k = np.clip(np.floor(f), 0, nl - 1).astype(np.int64)
         fwd = (k < lr) ^ self.flip[s]
-        dc = -hwj + (k + 0.5) * lw
         lane_head = np.where(fwd, self.heading[s], self.heading[s] + np.pi)
+        k_lane = k
+        if heading is not None:
+            # Lane tie: the ego's box centre sits on the boundary between two lanes of opposite
+            # direction (e.g. exactly on the centre line of a two-way road; floor would put it in
+            # the left, oncoming lane). Pick the lane whose direction agrees with the ego heading.
+            # Boundaries between same-direction lanes are not ties. Clear of a boundary the
+            # geometric lane is kept, so driving against a lane stays wrong-way.
+            hd = np.asarray(heading, dtype=np.float64).reshape(-1)
+            near = np.round(f)
+            kb = near.astype(np.int64)
+            tie = on & (kb >= 1) & (kb <= nl - 1) & (np.abs(f - near) * lw < LANE_TIE_TOL_M)
+            low_fwd = ((kb - 1) < lr) ^ self.flip[s]
+            high_fwd = (kb < lr) ^ self.flip[s]
+            tie &= low_fwd != high_fwd
+            ego_fwd = np.cos(_wrap(hd - self.heading[s])) >= 0.0
+            pick_low = tie & (ego_fwd == low_fwd)
+            pick_high = tie & ~pick_low
+            fwd = np.where(pick_low, low_fwd, np.where(pick_high, high_fwd, fwd))
+            k_lane = np.where(pick_low, kb - 1, np.where(pick_high, kb, k))
+            lane_head = np.where(fwd, self.heading[s], self.heading[s] + np.pi)
+        dc = -hwj + (k_lane + 0.5) * lw
         lane_off = np.where(fwd, dj - dc, dc - dj)
         return {"on_road": on, "d": np.where(on, dj, 0.0), "z_road": np.where(on, zr[rows, j], z),
                 "lane_off": np.where(on, lane_off, 0.0), "lane_head": np.where(on, lane_head, 0.0),
                 "theta_lane": np.where(on, _wrap(lane_head), 0.0), "seg": np.where(on, s, -1)}
 
     z_gate_q: float = 1.5
+
+
+LANE_TIE_TOL_M = 1e-5  # distance to a lane boundary that still counts as "on" it (float noise only)
 
 
 # --------------------------------------------------------------------------- traffic replay
@@ -412,15 +440,20 @@ class TrafficLog:
                 out[aid] = (float(pos[0, 0]), float(pos[0, 1]), float(pos[0, 2]), float(h[0]), float(ln), float(wd))
         return out
 
-    def grid(self, t0: float, dt: float, n_steps: int, max_agents: int) -> dict:
+    def grid(self, t0: float, dt: float, n_steps: int, max_agents: int, near=None) -> dict:
         ts = float(t0) + dt * np.arange(n_steps + 1)
         rows = []
         for aid in self.ids:
             pos, h, valid, ln, wd = self._eval(aid, ts)
             if valid.any():
                 rows.append((aid, pos, h, valid, ln, wd))
-        # keep the agents present earliest/closest in time order if over budget
-        rows = rows[:max_agents]
+        if len(rows) > max_agents:
+            # over budget: keep the max_agents agents nearest to the ego spawn (``near``) at any
+            # step of the episode (closest approach on the replay clock), ties by id order
+            ego = np.zeros(2) if near is None else np.asarray(near, dtype=np.float64)[:2]
+            dist = [float(np.hypot(*(r[1][r[3], :2] - ego).T).min()) for r in rows]
+            order = sorted(range(len(rows)), key=lambda j: (dist[j], j))[:max_agents]
+            rows = [rows[j] for j in sorted(order)]
         A = len(rows)
         out = {"ids": [r[0] for r in rows],
                "pos": np.zeros((n_steps + 1, A, 3)), "heading": np.zeros((n_steps + 1, A)),
@@ -489,12 +522,14 @@ class Scenario:
     _cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     def traffic_grid(self, p: SimParams) -> dict:
-        key = ("tr", p.dt, p.max_steps, p.max_agents)
+        co = p.center_offset
+        near = (float(self.ego[0]) + co * math.cos(float(self.ego[3])), float(self.ego[1]) + co * math.sin(float(self.ego[3])))
+        key = ("tr", p.dt, p.max_steps, p.max_agents, near)
         if key not in self._cache:
             if self.traffic is None:
                 self._cache[key] = TrafficLog({}).grid(self.t0, p.dt, p.max_steps, p.max_agents)
             else:
-                self._cache[key] = self.traffic.grid(self.t0, p.dt, p.max_steps, p.max_agents)
+                self._cache[key] = self.traffic.grid(self.t0, p.dt, p.max_steps, p.max_agents, near=near)
         return self._cache[key]
 
     def signal_grid(self, p: SimParams):
@@ -636,7 +671,6 @@ class BatchSim:
         self.road = road
         self.n = int(n)
         self.p = params or SimParams()
-        road.z_gate_q = self.p.z_gate
         p, N = self.p, self.n
         H = p.max_steps + 1
         z = lambda *s, d=np.float64: np.zeros(s, d)  # noqa: E731
@@ -715,7 +749,7 @@ class BatchSim:
     def observe(self, q: dict | None = None) -> dict:
         cx, cy = self._center()
         if q is None:
-            q = self.road.query(np.stack([cx, cy], 1), self.z)
+            q = self.road.query(np.stack([cx, cy], 1), self.z, self.p.z_gate, heading=self.psi)
         c, s = np.cos(self.psi), np.sin(self.psi)
         idx = self.gi[:, None] + np.arange(3)[None, :]
         mask = idx < self.n_goals[:, None]
@@ -751,7 +785,7 @@ class BatchSim:
         self.k = self.k + act
         self.odo = self.odo + np.where(act, ell, 0.0)
         cx, cy = self._center()
-        q = self.road.query(np.stack([cx, cy], 1), self.z)
+        q = self.road.query(np.stack([cx, cy], 1), self.z, self.p.z_gate, heading=self.psi)
         on = q["on_road"]
         self.z = np.where(act & on, q["z_road"], self.z)
         kk = np.minimum(self.k, p.max_steps)

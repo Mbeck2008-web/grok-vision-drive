@@ -806,6 +806,9 @@ def check_zgate_per_env_no_shared_mutation() -> None:
         for (r0, t0, u0, o0, e0), (r1, t1, u1, o1, e1) in zip(*out):
             assert r0 == r1 and t0 == t1 and u0 == u1 and o0 == o1 and np.array_equal(e0, e1), (gate, out)
         assert out[1][0][3] == (not want_on), (gate, out[1][0])
+        # the reset observation (observe() query) uses the env's gate too: ego[6] = on_road
+        obs_reset = shared.reset(scenario=scen(y=-2.0, z=1.5, v=5.0), seed=0)
+        assert bool(obs_reset["ego"][6]) == want_on, (gate, obs_reset["ego"])
     # two batch envs with different gates on one index, interleaved with scalar envs
     b_small = S.BatchSim(road, 2, S.SimParams(z_gate=1.0))
     b_big = S.BatchSim(road, 2, S.SimParams(z_gate=2.0))
@@ -872,6 +875,14 @@ def check_centerline_tie() -> None:
     # without a heading the query keeps the geometric lane (left of centre line = oncoming)
     q = road.query(np.array([[5.0, 0.0]]), np.zeros(1))
     assert np.allclose(np.abs(_wrap_np(q["lane_head"])), math.pi), q["lane_head"]
+    # a boundary between two lanes of the SAME direction is not a tie: the geometric lane is kept
+    # (floor -> the left lane, lane_off = -2 m from its centre), whatever the ego heading
+    for lanes in (dict(lanes_left=0, lanes_right=2, one_way=True), dict(lanes_left=2, lanes_right=2)):
+        same = S.RoadIndex([S.road_from_centerline([(x, 0, 0) for x in np.linspace(-50, 350, 41)], 4.0, **lanes)])
+        yb, half_lw = (0.0, 2.0) if lanes["lanes_left"] == 0 else (-2.0, 1.0)  # boundary between two +x lanes
+        for h in (0.0, math.pi):
+            q = same.query(np.array([[5.0, yb]]), np.zeros(1), heading=np.array([h]))
+            assert np.allclose(q["lane_off"], -half_lw) and np.allclose(q["lane_head"], 0.0), (lanes, h, q["lane_off"], q["lane_head"])
     print("  centre-line tie: ego on the centre line is not wrong-way (heading-aligned lane), 300 prop cases")
 
 
@@ -919,6 +930,24 @@ def check_traffic_cap_nearest() -> None:
     # under budget: nothing dropped
     g2 = sc.traffic_grid(S.SimParams(max_agents=64))
     assert len(g2["ids"]) == 40
+    # spawn far from the world origin (so "distance to origin" is not "distance to ego")
+    sc_far = scen(x=150.0, y=-2.0, v=5.0, traffic=log)
+    g3 = sc_far.traffic_grid(p)
+    ego_far = np.array([150.0 + co, -2.0])
+    best = {aid: float(np.hypot(*(tr[:, 1:3] - ego_far).T).min()) for aid, tr in log.tracks.items()}
+    want = sorted(best, key=lambda a_: (best[a_], str(a_)))[:8]
+    assert sorted(g3["ids"]) == sorted(want), (sorted(g3["ids"]), sorted(want))
+    # closest approach over the episode, not the distance at t0: id 50 starts 200 m ahead and drives
+    # past the ego; ids 1000+ sit ~15-50 m ahead; id 51 sits 60 m behind
+    rows = []
+    for t in np.arange(0.0, 61.0, 0.5):
+        tr = [{"id": 50, "pos": [200.0 - 5.0 * t, -2.0, 0.0], "heading_rad": math.pi, "length_m": 4.6, "width_m": 2.0},
+              {"id": 51, "pos": [-60.0, -2.0, 0.0], "heading_rad": 0.0, "length_m": 4.6, "width_m": 2.0}]
+        for j in range(6):
+            tr.append({"id": 1000 + j, "pos": [15.0 + 7.0 * j, -2.0, 0.0], "heading_rad": 0.0, "length_m": 4.6, "width_m": 2.0})
+        rows.append({"t": float(t), "traffic": tr})
+    g4 = scen(y=-2.0, v=0.0, traffic=S.TrafficLog.from_rows(rows)).traffic_grid(S.SimParams(max_agents=7))
+    assert 50 in g4["ids"] and 51 not in g4["ids"] and len(g4["ids"]) == 7, g4["ids"]
     print("  traffic cap keeps the 8 agents nearest the ego spawn (far low ids dropped)")
 
 

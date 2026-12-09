@@ -50,6 +50,10 @@ def main() -> int:
     ap.add_argument("--ent", type=float, default=0.0)
     ap.add_argument("--bc-coef", type=float, default=0.0)
     ap.add_argument("--value-warmup", type=int, default=0)
+    ap.add_argument("--shape-progress", type=float, default=0.0,
+                    help="TRAINING-only reward: + this per metre driven (evaluation is never shaped)")
+    ap.add_argument("--shape-goal", type=float, default=0.0,
+                    help="TRAINING-only reward: + this per goal reached (evaluation is never shaped)")
     ap.add_argument("--target-kl", type=float, default=None)
     ap.add_argument("--eval-every", type=int, default=10, help="held-out eval every N global iterations (0 = off)")
     ap.add_argument("--skip-baselines", action="store_true")
@@ -110,11 +114,14 @@ def main() -> int:
     resume = Q.load_train_state(a.state) if a.resume else None
     if resume is not None:
         print("resume", json.dumps({"from_iter": resume["iter"], "state": str(a.state)}), flush=True)
+    if a.shape_progress or a.shape_goal:
+        print("shaping", json.dumps({"progress_per_m": a.shape_progress, "per_goal": a.shape_goal,
+                                     "training_only": True}), flush=True)
     t = time.perf_counter()
     res = Q.train_ppo(road, tr, params, init_policy=None if resume is not None else P.MLPPolicy.load(a.bc),
                       seed=a.seed, iters=a.iters, horizon=a.rollout, epochs=a.epochs, batch=a.batch, lr=a.lr,
                       ent_coef=a.ent, bc_coef=a.bc_coef, value_warmup=a.value_warmup, target_kl=a.target_kl,
-                      callback=cb, resume=resume)
+                      callback=cb, resume=resume, shape_progress_w=a.shape_progress, shape_goal_w=a.shape_goal)
     wall = round(time.perf_counter() - t, 1)
     print("ppo_train_wall_s", wall, flush=True)
     ac = res["ac"]

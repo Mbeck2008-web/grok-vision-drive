@@ -573,6 +573,17 @@ def check_resume_script() -> None:
             return [x["return"] for x in seg]
         assert ev0(0, 1) == ev0(0, 2), "PPO seed changed the world"
         assert ev0(0, 1) != ev0(1, 1), "world seed did not change the world"
+        # --shape-progress / --shape-goal reach the trainer (training-only), and are part of the resume config
+        sh = ["--shape-progress", "0.05", "--shape-goal", "1.0"]
+        o_sh = run(["--iters", "2", "--seed", "7", "--state", str(d / "sh.npz")] + sh, "sh1")
+        assert '"training_only": true' in o_sh, o_sh[-500:]
+        a_sh = Q.ActorCritic.load(d / "sh1" / "ppo_final.npz")
+        a_pl = Q.ActorCritic.load(d / "seg1" / "ppo_final.npz")           # same seed, 2 iterations, unshaped
+        assert not _same_sd(a_sh.state_dict(), a_pl.state_dict()), "script shaping flags had no effect"
+        r = subprocess.run(base + ["--iters", "1", "--seed", "7", "--state", str(d / "sh.npz"), "--resume"],
+                           capture_output=True, text=True, env=env, timeout=120, cwd=str(ROOT))
+        assert r.returncode != 0 and "config" in r.stderr, (r.returncode, r.stderr[-400:])
+        run(["--iters", "1", "--seed", "7", "--state", str(d / "sh.npz"), "--resume"] + sh, "sh2")
         # --resume without a state file must fail loudly instead of silently starting over
         r = subprocess.run(base + ["--iters", "1", "--state", str(d / "nope.npz"), "--resume"], capture_output=True,
                            text=True, env=env, timeout=120, cwd=str(ROOT))

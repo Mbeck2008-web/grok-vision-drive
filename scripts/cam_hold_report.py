@@ -35,6 +35,8 @@ if str(ROOT) not in sys.path:
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+from eval_onnx_holdout import add_clip_split_args, holdout_rows, parse_holdout_clips  # noqa: E402
+
 import numpy as np  # noqa: E402
 
 
@@ -46,8 +48,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mask-events", action="store_true", help="Same as train_scene --mask-events.")
     parser.add_argument("--holdout-blocks", type=int, default=None, help="Same as train_scene (default 1 or GVD_HOLDOUT_BLOCKS).")
     parser.add_argument("--holdout-cells-file", type=Path, default=None, help="Load this cell list (never chooses one).")
+    add_clip_split_args(parser)
     parser.add_argument("--json", action="store_true", help="Print JSON instead of the table.")
     return parser
+
+
+def _row_key(row: dict) -> tuple[str, int]:
+    return str(row.get("source") or ""), int(row["i"])
 
 
 def _pct(black: int, total: int) -> float | None:
@@ -62,17 +69,16 @@ def report(
     mask_events: bool = False,
     holdout_blocks: int = 1,
     holdout_cells_file: Path | None = None,
+    holdout_clips: tuple[str, ...] = (),
+    holdout_buffer_m: float = 10.0,
 ) -> dict[str, Any]:
-    from eval_onnx_holdout import holdout_rows
 
-    from python.data.cam_hold import BLACK_STAT_AGE_S, CAM_AGE_ORDER, NEVER_HELD, ROW_HOLD_KEY, annotate_hold, stat_age
-    from python.data.raw_frames import load_scene_rows, refuse_lossy
+    # One selection and one plan (the trainer's), shared with eval_onnx_holdout: the holdout slices and the
+    # train side come from the same plan, old #187 (default) or #326 whole-clip (--holdout-clips).
+    from python.data.cam_hold import BLACK_STAT_AGE_S, CAM_AGE_ORDER, NEVER_HELD, ROW_HOLD_KEY, stat_age
     from python.debug.lane_targets import lane_center_is_valid, lane_gt_from_record
-    from python.train.continual import CHUNK_MAX, pass_plan
-    from python.train.event_mask import drop_masked, mask_file_sources
-    from python.train.scene_loader import select_training_rows
 
-    root = Path(root)
+    shared: dict[str, Any] = {}
     slices, selection = holdout_rows(
         root,
         cams=cams,
@@ -81,29 +87,18 @@ def report(
         holdout_blocks=holdout_blocks,
         holdout_cells_file=holdout_cells_file,
         cam_age=True,
+        holdout_clips=tuple(holdout_clips),
+        holdout_buffer_m=holdout_buffer_m,
+        plan_out=shared,
     )
-    held_ids = {int(row["i"]) for rows in slices for row in rows}
-    # The train rows: the same selection, every plan row that is not holdout.
-    refuse_lossy(root)
-    state_rows = load_scene_rows(root)
-    sources = mask_file_sources(root, state_rows, mask_files)
-    rows, _missing, _excluded = select_training_rows(root, state_rows, cams=cams, dropped={})
-    if mask_events:
-        from python.train.event_mask import mask_event_rows
-
-        rows, _counts = mask_event_rows(root, rows)
-    if sources:
-        rows = drop_masked(rows, set().union(*(source["ids"] for source in sources)))
-    cells = None
-    if holdout_cells_file is not None:
-        from python.train.continual import load_holdout_cells
-
-        cells = load_holdout_cells(Path(holdout_cells_file), rows)
-    plan = pass_plan(rows, CHUNK_MAX, CHUNK_MAX // 2, blocks=int(holdout_blocks), cells=cells)
-    annotate_hold(state_rows, rows, plan)
-    train_ids = {int(row["i"]) for item in plan if item.get("kind") != "holdout" for row in item.get("rows") or []}
-    train = [row for row in rows if int(row["i"]) in train_ids]
+    plan = shared["plan"]
+    # By row key (source, i): _block_plan copies its train rows, and ``i`` alone repeats across roots.
+    rows = shared["rows"]
+    train_keys = {_row_key(row) for item in plan if item.get("kind") != "holdout" for row in item.get("rows") or []}
+    train = [row for row in rows if _row_key(row) in train_keys]
     hold = [row for rows_ in slices for row in rows_]
+    if any(_row_key(row) in train_keys for row in hold):
+        raise RuntimeError("a holdout row is also a train row")
 
     def scored(row: dict) -> bool:
         tech = row.get("tech") if isinstance(row.get("tech"), dict) else row
@@ -147,8 +142,6 @@ def report(
             "median": None if capped.size == 0 else round(float(np.median(capped)), 4),
             "p95": None if capped.size == 0 else round(float(np.percentile(capped, 95)), 4),
         }
-    if held_ids & train_ids:
-        raise RuntimeError("a holdout row is also a train row")
     return out
 
 
@@ -175,10 +168,20 @@ def table(result: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        result = _report_from_args(args)
+    except ValueError as exc:
+        print(f"cam_hold_report: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=1) if args.json else table(result), flush=True)
+    return 0
+
+
+def _report_from_args(args: argparse.Namespace) -> dict[str, Any]:
     from python.train.cam_strip import parse_cams
     from python.train.train_scene import resolve_holdout_blocks
 
-    result = report(
+    return report(
         args.strips,
         # As train_scene: an empty --cams is all eight (main still keys the selection).
         cams=parse_cams(args.cams),
@@ -186,9 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         mask_events=bool(args.mask_events),
         holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
         holdout_cells_file=args.holdout_cells_file,
+        holdout_clips=parse_holdout_clips(args.holdout_clips),
+        holdout_buffer_m=float(args.holdout_buffer_m),
     )
-    print(json.dumps(result, indent=1) if args.json else table(result), flush=True)
-    return 0
 
 
 if __name__ == "__main__":

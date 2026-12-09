@@ -1264,9 +1264,16 @@ def _lane_gt_parts(
         bce = bce_per.sum() / drive_valid.sum().clamp(min=1.0)
     else:
         bce = functional.binary_cross_entropy(conf, goal[:, -1])
-    values = torch.nan_to_num(pred_v[:, :-1], nan=0.0)
-    goal_v = torch.nan_to_num(goal[:, :-1], nan=0.0)
-    value_mask = mask[:, :-1]
+    # A slot is supervised only when its mask is on AND its stored goal is finite.
+    # A NaN goal under mask 1 is a corrupt record, not "a lane at 0 m": it leaves
+    # the mean. The goal is swapped to 0 only so the masked slot's (zeroed)
+    # gradient cannot turn into NaN * 0. The prediction is NOT sanitised: a NaN
+    # head output stays a NaN loss instead of being hidden as a finite number.
+    goal_raw = goal[:, :-1]
+    goal_ok = torch.isfinite(goal_raw)
+    values = pred_v[:, :-1]
+    goal_v = torch.where(goal_ok, goal_raw, torch.zeros_like(goal_raw))
+    value_mask = mask[:, :-1] * goal_ok.to(dtype)
     denom = value_mask.sum().clamp(min=1.0)
     kind = str(lane_loss or "huber").strip().lower()
     if kind in ("mse", "l2"):
@@ -1374,11 +1381,18 @@ class LaneGtCoverage:
 
 
 def head_names(heads: tuple[str, ...] | list[str] | None) -> frozenset[str]:
-    """Which scene heads contribute loss. Empty means every head."""
+    """Which scene heads contribute loss. ``None`` means every default head.
+
+    An empty tuple or list trains none of the named scene heads (``aux_depth`` /
+    ``aux_sem`` still pull when their weights are > 0). Used by ``--recipe trainer2``
+    stage 1 (depth/sem only).
+    """
     from python.train.cam_strip import parse_heads
 
-    if not heads:
+    if heads is None:
         return frozenset(HEAD_NAMES)
+    if len(tuple(heads)) == 0:
+        return frozenset()
     return frozenset(parse_heads(",".join(str(name) for name in heads)))
 
 

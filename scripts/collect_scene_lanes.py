@@ -55,7 +55,7 @@ and ``sem_classes.json``. LiDAR and radar stay off.
 West-coast spawns skip roads whose next 300 m has painted lanes on less than
 ``--min-paint-cov`` of the probes (default 0.5, 0 disables). The weave guard
 (on; ``--no-weave-guard`` turns it off) keeps weaves off unpainted stretches
-and junctions, and ends an excursion when its 60 m ``ai.setLine`` runs out.
+and junctions, and ends an excursion when its 60 m set_line window runs out.
 Excursions start after a cruise gap (``--excursion-gap-min-s`` and
 ``--excursion-gap-max-s``, both default ``CRUISE_S`` = 60 s). Each gap is
 one uniform draw from ``--excursion-seed`` (default 0), taken again only
@@ -481,6 +481,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--no-excursions", action="store_true", help="Stay centered. Default weaves and lane changes.")
     parser.add_argument(
+        "--route-plan",
+        default="",
+        metavar="FILE",
+        help=(
+            "JSON route from python/collect/long_route.py (collect_clips.py writes one per long highway clip). "
+            "The first spawn is the route's highway end, facing along it, and the AI is driven along the route "
+            "(highway to the far end, then the return loop) with rolling set_line windows; span roaming takes over "
+            "at the end or when the car leaves the route. Needs --maps to be exactly the route's map. Turns excursions "
+            "off and the stall/impact deck respawns off (the stationary abort and recover stays). When a stop is not fixed by the "
+            "recover and the segment ends, the respawn is on the route (RESUME_NUDGE_M past the farthest point reached, at "
+            "most MAX_RESUMES times), never a deck draw; with none left the clip stops (spawn_failed). --respawn-min is ignored."
+        ),
+    )
+    parser.add_argument(
         "--excursion-gap-min-s",
         type=float,
         default=CRUISE_S,
@@ -643,6 +657,18 @@ def build_parser() -> argparse.ArgumentParser:
             "Frames are kept."
         ),
     )
+    parser.add_argument(
+        "--stepped",
+        action="store_true",
+        help=(
+            "Pause BeamNG (set_deterministic + pause) and advance each 0.1 s tick with control.step(N, wait=True) "
+            "instead of the wall sleep; re-read each camera until two reads match (python/collect/stepped.py). "
+            "Off (default): the recording is unchanged."
+        ),
+    )
+    parser.add_argument("--step-fps", type=int, default=60, help="--stepped: set_deterministic fps; steps per tick = 0.1 s x fps (60 -> 6).")
+    parser.add_argument("--stepped-max-reads", type=int, default=6, help="--stepped: cap on camera reads per tick; a camera still changing is flagged unsettled.")
+    parser.add_argument("--stepped-gap-s", type=float, default=0.1, help="--stepped: wall seconds between settle re-reads (shared-memory re-reads need real time to change).")
     return parser
 
 
@@ -1065,6 +1091,20 @@ def decode_issues(root: Path) -> list[str]:
     return []
 
 
+ROUTE_PLACE_FAIL_SOURCES = ("spawn", "segment", "recheck", "low_yield")
+
+
+def failed_route_place_message(source: str, map_name: str, err: str) -> str | None:
+    """Error string when a route place fails, or None to keep the current pose.
+
+    ``low_yield`` and ``segment`` must not be swallowed: the caller would keep
+    driving. stall/impact mid-run still keep the current pose.
+    """
+    if source in ROUTE_PLACE_FAIL_SOURCES:
+        return f"{map_name}: legal spawn pose could not be placed: {err}"
+    return None
+
+
 def start_freeroam(bng: Any, level: str) -> bool:
     """Ask the running session to load ``level``. Does not close BeamNGpy.
 
@@ -1158,7 +1198,18 @@ def road_lanes(roads: list[Any], hit: object) -> int | None:
         return None
 
 
-def _queue(vehicle: Any, command: str) -> None:
+def _queue(vehicle: Any, command: object) -> None:
+    from python.collect.excursion import is_set_line
+
+    if is_set_line(command):
+        _tag, line, cling = command  # type: ignore[misc]
+        fn = getattr(getattr(vehicle, "ai", None), "set_line", None)
+        if not callable(fn):
+            raise RuntimeError("vehicle has no ai.set_line")
+        fn(line, cling=cling)
+        return
+    if not isinstance(command, str):
+        raise TypeError(f"unsupported AI command: {command!r}")
     fn = getattr(vehicle, "queue_lua_command", None)
     if callable(fn):
         try:
@@ -1744,6 +1795,13 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None, run: RunStop) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.stepped:
+        from python.collect.stepped import steps_per_tick
+
+        try:
+            steps_per_tick(0.1, args.step_fps)
+        except ValueError as exc:
+            parser.error(f"--step-fps: {exc}")
     from python.collect.excursion import excursion_gap_bounds, excursion_seed
 
     try:
@@ -1783,6 +1841,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         yaw_rate_from_dirs,
     )
     from python.collect.tick_log import TICKS_FILE, TickLog
+    from python.collect.stepped import settle_frames, stepped_block
+    from python.data.capture_stamp import stepped_stamp
     from python.data.raw_queue import RawWriteQueue
     from python.debug.gt_geom import RoadFollow, follow_label, heading_from_dir
     from python.debug.gt_logger import load_road_polys
@@ -1830,6 +1890,16 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         map_names = tuple(DEFAULT_MAPS)
     segment_s = max(60.0, float(args.segment_min) * 60.0)
     excursions_on = not bool(args.no_excursions)
+    route_driver = None
+    if args.route_plan:
+        from python.collect.long_route import RouteDriver, load_route_plan
+
+        try:
+            route_driver = RouteDriver(load_route_plan(args.route_plan, map_names))
+        except ValueError as exc:
+            print(f"collect {exc}", file=sys.stderr)
+            return 2
+        excursions_on = False
     vary_env = bool(map_names) and not bool(args.no_vary_env)
     # Off the spawn deck (other maps) the range is 8-17, clamped to the flags like a spawn type.
     flags_set = args.speed_min is not None or args.speed_max is not None
@@ -1936,6 +2006,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     widen_socket_timeout(bng, 120.0)
     writer = None
     ticks = TickLog(None)
+    stepper = None
+    if args.stepped:
+        from python.collect.stepped import Stepper
+
+        stepper = Stepper(bng, period_s=0.1, fps=args.step_fps, max_reads=args.stepped_max_reads, gap_s=args.stepped_gap_s)
+        run.pin["stepped"] = stepper.meta
+        print(f"collect stepped {json.dumps(stepper.meta, sort_keys=True)}", flush=True)
     try:
         skipped_levels: list[str] = []
         if map_names:
@@ -2122,7 +2199,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         # Seconds the painted lane at the car has been missing during a weave.
         paint_lost_s = 0.0
         PAINT_LOST_S = 0.5
-        impact_respawn_on = not bool(getattr(args, "no_impact_respawn", False))
+        # A route run keeps the car on its route: a deck respawn would teleport it off the route.
+        impact_respawn_on = not bool(getattr(args, "no_impact_respawn", False)) and route_driver is None
         impact_respawn_due = False
         impact_respawns: dict[str, int] = {"impacts": 0, "deck": 0, "recover": 0, "abort_same_tick": 0}
         loaded_map = ""
@@ -2147,7 +2225,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         recheck_min = max(0.0, float(getattr(args, "recheck_cov_min", 0.0) or 0.0))
         recheck_s = recheck_min * 60.0
         recheck_mark = 0.0
-        stall_respawn_s = max(0.0, float(getattr(args, "stall_respawn_s", 0.0) or 0.0))
+        stall_respawn_s = 0.0 if route_driver is not None else max(0.0, float(getattr(args, "stall_respawn_s", 0.0) or 0.0))
         # Loop seconds since the last spawn, recover or level load (the
         # driving clock stops while the car stands, so settle cannot be used).
         since_spawn = [0.0]
@@ -2155,6 +2233,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         # Stall respawns in a row with no recorded row, and done_s at the last one.
         stall_streak: list[float] = [0, -1.0]
         tick_dt = 0.1
+        stepped_prev_sig: dict[str, str] = {}
         # Phase-scheduled capture (raw_frames.CameraSchedule). Reset on
         # respawn and level load; the first tick after is the new anchor.
         cam_sched = CameraSchedule(cam_rates)
@@ -2234,12 +2313,19 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             write_collect_status(status_root, payload)
 
         def _tick_sleep(mark: float) -> None:
-            """Sleep the rest of the 0.1 s period and log how long the sleep took."""
+            """Sleep the rest of the 0.1 s period and log how long the sleep took (--stepped: step the sim)."""
             began = time.monotonic()
-            time.sleep(tick_sleep_s(began - mark, 0.1))
+            if stepper is not None:
+                stepper.step()
+            else:
+                time.sleep(tick_sleep_s(began - mark, 0.1))
             done = time.monotonic()
             ticks.add("sleep_s", done - began)
             ticks.end(done)
+
+        def _tick_elapsed(mark: float) -> float:
+            """Seconds this tick covered: wall time, or the stepped sim period."""
+            return stepper.period_s if stepper is not None else max(1e-3, time.monotonic() - mark)
 
         def _hz() -> float:
             try:
@@ -2280,6 +2366,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         def _wait_for_level_settle(label: str) -> int | None:
             nonlocal last_error
+            if stepper is not None:
+                stepper.release()  # the settle waits on a live frame rate
             if not cams:
                 return None
             hold_s = LEVEL_SETTLE_HOLD_S if SETTLE_S > 0.0 else 0.0
@@ -2338,6 +2426,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         def _settle_after_teleport(source: str) -> tuple[float, float, float]:
             nonlocal impact_respawn_due
+            if stepper is not None:
+                stepper.release()
             impact_respawn_due = False
             min_wait = TELEPORT_SETTLE_S if SETTLE_S > 0.0 else 0.0
             hold_s = TELEPORT_RATE_HOLD_S if SETTLE_S > 0.0 else 0.0
@@ -2377,10 +2467,100 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             nonlocal segment_open, follow, label_hit, mark_recover, done_s, recover_lost_s
             nonlocal schedule_cut, last_end_done, stuck_ends, loaded_index, spawn_mark, recheck_mark
             segment_aborts += 1
+            if stepper is not None:
+                stepper.release()  # a teleport runs on a live sim; the next tick's step() pauses again
             print(f"collect abort {reason} segment={segment_id}", flush=True)
             last_error = f"{segment_id} {reason}"
             stall_s = max(0.0, float(live.slow_s)) if reason in ("stationary", "impact") else 0.0
-            if segment_aborts >= 2 and reason in HARD_SEGMENT_REASONS:
+            end_segment = (segment_aborts >= 2 and reason in HARD_SEGMENT_REASONS) or reason == "wrong_deck"
+            if not end_segment:
+                from python.collect.level_session import place_vehicle, recover_points, snap_to_road
+
+                here = None
+                if isinstance(pos, (list, tuple)) and len(pos) >= 3:
+                    here = (float(pos[0]), float(pos[1]), float(pos[2]))
+                placed = None
+                for near in recover_points(here, spawn_pos):
+                    try:
+                        placed = snap_to_road(bng, near)
+                    except Exception as exc:
+                        # Session errors come back as None; anything else is a bad
+                        # road read. Record why, then let it end the run.
+                        run.stop("road_read_error", f"{type(exc).__name__}: {exc}")
+                        raise
+                    if placed is not None:
+                        break
+                if placed is None:
+                    message = f"{segment_id} aborted: {reason}; no road pose to respawn"
+                else:
+                    moved, mrot = placed
+                    shift = place_vehicle(bng, vehicle, moved, mrot)
+                    if shift:
+                        message = f"{segment_id} aborted: {reason}; respawn failed: {shift}"
+                    else:
+                        print(
+                            f"collect recover {segment_id} ({moved[0]:.1f},{moved[1]:.1f},{moved[2]:.1f})",
+                            flush=True,
+                        )
+                        wait_t0, wait_t1, settled_hz = _settle_after_teleport("recover")
+                        if route_driver is not None and route_driver.active:
+                            from python.collect.long_route import route_place_z_error, route_plan_z
+
+                            plan_z = route_plan_z(
+                                route_driver.route, float(moved[0]), float(moved[1]), route_driver.index
+                            )
+                            # Compare settled z to the route plan z, not the snap pose
+                            # (snap and settle can both land on a stacked deck).
+                            deck_err = route_place_z_error(
+                                (moved[0], moved[1], plan_z), _settled_xyz(vehicle)
+                            )
+                            if deck_err:
+                                # Do not start following or send set_line. End the
+                                # segment so the next open is a route resume (the
+                                # cap is consumed; never loop forever on this deck).
+                                print(f"collect recover {segment_id} failed {deck_err}", flush=True)
+                                last_error = f"{segment_id} aborted: {reason}; respawn failed: {deck_err}"
+                                end_segment = True
+                        if not end_segment:
+                            recover_lost_s += stall_s + max(0.0, wait_t1 - wait_t0)
+                            live.reset()
+                            clock = place_excursion_clock(clock, persist=gap_persist, fresh=new_clock)
+                            last_ai = None
+                            held_tag = None
+                            prev_dir = None
+                            prev_dir_t = None
+                            follow = RoadFollow()
+                            lane_track.reset()
+                            label_hit = None
+                            segment_open = False
+                            spawn_pos = moved
+                            spawn_mark = done_s
+                            recheck_mark = done_s
+                            spawn_seq += 1
+                            _reset_gt_gate()
+                            mark_recover = True
+                            impact.reset()
+                            yield_guard.reset()
+                            settle.start(done_s)
+                            settle.note_meta(
+                                source="recover",
+                                segment=segment_id,
+                                wall_t=time.time(),
+                                wait_t0=wait_t0,
+                                wait_t1=wait_t1,
+                                settled_hz=settled_hz,
+                            )
+                            since_spawn[0] = 0.0
+                            return None
+                if not end_segment:
+                    last_error = message
+                    _save_progress(done_s, done_s if target_s == float("inf") else target_s)
+                    _publish(None, speed, waypoint)
+                    _write_collect_crash(status_root, last_error, {})
+                    print(f"collect stop {message}", flush=True)
+                    run.stop("recover_failed", message)
+                    return 2
+            if end_segment:
                 recover_lost_s += stall_s
                 action, schedule_cut, _skipped = continue_after_segment_end(
                     done_s,
@@ -2442,72 +2622,6 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 segment_aborts = 0
                 segment_open = False
                 return None
-            from python.collect.level_session import place_vehicle, recover_points, snap_to_road
-
-            here = None
-            if isinstance(pos, (list, tuple)) and len(pos) >= 3:
-                here = (float(pos[0]), float(pos[1]), float(pos[2]))
-            placed = None
-            for near in recover_points(here, spawn_pos):
-                try:
-                    placed = snap_to_road(bng, near)
-                except Exception as exc:
-                    # Session errors come back as None; anything else is a bad
-                    # road read. Record why, then let it end the run.
-                    run.stop("road_read_error", f"{type(exc).__name__}: {exc}")
-                    raise
-                if placed is not None:
-                    break
-            if placed is None:
-                message = f"{segment_id} aborted: {reason}; no road pose to respawn"
-            else:
-                moved, mrot = placed
-                shift = place_vehicle(bng, vehicle, moved, mrot)
-                if shift:
-                    message = f"{segment_id} aborted: {reason}; respawn failed: {shift}"
-                else:
-                    print(
-                        f"collect recover {segment_id} ({moved[0]:.1f},{moved[1]:.1f},{moved[2]:.1f})",
-                        flush=True,
-                    )
-                    wait_t0, wait_t1, settled_hz = _settle_after_teleport("recover")
-                    recover_lost_s += stall_s + max(0.0, wait_t1 - wait_t0)
-                    live.reset()
-                    clock = place_excursion_clock(clock, persist=gap_persist, fresh=new_clock)
-                    last_ai = None
-                    held_tag = None
-                    prev_dir = None
-                    prev_dir_t = None
-                    follow = RoadFollow()
-                    lane_track.reset()
-                    label_hit = None
-                    segment_open = False
-                    spawn_pos = moved
-                    spawn_mark = done_s
-                    recheck_mark = done_s
-                    spawn_seq += 1
-                    _reset_gt_gate()
-                    mark_recover = True
-                    impact.reset()
-                    yield_guard.reset()
-                    settle.start(done_s)
-                    settle.note_meta(
-                        source="recover",
-                        segment=segment_id,
-                        wall_t=time.time(),
-                        wait_t0=wait_t0,
-                        wait_t1=wait_t1,
-                        settled_hz=settled_hz,
-                    )
-                    since_spawn[0] = 0.0
-                    return None
-            last_error = message
-            _save_progress(done_s, done_s if target_s == float("inf") else target_s)
-            _publish(None, speed, waypoint)
-            _write_collect_crash(status_root, message, {})
-            print(f"collect stop {message}", flush=True)
-            run.stop("recover_failed", message)
-            return 2
 
         def _speed_range(kind: str, kind_range: tuple[float, float], default_src: str) -> tuple[float, ...]:
             """Clamp a range to the flags, log it, record it for this segment, and return its speed cycle."""
@@ -2540,6 +2654,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 return None
             if not force and (respawn_s <= 0.0 or done_s - spawn_mark < respawn_s):
                 return None
+            if stepper is not None:
+                stepper.release()  # the teleport and its settle run on a live sim
             if spawn_deck is not None and spawn_deck_map != map_name:
                 spawn_deck = None
                 spawn_deck_map = ""
@@ -2595,7 +2711,35 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 if spawn_deck.summary()["picks"] == 0:
                     return f"{map_name}: no legal on-road spawn (correct side of the road)"
                 return None
-            picked = spawn_deck.take(source)
+            if route_driver is not None and route_driver.active and route_driver.spawns > 0:
+                if source != "segment":
+                    return None  # timed, stall, impact, recheck or low-yield: a deck road would put the car far off the route
+                # The segment ended (the car stopped and a recover did not move it) with the route still being driven. The
+                # deck would draw a road anywhere on the map: the smoke put the car 2 km off the route and the driver never
+                # got it back. Respawn on the route itself, a nudge past where it got to, or end the clip.
+                picked, why = route_driver.resume()
+                if picked is None:
+                    return f"{map_name}: route respawn impossible: {why}"
+                print(
+                    f"collect route resume {segment_id} s={route_driver.progress_m:.0f}m of {route_driver.route.total_m:.0f}m "
+                    f"nudge={route_driver.skipped_m / max(1, route_driver.resumes):.0f}m resumes={route_driver.resumes} "
+                    f"kind={picked.kind}",
+                    flush=True,
+                )
+            elif route_driver is not None and route_driver.active and route_driver.state == "idle" and route_driver.lines_sent == 0:
+                # The route's own start (a highway end, facing along it), not a deck draw.
+                from python.collect.long_route import route_spawn_pick
+
+                picked = route_spawn_pick(route_driver.route)
+                route_driver.note_start()
+                print(
+                    f"collect route start {segment_id} road={route_driver.route.start_road} "
+                    f"direction={route_driver.route.direction} highway={route_driver.route.highway_m:.0f}m "
+                    f"return={route_driver.route.return_m:.0f}m",
+                    flush=True,
+                )
+            else:
+                picked = spawn_deck.take(source)
             if picked is None:
                 mix = spawn_deck.summary()
                 deck_exhausted.update(
@@ -2626,9 +2770,10 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             shift = place_vehicle(bng, vehicle, picked.pos, picked.rot)
             if shift:
                 print(f"collect spawn {segment_id} {picked.kind} failed {shift}", flush=True)
-                if source == "spawn":
-                    return f"{map_name}: legal spawn pose could not be placed: {shift}"
-                return None
+                # "segment" is a route resume: resume() already advanced the driver, so swallowing
+                # this would burn a resume and keep driving from the stall. "recheck" callers also
+                # honour the error return; stall/impact mid-run still keep the current pose.
+                return failed_route_place_message(source, map_name, shift)
             count = traffic_count(args.traffic, map_name)
             ge = getattr(bng, "queue_lua_command", None)
             slots, notes = [], []
@@ -2654,6 +2799,21 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 flush=True,
             )
             wait_t0, wait_t1, settled_hz = _settle_after_teleport(source)
+            if route_driver is not None and route_driver.active:
+                from python.collect.long_route import route_place_z_error, route_plan_z
+
+                plan_z = route_plan_z(
+                    route_driver.route, float(picked.pos[0]), float(picked.pos[1]), route_driver.index
+                )
+                deck_err = route_place_z_error(
+                    (picked.pos[0], picked.pos[1], plan_z), _settled_xyz(vehicle)
+                )
+                if deck_err:
+                    # Do not start following or send set_line. The existing
+                    # spawn_failed / resume path handles the error (a resume
+                    # already counted this attempt; never loop forever).
+                    print(f"collect spawn {segment_id} {picked.kind} failed {deck_err}", flush=True)
+                    return failed_route_place_message(source, map_name, deck_err)
             spawn_kind = picked.kind
             spawn_cov = picked.paint_cov
             spawn_road = str(picked.road_id)
@@ -2779,6 +2939,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if yield_guard.enabled:
                 extra["live_yield"] = yield_guard.summary()
             extra["impact_respawn"] = {"on": impact_respawn_on, **impact_respawns}
+            if route_driver is not None:
+                extra["route_driver"] = route_driver.summary()
             windows = settle.summary()
             if windows:
                 extra["settle_windows"] = windows
@@ -2807,6 +2969,10 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
 
         def _save_progress(done: float, target: float) -> None:
             save_progress(progress_path, done, target, _spawn_extra())
+            if route_driver is not None:
+                from python.collect.long_route import write_driver_summary
+
+                write_driver_summary(out, route_driver)
 
         def _say_repeats() -> None:
             if spawn_deck is not None:
@@ -2952,6 +3118,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 print(f"collect segment {segment_id}", flush=True)
                 opened = None
                 reloaded = False
+                if stepper is not None:
+                    stepper.release()
                 if needs_level_reload(loaded_map, map_name):
                     # enter_map drops the live cameras before begin_level.
                     # A failed new-map load must not restore those already-dropped
@@ -3024,7 +3192,15 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 # A new level starts on the off-deck range; a deck spawn below replaces it.
                 speed_span[0] = _speed_range("level", (8.0, 17.0), "flag" if flags_set else "default")
                 speed = speed_at(done_s, tuple(speed_span[0]))
-                spawn_err = _apply_spawn(True)
+                # Only a same-map open of the next segment, while a route is already started, is a
+                # route resume (source "segment"). The first open, and every non-route open, stay
+                # source "spawn" so the deck's type mix is unchanged.
+                spawn_src = (
+                    "segment"
+                    if route_driver is not None and route_driver.active and route_driver.spawns > 0
+                    else "spawn"
+                )
+                spawn_err = _apply_spawn(True, spawn_src)
                 if spawn_err:
                     last_error = spawn_err
                     _save_progress(done_s, done_s if target_s == float("inf") else target_s)
@@ -3054,10 +3230,20 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     print(f"collect stop {last_error}", flush=True)
                     run.stop("vehicle_width", width_note)
                     return 2
+            if stepper is not None:
+                stepper.engage()  # after the car settled; a no-op while already paused
             tick_mark = time.monotonic()
             ticks.start(tick_mark)
             try:
-                frames, stamps, cam_reasons = _poll_cameras(cams)
+                if stepper is not None:
+                    frames, stamps, cam_reasons, settle_info = settle_frames(
+                        lambda: _poll_cameras(cams), stepper.sig, sleep=time.sleep, now=time.monotonic,
+                        max_reads=stepper.max_reads, gap_s=stepper.gap_s,
+                    )
+                    stepper.note(settle_info)
+                    stepper.mark_settled()
+                else:
+                    frames, stamps, cam_reasons = _poll_cameras(cams)
                 ticks.add("poll_s", time.monotonic() - tick_mark)
             except Exception as exc:
                 if not is_session_error(exc):
@@ -3089,6 +3275,15 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 print(f"collect stop {outage}", flush=True)
                 run.stop("camera_outage", outage)
                 return 4
+            if stepper is not None:
+                # --stepped tick order: step (end of last tick) -> settle cams -> THIS POLL BLOCK -> row.
+                # Everything read per tick (vehicle state/pose below; the per-tick traffic read from
+                # gvd/traffic-label-sync must be added in this block, after this guard) is read while still
+                # paused after the settle, so it shares the cams' sim time. Its stamp is sample["sim_t"]
+                # (State.time), the same value the row writes as ego.sim_t. No second clock.
+                # Capture-worker hook (Redesigner, behind his flag): frames from latest(cid) enter here only
+                # through capture_stamp.admit_captured (stale seq / >1 sim frame off -> recorded missing).
+                stepper.require_settled("vehicle/traffic poll")
             veh_mark = time.monotonic()
             want_probe = ctl_ticks % int(args.ctl_probe_every) == 0
             ctl_ticks += 1
@@ -3096,6 +3291,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if want_traffic:
                 ctl_traffic_at = veh_mark
             # The probe and the traffic read share the sensor poll's round-trip.
+            ego_pc0 = time.perf_counter()
             sample, probe_reply, traffic_reply = _read_vehicle_ctl(
                 vehicle,
                 bng,
@@ -3103,6 +3299,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 control_log.TRAFFIC_CHUNK if want_traffic else None,
                 pipelined=ctl_pipelined,
             )
+            ego_pc1 = time.perf_counter()
             if want_probe:
                 run.ctl_reads["probes"] += 1
                 run.ctl_reads["probe_null"] += probe_reply is None
@@ -3131,9 +3328,14 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 sim_t=sample.get("sim_t"),
                 cam_t=main_stamp.get("sensor_t") if isinstance(main_stamp, dict) else None,
             )
+            if stepper is not None:
+                ticks.note(reads=max((e["reads"] for e in settle_info.values()), default=0),
+                           settle_s=max((e["settle_s"] for e in settle_info.values()), default=0.0))
             pos = sample.get("pos")
             direction = sample.get("dir")
             now = time.time()
+            # Same perf_counter clock as cams.<cid>.cap_lo/cap_hi (python/data/capture_stamp.py).
+            tick_pc = round(time.perf_counter(), 6)
             if sample.get("yaw_rate") is None:
                 sample["yaw_rate"] = yaw_rate_from_dirs(
                     prev_dir, direction, 0.0 if prev_dir_t is None else now - prev_dir_t,
@@ -3185,7 +3387,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                         run.stop("camera_warmup", message)
                         return 4
                     _tick_sleep(tick_mark)
-                    tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                    tick_dt = _tick_elapsed(tick_mark)
                     continue
             mono = time.monotonic()
             due: dict[str, Any] = {}
@@ -3242,7 +3444,34 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     held_tag = None
                     print(f"collect driving {segment_id}", flush=True)
                 else:
-                    if last_ai is None:
+                    if route_driver is not None and not waypoint and route_driver.active:
+                        # A spawn or recover leaves the car at rest: the route's window goes out now, not the plain span.
+                        from python.collect.long_route import ROUTE_AI_KEY, drive_tick
+
+                        if last_ai is None and route_driver.lines_sent:
+                            route_driver.reset_send()
+                        pre_cmds: list[str] = []
+                        if drive_tick(route_driver, pos, speed, pre_cmds.append):
+                            last_ai = ROUTE_AI_KEY
+                        for command in pre_cmds:
+                            try:
+                                _queue(vehicle, command)
+                                ai_cmd = control_log.ai_cmd_state(ai_cmd, command)
+                            except Exception as exc:
+                                last_error = f"{type(exc).__name__}: {exc}"
+                        if not route_driver.active:
+                            last_ai = None  # finished or abandoned at rest: the plain span send runs from the next tick
+                            print(f"collect route {segment_id} driver {route_driver.summary()}", flush=True)
+                        if route_driver.deck_error:
+                            last_error = f"{segment_id} {route_driver.deck_error}"
+                            print(f"collect route {segment_id} following {route_driver.deck_error}", flush=True)
+                            code = _abort("wrong_deck")
+                            if code is not None:
+                                return code
+                            _tick_sleep(tick_mark)
+                            tick_dt = _tick_elapsed(tick_mark)
+                            continue
+                    elif last_ai is None:
                         for command in ai_commands(speed, waypoint, traffic=False):
                             try:
                                 _queue(vehicle, command)
@@ -3273,17 +3502,17 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                             why = "stationary"
                         else:
                             _tick_sleep(tick_mark)
-                            tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                            tick_dt = _tick_elapsed(tick_mark)
                             continue
                     if why:
                         code = _abort(why)
                         if code is not None:
                             return code
                         _tick_sleep(tick_mark)
-                        tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                        tick_dt = _tick_elapsed(tick_mark)
                         continue
                     _tick_sleep(tick_mark)
-                    tick_dt = max(1e-3, time.monotonic() - tick_mark)
+                    tick_dt = _tick_elapsed(tick_mark)
                     continue
             # A crash shows as a speed drop between two ticks. Stop the move now
             # and respawn if the car stays stopped, instead of the 10 s stall.
@@ -3560,6 +3789,38 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             send_ai = last_ai != ai_key
             if not driving and not waypoint and last_ai is not None:
                 send_ai = False
+            if route_driver is not None and not waypoint:  # not gated on "driving": a car at rest (after a spawn or recover) must get its window
+                from python.collect.long_route import ROUTE_AI_KEY, drive_tick
+
+                was_active = route_driver.active
+                # Only start a new set_line when none is in flight. Resetting here
+                # when the at-rest tick already sent the remaining route would
+                # teleport (Tech driveUsingPath(script) snaps to script[1]).
+                if was_active and last_ai is None and route_driver._sent_at is None:
+                    route_driver.reset_send()  # a spawn or recover that has not yet sent a line
+                route_cmds: list[str] = []
+                # While the route is active the driver owns the AI: the plain span/excursion send stays off.
+                if drive_tick(route_driver, pos, speed, route_cmds.append):
+                    send_ai = False
+                    last_ai = ROUTE_AI_KEY
+                for command in route_cmds:
+                    try:
+                        _queue(vehicle, command)
+                        ai_cmd = control_log.ai_cmd_state(ai_cmd, command)
+                    except Exception as exc:
+                        last_error = f"{type(exc).__name__}: {exc}"
+                if was_active and not route_driver.active:
+                    last_ai = None  # route finished or abandoned: the normal AI send resumes next tick
+                    print(f"collect route {segment_id} driver {route_driver.summary()}", flush=True)
+                if route_driver.deck_error:
+                    last_error = f"{segment_id} {route_driver.deck_error}"
+                    print(f"collect route {segment_id} following {route_driver.deck_error}", flush=True)
+                    cam_sched.undo()
+                    code = _abort("wrong_deck")
+                    if code is not None:
+                        return code
+                    tick_dt = 0.1
+                    continue
             if send_ai:
                 commands = (
                     excursion_commands(
@@ -3663,6 +3924,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 "map": map_name or None,
                 "excursion": move.as_tag(),
             }
+            if _CAPTURE_BRACKET["on"]:
+                tags["tick_pc"] = tick_pc
             if spawn_kind:
                 tags["spawn_type"] = spawn_kind
                 tags["spawn_paint_cov"] = None if spawn_cov is None else round(float(spawn_cov), 3)
@@ -3683,6 +3946,18 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             tags["road"] = control_log.road_tag(hit, lanes_here)
             tags["traffic"] = traffic_now
             tags["gt_stride"] = int(gt_gate.stride)
+            if stepper is not None:
+                # sim_t is the very value written as ego.sim_t below: one clock (State.time).
+                tags["stepped"] = stepped_block(
+                    sample.get("sim_t"), stepper.steps, {c: i for c, i in settle_info.items() if c in due}, stepped_prev_sig,
+                )
+                # Capture stamp on the pose's clock (python/data/capture_stamp.stepped_stamp): the settled,
+                # paused frame is stamped with this row's ego.sim_t (cap_clock sim_state); unsettled or stale
+                # frames are unstamped. Replaces the per-read perf bracket for these cameras (and their GT,
+                # which share the stamp dict).
+                for cid, cam_info in tags["stepped"]["cams"].items():
+                    if isinstance(due_stamps.get(cid), dict):
+                        due_stamps[cid].update(stepped_stamp(sample.get("sim_t"), cam_info, speed_mps_f))
             if ctl_meta_for != spawn_seq:
                 meta = control_log.parse_ve_meta(_ask_vehicle(vehicle, control_log.VE_META_PROBE))
                 # A spawned ego is the model the spawn asked for; the live object (maybe None)
@@ -3716,6 +3991,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     "y": None if pos is None else pos[1],
                     "vel": sample.get("vel"),
                     "sim_t": sample.get("sim_t"),
+                    **({"pc_before": round(ego_pc0, 6), "pc_after": round(ego_pc1, 6)}
+                       if _CAPTURE_BRACKET["on"] else {}),
                 },
                 wheel={
                     "steer": sample.get("steer"),
@@ -3811,7 +4088,19 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 plan, new_cut = low_yield_plan(can_respawn, boundary, done_s, schedule_cut)
                 if plan == "respawn":
                     mark = spawn_mark
-                    _apply_spawn(True)
+                    # Off a route the pick must stay in the "spawn" type column (and settle as
+                    # source=spawn). Pass "low_yield" only while a route is active, so the
+                    # route guard can refuse it without treating it as a resume.
+                    low_yield_src = "low_yield" if route_driver is not None and route_driver.active else "spawn"
+                    spawn_err = _apply_spawn(True, low_yield_src)
+                    if spawn_err:
+                        last_error = spawn_err
+                        _save_progress(done_s, done_s if target_s == float("inf") else target_s)
+                        _publish(None, speed, waypoint)
+                        _write_collect_crash(status_root, last_error, {})
+                        print(f"collect stop {last_error}", flush=True)
+                        run.stop("spawn_failed", last_error)
+                        return 2
                     if spawn_mark == mark:
                         plan = "keep"
                 elif plan == "segment_end":
@@ -3873,7 +4162,15 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 new_road = new_type = None
                 if plan == "respawn":
                     mark = spawn_mark
-                    _apply_spawn(True, "recheck")
+                    spawn_err = _apply_spawn(True, "recheck")
+                    if spawn_err:
+                        last_error = spawn_err
+                        _save_progress(done_s, done_s if target_s == float("inf") else target_s)
+                        _publish(None, speed, waypoint)
+                        _write_collect_crash(status_root, last_error, {})
+                        print(f"collect stop {last_error}", flush=True)
+                        run.stop("spawn_failed", last_error)
+                        return 2
                     if spawn_mark == mark:
                         plan = "keep"
                     else:
@@ -3912,7 +4209,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     tick_dt = 0.1
                     continue
             _tick_sleep(tick_mark)
-            tick_dt = max(1e-3, time.monotonic() - tick_mark)
+            tick_dt = _tick_elapsed(tick_mark)
             done_s += tick_dt
             if not smoke_ok and done_s >= float(args.smoke_s):
                 if not writer.wait_empty(30.0):
@@ -3990,6 +4287,8 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             if isinstance(report, dict) and not report.get("ok", True):
                 print(f"collect WARNING writer flush report {json.dumps(report, sort_keys=True)}", flush=True)
         ticks.close()
+        if stepper is not None:
+            stepper.close()  # always resume, also on an exception
         release_tech_beamngpy(bng)
 
 
@@ -4213,6 +4512,10 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
     """
     window: dict[str, Any] = {}
     image, reason, raw = _read_camera(cid, cam, window)
+    if image is not None and _CAPTURE_BRACKET["on"]:
+        from python.data.capture_stamp import frame_sig
+
+        window["sig"] = frame_sig(image)  # stale_frame_qc.frame_signature: one duplicate definition
     gt: dict[str, Any] = {}
     gt_exc: BaseException | None = None
     if image is not None and (
@@ -4252,6 +4555,13 @@ def _fetch_pool(n: int) -> Any:
         _FETCH_POOL["pool"] = ThreadPoolExecutor(max_workers=max(1, n), thread_name_prefix="gvd-cam-fetch")
         _FETCH_POOL["n"] = n
     return _FETCH_POOL["pool"]
+
+
+# Capture bracket (python/data/capture_stamp.py): per-camera perf_counter window,
+# pixel signature, and the previous read's state. "on" is a switch for the
+# same-run timing comparison (probe), not a CLI flag. _CAP_PREV is per camera id.
+_CAPTURE_BRACKET: dict[str, bool] = {"on": True}
+_CAP_PREV: dict[str, dict[str, Any]] = {}
 
 
 # --cam-fetch (set by main). Module state, so a test that swaps in its own
@@ -4320,6 +4630,15 @@ def _poll_cameras(
             "call_s": None if perf0 is None or perf1 is None else round(perf1 - perf0, 6),
             "sensor_t": sensor_t,
         }
+        if _CAPTURE_BRACKET["on"]:
+            try:
+                from python.data.capture_stamp import capture_bracket
+
+                fields, keep = capture_bracket(_CAP_PREV.get(str(cid)), perf0, perf1, window.get("sig"))
+                _CAP_PREV[str(cid)] = keep
+                stamps[cid].update(fields)
+            except Exception:  # noqa: BLE001 — a failed bracket is an unstamped frame, never a stalled tick
+                _CAP_PREV.pop(str(cid), None)
     return frames, stamps, reasons
 
 
@@ -4398,6 +4717,18 @@ def _read_vehicle_ctl(
             except Exception:
                 traffic = None
     return sample, probe, traffic
+
+
+def _settled_xyz(vehicle: Any) -> tuple[float, float, float] | None:
+    """The vehicle's pose after a teleport settle poll, or None if it cannot be read."""
+    sample = _read_vehicle(vehicle)
+    pos = sample.get("pos") if isinstance(sample, dict) else None
+    if isinstance(pos, (list, tuple)) and len(pos) >= 3:
+        try:
+            return (float(pos[0]), float(pos[1]), float(pos[2]))
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def _read_vehicle(vehicle: Any) -> dict[str, Any]:

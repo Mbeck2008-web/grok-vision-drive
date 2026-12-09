@@ -48,6 +48,13 @@ ROW_FIELDS = (
     "model_lane_x",
     "steer_law",
     "launch_yaw_rad",
+    # Shadow grading (scripts/shadow_report.py): engage state, scene-net confidence,
+    # the command's reason and the scene guard state (stop / hold / refused).
+    "engaged",
+    "model_conf",
+    "cmd_reason",
+    "cmd_applied",
+    "scene_state",
 )
 
 
@@ -104,7 +111,10 @@ def build_drive_row(
     for key in ROW_FIELDS:
         if key == "pos":
             row[key] = _pos(src.get(key))
-        elif key in ("gear", "steer_why", "frame_id"):
+        elif key in ("engaged", "cmd_applied"):
+            value = src.get(key)
+            row[key] = value if isinstance(value, bool) else None
+        elif key in ("gear", "steer_why", "frame_id", "cmd_reason", "scene_state"):
             row[key] = _scalar(src.get(key))
         elif key == "applied_steer_unit":
             continue
@@ -290,6 +300,61 @@ class PaintLaneGt:
         self._paint = paint
         self._tracker = LaneTracker()
         print(f"[GVD] drive-log GT paint: {level}", flush=True)
+
+
+def shadow_header(
+    *,
+    level: str | None,
+    model_path: Any,
+    onnx_meta: Mapping[str, Any] | None,
+    model_cams: Any,
+    no_engage: bool,
+    declared_driver: str | None,
+    gt_origin: str | None,
+    commit: str | None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """First row of a shadow drive log: what ``scripts/shadow_report.py`` checks before scoring."""
+    import hashlib
+
+    env = os.environ if env is None else env
+    sha = None
+    path = Path(model_path) if model_path else None
+    if path is not None and path.is_file():
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        sha = digest.hexdigest()
+    tone = str(env.get("GVD_LIVE_TONE", "") or "").strip()
+    return {
+        "header": True,
+        "kind": "gvd_shadow_drive_log",
+        "map": str(level) if level else None,
+        "model_path": None if path is None else path.name,
+        "model_sha256": sha,
+        "model_cams": [str(c) for c in (model_cams or ())],
+        "onnx_meta": {str(k): str(v) for k, v in dict(onnx_meta or {}).items()},
+        "commit": str(commit).strip() if commit else None,
+        "gvd_live_tone": tone or None,
+        "no_engage": bool(no_engage),
+        "declared_driver": str(declared_driver).strip() if declared_driver else None,
+        "gt_origin": str(gt_origin) if gt_origin else None,
+    }
+
+
+def repo_commit(root: Path | str) -> str | None:
+    """HEAD sha of the checkout, or None. Run once before the drive loop."""
+    import subprocess
+
+    try:
+        got = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = got.stdout.strip() if got.returncode == 0 else ""
+    return text or None
 
 
 class DriveLog:

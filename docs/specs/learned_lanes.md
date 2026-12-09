@@ -51,3 +51,22 @@ Heartbeat / AEB / engage are untouched: lanes feed the planner exactly where Hou
 - The row-continuity check assumes a camera-like aspect (thin (≤6 px) stripes: ≤2 px/row; "~4 px/row" only holds at 12 px).
 - All 87 real BeamNG fixture frames in `tests/fixtures` pass the gate; that is not a
   held-out accuracy result.
+
+## Offline lane-offset eval (`scripts/eval_lane_vs_hough.py`, report-only)
+
+CLI only, never imported by the live path. Scores the learned head (offline
+`LearnedLaneSelector` inference; fallback or paint-gated tick = miss), Hough
+(`lanes_from_view` run offline on the recorded pixels: the drive log has no Hough
+lane x in scene mode) and the gated Hough fallback on one shared frame list and
+mask (B4 grader row masks, `has_paint`, GT validity). Every sample is fed in
+file order so the recurrent learned runtime sees masked and no-paint ticks
+too; only mask-passing frames are scored. A clip change (name prefix or a
+wall-clock jump) resets the selector; `dt` comes from the wall delta when
+present, else 0.05. If `--onnx` is omitted, `LearnedLaneSelector(None)` loads
+`default_onnx_path()` when that file exists (the report's `model` field names
+it); a missing or unusable model makes every learned frame a miss. Lateral
+offset rms/bias at 8 m and 20 m, miss rate, confidence calibration (ECE;
+Hough conf is a heuristic, flagged), and straight/curve, tunnel/open,
+paint-coverage splits. Writes a deterministic `<out>.json` and `<out>.md`. No
+pass bar; definitions in `python/debug/lane_vs_hough_eval.py`, tests in
+`scripts/test_lane_vs_hough_eval.py`.

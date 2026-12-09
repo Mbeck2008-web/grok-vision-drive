@@ -346,6 +346,56 @@ Desktop-IQU45. Tests for 4 and 7 are written first and skip (or assert
    C-from-GT passed. If step 0 is still a no-go, nothing graduates live.
    If isolation (step 3 or 7) failed, Reality View stays a placeholder.
 
+## Far chase preset and far view (offline, 2026-12-07)
+Michael's target look is the ansr42 "realism view" (camera-pixel splats, ego from behind, flat
+ribbon on the road), "just a lot farther away", with **no distance limit**: draw everything the
+cameras see, out to the full depth they see, from all 8 cameras. After seeing both, Michael chose
+the **photo** style (the camera's own pixel colours) as the default; the AI/diffusion refinement
+of that look is a separate track and not part of this section.
+- Presets: `reality_view_c.RV_CHASE_PRESETS` = `near` (0, −4, 2.6) −12° vfov 60, `default`
+  (0, −8, 4) −20° vfov 60, `far` (0, −14, 7) **−11°** vfov 50. Pitch choice: −24° aims at the car
+  itself (car mid-frame, horizon off the top edge, far road lost); −11° keeps the whole ego in the
+  lower third (centre at ~0.75 H, test range 0.667–0.85 H) **and** the horizon at ~0.29 H, so the
+  road runs to the horizon. All presets use a far plane of 1e6 m. `chase_pose_default` is unchanged.
+- `python/viz/rv_far_view.py`: unbounded unprojection (pixels dropped only for non-finite / ≤ 0
+  depth or the caller's keep mask; the clip decoder maps the sensor no-return sentinel to NaN),
+  `merge_cameras` over the 8 rig cameras (`RV_FAR_RIG`, same set as `rv_contract.RV_RIG_CAMERAS`),
+  rigid motion compensation of stale cameras (`stale_transform`), surface-following square splats,
+  ego-body cut, depth- and height-tested ribbon. A point budget is a uniform per-point stride,
+  never a distance cut, and the preview driver uses stride 1 (every pixel of every camera at its native
+  recorded resolution) with **no default point budget** (every valid pixel of every camera on every tick, even above 2M
+  points; a level-of-detail cut exists only as the explicit opt-in `--point-budget`/`merge_cameras(budget=)`,
+  uniform, never by distance), so nothing is thinned by default. Distances are labelled by kind in
+  `summary.json`: `farthest_ray_dist_m` (3D from the ego origin), `farthest_planar_depth_m` (camera depth
+  along the optical axis) and `farthest_xy_dist_m` (ground plane). The preview driver renders every Nth
+  recorded frame (`--target-fps`, default 2, floor 1 per recorded second) while the memory ingests every frame. Output frame size (default 960x540) is independent of input density.
+- Ribbon: restyled to the ansr42 planner ribbon: a solid band in that panel's green (RGB ≈ 104,172,90),
+  2.4 m wide, with a glow, its alpha fading with distance down to a floor of 0.12 (never hidden).
+  GVD ice-blue stays selectable (`style="ice"` / `--ribbon ice`). It is the **recorded future ego
+  path** (next 10 s from state.jsonl), not a planner output, and is labelled that way on every frame.
+- `scripts/rv_far_preview.py`: offline GT DEPTH PREVIEW from box clips (sim depth + sem, labelled
+  on every frame; `--ribbon-check` projects the ribbon into the source cameras and scores it against
+  sim sem). Live stays the placeholder (`RV_FAR_LIVE_ENABLED = False`) until step 0.
+- Fill layers (Michael 10:12–10:15 PM; offline preview). Order: fresh splats > pass A (real-pixel
+  re-texture, visibility-tested against each source camera's own depth; holes ≤ 9 px closed, nothing
+  larger) > **world-anchored memory** > **sky** > **plain shadow**. Each layer paints only pixels the
+  layers above did not observe, so a fresh observation always wins.
+  - Memory (`WorldMemory`): rolling voxel store (0.1 m, newest write per voxel wins) in WORLD coordinates
+    keyed by the recorded ego pose, aged out after 10 s, capped at 12M voxels. It holds every
+    point of earlier frames at full density (all pixels of all 8 cameras), so it fills ground under
+    and behind the car, road hidden behind a car, and anything the cameras saw earlier but not now.
+    GT vehicle-labelled points (CAR / TRUCK / TRUCK_TRAILERS) and everything within 1.5 m of one are never
+    stored, so a moved car leaves no ghost. Pixels never seen by any frame stay unfilled.
+  - Sky (`SkyModel`): the cameras' own sky pixels (sky class or sensor no-return) binned by ego-frame
+    azimuth/elevation give the colour along each ray; with no sky pixel at all a smooth gradient is used
+    (never flat black). Applies only to unobserved pixels at/above the horizon or open to the top.
+  - Shadow: a soft darkened road colour on unobserved ground within 25 m of the ego, labelled as such in
+    metrics (`px_shadow`); it carries no detail.
+  - `metrics.json` / `summary.json` tag the pixels of every layer (`px_retex`, `px_hole`, `px_memory`,
+    `px_sky`, `px_shadow`, `px_unfilled`), the memory share and max memory age, peak RSS and box load.
+- Tests: `scripts/test_rv_far_view.py` (library, AC1–AC12) and `scripts/test_rv_far_preview.py`
+  (driver, on a synthetic 8-camera clip).
+
 ## Step 8 quality rubric (proposed, unmeasured)
 
 Numeric gates in `check_useful_view_metrics` (C-from-GT) and

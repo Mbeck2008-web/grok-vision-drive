@@ -1,0 +1,16 @@
+// excerpt of vehicles/sbr/sbr_body.jbeam from vehicles/sbr.zip (the zip the clip's collect.json ego.model=sbr, part_config vehicles/sbr/electric_800.pc was recorded with):
+// the refNodes table and the node rows it names (sbr.zip sha256 in tests/fixtures/overlay/README.md)
+{"sbr_body": {
+    "refNodes":[
+        ["ref:", "back:", "left:", "up:", "leftCorner:", "rightCorner:"],
+        ["f1r", "f2r", "f1l", "f5r", "f15ll", "f15rr"],
+    ],
+"nodes":[
+["id", "posX", "posY", "posZ"],
+         ["f1r",  -0.33,    -0.92,     0.14],
+         ["f1l",   0.33,    -0.92,     0.14],
+         ["f2r",  -0.33,    -0.11,     0.14],
+         ["f2l",   0.33,    -0.11,     0.14],
+         ["f5r",  -0.33,    -0.92,     0.47],
+]
+}}

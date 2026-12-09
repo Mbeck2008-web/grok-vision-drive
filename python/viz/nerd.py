@@ -40,8 +40,9 @@ TH = 2
 ROW_H = 32
 TAB_H = 36
 PAD_X = 16
-# yolov8n-onnx is 133px at FS_BODY; keep pad so shipped ids are not clipped.
-VAL_COL_W = 148
+# Shipped MODEL-tab detector ids that must fit the value column. VAL_COL_W is
+# derived from their measured width after _text_size is defined.
+SHIPPED_DETECTOR_IDS = ("yolox-nano-onnx",)
 # DRIVE tab pedal history. Newest sample is the right edge. Path length uses a 40 m full scale.
 PEDAL_TRACE_N = 60
 PEDAL_GRAPH_H = 168
@@ -104,6 +105,11 @@ def scene_note(s: dict[str, Any]) -> str:
 def _text_size(text: str, scale: float, thick: int = TH) -> tuple[int, int]:
     (tw, th), _ = cv2.getTextSize(text or " ", FONT, scale, thick)
     return int(tw), int(th)
+
+
+# Pad 16 px past the longest shipped id so an OpenCV bump cannot silently clip it.
+# scripts/test_gvd_viz_stage.py keeps `<= VAL_COL_W - 4` (not loosened).
+VAL_COL_W = max(_text_size(i, FS_BODY, TH)[0] for i in SHIPPED_DETECTOR_IDS) + 16
 
 
 def _fit(text: str, max_w: int, scale: float, thick: int = TH) -> str:
@@ -305,7 +311,7 @@ def render_panel(
     elif tab == "model":
         y = _draw_knob_tab(
             img, opts, model_sel, y + 8, h, w, hits, MODEL_ROWS,
-            intro="YOLOv8 detect / E2E in models/; lanes stay Hough",
+            intro="YOLOX-Nano / E2E in models/; lanes stay Hough",
         )
     elif tab == "cams":
         y = _draw_cams_tab(img, state, y + 8, h, w, hits, cam_frames=cam_frames)
@@ -639,7 +645,7 @@ def _help_lines() -> list[str]:
         "  j/k  select row   h/l nudge",
         "  Enter / click  toggle",
         "  0  clean cabin (stage only)",
-        "  1  occupancy (from tracks)",
+        "  1  occupancy (tracks)",
         "  2  detector boxes in PIP",
         "  3  lane polynomials",
         "  4  camera FOV wedges",

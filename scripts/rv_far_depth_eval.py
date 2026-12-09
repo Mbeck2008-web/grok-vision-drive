@@ -45,11 +45,12 @@ CLIPS = {
 }
 
 
-def load_v2():
-    """The v2 module (commit 9654f1a) for before/after comparison: its file is kept next to the v3 logs."""
+def load_v2(path: Path | None = None):
+    """An earlier rv_far_depth module for before/after comparison (default: v2 = commit 9654f1a, kept next to the v3 logs;
+    v4 stills compare against ``logs/rv_far_depth/v4/rv_far_depth_v3.py`` = commit 6894337)."""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("rv_far_depth_v2", LOGS / "v3" / "rv_far_depth_v2.py")
+    spec = importlib.util.spec_from_file_location("rv_far_depth_old", path or (LOGS / "v3" / "rv_far_depth_v2.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -184,7 +185,7 @@ def run_tick(src: Src, i: int, mode: str, chase, **over):
 
 def cmd_metrics(a) -> None:
     global D2
-    D2 = load_v2()
+    D2 = load_v2(Path(a.old) if a.old else None)
     src = Src(a.clip)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -194,7 +195,7 @@ def cmd_metrics(a) -> None:
     res = {"clip": str(src.dir), "note": "head output = depth_hires_targets of recorded sim depth (EVAL ONLY, head ceiling); sky = net aux_sem", "ticks": []}
     for i in ticks:
         row = {}
-        for mode in ("before", "v2", "after"):
+        for mode in ("before", "v2", "after"):  # v2 = the --old module (default v2, v4 stills pass the v3 module)
             m, trace, sc = run_tick(src, i, mode, chase, **(over if mode == "after" else {}))
             row[mode], row[mode + "_trace"] = m, trace
             cv2.imwrite(str(out / f"chase_{mode}_t{i:04d}.png"), cv2.cvtColor(sc.rgb, cv2.COLOR_RGB2BGR))
@@ -261,6 +262,7 @@ def main() -> None:
     ap.add_argument("--clips", default="clip015,c026,c008,c017")
     ap.add_argument("--ticks", default="")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--old", default="", help="path of an earlier rv_far_depth.py to render as the 'v2' column")
     ap.add_argument("--ring", type=float, default=None, help="near_margin_cells override for the 'after' mode")
     ap.add_argument("--width", type=int, default=960)
     ap.add_argument("--height", type=int, default=540)

@@ -8,7 +8,9 @@ Offline, stdlib + the repo only. No BeamNG, no GPU.
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
+import io
 import hashlib
 import json
 import os
@@ -1314,6 +1316,102 @@ def check_mutant_gap_closers(tmp: Path) -> None:
     print("mutant gaps: atomic save, exact exhaustion budget, message shapes, ego delta <= 4, late-failure atomic add, nested 3 == 3.0, report(maps, max_traffic)")
 
 
+# ---------------------------------------------------------------- Skeptic gate 27c72c5: six non-equivalent survivors (test gaps only)
+def check_s21_ego_ramp_is_2s() -> None:
+    """S21: EGO_RAMP_S 2.0 -> 1.0 survived because the constant was only asserted > 0 and the runner oracle read it."""
+    from python.collect import scenario_gen as sg
+
+    assert sg.EGO_RAMP_S == 2.0, f"spec: the ego speed change is a 2 s ramp, got EGO_RAMP_S={sg.EGO_RAMP_S}"
+    # hand oracle with the literal 2.0 s ramp: v0=10 until tc=2 s, then a linear ramp to v1=20 over [2, 4] s, then v1
+    ego = {"speed0_mps": 10.0, "speed1_mps": 20.0, "speed_change_t_s": 2.0}
+    # t=3: 10*2 + 10*1 + 10*1^2/(2*2) = 32.5 (1 s ramp: 35); t=4: 20 + 20 + 10*4/(2*2) = 50 (1 s ramp: 55)
+    got = (sg.ego_position(ego, 3.0), sg.ego_position(ego, 4.0))
+    assert got == (32.5, 50.0), f"ego_position at 1 s / 2 s into the ramp: {got} != (32.5, 50.0) for a 2 s ramp"
+    assert (_ego_x(ego, 3.0, 2.0), _ego_x(ego, 4.0, 2.0)) == (32.5, 50.0)
+    print("S21: EGO_RAMP_S == 2.0 and ego_position matches the literal 2 s ramp oracle (32.5 m at +1 s, 50.0 m at +2 s)")
+
+
+def check_r11_coverage_file_report_uses_max_traffic(tmp: Path) -> None:
+    """R11: scenario_coverage.json "report" must be registry.report(maps, scenario_gen.max_traffic), not the default 8."""
+    from python.collect.clip_mode import run_clips
+    from python.collect.scenario_gen import Registry, ScenarioGenerator
+
+    gen = ScenarioGenerator(5, MAPS, max_traffic=2)
+    s = run_clips(tmp, clips=2, seed=5, maps=MAPS, max_traffic=2, runner=_fake_runner_factory([]), session_id="r11",
+                  log=lambda m: None, scenario_gen=gen)
+    cov = json.loads((s / "scenario_coverage.json").read_text(encoding="utf-8"))
+    reg = Registry.load(tmp / "scenario_registry.json")
+    want, default = reg.report(MAPS, 2), reg.report(MAPS)
+    assert want != default, "max_traffic=2 and the default 8 give the same report; the test could not see the drop"
+    assert cov["report"] == want, f"coverage-file report totals {[cov['report'][f]['total'] for f in sorted(cov['report'])]} " \
+        f"!= report(maps, max_traffic=2) totals {[want[f]['total'] for f in sorted(want)]}"
+    print("R11: scenario_coverage.json report at max_traffic=2 equals registry.report(maps, 2) and differs from the default-8 report")
+
+
+def check_r13_session_records_skipped_families(tmp: Path) -> None:
+    """R13 (spec AC8): session.json scenario_gen.skipped_families lists the families the generator skipped."""
+    from python.collect.clip_mode import run_clips
+    from python.collect.scenario_gen import ScenarioGenerator
+
+    gen = ScenarioGenerator(5, MAPS, max_traffic=1)
+    assert gen.skipped_families == ("cut_in",), gen.skipped_families
+    s = run_clips(tmp, clips=2, seed=5, maps=MAPS, max_traffic=1, runner=_fake_runner_factory([]), session_id="r13",
+                  log=lambda m: None, scenario_gen=gen)
+    manifest = json.loads((s / "session.json").read_text(encoding="utf-8"))
+    assert manifest["scenario_gen"]["skipped_families"] == ["cut_in"], \
+        f"session.json scenario_gen.skipped_families = {manifest['scenario_gen']['skipped_families']} != ['cut_in']"
+    print("R13: session.json scenario_gen.skipped_families == ['cut_in'] at max_traffic=1")
+
+
+def check_r18_pathless_registry_gets_root_default(tmp: Path) -> None:
+    """R18: a Registry() passed without a path is saved to <root>/scenario_registry.json."""
+    from python.collect.clip_mode import run_clips
+    from python.collect.scenario_gen import Registry, ScenarioGenerator
+
+    reg = Registry()
+    assert reg.path is None
+    run_clips(tmp, clips=2, seed=5, maps=MAPS, max_traffic=6, runner=_fake_runner_factory([]), session_id="r18",
+              log=lambda m: None, scenario_gen=ScenarioGenerator(5, MAPS), scenario_registry=reg)
+    assert reg.path is not None and Path(reg.path) == tmp / "scenario_registry.json", \
+        f"pathless registry path is {reg.path}, expected {tmp / 'scenario_registry.json'}"
+    assert Registry.load(tmp / "scenario_registry.json").accepted == 2
+    print("R18: Registry() without a path -> <root>/scenario_registry.json, saved with 2 accepted")
+
+
+def check_r21_cli_accepts_max_traffic_8(tmp: Path) -> None:
+    """R21: --max-traffic 8 (== TRAFFIC_MAX) is allowed with --scenario-gen; 9 is refused."""
+    import collect_clips
+    from python.collect.scenario_gen import TRAFFIC_MAX
+
+    assert TRAFFIC_MAX == 8
+    a = collect_clips.parse_args(["--out", str(tmp), "--scenario-gen", "--max-traffic", "8"])
+    assert a.max_traffic == 8 and a.scenario_generator.max_traffic == 8
+    try:
+        collect_clips.parse_args(["--out", str(tmp), "--scenario-gen", "--max-traffic", "9"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("--scenario-gen --max-traffic 9 accepted")
+    print("R21: CLI --scenario-gen --max-traffic 8 accepted; 9 exits 2")
+
+
+def check_r22_cli_stderr_skip_notice(tmp: Path) -> None:
+    """R22 (spec AC8): the CLI prints a stderr notice naming the skipped families."""
+    import collect_clips
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        a = collect_clips.parse_args(["--out", str(tmp), "--scenario-gen", "--max-traffic", "1"])
+    assert a.scenario_generator.skipped_families == ("cut_in",)
+    want = "--scenario-gen: skipping cut_in (needs more traffic cars than --max-traffic 1)"
+    assert want in err.getvalue(), f"stderr notice missing: {err.getvalue()!r}"
+    err2 = io.StringIO()
+    with contextlib.redirect_stderr(err2):
+        collect_clips.parse_args(["--out", str(tmp), "--scenario-gen", "--max-traffic", "8"])
+    assert "skipping" not in err2.getvalue(), err2.getvalue()
+    print("R22: CLI stderr notice names the skipped family at --max-traffic 1; no notice at 8")
+
+
 def main() -> None:
     from gvd_test_env import collect_root
 
@@ -1371,6 +1469,18 @@ def main() -> None:
     check_geometry_validator_agrees_and_rejects()
     with collect_root() as root:
         check_mutant_gap_closers(Path(root))
+    # ---- Skeptic gate 27c72c5: close survivors S21, R11, R13, R18, R21, R22 (tests only)
+    check_s21_ego_ramp_is_2s()
+    with collect_root() as root:
+        check_r11_coverage_file_report_uses_max_traffic(Path(root))
+    with collect_root() as root:
+        check_r13_session_records_skipped_families(Path(root))
+    with collect_root() as root:
+        check_r18_pathless_registry_gets_root_default(Path(root))
+    with collect_root() as root:
+        check_r21_cli_accepts_max_traffic_8(Path(root))
+    with collect_root() as root:
+        check_r22_cli_stderr_skip_notice(Path(root))
     print("test_scenario_gen: OK")
 
 

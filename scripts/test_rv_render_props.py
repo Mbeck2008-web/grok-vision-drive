@@ -30,7 +30,7 @@ total ~170 KB, so retaining even one layer set per call over the 40 calls (~6.8 
 160x90 chase pipeline with 50k-voxel memory measures ~80 MiB traced; 3x headroom, allocation is deterministic).
 
 Hypothesis runs derandomized with no example database, so a failure reproduces from the printed
-example and the suite stays deterministic. RV_PROPS_EXAMPLES=<factor> scales max_examples for hunts.
+example and the suite stays deterministic. RV_PROPS_EXAMPLES=<factor> scales max_examples and RV_PROPS_RANDOM=1 drops derandomize, for hunts.
 """
 from __future__ import annotations
 
@@ -66,6 +66,7 @@ from python.viz import rv_far_view as F  # noqa: E402
 LEAK_BYTES = 2 * 1024 * 1024
 PEAK_BYTES = 256 * 1024 * 1024
 SCALE = float(os.environ.get("RV_PROPS_EXAMPLES", "1"))
+RANDOM_HUNT = os.environ.get("RV_PROPS_RANDOM", "") == "1"  # hunts only: fresh random examples each run
 F32_MAX = float(np.finfo(np.float32).max)
 F32_01 = float(np.float32(0.01))
 
@@ -157,7 +158,7 @@ if given is not None:
     coord = st.one_of(st.floats(-50.0, 50.0), st.floats(-1e6, 1e6), st.sampled_from([0.0, 1e9, -1e9]))
     angle = st.one_of(st.floats(-180.0, 180.0), st.floats(-1e4, 1e4), st.sampled_from([0.0, 90.0, -90.0, 180.0, 360.0]))
     far_m = st.sampled_from([10.0, 1e3, 1e6, 1e12])
-    SETTINGS = lambda n: settings(max_examples=max(5, int(n * SCALE)), deadline=None, derandomize=True,  # noqa: E731
+    SETTINGS = lambda n: settings(max_examples=max(5, int(n * SCALE)), deadline=None, derandomize=not RANDOM_HUNT,  # noqa: E731
                                   database=None, suppress_health_check=list(HealthCheck))
 
     @st.composite
@@ -630,10 +631,13 @@ def _build_props() -> list:
             assert len(np.unique(mem._keys)) == len(mem), "two entries share a voxel"
             pw, _, _, tw = mem.points(t)
             assert (float(t) - tw <= age).all() and len(pw) <= len(mem)
-            if veh is not None and veh.any():  # no vehicle point is ever stored, nor anything within its margin cell
-                vp = pts[veh & np.isfinite(pts).all(axis=1)]
-                if len(vp):
-                    q = np.floor(p / margin).astype(np.int64)
+            if veh is not None and veh.any():  # in an empty store: no vehicle point, nor anything in its margin cell, is kept
+                solo = F.WorldMemory(voxel_m=vox, max_age_s=age, max_voxels=max(mv, len(pts) + 1), veh_margin_m=margin)
+                quiet(solo.add, pts, rgb, foot, t, veh)
+                vp = pts[veh & (np.abs(pts) < 1e6).all(axis=1)]  # (|x| >= 1e6 would overflow this check's own int64 cells)
+                sp = solo.points()[0]
+                if len(vp) and len(sp):
+                    q = np.floor(sp / margin).astype(np.int64)
                     vq = np.floor(vp / margin).astype(np.int64)
                     assert not (np.abs(q[:, None, :] - vq[None, :, :]).max(axis=2) <= 1).any(), "stored a point next to a vehicle point"
         assert same(mem._keys, clone._keys) and same(mem._pos, clone._pos) and same(mem._t, clone._t), "not deterministic"
@@ -860,8 +864,9 @@ def main() -> None:
     check_max_point_counts()
     check_world_memory_bounded()
     _run_hypothesis_props_or_skip()
-    check_rss_bounded_repeated_calls()
-    check_jumping_track_is_bounded()
+    if os.environ.get("RV_PROPS_FAST") != "1":  # mutation runs skip the two slow checks and rerun survivors with them
+        check_rss_bounded_repeated_calls()
+        check_jumping_track_is_bounded()
     print("test_rv_render_props: OK")
 
 

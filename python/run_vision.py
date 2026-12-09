@@ -27,8 +27,6 @@ from python.control.actuate import (
     make_actuator,
     read_ego_feedback,
     read_electrics_inputs,
-    BotEngage,
-    read_engage_flag,
     soft_esc_state_write_due,
     soft_esc_state_write_mark,
     soft_esc_state_write_skips,
@@ -39,6 +37,7 @@ from python.control.actuate import (
     latch_aeb_park_hold,
 )
 from python.control.ego_speed import UNKNOWN_EGO_REASONS, engage_gate, resolve_ego
+from python.control.engage_io import BotEngage, read_engage_flag  # #143: OFF while a disengage is pending
 from python.sensors.tech import (
     VehicleData,
     apply_nav_missing,
@@ -56,7 +55,7 @@ from python.control.override import (
     config_mirror,
     load_override_config,
 )
-from python.control.echo_link import MIN_MOD_VERSION, STATUS_OUTDATED, EchoGate, SessionEcho, outdated_message
+from python.control.echo_link import MIN_MOD_VERSION, STATUS_OUTDATED, EchoGate, EchoRateMeter, SessionEcho, outdated_message
 from python.data.record import ClipRecorder, choose_encoder
 from python.perception.pipeline import ModularPerception
 from python.perception.lane_select import (
@@ -88,6 +87,7 @@ from python.runtime.hw_probe import ema_hz, gpu_vram_used_gb, probe, refuse_live
 from python.runtime.models import ModelRuntime
 from python.runtime.shadow import ShadowConfig, load_shadow_config, shadow_tick
 from python.runtime.state_io import (
+    atomic_write_json,
     default_state,
     load_paint_state,
     print_py_bus,
@@ -642,6 +642,12 @@ def build_parser() -> argparse.ArgumentParser:
         "Visualizer ground truth stays behind --debug-gt.",
     )
     ap.add_argument(
+        "--declared-driver",
+        default="",
+        help="With --drive-log, what drives the car this run (for example beamng_ai), "
+        "written to the log header for scripts/shadow_report.py. Logged only.",
+    )
+    ap.add_argument(
         "--debug-gt",
         action="store_true",
         help="DEBUG ONLY, off by default: draw sim/map overlays that use BeamNG ground "
@@ -674,7 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--scene-ckpt",
         default="",
-        help="Load a train_scene epoch .npz and run SceneNet on the main camera (CPU). "
+        help="Load a train_scene epoch .npz and run SceneNet on the live camera frames the checkpoint lists (all 8 for an 8-cam ckpt; CPU). "
         "Default is shadow: draw lane_gt, block engage, never actuate. "
         "Pass --scene-ckpt-drive to let lane_x steer through the modular controller.",
     )
@@ -762,6 +768,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Level key when --route-graph has multiple levels (or GVD_ROUTE_LEVEL).",
     )
     return ap
+
+
+def echo_rates_path() -> Path:
+    """#130 per-session echo rate summary, next to gvd_state.json."""
+    return state_path().with_name("gvd_echo_rates.json")
+
+
+def _persist_echo_rates(summary: dict, when: str) -> None:
+    """Print and save the session's echo rate summary (telemetry only; never raises)."""
+    try:
+        print(f"[GVD] echo rates ({when}): {summary}", flush=True)
+        atomic_write_json(echo_rates_path(), {**summary, "written_at": when, "wall": time.time()})
+    except Exception:
+        pass
 
 
 def main(clock=None) -> None:
@@ -969,6 +989,7 @@ def main(clock=None) -> None:
         print(f"[GVD] live_input_long_side={long_side} (--live-long-side)", flush=True)
     backend = make_backend(backend_name if args.backend != "auto" else backend_name, long_side=long_side)
     if scene_ckpt is not None and hasattr(backend, "set_needed_cameras"):
+        # The ckpt's own cams: all 8 for an 8-cam ckpt (pinned by scripts/test_scene_ckpt_8cam.py).
         needed = tuple(getattr(scene_ckpt, "cams", ()) or ("main",))
         backend.set_needed_cameras(needed)
         print(
@@ -1010,6 +1031,7 @@ def main(clock=None) -> None:
     # Retail echo freshness: the filter only eats new echoes; a frozen or pre-contract echo
     # disengages / refuses instead of reading as "no override".
     echo_gate = EchoGate()
+    echo_rates = EchoRateMeter()  # #130: tick vs echo rate, telemetry only
     echo_fault_prev: str | None = None
 
     allow_nvenc = args.encode == "nvenc"
@@ -1148,7 +1170,8 @@ def main(clock=None) -> None:
 
         drive_log = DriveLog(drive_log_path)
         print(f"[GVD] drive log -> {drive_log.path}", flush=True)
-        if bool(getattr(args, "drive_log_gt", False)):
+        # A --scene-onnx model's label frame is read from its ONNX metadata after it loads (below).
+        if bool(getattr(args, "drive_log_gt", False)) and not (scene_ckpt is None and args.lane_source == "scene"):
             ckpt_origin = None
             if scene_ckpt is not None:
                 ckpt_origin = str((getattr(scene_ckpt, "meta", None) or {}).get("gvd_gt_origin") or "") or None
@@ -1232,6 +1255,37 @@ def main(clock=None) -> None:
                 )
         elif args.lane_source == "gt":
             print("[GVD] lane source=gt road-network center at 8 m", flush=True)
+        if drive_log is not None:
+            from python.debug.drive_log import PaintLaneGt, repo_commit, shadow_header
+            from python.debug.gt_logger import current_level
+
+            onnx_meta: dict = {}
+            if args.lane_source == "scene" and getattr(scene_lane, "session", None) is not None:
+                try:
+                    onnx_meta = dict(scene_lane.session.get_modelmeta().custom_metadata_map)
+                except Exception:
+                    onnx_meta = {}
+            if bool(getattr(args, "drive_log_gt", False)) and drive_gt is None:
+                # Same frame the scene net was trained in (E0 stamp), else the ref node.
+                drive_gt = PaintLaneGt(origin=str(onnx_meta.get("gvd_gt_origin") or "") or None)
+                drive_gt.load(bng)
+                print("[GVD] drive-log GT: painted 8 m center, log only", flush=True)
+            try:
+                level = current_level(bng)
+            except Exception:
+                level = None
+            drive_log.write(
+                shadow_header(
+                    level=level,
+                    model_path=getattr(scene_lane, "path", None) if args.lane_source == "scene" else None,
+                    onnx_meta=onnx_meta,
+                    model_cams=getattr(scene_lane, "cams", ()) if args.lane_source == "scene" else (),
+                    no_engage=bool(args.no_engage),
+                    declared_driver=str(getattr(args, "declared_driver", "") or "") or None,
+                    gt_origin=None if drive_gt is None else drive_gt.origin_label(),
+                    commit=repo_commit(ROOT),
+                )
+            )
         active_preset = "small" if size_plan is None else size_plan.preset
         last_pressure = time.perf_counter()
         last_infer_ms = None
@@ -1646,7 +1700,8 @@ def main(clock=None) -> None:
                         route_vec = runtime_route_vec(
                             st.get("nav") if isinstance(st.get("nav"), dict) else {}, route_intent_result
                         )
-                    ckpt_pred = scene_ckpt.observe(main, tick_dt, route=route_vec)
+                    ckpt_frames = getattr(bundle, "frames", None)
+                    ckpt_pred = scene_ckpt.observe(ckpt_frames, tick_dt, route=route_vec)
                 except SceneCkptInputError as exc:
                     print(f"[GVD] scene-ckpt input: {exc}", flush=True)
                     ckpt_pred = None
@@ -1752,6 +1807,14 @@ def main(clock=None) -> None:
             # only a fresh echo is a new sample. BeamNGpy polls electrics itself every tick.
             echo_bus = vehicle is None and not owns_axes
             echo = echo_gate.observe(engaged=bool(engaged) and echo_bus, ego_fb=ego_fb, now=time.monotonic())
+            rates_done = echo_rates.step(
+                echo,
+                time.monotonic(),
+                active=bool(engaged) and echo_bus,
+                trip=session_echo.read if vehicle is None else None,
+            )
+            if rates_done is not None:
+                _persist_echo_rates(rates_done, "disengaged")
             echo_fault = echo.fault if engaged else None
             if echo_fault:
                 # Link fault (echo frozen while engaged) or a mod too old to stamp its echo.
@@ -2144,7 +2207,7 @@ def main(clock=None) -> None:
                 "fresh": bool(ovr.fresh),
                 "gap_hold": bool(ovr.gap_hold),
             }
-            st["echo"] = {**echo.telemetry(), "min_mod_version": MIN_MOD_VERSION}
+            st["echo"] = {**echo.telemetry(), "min_mod_version": MIN_MOD_VERSION, "rates": echo_rates.summary()}
             if echo.status == STATUS_OUTDATED:
                 st["echo"]["message"] = outdated_message(ego_fb)
             st["shadow"] = {
@@ -2409,6 +2472,16 @@ def main(clock=None) -> None:
                         "model_lane_x": model_x,
                         "steer_law": steer_law,
                         "launch_yaw_rad": launch_yaw,
+                        "engaged": bool(engaged),
+                        "model_conf": scene_conf,
+                        "cmd_reason": str(applied.reason),
+                        "cmd_applied": bool(getattr(applied, "applied", False)),
+                        "scene_state": (
+                            "refused" if scene_guard is not None and scene_guard.refused is not None
+                            else "hold" if scene_hold
+                            else "stop" if scene_stop
+                            else None
+                        ),
                     },
                     include_gt=drive_gt is not None,
                     gt_lane_x=gt_x,
@@ -2485,6 +2558,12 @@ def main(clock=None) -> None:
     except KeyboardInterrupt:
         print("[GVD] stopped.")
     finally:
+        try:
+            rates_end = echo_rates.finish()
+            if rates_end is not None:
+                _persist_echo_rates(rates_end, "exit")
+        except Exception:
+            pass
         try:
             if hasattr(actuator, "note_engaged"):
                 actuator.note_engaged(False)  # cmd_json: Lua releases the car at once

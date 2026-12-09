@@ -80,7 +80,7 @@ def check_loader_round_trip() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = _write_ckpt(Path(tmp), net)
         runtime = SceneCkptRuntime(path)
-        out = runtime.observe(frame, 0.1)
+        out = runtime.observe({"main": frame}, 0.1)
     got = np.asarray(out.lane_gt, dtype=np.float32).reshape(-1)
     assert got.shape == teacher.shape, (got.shape, teacher.shape)
     if not np.allclose(got, teacher, atol=1e-5, rtol=1e-5):
@@ -112,7 +112,7 @@ def check_aux_ckpt_without_meta_flag() -> None:
         path = _write_ckpt(Path(tmp), net, meta_extra={"aux_sensors": None})
         runtime = SceneCkptRuntime(path)
         assert runtime.aux_sensors is True
-        out = runtime.observe(frame, 0.05)
+        out = runtime.observe({"main": frame}, 0.05)
     got = np.asarray(out.lane_gt, dtype=np.float32).reshape(-1)
     assert np.allclose(got, teacher, atol=1e-5, rtol=1e-5), float(np.max(np.abs(got - teacher)))
     print("aux ckpt without meta.aux_sensors: inferred and matched teacher OK")
@@ -132,17 +132,17 @@ def check_main_cam_shape() -> None:
         runtime = SceneCkptRuntime(_write_ckpt(Path(tmp), net))
         empty = runtime.observe(None, 0.1)
         assert empty.lane_gt is None and empty.lane_x is None
-        ok = runtime.observe(_fixture_main(), 0.1)
+        ok = runtime.observe({"main": _fixture_main()}, 0.1)
         assert ok.canvas_shape == (192, 256, 3), ok.canvas_shape
         assert np.asarray(ok.lane_gt).reshape(-1).size >= 14
         try:
-            runtime.observe(np.zeros((480, 640), dtype=np.uint8), 0.1)
+            runtime.observe({"main": np.zeros((480, 640), dtype=np.uint8)}, 0.1)
         except SceneCkptInputError as exc:
             assert "channel" in str(exc).lower() or "shape" in str(exc).lower(), exc
         else:
             raise AssertionError("grayscale main frame was accepted")
         try:
-            runtime.observe(np.zeros((480, 640, 4), dtype=np.uint8), 0.1)
+            runtime.observe({"main": np.zeros((480, 640, 4), dtype=np.uint8)}, 0.1)
         except SceneCkptInputError as exc:
             assert "channel" in str(exc).lower() or "shape" in str(exc).lower(), exc
         else:
@@ -178,10 +178,24 @@ def check_shadow_cannot_actuate() -> None:
     net = SceneNet(cams=("main",)).cpu().eval()
     with tempfile.TemporaryDirectory() as tmp:
         path = _write_ckpt(Path(tmp), net)
+        # echo=True plays a fresh session echo: without it the stub never engages for ANY reason, so
+        # "engaged=0" alone would hold even with the block removed (it is not allowed to be vacuous).
         text, states = run_supervisor(
             ["--scene-ckpt", str(path), "--force-engage", "--run-seconds", "2"],
             seconds=2.0,
+            echo=True,
         )
+        # control: the same ckpt with the explicit drive opt-in DOES engage in this harness
+        text_d, states_d = run_supervisor(
+            ["--scene-ckpt", str(path), "--scene-ckpt-drive", "--force-engage", "--run-seconds", "2"],
+            seconds=2.0,
+            echo=True,
+        )
+    assert any(st.get("engaged") for st in states_d), (
+        "control: the harness cannot engage, so this check proves nothing",
+        [st.get("engaged") for st in states_d[:8]],
+        text_d[-2000:],
+    )
     assert "scene-ckpt" in text.lower() or "SHADOW" in text or "shadow" in text.lower(), text[-2000:]
     assert states, text[-2000:]
     assert all(not st.get("engaged") for st in states), [st.get("engaged") for st in states[:5]]
@@ -194,8 +208,9 @@ def check_shadow_cannot_actuate() -> None:
         if ckpt.get("lane_x") is not None:
             assert hold.get("lateral_m") != ckpt.get("lane_x") or hold.get("source") != "scene"
     print(
-        f"shadow cannot actuate: {len(states)} stub states engaged=0 with --force-engage "
-        f"and --scene-ckpt (no --no-engage on CLI) OK"
+        f"shadow cannot actuate: {len(states)} stub states engaged=0 with --force-engage + session echo "
+        f"and --scene-ckpt (no --no-engage on CLI); control --scene-ckpt-drive engaged "
+        f"on {sum(1 for st in states_d if st.get('engaged'))}/{len(states_d)} OK"
     )
 
 

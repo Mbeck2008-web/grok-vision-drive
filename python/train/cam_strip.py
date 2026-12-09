@@ -33,6 +33,9 @@ ROAD_EDGE_HEAD = "road_edge"
 # Opt-in stop-line scalar (``--heads lane_gt,stop_line``). Training only.
 # Not an ONNX output and not a sign point.
 STOP_LINE_HEAD = "stop_line"
+# Opt-in Trainer 2.0 Reality View depth (``--aux-depth --heads ...,depth_hires``):
+# a 48x64 depth + far map replaces the 12x16 aux_depth grid. Training only.
+DEPTH_HIRES_HEAD = "depth_hires"
 # ONNX outputs each head writes (scene_net.OUTPUT_FIELDS, split by head). An
 # export carries every output; the ones whose head was not in --heads are
 # random-init and are listed in ``gvd_outputs_untrained``.
@@ -78,7 +81,7 @@ def parse_heads(text: str | None) -> tuple[str, ...]:
     if not parts:
         return HEAD_NAMES
     names: list[str] = []
-    optional = (CTL_HEAD, ROAD_EDGE_HEAD, STOP_LINE_HEAD)
+    optional = (CTL_HEAD, ROAD_EDGE_HEAD, STOP_LINE_HEAD, DEPTH_HIRES_HEAD)
     for part in parts:
         key = _HEAD_ALIASES.get(part.lower(), part.lower())
         if key not in HEAD_NAMES and key not in optional:
@@ -215,7 +218,9 @@ def photometric_jitter(image: np.ndarray, rng: np.random.RandomState | None = No
     """
     rng = rng or np.random.RandomState()
     src = np.asarray(image)
-    scale = 255.0 if float(src.max()) > 1.5 else 1.0
+    # A uint8 frame is 0..255 whatever its content (a near-black frame with max 1 is not a [0, 1] float).
+    # Only a float frame guesses its scale.
+    scale = 255.0 if src.dtype == np.uint8 or float(src.max()) > 1.5 else 1.0
     values = src.astype(np.float32) / scale
     values = values + float(rng.uniform(-0.08, 0.08))
     contrast = float(rng.uniform(0.85, 1.15))
@@ -224,7 +229,8 @@ def photometric_jitter(image: np.ndarray, rng: np.random.RandomState | None = No
     values = np.clip(values, 0.0, 1.0) ** gamma
     out = np.clip(values * scale, 0.0, scale)
     if src.dtype == np.uint8:
-        return np.ascontiguousarray(out.astype(np.uint8))
+        # Round, do not truncate: identity params give back the same frame.
+        return np.ascontiguousarray(np.rint(out).astype(np.uint8))
     return np.ascontiguousarray(out.astype(src.dtype))
 
 

@@ -404,6 +404,14 @@ def test_live_supervisor_gt_flag_leaves_applied_command() -> None:
         assert code_on == 0, text_on[-2000:]
         off = _rows(off_path)
         on = _rows(on_path)
+        # Row 0 is the shadow header (scripts/shadow_report.py), not a tick.
+        heads = []
+        for rows in (off, on):
+            head = rows.pop(0)
+            heads.append(head)
+            assert head.get("header") is True and head.get("kind") == "gvd_shadow_drive_log", head
+            assert "gt_lane_x" not in head and "steer_cmd" not in head, head
+        assert heads[0]["gt_origin"] is None and heads[1]["gt_origin"] == "state_pos_ref_node", heads
         assert len(off) == 3 and len(on) == 3, (len(off), len(on), text_on[-1500:])
         command = lambda row: (row["steer_cmd"], row["throttle"], row["brake"])
         assert [command(row) for row in on] == [command(row) for row in off]

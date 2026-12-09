@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
 
 from python.data.raw_frames import load_scene_rows  # noqa: E402
 from python.debug.lane_targets import (  # noqa: E402
+    lane_center_is_valid,
     lane_gt_from_record,
     lane_x_from_vector,
     score_centers,
@@ -60,8 +61,9 @@ def _centers(rows: list[dict]) -> list[float]:
     for row in rows:
         tech = row.get("tech") if isinstance(row.get("tech"), dict) else row
         # LATERAL FRAME: the label file's own frame (tech.gt_origin); frame-agnostic metric.
-        values, _mask = lane_gt_from_record(tech)
-        center = lane_x_from_vector(values)
+        values, mask = lane_gt_from_record(tech)
+        # A row whose 5 m / 10 m centers are masked has no 8 m GT: NaN, never a stored 0.0.
+        center = lane_x_from_vector(values) if lane_center_is_valid(mask) else None
         out.append(float("nan") if center is None else float(center))
     return out
 

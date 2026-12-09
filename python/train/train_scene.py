@@ -171,6 +171,24 @@ def build_parser() -> argparse.ArgumentParser:
             "Must match one of the listed strip roots. Other roots are train-only."
         ),
     )
+    parser.add_argument(
+        "--holdout-clips",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated clip names (e.g. clip_026_long,clip_015_night) held out WHOLE, with a "
+            "--holdout-buffer-m spatial buffer (python/train/holdout_split.py). Default empty: the old "
+            "#187 tail-block split. Read by train_directory, the trainer2 recipe/manifest, default SSL, "
+            "--exp-ssl-pretrain and --exp-distill-feats; --holdout-source is then not used for the split, "
+            "and it cannot be combined with --holdout-cells."
+        ),
+    )
+    parser.add_argument(
+        "--holdout-buffer-m",
+        type=float,
+        default=10.0,
+        help="With --holdout-clips: train rows within this many metres of a holdout row (same map) are dropped from train.",
+    )
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument(
         "--exact-epochs",
@@ -647,6 +665,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Where --exp-ssl-pretrain writes stem weights (npz). Required with that flag.",
     )
     parser.add_argument(
+        "--no-ssl-pretrain",
+        action="store_true",
+        help=(
+            "Turn off the default SSL stem pretraining (A/B baselines only). SSL is ON for "
+            "every training run (docs/specs/trainer_2.md): train frames only, EMA target, "
+            "collapse guard; the stem is cached under the GVD cache and reused."
+        ),
+    )
+    parser.add_argument(
+        "--ssl-epochs",
+        type=int,
+        default=1,
+        help="Epochs of the default SSL stem pretraining (default 1).",
+    )
+    parser.add_argument(
+        "--ssl-max-rows",
+        type=int,
+        default=4000,
+        help="Evenly spaced train frames for the default SSL stage (default 4000; 0 = all).",
+    )
+    parser.add_argument(
         "--exp-active-subset",
         action="store_true",
         help=(
@@ -690,6 +729,39 @@ def build_parser() -> argparse.ArgumentParser:
         "--freeze-backbone",
         action="store_true",
         help="With --backbone imagenet-*, keep the ImageNet weights fixed and train only the projection and heads.",
+    )
+    parser.add_argument(
+        "--recipe",
+        default="",
+        choices=("", "trainer2"),
+        help=(
+            "Trainer 2.0 curriculum (docs/specs/trainer_2.md, PR 6). Default off (spec proposal). "
+            "trainer2 runs stages 0-2 / 2b, skip-logs 3-6 until Reality View is built and integrated, "
+            "then the joint stage. This recipe is meant for a live export: --scale < 1 and --augment "
+            "are refused (pass --no-augment). --kd is PR 8 and is refused."
+        ),
+    )
+    parser.add_argument(
+        "--stage",
+        default="",
+        help=(
+            "With --recipe trainer2, run only these stage ids (comma list or a STAGE_ORDER range, "
+            "e.g. 0-2 or 2b). Default is the full curriculum."
+        ),
+    )
+    parser.add_argument(
+        "--accum",
+        type=int,
+        default=0,
+        help=(
+            "Gradient accumulation (spec proposal). Used only with --recipe trainer2 when the "
+            "auto-fit batch is < 4 windows (floor 2, cap 8). 0 (default) does not accumulate."
+        ),
+    )
+    parser.add_argument(
+        "--kd",
+        action="store_true",
+        help="Optional teacher KD (Appendix C PR 8). Refused under --recipe trainer2 in this PR.",
     )
     return parser
 
@@ -852,7 +924,7 @@ def _prediction_at(pred: ScenePrediction, index: int) -> ScenePrediction:
 
     extra = {name: getattr(pred, name)[index] for name in CTL_OUTPUT_FIELDS if getattr(pred, name, None) is not None}
     # Training-only aux / road_edge: must travel with the slice or scene_loss skips them.
-    for name in ("aux_depth", "aux_sem_logits", "road_edge", "stop_line"):
+    for name in ("aux_depth", "aux_depth_far", "aux_sem_logits", "road_edge", "stop_line"):
         value = getattr(pred, name, None)
         if value is not None:
             extra[name] = value[index]
@@ -1431,6 +1503,7 @@ def _row_labels(
         road_edge=("road_edge" in (heads or ())),
         stop_line=("stop_line" in (heads or ())),
         aux_cache=aux_cache,
+        depth_hires=("depth_hires" in (heads or ())),
     )
 
 
@@ -1512,6 +1585,107 @@ def _finite_counts(loss_value: Any) -> tuple[int, int]:
     return 0, 0
 
 
+def _term_coefficients(ctl_weight: float, aux_depth_w: float, aux_sem_w: float, road_edge_weight: float) -> dict[str, float]:
+    """Weight each ``scene_loss`` term carries inside ``step["total"]`` (1.0 for the rest)."""
+    return {
+        "ctl": float(ctl_weight),
+        "aux_depth": float(aux_depth_w),
+        "aux_sem": float(aux_sem_w),
+        "road_edge": float(road_edge_weight),
+    }
+
+
+def balanced_loss(
+    total: Any,
+    term_losses: Mapping[str, Any],
+    balance: Any,
+    ramp: Any,
+    *,
+    step: int,
+    coeffs: Mapping[str, float] | None = None,
+) -> tuple[Any, list[str]]:
+    """``total`` with each graph-carrying term re-weighted to ``ramp_i * w_i`` (GradNorm, PR 4 hooks).
+
+    ``total`` already holds ``c_i * L_i`` for every term (``c_i`` from ``coeffs``,
+    default 1.0), so ``total + sum((ramp_i * w_i - 1) * c_i * L_i)`` keeps every
+    term that is not balanced (no graph, or not a known name) exactly as it is.
+    Terms whose head is off are constant zeros with no graph: they are left out
+    (no grad norm, no weight step). Returns ``(loss, balanced names)``.
+    """
+    coef = dict(coeffs or {})
+    names = [
+        name
+        for name, term in term_losses.items()
+        if name in balance.weights and bool(getattr(term, "requires_grad", False)) and float(coef.get(name, 1.0)) != 0.0
+    ]
+    loss = total
+    for name in names:
+        scale = ramp.factor(name, int(step)) * balance.weight_of(name) if ramp.active(name, int(step)) else 0.0
+        loss = loss + (scale - 1.0) * float(coef.get(name, 1.0)) * term_losses[name]
+    return loss, names
+
+
+def _backward_and_maybe_step(
+    net: Any,
+    opt: Any,
+    scaler: Any,
+    loss: Any,
+    *,
+    clip: float,
+    do_step: bool = True,
+    balance: Any = None,
+    ramp: Any = None,
+    balance_step: int = 0,
+    term_losses: dict[str, Any] | None = None,
+    term_coeffs: Mapping[str, float] | None = None,
+    trace: dict[str, Any] | None = None,
+) -> tuple[Any, float | None]:
+    """Backward, optional GradNorm update, clip, and optimizer step.
+
+    When ``balance`` is None this is the existing scale-or-plain backward path.
+    ``do_step`` False is gradient accumulation: backward only, no clip / step / zero.
+    """
+    import torch
+
+    norms: dict[str, float] = {}
+    names: list[str] = []
+    if balance is not None and ramp is not None and term_losses:
+        from python.train.trainer2_balance import SHARED_PARAM, grad_norm_record, per_task_grad_norms
+
+        loss, names = balanced_loss(loss, term_losses, balance, ramp, step=int(balance_step), coeffs=term_coeffs)
+        shared = dict(net.named_parameters()).get(SHARED_PARAM)
+        active = [n for n in names if ramp.active(n, int(balance_step))]
+        if shared is not None and active:
+            norms = per_task_grad_norms({n: term_losses[n] for n in active}, shared)
+    if scaler is not None:
+        scaler.scale(loss).backward()
+        grad_norm = None
+        if do_step:
+            scaler.unscale_(opt)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(net.parameters(), float(clip)))
+            scaler.step(opt)
+            scaler.update()
+    else:
+        loss.backward()
+        grad_norm = None
+        if do_step:
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(net.parameters(), float(clip)))
+            opt.step()
+    if do_step:
+        net.zero_grad(set_to_none=True)
+    if balance is not None and norms and term_losses:
+        active_names = [n for n in norms if n in term_losses]
+        if active_names:
+            balance.update(
+                {n: float(term_losses[n].detach().item()) for n in active_names},
+                {n: float(norms[n]) for n in active_names},
+                active=active_names,
+            )
+            if trace is not None:
+                trace["grad_norm_tasks"] = grad_norm_record(int(balance_step), norms, balance, ramp)
+    return loss, grad_norm
+
+
 def _optimizer_step(
     net: Any,
     opt: Any,
@@ -1544,6 +1718,11 @@ def _optimizer_step(
     aux_cache: Any = None,
     fuse_window: bool = True,
     cuda_graph_runner: Any = None,
+    balance: Any = None,
+    ramp: Any = None,
+    balance_step: int = 0,
+    do_step: bool = True,
+    zero_grad: bool = True,
 ) -> tuple[float | None, int, SceneState, SceneState]:
     """Backprop through this chunk only.
 
@@ -1557,7 +1736,8 @@ def _optimizer_step(
 
     started = time.perf_counter()
     net.train()
-    opt.zero_grad(set_to_none=True)
+    if zero_grad:
+        opt.zero_grad(set_to_none=True)
     state = _detach_state(state)
     total = None
     n_loss = 0
@@ -1667,18 +1847,20 @@ def _optimizer_step(
                 }
             )
         return None, 0, carry, end_state
-    loss = total / n_loss
-    grad_norm = None
-    if scaler is not None:
-        scaler.scale(loss).backward()
-        scaler.unscale_(opt)
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(net.parameters(), float(clip)))
-        scaler.step(opt)
-        scaler.update()
+    mean_heads = None if head_tensors is None else {key: head_tensors[key] / n_loss for key in LOSS_TERMS}
+    if balance is not None and ramp is not None and mean_heads:
+        loss = total / n_loss
+        loss, grad_norm = _backward_and_maybe_step(
+            net, opt, scaler, loss, clip=clip, do_step=do_step,
+            balance=balance, ramp=ramp, balance_step=balance_step,
+            term_losses=mean_heads, trace=trace,
+            term_coeffs=_term_coefficients(ctl_weight, aux_depth_w, aux_sem_w, road_edge_weight),
+        )
     else:
-        loss.backward()
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(net.parameters(), float(clip)))
-        opt.step()
+        loss = total / n_loss
+        loss, grad_norm = _backward_and_maybe_step(
+            net, opt, scaler, loss, clip=clip, do_step=do_step,
+        )
     loss_value = float(loss.detach().item())
     extra_nan, extra_inf = _finite_counts(loss_value)
     nan_n += extra_nan
@@ -1687,7 +1869,8 @@ def _optimizer_step(
         g_nan, g_inf = _finite_counts(grad_norm)
         nan_n += g_nan
         inf_n += g_inf
-    net.zero_grad(set_to_none=True)
+    if do_step:
+        net.zero_grad(set_to_none=True)
     heads = {
         key: float((head_tensors[key] / n_loss).detach().item())
         for key in LOSS_TERMS
@@ -1739,6 +1922,11 @@ def _optimizer_group(
     aux_cache: Any = None,
     fuse_window: bool = True,
     cuda_graph_runner: Any = None,
+    balance: Any = None,
+    ramp: Any = None,
+    balance_step: int = 0,
+    do_step: bool = True,
+    zero_grad: bool = True,
 ) -> tuple[float | None, int, SceneState, SceneState]:
     """One step on several windows that each start from a fresh GRU state.
 
@@ -1750,7 +1938,8 @@ def _optimizer_group(
 
     started = time.perf_counter()
     net.train()
-    opt.zero_grad(set_to_none=True)
+    if zero_grad:
+        opt.zero_grad(set_to_none=True)
     width = len(sequences)
     length = max((len(seq) for seq in sequences), default=0)
     state = net.initial_state(device=device, batch=max(1, width))
@@ -1862,18 +2051,20 @@ def _optimizer_group(
                 }
             )
         return None, 0, end_state, end_state
-    loss = total / n_loss
-    grad_norm = None
-    if scaler is not None:
-        scaler.scale(loss).backward()
-        scaler.unscale_(opt)
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(net.parameters(), float(clip)))
-        scaler.step(opt)
-        scaler.update()
+    mean_heads = None if head_tensors is None else {key: head_tensors[key] / n_loss for key in LOSS_TERMS}
+    if balance is not None and ramp is not None and mean_heads:
+        loss = total / n_loss
+        loss, grad_norm = _backward_and_maybe_step(
+            net, opt, scaler, loss, clip=clip, do_step=do_step,
+            balance=balance, ramp=ramp, balance_step=balance_step,
+            term_losses=mean_heads, trace=trace,
+            term_coeffs=_term_coefficients(ctl_weight, aux_depth_w, aux_sem_w, road_edge_weight),
+        )
     else:
-        loss.backward()
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(net.parameters(), float(clip)))
-        opt.step()
+        loss = total / n_loss
+        loss, grad_norm = _backward_and_maybe_step(
+            net, opt, scaler, loss, clip=clip, do_step=do_step,
+        )
     loss_value = float(loss.detach().item())
     extra_nan, extra_inf = _finite_counts(loss_value)
     nan_n += extra_nan
@@ -1882,7 +2073,8 @@ def _optimizer_group(
         g_nan, g_inf = _finite_counts(grad_norm)
         nan_n += g_nan
         inf_n += g_inf
-    net.zero_grad(set_to_none=True)
+    if do_step:
+        net.zero_grad(set_to_none=True)
     head_mean = {
         key: float((head_tensors[key] / n_loss).detach().item())
         for key in LOSS_TERMS
@@ -1902,6 +2094,24 @@ def _optimizer_group(
             }
         )
     return loss_value, n_loss, end_state, end_state
+
+
+def _measure_aux(acc: Any, pred: Any, target: Mapping[str, Any]) -> None:
+    """Pool one scored tick's depth AbsRel / sem mIoU sums. A head the net lacks, or a ``depth_hires`` grid, adds nothing."""
+    depth = getattr(pred, "aux_depth", None)
+    if depth is not None and getattr(pred, "aux_depth_far", None) is None and "aux_depth" in target:
+        acc.update_depth(
+            depth.detach().float().cpu().numpy(),
+            target["aux_depth"].detach().float().cpu().numpy(),
+            target["aux_depth_valid"].detach().float().cpu().numpy(),
+        )
+    logits = getattr(pred, "aux_sem_logits", None)
+    if logits is not None and "aux_sem" in target:
+        acc.update_sem(
+            logits.detach().float().cpu().numpy(),
+            np.rint(target["aux_sem"].detach().float().cpu().numpy()).astype(np.int64),
+            target["aux_sem_valid"].detach().float().cpu().numpy(),
+        )
 
 
 def _eval_sequence(
@@ -1933,6 +2143,7 @@ def _eval_sequence(
     road_edge_weight: float = 1.0,
     frames: list[Any] | None = None,
     aux_cache: Any = None,
+    aux_eval: Any = None,
 ) -> tuple[float | None, int]:
     """Holdout forward. No optimizer step and no gradient through these frames.
 
@@ -1945,6 +2156,8 @@ def _eval_sequence(
     (``(row, vector)`` per scored frame) follow the primary stream.
     ``ctl_out`` gets ``(row, ctl (3, K))`` per frame of a ctl net, primary stream.
     ``worst`` (a ``val_worst.WorstFrames``) sees each loss row's total, primary stream.
+    ``aux_eval`` (an ``aux_eval.AuxEval``, recipe runs) pools depth AbsRel and sem mIoU over the
+    scored rows, primary stream: it loads the aux targets even at weight 0 and never adds a loss.
     """
     import torch
 
@@ -2015,10 +2228,16 @@ def _eval_sequence(
                             pairs_long.append(pair)
                 if not loss_mask(row):
                     continue
+                measure = 1.0 if aux_eval is not None else 0.0
+                target = _as_target(
+                    _row_labels(row, root, heads, aux_depth_w or measure, aux_sem_w or measure, aux_cache), device
+                )
                 step = scene_loss(
-                    one, _as_target(_row_labels(row, root, heads, aux_depth_w, aux_sem_w, aux_cache), device), heads, conf_weight=conf_weight, ctl_weight=ctl_weight, aux_depth_weight=aux_depth_w, aux_sem_weight=aux_sem_w, road_edge_weight=float(road_edge_weight),
+                    one, target, heads, conf_weight=conf_weight, ctl_weight=ctl_weight, aux_depth_weight=aux_depth_w, aux_sem_weight=aux_sem_w, road_edge_weight=float(road_edge_weight),
                     ctl_loss=ctl_loss,
                 )
+                if aux_eval is not None:
+                    _measure_aux(aux_eval, one, target)
                 value = step["total"]
                 total = value if total is None else total + value
                 n_loss += 1
@@ -2212,6 +2431,7 @@ def _save_pause(
     recommended: bool,
     pause_dir: Path | None = None,
     exact_epochs: int | None = None,
+    split_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Save weights before the loop stops. Strip files are not rewritten."""
     used_cams = tuple(getattr(net, "cams", ()) or ()) or None
@@ -2231,6 +2451,7 @@ def _save_pause(
             "optimizer": _to_numpy_tree(opt.state_dict()),
             "scaler": None if scaler is None else _to_numpy_tree(scaler.state_dict()),
             "exact_epochs": None if exact_epochs is None else int(exact_epochs),
+            **dict(split_fields or {}),
         },
         used_cams,
         getattr(net, "pause_arch", None),
@@ -2389,6 +2610,53 @@ def train_amp_enabled(
     return applied in ("fp16", "bf16")
 
 
+def ssl_record_for(ssl_meta: Mapping[str, Any] | None, init_stem: Any) -> dict[str, Any]:
+    """What a run records about its SSL stem: ``on``, ``why``, ``key`` (the stem cache key), ``rows``, ``reused``.
+
+    ``train_scene`` main passes the stage's meta. A direct ``train_directory`` caller
+    that passes none is recorded as off, with the stem file name when ``init_stem`` is set.
+    """
+    if ssl_meta is None:
+        record = {"on": False, "why": "not requested", "key": None, "rows": 0, "reused": None, "empty_split": False}
+        if init_stem:
+            record["stem"] = Path(str(init_stem)).name
+        return record
+    return {
+        "on": bool(ssl_meta.get("on", False)),
+        "why": str(ssl_meta.get("why", "")),
+        "key": None if ssl_meta.get("key") is None else str(ssl_meta["key"]),
+        "rows": int(ssl_meta.get("rows") or 0),
+        "reused": None if ssl_meta.get("reused") is None else bool(ssl_meta["reused"]),
+        "empty_split": bool(ssl_meta.get("empty_split", False)),
+        **({"stem": str(ssl_meta["stem"])} if ssl_meta.get("stem") else {}),
+    }
+
+
+def ssl_empty_split_refusal(record: Mapping[str, Any], plan: Any) -> str | None:
+    """Default SSL found 0 train rows but the trainer's own plan has some: refuse, do not train SSL-off silently.
+
+    Returns None when SSL did not hit an empty split, or when the trainer has
+    0 train rows too (it then reports its own data problem).
+    """
+    if not record.get("empty_split"):
+        return None
+    from python.data.cam_hold import plan_labels
+
+    n_train = sum(1 for label in plan_labels(plan).values() if label == "train")
+    if n_train <= 0:
+        return None
+    return (
+        f"default SSL pretraining has 0 train rows (its split keeps a 4 s purge before the holdout) "
+        f"but the trainer has {n_train} train rows; pass --no-ssl-pretrain to train without SSL"
+    )
+
+
+def recipe_sidecar_root(recipe: str | None, root: Path) -> Path | None:
+    """The strip root a single-root run joins ``signs.jsonl`` / ``stoplines.jsonl`` from: its own under the trainer2 recipe
+    (rows carry no ``source_root`` there), none otherwise (a non-recipe run keeps its rows unjoined, as before)."""
+    return root if str(recipe or "") == "trainer2" else None
+
+
 def train_directory(
     root: Path,
     *,
@@ -2423,6 +2691,8 @@ def train_directory(
     holdout_cells: bool = False,
     holdout_cells_file: Path | None = None,
     holdout_seed: int = 0,
+    holdout_clips: tuple[str, ...] | None = None,
+    holdout_buffer_m: float = 10.0,
     seed: int = 0,
     conf_weight: float = DEFAULT_CONF_WEIGHT,
     init_head_bias: bool = False,
@@ -2451,6 +2721,7 @@ def train_directory(
     val_worst: int = VAL_WORST_N,
     val_worst_png: bool = False,
     init_stem: str | Path | None = None,
+    ssl_meta: Mapping[str, Any] | None = None,
     exp_active_subset: bool = False,
     exp_active_hard_frac: float = 0.3,
     exp_active_random_floor: float = 0.1,
@@ -2471,6 +2742,11 @@ def train_directory(
     train_precision: str = "auto",
     plan_precision: str | None = None,
     gpu_name: str = "",
+    recipe: str | None = None,
+    recipe_stage: str | None = None,
+    aux_measure: bool = False,
+    accum_requested: int = 0,
+    init_ckpt: str | Path | None = None,
 ) -> dict[str, Any]:
     import torch
 
@@ -2483,18 +2759,31 @@ def train_directory(
     from python.train.cam_strip import canonical_cams, gt_frame_props
 
     train_cams = canonical_cams(cams) if cams else None
-    train_heads = tuple(heads) if heads else None
+    train_heads = tuple(heads) if heads is not None else None
     use_cam_age = bool(cam_age)
     use_ctl = bool(train_heads) and "ctl" in train_heads
     use_road_edge = bool(train_heads) and "road_edge" in train_heads
     use_stop_line = bool(train_heads) and "stop_line" in train_heads
-    use_aux_sensors = bool(aux_depth) or bool(aux_sem)
+    use_depth_hires = bool(train_heads) and "depth_hires" in train_heads
+    use_aux_sensors = bool(aux_depth) or bool(aux_sem) or bool(aux_measure)
+    # Stage 2b scores missed / false brakes on the holdout every pass (python/train/stop_pred.py); stage 7 re-measures
+    # them for the non-regression gate when it can. Needs the ctl head (its h=0 throttle / brake) and the sign GT.
+    stop_stage = str(recipe_stage or "") if str(recipe or "") == "trainer2" and str(recipe_stage or "") in ("2b", "7") else ""
+    if stop_stage and not (use_ctl and "signs" in train_heads):
+        raise ValueError(f"recipe stage {stop_stage} scores stop events: it needs --heads with ctl and signs")
+    aux_ev = None
+    if use_aux_sensors and str(recipe or "") == "trainer2":
+        from python.train.aux_eval import AuxEval
+
+        aux_ev = AuxEval()  # recipe runs score depth AbsRel / sem mIoU on every holdout pass
     aux_depth_w = float(aux_depth_weight) if aux_depth else 0.0
     aux_sem_w = float(aux_sem_weight) if aux_sem else 0.0
     if use_aux_sensors and backbone not in ("", "scratch"):
         raise SystemExit("sensor aux is wired into the scratch net only (--backbone scratch)")
     if use_road_edge and backbone not in ("", "scratch"):
         raise SystemExit("road_edge is wired into the scratch net only (--backbone scratch)")
+    if use_depth_hires and not aux_depth:
+        raise SystemExit("--heads ...,depth_hires needs --aux-depth (it replaces the 12x16 aux_depth grid)")
     if use_stop_line and backbone not in ("", "scratch"):
         raise SystemExit("stop_line is wired into the scratch net only (--backbone scratch)")
     if use_ctl and backbone not in ("", "scratch"):
@@ -2704,7 +2993,32 @@ def train_directory(
         print(f"[GVD] holdout blocks: {int(holdout_blocks)}", flush=True)
     from python.train.continual import HOLDOUT_FAST_MPS, holdout_mix
 
-    if cell_spec is not None:
+    clip_split = None
+    if holdout_clips:
+        # Whole-clip holdout + spatial buffer (python/train/holdout_split.py) replaces the #187 split. Computed once
+        # on these rows; every epoch's plan reuses it.
+        from python.train.holdout_split import check_holdout_roots, clip_holdout_plan, ensure_clip_ids, split_by_clip
+
+        if holdout_cells:
+            print("[GVD] scene train: --holdout-clips and --holdout-cells are separate modes; pick one", flush=True)
+            raise SystemExit(2)
+        try:
+            check_holdout_roots(strip_roots, holdout_clips)
+            rows = ensure_clip_ids(rows, strip_roots)
+            clip_split = split_by_clip(rows, holdout_clips, float(holdout_buffer_m))
+            startup_plan = clip_holdout_plan(rows, CHUNK_MAX, CHUNK_MAX // 2, holdout_clips, float(holdout_buffer_m),
+                                             roots=strip_roots, split=clip_split)
+        except ValueError as exc:
+            print(f"[GVD] scene train: {exc}", flush=True)
+            raise SystemExit(2) from exc
+        rep = clip_split.report
+        print(
+            f"[GVD] holdout clips: {','.join(rep['holdout_clips'])} buffer={rep['buffer_m']:g} m "
+            f"train={rep['train']} eval={rep['eval']} dropped_by_buffer={rep['dropped_buffer']} "
+            f"excluded={rep['excluded']} min_train_eval_dist_m={rep['min_train_eval_dist_m']}",
+            flush=True,
+        )
+    elif cell_spec is not None:
         startup_plan = pass_plan(rows, CHUNK_MAX, CHUNK_MAX // 2, blocks=int(holdout_blocks), cells=cell_spec)
     elif source_meta.get("multi"):
         startup_plan = combined_pass_plan(
@@ -2717,6 +3031,18 @@ def train_directory(
     else:
         startup_plan = pass_plan(rows, CHUNK_MAX, CHUNK_MAX // 2, blocks=int(holdout_blocks), cells=cell_spec)
     mix = holdout_mix(startup_plan)
+    recipe_train_keys: frozenset[tuple[str, int]] | None = None
+    if str(recipe or "") == "trainer2":
+        # The recipe trains and fits on the run manifest's train rows: the 4 s purge before / after a holdout row applies
+        # to the trainer too (the same build_split_manifest rule), not only to the manifest file.
+        from python.train.trainer2_recipe import plan_train_keys
+
+        recipe_train_keys = plan_train_keys(startup_plan)
+    ssl_record = ssl_record_for(ssl_meta, init_stem)
+    refusal = ssl_empty_split_refusal(ssl_record, startup_plan)
+    if refusal:
+        print(f"[GVD] scene train: {refusal}", flush=True)
+        raise SystemExit(2)
     if use_cam_age:
         from python.data.cam_hold import HOLD_CAP_S, HOLD_TICK_HZ, annotate_hold
 
@@ -2756,9 +3082,12 @@ def train_directory(
         stop_counts_line,
     )
 
-    print(sign_counts_line(attach_sign_labels(rows)), flush=True)
+    # The recipe's single-root run has no source_root on its rows: join the sidecars in its strip root (stage 2b trains
+    # the sign / stop-line heads and scores the stop events on the sign GT). Other runs keep the old behaviour.
+    sidecar_root = recipe_sidecar_root(recipe, root)
+    print(sign_counts_line(attach_sign_labels(rows, default_root=sidecar_root)), flush=True)
     if use_stop_line:
-        print(stop_counts_line(attach_stop_lines(rows)), flush=True)
+        print(stop_counts_line(attach_stop_lines(rows, default_root=sidecar_root)), flush=True)
     if route_cond:
         from python.train.route_cond import attach_route_cmds, route_counts_line
 
@@ -2810,6 +3139,7 @@ def train_directory(
             "free_ram_bytes": int(free_ram_bytes),
             "requested_epochs": requested_epochs,
             "exact_epochs": exact_n,
+            "ssl": ssl_record,
         }
 
     if not rows:
@@ -2843,6 +3173,11 @@ def train_directory(
     )
     torch.manual_seed(int(seed))
     holder: dict[str, Any] = {}
+    holder["recipe"] = str(recipe or "") or None
+    holder["recipe_stage"] = str(recipe_stage or "") or None
+    holder["recipe_joint"] = str(recipe_stage or "") == "7"
+    holder["lr_base"] = float(lr)
+    holder["accum"] = 1
 
     def _arm(device_name: str, learning_rate: float | None = None) -> None:
         device = torch.device(device_name)
@@ -2858,6 +3193,7 @@ def train_directory(
                     road_edge=use_road_edge,
                     stop_line=use_stop_line,
                     route_cond=bool(route_cond),
+                    depth_hires=use_depth_hires,
                     **dict(model_net_kwargs or {}),
                 ).to(device)
                 if grad_ckpt:
@@ -2898,7 +3234,16 @@ def train_directory(
         holder["amp"] = amp
         holder["precision"] = "amp" if amp else "fp32"
         holder["lr"] = rate
-        if hasattr(holder["net"], "param_groups") and float(backbone_lr_mult) != 1.0:
+        if holder.get("recipe") == "trainer2":
+            from python.train.lr_schedule import scene_param_groups
+            from python.train.trainer2_recipe import stage_lr_mults_for
+
+            raw = stage_lr_mults_for(str(holder.get("recipe_stage") or "2"))
+            known = {name for name, _m in holder["net"].named_children()} | {"stem", "trunk"}
+            # scene_param_groups refuses typo names; drop modules this net was not built with.
+            mults = {name: value for name, value in raw.items() if name in known}
+            params = scene_param_groups(holder["net"], rate, mults)
+        elif hasattr(holder["net"], "param_groups") and float(backbone_lr_mult) != 1.0:
             params: Any = holder["net"].param_groups(rate, float(backbone_lr_mult))
         else:
             params = holder["net"].parameters()
@@ -2924,6 +3269,9 @@ def train_directory(
 
         load_stem_into_net(net, init_stem)
         print(f"[GVD] init-stem loaded {init_stem}", flush=True)
+    if init_ckpt:
+        n_loaded = load_matching_ckpt_weights(net, init_ckpt)
+        print(f"[GVD] recipe trainer2: init from previous stage {Path(str(init_ckpt)).name} ({n_loaded} tensors)", flush=True)
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
     cuda_graph_runner = None
@@ -3098,6 +3446,7 @@ def train_directory(
                 recommended=recommended,
                 pause_dir=pause_dir,
                 exact_epochs=exact_n,
+                split_fields=split_provenance,
             )
             last_ckpt = now
             print(f"[GVD] checkpoint step={done}", flush=True)
@@ -3112,6 +3461,10 @@ def train_directory(
             for key, value in blob.items()
         }
         net.load_state_dict(mapped)
+
+    from python.train.checkpoint import holdout_split_fields
+
+    split_provenance = holdout_split_fields(",".join(holdout_clips or ()), float(holdout_buffer_m))
 
     def _write_epoch_ckpt(scored: Mapping[str, Any]) -> dict[str, Any] | None:
         """Save the weights behind this val row (create-only). A refusal is logged; training goes on."""
@@ -3142,10 +3495,12 @@ def train_directory(
             "mask_events": bool(mask_events),
             "holdout_blocks": int(holdout_blocks),
             "holdout_cells": bool(holdout_cells),
+            **split_provenance,
             "lr": float(holder.get("lr", lr)),
             "batch": int(batch),
             "exact_epochs": exact_n,
             "preset": str(model_preset or "small"),
+            "ssl": ssl_record,
         }
         weights = {key: value.detach().cpu().numpy() for key, value in net.state_dict().items()}
         try:
@@ -3179,6 +3534,7 @@ def train_directory(
             recommended=recommended,
             pause_dir=pause_dir,
             exact_epochs=exact_n,
+            split_fields=split_provenance,
         )
         view.mark_paused(payload)
         if not _wait_for_start(view):
@@ -3221,7 +3577,10 @@ def train_directory(
             filter_stats: dict[str, Any] = {}
             plan_steps = epoch_windows(
                 (
-                    pass_plan(rows, chunk_len, stride, blocks=int(holdout_blocks), cells=cell_spec)
+                    clip_holdout_plan(rows, chunk_len, stride, holdout_clips, float(holdout_buffer_m),
+                                      roots=strip_roots, split=clip_split)
+                    if clip_split is not None
+                    else pass_plan(rows, chunk_len, stride, blocks=int(holdout_blocks), cells=cell_spec)
                     if (cell_spec is not None or not source_meta.get("multi"))
                     else combined_pass_plan(rows, length=chunk_len, stride=stride, blocks=int(holdout_blocks), holdout_key=source_meta.get("holdout_key"))
                 ),
@@ -3234,7 +3593,46 @@ def train_directory(
             # Log what --min-valid removed (first epoch, or whenever a whole
             # recording goes); a recording with no train window left raises.
             report_valid_filter(filter_stats, epoch=int(epoch), quiet=filter_logged)
+            if recipe_train_keys is not None:
+                from python.train.trainer2_recipe import restrict_train_windows
+
+                plan_steps, purged_rows = restrict_train_windows(plan_steps, recipe_train_keys)
+                if not filter_logged:
+                    print(f"[GVD] recipe trainer2: manifest purge removed {purged_rows} train rows within the holdout gap", flush=True)
             filter_logged = True
+            if stop_stage and "stop_motion" not in holder:
+                # Once, before any epoch trains and before the metric runs: (1) the longitudinal map is fitted on the
+                # manifest's TRAIN rows only (a holdout id in the fit set is refused), (2) stage 2b needs events.
+                from python.train.stop_pred import StopNotMeasured, fit_motions, recorded_events, row_key
+
+                held_rows = [r for it in plan_steps if it.get("kind") == "holdout" for r in it["rows"]]
+                held_keys = {row_key(r) for r in held_rows}
+                fit_keys = {(src, str(i)) for src, i in (recipe_train_keys or ())}
+                try:
+                    # one map per holdout recording, on that recording's manifest train rows (keyed (source, i))
+                    holder["stop_motion"] = fit_motions([r for r in state_rows if row_key(r) in fit_keys], holdout_keys=held_keys,
+                                                        sources={k[0] for k in held_keys})
+                    for src, m0 in holder["stop_motion"].items():
+                        print(f"[GVD] stop motion fitted on {m0.n_rows} train row pairs ({m0.n_brake_rows} braking): "
+                              f"k_thr={m0.k_thr:.4f} k_brk={m0.k_brk:.4f} k_drag={m0.k_drag:.4f} (holdout ids in fit set: 0)", flush=True)
+                except StopNotMeasured as exc:
+                    if stop_stage == "2b":
+                        raise
+                    holder["stop_motion"] = None
+                    print(f"[GVD] stop events not measured in stage 7: {exc}", flush=True)
+                if stop_stage == "2b":
+                    # Before any epoch trains: does this holdout hold the events stage 2b is scored on?
+                    held = [(r, np.zeros((3, 1))) for it in plan_steps if it.get("kind") == "holdout"
+                            for r in it["rows"] if "ctl_valid" in r and loss_mask(r)]
+                    found = recorded_events(held) if held else {"stop": 0, "light": 0, "rows": 0}
+                    print(f"[GVD] stage 2b holdout events: stop-sign/line={found['stop']} red-yellow-light={found['light']} "
+                          f"rows={found['rows']}", flush=True)
+                    if not found["stop"] or not found["light"]:
+                        raise StopNotMeasured(
+                            f"stage 2b cannot be scored on this holdout: {found['stop']} stop-sign/line and {found['light']} "
+                            "red/yellow-light events (needs >= 1 of each: a miss count with no events would be a vacuous 0). "
+                            "Record more intersections with signals.jsonl + export_signal_labels.py, or move the holdout"
+                        )
             if exp_active_subset:
                 from python.train.exp_active_subset import select_active_subset
 
@@ -3275,6 +3673,8 @@ def train_directory(
             val_pairs_long: list[tuple[float, float]] = []
             val_rows: list[Mapping[str, Any]] = []
             val_parts: dict[str, float] = {"lane_reg": 0.0, "conf_bce": 0.0, "n": 0}
+            if aux_ev is not None:
+                aux_ev.reset()
             val_ctl: list[Any] = []
             # No status dir (status_root=None), nowhere to write: no heap either.
             worst = WorstFrames(int(val_worst)) if int(val_worst) > 0 and debug_dir is not None else None
@@ -3341,6 +3741,7 @@ def train_directory(
                         ctl_out=val_ctl if use_ctl else None,
                         worst=worst,
                         aux_cache=aux_cache,
+                        aux_eval=aux_ev,
                     )
                     if held_loss is not None and held_count:
                         hold_sum += float(held_loss) * int(held_count)
@@ -3374,6 +3775,33 @@ def train_directory(
                     "epoch": int(epoch),
                     "rows": [row.get("i") for piece in group for row in piece["rows"]],
                 }
+                if holder.get("recipe") == "trainer2":
+                    from python.train.lr_schedule import WarmupCosine, apply_lr, stage_peak
+                    from python.train.trainer2_balance import GradNorm, HeadRamp, RAMP_STEPS
+                    from python.train.trainer2_recipe import STAGES, resolve_accum
+
+                    holder["accum"] = resolve_accum(requested=int(accum_requested or 0), batch=int(batch))
+                    if holder.get("recipe_schedule") is None:
+                        total = max(1, int(windows) * max(1, int(requested_epochs if exact_n is None else exact_n)))
+                        peak = stage_peak(
+                            float(holder.get("lr_base", holder["lr"])),
+                            joint=bool(holder.get("recipe_joint")),
+                        )
+                        holder["recipe_schedule"] = WarmupCosine(peak, total)
+                    apply_lr(holder["opt"], holder["recipe_schedule"], int(done))
+                    if holder.get("balance") is None:
+                        terms = list(_loss_terms(net))
+                        sid = str(holder.get("recipe_stage") or "2")
+                        entering = set(STAGES[sid].entering_loss_terms) if sid in STAGES else set()
+                        if sid == "7":
+                            entry = {name: -int(RAMP_STEPS) for name in terms}
+                        else:
+                            entry = {name: (0 if name in entering else -int(RAMP_STEPS)) for name in terms}
+                        holder["ramp"] = HeadRamp(entry)
+                        holder["balance"] = GradNorm(terms)
+                accum_n = int(holder.get("accum") or 1)
+                step_flush = accum_n <= 1 or ((int(done) + 1) % accum_n == 0)
+                step_zero = accum_n <= 1 or (int(done) % accum_n == 0)
                 try:
                     if len(group) == 1:
                         step_loss, n_sup, carry, end_state = _optimizer_step(
@@ -3404,6 +3832,11 @@ def train_directory(
                             aux_cache=aux_cache,
                             fuse_window=bool(fuse_window),
                             cuda_graph_runner=cuda_graph_runner,
+                            balance=holder.get("balance"),
+                            ramp=holder.get("ramp"),
+                            balance_step=int(done),
+                            do_step=step_flush,
+                            zero_grad=step_zero,
                         )
                     else:
                         step_loss, n_sup, carry, end_state = _optimizer_group(
@@ -3432,6 +3865,11 @@ def train_directory(
                             aux_cache=aux_cache,
                             fuse_window=bool(fuse_window),
                             cuda_graph_runner=cuda_graph_runner,
+                            balance=holder.get("balance"),
+                            ramp=holder.get("ramp"),
+                            balance_step=int(done),
+                            do_step=step_flush,
+                            zero_grad=step_zero,
                         )
                 except RuntimeError as exc:
                     if not _is_oom(exc):
@@ -3620,6 +4058,8 @@ def train_directory(
                     record["ctl"] = ctl_record(ctl_scored)
                     ctl_lines = val_lines(ctl_scored)
                 ckpt_info = _write_epoch_ckpt(scored)
+                if ckpt_info is not None:
+                    holder.setdefault("epoch_ckpts", []).append(str(ckpt_info["path"]))
                 record["ckpt"] = None if ckpt_info is None else Path(ckpt_info["path"]).name
                 record["ckpt_sha256"] = None if ckpt_info is None else ckpt_info["sha256"]
                 if worst is not None:
@@ -3657,6 +4097,41 @@ def train_directory(
                 fallback = float(val_parts["lane_reg"]) / int(val_parts["n"])
             if fallback is None:
                 fallback = mean
+            stop_m: dict[str, Any] = {}
+            if stop_stage and holder.get("stop_motion") is not None:
+                from python.train.stop_pred import StopNotMeasured, measure as measure_stops
+
+                try:
+                    stop_m = measure_stops(val_ctl, holder["stop_motion"])
+                except StopNotMeasured as exc:
+                    if stop_stage == "2b":
+                        raise
+                    print(f"[GVD] stop events not measured this pass: {exc}", flush=True)
+                if stop_m:
+                    print(
+                        f"[GVD] val stop: missed_stop={stop_m['missed_stop']} missed_light={stop_m['missed_light']} "
+                        f"false_brake_per_km={stop_m['false_brake']} events(stop/light)={stop_m['stop_events']}/"
+                        f"{stop_m['light_events']} km={stop_m['stop_km']:.3f} side_angle={stop_m['stop_side_angle_events']}"
+                        f"(missed {stop_m['stop_side_angle_missed']})", flush=True)
+            holder.setdefault("holdout_evals", []).append(
+                {
+                    "epoch": int(epoch),
+                    "step": int(done),
+                    "lane_rms": None if scored.get("rms") is None else float(scored["rms"]),
+                    "lane_r": None if scored.get("r") is None else float(scored["r"]),
+                    "holdout_loss": float(mean),
+                    **({} if not stop_m else {k: stop_m[k] for k in (
+                        "missed_stop", "missed_light", "false_brake", "stop_events", "light_events", "stop_km",
+                        "stop_side_angle_events", "stop_side_angle_missed")}),
+                    # the train-row map this pass's profile was integrated with
+                    **({} if not stop_m else {"stop_motion": dict(stop_m["motion"])}),
+                    **({} if aux_ev is None else {
+                        "depth_absrel": aux_ev.absrel(), "sem_miou": aux_ev.miou(),
+                        "depth_cells": int(aux_ev.rel_n), "sem_cells": int(aux_ev.sem_n),
+                    }),
+                }
+            )
+            holder["epochs_run"] = int(epoch) + 1
             if scored.get("rms") is not None:
                 history.append(float(scored["rms"]))
                 improved = best_value is None or float(scored["rms"]) < best_value
@@ -3672,6 +4147,23 @@ def train_directory(
                     break
                 epoch += 1
                 continue
+            if holder.get("recipe_stage"):
+                # The recipe owns the stage exit (spec C PR 6): <= EXIT_GAIN over EXIT_PATIENCE_EVALS
+                # evals of the stage metric, or STAGE_MAX_EPOCHS. The last weights are the stage's
+                # checkpoint (no best-weight restore), so export == last epoch checkpoint.
+                from python.train.trainer2_recipe import eval_series, stage_exited_all
+
+                # A missing value is NaN (never 0.0); every primary metric of the stage must plateau.
+                if stage_exited_all(
+                    str(holder["recipe_stage"]),
+                    eval_series(str(holder["recipe_stage"]), holder.get("holdout_evals") or []),
+                    epochs=int(epoch) + 1,
+                ):
+                    print(f"[GVD] recipe stage {holder['recipe_stage']}: stage exit at epoch={int(epoch)} step={done}",
+                          flush=True)
+                    break
+                epoch += 1
+                continue
             plateau = holdout_stopped(history, tol=0.02, window=3) if scored.get("rms") is not None else holdout_stopped(history)
             if plateau:
                 print(
@@ -3681,7 +4173,7 @@ def train_directory(
                 )
                 break
             epoch += 1
-        if not paused_exit and best_blob is not None and exact_n is None:
+        if not paused_exit and best_blob is not None and exact_n is None and not holder.get("recipe_stage"):
             _load_weights(best_blob)
         return best_value
 
@@ -3770,6 +4262,11 @@ def train_directory(
         else:
             existing = load_checkpoint(root, pause_dir=pause_dir) if resume else None
             refused = exact_epochs_resume_refusal(existing, exact_n)
+            if refused:
+                raise ExactEpochsMismatch(refused)
+            from python.train.checkpoint import holdout_split_resume_refusal
+
+            refused = holdout_split_resume_refusal(existing, ",".join(holdout_clips or ()), float(holdout_buffer_m))
             if refused:
                 raise ExactEpochsMismatch(refused)
             if existing is not None:
@@ -3885,6 +4382,10 @@ def train_directory(
         "lr": float(holder.get("lr", lr)),
         "sanity_ok": sanity_ok,
         "dry_run": bool(dry_run),
+        "ssl": ssl_record,
+        "holdout_evals": list(holder.get("holdout_evals") or []),
+        "epochs_run": int(holder.get("epochs_run") or 0),
+        "epoch_ckpts": list(holder.get("epoch_ckpts") or []),
     }
 
 
@@ -3937,6 +4438,415 @@ def heads_for_run(text: str | None, roots: Any = None) -> tuple[str, ...]:
     return resolve_train_heads(text, curb_palette_for_training(roots))
 
 
+def holdout_clips_from_args(args: Any) -> tuple[str, ...]:
+    """``--holdout-clips`` as a tuple of clip names (empty: the #187 split, everywhere)."""
+    return tuple(c.strip() for c in str(getattr(args, "holdout_clips", "") or "").split(",") if c.strip())
+
+
+def _ssl_train_rows_and_reader(
+    args: Any, strip_roots: Any, holdout_root: Path, cam_names: Any
+) -> tuple[list[dict[str, Any]], Any]:
+    """Train rows for SSL (#187 split, never holdout) and the reader of one row's canvas.
+
+    Shared by ``--exp-ssl-pretrain`` and the default-on stage, so both read the
+    same rows and decode the same canvas.
+    """
+    from python.data.raw_frames import refuse_lossy
+    from python.train.exp_ssl import ssl_rows_from_split
+    from python.train.strip_sources import load_multi_source_rows
+
+    for one in strip_roots:
+        refuse_lossy(one)
+    state_rows, source_meta = load_multi_source_rows(strip_roots, holdout_source=holdout_root)
+    clips = holdout_clips_from_args(args)
+    clip_kw = {"holdout_clips": clips, "buffer_m": float(args.holdout_buffer_m)} if clips else {}
+    train_rows = ssl_rows_from_split(
+        state_rows,
+        source_meta,
+        holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
+        **clip_kw,
+    )
+
+    def _ssl_image(row):
+        loaded = _frame_row(
+            Path(row["source_root"]) if row.get("source_root") else holdout_root,
+            row,
+            cams=tuple(cam_names),
+            scale=float(args.scale),
+        )
+        if loaded is None:
+            return None
+        frame, _meta = loaded
+        return frame
+
+    return train_rows, _ssl_image
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    import torch
+
+    oom = getattr(torch.cuda, "OutOfMemoryError", None)
+    if oom is not None and isinstance(exc, oom):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _release_ssl_cuda(device: Any) -> None:
+    """Hand the SSL stage's cached CUDA blocks back before ``train_directory`` reads free VRAM."""
+    import gc
+
+    gc.collect()
+    if getattr(device, "type", "") == "cuda":
+        import torch
+
+        torch.cuda.empty_cache()
+
+
+def _default_ssl_stage(
+    args: Any, strip_roots: Any, holdout_root: Path, cam_names: Any, net_kw: dict,
+    *, recipe_stop: bool = False, rows_check: Any = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Default-on SSL (docs/specs/trainer_2.md): train-frame stem, cached by content key.
+
+    Returns ``(stem path or None, ssl meta)``. The meta is what the run records
+    (``on``, ``why``, ``key``, ``rows``, ``reused``, ``empty_split``). With 0
+    SSL train rows the stem is None and ``empty_split`` is True: ``train_directory``
+    then refuses (exit 2, naming ``--no-ssl-pretrain``) when its own plan still
+    has train rows, and reports its own data error when it has none. A CUDA
+    out-of-memory in this stage raises ``SslError`` (main exits 2); the CUDA
+    cache is released on every path.
+    """
+    from python.data.data_root import cache_dir
+    from python.train.exp_ssl import SslError, default_ssl_stem
+    from python.train.scene_net import SceneNet
+
+    train_rows, _ssl_image = _ssl_train_rows_and_reader(args, strip_roots, holdout_root, cam_names)
+    if rows_check is not None:
+        rows_check(train_rows)  # the recipe: every SSL row must be a row of the run's split manifest
+    meta: dict[str, Any] = {"on": True, "why": "on (default)", "key": None, "rows": 0, "reused": None, "empty_split": False}
+    if not train_rows:
+        # Nothing to pretrain on. train_directory decides whether that is fatal.
+        print("[GVD] ssl-pretrain: 0 train rows; no stem (train_directory checks its own plan)", flush=True)
+        meta.update(on=False, why="off (0 SSL train rows)", empty_split=True)
+        return None, meta
+    import torch
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    net = None
+    try:
+        net = SceneNet(cams=cam_names, scale=float(args.scale), **net_kw).to(device).train()
+        print(f"[GVD] ssl-pretrain: {len(train_rows)} train rows, device={device.type}", flush=True)
+        ssl_epochs, stop_fn, stop_rule = max(1, int(args.ssl_epochs)), None, {}
+        if recipe_stop:
+            from python.train.trainer2_recipe import (
+                EXIT_GAIN, EXIT_PATIENCE_EVALS, STAGE_MAX_EPOCHS, stage_exited,
+            )
+
+            # Stage 0 exits on a pretext-loss plateau (<= EXIT_GAIN over EXIT_PATIENCE_EVALS epochs) or the
+            # epoch cap; --ssl-epochs does not apply under the recipe.
+            ssl_epochs = STAGE_MAX_EPOCHS
+            stop_fn = lambda losses: stage_exited("0", list(losses), epochs=len(losses))  # noqa: E731
+            stop_rule = {"recipe_exit": [EXIT_GAIN, EXIT_PATIENCE_EVALS, STAGE_MAX_EPOCHS]}
+        path, info = default_ssl_stem(
+            net,
+            train_rows,
+            image_fn=_ssl_image,
+            out_dir=Path(cache_dir()) / "ssl",
+            lr=float(args.lr),
+            seed=int(args.seed),
+            epochs=ssl_epochs,
+            max_rows=int(args.ssl_max_rows),
+            stop_fn=stop_fn,
+            key_extra={
+                **stop_rule,
+                "roots": [str(r) for r in strip_roots],
+                "holdout_root": str(holdout_root),
+                "holdout_blocks": resolve_holdout_blocks(args.holdout_blocks),
+                "cams": list(cam_names),
+                "scale": float(args.scale),
+                "net_kw": dict(net_kw),
+            },
+        )
+    except RuntimeError as exc:
+        if not _is_cuda_oom(exc):
+            raise
+        raise SslError(f"the SSL stage ran out of GPU memory on {device.type} ({exc})") from exc
+    finally:
+        net = None
+        _release_ssl_cuda(device)
+    if info.get("reused"):
+        print(f"[GVD] ssl-pretrain: reused {path} (key {info['key']}, rows={info['rows']})", flush=True)
+    else:
+        print(
+            f"[GVD] ssl-pretrain: wrote {path} rows={info['rows']} n={int(info.get('n', 0))} "
+            f"loss={float(info.get('last_loss', 0.0)):.6f} probe_std {float(info.get('probe_std_start', float('nan'))):.4f}"
+            f"->{float(info.get('probe_std_end', float('nan'))):.4f} ema={info.get('ema')}",
+            flush=True,
+        )
+    meta.update(key=str(info["key"]), rows=int(info["rows"]), reused=bool(info.get("reused")))
+    if recipe_stop:
+        meta["losses"] = None if info.get("losses") is None else [float(v) for v in info["losses"]]
+    return str(path), meta
+
+
+
+def load_matching_ckpt_weights(net: Any, path: str | Path) -> int:
+    """Copy every epoch-checkpoint tensor whose name and shape match ``net`` (a stage starts from the previous one).
+
+    Heads the previous stage did not build keep their fresh init. Zero matching tensors is refused.
+    """
+    import torch
+
+    from python.train.epoch_ckpt import load_epoch_ckpt
+
+    weights = load_epoch_ckpt(path)["weights"]
+    state = net.state_dict()
+    loaded = 0
+    with torch.no_grad():
+        for name, value in weights.items():
+            if name in state and tuple(state[name].shape) == tuple(np.shape(value)):
+                state[name].copy_(torch.as_tensor(np.asarray(value), dtype=state[name].dtype))
+                loaded += 1
+    if loaded == 0:
+        raise RuntimeError(f"previous-stage checkpoint {Path(str(path)).name} shares no tensor with this net")
+    return loaded
+
+
+def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[str, Any]) -> dict[str, Any]:
+    """``train_directory`` keyword args for one supervised recipe stage (recipe-on, no augment, scale 1)."""
+    from python.train.scene_loader import default_num_workers
+    from python.train.trainer2_recipe import STAGE_MAX_EPOCHS, stage_train_kwargs
+
+    kw = stage_train_kwargs(stage_id)
+    drop_wrong_way, require_road_dump, max_road_clip, road_dump = frame_quality_from_args(args)
+    return dict(
+        roots=ctx["strip_roots"],
+        holdout_source=ctx["holdout_root"],
+        epochs=min(int(args.epochs), STAGE_MAX_EPOCHS) if int(args.epochs) else STAGE_MAX_EPOCHS,
+        lr=args.lr,
+        capability=args.capability,
+        export_path=None,  # the recipe exports once, after the curriculum (export_camera_only_deploy)
+        resume=False,  # a stage never resumes another stage's pause file
+        sanity=False,
+        dry_run=False,
+        metrics_every=int(args.metrics_every),
+        autostart=bool(ctx.get("start_now", True)),
+        open_panel=bool(ctx.get("open_panel", False)),
+        cams=ctx["cam_names"],
+        heads=tuple(kw["heads"]),
+        cache=ctx.get("frame_cache"),
+        augment=False,
+        clip=float(args.clip),
+        lane_loss=str(args.lane_loss),
+        balance=bool(args.balance),
+        min_valid=float(args.min_valid),
+        workers=default_num_workers() if args.workers is None else int(args.workers),
+        scale=1.0,
+        batch_size=int(args.batch),
+        holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
+        holdout_cells=bool(args.holdout_cells),
+        holdout_cells_file=Path(args.holdout_cells_file) if args.holdout_cells_file else None,
+        holdout_seed=int(args.holdout_seed),
+        holdout_clips=holdout_clips_from_args(args) or None,
+        holdout_buffer_m=float(getattr(args, "holdout_buffer_m", 10.0)),
+        seed=int(args.seed),
+        conf_weight=float(args.conf_weight),
+        ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
+        ctl_cond=bool(args.ctl_cond),
+        route_cond=bool(args.route_cond),
+        ctl_loss=str(args.ctl_loss),
+        init_head_bias=bool(args.init_head_bias),
+        eval_chunk=int(args.eval_chunk),
+        backbone=str(args.backbone),
+        freeze_backbone=bool(args.freeze_backbone),
+        backbone_lr_mult=float(args.backbone_lr_mult),
+        mask_events=bool(args.mask_events),
+        mask_files=str(args.mask_files or ""),
+        mask_clip_qc=bool(getattr(args, "mask_clip_qc", False)),
+        clip_qc_drop=bool(getattr(args, "clip_qc_drop", False)),
+        drop_wrong_way=drop_wrong_way,
+        road_dump=road_dump,
+        max_road_clip=max_road_clip,
+        require_road_dump=require_road_dump,
+        ckpt_dir=Path(args.ckpt_dir) if args.ckpt_dir else None,
+        ckpt_min_free_gb=args.ckpt_min_free_gb,
+        cam_age=bool(args.cam_age),
+        grad_ckpt=bool(args.grad_ckpt),
+        init_stem=ctx.get("init_stem"),
+        ssl_meta=ctx.get("ssl_meta"),
+        pause_dir=ctx.get("pause_dir"),
+        exact_epochs=args.exact_epochs,
+        val_worst=int(args.val_worst),
+        val_worst_png=bool(args.val_worst_png),
+        aux_depth=bool(kw.get("aux_depth")),
+        aux_sem=bool(kw.get("aux_sem")),
+        # Later stages keep the aux heads (weight 0, no gradient) so they re-measure depth AbsRel / sem mIoU
+        # for the non-regression chain.
+        aux_measure=True,
+        aux_depth_weight=float(getattr(args, "aux_depth_weight", 0.1)),
+        aux_sem_weight=float(getattr(args, "aux_sem_weight", 0.1)),
+        road_edge_weight=float(getattr(args, "road_edge_weight", 1.0)),
+        eval_every=max(1, int(getattr(args, "eval_every", 1) or 1)),
+        chunk_stride_frames=int(getattr(args, "chunk_stride", 0) or 0),
+        fuse_window=not bool(getattr(args, "no_fuse_window", False)),
+        aux_cache=ctx.get("aux_cache"),
+        model_net_kwargs=ctx.get("net_kw") or {},
+        model_preset=str(ctx.get("preset_name") or "small"),
+        train_precision=str(ctx.get("train_precision") or "auto"),
+        plan_precision=ctx.get("plan_precision"),
+        recipe="trainer2",
+        recipe_stage=stage_id,
+        accum_requested=int(getattr(args, "accum", 0) or 0),
+        init_ckpt=ctx.get("init_ckpt"),
+    )
+
+
+def _run_trainer2_recipe(
+    args: argparse.Namespace,
+    *,
+    strip_roots: tuple,
+    holdout_root: Path,
+    cam_names: tuple,
+    net_kw: dict,
+    preset_name: str,
+    train_precision: str,
+    plan_precision: str | None,
+    frame_cache: Any,
+    aux_cache: Any,
+    export_path: Path | None,
+    pause_dir: Path | None,
+    start_now: bool,
+    open_panel: bool,
+    start_ckpt: str | None = None,
+    earlier_metrics: Mapping[str, float] | None = None,
+) -> Any:
+    """Curriculum loop for ``--recipe trainer2``. Recipe-off ``main`` is unchanged.
+
+    Before any stage, and before anything is written: a deploy-size preset, a plan with no stage that
+    cannot exit (2b, ``require_measurable_stages``), SSL on when stage 0 runs, and a create-only
+    ``--export``. Then ``--ckpt-dir`` gets the split + run manifests pre-registered (create-only; an
+    existing run manifest is only checked) and every train / holdout / SSL row must be in them.
+    Every existing checkpoint under ``--ckpt-dir`` is hashed and re-checked after each stage. Stage exits
+    are claimed only on measured metrics (``stage_result_from_stats``: SSL pretext-loss plateau, depth
+    AbsRel / sem mIoU, 8 m lane rms); a stage whose metric is missing stops the run with
+    ``MetricNotMeasured`` (exit 2). With ``--export``, once the curriculum has finished, the last stage's
+    checkpoint is exported camera-only (no ctl head, no ctl-cond) and deploy-checked against the preset.
+    """
+    from python.train.model_size import PRESETS
+    from python.train.trainer2_recipe import (
+        DEPLOY_PRESETS,
+        LIVE_INFER_VRAM_GB,
+        MetricNotMeasured,
+        RecipeRefused,
+        StageResult,
+        check_ssl_rows_in_manifest,
+        ensure_recipe_manifest,
+        export_camera_only_deploy,
+        legacy_split_rows,
+        parse_stage_filter,
+        plan_curriculum,
+        require_measurable_stages,
+        require_recipe_manifest,
+        run_curriculum,
+        stage_result_from_stats,
+        stage_train_kwargs,
+    )
+
+    if preset_name not in DEPLOY_PRESETS:
+        vram = float(PRESETS[preset_name].est_vram_gb) if preset_name in PRESETS else float("inf")
+        raise RecipeRefused(
+            f"--recipe trainer2 is meant for a live export; preset {preset_name!r} "
+            f"(est {vram} GB) is not in {sorted(DEPLOY_PRESETS)} / <= {LIVE_INFER_VRAM_GB} GB"
+        )
+    wanted = parse_stage_filter(getattr(args, "stage", "") or "")
+    plan = plan_curriculum(stages=wanted)
+    live = [s.id for s in plan if s.action == "run"]
+    require_measurable_stages(live)  # a stage that cannot exit stops the run before anything trains
+    if "0" in live:
+        from python.train.exp_ssl import ssl_plan
+
+        try:
+            stage0_on, stage0_why = ssl_plan(args, resuming=False)
+        except ValueError as exc:
+            raise RecipeRefused(str(exc)) from exc
+        if not stage0_on:
+            # e.g. "off (--no-ssl-pretrain)": stage 0 is SSL, so the run cannot have it off.
+            raise RecipeRefused(f"stage 0 is SSL but SSL is {stage0_why}; drop that flag or pass --stage to skip 0")
+    ssl_on = "0" in live
+    if export_path is not None:
+        if Path(export_path).exists():
+            raise RecipeRefused(f"--export {Path(export_path).name} already exists; the recipe export is create-only")
+        if not any(sid != "0" for sid in live):
+            raise RecipeRefused("--export needs a supervised stage to run (stage 0 is SSL only; it writes no checkpoint)")
+    clips = holdout_clips_from_args(args)
+    clip_kw = {"holdout_clips": clips, "buffer_m": float(args.holdout_buffer_m)} if clips else {}
+    train_rows, hold_rows = legacy_split_rows(
+        strip_roots, holdout_root, holdout_blocks=resolve_holdout_blocks(args.holdout_blocks), **clip_kw
+    )
+    if "2b" in live:
+        # Before SSL / stage 1 / stage 2 train for hours: can this split's holdout score stage 2b at all?
+        from python.train.stop_pred import StopNotMeasured, preflight
+
+        try:
+            pre = preflight(train_rows, hold_rows, default_root=holdout_root)
+        except StopNotMeasured as exc:
+            raise RecipeRefused(f"{exc}. Nothing was trained; drop 2b with --stage to run the other stages") from exc
+        print(f"[GVD] recipe trainer2: stage 2b preflight OK: holdout events {pre['events']}, motion fitted on "
+              f"{sum(m.n_rows for m in pre['motions'].values())} train row pairs ({len(pre['motions'])} holdout recording(s), one map each)", flush=True)
+    wrote = ensure_recipe_manifest(
+        getattr(args, "ckpt_dir", None), strip_roots=strip_roots, holdout_root=holdout_root,
+        holdout_blocks=resolve_holdout_blocks(args.holdout_blocks), seed=int(args.seed), ssl_pretrain=ssl_on,
+        **clip_kw,
+    )
+    print(f"[GVD] recipe trainer2: run manifest {'pre-registered now' if wrote else 'found in --ckpt-dir'}", flush=True)
+    run = require_recipe_manifest(
+        getattr(args, "ckpt_dir", None), seed=int(args.seed), ssl_pretrain=ssl_on,
+        train_rows=train_rows, holdout_rows=hold_rows,
+    )
+    print(f"[GVD] recipe trainer2: run manifest {run['sha256'][:12]} split {run['split_sha256'][:12]} OK", flush=True)
+    ckpt_root = Path(args.ckpt_dir)
+    ctx: dict[str, Any] = {
+        "strip_roots": strip_roots, "holdout_root": holdout_root, "cam_names": cam_names, "net_kw": net_kw,
+        "preset_name": preset_name, "train_precision": train_precision, "plan_precision": plan_precision,
+        "frame_cache": frame_cache, "aux_cache": aux_cache, "pause_dir": pause_dir, "start_now": start_now,
+        "open_panel": open_panel, "init_stem": str(getattr(args, "init_stem", "") or "") or None, "ssl_meta": None,
+    }
+
+    def _call_train(stage, prev_ckpt):
+        if stage_train_kwargs(stage.id)["kind"] == "ssl":
+            from python.train.exp_ssl import ssl_plan
+
+            on, why = ssl_plan(args, resuming=False)
+            print(f"[GVD] recipe trainer2: stage 0 SSL ({why})", flush=True)
+            if on:
+                ctx["init_stem"], ctx["ssl_meta"] = _default_ssl_stage(
+                    args, strip_roots, holdout_root, cam_names, net_kw, recipe_stop=True,
+                    rows_check=lambda rows: check_ssl_rows_in_manifest(rows, run, holdout_root=holdout_root),
+                )
+            return stage_result_from_stats("0", {"ssl": ctx["ssl_meta"]})
+        ctx["init_ckpt"] = prev_ckpt
+        stats = train_directory(holdout_root, **_recipe_stage_kwargs(args, stage.id, ctx))
+        ctx["last_stats"] = stats
+        return stage_result_from_stats(stage.id, stats)
+
+    result = run_curriculum(
+        _call_train, log=lambda msg: print(msg, flush=True), stages=wanted, ckpt_root=ckpt_root,
+        start_ckpt=start_ckpt, earlier_metrics=earlier_metrics,
+    )
+    print(
+        f"[GVD] recipe trainer2: trained={result.trained} skipped={result.skipped} ckpt={result.last_ckpt}",
+        flush=True,
+    )
+    if export_path is not None:
+        # One camera-only (ctl-free) export of the last stage's checkpoint, then the preset-bound deploy check.
+        deploy = export_camera_only_deploy(result.last_ckpt, export_path, preset=preset_name)
+        if deploy.get("ok") is not True:
+            raise RecipeRefused(f"the recipe export ran but the deploy check did not pass: {deploy!r}")
+        print(f"[GVD] recipe trainer2: deploy check {deploy}", flush=True)
+        result.deploy = deploy
+    return result
+
+
 def main(argv: list[str] | None = None) -> None:
     from python.data.data_root import DataDriveError, check_data_path, ensure_cache_dirs, scene_lanes_dir
 
@@ -3946,6 +4856,13 @@ def main(argv: list[str] | None = None) -> None:
         print(f"[GVD] scene train: {exc}")
         sys.exit(2)
     args = build_parser().parse_args(argv)
+    from python.train.trainer2_recipe import RecipeRefused, validate_recipe_args
+
+    try:
+        validate_recipe_args(args)
+    except RecipeRefused as exc:
+        print(f"[GVD] scene train: {exc}", flush=True)
+        sys.exit(2)
     from python.train.model_size import plan_from_namespace
 
     try:
@@ -4004,6 +4921,17 @@ def main(argv: list[str] | None = None) -> None:
     except ValueError as exc:
         print(f"[GVD] scene train: {exc}")
         sys.exit(2)
+    holdout_clips = holdout_clips_from_args(args)
+    if holdout_clips:
+        from python.train.holdout_split import check_holdout_roots
+
+        try:
+            if not float(args.holdout_buffer_m) >= 0.0:
+                raise ValueError(f"--holdout-buffer-m must be >= 0, got {args.holdout_buffer_m}")
+            check_holdout_roots(strip_roots, holdout_clips)
+        except ValueError as exc:
+            print(f"[GVD] scene train: {exc}", flush=True)
+            sys.exit(2)
     try:
         head_names = heads_for_run(args.heads, strip_roots)
     except ValueError as exc:
@@ -4100,6 +5028,7 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"[GVD] scene train: pause-dir refused: {exc}", flush=True)
                 sys.exit(2)
             pause_dir = Path(args.pause_dir).resolve()
+        saved = None
         if not args.no_resume and not args.build_cache:
             # Before any write: a pause file from another --exact-epochs setting is refused.
             try:
@@ -4107,6 +5036,12 @@ def main(argv: list[str] | None = None) -> None:
             except (OSError, ValueError, KeyError):
                 saved = None
             refused = exact_epochs_resume_refusal(saved, args.exact_epochs)
+            if refused:
+                print(f"[GVD] scene train: {refused}", flush=True)
+                sys.exit(2)
+            from python.train.checkpoint import holdout_split_resume_refusal
+
+            refused = holdout_split_resume_refusal(saved, ",".join(holdout_clips), float(args.holdout_buffer_m))
             if refused:
                 print(f"[GVD] scene train: {refused}", flush=True)
                 sys.exit(2)
@@ -4147,7 +5082,13 @@ def main(argv: list[str] | None = None) -> None:
                     state_rows,
                     source_meta,
                     holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
+                    holdout_clips=holdout_clips or None,
+                    buffer_m=float(args.holdout_buffer_m),
+                    report_dir=cache_dir if holdout_clips else None,
                 )
+                if holdout_clips and not train_rows:
+                    print("[GVD] exp-distill-feats: the holdout split leaves no train rows (see holdout_split_report.json)", flush=True)
+                    sys.exit(2)
                 written = build_feat_cache(
                     cache_dir,
                     train_rows,
@@ -4188,10 +5129,8 @@ def main(argv: list[str] | None = None) -> None:
             )
             return
         if bool(getattr(args, "exp_ssl_pretrain", False)):
-            from python.data.raw_frames import refuse_lossy
-            from python.train.exp_ssl import SslError, run_ssl_pretrain, ssl_rows_from_split
+            from python.train.exp_ssl import SslError, run_ssl_pretrain
             from python.train.scene_net import SceneNet
-            from python.train.strip_sources import load_multi_source_rows
 
             out = str(getattr(args, "exp_ssl_out", "") or "")
             if not out:
@@ -4201,27 +5140,8 @@ def main(argv: list[str] | None = None) -> None:
                 print("[GVD] scene train needs PyTorch")
                 sys.exit(2)
             try:
-                for one in strip_roots:
-                    refuse_lossy(one)
-                state_rows, source_meta = load_multi_source_rows(strip_roots, holdout_source=holdout_root)
-                train_rows = ssl_rows_from_split(
-                    state_rows,
-                    source_meta,
-                    holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
-                )
+                train_rows, _ssl_image = _ssl_train_rows_and_reader(args, strip_roots, holdout_root, cam_names)
                 net = SceneNet(cams=cam_names, scale=float(args.scale), **net_kw).train()
-
-                def _ssl_image(row):
-                    loaded = _frame_row(
-                        Path(row["source_root"]) if row.get("source_root") else holdout_root,
-                        row,
-                        cams=tuple(cam_names),
-                        scale=float(args.scale),
-                    )
-                    if loaded is None:
-                        return None
-                    frame, _meta = loaded
-                    return frame
 
                 stats = run_ssl_pretrain(
                     net,
@@ -4248,6 +5168,52 @@ def main(argv: list[str] | None = None) -> None:
         if not open_panel:
             print("[GVD] scene train: no panel", flush=True)
         drop_wrong_way, require_road_dump, max_road_clip, road_dump = frame_quality_from_args(args)
+        if str(getattr(args, "recipe", "") or "") == "trainer2":
+            from python.train.exp_ssl import SslError as _RecipeSslError
+            from python.train.stop_pred import StopNotMeasured as _StopNotMeasured
+            from python.train.trainer2_recipe import CheckpointRejected, RecipeRefused
+            from python.train.trainer2_split import SplitError
+
+            try:
+                _run_trainer2_recipe(
+                    args,
+                    strip_roots=strip_roots,
+                    holdout_root=holdout_root,
+                    cam_names=cam_names,
+                    net_kw=net_kw,
+                    preset_name=preset_name,
+                    train_precision=train_precision,
+                    plan_precision=plan_precision,
+                    frame_cache=frame_cache,
+                    aux_cache=aux_cache,
+                    export_path=export_path,
+                    pause_dir=pause_dir,
+                    start_now=start_now,
+                    open_panel=open_panel,
+                )
+            except (RecipeRefused, CheckpointRejected, SplitError, _RecipeSslError, LossyFramesError, ExactEpochsMismatch,
+                    TrainFitError, MaskFileError, CtlDataError, _StopNotMeasured) as exc:
+                print(f"[GVD] scene train: {exc}", flush=True)
+                sys.exit(2)
+            return
+        init_stem_arg = str(getattr(args, "init_stem", "") or "") or None
+        from python.train.exp_ssl import SslError as _SslError, ssl_plan
+
+        try:
+            ssl_on, ssl_why = ssl_plan(args, resuming=saved is not None)
+        except ValueError as exc:
+            print(f"[GVD] scene train: ssl-pretrain: {exc}", flush=True)
+            sys.exit(2)
+        print(f"[GVD] ssl-pretrain: {ssl_why}", flush=True)
+        ssl_meta: dict[str, Any] = {"on": False, "why": ssl_why, "key": None, "rows": 0, "reused": None, "empty_split": False}
+        if init_stem_arg:
+            ssl_meta["stem"] = Path(init_stem_arg).name
+        if ssl_on:
+            try:
+                init_stem_arg, ssl_meta = _default_ssl_stage(args, strip_roots, holdout_root, cam_names, net_kw)
+            except (_SslError, LossyFramesError) as exc:
+                print(f"[GVD] scene train: ssl-pretrain: {exc}; pass --no-ssl-pretrain to train without SSL", flush=True)
+                sys.exit(2)
         try:
             stats = train_directory(
                 holdout_root,
@@ -4278,6 +5244,8 @@ def main(argv: list[str] | None = None) -> None:
                 holdout_cells=bool(args.holdout_cells),
                 holdout_cells_file=Path(args.holdout_cells_file) if args.holdout_cells_file else None,
                 holdout_seed=int(args.holdout_seed),
+                holdout_clips=holdout_clips or None,
+                holdout_buffer_m=float(args.holdout_buffer_m),
                 seed=int(args.seed),
                 conf_weight=float(args.conf_weight),
                 ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
@@ -4304,7 +5272,8 @@ def main(argv: list[str] | None = None) -> None:
                 exp_active_hard_frac=float(getattr(args, "exp_active_hard_frac", 0.3)),
                 exp_active_random_floor=float(getattr(args, "exp_active_random_floor", 0.1)),
                 grad_ckpt=bool(args.grad_ckpt),
-                init_stem=str(getattr(args, "init_stem", "") or "") or None,
+                init_stem=init_stem_arg,
+                ssl_meta=ssl_meta,
                 pause_dir=pause_dir,
                 exact_epochs=args.exact_epochs,
                 val_worst=int(args.val_worst),

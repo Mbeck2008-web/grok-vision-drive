@@ -10,7 +10,7 @@ local M = {}
 -- Mod / bus protocol version, written to gvd_ego.json as mod_version. Tracks VERSION. The
 -- supervisor refuses engage (lua_echo_outdated) below its MIN_MOD_VERSION
 -- (python/control/echo_link.py). A module field, not a local: the main chunk is at the limit.
-M.MOD_VERSION = '1.7.13'
+M.MOD_VERSION = '1.7.14'
 
 local engaged = false
 local showPath = true
@@ -197,9 +197,30 @@ local function busesSame(pythonBus, luaBus)
   return a == b
 end
 
-local function writeText(path, data)
+-- atomic (#123): write `<path>.tmp` next to the target, then rename it over the target, so
+-- a reader sees the whole old file or the whole new one, never a truncated one.
+-- FS:renameFile returns 0 on success (BeamNG's own jsonWriteFile atomicWrite path uses it
+-- the same way). If the rename will not replace an existing file (Windows rename), remove
+-- the target and rename once more: that gap is a missing file, which readers already
+-- treat as "no echo". No FS:renameFile, or both renames failed: drop the tmp and fall
+-- back to the in-place write below so the echo never stops. Bounded: two renames, no sleeps.
+-- (No new top-level locals: main.lua's main chunk is at Lua 5.1's 200-local limit.)
+local function writeText(path, data, atomic)
   if not path or data == nil then return false end
   local raw = tostring(path):gsub('\\', '/')
+  if atomic and FS and FS.renameFile then
+    local tmp = raw .. '.tmp'
+    if writeText(tmp, data) then
+      local ok, r = pcall(function() return FS:renameFile(tmp, raw) end)
+      if ok and (r == 0 or r == true) then return true end
+      if FS.removeFile then
+        pcall(function() FS:removeFile(raw) end)
+        ok, r = pcall(function() return FS:renameFile(tmp, raw) end)
+        if ok and (r == 0 or r == true) then return true end
+      end
+      if FS.removeFile then pcall(function() FS:removeFile(tmp) end) end
+    end
+  end
   -- Relative dir only (Documents/GVD/…). A bare name would land in cwd.
   -- An absolute LOCALAPPDATA path is refused.
   if _isAbsDiskPath(raw) or not raw:find('/', 1, true) then return false end
@@ -1436,7 +1457,7 @@ local function writeEgoFile()
     np > 0 and 'true' or 'false',
     tonumber(egoFb.pSteer) or 0, tonumber(egoFb.pThr) or 0, tonumber(egoFb.pBrk) or 0,
     M.MOD_VERSION, bus)
-  writeText(gvdFile('gvd_ego.json'), payload)
+  writeText(gvdFile('gvd_ego.json'), payload, true)
 end
 
 -- Called from vehicle Lua (VE_FEEDBACK) via obj:queueGameEngineLua.
@@ -1606,9 +1627,12 @@ local function applyCmdJson(dt)
   local staleUs = math.floor(cmdStaleAcc * 1e6 + 0.5)
   -- A file left over from an old session has heartbeat_mtime far behind the wall clock.
   local ancient = hb ~= nil and (M._cmdWallClock() - hb) > CMD_DEAD_S
+  -- An explicit engaged=false is the supervisor's clean hands-off, not a dead driver. Anything else
+  -- (engaged=true, or no readable file: missing / empty / torn) falls to the dead-man (#126).
+  local handoff = cmd ~= nil and cmd.engaged == false
   if staleUs >= CMD_DEAD_S * 1e6 or ancient then
-    if applying then
-      -- Dead-man: the stream died while we held the car. Release it and disengage; Alt+G re-arms.
+    if applying or not handoff then
+      -- Dead-man: the stream died. Release it (if held) and disengage; Alt+G re-arms.
       releaseInputs('command stream dead')
       engaged = false
       fadeAcc = 0
@@ -1619,6 +1643,8 @@ local function applyCmdJson(dt)
     end
     return
   end
+  -- Stale and not a clean handoff (e.g. unreadable file) skips the release below: brake hold (#126).
+  local stale = staleUs >= CMD_STALE_S * 1e6
   if not cmd or cmd.engaged ~= true then
     -- An AEB/reverse park hold is written with engaged=false and hold_park=true.
     -- Apply that hold even if this tick still thinks we are engaged.
@@ -1631,11 +1657,13 @@ local function applyCmdJson(dt)
       end
       return
     end
-    -- Supervisor is not driving (has not read Alt+G yet / vetoed / shutting down): hands off.
-    releaseInputs('supervisor not driving')
-    return
+    -- Supervisor not driving (no Alt+G yet / veto / shutdown): hands off.
+    if handoff or not stale then
+      releaseInputs('supervisor not driving')
+      return
+    end
   end
-  if cmd.heartbeat_only == true and staleUs < CMD_STALE_S * 1e6 then
+  if not stale and cmd.heartbeat_only == true then
     -- Tech: BeamNGpy drives with vehicle.control; this file is its heartbeat only. Fresh: hands
     -- off (drop a stale hold). Stale and dead below act exactly as on retail.
     releaseInputs('tech heartbeat fresh')
@@ -1658,7 +1686,7 @@ local function applyCmdJson(dt)
       return
     end
   end
-  if staleUs >= CMD_STALE_S * 1e6 then
+  if stale then
     -- Stream hiccup: straighten + brake, no throttle, until fresh commands resume.
     applying = true
     applyInputs(veh, 0, 0, 1)

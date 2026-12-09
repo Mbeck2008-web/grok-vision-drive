@@ -886,6 +886,15 @@ def _window_of(raw: Any) -> tuple[float | None, float | None]:
     return out[0], out[1]
 
 
+def _capture_of(raw: Any) -> dict[str, Any]:
+    """Capture bracket fields (python/data/capture_stamp.py) as the recorder sent them; none for old writers."""
+    if not isinstance(raw, dict) or "cap_hi" not in raw:
+        return {}
+    from python.data.capture_stamp import STAMP_KEYS
+
+    return {key: raw.get(key) for key in STAMP_KEYS}
+
+
 def _call_s_of(raw: Any) -> float | None:
     """perf_counter duration of the camera's BeamNG call, or None (absent in old recordings)."""
     if not isinstance(raw, dict) or raw.get("call_s") is None:
@@ -1035,6 +1044,7 @@ class RawFrameWriter:
                 "mono_before": mono_before,
                 "mono_after": mono_after,
                 "call_s": _call_s_of(stamp),
+                **_capture_of(stamp),
                 "dt_s": cam_dt,
                 "shape": [int(v) for v in shape],
                 "dtype": str(dtype),

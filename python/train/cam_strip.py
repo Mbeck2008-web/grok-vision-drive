@@ -218,7 +218,9 @@ def photometric_jitter(image: np.ndarray, rng: np.random.RandomState | None = No
     """
     rng = rng or np.random.RandomState()
     src = np.asarray(image)
-    scale = 255.0 if float(src.max()) > 1.5 else 1.0
+    # A uint8 frame is 0..255 whatever its content (a near-black frame with max 1 is not a [0, 1] float).
+    # Only a float frame guesses its scale.
+    scale = 255.0 if src.dtype == np.uint8 or float(src.max()) > 1.5 else 1.0
     values = src.astype(np.float32) / scale
     values = values + float(rng.uniform(-0.08, 0.08))
     contrast = float(rng.uniform(0.85, 1.15))
@@ -227,7 +229,8 @@ def photometric_jitter(image: np.ndarray, rng: np.random.RandomState | None = No
     values = np.clip(values, 0.0, 1.0) ** gamma
     out = np.clip(values * scale, 0.0, scale)
     if src.dtype == np.uint8:
-        return np.ascontiguousarray(out.astype(np.uint8))
+        # Round, do not truncate: identity params give back the same frame.
+        return np.ascontiguousarray(np.rint(out).astype(np.uint8))
     return np.ascontiguousarray(out.astype(src.dtype))
 
 

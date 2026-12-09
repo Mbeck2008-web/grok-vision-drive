@@ -2,5 +2,7 @@
 # Property + fuzz tests: scripts/test_learned_lanes_props.py and
 # scripts/test_rv_c_proto.py, scripts/test_rv_side_rear_props.py (CI fails those checks if
 # hypothesis is missing).
+# scripts/test_lane_gt_nan_pad.py and scripts/test_photometric_jitter.py also use
+# it, derandomized, and skip visibly without it.
 hypothesis==6.170.17
 # Mutation testing is run by hand (not in CI): pip install mutmut==3.8.1

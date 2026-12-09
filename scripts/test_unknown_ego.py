@@ -284,6 +284,7 @@ def _session(
     extra: tuple[str, ...] = ("--allow-preview-drive",),
     until: Callable[[dict], bool] | None = None,
     clock: Any = None,
+    graceful: bool = False,
 ) -> list[dict]:
     """Run run_vision headless; `step(t)` runs every pass with t = seconds since its first tick.
 
@@ -297,7 +298,8 @@ def _session(
     one tick per step on that clock, and `seconds` and `t` are clock seconds.
     """
     if clock is not None:
-        return _clock_session(seconds, mod, step, extra=extra, until=until, clock=clock)
+        return _clock_session(seconds, mod, step, extra=extra, until=until, clock=clock, graceful=graceful)
+    assert not graceful, "graceful shutdown needs the sim clock (close the step pipe)"
     m6 = _m6()
     m6._touch_lua_bus()
     for stale in (cmd_path(), state_path()):
@@ -365,6 +367,7 @@ def _clock_session(
     extra: tuple[str, ...],
     until: Callable[[dict], bool] | None,
     clock: Any,
+    graceful: bool = False,
 ) -> list[dict]:
     """`_session` on the test's clock: run_vision through scripts/gvd_clock_child.py, one tick per step.
 
@@ -472,6 +475,13 @@ def _clock_session(
                 if until is not None and until(snap):
                     break
         finally:
+            if graceful:
+                # Close the step pipe: the child raises SystemExit(0) in its tick barrier, so
+                # run_vision's shutdown (`finally`) runs as on a normal exit.
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=CLOCK_STEP_TIMEOUT_S)
             proc.kill()
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)

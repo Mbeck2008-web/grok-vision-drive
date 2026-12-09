@@ -425,8 +425,8 @@ def check_resume_matches_continuous() -> None:
     assert [r["iter"] for r in b["log"]] == [2, 3], [r["iter"] for r in b["log"]]
     assert [r["mean_return"] for r in full["log"][2:]] == [r["mean_return"] for r in b["log"]], "rollout stats differ"
     assert full["state"]["iter"] == 4 and a["state"]["iter"] == 2
-    # the saved state was not modified in place by the resumed run
-    assert Q.load_train_state(pth)["iter"] == 2
+    # the loaded state was not modified in place by the resumed run
+    assert st["iter"] == 2 and a["state"]["iter"] == 2 and c0["state"]["iter"] == 3
     print("  R1 resume: 2+2 and 3+1 segments are bit-identical to 4 continuous iterations "
           "(weights, Adam moments, rng, env state, log iters)")
 

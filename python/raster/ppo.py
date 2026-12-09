@@ -15,6 +15,7 @@ Numpy only, CPU only. Nothing here changes sim semantics.
 from __future__ import annotations
 
 import copy
+import json
 import math
 import zipfile
 from pathlib import Path
@@ -108,14 +109,12 @@ class ActorCritic:
             np.savez(fh, **self.state_dict())
 
     @classmethod
-    def load(cls, path) -> "ActorCritic":
-        try:
-            with np.load(Path(path), allow_pickle=False) as z:
-                sd = {k: z[k] for k in z.files}
-        except (OSError, ValueError, zipfile.BadZipFile, EOFError) as e:
-            raise ValueError(f"unreadable checkpoint {path}: {e}") from None
+    def from_state_dict(cls, sd: dict) -> "ActorCritic":
         meta = sd.get("meta")
-        if meta is None or meta.ndim != 1 or meta.dtype.kind not in "iu" or len(meta) < 4:
+        if meta is None:
+            raise ValueError("checkpoint has no valid meta")
+        meta = np.asarray(meta)
+        if meta.ndim != 1 or meta.dtype.kind not in "iu" or len(meta) < 4:
             raise ValueError("checkpoint has no valid meta")
         m = [int(x) for x in meta]
         na = m[2]
@@ -130,6 +129,15 @@ class ActorCritic:
         ac = cls(P.MLPPolicy(obs_dim=m[0], n_actions=m[1], hidden=ah, seed=0), value_hidden=vh, seed=0)
         ac.load_state_dict(sd)
         return ac
+
+    @classmethod
+    def load(cls, path) -> "ActorCritic":
+        try:
+            with np.load(Path(path), allow_pickle=False) as z:
+                sd = {k: z[k] for k in z.files}
+        except (OSError, ValueError, zipfile.BadZipFile, EOFError) as e:
+            raise ValueError(f"unreadable checkpoint {path}: {e}") from None
+        return cls.from_state_dict(sd)
 
 
 # --------------------------------------------------------------------------- GAE
@@ -331,21 +339,159 @@ def _fit_value(ac: ActorCritic, X, returns, epochs: int, lr: float, seed: int, b
             opt.step(params, g)
 
 
+_ENV_DYN = ("x", "y", "z", "psi", "v", "al", "at", "de", "k", "done", "gi", "odo", "odo_stop")
+_CFG_KEYS = ("lr", "horizon", "epochs", "batch", "gamma", "lam", "clip", "vf_coef", "ent_coef", "max_grad_norm",
+             "bc_coef", "target_kl", "n_scenarios", "value_hidden")
+
+
+def _env_state(env: S.BatchSim) -> dict:
+    return {a: np.array(getattr(env, a), copy=True) for a in _ENV_DYN}
+
+
+def _set_env_state(env: S.BatchSim, st: dict) -> None:
+    for a in _ENV_DYN:
+        cur = getattr(env, a)
+        new = np.asarray(st[a])
+        if new.shape != cur.shape:
+            raise ValueError(f"env state {a} shape {new.shape} != {cur.shape} (different scenario set?)")
+        cur[...] = new.astype(cur.dtype, copy=False)
+    env._q = None
+
+
+def _rng_dump(rng: np.random.Generator) -> str:
+    return json.dumps(rng.bit_generator.state)
+
+
+def _rng_load(txt: str) -> np.random.Generator:
+    rng = np.random.default_rng(0)
+    try:
+        rng.bit_generator.state = json.loads(txt)
+    except (ValueError, TypeError, KeyError) as e:
+        raise ValueError(f"bad rng state: {e}") from None
+    return rng
+
+
+def save_train_state(path, state: dict) -> None:
+    """Write a resumable training state (actor-critic, Adam moments, rng stream, env slots, iteration,
+    config) as one npz. Small (about 0.2 MB); keep it outside the repo."""
+    out = {}
+    for k, v in state["ac"].items():
+        out[f"ac.{k}"] = np.asarray(v)
+    for k, v in state["opt"]["m"].items():
+        out[f"optm.{k}"] = np.asarray(v)
+    for k, v in state["opt"]["v"].items():
+        out[f"optv.{k}"] = np.asarray(v)
+    out["opt_t"] = np.array(int(state["opt"]["t"]), np.int64)
+    out["rng"] = np.array(state["rng"])
+    out["iter"] = np.array(int(state["iter"]), np.int64)
+    out["config"] = np.array(json.dumps(state["config"], sort_keys=True))
+    for k, v in state["env"].items():
+        out[f"env.{k}"] = np.asarray(v)
+    if state.get("anchor") is not None:
+        for k, v in state["anchor"].items():
+            out[f"anchor.{k}"] = np.asarray(v)
+    with open(Path(path), "wb") as fh:
+        np.savez(fh, **out)
+
+
+def load_train_state(path) -> dict:
+    """Read and validate a state written by ``save_train_state`` (ValueError on anything off)."""
+    try:
+        with np.load(Path(path), allow_pickle=False) as z:
+            raw = {k: z[k] for k in z.files}
+    except (OSError, ValueError, zipfile.BadZipFile, EOFError) as e:
+        raise ValueError(f"unreadable train state {path}: {e}") from None
+    groups = {"ac": {}, "optm": {}, "optv": {}, "env": {}, "anchor": {}}
+    rest = {}
+    for k, v in raw.items():
+        pre, _, name = k.partition(".")
+        if name and pre in groups:
+            groups[pre][name] = v
+        else:
+            rest[k] = v
+    if set(rest) != {"opt_t", "rng", "iter", "config"}:
+        raise ValueError(f"train state keys mismatch: {sorted(rest)}")
+    try:
+        it, ot = int(rest["iter"]), int(rest["opt_t"])
+        cfg = json.loads(str(rest["config"]))
+        rng_txt = str(rest["rng"])
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"bad train state scalars: {e}") from None
+    if it < 0 or ot < 0:
+        raise ValueError("negative iteration / optimizer step in train state")
+    if not isinstance(cfg, dict) or set(cfg) != set(_CFG_KEYS):
+        raise ValueError("train state config malformed")
+    _rng_load(rng_txt)                                   # validates
+    ac = ActorCritic.from_state_dict(groups["ac"])       # validates shapes + finiteness
+    prm = ac._params()
+    for g in ("optm", "optv"):
+        if set(groups[g]) != set(prm):
+            raise ValueError(f"train state {g} keys mismatch")
+        for k, v in groups[g].items():
+            if v.shape != prm[k].shape or not np.all(np.isfinite(v)):
+                raise ValueError(f"train state {g}.{k} bad shape or non-finite")
+    if set(groups["env"]) != set(_ENV_DYN):
+        raise ValueError("train state env keys mismatch")
+    n = groups["env"]["x"].shape
+    for a, v in groups["env"].items():
+        if v.shape != n:
+            raise ValueError(f"train state env.{a} shape mismatch")
+        if a != "odo_stop" and v.dtype.kind == "f" and not np.all(np.isfinite(v)):
+            raise ValueError(f"train state env.{a} non-finite")
+    anchor = None
+    if groups["anchor"]:
+        anchor = groups["anchor"]
+        P.MLPPolicy(obs_dim=ac.actor.obs_dim, hidden=ac.actor.hidden, n_actions=ac.actor.n_actions).load_state_dict(anchor)
+    return {"ac": ac.state_dict(), "opt": {"m": groups["optm"], "v": groups["optv"], "t": ot}, "rng": rng_txt,
+            "env": groups["env"], "iter": it, "config": cfg, "anchor": anchor}
+
+
 def train_ppo(road, scenarios, params, init_policy: P.MLPPolicy | None = None, seed: int = 0, iters: int = 50,
               horizon: int = 32, epochs: int = 4, batch: int = 1024, lr: float = 3e-4, gamma: float = 0.99,
               lam: float = 0.95, clip: float = 0.2, vf_coef: float = 0.5, ent_coef: float = 0.0,
               max_grad_norm: float = 0.5, value_hidden: tuple = (64, 64), value_warmup: int = 0,
-              bc_coef: float = 0.0, target_kl: float | None = None, callback=None) -> dict:
-    """PPO fine-tune from ``init_policy`` (BC). Returns {"ac", "log"}. ``callback(it, ac, row)`` is
-    called after every iteration (e.g. for held-out evaluation)."""
+              bc_coef: float = 0.0, target_kl: float | None = None, callback=None, resume: dict | None = None) -> dict:
+    """PPO fine-tune from ``init_policy`` (BC), for ``iters`` more iterations.
+
+    Returns {"ac", "log", "state"}: ``state`` (see ``save_train_state``) resumes the run exactly where it
+    stopped: ``train_ppo(..., resume=state, iters=k)`` after ``n`` iterations is bit-identical to
+    ``n + k`` continuous iterations. On resume the actor-critic, Adam moments, rng stream and env slots come
+    from ``state`` (``init_policy`` / ``seed`` / ``value_warmup`` are ignored) and every hyper-parameter must
+    equal the saved config. ``callback(it, ac, row)`` runs after every iteration (``it`` counts from the
+    start of the whole run)."""
     if len(scenarios) == 0:
         raise ValueError("no training scenarios")
-    rng = np.random.default_rng(seed)
-    ac = ActorCritic(init_policy, value_hidden=value_hidden, seed=seed)
-    anchor = copy.deepcopy(init_policy) if (bc_coef != 0.0 and init_policy is not None) else None
+    cfg = {"lr": float(lr), "horizon": int(horizon), "epochs": int(epochs), "batch": int(batch),
+           "gamma": float(gamma), "lam": float(lam), "clip": float(clip), "vf_coef": float(vf_coef),
+           "ent_coef": float(ent_coef), "max_grad_norm": float(max_grad_norm), "bc_coef": float(bc_coef),
+           "target_kl": None if target_kl is None else float(target_kl), "n_scenarios": len(scenarios),
+           "value_hidden": [int(h) for h in value_hidden]}
     env = S.BatchSim(road, len(scenarios), params)
     env.reset_all(scenarios)
     opt = None
+    it0 = 0
+    if resume is None:
+        rng = np.random.default_rng(seed)
+        ac = ActorCritic(init_policy, value_hidden=value_hidden, seed=seed)
+        anchor = copy.deepcopy(init_policy) if (bc_coef != 0.0 and init_policy is not None) else None
+    else:
+        if resume["config"] != cfg:
+            diff = {k: (resume["config"].get(k), cfg[k]) for k in cfg if resume["config"].get(k) != cfg[k]}
+            raise ValueError(f"resume config differs from the saved config (saved, now): {diff}")
+        rng = _rng_load(resume["rng"])
+        ac = ActorCritic.from_state_dict(resume["ac"])
+        anchor = None
+        if resume.get("anchor") is not None:
+            anchor = P.MLPPolicy(obs_dim=ac.actor.obs_dim, hidden=ac.actor.hidden, n_actions=ac.actor.n_actions)
+            anchor.load_state_dict(resume["anchor"])
+        _set_env_state(env, resume["env"])
+        opt = _Adam(ac._params(), lr, max_grad_norm)
+        for k in opt.m:
+            opt.m[k] = np.array(resume["opt"]["m"][k], dtype=np.float64, copy=True)
+            opt.v[k] = np.array(resume["opt"]["v"][k], dtype=np.float64, copy=True)
+        opt.t = int(resume["opt"]["t"])
+        it0 = int(resume["iter"])
+        value_warmup = 0
     log = []
     for it in range(int(iters) + int(value_warmup > 0)):
         warm = it < int(value_warmup > 0)
@@ -353,7 +499,7 @@ def train_ppo(road, scenarios, params, init_policy: P.MLPPolicy | None = None, s
         adv, ret = gae(ro["R"], ro["V"], ro["VN"], ro["TERM"], ro["END"], gamma, lam)
         T, N = ro["R"].shape
         Xf = ro["X"].reshape(T * N, -1)
-        row = {"iter": it, "episodes": len(ro["ep_returns"]),
+        row = {"iter": it0 + it, "episodes": len(ro["ep_returns"]),
                "mean_return": float(np.mean(ro["ep_returns"])) if ro["ep_returns"] else float("nan")}
         if warm:
             _fit_value(ac, Xf, ret.reshape(-1), value_warmup, lr, seed)
@@ -367,5 +513,12 @@ def train_ppo(road, scenarios, params, init_policy: P.MLPPolicy | None = None, s
             row.update({"loss": res["loss"], "kl": res["kl"]})
         log.append(row)
         if callback is not None and not warm:
-            callback(it, ac, row)
-    return {"ac": ac, "log": log}
+            callback(it0 + it, ac, row)
+    n_done = it0 + int(iters)
+    if opt is None:                                      # iters == 0 on a fresh run: nothing learned yet
+        opt = _Adam(ac._params(), lr, max_grad_norm)
+    state = {"ac": ac.state_dict(), "opt": {"m": {k: v.copy() for k, v in opt.m.items()},
+                                            "v": {k: v.copy() for k, v in opt.v.items()}, "t": int(opt.t)},
+             "rng": _rng_dump(rng), "env": _env_state(env), "iter": n_done, "config": cfg,
+             "anchor": None if anchor is None else anchor.state_dict()}
+    return {"ac": ac, "log": log, "state": state}

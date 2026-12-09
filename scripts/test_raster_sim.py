@@ -213,6 +213,14 @@ def check_determinism_and_reset() -> None:
     b = run(S.RasterSim(road), sc, acts)
     env = S.RasterSim(road)
     run(env, scen(v=30.0, psi=1.0), rng.integers(0, 12, 50))  # dirty episode first
+    lead = S.TrafficLog.from_rows([{"t": t, "traffic": [{"id": 1, "pos": [12.0, 0.0, 0.0], "heading_rad": 0.0,
+                                                         "length_m": 4.6, "width_m": 2.0}]} for t in np.arange(0.0, 70.0, 0.4)])
+    run(env, scen(v=10.0, traffic=lead), [ZERO] * 5)  # dirty episode with traffic in the way
+    env.reset(scenario=scen(v=10.0), seed=0)  # same spot, no traffic: the old car must be gone
+    for _ in range(6):
+        _, _, term, _, info = env.step(ZERO)
+        assert not info["events"]["collision"], info
+    run(env, scen(v=10.0, traffic=lead), [ZERO] * 5)
     c = run(env, sc, acts)
     for t1, t2 in ((a, b), (a, c)):
         assert len(t1[0]) == len(t2[0]) and all(np.array_equal(u, w) for u, w in zip(t1[0], t2[0]))
@@ -251,10 +259,27 @@ def check_reward_sum_and_terms() -> None:
     env.reset(scenario=scen(y=-2.0, v=15.0, limit=20.0), seed=0)
     _, _, _, _, info = env.step(1)
     assert math.isclose(info["terms"]["comfort"], -p.a_comf * 2, abs_tol=1e-15), info["terms"]
-    # wrong way in the left (oncoming) lane: penalised
+    # wrong way in the left (oncoming) lane: theta = pi, not aligned -> no centring term
     env.reset(scenario=scen(y=2.0, v=10.0, limit=20.0), seed=0)
     _, _, _, _, info = env.step(ZERO)
-    assert info["terms"]["lane"] < -1.0, info["terms"]
+    want = -p.a_align * p.dt - p.a_wrong * 10.0 - 0.0025
+    assert math.isclose(info["terms"]["lane"], want, abs_tol=1e-12), (info["terms"], want)
+    assert math.isclose(info["terms"]["motion"], -p.a_time * p.dt, abs_tol=1e-15), info["terms"]
+    # 0.5 rad off the lane heading at 12 m/s: progress scales with cos(theta)
+    env.reset(scenario=scen(x=10.0, y=-2.0 - 0.3 * p.length * math.sin(0.5), psi=0.5, v=12.0, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    th = env.state()["psi"]
+    assert math.isclose(info["terms"]["motion"], p.a_prog * p.dt * math.cos(th) - p.a_time * p.dt, abs_tol=1e-15), (info["terms"], th)
+    # 1.0 rad off: still on the road, |theta| > 45 deg -> no centring term
+    env.reset(scenario=scen(x=10.0, y=-2.0, psi=1.0, v=3.0, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    th = env.state()["psi"]
+    want = 0.0025 * (1 - 2 * abs(th) / math.pi)
+    assert math.isclose(info["terms"]["lane"], want, abs_tol=1e-12), (info["terms"], want)
+    # within the 2 m/s overspeed margin: no penalty
+    env.reset(scenario=scen(y=-2.0, v=21.5, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    assert info["terms"]["comfort"] == 0.0, info["terms"]
     # driving backwards along the right lane is wrong-way too
     env.reset(scenario=scen(x=100.0, y=-2.0, psi=math.pi, v=10.0, limit=20.0), seed=0)
     _, _, _, _, info = env.step(ZERO)
@@ -336,6 +361,9 @@ def check_deck_zgate() -> None:
     q = r.query(np.array([[50.0, 0.0]] * 4), np.array([0.2, 3.1, 1.4, 1.6]))
     assert q["on_road"].all()
     assert q["z_road"].tolist() == [0.0, 3.0, 0.0, 3.0], q["z_road"]
+    near = S.RoadIndex([straight_road(length=100.0, hw=4.0, x0=0.0, z=0.0), straight_road(length=100.0, hw=2.0, x0=0.0, z=1.0)])
+    q = near.query(np.array([[50.0, 0.5], [50.0, 0.5]]), np.array([0.9, 0.1]))
+    assert q["z_road"].tolist() == [1.0, 0.0], q["z_road"]  # nearest deck in z wins, not the nearest centreline
     only_hi = S.RoadIndex([straight_road(length=100.0, hw=4.0, x0=0.0, z=10.0)])
     q = only_hi.query(np.array([[50.0, 0.0], [50.0, 0.0]]), np.array([0.0, 9.0]))
     assert q["on_road"].tolist() == [False, True], q["on_road"]
@@ -427,6 +455,15 @@ def check_collision() -> None:
     assert term and info["events"]["collision"] and k == 1, (k, info)
     v = env.state()["v"]
     assert math.isclose(info["terms"]["event"], -(p.a_coll + 0.1 * v)), (info["terms"], v)
+    # a car that only exists from t=0.6 s on, parked over the stopped ego: hit at step 2 (t=0.6), not later
+    rows = [{"t": t, "traffic": ([{"id": 2, "pos": [1.4, -2.0, 0.0], "heading_rad": 0.0, "length_m": 4.6, "width_m": 2.0}]
+                                 if t >= 0.59 else [])} for t in np.arange(0.0, 9.0, 0.3)]
+    env.reset(scenario=scen(y=-2.0, v=0.0, traffic=S.TrafficLog.from_rows(rows)), seed=0)
+    for k in range(5):
+        _, _, term, _, info = env.step(ZERO)
+        if term:
+            break
+    assert term and info["events"]["collision"] and k == 1, (k, info)
     # same car 3.5 m up (other deck): no collision
     env.reset(scenario=scen(y=-2.0, v=10.0, traffic=lead(3.5)), seed=0)
     for _ in range(5):
@@ -451,6 +488,57 @@ def check_collision() -> None:
             break
     assert hit
     print("  collision: OOBB SAT, -(a_coll+0.1|v|), deck-gated, adjacent lane clear")
+
+
+def _cross2(a, b):
+    return float(a[0] * b[1] - a[1] * b[0])
+
+
+def _poly_overlap(A, B):
+    """Independent oracle: convex quads overlap iff an edge pair crosses or a corner is inside."""
+    def inside(p, Q):
+        sg = [_cross2(Q[(i + 1) % 4] - Q[i], p - Q[i]) for i in range(4)]
+        return all(v >= -1e-9 for v in sg) or all(v <= 1e-9 for v in sg)
+
+    def cross(p1, p2, q1, q2):
+        d1, d2 = _cross2(p2 - p1, q1 - p1), _cross2(p2 - p1, q2 - p1)
+        d3, d4 = _cross2(q2 - q1, p1 - q1), _cross2(q2 - q1, p2 - q1)
+        return d1 * d2 < 0 and d3 * d4 < 0
+
+    if any(inside(p, B) for p in A) or any(inside(q, A) for q in B):
+        return True
+    return any(cross(A[i], A[(i + 1) % 4], B[j], B[(j + 1) % 4]) for i in range(4) for j in range(4))
+
+
+def _corners(x, y, h, hl, hw):
+    c, s = math.cos(h), math.sin(h)
+    return np.array([[x + c * a - s * b, y + s * a + c * b] for a, b in ((hl, hw), (-hl, hw), (-hl, -hw), (hl, -hw))])
+
+
+def check_obb_overlap_oracle() -> None:
+    from hypothesis import given, settings, strategies as st, HealthCheck
+
+    fin = lambda lo, hi: st.floats(lo, hi, allow_nan=False, allow_infinity=False)  # noqa: E731
+    n = [0, 0]
+
+    @settings(max_examples=600, derandomize=True, deadline=None, suppress_health_check=list(HealthCheck))
+    @given(fin(-8, 8), fin(-8, 8), fin(-math.pi, math.pi), fin(-math.pi, math.pi), fin(0.3, 4), fin(0.3, 2), fin(0.3, 4), fin(0.3, 2))
+    def prop(bx, by, ha, hb, ahl, ahw, bhl, bhw):
+        A, B = _corners(0.0, 0.0, ha, ahl, ahw), _corners(bx, by, hb, bhl, bhw)
+        want = _poly_overlap(A, B)
+        got = bool(S.obb_overlap(0.0, 0.0, math.cos(ha), math.sin(ha), ahl, ahw, bx, by, math.cos(hb), math.sin(hb), bhl, bhw))
+        if got != want:  # tolerate exact-touch cases only
+            gap = min(np.min(np.abs([_cross2(B[(j + 1) % 4] - B[j], p - B[j]) / np.linalg.norm(B[(j + 1) % 4] - B[j])
+                                     for j in range(4)])) for p in A)
+            assert gap < 1e-6, (bx, by, ha, hb, ahl, ahw, bhl, bhw, got, want)
+        n[want] += 1
+
+    prop()
+    # hand case where only box B's own axis separates: a slim bar at 45 deg off A's corner
+    c = math.cos(math.pi / 4)
+    assert not S.obb_overlap(0.0, 0.0, 1.0, 0.0, 2.0, 1.0, 2.0 + 0.8, 1.0 + 0.8, c, -c, 3.0, 0.2)
+    assert S.obb_overlap(0.0, 0.0, 1.0, 0.0, 2.0, 1.0, 2.0 + 0.1, 1.0 + 0.1, c, -c, 3.0, 0.2)
+    print(f"  obb_overlap == polygon oracle (600 cases: {n[1]} overlap, {n[0]} apart)")
 
 
 def check_signals_hook() -> None:
@@ -485,6 +573,21 @@ def check_signals_hook() -> None:
         if term:
             break
     assert term and info["events"]["stop"]
+    # brake to a full stop mid-episode, then go: the sign 8 m past the stop point is not a violation
+    probe = S.RasterSim(road)
+    probe.reset(scenario=scen(y=-2.0, v=10.0), seed=0)
+    while probe.state()["v"] > 0.0:
+        probe.step(1)
+    xs = probe.state()["x"] + 0.3 * probe.params.length
+    stop2 = S.Signals(pos=np.array([[xs + 8.0, -2.0, 0.0]]), heading=np.array([0.0]), states=np.array([[S.SIG_STOP]]),
+                      times=np.array([0.0]))
+    act.reset(scenario=scen(y=-2.0, v=10.0, signals=stop2), seed=0)
+    while act.state()["v"] > 0.0:
+        _, _, term, _, info = act.step(1)
+        assert not term
+    for _ in range(25):
+        _, _, term, _, info = act.step(10)
+        assert not info["events"]["stop"], info
     act.reset(scenario=scen(x=14.0, y=-2.0, v=0.0, signals=stop), seed=0)
     for _ in range(25):
         _, _, term, _, info = act.step(10)  # throttle from rest past the sign
@@ -663,6 +766,7 @@ def main() -> int:
     check_deck_zgate()
     check_traffic_replay()
     check_collision()
+    check_obb_overlap_oracle()
     check_signals_hook()
     check_batch_equals_scalar()
     check_truncation()

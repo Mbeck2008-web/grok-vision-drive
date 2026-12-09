@@ -491,6 +491,8 @@ class Twin:
     hidden_inst: np.ndarray
     hidden_z: np.ndarray
     stats: dict[str, Any] = field(default_factory=dict)
+    traffic_full: np.ndarray | None = None  # all traffic boxes rasterised alone (no recorded-depth test): metric only
+    depth: np.ndarray | None = None  # the recorded depth handed to render, if any
 
 
 def depth_tol(z: Any) -> Any:
@@ -524,6 +526,8 @@ def render(scene: Scene, pose: EgoPose, cam: Camera, depth_m: np.ndarray | None 
     hid_z = np.where(occl, fz, np.inf)
     hid_i = np.where(occl, fi, -1).astype(np.int32)
     agents: dict[int, dict[str, int]] = {}
+    tmask = cls == CLASS_ID["traffic"]
+    traffic_full = _zbuffer(tc[tmask], cls[tmask], inst[tmask], cam)[0] > 0 if tmask.any() else np.zeros((H, W), bool)
     for k in sorted({int(x) for x in inst.tolist() if x >= 0}):
         m = inst == k
         ac, az, _ = _zbuffer(tc[m], cls[m], inst[m], cam)
@@ -541,7 +545,7 @@ def render(scene: Scene, pose: EgoPose, cam: Camera, depth_m: np.ndarray | None 
         "occluded_by_depth_px": int(occl.sum()),
         "agents": agents,
     }
-    return Twin(cam.id, vis_c, vis_z, vis_i, hid_c, hid_i, hid_z, stats)
+    return Twin(cam.id, vis_c, vis_z, vis_i, hid_c, hid_i, hid_z, stats, traffic_full=traffic_full, depth=depth_m)
 
 
 def twin_png(twin: Twin) -> np.ndarray:
@@ -618,23 +622,73 @@ def load_depth_m(path: Path | str, cam: Camera, far_m: float | None = None) -> n
     return d
 
 
-@lru_cache(maxsize=32)
-def _clip_meta(clip_dir: str) -> tuple[dict[str, dict[str, Any]], tuple[float, float, float], dict[int, dict[str, Any]]]:
+class RefOffsetMissing(RuntimeError):
+    """The driven car's ref-node offset cannot be read from vehicle-model data."""
+
+
+def resolve_ref_offset(clip_dir: Path | str, *, vehicle_zip: Path | str | None = None) -> tuple[tuple[float, float, float], str]:
+    """``(ref_in_origin_m, source)`` for the car driven in ``clip_dir``, read from vehicle-model data only.
+
+    The model is the clip's ``collect.json`` ``ego.model`` (no default). The offset is the ``ref:`` node of the
+    jbeam ``refNodes`` table (``-x, -y, +z``; jbeam +x left, +y backward), from, in order: a vehicle zip
+    (``vehicle_zip``, else ``$GVD_VEHICLE_ZIP``), the clip's own ``vehicles/<model>.zip``, or the in-repo excerpt
+    ``tests/fixtures/vehicles/<model>_refnodes.jbeam``. Never a hard-coded number: no data -> ``RefOffsetMissing``.
+    """
+    import os
+
     from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m
+
+    clip = Path(clip_dir)
+    model = ego_model_from_collect(json.loads((clip / "collect.json").read_text()))
+    cands: list[tuple[str, Path, bool]] = []
+    for z in (vehicle_zip, os.environ.get("GVD_VEHICLE_ZIP"), clip / "vehicles" / f"{model}.zip"):
+        if z and Path(z).is_file():
+            cands.append(("zip", Path(z), True))
+    fixture = JBEAM_FIXTURES / f"{model}_refnodes.jbeam"
+    if fixture.is_file():
+        cands.append(("jbeam", fixture, False))
+    errors = []
+    for _kind, path, is_zip in cands:
+        try:
+            ref, src = ref_in_origin_frame_m(model, vehicle_zip=path) if is_zip else ref_in_origin_frame_m(model, jbeam=path)
+            return tuple(float(x) for x in ref), f"{path} ({src})"  # type: ignore[return-value]
+        except (ValueError, KeyError, OSError) as exc:
+            errors.append(f"{path}: {type(exc).__name__}: {exc}")
+    raise RefOffsetMissing(
+        f"{clip.name}: no ref-node offset for ego.model={model}: looked for a vehicle zip (vehicle_zip / $GVD_VEHICLE_ZIP / "
+        f"{clip / 'vehicles' / (model + '.zip')}) and {fixture}" + (f"; errors: {'; '.join(errors)}" if errors else "")
+        + ". The twin never assumes a default offset.")
+
+
+def resolve_ref_offset_model(model: str) -> tuple[tuple[float, float, float], str]:
+    """``(ref_in_origin_m, source)`` for ``model`` from the in-repo jbeam excerpt; ``RefOffsetMissing`` if there is none."""
+    from python.debug.vehicle_origin import ref_in_origin_frame_m
+
+    fixture = JBEAM_FIXTURES / f"{model}_refnodes.jbeam"
+    if not fixture.is_file():
+        raise RefOffsetMissing(f"no ref-node data for model={model}: {fixture} missing")
+    ref, src = ref_in_origin_frame_m(model, jbeam=fixture)
+    return tuple(float(x) for x in ref), f"{fixture} ({src})"  # type: ignore[return-value]
+
+
+@lru_cache(maxsize=32)
+def _clip_meta(clip_dir: str) -> tuple[dict[str, dict[str, Any]], tuple[float, float, float], dict[int, dict[str, Any]], str]:
     from python.raster.pair import _read_jsonl
 
     clip = Path(clip_dir)
     cams = {c["id"]: c for c in json.loads((clip / "cameras.json").read_text())["cameras"]}
-    model = ego_model_from_collect(json.loads((clip / "collect.json").read_text()))
-    jbeam = JBEAM_FIXTURES / f"{model}_refnodes.jbeam"
-    ref, _src = ref_in_origin_frame_m(model, jbeam=jbeam)
+    ref, src = resolve_ref_offset(clip)
     rows = {int(r["i"]): r for r in _read_jsonl(clip / "state.jsonl")}
-    return cams, tuple(float(x) for x in ref), rows  # type: ignore[return-value]
+    return cams, ref, rows, src
+
+
+def ref_offset_source(clip_dir: Path | str) -> str:
+    return _clip_meta(str(clip_dir))[3]
 
 
 def pair_pose(clip_dir: Path | str, pair: Any, *, use_stamp: bool = True, ref: bool = True) -> EgoPose:
     """The ego pose for a ``pair.Pair``: capture-stamp pos / dir, the row's up, the jbeam ref offset."""
-    _cams, ref_off, rows = _clip_meta(str(clip_dir))
+    _cams, ref_off, rows, _src = _clip_meta(str(clip_dir))
     ego = rows[int(pair.i)]["ego"]
     pos, d = (pair.pos, pair.dir) if use_stamp and pair.pos is not None else (ego["pos"], ego["dir"])
     return EgoPose(pos=list(pos), dir=list(d), up=ego.get("up"), ref_in_origin=ref_off if ref else (0.0, 0.0, 0.0))
@@ -691,7 +745,7 @@ def render_pair(clip_dir: Path | str, pair: Any, mp: MapIndex, *, out_wh: tuple[
                 use_depth: bool = True, use_stamp: bool = True, ref: bool = True) -> Twin:
     """The twin of one ``(clip, i, cam)`` pair: map + recorded traffic, recorded depth occlusion."""
     clip = Path(clip_dir)
-    cams, _ref, rows = _clip_meta(str(clip))
+    cams, _ref, rows, _src = _clip_meta(str(clip))
     cam = Camera.from_meta(cams[pair.cam], out_wh=out_wh)
     pose = pair_pose(clip, pair, use_stamp=use_stamp, ref=ref)
     traffic, how = traffic_at(rows, int(pair.i), pair.cap_est)
@@ -751,7 +805,7 @@ def camera_paint_world(clip_dir: Path | str, pair: Any, pose: EgoPose) -> np.nda
     import cv2
 
     clip = Path(clip_dir)
-    cams, _ref, _rows = _clip_meta(str(clip))
+    cams, _ref, _rows, _src = _clip_meta(str(clip))
     cam = Camera.from_meta(cams[pair.cam], out_wh=None)
     bgr = cv2.imread(str(clip / pair.file))
     sem = cv2.imread(str(clip / pair.sem_file), cv2.IMREAD_UNCHANGED) if pair.sem_file else None

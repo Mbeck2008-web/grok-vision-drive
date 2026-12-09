@@ -230,6 +230,104 @@ def check_real_frame() -> None:
     assert tw.hidden_leak(twin) == 0
 
 
+def check_ref_offset_provenance() -> None:
+    """The ref-node offset is read per vehicle from model data (vehicle zip / in-repo jbeam excerpt); missing -> loud."""
+    import os
+    import tempfile
+
+    tw = _tw()
+    tw._clip_meta.cache_clear()
+    clip = REAL / "clip_008_heavy_traffic_west_coast_usa"
+    if clip.is_dir():
+        ref, src = tw.resolve_ref_offset(clip)
+        assert ref == (0.33, 0.92, 0.14) and "sbr_refnodes.jbeam" in src, (ref, src)
+    zip_path = Path("/workspace/rv-preview/vehicles/sbr.zip")
+    if zip_path.is_file() and clip.is_dir():
+        ref, src = tw.resolve_ref_offset(clip, vehicle_zip=zip_path)
+        assert ref == (0.33, 0.92, 0.14) and "sbr.zip" in src, (ref, src)
+    # A clip whose model has no jbeam data: loud error, no default.
+    with tempfile.TemporaryDirectory() as d:
+        fake = Path(d) / "clip_fake"
+        fake.mkdir()
+        (fake / "collect.json").write_text(json.dumps({"ego": {"model": "nosuchcar"}}))
+        old = os.environ.pop("GVD_VEHICLE_ZIP", None)
+        try:
+            tw.resolve_ref_offset(fake)
+        except tw.RefOffsetMissing as exc:
+            assert "nosuchcar" in str(exc), exc
+        else:
+            raise AssertionError("missing vehicle data must raise RefOffsetMissing")
+        finally:
+            if old is not None:
+                os.environ["GVD_VEHICLE_ZIP"] = old
+    # No number is typed into twin.py.
+    src_text = (ROOT / "python" / "raster" / "twin.py").read_text()
+    assert "0.92" not in src_text and "(0.33" not in src_text
+
+
+def check_holdout_clip000_origin_cases() -> None:
+    """Out-of-sample: the in-repo overlay-origin fixture (clip_000 sgt_slice, a different recording, not used to build
+    twin.py). Recorded yellow-paint pixels back-projected through the fixture's depth, through twin's own chain
+    (vehicle-origin frame with the jbeam ref offset), must land on their decal: signed perpendicular offset."""
+    tw = _tw()
+    fix = json.loads((ROOT / "tests" / "fixtures" / "overlay" / "clip000_origin_cases.json").read_text())
+    ref, _src = tw.resolve_ref_offset_model("sbr")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("t_overlay", ROOT / "scripts" / "test_overlay_origin.py")
+    ov = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ov)
+    for case in fix["cases"]:
+        cam = tw.Camera.from_meta(case["camera"], out_wh=None)
+        ego = case["ego"]
+        u, v, z = (np.asarray(col, float) for col in zip(*case["px"]))
+        z = z / 100.0
+        pts_none = tw.pixel_to_cam(cam, u + 0.5, v + 0.5, z) @ cam.R + cam.pos_m  # vehicle-origin frame, as ov._image_points
+        assert np.allclose(pts_none, ov._image_points(case)[0], atol=1e-9), case["label"]
+        r_ref = ov.residual(case, ref, world_to_origin=_w2o(tw, ref))
+        r_none = ov.residual(case, (0.0, 0.0, 0.0), world_to_origin=_w2o(tw, (0.0, 0.0, 0.0)))
+        assert abs(r_ref["median"]) <= 0.10, (case["label"], r_ref)
+        # no-ref residual = n . t, so a chase camera whose line runs away from it shrinks it (straight_chase: 0.276 m)
+        assert abs(r_none["median"]) > 0.25 and abs(r_none["median"]) > 5 * abs(r_ref["median"]), (case["label"], r_none)
+        print(f"   holdout {case['label']}: with jbeam ref {r_ref['median']:+.3f} m, ref node as origin {r_none['median']:+.3f} m")
+
+
+def _w2o(tw, ref):
+    def fn(points, pos, d, up, _r):
+        return tw.world_to_origin(points, tw.EgoPose(pos, d, up, tuple(ref)))
+
+    return fn
+
+
+
+def check_traffic_full_and_cross_check() -> None:
+    """The full traffic raster (metric only) holds visible + hidden box pixels; a wall in front hides the box in the
+    visible plane but not in the full raster; the two-way sem cross-check counts both directions."""
+    import importlib.util
+
+    tw = _tw()
+    cam, pose = _cam(), _pose()
+    scene = tw.traffic_scene([_car(0.0, 10.0)])
+    a = tw.render(scene, pose, cam)
+    box = a.cls == tw.CLASS_ID["traffic"]
+    assert box.any() and np.array_equal(a.traffic_full, box)
+    b = tw.render(scene, pose, cam, depth_m=np.full((108, 192), 3.0))
+    assert not (b.cls == tw.CLASS_ID["traffic"]).any()
+    assert np.array_equal(b.traffic_full, box), "full raster must ignore the recorded depth"
+    assert not (tw.twin_png(b) == np.asarray(tw.PALETTE_BGR[tw.CLASS_ID["traffic"]], np.uint8)).all(axis=-1).any()
+    spec = importlib.util.spec_from_file_location("ev", ROOT / "scripts" / "eval_raster_twin.py")
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+    sem = np.full((108, 192), 2, np.uint8)  # ASPHALT
+    sem[box] = 5  # CAR where the box is
+    sem[-1, :] = 5  # ego hood along the bottom row
+    o = {"fwd_miss": {}, "rev_miss": {}}
+    ev.occ_cross_check(b, sem, o)
+    assert o["fwd_twin_traffic_px"] == 0
+    assert o["rev_sem_vehicle_px"] == int((sem == 5).sum()) and o["rev_twin_traffic"] == 0
+    assert o["rev_miss"].get("twin hid it (box in hidden plane), sem shows vehicle", 0) == int(box.sum()), o["rev_miss"]
+    assert o["rev_miss"].get("ego bodywork (component touches bottom row)", 0) == 192, o["rev_miss"]
+    assert o["depthsem_behind_occluder"] == int(box.sum()), o
+
 CHECKS = [
     check_projection_round_trip,
     check_depth_occlusion,
@@ -240,6 +338,9 @@ CHECKS = [
     check_fidelity_metric,
     check_map_classes,
     check_real_frame,
+    check_ref_offset_provenance,
+    check_holdout_clip000_origin_cases,
+    check_traffic_full_and_cross_check,
 ]
 
 

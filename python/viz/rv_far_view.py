@@ -65,6 +65,9 @@ RIBBON_FADE_FLOOR: float = 0.12
 RIBBON_GLOW_RADIUS_FRAC: float = 1.0 / 60.0  # of image height
 RIBBON_LIFT_M: float = 0.03
 RIBBON_STEP_M: float = 0.2
+# A ribbon is the recorded next ~10 s of the ego path (tens to ~1000 m). A longer run is a pose jump (BeamNG reset,
+# teleport, corrupt row): sample only its first RIBBON_MAX_LEN_M so one bad row cannot allocate GBs.
+RIBBON_MAX_LEN_M: float = 2000.0
 RIBBON_DEPTH_TOL_REL: float = 0.03
 RIBBON_DEPTH_TOL_ABS_M: float = 0.3
 # With a scene height buffer, only splats standing this far above the ribbon (cars, walls, poles)
@@ -396,7 +399,8 @@ def ribbon_samples(
     """Dense ground samples (P, 3) of a flat ribbon centred on ``track`` (ego frame, ground z).
 
     A non-finite track row breaks the ribbon; it never bridges the gap. Samples sit
-    ``RIBBON_LIFT_M`` above the track so they do not z-fight the road splats.
+    ``RIBBON_LIFT_M`` above the track so they do not z-fight the road splats. Only the first
+    ``RIBBON_MAX_LEN_M`` metres of each finite run are sampled (bounds memory on a pose jump).
     """
     t = np.asarray(track, np.float64).reshape(-1, 3)
     out: list[np.ndarray] = []
@@ -406,7 +410,7 @@ def ribbon_samples(
         s = np.concatenate([[0.0], np.cumsum(seg)])
         if s[-1] <= 1e-9:
             continue
-        ss = np.arange(0.0, s[-1] + 1e-9, step_m)
+        ss = np.arange(0.0, min(s[-1], RIBBON_MAX_LEN_M) + 1e-9, step_m)
         cx = np.interp(ss, s, run[:, 0])
         cy = np.interp(ss, s, run[:, 1])
         cz = np.interp(ss, s, run[:, 2])

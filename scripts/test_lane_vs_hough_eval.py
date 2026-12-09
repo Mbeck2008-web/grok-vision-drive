@@ -479,6 +479,22 @@ def check_short_mask_drop_matches_lane_head_eval() -> None:
     print("short lane_gt_valid mask: both graders drop the sample OK")
 
 
+def check_full_length_mask_is_kept_by_hough_grader() -> None:
+    """P3: a full-length (14) lane_gt_valid mask is not malformed: the Hough grader keeps the sample."""
+    from python.debug.lane_head_eval import score as lh_score
+
+    class _Res:
+        lanes_bev = [[{"x": -1.8, "y": 0}, {"x": -1.8, "y": 40}], [{"x": 1.8, "y": 0}, {"x": 1.8, "y": 40}]]
+
+    for mask in (np.ones(LANE_GT_DIM), [1.0] * LANE_GT_DIM):
+        sample = {"lane_gt": np.full(LANE_GT_DIM, 0.5), "lane_gt_valid": mask}
+        got = ev._gt_arrays(sample)
+        assert got is not None, mask
+        assert got[1].size == LANE_GT_DIM, got[1].size
+        assert lh_score([sample], lambda s: _Res())["n_boundaries"] > 0, mask
+    print("full-length lane_gt_valid mask: Hough grader keeps the sample OK")
+
+
 def check_not_in_live_path() -> None:
     own = {"python/debug/lane_vs_hough_eval.py", "scripts/eval_lane_vs_hough.py", "scripts/test_lane_vs_hough_eval.py"}
     hits = []
@@ -511,6 +527,7 @@ def main() -> None:
     check_splits()
     check_cli_real_hough_deterministic()
     check_short_mask_drop_matches_lane_head_eval()
+    check_full_length_mask_is_kept_by_hough_grader()
     check_not_in_live_path()
     print("test_lane_vs_hough_eval: OK")
 

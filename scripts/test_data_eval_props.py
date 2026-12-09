@@ -320,6 +320,117 @@ def check_pack_lane_gt_properties() -> None:
     prop()
 
 
+# ------------------- round @97e1d5e survivors: D7, L2/L3/L5, S2, S3, C2
+
+def check_short_mask_sample_is_not_counted_as_no_paint() -> None:
+    """D7: a sample dropped for a malformed (short) mask leaves every counter alone."""
+    for short in ([1.0], [1.0, 1.0], np.ones(LANE_GT_DIM - 1)):
+        res = _lh({"lane_gt": np.zeros(LANE_GT_DIM), "lane_gt_valid": short})
+        assert res["n_no_paint"] == 0 and res["fp_rate"] is None, (short, res)
+        assert res["n_boundaries"] == 0, (short, res)
+    # Control: a real no-paint frame is still counted.
+    res = _lh({"has_paint": False, "lane_gt": np.zeros(LANE_GT_DIM)})
+    assert res["n_no_paint"] == 1, res
+
+
+def check_mask_threshold_is_strictly_above_half() -> None:
+    """L2/L3/L5: a mask value of 0.25, 0.5 or NaN is not a boundary (the test is ``> 0.5``)."""
+    for v in (0.25, 0.5, NAN, -1.0, 0.0):
+        valid = np.zeros(LANE_GT_DIM)
+        valid[1] = v  # 5 m left boundary
+        valid[4] = v
+        res = _lh({"lane_gt": np.zeros(LANE_GT_DIM), "lane_gt_valid": valid})
+        assert res["n_boundaries"] == 0, (v, res)
+    for v in (0.5000001, 0.75, 1.0):
+        valid = np.zeros(LANE_GT_DIM)
+        valid[1] = v
+        res = _lh({"lane_gt": np.zeros(LANE_GT_DIM), "lane_gt_valid": valid})
+        assert res["n_boundaries"] == 1, (v, res)
+
+
+def _rows_order(lines: list[str]) -> list[int]:
+    import json
+    import tempfile
+
+    from scripts.eval_scene_lanes import _rows
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "state.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return [r["i"] for r in _rows(root)]
+
+
+def check_eval_scene_lanes_inf_t_sorts_as_zero() -> None:
+    """S2: a +inf / -inf ``t`` is an unknown time and sorts as 0.0 (after negative t, before positive t)."""
+    import json
+
+    inf, ninf = json.dumps(float("inf")), json.dumps(float("-inf"))
+    got = _rows_order(['{"i": 1, "t": %s}' % inf, '{"i": 2, "t": -5.0}', '{"i": 3, "t": 1.0}'])
+    assert got == [2, 1, 3], got
+    got = _rows_order(['{"i": 1, "t": %s}' % ninf, '{"i": 2, "t": -5.0}', '{"i": 3, "t": 1.0}'])
+    assert got == [2, 1, 3], got
+    # Same key as a missing t: stable order keeps the file order between them.
+    got = _rows_order(['{"i": 1, "t": %s}' % inf, '{"i": 2}', '{"i": 3, "t": 0.0}'])
+    assert got == [1, 2, 3], got
+
+
+def check_eval_scene_lanes_unparseable_t_does_not_raise() -> None:
+    """S3: an unparseable ``t`` string is an unknown time (sorts as 0.0), not an exception."""
+    for bad in ('"abc"', '"1,5"', '"12s"'):
+        got = _rows_order(['{"i": 1, "t": %s}' % bad, '{"i": 2, "t": -5.0}', '{"i": 3, "t": 1.0}'])
+        assert got == [2, 1, 3], (bad, got)
+
+
+def _direct_score(pred, truth) -> dict:
+    """The direct (unrescaled) arithmetic of score_centers, written out here as the reference."""
+    pairs = [(float(a), float(b)) for a, b in zip(pred, truth) if math.isfinite(float(a)) and math.isfinite(float(b))]
+    n = len(pairs)
+    if n == 0:
+        return {"n": 0, "r": None, "rms": None, "rms_mean": None, "bias": None}
+    err = [a - b for a, b in pairs]
+    my = sum(b for _a, b in pairs) / n
+    out = {"n": n, "r": None, "rms": math.sqrt(sum(e * e for e in err) / n), "bias": sum(err) / n,
+           "rms_mean": math.sqrt(sum((b - my) ** 2 for _a, b in pairs) / n)}
+    if n < 3:
+        return out
+    mx = sum(a for a, _b in pairs) / n
+    vx = sum((a - mx) ** 2 for a, _b in pairs)
+    vy = sum((b - my) ** 2 for _a, b in pairs)
+    if vx < 1e-12 or vy < 1e-12:
+        return out
+    out["r"] = sum((a - mx) * (b - my) for a, b in pairs) / math.sqrt(vx * vy)
+    return out
+
+
+def _same_bits(a, b) -> bool:
+    import struct
+
+    if a is None or b is None:
+        return a is None and b is None
+    return struct.pack(">d", a) == struct.pack(">d", b)
+
+
+def check_score_centers_below_1e100_is_bit_identical_to_direct() -> None:
+    """C2: every input whose largest magnitude is <= 1e100 takes the direct path, bit for bit."""
+    import random
+
+    rng = random.Random(20261209)
+    cases = [([2e10, 0.0, 1.0], [0.0, 1e10, 2.0]), ([1e10, 0, 1], [0, 1e10, 2]),
+             ([1e11] * 3, [0, 0, 0]), ([1e100, -1e100], [1e100, 1e98]), ([1e10 + 1], [1e10])]
+    for _ in range(400):
+        k = rng.randint(1, 6)
+        mag = 10 ** rng.uniform(9, 100)
+        cases.append(([rng.uniform(-1, 1) * mag for _ in range(k)], [rng.uniform(-1, 1) * mag for _ in range(k)]))
+    for p, t in cases:
+        top = max(max(abs(a), abs(b)) for a, b in zip(p, t))
+        if top > 1e100:
+            continue
+        got, want = score_centers(p, t), _direct_score(p, t)
+        for key in ("n", "r", "rms", "rms_mean", "bias"):
+            ok = got[key] == want[key] if key == "n" else _same_bits(got[key], want[key])
+            assert ok, (key, p, t, got, want)
+
+
 CHECKS = [
     check_time_holdout_partitions_with_nan_t, check_time_holdout_missing_t_unchanged,
     check_eval_scene_lanes_rows_survive_nan_t, check_time_holdout_partition_property, check_holdout_mask_missing_t,
@@ -329,6 +440,9 @@ CHECKS = [
     check_worst_frames_topn_property,
     check_lane_head_eval_respects_valid_mask, check_lane_head_eval_without_a_mask_is_unchanged,
     check_lane_head_eval_mask_property, check_pack_lane_gt_properties,
+    check_short_mask_sample_is_not_counted_as_no_paint, check_mask_threshold_is_strictly_above_half,
+    check_eval_scene_lanes_inf_t_sorts_as_zero, check_eval_scene_lanes_unparseable_t_does_not_raise,
+    check_score_centers_below_1e100_is_bit_identical_to_direct,
 ]
 
 

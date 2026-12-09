@@ -1054,6 +1054,22 @@ def check_oneway_lane_direction() -> None:
     assert np.allclose(q["lane_head"], 0.0), q["lane_head"]
     q1 = rd(1, 1, True, False).query(np.array([[5.0, 0.0], [5.0, 0.0]]), np.zeros(2), heading=np.array([0.0, math.pi]))
     assert np.allclose(q1["lane_head"], 0.0), q1["lane_head"]
+    for ll, lr in ((1, 1), (2, 0), (1, 0), (3, 1), (1, 2), (0, 2)):     # every lane boundary of every layout, both flips
+        for flip in (False, True):
+            rr = rd(ll, lr, True, flip)
+            hw = 4.0
+            lw = 2 * hw / (ll + lr)
+            yb = np.array([-hw + lw * j for j in range(1, ll + lr)] or [0.0])
+            for h in (0.0, math.pi):
+                q = rr.query(np.stack([np.full(len(yb), 5.0), yb], 1), np.zeros(len(yb)), heading=np.full(len(yb), h))
+                want = math.pi if flip else 0.0
+                assert np.allclose(np.abs(_wrap_np(q["lane_head"] - want)), 0.0, atol=1e-12), (ll, lr, flip, h, q["lane_head"])
+    # oneWay written as 'true' / 'True' / '1' (BeamNG json strings) is parsed alike; '0' / 'false' are two-way
+    base = S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 350, 41)], 4.0, lanes_left=1, lanes_right=0)
+    for val, one in (("1", True), ("true", True), ("True", True), ("0", False), ("false", False)):
+        rr = S.RoadIndex([dict(base, oneWay=val)])
+        lh = rr.query(np.array([[10.0, 0.0]]), np.zeros(1))["lane_head"][0]
+        assert (abs(lh) < 1e-12) == one, (val, lh)
 
     @settings(max_examples=200, derandomize=True, deadline=None, suppress_health_check=list(HealthCheck))
     @given(st.integers(0, 4), st.integers(0, 4), st.booleans(), st.floats(0.0, 1.0), st.floats(-2.0, 2.0))

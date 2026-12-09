@@ -51,6 +51,7 @@ from python.collect.clip_mode import (  # noqa: E402
     MIN_CLIP_S,
     run_clips,
 )
+from python.collect.scenario_gen import FAMILIES as SCENARIO_FAMILIES, TRAFFIC_MAX, ScenarioGenerator  # noqa: E402
 from python.collect.tech_watchdog import (  # noqa: E402
     DEFAULT_TECH_FAIL_RELAUNCH,
     DEFAULT_TECH_RELAUNCH_CAP,
@@ -144,6 +145,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument("--edge-cases", default="", help=f"Comma-separated subset of {','.join(EDGE_CASES)}.")
+    parser.add_argument(
+        "--scenario-gen",
+        action="store_true",
+        help=(
+            "Opt in: plan each clip from the scenario generator (cut_in, red_light_runner, stalled_car, normal_traffic) "
+            "instead of the edge cases. Writes scenario.json per clip, scenario_registry.json under --out (dedupe "
+            "across sessions) and scenario_coverage.json per session. Actor maneuvers are recorded, not executed (unproven live)."
+        ),
+    )
+    parser.add_argument(
+        "--scenario-families",
+        default=None,
+        help=f"With --scenario-gen: comma-separated subset of {','.join(SCENARIO_FAMILIES)} (default all).",
+    )
     parser.add_argument("--chase-cam", action="store_true", help="Also record the recording-only chase camera.")
     parser.add_argument(
         "--gfx", default=GFX,
@@ -209,6 +224,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if bad:
         parser.error(f"unknown edge case(s) {bad}")
     args.edge_cases = cases or None
+    families = tuple(f.strip() for f in (args.scenario_families or "").split(",") if f.strip())
+    if families and not args.scenario_gen:
+        parser.error("--scenario-families needs --scenario-gen")
+    bad = [f for f in families if f not in SCENARIO_FAMILIES]
+    if bad:
+        parser.error(f"unknown scenario family(ies) {bad}; choose from {SCENARIO_FAMILIES}")
+    args.scenario_families = families or None
+    if args.scenario_gen:
+        if args.long_clips:
+            parser.error("--scenario-gen cannot be combined with --long-clips")
+        if cases:
+            parser.error("--scenario-gen replaces --edge-cases; pass one or the other")
+        if args.max_traffic > TRAFFIC_MAX:
+            parser.error(f"--scenario-gen supports --max-traffic up to {TRAFFIC_MAX}")
+        try:
+            args.scenario_generator = ScenarioGenerator(
+                args.seed, args.maps, families=args.scenario_families or SCENARIO_FAMILIES,
+                max_traffic=args.max_traffic, min_s=args.min_s, max_s=args.max_s,
+            )
+        except ValueError as exc:
+            parser.error(f"--scenario-gen: {exc}")
+        if args.scenario_generator.skipped_families:
+            print(f"--scenario-gen: skipping {', '.join(args.scenario_generator.skipped_families)} "
+                  f"(needs more traffic cars than --max-traffic {args.max_traffic})", file=sys.stderr)
     if args.stop_file is None:
         args.stop_file = args.out / "STOP"
     elif not str(args.stop_file).strip():
@@ -240,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
         del plan, qc
         return watchdog.after_clip(clip, exit_code=code)
 
+    scenario_gen = args.scenario_generator if args.scenario_gen else None
     session = run_clips(
         args.out,
         clips=args.clips,
@@ -260,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         long_max_s=args.long_clip_s[1],
         long_highway_frac=args.long_clip_highway_frac,
         session_id=args.session_id,
+        scenario_gen=scenario_gen,
     )
     print(f"session {session}")
     if watchdog.halt_reason:

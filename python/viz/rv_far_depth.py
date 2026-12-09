@@ -33,7 +33,11 @@ HEAD_FAR_CLASS_M: float = 250.0  # == python.train.depth_hires.FAR_CLASS_M (pinn
 NO_HIT_FRAC: float = 0.995  # a recorded pixel at the sensor far plane is "no hit": cap just inside it
 U16_CM_MAX_M: float = 655.35
 SKY_BLUE_DELTA: int = 0  # optional colour guard: a far-filled pixel with B - R >= 0 and B > SKY_BLUE_MIN is sky, not terrain
-SKY_BLUE_MIN: int = 150  # tuned on clip_015 (rv_far_depth.md): sky leak 31% -> 7% of far pixels, legit far surface -4%
+SKY_BLUE_MIN: int = 150  # v1/v2 fixed guard level (tuned on clip_015); v3 keeps it as the floor of the adaptive level, and as the ``sky_b_min`` override
+SKY_GUARD_FRAC: float = 0.9  # v3 adaptive guard: B level = this x the p90 of B over the frame's own sky seeds (net sky in far cells) ...
+SKY_GUARD_MAX: int = 200  # ... clipped to [SKY_BLUE_MIN, SKY_GUARD_MAX]; a bright clear sky gives ~200, a dim/overcast sky gives less
+SKY_GUARD_DEFAULT: int = 190  # no seeds (< SKY_GUARD_MIN_SEEDS px): this level. Hazy far terrain (fog) is B 150..190, real sky is B >= 200
+SKY_GUARD_MIN_SEEDS: int = 300
 GROUND_MARGIN: float = 1.1
 NEAR_RING_M: float = 100.0  # a metric cell nearer than this is an occluder for the far fill (see near_margin_cells)
 NEAR_RING_MARGIN_CELLS: float = 1.0  # far fill keeps this many head cells away from near cells: far cells are coarse (10 px), so a far cell on
@@ -130,13 +134,16 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
                        out_hw: tuple[int, int], *, cam: CameraPose | None = None, far_to_cap: bool = FAR_DEFAULT,
                        far_thresh: float = 0.0, head_far_m: float = HEAD_FAR_CLASS_M,
                        rgb: np.ndarray | None = None, near_margin_cells: float = NEAR_RING_MARGIN_CELLS,
-                       near_ring_m: float = NEAR_RING_M, sky_dome_m: float | None = SKY_DOME_M) -> np.ndarray:
+                       near_ring_m: float = NEAR_RING_M, sky_dome_m: float | None = SKY_DOME_M,
+                       sky_b_min: float | None = None) -> np.ndarray:
     """``depth_hires`` head output (metres + far logit, e.g. 48x64) -> planar depth (out_hw) with NaN = no point.
 
     Default (``far_to_cap=False``) is the legacy rule: far cells, sky and metres >= ``LEGACY_FAR_M`` are NaN.
     ``rgb`` (optional, RGB uint8 at ``out_hw``) only matters with ``far_to_cap``: a far-filled pixel whose colour is
-    bright and not warm (B >= R, B > 150) is treated as sky (the net's sky mask is coarse, so far cells under a missed sky block
-    would otherwise draw sky at the far range). Metric (<= cap) pixels are never touched by it.
+    bright and not warm (B >= R, B > the guard level) is treated as sky (the net's sky mask is coarse, so far cells under a missed
+    sky block would otherwise draw sky at the far range). Metric (<= cap) pixels are never touched by it. The guard level is
+    adaptive per frame (v3): SKY_GUARD_FRAC x p90 of B over the frame's own sky seeds (net sky in far cells), clipped to
+    [SKY_BLUE_MIN, SKY_GUARD_MAX]; SKY_GUARD_DEFAULT without seeds; ``sky_b_min`` overrides it with a fixed level (v2 = 150).
     ``sky_dome_m`` (``far_to_cap`` only): sky pixels (the ``sky`` mask, plus far-filled pixels the colour guard calls sky) are
     drawn at this planar depth, a dome behind every far point, with their own camera colour; ``None`` = drop sky.
     ``near_margin_cells`` (``far_to_cap`` only): far pixels within this many head cells of a metric cell nearer than
@@ -171,7 +178,7 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
         if c.shape != tuple(out_hw) + (3,):
             raise ValueError(f"rgb {c.shape} != {tuple(out_hw)} + (3,)")
         r, b = c[..., 0].astype(np.int32), c[..., 2].astype(np.int32)
-        guard_sky = far_up & ~sk & (b - r >= SKY_BLUE_DELTA) & (b > SKY_BLUE_MIN)
+        guard_sky = far_up & ~sk & (b - r >= SKY_BLUE_DELTA) & (b > _guard_level(b, sk & far_up, sky_b_min))
         far_fill = far_up & ~guard_sky
     if near_margin_cells > 0:
         near_cell = cell_ok & ~cell_far & (d < float(near_ring_m))
@@ -186,6 +193,15 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     metric_px = _nearest_up(cell_ok & ~cell_far, out_hw)
     dome = np.float32(np.nan if sky_dome_m is None else sky_dome_m)
     return np.where(sky_px, np.where(metric_px, np.float32(np.nan), dome), out).astype(np.float32)
+
+
+def _guard_level(b: np.ndarray, seeds: np.ndarray, fixed: float | None) -> float:
+    """B level above which a bright non-warm far pixel is sky. Adaptive: the frame's own sky (net sky mask in far cells) sets it."""
+    if fixed is not None:
+        return float(fixed)
+    if int(seeds.sum()) < SKY_GUARD_MIN_SEEDS:
+        return float(SKY_GUARD_DEFAULT)
+    return float(np.clip(SKY_GUARD_FRAC * np.percentile(b[seeds], 90), SKY_BLUE_MIN, SKY_GUARD_MAX))
 
 
 def _nearest_up(a: np.ndarray, out_hw: tuple[int, int]) -> np.ndarray:

@@ -643,10 +643,14 @@ def test_row_gaps() -> None:
     pf = p.copy()
     pf[5:] = _chase_pts(chase, rows[5:], [480], 100.0)
     nb2 = _chain_nbr(len(rows), [i for i in range(len(rows) - 1)])
-    sc2 = D.render_far(pf, col, ft, chase, fade=False, **_kw(D.render_far, neighbours=nb2))
+    sc2 = D.render_far(pf, col, ft, chase, fade=False, **_kw(D.render_far, neighbours=nb2, bridge_gaps=False))
     mid = sc2.observed[rows[4] + 3:rows[5] - 2, 480]
     assert not mid.any(), f"depth edge (40 m -> 100 m between neighbouring rows): {int(mid.sum())} px of the gap were bridged"
     assert sc2.observed[rows[4], 480] and sc2.observed[rows[5], 480], "the source rows themselves are drawn"
+    # the disocclusion bridge (a soft, farther-side-coloured fade across a range step) never paints a depth edge as opaque surface
+    sc3 = D.render_far(pf, col, ft, chase, fade=False, **_kw(D.render_far, neighbours=nb2))
+    bridged = sc3.rgb[rows[4] + 3:rows[5] - 2, 480].astype(int)[sc3.observed[rows[4] + 3:rows[5] - 2, 480]]
+    assert (np.abs(bridged - col[0][None].astype(int)).max(axis=1) >= 15).all(), "a bridge across a depth step is faded, never an opaque copy of the surface"
 
     import cv2  # noqa: F401
 

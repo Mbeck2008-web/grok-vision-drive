@@ -103,6 +103,23 @@ def test_far_depth() -> None:
         o = D.hires_depth_source(d2, lg2, None, 300.0, HW, cam=cam, far_to_cap=flag)
         assert not np.isinf(o).any() and (o[np.isfinite(o)] > 0).all() and np.nanmax(o) <= (250.0 if flag else 120.0) + 1e-3
 
+    # F3b: optional colour guard: a bright blue-dominant far pixel is sky, a tan one is terrain; metric pixels untouched
+    d, lg = _head(30.0)
+    d[8:18, 20:44] = 3.0
+    lg[8:18, 20:44] = 5.0
+    rgb = np.zeros(HW + (3,), np.uint8)
+    rgb[...] = (200, 180, 150)  # tan
+    rgb[16:26, 40:64] = (150, 190, 235)  # blue sky colour in the left half of the far patch
+    g_on = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True, rgb=rgb)
+    g_none = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True)
+    assert np.isnan(g_on[20, 50]) and abs(g_on[26, 80] - 250.0) < 1e-3 and abs(g_none[20, 50] - 250.0) < 1e-3
+    assert np.array_equal(g_on[60:], g_none[60:], equal_nan=True), "colour guard touched pixels outside the far patch"
+    try:
+        D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True, rgb=rgb[:5])
+        raise AssertionError("bad rgb shape must raise")
+    except ValueError:
+        pass
+
     # F4: far cell below the horizon: ground cap, never under the road
     d, lg = _head(30.0)
     lg[34:46, 20:44] = 5.0  # output rows 68..92: well below the horizon

@@ -31,6 +31,8 @@ LEGACY_FAR_M: float = 120.0  # old net previews (rv_multicam_preview "v2": drop 
 HEAD_FAR_CLASS_M: float = 250.0  # == python.train.depth_hires.FAR_CLASS_M (pinned by test)
 NO_HIT_FRAC: float = 0.995  # a recorded pixel at the sensor far plane is "no hit": cap just inside it
 U16_CM_MAX_M: float = 655.35
+SKY_BLUE_DELTA: int = 0  # optional colour guard: a far-filled pixel with B - R >= 0 and B > SKY_BLUE_MIN is sky, not terrain
+SKY_BLUE_MIN: int = 150  # tuned on clip_015 (rv_far_depth.md): sky leak 31% -> 7% of far pixels, legit far surface -4%
 GROUND_MARGIN: float = 1.1
 
 __all__ = [
@@ -109,10 +111,14 @@ def far_to_cap(depth: np.ndarray, far: np.ndarray, sky: np.ndarray | None, cap_m
 
 def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarray | None, cam_far_m: float,
                        out_hw: tuple[int, int], *, cam: CameraPose | None = None, far_to_cap: bool = FAR_DEFAULT,
-                       far_thresh: float = 0.0, head_far_m: float = HEAD_FAR_CLASS_M) -> np.ndarray:
+                       far_thresh: float = 0.0, head_far_m: float = HEAD_FAR_CLASS_M,
+                       rgb: np.ndarray | None = None) -> np.ndarray:
     """``depth_hires`` head output (metres + far logit, e.g. 48x64) -> planar depth (out_hw) with NaN = no point.
 
     Default (``far_to_cap=False``) is the legacy rule: far cells, sky and metres >= ``LEGACY_FAR_M`` are NaN.
+    ``rgb`` (optional, RGB uint8 at ``out_hw``) only matters with ``far_to_cap``: a far-filled pixel whose colour is
+    bright and not warm (B >= R, B > 150) is treated as sky (the net's sky mask is coarse, so far cells under a missed sky block
+    would otherwise draw sky at the far range). Metric (<= cap) pixels are never touched by it.
     """
     d = np.asarray(depth_m, np.float64)
     lg = np.asarray(far_logit, np.float64)
@@ -136,7 +142,16 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
         return np.where(drop, np.nan, out).astype(np.float32)
     out = np.minimum(out, np.float32(cap))
     gcap = ground_range_cap(cam, out_hw) if cam is not None else None
-    out, _ = _far_to_cap(out, far_up, sk, cap, gcap)
+    far_fill = far_up
+    if rgb is not None:
+        c = np.asarray(rgb)
+        if c.shape != tuple(out_hw) + (3,):
+            raise ValueError(f"rgb {c.shape} != {tuple(out_hw)} + (3,)")
+        r, b = c[..., 0].astype(np.int32), c[..., 2].astype(np.int32)
+        far_fill = far_up & ~((b - r >= SKY_BLUE_DELTA) & (b > SKY_BLUE_MIN))
+    out, drawn = _far_to_cap(out, far_fill, sk, cap, gcap)
+    if rgb is not None:
+        out = np.where(far_up & ~drawn & ~sk, np.nan, out)  # a far cell that failed the guard is not drawn at all
     return np.where(sk | bad_up, np.nan, out).astype(np.float32)
 
 

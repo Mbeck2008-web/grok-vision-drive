@@ -395,6 +395,130 @@ def test_preview_driver() -> None:
     print("test_rv_far_depth: driver OK")
 
 
+# ---------------------------------------------------------------------------------------------------------------- v3
+SKY = (140, 190, 250)  # a clear-sky colour (B well above any guard)
+HEAD_HW = (480, 640)  # 10-px head cells (48 x 64)
+
+
+def test_pixel_sky() -> None:
+    """V3-1 pixel-level sky: a sky-masked pixel in a metric cell gets the dome iff its own colour is sky (next to real sky);
+    everything else in the coarse block keeps the head's metric surface. No hole, and no near surface thrown to the dome."""
+    cam = camera_from_angles("main", (0.0, 1.2, 1.26), 0.0, -2.0, 34.0, 640, 480, near_m=0.05, far_m=1e6)
+    d = np.full((48, 64), 30.0, np.float32)
+    lg = np.full((48, 64), -6.0, np.float32)
+    lg[:24] = 6.0  # rows 0..239 are far-class sky
+    rgb = np.empty(HEAD_HW + (3,), np.uint8)
+    rgb[:] = (120, 90, 60)  # brown surface
+    rgb[:245] = SKY  # the true sky/surface edge is at row 245, inside the metric cell row 24 (px 240..249)
+    # a bright-blue wall deep inside the metric area, under a coarse sky block but far from any far cell
+    rgb[400:440, 100:200] = SKY
+    sky = np.zeros(HEAD_HW, bool)
+    sky[:260] = True  # the net's coarse mask over-extends 15 px below the edge
+    sky[400:440, 100:200] = True
+    on = D.hires_depth_source(d, lg, sky, 800.0, HEAD_HW, cam=cam, far_to_cap=True, rgb=rgb)
+    dome = lambda a: np.isfinite(a) & (a >= 0.9 * D.SKY_DOME_M)  # noqa: E731
+    edge = on[240:245, 20:620]  # sky-coloured pixels in the metric cell: they are sky
+    assert dome(edge).mean() > 0.95, f"sky pixels in a metric cell must reach the dome, got {dome(edge).mean():.2f}"
+    surf = on[252:259, 20:620]  # brown pixels under the coarse block: the head's metric surface, not a hole, not the dome
+    assert np.isfinite(surf).all() and not dome(surf).any() and (np.abs(surf - 30.0) < 6.0).all(), "surface under a coarse sky block must keep its metric depth"
+    wall = on[405:435, 110:190]
+    assert np.isfinite(wall).all() and not dome(wall).any() and (np.abs(wall - 30.0) < 1.0).all(), "a sky-coloured near wall far from real sky must not be thrown onto the dome"
+    print("test_rv_far_depth: pixel sky OK")
+
+
+def _chase_pts(chase, rows, cols, depth: float):
+    """World points on the chase camera's pixel rays at planar depth ``depth`` for rows x cols (pixel centres)."""
+    rot = chase.rotation_matrix()
+    v, u = np.meshgrid(np.asarray(rows), np.asarray(cols), indexing="ij")
+    xn, yn = (u.ravel() + 0.5 - chase.cx) / chase.fx, -(v.ravel() + 0.5 - chase.cy) / chase.fy
+    dirs = xn[:, None] * rot[:, 0][None] + yn[:, None] * rot[:, 1][None] + rot[:, 2][None]
+    return np.asarray(chase.pos)[None] + depth * dirs
+
+
+def test_gap_close() -> None:
+    """V3-2 dome <-> ground band: unobserved pixels between the dome and the terrain below it are closed with the far ring's colour
+    (backdrop at dome depth); the dome continues up to the frame top; nothing is invented below the ground or above bare terrain."""
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    rows_dome, cols_all = np.arange(20, 80), np.arange(0, 960)
+    rows_ter, cols_ter = np.arange(160, 300), np.arange(150, 800)
+    p_dome = _chase_pts(chase, rows_dome, cols_all, D.SKY_DOME_M)
+    p_ter = _chase_pts(chase, rows_ter, cols_ter, 60.0)
+    pts = np.vstack([p_dome, p_ter])
+    cols = np.vstack([np.tile(np.array(SKY, np.uint8), (len(p_dome), 1)), np.tile(np.array([200, 170, 120], np.uint8), (len(p_ter), 1))])
+    foot = np.concatenate([np.full(len(p_dome), 2.0 * D.SKY_DOME_M / chase.fy), np.full(len(p_ter), 2.0 * 60.0 / chase.fy)])
+    sc = D.render_far(pts, cols, foot, chase)
+    assert sc.observed[25:75, 20:940].all(), "precondition: the dome itself is drawn"
+    band = sc.observed[90:150, 200:760]
+    assert band.all(), f"{int((~band).sum())} of {band.size} px empty between dome and terrain"
+    assert (sc.rgb[90:150, 200:760].max(2) > 40).all(), "closed band must not be black"
+    assert (sc.depth_m[90:150, 200:760] >= 0.9 * D.SKY_DOME_M).all(), "closed band is backdrop (dome depth)"
+    assert sc.observed[0:15, 100:900].all(), "the dome continues up to the top of the frame"
+    assert not sc.observed[420:540, 200:760].any(), "nothing is invented below the ground"
+    # terrain with no dome above is not a sky gap: columns 0..59 have terrain only (the dome points above are not in those columns)
+    cols_nodome = np.arange(0, 60)
+    p2 = _chase_pts(chase, np.arange(160, 300), cols_nodome, 60.0)
+    sc2 = D.render_far(p2, np.tile(np.array([200, 170, 120], np.uint8), (len(p2), 1)), np.full(len(p2), 2.0 * 60.0 / chase.fy), chase)
+    assert not sc2.observed[0:150, 0:60].any(), "no dome above bare terrain: nothing invented"
+    print("test_rv_far_depth: gap close OK")
+
+
+def test_fade_v3() -> None:
+    """V3-3 fade: alpha ~0 on the camera -> ego ray, a wide soft falloff, 1 at the cone edge; lead car (low) stays opaque."""
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    c = np.asarray(chase.pos)
+    tgt = np.asarray(D.FADE_TARGETS[2])  # the 25 m road target
+    u = (tgt - c) / np.linalg.norm(tgt - c)
+    mid = c + 0.5 * (tgt - c)
+    assert mid[2] >= D.FADE_MIN_HEIGHT_M
+    side = np.cross(u, [1.0, 0.0, 0.0])
+    side /= np.linalg.norm(side)
+    at = lambda off: float(D.occluder_alpha((mid + side * off)[None], chase, targets=(tgt,))[0])  # noqa: E731
+    assert at(0.0) <= 0.05, f"on the ray alpha must be ~0, got {at(0.0):.3f}"
+    assert at(1.0) < 0.35, f"1 m off the ray is still mostly faded, got {at(1.0):.3f}"
+    assert 0.2 < at(2.6) < 0.9, f"wide soft falloff: 2.6 m off the ray alpha {at(2.6):.3f}"
+    assert at(8.0) == 1.0
+    sweep = np.array([at(x) for x in np.linspace(0.0, 6.0, 121)])
+    assert (np.diff(sweep) >= -1e-6).all() and np.abs(np.diff(sweep)).max() < 0.06, "monotone and smooth"
+    car = np.array([[0.0, 23.0, 1.2]])
+    assert float(D.occluder_alpha(car, chase)[0]) == 1.0, "lead car stays opaque"
+    # a faded occluder on the ray leaves (almost) only what is behind it
+    red, green = np.array([[255, 0, 0]], np.uint8), np.array([[0, 255, 0]], np.uint8)
+    behind = tgt + 0.5 * u
+    r = D.render_far(np.vstack([mid, behind]), np.vstack([red, green]), np.array([1.5, 1.5]), chase, limit_foot=False)
+    rot = chase.rotation_matrix().T @ (tgt - c)
+    u0, v0 = int(chase.cx + chase.fx * rot[0] / rot[2]), int(chase.cy - chase.fy * rot[1] / rot[2])
+    assert r.rgb[v0, u0][0] <= 20 and r.rgb[v0, u0][1] >= 230, f"occluder on the ray must be ~invisible, got {r.rgb[v0, u0]}"
+    print("test_rv_far_depth: fade v3 OK")
+
+
+def test_fog_guard() -> None:
+    """V3-4 adaptive sky guard: hazy terrain (B=170) in a bright-sky frame is far surface, not sky; the same B in a dim-sky frame is sky."""
+    cam = camera_from_angles("main", (0.0, 1.2, 1.26), 0.0, -2.0, 34.0, 640, 480, near_m=0.05, far_m=1e6)
+    d = np.full((48, 64), 30.0, np.float32)
+    lg = np.full((48, 64), 6.0, np.float32)  # the whole head is far-class
+    far_hw = (480, 640)
+
+    def frame(sky_rgb, haze_rgb):
+        rgb = np.empty(far_hw + (3,), np.uint8)
+        rgb[:] = sky_rgb
+        rgb[300:420, 100:540] = haze_rgb  # far terrain the net did NOT mask as sky
+        sky = np.zeros(far_hw, bool)
+        sky[:300] = True  # the net's sky mask: 300 rows of seeds
+        return D.hires_depth_source(d, lg, sky, 800.0, far_hw, cam=cam, far_to_cap=True, rgb=rgb)
+
+    bright = frame((140, 190, 250), (150, 160, 170))
+    hz = bright[320:400, 120:520]
+    assert np.isfinite(hz).all() and (hz < 0.9 * D.SKY_DOME_M).all(), "hazy far terrain in a bright-sky frame must be drawn at the far range, not on the dome"
+    dim = frame((120, 150, 175), (150, 160, 170))
+    hz2 = dim[320:400, 120:520]
+    assert np.isfinite(hz2).all() and (hz2 >= 0.9 * D.SKY_DOME_M).all(), "in a dim-sky frame the same colour is sky: dome"
+    print("test_rv_far_depth: fog guard OK")
+
+
 def main() -> None:
     test_far_depth()
     test_near_ring()
@@ -402,6 +526,10 @@ def main() -> None:
     test_occluder_fade()
     test_t060_tunnel()
     test_preview_driver()
+    test_pixel_sky()
+    test_gap_close()
+    test_fade_v3()
+    test_fog_guard()
     print("test_rv_far_depth: OK")
 
 

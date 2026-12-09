@@ -55,6 +55,11 @@ def kept_depth_decoded(blob, cid):
     kept = np.unpackbits(cb["kmask"], count=h * w).reshape(h, w).astype(bool)
     return kept, HY._dec_depth_q("u24cm" if int(cb["mode"][0]) == 1 else "u16esc", cb)
 
+def decoded_escapes(blob):
+    """Escape count from the DECODER'S output, with the literal u16 maximum of 65535 cm: number of decoded points deeper than 655.35 m.
+    Independent of the encoder's own threshold code (the module ships no escape-count helper)."""
+    return int((np.rint(HY.decode(blob)["depth"] * 100.0) > 65535).sum())
+
 # ---------------- Q: off-grid quantization, two spec lines ----------------
 print("rounding = numpy.rint (round-half-to-EVEN)")
 for cid, cam in CAMS.items():
@@ -94,7 +99,7 @@ for label, delta in (("kept/8 - 1", -1), ("kept/8", 0), ("kept/8 + 1", 1)):
     b = HY.encode(items)
     buf = io.BytesIO(); pickle.dump(b, buf); buf.seek(0); b2 = pickle.load(buf)
     mode = int(b2["cams"]["main"]["mode"][0])
-    esc = HY._esc_count(HY._kept_data(items[0][1], None)[4])
+    esc = decoded_escapes(b)
     exp = 1 if esc * 8 > nk else 0
     check(f"T {label}: escapes={esc} kept/8={nk/8:.2f} mode after serialize={'u24cm' if mode else 'u16esc'} expected {'u24cm' if exp else 'u16esc'}", mode == exp)
     check(f"T {label}: mode is 1-byte uint8", b2["cams"]["main"]["mode"].dtype == np.uint8 and b2["cams"]["main"]["mode"].size == 1)
@@ -349,7 +354,7 @@ for label, delta, exp_mode in (("kept/8 - 1", -1, 0), ("exactly kept/8", 0, 0), 
     it3 = [("main", frame(cam, d3, km), None)]
     b = HY.encode(it3)
     b2 = pickle.loads(pickle.dumps(b))
-    esc = HY._esc_count(HY._kept_data(it3[0][1], None)[4])
+    esc = decoded_escapes(b)
     mode = int(b2["cams"]["main"]["mode"][0])
     check(f"B threshold {label} (kept={nk2} divisible by 8, escapes={esc}, 8*esc={8*esc}): mode {'u24cm' if mode else 'u16esc'} expected {'u24cm' if exp_mode else 'u16esc'}",
           esc == k and mode == exp_mode)
@@ -455,6 +460,21 @@ def r_cm(o, n):
 def r_mode(cb):
     return int(cb["mode"][0])
 
+def r_esc(cb, k):
+    """escape arrays as lists; a codec that has no escape arrays for this frame reports None (a FAIL, never a traceback)"""
+    return cb[k].tolist() if k in cb else None
+
+def r_size(cb, k):
+    return cb[k].size if k in cb else None
+
+def r_safe(rid, fn):
+    """call fn; an exception becomes a FAIL line and None (never aborts the file with a traceback)"""
+    try:
+        return fn()
+    except Exception as ex:
+        check(f"{rid}: unexpected exception {type(ex).__name__}: {ex}", False)
+        return None
+
 # R1: u16 field / escape edge. 327.68 m = 2^15 cm is the int16 sign edge; 655.35 m = 65535 cm is the last u16 value.
 cb, o = r_run("R1", [327.67, 327.68, 655.34, 655.35, 655.36, 655.37])
 if cb is not None:
@@ -463,8 +483,8 @@ if cb is not None:
     check("R1 u16 edge: stored u16 field [32767, 32768, 65534, 65535, 65535, 65535] (escapes clamp to 65535)",
           cb["depth"][:6].tolist() == [32767, 32768, 65534, 65535, 65535, 65535], f"{cb['depth'][:6].tolist()}")
     check("R1 u16 edge: escapes are exactly pixels 4,5 = 65536, 65537 cm (65535 cm is NOT an escape), uint32 idx and val",
-          cb["esc_idx"].tolist() == [4, 5] and cb["esc_val"].tolist() == [65536, 65537]
-          and cb["esc_idx"].dtype == np.uint32 and cb["esc_val"].dtype == np.uint32, f"idx={cb['esc_idx'].tolist()} val={cb['esc_val'].tolist()}")
+          r_esc(cb, "esc_idx") == [4, 5] and r_esc(cb, "esc_val") == [65536, 65537]
+          and "esc_idx" in cb and cb["esc_idx"].dtype == np.uint32 and cb["esc_val"].dtype == np.uint32, f"idx={r_esc(cb, 'esc_idx')} val={r_esc(cb, 'esc_val')}")
     check("R1 u16 edge: decoded depth cm == [32767, 32768, 65534, 65535, 65536, 65537] exactly",
           r_cm(o, 6) == [32767, 32768, 65534, 65535, 65536, 65537], f"{r_cm(o, 6)}")
     check("R1 u16 edge: decoded depth never negative and f64", bool((o["depth"] > 0).all()) and o["depth"].dtype == np.float64)
@@ -473,7 +493,7 @@ if cb is not None:
 cb, o = r_run("R1b", [655.35, 655.35, 655.35])
 if cb is not None:
     check("R1b three depths at exactly 65535 cm: mode u16esc, empty escape list",
-          r_mode(cb) == 0 and cb["esc_idx"].size == 0 and cb["esc_val"].size == 0, f"mode={r_mode(cb)} esc={cb['esc_idx'].tolist()}")
+          r_mode(cb) == 0 and r_size(cb, "esc_idx") == 0 and r_size(cb, "esc_val") == 0, f"mode={r_mode(cb)} esc={r_esc(cb, 'esc_idx')}")
     check("R1b three depths at exactly 65535 cm: stored u16 [65535]*3 and decoded exactly 65535 cm",
           cb["depth"][:3].tolist() == [65535] * 3 and r_cm(o, 3) == [65535] * 3, f"{cb['depth'][:3].tolist()} {r_cm(o, 3)}")
 
@@ -489,8 +509,8 @@ if cb is not None:
 cb, o = r_run("R1d", [655.36])
 if cb is not None:
     check("R1d single 65536 cm: u16esc, escape [0] -> 65536, decoded exactly 65536 cm (no wrap to 0)",
-          r_mode(cb) == 0 and cb["esc_idx"].tolist() == [0] and cb["esc_val"].tolist() == [65536] and r_cm(o, 1) == [65536],
-          f"mode={r_mode(cb)} esc={cb['esc_idx'].tolist()}/{cb['esc_val'].tolist()} dec={r_cm(o, 1)}")
+          r_mode(cb) == 0 and r_esc(cb, "esc_idx") == [0] and r_esc(cb, "esc_val") == [65536] and r_cm(o, 1) == [65536],
+          f"mode={r_mode(cb)} esc={r_esc(cb, 'esc_idx')}/{r_esc(cb, 'esc_val')} dec={r_cm(o, 1)}")
 
 # R2: u24 range edge. max exactly 2^24-1 cm = 167,772.15 m must stay u24cm and decode exactly
 cb, o = r_run("R2", [167772.15, 167772.15, 167772.15])
@@ -503,16 +523,16 @@ if cb is not None:
 cb, o = r_run("R2b", [167772.16, 167772.16, 167772.16])
 if cb is not None:
     check("R2b three depths at exactly 16,777,216 cm: falls back to u16esc with escapes [16777216]*3",
-          r_mode(cb) == 0 and cb["esc_idx"].tolist() == [0, 1, 2] and cb["esc_val"].tolist() == [16777216] * 3,
-          f"mode={r_mode(cb)} esc={cb['esc_idx'].tolist()}/{cb['esc_val'].tolist()}")
+          r_mode(cb) == 0 and r_esc(cb, "esc_idx") == [0, 1, 2] and r_esc(cb, "esc_val") == [16777216] * 3,
+          f"mode={r_mode(cb)} esc={r_esc(cb, 'esc_idx')}/{r_esc(cb, 'esc_val')}")
     check("R2b three depths at exactly 16,777,216 cm: decoded exactly 16777216 cm (not 0)", r_cm(o, 3) == [16777216] * 3, f"{r_cm(o, 3)}")
 
 # R2c: one value past the u24 range among u24-range values: the whole camera-frame falls back to u16esc
 cb, o = r_run("R2c", [167772.15, 167772.15, 167772.16])
 if cb is not None:
     check("R2c depths 16777215, 16777215, 16777216 cm: u16esc, escapes [16777215, 16777215, 16777216], exact decode",
-          r_mode(cb) == 0 and cb["esc_val"].tolist() == [16777215, 16777215, 16777216] and r_cm(o, 3) == [16777215, 16777215, 16777216],
-          f"mode={r_mode(cb)} esc={cb['esc_val'].tolist()} dec={r_cm(o, 3)}")
+          r_mode(cb) == 0 and r_esc(cb, "esc_val") == [16777215, 16777215, 16777216] and r_cm(o, 3) == [16777215, 16777215, 16777216],
+          f"mode={r_mode(cb)} esc={r_esc(cb, 'esc_val')} dec={r_cm(o, 3)}")
 
 # R3: refusal guards (literal exception types and messages)
 def r_raises(exc, fn):
@@ -533,12 +553,12 @@ ex = r_raises(HY.UnstorableDepth, lambda: HY._enc_depth_q("u16esc", np.array([42
 check("R3 _enc_depth_q(u16esc, [2^32 cm]) raises UnstorableDepth (u32-cm escape cannot hold it)", isinstance(ex, HY.UnstorableDepth), f"got {ex!r}")
 ex = r_raises(HY.UnstorableDepth, lambda: HY._enc_depth_q("u24cm", np.array([16777216], np.int64)))
 check("R3 _enc_depth_q(u24cm, [2^24 cm]) raises UnstorableDepth", isinstance(ex, HY.UnstorableDepth), f"got {ex!r}")
-r = HY._enc_depth_q("u16esc", np.array([1, 4294967295], np.int64))
+r = r_safe("R3 u32 max", lambda: HY._enc_depth_q("u16esc", np.array([1, 4294967295], np.int64)))
 check("R3 _enc_depth_q(u16esc, [1, 2^32-1 cm]) accepts the u32 max: u16 [1, 65535], escape [1] -> 4294967295",
-      r["depth"].tolist() == [1, 65535] and r["esc_idx"].tolist() == [1] and r["esc_val"].tolist() == [4294967295], f"{r}")
-r = HY._enc_depth_q("u24cm", np.array([16777215, 1], np.int64))
+      r is not None and r["depth"].tolist() == [1, 65535] and r["esc_idx"].tolist() == [1] and r["esc_val"].tolist() == [4294967295], f"{r}")
+r = r_safe("R3 u24 max", lambda: HY._enc_depth_q("u24cm", np.array([16777215, 1], np.int64)))
 check("R3 _enc_depth_q(u24cm, [2^24-1, 1]) accepts the u24 max: bytes [[255,255,255],[1,0,0]]",
-      r["depth"].tolist() == [[255, 255, 255], [1, 0, 0]], f"{r}")
+      r is not None and r["depth"].tolist() == [[255, 255, 255], [1, 0, 0]], f"{r}")
 ex = r_raises(ValueError, lambda: HY._enc_depth_q("bogus", np.array([1], np.int64)))
 check("R3 _enc_depth_q(unknown codec) raises ValueError", isinstance(ex, ValueError), f"got {ex!r}")
 

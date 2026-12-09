@@ -86,10 +86,6 @@ def reference(items):
     return _assemble(parts, None)   # empty frame -> pts (0,3), no exception
 
 
-def blob_nbytes(b) -> int:
-    return sum(a.nbytes for cb in b["cams"].values() for a in cb.values() if isinstance(a, np.ndarray))
-
-
 def _assemble(parts, order):
     out = {k: [] for k in ("pts", "cols", "foot", "labels", "cam_index", "depth")}
     for cid, d in parts:
@@ -151,14 +147,6 @@ def quantize_cm(dep):
     q = _qcm_raw(dep)
     return q.astype(np.int64)
 
-def quantize_depth_m(dep):
-    """Quantized depth in metres as f64 (integer cm / 100 is exact in f64 up to 2^53 cm)."""
-    return quantize_cm(dep).astype(np.float64) / 100.0
-
-def _esc_count(dep):
-    """escapes = kept points whose QUANTIZED depth exceeds the u16 cm range (65535 cm). Off-grid is no longer an escape."""
-    return int((quantize_cm(dep) > U16_MAX).sum())
-
 def _enc_depth_q(codec, qcm):
     """Encode already-quantized integer-cm depths (spec a). Escapes are u32 cm on the same rint grid (4 B, exact to 42,949,672.95 m)."""
     if qcm.size and int(qcm.max()) > U32_CM_MAX:
@@ -184,12 +172,6 @@ def _dec_depth_q(codec, cb):
             d[cb["esc_idx"]] = cb["esc_val"].astype(np.float64) / 100.0
         return d
     raise ValueError(codec)
-
-def decoded_depth_cm(blob, cid):
-    """Integer-cm depth of the kept pixels of one camera, in raster order (int64)."""
-    cb = blob["cams"][cid]
-    codec = "u24cm" if int(cb["mode"][0]) == 1 else "u16esc"
-    return np.rint(_dec_depth_q(codec, cb) * 100.0).astype(np.int64)
 
 def enc_pixlean_u16hyb(items):
     """SPEC (a) + FINAL FOOT RULING (default path):

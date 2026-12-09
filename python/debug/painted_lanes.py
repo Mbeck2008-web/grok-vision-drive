@@ -23,6 +23,21 @@ guess.
 Paint more than ``Z_MAX_M`` above or below the car (a bridge deck, an
 underpass) and paint running more than ``HEADING_MAX_DEG`` off the car's
 heading (stop lines, crosswalk stripes) is ignored.
+
+Stop-line bars (``stop_lines_ahead``) are the painted segments that cross
+the ego centreline x=0 nearly perpendicular to the heading. Each bar is
+``{src, valid, y_m, x0, x1, xa, ya, xb, yb, slope, skew_deg, z, dz}``: ``y_m``
+is where the segment crosses x=0; ``(xa, ya)-(xb, yb)`` are the segment's own
+endpoints and ``slope`` its dy/dx, so y anywhere along it is exact (a bar is
+not a flat full-width rectangle); ``z`` is the decal's world height at the x=0
+crossing and ``dz`` that height minus the car's (the bar lies on the decal,
+not on the car's plane). Segments more than ``STOP_BAR_MAX_SKEW_DEG`` off
+perpendicular (curved or diagonal junction guides) are mask rows, not bars.
+
+Crosswalks are not labelled: ``crossing_white`` / ``crossing_yellow`` are not
+in ``LANE_LINE_MATERIALS``, so a zebra never becomes a lane line, a stop bar or
+a mask row. That gap is deliberate and tested (test_stopline_labels), not an
+unproven path.
 """
 
 from __future__ import annotations
@@ -145,10 +160,34 @@ def load_painted_decals(map_name: str, roads_dir: Path | str | None = None) -> l
     return []
 
 
-class PaintedLanes:
-    """Grid of painted segments for one map."""
+def load_lane_ribbons(map_name: str, roads_dir: Path | str | None = None) -> list[dict[str, Any]]:
+    """Lane ribbons of the map (``road_network`` of ``<roads_dir>/<map>.json.gz``): ``{"id", "left", "right", "middle"}``,
+    each an xyz list. Empty when the file is missing; stop bars then keep their painted ends."""
+    if roads_dir is None:
+        return []
+    path = Path(roads_dir) / f"{map_name}.json.gz"
+    if not path.is_file():
+        return []
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
+        net = json.load(fh).get("road_network") or {}
+    out = []
+    for k, rn in net.items():
+        ed = rn.get("edges") or []
+        if len(ed) >= 2:
+            out.append({"id": str(k), "left": [e["left"][:3] for e in ed], "right": [e["right"][:3] for e in ed],
+                        "middle": [e["middle"][:3] for e in ed]})
+    return out
 
-    def __init__(self, decals: Iterable[dict[str, Any]]) -> None:
+
+class PaintedLanes:
+    """Grid of painted segments for one map. ``lanes`` (optional, ``load_lane_ribbons``): lets a stop bar be held to
+    its own approach lane (see ``StopBarMap._clip_to_lane``); without it bars keep the painted ends."""
+
+    def __init__(self, decals: Iterable[dict[str, Any]], *, lanes: Iterable[dict[str, Any]] | None = None, _stop_only: bool = False) -> None:
+        decals = list(decals)
+        self._decals = decals
+        self._lanes = list(lanes) if lanes is not None else None
+        self._stop_map: StopBarMap | None = None
         segs = []
         for d in decals:
             nodes = d.get("nodes")
@@ -162,6 +201,12 @@ class PaintedLanes:
         for j, (x, y) in enumerate(mid):
             grid[(int(x // _CELL), int(y // _CELL))].append(j)
         self.grid = {k: np.asarray(v) for k, v in grid.items()}
+        # Stop bars come only from solid white paint (STOP_BAR_MATERIALS); a dashed, yellow or
+        # reflector stroke across the road is a lane line of the cross street or a curve, never a stop
+        # line (gvd-audits/pass3 P3-06), so it can only be a mask.
+        self._stop = self if _stop_only else PaintedLanes(
+            [d for d in decals if str(d.get("material") or "").strip().lower() in STOP_BAR_MATERIALS], _stop_only=True,
+        )
 
     def __bool__(self) -> bool:
         return len(self.segs) > 0
@@ -311,12 +356,34 @@ class PaintedLanes:
         """Near-perpendicular paint in the ego corridor, labelled ``src=stop_line``.
 
         Parallel lane paint is unchanged: this uses a complementary heading
-        window and never writes ``lane_gt``.
+        window and never writes ``lane_gt``. Segments skewed more than
+        ``STOP_BAR_MAX_SKEW_DEG`` go to ``masked_cross_paint`` instead.
         """
-        frame = self._frame(
+        if not self._stop:
+            return []
+        frame = self._stop._frame(
             pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
         )
-        return _bars_from_frame(frame, src="stop_line", valid=True)
+        bars = _bars_from_frame(frame, src="stop_line", valid=True)
+        legacy = self._with_z([b for b in bars if b["skew_deg"] <= STOP_BAR_MAX_SKEW_DEG], pos, direction)
+        # Michael frames f1-f6 (#297 r5): a stroke that is a junction-box edge, part of a repeated pattern, or inside
+        # the box is never a bar; a stop-paint decal with approach evidence is emitted whole, at its painted angle,
+        # clipped to the inbound lanes, for every approach in view (not only where it crosses x=0).
+        smap = self.stop_bar_map()
+        kept = []
+        for bar in legacy:
+            k = smap.decal_at_crossing(pos, direction, float(bar["y_m"]))
+            if k is None or smap.status.get(k) == "ego_cross":
+                bar["evidence"] = "ego_cross"  # the legacy rule: crosses x=0 within STOP_BAR_MAX_SKEW_DEG of square
+                bar["decal"] = k
+                kept.append(bar)
+        return sorted(kept + smap.bars_in_view(pos, direction, z_max_m, exclude=kept), key=lambda b: b["y_m"])
+
+    def stop_bar_map(self) -> "StopBarMap":
+        """World-frame stop-bar analysis of this map's stop paint (built once, on first use)."""
+        if getattr(self, "_stop_map", None) is None:
+            self._stop_map = StopBarMap(self._decals, lanes=getattr(self, "_lanes", None))
+        return self._stop_map
 
     def masked_cross_paint(
         self,
@@ -325,7 +392,8 @@ class PaintedLanes:
         *,
         z_max_m: float | None = Z_MAX_M,
     ) -> list[dict[str, Any]]:
-        """Paint steeper than a lane line but shallower than a stop bar."""
+        """Paint steeper than a lane line but not a stop bar: 45-60 deg off the
+        heading, or a >=60 deg segment skewed past ``STOP_BAR_MAX_SKEW_DEG``."""
         frame = self._frame(
             pos,
             direction,
@@ -333,7 +401,59 @@ class PaintedLanes:
             heading_max_deg=STOP_LINE_MIN_DEG - 1e-3,
             heading_min_deg=HEADING_MAX_DEG + 1e-3,
         )
-        return _bars_from_frame(frame, src="mask", valid=False)
+        rows = _bars_from_frame(frame, src="mask", valid=False)
+        steep = self._frame(
+            pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
+        )
+        stop_frame = self._stop._frame(
+            pos, direction, z_max_m, heading_max_deg=None, heading_min_deg=STOP_LINE_MIN_DEG,
+        ) if self._stop else None
+        stop_keys = {_bar_key(b) for b in _bars_from_frame(stop_frame, src="mask", valid=False)}
+        for bar in _bars_from_frame(steep, src="mask", valid=False):
+            # Skewed past a stop bar, or not stop-bar paint (dashed / yellow / reflectors): no loss.
+            if bar["skew_deg"] > STOP_BAR_MAX_SKEW_DEG or _bar_key(bar) not in stop_keys:
+                rows.append(bar)
+        bars = [b for b in self.stop_lines_ahead(pos, direction, z_max_m=z_max_m) if b.get("evidence") != "ego_cross"]
+        rows = [r for r in rows if not any(_on_bar(r, b) for b in bars)]  # the stroke is a labelled bar, not a mask
+        rows.sort(key=lambda r: r["y_m"])
+        return self._with_z(rows, pos, direction)
+
+    def _with_z(self, bars: list[dict[str, Any]], pos: Any, direction: Any) -> list[dict[str, Any]]:
+        """Attach the decal height at each bar's x=0 crossing (``z``) and ``dz`` to the car.
+
+        The crossing's world xy is looked up in the painted segments; of the segments within
+        ``BAR_Z_MATCH_M`` the one nearest the car's height wins (a stacked deck never outranks
+        the car's own). None when no segment matches or the pose has no z.
+        """
+        if not bars:
+            return bars
+        f = np.asarray([float(direction[0]), float(direction[1])])
+        f /= max(float(np.hypot(*f)), 1e-9)
+        p0 = np.asarray([float(pos[0]), float(pos[1])])
+        car_z = float(pos[2]) if len(pos) >= 3 and pos[2] is not None else None
+        for bar in bars:
+            w = p0 + float(bar["y_m"]) * f
+            cx, cy = int(w[0] // _CELL), int(w[1] // _CELL)
+            idx = [self.grid[(cx + a, cy + b)] for a in (-1, 0, 1) for b in (-1, 0, 1) if (cx + a, cy + b) in self.grid]
+            z = None
+            if idx:
+                s = self.segs[np.concatenate(idx)]
+                a, d = s[:, :2], s[:, 3:5] - s[:, :2]
+                den = np.maximum((d * d).sum(1), 1e-12)
+                t = np.clip(((w - a) * d).sum(1) / den, 0.0, 1.0)
+                q = a + d * t[:, None]
+                dist = np.hypot(*(q - w).T)
+                zz = s[:, 2] + (s[:, 5] - s[:, 2]) * t
+                ok = dist <= BAR_Z_MATCH_M
+                if ok.any():
+                    # The bar's own segment (nearest in plan) gives its z; only segments at the same plan
+                    # point (identical-plan stacked decks) fall back to the one nearest the car's height.
+                    ok &= dist <= float(dist[ok].min()) + BAR_Z_SAME_PLAN_M
+                    cand = zz[ok]
+                    z = float(cand[np.argmin(np.abs(cand - car_z))] if car_z is not None else cand[np.argmin(dist[ok])])
+            bar["z"] = z
+            bar["dz"] = None if z is None or car_z is None else z - car_z
+        return bars
 
 
 # SWITCH_MARGIN_M is a lateral lane-switch hysteresis margin, not a forward
@@ -581,6 +701,27 @@ def paint_heading_role(angle_deg: float) -> str:
     return "mask"
 
 
+# A stop bar runs across the car. A >=STOP_LINE_MIN_DEG segment that is still more than this off
+# perpendicular is a curved or diagonal junction guide / turn line (gvd-audits/pr297 issue03: 27 deg
+# strokes at f230), and flattening it to one y puts the label metres off the paint away from x=0.
+STOP_BAR_MAX_SKEW_DEG = 20.0
+# Crossings of x=0 closer than this are the same paint (adjacent spline pieces sharing an endpoint,
+# duplicated decals). Wider gaps are separate strokes and are never averaged together.
+BAR_DUP_M = 0.05
+# A painted segment within this of a bar's x=0 crossing gives the bar its height (decal width ~0.2 m).
+BAR_Z_MATCH_M = 0.3
+# Spline pieces of one painted stroke are chained into the whole bar while each next piece shares the
+# previous piece's end point and runs within this of the crossing piece's direction (a straight 3+-node
+# DecalRoad is one bar, not its 0.75 m middle piece; a curving stroke stops where it bends).
+BAR_CHAIN_DEG = 5.0
+# The only paint a stop line is drawn with (solid white). See PaintedLanes.__init__.
+STOP_BAR_MATERIALS = frozenset({"line_white", "m_line_white"})
+# Plan distance under which two candidate segments count as the same place for the z lookup: within
+# it the one nearest the car's height wins (identical-plan stacked decks), otherwise the bar's own
+# segment (nearest in plan) gives its z.
+BAR_Z_SAME_PLAN_M = 0.01
+
+
 def _bars_from_frame(
     frame: tuple | None,
     *,
@@ -592,8 +733,13 @@ def _bars_from_frame(
     if frame is None:
         return []
     _p0, _f, _r, ax, ay, bx, by = frame
+    pieces = list(zip(ax.tolist(), ay.tolist(), bx.tolist(), by.tolist()))
+    ends: dict[tuple[float, float], list[int]] = defaultdict(list)
+    for j, (px0, py0, px1, py1) in enumerate(pieces):
+        ends[(round(px0, 6), round(py0, 6))].append(j)
+        ends[(round(px1, 6), round(py1, 6))].append(j)
     out: list[dict[str, Any]] = []
-    for x0, y0, x1, y1 in zip(ax.tolist(), ay.tolist(), bx.tolist(), by.tolist()):
+    for i, (x0, y0, x1, y1) in enumerate(pieces):
         x0, y0, x1, y1 = float(x0), float(y0), float(x1), float(y1)
         # Keep only strokes that cross the ego centerline (x=0). Same-side
         # curved or corner lane paint is not a stop bar, even when the local
@@ -607,25 +753,87 @@ def _bars_from_frame(
             y = y0 + t * (y1 - y0)
         if y < y_min or y > y_max:
             continue
+        if x1 < x0:
+            x0, y0, x1, y1 = x1, y1, x0, y0
+        x0, y0, x1, y1 = _chain_stroke(pieces, ends, i, (x0, y0, x1, y1))
+        dx, dy = x1 - x0, y1 - y0
         out.append(
             {
                 "src": src,
                 "y_m": float(y),
-                "x0": float(min(x0, x1)),
-                "x1": float(max(x0, x1)),
+                "x0": float(x0),
+                "x1": float(x1),
+                # The painted segment itself (left end a, right end b) and its dy/dx.
+                "xa": float(x0),
+                "ya": float(y0),
+                "xb": float(x1),
+                "yb": float(y1),
+                "slope": float(dy / dx) if abs(dx) > 1e-9 else None,
+                "skew_deg": float(math.degrees(math.atan2(abs(dy), abs(dx)))),
                 "valid": bool(valid),
             }
         )
     merged: list[dict[str, Any]] = []
     for row in sorted(out, key=lambda r: r["y_m"]):
-        if merged and abs(row["y_m"] - merged[-1]["y_m"]) <= 0.5:
+        if merged and abs(row["y_m"] - merged[-1]["y_m"]) <= BAR_DUP_M:
             prev = merged[-1]
-            prev["x0"] = min(prev["x0"], row["x0"])
-            prev["x1"] = max(prev["x1"], row["x1"])
-            prev["y_m"] = 0.5 * (prev["y_m"] + row["y_m"])
+            if row["x0"] < prev["xa"]:
+                prev["xa"], prev["ya"] = row["xa"], row["ya"]
+            if row["x1"] > prev["xb"]:
+                prev["xb"], prev["yb"] = row["xb"], row["yb"]
+            prev["x0"], prev["x1"] = prev["xa"], prev["xb"]
             continue
         merged.append(dict(row))
     return merged
+
+
+def _bar_key(bar: dict[str, Any]) -> tuple[float, float, float]:
+    return round(bar["y_m"], 6), round(bar["x0"], 6), round(bar["x1"], 6)
+
+
+def _chain_stroke(
+    pieces: list[tuple[float, float, float, float]],
+    ends: dict[tuple[float, float], list[int]],
+    start: int,
+    seg: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Extend the crossing piece ``seg`` (left end first, the caller swaps) along the pieces it shares end points with,
+    while each runs within ``BAR_CHAIN_DEG`` of its direction. Returns the whole stroke, left end first."""
+    x0, y0, x1, y1 = seg
+    ux, uy = x1 - x0, y1 - y0
+    n = math.hypot(ux, uy)
+    if n < 1e-9:
+        return seg
+    ux, uy = ux / n, uy / n
+    cos_max = math.cos(math.radians(BAR_CHAIN_DEG))
+    used = {start}
+
+    def walk(px: float, py: float, sign: float) -> tuple[float, float]:
+        while True:
+            nxt = None
+            for j in ends.get((round(px, 6), round(py, 6)), ()):
+                if j in used:
+                    continue
+                qx0, qy0, qx1, qy1 = pieces[j]
+                # orient the piece away from (px, py)
+                if (round(qx0, 6), round(qy0, 6)) == (round(px, 6), round(py, 6)):
+                    fx, fy = qx1, qy1
+                else:
+                    fx, fy = qx0, qy0
+                vx, vy = fx - px, fy - py
+                m = math.hypot(vx, vy)
+                if m < 1e-9 or (vx * ux + vy * uy) * sign / m < cos_max:
+                    continue
+                nxt = (j, fx, fy)
+                break
+            if nxt is None:
+                return px, py
+            used.add(nxt[0])
+            px, py = nxt[1], nxt[2]
+
+    lx, ly = walk(x0, y0, -1.0)
+    rx, ry = walk(x1, y1, 1.0)
+    return lx, ly, rx, ry  # seg is left end first and the walks keep that order
 
 
 def heading_from_centers(c5: float | None, c10: float | None) -> float | None:
@@ -633,3 +841,475 @@ def heading_from_centers(c5: float | None, c10: float | None) -> float | None:
     if c5 is None or c10 is None:
         return None
     return float(math.asin(max(-1.0, min(1.0, (float(c10) - float(c5)) / 5.0))))
+
+
+# --- Approach stop bars in the world frame (#297 r5, Michael frames f1-f6) -------------------------------------
+# A stop bar belongs to an approach road, not to the car: it is the painted stroke itself (its own angle and ends),
+# and every inbound approach in view gets one. Classified once per map from the decals (no pose, no camera time).
+# A stop-paint decal is a bar candidate when it is one straight stroke of BAR_MIN_LEN_M..BAR_MAX_LEN_M
+# (nodes within BAR_STRAIGHT_M of the chord); longer or bent white paint is a lane/edge line.
+BAR_MIN_LEN_M = 2.0
+BAR_MAX_LEN_M = 25.0
+BAR_STRAIGHT_M = 0.2
+# Junction-box edge: both ends meet another candidate's end (within BAR_CORNER_M) at >= BAR_CORNER_MIN_DEG
+# (clip000 f10/f238: 4 white strokes closing a box around the junction). The box is the junction polygon.
+BAR_CORNER_M = 0.4
+BAR_CORNER_MIN_DEG = 60.0
+# A centre line splits a stroke only BAR_ON_M or more in from its ends; a mask row within BAR_ON_M of a bar is that bar.
+BAR_ON_M = 0.3
+# Lane paint touching a stroke counts as approach evidence at >= BAR_CROSS_MIN_DEG to it.
+BAR_CROSS_MIN_DEG = 70.0
+# Approach evidence (a): a lane line (paint that is not a candidate) touches the stroke within BAR_TOUCH_M at
+# >= BAR_CROSS_MIN_DEG. (b): the stroke faces a box edge: parallel within BAR_BOX_PARALLEL_DEG, outside the box,
+# at most BAR_BOX_GAP_M from it, overlapping it by half the shorter stroke.
+BAR_TOUCH_M = 1.0
+BAR_BOX_PARALLEL_DEG = 5.0
+BAR_BOX_GAP_M = 6.0
+# Repeated pattern (parking stalls, hatching): a parallel sibling candidate (within BAR_BOX_PARALLEL_DEG, length within
+# BAR_SIBLING_LEN_FRAC) BAR_SIBLING_GAP_M away overlapping it by half -> never a bar (clip003 f204 stalls 2.7 m apart,
+# hatch strokes 0.7 m apart). A group of BAR_PATTERN_MIN such strokes is a pattern; a pair (double stop line) is not.
+BAR_SIBLING_GAP_M = (0.3, 4.0)
+BAR_SIBLING_LEN_FRAC = 0.3
+BAR_PATTERN_MIN = 3
+# The inbound lanes end at the centre line (right-hand traffic: inbound lanes are right of the travel direction).
+CENTRE_MATERIALS = frozenset({"line_yellow", "m_line_yellow", "line_yellowblack", "line_dashed_short_yellow"})
+# Lane clip (needs lane ribbons): a bar is held to ITS OWN approach lane, in the world frame. Own lane = the ribbon of lane
+# scale (width <= BAR_LANE_MAX_W_M; a wider one is a junction-throat flare whose edges are not lane lines) whose middle line
+# passes within BAR_LANE_ON_M of the bar's middle at >= BAR_CROSS_MIN_DEG. A bar end past the lane edge is cut back to the
+# edge unless a solid lane line crosses the bar within BAR_EDGE_SNAP_M of that edge (then the paint IS the bound).
+BAR_LANE_MAX_W_M = 9.0
+BAR_LANE_ON_M = 1.0
+BAR_EDGE_SNAP_M = 1.2
+# A bar is labelled while part of it is in this ego y window (the legacy x=0 window) and its midpoint within
+# BAR_VIEW_X_M sideways (a junction's width): clip000 f238's right approach bar runs y -7.0..3.8 beside the car.
+BAR_VIEW_Y_M = (-1.0, 80.0)
+BAR_VIEW_X_M = 40.0
+
+
+def _seg_dist(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Plan distance of point ``p`` from segment ``a-b`` and the clamped parameter (metres from ``a``)."""
+    d = b - a
+    L = float(np.hypot(*d))
+    if L < 1e-9:
+        return float(np.hypot(*(p - a))), 0.0
+    s = max(0.0, min(L, float((p - a) @ d) / L))
+    return float(np.hypot(*(p - (a + d * (s / L))))), s
+
+
+def _angle_deg(u: np.ndarray, v: np.ndarray) -> float:
+    """Unsigned angle between two plan directions, 0..90."""
+    c = abs(float(u @ v)) / max(float(np.hypot(*u) * np.hypot(*v)), 1e-12)
+    return math.degrees(math.acos(min(1.0, c)))
+
+
+def _point_in_poly(p: np.ndarray, poly: np.ndarray) -> bool:
+    x, y, inside = float(p[0]), float(p[1]), False
+    for (x0, y0), (x1, y1) in zip(poly, np.roll(poly, -1, axis=0)):
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            inside = not inside
+    return inside
+
+
+def _hull(pts: np.ndarray) -> np.ndarray:
+    pts = sorted(set(map(tuple, np.round(pts, 6))))
+    if len(pts) < 3:
+        return np.asarray(pts)
+
+    def half(seq):
+        out = []
+        for q in seq:
+            while len(out) >= 2 and ((out[-1][0] - out[-2][0]) * (q[1] - out[-2][1]) - (out[-1][1] - out[-2][1]) * (q[0] - out[-2][0])) <= 0:
+                out.pop()
+            out.append(q)
+        return out
+
+    lo, hi = half(pts), half(pts[::-1])
+    return np.asarray(lo[:-1] + hi[:-1])
+
+
+def _on_bar(row: dict[str, Any], bar: dict[str, Any]) -> bool:
+    """A mask row whose x=0 crossing lies on an emitted bar's stroke (ego frame)."""
+    p = np.asarray([0.0, float(row["y_m"])])
+    d, _ = _seg_dist(p, np.asarray([bar["xa"], bar["ya"]]), np.asarray([bar["xb"], bar["yb"]]))
+    return d <= BAR_ON_M
+
+
+class StopBarMap:
+    """Stop-paint decals classified in the world frame: ``status[k]`` per candidate decal index ``k`` is one of
+    ``bar`` (approach evidence), ``ego_cross`` (no evidence: only the legacy x=0 rule may label it),
+    ``box_edge`` / ``pattern`` / ``in_junction`` (never a bar). ``world[k]`` holds an approach bar's final ends."""
+
+    def __init__(self, decals: Iterable[dict[str, Any]], lanes: Iterable[dict[str, Any]] | None = None) -> None:
+        cands: dict[int, dict[str, Any]] = {}
+        lines: list[np.ndarray] = []
+        centres: list[np.ndarray] = []
+        bounds: list[np.ndarray] = []
+        for k, d in enumerate(decals):
+            nodes = d.get("nodes")
+            mat = str(d.get("material") or "").strip().lower()
+            if not is_paint(mat) or not nodes or len(nodes) < 2:
+                continue
+            raw = np.asarray([n[:3] for n in nodes], dtype=np.float64)
+            a, b = raw[0], raw[-1]
+            L = float(np.hypot(*(b[:2] - a[:2])))
+            straight = L > 1e-6 and max(_seg_dist(q[:2], a[:2], b[:2])[0] for q in raw) <= BAR_STRAIGHT_M
+            if mat in STOP_BAR_MATERIALS and straight and BAR_MIN_LEN_M <= L <= BAR_MAX_LEN_M:
+                cands[k] = {"a": a, "b": b, "L": L, "u": (b[:2] - a[:2]) / L}
+                continue
+            poly = _catmull_rom(nodes)
+            lines.append(poly)
+            if mat in CENTRE_MATERIALS:
+                centres.append(poly)
+            if mat in CENTRE_MATERIALS or mat in STOP_BAR_MATERIALS:
+                bounds.append(poly[:, :2])  # solid lane / centre / edge paint (never a dash)
+        self.bounds = bounds
+        self.ribbons = []
+        for rb in lanes or ():
+            L, R, M = (np.asarray([q[:2] for q in rb[k]], dtype=np.float64) for k in ("left", "right", "middle"))
+            self.ribbons.append({"id": rb["id"], "L": L, "R": R, "M": M, "lo": M.min(axis=0) - 12.0, "hi": M.max(axis=0) + 12.0})
+        self.cands = cands
+        self.lines = lines
+        self.centres = centres
+        self._grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for k, c in cands.items():
+            m = 0.5 * (c["a"][:2] + c["b"][:2])
+            self._grid[(int(m[0] // _CELL), int(m[1] // _CELL))].append(k)
+        self._lgrid: dict[tuple[int, int], set[int]] = defaultdict(set)
+        for j, poly in enumerate(lines):
+            for q in poly:
+                self._lgrid[(int(q[0] // _CELL), int(q[1] // _CELL))].add(j)
+        self.status: dict[int, str] = {}
+        self.world: dict[int, dict[str, Any]] = {}
+        self.boxes: list[np.ndarray] = []
+        self._classify()
+
+    # neighbours -------------------------------------------------------------------------------------------
+    def _near_cands(self, p: np.ndarray, rings: int = 1) -> list[int]:
+        cx, cy = int(p[0] // _CELL), int(p[1] // _CELL)
+        return [k for a in range(-rings, rings + 1) for b in range(-rings, rings + 1) for k in self._grid.get((cx + a, cy + b), ())]
+
+    def _near_lines(self, p: np.ndarray) -> set[int]:
+        cx, cy = int(p[0] // _CELL), int(p[1] // _CELL)
+        out: set[int] = set()
+        for a in (-1, 0, 1):
+            for b in (-1, 0, 1):
+                out |= self._lgrid.get((cx + a, cy + b), set())
+        return out
+
+    # classification ---------------------------------------------------------------------------------------
+    def _classify(self) -> None:
+        C = self.cands
+        corner_ends: dict[int, int] = {}
+        adj: dict[int, set[int]] = defaultdict(set)
+        for k, c in C.items():
+            mid = 0.5 * (c["a"][:2] + c["b"][:2])
+            near = [j for j in self._near_cands(mid) if j != k]
+            n_corner = 0
+            for e in (c["a"][:2], c["b"][:2]):
+                hit = False
+                for j in near:
+                    o = C[j]
+                    if _angle_deg(c["u"], o["u"]) < BAR_CORNER_MIN_DEG:
+                        continue
+                    if min(np.hypot(*(e - o["a"][:2])), np.hypot(*(e - o["b"][:2]))) <= BAR_CORNER_M:
+                        hit = True
+                        adj[k].add(j)
+                if hit:
+                    n_corner += 1
+            corner_ends[k] = n_corner
+        box_edges = {k for k, n in corner_ends.items() if n == 2 and k not in self.status}
+        for k in box_edges:
+            self.status[k] = "box_edge"
+        # boxes: connected groups of >= 3 box edges; their hull is the junction polygon
+        seen: set[int] = set()
+        for k in box_edges:
+            if k in seen:
+                continue
+            group, todo = set(), [k]
+            while todo:
+                q = todo.pop()
+                if q in group or q not in box_edges:
+                    continue
+                group.add(q)
+                todo.extend(adj[q])
+            seen |= group
+            if len(group) >= 3:
+                self.boxes.append(_hull(np.vstack([np.vstack([C[q]["a"][:2], C[q]["b"][:2]]) for q in group])))
+        pattern = self._patterns(box_edges)
+        for k, c in C.items():
+            if k in self.status:
+                continue
+            mid = 0.5 * (c["a"][:2] + c["b"][:2])
+            if k in pattern:
+                self.status[k] = "pattern"
+                continue
+            if any(_point_in_poly(mid, box) for box in self.boxes):
+                self.status[k] = "in_junction"
+                continue
+            ev, side = self._evidence(c)
+            if ev is None:
+                self.status[k] = "ego_cross"
+                continue
+            self.status[k] = "bar"
+            self.world[k] = self._clip_to_lane(c, self._inbound(c, ev, side))
+
+    def _patterns(self, box_edges: set[int]) -> set[int]:
+        """Candidates in a group of >= BAR_PATTERN_MIN parallel siblings (stalls, hatching); a pair is not a pattern."""
+        C = self.cands
+        sib: dict[int, set[int]] = defaultdict(set)
+        for k, c in C.items():
+            if k in box_edges:
+                continue
+            mid = 0.5 * (c["a"][:2] + c["b"][:2])
+            n = np.asarray([-c["u"][1], c["u"][0]])
+            for j in self._near_cands(mid):
+                o = C[j]
+                if j == k or j in box_edges or _angle_deg(c["u"], o["u"]) > BAR_BOX_PARALLEL_DEG:
+                    continue
+                if abs(o["L"] - c["L"]) > BAR_SIBLING_LEN_FRAC * max(o["L"], c["L"]):
+                    continue
+                gap = abs(float((0.5 * (o["a"][:2] + o["b"][:2]) - mid) @ n))
+                s0, s1 = sorted((float((o["a"][:2] - c["a"][:2]) @ c["u"]), float((o["b"][:2] - c["a"][:2]) @ c["u"])))
+                if BAR_SIBLING_GAP_M[0] <= gap <= BAR_SIBLING_GAP_M[1] and min(s1, c["L"]) - max(s0, 0.0) >= 0.5 * min(o["L"], c["L"]):
+                    sib[k].add(j)
+                    sib[j].add(k)
+        out: set[int] = set()
+        seen: set[int] = set()
+        for k in list(sib):
+            if k in seen:
+                continue
+            group, todo = set(), [k]
+            while todo:
+                q = todo.pop()
+                if q in group:
+                    continue
+                group.add(q)
+                todo.extend(sib[q])
+            seen |= group
+            if len(group) >= BAR_PATTERN_MIN:
+                out |= group
+        return out
+
+    def _evidence(self, c: dict[str, Any]) -> tuple[str | None, int]:
+        """('lane_line' | 'box' | None, approach side +1/-1/0 relative to the stroke's left normal)."""
+        a, b, u = c["a"][:2], c["b"][:2], c["u"]
+        n = np.asarray([-u[1], u[0]])
+        mid = 0.5 * (a + b)
+        sides: list[int] = []
+        touched = False
+        for j in self._near_lines(mid):
+            poly = self.lines[j][:, :2]
+            for p, q in zip(poly[:-1], poly[1:]):
+                d = q - p
+                if float(np.hypot(*d)) < 1e-9 or _angle_deg(d, u) < BAR_CROSS_MIN_DEG:
+                    continue
+                # plan distance between the two segments (ends against the other segment)
+                dist = min(_seg_dist(p, a, b)[0], _seg_dist(q, a, b)[0], _seg_dist(a, p, q)[0], _seg_dist(b, p, q)[0])
+                if dist > BAR_TOUCH_M and not _crosses(a, b, p, q):
+                    continue
+                touched = True
+                end = self._end_side(poly, a, b, n)
+                if end:
+                    sides.append(end)
+                break
+        if touched:
+            side = int(np.sign(sum(sides))) if sides else 0
+            return "lane_line", side
+        for box in self.boxes:
+            for p, q in zip(box, np.roll(box, -1, axis=0)):
+                e = q - p
+                if _angle_deg(e, u) > BAR_BOX_PARALLEL_DEG or _point_in_poly(mid, box):
+                    continue
+                gap, _ = _seg_dist(mid, p, q)
+                L = float(np.hypot(*e))
+                ue = e / max(L, 1e-9)
+                s0, s1 = sorted((float((a - p) @ ue), float((b - p) @ ue)))
+                overlap = min(s1, L) - max(s0, 0.0)
+                if gap <= BAR_BOX_GAP_M and overlap >= 0.5 * min(c["L"], L):
+                    centroid = box.mean(axis=0)
+                    return "box", -int(np.sign(float((centroid - mid) @ n)) or 1)
+        return None, 0
+
+    @staticmethod
+    def _end_side(poly: np.ndarray, a: np.ndarray, b: np.ndarray, n: np.ndarray) -> int:
+        """+1/-1 when the line ENDS at the stroke and lies on one side of it (where it comes from); 0 otherwise."""
+        for end, body in ((poly[0], poly[1:]), (poly[-1], poly[:-1][::-1])):
+            if _seg_dist(end, a, b)[0] <= BAR_TOUCH_M:
+                far = body[min(len(body) - 1, 3)] if len(body) else end
+                s = float((far - a) @ n)
+                if abs(s) > 0.5:
+                    return int(np.sign(s))
+        return 0
+
+    def _inbound(self, c: dict[str, Any], ev: str, side: int) -> dict[str, Any]:
+        """Clip the stroke at a centre line crossing its interior to the inbound (right-of-travel) part.
+        Returns the world ends (z from the decal chord)."""
+        a, b, L, u = c["a"], c["b"], c["L"], c["u"]
+        n = np.asarray([-u[1], u[0]])
+        s0, s1, split = 0.0, L, "whole"
+        travel = -side * n if side else None  # from the approach side into the junction
+        for poly in self.centres:
+            pp = poly[:, :2]
+            if np.min(np.hypot(pp[:, 0] - a[0], pp[:, 1] - a[1])) > L + 30.0:
+                continue
+            ends = [float((e - a[:2]) @ u) for e in (pp[0], pp[-1]) if _seg_dist(e, a[:2], b[:2])[0] <= BAR_ON_M]
+            hits = ends + [h for h in (_line_hit(a[:2], u, p, q) for p, q in zip(pp[:-1], pp[1:])) if h is not None]
+            for hit in hits:
+                s = hit
+                if not (BAR_ON_M <= s <= L - BAR_ON_M):
+                    continue
+                cside = self._end_side(pp, a[:2], b[:2], n) or side
+                if cside == 0:
+                    continue  # passes straight through and no approach side: keep the whole stroke
+                t = travel = -cside * n  # travel: from the approach side into the junction
+                right = np.asarray([t[1], -t[0]])
+                if float(u @ right) > 0:
+                    s0, split = s, "centre"
+                else:
+                    s1, split = s, "centre"
+                break
+        za, zb = float(a[2]), float(b[2])
+        pa = a[:2] + u * s0
+        pb = a[:2] + u * s1
+        return {"a": np.asarray([pa[0], pa[1], za + (zb - za) * s0 / L]),
+                "b": np.asarray([pb[0], pb[1], za + (zb - za) * s1 / L]),
+                "evidence": ev, "inbound": split, "side": side, "travel": travel}
+
+    def _own_lane(self, mid: np.ndarray, u: np.ndarray) -> dict[str, Any] | None:
+        best = None
+        for rb in self.ribbons:
+            if np.any(mid < rb["lo"]) or np.any(mid > rb["hi"]):
+                continue
+            M = rb["M"]
+            d = min(_seg_dist(mid, p, q)[0] for p, q in zip(M[:-1], M[1:]))
+            if d > BAR_LANE_ON_M or (best is not None and d >= best[0]):
+                continue
+            j = int(np.argmin(np.hypot(*(M - mid).T)))
+            dv = M[min(len(M) - 1, j + 1)] - M[max(0, j - 1)]
+            if _angle_deg(dv, u) < BAR_CROSS_MIN_DEG or float(np.hypot(*(rb["L"][j] - rb["R"][j]))) > BAR_LANE_MAX_W_M:
+                continue
+            best = (d, rb)
+        return None if best is None else best[1]
+
+    def _clip_to_lane(self, c: dict[str, Any], w: dict[str, Any]) -> dict[str, Any]:
+        """Hold the bar to its own approach lane, in the world frame (never at an ego-forward crossing): an end past the
+        lane's edge is cut back to the edge, unless solid lane paint crosses the bar within BAR_EDGE_SNAP_M of the edge
+        (that paint is then the end's bounding line and the end stays on it). No ribbons / no own lane: unchanged."""
+        if not self.ribbons:
+            return w
+        a, b = w["a"][:2], w["b"][:2]
+        L = float(np.hypot(*(b - a)))
+        if L < 1e-9:
+            return w
+        u = (b - a) / L
+        rb = self._own_lane(0.5 * (a + b), u)
+        if rb is None:
+            return w
+        lo, hi = 0.0, L
+        for edge in (rb["L"], rb["R"]):
+            hits = [h for p, q in zip(edge[:-1], edge[1:]) if (h := _line_hit(a, u, p, q)) is not None and -3.0 <= h <= L + 3.0]
+            if not hits:
+                continue
+            s_e = min(hits, key=lambda h: min(abs(h), abs(h - L)))
+            if not (0.0 < s_e < L):
+                continue
+            if any((h := _line_hit(a, u, p, q)) is not None and abs(h - s_e) <= BAR_EDGE_SNAP_M
+                   for poly in self.bounds for p, q in zip(poly[:-1], poly[1:])):
+                continue  # painted bounding line near the edge: the end stays on the paint
+            if s_e < 0.5 * L:
+                lo = max(lo, s_e)
+            else:
+                hi = min(hi, s_e)
+        if hi - lo < BAR_MIN_LEN_M or (lo <= 0.0 and hi >= L):
+            return w
+        za, zb = float(w["a"][2]), float(w["b"][2])
+        pa, pb = a + u * lo, a + u * hi
+        out = dict(w)
+        out["a"] = np.asarray([pa[0], pa[1], za + (zb - za) * lo / L])
+        out["b"] = np.asarray([pb[0], pb[1], za + (zb - za) * hi / L])
+        out["lane"] = rb["id"]
+        out["lane_clip"] = (round(lo, 3), round(L - hi, 3))
+        return out
+
+    # per row ----------------------------------------------------------------------------------------------
+    def decal_at_crossing(self, pos: Any, direction: Any, y: float) -> int | None:
+        """The candidate decal under the ego-frame point (0, y), or None."""
+        f = np.asarray([float(direction[0]), float(direction[1])])
+        f /= max(float(np.hypot(*f)), 1e-9)
+        w = np.asarray([float(pos[0]), float(pos[1])]) + y * f
+        best = None
+        for k in self._near_cands(w):
+            c = self.cands[k]
+            d, _ = _seg_dist(w, c["a"][:2], c["b"][:2])
+            if d <= BAR_ON_M and (best is None or d < best[0]):
+                best = (d, k)
+        return None if best is None else best[1]
+
+    def bars_in_view(self, pos: Any, direction: Any, z_max_m: float | None, exclude: list[dict[str, Any]] = ()) -> list[dict[str, Any]]:
+        f = np.asarray([float(direction[0]), float(direction[1])])
+        norm = float(np.hypot(*f))
+        if norm < 1e-6:
+            return []
+        f /= norm
+        r = np.asarray([f[1], -f[0]])
+        p0 = np.asarray([float(pos[0]), float(pos[1])])
+        car_z = float(pos[2]) if len(pos) >= 3 and pos[2] is not None else None
+        out: list[dict[str, Any]] = []
+        for k in self._near_cands(p0, rings=4):
+            if self.status.get(k) != "bar":
+                continue
+            w = self.world[k]
+            zmid = 0.5 * (w["a"][2] + w["b"][2])
+            if z_max_m is not None and car_z is not None and abs(zmid - car_z) > float(z_max_m):
+                continue
+            ea, eb = w["a"][:2] - p0, w["b"][:2] - p0
+            xa, ya, xb, yb = float(ea @ r), float(ea @ f), float(eb @ r), float(eb @ f)
+            za, zb = float(w["a"][2]), float(w["b"][2])
+            if xb < xa:
+                xa, ya, xb, yb, za, zb = xb, yb, xa, ya, zb, za
+            xm = 0.5 * (xa + xb)
+            if max(ya, yb) < BAR_VIEW_Y_M[0] or min(ya, yb) > BAR_VIEW_Y_M[1] or abs(xm) > BAR_VIEW_X_M:
+                continue
+            crosses = xa <= 0.0 <= xb and abs(xb - xa) > 1e-9
+            t = (0.0 - xa) / (xb - xa) if crosses else 0.5
+            y = ya + t * (yb - ya)
+            if crosses and not (BAR_VIEW_Y_M[0] <= y <= BAR_VIEW_Y_M[1]):
+                continue  # a bar across the car's line counts from where it crosses it (the legacy x=0 window)
+            z = za + t * (zb - za)
+            dx, dy = xb - xa, yb - ya
+            tv = w["travel"]
+            out.append({
+                "src": "stop_line", "valid": True, "y_m": float(y), "x0": xa, "x1": xb,
+                "xa": xa, "ya": ya, "xb": xb, "yb": yb,
+                "slope": float(dy / dx) if abs(dx) > 1e-9 else None,
+                "skew_deg": float(math.degrees(math.atan2(abs(dy), abs(dx)))),
+                "z": z, "dz": None if car_z is None else z - car_z,
+                "decal": k, "evidence": w["evidence"], "inbound": w["inbound"], "crosses_ego": bool(crosses),
+                # approach travel direction (ego frame unit vector, into the junction); None: side unknown
+                "travel": None if tv is None else [float(tv @ r), float(tv @ f)],
+            })
+        # identical-plan duplicates (stacked decks): the one nearest the car's height wins
+        out.sort(key=lambda b: (abs(b["dz"]) if b["dz"] is not None else 0.0))
+        uniq: list[dict[str, Any]] = []
+        for b in out:
+            if any(abs(b["xa"] - q["xa"]) + abs(b["ya"] - q["ya"]) + abs(b["xb"] - q["xb"]) + abs(b["yb"] - q["yb"]) < 4 * BAR_DUP_M for q in uniq):
+                continue
+            uniq.append(b)
+        return uniq
+
+
+def _line_hit(a: np.ndarray, u: np.ndarray, p: np.ndarray, q: np.ndarray) -> float | None:
+    """Parameter along the infinite line a + s*u where segment p-q crosses it (None if it does not)."""
+    n = np.asarray([-u[1], u[0]])
+    dp, dq = float((p - a) @ n), float((q - a) @ n)
+    if dp * dq > 0 or abs(dp - dq) < 1e-12:
+        return None
+    t = dp / (dp - dq)
+    x = p + (q - p) * t
+    return float((x - a) @ u)
+
+
+def _crosses(a: np.ndarray, b: np.ndarray, p: np.ndarray, q: np.ndarray) -> bool:
+    def orient(o, s, t):
+        return (s[0] - o[0]) * (t[1] - o[1]) - (s[1] - o[1]) * (t[0] - o[0])
+    return orient(a, b, p) * orient(a, b, q) <= 0 and orient(p, q, a) * orient(p, q, b) <= 0

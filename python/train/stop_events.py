@@ -114,6 +114,10 @@ def bearing_deg(target: Mapping[str, Any]) -> float:
 
 
 def is_stop_target(target: Mapping[str, Any]) -> bool:
+    # A sign or lamp on another approach (signal_labels.flag_ego_approach) is not the ego's stop.
+    # Rows without the flag (older sidecars) or with an unknown one (None) keep the old rule.
+    if target.get("ego_approach") is False:
+        return False
     cls = str(target.get("cls") or "")
     if cls in STOP_CLASSES:
         return True

@@ -24,7 +24,6 @@ view_select placeholder until a depth head exists).
 from __future__ import annotations
 
 import math
-import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -402,7 +401,7 @@ class RibbonSamples(np.ndarray):
     ``truncated_runs``: finite runs of the track longer than ``RIBBON_MAX_LEN_M`` (each is sampled only up to the
     cap); ``truncated_m``: metres dropped, summed over those runs. Behaves as a plain array for callers (views, arithmetic, copy and pickle keep the attributes;
     ``np.asarray`` / ``np.concatenate`` return plain arrays); the same
-    numbers of the most recent call are in ``RIBBON_TRUNCATION`` (per thread).
+    numbers of the most recent call are in ``RIBBON_TRUNCATION`` (module-level).
     """
 
     def __new__(cls, arr: np.ndarray, truncated_runs: int = 0, truncated_m: float = 0.0) -> "RibbonSamples":
@@ -426,8 +425,15 @@ class RibbonSamples(np.ndarray):
         self.truncated_runs, self.truncated_m = state[-2], state[-1]
 
 
-RIBBON_TRUNCATION = threading.local()
-RIBBON_TRUNCATION.runs, RIBBON_TRUNCATION.metres = 0, 0.0
+@dataclass
+class _RibbonTruncation:
+    """Truncation counters of the most recent ``ribbon_samples`` call (process-wide; rv_far_view imports no threading)."""
+
+    runs: int = 0
+    metres: float = 0.0
+
+
+RIBBON_TRUNCATION = _RibbonTruncation()
 
 
 def ribbon_samples(

@@ -1077,8 +1077,7 @@ def test_hypothesis_props() -> None:
 
 def check_ribbon_truncation_is_visible() -> None:
     """The RIBBON_MAX_LEN_M cap must not truncate silently: ribbon_samples returns a RibbonSamples array that
-    carries ``truncated_runs`` (finite runs longer than the cap) and ``truncated_m`` (metres dropped), also recorded
-    per thread in ``F.RIBBON_TRUNCATION``; render_ribbon_layer records the same. Short tracks report 0 / 0.0."""
+    carries ``truncated_runs`` (finite runs longer than the cap) and ``truncated_m`` (metres dropped), also recorded in ``F.RIBBON_TRUNCATION``; render_ribbon_layer records the same. Short tracks report 0 / 0.0."""
     assert F.RIBBON_MAX_LEN_M == 2000.0
     short = np.stack([np.zeros(20), np.linspace(0.0, 100.0, 20), np.zeros(20)], axis=1)
     g = F.ribbon_samples(short)

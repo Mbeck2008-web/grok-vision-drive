@@ -544,8 +544,10 @@ GVD is pinned to BeamNG.tech 0.39. Confirm a map loads on that version, and that
 | `--scale` | 1.0 | Downscale the canvas before the cache and the net |
 | `--workers` | 4 on Windows, 0 elsewhere | DataLoader workers |
 | `--cache`, `--build-cache` | none | Frame cache (above) |
+| `--ensure-cache <dir>` | none | Train from the cache in `<dir>`: missing or empty means decode into a temp folder and rename it to `<dir>` in one step; a valid one is reused without decoding; a stale, partial, or mismatched one is refused (exit 2) and never rewritten. Not combined with `--cache` / `--build-cache`. |
+
 | `--holdout-blocks`, `--holdout-cells`, `--holdout-cells-file`, `--holdout-seed` | 1, off, status dir, 0 | Holdouts (above). `--holdout-cells` requires `--no-ssl-pretrain` (or a safe `--init-stem`) or the trainer exits 2. |
-| `--resume` / `--no-resume` | resume | Load the pause checkpoint when it exists |
+| `--resume` / `--no-resume` | resume | Load the pause checkpoint when it exists. A missing or unreadable pause file falls back to the newest `ckpt_ep*_step*.npz` in `--ckpt-dir` whose arch matches (weights and step only; optimizer starts fresh); none means a fresh start (logged) |
 | `--sanity` | off | Overfit 8 strips; exit 1 unless the lane loss falls below 0.05 |
 | `--dry-run` | off | Two steps, print tensor shapes |
 | `--export [path]` | off | Write the ONNX graph |

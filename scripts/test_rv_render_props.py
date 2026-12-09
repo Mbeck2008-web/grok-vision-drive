@@ -1040,8 +1040,6 @@ def main() -> None:
     print("test_rv_render_props: OK")
 
 
-if __name__ == "__main__":
-    main()
 
 
 # Pytest entrypoints
@@ -1138,3 +1136,7 @@ def check_input_guards() -> None:
     assert F.recorded_depth_to_m(np.array([[500, 0]], np.uint16), 100.0).shape == (1, 2)
     assert F.merge_cameras([("main", fr, None)]).pts.shape[0] == 48
     print("check_input_guards: OK")
+
+
+if __name__ == "__main__":
+    main()

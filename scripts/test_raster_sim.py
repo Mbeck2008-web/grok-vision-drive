@@ -1081,7 +1081,7 @@ def check_oneway_lane_direction() -> None:
                                                     for x in np.linspace(-50, 350, 41)], hw, lanes_left=ll, lanes_right=lr,
                                                    one_way=True, flip=flip)])
         d = (2.0 * frac - 1.0) * (hw - 1e-6)
-        x = 103.7   # between nodes: a point exactly on a node's cross-section can fall in the 1e-16 gap between two collinear segments' t-ranges
+        x = 100.0   # a node cross-section: the original value that exposed the ~1e-16 gap between two collinear segments (fixed, see check_node_cross_section_gap)
         p = np.array([[x * math.cos(angle) - d * math.sin(angle), x * math.sin(angle) + d * math.cos(angle)]])
         q = road.query(p, np.zeros(1))
         assert q["on_road"][0]
@@ -1140,6 +1140,83 @@ def check_oneway_real_traffic() -> None:
     print(f"  real traffic/ego vs sim lane direction: traffic on flip=0 one-way {tw:.3f}, two-way {m2agree:.3f}; ego on one-way {agree[m].mean():.3f}")
 
 
+# ----------------------------------------------------------------------------- Skeptic fix: node cross-section gap
+GAP_ANGLE = 0.5621654311329259     # road heading (rad) of the hypothesis case that first showed the gap
+GAP_FRAC = 0.5621654311329259      # lateral position fraction, d = +1.492 m across a 24 m (4 + 4 lanes) road
+GAP_X = 100.0                      # along-road coordinate of an interior node (nodes every 10 m from -50)
+
+
+def _gap_road(angle=GAP_ANGLE):
+    return S.RoadIndex([S.road_from_centerline([(float(s) * math.cos(angle), float(s) * math.sin(angle), 0.0)
+                                                for s in np.linspace(-50, 350, 41)], 12.0, lanes_left=4, lanes_right=4,
+                                               one_way=True)])
+
+
+def _along(x, d, angle):
+    return np.array([x * math.cos(angle) - d * math.sin(angle), x * math.sin(angle) + d * math.cos(angle)])
+
+
+def check_node_cross_section_gap() -> None:
+    """A point exactly on the cross-section of an interior node, inside the road width, must read
+    on-road: the two collinear segments meeting at the node can both miss it by ~1e-16 in t
+    (one has t = 1 + 2e-16, the other t = -4e-17). Pinned at the point that exposed it."""
+    road = _gap_road()
+    hw = 12.0
+    d = (2.0 * GAP_FRAC - 1.0) * (hw - 1e-6)
+    p = _along(GAP_X, d, GAP_ANGLE)
+    q = road.query(p[None], np.zeros(1))
+    assert q["on_road"][0], ("pinned node cross-section point reads off-road", p, d)
+    # every interior node of this road, several lateral offsets, several road angles
+    bad = 0
+    tot = 0
+    for ang in np.linspace(-2.0, 2.0, 17):
+        r = _gap_road(float(ang))
+        for xn in np.arange(-30.0, 330.0, 10.0):
+            for dd in (-11.9, -6.0, 0.0, 1.492, 6.0, 11.9):
+                tot += 1
+                if not r.query(_along(float(xn), dd, float(ang))[None], np.zeros(1))["on_road"][0]:
+                    bad += 1
+    assert bad == 0, f"{bad}/{tot} node cross-section points read off-road"
+    print(f"  node cross-section: pinned gap point on-road; {tot} node cross-section points over 17 angles, 0 off-road")
+
+
+def check_segment_range_tolerance_bound() -> None:
+    """The node-gap tolerance (SEG_RANGE_TOL_M) may only move the road-end boundary by at most 1e-9 m
+    along the road: a point 5e-9 m or more past a free road end (and not in a joint) stays off-road,
+    and a point that far before the start does too. Road ends of a straight road along +x."""
+    road = S.RoadIndex([straight_road(length=200.0, hw=4.0, x0=0.0)])   # x in [0, 200]
+    assert S.SEG_RANGE_TOL_M <= 1e-9
+    for over in (5e-9, 1e-8, 1e-6, 0.01, 1.0):
+        pts = np.array([[-over, 0.0], [-over, 3.0], [200.0 + over, 0.0], [200.0 + over, -3.0]])
+        on = road.query(pts, np.zeros(4))["on_road"]
+        assert not on.any(), (over, on)
+    # inside the road, points up to the free ends are on-road
+    on = road.query(np.array([[0.0, 0.0], [200.0, 0.0], [100.0, 0.0]]), np.zeros(3))["on_road"]
+    assert on.all(), on
+    # the lateral edge is not widened by the tolerance
+    assert not road.query(np.array([[50.0, 4.0 + 1e-6], [50.0, -4.0 - 1e-6]]), np.zeros(2))["on_road"].any()
+    print("  segment-range tolerance <= 1e-9 m: points >= 5e-9 m past a free road end stay off-road")
+
+
+def check_flip_reverses_oneway_lanes_low_evidence() -> None:
+    """LOW-EVIDENCE (4 roads, 10 traffic samples): on a one-way road with flipDirection=1 every lane
+    runs AGAINST node order; with flipDirection=0 it runs along it.
+
+    Evidence for flip=1 is thin: recorded traffic on flip=1 one-way roads is 7 of 10 samples against
+    node order on 4 roads (roads 164, 213, 1217 against: 7 samples; road 220 at cos +0.56, i.e. oblique,
+    along: 3 samples); the logged ego adds 5 oblique samples on a 5th road. flip=0 is well supported
+    (99.7% of 3,923 traffic samples along). This test pins the rule as implemented; it does not
+    establish it. See research/argus-oneway/flip1_evidence.log."""
+    for ll, lr in ((0, 1), (1, 0), (1, 1), (2, 1), (3, 0)):
+        for flip, want in ((False, 0.0), (True, math.pi)):
+            r = S.RoadIndex([S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 350, 41)], 4.0,
+                                                     lanes_left=ll, lanes_right=lr, one_way=True, flip=flip)])
+            q = r.query(np.array([[10.0, -2.0], [10.0, 2.0], [10.0, 0.0]]), np.zeros(3))
+            assert np.allclose(np.abs(_wrap_np(q["lane_head"] - want)), 0.0, atol=1e-12), (ll, lr, flip, q["lane_head"])
+            assert q["on_road"].all()
+    print("  LOW-EVIDENCE: flipDirection=1 reverses every one-way lane (pinned rule, 4 roads / 10 samples)")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_actions()
@@ -1167,7 +1244,10 @@ def main() -> int:
     check_width_margin_synthetic()
     check_width_margin_real()
     check_oneway_lane_direction()
+    check_node_cross_section_gap()
     check_oneway_real_traffic()
+    check_segment_range_tolerance_bound()
+    check_flip_reverses_oneway_lanes_low_evidence()
     print(f"test_raster_sim: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

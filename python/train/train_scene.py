@@ -260,6 +260,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--metrics-every", type=int, default=10, help="Write metrics.jsonl every N steps.")
     parser.add_argument(
+        "--trackio",
+        action="store_true",
+        help="Also log metrics.jsonl rows to Trackio (off by default; GVD_TRACKIO=1 too). Needs --trackio-project.",
+    )
+    parser.add_argument(
+        "--trackio-project",
+        default=None,
+        help="Trackio project name (or GVD_TRACKIO_PROJECT). No default: without a name the hook stays off.",
+    )
+    parser.add_argument(
         "--cams",
         default="",
         help="Comma list of cameras to train and export. Empty uses all eight.",
@@ -2653,6 +2663,8 @@ def train_directory(
     sanity: bool = False,
     dry_run: bool = False,
     metrics_every: int = 10,
+    trackio: bool = False,
+    trackio_project: str | None = None,
     status_root: Path | None = None,
     autostart: bool = False,
     open_panel: bool = True,
@@ -3312,6 +3324,12 @@ def train_directory(
         },
     )
     print(f"[GVD] scene status: heartbeat {debug_dir}", flush=True)
+    from python.train.trackio_log import TrackioLog, wanted
+
+    trk = TrackioLog.start(
+        wanted(trackio), project=trackio_project, name=epoch_run,
+        config={"lr": float(holder.get("lr", lr)), "strips": str(root), "dry_run": bool(dry_run)},
+    )
     if dry_run:
         arm_dry_run_watchdog(DRY_RUN_TIMEOUT_S)
     supervised = 0
@@ -3356,6 +3374,7 @@ def train_directory(
         }
         if int(done) == 1 or int(done) % every == 0:
             append_metrics(debug_dir, record)
+            trk.log(record)
         now = time.monotonic()
         if device.type == "cuda" and (int(done) == 1 or now - last_heart >= HEARTBEAT_S):
             record["gpu_util"] = gpu_util_percent()
@@ -4012,6 +4031,7 @@ def train_directory(
                     )
                     record["val_worst"] = None if worst_path is None else worst_path.name
                 append_metrics(debug_dir, record)
+                trk.log(record)
                 print(
                     f"[GVD] val step={done} n={scored['n']} r={scored['r']} "
                     f"rms={scored['rms']} rms_mean={scored['rms_mean']} "
@@ -4296,6 +4316,7 @@ def train_directory(
         write_crash(debug_dir, traceback.format_exc(), last_batch)
         raise
     finally:
+        trk.finish()
         if dry_run:
             disarm_dry_run_watchdog()
         if own_view:
@@ -5129,6 +5150,8 @@ def main(argv: list[str] | None = None) -> None:
                 sanity=bool(args.sanity) and not bool(args.dry_run),
                 dry_run=bool(args.dry_run),
                 metrics_every=int(args.metrics_every),
+                trackio=bool(args.trackio),
+                trackio_project=args.trackio_project,
                 autostart=start_now,
                 open_panel=open_panel,
                 cams=cam_names,

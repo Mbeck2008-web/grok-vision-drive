@@ -6,7 +6,7 @@ change most levels (x.5 / float32 rounding leaves the value just under the integ
 scale 0..255 vs 0..1 was guessed from ``max() > 1.5``, so a near-black uint8 frame (max <= 1) was
 read as a [0, 1] float frame and its brightness jitter was ~255 times too small.
 
-Pinned here: edge values 0 and 255, x.5 rounding cases, near-black uint8 frames, float frames
+Pinned here: edge values 0 and 255, x.5 rounding cases (exact ties: half-to-even), the jitter ranges (seeded), near-black uint8 frames, float frames
 unchanged, and a derandomized hypothesis property (dtype, range, equals rint of the float result,
 monotone in the grey level). Hypothesis is a dev-only dep; skipped visibly when it is missing.
 """
@@ -80,6 +80,15 @@ def check_half_rounding_cases() -> None:
     up = photometric_jitter(img, _FixedRng([0.55 / 255.0, 1.0, 1.0]))  # +0.55 DN: nearest 101
     down = photometric_jitter(img, _FixedRng([0.45 / 255.0, 1.0, 1.0]))  # +0.45 DN: nearest 100
     assert int(up.min()) == int(up.max()) == 101 and int(down.min()) == int(down.max()) == 100, (up.ravel(), down.ravel())
+    # Exact .5 ties round half-to-even (np.rint), not half-up. Each case: (grey level, brightness, float result, expected).
+    # The float result is an exact float32 tie (asserted first), so only the tie mode decides the output.
+    for level, b, tie, want in ((100, -19.5 / 255.0, 80.5, 80), (101, -19.5 / 255.0, 81.5, 82),
+                                (102, -19.5 / 255.0, 82.5, 82), (103, -19.5 / 255.0, 83.5, 84)):
+        img = np.full((2, 2, 1), level, np.uint8)
+        ref = _float_result(img, b, 1.0, 1.0)
+        assert float(ref.min()) == float(ref.max()) == tie, (level, b, ref.ravel().tolist())  # guard: really a tie
+        got = photometric_jitter(img, _FixedRng([b, 1.0, 1.0]))
+        assert int(got.min()) == int(got.max()) == want, f"tie {tie} -> {got.ravel().tolist()}, half-to-even wants {want}"
     # The truncation bias: at identity params main loses up to ~1 DN on many levels (checked by the ramp test).
 
 
@@ -109,6 +118,44 @@ def check_shape_dtype_range() -> None:
         assert out.min() >= 0 and out.max() <= (255 if dt == np.uint8 else 1)
 
 
+class _RecordingRng:
+    """Wraps a seeded RandomState and records every uniform() draw, in call order."""
+
+    def __init__(self, seed):
+        self.rs = np.random.RandomState(seed)
+        self.draws = []
+
+    def uniform(self, a, b):
+        v = self.rs.uniform(a, b)
+        self.draws.append(float(v))
+        return v
+
+
+def check_jitter_ranges_seeded() -> None:
+    """Brightness offset stays in [-0.08, 0.08], contrast in [0.85, 1.15], gamma in [0.8, 1.2], over 2000 seeds.
+
+    Pinned two ways: the recorded draws (and that they span most of the range, so a narrowed range also fails),
+    and the output on a mid-grey frame, which must stay inside the band the documented ranges allow
+    (corners of brightness x contrast x gamma through the reference pipeline). A doubled brightness range moves
+    mid-grey about +-41 DN instead of +-20 DN and fails the band without reading the rng.
+    """
+    grey = np.full((2, 2, 1), 128, np.uint8)
+    corners = [np.rint(_float_result(grey, b, c, g)).ravel()[0]
+               for b in (-0.08, 0.08) for c in (0.85, 1.15) for g in (0.8, 1.2)]
+    lo, hi = int(min(corners)), int(max(corners))
+    bs, cs, gs = [], [], []
+    for seed in range(2000):
+        rng = _RecordingRng(seed)
+        out = photometric_jitter(grey, rng)
+        assert len(rng.draws) == 3, rng.draws
+        b, c, g = rng.draws
+        bs.append(b); cs.append(c); gs.append(g)
+        assert -0.08 <= b <= 0.08 and 0.85 <= c <= 1.15 and 0.8 <= g <= 1.2, (seed, b, c, g)
+        assert lo <= int(out.min()) and int(out.max()) <= hi, f"seed {seed}: mid-grey -> {int(out.min())}..{int(out.max())}, allowed {lo}..{hi}"
+    assert min(bs) < -0.075 and max(bs) > 0.075, (min(bs), max(bs))
+    assert min(cs) < 0.86 and max(cs) > 1.14 and min(gs) < 0.81 and max(gs) > 1.19
+
+
 def check_uint8_property() -> None:
     if given is None:
         skip_check("uint8_property", "hypothesis not installed (dev-only dep; CI installs it)")
@@ -135,7 +182,7 @@ def check_uint8_property() -> None:
 
 
 CHECKS = [check_identity_on_uint8_ramp, check_edge_values_0_255, check_half_rounding_cases, check_near_black_uint8_is_0_255,
-          check_float_frames_unchanged, check_shape_dtype_range, check_uint8_property]
+          check_float_frames_unchanged, check_shape_dtype_range, check_jitter_ranges_seeded, check_uint8_property]
 
 
 def main() -> None:

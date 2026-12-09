@@ -87,8 +87,10 @@ The `state` dict that `render_stage` already takes: `road_edges`/`edges`, `lanes
 8. The road fill appears only when `road_edges` has both a left and a right polyline, and stays between them.
 9. Lane lines are drawn only on the road surface. With a left and a right road edge, every lane polyline is cut where it crosses an edge and only the part between the edges is stroked (same y span as the road fill). Lanes that never touch the road draw nothing. With no edge pair there is no road to clip against, so lanes draw as before.
 10. The ribbon (planner `path_ego` and `--scene-ckpt`) never runs under or through another car. It is a flat ground strip, so the path is cut at the rear of the nearest track box that overlaps the ribbon band (0.15 m short of it). Cars behind the ego or beside the band do not cut it. Drawing only: `path`, the stop bar, the planner cost and the in-path coloring still read the whole path.
-11. Both rules apply only to the far chase camera. The default frame is unchanged.
-12. Related offline tests still pass: `test_viz_fsd_ribbon`, `test_gvd_viz_stage`, `test_rv_contract`, `test_debug_opts`.
+11. No line is drawn where there is no road surface. That covers the agent forecast lines too (the gray dashed fan and the thin most-likely line each track draws, and `state.agents[].path_ego`): they are predicted car paths, not lanes or side roads, and the state carries no data for a side road, so they are clipped to the road surface like the lanes. With no edge pair nothing is clipped.
+12. Colors: agent forecasts are orange (`AGENT_FORECAST`), not the ice blue of the ego ribbon. Only the lead (CIPV) and the car the ribbon ends at get the ice box highlight; cars farther along the same lane stay grey.
+13. Rules 9 to 12 apply only to the far chase camera. The default frame is unchanged.
+14. Related offline tests still pass: `test_viz_fsd_ribbon`, `test_gvd_viz_stage`, `test_rv_contract`, `test_debug_opts`.
 
 ## Verify
 

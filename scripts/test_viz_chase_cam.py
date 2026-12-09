@@ -426,6 +426,14 @@ def check_lane_clip_cuts_at_the_edge() -> None:
     assert len(out) == 1, out
     start = out[0][0]
     assert abs(start["x"] + 10.0) < 0.05 and abs(start["y"] - 65.0) < 0.2, start
+    # Leaves through the right edge and the far end of the span in the same segment: the nearer cut wins.
+    out = _clip_to_road([{"x": 0.0, "y": 95.0}, {"x": 30.0, "y": 105.0}], sides)
+    assert len(out) == 1 and abs(out[0][-1]["x"] - 10.0) < 0.05 and abs(out[0][-1]["y"] - 98.33) < 0.1, out
+    # Straight past the ends of the road span: cut at y = 100, and an approach from y < 0 starts at y = 0.
+    out = _clip_to_road([{"x": 0.0, "y": 95.0}, {"x": 0.0, "y": 105.0}], sides)
+    assert len(out) == 1 and abs(out[0][-1]["y"] - 100.0) < 0.05, out
+    out = _clip_to_road([{"x": 0.0, "y": -5.0}, {"x": 0.0, "y": 5.0}], sides)
+    assert len(out) == 1 and abs(out[0][0]["y"] - 0.0) < 0.05, out
     # A lane that never touches the road gives nothing; one fully inside comes back whole.
     assert _clip_to_road([{"x": 14.0, "y": 5.0}, {"x": 14.0, "y": 95.0}], sides) == []
     inner = [{"x": 1.0, "y": 5.0}, {"x": 2.0, "y": 50.0}, {"x": 3.0, "y": 95.0}]
@@ -516,7 +524,168 @@ def check_scene_ribbon_stops_at_lead_vehicle() -> None:
     n_cut = sum(_blue_at(img, cam, 0.0, y) for y in ys)
     assert n_open >= int(0.7 * len(ys)), f"scene ribbon not drawn with no car: {n_open}/{len(ys)} blue"
     assert n_cut == 0, f"scene ribbon runs on past the lead vehicle: {n_cut}/{len(ys)} blue"
-    print(f"scene ribbon: {n_open}/{len(ys)} blue with no car, {n_cut}/{len(ys)} past a lead at 14 m OK")
+    # No CIPV tagged: the car the scene ribbon ends at wears the highlight; a next-lane car does not.
+    st = _lead_state([dict(car, id=1, x=0.0, y=14.0), dict(car, id=2, x=3.6, y=12.0)])
+    st["planner"] = dict(st.get("planner") or {}, cipv_id=None)
+    st["scene_ckpt"] = {"confidence": 0.9, "centers": [{"x": 0.0, "y": float(y)} for y in LOOKAHEADS_M]}
+    himg = _render_state(st).astype(int)
+    u, v = cam.project(0.0, 14.0, 1.55)
+    assert (himg[v, u][0] - himg[v, u][2]) > 40, f"scene ribbon blocker not highlighted: {himg[v, u]}"
+    u, v = cam.project(3.6, 12.0, 1.55)
+    assert abs(int(himg[v, u][0]) - int(himg[v, u][2])) < 30, himg[v, u]
+    print(f"scene ribbon: {n_open}/{len(ys)} blue with no car, {n_cut}/{len(ys)} past a lead at 14 m; its blocker is highlighted OK")
+
+
+def _review_frames() -> dict[str, dict]:
+    """The exact states ``scripts/render_chase_cam_stills.py`` renders for review."""
+    import python.viz.stage as stage
+    import render_chase_cam_stills as stills
+
+    return stills.build_frames(stage)
+
+
+def _road_mask(st: dict) -> np.ndarray:
+    """The road surface on screen: the polygon between the projected left and right road edge."""
+    import cv2
+
+    from python.viz.stage import _draw_y_lo
+
+    cam = _far_cam(st)
+    lo, hi = _draw_y_lo(cam), cam.ahead_m
+    left = [e for e in st["road_edges"] if e["side"] == "left"][0]["points"]
+    right = [e for e in st["road_edges"] if e["side"] == "right"][0]["points"]
+    ring = [cam.project(p["x"], p["y"], 0.0) for p in left if lo <= p["y"] <= hi]
+    ring += [cam.project(p["x"], p["y"], 0.0) for p in reversed(right) if lo <= p["y"] <= hi]
+    road = np.zeros((cam.height, cam.width), np.uint8)
+    cv2.fillPoly(road, [np.array(ring, dtype=np.int32)], 255)
+    assert int((road > 0).sum()) > 50_000, "road surface mask is empty"
+    return road > 0
+
+
+def _render_without(st: dict, *, lanes: bool = False, forecast: bool = False) -> np.ndarray:
+    from python.viz.stage import VizUI, render_stage
+
+    st = copy.deepcopy(st)
+    ui = VizUI()
+    ui.chase_far = True
+    ui.layers = {0}
+    ui.show_nerd = False
+    if lanes:
+        st["lanes_ext"] = []
+        st["lanes"] = []
+    if forecast:
+        ui.debug.viz_forecast = False
+    return render_stage(st, ui=ui)
+
+
+def _changed(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    d = np.abs(a.astype(np.int16) - b.astype(np.int16)).max(axis=2)
+    d[:24] = 0  # header and bottom note are text
+    d[-30:] = 0
+    return d
+
+
+def check_review_frames_no_line_off_road() -> None:
+    """Lane lines and forecast lines: no pixel outside the drawn road surface, on the reviewed frames."""
+    import cv2
+
+    for name, st in _review_frames().items():
+        road = cv2.dilate(_road_mask(st).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        full = _render_state(st)
+        lines_off = _render_without(st, lanes=True, forecast=True)
+        diff = _changed(full, lines_off) > 0
+        off, on = int((diff & ~road).sum()), int((diff & road).sum())
+        assert off == 0, f"{name}: {off} lane/forecast line pixels outside the road surface"
+        assert on >= 300, f"{name}: lines vanished from the road too ({on} px)"
+        lanes_only = _changed(full, _render_without(st, lanes=True)) > 0
+        fc_only = _changed(full, _render_without(st, forecast=True)) > 0
+        assert int((lanes_only & ~road).sum()) == 0 and int((fc_only & ~road).sum()) == 0
+        print(f"review frame '{name}': line pixels off the road = {off}, on the road = {on} OK")
+
+
+def check_agent_forecast_is_not_ribbon_blue() -> None:
+    """Agent predicted paths get their own hue in far chase; ice blue is the ego ribbon's."""
+    st = _review_frames()["ribbon"]
+    diff = _changed(_render_state(st), _render_without(st, forecast=True))
+    full = _render_state(st).astype(int)
+    strong = diff > 40
+    blue = strong & ((full[:, :, 0] - full[:, :, 2]) > 20)
+    orange = strong & ((full[:, :, 2] - full[:, :, 0]) > 40)
+    assert int(orange.sum()) >= 40, f"no forecast-hued pixels: {int(orange.sum())}"
+    assert int(blue.sum()) == 0, f"{int(blue.sum())} forecast pixels are ice blue like the ego ribbon"
+    print(f"agent forecast: {int(orange.sum())} px in the forecast hue, {int(blue.sum())} px ice blue OK")
+
+
+def check_cars_past_lead_not_highlighted() -> None:
+    """Only the lead (and the car the ribbon ends at) wears the ice highlight; cars farther along the lane stay grey."""
+    st = _review_frames()["lanes"]
+    cam = _far_cam(st)
+    img = _render_state(st).astype(int)
+
+    def top(x: float, y: float) -> np.ndarray:
+        u, v = cam.project(x, y, 1.55)
+        return img[v, u]
+
+    lead = top(0.15, 14.0)  # id 1, the CIPV
+    assert (lead[0] - lead[2]) > 40, f"lead lost its highlight: {lead}"
+    for tid, (x, y) in {8: (0.1, 32.0), 13: (0.05, 50.0)}.items():
+        c = top(x, y)
+        assert abs(int(c[0]) - int(c[2])) < 30, f"car {tid} past the lead shares the ego highlight colour: {c}"
+    # The next-lane car in the ribbon frame was never highlighted and still is not.
+    rb = _review_frames()["ribbon"]
+    rcam = _far_cam(rb)
+    rimg = _render_state(rb).astype(int)
+    u, v = rcam.project(3.6, 12.0, 1.55)
+    side = rimg[v, u]
+    assert abs(int(side[0]) - int(side[2])) < 30, side
+    # No CIPV tagged: the car the ribbon ends at still wears the highlight, the side car does not.
+    nolead = copy.deepcopy(rb)
+    nolead["planner"] = dict(nolead.get("planner") or {}, cipv_id=None)
+    nimg = _render_state(nolead).astype(int)
+    u, v = rcam.project(0.0, 20.0, 1.55)
+    blocker = nimg[v, u]
+    assert (blocker[0] - blocker[2]) > 40, f"the car the ribbon ends at is not highlighted: {blocker}"
+    u, v = rcam.project(3.6, 12.0, 1.55)
+    assert abs(int(nimg[v, u][0]) - int(nimg[v, u][2])) < 30
+    print("highlight: lead blue, cars 8 and 13 past it grey, side car grey; ribbon blocker blue without a CIPV OK")
+
+
+def check_track_forecast_clipped_where_it_leaves_the_road() -> None:
+    """A car heading off the right edge: its most-likely forecast stops at the edge, it is not drawn on the void."""
+    import cv2
+
+    st = copy.deepcopy(_review_frames()["ribbon"])
+    st["tracks"] = list(st["tracks"]) + [
+        {"id": 9, "class": "vehicle", "x": 7.0, "y": 10.0, "speed_mps": 20.0, "yaw": 0.55, "yaw_rate": 0.0},
+    ]
+    road = cv2.dilate(_road_mask(st).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    diff = _changed(_render_state(st), _render_without(st, forecast=True)) > 0
+    assert int((diff & road).sum()) >= 100
+    assert int((diff & ~road).sum()) == 0, f"{int((diff & ~road).sum())} forecast pixels off the road"
+    print(f"track forecast leaving the road: {int((diff & road).sum())} px on it, 0 off it OK")
+
+
+def check_state_fans_on_road_and_not_ribbon_blue() -> None:
+    """``state['agents'][i]['path_ego']`` fans follow the same two rules as the track forecasts."""
+    import cv2
+
+    st = copy.deepcopy(_review_frames()["lanes"])
+    st["agents"] = [
+        {"x": 3.0, "y": 10.0, "yaw": 1.5708, "path_ego": [{"x": 3.0 + 1.0 * i, "y": 10.0 + 2.5 * i} for i in range(0, 25)]},
+        {"x": -3.0, "y": 10.0, "yaw": 1.5708, "path_ego": [{"x": -3.0 - 0.6 * i, "y": 10.0 + 2.0 * i} for i in range(0, 25)]},
+    ]
+    road = cv2.dilate(_road_mask(st).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    full = _render_state(st)
+    stripped = copy.deepcopy(st)
+    stripped["agents"] = []
+    diff = _changed(full, _render_state(stripped))
+    changed = diff > 0
+    assert int((changed & ~road).sum()) == 0, f"{int((changed & ~road).sum())} agent fan pixels off the road"
+    assert int((changed & road).sum()) >= 40, "agent fans vanished"
+    f = full.astype(int)
+    assert int(((diff > 6) & ((f[:, :, 0] - f[:, :, 2]) > 10)).sum()) == 0, "agent fan drawn in ego-ribbon blue"
+    assert int(((diff > 6) & ((f[:, :, 2] - f[:, :, 0]) > 10)).sum()) >= 20, "agent fan not in the forecast hue"
+    print(f"agent state fans: {int((changed & road).sum())} px on the road, 0 off it, none ice blue OK")
 
 
 def check_speed_readout() -> None:
@@ -588,6 +757,11 @@ CHECKS = [
     check_ribbon_clip_ends_at_rear_bumper,
     check_ribbon_stops_at_lead_vehicle,
     check_scene_ribbon_stops_at_lead_vehicle,
+    check_review_frames_no_line_off_road,
+    check_agent_forecast_is_not_ribbon_blue,
+    check_cars_past_lead_not_highlighted,
+    check_state_fans_on_road_and_not_ribbon_blue,
+    check_track_forecast_clipped_where_it_leaves_the_road,
     check_speed_readout,
     check_bev_wins_over_chase_far,
     check_cli_flag_opt_in,

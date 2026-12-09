@@ -57,7 +57,7 @@ FADE_MIN_HEIGHT_M: float = 2.5  # points below this (the road, cars, trucks, sig
 FAR_FOOT_BEYOND_M: float = 120.0  # limit_far_foot: points farther than this from the chase camera ...
 FAR_SPLAT_MAX_RADIUS_PX: int = 1  # ... splat at most (2R+1)^2 = 3x3 px, so a coarse far pixel reads as a dot, never a tile
 ELEV_GROUND_Z_M: float = 0.3  # v4: points above this height are not ground ...
-ELEV_SPLAT_MAX_RADIUS_PX: int = 2  # ... and splat at most (2R+1)^2 = 5x5 px: a depth-edge / grazing foot on a tree, wall or hillside is empty rather than a tile
+ELEV_SPLAT_MAX_RADIUS_PX: int = 3  # ... and splat at most (2R+1)^2 = 7x7 px (R=2 left zebra stripes on hillsides, R=4 let the tiles back): a depth-edge / grazing foot on a tree, wall or hillside is empty rather than a tile
 DOME_FOOT_GAIN: float = 1.6  # dome splats are drawn a bit oversize so source-pixel spacing (not a multiple of the chase pixel) leaves no pinholes
 DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 

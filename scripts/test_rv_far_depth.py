@@ -589,7 +589,7 @@ def test_no_stretch() -> None:
     col = np.array([[200, 170, 120]], np.uint8)
     tree = np.array([[0.0, 30.0, 4.0]])  # canopy 4 m above the ground, a depth-edge splat with a 20 m footprint
     r = D.render_far(tree, col, np.array([20.0]), chase, fade=False)
-    assert 0 < int(r.observed.sum()) <= 25, f"elevated splat covers {int(r.observed.sum())} px (limit 5x5 = 25)"
+    assert 0 < int(r.observed.sum()) <= 49, f"elevated splat covers {int(r.observed.sum())} px (limit 7x7 = 49)"
     road = np.array([[0.0, 30.0, 0.0]])
     r2 = D.render_far(road, col, np.array([20.0]), chase, fade=False)
     assert int(r2.observed.sum()) > 200, "the ground keeps its grazing-angle footprint"

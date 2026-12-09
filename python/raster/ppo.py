@@ -280,9 +280,14 @@ def ppo_update(ac: ActorCritic, X, actions, old_logp, adv, returns, epochs: int 
 
 # --------------------------------------------------------------------------- rollouts + training
 def collect_rollout(ac: ActorCritic, env: S.BatchSim, scenarios: list, horizon: int, rng: np.random.Generator,
-                    bc_anchor: P.MLPPolicy | None = None) -> dict:
+                    bc_anchor: P.MLPPolicy | None = None, shape_progress_w: float = 0.0,
+                    shape_goal_w: float = 0.0) -> dict:
     """Run ``horizon`` steps on every slot. Slots that are done are reset (to their own scenario) only
-    when the whole batch is done. Returns arrays (T, N, ...)."""
+    when the whole batch is done. Returns arrays (T, N, ...).
+
+    ``R`` is the sim reward (what evaluation and the logged returns use). ``RS`` is the TRAINING reward:
+    ``R + shape_progress_w * metres driven this step + shape_goal_w * goals reached this step`` (equal to
+    ``R`` when both weights are 0)."""
     T, N = int(horizon), env.n
     F = ac.actor.obs_dim
     X = np.zeros((T, N, F))
@@ -291,6 +296,7 @@ def collect_rollout(ac: ActorCritic, env: S.BatchSim, scenarios: list, horizon: 
     V = np.zeros((T, N))
     VN = np.zeros((T, N))
     R = np.zeros((T, N))
+    RS = np.zeros((T, N))
     TERM = np.zeros((T, N), bool)
     END = np.zeros((T, N), bool)
     BCL = np.zeros((T, N), np.int64) if bc_anchor is not None else None
@@ -307,8 +313,10 @@ def collect_rollout(ac: ActorCritic, env: S.BatchSim, scenarios: list, horizon: 
         if BCL is not None:
             BCL[t] = bc_anchor.act(f)
         X[t], A[t], LP[t], V[t] = f, a, lp, v
+        odo0 = env.odo.copy()
         obs, r, term, trunc, info = env.step(a)
         R[t] = r
+        RS[t] = r + shape_progress_w * (env.odo - odo0) + shape_goal_w * info["goals_reached"]
         TERM[t] = term
         END[t] = term | trunc
         VN[t] = ac.value(P.env_features(env, obs))
@@ -317,7 +325,7 @@ def collect_rollout(ac: ActorCritic, env: S.BatchSim, scenarios: list, horizon: 
         if ended.any():
             ep_returns.extend(run_ret[ended].tolist())
             run_ret[ended] = 0.0
-    return {"X": X, "A": A, "LP": LP, "V": V, "VN": VN, "R": R, "TERM": TERM, "END": END, "BCL": BCL,
+    return {"X": X, "A": A, "LP": LP, "V": V, "VN": VN, "R": R, "RS": RS, "TERM": TERM, "END": END, "BCL": BCL,
             "ep_returns": ep_returns}
 
 
@@ -341,7 +349,7 @@ def _fit_value(ac: ActorCritic, X, returns, epochs: int, lr: float, seed: int, b
 
 _ENV_DYN = ("x", "y", "z", "psi", "v", "al", "at", "de", "k", "done", "gi", "odo", "odo_stop")
 _CFG_KEYS = ("lr", "horizon", "epochs", "batch", "gamma", "lam", "clip", "vf_coef", "ent_coef", "max_grad_norm",
-             "bc_coef", "target_kl", "n_scenarios", "value_hidden")
+             "bc_coef", "target_kl", "n_scenarios", "value_hidden", "shape_progress_w", "shape_goal_w")
 
 
 def _env_state(env: S.BatchSim) -> dict:
@@ -450,7 +458,8 @@ def train_ppo(road, scenarios, params, init_policy: P.MLPPolicy | None = None, s
               horizon: int = 32, epochs: int = 4, batch: int = 1024, lr: float = 3e-4, gamma: float = 0.99,
               lam: float = 0.95, clip: float = 0.2, vf_coef: float = 0.5, ent_coef: float = 0.0,
               max_grad_norm: float = 0.5, value_hidden: tuple = (64, 64), value_warmup: int = 0,
-              bc_coef: float = 0.0, target_kl: float | None = None, callback=None, resume: dict | None = None) -> dict:
+              bc_coef: float = 0.0, target_kl: float | None = None, callback=None, resume: dict | None = None,
+              shape_progress_w: float = 0.0, shape_goal_w: float = 0.0) -> dict:
     """PPO fine-tune from ``init_policy`` (BC), for ``iters`` more iterations.
 
     Returns {"ac", "log", "state"}: ``state`` (see ``save_train_state``) resumes the run exactly where it
@@ -458,14 +467,17 @@ def train_ppo(road, scenarios, params, init_policy: P.MLPPolicy | None = None, s
     ``n + k`` continuous iterations. On resume the actor-critic, Adam moments, rng stream and env slots come
     from ``state`` (``init_policy`` / ``seed`` / ``value_warmup`` are ignored) and every hyper-parameter must
     equal the saved config. ``callback(it, ac, row)`` runs after every iteration (``it`` counts from the
-    start of the whole run)."""
+    start of the whole run). ``shape_progress_w`` / ``shape_goal_w`` add a TRAINING-only reward term (per
+    metre driven, per goal reached) to the advantages; the logged ``mean_return`` and every evaluation keep
+    using the unshaped sim reward."""
     if len(scenarios) == 0:
         raise ValueError("no training scenarios")
     cfg = {"lr": float(lr), "horizon": int(horizon), "epochs": int(epochs), "batch": int(batch),
            "gamma": float(gamma), "lam": float(lam), "clip": float(clip), "vf_coef": float(vf_coef),
            "ent_coef": float(ent_coef), "max_grad_norm": float(max_grad_norm), "bc_coef": float(bc_coef),
            "target_kl": None if target_kl is None else float(target_kl), "n_scenarios": len(scenarios),
-           "value_hidden": [int(h) for h in value_hidden]}
+           "value_hidden": [int(h) for h in value_hidden], "shape_progress_w": float(shape_progress_w),
+           "shape_goal_w": float(shape_goal_w)}
     env = S.BatchSim(road, len(scenarios), params)
     env.reset_all(scenarios)
     opt = None
@@ -495,8 +507,9 @@ def train_ppo(road, scenarios, params, init_policy: P.MLPPolicy | None = None, s
     log = []
     for it in range(int(iters) + int(value_warmup > 0)):
         warm = it < int(value_warmup > 0)
-        ro = collect_rollout(ac, env, scenarios, horizon, rng, bc_anchor=anchor)
-        adv, ret = gae(ro["R"], ro["V"], ro["VN"], ro["TERM"], ro["END"], gamma, lam)
+        ro = collect_rollout(ac, env, scenarios, horizon, rng, bc_anchor=anchor,
+                             shape_progress_w=shape_progress_w, shape_goal_w=shape_goal_w)
+        adv, ret = gae(ro["RS"], ro["V"], ro["VN"], ro["TERM"], ro["END"], gamma, lam)
         T, N = ro["R"].shape
         Xf = ro["X"].reshape(T * N, -1)
         row = {"iter": it0 + it, "episodes": len(ro["ep_returns"]),

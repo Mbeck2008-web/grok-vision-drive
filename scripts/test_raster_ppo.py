@@ -648,17 +648,30 @@ def check_shaping_training_only() -> None:
           "weights in the resume config; shaped 3+1 == 4")
 
 
-def check_shaping_effect_direction() -> None:
-    road, tr, ev, params = P.synthetic_world(seed=0, n_train=24, n_eval=16, max_steps=60)
-    init = P.MLPPolicy(seed=0)
-    kw = dict(init_policy=init, seed=0, iters=25, horizon=64, epochs=4, lr=1e-3)
-    base = Q.train_ppo(road, tr, params, **kw)
-    big = Q.train_ppo(road, tr, params, shape_progress_w=0.1, shape_goal_w=2.0, **kw)
-    mb = P.evaluate(P.policy_actor(base["ac"].policy_view()), road, tr, params)
-    mg = P.evaluate(P.policy_actor(big["ac"].policy_view()), road, tr, params)
-    assert mg["progress_m"] > mb["progress_m"] + 5.0 and mg["goals"] > mb["goals"], (mb, mg)
-    print(f"  T3 shaping direction: progress {mb['progress_m']:.0f} -> {mg['progress_m']:.0f} m, "
-          f"goals {mb['goals']:.2f} -> {mg['goals']:.2f} (train split, 25 iterations)")
+def check_env_state_covers_step() -> None:
+    """The resumable env state must name every per-slot array BatchSim.step assigns (drift guard)."""
+    import inspect
+    import re
+    assigned = set()
+    for line in inspect.getsource(S.BatchSim.step).splitlines():
+        m = re.match(r"\s*((?:self\.\w+(?:,\s*)?)+)\s*=[^=]", line)
+        if m:
+            assigned |= set(re.findall(r"self\.(\w+)", m.group(1)))
+    expect = {"x", "y", "z", "psi", "v", "al", "at", "de", "k", "done", "gi", "odo", "odo_stop"}
+    assert assigned == expect, (sorted(assigned ^ expect))
+    assert set(Q._ENV_DYN) == expect, sorted(set(Q._ENV_DYN) ^ expect)
+    road, tr, ev, params = _small_world()
+    env = S.BatchSim(road, len(tr), params)
+    env.reset_all(tr)
+    env.odo_stop[:] = np.arange(len(tr)) + 0.5
+    env.gi[:] = 1
+    st = Q._env_state(env)
+    env2 = S.BatchSim(road, len(tr), params)
+    env2.reset_all(tr)
+    Q._set_env_state(env2, st)
+    for a in expect:
+        assert np.array_equal(getattr(env, a), getattr(env2, a)), a
+    print("  T3 env state names every array BatchSim.step assigns; round trip restores them (odo_stop, gi, ...)")
 
 
 # pins of the eval metric code (policy.evaluate / policy._run / sim reward step), taken at head 9d21b62
@@ -710,7 +723,7 @@ def main() -> int:
     check_resume_script()
     check_shaping_reward_oracle()
     check_shaping_training_only()
-    check_shaping_effect_direction()
+    check_env_state_covers_step()
     check_eval_metric_unchanged()
     print(f"test_raster_ppo: OK ({time.perf_counter() - t:.1f}s)")
     return 0

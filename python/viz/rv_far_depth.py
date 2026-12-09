@@ -68,10 +68,14 @@ SKY_INPAINT_REACH_H_PX: int = 200  # an empty pixel is inpainted only when the n
 SKY_INPAINT_SEED_PX: int = 40  # the fill colour is the mean of the dome pixels of its row within this many px
 SKY_INPAINT_REACH_V_PX: int = 160  # ... and the nearest drawn pixel above it in its column is dome within this many px, and the row is above the horizon
 BRIDGE_FULL_PX: int = 8  # v5 disocclusion bridge: an empty run <= this many px between two elevated surfaces is bridged at full alpha ...
-BRIDGE_MAX_PX: int = 48  # ... fading linearly to nothing at this length (a longer run is unseen terrain and stays empty)
+BRIDGE_MAX_PX: int = 64  # ... fading linearly to nothing at this length (a longer run is unseen terrain and stays empty)
 BRIDGE_SMOOTH_PX: int = 13  # the bridge colour is box-smoothed across the runs over this many px
-BRIDGE_REL_LO: float = 0.4  # ... and only while the two sides are at a similar range: |dz| / min(z) <= this: alpha 1, >= BRIDGE_REL_HI: alpha 0 (an object edge)
-BRIDGE_REL_HI: float = 1.0
+BRIDGE_REL_LO: float = 0.4  # |dz| / min(z) of the two sides: <= this they are one surface (colour = the blend of both sides) ...
+BRIDGE_REL_HI: float = 1.0  # rel in [LO, HI]: full alpha, the colour moves from the blend of both sides to the farther side's
+BRIDGE_REL_EDGE: float = 3.0  # HI..EDGE: a real depth step (a rim against what lies behind it): the alpha fades from 1 to BRIDGE_EDGE_ALPHA ...
+BRIDGE_EDGE_ALPHA: float = 0.45
+BRIDGE_EDGE_MAX_PX: int = 24  # a bridge across a depth step (rel > HI) fades out by this run length
+BRIDGE_REL_END: float = 6.0  # ... and on to 0 here (an object against the far background: left empty)
 DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 
 __all__ = [
@@ -625,12 +629,14 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
     Ground, dome and empty-on-one-side runs are never bridged. Vertical runs first, then horizontal. Returns new (rgb, depth, observed, height)."""
     H, W = obs.shape
     elev = obs & (hgt >= ground_z_m) & (depth > 0) & (depth < 0.9 * dome_m)
+    surf = obs & (depth > 0) & (depth < 0.9 * dome_m)  # any drawn surface that is not the dome
     bg = np.asarray(_F.UNKNOWN_RGB, np.float64)
     o_rgb = rgb.astype(np.float64)
     out_rgb, out_dep, out_obs, out_hgt = o_rgb.copy(), depth.copy(), obs.copy(), hgt.copy()
     big = 10 * (H + W)
     for axis in (0, 1):
         e = elev if axis == 0 else elev.T
+        sf = surf if axis == 0 else surf.T
         o = obs if axis == 0 else obs.T
         n0 = e.shape[0]
         pos = np.arange(n0)[:, None] * np.ones((1, e.shape[1]), np.int64)
@@ -639,7 +645,7 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
         cand = ~o & (prv >= 0) & (nxt < n0)
         y, x = np.nonzero(cand)
         a, b = prv[y, x], nxt[y, x]
-        okb = e[a, x] & e[b, x]
+        okb = sf[a, x] & sf[b, x] & (e[a, x] | e[b, x] | (b - a - 1 <= BRIDGE_FULL_PX))  # ground on both sides: only a pinhole-sized run (below)
         y, x, a, b = y[okb], x[okb], a[okb], b[okb]
         if y.size == 0:
             continue
@@ -647,13 +653,20 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
         da = (depth if axis == 0 else depth.T)[a, x].astype(np.float64)
         db = (depth if axis == 0 else depth.T)[b, x].astype(np.float64)
         rel = np.abs(da - db) / np.minimum(da, db)
-        al = np.clip((BRIDGE_REL_HI - rel) / (BRIDGE_REL_HI - BRIDGE_REL_LO), 0.0, 1.0) * np.clip((BRIDGE_MAX_PX - g) / float(BRIDGE_MAX_PX - BRIDGE_FULL_PX), 0.0, 1.0)
+        al_rel = np.where(rel <= BRIDGE_REL_HI, 1.0, np.clip(1.0 - (1.0 - BRIDGE_EDGE_ALPHA) * (rel - BRIDGE_REL_HI) / (BRIDGE_REL_EDGE - BRIDGE_REL_HI), 0.0, 1.0))
+        al_rel = np.where(rel > BRIDGE_REL_EDGE, np.clip(BRIDGE_EDGE_ALPHA * (BRIDGE_REL_END - rel) / (BRIDGE_REL_END - BRIDGE_REL_EDGE), 0.0, BRIDGE_EDGE_ALPHA), al_rel)
+        mx = np.where(rel > BRIDGE_REL_HI, BRIDGE_EDGE_MAX_PX, BRIDGE_MAX_PX)  # a depth step is bridged over short runs only (a long one would be a streak)
+        al = al_rel * np.clip((mx - g) / (mx - float(BRIDGE_FULL_PX)), 0.0, 1.0)
+        grd = ~(e[a, x] & e[b, x])  # a run with the ground on either side is bridged only when it is small and the two sides are one surface
+        al = np.where(grd, np.where((g <= BRIDGE_FULL_PX) & (rel <= BRIDGE_REL_LO), 1.0, 0.0), al)
         keep = al > 0.02
-        y, x, a, b, g, al, da, db = y[keep], x[keep], a[keep], b[keep], g[keep], al[keep], da[keep], db[keep]
+        y, x, a, b, g, al, da, db, rel = y[keep], x[keep], a[keep], b[keep], g[keep], al[keep], da[keep], db[keep], rel[keep]
         t = (y - a) / (b - a).astype(np.float64)
         ca = (o_rgb if axis == 0 else o_rgb.transpose(1, 0, 2))[a, x]
         cb = (o_rgb if axis == 0 else o_rgb.transpose(1, 0, 2))[b, x]
         col = (1.0 - t)[:, None] * ca + t[:, None] * cb
+        wf = np.clip((rel - BRIDGE_REL_LO) / (BRIDGE_REL_HI - BRIDGE_REL_LO), 0.0, 1.0)[:, None]  # a depth step: the farther surface continues behind the nearer rim, never the rim itself
+        col = (1.0 - wf) * col + wf * np.where((da >= db)[:, None], ca, cb)
         ha = (hgt if axis == 0 else hgt.T)[a, x]
         hb = (hgt if axis == 0 else hgt.T)[b, x]
         yy, xx = (y, x) if axis == 0 else (x, y)
@@ -733,7 +746,7 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
             a = s_alp[soft][:, None]
             rgb0[soft] = np.rint(a * s_rgb[soft] + (1.0 - a) * rgb0[soft].astype(np.float32)).astype(np.uint8)
             dep0[soft] = s_dep[soft]
-            hgt0[soft] = 0.0
+            hgt0[soft] = ELEV_GROUND_Z_M  # soft strips come only from elevated points
             obs0[soft] = s_alp[soft] >= 0.1
         base = _F.SplatRender(rgb0, dep0, obs0, lab0, base.point_count + int(rect.sum()), hgt0)
     if close_gaps:

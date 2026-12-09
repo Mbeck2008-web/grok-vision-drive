@@ -79,6 +79,21 @@ POLE = (136, 128, 120)
 MAX_AGENTS = 32
 MAX_FORECAST = 16
 STAGE_W, STAGE_H = 1280, 800
+# Far chase mode (opt-in, VizUI.chase_far). Eye sits pull_back_m behind the ego at
+# CHASE_FAR_HEIGHT_RATIO of that height, so the pitch stays near 17 deg as it is
+# pulled back. Look-at shares the eye x, so a straight path stays on the center line.
+CHASE_FAR_BACK_M = 46.0
+CHASE_FAR_HEIGHT_RATIO = 0.43
+CHASE_FAR_LOOK_Y_M = 20.0
+ASPHALT = (40, 38, 36)
+CHASE_EGO_BODY = (28, 26, 26)
+CHASE_EGO_EDGE = (112, 106, 100)
+TAIL_LIGHT = (36, 36, 236)
+# Far chase: an agent's predicted path is not the ego ribbon, so it gets its own hue (BGR orange)
+# instead of the ice blue the ribbon and the lead highlight use.
+AGENT_FORECAST = (52, 140, 232)
+RIBBON_LEAD_GAP_M = 0.15  # far chase: the ribbon ends this far short of the car it runs into
+MPS_TO_MPH = 2.2369362920544
 # Fade the tail of whatever polyline exists. Do not invent meters past the last point.
 # Furniture fade (cameras.yaml viz.fade_frac) is separate and must not pad this ribbon.
 CORRIDOR_FADE_FRAC = 0.40
@@ -93,6 +108,7 @@ class VizUI:
     show_help: bool = False
     layers: set[int] = field(default_factory=set)
     top_down: bool = False  # default = chase 3/4 bird; T toggles BEV
+    chase_far: bool = False  # opt-in: camera pulled far back and up (--chase-far). T still wins.
     nerd_tab: str = "live"  # live | drive | viz | model | cams | keys
     debug: DebugOpts = field(default_factory=DebugOpts)
     debug_sel: int = 0
@@ -506,6 +522,8 @@ class Cam:
     fade_frac: float = -1.0
     width: int = STAGE_W
     height: int = STAGE_H
+    chase_far: bool = False
+    pull_back_m: float = CHASE_FAR_BACK_M
     _basis: tuple | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -521,7 +539,10 @@ class Cam:
             cam = np.array(self.eye, dtype=np.float64)
             # Same x as the lens. A look target off that line yaws the basis,
             # and a straight path then leans across the car.
-            target = np.array([float(cam[0]), 16.0, -0.8], dtype=np.float64)
+            if self.far:
+                target = np.array([float(cam[0]), CHASE_FAR_LOOK_Y_M, 0.0], dtype=np.float64)
+            else:
+                target = np.array([float(cam[0]), 16.0, -0.8], dtype=np.float64)
             forward = target - cam
             forward = forward / (np.linalg.norm(forward) + 1e-9)
             world_up = np.array([0.0, 0.0, 1.0])
@@ -533,9 +554,17 @@ class Cam:
             self._basis = (cam, forward, right, up, float(f))
 
     @property
+    def far(self) -> bool:
+        """Far chase camera. BEV wins when both are asked for."""
+        return bool(self.chase_far) and not self.top_down
+
+    @property
     def eye(self) -> tuple[float, float, float]:
         if self.top_down:
             return (0.0, -8.0, 40.0)
+        if self.far:
+            back = max(1.0, float(self.pull_back_m))
+            return (0.0, -back, back * CHASE_FAR_HEIGHT_RATIO)
         # Centered behind the ego. A lateral offset leans a straight path
         # off the car. Draw range is longer; the lens stays here.
         return (0.0, -16.5, 5.4)
@@ -925,6 +954,190 @@ def _draw_ground(img: np.ndarray, cam: Cam) -> None:
     cv2.fillPoly(img, [np.array([far_l, far_r, near_r, near_l], dtype=np.int32)], (15, 12, 10))
 
 
+def _road_sides(cam: Cam, edges: Any) -> dict[str, list[dict[str, float]]]:
+    """The left and right road edge polylines the stage was given, or {} without a pair.
+
+    One polyline per side (the longest in the draw span), sorted near to far.
+    Nothing is invented from lanes or a default width.
+    """
+    sides: dict[str, list[dict[str, float]]] = {}
+    for e in edges or []:
+        if not isinstance(e, dict):
+            continue
+        side = str(e.get("side") or "")
+        pts = [p for p in _poly_points(e) if _draw_y_lo(cam) <= p["y"] <= cam.ahead_m]
+        if side in ("left", "right") and len(pts) >= 2 and len(pts) > len(sides.get(side, [])):
+            sides[side] = sorted(pts, key=lambda p: p["y"])
+    if "left" not in sides or "right" not in sides:
+        return {}
+    return sides
+
+
+def _draw_road_surface(img: np.ndarray, cam: Cam, edges: Any) -> None:
+    """Far chase only: fill between the left and right road edge the stage was given.
+
+    No pair of edges, no fill. Nothing is invented from lanes or a default width.
+    """
+    sides = _road_sides(cam, edges)
+    if not sides:
+        return
+    ring = _proj_poly(cam, sides["left"]) + _proj_poly(cam, sides["right"][::-1])
+    cv2.fillPoly(img, [np.array(ring, dtype=np.int32)], ASPHALT)
+
+
+def _clip_to_road(
+    pts: list[dict[str, float]], sides: dict[str, list[dict[str, float]]],
+) -> list[list[dict[str, float]]]:
+    """Pieces of a polyline (lane or forecast) that lie on the road surface.
+
+    The road surface is what ``_draw_road_surface`` fills: between the left and right
+    edge, inside their shared y span. A segment that crosses an edge or an end of that
+    span is cut at the crossing. Point order is kept (forecasts are not monotonic in y).
+    """
+    if not sides or len(pts) < 2:
+        return []
+    lo = max(sides["left"][0]["y"], sides["right"][0]["y"])
+    hi = min(sides["left"][-1]["y"], sides["right"][-1]["y"])
+    if hi <= lo:
+        return []
+    ly = [p["y"] for p in sides["left"]]
+    lx = [p["x"] for p in sides["left"]]
+    ry = [p["y"] for p in sides["right"]]
+    rx = [p["x"] for p in sides["right"]]
+
+    def margins(p: dict[str, float]) -> tuple[float, float, float, float]:
+        """Signed distance to the left edge, right edge, near and far end of the road span (>= 0 is on it)."""
+        return (
+            p["x"] - float(np.interp(p["y"], ly, lx)),
+            float(np.interp(p["y"], ry, rx)) - p["x"],
+            p["y"] - lo,
+            hi - p["y"],
+        )
+
+    def at(a: dict[str, float], b: dict[str, float], t: float) -> dict[str, float]:
+        return {"x": a["x"] + (b["x"] - a["x"]) * t, "y": a["y"] + (b["y"] - a["y"]) * t}
+
+    pieces: list[list[dict[str, float]]] = []
+    cur: list[dict[str, float]] = []
+    for a, b in zip(pts, pts[1:]):
+        ma, mb = margins(a), margins(b)
+        a_on, b_on = min(ma) >= 0.0, min(mb) >= 0.0
+        if a_on and not cur:
+            cur = [a]
+        if a_on and b_on:
+            cur.append(b)
+            continue
+        if a_on:  # leaves the road: the first boundary it reaches
+            t = min(x / (x - y) for x, y in zip(ma, mb) if y < 0.0)
+            cur.append(at(a, b, t))
+            pieces.append(cur)
+            cur = []
+        elif b_on:  # enters the road: after the last boundary it was beyond
+            t = max(x / (x - y) for x, y in zip(ma, mb) if x < 0.0)
+            cur = [at(a, b, t), b]
+    if len(cur) >= 2:
+        pieces.append(cur)
+    return [pc for pc in pieces if len(pc) >= 2]
+
+
+def _track_rear_y(t: dict[str, Any], half_w: float, path: list[dict[str, Any]]) -> float | None:
+    """Rear edge (y, m) of a track box when it sits in a ribbon of half width ``half_w``, else None.
+
+    The box is the one ``_draw_tracks`` draws. Cars behind the ego or beside the band
+    do not count. The band follows the path centerline at the car's rear, center and nose.
+    """
+    try:
+        L, W, _h = _track_dims(t, track_cls(t))
+        tx, ty = float(t.get("x") or 0.0), float(t.get("y") or 0.0)
+        yaw = float(t["yaw"]) if t.get("yaw") is not None else math.pi / 2
+    except (TypeError, ValueError):
+        return None
+    ex = abs(math.cos(yaw)) * L * 0.5 + abs(math.sin(yaw)) * W * 0.5
+    ey = abs(math.sin(yaw)) * L * 0.5 + abs(math.cos(yaw)) * W * 0.5
+    rear = ty - ey
+    pts = sorted(((float(p.get("y") or 0.0), float(p.get("x") or 0.0)) for p in path), key=lambda q: q[0])
+    if rear <= 0.0 or len(pts) < 2 or rear > pts[-1][0]:
+        return None
+    ys, xs = [q[0] for q in pts], [q[1] for q in pts]
+    for y in (rear, ty, ty + ey):
+        if abs(tx - float(np.interp(y, ys, xs))) < half_w + ex:
+            return rear
+    return None
+
+
+def _ribbon_blocker(
+    path: list[dict[str, Any]], half_w: float, tracks: list[dict[str, Any]],
+) -> tuple[float, dict[str, Any]] | None:
+    """(rear y, track) of the nearest car whose box sits in the ribbon band, or None."""
+    if len(path) < 2 or half_w <= 0.0:
+        return None
+    best: tuple[float, dict[str, Any]] | None = None
+    for t in tracks:
+        if not isinstance(t, dict):
+            continue
+        r = _track_rear_y(t, half_w, path)
+        if r is not None and (best is None or r < best[0]):
+            best = (r, t)
+    return best
+
+
+def _clip_ribbon_at_vehicles(
+    path: list[dict[str, Any]], half_w: float, tracks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Far chase: end the ribbon at the rear of the nearest car it would run into.
+
+    The ribbon is drawn flat on the ground, so past a car it would read as running
+    under or through it. Cut the path there (interpolated) instead of masking pixels.
+    """
+    hit = _ribbon_blocker(path, half_w, tracks)
+    if hit is None:
+        return path
+    cut = hit[0] - RIBBON_LEAD_GAP_M
+    out: list[dict[str, Any]] = []
+    for a, b in zip(path, path[1:]):
+        ya, yb = float(a.get("y") or 0.0), float(b.get("y") or 0.0)
+        if not out:
+            if ya >= cut:
+                return []
+            out.append(a)
+        if yb < cut:
+            out.append(b)
+            continue
+        t = 0.0 if abs(yb - ya) < 1e-9 else (cut - ya) / (yb - ya)
+        t = max(0.0, min(1.0, t))
+        end = dict(b)
+        end["x"] = float(a.get("x") or 0.0) + (float(b.get("x") or 0.0) - float(a.get("x") or 0.0)) * t
+        end["y"] = cut
+        out.append(end)
+        break
+    return out if len(out) >= 2 else []
+
+
+def _draw_tail_lights(img: np.ndarray, cam: Cam) -> None:
+    rear_y = -EGO_LENGTH_M * 0.5 - 0.02
+    r = max(1, int(round(0.17 * cam.scale_at(0.0))))
+    for sx in (-1.0, 1.0):
+        u, v = cam.project(sx * (EGO_WIDTH_M * 0.5 - 0.32), rear_y, 0.8)
+        cv2.circle(img, (u, v), r, TAIL_LIGHT, -1, cv2.LINE_AA)
+
+
+def chase_speed_text(state: dict[str, Any]) -> str:
+    """Ego speed in whole mph for the far chase readout. ``--`` when unknown."""
+    ego = state.get("ego") if isinstance(state.get("ego"), dict) else {}
+    try:
+        mps = float(ego.get("speed_mps"))
+    except (TypeError, ValueError):
+        return "--"
+    if not math.isfinite(mps):
+        return "--"
+    return str(int(round(max(0.0, mps) * MPS_TO_MPH)))
+
+
+def _draw_speed_readout(img: np.ndarray, state: dict[str, Any]) -> None:
+    cv2.putText(img, chase_speed_text(state), (24, 100), cv2.FONT_HERSHEY_SIMPLEX, 2.6, PAPER, 4, cv2.LINE_AA)
+    cv2.putText(img, "mph", (28, 124), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (134, 124, 114), 1, cv2.LINE_AA)
+
+
 def _draw_fog(img: np.ndarray, cam: Cam) -> None:
     """Void the sky plus a thin horizon fade — horizon is the draw-ahead range."""
     h, w = img.shape[:2]
@@ -1040,7 +1253,15 @@ def drawn_lane_records(
     return classify_lane_roles(pending)
 
 
-def _draw_lanes(img: np.ndarray, lanes: list, cam: Cam, *, smoke: bool, state: dict[str, Any] | None = None) -> None:
+def _draw_lanes(
+    img: np.ndarray,
+    lanes: list,
+    cam: Cam,
+    *,
+    smoke: bool,
+    state: dict[str, Any] | None = None,
+    road_sides: dict[str, list[dict[str, float]]] | None = None,
+) -> None:
     del smoke  # drawn_lane_records reads viz_smoke off state; callers still pass it
     records = drawn_lane_records(state, lanes, cam)
     if state is not None:
@@ -1064,10 +1285,12 @@ def _draw_lanes(img: np.ndarray, lanes: list, cam: Cam, *, smoke: bool, state: d
         # Follow every point on this boundary, including the short run past
         # the blue path when that path is in the frame. A curve stays a curve.
         # The run does not continue out to the cabin span.
-        _stroke_world(
-            img, cam, pts, color, thick,
-            dashed=dashed or dash_default, dash=10 if mode == "solid" and not dashed else 8, gap=5,
-        )
+        # Far chase with a road pair: paint only where the road fill is.
+        for piece in (_clip_to_road(pts, road_sides) if road_sides else [pts]):
+            _stroke_world(
+                img, cam, piece, color, thick,
+                dashed=dashed or dash_default, dash=10 if mode == "solid" and not dashed else 8, gap=5,
+            )
 
 
 def _draw_edge_piece(
@@ -1578,6 +1801,7 @@ def _draw_tracks(
     cipv_id: int | None,
     show_ids: bool = False,
     show_vel: bool = False,
+    far_hot: dict[str, Any] | None = None,
 ) -> None:
     ordered = sorted(tracks, key=lambda t: float(t.get("y") or 0), reverse=True)
     for t in ordered:
@@ -1589,7 +1813,9 @@ def _draw_tracks(
         far = _furniture_alpha(cam, y_track)
         lead = is_lead(t, cipv_id)
         hazard = is_hazard(t, state, cipv_id)
-        hot = lead or in_path(t, path, path_width)
+        # Far chase: the ice highlight belongs to the lead and to the car the ribbon ends at.
+        # Cars farther down the same lane are past the ribbon, so they stay plain grey.
+        hot = lead or ((t is far_hot) if cam.far else in_path(t, path, path_width))
         col = HAZARD if hazard else (IN_PATH if hot else GHOST)
         stroke = (160, 168, 242) if hazard else (ICE_HI if hot else PAPER)
         alpha = (0.85 if hot else 0.74) * far
@@ -1638,6 +1864,10 @@ def _draw_ego(img: np.ndarray, cam: Cam, engaged: bool) -> None:
     if engaged:
         _draw_underglow(img, True, cam)
     yaw = math.pi / 2
+    if cam.far:
+        _draw_box(img, cam, 0.0, 0.0, yaw, EGO_LENGTH_M, EGO_WIDTH_M, 1.5, CHASE_EGO_BODY, 1.0, CHASE_EGO_EDGE, 1)
+        _draw_tail_lights(img, cam)
+        return
     _draw_box(img, cam, 0.0, 0.0, yaw, EGO_LENGTH_M, EGO_WIDTH_M, 1.5, EGO_BODY, 1.0, EGO_EDGE, 1)
 
 
@@ -1684,32 +1914,49 @@ def _fan_ahead(tr: dict[str, Any] | None, points: list) -> list:
     return ahead
 
 
-def _draw_agent_forecasts(img: np.ndarray, tr: dict[str, Any], cam: Cam) -> None:
+def _forecast_pieces(
+    cam: Cam, pts: list, road_sides: dict[str, list[dict[str, float]]] | None,
+) -> list[list[tuple[int, int]]]:
+    """Projected pieces of a forecast polyline. Far chase with a road: only the part on the road."""
+    if not road_sides:
+        return [[cam.project(p[0], p[1], 0.04) for p in pts]]
+    world = [{"x": float(p[0]), "y": float(p[1])} for p in pts]
+    return [[cam.project(q["x"], q["y"], 0.04) for q in piece] for piece in _clip_to_road(world, road_sides)]
+
+
+def _draw_agent_forecasts(
+    img: np.ndarray, tr: dict[str, Any], cam: Cam,
+    road_sides: dict[str, list[dict[str, float]]] | None = None,
+) -> None:
     modes = predict_modes(tr)
     if not modes:
         return
     # Thin ground line only. No disc, halo, or centroid mark on the box face.
-    m0 = _fan_ahead(tr, modes[0]["points"])
-    for i in range(len(m0) - 1):
-        a = cam.project(m0[i][0], m0[i][1], 0.04)
-        b = cam.project(m0[i + 1][0], m0[i + 1][1], 0.04)
-        cv2.line(img, a, b, ICE, 1, cv2.LINE_AA)
+    # Far chase: its own hue (not the ego ice blue) and nothing off the road surface.
+    m0 = [(float(p[0]), float(p[1])) for p in _fan_ahead(tr, modes[0]["points"])]
+    for piece in _forecast_pieces(cam, m0, road_sides) if len(m0) >= 2 else []:
+        for i in range(len(piece) - 1):
+            cv2.line(img, piece[i], piece[i + 1], AGENT_FORECAST if cam.far else ICE, 1, cv2.LINE_AA)
     for m in modes[1:]:
-        pts = [cam.project(p[0], p[1], 0.04) for p in _fan_ahead(tr, m["points"])]
-        for i in range(0, len(pts) - 1, 2):
-            cv2.line(img, pts[i], pts[min(i + 1, len(pts) - 1)], (100, 100, 100), 1, cv2.LINE_AA)
+        alt = [(float(p[0]), float(p[1])) for p in _fan_ahead(tr, m["points"])]
+        for pts in _forecast_pieces(cam, alt, road_sides) if len(alt) >= 2 else []:
+            for i in range(0, len(pts) - 1, 2):
+                cv2.line(img, pts[i], pts[min(i + 1, len(pts) - 1)], (100, 100, 100), 1, cv2.LINE_AA)
 
 
-def _draw_state_fans(img: np.ndarray, agents: list, cam: Cam) -> None:
+def _draw_state_fans(
+    img: np.ndarray, agents: list, cam: Cam,
+    road_sides: dict[str, list[dict[str, float]]] | None = None,
+) -> None:
     """Mode-0 fans already written into state.agents (same toy math as predict_modes)."""
     for ag in agents or []:
         raw = ag.get("path_ego") if isinstance(ag, dict) else ag
         pts = _fan_ahead(ag if isinstance(ag, dict) else {}, _poly_points(raw))
         if len(pts) < 2:
             continue
-        screen = _proj_poly(cam, pts, 0.04)
-        _stroke_poly(img, screen, _mix(ICE, 0.30), 1)
-
+        color = _mix(AGENT_FORECAST, 0.55) if cam.far else _mix(ICE, 0.30)
+        for piece in _forecast_pieces(cam, [(p["x"], p["y"]) for p in pts], road_sides):
+            _stroke_poly(img, piece, color, 1)
 
 
 def _scene_ckpt_is_stale(state: dict[str, Any]) -> bool:
@@ -1767,12 +2014,19 @@ def _scene_ckpt_ribbon_path(state: dict[str, Any]) -> tuple[list[dict[str, float
     return poly, conf
 
 
-def _draw_scene_ckpt_ribbon(img: np.ndarray, state: dict[str, Any], cam: Cam) -> None:
-    """Perceived lane centers from --scene-ckpt. Never writes path_ego."""
+def _draw_scene_ckpt_ribbon(
+    img: np.ndarray, state: dict[str, Any], cam: Cam, blockers: list[dict[str, Any]] | None = None,
+) -> None:
+    """Perceived lane centers from --scene-ckpt. Never writes path_ego.
+
+    ``blockers`` (far chase) are the cars drawn this frame; the ribbon stops at the first one.
+    """
     got = _scene_ckpt_ribbon_path(state)
     if got is None:
         return
     poly, conf = got
+    if blockers:
+        poly = _clip_ribbon_at_vehicles(poly, EGO_WIDTH_M * 0.5, blockers)
     _draw_filled_corridor(
         img, poly, 1.0, cam,
         half_w=EGO_WIDTH_M * 0.5,
@@ -1814,6 +2068,7 @@ def render_stage(
     stage_h = int(height or STAGE_H)
     cam = Cam(
         top_down=ui.top_down,
+        chase_far=bool(getattr(ui, "chase_far", False)),
         ahead_m=draw.ahead_m,
         behind_m=draw.behind_m,
         fade_frac=draw.fade_frac,
@@ -1889,10 +2144,17 @@ def render_stage(
     show_ghosts = bool(dbg.viz_ghosts)
 
     _draw_ground(img, cam)
+    road_edges_in = state.get("road_edges") or state.get("edges") or []
+    far_road = _road_sides(cam, road_edges_in) if cam.far else None
+    if cam.far:
+        _draw_road_surface(img, cam, road_edges_in)
     if (not clean) and dbg.viz_occ:
         draw_occupancy(img, cam, list(state.get("tracks") or []), path, path_width)
     if dbg.viz_lanes:
-        _draw_lanes(img, state.get("lanes_ext") or state.get("lanes") or [], cam, smoke=smoke, state=state)
+        _draw_lanes(
+            img, state.get("lanes_ext") or state.get("lanes") or [], cam, smoke=smoke, state=state,
+            road_sides=far_road,
+        )
     if dbg.viz_lanes:
         _draw_edges(img, state.get("road_edges") or state.get("edges") or [], cam, state)
     if (not clean) and dbg.viz_lane_poly:
@@ -1902,31 +2164,45 @@ def render_stage(
     all_tracks = list(state.get("tracks") or [])[:MAX_AGENTS]
     tracks = all_tracks if show_ghosts else []
 
+    # Far chase draws the ribbon flat on the ground, so it ends at the car it runs into.
+    blockers = tracks if cam.far else []
+    far_hot: dict[str, Any] | None = None  # far chase: the one car the ribbon ends at (besides the lead)
     ribbon_on_ego = None
     scene_ribbon = _scene_ckpt_ribbon_path(state)
     if show_path and scene_ribbon is None:
         intent = pace_scale(state)
         body_half = paint_half_m(half_w)
         disp = _ribbon_display_gain(state, path_conf)
+        # Only what is drawn is cut. `path` itself stays whole: in_path, the stop bar and the
+        # planner cost read it, and the lead must keep its in-path look.
+        draw_path, draw_ghost = path, ghost
+        if blockers:
+            hit = _ribbon_blocker(path, body_half, blockers)
+            far_hot = hit[1] if hit else None
+            draw_path = _clip_ribbon_at_vehicles(path, body_half, blockers)
+            draw_ghost = _clip_ribbon_at_vehicles(ghost, body_half * 0.62, blockers) if ghost else ghost
         # Preview stays dimmer. A shadow ghost is thinner and only off the clean cabin.
-        if ghost and not clean:
+        if draw_ghost and not clean:
             _draw_filled_corridor(
-                img, ghost, path_conf, cam,
+                img, draw_ghost, path_conf, cam,
                 half_w=paint_half_m(half_w) * 0.62,
                 intent=intent * 0.40,
                 preview=False,
                 gain=(0.55 if preview else 1.0) * disp,
             )
         _draw_filled_corridor(
-            img, path, path_conf, cam,
+            img, draw_path, path_conf, cam,
             half_w=body_half,
             intent=intent,
             preview=preview,
             gain=(0.62 if preview else 1.0) * disp,
         )
-        ribbon_on_ego = (path, path_conf, body_half, intent, preview)
+        ribbon_on_ego = (draw_path, path_conf, body_half, intent, preview)
+    if blockers and scene_ribbon is not None:
+        hit = _ribbon_blocker(scene_ribbon[0], EGO_WIDTH_M * 0.5, blockers)
+        far_hot = hit[1] if hit else None
     if not _scene_ckpt_is_stale(state):
-        _draw_scene_ckpt_ribbon(img, state, cam)
+        _draw_scene_ckpt_ribbon(img, state, cam, blockers)
     if show_path:
         if scene_ribbon is not None:
             bar_path, _bar_conf = scene_ribbon
@@ -1948,13 +2224,14 @@ def render_stage(
             for tr in tracks:
                 if n_forecast >= MAX_FORECAST:
                     break
-                _draw_agent_forecasts(img, tr, cam)
+                _draw_agent_forecasts(img, tr, cam, far_road)
                 n_forecast += 1
-        _draw_state_fans(img, state.get("agents") or [], cam)
+        _draw_state_fans(img, state.get("agents") or [], cam, far_road)
 
     if show_ghosts:
         _draw_tracks(
             img, tracks, cam, path=path, path_width=path_width, state=state, cipv_id=cipv_id,
+            far_hot=far_hot,
             show_ids=(not clean) and dbg.viz_ids,
             show_vel=(not clean) and dbg.viz_vel,
         )
@@ -2015,7 +2292,9 @@ def render_stage(
     word, word_col = cabin_drive_word(state)
     cv2.putText(img, word, (118, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.4, word_col, 1, cv2.LINE_AA)
     _draw_conf_gate_tag(img, state, x=max(260, int(stage_w) - 280))
-    cam_lbl = "BEV debug" if ui.top_down else "chase 3/4"
+    cam_lbl = "BEV debug" if ui.top_down else ("chase far" if cam.far else "chase 3/4")
+    if cam.far:
+        _draw_speed_readout(img, state)
     cv2.putText(img, cam_lbl, (stage_w - 120, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (90, 90, 90), 1, cv2.LINE_AA)
     note = scene_note(state)
     tag = scene_ckpt_mode_tag(state)

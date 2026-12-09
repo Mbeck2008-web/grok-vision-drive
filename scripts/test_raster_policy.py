@@ -18,6 +18,8 @@ P7  Expert: the lookahead expert never mutates the env it plans for, is determin
 P8  Eval: every metric is finite, rates lie in [0, 1]; same inputs -> same metrics.
 P9  Learning (synthetic curvy roads, no /data needed): expert >> random, and BC+DAgger
     beats random on return, off-road rate and goals, and gets close to the expert.
+P10 Road preview (policy input beyond the sim obs): on-road / lane-direction samples along the
+    route and straight ahead match hand geometry; read-only on the env.
 """
 from __future__ import annotations
 
@@ -56,7 +58,7 @@ def _obs(n=4, rng=None):
 
 # ----------------------------------------------------------------------------- P1
 def check_features() -> None:
-    assert P.OBS_DIM == 20 and P.N_ACTIONS == S.N_ACTIONS == 12
+    assert P.OBS_DIM == 27 and P.N_ACTIONS == S.N_ACTIONS == 12
     o = _obs(5)
     X = P.obs_features(o)
     assert X.shape == (5, P.OBS_DIM) and X.dtype == np.float64 and np.all(np.isfinite(X))
@@ -95,14 +97,14 @@ def check_features() -> None:
         else:
             raise AssertionError(f"bad obs accepted: { {k: v.shape for k, v in bad.items()} }")
     pol = P.MLPPolicy(seed=0)
-    for bad in (np.zeros((3, P.OBS_DIM + 1)), np.zeros((2, 3, P.OBS_DIM)), np.zeros(P.OBS_DIM - 1)):
+    for bad in (np.zeros((3, P.FEAT_DIM + 1)), np.zeros((2, 3, P.FEAT_DIM)), np.zeros(P.FEAT_DIM - 1)):
         try:
             pol.act(bad)
         except ValueError:
             pass
         else:
             raise AssertionError(f"bad feature shape accepted: {bad.shape}")
-    assert pol.act(np.zeros(P.OBS_DIM)).shape == (1,)
+    assert pol.act(np.zeros(P.FEAT_DIM)).shape == (1,)
     print("  P1 features: finite, bounded, sign-kept, mask honoured, scalar==batch row, shape guards")
 
 
@@ -114,14 +116,14 @@ def check_action_validity_fuzz() -> None:
     untrained = P.MLPPolicy(seed=1)
     trained = P.MLPPolicy(seed=2)
     rng = np.random.default_rng(0)
-    X = rng.normal(size=(256, P.OBS_DIM))
+    X = rng.normal(size=(256, P.FEAT_DIM))
     y = rng.integers(0, P.N_ACTIONS, 256)
     P.fit_bc(trained, X, y, epochs=3, seed=0)
     vals = st.one_of(st.floats(allow_nan=True, allow_infinity=True, width=64),
                      st.sampled_from([0.0, -0.0, 1e300, -1e300, np.nan, np.inf, -np.inf, 5e-324]))
 
     @settings(max_examples=300, deadline=None, derandomize=True, suppress_health_check=list(HealthCheck))
-    @given(arrays(np.float64, st.tuples(st.integers(1, 6), st.just(P.OBS_DIM)), elements=vals))
+    @given(arrays(np.float64, st.tuples(st.integers(1, 6), st.just(P.FEAT_DIM)), elements=vals))
     def prop(Xf):
         for pol in (untrained, trained):
             lg = pol.logits(Xf)
@@ -136,7 +138,8 @@ def check_action_validity_fuzz() -> None:
     @given(arrays(np.float64, (3, 8), elements=vals), arrays(np.float64, (3, 3, 3), elements=vals),
            arrays(np.float64, (3, 3), elements=vals))
     def prop_obs(ego, goals, mask):
-        a = trained.act_obs({"ego": ego, "goals": goals, "goal_mask": mask})
+        X = P.obs_features({"ego": ego, "goals": goals, "goal_mask": mask})
+        a = trained.act(np.concatenate([X, np.zeros((3, P.PREVIEW_DIM))], 1))
         assert a.shape == (3,) and np.all((a >= 0) & (a < P.N_ACTIONS))
 
     prop_obs()
@@ -154,7 +157,7 @@ def check_determinism() -> None:
     assert all(np.array_equal(sa[k], sb[k]) for k in sa)
     assert any(not np.array_equal(sa[k], sc[k]) for k in sa if k.startswith("W"))
     rng = np.random.default_rng(1)
-    X = rng.normal(size=(300, P.OBS_DIM))
+    X = rng.normal(size=(300, P.FEAT_DIM))
     y = (X[:, 0] > 0).astype(np.int64) * 5
     la = P.fit_bc(a, X, y, epochs=4, seed=3)
     lb = P.fit_bc(b, X, y, epochs=4, seed=3)
@@ -182,7 +185,7 @@ def check_determinism() -> None:
 def check_checkpoint() -> None:
     pol = P.MLPPolicy(seed=3, hidden=(32, 16))
     rng = np.random.default_rng(0)
-    X = rng.normal(size=(128, P.OBS_DIM))
+    X = rng.normal(size=(128, P.FEAT_DIM))
     P.fit_bc(pol, X, rng.integers(0, 12, 128), epochs=2, seed=0)
     with tempfile.TemporaryDirectory() as td:
         f = Path(td) / "ckpt.npz"
@@ -192,7 +195,7 @@ def check_checkpoint() -> None:
         assert q.hidden == pol.hidden
         sa, sb = pol.state_dict(), q.state_dict()
         assert sa.keys() == sb.keys() and all(np.array_equal(sa[k], sb[k]) and sa[k].dtype == sb[k].dtype for k in sa)
-        Z = np.vstack([X, np.full((1, P.OBS_DIM), np.nan), np.full((1, P.OBS_DIM), 1e300)])
+        Z = np.vstack([X, np.full((1, P.FEAT_DIM), np.nan), np.full((1, P.FEAT_DIM), 1e300)])
         assert np.array_equal(pol.logits(Z), q.logits(Z))
         with np.load(f, allow_pickle=False) as z:   # plain arrays only
             assert set(z.files) >= {"W0", "b0", "meta"}
@@ -206,7 +209,7 @@ def check_checkpoint() -> None:
         bad1 = {k: v for k, v in sd.items() if k != "W1"}
         bad2 = dict(sd, W0=sd["W0"][:, :-1])
         bad3 = dict(sd, W1=np.full_like(sd["W1"], np.nan))
-        bad4 = dict(sd, meta=np.array([P.OBS_DIM + 1, P.N_ACTIONS, 32, 16], np.int64))
+        bad4 = dict(sd, meta=np.array([P.FEAT_DIM + 1, P.N_ACTIONS, 32, 16], np.int64))
         for i, bad in enumerate((bad1, bad2, bad3, bad4)):
             g = Path(td) / f"bad{i}.npz"
             np.savez(g, **bad)
@@ -223,8 +226,15 @@ def check_checkpoint() -> None:
 def check_gradient() -> None:
     pol = P.MLPPolicy(seed=5, hidden=(7, 5))
     rng = np.random.default_rng(2)
-    X = rng.normal(size=(9, P.OBS_DIM))
+    X = rng.normal(size=(9, P.FEAT_DIM))
     y = rng.integers(0, 12, 9)
+    # random non-zero biases: with zero biases a row whose layer-1 units are all dead sits exactly
+    # on a ReLU kink (pre-activation == 0.0), where finite differences are not a gradient
+    sd = pol.state_dict()
+    for k in sd:
+        if k.startswith("b"):
+            sd[k] = rng.normal(0.0, 0.3, sd[k].shape)
+    pol.load_state_dict(sd)
     loss, grads = pol.loss_and_grads(X, y)
     sd = pol.state_dict()
     eps = 1e-6
@@ -256,7 +266,7 @@ def check_gradient() -> None:
 
 def check_bc_fits() -> None:
     rng = np.random.default_rng(4)
-    X = rng.normal(size=(600, P.OBS_DIM))
+    X = rng.normal(size=(600, P.FEAT_DIM))
     y = (3 * (X[:, 0] > 0) + (X[:, 1] > 0.5) + (X[:, 1] > -0.5)).astype(np.int64)  # 6 classes, axis cuts
     pol = P.MLPPolicy(seed=0)
     acc0 = float(np.mean(pol.act(X) == y))
@@ -319,7 +329,9 @@ def check_expert() -> None:
 # ----------------------------------------------------------------------------- P8 / P9
 def check_eval_and_learning() -> None:
     t0 = time.perf_counter()
-    road, train_s, eval_s, params = P.synthetic_world(seed=0, n_train=24, n_eval=16, max_steps=60)
+    # 96 train spawns: with the 38-wide input (road preview), 24 spawns on 6 roads overfit (measured:
+    # BC closed 45% of the gap at 24, 85% at 96; research/argus-policy/exp_syn2.log)
+    road, train_s, eval_s, params = P.synthetic_world(seed=0, n_train=96, n_eval=16, max_steps=60)
     rnd = P.evaluate(P.random_actor(seed=0), road, eval_s, params)
     rnd2 = P.evaluate(P.random_actor(seed=0), road, eval_s, params)
     assert rnd == rnd2
@@ -344,6 +356,46 @@ def check_eval_and_learning() -> None:
           f"({time.perf_counter() - t0:.1f}s)")
 
 
+
+# ----------------------------------------------------------------------------- P10
+def check_preview() -> None:
+    p = S.SimParams(max_steps=30)
+    road = S.RoadIndex([S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 350, 41)], 4.0)])
+    co = p.center_offset
+    fwd_goals = np.array([[40.0 + 25 * k, -2.0, 0.0] for k in range(6)])
+    back_goals = np.array([[-25.0 * k, -2.0, 0.0] for k in range(1, 3)])
+    scs = [S.Scenario(ego=(0.0 - co, -2.0, 0.0, 0.0, 10.0), goals=fwd_goals),            # 0 right lane, along
+           S.Scenario(ego=(30.0 + co, -2.0, 0.0, math.pi, 10.0), goals=back_goals),      # 1 right lane, against
+           S.Scenario(ego=(335.0 - co, -2.0, 0.0, 0.0, 10.0)),                            # 2 near the road end, no goals
+           S.Scenario(ego=(100.0 - co, 2.0, 0.0, 0.0, 10.0)),                             # 3 oncoming lane, along +x
+           S.Scenario(ego=(0.0 - co, -2.0, 0.0, 0.0, 10.0), goals=np.array([[0.5, 30.0, 0.0]]))]  # 4 goal 30 m to the left, off the road
+    env = S.BatchSim(road, len(scs), p)
+    obs = env.reset_all(scs)
+    before = _state(env)
+    F = P.preview_features(env)
+    assert _same(before, _state(env)), "preview mutated the env"
+    m = len(P.PREVIEW_S)
+    assert F.shape == (5, P.PREVIEW_DIM) and np.all(np.isfinite(F))
+    on, cs, ahead = F[:, :m], F[:, m:2 * m], F[:, 2 * m:]
+    assert np.all(on[0] == 1) and np.allclose(cs[0], 1.0) and np.all(ahead[0] == 1), F[0]
+    assert np.all(on[1] == 1) and np.allclose(cs[1], -1.0) and np.all(ahead[1] == 1), F[1]
+    # no goals -> route preview runs straight ahead: on-road until the end (x=350), off past it
+    assert on[2].tolist() == [1.0, 1.0, 0.0, 0.0] and ahead[2].tolist() == [1.0, 1.0, 0.0], F[2]
+    assert cs[2].tolist()[2:] == [0.0, 0.0] and cs[2][0] > 0.99
+    # oncoming lane: every route point straight ahead is wrong-way
+    assert np.allclose(cs[3], -1.0) and np.all(on[3] == 1), F[3]
+    # route bends to a goal 30 m to the left: the 20 m and 35 m points leave the 8 m road
+    assert on[4].tolist() == [1.0, 0.0, 0.0, 0.0] and ahead[4].tolist() == [1.0, 1.0, 1.0], F[4]
+    X = P.env_features(env, obs)
+    assert X.shape == (5, P.FEAT_DIM) and np.array_equal(X[:, :P.OBS_DIM], P.obs_features(obs))
+    assert np.array_equal(X[:, P.OBS_DIM:], F)
+    # after the first goal is reached the preview follows the next ones
+    for _ in range(16):
+        obs, *_ = env.step(np.full(5, 7))
+    assert int(env.gi[0]) >= 1 and np.allclose(P.preview_features(env)[0, m:2 * m], 1.0)
+    print("  P10 preview: along=+1, against/oncoming=-1, road end and off-route bends off-road, no env mutation")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_features()
@@ -353,6 +405,7 @@ def main() -> int:
     check_gradient()
     check_bc_fits()
     check_expert()
+    check_preview()
     check_eval_and_learning()
     print(f"test_raster_policy: OK ({time.perf_counter() - t:.1f}s)")
     return 0

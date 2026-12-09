@@ -580,6 +580,119 @@ def check_resume_script() -> None:
     print("  R3 script: --state/--resume 2+2 iterations == 4 continuous; --resume without a state file fails")
 
 
+# ----------------------------------------------------------------------------- T1-T4 (training-only shaping)
+def _rec_env_class():
+    class RecEnv(S.BatchSim):
+        def step(self, a):
+            before = self.odo.copy()
+            out = super().step(a)
+            self.rec.append((before, self.odo.copy(), out[4]["goals_reached"].copy(), out[1].copy()))
+            return out
+    return RecEnv
+
+
+def check_shaping_reward_oracle() -> None:
+    pts = [(float(x), 0.0, 0.0) for x in np.linspace(-50.0, 900.0, 96)]
+    road = S.RoadIndex([S.road_from_centerline(pts, 4.0)])
+    params = S.SimParams(max_steps=40)
+    goals = np.array([[12.0 * (i + 1), -2.0, 0.0] for i in range(10)])
+    scs = [S.Scenario(ego=(0.0, -2.0, 0.0, 0.0, 12.0), goals=goals),
+           S.Scenario(ego=(0.0, -2.0, 0.0, 0.0, 3.0), goals=goals)]
+    ac = Q.ActorCritic(seed=0)
+    RecEnv = _rec_env_class()
+    for wp, wg in ((0.0, 0.0), (0.02, 0.0), (0.0, 0.5), (0.05, 1.5)):
+        env = RecEnv(road, 2, params)
+        env.rec = []
+        env.reset_all(scs)
+        ro = Q.collect_rollout(ac, env, scs, 12, np.random.default_rng(0), shape_progress_w=wp, shape_goal_w=wg)
+        assert "RS" in ro and ro["RS"].shape == ro["R"].shape
+        assert len(env.rec) == 12
+        tot_goals = 0
+        for t, (o0, o1, gr, r) in enumerate(env.rec):
+            exp = r + wp * (o1 - o0) + wg * gr
+            assert np.allclose(ro["RS"][t], exp, atol=1e-12), (wp, wg, t, ro["RS"][t], exp)
+            assert np.array_equal(ro["R"][t], r), "unshaped reward column changed"
+            tot_goals += int(gr.sum())
+        if wg:
+            assert tot_goals >= 1, "setup: no goal reached, goal term untested"
+        if wp == 0.0 and wg == 0.0:
+            assert np.array_equal(ro["RS"], ro["R"]), "zero weights must leave the reward identical"
+    print("  T1 shaping oracle: RS = R + w_progress * metres driven + w_goal * goals reached each step; "
+          "R (the sim reward) untouched; zero weights -> RS == R")
+
+
+def check_shaping_training_only() -> None:
+    road, tr, ev, params = _small_world()
+    bc = P.MLPPolicy(seed=5)
+    kw = dict(horizon=16, epochs=2, batch=256, lr=1e-3)
+    plain = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=3, **kw)
+    zero = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=3, shape_progress_w=0.0, shape_goal_w=0.0, **kw)
+    shaped = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=3, shape_progress_w=0.05, shape_goal_w=1.0, **kw)
+    assert _same_sd(plain["ac"].state_dict(), zero["ac"].state_dict()), "zero shaping changed training"
+    assert not _same_sd(plain["ac"].state_dict(), shaped["ac"].state_dict()), "shaping had no effect on training"
+    # logged rollout return is the unshaped sim return: iteration 0 acts with the same (BC) actor and the same
+    # rng, so it must be identical with or without shaping
+    assert plain["log"][0]["mean_return"] == shaped["log"][0]["mean_return"], "logged return includes shaping"
+    # shaping weights are part of the resume config
+    try:
+        Q.train_ppo(road, tr, params, init_policy=None, iters=1, resume=shaped["state"], **kw)
+    except ValueError as e:
+        assert "config" in str(e)
+    else:
+        raise AssertionError("resume accepted a run without the saved shaping weights")
+    again = Q.train_ppo(road, tr, params, init_policy=None, iters=1, resume=shaped["state"],
+                        shape_progress_w=0.05, shape_goal_w=1.0, **kw)
+    full = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=4, shape_progress_w=0.05, shape_goal_w=1.0, **kw)
+    assert _same_sd(again["ac"].state_dict(), full["ac"].state_dict()), "shaped 3+1 resume != 4 continuous"
+    print("  T2 shaping is training-only: zero weights == unshaped training bit for bit; logged return unshaped; "
+          "weights in the resume config; shaped 3+1 == 4")
+
+
+def check_shaping_effect_direction() -> None:
+    road, tr, ev, params = P.synthetic_world(seed=0, n_train=24, n_eval=16, max_steps=60)
+    init = P.MLPPolicy(seed=0)
+    kw = dict(init_policy=init, seed=0, iters=25, horizon=64, epochs=4, lr=1e-3)
+    base = Q.train_ppo(road, tr, params, **kw)
+    big = Q.train_ppo(road, tr, params, shape_progress_w=0.1, shape_goal_w=2.0, **kw)
+    mb = P.evaluate(P.policy_actor(base["ac"].policy_view()), road, tr, params)
+    mg = P.evaluate(P.policy_actor(big["ac"].policy_view()), road, tr, params)
+    assert mg["progress_m"] > mb["progress_m"] + 5.0 and mg["goals"] > mb["goals"], (mb, mg)
+    print(f"  T3 shaping direction: progress {mb['progress_m']:.0f} -> {mg['progress_m']:.0f} m, "
+          f"goals {mb['goals']:.2f} -> {mg['goals']:.2f} (train split, 25 iterations)")
+
+
+# pins of the eval metric code (policy.evaluate / policy._run / sim reward step), taken at head 9d21b62
+_EVAL_PINS = {"evaluate": "fa437aee95d3fb04", "_run": "a69542d7823a4c2f", "BatchSim.step": "3847226ab97e78ad",
+              "random_actor": "5e25513fe51c1535", "policy_actor": "9cdb8e30ba742fed", "_Actor": "89c5336bc08ae3e5"}
+_EVAL_PIN_METRICS = {"episodes": 8, "return": -15.618599953, "offroad": 0.875, "collision": 0.0, "goals": 0.0,
+                     "route_done": 0.0, "steps": 11.75, "progress_m": 18.954153773, "r_goal": 0.0, "r_event": -2.625,
+                     "r_lane": -12.721394366, "r_comfort": -0.275, "r_motion": 0.002794412}
+
+
+def check_eval_metric_unchanged() -> None:
+    """The eval metric must stay as it was: source pins of evaluate/_run/reward step/actors and a pinned
+    numeric result of evaluate() (random actor, fixed small world). Shaping lives in ppo.py only."""
+    import hashlib
+    import inspect
+    objs = {"evaluate": P.evaluate, "_run": P._run, "BatchSim.step": S.BatchSim.step,
+            "random_actor": P.random_actor, "policy_actor": P.policy_actor, "_Actor": P._Actor}
+    got = {k: hashlib.sha256(inspect.getsource(v).encode()).hexdigest()[:16] for k, v in objs.items()}
+    assert got == _EVAL_PINS, {k: (got[k], _EVAL_PINS[k]) for k in got if got[k] != _EVAL_PINS[k]}
+    road, tr, ev, params = _small_world()
+    m = P.evaluate(P.random_actor(seed=1), road, tr, params)
+    assert set(m) == set(_EVAL_PIN_METRICS), sorted(set(m) ^ set(_EVAL_PIN_METRICS))
+    for k, v in _EVAL_PIN_METRICS.items():
+        assert abs(m[k] - v) < 1e-6, (k, m[k], v)
+    # evaluate's return is the plain sum of the sim reward terms (no shaping term can hide in it)
+    assert abs(m["return"] - sum(m[f"r_{t}"] for t in S.TERM_NAMES)) < 1e-9
+    # ppo.py never writes into the eval path: no assignment to P.evaluate / P._run / S.BatchSim.step
+    src = Path(Q.__file__).read_text()
+    for bad in ("P.evaluate =", "P._run =", "S.BatchSim.step =", "monkeypatch"):
+        assert bad not in src, bad
+    print("  T4 eval metric unchanged: source pins of evaluate/_run/BatchSim.step/actors match; evaluate() on the "
+          "pinned world gives the pinned numbers; return == sum of sim reward terms")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_deterministic_seed()
@@ -595,6 +708,10 @@ def main() -> int:
     check_resume_matches_continuous()
     check_resume_guards()
     check_resume_script()
+    check_shaping_reward_oracle()
+    check_shaping_training_only()
+    check_shaping_effect_direction()
+    check_eval_metric_unchanged()
     print(f"test_raster_ppo: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

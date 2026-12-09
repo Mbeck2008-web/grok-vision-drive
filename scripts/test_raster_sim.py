@@ -1195,6 +1195,10 @@ def check_segment_range_tolerance_bound() -> None:
     assert on.all(), on
     # the lateral edge is not widened by the tolerance
     assert not road.query(np.array([[50.0, 4.0 + 1e-6], [50.0, -4.0 - 1e-6]]), np.zeros(2))["on_road"].any()
+    # ...and it must be there at BOTH free ends: a point 5e-10 m past the start, and one 5e-10 m past
+    # the end, is inside the tolerance and reads on-road
+    on = road.query(np.array([[-5e-10, 0.0], [200.0 + 5e-10, 0.0], [-5e-10, 2.0], [200.0 + 5e-10, -2.0]]), np.zeros(4))["on_road"]
+    assert on.all(), on
     print("  segment-range tolerance <= 1e-9 m: points >= 5e-9 m past a free road end stay off-road")
 
 

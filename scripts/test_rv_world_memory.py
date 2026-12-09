@@ -667,6 +667,33 @@ def test_view_points_cull_is_exact() -> None:
     check_view_points_cull_is_exact()
 
 
+def check_trail_metric() -> None:
+    """Trail = ghost cell (a vehicle there earlier, none now) AND the voxel last confirmed at/after the vehicle first came.
+
+    A voxel confirmed before any vehicle reached its cell cannot carry vehicle colour (colour is only set when a voxel is
+    confirmed, vehicles are never stored), so the plain ghost rule over-counts static surfaces a car later drove past.
+    """
+    import rv_world_memory_eval as E
+    sw = E.VehicleSweep()
+    car_at_5 = np.array([[10.1, 0.1, 0.1]])
+    sw.add(np.empty((0, 3)), 4)
+    sw.add(car_at_5, 5)
+    sw.add(car_at_5 + np.array([[0.0, 3.0, 0.0]]), 6)  # the car moved on
+    sw.add(np.empty((0, 3)), 7)
+    pos = np.array([[10.12, 0.12, 0.12], [10.13, 0.13, 0.13], [50.0, 0.1, 0.1]])
+    labs = np.array([1, 1, 1], np.uint8)
+    tick_t = {4: 4.0, 5: 5.0, 6: 6.0, 7: 7.0}
+    t_conf = np.array([4.0, 5.0, 7.0])  # confirmed before the car / while it was there / elsewhere
+    g = sw.ghosts(pos, labs, 7)
+    assert g.tolist() == [True, True, False], g
+    tr = sw.trails(pos, labs, t_conf, 7, tick_t)
+    assert tr.tolist() == [False, True, False], tr
+
+
+def test_trail_metric() -> None:
+    check_trail_metric()
+
+
 CHECKS = [
     check_occlusion_fill, check_labelled_mover_stores_nothing, check_unlabelled_mover_carved, check_cap_and_bytes,
     check_decay, check_update_rule, check_carve_unit, check_preview_default_unchanged, check_preview_world_hooks,
@@ -676,6 +703,7 @@ CHECKS = [
     check_prune_nonfinite_keeps_store,
     check_evict_past_cap_by_distance,
     check_view_points_cull_is_exact,
+    check_trail_metric,
 ]
 
 

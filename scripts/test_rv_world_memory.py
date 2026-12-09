@@ -335,6 +335,21 @@ def check_carve_unit() -> None:
     m4 = WM.WorldMap(voxel_m=0.1)
     m4.add(pts[[4]], np.zeros((1, 3), np.uint8), np.full(1, 0.01), 0.0)
     assert m4.carve(cam, depth, None, 0.1, no_return_m=40.0) == 1
+    # angular tolerance: window radius = ceil(10 mrad x focal) px; a nearer surface 10 px off the ray protects the voxel
+    # on a long lens (pose jitter of a few mrad must not carve), 20 px off it does not
+    assert WM.WM_CARVE_ANG_RAD == 0.010 and WM.carve_radius_px(cam) == 1
+    tele = camera_from_angles("t", (0.0, 0.0, 1.0), 0.0, 0.0, 20.0, 640, 480, far_m=1e6)
+    r = WM.carve_radius_px(tele)
+    assert r == math.ceil(0.01 * tele.fy) and 12 <= r <= 16, r
+    rt = np.asarray(tele.rotation_matrix())
+    for off, carved in ((10, 0), (20, 1)):
+        dt = np.full((480, 640), 40.0, np.float32)
+        dt[:, 320 + off:] = 12.0  # a nearer wall starting `off` px right of the voxel's column
+        q = np.asarray(tele.pos) + np.array([(320 + 0.5 - tele.cx) / tele.fx * 20.0, -(240 + 0.5 - tele.cy) / tele.fy * 20.0, 20.0]) @ rt
+        mt = WM.WorldMap()
+        mt.add(q[None, :], np.zeros((1, 3), np.uint8), np.array([0.01]), 0.0)
+        assert mt.carve(tele, dt, None, 0.1) == carved, (off, carved)
+    assert WM.WorldMap().prefer == "sharpest"
 
 
 # ----------------------------------------------------------------------------- W8

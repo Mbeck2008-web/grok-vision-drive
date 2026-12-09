@@ -113,6 +113,7 @@ CONFIGS = {  # name: (kind, kwargs)
     "naive": ("world", {"mask": False, "carve": False}),
     "carve_only": ("world", {"mask": False, "carve": True}),
     "mask_only": ("world", {"mask": True, "carve": False}),
+    "world_newest": ("world", {"mask": True, "carve": True, "prefer": "newest"}),  # ablation of the update rule
 }
 
 
@@ -124,7 +125,7 @@ class Mem:
     def __init__(self, name: str):
         kind, kw = CONFIGS[name]
         self.name, self.kind, self.kw = name, kind, kw
-        self.m = None if kind is None else (F.WorldMemory() if kind == "rolling" else WM.WorldMap())
+        self.m = None if kind is None else (F.WorldMemory() if kind == "rolling" else WM.WorldMap(prefer=kw.get("prefer", "sharpest")))
         self.update_ms: list[float] = []
         self.render_ms: list[float] = []
 

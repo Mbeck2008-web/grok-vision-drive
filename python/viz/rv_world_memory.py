@@ -34,7 +34,11 @@ WM_CONF_REFRESH: float = 0.5  # below this a blurrier fresh view may replace the
 WM_MOVER_MARGIN_M: float = 0.5
 WM_CARVE_REL: float = 0.05
 WM_CARVE_ABS_M: float = 0.3
-WM_CARVE_WIN_PX: int = 1  # min-filter radius (3x3): never carve right next to a nearer edge
+WM_CARVE_ANG_RAD: float = 0.010  # angular tolerance of the carve: min-filter radius = ceil(ang * focal) px, >= 1 (3x3).
+# Measured on clip_008: recorded-pose inconsistency between ticks is ~0.1 m / ~7 mrad, which on grazing road at 20 m moves
+# the observed depth by ~10 %; a depth-only tolerance carved real road. The window makes the test "in front of every surface
+# within +-10 mrad of the ray", so pose jitter never carves a static surface, while a vacated mover still is.
+WM_PREFER: tuple[str, ...] = ("sharpest", "newest")  # "newest" exists only as an evaluation ablation
 WM_LABEL_NONE: int = 255
 
 _BITS = 21
@@ -53,19 +57,26 @@ def _pack(q: np.ndarray) -> np.ndarray:
     return (q[:, 0] << (2 * _BITS)) | (q[:, 1] << _BITS) | q[:, 2]
 
 
-def min_filter(depth: np.ndarray, r: int = WM_CARVE_WIN_PX) -> np.ndarray:
-    """Planar depth with no-return (NaN / <= 0) as +inf, min over a (2r+1)^2 window (edges padded with +inf)."""
+def carve_radius_px(cam: CameraPose, ang_rad: float = WM_CARVE_ANG_RAD) -> int:
+    return max(1, int(math.ceil(float(ang_rad) * max(float(cam.fx), float(cam.fy)))))
+
+
+def min_filter(depth: np.ndarray, r: int = 1) -> np.ndarray:
+    """Planar depth with no-return (NaN / <= 0) as +inf, min over a (2r+1)^2 window (edges padded with +inf; separable)."""
     d = np.asarray(depth, np.float32).copy()
     with np.errstate(invalid="ignore"):
         d[~np.isfinite(d) | (d <= 0)] = np.inf
     if r <= 0:
         return d
     h, w = d.shape
-    pad = np.pad(d, r, constant_values=np.inf)
-    out = np.full_like(d, np.inf)
-    for dy in range(2 * r + 1):
-        for dx in range(2 * r + 1):
-            np.minimum(out, pad[dy:dy + h, dx:dx + w], out=out)
+    pad = np.pad(d, ((r, r), (0, 0)), constant_values=np.inf)
+    col = pad[0:h].copy()
+    for k in range(1, 2 * r + 1):
+        np.minimum(col, pad[k:k + h], out=col)
+    pad = np.pad(col, ((0, 0), (r, r)), constant_values=np.inf)
+    out = pad[:, 0:w].copy()
+    for k in range(1, 2 * r + 1):
+        np.minimum(out, pad[:, k:k + w], out=out)
     return out
 
 
@@ -74,9 +85,12 @@ class WorldMap:
 
     def __init__(self, voxel_m: float = WM_VOXEL_M, max_voxels: int = WM_MAX_VOXELS, tau_s: float = WM_CONF_TAU_S,
                  conf_min: float = WM_CONF_MIN, conf_refresh: float = WM_CONF_REFRESH,
-                 mover_margin_m: float = WM_MOVER_MARGIN_M):
+                 mover_margin_m: float = WM_MOVER_MARGIN_M, prefer: str = "sharpest"):
         if not (voxel_m > 0 and max_voxels > 0 and tau_s > 0 and 0 < conf_min < conf_refresh <= 1 and mover_margin_m > 0):
             raise ValueError("bad world-map parameters")
+        if prefer not in WM_PREFER:
+            raise ValueError(f"prefer must be one of {WM_PREFER}")
+        self.prefer = prefer
         self.voxel_m, self.max_voxels, self.tau_s = float(voxel_m), int(max_voxels), float(tau_s)
         self.conf_min, self.conf_refresh, self.mover_margin_m = float(conf_min), float(conf_refresh), float(mover_margin_m)
         self.max_age_s = self.tau_s * math.log(1.0 / self.conf_min)
@@ -158,7 +172,7 @@ class WorldMap:
             start[1:] = ks[1:] != ks[:-1]
             gid = np.cumsum(start) - 1
             gmin = np.minimum.reduceat(fs, np.nonzero(start)[0])
-            cand = np.nonzero(fs == gmin[gid])[0]  # all minima, in index order inside each group
+            cand = np.nonzero((fs == gmin[gid]) | (self.prefer == "newest"))[0]  # minima, in index order per group
             last = np.ones(cand.shape[0], bool)
             last[:-1] = gid[cand[1:]] != gid[cand[:-1]]
             pick = cand[last]
@@ -171,7 +185,7 @@ class WorldMap:
             hi = at[hit]
             if hi.size:
                 old_conf = np.exp(-(t - self._tc[hi]) / self.tau_s)
-                rep = (nf[hit] <= self._foot[hi]) | (old_conf < self.conf_refresh)
+                rep = (nf[hit] <= self._foot[hi]) | (old_conf < self.conf_refresh) | (self.prefer == "newest")
                 ri, wi = hi[rep], win[hit][rep]
                 self._pos[ri] = p[wi].astype(np.float32)
                 self._rgb[ri] = c[wi]
@@ -224,7 +238,7 @@ class WorldMap:
         r0, t0 = np.asarray(r0, np.float64), np.asarray(t0, np.float64)
         mats, offs, prep = [], [], []
         for cam, depth_m, no_return_m in views:
-            d = min_filter(depth_m)
+            d = min_filter(depth_m, carve_radius_px(cam))
             if no_return_m is not None:
                 d = np.minimum(d, np.float32(no_return_m))
             if d.shape != (int(cam.height), int(cam.width)):

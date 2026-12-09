@@ -299,14 +299,13 @@ def collect_rollout(ac: ActorCritic, env: S.BatchSim, scenarios: list, horizon: 
         if BCL is not None:
             BCL[t] = bc_anchor.act(f)
         X[t], A[t], LP[t], V[t] = f, a, lp, v
-        was_done = env.done.copy()
         obs, r, term, trunc, info = env.step(a)
         R[t] = r
         TERM[t] = term
         END[t] = term | trunc
         VN[t] = ac.value(P.env_features(env, obs))
         run_ret += r
-        ended = (term | trunc) & ~was_done
+        ended = term | trunc                         # sim sets term/trunc only for slots active before the step
         if ended.any():
             ep_returns.extend(run_ret[ended].tolist())
             run_ret[ended] = 0.0

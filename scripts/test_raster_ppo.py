@@ -119,6 +119,21 @@ def check_fuzzed_obs() -> None:
     assert all(np.all(np.isfinite(v)) for k, v in sd.items() if k != "meta"), "PPO update diverged on fuzzed batch"
     lg = ac.logits(rng.normal(size=(10, P.FEAT_DIM)))
     assert np.all(np.isfinite(lg))
+    # fuzzed advantages / returns / old log-probs straight into the loss (no update-level sanitising)
+    Xd = rng.normal(size=(64, P.FEAT_DIM))
+    ad = rng.integers(0, P.N_ACTIONS, 64)
+    _, lpd, _ = ac.logp_value(Xd, ad)
+    advd, retd = rng.normal(size=64), rng.normal(size=64)
+    l0, g0 = Q.ppo_loss_and_grads(ac, Xd, ad, lpd, advd, retd, ent_coef=0.01)
+    for arr in (advd, retd, lpd):
+        arr[::5] = np.nan
+        arr[1::5] = np.inf
+        arr[2::5] = -np.inf
+    l1, g1 = Q.ppo_loss_and_grads(ac, Xd, ad, lpd, advd, retd, ent_coef=0.01)
+    clean = lambda z: np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)  # noqa: E731
+    l2, g2 = Q.ppo_loss_and_grads(ac, Xd, ad, clean(lpd), clean(advd), clean(retd), ent_coef=0.01)
+    assert np.isfinite(l1) and all(np.all(np.isfinite(v)) for v in g1.values()), "loss/grads non-finite on fuzzed inputs"
+    assert l1 == l2 and all(np.array_equal(g1[k], g2[k]) for k in g1), "fuzzed inputs != same inputs with NaN/inf -> 0"
     # non-finite gradients handed straight to Adam leave the parameters finite
     ac3 = Q.ActorCritic(P.MLPPolicy(hidden=(8,), seed=0), value_hidden=(8,), seed=0)
     prm = ac3._params()

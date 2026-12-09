@@ -766,6 +766,9 @@ class WorldMemory:
         return n_keep
 
     def prune(self, t_now: float) -> None:
+        if not math.isfinite(float(t_now)):  # NaN / +-inf: every age test would be False -> would wipe the store
+            self.skipped_nonfinite_ts += 1
+            return
         keep = (float(t_now) - self._t) <= self.max_age_s
         if self._t.shape[0] - int(keep.sum()) > 0 or self._t.shape[0] > self.max_voxels:
             if int(keep.sum()) > self.max_voxels:

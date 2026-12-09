@@ -216,6 +216,9 @@ class WorldMap:
 
     def prune(self, t_now: float) -> None:
         """Drop voxels below ``conf_min``; over the cap evict lowest confidence first (tie -> blurrier first)."""
+        if not math.isfinite(float(t_now)):  # NaN / +-inf: decay is undefined -> would wipe the store
+            self.skipped_nonfinite_ts += 1
+            return
         alive = self._alive(t_now)
         if not alive.all():
             self._keep(alive)

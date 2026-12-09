@@ -584,6 +584,52 @@ def test_prune_nonfinite_keeps_store() -> None:
     check_prune_nonfinite_keeps_store()
 
 
+def check_evict_past_cap_by_distance() -> None:
+    """Past the cap the map evicts by distance from the ego (farthest first), not newest-first.
+
+    Real clip_008 (diag r2): at the 8M cap newest-first eviction held only ~10 s of history (map age p90 10.4 s, the same
+    window as the rolling memory) and kept recent far residue (ghost-cell voxels, median ~200 m, beyond every carve range)
+    while it dropped older near ground that the chase view needs. Scene: per tick, a new 400-voxel ground strip where the ego
+    is, plus 300 fresh far voxels at +200 m that no camera can carve. Cap 3000, 10 ticks (7000 offered).
+    """
+    WM = _wm()
+    cap = 3000
+    col = np.zeros((400, 3), np.uint8)
+    for ego_kw in (True, False):
+        m = WM.WorldMap(max_voxels=cap)
+        for k in range(10):
+            t = 0.5 * k
+            ego = np.array([2.0 * k + 1.0, 2.0, 0.0])
+            g = np.stack([0.05 + 2.0 * k + 0.1 * (np.arange(400) % 20), 0.05 + 0.1 * (np.arange(400) // 20), np.zeros(400)], 1)
+            far = g[:300] + np.array([200.0, 0.0, 1.0])
+            kw = {"ego": ego} if ego_kw else {}
+            m.add(g, col, np.full(400, 0.02), t, **kw)
+            m.add(far, col[:300], np.full(300, 0.02), t, **kw)
+            assert len(m) <= cap, len(m)
+        pos = m.points(4.5)[0]
+        n_far = int((pos[:, 0] > 150.0).sum())
+        near = int(((pos[:, 0] > 11.0) & (pos[:, 0] < 21.0) & (pos[:, 2] < 0.05)).sum())  # strips k=6..9 (x 12..20)
+        if ego_kw:
+            assert n_far == 0, ("far residue kept past the cap", n_far)
+            assert near == 1600, ("near ground evicted", near)
+            assert m.evicted_total == 7000 - len(m), (m.evicted_total, len(m))
+        else:
+            # without any ego known the old rule applies (lowest confidence first; check_cap_and_bytes pins its order)
+            assert len(m) == cap
+    # the ego also comes from carve_views(world_to_origin): origin = world @ R.T + t  ->  ego(world) = -t @ R
+    m = WM.WorldMap(max_voxels=10)
+    m.add(_grid(5, 0.0), np.zeros((5, 3), np.uint8), np.full(5, 0.02), 0.0)
+    cam = camera_from_angles("c", (0.0, 0.0, 1.0), 0.0, 0.0, 60.0, 16, 12, far_m=1e6)
+    r = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    e = np.array([30.0, -4.0, 2.0])
+    m.carve_views([(cam, np.full((12, 16), np.nan, np.float32), 0.5)], (r, -e @ r.T), 0.1)
+    assert m.ego is not None and np.allclose(m.ego, e), m.ego
+
+
+def test_evict_past_cap_by_distance() -> None:
+    check_evict_past_cap_by_distance()
+
+
 CHECKS = [
     check_occlusion_fill, check_labelled_mover_stores_nothing, check_unlabelled_mover_carved, check_cap_and_bytes,
     check_decay, check_update_rule, check_carve_unit, check_preview_default_unchanged, check_preview_world_hooks,
@@ -591,6 +637,7 @@ CHECKS = [
     check_isolation_and_determinism,
     check_nonfinite_timestamp_keeps_store,
     check_prune_nonfinite_keeps_store,
+    check_evict_past_cap_by_distance,
 ]
 
 

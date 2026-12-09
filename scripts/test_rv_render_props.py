@@ -118,6 +118,7 @@ def check_layers(res, h: int, w: int, near: float, far: float, *, label: bool | 
         assert (lab is not None) == label
         if lab is not None:
             assert lab.shape == (h, w) and lab.dtype == np.int32
+            assert (lab[~obs] == -1).all(), "unobserved pixel with a label other than -1"
     if getattr(res, "height_m", None) is not None:
         assert res.height_m.shape == (h, w) and res.height_m.dtype == np.float32 and np.isfinite(res.height_m).all()
 
@@ -385,6 +386,9 @@ def _build_props() -> list:
                 if tf is None:
                     sel = full.cam_index == F.RV_FAR_RIG.index(cid)
                     assert F.outside_ego_body(full.pts[sel]).all()
+            for cid, fr, tf in items:  # a frame without labels gives label -1 for every point
+                if fr.labels is None:
+                    assert (full.labels[full.cam_index == F.RV_FAR_RIG.index(cid)] == -1).all()
         # input order does not matter (rig order is canonical)
         perm = data.draw(st.permutations(range(len(items))))
         again, _ = quiet(F.merge_cameras, [items[i] for i in perm], budget)

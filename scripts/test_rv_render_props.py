@@ -25,9 +25,9 @@ INVARIANTS (stated per entry point; each property below checks the ones that app
 Plus value oracles where the answer is simple (z-buffer for radius-0 splats, round-trip of unproject,
 dropped camera == the rest, ribbon = union of its finite runs) so the properties are not vacuous.
 
-Judgment thresholds: LEAK_BYTES = 2 MiB (python bookkeeping noise; one leaked 96x64 frame is 18 KiB x
-the 40 calls, so a per-call leak of that size is caught); PEAK_BYTES = 256 MiB (the 8-camera 64x48 +
-160x90 chase pipeline peaks near 10 MiB; a 25x margin still flags a blow-up).
+Judgment thresholds: LEAK_BYTES = 2 MiB (python bookkeeping noise; the 160x90 chase layers of one call
+total ~170 KB, so retaining even one layer set per call over the 40 calls (~6.8 MB) is caught); PEAK_BYTES = 256 MiB (the 8-camera 64x48 +
+160x90 chase pipeline with 50k-voxel memory measures ~80 MiB traced; 3x headroom, allocation is deterministic).
 
 Hypothesis runs derandomized with no example database, so a failure reproduces from the printed
 example and the suite stays deterministic. RV_PROPS_EXAMPLES=<factor> scales max_examples for hunts.
@@ -859,9 +859,9 @@ def main() -> None:
     check_dropped_and_repeated_frames()
     check_max_point_counts()
     check_world_memory_bounded()
+    _run_hypothesis_props_or_skip()
     check_rss_bounded_repeated_calls()
     check_jumping_track_is_bounded()
-    _run_hypothesis_props_or_skip()
     print("test_rv_render_props: OK")
 
 

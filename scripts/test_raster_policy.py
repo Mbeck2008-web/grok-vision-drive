@@ -588,6 +588,23 @@ def check_preview_more() -> None:
     print("  r2 preview: route extends past the last goal, 45-deg heading ahead points, centre-line tie by heading")
 
 
+def check_clip_world_keeps_every_spawn() -> None:
+    """The clip train/eval split drops nothing: off-road, wrong-way and goal-less spawns stay in."""
+    from gvd_test_env import skip_check
+    import train_raster_policy as T
+    if not T.CLIPS.is_dir():
+        skip_check("check_clip_world_keeps_every_spawn", f"{T.CLIPS} not on this host")
+        return
+    road, tr, ev, params, st = T.clip_world(T.CLIPS, 40, 2.5, 20)
+    assert st["train"] + st["eval"] == st["spawns"] and len(tr) + len(ev) == st["spawns"], st
+    assert st["wrongway_at_spawn"] + st["offroad_at_spawn"] + st["no_goal"] > 0 and len(ev) > 0 and len(tr) > 0, st
+    cells = lambda scs: {T.cell_of(sc.ego[0] + params.center_offset * math.cos(sc.ego[3]),    # noqa: E731
+                                    sc.ego[1] + params.center_offset * math.sin(sc.ego[3])) for sc in scs}
+    assert not (cells(tr) & cells(ev)), "a 250 m cell is in both train and eval"
+    print(f"  clip world keeps all {st['spawns']} spawns ({st['wrongway_at_spawn']} wrong-way, {st['offroad_at_spawn']} off-road, "
+          f"{st['no_goal']} goal-less); train/eval cells disjoint")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_features()
@@ -606,6 +623,7 @@ def main() -> int:
     check_eval_oracle()
     check_train_pipeline_seed()
     check_preview_more()
+    check_clip_world_keeps_every_spawn()
     print(f"test_raster_policy: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

@@ -39,7 +39,8 @@ WM_LABEL_NONE: int = 255
 
 _BITS = 21
 _OFF = 1 << (_BITS - 1)
-_SHIFTS = np.array([[a, b, c] for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)], np.int64)
+_SHIFT_KEYS = np.array([(a << (2 * _BITS)) + (b << _BITS) + c for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)],
+                       np.int64)  # packed 27-cell neighbourhood offsets
 
 
 def _cells(p: np.ndarray, size: float) -> tuple[np.ndarray, np.ndarray]:
@@ -119,11 +120,10 @@ class WorldMap:
         if not vsel.any():
             return good
         vq, vok = _cells(pp[vsel], self.mover_margin_m)
-        vq = vq[vok]
+        vq = vq[vok & np.all((vq >= 1) & (vq < (1 << _BITS) - 1), axis=1)]  # interior cells: packed +-1 never carries
         if vq.shape[0] == 0:
             return good
-        near = np.unique(_pack(np.clip((np.unique(vq, axis=0)[:, None, :] + _SHIFTS[None]).reshape(-1, 3), 0,
-                                       (1 << _BITS) - 1)))
+        near = np.unique((np.unique(_pack(vq))[:, None] + _SHIFT_KEYS[None, :]).reshape(-1))
         cq, cok = _cells(pp, self.mover_margin_m)
         return good & ~(cok & np.isin(_pack(np.where(cok[:, None], cq, 0)), near))
 
@@ -150,14 +150,20 @@ class WorldMap:
         if n_keep:
             idx = np.nonzero(good)[0]
             keys = _pack(q[idx])
-            fk = f[idx]
-            # sharpest per voxel inside the batch (tie -> later point)
-            order = np.lexsort((-idx, fk, keys))
+            # sharpest per voxel inside the batch (tie -> later point): stable sort by key keeps index order inside a group
+            order = np.argsort(keys, kind="stable")
             ks = keys[order]
-            first = np.ones(ks.shape[0], bool)
-            first[1:] = ks[1:] != ks[:-1]
-            win = idx[order[first]]
-            nk = ks[first]
+            fs = f[idx[order]]
+            start = np.ones(ks.shape[0], bool)
+            start[1:] = ks[1:] != ks[:-1]
+            gid = np.cumsum(start) - 1
+            gmin = np.minimum.reduceat(fs, np.nonzero(start)[0])
+            cand = np.nonzero(fs == gmin[gid])[0]  # all minima, in index order inside each group
+            last = np.ones(cand.shape[0], bool)
+            last[:-1] = gid[cand[1:]] != gid[cand[:-1]]
+            pick = cand[last]
+            win = idx[order[pick]]
+            nk = ks[pick]
             nf = f[win].astype(np.float32)
             at = np.searchsorted(self._keys, nk)
             hit = at < self._keys.shape[0]
@@ -201,40 +207,56 @@ class WorldMap:
 
     def carve(self, cam: CameraPose, depth_m: np.ndarray, world_to_origin=None, t_s: float | None = None,
               no_return_m: float | None = None) -> int:
+        """Single-camera carve (see ``carve_views``)."""
+        return self.carve_views([(cam, depth_m, no_return_m)], world_to_origin, t_s)
+
+    def carve_views(self, views, world_to_origin=None, t_s: float | None = None) -> int:
         """Delete voxels the camera saw through. ``world_to_origin`` = (R, t): origin = world @ R.T + t (None = identity).
 
-        ``cam`` is in that origin frame; ``depth_m`` is its planar depth. A no-return pixel (NaN) is free space only up to
-        the sensor range ``no_return_m`` (None = unbounded): a 100 m camera says nothing about a voxel at 150 m.
+        ``views`` = [(cam, planar depth, no_return_m)], every ``cam`` in that origin frame. A no-return pixel (NaN) is free
+        space only up to the sensor range ``no_return_m`` (None = unbounded): a 100 m camera says nothing about a voxel at
+        150 m. All cameras are projected with one matrix product per chunk (world -> each camera, float64 composed,
+        applied in float32: ~1e-4 m at 1 km, far below the 0.3 m tolerance).
         """
-        if len(self) == 0:
+        if len(self) == 0 or not views:
             return 0
-        d = min_filter(depth_m)
-        if no_return_m is not None:
-            d = np.minimum(d, np.float32(no_return_m))
-        h, w = d.shape
-        if (h, w) != (int(cam.height), int(cam.width)):
-            raise ValueError("depth / camera size mismatch")
-        p = self._pos.astype(np.float64)
-        if world_to_origin is not None:
-            r, tt = world_to_origin
-            p = p @ np.asarray(r, np.float64).T + np.asarray(tt, np.float64)[None, :]
-        cc = (p - np.asarray(cam.pos, np.float64)[None, :]) @ np.asarray(cam.rotation_matrix(), np.float64).T
-        z = cc[:, 2]
-        ok = z > float(cam.near_m)
-        zs = np.where(ok, z, 1.0)
-        u = np.floor(cam.cx + cam.fx * cc[:, 0] / zs)
-        v = np.floor(cam.cy - cam.fy * cc[:, 1] / zs)
-        ok &= (u >= 0) & (u < w) & (v >= 0) & (v < h)
-        sel = np.nonzero(ok)[0]
-        if sel.size == 0:
-            return 0
-        dv = d[v[sel].astype(np.int64), u[sel].astype(np.int64)].astype(np.float64)
-        cut = z[sel] < dv * (1.0 - WM_CARVE_REL) - WM_CARVE_ABS_M
-        n = int(cut.sum())
+        r0, t0 = (np.eye(3), np.zeros(3)) if world_to_origin is None else world_to_origin
+        r0, t0 = np.asarray(r0, np.float64), np.asarray(t0, np.float64)
+        mats, offs, prep = [], [], []
+        for cam, depth_m, no_return_m in views:
+            d = min_filter(depth_m)
+            if no_return_m is not None:
+                d = np.minimum(d, np.float32(no_return_m))
+            if d.shape != (int(cam.height), int(cam.width)):
+                raise ValueError("depth / camera size mismatch")
+            rot = np.asarray(cam.rotation_matrix(), np.float64)
+            mats.append(rot @ r0)  # camera = R_c (R_0 p + t_0 - c)
+            offs.append(rot @ (t0 - np.asarray(cam.pos, np.float64)))
+            prep.append((cam, d))
+        m_all = np.concatenate(mats, 0).T.astype(np.float32)  # (3, 3K)
+        o_all = np.concatenate(offs).astype(np.float32)
+        dead = np.zeros(len(self), bool)
+        chunk = 1 << 20
+        for s0 in range(0, len(self), chunk):
+            cc = self._pos[s0:s0 + chunk] @ m_all + o_all  # (n, 3K) float32
+            for k, (cam, d) in enumerate(prep):
+                z = cc[:, 3 * k + 2]
+                sel = np.nonzero(z > np.float32(cam.near_m))[0]
+                if sel.size == 0:
+                    continue
+                zs = z[sel]
+                u = np.floor(np.float32(cam.cx) + np.float32(cam.fx) * cc[sel, 3 * k] / zs)
+                v = np.floor(np.float32(cam.cy) - np.float32(cam.fy) * cc[sel, 3 * k + 1] / zs)
+                h, w = d.shape
+                inside = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+                sel, zs = sel[inside], zs[inside]
+                if sel.size == 0:
+                    continue
+                dv = d[v[inside].astype(np.int64), u[inside].astype(np.int64)]
+                dead[s0 + sel[zs < dv * np.float32(1.0 - WM_CARVE_REL) - np.float32(WM_CARVE_ABS_M)]] = True
+        n = int(dead.sum())
         if n:
-            keep = np.ones(len(self), bool)
-            keep[sel[cut]] = False
-            self._keep(keep)
+            self._keep(~dead)
             self.carved_total += n
         return n
 

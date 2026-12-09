@@ -348,11 +348,9 @@ def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud, views:
         return
     if isinstance(enh.memory, WM.WorldMap):
         t0 = time.perf_counter()
-        carved = 0
-        for cid, (j, _rgb, depth) in sorted((views or {}).items()):
-            if j == i:
-                carved += enh.memory.carve(clip.source_pose(cid), depth, world_to_origin(clip, j), float(clip.t[i]),
-                                           no_return_m=float(clip.cams[cid]["far_m"]))
+        fresh = [(clip.source_pose(cid), depth, float(clip.cams[cid]["far_m"]))
+                 for cid, (j, _rgb, depth) in sorted((views or {}).items()) if j == i]
+        carved = enh.memory.carve_views(fresh, world_to_origin(clip, i), float(clip.t[i]))
         if cloud.pts.shape[0]:
             veh = np.isin(cloud.labels, list(enh.vehicle_ids)) if enh.vehicle_ids else None
             enh.memory.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh,

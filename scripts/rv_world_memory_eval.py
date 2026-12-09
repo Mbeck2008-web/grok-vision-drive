@@ -139,10 +139,9 @@ class Mem:
                 self.m.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, t, vehicle=veh)
         else:
             if self.kw["carve"]:
-                for cid, (j, _rgb, depth) in sorted(views.items()):
-                    if j == i:
-                        self.m.carve(clip.source_pose(cid), depth, P.world_to_origin(clip, j), t,
-                                     no_return_m=float(clip.cams[cid]["far_m"]))
+                fresh = [(clip.source_pose(cid), depth, float(clip.cams[cid]["far_m"]))
+                         for cid, (j, _rgb, depth) in sorted(views.items()) if j == i]
+                self.m.carve_views(fresh, P.world_to_origin(clip, i), t)
             if cloud.pts.shape[0]:
                 self.m.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, t,
                            vehicle=veh if self.kw["mask"] else None, labels=cloud.labels)

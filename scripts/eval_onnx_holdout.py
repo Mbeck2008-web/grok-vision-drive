@@ -95,19 +95,28 @@ def clip_split_plan(
     one holdout item (``incoming="reset"``), in row order. Unlike ``clip_holdout_plan`` a split with no train
     row is allowed: an eval script may score only the holdout clip. Buffer-dropped and excluded rows are in no item.
     """
-    from python.train.holdout_split import ensure_clip_ids, split_by_clip
+    from python.train.holdout_split import clip_label, ensure_clip_ids, split_by_clip
 
     rows[:] = list(ensure_clip_ids(rows, [root]))  # same dict objects in the caller's list and in the plan items
     res = split_by_clip(rows, holdout_clips, float(buffer_m))
     plan: list[dict[str, Any]] = [{"kind": "train", "rows": [rows[k] for k in res.train]}] if res.train else []
+    eval_set = set(res.eval)
     run: list[dict] = []
-    prev: int | None = None
-    for k in res.eval:
-        if prev is not None and k != prev + 1:
+    run_clip: str | None = None
+    # Runs as #326 clip_holdout_plan cuts them: on the key (label, clip), so a clip change or a non-eval row
+    # (buffer-dropped / excluded) ends the run.
+    for k, row in enumerate(rows):
+        if k not in eval_set:
+            if run:
+                plan.append({"kind": "holdout", "rows": run, "incoming": "reset", "stride": 0, "grad_frames": 0})
+                run, run_clip = [], None
+            continue
+        clip = clip_label(row)
+        if run and clip != run_clip:
             plan.append({"kind": "holdout", "rows": run, "incoming": "reset", "stride": 0, "grad_frames": 0})
             run = []
-        run.append(rows[k])
-        prev = k
+        run.append(row)
+        run_clip = clip
     if run:
         plan.append({"kind": "holdout", "rows": run, "incoming": "reset", "stride": 0, "grad_frames": 0})
     return plan

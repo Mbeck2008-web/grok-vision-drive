@@ -341,6 +341,33 @@ def check_mid_gap_two_holdout_runs() -> None:
           f"{out['rows']['holdout']} == both runs OK")
 
 
+def _p5_rows() -> list[dict]:
+    """Skeptic probe P5: one root whose rows carry clip ids; held-out clips A (0..19) and B (20..39) are adjacent."""
+    rows = []
+    for k in range(60):
+        rows.append({"i": k, "map": "m", "ego": {"pos": [float(k), 0.0, 0.0]}, "clip": "A" if k < 20 else ("B" if k < 40 else "T")})
+    for k in range(60, 120):
+        rows.append({"i": k, "map": "m", "ego": {"pos": [1000.0 + k, 0.0, 0.0]}, "clip": "T"})
+    return rows
+
+
+def check_p5_adjacent_clips_split_like_326() -> None:
+    """S10: adjacent held-out clips are separate holdout runs, as in #326 clip_holdout_plan (one holdout item per eval clip run)."""
+    import eval_onnx_holdout as E
+    from python.train.holdout_split import clip_holdout_plan
+
+    rows = _p5_rows()
+    ours = E.clip_split_plan([dict(r) for r in rows], ("A", "B"), 10.0, Path("/nonexistent/x"))
+    ref = clip_holdout_plan([dict(r) for r in rows], 32, 16, ("A", "B"), 10.0)
+    hold = lambda plan: [[int(r["i"]) for r in it["rows"]] for it in plan if it["kind"] == "holdout"]  # noqa: E731
+    ours_runs = [(r[0], r[-1]) for r in hold(ours)]
+    ref_runs = [(r[0], r[-1]) for r in hold(ref)]
+    assert ref_runs == [(0, 19), (20, 39)], ref_runs
+    assert ours_runs == ref_runs, (ours_runs, ref_runs)
+    assert hold(ours) == hold(ref)
+    print(f"S10 P5 adjacent held-out clips: eval script holdout runs {ours_runs} == #326 clip_holdout_plan {ref_runs} OK")
+
+
 CHECKS = [
     check_eval_onnx_holdout_clip_split,
     check_cam_hold_report_clip_split,
@@ -351,6 +378,7 @@ CHECKS = [
     check_evaluate_forwards_clips,
     check_eval_main_forwards_clips_and_refuses_cells,
     check_mid_gap_two_holdout_runs,
+    check_p5_adjacent_clips_split_like_326,
 ]
 
 
@@ -398,3 +426,7 @@ def test_eval_main_forwards_clips_and_refuses_cells() -> None:
 
 def test_mid_gap_two_holdout_runs() -> None:
     check_mid_gap_two_holdout_runs()
+
+
+def test_p5_adjacent_clips_split_like_326() -> None:
+    check_p5_adjacent_clips_split_like_326()

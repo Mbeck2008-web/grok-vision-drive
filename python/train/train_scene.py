@@ -288,6 +288,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory of pre-decoded camera chunks. The loader uses them when the index is present.",
     )
     parser.add_argument(
+        "--ensure-cache",
+        default="",
+        metavar="DIR",
+        help=(
+            "Train from the decoded cache in DIR. Missing (or empty): decode --cams into a temp folder "
+            "and rename it to DIR, then train. A valid cache is reused without decoding. A stale, partial "
+            "or mismatched one is refused (exit 2); it is never rewritten in place. "
+            "Not combined with --cache or --build-cache."
+        ),
+    )
+    parser.add_argument(
         "--build-cache",
         default="",
         help="Decode --cams into this directory (chunks under 3.5 GB) and exit.",
@@ -2334,6 +2345,36 @@ def pause_matches_stem(
     return fields.get("arch") == (arch or checkpoint_arch(cams))
 
 
+def net_resume_arch(net: Any) -> str:
+    """The ``arch`` tag a pause or epoch checkpoint must carry to load into ``net``."""
+    used_cams = tuple(getattr(net, "cams", ()) or ()) or None
+    return getattr(net, "pause_arch", None) or checkpoint_arch(used_cams)
+
+
+def _weights_fit_net(net: Any, weights: Mapping[str, Any]) -> str | None:
+    """Why ``weights`` cannot be loaded into ``net`` (a reason string), or None when they fit.
+
+    The same checks ``_apply_checkpoint`` makes, run before it, so a stale file is skipped
+    for the next older one instead of aborting the resume.
+    """
+    from python.train.scene_net import check_object_class_head
+
+    current = net.state_dict()
+    for key, value in weights.items():
+        if key not in current:
+            return f"weight {key} is not in the scene net"
+        if tuple(np.shape(value)) != tuple(current[key].shape):
+            return f"weight {key} has shape {tuple(np.shape(value))}, the net wants {tuple(current[key].shape)}"
+    missing = [key for key in current if key not in weights]
+    if missing:
+        return f"missing weight {missing[0]}"
+    try:
+        check_object_class_head(dict(weights), "epoch checkpoint")
+    except Exception as exc:
+        return str(exc)[:120]
+    return None
+
+
 def stamp_pause(
     payload: dict[str, Any], cams: tuple[str, ...] | None = None, arch: str | None = None
 ) -> dict[str, Any]:
@@ -4203,14 +4244,55 @@ def train_directory(
             subset = list(rows[:4] if dry_run else rows[:8])
             _limited(DRY_RUN_STEPS if dry_run else SANITY_STEPS, subset, bool(dry_run))
         else:
-            existing = load_checkpoint(root, pause_dir=pause_dir) if resume else None
+            existing = None
+            armed = False
+            if resume:
+                try:
+                    existing = load_checkpoint(root, pause_dir=pause_dir)
+                except Exception as exc:  # torn or corrupt pause file (power cut)
+                    print(
+                        f"[GVD] resume: pause file {checkpoint_path(root, pause_dir)} is unreadable "
+                        f"({type(exc).__name__}: {str(exc)[:120]}); looking for an epoch checkpoint",
+                        flush=True,
+                    )
+            if resume and existing is None:
+                # No usable pause file: the newest epoch checkpoint of this net's arch, if any.
+                # The net is built first because its arch tag decides which files match.
+                from python.train.epoch_ckpt import resume_payload, select_resume_ckpt
+
+                _arm(device.type, resume_learning_rate(lr))
+                armed = True
+                device = holder["device"]
+                net = holder["net"]
+                picked = select_resume_ckpt(
+                    epoch_ckpt_dir,
+                    arch=net_resume_arch(net),
+                    strips=root.name,
+                    accept=lambda weights: _weights_fit_net(net, weights),
+                    log=lambda line: print(line, flush=True),
+                )
+                if picked is None:
+                    print(
+                        f"[GVD] resume: no pause file and no arch-matching epoch checkpoint in {epoch_ckpt_dir}; "
+                        "starting fresh at step 0",
+                        flush=True,
+                    )
+                else:
+                    existing = resume_payload(picked)
+                    print(
+                        f"[GVD] resume: no usable pause file; continuing from epoch checkpoint {Path(picked['path']).name} "
+                        f"(epoch={picked['epoch']} step={picked['step']}; next epoch {existing['epoch']}; "
+                        "weights only: optimizer, GRU carry and loss curve start fresh)",
+                        flush=True,
+                    )
             refused = exact_epochs_resume_refusal(existing, exact_n)
             if refused:
                 raise ExactEpochsMismatch(refused)
             if existing is not None:
                 fields = resume_fields(existing)
                 rate = resume_learning_rate(lr, fields.get("lr"))
-                _arm(device.type, rate)
+                if not armed:
+                    _arm(device.type, rate)
                 device = holder["device"]
                 net = holder["net"]
                 _apply_checkpoint(net, holder["opt"], holder["scaler"], fields, device)
@@ -4255,7 +4337,8 @@ def train_directory(
                 # One rate for the whole run. Holdout stop returns. It does not
                 # reload the initial weights and try 1e-4.
                 view.mark_running()
-                _arm(device.type, resume_learning_rate(lr))
+                if not armed:
+                    _arm(device.type, resume_learning_rate(lr))
                 started = time.perf_counter()
                 device = holder["device"]
                 net = holder["net"]
@@ -4886,6 +4969,25 @@ def main(argv: list[str] | None = None) -> None:
                 flush=True,
             )
         return
+    if args.ensure_cache:
+        if args.cache or args.build_cache:
+            print("[GVD] scene train: --ensure-cache cannot be combined with --cache or --build-cache", flush=True)
+            sys.exit(2)
+        try:
+            for root in strip_roots:
+                check_data_path(root)
+        except DataDriveError as exc:
+            print(f"[GVD] scene train: {exc}")
+            sys.exit(2)
+        from python.train.frame_cache import CacheEnsureError, ensure_frame_cache
+
+        try:
+            ensured, action = ensure_frame_cache(strip_roots, args.ensure_cache, cam_names, scale=float(args.scale))
+        except CacheEnsureError as exc:
+            print(f"[GVD] scene train: --ensure-cache refused: {exc}", flush=True)
+            sys.exit(2)
+        print(f"[GVD] cache {action}: {ensured} (--ensure-cache)", flush=True)
+        args.cache = str(ensured)
     frame_cache = FrameCache(args.cache) if args.cache else None
     aux_cache = None
     if args.cache:

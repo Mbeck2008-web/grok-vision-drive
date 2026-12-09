@@ -449,3 +449,131 @@ def build_multi_frame_cache(
     _create(out / MANIFEST_SHA, f"{digest}  {MANIFEST}{newline}".encode("utf-8"))
     manifest["manifest_sha256"] = digest
     return manifest
+
+
+class CacheEnsureError(RuntimeError):
+    """``--ensure-cache`` found something at the path it must not build over or train from."""
+
+
+def cache_unusable_reason(
+    cache_dir: Path | str,
+    strip_roots: Sequence[Path | str],
+    cams: tuple[str, ...] | str,
+    *,
+    scale: float = 1.0,
+) -> str | None:
+    """Why the cache folder at ``cache_dir`` cannot train these roots and cams (a sentence), or None.
+
+    Reads only. Valid means: a manifest whose sha256 matches, a known format (format-3 for several
+    roots), the same set of recording roots, every requested camera at the same scale, every chunk
+    file present, and a readable aux cache when one exists.
+    """
+    from python.train.strip_sources import source_key_for
+
+    folder = Path(cache_dir)
+    if not (folder / MANIFEST).is_file():
+        return f"{folder} has no {MANIFEST} (a partial or foreign folder)"
+    try:
+        cache = FrameCache(folder)
+    except Exception as exc:  # torn manifest JSON, unreadable sha file, ...
+        return f"{folder} manifest is unreadable ({type(exc).__name__}: {str(exc)[:100]})"
+    if cache.stale:
+        return cache.reason
+    roots = [Path(r).resolve() for r in strip_roots]
+    if len(roots) > 1 and cache.format != CACHE_FORMAT_MULTI:
+        return f"{folder} is cache format {cache.format}; {len(roots)} --strips need {CACHE_FORMAT_MULTI}"
+    if cache.format == CACHE_FORMAT_MULTI:
+        have = {str(src.get("key") or "") for src in cache.sources}
+        want = {source_key_for(r) for r in roots}
+        if have != want:
+            return f"{folder} was built from different recording roots ({len(have)} cached, {len(want)} requested)"
+    wanted = parse_cams(cams if isinstance(cams, str) else ",".join(cams))
+    missing = [cam for cam in wanted if cam not in cache.cams]
+    if missing:
+        return f"{folder} was built without cameras {','.join(missing)} (has {','.join(cache.cams)})"
+    factor = 1.0 if float(scale) >= 0.999 else float(scale)
+    if abs(float(cache.scale) - factor) > 1e-6:
+        return f"{folder} was built at scale {cache.scale}, not {factor}"
+    payload = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
+    for chunk in payload.get("chunks") or []:
+        name = str(chunk.get("file") or "")
+        path = folder / name
+        if not name or not path.is_file() or path.stat().st_size <= 0:
+            return f"{folder} is missing chunk file {name!r}"
+    from python.train.aux_cache import AuxCache
+
+    aux = AuxCache(folder)
+    if aux.stale:
+        return f"{folder} aux cache is unusable: {aux.reason}"
+    return None
+
+
+def ensure_frame_cache(
+    strip_roots: Sequence[Path | str],
+    dest: Path | str,
+    cams: tuple[str, ...] | str,
+    *,
+    scale: float = 1.0,
+    progress: Any = None,
+) -> tuple[Path, str]:
+    """Return ``(dest, "built" | "reused")``: a usable decoded-frame cache at ``dest``.
+
+    * ``dest`` missing (or an empty folder): decode into a private temp folder beside it, then
+      ``os.rename`` it to ``dest`` in one step. A crash or a kill leaves ``dest`` absent (only the
+      temp folder, which a later call never touches), so a half-built cache is never served.
+    * ``dest`` holds a valid cache (:func:`cache_unusable_reason`): reuse it. Nothing is read from the
+      recordings and nothing in ``dest`` is written.
+    * anything else (stale, partial, torn, built for other roots/cams/scale): raise
+      :class:`CacheEnsureError`. An existing cache is never rewritten in place; build into a new folder.
+
+    One root builds format-2 like ``--build-cache``; several roots build format-3.
+    """
+    import os
+    import shutil
+    import tempfile
+
+    out = Path(dest)
+    roots = [Path(r) for r in strip_roots]
+    if not roots:
+        raise ValueError("ensure_frame_cache needs at least one strip root")
+    if out.exists():
+        if not out.is_dir():
+            raise CacheEnsureError(f"{out} exists and is not a folder")
+        if any(out.iterdir()):
+            reason = cache_unusable_reason(out, roots, cams, scale=scale)
+            if reason is not None:
+                raise CacheEnsureError(
+                    f"{reason}. --ensure-cache never rewrites a cache in place: move it away "
+                    "or point --ensure-cache at a new folder"
+                )
+            return out, "reused"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    temp = Path(tempfile.mkdtemp(prefix=f".{out.name}.partial-", dir=str(out.parent)))
+    try:
+        if len(roots) == 1:
+            build_frame_cache(roots[0], temp, cams, scale=scale, progress=progress)
+        else:
+            build_multi_frame_cache(roots, temp, cams, scale=scale, progress=progress)
+        from python.train.aux_cache import build_aux_cache
+
+        build_aux_cache(roots, temp)
+        os.chmod(temp, 0o755)
+        if out.is_dir():
+            try:
+                out.rmdir()  # only ever succeeds on an empty folder
+            except OSError:
+                pass
+        try:
+            os.rename(temp, out)
+        except OSError:
+            # Another process published a cache first: use it if it is valid, never replace it.
+            if out.is_dir() and any(out.iterdir()):
+                reason = cache_unusable_reason(out, roots, cams, scale=scale)
+                if reason is None:
+                    return out, "reused"
+                raise CacheEnsureError(f"{reason} (another process created it while this one was building)")
+            raise
+    finally:
+        if temp.exists():
+            shutil.rmtree(temp, ignore_errors=True)
+    return out, "built"

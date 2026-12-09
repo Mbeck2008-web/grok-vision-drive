@@ -485,6 +485,10 @@ def test_fade_v3() -> None:
     assert (np.diff(sweep) >= -1e-6).all() and np.abs(np.diff(sweep)).max() < 0.06, "monotone and smooth"
     car = np.array([[0.0, 23.0, 1.2]])
     assert float(D.occluder_alpha(car, chase)[0]) == 1.0, "lead car stays opaque"
+    edge = np.array([[3.0, 8.0, 3.6]])  # ceiling above the lane edge, between the camera and the road ahead
+    assert float(D.occluder_alpha(edge, chase)[0]) < 0.3, "the lane edges and the far road (100 m) are part of the line of sight"
+    assert float(D.occluder_alpha(np.array([[0.0, 75.0, 5.0]]), chase)[0]) < 0.5
+    assert float(D.occluder_alpha(np.array([[12.0, 8.0, 3.6]]), chase)[0]) == 1.0, "a wall 12 m to the side blocks nothing"
     # a faded occluder on the ray leaves (almost) only what is behind it
     red, green = np.array([[255, 0, 0]], np.uint8), np.array([[0, 255, 0]], np.uint8)
     behind = tgt + 0.5 * u

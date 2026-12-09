@@ -25,10 +25,12 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from python.train import depth_hires as H  # noqa: E402
-from python.viz import rv_far_depth as D  # noqa: E402
+from python.viz import rv_far_depth as D3  # noqa: E402
+D = D3  # module-level users (sky stats); run_tick picks D3 or the v2 module
 from python.viz import rv_far_view as F  # noqa: E402
 from python.viz.reality_view_c import camera_from_angles, chase_pose_preset  # noqa: E402
 
+D2 = None  # loaded lazily by load_v2()
 CAMS = ("narrow", "main", "wide")
 SKY_CLASS = 21
 BINS = (0, 20, 40, 80, 120, 160, 200, 250, 1e9)
@@ -41,6 +43,27 @@ CLIPS = {
     "c008": dict(dir=DATA / "clip_008_heavy_traffic_west_coast_usa", ticks=(20, 70, 120, 170, 220, 260)),
     "c017": dict(dir=DATA / "clip_017_fog_west_coast_usa", ticks=(20, 70, 130, 190, 240, 280)),
 }
+
+
+def load_v2():
+    """The v2 module (commit 9654f1a) for before/after comparison: its file is kept next to the v3 logs."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("rv_far_depth_v2", LOGS / "v3" / "rv_far_depth_v2.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def empty_counts(sc) -> dict:
+    """Black (empty) pixels of a chase render: all, and those with a drawn pixel somewhere below them in the same column
+    (= above the ground: the dome<->ground band and the sky). Empty = still the background colour, so a fully faded occluder over nothing counts."""
+    rgb = np.asarray(sc.rgb).astype(np.int32)
+    bg = rgb[~sc.observed][0] if (~sc.observed).any() else np.zeros(3, np.int32)
+    filled = np.abs(rgb - bg[None, None, :]).max(axis=2) > 6
+    below = np.cumsum(filled[::-1], axis=0)[::-1] > 0  # a drawn px at or below this row in the column
+    empty = ~filled
+    return {"empty_total": int(empty.sum()), "empty_above_ground": int((empty & below).sum()), "frame_px": int(empty.size)}
 
 
 def cam_pose(c: dict):
@@ -127,7 +150,8 @@ def source_kwargs(flag: bool, rgb, **over) -> dict:
 
 
 def run_tick(src: Src, i: int, mode: str, chase, **over):
-    flag = mode == "after"
+    flag = mode in ("after", "v2")
+    D = D2 if mode == "v2" else D3
     pts_l, col_l, foot_l, dome_l, trace = [], [], [], [], []
     for cid in CAMS:
         c = src.cams[cid]
@@ -154,10 +178,13 @@ def run_tick(src: Src, i: int, mode: str, chase, **over):
          "render_px_gt120_nodome": int((sc.observed & (sc.depth_m > 120) & (sc.depth_m < 0.9 * D.SKY_DOME_M)).sum()),
          "render_px_gt200_nodome": int((sc.observed & (sc.depth_m > 200) & (sc.depth_m < 0.9 * D.SKY_DOME_M)).sum()),
          "render_px_dome": int((sc.observed & (sc.depth_m >= 0.9 * D.SKY_DOME_M)).sum()), "render_observed_px": s3["observed_px"]}
+    m.update(empty_counts(sc))
     return m, trace, sc
 
 
 def cmd_metrics(a) -> None:
+    global D2
+    D2 = load_v2()
     src = Src(a.clip)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -167,7 +194,7 @@ def cmd_metrics(a) -> None:
     res = {"clip": str(src.dir), "note": "head output = depth_hires_targets of recorded sim depth (EVAL ONLY, head ceiling); sky = net aux_sem", "ticks": []}
     for i in ticks:
         row = {}
-        for mode in ("before", "after"):
+        for mode in ("before", "v2", "after"):
             m, trace, sc = run_tick(src, i, mode, chase, **(over if mode == "after" else {}))
             row[mode], row[mode + "_trace"] = m, trace
             cv2.imwrite(str(out / f"chase_{mode}_t{i:04d}.png"), cv2.cvtColor(sc.rgb, cv2.COLOR_RGB2BGR))
@@ -177,15 +204,18 @@ def cmd_metrics(a) -> None:
 
 
 def cmd_sky(a) -> None:
-    """Per clip and guard setting: far-capped px that are sky (leak), real far surface kept / lost, and what the sky dome holds
-    (precision = share that is true sky, recall = share of all true-sky px it holds, misrouted = real far surface sent to the dome)."""
-    settings = [("no guard", None)] + [(f"B-R>={-d} & B>{m}", (d, m)) for d, m in
-                                       ((0, 150), (0, 170), (0, 190), (10, 150), (-15, 150), (-30, 120))]
+    """Per clip and setting: sky share of the far-capped px (leak), real far surface lost to the guard (vs the same setting without rgb),
+    what the dome holds (precision = true sky share, recall = share of all true-sky px, near / far surface thrown onto it) and what
+    happens to the coarse sky blocks (net-sky px: holes = NaN, per true class)."""
+    settings = [
+        ("v2: coarse mask + fixed B>150, ring 100", dict(sky_refine=False, sky_b_min=150, near_ring_m=100.0)),
+        ("v3a: coarse mask + adaptive guard", dict(sky_refine=False)),
+        ("v3: pixel sky + adaptive guard", dict()),
+    ]
     rows = []
-    default = (D.SKY_BLUE_DELTA, D.SKY_BLUE_MIN)
     for name in a.clips.split(","):
         src = Src(name)
-        keys = ("cap", "cap_sky", "cap_real", "dome", "dome_sky", "dome_real_far", "true_sky")
+        keys = ("cap", "cap_sky", "cap_real", "cap_real_base", "dome", "dome_sky", "dome_far", "dome_near", "true_sky", "blk", "blk_sky", "blk_hole", "blk_sky_hole", "blk_dome_sky")
         tot = {s: dict.fromkeys(keys, 0) for s, _ in settings}
         for i in src.ticks:
             for cid in CAMS:
@@ -194,26 +224,32 @@ def cmd_sky(a) -> None:
                 rgb, gt, sky, true_sky, _ = src.frame(cid, i)
                 metres, far_logit, _t = head_output(gt)
                 far_class = D.resize_bilinear(far_logit, rgb.shape[:2]) > 0
-                for s, g in settings:
-                    if g is not None:
-                        D.SKY_BLUE_DELTA, D.SKY_BLUE_MIN = -g[0], g[1]
-                    on = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, far_to_cap=True,
-                                              rgb=None if g is None else rgb)
+                for s, kw in settings:
+                    on = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, far_to_cap=True, rgb=rgb, **kw)
+                    base = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, far_to_cap=True, rgb=None, **kw)
                     cap = np.isfinite(on) & (on > 120.0) & (on < 0.9 * D.SKY_DOME_M) & far_class
+                    capb = np.isfinite(base) & (base > 120.0) & (base < 0.9 * D.SKY_DOME_M) & far_class
                     dome = np.isfinite(on) & (on >= 0.9 * D.SKY_DOME_M)
                     t = tot[s]
                     t["cap"] += int(cap.sum()); t["cap_sky"] += int((cap & true_sky).sum()); t["cap_real"] += int((cap & ~true_sky).sum())
+                    t["cap_real_base"] += int((capb & ~true_sky).sum())
                     t["dome"] += int(dome.sum()); t["dome_sky"] += int((dome & true_sky).sum())
-                    t["dome_real_far"] += int((dome & ~true_sky & far_class).sum()); t["true_sky"] += int(true_sky.sum())
-        D.SKY_BLUE_DELTA, D.SKY_BLUE_MIN = default
-        base = tot["no guard"]["cap_real"]
+                    t["dome_far"] += int((dome & ~true_sky & far_class).sum()); t["dome_near"] += int((dome & ~true_sky & ~far_class).sum())
+                    t["true_sky"] += int(true_sky.sum())
+                    t["blk"] += int(sky.sum()); t["blk_sky"] += int((sky & true_sky).sum())
+                    t["blk_hole"] += int((sky & ~np.isfinite(on)).sum()); t["blk_sky_hole"] += int((sky & true_sky & ~np.isfinite(on)).sum())
+                    t["blk_dome_sky"] += int((sky & true_sky & dome).sum())
         for s, _ in settings:
             t = tot[s]
             rows.append({"clip": name, "setting": s, "far_capped_px": t["cap"], "sky_in_far_pct": round(100.0 * t["cap_sky"] / max(t["cap"], 1), 1),
-                         "real_far_px": t["cap_real"], "real_far_loss_pct": round(100.0 * (1 - t["cap_real"] / max(base, 1)), 1),
+                         "real_far_px": t["cap_real"], "real_far_loss_pct": round(100.0 * (1 - t["cap_real"] / max(t["cap_real_base"], 1)), 1),
                          "dome_px": t["dome"], "dome_precision_pct": round(100.0 * t["dome_sky"] / max(t["dome"], 1), 1),
                          "dome_recall_pct": round(100.0 * t["dome_sky"] / max(t["true_sky"], 1), 1),
-                         "real_far_misrouted_to_dome_px": t["dome_real_far"]})
+                         "dome_far_surface_pct": round(100.0 * t["dome_far"] / max(t["dome"], 1), 1),
+                         "dome_near_surface_pct": round(100.0 * t["dome_near"] / max(t["dome"], 1), 2),
+                         "skyblock_px": t["blk"], "skyblock_holes_pct": round(100.0 * t["blk_hole"] / max(t["blk"], 1), 2),
+                         "skyblock_true_sky_holes_pct": round(100.0 * t["blk_sky_hole"] / max(t["blk_sky"], 1), 2),
+                         "skyblock_true_sky_on_dome_pct": round(100.0 * t["blk_dome_sky"] / max(t["blk_sky"], 1), 1)})
             print(json.dumps(rows[-1]), flush=True)
     Path(a.out).write_text(json.dumps(rows, indent=1))
 

@@ -46,7 +46,9 @@ NEAR_RING_M: float = 120.0  # a metric cell nearer than this is an occluder for 
 NEAR_RING_MARGIN_CELLS: float = 1.0  # far fill keeps this many head cells away from near cells: far cells are coarse (10 px), so a far cell on
 #                                     the edge of a near surface (tunnel mouth, car, tree) holds near pixels that would be pushed out to the cap
 SKY_DOME_M: float = 1000.0  # sky-class pixels are drawn on a dome at this planar depth: behind every far-capped point (cap <= 655 m)
-FADE_TARGETS: tuple[tuple[float, float, float], ...] = ((0.0, 0.0, 0.8), (0.0, 10.0, 1.0), (0.0, 25.0, 1.0), (0.0, 50.0, 1.0))  # ego body, road ahead (ego frame)
+FADE_TARGETS: tuple[tuple[float, float, float], ...] = (  # ego body, the road ahead on the centre line and at the lane edges (ego frame)
+    (0.0, 0.0, 0.8), (0.0, 10.0, 1.0), (0.0, 25.0, 1.0), (0.0, 50.0, 1.0), (0.0, 100.0, 1.0),
+    (-3.0, 10.0, 1.0), (3.0, 10.0, 1.0), (-3.0, 25.0, 1.0), (3.0, 25.0, 1.0))
 FADE_HALF_ANGLE_DEG: float = 10.0  # a point blocks the line of sight when it is within this cone half-angle (or FADE_MIN_RADIUS_M) of the ray
 FADE_MIN_RADIUS_M: float = 1.2
 FADE_ALPHA_FLOOR: float = 0.02  # smooth fade, never a hard delete: alpha runs from this (~0, on the ray) to 1 (at the cone edge)
@@ -184,7 +186,7 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     c = np.asarray(rgb) if rgb is not None else None
     if c is not None and c.shape != tuple(out_hw) + (3,):
         raise ValueError(f"rgb {c.shape} != {tuple(out_hw)} + (3,)")
-    refined = _refine_sky(c, sk, metric_px, out_hw) if (c is not None and sky_refine and sk.any()) else None
+    refined = _refine_sky(c, sk, metric_px, out_hw, _guard_level(c[..., 2].astype(np.int32), sk & far_up, sky_b_min)) if (c is not None and sky_refine and sk.any()) else None
     sk_eff = sk if refined is None else refined
     guard_sky = np.zeros(tuple(out_hw), bool)
     if c is not None:
@@ -207,12 +209,12 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     return np.where(sky_px, dome, out).astype(np.float32)
 
 
-def _refine_sky(rgb: np.ndarray, sk: np.ndarray, metric_px: np.ndarray, out_hw: tuple[int, int]) -> np.ndarray | None:
+def _refine_sky(rgb: np.ndarray, sk: np.ndarray, metric_px: np.ndarray, out_hw: tuple[int, int], b_level: float) -> np.ndarray | None:
     """Pixel-level sky from the coarse net mask ``sk`` and the pixel colours; None when the frame has too few sky seeds.
 
     Seeds = sky-masked px outside metric cells (the head agrees it is not a near surface). The sky colour per image row is the median
     of the seeds in rows +-SKY_MODEL_ROW_WINDOW (linear interpolation over empty rows). A sky-masked px is sky if its max channel
-    distance to its row's sky colour is < SKY_MODEL_T; in a metric cell it must also lie within SKY_GROW_CELLS head cells of such a
+    distance to its row's sky colour is < SKY_MODEL_T, or (in a far cell only) it passes the bright non-warm colour guard (``b_level``); in a metric cell it must also lie within SKY_GROW_CELLS head cells of such a
     sky px in a far cell, so a sky-coloured wall under a coarse sky block is never thrown onto the dome."""
     seeds = sk & ~metric_px
     if int(seeds.sum()) < SKY_GUARD_MIN_SEEDS:
@@ -232,8 +234,9 @@ def _refine_sky(rgb: np.ndarray, sk: np.ndarray, metric_px: np.ndarray, out_hw: 
         return None
     model = np.stack([np.interp(rows, rows[have], med[have, k]) for k in range(3)], axis=1)
     dist = np.abs(rgb.astype(np.float32) - model[:, None, :].astype(np.float32)).max(axis=2)
+    bright = (rgb[..., 2].astype(np.int32) - rgb[..., 0].astype(np.int32) >= SKY_BLUE_DELTA) & (rgb[..., 2] > b_level)  # clouds / haze the row model misses
     match = sk & (dist < SKY_MODEL_T)
-    far_side = match & ~metric_px
+    far_side = (match | (sk & bright)) & ~metric_px  # the colour guard only adds sky in far cells; in metric cells the row model decides
     r = int(math.ceil(SKY_GROW_CELLS * out_hw[1] / 64.0))
     return far_side | (match & metric_px & _box_dilate(far_side, r))
 
@@ -319,6 +322,7 @@ def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, 
 
 BACKDROP_SMOOTH_PX: int = 31  # horizontal smoothing of the backdrop colours (no vertical streaks)
 BACKDROP_HOLE_MAX_PX: int = 140  # terrain-to-terrain vertical holes up to this tall are bridged (colour blend, farther neighbour's depth)
+BACKDROP_BLEND_POWER: float = 3.0  # dome->terrain gap: t^3 keeps the sky colour for most of the gap and meets the terrain colour only at its bottom edge
 BACKDROP_TERRAIN_PX: int = 4  # the far ring colour = the first this-many terrain px below a gap
 
 
@@ -352,7 +356,7 @@ def close_backdrop(sc, chase: CameraPose, *, dome_m: float = SKY_DOME_M):
                 continue
             below = np.nonzero(terr[y1:y1 + BACKDROP_TERRAIN_PX, x])[0]
             bot = rgbf[y1 + below, x].mean(axis=0)
-            t = (np.arange(y0 + 1, y1) - y0) / float(y1 - y0)
+            t = ((np.arange(y0 + 1, y1) - y0) / float(y1 - y0)) ** BACKDROP_BLEND_POWER if sky_gap else (np.arange(y0 + 1, y1) - y0) / float(y1 - y0)
             out[y0 + 1:y1, x] = (1.0 - t)[:, None] * rgbf[y0, x][None] + t[:, None] * bot[None]
             nd[y0 + 1:y1, x] = dome_m if sky_gap else max(float(dep[y0, x]), float(dep[y1, x]))
             fill[y0 + 1:y1, x] = True
@@ -377,8 +381,7 @@ def close_backdrop(sc, chase: CameraPose, *, dome_m: float = SKY_DOME_M):
         sky_row = np.zeros((H, W, 3), np.float64)
         for y in rows:
             dx = np.nonzero(dome[y])[0]
-            for c in range(3):
-                sky_row[y, :, c] = np.interp(xs, dx, rgbf[y, dx, c])
+            sky_row[y, :, :] = np.median(rgbf[y, dx], axis=0)[None, :]  # the row's sky colour: constant along the row (no terrain seen through windows)
         have = np.zeros(H, bool)
         have[rows] = True
         near_row = rows[np.abs(np.arange(H)[:, None] - rows[None, :]).argmin(axis=1)]

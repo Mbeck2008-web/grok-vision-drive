@@ -163,7 +163,7 @@ SKY_SAMPLE_STEP = 3  # every 3rd pixel in x and y is enough to colour a smooth s
 
 def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
            budget: int | None = None, cache: dict | None = None, sky_out: list | None = None,
-           stats: dict | None = None):
+           stats: dict | None = None, nbr_out: list | None = None):
     """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks}).
 
     ``cache`` receives ``{cam: (frame tick, RGB, planar depth m)}`` for re-texturing; ``sky_out`` receives
@@ -210,7 +210,12 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
             pick = grid & ((sem == sky) | ~np.isfinite(depth))
             if pick.any():
                 sky_out.append((_sky_rays(cam, pick, tf), rgb[pick]))
-    return F.merge_cameras(items, POINT_BUDGET if budget is None else int(budget)), used
+    cloud = F.merge_cameras(items, POINT_BUDGET if budget is None else int(budget))
+    if nbr_out is not None and clip.far_at_cap and (POINT_BUDGET if budget is None else budget) is None and cloud.pts.shape[0]:
+        nb = RFD.merged_neighbours(items)  # v5: source-grid neighbours of the merged cloud (only when nothing was thinned)
+        if nb.shape[0] == cloud.pts.shape[0]:
+            nbr_out.append(nb)
+    return cloud, used
 
 
 def small_hole_fill(rgb: np.ndarray, obs: np.ndarray, k: int = HOLE_FILL_PX):
@@ -445,10 +450,11 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     cache = {} if enh is not None and enh.retex else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
-    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)
+    nbr_out: list = []
+    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out)
     pts = cloud.pts
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
-        sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+        sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, neighbours=nbr_out[0] if nbr_out else None)
     else:
         sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()

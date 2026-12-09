@@ -741,6 +741,43 @@ def test_sky_inpaint() -> None:
     print(f"test_rv_far_depth: sky inpaint OK (synthetic hole; t160 {int(ink.sum())} px, 0 outside the footprint)")
 
 
+def test_neighbours() -> None:
+    """V5-2 plumbing: ``source_neighbours`` gives the real source-grid neighbours in ``unproject_unbounded`` order (invalid pixels are not neighbours,
+    the links are symmetric, a stride-2 view steps by 2); ``merged_neighbours`` matches ``merge_cameras`` (camera order, ego-body cut)."""
+    cam = _cam()
+    rgb = np.full(HW + (3,), 128, np.uint8)
+    d = np.full(HW, 30.0)
+    d[10, 20] = np.nan
+    view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=d, stride=1)
+    nb = D.source_neighbours(view)
+    p, _c, _f = F.unproject_unbounded(view)
+    assert nb.shape == (len(p), 4) and nb.dtype == np.int32
+    ids = np.full(HW, -1)
+    ids[np.isfinite(d)] = np.arange(len(p))
+    ys, xs = np.nonzero(np.isfinite(d))
+    i = int(ids[11, 20])  # below the NaN pixel: its previous row is no point
+    assert nb[i, 1] == -1 and nb[i, 0] == ids[12, 20] and nb[i, 2] == ids[11, 21] and nb[i, 3] == ids[11, 19]
+    for k, kk in ((0, 1), (2, 3)):  # symmetric links
+        j = nb[:, k]
+        ok = j >= 0
+        assert (nb[j[ok], kk] == np.nonzero(ok)[0]).all()
+    assert (nb[ys == HW[0] - 1, 0] == -1).all() and (nb[xs == 0, 3] == -1).all()
+    v2 = F.SourceFrame(cam=cam, rgb=rgb, depth_m=np.full(HW, 30.0), stride=2)
+    n2 = D.source_neighbours(v2)
+    p2, _c2, _f2 = F.unproject_unbounded(v2)
+    assert n2.shape[0] == len(p2) and len(p2) == (HW[0] // 2) * (HW[1] // 2)
+    j = n2[0, 2]
+    assert j == 1, "stride 2: the next column of the first point is the second point of the grid"
+    items = [("main", view, None), ("narrow", F.SourceFrame(cam=cam, rgb=rgb, depth_m=np.full(HW, 40.0), stride=1), None)]
+    cloud = F.merge_cameras(items)
+    mn = D.merged_neighbours(items)
+    assert mn.shape == (cloud.pts.shape[0], 4)
+    ok = mn >= 0
+    gaps = np.linalg.norm(cloud.pts[np.where(ok, mn, 0)[:, 0]] - cloud.pts, axis=1)
+    assert (gaps[ok[:, 0]] < 5.0).all(), "merged neighbours point at the adjacent source row, not at another camera"
+    print("test_rv_far_depth: neighbours OK")
+
+
 def main() -> None:
     test_far_depth()
     test_near_ring()
@@ -754,6 +791,7 @@ def main() -> None:
     test_fog_guard()
     test_dome_footprint()
     test_no_stretch()
+    test_neighbours()
     test_row_gaps()
     test_sky_inpaint()
     print("test_rv_far_depth: OK")

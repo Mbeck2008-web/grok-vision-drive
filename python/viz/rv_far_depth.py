@@ -59,10 +59,27 @@ FAR_SPLAT_MAX_RADIUS_PX: int = 1  # ... splat at most (2R+1)^2 = 3x3 px, so a co
 ELEV_GROUND_Z_M: float = 0.3  # v4: points above this height are not ground ...
 ELEV_SPLAT_MAX_RADIUS_PX: int = 3  # ... and splat at most (2R+1)^2 = 7x7 px (R=2 left zebra stripes on hillsides, R=4 let the tiles back): a depth-edge / grazing foot on a tree, wall or hillside is empty rather than a tile
 DOME_FOOT_GAIN: float = 1.6  # dome splats are drawn a bit oversize so source-pixel spacing (not a multiple of the chase pixel) leaves no pinholes
+ROW_GAP_CONNECT_LO: float = 3.0  # v5: two source neighbours are one surface when their 3-D distance is <= this x the larger footprint (alpha 1) ...
+ROW_GAP_CONNECT_HI: float = 6.0  # ... and a depth edge from this x on (alpha 0, the gap stays empty); in between the bridge fades out linearly
+ROW_GAP_MIN_RADIUS_PX: float = 1.0  # a point always covers at least this half-size (a 2-3 px dot), never less
+ROW_GAP_MAX_PX: float = 64.0  # sanity bound on the projected gap to a neighbour that is bridged
+SKY_INPAINT_DEPTH_M: float = 0.85 * SKY_DOME_M  # depth value of an inpainted sky pixel: below the dome threshold (0.9 x), so it is never counted as a ray-drawn dome pixel
+SKY_INPAINT_REACH_H_PX: int = 200  # an empty pixel is inpainted only when the nearest drawn pixel left AND right of it in its row is dome within this many px ...
+SKY_INPAINT_SEED_PX: int = 40  # the fill colour is the mean of the dome pixels of its row within this many px
+SKY_INPAINT_REACH_V_PX: int = 160  # ... and the nearest drawn pixel above it in its column is dome within this many px, and the row is above the horizon
+BRIDGE_FULL_PX: int = 8  # v5 disocclusion bridge: an empty run <= this many px between two elevated surfaces is bridged at full alpha ...
+BRIDGE_MAX_PX: int = 48  # ... fading linearly to nothing at this length (a longer run is unseen terrain and stays empty)
+BRIDGE_SMOOTH_PX: int = 13  # the bridge colour is box-smoothed across the runs over this many px
+BRIDGE_REL_LO: float = 0.4  # ... and only while the two sides are at a similar range: |dz| / min(z) <= this: alpha 1, >= BRIDGE_REL_HI: alpha 0 (an object edge)
+BRIDGE_REL_HI: float = 1.0
 DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 
 __all__ = [
     "limit_elevated_foot",
+    "source_neighbours",
+    "merged_neighbours",
+    "inpaint_sky",
+    "bridge_disocclusions",
     "FAR_DEFAULT",
     "GROUND_MARGIN",
     "HEAD_FAR_CLASS_M",
@@ -397,47 +414,355 @@ def close_backdrop(sc, chase: CameraPose, *, dome_m: float = SKY_DOME_M):
     return _F.SplatRender(np.clip(np.rint(out), 0, 255).astype(np.uint8), nd, obs | fill, sc.label, sc.point_count, sc.height_m)
 
 
+def source_neighbours(view) -> np.ndarray:
+    """v5: for every point ``rv_far_view.unproject_unbounded(view)`` returns (same order), the indices of its source-grid neighbours:
+    (N, 4) int32 = [next row, previous row, next column, previous column] (a stride-``view.stride`` step), -1 where that pixel is not a point.
+    These are the *real* neighbours the splat footprint must reach (``render_far(neighbours=...)``)."""
+    d = np.asarray(view.depth_m)
+    h, w = d.shape
+    s = int(view.stride)
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(d) & (d > 0.0)
+    if view.keep_mask is not None:
+        valid &= np.asarray(view.keep_mask, bool)
+    if s > 1:
+        grid = np.zeros((h, w), bool)
+        grid[::s, ::s] = True
+        valid &= grid
+    ys, xs = np.nonzero(valid)
+    n = ys.size
+    ids = np.full((h + 2 * s, w + 2 * s), -1, np.int32)
+    ids[ys + s, xs + s] = np.arange(n, dtype=np.int32)
+    return np.stack([ids[ys + 2 * s, xs + s], ids[ys, xs + s], ids[ys + s, xs + 2 * s], ids[ys + s, xs]], axis=1)
+
+
+def merged_neighbours(items) -> np.ndarray:
+    """v5: the neighbour table for ``rv_far_view.merge_cameras(items)`` (budget None: nothing thinned): same camera order, ego-body points cut,
+    indices remapped into the merged cloud. Costs one extra unproject per camera."""
+    order = {c: k for k, c in enumerate(_F.RV_FAR_RIG)}
+    out, off = [], 0
+    for cid, frame, _tf in sorted(items, key=lambda it: order[it[0]]):
+        nb = source_neighbours(frame)
+        p, _c, _f = _F.unproject_unbounded(frame)
+        body = _F.outside_ego_body(p)
+        if not body.any():
+            continue
+        newi = np.cumsum(body).astype(np.int32) - 1
+        nb = nb[body]
+        ok = nb >= 0
+        nb = np.where(ok & body[np.where(ok, nb, 0)], newi[np.where(ok, nb, 0)], -1)
+        out.append(np.where(nb >= 0, nb + off, -1).astype(np.int32))
+        off += int(body.sum())
+    return np.concatenate(out) if out else np.empty((0, 4), np.int32)
+
+
+def _rect_writes(y0, y1, x0, x1):
+    """Per-point inclusive integer rectangles -> flat (point index, row, col) writes."""
+    hh = np.maximum(y1 - y0 + 1, 0)
+    ww = np.maximum(x1 - x0 + 1, 0)
+    cnt = hh * ww
+    tot = int(cnt.sum())
+    if tot == 0:
+        e = np.empty(0, np.int64)
+        return e, e, e
+    src = np.repeat(np.arange(y0.size), cnt)
+    start = np.cumsum(cnt) - cnt
+    k = np.arange(tot) - np.repeat(start, cnt)
+    w = ww[src]
+    return src, y0[src] + k // w, x0[src] + k % w
+
+
+def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=None):
+    """v5 elevated splats that fill exactly to the next *source* row / column. Every selected point covers the screen rectangle that reaches
+    half way to its projected source neighbour in each of the four directions, so neighbouring rectangles tile with no gap and no overlap
+    (a hillside seen at a grazing angle is contiguous, a wall close to the camera is its true pixel grid). A neighbour is bridged only while
+    it is the same surface: ``c = clip((HI - d / foot) / (HI - LO), 0, 1)`` with d the 3-D distance to the neighbour and foot the larger
+    source footprint. c = 1 bridges fully; 0 < c < 1 is drawn as a soft strip of alpha c (blended over the background, never over a
+    drawn pixel); c = 0 (a depth edge) leaves the gap, the point is a ``ROW_GAP_MIN_RADIUS_PX`` dot. Returns (rgb, depth, observed, label,
+    height, soft_rgb, soft_depth, soft_alpha) for the full frame; the caller composites (nearest wins)."""
+    h, w = int(chase.height), int(chase.width)
+    sel = np.asarray(sel, np.int64)
+    c = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+    zc = c[:, 2]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        u = chase.cx + chase.fx * c[:, 0] / zc
+        v = chase.cy - chase.fy * c[:, 1] / zc
+    ok_all = np.isfinite(u) & np.isfinite(v) & (zc > chase.near_m)
+    n = sel.size
+    vs, us, zs = v[sel], u[sel], zc[sel]
+    ext = {k: np.zeros(n) for k in ("up", "dn", "lf", "rt")}
+    sext = {k: np.zeros(n) for k in ext}
+    salpha = {k: np.zeros(n) for k in ext}
+    lim = float(ROW_GAP_MAX_PX)
+    for k in range(4):
+        j = nbr[sel, k]
+        jj = np.where(j >= 0, j, 0)
+        okj = (j >= 0) & ok_all[jj] & ok_all[sel]
+        d3 = np.linalg.norm(pts[jj] - pts[sel], axis=1)
+        sc = np.maximum(np.maximum(foot0[sel], foot0[jj]), 1e-6)
+        cn = np.where(okj, np.clip((ROW_GAP_CONNECT_HI - d3 / sc) / (ROW_GAP_CONNECT_HI - ROW_GAP_CONNECT_LO), 0.0, 1.0), 0.0)
+        dv = np.where(okj, v[jj] - vs, 0.0)
+        du = np.where(okj, u[jj] - us, 0.0)
+        full = cn >= 0.999
+        part = (cn > 0.0) & ~full
+        for name, delta, neg in (("up", dv, True), ("dn", dv, False), ("lf", du, True), ("rt", du, False)):
+            side = (delta < 0) if neg else (delta > 0)
+            half = 0.5 * np.minimum(np.abs(delta), lim)
+            ext[name] = np.maximum(ext[name], np.where(full & side, half, 0.0))
+            soft = np.where(part & side, half, 0.0)
+            better = soft > sext[name]
+            sext[name] = np.where(better, soft, sext[name])
+            salpha[name] = np.where(better, cn, salpha[name])
+    rmin = float(ROW_GAP_MIN_RADIUS_PX)
+    fy_, fx_ = np.floor(vs), np.floor(us)
+    top = np.minimum(np.ceil(vs - np.maximum(ext["up"], rmin) - 0.5), fy_).astype(np.int64)
+    bot = np.maximum(np.floor(vs + np.maximum(ext["dn"], rmin) - 0.5), fy_).astype(np.int64)
+    lef = np.minimum(np.ceil(us - np.maximum(ext["lf"], rmin) - 0.5), fx_).astype(np.int64)
+    rig = np.maximum(np.floor(us + np.maximum(ext["rt"], rmin) - 0.5), fx_).astype(np.int64)
+    bg = np.asarray(_F.UNKNOWN_RGB, np.uint8)
+
+    def paint(y0, y1, x0, x1, order_z):
+        ps, ys, xs = _rect_writes(y0, y1, x0, x1)
+        keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+        ps, ys, xs = ps[keep], ys[keep], xs[keep]
+        o = np.lexsort((ps, -order_z[ps]))  # farthest first, nearest written last
+        return ps[o], ys[o], xs[o]
+
+    out_rgb = np.empty((h, w, 3), np.uint8)
+    out_rgb[:] = bg
+    out_depth = np.zeros((h, w), np.float32)
+    out_obs = np.zeros((h, w), bool)
+    out_lab = np.full((h, w), -1, np.int32) if labels is not None else None
+    out_hgt = np.zeros((h, w), np.float32)
+    ps, ys, xs = paint(top, bot, lef, rig, zs)
+    gi = sel[ps]
+    out_rgb[ys, xs] = np.asarray(cols, np.uint8)[gi]
+    out_depth[ys, xs] = zs[ps].astype(np.float32)
+    out_obs[ys, xs] = True
+    if out_lab is not None:
+        out_lab[ys, xs] = np.asarray(labels).reshape(-1)[gi].astype(np.int32)
+    out_hgt[ys, xs] = pts[gi, 2].astype(np.float32)
+    s_rgb = np.zeros((h, w, 3), np.float32)
+    s_dep = np.zeros((h, w), np.float32)
+    s_alp = np.zeros((h, w), np.float32)
+    strips = (  # soft strips just beyond the core rectangle, in the direction of a partly connected neighbour
+        ("up", lambda e: (np.ceil(vs - e - 0.5).astype(np.int64), top - 1, lef, rig)),
+        ("dn", lambda e: (bot + 1, np.floor(vs + e - 0.5).astype(np.int64), lef, rig)),
+        ("lf", lambda e: (top, bot, np.ceil(us - e - 0.5).astype(np.int64), lef - 1)),
+        ("rt", lambda e: (top, bot, rig + 1, np.floor(us + e - 0.5).astype(np.int64))),
+    )
+    for name, geo in strips:
+        e = sext[name]
+        if not (e > 0).any():
+            continue
+        y0, y1, x0, x1 = geo(e)
+        on = e > 0
+        y0, y1, x0, x1 = (np.where(on, a, 1) for a in (y0, y1, x0, x1))  # empty ranges where there is no soft neighbour
+        y1 = np.where(on, y1, y0 - 1)
+        ps, ys, xs = paint(y0, y1, x0, x1, zs)
+        if ps.size == 0:
+            continue
+        gi = sel[ps]
+        s_rgb[ys, xs] = np.asarray(cols, np.uint8)[gi]
+        s_dep[ys, xs] = zs[ps]
+        s_alp[ys, xs] = salpha[name][ps]
+    return out_rgb, out_depth, out_obs, out_lab, out_hgt, s_rgb, s_dep, s_alp
+
+
+def inpaint_sky(sc, chase: CameraPose, *, reach_h: int = SKY_INPAINT_REACH_H_PX, reach_v: int = SKY_INPAINT_REACH_V_PX,
+                dome_m: float = SKY_DOME_M):
+    """v5: fill an empty pixel with the nearest sky colour (of its own row) only when it lies inside the sky-ray footprint: above the horizon
+    row, the nearest drawn pixel to its left AND to its right is dome (each within ``reach_h`` px) and the nearest drawn pixel above it is
+    dome (within ``reach_v`` px). A pixel with no dome beside / above it (above the dome, an open notch, a tunnel ceiling, the band
+    under the dome) is never filled. Filled pixels get depth ``SKY_INPAINT_DEPTH_M``."""
+    obs = np.asarray(sc.observed, bool)
+    dep = np.asarray(sc.depth_m)
+    H, W = obs.shape
+    dome = obs & (dep >= 0.9 * dome_m)
+    if not dome.any():
+        return sc
+    row = np.arange(H)[:, None] * np.ones((1, W), np.int64)
+    col = np.arange(W)[None, :] * np.ones((H, 1), np.int64)
+    big = 10 * (H + W)
+    lo_c = np.maximum.accumulate(np.where(obs, col, -big), axis=1)  # nearest drawn px to the left (incl. itself)
+    hi_c = np.minimum.accumulate(np.where(obs, col, big)[:, ::-1], axis=1)[:, ::-1]
+    up_r = np.maximum.accumulate(np.where(obs, row, -big), axis=0)
+    lo_x = np.clip(lo_c, 0, W - 1)
+    hi_x = np.clip(hi_c, 0, W - 1)
+    up_y = np.clip(up_r, 0, H - 1)
+    rr = np.arange(H)[:, None]
+    left_dome = (lo_c >= 0) & dome[rr, lo_x] & (col - lo_c <= reach_h)
+    right_dome = (hi_c < W) & dome[rr, hi_x] & (hi_c - col <= reach_h)
+    up_dome = (up_r >= 0) & dome[up_y, col] & (row - up_r <= reach_v)
+    cand = ~obs & left_dome & right_dome & up_dome & (row < _F.horizon_v(chase))
+    if not cand.any():
+        return sc
+    y, x = np.nonzero(cand)
+    # the nearest sky seeds of the row: mean colour of the dome pixels within +-SKY_INPAINT_SEED_PX of the pixel (a single neighbour is noisy: haze, cloud)
+    k = int(SKY_INPAINT_SEED_PX)
+    rgbf = np.asarray(sc.rgb, np.float64)
+    wgt = np.pad(dome.astype(np.float64), ((0, 0), (k + 1, k)))
+    cw = np.cumsum(wgt, axis=1)
+    sw = cw[:, 2 * k + 1:] - cw[:, :W]
+    mean = np.zeros((H, W, 3))
+    for c in range(3):
+        vv = np.pad(np.where(dome, rgbf[..., c], 0.0), ((0, 0), (k + 1, k)))
+        cv = np.cumsum(vv, axis=1)
+        mean[..., c] = (cv[:, 2 * k + 1:] - cv[:, :W]) / np.maximum(sw, 1e-9)
+    near = np.where(x - lo_c[y, x] <= hi_c[y, x] - x, lo_c[y, x], hi_c[y, x])
+    rgb = np.asarray(sc.rgb).copy()
+    nd = dep.copy()
+    rgb[y, x] = np.where((sw[y, x] > 0)[:, None], np.rint(mean[y, x]), rgb[y, near]).astype(np.uint8)
+    nd[y, x] = SKY_INPAINT_DEPTH_M
+    return _F.SplatRender(rgb, nd.astype(dep.dtype), obs | cand, sc.label, sc.point_count, sc.height_m)
+
+
+def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, ground_z_m: float = ELEV_GROUND_Z_M):
+    """v5: terrain that no camera saw (a terrace top behind a rim, the lee of a bank) leaves empty runs between two *elevated* surfaces in
+    a chase column / row. Such a run is neither a source row gap nor a stretched splat; it is softly bridged: the colour is the linear blend
+    of the two sides (no single colour is dragged across it, so no streaks), the alpha is 1 for runs <= ``BRIDGE_FULL_PX`` and fades to 0 at
+    ``BRIDGE_MAX_PX``, and 0 when the two sides are at very different ranges (``BRIDGE_REL_*``: an object edge against what is behind it).
+    Ground, dome and empty-on-one-side runs are never bridged. Vertical runs first, then horizontal. Returns new (rgb, depth, observed, height)."""
+    H, W = obs.shape
+    elev = obs & (hgt >= ground_z_m) & (depth > 0) & (depth < 0.9 * dome_m)
+    bg = np.asarray(_F.UNKNOWN_RGB, np.float64)
+    o_rgb = rgb.astype(np.float64)
+    out_rgb, out_dep, out_obs, out_hgt = o_rgb.copy(), depth.copy(), obs.copy(), hgt.copy()
+    big = 10 * (H + W)
+    for axis in (0, 1):
+        e = elev if axis == 0 else elev.T
+        o = obs if axis == 0 else obs.T
+        n0 = e.shape[0]
+        pos = np.arange(n0)[:, None] * np.ones((1, e.shape[1]), np.int64)
+        prv = np.maximum.accumulate(np.where(o, pos, -big), axis=0)
+        nxt = np.minimum.accumulate(np.where(o, pos, big)[::-1], axis=0)[::-1]
+        cand = ~o & (prv >= 0) & (nxt < n0)
+        y, x = np.nonzero(cand)
+        a, b = prv[y, x], nxt[y, x]
+        okb = e[a, x] & e[b, x]
+        y, x, a, b = y[okb], x[okb], a[okb], b[okb]
+        if y.size == 0:
+            continue
+        g = b - a - 1
+        da = (depth if axis == 0 else depth.T)[a, x].astype(np.float64)
+        db = (depth if axis == 0 else depth.T)[b, x].astype(np.float64)
+        rel = np.abs(da - db) / np.minimum(da, db)
+        al = np.clip((BRIDGE_REL_HI - rel) / (BRIDGE_REL_HI - BRIDGE_REL_LO), 0.0, 1.0) * np.clip((BRIDGE_MAX_PX - g) / float(BRIDGE_MAX_PX - BRIDGE_FULL_PX), 0.0, 1.0)
+        keep = al > 0.02
+        y, x, a, b, g, al, da, db = y[keep], x[keep], a[keep], b[keep], g[keep], al[keep], da[keep], db[keep]
+        t = (y - a) / (b - a).astype(np.float64)
+        ca = (o_rgb if axis == 0 else o_rgb.transpose(1, 0, 2))[a, x]
+        cb = (o_rgb if axis == 0 else o_rgb.transpose(1, 0, 2))[b, x]
+        col = (1.0 - t)[:, None] * ca + t[:, None] * cb
+        ha = (hgt if axis == 0 else hgt.T)[a, x]
+        hb = (hgt if axis == 0 else hgt.T)[b, x]
+        yy, xx = (y, x) if axis == 0 else (x, y)
+        free = ~out_obs[yy, xx] & (np.abs(out_rgb[yy, xx] - bg[None, :]).max(axis=1) < 1.0)
+        yy, xx, col, al, da, db, ha, hb = yy[free], xx[free], col[free], al[free], da[free], db[free], ha[free], hb[free]
+        # every column (row) is bridged on its own, so smooth the fill colour ACROSS the runs (box filter over filled pixels only): no streaks
+        fw = np.zeros((H, W))
+        fc = np.zeros((H, W, 3))
+        fw[yy, xx] = 1.0
+        fc[yy, xx] = col
+        k = int(BRIDGE_SMOOTH_PX) // 2
+        ax = 1 if axis == 0 else 0
+        pad = [(0, 0), (0, 0)]
+        pad[ax] = (k + 1, k)
+        n_ax = W if axis == 0 else H
+        cw = np.cumsum(np.pad(fw, pad), axis=ax)
+        sw = np.take(cw, np.arange(2 * k + 1, 2 * k + 1 + n_ax), axis=ax) - np.take(cw, np.arange(0, n_ax), axis=ax)
+        sw_f = sw[yy, xx]
+        sm = np.empty_like(col)
+        for c3 in range(3):
+            cc = np.cumsum(np.pad(fc[..., c3], pad), axis=ax)
+            sc3 = np.take(cc, np.arange(2 * k + 1, 2 * k + 1 + n_ax), axis=ax) - np.take(cc, np.arange(0, n_ax), axis=ax)
+            sm[:, c3] = sc3[yy, xx] / np.maximum(sw_f, 1e-9)
+        col = al[:, None] * sm + (1.0 - al[:, None]) * bg[None, :]
+        out_rgb[yy, xx] = col
+        out_dep[yy, xx] = np.maximum(da, db)
+        out_hgt[yy, xx] = np.minimum(ha, hb)
+        out_obs[yy, xx] = al >= 0.1
+    return np.clip(np.rint(out_rgb), 0, 255).astype(np.uint8), out_dep.astype(depth.dtype), out_obs, out_hgt.astype(hgt.dtype)
+
+
 FADE_LEVELS: int = 12  # alpha is quantised to this many layers for the composite
 
 
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
-               fade: bool = True, limit_foot: bool = True, close_gaps: bool = False):
+               fade: bool = True, limit_foot: bool = True, close_gaps: bool = False, neighbours: np.ndarray | None = None,
+               sky_fill: bool = True, bridge_gaps: bool = True):
     """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
     (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
-    is behind them (never over something nearer). ``close_gaps`` (opt-in, default off since v4): ``close_backdrop``. v4 also caps elevated splats (``limit_elevated_foot``). Returns a SplatRender (labels /
-    height from the opaque layer)."""
+    is behind them (never over something nearer). ``close_gaps`` (opt-in, default off since v4): ``close_backdrop``. v4 also caps elevated
+    splats (``limit_elevated_foot``).
+
+    v5 ``neighbours`` (``source_neighbours`` / ``merged_neighbours``, (N, 4), optional): elevated points within ``FAR_FOOT_BEYOND_M`` are drawn
+    by ``render_gap_rects`` (filled exactly to the next source row / column, soft alpha edge, depth edges left empty) instead of the capped
+    square, so a hillside has no stripes. Without it the v4 capped splat is used. ``bridge_gaps`` (default on, only with ``neighbours``): ``bridge_disocclusions``, the soft alpha bridge over runs no camera saw between two elevated surfaces. ``sky_fill`` (default on): ``inpaint_sky``, empty pixels
+    enclosed by dome take the nearest sky colour, nothing outside that footprint. Returns a SplatRender (labels / height from the opaque layer)."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
     foot = np.asarray(foot, np.float64)
+    foot0 = foot
+    zc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2] if len(pts) else np.zeros(0)
     if limit_foot:
-        zc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2] if len(pts) else np.zeros(0)
         foot = limit_far_foot(np.where(zc > 0.9 * SKY_DOME_M, foot * DOME_FOOT_GAIN, foot), pts, chase)
         foot = limit_elevated_foot(foot, pts, chase)
     alpha = occluder_alpha(pts, chase) if fade else np.ones(len(pts), np.float32)
     solid = alpha >= 0.999
-    base = _F.render_splats(pts[solid], cols[solid], foot[solid], chase, labels=None if labels is None else np.asarray(labels)[solid])
+    rect = np.zeros(len(pts), bool)
+    if neighbours is not None and len(pts):
+        nbr = np.asarray(neighbours)
+        if nbr.shape != (len(pts), 4):
+            raise ValueError(f"neighbours {nbr.shape} / pts {pts.shape} mismatch")
+        rect = solid & np.isfinite(zc) & (zc > 0.0) & (zc <= FAR_FOOT_BEYOND_M) & (pts[:, 2] >= ELEV_GROUND_Z_M)
+    plain = solid & ~rect
+    base = _F.render_splats(pts[plain], cols[plain], foot[plain], chase, labels=None if labels is None else np.asarray(labels)[plain])
+    if rect.any():
+        r_rgb, r_dep, r_obs, r_lab, r_hgt, s_rgb, s_dep, s_alp = render_gap_rects(
+            pts, cols, np.asarray(foot0, np.float64), nbr, chase, np.nonzero(rect)[0], labels=labels)
+        take = r_obs & (~base.observed | (r_dep < base.depth_m))
+        rgb0, dep0, obs0 = base.rgb.copy(), base.depth_m.copy(), base.observed.copy()
+        lab0 = None if base.label is None else base.label.copy()
+        hgt0 = base.height_m.copy()
+        rgb0[take], dep0[take], obs0[take], hgt0[take] = r_rgb[take], r_dep[take], True, r_hgt[take]
+        if lab0 is not None:
+            lab0[take] = r_lab[take]
+        soft = (s_alp > 0.02) & ~obs0  # soft edge: a partly connected neighbour fades in over the background, never over a drawn pixel
+        if soft.any():
+            a = s_alp[soft][:, None]
+            rgb0[soft] = np.rint(a * s_rgb[soft] + (1.0 - a) * rgb0[soft].astype(np.float32)).astype(np.uint8)
+            dep0[soft] = s_dep[soft]
+            hgt0[soft] = 0.0
+            obs0[soft] = s_alp[soft] >= 0.1
+        base = _F.SplatRender(rgb0, dep0, obs0, lab0, base.point_count + int(rect.sum()), hgt0)
     if close_gaps:
         base = close_backdrop(base, chase)
+    if bridge_gaps and neighbours is not None:
+        b_rgb, b_dep, b_obs, b_hgt = bridge_disocclusions(base.rgb, base.depth_m, base.observed, base.height_m)
+        base = _F.SplatRender(b_rgb, b_dep, b_obs, base.label, base.point_count, b_hgt)
     if solid.all():
-        return base
-    rgb = base.rgb.astype(np.float64)
-    depth = base.depth_m.copy()
-    obs = base.observed.copy()
-    lvl = np.clip(np.rint((alpha[~solid] - FADE_ALPHA_FLOOR) / (1.0 - FADE_ALPHA_FLOOR) * (FADE_LEVELS - 1)).astype(np.int64), 0, FADE_LEVELS - 1)
-    idx = np.nonzero(~solid)[0]
-    n = int(solid.sum())
-    for k in range(FADE_LEVELS):  # most transparent layer first, so it ends up on top of the others
-        sel = idx[lvl == k]
-        if sel.size == 0:
-            continue
-        a_k = FADE_ALPHA_FLOOR + (1.0 - FADE_ALPHA_FLOOR) * k / (FADE_LEVELS - 1)
-        lay = _F.render_splats(pts[sel], cols[sel], foot[sel], chase)
-        show = lay.observed & (~base.observed | (lay.depth_m < base.depth_m))
-        rgb[show] = a_k * lay.rgb[show].astype(np.float64) + (1.0 - a_k) * rgb[show]
-        depth[show & ~obs] = lay.depth_m[show & ~obs]
-        obs |= show
-        n += int(sel.size)
-    return _F.SplatRender(np.clip(np.rint(rgb), 0, 255).astype(np.uint8), depth, obs, base.label, n, base.height_m)
+        out = base
+    else:
+        rgb = base.rgb.astype(np.float64)
+        depth = base.depth_m.copy()
+        obs = base.observed.copy()
+        lvl = np.clip(np.rint((alpha[~solid] - FADE_ALPHA_FLOOR) / (1.0 - FADE_ALPHA_FLOOR) * (FADE_LEVELS - 1)).astype(np.int64), 0, FADE_LEVELS - 1)
+        idx = np.nonzero(~solid)[0]
+        n = int(solid.sum())
+        for k in range(FADE_LEVELS):  # most transparent layer first, so it ends up on top of the others
+            sel = idx[lvl == k]
+            if sel.size == 0:
+                continue
+            a_k = FADE_ALPHA_FLOOR + (1.0 - FADE_ALPHA_FLOOR) * k / (FADE_LEVELS - 1)
+            lay = _F.render_splats(pts[sel], cols[sel], foot[sel], chase)
+            show = lay.observed & (~base.observed | (lay.depth_m < base.depth_m))
+            rgb[show] = a_k * lay.rgb[show].astype(np.float64) + (1.0 - a_k) * rgb[show]
+            depth[show & ~obs] = lay.depth_m[show & ~obs]
+            obs |= show
+            n += int(sel.size)
+        out = _F.SplatRender(np.clip(np.rint(rgb), 0, 255).astype(np.uint8), depth, obs, base.label, n, base.height_m)
+    return inpaint_sky(out, chase) if sky_fill else out
 
 
 _far_to_cap = far_to_cap  # the flag argument above shadows the function name inside hires_depth_source

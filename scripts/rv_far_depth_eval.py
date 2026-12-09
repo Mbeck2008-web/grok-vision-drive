@@ -183,7 +183,8 @@ def source_kwargs(flag: bool, rgb, **over) -> dict:
 def run_tick(src: Src, i: int, mode: str, chase, **over):
     flag = mode in ("after", "v2")
     D = D2 if mode == "v2" else D3
-    pts_l, col_l, foot_l, dome_l, trace = [], [], [], [], []
+    pts_l, col_l, foot_l, dome_l, trace, nb_l = [], [], [], [], [], []
+    n_off = 0
     for cid in CAMS:
         c = src.cams[cid]
         cam = cam_pose(c)
@@ -194,14 +195,20 @@ def run_tick(src: Src, i: int, mode: str, chase, **over):
         depth = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, **source_kwargs(flag, rgb, **over))
         s1 = probe("1 depth source (planar m, dome excluded)", np.where(depth >= 0.9 * D.SKY_DOME_M, np.nan, depth), sky_px=int(sky.sum()),
                    dome_px=int((depth >= 0.9 * D.SKY_DOME_M).sum()))
-        pts, cols, foot = F.unproject_unbounded(F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, stride=1))
+        view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, stride=1)
+        pts, cols, foot = F.unproject_unbounded(view)
+        if flag and hasattr(D, "source_neighbours"):  # v5: the real source-grid neighbours (this camera's points are concatenated after the earlier ones)
+            nb = D.source_neighbours(view)
+            nb_l.append(np.where(nb >= 0, nb + n_off, -1).astype(np.int32))
+        n_off += len(pts)
         ok = np.isfinite(depth) & (depth > 0)  # unproject keeps exactly these pixels, in row-major order
         dome = depth[ok] >= 0.9 * D.SKY_DOME_M
         ray = np.linalg.norm(pts - np.asarray(cam.pos), axis=1) if len(pts) else np.zeros(0)
         trace.append({"cam": cid, "probes": [s0, s1, probe("2 unproject (ray m)", np.where(dome, np.nan, ray))]})
         pts_l.append(pts), col_l.append(cols), foot_l.append(foot), dome_l.append(dome)
     pts, cols, foot, dome = np.concatenate(pts_l), np.concatenate(col_l), np.concatenate(foot_l), np.concatenate(dome_l)
-    sc = D.render_far(pts, cols, foot, chase) if flag else F.render_splats(pts, cols, foot, chase)
+    kw = {"neighbours": np.concatenate(nb_l)} if nb_l else {}
+    sc = D.render_far(pts, cols, foot, chase, **kw) if flag else F.render_splats(pts, cols, foot, chase)
     ray_all = np.linalg.norm(pts[~dome], axis=1)  # far-range stats exclude the sky dome
     s3 = probe("3 splat (chase z m, observed px)", np.where(sc.observed & (sc.depth_m < 0.9 * D.SKY_DOME_M), sc.depth_m, np.nan), observed_px=int(sc.observed.sum()))
     m = {"tick": i, "mode": mode, "points": int(len(pts)), "dome_points": int(dome.sum()), "ray_gt120": int((ray_all > 120).sum()), "ray_gt200": int((ray_all > 200).sum()),
@@ -210,6 +217,7 @@ def run_tick(src: Src, i: int, mode: str, chase, **over):
          "render_px_gt200_nodome": int((sc.observed & (sc.depth_m > 200) & (sc.depth_m < 0.9 * D.SKY_DOME_M)).sum()),
          "render_px_dome": int((sc.observed & (sc.depth_m >= 0.9 * D.SKY_DOME_M)).sum()), "render_observed_px": s3["observed_px"]}
     m.update(empty_counts(sc))
+    m.update(stripe_metric(sc))
     return m, trace, sc
 
 

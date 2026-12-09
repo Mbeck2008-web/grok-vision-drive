@@ -697,6 +697,7 @@ class WorldMemory:
         self._rgb = np.empty((0, 3), np.uint8)
         self._foot = np.empty(0, np.float32)
         self._t = np.empty(0, np.float64)
+        self.skipped_nonfinite_ts = 0  # frames skipped because t_s was NaN / +-inf
 
     def __len__(self) -> int:
         return int(self._keys.shape[0])
@@ -712,7 +713,14 @@ class WorldMemory:
         return (q[:, 0] << (2 * _VOX_BITS)) | (q[:, 1] << _VOX_BITS) | q[:, 2]
 
     def add(self, world_pts, rgb, foot, t_s: float, vehicle=None) -> int:
-        """Store points seen at time ``t_s``; returns how many were kept (before voxel de-duplication)."""
+        """Store points seen at time ``t_s``; returns how many were kept (before voxel de-duplication).
+
+        A non-finite ``t_s`` (NaN / +-inf) skips the frame: returns 0, store untouched (prune would otherwise drop
+        everything because every age comparison with NaN is False), ``skipped_nonfinite_ts`` += 1.
+        """
+        if not math.isfinite(float(t_s)):
+            self.skipped_nonfinite_ts += 1
+            return 0
         p = np.asarray(world_pts, np.float64).reshape(-1, 3)
         c = np.asarray(rgb, np.uint8).reshape(-1, 3)
         f = np.asarray(foot, np.float64).reshape(-1)

@@ -102,6 +102,7 @@ class WorldMap:
         self._tc = np.empty(0, np.float64)
         self.carved_total = 0
         self.evicted_total = 0
+        self.skipped_nonfinite_ts = 0  # frames skipped because t_s was NaN / +-inf
 
     # ------------------------------------------------------------------ state
     def _arrays(self):
@@ -142,7 +143,14 @@ class WorldMap:
         return good & ~(cok & np.isin(_pack(np.where(cok[:, None], cq, 0)), near))
 
     def add(self, world_pts, rgb, foot, t_s: float, vehicle=None, labels=None) -> int:
-        """Ingest points seen at ``t_s`` (world frame). Returns how many survived the mover filter (before voxel merge)."""
+        """Ingest points seen at ``t_s`` (world frame). Returns how many survived the mover filter (before voxel merge).
+
+        A non-finite ``t_s`` (NaN / +-inf) skips the frame: returns 0, store untouched (the decay prune would otherwise
+        drop everything), ``skipped_nonfinite_ts`` += 1.
+        """
+        if not math.isfinite(float(t_s)):
+            self.skipped_nonfinite_ts += 1
+            return 0
         p = np.asarray(world_pts, np.float64).reshape(-1, 3)
         c = np.asarray(rgb, np.uint8).reshape(-1, 3)
         f = np.asarray(foot, np.float64).reshape(-1)

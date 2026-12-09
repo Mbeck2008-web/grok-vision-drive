@@ -136,7 +136,7 @@ CUT_IN_MAX_BRAKE = 4.0  # speed0 - speed1 after the cut, m/s
 
 
 class ScenarioSpaceExhausted(RuntimeError):
-    """``MAX_ATTEMPTS`` consecutive draws were all already registered."""
+    """No new scenario was found within ``len(registry.hashes) + MAX_ATTEMPTS`` draws (all already registered)."""
 
 
 class DuplicateScenario(ValueError):

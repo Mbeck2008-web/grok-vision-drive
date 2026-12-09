@@ -529,6 +529,25 @@ def check_opt_in_run_clips(tmp: Path) -> None:
     print("opt-in: scenario.json/tags/registry/coverage written; flags reach the collector; no repeat across sessions")
 
 
+def check_run_clips_seed_comes_from_generator(tmp: Path) -> None:
+    """run seed != generator seed: every recorded seed is the generator's (kills Y06)."""
+    from python.collect.clip_mode import run_clips
+    from python.collect.scenario_gen import ScenarioGenerator
+
+    s = run_clips(tmp, clips=4, seed=77, maps=MAPS, max_traffic=6, runner=_fake_runner_factory([]),
+                  session_id="sgseed", log=lambda m: None, scenario_gen=ScenarioGenerator(5, MAPS, max_traffic=6))
+    clips = sorted(p for p in s.iterdir() if p.is_dir())
+    assert len(clips) == 4
+    for clip in clips:
+        tags = json.loads((clip / "clip_tags.json").read_text(encoding="utf-8"))
+        assert tags["seed"] == 5, f"clip_tags seed {tags['seed']} != generator seed 5"
+        doc = json.loads((clip / "scenario.json").read_text(encoding="utf-8"))
+        assert doc["provenance"]["seed"] == 5
+    manifest = json.loads((s / "session.json").read_text(encoding="utf-8"))
+    assert manifest["scenario_gen"]["seed"] == 5
+    print("run_clips seed=77 with ScenarioGenerator(5): clip_tags, scenario.json and manifest record 5")
+
+
 def check_cli_flags(tmp: Path) -> None:
     import collect_clips
 
@@ -1315,6 +1334,8 @@ def main() -> None:
         check_default_recorder_unchanged(Path(root))
     with collect_root() as root:
         check_opt_in_run_clips(Path(root))
+    with collect_root() as root:
+        check_run_clips_seed_comes_from_generator(Path(root))
     with collect_root() as root:
         check_cli_flags(Path(root))
     # ---- follow-up: Breaker props findings R1-R5, GVD geometry rulings, ported mutant gaps

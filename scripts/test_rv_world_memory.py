@@ -664,8 +664,6 @@ def check_view_points_cull_is_exact() -> None:
     observed = np.zeros((180, 320), bool)
     observed[40:150, 60:260] = True
     observed[90:100, 100:120] = False  # a hole inside the observed area
-    # decayed voxels in view (confirmed at t = -100 -> dead at t = 1) must not come back from view_points
-    m.add(pos[:5000] + np.array([0.0, 0.0, 0.5]), np.full((5000, 3), 7, np.uint8), np.full(5000, 0.01), -100.0, ego=ego)
     # voxels just past the near plane (z in near + [0.02, 0.45]) spread over the whole image
     nn = 4000
     zc = chase.near_m + rng.uniform(0.02, 0.45, nn)
@@ -674,6 +672,8 @@ def check_view_points_cull_is_exact() -> None:
     rc = np.asarray(chase.rotation_matrix(), np.float64)
     org = cc @ rc + np.asarray(chase.pos, np.float64)  # camera = (origin - pos) @ rc.T
     m.add((org - t0) @ r0, np.full((nn, 3), 250, np.uint8), np.full(nn, 0.01), 0.9, ego=ego)  # origin = world @ r0.T + t0
+    # decayed voxels in view, added last (an add prunes at its own time): confirmed at t = -48, dead at t = 1 (life 48.3 s)
+    m.add(pos[:5000] + np.array([0.05, 0.0, 0.5]), np.full((5000, 3), 7, np.uint8), np.full(5000, 0.001), -48.0, ego=ego)
     t = 1.0
     pw, rgb, foot, tc = m.points(t)
     full = F.render_memory((pw @ r0.T + t0), rgb, foot, t - tc, chase, observed)
@@ -686,6 +686,7 @@ def check_view_points_cull_is_exact() -> None:
     assert int(full.observed.sum()) > 500
     assert int((full.rgb == 250).all(-1).sum()) > 50, "near-plane voxels not drawn: the near-plane case is not exercised"
     assert not (vrgb == 7).all(-1).any(), "view_points returned decayed voxels"
+    assert int((m.points(-48.0)[1] == 7).all(-1).sum()) > 1000  # the decayed case is really in the store
     assert WM.WM_RENDER_DILATE_PX == F.MEMORY_DILATE_PX
 
 

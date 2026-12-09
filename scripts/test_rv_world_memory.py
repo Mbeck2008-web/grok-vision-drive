@@ -597,6 +597,7 @@ def check_evict_past_cap_by_distance() -> None:
     col = np.zeros((400, 3), np.uint8)
     for ego_kw in (True, False):
         m = WM.WorldMap(max_voxels=cap)
+        lens = []
         for k in range(10):
             t = 0.5 * k
             ego = np.array([2.0 * k + 1.0, 2.0, 0.0])
@@ -606,6 +607,7 @@ def check_evict_past_cap_by_distance() -> None:
             m.add(g, col, np.full(400, 0.02), t, **kw)
             m.add(far, col[:300], np.full(300, 0.02), t, **kw)
             assert len(m) <= cap, len(m)
+            lens.append(len(m))
         pos = m.points(4.5)[0]
         n_far = int((pos[:, 0] > 150.0).sum())
         near = int(((pos[:, 0] > 12.0) & (pos[:, 0] < 20.0) & (pos[:, 2] < 0.05)).sum())  # strips k=6..9 (x 12..20)
@@ -613,6 +615,8 @@ def check_evict_past_cap_by_distance() -> None:
             assert n_far == 0, ("far residue kept past the cap", n_far)
             assert near == 1600, ("near ground evicted", near)
             assert m.evicted_total == 7000 - len(m), (m.evicted_total, len(m))
+            # ego mode evicts in batches down to (1 - slack) x cap, so the O(N) selection does not run every tick
+            assert int(cap * (1.0 - WM.WM_EVICT_SLACK)) in lens and WM.WM_EVICT_SLACK > 0, lens
         else:
             # without any ego known the old rule applies (lowest confidence first; check_cap_and_bytes pins its order)
             assert len(m) == cap
@@ -624,6 +628,16 @@ def check_evict_past_cap_by_distance() -> None:
     e = np.array([30.0, -4.0, 2.0])
     m.carve_views([(cam, np.full((12, 16), np.nan, np.float32), 0.5)], (r, -e @ r.T), 0.1)
     assert m.ego is not None and np.allclose(m.ego, e), m.ego
+    # decayed voxels never compete for a slot: 600 near voxels confirmed long ago (dead) + 1200 fresh far ones, cap 1000
+    m = WM.WorldMap(max_voxels=1000)
+    near_old = np.stack([0.05 + 0.1 * (np.arange(600) % 30), 0.05 + 0.1 * (np.arange(600) // 30), np.zeros(600)], 1)
+    far_new = np.stack([60.05 + 0.1 * (np.arange(1200) % 40), 0.05 + 0.1 * (np.arange(1200) // 40), np.zeros(1200)], 1)
+    m.add(near_old, np.zeros((600, 3), np.uint8), np.full(600, 0.02), 0.0, ego=np.zeros(3))
+    t_late = 200.0  # >> 48.3 s life: near_old is dead
+    m.add(far_new, np.zeros((1200, 3), np.uint8), np.full(1200, 0.02), t_late, ego=np.zeros(3))
+    alive_pos = m.points(t_late)[0]
+    assert alive_pos.shape[0] == int(1000 * (1.0 - WM.WM_EVICT_SLACK)), ("dead voxels took slots", alive_pos.shape[0])
+    assert float(alive_pos[:, 0].min()) > 50.0
 
 
 def test_evict_past_cap_by_distance() -> None:
@@ -650,6 +664,16 @@ def check_view_points_cull_is_exact() -> None:
     observed = np.zeros((180, 320), bool)
     observed[40:150, 60:260] = True
     observed[90:100, 100:120] = False  # a hole inside the observed area
+    # decayed voxels in view (confirmed at t = -100 -> dead at t = 1) must not come back from view_points
+    m.add(pos[:5000] + np.array([0.0, 0.0, 0.5]), np.full((5000, 3), 7, np.uint8), np.full(5000, 0.01), -100.0, ego=ego)
+    # voxels just past the near plane (z in near + [0.02, 0.45]) spread over the whole image
+    nn = 4000
+    zc = chase.near_m + rng.uniform(0.02, 0.45, nn)
+    uc, vc = rng.uniform(0, 320, nn), rng.uniform(0, 180, nn)
+    cc = np.stack([(uc - chase.cx) * zc / chase.fx, -(vc - chase.cy) * zc / chase.fy, zc], 1)
+    rc = np.asarray(chase.rotation_matrix(), np.float64)
+    org = cc @ rc + np.asarray(chase.pos, np.float64)  # camera = (origin - pos) @ rc.T
+    m.add((org - t0) @ r0, np.full((nn, 3), 250, np.uint8), np.full(nn, 0.01), 0.9, ego=ego)  # origin = world @ r0.T + t0
     t = 1.0
     pw, rgb, foot, tc = m.points(t)
     full = F.render_memory((pw @ r0.T + t0), rgb, foot, t - tc, chase, observed)
@@ -660,6 +684,8 @@ def check_view_points_cull_is_exact() -> None:
         a, b = getattr(full, name), getattr(sub, name)
         assert np.array_equal(a, b), ("cull changed the memory layer", name)
     assert int(full.observed.sum()) > 500
+    assert int((full.rgb == 250).all(-1).sum()) > 50, "near-plane voxels not drawn: the near-plane case is not exercised"
+    assert not (vrgb == 7).all(-1).any(), "view_points returned decayed voxels"
     assert WM.WM_RENDER_DILATE_PX == F.MEMORY_DILATE_PX
 
 

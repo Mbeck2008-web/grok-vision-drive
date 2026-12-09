@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -427,8 +428,19 @@ def check_resume_matches_continuous() -> None:
     assert full["state"]["iter"] == 4 and a["state"]["iter"] == 2
     # the loaded state was not modified in place by the resumed run
     assert st["iter"] == 2 and a["state"]["iter"] == 2 and c0["state"]["iter"] == 3
+    # BC anchor (frozen BC policy) travels with the state; value_warmup is ignored on resume
+    kw2 = dict(_KW, bc_coef=0.5)
+    fa = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=3, **kw2)
+    pa = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=1, **kw2)
+    with tempfile.TemporaryDirectory() as d:
+        Q.save_train_state(Path(d) / "a.npz", pa["state"])
+        sa = Q.load_train_state(Path(d) / "a.npz")
+    assert sa["anchor"] is not None
+    ra = Q.train_ppo(road, tr, params, init_policy=None, iters=2, resume=sa, value_warmup=3, **kw2)
+    assert _same_sd(fa["ac"].state_dict(), ra["ac"].state_dict()), "resume with BC anchor != continuous"
+    assert [r["iter"] for r in ra["log"]] == [1, 2] and not any(r.get("value_warmup") for r in ra["log"]), ra["log"]
     print("  R1 resume: 2+2 and 3+1 segments are bit-identical to 4 continuous iterations "
-          "(weights, Adam moments, rng, env state, log iters)")
+          "(weights, Adam moments, rng, env state, log iters); BC anchor resumes; value_warmup ignored on resume")
 
 
 def check_resume_guards() -> None:
@@ -487,6 +499,20 @@ def check_resume_guards() -> None:
         bad("no_env.npz", lambda m: m.pop("env.x"))
         bad("extra.npz", lambda m: m.__setitem__("junk", np.zeros(1)))
         bad("neg_iter.npz", lambda m: m.__setitem__("iter", np.array(-1)))
+        bad("neg_opt_t.npz", lambda m: m.__setitem__("opt_t", np.array(-1)))
+        bad("cfg_missing_key.npz", lambda m: m.__setitem__("config", np.array(json.dumps(
+            {k: v for k, v in st["config"].items() if k != "lr"}))))
+        bad("cfg_extra_key.npz", lambda m: m.__setitem__("config", np.array(json.dumps(dict(st["config"], junk=1)))))
+        bad("optv_missing.npz", lambda m: m.pop(next(k for k in m if k.startswith("optv."))))
+        bad("optm_shape.npz", lambda m: m.__setitem__("optm.pW0", m["optm.pW0"][:2]))
+
+        def nan_env(m):
+            m["env.x"] = m["env.x"].copy()
+            m["env.x"][0] = np.nan
+
+        bad("nan_env.npz", nan_env)
+        bad("env_shape.npz", lambda m: m.__setitem__("env.psi", m["env.psi"][:-1]))
+        bad("bad_anchor.npz", lambda m: m.__setitem__("anchor.W0", np.zeros((2, 2))))
         bad("bad_cfg.npz", lambda m: m.__setitem__("config", np.array("[1, 2]")))
         (d / "garbage.npz").write_bytes(b"not a zip")
         try:
@@ -530,6 +556,23 @@ def check_resume_script() -> None:
         seg = Q.ActorCritic.load(d / "seg2" / "ppo_final.npz")
         assert _same_sd(full.state_dict(), seg.state_dict()), "script 2+2 != 4 continuous"
         assert "segment" in o2 and '"iter_total": 4' in o2, o2[-600:]
+        # --table: one line per segment split (+ held-out evals at --eval-every), snapshots next to them
+        tb = d / "tab.jsonl"
+        run(["--iters", "2", "--seed", "7", "--state", str(d / "t.npz"), "--table", str(tb), "--eval-every", "2"],
+            "tab1")
+        lines = [json.loads(x) for x in tb.read_text().splitlines()]
+        kinds = [(x["kind"], x["split"], x["iter_total"]) for x in lines]
+        assert kinds == [("heldout", "eval", 2), ("segment", "eval", 2), ("segment", "train", 2)], kinds
+        assert all(x["seed"] == 7 for x in lines) and (d / "tab1" / "ppo_it0002.npz").is_file()
+        for k in ("return", "goals", "progress_m", "collision", "offroad"):
+            assert k in lines[1], k
+        # --world-seed picks the world, --seed does not: iters 0 evaluates the BC copy on the held-out world
+        def ev0(world, seed):
+            out = run(["--iters", "0", "--seed", str(seed), "--world-seed", str(world)], f"w{world}_{seed}")
+            seg = [json.loads(x[len("segment "):]) for x in out.splitlines() if x.startswith("segment ")]
+            return [x["return"] for x in seg]
+        assert ev0(0, 1) == ev0(0, 2), "PPO seed changed the world"
+        assert ev0(0, 1) != ev0(1, 1), "world seed did not change the world"
         # --resume without a state file must fail loudly instead of silently starting over
         r = subprocess.run(base + ["--iters", "1", "--state", str(d / "nope.npz"), "--resume"], capture_output=True,
                            text=True, env=env, timeout=120, cwd=str(ROOT))

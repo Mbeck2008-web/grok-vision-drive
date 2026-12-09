@@ -525,6 +525,89 @@ def test_fog_guard() -> None:
     print("test_rv_far_depth: fog guard OK")
 
 
+# ---------------------------------------------------------------------------------------------------------------- v4
+def _dome_footprint_check(P, C, FT, chase):
+    """Dome pixels of the full render that lie outside the (dilated) footprint of the cameras' own sky-ray points."""
+    zc = (P - np.asarray(chase.pos)) @ chase.rotation_matrix().T[:, 2]
+    is_dome = zc > 0.9 * D.SKY_DOME_M
+    foot_only = D.render_far(P[is_dome], C[is_dome], FT[is_dome], chase, fade=False, close_gaps=False)
+    full = D.render_far(P, C, FT, chase)
+    dome_full = full.observed & (full.depth_m >= 0.9 * D.SKY_DOME_M)
+    near = foot_only.observed.copy()
+    for _ in range(3):  # dilate the footprint by 3 px (the dome splat radius is capped at 3)
+        n = near.copy()
+        n[1:] |= near[:-1]; n[:-1] |= near[1:]; n[:, 1:] |= near[:, :-1]; n[:, :-1] |= near[:, 1:]
+        near = n
+    return int(dome_full.sum()), int((dome_full & ~near).sum()), full
+
+
+def test_dome_footprint() -> None:
+    """V4-1: the dome exists only where a camera ray saw sky. No row-sky fill of empty pixels above the horizon, and a tunnel ceiling
+    has no dome above it: dome pixels outside the footprint of the cameras' sky-ray points are ~0 (clip_015 t060 + a synthetic window)."""
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    # synthetic: a sky window (rows 60..90, cols 400..560) and a ceiling (rows 100..140) below it: nothing above the window is dome
+    win = _chase_pts(chase, np.arange(60, 90), np.arange(400, 560), D.SKY_DOME_M)
+    ter = _chase_pts(chase, np.arange(100, 300), np.arange(300, 660), 40.0)
+    P = np.vstack([win, ter])
+    C = np.vstack([np.tile(np.array(SKY, np.uint8), (len(win), 1)), np.tile(np.array([90, 90, 90], np.uint8), (len(ter), 1))])
+    FT = np.concatenate([np.full(len(win), 2.0 * D.SKY_DOME_M / chase.fy), np.full(len(ter), 2.0 * 40.0 / chase.fy)])
+    n, out, full = _dome_footprint_check(P, C, FT, chase)
+    assert n > 1000 and out == 0, f"synthetic window: {out} of {n} dome px outside the sky-ray footprint"
+    assert not (full.observed[0:50, :] & (full.depth_m[0:50, :] >= 0.9 * D.SKY_DOME_M)).any(), "nothing above the window is dome"
+
+    import cv2  # noqa: F401
+
+    clip = Path("/workspace/rv-preview/v2src")
+    if not (clip / "gt_eval_only").is_dir() or not Path("/workspace/rv-preview/v2/preds_clip015.npz").is_file():
+        skip_check("dome footprint t060", "clip_015 recording not on this box")
+        return
+    import rv_far_depth_eval as E
+
+    src = E.Src("clip015")
+    Pl, Cl, Fl = [], [], []
+    for cid in E.CAMS:
+        c = src.cams[cid]
+        rgb, gt, sky, _t, _s = src.frame(cid, 60)
+        metres, far_logit, _h = E.head_output(gt)
+        cam = E.cam_pose(c)
+        dep = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, far_to_cap=True, rgb=rgb)
+        p, cl, ft = F.unproject_unbounded(F.SourceFrame(cam=cam, rgb=rgb, depth_m=dep, stride=1))
+        Pl.append(p), Cl.append(cl), Fl.append(ft)
+    n, out, full = _dome_footprint_check(np.vstack(Pl), np.vstack(Cl), np.concatenate(Fl), chase)
+    assert n > 1000, n
+    assert out <= 0.005 * n, f"t060: {out} of {n} dome px ({out / n:.1%}) are outside the footprint of the cameras' sky rays (filled, not seen)"
+    print(f"test_rv_far_depth: dome footprint OK (synthetic window; t060 {out}/{n} outside)")
+
+
+def test_no_stretch() -> None:
+    """V4-2a: a splat above the ground is never stretched into a tile (its footprint stays a few pixels); the ground keeps its
+    grazing-angle stretch so the road stays contiguous; the default render fills nothing between dome and terrain."""
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    col = np.array([[200, 170, 120]], np.uint8)
+    tree = np.array([[0.0, 30.0, 4.0]])  # canopy 4 m above the ground, a depth-edge splat with a 20 m footprint
+    r = D.render_far(tree, col, np.array([20.0]), chase, fade=False)
+    assert 0 < int(r.observed.sum()) <= 25, f"elevated splat covers {int(r.observed.sum())} px (limit 5x5 = 25)"
+    road = np.array([[0.0, 30.0, 0.0]])
+    r2 = D.render_far(road, col, np.array([20.0]), chase, fade=False)
+    assert int(r2.observed.sum()) > 200, "the ground keeps its grazing-angle footprint"
+
+    rows_dome, rows_ter = np.arange(20, 80), np.arange(160, 300)
+    p_dome = _chase_pts(chase, rows_dome, np.arange(0, 960), D.SKY_DOME_M)
+    p_ter = _chase_pts(chase, rows_ter, np.arange(150, 800), 60.0)
+    pts = np.vstack([p_dome, p_ter])
+    cols = np.vstack([np.tile(np.array(SKY, np.uint8), (len(p_dome), 1)), np.tile(np.array([200, 170, 120], np.uint8), (len(p_ter), 1))])
+    foot = np.concatenate([np.full(len(p_dome), 2.0 * D.SKY_DOME_M / chase.fy), np.full(len(p_ter), 2.0 * 60.0 / chase.fy)])
+    sc = D.render_far(pts, cols, foot, chase)
+    assert sc.observed[25:75, 20:940].all(), "precondition: the dome is drawn"
+    assert not sc.observed[95:150, 200:760].any(), "default: the band between dome and terrain stays empty (no blend fill)"
+    assert not sc.observed[0:15, 100:900].any(), "default: no row-sky fill above the dome"
+    print("test_rv_far_depth: no stretch / no fill OK")
+
+
 def main() -> None:
     test_far_depth()
     test_near_ring()
@@ -536,6 +619,8 @@ def main() -> None:
     test_gap_close()
     test_fade_v3()
     test_fog_guard()
+    test_dome_footprint()
+    test_no_stretch()
     print("test_rv_far_depth: OK")
 
 

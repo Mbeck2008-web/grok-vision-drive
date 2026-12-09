@@ -24,6 +24,7 @@ import math
 
 import numpy as np
 
+from python.viz import rv_far_view as _F
 from python.viz.reality_view_c import CameraPose
 
 FAR_DEFAULT: bool = False  # opt-in: default output is the legacy behaviour
@@ -34,6 +35,18 @@ U16_CM_MAX_M: float = 655.35
 SKY_BLUE_DELTA: int = 0  # optional colour guard: a far-filled pixel with B - R >= 0 and B > SKY_BLUE_MIN is sky, not terrain
 SKY_BLUE_MIN: int = 150  # tuned on clip_015 (rv_far_depth.md): sky leak 31% -> 7% of far pixels, legit far surface -4%
 GROUND_MARGIN: float = 1.1
+NEAR_RING_M: float = 100.0  # a metric cell nearer than this is an occluder for the far fill (see near_margin_cells)
+NEAR_RING_MARGIN_CELLS: float = 1.0  # far fill keeps this many head cells away from near cells: far cells are coarse (10 px), so a far cell on
+#                                     the edge of a near surface (tunnel mouth, car, tree) holds near pixels that would be pushed out to the cap
+SKY_DOME_M: float = 1000.0  # sky-class pixels are drawn on a dome at this planar depth: behind every far-capped point (cap <= 655 m)
+FADE_TARGETS: tuple[tuple[float, float, float], ...] = ((0.0, 0.0, 0.8), (0.0, 10.0, 1.0), (0.0, 25.0, 1.0), (0.0, 50.0, 1.0))  # ego body, road ahead (ego frame)
+FADE_HALF_ANGLE_DEG: float = 6.0  # a point blocks the line of sight when it is within this cone half-angle (or FADE_MIN_RADIUS_M) of the ray
+FADE_MIN_RADIUS_M: float = 0.75
+FADE_ALPHA_FLOOR: float = 0.1  # smooth fade, never a hard delete: alpha runs from this (on the ray) to 1 (at the cone edge)
+FADE_MIN_HEIGHT_M: float = 0.5  # points below this (the road itself) never fade
+FAR_FOOT_BEYOND_M: float = 120.0  # limit_far_foot: points farther than this from the chase camera ...
+FAR_SPLAT_MAX_RADIUS_PX: int = 1  # ... splat at most (2R+1)^2 = 3x3 px, so a coarse far pixel reads as a dot, never a tile
+DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 
 __all__ = [
     "FAR_DEFAULT",
@@ -44,6 +57,9 @@ __all__ = [
     "far_to_cap",
     "ground_range_cap",
     "hires_depth_source",
+    "limit_far_foot",
+    "occluder_alpha",
+    "render_far",
     "resize_bilinear",
 ]
 
@@ -112,14 +128,18 @@ def far_to_cap(depth: np.ndarray, far: np.ndarray, sky: np.ndarray | None, cap_m
 def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarray | None, cam_far_m: float,
                        out_hw: tuple[int, int], *, cam: CameraPose | None = None, far_to_cap: bool = FAR_DEFAULT,
                        far_thresh: float = 0.0, head_far_m: float = HEAD_FAR_CLASS_M,
-                       rgb: np.ndarray | None = None, near_margin_cells: float = 0.0, near_ring_m: float = 100.0,
-                       sky_dome_m: float | None = None) -> np.ndarray:  # FAIL-FIRST STUB: new kwargs accepted, ignored
+                       rgb: np.ndarray | None = None, near_margin_cells: float = NEAR_RING_MARGIN_CELLS,
+                       near_ring_m: float = NEAR_RING_M, sky_dome_m: float | None = SKY_DOME_M) -> np.ndarray:
     """``depth_hires`` head output (metres + far logit, e.g. 48x64) -> planar depth (out_hw) with NaN = no point.
 
     Default (``far_to_cap=False``) is the legacy rule: far cells, sky and metres >= ``LEGACY_FAR_M`` are NaN.
     ``rgb`` (optional, RGB uint8 at ``out_hw``) only matters with ``far_to_cap``: a far-filled pixel whose colour is
     bright and not warm (B >= R, B > 150) is treated as sky (the net's sky mask is coarse, so far cells under a missed sky block
     would otherwise draw sky at the far range). Metric (<= cap) pixels are never touched by it.
+    ``sky_dome_m`` (``far_to_cap`` only): sky pixels (the ``sky`` mask, plus far-filled pixels the colour guard calls sky) are
+    drawn at this planar depth, a dome behind every far point, with their own camera colour; ``None`` = drop sky.
+    ``near_margin_cells`` (``far_to_cap`` only): far pixels within this many head cells of a metric cell nearer than
+    ``near_ring_m`` are dropped, so a far cell never reaches past a nearer occluder ring it shares pixels with (0 = off).
     """
     d = np.asarray(depth_m, np.float64)
     lg = np.asarray(far_logit, np.float64)
@@ -144,38 +164,129 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     out = np.minimum(out, np.float32(cap))
     gcap = ground_range_cap(cam, out_hw) if cam is not None else None
     far_fill = far_up
+    guard_sky = np.zeros(tuple(out_hw), bool)
     if rgb is not None:
         c = np.asarray(rgb)
         if c.shape != tuple(out_hw) + (3,):
             raise ValueError(f"rgb {c.shape} != {tuple(out_hw)} + (3,)")
         r, b = c[..., 0].astype(np.int32), c[..., 2].astype(np.int32)
-        far_fill = far_up & ~((b - r >= SKY_BLUE_DELTA) & (b > SKY_BLUE_MIN))
+        guard_sky = far_up & ~sk & (b - r >= SKY_BLUE_DELTA) & (b > SKY_BLUE_MIN)
+        far_fill = far_up & ~guard_sky
+    if near_margin_cells > 0:
+        near_cell = cell_ok & ~cell_far & (d < float(near_ring_m))
+        r = int(math.ceil(float(near_margin_cells) * out_hw[1] / d.shape[1]))
+        far_fill = far_fill & ~_box_dilate(_nearest_up(near_cell, out_hw), r)
     out, drawn = _far_to_cap(out, far_fill, sk, cap, gcap)
-    if rgb is not None:
-        out = np.where(far_up & ~drawn & ~sk, np.nan, out)  # a far cell that failed the guard is not drawn at all
-    return np.where(sk | bad_up, np.nan, out).astype(np.float32)
+    out = np.where(far_up & ~drawn & ~sk, np.nan, out)  # a far cell that failed a guard is not drawn at the far range
+    out = np.where(bad_up & ~sk, np.nan, out)
+    sky_px = sk | guard_sky  # sky: on the dome (own colour) or dropped
+    return np.where(sky_px, np.float32(np.nan if sky_dome_m is None else sky_dome_m), out).astype(np.float32)
 
 
-SKY_DOME_M: float = 1000.0
-FAR_SPLAT_MAX_RADIUS_PX: int = 1
-DOME_SPLAT_MAX_RADIUS_PX: int = 3
-FADE_ALPHA_FLOOR: float = 0.1
-FADE_MIN_HEIGHT_M: float = 0.5
-FADE_TARGETS = ((0.0, 0.0, 0.8), (0.0, 10.0, 1.0), (0.0, 25.0, 1.0), (0.0, 50.0, 1.0))
+def _nearest_up(a: np.ndarray, out_hw: tuple[int, int]) -> np.ndarray:
+    h, w = a.shape
+    yi = np.minimum(((np.arange(out_hw[0]) + 0.5) * h / out_hw[0]).astype(np.int64), h - 1)
+    xi = np.minimum(((np.arange(out_hw[1]) + 0.5) * w / out_hw[1]).astype(np.int64), w - 1)
+    return a[yi][:, xi]
 
 
-def limit_far_foot(foot, pts, chase, **kw):  # FAIL-FIRST STUB: identity
-    return np.asarray(foot, np.float64)
+def _box_dilate(mask: np.ndarray, r: int) -> np.ndarray:
+    """True where any mask pixel lies within the (2r+1)^2 window (integral image)."""
+    if r <= 0 or not mask.any():
+        return mask.copy()
+    h, w = mask.shape
+    pad = np.zeros((h + 2 * r + 1, w + 2 * r + 1), np.int32)
+    pad[r + 1:r + 1 + h, r + 1:r + 1 + w] = mask
+    ii = pad.cumsum(0).cumsum(1)
+    k = 2 * r + 1
+    return (ii[k:k + h, k:k + w] - ii[:h, k:k + w] - ii[k:k + h, :w] + ii[:h, :w]) > 0
 
 
-def occluder_alpha(pts, chase, targets=FADE_TARGETS, **kw):  # FAIL-FIRST STUB: nothing fades
-    return np.ones(np.asarray(pts).reshape(-1, 3).shape[0], np.float32)
+def limit_far_foot(foot: np.ndarray, pts: np.ndarray, chase: CameraPose, *, beyond_m: float = FAR_FOOT_BEYOND_M,
+                   max_radius_px: int = FAR_SPLAT_MAX_RADIUS_PX, dome_from_m: float = 0.9 * SKY_DOME_M,
+                   dome_radius_px: int = DOME_SPLAT_MAX_RADIUS_PX) -> np.ndarray:
+    """Cap the splat footprint of points farther than ``beyond_m`` from ``chase`` at ``max_radius_px`` (the splat radius is
+    floor(0.5 * fy * foot / z + 0.25)). A far pixel from a coarse camera (wide: ~1.4 m per pixel at 250 m, x4 at the edge) otherwise
+    paints a 13-19 px tile; capped, it is a dot. Nearer points keep their footprint. Opt-in with the far fill, never default."""
+    f = np.asarray(foot, np.float64).copy()
+    p = np.asarray(pts, np.float64).reshape(-1, 3)
+    if f.shape[0] != p.shape[0]:
+        raise ValueError(f"foot {f.shape} / pts {p.shape} mismatch")
+    if p.shape[0] == 0:
+        return f
+    z = (p - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2]
+    far = np.isfinite(z) & (z > float(beyond_m))
+    rad = np.where(np.isfinite(z) & (z > float(dome_from_m)), int(dome_radius_px), int(max_radius_px))
+    lim = (2.0 * rad + 1.5 - 1e-3) * np.where(far, z, 1.0) / float(chase.fy)
+    return np.where(far, np.minimum(f, lim), f)
 
 
-def render_far(pts, cols, foot, chase, *, labels=None, fade=True, limit_foot=True):  # FAIL-FIRST STUB: plain render
-    from python.viz import rv_far_view as _F
+def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, half_angle_deg: float = FADE_HALF_ANGLE_DEG,
+                   min_radius_m: float = FADE_MIN_RADIUS_M, floor: float = FADE_ALPHA_FLOOR,
+                   min_height_m: float = FADE_MIN_HEIGHT_M) -> np.ndarray:
+    """Per-point alpha in [floor, 1]: how much a point blocks the chase camera's line of sight to the ego / the road ahead.
 
-    return _F.render_splats(pts, cols, foot, chase, labels=labels)
+    For each target T (ego frame) the ray runs camera -> T. A point strictly between the camera and T whose distance to the ray is
+    inside the cone radius max(min_radius_m, t * tan(half_angle)) gets alpha = floor + (1 - floor) * smoothstep(dist / radius):
+    ``floor`` on the ray, 1 at the cone edge. Alpha is the minimum over targets. Points off every ray, beyond a target, or lower than
+    ``min_height_m`` (the road) keep alpha 1. Smooth, never a hard delete."""
+    p = np.asarray(pts, np.float64).reshape(-1, 3)
+    a = np.ones(p.shape[0], np.float64)
+    if p.shape[0] == 0:
+        return a.astype(np.float32)
+    c = np.asarray(chase.pos, np.float64)
+    tan_a = math.tan(math.radians(float(half_angle_deg)))
+    v = p - c[None, :]
+    high = p[:, 2] >= float(min_height_m)
+    for tgt in targets:
+        dvec = np.asarray(tgt, np.float64) - c
+        length = float(np.linalg.norm(dvec))
+        if length < 1e-6:
+            continue
+        u = dvec / length
+        t = v @ u
+        perp = np.linalg.norm(v - t[:, None] * u[None, :], axis=1)
+        rad = np.maximum(float(min_radius_m), t * tan_a)
+        x = np.clip(perp / rad, 0.0, 1.0)
+        at = float(floor) + (1.0 - float(floor)) * (x * x * (3.0 - 2.0 * x))
+        a = np.minimum(a, np.where((t > 0.0) & (t < length) & high, at, 1.0))
+    return a.astype(np.float32)
+
+
+FADE_LEVELS: int = 6  # alpha is quantised to this many layers for the composite
+
+
+def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
+               fade: bool = True, limit_foot: bool = True):
+    """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
+    (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
+    is behind them (never over something nearer). Returns a SplatRender (labels / height from the opaque layer)."""
+    pts = np.asarray(pts, np.float64).reshape(-1, 3)
+    cols = np.asarray(cols, np.uint8).reshape(-1, 3)
+    foot = limit_far_foot(foot, pts, chase) if limit_foot else np.asarray(foot, np.float64)
+    alpha = occluder_alpha(pts, chase) if fade else np.ones(len(pts), np.float32)
+    solid = alpha >= 0.999
+    base = _F.render_splats(pts[solid], cols[solid], foot[solid], chase, labels=None if labels is None else np.asarray(labels)[solid])
+    if solid.all():
+        return base
+    rgb = base.rgb.astype(np.float64)
+    depth = base.depth_m.copy()
+    obs = base.observed.copy()
+    lvl = np.clip(np.rint((alpha[~solid] - FADE_ALPHA_FLOOR) / (1.0 - FADE_ALPHA_FLOOR) * (FADE_LEVELS - 1)).astype(np.int64), 0, FADE_LEVELS - 1)
+    idx = np.nonzero(~solid)[0]
+    n = int(solid.sum())
+    for k in range(FADE_LEVELS):  # most transparent layer first, so it ends up on top of the others
+        sel = idx[lvl == k]
+        if sel.size == 0:
+            continue
+        a_k = FADE_ALPHA_FLOOR + (1.0 - FADE_ALPHA_FLOOR) * k / (FADE_LEVELS - 1)
+        lay = _F.render_splats(pts[sel], cols[sel], foot[sel], chase)
+        show = lay.observed & (~base.observed | (lay.depth_m < base.depth_m))
+        rgb[show] = a_k * lay.rgb[show].astype(np.float64) + (1.0 - a_k) * rgb[show]
+        depth[show & ~obs] = lay.depth_m[show & ~obs]
+        obs |= show
+        n += int(sel.size)
+    return _F.SplatRender(np.clip(np.rint(rgb), 0, 255).astype(np.uint8), depth, obs, base.label, n, base.height_m)
 
 
 _far_to_cap = far_to_cap  # the flag argument above shadows the function name inside hires_depth_source

@@ -447,7 +447,10 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     pstats: dict = {}
     cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)
     pts = cloud.pts
-    sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+    if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
+        sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+    else:
+        sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()
     h, w = sc.observed.shape
     layers: dict = {}

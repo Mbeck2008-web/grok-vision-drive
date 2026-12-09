@@ -142,9 +142,11 @@ def merge_cameras(items, budget: int | None = None) -> MergedCloud:
     the points (``budget_indices``), never by distance.
     """
     order = {c: k for k, c in enumerate(RV_FAR_RIG)}
-    for cid, _, _ in items:
+    for cid, frame, _ in items:
         if cid not in order:
             raise ValueError(f"camera {cid!r} is not in the rig {RV_FAR_RIG}")
+        if frame is None:
+            raise ValueError(f"camera {cid!r} has no frame (None); drop the camera from items instead of passing None")
     pts_l, col_l, foot_l, lab_l, idx_l, used = [], [], [], [], [], []
     for cid, frame, tf in sorted(items, key=lambda it: order[it[0]]):
         p, c, f = unproject_unbounded(frame)
@@ -180,6 +182,8 @@ def recorded_depth_to_m(depth_cm: np.ndarray, sensor_far_m: float) -> np.ndarray
     distance.
     """
     cm = np.asarray(depth_cm)
+    if cm.ndim == 0:
+        raise ValueError(f"depth_cm must be an array with at least one dimension, got a 0-d {cm.dtype} value")
     far = float(sensor_far_m)
     if not math.isfinite(far) or far <= 0.0:
         raise ValueError(f"sensor_far_m must be finite and > 0, got {sensor_far_m!r}")
@@ -673,7 +677,9 @@ class SkyModel:
         return cls(np.repeat(col[:, None, :], SKY_AZ_BINS, axis=1).astype(np.float32), "fallback_gradient")
 
     def colors(self, dirs: np.ndarray) -> np.ndarray:
-        """Bilinear lookup for ray directions (N, 3) -> uint8 (N, 3)."""
+        """Bilinear lookup for ray directions (N, 3) -> uint8 (N, 3). A NaN direction has no sky bin: ValueError."""
+        if np.isnan(np.asarray(dirs, np.float64)).any():
+            raise ValueError("sky ray directions must not contain NaN")
         fe, fa = self._bins(dirs)
         fe = np.clip(fe - 0.5, 0.0, SKY_EL_BINS - 1.0)
         fa = fa - 0.5

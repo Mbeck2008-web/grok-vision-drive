@@ -38,8 +38,11 @@ SKY_GUARD_FRAC: float = 0.9  # v3 adaptive guard: B level = this x the p90 of B 
 SKY_GUARD_MAX: int = 200  # ... clipped to [SKY_BLUE_MIN, SKY_GUARD_MAX]; a bright clear sky gives ~200, a dim/overcast sky gives less
 SKY_GUARD_DEFAULT: int = 190  # no seeds (< SKY_GUARD_MIN_SEEDS px): this level. Hazy far terrain (fog) is B 150..190, real sky is B >= 200
 SKY_GUARD_MIN_SEEDS: int = 300
+SKY_MODEL_T: float = 32.0  # v3 pixel-level sky: a sky-masked pixel is sky when its colour is within this (max channel) of the frame's sky colour at its image row
+SKY_MODEL_ROW_WINDOW: int = 9  # the sky colour at a row is the median over the sky seeds in rows +-9
+SKY_GROW_CELLS: float = 0.75  # in a metric cell, a sky-coloured pixel joins the dome only within this many head cells of a sky pixel in a far cell
 GROUND_MARGIN: float = 1.1
-NEAR_RING_M: float = 100.0  # a metric cell nearer than this is an occluder for the far fill (see near_margin_cells)
+NEAR_RING_M: float = 120.0  # a metric cell nearer than this is an occluder for the far fill (see near_margin_cells)
 NEAR_RING_MARGIN_CELLS: float = 1.0  # far fill keeps this many head cells away from near cells: far cells are coarse (10 px), so a far cell on
 #                                     the edge of a near surface (tunnel mouth, car, tree) holds near pixels that would be pushed out to the cap
 SKY_DOME_M: float = 1000.0  # sky-class pixels are drawn on a dome at this planar depth: behind every far-capped point (cap <= 655 m)
@@ -135,7 +138,7 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
                        far_thresh: float = 0.0, head_far_m: float = HEAD_FAR_CLASS_M,
                        rgb: np.ndarray | None = None, near_margin_cells: float = NEAR_RING_MARGIN_CELLS,
                        near_ring_m: float = NEAR_RING_M, sky_dome_m: float | None = SKY_DOME_M,
-                       sky_b_min: float | None = None) -> np.ndarray:
+                       sky_b_min: float | None = None, sky_refine: bool = True) -> np.ndarray:
     """``depth_hires`` head output (metres + far logit, e.g. 48x64) -> planar depth (out_hw) with NaN = no point.
 
     Default (``far_to_cap=False``) is the legacy rule: far cells, sky and metres >= ``LEGACY_FAR_M`` are NaN.
@@ -144,6 +147,10 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     sky block would otherwise draw sky at the far range). Metric (<= cap) pixels are never touched by it. The guard level is
     adaptive per frame (v3): SKY_GUARD_FRAC x p90 of B over the frame's own sky seeds (net sky in far cells), clipped to
     [SKY_BLUE_MIN, SKY_GUARD_MAX]; SKY_GUARD_DEFAULT without seeds; ``sky_b_min`` overrides it with a fixed level (v2 = 150).
+    ``sky_refine`` (``far_to_cap`` + ``rgb`` only, v3): the net's sky mask is 12x16 blocks; its pixels are refined with the pixel's own colour
+    against the frame's sky colour (row model from the net-sky pixels in far cells). Sky-coloured px join the dome (in a metric cell only
+    next to real sky: no near surface is thrown to the dome); the other px of a sky block are surfaces and keep the head's metric / far
+    depth instead of being dropped. Without rgb / seeds (or False) the v2 rule applies: sky px in a metric cell are dropped.
     ``sky_dome_m`` (``far_to_cap`` only): sky pixels (the ``sky`` mask, plus far-filled pixels the colour guard calls sky) are
     drawn at this planar depth, a dome behind every far point, with their own camera colour; ``None`` = drop sky.
     ``near_margin_cells`` (``far_to_cap`` only): far pixels within this many head cells of a metric cell nearer than
@@ -172,27 +179,62 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     out = np.minimum(out, np.float32(cap))
     gcap = ground_range_cap(cam, out_hw) if cam is not None else None
     far_fill = far_up
+    metric_px = _nearest_up(cell_ok & ~cell_far, out_hw)
+    c = np.asarray(rgb) if rgb is not None else None
+    if c is not None and c.shape != tuple(out_hw) + (3,):
+        raise ValueError(f"rgb {c.shape} != {tuple(out_hw)} + (3,)")
+    refined = _refine_sky(c, sk, metric_px, out_hw) if (c is not None and sky_refine and sk.any()) else None
+    sk_eff = sk if refined is None else refined
     guard_sky = np.zeros(tuple(out_hw), bool)
-    if rgb is not None:
-        c = np.asarray(rgb)
-        if c.shape != tuple(out_hw) + (3,):
-            raise ValueError(f"rgb {c.shape} != {tuple(out_hw)} + (3,)")
+    if c is not None:
         r, b = c[..., 0].astype(np.int32), c[..., 2].astype(np.int32)
-        guard_sky = far_up & ~sk & (b - r >= SKY_BLUE_DELTA) & (b > _guard_level(b, sk & far_up, sky_b_min))
+        guard_sky = far_up & ~sk_eff & (b - r >= SKY_BLUE_DELTA) & (b > _guard_level(b, sk & far_up, sky_b_min))
         far_fill = far_up & ~guard_sky
     if near_margin_cells > 0:
         near_cell = cell_ok & ~cell_far & (d < float(near_ring_m))
         r = int(math.ceil(float(near_margin_cells) * out_hw[1] / d.shape[1]))
         far_fill = far_fill & ~_box_dilate(_nearest_up(near_cell, out_hw), r)
-    out, drawn = _far_to_cap(out, far_fill, sk, cap, gcap)
-    out = np.where(far_up & ~drawn & ~sk, np.nan, out)  # a far cell that failed a guard is not drawn at the far range
-    out = np.where(bad_up & ~sk, np.nan, out)
-    sky_px = sk | guard_sky  # sky: on the dome (own colour) or dropped
-    # the sky mask is coarse (12x16): a sky-masked pixel in a cell where the head sees a metric surface is not trusted as sky
-    # (a tree at 40 m must not land on the dome); it is dropped, like the legacy rule
-    metric_px = _nearest_up(cell_ok & ~cell_far, out_hw)
+    out, drawn = _far_to_cap(out, far_fill, sk_eff, cap, gcap)
+    out = np.where(far_up & ~drawn & ~sk_eff, np.nan, out)  # a far cell that failed a guard is not drawn at the far range
+    out = np.where(bad_up & ~sk_eff, np.nan, out)
+    sky_px = sk_eff | guard_sky  # sky: on the dome (own colour) or dropped
     dome = np.float32(np.nan if sky_dome_m is None else sky_dome_m)
-    return np.where(sky_px, np.where(metric_px, np.float32(np.nan), dome), out).astype(np.float32)
+    if refined is None:
+        # v2 rule: the sky mask is coarse, so a sky-masked pixel in a cell where the head sees a metric surface is not trusted as sky
+        # (a tree at 40 m must not land on the dome); it is dropped, like the legacy rule
+        dome = np.where(metric_px & sk, np.float32(np.nan), dome)
+    return np.where(sky_px, dome, out).astype(np.float32)
+
+
+def _refine_sky(rgb: np.ndarray, sk: np.ndarray, metric_px: np.ndarray, out_hw: tuple[int, int]) -> np.ndarray | None:
+    """Pixel-level sky from the coarse net mask ``sk`` and the pixel colours; None when the frame has too few sky seeds.
+
+    Seeds = sky-masked px outside metric cells (the head agrees it is not a near surface). The sky colour per image row is the median
+    of the seeds in rows +-SKY_MODEL_ROW_WINDOW (linear interpolation over empty rows). A sky-masked px is sky if its max channel
+    distance to its row's sky colour is < SKY_MODEL_T; in a metric cell it must also lie within SKY_GROW_CELLS head cells of such a
+    sky px in a far cell, so a sky-coloured wall under a coarse sky block is never thrown onto the dome."""
+    seeds = sk & ~metric_px
+    if int(seeds.sum()) < SKY_GUARD_MIN_SEEDS:
+        return None
+    h = out_hw[0]
+    rows = np.arange(h)
+    have = np.zeros(h, bool)
+    med = np.zeros((h, 3), np.float64)
+    w = SKY_MODEL_ROW_WINDOW
+    for y in range(0, h, 2):
+        lo, hi = max(0, y - w), min(h, y + w + 1)
+        sel = rgb[lo:hi][seeds[lo:hi]]
+        if len(sel) >= 30:
+            med[y] = np.median(sel, axis=0)
+            have[y] = True
+    if have.sum() < 3:
+        return None
+    model = np.stack([np.interp(rows, rows[have], med[have, k]) for k in range(3)], axis=1)
+    dist = np.abs(rgb.astype(np.float32) - model[:, None, :].astype(np.float32)).max(axis=2)
+    match = sk & (dist < SKY_MODEL_T)
+    far_side = match & ~metric_px
+    r = int(math.ceil(SKY_GROW_CELLS * out_hw[1] / 64.0))
+    return far_side | (match & metric_px & _box_dilate(far_side, r))
 
 
 def _guard_level(b: np.ndarray, seeds: np.ndarray, fixed: float | None) -> float:

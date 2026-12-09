@@ -58,7 +58,15 @@ def _rows(root: Path) -> list[dict]:
 
 
 def _sort_t(row: dict) -> float:
-    """Sort key: ``t``; a missing, NaN or inf ``t`` sorts first (as a missing one always did)."""
+    """Sort key: ``t``, except that an unknown ``t`` sorts as 0.0.
+
+    Unknown means: ``t`` missing, ``None`` or another falsy value (the ``or 0.0``);
+    a value ``float()`` cannot parse (``TypeError`` / ``ValueError``, e.g. ``"abc"``
+    or a list); or a non-finite value (NaN, +inf, -inf, including the strings
+    ``"nan"`` / ``"inf"``). Such a row sorts after rows with a negative finite ``t``
+    and alongside rows with ``t == 0``; rows with equal keys keep their file order
+    (the sort is stable). It does not sort before negative times.
+    """
     try:
         t = float(row.get("t") or 0.0)
     except (TypeError, ValueError):

@@ -85,7 +85,7 @@ def check_eval_scene_lanes_rows_survive_nan_t() -> None:
         lines.append('{"i": 9, "t": NaN, "tech": {}}')
         (root / "state.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
         rows = _rows(root)
-    assert [r["i"] for r in rows] == [9, 1, 2, 3], [(r["i"], r["t"]) for r in rows]  # unknown t sorts first, the rest by time
+    assert [r["i"] for r in rows] == [9, 1, 2, 3], [(r["i"], r["t"]) for r in rows]  # unknown (NaN) t sorts as 0.0, i.e. after negative t and alongside t=0; here all other t are positive, so it comes first
     tr, ho = time_holdout(rows, 0.2)
     assert len(tr) + len(ho) == 4 and ho, (len(tr), len(ho))
 

@@ -1008,6 +1008,138 @@ def check_width_margin_real() -> None:
           f"max {ex.max():.1f} m); all clips on-road {on}/{tot}")
 
 
+
+# ----------------------------------------------------------------------------- one-way lane direction (BeamNG ground truth)
+def check_oneway_lane_direction() -> None:
+    """On a oneWay DecalRoad every lane runs along node order (reversed when flipDirection=1),
+    whatever lanesLeft/lanesRight say. Two-way roads keep: lanesRight along, lanesLeft against,
+    flipDirection swaps them. (Recorded traffic: 99.7% of 3,923 samples on flip=0 one-way roads
+    drive along node order, also on lanesLeft-only roads; see check_oneway_real_traffic.)"""
+    from hypothesis import given, settings, strategies as st, HealthCheck
+
+    def rd(ll, lr, one_way, flip, hw=4.0):
+        return S.RoadIndex([S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 350, 41)], hw,
+                                                   lanes_left=ll, lanes_right=lr, one_way=one_way, flip=flip)])
+
+    ys = np.array([-3.9, -2.0, -0.3, 0.3, 2.0, 3.9])
+    xy = np.stack([np.full(6, 10.0), ys], 1)
+    for ll, lr in ((0, 1), (1, 0), (0, 2), (2, 0), (1, 1), (2, 1), (3, 0), (2, 2)):
+        for flip in (False, True):
+            q = rd(ll, lr, True, flip).query(xy, np.zeros(6))
+            want = math.pi if flip else 0.0
+            assert np.allclose(np.abs(_wrap_np(q["lane_head"] - want)), 0.0, atol=1e-12), (ll, lr, flip, q["lane_head"])
+            assert np.allclose(q["lane_off"], q["lane_off"]) and np.all(q["on_road"])
+    # lane_off on a lanesLeft-only one-way road is measured from the lane centre in the travel direction
+    q = rd(2, 0, True, False).query(np.array([[10.0, -2.0], [10.0, 2.0]]), np.zeros(2))
+    assert np.allclose(q["lane_off"], [0.0, 0.0]), q["lane_off"]        # 2 lanes of 4 m: centres at -2 and +2
+    # ego driving along node order on a lanesLeft-only one-way road is aligned; backwards is wrong-way
+    env = S.RasterSim(rd(1, 0, True, False))
+    obs = env.reset(scenario=scen(y=0.0, psi=0.0, v=8.0, limit=20.0), seed=0)
+    assert abs(obs["ego"][5]) < 1e-12, obs["ego"]
+    _, _, _, _, info = env.step(ZERO)
+    assert info["terms"]["lane"] > -0.5, info["terms"]
+    obs = env.reset(scenario=scen(x=100.0, y=0.0, psi=math.pi, v=8.0, limit=20.0), seed=0)
+    assert abs(abs(obs["ego"][5]) - math.pi) < 1e-9, obs["ego"]
+    _, _, _, _, info = env.step(ZERO)
+    assert info["terms"]["lane"] < -1.0, info["terms"]
+    # two-way roads are unchanged: right lane along, left against; flip swaps
+    for ll, lr, flip, y_fwd in ((1, 1, False, -2.0), (1, 1, True, 2.0), (2, 2, False, -3.0), (2, 2, True, 3.0)):
+        r = rd(ll, lr, False, flip)
+        a = r.query(np.array([[10.0, y_fwd]]), np.zeros(1))["lane_head"][0]
+        b = r.query(np.array([[10.0, -y_fwd]]), np.zeros(1))["lane_head"][0]
+        assert abs(a) < 1e-12 and abs(abs(b) - math.pi) < 1e-12, (ll, lr, flip, a, b)
+    # the lane tie never fires on a one-way road (no opposite-direction boundary)
+    r = rd(2, 2, True, False)
+    q = r.query(np.array([[5.0, 0.0], [5.0, 0.0]]), np.zeros(2), heading=np.array([0.0, math.pi]))
+    assert np.allclose(q["lane_head"], 0.0), q["lane_head"]
+    q1 = rd(1, 1, True, False).query(np.array([[5.0, 0.0], [5.0, 0.0]]), np.zeros(2), heading=np.array([0.0, math.pi]))
+    assert np.allclose(q1["lane_head"], 0.0), q1["lane_head"]
+    for ll, lr in ((1, 1), (2, 0), (1, 0), (3, 1), (1, 2), (0, 2)):     # every lane boundary of every layout, both flips
+        for flip in (False, True):
+            rr = rd(ll, lr, True, flip)
+            hw = 4.0
+            lw = 2 * hw / (ll + lr)
+            yb = np.array([-hw + lw * j for j in range(1, ll + lr)] or [0.0])
+            for h in (0.0, math.pi):
+                q = rr.query(np.stack([np.full(len(yb), 5.0), yb], 1), np.zeros(len(yb)), heading=np.full(len(yb), h))
+                want = math.pi if flip else 0.0
+                assert np.allclose(np.abs(_wrap_np(q["lane_head"] - want)), 0.0, atol=1e-12), (ll, lr, flip, h, q["lane_head"])
+    # oneWay written as 'true' / 'True' / '1' (BeamNG json strings) is parsed alike; '0' / 'false' are two-way
+    base = S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 350, 41)], 4.0, lanes_left=1, lanes_right=0)
+    for val, one in (("1", True), ("true", True), ("True", True), ("0", False), ("false", False)):
+        rr = S.RoadIndex([dict(base, oneWay=val)])
+        lh = rr.query(np.array([[10.0, 0.0]]), np.zeros(1))["lane_head"][0]
+        assert (abs(lh) < 1e-12) == one, (val, lh)
+
+    @settings(max_examples=200, derandomize=True, deadline=None, suppress_health_check=list(HealthCheck))
+    @given(st.integers(0, 4), st.integers(0, 4), st.booleans(), st.floats(0.0, 1.0), st.floats(-2.0, 2.0))
+    def prop(ll, lr, flip, frac, angle):
+        if ll + lr == 0:
+            return
+        hw = 1.5 * (ll + lr)
+        road = S.RoadIndex([S.road_from_centerline([(float(x) * math.cos(angle), float(x) * math.sin(angle), 0.0)
+                                                    for x in np.linspace(-50, 350, 41)], hw, lanes_left=ll, lanes_right=lr,
+                                                   one_way=True, flip=flip)])
+        d = (2.0 * frac - 1.0) * (hw - 1e-6)
+        x = 103.7   # between nodes: a point exactly on a node's cross-section can fall in the 1e-16 gap between two collinear segments' t-ranges
+        p = np.array([[x * math.cos(angle) - d * math.sin(angle), x * math.sin(angle) + d * math.cos(angle)]])
+        q = road.query(p, np.zeros(1))
+        assert q["on_road"][0]
+        want = _wrap_np(angle + (math.pi if flip else 0.0))
+        assert abs(_wrap_np(q["lane_head"][0] - want)) < 1e-9, (ll, lr, flip, d, q["lane_head"])
+
+    prop()
+    print("  one-way: every lane along node order (reverse with flip), any lanesLeft/Right; two-way unchanged; 200 prop cases")
+
+
+def check_oneway_real_traffic() -> None:
+    if not CLIPS.is_dir():
+        skip_check("check_oneway_real_traffic", f"{CLIPS} not on this host")
+        return
+    import gzip
+    with gzip.open(ROADS, "rt", encoding="utf-8") as fh:
+        rn = json.load(fh)["road_network"]
+    roads = [r for r in (rn.values() if isinstance(rn, dict) else rn) if r.get("material") != "bank_erosion"]
+    idx = S.RoadIndex(roads, width_margin=2.5)
+    ow = np.array([str(r.get("oneWay")) == "1" for r in roads])
+    fl = np.array([str(r.get("flipDirection")) in ("1", "true") for r in roads])
+    pts = {"traffic": [], "ego": []}
+    for cd in sorted(CLIPS.glob("clip_*")):
+        c = S.load_clip(cd)
+        for arr in c["traffic"].tracks.values():
+            for i in range(len(arr) - 1):
+                dt = arr[i + 1, 0] - arr[i, 0]
+                dx, dy = arr[i + 1, 1] - arr[i, 1], arr[i + 1, 2] - arr[i, 2]
+                if 0 < dt <= 1.5 and math.hypot(dx, dy) / dt >= 3.0:
+                    pts["traffic"].append((0.5 * (arr[i, 1] + arr[i + 1, 1]), 0.5 * (arr[i, 2] + arr[i + 1, 2]), arr[i, 3], math.atan2(dy, dx)))
+        for a, b in zip(c["rows"][:-1], c["rows"][1:]):
+            p0, p1 = a["ego"]["pos"], b["ego"]["pos"]
+            dt = float(b["t"]) - float(a["t"])
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            if 0 < dt <= 1.5 and math.isfinite(dx + dy + p0[2]) and math.hypot(dx, dy) / dt >= 3.0:
+                pts["ego"].append((0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), p0[2], math.atan2(dy, dx)))
+    res = {}
+    for kind, P_ in pts.items():
+        a = np.array(P_)
+        q = idx.query(a[:, :2], a[:, 2], 1.5)
+        on = q["on_road"]
+        agree = np.cos(a[:, 3] - q["lane_head"]) > 0.0
+        ri = idx.road[np.maximum(q["seg"], 0)]
+        res[kind] = (on, agree, ow[ri], fl[ri])
+    on, agree, o, f = res["traffic"]
+    m = on & o & ~f
+    assert m.sum() > 3000, m.sum()
+    tw = float(agree[m].mean())
+    assert tw >= 0.99, f"traffic on flip=0 one-way roads agrees with the sim lane direction {tw:.3f}"
+    m2 = on & ~o & ~f
+    m2agree = float(agree[m2].mean())
+    assert m2.sum() > 100 and m2agree >= 0.85, (m2.sum(), m2agree)   # two-way: unchanged, 0.91 measured
+    on, agree, o, f = res["ego"]
+    m = on & o & ~f
+    assert m.sum() > 2000 and agree[m].mean() >= 0.93, (m.sum(), agree[m].mean())      # logged AI ego, 0.96 measured
+    print(f"  real traffic/ego vs sim lane direction: traffic on flip=0 one-way {tw:.3f}, two-way {m2agree:.3f}; ego on one-way {agree[m].mean():.3f}")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_actions()
@@ -1034,6 +1166,8 @@ def main() -> int:
     check_traffic_cap_nearest()
     check_width_margin_synthetic()
     check_width_margin_real()
+    check_oneway_lane_direction()
+    check_oneway_real_traffic()
     print(f"test_raster_sim: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

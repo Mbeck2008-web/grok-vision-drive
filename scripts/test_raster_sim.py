@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+"""Offline CPU checks for ``python/raster/sim.py`` (Argus-style raster sim, spec phase 1 item 2).
+
+Invariants (Argus A.1/A.2, defaults = Eval column of Tab. 6):
+I1  12 actions = long {-15,-4,0,4} x lat {-4,0,4} m/s^3, index = 3*i_long + i_lat.
+I2  Dynamics equal a pure-python oracle written from the paper equations.
+I3  Any action sequence keeps the state finite and inside its bounds: |delta|<=0.55,
+    |d delta| <= 0.6*dt, a_long in [-5,2.5], a_lat in [-4,4], v in [0,vmax];
+    speed and accelerations never flip sign within one step.
+I4  Zero jerk at rest stays at rest (exactly); braking at rest stays at rest, accels reset.
+I5  Straight road, zero lateral jerk from zero steer keeps the heading exactly.
+I6  Determinism: same scenario + seed + actions -> identical trajectory.
+I7  Reset is clean: an episode after any other episode equals a fresh one.
+I8  Terminal events (collision / off-road / red-stop / route done) end the episode;
+    a scalar env refuses to step after it, a batch env freezes that slot (reward 0).
+I9  Reward is finite and equals the sum of the reported terms.
+I10 BatchSim slot k equals a scalar env on the same scenario, step for step.
+I11 Off-road test agrees with hand-made geometry (edges, bend joints, road ends,
+    zero-length edges).
+I12 Deck z-gate: a road 3 m above/below does not count.
+I13 Replayed traffic equals the recorded rows at their own times; gaps and NaN rows drop.
+I14 Respawn split at big pose jumps / time gaps.
+I15 Collision penalty = -(a_coll + 0.1|v|); traffic on another deck never collides.
+I16 Signals hook: inactive by default; when active, red/stop crossing ends the episode.
+I17 Guards: bad dt, bad action index raise; NaN spawn raises.
+"""
+from __future__ import annotations
+
+import math
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from gvd_test_env import skip_check  # noqa: E402
+
+from python.raster import sim as S  # noqa: E402
+
+CLIPS = Path(os.environ.get("GVD_ARGUS_CLIPS", "/data/gvd_iqu45_copy/clips/clips_20261203_211923_1"))
+ROADS = ROOT / "tests" / "fixtures" / "roads" / "west_coast_usa.json.gz"
+ZERO = 3 * 2 + 1  # long 0, lat 0
+
+
+# ----------------------------------------------------------------------------- helpers
+def straight_road(length=400.0, hw=4.0, z=0.0, lanes_left=1, lanes_right=1, y=0.0, x0=-50.0, **kw):
+    pts = [(x0 + s, y, z) for s in np.linspace(0.0, length, 41)]
+    return S.road_from_centerline(pts, hw, lanes_left=lanes_left, lanes_right=lanes_right, **kw)
+
+
+def scen(x=0.0, y=0.0, z=0.0, psi=0.0, v=0.0, goals=None, traffic=None, signals=None, limit=None):
+    g = np.zeros((0, 3)) if goals is None else np.asarray(goals, float)
+    return S.Scenario(ego=(x, y, z, psi, v), goals=g, traffic=traffic, signals=signals, speed_limit=limit)
+
+
+def run(env, scenario, actions, seed=0):
+    obs = env.reset(scenario=scenario, seed=seed)
+    traj = [obs["pose"].copy()]
+    rews = []
+    for a in actions:
+        obs, r, term, trunc, info = env.step(int(a))
+        traj.append(np.concatenate([obs["pose"], obs["ego"]]))
+        rews.append(r)
+        if term or trunc:
+            break
+    return traj, rews
+
+
+def oracle(state, jl, jt, p):
+    """Argus A.1 written out longhand, scalar floats (no numpy)."""
+    x, y, psi, v, al, at, de = state
+    dt = p.dt
+    L = 0.6 * p.length
+    al1 = min(max(al + p.c_throttle * jl * dt, -5.0 * p.c_acc), 2.5 * p.c_acc)
+    if al * al1 < 0:
+        al1 = 0.0
+    at1 = min(max(at + p.c_steer * jt * dt, -4.0), 4.0)
+    if at * at1 < 0:
+        at1 = 0.0
+    v1 = min(max(v + 0.5 * (al + al1) * dt, 0.0), p.vmax)
+    if v1 <= 0.0:
+        v1 = 0.0
+        al1 = 0.0
+        at1 = 0.0
+    dstar = math.atan(at1 * L / max(abs(v1), 1.0) ** 2)
+    step = min(max(dstar - de, -0.6 * dt), 0.6 * dt)
+    de1 = min(max(de + step, -0.55), 0.55)
+    k = math.tan(de1) / L
+    ell = 0.5 * (v + v1) * dt
+    dpsi = k * ell
+    if abs(dpsi) < 1e-12:
+        dxl, dyl = ell, 0.0
+    else:
+        dxl, dyl = math.sin(dpsi) / k, (1 - math.cos(dpsi)) / k
+    x1 = x + dxl * math.cos(psi) - dyl * math.sin(psi)
+    y1 = y + dxl * math.sin(psi) + dyl * math.cos(psi)
+    psi1 = math.atan2(math.sin(psi + dpsi), math.cos(psi + dpsi))
+    return (x1, y1, psi1, v1, al1, at1, de1)
+
+
+# ----------------------------------------------------------------------------- checks
+def check_actions() -> None:
+    A = np.asarray(S.ACTIONS)
+    assert A.shape == (12, 2) and S.N_ACTIONS == 12
+    want = [(l, t) for l in (-15.0, -4.0, 0.0, 4.0) for t in (-4.0, 0.0, 4.0)]
+    assert [tuple(map(float, r)) for r in A] == want, A
+    assert tuple(A[ZERO]) == (0.0, 0.0)
+    p = S.SimParams()
+    assert (p.dt, p.vmax, p.goal_radius, p.a_coll, p.a_off, p.a_stop) == (0.3, 40.0, 2.0, 3.0, 3.0, 1.0)
+    assert (p.a_align, p.a_wrong, p.a_center, p.a_comf, p.a_over, p.a_rev, p.a_prog, p.a_time) == (
+        2.5e-2, 1.0, 3.8e-3, 5e-2, 5e-2, 5e-3, 2.5e-3, 2.5e-5)
+    assert (p.delta_rate_max, p.delta_max) == (0.6, 0.55)
+    print("  actions + Tab. 6 eval defaults")
+
+
+def check_dynamics_oracle() -> None:
+    from hypothesis import given, settings, strategies as st, HealthCheck
+
+    p = S.SimParams()
+    fin = lambda lo, hi: st.floats(lo, hi, allow_nan=False, allow_infinity=False)  # noqa: E731
+
+    @settings(max_examples=400, derandomize=True, deadline=None, suppress_health_check=list(HealthCheck))
+    @given(fin(-1e3, 1e3), fin(-1e3, 1e3), fin(-math.pi, math.pi), fin(0, 40), fin(-5, 2.5), fin(-4, 4),
+           fin(-0.55, 0.55), st.integers(0, 11))
+    def prop(x, y, psi, v, al, at, de, a):
+        jl, jt = S.ACTIONS[a]
+        want = oracle((x, y, psi, v, al, at, de), float(jl), float(jt), p)
+        arr = lambda q: np.array([q], dtype=np.float64)  # noqa: E731
+        got = S.bicycle_step(arr(x), arr(y), arr(psi), arr(v), arr(al), arr(at), arr(de), arr(jl), arr(jt), p)
+        got = tuple(float(g[0]) for g in got)
+        for name, g, w in zip(("x", "y", "psi", "v", "al", "at", "de"), got, want):
+            assert math.isclose(g, w, rel_tol=1e-9, abs_tol=1e-9), (name, g, w, x, y, psi, v, al, at, de, a)
+
+    prop()
+    print("  bicycle_step == paper oracle (400 hypothesis cases)")
+
+
+def check_bounds_property() -> None:
+    from hypothesis import given, settings, strategies as st, HealthCheck
+
+    road = S.RoadIndex([straight_road(length=4000.0, hw=2000.0, x0=-2000.0)])
+    p = S.SimParams(max_steps=10_000)
+
+    @settings(max_examples=120, derandomize=True, deadline=None, suppress_health_check=list(HealthCheck))
+    @given(st.lists(st.integers(0, 11), min_size=1, max_size=80), st.floats(0, 40), st.floats(-math.pi, math.pi))
+    def prop(acts, v0, psi0):
+        env = S.RasterSim(road, p)
+        env.reset(scenario=scen(v=v0, psi=psi0), seed=1)
+        prev = env.state()
+        for a in acts:
+            obs, r, term, trunc, info = env.step(a)
+            s = env.state()
+            vals = np.array(list(s.values()), dtype=float)
+            assert np.all(np.isfinite(vals)), s
+            assert math.isfinite(r)
+            assert abs(s["delta"]) <= 0.55 + 1e-12
+            assert abs(s["delta"] - prev["delta"]) <= 0.6 * p.dt + 1e-12
+            assert -5.0 - 1e-12 <= s["along"] <= 2.5 + 1e-12
+            assert -4.0 - 1e-12 <= s["alat"] <= 4.0 + 1e-12
+            assert 0.0 <= s["v"] <= p.vmax
+            assert not (prev["along"] * s["along"] < 0), (prev, s)
+            assert not (prev["alat"] * s["alat"] < 0), (prev, s)
+            assert -math.pi <= s["psi"] <= math.pi
+            prev = s
+            if term or trunc:
+                break
+
+    prop()
+    print("  bounds/finite/no sign flip over 120 random action sequences")
+
+
+def check_rest_and_straight() -> None:
+    road = S.RoadIndex([straight_road()])
+    env = S.RasterSim(road)
+    env.reset(scenario=scen(), seed=0)
+    for _ in range(30):
+        env.step(ZERO)
+    s = env.state()
+    assert (s["x"], s["y"], s["v"], s["along"], s["alat"], s["delta"]) == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0), s
+    env.reset(scenario=scen(), seed=0)
+    for _ in range(10):
+        env.step(0)  # hardest brake + left jerk at rest
+    s = env.state()
+    assert s["v"] == 0.0 and s["along"] == 0.0 and s["alat"] == 0.0 and (s["x"], s["y"]) == (0.0, 0.0), s
+    # straight: full throttle, zero lateral jerk keeps heading and y exactly
+    env.reset(scenario=scen(v=5.0), seed=0)
+    for _ in range(40):
+        _, _, term, trunc, _ = env.step(3 * 3 + 1)
+        s = env.state()
+        assert s["psi"] == 0.0 and s["y"] == 0.0 and s["delta"] == 0.0, s
+        if term or trunc:
+            break
+    assert s["x"] > 50.0, s
+    # a moving car under max brake stops and stays stopped
+    env.reset(scenario=scen(v=20.0), seed=0)
+    for _ in range(40):
+        env.step(1)
+    assert env.state()["v"] == 0.0
+    print("  rest stays at rest, straight keeps heading, brake to stop")
+
+
+def check_determinism_and_reset() -> None:
+    road = S.RoadIndex([straight_road(hw=8.0)])
+    rng = np.random.default_rng(7)
+    acts = rng.integers(0, 12, 120)
+    sc = scen(v=8.0, goals=[(30.0, 0.0, 0.0), (70.0, 2.0, 0.0)])
+    a = run(S.RasterSim(road), sc, acts)
+    b = run(S.RasterSim(road), sc, acts)
+    env = S.RasterSim(road)
+    run(env, scen(v=30.0, psi=1.0), rng.integers(0, 12, 50))  # dirty episode first
+    c = run(env, sc, acts)
+    for t1, t2 in ((a, b), (a, c)):
+        assert len(t1[0]) == len(t2[0]) and all(np.array_equal(u, w) for u, w in zip(t1[0], t2[0]))
+        assert t1[1] == t2[1]
+    print(f"  deterministic + clean reset ({len(a[1])} steps)")
+
+
+def check_reward_sum_and_terms() -> None:
+    road = S.RoadIndex([straight_road(hw=4.0)])
+    env = S.RasterSim(road)
+    env.reset(scenario=scen(v=10.0, goals=[(20.0, 0.0, 0.0), (45.0, 0.0, 0.0)]), seed=0)
+    rng = np.random.default_rng(3)
+    names = set()
+    for _ in range(60):
+        obs, r, term, trunc, info = env.step(int(rng.integers(0, 12)))
+        terms = info["terms"]
+        names = set(terms)
+        assert math.isfinite(r)
+        assert math.isclose(r, sum(terms.values()), rel_tol=0, abs_tol=1e-12), (r, terms)
+        if term or trunc:
+            break
+    assert names == {"goal", "event", "lane", "comfort", "motion"}, names
+    # explicit term values: on lane centre, aligned, cruising below limit, zero jerk
+    env.reset(scenario=scen(y=-2.0, v=10.0, limit=20.0), seed=0)
+    _, r, _, _, info = env.step(ZERO)
+    t = info["terms"]
+    p = env.params
+    assert t["goal"] == 0.0 and t["event"] == 0.0 and t["comfort"] == 0.0, t
+    assert math.isclose(t["lane"], 0.0025 + p.a_center * p.dt * 0.05 * math.exp(0.5), abs_tol=1e-12), t
+    assert math.isclose(t["motion"], p.a_prog * p.dt - p.a_time * p.dt, abs_tol=1e-15), t
+    # overspeed: 25 m/s on a 20 m/s road
+    env.reset(scenario=scen(y=-2.0, v=25.0, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    assert math.isclose(info["terms"]["comfort"], -p.a_over, abs_tol=1e-15), info["terms"]
+    # comfort: hard brake jerk (-15*0.3 = -4.5 -> |a|>3 and |j|>5)
+    env.reset(scenario=scen(y=-2.0, v=15.0, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(1)
+    assert math.isclose(info["terms"]["comfort"], -p.a_comf * 2, abs_tol=1e-15), info["terms"]
+    # wrong way in the left (oncoming) lane: penalised
+    env.reset(scenario=scen(y=2.0, v=10.0, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    assert info["terms"]["lane"] < -1.0, info["terms"]
+    # driving backwards along the right lane is wrong-way too
+    env.reset(scenario=scen(x=100.0, y=-2.0, psi=math.pi, v=10.0, limit=20.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    assert info["terms"]["lane"] < -1.0, info["terms"]
+    print("  reward == sum(terms); lane/comfort/overspeed/motion values match Tab. 6")
+
+
+def check_goals() -> None:
+    road = S.RoadIndex([straight_road(hw=4.0)])
+    p = S.SimParams()
+    env = S.RasterSim(road, p)
+    g = [(22.0, -2.0, 0.0), (40.0, -2.0, 0.0)]
+    obs = env.reset(scenario=scen(y=-2.0, v=12.0, goals=g), seed=0)
+    c = 0.3 * p.length  # box centre ahead of rear axle
+    assert obs["goal_mask"].tolist() == [1.0, 1.0, 0.0], obs["goal_mask"]
+    assert np.allclose(obs["goals"][0], [22.0 - c, 0.0, 0.0]) and np.allclose(obs["goals"][2], 0.0)
+    total, got_done = 0.0, False
+    for _ in range(30):
+        obs, r, term, trunc, info = env.step(ZERO)
+        total += info["terms"]["goal"]
+        if term:
+            got_done = info["events"]["route_done"]
+            break
+    assert total == 2.0 and got_done, (total, info)
+    # goal to the left shows up with dy > 0 in the ego frame
+    obs = env.reset(scenario=scen(y=-2.0, psi=math.pi / 2, v=0.0, goals=[(-10.0, -2.0 + c, 0.0)]), seed=0)
+    assert obs["goals"][0][1] > 9.9 and abs(obs["goals"][0][0]) < 1e-9, obs["goals"][0]
+    # a goal passed between two samples still counts (swept segment); 12 m/step at 40 m/s
+    env.reset(scenario=scen(y=-2.0, v=40.0, goals=[(6.0 + c, -2.0, 0.0), (300.0, -2.0, 0.0)], limit=50.0), seed=0)
+    _, _, _, _, info = env.step(ZERO)
+    assert info["terms"]["goal"] == 1.0, info
+    # a goal on a deck 6 m above does not count
+    env.reset(scenario=scen(y=-2.0, v=10.0, goals=[(6.0, -2.0, 6.0), (300.0, -2.0, 0.0)]), seed=0)
+    s = 0.0
+    for _ in range(3):
+        _, _, _, _, info = env.step(ZERO)
+        s += info["terms"]["goal"]
+    assert s == 0.0
+    print("  goals: ego-frame vectors, swept reach, route_done terminates, z-gated")
+
+
+def check_offroad_geometry() -> None:
+    hw = 4.0
+    r = S.RoadIndex([straight_road(length=100.0, hw=hw, x0=0.0)])
+    pts = np.array([[50, 3.9], [50, -3.9], [50, 4.1], [50, -4.1], [-0.5, 0.0], [100.5, 0.0], [0.5, 0.0], [99.5, 0.0]], float)
+    q = r.query(pts, np.zeros(len(pts)))
+    assert q["on_road"].tolist() == [True, True, False, False, False, False, True, True], q["on_road"]
+    assert np.allclose(q["d"][:2], [3.9, -3.9]), q["d"]
+    # L bend: (0,0)->(50,0)->(50,50); the outer corner wedge is covered by the joint, the far corner is not
+    bend = S.RoadIndex([S.road_from_centerline([(0, 0, 0), (50, 0, 0), (50, 50, 0)], hw)])
+    pts = np.array([[52.5, -2.5], [53.9, -3.9], [25, 0], [50, 25], [55, 0], [30, 30]], float)
+    q = bend.query(pts, np.zeros(len(pts)))
+    assert q["on_road"].tolist() == [True, False, True, True, False, False], q["on_road"]
+    # zero-length and duplicate edges: no crash, no NaN, still a road
+    dup = S.RoadIndex([S.road_from_centerline([(0, 0, 0), (0, 0, 0), (10, 0, 0), (10, 0, 0), (20, 0, 0)], hw)])
+    q = dup.query(np.array([[5.0, 1.0], [15.0, -1.0], [10.0, 0.0], [25.0, 0.0]]), np.zeros(4))
+    assert q["on_road"].tolist() == [True, True, True, False], q["on_road"]
+    for k in ("d", "theta_lane", "z_road", "lane_off", "lane_head"):
+        assert np.all(np.isfinite(q[k])), (k, q[k])
+    # a road that is a single point has no area
+    pt = S.RoadIndex([S.road_from_centerline([(0, 0, 0), (0, 0, 0)], hw)])
+    assert pt.query(np.array([[0.0, 0.0]]), np.zeros(1))["on_road"].tolist() == [False]
+    # sim: steering hard left leaves a 4 m road and terminates with -a_off
+    env = S.RasterSim(S.RoadIndex([straight_road(hw=hw)]))
+    env.reset(scenario=scen(v=15.0), seed=0)
+    for k in range(60):
+        _, r, term, trunc, info = env.step(3 * 3 + 2)
+        if term:
+            break
+    assert term and info["events"]["offroad"] and not info["events"]["collision"], info
+    assert math.isclose(info["terms"]["event"], -env.params.a_off), info["terms"]
+    print(f"  off-road geometry on hand fixtures; sim off-road after {k + 1} steps")
+
+
+def check_deck_zgate() -> None:
+    lo = straight_road(length=100.0, hw=4.0, x0=0.0, z=0.0)
+    hi = straight_road(length=100.0, hw=4.0, x0=0.0, z=3.0)
+    r = S.RoadIndex([lo, hi])
+    q = r.query(np.array([[50.0, 0.0]] * 4), np.array([0.2, 3.1, 1.4, 1.6]))
+    assert q["on_road"].all()
+    assert q["z_road"].tolist() == [0.0, 3.0, 0.0, 3.0], q["z_road"]
+    only_hi = S.RoadIndex([straight_road(length=100.0, hw=4.0, x0=0.0, z=10.0)])
+    q = only_hi.query(np.array([[50.0, 0.0], [50.0, 0.0]]), np.array([0.0, 9.0]))
+    assert q["on_road"].tolist() == [False, True], q["on_road"]
+    # sim: an upper deck above a ground road with nothing under the spawn is off-road
+    env = S.RasterSim(only_hi)
+    env.reset(scenario=scen(x=40.0, v=5.0), seed=0)
+    _, _, term, _, info = env.step(ZERO)
+    assert term and info["events"]["offroad"]
+    # ego follows the deck it is on (z tracks the road under it)
+    ramp = S.RoadIndex([S.road_from_centerline([(x, 0.0, x * 0.05) for x in np.linspace(-10, 200, 30)], 4.0, lanes_left=0, lanes_right=1)])
+    env = S.RasterSim(ramp)
+    env.reset(scenario=scen(v=10.0), seed=0)
+    for _ in range(20):
+        _, _, term, _, _ = env.step(ZERO)
+        assert not term
+    s = env.state()
+    cx = s["x"] + 0.3 * env.params.length
+    assert abs(s["z"] - cx * 0.05) < 0.05, (s, cx * 0.05)
+    print("  deck z-gate (3 m decks), ramp z tracking")
+
+
+def _rows():
+    rows = []
+    for i in range(12):
+        t = 100.0 + 0.4 * i
+        tr = None
+        if i % 2 == 0:
+            tr = [{"id": 7, "pos": [10.0 + 4.0 * i, -2.0, 0.0], "heading_rad": 0.0, "length_m": 4.0, "width_m": 2.0}]
+            if i == 4:
+                tr.append({"id": 9, "pos": [float("nan"), 0.0, 0.0], "heading_rad": 0.0, "length_m": 4.0, "width_m": 2.0})
+            if i in (2, 10):
+                tr.append({"id": 9, "pos": [0.0, 30.0, 0.0], "heading_rad": 3.0, "length_m": float("nan"), "width_m": 2.0})
+            if i == 6:
+                tr = []
+        rows.append({"i": i, "t": t, "ego": {"pos": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0], "speed_mps": 0.0}, "traffic": tr})
+    return rows
+
+
+def check_traffic_replay() -> None:
+    log = S.TrafficLog.from_rows(_rows(), max_gap_s=1.0)
+    # exact at recorded times
+    for i in (0, 2, 4, 8, 10):
+        a = log.at(100.0 + 0.4 * i)
+        assert 7 in a and a[7][:3] == (10.0 + 4.0 * i, -2.0, 0.0), (i, a)
+    # interpolated half way (0.8 s apart samples)
+    a = log.at(100.0 + 0.4)
+    assert np.allclose(a[7][:3], (14.0, -2.0, 0.0)), a
+    # the sampled-empty row i=6 is a real gap: 4 -> 8 is 1.6 s > max_gap -> absent at i=6
+    assert 7 not in log.at(100.0 + 0.4 * 6)
+    # id 9: NaN sample dropped; samples 2 and 10 are 3.2 s apart -> absent between
+    assert 9 in log.at(100.8) and 9 not in log.at(102.0) and 9 in log.at(104.0)
+    assert log.at(100.8)[9][4:] == (S.DEFAULT_LENGTH, 2.0)  # NaN length -> default
+    # nothing before the first or after the last sample
+    assert log.at(99.0) == {} and log.at(110.0) == {}
+    # offset shifts the replay clock
+    sh = S.TrafficLog.from_rows(_rows(), max_gap_s=1.0, offset_s=0.4)
+    assert np.allclose(sh.at(100.4)[7][:3], (10.0, -2.0, 0.0))
+    # sim grid equals log.at on the step clock
+    p = S.SimParams(max_steps=12)
+    g = log.grid(100.0, p.dt, p.max_steps, p.max_agents)
+    for k in range(p.max_steps + 1):
+        a = log.at(100.0 + k * p.dt)
+        for j, aid in enumerate(g["ids"]):
+            if aid in a:
+                assert g["valid"][k, j] and np.allclose(g["pos"][k, j], a[aid][:3]), (k, aid)
+            else:
+                assert not g["valid"][k, j]
+    # empty traffic
+    e = S.TrafficLog.from_rows([{"t": 0.0, "traffic": None}, {"t": 1.0, "traffic": []}])
+    assert e.at(0.5) == {} and e.grid(0.0, 0.3, 5, 8)["valid"].sum() == 0
+    print("  traffic replay exact at stamps, interp, gaps, NaN, offset, grid == at()")
+
+
+def check_collision() -> None:
+    road = S.RoadIndex([straight_road(hw=4.0)])
+    p = S.SimParams()
+
+    def lead(z):
+        rows = [{"t": t, "traffic": [{"id": 1, "pos": [10.0, -2.0, z], "heading_rad": 0.0, "length_m": 4.67, "width_m": 2.02}]}
+                for t in np.arange(0.0, 70.0, 0.4)]
+        return S.TrafficLog.from_rows(rows)
+
+    env = S.RasterSim(road, p)
+    env.reset(scenario=scen(y=-2.0, v=10.0, traffic=lead(0.0)), seed=0)
+    for k in range(10):
+        _, r, term, _, info = env.step(ZERO)
+        if term:
+            break
+    assert term and info["events"]["collision"] and k == 1, (k, info)
+    v = env.state()["v"]
+    assert math.isclose(info["terms"]["event"], -(p.a_coll + 0.1 * v)), (info["terms"], v)
+    # same car 3.5 m up (other deck): no collision
+    env.reset(scenario=scen(y=-2.0, v=10.0, traffic=lead(3.5)), seed=0)
+    for _ in range(5):
+        _, _, term, _, info = env.step(ZERO)
+        assert not info["events"]["collision"]
+    # a car one lane over (y=+2) is passed without collision
+    rows = [{"t": t, "traffic": [{"id": 1, "pos": [10.0, 2.0, 0.0], "heading_rad": 0.0, "length_m": 4.67, "width_m": 2.02}]}
+            for t in np.arange(0.0, 70.0, 0.4)]
+    env.reset(scenario=scen(y=-2.0, v=10.0, traffic=S.TrafficLog.from_rows(rows)), seed=0)
+    for _ in range(5):
+        _, _, term, _, info = env.step(ZERO)
+        assert not term, info
+    # rotated box: a car at 45 deg whose corner reaches into the ego lane
+    rows = [{"t": t, "traffic": [{"id": 1, "pos": [12.0, 1.0, 0.0], "heading_rad": math.pi / 4, "length_m": 6.0, "width_m": 2.0}]}
+            for t in np.arange(0.0, 70.0, 0.4)]
+    env.reset(scenario=scen(y=-2.0, v=10.0, traffic=S.TrafficLog.from_rows(rows)), seed=0)
+    hit = False
+    for _ in range(4):
+        _, _, term, _, info = env.step(ZERO)
+        hit |= info["events"]["collision"]
+        if term:
+            break
+    assert hit
+    print("  collision: OOBB SAT, -(a_coll+0.1|v|), deck-gated, adjacent lane clear")
+
+
+def check_signals_hook() -> None:
+    road = S.RoadIndex([straight_road(hw=4.0)])
+    red = S.Signals(pos=np.array([[20.0, -2.0, 0.0]]), heading=np.array([0.0]), states=np.array([[S.SIG_RED]]),
+                    times=np.array([0.0]))
+    env = S.RasterSim(road)
+    env.reset(scenario=scen(y=-2.0, v=10.0, signals=red), seed=0)
+    for _ in range(8):
+        _, _, term, _, info = env.step(ZERO)
+        assert not info["events"]["stop"] and not term
+    assert env.params.signals_active is False
+    act = S.RasterSim(road, S.SimParams(signals_active=True))
+    act.reset(scenario=scen(y=-2.0, v=10.0, signals=red), seed=0)
+    for _ in range(8):
+        _, _, term, _, info = act.step(ZERO)
+        if term:
+            break
+    assert term and info["events"]["stop"] and math.isclose(info["terms"]["event"], -1.0), info
+    # green: pass; red for the opposite approach: pass
+    for st, hd in ((S.SIG_GREEN, 0.0), (S.SIG_RED, math.pi)):
+        sg = S.Signals(pos=red.pos, heading=np.array([hd]), states=np.array([[st]]), times=np.array([0.0]))
+        act.reset(scenario=scen(y=-2.0, v=10.0, signals=sg), seed=0)
+        for _ in range(8):
+            _, _, term, _, info = act.step(ZERO)
+            assert not term, (st, hd, info)
+    # stop sign: rolling through is a violation, a full stop before it is not
+    stop = S.Signals(pos=red.pos, heading=np.array([0.0]), states=np.array([[S.SIG_STOP]]), times=np.array([0.0]))
+    act.reset(scenario=scen(y=-2.0, v=10.0, signals=stop), seed=0)
+    for _ in range(8):
+        _, _, term, _, info = act.step(ZERO)
+        if term:
+            break
+    assert term and info["events"]["stop"]
+    act.reset(scenario=scen(x=14.0, y=-2.0, v=0.0, signals=stop), seed=0)
+    for _ in range(25):
+        _, _, term, _, info = act.step(10)  # throttle from rest past the sign
+        assert not info["events"]["stop"], info
+    print("  signals hook: off by default; red/stop end episode when on; green/opposite/full-stop pass")
+
+
+def check_batch_equals_scalar() -> None:
+    road = S.RoadIndex([straight_road(hw=6.0), straight_road(hw=4.0, y=40.0, z=3.0)])
+    trows = [{"t": t, "traffic": [{"id": 1, "pos": [20.0 + 6.0 * t, -2.0, 0.0], "heading_rad": 0.0, "length_m": 4.6, "width_m": 2.0}]}
+             for t in np.arange(0.0, 70.0, 0.45)]
+    tl = S.TrafficLog.from_rows(trows)
+    scs = [scen(y=-2.0, v=10.0, goals=[(40.0, -2.0, 0.0), (90.0, -2.0, 0.0)], traffic=tl),
+           scen(y=40.0, z=3.0, v=5.0), scen(v=0.0), scen(x=100.0, psi=math.pi, v=20.0), scen(y=-2.0, v=12.0, traffic=tl)]
+    n = len(scs)
+    rng = np.random.default_rng(11)
+    acts = rng.integers(0, 12, size=(70, n))
+    p = S.SimParams(max_steps=60)
+    b = S.BatchSim(road, n, p)
+    for k, s in enumerate(scs):
+        b.reset_env(k, s, seed=k)
+    singles = [S.RasterSim(road, p) for _ in scs]
+    for k, s in enumerate(scs):
+        singles[k].reset(scenario=s, seed=k)
+    done = [False] * n
+    for t in range(70):
+        obs, r, term, trunc, info = b.step(acts[t])
+        for k in range(n):
+            if done[k]:
+                assert not info["active"][k] and r[k] == 0.0
+                continue
+            o1, r1, te1, tr1, i1 = singles[k].step(int(acts[t, k]))
+            assert np.array_equal(obs["pose"][k], o1["pose"]) and np.array_equal(obs["ego"][k], o1["ego"]), (t, k)
+            assert r[k] == r1 and term[k] == te1 and trunc[k] == tr1, (t, k, r[k], r1)
+            assert np.array_equal(obs["goals"][k], o1["goals"])
+            done[k] = te1 or tr1
+        if all(done):
+            break
+    assert any(done), "nothing terminated in 70 steps"
+    # scalar env refuses to step after the end
+    try:
+        singles[[i for i in range(n) if done[i]][0]].step(ZERO)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("stepping a finished episode must raise")
+    print(f"  BatchSim == {n} scalar envs step for step (done {sum(done)}/{n})")
+
+
+def check_truncation() -> None:
+    env = S.RasterSim(S.RoadIndex([straight_road()]), S.SimParams(max_steps=7))
+    env.reset(scenario=scen(), seed=0)
+    for k in range(7):
+        _, _, term, trunc, _ = env.step(ZERO)
+        assert not term and trunc == (k == 6), (k, trunc)
+    print("  truncated exactly at max_steps")
+
+
+def check_split_segments() -> None:
+    rows = []
+    x = 0.0
+    for i in range(30):
+        t = i * 0.13
+        if i == 10:
+            x += 600.0
+        if i == 20:
+            t += 60.0
+        x += 1.0
+        rows.append({"i": i, "t": t + (60.0 if i > 20 else 0.0), "ego": {"pos": [x, 0.0, 0.0]}})
+    segs = S.split_segments(rows)
+    assert [len(s) for s in segs] == [10, 10, 10], [len(s) for s in segs]
+    assert [s[0]["i"] for s in segs] == [0, 10, 20]
+    assert S.split_segments([]) == []
+    print("  respawn split by pose jump and time gap")
+
+
+def check_guards_and_fuzz() -> None:
+    for bad in (dict(dt=0.0), dict(dt=-0.3), dict(dt=5.0), dict(dt=float("nan")), dict(vmax=-1.0), dict(max_steps=0)):
+        try:
+            S.SimParams(**bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"SimParams({bad}) must raise")
+    road = S.RoadIndex([straight_road(hw=1000.0, length=3000.0, x0=-1500.0)])
+    env = S.RasterSim(road, S.SimParams(max_steps=100_000))
+    env.reset(scenario=scen(v=40.0), seed=0)
+    for bad in (-1, 12, 3.5, float("nan"), None):
+        try:
+            env.step(bad)
+        except (ValueError, TypeError):
+            pass
+        else:
+            raise AssertionError(f"action {bad!r} must raise")
+    b = S.BatchSim(road, 2)
+    b.reset_env(0, scen()); b.reset_env(1, scen())
+    try:
+        b.step(np.array([0, 12]))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("batch action 12 must raise")
+    try:
+        S.RasterSim(road).reset(scenario=scen(x=float("nan")))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("NaN spawn must raise")
+    # action spam: every action for 50 steps each, then random; state stays finite
+    rng = np.random.default_rng(0)
+    seq = [a for a in range(12) for _ in range(50)] + list(rng.integers(0, 12, 1500))
+    for a in seq:
+        obs, r, term, trunc, info = env.step(int(a))
+        assert math.isfinite(r) and np.all(np.isfinite(obs["ego"])) and np.all(np.isfinite(obs["pose"]))
+        if term or trunc:
+            env.reset(scenario=scen(v=float(rng.uniform(0, 40))), seed=0)
+    print(f"  guards raise; {len(seq)}-step action spam stays finite")
+
+
+def check_render_hook() -> None:
+    seen = []
+    env = S.RasterSim(S.RoadIndex([straight_road()]), render_fn=lambda pose, traffic: seen.append(pose) or np.zeros((2, 2)))
+    obs = env.reset(scenario=scen(v=3.0), seed=0)
+    assert "raster" in obs and len(seen) == 1
+    obs, *_ = env.step(ZERO)
+    assert len(seen) == 2 and seen[1]["x"] > 0.0
+    obs = S.RasterSim(S.RoadIndex([straight_road()])).reset(scenario=scen())
+    assert "raster" not in obs
+    print("  optional render hook")
+
+
+def check_real_fixture_and_clips() -> None:
+    road = S.RoadIndex.from_fixture(ROADS)
+    assert road.n_roads == 1467 - 6, road.n_roads  # 6 bank_erosion decals are not drivable
+    assert S.RoadIndex.from_fixture(ROADS, materials_exclude=()).n_roads == 1467
+    if not CLIPS.is_dir():
+        skip_check("check_real_clips", f"{CLIPS} not on this host")
+        return
+    c26 = CLIPS / "clip_026_long_west_coast_usa"
+    clip = S.load_clip(c26)
+    segs = clip["segments"]
+    assert [s[0]["i"] for s in segs[1:]] == [981, 1247], [s[0]["i"] for s in segs]
+    c8 = CLIPS / "clip_008_heavy_traffic_west_coast_usa"
+    sc = S.scenario_from_clip(c8, row=10, seed=3)
+    assert sc.goals.shape[0] >= 2 and np.all(np.isfinite(sc.goals))
+    d = np.linalg.norm(np.diff(np.vstack([np.asarray(sc.ego[:3])[None], sc.goals]), axis=0)[1:, :2], axis=1)
+    assert np.all(d >= 15.0) and np.all(d <= 60.0 + 1.0), d  # chord <= arc spacing U(20,60)
+    env = S.RasterSim(road)
+    env.reset(clip=c8, row=10, seed=3)
+    rec = S.load_clip(c8)
+    log = rec["traffic"]
+    t0 = sc.t0
+    for k in range(0, 30):
+        obs, r, term, trunc, info = env.step(ZERO if k % 3 else 10)
+        assert math.isfinite(r)
+        if term or trunc:
+            break
+    # replay matches the recorded row at a recorded stamp
+    tr_rows = [x for x in rec["rows"] if x.get("traffic")]
+    row = tr_rows[5]
+    a = log.at(row["t"])
+    for ag in row["traffic"]:
+        assert np.allclose(a[ag["id"]][:3], ag["pos"]), ag["id"]
+    print(f"  real: 1461 drivable roads; clip_026 splits at 981/1247; clip_008 replay matches rows (t0={t0:.1f})")
+
+
+def main() -> int:
+    t = time.perf_counter()
+    check_actions()
+    check_dynamics_oracle()
+    check_rest_and_straight()
+    check_determinism_and_reset()
+    check_reward_sum_and_terms()
+    check_goals()
+    check_offroad_geometry()
+    check_deck_zgate()
+    check_traffic_replay()
+    check_collision()
+    check_signals_hook()
+    check_batch_equals_scalar()
+    check_truncation()
+    check_split_segments()
+    check_guards_and_fuzz()
+    check_render_hook()
+    check_bounds_property()
+    check_real_fixture_and_clips()
+    print(f"test_raster_sim: OK ({time.perf_counter() - t:.1f}s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

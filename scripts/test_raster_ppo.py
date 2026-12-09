@@ -324,6 +324,19 @@ def check_update_options() -> None:
     assert r1["kl"] > 1e-4, "setup: lr too small to exceed target_kl"
     assert _same_sd(big.state_dict(), one.state_dict()), "target_kl did not stop after the first epoch"
     assert not _same_sd(big.state_dict(), five.state_dict())
+    # fuzzed advantages: one NaN/inf must act exactly like a 0 *before* advantage normalisation
+    # (without sanitising, a single NaN would make every normalised advantage NaN)
+    clean = lambda z: np.nan_to_num(z, nan=0.0, posinf=0.0, neginf=0.0)  # noqa: E731
+    advf = adv.copy()
+    advf[::9] = np.nan
+    advf[1::9] = np.inf
+    fa, fb = fresh(), fresh()
+    Q.ppo_update(fa, X, a, lp, advf, ret, epochs=2, batch=100, rng=np.random.default_rng(0))
+    Q.ppo_update(fb, X, a, lp, clean(advf), ret, epochs=2, batch=100, rng=np.random.default_rng(0))
+    assert _same_sd(fa.state_dict(), fb.state_dict()), "fuzzed advantages changed the update"
+    fc = fresh()
+    Q.ppo_update(fc, X, a, lp, adv, ret, epochs=2, batch=100, rng=np.random.default_rng(0))
+    assert not _same_sd(fb.state_dict(), fc.state_dict()), "setup: fuzz positions carry signal"
     # BC anchor: gradient vs finite differences
     ac = fresh()
     lab = rng.integers(0, P.N_ACTIONS, 300)

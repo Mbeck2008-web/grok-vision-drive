@@ -142,6 +142,33 @@ def map_edges(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, step: f
     return out
 
 
+def _box_samples(o: np.ndarray, unit: np.ndarray, dist: np.ndarray, grid: OccGrid, step: float,
+                 n_pts: np.ndarray, margin_m: float = 1e-6) -> tuple[np.ndarray, np.ndarray]:
+    """First and last sample index (inclusive) per ray that can lie inside the grid box.
+
+    Slab test of the ray ``o + t * unit`` against the box widened by ``margin_m``, t in
+    [0, dist]. Conservative: the exact inside test still runs on the points.
+    """
+    lo, hi = np.asarray(grid.lo, np.float64) - margin_m, np.asarray(grid.hi, np.float64) + margin_m
+    t_in = np.zeros(unit.shape[0])
+    t_out = dist.astype(np.float64).copy()
+    for a in range(3):
+        ua = unit[:, a]
+        par = np.abs(ua) < 1e-12
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t1, t2 = (lo[a] - o[a]) / ua, (hi[a] - o[a]) / ua
+        t_in = np.maximum(t_in, np.where(par, -np.inf, np.minimum(t1, t2)))
+        t_out = np.minimum(t_out, np.where(par, np.inf, np.maximum(t1, t2)))
+        miss = par & ((o[a] < lo[a]) | (o[a] >= hi[a]))
+        t_out = np.where(miss, -np.inf, t_out)
+    ok = t_out >= t_in
+    k_lo = np.floor((np.where(ok, t_in, 0.0) - margin_m) / step).astype(np.int64)
+    k_hi = np.ceil((np.where(ok, t_out, -1.0) + margin_m) / step).astype(np.int64)
+    k_lo = np.maximum(k_lo, 0)
+    k_hi = np.minimum(k_hi, n_pts - 1)
+    return k_lo, np.where(ok, k_hi, -1)
+
+
 def visible_keys(planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str, PinholeCam], *,
                  grid: OccGrid = DEFAULT_GRID, stride: int = VIS_STRIDE) -> np.ndarray:
     """Sorted keys of every cell a camera ray crosses, up to and including its depth hit.
@@ -164,12 +191,21 @@ def visible_keys(planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str
         dist = np.linalg.norm(vec, axis=1)
         unit = vec / np.maximum(dist, 1e-9)[:, None]
         n_max = int(np.ceil(dist.max() / step)) + 1 if dist.size else 0
+        ts = np.arange(n_max) * step
+        # Samples per ray: the prefix of ``ts`` with ts <= dist + step / 2, and of those only
+        # the stretch where the ray is inside the grid box (+ a margin much wider than float
+        # error): a point outside the box has key -1 and is dropped below anyway. Only the
+        # samples that can matter are built; a dense rays x n_max block is mostly masked or
+        # far outside the box.
+        n_pts = np.searchsorted(ts, dist + step * 0.5, side="right")
+        k_lo, k_hi = _box_samples(o, unit, dist, grid, step, n_pts)
+        cnt_all = np.maximum(k_hi - k_lo + 1, 0)
         for c0 in range(0, unit.shape[0], 2048):
-            u, dd = unit[c0:c0 + 2048], dist[c0:c0 + 2048]
-            ts = np.arange(n_max) * step
-            m = ts[None, :] <= dd[:, None] + step * 0.5
-            pts = o + u[:, None, :] * np.minimum(ts[None, :], dd[:, None])[..., None]
-            k = grid.keys_of(pts[m])
+            u, dd, cnt = unit[c0:c0 + 2048], dist[c0:c0 + 2048], cnt_all[c0:c0 + 2048]
+            ray = np.repeat(np.arange(cnt.size), cnt)
+            kk = k_lo[c0:c0 + 2048][ray] + np.arange(ray.size) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+            pts = o + u[ray] * np.minimum(ts[kk], dd[ray])[:, None]
+            k = grid.keys_of(pts)
             out.append(np.unique(k[k >= 0]))
     return np.unique(np.concatenate(out)) if out else np.zeros(0, np.int64)
 

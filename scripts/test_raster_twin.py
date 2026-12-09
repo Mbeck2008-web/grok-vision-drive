@@ -328,6 +328,53 @@ def check_traffic_full_and_cross_check() -> None:
     assert o["rev_miss"].get("ego bodywork (component touches bottom row)", 0) == 192, o["rev_miss"]
     assert o["depthsem_behind_occluder"] == int(box.sum()), o
 
+
+def check_cross_check_cell_reliability() -> None:
+    """Root cause of the clip_026 wide "16%" (swarm-2, gvd/argus-twin-seg): the pooled forward figure of a (clip, cam)
+    cell was dominated by 2 of 50 sampled frames (1844 of 2019 px; an oncoming car passing at the frustum edge), while
+    over all frames the same cell is 58%. A cell must therefore carry its frame count and its largest single-frame
+    share, and be flagged ``low_px`` / ``frame_dominated`` instead of being reported as a bare percentage; and the
+    cross-check sample must be able to cover every stamped pair (``occ_sample(pairs, 0)``)."""
+    import importlib.util
+
+    tw = _tw()
+    spec = importlib.util.spec_from_file_location("ev", ROOT / "scripts" / "eval_raster_twin.py")
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+    cam, pose = _cam(), _pose()
+
+    def frame(o, y, agree, width=2.0):
+        t = tw.render(tw.traffic_scene([_car(0.0, y, width=width)]), pose, cam)
+        box = t.cls == tw.CLASS_ID["traffic"]
+        sem = np.full((108, 192), 2, np.uint8)
+        if agree:
+            sem[box] = 5
+        ev.occ_cross_check(t, sem, o)
+        return int(box.sum())
+
+    new = lambda: {"fwd_miss": {}, "rev_miss": {}}  # noqa: E731
+    # one big frame that disagrees + four small frames that agree: pooled figure is bad, the cell is frame dominated
+    o = new()
+    big = frame(o, 4.0, False, width=3.0)
+    small = [frame(o, 60.0, True) for _ in range(4)]
+    assert o["fwd_frames"] == 5 and o["fwd_max_frame_px"] == big, o
+    assert big > 0.5 * (big + sum(small)), (big, small)
+    assert "frame_dominated" in ev.cell_flags(o), ev.cell_flags(o)
+    # a handful of pixels is low_px whatever the percentage
+    assert "low_px" in ev.cell_flags(o) or o["fwd_twin_traffic_px"] >= ev.MIN_CELL_PX
+    t = new()
+    frame(t, 60.0, True)
+    assert "low_px" in ev.cell_flags(t), ev.cell_flags(t)
+    # many comparable frames: no flag
+    m = new()
+    for k in range(12):
+        frame(m, 6.0 + k, k % 2 == 0)
+    assert m["fwd_twin_traffic_px"] >= ev.MIN_CELL_PX and ev.cell_flags(m) == [], (m["fwd_twin_traffic_px"], ev.cell_flags(m))
+    # sampler: 0 = every pair; n = evenly spaced
+    pairs = list(range(100))
+    assert ev.occ_sample(pairs, 0) == pairs
+    assert ev.occ_sample(pairs, 10) == ev.sample(pairs, 10) and len(ev.occ_sample(pairs, 10)) == 10
+
 CHECKS = [
     check_projection_round_trip,
     check_depth_occlusion,
@@ -341,6 +388,7 @@ CHECKS = [
     check_ref_offset_provenance,
     check_holdout_clip000_origin_cases,
     check_traffic_full_and_cross_check,
+    check_cross_check_cell_reliability,
 ]
 
 

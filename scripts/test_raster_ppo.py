@@ -109,7 +109,7 @@ def check_gae_oracle() -> None:
     trunc = np.zeros((4, 1), bool)
     trunc[3, 0] = True
     vnext = np.array([[0.5], [0.5], [0.5], [1.0]])
-    adv, ret = Q.gae(r, v, vnext, term, gamma, lam)
+    adv, ret = Q.gae(r, v, vnext, term, trunc, gamma, lam)
     # hand: delta_t = r_t + gamma * V_next_t * (1 - term_t) - V_t ; A_t = delta_t + gamma*lam*(1-done_t) A_{t+1}
     d = [1 + 0.9 * 0.5 - 0.5, 2 + 0.9 * 0.5 - 0.5, 3 + 0.9 * 0.5 - 0.5, 4 + 0.9 * 1.0 - 0.5]
     A = [0.0] * 4
@@ -121,7 +121,7 @@ def check_gae_oracle() -> None:
     # termination: V_next ignored
     term2 = term.copy()
     term2[1, 0] = True
-    adv2, _ = Q.gae(r, v, vnext, term2, gamma, lam)
+    adv2, _ = Q.gae(r, v, vnext, term2, term2 | trunc, gamma, lam)
     d2 = list(d)
     d2[1] = 2 - 0.5
     A2 = [0.0] * 4
@@ -129,9 +129,15 @@ def check_gae_oracle() -> None:
     for t in (2, 1, 0):
         A2[t] = d2[t] + (0.0 if (term2[t, 0] or trunc[t, 0]) else gamma * lam) * A2[t + 1]
     assert np.allclose(adv2[:, 0], A2, atol=1e-12), (adv2[:, 0], A2)
+    tr3 = np.zeros((4, 1), bool)
+    tr3[1, 0] = True                                   # truncation at t=1: bootstrap kept, recursion cut
+    adv4, _ = Q.gae(r, v, vnext, term, tr3, gamma, lam)
+    assert abs(adv4[1, 0] - d[1]) < 1e-12, (adv4[1, 0], d[1])
+    assert abs(adv4[0, 0] - (d[0] + gamma * lam * d[1])) < 1e-12
     # two envs independent
     adv3, _ = Q.gae(np.concatenate([r, 2 * r], 1), np.concatenate([v, v], 1), np.concatenate([vnext, vnext], 1),
-                    np.concatenate([term, term], 1), gamma, lam)
+                    np.concatenate([term, term], 1),
+                    np.concatenate([trunc, trunc], 1), gamma, lam)
     assert np.allclose(adv3[:, 0], A)
     print("  Q3 GAE matches hand-computed advantages (truncation bootstrap, termination cut, 2 envs)")
 
@@ -200,7 +206,7 @@ def check_ppo_learns_synthetic() -> None:
     road, tr, ev, params = P.synthetic_world(seed=0, n_train=24, n_eval=16, max_steps=60)
     init = P.MLPPolicy(seed=0)
     before = P.evaluate(P.policy_actor(init), road, ev, params)["return"]
-    res = Q.train_ppo(road, tr, params, init_policy=init, seed=0, iters=15, horizon=32, epochs=3)
+    res = Q.train_ppo(road, tr, params, init_policy=init, seed=0, iters=40, horizon=64, epochs=4, lr=1e-3)
     after = P.evaluate(P.policy_actor(res["ac"].policy_view()), road, ev, params)["return"]
     assert after > before + 2.0, (before, after)
     print(f"  Q7 PPO improves synthetic eval return: {before:.2f} -> {after:.2f}")

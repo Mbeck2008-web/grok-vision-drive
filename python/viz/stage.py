@@ -79,6 +79,17 @@ POLE = (136, 128, 120)
 MAX_AGENTS = 32
 MAX_FORECAST = 16
 STAGE_W, STAGE_H = 1280, 800
+# Far chase mode (opt-in, VizUI.chase_far). Eye sits pull_back_m behind the ego at
+# CHASE_FAR_HEIGHT_RATIO of that height, so the pitch stays near 17 deg as it is
+# pulled back. Look-at shares the eye x, so a straight path stays on the center line.
+CHASE_FAR_BACK_M = 46.0
+CHASE_FAR_HEIGHT_RATIO = 0.43
+CHASE_FAR_LOOK_Y_M = 20.0
+ASPHALT = (40, 38, 36)
+CHASE_EGO_BODY = (28, 26, 26)
+CHASE_EGO_EDGE = (112, 106, 100)
+TAIL_LIGHT = (36, 36, 236)
+MPS_TO_MPH = 2.2369362920544
 # Fade the tail of whatever polyline exists. Do not invent meters past the last point.
 # Furniture fade (cameras.yaml viz.fade_frac) is separate and must not pad this ribbon.
 CORRIDOR_FADE_FRAC = 0.40
@@ -93,6 +104,7 @@ class VizUI:
     show_help: bool = False
     layers: set[int] = field(default_factory=set)
     top_down: bool = False  # default = chase 3/4 bird; T toggles BEV
+    chase_far: bool = False  # opt-in: camera pulled far back and up (--chase-far). T still wins.
     nerd_tab: str = "live"  # live | drive | viz | model | cams | keys
     debug: DebugOpts = field(default_factory=DebugOpts)
     debug_sel: int = 0
@@ -506,6 +518,8 @@ class Cam:
     fade_frac: float = -1.0
     width: int = STAGE_W
     height: int = STAGE_H
+    chase_far: bool = False
+    pull_back_m: float = CHASE_FAR_BACK_M
     _basis: tuple | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -521,7 +535,10 @@ class Cam:
             cam = np.array(self.eye, dtype=np.float64)
             # Same x as the lens. A look target off that line yaws the basis,
             # and a straight path then leans across the car.
-            target = np.array([float(cam[0]), 16.0, -0.8], dtype=np.float64)
+            if self.far:
+                target = np.array([float(cam[0]), CHASE_FAR_LOOK_Y_M, 0.0], dtype=np.float64)
+            else:
+                target = np.array([float(cam[0]), 16.0, -0.8], dtype=np.float64)
             forward = target - cam
             forward = forward / (np.linalg.norm(forward) + 1e-9)
             world_up = np.array([0.0, 0.0, 1.0])
@@ -533,9 +550,17 @@ class Cam:
             self._basis = (cam, forward, right, up, float(f))
 
     @property
+    def far(self) -> bool:
+        """Far chase camera. BEV wins when both are asked for."""
+        return bool(self.chase_far) and not self.top_down
+
+    @property
     def eye(self) -> tuple[float, float, float]:
         if self.top_down:
             return (0.0, -8.0, 40.0)
+        if self.far:
+            back = max(1.0, float(self.pull_back_m))
+            return (0.0, -back, back * CHASE_FAR_HEIGHT_RATIO)
         # Centered behind the ego. A lateral offset leans a straight path
         # off the car. Draw range is longer; the lens stays here.
         return (0.0, -16.5, 5.4)
@@ -923,6 +948,50 @@ def _draw_ground(img: np.ndarray, cam: Cam) -> None:
     near_l, near_r = cam.project(-16, y0, 0), cam.project(16, y0, 0)
     # Pre-mixed 0.40 of (22,18,15) over VOID — no full-frame copy, no grid.
     cv2.fillPoly(img, [np.array([far_l, far_r, near_r, near_l], dtype=np.int32)], (15, 12, 10))
+
+
+def _draw_road_surface(img: np.ndarray, cam: Cam, edges: Any) -> None:
+    """Far chase only: fill between the left and right road edge the stage was given.
+
+    No pair of edges, no fill. Nothing is invented from lanes or a default width.
+    """
+    sides: dict[str, list[dict[str, float]]] = {}
+    for e in edges or []:
+        if not isinstance(e, dict):
+            continue
+        side = str(e.get("side") or "")
+        pts = [p for p in _poly_points(e) if _draw_y_lo(cam) <= p["y"] <= cam.ahead_m]
+        if side in ("left", "right") and len(pts) >= 2 and len(pts) > len(sides.get(side, [])):
+            sides[side] = pts
+    if "left" not in sides or "right" not in sides:
+        return
+    ring = _proj_poly(cam, sides["left"]) + _proj_poly(cam, sides["right"][::-1])
+    cv2.fillPoly(img, [np.array(ring, dtype=np.int32)], ASPHALT)
+
+
+def _draw_tail_lights(img: np.ndarray, cam: Cam) -> None:
+    rear_y = -EGO_LENGTH_M * 0.5 - 0.02
+    r = max(1, int(round(0.17 * cam.scale_at(0.0))))
+    for sx in (-1.0, 1.0):
+        u, v = cam.project(sx * (EGO_WIDTH_M * 0.5 - 0.32), rear_y, 0.8)
+        cv2.circle(img, (u, v), r, TAIL_LIGHT, -1, cv2.LINE_AA)
+
+
+def chase_speed_text(state: dict[str, Any]) -> str:
+    """Ego speed in whole mph for the far chase readout. ``--`` when unknown."""
+    ego = state.get("ego") if isinstance(state.get("ego"), dict) else {}
+    try:
+        mps = float(ego.get("speed_mps"))
+    except (TypeError, ValueError):
+        return "--"
+    if not math.isfinite(mps):
+        return "--"
+    return str(int(round(max(0.0, mps) * MPS_TO_MPH)))
+
+
+def _draw_speed_readout(img: np.ndarray, state: dict[str, Any]) -> None:
+    cv2.putText(img, chase_speed_text(state), (24, 100), cv2.FONT_HERSHEY_SIMPLEX, 2.6, PAPER, 4, cv2.LINE_AA)
+    cv2.putText(img, "mph", (28, 124), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (134, 124, 114), 1, cv2.LINE_AA)
 
 
 def _draw_fog(img: np.ndarray, cam: Cam) -> None:
@@ -1638,6 +1707,10 @@ def _draw_ego(img: np.ndarray, cam: Cam, engaged: bool) -> None:
     if engaged:
         _draw_underglow(img, True, cam)
     yaw = math.pi / 2
+    if cam.far:
+        _draw_box(img, cam, 0.0, 0.0, yaw, EGO_LENGTH_M, EGO_WIDTH_M, 1.5, CHASE_EGO_BODY, 1.0, CHASE_EGO_EDGE, 1)
+        _draw_tail_lights(img, cam)
+        return
     _draw_box(img, cam, 0.0, 0.0, yaw, EGO_LENGTH_M, EGO_WIDTH_M, 1.5, EGO_BODY, 1.0, EGO_EDGE, 1)
 
 
@@ -1814,6 +1887,7 @@ def render_stage(
     stage_h = int(height or STAGE_H)
     cam = Cam(
         top_down=ui.top_down,
+        chase_far=bool(getattr(ui, "chase_far", False)),
         ahead_m=draw.ahead_m,
         behind_m=draw.behind_m,
         fade_frac=draw.fade_frac,
@@ -1889,6 +1963,8 @@ def render_stage(
     show_ghosts = bool(dbg.viz_ghosts)
 
     _draw_ground(img, cam)
+    if cam.far:
+        _draw_road_surface(img, cam, state.get("road_edges") or state.get("edges") or [])
     if (not clean) and dbg.viz_occ:
         draw_occupancy(img, cam, list(state.get("tracks") or []), path, path_width)
     if dbg.viz_lanes:
@@ -2015,7 +2091,9 @@ def render_stage(
     word, word_col = cabin_drive_word(state)
     cv2.putText(img, word, (118, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.4, word_col, 1, cv2.LINE_AA)
     _draw_conf_gate_tag(img, state, x=max(260, int(stage_w) - 280))
-    cam_lbl = "BEV debug" if ui.top_down else "chase 3/4"
+    cam_lbl = "BEV debug" if ui.top_down else ("chase far" if cam.far else "chase 3/4")
+    if cam.far:
+        _draw_speed_readout(img, state)
     cv2.putText(img, cam_lbl, (stage_w - 120, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (90, 90, 90), 1, cv2.LINE_AA)
     note = scene_note(state)
     tag = scene_ckpt_mode_tag(state)

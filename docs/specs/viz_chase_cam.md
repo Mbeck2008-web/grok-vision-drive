@@ -40,9 +40,9 @@ One pinhole camera, same convention as `Cam` (ego frame: +x right, +y ahead, +z 
 | eye | (0, -16.5, 5.4) | (0, -B, 0.43 B), B = `pull_back_m`, default 46 m, so (0, -46, 19.8) |
 | look-at | (0, 16, -0.8) | (0, 20, 0) |
 | vfov | 42° | 42° |
-| pitch down | about 15° | about 17° at B = 46 |
+| pitch down | about 11° | about 17° at B = 46 |
 
-The look-at has the eye's x, so the basis has no yaw and a straight path stays on the vertical center line. Height scales with B so the pitch stays near 17° as the camera is pulled back, and the ego footprint shrinks monotonically in B. At B = 46 the ego is about 30 px wide in a 1280x800 frame and sits in the lower half. The horizon at the draw range (80 m or more) is at about v = 250, so the top third is void.
+The look-at has the eye's x, so the basis has no yaw and a straight path stays on the vertical center line. Height scales with B so the pitch stays near 17° as the camera is pulled back, and the ego footprint shrinks monotonically in B. At B = 46 the ego box is about 41 x 65 px in a 1280x800 frame (3% of the width) and sits in the lower half. The horizon at the draw range is at about v = 150, so the top fifth of the frame is void.
 
 `top_down` (BEV, key T) wins over `chase_far`. The chase mode never changes the BEV view.
 

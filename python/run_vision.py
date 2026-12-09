@@ -485,10 +485,12 @@ def resolve_main_view(args: argparse.Namespace) -> ViewChoice:
     from python.viz.stage import _load_viz_files
 
     cams, _vram = _load_viz_files()
+    # --chase-far pulls the stage camera back, so it needs the stage view.
+    chase_far = bool(getattr(args, "chase_far", False))
     return resolve_view(
         cams,
-        cli_view=getattr(args, "view", None),
-        cli_enable_classic=bool(getattr(args, "enable_classic_view", False)),
+        cli_view=getattr(args, "view", None) or ("classic" if chase_far else None),
+        cli_enable_classic=bool(getattr(args, "enable_classic_view", False)) or chase_far,
     )
 
 
@@ -533,6 +535,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--enable-classic-view",
         action="store_true",
         help="Allow the disabled classic stage view (off by default; Reality View is the main view).",
+    )
+    ap.add_argument(
+        "--chase-far",
+        action="store_true",
+        help="Opt-in far chase camera for the stage view (camera pulled far back and up, ego small, "
+        "speed readout). Implies the stage view unless --view is given. Off by default.",
     )
     ap.add_argument(
         "--viz-cpp",
@@ -1004,6 +1012,7 @@ def main(clock=None) -> None:
     perc.lane_selector = build_lane_selector(args)
     e2e_policy = make_e2e()
     ui = VizUI()
+    ui.chase_far = bool(getattr(args, "chase_far", False))
     ui.record_browser = _ask_strip_folder
     ui.debug.detector_id = str(args.detector or "auto")
     ui.debug.e2e_id = str(args.e2e_model or "auto")

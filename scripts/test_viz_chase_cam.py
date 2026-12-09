@@ -194,6 +194,26 @@ def check_speed_readout() -> None:
     print(f"speed readout: 14 m/s -> 31 mph, {bright_c} bright px top-left vs {bright_d} on default OK")
 
 
+def check_bev_wins_over_chase_far() -> None:
+    from python.viz.stage import Cam, VizUI, render_stage
+
+    assert Cam(top_down=True, chase_far=True).eye == Cam(top_down=True).eye
+    assert Cam(top_down=True, chase_far=True).far is False
+    bev = VizUI()
+    bev.top_down = True
+    bev.layers = {0}
+    bev.show_nerd = False
+    both = VizUI()
+    both.top_down = True
+    both.chase_far = True
+    both.layers = {0}
+    both.show_nerd = False
+    st = {"ego": {"speed_mps": 9.0}}
+    a, b = render_stage(dict(st), ui=bev), render_stage(dict(st), ui=both)
+    assert np.array_equal(a, b), "chase_far must not change the BEV view"
+    print("BEV (T) wins: chase_far leaves the top-down frame byte-identical OK")
+
+
 def check_cli_flag_opt_in() -> None:
     from python.run_vision import build_parser, resolve_main_view
 
@@ -216,6 +236,7 @@ CHECKS = [
     check_ego_centered_and_small,
     check_pull_back_shrinks_ego,
     check_speed_readout,
+    check_bev_wins_over_chase_far,
     check_cli_flag_opt_in,
 ]
 

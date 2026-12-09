@@ -118,7 +118,7 @@ class ActorCritic:
         if meta is None or meta.ndim != 1 or meta.dtype.kind not in "iu" or len(meta) < 4:
             raise ValueError("checkpoint has no valid meta")
         m = [int(x) for x in meta]
-        na, nh = m[2], None
+        na = m[2]
         if na < 0 or 3 + na >= len(m):
             raise ValueError("checkpoint meta malformed")
         ah = tuple(m[3: 3 + na])
@@ -127,7 +127,6 @@ class ActorCritic:
         if nv < 0 or j + 1 + nv != len(m):
             raise ValueError("checkpoint meta malformed")
         vh = tuple(m[j + 1:])
-        del nh
         ac = cls(P.MLPPolicy(obs_dim=m[0], n_actions=m[1], hidden=ah, seed=0), value_hidden=vh, seed=0)
         ac.load_state_dict(sd)
         return ac

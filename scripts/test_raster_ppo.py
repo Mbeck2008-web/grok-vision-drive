@@ -18,6 +18,7 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXP
     os.environ.setdefault(_v, "1")
 
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -51,7 +52,29 @@ def check_deterministic_seed() -> None:
     # the caller's BC policy is not modified in place
     ref = P.MLPPolicy(seed=5)
     assert _same_sd(bc.state_dict(), ref.state_dict()), "train_ppo modified the init policy"
-    print("  Q1 deterministic seed: same seed bit-identical, other seed differs, init policy untouched")
+    # actor-critic checkpoint: round trip with a non-default architecture; bad files rejected
+    ac = Q.ActorCritic(P.MLPPolicy(hidden=(8,), seed=1), value_hidden=(5, 6), seed=2)
+    with tempfile.TemporaryDirectory() as d:
+        pth = Path(d) / "ac.npz"
+        ac.save(pth)
+        ld = Q.ActorCritic.load(pth)
+        assert _same_sd(ld.state_dict(), ac.state_dict())
+        assert tuple(ld.actor.hidden) == (8,) and tuple(ld.value_net.hidden) == (5, 6)
+        sd = ac.state_dict()
+        bad = dict(sd); bad["vW0"] = bad["vW0"].copy(); bad["vW0"][0, 0] = np.nan
+        np.savez(Path(d) / "nan.npz", **bad)
+        bad2 = dict(sd); bad2["junk"] = np.zeros(1)
+        np.savez(Path(d) / "extra.npz", **bad2)
+        (Path(d) / "garbage.npz").write_bytes(b"not a zip")
+        for f in ("nan.npz", "extra.npz", "garbage.npz"):
+            try:
+                Q.ActorCritic.load(Path(d) / f)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"bad checkpoint {f} accepted")
+    print("  Q1 deterministic seed: same seed bit-identical, other seed differs, init policy untouched; "
+          "actor-critic checkpoint round trip; NaN/extra-key/garbage checkpoints rejected")
 
 
 # ----------------------------------------------------------------------------- Q2
@@ -96,7 +119,16 @@ def check_fuzzed_obs() -> None:
     assert all(np.all(np.isfinite(v)) for k, v in sd.items() if k != "meta"), "PPO update diverged on fuzzed batch"
     lg = ac.logits(rng.normal(size=(10, P.FEAT_DIM)))
     assert np.all(np.isfinite(lg))
-    print("  Q2 fuzzed obs: actions/logp/values finite on 300 hypothesis cases; 20 updates on fuzzed batch finite")
+    # non-finite gradients handed straight to Adam leave the parameters finite
+    ac3 = Q.ActorCritic(P.MLPPolicy(hidden=(8,), seed=0), value_hidden=(8,), seed=0)
+    prm = ac3._params()
+    opt = Q._Adam(prm, 1e-3, 0.5)
+    for bad in (np.nan, np.inf, -np.inf):
+        g = {k: np.full_like(v, bad) for k, v in prm.items()}
+        opt.step(prm, g)
+        assert all(np.all(np.isfinite(v)) for v in prm.values()), f"Adam step with {bad} grads diverged"
+    print("  Q2 fuzzed obs: actions/logp/values finite on 300 hypothesis cases; 20 updates on fuzzed batch finite; "
+          "Adam with NaN/inf grads keeps params finite")
 
 
 # ----------------------------------------------------------------------------- Q3
@@ -212,8 +244,124 @@ def check_ppo_learns_synthetic() -> None:
     print(f"  Q7 PPO improves synthetic eval return: {before:.2f} -> {after:.2f}")
 
 
+# ----------------------------------------------------------------------------- Q8
+def check_rollout_accounting() -> None:
+    pts = [(float(x), 0.0, 0.0) for x in np.linspace(-50.0, 600.0, 66)]
+    road = S.RoadIndex([S.road_from_centerline(pts, 4.0)])
+    params = S.SimParams(max_steps=5)
+    sc = S.Scenario(ego=(0.0, -2.0, 0.0, 0.0, 8.0), goals=np.array([[400.0, -2.0, 0.0]]))
+    ac = Q.ActorCritic(seed=0)
+    ac.value_net.W[-1][...] = 0.0
+    ac.value_net.b[-1][...] = 2.0                      # constant value 2
+    env = S.BatchSim(road, 1, params)
+    env.reset_all([sc])
+    ro = Q.collect_rollout(ac, env, [sc], 5, np.random.default_rng(0))
+    assert len(ro["ep_returns"]) == 1, ro["ep_returns"]
+    first_end = int(np.argmax(ro["END"][:, 0]))
+    assert ro["END"][first_end, 0] and first_end >= 1
+    assert abs(ro["ep_returns"][0] - float(ro["R"][: first_end + 1, 0].sum())) < 1e-9, \
+        (ro["ep_returns"], ro["R"][:, 0])
+    # the sim's post-done observation of the finished episode is the state PPO bootstraps from
+    assert np.allclose(ro["VN"], 2.0)
+    # several slots with different episode lengths: oracle count of newly ended episodes
+    road, tr, ev, params = _small_world()
+    env = S.BatchSim(road, len(tr), params)
+    env.reset_all(tr)
+    ro = Q.collect_rollout(ac, env, tr, 80, np.random.default_rng(1))
+    ended = ro["END"]
+    T, N = ended.shape
+    done_since = np.zeros(N, bool)
+    n_expect = 0
+    for t in range(T):
+        if t > 0 and np.logical_or.accumulate(ended[:t], axis=0)[-1].all():
+            done_since[:] = False                      # whole batch was reset before step t
+        n_expect += int((ended[t] & ~done_since).sum())
+        done_since |= ended[t]
+    assert len(ro["ep_returns"]) == n_expect, (len(ro["ep_returns"]), n_expect)
+    assert n_expect >= len(tr)
+    print(f"  Q8 rollout accounting: episode return = sum of step rewards; {n_expect} episodes counted "
+          "only on newly ended slots")
+
+
+# ----------------------------------------------------------------------------- Q9
+def _logsm(lg):
+    z = lg - lg.max(axis=1, keepdims=True)
+    return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+
+
+def check_update_options() -> None:
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(300, P.FEAT_DIM))
+    base = Q.ActorCritic(P.MLPPolicy(hidden=(16, 16), seed=1), seed=1)
+    a, lp, _ = base.sample(X, rng)
+    adv, ret = rng.normal(size=300), rng.normal(size=300)
+
+    def fresh():
+        return Q.ActorCritic(P.MLPPolicy(hidden=(16, 16), seed=1), seed=1)
+
+    big, one, five = fresh(), fresh(), fresh()
+    r1 = Q.ppo_update(big, X, a, lp, adv, ret, epochs=5, batch=300, rng=np.random.default_rng(0), lr=0.5,
+                      target_kl=1e-4)
+    Q.ppo_update(one, X, a, lp, adv, ret, epochs=1, batch=300, rng=np.random.default_rng(0), lr=0.5)
+    Q.ppo_update(five, X, a, lp, adv, ret, epochs=5, batch=300, rng=np.random.default_rng(0), lr=0.5)
+    _, lp1, _ = big.logp_value(X, a)
+    assert abs(r1["kl"] - float(np.mean(lp - lp1))) < 1e-12, "kl != mean(old_logp - new_logp)"
+    assert r1["kl"] > 1e-4, "setup: lr too small to exceed target_kl"
+    assert _same_sd(big.state_dict(), one.state_dict()), "target_kl did not stop after the first epoch"
+    assert not _same_sd(big.state_dict(), five.state_dict())
+    # BC anchor: gradient vs finite differences
+    ac = fresh()
+    lab = rng.integers(0, P.N_ACTIONS, 300)
+    kw = dict(clip=0.2, vf_coef=0.5, ent_coef=0.01, bc_coef=0.7, bc_labels=lab)
+    _, g = Q.ppo_loss_and_grads(ac, X, a, lp, adv, ret, **kw)
+    eps, worst = 1e-6, 0.0
+    sd = ac.state_dict()
+    for k in [k for k in g if k[0] == "p"]:
+        arr = sd[k]
+        for idx in np.ndindex(arr.shape):
+            o = arr[idx]
+            arr[idx] = o + eps
+            ac.load_state_dict(sd)
+            lpp, _ = Q.ppo_loss_and_grads(ac, X, a, lp, adv, ret, **kw)
+            arr[idx] = o - eps
+            ac.load_state_dict(sd)
+            lmm, _ = Q.ppo_loss_and_grads(ac, X, a, lp, adv, ret, **kw)
+            arr[idx] = o
+            ac.load_state_dict(sd)
+            num = (lpp - lmm) / (2 * eps)
+            worst = max(worst, abs(num - g[k][idx]) / max(1.0, abs(num)))
+    assert worst < 1e-5, worst
+    ce0 = float(np.mean(-_logsm(ac.logits(X))[np.arange(300), lab]))
+    an = fresh()
+    Q.ppo_update(an, X, a, lp, np.zeros(300), np.zeros(300), epochs=20, batch=300, rng=np.random.default_rng(0),
+                 lr=1e-2, bc_coef=1.0, bc_labels=lab, vf_coef=0.0)
+    ce1 = float(np.mean(-_logsm(an.logits(X))[np.arange(300), lab]))
+    assert ce1 < ce0 - 0.2, (ce0, ce1)
+    print(f"  Q9 update options: target_kl stops after one epoch; kl = mean(old_logp - new_logp); "
+          f"BC anchor grad ok ({worst:.1e}), anchored CE {ce0:.2f} -> {ce1:.2f}")
+
+
+# ----------------------------------------------------------------------------- Q10
+def check_value_warmup() -> None:
+    road, tr, ev, params = _small_world()
+    r3 = Q.train_ppo(road, tr, params, seed=0, iters=3, horizon=16, epochs=1, value_warmup=3)
+    r0 = Q.train_ppo(road, tr, params, seed=0, iters=3, horizon=16, epochs=1, value_warmup=0)
+    assert len(r3["log"]) == 4 and sum(bool(x.get("value_warmup")) for x in r3["log"]) == 1, len(r3["log"])
+    assert len(r0["log"]) == 3 and not any(x.get("value_warmup") for x in r0["log"])
+    env = S.BatchSim(road, len(tr), params)
+    env.reset_all(tr)
+    ac0 = Q.ActorCritic(seed=0)
+    ro = Q.collect_rollout(ac0, env, tr, 16, np.random.default_rng(0))
+    adv, ret = Q.gae(ro["R"], ro["V"], ro["VN"], ro["TERM"], ro["END"], 0.99, 0.95)
+    X = ro["X"].reshape(-1, P.FEAT_DIM)
+    e0 = float(np.mean((ac0.value(X) - ret.reshape(-1)) ** 2))
+    Q._fit_value(ac0, X, ret.reshape(-1), 30, 1e-2, 0)
+    e1 = float(np.mean((ac0.value(X) - ret.reshape(-1)) ** 2))
+    assert e1 < 0.8 * e0, (e0, e1)
+    print(f"  Q10 value warmup: one extra warm-up iteration, 3 PPO iterations kept; critic MSE {e0:.2f} -> {e1:.2f}")
+
+
 def main() -> int:
-    import tempfile
     t = time.perf_counter()
     check_deterministic_seed()
     check_fuzzed_obs()
@@ -222,6 +370,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         check_warm_start_and_checkpoint(Path(d))
     check_ppo_learns_synthetic()
+    check_rollout_accounting()
+    check_update_options()
+    check_value_warmup()
     print(f"test_raster_ppo: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

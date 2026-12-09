@@ -105,6 +105,23 @@ class VehicleSweep:
         return g
 
 
+    def trails(self, pos, labels, t_conf, now: int, tick_t, road_labels=frozenset()) -> np.ndarray:
+        """Ghosts whose last confirmation is at/after the first tick a vehicle was in their cell (``tick_t``: tick -> s).
+
+        A voxel last confirmed before any vehicle reached its cell holds a pre-vehicle observation, so it is no trail.
+        """
+        g = self.ghosts(pos, labels, now, road_labels)
+        if not g.any():
+            return g
+        k = _cell_keys(np.asarray(pos, np.float64).reshape(-1, 3)[g], self.cell_m)
+        first = np.full(k.shape[0], np.inf)
+        for tk in sorted(t for t in self._at if t < now):
+            hit = np.isinf(first) & np.isin(k, self._at[tk])
+            first[hit] = float(tick_t[tk])
+        out = np.zeros_like(g)
+        out[np.nonzero(g)[0]] = np.asarray(t_conf, np.float64).reshape(-1)[g] >= first
+        return out
+
 # ----------------------------------------------------------------------------- clip replay
 CONFIGS = {  # name: (kind, kwargs)
     "off": (None, {}),
@@ -220,6 +237,7 @@ def run(argv=None) -> dict:
         names = [n for n in a.configs_a.split(",") if n]
         mems = {n: Mem(n) for n in names}
         sweep = VehicleSweep()
+        tick_t = {k: float(clip.t[k]) for k in range(len(clip.rows))}
         rows = []
         for i in range(a.start, end):
             views: dict = {}
@@ -238,6 +256,8 @@ def run(argv=None) -> dict:
                     _, skym = F.sky_fill(sc.rgb, taken | fill, chase, sky_model)
                     u = unseen_fraction({"observed": obs, "hole": hole, "memory": fill, "sky": skym})
                     r = {"unseen": round(u, 5), "memory_px": int(fill.sum()), "voxels": 0 if mm.m is None else len(mm.m)}
+                    if lay is not None and lay.label is not None:  # memory pixels only a > 10 s memory can supply
+                        r["memory_px_older_10s"] = int((fill & (lay.label > 10000)).sum())
                     if mm.m is not None and pos_w.shape[0]:
                         g_loc = sweep.ghosts(pos_w, None, i)
                         r["ghost_voxels_loc"] = int(g_loc.sum())
@@ -251,6 +271,13 @@ def run(argv=None) -> dict:
                                 r["ghost_px"] = int((gl.observed & fill).sum())
                             else:
                                 r["ghost_px"] = 0
+                            tr = sweep.trails(pw, labs, tc, i, tick_t, road_labels=lane_road)
+                            r["trail_voxels"] = int(tr.sum())
+                            if tr.any():
+                                tl = F.render_memory(clip.to_origin(pw[tr], i), rgb[tr], foot[tr], t - tc[tr], chase, taken)
+                                r["trail_px"] = int((tl.observed & fill).sum())
+                            else:
+                                r["trail_px"] = 0
                         if isinstance(mm.m, WM.WorldMap):
                             r["map_mb"] = round(mm.m.nbytes / 1e6, 1)
                             r["carved_total"] = mm.m.carved_total

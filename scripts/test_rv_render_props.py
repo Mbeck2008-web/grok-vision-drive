@@ -1036,6 +1036,7 @@ def main() -> None:
         check_rss_bounded_repeated_calls()
         check_jumping_track_is_bounded()
     check_ribbon_truncation_is_visible()
+    check_input_guards()
     print("test_rv_render_props: OK")
 
 
@@ -1066,6 +1067,10 @@ def test_jumping_track_is_bounded() -> None:
 
 def test_ribbon_truncation_is_visible() -> None:
     check_ribbon_truncation_is_visible()
+
+
+def test_input_guards() -> None:
+    check_input_guards()
 
 
 def test_hypothesis_props() -> None:
@@ -1099,3 +1104,37 @@ def check_ribbon_truncation_is_visible() -> None:
     F.render_ribbon_layer(long_track, chase, np.zeros((36, 64), np.float32), np.zeros((36, 64), bool))
     assert F.RIBBON_TRUNCATION.runs == 1 and abs(F.RIBBON_TRUNCATION.metres - 1000.0) < 1e-6
     print("check_ribbon_truncation_is_visible: OK")
+
+
+def _expect_error(exc_types, fn, *a, what: str, **k) -> None:
+    try:
+        fn(*a, **k)
+    except exc_types as e:
+        assert str(e).strip(), f"{what}: error has no message"
+        return
+    except BaseException as e:  # a crash deep inside (IndexError / AttributeError / TypeError from numpy)
+        raise AssertionError(f"{what}: raised {type(e).__name__}: {str(e)[:100]}") from None
+    raise AssertionError(f"{what}: accepted")
+
+
+def check_input_guards() -> None:
+    """Out-of-contract inputs get a clear early ValueError/TypeError with a message, never a crash deep inside:
+    a None frame into merge_cameras and into the C-path render, a NaN ray direction into SkyModel.colors, a 0-d
+    recorded depth into recorded_depth_to_m. Valid inputs are unaffected (checked by the property tests)."""
+    src = pose("main", (0.0, 1.0, 1.3), 0.0, -5.0, 60.0, 8, 6, far=F.RV_FAR_UNBOUNDED_M)
+    fr = F.SourceFrame(src, np.full((6, 8, 3), 5, np.uint8), np.full((6, 8), 30.0, np.float32))
+    _expect_error(ValueError, F.merge_cameras, [("main", None, None)], what="merge_cameras(None frame)")
+    _expect_error(ValueError, F.merge_cameras, [("main", fr, None), ("wide", None, None)], what="merge_cameras(one None frame)")
+    chase = pose("chase", (0.0, -8.0, 4.0), 0.0, -20.0, 60.0, 32, 18, far=100.0)
+    _expect_error(ValueError, C.render_chase_depth_billboards, [None], chase, what="C render([None])")
+    _expect_error(ValueError, C.render_chase_depth_billboards, [C.DepthColorView(src, fr.rgb, fr.depth_m), None], chase,
+                  what="C render([view, None])")
+    model = F.SkyModel._fallback()
+    _expect_error(ValueError, model.colors, np.array([[np.nan, 0.0, 0.0]]), what="SkyModel.colors(NaN dir)")
+    _expect_error(ValueError, model.colors, np.array([[0.0, 1.0, 0.0], [0.0, np.nan, 1.0]]), what="SkyModel.colors(one NaN dir)")
+    _expect_error((ValueError, TypeError), F.recorded_depth_to_m, np.uint16(500), 100.0, what="recorded_depth_to_m(0-d)")
+    # unchanged behaviour on good input: valid dirs, 2-d depth, empty dirs
+    assert model.colors(np.array([[0.0, 1.0, 0.0]])).shape == (1, 3) and model.colors(np.zeros((0, 3))).shape == (0, 3)
+    assert F.recorded_depth_to_m(np.array([[500, 0]], np.uint16), 100.0).shape == (1, 2)
+    assert F.merge_cameras([("main", fr, None)]).pts.shape[0] == 48
+    print("check_input_guards: OK")

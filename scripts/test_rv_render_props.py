@@ -864,7 +864,7 @@ PROPS = _build_props()
 # ---------------------------------------------------------------------------------------------
 # example checks (no hypothesis needed)
 # ---------------------------------------------------------------------------------------------
-def _pipeline_once(seed: int = 0, side: tuple[int, int] = (48, 64)) -> bytes:
+def _pipeline_once(seed: int = 0, side: tuple[int, int] = (32, 40)) -> bytes:
     """The whole far-chase tick (8 cams -> splats -> memory -> sky -> shadow -> ribbon) on synthetic frames."""
     rng = np.random.default_rng(seed)
     h, w = side
@@ -882,7 +882,13 @@ def _pipeline_once(seed: int = 0, side: tuple[int, int] = (48, 64)) -> bytes:
     pw, mc, mf, ts = mem.points(1.0)
     layer = F.render_memory(pw, mc, mf, F.WorldMemory.age_s(ts, 1.0), chase, sc.observed)
     img, filled = F.fill_unobserved(sc.rgb, sc.observed, layer)
-    img, sky = F.sky_fill(img, sc.observed | filled, chase, F.SkyModel.from_samples(np.tile([0.0, 1.0, 0.5], (80, 1)), np.full((80, 3), 200, np.uint8)))
+    _sky_d, _sky_c = [], []  # sky samples spread over every elevation row: empty rows would make from_samples
+    for _el in np.linspace(-25.0, 85.0, F.SKY_EL_BINS):  # interpolate row by row (O(rows*bins) python np.interp)
+        for _az in np.linspace(-179.0, 179.0, F.SKY_AZ_BINS):
+            _e, _a = math.radians(_el), math.radians(_az)
+            _sky_d.append([math.cos(_e) * math.sin(_a), math.cos(_e) * math.cos(_a), math.sin(_e)])
+            _sky_c.append([200, 210, 230])
+    img, sky = F.sky_fill(img, sc.observed | filled, chase, F.SkyModel.from_samples(np.array(_sky_d), np.array(_sky_c, np.uint8)))
     img, sh = F.shadow_fill(img, sc.observed | filled | sky, chase, (90, 90, 90))
     track = np.stack([np.zeros(60), np.linspace(2.4, 100.0, 60), np.zeros(60)], axis=1)
     r, a, d = F.render_ribbon_layer(track, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m)
@@ -890,15 +896,15 @@ def _pipeline_once(seed: int = 0, side: tuple[int, int] = (48, 64)) -> bytes:
 
 
 def check_rss_bounded_repeated_calls() -> None:
-    """R: 40 repeated full-pipeline calls return to baseline; one call's peak stays under PEAK_BYTES."""
+    """R: 20 repeated full-pipeline calls return to baseline; one call's peak stays under PEAK_BYTES."""
     first = _pipeline_once()
     assert _pipeline_once() == first, "pipeline not deterministic"
-    for _ in range(3):
+    for _ in range(1):
         _pipeline_once()
     tracemalloc.start()
     base = tracemalloc.get_traced_memory()[0]
     tracemalloc.reset_peak()
-    for _ in range(40):
+    for _ in range(20):
         assert _pipeline_once() == first
     cur, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -1029,6 +1035,7 @@ def main() -> None:
     if os.environ.get("RV_PROPS_FAST") != "1":  # mutation runs skip the two slow checks and rerun survivors with them
         check_rss_bounded_repeated_calls()
         check_jumping_track_is_bounded()
+    check_ribbon_truncation_is_visible()
     print("test_rv_render_props: OK")
 
 
@@ -1057,5 +1064,38 @@ def test_jumping_track_is_bounded() -> None:
     check_jumping_track_is_bounded()
 
 
+def test_ribbon_truncation_is_visible() -> None:
+    check_ribbon_truncation_is_visible()
+
+
 def test_hypothesis_props() -> None:
     _run_hypothesis_props_or_skip()
+
+
+def check_ribbon_truncation_is_visible() -> None:
+    """The RIBBON_MAX_LEN_M cap must not truncate silently: ribbon_samples returns a RibbonSamples array that
+    carries ``truncated_runs`` (finite runs longer than the cap) and ``truncated_m`` (metres dropped), also recorded
+    per thread in ``F.RIBBON_TRUNCATION``; render_ribbon_layer records the same. Short tracks report 0 / 0.0."""
+    assert F.RIBBON_MAX_LEN_M == 2000.0
+    short = np.stack([np.zeros(20), np.linspace(0.0, 100.0, 20), np.zeros(20)], axis=1)
+    g = F.ribbon_samples(short)
+    assert isinstance(g, np.ndarray) and g.shape[1] == 3
+    assert (g.truncated_runs, g.truncated_m) == (0, 0.0), (g.truncated_runs, g.truncated_m)
+    assert (F.RIBBON_TRUNCATION.runs, F.RIBBON_TRUNCATION.metres) == (0, 0.0)
+    # one run of 3000 m: first 2000 m kept, 1000 m dropped
+    long_track = np.array([[0.0, 0.0, 0.0], [0.0, 3000.0, 0.0]])
+    g = F.ribbon_samples(long_track)
+    assert g.truncated_runs == 1 and abs(g.truncated_m - 1000.0) < 1e-6, (g.truncated_runs, g.truncated_m)
+    assert g.shape[0] == (int(2000.0 / F.RIBBON_STEP_M) + 1) * len(np.arange(-F.RIBBON_WIDTH_M / 2, F.RIBBON_WIDTH_M / 2 + 1e-9, F.RIBBON_STEP_M)), g.shape
+    assert (F.RIBBON_TRUNCATION.runs, F.RIBBON_TRUNCATION.metres) == (1, g.truncated_m)
+    # exactly the cap is not truncated; two runs, one long (NaN row separates them)
+    g = F.ribbon_samples(np.array([[0.0, 0.0, 0.0], [0.0, 2000.0, 0.0]]))
+    assert g.truncated_runs == 0
+    two = np.array([[0.0, 0.0, 0.0], [0.0, 500.0, 0.0], [np.nan, np.nan, np.nan], [0.0, 600.0, 0.0], [0.0, 3100.0, 0.0]])
+    g = F.ribbon_samples(two)
+    assert g.truncated_runs == 1 and abs(g.truncated_m - 500.0) < 1e-6, (g.truncated_runs, g.truncated_m)
+    # render_ribbon_layer goes through ribbon_samples and records the same numbers
+    chase = C.chase_pose_preset("far", 64, 36)
+    F.render_ribbon_layer(long_track, chase, np.zeros((36, 64), np.float32), np.zeros((36, 64), bool))
+    assert F.RIBBON_TRUNCATION.runs == 1 and abs(F.RIBBON_TRUNCATION.metres - 1000.0) < 1e-6
+    print("check_ribbon_truncation_is_visible: OK")

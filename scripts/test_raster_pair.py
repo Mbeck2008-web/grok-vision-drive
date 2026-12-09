@@ -160,10 +160,10 @@ def _respawn_drive(jumps, per=8, dt_gap=(194.5, 58.9)) -> list[dict]:
     rows, i, x0, t0, pc0 = [], 0, 0.0, 1000.0, 5000.0
     for seg in range(len(jumps) + 1):
         for k in range(per):
-            rows.append(_row(i, x0=x0, y0=500.0 * seg, t0=t0, pc0=pc0, k=k))
+            rows.append(_row(i, x0=x0, t0=t0, pc0=pc0, k=k))
             i += 1
         if seg < len(jumps):
-            x0 = x0 + 1.0 + jumps[seg]
+            x0 = x0 + SPEED * (per - 1) * DT + jumps[seg]
             t0 += per * DT + dt_gap[seg]
             pc0 += per * DT + dt_gap[seg]
     return rows
@@ -176,7 +176,7 @@ def check_respawn_split_two() -> None:
     eps = detect_episodes(rows)
     assert [(e.index, e.i0, e.i1) for e in eps] == [(0, 0, 7), (1, 8, 15), (2, 16, 23)], eps
     assert [e.start_reason for e in eps] == ["start", "jump", "jump"], eps
-    assert abs(eps[1].jump_m - 558.7) < 0.5 and abs(eps[2].jump_m - 1906.9) < 0.5, (eps[1].jump_m, eps[2].jump_m)
+    assert abs(eps[1].jump_m - 558.7) < 1e-6 and abs(eps[2].jump_m - 1906.9) < 1e-6, (eps[1].jump_m, eps[2].jump_m)
     res = pair_clip(_clip(rows))
     assert len(res.episodes) == 3 and res.coverage["episodes"] == 3
     by = {p.i: p for p in res.pairs}
@@ -184,8 +184,8 @@ def check_respawn_split_two() -> None:
     for i in (8, 16):  # first row after a respawn: its stamp precedes the episode, so nothing may blend the two episodes
         p = by[i]
         assert p.how == "unstamped" and p.pos == rows[i]["ego"]["pos"] and p.pose_shift_m is None, (i, p.how, p.pos)
-    for i in range(8, 16):  # every pose of episode 1 stays on episode 1's road (y = 500), never on the teleport line
-        assert abs(by[i].pos[1] - 500.0) < 1e-6, (i, by[i].pos)
+    for i in range(8, 16):  # every pose of episode 1 is at or past its first row: nothing from before the cut
+        assert by[i].pos[0] >= rows[8]["ego"]["pos"][0] - 1e-6, (i, by[i].pos)
     one = detect_episodes(_respawn_drive([558.7]))
     assert len(one) == 2
     print("episodes: two respawns -> 3 episodes, jump sizes recorded, no pose blended across a cut OK")
@@ -195,10 +195,10 @@ def check_respawn_threshold() -> None:
     from python.raster import pair
     from python.raster.pair import detect_episodes
 
-    def with_step(step_m: float, gap_s: float):
+    def with_step(step_m: float, dt_s: float):
+        """Four ordinary rows, then one ``step_m`` metres on after ``dt_s`` seconds of row time."""
         rows = _drive(4)
-        later = _row(4, x0=rows[3]["ego"]["pos"][0] + step_m, t0=1000.0 + gap_s, pc0=5000.0 + gap_s, k=0)
-        later["i"] = 4
+        later = _row(4, x0=rows[3]["ego"]["pos"][0] + step_m, t0=rows[3]["t"] + dt_s, pc0=rows[3]["ego"]["pc_before"] + 0.005 + dt_s, k=0)
         return rows + [later]
 
     assert pair.JUMP_BASE_M == 30.0 and pair.JUMP_SPEED_MPS == 70.0 and pair.JUMP_DT_CAP_S == 1.0

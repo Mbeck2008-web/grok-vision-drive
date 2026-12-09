@@ -599,6 +599,7 @@ Before the first step the trainer measures free VRAM and shrinks the batch until
 - `scripts/live_lane_test.py`: headless lane-keep check against a running BeamNG.tech.
 - Review capture (`R`), clips (`C`), `--foxglove` live view, `--tech-probe` and `--tech-hold` preflights.
 - `scripts/run_offline_suite.py`: the offline tests CI runs. Each script gets its own temp home, AppData and torch cache, so no GVD bus file leaks between tests.
+  - The temp HOME also hides a per-user `~/.local` copy of cv2 or torch. If the test scripts cannot import cv2 or torch, the suite stops before running anything (exit 2). On the shared box use venv312: `/workspace/skeptic/venv312/bin/python scripts/run_offline_suite.py`. To run a partial env anyway, set `GVD_SUITE_ALLOW_MISSING_DEPS=1`; the summary then names the opt-out and the missing deps.
 
 ### Known limitations
 

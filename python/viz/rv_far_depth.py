@@ -318,6 +318,7 @@ def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, 
 
 
 BACKDROP_SMOOTH_PX: int = 31  # horizontal smoothing of the backdrop colours (no vertical streaks)
+BACKDROP_HOLE_MAX_PX: int = 140  # terrain-to-terrain vertical holes up to this tall are bridged (colour blend, farther neighbour's depth)
 BACKDROP_TERRAIN_PX: int = 4  # the far ring colour = the first this-many terrain px below a gap
 
 
@@ -326,30 +327,34 @@ def close_backdrop(sc, chase: CameraPose, *, dome_m: float = SKY_DOME_M):
 
     (1) In every image column, an empty run whose nearest observed pixel above is dome and below is terrain (not dome) is filled with a
     vertical blend dome colour -> the far ring's colour (mean of the first BACKDROP_TERRAIN_PX terrain px below), smoothed along x.
-    (2) The remaining empty pixels above the horizon (rays that point up) are sky: filled with the row's dome colour (interpolated
+    (1b) A column hole between two terrain pixels at most BACKDROP_HOLE_MAX_PX tall is bridged the same way (the depth is the farther
+    neighbour's, so it never covers anything). (2) The remaining empty pixels above the horizon (rays that point up) are sky: filled with the row's dome colour (interpolated
     along the row, nearest row if the row has none). Nothing is filled below the horizon unless terrain bounds it below, so the
     foreground / unseen ground stays empty. Filled pixels get depth ``dome_m`` (backdrop) and are marked observed."""
     obs = np.asarray(sc.observed, bool)
     H, W = obs.shape
     dep = np.asarray(sc.depth_m)
     dome = obs & (dep >= 0.9 * dome_m)
-    if not dome.any():
+    if not obs.any():
         return sc
     terr = obs & ~dome
     rgbf = np.asarray(sc.rgb, np.float64)
     out = rgbf.copy()
     fill = np.zeros((H, W), bool)
     # (1) dome -> terrain gaps, per column
-    for x in np.nonzero(dome.any(axis=0) & terr.any(axis=0))[0]:
+    nd = dep.copy()
+    for x in np.nonzero(terr.any(axis=0))[0]:
         idx = np.flatnonzero(obs[:, x])
         for g in np.flatnonzero(np.diff(idx) > 1):
             y0, y1 = int(idx[g]), int(idx[g + 1])
-            if not (dome[y0, x] and terr[y1, x]):
+            sky_gap = bool(dome[y0, x])
+            if not terr[y1, x] or not (sky_gap or (terr[y0, x] and y1 - y0 - 1 <= BACKDROP_HOLE_MAX_PX)):
                 continue
             below = np.nonzero(terr[y1:y1 + BACKDROP_TERRAIN_PX, x])[0]
             bot = rgbf[y1 + below, x].mean(axis=0)
             t = (np.arange(y0 + 1, y1) - y0) / float(y1 - y0)
             out[y0 + 1:y1, x] = (1.0 - t)[:, None] * rgbf[y0, x][None] + t[:, None] * bot[None]
+            nd[y0 + 1:y1, x] = dome_m if sky_gap else max(float(dep[y0, x]), float(dep[y1, x]))
             fill[y0 + 1:y1, x] = True
     if fill.any():  # smooth the fill along x (box filter over filled pixels only), so per-column terrain colours leave no streaks
         k = BACKDROP_SMOOTH_PX // 2
@@ -383,7 +388,7 @@ def close_backdrop(sc, chase: CameraPose, *, dome_m: float = SKY_DOME_M):
             m = want[y]
             out[y, m] = sky_row[src, m]
             fill[y, m] = True
-    nd = np.where(fill, np.float32(dome_m), dep).astype(dep.dtype)
+    nd = np.where(fill & (nd == dep), np.float32(dome_m), nd).astype(dep.dtype)  # (2) fills are backdrop; (1)/(1b) already set theirs
     return _F.SplatRender(np.clip(np.rint(out), 0, 255).astype(np.uint8), nd, obs | fill, sc.label, sc.point_count, sc.height_m)
 
 

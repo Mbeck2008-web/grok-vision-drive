@@ -39,6 +39,7 @@ WM_CARVE_ANG_RAD: float = 0.010  # angular tolerance of the carve: min-filter ra
 # Measured on clip_008: recorded-pose inconsistency between ticks is ~0.1 m / ~7 mrad, which on grazing road at 20 m moves
 # the observed depth by ~10 %; a depth-only tolerance carved real road. The window makes the test "in front of every surface
 # within +-10 mrad of the ray", so pose jitter never carves a static surface, while a vacated mover still is.
+WM_EVICT_SLACK: float = 0.05  # distance eviction drops to 95 % of the cap, so it runs every few ticks, not every tick
 WM_PREFER: tuple[str, ...] = ("sharpest", "newest")  # "newest" exists only as an evaluation ablation
 WM_LABEL_NONE: int = 255
 
@@ -222,13 +223,21 @@ class WorldMap:
         if not math.isfinite(float(t_now)):  # NaN / +-inf: decay is undefined -> would wipe the store
             self.skipped_nonfinite_ts += 1
             return
-        alive = self._alive(t_now)
-        if not alive.all():
+        n = len(self)
+        if n == 0:
+            return
+        t = float(t_now)
+        all_alive = bool(math.exp(-(t - float(self._tc.min())) / self.tau_s) >= self.conf_min)  # exp is monotone in tc
+        alive = None if all_alive else self._alive(t)
+        n_alive = n if alive is None else int(alive.sum())
+        if n_alive > self.max_voxels:
+            # distance eviction runs in batches down to (1 - slack) x cap, so the O(N) selection is amortised over ticks
+            target = self.max_voxels if self.ego is None else max(1, int(self.max_voxels * (1.0 - WM_EVICT_SLACK)))
+            keep = self._keep_mask(target, alive)
+            self.evicted_total += n_alive - target
+            self._keep(keep)
+        elif alive is not None:
             self._keep(alive)
-        extra = len(self) - self.max_voxels
-        if extra > 0:
-            self._keep(self._keep_mask(self.max_voxels))
-            self.evicted_total += int(extra)
 
     def _set_ego(self, ego) -> None:
         if ego is not None:
@@ -236,19 +245,20 @@ class WorldMap:
             if np.all(np.isfinite(e)):
                 self.ego = e
 
-    def _keep_mask(self, n_keep: int) -> np.ndarray:
+    def _keep_mask(self, n_keep: int, alive: np.ndarray | None = None) -> np.ndarray:
         """The ``n_keep`` voxels to keep, O(N) (argpartition, exact order only on the boundary group).
 
         With an ego known: nearest to the ego first (squared distance, float32), tie -> newer, then sharper. Far voxels are
         the least useful to every view and the ones no carve reaches, so they go first; near history survives the cap.
         Without an ego: newest confirmation first, tie -> sharper (lowest confidence evicted first).
         """
-        n = len(self)
         if self.ego is not None:
             d = self._pos - self.ego.astype(np.float32)
             prim = np.einsum("ij,ij->i", d, d)
         else:
             prim = -self._tc
+        if alive is not None:  # decayed voxels go regardless
+            prim = np.where(alive, prim, np.inf)
         part = np.argpartition(prim, n_keep - 1)
         thr = prim[part[n_keep - 1]]
         keep = prim < thr

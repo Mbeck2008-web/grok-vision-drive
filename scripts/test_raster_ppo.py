@@ -389,6 +389,154 @@ def check_value_warmup() -> None:
     print(f"  Q10 value warmup: one extra warm-up iteration, 3 PPO iterations kept; critic MSE {e0:.2f} -> {e1:.2f}")
 
 
+# ----------------------------------------------------------------------------- R1-R4 (resume)
+_KW = dict(horizon=16, epochs=2, batch=256, lr=1e-3)
+
+
+def _train_state_equal(a: dict, b: dict) -> bool:
+    if a["iter"] != b["iter"] or a["opt"]["t"] != b["opt"]["t"] or a["rng"] != b["rng"]:
+        return False
+    if not _same_sd(a["ac"], b["ac"]):
+        return False
+    if not all(np.array_equal(a["opt"]["m"][k], b["opt"]["m"][k]) and np.array_equal(a["opt"]["v"][k], b["opt"]["v"][k])
+               for k in a["opt"]["m"]):
+        return False
+    return all(np.array_equal(a["env"][k], b["env"][k]) for k in a["env"])
+
+
+def check_resume_matches_continuous() -> None:
+    road, tr, ev, params = _small_world()
+    bc = P.MLPPolicy(seed=5)
+    full = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=4, **_KW)
+    with tempfile.TemporaryDirectory() as d:
+        a = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=2, **_KW)
+        pth = Path(d) / "state.npz"
+        Q.save_train_state(pth, a["state"])
+        assert pth.stat().st_size < 50 * 2**20
+        st = Q.load_train_state(pth)
+        # chained segment: seed argument is ignored on resume (the saved rng stream continues)
+        b = Q.train_ppo(road, tr, params, init_policy=None, seed=99, iters=2, resume=st, **_KW)
+        # a second hop through the file must also stay on the continuous trajectory
+        c0 = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=3, **_KW)
+        c1 = Q.train_ppo(road, tr, params, init_policy=None, iters=1, resume=c0["state"], **_KW)
+    assert _same_sd(full["ac"].state_dict(), b["ac"].state_dict()), "2+2 resumed != 4 continuous (weights)"
+    assert _same_sd(full["ac"].state_dict(), c1["ac"].state_dict()), "3+1 resumed != 4 continuous (weights)"
+    assert _train_state_equal(full["state"], b["state"]), "2+2 resumed != 4 continuous (optimizer/rng/env state)"
+    assert [r["iter"] for r in b["log"]] == [2, 3], [r["iter"] for r in b["log"]]
+    assert [r["mean_return"] for r in full["log"][2:]] == [r["mean_return"] for r in b["log"]], "rollout stats differ"
+    assert full["state"]["iter"] == 4 and a["state"]["iter"] == 2
+    # the saved state was not modified in place by the resumed run
+    assert Q.load_train_state(pth)["iter"] == 2
+    print("  R1 resume: 2+2 and 3+1 segments are bit-identical to 4 continuous iterations "
+          "(weights, Adam moments, rng, env state, log iters)")
+
+
+def check_resume_guards() -> None:
+    road, tr, ev, params = _small_world()
+    bc = P.MLPPolicy(seed=5)
+    a = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=1, **_KW)
+    st = a["state"]
+    # hyper-parameters must match the saved config
+    for kw in (dict(lr=2e-3), dict(horizon=8), dict(gamma=0.9), dict(clip=0.3), dict(epochs=3)):
+        args = dict(_KW)
+        args.update(kw)
+        try:
+            Q.train_ppo(road, tr, params, init_policy=None, iters=1, resume=st, **args)
+        except ValueError as e:
+            assert "config" in str(e), e
+        else:
+            raise AssertionError(f"resume accepted changed config {kw}")
+    # scenario count must match
+    try:
+        Q.train_ppo(road, tr[:5], params, init_policy=None, iters=1, resume=st, **_KW)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("resume accepted a different number of scenarios")
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        good = d / "good.npz"
+        Q.save_train_state(good, st)
+        with np.load(good, allow_pickle=False) as z:
+            arrs = {k: z[k] for k in z.files}
+
+        def bad(name, mod):
+            m = dict(arrs)
+            mod(m)
+            np.savez(d / name, **m)
+            try:
+                Q.load_train_state(d / name)
+            except ValueError:
+                return
+            raise AssertionError(f"bad train state {name} accepted")
+
+        def nan_w(m):
+            k = next(k for k in m if k.startswith("ac.pW0"))
+            m[k] = m[k].copy()
+            m[k][0, 0] = np.nan
+
+        def nan_adam(m):
+            k = next(k for k in m if k.startswith("optm."))
+            m[k] = m[k].copy()
+            m[k].flat[0] = np.inf
+
+        bad("nan_w.npz", nan_w)
+        bad("nan_adam.npz", nan_adam)
+        bad("no_rng.npz", lambda m: m.pop("rng"))
+        bad("bad_rng.npz", lambda m: m.__setitem__("rng", np.array("{not json")))
+        bad("no_env.npz", lambda m: m.pop("env.x"))
+        bad("extra.npz", lambda m: m.__setitem__("junk", np.zeros(1)))
+        bad("neg_iter.npz", lambda m: m.__setitem__("iter", np.array(-1)))
+        bad("bad_cfg.npz", lambda m: m.__setitem__("config", np.array("[1, 2]")))
+        (d / "garbage.npz").write_bytes(b"not a zip")
+        try:
+            Q.load_train_state(d / "garbage.npz")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("garbage train state accepted")
+        try:
+            Q.load_train_state(d / "missing.npz")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("missing train state accepted")
+    print("  R2 resume guards: changed hyper-parameters / scenario count / NaN weights / NaN Adam / bad rng, "
+          "env, iter, config / garbage file all rejected")
+
+
+def check_resume_script() -> None:
+    """End to end: scripts/train_raster_ppo.py --state / --resume, 2+2 iterations == 4 iterations."""
+    import subprocess
+    bc = P.MLPPolicy(seed=3)
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        bc.save(d / "bc.npz")
+        base = [sys.executable, str(ROOT / "scripts" / "train_raster_ppo.py"), "--synthetic", "--world-seed", "0",
+                "--bc", str(d / "bc.npz"), "--rollout", "16", "--epochs", "2", "--batch", "256", "--lr", "1e-3",
+                "--skip-baselines", "--eval-every", "0", "--max-steps", "40"]
+        env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+
+        def run(args, out):
+            r = subprocess.run(base + args + ["--out-dir", str(d / out)], capture_output=True, text=True, env=env,
+                               timeout=300, cwd=str(ROOT))
+            assert r.returncode == 0, (args, r.stdout[-800:], r.stderr[-1500:])
+            return r.stdout
+
+        run(["--iters", "4", "--seed", "7", "--state", str(d / "full_state.npz")], "full")
+        run(["--iters", "2", "--seed", "7", "--state", str(d / "seg.npz")], "seg1")
+        o2 = run(["--iters", "2", "--seed", "7", "--state", str(d / "seg.npz"), "--resume"], "seg2")
+        full = Q.ActorCritic.load(d / "full" / "ppo_final.npz")
+        seg = Q.ActorCritic.load(d / "seg2" / "ppo_final.npz")
+        assert _same_sd(full.state_dict(), seg.state_dict()), "script 2+2 != 4 continuous"
+        assert "segment" in o2 and '"iter_total": 4' in o2, o2[-600:]
+        # --resume without a state file must fail loudly instead of silently starting over
+        r = subprocess.run(base + ["--iters", "1", "--state", str(d / "nope.npz"), "--resume"], capture_output=True,
+                           text=True, env=env, timeout=120, cwd=str(ROOT))
+        assert r.returncode != 0, "--resume with a missing state file did not fail"
+    print("  R3 script: --state/--resume 2+2 iterations == 4 continuous; --resume without a state file fails")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_deterministic_seed()
@@ -401,6 +549,9 @@ def main() -> int:
     check_rollout_accounting()
     check_update_options()
     check_value_warmup()
+    check_resume_matches_continuous()
+    check_resume_guards()
+    check_resume_script()
     print(f"test_raster_ppo: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

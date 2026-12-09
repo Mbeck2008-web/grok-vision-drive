@@ -555,12 +555,42 @@ def test_nonfinite_timestamp_keeps_store() -> None:
     check_nonfinite_timestamp_keeps_store()
 
 
+def check_prune_nonfinite_keeps_store() -> None:
+    """``prune`` with a NaN / +-inf time must not wipe the store (rolling WorldMemory and world WorldMap): no-op + counter."""
+    from python.viz import rv_world_memory as WM
+    rng = np.random.default_rng(5)
+    pts = rng.uniform(-5, 5, (60, 3))
+    rgb = rng.integers(0, 255, (60, 3), dtype=np.uint8)
+    foot = np.full(60, 0.05)
+    for cls in (F.WorldMemory, WM.WorldMap):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            m = cls()
+            m.add(pts, rgb, foot, 1.0)
+            n0 = len(m)
+            snap = [a.copy() for a in m._arrays()] if hasattr(m, "_arrays") else [
+                m._keys.copy(), m._pos.copy(), m._rgb.copy(), m._foot.copy(), m._t.copy()]
+            m.prune(bad)
+            after = list(m._arrays()) if hasattr(m, "_arrays") else [m._keys, m._pos, m._rgb, m._foot, m._t]
+            assert len(m) == n0, (cls.__name__, bad, "prune wiped", n0, "->", len(m))
+            for b, a in zip(snap, after):
+                assert np.array_equal(b, a), (cls.__name__, bad, "prune changed the store")
+            assert getattr(m, "skipped_nonfinite_ts", None) == 1, (cls.__name__, bad, "counter",
+                                                                    getattr(m, "skipped_nonfinite_ts", None))
+            m.prune(1.0)  # finite prune still works
+            assert len(m) == n0 and m.skipped_nonfinite_ts == 1
+
+
+def test_prune_nonfinite_keeps_store() -> None:
+    check_prune_nonfinite_keeps_store()
+
+
 CHECKS = [
     check_occlusion_fill, check_labelled_mover_stores_nothing, check_unlabelled_mover_carved, check_cap_and_bytes,
     check_decay, check_update_rule, check_carve_unit, check_preview_default_unchanged, check_preview_world_hooks,
     check_metric_harness,
     check_isolation_and_determinism,
     check_nonfinite_timestamp_keeps_store,
+    check_prune_nonfinite_keeps_store,
 ]
 
 

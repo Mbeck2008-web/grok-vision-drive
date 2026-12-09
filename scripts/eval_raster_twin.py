@@ -43,6 +43,8 @@ CAMS = ("main", "wide", "narrow")
 MAX_Y = 20.0
 SEM_VEHICLE = (5, 27, 28)  # CAR, TRUCK, TRUCK_TRAILERS
 MISS_DILATE_PX = 3  # an uncovered sem-vehicle pixel within this of twin traffic is "box too small / edge"
+MIN_CELL_PX = 2000  # a (clip, cam) cross-check cell with fewer twin-traffic pixels is not a rate worth quoting
+MAX_FRAME_SHARE = 0.5  # ... nor is one where a single frame holds more than this share of them
 SOURCES = ("rowt_painted_naive", "rowt_painted_rowpose", "capture_painted")
 
 
@@ -67,6 +69,24 @@ def sample(pairs: list, n: int) -> list:
     return [pairs[k] for k in sorted(set(idx.tolist()))]
 
 
+def occ_sample(pairs: list, n: int) -> list:
+    """Frames for the sem cross-check: every stamped pair (n == 0, default) or ``n`` evenly spaced. Traffic is rare per
+    cam (wide: a few frames in view), so a small even sample can hold 1-2 informative frames."""
+    return list(pairs) if n <= 0 else sample(pairs, n)
+
+
+def cell_flags(o: dict) -> list[str]:
+    """Reliability of a (clip, cam) forward figure: ``low_px`` (< MIN_CELL_PX twin-traffic px) and ``frame_dominated``
+    (one frame holds > MAX_FRAME_SHARE of them): the pooled % then describes one or two frames, not the cam."""
+    px = o.get("fwd_twin_traffic_px", 0)
+    out = []
+    if px < MIN_CELL_PX:
+        out.append("low_px")
+    if px and o.get("fwd_max_frame_px", 0) > MAX_FRAME_SHARE * px:
+        out.append("frame_dominated")
+    return out
+
+
 def occ_cross_check(tw, sem: np.ndarray, o: dict) -> None:
     """Two-way agreement between the twin's visible traffic and the recorded sem's vehicle classes, with miss reasons.
 
@@ -87,6 +107,8 @@ def occ_cross_check(tw, sem: np.ndarray, o: dict) -> None:
     hid = (tw.hidden_cls == T.CLASS_ID["traffic"]) & ~vis
     veh = np.isin(sem, SEM_VEHICLE)
     o["fwd_twin_traffic_px"] = o.get("fwd_twin_traffic_px", 0) + int(vis.sum())
+    o["fwd_frames"] = o.get("fwd_frames", 0) + int(vis.any())  # frames with any visible twin traffic
+    o["fwd_max_frame_px"] = max(o.get("fwd_max_frame_px", 0), int(vis.sum()))
     o["fwd_sem_vehicle"] = o.get("fwd_sem_vehicle", 0) + int((vis & veh).sum())
     fm = o["fwd_miss"]
     road = np.isin(sem, (2, 7, 22, 24, 30, 6))
@@ -148,7 +170,8 @@ def main() -> None:
     ap.add_argument("--clips", required=True)
     ap.add_argument("--decals", default=None, help="level decals (list or {'decals': [...]}); default: v103 fixture")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--n", type=int, default=50)
+    ap.add_argument("--n", type=int, default=50, help="frames per clip and cam for the lateral metric")
+    ap.add_argument("--occ-n", type=int, default=0, help="frames per clip and cam for the sem cross-check; 0 = every stamped pair")
     ap.add_argument("--only", default=None, help="comma list of clip-name substrings")
     a = ap.parse_args()
     out = Path(a.out)
@@ -180,7 +203,7 @@ def main() -> None:
         _cams, _ref, rows, _src = T._clip_meta(str(clip))
         for cam_id in CAMS:
             allc = [p for p in cp.pairs if p.cam == cam_id and p.pos is not None]
-            cand = sample(allc, a.n)  # occlusion cross-check sample
+            cand = occ_sample(allc, a.occ_n)  # occlusion / sem cross-check sample
             lat = set(id(p) for p in sample([p for p in allc if p.i in gt and any(recorded_lines(gt[p.i]))], a.n))
             o = occ.setdefault((clip.name, cam_id), {"frames": 0, "leaks": 0,
                                                       "fwd_twin_traffic_px": 0, "fwd_sem_vehicle": 0,
@@ -201,10 +224,10 @@ def main() -> None:
                     sem = cv2.imread(str(clip / p.sem_file), cv2.IMREAD_UNCHANGED)
                     sem_s = cv2.resize(sem, (camo.width, camo.height), interpolation=cv2.INTER_NEAREST)
                     occ_cross_check(tw, sem_s, o)
-                cam_w = T.camera_paint_world(clip, p, pose)
-                tw_w = T.twin_paint_points(tw, camo, pose)
                 if id(p) not in lat:
                     continue  # lateral: only the sample of rows whose gt has ego-lane lines
+                cam_w = T.camera_paint_world(clip, p, pose)
+                tw_w = T.twin_paint_points(tw, camo, pose)
                 overlays = {
                     "rowt_painted_naive": (recorded_lines(gt[p.i]), pose.pos, pose.dir),
                     "rowt_painted_rowpose": (recorded_lines(gt[p.i]), ego["pos"], ego["dir"]),
@@ -237,11 +260,11 @@ def main() -> None:
                 errs = [e for (c, cm, s, sd), v in per.items() if s == source and sd == side and cm == cam for e in v]
                 pooled[f"{source}/{side}/{cam}"] = {"n": len(errs), "median_m": float(np.median(errs)) if errs else None,
                                                     "p90_m": float(np.quantile(errs, 0.9)) if errs else None}
-    json.dump({"lateral": summary, "pooled": pooled, "occlusion": [{"clip": c, "cam": cm, **v} for (c, cm), v in occ.items()],
+    json.dump({"lateral": summary, "pooled": pooled, "occlusion": [{"clip": c, "cam": cm, **v, "flags": cell_flags(v)} for (c, cm), v in occ.items()],
                "ref_offset": {c.name: list(T.resolve_ref_offset(c)) for c in clips},
-               "sample_occlusion": "every stamped pair, evenly spaced (--n per clip and cam)",
+               "sample_occlusion": "every stamped pair" if a.occ_n <= 0 else f"{a.occ_n} evenly spaced stamped pairs per clip and cam",
                "sample_lateral": "same stride rule among rows whose gt has ego-lane lines",
-               "decals": src, "n_per_clip_cam": a.n, "max_y_m": MAX_Y}, open(out / "fidelity.json", "w"), indent=1)
+               "decals": src, "n_per_clip_cam": a.n, "occ_n_per_clip_cam": a.occ_n, "max_y_m": MAX_Y}, open(out / "fidelity.json", "w"), indent=1)
     print(f"wrote {out / 'fidelity.json'} and {out / 'fidelity_items.csv'} ({time.time() - t0:.0f}s)")
 
 

@@ -245,6 +245,8 @@ def run(argv=None) -> dict:
                                 r["ghost_px"] = 0
                         if isinstance(mm.m, WM.WorldMap):
                             r["map_mb"] = round(mm.m.nbytes / 1e6, 1)
+                            r["carved_total"] = mm.m.carved_total
+                            r["evicted_total"] = mm.m.evicted_total
                     row[n] = r
                     if save:
                         img = _paint(sc.rgb, taken, [(fill, lay)])

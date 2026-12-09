@@ -14,6 +14,7 @@ F5 Default (flag off) is the legacy rule exactly: far / sky / >= 120 m are NaN, 
 F6 Constants: the head far class equals ``python.train.depth_hires.FAR_CLASS_M``; cap rules.
 F7 Preview driver (``scripts/rv_far_preview.py``): default ``gather`` output is byte-identical to main's (digest pinned
    on main @ 4661094); ``--far-at-cap`` draws non-sky sensor no-return pixels at the sensor far range (fail-first).
+F9 near ring, F11 splat footprint (dots not tiles), F12 occluder alpha, F13 faded render, t060 tunnel on clip_015.
 F8 Head-ceiling chain: ``depth_hires_targets`` of a GT depth image -> source -> render: far-point count >120 m / >200 m up.
 """
 from __future__ import annotations
@@ -91,12 +92,22 @@ def test_far_depth() -> None:
     on100 = D.hires_depth_source(d, lg, None, 100.0, HW, cam=cam, far_to_cap=True)
     assert abs(on100[r0, c0] - 99.5) < 1e-3
 
-    # F3: sky is never drawn; NaN/inf never leak
+    # F3: sky. Flag off: dropped. Flag on: on the dome (own camera colour), behind every far point; sky_dome_m=None drops it.
     sky = np.zeros(HW, bool)
     sky[18:34, 50:78] = True
-    for flag in (False, True):
-        o = D.hires_depth_source(d, lg, sky, 800.0, HW, cam=cam, far_to_cap=flag)
-        assert np.isnan(o[sky]).all(), flag
+    rgb_s = np.zeros(HW + (3,), np.uint8)
+    rgb_s[...] = (200, 180, 150)
+    rgb_s[sky] = (90, 150, 230)
+    o_off = D.hires_depth_source(d, lg, sky, 800.0, HW, cam=cam)
+    assert np.isnan(o_off[sky]).all(), "flag off: default behaviour, sky is dropped"
+    o_on = D.hires_depth_source(d, lg, sky, 800.0, HW, cam=cam, far_to_cap=True)
+    assert np.allclose(o_on[sky], D.SKY_DOME_M), "flag on: sky pixels are on the dome"
+    assert D.SKY_DOME_M > 800.0 * D.NO_HIT_FRAC and np.nanmax(o_on[~sky]) < D.SKY_DOME_M, "dome is behind every far point"
+    assert np.isnan(D.hires_depth_source(d, lg, sky, 800.0, HW, cam=cam, far_to_cap=True, sky_dome_m=None)[sky]).all()
+    scd = F.render_splats(*F.unproject_unbounded(F.SourceFrame(cam=_cam(), rgb=rgb_s, depth_m=o_on, stride=1)), _cam())
+    r_s, c_s = 26, 64
+    assert scd.observed[r_s, c_s] and abs(scd.depth_m[r_s, c_s] - D.SKY_DOME_M) / D.SKY_DOME_M < 0.01
+    assert tuple(scd.rgb[r_s, c_s]) == (90, 150, 230), "the dome keeps the camera's own sky colour"
     d2, lg2 = _head(30.0)
     d2[5, 5], d2[6, 6], lg2[7, 7], d2[8, 8] = np.nan, np.inf, np.nan, -3.0
     for flag in (False, True):
@@ -112,7 +123,7 @@ def test_far_depth() -> None:
     rgb[16:26, 40:64] = (150, 190, 235)  # blue sky colour in the left half of the far patch
     g_on = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True, rgb=rgb)
     g_none = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True)
-    assert np.isnan(g_on[20, 50]) and abs(g_on[26, 80] - 250.0) < 1e-3 and abs(g_none[20, 50] - 250.0) < 1e-3
+    assert g_on[20, 50] == np.float32(D.SKY_DOME_M) and abs(g_on[26, 80] - 250.0) < 1e-3 and abs(g_none[20, 50] - 250.0) < 1e-3, "guard routes sky-coloured far pixels to the dome"
     assert np.array_equal(g_on[60:], g_none[60:], equal_nan=True), "colour guard touched pixels outside the far patch"
     try:
         D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True, rgb=rgb[:5])
@@ -129,8 +140,9 @@ def test_far_depth() -> None:
     assert horizon + 10 < rr and np.isfinite(gcap[rr, cc]) and gcap[rr, cc] < 250.0
     assert abs(on[rr, cc] - gcap[rr, cc]) < 1e-3, (on[rr, cc], gcap[rr, cc])
     far_px = D.resize_bilinear(lg, HW) > 0
-    assert far_px.sum() > 1000 and (on[far_px] <= gcap[far_px] + 1e-3).all(), "a far cell went under the road"
-    assert (on[far_px] > 0).all()
+    drawn = far_px & np.isfinite(on)  # the near ring around the patch is dropped, the rest is drawn
+    assert far_px.sum() > 1000 and drawn.sum() > 500 and (on[drawn] <= gcap[drawn] + 1e-3).all(), "a far cell went under the road"
+    assert (on[drawn] > 0).all()
 
     # F5: default = legacy rule exactly; flag only touches far / >= 120 m pixels
     d, lg = _head(30.0)
@@ -145,7 +157,9 @@ def test_far_depth() -> None:
     assert np.allclose(off[~ref_drop], ref[~ref_drop], rtol=1e-5)
     on = D.hires_depth_source(d, lg, None, 300.0, HW, cam=cam, far_to_cap=True)
     assert np.array_equal(on[~ref_drop], off[~ref_drop]), "flag changed a pixel it must not touch"
-    assert np.isfinite(on[ref_drop]).all() and (on[ref_drop] > 0).all()
+    on0 = D.hires_depth_source(d, lg, None, 300.0, HW, cam=cam, far_to_cap=True, near_margin_cells=0.0)
+    assert np.isfinite(on0[ref_drop]).all() and (on0[ref_drop] > 0).all()
+    assert (np.isnan(on[ref_drop]) | (on[ref_drop] > 0)).all() and np.array_equal(on[~ref_drop], on0[~ref_drop])
 
     # F6: constants and cap rules
     from python.train import depth_hires as H
@@ -172,11 +186,131 @@ def test_far_depth() -> None:
     big = (480, 640)
     legacy = D.hires_depth_source(t["depth_m"], far_logit, sky_full, 300.0, big)
     farc = D.hires_depth_source(t["depth_m"], far_logit, sky_full, 300.0, big, cam=camera_from_angles("main", MAIN[0], MAIN[1], MAIN[2], MAIN[3], 640, 480, far_m=1e6), far_to_cap=True)
-    n_leg, n_far = int(np.nansum(legacy > 120.0)), int(np.nansum(farc > 120.0))
+    dome_lim = 0.9 * D.SKY_DOME_M
+    far_set = np.isfinite(farc) & (farc > 120.0) & (farc < dome_lim)
+    n_leg, n_far = int(np.nansum(legacy > 120.0)), int(far_set.sum())
     assert n_leg == 0 and n_far > 30000, (n_leg, n_far)
-    assert int(np.nansum(farc > 200.0)) > 30000 and np.nanmax(farc) <= D.depth_cap_m(300.0, 250.0) + 1e-3
-    assert np.isnan(farc[:16]).all(), "sky stays no-point"
+    assert int((far_set & (farc > 200.0)).sum()) > 30000 and farc[far_set].max() <= D.depth_cap_m(300.0, 250.0) + 1e-3
+    assert (farc[:16] == np.float32(D.SKY_DOME_M)).all(), "sky is on the dome, behind the far set"
+    assert np.isnan(legacy[:16]).all(), "legacy drops sky"
     print("test_rv_far_depth: depth source OK")
+
+
+def test_near_ring() -> None:
+    cam = _cam()
+    # F9 near ring: a far pixel within the margin of a near cell is dropped, one inside the far patch is drawn, margin 0 = old rule
+    d, lg = _head(30.0)
+    d[8:18, 20:44] = 3.0
+    lg[8:18, 20:44] = 5.0
+    ring = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True)
+    flat = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True, near_margin_cells=0.0)
+    assert np.isnan(ring[26, 41]) and np.isfinite(flat[26, 41]), "pixel 1 px inside the patch edge shares a cell with the near wall"
+    assert abs(ring[26, 64] - 250.0) < 1e-3 and abs(flat[26, 64] - 250.0) < 1e-3
+    assert int(np.isfinite(ring).sum()) < int(np.isfinite(flat).sum())
+    off = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam)
+    assert np.isnan(off[26, 64]), "flag off unchanged"
+
+    print("test_rv_far_depth: near ring OK")
+
+
+def test_far_footprint() -> None:
+    from python.viz.reality_view_c import chase_pose_preset
+
+    # F11 footprint: far splats are dots, never tiles; nearer splats and the flag-off path keep their footprint
+    chase = chase_pose_preset("far", 960, 540)
+    wide = camera_from_angles("wide", (0.0, 1.2, 1.24), 0.0, -8.0, 88.7, 128, 72, near_m=0.05, far_m=1e6)
+    dep = np.full((72, 128), 250.0, np.float32)
+    pts, cols, foot = F.unproject_unbounded(F.SourceFrame(cam=wide, rgb=np.zeros((72, 128, 3), np.uint8), depth_m=dep, stride=1))
+    cz = ((pts - np.asarray(chase.pos)) @ chase.rotation_matrix().T)[:, 2]
+
+    def radius(ft):
+        return np.floor(chase.fy * ft / cz * 0.5 + 0.25)
+
+    lim = D.limit_far_foot(foot, pts, chase)
+    assert radius(foot).max() >= 3, "uncapped coarse far pixels paint tiles (the defect)"
+    assert radius(lim).max() <= D.FAR_SPLAT_MAX_RADIUS_PX and (lim <= foot).all()
+    near_pts = np.array([[0.0, 30.0, 1.0]])
+    assert np.array_equal(D.limit_far_foot(np.array([9.0]), near_pts, chase), np.array([9.0])), "near points keep their footprint"
+    dome = np.array([[0.0, 1000.0, 5.0]])
+    cz_d = float(((dome - np.asarray(chase.pos)) @ chase.rotation_matrix().T)[0, 2])
+    rd = np.floor(chase.fy * D.limit_far_foot(np.array([50.0]), dome, chase)[0] / cz_d * 0.5 + 0.25)
+    assert D.FAR_SPLAT_MAX_RADIUS_PX < rd <= D.DOME_SPLAT_MAX_RADIUS_PX, rd
+
+    print("test_rv_far_depth: footprint OK")
+
+
+def test_occluder_fade() -> None:
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    # F12 occluder alpha: on the camera -> ego ray < 1, off the rays 1, smooth in between, never a hard delete
+    c = np.asarray(chase.pos)
+    tgt = np.asarray(D.FADE_TARGETS[0])
+    on_ray = c + 0.5 * (tgt - c)
+    assert on_ray[2] >= D.FADE_MIN_HEIGHT_M
+    a_on = float(D.occluder_alpha(on_ray[None], chase)[0])
+    assert a_on < 0.5 and abs(a_on - D.FADE_ALPHA_FLOOR) < 1e-3, a_on
+    off_ray = on_ray + np.array([8.0, 0.0, 0.0])
+    assert float(D.occluder_alpha(off_ray[None], chase)[0]) == 1.0
+    beyond = np.array([[0.0, 300.0, 6.0]])
+    assert float(D.occluder_alpha(beyond, chase)[0]) == 1.0, "a point behind every target blocks nothing"
+    road = on_ray.copy()
+    road[2] = 0.2
+    assert float(D.occluder_alpha(road[None], chase, targets=((0.0, 0.0, 0.2),))[0]) == 1.0, "the road itself never fades"
+    u = (tgt - c) / np.linalg.norm(tgt - c)
+    side = np.cross(u, [1.0, 0.0, 0.0])
+    side /= np.linalg.norm(side)
+    sweep = np.array([on_ray + side * x for x in np.linspace(0.0, 4.0, 81)])
+    al = D.occluder_alpha(sweep, chase)
+    assert (np.diff(al) >= -1e-6).all() and al[0] < 0.2 and al[-1] == 1.0, "alpha rises monotonically from the ray to the cone edge"
+    assert np.abs(np.diff(al)).max() < 0.12, "smooth, no step"
+    assert D.occluder_alpha(np.empty((0, 3)), chase).shape == (0,)
+
+    # F13 render: the faded occluder lets the ego-side point show through; an off-ray point stays opaque
+    red, green = np.array([[255, 0, 0]], np.uint8), np.array([[0, 255, 0]], np.uint8)
+    behind = tgt + 0.5 * u  # just behind the ego target, on the same ray
+    pts2 = np.vstack([on_ray, behind])
+    cols2 = np.vstack([red, green])
+    foot2 = np.array([1.5, 1.5])
+    plain = F.render_splats(pts2, cols2, foot2, chase)
+    faded = D.render_far(pts2, cols2, foot2, chase, limit_foot=False)
+    u0 = int(np.floor(chase.cx + chase.fx * ((tgt - c) @ chase.rotation_matrix().T)[0] / ((tgt - c) @ chase.rotation_matrix().T)[2]))
+    v0 = int(np.floor(chase.cy - chase.fy * ((tgt - c) @ chase.rotation_matrix().T)[1] / ((tgt - c) @ chase.rotation_matrix().T)[2]))
+    assert tuple(plain.rgb[v0, u0]) == (255, 0, 0), "opaque: the occluder hides the ego-side point"
+    g = int(faded.rgb[v0, u0][1])
+    assert g > 150 and faded.rgb[v0, u0][0] < 100 and faded.observed[v0, u0], faded.rgb[v0, u0]
+    off_pt = on_ray + np.array([8.0, 0.0, 0.0])
+    only = D.render_far(off_pt[None], red, np.array([1.5]), chase, limit_foot=False)
+    ref = F.render_splats(off_pt[None], red, np.array([1.5]), chase)
+    assert np.array_equal(only.rgb, ref.rgb) and np.array_equal(only.observed, ref.observed), "off-ray points keep alpha 1"
+    print("test_rv_far_depth: occluder fade OK")
+
+
+def test_t060_tunnel() -> None:
+    """clip_015 tick 60 (tunnel mouth): far pixels must not come from near surfaces that share a coarse head cell."""
+    import cv2
+
+    clip = Path("/workspace/rv-preview/v2src")
+    preds_f = Path("/workspace/rv-preview/v2/preds_clip015.npz")
+    if not (clip / "gt_eval_only").is_dir() or not preds_f.is_file():
+        skip_check("t060 tunnel", "clip_015 recording not on this box")
+        return
+    import rv_far_depth_eval as E
+
+    src = E.Src("clip015")
+    drawn = bad = 0
+    for cid in E.CAMS:
+        c = src.cams[cid]
+        rgb, gt, sky, _true, sent = src.frame(cid, 60)
+        metres, far_logit, _t = E.head_output(gt)
+        on = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=E.cam_pose(c), far_to_cap=True, rgb=rgb)
+        fp = np.isfinite(on) & (on > 120.0) & (on < 0.9 * D.SKY_DOME_M)
+        drawn += int(fp.sum())
+        bad += int((fp & (gt / 100.0 <= 120.0) & ~sent).sum())
+    frac = bad / max(drawn, 1)
+    assert drawn > 10000, drawn
+    assert frac <= 0.05, f"t060: {bad} of {drawn} far-capped pixels ({frac:.1%}) are near surfaces (GT <= 120 m) pushed out to the cap"
+    print(f"test_rv_far_depth: t060 tunnel OK ({bad}/{drawn} = {frac:.1%} near-surface pixels in the far set)")
 
 
 def test_preview_driver() -> None:
@@ -221,6 +355,23 @@ def test_preview_driver() -> None:
         assert len(added) == extra and new is not None
         assert (added[:, 2] > -0.5).all(), "no-return pixels below the horizon went under the road"
         assert float(np.linalg.norm(added, axis=1).max()) <= cap * 1.05 + 3.0
+        # the opt-in render path: render_far is used with the flag, never without it (default render unchanged)
+        calls: list[int] = []
+        real = D.render_far
+
+        def spy(*a, **k):
+            calls.append(1)
+            return real(*a, **k)
+
+        D.render_far = spy
+        try:
+            road2 = P.road_classes(clip_f.sem)
+            _img, mf = P.render_tick(clip_f, 3, P.make_chase(64, 36), None, "all", road2, "green", 10.0)
+            assert len(calls) == 1 and mf["points"] > 0 and mf["rgb_finite"], (calls, mf["points"])
+            P.render_tick(clip, 3, P.make_chase(64, 36), None, "all", road, "green", 10.0)
+            assert len(calls) == 1, "default render must not use render_far"
+        finally:
+            D.render_far = real
         # sky pixels with the no-return value stay dropped
         assert far.pts.shape[0] == base.pts.shape[0] + extra and (far.labels != T.SKY).all()
     finally:
@@ -230,6 +381,10 @@ def test_preview_driver() -> None:
 
 def main() -> None:
     test_far_depth()
+    test_near_ring()
+    test_far_footprint()
+    test_occluder_fade()
+    test_t060_tunnel()
     test_preview_driver()
     print("test_rv_far_depth: OK")
 

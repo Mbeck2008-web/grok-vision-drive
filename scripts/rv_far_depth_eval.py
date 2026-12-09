@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Offline stage trace + before/after metrics for the Reality View far-depth source (Tracer, gvd/rv-far-depth). NOT in the suite.
+"""Offline stage trace, before/after metrics and sky-guard stats for the Reality View far-depth source (Tracer, gvd/rv-far-depth). NOT in the suite.
 
-Clip: /workspace/rv-preview/v2src (clip_015 heavy traffic: RGB cams + the net's real aux_sem sky from preds_clip015.npz).
+Clips (front cams narrow / main / wide):
+  clip015  /workspace/rv-preview/v2src (heavy traffic; the net's real aux_sem sky from preds_clip015.npz; GT sky = sensor no-hit)
+  c026 / c008 / c017  /data/gvd_iqu45_copy/clips/clips_20261203_211923_1/clip_{026_long,008_heavy_traffic,017_fog}_west_coast_usa
+          (net aux_sem from netsky_other_clips.npz, made by the same ep11 net; GT sky = the recorded SKY class)
 There are no trained ``depth_hires`` weights on the box, so the head output is the head's *ceiling*:
-``depth_hires_targets`` of the recorded sim depth (EVAL ONLY, labelled in every output). Sky comes from the net's own
-aux_sem (class 21), a camera-only input. Cameras: narrow, main, wide (every tick); side/rear cams have far planes of 100 m.
+``depth_hires_targets`` of the recorded sim depth (EVAL ONLY, labelled in every output).
 
-Stages probed per mode (the trace): net output -> depth source -> unproject -> splat. Values: range, max, count > 120 m,
-NaN / inf, clamps. Modes: ``before`` (far_to_cap off = legacy rule), ``after`` (far_to_cap on).
+  metrics: stage trace (net -> depth source -> unproject -> splat) + before (flag off) / after (flag on) counts + chase PNGs
+  sky:     per clip, % of far-drawn pixels that are sky and the real far-surface loss, guard off / on
 """
 from __future__ import annotations
 
@@ -27,11 +29,18 @@ from python.viz import rv_far_depth as D  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
 from python.viz.reality_view_c import camera_from_angles, chase_pose_preset  # noqa: E402
 
-CLIP = Path("/workspace/rv-preview/v2src")
-PREDS = Path("/workspace/rv-preview/v2/preds_clip015.npz")
 CAMS = ("narrow", "main", "wide")
 SKY_CLASS = 21
 BINS = (0, 20, 40, 80, 120, 160, 200, 250, 1e9)
+DATA = Path("/data/gvd_iqu45_copy/clips/clips_20261203_211923_1")
+LOGS = Path("/workspace/swarm/swarm-2/logs/rv_far_depth")
+NETSKY_OTHER = LOGS / "v2" / "netsky_other_clips.npz"
+CLIPS = {
+    "clip015": dict(dir=Path("/workspace/rv-preview/v2src"), ticks=(60, 110, 160, 200)),
+    "c026": dict(dir=DATA / "clip_026_long_west_coast_usa", ticks=(100, 350, 600, 850, 1100, 1400)),
+    "c008": dict(dir=DATA / "clip_008_heavy_traffic_west_coast_usa", ticks=(20, 70, 120, 170, 220, 260)),
+    "c017": dict(dir=DATA / "clip_017_fog_west_coast_usa", ticks=(20, 70, 130, 190, 240, 280)),
+}
 
 
 def cam_pose(c: dict):
@@ -40,18 +49,65 @@ def cam_pose(c: dict):
                               near_m=0.05, far_m=F.RV_FAR_UNBOUNDED_M)
 
 
-def net_sky(preds, cam: str, i: int, hw: tuple[int, int]) -> np.ndarray:
+def net_sky_from(preds, prefix: str, hw: tuple[int, int]) -> np.ndarray:
     """Sky mask from the net's aux_sem (12x16 argmax per 4:3 crop), pasted into the full frame."""
     h, w = hw
     out = np.zeros(hw, bool)
     k = 0
-    while f"{cam}/{i}/{k}/s" in preds:
-        s = preds[f"{cam}/{i}/{k}/s"] == SKY_CLASS
-        x0, cw = (int(v) for v in preds[f"{cam}/{i}/{k}/x0"])
+    while f"{prefix}/{k}/s" in preds:
+        s = preds[f"{prefix}/{k}/s"] == SKY_CLASS
+        x0, cw = (int(v) for v in preds[f"{prefix}/{k}/x0"])
         up = np.repeat(np.repeat(s, int(np.ceil(h / s.shape[0])), 0), int(np.ceil(cw / s.shape[1])), 1)[:h, :cw]
         out[:, x0:x0 + cw] |= up
         k += 1
     return out
+
+
+class Src:
+    """Inputs for one clip: cameras, and per (cam, tick) RGB, recorded depth (EVAL ONLY), net sky mask, true-sky mask."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.dir = CLIPS[name]["dir"]
+        self.ticks = CLIPS[name]["ticks"]
+        self.cams = {c["id"]: c for c in json.loads((self.dir / "cameras.json").read_text())["cameras"]}
+        if name == "clip015":
+            self.preds = np.load("/workspace/rv-preview/v2/preds_clip015.npz")
+            self.rows = None
+        else:
+            self.preds = np.load(NETSKY_OTHER)
+            self.rows = [json.loads(line) for line in (self.dir / "state.jsonl").open()]
+
+    def _file(self, cid: str, i: int, kind: str = "") -> Path:
+        ent = self.rows[i]["cams"][cid + kind]
+        return self.dir / (ent["file"] if isinstance(ent, dict) else ent)
+
+    def frame(self, cid: str, i: int):
+        if self.rows is None:
+            bgr = cv2.imread(str(self.dir / "clip015" / "raw" / cid / "000" / f"{i:06d}.png"))
+            gt = cv2.imread(str(self.dir / "gt_eval_only" / f"{cid}_depth" / "000" / f"{i:06d}.png"), cv2.IMREAD_UNCHANGED)
+            net = net_sky_from(self.preds, f"{cid}/{i}", bgr.shape[:2])
+            true_sky = None  # no recorded sem for this clip: sensor no-hit is the stand-in
+        else:
+            bgr = cv2.imread(str(self._file(cid, i)))
+            gt = cv2.imread(str(self._file(cid, i, "_depth")), cv2.IMREAD_UNCHANGED)
+            sem = cv2.imread(str(self._file(cid, i, "_sem")), cv2.IMREAD_UNCHANGED)
+            net = net_sky_from(self.preds, f"{self.dir.name}/{cid}/{i}", bgr.shape[:2])
+            true_sky = sem == SKY_CLASS
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        far_m = float(self.cams[cid]["far_m"])
+        sentinel = gt >= min(65535, int(round(far_m * 100)))
+        if true_sky is None:
+            true_sky = sentinel
+        return rgb, gt, net, true_sky, sentinel
+
+
+def head_output(gt: np.ndarray):
+    """Head ceiling from recorded depth: (metres with junk under far cells, far logit)."""
+    t = H.depth_hires_targets(gt)
+    far_logit = np.where(t["far"] > 0.5, 6.0, -6.0).astype(np.float32)
+    metres = np.where(t["depth_valid"] > 0.5, t["depth_m"], 3.0).astype(np.float32)
+    return metres, far_logit, t
 
 
 def probe(stage: str, d: np.ndarray, **extra) -> dict:
@@ -64,65 +120,103 @@ def probe(stage: str, d: np.ndarray, **extra) -> dict:
     return r
 
 
-def run_tick(i: int, mode: str, chase, width: int, height: int):
-    cams = {c["id"]: c for c in json.loads((CLIP / "cameras.json").read_text())["cameras"]}
-    preds = np.load(PREDS)
+def source_kwargs(flag: bool, rgb, **over) -> dict:
+    kw = dict(far_to_cap=flag, rgb=rgb if flag else None)
+    kw.update(over)
+    return kw
+
+
+def run_tick(src: Src, i: int, mode: str, chase, **over):
     flag = mode == "after"
     pts_l, col_l, foot_l, trace = [], [], [], []
     for cid in CAMS:
-        c = cams[cid]
+        c = src.cams[cid]
         cam = cam_pose(c)
-        rgb = cv2.cvtColor(cv2.imread(str(CLIP / "clip015" / "raw" / cid / "000" / f"{i:06d}.png")), cv2.COLOR_BGR2RGB)
-        gt = cv2.imread(str(CLIP / "gt_eval_only" / f"{cid}_depth" / "000" / f"{i:06d}.png"), cv2.IMREAD_UNCHANGED)  # EVAL ONLY
-        t = H.depth_hires_targets(gt)
-        far_logit = np.where(t["far"] > 0.5, 6.0, -6.0).astype(np.float32)  # head ceiling: perfect far class
-        metres = np.where(t["depth_valid"] > 0.5, t["depth_m"], 3.0).astype(np.float32)  # junk under far cells, like a real head
-        sky = net_sky(preds, cid, i, rgb.shape[:2])
-        sent = gt >= int(round(c["far_m"] * 100))
+        rgb, gt, sky, _true, sent = src.frame(cid, i)
+        metres, far_logit, t = head_output(gt)
         s0 = probe("0 net(depth_hires) metres", np.where(t["depth_valid"] > 0.5, t["depth_m"], np.nan),
                    far_cells=int((t["far"] > 0.5).sum()), cells=int(t["far"].size))
-        depth = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, far_to_cap=flag, rgb=rgb if flag else None)
-        s1 = probe("1 depth source (planar m)", depth, sky_px=int(sky.sum()), sky_vs_sentinel_agree=round(float((sky == sent).mean()), 4))
-        view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, stride=1)
-        pts, cols, foot = F.unproject_unbounded(view)
+        depth = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, **source_kwargs(flag, rgb, **over))
+        s1 = probe("1 depth source (planar m)", depth, sky_px=int(sky.sum()))
+        pts, cols, foot = F.unproject_unbounded(F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, stride=1))
+        if flag and hasattr(D, "limit_far_foot") and over.get("limit_foot", True):
+            foot = D.limit_far_foot(foot, pts, chase)
         ray = np.linalg.norm(pts - np.asarray(cam.pos), axis=1) if len(pts) else np.zeros(0)
-        s2 = probe("2 unproject (ray m)", ray)
-        trace.append({"cam": cid, "probes": [s0, s1, s2]})
+        trace.append({"cam": cid, "probes": [s0, s1, probe("2 unproject (ray m)", ray)]})
         pts_l.append(pts), col_l.append(cols), foot_l.append(foot)
-    pts = np.concatenate(pts_l)
-    cols = np.concatenate(col_l)
-    foot = np.concatenate(foot_l)
+    pts, cols, foot = np.concatenate(pts_l), np.concatenate(col_l), np.concatenate(foot_l)
     sc = F.render_splats(pts, cols, foot, chase)
     ray_all = np.linalg.norm(pts, axis=1)
     s3 = probe("3 splat (chase z m, observed px)", np.where(sc.observed, sc.depth_m, np.nan), observed_px=int(sc.observed.sum()))
-    hist = np.histogram(ray_all, bins=BINS)[0].tolist()
     m = {"tick": i, "mode": mode, "points": int(len(pts)), "ray_gt120": int((ray_all > 120).sum()), "ray_gt200": int((ray_all > 200).sum()),
-         "ray_gt250": int((ray_all > 250).sum()), "ray_max": round(float(ray_all.max()), 1), "hist_ray_m": hist, "bins_m": [b if b < 1e8 else "inf" for b in BINS],
-         "render_px_gt120": s3["n_gt120"], "render_px_gt200": s3["n_gt200"], "render_observed_px": s3["observed_px"], "splat_probe": s3}
+         "ray_gt250": int((ray_all > 250).sum()), "ray_max": round(float(ray_all.max()), 1), "hist_ray_m": np.histogram(ray_all, bins=BINS)[0].tolist(),
+         "render_px_gt120": s3["n_gt120"], "render_px_gt200": s3["n_gt200"], "render_observed_px": s3["observed_px"]}
     return m, trace, sc
+
+
+def cmd_metrics(a) -> None:
+    src = Src(a.clip)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    chase = chase_pose_preset("far", a.width, a.height)
+    ticks = [int(t) for t in a.ticks.split(",")] if a.ticks else list(src.ticks)
+    over = {"near_margin_cells": a.ring} if a.ring is not None else {}
+    res = {"clip": str(src.dir), "note": "head output = depth_hires_targets of recorded sim depth (EVAL ONLY, head ceiling); sky = net aux_sem", "ticks": []}
+    for i in ticks:
+        row = {}
+        for mode in ("before", "after"):
+            m, trace, sc = run_tick(src, i, mode, chase, **(over if mode == "after" else {}))
+            row[mode], row[mode + "_trace"] = m, trace
+            cv2.imwrite(str(out / f"chase_{mode}_t{i:04d}.png"), cv2.cvtColor(sc.rgb, cv2.COLOR_RGB2BGR))
+            print(json.dumps(m), flush=True)
+        res["ticks"].append(row)
+    (out / "metrics.json").write_text(json.dumps(res, indent=1))
+
+
+def cmd_sky(a) -> None:
+    """Per clip: of the far-drawn pixels (planar > 120 m), % that are sky and the real far-surface loss, for each guard setting."""
+    settings = [("no guard", None)] + [(f"B-R>={-d} & B>{m}", (d, m)) for d, m in
+                                       ((0, 150), (0, 170), (0, 190), (10, 150), (-15, 150), (-30, 120))]
+    rows = []
+    for name in a.clips.split(","):
+        src = Src(name)
+        tot = {s: [0, 0, 0] for s, _ in settings}  # drawn, sky, real far surface (not sky)
+        for i in src.ticks:
+            for cid in CAMS:
+                c = src.cams[cid]
+                cam = cam_pose(c)
+                rgb, gt, sky, true_sky, _ = src.frame(cid, i)
+                metres, far_logit, _t = head_output(gt)
+                for s, g in settings:
+                    if g is not None:
+                        D.SKY_BLUE_DELTA, D.SKY_BLUE_MIN = -g[0], g[1]
+                    on = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, far_to_cap=True,
+                                              rgb=None if g is None else rgb, near_margin_cells=0.0)
+                    fp = np.isfinite(on) & (on > 120.0) & (D.resize_bilinear(far_logit, rgb.shape[:2]) > 0)
+                    tot[s][0] += int(fp.sum())
+                    tot[s][1] += int((fp & true_sky).sum())
+                    tot[s][2] += int((fp & ~true_sky).sum())
+        base = tot["no guard"]
+        for s, _ in settings:
+            d, k, r = tot[s]
+            rows.append({"clip": name, "setting": s, "far_drawn_px": d, "sky_px": k, "sky_pct": round(100.0 * k / max(d, 1), 1),
+                         "real_far_px": r, "real_far_loss_pct": round(100.0 * (1 - r / max(base[2], 1)), 1)})
+            print(json.dumps(rows[-1]), flush=True)
+    Path(a.out).write_text(json.dumps(rows, indent=1))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ticks", default="60,110,160")
+    ap.add_argument("mode", choices=("metrics", "sky"))
+    ap.add_argument("--clip", default="clip015")
+    ap.add_argument("--clips", default="clip015,c026,c008,c017")
+    ap.add_argument("--ticks", default="")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--ring", type=float, default=None, help="near_margin_cells override for the 'after' mode")
     ap.add_argument("--width", type=int, default=960)
     ap.add_argument("--height", type=int, default=540)
     a = ap.parse_args()
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
-    chase = chase_pose_preset("far", a.width, a.height)
-    res = {"clip": str(CLIP), "note": "head output = depth_hires_targets of recorded sim depth (EVAL ONLY, head-ceiling); sky = net aux_sem", "ticks": []}
-    for i in (int(t) for t in a.ticks.split(",")):
-        row = {}
-        for mode in ("before", "after"):
-            m, trace, sc = run_tick(i, mode, chase, a.width, a.height)
-            row[mode] = m
-            row[mode + "_trace"] = trace
-            cv2.imwrite(str(out / f"chase_{mode}_t{i:03d}.png"), cv2.cvtColor(sc.rgb, cv2.COLOR_RGB2BGR))
-            print(json.dumps({k: v for k, v in m.items() if k not in ("splat_probe",)}), flush=True)
-        res["ticks"].append(row)
-    (out / "metrics.json").write_text(json.dumps(res, indent=1))
+    (cmd_metrics if a.mode == "metrics" else cmd_sky)(a)
 
 
 if __name__ == "__main__":

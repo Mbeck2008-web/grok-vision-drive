@@ -112,7 +112,8 @@ def far_to_cap(depth: np.ndarray, far: np.ndarray, sky: np.ndarray | None, cap_m
 def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarray | None, cam_far_m: float,
                        out_hw: tuple[int, int], *, cam: CameraPose | None = None, far_to_cap: bool = FAR_DEFAULT,
                        far_thresh: float = 0.0, head_far_m: float = HEAD_FAR_CLASS_M,
-                       rgb: np.ndarray | None = None) -> np.ndarray:
+                       rgb: np.ndarray | None = None, near_margin_cells: float = 0.0, near_ring_m: float = 100.0,
+                       sky_dome_m: float | None = None) -> np.ndarray:  # FAIL-FIRST STUB: new kwargs accepted, ignored
     """``depth_hires`` head output (metres + far logit, e.g. 48x64) -> planar depth (out_hw) with NaN = no point.
 
     Default (``far_to_cap=False``) is the legacy rule: far cells, sky and metres >= ``LEGACY_FAR_M`` are NaN.
@@ -153,6 +154,28 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     if rgb is not None:
         out = np.where(far_up & ~drawn & ~sk, np.nan, out)  # a far cell that failed the guard is not drawn at all
     return np.where(sk | bad_up, np.nan, out).astype(np.float32)
+
+
+SKY_DOME_M: float = 1000.0
+FAR_SPLAT_MAX_RADIUS_PX: int = 1
+DOME_SPLAT_MAX_RADIUS_PX: int = 3
+FADE_ALPHA_FLOOR: float = 0.1
+FADE_MIN_HEIGHT_M: float = 0.5
+FADE_TARGETS = ((0.0, 0.0, 0.8), (0.0, 10.0, 1.0), (0.0, 25.0, 1.0), (0.0, 50.0, 1.0))
+
+
+def limit_far_foot(foot, pts, chase, **kw):  # FAIL-FIRST STUB: identity
+    return np.asarray(foot, np.float64)
+
+
+def occluder_alpha(pts, chase, targets=FADE_TARGETS, **kw):  # FAIL-FIRST STUB: nothing fades
+    return np.ones(np.asarray(pts).reshape(-1, 3).shape[0], np.float32)
+
+
+def render_far(pts, cols, foot, chase, *, labels=None, fade=True, limit_foot=True):  # FAIL-FIRST STUB: plain render
+    from python.viz import rv_far_view as _F
+
+    return _F.render_splats(pts, cols, foot, chase, labels=labels)
 
 
 _far_to_cap = far_to_cap  # the flag argument above shadows the function name inside hires_depth_source

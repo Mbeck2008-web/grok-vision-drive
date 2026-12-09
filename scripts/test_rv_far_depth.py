@@ -487,7 +487,9 @@ def test_fade_v3() -> None:
     assert float(D.occluder_alpha(car, chase)[0]) == 1.0, "lead car stays opaque"
     edge = np.array([[3.0, 8.0, 3.6]])  # ceiling above the lane edge, between the camera and the road ahead
     assert float(D.occluder_alpha(edge, chase)[0]) < 0.3, "the lane edges and the far road (100 m) are part of the line of sight"
-    assert float(D.occluder_alpha(np.array([[0.0, 75.0, 5.0]]), chase)[0]) < 0.5
+    on100 = np.asarray(chase.pos) + (np.array(D.FADE_TARGETS[4]) - np.asarray(chase.pos)) * (74.0 / 114.0)  # on the ray to the 100 m road point, y = 60
+    assert on100[2] >= D.FADE_MIN_HEIGHT_M and float(D.occluder_alpha(on100[None], chase)[0]) < 0.1, "the 100 m road point is part of the line of sight"
+    assert float(D.occluder_alpha(np.array([[9.0, 90.0, 3.0]]), chase)[0]) == 1.0, "far trees beside the road: the cone stops widening (max radius)"
     assert float(D.occluder_alpha(np.array([[12.0, 8.0, 3.6]]), chase)[0]) == 1.0, "a wall 12 m to the side blocks nothing"
     # a faded occluder on the ray leaves (almost) only what is behind it
     red, green = np.array([[255, 0, 0]], np.uint8), np.array([[0, 255, 0]], np.uint8)

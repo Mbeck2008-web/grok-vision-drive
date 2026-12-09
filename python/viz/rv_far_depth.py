@@ -51,6 +51,7 @@ FADE_TARGETS: tuple[tuple[float, float, float], ...] = (  # ego body, the road a
     (-3.0, 10.0, 1.0), (3.0, 10.0, 1.0), (-3.0, 25.0, 1.0), (3.0, 25.0, 1.0))
 FADE_HALF_ANGLE_DEG: float = 10.0  # a point blocks the line of sight when it is within this cone half-angle (or FADE_MIN_RADIUS_M) of the ray
 FADE_MIN_RADIUS_M: float = 1.2
+FADE_MAX_RADIUS_M: float = 5.0  # the cone stops widening here: a 10 deg cone is 17 m wide at 100 m and would thin out far trees beside the road
 FADE_ALPHA_FLOOR: float = 0.02  # smooth fade, never a hard delete: alpha runs from this (~0, on the ray) to 1 (at the cone edge)
 FADE_MIN_HEIGHT_M: float = 2.5  # points below this (the road, cars, trucks, signs) never fade: only overhead structure (ceilings, overhangs, canopies)
 FAR_FOOT_BEYOND_M: float = 120.0  # limit_far_foot: points farther than this from the chase camera ...
@@ -289,12 +290,12 @@ def limit_far_foot(foot: np.ndarray, pts: np.ndarray, chase: CameraPose, *, beyo
 
 
 def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, half_angle_deg: float = FADE_HALF_ANGLE_DEG,
-                   min_radius_m: float = FADE_MIN_RADIUS_M, floor: float = FADE_ALPHA_FLOOR,
+                   min_radius_m: float = FADE_MIN_RADIUS_M, max_radius_m: float = FADE_MAX_RADIUS_M, floor: float = FADE_ALPHA_FLOOR,
                    min_height_m: float = FADE_MIN_HEIGHT_M) -> np.ndarray:
     """Per-point alpha in [floor, 1]: how much a point blocks the chase camera's line of sight to the ego / the road ahead.
 
     For each target T (ego frame) the ray runs camera -> T. A point strictly between the camera and T whose distance to the ray is
-    inside the cone radius max(min_radius_m, t * tan(half_angle)) gets alpha = floor + (1 - floor) * smoothstep(dist / radius):
+    inside the cone radius clip(t * tan(half_angle), min_radius_m, max_radius_m) gets alpha = floor + (1 - floor) * smoothstep(dist / radius):
     ``floor`` on the ray, 1 at the cone edge. Alpha is the minimum over targets. Points off every ray, beyond a target, or lower than
     ``min_height_m`` (the road) keep alpha 1. Smooth, never a hard delete."""
     p = np.asarray(pts, np.float64).reshape(-1, 3)
@@ -313,7 +314,7 @@ def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, 
         u = dvec / length
         t = v @ u
         perp = np.linalg.norm(v - t[:, None] * u[None, :], axis=1)
-        rad = np.maximum(float(min_radius_m), t * tan_a)
+        rad = np.clip(t * tan_a, float(min_radius_m), float(max_radius_m))
         x = np.clip(perp / rad, 0.0, 1.0)
         at = float(floor) + (1.0 - float(floor)) * (x * x * (3.0 - 2.0 * x))
         a = np.minimum(a, np.where((t > 0.0) & (t < length) & high, at, 1.0))

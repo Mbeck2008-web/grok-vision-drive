@@ -67,6 +67,36 @@ def empty_counts(sc) -> dict:
     return {"empty_total": int(empty.sum()), "empty_above_ground": int((empty & below).sum()), "frame_px": int(empty.size)}
 
 
+def stripe_metric(sc, *, gmax: int = 32, rel: float = 0.3, ground_z_m: float = 0.3, dome_m: float = 1000.0) -> dict:
+    """v5 stripe metric (alternating-row empties on surfaces above the ground): an empty pixel counts as a *stripe* pixel when, in its own
+    column, the nearest drawn pixel above AND the nearest drawn pixel below are both elevated terrain (height >= ``ground_z_m``, not the dome),
+    each within ``gmax`` rows, and their chase depths agree within ``rel`` (a continuous surface, not a depth edge). ``stripe_frac`` =
+    stripe px / (stripe px + elevated drawn px): 0 = every gap between source rows is closed, ~0.3 = zebra hillsides. Empty = still the
+    background colour (as ``empty_counts``)."""
+    rgb = np.asarray(sc.rgb).astype(np.int32)
+    obs = np.asarray(sc.observed, bool)
+    bg = rgb[~obs][0] if (~obs).any() else np.zeros(3, np.int32)
+    drawn = np.abs(rgb - bg[None, None, :]).max(axis=2) > 6
+    dep = np.asarray(sc.depth_m, np.float64)
+    hgt = np.asarray(sc.height_m, np.float64)
+    elev = drawn & (hgt >= ground_z_m) & (dep > 0) & (dep < 0.9 * dome_m)
+    H, W = drawn.shape
+    row = np.arange(H)[:, None] * np.ones((1, W), np.int64)
+    big = 10 * H
+    pe = np.maximum.accumulate(np.where(elev, row, -big), axis=0)
+    pa = np.maximum.accumulate(np.where(drawn, row, -big), axis=0)
+    ne = np.minimum.accumulate(np.where(elev, row, big)[::-1], axis=0)[::-1]
+    na = np.minimum.accumulate(np.where(drawn, row, big)[::-1], axis=0)[::-1]
+    cols = np.arange(W)[None, :] * np.ones((H, 1), np.int64)
+    ok = ~drawn & (pe == pa) & (ne == na) & (pe >= 0) & (ne < H) & (row - pe <= gmax) & (ne - row <= gmax)
+    y, x = np.nonzero(ok)
+    d0, d1 = dep[pe[y, x], x], dep[ne[y, x], x]
+    cont = np.abs(d0 - d1) <= rel * np.minimum(d0, d1)
+    n_s = int(cont.sum())
+    n_e = int(elev.sum())
+    return {"stripe_px": n_s, "elevated_px": n_e, "stripe_frac": round(n_s / max(n_s + n_e, 1), 4)}
+
+
 def cam_pose(c: dict):
     w, h = c["resolution"]
     return camera_from_angles(c["id"], c["pos_m"], c.get("yaw_deg") or 0.0, c["pitch_deg"], c["fov_v"], w, h,

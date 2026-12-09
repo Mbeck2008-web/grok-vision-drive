@@ -607,6 +607,140 @@ def test_no_stretch() -> None:
     print("test_rv_far_depth: no stretch / no fill OK")
 
 
+def _kw(fn, **kw) -> dict:
+    """Optional render_far kwargs the module under test supports (so these tests also run, and fail on behaviour, against v4)."""
+    import inspect
+
+    ok = set(inspect.signature(fn).parameters)
+    return {k: v for k, v in kw.items() if k in ok}
+
+
+def _chain_nbr(n: int, links) -> np.ndarray:
+    """(n, 4) neighbour table [next row, prev row, next col, prev col] for a vertical chain of n points; ``links`` = indices i whose i->i+1 link exists."""
+    nb = np.full((n, 4), -1, np.int32)
+    for i in links:
+        nb[i, 0] = i + 1
+        nb[i + 1, 1] = i
+    return nb
+
+
+def test_row_gaps() -> None:
+    """V5-2: an elevated surface is filled exactly to the next source row (no stripes); a depth discontinuity between neighbouring
+    source rows is NOT bridged (the gap stays empty); the stripe metric on clip_015 t160 is low."""
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    rows = np.arange(100, 191, 10)  # 10 source rows, 10 chase px apart
+    col = np.tile(np.array([[200, 170, 120]], np.uint8), (len(rows), 1))
+    p = _chase_pts(chase, rows, [480], 40.0)
+    assert (p[:, 2] >= 1.0).all(), "precondition: the chain is above the ground"
+    ft = np.full(len(rows), 1.0)  # a source pixel's footprint (m)
+    nb = _chain_nbr(len(rows), range(len(rows) - 1))
+    sc = D.render_far(p, col, ft, chase, fade=False, **_kw(D.render_far, neighbours=nb))
+    col480 = sc.observed[rows[0]:rows[-1] + 1, 480]
+    assert col480.all(), f"continuous surface: {int((~col480).sum())} empty rows between source rows 100..190 (stripes)"
+    # discontinuity: the link between source row 4 and 5 jumps from 40 m to 100 m behind: the gap is left alone
+    pf = p.copy()
+    pf[5:] = _chase_pts(chase, rows[5:], [480], 100.0)
+    nb2 = _chain_nbr(len(rows), [i for i in range(len(rows) - 1)])
+    sc2 = D.render_far(pf, col, ft, chase, fade=False, **_kw(D.render_far, neighbours=nb2))
+    mid = sc2.observed[rows[4] + 3:rows[5] - 2, 480]
+    assert not mid.any(), f"depth edge (40 m -> 100 m between neighbouring rows): {int(mid.sum())} px of the gap were bridged"
+    assert sc2.observed[rows[4], 480] and sc2.observed[rows[5], 480], "the source rows themselves are drawn"
+
+    import cv2  # noqa: F401
+
+    clip = Path("/workspace/rv-preview/v2src")
+    if not (clip / "gt_eval_only").is_dir() or not Path("/workspace/rv-preview/v2/preds_clip015.npz").is_file():
+        skip_check("row gaps t160", "clip_015 recording not on this box")
+        return
+    import rv_far_depth_eval as E
+
+    P, C, FT, nbr = _real_cloud(E, 160)
+    full = D.render_far(P, C, FT, chase, **_kw(D.render_far, neighbours=nbr))
+    m = E.stripe_metric(full)
+    assert m["elevated_px"] > 50000, m
+    assert m["stripe_frac"] <= 0.02, f"t160 stripe metric {m['stripe_frac']:.4f} (stripe px {m['stripe_px']} of {m['elevated_px']} elevated px) > 0.02"
+    print(f"test_rv_far_depth: row gaps OK (t160 stripe_frac {m['stripe_frac']:.4f}, v3 0.0000, v4 0.0794)")
+
+
+def _real_cloud(E, tick: int):
+    """clip_015 points / colours / footprints of the three front cameras at ``tick`` (+ the source-grid neighbour table when the module has one)."""
+    src = E.Src("clip015")
+    Pl, Cl, Fl, Nl = [], [], [], []
+    off = 0
+    for cid in E.CAMS:
+        c = src.cams[cid]
+        rgb, gt, sky, _t, _s = src.frame(cid, tick)
+        metres, far_logit, _h = E.head_output(gt)
+        cam = E.cam_pose(c)
+        dep = D.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, far_to_cap=True, rgb=rgb)
+        view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=dep, stride=1)
+        p, cl, ft = F.unproject_unbounded(view)
+        Pl.append(p), Cl.append(cl), Fl.append(ft)
+        if hasattr(D, "source_neighbours"):
+            nb = D.source_neighbours(view)
+            Nl.append(np.where(nb >= 0, nb + off, -1).astype(np.int32))
+        off += len(p)
+    return np.vstack(Pl), np.vstack(Cl), np.concatenate(Fl), (np.vstack(Nl) if Nl else None)
+
+
+def test_sky_inpaint() -> None:
+    """V5-3: an empty pixel above the horizon that is enclosed by dome (dome above it in its column, dome left and right of it in its
+    row) takes the nearest sky colour of its row; nothing outside that footprint is ever filled (open notches, above the dome, beside it)."""
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    hz = F.horizon_v(chase)
+    sky_rows, sky_cols = np.arange(30, 121), np.arange(300, 701)
+    p_sky = _chase_pts(chase, sky_rows, sky_cols, D.SKY_DOME_M)
+    rr, cc = np.meshgrid(sky_rows, sky_cols, indexing="ij")
+    rr, cc = rr.ravel(), cc.ravel()
+    hole = (rr >= 60) & (rr <= 100) & (cc >= 450) & (cc <= 550)  # enclosed hole (terrain below it)
+    notch = (rr >= 60) & (rr <= 100) & (cc <= 330)  # open to the left: no dome beyond it
+    keep = ~hole & ~notch
+    p_sky = p_sky[keep]
+    p_ter = _chase_pts(chase, np.arange(101, 161), np.arange(300, 701), 40.0)
+    assert 161 < hz + 5 and 100 < hz, "precondition: the test rows are above the horizon"
+    P = np.vstack([p_sky, p_ter])
+    C = np.vstack([np.tile(np.array(SKY, np.uint8), (len(p_sky), 1)), np.tile(np.array([90, 90, 90], np.uint8), (len(p_ter), 1))])
+    FT = np.concatenate([np.full(len(p_sky), 2.0 * D.SKY_DOME_M / chase.fy), np.full(len(p_ter), 2.0 * 40.0 / chase.fy)])
+    sc = D.render_far(P, C, FT, chase, fade=False)
+    inner = sc.observed[63:98, 455:546]
+    assert inner.all(), f"enclosed hole: {int((~inner).sum())} of {inner.size} px left empty"
+    d = np.abs(sc.rgb[63:98, 455:546].astype(int) - np.array(SKY)[None, None]).max()
+    assert d <= 6, f"the hole takes the sky colour (max channel error {d})"
+    assert not sc.observed[0:25, 300:700].any(), "nothing above the dome is filled"
+    assert not sc.observed[63:98, 305:326].any(), "the notch that is open to the left (no dome beside it) is not filled"
+    assert not sc.observed[40:110, 720:800].any(), "nothing beside the dome is filled"
+
+    import cv2  # noqa: F401
+
+    clip = Path("/workspace/rv-preview/v2src")
+    if not (clip / "gt_eval_only").is_dir() or not Path("/workspace/rv-preview/v2/preds_clip015.npz").is_file():
+        skip_check("sky inpaint t160", "clip_015 recording not on this box")
+        return
+    import rv_far_depth_eval as E
+
+    P, C, FT, nbr = _real_cloud(E, 160)
+    full = D.render_far(P, C, FT, chase, **_kw(D.render_far, neighbours=nbr))
+    lvl = getattr(D, "SKY_INPAINT_DEPTH_M", -1.0)
+    ink = full.observed & (np.abs(full.depth_m - lvl) < 1e-3)
+    assert int(ink.sum()) > 2000, f"t160: only {int(ink.sum())} sky px inpainted (the black blotches at the top right)"
+    dome = full.observed & (full.depth_m >= 0.9 * D.SKY_DOME_M)
+    H, W = dome.shape
+    dl = np.maximum.accumulate(np.where(dome, np.arange(W)[None, :], -1), axis=1)
+    dr = np.minimum.accumulate(np.where(dome, np.arange(W)[None, :], 10 * W)[:, ::-1], axis=1)[:, ::-1]
+    du = np.maximum.accumulate(np.where(dome, np.arange(H)[:, None], -1), axis=0)
+    y, x = np.nonzero(ink)
+    bad = ~((dl[y, x] >= 0) & (dr[y, x] < W) & (du[y, x] >= 0) & (y < F.horizon_v(chase)))
+    assert not bad.any(), f"{int(bad.sum())} inpainted px are outside the sky footprint (no dome left / right / above, or below the horizon)"
+    off = D.render_far(P, C, FT, chase, **_kw(D.render_far, neighbours=nbr, sky_fill=False))
+    chg = (np.abs(full.rgb.astype(int) - off.rgb.astype(int)).max(axis=2) > 0) | (full.observed != off.observed)
+    assert not (chg & ~ink).any(), "sky inpaint changed pixels other than the empty ones it fills"
+    print(f"test_rv_far_depth: sky inpaint OK (synthetic hole; t160 {int(ink.sum())} px, 0 outside the footprint)")
+
+
 def main() -> None:
     test_far_depth()
     test_near_ring()
@@ -620,6 +754,8 @@ def main() -> None:
     test_fog_guard()
     test_dome_footprint()
     test_no_stretch()
+    test_row_gaps()
+    test_sky_inpaint()
     print("test_rv_far_depth: OK")
 
 

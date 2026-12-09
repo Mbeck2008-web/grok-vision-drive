@@ -1065,7 +1065,7 @@ def check_oneway_lane_direction() -> None:
                                                     for x in np.linspace(-50, 350, 41)], hw, lanes_left=ll, lanes_right=lr,
                                                    one_way=True, flip=flip)])
         d = (2.0 * frac - 1.0) * (hw - 1e-6)
-        x = 100.0
+        x = 103.7   # between nodes: a point exactly on a node's cross-section can fall in the 1e-16 gap between two collinear segments' t-ranges
         p = np.array([[x * math.cos(angle) - d * math.sin(angle), x * math.sin(angle) + d * math.cos(angle)]])
         q = road.query(p, np.zeros(1))
         assert q["on_road"][0]

@@ -16,8 +16,9 @@ Conventions
   collision tests use the box centre. Recorded poses (ego and traffic) are taken as box centres.
 * Speed is kept in [0, vmax]: the ego does not reverse (Argus allows -2 m/s; dropped here).
 * ``d`` is the signed lateral offset from a road centreline, positive to the left.
-* Lanes: ``lanesRight`` lanes (counted from the right edge) run along the edge order,
-  ``lanesLeft`` lanes against it; ``flipDirection`` swaps them. Lane width = road width / lanes.
+* Lanes: on a two-way road ``lanesRight`` lanes (counted from the right edge) run along the edge order,
+  ``lanesLeft`` lanes against it; ``flipDirection`` swaps them. On a ``oneWay`` road every lane runs along
+  the edge order (against it with ``flipDirection``), whatever lanesLeft/lanesRight say. Lane width = road width / lanes.
 * The fixture has no speed limits: ``SimParams.default_speed_limit`` unless the scenario sets one.
 * Signals (red light / stop sign) are a hook, off by default (``signals_active=False``): the
   per-tick ``signals.jsonl`` gives one point per controlled nav edge with no approach direction,
@@ -179,7 +180,7 @@ class RoadIndex:
         """``width_margin`` widens the drivable test (not the lanes) on each side, in metres: the nav
         corridor is narrower than the physical road in places (see /workspace/shared-cache/argus-sim.md)."""
         self.width_margin = float(width_margin)
-        A, B, ZA, ZB, WA, WB, CA, CB, RID, LL, LR, FL = ([] for _ in range(12))
+        A, B, ZA, ZB, WA, WB, CA, CB, RID, LL, LR, FL, OW = ([] for _ in range(13))
         n_roads = 0
         for ri, r in enumerate(roads):
             n_roads += 1
@@ -202,6 +203,7 @@ class RoadIndex:
             if ll + lr <= 0:
                 ll, lr = 0, 1
             fl = str(r.get("flipDirection", "0")).strip() in ("1", "true", "True")
+            ow = str(r.get("oneWay", "0")).strip() in ("1", "true", "True")
             for j, (i0, i1) in enumerate(segs):
                 A.append(mids[i0][:2]); B.append(mids[i1][:2])
                 ZA.append(mids[i0][2]); ZB.append(mids[i1][2])
@@ -209,7 +211,7 @@ class RoadIndex:
                 CA.append(j > 0)
                 pv = segs[j - 1] if j > 0 else (i0, i1)
                 CB.append(mids[pv[1]][:2] - mids[pv[0]][:2])  # previous segment direction (joint wedge)
-                RID.append(ri); LL.append(ll); LR.append(lr); FL.append(fl)
+                RID.append(ri); LL.append(ll); LR.append(lr); FL.append(fl); OW.append(ow)
         self.n_roads = n_roads
         f = lambda v, d=np.float64: np.asarray(v, dtype=d)  # noqa: E731
         self.a = f(A).reshape(-1, 2); self.b = f(B).reshape(-1, 2)
@@ -218,6 +220,7 @@ class RoadIndex:
         pu = f(CB).reshape(-1, 2)
         self.u_prev = pu / np.maximum(np.hypot(pu[:, 0], pu[:, 1]), 1e-12)[:, None]
         self.road, self.lanes_left, self.lanes_right, self.flip = f(RID, np.int64), f(LL, np.int64), f(LR, np.int64), f(FL, bool)
+        self.one_way = f(OW, bool)
         self.n_seg = len(self.a)
         ab = self.b - self.a
         self.len = np.hypot(ab[:, 0], ab[:, 1])
@@ -273,6 +276,14 @@ class RoadIndex:
         found = (idx < len(self.keys)) & (self.keys[idx_c] == k) if len(self.keys) else np.zeros(len(k), bool)
         return self.table[np.where(found, idx_c, len(self.table) - 1)]
 
+    def _lane_fwd(self, s, k, lr):
+        """Lane ``k`` (0 = rightmost) of segment ``s`` runs along node order. Two-way road: the
+        ``lanesRight`` lanes do, the ``lanesLeft`` lanes run against it, ``flipDirection`` swaps them.
+        oneWay road: every lane runs along node order whatever lanesLeft/lanesRight say (BeamNG AI,
+        recorded traffic: 99.7% of 3,923 samples on flip=0 one-way roads, lanesLeft-only included),
+        and ``flipDirection`` reverses all of them."""
+        return np.where(self.one_way[s], ~self.flip[s], (k < lr) ^ self.flip[s])
+
     def query(self, xy, z, z_gate: float | None = None, heading=None) -> dict:
         """On-road test + lane frame for points ``xy`` (N,2) at heights ``z`` (N,).
 
@@ -317,7 +328,7 @@ class RoadIndex:
         lw = 2.0 * hwj / nl
         f = (dj + hwj) / np.maximum(lw, 1e-9)
         k = np.clip(np.floor(f), 0, nl - 1).astype(np.int64)
-        fwd = (k < lr) ^ self.flip[s]
+        fwd = self._lane_fwd(s, k, lr)
         lane_head = np.where(fwd, self.heading[s], self.heading[s] + np.pi)
         k_lane = k
         if heading is not None:
@@ -330,8 +341,8 @@ class RoadIndex:
             near = np.round(f)
             kb = near.astype(np.int64)
             tie = on & (kb >= 1) & (kb <= nl - 1) & (np.abs(f - near) * lw < LANE_TIE_TOL_M)
-            low_fwd = ((kb - 1) < lr) ^ self.flip[s]
-            high_fwd = (kb < lr) ^ self.flip[s]
+            low_fwd = self._lane_fwd(s, kb - 1, lr)
+            high_fwd = self._lane_fwd(s, kb, lr)
             tie &= low_fwd != high_fwd
             ego_fwd = np.cos(_wrap(hd - self.heading[s])) >= 0.0
             pick_low = tie & (ego_fwd == low_fwd)

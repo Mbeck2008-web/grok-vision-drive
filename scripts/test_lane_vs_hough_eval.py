@@ -31,7 +31,8 @@ import numpy as np  # noqa: E402
 
 from lane_fuzz_frames import painted  # noqa: E402
 from python.debug import lane_vs_hough_eval as ev  # noqa: E402
-from python.debug.lane_targets import LANE_GT_DIM, LOOKAHEADS_M  # noqa: E402
+from python.debug.lane_head_eval import score as lh_score  # noqa: E402
+from python.debug.lane_targets import LANE_GT_DIM, LOOKAHEADS_M, lane_gt_from_record  # noqa: E402
 from python.perception.lanes import LaneResult, lanes_from_view  # noqa: E402
 
 HALF = 1.75
@@ -465,6 +466,124 @@ def check_cli_real_hough_deterministic() -> None:
               f"rms={h8['rms_m']}; json+md byte-identical across 2 runs OK")
 
 
+# --- #339: overlong lane_gt / lane_gt_valid -------------------------------------
+# Contract = truncate: read the first LANE_GT_DIM slots, the rule of the label
+# schema reader lane_targets.lane_gt_from_record (e75a844 #94), which copies
+# min(LANE_GT_DIM, size) slots and ignores any tail. Producers (pack_lane_gt,
+# tech_from_painted) allocate exactly LANE_GT_DIM = 4 lookaheads x 3 + 2 = 14.
+# On main 4661094 the Hough grader _gt_arrays raised ValueError (broadcast
+# (14,) vs (15,)) when exactly one of the two was longer than 14.
+# lane_head_eval.score on main does not read lane_gt_valid (that arrives with
+# #327, which truncates an overlong mask too), so the head-grader checks only
+# require no exception and the same boundary count as the 14-slot sample.
+# Short masks (< 14) are #327's contract; pinned here only as "hough drops".
+
+
+class _LenRes:
+    lanes_bev: list = []
+
+
+def _len_gt() -> np.ndarray:
+    return np.full(LANE_GT_DIM, 0.5)
+
+
+def _len_mask14() -> np.ndarray:
+    # 10 m and 30 m triples masked off.
+    m = np.ones(LANE_GT_DIM)
+    m[3:6] = 0.0
+    m[9:12] = 0.0
+    return m
+
+
+def _sample(gt, mask) -> dict:
+    s = {"lane_gt": gt}
+    if mask is not None:
+        s["lane_gt_valid"] = mask
+    return s
+
+
+def _lh_n(sample: dict) -> int:
+    return lh_score([sample], lambda s: _LenRes())["n_boundaries"]
+
+
+def _hough(sample: dict):
+    got = ev._gt_arrays(sample)
+    assert got is not None, "hough grader dropped the sample"
+    gt, valid = got
+    return np.asarray(gt), np.asarray(valid)
+
+
+def _tail(a: np.ndarray, tail) -> np.ndarray:
+    return np.concatenate([np.asarray(a, dtype=np.float64), np.asarray(tail, dtype=np.float64)])
+
+
+def check_mask_len_13() -> None:
+    s = _sample(_len_gt(), _len_mask14()[:13])
+    assert ev._gt_arrays(s) is None, "hough grader: short mask is dropped on main (unchanged)"
+    _lh_n(s)  # no raise
+    print("mask len 13: hough drops the sample (unchanged), lane_head_eval does not raise OK")
+
+
+def check_mask_len_14() -> None:
+    s = _sample(_len_gt(), _len_mask14())
+    gt, valid = _hough(s)
+    assert gt.shape == (LANE_GT_DIM,) and valid.tolist() == _len_mask14().tolist(), (gt.shape, valid)
+    assert _lh_n(s) == 8, _lh_n(s)
+    print("mask len 14: hough keeps the sample with the mask as given, lane_head_eval n_boundaries 8 OK")
+
+
+def check_overlong_truncates_like_schema() -> None:
+    base_gt, base_valid = _hough(_sample(_len_gt(), _len_mask14()))
+    base_lh = _lh_n(_sample(_len_gt(), _len_mask14()))
+    tails = ([1.0], [0.0], [1.0, 1.0], [np.nan], [7.0] * 6)
+    combos = []
+    for tail in tails:
+        combos.append(("mask longer", _len_gt(), _tail(_len_mask14(), tail)))
+        combos.append(("gt longer", _tail(_len_gt(), tail), _len_mask14()))
+        combos.append(("both longer", _tail(_len_gt(), tail), _tail(_len_mask14(), [0.0])))
+        combos.append(("no mask, gt longer", _tail(_len_gt(), tail), None))
+    for tag, g, m in combos:
+        s = _sample(g, m)
+        gt, valid = _hough(s)
+        assert gt.shape == (LANE_GT_DIM,), (tag, gt.shape)
+        assert valid.shape == (LANE_GT_DIM,), (tag, valid.shape)
+        if m is None:
+            assert valid.tolist() == [1.0] * LANE_GT_DIM, (tag, valid)
+        else:
+            assert gt.tolist() == base_gt.tolist() and valid.tolist() == base_valid.tolist(), (tag, valid)
+            # Same first-14 rule as the schema reader.
+            sg, sv = lane_gt_from_record({"lane_gt": np.asarray(g).tolist(), "lane_gt_valid": np.asarray(m).tolist()})
+            assert np.array_equal(sg, gt) and np.array_equal(sv, valid), (tag, sg, sv)
+        assert _lh_n(s) == base_lh, (tag, _lh_n(s), base_lh)
+    print(f"overlong (15..20) lane_gt / lane_gt_valid, {len(combos)} combos: both graders read the first 14, as lane_gt_from_record OK")
+
+
+def check_nan_padded_len_gt() -> None:
+    # The #325 NaN pad: slots past a short stored vector are NaN. Even under mask 1 a NaN
+    # slot is not a boundary, in either grader, with a 14- or 15-long mask.
+    g = _len_gt()
+    g[3:LANE_GT_DIM - 1] = np.nan
+    base_lh = None
+    for m in (np.ones(LANE_GT_DIM), np.ones(LANE_GT_DIM + 1), _tail(np.ones(LANE_GT_DIM), [np.nan])):
+        gt, valid = _hough(_sample(g, m))
+        assert gt.shape == (LANE_GT_DIM,) and valid.shape == (LANE_GT_DIM,), (len(m), gt.shape, valid.shape)
+        assert (valid[3:LANE_GT_DIM - 1] == 0.0).all() and (valid[:3] == 1.0).all(), (len(m), valid)
+        assert ev.gt_center(gt, valid, 8.0) is None and ev.gt_center(gt, valid, 20.0) is None
+        n = _lh_n(_sample(g, m))
+        assert n == 2, (len(m), n)  # 5 m left/right only
+        base_lh = n if base_lh is None else base_lh
+    print("NaN-padded lane_gt, mask len 14/15: NaN slots are not boundaries in both graders OK")
+
+
+def check_build_frames_overlong_no_raise() -> None:
+    samples = [{"_name": f"a{n:02d}", "lane_gt": _len_gt(), "lane_gt_valid": np.ones(n)} for n in (14, 15, 16)]
+    samples.append({"_name": "a17", "lane_gt": _tail(_len_gt(), [1.0]), "lane_gt_valid": np.ones(LANE_GT_DIM)})
+    fr = ev.build_frames(samples)
+    assert fr["counts"]["no_gt_array"] == 0 and len(fr["frames"]) == 4, fr["counts"]
+    assert all(f["gt"] == fr["frames"][0]["gt"] for f in fr["frames"]), fr["frames"]
+    print("build_frames: overlong mask / gt scored like the 14-slot sample OK")
+
+
 def check_not_in_live_path() -> None:
     own = {"python/debug/lane_vs_hough_eval.py", "scripts/eval_lane_vs_hough.py", "scripts/test_lane_vs_hough_eval.py"}
     hits = []
@@ -496,6 +615,11 @@ def main() -> None:
     check_hit_boundary_is_strict_lt()
     check_splits()
     check_cli_real_hough_deterministic()
+    check_mask_len_13()
+    check_mask_len_14()
+    check_overlong_truncates_like_schema()
+    check_nan_padded_len_gt()
+    check_build_frames_overlong_no_raise()
     check_not_in_live_path()
     print("test_lane_vs_hough_eval: OK")
 

@@ -138,6 +138,9 @@ def _gt_arrays(sample: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray] | Non
     gt = np.asarray(raw, dtype=np.float64).reshape(-1)
     if gt.size < LANE_GT_DIM:
         return None
+    # Overlong: read the first LANE_GT_DIM slots, as the schema reader
+    # lane_targets.lane_gt_from_record does (it ignores any tail).
+    gt = gt[:LANE_GT_DIM]
     valid_raw = sample.get("lane_gt_valid")
     if valid_raw is None:
         valid = np.isfinite(gt).astype(np.float64)
@@ -145,7 +148,7 @@ def _gt_arrays(sample: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray] | Non
         valid = np.asarray(valid_raw, dtype=np.float64).reshape(-1)
         if valid.size < LANE_GT_DIM:
             return None
-        valid = np.where(np.isfinite(gt), valid, 0.0)
+        valid = np.where(np.isfinite(gt), valid[:LANE_GT_DIM], 0.0)
     return gt, valid
 
 

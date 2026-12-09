@@ -18,7 +18,7 @@ figures, the opt-out and the default row cap are spec proposals.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -76,8 +76,13 @@ def ssl_rows_from_split(
     holdout_blocks: int = 1,
     length: int | None = None,
     stride: int | None = None,
+    holdout_clips: Sequence[str] | None = None,
+    buffer_m: float = 10.0,
 ) -> list[Mapping[str, Any]]:
     """Train frames from the #187 split, then ``select_ssl_rows``.
+
+    ``holdout_clips`` (default ``None``: the #187 split) uses the whole-clip split with a ``buffer_m`` buffer
+    instead: SSL then never sees a holdout clip or a buffer-dropped row.
 
     Raw rows usually have no ``kind``. Kinds come from the plan windows.
     Holdout-window rows are included in the list passed to ``select_ssl_rows``
@@ -87,6 +92,11 @@ def ssl_rows_from_split(
     from python.train.strip_sources import combined_pass_plan
 
     meta = dict(source_meta or {})
+    if holdout_clips is not None:
+        from python.train.holdout_split import split_rows_by_clip
+
+        train_rows, hold_rows, _res = split_rows_by_clip(list(rows), holdout_clips, buffer_m, roots=meta.get("roots"))
+        return select_ssl_rows(train_rows + hold_rows)
     chunk = CHUNK_MAX if length is None else int(length)
     step = (CHUNK_MAX // 2) if stride is None else int(stride)
     if meta.get("multi"):

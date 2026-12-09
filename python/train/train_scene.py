@@ -171,6 +171,24 @@ def build_parser() -> argparse.ArgumentParser:
             "Must match one of the listed strip roots. Other roots are train-only."
         ),
     )
+    parser.add_argument(
+        "--holdout-clips",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated clip names (e.g. clip_026_long,clip_015_night) held out WHOLE, with a "
+            "--holdout-buffer-m spatial buffer (python/train/holdout_split.py). Default empty: the old "
+            "#187 tail-block split. Read by train_directory, the trainer2 recipe/manifest, default SSL, "
+            "--exp-ssl-pretrain and --exp-distill-feats; --holdout-source is then not used for the split, "
+            "and it cannot be combined with --holdout-cells."
+        ),
+    )
+    parser.add_argument(
+        "--holdout-buffer-m",
+        type=float,
+        default=10.0,
+        help="With --holdout-clips: train rows within this many metres of a holdout row (same map) are dropped from train.",
+    )
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument(
         "--exact-epochs",
@@ -2413,6 +2431,7 @@ def _save_pause(
     recommended: bool,
     pause_dir: Path | None = None,
     exact_epochs: int | None = None,
+    split_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Save weights before the loop stops. Strip files are not rewritten."""
     used_cams = tuple(getattr(net, "cams", ()) or ()) or None
@@ -2432,6 +2451,7 @@ def _save_pause(
             "optimizer": _to_numpy_tree(opt.state_dict()),
             "scaler": None if scaler is None else _to_numpy_tree(scaler.state_dict()),
             "exact_epochs": None if exact_epochs is None else int(exact_epochs),
+            **dict(split_fields or {}),
         },
         used_cams,
         getattr(net, "pause_arch", None),
@@ -2671,6 +2691,8 @@ def train_directory(
     holdout_cells: bool = False,
     holdout_cells_file: Path | None = None,
     holdout_seed: int = 0,
+    holdout_clips: tuple[str, ...] | None = None,
+    holdout_buffer_m: float = 10.0,
     seed: int = 0,
     conf_weight: float = DEFAULT_CONF_WEIGHT,
     init_head_bias: bool = False,
@@ -2971,7 +2993,32 @@ def train_directory(
         print(f"[GVD] holdout blocks: {int(holdout_blocks)}", flush=True)
     from python.train.continual import HOLDOUT_FAST_MPS, holdout_mix
 
-    if cell_spec is not None:
+    clip_split = None
+    if holdout_clips:
+        # Whole-clip holdout + spatial buffer (python/train/holdout_split.py) replaces the #187 split. Computed once
+        # on these rows; every epoch's plan reuses it.
+        from python.train.holdout_split import check_holdout_roots, clip_holdout_plan, ensure_clip_ids, split_by_clip
+
+        if holdout_cells:
+            print("[GVD] scene train: --holdout-clips and --holdout-cells are separate modes; pick one", flush=True)
+            raise SystemExit(2)
+        try:
+            check_holdout_roots(strip_roots, holdout_clips)
+            rows = ensure_clip_ids(rows, strip_roots)
+            clip_split = split_by_clip(rows, holdout_clips, float(holdout_buffer_m))
+            startup_plan = clip_holdout_plan(rows, CHUNK_MAX, CHUNK_MAX // 2, holdout_clips, float(holdout_buffer_m),
+                                             roots=strip_roots, split=clip_split)
+        except ValueError as exc:
+            print(f"[GVD] scene train: {exc}", flush=True)
+            raise SystemExit(2) from exc
+        rep = clip_split.report
+        print(
+            f"[GVD] holdout clips: {','.join(rep['holdout_clips'])} buffer={rep['buffer_m']:g} m "
+            f"train={rep['train']} eval={rep['eval']} dropped_by_buffer={rep['dropped_buffer']} "
+            f"excluded={rep['excluded']} min_train_eval_dist_m={rep['min_train_eval_dist_m']}",
+            flush=True,
+        )
+    elif cell_spec is not None:
         startup_plan = pass_plan(rows, CHUNK_MAX, CHUNK_MAX // 2, blocks=int(holdout_blocks), cells=cell_spec)
     elif source_meta.get("multi"):
         startup_plan = combined_pass_plan(
@@ -3399,6 +3446,7 @@ def train_directory(
                 recommended=recommended,
                 pause_dir=pause_dir,
                 exact_epochs=exact_n,
+                split_fields=split_provenance,
             )
             last_ckpt = now
             print(f"[GVD] checkpoint step={done}", flush=True)
@@ -3413,6 +3461,10 @@ def train_directory(
             for key, value in blob.items()
         }
         net.load_state_dict(mapped)
+
+    from python.train.checkpoint import holdout_split_fields
+
+    split_provenance = holdout_split_fields(",".join(holdout_clips or ()), float(holdout_buffer_m))
 
     def _write_epoch_ckpt(scored: Mapping[str, Any]) -> dict[str, Any] | None:
         """Save the weights behind this val row (create-only). A refusal is logged; training goes on."""
@@ -3443,6 +3495,7 @@ def train_directory(
             "mask_events": bool(mask_events),
             "holdout_blocks": int(holdout_blocks),
             "holdout_cells": bool(holdout_cells),
+            **split_provenance,
             "lr": float(holder.get("lr", lr)),
             "batch": int(batch),
             "exact_epochs": exact_n,
@@ -3481,6 +3534,7 @@ def train_directory(
             recommended=recommended,
             pause_dir=pause_dir,
             exact_epochs=exact_n,
+            split_fields=split_provenance,
         )
         view.mark_paused(payload)
         if not _wait_for_start(view):
@@ -3523,7 +3577,10 @@ def train_directory(
             filter_stats: dict[str, Any] = {}
             plan_steps = epoch_windows(
                 (
-                    pass_plan(rows, chunk_len, stride, blocks=int(holdout_blocks), cells=cell_spec)
+                    clip_holdout_plan(rows, chunk_len, stride, holdout_clips, float(holdout_buffer_m),
+                                      roots=strip_roots, split=clip_split)
+                    if clip_split is not None
+                    else pass_plan(rows, chunk_len, stride, blocks=int(holdout_blocks), cells=cell_spec)
                     if (cell_spec is not None or not source_meta.get("multi"))
                     else combined_pass_plan(rows, length=chunk_len, stride=stride, blocks=int(holdout_blocks), holdout_key=source_meta.get("holdout_key"))
                 ),
@@ -4207,6 +4264,11 @@ def train_directory(
             refused = exact_epochs_resume_refusal(existing, exact_n)
             if refused:
                 raise ExactEpochsMismatch(refused)
+            from python.train.checkpoint import holdout_split_resume_refusal
+
+            refused = holdout_split_resume_refusal(existing, ",".join(holdout_clips or ()), float(holdout_buffer_m))
+            if refused:
+                raise ExactEpochsMismatch(refused)
             if existing is not None:
                 fields = resume_fields(existing)
                 rate = resume_learning_rate(lr, fields.get("lr"))
@@ -4376,6 +4438,11 @@ def heads_for_run(text: str | None, roots: Any = None) -> tuple[str, ...]:
     return resolve_train_heads(text, curb_palette_for_training(roots))
 
 
+def holdout_clips_from_args(args: Any) -> tuple[str, ...]:
+    """``--holdout-clips`` as a tuple of clip names (empty: the #187 split, everywhere)."""
+    return tuple(c.strip() for c in str(getattr(args, "holdout_clips", "") or "").split(",") if c.strip())
+
+
 def _ssl_train_rows_and_reader(
     args: Any, strip_roots: Any, holdout_root: Path, cam_names: Any
 ) -> tuple[list[dict[str, Any]], Any]:
@@ -4391,10 +4458,13 @@ def _ssl_train_rows_and_reader(
     for one in strip_roots:
         refuse_lossy(one)
     state_rows, source_meta = load_multi_source_rows(strip_roots, holdout_source=holdout_root)
+    clips = holdout_clips_from_args(args)
+    clip_kw = {"holdout_clips": clips, "buffer_m": float(args.holdout_buffer_m)} if clips else {}
     train_rows = ssl_rows_from_split(
         state_rows,
         source_meta,
         holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
+        **clip_kw,
     )
 
     def _ssl_image(row):
@@ -4577,6 +4647,8 @@ def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[s
         holdout_cells=bool(args.holdout_cells),
         holdout_cells_file=Path(args.holdout_cells_file) if args.holdout_cells_file else None,
         holdout_seed=int(args.holdout_seed),
+        holdout_clips=holdout_clips_from_args(args) or None,
+        holdout_buffer_m=float(getattr(args, "holdout_buffer_m", 10.0)),
         seed=int(args.seed),
         conf_weight=float(args.conf_weight),
         ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
@@ -4706,8 +4778,10 @@ def _run_trainer2_recipe(
             raise RecipeRefused(f"--export {Path(export_path).name} already exists; the recipe export is create-only")
         if not any(sid != "0" for sid in live):
             raise RecipeRefused("--export needs a supervised stage to run (stage 0 is SSL only; it writes no checkpoint)")
+    clips = holdout_clips_from_args(args)
+    clip_kw = {"holdout_clips": clips, "buffer_m": float(args.holdout_buffer_m)} if clips else {}
     train_rows, hold_rows = legacy_split_rows(
-        strip_roots, holdout_root, holdout_blocks=resolve_holdout_blocks(args.holdout_blocks)
+        strip_roots, holdout_root, holdout_blocks=resolve_holdout_blocks(args.holdout_blocks), **clip_kw
     )
     if "2b" in live:
         # Before SSL / stage 1 / stage 2 train for hours: can this split's holdout score stage 2b at all?
@@ -4722,6 +4796,7 @@ def _run_trainer2_recipe(
     wrote = ensure_recipe_manifest(
         getattr(args, "ckpt_dir", None), strip_roots=strip_roots, holdout_root=holdout_root,
         holdout_blocks=resolve_holdout_blocks(args.holdout_blocks), seed=int(args.seed), ssl_pretrain=ssl_on,
+        **clip_kw,
     )
     print(f"[GVD] recipe trainer2: run manifest {'pre-registered now' if wrote else 'found in --ckpt-dir'}", flush=True)
     run = require_recipe_manifest(
@@ -4846,6 +4921,17 @@ def main(argv: list[str] | None = None) -> None:
     except ValueError as exc:
         print(f"[GVD] scene train: {exc}")
         sys.exit(2)
+    holdout_clips = holdout_clips_from_args(args)
+    if holdout_clips:
+        from python.train.holdout_split import check_holdout_roots
+
+        try:
+            if not float(args.holdout_buffer_m) >= 0.0:
+                raise ValueError(f"--holdout-buffer-m must be >= 0, got {args.holdout_buffer_m}")
+            check_holdout_roots(strip_roots, holdout_clips)
+        except ValueError as exc:
+            print(f"[GVD] scene train: {exc}", flush=True)
+            sys.exit(2)
     try:
         head_names = heads_for_run(args.heads, strip_roots)
     except ValueError as exc:
@@ -4953,6 +5039,12 @@ def main(argv: list[str] | None = None) -> None:
             if refused:
                 print(f"[GVD] scene train: {refused}", flush=True)
                 sys.exit(2)
+            from python.train.checkpoint import holdout_split_resume_refusal
+
+            refused = holdout_split_resume_refusal(saved, ",".join(holdout_clips), float(args.holdout_buffer_m))
+            if refused:
+                print(f"[GVD] scene train: {refused}", flush=True)
+                sys.exit(2)
         if bool(getattr(args, "exp_distill_feats", False)):
             from python.train.exp_distill import (
                 DistillError,
@@ -4990,7 +5082,13 @@ def main(argv: list[str] | None = None) -> None:
                     state_rows,
                     source_meta,
                     holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
+                    holdout_clips=holdout_clips or None,
+                    buffer_m=float(args.holdout_buffer_m),
+                    report_dir=cache_dir if holdout_clips else None,
                 )
+                if holdout_clips and not train_rows:
+                    print("[GVD] exp-distill-feats: the holdout split leaves no train rows (see holdout_split_report.json)", flush=True)
+                    sys.exit(2)
                 written = build_feat_cache(
                     cache_dir,
                     train_rows,
@@ -5146,6 +5244,8 @@ def main(argv: list[str] | None = None) -> None:
                 holdout_cells=bool(args.holdout_cells),
                 holdout_cells_file=Path(args.holdout_cells_file) if args.holdout_cells_file else None,
                 holdout_seed=int(args.holdout_seed),
+                holdout_clips=holdout_clips or None,
+                holdout_buffer_m=float(args.holdout_buffer_m),
                 seed=int(args.seed),
                 conf_weight=float(args.conf_weight),
                 ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),

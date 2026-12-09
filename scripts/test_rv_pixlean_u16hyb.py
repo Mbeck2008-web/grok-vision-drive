@@ -430,5 +430,144 @@ for v, exp_n, exp_depth in ((1000000.0, 4, [1000000.0] * 4), (6026367.0, 4, [602
           sum(stored) == exp_n and got_depth == exp_depth and o["pts"].shape[0] == exp_n,
           f"stored={sum(stored)} depth={got_depth if got_depth is not None else 'MISSING'}")
 
+# ---------------- R: storage-range edges, refusal guards, output dtypes, dead helpers (Skeptic REWORK 7.0 @ 92a70b6, Fix 1-5) ----------------
+# Hard-coded centimetre literals only (no codec constant, helper or formula is used to build an expectation). Each frame is 2x8 = 16 kept
+# pixels at z = 5 m (clear of the ego body): the edge depths come first in raster order, the rest are 20 m filler. kept/8 = 2, so the
+# hybrid switch to u24cm needs 3 escapes (3*8 = 24 > 16) and 2 escapes (16 > 16 is False) stay u16esc.
+#   u16 field max 65535 cm = 655.35 m | first escape 65536 cm = 655.36 m | u24 max 16,777,215 cm = 167,772.15 m | 2^24 cm = 167,772.16 m
+def r_run(rid, edge):
+    d = np.full((2, 8), 20.0)
+    d.ravel()[:len(edge)] = edge
+    try:
+        fr = F.SourceFrame(cam=o_cam("main", 1000.0, 8, 2), rgb=np.zeros((2, 8, 3), np.uint8), depth_m=d, keep_mask=None, stride=1, labels=None)
+        b = HY.encode([("main", fr, None)])
+        o = HY.decode(b)
+        cb = b["cams"]["main"]
+        return cb, o
+    except Exception as ex:
+        check(f"{rid}: unexpected exception in encode/decode: {type(ex).__name__}: {ex}", False)
+        return None, None
+
+def r_cm(o, n):
+    """decoded depth of the first n pixels as integer cm (rint of the decoder's f64 metres * 100)"""
+    return np.rint(o["depth"][:n] * 100.0).astype(np.int64).tolist()
+
+def r_mode(cb):
+    return int(cb["mode"][0])
+
+# R1: u16 field / escape edge. 327.68 m = 2^15 cm is the int16 sign edge; 655.35 m = 65535 cm is the last u16 value.
+cb, o = r_run("R1", [327.67, 327.68, 655.34, 655.35, 655.36, 655.37])
+if cb is not None:
+    check("R1 u16 edge: mode u16esc (2 escapes * 8 = 16 is not > 16 kept)", r_mode(cb) == 0, f"mode={r_mode(cb)}")
+    check("R1 u16 edge: stored depth dtype is uint16", cb["depth"].dtype == np.uint16, f"dtype={cb['depth'].dtype}")
+    check("R1 u16 edge: stored u16 field [32767, 32768, 65534, 65535, 65535, 65535] (escapes clamp to 65535)",
+          cb["depth"][:6].tolist() == [32767, 32768, 65534, 65535, 65535, 65535], f"{cb['depth'][:6].tolist()}")
+    check("R1 u16 edge: escapes are exactly pixels 4,5 = 65536, 65537 cm (65535 cm is NOT an escape), uint32 idx and val",
+          cb["esc_idx"].tolist() == [4, 5] and cb["esc_val"].tolist() == [65536, 65537]
+          and cb["esc_idx"].dtype == np.uint32 and cb["esc_val"].dtype == np.uint32, f"idx={cb['esc_idx'].tolist()} val={cb['esc_val'].tolist()}")
+    check("R1 u16 edge: decoded depth cm == [32767, 32768, 65534, 65535, 65536, 65537] exactly",
+          r_cm(o, 6) == [32767, 32768, 65534, 65535, 65536, 65537], f"{r_cm(o, 6)}")
+    check("R1 u16 edge: decoded depth never negative and f64", bool((o["depth"] > 0).all()) and o["depth"].dtype == np.float64)
+
+# R1b: exactly 65535 cm (655.35 m) x3: NOT escapes, so no escape list and no hybrid switch (3*8 > 16 would flip it if they counted)
+cb, o = r_run("R1b", [655.35, 655.35, 655.35])
+if cb is not None:
+    check("R1b three depths at exactly 65535 cm: mode u16esc, empty escape list",
+          r_mode(cb) == 0 and cb["esc_idx"].size == 0 and cb["esc_val"].size == 0, f"mode={r_mode(cb)} esc={cb['esc_idx'].tolist()}")
+    check("R1b three depths at exactly 65535 cm: stored u16 [65535]*3 and decoded exactly 65535 cm",
+          cb["depth"][:3].tolist() == [65535] * 3 and r_cm(o, 3) == [65535] * 3, f"{cb['depth'][:3].tolist()} {r_cm(o, 3)}")
+
+# R1c: exactly 65536 cm (655.36 m) x3: three escapes -> hybrid switch to u24cm, exact decode
+cb, o = r_run("R1c", [655.36, 655.36, 655.36])
+if cb is not None:
+    check("R1c three depths at exactly 65536 cm: mode u24cm (3 escapes * 8 = 24 > 16), 3-byte depth field",
+          r_mode(cb) == 1 and cb["depth"].shape == (16, 3) and cb["depth"].dtype == np.uint8, f"mode={r_mode(cb)} shape={cb['depth'].shape}")
+    check("R1c three depths at exactly 65536 cm: u24 bytes [0, 0, 1] little-endian and decoded exactly 65536 cm",
+          cb["depth"][:3].tolist() == [[0, 0, 1]] * 3 and r_cm(o, 3) == [65536] * 3, f"{cb['depth'][:3].tolist()} {r_cm(o, 3)}")
+
+# R1d: one escape at exactly 65536 cm in u16esc mode must not wrap to 0 in the u16 field
+cb, o = r_run("R1d", [655.36])
+if cb is not None:
+    check("R1d single 65536 cm: u16esc, escape [0] -> 65536, decoded exactly 65536 cm (no wrap to 0)",
+          r_mode(cb) == 0 and cb["esc_idx"].tolist() == [0] and cb["esc_val"].tolist() == [65536] and r_cm(o, 1) == [65536],
+          f"mode={r_mode(cb)} esc={cb['esc_idx'].tolist()}/{cb['esc_val'].tolist()} dec={r_cm(o, 1)}")
+
+# R2: u24 range edge. max exactly 2^24-1 cm = 167,772.15 m must stay u24cm and decode exactly
+cb, o = r_run("R2", [167772.15, 167772.15, 167772.15])
+if cb is not None:
+    check("R2 three depths at exactly 16,777,215 cm: mode u24cm (stays u24 at its last value, no refusal)", r_mode(cb) == 1, f"mode={r_mode(cb)}")
+    check("R2 three depths at exactly 16,777,215 cm: u24 bytes [255, 255, 255] and decoded exactly 16777215 cm",
+          cb["depth"][:3].tolist() == [[255, 255, 255]] * 3 and r_cm(o, 3) == [16777215] * 3, f"{cb['depth'][:3].tolist()} {r_cm(o, 3)}")
+
+# R2b: 2^24 cm = 167,772.16 m x3 cannot be u24: must fall back to u16esc with u32 escapes (no wrap to 0, no raise)
+cb, o = r_run("R2b", [167772.16, 167772.16, 167772.16])
+if cb is not None:
+    check("R2b three depths at exactly 16,777,216 cm: falls back to u16esc with escapes [16777216]*3",
+          r_mode(cb) == 0 and cb["esc_idx"].tolist() == [0, 1, 2] and cb["esc_val"].tolist() == [16777216] * 3,
+          f"mode={r_mode(cb)} esc={cb['esc_idx'].tolist()}/{cb['esc_val'].tolist()}")
+    check("R2b three depths at exactly 16,777,216 cm: decoded exactly 16777216 cm (not 0)", r_cm(o, 3) == [16777216] * 3, f"{r_cm(o, 3)}")
+
+# R2c: one value past the u24 range among u24-range values: the whole camera-frame falls back to u16esc
+cb, o = r_run("R2c", [167772.15, 167772.15, 167772.16])
+if cb is not None:
+    check("R2c depths 16777215, 16777215, 16777216 cm: u16esc, escapes [16777215, 16777215, 16777216], exact decode",
+          r_mode(cb) == 0 and cb["esc_val"].tolist() == [16777215, 16777215, 16777216] and r_cm(o, 3) == [16777215, 16777215, 16777216],
+          f"mode={r_mode(cb)} esc={cb['esc_val'].tolist()} dec={r_cm(o, 3)}")
+
+# R3: refusal guards (literal exception types and messages)
+def r_raises(exc, fn):
+    try:
+        fn()
+    except exc as ex:
+        return ex
+    except Exception as ex:
+        return ("wrong", type(ex).__name__)
+    return None
+
+fr2 = F.SourceFrame(cam=o_cam("main", 1000.0, 8, 2), rgb=np.zeros((2, 8, 3), np.uint8), depth_m=np.full((2, 8), 20.0), keep_mask=None, stride=2, labels=None)
+ex = r_raises(ValueError, lambda: HY.encode([("main", fr2, None)]))
+check("R3 encode with stride=2 raises ValueError('stride must be 1 ...')", isinstance(ex, ValueError) and str(ex).startswith("stride must be 1"), f"got {ex!r}")
+ex = r_raises(ValueError, lambda: HY.reference([("main", fr2, None)]))
+check("R3 reference with stride=2 raises ValueError('stride must be 1 ...')", isinstance(ex, ValueError) and str(ex).startswith("stride must be 1"), f"got {ex!r}")
+ex = r_raises(HY.UnstorableDepth, lambda: HY._enc_depth_q("u16esc", np.array([4294967296], np.int64)))
+check("R3 _enc_depth_q(u16esc, [2^32 cm]) raises UnstorableDepth (u32-cm escape cannot hold it)", isinstance(ex, HY.UnstorableDepth), f"got {ex!r}")
+ex = r_raises(HY.UnstorableDepth, lambda: HY._enc_depth_q("u24cm", np.array([16777216], np.int64)))
+check("R3 _enc_depth_q(u24cm, [2^24 cm]) raises UnstorableDepth", isinstance(ex, HY.UnstorableDepth), f"got {ex!r}")
+r = HY._enc_depth_q("u16esc", np.array([1, 4294967295], np.int64))
+check("R3 _enc_depth_q(u16esc, [1, 2^32-1 cm]) accepts the u32 max: u16 [1, 65535], escape [1] -> 4294967295",
+      r["depth"].tolist() == [1, 65535] and r["esc_idx"].tolist() == [1] and r["esc_val"].tolist() == [4294967295], f"{r}")
+r = HY._enc_depth_q("u24cm", np.array([16777215, 1], np.int64))
+check("R3 _enc_depth_q(u24cm, [2^24-1, 1]) accepts the u24 max: bytes [[255,255,255],[1,0,0]]",
+      r["depth"].tolist() == [[255, 255, 255], [1, 0, 0]], f"{r}")
+ex = r_raises(ValueError, lambda: HY._enc_depth_q("bogus", np.array([1], np.int64)))
+check("R3 _enc_depth_q(unknown codec) raises ValueError", isinstance(ex, ValueError), f"got {ex!r}")
+
+# R4: output dtype contract of encode / decode / reference (non-empty, multi-camera, and empty)
+r_items = [("main", F.SourceFrame(cam=o_cam("main", 1000.0, 8, 2), rgb=np.zeros((2, 8, 3), np.uint8), depth_m=np.full((2, 8), 20.0), keep_mask=None, stride=1, labels=None), None),
+           ("wide", F.SourceFrame(cam=o_cam("wide", 92.0, 8, 2), rgb=np.zeros((2, 8, 3), np.uint8), depth_m=np.full((2, 8), 20.0), keep_mask=None, stride=1, labels=None), None)]
+rb = HY.encode(r_items)
+for what, o in (("decode", HY.decode(rb)), ("reference", HY.reference(r_items))):
+    check(f"R4 {what} non-empty dtypes: pts f64, cols u8, foot f64, labels u8, cam_index i8, depth f64",
+          (o["pts"].dtype, o["cols"].dtype, o["foot"].dtype, o["labels"].dtype, o["cam_index"].dtype, o["depth"].dtype)
+          == (np.float64, np.uint8, np.float64, np.uint8, np.int8, np.float64),
+          f"{[str(o[k].dtype) for k in DOC_KEYS]}")
+    check(f"R4 {what} non-empty: two cameras, 32 points, cam_index has both values",
+          o["pts"].shape == (32, 3) and sorted(set(o["cam_index"].tolist())) == sorted(HY.ORDER[c] for c in ("main", "wide")), f"{o['pts'].shape}")
+for label, it in (("encode([])", []), ("all-NaN frame", [("main", frame5(np.full((h, w), np.nan)), None)])):
+    b = HY.encode(it)
+    for what, o in (("decode", HY.decode(b)), ("reference", HY.reference(it))):
+        check(f"R4 {what} empty ({label}): shapes pts (0,3) cols (0,3) foot (0,) labels (0,) cam_index (0,) depth (0,)",
+              (o["pts"].shape, o["cols"].shape, o["foot"].shape, o["labels"].shape, o["cam_index"].shape, o["depth"].shape)
+              == ((0, 3), (0, 3), (0,), (0,), (0,), (0,)), f"{[o[k].shape for k in DOC_KEYS]}")
+        check(f"R4 {what} empty ({label}): dtypes pts f64, cols u8, foot f64, labels u8, cam_index i8, depth f64",
+              (o["pts"].dtype, o["cols"].dtype, o["foot"].dtype, o["labels"].dtype, o["cam_index"].dtype, o["depth"].dtype)
+              == (np.float64, np.uint8, np.float64, np.uint8, np.int8, np.float64),
+              f"{[str(o[k].dtype) for k in DOC_KEYS]}")
+
+# R5: the module ships no dead helpers (Skeptic Nit 5). _esc_count / quantize_depth_m / decoded_depth_cm / blob_nbytes had no
+# production caller; the tests derive escape counts from their own constructed inputs instead of the codec's own helper.
+for name in ("blob_nbytes", "quantize_depth_m", "decoded_depth_cm", "_esc_count"):
+    check(f"R5 dead helper '{name}' is not shipped in the module", not hasattr(HY, name))
+
 print(f"\nchecks {len(res)}, fails {sum(not r for r in res)}")
 sys.exit(1 if not all(res) else 0)

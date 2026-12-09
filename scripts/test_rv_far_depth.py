@@ -431,7 +431,7 @@ def _chase_pts(chase, rows, cols, depth: float):
     rot = chase.rotation_matrix()
     v, u = np.meshgrid(np.asarray(rows), np.asarray(cols), indexing="ij")
     xn, yn = (u.ravel() + 0.5 - chase.cx) / chase.fx, -(v.ravel() + 0.5 - chase.cy) / chase.fy
-    dirs = xn[:, None] * rot[:, 0][None] + yn[:, None] * rot[:, 1][None] + rot[:, 2][None]
+    dirs = xn[:, None] * rot[0][None] + yn[:, None] * rot[1][None] + rot[2][None]  # camera -> world is rot.T (rotation_matrix is world -> camera)
     return np.asarray(chase.pos)[None] + depth * dirs
 
 

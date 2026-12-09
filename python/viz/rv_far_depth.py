@@ -61,6 +61,7 @@ __all__ = [
     "GROUND_MARGIN",
     "HEAD_FAR_CLASS_M",
     "LEGACY_FAR_M",
+    "close_backdrop",
     "depth_cap_m",
     "far_to_cap",
     "ground_range_cap",
@@ -316,14 +317,86 @@ def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, 
     return a.astype(np.float32)
 
 
+BACKDROP_SMOOTH_PX: int = 31  # horizontal smoothing of the backdrop colours (no vertical streaks)
+BACKDROP_TERRAIN_PX: int = 4  # the far ring colour = the first this-many terrain px below a gap
+
+
+def close_backdrop(sc, chase: CameraPose, *, dome_m: float = SKY_DOME_M):
+    """Close the empty band between the sky dome and the terrain below it (v3), without inventing ground.
+
+    (1) In every image column, an empty run whose nearest observed pixel above is dome and below is terrain (not dome) is filled with a
+    vertical blend dome colour -> the far ring's colour (mean of the first BACKDROP_TERRAIN_PX terrain px below), smoothed along x.
+    (2) The remaining empty pixels above the horizon (rays that point up) are sky: filled with the row's dome colour (interpolated
+    along the row, nearest row if the row has none). Nothing is filled below the horizon unless terrain bounds it below, so the
+    foreground / unseen ground stays empty. Filled pixels get depth ``dome_m`` (backdrop) and are marked observed."""
+    obs = np.asarray(sc.observed, bool)
+    H, W = obs.shape
+    dep = np.asarray(sc.depth_m)
+    dome = obs & (dep >= 0.9 * dome_m)
+    if not dome.any():
+        return sc
+    terr = obs & ~dome
+    rgbf = np.asarray(sc.rgb, np.float64)
+    out = rgbf.copy()
+    fill = np.zeros((H, W), bool)
+    # (1) dome -> terrain gaps, per column
+    for x in np.nonzero(dome.any(axis=0) & terr.any(axis=0))[0]:
+        idx = np.flatnonzero(obs[:, x])
+        for g in np.flatnonzero(np.diff(idx) > 1):
+            y0, y1 = int(idx[g]), int(idx[g + 1])
+            if not (dome[y0, x] and terr[y1, x]):
+                continue
+            below = np.nonzero(terr[y1:y1 + BACKDROP_TERRAIN_PX, x])[0]
+            bot = rgbf[y1 + below, x].mean(axis=0)
+            t = (np.arange(y0 + 1, y1) - y0) / float(y1 - y0)
+            out[y0 + 1:y1, x] = (1.0 - t)[:, None] * rgbf[y0, x][None] + t[:, None] * bot[None]
+            fill[y0 + 1:y1, x] = True
+    if fill.any():  # smooth the fill along x (box filter over filled pixels only), so per-column terrain colours leave no streaks
+        k = BACKDROP_SMOOTH_PX // 2
+        wgt = np.pad(fill.astype(np.float64), ((0, 0), (k + 1, k)))
+        cw = np.cumsum(wgt, axis=1)
+        sw = cw[:, 2 * k + 1:] - cw[:, :W]
+        for c in range(3):
+            vv = np.pad(np.where(fill, out[..., c], 0.0), ((0, 0), (k + 1, k)))
+            cv = np.cumsum(vv, axis=1)
+            sv = cv[:, 2 * k + 1:] - cv[:, :W]
+            out[..., c] = np.where(fill & (sw > 0), sv / np.maximum(sw, 1e-9), out[..., c])
+    # (2) empty pixels above the horizon are sky
+    rot = chase.rotation_matrix()
+    xn = (np.arange(W) + 0.5 - chase.cx) / chase.fx
+    yn = -(np.arange(H) + 0.5 - chase.cy) / chase.fy
+    up = (xn[None, :] * rot[0, 2] + yn[:, None] * rot[1, 2] + rot[2, 2]) >= 0.0  # world-z of the pixel ray (as ground_range_cap): above the horizon
+    rows = np.nonzero(dome.any(axis=1))[0]
+    if rows.size:
+        xs = np.arange(W)
+        sky_row = np.zeros((H, W, 3), np.float64)
+        for y in rows:
+            dx = np.nonzero(dome[y])[0]
+            for c in range(3):
+                sky_row[y, :, c] = np.interp(xs, dx, rgbf[y, dx, c])
+        have = np.zeros(H, bool)
+        have[rows] = True
+        near_row = rows[np.abs(np.arange(H)[:, None] - rows[None, :]).argmin(axis=1)]
+        want = ~obs & ~fill & up
+        for y in np.nonzero(want.any(axis=1))[0]:
+            src = int(near_row[y])
+            m = want[y]
+            out[y, m] = sky_row[src, m]
+            fill[y, m] = True
+    nd = np.where(fill, np.float32(dome_m), dep).astype(dep.dtype)
+    return _F.SplatRender(np.clip(np.rint(out), 0, 255).astype(np.uint8), nd, obs | fill, sc.label, sc.point_count, sc.height_m)
+
+
 FADE_LEVELS: int = 12  # alpha is quantised to this many layers for the composite
 
 
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
-               fade: bool = True, limit_foot: bool = True):
+               fade: bool = True, limit_foot: bool = True, close_gaps: bool = True):
     """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
     (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
-    is behind them (never over something nearer). Returns a SplatRender (labels / height from the opaque layer)."""
+    is behind them (never over something nearer). ``close_gaps`` (v3): empty pixels between the sky dome and the terrain below it, and
+    empty pixels above the horizon, are filled with a backdrop at dome depth (``close_backdrop``). Returns a SplatRender (labels /
+    height from the opaque layer)."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
     foot = np.asarray(foot, np.float64)
@@ -333,6 +406,8 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     alpha = occluder_alpha(pts, chase) if fade else np.ones(len(pts), np.float32)
     solid = alpha >= 0.999
     base = _F.render_splats(pts[solid], cols[solid], foot[solid], chase, labels=None if labels is None else np.asarray(labels)[solid])
+    if close_gaps:
+        base = close_backdrop(base, chase)
     if solid.all():
         return base
     rgb = base.rgb.astype(np.float64)

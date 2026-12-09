@@ -1198,6 +1198,25 @@ def check_segment_range_tolerance_bound() -> None:
     print("  segment-range tolerance <= 1e-9 m: points >= 5e-9 m past a free road end stay off-road")
 
 
+def check_flip_reverses_oneway_lanes_low_evidence() -> None:
+    """LOW-EVIDENCE (4 roads, 10 traffic samples): on a one-way road with flipDirection=1 every lane
+    runs AGAINST node order; with flipDirection=0 it runs along it.
+
+    Evidence for flip=1 is thin: recorded traffic on flip=1 one-way roads is 7 of 10 samples against
+    node order on 4 roads (roads 164, 213, 1217 against: 7 samples; road 220 at cos +0.56, i.e. oblique,
+    along: 3 samples); the logged ego adds 5 oblique samples on a 5th road. flip=0 is well supported
+    (99.7% of 3,923 traffic samples along). This test pins the rule as implemented; it does not
+    establish it. See research/argus-oneway/flip1_evidence.log."""
+    for ll, lr in ((0, 1), (1, 0), (1, 1), (2, 1), (3, 0)):
+        for flip, want in ((False, 0.0), (True, math.pi)):
+            r = S.RoadIndex([S.road_from_centerline([(x, 0.0, 0.0) for x in np.linspace(-50, 350, 41)], 4.0,
+                                                     lanes_left=ll, lanes_right=lr, one_way=True, flip=flip)])
+            q = r.query(np.array([[10.0, -2.0], [10.0, 2.0], [10.0, 0.0]]), np.zeros(3))
+            assert np.allclose(np.abs(_wrap_np(q["lane_head"] - want)), 0.0, atol=1e-12), (ll, lr, flip, q["lane_head"])
+            assert q["on_road"].all()
+    print("  LOW-EVIDENCE: flipDirection=1 reverses every one-way lane (pinned rule, 4 roads / 10 samples)")
+
+
 def main() -> int:
     t = time.perf_counter()
     check_actions()
@@ -1228,6 +1247,7 @@ def main() -> int:
     check_node_cross_section_gap()
     check_oneway_real_traffic()
     check_segment_range_tolerance_bound()
+    check_flip_reverses_oneway_lanes_low_evidence()
     print(f"test_raster_sim: OK ({time.perf_counter() - t:.1f}s)")
     return 0
 

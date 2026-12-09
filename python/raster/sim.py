@@ -309,7 +309,11 @@ class RoadIndex:
         zr = self.za[c] + tc * (self.zb[c] - self.za[c])
         dz = np.abs(z[:, None] - zr)
         wm = self.width_margin
-        rect = (t >= 0.0) & (t <= 1.0) & (np.abs(d) <= hw + wm)
+        # SEG_RANGE_TOL_M: two collinear segments meeting at a node can both miss a point on the
+        # node's cross-section by ~1e-16 (one t = 1 + 2e-16, the next t = -4e-17). Widen each
+        # segment's along-range by <= 1e-9 m (in metres, so independent of segment length); a point
+        # more than 1e-9 m past a free road end stays off-road.
+        rect = (along >= -SEG_RANGE_TOL_M) & (along <= ln + SEG_RANGE_TOL_M) & (np.abs(d) <= hw + wm)
         da = np.hypot(rel[..., 0], rel[..., 1])
         # outer wedge of a bend: before this segment, past the previous one, within the joint width
         up = self.u_prev[c]
@@ -360,6 +364,7 @@ class RoadIndex:
 
 
 LANE_TIE_TOL_M = 1e-5  # distance to a lane boundary that still counts as "on" it (float noise only)
+SEG_RANGE_TOL_M = 1e-9  # along-road slack of the segment range test (metres)
 
 
 # --------------------------------------------------------------------------- traffic replay

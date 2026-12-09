@@ -77,14 +77,15 @@ The `state` dict that `render_stage` already takes: `road_edges`/`edges`, `lanes
 
 ## Acceptance criteria
 
-1. With the flag off, `Cam()` has eye (0, -16.5, 5.4), and six pinned `project` results equal what main gives. A stub-state render matches a frame drawn by main (`4661094`) to a mean of 0.05 levels.
+1. With the flag off, `Cam()` has eye (0, -16.5, 5.4), and six pinned `project` results equal what main gives. A stub-state render matches a frame drawn by main (`4661094`): no pixel is more than 24 levels off, mean difference at most 0.02 (it is byte-identical on the box).
 2. With `chase_far` on, the stub render is 1280x800 uint8, identical on two runs, and differs from default on more than 5% of pixels. Rows 30 to 90 stay void.
 3. Ribbon points at y = 6 to 40 m project inside the frame, below the horizon row, with v falling as y grows, between the projected road edges, and at least 70% of them land on blue pixels in the render.
 4. Ego bbox center column is the frame center within 1.5 px, the bbox is at least 8 px and at most 8% of the frame width wide, in the lower part of the frame, and red tail-light pixels sit on it.
 5. Ego footprint is strictly decreasing for B = 18, 26, 36, 46, 64, 90 m, and under 15% of the default camera's footprint at B = 46.
 6. Speed text: 14 m/s gives `31`, missing or NaN gives `--`, and bright pixels appear top-left only in chase mode.
 7. `--chase-far` defaults off; with it on, the stage view is selected.
-8. Related offline tests still pass: `test_viz_fsd_ribbon`, `test_gvd_viz_stage`, `test_rv_contract`, `test_debug_opts`.
+8. The road fill appears only when `road_edges` has both a left and a right polyline, and stays between them.
+9. Related offline tests still pass: `test_viz_fsd_ribbon`, `test_gvd_viz_stage`, `test_rv_contract`, `test_debug_opts`.
 
 ## Verify
 

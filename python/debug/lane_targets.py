@@ -279,15 +279,19 @@ def time_holdout(rows: list[Mapping[str, Any]], fraction: float = 0.2) -> tuple[
     """Last ``fraction`` of the time span, not a shuffled suffix.
 
     Rows should already be in time order. A single timestamp stays in train.
+    A row whose ``t`` is missing, unparseable, NaN or +/-inf has no known time:
+    it stays in train (never in the holdout) and does not move the cut, so every
+    row lands in exactly one side.
     """
     if not rows:
         return [], []
     times = []
     for row in rows:
         try:
-            times.append(float(row.get("t")))  # type: ignore[arg-type]
+            t = float(row.get("t"))  # type: ignore[arg-type]
         except (TypeError, ValueError):
-            times.append(None)
+            t = None
+        times.append(t if t is not None and math.isfinite(t) else None)
     finite = [t for t in times if t is not None]
     if len(finite) < 2:
         return list(rows), []
@@ -300,11 +304,33 @@ def time_holdout(rows: list[Mapping[str, Any]], fraction: float = 0.2) -> tuple[
     return train, hold
 
 
+# Above this magnitude the sums of squares can leave float range (1e154 squared is 1e308).
+# Inputs that large are scored on a rescaled copy; ordinary metres never take that path.
+_HUGE = 1e100
+
+
 def score_centers(pred: Any, truth: Any) -> dict[str, float | int | None]:
-    """Pearson r and RMS of a lane center against ground truth. No torch."""
+    """Pearson r and RMS of a lane center against ground truth. No torch.
+
+    Non-finite pairs are dropped. Finite but huge values (above 1e100) are
+    scored on a copy divided by their largest magnitude and the scale-carrying
+    outputs (rms, rms_mean, bias) multiplied back, so squaring cannot raise
+    OverflowError. r does not depend on scale.
+    """
     xs = [float(v) for v in np.asarray(pred, dtype=np.float64).reshape(-1)]
     ys = [float(v) for v in np.asarray(truth, dtype=np.float64).reshape(-1)]
     pairs = [(a, b) for a, b in zip(xs, ys) if math.isfinite(a) and math.isfinite(b)]
+    top = max((max(abs(a), abs(b)) for a, b in pairs), default=0.0)
+    if top <= _HUGE:
+        return _score_pairs(pairs)
+    out = _score_pairs([(a / top, b / top) for a, b in pairs])
+    for key in ("rms", "rms_mean", "bias"):
+        if out[key] is not None:
+            out[key] = out[key] * top
+    return out
+
+
+def _score_pairs(pairs: list[tuple[float, float]]) -> dict[str, float | int | None]:
     n = len(pairs)
     if n == 0:
         return {"n": 0, "r": None, "rms": None, "rms_mean": None, "bias": None}

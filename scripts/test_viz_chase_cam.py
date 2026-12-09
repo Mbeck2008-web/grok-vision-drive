@@ -12,6 +12,7 @@ Spec: docs/specs/viz_chase_cam.md. Every render here starts from the
 """
 from __future__ import annotations
 
+import copy
 import sys
 import tempfile
 from pathlib import Path
@@ -34,6 +35,22 @@ MAIN_PROJECTIONS = {
     (3.5, -5.0, 0.0): (936, 666),
 }
 
+# Every cv2.putText the default smoke frame makes on main 4661094: (text, origin, font scale).
+# Glyph pixels differ between cv2 builds (5.0.0 vs 5.1.0 move ~1100 px by more than 24 levels,
+# nothing else moves), so the golden compare masks the text boxes and pins this list instead.
+MAIN_TEXT_CALLS = [
+    ("LEAD", (627, 319), 0.45),
+    ("GVD", (12, 16), 0.45),
+    ("VISION", (52, 16), 0.4),
+    ("ON", (118, 16), 0.4),
+    ("chase 3/4", (1160, 16), 0.4),
+    ("lanes 6 stub \u00b7 edges pred \u00b7 2 signs", (12, 790), 0.38),
+]
+# Outside the text boxes the frame may only move by anti-aliasing noise.
+GOLDEN_MEAN_MAX = 0.05  # mean |d| over the frame, 0..255
+GOLDEN_BIG_PX_MAX = 120  # pixels more than 24 levels off (~0.01% of 1.02 Mpx)
+GOLDEN_BLOCK_MEAN_MAX = 2.5  # worst 16x16 block mean |d|: a dropped lane dash or a 2 px shift is above this
+
 
 def _render(chase: bool) -> np.ndarray:
     import cv2
@@ -48,6 +65,81 @@ def _render(chase: bool) -> np.ndarray:
         img = cv2.imread(str(out), cv2.IMREAD_COLOR)
     assert img is not None
     return img
+
+
+def _smoke_state() -> dict:
+    """The state ``smoke`` renders (stub lanes, edges, traffic, path), captured offline."""
+    import python.viz.stage as stage
+
+    got: dict = {}
+    real = stage.render_stage
+
+    def grab(st, *a, **k):
+        got["st"] = copy.deepcopy(st)
+        return real(st, *a, **k)
+
+    stage.render_stage = grab
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            stage.smoke(ui=stage.VizUI(), out=Path(td) / "f.png", write_bus=False)
+    finally:
+        stage.render_stage = real
+    return got["st"]
+
+
+def _render_state(st: dict, chase: bool = True) -> np.ndarray:
+    from python.viz.stage import VizUI, render_stage
+
+    ui = VizUI()
+    ui.chase_far = chase
+    ui.layers = {0}
+    ui.show_nerd = False
+    return render_stage(copy.deepcopy(st), ui=ui)
+
+
+def _render_with_text_calls(chase: bool = False) -> tuple[np.ndarray, list]:
+    """Default or chase smoke frame plus every putText (text, origin, scale) it made."""
+    import cv2
+
+    calls: list = []
+    real = cv2.putText
+
+    def rec(img, text, org, font, scale, *a, **k):
+        calls.append((text, (int(org[0]), int(org[1])), float(scale)))
+        return real(img, text, org, font, scale, *a, **k)
+
+    cv2.putText = rec
+    try:
+        img = _render(chase=chase)
+    finally:
+        cv2.putText = real
+    return img, calls
+
+
+def _text_mask(shape, calls) -> np.ndarray:
+    """True where a putText glyph may sit (box from getTextSize, padded). Heights follow the call."""
+    import cv2
+
+    m = np.zeros(shape[:2], dtype=bool)
+    for text, (x, y), scale in calls:
+        (w, h), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        m[max(0, y - h - 6) : y + base + 6, max(0, x - 6) : x + w + 6] = True
+    return m
+
+
+def frames_close(img: np.ndarray, ref: np.ndarray, ignore: np.ndarray | None = None) -> tuple[bool, str]:
+    """Version-tolerant frame compare: numpy only. ``ignore`` marks pixels to leave out (text boxes)."""
+    if img.shape != ref.shape:
+        return False, f"shape {img.shape} != {ref.shape}"
+    d = np.abs(img.astype(np.int16) - ref.astype(np.int16)).max(axis=2).astype(np.float64)
+    if ignore is not None:
+        d = np.where(ignore, 0.0, d)
+    h, w = d.shape
+    bh, bw = h // 16, w // 16
+    blocks = d[: bh * 16, : bw * 16].reshape(bh, 16, bw, 16).mean(axis=(1, 3))
+    mean, big, worst = float(d.mean()), int((d > 24).sum()), float(blocks.max())
+    ok = mean <= GOLDEN_MEAN_MAX and big <= GOLDEN_BIG_PX_MAX and worst <= GOLDEN_BLOCK_MEAN_MAX
+    return ok, f"mean={mean:.4f} (<= {GOLDEN_MEAN_MAX}), px>24={big} (<= {GOLDEN_BIG_PX_MAX}), worst 16px block={worst:.2f} (<= {GOLDEN_BLOCK_MEAN_MAX})"
 
 
 def _ego_bbox(cam) -> tuple[float, float, float, float]:
@@ -82,15 +174,60 @@ def check_default_render_matches_main() -> None:
 
     golden = cv2.imread(str(GOLDEN), cv2.IMREAD_COLOR)
     assert golden is not None, GOLDEN
-    img = _render(chase=False)
-    assert img.shape == golden.shape, (img.shape, golden.shape)
-    diff = cv2.absdiff(img, golden).max(axis=2)
-    bad = int((diff > 24).sum())
-    mean = float(diff.mean())
-    # Same cv2 draws the same bytes. A different cv2 build moves AA pixels by a few
-    # levels, never by 24. Any pixel that far off is a drawing change.
-    assert bad == 0 and mean <= 0.02, f"default frame drifted from main: {bad} px > 24 levels, mean={mean:.4f}"
-    print(f"default render vs main frame: mean |d|={mean:.4f}, px over 24 levels: {bad} OK")
+    img, calls = _render_with_text_calls(chase=False)
+    assert calls == MAIN_TEXT_CALLS, f"default frame text changed: {calls}"
+    ok, stats = frames_close(img, golden, _text_mask(img.shape, calls))
+    assert ok, f"default frame drifted from main outside the text boxes: {stats}"
+    print(f"default render vs main frame (text boxes masked, text calls pinned): {stats} OK")
+
+
+def check_golden_compare_is_not_meaningless() -> None:
+    """The tolerant compare takes version noise and still rejects a broken render."""
+    import cv2
+
+    golden = cv2.imread(str(GOLDEN), cv2.IMREAD_COLOR)
+    assert golden is not None, GOLDEN
+    mask = _text_mask(golden.shape, MAIN_TEXT_CALLS)
+    ok, _ = frames_close(golden, golden, mask)
+    assert ok, "a frame must match itself"
+    # Version noise: glyph pixels inside the text boxes move a lot; line AA moves a little.
+    noisy = golden.copy()
+    noisy[mask] = 255 - noisy[mask]
+    edge = cv2.Canny(cv2.cvtColor(golden, cv2.COLOR_BGR2GRAY), 40, 120) > 0
+    ys, xs = np.nonzero(edge & ~mask)
+    pick = np.arange(0, ys.size, 8)
+    noisy[ys[pick], xs[pick]] = np.clip(noisy[ys[pick], xs[pick]].astype(int) + 12, 0, 255).astype(np.uint8)
+    ok, stats = frames_close(noisy, golden, mask)
+    assert ok, f"text-glyph and edge anti-aliasing noise must pass: {stats}"
+    # Broken renders: each must fail.
+    bad: dict[str, np.ndarray] = {}
+    shifted = np.roll(golden, 2, axis=1)
+    bad["whole scene 2 px right"] = shifted
+    ground = golden[700, 20].copy()
+    cut = golden.copy()
+    cut[430:560, 700:712] = ground  # a lane line segment goes missing
+    bad["lane stroke missing"] = cut
+    tint = golden.copy().astype(int)
+    tint[300:800, :, 2] += 14  # road tone drifts
+    bad["tone +14 on the road"] = np.clip(tint, 0, 255).astype(np.uint8)
+    dim = golden.copy()
+    dim[445:535, 610:670] = ground  # the ego car goes missing
+    bad["ego car replaced"] = dim
+    wipe = golden.copy()
+    wipe[100:140, 20:330] = ground
+    bad["a box wiped"] = wipe
+    # One lane dash missing: tiny for the mean and the pixel count, so the block check has to see it.
+    gray = golden.astype(int).sum(axis=2)
+    ys, xs = np.nonzero(gray[450:760, 300:1000] > 330)
+    y0, x0 = int(ys[0]) + 450, int(xs[0]) + 300
+    dash = golden.copy()
+    dash[y0 - 6 : y0 + 7, x0 - 6 : x0 + 7] = ground
+    bad["one lane dash missing"] = dash
+    for name, frame in bad.items():
+        ok, stats = frames_close(frame, golden, mask)
+        assert not ok, f"compare is too loose: '{name}' passed ({stats})"
+    assert not frames_close(golden[:, :-1], golden, mask)[0]
+    print(f"golden compare: passes glyph + AA noise, rejects {len(bad)} broken frames OK")
 
 
 def check_chase_render_deterministic() -> None:
@@ -117,7 +254,9 @@ def check_ribbon_on_road_below_horizon() -> None:
     draw = resolve_draw_range({})
     cam = Cam(chase_far=True, ahead_m=draw.ahead_m, behind_m=draw.behind_m, fade_frac=draw.fade_frac)
     horizon_v = cam.project(0.0, cam.ahead_m, 0.0)[1]
-    img = _render(chase=True)
+    # No car in the ribbon here (the traffic pack has cars on the center line, and the ribbon
+    # ends at the first of them; check_ribbon_stops_at_lead_vehicle covers that).
+    img = _render_state(_lead_state([]))
     h, w = img.shape[:2]
     # smoke path_ego: x = 0.12 sin(i/14); stub road edges: x = +-9.25 + 0.9 sin(y/17).
     prev_v = None
@@ -134,8 +273,7 @@ def check_ribbon_on_road_below_horizon() -> None:
         ul = cam.project(-9.25 + 0.9 * math.sin(y / 17.0), y, 0.0)[0]
         ur = cam.project(9.25 + 0.9 * math.sin(y / 17.0), y, 0.0)[0]
         assert ul < u < ur, f"ribbon u={u} outside road edges [{ul}, {ur}] at y={y}"
-        patch = img[max(0, v - 2) : v + 3, max(0, u - 2) : u + 3].reshape(-1, 3).astype(int)
-        if int(((patch[:, 0] - patch[:, 2]) > 40).any()):
+        if _blue_at(img, cam, px, y):
             blue += 1
     assert blue >= int(0.7 * len(ys)), f"ribbon pixels are not blue at {len(ys) - blue} of {len(ys)} samples"
     print(f"ribbon: {len(ys)} samples below horizon v={horizon_v}, inside road edges, {blue} blue on the render OK")
@@ -208,6 +346,179 @@ def check_road_surface_needs_both_edges() -> None:
     print("road surface: filled between a left and right edge, not with none/one, not past the edge OK")
 
 
+def _far_cam(st: dict):
+    from python.viz.stage import Cam, resolve_draw_range
+
+    draw = resolve_draw_range(st)
+    return Cam(chase_far=True, ahead_m=draw.ahead_m, behind_m=draw.behind_m, fade_frac=draw.fade_frac)
+
+
+def _lane_line(x0: float, x1: float, y0: float = -10.0, y1: float = 120.0) -> list[dict]:
+    """A straight stub lane from (x0, y0) to (x1, y1), a point every 3 m."""
+    n = int((y1 - y0) // 3)
+    return [{"x": x0 + (x1 - x0) * i / n, "y": y0 + (y1 - y0) * i / n} for i in range(n + 1)]
+
+
+def check_lanes_stay_on_road() -> None:
+    import cv2
+
+    st = _smoke_state()
+    cam = _far_cam(st)
+    assert len(st["road_edges"]) == 2 and len(st["lanes_ext"]) == 6
+    extra = [
+        {"points": _lane_line(-13.0, -13.0), "kind": "stub", "side": "left", "style": "unknown", "index": -4},
+        {"points": _lane_line(13.0, 13.0), "kind": "stub", "side": "right", "style": "unknown", "index": 4},
+        # Starts on the road and runs off it: only the part inside the edges may be drawn.
+        {"points": _lane_line(5.35, 24.0, 0.0, 100.0), "kind": "stub", "side": "right", "style": "unknown", "index": 5},
+    ]
+    more = dict(st)
+    more["lanes_ext"] = list(st["lanes_ext"]) + extra
+    base, with_extra = _render_state(st), _render_state(more)
+    # Road region = polygon between the projected road edges, grown by 3 px for stroke width.
+    left = max(st["road_edges"], key=lambda e: -1 if e["side"] != "left" else len(e["points"]))
+    right = max(st["road_edges"], key=lambda e: -1 if e["side"] != "right" else len(e["points"]))
+    ring = [cam.project(p["x"], p["y"], 0.0) for p in left["points"] if p["y"] >= -2.0]
+    ring += [cam.project(p["x"], p["y"], 0.0) for p in reversed(right["points"]) if p["y"] >= -2.0]
+    road = np.zeros(base.shape[:2], np.uint8)
+    cv2.fillPoly(road, [np.array(ring, dtype=np.int32)], 255)
+    road = cv2.dilate(road, np.ones((7, 7), np.uint8)) > 0
+    changed = np.abs(base.astype(np.int16) - with_extra.astype(np.int16)).max(axis=2) > 0
+    changed[:24] = False  # header and bottom note are text; the bottom note counts lanes
+    changed[-30:] = False
+    off_road = int((changed & ~road).sum())
+    on_road = int((changed & road).sum())
+    assert off_road == 0, f"{off_road} lane pixels drawn off the road surface"
+    assert on_road >= 30, f"the lane that starts on the road lost its on-road part ({on_road} px)"
+    print(f"lanes: off-road lane pixels = {off_road}, on-road part of the diverging lane = {on_road} px OK")
+
+
+def check_lanes_not_invented_without_road_pair() -> None:
+    """No pair of road edges means no road to clip against: lanes draw as before."""
+    st = _smoke_state()
+    st["road_edges"] = []
+    st["edges"] = []
+    one = {"points": _lane_line(-13.0, -13.0), "kind": "stub", "side": "left", "style": "unknown", "index": -4}
+    more = dict(st)
+    more["lanes_ext"] = list(st["lanes_ext"]) + [one]
+    changed = np.abs(_render_state(st).astype(np.int16) - _render_state(more).astype(np.int16)).max(axis=2) > 0
+    changed[:24] = False  # header and bottom note are text; the bottom note counts lanes
+    changed[-30:] = False
+    assert int(changed.sum()) >= 30, "a lane must still draw when the state has no road edges"
+    print(f"lanes: with no road edges the lane still draws ({int(changed.sum())} px) OK")
+
+
+def check_lane_clip_cuts_at_the_edge() -> None:
+    """``_clip_to_road`` ends a lane on the edge itself, not at the next sample."""
+    from python.viz.stage import _clip_to_road
+
+    def edge(x: float) -> list[dict]:
+        return [{"x": x, "y": float(y)} for y in range(0, 101, 10)]
+
+    sides = {"left": edge(-10.0), "right": edge(10.0)}
+    # (0, 5) -> (30, 95): crosses x = 10 at y = 35. Samples are 30 m apart, so a cut at the
+    # next sample would run 20 m of lane off the road.
+    out = _clip_to_road([{"x": 0.0, "y": 5.0}, {"x": 30.0, "y": 95.0}], sides)
+    assert len(out) == 1 and len(out[0]) == 2, out
+    end = out[0][-1]
+    assert abs(end["x"] - 10.0) < 0.05 and abs(end["y"] - 35.0) < 0.2, end
+    # (-30, 5) -> (0, 95): off the road, enters at x = -10 (y = 65), then stays on it.
+    out = _clip_to_road([{"x": -30.0, "y": 5.0}, {"x": 0.0, "y": 95.0}], sides)
+    assert len(out) == 1, out
+    start = out[0][0]
+    assert abs(start["x"] + 10.0) < 0.05 and abs(start["y"] - 65.0) < 0.2, start
+    # A lane that never touches the road gives nothing; one fully inside comes back whole.
+    assert _clip_to_road([{"x": 14.0, "y": 5.0}, {"x": 14.0, "y": 95.0}], sides) == []
+    inner = [{"x": 1.0, "y": 5.0}, {"x": 2.0, "y": 50.0}, {"x": 3.0, "y": 95.0}]
+    assert _clip_to_road(inner, sides) == [inner]
+    # No road pair, no clip result: the caller then keeps drawing the lane as before.
+    assert _clip_to_road(inner, {}) == []
+    print("lane clip: cut lands on the edge (10.0, 35.0) and (-10.0, 65.0), outside lane dropped, inside lane whole OK")
+
+
+def check_ribbon_clip_ends_at_rear_bumper() -> None:
+    """``_clip_ribbon_at_vehicles`` ends the path at the car's rear, and only for cars in the band."""
+    from python.viz.stage import _clip_ribbon_at_vehicles
+
+    path = [{"x": 0.0, "y": float(y), "z": 0.0} for y in range(0, 61, 5)]
+    car = {"class": "vehicle", "yaw": 1.5708}
+    lead = dict(car, x=0.2, y=20.0)  # 4.2 m long: rear at 17.9
+    out = _clip_ribbon_at_vehicles(path, 0.9, [lead])
+    assert abs(out[-1]["y"] - 17.9) < 0.3 and out[-1]["y"] < 17.9, out[-1]
+    assert [p["y"] for p in out[:-1]] == [0.0, 5.0, 10.0, 15.0], [p["y"] for p in out]
+    nearest = _clip_ribbon_at_vehicles(path, 0.9, [dict(car, x=0.0, y=40.0), lead, dict(car, x=0.0, y=30.0)])
+    assert abs(nearest[-1]["y"] - out[-1]["y"]) < 1e-6, "the nearest car in the band sets the cut"
+    assert _clip_ribbon_at_vehicles(path, 0.9, [dict(car, x=3.6, y=20.0)]) == path, "next-lane car must not cut"
+    assert _clip_ribbon_at_vehicles(path, 0.9, [dict(car, x=0.0, y=-5.0)]) == path, "car behind must not cut"
+    assert _clip_ribbon_at_vehicles(path, 0.9, []) == path
+    close = _clip_ribbon_at_vehicles(path, 0.9, [dict(car, x=0.0, y=4.0)])  # rear at 1.9
+    assert len(close) == 2 and abs(close[-1]["y"] - 1.75) < 0.01, close
+    print(f"ribbon clip: ends at y={out[-1]['y']:.2f} for a lead rear at 17.9; side/behind/none leave it whole OK")
+
+
+def _lead_state(tracks: list[dict]) -> dict:
+    st = _smoke_state()
+    st["tracks"] = tracks
+    st["tracks_n"] = st["objects_n"] = len(tracks)
+    st["signs"] = []
+    return st
+
+
+def _blue_at(img: np.ndarray, cam, x: float, y: float) -> bool:
+    """Ribbon fill beside the centerline (the thin forecast line a lead draws sits on it)."""
+    for dx in (-0.6, 0.6):
+        u, v = cam.project(x + dx, y, 0.0)
+        patch = img[max(0, v - 1) : v + 2, max(0, u - 1) : u + 2].reshape(-1, 3).astype(int)
+        if bool(((patch[:, 0] - patch[:, 2]) > 40).all()):
+            return True
+    return False
+
+
+def check_ribbon_stops_at_lead_vehicle() -> None:
+    import math
+
+    car = {"class": "vehicle", "speed_mps": 10.0, "yaw": 1.5708, "yaw_rate": 0.0}
+    lead = dict(car, id=1, x=0.0, y=20.0)  # in the ribbon, rear bumper at y = 17.9
+    st = _lead_state([lead])
+    cam = _far_cam(st)
+    img = _render_state(st)
+    px = lambda y: 0.12 * math.sin(y / 14.0)  # smoke path_ego
+    near = [float(y) for y in range(6, 17, 2)]
+    far = [float(y) for y in range(30, 39, 2)]  # past the lead and past what its roof hides
+    n_near = sum(_blue_at(img, cam, px(y), y) for y in near)
+    n_far = sum(_blue_at(img, cam, px(y), y) for y in far)
+    assert n_near >= int(0.7 * len(near)), f"ribbon missing before the lead: {n_near}/{len(near)} blue"
+    assert n_far == 0, f"ribbon runs on past the lead vehicle: {n_far}/{len(far)} samples beyond it are blue"
+    # A car in the next lane and a car behind the ego do not cut the ribbon.
+    side = dict(car, id=2, x=3.6, y=12.0)
+    behind = dict(car, id=3, x=0.0, y=-5.0)
+    st2 = _lead_state([dict(side), dict(behind)])
+    img2 = _render_state(st2)
+    n_open = sum(_blue_at(img2, cam, px(y), y) for y in far)
+    assert n_open >= int(0.7 * len(far)), f"ribbon cut short by a car that is not in it: {n_open}/{len(far)} blue"
+    print(f"ribbon: {n_near}/{len(near)} blue before the lead, {n_far}/{len(far)} past it; {n_open}/{len(far)} with only side/behind cars OK")
+
+
+def check_scene_ribbon_stops_at_lead_vehicle() -> None:
+    """The perceived-lane (--scene-ckpt) ribbon is cut the same way as the planner ribbon."""
+    from python.viz.scene_ribbon import LOOKAHEADS_M
+
+    car = {"class": "vehicle", "speed_mps": 10.0, "yaw": 1.5708, "yaw_rate": 0.0}
+    ys = [float(y) for y in range(23, 29, 1)]
+
+    def frame(tracks: list[dict]) -> tuple[np.ndarray, object]:
+        st = _lead_state(tracks)
+        st["scene_ckpt"] = {"confidence": 0.9, "centers": [{"x": 0.0, "y": float(y)} for y in LOOKAHEADS_M]}
+        return _render_state(st), _far_cam(st)
+
+    img, cam = frame([dict(car, id=1, x=0.0, y=14.0)])  # rear bumper at y = 11.9
+    img0, _ = frame([])
+    n_open = sum(_blue_at(img0, cam, 0.0, y) for y in ys)
+    n_cut = sum(_blue_at(img, cam, 0.0, y) for y in ys)
+    assert n_open >= int(0.7 * len(ys)), f"scene ribbon not drawn with no car: {n_open}/{len(ys)} blue"
+    assert n_cut == 0, f"scene ribbon runs on past the lead vehicle: {n_cut}/{len(ys)} blue"
+    print(f"scene ribbon: {n_open}/{len(ys)} blue with no car, {n_cut}/{len(ys)} past a lead at 14 m OK")
+
+
 def check_speed_readout() -> None:
     from python.viz.stage import chase_speed_text
 
@@ -265,11 +576,18 @@ def check_cli_flag_opt_in() -> None:
 CHECKS = [
     check_default_cam_unchanged,
     check_default_render_matches_main,
+    check_golden_compare_is_not_meaningless,
     check_chase_render_deterministic,
     check_ribbon_on_road_below_horizon,
     check_ego_centered_and_small,
     check_pull_back_shrinks_ego,
     check_road_surface_needs_both_edges,
+    check_lanes_stay_on_road,
+    check_lanes_not_invented_without_road_pair,
+    check_lane_clip_cuts_at_the_edge,
+    check_ribbon_clip_ends_at_rear_bumper,
+    check_ribbon_stops_at_lead_vehicle,
+    check_scene_ribbon_stops_at_lead_vehicle,
     check_speed_readout,
     check_bev_wins_over_chase_far,
     check_cli_flag_opt_in,

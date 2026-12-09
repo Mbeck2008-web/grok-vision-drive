@@ -65,6 +65,9 @@ RIBBON_FADE_FLOOR: float = 0.12
 RIBBON_GLOW_RADIUS_FRAC: float = 1.0 / 60.0  # of image height
 RIBBON_LIFT_M: float = 0.03
 RIBBON_STEP_M: float = 0.2
+# A ribbon is the recorded next ~10 s of the ego path (tens to ~1000 m). A longer run is a pose jump (BeamNG reset,
+# teleport, corrupt row): sample only its first RIBBON_MAX_LEN_M so one bad row cannot allocate GBs.
+RIBBON_MAX_LEN_M: float = 2000.0
 RIBBON_DEPTH_TOL_REL: float = 0.03
 RIBBON_DEPTH_TOL_ABS_M: float = 0.3
 # With a scene height buffer, only splats standing this far above the ribbon (cars, walls, poles)
@@ -138,9 +141,11 @@ def merge_cameras(items, budget: int | None = None) -> MergedCloud:
     the points (``budget_indices``), never by distance.
     """
     order = {c: k for k, c in enumerate(RV_FAR_RIG)}
-    for cid, _, _ in items:
+    for cid, frame, _ in items:
         if cid not in order:
             raise ValueError(f"camera {cid!r} is not in the rig {RV_FAR_RIG}")
+        if frame is None:
+            raise ValueError(f"camera {cid!r} has no frame (None); drop the camera from items instead of passing None")
     pts_l, col_l, foot_l, lab_l, idx_l, used = [], [], [], [], [], []
     for cid, frame, tf in sorted(items, key=lambda it: order[it[0]]):
         p, c, f = unproject_unbounded(frame)
@@ -176,6 +181,8 @@ def recorded_depth_to_m(depth_cm: np.ndarray, sensor_far_m: float) -> np.ndarray
     distance.
     """
     cm = np.asarray(depth_cm)
+    if cm.ndim == 0:
+        raise ValueError(f"depth_cm must be an array with at least one dimension, got a 0-d {cm.dtype} value")
     far = float(sensor_far_m)
     if not math.isfinite(far) or far <= 0.0:
         raise ValueError(f"sensor_far_m must be finite and > 0, got {sensor_far_m!r}")
@@ -388,6 +395,47 @@ def _finite_runs(track: np.ndarray) -> list[np.ndarray]:
     return runs
 
 
+class RibbonSamples(np.ndarray):
+    """Ribbon ground samples (P, 3) float64 with the ``RIBBON_MAX_LEN_M`` truncation made visible.
+
+    ``truncated_runs``: finite runs of the track longer than ``RIBBON_MAX_LEN_M`` (each is sampled only up to the
+    cap); ``truncated_m``: metres dropped, summed over those runs. Behaves as a plain array for callers (views, arithmetic, copy and pickle keep the attributes;
+    ``np.asarray`` / ``np.concatenate`` return plain arrays); the same
+    numbers of the most recent call are in ``RIBBON_TRUNCATION`` (module-level).
+    """
+
+    def __new__(cls, arr: np.ndarray, truncated_runs: int = 0, truncated_m: float = 0.0) -> "RibbonSamples":
+        obj = np.array(arr, dtype=np.float64).reshape(-1, 3).view(cls)
+        obj.truncated_runs = int(truncated_runs)
+        obj.truncated_m = float(truncated_m)
+        return obj
+
+    def __array_finalize__(self, obj: object) -> None:
+        if obj is None:
+            return
+        self.truncated_runs = getattr(obj, "truncated_runs", 0)
+        self.truncated_m = getattr(obj, "truncated_m", 0.0)
+
+    def __reduce__(self):
+        state = super().__reduce__()
+        return (state[0], state[1], state[2] + (self.truncated_runs, self.truncated_m))
+
+    def __setstate__(self, state) -> None:
+        super().__setstate__(state[:-2])
+        self.truncated_runs, self.truncated_m = state[-2], state[-1]
+
+
+@dataclass
+class _RibbonTruncation:
+    """Truncation counters of the most recent ``ribbon_samples`` call (process-wide; rv_far_view imports no threading)."""
+
+    runs: int = 0
+    metres: float = 0.0
+
+
+RIBBON_TRUNCATION = _RibbonTruncation()
+
+
 def ribbon_samples(
     track: np.ndarray,
     width_m: float = RIBBON_WIDTH_M,
@@ -396,17 +444,24 @@ def ribbon_samples(
     """Dense ground samples (P, 3) of a flat ribbon centred on ``track`` (ego frame, ground z).
 
     A non-finite track row breaks the ribbon; it never bridges the gap. Samples sit
-    ``RIBBON_LIFT_M`` above the track so they do not z-fight the road splats.
+    ``RIBBON_LIFT_M`` above the track so they do not z-fight the road splats. Only the first
+    ``RIBBON_MAX_LEN_M`` metres of each finite run are sampled (bounds memory on a pose jump); the result is a
+    ``RibbonSamples`` whose ``truncated_runs`` / ``truncated_m`` say whether and by how much that happened, so the
+    cap never truncates silently.
     """
     t = np.asarray(track, np.float64).reshape(-1, 3)
     out: list[np.ndarray] = []
     across = np.arange(-width_m / 2.0, width_m / 2.0 + 1e-9, step_m)
+    n_trunc, m_trunc = 0, 0.0
     for run in _finite_runs(t):
         seg = np.linalg.norm(np.diff(run[:, :2], axis=0), axis=1)
         s = np.concatenate([[0.0], np.cumsum(seg)])
         if s[-1] <= 1e-9:
             continue
-        ss = np.arange(0.0, s[-1] + 1e-9, step_m)
+        if s[-1] > RIBBON_MAX_LEN_M:
+            n_trunc += 1
+            m_trunc += float(s[-1] - RIBBON_MAX_LEN_M)
+        ss = np.arange(0.0, min(s[-1], RIBBON_MAX_LEN_M) + 1e-9, step_m)
         cx = np.interp(ss, s, run[:, 0])
         cy = np.interp(ss, s, run[:, 1])
         cz = np.interp(ss, s, run[:, 2])
@@ -423,9 +478,10 @@ def ribbon_samples(
         py = cy[:, None] + ny[:, None] * across[None, :]
         pz = np.repeat(cz[:, None], across.size, axis=1) + RIBBON_LIFT_M
         out.append(np.stack([px.reshape(-1), py.reshape(-1), pz.reshape(-1)], axis=1))
+    RIBBON_TRUNCATION.runs, RIBBON_TRUNCATION.metres = n_trunc, m_trunc
     if not out:
-        return np.empty((0, 3))
-    return np.concatenate(out, axis=0)
+        return RibbonSamples(np.empty((0, 3)), n_trunc, m_trunc)
+    return RibbonSamples(np.concatenate(out, axis=0), n_trunc, m_trunc)
 
 
 def _box_blur(a: np.ndarray, r: int) -> np.ndarray:
@@ -627,7 +683,9 @@ class SkyModel:
         return cls(np.repeat(col[:, None, :], SKY_AZ_BINS, axis=1).astype(np.float32), "fallback_gradient")
 
     def colors(self, dirs: np.ndarray) -> np.ndarray:
-        """Bilinear lookup for ray directions (N, 3) -> uint8 (N, 3)."""
+        """Bilinear lookup for ray directions (N, 3) -> uint8 (N, 3). A NaN direction has no sky bin: ValueError."""
+        if np.isnan(np.asarray(dirs, np.float64)).any():
+            raise ValueError("sky ray directions must not contain NaN")
         fe, fa = self._bins(dirs)
         fe = np.clip(fe - 0.5, 0.0, SKY_EL_BINS - 1.0)
         fa = fa - 0.5

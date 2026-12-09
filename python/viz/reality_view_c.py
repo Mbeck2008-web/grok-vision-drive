@@ -353,7 +353,9 @@ def render_chase_depth_billboards(
 
     pts_list: list[np.ndarray] = []
     cols_list: list[np.ndarray] = []
-    for view in views:
+    for i, view in enumerate(views):
+        if view is None:
+            raise ValueError(f"views[{i}] is None; drop the view instead of passing None")
         pts, cols = _unproject_view(view)
         if pts.shape[0] > 0:
             pts_list.append(pts)

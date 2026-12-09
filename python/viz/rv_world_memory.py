@@ -40,6 +40,8 @@ WM_CARVE_ANG_RAD: float = 0.010  # angular tolerance of the carve: min-filter ra
 # the observed depth by ~10 %; a depth-only tolerance carved real road. The window makes the test "in front of every surface
 # within +-10 mrad of the ray", so pose jitter never carves a static surface, while a vacated mover still is.
 WM_EVICT_SLACK: float = 0.05  # distance eviction drops to 95 % of the cap, so it runs every few ticks, not every tick
+WM_RENDER_DILATE_PX: int = 8  # = rv_far_view.MEMORY_DILATE_PX (checked by the tests)
+WM_CULL_MARGIN_PX: int = 4  # view_points cull margin; float32 error of the composed transform is < 2 px at z = near
 WM_PREFER: tuple[str, ...] = ("sharpest", "newest")  # "newest" exists only as an evaluation ablation
 WM_LABEL_NONE: int = 255
 
@@ -79,6 +81,23 @@ def min_filter(depth: np.ndarray, r: int = 1) -> np.ndarray:
     out = pad[:, 0:w].copy()
     for k in range(1, 2 * r + 1):
         np.minimum(out, pad[:, k:k + w], out=out)
+    return out
+
+
+def _dilate_bool(mask: np.ndarray, r: int) -> np.ndarray:
+    """Square (2r+1)^2 dilation of a boolean image (separable, edges not wrapped)."""
+    m = np.asarray(mask, bool)
+    if r <= 0:
+        return m.copy()
+    h, w = m.shape
+    pad = np.pad(m, ((r, r), (0, 0)))
+    rows = pad[0:h].copy()
+    for k in range(1, 2 * r + 1):
+        rows |= pad[k:k + h]
+    pad = np.pad(rows, ((0, 0), (r, r)))
+    out = pad[:, 0:w].copy()
+    for k in range(1, 2 * r + 1):
+        out |= pad[:, k:k + w]
     return out
 
 
@@ -333,6 +352,52 @@ class WorldMap:
         if t_now is None:
             return self._pos.astype(np.float64), self._rgb, self._foot, self._tc
         k = self._alive(t_now)
+        return self._pos[k].astype(np.float64), self._rgb[k], self._foot[k], self._tc[k]
+
+    def view_points(self, t_now: float, cam: CameraPose, world_to_origin, observed: np.ndarray,
+                    dilate_px: int = WM_RENDER_DILATE_PX, margin_px: int = WM_CULL_MARGIN_PX):
+        """Like ``points(t_now)``, but only voxels ``render_memory(.., cam, observed)`` could draw.
+
+        float32 cull before any float64 copy: in front of the near plane (minus 1 cm), inside the image grown by
+        ``margin_px`` and within ``dilate_px + margin_px`` of an unobserved pixel. Margins cover the float32 rounding of the
+        composed world -> camera transform (centred on the ego; ~1e-4 m), so the rendered layer is bit-identical
+        (``check_view_points_cull_is_exact``); time and RSS then scale with what is visible, not with the map.
+        """
+        t = float(t_now)
+        n = len(self)
+        empty = (np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty(0, np.float32), np.empty(0))
+        if n == 0 or not math.isfinite(t):
+            return empty
+        r0, t0 = (np.eye(3), np.zeros(3)) if world_to_origin is None else world_to_origin
+        rc = np.asarray(cam.rotation_matrix(), np.float64)
+        m64 = rc @ np.asarray(r0, np.float64)  # camera = world @ m64.T + o64
+        o64 = (np.asarray(t0, np.float64) - np.asarray(cam.pos, np.float64)) @ rc.T
+        ctr = (self.ego if self.ego is not None else np.zeros(3)).astype(np.float32)
+        mt = m64.T.astype(np.float32)
+        oc = (o64 + ctr.astype(np.float64) @ m64.T).astype(np.float32)
+        h, w = int(cam.height), int(cam.width)
+        f32 = np.float32
+        mask = _dilate_bool(~np.asarray(observed, bool), int(dilate_px) + int(margin_px))
+        mg = f32(margin_px)
+        keep = np.zeros(n, bool)
+        chunk = 1 << 20
+        all_alive = bool(math.exp(-(t - float(self._tc.min())) / self.tau_s) >= self.conf_min)
+        alive = None if all_alive else self._alive(t)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for s0 in range(0, n, chunk):
+                cc = (self._pos[s0:s0 + chunk] - ctr) @ mt + oc
+                z = cc[:, 2]
+                ok = (z > f32(cam.near_m) - f32(0.01)) & (z <= f32(cam.far_m) * f32(1.000001))
+                u = np.floor(f32(cam.cx) + f32(cam.fx) * cc[:, 0] / z)
+                v = np.floor(f32(cam.cy) - f32(cam.fy) * cc[:, 1] / z)
+                ok &= (u >= -mg) & (u < w + mg) & (v >= -mg) & (v < h + mg)
+                ui = np.clip(np.where(ok, u, 0), 0, w - 1).astype(np.int64)
+                vi = np.clip(np.where(ok, v, 0), 0, h - 1).astype(np.int64)
+                ok &= mask[vi, ui]
+                keep[s0:s0 + chunk] = ok
+        if alive is not None:
+            keep &= alive
+        k = np.nonzero(keep)[0]
         return self._pos[k].astype(np.float64), self._rgb[k], self._foot[k], self._tc[k]
 
     def labels(self, t_now: float | None = None) -> np.ndarray:

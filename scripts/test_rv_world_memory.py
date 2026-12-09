@@ -660,6 +660,7 @@ def check_view_points_cull_is_exact() -> None:
         a, b = getattr(full, name), getattr(sub, name)
         assert np.array_equal(a, b), ("cull changed the memory layer", name)
     assert int(full.observed.sum()) > 500
+    assert WM.WM_RENDER_DILATE_PX == F.MEMORY_DILATE_PX
 
 
 def test_view_points_cull_is_exact() -> None:

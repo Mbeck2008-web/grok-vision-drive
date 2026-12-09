@@ -144,8 +144,9 @@ class Mem:
                          for cid, (j, _rgb, depth) in sorted(views.items()) if j == i]
                 self.m.carve_views(fresh, P.world_to_origin(clip, i), t)
             if cloud.pts.shape[0]:
+                r0, t0w = P.world_to_origin(clip, i)
                 self.m.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, t,
-                           vehicle=veh if self.kw["mask"] else None, labels=cloud.labels)
+                           vehicle=veh if self.kw["mask"] else None, labels=cloud.labels, ego=-t0w @ r0)
         self.update_ms.append((time.perf_counter() - t0) * 1000.0)
 
     def layer(self, clip, i, cam, taken):
@@ -154,11 +155,18 @@ class Mem:
             return np.zeros_like(taken), None, (np.empty((0, 3)), None)
         t0 = time.perf_counter()
         t = float(clip.t[i])
-        pos_w, rgb, foot, tc = self.m.points(t)
+        if self.kind == "world":  # same layer as points() (check_view_points_cull_is_exact), visible subset only
+            import rv_far_preview as P
+            pos_w, rgb, foot, tc = self.m.view_points(t, cam, P.world_to_origin(clip, i), taken)
+        else:
+            pos_w, rgb, foot, tc = self.m.points(t)
         lay = F.render_memory(clip.to_origin(pos_w, i), rgb, foot, t - tc, cam, taken)
         fill = ~taken & lay.observed
         self.render_ms.append((time.perf_counter() - t0) * 1000.0)
-        labs = self.m.labels(t) if self.kind == "world" else None
+        if self.kind == "world":  # the ghost metric scans the whole renderable map, not just the visible subset
+            pos_w, labs = self.m.points(t)[0], self.m.labels(t)
+        else:
+            labs = None
         return fill, lay, (pos_w, labs)
 
 

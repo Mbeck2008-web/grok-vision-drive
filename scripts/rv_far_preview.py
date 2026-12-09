@@ -353,8 +353,9 @@ def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud, views:
         carved = enh.memory.carve_views(fresh, world_to_origin(clip, i), float(clip.t[i]))
         if cloud.pts.shape[0]:
             veh = np.isin(cloud.labels, list(enh.vehicle_ids)) if enh.vehicle_ids else None
+            r0, t0w = world_to_origin(clip, i)
             enh.memory.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh,
-                           labels=cloud.labels)
+                           labels=cloud.labels, ego=-t0w @ r0)
         enh.mem_stats = {"update_ms": (time.perf_counter() - t0) * 1000.0, "carved": carved}
         return
     if cloud.pts.shape[0] == 0:
@@ -501,7 +502,10 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         ages = np.empty(0)
         t_mem = time.perf_counter()
         if enh.memory is not None and len(enh.memory) > 0:
-            pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
+            if isinstance(enh.memory, WM.WorldMap):  # visible subset only (bit-identical layer, bounded time / RSS)
+                pos_w, mrgb, mfoot, mt = enh.memory.view_points(float(clip.t[i]), chase, world_to_origin(clip, i), taken)
+            else:  # the rolling path keeps its exact main-branch call
+                pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
             layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
             img, mem = F.fill_unobserved(img, taken, layer)

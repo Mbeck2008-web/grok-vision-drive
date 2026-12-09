@@ -56,10 +56,13 @@ FADE_ALPHA_FLOOR: float = 0.02  # smooth fade, never a hard delete: alpha runs f
 FADE_MIN_HEIGHT_M: float = 2.5  # points below this (the road, cars, trucks, signs) never fade: only overhead structure (ceilings, overhangs, canopies)
 FAR_FOOT_BEYOND_M: float = 120.0  # limit_far_foot: points farther than this from the chase camera ...
 FAR_SPLAT_MAX_RADIUS_PX: int = 1  # ... splat at most (2R+1)^2 = 3x3 px, so a coarse far pixel reads as a dot, never a tile
+ELEV_GROUND_Z_M: float = 0.3  # v4: points above this height are not ground ...
+ELEV_SPLAT_MAX_RADIUS_PX: int = 2  # ... and splat at most (2R+1)^2 = 5x5 px: a depth-edge / grazing foot on a tree, wall or hillside is empty rather than a tile
 DOME_FOOT_GAIN: float = 1.6  # dome splats are drawn a bit oversize so source-pixel spacing (not a multiple of the chase pixel) leaves no pinholes
 DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 
 __all__ = [
+    "limit_elevated_foot",
     "FAR_DEFAULT",
     "GROUND_MARGIN",
     "HEAD_FAR_CLASS_M",
@@ -289,6 +292,24 @@ def limit_far_foot(foot: np.ndarray, pts: np.ndarray, chase: CameraPose, *, beyo
     return np.where(far, np.minimum(f, lim), f)
 
 
+def limit_elevated_foot(foot: np.ndarray, pts: np.ndarray, chase: CameraPose, *, ground_z_m: float = ELEV_GROUND_Z_M,
+                        max_radius_px: int = ELEV_SPLAT_MAX_RADIUS_PX, dome_from_m: float = 0.9 * SKY_DOME_M) -> np.ndarray:
+    """v4: cap the splat footprint of points above the ground (z >= ``ground_z_m``, not the sky dome) at ``max_radius_px``.
+    ``unproject_unbounded`` stretches a footprint to the nearer neighbour's 3-D step, so at a depth edge (canopy against sky, a wall
+    against the ground) a single pixel becomes a 5-9 px tile. The ground keeps its grazing-angle stretch (the road must stay
+    contiguous); everything else that cannot be covered by a small splat is left empty. Opt-in with the far fill, never default."""
+    f = np.asarray(foot, np.float64).copy()
+    p = np.asarray(pts, np.float64).reshape(-1, 3)
+    if f.shape[0] != p.shape[0]:
+        raise ValueError(f"foot {f.shape} / pts {p.shape} mismatch")
+    if p.shape[0] == 0:
+        return f
+    z = (p - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2]
+    sel = np.isfinite(z) & (z > 0.0) & (z <= float(dome_from_m)) & (p[:, 2] >= float(ground_z_m))
+    lim = (2.0 * int(max_radius_px) + 1.5 - 1e-3) * np.where(sel, z, 1.0) / float(chase.fy)
+    return np.where(sel, np.minimum(f, lim), f)
+
+
 def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, half_angle_deg: float = FADE_HALF_ANGLE_DEG,
                    min_radius_m: float = FADE_MIN_RADIUS_M, max_radius_m: float = FADE_MAX_RADIUS_M, floor: float = FADE_ALPHA_FLOOR,
                    min_height_m: float = FADE_MIN_HEIGHT_M) -> np.ndarray:
@@ -328,14 +349,15 @@ BACKDROP_TERRAIN_PX: int = 4  # the far ring colour = the first this-many terrai
 
 
 def close_backdrop(sc, chase: CameraPose, *, dome_m: float = SKY_DOME_M):
-    """Close the empty band between the sky dome and the terrain below it (v3), without inventing ground.
+    """OPT-IN since v4 (``render_far(close_gaps=True)``, default off: it invents texture, see the v4 handoff): close the empty band between
+    the sky dome and the terrain below it (v3), without inventing ground.
 
     (1) In every image column, an empty run whose nearest observed pixel above is dome and below is terrain (not dome) is filled with a
     vertical blend dome colour -> the far ring's colour (mean of the first BACKDROP_TERRAIN_PX terrain px below), smoothed along x.
     (1b) A column hole between two terrain pixels at most BACKDROP_HOLE_MAX_PX tall is bridged the same way (the depth is the farther
-    neighbour's, so it never covers anything). (2) The remaining empty pixels above the horizon (rays that point up) are sky: filled with the row's dome colour (interpolated
-    along the row, nearest row if the row has none). Nothing is filled below the horizon unless terrain bounds it below, so the
-    foreground / unseen ground stays empty. Filled pixels get depth ``dome_m`` (backdrop) and are marked observed."""
+    neighbour's, so it never covers anything). v4 removed the v3 step (2), the row-sky fill of empty pixels above the horizon: the dome
+    exists only where a camera ray saw sky. Nothing is filled unless dome / terrain bounds the gap, so the foreground and the unseen
+    ground stay empty. Filled pixels get depth ``dome_m`` (backdrop) and are marked observed."""
     obs = np.asarray(sc.observed, bool)
     H, W = obs.shape
     dep = np.asarray(sc.depth_m)
@@ -371,28 +393,7 @@ def close_backdrop(sc, chase: CameraPose, *, dome_m: float = SKY_DOME_M):
             cv = np.cumsum(vv, axis=1)
             sv = cv[:, 2 * k + 1:] - cv[:, :W]
             out[..., c] = np.where(fill & (sw > 0), sv / np.maximum(sw, 1e-9), out[..., c])
-    # (2) empty pixels above the horizon are sky
-    rot = chase.rotation_matrix()
-    xn = (np.arange(W) + 0.5 - chase.cx) / chase.fx
-    yn = -(np.arange(H) + 0.5 - chase.cy) / chase.fy
-    up = (xn[None, :] * rot[0, 2] + yn[:, None] * rot[1, 2] + rot[2, 2]) >= 0.0  # world-z of the pixel ray (as ground_range_cap): above the horizon
-    rows = np.nonzero(dome.any(axis=1))[0]
-    if rows.size:
-        xs = np.arange(W)
-        sky_row = np.zeros((H, W, 3), np.float64)
-        for y in rows:
-            dx = np.nonzero(dome[y])[0]
-            sky_row[y, :, :] = np.median(rgbf[y, dx], axis=0)[None, :]  # the row's sky colour: constant along the row (no terrain seen through windows)
-        have = np.zeros(H, bool)
-        have[rows] = True
-        near_row = rows[np.abs(np.arange(H)[:, None] - rows[None, :]).argmin(axis=1)]
-        want = ~obs & ~fill & up
-        for y in np.nonzero(want.any(axis=1))[0]:
-            src = int(near_row[y])
-            m = want[y]
-            out[y, m] = sky_row[src, m]
-            fill[y, m] = True
-    nd = np.where(fill & (nd == dep), np.float32(dome_m), nd).astype(dep.dtype)  # (2) fills are backdrop; (1)/(1b) already set theirs
+    nd = nd.astype(dep.dtype)
     return _F.SplatRender(np.clip(np.rint(out), 0, 255).astype(np.uint8), nd, obs | fill, sc.label, sc.point_count, sc.height_m)
 
 
@@ -400,11 +401,10 @@ FADE_LEVELS: int = 12  # alpha is quantised to this many layers for the composit
 
 
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
-               fade: bool = True, limit_foot: bool = True, close_gaps: bool = True):
+               fade: bool = True, limit_foot: bool = True, close_gaps: bool = False):
     """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
     (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
-    is behind them (never over something nearer). ``close_gaps`` (v3): empty pixels between the sky dome and the terrain below it, and
-    empty pixels above the horizon, are filled with a backdrop at dome depth (``close_backdrop``). Returns a SplatRender (labels /
+    is behind them (never over something nearer). ``close_gaps`` (opt-in, default off since v4): ``close_backdrop``. v4 also caps elevated splats (``limit_elevated_foot``). Returns a SplatRender (labels /
     height from the opaque layer)."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
@@ -412,6 +412,7 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     if limit_foot:
         zc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2] if len(pts) else np.zeros(0)
         foot = limit_far_foot(np.where(zc > 0.9 * SKY_DOME_M, foot * DOME_FOOT_GAIN, foot), pts, chase)
+        foot = limit_elevated_foot(foot, pts, chase)
     alpha = occluder_alpha(pts, chase) if fade else np.ones(len(pts), np.float32)
     solid = alpha >= 0.999
     base = _F.render_splats(pts[solid], cols[solid], foot[solid], chase, labels=None if labels is None else np.asarray(labels)[solid])

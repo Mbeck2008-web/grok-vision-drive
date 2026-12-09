@@ -448,18 +448,17 @@ def test_gap_close() -> None:
     pts = np.vstack([p_dome, p_ter])
     cols = np.vstack([np.tile(np.array(SKY, np.uint8), (len(p_dome), 1)), np.tile(np.array([200, 170, 120], np.uint8), (len(p_ter), 1))])
     foot = np.concatenate([np.full(len(p_dome), 2.0 * D.SKY_DOME_M / chase.fy), np.full(len(p_ter), 2.0 * 60.0 / chase.fy)])
-    sc = D.render_far(pts, cols, foot, chase)
+    sc = D.render_far(pts, cols, foot, chase, close_gaps=True)  # v4: the v3 fill is opt-in
     assert sc.observed[25:75, 20:940].all(), "precondition: the dome itself is drawn"
     band = sc.observed[90:150, 200:760]
     assert band.all(), f"{int((~band).sum())} of {band.size} px empty between dome and terrain"
     assert (sc.rgb[90:150, 200:760].max(2) > 40).all(), "closed band must not be black"
     assert (sc.depth_m[90:150, 200:760] >= 0.9 * D.SKY_DOME_M).all(), "closed band is backdrop (dome depth)"
-    assert sc.observed[0:15, 100:900].all(), "the dome continues up to the top of the frame"
     assert not sc.observed[420:540, 200:760].any(), "nothing is invented below the ground"
     # terrain with no dome above is not a sky gap: columns 0..59 have terrain only (the dome points above are not in those columns)
     cols_nodome = np.arange(0, 60)
     p2 = _chase_pts(chase, np.arange(160, 300), cols_nodome, 60.0)
-    sc2 = D.render_far(p2, np.tile(np.array([200, 170, 120], np.uint8), (len(p2), 1)), np.full(len(p2), 2.0 * 60.0 / chase.fy), chase)
+    sc2 = D.render_far(p2, np.tile(np.array([200, 170, 120], np.uint8), (len(p2), 1)), np.full(len(p2), 2.0 * 60.0 / chase.fy), chase, close_gaps=True)
     assert not sc2.observed[0:150, 0:60].any(), "no dome above bare terrain: nothing invented"
     print("test_rv_far_depth: gap close OK")
 

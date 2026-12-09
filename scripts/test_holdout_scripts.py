@@ -5,7 +5,7 @@ Spec: /workspace/shared-cache/handoffs/holdout_scripts_assign.md. Both scripts r
 tail-block ``pass_plan``. With ``--holdout-clips`` (same flag and default as train_scene) they must pick exactly the
 ``holdout_split.split_by_clip`` eval set; without it the old split is unchanged.
 
-Recordings: the #326 wiring fixture (``test_holdout_split_wiring._clips``: clip_a / clip_b / clip_c, real loader rows).
+Recordings: the #326 wiring fixture's clips (clip_a / clip_b, same ego/map layout), written without cv2 (see _make_clip).
 
 S1  eval_onnx_holdout.holdout_rows(holdout_clips=...) == split_by_clip eval rows, and differs from the old tail block.
 S2  cam_hold_report.report(holdout_clips=...) holdout / train counts == split_by_clip eval / train counts.
@@ -18,17 +18,67 @@ S6  #326 ``excluded`` rows (no usable pose) are in neither the report's train no
 from __future__ import annotations
 
 import contextlib
+import math
 import json
 import io
 import sys
 import tempfile
 from pathlib import Path
 
+from gvd_test_env import skip_check  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from test_holdout_split_wiring import _clips  # noqa: E402
+# Same clips as the #326 wiring fixture (test_holdout_split_wiring._make_clip: clip_a x 0.., clip_b x 5000.., same map),
+# but the PNG frames are written with zlib: that fixture encodes them with cv2, which the offline suite's isolated HOME
+# does not see (user site-packages), and the row selection only checks the PNG signature.
+MAP = "west_coast_usa"
+X0 = {"clip_a": 0.0, "clip_b": 5000.0, "clip_c": 3.0}
+N_ROWS = 200
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def _png(width: int = 64, height: int = 48) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + bytes([90, 120, 60] * width) for _ in range(height))
+    return (PNG_SIG + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 1)) + chunk(b"IEND", b""))
+
+
+def _make_clip(parent: Path, name: str) -> Path:
+    root = parent / f"{name}_{MAP}"
+    cam = root / "raw" / "main"
+    cam.mkdir(parents=True)
+    png = _png()
+    state, gt = [], []
+    for index in range(N_ROWS):
+        (cam / f"{index:06d}.png").write_bytes(png)
+        state.append({
+            "i": index, "t": float(index) * 0.1, "dt_s": None if index == 0 else 0.1,
+            "segment": f"{MAP}#0", "cams": {"main": {"file": f"raw/main/{index:06d}.png", "t": float(index) * 0.1}},
+            "wheel": {"steer": 0.1}, "pedals": {"throttle": 0.2, "brake": 0.0},
+            "ego": {"pos": [X0[name] + float(index), 0.0, 100.0], "speed_mps": 10.0}, "map": MAP,
+        })
+        center = 0.6 * math.sin(index / 9.0)
+        lane = []
+        for _ in range(4):
+            lane += [center, center - 1.8, center + 1.8]
+        gt.append({"i": index, "t": float(index) * 0.1,
+                   "tech": {"lane_gt": lane + [0.0, 1.0], "lane_gt_valid": [1.0] * 14, "speed_mps": 10.0}})
+    (root / "state.jsonl").write_text("\n".join(json.dumps(r) for r in state) + "\n", encoding="utf-8")
+    (root / "gt.jsonl").write_text("\n".join(json.dumps(r) for r in gt) + "\n", encoding="utf-8")
+    return root
+
+
+def _clips(tmp: Path, names=("clip_a", "clip_b")) -> dict[str, Path]:
+    return {n: _make_clip(tmp, n) for n in names}
 
 
 def _expected(root: Path, holdout: tuple[str, ...], buffer_m: float = 10.0):
@@ -131,6 +181,13 @@ def _cli(module_main, argv) -> tuple[int, str]:
 def check_cli_flags_and_refusals() -> None:
     import cam_hold_report
     import eval_onnx_holdout
+
+    try:
+        # both mains resolve --holdout-blocks through train_scene (pre-existing), which imports cv2
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("cli_flags_and_refusals", "cv2 not installed (train_scene imports it)")
+        return
 
     for mod in (eval_onnx_holdout, cam_hold_report):
         ns = mod.build_parser().parse_args(["--strips", "x"] + (["--onnx", "y"] if mod is eval_onnx_holdout else []))

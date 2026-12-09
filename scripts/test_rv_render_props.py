@@ -25,9 +25,12 @@ INVARIANTS (stated per entry point; each property below checks the ones that app
 Plus value oracles where the answer is simple (z-buffer for radius-0 splats, round-trip of unproject,
 dropped camera == the rest, ribbon = union of its finite runs) so the properties are not vacuous.
 
-Judgment thresholds: LEAK_BYTES = 2 MiB (python bookkeeping noise; the 160x90 chase layers of one call
-total ~170 KB, so retaining even one layer set per call over the 40 calls (~6.8 MB) is caught); PEAK_BYTES = 256 MiB (the 8-camera 64x48 +
-160x90 chase pipeline with 50k-voxel memory measures ~80 MiB traced; 3x headroom, allocation is deterministic).
+Judgment thresholds (unchanged when the probe was made cheaper): LEAK_BYTES = 2 MiB (python bookkeeping noise; the
+160x90 chase layers of one call total ~170 KB, so retaining even one layer set per call over the 20 repeats
+(~3.4 MB) is caught); PEAK_BYTES = 256 MiB (the 8-camera pipeline with the 160x90 chase peaks ~55 MiB traced with
+the cheaper sky samples; ~4x headroom, allocation is deterministic). The probe got cheaper per call by giving
+SkyModel.from_samples a sky sample in every elevation row (empty rows made it interpolate row by row in python,
+~0.4 s of a ~0.5 s call) and by using 32x40 source frames (was 48x64); repeats went 40 -> 20, warm-up 3 -> 1.
 
 Hypothesis runs derandomized with no example database, so a failure reproduces from the printed
 example and the suite stays deterministic. RV_PROPS_EXAMPLES=<factor> scales max_examples and RV_PROPS_RANDOM=1 drops derandomize, for hunts.
@@ -908,7 +911,7 @@ def check_rss_bounded_repeated_calls() -> None:
         assert _pipeline_once() == first
     cur, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    assert cur - base < LEAK_BYTES, f"traced memory grew {(cur - base) / 1024:.0f} KiB over 40 calls"
+    assert cur - base < LEAK_BYTES, f"traced memory grew {(cur - base) / 1024:.0f} KiB over 20 calls"
     assert peak - base < PEAK_BYTES, f"pipeline peak {(peak - base) / 2**20:.0f} MiB"
     print(f"check_rss_bounded_repeated_calls: growth {(cur - base) / 1024:.1f} KiB, peak {(peak - base) / 2**20:.1f} MiB OK")
 

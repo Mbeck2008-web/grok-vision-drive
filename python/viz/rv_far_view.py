@@ -24,6 +24,7 @@ view_select placeholder until a depth head exists).
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -391,6 +392,40 @@ def _finite_runs(track: np.ndarray) -> list[np.ndarray]:
     return runs
 
 
+class RibbonSamples(np.ndarray):
+    """Ribbon ground samples (P, 3) float64 with the ``RIBBON_MAX_LEN_M`` truncation made visible.
+
+    ``truncated_runs``: finite runs of the track longer than ``RIBBON_MAX_LEN_M`` (each is sampled only up to the
+    cap); ``truncated_m``: metres dropped, summed over those runs. Behaves as a plain array for callers (views, arithmetic, copy and pickle keep the attributes;
+    ``np.asarray`` / ``np.concatenate`` return plain arrays); the same
+    numbers of the most recent call are in ``RIBBON_TRUNCATION`` (per thread).
+    """
+
+    def __new__(cls, arr: np.ndarray, truncated_runs: int = 0, truncated_m: float = 0.0) -> "RibbonSamples":
+        obj = np.array(arr, dtype=np.float64).reshape(-1, 3).view(cls)
+        obj.truncated_runs = int(truncated_runs)
+        obj.truncated_m = float(truncated_m)
+        return obj
+
+    def __array_finalize__(self, obj: object) -> None:
+        if obj is None:
+            return
+        self.truncated_runs = getattr(obj, "truncated_runs", 0)
+        self.truncated_m = getattr(obj, "truncated_m", 0.0)
+
+    def __reduce__(self):
+        state = super().__reduce__()
+        return (state[0], state[1], state[2] + (self.truncated_runs, self.truncated_m))
+
+    def __setstate__(self, state) -> None:
+        super().__setstate__(state[:-2])
+        self.truncated_runs, self.truncated_m = state[-2], state[-1]
+
+
+RIBBON_TRUNCATION = threading.local()
+RIBBON_TRUNCATION.runs, RIBBON_TRUNCATION.metres = 0, 0.0
+
+
 def ribbon_samples(
     track: np.ndarray,
     width_m: float = RIBBON_WIDTH_M,
@@ -400,16 +435,22 @@ def ribbon_samples(
 
     A non-finite track row breaks the ribbon; it never bridges the gap. Samples sit
     ``RIBBON_LIFT_M`` above the track so they do not z-fight the road splats. Only the first
-    ``RIBBON_MAX_LEN_M`` metres of each finite run are sampled (bounds memory on a pose jump).
+    ``RIBBON_MAX_LEN_M`` metres of each finite run are sampled (bounds memory on a pose jump); the result is a
+    ``RibbonSamples`` whose ``truncated_runs`` / ``truncated_m`` say whether and by how much that happened, so the
+    cap never truncates silently.
     """
     t = np.asarray(track, np.float64).reshape(-1, 3)
     out: list[np.ndarray] = []
     across = np.arange(-width_m / 2.0, width_m / 2.0 + 1e-9, step_m)
+    n_trunc, m_trunc = 0, 0.0
     for run in _finite_runs(t):
         seg = np.linalg.norm(np.diff(run[:, :2], axis=0), axis=1)
         s = np.concatenate([[0.0], np.cumsum(seg)])
         if s[-1] <= 1e-9:
             continue
+        if s[-1] > RIBBON_MAX_LEN_M:
+            n_trunc += 1
+            m_trunc += float(s[-1] - RIBBON_MAX_LEN_M)
         ss = np.arange(0.0, min(s[-1], RIBBON_MAX_LEN_M) + 1e-9, step_m)
         cx = np.interp(ss, s, run[:, 0])
         cy = np.interp(ss, s, run[:, 1])
@@ -427,9 +468,10 @@ def ribbon_samples(
         py = cy[:, None] + ny[:, None] * across[None, :]
         pz = np.repeat(cz[:, None], across.size, axis=1) + RIBBON_LIFT_M
         out.append(np.stack([px.reshape(-1), py.reshape(-1), pz.reshape(-1)], axis=1))
+    RIBBON_TRUNCATION.runs, RIBBON_TRUNCATION.metres = n_trunc, m_trunc
     if not out:
-        return np.empty((0, 3))
-    return np.concatenate(out, axis=0)
+        return RibbonSamples(np.empty((0, 3)), n_trunc, m_trunc)
+    return RibbonSamples(np.concatenate(out, axis=0), n_trunc, m_trunc)
 
 
 def _box_blur(a: np.ndarray, r: int) -> np.ndarray:

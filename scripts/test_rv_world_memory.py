@@ -630,6 +630,42 @@ def test_evict_past_cap_by_distance() -> None:
     check_evict_past_cap_by_distance()
 
 
+def check_view_points_cull_is_exact() -> None:
+    """``view_points`` (float32 frustum + near-unobserved cull before the float64 render) renders bit-identically.
+
+    The world-mode preview renders memory from ``view_points`` instead of all ``points``; the cull only drops voxels that
+    ``render_memory`` would drop anyway (margins cover float32 error), so the layer must be identical.
+    """
+    WM = _wm()
+    rng = np.random.default_rng(11)
+    n = 60_000
+    ego = np.array([812.4, -431.7, 74.2])
+    pos = ego + np.stack([rng.uniform(-60, 60, n), rng.uniform(-60, 90, n), rng.uniform(-2, 8, n)], 1)
+    m = WM.WorldMap()
+    m.add(pos, rng.integers(0, 255, (n, 3), dtype=np.uint8), rng.uniform(0.01, 0.3, n), 0.0, ego=ego)
+    yaw = 0.37
+    r0 = np.array([[math.cos(yaw), math.sin(yaw), 0.0], [-math.sin(yaw), math.cos(yaw), 0.0], [0.0, 0.0, 1.0]])
+    t0 = -ego @ r0.T + np.array([0.0, 0.0, 0.3])
+    chase = camera_from_angles("chase", (0.0, -14.0, 7.0), 0.0, -11.0, 50.0, 320, 180, far_m=1e6)
+    observed = np.zeros((180, 320), bool)
+    observed[40:150, 60:260] = True
+    observed[90:100, 100:120] = False  # a hole inside the observed area
+    t = 1.0
+    pw, rgb, foot, tc = m.points(t)
+    full = F.render_memory((pw @ r0.T + t0), rgb, foot, t - tc, chase, observed)
+    vw, vrgb, vfoot, vtc = m.view_points(t, chase, (r0, t0), observed)
+    sub = F.render_memory((vw @ r0.T + t0), vrgb, vfoot, t - vtc, chase, observed)
+    assert vw.shape[0] < pw.shape[0], (vw.shape, pw.shape)
+    for name in ("rgb", "depth_m", "observed", "label"):
+        a, b = getattr(full, name), getattr(sub, name)
+        assert np.array_equal(a, b), ("cull changed the memory layer", name)
+    assert int(full.observed.sum()) > 500
+
+
+def test_view_points_cull_is_exact() -> None:
+    check_view_points_cull_is_exact()
+
+
 CHECKS = [
     check_occlusion_fill, check_labelled_mover_stores_nothing, check_unlabelled_mover_carved, check_cap_and_bytes,
     check_decay, check_update_rule, check_carve_unit, check_preview_default_unchanged, check_preview_world_hooks,
@@ -638,6 +674,7 @@ CHECKS = [
     check_nonfinite_timestamp_keeps_store,
     check_prune_nonfinite_keeps_store,
     check_evict_past_cap_by_distance,
+    check_view_points_cull_is_exact,
 ]
 
 

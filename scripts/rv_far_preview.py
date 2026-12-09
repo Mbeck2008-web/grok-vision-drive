@@ -42,6 +42,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m  # noqa: E402
+from python.viz import rv_far_depth as RFD  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
     FAR_CHASE_FOV_V_DEG,
@@ -84,8 +85,11 @@ def ego_rot(d, u) -> np.ndarray:
 
 
 class Clip:
-    def __init__(self, clip: Path):
+    def __init__(self, clip: Path, far_at_cap: bool = False):
         self.dir = Path(clip)
+        # opt-in (--far-at-cap): a NON-sky pixel at the sensor's no-return value is drawn at the sensor far range
+        # (rv_far_depth.depth_cap_m) instead of being dropped; default OFF = output identical to main
+        self.far_at_cap = bool(far_at_cap)
         clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
         if [r["i"] for r in self.rows] != list(range(len(self.rows))):
@@ -181,6 +185,11 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
         if bgr is None or dcm is None or sem is None:
             continue
         depth = F.recorded_depth_to_m(dcm, clip.cams[cid]["far_m"])
+        if clip.far_at_cap:
+            cam_far = clip.cams[cid]["far_m"]
+            no_return = (dcm >= min(65535, int(round(float(cam_far) * 100.0)))) & (dcm > 0)
+            depth, _ = RFD.far_to_cap(depth, no_return, sem == sky, RFD.depth_cap_m(cam_far),
+                                      RFD.ground_range_cap(clip.source_pose(cid)))
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         keep = sem != sky
         if mask_mode == "road":
@@ -594,6 +603,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-memory", action="store_true", help="skip the world-anchored memory fill")
     ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
     ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
+    ap.add_argument("--far-at-cap", action="store_true",
+                    help="draw non-sky pixels at the sensor's no-return value at the sensor far range (rv_far_depth); default off")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -699,7 +710,7 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
 
 def main(argv=None) -> None:
     a = parse_args(argv)
-    clip = Clip(Path(a.clip))
+    clip = Clip(Path(a.clip), far_at_cap=a.far_at_cap)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)
@@ -764,7 +775,7 @@ def main(argv=None) -> None:
     (out / "metrics.json").write_text(json.dumps({
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
-        "width": a.width, "height": a.height, "legacy": bool(a.legacy),
+        "width": a.width, "height": a.height, "legacy": bool(a.legacy), "far_at_cap": bool(a.far_at_cap),
         "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
                                             "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),

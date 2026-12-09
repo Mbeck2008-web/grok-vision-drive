@@ -65,8 +65,8 @@ def test_far_depth() -> None:
 
     # F1: a 180 m metric cell (above the horizon row so no ground cap applies)
     d, lg = _head(30.0)
-    d[10:14, 30:34] = 180.0  # rows 20..28, cols 60..68 of the 96x128 output
-    r0, c0 = 24, 64
+    d[8:18, 20:44] = 180.0  # a wide 180 m patch (px rows 16..36, cols 40..88 of the 96x128 output)
+    r0, c0 = 26, 64
     assert r0 < horizon - 4, (r0, horizon)
     legacy = D.hires_depth_source(d, lg, None, 300.0, HW, cam=cam)
     assert np.isnan(legacy[r0, c0]), "legacy rule drops >= 120 m (the baseline this fixes)"
@@ -79,8 +79,8 @@ def test_far_depth() -> None:
 
     # F2: far-class cell (metres are junk) -> drawn at the head far class 250 m, same ray
     d, lg = _head(30.0)
-    d[10:14, 30:34] = 3.0
-    lg[10:14, 30:34] = 5.0
+    d[8:18, 20:44] = 3.0
+    lg[8:18, 20:44] = 5.0
     off = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam)
     assert np.isnan(off[r0, c0]), "legacy: far cell is no data"
     on = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True)
@@ -93,7 +93,7 @@ def test_far_depth() -> None:
 
     # F3: sky is never drawn; NaN/inf never leak
     sky = np.zeros(HW, bool)
-    sky[20:30, 56:72] = True
+    sky[18:34, 50:78] = True
     for flag in (False, True):
         o = D.hires_depth_source(d, lg, sky, 800.0, HW, cam=cam, far_to_cap=flag)
         assert np.isnan(o[sky]).all(), flag
@@ -105,14 +105,15 @@ def test_far_depth() -> None:
 
     # F4: far cell below the horizon: ground cap, never under the road
     d, lg = _head(30.0)
-    lg[40:44, 30:34] = 5.0  # output rows 80..88: well below the horizon
+    lg[34:46, 20:44] = 5.0  # output rows 68..92: well below the horizon
     on = D.hires_depth_source(d, lg, None, 800.0, HW, cam=cam, far_to_cap=True)
     gcap = D.ground_range_cap(cam, HW)
-    rr, cc = 84, 64
+    rr, cc = 80, 64
     assert horizon + 10 < rr and np.isfinite(gcap[rr, cc]) and gcap[rr, cc] < 250.0
     assert abs(on[rr, cc] - gcap[rr, cc]) < 1e-3, (on[rr, cc], gcap[rr, cc])
-    _, pts = _render_same_pose(on)
-    assert (pts[:, 2] > -0.5 * cam.pos[2]).all(), "a far cell went under the road"
+    far_px = D.resize_bilinear(lg, HW) > 0
+    assert far_px.sum() > 1000 and (on[far_px] <= gcap[far_px] + 1e-3).all(), "a far cell went under the road"
+    assert (on[far_px] > 0).all()
 
     # F5: default = legacy rule exactly; flag only touches far / >= 120 m pixels
     d, lg = _head(30.0)
@@ -145,19 +146,19 @@ def test_far_depth() -> None:
 
     # F8: head-ceiling chain on a synthetic GT image (uint16 cm): far wall at 400 m, no-hit sky at 250 m+ sentinel
     gt = np.full((480, 640), 3000, np.uint16)  # 30 m
-    gt[100:300, 100:400] = 40000  # 400 m surface
-    gt[:60, :] = 30005  # sensor no-return (sky)
+    gt[40:200, 100:400] = 40000  # 400 m surface above the horizon
+    gt[:20, :] = 30005  # sensor no-return (sky)
     t = H.depth_hires_targets(gt)
     far_logit = np.where(t["far"] > 0.5, 5.0, -5.0).astype(np.float32)
     sky_full = np.zeros((480, 640), bool)
-    sky_full[:60, :] = True
+    sky_full[:20, :] = True
     big = (480, 640)
     legacy = D.hires_depth_source(t["depth_m"], far_logit, sky_full, 300.0, big)
-    farc = D.hires_depth_source(t["depth_m"], far_logit, sky_full, 300.0, big, far_to_cap=True)
+    farc = D.hires_depth_source(t["depth_m"], far_logit, sky_full, 300.0, big, cam=camera_from_angles("main", MAIN[0], MAIN[1], MAIN[2], MAIN[3], 640, 480, far_m=1e6), far_to_cap=True)
     n_leg, n_far = int(np.nansum(legacy > 120.0)), int(np.nansum(farc > 120.0))
-    assert n_leg == 0 and n_far > 40000, (n_leg, n_far)
-    assert int(np.nansum(farc > 200.0)) > 40000 and np.nanmax(farc) <= D.depth_cap_m(300.0, 250.0) + 1e-3
-    assert np.isnan(farc[:40]).all(), "sky stays no-point"
+    assert n_leg == 0 and n_far > 30000, (n_leg, n_far)
+    assert int(np.nansum(farc > 200.0)) > 30000 and np.nanmax(farc) <= D.depth_cap_m(300.0, 250.0) + 1e-3
+    assert np.isnan(farc[:16]).all(), "sky stays no-point"
     print("test_rv_far_depth: depth source OK")
 
 

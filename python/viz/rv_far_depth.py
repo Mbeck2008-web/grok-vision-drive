@@ -125,13 +125,13 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     inv = np.where(cell_ok & ~cell_far, 1.0 / np.maximum(d, 1e-3), 1.0 / cap)
     inv_up = resize_bilinear(inv, out_hw)
     lg_up = resize_bilinear(np.where(np.isfinite(lg), lg, -1.0), out_hw)
-    bad_up = resize_bilinear((~cell_ok).astype(np.float64), out_hw) > 0.0
+    bad_up = resize_bilinear((~cell_ok & ~cell_far).astype(np.float64), out_hw) > 0.0  # a far cell needs no metres
     far_up = lg_up > far_thresh
     out = (1.0 / np.maximum(inv_up, 1e-6)).astype(np.float32)
     sk = np.zeros(out_hw, bool) if sky is None else np.asarray(sky, bool)
     if sk.shape != tuple(out_hw):
         raise ValueError(f"sky {sk.shape} != out_hw {tuple(out_hw)}")
-    if True:  # FAIL-FIRST STUB: flag accepted, legacy rule always (fix lands in the next commit)
+    if not far_to_cap:
         drop = far_up | sk | bad_up | (out >= LEGACY_FAR_M)
         return np.where(drop, np.nan, out).astype(np.float32)
     out = np.minimum(out, np.float32(cap))

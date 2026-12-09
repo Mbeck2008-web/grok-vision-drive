@@ -11,7 +11,8 @@ One record per 0.10 m WORLD voxel (recorded ego pose maps ego <-> world, so the 
     never stored;
   * free-space carve: a voxel that a camera saw *through* (its depth clearly in front of what the camera observed on that
     pixel, 3x3 min-filtered) is deleted; a voxel merely hidden behind a nearer surface is kept (that is what memory is for);
-  * hard cap ``WM_MAX_VOXELS`` x ``WM_BYTES_PER_VOXEL`` (288 MB): lowest confidence evicted first, ties -> blurrier first.
+  * hard cap ``WM_MAX_VOXELS`` x ``WM_BYTES_PER_VOXEL`` (288 MB): farthest from the ego evicted first (no ego known:
+    lowest confidence first), ties -> older, then blurrier.
 
 Rendering reuses ``rv_far_view.render_memory`` (``points()`` has the same shape as ``WorldMemory.points``).
 NumPy + stdlib only; no GT reads (the caller passes arrays); offline / test processes only, nothing live.
@@ -103,6 +104,7 @@ class WorldMap:
         self.carved_total = 0
         self.evicted_total = 0
         self.skipped_nonfinite_ts = 0  # frames skipped because t_s was NaN / +-inf
+        self.ego: np.ndarray | None = None  # latest ego position (world), from add(ego=) or carve_views(world_to_origin)
 
     # ------------------------------------------------------------------ state
     def _arrays(self):
@@ -142,7 +144,7 @@ class WorldMap:
         cq, cok = _cells(pp, self.mover_margin_m)
         return good & ~(cok & np.isin(_pack(np.where(cok[:, None], cq, 0)), near))
 
-    def add(self, world_pts, rgb, foot, t_s: float, vehicle=None, labels=None) -> int:
+    def add(self, world_pts, rgb, foot, t_s: float, vehicle=None, labels=None, ego=None) -> int:
         """Ingest points seen at ``t_s`` (world frame). Returns how many survived the mover filter (before voxel merge).
 
         A non-finite ``t_s`` (NaN / +-inf) skips the frame: returns 0, store untouched (the decay prune would otherwise
@@ -151,6 +153,7 @@ class WorldMap:
         if not math.isfinite(float(t_s)):
             self.skipped_nonfinite_ts += 1
             return 0
+        self._set_ego(ego)
         p = np.asarray(world_pts, np.float64).reshape(-1, 3)
         c = np.asarray(rgb, np.uint8).reshape(-1, 3)
         f = np.asarray(foot, np.float64).reshape(-1)
@@ -224,11 +227,38 @@ class WorldMap:
             self._keep(alive)
         extra = len(self) - self.max_voxels
         if extra > 0:
-            order = np.lexsort((self._foot, -self._tc))  # newest first, then sharpest
-            keep = np.zeros(len(self), bool)
-            keep[order[: self.max_voxels]] = True
-            self._keep(keep)
+            self._keep(self._keep_mask(self.max_voxels))
             self.evicted_total += int(extra)
+
+    def _set_ego(self, ego) -> None:
+        if ego is not None:
+            e = np.asarray(ego, np.float64).reshape(3)
+            if np.all(np.isfinite(e)):
+                self.ego = e
+
+    def _keep_mask(self, n_keep: int) -> np.ndarray:
+        """The ``n_keep`` voxels to keep, O(N) (argpartition, exact order only on the boundary group).
+
+        With an ego known: nearest to the ego first (squared distance, float32), tie -> newer, then sharper. Far voxels are
+        the least useful to every view and the ones no carve reaches, so they go first; near history survives the cap.
+        Without an ego: newest confirmation first, tie -> sharper (lowest confidence evicted first).
+        """
+        n = len(self)
+        if self.ego is not None:
+            d = self._pos - self.ego.astype(np.float32)
+            prim = np.einsum("ij,ij->i", d, d)
+        else:
+            prim = -self._tc
+        part = np.argpartition(prim, n_keep - 1)
+        thr = prim[part[n_keep - 1]]
+        keep = prim < thr
+        need = n_keep - int(keep.sum())
+        tie = np.nonzero(prim == thr)[0]
+        if need > 0 and tie.size:
+            sec = (np.lexsort((self._foot[tie], -self._tc[tie])) if self.ego is not None
+                   else np.argsort(self._foot[tie], kind="stable"))
+            keep[tie[sec[:need]]] = True
+        return keep
 
     def carve(self, cam: CameraPose, depth_m: np.ndarray, world_to_origin=None, t_s: float | None = None,
               no_return_m: float | None = None) -> int:
@@ -243,10 +273,12 @@ class WorldMap:
         150 m. All cameras are projected with one matrix product per chunk (world -> each camera, float64 composed,
         applied in float32: ~1e-4 m at 1 km, far below the 0.3 m tolerance).
         """
-        if len(self) == 0 or not views:
-            return 0
         r0, t0 = (np.eye(3), np.zeros(3)) if world_to_origin is None else world_to_origin
         r0, t0 = np.asarray(r0, np.float64), np.asarray(t0, np.float64)
+        if world_to_origin is not None:
+            self._set_ego(-t0 @ r0)  # origin = world @ R.T + t  ->  the origin (ego) in world
+        if len(self) == 0 or not views:
+            return 0
         mats, offs, prep = [], [], []
         for cam, depth_m, no_return_m in views:
             d = min_filter(depth_m, carve_radius_px(cam))

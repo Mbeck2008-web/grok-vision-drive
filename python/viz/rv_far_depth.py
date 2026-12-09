@@ -47,9 +47,9 @@ NEAR_RING_MARGIN_CELLS: float = 1.0  # far fill keeps this many head cells away 
 #                                     the edge of a near surface (tunnel mouth, car, tree) holds near pixels that would be pushed out to the cap
 SKY_DOME_M: float = 1000.0  # sky-class pixels are drawn on a dome at this planar depth: behind every far-capped point (cap <= 655 m)
 FADE_TARGETS: tuple[tuple[float, float, float], ...] = ((0.0, 0.0, 0.8), (0.0, 10.0, 1.0), (0.0, 25.0, 1.0), (0.0, 50.0, 1.0))  # ego body, road ahead (ego frame)
-FADE_HALF_ANGLE_DEG: float = 6.0  # a point blocks the line of sight when it is within this cone half-angle (or FADE_MIN_RADIUS_M) of the ray
-FADE_MIN_RADIUS_M: float = 0.75
-FADE_ALPHA_FLOOR: float = 0.1  # smooth fade, never a hard delete: alpha runs from this (on the ray) to 1 (at the cone edge)
+FADE_HALF_ANGLE_DEG: float = 10.0  # a point blocks the line of sight when it is within this cone half-angle (or FADE_MIN_RADIUS_M) of the ray
+FADE_MIN_RADIUS_M: float = 1.2
+FADE_ALPHA_FLOOR: float = 0.02  # smooth fade, never a hard delete: alpha runs from this (~0, on the ray) to 1 (at the cone edge)
 FADE_MIN_HEIGHT_M: float = 2.5  # points below this (the road, cars, trucks, signs) never fade: only overhead structure (ceilings, overhangs, canopies)
 FAR_FOOT_BEYOND_M: float = 120.0  # limit_far_foot: points farther than this from the chase camera ...
 FAR_SPLAT_MAX_RADIUS_PX: int = 1  # ... splat at most (2R+1)^2 = 3x3 px, so a coarse far pixel reads as a dot, never a tile
@@ -316,7 +316,7 @@ def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, 
     return a.astype(np.float32)
 
 
-FADE_LEVELS: int = 6  # alpha is quantised to this many layers for the composite
+FADE_LEVELS: int = 12  # alpha is quantised to this many layers for the composite
 
 
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,

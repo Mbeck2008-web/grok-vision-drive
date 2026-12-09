@@ -474,8 +474,8 @@ def test_fade_v3() -> None:
     u = (tgt - c) / np.linalg.norm(tgt - c)
     mid = c + 0.5 * (tgt - c)
     assert mid[2] >= D.FADE_MIN_HEIGHT_M
-    side = np.cross(u, [1.0, 0.0, 0.0])
-    side /= np.linalg.norm(side)
+    side = np.array([1.0, 0.0, 0.0])  # u has no x component: a sideways offset is exactly the distance from the ray (and keeps the height)
+    assert abs(u[0]) < 1e-12
     at = lambda off: float(D.occluder_alpha((mid + side * off)[None], chase, targets=(tgt,))[0])  # noqa: E731
     assert at(0.0) <= 0.05, f"on the ray alpha must be ~0, got {at(0.0):.3f}"
     assert at(1.0) < 0.35, f"1 m off the ray is still mostly faded, got {at(1.0):.3f}"

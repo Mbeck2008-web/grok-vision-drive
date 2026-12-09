@@ -85,12 +85,12 @@ def check_default_render_matches_main() -> None:
     img = _render(chase=False)
     assert img.shape == golden.shape, (img.shape, golden.shape)
     diff = cv2.absdiff(img, golden).max(axis=2)
-    bad = float((diff > 24).mean())
+    bad = int((diff > 24).sum())
     mean = float(diff.mean())
-    # Same cv2 draws the same bytes. A different cv2 build moves a few AA pixels;
-    # a changed camera or layout moves thousands.
-    assert bad <= 0.0005 and mean <= 0.05, f"default frame drifted from main: bad={bad:.5f} mean={mean:.4f}"
-    print(f"default render vs main frame: mean |d|={mean:.4f}, >24 levels {bad:.6f} OK")
+    # Same cv2 draws the same bytes. A different cv2 build moves AA pixels by a few
+    # levels, never by 24. Any pixel that far off is a drawing change.
+    assert bad == 0 and mean <= 0.02, f"default frame drifted from main: {bad} px > 24 levels, mean={mean:.4f}"
+    print(f"default render vs main frame: mean |d|={mean:.4f}, px over 24 levels: {bad} OK")
 
 
 def check_chase_render_deterministic() -> None:
@@ -178,6 +178,36 @@ def check_pull_back_shrinks_ego() -> None:
     print("ego footprint px^2 by pull-back 18/26/36/46/64/90 m: " + ", ".join(f"{a:.0f}" for a in areas) + " OK")
 
 
+def check_road_surface_needs_both_edges() -> None:
+    import math
+
+    from python.viz.stage import ASPHALT, VOID, Cam, VizUI, render_stage
+
+    assert sum(abs(a - b) for a, b in zip(ASPHALT, VOID)) >= 30, "road surface must read against the void"
+
+    def edge(side: str, x0: float) -> dict:
+        return {"side": side, "kind": "stub", "points": [{"x": x0, "y": float(y)} for y in range(-20, 121, 5)]}
+
+    def frame(edges: list) -> np.ndarray:
+        ui = VizUI()
+        ui.chase_far = True
+        ui.layers = {0}
+        ui.show_nerd = False
+        return render_stage({"road_edges": edges, "ego": {"speed_mps": 5.0}}, ui=ui)
+
+    cam = Cam(chase_far=True)
+    u, v = cam.project(3.6, 25.0, 0.0)
+    both = frame([edge("left", -9.0), edge("right", 9.0)])
+    assert tuple(int(c) for c in both[v, u]) == ASPHALT, both[v, u]
+    for label, edges in (("none", []), ("left only", [edge("left", -9.0)]), ("right only", [edge("right", 9.0)])):
+        got = tuple(int(c) for c in frame(edges)[v, u])
+        assert got != ASPHALT, f"{label}: road filled without a pair of edges, pixel {got}"
+    outside = cam.project(14.0, 25.0, 0.0)
+    assert tuple(int(c) for c in both[outside[1], outside[0]]) != ASPHALT, "fill leaked past the road edge"
+    assert math.isfinite(float(both.mean()))
+    print("road surface: filled between a left and right edge, not with none/one, not past the edge OK")
+
+
 def check_speed_readout() -> None:
     from python.viz.stage import chase_speed_text
 
@@ -225,6 +255,10 @@ def check_cli_flag_opt_in() -> None:
     choice = resolve_main_view(on)
     assert choice.view == "classic" and choice.classic_enabled is True, choice
     assert resolve_main_view(bare).view != "classic" or bare.enable_classic_view
+    src = (ROOT / "python" / "run_vision.py").read_text(encoding="utf-8")
+    assert src.index("ui = VizUI()") < src.index('ui.chase_far = bool(getattr(args, "chase_far", False))') < src.index(
+        "ui.record_browser = _ask_strip_folder"
+    ), "the supervisor must hand --chase-far to the VizUI it draws with"
     print("CLI: --chase-far defaults off; on, it selects the stage view without touching the default OK")
 
 
@@ -235,6 +269,7 @@ CHECKS = [
     check_ribbon_on_road_below_horizon,
     check_ego_centered_and_small,
     check_pull_back_shrinks_ego,
+    check_road_surface_needs_both_edges,
     check_speed_readout,
     check_bev_wins_over_chase_far,
     check_cli_flag_opt_in,

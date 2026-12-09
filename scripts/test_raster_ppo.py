@@ -587,7 +587,7 @@ def check_resume_script() -> None:
         # --resume without a state file must fail loudly instead of silently starting over
         r = subprocess.run(base + ["--iters", "1", "--state", str(d / "nope.npz"), "--resume"], capture_output=True,
                            text=True, env=env, timeout=120, cwd=str(ROOT))
-        assert r.returncode != 0, "--resume with a missing state file did not fail"
+        assert r.returncode == 2 and "--resume needs an existing --state" in r.stderr, (r.returncode, r.stderr[-300:])
     print("  R3 script: --state/--resume 2+2 iterations == 4 continuous; --resume without a state file fails")
 
 
@@ -651,6 +651,17 @@ def check_shaping_training_only() -> None:
         assert "config" in str(e)
     else:
         raise AssertionError("resume accepted a run without the saved shaping weights")
+    # each weight is checked on its own: goal-only and progress-only shaped states
+    for wp, wg in ((0.0, 1.0), (0.05, 0.0)):
+        one = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=1, shape_progress_w=wp, shape_goal_w=wg, **kw)
+        for wp2, wg2 in ((0.0, 0.0), (wp, wg + 0.5), (wp + 0.01, wg)):
+            try:
+                Q.train_ppo(road, tr, params, init_policy=None, iters=1, resume=one["state"], shape_progress_w=wp2,
+                            shape_goal_w=wg2, **kw)
+            except ValueError as e:
+                assert "config" in str(e)
+            else:
+                raise AssertionError(f"resume accepted shaping ({wp2}, {wg2}) on a ({wp}, {wg}) state")
     again = Q.train_ppo(road, tr, params, init_policy=None, iters=1, resume=shaped["state"],
                         shape_progress_w=0.05, shape_goal_w=1.0, **kw)
     full = Q.train_ppo(road, tr, params, init_policy=bc, seed=3, iters=4, shape_progress_w=0.05, shape_goal_w=1.0, **kw)

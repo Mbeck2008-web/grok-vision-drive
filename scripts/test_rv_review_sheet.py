@@ -125,6 +125,66 @@ def test_overlay_and_labels() -> None:
     assert S.format_counts("black", 210_416, FRAME_PX) == "black: 210,416 px (40.590%)"
 
 
+def _fence(h: int = 540, w: int = 960) -> np.ndarray:
+    """Clean fence: 6 px posts every 80 px and two 6 px rails at ~10 m, background ~80 m."""
+    d = np.full((h, w), 80.0)
+    for x0 in range(20, w, 80):
+        d[200:400, x0:x0 + 6] = 10.0
+    d[250:256, :] = 10.0
+    d[330:336, :] = 10.0
+    return d
+
+
+def test_shred_clean_fence_is_zero() -> None:
+    d = _fence()
+    ok = np.ones(d.shape, bool)
+    assert S.shred_mask(d, ok).sum() == 0, int(S.shred_mask(d, ok).sum())
+    # a single step edge, a diagonal staircase edge and grazing ground (1.5 % per row) are legit silhouettes / surfaces
+    step = np.full((540, 960), 10.0); step[:, 480:] = 80.0
+    assert S.shred_mask(step, ok).sum() == 0
+    yy, xx = np.mgrid[0:540, 0:960]
+    diag = np.where(xx > yy * 1.7, 80.0, 10.0)
+    assert S.shred_mask(diag, ok).sum() == 0, int(S.shred_mask(diag, ok).sum())
+    ground = 5.0 * 1.015 ** np.arange(540, dtype=float)[:, None] * np.ones((1, 960))
+    ground = np.minimum(ground, 700.0)
+    assert S.shred_mask(ground, ok).sum() == 0
+    # invalid pixels never count: checkerboard of 10 m and the 1000 m sky dome (not geometry) and an undrawn region
+    dome = np.where((xx + yy) % 2 == 0, 10.0, 1000.0)
+    assert S.shred_mask(dome, ok).sum() == 0
+    assert S.shred_mask(np.where((xx + yy) % 2 == 0, 10.0, 80.0), np.zeros_like(ok)).sum() == 0
+
+
+def test_shred_speckled_fence_is_high() -> None:
+    ok = np.ones((540, 960), bool)
+    yy, xx = np.mgrid[0:540, 0:960]
+    region = (yy >= 200) & (yy < 400) & (xx >= 100) & (xx < 500)
+    n_region = int(region.sum())
+    for name, pattern in (("checker 1 px", (xx + yy) % 2 == 0),            # arm S
+                          ("row streaks 1 px", yy % 2 == 0),                # arm S (up/down)
+                          ("col streaks 1 px", xx % 2 == 0),                # arm S (left/right)
+                          ("stripes 3 px", (xx // 3) % 2 == 0),             # arm W only
+                          ("blocks 2x2", ((xx // 2) + (yy // 2)) % 2 == 0)):  # arm W
+        d = _fence()
+        d[region] = np.where(pattern[region], 10.0, 80.0)  # interleaved near / far depth inside the fence region
+        got = S.shred_mask(d, ok)
+        inside = int((got & region).sum())
+        assert inside >= 0.5 * n_region, (name, inside, n_region)
+        outside = int((got & ~region).sum())
+        assert outside <= 0.05 * n_region, (name, outside)  # flagging stays about the speckled region (edges of it)
+
+
+def test_shred_overlay_and_footer() -> None:
+    z = np.zeros((2, 3), bool)
+    r = S.classify_ab(~z, z, z, z)
+    img = np.full((2, 3, 3), 200, np.uint8)
+    sh = _b(["x..", "..."])
+    out = S.overlay_ab(img, r, sh)
+    assert tuple(out[0, 0]) == S.SHRED_RGB and tuple(out[1, 1]) == (90, 90, 90)
+    assert len({S.A_RGB, S.B_RGB, S.SHRED_RGB}) == 3
+    assert S.format_counts("shred", 1_234, FRAME_PX) == "shred: 1,234 px (0.238%)", S.format_counts("shred", 1_234, FRAME_PX)
+    assert S.overlay_ab(img, r).shape == img.shape  # shred is optional
+
+
 def test_compose_sheet() -> None:
     rng = np.random.default_rng(3)
     tile = lambda h, w: rng.integers(0, 255, (h, w, 3), dtype=np.uint8)  # noqa: E731
@@ -137,7 +197,8 @@ def test_compose_sheet() -> None:
 
 
 def run_unit() -> None:
-    for fn in (test_classifier_counts, test_classifier_edges, test_sky_seen_rays, test_overlay_and_labels, test_compose_sheet):
+    for fn in (test_classifier_counts, test_classifier_edges, test_sky_seen_rays, test_overlay_and_labels, test_compose_sheet,
+               test_shred_clean_fence_is_zero, test_shred_speckled_fence_is_high, test_shred_overlay_and_footer):
         fn()
         print(f"ok  {fn.__name__}")
     print("PARITY vs audit 9444f4a NOT RUN in the suite (explicit manual mode: --parity, needs box clip data)")

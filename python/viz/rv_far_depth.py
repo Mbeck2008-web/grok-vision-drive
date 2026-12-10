@@ -355,11 +355,17 @@ def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, 
             continue
         u = dvec / length
         t = v @ u
-        perp = np.linalg.norm(v - t[:, None] * u[None, :], axis=1)
-        rad = np.clip(t * tan_a, float(min_radius_m), float(max_radius_m))
+        # only a point strictly between the camera and the target, high enough, can get alpha < 1 (every other point keeps
+        # min(a, 1.0) == a), so the distance / smoothstep work runs on those few points only; per-point arithmetic is unchanged
+        i = np.flatnonzero((t > 0.0) & (t < length) & high)
+        if i.size == 0:
+            continue
+        ti = t[i]
+        perp = np.linalg.norm(v[i] - ti[:, None] * u[None, :], axis=1)
+        rad = np.clip(ti * tan_a, float(min_radius_m), float(max_radius_m))
         x = np.clip(perp / rad, 0.0, 1.0)
         at = float(floor) + (1.0 - float(floor)) * (x * x * (3.0 - 2.0 * x))
-        a = np.minimum(a, np.where((t > 0.0) & (t < length) & high, at, 1.0))
+        a[i] = np.minimum(a[i], at)
     return a.astype(np.float32)
 
 

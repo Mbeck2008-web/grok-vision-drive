@@ -49,6 +49,21 @@ DIM = 0.45               # drawn pixels are dimmed under the overlay (the audit'
 WINDOW_S_NAME = "MEMORY_MAX_AGE_S"
 TILE_W, TILE_H = 960, 540
 
+# Shred / streak metric: the rule is pre-registered in scratch/reviewsheet/shred_preregistration.md and was fixed before
+# it was run on any real frame. Do not tune these toward results; report a bad metric as bad.
+#   jump(a, b)  = |Da - Db| > max(SHRED_X_ABS_M, SHRED_X_REL * min(Da, Db))
+#   arm S       = pixel differs with the SAME sign (nearer than both / farther than both) from its left AND right neighbours,
+#                 or from its up AND down neighbours (a spike)
+#   arm W       = >= SHRED_WIN_JUMPS jumps between consecutive valid pixels in the 1 x SHRED_WIN row window or the
+#                 SHRED_WIN x 1 column window centred on the pixel (alternation); flags the centre pixel
+#   valid       = drawn (fresh or memory) with finite depth in (0, SHRED_MAX_DEPTH_M); sky dome / inpaint excluded
+SHRED_X_ABS_M = 1.0
+SHRED_X_REL = 0.10
+SHRED_WIN = 9
+SHRED_WIN_JUMPS = 3
+SHRED_MAX_DEPTH_M = 800.0
+SHRED_RGB = (255, 200, 0)  # third mask colour: yellow
+
 
 # ----------------------------------------------------------------------------------------------- pure: classifier
 @dataclass(frozen=True)
@@ -105,6 +120,11 @@ def sky_seen_rays(dirs: np.ndarray, rot_i: np.ndarray, frames: list[dict]) -> np
         vv = np.where(ok, v, 0).astype(int)
         seen |= ok & ts[vv, uu]
     return seen
+
+
+def shred_mask(depth_m: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Bool (h, w): pixels flagged by the pre-registered shred rule (arm S or arm W, see the constants above)."""
+    raise NotImplementedError("shred_mask: pre-registered rule is committed first, implementation follows the fail-first tests")
 
 
 # ----------------------------------------------------------------------------------------------- pure: drawing

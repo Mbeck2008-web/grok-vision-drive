@@ -119,6 +119,27 @@ class CameraSchedule:
         assert self.anchor is not None
         return self.anchor + math.fmod(max(0.0, self.phases.get(cid, 0.0)), period)
 
+    def peek(self, now_s: float, cams: Any) -> list[str]:
+        """Cameras ``tick`` would take at ``now_s``, without advancing the grid."""
+        now = float(now_s)
+        anchor = now if self.anchor is None else self.anchor
+        lead = 0.0 if self.prev_tick is None else max(0.0, now - self.prev_tick) / 2.0
+        taken: list[str] = []
+        for cam in cams:
+            cid = str(cam)
+            hz = self.rates.get(cid, 0.0)
+            if hz <= 0.0:
+                continue
+            period = 1.0 / hz
+            if self.next_due.get(cid) is None:
+                due_at = anchor + math.fmod(max(0.0, self.phases.get(cid, 0.0)), period)
+            else:
+                due_at = self.next_due[cid]
+            if now + min(lead, period / 2.0) + _PHASE_EPS_S < due_at:
+                continue
+            taken.append(cid)
+        return taken
+
     def tick(self, now_s: float, cams: Any) -> list[str]:
         """Cameras whose frame this tick takes. ``now_s`` is monotonic."""
         now = float(now_s)

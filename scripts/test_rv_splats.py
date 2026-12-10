@@ -9,6 +9,8 @@ S1 (fail-first) A near box (a lead car, 15 m) on a road in front of a far wall (
 S2 ``bridge_disocclusions`` never fills a run whose two sides differ in depth by more than max(1 m, 40 % of the nearer side).
 S3 ``render_round_splats``: the size parameter is real (coverage grows with size), a far splat never paints over a nearer surface
    (no bleed across a depth edge), no NaN, deterministic.
+S5 ``sky_fill``: sky only at / above the world horizon per pixel (pitch, roll, ego slope); below it an unseen pixel stays the gap.
+S6 ``shadow_fill``: no ground shade on a gap with a drawn object below it in its column (the road behind a lead car).
 S4 Default path: ``render_far(..., splat_px=None)`` is byte-identical to ``render_far`` without the kwarg.
 """
 from __future__ import annotations
@@ -165,7 +167,63 @@ def main() -> None:
     test_bridge_step_bound()
     test_round_splats()
     test_default_identical()
+    test_sky_fill_horizon()
+    test_shadow_fill_behind_object()
     print("test_rv_splats: OK")
+
+
+
+def _rolled(cam, roll_deg):
+    """``cam`` rolled about its optical axis."""
+    import dataclasses
+    a = np.radians(roll_deg)
+    r, u = np.asarray(cam.right, float), np.asarray(cam.up, float)
+    return dataclasses.replace(cam, right=tuple(np.cos(a) * r + np.sin(a) * u), up=tuple(-np.sin(a) * r + np.cos(a) * u))
+
+
+def test_sky_fill_horizon() -> None:
+    """S5 sky_fill: sky only where the pixel's own ray points at or above the world horizon (per pixel, camera pitch + roll,
+    ego slope via ``up``); an unobserved pixel below it is left exactly as rendered (UNKNOWN_RGB gap), open to the top or not."""
+    sky = F.SkyModel.from_samples(np.empty((0, 3)), np.empty((0, 3), np.uint8))
+    for cam, up in ((chase_pose_preset("far", 320, 180), None),
+                    (camera_from_angles("c", (0.0, -14.0, 7.0), 0.0, -20.0, 50.0, 320, 180, far_m=1e6), None),  # pitched down harder
+                    (_rolled(chase_pose_preset("far", 320, 180), 12.0), None),  # rolled camera
+                    (chase_pose_preset("far", 320, 180), (0.0, -np.sin(np.radians(10)), np.cos(np.radians(10))))):  # ego on a 10 deg uphill
+        img = np.empty((180, 320, 3), np.uint8)
+        img[:] = UNKNOWN_RGB
+        obs = np.zeros((180, 320), bool)  # nothing observed: every column is "open to the top"
+        out, mask = F.sky_fill(img, obs, cam, sky, **({} if up is None else {"up": up}))
+        u = np.array([0.0, 0.0, 1.0]) if up is None else np.asarray(up) / np.linalg.norm(up)
+        elev = F.chase_ray_dirs(cam) @ u
+        assert np.array_equal(mask, elev >= 0.0), "sky = ray at or above the world horizon, per pixel"
+        assert (elev < 0).sum() > 1000 and mask.sum() > 200, "precondition: both sides of the horizon in frame"
+        below = elev < 0
+        assert (out[below] == np.asarray(UNKNOWN_RGB, np.uint8)).all(), "below the horizon an unseen pixel stays the UNKNOWN_RGB gap"
+        assert (np.abs(out[mask].astype(int) - np.asarray(UNKNOWN_RGB)).max(axis=1) > 0).all(), "the sky above the horizon is drawn"
+    print("test_rv_splats: sky_fill per-pixel horizon (flat, pitched, rolled, sloped) OK")
+
+
+def test_shadow_fill_behind_object() -> None:
+    """S6 shadow_fill: an unseen ground gap with drawn geometry below it in its column (the road a lead car hides) keeps the
+    UNKNOWN_RGB gap; with nothing below it the plain ground shade near the ego is unchanged."""
+    chase = chase_pose_preset("far", 320, 180)
+    img = np.empty((180, 320, 3), np.uint8)
+    img[:] = UNKNOWN_RGB
+    taken = np.zeros((180, 320), bool)
+    _o0, m0 = F.shadow_fill(img, taken, chase, (100, 100, 100))
+    assert m0.sum() > 1000, "precondition: the shade reaches these pixels when nothing is drawn"
+    ys, xs = np.nonzero(m0)
+    car = np.zeros_like(taken)
+    car[int(np.percentile(ys, 60)):int(np.percentile(ys, 60)) + 10, 140:180] = True  # a lead car drawn in the shaded area
+    out, m = F.shadow_fill(img, car, chase, (100, 100, 100))
+    above = np.zeros_like(taken)
+    above[:int(np.percentile(ys, 60)), 140:180] = True
+    assert not (m & above).any(), "the gap above (behind) the car gets no ground shade"
+    assert (out[above & ~car] == np.asarray(UNKNOWN_RGB, np.uint8)).all(), "it stays UNKNOWN_RGB"
+    other = m0 & ~car
+    other[:, 130:190] = False
+    assert np.array_equal(m[other], m0[other]), "the shade elsewhere is unchanged"
+    print("test_rv_splats: shadow_fill leaves the gap behind a car OK")
 
 
 if __name__ == "__main__":

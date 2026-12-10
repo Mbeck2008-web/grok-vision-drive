@@ -612,9 +612,11 @@ def check_sky_fill_never_overwrites_geometry() -> None:
     # colour follows the ray elevation, smoothly (no flat fill)
     top, near_h = out[2, 20].astype(int), out[hz - 1, 20].astype(int)
     assert not np.array_equal(top, near_h)
-    # the open top of the picture below the horizon (nothing observed above it) is sky; so is a pixel above the
-    # horizon that sits under a building (rule: at/above the horizon OR open to the top)
-    assert mask[hz + 2:hz + 7, :60].all() and mask[hz + 2:hz + 7, 100:].all(), "unobserved rows open to the top are sky even just below the horizon"
+    # rv-splats (CHANGED ASSERTION, was: "unobserved rows open to the top are sky even just below the horizon"): that rule painted
+    # the unseen road behind a lead car as sky (Historian bisect, repro_smear 914/914 px). Below the horizon an unobserved pixel
+    # is never sky and keeps its input value (the UNKNOWN_RGB gap); a pixel above the horizon under a building is still sky.
+    assert not mask[hz + 2:hz + 7, :].any(), "unobserved rows below the horizon are not sky, open to the top or not"
+    assert np.array_equal(out[hz + 2:hz + 7], img[hz + 2:hz + 7]), "below the horizon an unobserved pixel is left as it was"
     assert mask[hz - 2, 80], "above the horizon counts as sky even with geometry higher up the column"
     # colour follows the ray azimuth too: green sky to the left, blue to the right of the view
     dirs2, cols2 = _sky_samples(colour=lambda d: np.array([40.0, 200.0, 60.0]) if d[0] < 0 else np.array([40.0, 60.0, 200.0]))

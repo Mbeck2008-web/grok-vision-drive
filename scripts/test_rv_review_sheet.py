@@ -185,6 +185,51 @@ def test_shred_overlay_and_footer() -> None:
     assert S.overlay_ab(img, r).shape == img.shape  # shred is optional
 
 
+def test_mosaic_quantised_ramp_flags() -> None:
+    yy, xx = np.mgrid[0:540, 0:960]
+    ok = np.ones((540, 960), bool)
+    for tile, step in ((6, 2.0), (10, 3.0), (16, 4.0)):
+        d = 20.0 + step * (xx // tile)  # smooth ramp quantised into `tile`-px constant tiles, rising to the right
+        got = S.mosaic_mask(d.astype(float), ok)
+        # interior columns of each tile that lies fully inside the frame and has tiles on both sides
+        inner = np.zeros_like(ok)
+        for x0 in range(tile, 960 - tile, tile):
+            inner[:, x0 + 1:x0 + tile - 1] = True
+        frac = (got & inner).sum() / inner.sum()
+        assert frac >= 0.5, (tile, frac)
+
+
+def test_mosaic_ramp_plane_and_single_edge_do_not_flag() -> None:
+    yy, xx = np.mgrid[0:540, 0:960]
+    ok = np.ones((540, 960), bool)
+    for slope in (0.02, 0.1, 0.3):  # per-pixel slope below the jump threshold T = max(1, 0.1 d)
+        assert S.mosaic_mask((10.0 + slope * xx).astype(float), ok).sum() == 0, slope
+    plane = 30.0 + 0.05 * xx + 0.08 * yy  # sloped plane
+    assert S.mosaic_mask(plane.astype(float), ok).sum() == 0
+    step = np.where(xx < 480, 10.0, 80.0).astype(float)  # single real silhouette edge between two large regions
+    assert S.mosaic_mask(step, ok).sum() == 0
+    ramp_step = np.where(xx < 480, 10.0 + 0.05 * xx, 60.0 + 0.05 * xx).astype(float)  # one step between two ramps
+    assert S.mosaic_mask(ramp_step, ok).sum() == 0
+    # a wide flat region bounded by steps (> 16 px) and a narrow one (< 5 px) are not mosaic
+    wide = np.full((540, 960), 80.0); wide[:, 400:430] = 10.0
+    assert S.mosaic_mask(wide, ok).sum() == 0
+    narrow = np.full((540, 960), 80.0); narrow[:, 400:403] = 10.0
+    assert S.mosaic_mask(narrow, ok).sum() == 0
+    # a flat block of 8 px bounded by steps on both sides IS mosaic (sanity: the measure can fire)
+    blk = np.full((540, 960), 80.0); blk[:, 400:408] = 10.0
+    assert S.mosaic_mask(blk, ok).sum() > 0
+
+
+def test_mosaic_stair_ramp_not_flagged_when_tiles_are_sloped() -> None:
+    # quantised-looking tiles that are themselves sloped (planar ramp segments) must not be mosaic
+    yy, xx = np.mgrid[0:540, 0:960]
+    ok = np.ones((540, 960), bool)
+    tile = 10
+    d = 20.0 + 3.0 * (xx // tile) + 0.25 * (xx % tile)  # each tile rises 2.25 m inside, steps 3 m at tile ends... interior range
+    got = S.mosaic_mask(d.astype(float), ok)
+    assert got.sum() == 0, int(got.sum())
+
+
 def test_compose_sheet() -> None:
     rng = np.random.default_rng(3)
     tile = lambda h, w: rng.integers(0, 255, (h, w, 3), dtype=np.uint8)  # noqa: E731
@@ -198,7 +243,9 @@ def test_compose_sheet() -> None:
 
 def run_unit() -> None:
     for fn in (test_classifier_counts, test_classifier_edges, test_sky_seen_rays, test_overlay_and_labels, test_compose_sheet,
-               test_shred_clean_fence_is_zero, test_shred_speckled_fence_is_high, test_shred_overlay_and_footer):
+               test_shred_clean_fence_is_zero, test_shred_speckled_fence_is_high, test_shred_overlay_and_footer,
+               test_mosaic_quantised_ramp_flags, test_mosaic_ramp_plane_and_single_edge_do_not_flag,
+               test_mosaic_stair_ramp_not_flagged_when_tiles_are_sloped):
         fn()
         print(f"ok  {fn.__name__}")
     print("PARITY vs audit 9444f4a NOT RUN in the suite (explicit manual mode: --parity, needs box clip data)")

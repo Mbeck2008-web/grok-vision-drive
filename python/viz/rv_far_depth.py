@@ -51,7 +51,10 @@ FADE_TARGETS: tuple[tuple[float, float, float], ...] = (  # ego body, the road a
     (-3.0, 10.0, 1.0), (3.0, 10.0, 1.0), (-3.0, 25.0, 1.0), (3.0, 25.0, 1.0))
 FADE_HALF_ANGLE_DEG: float = 10.0  # a point blocks the line of sight when it is within this cone half-angle (or FADE_MIN_RADIUS_M) of the ray
 FADE_MIN_RADIUS_M: float = 1.2
-FADE_MAX_RADIUS_M: float = 5.0  # the cone stops widening here: a 10 deg cone is 17 m wide at 100 m and would thin out far trees beside the road
+FADE_MAX_RADIUS_M: float = 4.4  # (centre-line targets) the cone stops widening here: a 10 deg cone is 17 m wide at 100 m and would thin out far trees beside the road;
+#                               v7: 4.4 (was 5.0) so walls >= 4.5 m off the centre line are not inside it (a 9 m tunnel); a narrower road fades its walls
+FADE_CORE_DEG: float = 4.0  # v7: alpha = floor inside this half-angle (the plateau) ...
+FADE_LATERAL_MAX_RADIUS_M: float = 2.0  # ... lane-edge targets (|x| > 0.5 m) widen no further than this (v3-v6: 5.0: they faded the tunnel walls)
 FADE_ALPHA_FLOOR: float = 0.02  # smooth fade, never a hard delete: alpha runs from this (~0, on the ray) to 1 (at the cone edge)
 FADE_MIN_HEIGHT_M: float = 2.5  # points below this (the road, cars, trucks, signs) never fade: only overhead structure (ceilings, overhangs, canopies)
 FAR_FOOT_BEYOND_M: float = 120.0  # limit_far_foot: points farther than this from the chase camera ...
@@ -95,6 +98,7 @@ __all__ = [
     "hires_depth_source",
     "limit_far_foot",
     "occluder_alpha",
+    "render_memory_far",
     "render_far",
     "resize_bilinear",
 ]
@@ -333,19 +337,24 @@ def limit_elevated_foot(foot: np.ndarray, pts: np.ndarray, chase: CameraPose, *,
 
 def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, half_angle_deg: float = FADE_HALF_ANGLE_DEG,
                    min_radius_m: float = FADE_MIN_RADIUS_M, max_radius_m: float = FADE_MAX_RADIUS_M, floor: float = FADE_ALPHA_FLOOR,
-                   min_height_m: float = FADE_MIN_HEIGHT_M) -> np.ndarray:
+                   min_height_m: float = FADE_MIN_HEIGHT_M, core_deg: float = FADE_CORE_DEG,
+                   lateral_max_radius_m: float = FADE_LATERAL_MAX_RADIUS_M) -> np.ndarray:
     """Per-point alpha in [floor, 1]: how much a point blocks the chase camera's line of sight to the ego / the road ahead.
 
-    For each target T (ego frame) the ray runs camera -> T. A point strictly between the camera and T whose distance to the ray is
-    inside the cone radius clip(t * tan(half_angle), min_radius_m, max_radius_m) gets alpha = floor + (1 - floor) * smoothstep(dist / radius):
-    ``floor`` on the ray, 1 at the cone edge. Alpha is the minimum over targets. Points off every ray, beyond a target, or lower than
-    ``min_height_m`` (the road) keep alpha 1. Smooth, never a hard delete."""
+    For each target T (ego frame) the ray runs camera -> T. A point strictly between the camera and T gets alpha = ``floor`` inside the
+    CORE (distance to the ray <= t * tan(core_deg), t = distance along the ray) and rises smoothly (smoothstep) to 1 at the cone EDGE,
+    radius clip(t * tan(half_angle_deg), min_radius_m, max_radius_m); the edge never reaches farther than ``max_radius_m`` (centre-line
+    targets) or ``lateral_max_radius_m`` (the lane-edge targets, |x| > 0.5 m), and the core never farther than 0.85 of the edge. v7: a
+    plateau (the v3-v6 profile was ~0 only ON the ray, 1 at 5 m: walls inside that disc faded and the ceiling next to the ray stayed
+    half opaque). Alpha is the minimum over targets. Points off every cone, beyond a target, or lower than ``min_height_m`` (the road)
+    keep alpha 1. Smooth, never a hard delete."""
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     a = np.ones(p.shape[0], np.float64)
     if p.shape[0] == 0:
         return a.astype(np.float32)
     c = np.asarray(chase.pos, np.float64)
-    tan_a = math.tan(math.radians(float(half_angle_deg)))
+    tan_e = math.tan(math.radians(float(half_angle_deg)))
+    tan_c = math.tan(math.radians(float(core_deg)))
     v = p - c[None, :]
     high = p[:, 2] >= float(min_height_m)
     for tgt in targets:
@@ -356,8 +365,10 @@ def occluder_alpha(pts: np.ndarray, chase: CameraPose, targets=FADE_TARGETS, *, 
         u = dvec / length
         t = v @ u
         perp = np.linalg.norm(v - t[:, None] * u[None, :], axis=1)
-        rad = np.clip(t * tan_a, float(min_radius_m), float(max_radius_m))
-        x = np.clip(perp / rad, 0.0, 1.0)
+        cap = float(max_radius_m) if abs(float(tgt[0])) <= 0.5 else float(lateral_max_radius_m)
+        edge = np.clip(t * tan_e, float(min_radius_m), cap)
+        core = np.minimum(t * tan_c, 0.85 * edge)
+        x = np.clip((perp - core) / np.maximum(edge - core, 1e-6), 0.0, 1.0)
         at = float(floor) + (1.0 - float(floor)) * (x * x * (3.0 - 2.0 * x))
         a = np.minimum(a, np.where((t > 0.0) & (t < length) & high, at, 1.0))
     return a.astype(np.float32)
@@ -776,6 +787,47 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
             n += int(sel.size)
         out = _F.SplatRender(np.clip(np.rint(rgb), 0, 255).astype(np.uint8), depth, obs, base.label, n, base.height_m)
     return inpaint_sky(out, chase) if sky_fill else out
+
+
+def render_memory_far(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray, *, fade: bool = True,
+                      dilate_px: int = _F.MEMORY_DILATE_PX, voxel_m: float = _F.MEMORY_VOXEL_M):
+    """v7: ``rv_far_view.render_memory`` with the occluder fade (the opt-in far path's memory layer).
+
+    The fresh cloud is faded by ``render_far`` but the memory layer was drawn opaque (``occluder_alpha`` never saw its points), so a tunnel
+    ceiling that lay between the chase camera and the ego, seen only on earlier ticks, was filled in at alpha 1. Here the memory points get
+    the same ``occluder_alpha`` (points already in the chase frame, like ``render_memory``): solid points render as usual; faded ones are drawn
+    in ``FADE_LEVELS`` alpha layers, most transparent first, blended over what the solid memory layer shows (never over something nearer).
+    With nothing faded (or ``fade=False``) the result is ``render_memory`` exactly. ``label`` = age in ms, as in ``render_memory``."""
+    p = np.asarray(pts, np.float64).reshape(-1, 3)
+    cols = np.asarray(rgb, np.uint8).reshape(-1, 3)
+    ft = np.asarray(foot, np.float64).reshape(-1)
+    age = np.asarray(age_s, np.float64).reshape(-1)
+    alpha = occluder_alpha(p, chase) if (fade and len(p)) else np.ones(len(p), np.float32)
+    solid = alpha >= 0.999
+    base = _F.render_memory(p[solid], cols[solid], ft[solid], age[solid], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m)
+    if solid.all():
+        return base
+    rgbf = base.rgb.astype(np.float64)
+    depth = base.depth_m.copy()
+    obs = base.observed.copy()
+    label = base.label.copy() if base.label is not None else np.zeros(obs.shape, np.int32)
+    idx = np.nonzero(~solid)[0]
+    lvl = np.clip(np.rint((alpha[idx] - FADE_ALPHA_FLOOR) / (1.0 - FADE_ALPHA_FLOOR) * (FADE_LEVELS - 1)).astype(np.int64), 0, FADE_LEVELS - 1)
+    n = int(solid.sum())
+    for k in range(FADE_LEVELS):
+        sel = idx[lvl == k]
+        if sel.size == 0:
+            continue
+        a_k = FADE_ALPHA_FLOOR + (1.0 - FADE_ALPHA_FLOOR) * k / (FADE_LEVELS - 1)
+        lay = _F.render_memory(p[sel], cols[sel], ft[sel], age[sel], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m)
+        show = lay.observed & (~base.observed | (lay.depth_m < base.depth_m))
+        rgbf[show] = a_k * lay.rgb[show].astype(np.float64) + (1.0 - a_k) * rgbf[show]
+        new = show & ~obs
+        depth[new] = lay.depth_m[new]
+        label[new] = lay.label[new]
+        obs |= show
+        n += int(sel.size)
+    return _F.SplatRender(np.clip(np.rint(rgbf), 0, 255).astype(np.uint8), depth, obs, label, n, base.height_m)
 
 
 _far_to_cap = far_to_cap  # the flag argument above shadows the function name inside hires_depth_source

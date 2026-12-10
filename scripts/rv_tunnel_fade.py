@@ -150,7 +150,8 @@ def render_variant(ticks: list, drop: frozenset = frozenset(), fade: bool = Fals
     layer_id = obs.astype(np.int8)
     if len(mem) > 0:
         mp, mrgb, mfoot, mt = mem.points(float(cur["t"]))
-        lay = F.render_memory(mp - np.array([0.0, cur["y"], 0.0]), mrgb, mfoot, float(cur["t"]) - mt, chase, obs)
+        rm = D.render_memory_far if fade else F.render_memory  # v7: the opt-in far path fades its memory layer too (Tracer; was F.render_memory for every variant)
+        lay = rm(mp - np.array([0.0, cur["y"], 0.0]), mrgb, mfoot, float(cur["t"]) - mt, chase, obs)
         img, filled = F.fill_unobserved(img, obs, lay)
         depth = np.where(filled, np.asarray(lay.depth_m, np.float64), depth)
         layer_id = np.where(filled, 2, layer_id).astype(np.int8)

@@ -90,6 +90,7 @@ class Clip:
         # opt-in (--far-at-cap): a NON-sky pixel at the sensor's no-return value is drawn at the sensor far range
         # (rv_far_depth.depth_cap_m) instead of being dropped; default OFF = output identical to main
         self.far_at_cap = bool(far_at_cap)
+        self.splat_px = None  # rv-splats: --splat-px (far path only): round splats of this minimum diameter instead of dots / rectangles
         clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
         if [r["i"] for r in self.rows] != list(range(len(self.rows))):
@@ -454,7 +455,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out)
     pts = cloud.pts
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
-        sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, neighbours=nbr_out[0] if nbr_out else None)
+        sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, neighbours=nbr_out[0] if nbr_out else None,
+                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px}))
     else:
         sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()
@@ -614,6 +616,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
     ap.add_argument("--far-at-cap", action="store_true",
                     help="draw non-sky pixels at the sensor's no-return value at the sensor far range (rv_far_depth); default off")
+    ap.add_argument("--splat-px", type=float, default=None,
+                    help="with --far-at-cap: draw points as round soft splats of at least this diameter in px (e.g. 1.5 .. 6)")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -720,6 +724,10 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
 def main(argv=None) -> None:
     a = parse_args(argv)
     clip = Clip(Path(a.clip), far_at_cap=a.far_at_cap)
+    if a.splat_px is not None:
+        if not a.far_at_cap:
+            raise SystemExit("--splat-px needs --far-at-cap")
+        clip.splat_px = float(a.splat_px)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)

@@ -77,7 +77,8 @@ BRIDGE_EDGE_ALPHA: float = 0.45
 BRIDGE_EDGE_MAX_PX: int = 24  # a bridge across a depth step (rel > HI) fades out by this run length
 BRIDGE_REL_END: float = 6.0  # ... and on to 0 here (an object against the far background: left empty)
 BRIDGE_STEP_ABS_M: float = 1.0  # rv-splats: a run whose two sides differ in depth by more than max(this, BRIDGE_STEP_REL x the nearer) is a
-BRIDGE_STEP_REL: float = 0.10  # depth discontinuity (a lead car against what is behind it): never bridged, the unseen area stays empty
+BRIDGE_STEP_REL: float = BRIDGE_REL_LO  # depth discontinuity (a lead car against what is behind it): never bridged, the unseen area stays empty.
+# 0.10 put the hillside stripes back (clip_015 t160 stripe 0.0904 > 0.02); 0.4 (the 'one surface' bound above) gives 0.0071 and 0 px smear in the S1 box test
 DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 
 __all__ = [
@@ -98,6 +99,7 @@ __all__ = [
     "limit_far_foot",
     "occluder_alpha",
     "render_far",
+    "render_round_splats",
     "resize_bilinear",
 ]
 
@@ -731,9 +733,90 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
 FADE_LEVELS: int = 12  # alpha is quantised to this many layers for the composite
 
 
+ROUND_SPLAT_DEPTH_REL: float = 0.03  # rv-splats: splat pixels within this x the front depth (+ ROUND_SPLAT_DEPTH_ABS_M) of a pixel are one surface and blend
+ROUND_SPLAT_DEPTH_ABS_M: float = 0.15
+ROUND_SPLAT_CHUNK: int = 6_000_000  # max (point, pixel) writes per chunk: bounds the memory of a 2 M point frame
+
+
+def render_round_splats(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, size_px: float,
+                        labels: np.ndarray | None = None, max_radius_px: float | None = None):
+    """rv-splats: round, soft-edged splats instead of square dots. A point covers a disc of diameter max(``size_px``, its footprint in
+    px) (footprint capped at ``2 x max_radius_px``, default ``rv_far_view.RV_FAR_MAX_SPLAT_RADIUS_PX``), centred on its sub-pixel
+    projection. Two passes: a z-buffer (front depth per pixel), then only splat pixels on the front surface (within
+    ``ROUND_SPLAT_DEPTH_REL`` / ``_ABS_M``) blend their colour with a Gaussian weight (sigma = radius / 2): neighbouring splats of one
+    surface merge, a far splat never bleeds over a nearer surface. Label / height come from the front-most point. Returns a SplatRender."""
+    h, w = int(chase.height), int(chase.width)
+    rmax = float(_F.RV_FAR_MAX_SPLAT_RADIUS_PX if max_radius_px is None else max_radius_px)
+    out_rgb = np.empty((h, w, 3), np.uint8)
+    out_rgb[:] = np.asarray(_F.UNKNOWN_RGB, np.uint8)
+    out_lab = np.full((h, w), -1, np.int32) if labels is not None else None
+    p = np.asarray(pts, np.float64).reshape(-1, 3)
+    if p.shape[0] == 0:
+        return _F.SplatRender(out_rgb, np.zeros((h, w), np.float32), np.zeros((h, w), bool), out_lab, 0, np.zeros((h, w), np.float32))
+    c = (p - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+    zc = c[:, 2]
+    f = np.asarray(foot, np.float64).reshape(-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ok = np.all(np.isfinite(c), axis=1) & np.isfinite(f) & (zc > chase.near_m) & (zc <= chase.far_m)
+        u = chase.cx + chase.fx * c[:, 0] / zc
+        v = chase.cy - chase.fy * c[:, 1] / zc
+        rad = 0.5 * np.maximum(float(size_px), np.minimum(chase.fy * f / zc, 2.0 * rmax))
+    ok &= np.isfinite(u) & np.isfinite(v) & (u > -rmax - 1) & (u < w + rmax + 1) & (v > -rmax - 1) & (v < h + rmax + 1)
+    idx = np.nonzero(ok)[0]
+    u, v, zc, rad = u[idx], v[idx], zc[idx], rad[idx]
+    kk = np.ceil(rad).astype(np.int64)
+    zbuf = np.full(h * w, np.inf)
+
+    def writes(sel, k):
+        offs = np.arange(-k, k + 1, dtype=np.int64)
+        dy, dx = (a.reshape(-1) for a in np.meshgrid(offs, offs, indexing="ij"))
+        px = np.floor(u[sel])[:, None].astype(np.int64) + dx[None, :]
+        py = np.floor(v[sel])[:, None].astype(np.int64) + dy[None, :]
+        d2 = (px + 0.5 - u[sel, None]) ** 2 + (py + 0.5 - v[sel, None]) ** 2
+        r = rad[sel, None]
+        keep = ((d2 <= r * r) | ((dx == 0) & (dy == 0))[None, :]) & (px >= 0) & (px < w) & (py >= 0) & (py < h)
+        src = np.broadcast_to(sel[:, None], keep.shape)[keep]
+        sig = np.maximum(0.5 * rad[sel], 0.35)
+        wt = np.exp(-0.5 * d2[keep] / sig[np.nonzero(keep)[0]] ** 2)
+        return src, (py * w + px)[keep], wt
+
+    def chunks():
+        for k in np.unique(kk):
+            sel_all = np.nonzero(kk == k)[0]
+            step = max(1, ROUND_SPLAT_CHUNK // (2 * int(k) + 1) ** 2)
+            for s0 in range(0, sel_all.size, step):
+                yield writes(sel_all[s0:s0 + step], int(k))
+
+    for src, flat, _wt in chunks():
+        np.minimum.at(zbuf, flat, zc[src])
+    acc = np.zeros((h * w, 3))
+    wsum = np.zeros(h * w)
+    cc = np.asarray(cols, np.uint8).reshape(-1, 3)[idx].astype(np.float64)
+    best = np.full(h * w, -1, np.int64)
+    for src, flat, wt in chunks():
+        zf = zbuf[flat]
+        front = zc[src] <= zf * (1.0 + ROUND_SPLAT_DEPTH_REL) + ROUND_SPLAT_DEPTH_ABS_M
+        src, flat, wt = src[front], flat[front], wt[front]
+        wsum += np.bincount(flat, wt, minlength=h * w)
+        for ch in range(3):
+            acc[:, ch] += np.bincount(flat, wt * cc[src, ch], minlength=h * w)
+        top = zc[src] == zbuf[flat]
+        best[flat[top]] = src[top]
+    obs = wsum > 0
+    rgb = out_rgb.reshape(-1, 3)
+    rgb[obs] = np.clip(np.rint(acc[obs] / wsum[obs, None]), 0, 255).astype(np.uint8)
+    depth = np.where(obs, zbuf, 0.0).astype(np.float32)
+    hgt = np.zeros(h * w, np.float32)
+    has = best >= 0
+    hgt[has] = p[idx[best[has]], 2].astype(np.float32)
+    if out_lab is not None:
+        out_lab.reshape(-1)[has] = np.asarray(labels).reshape(-1)[idx[best[has]]].astype(np.int32)
+    return _F.SplatRender(rgb.reshape(h, w, 3), depth.reshape(h, w), obs.reshape(h, w), out_lab, int(idx.size), hgt.reshape(h, w))
+
+
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
                fade: bool = True, limit_foot: bool = True, close_gaps: bool = False, neighbours: np.ndarray | None = None,
-               sky_fill: bool = True, bridge_gaps: bool = True):
+               sky_fill: bool = True, bridge_gaps: bool = True, splat_px: float | None = None):
     """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
     (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
     is behind them (never over something nearer). ``close_gaps`` (opt-in, default off since v4): ``close_backdrop``. v4 also caps elevated
@@ -742,7 +825,10 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     v5 ``neighbours`` (``source_neighbours`` / ``merged_neighbours``, (N, 4), optional): elevated points within ``FAR_FOOT_BEYOND_M`` are drawn
     by ``render_gap_rects`` (filled exactly to the next source row / column, soft alpha edge, depth edges left empty) instead of the capped
     square, so a hillside has no stripes. Without it the v4 capped splat is used. ``bridge_gaps`` (default on, only with ``neighbours``): ``bridge_disocclusions``, the soft alpha bridge over runs no camera saw between two elevated surfaces. ``sky_fill`` (default on): ``inpaint_sky``, empty pixels
-    enclosed by dome take the nearest sky colour, nothing outside that footprint. Returns a SplatRender (labels / height from the opaque layer)."""
+    enclosed by dome take the nearest sky colour, nothing outside that footprint. Returns a SplatRender (labels / height from the opaque layer).
+
+    rv-splats ``splat_px`` (default None = the path above, unchanged): every opaque point is drawn by ``render_round_splats`` with that
+    minimum diameter (the gap rectangles and the disocclusion bridge are not used); faded points, sky inpaint as above."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
     foot = np.asarray(foot, np.float64)
@@ -754,13 +840,17 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     alpha = occluder_alpha(pts, chase) if fade else np.ones(len(pts), np.float32)
     solid = alpha >= 0.999
     rect = np.zeros(len(pts), bool)
-    if neighbours is not None and len(pts):
+    if neighbours is not None and len(pts) and splat_px is None:
         nbr = np.asarray(neighbours)
         if nbr.shape != (len(pts), 4):
             raise ValueError(f"neighbours {nbr.shape} / pts {pts.shape} mismatch")
         rect = solid & np.isfinite(zc) & (zc > 0.0) & (zc <= FAR_FOOT_BEYOND_M) & (pts[:, 2] >= ELEV_GROUND_Z_M)
     plain = solid & ~rect
-    base = _F.render_splats(pts[plain], cols[plain], foot[plain], chase, labels=None if labels is None else np.asarray(labels)[plain])
+    if splat_px is None:
+        base = _F.render_splats(pts[plain], cols[plain], foot[plain], chase, labels=None if labels is None else np.asarray(labels)[plain])
+    else:
+        base = render_round_splats(pts[plain], cols[plain], foot[plain], chase, size_px=float(splat_px),
+                                   labels=None if labels is None else np.asarray(labels)[plain])
     if rect.any():
         r_rgb, r_dep, r_obs, r_lab, r_hgt, s_rgb, s_dep, s_alp = render_gap_rects(
             pts, cols, np.asarray(foot0, np.float64), nbr, chase, np.nonzero(rect)[0], labels=labels)
@@ -781,7 +871,7 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
         base = _F.SplatRender(rgb0, dep0, obs0, lab0, base.point_count + int(rect.sum()), hgt0)
     if close_gaps:
         base = close_backdrop(base, chase)
-    if bridge_gaps and neighbours is not None:
+    if bridge_gaps and neighbours is not None and splat_px is None:
         b_rgb, b_dep, b_obs, b_hgt = bridge_disocclusions(base.rgb, base.depth_m, base.observed, base.height_m)
         base = _F.SplatRender(b_rgb, b_dep, b_obs, base.label, base.point_count, b_hgt)
     if solid.all():

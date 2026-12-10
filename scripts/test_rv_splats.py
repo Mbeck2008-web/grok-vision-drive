@@ -6,7 +6,7 @@ S1 (fail-first) A near box (a lead car, 15 m) on a road in front of a far wall (
    leave it empty: 0 px drawn in the occluded zone beyond the reach of one square splat from its edge (zone eroded by
    ``RV_FAR_MAX_SPLAT_RADIUS_PX`` = 8 px: road splats at a grazing angle reach that far sideways; that rim is measured, not hidden:
    at 9444f4a the eroded zone had 598 px drawn, all from ``bridge_disocclusions``).
-S2 ``bridge_disocclusions`` never fills a run whose two sides differ in depth by more than max(1 m, 10 %).
+S2 ``bridge_disocclusions`` never fills a run whose two sides differ in depth by more than max(1 m, 40 % of the nearer side).
 S3 ``render_round_splats``: the size parameter is real (coverage grows with size), a far splat never paints over a nearer surface
    (no bleed across a depth edge), no NaN, deterministic.
 S4 Default path: ``render_far(..., splat_px=None)`` is byte-identical to ``render_far`` without the kwarg.
@@ -111,7 +111,7 @@ def test_bridge_step_bound() -> None:
     dep = np.zeros((H, W), np.float32)
     obs = np.zeros((H, W), bool)
     hgt = np.full((H, W), 2.0, np.float32)
-    for far, should in ((20.5, True), (21.9, True), (23.0, False), (30.0, False), (60.0, False)):
+    for far, should in ((20.5, True), (27.5, True), (28.5, False), (40.0, False), (60.0, False)):
         dep[:] = 0
         obs[:] = False
         rgb[:] = UNKNOWN_RGB

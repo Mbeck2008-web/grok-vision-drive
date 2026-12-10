@@ -324,11 +324,17 @@ def segment_env(index: int) -> tuple[str, str]:
 
 def format_queue_line(stats: dict | None) -> str:
     stats = stats or {}
-    return (
+    line = (
         f"queue={int(stats.get('queue_depth') or 0)} "
         f"peak={int(stats.get('queue_peak') or 0)} "
         f"dropped={int(stats.get('dropped_frames') or 0)}"
     )
+    if "gt_labeled" in stats or "gt_dropped" in stats:
+        line += (
+            f" gt_labeled={int(stats.get('gt_labeled') or 0)}"
+            f" gt_dropped={int(stats.get('gt_dropped') or 0)}"
+        )
+    return line
 
 
 def load_progress(path: Path) -> float:
@@ -2957,6 +2963,17 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 "lane_change_tag": "peak_so_far: a lane-change row's target_heading_rad is the peak heading the sent "
                                    "line has reached so far; older recordings used the full-ramp peak",
             }
+            if writer is not None:
+                st = writer.stats() or {}
+                if "gt_enqueued" in st or "gt_dropped" in st or "gt_labeled" in st:
+                    extra["train_gt"] = {
+                        "enqueued": int(st.get("gt_enqueued") or 0),
+                        "labeled": int(st.get("gt_labeled") or 0),
+                        "dropped": int(st.get("gt_dropped") or 0),
+                        "dropped_job_cap": int(st.get("gt_dropped_job_cap") or 0),
+                        "dropped_byte_cap": int(st.get("gt_dropped_byte_cap") or 0),
+                        "failed": int(st.get("gt_failed") or 0),
+                    }
             if ego_width:
                 extra["ego_width"] = dict(ego_width)
             from python.collect.level_session import ego_paint
@@ -3396,22 +3413,35 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 due[cid] = frames[cid]
                 if cid in stamps:
                     due_stamps[cid] = stamps[cid]
-            train_gt = take_train_gt()
+            snaps = take_train_gt_snaps()
             gt_dt = None if gt_prev_mono[0] is None else mono - gt_prev_mono[0]
             gt_prev_mono[0] = mono
-            gt_bases = sorted({gid.rsplit("_", 1)[0] for gid in train_gt} & set(due))
+            gt_bases = sorted(set(snaps) & set(due))
             gt_keep = gt_gate.select(gt_dt, gt_bases)
-            for gid, garr in train_gt.items():
-                base = gid.rsplit("_", 1)[0]
-                if base in due and base in gt_keep:
-                    due[gid] = garr
-                    if base in due_stamps:
-                        due_stamps[gid] = due_stamps[base]
-                    if not sem_classes_written and gid.endswith("_sem"):
-                        from python.data.raw_frames import write_sem_classes
+            gt_jobs: list[Any] = []
+            for cid, snap in snaps.items():
+                if cid not in due or cid not in gt_keep:
+                    continue
+                snap.cam_id = str(cid)
+                stamp = due_stamps.get(cid) if cid in due_stamps else None
+                if isinstance(stamp, dict):
+                    snap.stamp = stamp
+                    cap = stamp.get("cap_est")
+                    try:
+                        snap.cap_est = None if cap is None else float(cap)
+                    except (TypeError, ValueError):
+                        snap.cap_est = None
+                    sfid = stamp.get("sim_frame_id")
+                    try:
+                        snap.sim_frame_id = None if sfid is None else int(sfid)
+                    except (TypeError, ValueError):
+                        snap.sim_frame_id = None
+                gt_jobs.append(snap)
+                if not sem_classes_written and snap.cam.is_render_annotations:
+                    from python.data.raw_frames import write_sem_classes
 
-                        write_sem_classes(out, getattr(cams.get(base), "gvd_sem_palette", None))
-                        sem_classes_written = True
+                    write_sem_classes(out, snap.cam.gvd_sem_palette)
+                    sem_classes_written = True
             if meter.frames == 0 and due:
                 print(
                     f"collect first tick cams={sorted(due)} bytes={frame_nbytes(due)}",
@@ -3980,6 +4010,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 due,
                 t=now,
                 timestamps=due_stamps,
+                gt_jobs=gt_jobs,
                 ego={
                     "speed_mps": speed_mps_f,
                     "yaw_rate": sample.get("yaw_rate"),
@@ -4489,26 +4520,56 @@ _TRAIN_GT: dict[str, Any] = {}
 _TRAIN_GT_FAIL: dict[str, int] = {"n": 0}
 
 
+_TRAIN_GT_SNAPS: dict[str, Any] = {}
+
+
 def train_gt_failures() -> int:
-    """Ticks whose training-only GT decode raised (first one is logged)."""
-    return int(_TRAIN_GT_FAIL["n"])
+    """Decode failures: in-thread (take_train_gt) plus off-tick worker."""
+    from python.data.gt_offtick import decode_failures
+
+    return int(_TRAIN_GT_FAIL["n"]) + int(decode_failures())
+
+
+def take_train_gt_snaps() -> dict[str, Any]:
+    """Capture-time GT snapshots from the last ``_poll_cameras`` (no decode)."""
+    out = dict(_TRAIN_GT_SNAPS)
+    _TRAIN_GT_SNAPS.clear()
+    return out
 
 
 def take_train_gt() -> dict[str, Any]:
     """Training-only depth / semantic arrays from the last ``_poll_cameras``.
 
     Kept out of ``frames`` so nothing on the driving side ever sees them.
+    Decodes snapshots on the caller thread (unit-test compatibility). The
+    collector loop uses ``take_train_gt_snaps`` and must not call this.
     """
-    out = dict(_TRAIN_GT)
-    _TRAIN_GT.clear()
+    from python.data.gt_offtick import labels_from_job
+
+    out: dict[str, Any] = {}
+    for cid, snap in take_train_gt_snaps().items():
+        try:
+            if not getattr(snap, "cam_id", None):
+                snap.cam_id = str(cid)
+            out.update(labels_from_job(snap))
+        except Exception as exc:  # noqa: BLE001 — same soft policy as the worker
+            _TRAIN_GT_FAIL["n"] += 1
+            if _TRAIN_GT_FAIL["n"] == 1:
+                print(
+                    f"collect WARNING train_gt decode failed for {cid} "
+                    f"({type(exc).__name__}: {exc}); GT skipped, colour kept "
+                    "(count in train_gt_failures)",
+                    flush=True,
+                )
     return out
 
 
 def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
-    """One camera's picture, capture window and training-only GT (safe on a worker thread).
+    """One camera's picture, capture window and a train-gt snapshot (safe on a worker thread).
 
     Nothing global is touched here; ``_poll_cameras`` merges the results in
-    camera order on the calling thread.
+    camera order on the calling thread. ``train_gt_from_raw`` is not called:
+    the tick only copies the buffers and metadata the decode will need.
     """
     window: dict[str, Any] = {}
     image, reason, raw = _read_camera(cid, cam, window)
@@ -4516,18 +4577,16 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
         from python.data.capture_stamp import frame_sig
 
         window["sig"] = frame_sig(image)  # stale_frame_qc.frame_signature: one duplicate definition
-    gt: dict[str, Any] = {}
-    gt_exc: BaseException | None = None
+    gt_snap = None
     if image is not None and (
         getattr(cam, "is_render_depth", False) is True or getattr(cam, "is_render_annotations", False) is True
     ):
-        from python.data import raw_frames
+        from python.data.gt_offtick import snapshot_train_gt
 
-        try:
-            gt = dict(raw_frames.train_gt_from_raw(str(cid), cam, raw))
-        except Exception as exc:  # noqa: BLE001 — reported by _poll_cameras
-            gt_exc = exc
-    return {"image": image, "reason": reason, "raw": raw, "window": window, "gt": gt, "gt_exc": gt_exc}
+        gt_snap = snapshot_train_gt(str(cid), cam, raw)
+        if gt_snap is not None:
+            gt_snap.cam_id = str(cid)
+    return {"image": image, "reason": reason, "raw": raw, "window": window, "gt_snap": gt_snap}
 
 
 def parallel_safe(cams: dict[str, Any]) -> bool:
@@ -4574,16 +4633,16 @@ def _poll_cameras(
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
     """Pictures as the sensor returned them, plus why each camera was dropped.
 
-    ``parallel`` (``--cam-fetch parallel``) reads and decodes every camera on a
+    ``parallel`` (``--cam-fetch parallel``) reads every camera on a
     thread pool when ``parallel_safe(cams)``; it returns only after all of them
     are back, so the tick still holds one reading per camera, each with its own
     capture window. Results merge in camera order: same frames, stamps and GT
-    as the serial path.
+    snapshots as the serial path. Train-gt decode happens off this call.
     """
     frames: dict[str, Any] = {}
     stamps: dict[str, Any] = {}
     reasons: dict[str, str] = {}
-    _TRAIN_GT.clear()
+    _TRAIN_GT_SNAPS.clear()
     if parallel is None:
         parallel = bool(_CAM_FETCH["parallel"])
     items = list(cams.items())
@@ -4599,19 +4658,10 @@ def _poll_cameras(
             reasons[str(cid)] = reason or "missing"
             continue
         frames[cid] = image
-        if got["gt_exc"] is not None:
-            exc = got["gt_exc"]
-            # Training-only GT never stops collection; colour frames still go out.
-            _TRAIN_GT_FAIL["n"] += 1
-            if _TRAIN_GT_FAIL["n"] == 1:
-                print(
-                    f"collect WARNING train_gt decode failed for {cid} "
-                    f"({type(exc).__name__}: {exc}); GT skipped, colour kept "
-                    "(count in train_gt_failures)",
-                    flush=True,
-                )
-        else:
-            _TRAIN_GT.update(got["gt"])
+        snap = got.get("gt_snap")
+        if snap is not None:
+            snap.cam_id = str(cid)
+            _TRAIN_GT_SNAPS[str(cid)] = snap
         sensor_t = None
         if isinstance(raw, dict):
             for key in ("timestamp", "time", "t"):

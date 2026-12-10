@@ -94,6 +94,21 @@ def _downsample_sem(sem: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return ids.astype(np.int64), mask
 
 
+def dropped_train_gt_cams(row: Mapping[str, Any] | None) -> frozenset[str]:
+    """Cameras whose train-gt was dropped on this state.jsonl row.
+
+    Reads the recorder's ``gt_dropped_cams`` tag (flattened onto the row).
+    """
+    if not isinstance(row, Mapping):
+        return frozenset()
+    cams = row.get("gt_dropped_cams")
+    if cams is None and isinstance(row.get("tags"), Mapping):
+        cams = row["tags"].get("gt_dropped_cams")
+    if not isinstance(cams, (list, tuple, set)):
+        return frozenset()
+    return frozenset(str(c) for c in cams)
+
+
 def load_sensor_aux_targets(
     root: Path | str,
     index: int,
@@ -102,13 +117,16 @@ def load_sensor_aux_targets(
     aux_cache: Any = None,
     source: str | None = None,
     depth_hires: bool = False,
+    row: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load train-only depth/sem for one tick into fixed AUX_H x AUX_W targets.
 
-    Missing files yield all-masked targets (no fabricated labels). Present
-    files with bad dtype/shape or a bad ``sem_classes.json`` raise
-    ``AuxTargetError``. When ``aux_cache`` holds this tick, the stored 12x16
-    tensors are returned and the raw PNGs are not read.
+    Missing files yield all-masked targets (no fabricated labels). A camera
+    listed in the row's ``gt_dropped_cams`` is treated the same (masked,
+    cache and leftover PNGs are not read). Present files with bad
+    dtype/shape or a bad ``sem_classes.json`` raise ``AuxTargetError``.
+    When ``aux_cache`` holds this tick, the stored 12x16 tensors are
+    returned and the raw PNGs are not read.
 
     ``depth_hires`` (Trainer 2.0 Reality View): also return ``depth_hi_m`` /
     ``depth_hi_valid`` / ``depth_hi_far`` / ``depth_hi_far_valid`` at
@@ -116,11 +134,6 @@ def load_sensor_aux_targets(
     it is bypassed and the raw PNGs are read.
     """
     from python.data.raw_frames import is_train_only_cam, load_raw_camera
-
-    if aux_cache is not None and not depth_hires:
-        cached = aux_cache.get(int(index), source=source, cam=cam)
-        if cached is not None:
-            return cached
 
     root = Path(root)
     depth_cam = f"{cam}_depth"
@@ -144,6 +157,16 @@ def load_sensor_aux_targets(
         blank = empty_targets()
         out["depth_hi_m"], out["depth_hi_valid"] = blank["depth_m"], blank["depth_valid"]
         out["depth_hi_far"], out["depth_hi_far_valid"] = blank["far"], blank["far_valid"]
+
+    if str(cam) in dropped_train_gt_cams(row):
+        # Same all-masked tensors as a missing file. Do not serve leftover PNGs
+        # or a cached label as if the plane were present.
+        return out
+
+    if aux_cache is not None and not depth_hires:
+        cached = aux_cache.get(int(index), source=source, cam=cam)
+        if cached is not None:
+            return cached
 
     depth = load_raw_camera(root, depth_cam, int(index))
     sem = load_raw_camera(root, sem_cam, int(index))
@@ -295,6 +318,7 @@ def attach_aux_to_labels(
         aux = load_sensor_aux_targets(
             root, int(index), cam=cam, aux_cache=aux_cache, source=source,
             depth_hires=bool(want_depth and want_depth_hires),
+            row=row,
         )
         if want_depth and want_depth_hires:
             # Trainer 2.0: the 48x64 map replaces the 12x16 grid as the depth target.

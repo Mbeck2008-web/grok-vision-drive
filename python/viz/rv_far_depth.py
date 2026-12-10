@@ -166,7 +166,7 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
                        far_thresh: float = 0.0, head_far_m: float = HEAD_FAR_CLASS_M,
                        rgb: np.ndarray | None = None, near_margin_cells: float = NEAR_RING_MARGIN_CELLS,
                        near_ring_m: float = NEAR_RING_M, sky_dome_m: float | None = SKY_DOME_M,
-                       sky_b_min: float | None = None, sky_refine: bool = True) -> np.ndarray:
+                       sky_b_min: float | None = None, sky_refine: bool = True, near_ring_metric: bool = True) -> np.ndarray:
     """``depth_hires`` head output (metres + far logit, e.g. 48x64) -> planar depth (out_hw) with NaN = no point.
 
     Default (``far_to_cap=False``) is the legacy rule: far cells, sky and metres >= ``LEGACY_FAR_M`` are NaN.
@@ -183,6 +183,8 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
     drawn at this planar depth, a dome behind every far point, with their own camera colour; ``None`` = drop sky.
     ``near_margin_cells`` (``far_to_cap`` only): far pixels within this many head cells of a metric cell nearer than
     ``near_ring_m`` are dropped, so a far cell never reaches past a nearer occluder ring it shares pixels with (0 = off).
+    ``near_ring_metric`` (v6, ``far_to_cap`` only): a pixel the ring drops whose OWN head cell has metric depth (valid, not far) keeps that
+    cell's metric depth (<= cap) instead of NaN; pixels in far-class cells (no metric exists) stay dropped, never at the far cap. False = v5.
     """
     d = np.asarray(depth_m, np.float64)
     lg = np.asarray(far_logit, np.float64)
@@ -218,13 +220,19 @@ def hires_depth_source(depth_m: np.ndarray, far_logit: np.ndarray, sky: np.ndarr
         r, b = c[..., 0].astype(np.int32), c[..., 2].astype(np.int32)
         guard_sky = far_up & ~sk_eff & (b - r >= SKY_BLUE_DELTA) & (b > _guard_level(b, sk & far_up, sky_b_min))
         far_fill = far_up & ~guard_sky
+    ring_drop = np.zeros(tuple(out_hw), bool)
     if near_margin_cells > 0:
         near_cell = cell_ok & ~cell_far & (d < float(near_ring_m))
         r = int(math.ceil(float(near_margin_cells) * out_hw[1] / d.shape[1]))
-        far_fill = far_fill & ~_box_dilate(_nearest_up(near_cell, out_hw), r)
+        ring = _box_dilate(_nearest_up(near_cell, out_hw), r)
+        ring_drop = far_fill & ring
+        far_fill = far_fill & ~ring
     out, drawn = _far_to_cap(out, far_fill, sk_eff, cap, gcap)
     out = np.where(far_up & ~drawn & ~sk_eff, np.nan, out)  # a far cell that failed a guard is not drawn at the far range
     out = np.where(bad_up & ~sk_eff, np.nan, out)
+    if near_ring_metric and ring_drop.any():  # v6: ring pixels whose own head cell has metric depth use it (far-class cells have none: dropped)
+        own_d = np.minimum(_nearest_up(np.where(cell_ok & ~cell_far, d, np.float64(cap)), out_hw), cap).astype(np.float32)
+        out = np.where(ring_drop & metric_px & ~bad_up & ~sk_eff, own_d, out)
     sky_px = sk_eff | guard_sky  # sky: on the dome (own colour) or dropped
     dome = np.float32(np.nan if sky_dome_m is None else sky_dome_m)
     if refined is None:

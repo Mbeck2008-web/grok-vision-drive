@@ -215,6 +215,14 @@ def measure(N: dict, B: dict, NW: dict, NS: dict, Fr: dict) -> dict:
     nd = int(dm.sum())
     res["d_info"] = dict(px=nd, share_alpha_ge_0p9=round(float((alpha[dm] >= D_ALPHA_MIN).mean()), 4) if nd else None,
                          note="informational, not gated: a delete-the-whole-ceiling render passes (a)-(c); this shows it")
+    # (e) POST-HOC informational (added after the first #344 measure, NOT pre-registered, never gated): how wide is the fully transparent core?
+    # Pixels whose ceiling hit lies within 1.0 m (approx: angle x planar depth) of a camera->target ray: share with alpha <= ALPHA_MAX.
+    lat = [np.radians(ang[i]) * np.maximum(N["depth"], 1e-6) for i in range(len(TARGETS))]
+    e_rows = []
+    for i, T in enumerate(TARGETS):
+        mm = ceil_px & (N["depth"] < tz[i]) & (ang[i] <= CONE_HALF_ANGLE_DEG) & (lat[i] <= 1.0)
+        e_rows.append(dict(target=list(T), px=int(mm.sum()), share_alpha_le_0p1=round(float((alpha[mm] <= ALPHA_MAX).mean()), 4) if mm.any() else None))
+    res["e_info_posthoc"] = dict(per_target=e_rows, note="post-hoc, not pre-registered, not gated: ceiling px inside the cone AND within ~1.0 m of the camera->target ray")
     res["ok"] = bool(res["a"]["ok"] and res["b"]["ok"] and res["c"]["ok"])
     res["_alpha"], res["_cone"], res["_ceil"] = alpha, cone_any, ceil_px
     return res
@@ -269,6 +277,8 @@ def report_lines(name: str, m: dict) -> list[str]:
     out.append(f"(b) WALLS UNCHANGED {'PASS' if m['b']['ok'] else 'FAIL'} px={m['b']['px']} pass_rate={m['b']['pass_rate']}   [{m['b']['rule']}]")
     out.append(f"(c) SKY STILL DRAWN {'PASS' if m['c']['ok'] else 'FAIL'} px={m['c']['px']} pass_rate={m['c']['pass_rate']}   [{m['c']['rule']}]")
     out.append(f"(d) info ceiling outside guard: px={m['d_info']['px']} share alpha>=0.9 = {m['d_info']['share_alpha_ge_0p9']}")
+    for r in m["e_info_posthoc"]["per_target"]:
+        out.append(f"(e) post-hoc info, not gated: target {tuple(r['target'])} px within ~1 m of the ray={r['px']} share alpha<=0.1 = {r['share_alpha_le_0p1']}")
     out.append(f"RESULT {'PASS' if m['ok'] else 'FAIL'}")
     return out
 

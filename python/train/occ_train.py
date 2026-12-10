@@ -99,6 +99,7 @@ def sample_queries(
     levels: Sequence[int] = LEVELS,
     vis_keys: np.ndarray | None = None,
     visible_only: bool = False,
+    hid: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Fixed-size sparse query set + targets for one labelled tick.
 
@@ -113,6 +114,10 @@ def sample_queries(
     the visible / occluded split. ``visible_only=True`` reproduces the old
     camera-masked loss (occluded queries weight 0) and exists for the trace
     test only.
+
+    ``hid`` (shard schema 2, per key: 0 seen / 1 hidden / 2 out_of_view) tags each query
+    with its cell's value (``-1``: not a labelled cell). Hidden cells are targets like any
+    other; the tag is for the seen / hidden split.
     """
     keys = np.asarray(keys, dtype=np.int64)
     coarse_grids = [grid.coarse(f) for f in levels]
@@ -179,8 +184,20 @@ def sample_queries(
     any_w = np.ones(anyt.shape, np.float32)
     if visible_only:
         W = np.where(vis, W, 0.0); C = np.where(vis, C, -1); any_w[~vis] = 0.0
-    return {"pts": P.astype(np.float32), "occ": O.astype(np.float32), "occ_w": W.astype(np.float32),
-            "any": anyt.astype(np.float32), "any_w": any_w, "cls": C.astype(np.int64), "vis": vis.astype(np.float32)}
+    out = {"pts": P.astype(np.float32), "occ": O.astype(np.float32), "occ_w": W.astype(np.float32),
+           "any": anyt.astype(np.float32), "any_w": any_w, "cls": C.astype(np.int64), "vis": vis.astype(np.float32)}
+    if hid is not None:
+        h = np.asarray(hid)
+        if h.shape != keys.shape:
+            raise ValueError(f"hid {h.shape} does not match keys {keys.shape}")
+        tag = np.full(P.shape[0], -1, np.int8)
+        if keys.size:
+            qk = grid.keys_of(P.astype(np.float64))
+            pos = np.clip(np.searchsorted(keys, qk), 0, keys.size - 1)
+            lab = keys[pos] == qk
+            tag[lab] = h[pos[lab]].astype(np.int8)
+        out["hid"] = tag
+    return out
 
 
 def prep_image(img_bgr: np.ndarray, cam: PinholeCam) -> np.ndarray:
@@ -190,6 +207,28 @@ def prep_image(img_bgr: np.ndarray, cam: PinholeCam) -> np.ndarray:
     if (img_bgr.shape[1], img_bgr.shape[0]) != (cam.width, cam.height):
         img_bgr = cv2.resize(img_bgr, (cam.width, cam.height), interpolation=cv2.INTER_AREA)
     return np.ascontiguousarray(img_bgr[..., ::-1].transpose(2, 0, 1), dtype=np.float32) / 255.0
+
+
+def shard_cam_weights(cam_ids: Sequence[str], meta: Mapping[str, Any]) -> np.ndarray:
+    """(K,) fusion weights from a shard sample's recorded per-camera frame ages.
+
+    ``meta['cam_age_s']`` is ``cam_hold``'s age (-1 = black sector); the weight is
+    the net's own ``cam_weights`` (``exp(-age/tau)``, 0 for black / past 1.5 s). A
+    sample that lacks the age of one of the rig cams is an error: a held frame must
+    never be trained as current. Only a sample with NO ``cam_age_s`` at all (a
+    synthetic / pre-stagger shard, every frame of its own tick) weighs 1 per cam.
+    """
+    from python.perception.occ_sparse import cam_weights
+
+    ages = meta.get("cam_age_s")
+    if ages is None:
+        return np.ones((len(cam_ids),), np.float32)
+    if not isinstance(ages, Mapping):
+        raise ValueError(f"shard sample cam_age_s is not a mapping: {ages!r}")
+    lost = [c for c in cam_ids if c not in ages]
+    if lost:
+        raise ValueError(f"shard sample has no frame age for cameras {lost}")
+    return cam_weights(list(cam_ids), ages_s=ages)
 
 
 class QueryDataset:
@@ -207,11 +246,18 @@ class QueryDataset:
         return len(self.shards)
 
     def __getitem__(self, i: int) -> dict[str, Any]:
+        from python.data.occ_shards import SHARD_SCHEMA, ShardSchemaError, check_hid
+
         s = self.shards[i]
+        ver = s["meta"].get("shard_schema")
+        if ver != SHARD_SCHEMA:  # an old shard has no per-key visibility: refused, never defaulted to seen
+            raise ShardSchemaError(f"sample {i}: shard_schema {ver!r} != {SHARD_SCHEMA}; rebuild the shards")
+        hid = check_hid(s["keys"], s.get("hid"))
         self.calls += 1
         rng = np.random.default_rng((self.seed, int(i), self.calls))
-        out = sample_queries(s["keys"], s["cls"], s["free"], rng, grid=self.grid, vis_keys=s.get("vis"), **self.q)
+        out = sample_queries(s["keys"], s["cls"], s["free"], rng, grid=self.grid, vis_keys=s.get("vis"), hid=hid, **self.q)
         out["images"] = [prep_image(s["images"][c.cam_id], c) for c in self.cams]
+        out["cam_w"] = shard_cam_weights([c.cam_id for c in self.cams], s["meta"])
         out["recovery"] = bool(s["meta"].get("recovery"))
         return out
 
@@ -219,8 +265,11 @@ class QueryDataset:
 def collate(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     import torch
 
-    out = {k: torch.from_numpy(np.stack([b[k] for b in batch])) for k in ("pts", "occ", "occ_w", "any", "any_w", "cls", "vis")}
+    names = ("pts", "occ", "occ_w", "any", "any_w", "cls", "vis") + (("hid",) if "hid" in batch[0] else ())
+    out = {k: torch.from_numpy(np.stack([b[k] for b in batch])) for k in names}
     out["images"] = [torch.from_numpy(np.stack([b["images"][k] for b in batch])) for k in range(len(batch[0]["images"]))]
+    if "cam_w" in batch[0]:
+        out["cam_w"] = torch.from_numpy(np.stack([b["cam_w"] for b in batch]).astype(np.float32))
     out["recovery"] = torch.tensor([b["recovery"] for b in batch])
     return out
 
@@ -249,8 +298,12 @@ def occ_loss(out: Mapping[str, Any], batch: Mapping[str, Any]) -> tuple[Any, dic
         tgt = batch["occ"][m] > 0.5
         inter = float((pred & tgt).sum())
         union = float((pred | tgt).sum())
-    return total, {"loss": float(total.detach()), "occ": float(l_occ.detach()), "any": float(l_any.detach()),
-                   "cls": float(l_cls.detach()), "iou": inter / union if union else 0.0}
+    stats = {"loss": float(total.detach()), "occ": float(l_occ.detach()), "any": float(l_any.detach()),
+             "cls": float(l_cls.detach()), "iou": inter / union if union else 0.0}
+    if "hid" in batch:  # share of occupied targets that no camera saw (hidden / out of view)
+        pos_q = batch["occ"] > 0.5
+        stats["occ_hidden_frac"] = float((batch["hid"][pos_q] > 0).float().mean()) if bool(pos_q.any()) else 0.0
+    return total, stats
 
 
 def resolve_amp(mode: str, device: Any) -> bool:
@@ -283,12 +336,14 @@ def peak_rss_mb() -> float | None:
     return float(r) / (1024.0 if sys.platform != "darwin" else 1024.0 * 1024.0)
 
 
-def train_cam_weights(cam_ids: Sequence[str], batch: int, p_drop: float, rng: Any) -> np.ndarray:
+def train_cam_weights(cam_ids: Sequence[str], batch: int, p_drop: float, rng: Any, *, random_age: bool = True) -> np.ndarray:
     """(B, K) fusion weights for training: the live rig will not have every cam fresh.
 
     main and wide (``CAM_PRESETS["min"]``) are always on at weight 1. Every other
     camera is dropped (weight 0) with ``p_drop``, else given the age weight of a
     random age in [0, AGE_MAX_S] (the 1-2 Hz cams are up to a second old).
+    ``random_age=False``: only the drop (weight 1 or 0); the real recorded ages
+    come from the shard (``shard_cam_weights``) and are multiplied in by the caller.
     """
     from python.perception.occ_sparse import AGE_MAX_S, AGE_TAU_S, CAM_PRESETS
 
@@ -299,7 +354,7 @@ def train_cam_weights(cam_ids: Sequence[str], batch: int, p_drop: float, rng: An
             continue
         drop = rng.random(int(batch)) < float(p_drop)
         age = rng.uniform(0.0, AGE_MAX_S, int(batch))
-        w[:, k] = np.where(drop, 0.0, np.exp(-age / AGE_TAU_S)).astype(np.float32)
+        w[:, k] = np.where(drop, 0.0, np.exp(-age / AGE_TAU_S) if random_age else 1.0).astype(np.float32)
     return w
 
 
@@ -345,9 +400,12 @@ def train(
     for step, batch in enumerate(dl):
         t_data = time.perf_counter()
         batch = {k: ([t.to(dev, non_blocking=True) for t in v] if k == "images" else v.to(dev)) for k, v in batch.items()}
-        cw = None
+        # real recorded frame ages (a held frame is not current); cam_drop only adds dropout
+        cw = batch.get("cam_w")
         if cam_drop > 0.0:
-            cw = torch.from_numpy(train_cam_weights(net.cam_ids, int(batch["pts"].shape[0]), cam_drop, drop_rng)).to(dev)
+            drop = torch.from_numpy(train_cam_weights(net.cam_ids, int(batch["pts"].shape[0]), cam_drop, drop_rng,
+                                                      random_age=cw is None)).to(dev)
+            cw = drop if cw is None else cw * drop
         with torch.autocast(device_type=dev.type, dtype=torch.float16, enabled=use_amp):
             out = net(batch["images"], batch["pts"], cw)
         loss, stats = occ_loss(out, batch)

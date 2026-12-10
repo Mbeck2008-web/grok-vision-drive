@@ -629,6 +629,66 @@ raise `--workers`.
 Real data: `python -m python.data.occ_shards <recording> <nvme>/occ_shards/<name>`
 then `python -m python.train.occ_train <nvme>/occ_shards --out <ckpt> --amp fp16`.
 
+Shard build rules (audit O11 / O12 / O19; `occ_shards.recording_to_shards`):
+
+- **Rig fails closed.** The recording's `cameras.json` is the rig. Missing, empty or
+  lacking any requested camera (default all 8) raises `RigError`. A recording WITHOUT
+  the file is projected with `config/cameras.yaml` only with `--allow-yaml-rig`
+  (`meta.rig_source = yaml_fallback`); an empty or partial file never falls back.
+- **Stagger = the live hold rule.** A tick is written when `main` has a frame on it.
+  Every other camera is `python/data/cam_hold.py`'s pick: last earlier frame, age
+  quantised to 15 Hz, no look-ahead, black past `HOLD_CAP_S` (1.5 s), forgotten at a
+  session / segment / respawn / recover. Every sample carries all 8 cameras; a black
+  one is zeros with age -1 (`meta.cam_age_s`, `cams_black`).
+- **The trainer reads the ages.** `occ_train.QueryDataset` turns `cam_age_s` into the
+  net's per-camera fusion weights (`occ_sparse.cam_weights`: `exp(-age/0.5)`, 0 for
+  black); `train()` passes them to the net (`cam_drop` multiplies a random dropout on
+  top). A sample missing a rig camera's age is an error; one with no `cam_age_s` at
+  all (pre-stagger / synthetic) weighs every camera 1.
+- **Map ground at the image pose.** The map is world truth, so it is put in the ego
+  frame of the pose the car had when `main` was captured: `cams.main.cap_est` in the
+  clock the recorder declares in `cams.main.cap_clock` (`perf`: paired with the middle of
+  `ego.pc_before/pc_after`; `sim_state`: with `ego.sim_t`), interpolated between the two
+  adjacent pose reads of one drive that bracket it (`occ_shards.image_pose`). Never the
+  row pose, `row.t` or `cams.<cid>.t`, never a fitted lag, never extrapolated, never two
+  clocks joined. No stamp, an undeclared / other clock, a stamp outside its
+  `[cap_lo, cap_hi]`, no bracket, or a capture window over which the pose moves the
+  ground layer by more than half a voxel (`MAP_POSE_LAYER_TOL_M`): no map labels on that
+  sample (camera labels only; `meta.map_pose` names the reason). Clips recorded before
+  the capture stamp (all of them today, clip_000 included) therefore carry camera labels
+  only. `meta.map_pose_lag_s` is the row pose read minus the stamp.
+- **Map ground: deck / z from the sample's own depth, dropped only where depth contradicts it.**
+  The layer is flat in the ego frame (`MAP_GROUND_Z`). Its height is not a clip-fitted
+  bias: each sample measures one offset (camera surface minus map z) over the columns
+  where its label cameras see road in the ground voxel (`occ_map_labels.sample_offset`;
+  fewer than 4 such columns: no map roads, the height is unknown). Each road is moved by
+  that offset and clipped to the stretch within 0.15 m of the measured surface, square
+  ends (the deck / z selection, `surface_deck_roads`). A road or piece is dropped only
+  when the image CONTRADICTS it: >= 4 of its evidence columns disagree and < 80 % agree
+  (evidence = camera-seen columns of the road, plus columns where a free camera ray went
+  more than 0.15 m below the map surface). A road the cameras never see is NOT dropped.
+- **Per-ray visibility (`hid`, shard schema 2).** Every key of a sample carries `hid`
+  (uint8): `0` seen, `1` hidden, `2` out_of_view (`occ_labels.ray_state`). A probe point
+  is projected into each label camera and compared with that pixel's depth ray: the ray
+  ENDS in the probe's cell (or within 0.2 m of it) = hit; the ray passes the point before
+  its hit (sky rays to the far plane) = free; the point lies beyond the ray's first hit =
+  behind; outside the frustum / depth 0 = out. Over cameras: hit > free > behind > out.
+  Camera hit cells are `0`; a traffic-box cell is probed at its centre (free / hit `0`,
+  behind `1`, out `2`). A map ground cell is probed at its floor, centre and top: floor
+  FREE with no ray ending in the cell = a ray passed below the claimed ground, the depth
+  contradicts it: dropped (UNKNOWN). Otherwise any hit `0`, else any behind `1` (hidden:
+  the map label is kept), else `2` (out of every camera's view: kept, tagged, not called
+  seen). `merge_targets_hid` keeps every camera cell as the camera labelled it.
+- **Traffic boxes at the capture stamp.** Sized traffic boxes use the image pose AND the
+  traffic lerped (per car name) between the two traffic rows of one drive that bracket
+  `cap_est` (<= 0.6 s apart, `occ_shards.image_traffic`). No stamp / no bracket: no boxes
+  (`meta.traffic_pose` names why); visible cars are still `vehicle` from semantics.
+- **Schema contract.** `meta.shard_schema == 2` and `hid.npy` aligned with `keys.npy`. The
+  writer refuses a sample without a valid `hid`; `occ_train.QueryDataset` raises
+  `ShardSchemaError` for any other version, a missing / misaligned / out-of-range `hid`
+  (never a default to seen), and tags each query with its cell's `hid` (`-1` unlabelled).
+  `map_deck_roads` stays the one seam for #291's `gt_geom` ground helper.
+
 ## Risks
 
 - Never trained on real data; edges/objects are only as good as the occupancy.

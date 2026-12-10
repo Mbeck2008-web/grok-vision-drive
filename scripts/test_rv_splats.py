@@ -169,6 +169,9 @@ def main() -> None:
     test_default_identical()
     test_sky_fill_horizon()
     test_shadow_fill_behind_object()
+    test_memory_round_splat()
+    test_stale_frame_pose()
+    test_stale_frame_dropped()
     print("test_rv_splats: OK")
 
 
@@ -224,6 +227,109 @@ def test_shadow_fill_behind_object() -> None:
     other[:, 130:190] = False
     assert np.array_equal(m[other], m0[other]), "the shade elsewhere is unchanged"
     print("test_rv_splats: shadow_fill leaves the gap behind a car OK")
+
+
+def _mem_footprint(renderer=None):
+    chase = chase_pose_preset("far", 960, 540)
+    pt = np.array([[0.0, 10.0, 0.0]])
+    kw = {} if renderer is None else {"renderer": renderer}
+    lay = F.render_memory(pt, np.array([[200, 100, 50]], np.uint8), np.array([0.5]), np.array([1.0]), chase,
+                          np.zeros((540, 960), bool), **kw)
+    ys, xs = np.nonzero(lay.observed)
+    return lay, ys, xs
+
+
+def test_memory_round_splat() -> None:
+    """S7 the memory layer draws a point as a round footprint when given the round renderer (default: the square splat, unchanged)."""
+    import functools
+
+    lay0, y0, x0 = _mem_footprint()
+    box0 = (y0.max() - y0.min() + 1) * (x0.max() - x0.min() + 1)
+    assert lay0.observed.sum() == box0 and box0 > 100, "precondition: the default memory splat is a filled square tile"
+    lay, ys, xs = _mem_footprint(functools.partial(D.render_round_splats, size_px=2.0))
+    box = (ys.max() - ys.min() + 1) * (xs.max() - xs.min() + 1)
+    fill = lay.observed.sum() / box
+    assert 0.70 < fill < 0.86, f"round footprint: pi/4 of its bounding box, got {fill:.3f}"
+    for yy, xx in ((ys.min(), xs.min()), (ys.min(), xs.max()), (ys.max(), xs.min()), (ys.max(), xs.max())):
+        assert not lay.observed[yy, xx], "no square corner"
+    assert lay.label[lay.observed].min() == 1000, "memory age (ms) is still carried in the label"
+    print(f"test_rv_splats: memory layer round footprint (fill {fill:.3f}, square 1.000) OK")
+
+
+def _lag_clip(tmp: Path, age_wide_s: float):
+    """Synthetic static scene: a wall 40 m ahead (world y = 40), ego driving +y at 8 m/s, 5 Hz rows. ``main`` is in sync;
+    ``wide``'s frame is stored at the current row but was captured ``age_wide_s`` earlier (cap_how = repeat)."""
+    import json
+    import cv2
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import rv_far_preview as P
+
+    V, n, W_, H_ = 8.0, 12, 64, 48
+    clip = object.__new__(P.Clip)
+    clip.dir = tmp
+    pc = 1000.0 + 0.2 * np.arange(n)
+    clip.pcs = pc.copy()
+    clip.pos = np.stack([np.zeros(n), V * (pc - 1000.0), np.zeros(n)], 1)
+    clip.dirs = np.tile([0.0, 1.0, 0.0], (n, 1))
+    clip.ups = np.tile([0.0, 0.0, 1.0], (n, 1))
+    clip.rot = np.stack([P.ego_rot(d, u) for d, u in zip(clip.dirs, clip.ups)])
+    clip.ref = np.zeros(3)
+    clip.t = pc.copy()
+    clip.sem = {"SKY": 21, "CAR": 5}
+    clip.far_at_cap = True
+    clip.cap_pose = True
+    clip.splat_px = None
+    cam = {"pos_m": [0.0, 0.0, 1.2], "direction": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0], "resolution": [W_, H_], "far_m": 800.0,
+           "intrinsics": {"fx": 60.0, "fy": 60.0, "cx": W_ / 2, "cy": H_ / 2}}
+    clip.cams = {"main": dict(cam, id="main"), "wide": dict(cam, id="wide")}
+    j = 10
+    clip.rows = []
+    for k in range(n):
+        clip.rows.append({"i": k, "t": float(pc[k]), "cams": {}, "ego": {}})
+    for cid, age in (("main", 0.0), ("wide", age_wide_s)):
+        tc = pc[j] - age
+        d = (40.0 - V * (tc - 1000.0))  # planar depth of the wall from the camera at its capture time
+        for kind, arr in (("", np.full((H_, W_, 3), 120, np.uint8)), ("_depth", np.full((H_, W_), int(round(d * 100)), np.uint16)),
+                          ("_sem", np.full((H_, W_), 4, np.uint8))):
+            f = tmp / f"{cid}{kind}.png"
+            cv2.imwrite(str(f), arr)
+            clip.rows[j]["cams"][cid + kind] = {"file": f.name}
+        clip.rows[j]["cams"][cid].update({"cap_est": float(tc), "cap_how": "repeat" if age else "changed"})
+    clip.avail = {c: ([j] if c in ("main", "wide") else []) for c in P.RIG}
+    return P, clip, j, V
+
+
+def test_stale_frame_pose() -> None:
+    """S8 a camera frame stored at row j but captured ``age`` earlier is unprojected with the ego pose at its capture time: static
+    wall points of the lagging cam land within 2 % depth of the in-sync cam's (fail-first at 7b32319: row pose, 0.6 s x 8 m/s = 12 %)."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        P, clip, j, V = _lag_clip(Path(td), 0.6)
+        cloud, used = P.gather(clip, j, "all", set())
+        assert set(used) == {"main", "wide"}, used
+        y = {c: cloud.pts[cloud.cam_index == F.RV_FAR_RIG.index(c)][:, 1] for c in ("main", "wide")}
+        assert y["main"].size > 1000 and y["wide"].size > 1000
+        d_main = float(np.median(y["main"]))
+        err = abs(float(np.median(y["wide"])) - d_main) / d_main
+        assert err <= 0.02, f"lagging wide cam wall at {np.median(y['wide']):.2f} m vs in-sync {d_main:.2f} m: {100 * err:.1f} % depth disagreement"
+        clip.cap_pose = False  # the old row-pose behaviour is what the test guards against
+        cloud0, _ = P.gather(clip, j, "all", set())
+        e0 = abs(float(np.median(cloud0.pts[cloud0.cam_index == F.RV_FAR_RIG.index("wide")][:, 1])) - d_main) / d_main
+        assert e0 > 0.08, f"precondition: with the row pose the lag is a real error ({100 * e0:.1f} %)"
+    print(f"test_rv_splats: stale-frame pose: lagging cam within {100 * err:.2f} % of in-sync (row pose: {100 * e0:.1f} %) OK")
+
+
+def test_stale_frame_dropped() -> None:
+    """S9 a frame captured more than MAX_CAP_AGE_S before the tick is dropped, never drawn torn."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        P, clip, j, _ = _lag_clip(Path(td), 2.5)
+        cloud, used = P.gather(clip, j, "all", set())
+        assert "wide" not in used and "main" in used, used
+        assert F.RV_FAR_RIG.index("wide") not in set(cloud.cam_index.tolist())
+    print("test_rv_splats: frame older than MAX_CAP_AGE_S dropped OK")
 
 
 if __name__ == "__main__":

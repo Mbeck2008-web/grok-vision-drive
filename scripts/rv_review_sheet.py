@@ -123,21 +123,77 @@ def sky_seen_rays(dirs: np.ndarray, rot_i: np.ndarray, frames: list[dict]) -> np
 
 
 def shred_mask(depth_m: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    """Bool (h, w): pixels flagged by the pre-registered shred rule (arm S or arm W, see the constants above)."""
-    raise NotImplementedError("shred_mask: pre-registered rule is committed first, implementation follows the fail-first tests")
+    """Bool (h, w): pixels flagged by the pre-registered shred rule (arm S or arm W, see the constants above).
+
+    ``depth_m`` planar depth per pixel; ``valid`` = pixel drawn (fresh or memory). Pixels with non-finite depth, depth <= 0
+    or >= SHRED_MAX_DEPTH_M (sky dome / inpaint) are invalid. Invalid and off-image neighbours never count as a jump."""
+    d = np.asarray(depth_m, np.float64)
+    ok = np.asarray(valid, bool)
+    if d.ndim != 2 or d.shape != ok.shape:
+        raise ValueError("shred_mask: depth and valid must be 2-D with the same shape")
+    with np.errstate(invalid="ignore"):
+        ok = ok & np.isfinite(d) & (d > 0) & (d < SHRED_MAX_DEPTH_M)
+    d = np.where(ok, d, 0.0)
+    h, w = d.shape
+
+    def shifted(dx: int, dy: int):
+        """Neighbour depth / validity at offset (dx, dy), False outside the image."""
+        nd = np.zeros_like(d)
+        nv = np.zeros_like(ok)
+        ys, yd = (slice(max(dy, 0), h + min(dy, 0)), slice(max(-dy, 0), h + min(-dy, 0)))
+        xs, xd = (slice(max(dx, 0), w + min(dx, 0)), slice(max(-dx, 0), w + min(-dx, 0)))
+        nd[yd, xd] = d[ys, xs]
+        nv[yd, xd] = ok[ys, xs]
+        return nd, nv
+
+    def sign(dx: int, dy: int) -> np.ndarray:
+        nd, nv = shifted(dx, dy)
+        t = np.maximum(SHRED_X_ABS_M, SHRED_X_REL * np.minimum(d, nd))
+        both = ok & nv
+        return np.where(both & (d - nd > t), 1, np.where(both & (nd - d > t), -1, 0)).astype(np.int8)
+
+    sl, sr, su, sd = sign(-1, 0), sign(1, 0), sign(0, -1), sign(0, 1)
+    arm_s = ((sl == sr) & (sl != 0)) | ((su == sd) & (su != 0))
+
+    def window_count(jump: np.ndarray, axis: int) -> np.ndarray:
+        """Jumps between consecutive pixels inside the SHRED_WIN window centred on each pixel (jump[i] is between i and i+1)."""
+        r = SHRED_WIN // 2
+        n = jump.shape[axis] + 1
+        j = np.zeros((h, w), np.int32)
+        if axis == 1:
+            j[:, :n - 1] = jump
+            pad = np.pad(j, ((0, 0), (r, r)))
+            cs = np.cumsum(pad, axis=1)
+            cs = np.concatenate([np.zeros((h, 1), cs.dtype), cs], axis=1)
+            return cs[:, 2 * r:2 * r + w] - cs[:, 0:w]
+        j[:n - 1, :] = jump
+        pad = np.pad(j, ((r, r), (0, 0)))
+        cs = np.cumsum(pad, axis=0)
+        cs = np.concatenate([np.zeros((1, w), cs.dtype), cs], axis=0)
+        return cs[2 * r:2 * r + h, :] - cs[0:h, :]
+
+    def jumps(a: np.ndarray, b: np.ndarray, va: np.ndarray, vb: np.ndarray) -> np.ndarray:
+        return va & vb & (np.abs(a - b) > np.maximum(SHRED_X_ABS_M, SHRED_X_REL * np.minimum(a, b)))
+
+    jh = jumps(d[:, :-1], d[:, 1:], ok[:, :-1], ok[:, 1:]) if w > 1 else np.zeros((h, 0), bool)
+    jv = jumps(d[:-1, :], d[1:, :], ok[:-1, :], ok[1:, :]) if h > 1 else np.zeros((0, w), bool)
+    arm_w = ok & ((window_count(jh, 1) >= SHRED_WIN_JUMPS) | (window_count(jv, 0) >= SHRED_WIN_JUMPS))
+    return ok & (arm_s | arm_w)
 
 
 # ----------------------------------------------------------------------------------------------- pure: drawing
-def overlay_ab(rgb: np.ndarray, r: ABResult) -> np.ndarray:
-    """Copy of ``rgb`` with drawn pixels dimmed and the black pixels painted A_RGB / B_RGB."""
+def overlay_ab(rgb: np.ndarray, r: ABResult, shred: np.ndarray | None = None) -> np.ndarray:
+    """Copy of ``rgb`` with drawn pixels dimmed, black pixels painted A_RGB / B_RGB and (optional) shred pixels SHRED_RGB."""
     out = (rgb.astype(np.float32) * DIM).astype(np.uint8)
     out[r.A] = A_RGB
     out[r.B] = B_RGB
+    if shred is not None:
+        out[np.asarray(shred, bool)] = SHRED_RGB
     return out
 
 
 def format_counts(name: str, n: int, total: int) -> str:
-    label = {"A": "A never seen", "B": "B seen, dropped"}.get(name, name)
+    label = {"A": "A never seen", "B": "B seen, dropped", "shred": "shred (streak/mosaic)"}.get(name, name)
     return f"{label}: {n:,} px ({100.0 * n / total:.3f}%)"
 
 
@@ -335,10 +391,13 @@ def measure_tick(H: dict, clip_name: str, i: int, tmp: Path) -> dict:
     img0 = sc.rgb.copy()
     mem = np.zeros((h, w), bool)
     img = img0.copy()
+    depth = np.where(obs, np.asarray(sc.depth_m, np.float64), 0.0)  # the render's own z-buffer: fresh splats, then memory splats
     mp, mrgb, mfoot, mt = M.points(ti)
     if len(M) > 0:
         layer = F.render_memory(clip.to_origin(mp, i), mrgb, mfoot, ti - mt, chase, obs)
         img, mem = F.fill_unobserved(img0, obs, layer)
+        depth = np.where(mem, np.asarray(layer.depth_m, np.float64), depth)
+    shred = shred_mask(depth, obs | mem)
     black = ~(obs | mem)
     dirs = F.chase_ray_dirs(chase)[black]
     frames = []
@@ -348,7 +407,7 @@ def measure_tick(H: dict, clip_name: str, i: int, tmp: Path) -> dict:
     sky = np.zeros((h, w), bool)
     sky[black] = sky_seen_rays(dirs, clip.rot[i], frames)
     res = classify_ab(obs, mem, cover, sky)
-    return dict(result=res, render=img, front=fresh["front"], top=top_down(fresh["p"], fresh["c"]), t_s=round(ti - float(clip.t[0]), 2),
+    return dict(result=res, shred=shred, depth=depth, render=img, front=fresh["front"], top=top_down(fresh["p"], fresh["c"]), t_s=round(ti - float(clip.t[0]), 2),
                 memory_px=int(mem.sum()), wall_s=round(time.time() - t_wall), rss_mb=_rss_mb())
 
 
@@ -356,11 +415,13 @@ def make_sheet(m: dict, clip: str, tick: int, head_label: str) -> np.ndarray:
     r: ABResult = m["result"]
     n = r.counts()
     tot = n["frame_px"]
-    tiles = [("chase RV + memory, black = A blue / B magenta", overlay_ab(m["render"], r)),
+    shred = m["shred"]
+    tiles = [("chase RV + memory: A blue / B magenta / shred yellow", overlay_ab(m["render"], r, shred)),
              ("front cam (main)", m["front"] if m["front"] is not None else np.zeros((9, 16, 3), np.uint8)),
              ("top-down (fresh points, x right / y fwd, 10 m grid)", m["top"])]
     foot = [(format_counts("A", n["A"], tot), A_RGB),
             (format_counts("B", n["B"], tot) + f"   [covered by raw splat {n['B_pts']:,}, sky seen not drawn {n['B_sky_seen']:,}]", B_RGB),
+            (format_counts("shred", int(shred.sum()), tot) + "   [depth z-buffer: spike or >=3 jumps in 9 px; rule in shred_preregistration.md]", SHRED_RGB),
             format_counts("black", n["black"], tot) + f" = A + B   (frame {tot:,} px)   memory px {m['memory_px']:,}"]
     return compose_sheet(tiles, f"{clip} t{tick} ({m['t_s']} s)   head {head_label}", foot)
 
@@ -409,6 +470,8 @@ def main(argv=None) -> int:
             path = a.out / f"sheet_{a.clip}_t{t:04d}.png"
             cv2.imwrite(str(path), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))
             c = m["result"].counts()
+            c["shred"] = int(m["shred"].sum())
+            c["pct"]["shred"] = round(100.0 * c["shred"] / c["frame_px"], 3)
             c.update(tick=t, t_s=m["t_s"], memory_px=m["memory_px"], wall_s=m["wall_s"], rss_mb=m["rss_mb"], sheet=str(path))
             out["ticks"].append(c)
             print(f"{a.clip} t{t}: black {c['black']:,} A {c['A']:,} B {c['B']:,} (pts {c['B_pts']:,} sky {c['B_sky_seen']:,}) -> {path} [{c['wall_s']}s, {c['rss_mb']} MB]", flush=True)

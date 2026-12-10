@@ -181,7 +181,7 @@ def test_shred_overlay_and_footer() -> None:
     out = S.overlay_ab(img, r, sh)
     assert tuple(out[0, 0]) == S.SHRED_RGB and tuple(out[1, 1]) == (90, 90, 90)
     assert len({S.A_RGB, S.B_RGB, S.SHRED_RGB}) == 3
-    assert S.format_counts("shred", 1_234, FRAME_PX) == "shred: 1,234 px (0.238%)", S.format_counts("shred", 1_234, FRAME_PX)
+    assert S.format_counts("shred", 1_234, FRAME_PX) == "shred (streak/mosaic): 1,234 px (0.238%)", S.format_counts("shred", 1_234, FRAME_PX)
     assert S.overlay_ab(img, r).shape == img.shape  # shred is optional
 
 

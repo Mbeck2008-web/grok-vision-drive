@@ -329,6 +329,59 @@ def test_t060_tunnel() -> None:
     print(f"test_rv_far_depth: t060 tunnel OK ({bad}/{drawn} = {frac:.1%} near-surface pixels in the far set)")
 
 
+SLAB_MAX = 0.044   # t060 slab contamination at 9444f4a (865 / 19,792 = 4.37%): must not grow
+B_TARGET_PCT = 1.0  # GVD's v6 target for t060 "seen but dropped" (Redesigner's B), % of the chase frame
+
+
+def test_ring_metric() -> None:
+    """v6: ring pixels in a head cell that HAS metric depth keep that depth instead of NaN; far-class cells in the ring stay dropped
+    (no metric exists there; never the far cap); everything else is byte-identical to v5 (``near_ring_metric=False``)."""
+    hw = (192, 256)  # 4 px per head cell: a metric cell's corner pixels interpolate to a far logit (the ring drops them)
+    cam = camera_from_angles("main", MAIN[0], MAIN[1], MAIN[2], MAIN[3], hw[1], hw[0], near_m=0.05, far_m=1e6)
+    d = np.full((48, 64), 3.0, np.float32)
+    lg = np.full((48, 64), 6.0, np.float32)
+    d[24, 32], lg[24, 32] = 40.0, -6.0
+    on = D.hires_depth_source(d, lg, None, 800.0, hw, cam=cam, far_to_cap=True)
+    v5 = D.hires_depth_source(d, lg, None, 800.0, hw, cam=cam, far_to_cap=True, near_ring_metric=False)
+    own = np.zeros(hw, bool)
+    own[96:100, 128:132] = True
+    back = np.isfinite(on) & np.isnan(v5)
+    assert back.any(), "ring pixels in a metric cell must come back"
+    assert own[back].all(), "only pixels whose own head cell has metric depth are recovered"
+    assert np.allclose(on[back], 40.0), "recovered pixels carry the head's metric depth (not the far cap)"
+    farring = np.isnan(v5) & ~own
+    assert farring.any() and np.isnan(on[farring]).all(), "far-class ring pixels have no metric: they stay dropped"
+    rest = ~back
+    assert np.array_equal(on[rest], v5[rest], equal_nan=True), "nothing else changes"
+    off = D.hires_depth_source(d, lg, None, 800.0, hw, cam=cam)
+    assert np.array_equal(off, D.hires_depth_source(d, lg, None, 800.0, hw, cam=cam, near_ring_metric=False), equal_nan=True), "default path unchanged"
+    print(f"test_rv_far_depth: ring metric OK ({int(back.sum())} px back at 40 m, {int(farring.sum())} far-class ring px still dropped)")
+
+
+def _t060_numbers():
+    import rv_far_depth_eval as E
+
+    src = E.Src("clip015")
+    clip = E.pose_clip(src)
+    b = E.seen_dropped_b(src, clip, 60, E.chase_pose_preset("far", 960, 540), stride=5)
+    return b, E.contamination(src, 60)
+
+
+def test_t060_dropped_and_slab() -> None:
+    """v6 fail-first (GVD): clip_015 tick 60, (a) "seen but dropped" B <= 1% of the chase frame AND (b) slab contamination <= 4.4%.
+    B = Redesigner's definition (black after memory and covered by a raw splat or seen as true sky), computed without the voxel store
+    (window source cover stands in for the memory layer; 11 of the 51 window ticks). Head = the GT stand-in, so both numbers are an upper bound."""
+    clip = Path("/workspace/rv-preview/v2src")
+    if not (clip / "gt_eval_only").is_dir() or not Path("/workspace/rv-preview/v2/preds_clip015.npz").is_file():
+        skip_check("t060 dropped+slab", "clip_015 recording not on this box")
+        return
+    b, cont = _t060_numbers()
+    print(f"test_rv_far_depth: t060 B {b['B_pct']:.3f}% ({b['B_px']} px; pts {b['B_pts_px']}, sky-seen {b['B_sky_seen_px']}) slab {cont['bad']}/{cont['drawn']} = {cont['frac']:.2%}")
+    assert cont["frac"] <= SLAB_MAX, f"t060 slab contamination {cont['frac']:.2%} > {SLAB_MAX:.1%}"
+    assert b["B_pct"] <= B_TARGET_PCT, f"t060 seen-but-dropped B {b['B_pct']:.3f}% > {B_TARGET_PCT}% of the frame"
+    print("test_rv_far_depth: t060 dropped+slab OK")
+
+
 def test_preview_driver() -> None:
     try:
         import cv2
@@ -788,6 +841,8 @@ def main() -> None:
     test_far_footprint()
     test_occluder_fade()
     test_t060_tunnel()
+    test_ring_metric()
+    test_t060_dropped_and_slab()
     test_preview_driver()
     test_pixel_sky()
     test_gap_close()

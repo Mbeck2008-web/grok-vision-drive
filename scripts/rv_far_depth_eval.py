@@ -221,6 +221,130 @@ def run_tick(src: Src, i: int, mode: str, chase, **over):
     return m, trace, sc
 
 
+# ---- v6: "seen but dropped" (Redesigner's B) without the voxel store ---------------------------------------------------------
+B_WINDOW_S = 10.0  # F.MEMORY_MAX_AGE_S
+
+
+def pose_clip(src: Src):
+    """rv_far_preview.Clip for ego poses. clip015 has no collect.json: a temp shim (symlinks + ego model from clip_tags.json)."""
+    import tempfile
+
+    import rv_far_preview as P
+
+    if src.rows is not None:
+        return P.Clip(src.dir, far_at_cap=False)
+    tmp = Path(tempfile.mkdtemp(prefix="rvfd_shim_"))
+    for n in ("cameras.json", "clip_tags.json", "state.jsonl", "sem_classes.json"):
+        (tmp / n).symlink_to(src.dir / "clip015" / n)
+    (tmp / "raw").symlink_to(src.dir / "clip015" / "raw")
+    model = json.loads((src.dir / "clip015" / "clip_tags.json").read_text())["ego_model"]
+    (tmp / "collect.json").write_text(json.dumps({"ego": {"model": model}}))
+    try:
+        return P.Clip(tmp, far_at_cap=False)
+    finally:
+        import shutil
+
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _cover(pts, foot, chase, chunk=250_000):
+    obs = np.zeros((int(chase.height), int(chase.width)), bool)
+    pts = np.asarray(pts, np.float64).reshape(-1, 3)
+    foot = np.asarray(foot, np.float64).reshape(-1)
+    for s in range(0, len(pts), chunk):
+        n = min(chunk, len(pts) - s)
+        obs |= F.render_splats(pts[s:s + n], np.zeros((n, 3), np.uint8), foot[s:s + n], chase).observed
+    return obs
+
+
+def seen_dropped_b(src: Src, clip, i: int, chase, *, stride: int = 5, source_fn=None) -> dict:
+    """Redesigner's B ("seen but dropped") for chase frame ``i`` WITHOUT the 10 s voxel memory store (cheap enough for a test).
+    black   = pixel the fresh render left empty AND no source point of the window (ticks i-10 s .. i, every ``stride``-th) covers;
+              the memory layer is built from exactly those source points, so this stands in for 'black after memory'.
+    seen    = a raw splat of the window (recorded depth, plus non-sky no-return pixels at the sensor cap) covers the pixel, or a camera's true-sky
+              pixel sees the chase ray (pose-projected, window ticks).  B = black & seen.  A = black & ~seen (never seen: not a loss).
+    Head = the GT stand-in (``head_output``), so every number is an upper bound for a trained head.  ``source_fn(metres, far_logit, sky, far_m, hw, cam, rgb)``
+    overrides the depth source (default: hires_depth_source with the opt-in flags)."""
+    h, w = int(chase.height), int(chase.width)
+    ti = float(clip.t[i])
+    ks = [k for k in range(0, i) if ti - float(clip.t[k]) <= B_WINDOW_S][::max(1, int(stride))]
+    C0 = np.zeros((h, w), bool)
+    C1 = np.zeros((h, w), bool)
+    sky_frames = []
+    fresh = None
+    to_i = lambda pts, k: pts if k == i else clip.to_origin(clip.to_world(pts, k), i)  # noqa: E731
+    for k in ks + [i]:
+        P_, C_, F_, NB_, rp_l, rf_l, off = [], [], [], [], [], [], 0
+        sk = []
+        for cid in CAMS:
+            c = src.cams[cid]
+            cam = cam_pose(c)
+            rgb, gt, sky, true_sky, sent = src.frame(cid, k)
+            metres, far_logit, _t = head_output(gt)
+            if source_fn is None:
+                depth = D3.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam, **source_kwargs(True, rgb))
+            else:
+                depth = source_fn(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam, rgb)
+            view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, stride=1)
+            pts, cols, foot = F.unproject_unbounded(view)
+            nb = D3.source_neighbours(view)
+            ok = np.isfinite(depth) & (depth > 0)
+            dome = depth[ok] >= 0.9 * D3.SKY_DOME_M
+            P_.append((pts, dome)), C_.append(cols), F_.append(foot)
+            NB_.append(np.where(nb >= 0, nb + off, -1).astype(np.int32))
+            off += len(pts)
+            draw = F.recorded_depth_to_m(gt, c["far_m"])
+            draw, _ = D3.far_to_cap(draw, sent & ~true_sky, true_sky, D3.depth_cap_m(c["far_m"]), D3.ground_range_cap(cam))
+            rp, _rc, rf = F.unproject_unbounded(F.SourceFrame(cam=cam, rgb=rgb, depth_m=draw, stride=1))
+            rp_l.append(to_i(rp, k)), rf_l.append(rf)
+            sk.append((cam, true_sky.copy()))
+        pts = np.concatenate([a for a, _d in P_])
+        dome = np.concatenate([d for _a, d in P_])
+        foot = np.concatenate(F_)
+        C0 |= _cover(np.concatenate(rp_l), np.concatenate(rf_l), chase)
+        C1 |= _cover(to_i(pts, k)[~dome], foot[~dome], chase)
+        sky_frames.append((k, sk))
+        if k == i:
+            fresh = D3.render_far(pts, np.concatenate(C_), foot, chase, neighbours=np.concatenate(NB_))
+    black = ~(fresh.observed | C1)
+    dirs = F.chase_ray_dirs(chase)[black]
+    skyseen = np.zeros(len(dirs), bool)
+    for k, lst in sky_frames:
+        dk = (dirs @ clip.rot[i]) @ clip.rot[k].T
+        for cam, tsky in lst:
+            cc = dk @ np.asarray(cam.rotation_matrix()).T
+            with np.errstate(invalid="ignore", divide="ignore"):
+                zz = np.where(cc[:, 2] > 1e-9, cc[:, 2], np.nan)
+                u = np.floor(cam.cx + cam.fx * cc[:, 0] / zz)
+                v = np.floor(cam.cy - cam.fy * cc[:, 1] / zz)
+            okp = np.isfinite(u) & np.isfinite(v) & (u >= 0) & (u < tsky.shape[1]) & (v >= 0) & (v < tsky.shape[0])
+            skyseen |= okp & tsky[np.where(okp, v, 0).astype(int), np.where(okp, u, 0).astype(int)]
+    SKY = np.zeros((h, w), bool)
+    SKY[black] = skyseen
+    B = black & (C0 | SKY)
+    n = h * w
+    return {"tick": i, "window_ticks": len(ks) + 1, "black_px": int(black.sum()), "B_px": int(B.sum()), "B_pct": round(100.0 * B.sum() / n, 3),
+            "B_pts_px": int((black & C0).sum()), "B_sky_seen_px": int((black & ~C0 & SKY).sum()), "A_px": int((black & ~C0 & ~SKY).sum()),
+            "frame_px": n}
+
+
+def contamination(src: Src, i: int, source_fn=None) -> dict:
+    """test_t060_tunnel's slab metric: far-capped source pixels (120 m < d < dome) whose recorded depth is <= 120 m and not a sensor no-return."""
+    drawn = bad = 0
+    for cid in CAMS:
+        c = src.cams[cid]
+        rgb, gt, sky, _true, sent = src.frame(cid, i)
+        metres, far_logit, _t = head_output(gt)
+        if source_fn is None:
+            on = D3.hires_depth_source(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam=cam_pose(c), **source_kwargs(True, rgb))
+        else:
+            on = source_fn(metres, far_logit, sky, c["far_m"], rgb.shape[:2], cam_pose(c), rgb)
+        fp = np.isfinite(on) & (on > 120.0) & (on < 0.9 * D3.SKY_DOME_M)
+        drawn += int(fp.sum())
+        bad += int((fp & (gt / 100.0 <= 120.0) & ~sent).sum())
+    return {"tick": i, "bad": bad, "drawn": drawn, "frac": bad / max(drawn, 1)}
+
+
 def cmd_metrics(a) -> None:
     global D2
     D2 = load_v2(Path(a.old) if a.old else None)

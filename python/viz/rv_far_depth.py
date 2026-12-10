@@ -76,6 +76,8 @@ BRIDGE_REL_EDGE: float = 3.0  # HI..EDGE: a real depth step (a rim against what 
 BRIDGE_EDGE_ALPHA: float = 0.45
 BRIDGE_EDGE_MAX_PX: int = 24  # a bridge across a depth step (rel > HI) fades out by this run length
 BRIDGE_REL_END: float = 6.0  # ... and on to 0 here (an object against the far background: left empty)
+BRIDGE_STEP_ABS_M: float = 1.0  # rv-splats: a run whose two sides differ in depth by more than max(this, BRIDGE_STEP_REL x the nearer) is a
+BRIDGE_STEP_REL: float = 0.10  # depth discontinuity (a lead car against what is behind it): never bridged, the unseen area stays empty
 DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 
 __all__ = [
@@ -621,6 +623,33 @@ def inpaint_sky(sc, chase: CameraPose, *, reach_h: int = SKY_INPAINT_REACH_H_PX,
     return _F.SplatRender(rgb, nd.astype(dep.dtype), obs | cand, sc.label, sc.point_count, sc.height_m)
 
 
+def _step_veto(obs, surf, depth) -> np.ndarray:
+    """rv-splats: empty pixels on a run (vertical OR horizontal) whose two drawn ends differ in depth by more than
+    max(BRIDGE_STEP_ABS_M, BRIDGE_STEP_REL x the nearer end): the area a nearer object (a lead car) hides. Never bridged on either axis."""
+    H, W = obs.shape
+    veto = np.zeros((H, W), bool)
+    big = 10 * (H + W)
+    for axis in (0, 1):
+        o = obs if axis == 0 else obs.T
+        sf = surf if axis == 0 else surf.T
+        dep = (depth if axis == 0 else depth.T).astype(np.float64)
+        n0 = o.shape[0]
+        pos = np.arange(n0)[:, None] * np.ones((1, o.shape[1]), np.int64)
+        prv = np.maximum.accumulate(np.where(o, pos, -big), axis=0)
+        nxt = np.minimum.accumulate(np.where(o, pos, big)[::-1], axis=0)[::-1]
+        y, x = np.nonzero(~o & (prv >= 0) & (nxt < n0))
+        a, b = prv[y, x], nxt[y, x]
+        ok = sf[a, x] & sf[b, x]
+        y, x, a, b = y[ok], x[ok], a[ok], b[ok]
+        da, db = dep[a, x], dep[b, x]
+        jump = np.abs(da - db) > np.maximum(BRIDGE_STEP_ABS_M, BRIDGE_STEP_REL * np.minimum(da, db))
+        if axis == 0:
+            veto[y[jump], x[jump]] = True
+        else:
+            veto[x[jump], y[jump]] = True
+    return veto
+
+
 def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, ground_z_m: float = ELEV_GROUND_Z_M):
     """v5: terrain that no camera saw (a terrace top behind a rim, the lee of a bank) leaves empty runs between two *elevated* surfaces in
     a chase column / row. Such a run is neither a source row gap nor a stretched splat; it is softly bridged: the colour is the linear blend
@@ -634,6 +663,7 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
     o_rgb = rgb.astype(np.float64)
     out_rgb, out_dep, out_obs, out_hgt = o_rgb.copy(), depth.copy(), obs.copy(), hgt.copy()
     big = 10 * (H + W)
+    veto = _step_veto(obs, surf, depth)  # rv-splats: never fill across a depth jump (the area behind a lead car stays empty)
     for axis in (0, 1):
         e = elev if axis == 0 else elev.T
         sf = surf if axis == 0 else surf.T
@@ -642,7 +672,7 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
         pos = np.arange(n0)[:, None] * np.ones((1, e.shape[1]), np.int64)
         prv = np.maximum.accumulate(np.where(o, pos, -big), axis=0)
         nxt = np.minimum.accumulate(np.where(o, pos, big)[::-1], axis=0)[::-1]
-        cand = ~o & (prv >= 0) & (nxt < n0)
+        cand = ~o & (prv >= 0) & (nxt < n0) & ~(veto if axis == 0 else veto.T)
         y, x = np.nonzero(cand)
         a, b = prv[y, x], nxt[y, x]
         okb = sf[a, x] & sf[b, x] & (e[a, x] | e[b, x] | (b - a - 1 <= BRIDGE_FULL_PX))  # ground on both sides: only a pinhole-sized run (below)

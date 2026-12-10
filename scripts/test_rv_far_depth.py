@@ -330,8 +330,7 @@ def test_t060_tunnel() -> None:
 
 
 SLAB_MAX = 0.044   # t060 slab contamination at 9444f4a (865 / 19,792 = 4.37%): must not grow
-B_TARGET_PCT = 1.0  # GVD's v6 target for t060 "seen but dropped" (Redesigner's B), % of the chase frame: NOT met by the ring fix (see check_t060_b_target)
-B_V5_PCT = 2.70     # t060 B measured at 9444f4a with this metric = 2.669%: a regression guard (the ring fix measures 2.668%)
+B_TARGET_PCT = 1.0  # GVD's v6 target for t060 "seen but dropped" (Redesigner's B), % of the chase frame
 
 
 def test_ring_metric() -> None:
@@ -369,11 +368,9 @@ def _t060_numbers():
 
 
 def test_t060_dropped_and_slab() -> None:
-    """v6, clip_015 tick 60: slab contamination <= 4.4% AND "seen but dropped" B no worse than v5 (<= 2.70%; 9444f4a = 2.669%).
+    """v6 fail-first (GVD): clip_015 tick 60, (a) "seen but dropped" B <= 1% of the chase frame AND (b) slab contamination <= 4.4%.
     B = Redesigner's definition (black after memory and covered by a raw splat or seen as true sky), computed without the voxel store
-    (the window's source cover stands in for the memory layer; 11 of the 51 window ticks; the full audit gives 2.896% at 9444f4a).
-    The 1% target is ``check_t060_b_target`` (run ``python scripts/test_rv_far_depth.py --b-target``): it fails, see the v6 handoff.
-    Head = the GT stand-in, so every number is an upper bound for a trained head."""
+    (window source cover stands in for the memory layer; 11 of the 51 window ticks). Head = the GT stand-in, so both numbers are an upper bound."""
     clip = Path("/workspace/rv-preview/v2src")
     if not (clip / "gt_eval_only").is_dir() or not Path("/workspace/rv-preview/v2/preds_clip015.npz").is_file():
         skip_check("t060 dropped+slab", "clip_015 recording not on this box")
@@ -381,15 +378,8 @@ def test_t060_dropped_and_slab() -> None:
     b, cont = _t060_numbers()
     print(f"test_rv_far_depth: t060 B {b['B_pct']:.3f}% ({b['B_px']} px; pts {b['B_pts_px']}, sky-seen {b['B_sky_seen_px']}) slab {cont['bad']}/{cont['drawn']} = {cont['frac']:.2%}")
     assert cont["frac"] <= SLAB_MAX, f"t060 slab contamination {cont['frac']:.2%} > {SLAB_MAX:.1%}"
-    assert b["B_pct"] <= B_V5_PCT, f"t060 seen-but-dropped B {b['B_pct']:.3f}% > {B_V5_PCT}% (9444f4a = 2.669%)"
+    assert b["B_pct"] <= B_TARGET_PCT, f"t060 seen-but-dropped B {b['B_pct']:.3f}% > {B_TARGET_PCT}% of the frame"
     print("test_rv_far_depth: t060 dropped+slab OK")
-
-
-def check_t060_b_target() -> None:
-    """GVD's v6 target (not in main()): t060 B <= 1% AND slab <= 4.4%. Fails with the ring fix: B 2.67% (ring pixels are ~0.04 pt of it)."""
-    b, cont = _t060_numbers()
-    assert cont["frac"] <= SLAB_MAX, f"slab {cont['frac']:.2%}"
-    assert b["B_pct"] <= B_TARGET_PCT, f"t060 B {b['B_pct']:.3f}% > {B_TARGET_PCT}%"
 
 
 def test_preview_driver() -> None:
@@ -867,8 +857,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if "--b-target" in sys.argv:
-        check_t060_b_target()
-        print("b-target OK")
-    else:
-        main()
+    main()

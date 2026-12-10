@@ -491,13 +491,14 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             else:
                 model = F.SkyModel.from_samples(np.empty((0, 3)), np.empty((0, 3), np.uint8))
             sky_source = model.source
-            img, skym = F.sky_fill(img, taken, chase, model)
+            img, skym = F.sky_fill(img, taken, chase, model, up=clip.rot[i][:, 2])  # world up in the ego frame (ego pitch / roll)
         taken = taken | skym
         shm = np.zeros_like(obs)
         if enh.shadow:
             g = obs & (sc.height_m < 0.3) & (sc.depth_m > 0) & (sc.depth_m < 40.0)
             ground = np.median(sc.rgb[g], axis=0) if g.sum() > 20 else np.array([70, 70, 72])
-            img, shm = F.shadow_fill(img, taken, chase, ground)
+            img, shm = F.shadow_fill(img, taken, chase, ground,
+                                     blockers=obs & (sc.height_m >= RFD.ELEV_GROUND_Z_M))  # never the area a car / wall hides
         layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "shadow": shm}
         enh.last = layers
         update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames

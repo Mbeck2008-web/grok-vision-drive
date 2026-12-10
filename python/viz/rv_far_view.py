@@ -644,17 +644,21 @@ class SkyModel:
         return np.clip(np.rint(top * (1.0 - we) + bot * we), 0, 255).astype(np.uint8)
 
 
-def sky_fill(img_rgb: np.ndarray, observed: np.ndarray, chase: CameraPose, model: SkyModel):
+def sky_fill(img_rgb: np.ndarray, observed: np.ndarray, chase: CameraPose, model: SkyModel, *, up=None):
     """Fill unobserved pixels that look at the sky: ``(image, mask)``; observed pixels are never touched.
 
-    A pixel is sky when nothing observes it and its ray is at or above the ego-frame horizon, or no
-    observed pixel lies above it in its image column (the open top of the picture).
+    A pixel is sky when nothing observes it and its ray points at or above the horizon: per-pixel ray elevation against
+    ``up`` (the world up direction in the ego frame; default ego +Z), so the chase camera's pitch / roll and the ego's
+    own pitch / roll on a slope are all accounted for. rv-splats: an unobserved pixel below the horizon is NOT sky, even
+    with nothing observed above it in its column (the old "open top" rule painted the unseen road behind a lead car as
+    sky); it is left exactly as it was (the renderer's UNKNOWN_RGB gap).
     """
     obs = np.asarray(observed, bool)
     out = np.array(img_rgb, copy=True)
     dirs = chase_ray_dirs(chase)
-    open_top = np.cumsum(obs, axis=0) == 0
-    mask = ~obs & ((dirs[..., 2] >= 0.0) | open_top)
+    u = np.array([0.0, 0.0, 1.0]) if up is None else np.asarray(up, np.float64).reshape(3)
+    u = u / np.linalg.norm(u)
+    mask = ~obs & ((dirs @ u) >= 0.0)
     if mask.any():
         out[mask] = model.colors(dirs[mask])
     return out, mask
@@ -827,12 +831,12 @@ def fill_unobserved(img_rgb: np.ndarray, observed: np.ndarray, layer: SplatRende
 
 
 def shadow_fill(img_rgb: np.ndarray, taken: np.ndarray, chase: CameraPose, ground_rgb,
-                radius_m: float = SHADOW_RADIUS_M, ground_z: float = 0.0, darken: float = SHADOW_DARKEN):
+                radius_m: float = SHADOW_RADIUS_M, ground_z: float = 0.0, darken: float = SHADOW_DARKEN, blockers=None):
     """Soft road-coloured shadow where no frame ever saw the ground near the ego: ``(image, mask)``.
 
     Only pixels not ``taken`` by any layer whose ray hits the ground plane within ``radius_m`` of the
     ego are touched, darkened and feathered toward the radius. It states "not observed", it invents no
-    detail.
+    detail. rv-splats: a pixel with a ``blockers`` pixel (default ``taken``) below it in its column is left alone.
     """
     tk = np.asarray(taken, bool)
     out = np.array(img_rgb, copy=True)
@@ -844,6 +848,11 @@ def shadow_fill(img_rgb: np.ndarray, taken: np.ndarray, chase: CameraPose, groun
         alpha = np.clip((radius_m - r) / (0.4 * radius_m), 0.0, 1.0)
     alpha = np.where(np.isfinite(alpha), alpha, 0.0)
     mask = ~tk & (alpha >= SHADOW_MIN_ALPHA)
+    # rv-splats: a gap with drawn geometry below it in its column (default: any taken pixel; the preview passes the elevated drawn
+    # pixels) is the area that geometry hides, e.g. the road behind a lead car: it stays the honest gap, never a ground shade
+    bl = tk if blockers is None else np.asarray(blockers, bool)
+    below = np.cumsum(bl[::-1], axis=0)[::-1] - bl.astype(np.int64)  # drawn blockers strictly below, per column
+    mask &= below == 0
     if mask.any():
         col = np.asarray(ground_rgb, np.float64) * float(darken)
         a = alpha[mask][:, None]

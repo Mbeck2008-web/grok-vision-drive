@@ -181,20 +181,21 @@ def test_shred_overlay_and_footer() -> None:
     out = S.overlay_ab(img, r, sh)
     assert tuple(out[0, 0]) == S.SHRED_RGB and tuple(out[1, 1]) == (90, 90, 90)
     assert len({S.A_RGB, S.B_RGB, S.SHRED_RGB}) == 3
-    assert S.format_counts("shred", 1_234, FRAME_PX) == "shred (streak/mosaic): 1,234 px (0.238%)", S.format_counts("shred", 1_234, FRAME_PX)
+    assert S.format_counts("shred", 1_234, FRAME_PX) == "shred (streak): 1,234 px (0.238%)", S.format_counts("shred", 1_234, FRAME_PX)
     assert S.overlay_ab(img, r).shape == img.shape  # shred is optional
 
 
 def test_mosaic_quantised_ramp_flags() -> None:
     yy, xx = np.mgrid[0:540, 0:960]
     ok = np.ones((540, 960), bool)
-    for tile, step in ((6, 2.0), (10, 3.0), (16, 4.0)):
-        d = 20.0 + step * (xx // tile)  # smooth ramp quantised into `tile`-px constant tiles, rising to the right
+    for tile in (6, 10, 16):
+        d = 20.0 * 1.1 ** (xx // tile)  # quantised ramp: each tile step is +10.0 %..; kept under 800 m (sky-dome cut) by the base depth
         got = S.mosaic_mask(d.astype(float), ok)
         # interior columns of each tile that lies fully inside the frame and has tiles on both sides
         inner = np.zeros_like(ok)
         for x0 in range(tile, 960 - tile, tile):
             inner[:, x0 + 1:x0 + tile - 1] = True
+        inner &= d < 0.9 * S.SHRED_MAX_DEPTH_M  # only tiles that are valid geometry (below the 800 m cut)
         frac = (got & inner).sum() / inner.sum()
         assert frac >= 0.5, (tile, frac)
 

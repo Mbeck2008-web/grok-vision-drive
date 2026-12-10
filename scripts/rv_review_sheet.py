@@ -134,9 +134,48 @@ def sky_seen_rays(dirs: np.ndarray, rot_i: np.ndarray, frames: list[dict]) -> np
     return seen
 
 
+def _mosaic_lines(d: np.ndarray, ok: np.ndarray) -> np.ndarray:
+    """Row-wise mosaic blocks of (n_lines, length) arrays: bool mask of pixels inside qualifying blocks."""
+    out = np.zeros(d.shape, bool)
+    n_lines, n = d.shape
+    jump_t = lambda a, b: np.maximum(SHRED_X_ABS_M, SHRED_X_REL * np.minimum(a, b))  # noqa: E731
+    for r in range(n_lines):
+        dr, okr = d[r], ok[r]
+        x = 0
+        while x < n:
+            if not okr[x]:
+                x += 1
+                continue
+            # extend a run of consecutive valid pixels with no jump between consecutive pixels
+            y = x
+            while y + 1 < n and okr[y + 1] and abs(dr[y + 1] - dr[y]) <= jump_t(dr[y + 1], dr[y]):
+                y += 1
+            L = y - x + 1
+            if MOSAIC_MIN_W <= L <= MOSAIC_MAX_W and x > 0 and y < n - 1 and okr[x - 1] and okr[y + 1]:
+                left_jump = abs(dr[x] - dr[x - 1]) > jump_t(dr[x], dr[x - 1])
+                right_jump = abs(dr[y + 1] - dr[y]) > jump_t(dr[y + 1], dr[y])
+                if left_jump and right_jump:
+                    seg = dr[x:y + 1]
+                    m = float(np.median(seg))
+                    e = float(np.median([abs(dr[x - 1] - m), abs(dr[y + 1] - m)]))
+                    if float(seg.max() - seg.min()) <= max(MOSAIC_FLAT_ABS_M, MOSAIC_FLAT_FRAC * e):
+                        out[r, x:y + 1] = True
+            x = y + 1
+    return out
+
+
 def mosaic_mask(depth_m: np.ndarray, valid: np.ndarray) -> np.ndarray:
     """Bool (h, w): pixels of piecewise-constant depth blocks (pre-registered rule, see MOSAIC_* constants)."""
-    raise NotImplementedError("mosaic_mask: pre-registered rule committed first; implementation follows the fail-first tests")
+    d = np.asarray(depth_m, np.float64)
+    ok = np.asarray(valid, bool)
+    if d.ndim != 2 or d.shape != ok.shape:
+        raise ValueError("mosaic_mask: depth and valid must be 2-D with the same shape")
+    with np.errstate(invalid="ignore"):
+        ok = ok & np.isfinite(d) & (d > 0) & (d < SHRED_MAX_DEPTH_M)
+    d = np.where(ok, d, 0.0)
+    rows = _mosaic_lines(d, ok)
+    cols = _mosaic_lines(np.ascontiguousarray(d.T), np.ascontiguousarray(ok.T)).T
+    return rows | cols
 
 
 def shred_mask(depth_m: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -199,18 +238,21 @@ def shred_mask(depth_m: np.ndarray, valid: np.ndarray) -> np.ndarray:
 
 
 # ----------------------------------------------------------------------------------------------- pure: drawing
-def overlay_ab(rgb: np.ndarray, r: ABResult, shred: np.ndarray | None = None) -> np.ndarray:
-    """Copy of ``rgb`` with drawn pixels dimmed, black pixels painted A_RGB / B_RGB and (optional) shred pixels SHRED_RGB."""
+def overlay_ab(rgb: np.ndarray, r: ABResult, shred: np.ndarray | None = None, mosaic: np.ndarray | None = None) -> np.ndarray:
+    """Copy of ``rgb`` with drawn pixels dimmed, black pixels painted A_RGB / B_RGB and (optional) shred SHRED_RGB / mosaic MOSAIC_RGB
+    (mosaic is painted after shred, so a pixel in both shows mosaic)."""
     out = (rgb.astype(np.float32) * DIM).astype(np.uint8)
     out[r.A] = A_RGB
     out[r.B] = B_RGB
     if shred is not None:
         out[np.asarray(shred, bool)] = SHRED_RGB
+    if mosaic is not None:
+        out[np.asarray(mosaic, bool)] = MOSAIC_RGB
     return out
 
 
 def format_counts(name: str, n: int, total: int) -> str:
-    label = {"A": "A never seen", "B": "B seen, dropped", "shred": "shred (streak/mosaic)"}.get(name, name)
+    label = {"A": "A never seen", "B": "B seen, dropped", "shred": "shred (streak)", "mosaic": "block mosaic (>4 px tiles)"}.get(name, name)
     return f"{label}: {n:,} px ({100.0 * n / total:.3f}%)"
 
 
@@ -415,6 +457,7 @@ def measure_tick(H: dict, clip_name: str, i: int, tmp: Path) -> dict:
         img, mem = F.fill_unobserved(img0, obs, layer)
         depth = np.where(mem, np.asarray(layer.depth_m, np.float64), depth)
     shred = shred_mask(depth, obs | mem)
+    mosaic = mosaic_mask(depth, obs | mem)
     black = ~(obs | mem)
     dirs = F.chase_ray_dirs(chase)[black]
     frames = []
@@ -424,7 +467,7 @@ def measure_tick(H: dict, clip_name: str, i: int, tmp: Path) -> dict:
     sky = np.zeros((h, w), bool)
     sky[black] = sky_seen_rays(dirs, clip.rot[i], frames)
     res = classify_ab(obs, mem, cover, sky)
-    return dict(result=res, shred=shred, depth=depth, render=img, front=fresh["front"], top=top_down(fresh["p"], fresh["c"]), t_s=round(ti - float(clip.t[0]), 2),
+    return dict(result=res, shred=shred, mosaic=mosaic, depth=depth, render=img, front=fresh["front"], top=top_down(fresh["p"], fresh["c"]), t_s=round(ti - float(clip.t[0]), 2),
                 memory_px=int(mem.sum()), wall_s=round(time.time() - t_wall), rss_mb=_rss_mb())
 
 
@@ -433,12 +476,15 @@ def make_sheet(m: dict, clip: str, tick: int, head_label: str) -> np.ndarray:
     n = r.counts()
     tot = n["frame_px"]
     shred = m["shred"]
-    tiles = [("chase RV + memory: A blue / B magenta / shred yellow", overlay_ab(m["render"], r, shred)),
+    mosaic = m["mosaic"]
+    tiles = [("chase RV + memory: A blue / B magenta / shred yellow / mosaic green", overlay_ab(m["render"], r, shred, mosaic)),
              ("front cam (main)", m["front"] if m["front"] is not None else np.zeros((9, 16, 3), np.uint8)),
              ("top-down (fresh points, x right / y fwd, 10 m grid)", m["top"])]
     foot = [(format_counts("A", n["A"], tot), A_RGB),
             (format_counts("B", n["B"], tot) + f"   [covered by raw splat {n['B_pts']:,}, sky seen not drawn {n['B_sky_seen']:,}]", B_RGB),
             (format_counts("shred", int(shred.sum()), tot) + "   [depth z-buffer: spike or >=3 jumps in 9 px; rule in shred_preregistration.md]", SHRED_RGB),
+            (f"block mosaic (>4 px tiles): {int(mosaic.sum()):,} px ({100.0 * mosaic.sum() / max(1, int((np.isfinite(m['depth']) & (m['depth'] > 0) & (m['depth'] < SHRED_MAX_DEPTH_M) & (r.black == False)).sum())):.3f}% of valid px; {100.0 * mosaic.sum() / tot:.3f}% of frame)"
+             + "   [blocks 5-16 px, flat, step on both ends; rule in mosaic_preregistration.md]", MOSAIC_RGB),
             format_counts("black", n["black"], tot) + f" = A + B   (frame {tot:,} px)   memory px {m['memory_px']:,}"]
     return compose_sheet(tiles, f"{clip} t{tick} ({m['t_s']} s)   head {head_label}", foot)
 
@@ -488,6 +534,12 @@ def main(argv=None) -> int:
             cv2.imwrite(str(path), cv2.cvtColor(sheet, cv2.COLOR_RGB2BGR))
             c = m["result"].counts()
             c["shred"] = int(m["shred"].sum())
+            dep_ = m["depth"]
+            valid_ = np.isfinite(dep_) & (dep_ > 0) & (dep_ < SHRED_MAX_DEPTH_M) & ~m["result"].black
+            c["mosaic"] = int(m["mosaic"].sum())
+            c["mosaic_valid_px"] = int(valid_.sum())
+            c["pct"]["mosaic_of_valid"] = round(100.0 * c["mosaic"] / max(1, c["mosaic_valid_px"]), 3)
+            c["pct"]["mosaic_of_frame"] = round(100.0 * c["mosaic"] / c["frame_px"], 3)
             c["pct"]["shred"] = round(100.0 * c["shred"] / c["frame_px"], 3)
             c.update(tick=t, t_s=m["t_s"], memory_px=m["memory_px"], wall_s=m["wall_s"], rss_mb=m["rss_mb"], sheet=str(path))
             out["ticks"].append(c)

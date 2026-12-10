@@ -44,3 +44,11 @@ walls darkened: (b) fails; sky removed: (c) fails. Fail-first log: `failfirst.lo
 
 ## Not claimed
 The synthetic tunnel is not a real clip. Pass here is not proof for real tunnels (clip015 t060 etc.). Nothing is tuned on #344's output.
+
+## Amendment 1 (before ANY #344 / fade=True render was measured or looked at)
+The first run was the no-fade control only (rc=1 as intended). It showed that the road-ahead target (0,25,1) is not exercised by this
+scene: its cone shows road, not ceiling (98 ceiling px < the 150 px floor), because the front cam cannot see a 5 m ceiling at the y where
+the camera->(0,25,1) ray crosses it (y ~ -1) and the memory layer only fills pixels nothing observed. Under the rule "an unexercised
+target fails" the check would be unpassable by any render, including the ideal one. The target is dropped; TARGETS = ego body,
+(0,50,1), (0,100,1). Nothing else changes: CONE_HALF_ANGLE_DEG, ALPHA_MAX, rates, tolerances, MIN_CONTRAST, the scene geometry.
+The (a) rule, the pixel floors and the untestable-fails rule stay. The #344 render (render_variant(fade=True)) had not been inspected.

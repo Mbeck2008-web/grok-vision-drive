@@ -64,6 +64,18 @@ SHRED_WIN_JUMPS = 3
 SHRED_MAX_DEPTH_M = 800.0
 SHRED_RGB = (255, 200, 0)  # third mask colour: yellow
 
+# Block-mosaic measure (>4 px piecewise-constant depth tiles): pre-registered in scratch/reviewsheet/mosaic_preregistration.md,
+# fixed before it was run on any real frame. Do not tune toward results.
+#   block    = maximal run of consecutive valid pixels along a row / column with no jump inside (jump = the shred rule) and a jump
+#              to a valid pixel on BOTH ends;  MOSAIC_MIN_W <= width <= MOSAIC_MAX_W
+#   flat     = (max - min) inside the block <= max(MOSAIC_FLAT_ABS_M, MOSAIC_FLAT_FRAC * median(|D_outside_left - median|, |D_outside_right - median|))
+#   mosaic   = pixels of row-blocks or column-blocks; statistic = % of valid px
+MOSAIC_MIN_W = 5
+MOSAIC_MAX_W = 16
+MOSAIC_FLAT_ABS_M = 0.25
+MOSAIC_FLAT_FRAC = 0.25
+MOSAIC_RGB = (0, 255, 120)  # fourth mask colour: green
+
 
 # ----------------------------------------------------------------------------------------------- pure: classifier
 @dataclass(frozen=True)
@@ -120,6 +132,11 @@ def sky_seen_rays(dirs: np.ndarray, rot_i: np.ndarray, frames: list[dict]) -> np
         vv = np.where(ok, v, 0).astype(int)
         seen |= ok & ts[vv, uu]
     return seen
+
+
+def mosaic_mask(depth_m: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Bool (h, w): pixels of piecewise-constant depth blocks (pre-registered rule, see MOSAIC_* constants)."""
+    raise NotImplementedError("mosaic_mask: pre-registered rule committed first; implementation follows the fail-first tests")
 
 
 def shred_mask(depth_m: np.ndarray, valid: np.ndarray) -> np.ndarray:

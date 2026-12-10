@@ -330,45 +330,52 @@ def test_t060_tunnel() -> None:
 
 
 SLAB_MAX = 0.044   # t060 slab contamination at 9444f4a (865 / 19,792 = 4.37%): must not grow
-B_T060_MAX_PCT = 2.90  # t060 "seen but dropped" B, % of the chase frame (9444f4a exact audit 2.896%)
-B_OTHER_MAX_PCT = 1.0  # every other audit tick
+B_T060_MAX_PCT = 2.90      # t060 exact B, % of the chase frame (9444f4a exact audit 2.896%)
+B_OTHER_MAX_PCT = 1.0      # every other audit tick, exact B
+B_C017_T130_MAX_PCT = 1.292  # c017 t130, no-regress bound = the 9444f4a exact B (GVD amendment 2026-12-09 8:2x PM)
 
 
-def _b_numbers(clip_name: str, tick: int):
-    import rv_far_depth_eval as E
+def _exact_b(clip_name: str, tick: int) -> float:
+    """Redesigner's EXACT "seen but dropped" B, % of the chase frame, from his review sheet (scripts/rv_review_sheet.py, copied unchanged
+    from gvd/rv-review-sheet @ 744eacd): fresh render + rolling 10 s WorldMemory, black = neither drew; B = black & (raw splat cover | sky-seen)."""
+    import tempfile
 
-    src = E.Src(clip_name)
-    clip = E.pose_clip(src)
-    return E.seen_dropped_b(src, clip, tick, E.chase_pose_preset("far", 960, 540), stride=5), E.contamination(src, tick)
+    import rv_review_sheet as S
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvfd_exactb_"))
+    try:
+        m = S.measure_tick(S._load_head(ROOT), clip_name, tick, tmp)
+        return float(m["result"].counts()["pct"]["B"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_t060_dropped_and_slab() -> None:
-    """v7 AC (GVD decision (b), 2026-12-09): t060 B <= 2.90% AND slab contamination <= 4.4%; every other audit tick B <= 1.0% (as v5).
-    B = Redesigner's "seen but dropped" (black after memory and covered by a raw splat or seen as true sky), computed without the voxel
-    store (the window's source cover stands in for the memory layer; 11 of the 51 window ticks; proxy 2.669% vs exact audit 2.896% at t060).
-    AC CHANGE (t060): the earlier 1.0% target is gone. Oracle ablations (v6): fixing every wrong-depth pixel at 48x64-cell resolution only
-    reaches B 1.48%; B 0.40% needs full-frame (per-pixel) GT depth; the near ring is ~0.04 pt of B. So 1% is not a cell-depth target.
-    Head = the GT stand-in, so every number is an upper bound for a trained head."""
+    """#344 AC (GVD decision (b) + amendment 2026-12-09 8:2x PM), all B = Redesigner's EXACT B (no stride proxy):
+    t060 exact B <= 2.90% AND slab contamination <= 4.4%; c017 t130 exact B <= 1.292% (no-regress at 9444f4a);
+    clip015 t110 / t160 / t200 and c017 t240 exact B <= 1.0%.
+    AC CHANGE: the earlier 1.0% t060 target is gone. Oracle ablations (v6): fixing every wrong-depth pixel at 48x64-cell resolution only
+    reaches B 1.48%; B 0.40% needs full-frame (per-pixel) GT depth. Head = the GT stand-in, so every number is an upper bound."""
     if not (Path("/workspace/rv-preview/v2src/gt_eval_only").is_dir() and Path("/workspace/rv-preview/v2/preds_clip015.npz").is_file()):
         skip_check("t060 dropped+slab", "clip_015 recording not on this box")
         return
-    b, cont = _b_numbers("clip015", 60)
-    print(f"test_rv_far_depth: t060 B {b['B_pct']:.3f}% ({b['B_px']} px; pts {b['B_pts_px']}, sky-seen {b['B_sky_seen_px']}) slab {cont['bad']}/{cont['drawn']} = {cont['frac']:.2%}")
-    assert cont["frac"] <= SLAB_MAX, f"t060 slab contamination {cont['frac']:.2%} > {SLAB_MAX:.1%}"
-    assert b["B_pct"] <= B_T060_MAX_PCT, f"t060 seen-but-dropped B {b['B_pct']:.3f}% > {B_T060_MAX_PCT}% of the frame"
-    seen = []
-    for name, tick in (("clip015", 110), ("clip015", 160), ("clip015", 200), ("c017", 130), ("c017", 240)):
-        try:
-            import rv_far_depth_eval as E
+    import rv_far_depth_eval as E
 
-            if name not in E.CLIPS or not E.CLIPS[name]["dir"].is_dir():
-                continue
-            bb, _c = _b_numbers(name, tick)
-        except (FileNotFoundError, OSError):
+    slab = E.contamination(E.Src("clip015"), 60)
+    b60 = _exact_b("clip015", 60)
+    print(f"test_rv_far_depth: t060 exact B {b60:.3f}%  slab {slab['bad']}/{slab['drawn']} = {slab['frac']:.2%}")
+    assert slab["frac"] <= SLAB_MAX, f"t060 slab contamination {slab['frac']:.2%} > {SLAB_MAX:.1%}"
+    assert b60 <= B_T060_MAX_PCT, f"t060 exact B {b60:.3f}% > {B_T060_MAX_PCT}%"
+    seen = []
+    for name, tick, bound in (("clip015", 110, B_OTHER_MAX_PCT), ("clip015", 160, B_OTHER_MAX_PCT), ("clip015", 200, B_OTHER_MAX_PCT),
+                              ("c017", 130, B_C017_T130_MAX_PCT), ("c017", 240, B_OTHER_MAX_PCT)):
+        if name not in E.CLIPS or not E.CLIPS[name]["dir"].is_dir():
+            skip_check(f"{name} t{tick} exact B", "clip not on this box")
             continue
-        seen.append(f"{name} t{tick} {bb['B_pct']:.3f}%")
-        assert bb["B_pct"] <= B_OTHER_MAX_PCT, f"{name} t{tick}: seen-but-dropped B {bb['B_pct']:.3f}% > {B_OTHER_MAX_PCT}%"
-    print("test_rv_far_depth: t060 dropped+slab OK; other ticks B <= 1%: " + ", ".join(seen))
+        bv = _exact_b(name, tick)
+        seen.append(f"{name} t{tick} {bv:.3f}% (bound {bound}%)")
+        assert bv <= bound, f"{name} t{tick}: exact B {bv:.3f}% > {bound}%"
+    print("test_rv_far_depth: exact B OK: t060 %.3f%%; " % b60 + "; ".join(seen))
 
 
 def test_tunnel_fade_gate() -> None:

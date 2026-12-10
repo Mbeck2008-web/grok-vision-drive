@@ -425,7 +425,7 @@ class GroundTruthLogger:
         pos, heading, _speed = _pose(vdata)
         if pos is None:
             return None
-        hit = project_road(self._roads, pos[0], pos[1], heading)
+        hit = project_road(self._roads, pos[0], pos[1], heading, pos[2])
         if hit is None or hit.off_road or hit.lane_offset_m is None:
             return None
         if hit.lane_width_m is None or float(hit.lane_width_m) <= 0.0:
@@ -465,7 +465,7 @@ class GroundTruthLogger:
                 discontinuous=True,
             )
         hit = project_follow(
-            self._roads, pos[0], pos[1], heading, self._follow, speed_mps=speed_pose or 0.0,
+            self._roads, pos[0], pos[1], heading, self._follow, speed_mps=speed_pose or 0.0, z=pos[2],
         )
         # A rejected crossing road still carries that road's offset. Log the
         # last accepted polyline instead, which is what lane_x is held to.
@@ -542,7 +542,7 @@ class GroundTruthLogger:
             t_source = "sim"
         hit: RoadHit | None = self._followed
         if hit is None and pos is not None and self._roads:
-            hit = project_road(self._roads, pos[0], pos[1], heading)
+            hit = project_road(self._roads, pos[0], pos[1], heading, pos[2])
         damage = _num(getattr(vdata, "damage", None)) if vdata is not None else None
         delta = None
         if damage is not None and self._prev_damage is not None:

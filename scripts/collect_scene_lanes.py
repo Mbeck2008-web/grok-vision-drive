@@ -1844,7 +1844,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     from python.collect.stepped import settle_frames, stepped_block
     from python.data.capture_stamp import stepped_stamp
     from python.data.raw_queue import RawWriteQueue
-    from python.debug.gt_geom import RoadFollow, follow_label, heading_from_dir
+    from python.debug.gt_geom import RoadFollow, follow_label, heading_from_dir, pose_z
     from python.debug.gt_logger import load_road_polys
     from python.debug.lane_targets import tech_from_hit, tech_from_painted
     from python.debug.painted_lanes import LaneTracker, PaintedLanes, load_painted_decals
@@ -3430,6 +3430,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     follow,
                     speed_mps_f or 0.0,
                     label_hit,
+                    z=pose_z(pos),
                 )
             driving = car_is_driving(speed_mps_f, dir_z, up_z, TIP_DIR_Z_LIVE)
             if not segment_open:

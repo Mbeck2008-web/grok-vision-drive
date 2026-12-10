@@ -147,7 +147,7 @@ def _git(root: Path, *a: str) -> str:
     return subprocess.run(["git", "-C", str(root), *a], check=True, capture_output=True, text=True).stdout.strip()
 
 
-def run_parity(root: Path, only: str | None) -> int:
+def run_parity(root: Path, only: str | None, keep: Path | None = None) -> int:
     py = sys.executable
     head = _git(root, "rev-parse", "HEAD")
     if head != AUDIT_SHA:
@@ -164,7 +164,7 @@ def run_parity(root: Path, only: str | None) -> int:
     rows = []
     with tempfile.TemporaryDirectory(prefix="rvsheet-parity-") as td:
         for clip, tick in frames:
-            out = Path(td) / f"{clip}_t{tick:04d}"
+            out = (keep or Path(td)) / f"{clip}_t{tick:04d}"
             cmd = [py, str(ROOT / "scripts" / "rv_review_sheet.py"), "--rv-root", str(root), "--clip", clip, "--ticks", str(tick), "--out", str(out)]
             r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
             if r.returncode != 0:
@@ -190,9 +190,10 @@ def main() -> None:
     ap.add_argument("--parity", action="store_true", help="manual: exact black/A/B counts vs the 9444f4a audit (needs clip data)")
     ap.add_argument("--rv-root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--only", help="clip:tick, one audit frame only")
+    ap.add_argument("--keep", type=Path, help="keep the sheets and counts.json under this dir (default: temp dir, removed)")
     a = ap.parse_args()
     if a.parity:
-        sys.exit(run_parity(a.rv_root, a.only))
+        sys.exit(run_parity(a.rv_root, a.only, a.keep))
     run_unit()
 
 

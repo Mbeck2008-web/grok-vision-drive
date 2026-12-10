@@ -793,7 +793,7 @@ def memory_render_footprint(foot, voxel_m: float = MEMORY_VOXEL_M) -> np.ndarray
 
 
 def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray,
-                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M) -> SplatRender:
+                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M, renderer=None) -> SplatRender:
     """Splat memory points (already in the chase's frame) only near pixels nothing observes.
 
     Each point is splatted with at least ``MEMORY_FOOT_VOXEL_FACTOR * voxel_m`` so the one-point-per-voxel
@@ -801,6 +801,9 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
 
     ``label`` of the result is the age in milliseconds. Memory far from any unobserved pixel is not
     rendered at all (it could not be used), which bounds the splat count at full memory density.
+
+    rv-splats ``renderer`` (default None = ``render_splats``, square tiles): ``f(pts, cols, foot, chase, labels=)`` -> SplatRender, e.g.
+    ``rv_far_depth.render_round_splats`` so the memory layer is drawn with the same round splats as the live points.
     """
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     h, w = int(chase.height), int(chase.width)
@@ -818,8 +821,8 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
     ui, vi = np.where(ok, u, 0).astype(np.int64), np.where(ok, v, 0).astype(np.int64)
     sel = np.nonzero(ok & near[vi, ui])[0]
     labels = np.rint(np.asarray(age_s, np.float64).reshape(-1)[sel] * 1000.0).astype(np.int32)
-    return render_splats(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel],
-                         memory_render_footprint(foot, voxel_m)[sel], chase, labels=labels)
+    return (render_splats if renderer is None else renderer)(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel],
+                                                             memory_render_footprint(foot, voxel_m)[sel], chase, labels=labels)
 
 
 def fill_unobserved(img_rgb: np.ndarray, observed: np.ndarray, layer: SplatRender):

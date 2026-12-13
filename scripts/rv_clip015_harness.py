@@ -34,9 +34,18 @@ FROZEN METRICS (each copied from its source; a source is a file:line, an exact q
                 run to run (about +-1 %), so it is excluded from canonical_md5 / tsv_det_md5 and kept under "rss_mb" / the last 2 TSV columns.
 FROZEN FRAME SETS: full-preview ticks = TICKS below (t110/t160/t200 + Tracer's held-out ticks). Hatch frames = HATCH_EXPLORATORY (rv_hatch_proof.py:23,
  the 7 frames Tracer ran BEFORE pre-registering: NOT pre-registered) + HATCH_HELDOUT (rv_hatch_diagnosis.md:16-17, 8 frames, chosen before any run).
-OPEN DEFINITIONS (not resolved here, see the handoff): disc share is the MEMORY-layer share (M1); rv_side_noise_rootcause.md "Table B" (and ablate.py:60) uses a
- different "disc_pct" (live per-camera points, % of chase-visible points with d > 8) which this harness does NOT compute; Tracer's "smear" (cross_depth_new_px,
- rv_hatch_diagnosis.md:13) needs a base AND a variant render in one process and is NOT computed (smear_any is the pinned smear here).
+PINNED DEFINITIONS (Skeptic hold on e840075 / draft PR #357: every former "open definition" is ONE choice, see PINNED below; none is configurable).
+ P1 disc share = the MEMORY-layer share (M1). Breaker's Table B live per-cam disc% is a different quantity and is ALSO reported, under its own name
+    live_disc_pct (PIN_LIVE_PERCAM), never as disc_share.
+ P2 smear = smear_any (M3). Tracer's cross_depth_new_px compares a variant render against a BASE render, which a one-code harness run does not have: pinned
+    OUT OF SCOPE (OUT_OF_SCOPE) and never reported.
+ P3 hatch = hatch_lines / thin_hole_px (M2, Tracer). Breaker's gap% (Table B) is ALSO reported under its own name gap_pct; stripe is pinned out of scope.
+ P4 layers: hatch_* / gap_pct / live_disc_pct = live per-camera path; disc_share / smear_any / mem_fill = memory layer of the full preview.
+ P5 smear_any source views = ROW pose (trace.cam_views), the pinned definition.
+ P6 hatch frames = raw GT depth, one camera, as Tracer pinned; preview CLI flags (--preview-args) reach the preview ticks only. When the code under test's
+    render_far accepts bridge_depth_m (gvd/rv-hatch-bridge), the hatch frames pass neighbours + bridge_depth_m exactly as that branch's preview wires them,
+    so the bridge is scored; code without it is called as Tracer did.
+ P7 totals: counts are summed; disc_share_pct / live_disc_pct / gap_pct totals are POOLED count ratios; mem_fill_pct total is pooled px / (ticks x 960 x 540).
 """
 from __future__ import annotations
 
@@ -59,14 +68,37 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 V2SRC = Path("/workspace/rv-preview/v2src")
-HARNESS_VERSION = 1
+HARNESS_VERSION = 2
 SEG_LABEL = "SYNTHESIZED seg (v2src has none): sky = sensor no-return, every other px class 0; no vehicle classes, so car-smear is not scored"
 
 TICKS = (110, 131, 146, 160, 175, 200, 205)
 # rv_hatch_proof.py:23 (exploratory, NOT pre-registered) and rv_hatch_diagnosis.md:16-17 (held-out, pre-registered 16:17 CST)
 HATCH_EXPLORATORY = ((110, "pillarL"), (110, "pillarR"), (110, "repeatL"), (110, "repeatR"), (160, "pillarL"), (160, "repeatL"), (200, "pillarL"))
 HATCH_HELDOUT = ((131, "pillarL"), (131, "repeatL"), (146, "pillarR"), (146, "repeatR"), (175, "pillarL"), (175, "repeatL"), (205, "pillarL"), (205, "repeatL"))
-SYNTH_SKY_CLASS = 21  # sem_classes.json "21": "SKY"
+SYNTH_SKY_CLASS = 21
+
+# ---------------------------------------------------------------- pinned definitions (one choice each; tests/test_rv_clip015_harness.py fails if one changes)
+PIN_DISC_SHARE = "memory_layer"  # P1: rv_memory_foot_cap_prereg.md:8-9 and rv_side_noise_rootcause.md:15 Table A (memory splats that would be drawn). Chosen because
+#     #355 (memory foot cap) is the disc fix of this round and Table A is the number it was scored on; the live side cams have disc% ~0 (rootcause:22-28).
+PIN_LIVE_PERCAM = "reported_as_live_disc_pct_and_gap_pct"  # P1/P3: rv_side_noise_rootcause.md:22-28 Table B, code ablate.py:26-60 (side-noise dir): cheap and
+#     deterministic, so implemented under its own names instead of dropped. stripe: pinned out of scope (Breaker: "non-informative, discard it", rootcause:29).
+PIN_SMEAR = "smear_any"  # P2: trace.py:53-60 (smear_any), as used for #352. cross_depth_new_px (rv_hatch_diagnosis.md:13) needs a base AND a variant render.
+PIN_HATCH = "hatch_lines_thin_hole_px"  # P3: rv_hatch_diagnosis.md:9-10, pre-registered 16:17 CST, with held-out targets stated on it.
+PIN_LAYERS = "hatch_live_percam__disc_smear_memfill_memory_layer"  # P4: rv_hatch_diagnosis.md:7 (live per-camera path, memory NOT exercised) vs prereg:8-9 (memory layer).
+PIN_SMEAR_POSE = "row"  # P5: trace.py:11-24 builds the stale transform from the row poses; clip015 has no pc_before / cap_est, so capture pose is not available.
+PIN_HATCH_FRAMES = "tracer_raw_gt_single_cam__bridge_inputs_if_supported__preview_args_preview_only"  # P6: rv_hatch_diagnosis.md:7, rv_hatch_proof.py:38-45,128-137;
+#     bridge wiring from gvd/rv-hatch-bridge 7cbc14e (bridge_heldout.py: items = [(cid, view, None)], merged_neighbours + merged_source_depth).
+PIN_TOTALS = "pooled"  # P7: a pooled ratio weights ticks by their point / pixel counts; an average of percentages would weight a near-empty tick equally.
+OUT_OF_SCOPE = {
+    "cross_depth_new_px": "Tracer's depth-jump smear (rv_hatch_diagnosis.md:13) is defined between a BASE render and a VARIANT render of the same frame; a harness run scores one code, so there is no base. Compare harness outputs of two refs instead.",
+    "stripe": "Breaker's FFT stripe ratio (side_metrics.py:28-40): Breaker discarded it as non-informative (rv_side_noise_rootcause.md:29).",
+}
+PINNED = dict(disc_share=PIN_DISC_SHARE, live_percam=PIN_LIVE_PERCAM, smear=PIN_SMEAR, hatch=PIN_HATCH, layers=PIN_LAYERS, smear_pose=PIN_SMEAR_POSE,
+              hatch_frames=PIN_HATCH_FRAMES, totals=PIN_TOTALS)
+LIVE_SIDE_CAMS = ("pillarL", "pillarR", "repeatL", "repeatR")  # Table B average: rootcause:22 "avg over pillarL, pillarR, repeatL, repeatR"
+LIVE_REF_CAMS = ("wide",)  # Table B reference cam, reported but not in the side average
+RSS_TOLERANCE_MB = 50.0  # two runs of the same code: |peak RSS difference| must be <= this. Observed spread on 7e6c03e: max 15 MB (t110 preview 812.8 vs 827.0).
+  # sem_classes.json "21": "SKY"
 CHASE_W, CHASE_H = 960, 540
 DISC_MIN_D, DISC_MAX_D, DISC_GT = 2.0, 16.0, 8.0  # rv_memory_foot_cap_prereg.md:9 ; memabl.py:25
 
@@ -165,6 +197,60 @@ def smear_masks(chase, observed, depth_m, views, veh_ids, sky_dome_m):
     return car, anyb
 
 
+def memory_fill_px(filled: np.ndarray) -> int:
+    """M4: memory fill px = px that fill_unobserved painted from the memory layer (metrics.json px_memory)."""
+    return int(np.asarray(filled, bool).sum())
+
+
+def live_percam_metrics(code, view, tf, chase) -> dict:
+    """P1/P3 Table B per-camera live points, ablate.py:26-60 mode "base" (/workspace/swarm/swarm-4/scratch/side-noise/ablate.py):
+    one source camera's points, g = ego-frame unprojection moved by the stale transform tf; foot = unproject foot, then limit_elevated_foot(limit_far_foot);
+    diam = max(2, min(fy * foot_limited / z_chase, 16)); vis = valid & keep & z > 0 & inside the 960x540 chase.
+    live_disc_pct = 100 * #(vis & diam > 8) / #vis. gap_pct = 100 * #(same-surface 4-neighbour pairs whose chase spacing > mean diam + 1) / #(same-surface pairs),
+    same surface = both vis & |dz| <= 10 % of the nearer & 3-D step <= 18 x lateral (d / min(fx, fy)). Returns counts too, for pooled totals."""
+    F, RFD = code.F, code.RFD
+    p, _c, f = F.unproject_unbounded(view)
+    cam = view.cam
+    d = np.asarray(view.depth_m, np.float64)
+    h, w = d.shape
+    valid = np.isfinite(d) & (d > 0) & (np.asarray(view.keep_mask, bool) if view.keep_mask is not None else True)
+    if p.shape[0] == 0:
+        return dict(live_vis_pts=0, live_disc_pts=0, gap_same_pairs=0, gap_pairs=0, live_disc_pct=0.0, gap_pct=0.0)
+    dg = np.where(valid, d, np.nan)
+    xg = (np.arange(w)[None, :] + 0.5 - cam.cx) / cam.fx * dg
+    yg = -(np.arange(h)[:, None] + 0.5 - cam.cy) / cam.fy * dg
+    g = np.asarray(cam.pos) + np.stack([xg, yg, dg], -1) @ cam.rotation_matrix()
+    if tf is not None:
+        g = F.rigid(g.reshape(-1, 3), tf[0], tf[1]).reshape(h, w, 3)
+    c = (g - np.asarray(chase.pos)) @ chase.rotation_matrix().T
+    z = c[..., 2]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        u = chase.cx + chase.fx * c[..., 0] / z
+        v = chase.cy - chase.fy * c[..., 1] / z
+    foot = np.full((h, w), np.nan)
+    foot[valid] = f
+    fl = np.full_like(foot, np.nan)
+    pv = g[valid]
+    fl[valid] = RFD.limit_elevated_foot(RFD.limit_far_foot(f, pv, chase), pv, chase)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        diam = np.maximum(2.0, np.minimum(chase.fy * fl / z, 16.0))
+    lat = d / min(cam.fx, cam.fy)
+    vis = valid & (z > 0) & (u >= 0) & (u < chase.width) & (v >= 0) & (v < chase.height)
+    tot = gaps = 0
+    for ax in (0, 1):
+        a = (slice(0, -1), slice(None)) if ax == 0 else (slice(None), slice(0, -1))
+        b = (slice(1, None), slice(None)) if ax == 0 else (slice(None), slice(1, None))
+        both = vis[a] & vis[b]
+        same = both & (np.abs(d[a] - d[b]) <= 0.1 * np.minimum(d[a], d[b])) & (np.linalg.norm(g[a] - g[b], axis=-1) <= 18 * np.fmax(lat[a], lat[b]))
+        sp_ = np.hypot(u[a] - u[b], v[a] - v[b])
+        gap = same & (sp_ > 0.5 * (diam[a] + diam[b]) + 1.0)
+        tot += int(same.sum())
+        gaps += int(gap.sum())
+    nv, nd = int(vis.sum()), int((vis & (diam > 8)).sum())
+    return dict(live_vis_pts=nv, live_disc_pts=nd, gap_same_pairs=tot, gap_pairs=gaps,
+                live_disc_pct=round(100.0 * nd / max(1, nv), 3), gap_pct=round(100.0 * gaps / max(tot, 1), 3))
+
+
 # ---------------------------------------------------------------- shim (clip015 + synthesized seg), v2src read only
 def build_shim(v2src: Path, dest: Path) -> dict:
     """Symlinks to v2src RGB + GT depth, a synthesized _sem (sky = no-return, else 0) written under dest, collect.json from clip_tags.json."""
@@ -259,8 +345,14 @@ def hatch_frame(code, v2src: Path, cid: str, tick: int) -> dict:
     p, c, f = F.unproject_unbounded(view)
     body = F.outside_ego_body(p)
     chase = code.chase_pose_preset("far", CHASE_W, CHASE_H)
-    sc = RFD.render_far(p[body], c[body], f[body], chase, splat_px=2.0, limit_foot=True, fade=True)
-    return dict(tick=int(tick), cam=cid, **hatch(sc.observed))
+    kw = {}
+    import inspect
+    bridge = "bridge_depth_m" in inspect.signature(RFD.render_far).parameters and hasattr(RFD, "merged_neighbours") and hasattr(RFD, "merged_source_depth")
+    if bridge:  # P6: the code under test ships the hatch bridge: wire it as its preview does (single-camera items, tf None)
+        items = [(cid, view, None)]
+        kw = dict(neighbours=RFD.merged_neighbours(items), bridge_depth_m=RFD.merged_source_depth(items))
+    sc = RFD.render_far(p[body], c[body], f[body], chase, splat_px=2.0, limit_foot=True, fade=True, **kw)
+    return dict(tick=int(tick), cam=cid, bridge_inputs=bool(bridge), **hatch(sc.observed))
 
 
 # ---------------------------------------------------------------- workers (one subprocess each, so peak RSS is per job)
@@ -306,6 +398,14 @@ def worker_preview(a) -> None:
         return out, filled
 
     F.render_memory, F.fill_unobserved = rm, fill
+    items_seen: list = []
+    orig_merge = F.merge_cameras
+
+    def merge(items, *m_a, **m_k):  # observational: keep the LAST gather's per-camera views (Table B input, ablate.py:14-18)
+        items_seen[:] = list(items)
+        return orig_merge(items, *m_a, **m_k)
+
+    F.merge_cameras = merge
     out = Path(a.out_dir)
     P.main(["--clip", str(a.shim), "--out", str(out), "--start", str(a.tick), "--frames", "1", "--stills", "0", "--far-at-cap"] + shlex.split(a.preview_args))
     m = json.load(open(out / "metrics.json"))["frames"][0]
@@ -320,10 +420,17 @@ def worker_preview(a) -> None:
         views = cam_views(P, F, clip, a.tick)
         layer = rec["layer"]
         _car, anyb = smear_masks(chase, filled & np.asarray(layer.observed, bool), np.asarray(layer.depth_m), views, veh, RFD.SKY_DOME_M)
-        res.update(mem_fill_px=int(filled.sum()), smear_any_px=int(anyb.sum()), smear_views=[v[0] for v in views])
+        res.update(mem_fill_px=memory_fill_px(filled), smear_any_px=int(anyb.sum()), smear_views=[v[0] for v in views])
     else:
         res.update(mem_fill_px=0, smear_any_px=0, smear_views=[])
     fr = out / "frames" / "0000.png"
+    F.merge_cameras = orig_merge
+    live = {}
+    lchase = P.make_chase(CHASE_W, CHASE_H)
+    for cid, view, tf in items_seen:
+        if cid in LIVE_SIDE_CAMS + LIVE_REF_CAMS:
+            live[cid] = live_percam_metrics(code, view, tf, lchase)
+    res["live_percam"] = live
     res["preview_frame_md5"] = hashlib.md5(fr.read_bytes()).hexdigest()
     res["rss_mb"] = _rss_mb()
     json.dump(res, open(a.result, "w"))
@@ -355,10 +462,11 @@ def resolve_code(spec: str, work: Path) -> tuple[Path, str, bool]:
 
 def tsv_text(data: dict, rss: bool) -> str:
     cols = ["tick", "hatch_frames", "hatch_lines", "thin_hole_px", "hatch_obs_px", "disc_sel_pts", "disc_gt8_pts", "disc_share_pct", "mem_fill_px", "mem_fill_pct",
-            "smear_any_px", "preview_frame_md5"]
+            "smear_any_px", "live_disc_pct_side", "gap_pct_side", "preview_frame_md5"]
     rcols = ["rss_preview_mb", "rss_hatch_mb"]
     lines = [f"# harness v{data['harness_version']} code={data['code']['ref']} sha={data['code']['sha']} preview_args={data['code']['preview_args']!r}",
-             f"# seg: {data['seg']}", "\t".join(cols + (rcols if rss else []))]
+             f"# seg: {data['seg']}", "# pinned: " + " ".join(f"{k}={v}" for k, v in data["pinned"].items()),
+             "# out of scope (never reported): " + ", ".join(sorted(data["out_of_scope"])), "\t".join(cols + (rcols if rss else []))]
     for r in data["per_tick"] + [data["totals"]["all"]]:
         row = [r.get(c, "") for c in cols]
         if rss:
@@ -381,27 +489,46 @@ def canonical_md5(data: dict) -> str:
 
 
 def aggregate(code_info: dict, ticks, per_tick_prev: dict, hatch_frames: list, rss_h: dict) -> dict:
+    def live_side(pv):
+        lv = pv.get("live_percam", {})
+        side = [lv[c] for c in LIVE_SIDE_CAMS if c in lv]
+        return dict(live_vis_pts=sum(x["live_vis_pts"] for x in side), live_disc_pts=sum(x["live_disc_pts"] for x in side),
+                    gap_same_pairs=sum(x["gap_same_pairs"] for x in side), gap_pairs=sum(x["gap_pairs"] for x in side))
+
     per_tick = []
     for t in ticks:
         pv = per_tick_prev[t]
+        ls = live_side(pv)
         hf = [f for f in hatch_frames if f["tick"] == t]
         row = dict(tick=t, hatch_frames=len(hf), hatch_lines=sum(f["hatch_lines"] for f in hf), thin_hole_px=sum(f["thin_hole_px"] for f in hf),
                    hatch_obs_px=sum(f["obs_px"] for f in hf), disc_sel_pts=pv["disc_sel_pts"], disc_gt8_pts=pv["disc_gt8_pts"], disc_share_pct=pv["disc_share_pct"],
                    mem_fill_px=pv["mem_fill_px"], mem_fill_pct=pv["mem_fill_pct"], smear_any_px=pv["smear_any_px"], preview_frame_md5=pv["preview_frame_md5"],
-                   rss_preview_mb=pv["rss_mb"], rss_hatch_mb=rss_h.get(t))
+                   rss_preview_mb=pv["rss_mb"], rss_hatch_mb=rss_h.get(t), **ls,
+                   live_disc_pct_side=round(100.0 * ls["live_disc_pts"] / max(1, ls["live_vis_pts"]), 3),
+                   gap_pct_side=round(100.0 * ls["gap_pairs"] / max(1, ls["gap_same_pairs"]), 3),
+                   live_percam=pv.get("live_percam", {}))
         per_tick.append(row)
     sel, g8 = sum(r["disc_sel_pts"] for r in per_tick), sum(r["disc_gt8_pts"] for r in per_tick)
     tot = dict(tick="TOTAL", hatch_frames=len(hatch_frames), hatch_lines=sum(f["hatch_lines"] for f in hatch_frames), thin_hole_px=sum(f["thin_hole_px"] for f in hatch_frames),
                hatch_obs_px=sum(f["obs_px"] for f in hatch_frames), disc_sel_pts=sel, disc_gt8_pts=g8, disc_share_pct=round(100.0 * g8 / max(1, sel), 3),
                mem_fill_px=sum(r["mem_fill_px"] for r in per_tick), mem_fill_pct=None, smear_any_px=sum(r["smear_any_px"] for r in per_tick), preview_frame_md5="",
                rss_preview_mb=max(r["rss_preview_mb"] for r in per_tick), rss_hatch_mb=max([v for v in rss_h.values()] or [None]))
+    lv_ = sum(r["live_vis_pts"] for r in per_tick)
+    ld_ = sum(r["live_disc_pts"] for r in per_tick)
+    gs_ = sum(r["gap_same_pairs"] for r in per_tick)
+    gp_ = sum(r["gap_pairs"] for r in per_tick)
+    tot.update(live_vis_pts=lv_, live_disc_pts=ld_, gap_same_pairs=gs_, gap_pairs=gp_,
+               live_disc_pct_side=round(100.0 * ld_ / max(1, lv_), 3), gap_pct_side=round(100.0 * gp_ / max(1, gs_), 3),
+               mem_fill_pct=round(100.0 * tot["mem_fill_px"] / max(1, len(per_tick) * CHASE_W * CHASE_H), 3))
 
     def sub(frames):
         return dict(frames=len(frames), hatch_lines=sum(f["hatch_lines"] for f in frames), thin_hole_px=sum(f["thin_hole_px"] for f in frames), obs_px=sum(f["obs_px"] for f in frames))
 
     ex = [f for f in hatch_frames if (f["tick"], f["cam"]) in set(HATCH_EXPLORATORY)]
     ho = [f for f in hatch_frames if (f["tick"], f["cam"]) in set(HATCH_HELDOUT)]
-    data = dict(harness_version=HARNESS_VERSION, seg=SEG_LABEL, code=code_info, ticks=list(ticks), per_tick=per_tick,
+    data = dict(harness_version=HARNESS_VERSION, seg=SEG_LABEL, pinned=dict(PINNED), out_of_scope=dict(OUT_OF_SCOPE), rss_tolerance_mb=RSS_TOLERANCE_MB,
+                bridge_inputs=all(f.get("bridge_inputs", False) for f in hatch_frames) if hatch_frames else False,
+                code=code_info, ticks=list(ticks), per_tick=per_tick,
                 totals=dict(all=tot, hatch_exploratory_7_not_preregistered=sub(ex), hatch_heldout_8_preregistered=sub(ho)),
                 hatch_frames=sorted(hatch_frames, key=lambda f: (f["tick"], f["cam"])),
                 smear_views={str(t): per_tick_prev[t]["smear_views"] for t in ticks}, memory_layer_calls={str(t): per_tick_prev[t]["memory_layer_calls"] for t in ticks},
@@ -468,9 +595,9 @@ def main(argv=None) -> int:
         outp.parent.mkdir(parents=True, exist_ok=True)
         outp.with_suffix(".json").write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
         outp.with_suffix(".tsv").write_text(tsv_text(data, True))
-        fl = ["tick\tcam\tset\thatch_lines\tthin_hole_px\thole_pct\tobs_px"]
+        fl = ["tick\tcam\tset\thatch_lines\tthin_hole_px\thole_pct\tobs_px\tbridge_inputs"]
         for f in data["hatch_frames"]:
-            fl.append(f"{f['tick']}\t{f['cam']}\t{'heldout' if (f['tick'], f['cam']) in set(HATCH_HELDOUT) else 'exploratory'}\t{f['hatch_lines']}\t{f['thin_hole_px']}\t{f['hole_pct']}\t{f['obs_px']}")
+            fl.append(f"{f['tick']}\t{f['cam']}\t{'heldout' if (f['tick'], f['cam']) in set(HATCH_HELDOUT) else 'exploratory'}\t{f['hatch_lines']}\t{f['thin_hole_px']}\t{f['hole_pct']}\t{f['obs_px']}\t{int(f.get('bridge_inputs', False))}")
         outp.with_name(outp.name + "_frames.tsv").write_text("\n".join(fl) + "\n")
         print(json.dumps(dict(sha=sha, canonical_md5=data["canonical_md5"], tsv_det_md5=data["tsv_det_md5"], totals=data["totals"]["all"]), indent=1))
     finally:

@@ -14,7 +14,7 @@ D1 (pre-registered metric, fail-first) A pillarL-like side camera (yaw -78, pitc
    AND bleed_px_after <= bleed_px_before AND spurious_px_after <= spurious_px_before.
 D2 properties of densify_depth against a brute-force oracle, seeded fuzz (always) + hypothesis (when importable, dev-only):
    shape / dtype; valid input px bit-identical; only invalid & fill_mask px filled, finite > 0; never across a jump
-   > edge_rel x min x (gap + 1); gap <= max_gap_px; empty / zero-size / all-NaN / inf / <= 0 inputs; input not mutated;
+   > min(edge_rel x (gap + 1), edge_max_rel) x min; gap <= max_gap_px; empty / zero-size / all-NaN / inf / <= 0 inputs; input not mutated;
    deterministic; planar surface filled exactly (inverse depth is linear in the image for a plane).
 D3 RGB untouched: densify takes depth only; unprojected colours are the camera's own pixels; the RGB array is byte-identical.
 D4 memory: densify of one 480x640 frame peaks < 64 MB (tracemalloc); the fixture process peak RSS <= 1024 MB.
@@ -153,7 +153,7 @@ def oracle(M, depth, fill_mask=None):
                     continue
                 gap = hi - lo - 1
                 a, b = float(line[lo]), float(line[hi])
-                if gap > g or abs(a - b) > e * min(a, b) * (gap + 1):
+                if gap > g or abs(a - b) > min(e * (gap + 1), M.DENSE_EDGE_MAX_REL) * min(a, b):
                     continue
                 if best is None or gap < best[0]:
                     tt = (pos - lo) / (hi - lo)

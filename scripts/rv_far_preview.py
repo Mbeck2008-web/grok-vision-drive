@@ -92,6 +92,7 @@ class Clip:
         # opt-in (--far-at-cap): a NON-sky pixel at the sensor's no-return value is drawn at the sensor far range
         # (rv_far_depth.depth_cap_m) instead of being dropped; default OFF = output identical to main
         self.far_at_cap = bool(far_at_cap)
+        self.mem_tiers = None  # rv-nearest-time-fill: age tier edges (s) of the memory layer (set by main(); None = one depth-sorted pass)
         self.splat_px = None  # rv-splats: --splat-px (far path only): round splats of this minimum diameter instead of dots / rectangles
         clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
@@ -532,7 +533,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
             mem_r = None if clip.splat_px is None else functools.partial(RFD.render_round_splats, size_px=clip.splat_px)  # same round splats as the live points
-            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r)
+            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r, age_tiers_s=getattr(clip, 'mem_tiers', None))
             img, mem = F.fill_unobserved(img, taken, layer)
             ages = layer.label[mem].astype(np.float64) / 1000.0
         taken = taken | mem
@@ -674,6 +675,8 @@ def parse_args(argv=None):
     ap.add_argument("--splat-px", type=float, default=None,
                     help="with --far-at-cap: draw points (and the memory layer) as round soft splats of at least this diameter in px "
                          "(default 2; 0 = the old dots / rectangles / square memory tiles)")
+    ap.add_argument("--no-memory-tiers", action="store_true",
+                    help="memory layer: one depth-sorted pass (old). Default: newest age tier wins a pixel, older tiers only fill what is still empty")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -785,6 +788,7 @@ def main(argv=None) -> None:
     if a.far_at_cap:  # rv-splats: round 2 px splats are the far path's default; --splat-px 0 gives back the old dots
         sp = 2.0 if a.splat_px is None else float(a.splat_px)
         clip.splat_px = sp if sp > 0 else None
+    clip.mem_tiers = None if (a.no_memory_tiers or not a.far_at_cap) else F.MEMORY_AGE_TIERS_S  # far path only; the default path is unchanged
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)

@@ -464,6 +464,34 @@ def merged_neighbours(items) -> np.ndarray:
     return np.concatenate(out) if out else np.empty((0, 4), np.int32)
 
 
+def source_depth(view) -> np.ndarray:
+    """hatch bridge: planar source depth (m) of every point ``rv_far_view.unproject_unbounded(view)`` returns (same order, float64)."""
+    d = np.asarray(view.depth_m)
+    h, w = d.shape
+    s = int(view.stride)
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(d) & (d > 0.0)
+    if view.keep_mask is not None:
+        valid &= np.asarray(view.keep_mask, bool)
+    if s > 1:
+        grid = np.zeros((h, w), bool)
+        grid[::s, ::s] = True
+        valid &= grid
+    return d[valid].astype(np.float64)
+
+
+def merged_source_depth(items) -> np.ndarray:
+    """hatch bridge: planar source depth of the merged cloud (same order and ego-body cut as ``merged_neighbours``; budget None)."""
+    order = {c: k for k, c in enumerate(_F.RV_FAR_RIG)}
+    out = []
+    for _cid, frame, _tf in sorted(items, key=lambda it: order[it[0]]):
+        p, _c, _f = _F.unproject_unbounded(frame)
+        body = _F.outside_ego_body(p)
+        if body.any():
+            out.append(source_depth(frame)[body])
+    return np.concatenate(out) if out else np.empty((0,), np.float64)
+
+
 def _rect_writes(y0, y1, x0, x1):
     """Per-point inclusive integer rectangles -> flat (point index, row, col) writes."""
     hh = np.maximum(y1 - y0 + 1, 0)
@@ -738,6 +766,95 @@ ROUND_SPLAT_DEPTH_ABS_M: float = 0.15
 ROUND_SPLAT_CHUNK: int = 6_000_000  # max (point, pixel) writes per chunk: bounds the memory of a 2 M point frame
 
 
+HATCH_BRIDGE_TAU: float = 0.35  # plane test: a pair's inverse-depth step may differ from its neighbours' steps by this fraction ...
+HATCH_BRIDGE_EPS: float = 0.01  # ... plus this fraction of the pair's inverse depth (a fronto-parallel wall has ~0 steps)
+HATCH_BRIDGE_MAX_SPAN_PX: float = 24.0  # never bridge a pair whose chase-view spacing is wider than this (largest same-plane gap seen on clip015: 34 px, one 103 px outlier)
+HATCH_BRIDGE_MAX_POINTS: int = 16  # inserted points per pair
+
+
+def hatch_bridge_points(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, depth_m: np.ndarray, neighbours: np.ndarray, chase: CameraPose, *,
+                        size_px: float, solid: np.ndarray | None = None, labels: np.ndarray | None = None):
+    """Elongated same-surface bridge for the round-splat path (hatch lines on grazing ground).
+
+    ``foot`` is the (already limited) footprint the round splats are drawn with, ``depth_m`` the planar source-camera depth of every point,
+    ``neighbours`` the (N, 4) source-grid table (next row, previous row, next column, previous column; -1 = none). For every 4-neighbour source
+    pair whose two round splats do not touch in the chase view (centre spacing > mean diameter + 1 px) and whose spacing is <= HATCH_BRIDGE_MAX_SPAN_PX,
+    the pair is bridged iff both are one locally planar surface: for any plane 1/z is affine in the pixel, so the pair's inverse-depth step must match the
+    steps on its two outer sides (|d - ref| <= TAU * max(|d|, |ref|) + EPS * 1/z, every outer side that exists must agree, at least one must exist).
+    A depth edge (an occluder against what is behind it) breaks that, so nothing is ever drawn across a depth jump. Inserted points are linear
+    interpolations of position and colour, with the smaller of the two feet. Source points are never moved. Returns (pts, cols, foot, labels|None).
+    Only valid when nothing was thinned (same restriction as ``neighbours``)."""
+    p = np.asarray(pts, np.float64).reshape(-1, 3)
+    n = p.shape[0]
+    empty = (np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty((0,)), None if labels is None else np.empty((0,), np.asarray(labels).dtype))
+    if n == 0:
+        return empty
+    nb = np.asarray(neighbours)
+    d = np.asarray(depth_m, np.float64).reshape(-1)
+    if nb.shape != (n, 4) or d.shape[0] != n:
+        raise ValueError(f"neighbours {nb.shape} / depth {d.shape} / pts {p.shape} mismatch")
+    f = np.asarray(foot, np.float64).reshape(-1)
+    c = (p - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+    z = c[:, 2]
+    rmax = float(_F.RV_FAR_MAX_SPLAT_RADIUS_PX)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        u = chase.cx + chase.fx * c[:, 0] / z
+        v = chase.cy - chase.fy * c[:, 1] / z
+        diam = np.maximum(float(size_px), np.minimum(chase.fy * f / z, 2.0 * rmax))
+        inv = np.where(np.isfinite(d) & (d > 0.0), 1.0 / d, np.nan)
+        vis = np.isfinite(u) & np.isfinite(v) & np.isfinite(f) & (z > chase.near_m) & (u > -rmax) & (u < chase.width + rmax) & (v > -rmax) & (v < chase.height + rmax)
+    if solid is not None:
+        vis &= np.asarray(solid, bool)
+    cols_u = np.asarray(cols, np.uint8).reshape(-1, 3)
+    lab = None if labels is None else np.asarray(labels).reshape(-1)
+    P, C, Fo, L = [], [], [], []
+    for nxt, prv in ((0, 1), (2, 3)):  # each pair once: (point, its next row) and (point, its next column)
+        ia = np.nonzero(vis & (nb[:, nxt] >= 0))[0]
+        ib = nb[ia, nxt].astype(np.int64)
+        keep = vis[ib]
+        ia, ib = ia[keep], ib[keep]
+        if ia.size == 0:
+            continue
+        sp = np.hypot(u[ia] - u[ib], v[ia] - v[ib])
+        mean_d = 0.5 * (diam[ia] + diam[ib])
+        sel = (sp > mean_d + 1.0) & (sp <= HATCH_BRIDGE_MAX_SPAN_PX)
+        ia, ib, sp, mean_d = ia[sel], ib[sel], sp[sel], mean_d[sel]
+        if ia.size == 0:
+            continue
+        ip = nb[ia, prv].astype(np.int64)  # outer neighbour on a's side
+        iq = nb[ib, nxt].astype(np.int64)  # outer neighbour on b's side
+        wa, wb = inv[ia], inv[ib]
+        with np.errstate(invalid="ignore"):
+            dw = wb - wa
+            refp = np.where(ip >= 0, wa - inv[np.maximum(ip, 0)], np.nan)
+            refn = np.where(iq >= 0, inv[np.maximum(iq, 0)] - wb, np.nan)
+            fp, fn = np.isfinite(refp), np.isfinite(refn)
+            tol = HATCH_BRIDGE_EPS * np.fmin(wa, wb)
+
+            def agrees(ref):
+                return np.abs(dw - ref) <= HATCH_BRIDGE_TAU * np.fmax(np.abs(dw), np.abs(ref)) + tol
+
+            same = np.isfinite(dw) & (fp | fn) & (agrees(refp) | ~fp) & (agrees(refn) | ~fn)
+        ia, ib, sp, mean_d = ia[same], ib[same], sp[same], mean_d[same]
+        if ia.size == 0:
+            continue
+        m = np.clip(np.ceil(sp / np.maximum(mean_d, float(size_px))).astype(np.int64) - 1, 1, HATCH_BRIDGE_MAX_POINTS)
+        for k in range(1, HATCH_BRIDGE_MAX_POINTS + 1):
+            t_sel = m >= k
+            if not t_sel.any():
+                break
+            a, b = ia[t_sel], ib[t_sel]
+            t = (k / (m[t_sel] + 1.0))[:, None]
+            P.append(p[a] + t * (p[b] - p[a]))
+            C.append(np.rint(cols_u[a].astype(np.float64) + t * (cols_u[b].astype(np.float64) - cols_u[a])).astype(np.uint8))
+            Fo.append(np.fmin(f[a], f[b]))
+            if lab is not None:
+                L.append(lab[a])
+    if not P:
+        return empty
+    return np.concatenate(P), np.concatenate(C), np.concatenate(Fo), None if lab is None else np.concatenate(L)
+
+
 def render_round_splats(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, size_px: float,
                         labels: np.ndarray | None = None, max_radius_px: float | None = None):
     """rv-splats: round, soft-edged splats instead of square dots. A point covers a disc of diameter max(``size_px``, its footprint in
@@ -816,7 +933,7 @@ def render_round_splats(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, cha
 
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
                fade: bool = True, limit_foot: bool = True, close_gaps: bool = False, neighbours: np.ndarray | None = None,
-               sky_fill: bool = True, bridge_gaps: bool = True, splat_px: float | None = None):
+               sky_fill: bool = True, bridge_gaps: bool = True, splat_px: float | None = None, bridge_depth_m: np.ndarray | None = None):
     """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
     (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
     is behind them (never over something nearer). ``close_gaps`` (opt-in, default off since v4): ``close_backdrop``. v4 also caps elevated
@@ -828,7 +945,10 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     enclosed by dome take the nearest sky colour, nothing outside that footprint. Returns a SplatRender (labels / height from the opaque layer).
 
     rv-splats ``splat_px`` (default None = the path above, unchanged): every opaque point is drawn by ``render_round_splats`` with that
-    minimum diameter (the gap rectangles and the disocclusion bridge are not used); faded points, sky inpaint as above."""
+    minimum diameter (the gap rectangles and the disocclusion bridge are not used); faded points, sky inpaint as above.
+
+    hatch bridge (default off): with ``splat_px``, ``neighbours`` and ``bridge_depth_m`` (planar source depth of every point, ``merged_source_depth``), opaque
+    same-surface neighbour pairs whose round splats do not touch are bridged by inserted points (``hatch_bridge_points``). Never across a depth jump."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
     foot = np.asarray(foot, np.float64)
@@ -849,8 +969,14 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     if splat_px is None:
         base = _F.render_splats(pts[plain], cols[plain], foot[plain], chase, labels=None if labels is None else np.asarray(labels)[plain])
     else:
-        base = render_round_splats(pts[plain], cols[plain], foot[plain], chase, size_px=float(splat_px),
-                                   labels=None if labels is None else np.asarray(labels)[plain])
+        bp, bc, bf = pts[plain], cols[plain], foot[plain]
+        bl = None if labels is None else np.asarray(labels)[plain]
+        if bridge_depth_m is not None and neighbours is not None and len(pts):
+            ep, ec, ef, el = hatch_bridge_points(pts, cols, foot, bridge_depth_m, neighbours, chase, size_px=float(splat_px), solid=plain, labels=labels)
+            if len(ep):
+                bp, bc, bf = np.concatenate([bp, ep]), np.concatenate([bc, ec]), np.concatenate([bf, ef])
+                bl = None if bl is None else np.concatenate([bl, el])
+        base = render_round_splats(bp, bc, bf, chase, size_px=float(splat_px), labels=bl)
     if rect.any():
         r_rgb, r_dep, r_obs, r_lab, r_hgt, s_rgb, s_dep, s_alp = render_gap_rects(
             pts, cols, np.asarray(foot0, np.float64), nbr, chase, np.nonzero(rect)[0], labels=labels)

@@ -265,6 +265,9 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
         nb = RFD.merged_neighbours(items)  # v5: source-grid neighbours of the merged cloud (only when nothing was thinned)
         if nb.shape[0] == cloud.pts.shape[0]:
             nbr_out.append(nb)
+            dep = RFD.merged_source_depth(items)  # hatch bridge: planar source depth of the same points
+            if dep.shape[0] == nb.shape[0]:
+                nbr_out.append(dep)
     return cloud, used
 
 
@@ -509,7 +512,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     pts = cloud.pts
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
         sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, neighbours=nbr_out[0] if nbr_out else None,
-                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px}))
+                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px, "bridge_depth_m": nbr_out[1] if len(nbr_out) > 1 else None}))
     else:
         sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()

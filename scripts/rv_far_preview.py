@@ -541,7 +541,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
             mem_r = None if clip.splat_px is None else functools.partial(RFD.render_round_splats, size_px=clip.splat_px)  # same round splats as the live points
-            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r)
+            # merge #344 v7 + #351: the far path fades its memory layer (render_memory_far, occluder_alpha) AND draws it with the round splats (renderer=)
+            layer = (RFD.render_memory_far if clip.far_at_cap else F.render_memory)(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r)
             img, mem = F.fill_unobserved(img, taken, layer)
             V.mark(state, mem, V.MEMORY)  # earlier ticks' world memory, only where nothing observed the pixel
             ages = layer.label[mem].astype(np.float64) / 1000.0
@@ -689,7 +690,7 @@ def parse_args(argv=None):
                     help="draw non-sky pixels at the sensor's no-return value at the sensor far range (rv_far_depth); default off")
     ap.add_argument("--splat-px", type=float, default=None,
                     help="with --far-at-cap: draw points (and the memory layer) as round soft splats of at least this diameter in px "
-                         "(default 2; 0 = the old dots / rectangles / square memory tiles)")
+                         "(default off = dots / rectangles / square memory tiles; 0 = off; opt-in: stripes the t160 hillside, no gap rects / bridge)")
     ap.add_argument("--state-overlay", action="store_true",
                     help="tint the non-valid pixels of every frame / still (memory amber, unknown blue); default off = RGB as before. "
                          "The per-frame state masks (masks/NNNN.png, 0 unknown / 1 memory / 2 valid) are always written")
@@ -796,14 +797,18 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
     return s
 
 
+def splat_px_from_args(a):
+    """--splat-px (far path only): None = dots (default: the round splats skip #344's gap rects + disocclusion bridge and stripe the
+    t160 hillside, stripe_frac 0.093 vs 0.007), N > 0 = round splats of at least N px, 0 = dots."""
+    return float(a.splat_px) if a.far_at_cap and a.splat_px is not None and a.splat_px > 0 else None
+
+
 def main(argv=None) -> None:
     a = parse_args(argv)
     clip = Clip(Path(a.clip), far_at_cap=a.far_at_cap)
     if a.splat_px is not None and not a.far_at_cap:
         raise SystemExit("--splat-px needs --far-at-cap")
-    if a.far_at_cap:  # rv-splats: round 2 px splats are the far path's default; --splat-px 0 gives back the old dots
-        sp = 2.0 if a.splat_px is None else float(a.splat_px)
-        clip.splat_px = sp if sp > 0 else None
+    clip.splat_px = splat_px_from_args(a)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     (out / "masks").mkdir(parents=True, exist_ok=True)

@@ -220,19 +220,37 @@ def check_props(M, n=400, seed=1234) -> None:
         assert o.shape == shp and not f.any()
     o, f = M.densify_depth(np.full((6, 7), np.nan, np.float32))
     assert np.isnan(o).all() and not f.any(), "all-NaN must stay NaN"
-    for bad in (np.zeros(3), np.zeros((2, 2, 2))):
+    assert (M.DENSE_MAX_GAP_PX, M.DENSE_EDGE_REL, M.DENSE_EDGE_MAX_REL) == (4, 0.15, 0.35), "densify constants changed (pinned)"
+    for bad, kw, msg in ((np.zeros(3), {}, "2-D"), (np.zeros((2, 2, 2)), {}, "2-D"),
+                         (np.ones((3, 3)), {"fill_mask": np.ones((2, 3), bool)}, "fill_mask"),
+                         (np.ones((3, 3)), {"max_gap_px": -1}, "max_gap_px")):
         try:
-            M.densify_depth(bad)
-        except ValueError:
-            pass
+            M.densify_depth(bad, **kw)
+        except ValueError as e:
+            assert msg in str(e), f"wrong error for {bad.shape} {list(kw)}: {e}"
         else:
-            raise AssertionError(f"ndim {bad.ndim} accepted")
-    try:
-        M.densify_depth(np.ones((3, 3)), fill_mask=np.ones((2, 3), bool))
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("fill_mask shape mismatch accepted")
+            raise AssertionError(f"bad input accepted: {bad.shape} {list(kw)}")
+    # tie: row and column gaps both 1 -> the row bracket wins
+    tie = np.full((3, 3), 10.2, np.float32)
+    tie[1, :] = 10.0
+    tie[1, 1] = np.nan
+    o, f = M.densify_depth(tie)
+    assert f[1, 1] and o[1, 1] == np.float32(10.0), f"tie must take the row: {o[1, 1]}"
+    # edge bound is inclusive: a jump exactly at the bound is one surface
+    hit = None
+    for a in range(1, 400):
+        for gap in (1, 2, 3):
+            lim = min(M.DENSE_EDGE_REL * (gap + 1), M.DENSE_EDGE_MAX_REL) * a
+            b = np.float32(a + lim)
+            if float(b) - a == lim and lim > 0:
+                hit = (a, gap, b)
+                break
+        if hit:
+            break
+    assert hit is not None, "no exact boundary case found"
+    a, gap, b = hit
+    row = np.array([[a] + [np.nan] * gap + [b]], np.float32)
+    assert M.densify_depth(row)[1][0, 1:-1].all(), f"jump exactly at the bound not filled: {row}"
     row = np.array([[10, 10, np.nan, 30, 30]], np.float32)
     assert not M.densify_depth(row)[1].any(), "filled across a depth edge"
     row = np.array([[10, 10, np.nan, 10.4, 10.4]], np.float32)

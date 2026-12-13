@@ -329,6 +329,103 @@ def test_t060_tunnel() -> None:
     print(f"test_rv_far_depth: t060 tunnel OK ({bad}/{drawn} = {frac:.1%} near-surface pixels in the far set)")
 
 
+SLAB_MAX = 0.044   # t060 slab contamination at 9444f4a (865 / 19,792 = 4.37%): must not grow
+B_T060_MAX_PCT = 2.90      # t060 exact B, % of the chase frame (9444f4a exact audit 2.896%)
+B_OTHER_MAX_PCT = 1.0      # every other audit tick, exact B
+B_C017_T130_MAX_PCT = 1.292  # c017 t130, no-regress bound = the 9444f4a exact B (GVD amendment 2026-12-09 8:2x PM)
+
+
+def _exact_b(clip_name: str, tick: int) -> float:
+    """Redesigner's EXACT "seen but dropped" B, % of the chase frame, from his review sheet (scripts/rv_review_sheet.py, copied unchanged
+    from gvd/rv-review-sheet @ 744eacd): fresh render + rolling 10 s WorldMemory, black = neither drew; B = black & (raw splat cover | sky-seen)."""
+    import tempfile
+
+    import rv_review_sheet as S
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvfd_exactb_"))
+    try:
+        m = S.measure_tick(S._load_head(ROOT), clip_name, tick, tmp)
+        return float(m["result"].counts()["pct"]["B"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_t060_dropped_and_slab() -> None:
+    """#344 AC (GVD decision (b) + amendment 2026-12-09 8:2x PM), all B = Redesigner's EXACT B (no stride proxy):
+    t060 exact B <= 2.90% AND slab contamination <= 4.4%; c017 t130 exact B <= 1.292% (no-regress at 9444f4a);
+    clip015 t110 / t160 / t200 and c017 t240 exact B <= 1.0%.
+    AC CHANGE: the earlier 1.0% t060 target is gone. Oracle ablations (v6): fixing every wrong-depth pixel at 48x64-cell resolution only
+    reaches B 1.48%; B 0.40% needs full-frame (per-pixel) GT depth. Head = the GT stand-in, so every number is an upper bound."""
+    if not (Path("/workspace/rv-preview/v2src/gt_eval_only").is_dir() and Path("/workspace/rv-preview/v2/preds_clip015.npz").is_file()):
+        skip_check("t060 dropped+slab", "clip_015 recording not on this box")
+        return
+    import rv_far_depth_eval as E
+
+    slab = E.contamination(E.Src("clip015"), 60)
+    b60 = _exact_b("clip015", 60)
+    print(f"test_rv_far_depth: t060 exact B {b60:.3f}%  slab {slab['bad']}/{slab['drawn']} = {slab['frac']:.2%}")
+    assert slab["frac"] <= SLAB_MAX, f"t060 slab contamination {slab['frac']:.2%} > {SLAB_MAX:.1%}"
+    assert b60 <= B_T060_MAX_PCT, f"t060 exact B {b60:.3f}% > {B_T060_MAX_PCT}%"
+    seen = []
+    for name, tick, bound in (("clip015", 110, B_OTHER_MAX_PCT), ("clip015", 160, B_OTHER_MAX_PCT), ("clip015", 200, B_OTHER_MAX_PCT),
+                              ("c017", 130, B_C017_T130_MAX_PCT), ("c017", 240, B_OTHER_MAX_PCT)):
+        if name not in E.CLIPS or not E.CLIPS[name]["dir"].is_dir():
+            skip_check(f"{name} t{tick} exact B", "clip not on this box")
+            continue
+        bv = _exact_b(name, tick)
+        seen.append(f"{name} t{tick} {bv:.3f}% (bound {bound}%)")
+        assert bv <= bound, f"{name} t{tick}: exact B {bv:.3f}% > {bound}%"
+    print("test_rv_far_depth: exact B OK: t060 %.3f%%; " % b60 + "; ".join(seen))
+
+
+def test_tunnel_fade_gate() -> None:
+    """v7: Redesigner's pre-registered tunnel gate (scripts/rv_tunnel_fade.py, thresholds unchanged) on this checkout's own composite:
+    (a) ceiling alpha <= 0.10 inside the camera->target cones (fresh AND memory layer), (b) walls outside the cones unchanged,
+    (c) the sky past the portal still drawn."""
+    import rv_tunnel_fade as T
+
+    assert T.main(["--variant", "head"]) == 0, "tunnel fade gate failed (see the printed (a)/(b)/(c) lines)"
+    print("test_rv_far_depth: tunnel fade gate OK")
+
+
+def test_memory_fade() -> None:
+    """v7: the memory layer gets the occluder fade (it was drawn opaque), through ``render_memory_far``; default render_memory untouched."""
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    c = np.asarray(chase.pos)
+    tgt = np.asarray(D.FADE_TARGETS[0])
+    u = (tgt - c) / np.linalg.norm(tgt - c)
+    ceil_pt = c + 0.5 * (tgt - c)  # ceiling on the camera -> ego ray (z >= 2.5)
+    assert ceil_pt[2] >= D.FADE_MIN_HEIGHT_M
+    road_pt = tgt + 0.3 * u  # just behind the ego target, same ray
+    wall_pt = ceil_pt + np.array([4.6, 0.0, 0.0])  # beside the cone: untouched
+    pts = np.vstack([ceil_pt, road_pt, wall_pt])
+    cols = np.array([[255, 0, 0], [0, 255, 0], [0, 0, 255]], np.uint8)
+    foot = np.full(3, 0.4)
+    age = np.array([1.0, 1.0, 1.0])
+    obs = np.zeros((int(chase.height), int(chase.width)), bool)
+    rot = chase.rotation_matrix().T @ (tgt - c)
+    u0, v0 = int(chase.cx + chase.fx * rot[0] / rot[2]), int(chase.cy - chase.fy * rot[1] / rot[2])
+    plain = F.render_memory(pts, cols, foot, age, chase, obs)
+    faded = D.render_memory_far(pts, cols, foot, age, chase, obs)
+    assert tuple(plain.rgb[v0, u0]) == (255, 0, 0), "opaque memory: the ceiling hides what is behind it (the defect)"
+    assert faded.observed[v0, u0] and faded.rgb[v0, u0][1] > 200 and faded.rgb[v0, u0][0] < 40, faded.rgb[v0, u0]
+    # nothing in a cone: identical to render_memory (default path), also with fade off
+    solid_pts = np.vstack([wall_pt, road_pt])
+    ref = F.render_memory(solid_pts, cols[[2, 1]], foot[:2], age[:2], chase, obs)
+    for got in (D.render_memory_far(solid_pts, cols[[2, 1]], foot[:2], age[:2], chase, obs), D.render_memory_far(pts, cols, foot, age, chase, obs, fade=False)):
+        assert got.rgb.shape == ref.rgb.shape
+    same = D.render_memory_far(solid_pts, cols[[2, 1]], foot[:2], age[:2], chase, obs)
+    assert np.array_equal(same.rgb, ref.rgb) and np.array_equal(same.observed, ref.observed) and np.array_equal(same.label, ref.label)
+    off = D.render_memory_far(pts, cols, foot, age, chase, obs, fade=False)
+    assert np.array_equal(off.rgb, plain.rgb) and np.array_equal(off.observed, plain.observed)
+    # the plateau: ceiling within the core is ~floor, outside the lateral cap and the wall stay 1
+    assert float(D.occluder_alpha(wall_pt[None], chase)[0]) == 1.0, "a wall 4.6 m off the centre line is outside the fade radius"
+    assert D.FADE_MAX_RADIUS_M < 4.5 and D.FADE_LATERAL_MAX_RADIUS_M <= 2.0 + 1e-9
+    print("test_rv_far_depth: memory fade OK")
+
+
 def test_preview_driver() -> None:
     try:
         import cv2
@@ -788,6 +885,9 @@ def main() -> None:
     test_far_footprint()
     test_occluder_fade()
     test_t060_tunnel()
+    test_t060_dropped_and_slab()
+    test_tunnel_fade_gate()
+    test_memory_fade()
     test_preview_driver()
     test_pixel_sky()
     test_gap_close()

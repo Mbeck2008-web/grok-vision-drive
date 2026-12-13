@@ -60,6 +60,12 @@ RIBBON_HORIZON_S = 10.0
 MAX_STALE_S = 3.0
 MAX_CAP_AGE_S = 2.0  # rv-splats (cap_pose only): a frame captured more than this long before the tick is dropped (not drawn torn)
 VEHICLE_CLASSES = ("CAR", "TRUCK", "TRUCK_TRAILERS")
+# rv-dynamic (DriveRender rule): moving actors come only from frames of the current tick. A frame from an earlier row, or one captured
+# more than DYN_CURRENT_MAX_S before the tick (repeat frames are 0.5 - 1.3 s old), contributes static scenery only: its vehicle pixels
+# and a DYN_STALE_RING_PX ring around them (mislabelled edge pixels) never become points nor re-texture samples.
+DYN_CURRENT_MAX_S = 0.1
+DYN_STALE_RING_PX = 2
+DYN_RETEX_GROW_PX = 2  # re-texture: a vehicle's source colour only lands on chase pixels within this many px of that vehicle's splats
 NOSE_Y_M = 2.4
 STRIDE = 1  # every pixel; a stride would drop pixels while the budget below is unused
 # No default point budget: every valid pixel of every camera, every tick (Skeptic Major on PR #323: a 2M budget thinned
@@ -209,7 +215,7 @@ SKY_SAMPLE_STEP = 3  # every 3rd pixel in x and y is enough to colour a smooth s
 
 def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
            budget: int | None = None, cache: dict | None = None, sky_out: list | None = None,
-           stats: dict | None = None, nbr_out: list | None = None):
+           stats: dict | None = None, nbr_out: list | None = None, veh_out: dict | None = None):
     """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks}).
 
     ``cache`` receives ``{cam: (frame tick, RGB, planar depth m)}`` for re-texturing; ``sky_out`` receives
@@ -240,17 +246,25 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
         keep = sem != sky
         if mask_mode == "road":
             keep &= np.isin(sem, list(road))
-        cam = clip.source_pose(cid)
-        view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, keep_mask=keep, stride=stride, labels=sem)
         age = clip.cap_age_s(cid, i, j)
         if age is not None and age > MAX_CAP_AGE_S:
             continue  # rv-splats: too old to place by its capture-time pose: dropped, never drawn torn
+        veh = np.isin(sem, [clip.sem[n] for n in VEHICLE_CLASSES if n in clip.sem])
+        if veh.any() and (j != i or (age is not None and age > DYN_CURRENT_MAX_S)):  # rv-dynamic: a stale frame gives static scenery only
+            ring = cv2.dilate(veh.astype(np.uint8), cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (2 * DYN_STALE_RING_PX + 1, 2 * DYN_STALE_RING_PX + 1))).astype(bool)
+            keep &= ~ring
+            depth = np.where(ring, np.nan, depth)  # the re-texture visibility test never takes a stale actor's colour
+        cam = clip.source_pose(cid)
+        view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, keep_mask=keep, stride=stride, labels=sem)
         rj, pj = clip.cam_pose(cid, j)
         tf = None if (j == i and not clip.cap_pose) else F.stale_transform(clip.rot[i], clip.pos[i], rj, pj, clip.ref)
         items.append((cid, view, tf))
         used[cid] = int(i - j)
         if cache is not None:
             cache[cid] = (j, rgb, depth)
+        if veh_out is not None:  # rv-dynamic: the frame's vehicle pixels (1 px dilated for the bilinear tap) for re-texturing
+            veh_out[cid] = cv2.dilate(veh.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
         if stats is not None:  # planar camera depth (z along the optical axis) of the pixels that become points
             ok = keep & np.isfinite(depth) & (depth > 0)
             stats[cid] = float(depth[ok].max()) if ok.any() else 0.0
@@ -291,7 +305,7 @@ def small_hole_fill(rgb: np.ndarray, obs: np.ndarray, k: int = HOLE_FILL_PX):
     return np.clip(np.rint(out), 0, 255).astype(np.uint8), closed & ~obs
 
 
-def retexture(clip: Clip, i: int, chase: CameraPose, depth: np.ndarray, obs: np.ndarray, hgt, cache: dict):
+def retexture(clip: Clip, i: int, chase: CameraPose, depth: np.ndarray, obs: np.ndarray, hgt, cache: dict, dyn=None, veh=None):
     """Pass A: real camera colour for every observed chase pixel.
 
     Back-project the (median-smoothed) chase depth, plus the ray's hit on the splat's own height plane
@@ -299,6 +313,10 @@ def retexture(clip: Clip, i: int, chase: CameraPose, depth: np.ndarray, obs: np.
     tick), keep a candidate only if that camera's own depth agrees (visibility test), and take the
     bilinear camera pixel of the smallest footprint. Returns (rows, cols, rgb float32, source cam index
     or -1 where the splat colour is kept).
+
+    rv-dynamic ``dyn`` (chase-sized bool, optional): chase pixels at / next to vehicle splats, and ``veh`` ({cam: vehicle pixels},
+    from gather's ``veh_out``): a source pixel on a vehicle only colours a chase pixel at a vehicle, so the lead car's colour never
+    lands on the road behind it (the visibility tolerance, 5 % + 0.3 m, admits road up to ~1 m behind the car at 15 m).
     """
     d = np.where(obs, depth, 0.0).astype(np.float32)
     dm = cv2.medianBlur(d, 5)
@@ -320,18 +338,20 @@ def retexture(clip: Clip, i: int, chase: CameraPose, depth: np.ndarray, obs: np.
             t = (hz - chase.pos[2]) / dirs[:, 2]
             t = np.where((dirs[:, 2] < -1e-6) & (t > 0) & (np.abs(t - z) < 0.25 * z + 1.0), t, np.nan)
         cands.append(np.asarray(chase.pos) + dirs * t[:, None])
+    pdyn = None if dyn is None else np.asarray(dyn, bool)[vs, us]
     for p_i in cands:
-        _retex_sample(clip, i, p_i, cache, best, col, src)
+        _retex_sample(clip, i, p_i, cache, best, col, src, pdyn, veh)
     return vs, us, col, src
 
 
-def _retex_sample(clip, i, p_i, cache, best, col, src) -> None:
+def _retex_sample(clip, i, p_i, cache, best, col, src, pdyn=None, veh=None) -> None:
     ok0 = np.all(np.isfinite(p_i), 1)
     pw = clip.to_world(np.where(ok0[:, None], p_i, 0.0), i)
     for k, cid in enumerate(RIG):
         if cid not in cache:
             continue
         j, rgb, sd = cache[cid]
+        vm = None if veh is None else veh.get(cid)
         cam = clip.source_pose(cid)
         if clip.cap_pose:
             rj, pos_j = clip.cam_pose(cid, j)
@@ -350,6 +370,8 @@ def _retex_sample(clip, i, p_i, cache, best, col, src) -> None:
         un, vn = np.rint(u[ii]).astype(int), np.rint(v[ii]).astype(int)
         ds = sd[vn, un]
         vis = np.isfinite(ds) & (np.abs(ds - zc[ii]) < 0.05 * zc[ii] + 0.3)
+        if pdyn is not None and vm is not None:
+            vis &= pdyn[ii] | ~vm[vn, un]
         ii = ii[vis]
         if ii.size == 0:
             continue
@@ -505,7 +527,9 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
     nbr_out: list = []
-    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out)
+    veh_px: dict | None = {} if cache is not None else None
+    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out,
+                         veh_out=veh_px)
     pts = cloud.pts
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
         sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, neighbours=nbr_out[0] if nbr_out else None,
@@ -520,7 +544,11 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         n_retex = 0
         hole = np.zeros_like(obs)
         if enh.retex and obs.any():
-            vs, us, col, src = retexture(clip, i, chase, sc.depth_m, obs, sc.height_m, cache)
+            dyn = None
+            if sc.label is not None and enh.vehicle_ids:  # vehicle splats + DYN_RETEX_GROW_PX (gaps between a car's splats keep its colour)
+                dyn = cv2.dilate(np.isin(sc.label, list(enh.vehicle_ids)).astype(np.uint8), cv2.getStructuringElement(
+                    cv2.MORPH_ELLIPSE, (2 * DYN_RETEX_GROW_PX + 1, 2 * DYN_RETEX_GROW_PX + 1))).astype(bool)
+            vs, us, col, src = retexture(clip, i, chase, sc.depth_m, obs, sc.height_m, cache, dyn, veh_px)
             got = src >= 0
             img[vs[got], us[got]] = np.clip(np.rint(col[got]), 0, 255).astype(np.uint8)
             n_retex = int(got.sum())

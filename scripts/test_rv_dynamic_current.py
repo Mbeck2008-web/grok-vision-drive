@@ -7,7 +7,8 @@ D1 (fail-first) Synthetic clip: static road + wall, a lead car (sem CAR) driving
    has a frame every 3rd row (so at most ticks its newest frame is from an earlier row). Rendering every tick with the full preview
    (``render_tick``: live splats, pass A, memory, sky, shadow), the final image has ZERO car-coloured pixels outside the car's true
    current silhouette (ray-cast at the tick, dilated 3 px): no trail, no ghost.
-D2 The car is still drawn where it is now (>= 80 % of its true silhouette is car-coloured): the fix drops stale actors, not actors.
+D2 The car is still drawn where it is now: >= 80 % of its camera-observable silhouette (chase pixels on a car face that a current-tick
+   camera sees; the roof is seen by no camera) is car-coloured. The fix drops stale actors, not actors.
 D3 Static memory is not reduced: memory-filled pixels over ticks 4-13 are >= 131971, the 7e6c03e count on this fixture.
 """
 from __future__ import annotations
@@ -128,8 +129,35 @@ def _dilate(m: np.ndarray, r: int) -> np.ndarray:
     return cv2.dilate(m.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))).astype(bool)
 
 
+def observable(chase, i: int, clip):
+    """(true car silhouette, the part of it on a car face that a current-tick camera (row i, not a repeat frame) sees) in the chase."""
+    _, depth, _, car = raycast(chase.pos, chase.rotation_matrix(), chase.fx, chase.fy, chase.cx, chase.cy, int(chase.width),
+                               int(chase.height), ego_at(i * DT), i * DT)
+    vs, us = np.nonzero(car)
+    rx = (us + 0.5 - chase.cx) / chase.fx
+    ry = -(vs + 0.5 - chase.cy) / chase.fy
+    p = np.asarray(chase.pos) + depth[vs, us][:, None] * (np.stack([rx, ry, np.ones_like(rx)], 1) @ chase.rotation_matrix())
+    ok = np.zeros(len(vs), bool)
+    for cid in ("main", "narrow"):
+        if i not in clip.avail[cid]:
+            continue
+        cam = clip.source_pose(cid)
+        c = (p - np.asarray(cam.pos)) @ cam.rotation_matrix().T
+        u = np.floor(cam.cx + cam.fx * c[:, 0] / c[:, 2]).astype(int)
+        v = np.floor(cam.cy - cam.fy * c[:, 1] / c[:, 2]).astype(int)
+        inb = (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
+        _, d2, _, _ = raycast(cam.pos, cam.rotation_matrix(), cam.fx, cam.fy, cam.cx, cam.cy, cam.width, cam.height, ego_at(i * DT), i * DT)
+        dd = np.full(len(vs), np.inf)
+        dd[inb] = d2[v[inb], u[inb]]
+        ok |= inb & (np.abs(dd - c[:, 2]) < 0.15)
+    seen = np.zeros_like(car)
+    seen[vs[ok], us[ok]] = True
+    return car, seen
+
+
 def run(tmp: Path, first_check: int = 4, keep_images: bool = False):
-    """Render every tick; per checked tick: (tick, stale car px outside the true silhouette, true car px, car px drawn on it, memory px)."""
+    """Render every tick; per checked tick: (tick, stale car px outside the true silhouette, observable car px, car px drawn on them,
+    memory px)."""
     P, clip = build_clip(tmp)
     chase = P.make_chase(320, 180)
     enh = P.make_enhance(clip)
@@ -138,11 +166,10 @@ def run(tmp: Path, first_check: int = 4, keep_images: bool = False):
         img, m = P.render_tick(clip, i, chase, None, "all", set(), "green", 1.0, enh=enh)
         if i < first_check:
             continue
-        _, _, _, car = raycast(chase.pos, chase.rotation_matrix(), chase.fx, chase.fy, chase.cx, chase.cy,
-                               int(chase.width), int(chase.height), ego_at(i * DT), i * DT)
+        car, seen = observable(chase, i, clip)
         red = car_like(img)
         stale = red & ~_dilate(car, 3)
-        out.append((i, int(stale.sum()), int(car.sum()), int((red & car).sum()), int(m["px_memory"])))
+        out.append((i, int(stale.sum()), int(seen.sum()), int((red & seen).sum()), int(m["px_memory"])))
         if keep_images:
             imgs[i] = (img, car, stale)
     return (out, imgs) if keep_images else out
@@ -156,11 +183,11 @@ def test_no_stale_actor() -> None:
 
     with tempfile.TemporaryDirectory() as td:
         res = run(Path(td))
-    assert all(c > 50 for _, _, c, _, _ in res), f"precondition: the car is in the chase view at every checked tick {res}"
+    assert all(c > 30 for _, _, c, _, _ in res), f"precondition: the car is seen in the chase view at every checked tick {res}"
     bad = [(i, s) for i, s, *_ in res if s]
     assert not bad, f"stale (ghost / trail) car px outside the car's current silhouette, (tick, px): {bad}"
     low = [(i, d, c) for i, _, c, d, _ in res if d < 0.8 * c]
-    assert not low, f"the current car is not drawn (tick, car px drawn, true car px): {low}"
+    assert not low, f"the current car is not drawn (tick, car px drawn, observable car px): {low}"
     mem = sum(r[4] for r in res)
     if MEMORY_PX_FLOOR is not None:
         assert mem >= MEMORY_PX_FLOOR, f"static memory fill dropped: {mem} px < {MEMORY_PX_FLOOR} px"

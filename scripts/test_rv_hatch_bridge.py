@@ -296,7 +296,7 @@ def test_bridge_cost_bound() -> None:
     print("test_rv_hatch_bridge: cost bound (points, splat writes, determinism) OK")
 
 
-GOLDEN = {  # sha256 of rgb + observed + depth + height of the 7e6c03e output on these fixtures (golden.py at 7e6c03e, run twice: stable)
+GOLDEN = {  # sha256 of rgb + observed + depth + height of the base output on these fixtures (golden.py; identical at 7e6c03e and at a791169 = render_far unchanged by #351 for these paths)
     ("PLANE", "default_v5"): "e156ccd7d0fdd419492fa31e00cee232e2bfdbaba42ef3083455d32cc5dd0e9e",
     ("PLANE", "splat2"): "4c2b31f23d4077952bd95fb4530c21e2a85cc4799dcc0320e2465cb9af8f4658",
     ("PLANE", "noneigh"): "6ffb23417c59f37973eaa1ef8cdf2cd10f621bf1f6e3ae61ac586ffbea91c702",
@@ -305,7 +305,7 @@ GOLDEN = {  # sha256 of rgb + observed + depth + height of the 7e6c03e output on
     ("STEP", "noneigh"): "15da47c24690b5d469c0be06ec72b9b357245dda1f41373425bc41bfea66b270",
 }
 GOLDEN_PREVIEW = {
-    "far_default": "d610de5079f921c32ecbef8ee2ace97d34b52f1619821c7fc2d1bb4dd7181c2f",
+    "far_default": "8d419a80da0bd24095c6bbfe2891bb42a0879489b54a4e4c9612fa8a447b9c7b",  # a791169: far CLI default is back to dots, so == far_splat0 (7e6c03e had 2 px splats here: d610de50...)
     "far_splat0": "8d419a80da0bd24095c6bbfe2891bb42a0879489b54a4e4c9612fa8a447b9c7b",
 }
 
@@ -317,7 +317,7 @@ def _h(sc) -> str:
 
 
 def test_default_output_identical_to_base() -> None:
-    """No bridge_depth_m and no flag: render_far and the preview output are byte-identical to 7e6c03e (golden hashes taken from a 7e6c03e checkout)."""
+    """No bridge_depth_m and no flag: render_far and the preview output are byte-identical to the base head a791169 (golden hashes taken from an a791169 checkout; fixtures identical at 7e6c03e)."""
     for nm, args in (("PLANE", (REPEATER, False)), ("STEP", (PILLAR, True))):
         view, pts, cols, foot, dep, nb = _scene(*args)
         got = {
@@ -326,7 +326,7 @@ def test_default_output_identical_to_base() -> None:
             "noneigh": _h(D.render_far(pts, cols, foot, CHASE)),
         }
         for k, v in got.items():
-            assert v == GOLDEN[(nm, k)], f"{nm} {k}: render_far default output differs from 7e6c03e"
+            assert v == GOLDEN[(nm, k)], f"{nm} {k}: render_far default output differs from base a791169"
         # a bridge_depth_m without splat_px or without neighbours is ignored (bridge needs both)
         assert _h(D.render_far(pts, cols, foot, CHASE, neighbours=nb, **_kw(D.render_far, bridge_depth_m=dep))) == GOLDEN[(nm, "default_v5")]
         assert _h(D.render_far(pts, cols, foot, CHASE, fade=False, splat_px=2.0, sky_fill=False, **_kw(D.render_far, bridge_depth_m=dep))) == _h(
@@ -355,7 +355,7 @@ def test_default_output_identical_to_base() -> None:
                 P.main(common + ["--out", str(out)] + extra)
             fr = sorted((out / "frames").glob("*"))
             h = hashlib.sha256(b"".join(f.name.encode() + cv2.imread(str(f), cv2.IMREAD_UNCHANGED).tobytes() for f in fr)).hexdigest()
-            assert len(fr) == 6 and h == GOLDEN_PREVIEW[nm], f"preview {nm}: output differs from 7e6c03e"
+            assert len(fr) == 6 and h == GOLDEN_PREVIEW[nm], f"preview {nm}: output differs from base a791169"
     print("test_rv_hatch_bridge: render_far and preview default output byte-identical to 7e6c03e OK")
 
 

@@ -87,6 +87,7 @@ def ego_rot(d, u) -> np.ndarray:
 
 
 class Clip:
+    hatch_bridge = False  # class default: Clips built without __init__ (object.__new__ in tests) keep the bridge off
     def __init__(self, clip: Path, far_at_cap: bool = False):
         self.dir = Path(clip)
         # opt-in (--far-at-cap): a NON-sky pixel at the sensor's no-return value is drawn at the sensor far range

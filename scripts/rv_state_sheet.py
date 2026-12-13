@@ -60,7 +60,7 @@ def compose(tiles: list[tuple[str, np.ndarray]], state: np.ndarray, title: str) 
         cv2.putText(foot, ln, (170, 18 + 22 * k), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
     for k, s_ in enumerate((V.VALID, V.MEMORY, V.UNKNOWN)):
         col = (200, 200, 200) if s_ == V.VALID else V.OVERLAY_RGB[s_]
-        cv2.rectangle(foot, (6, 6 + 22 * k), (26, 20 + 22 * k), tuple(int(c) for c in col)[::-1][::-1], -1)
+        cv2.rectangle(foot, (6, 6 + 22 * k), (26, 20 + 22 * k), tuple(int(c) for c in col), -1)
     return np.concatenate([head, row, foot], axis=0)
 
 

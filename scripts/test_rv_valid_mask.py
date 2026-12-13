@@ -274,24 +274,26 @@ def test_sheet_composes() -> None:
 
 
 def test_real_tick_bit_identical_to_base() -> None:
+    """Real clip tick through the whole CLI (main), overlay off, vs a PNG the BASE head wrote with the same arguments."""
     clip_dir, base_png = os.environ.get(REAL_CLIP_ENV), os.environ.get(REAL_BASE_PNG_ENV)
     if not clip_dir or not base_png or not Path(clip_dir).is_dir() or not Path(base_png).is_file():
         skip_check("real_tick_bit_identical_to_base", f"set {REAL_CLIP_ENV} / {REAL_BASE_PNG_ENV} / {REAL_TICK_ENV} (box-local clip data)")
         return
     import rv_far_preview as P
+    from python.viz import rv_valid_mask as V
 
     tick = int(os.environ.get(REAL_TICK_ENV, "0"))
-    clip = P.Clip(Path(clip_dir), far_at_cap=True)
-    clip.splat_px = 2.0
-    road = P.road_classes(clip.sem)
-    chase = P.make_chase(960, 540)
-    enh = P.make_enhance(clip)
-    P.warm_memory(clip, enh, tick - P.MEMORY_WARMUP_TICKS, P.MEMORY_WARMUP_TICKS, "all", road)
-    st: list = []
-    img, _ = P.render_tick(clip, tick, chase, None, "all", road, "green", 1.0, enh=enh, state_out=st)
-    base = cv2.cvtColor(cv2.imread(base_png), cv2.COLOR_BGR2RGB)
-    assert np.array_equal(img, base), "real-tick RGB differs from the base render"
-    assert st[0].shape == base.shape[:2]
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        P.main(["--clip", clip_dir, "--out", str(tmp), "--start", str(tick), "--frames", "1", "--stills", "0", "--far-at-cap"])
+        new = cv2.imread(str(tmp / f"still_tick{tick:05d}.png"))
+        base = cv2.imread(base_png)
+        assert new is not None and base is not None and new.shape == base.shape
+        assert np.array_equal(new, base), "real-tick RGB differs from the base render"
+        st = cv2.imread(str(tmp / "masks" / "0000.png"), cv2.IMREAD_UNCHANGED)
+        assert st.shape == base.shape[:2] and set(np.unique(st)) <= set(V.STATES) and (st == V.VALID).any()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> None:

@@ -793,7 +793,8 @@ def memory_render_footprint(foot, voxel_m: float = MEMORY_VOXEL_M) -> np.ndarray
 
 
 def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray,
-                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M, renderer=None) -> SplatRender:
+                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M, renderer=None,
+                  limit_foot: bool = False) -> SplatRender:
     """Splat memory points (already in the chase's frame) only near pixels nothing observes.
 
     Each point is splatted with at least ``MEMORY_FOOT_VOXEL_FACTOR * voxel_m`` so the one-point-per-voxel
@@ -804,6 +805,10 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
 
     rv-splats ``renderer`` (default None = ``render_splats``, square tiles): ``f(pts, cols, foot, chase, labels=)`` -> SplatRender, e.g.
     ``rv_far_depth.render_round_splats`` so the memory layer is drawn with the same round splats as the live points.
+
+    rv-memfoot limit_foot (default False = unchanged): the stored footprint (raw, up to 6 x a source pixel) gets the limits the live points get
+    inside render_far (limit_far_foot beyond 120 m, then limit_elevated_foot above the ground), so a far hillside / foliage memory point is
+    a small splat, not a 9-16 px disc. Only for the far path (the legacy path limits neither live nor memory points).
     """
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     h, w = int(chase.height), int(chase.width)
@@ -821,8 +826,13 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
     ui, vi = np.where(ok, u, 0).astype(np.int64), np.where(ok, v, 0).astype(np.int64)
     sel = np.nonzero(ok & near[vi, ui])[0]
     labels = np.rint(np.asarray(age_s, np.float64).reshape(-1)[sel] * 1000.0).astype(np.int32)
-    return (render_splats if renderer is None else renderer)(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel],
-                                                             memory_render_footprint(foot, voxel_m)[sel], chase, labels=labels)
+    foot_sel = memory_render_footprint(foot, voxel_m)[sel]
+    if limit_foot:
+        from python.viz import rv_far_depth as _D  # lazy: rv_far_depth imports this module
+
+        foot_sel = _D.limit_elevated_foot(_D.limit_far_foot(foot_sel, p[sel], chase), p[sel], chase)
+    return (render_splats if renderer is None else renderer)(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel], foot_sel, chase,
+                                                             labels=labels)
 
 
 def fill_unobserved(img_rgb: np.ndarray, observed: np.ndarray, layer: SplatRender):

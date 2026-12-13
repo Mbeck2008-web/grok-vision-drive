@@ -532,7 +532,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
             mem_r = None if clip.splat_px is None else functools.partial(RFD.render_round_splats, size_px=clip.splat_px)  # same round splats as the live points
-            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r)
+            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r,
+                                    limit_foot=clip.far_at_cap)  # rv-memfoot: the live points' foot limits (far path only)
             img, mem = F.fill_unobserved(img, taken, layer)
             ages = layer.label[mem].astype(np.float64) / 1000.0
         taken = taken | mem

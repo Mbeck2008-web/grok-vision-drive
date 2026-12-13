@@ -170,6 +170,7 @@ def main() -> None:
     test_sky_fill_horizon()
     test_shadow_fill_behind_object()
     test_memory_round_splat()
+    test_memory_newest_wins()
     test_stale_frame_pose()
     test_stale_frame_dropped()
     print("test_rv_splats: OK")
@@ -254,6 +255,40 @@ def test_memory_round_splat() -> None:
         assert not lay.observed[yy, xx], "no square corner"
     assert lay.label[lay.observed].min() == 1000, "memory age (ms) is still carried in the label"
     print(f"test_rv_splats: memory layer round footprint (fill {fill:.3f}, square 1.000) OK")
+
+
+def _mem_px(chase, c_xyz):
+    """World point whose chase-camera coordinates are c_xyz (the pixel it lands on is the same for any depth z)."""
+    return np.asarray(chase.pos, np.float64) + np.asarray(c_xyz, np.float64) @ np.asarray(chase.rotation_matrix(), np.float64)
+
+
+def test_memory_newest_wins() -> None:
+    """S10 nearest-in-time memory fill (gvd/rv-nearest-time-fill): two frames see one chase pixel at different depths. The default
+    (z-buffer) paints the nearer one even when it is the older frame; with age_tiers_s the newest tier wins the pixel and
+    an older tier only fills pixels still empty. Input order does not matter."""
+    chase = chase_pose_preset("far", 960, 540)
+    old_near, new_far, old_only = _mem_px(chase, (0, 0, 20.0)), _mem_px(chase, (0, 0, 40.0)), _mem_px(chase, (6.0, 0, 20.0))
+    pts = np.stack([old_near, new_far, old_only])
+    rgb = np.array([[255, 0, 0], [0, 255, 0], [0, 0, 255]], np.uint8)  # old red, new green, old-elsewhere blue
+    foot = np.array([0.4, 0.4, 0.4])
+    age = np.array([3.0, 0.5, 3.0])
+    obs0 = np.zeros((540, 960), bool)
+    px = (int(chase.cy), int(chase.cx))
+    ox = (int(chase.cy), int(chase.cx + chase.fx * 6.0 / 20.0))
+    base = F.render_memory(pts, rgb, foot, age, chase, obs0)
+    assert tuple(base.rgb[px]) == (255, 0, 0), "precondition: the default z-buffer paints the nearer (older) point"
+    tiers = (0.25, 1.0, 2.0)
+    lay = F.render_memory(pts, rgb, foot, age, chase, obs0, age_tiers_s=tiers)
+    assert tuple(lay.rgb[px]) == (0, 255, 0), f"the newest observation wins the pixel, got {tuple(lay.rgb[px])}"
+    assert lay.label[px] == 500, "its label is the newest age (ms)"
+    assert tuple(lay.rgb[ox]) == (0, 0, 255) and lay.label[ox] == 3000, "an older frame still fills the pixels the newer ones left empty"
+    assert lay.observed[base.observed].all(), "coverage never shrinks: every pixel the default fills is still filled"
+    perm = np.array([2, 0, 1])
+    lay2 = F.render_memory(pts[perm], rgb[perm], foot[perm], age[perm], chase, obs0, age_tiers_s=tiers)
+    assert np.array_equal(lay.rgb, lay2.rgb) and np.array_equal(lay.label, lay2.label) and np.array_equal(lay.depth_m, lay2.depth_m)
+    same = F.render_memory(pts[:2], rgb[:2], foot[:2], np.array([0.5, 0.5]), chase, obs0, age_tiers_s=tiers)
+    assert tuple(same.rgb[px]) == (255, 0, 0), "inside one tier (same age) the nearer point still wins"
+    print("test_rv_splats: memory fill newest-wins, older only where empty, order-independent OK")
 
 
 def _lag_clip(tmp: Path, age_wide_s: float):

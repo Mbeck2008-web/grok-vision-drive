@@ -45,6 +45,7 @@ import numpy as np  # noqa: E402
 from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m  # noqa: E402
 from python.viz import rv_far_depth as RFD  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
+from python.viz import rv_valid_mask as V  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
     FAR_CHASE_FOV_V_DEG,
     FAR_CHASE_PITCH_DEG,
@@ -498,8 +499,14 @@ def _peak_rss_mb() -> float:
 
 def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str, road: set[int],
                 ribbon_style: str, playback: float, enh: Enhance | None = None,
-                stride: int | None = None, budget: int | None = None):
-    """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow."""
+                stride: int | None = None, budget: int | None = None, state_out: list | None = None,
+                state_overlay: bool = False):
+    """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow.
+
+    rv-valid-mask: the per-pixel state (rv_valid_mask: valid / memory / unknown) is appended to ``state_out`` when given and its
+    counts are in the metrics (``state_px``, ``state_pct``). It never changes the RGB; ``state_overlay`` (default off) tints the
+    non-valid pixels of the scene layer, under the HUD.
+    """
     t0 = time.time()
     cache = {} if enh is not None and enh.retex else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
@@ -514,6 +521,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()
     h, w = sc.observed.shape
+    state = V.new_state((h, w))
+    V.mark(state, sc.observed, V.VALID)  # the current tick's splat render
     layers: dict = {}
     if enh is not None:
         obs = sc.observed
@@ -534,6 +543,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             mem_r = None if clip.splat_px is None else functools.partial(RFD.render_round_splats, size_px=clip.splat_px)  # same round splats as the live points
             layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r)
             img, mem = F.fill_unobserved(img, taken, layer)
+            V.mark(state, mem, V.MEMORY)  # earlier ticks' world memory, only where nothing observed the pixel
             ages = layer.label[mem].astype(np.float64) / 1000.0
         taken = taken | mem
         skym = np.zeros_like(obs)
@@ -568,6 +578,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     dist = np.linalg.norm(pts[:, :2], axis=1) if pts.shape[0] else np.zeros(1)  # ground-plane xy distance from the ego
     ray = np.linalg.norm(pts, axis=1) if pts.shape[0] else np.zeros(1)  # 3D ray distance from the ego origin
     spd = float(clip.rows[i]["ego"]["speed_mps"])
+    sn = V.counts(state)
     n_core = int(core.sum())
     m = {
         "i": i, "t_s": round(float(clip.t[i] - clip.t[0]), 3), "points": int(pts.shape[0]),
@@ -581,6 +592,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         "ribbon_len_m": round(float(np.sum(np.linalg.norm(np.diff(tr[:, :2], axis=0), axis=1))) if len(tr) > 1 else 0.0, 1),
         "rgb_finite": bool(np.isfinite(sc.depth_m).all()), "speed_mps": round(spd, 2),
         "style": STYLE, "ribbon_style": ribbon_style, "render_s": None,
+        "state_px": {k: sn[k] for k in ("valid", "memory", "unknown")}, "state_pct": sn["pct"],
     }
     fill_line = ""
     if enh is not None:
@@ -601,6 +613,10 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         })
         fill_line = (f"   fill: memory {m['memory_pct_of_pixels']:.1f}% (max age {m['memory_age_max_s']:.1f} s)"
                      f"  sky {100.0 * m['px_sky'] / (h * w):.1f}%  shadow {100.0 * m['px_shadow'] / (h * w):.1f}%")
+    if state_out is not None:
+        state_out.append(state)
+    if state_overlay:
+        img = V.overlay(img, state)
     hud(
         img,
         [f"REALITY VIEW  far chase {FAR_CHASE_POS_M} m  pitch {FAR_CHASE_PITCH_DEG:g}  vfov {FAR_CHASE_FOV_V_DEG:g}",
@@ -674,6 +690,9 @@ def parse_args(argv=None):
     ap.add_argument("--splat-px", type=float, default=None,
                     help="with --far-at-cap: draw points (and the memory layer) as round soft splats of at least this diameter in px "
                          "(default 2; 0 = the old dots / rectangles / square memory tiles)")
+    ap.add_argument("--state-overlay", action="store_true",
+                    help="tint the non-valid pixels of every frame / still (memory amber, unknown blue); default off = RGB as before. "
+                         "The per-frame state masks (masks/NNNN.png, 0 unknown / 1 memory / 2 valid) are always written")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -787,6 +806,7 @@ def main(argv=None) -> None:
         clip.splat_px = sp if sp > 0 else None
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
+    (out / "masks").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)
     mesh = load_ego_mesh()
     ego_layer = render_ego_layer(mesh, chase) if mesh is not None else None
@@ -821,14 +841,16 @@ def main(argv=None) -> None:
             continue
         n = len(metrics)
         t_f = time.time()
+        st_out: list = []
         img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback, enh=enh,
-                             stride=a.stride, budget=a.point_budget)
+                             stride=a.stride, budget=a.point_budget, state_out=st_out, state_overlay=a.state_overlay)
         if enh is not None and enh.memory is not None:
             ingested += 1
         m["ingest_s_before"] = round(pending_ingest_s, 2)
         m["wall_s"] = round(time.time() - t_f + pending_ingest_s, 2)
         pending_ingest_s = 0.0
         cv2.imwrite(str(out / "frames" / f"{n:04d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+        cv2.imwrite(str(out / "masks" / f"{n:04d}.png"), st_out[0])  # lossless index PNG: 0 unknown / 1 memory / 2 valid
         if (i - a.start) in stills:
             cv2.imwrite(str(out / f"still_tick{i:05d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
             if a.ribbon_check:

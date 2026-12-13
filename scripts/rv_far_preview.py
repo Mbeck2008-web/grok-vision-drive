@@ -238,7 +238,7 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
             no_return = (dcm >= min(65535, int(round(float(cam_far) * 100.0)))) & (dcm > 0)
             depth, _ = RFD.far_to_cap(depth, no_return, sem == sky, RFD.depth_cap_m(cam_far),
                                       RFD.ground_range_cap(clip.source_pose(cid)))
-        if clip.side_dense and cid in RSD.SIDE_CAMS:  # depth only; the pixel keeps the camera's own colour, sky is never filled
+        if getattr(clip, "side_dense", False) and cid in RSD.SIDE_CAMS:  # getattr: stub clips in tests lack Clip.__init__; depth only; the pixel keeps the camera's own colour, sky is never filled
             depth, _ = RSD.densify_depth(depth, fill_mask=sem != sky)
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         keep = sem != sky
@@ -536,7 +536,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
             mem_r = None if clip.splat_px is None else functools.partial(RFD.render_round_splats, size_px=clip.splat_px)  # same round splats as the live points
-            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r)
+            # merge #344 v7 + #351: the far path fades its memory layer (render_memory_far, occluder_alpha) AND draws it with the round splats (renderer=)
+            layer = (RFD.render_memory_far if clip.far_at_cap else F.render_memory)(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r)
             img, mem = F.fill_unobserved(img, taken, layer)
             ages = layer.label[mem].astype(np.float64) / 1000.0
         taken = taken | mem
@@ -677,7 +678,7 @@ def parse_args(argv=None):
                     help="draw non-sky pixels at the sensor's no-return value at the sensor far range (rv_far_depth); default off")
     ap.add_argument("--splat-px", type=float, default=None,
                     help="with --far-at-cap: draw points (and the memory layer) as round soft splats of at least this diameter in px "
-                         "(default 2; 0 = the old dots / rectangles / square memory tiles)")
+                         "(default off = dots / rectangles / square memory tiles; 0 = off; opt-in: stripes the t160 hillside, no gap rects / bridge)")
     ap.add_argument("--side-dense", action="store_true",
                     help="fill short same-surface holes in the side cameras' depth (pillar / repeater; depth only, never RGB; default off)")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
@@ -783,14 +784,18 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
     return s
 
 
+def splat_px_from_args(a):
+    """--splat-px (far path only): None = dots (default: the round splats skip #344's gap rects + disocclusion bridge and stripe the
+    t160 hillside, stripe_frac 0.093 vs 0.007), N > 0 = round splats of at least N px, 0 = dots."""
+    return float(a.splat_px) if a.far_at_cap and a.splat_px is not None and a.splat_px > 0 else None
+
+
 def main(argv=None) -> None:
     a = parse_args(argv)
     clip = Clip(Path(a.clip), far_at_cap=a.far_at_cap)
     if a.splat_px is not None and not a.far_at_cap:
         raise SystemExit("--splat-px needs --far-at-cap")
-    if a.far_at_cap:  # rv-splats: round 2 px splats are the far path's default; --splat-px 0 gives back the old dots
-        sp = 2.0 if a.splat_px is None else float(a.splat_px)
-        clip.splat_px = sp if sp > 0 else None
+    clip.splat_px = splat_px_from_args(a)
     clip.side_dense = bool(a.side_dense)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)

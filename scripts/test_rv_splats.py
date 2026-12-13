@@ -11,6 +11,9 @@ S3 ``render_round_splats``: the size parameter is real (coverage grows with size
    (no bleed across a depth edge), no NaN, deterministic.
 S5 ``sky_fill``: sky only at / above the world horizon per pixel (pitch, roll, ego slope); below it an unseen pixel stays the gap.
 S6 ``shadow_fill``: no ground shade on a gap with a drawn object below it in its column (the road behind a lead car).
+S7-S9 memory round footprint; stale-frame capture pose (0.7 s lag, interpolated); frames > MAX_CAP_AGE_S dropped.
+S10 merge #344 v7 + #351: far memory layer faded (render_memory_far) AND round (renderer=). S11 render_tick wiring: sky up= (pitched ego),
+    shadow blockers, memory renderer. S12 pass A with the capture pose. S13 CLI default dots (--splat-px opts in).
 S4 Default path: ``render_far(..., splat_px=None)`` is byte-identical to ``render_far`` without the kwarg.
 """
 from __future__ import annotations
@@ -131,6 +134,12 @@ def test_round_splats() -> None:
     n = 4000
     far = np.stack([rng.uniform(-20, 20, n), np.full(n, 60.0), rng.uniform(0.5, 12, n)], 1)
     near = np.stack([rng.uniform(-1, 1, 400), np.full(400, 12.0), rng.uniform(0.5, 2.0, 400)], 1)
+    # far splats in the same chase px as the near patch: near-patch points pushed 4x further along the chase ray (front-surface filter)
+    c0 = np.asarray(chase.pos, np.float64)
+    nb = np.stack([rng.uniform(-1, 1, 3000), np.full(3000, 12.0), rng.uniform(0.5, 2.0, 3000)], 1)
+    behind = c0 + 4.0 * (nb - c0)
+    far = np.vstack([far, behind])
+    n = len(far)
     pts = np.vstack([far, near])
     cols = np.vstack([np.tile([[0, 0, 255]], (n, 1)), np.tile([[255, 0, 0]], (400, 1))]).astype(np.uint8)
     foot = np.full(len(pts), 1e-3)
@@ -162,8 +171,30 @@ def test_default_identical() -> None:
     print("test_rv_splats: default path identical, splat path no smear OK")
 
 
+def test_memory_far_forwards_age_tiers() -> None:
+    """Merge with a791169 (#344 v7): the far path draws memory through rv_far_depth.render_memory_far, so the newest-wins
+    ordering must reach it. Same points as S10. fade=False: render_memory_far is render_memory exactly, with and without tiers."""
+    chase = chase_pose_preset("far", 960, 540)
+    pts = np.stack([_mem_px(chase, (0, 0, 20.0)), _mem_px(chase, (0, 0, 40.0)), _mem_px(chase, (6.0, 0, 20.0))])
+    rgb = np.array([[255, 0, 0], [0, 255, 0], [0, 0, 255]], np.uint8)
+    foot = np.array([0.4, 0.4, 0.4])
+    age = np.array([3.0, 0.5, 3.0])
+    obs0 = np.zeros((540, 960), bool)
+    px = (int(chase.cy), int(chase.cx))
+    ref = F.render_memory(pts, rgb, foot, age, chase, obs0)
+    plain = D.render_memory_far(pts, rgb, foot, age, chase, obs0, fade=False)
+    assert np.array_equal(plain.rgb, ref.rgb) and np.array_equal(plain.observed, ref.observed), "age_tiers_s=None: unchanged"
+    assert tuple(plain.rgb[px]) == (255, 0, 0), "precondition: without tiers the nearer older point wins"
+    tiered = D.render_memory_far(pts, rgb, foot, age, chase, obs0, fade=False, age_tiers_s=F.MEMORY_AGE_TIERS_S)
+    want = F.render_memory(pts, rgb, foot, age, chase, obs0, age_tiers_s=F.MEMORY_AGE_TIERS_S)
+    assert np.array_equal(tiered.rgb, want.rgb) and np.array_equal(tiered.label, want.label), "tiers forwarded"
+    assert tuple(tiered.rgb[px]) == (0, 255, 0), f"newest tier wins through render_memory_far, got {tuple(tiered.rgb[px])}"
+    print("test_rv_splats: render_memory_far forwards age_tiers_s, newest wins OK")
+
+
 def main() -> None:
     test_lead_car_no_smear()
+    test_memory_far_forwards_age_tiers()
     test_bridge_step_bound()
     test_round_splats()
     test_default_identical()
@@ -173,6 +204,10 @@ def main() -> None:
     test_memory_newest_wins()
     test_stale_frame_pose()
     test_stale_frame_dropped()
+    test_memory_far_fade_and_round()
+    test_preview_layers_wiring()
+    test_retexture_capture_pose()
+    test_cli_splat_default()
     print("test_rv_splats: OK")
 
 
@@ -336,18 +371,19 @@ def _lag_clip(tmp: Path, age_wide_s: float):
 
 def test_stale_frame_pose() -> None:
     """S8 a camera frame stored at row j but captured ``age`` earlier is unprojected with the ego pose at its capture time: static
-    wall points of the lagging cam land within 2 % depth of the in-sync cam's (fail-first at 7b32319: row pose, 0.6 s x 8 m/s = 12 %)."""
+    wall points of the lagging cam land within 0.5 % depth of the in-sync cam's (fail-first at 7b32319: row pose; the 0.7 s lag is off the 0.2 s row grid,
+    so without interpolation the pose is 0.1 s x 8 m/s = 0.8 m off = 2 %, over the 0.5 % bound)."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
-        P, clip, j, V = _lag_clip(Path(td), 0.6)
+        P, clip, j, V = _lag_clip(Path(td), 0.7)  # 0.7 s: off the 0.2 s row grid, so the pose is interpolated
         cloud, used = P.gather(clip, j, "all", set())
         assert set(used) == {"main", "wide"}, used
         y = {c: cloud.pts[cloud.cam_index == F.RV_FAR_RIG.index(c)][:, 1] for c in ("main", "wide")}
         assert y["main"].size > 1000 and y["wide"].size > 1000
         d_main = float(np.median(y["main"]))
         err = abs(float(np.median(y["wide"])) - d_main) / d_main
-        assert err <= 0.02, f"lagging wide cam wall at {np.median(y['wide']):.2f} m vs in-sync {d_main:.2f} m: {100 * err:.1f} % depth disagreement"
+        assert err <= 0.005, f"lagging wide cam wall at {np.median(y['wide']):.2f} m vs in-sync {d_main:.2f} m: {100 * err:.1f} % depth disagreement"
         clip.cap_pose = False  # the old row-pose behaviour is what the test guards against
         cloud0, _ = P.gather(clip, j, "all", set())
         e0 = abs(float(np.median(cloud0.pts[cloud0.cam_index == F.RV_FAR_RIG.index("wide")][:, 1])) - d_main) / d_main
@@ -365,6 +401,150 @@ def test_stale_frame_dropped() -> None:
         assert "wide" not in used and "main" in used, used
         assert F.RV_FAR_RIG.index("wide") not in set(cloud.cam_index.tolist())
     print("test_rv_splats: frame older than MAX_CAP_AGE_S dropped OK")
+
+def _spy(mod, name, calls):
+    """Wrap ``mod.name`` so every call's (args, kwargs) is recorded; returns the restore function."""
+    orig = getattr(mod, name)
+
+    def wrap(*a, **k):
+        calls.append((a, k))
+        return orig(*a, **k)
+
+    setattr(mod, name, wrap)
+    return lambda: setattr(mod, name, orig)
+
+
+def test_memory_far_fade_and_round() -> None:
+    """S10 merge contract (#344 v7 + #351): the far path's memory layer keeps BOTH the occluder fade (render_memory_far) AND the round
+    splats (renderer=): a ceiling point on the camera -> ego line is drawn faded AND round; a solid point is round, as render_memory."""
+    import functools
+
+    chase = chase_pose_preset("far", 960, 540)
+    c = np.asarray(chase.pos)
+    tgt = np.asarray(D.FADE_TARGETS[0])
+    ceil_pt = c + 0.5 * (tgt - c)
+    wall_pt = ceil_pt + np.array([4.6, 0.0, 0.0])
+    obs = np.zeros((540, 960), bool)
+    red = np.array([[255, 0, 0]], np.uint8)
+    rnd = functools.partial(D.render_round_splats, size_px=2.0)
+    assert float(D.occluder_alpha(ceil_pt[None], chase)[0]) < 0.999 <= float(D.occluder_alpha(wall_pt[None], chase)[0]), "precondition"
+
+    def foot(lay):
+        ys, xs = np.nonzero(lay.observed)
+        assert ys.size > 40, f"precondition: a visible footprint ({ys.size} px)"
+        box = (ys.max() - ys.min() + 1) * (xs.max() - xs.min() + 1)
+        corners = [lay.observed[y, x] for y in (ys.min(), ys.max()) for x in (xs.min(), xs.max())]
+        return lay.observed.sum() / box, any(corners)
+
+    one = (np.array([0.4]), np.array([1.0]))
+    faded = D.render_memory_far(ceil_pt[None], red, *one, chase, obs, renderer=rnd)
+    fill, corner = foot(faded)
+    assert fill < 0.86 and not corner, f"faded memory point is drawn round (fill {fill:.3f}, corner {corner})"
+    assert int(faded.rgb[faded.observed][:, 0].max()) < 250, "faded memory point is blended (alpha < 1), not opaque red"
+    sq = D.render_memory_far(ceil_pt[None], red, *one, chase, obs)
+    assert foot(sq)[0] > 0.99, "precondition: without renderer= the faded point is a square tile"
+    solid = D.render_memory_far(wall_pt[None], red, *one, chase, obs, renderer=rnd)
+    ref = F.render_memory(wall_pt[None], red, *one, chase, obs, renderer=rnd)
+    assert np.array_equal(solid.observed, ref.observed) and np.array_equal(solid.rgb, ref.rgb), "solid memory = render_memory(renderer=)"
+    assert foot(solid)[0] < 0.86, "solid memory point is round"
+    print(f"test_rv_splats: far memory layer faded AND round (fill {fill:.3f}) OK")
+
+
+def _tick_clip(td: Path, splat_px, pitch_deg: float = 0.0):
+    """_lag_clip ready for render_tick (speed, optional ego pitch nose-up)."""
+    P, clip, j, V = _lag_clip(td, 0.7)
+    a = np.radians(pitch_deg)
+    clip.dirs = np.tile([0.0, np.cos(a), np.sin(a)], (len(clip.rows), 1))
+    clip.ups = np.tile([0.0, -np.sin(a), np.cos(a)], (len(clip.rows), 1))
+    clip.rot = np.stack([P.ego_rot(d, u) for d, u in zip(clip.dirs, clip.ups)])
+    for r in clip.rows:
+        r["ego"]["speed_mps"] = V
+    clip.splat_px = splat_px
+    return P, clip, j
+
+
+def test_preview_layers_wiring() -> None:
+    """S11 render_tick wiring (preview level): the sky follows world up of a pitched ego (sky_fill up=), the shadow gets the drawn
+    elevated px as blockers, and with splat_px set the memory layer is render_memory_far with the round renderer of that size."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        P, clip, j = _tick_clip(Path(td), 2.0, pitch_deg=8.0)
+        chase = P.make_chase(320, 180)
+        enh = P.make_enhance(clip)
+        sky_c, sh_c, mem_c = [], [], []
+        undo = [_spy(F, "sky_fill", sky_c), _spy(F, "shadow_fill", sh_c), _spy(D, "render_memory_far", mem_c)]
+        try:
+            P.render_tick(clip, j, chase, None, "all", set(), F.DEFAULT_RIBBON_STYLE, 1.0, enh=enh)
+            P.render_tick(clip, j + 1, chase, None, "all", set(), F.DEFAULT_RIBBON_STYLE, 1.0, enh=enh)
+        finally:
+            for u in undo:
+                u()
+        up = clip.rot[j + 1][:, 2]
+        assert abs(up[2] - 1.0) > 1e-3, "precondition: ego pitched"
+        taken = sky_c[-1][0][1]
+        dirs = F.chase_ray_dirs(chase)
+        want, flat = ~taken & (dirs @ up >= 0.0), ~taken & (dirs[..., 2] >= 0.0)
+        assert (want != flat).sum() > 100, "precondition: pitch moves the horizon"
+        assert np.array_equal(enh.last["sky"], want), "sky_fill in render_tick follows world up (ego pitch)"
+        bl = sh_c[-1][1].get("blockers")
+        assert bl is not None and bl.dtype == bool and bl.any(), "shadow_fill gets the elevated drawn px as blockers"
+        assert not (bl & ~enh.last["observed"]).any(), "blockers are drawn px only"
+        assert mem_c, "the far path's memory layer is render_memory_far (occluder fade)"
+        r = mem_c[-1][1].get("renderer")
+        assert r is not None and r.func is D.render_round_splats and r.keywords.get("size_px") == 2.0, r
+    with tempfile.TemporaryDirectory() as td:
+        P, clip, j = _tick_clip(Path(td), None)
+        chase = P.make_chase(320, 180)
+        enh = P.make_enhance(clip)
+        mem_c = []
+        undo = _spy(D, "render_memory_far", mem_c)
+        try:
+            P.render_tick(clip, j, chase, None, "all", set(), F.DEFAULT_RIBBON_STYLE, 1.0, enh=enh)
+            P.render_tick(clip, j + 1, chase, None, "all", set(), F.DEFAULT_RIBBON_STYLE, 1.0, enh=enh)
+        finally:
+            undo()
+        assert mem_c and mem_c[-1][1].get("renderer") is None, "dots path: square memory tiles (renderer None)"
+    print("test_rv_splats: render_tick sky up= / shadow blockers / memory fade+round renderer OK")
+
+
+def test_retexture_capture_pose() -> None:
+    """S12 pass A samples a lagging cam with the ego pose of its capture: the static wall is visible in it (its own depth agrees);
+    with the row pose the depth disagrees by the lag x speed and the cam is never used."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        P, clip, j, V = _lag_clip(Path(td), 0.7)
+        cache: dict = {}
+        cloud, used = P.gather(clip, j, "all", set(), cache=cache)
+        assert "wide" in cache, sorted(cache)
+        cache = {"wide": cache["wide"]}  # the lagging cam only
+        chase = P.make_chase(320, 180)
+        wide = cloud.cam_index == F.RV_FAR_RIG.index("wide")
+        sc = F.render_splats(cloud.pts[wide], cloud.cols[wide], cloud.foot[wide], chase)
+        assert sc.observed.sum() > 500, "precondition: the wall is drawn"
+        k = P.RIG.index("wide")
+        _v, _u, col, src = P.retexture(clip, j, chase, sc.depth_m, sc.observed, None, cache)
+        hit = float((src == k).mean())
+        assert hit > 0.9, f"capture pose: the lagging cam re-textures the static wall ({100 * hit:.1f} % of drawn px)"
+        assert np.abs(col[src == k] - 120.0).max() < 2.0, "with its true colour"
+        clip.cap_pose = False
+        _v, _u, _c, src0 = P.retexture(clip, j, chase, sc.depth_m, sc.observed, None, cache)
+        assert float((src0 == k).mean()) < 0.1, "precondition: with the row pose its depth disagrees (not visible)"
+    print(f"test_rv_splats: retexture capture pose ({100 * hit:.1f} % from the lagging cam, row pose {100 * float((src0 == k).mean()):.1f} %) OK")
+
+
+def test_cli_splat_default() -> None:
+    """S13 CLI: --far-at-cap defaults to dots (splat_px None; the 2 px round splats skip #344's gap rects + bridge, t160 stripe
+    0.093 > 0.02); --splat-px N opts in, --splat-px 0 = dots."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import rv_far_preview as P
+
+    base = ["--clip", "x", "--out", "y", "--start", "0", "--far-at-cap"]
+    assert P.splat_px_from_args(P.parse_args(base)) is None, "far path default: dots"
+    assert P.splat_px_from_args(P.parse_args(base + ["--splat-px", "2"])) == 2.0
+    assert P.splat_px_from_args(P.parse_args(base + ["--splat-px", "0"])) is None
+    print("test_rv_splats: CLI splat default dots, --splat-px 2 / 0 OK")
 
 
 if __name__ == "__main__":

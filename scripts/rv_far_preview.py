@@ -674,7 +674,7 @@ def parse_args(argv=None):
                     help="draw non-sky pixels at the sensor's no-return value at the sensor far range (rv_far_depth); default off")
     ap.add_argument("--splat-px", type=float, default=None,
                     help="with --far-at-cap: draw points (and the memory layer) as round soft splats of at least this diameter in px "
-                         "(default 2; 0 = the old dots / rectangles / square memory tiles)")
+                         "(default off = dots / rectangles / square memory tiles; 0 = off; opt-in: stripes the t160 hillside, no gap rects / bridge)")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -778,14 +778,18 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
     return s
 
 
+def splat_px_from_args(a):
+    """--splat-px (far path only): None = dots (default: the round splats skip #344's gap rects + disocclusion bridge and stripe the
+    t160 hillside, stripe_frac 0.093 vs 0.007), N > 0 = round splats of at least N px, 0 = dots."""
+    return float(a.splat_px) if a.far_at_cap and a.splat_px is not None and a.splat_px > 0 else None
+
+
 def main(argv=None) -> None:
     a = parse_args(argv)
     clip = Clip(Path(a.clip), far_at_cap=a.far_at_cap)
     if a.splat_px is not None and not a.far_at_cap:
         raise SystemExit("--splat-px needs --far-at-cap")
-    if a.far_at_cap:  # rv-splats: round 2 px splats are the far path's default; --splat-px 0 gives back the old dots
-        sp = 2.0 if a.splat_px is None else float(a.splat_px)
-        clip.splat_px = sp if sp > 0 else None
+    clip.splat_px = splat_px_from_args(a)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)

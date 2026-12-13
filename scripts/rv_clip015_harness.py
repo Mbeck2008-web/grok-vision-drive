@@ -18,7 +18,10 @@ FROZEN METRICS (each copied from its source; a source is a file:line, an exact q
                 memabl.py:10-27 (/workspace/swarm/swarm-4/scratch/side-noise/)]: in rv_far_view.render_memory the points handed to the splat renderer (the
                 "sel" set: inside the 960x540 far chase image and within MEMORY_DILATE_PX of an unobserved pixel of the live render) get
                 d = max(2, min(fy * foot_given_to_the_renderer / z_chase, 16)) px; disc_share = 100 * #(d > 8) / #sel (%). Full preview tick, --far-at-cap,
-                2 px round splats (default), memory warm-up 12 ticks. The foot is captured from the actual renderer call.
+                2 px round splats (default on 7e6c03e; since a791169 the far default is dots again and splats are opt-in via --splat-px N,
+                so pass --preview-args=--splat-px=2 to score the old default), memory warm-up 12 ticks. The foot is captured from the actual renderer call.
+                a791169+ far path: memory is drawn by rv_far_depth.render_memory_far (occluder fade); disc counts sum its render_memory calls, which
+                partition the points (solid + up to FADE_LEVELS alpha levels), and the painted layer is the one handed to fill_unobserved.
  M2 hatch_lines, thin_hole_px, hole_pct, obs_px  [rv_hatch_diagnosis.md:10 (Tracer), code rv_hatch_proof.py:200-207 hatch() (/workspace/swarm/swarm-2/logs/rv_hatch/)]:
                 obs = SplatRender.observed; clo = closing(obs, 15x15); hole = clo & ~obs; thin = hole & ~opening(hole, 5x5); hatch_lines = # 8-connected
                 components of thin with area >= 15 px and max(bbox w, h) >= 10 px; thin_hole_px = |thin|; hole_pct = 100 |hole| / |clo|; obs_px = |obs|.
@@ -97,7 +100,7 @@ PINNED = dict(disc_share=PIN_DISC_SHARE, live_percam=PIN_LIVE_PERCAM, smear=PIN_
               hatch_frames=PIN_HATCH_FRAMES, totals=PIN_TOTALS)
 LIVE_SIDE_CAMS = ("pillarL", "pillarR", "repeatL", "repeatR")  # Table B average: rootcause:22 "avg over pillarL, pillarR, repeatL, repeatR"
 LIVE_REF_CAMS = ("wide",)  # Table B reference cam, reported but not in the side average
-RSS_TOLERANCE_MB = 50.0  # two runs of the same code: |peak RSS difference| must be <= this. Observed spread on 7e6c03e: max 15 MB (t110 preview 812.8 vs 827.0).
+RSS_TOLERANCE_MB = 50.0  # two runs of the same code: |peak RSS difference| must be <= this. Observed spread on 7e6c03e: max 15 MB (t110 preview 812.8 vs 827.0). On a791169 dots default: max 61.4 MB (t175 preview 1487.1 vs 1548.5) between the two baseline runs, ABOVE this tolerance; the t146 test pair stayed within it.
   # sem_classes.json "21": "SKY"
 CHASE_W, CHASE_H = 960, 540
 DISC_MIN_D, DISC_MAX_D, DISC_GT = 2.0, 16.0, 8.0  # rv_memory_foot_cap_prereg.md:9 ; memabl.py:25
@@ -393,8 +396,11 @@ def worker_preview(a) -> None:
         return layer
 
     def fill(img, taken, layer):
+        # the layer actually painted is the one handed to fill_unobserved: on a791169+ the far path draws memory through
+        # rv_far_depth.render_memory_far (occluder fade), which calls render_memory several times; its return is the merged layer.
         out, filled = orig_fill(img, taken, layer)
         rec["filled"] = np.array(filled, bool)
+        rec["layer"] = layer
         return out, filled
 
     F.render_memory, F.fill_unobserved = rm, fill

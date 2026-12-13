@@ -787,6 +787,9 @@ class WorldMemory:
         return float(t_now) - np.asarray(t_seen, np.float64)
 
 
+MEMORY_FOOT_LIMITS = None  # rv-memfoot: (limit_far_foot, limit_elevated_foot), registered by rv_far_depth at import
+
+
 def memory_render_footprint(foot, voxel_m: float = MEMORY_VOXEL_M) -> np.ndarray:
     """Memory splat footprint (m): the stored source footprint, but never below the voxel-pitch minimum."""
     return np.maximum(np.asarray(foot, np.float64).reshape(-1), MEMORY_FOOT_VOXEL_FACTOR * float(voxel_m))
@@ -828,9 +831,11 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
     labels = np.rint(np.asarray(age_s, np.float64).reshape(-1)[sel] * 1000.0).astype(np.int32)
     foot_sel = memory_render_footprint(foot, voxel_m)[sel]
     if limit_foot:
-        from python.viz import rv_far_depth as _D  # lazy: rv_far_depth imports this module
-
-        foot_sel = _D.limit_elevated_foot(_D.limit_far_foot(foot_sel, p[sel], chase), p[sel], chase)
+        # the limits live in rv_far_depth, which imports this module; rv_far_view must not import it (default-off import contract,
+        # test_rv_far_view check_default_off_contract), so rv_far_depth registers them here at its import (MEMORY_FOOT_LIMITS)
+        assert MEMORY_FOOT_LIMITS is not None, "limit_foot needs python.viz.rv_far_depth imported (it registers the foot limits)"
+        limit_far_foot, limit_elevated_foot = MEMORY_FOOT_LIMITS
+        foot_sel = limit_elevated_foot(limit_far_foot(foot_sel, p[sel], chase), p[sel], chase)
     return (render_splats if renderer is None else renderer)(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel], foot_sel, chase,
                                                              labels=labels)
 

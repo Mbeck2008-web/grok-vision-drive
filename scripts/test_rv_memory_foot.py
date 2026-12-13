@@ -13,6 +13,9 @@ M2 properties (seeded 300 cases always; hypothesis when importable, dev-only): f
 M3 byte identity: render_memory default (limit_foot off, with and without the round renderer, and empty memory) and the live path
    (render_far, empty memory) match digests pinned on the base 7e6c03e.
 M4 preview wiring: --far-at-cap path calls render_memory with limit_foot=True; the non-far path does not.
+M5 (merge a791169) the far path draws its memory through rv_far_depth.render_memory_far: with limit_foot=True the solid layer AND the faded
+   layers get the live-limited foot; default (limit_foot off) is unchanged; render_tick passes limit_foot=far_at_cap to render_memory_far on the far
+   path and to render_memory (False) on the non-far path.
 """
 from __future__ import annotations
 
@@ -32,9 +35,9 @@ from python.viz import rv_far_view as F  # noqa: E402
 from python.viz.reality_view_c import chase_pose_preset  # noqa: E402
 
 CHASE = chase_pose_preset("far", 960, 540)
-# digests of the base 7e6c03e (render_memory default, render_far live path), see digests()
+# digests of the base 7e6c03e (render_memory default, render_far live path), see digests(); live_render_far re-pinned on a791169 (base changed render_far)
 PIN = {"mem_default_square": "7ef96a70322d6c301549", "mem_default_round": "68a921320dbdcd5398e2", "mem_empty": "097fb2f02aa9caf56c43",
-       "live_render_far": "85089e00bf53529e7c35"}
+       "live_render_far": "910ac8f410b1b3c652fe"}  # live_render_far re-derived on a791169 base without the fix (was 85089e00bf53529e7c35 on 7e6c03e)
 
 
 class Rec:
@@ -202,12 +205,77 @@ def test_preview_wiring() -> None:
     print("test_rv_memory_foot: M4 preview wiring OK")
 
 
+def _rec_far(pts, foot, **kw):
+    pts = np.asarray(pts, np.float64).reshape(-1, 3)
+    rec = Rec()
+    D.render_memory_far(pts, np.full((len(pts), 3), 120, np.uint8), np.asarray(foot, np.float64), np.ones(len(pts)), CHASE,
+                        np.zeros((540, 960), bool), renderer=rec, **kw)
+    return rec
+
+
+def test_memory_far_forwards_limit() -> None:
+    c = np.asarray(CHASE.pos, np.float64)
+    tgt = np.asarray(D.FADE_TARGETS[0], np.float64)
+    faded = c + 0.5 * (tgt - c)  # overhead point on the camera -> ego line: faded by occluder_alpha (S10 fixture)
+    solid = FIX_PTS  # far ground, far elevated, near elevated, near ground
+    pts = np.vstack([solid, faded[None]])
+    foot = np.concatenate([FIX_FOOT, [6.0]])
+    a = D.occluder_alpha(pts, CHASE)
+    assert a[-1] < 0.999 and (a[:-1] >= 0.999).sum() >= 2 and (a[:-1] < 0.999).any(), f"precondition: solid + faded points in FIX_PTS, last faded, alpha {a}"
+    raw = np.maximum(foot, F.MEMORY_FOOT_VOXEL_FACTOR * F.MEMORY_VOXEL_M)
+    live = _live(pts, foot)
+    assert (live < raw - 1e-9).sum() >= 3, "precondition: the limits bite on at least three points"
+    on = _rec_far(pts, foot, limit_foot=True)
+    assert len(on.calls) >= 2, f"precondition: solid layer + faded layer(s) drawn, got {len(on.calls)} calls"
+    for pp, ff in on.calls:
+        idx = [int(np.nonzero((pts == q).all(1))[0][0]) for q in pp]
+        assert np.array_equal(ff, live[idx]), f"render_memory_far(limit_foot=True) handed foot {ff}, live-limited {live[idx]}"
+    off = _rec_far(pts, foot)
+    got = np.concatenate([f for _, f in off.calls])
+    assert np.array_equal(np.sort(got), np.sort(raw)), "render_memory_far default (limit_foot off) must keep the unlimited memory foot"
+    print(f"test_rv_memory_foot: M5 render_memory_far forwards limit_foot to {len(on.calls)} layer calls (solid + faded) OK")
+
+
+def test_render_tick_wiring() -> None:
+    import tempfile
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import test_rv_splats as S  # its render_tick fixture (_tick_clip)
+
+    import rv_far_preview as P
+    for far in (True, False):
+        with tempfile.TemporaryDirectory() as td:
+            _, clip, j = S._tick_clip(Path(td), None)
+            clip.far_at_cap = far
+            chase = P.make_chase(320, 180)
+            enh = P.make_enhance(clip)
+            seen = []
+            tgt, name = (D, "render_memory_far") if far else (F, "render_memory")
+            orig = getattr(tgt, name)
+
+            def spy(*a, _o=orig, **k):
+                seen.append(k.get("limit_foot", "absent"))
+                return _o(*a, **k)
+
+            setattr(tgt, name, spy)
+            try:
+                for jj in (j, j + 1):
+                    P.render_tick(clip, jj, chase, None, "all", set(), F.DEFAULT_RIBBON_STYLE, 1.0, enh=enh)
+            finally:
+                setattr(tgt, name, orig)
+        assert seen, f"memory layer not drawn (far_at_cap={far}); fixture has no memory?"
+        assert all(v is far for v in seen), f"render_tick far_at_cap={far}: {name} got limit_foot {seen}, want {far}"
+    print("test_rv_memory_foot: M5b render_tick passes limit_foot=True (far, render_memory_far) / False (non-far, render_memory) OK")
+
+
 def main() -> None:
     test_memory_foot_limited()
     check_props()
     check_hypothesis()
     test_byte_identity()
     test_preview_wiring()
+    test_memory_far_forwards_limit()
+    test_render_tick_wiring()
     print("test_rv_memory_foot: ALL OK")
 
 

@@ -116,8 +116,8 @@ class WorstFrames:
         return path
 
 
-def write_thumbnail(path: Path, pred: Any, gt: Any, gt_valid: Any, size: tuple[int, int] = (120, 160)) -> bool:
-    """Top-down lanes: GT green, prediction red; x -6..6 m, y 0..32 m ahead."""
+def render_thumbnail(pred: Any, gt: Any, gt_valid: Any, size: tuple[int, int] = (120, 160)) -> np.ndarray:
+    """Top-down lanes: GT green, prediction red; x -6..6 m, y 0..32 m ahead. BGR, no file."""
     import cv2
 
     from python.debug.lane_targets import LOOKAHEADS_M, SLOT_CENTER, SLOT_LEFT, SLOT_RIGHT, lookahead_slot
@@ -144,4 +144,10 @@ def write_thumbnail(path: Path, pred: Any, gt: Any, gt_valid: Any, size: tuple[i
 
     draw(gt, GT_BGR, gt_valid)
     draw(pred, PRED_BGR)
-    return bool(cv2.imwrite(str(path), img))
+    return img
+
+
+def write_thumbnail(path: Path, pred: Any, gt: Any, gt_valid: Any, size: tuple[int, int] = (120, 160)) -> bool:
+    import cv2
+
+    return bool(cv2.imwrite(str(path), render_thumbnail(pred, gt, gt_valid, size)))

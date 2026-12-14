@@ -7,6 +7,17 @@ whose map has no paint source is skipped and counted, never labelled
 against another map. gt.jsonl and an existing output are never touched.
 Train with GVD_GT_FILE=<out>.
 
+Label time is the main camera's capture time, not the state row's ``t``:
+``cams.main.cap_est`` (the #299 per-camera capture stamp, on the perf or
+sim_state clock of the ego reads) when the row has a usable stamp, else
+``cams.main.t`` (wall clock, like ``t``). The ego pose is interpolated to
+that time between the bracketing state rows: ``capture_stamp.ego_pose_at``
+on the stamp's own clock for ``cap_est``, ``relabel_v103.frame_pose``
+(bracket interpolation, else its back-extrapolation) for ``cams.main.t``.
+Clocks are never converted. A row with no usable camera stamp keeps its own
+pose. Each written row says which time it used (``tech.gt_time``), the
+numeric capture time (``frame_t``) and the pose (``pose``).
+
     py -3 scripts/relabel_painted.py E:\\GVD_data\\scene_lanes --levels-dir D:\\BeamNG.tech\\...\\content\\levels
     py -3 scripts/relabel_painted.py ROOT --zip west_coast_usa=D:\\...\\west_coast_usa.zip --out gt_painted_v2.jsonl
 """
@@ -23,8 +34,45 @@ from typing import Any, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from python.data.capture_stamp import cam_stamp, ego_pose_at, stamp_clock_ok  # noqa: E402
 from python.debug.lane_targets import lane_center_is_valid, tech_from_painted  # noqa: E402
 from python.debug.painted_lanes import PaintedLanes, decals_from_level_zip, is_paint  # noqa: E402
+from scripts.relabel_v103 import frame_pose  # noqa: E402
+
+LABEL_CAM = "main"
+
+
+def label_pose(
+    rows: list[dict[str, Any]], k: int, cam: str = LABEL_CAM
+) -> tuple[Any, Any, str, float | None, str, float | None]:
+    """``(pos, dir, gt_time, frame_t, mode, alpha)`` for row ``k`` at camera ``cam``'s capture time.
+
+    ``cap_est`` first (interpolated on the stamp's clock, never extrapolated,
+    never converted), then ``cams.<cam>.t`` (relabel_v103 rule), then the row's
+    own pose with ``gt_time`` ``state.t``.
+    """
+    row = rows[k]
+    st = cam_stamp(row, cam)
+    if st is not None and stamp_clock_ok(row, cam):
+        pose = ego_pose_at(rows, k, st[1], st[3])
+        if pose is not None:
+            return pose["pos"], pose["dir"], f"cams.{cam}.cap_est", st[1], "interp", None
+    cams = row.get("cams") if isinstance(row.get("cams"), Mapping) else {}
+    meta = cams.get(cam) if isinstance(cams.get(cam), Mapping) else None
+    tf = meta.get("t") if meta is not None else None
+    ego = row.get("ego") if isinstance(row.get("ego"), Mapping) else {}
+    if (
+        isinstance(tf, (int, float)) and not isinstance(tf, bool)
+        and isinstance(ego.get("pos"), list) and isinstance(ego.get("dir"), list)
+        and isinstance(row.get("t"), (int, float))
+    ):
+        try:
+            pos, d, mode, al = frame_pose(rows, k, float(tf))
+        except (KeyError, TypeError, ValueError, IndexError):
+            pos = None
+        if pos is not None:
+            return pos, d, f"cams.{cam}.t", float(tf), mode, al
+    return ego.get("pos"), ego.get("dir"), "state.t", None, "state", None
 
 
 def map_of_row(row: Mapping[str, Any]) -> str:
@@ -85,28 +133,32 @@ def main(argv: list[str] | None = None) -> int:
             print(f"relabel map={name or '?'} paint_segments={0 if lanes is None else len(lanes.segs)}", flush=True)
         return painted[name]
 
+    with open(root / "state.jsonl", encoding="utf-8") as src:
+        rows = [json.loads(line) for line in src if line.strip()]
+
     n = good = 0
     skipped: Counter[str] = Counter()
-    with open(root / "state.jsonl", encoding="utf-8") as src, open(out, "x", encoding="utf-8") as dst:
-        for line in src:
-            if not line.strip():
-                continue
-            row = json.loads(line)
+    times: Counter[str] = Counter()
+    with open(out, "x", encoding="utf-8") as dst:
+        for k, row in enumerate(rows):
             n += 1
             name = map_of_row(row)
             lanes = lanes_for(name) if name else None
             if lanes is None:
                 skipped[name or "<no map>"] += 1
                 continue
-            ego = row.get("ego") or {}
-            pos, direction = ego.get("pos"), ego.get("dir")
+            pos, direction, gt_time, frame_t, mode, al = label_pose(rows, k)
+            times[gt_time] += 1
             tech = tech_from_painted(lanes.lane_at(pos, direction) if pos and direction else [])
             tech["gt_map"] = name
+            tech["gt_time"] = gt_time
             good += int(lane_center_is_valid(tech["lane_gt_valid"]))
-            dst.write(json.dumps({"i": row.get("i"), "t": row.get("t"), "tech": tech}) + "\n")
+            rec = {"i": row.get("i"), "t": row.get("t"), "frame_t": frame_t,
+                   "pose": {"mode": mode, "alpha": al, "pos": pos, "dir": direction}, "tech": tech}
+            dst.write(json.dumps(rec) + "\n")
     print(
         f"relabel rows={n} labelled={n - sum(skipped.values())} valid_5_10m={good} "
-        f"skipped_no_paint_source={sum(skipped.values())} {dict(skipped)} -> {out}",
+        f"skipped_no_paint_source={sum(skipped.values())} {dict(skipped)} gt_time={dict(times)} -> {out}",
         flush=True,
     )
     return 0

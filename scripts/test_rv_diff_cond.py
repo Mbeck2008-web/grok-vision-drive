@@ -818,7 +818,7 @@ def check_coverage_script(tmp0: Path) -> None:
     tmp = tmp0 / "covs"
     tmp.mkdir()
 
-    def make(name, covs, n_clip000=0, tweak=None, holdout=False, holdout_meta=False, dyn=0, mismatch=False, cam_in_src=False):
+    def make(name, covs, n_clip000=0, tweak=None, holdout=False, holdout_meta=False, dyn=0, dyn3=0, mismatch=False, cam_in_src=False):
         root = tmp / name
         files, per_pair = [], []
         for n, cv in enumerate(list(covs) + [0.1] * n_clip000):
@@ -839,7 +839,7 @@ def check_coverage_script(tmp0: Path) -> None:
             np.savez_compressed(root / fn, depth=d, bev=bev, geo=np.zeros((256, 256, 7), np.float16), meta=np.array(json.dumps(meta)))
             files.append({"file": fn})
             per_pair.append({"pair": fn, "s": 1.0, "load1": 1.0, "px_cam": 100, "px_fill": 0, "px_mem": int(round(cv * 65536)) - 100,
-                             "px_none": 65536 - int(round(cv * 65536)), "px_mem_shadowed": 7, "mem_dynamic_label_pts": dyn if n == 0 else 0, "mem_in_dynamic_3x3_pts": 0,
+                             "px_none": 65536 - int(round(cv * 65536)), "px_mem_shadowed": 7, "mem_dynamic_label_pts": dyn if n == 0 else 0, "mem_in_dynamic_3x3_pts": dyn3 if n == 0 else 0,
                              "mem_ticks_ingested": 12, "mem_voxels": 5})
         (root / "manifest.json").write_text(json.dumps({"files": files, "head": "x"}))
         (root / "export_run.json").write_text(json.dumps({"per_pair": per_pair, "source_mismatch": ["x"] if mismatch else [], "peak_rss_mb": 900.0, "wall_s": 5.0}))
@@ -884,6 +884,8 @@ def check_coverage_script(tmp0: Path) -> None:
     assert code == 1 and r["M1_verdict"]["result"] == "NOT_JUDGED" and r["M3"]["result"] == "FAIL"
     code, r, _ = judge(make("p2", lo, 3, dyn=2), base, base)
     assert code == 1 and r["M4"]["result"] == "FAIL" and r["M4"]["mem_dynamic_label_pts_total"] == 2
+    code, r, _ = judge(make("p2b", lo, 3, dyn3=4), base, base)
+    assert code == 1 and r["M4"]["result"] == "FAIL" and r["M4"]["mem_in_dynamic_3x3_pts_total"] == 4
     code, r, _ = judge(make("p3", lo, 3, mismatch=True), base, base)
     assert code == 1 and r["M5"]["result"] == "FAIL"
     code, r, _ = judge(make("p4", lo, 3, cam_in_src=True), base, base)
@@ -908,6 +910,16 @@ def check_coverage_script(tmp0: Path) -> None:
     else:
         raise AssertionError("a holdout file must be refused without --allow-holdout")
     assert judge(ho, base, base, "--allow-holdout")[0] in (0, 1, 3)
+    ghost = make("on12b", lo, 3)  # the manifest alone lists a holdout file that does not exist: refused before any file is read
+    mj = json.loads((ghost / "manifest.json").read_text())
+    mj["files"].append({"file": "holdout/ghost.npz"})
+    (ghost / "manifest.json").write_text(json.dumps(mj))
+    try:
+        judge(ghost, base, base)
+    except SystemExit as e:
+        assert e.code == 2
+    else:
+        raise AssertionError("manifest-level holdout refusal")
     try:  # a file under val/ whose meta says holdout is refused too
         judge(make("on13", lo, 3, holdout_meta=True), base, base)
     except SystemExit as e:
@@ -985,28 +997,79 @@ def check_holdout_and_gt_tools(tmp0: Path) -> None:
     assert g["new"]["S_all"]["n_px"] >= g["new"]["S_cam"]["n_px"] and "S_mem" in g["new"] and "S_mem" not in g["off"]
     assert g["new"]["coverage_of_GT_valid_px"]["gt_valid_cov_median"] >= g["off"]["coverage_of_GT_valid_px"]["gt_valid_cov_median"]
     assert g["new"]["S_cam"]["pooled_median"] == g["old"]["S_cam"]["pooled_median"]
-    # independent recomputation of the accuracy numbers (pooled medians, GT-invalid depth px) straight from the arrays
-    pooled = {"S_cam": [], "S_mem": [], "S_all": []}
-    nogt = {"off": 0, "new": 0}
-    for e in json.loads((tmp / "on" / "manifest.json").read_text())["files"]:
-        zn, zo = np.load(tmp / "on" / e["file"]), np.load(tmp / "off" / e["file"])
-        m = json.loads(str(zn["meta"]))
-        if m["clip"] != "cA":
-            continue
-        gtp = V.gt_depth(P.Clip(clip_dir), m["cam"], m["row"], m["crop"], m["size"])
-        G = np.isfinite(gtp) & (gtp > 0.5) & (gtp <= 200)
-        dn, do = zn["depth"].astype(np.float32), zo["depth"].astype(np.float32)
-        nogt["new"] += int(((dn > 0) & ~G).sum())
-        nogt["off"] += int(((do > 0) & ~G).sum())
-        sc, sa = G & (do > 0), G & (dn > 0)
-        for nm, sm in (("S_cam", sc), ("S_mem", sa & ~sc), ("S_all", sa)):
-            pooled[nm].append((np.abs(dn - gtp) / np.where(G, gtp, 1.0))[sm])
-    for nm, arrs in pooled.items():
-        assert abs(g["new"][nm]["pooled_median"] - float(np.median(np.concatenate(arrs)))) < 1e-9 and g["new"][nm]["n_px"] == sum(a.size for a in arrs), nm
-    assert r["depth_px_where_GT_invalid_total"]["new"] >= nogt["new"] and r["depth_px_where_GT_invalid_total"]["off"] >= nogt["off"]
-    # end-to-end verify (A1-A3, A6, A7 + GT error): a pair whose GT cannot be read is NAMED in gt_skipped (never silently dropped)
+    # independent recomputation of every accuracy number straight from the arrays, on GT scaled so that the sign of the error, the 0.5 m
+    # floor and the 10 % tolerance all matter (OLD = the flag-off cache here, so S_all differs from "NEW > 0")
     import cv2 as _cv2
 
+    gt_pngs = sorted(p_ for c_ in ("pillarL", "pillarR") for p_ in (clip_dir / "raw").glob(f"{c_}_depth/*/*.png"))
+    orig_png = {p_: p_.read_bytes() for p_ in gt_pngs}
+    on_files = [e["file"] for e in json.loads((tmp / "on" / "manifest.json").read_text())["files"]]
+    seen = {"floor": 0, "tol_band": 0, "neg": 0, "pos": 0, "within": 0, "qc_pos": 0}
+    for scale in (1.0, 0.87, 0.05, 0.1, 1.6, "c5000", "c5500"):  # a float scales the recorded GT, "cNNNN" = constant GT of NNNN cm
+        for p_ in gt_pngs:
+            a_ = _cv2.imdecode(np.frombuffer(orig_png[p_], np.uint8), _cv2.IMREAD_UNCHANGED).astype(np.float64)
+            _cv2.imwrite(str(p_), np.full(a_.shape, int(scale[1:]), np.uint16) if isinstance(scale, str) else np.clip(a_ * scale, 1, 65534).astype(np.uint16))
+        acc2 = ["--off", str(tmp / "off"), "--old", str(tmp / "off"), "--new", str(tmp / "on"), "--pairs-dir", str(pairs), "--clip", f"cA={clip_dir}",
+                "--clip", f"cB={clip_dir}", "--out", str(tmp / "acc2.json")]
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert ACC.main(acc2) == 0
+        full2 = json.loads((tmp / "acc2.json").read_text())
+        g2 = full2["groups"]["cA:all"]
+        kq, ng = {"n": 0, "equal": 0}, {"off": 0, "old": 0, "new": 0}
+        exp = {k: {"pm": {}, "pool": {}, "gtc": [], "qc": []} for k in ("off", "old", "new")}
+        for fn in on_files:
+            zn, zo = np.load(tmp / "on" / fn), np.load(tmp / "off" / fn)
+            m = json.loads(str(zn["meta"]))
+            gtp = V.gt_depth(P.Clip(clip_dir), m["cam"], m["row"], m["crop"], m["size"])
+            G = np.isfinite(gtp) & (gtp > 0.5) & (gtp <= 200)
+            if G.sum() < 50:
+                continue
+            dn0, do0 = zn["depth"].astype(np.float32), zo["depth"].astype(np.float32)
+            kq["n"] += int((G & (do0 > 0)).sum())
+            kq["equal"] += int((G & (do0 > 0) & (dn0 == do0)).sum())
+            ng["off"] += int(((do0 > 0) & ~G).sum())
+            ng["old"] += int(((do0 > 0) & ~G).sum())
+            ng["new"] += int(((dn0 > 0) & ~G).sum())
+            if m["clip"] != "cA":
+                continue
+            seen["floor"] += int(((gtp > 0.5) & (gtp <= 5.0)).sum())
+            dn, do = zn["depth"].astype(np.float32), zo["depth"].astype(np.float32)
+            dd = {"off": do, "old": do, "new": dn}
+            s_cam = G & (do > 0)
+            s_all = G & (dn > 0) & (do > 0)
+            for k in ("off", "old", "new"):
+                valid = G & (dd[k] > 0)
+                re = np.where(valid, np.abs(dd[k] - gtp) / np.where(G, gtp, 1.0), np.nan)
+                exp[k]["gtc"].append(valid.sum() / G.sum())
+                exp[k]["qc"].append((valid & (re <= 0.10)).sum() / G.sum())
+                seen["qc_pos"] += int(exp[k]["qc"][-1] > 0 and exp[k]["qc"][-1] != exp[k]["gtc"][-1])
+                for nm, sm in (("S_cam", s_cam), ("S_all", s_all), ("S_mem", s_all & ~s_cam)):
+                    if k == "off" and nm != "S_cam":
+                        continue
+                    mm = sm & valid
+                    if k == "new":
+                        seen["within"] += int((mm & (re <= 0.10)).sum())
+                        seen["tol_band"] += int((mm & (re > 0.10) & (re <= 0.20)).sum())
+                        seen["neg"] += int((mm & (dd[k] < gtp)).sum())
+                        seen["pos"] += int((mm & (dd[k] > gtp)).sum())
+                    if mm.any():
+                        exp[k]["pm"].setdefault(nm, []).append(float(np.median(re[mm])))
+                        exp[k]["pool"].setdefault(nm, []).append(re[mm])
+        for k in ("off", "old", "new"):
+            cov = g2[k]["coverage_of_GT_valid_px"]
+            assert abs(cov["gt_valid_cov_median"] - float(np.median(exp[k]["gtc"]))) < 1e-9, (scale, k)
+            assert abs(cov["within_10pct_cov_median"] - float(np.median(exp[k]["qc"]))) < 1e-9, (scale, k, "tol")
+            for nm, pl in exp[k]["pool"].items():
+                allp = np.concatenate(pl)
+                assert abs(g2[k][nm]["pooled_median"] - float(np.median(allp))) < 1e-6 and g2[k][nm]["n_px"] == allp.size, (scale, k, nm)
+                assert abs(g2[k][nm]["median_of_pair_medians"] - float(np.median(exp[k]["pm"][nm]))) < 1e-6, (scale, k, nm, "pm")
+        assert full2["S_cam_px_new_equals_off"]["n"] == kq["n"] and full2["S_cam_px_new_equals_off"]["equal"] == kq["equal"], (scale, kq)
+        assert full2["depth_px_where_GT_invalid_total"] == ng, (scale, ng)
+        assert "S_mem" not in g2["off"] and set(g2["new"]) >= {"S_cam", "S_all", "S_mem"}
+    for p_ in gt_pngs:
+        p_.write_bytes(orig_png[p_])
+    assert min(seen.values()) > 0, seen  # non-vacuous: GT in (0.5, 5] m, errors in the 10-20 % band, both error signs, both depth > and < GT
+    # end-to-end verify (A1-A3, A6, A7 + GT error): a pair whose GT cannot be read is NAMED in gt_skipped (never silently dropped)
     for f in sorted(pairs.glob("*/*.npz")):
         m = json.loads(str(np.load(f)["meta"]))
         cm = json.loads(str(np.load(tmp / "off" / f.relative_to(pairs))["meta"]))
@@ -1026,6 +1089,16 @@ def check_holdout_and_gt_tools(tmp0: Path) -> None:
     v2 = json.loads((tmp / "v2.json").read_text())
     assert v2["gt_skipped_n"] == 1 and v2["indicative"]["gt_n"] == 2 and "pillarR" in v2["gt_skipped"][0]["pair"], v2["gt_skipped"]
     assert "missing or unreadable" in v2["gt_skipped"][0]["reason"] or "KeyError" in v2["gt_skipped"][0]["reason"], v2["gt_skipped"]
+    # GT present but with no valid depth: skipped by name with the pixel count
+    zp = clip.frame_file("pillarR", 6, "_depth")
+    zp.parent.mkdir(parents=True, exist_ok=True)
+    ref_png = _cv2.imread(str(clip.frame_file("pillarL", 4, "_depth")), _cv2.IMREAD_UNCHANGED)
+    _cv2.imwrite(str(zp), np.full_like(ref_png, 65535))
+    with contextlib.redirect_stdout(io.StringIO()):
+        V.main(vargs + ["--out", str(tmp / "v3.json")])
+    v3 = json.loads((tmp / "v3.json").read_text())
+    assert v3["gt_skipped_n"] == 1 and v3["gt_skipped"][0]["reason"].startswith("only 0 px with both depth and GT"), v3["gt_skipped"]
+    shutil.rmtree(clip_dir / "raw" / "pillarR_depth")
     with contextlib.redirect_stdout(io.StringIO()):
         ACC.main(acc + ["--out", str(tmp / "acc2.json")])
     r2 = json.loads((tmp / "acc2.json").read_text())

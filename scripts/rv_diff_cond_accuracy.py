@@ -131,7 +131,7 @@ def main(argv=None) -> int:
             continue
         for k in ("off", "old", "new"):
             row = v.get(k, {})
-            print(key, k, {sn: (None if sn not in row else (round(row[sn]["median_of_pair_medians"], 4), row[sn]["n_px"])) for sn in SETS},
+            print(key, k, {sn: (None if sn not in row else (None if row[sn]["median_of_pair_medians"] is None else round(row[sn]["median_of_pair_medians"], 4), row[sn]["n_px"])) for sn in SETS},
                   {x: round(y, 4) for x, y in row.get("coverage_of_GT_valid_px", {}).items() if x != "pairs"})
     print("S_cam px with NEW == OFF:", out["S_cam_px_new_equals_off"], "| depth px with no valid GT:", nogt_px, "| GT-skipped pairs:", len(skipped))
     return 0

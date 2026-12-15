@@ -129,3 +129,12 @@ Order: this amendment -> behavioural/placement tests committed and run FAILING o
 - Order: the A2 narrow placement already met the bar on 7741473 (0.0094 / 0.0131 s); only the wide placements failed there (0.1015 / 0.1183 s). The fix (sim_unc_s, "wide", loader gate)
   is 0ef1670, after the failing run logs/c017/failfirst_7741473_tests_v3.log. The unit-check updates for the new signature were made in the fix commit, not fail-first.
 - Narrow in-window coverage is 29/32 = 0.906 against the preregistered floor 0.90: it passes with almost no margin and is one seed. Reported as is.
+
+---
+
+## Amendment 3 — written after commit 6a4a185 (commit date is authoritative; the times in the headings of Amendments 1 and 2 were my estimates and are wrong: 1ebd95b is 09:39:40 AM CST, 6a4a185 is 09:44:55 AM CST)
+
+- A3 ignored keys, extended after a flake under box load (load average 47): ticks.jsonl commit_s and q_mb join enc_s and q (writer-thread seconds and queue depth/MB, thread timing).
+  Evidence: 2/60 flag-off runs differed only in ticks.jsonl commit_s before (logs/c017/loaddiff2.log); 0/60 after (logs/c017/loaddiff3.log). The golden was re-normalised from the same 7
+  stored runs (6 base + 1 head flag-off); all 7 are equal under the extended list. No other path was ever seen to differ.
+- test_collect_perf.py (not changed by this branch) fails intermittently under that load on BASE 4661094 too (2 of 4 runs, logs/c017/base_perf_rerun*.log): "camera windows do not overlap".

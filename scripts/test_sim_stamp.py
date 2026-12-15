@@ -98,7 +98,7 @@ GOLDEN: dict[str, str] = {
     'raw_layout.json': '8c0cc5cb1646990f0e43472281289b46333c1e151d59d4f2aa3fc8b2bee9f611',
     'signals.jsonl': '014101108b06bd3a3d0b65be9b80fe53c34c15e82932f78cc7a23d0b83e8222c',
     'state.jsonl': 'd15fdcb53371eeed4a948cdf07d8c8551fc4ec1913a87d2c771a82a56d75e038',
-    'ticks.jsonl': 'norm:efce10eca948dae721af1fd15106a49704a06a4e8b39089887de11c4ae4359ea',
+    'ticks.jsonl': 'norm:87c72dbc4c645229cc359ed0f579c406d0e779010775a7399b56ad7f9660db47',
 }
 
 
@@ -106,10 +106,11 @@ GOLDEN: dict[str, str] = {
 # its named keys; then those keys are deleted (at any depth) and the rest is compared as parsed JSON (sorted keys). No file is dropped.
 # Derived from 6 base runs + 1 head flag-off run (logs/c017/discover_timekeys.py, disc_runs.json): these are the ONLY paths that differ between
 # runs of the same code on the stub; every other byte of every file is equal.
-#   ticks.jsonl  enc_s  encoder-thread wall seconds;  q  writer queue depth (thread timing)   -> time / thread timing
+#   ticks.jsonl  enc_s, commit_s  writer-thread wall seconds;  q, q_mb  writer queue depth / MB (thread timing)   -> time / thread timing
+#                (commit_s and q_mb were added after a flake under box load 47: 2/60 runs differed only in commit_s, logs/c017/loaddiff2.log)
 #   collect.json argv, stop_detail  temp folder names (random per run);  code_sha, code_dirty  git state of the tree   -> run location / provenance (not time)
 IGNORED_KEYS: dict[str, frozenset] = {
-    "ticks.jsonl": frozenset({"enc_s", "q"}),
+    "ticks.jsonl": frozenset({"enc_s", "commit_s", "q", "q_mb"}),
     "collect.json": frozenset({"argv", "stop_detail", "code_sha", "code_dirty"}),
 }
 

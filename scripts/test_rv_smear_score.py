@@ -527,6 +527,38 @@ def main() -> None:
         assert score("cand") == 3
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    # S13 far path (GVD 14:22, prereg amend2): the GATED row is judged on the DRAWN image; the layer-1 row is report-only on far; layer1 unchanged -----
+    for cam in ("pillarL", "main"):
+        C.save_frozen(frd, {(cam, t): FULL for t in C.FRAMES[cam]}, kind="BO_far")
+    half = np.zeros((H, W), bool)
+    half[:, : W // 2] = True  # layer 1 observed only the left half; later layers drew the right half too, with the GT content
+    for cam in ("pillarL", "main"):
+        write_render(tmp / "farhalf" / cam, cam, gt, FULL, half, 1.0, path="far")
+        write_render(tmp / "l1half" / cam, cam, gt, FULL, half, 1.0, path="layer1")
+    assert score("farhalf", path="far") == 0
+    fj = json.loads((tmp / "farhalf.json").read_text())
+    assert C.gated_row("far") == "gt_valid_drawn" and C.gated_row("layer1") == "gt_valid"
+    assert "gt_valid_drawn" in fj["rows"], "far score has no drawn-image row"
+    gd = fj["rows"]["gt_valid_drawn"]
+    assert gd["gated"] is True and fj["rows"]["gt_valid"]["gated"] is False and fj["rows"][C.ROW_REPORTED]["gated"] is False
+    assert fj["rows_meta"]["gt_valid_drawn"]["gated"] is True and "REPORT" in fj["rows_meta"]["gt_valid"]["what"].upper()
+    ref = C.frame_metrics(gt, FULL, half, gt, FULL, FULL)
+    assert abs(gd["summary"]["pooled"]["ssim"]["point"] - ref["ssim_all"]) < 1e-9  # drawn image == GT -> SSIM 1
+    assert abs(gd["summary"]["pooled"]["edge"]["point"] - ref["edge_all"]) < 1e-9 and gd["summary"]["pooled"]["edge"]["point"] < 1e-9
+    assert gd["summary"]["pooled"]["hole"]["point"] == 0.0  # hole = share of G that NO layer drew
+    l1 = fj["rows"]["gt_valid"]["summary"]["pooled"]
+    assert abs(l1["ssim"]["point"] - ref["ssim"]) < 1e-9 and abs(l1["hole"]["point"] - 0.5) < 1e-9  # layer-1 row unchanged in content, report-only
+    assert gd["summary"]["pooled"]["ssim"]["point"] > l1["ssim"]["point"] + 0.1
+    assert fj["plan"]["eff_blocks"] == 14 and fj["verdict"] == "judged"
+    # layer1 path: unchanged, no drawn row, gt_valid stays gated
+    assert score("l1half", path="layer1") == 0
+    lj = json.loads((tmp / "l1half.json").read_text())
+    assert "gt_valid_drawn" not in lj["rows"] and lj["rows"]["gt_valid"]["gated"] is True
+    assert abs(lj["rows"]["gt_valid"]["summary"]["pooled"]["ssim"]["point"] - ref["ssim"]) < 1e-9
+    # compare on far decides on the drawn row
+    assert CLI.main(["compare", "--base", str(tmp / "farhalf.json"), "--cand", "A'=" + str(tmp / "farhalf.json"), "--out", str(cmpf)]) == 0
+    cj = json.loads(cmpf.read_text())
+    assert cj["decision"]["row"] == "gt_valid_drawn" and cj["rows"]["gt_valid_drawn"]["gated"] is True and cj["rows"]["gt_valid"]["gated"] is False
     print("test_rv_smear_score: OK")
 
 

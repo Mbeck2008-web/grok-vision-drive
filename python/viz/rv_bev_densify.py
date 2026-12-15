@@ -366,22 +366,47 @@ class BevMemory:
             nrgb = np.clip(np.rint(np.add.reduceat(c[ki][o].astype(np.int64), starts, axis=0) / cnt[:, None]), 0, 255).astype(np.uint8)
             nlab = _group_mode(gid, lab[ki][o], starts.size)
             nck, niz = gk[starts], gz[starts]
-            ck_all = np.concatenate([self._ck, nck])
-            iz_all = np.concatenate([self._iz, niz])
-            t_all = np.concatenate([self._t, np.full(starts.size, t)])
-            seq = np.concatenate([np.zeros(self._ck.size, np.int8), np.ones(starts.size, np.int8)])
-            self._ck, self._iz, self._t = ck_all, iz_all, t_all
-            self._pos = np.concatenate([self._pos, npos])
-            self._rgb = np.concatenate([self._rgb, nrgb])
-            self._lab = np.concatenate([self._lab, nlab])
-            so = np.lexsort((seq, t_all, iz_all, ck_all))
-            last = np.r_[(ck_all[so][1:] != ck_all[so][:-1]) | (iz_all[so][1:] != iz_all[so][:-1]), True]
-            self._select(so[last])
+            self._merge_new(nck, niz, npos, nrgb, nlab, t)
         if self._ck.size:
             self._select(np.nonzero(self._t >= t - self.max_age_s)[0])
         if self._ck.size > self.max_voxels:
             newest = np.argsort(self._t, kind="stable")[-self.max_voxels:]
             self._select(np.sort(newest))
+
+    @staticmethod
+    def _vkey(ck: np.ndarray, iz: np.ndarray) -> np.ndarray:
+        k = np.empty(ck.size, dtype=[("ck", np.int64), ("iz", np.int64)])
+        k["ck"], k["iz"] = ck, iz
+        return k
+
+    def _merge_new(self, nck, niz, npos, nrgb, nlab, t) -> None:
+        """Merge this tick's voxels (sorted by (ck, iz), unique) into the store (sorted by (ck, iz), unique).
+
+        Same winner as the full lexsort over (seq, t, iz, ck) that keeps the last row of each (ck, iz): the newer time wins, and on
+        an equal time the new observation wins (seq 1 > seq 0)."""
+        if self._ck.size == 0:
+            self._ck, self._iz = nck.copy(), niz.copy()
+            self._pos, self._rgb, self._lab = npos.copy(), nrgb.copy(), nlab.copy()
+            self._t = np.full(nck.size, t)
+            return
+        ok, nk = self._vkey(self._ck, self._iz), self._vkey(nck, niz)
+        pos = np.minimum(np.searchsorted(ok, nk), ok.size - 1)
+        hit = ok[pos] == nk
+        take_new = np.ones(nk.size, bool)
+        matched_old = pos[hit]
+        new_wins = t >= self._t[matched_old]
+        take_new[hit] = new_wins
+        drop_old = np.zeros(ok.size, bool)
+        drop_old[matched_old[new_wins]] = True
+        ko, kn = np.nonzero(~drop_old)[0], np.nonzero(take_new)[0]
+        ck = np.concatenate([self._ck[ko], nck[kn]])
+        iz = np.concatenate([self._iz[ko], niz[kn]])
+        order = np.argsort(self._vkey(ck, iz), order=("ck", "iz"), kind="stable")
+        self._ck, self._iz = ck[order], iz[order]
+        self._pos = np.concatenate([self._pos[ko], npos[kn]])[order]
+        self._rgb = np.concatenate([self._rgb[ko], nrgb[kn]])[order]
+        self._lab = np.concatenate([self._lab[ko], nlab[kn]])[order]
+        self._t = np.concatenate([self._t[ko], np.full(kn.size, t)])[order]
 
     def query(self, t_now):
         """(pts, rgb, labels, age_s) of every voxel with 0 <= t_now - t_seen <= max_age_s."""

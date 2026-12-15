@@ -1260,6 +1260,87 @@ def check_preview_render_path() -> None:
     print("check_preview_render_path OK")
 
 
+# ---------------------------------------------------------------- incremental ingest == full lexsort (GVD 11:19)
+def _reference_ingest(m, pts, cols, labels, source, t, *, dynamic_ids, held_out_source=None):
+    """BevMemory.ingest as of 62363f0: the merge step is a full lexsort over (seq, t, iz, ck) of store + new voxels."""
+    t = float(t)
+    p, c, lab, src = DZ._validate(pts, cols, labels, source)
+    with np.errstate(invalid="ignore"):
+        keep = np.all(np.isfinite(p), axis=1) & (np.abs(p[:, 0]) <= DZ.BEV_MAX_ABS_M) & (np.abs(p[:, 1]) <= DZ.BEV_MAX_ABS_M)
+    if held_out_source is not None:
+        keep &= src != int(held_out_source)
+    ki = np.nonzero(keep)[0]
+    ck = DZ.cell_keys(np.floor(p[ki, 0] / m.cell_m).astype(np.int64), np.floor(p[ki, 1] / m.cell_m).astype(np.int64))
+    isdyn = np.isin(lab[ki], np.asarray(sorted(dynamic_ids), np.int64))
+    blocked = DZ._dyn_blocked_keys(np.unique(ck[isdyn]))
+    if blocked.size and m._ck.size:
+        m._select(np.nonzero(~DZ._in_sorted(blocked, m._ck))[0])
+    use = ~isdyn & ~DZ._in_sorted(blocked, ck)
+    ki, ck = ki[use], ck[use]
+    if ki.size:
+        iz = np.clip(np.floor(p[ki, 2] / DZ.MEM_Z_BIN_M), -DZ._MEM_IZ_LIM, DZ._MEM_IZ_LIM).astype(np.int64)
+        o = np.lexsort((p[ki, 1], p[ki, 0], p[ki, 2], iz, ck))
+        gk, gz = ck[o], iz[o]
+        first = np.r_[True, (gk[1:] != gk[:-1]) | (gz[1:] != gz[:-1])]
+        starts = np.nonzero(first)[0]
+        cnt = np.diff(np.append(starts, gk.size))
+        gid = np.cumsum(first) - 1
+        npos = np.add.reduceat(p[ki][o], starts, axis=0) / cnt[:, None]
+        nrgb = np.clip(np.rint(np.add.reduceat(c[ki][o].astype(np.int64), starts, axis=0) / cnt[:, None]), 0, 255).astype(np.uint8)
+        nlab = DZ._group_mode(gid, lab[ki][o], starts.size)
+        nck, niz = gk[starts], gz[starts]
+        ck_all = np.concatenate([m._ck, nck])
+        iz_all = np.concatenate([m._iz, niz])
+        t_all = np.concatenate([m._t, np.full(starts.size, t)])
+        seq = np.concatenate([np.zeros(m._ck.size, np.int8), np.ones(starts.size, np.int8)])
+        m._ck, m._iz, m._t = ck_all, iz_all, t_all
+        m._pos = np.concatenate([m._pos, npos])
+        m._rgb = np.concatenate([m._rgb, nrgb])
+        m._lab = np.concatenate([m._lab, nlab])
+        so = np.lexsort((seq, t_all, iz_all, ck_all))
+        last = np.r_[(ck_all[so][1:] != ck_all[so][:-1]) | (iz_all[so][1:] != iz_all[so][:-1]), True]
+        m._select(so[last])
+    if m._ck.size:
+        m._select(np.nonzero(m._t >= t - m.max_age_s)[0])
+    if m._ck.size > m.max_voxels:
+        newest = np.argsort(m._t, kind="stable")[-m.max_voxels:]
+        m._select(np.sort(newest))
+
+
+def _state(m):
+    return (m._ck.tobytes(), m._iz.tobytes(), m._pos.tobytes(), m._rgb.tobytes(), m._lab.tobytes(), m._t.tobytes(),
+            m._ck.dtype.str, m._pos.dtype.str, m._rgb.dtype.str, m._lab.dtype.str, m._t.dtype.str)
+
+
+def _tick_cloud(rng, n, span=3):
+    cells = [(int(rng.integers(-span, span)), int(rng.integers(-span, span))) for _ in range(n)]
+    p = np.array([[(a + rng.random()) * C, (b + rng.random()) * C, rng.integers(-2, 3) * 0.2 + rng.random() * 0.19] for a, b in cells],
+                 np.float64).reshape(n, 3)
+    c = rng.integers(0, 256, (n, 3)).astype(np.uint8)
+    lab = rng.choice([ASPHALT, GRASS, WALL, CAR], n).astype(np.int32)
+    src = rng.integers(0, 4, n).astype(np.int8)
+    return p, c, lab, src
+
+
+def check_incremental_matches_reference() -> None:
+    """Fixed sequences: ties in time, time going backwards, empty ticks, dynamic cells, held-out cam, capacity eviction."""
+    rng = np.random.default_rng(3)
+    for trial, (max_voxels, ho) in enumerate([(4_000_000, None), (12, None), (4_000_000, 2), (7, 1)]):
+        a, b = DZ.BevMemory(max_voxels=max_voxels), DZ.BevMemory(max_voxels=max_voxels)
+        times = [0.0, 0.5, 0.5, 0.2, 1.0, 3.0, 3.0, 11.5, 12.0, 12.0, 20.0, 25.0]
+        for k, t in enumerate(times):
+            n = 0 if k in (2, 7) else int(rng.integers(1, 40))
+            cl = _tick_cloud(rng, n)
+            a.ingest(*cl, t, dynamic_ids=DYN, held_out_source=ho)
+            _reference_ingest(b, *cl, t, dynamic_ids=DYN, held_out_source=ho)
+            assert _state(a) == _state(b), (trial, k, len(a), len(b))
+            for tq in (t, t + 5.0, t + 10.0, t + 10.001):
+                qa, qb = a.query(tq), b.query(tq)
+                assert all(x.tobytes() == y.tobytes() for x, y in zip(qa, qb)), (trial, k, tq)
+    print("check_incremental_matches_reference OK")
+
+
+
 # ---------------------------------------------------------------- hypothesis properties
 
 def _scene(draw):
@@ -1499,9 +1580,34 @@ if given is not None:
             res.append(repr(r.stats))
         assert res[0] == res[1], "agreement stats must not depend on input order (bitwise)"
 
+    @PSET
+    @given(st.integers(0, 2 ** 20), st.integers(1, 7), st.sampled_from([None, 1, 2]), st.sampled_from([4_000_000, 5, 15]),
+           st.sampled_from([10.0, 2.0]))
+    def prop_incremental_ingest_equals_full_lexsort(seed, n_ticks, ho, max_voxels, age):
+        """Incremental merge + exact age/capacity eviction == the 62363f0 full-lexsort ingest, byte for byte, over random tick
+        sequences (time ties, backwards time, empty ticks, dynamic classes, held-out cam)."""
+        rng = np.random.default_rng(seed)
+        a = DZ.BevMemory(max_voxels=max_voxels, max_age_s=age)
+        b = DZ.BevMemory(max_voxels=max_voxels, max_age_s=age)
+        t = 0.0
+        for k in range(n_ticks):
+            t = max(t + float(rng.choice([0.0, 0.3, 1.0, 4.0, 9.0, -0.5])), 0.0)
+            n = int(rng.choice([0, 1, 5, 30]))
+            cl = _tick_cloud(rng, n)
+            a.ingest(*cl, t, dynamic_ids=DYN, held_out_source=ho)
+            _reference_ingest(b, *cl, t, dynamic_ids=DYN, held_out_source=ho)
+            assert _state(a) == _state(b), (k, len(a), len(b))
+            if a._ck.size > 1:
+                assert np.all((a._ck[1:] > a._ck[:-1]) | ((a._ck[1:] == a._ck[:-1]) & (a._iz[1:] > a._iz[:-1]))), "store stays sorted and unique"
+        for tq in (t, t + age, t + age + 0.01):
+            qa, qb = a.query(tq), b.query(tq)
+            assert all(x.tobytes() == y.tobytes() for x, y in zip(qa, qb))
+            assert not np.isin(qa[2], list(DYN)).any()
+
+
     PROPS = [prop_permutation_invariant, prop_fill_contract, prop_held_out_invariant, prop_nonfinite_is_inert,
              prop_memory_contract, prop_held_out_memory_isolation, prop_memory_deterministic,
-             prop_splats_never_overdraw_camera_pixels, prop_agreement_permutation_invariant]
+             prop_splats_never_overdraw_camera_pixels, prop_agreement_permutation_invariant, prop_incremental_ingest_equals_full_lexsort]
 else:
     PROPS = []
 
@@ -1521,7 +1627,7 @@ CHECKS = [check_tags_and_cam_count, check_small_holes_filled_edges_not_grown, ch
           check_key_codec, check_in_sorted_and_mode, check_cell_stats_exact, check_fill_rules_exact, check_cap_edge_direction,
           check_agreement_reference, check_memory_input, check_more_guards, check_bevmemory_ingest_api,
           check_memory_fill_basic, check_memory_precedence_and_age, check_memory_dynamic_rule, check_agreement_tie_order,
-          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli, check_memory_exact]
+          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli, check_memory_exact, check_incremental_matches_reference]
 
 
 def main() -> None:

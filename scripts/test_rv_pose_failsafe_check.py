@@ -216,12 +216,14 @@ def f8_fit_lag_coverage_gate_unit() -> None:
     import numpy as np
     from python.viz import rv_pose_time as PT
 
-    def curve(true_lag, depth, nan_below=None, nan_at=()):
+    def curve(true_lag, depth, nan_below=None, nan_at=(), nan_above=None):
         def fn(lags):
             lags = np.asarray(lags, float)
             out = 40.0 + 6.0 * np.sin(lags * 23.0) - depth * np.exp(-((lags - true_lag) / 0.03) ** 2)
             if nan_below is not None:
                 out = np.where(lags < nan_below, np.nan, out)
+            if nan_above is not None:
+                out = np.where(lags > nan_above, np.nan, out)
             for x in nan_at:
                 out = np.where(np.abs(lags - x) < 1e-6, np.nan, out)
             return out
@@ -243,6 +245,10 @@ def f8_fit_lag_coverage_gate_unit() -> None:
     gone = curve(0.30, 39.0, nan_at=(0.30,))
     res = PT.fit_lag(gone, -0.4, 1.0, 0.05)  # the global minimum candidate itself is uncovered: the argmin lands on a covered candidate, never on the NaN
     assert res is None or (abs(res[0] - 0.30) > 1e-6 and np.isfinite(gone(np.array([res[0]]))).all() and np.isfinite(res[1])), res
+    info = {}
+    older = PT.fit_lag(curve(0.79, 39.0, nan_above=0.7919), -0.4, 1.0, 0.05, info=info)
+    assert older is None and info["why"].startswith("coverage gate"), (older, info)  # the coverage edge on the OLDER side is gated too (both neighbours must be covered)
+    assert (PT.MIN_COVER_PX, PT.COVER_RADIUS_S, PT.GRADED_NEWER_TRAVEL_M) == (100, 0.005, 2.0)  # the constants pinned in prereg 14.1 / 14.2 / 15.1
     print("F8 OK: fit_lag coverage gate: edge minimum rejected (coverage gate), 2.0 m minimum and fully covered curve kept, interior accepted")
 
 

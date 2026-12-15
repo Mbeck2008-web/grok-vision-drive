@@ -896,7 +896,7 @@ def test_latency_excludes_first_call_with_fake_clock() -> None:
         E.time = Clock([0.0, 0.100, 1.0, 1.001, 2.0, 2.001, 3.0, 3.001])
         r = E.run_eval(pairs, lambda rv, v: rv.copy(), steps=2)
         lat = r["latency_ms"]
-        assert abs(lat["first_call"] - 100.0) < 1e-6 and abs(lat["frame_p50"] - 1.0) < 1e-6 and abs(lat["per_step_p50"] - 0.5) < 1e-6, lat
+        assert abs(lat["first_call"] - 100.0) < 1e-6 and abs(lat["frame_p50"] - 1.0) < 1e-6 and abs(lat["frame_p95"] - 1.0) < 1e-6 and abs(lat["per_step_p50"] - 0.5) < 1e-6, lat
         E.time = Clock([0.0, 0.100, 1.0, 1.001])
         r2 = E.run_eval(pairs[:2], lambda rv, v: rv.copy())
         assert abs(r2["latency_ms"]["frame_p95"] - np.percentile([100.0, 1.0], 95)) < 1e-6, "with < 3 frames nothing is dropped"

@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import contextlib
 import importlib.util
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -75,15 +78,34 @@ def _git(*args) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
 
 
+def _is_ci_pr_merge(par: list) -> bool:
+    """True only when HEAD is demonstrably GitHub's pull_request merge commit: GITHUB_EVENT_NAME == pull_request, GITHUB_SHA == HEAD, and the event's PR head sha == the second parent.
+    Anything unreadable or mismatching is "not proven", never trusted (F1)."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "pull_request" or os.environ.get("GITHUB_SHA") != par[0]:
+        return False
+    try:
+        ev = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        return ev["pull_request"]["head"]["sha"] == par[2]
+    except (KeyError, OSError, ValueError, TypeError):
+        return False
+
+
 def weights_parent() -> tuple:
     """(sha, how) of the weights parent to diff H7 against, or (None, why) when it is genuinely unreachable."""
     mb = _git("merge-base", "HEAD", "origin/gvd/rv-diff-weights")
     if mb.returncode == 0 and mb.stdout.strip():
         return mb.stdout.strip(), "merge-base with origin/gvd/rv-diff-weights"
-    # CI pull_request checkout is a merge commit: first parent = the PR base (the weights branch tip, which may be newer than the pinned sha).
+    # Merge HEAD (parents = [p1, p2]): which side is the base? Only two cases are provable; anything else falls through to the pinned sha (which can only be older, so it errs toward a false FAIL).
     par = _git("rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
-    if len(par) == 3 and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, par[1]).returncode == 0:
-        return par[1], f"first parent {par[1][:7]} of the merge commit HEAD (branch ref absent)"
+    if len(par) == 3:
+        if _is_ci_pr_merge(par):  # GitHub's pull_request merge commit: p1 = PR base tip (may be newer than the pinned sha), p2 = the PR head
+            if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, par[1]).returncode == 0:
+                return par[1], f"first parent {par[1][:7]} of the CI pull_request merge commit (branch ref absent; GITHUB_SHA == HEAD, event head == 2nd parent)"
+        else:  # F1: a local merge (git merge main) puts the BRANCH TIP first, so p1 is not the base. The base side is the parent that is already on origin/main (and holds the pinned sha).
+            for side in (par[2], par[1]):
+                if (_git("merge-base", "--is-ancestor", side, "origin/main").returncode == 0
+                        and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, side).returncode == 0):
+                    return side, f"parent {side[:7]} of the local merge HEAD that is on origin/main (branch ref absent)"
     if _git("cat-file", "-e", WEIGHTS_PARENT_SHA + "^{commit}").returncode == 0 and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "HEAD").returncode == 0:
         return WEIGHTS_PARENT_SHA, f"pinned sha {WEIGHTS_PARENT_SHA[:7]} (branch ref absent)"
     if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "origin/main").returncode == 0:
@@ -394,6 +416,8 @@ def h7_safety():
     check("H7 nothing under python/ imports gvd.*", not bad, str(bad[:3]))
     ref, how = weights_parent()
     parent_ok = ref is not None
+    if parent_ok:  # F2: say which base was diffed on a pass too (the pinned sha can go stale; a silent downgrade is what N11 forbids)
+        print(f"INFO H7 weights parent = {ref} via {how}", flush=True)
     if not parent_ok:
         ref = BASE_SHA
         # N11: without the weights parent the forbidden set silently loses model.py/lock.py/fallback.py/data.py. Never silent.
@@ -1162,7 +1186,7 @@ def h14_weights_parent_resolution():
     with tempfile.TemporaryDirectory() as tmp:
         gone = _git_shim_weights_ref_gone(tmp)
         rc, out = _run_self({"GVD_REQUIRE_LIVE": "1"}, gone)
-        check("H14a N12 weights branch ref gone, pinned sha reachable, REQUIRE_LIVE=1 -> H7 passes (exit 0, no FAIL)", rc == 0 and "FAIL H7" not in out and "PASS H7 no python/ file changed" in out,
+        check("H14a N12 weights branch ref gone, pinned sha reachable, REQUIRE_LIVE=1 -> H7 passes (exit 0, no FAIL)", rc == 0 and "FAIL H7" not in out and "PASS H7 no python/ file changed" in out and re.search(r"INFO H7 weights parent = [0-9a-f]{40} via \S", out) is not None,
               f"rc={rc} " + " | ".join(l for l in out.splitlines() if "H7" in l)[:300])
         rc, out = _run_self({}, gone)
         check("H14b same without REQUIRE_LIVE -> exit 0, no NOT CHECKED", rc == 0 and "NOT CHECKED H7" not in out, f"rc={rc}")
@@ -1178,12 +1202,135 @@ def h14_weights_parent_resolution():
     check("H14e the weights parent resolves on this checkout and descends from the pinned sha", ref is not None and subprocess.run(["git", "merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, ref], cwd=ROOT).returncode == 0, f"{ref} via {how}")
 
 
+def _g(root, *args, env=None):
+    cp = subprocess.run([REAL_GIT, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args], cwd=root, capture_output=True, text=True, env=env)
+    if cp.returncode != 0:
+        raise RuntimeError(f"git {args}: {cp.stderr}")
+    return cp.stdout.strip()
+
+
+def _commit(root, rel, text, msg):
+    p = Path(root) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    _g(root, "add", rel)
+    _g(root, "commit", "-q", "-m", msg)
+    return _g(root, "rev-parse", "HEAD")
+
+
+def build_synth_repos(tmp) -> dict:
+    """Tiny throwaway repos (no network, no weights) for F1. Each entry: root, pinned sha, env, and the set of python/ names the branch really added.
+    local_merge   : branch adds python/evil_probe.py, pinned sha is in main, then 'git merge origin/main' on the branch -> p1 = branch tip (Skeptic's probe)
+    ci_merge      : GitHub-style pull_request merge: p1 = base tip (newer than pinned, owns python/base_only.py), p2 = PR head; env proves it
+    ci_env_spoof  : the same local-merge geometry but with pull_request env whose event head sha does NOT match the 2nd parent -> must not be trusted
+    unresolvable  : merge HEAD, pinned sha not in the repo, main does not hold it -> None"""
+    out = {}
+    tmp = Path(tmp)
+
+    def fresh(name):
+        r = tmp / name
+        r.mkdir()
+        _g(r, "init", "-q", "-b", "main")
+        return r
+
+    def local(name):
+        r = fresh(name)
+        a = _commit(r, "docs/a.txt", "a", "A pinned")
+        _g(r, "checkout", "-q", "-b", "br")
+        _commit(r, "python/evil_probe.py", "x = 1\n", "branch adds python/")
+        _g(r, "checkout", "-q", "main")
+        m1 = _commit(r, "docs/m.txt", "m", "M1 main moves")
+        _g(r, "update-ref", "refs/remotes/origin/main", m1)
+        _g(r, "checkout", "-q", "br")
+        _g(r, "merge", "-q", "--no-ff", "-m", "merge main into branch", "origin/main")
+        return r, a
+
+    r, a = local("local_merge")
+    out["local_merge"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"})
+    r, a = local("ci_env_spoof")
+    ev = tmp / "ev_spoof.json"
+    ev.write_text(json.dumps({"pull_request": {"head": {"sha": "0" * 40}}}))
+    out["ci_env_spoof"] = dict(root=r, pinned=a, env={"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": _g(r, "rev-parse", "HEAD"), "GITHUB_EVENT_PATH": str(ev)}, added={"python/evil_probe.py"})
+
+    r = fresh("ci_merge")
+    a = _commit(r, "docs/a.txt", "a", "A pinned")
+    _g(r, "update-ref", "refs/remotes/origin/main", a)
+    _g(r, "checkout", "-q", "-b", "pr")
+    p = _commit(r, "docs/hook.txt", "hook", "PR head (no python/)")
+    _g(r, "checkout", "-q", "-b", "basebr", a)
+    w = _commit(r, "python/base_only.py", "y = 2\n", "base tip newer than pinned, owns a python/ file")
+    _g(r, "checkout", "-q", "--detach", w)
+    _g(r, "merge", "-q", "--no-ff", "-m", "Merge PR into base", p)
+    head = _g(r, "rev-parse", "HEAD")
+    ev = tmp / "ev_ci.json"
+    ev.write_text(json.dumps({"pull_request": {"head": {"sha": p}}}))
+    out["ci_merge"] = dict(root=r, pinned=a, env={"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": head, "GITHUB_EVENT_PATH": str(ev)}, added=set(), base_tip=w)
+
+    r = fresh("unresolvable")
+    a = _commit(r, "docs/a.txt", "a", "A")
+    _g(r, "checkout", "-q", "-b", "br")
+    _commit(r, "docs/b.txt", "b", "B")
+    _g(r, "checkout", "-q", "main")
+    _commit(r, "docs/c.txt", "c", "C")
+    _g(r, "checkout", "-q", "br")
+    _g(r, "merge", "-q", "--no-ff", "-m", "merge", "main")
+    out["unresolvable"] = dict(root=r, pinned="f" * 40, env={}, added=set())
+    return out
+
+
+@contextlib.contextmanager
+def synth_ctx(sc: dict):
+    """Point weights_parent() at a synthetic repo: module ROOT / pinned sha / GITHUB_* env, restored afterwards. Works on any copy of this module (the fail-first run uses ca8d6e5's)."""
+    g = globals()
+    old_root, old_pin = g["ROOT"], g["WEIGHTS_PARENT_SHA"]
+    old_env = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith("GITHUB_")}
+    g["ROOT"], g["WEIGHTS_PARENT_SHA"] = Path(sc["root"]), sc["pinned"]
+    os.environ.update(sc["env"])
+    try:
+        yield
+    finally:
+        g["ROOT"], g["WEIGHTS_PARENT_SHA"] = old_root, old_pin
+        for k in [k for k in os.environ if k.startswith("GITHUB_")]:
+            del os.environ[k]
+        os.environ.update(old_env)
+
+
+def h7_py_names(sc: dict) -> tuple:
+    """(ref, how, python/ names H7 would see) for a synthetic scenario."""
+    with synth_ctx(sc):
+        ref, how = weights_parent()
+        if ref is None:
+            return None, how, None
+        names = set(_git("diff", "--name-only", ref, "HEAD").stdout.split())
+    return ref, how, {n for n in names if n.startswith("python/")}
+
+
+def h16_local_merge_base_side():
+    """F1: after a local 'git merge main' the first parent is the branch's own tip; H7 must still diff against the base side and see python/ changes. CI's pull_request merge stays trusted only when proven."""
+    if REAL_GIT is None:
+        cannot_run("H16 weights parent on merge HEADs", "git not on PATH")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        sc = build_synth_repos(tmp)
+        ref, how, py = h7_py_names(sc["local_merge"])
+        check("H16a local merge of main (first parent = branch tip): H7 sees the added python/ file", py == sc["local_merge"]["added"], f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["ci_env_spoof"])
+        check("H16b pull_request env but event head != 2nd parent: not trusted as CI merge, python/ file still seen", py == sc["ci_env_spoof"]["added"] and "CI pull_request merge" not in how, f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["ci_merge"])
+        check("H16c proven CI pull_request merge: base = first parent (newer than pinned), no python/ file blamed on the PR", ref == sc["ci_merge"]["base_tip"] and py == set() and "CI pull_request merge" in how, f"{ref} via {how}; python/ names {py}")
+        env_off = dict(sc["ci_merge"], env={})
+        ref, how, py = h7_py_names(env_off)
+        check("H16d same merge without CI env: first parent not trusted, falls to the pinned sha (older base errs toward FAIL: base_only.py is blamed)", ref == sc["ci_merge"]["pinned"] and py == {"python/base_only.py"}, f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["unresolvable"])
+        check("H16e genuinely unresolvable base -> (None, reason), which H14c turns into FAIL under GVD_REQUIRE_LIVE=1", ref is None and "not reachable" in how, f"{ref} via {how}")
+
+
 def h8p_verdict(res: dict) -> dict:
     """H8' verdict mapping (prereg addendum 3). Bars: apply p50 <= 10 s, peak RSS <= 6144 MB, overhead excl. smooth <= 100 ms (max of the 5 frames).
     A frame that fell back with reason timeout or rss is UNMET AC on every bar (the limits are disabled, so it means the run was too slow / too fat or the limits were not disabled);
     reason exception, a failed load, or a hook that disabled itself for another reason is NOT JUDGED. Otherwise PASS / UNMET AC by the real numbers."""
     reasons = set(res.get("fallback_reasons") or [])
-    if reasons & {"timeout", "rss"}:
+    if res.get("aborted") in ("timeout", "rss_watchdog") or reasons & {"timeout", "rss"}:  # addendum 4: the outer timeout / RSS watchdog killed the run = the run did not meet the bars
         return {"p50": "UNMET AC", "rss": "UNMET AC", "overhead": "UNMET AC"}
     if (not res.get("load_ok")) or reasons or res.get("hook_failed") or not res.get("all_applied", True):
         return {"p50": "NOT JUDGED", "rss": "NOT JUDGED", "overhead": "NOT JUDGED"}
@@ -1207,11 +1354,14 @@ def h15_h8p_mapping():
     check("H15h load failed -> NOT JUDGED", V(load_ok=False)["p50"] == "NOT JUDGED")
     check("H15i boundaries: p50 10.0 s, RSS 6144 MB, overhead 100 ms are PASS; just over is UNMET", V(apply_p50_s=10.0, peak_rss_mb=6144.0, overhead_max_ms=100.0) == {"p50": "PASS", "rss": "PASS", "overhead": "PASS"}
           and V(apply_p50_s=10.01)["p50"] == "UNMET AC" and V(peak_rss_mb=6144.1)["rss"] == "UNMET AC" and V(overhead_max_ms=100.1)["overhead"] == "UNMET AC")
+    for why in ("timeout", "rss_watchdog"):
+        v = h8p_verdict({"load_ok": True, "aborted": why})  # the harness writes only this when it kills the run: no numbers exist
+        check(f"H15k outer kill ({why}) with no numbers -> UNMET AC x3, never PASS / NOT JUDGED", v == {"p50": "UNMET AC", "rss": "UNMET AC", "overhead": "UNMET AC"}, str(v))
     check("H15j timeout together with exception -> UNMET AC (timeout wins)", V(fallback_reasons=["exception", "timeout"], all_applied=False)["p50"] == "UNMET AC")
 
 
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h15_h8p_mapping):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping):
         fn()
     nf = RES.count(False)
     if GOLDEN_DRIFT:

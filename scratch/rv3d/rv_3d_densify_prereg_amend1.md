@@ -46,3 +46,26 @@ Same numbers as the original prereg, restated per row; rows: pillarL (primary), 
 - P5 densify latency median <= 1.5 s per tick, measured under the offline_suite flock (no other suite running), box load average
   recorded at the start and end of the run. JUDGED. The earlier 2.0 s (28eefc5, load ~30, not under the flock) is reported next to it.
 - M1 memory-fill share (raw, no verdict while unlabelled): memory-drawn voxels per tick, memory-drawn cells, invented fills.
+
+
+## 5. Corrections and locks added before any code or measurement of this head (appended 2026-12-15 ~09:50 CST)
+Source: Skeptic static findings on 28eefc5 (/workspace/skeptic/rv-3d-densify_28eefc5/findings_static.md) relayed by GVD. Still
+BEFORE the memory-fill code, the new tests and every measurement; committed alone (commit order is in the handoff).
+- D6 CORRECTION (replaces the sentence in scratch/rv3d/prereg_invariants.md D6, which stays as committed): the prereg text "holes up
+  to ~4 cells (0.8 m) close" is wrong. With FILL_MIN_DONORS = 5 and 2 passes a 2x2 hole closes fully and a 3x3 hole closes all but its
+  centre cell (a 4x4 hole does not close). This is a claim correction found by a test BEFORE any eval; no P1..P5 or M1 number moved.
+- F1 held-out isolation moves to GATHER time: the held-out camera is skipped in rv_far_preview.gather (clip.held_out), before the
+  render cloud, before update_memory (every tick), before warm_memory, before the retexture cache and the sky samples. BevMemory.ingest
+  and densify also take held_out_source as a second wall. Proof obligation: byte-identical output when that camera's frames are
+  rewritten at ALL ticks including warm-up (pillarL and main), plus a negative control (without held_out the rewrite DOES change it).
+- Locks for rv_bev_densify_eval.py: --every 20 and --max-ticks 10 and warm-up 3 prior ticks are the prereg values; any other value
+  needs --exploratory and the output is stamped "NOT AC". --held-out must be a rig camera, else exit 2. Exit 0 only when the run is
+  judged; NOT JUDGED or zero ticks exit 3.
+- Neutral labels: while a run is NOT JUDGED the JSON carries rss_gb and densify_s_median as measurements with their bars
+  (rss_gb_bar 3.0, densify_s_bar 1.5) and NO pass/fail boolean. P4 / P5 in section 4 are therefore compared to their bars in words in
+  the handoff, and a miss is written as a miss. (Supersedes "JUDGED" wording for P4 / P5 in section 4 for the JSON only.)
+- Latency protocol: densify time is reported twice per tick: with agreement stats (the 28eefc5 definition, earlier 2.0 s) and the
+  render path (agreement off, what rv_far_preview calls). Both run under the offline_suite flock with the load average recorded at start
+  and end. The 1.5 s bar applies to the render path; the with-agreement number is reported next to it. A miss stays a miss.
+- Added property: fill / memory splats never overdraw camera-drawn pixels: a pixel observed in the render without densify keeps its
+  colour in the render with densify unless the new point is strictly nearer.

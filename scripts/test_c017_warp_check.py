@@ -215,6 +215,16 @@ def check_ruling_1135_edges(td: Path, share_rows, S) -> None:
     print("  ruling 11:35 edges: floor / ceiling / probe n / observed rate over ceiling ok")
 
 
+def check_n4_share_never_passes(td: Path, share_rows, S) -> None:
+    """N4: the stamped-share row never exits 0/1 by itself; a share PASS needs a critic recompute from the raw frames (like W1)."""
+    clip = _clip(td / "n4_share", share_rows(100))
+    code, why, info = S.judge(clip)
+    assert code == 3 and any("critic" in x for x in why), (code, why)
+    r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_stamp_share_check.py"), str(clip)], capture_output=True, text=True)
+    assert r.returncode == 3 and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout)
+    print("  N4 share row: verified clip -> NOT JUDGED (critic recompute needed)")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="c017warp-") as td:
         td = Path(td)
@@ -342,6 +352,7 @@ def main() -> int:
         assert r.returncode == 3 and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout)
         check_age_gate(td, share_rows, S)
         check_ruling_1135_edges(td, share_rows, S)
+        check_n4_share_never_passes(td, share_rows, S)
         orig_j = S.judge
         S.judge = lambda *a_, **k_: 1 // 0  # type: ignore[assignment]
         try:

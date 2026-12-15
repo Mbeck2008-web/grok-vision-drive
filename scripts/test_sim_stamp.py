@@ -933,7 +933,36 @@ def check_flag_off_collector_tests() -> None:
     print("  flag-off collector tests (spawn_fix, speed_plan, abort_aggression_reset, excursion_gap) pass; no shadowing local import")
 
 
+def check_n2_chord_bound() -> None:
+    """N2 (Skeptic 959a6ba): the sim rate may change INSIDE an anchor interval. Hand case: anchors (0, 0), (0.4, 0.4); sim frozen for 0.2 s then
+    runs at 2x; the true sim time at perf 0.3 is 0.2 while the chord says 0.3 (error 0.10 s). The declared sim_unc_s must cover 0.10 s."""
+    from python.data import sim_stamp as ss
+
+    f = ss.map_window((0.0, 0.0, 0.002), (0.4, 0.4, 0.002), 0.29, 0.31, 0.0, 0.0, 3.0)
+    assert f["sim_est"] is not None and abs(f["sim_est"] - 0.3) < 1e-9, f
+    err = abs(f["sim_est"] - 0.2)
+    assert f["sim_unc_s"] is not None and f["sim_unc_s"] + 1e-9 >= err, ("declared bound below the in-interval chord error", err, f)
+    assert f["sim_how"] == "wide", f
+    print("  N2 chord hand case: error %.3f s, declared sim_unc_s %.4f, how %s" % (err, f["sim_unc_s"], f["sim_how"]))
+
+
+def check_n3_loader_needs_probe_ref() -> None:
+    """N3: the loader must not use a 'read'/'repeat' stamp from a recording made without --sim-probe-ref (ages 0/0 would otherwise load as exact)."""
+    from python.data import sim_stamp as ss
+
+    base = {"sim_est": 5.0, "sim_clock": cs.CLOCK_SIM, "sim_how": "read", "sim_state_age_s": 0.0, "sim_render_age_s": 0.0, "sim_rate_max_s": 1.1}
+    row = {"cams": {"main": dict(base, sim_probe_ref=None, sim_probe_sha256=None)}}
+    assert ss.cam_sim_t(row, "main") is None, "stamp without a probe reference was used by the loader"
+    row = {"cams": {"main": dict(base, sim_how="repeat", sim_probe_ref=None, sim_probe_sha256=None)}}
+    assert ss.cam_sim_t(row, "main") is None
+    row = {"cams": {"main": dict(base, sim_probe_ref="/x/probe.json", sim_probe_sha256="0" * 64)}}
+    assert ss.cam_sim_t(row, "main") == 5.0, "stamp with a probe reference should still load"
+    print("  N3 loader: no probe reference -> not used; with reference -> used")
+
+
 CHECKS.append(check_flag_off_collector_tests)
+CHECKS.append(check_n2_chord_bound)
+CHECKS.append(check_n3_loader_needs_probe_ref)
 
 
 def main() -> int:

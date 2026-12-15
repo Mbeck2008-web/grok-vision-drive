@@ -268,14 +268,19 @@ def observed_rate_gate(rows: Sequence[Mapping[str, Any]]) -> tuple[list[str], di
         return why, info  # ages_gate already reports the missing ceiling
     ceiling = min(declared)
     rates = []
+    back = 0
     for a, b in zip(anchors, anchors[1:]):
         if a is None or b is None or not b[0] > a[0]:
             continue
+        if b[1] < a[1]:
+            back += 1
         rates.append(max(0.0, (b[1] - a[1]) / (b[0] - a[0])))
     if not rates:
         why.append("no interval between consecutive ego anchors with advancing perf time: the observed sim rate cannot be computed, not judged")
         return why, info
     info["observed_rate_max"] = round(max(rates), 6)
+    if back:
+        why.append(f"{back} ego intervals have sim time going backwards: not judged")
     info["observed_rate_intervals"] = len(rates)
     over = sum(k > ceiling for k in rates)
     if over:

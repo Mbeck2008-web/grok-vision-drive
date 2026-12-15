@@ -212,6 +212,17 @@ def check_ruling_1135_edges(td: Path, share_rows, S) -> None:
     not_judged("rate_obs_nopc", nopc, "cannot be computed")
     onepc = [dict(r_, ego={k: v for k, v in r_["ego"].items() if k != "sim_pc"}) if i == 30 else r_ for i, r_ in enumerate(ok_rows)]
     not_judged("rate_obs_one_nopc", onepc, "cannot be computed")
+    # survivor checks (mutants6): equality at the declared-vs-measured edge, mixed declared ceilings, no usable interval, sim time going backwards
+    fe = _write_probe(td / "probe_eq.json", {**PROBE_OK, "probes": {"P-A": {"state_age_max_s": 0.02, "n": 100}, "P-B": {"render_age_max_s": 0.02, "n": 100}, "P-R": {"sim_rate_max": 1.1, "n": 100}}})
+    on_merits("edge_declared_equals_measured", [dict(r_, cams={c: dict(m, **fe) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(base)])
+    mixed_rate = [dict(r_, cams={c: dict(m, sim_rate_max_s=(1.1 if i % 2 else 0.3)) if "sim_how" in m else m for c, m in r_["cams"].items()}) for i, r_ in enumerate(ok_rows)]
+    not_judged("rate_obs_mixed_ceiling", with_jump(mixed_rate, 0.5 * 0.2 - 0.1), "over the declared")  # observed 0.5 > the lower declared ceiling 0.3
+    flat = [dict(r_, ego=dict(r_["ego"], sim_pc=100.0)) for r_ in ok_rows]
+    not_judged("rate_obs_no_interval", flat, "cannot be computed")
+    back = [dict(r_, ego=dict(r_["ego"], sim_t=r_["ego"]["sim_t"] - (1.0 if i >= 50 else 0.0))) for i, r_ in enumerate(ok_rows)]
+    back = [dict(r_, ego=dict(r_["ego"], sim_t=r_["ego"]["sim_t"] - (0.15 if i >= 50 else 0.0))) for i, r_ in enumerate(ok_rows)]
+    not_judged("rate_obs_backwards", back, "backwards")  # sim time going back 0.05 s net (0.15 s step back after a 0.1 s rise): not a valid anchor pair, fail closed
+    print("  survivor checks ok")
     print("  ruling 11:35 edges: floor / ceiling / probe n / observed rate over ceiling ok")
 
 

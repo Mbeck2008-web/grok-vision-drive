@@ -87,7 +87,7 @@ def l2_runner_path():
         for k, tag in enumerate(TAGS):
             d = load(tag)
             meta = {"clip": "v1", "t": float(k), "cam": "pillarL", "row": k, "size": 256}
-            np.savez_compressed(pd / f"v1__pillarL__r{k:05d}.npz", rv=d["rv"], valid=d["valid"], target=d["rv"], meta=np.array(json.dumps(meta)), layer=d["layer"])
+            np.savez_compressed(pd / f"v1__pillarL__r{k:05d}.npz", rv=d["rv"], valid=d["valid"], target=255 - d["rv"], meta=np.array(json.dumps(meta)), layer=d["layer"])
             table[hashlib.sha1(np.ascontiguousarray(d["rv"]).tobytes()).hexdigest()] = d["out_old"]
             frames[f"v1__pillarL__r{k:05d}"] = (tag, d)
         man = td / "split.json"
@@ -125,10 +125,14 @@ def _run_pair_crop(ZS, sm, rv, valid, crop, mode="hard"):
         td = Path(td)
         pd = td / "pairs"
         pd.mkdir()
-        np.savez_compressed(pd / "v1__pillarL__r00000.npz", rv=rv, valid=valid, target=rv, meta=np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "pillarL", "row": 0})))
+        np.savez_compressed(pd / "v1__pillarL__r00000.npz", rv=rv, valid=valid, target=255 - rv, meta=np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "pillarL", "row": 0})))
         man = td / "split.json"
         man.write_text(json.dumps({"version": 1, "train": ["t1"], "val": ["v1"]}))
         ZS.run_zeroshot(pd, td / "o", crop, sm, man, hashlib.sha256(man.read_bytes()).hexdigest(), backend="tiny", threads=2, warmup=0, lock=mode)
+        rep_json = json.loads((td / "o" / "report.json").read_text())
+        if rep_json.get("lock") != mode:
+            print("  report.json lock", rep_json.get("lock"), "!=", mode)
+            RES.append(False)
         return np.load(td / "o" / "v1__pillarL__r00000.npz")["out"]
 
 
@@ -169,7 +173,7 @@ def l3c_resize():
     sm = RVSmoother(TinyBackbone(), strength=1.0)
     rv, valid = _synth(96, 0.25)
     out = _run_pair_crop(ZS, sm, rv, valid, 192)
-    q = ZS.resize_pair({"rv": rv, "valid": valid, "target": rv, "meta": {}}, 192)
+    q = ZS.resize_pair({"rv": rv, "valid": valid, "target": 255 - rv, "meta": {}}, 192)
     rep = LM.report(out, q["rv"], q["valid"] == 1)
     check("L3c crop 192 from a 96 pair: the mask is resized with the frame, drawn px bit-exact vs the resized rv, holes filled", rep["exact"] and rep["hole_changed"] >= LM.BAR_HOLE and (q["valid"] == 0).any(), fmt(rep))
 
@@ -225,6 +229,9 @@ def l4_helper():
 def l5_metrics():
     import cv2
 
+    check("L5 bars are the pre-registered ones", (LM.BAR_MAD, LM.BAR_MAX, LM.BAR_SSIM, LM.BAR_GRAD, LM.BAR_SYN_MAXABS, LM.BAR_SYN_MAD, LM.BAR_HOLE)
+          == (1.0, 2.0, 0.90, (0.80, 1.25), 1, 0.5, 0.5))
+
     d = load("r00076")
     rv, L = d["rv"], d["valid"] == 1
     same = LM.report(rv, rv, L)
@@ -237,7 +244,7 @@ def l5_metrics():
     check("L5 a +12 colour shift fails the low-band bar", not LM.meets_v1(s) and s["lowpass_mad"] > 4, fmt(s))
     noise = np.clip(rv.astype(int) + np.random.default_rng(0).integers(-3, 4, rv.shape), 0, 255).astype(np.uint8)
     n = LM.report(noise, rv, L)
-    check("L5 +-3 noise keeps the low band (mad < 1) but is not bit-exact", n["lowpass_mad"] < 1.0 and not n["exact"], fmt(n))
+    check("L5 +-3 noise keeps the low band (mad < 1) but is not bit-exact", n["lowpass_mad"] < 0.3 and not n["exact"], fmt(n))
 
 
 def l6_real_replay():

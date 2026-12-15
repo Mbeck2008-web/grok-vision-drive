@@ -43,6 +43,18 @@ def tri_from_pair(d: dict) -> np.ndarray:
     return np.asarray(d["valid"], np.uint8)
 
 
+def loss_mask_from_pair(d: dict) -> np.ndarray:
+    """Pixels the fine-tune loss counts (HxW uint8 0/1): where the pair carries evidence.
+
+    Tracer's pairs: binary valid (1 = observed / hole fill / memory / sky; 0 = never seen or shadow fill),
+    recognised by the layer key. Pairs without layer (synthetic, fixtures): the target camera view is fully
+    defined, so every pixel counts (their valid is tri-state and UNKNOWN holes are the cases to learn).
+    """
+    if d.get("layer") is not None:
+        return (np.asarray(d["valid"]) > 0).astype(np.uint8)
+    return np.ones(np.asarray(d["valid"]).shape, np.uint8)
+
+
 def validate_pair(d: dict) -> dict:
     rv, valid, target = np.asarray(d["rv"]), np.asarray(d["valid"]), np.asarray(d["target"])
     if rv.ndim != 3 or rv.shape[2] != 3 or rv.dtype != np.uint8:
@@ -70,6 +82,7 @@ def validate_pair(d: dict) -> dict:
                 raise ValueError(f"{k} must be HxW uint8, got {a.shape} {a.dtype}")
             out[k] = a
     out["tri"] = tri_from_pair(out)
+    out["loss_mask"] = loss_mask_from_pair(out)
     return out
 
 
@@ -121,10 +134,20 @@ def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | N
     return {"train": train, "val": val}
 
 
-def iter_split(pair_dir: str | Path, split_sets: dict, split: str) -> Iterator[dict]:
-    """Pairs (any *.npz under pair_dir, recursively) whose clip is in the requested split."""
+class HoldoutAccessError(ValueError):
+    """Raised on any attempt to read the holdout split (final AC judging only, never training / tuning)."""
+
+
+def _check_split(split: str) -> None:
+    if split == "holdout":
+        raise HoldoutAccessError("the holdout split is never read by training or tuning code")
     if split not in ("train", "val"):
         raise ValueError(f"split must be 'train' or 'val', not {split!r}")
+
+
+def iter_split(pair_dir: str | Path, split_sets: dict, split: str) -> Iterator[dict]:
+    """Pairs (any *.npz under pair_dir, recursively) whose clip is in the requested split."""
+    _check_split(split)
     val, train = split_sets["val"], split_sets["train"]
     for p in sorted(Path(pair_dir).rglob("*.npz")):
         for pair in iter_pairs(p):
@@ -133,6 +156,73 @@ def iter_split(pair_dir: str | Path, split_sets: dict, split: str) -> Iterator[d
             in_train = (clip in train) if train is not None else not in_val
             if (split == "val" and in_val) or (split == "train" and in_train):
                 yield pair
+
+
+def crop_pair(rng: np.random.Generator, pair: dict, size: int, min_valid: float = 0.05, tries: int = 8) -> dict:
+    """Random size x size crop of a pair; of up to tries draws keep the first whose loss mask covers
+    >= min_valid of the crop (else the draw with the most), so real pairs with big unseen areas still teach."""
+    h, w = pair["rv"].shape[:2]
+    if h < size or w < size:
+        raise ValueError(f"pair {h}x{w} smaller than crop {size}")
+    mask = pair.get("loss_mask")
+    best, best_frac = None, -1.0
+    for _ in range(max(1, tries)):
+        y, x = int(rng.integers(0, h - size + 1)), int(rng.integers(0, w - size + 1))
+        frac = 1.0 if mask is None else float(mask[y:y + size, x:x + size].mean())
+        if frac > best_frac:
+            best, best_frac = (y, x), frac
+        if frac >= min_valid:
+            break
+    y, x = best
+    keys = [k for k in ("rv", "valid", "tri", "target", "loss_mask") if k in pair]
+    out = {k: pair[k][y:y + size, x:x + size] for k in keys}
+    out["meta"] = pair.get("meta", {})
+    return out
+
+
+class PairStream:
+    """Streams training crops from NPZ shards one file at a time (no pair arrays are held in memory).
+
+    Indexing opens each shard and reads its tiny meta member only (clip name); pixel arrays are loaded per
+    sample() and dropped. Only the requested split is indexed; 'holdout' raises HoldoutAccessError, shards
+    under a directory named holdout are never opened, and a pair whose clip is not in the split's explicit
+    clip list is never returned. Training needs an explicit train list (a manifest with train = null would
+    mean 'every non-val clip', which could include a holdout clip).
+    """
+
+    def __init__(self, pair_dir: str | Path, split_sets: dict, split: str = "train"):
+        _check_split(split)
+        clips = split_sets[split]
+        if clips is None:
+            raise ValueError(f"manifest has no explicit {split} clip list; refusing to stream 'everything else'")
+        self.split, self.clips = split, set(clips)
+        root = Path(pair_dir)
+        self.paths: list[Path] = []
+        for p in sorted(root.rglob("*.npz")):
+            if "holdout" in p.relative_to(root).parts[:-1]:
+                continue
+            with np.load(p, allow_pickle=False) as z:
+                metas = np.asarray(z["meta"]).reshape(-1) if "meta" in z.files else []
+            if any(self._clip_of(m) in self.clips for m in metas):
+                self.paths.append(p)
+
+    @staticmethod
+    def _clip_of(meta) -> str:
+        if isinstance(meta, np.ndarray):
+            meta = meta.item()
+        return str(json.loads(meta)["clip"] if isinstance(meta, (str, bytes)) else meta["clip"])
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def sample(self, rng: np.random.Generator, crop: int, **kw) -> dict:
+        if not self.paths:
+            raise ValueError(f"no {self.split}-split pairs")
+        p = self.paths[int(rng.integers(0, len(self.paths)))]
+        pairs = [q for q in iter_pairs(p) if str(q["meta"]["clip"]) in self.clips]
+        if not pairs:
+            raise ValueError(f"{p}: no pair of the {self.split} split")
+        return crop_pair(rng, pairs[int(rng.integers(0, len(pairs)))], crop, **kw)
 
 
 # ---------------------------------------------------------------- synthetic

@@ -100,6 +100,53 @@ class CondConvIn(nn.Module):
         return self.base(x[:, :self.n_base]) + self.lora_cond(x[:, self.n_base:])
 
 
+class LoRAConv2d(nn.Module):
+    """Optional conv_in adapter: y = base(x) + up(down(x)); down is base's kernel with rank out channels, up is 1x1.
+
+    base frozen; up zero-init, so wrapping changes nothing until trained.
+    """
+
+    def __init__(self, base: nn.Conv2d, rank: int = 8):
+        super().__init__()
+        if rank < 1:
+            raise ValueError("LoRA rank must be >= 1")
+        self.base = base
+        base.requires_grad_(False)
+        kw = dict(device=base.weight.device, dtype=base.weight.dtype)
+        self.lora_down = nn.Conv2d(base.in_channels, rank, base.kernel_size, stride=base.stride, padding=base.padding,
+                                   bias=False, **kw)
+        self.lora_up = nn.Conv2d(rank, base.out_channels, 1, bias=False, **kw)
+        nn.init.kaiming_uniform_(self.lora_down.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_up.weight)
+        self.in_channels, self.out_channels = base.in_channels, base.out_channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.lora_up(self.lora_down(x))
+
+
+def inject_lora_conv_in(root: nn.Module, rank: int = 8) -> str:
+    """LoRA on the UNet's pretrained conv_in (the widened CondConvIn's base conv when present)."""
+    holder = root["conv_in"] if isinstance(root, nn.ModuleDict) else getattr(root, "conv_in", None)
+    if holder is None:
+        raise ValueError("backbone has no conv_in to adapt")
+    if isinstance(holder, CondConvIn):
+        if isinstance(holder.base, LoRAConv2d):
+            raise ValueError("conv_in already has a LoRA")
+        holder.base = LoRAConv2d(holder.base, rank)
+    elif isinstance(holder, nn.Conv2d):
+        wrapped = LoRAConv2d(holder, rank)
+        if isinstance(root, nn.ModuleDict):
+            root["conv_in"] = wrapped
+        else:
+            root.conv_in = wrapped
+    else:
+        raise ValueError(f"conv_in is a {type(holder).__name__}, not a Conv2d")
+    for n, q in root.named_parameters():
+        if "conv_in" in n and "lora_" in n:
+            q.requires_grad_(True)
+    return "conv_in"
+
+
 def lora_parameters(module: nn.Module) -> list[nn.Parameter]:
     return [p for n, p in module.named_parameters() if ".lora_" in n or n.startswith("lora_")]
 
@@ -284,8 +331,17 @@ class RVSmoother(nn.Module):
         if condition:
             model.enable_condition()
         if lora is not None:
-            inject_lora(model.backbone.lora_root(), lora_rank)
-            load_lora(model.backbone, torch.load(lora, map_location="cpu", weights_only=True))
+            if str(lora).endswith(".safetensors"):
+                from .lora_io import load_lora_file
+                state, meta = load_lora_file(lora)
+                lora_rank = int(meta.get("rank", lora_rank))
+                inject_lora(model.backbone.lora_root(), lora_rank)
+                if meta.get("lora_conv_in") == "true":
+                    inject_lora_conv_in(model.backbone.lora_root(), lora_rank)
+            else:
+                state = torch.load(lora, map_location="cpu", weights_only=True)
+                inject_lora(model.backbone.lora_root(), lora_rank)
+            load_lora(model.backbone, state)
         return model.eval()
 
     def enable_condition(self) -> None:

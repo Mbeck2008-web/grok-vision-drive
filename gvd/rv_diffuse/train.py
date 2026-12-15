@@ -1,16 +1,23 @@
-"""LoRA fine-tune of the RV smoother's UNet on (rv, valid, target) pairs. CPU-capable, seeded.
+"""LoRA fine-tune of the RV smoother's UNet on (rv, valid, target) pairs. CPU-capable, seeded, resumable.
 
-Only adapters train: LoRA (rank 4-8 on to_q/to_k/to_v/to_out.0) plus the zero-init condition conv
-(CondConvIn.lora_cond, rv + valid into a 4-ch UNet); the pretrained UNet / VAE / text encoder stay
-frozen. Loss: img2img restoration in latent space. For a pair, z_init = VAE(prefill(rv)),
-z_tgt = VAE(target); pick an inference timestep t (from the 1-4 step schedules), noise z_init to t,
-predict x0 and take MSE(x0_hat, z_tgt). That is exactly the first sampler step's job.
+Only adapters train: LoRA (default rank 8 on to_q/to_k/to_v/to_out.0 of the UNet attention, optional LoRA
+on the UNet conv_in) plus the zero-init condition conv (CondConvIn.lora_cond, rv + valid into a 4-ch UNet);
+the pretrained UNet / VAE / text encoder stay frozen. Loss: img2img restoration in latent space. For a pair,
+z_init = VAE(prefill(rv)), z_tgt = VAE(target); pick an inference timestep t (from the 1-4 step schedules),
+noise z_init to t, predict x0 and take the MSE(x0_hat, z_tgt) over the pair's valid pixels only (pair mask
+pooled to latent resolution). That is exactly the first sampler step's job. The pixel-space low-band guard
+(consistency.project_lowband) lives in RVSmoother.smooth, i.e. in the eval forward path; training never
+bypasses or edits it.
 
 Data: synthetic pairs (gvd.rv_diffuse.data) until real pairs land; real pairs only with a frozen,
-sha256-pinned split manifest (train split only; val clips never trained on). Checkpoints (LoRA
-weights only) go to a scratch dir outside the repo.
+sha256-pinned split manifest (default: Tracer's split v2; train split only, streamed one shard at a time;
+holdout is never read and raises). Per optimizer step: accum micro-batches of batch (default 1) random
+crops (default 256 px); every random draw is a function of (seed, step, micro) so a resumed run is
+bit-identical to an uninterrupted one. Checkpoint = LoRA weights only, .safetensors, outside the repo, plus a
+small sidecar (<ckpt>.state.pt: optimizer state, step, config, ckpt sha256) used by --resume.
 
-    python -m gvd.rv_diffuse.train --backbone sdxs-512-dreamshaper --steps 3 --crop 128 --out /scratch/dir
+    python -m gvd.rv_diffuse.train --backbone sdxs-512-dreamshaper --steps 50 --out /scratch/dir \\
+        --pairs /workspace/gvd-data/rv_diffuse/pairs --manifest split_v2.json
 """
 from __future__ import annotations
 
@@ -28,14 +35,17 @@ import torch
 import torch.nn.functional as F
 
 from .consistency import prefill
-from .data import iter_split, load_split_manifest, synth_pair
-from .model import RVSmoother, TinyBackbone, inject_lora, lora_parameters, lora_state_dict
+from .data import PairStream, crop_pair, load_split_manifest, synth_pair
+from .lora_io import file_sha256, load_lora_file, save_lora_file
+from .model import (RVSmoother, TinyBackbone, inject_lora, inject_lora_conv_in, load_lora, lora_parameters,
+                    lora_state_dict)
 from .weights import ROOT
 
-CROPS = (64, 128)
-# Tracer's frozen split (gvd/rv-diff-pairs @ f6f1cf3, data/rv_diffuse_split.json). Changes when a new
-# split version is frozen: pass --manifest-sha then.
-DEFAULT_SPLIT_SHA = "651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8"
+CROPS = (64, 128, 256)
+CROP_MIN, CROP_MAX = 64, 256
+# Tracer's frozen split v2 (gvd/rv-diff-pairs @ d44248f, data/rv_diffuse_split_v2.json: train clip000, val
+# clip015, holdout empty). Overridable: pass --manifest-sha when a new split version (v3 + holdout) is frozen.
+DEFAULT_SPLIT_SHA = "b6771fd898cd4ef74f5b3f33a9aed8a0e5e70592def09d4e2b24df658a13368a"
 
 
 def peak_rss_mb() -> float | None:
@@ -77,27 +87,36 @@ def train_timesteps(smoother: RVSmoother, max_steps: int = 4) -> list[int]:
 
 
 def _crop(rng: np.random.Generator, pair: dict, size: int) -> dict:
-    h, w = pair["rv"].shape[:2]
-    if h < size or w < size:
-        raise ValueError(f"pair {h}x{w} smaller than crop {size}")
-    y, x = int(rng.integers(0, h - size + 1)), int(rng.integers(0, w - size + 1))
-    return {k: pair[k][y:y + size, x:x + size] for k in ("rv", "valid", "tri", "target")}
+    return crop_pair(rng, pair, size)
 
 
 def synthetic_batch(rng: np.random.Generator, batch: int, size: int) -> list[dict]:
     return [synth_pair(int(rng.integers(0, 2 ** 31 - 1)), size, size) for _ in range(batch)]
 
 
-def batch_tensors(smoother: RVSmoother, pairs: list[dict]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def batch_tensors(smoother: RVSmoother, pairs: list[dict]):
+    """(x_init, x_tgt, tri, mask), all padded to the backbone's multiple; mask = loss mask, zero-padded."""
     x_init = torch.cat([smoother.to_tensor(prefill(p["rv"], p.get("tri", p["valid"]))) for p in pairs])
     x_tgt = torch.cat([smoother.to_tensor(p["target"]) for p in pairs])
     tri = torch.cat([smoother.tri_tensor(p.get("tri", p["valid"])) for p in pairs])
-    return smoother.pad(x_init)[0], smoother.pad(x_tgt)[0], smoother.pad(tri)[0]
+    mask = torch.cat([smoother.tri_tensor(p["loss_mask"]) if "loss_mask" in p else torch.ones_like(tri[:1])
+                      for p in pairs])
+    x_init = smoother.pad(x_init)[0]
+    ph, pw = x_init.shape[-2] - mask.shape[-2], x_init.shape[-1] - mask.shape[-1]
+    return x_init, smoother.pad(x_tgt)[0], smoother.pad(tri)[0], F.pad(mask, (0, pw, 0, ph))
+
+
+def masked_latent_loss(x0: torch.Tensor, z_tgt: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """MSE over valid pixels: mask (Bx1xHxW, 0..1, pixel res) is average-pooled to the latent grid, so a
+    latent cell counts in proportion to its valid pixels. An empty mask gives 0 (not NaN)."""
+    w = F.adaptive_avg_pool2d(mask.float(), z_tgt.shape[-2:])
+    se = (x0.float() - z_tgt.float()) ** 2 * w
+    return se.sum() / (w.sum() * z_tgt.shape[1]).clamp_min(1e-8)
 
 
 def finetune_loss(smoother: RVSmoother, pairs: list[dict], g: torch.Generator, ts: list[int]) -> torch.Tensor:
     bb = smoother.backbone
-    x_init, x_tgt, tri = batch_tensors(smoother, pairs)
+    x_init, x_tgt, tri, mask = batch_tensors(smoother, pairs)
     with torch.no_grad():
         z_init, z_tgt = bb.encode(x_init), bb.encode(x_tgt)
         cond = smoother.condition(z_init, tri, x_init)
@@ -105,11 +124,11 @@ def finetune_loss(smoother: RVSmoother, pairs: list[dict], g: torch.Generator, t
     t = torch.tensor(ts, dtype=torch.long)[idx]
     eps = torch.randn(z_init.shape, generator=g)
     x0 = smoother.denoise_x0(smoother.noised(z_init, t, eps), t, cond)
-    return F.mse_loss(x0.float(), z_tgt.float())
+    return masked_latent_loss(x0, z_tgt, mask)
 
 
-def build(backbone: str, *, weights_root=None, rank: int = 4, seed: int = 0, strength: float | None = None,
-          min_free_gb: float = 4.0) -> RVSmoother:
+def build(backbone: str, *, weights_root=None, rank: int = 8, seed: int = 0, strength: float | None = None,
+          min_free_gb: float = 4.0, lora_conv_in: bool = False) -> RVSmoother:
     """'tiny' (pure-torch stand-in) or a checkpoint id; condition channels on; LoRA injected."""
     torch.manual_seed(seed)
     kw = {"seed": seed} if strength is None else {"seed": seed, "strength": strength}
@@ -126,72 +145,147 @@ def build(backbone: str, *, weights_root=None, rank: int = 4, seed: int = 0, str
         if "lora_" in n:
             p.requires_grad_(True)
     inject_lora(sm.backbone.lora_root(), rank)
+    if lora_conv_in:
+        inject_lora_conv_in(sm.backbone.lora_root(), rank)
     return sm
 
 
-def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 2, crop: int = 64, lr: float = 1e-4,
-          rank: int = 4, seed: int = 0, out: str | Path | None = None, pairs: str | None = None,
-          manifest: str | None = None, manifest_sha: str = DEFAULT_SPLIT_SHA, weights_root=None,
-          minutes: float | None = None, log_every: int = 1, fixed_batch: bool = False,  # fixed_batch: overfit probe
+def _adapter_config(root) -> tuple[int, bool]:
+    """(rank, has conv_in LoRA) read off the model, so a passed-in smoother cannot disagree with the ckpt."""
+    ranks = {p.shape[0] for n, p in root.named_parameters() if n.endswith("lora_down.weight")}
+    if len(ranks) != 1:
+        raise RuntimeError(f"LoRA setup broken: ranks {sorted(ranks)}")
+    return ranks.pop(), any("conv_in" in n and "lora_down" in n for n, _ in root.named_parameters())
+
+
+def _micro_seed(seed: int, step: int, k: int) -> int:
+    return (int(seed) * 1_000_003 + int(step)) * 1_009 + int(k)
+
+
+def _sidecar(ckpt: Path) -> Path:
+    return ckpt.with_suffix(".state.pt")
+
+
+def _check_lora_keys(root, state: dict) -> None:
+    want = set(lora_state_dict(root))
+    if set(state) != want:
+        raise ValueError(f"checkpoint LoRA keys differ from the model: missing {sorted(want - set(state))[:3]}, "
+                         f"unexpected {sorted(set(state) - want)[:3]}")
+
+
+def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int = 4, crop: int = 256, lr: float = 1e-4,
+          rank: int = 8, lora_conv_in: bool = False, seed: int = 0, out: str | Path | None = None,
+          pairs: str | None = None, manifest: str | None = None, manifest_sha: str = DEFAULT_SPLIT_SHA,
+          weights_root=None, minutes: float | None = None, log_every: int = 1, fixed_batch: bool = False,
+          resume: str | Path | None = None, save_every: int = 0,
           smoother: RVSmoother | None = None) -> dict:
-    """Run the LoRA fine-tune; returns a summary (losses, timings, peak RSS, frozen/changed checks)."""
+    """Run the LoRA fine-tune for steps optimizer steps (total, absolute when resuming); returns a summary.
+
+    Each optimizer step averages the gradient of accum micro-batches of batch crops. fixed_batch (overfit
+    probe): the first micro-batch and its noise are reused for every micro-batch of every step.
+    resume: a .safetensors checkpoint written by an earlier run with the same config (its sidecar is checked).
+    """
     out_dir = check_out_dir(out) if out is not None else None
-    if crop not in CROPS and not 64 <= crop <= 128:
-        raise ValueError("crop must be 64..128 px")
+    if not CROP_MIN <= crop <= CROP_MAX:
+        raise ValueError(f"crop must be {CROP_MIN}..{CROP_MAX} px")
+    if batch < 1 or accum < 1:
+        raise ValueError("batch and accum must be >= 1")
     if pairs and not (manifest and manifest_sha):
         raise ValueError("real pairs need --manifest and --manifest-sha (frozen split by clip)")
-    rng = np.random.default_rng(seed)
-    g = torch.Generator().manual_seed(seed)
-    sm = smoother or build(backbone, weights_root=weights_root, rank=rank, seed=seed)
+    sm = smoother or build(backbone, weights_root=weights_root, rank=rank, seed=seed, lora_conv_in=lora_conv_in)
     root = sm.backbone
+    rank, lora_conv_in = _adapter_config(root)
     lora = lora_parameters(root)
     frozen = [p for n, p in root.named_parameters() if "lora_" not in n]
-    if not lora or any(p.requires_grad for p in frozen):
+    if not lora or any(p.requires_grad for p in frozen) or not all(p.requires_grad for p in lora):
         raise RuntimeError("LoRA setup broken: base weights must be frozen and LoRA present")
+    stream = None
+    if pairs:
+        stream = PairStream(pairs, load_split_manifest(manifest, manifest_sha), "train")
+        if not len(stream):
+            raise ValueError("no train-split pairs")
+    config = {"backbone": backbone, "rank": rank, "lora_conv_in": lora_conv_in, "seed": seed, "crop": crop,
+              "batch": batch, "accum": accum, "lr": lr, "manifest_sha": manifest_sha if pairs else None,
+              "n_shards": len(stream) if stream is not None else None, "fixed_batch": fixed_batch}
+    opt = torch.optim.AdamW(lora, lr=lr, weight_decay=0.0)
+    start = 0
+    if resume is not None:
+        resume = Path(resume)
+        side = _sidecar(resume)
+        if not resume.is_file() or not side.is_file():
+            raise ValueError(f"resume needs {resume} and its sidecar {side.name}")
+        st = torch.load(side, map_location="cpu", weights_only=True)
+        if st["ckpt_sha256"] != file_sha256(resume):
+            raise ValueError(f"{resume.name} changed since its sidecar was written (sha256 mismatch)")
+        if st["config"] != config:
+            diff = sorted(k for k in config if st["config"].get(k) != config[k])
+            raise ValueError(f"resume config mismatch on {diff}")
+        state, _ = load_lora_file(resume)
+        _check_lora_keys(root, state)
+        load_lora(root, state)
+        opt.load_state_dict(st["opt"])
+        start = int(st["step"])
+        if start > steps:
+            raise ValueError(f"checkpoint is at step {start}, past --steps {steps}")
     base_before = param_digest(frozen)
     lora_before = [p.detach().clone() for p in lora]
-    opt = torch.optim.AdamW(lora, lr=lr, weight_decay=0.0)
     ts = train_timesteps(sm)
-    pool = None
-    if pairs:
-        pool = list(iter_split(pairs, load_split_manifest(manifest, manifest_sha), "train"))
-        if not pool:
-            raise ValueError("no train-split pairs")
+    g = torch.Generator()
     fixed = None
-    losses, t_start = [], time.perf_counter()
+    losses, t_start, micro = [], time.perf_counter(), 0
+
+    def save(step: int) -> Path:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ck = out_dir / f"lora_{backbone}_r{rank}_s{step}.safetensors"
+        sha = save_lora_file(ck, lora_state_dict(root), {
+            "format": "rv_diffuse_lora", "rank": str(rank), "lora_conv_in": str(lora_conv_in).lower(),
+            "backbone": backbone, "step": str(step), "seed": str(seed)})
+        tmp = _sidecar(ck).with_name(_sidecar(ck).name + ".tmp")
+        torch.save({"step": step, "opt": opt.state_dict(), "ckpt_sha256": sha, "config": config}, tmp)
+        os.replace(tmp, _sidecar(ck))
+        return ck
+
     sm.train()
-    for step in range(steps):
+    step = start
+    ckpt = None
+    for step in range(start, steps):
         if minutes is not None and time.perf_counter() - t_start > minutes * 60:
             break
-        if fixed_batch and fixed is not None:
-            items = fixed
-        elif pool is not None:
-            items = [_crop(rng, pool[int(rng.integers(0, len(pool)))], crop) for _ in range(batch)]
-        else:
-            items = synthetic_batch(rng, batch, crop)
-        fixed = items
-        if fixed_batch:  # same batch AND same timesteps / noise every step (overfit probe)
-            g.manual_seed(seed)
-        loss = finetune_loss(sm, items, g, ts)
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"non-finite loss at step {step}")
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        total = 0.0
+        for k in range(accum):
+            if fixed_batch and fixed is not None:
+                items = fixed
+            else:
+                rng = np.random.default_rng([seed, step, k])
+                items = [stream.sample(rng, crop) if stream is not None else
+                         synthetic_batch(rng, 1, crop)[0] for _ in range(batch)]
+            fixed = items
+            g.manual_seed(_micro_seed(seed, 0 if fixed_batch else step, 0 if fixed_batch else k))
+            loss = finetune_loss(sm, items, g, ts)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"non-finite loss at step {step}")
+            (loss / accum).backward()
+            total += float(loss.detach()) / accum
+            micro += 1
         opt.step()
-        losses.append(float(loss.detach()))
+        losses.append(total)
         if log_every and (step % log_every == 0):
-            print(json.dumps({"step": step, "loss": round(float(loss), 6),
-                              "s": round(time.perf_counter() - t_start, 2), "rss_mb": peak_rss_mb()}), flush=True)
+            print(json.dumps({"step": step, "loss": round(total, 6), "s": round(time.perf_counter() - t_start, 2),
+                              "rss_mb": peak_rss_mb()}), flush=True)
+        if out_dir is not None and save_every and (step + 1) % save_every == 0 and step + 1 < steps:
+            save(step + 1)
     sm.eval()
-    ckpt = None
-    if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        ckpt = out_dir / f"lora_{backbone}_r{rank}_s{len(losses)}.pt"
-        torch.save(lora_state_dict(root), ckpt)
+    done = start + len(losses)
+    if out_dir is not None and losses:
+        ckpt = save(done)
+    secs = time.perf_counter() - t_start
     return {
-        "backbone": backbone, "steps": len(losses), "losses": losses,
+        "backbone": backbone, "steps": len(losses), "start_step": start, "end_step": done, "losses": losses,
         "loss_first": losses[0] if losses else None, "loss_last": losses[-1] if losses else None,
-        "seconds": time.perf_counter() - t_start, "peak_rss_mb": peak_rss_mb(),
+        "seconds": secs, "s_per_step": secs / len(losses) if losses else None, "micro_batches": micro,
+        "accum": accum, "batch": batch, "crop": crop, "rank": rank, "lora_conv_in": lora_conv_in,
+        "peak_rss_mb": peak_rss_mb(), "n_shards": len(stream) if stream is not None else None,
         "base_frozen": param_digest(frozen) == base_before,
         "lora_changed": any(not torch.equal(a, b.detach()) for a, b in zip(lora_before, lora)),
         "lora_params": sum(p.numel() for p in lora), "base_params": sum(p.numel() for p in frozen),
@@ -202,19 +296,23 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 2, crop: int 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="LoRA fine-tune of the RV smoother (CPU ok).")
     ap.add_argument("--backbone", default="tiny", help="'tiny' or a checkpoint name in checkpoints.json")
-    ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--steps", type=int, default=10, help="optimizer steps in total (absolute when resuming)")
     ap.add_argument("--minutes", type=float, default=None, help="wall-clock cap")
-    ap.add_argument("--batch", type=int, default=2)
-    ap.add_argument("--crop", type=int, default=128)
+    ap.add_argument("--batch", type=int, default=1, help="crops per micro-batch")
+    ap.add_argument("--accum", type=int, default=4, help="micro-batches accumulated per optimizer step")
+    ap.add_argument("--crop", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--rank", type=int, default=4)
+    ap.add_argument("--rank", type=int, default=8)
+    ap.add_argument("--lora-conv-in", action="store_true", help="also put a LoRA on the UNet conv_in")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=None)
     ap.add_argument("--out", default=None, help="LoRA checkpoint dir (outside the repo)")
-    ap.add_argument("--weights-root", default=None)
+    ap.add_argument("--resume", default=None, help="a .safetensors checkpoint (+ its .state.pt sidecar) to continue")
+    ap.add_argument("--save-every", type=int, default=0, help="also checkpoint every N optimizer steps")
+    ap.add_argument("--weights-root", default=None, help="dir of fetched base weights (scripts/rv_diffuse_fetch.py)")
     ap.add_argument("--pairs", default=None, help="dir of NPZ pair shards (needs --manifest + --manifest-sha)")
     ap.add_argument("--manifest", default=None, help="frozen split manifest JSON (train/val by clip)")
-    ap.add_argument("--manifest-sha", default=DEFAULT_SPLIT_SHA, help="pinned sha256 of the manifest")
+    ap.add_argument("--manifest-sha", default=DEFAULT_SPLIT_SHA, help="pinned sha256 of the manifest (default: split v2)")
     ap.add_argument("--min-free-gb", type=float, default=4.0)
     ap.add_argument("--summary", default=None, help="write the JSON summary here")
     args = ap.parse_args(argv)
@@ -223,11 +321,12 @@ def main(argv: list[str] | None = None) -> int:
     sm = None
     if args.backbone != "tiny":
         sm = build(args.backbone, weights_root=args.weights_root, rank=args.rank, seed=args.seed,
-                   min_free_gb=args.min_free_gb)
+                   min_free_gb=args.min_free_gb, lora_conv_in=args.lora_conv_in)
     print(json.dumps({"loaded": args.backbone, "rss_mb": peak_rss_mb(), "mem_avail_gb": mem_available_gb()}), flush=True)
-    s = train(backbone=args.backbone, steps=args.steps, batch=args.batch, crop=args.crop, lr=args.lr,
-              rank=args.rank, seed=args.seed, out=args.out, pairs=args.pairs, manifest=args.manifest,
-              manifest_sha=args.manifest_sha, minutes=args.minutes, smoother=sm, weights_root=args.weights_root)
+    s = train(backbone=args.backbone, steps=args.steps, batch=args.batch, accum=args.accum, crop=args.crop, lr=args.lr,
+              rank=args.rank, lora_conv_in=args.lora_conv_in, seed=args.seed, out=args.out, pairs=args.pairs,
+              manifest=args.manifest, manifest_sha=args.manifest_sha, minutes=args.minutes, smoother=sm,
+              weights_root=args.weights_root, resume=args.resume, save_every=args.save_every)
     summary = {k: v for k, v in s.items() if k != "losses"}
     summary["losses"] = [round(x, 6) for x in s["losses"]]
     print(json.dumps(summary), flush=True)

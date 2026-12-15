@@ -926,6 +926,7 @@ def main(argv=None) -> None:
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
         "width": a.width, "height": a.height, "legacy": bool(a.legacy), "far_at_cap": bool(a.far_at_cap),
         **({"bev_densify": True} if a.bev_densify else {}),
+        **({"held_out": clip.held_out} if clip.held_out else {}),
         "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
                                             "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),

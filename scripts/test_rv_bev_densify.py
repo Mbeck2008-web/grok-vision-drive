@@ -6,6 +6,7 @@ property block skips visibly without it, every hand-written example check still 
 """
 from __future__ import annotations
 
+import json
 import math
 import shutil
 import sys
@@ -910,6 +911,169 @@ def check_preview_heldout_isolation() -> None:
     print("check_preview_heldout_isolation OK")
 
 
+def check_preview_bev_contract() -> None:
+    """Preview-level contract of the BEV memory path (kills the integration mutants): bev_ids, ingest drops dynamic and held-out,
+    the --no-memory warm-up still fills the BEV memory, the appended tail == the direct densify result mapped to the origin frame,
+    neighbour padding, camera points untouched and first, t_now honoured, --held-out reaches the clip."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("preview_bev_contract", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+
+    tmp = Path(tempfile.mkdtemp(prefix="rv3dbc_"))
+    try:
+        cdir = TP.build_clip(tmp)
+        sc = json.loads((cdir / "sem_classes.json").read_text())
+        sc["classes"].update({"7": "CAR", "8": "TRUCK", "9": "TRUCK_TRAILERS"})
+        (cdir / "sem_classes.json").write_text(json.dumps(sc))
+        clip = P.Clip(cdir)
+        clip.bev_densify = True
+        road = P.road_classes(clip.sem)
+        ground, dynamic = P.bev_ids(clip)
+        assert dynamic == {7, 8, 9} and 2 in ground and 21 not in ground, (ground, dynamic)
+        HO = 3  # pillarL
+        assert P.RIG[HO] == "pillarL"
+        # --no-memory warm-up still fills the BEV memory
+        enh = P.make_enhance(clip, memory=False)
+        assert enh.memory is None
+        P.warm_memory(clip, enh, 0, 6, "all", road)
+        assert clip.bev_memory is not None and len(clip.bev_memory) > 0
+        tick = 7
+        cloud, _u = P.gather(clip, tick, "all", road)
+        assert (cloud.cam_index == HO).any(), "scene must contain pillarL points for the second-wall checks"
+        n = cloud.pts.shape[0]
+        nbr = np.arange(n * 4, dtype=np.int64).reshape(n, 4)
+        out, stats, nb = P.bev_densify_cloud(clip, tick, cloud, nbr)
+        assert stats["mem_points"] > 0, stats
+        for a_, b_ in ((out.pts[:n], cloud.pts), (out.cols[:n], cloud.cols), (out.foot[:n], cloud.foot), (out.labels[:n], cloud.labels),
+                       (out.cam_index[:n], cloud.cam_index), (nb[:n], nbr)):
+            assert np.array_equal(a_, b_), "camera points and their neighbours come first and are untouched"
+        res = DZ.densify(clip.to_world(cloud.pts, tick), cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, ground_ids=ground,
+                         dynamic_ids=dynamic, memory=clip.bev_memory, t_now=float(clip.t[tick]), agreement=False)
+        tail_w = np.concatenate([res.mem_pts, res.fill_pts])
+        assert out.pts.shape[0] == n + tail_w.shape[0] and tail_w.shape[0] > 0
+        assert np.allclose(out.pts[n:], clip.to_origin(tail_w, tick), atol=1e-6)
+        assert np.array_equal(out.cam_index[n:], np.concatenate([res.mem_source, res.fill_source]))
+        assert nb.shape == (out.pts.shape[0], 4) and np.all(nb[n:] == -1)
+        # held-out is a second wall inside bev_densify_cloud: pillarL points in the input must not change what is appended
+        keep = cloud.cam_index != HO
+        sub = F.MergedCloud(cloud.pts[keep], cloud.cols[keep], cloud.foot[keep], cloud.labels[keep], cloud.cam_index[keep], cloud.used_cams)
+        # pillarL "sees" exactly the cells memory would draw: they are only drawn when pillarL is held out
+        m = min(60, res.mem_pts.shape[0])
+        ex = F.MergedCloud(clip.to_origin(res.mem_pts[:m] + np.array([0.0, 0.0, 0.0]), tick), res.mem_cols[:m], np.full(m, 0.3),
+                           np.full(m, 2, sub.labels.dtype), np.full(m, HO, sub.cam_index.dtype), cloud.used_cams)
+        cloud = F.MergedCloud(np.concatenate([sub.pts, ex.pts]), np.concatenate([sub.cols, ex.cols]), np.concatenate([sub.foot, ex.foot]),
+                              np.concatenate([sub.labels, ex.labels]), np.concatenate([sub.cam_index, ex.cam_index]), cloud.used_cams)
+        clip.held_out = "pillarL"
+        full_o, _s, _n = P.bev_densify_cloud(clip, tick, cloud, None)
+        sub_o, _s2, _n2 = P.bev_densify_cloud(clip, tick, sub, None)
+        t_full, t_sub = full_o.pts[cloud.pts.shape[0]:], sub_o.pts[sub.pts.shape[0]:]
+        assert t_full.shape == t_sub.shape and np.array_equal(t_full, t_sub), "held-out points influenced what is drawn/filled"
+        clip.held_out = None
+        ctl_o, _s3, _n3 = P.bev_densify_cloud(clip, tick, cloud, None)
+        assert not (ctl_o.pts[cloud.pts.shape[0]:].shape == t_sub.shape and np.array_equal(ctl_o.pts[cloud.pts.shape[0]:], t_sub)), \
+            "control: with nothing held out the pillarL points must matter"
+        # held-out is a second wall inside bev_ingest
+        def ingest_state(cl, cld):
+            cl.bev_memory = DZ.BevMemory()
+            P.bev_ingest(cl, tick, cld)
+            m = cl.bev_memory
+            return len(m), m._pos.tobytes(), m._rgb.tobytes(), m._t.tobytes()
+        clip.held_out = "pillarL"
+        assert ingest_state(clip, cloud) == ingest_state(clip, sub), "held-out points entered the BEV memory"
+        clip.held_out = None
+        assert ingest_state(clip, cloud) != ingest_state(clip, sub), "control: pillarL points enter memory when not held out"
+        # dynamic-labelled points never enter memory
+        dyn = cloud.labels.copy()
+        dyn[np.arange(dyn.size) % 5 == 0] = 7
+        dcloud = F.MergedCloud(cloud.pts, cloud.cols, cloud.foot, dyn, cloud.cam_index, cloud.used_cams)
+        clip.bev_memory = DZ.BevMemory()
+        P.bev_ingest(clip, tick, dcloud)
+        assert len(clip.bev_memory) > 0 and not np.any(np.isin(clip.bev_memory._lab, [7, 8, 9]))
+        clip.bev_memory = DZ.BevMemory()
+        P.bev_ingest(clip, tick, cloud)
+        assert len(clip.bev_memory) > 0
+        # --held-out reaches the clip and the memory is skipped for it: metrics record what the run held out
+        outd = tmp / "out_ho"
+        P.main(["--clip", str(cdir), "--out", str(outd), "--start", "4", "--frames", "1", "--stills", "0", "--width", "160", "--height", "90",
+                "--bev-densify", "--held-out", "pillarL"])
+        mj = json.loads((outd / "metrics.json").read_text())
+        assert mj.get("held_out") == "pillarL" and mj.get("bev_densify") is True, mj
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("check_preview_bev_contract OK")
+
+
+
+def check_eval_cli() -> None:
+    """rv_bev_densify_eval: exit 2 on bad / locked args, exit 3 on NOT JUDGED or zero ticks (no pass/fail booleans), 0 when judged;
+    exploratory output is stamped NOT AC; the held-out camera is never in the cloud."""
+    try:
+        import cv2
+    except ImportError:
+        skip_check("eval_cli", "cv2 not installed")
+        return
+    import rv_bev_densify_eval as EV
+    import test_rv_far_preview as TP
+
+    def code_of(argv):
+        try:
+            return EV.main(argv)
+        except SystemExit as e:
+            return e.code
+
+    tmp = Path(tempfile.mkdtemp(prefix="rv3dev_"))
+    try:
+        cdir = TP.build_clip(tmp / "clip")
+        o = str(tmp / "o.json")
+        base = ["--clip", str(cdir), "--out", o]
+        assert code_of(base + ["--held-out", "nope"]) == 2
+        assert code_of(base + ["--every", "5"]) == 2 and code_of(base + ["--max-ticks", "3"]) == 2 and code_of(base + ["--warmup", "1"]) == 2
+        assert code_of(base + ["--every", "0", "--exploratory"]) == 2 and code_of(base + ["--max-ticks", "0", "--exploratory"]) == 2
+        assert code_of(base + ["--warmup", "-1", "--exploratory"]) == 2
+        assert not Path(o).exists()
+        expl = ["--exploratory", "--every", "1", "--max-ticks", "2", "--warmup", "2"]
+        assert code_of(base + expl + ["--held-out", "pillarL"]) == 0
+        j = json.loads(Path(o).read_text())["summary"]
+        assert j["verdict"] == "judged" and "NOT AC" in j["label"] and "EXPLORATORY" in j["label"] and j["locked_args"] is False
+        assert j["n"] == 2 and j["held_out"] == "pillarL" and j["warmup_ticks"] == 2 and "P4_rss" in j and "P5_time" in j
+        assert j["load_avg_start"] and j["load_avg_end"] and "densify_s_agree_med" in j and "densify_s_render_med" in j
+        # no labels (all-zero sem): NOT JUDGED -> exit 3, neutral numbers, no pass / fail booleans
+        for f in sorted(cdir.glob("raw/*_sem/*/*.png")):
+            old = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
+            cv2.imwrite(str(f), np.zeros_like(old))
+        o2 = str(tmp / "o2.json")
+        assert code_of(["--clip", str(cdir), "--out", o2] + expl + ["--held-out", "main"]) == 3
+        s2 = json.loads(Path(o2).read_text())["summary"]
+        assert s2["verdict"].startswith("NOT JUDGED") and "NOT AC" in s2["label"]
+        assert not any(k.startswith("P") and k[1:2].isdigit() for k in s2), [k for k in s2 if k.startswith("P")]
+        assert s2["rss_gb_bar"] == 3.0 and s2["densify_s_bar"] == 1.5 and s2["rss_gb"] > 0 and s2["densify_s_render_median"] >= 0
+        # zero ticks: the held-out camera has no frames at all -> exit 3, verdict says so
+        real_clip = EV.P.Clip
+
+        class NoMain(real_clip):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self.avail["main"] = []
+
+        EV.P.Clip = NoMain
+        try:
+            o3 = str(tmp / "o3.json")
+            assert code_of(["--clip", str(cdir), "--out", o3, "--exploratory", "--every", "1", "--max-ticks", "2", "--warmup", "0",
+                            "--held-out", "main"]) == 3
+        finally:
+            EV.P.Clip = real_clip
+        s3 = json.loads(Path(o3).read_text())["summary"]
+        assert s3["n"] == 0 and s3["verdict"] == "NOT JUDGED: zero ticks" and not any(k.startswith("P") and k[1:2].isdigit() for k in s3)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("check_eval_cli OK")
+
+
+
 def check_preview_render_path() -> None:
     """Render path does not pay for agreement stats; fills / memory points are appended after the camera points."""
     try:
@@ -1202,7 +1366,7 @@ CHECKS = [check_tags_and_cam_count, check_small_holes_filled_edges_not_grown, ch
           check_key_codec, check_in_sorted_and_mode, check_cell_stats_exact, check_fill_rules_exact, check_cap_edge_direction,
           check_agreement_reference, check_memory_input, check_more_guards, check_bevmemory_ingest_api,
           check_memory_fill_basic, check_memory_precedence_and_age, check_memory_dynamic_rule, check_agreement_tie_order,
-          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path]
+          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli]
 
 
 def main() -> None:

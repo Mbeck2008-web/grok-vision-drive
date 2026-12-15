@@ -310,6 +310,231 @@ def test_seed_determinism_and_accum_scaling() -> None:
         assert all(torch.allclose(sa[k], sb[k], atol=1e-6, rtol=1e-5) for k in sa)
 
 
+# ------------------------------------------------------------------ CHANGE 7:52 (Michael): 3D conditioning + strict default
+# Spec (gvd_rv_diffusion_2026-12-15.md, CHANGE 7:52): diffusion is conditioned on 3D info (per-pixel depth from the
+# fused render + a BEV crop aligned to the render) through extra conv_in channels that start at zero, and may only
+# change true holes: strict=True is the default, every px that is not a hole is hard-copied from rv.
+# Hole = tri UNKNOWN (no observation, no memory). MEMORY counts as valid evidence and is copied too.
+def _tiny_geo(seed: int = 0, perturb: bool = True, geo: bool = True):
+    import torch
+    from gvd.rv_diffuse.model import RVSmoother, TinyBackbone
+    m = RVSmoother(TinyBackbone(seed=seed), seed=seed)
+    m.enable_condition(geo=geo)
+    if perturb:  # give the rv+valid side conv weight so the model visibly edits pixels
+        with torch.no_grad():
+            w = m.backbone.unet["conv_in"].lora_cond.weight
+            g = torch.Generator().manual_seed(seed)
+            w[:, :5].copy_(torch.randn(w[:, :5].shape, generator=g) * 0.05)
+    return m
+
+
+def _mask_099(rng: np.random.Generator, h: int, w: int, tri_state: bool) -> np.ndarray:
+    """valid fraction 0.99: 1 % holes (a few blobs + scattered px); tri_state also marks ~60 % MEMORY."""
+    hole = rng.random((h, w)) < 0.005
+    for _ in range(2):
+        y, x = int(rng.integers(0, h)), int(rng.integers(0, w))
+        hole[max(0, y - 2):y + 2, max(0, x - 2):x + 2] = True
+    if not tri_state:
+        return (~hole).astype(np.uint8)
+    tri = np.where(rng.random((h, w)) < 0.6, 1, 2).astype(np.uint8)
+    tri[hole] = 0
+    return tri
+
+
+def _geo_inputs(rng: np.random.Generator, h: int, w: int):
+    depth = rng.uniform(0.3, 250.0, (h, w)).astype(np.float32)
+    depth[rng.random((h, w)) < 0.1] = 0.0
+    bev = np.concatenate([rng.uniform(-1, 3, (h, w, 1)), rng.uniform(0, 255, (h, w, 3))], -1).astype(np.float32)
+    bev[rng.random((h, w)) < 0.1, 0] = np.nan
+    return depth, bev
+
+
+def test_guard_repro_valid_099_no_valid_px_changes_by_default() -> None:
+    """Repro of the zero-shot smear (/workspace/rv_shots: ~90 % of each frame changed at valid 0.99): with the
+    default call, the fraction of non-hole px that change must be exactly 0 (binary and tri-state masks)."""
+    from gvd.rv_diffuse import UNKNOWN
+    m = _tiny_geo(5)
+    rng = np.random.default_rng(0)
+    for h, w in ((64, 64), (48, 80), (37, 53)):
+        rv = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        for tri_state in (False, True):
+            mask = _mask_099(rng, h, w, tri_state)
+            keep = (mask == 1) if not tri_state else (mask != UNKNOWN)
+            out = m.smooth(rv, mask, steps=1, binary_mask=not tri_state)
+            changed = float((out[keep] != rv[keep]).any(-1).mean())
+            assert changed == 0.0, (h, w, tri_state, changed)
+            assert (out[~keep] != rv[~keep]).any()                    # holes are still the model's to fill
+            depth, bev = _geo_inputs(rng, h, w)
+            og = m.smooth(rv, mask, steps=2, binary_mask=not tri_state, depth=depth, bev=bev)
+            assert np.array_equal(og[keep], rv[keep])
+
+
+def test_guard_repro_tracer_pair_memory_dominant() -> None:
+    """Tracer-format pair like clip015 (layer mostly memory=3, binary valid 0.99): the realistic smear case.
+    Default smooth on the pair's tri-state must leave every observed / memory px bit-exact."""
+    from gvd.rv_diffuse import UNKNOWN
+    from gvd.rv_diffuse.data import validate_pair
+    rng = np.random.default_rng(1)
+    h, w = 64, 64
+    layer = np.full((h, w), 3, np.uint8)
+    layer[rng.random((h, w)) < 0.08] = 1
+    layer[:4, :] = 4
+    holes = rng.random((h, w)) < 0.01
+    layer[holes] = 0
+    valid = (layer != 0).astype(np.uint8)
+    q = validate_pair({"rv": rng.integers(0, 256, (h, w, 3), dtype=np.uint8), "valid": valid,
+                       "target": rng.integers(0, 256, (h, w, 3), dtype=np.uint8), "layer": layer,
+                       "meta": json.dumps({"clip": "c", "t": 0, "cam": "pillarL"})})
+    assert valid.mean() >= 0.98
+    m = _tiny_geo(6)
+    out = m.smooth(q["rv"], q["tri"], steps=1)
+    keep = q["tri"] != UNKNOWN
+    assert keep.mean() > 0.9
+    assert float((out[keep] != q["rv"][keep]).any(-1).mean()) == 0.0
+    import inspect as _i
+    from gvd.rv_diffuse.model import RVSmoother
+    assert _i.signature(RVSmoother.smooth).parameters["strict"].default is True
+
+
+def test_strict_false_is_explicit_opt_in_and_legacy() -> None:
+    """strict=False keeps the #361 low-band mode (VALID block means locked, MEMORY/UNKNOWN free) as opt-in only."""
+    from gvd.rv_diffuse.consistency import block_deviation
+    m = _tiny_geo(7)
+    p = synth_pair(41, 48, 64)
+    vm = p["valid"] == VALID
+    lo = m.smooth(p["rv"], p["valid"], steps=1, strict=False)
+    assert block_deviation(lo, p["rv"], vm) <= LOWBAND_BOUND
+    assert not np.array_equal(lo, m.smooth(p["rv"], p["valid"], steps=1))
+
+
+def test_geo_planes_spec() -> None:
+    from gvd.rv_diffuse.geometry import DEPTH_MAX, DEPTH_MIN, GEO_CHANNELS, geo_planes
+    assert GEO_CHANNELS == 7
+    h, w = 3, 4
+    z = geo_planes(None, None, (h, w))
+    assert z.shape == (h, w, 7) and z.dtype == np.float32 and not z.any()      # no 3D info -> all zero
+    d = np.array([[0.0, -1.0, np.nan, np.inf], [DEPTH_MIN, 1.0, 10.0, DEPTH_MAX],
+                  [0.1, 50.0, 1000.0, 2.0]], np.float32)
+    g = geo_planes(d, None, (h, w))
+    assert np.isfinite(g).all()
+    assert g[0, :, 0].tolist() == [0, 0, 0, 0] and g[0, :, 1].tolist() == [0, 0, 0, 0]  # invalid depth -> 0, flag 0
+    assert g[1:, :, 1].min() == 1.0
+    assert g[1, 0, 0] == 0.0 and abs(g[1, 3, 0] - 1.0) < 1e-6                  # log depth: DEPTH_MIN -> 0, MAX -> 1
+    assert g[1, 1, 0] < g[1, 2, 0] and g[2, 0, 0] == 0.0 and g[2, 2, 0] == 1.0  # monotonic, clipped
+    assert not g[..., 2:].any()
+    bev = np.zeros((h, w, 4), np.float32)
+    bev[..., 0] = [[-8, -2, 0, 2], [8, 0, 0, 0], [np.nan, 0, 0, 0]]
+    bev[..., 1:] = 255.0
+    bev[0, 0, 1:] = 0.0
+    g = geo_planes(None, bev, (h, w))
+    assert g[0, :4, 2].tolist() == [-1.0, -0.5, 0.0, 0.5] and g[1, 0, 2] == 1.0      # height / 4 m, clipped
+    assert g[0, 0, 3:6].tolist() == [-1.0, -1.0, -1.0] and g[0, 1, 3] == 1.0       # rgb -> [-1, 1]
+    assert not g[2, 0, 2:].any() and g[2, 0, 6] == 0.0 and g[0, 0, 6] == 1.0       # NaN height -> invalid, all 0
+    _raises(ValueError, geo_planes, np.zeros((2, 2), np.float32), None, (h, w))
+    _raises(ValueError, geo_planes, None, np.zeros((h, w, 3), np.float32), (h, w))
+
+
+def test_sample_bev_aligns_bev_grid_to_render() -> None:
+    from gvd.rv_diffuse.geometry import sample_bev
+    hgt = np.array([[0.0, 1.0], [2.0, np.nan]], np.float32)               # rows = y cells, cols = x cells
+    rgb = np.array([[[10, 0, 0], [20, 0, 0]], [[30, 0, 0], [40, 0, 0]]], np.uint8)
+    xy = np.array([[[0.2, 0.2], [1.7, 0.1], [0.5, 1.5]],
+                   [[1.5, 1.5], [-0.1, 0.0], [np.nan, 0.0]]], np.float32)   # per-render-px world (x, y) metres
+    b = sample_bev(hgt, rgb, xy, origin_xy=(0.0, 0.0), res_m=1.0)
+    assert b.shape == (2, 3, 4) and b.dtype == np.float32
+    assert b[0, 0].tolist() == [0.0, 10.0, 0.0, 0.0] and b[0, 1].tolist() == [1.0, 20.0, 0.0, 0.0]
+    assert b[0, 2].tolist() == [2.0, 30.0, 0.0, 0.0]
+    assert np.isnan(b[1, 0, 0]) and np.isnan(b[1, 1, 0]) and np.isnan(b[1, 2, 0])   # NaN cell / outside / no point
+    assert not b[1, :, 1:].any()
+
+
+def test_geo_channels_zero_init_step0_equals_unconditioned_exactly() -> None:
+    """Extra depth+BEV conv_in channels start at zero: output with 3D inputs == the model without them, bit-exact;
+    and they are live (non-zero weight changes the output; they train)."""
+    import torch
+    from gvd.rv_diffuse.geometry import GEO_CHANNELS
+    old = _tiny_geo(8, geo=False)                                          # #361 conditioning (rv + valid)
+    new = _tiny_geo(8, geo=True)
+    lc_old, lc_new = old.backbone.unet["conv_in"].lora_cond, new.backbone.unet["conv_in"].lora_cond
+    assert lc_new.in_channels == lc_old.in_channels + GEO_CHANNELS
+    assert torch.equal(lc_new.weight[:, :lc_old.in_channels], lc_old.weight)
+    assert not lc_new.weight[:, lc_old.in_channels:].any()
+    rng = np.random.default_rng(3)
+    p = synth_pair(12, 40, 56)
+    depth, bev = _geo_inputs(rng, 40, 56)
+    for k in (1, 2, 4):
+        a = old.generate(p["rv"], p["valid"], k, 0)
+        b = new.generate(p["rv"], p["valid"], k, 0, depth=depth, bev=bev)
+        assert np.array_equal(a, b), k
+        assert np.array_equal(old.smooth(p["rv"], p["valid"], steps=k),
+                              new.smooth(p["rv"], p["valid"], steps=k, depth=depth, bev=bev))
+    bare = _tiny_geo(8, perturb=False, geo=False)
+    from gvd.rv_diffuse.model import RVSmoother, TinyBackbone
+    plain = RVSmoother(TinyBackbone(seed=8), seed=8)                       # no conditioning at all
+    nz = _tiny_geo(8, perturb=False, geo=True)
+    assert np.array_equal(plain.generate(p["rv"], p["valid"], 2, 0),
+                          nz.generate(p["rv"], p["valid"], 2, 0, depth=depth, bev=bev))
+    assert np.array_equal(bare.generate(p["rv"], p["valid"], 2, 0), plain.generate(p["rv"], p["valid"], 2, 0))
+    with torch.no_grad():
+        lc_new.weight[:, lc_old.in_channels:].fill_(0.05)
+    assert not np.array_equal(new.generate(p["rv"], p["valid"], 1, 0, depth=depth, bev=bev),
+                              new.generate(p["rv"], p["valid"], 1, 0))      # depth/BEV actually reach the UNet
+
+
+def test_pairs_carry_depth_and_bev_and_training_uses_them() -> None:
+    import torch
+    from gvd.rv_diffuse.data import PairStream, crop_pair, iter_pairs, load_split_manifest, validate_pair
+    from gvd.rv_diffuse.geometry import GEO_CHANNELS
+    from gvd.rv_diffuse.train import batch_tensors, build, train
+    sp = synth_pair(3, 64, 64)
+    assert sp["depth"].shape == (64, 64) and sp["depth"].dtype == np.float32
+    assert sp["bev"].shape == (64, 64, 4) and sp["bev"].dtype == np.float32
+    a, b = synth_pair(3, 64, 64), synth_pair(3, 64, 64)
+    assert np.array_equal(a["rv"], b["rv"]) and np.array_equal(a["depth"], b["depth"])
+    meta = json.dumps(sp["meta"])
+    _raises(ValueError, validate_pair, {**sp, "meta": meta, "depth": sp["depth"][:-1]})
+    _raises(ValueError, validate_pair, {**sp, "meta": meta, "bev": sp["bev"][..., :3]})
+    _raises(ValueError, validate_pair, {**sp, "meta": meta, "depth": sp["depth"].astype(np.uint8)})
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / "pairs"
+        (d / "train").mkdir(parents=True)
+        for i in range(2):
+            q = synth_pair(50 + i, 64, 64)
+            save_pair(d / "train" / f"c1__a__{i}.npz", q["rv"], q["valid"], q["target"], {"clip": "c1", "t": i, "cam": "a"},
+                      depth=q["depth"], bev=q["bev"])
+        (rd,) = list(iter_pairs(d / "train" / "c1__a__0.npz"))
+        assert np.array_equal(rd["depth"], synth_pair(50, 64, 64)["depth"], equal_nan=True)
+        assert np.array_equal(rd["bev"], synth_pair(50, 64, 64)["bev"], equal_nan=True)
+        c = crop_pair(np.random.default_rng(0), rd, 32)
+        assert c["depth"].shape == (32, 32) and c["bev"].shape == (32, 32, 4)
+        man = Path(td) / "split.json"
+        man.write_text(json.dumps({"train": ["c1"], "val": []}))
+        sha = hashlib.sha256(man.read_bytes()).hexdigest()
+        s = PairStream(d, load_split_manifest(man, sha), "train").sample(np.random.default_rng(1), 32)
+        assert "depth" in s and "bev" in s
+        sm = build("tiny", rank=4, seed=0)
+        lc = sm.backbone.unet["conv_in"].lora_cond
+        assert lc.weight.requires_grad and lc.in_channels == 5 + GEO_CHANNELS
+        geo0 = lc.weight[:, 5:].detach().clone()
+        r = train(smoother=sm, backbone="tiny", rank=4, pairs=str(d), manifest=str(man), manifest_sha=sha, steps=2,
+                  crop=64, lr=1e-2, seed=0, log_every=0, out=Path(td) / "ck")
+        assert not torch.equal(geo0, lc.weight[:, 5:].detach())            # the 3D channels learn
+        from gvd.rv_diffuse.lora_io import load_lora_file
+        _, md = load_lora_file(r["ckpt"])
+        assert md.get("geo_channels") == str(GEO_CHANNELS)
+    nogeo = [{k: v for k, v in sp.items() if k not in ("depth", "bev")}]
+    assert len(batch_tensors(sm, nogeo)) == 5 and not batch_tensors(sm, nogeo)[4].any()   # real pairs w/o 3D: zeros
+
+
+def test_bev_never_reaches_driving_code() -> None:
+    """BEV/RV conditioning is review only: nothing outside gvd/rv_diffuse (and its tests) imports it."""
+    import subprocess
+    out = subprocess.run(["git", "grep", "-l", "-E", r"rv_diffuse(\.| import)"], cwd=ROOT, capture_output=True, text=True)
+    users = {f for f in out.stdout.split() if not (f.startswith("gvd/rv_diffuse/") or f.startswith("scripts/test_rv_diffuse")
+                                                   or f.startswith("scripts/rv_diffuse") or f.startswith("docs/"))}
+    assert users <= {"gvd/__init__.py"}, sorted(users)
+
+
 TORCH_TESTS = [
     test_loss_decreases_20_steps_on_2_synthetic_pairs,
     test_only_adapters_train_and_defaults,
@@ -321,11 +546,25 @@ TORCH_TESTS = [
     test_lowband_guard_survives_training,
     test_each_step_and_micro_batch_draws_new_crops,
     test_seed_determinism_and_accum_scaling,
+    test_guard_repro_valid_099_no_valid_px_changes_by_default,
+    test_guard_repro_tracer_pair_memory_dominant,
+    test_strict_false_is_explicit_opt_in_and_legacy,
+    test_geo_channels_zero_init_step0_equals_unconditioned_exactly,
+    test_pairs_carry_depth_and_bev_and_training_uses_them,
+]
+NUMPY_TESTS = [
+    test_geo_planes_spec,
+    test_sample_bev_aligns_bev_grid_to_render,
+    test_bev_never_reaches_driving_code,
 ]
 
 
 def main() -> int:
     ran = skipped = 0
+    for fn in NUMPY_TESTS:
+        fn()
+        ran += 1
+        print(f"PASS {fn.__name__}", flush=True)
     for fn in TORCH_TESTS:
         if not HAVE_TORCH:
             skip_check(fn.__name__, "torch is not installed")
@@ -334,7 +573,7 @@ def main() -> int:
         fn()
         ran += 1
         print(f"PASS {fn.__name__}", flush=True)
-    print(f"[test_rv_diffuse_lora] {ran} passed, {skipped} skipped, of {len(TORCH_TESTS)}")
+    print(f"[test_rv_diffuse_lora] {ran} passed, {skipped} skipped, of {len(TORCH_TESTS) + len(NUMPY_TESTS)}")
     return 0
 
 

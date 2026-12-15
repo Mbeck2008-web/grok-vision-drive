@@ -454,34 +454,37 @@ def _ident(q):
     return np.asarray(q, np.float64)
 
 
-def _cond(cam, cur, mem=None, t_now=None, dyn=(5,), stats=None):
+def _cond(cam, cur, mem=None, t_now=None, dyn=(5,), stats=None, off=(0.0, 0.0, 0.0)):
+    """off != 0: the world frame is the ego frame shifted by off (so to_world / to_origin are not the identity)."""
     from python.viz import rv_diff_cond as C
 
     p, c, f, lab, src = cur
-    return C.conditioning_from_cloud(p, c, f, lab, src, cam, to_world=_ident, to_origin=_ident, ground_ids={2}, dynamic_ids=set(dyn),
+    o = np.asarray(off, np.float64)
+    return C.conditioning_from_cloud(p, c, f, lab, src, cam, to_world=lambda q: np.asarray(q, np.float64) + o,
+                                     to_origin=lambda q: np.asarray(q, np.float64) - o, ground_ids={2}, dynamic_ids=set(dyn),
                                      stats=stats, memory=mem, t_now=t_now)
 
 
-def _mem_with(ticks, dyn=(5,)):
+def _mem_with(ticks, dyn=(5,), off=(0.0, 0.0, 0.0)):
     from python.viz import rv_bev_densify as DZ
 
     mem = DZ.BevMemory()
     for (p, c, f, lab, src), t in ticks:
-        mem.ingest(p, c, lab, src, t, dynamic_ids=set(dyn))
+        mem.ingest(p + np.asarray(off, np.float64), c, lab, src, t, dynamic_ids=set(dyn))
     return mem
 
 
-def check_memory_coverage_and_planar() -> None:
+def check_memory_coverage_and_planar(off=(0.0, 0.0, 0.0)) -> None:
     from python.viz import rv_diff_cond as C
 
     cam = _cam(w=64, h=64, fx=60.0, fy=60.0)
     wall, wl = _wall()
     far = np.array([[30.0, 40.0, 1.0]])  # something the camera sees now elsewhere, so the BEV grid is non-empty
     cur = _cloud(far, np.zeros(1, np.int32), src=1)
-    mem = _mem_with([(_cloud(wall, wl), 0.0)])
-    d_off, _ = _cond(cam, cur)
+    mem = _mem_with([(_cloud(wall, wl), 0.0)], off=off)
+    d_off, _ = _cond(cam, cur, off=off)
     st: dict = {}
-    d_on, bev_on = _cond(cam, cur, mem, 1.0, stats=st)
+    d_on, bev_on = _cond(cam, cur, mem, 1.0, stats=st, off=off)
     ok_off, ok_on = d_off > 0, d_on > 0
     assert ok_off.sum() <= 1 and ok_on.sum() > 300, (int(ok_off.sum()), int(ok_on.sum()))  # C8: memory-only coverage
     assert st["px_mem"] + st["px_fill"] + st["px_cam"] + st["px_none"] == 64 * 64, st
@@ -495,6 +498,11 @@ def check_memory_coverage_and_planar() -> None:
     # the BEV lookup also sees the remembered cells (height = cell top in the ego frame, colour = the memory colour)
     hb = bev_on[ok_on & (d_off == 0)]
     assert np.isfinite(hb[:, 0]).mean() > 0.9 and np.allclose(hb[np.isfinite(hb[:, 0]), 1:], [10, 200, 30]), hb[:3]
+    hh = hb[np.isfinite(hb[:, 0]), 0]  # the wall is 0..3 m high in the ego frame: cell top = its highest remembered voxel (~2.8-3.0 m)
+    assert hh.min() >= 2.7 and hh.max() <= 3.0 + 1e-3, (hh.min(), hh.max())
+    if tuple(off) != (0.0, 0.0, 0.0):
+        print(f"C8/C9 with the world frame shifted by {tuple(off)}: memory depth / BEV height / colour in the ego frame OK")
+        return
     # C9b: nearest_depth over the layers == one z-buffer over every point (what the flag-off path does for camera + fill)
     rng = np.random.default_rng(3)
     pts = np.concatenate([rng.uniform([-3, 5, 0], [3, 30, 3], (400, 3)) for _ in range(3)])
@@ -503,6 +511,10 @@ def check_memory_coverage_and_planar() -> None:
     zs = [C.zbuffer_depth(pts[k * 400:(k + 1) * 400], ft[k * 400:(k + 1) * 400], cam) for k in range(3)]
     dn, srcix = C.nearest_depth(*zs)
     assert np.array_equal(dn, z_all) and np.array_equal(srcix >= 0, z_all > 0), "layered nearest != single z-buffer"
+    tie = np.array([[0.0, 5.0, 7.0]], np.float32)
+    dt, st_ = C.nearest_depth(tie, np.array([[3.0, 5.0, 0.0]], np.float32), tie)
+    assert dt.tolist() == [[3.0, 5.0, 7.0]] and st_.tolist() == [[1, 0, 0]], (dt, st_)  # nearest wins; an exact tie -> the first layer; 0 = none
+    assert C.nearest_depth(np.zeros((1, 2), np.float32))[1].tolist() == [[-1, -1]]
     print(f"C8 coverage: wall px off={int(ok_off.sum())} on={int(ok_on.sum())} (trace mem={st['px_mem']} none={st['px_none']}); "
           f"C9 planar z: memory px read 12 m (ray up to {ray.max():.1f} m), layered == single z-buffer OK")
 
@@ -552,6 +564,41 @@ def check_memory_dynamic() -> None:
     d3, _ = _cond(cam, far, mem3, 1.0)
     assert (d3 > 0).sum() < (d_clean > 0).sum(), "voxels in the 3x3 of a later-seen car must be erased from memory"
     print(f"C10 dynamic: car never remembered ({int((d_clean > 0).sum()) - int((d > 0).sum())} px withheld around it), nothing drawn in the 3x3 of a car cell now / earlier OK")
+
+
+def check_memory_dynamic_detectors() -> None:
+    """The M4 audit counters are not vacuous: a crafted densify result with a car-labelled memory point / a memory point in the 3x3
+    of a car cell makes them count."""
+    from dataclasses import replace
+
+    from python.viz import rv_bev_densify as DZ
+
+    cam = _cam(w=64, h=64, fx=60.0, fy=60.0)
+    wall, wl = _wall()
+    car_box, _ = _wall(y=12.0, x0=-0.4, x1=0.4, z0=0.6, z1=1.4)
+    now = _cloud(car_box, np.full(car_box.shape[0], 5, np.int32), src=1)
+    mem = _mem_with([(_cloud(wall, wl), 0.0)])
+    orig = DZ.densify
+
+    def bad(*a, **k):
+        r = orig(*a, **k)
+        extra = np.array([[0.0, 12.0, 1.0], [3.0, 12.0, 1.0]])  # one inside the car's 3x3 columns, one outside
+        return replace(r, mem_pts=np.concatenate([r.mem_pts, extra]), mem_cols=np.concatenate([r.mem_cols, np.full((2, 3), 9, np.uint8)]),
+                       mem_foot=np.concatenate([r.mem_foot, np.full(2, 0.2)]), mem_labels=np.concatenate([r.mem_labels, np.array([5, 0], np.int32)]))
+
+    DZ.densify = bad
+    try:
+        st: dict = {}
+        _cond(cam, now, mem, 1.0, stats=st)
+    finally:
+        DZ.densify = orig
+    assert st["mem_dynamic_label_pts"] == 1 and st["mem_in_dynamic_3x3_pts"] == 1, st
+    assert st["mem_voxels_dynamic"] == 0, st
+    mem._lab[0] = 5  # a car voxel sitting in the memory itself is counted too
+    st2: dict = {}
+    _cond(cam, now, mem, 1.0, stats=st2)
+    assert st2["mem_voxels_dynamic"] == 1, st2
+    print("C10b M4 audit counters count a crafted violation (car label, 3x3 cell, car voxel in memory) and are 0 otherwise OK")
 
 
 GOLDEN_FLAGOFF = {  # sha256[:16] of the packed arrays, taken from the d82cd04 code (logs/rv_cond/golden_flagoff_d82cd04.json)
@@ -636,6 +683,39 @@ def check_memory_held_out(tmp: Path) -> None:
           "warm-up leak raises; gather cache pure + pruned OK")
 
 
+def check_memory_age_and_cars(tmp: Path) -> None:
+    import rv_far_preview as P
+    from python.viz import rv_diff_cond as C
+
+    # (a) the 10 s age cap is applied with the recorded tick times: stretching the clock x5 (2.5 s / tick) ages ticks 0..3 out at row 8
+    clip_dir = _synth_clip(tmp / "age")
+    _, i_norm = C.export_pair(P, P.Clip(clip_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12)
+    clip = P.Clip(clip_dir)
+    clip.t = clip.t * 5.0
+    _, i_str = C.export_pair(P, clip, 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12)
+    assert i_str["mem_voxels"] < i_norm["mem_voxels"] and i_str["mem_points"] < i_norm["mem_points"], (i_norm, i_str)
+    # (b) cars: a car-labelled block in the source cams at every row is never stored (through the export path, warm-up ticks included)
+    clip_dir = _synth_clip(tmp / "car")
+    cj = json.loads((clip_dir / "sem_classes.json").read_text())
+    cj["classes"]["5"] = "CAR"
+    (clip_dir / "sem_classes.json").write_text(json.dumps(cj))
+    for cid in ("narrow", "main", "wide"):
+        for f in sorted((clip_dir / "raw").glob(f"{cid}_sem/*/*.png")):
+            a = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
+            a[5:9, 10:50] = 5
+            assert cv2.imwrite(str(f), a)
+    clip = P.Clip(clip_dir)
+    assert clip.sem.get("CAR") == 5
+    with C.held_out(P, "pillarL"):
+        cl, _ = P.gather(clip, 5, "all", P.road_classes(clip.sem))
+    assert (cl.labels == 5).sum() > 15, "vacuous: the fixture must put car-labelled points in the cloud"
+    _, i_car = C.export_pair(P, clip, 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12)
+    assert i_car["mem_voxels_dynamic"] == 0 and i_car["mem_dynamic_label_pts"] == 0 and i_car["mem_in_dynamic_3x3_pts"] == 0, i_car
+    assert i_car["mem_voxels"] > 0
+    print(f"C12b memory: 10 s age cap uses the recorded clock (voxels {i_norm['mem_voxels']} -> {i_str['mem_voxels']} at x5); "
+          f"car-labelled points ({int((cl.labels == 5).sum())} per tick) never reach memory through the export path OK")
+
+
 def check_cli_memory(tmp0: Path) -> None:
     tmp = tmp0 / "climem"  # own pairs dir: check_cli leaves a misplaced pair in tmp / "pairs"
     tmp.mkdir()
@@ -680,13 +760,16 @@ def main() -> None:
     check_depth_alignment()
     check_bev_alignment()
     check_memory_coverage_and_planar()
+    check_memory_coverage_and_planar((100.0, -37.0, 5.0))
     check_memory_dynamic()
+    check_memory_dynamic_detectors()
     tmp = Path(tempfile.mkdtemp(prefix="rv_cond_"))
     try:
         check_held_out(tmp)
         check_cli(tmp)
         check_flag_off_identity(tmp)
         check_memory_held_out(tmp)
+        check_memory_age_and_cars(tmp)
         check_cli_memory(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

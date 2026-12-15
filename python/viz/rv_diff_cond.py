@@ -220,6 +220,7 @@ def conditioning_from_cloud(pts, cols, foot, labels, source, cam: CameraPose, *,
         extra = {"px_mem": int((src == 0).sum()), "px_fill": int((src == 1).sum()), "px_cam": int((src == 2).sum()),
                  "px_none": int((src < 0).sum()), "mem_points": int(res.mem_pts.shape[0]), "mem_voxels": int(len(memory)),
                  "mem_cells_drawn": int(np.unique(mk).size),
+                 "mem_voxels_dynamic": int(np.isin(memory._lab, dyn).sum()),  # M4: must be 0 (car voxels are never stored)
                  "mem_dynamic_label_pts": int(np.isin(res.mem_labels, dyn).sum()),  # M4: must be 0
                  "mem_in_dynamic_3x3_pts": int(np.isin(mk, blocked).sum())}  # M4: must be 0
     bev = sample_bev(depth, cam, table, cell_m, to_world=to_world, to_origin=to_origin)

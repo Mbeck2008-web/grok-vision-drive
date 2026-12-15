@@ -177,3 +177,19 @@ rerun log is logs/c017/loaddiff_commit_s.log. If it does not reproduce, I keep c
 
 ### B5. Amendment 2 order claim
 Amendment 2 said it was written before the checker/test were run. It shares commit 6a4a185 with the checker, and logs/c017/warp_check_clip015.log (09:44:27) is 28 s older than that commit. The claim is withdrawn: the order is not verifiable from git.
+
+---
+
+## Amendment 4b — 2026-12-15 10:2x AM CST (folds in the GVD ruling; committed before the seeds below were run; supersedes B3 above)
+
+GVD ruling, 10:22 AM CT: /workspace/shared-cache/handoffs/c017_sim_stamp_7258b11.md, section "GVD ruling (10:22 AM CT, Dec 15) — AC3 narrowing and stamped-share floor (#367)". Quoted:
+- "AC3 narrowing ACCEPTED, with conditions. <=0.02 s holds on every RESOLVED frame (100%, not a percentile) across >=5 preregistered stub seeds."
+- "Wide (unresolved) frames have to be honest: each one carries a declared uncertainty, and the true error on the stub has to be <= that declared bound on 100% of fallback frames across all seeds. A fallback that under-declares is a FAIL."
+- "The 0.90 stamped-share floor is NOT an offline pass/fail (it's fit to one seed, 29/32). Offline, report the share per seed. The floor becomes a prereg NOT JUDGED row (exit 3), judged on the first stamped IQU45 recording at >=0.90, alongside the <=0.50 warp row."
+
+The ruling names no seed list; fixed here, before any run: seeds 1,2,3,4,5,6,7,8 (8 seeds), 40 polls each, for every placement case (P1, P2s narrow, P2e narrow, P2s wide, P2e wide) with the stub's fresh-State/fresh-frame assumption declared (ages 0).
+- AC3a: every frame the loader RESOLVES (sim_how read/repeat, usable) has pose error <= 0.02 s-equivalent: 100% over all 8 seeds x 5 cases.
+- AC3b: every frame after row 1 that is NOT resolved must still carry sim_est and a finite sim_unc_s (how "wide"), and its true error (pose at sim_est vs truth) <= sim_unc_s + 0.001 s: 100% over all seeds x cases. A frame with how "none" after row 1 counts as an under-declaring fallback = FAIL.
+- Stamped share (resolved / frames) is printed per seed and case. It is report-only offline. The offline 0.90 assertion is removed. The 0.90 floor (and the usable-share gate in the W1 checker stays >= 0.5 as the coverage gate; the 0.90 floor is a separate live row) is a NOT JUDGED row: scripts/c017_clip015_check.py-style exit 3 until the first stamped IQU45 recording; judged there at >= 0.90 next to the warp row (<=0.50).
+- The single-seed (15) results quoted before this ruling (resolved max 0.0094 / 0.0102 on the narrow cases, coverage 29/32 = 0.906) were measured BEFORE the ruling and before these seeds; they are not evidence for AC3 under the new wording.
+- The stale-State/render-lag cases of B1 run on P1 with seeds 1..5, 40 polls.

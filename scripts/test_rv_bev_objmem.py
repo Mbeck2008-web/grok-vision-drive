@@ -382,7 +382,7 @@ def check_o8_geometry() -> None:
           f"{int(behind.sum())} px behind a wall carry the car OK")
 
 
-RENDER_PIN_REF = ROOT / "scripts" / "rv_render_pin_ref.npz"  # committed reference recorded from base 938903c (3.2 KB)
+RENDER_PIN_REF = ROOT / "scripts" / "rv_render_pin_ref.npz"  # committed reference recorded from base 938903c (5.3 KB)
 RENDER_PIN_TILE_TOL = 8  # levels; host difference of the 6 x 8 block means measured <= 7 (box numpy 2.5.4 / cv2 5.0.0 vs CI numpy 2.5.5 / cv2 5.1.0)
 RENDER_PIN_LAYER_TOL = 3.0  # levels; per-layer mean colour: host difference measured <= 2.2, small colour / shift / shadow changes move it by 3.2-4.1
 RENDER_PIN_TILES = (6, 8)

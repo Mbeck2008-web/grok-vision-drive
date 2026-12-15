@@ -123,6 +123,10 @@ def h3_failures():
     check("H3 smooth raises: raw object returned every frame", all(o is rv for o in outs))
     check("H3 smooth raises: one log line, no retries", len(log.lines) == 1 and fk.calls == 1, f"{len(log.lines)} lines, {fk.calls} calls")
     check("H3 stats say failed", h.stats["failed"] is True and h.stats["applied"] == 0)
+    h, log, _ = hook(Fake("copy"))
+    h._fail("a")
+    h._fail("b")
+    check("H3 _fail itself logs once however often it is called", len(log.lines) == 1)
 
 
 def h4_budget():
@@ -392,7 +396,7 @@ def h1_c1_render():
         orig = HK.make_hook
         HK.make_hook = lambda mode, **kw: HK.SmoothHook(mode, loader=lambda: Fake("paint"), **kw)
         try:
-            out_on = run_main("on", ["--rv-smooth", "sdxs", "--rv-smooth-steps", "2", "--rv-smooth-budget-s", "30"])
+            out_on = run_main("on", ["--rv-smooth", "sdxs", "--rv-smooth-steps", "2", "--rv-smooth-budget-s", "30", "--rv-smooth-weights", "/x/w"])
         finally:
             HK.make_hook = orig
         import json
@@ -402,10 +406,19 @@ def h1_c1_render():
         on_bytes = [p.read_bytes() for p in pngs]
         painted = float(np.all(cv2.imread(str(pngs[0])) == (70, 60, 50), axis=2).mean())  # BGR of the fake's (50, 60, 70)
         check("C2 main(--rv-smooth sdxs): every frame went through the hook, steps/budget recorded",
-              mj.get("rv_smooth", {}).get("applied") == len(pngs) and mj["rv_smooth"]["steps"] == 2 and mj["rv_smooth"]["budget_s"] == 30.0, str(mj.get("rv_smooth")))
+              mj.get("rv_smooth", {}).get("applied") == len(pngs) and mj["rv_smooth"]["steps"] == 2 and mj["rv_smooth"]["budget_s"] == 30.0 and mj["rv_smooth"]["weights"] == "/x/w", str(mj.get("rv_smooth")))
         check("C2 main: written frames carry the smoother output (differ from flag off, painted px present; VALID px kept raw by the guard)",
               on_bytes != frames["off"] and painted > 0.0 and mj["rv_smooth"]["guard_applied"] == len(pngs), f"painted {painted:.3f}")
         check("C2 main: per-frame metrics carry rv_smooth status", all(f.get("rv_smooth", {}).get("status", "").startswith("applied") for f in mj["frames"]))
+        HK.make_hook = lambda mode, **kw: HK.SmoothHook(mode, loader=lambda: Fake("paint"), **kw)
+        try:
+            out_b = run_main("tiny_budget", ["--rv-smooth", "sdxs", "--rv-smooth-budget-s", "1e-9"])
+        finally:
+            HK.make_hook = orig
+        mjb = json.loads((out_b / "metrics.json").read_text())
+        fr_b = [p.read_bytes() for p in sorted((out_b / "frames").glob("*.png"))]
+        check("C2 main: budget 1e-9 s -> elapsed time reaches the hook, every frame skipped, frames == flag off",
+              mjb["rv_smooth"]["applied"] == 0 and mjb["rv_smooth"]["skipped_budget"] == len(fr_b) and fr_b == frames["off"], str(mjb["rv_smooth"]))
         cp = subprocess.run([sys.executable, str(ROOT / "scripts" / "rv_far_preview.py"), "--clip", str(clip_dir), "--out", str(tmp / "cli_fail"), "--start", "3",
                              "--frames", "3", "--width", "480", "--height", "270", "--target-fps", "30", "--rv-smooth", "sdxs",
                              "--rv-smooth-weights", str(tmp / "no_weights_here")], capture_output=True, text=True, env={"PYTHONDONTWRITEBYTECODE": "1", "PATH": "/usr/bin:/bin"})

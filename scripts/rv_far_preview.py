@@ -788,8 +788,8 @@ def main(argv=None) -> None:
         "max_gap_recorded_s": round(float(np.diff(clip.t[sel]).max()), 4) if len(sel) > 1 else 0.0,
         "wall_total_s": round(time.time() - wall0, 2),
     }
-    extra = {} if smoother is None else {"rv_smooth": {"mode": a.rv_smooth, "steps": a.rv_smooth_steps, "budget_s": a.rv_smooth_budget_s,
-                                                       "weights": a.rv_smooth_weights, **smoother.stats}}
+    extra = {} if smoother is None else {"rv_smooth": {"mode": smoother.mode, "steps": smoother.steps, "budget_s": smoother.budget_s,
+                                                       "weights": smoother.weights_root, **smoother.stats}}
     (out / "metrics.json").write_text(json.dumps({**extra,
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,

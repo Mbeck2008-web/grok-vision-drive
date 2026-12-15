@@ -261,7 +261,7 @@ def h6_bad_inputs():
     h, log, _ = hook(Fake("copy"))
     bad = tri.copy()
     bad[0, 0] = 7
-    check("H6 mask value 7 -> raw + logged", h.apply(rv, bad) is rv and len(log.lines) == 1)
+    check("H6 mask value 7 -> raw + logged", h.apply(rv, bad, lock=(tri != 0)) is rv and len(log.lines) == 1)
     check("H6 mask value 7 is refused by the explicit input validation ('bad input'), not by a later exception", len(log.lines) == 1 and "bad input" in log.lines[0], str(log.lines))
     h, log, _ = hook(Fake("copy"))
     check("H6 non-uint8 rv -> raw + logged", h.apply(rv.astype(np.float32), tri, lock=(tri != UNKNOWN)).dtype == np.float32 and len(log.lines) == 1)

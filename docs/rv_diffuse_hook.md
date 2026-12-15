@@ -11,9 +11,11 @@
 
 Tri-state passed to the model: observed -> VALID, world-memory -> MEMORY, everything else UNKNOWN.
 
-Drawn pixels: after smoothing, every DRAWN pixel is restored bit-exact from the raw frame (`out = where(drawn, rv, smoothed)`).
-"Drawn" has ONE definition, `gvd.rv_diffuse.lock.drawn_mask`: in the render path every px the scene filled (observed | hole | memory | sky | shadow),
-in the pair path `valid > 0`. It is NOT `tri != UNKNOWN` (that misses the fills). The hook requires the drawn mask; a missing mask returns the raw frame.
+Locked pixels: after smoothing, every LOCKED pixel is restored bit-exact from the raw frame (`out = where(lock, rv, smoothed)`).
+Per the GVD ruling (9:24 AM CT), locked = layers {1 observed, 3 memory, 4 sky}; free = {0 unfilled, 2 renderer hole fill, 5 shadow}.
+"Locked" has ONE definition, `gvd.rv_diffuse.lock.drawn_mask`, shared by the hook's render path (`drawn_mask(layers=...)` = observed | memory | sky)
+and the pair path (`drawn_mask(layer=...)` = layer codes in {1,3,4}; `valid > 0` only as a fallback when a pair has no layer codes). It is NOT `tri != UNKNOWN`.
+The hook requires the lock mask; a missing mask returns the raw frame.
 So the model only fills pixels that were never drawn. The old `--rv-smooth-lock off` mode (VALID-only 8x8 low-band guard, which let the mush through) was removed.
 
 Failure policy: weights missing / exception / OOM / wrong output dtype or shape / bad mask / missing drawn mask -> the raw frame, one log line

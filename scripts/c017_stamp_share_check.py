@@ -5,9 +5,9 @@
 
 stamped share = camera frames (rows after the first) the loader resolves (python.data.sim_stamp.cam_sim_t) / all camera frames.
 Exit 0 PASS (>= 0.90), 1 FAIL (< 0.90), 3 NOT JUDGED: no recording, unreadable state.jsonl, no stamped frames at all (clip015, flag off), no clean
-code pin that contains python/data/sim_stamp.py, or an internal error. Offline this share is report-only (scripts/test_sim_stamp.py prints it per seed).
-With the recorder's default ages (0.1 s + 0.1 s, unproven) every stamp is wide, so a real recording with the defaults is a measured FAIL, not NOT JUDGED:
-the declared ages are printed so the cause is visible. IQU45 provenance cannot be verified here.
+code pin that contains python/data/sim_stamp.py, declared ages / rate ceiling without a verified probe-results reference (Amendment 5 F1 / 5b: below the
+committed floor refused, at/above it unproven; GVD 10:49: with the unproven defaults every stamp is wide, expected, on the IQU45 live-prove list), or an internal error.
+Offline this share is report-only (scripts/test_sim_stamp.py prints it per seed). IQU45 provenance cannot be verified here.
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ def judge(clip_dir: Path, repo: Path = ROOT) -> tuple[int, list[str], dict]:
     clip_dir = Path(clip_dir)
     state = clip_dir / "state.jsonl"
     frames = usable = stamped = 0
-    ages: set = set()
+    metas: list = []
     if not state.is_file():
         why.append(f"no recording: {state} missing")
     else:
@@ -51,8 +51,7 @@ def judge(clip_dir: Path, repo: Path = ROOT) -> tuple[int, list[str], dict]:
                     frames += 1
                     stamped += "sim_how" in m
                     usable += sim_stamp.cam_sim_t(r, c) is not None
-                    if "sim_how" in m:
-                        ages.add((m.get("sim_state_age_s"), m.get("sim_render_age_s")))
+                    metas.append(m)
             if not stamped:
                 why.append(f"no stamped frames among {frames} (recording made without --sim-stamp on)")
     cj = clip_dir / "collect.json"
@@ -71,8 +70,12 @@ def judge(clip_dir: Path, repo: Path = ROOT) -> tuple[int, list[str], dict]:
             why.append(f"code pin dirty or unknown (code_dirty={pin.get('code_dirty')!r})")
         elif not _pin_has_module(sha, repo):
             why.append(f"code_sha {sha[:10]} does not contain python/data/sim_stamp.py (or is unknown here)")
+    if frames:
+        gate_why, gate_info = sim_stamp.ages_gate(metas, clip_dir, repo)
+        why.extend(gate_why)
+        info.update(gate_info)
     share = usable / frames if frames else 0.0
-    info.update(frames=frames, stamped=stamped, usable=usable, share=round(share, 4), declared_ages_state_render=sorted(map(list, ages), key=str))
+    info.update(frames=frames, stamped=stamped, usable=usable, share=round(share, 4))
     if why:
         return NOT_JUDGED, why, info
     return (PASS if share >= FLOOR else FAIL), [f"stamped share {share:.4f} vs >= {FLOOR}"], info

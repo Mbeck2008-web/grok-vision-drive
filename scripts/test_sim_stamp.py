@@ -578,7 +578,7 @@ def check_map_window_units() -> None:
                  ((10.0, 100.0), (11.2, 101.0), 10.5, 10.6)):  # outside, reversed, sim not advancing, > MAX_STAMP_AGE_S apart
         g = ss.map_window(*args, 0.0, 0.0)
         assert g["sim_how"] == "none" and g["sim_est"] is None and g["sim_clock"] is None, (args, g)
-    st = ss.SimStamper(0.0, 0.0)
+    st = ss.SimStamper(0.0, 0.0, None)
     a = {"main": {"pc_before": 10.1, "pc_after": 10.14, "cap_how": "changed"}}
     assert st.tick({"main": {"pc_before": 9.9, "pc_after": 9.95}}, 9.99, 10.01, 100.0) == 10.0  # anchor = window middle
     assert st.tick(a, 10.39, 10.41, 100.2) == 10.4
@@ -632,13 +632,13 @@ def check_map_window_units() -> None:
     assert fast_prev["sim_how"] == "wide" and abs(fast_prev["sim_unc_s"] - 1.1 * 0.02) < 1e-9, fast_prev  # k 0.5 alone would say 0.01 / read
     slow_prev = ss.map_window((10.0, 100.0, 0.0, 0.2), cur, 10.1, 10.14, 0.0, 0.0)
     assert slow_prev["sim_how"] == "read" and abs(slow_prev["sim_unc_s"] - 0.01) < 1e-9, slow_prev  # the current k is the floor
-    s3 = ss.SimStamper(0.0, 0.0)
+    s3 = ss.SimStamper(0.0, 0.0, None)
     s3.tick({}, 9.99, 10.01, 100.0)
     s3.tick({}, 10.19, 10.21, 100.2)  # interval rate 1.0
     c3 = {"main": {"pc_before": 10.3, "pc_after": 10.34, "cap_how": "changed"}}
     s3.tick(c3, 10.59, 10.61, 100.3)  # this interval 0.25, previous 1.0
     assert abs(c3["main"]["sim_unc_s"] - 1.0 * (0.01 + 0.02)) < 1e-6, c3
-    st2 = ss.SimStamper(0.0, 0.0)
+    st2 = ss.SimStamper(0.0, 0.0, None)
     st2.tick({"main": {"pc_before": 9.9, "pc_after": 9.95}}, 9.80, 10.20, 100.0)  # ego read window 0.4 s wide
     w = {"main": {"pc_before": 10.1, "pc_after": 10.14, "cap_how": "changed"}}
     st2.tick(w, 10.38, 10.42, 100.2)
@@ -711,6 +711,7 @@ def check_recorded_stamps_within_bar() -> None:
 
 
 # Amendment 4b (GVD ruling 10:22 AM CT): placements x PREREGISTERED seeds, 40 polls each. Stamped share is report-only offline.
+# Seeds 1-8 were fixed in Amendment 4b before the first run and RATIFIED by GVD (10:49 AM CT Dec 15) as the >= 5-seed set.
 SEEDS = (1, 2, 3, 4, 5, 6, 7, 8)
 SEED_POLLS = 40
 CASES = [
@@ -855,6 +856,9 @@ def check_probe_ref_recorded() -> None:
         assert error is None and "WARNING" not in text, (error, text[:400])
         _r, _h, _p, _c, error, text = run(_flag_args() + ["--sim-probe-ref", str(Path(td) / "nope.json")], polls=6)
         assert error is not None, "a missing probe file must stop the recorder, not be recorded"
+        for bad in (["--sim-state-age-s", "-1"], ["--sim-rate-max", "0"], ["--sim-render-age-s", "nan"]):  # refused by argparse before anything starts
+            _r, _h, _p, _c, error, text = run(_flag_args() + bad, polls=6)
+            assert error is not None and "SystemExit" in repr(error), (bad, error)
     print("  probe reference: recorded on every stamp, warning below the floor, missing file refused")
 
 

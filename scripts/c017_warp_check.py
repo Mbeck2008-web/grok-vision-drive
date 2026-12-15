@@ -7,16 +7,21 @@ W1: the clip warp ratio (median warped/unwarped flicker residual over same-camer
 summary.json -> warp_validation.median_ratio_warped_over_unwarped) must be <= 0.50 on a FRESH IQU45 recording made with
 --sim-stamp on, with the temporal eval's pose source set to each camera's sim stamp (python.data.sim_stamp.pose_at_cam;
 "wide"/none frames use the row pose). Recipe for the summary: scripts/rv_diffuse_temporal_eval.py on gvd/rv-diff-temporal with
-ClipGeo.c2w patched to take the pose at cam_sim_t (same pattern as logs/rv_pose/measure_warp.py). That tooling is not on main, so the
-ratio comes in as a file; this script gates everything else.
+ClipGeo.c2w patched to take the pose at cam_sim_t (same pattern as logs/rv_pose/measure_warp.py). That tooling is not on main (it needs GT depth,
+the clip loader and ClipGeo from #364), and this script does NOT reimplement it (Amendment 5 F4): the ratio comes in as a file and is never
+re-measured here, so this script NEVER exits 0 or 1. It gates everything else (binding, clip, pin, coverage, declared ages / probe results) and prints the
+supplied ratio as UNVERIFIED. The W1 verdict is an independent re-measure of the ratio from the raw IQU45 frames with the pinned eval tool.
 
 The summary must carry (Amendment 4 B2): clip_state_sha256 (sha256 of the clip's state.jsonl), pose_source "sim_stamp", sim_stamp_module_sha256 (python/data/sim_stamp.py
 at the clip's code_sha), usable_share (matches the clip within 0.001) and warp_validation.pair_ratios (median recomputed; every ratio finite and > 0; >= 20). That binds the verdict
 to the clip, the stamped-pose source and the usable share; it does not authenticate the file, so a human still reads the eval run.
 
-Exit 0 PASS, 1 FAIL (ratio > 0.50), 3 NOT JUDGED (every reason is printed; unreadable inputs and internal errors are 3, never 1). It exits 3 until a fresh recording with stamps, a clean
-code pin that contains python/data/sim_stamp.py, enough usable stamps and a real warp summary all exist. IQU45 provenance cannot be
-verified here; it is printed as unverified. Not exit 0 on clip015 (no stamps).
+Declared ages (Amendment 5 F1 / 5b): every stamp carries sim_state_age_s, sim_render_age_s, sim_rate_max_s and optionally a probe reference (path + sha256). Without a
+verified reference to probe results (P-A State age, P-B render age, P-R rate ceiling) whose measured maxima the declared values cover, the recording is NOT JUDGED,
+whatever the values (below the committed floor: refused; at/above it: unproven).
+
+Exit 3 NOT JUDGED always today (0 PASS and 1 FAIL are reserved for a future re-measuring implementation). Every reason is printed; unreadable inputs and internal errors are 3.
+IQU45 provenance cannot be verified here; it is printed as unverified. Not exit 0 on clip015 (no stamps).
 """
 from __future__ import annotations
 
@@ -35,8 +40,8 @@ sys.path.insert(0, str(ROOT))
 from python.data import sim_stamp  # noqa: E402
 
 WARP_AC = 0.50
-MIN_COVERAGE = 0.50  # of side-camera frames with a usable sim stamp (read/repeat); my choice, unratified by GVD
-MIN_PAIRS = 20  # my choice, unratified by GVD
+MIN_COVERAGE = 0.50  # of side-camera frames with a usable sim stamp (read/repeat); RATIFIED by GVD 10:49 AM CT Dec 15 (below it: NOT JUDGED)
+MIN_PAIRS = 20  # RATIFIED by GVD 10:49 AM CT Dec 15 (below it: NOT JUDGED)
 SIDE_CAMS = ("pillarL", "pillarR", "repeatL", "repeatR", "rear", "chase")
 PASS, FAIL, NOT_JUDGED = 0, 1, 3
 
@@ -165,9 +170,15 @@ def judge(clip_dir: Path, summary: Path | None, repo: Path = ROOT) -> tuple[int,
             ratio = _check_summary(sm, state_sha, share, code_sha, repo, why)
             if isinstance(sm, dict):
                 info["ratio"] = (sm.get("warp_validation") or {}).get("median_ratio_warped_over_unwarped") if isinstance(sm.get("warp_validation"), dict) else None
-    if why:
-        return NOT_JUDGED, why, info
-    return (PASS if ratio <= WARP_AC else FAIL), [f"warp ratio {ratio} vs <= {WARP_AC}"], info
+    if rows:
+        gate_why, gate_info = sim_stamp.ages_gate([m for r in rows for m in (r.get("cams") or {}).values()], clip_dir, repo)
+        why.extend(gate_why)
+        info.update(gate_info)
+    if ratio is not None:
+        info["supplied_ratio_unverified"] = ratio
+        why.append(f"ratio not re-measured: the supplied median {ratio} is UNVERIFIED (limit <= {WARP_AC}); a verdict needs an independent re-measure from the raw "
+                   "IQU45 frames with the pinned eval tool (gvd/rv-diff-temporal, #364), which this script does not reimplement")
+    return NOT_JUDGED, why, info
 
 
 def main(argv: list[str] | None = None) -> int:

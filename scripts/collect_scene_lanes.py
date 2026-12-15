@@ -689,6 +689,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=("--sim-stamp: declared bound (perf s) on how long before its read window a camera frame may have been rendered. Default 0.1 = unproven, "
               "conservative (clip015 re-serves frames at ~0.125 s gaps); a smaller bound needs the live probe P-B."),
     )
+    parser.add_argument(
+        "--sim-rate-max", type=float, default=3.0,
+        help=("--sim-stamp: declared ceiling on the sim rate (sim seconds per perf second) used in every stamp's sim_unc_s. Default 3.0 = unproven, conservative "
+              "(clip015: 0.3 sim s steps over 0.12 s wall gaps = 2.5); a lower value needs the live probe P-R."),
+    )
+    parser.add_argument(
+        "--sim-probe-ref", default=None, metavar="FILE",
+        help=("--sim-stamp: JSON file with the live probe results P-A / P-B / P-R (schema c017_probe_v1). Its path and sha256 are recorded on every stamp; "
+              "the live checkers refuse (NOT JUDGED) declared ages below the floor, or a ceiling below the default, without a verified reference."),
+    )
     return parser
 
 
@@ -1815,6 +1825,19 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None, run: RunStop) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    args._sim_probe_sha = None
+    if str(getattr(args, "sim_stamp", "off")) == "on":  # refuse bad --sim-* values before anything starts (flag off: nothing here runs)
+        import hashlib
+        import math
+
+        for flag, val, lo_open in (("--sim-state-age-s", args.sim_state_age_s, False), ("--sim-render-age-s", args.sim_render_age_s, False), ("--sim-rate-max", args.sim_rate_max, True)):
+            if not math.isfinite(val) or val < 0 or (lo_open and val <= 0):
+                parser.error(f"{flag} must be a finite number {'> 0' if lo_open else '>= 0'}, got {val}")
+        if args.sim_probe_ref:
+            try:
+                args._sim_probe_sha = hashlib.sha256(Path(args.sim_probe_ref).read_bytes()).hexdigest()
+            except OSError as exc:
+                parser.error(f"--sim-probe-ref {args.sim_probe_ref}: {exc}")
     if args.stepped:
         from python.collect.stepped import steps_per_tick
 
@@ -2262,7 +2285,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         if str(getattr(args, "sim_stamp", "off")) == "on":
             from python.data.sim_stamp import SimStamper
 
-            sim_stamper = SimStamper(float(args.sim_state_age_s), float(args.sim_render_age_s))
+            from python.data.sim_stamp import AGE_FLOOR_S, DEFAULT_RATE_MAX_S
+
+            probe_ref, probe_sha = (str(args.sim_probe_ref) if args.sim_probe_ref else None), args._sim_probe_sha
+            sim_stamper = SimStamper(float(args.sim_state_age_s), float(args.sim_render_age_s), float(args.sim_rate_max), probe_ref, probe_sha)
+            if probe_ref is None and (args.sim_state_age_s < AGE_FLOOR_S or args.sim_render_age_s < AGE_FLOOR_S or args.sim_rate_max < DEFAULT_RATE_MAX_S):
+                print(f"collect sim_stamp WARNING: declared ages {args.sim_state_age_s}/{args.sim_render_age_s} s or rate ceiling {args.sim_rate_max} are below the floor "
+                      f"({AGE_FLOOR_S} s / {AGE_FLOOR_S} s / {DEFAULT_RATE_MAX_S}) and no --sim-probe-ref is given; recorded as declared, the live checkers will not judge this recording", flush=True)
             print("collect sim_stamp on (cams.<id>.sim_* on State.time via ego polls)", flush=True)
         # Training-only depth/sem drop to every other frame per camera while the
         # loop runs behind the 10 Hz plan; colour frames are never thinned.

@@ -276,7 +276,7 @@ def main() -> int:
         assert S.judge(corrupt)[0] == 3 and S.judge(empty)[0] == 3
         # F2: the recorder's default ages (0.1 + 0.1, every stamp wide) are unproven -> NOT JUDGED, not FAIL
         code, why, info = S.judge(_clip(td / "share_def", [dict(r_, cams={c: dict(m, **_age_fields(0.1, 0.1, probe=False, rate=3.0), sim_how="wide") for c, m in r_["cams"].items()}) for r_ in share_rows(0)]))
-        assert code == 3 and any("unproven" in x for x in why) and [0.1, 0.1] in info["declared_ages_state_render"], (code, why, info)
+        assert code == 3 and any("unproven" in x for x in why) and (0.1, 0.1) in info["declared_ages_state_render"], (code, why, info)
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_stamp_share_check.py"), str(td / "share_def")], capture_output=True, text=True)
         assert r.returncode == 3 and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout)
         check_age_gate(td, share_rows, S)

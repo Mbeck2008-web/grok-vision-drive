@@ -53,7 +53,7 @@ Not claimed: live IQU45 behaviour. The perf->sim map assumes the sim rate is ~co
 
 ---
 
-## Amendment 1 — 2026-12-15 09:50 AM CST (committed before any measurement for items below; answers Skeptic findings 1-5 on 7741473)
+## Amendment 1 — 2026-12-15 09:39 AM CST [heading time corrected in the Amendment 4 commit; it originally said 09:50, the commit 1ebd95b is 09:39:40] (committed before any measurement for items below; answers Skeptic findings 1-5 on 7741473)
 
 What was already measured before this amendment (disclosed, not new): the stub numbers in the 7741473 handoff (flag on max 0.004 s with the work gap
 OUTSIDE the ego window), the first flag-on failure after_r2.log (max 0.116 s, work gap INSIDE the ego window), and the clip015 trace. Nothing
@@ -115,7 +115,7 @@ Order: this amendment -> behavioural/placement tests committed and run FAILING o
 
 ---
 
-## Amendment 2 — 2026-12-15 09:46 AM CST (disclosure of deviations from Amendment 1; written after the Amendment-1 tests were run and failed behaviourally, before the checker/test below were run)
+## Amendment 2 — 2026-12-15 09:44 AM CST [heading time corrected in the Amendment 4 commit; it originally said 09:46, commit 6a4a185 is 09:44:55] (disclosure of deviations from Amendment 1; written after the Amendment-1 tests were run and failed behaviourally, before the checker/test below were run)
 
 - Timestamp correction: Amendment 1's heading says 09:50 AM; its commit (1ebd95b) is dated 09:39:40 AM CST. The commit date is the authoritative order.
 - A3: the keys ignored in the flag-off compare are not all time keys. Base-vs-base (6 runs) + head flag-off differ only in ticks.jsonl enc_s, q (encoder-thread seconds,
@@ -138,3 +138,42 @@ Order: this amendment -> behavioural/placement tests committed and run FAILING o
   Evidence: 2/60 flag-off runs differed only in ticks.jsonl commit_s before (logs/c017/loaddiff2.log); 0/60 after (logs/c017/loaddiff3.log). The golden was re-normalised from the same 7
   stored runs (6 base + 1 head flag-off); all 7 are equal under the extended list. No other path was ever seen to differ.
 - test_collect_perf.py (not changed by this branch) fails intermittently under that load on BASE 4661094 too (2 of 4 runs, logs/c017/base_perf_rerun*.log): "camera windows do not overlap".
+
+
+---
+
+## Amendment 4 — 2026-12-15 (answers Skeptic round 2 on 7258b11; committed before any measurement for the items below; commit date is authoritative)
+
+Nothing below was measured before this commit. No bar is changed. Items that need GVD are marked RULING and take the conservative path.
+
+### B1. State-sample age and render age (Skeptic Major 1)
+sim_unc_s on 7258b11 only covers a State sample taken inside the ego read window and a frame rendered inside its read window. clip015's ego.sim_t sits on a 0.1 s grid
+(0.10 s x123, 0.30 s x57 steps), so a cached State can be older than the window. Decision: two declared bounds, in perf seconds, recorder args --sim-state-age-s and
+--sim-render-age-s, both DEFAULT 0.1 (unproven, deliberately conservative: the 0.1 s State.time grid; clip015 re-served frames at ~0.125 s read gaps). New
+sim_unc_s = k * (max ego half-window + state_age + camera half-window + render_age). Each stamp also records the two assumed bounds (sim_state_age_s, sim_render_age_s). With the
+defaults every live stamp is "wide" (unusable by the loader): fail closed until the live probes P-A (State sample age) and P-B (render age) establish smaller bounds, which GVD/Michael
+then set. RULING: who accepts a measured bound. Until then W1 cannot be judged (usable share ~0). The stub's State and frames are fresh by construction, so stub tests pass
+--sim-state-age-s 0 --sim-render-age-s 0 explicitly (an assumption the test names), except the tests below that use the defaults.
+Stub knobs added: state lag L (State sampled L earlier), State grid 0.1 s (cached 10 Hz), frame render lag R.
+Rules: (i) with DEFAULT ages and every stub knob (L in 0.02, 0.05; grid 0.1; R 0.08) every frame's error <= its declared sim_unc_s + 0.001 and every loader-resolved frame <= 0.02 (fail-first
+on 7258b11: expected to fail there with violations); (ii) with declared ages 0 and a stale State the test must SEE violations (error > unc) - this shows the under-declaration was real;
+(iii) with declared ages equal to the true lag (L = R = 0.01) frames resolve (coverage > 0.5) and are <= 0.02.
+
+### B2. W1 checker binding (Skeptic Major 2)
+The summary must carry clip_state_sha256 (sha256 of the clip's state.jsonl), pose_source "sim_stamp", sim_stamp_module_sha256 (sha256 of python/data/sim_stamp.py at the clip's code_sha),
+usable_share (recomputed from the clip, must match within 0.001) and warp_validation.pair_ratios (the per-pair ratios; n_pairs_ratio must equal their count, >= 20; the median is recomputed and must
+equal median_ratio_warped_over_unwarped within 1e-6; every ratio finite and > 0). Anything missing/mismatched/non-finite/<= 0 -> NOT JUDGED (exit 3). This binds the verdict to the clip, the stamped-pose source and the usable share; it does NOT make
+the file unforgeable (someone who computes consistent hashes can still write one), so a human still has to read the eval run. Unreadable/corrupt state.jsonl, summary or an internal error -> exit 3 (never 1).
+scripts/c017_clip015_check.py: an existing but empty or unreadable state.jsonl -> exit 3. MIN_COVERAGE 0.5 and MIN_PAIRS 20 stay my choices; RULING: GVD to ratify or replace them.
+
+### B3. AC3 scope and the 0.90 coverage floor (Skeptic Minor)
+The change from "every frame after the first tick <= 0.02 s" (fb5d4ba) to "every frame the loader resolves <= 0.02 s, wide windows fall back to the row pose" (Amendment 1 A2) and the 0.90 floor are
+mine, not GVD's. RULING: needs GVD in writing. Conservative path: AC3 as originally written is reported NOT MET for wide in-window cases and for any stamp declared wide; nothing in the PR claims it is met.
+The floor of 0.90 stays 0.90 but is judged on pooled frames over seeds 1-8 at 60 polls per narrow in-window case (P2s, P2e), not on one seed of n=32; the per-seed minimum is printed. If the pooled value is below 0.90 the test fails and I report it; I do not lower it.
+
+### B4. Ignored keys (Skeptic Minor and Nit)
+q_mb is removed from IGNORED_KEYS (it is 0.0 on every stub tick; no evidence it varies). commit_s stays only if a rerun under load reproduces a flake with the ignored list [enc_s, q]; the
+rerun log is logs/c017/loaddiff_commit_s.log. If it does not reproduce, I keep commit_s on code reading (writer-thread monotonic delta on the patched clock) and say it was not reproduced. Stripping is scoped to the top-level keys of each document (depth 0).
+
+### B5. Amendment 2 order claim
+Amendment 2 said it was written before the checker/test were run. It shares commit 6a4a185 with the checker, and logs/c017/warp_check_clip015.log (09:44:27) is 28 s older than that commit. The claim is withdrawn: the order is not verifiable from git.

@@ -238,13 +238,17 @@ def z_runner():
               and z2["target"].shape == (96, 96, 3) and z2["valid"].max() <= 1)
         check("Z3 wrong split sha refused", raised(lambda: ZS.run_zeroshot(pd, td / "o3", 64, sm, man, "0" * 64, backend="tiny", threads=2), ValueError))
         check("Z3 refused run wrote nothing", not (td / "o3").exists() or not list((td / "o3").glob("*.npz")))
-        for k in ("n", "p50_s", "p95_s", "peak_rss_mb", "threads", "load_start", "load_end", "crop", "backend", "warmup_s", "params"):
+        for k in ("n", "p50_s", "p95_s", "peak_rss_mb", "threads", "load_start", "load_end", "crop", "backend", "warmup_s", "params", "cpu_p50_s", "cpu_p95_s"):
             if k not in rep:
                 check(f"Z4 report key {k}", False)
         check("Z4 report fields", rep["n"] == 3 and rep["threads"] <= 6 and rep["crop"] == 64 and rep["p50_s"] > 0 and rep["p95_s"] >= rep["p50_s"], str(rep)[:200])
         check("Z4 thread cap: >6 requested clamps to 6", ZS.clamp_threads(32) == 6 and ZS.clamp_threads(0) == 1 and ZS.clamp_threads(3) == 3)
         saved = json.loads((out / "report.json").read_text())
         check("Z4 report.json written", saved["n"] == 3)
+        check("Z4 report records split sha, version, pair count, indicative-only", saved["split_sha256"] == msha and saved["split_version"] == 1
+              and saved["val_pair_count"] == 3 and saved["indicative_only"] is True, str({k: saved.get(k) for k in ("split_sha256", "split_version", "val_pair_count")}))
+        import rv_diffuse_zeroshot as ZS2
+        check("Z4 default split is v2 (sha b6771fd8...)", ZS2.PINNED_SPLIT_SHA.startswith("b6771fd8") and ZS2.DEFAULT_MANIFEST_REF.endswith("rv_diffuse_split_v2.json"))
 
 
 def z5_real():

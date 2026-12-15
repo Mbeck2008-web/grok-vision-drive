@@ -30,8 +30,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from gvd.rv_diffuse.data import iter_split, load_split_manifest, save_pair  # noqa: E402
 
-PINNED_SPLIT_SHA = "651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8"
-DEFAULT_MANIFEST_REF = "origin/gvd/rv-diff-pairs:data/rv_diffuse_split.json"
+# split v2 (Tracer 1a95f3f, dt-filtered pairs, empty holdout). v1 = 651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8 (frozen,
+# pass it with --manifest-sha and --manifest-ref origin/gvd/rv-diff-pairs:data/rv_diffuse_split.json). The holdout key is never read.
+PINNED_SPLIT_SHA = "b6771fd898cd4ef74f5b3f33a9aed8a0e5e70592def09d4e2b24df658a13368a"
+DEFAULT_MANIFEST_REF = "origin/gvd/rv-diff-pairs:data/rv_diffuse_split_v2.json"
 MAX_THREADS = 6
 
 
@@ -89,7 +91,7 @@ def count_params(smoother) -> int | None:
 
 
 def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha, *, backend="sdxs", threads=6, warmup=1, limit=None,
-                 steps=1, rss_after_load_mb=None, nice=0) -> dict:
+                 steps=1, rss_after_load_mb=None, nice=0, split_ref=None) -> dict:
     """Smooth every val pair, write NPZs + report.json, return the report. Refuses a manifest whose sha256 is not the pinned one."""
     splits = load_split_manifest(manifest_path, manifest_sha)  # ValueError before anything is written
     threads = clamp_threads(threads)
@@ -109,7 +111,9 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
         pairs = pairs[: int(limit)]
     if not pairs:
         raise ValueError(f"no val pairs under {pairs_dir}")
+    n_total = len(pairs)
     src_size = int(pairs[0]["rv"].shape[0])
+    split_version = json.loads(Path(manifest_path).read_bytes()).get("version")  # only the scalar version; no other key is read
     if backend == "baseline":
         from rv_diffuse_baselines import smooth_baseline
 
@@ -125,12 +129,13 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
         run1(resize_pair(pairs[i % len(pairs)], crop))
     warm_s = time.perf_counter() - t0 if warmup else 0.0
     out_dir.mkdir(parents=True, exist_ok=True)
-    lat, names = [], []
+    lat, cpu, names = [], [], []
     for i, p in enumerate(pairs):
         q = resize_pair(p, crop)
-        t = time.perf_counter()
+        t, c = time.perf_counter(), time.process_time()
         out = run1(q)
         lat.append(time.perf_counter() - t)
+        cpu.append(time.process_time() - c)  # CPU seconds summed over threads: less load-dependent than wall time
         assert out.dtype == np.uint8 and out.shape == q["rv"].shape, (out.dtype, out.shape)
         name = pair_name(q, i)
         names.append(name)
@@ -141,9 +146,11 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
     n_par = count_params(smoother) if backend != "baseline" else None
     rep = {"n": len(lat), "crop": int(crop), "resized_from": src_size if src_size != crop else None, "backend": backend, "steps": int(steps),
            "p50_s": round(percentile(lat, 50), 4), "p95_s": round(percentile(lat, 95), 4), "max_s": round(max(lat), 4),
-           "min_s": round(min(lat), 4), "mean_s": round(float(np.mean(lat)), 4), "warmup_s": round(warm_s, 3), "warmup_n": int(warmup),
+           "min_s": round(min(lat), 4), "cpu_p50_s": round(percentile(cpu, 50), 4), "cpu_p95_s": round(percentile(cpu, 95), 4), "mean_s": round(float(np.mean(lat)), 4), "warmup_s": round(warm_s, 3), "warmup_n": int(warmup),
            "threads": threads, "nice": nice, "load_start": load0, "load_end": os.getloadavg()[0] if hasattr(os, "getloadavg") else None,
-           "peak_rss_mb": peak, "rss_after_load_mb": rss_after_load_mb, "params": n_par, "split_sha256": manifest_sha, "pairs_dir": str(pairs_dir),
+           "peak_rss_mb": peak, "rss_after_load_mb": rss_after_load_mb, "params": n_par, "split_sha256": manifest_sha, "split_ref": split_ref, "split_version": split_version,
+           "val_pair_count": len(pairs), "val_pair_count_total": n_total, "indicative_only": True,
+           "note": "val = clip015, contaminated (used to tune #357/#351): indicative only, never a pass/fail on quality", "pairs_dir": str(pairs_dir),
            "files": names[:3] + (["..."] if len(names) > 3 else []), "per_frame_s": [round(x, 4) for x in lat]}
     if backend not in ("baseline",) and n_par:
         w = n_par * 2 / 1e9
@@ -168,8 +175,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--pairs", default="/workspace/gvd-data/rv_diffuse/pairs")
     ap.add_argument("--manifest", default=None, help="split manifest file (default: read --manifest-ref from git, read-only)")
-    ap.add_argument("--manifest-ref", default=DEFAULT_MANIFEST_REF)
-    ap.add_argument("--manifest-sha", default=PINNED_SPLIT_SHA)
+    ap.add_argument("--manifest-ref", default=DEFAULT_MANIFEST_REF, help="git ref:path of the split manifest (read-only)")
+    ap.add_argument("--manifest-sha", default=PINNED_SPLIT_SHA, help="pinned sha256 of the split manifest (default: split v2)")
     ap.add_argument("--crop", type=int, default=256)
     ap.add_argument("--out", required=True)
     ap.add_argument("--backend", choices=("sdxs", "baseline"), default="sdxs")
@@ -193,7 +200,8 @@ def main(argv=None) -> int:
         print(f"loaded {a.name} in {time.perf_counter() - t:.1f}s", flush=True)
         rss_load = cur_rss_mb()
     rep = run_zeroshot(a.pairs, a.out, a.crop, sm, man, a.manifest_sha, backend=a.backend, threads=a.threads, warmup=a.warmup,
-                       limit=a.limit, steps=a.steps, rss_after_load_mb=rss_load, nice=a.nice)
+                       limit=a.limit, steps=a.steps, rss_after_load_mb=rss_load, nice=a.nice,
+                       split_ref=a.manifest if a.manifest else a.manifest_ref)
     print(f"zeroshot {a.backend} crop={a.crop} n={rep['n']} p50={rep['p50_s']}s p95={rep['p95_s']}s peak_rss={rep['peak_rss_mb']}MB "
           f"threads={rep['threads']} load {rep['load_start']}->{rep['load_end']} -> {a.out}")
     return 0

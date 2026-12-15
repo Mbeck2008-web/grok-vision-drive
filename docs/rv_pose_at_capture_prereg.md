@@ -87,3 +87,10 @@ Seeds: wall-jitter seed 20261216; bootstrap seed 20261215 (unchanged); no other 
 - Stamped lags get the same gate: per camera, the per-row stamped lags go through the same identification test (n >= 30, CI width <= 0.04 s, 80 % within +-0.02 s of the median);
   a camera that fails it falls back to table / row pose, per row, as if it were unstamped.
 - Builder exit code: scripts/rv_pose_table.py writes the table and exits 3 when no camera other than the reference is identified.
+
+### 7.4 Clarifications of 7.2, committed before any synthetic measurement (nothing measured yet)
+- Warp pairs: for each injected camera, rows j = 3, 6, 9, ... <= n_rows - 6 (46 rows: j = 3..39, 13 pairs per camera, 39 in all), source row j+2 warped into target row j. Working images are the
+  uint8 PNG / uint16 centimetre depth PNG the clip stores (what the real loader sees), at full 96x72. Pose source "table" = CapturePoses(rows, table), "row" = CapturePoses(rows, None).
+- Pixel set: target pixels with finite GT depth in [0.5, 80] m whose warped position lies inside the source image (bilinear sample); the unwarped residual uses exactly the same pixels, sampled at the same pixel position.
+- Control (c) compares the table-pose ratio and row-pose ratio on the same 39 pairs.
+- The builder runs with the default chains narrow:main, wide:main, narrowB:narrow, scale 1.

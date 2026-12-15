@@ -13,6 +13,7 @@ crop 512 is a x2 upsample (labelled in the report as 'resized_from').
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import subprocess
@@ -91,9 +92,64 @@ def count_params(smoother) -> int | None:
         return None
 
 
+TIMEOUT_DEFAULT = "default"  # sentinel: do not pass timeout_s, the smoother keeps its own default (#361 fallback.DEFAULT_TIMEOUT_S = 10 s)
+
+
+def parse_timeout(v):
+    """--timeout-s: 'default' -> sentinel (unchanged behaviour), 'none' -> None (no timeout, slow CPU frames are measured not replaced), else seconds > 0."""
+    if v is None or isinstance(v, (int, float)):
+        return None if v is None else float(v)
+    t = str(v).strip().lower()
+    if t == TIMEOUT_DEFAULT:
+        return TIMEOUT_DEFAULT
+    if t == "none":
+        return None
+    x = float(t)
+    if x <= 0:
+        raise ValueError("--timeout-s must be 'default', 'none' or seconds > 0")
+    return x
+
+
+def timeout_label(t):
+    return TIMEOUT_DEFAULT if isinstance(t, str) else ("none" if t is None else float(t))
+
+
+def _norm_status(st) -> dict | None:
+    if not isinstance(st, dict) or "fallback" not in st:
+        return None
+    return {"applied": st.get("applied"), "fallback": bool(st["fallback"]), "reason": st.get("reason"), "error": st.get("error")}
+
+
+def call_smoother(smoother, r, t, steps, kw):
+    """smoother.smooth with the call status (#361 contract, rv_diff_model_1856e78.md): return_status=True first, else last_smooth_status / last_status
+    read after a plain call. Returns (out, status); status is None when the smoother offers none (counted as unavailable, never as healthy)."""
+    try:
+        has_rs = "return_status" in inspect.signature(smoother.smooth).parameters
+    except (TypeError, ValueError):
+        has_rs = False
+    if has_rs:
+        res = smoother.smooth(r, t, steps=steps, return_status=True, **kw)
+        out, st = res if isinstance(res, tuple) and len(res) == 2 else (res, None)
+        return out, _norm_status(st)
+    for a in ("last_smooth_status", "last_status"):  # clear a stale status so an old value is never read for this call
+        try:
+            setattr(smoother, a, None)
+        except (AttributeError, TypeError):
+            pass
+    out = smoother.smooth(r, t, steps=steps, **kw)
+    st = getattr(smoother, "last_smooth_status", None)
+    if st is None:
+        st = getattr(smoother, "last_status", None)
+    return out, _norm_status(st)
+
+
 def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha, *, backend="sdxs", threads=6, warmup=1, limit=None,
-                 steps=1, rss_after_load_mb=None, nice=0, split_ref=None, lock="hard", crop_holes=True) -> dict:
-    """Smooth every val pair, write NPZs + report.json, return the report. Refuses a manifest whose sha256 is not the pinned one."""
+                 steps=1, rss_after_load_mb=None, nice=0, split_ref=None, lock="hard", crop_holes=True, timeout_s=TIMEOUT_DEFAULT) -> dict:
+    """Smooth every val pair, write NPZs + report.json, return the report. Refuses a manifest whose sha256 is not the pinned one.
+    Every smoother call's status (applied / fallback + reason, per frame and per crop) is recorded in report.json: a run that fell back is not a measurement
+    of the model (judge and crop verdict print NOT JUDGED). timeout_s: 'default' (not passed), None (disabled) or seconds."""
+    timeout_s = parse_timeout(timeout_s)
+    skw = {} if timeout_s == TIMEOUT_DEFAULT else {"timeout_s": timeout_s}
     splits = load_split_manifest(manifest_path, manifest_sha)  # ValueError before anything is written
     threads = clamp_threads(threads)
     if nice:
@@ -126,24 +182,34 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
             # the smoother only locks the tri-state's VALID px (observed); the locked px (layers 1,3,4; GVD ruling) are what must not be repainted
             # (docs/rv_diffuse_lock_prereg.md): composite with rv on them, hard by default.
             # crop_holes (docs/rv_diffuse_crop_prereg.md): the model runs only on padded crops around the {0,2} holes (none -> no call)
-            fn = lambda r, t: smoother.smooth(r, t, steps=steps)  # noqa: E731
+            def fn(r, t):
+                o, st = call_smoother(smoother, r, t, steps, skw)
+                cur_calls.append(st)
+                return o
+
+            cur_calls.clear()
             if crop_holes:
                 out, plan = smooth_crops(fn, p["rv"], p["tri"], hole_mask(layer=p.get("layer"), valid=p["valid"]))
             else:
                 out, plan = fn(p["rv"], p["tri"]), {"mode": "off", "area_frac": 1.0}
             plans.append(plan)
+            frame_calls.append(list(cur_calls))
             return apply_lock(out, p["rv"], drawn_mask(valid=p["valid"], layer=p.get("layer")), lock)
 
     plans: list[dict] = []
+    cur_calls: list = []
+    frame_calls: list = []
     load0 = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
     t0 = time.perf_counter()
     for i in range(max(0, warmup)):
         run1(resize_pair(pairs[i % len(pairs)], crop))
     warm_s = time.perf_counter() - t0 if warmup else 0.0
-    del plans[:]
+    warm_fb = sum(1 for fc in frame_calls for st in fc if st is None or st["fallback"])
+    del plans[:], frame_calls[:]
     out_dir.mkdir(parents=True, exist_ok=True)
     lat, cpu, names = [], [], []
     n_nolayer = 0
+    status_rows, no_hole, l5 = [], [], {"px": 0, "outside": 0, "equal_rv": 0, "frames": 0}
     for i, p in enumerate(pairs):
         q = resize_pair(p, crop)
         n_nolayer += int(q.get("layer") is None)
@@ -154,6 +220,26 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
         assert out.dtype == np.uint8 and out.shape == q["rv"].shape, (out.dtype, out.shape)
         name = pair_name(q, i)
         names.append(name)
+        if backend != "baseline":
+            plan, calls = plans[-1], frame_calls[-1]
+            H, W = q["rv"].shape[:2]
+            boxes = plan["boxes"] if plan["mode"] == "crops" else [(0, H, 0, W)]
+            status_rows.append({"name": name, "mode": plan["mode"], "calls": [
+                {"box": [int(v) for v in b], **(st or {"applied": None, "fallback": None, "reason": "status unavailable", "error": None})} for b, st in zip(boxes, calls)]})
+            if not hole_mask(layer=q.get("layer"), valid=q["valid"]).any():
+                no_hole.append(name)
+            if q.get("layer") is not None and (q["layer"] == 5).any():
+                m5 = q["layer"] == 5
+                cov = np.zeros((H, W), bool)
+                if plan["mode"] == "crops":
+                    for y0, y1, x0, x1 in plan["boxes"]:
+                        cov[y0:y1, x0:x1] = True
+                elif plan["mode"] != "skip":
+                    cov[:] = True
+                l5["px"] += int(m5.sum())
+                l5["outside"] += int((m5 & ~cov).sum())
+                l5["equal_rv"] += int((m5 & (out == q["rv"]).all(axis=2)).sum())
+                l5["frames"] += 1
         extra = {k: q[k] for k in ("layer", "mem_valid") if k in q}
         np.savez_compressed(out_dir / f"{name}.npz", rv=q["rv"], valid=q["valid"], target=q["target"], meta=np.array(json.dumps(q["meta"])),
                             out=out, **extra)
@@ -169,6 +255,27 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
            "note": "val = clip015, contaminated (used to tune #357/#351): indicative only, never a pass/fail on quality", "pairs_dir": str(pairs_dir),
            "files": names[:3] + (["..."] if len(names) > 3 else []), "per_frame_s": [round(x, 4) for x in lat]}
     if backend != "baseline":
+        sts = [c for row in status_rows for c in row["calls"]]
+        rep["timeout_s"] = timeout_label(timeout_s)
+        try:
+            from gvd.rv_diffuse import fallback as _FB
+
+            rep["timeout_s_effective"] = None if timeout_s is None else (_FB.DEFAULT_TIMEOUT_S if timeout_s == TIMEOUT_DEFAULT else timeout_s)
+        except ImportError:
+            rep["timeout_s_effective"] = None if timeout_s is None else (None if timeout_s == TIMEOUT_DEFAULT else timeout_s)
+        rep["model_calls"] = len(sts)
+        rep["fallback_calls"] = sum(1 for c in sts if c["fallback"] is True)
+        rep["fallback_frames"] = sum(1 for row in status_rows if any(c["fallback"] is True for c in row["calls"]))
+        rep["fallback_by_reason"] = {k: sum(1 for c in sts if c["fallback"] is True and c["reason"] == k) for k in sorted({c["reason"] for c in sts if c["fallback"] is True}, key=str)}
+        rep["status_unavailable_calls"] = sum(1 for c in sts if c["fallback"] is None)
+        rep["warmup_fallback_or_unknown_calls"] = warm_fb
+        rep["per_frame_status"] = status_rows
+        rep["frames_no_hole"] = {"count": len(no_hole), "names": no_hole, "v5_frames": len(names) - len(no_hole),
+                                 "note": "frames with no layer {0,2} px: counted and named, not silently skipped; V5 / hole bars are over the other frames"}
+        rep["layer5"] = {"px": l5["px"], "frames_with_layer5": l5["frames"], "outside_crops_px": l5["outside"],
+                         "outside_crops_frac": round(l5["outside"] / l5["px"], 6) if l5["px"] else None,
+                         "equal_rv_px": l5["equal_rv"], "equal_rv_frac": round(l5["equal_rv"] / l5["px"], 6) if l5["px"] else None,
+                         "note": "layer 5 (shadow) px outside every crop stay rv by design (GVD 11:28 AM CT: diffusion changes only true holes); report only"}
         modes = [q["mode"] for q in plans]
         rep["crop_holes"] = bool(crop_holes)
         rep["crop_modes"] = {m: modes.count(m) for m in sorted(set(modes))}
@@ -212,6 +319,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--judge-baseline", default=None, help="baseline output dir for HQ2")
     ap.add_argument("--judge-prefix", default=None, help="pre-fix SDXS output dir for HQ4")
     ap.add_argument("--crop-holes", choices=("on", "off"), default="on", help="run the model only on padded crops around the layer {0,2} holes (docs/rv_diffuse_crop_prereg.md); off = full frame (comparison)")
+    ap.add_argument("--timeout-s", default=TIMEOUT_DEFAULT, help="per smoother call: 'default' (unchanged: the smoother's own 10 s fallback timeout), 'none' (no timeout: slow CPU frames are measured, "
+                    "not silently replaced by rv) or seconds; recorded in report.json")
     ap.add_argument("--lock", choices=LOCK_MODES, default="hard", help="hold the locked px (layers 1,3,4; valid>0 only for pairs without layer codes): hard = bit-exact (default), off = no lock (comparison only)")
     return ap
 
@@ -232,9 +341,10 @@ def main(argv=None) -> int:
         rss_load = cur_rss_mb()
     rep = run_zeroshot(a.pairs, a.out, a.crop, sm, man, a.manifest_sha, backend=a.backend, threads=a.threads, warmup=a.warmup,
                        limit=a.limit, steps=a.steps, rss_after_load_mb=rss_load, nice=a.nice,
-                       split_ref=a.manifest if a.manifest else a.manifest_ref, lock=a.lock, crop_holes=a.crop_holes == "on")
+                       split_ref=a.manifest if a.manifest else a.manifest_ref, lock=a.lock, crop_holes=a.crop_holes == "on", timeout_s=parse_timeout(a.timeout_s))
     print(f"zeroshot {a.backend} crop={a.crop} n={rep['n']} p50={rep['p50_s']}s p95={rep['p95_s']}s peak_rss={rep['peak_rss_mb']}MB "
-          f"threads={rep['threads']} load {rep['load_start']}->{rep['load_end']} -> {a.out}")
+          f"threads={rep['threads']} load {rep['load_start']}->{rep['load_end']} timeout_s={rep.get('timeout_s')} fallback_calls={rep.get('fallback_calls')} "
+          f"status_unavailable={rep.get('status_unavailable_calls')} -> {a.out}")
     if a.judge:
         import rv_diffuse_judge as J
 

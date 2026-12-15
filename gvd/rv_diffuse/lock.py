@@ -11,8 +11,10 @@ gvd/rv_diffuse/model.py is Redesigner's #361 code and is not edited.
 
 modes:  hard (default)  out = where(lock, rv, out): locked px bit-exact, the model only fills the free px.
         off             no lock (comparison only; never used by the hook).
-crops:  crop_plan / smooth_crops run the model only on padded, 64-snapped boxes around the {0,2} holes (docs/rv_diffuse_crop_prereg.md).
         (a "low" mode, project_lowband over the whole lock, failed its pre-registered bars and was removed.)
+
+crops:  crop_plan / smooth_crops run the model only on padded, 64-snapped boxes around the {0,2} holes (docs/rv_diffuse_crop_prereg.md).
+        Needs OpenCV (connected components): crop_plan raises RuntimeError without it.
 """
 from __future__ import annotations
 
@@ -86,6 +88,8 @@ def _touch(a, b) -> bool:
 def crop_plan(hole: np.ndarray, pad: int = CROP_PAD, snap: int = CROP_SNAP, full_frac: float = CROP_FULL_FRAC) -> dict:
     """Where to run the model (prereg rule). Returns {'mode': 'skip'|'crops'|'full', 'boxes': [(y0, y1, x0, x1)], 'area_frac'}.
     skip: no hole px. full: frame not /8, or summed box area > full_frac. crops: padded, snapped, merged boxes."""
+    if cv2 is None:
+        raise RuntimeError("crop_plan needs OpenCV (cv2) for the hole connected components; install opencv-python or run the full-frame path (crop_holes=False)")
     hole = np.asarray(hole, bool)
     H, W = hole.shape
     if not hole.any():

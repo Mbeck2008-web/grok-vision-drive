@@ -31,6 +31,23 @@ W_P95 = {256: 10.0, 512: 40.0}
 RSS_MAX_MB = 6 * 1024
 
 
+def fallback_gate(rep: dict) -> dict:
+    """Did the model really produce this run's output? (#361 smooth() returns rv UNCHANGED on exception / timeout / rss; Skeptic e01d919 finding 4.)
+    state: ok (status recorded, no fallback) | fallback (>= 1 call fell back) | unrecorded (no status in report.json, or a smoother that offers none).
+    The baseline backend runs no model and is exempt. A bar whose input is not 'ok' is NOT JUDGED, never PASS / FAIL."""
+    if rep.get("backend") == "baseline":
+        return {"state": "ok", "why": "baseline backend: no model call"}
+    if "fallback_calls" not in rep or "status_unavailable_calls" not in rep:
+        return {"state": "unrecorded", "why": "report.json has no per-call fallback status (run predates status recording)"}
+    info = {"fallback_calls": rep["fallback_calls"], "fallback_frames": rep.get("fallback_frames"), "by_reason": rep.get("fallback_by_reason"),
+            "status_unavailable_calls": rep["status_unavailable_calls"], "timeout_s": rep.get("timeout_s")}
+    if rep["fallback_calls"]:
+        return {"state": "fallback", "why": f"{rep['fallback_calls']} smoother call(s) in {rep.get('fallback_frames')} frame(s) fell back to rv unchanged {rep.get('fallback_by_reason')}", **info}
+    if rep["status_unavailable_calls"]:
+        return {"state": "unrecorded", "why": f"{rep['status_unavailable_calls']} call(s) returned no status (cannot show there was no fallback)", **info}
+    return {"state": "ok", "why": "status recorded for every call, no fallback", **info}
+
+
 def load_dir(d: Path) -> dict:
     out = {}
     for f in sorted(Path(d).glob("*.npz")):
@@ -113,6 +130,19 @@ def judge(out_dir, baseline_dir=None, prefix_dir=None, old_p50=None, old_p95=Non
         if isinstance(c, dict) and c.get("result") == "FAIL":
             c.setdefault("note", f"MISS: {k} {c.get('value')} fails bar {c.get('bar', c.get('bar_mb'))}")
     lat["load"] = [rep.get("load_start"), rep.get("load_end")]
+    # fallback rule (GVD 11:28 AM CT): bars whose input is rv-unchanged fallback output, or has no recorded status, are NOT JUDGED
+    gate = fallback_gate(rep)
+    res["fallback"] = gate
+    if gate["state"] != "ok":
+        note = f"NOT JUDGED: {gate['why']}"
+        for k, c in res["holes"].get("checks", {}).items():
+            if c.get("result") != "REPORTED":
+                c["result_before_fallback_rule"], c["result"], c["note"] = c.get("result"), "NOT JUDGED", note
+        if res["holes"].get("checks"):
+            res["holes"]["verdict"] = "NOT JUDGED"
+        for k in ("W_p95", "W1_p50", "V6_p50_ratio"):
+            if k in lat:
+                lat[k]["result_before_fallback_rule"], lat[k]["result"], lat[k]["note"] = lat[k].get("result"), "NOT JUDGED", note
     res["latency"] = lat
     allr = [res["drawn_px"]["result"], res["holes"]["verdict"]] + [x["result"] for x in lat.values() if isinstance(x, dict)]
     res["verdict"] = "FAIL" if "FAIL" in allr else ("NOT JUDGED" if "NOT JUDGED" in allr else "PASS")
@@ -143,6 +173,11 @@ def render_lines(r: dict, out: str) -> list[str]:
             lines.append(f"{tag} {k}: {c}")
     if not ok:
         lines.append(f"bars met: {met} (detail in judge.json)")
+    fb = r.get("fallback") or {}
+    if fb.get("state") not in (None, "ok"):
+        lines.append(f"NOT JUDGED fallback rule: {fb['why']} (state {fb['state']}, timeout_s {fb.get('timeout_s')}); hole and latency bars above are NOT JUDGED")
+    elif fb:
+        lines.append(f"fallback status: {fb['why']} (timeout_s {fb.get('timeout_s')})")
     lines.append(f"holes: {r['holes']['verdict'] if ok else 'see bars above'} (frames with holes {r['holes'].get('frames_with_holes')}, fill {r['holes'].get('fill_fraction_mean')}, hole px {r['holes'].get('hole_px_frac_mean')})")
     if "shadow_layer5" in r:
         lines.append(f"shadow layer 5 (report only): {r['shadow_layer5']}")

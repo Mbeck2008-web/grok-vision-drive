@@ -50,3 +50,65 @@ Acceptance criteria:
 - AC7 no file on the safety path (heartbeat / AEB / engage / supervisor / actuation) is touched.
 
 Not claimed: live IQU45 behaviour. The perf->sim map assumes the sim rate is ~constant within one tick.
+
+---
+
+## Amendment 1 — 2026-12-15 09:50 AM CST (committed before any measurement for items below; answers Skeptic findings 1-5 on 7741473)
+
+What was already measured before this amendment (disclosed, not new): the stub numbers in the 7741473 handoff (flag on max 0.004 s with the work gap
+OUTSIDE the ego window), the first flag-on failure after_r2.log (max 0.116 s, work gap INSIDE the ego window), and the clip015 trace. Nothing
+listed below as a new check has been run.
+
+### A1. Disclosure: stub gap placement (Skeptic #2)
+The prereg AC3 never fixed where the 0.10-0.30 s work gap sits. cdccd44 put it inside the ego read window (inside _Vehicle.poll_sensors, pose
+sampled after it). That failed the 0.02 s bar (0.116 s, logs/c017/after_r2.log). In eb63c91 I moved the gap between _poll_cameras and the ego read and
+reported only that placement (0.004 s). That move came after a failing number and was not amended in writing. This amendment fixes that:
+both placements are tested from now on, and the in-window result is reported whichever way it falls. The bar (0.02 s-equivalent) is unchanged.
+Live relevance of the in-window case: ego, control probe and traffic share one round trip (collect_scene_lanes.py _read_vehicle_ctl, ~3310 and 4709-4741),
+and the existing live bench (/workspace/gvd-bench/loopprof_2026-12-02/x/*cam/ticks.jsonl) has veh_s p50 0.012-0.026 s, p90 0.077-0.167 s, max 0.096-0.228 s.
+
+### A2. Placement matrix and rules (new AC3b)
+Stub placements: P1 gap between camera poll and ego read (outside both windows); P2s gap inside the ego window, State sampled at the START of it;
+P2e same, State sampled at the END. Window widths: narrow U(0.004, 0.03) s, wide U(0.10, 0.30) s. Cases: P1, P2s-narrow, P2e-narrow, P2s-wide, P2e-wide.
+Design decision, made now: each stamp declares its own uncertainty sim_unc_s = k * (max(ego half-window of the two anchors) + camera half-window),
+k = sim s per perf s between the anchors. sim_how is "wide" when sim_unc_s > 0.02 (the bar); the loader (cam_sim_t / pose_at_cam) does not use "wide"
+stamps (row-pose fallback, fail closed, as capture_stamp does for unstamped frames). A repeat of a wide stamp stays "wide".
+Claims, per case: (i) every frame the loader resolves has error <= 0.02 s; (ii) every frame's error <= its declared sim_unc_s + 0.001 s; (iii) coverage
+(resolved / frames after the first tick) is reported. Required coverage >= 90% for P1 and both narrow cases. Wide cases: coverage is reported and NOT
+required; the bar is NOT claimed for them (a sample anywhere inside a 0.1-0.3 s window cannot be placed within 0.02 s from outside the game). (iv) to
+show that, the wide in-window case also reports the error of using sim_est unconditionally, which must exceed 0.02 s for at least one case; if it does not,
+the wide-case statement is withdrawn. If the narrow in-window cases fail (i)-(iii), I trace first (per-tick: window width, sample position, anchor error)
+and fix where the stamp is born, or report that they cannot meet the bar. Live consequence stated up front: with veh_s p90 near 0.08-0.17 s a share of live
+stamps will be "wide" and fall back to the row pose; the live prove must report that share.
+
+### A3. Flag-off byte identity (Skeptic #3)
+Compare EVERY file in the output folder, and the file SET (no missing, no extra), to a golden made on base 4661094. The golden stores sha256 of each
+file after one explicit normalisation: for .json/.jsonl files only, delete the keys named in TIME_KEYS (a list in the test, nothing else is stripped, no
+file is dropped), then re-serialise with sorted keys. TIME_KEYS is derived from a base-vs-base diff of 3 base runs and every key must be a wall/cpu time or
+duration; it is printed by the test. A unit check pins that the normaliser strips only the named keys. Raw files (PNG, STOP, ...) are compared raw.
+
+### A4. Behavioural fail-first (Skeptic #4)
+New check check_recorded_stamps_within_bar: runs the recorder (with --sim-stamp on when the flag exists, plain when it does not), takes for every frame the
+best pose the recording itself offers (sim stamp when present, else the existing perf cap_est bracket pose, else the row pose) and asserts max error <= 0.02 s.
+On base 4661094 it must fail with an AssertionError that carries the error numbers, not an ImportError or a missing flag. Log saved. For A2's narrow/wide
+checks the same applies against 7741473 (head before this amendment's fix): they must fail behaviourally there before the fix commit.
+
+### A5. Old clips (Skeptic #3, second half)
+A trimmed fixture of REAL clip015 rows (first 40 rows, only t/segment/ego/capture/cams meta) is committed under tests/fixtures and judged in
+test_sim_stamp.py always. The full-clip015 read is scripts/c017_clip015_check.py: exit 3 "NOT JUDGED" when /workspace/rv-preview/v2src/clip015 is absent,
+0 on pass, 1 on fail. It is not a test_*.py so CI (no clip015 there) does not turn red; it is run by hand and its log is in the handoff.
+
+### A6. Warp AC W1 (Skeptic #1; GVD ruling 08:53 AM CST moved it from #365)
+W1: clip015-style warp ratio (median over same-camera pairs of warped/unwarped flicker residual, gvd/rv-diff-temporal summary
+warp_validation.median_ratio_warped_over_unwarped) <= 0.50 on a FRESH IQU45 recording made with --sim-stamp on, poses taken at each camera's sim_est
+(loader pose_at_cam; frames whose stamp is "wide"/none use the row pose, and that share is reported). Baseline on clip015 with row poses: 0.6629 (#365).
+Checker: scripts/c017_warp_check.py <clip_dir>. Exit 0 = PASS, 1 = FAIL (ratio > 0.50), 3 = NOT JUDGED. NOT JUDGED (always printed with the reason) when:
+the clip dir or state.jsonl is missing; collect.json is missing or has no code_sha, or code_dirty is true, or code_sha's tree lacks python/data/sim_stamp.py;
+fewer than 50% of the side-camera frames carry a usable sim stamp (read/repeat); or the temporal warp tooling (gvd.rv_diffuse, on gvd/rv-diff-temporal,
+not on main) is not importable. On clip015 itself it must print NOT JUDGED (no stamps). IQU45 provenance cannot be verified by the script; it prints that.
+This AC is UNMET until such a recording exists. Offline tests cover the gates and the exit-code mapping with an injected ratio function; the
+measurement adapter has not run on real stamped data.
+
+### A7. Mutants and order
+New mutants are added for the new logic (unc formula, wide threshold, loader gate, repeat-of-wide, normaliser, fixture gate) and all must be killed or listed.
+Order: this amendment -> behavioural/placement tests committed and run FAILING on 7741473 / base -> fix -> tests pass.

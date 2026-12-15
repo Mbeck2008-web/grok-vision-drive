@@ -79,6 +79,9 @@ BRIDGE_REL_EDGE: float = 3.0  # HI..EDGE: a real depth step (a rim against what 
 BRIDGE_EDGE_ALPHA: float = 0.45
 BRIDGE_EDGE_MAX_PX: int = 24  # a bridge across a depth step (rel > HI) fades out by this run length
 BRIDGE_REL_END: float = 6.0  # ... and on to 0 here (an object against the far background: left empty)
+BRIDGE_STEP_ABS_M: float = 1.0  # rv-splats: a run whose two sides differ in depth by more than max(this, BRIDGE_STEP_REL x the nearer) is a
+BRIDGE_STEP_REL: float = BRIDGE_REL_LO  # depth discontinuity (a lead car against what is behind it): never bridged, the unseen area stays empty.
+# 0.10 put the hillside stripes back (clip_015 t160 stripe 0.0904 > 0.02); 0.4 (the 'one surface' bound above) gives 0.0071 and 0 px smear in the S1 box test
 DOME_SPLAT_MAX_RADIUS_PX: int = 3  # the sky dome (>= 0.9 x SKY_DOME_M) is smooth, so it may use bigger splats and stay gap-free
 
 __all__ = [
@@ -100,6 +103,7 @@ __all__ = [
     "occluder_alpha",
     "render_memory_far",
     "render_far",
+    "render_round_splats",
     "resize_bilinear",
 ]
 
@@ -471,6 +475,9 @@ def merged_neighbours(items) -> np.ndarray:
     return np.concatenate(out) if out else np.empty((0, 4), np.int32)
 
 
+_RECT_WRITE_CHUNK: int = 1 << 20  # render_gap_rects builds at most ~this many (point, row, col) writes at a time (~80 MB of int64 temporaries)
+
+
 def _rect_writes(y0, y1, x0, x1):
     """Per-point inclusive integer rectangles -> flat (point index, row, col) writes."""
     hh = np.maximum(y1 - y0 + 1, 0)
@@ -537,11 +544,24 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
     bg = np.asarray(_F.UNKNOWN_RGB, np.uint8)
 
     def paint(y0, y1, x0, x1, order_z):
-        ps, ys, xs = _rect_writes(y0, y1, x0, x1)
-        keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
-        ps, ys, xs = ps[keep], ys[keep], xs[keep]
-        o = np.lexsort((ps, -order_z[ps]))  # farthest first, nearest written last
-        return ps[o], ys[o], xs[o]
+        """Yield (point idx, row, col) writes in paint order (farthest first, ties by point index, nearest written last), in chunks of at most
+        ~_RECT_WRITE_CHUNK rectangle pixels: the writes of all points at once were 1-4 GB (clip_015 t060: 13 M+ writes of int64 temporaries)."""
+        cnt = np.maximum(y1 - y0 + 1, 0) * np.maximum(x1 - x0 + 1, 0)
+        order = np.lexsort((np.arange(cnt.size), -order_z))
+        cum = np.cumsum(cnt[order])
+        a = 0
+        while a < order.size:
+            b = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + int(_RECT_WRITE_CHUNK), side="right"))
+            b = max(b, a + 1)
+            idx = order[a:b]
+            a = b
+            ps, ys, xs = _rect_writes(y0[idx], y1[idx], x0[idx], x1[idx])
+            if ps.size == 0:
+                continue
+            ps = idx[ps]
+            keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+            if keep.any():
+                yield ps[keep], ys[keep], xs[keep]
 
     out_rgb = np.empty((h, w, 3), np.uint8)
     out_rgb[:] = bg
@@ -549,14 +569,16 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
     out_obs = np.zeros((h, w), bool)
     out_lab = np.full((h, w), -1, np.int32) if labels is not None else None
     out_hgt = np.zeros((h, w), np.float32)
-    ps, ys, xs = paint(top, bot, lef, rig, zs)
-    gi = sel[ps]
-    out_rgb[ys, xs] = np.asarray(cols, np.uint8)[gi]
-    out_depth[ys, xs] = zs[ps].astype(np.float32)
-    out_obs[ys, xs] = True
-    if out_lab is not None:
-        out_lab[ys, xs] = np.asarray(labels).reshape(-1)[gi].astype(np.int32)
-    out_hgt[ys, xs] = pts[gi, 2].astype(np.float32)
+    cols_u8 = np.asarray(cols, np.uint8)
+    labels_flat = None if out_lab is None else np.asarray(labels).reshape(-1)
+    for ps, ys, xs in paint(top, bot, lef, rig, zs):
+        gi = sel[ps]
+        out_rgb[ys, xs] = cols_u8[gi]
+        out_depth[ys, xs] = zs[ps].astype(np.float32)
+        out_obs[ys, xs] = True
+        if out_lab is not None:
+            out_lab[ys, xs] = labels_flat[gi].astype(np.int32)
+        out_hgt[ys, xs] = pts[gi, 2].astype(np.float32)
     s_rgb = np.zeros((h, w, 3), np.float32)
     s_dep = np.zeros((h, w), np.float32)
     s_alp = np.zeros((h, w), np.float32)
@@ -574,13 +596,11 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
         on = e > 0
         y0, y1, x0, x1 = (np.where(on, a, 1) for a in (y0, y1, x0, x1))  # empty ranges where there is no soft neighbour
         y1 = np.where(on, y1, y0 - 1)
-        ps, ys, xs = paint(y0, y1, x0, x1, zs)
-        if ps.size == 0:
-            continue
-        gi = sel[ps]
-        s_rgb[ys, xs] = np.asarray(cols, np.uint8)[gi]
-        s_dep[ys, xs] = zs[ps]
-        s_alp[ys, xs] = salpha[name][ps]
+        for ps, ys, xs in paint(y0, y1, x0, x1, zs):
+            gi = sel[ps]
+            s_rgb[ys, xs] = cols_u8[gi]
+            s_dep[ys, xs] = zs[ps]
+            s_alp[ys, xs] = salpha[name][ps]
     return out_rgb, out_depth, out_obs, out_lab, out_hgt, s_rgb, s_dep, s_alp
 
 
@@ -632,6 +652,33 @@ def inpaint_sky(sc, chase: CameraPose, *, reach_h: int = SKY_INPAINT_REACH_H_PX,
     return _F.SplatRender(rgb, nd.astype(dep.dtype), obs | cand, sc.label, sc.point_count, sc.height_m)
 
 
+def _step_veto(obs, surf, depth) -> np.ndarray:
+    """rv-splats: empty pixels on a run (vertical OR horizontal) whose two drawn ends differ in depth by more than
+    max(BRIDGE_STEP_ABS_M, BRIDGE_STEP_REL x the nearer end): the area a nearer object (a lead car) hides. Never bridged on either axis."""
+    H, W = obs.shape
+    veto = np.zeros((H, W), bool)
+    big = 10 * (H + W)
+    for axis in (0, 1):
+        o = obs if axis == 0 else obs.T
+        sf = surf if axis == 0 else surf.T
+        dep = (depth if axis == 0 else depth.T).astype(np.float64)
+        n0 = o.shape[0]
+        pos = np.arange(n0)[:, None] * np.ones((1, o.shape[1]), np.int64)
+        prv = np.maximum.accumulate(np.where(o, pos, -big), axis=0)
+        nxt = np.minimum.accumulate(np.where(o, pos, big)[::-1], axis=0)[::-1]
+        y, x = np.nonzero(~o & (prv >= 0) & (nxt < n0))
+        a, b = prv[y, x], nxt[y, x]
+        ok = sf[a, x] & sf[b, x]
+        y, x, a, b = y[ok], x[ok], a[ok], b[ok]
+        da, db = dep[a, x], dep[b, x]
+        jump = np.abs(da - db) > np.maximum(BRIDGE_STEP_ABS_M, BRIDGE_STEP_REL * np.minimum(da, db))
+        if axis == 0:
+            veto[y[jump], x[jump]] = True
+        else:
+            veto[x[jump], y[jump]] = True
+    return veto
+
+
 def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, ground_z_m: float = ELEV_GROUND_Z_M):
     """v5: terrain that no camera saw (a terrace top behind a rim, the lee of a bank) leaves empty runs between two *elevated* surfaces in
     a chase column / row. Such a run is neither a source row gap nor a stretched splat; it is softly bridged: the colour is the linear blend
@@ -645,6 +692,7 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
     o_rgb = rgb.astype(np.float64)
     out_rgb, out_dep, out_obs, out_hgt = o_rgb.copy(), depth.copy(), obs.copy(), hgt.copy()
     big = 10 * (H + W)
+    veto = _step_veto(obs, surf, depth)  # rv-splats: never fill across a depth jump (the area behind a lead car stays empty)
     for axis in (0, 1):
         e = elev if axis == 0 else elev.T
         sf = surf if axis == 0 else surf.T
@@ -653,7 +701,7 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
         pos = np.arange(n0)[:, None] * np.ones((1, e.shape[1]), np.int64)
         prv = np.maximum.accumulate(np.where(o, pos, -big), axis=0)
         nxt = np.minimum.accumulate(np.where(o, pos, big)[::-1], axis=0)[::-1]
-        cand = ~o & (prv >= 0) & (nxt < n0)
+        cand = ~o & (prv >= 0) & (nxt < n0) & ~(veto if axis == 0 else veto.T)
         y, x = np.nonzero(cand)
         a, b = prv[y, x], nxt[y, x]
         okb = sf[a, x] & sf[b, x] & (e[a, x] | e[b, x] | (b - a - 1 <= BRIDGE_FULL_PX))  # ground on both sides: only a pinhole-sized run (below)
@@ -712,9 +760,90 @@ def bridge_disocclusions(rgb, depth, obs, hgt, *, dome_m: float = SKY_DOME_M, gr
 FADE_LEVELS: int = 12  # alpha is quantised to this many layers for the composite
 
 
+ROUND_SPLAT_DEPTH_REL: float = 0.03  # rv-splats: splat pixels within this x the front depth (+ ROUND_SPLAT_DEPTH_ABS_M) of a pixel are one surface and blend
+ROUND_SPLAT_DEPTH_ABS_M: float = 0.15
+ROUND_SPLAT_CHUNK: int = 6_000_000  # max (point, pixel) writes per chunk: bounds the memory of a 2 M point frame
+
+
+def render_round_splats(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, size_px: float,
+                        labels: np.ndarray | None = None, max_radius_px: float | None = None):
+    """rv-splats: round, soft-edged splats instead of square dots. A point covers a disc of diameter max(``size_px``, its footprint in
+    px) (footprint capped at ``2 x max_radius_px``, default ``rv_far_view.RV_FAR_MAX_SPLAT_RADIUS_PX``), centred on its sub-pixel
+    projection. Two passes: a z-buffer (front depth per pixel), then only splat pixels on the front surface (within
+    ``ROUND_SPLAT_DEPTH_REL`` / ``_ABS_M``) blend their colour with a Gaussian weight (sigma = radius / 2): neighbouring splats of one
+    surface merge, a far splat never bleeds over a nearer surface. Label / height come from the front-most point. Returns a SplatRender."""
+    h, w = int(chase.height), int(chase.width)
+    rmax = float(_F.RV_FAR_MAX_SPLAT_RADIUS_PX if max_radius_px is None else max_radius_px)
+    out_rgb = np.empty((h, w, 3), np.uint8)
+    out_rgb[:] = np.asarray(_F.UNKNOWN_RGB, np.uint8)
+    out_lab = np.full((h, w), -1, np.int32) if labels is not None else None
+    p = np.asarray(pts, np.float64).reshape(-1, 3)
+    if p.shape[0] == 0:
+        return _F.SplatRender(out_rgb, np.zeros((h, w), np.float32), np.zeros((h, w), bool), out_lab, 0, np.zeros((h, w), np.float32))
+    c = (p - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+    zc = c[:, 2]
+    f = np.asarray(foot, np.float64).reshape(-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ok = np.all(np.isfinite(c), axis=1) & np.isfinite(f) & (zc > chase.near_m) & (zc <= chase.far_m)
+        u = chase.cx + chase.fx * c[:, 0] / zc
+        v = chase.cy - chase.fy * c[:, 1] / zc
+        rad = 0.5 * np.maximum(float(size_px), np.minimum(chase.fy * f / zc, 2.0 * rmax))
+    ok &= np.isfinite(u) & np.isfinite(v) & (u > -rmax - 1) & (u < w + rmax + 1) & (v > -rmax - 1) & (v < h + rmax + 1)
+    idx = np.nonzero(ok)[0]
+    u, v, zc, rad = u[idx], v[idx], zc[idx], rad[idx]
+    kk = np.ceil(rad).astype(np.int64)
+    zbuf = np.full(h * w, np.inf)
+
+    def writes(sel, k):
+        offs = np.arange(-k, k + 1, dtype=np.int64)
+        dy, dx = (a.reshape(-1) for a in np.meshgrid(offs, offs, indexing="ij"))
+        px = np.floor(u[sel])[:, None].astype(np.int64) + dx[None, :]
+        py = np.floor(v[sel])[:, None].astype(np.int64) + dy[None, :]
+        d2 = (px + 0.5 - u[sel, None]) ** 2 + (py + 0.5 - v[sel, None]) ** 2
+        r = rad[sel, None]
+        keep = ((d2 <= r * r) | ((dx == 0) & (dy == 0))[None, :]) & (px >= 0) & (px < w) & (py >= 0) & (py < h)
+        src = np.broadcast_to(sel[:, None], keep.shape)[keep]
+        sig = np.maximum(0.5 * rad[sel], 0.35)
+        wt = np.exp(-0.5 * d2[keep] / sig[np.nonzero(keep)[0]] ** 2)
+        return src, (py * w + px)[keep], wt
+
+    def chunks():
+        for k in np.unique(kk):
+            sel_all = np.nonzero(kk == k)[0]
+            step = max(1, ROUND_SPLAT_CHUNK // (2 * int(k) + 1) ** 2)
+            for s0 in range(0, sel_all.size, step):
+                yield writes(sel_all[s0:s0 + step], int(k))
+
+    for src, flat, _wt in chunks():
+        np.minimum.at(zbuf, flat, zc[src])
+    acc = np.zeros((h * w, 3))
+    wsum = np.zeros(h * w)
+    cc = np.asarray(cols, np.uint8).reshape(-1, 3)[idx].astype(np.float64)
+    best = np.full(h * w, -1, np.int64)
+    for src, flat, wt in chunks():
+        zf = zbuf[flat]
+        front = zc[src] <= zf * (1.0 + ROUND_SPLAT_DEPTH_REL) + ROUND_SPLAT_DEPTH_ABS_M
+        src, flat, wt = src[front], flat[front], wt[front]
+        wsum += np.bincount(flat, wt, minlength=h * w)
+        for ch in range(3):
+            acc[:, ch] += np.bincount(flat, wt * cc[src, ch], minlength=h * w)
+        top = zc[src] == zbuf[flat]
+        best[flat[top]] = src[top]
+    obs = wsum > 0
+    rgb = out_rgb.reshape(-1, 3)
+    rgb[obs] = np.clip(np.rint(acc[obs] / wsum[obs, None]), 0, 255).astype(np.uint8)
+    depth = np.where(obs, zbuf, 0.0).astype(np.float32)
+    hgt = np.zeros(h * w, np.float32)
+    has = best >= 0
+    hgt[has] = p[idx[best[has]], 2].astype(np.float32)
+    if out_lab is not None:
+        out_lab.reshape(-1)[has] = np.asarray(labels).reshape(-1)[idx[best[has]]].astype(np.int32)
+    return _F.SplatRender(rgb.reshape(h, w, 3), depth.reshape(h, w), obs.reshape(h, w), out_lab, int(idx.size), hgt.reshape(h, w))
+
+
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
                fade: bool = True, limit_foot: bool = True, close_gaps: bool = False, neighbours: np.ndarray | None = None,
-               sky_fill: bool = True, bridge_gaps: bool = True):
+               sky_fill: bool = True, bridge_gaps: bool = True, splat_px: float | None = None):
     """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
     (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
     is behind them (never over something nearer). ``close_gaps`` (opt-in, default off since v4): ``close_backdrop``. v4 also caps elevated
@@ -723,7 +852,10 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     v5 ``neighbours`` (``source_neighbours`` / ``merged_neighbours``, (N, 4), optional): elevated points within ``FAR_FOOT_BEYOND_M`` are drawn
     by ``render_gap_rects`` (filled exactly to the next source row / column, soft alpha edge, depth edges left empty) instead of the capped
     square, so a hillside has no stripes. Without it the v4 capped splat is used. ``bridge_gaps`` (default on, only with ``neighbours``): ``bridge_disocclusions``, the soft alpha bridge over runs no camera saw between two elevated surfaces. ``sky_fill`` (default on): ``inpaint_sky``, empty pixels
-    enclosed by dome take the nearest sky colour, nothing outside that footprint. Returns a SplatRender (labels / height from the opaque layer)."""
+    enclosed by dome take the nearest sky colour, nothing outside that footprint. Returns a SplatRender (labels / height from the opaque layer).
+
+    rv-splats ``splat_px`` (default None = the path above, unchanged): every opaque point is drawn by ``render_round_splats`` with that
+    minimum diameter (the gap rectangles and the disocclusion bridge are not used); faded points, sky inpaint as above."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
     foot = np.asarray(foot, np.float64)
@@ -735,13 +867,17 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     alpha = occluder_alpha(pts, chase) if fade else np.ones(len(pts), np.float32)
     solid = alpha >= 0.999
     rect = np.zeros(len(pts), bool)
-    if neighbours is not None and len(pts):
+    if neighbours is not None and len(pts) and splat_px is None:
         nbr = np.asarray(neighbours)
         if nbr.shape != (len(pts), 4):
             raise ValueError(f"neighbours {nbr.shape} / pts {pts.shape} mismatch")
         rect = solid & np.isfinite(zc) & (zc > 0.0) & (zc <= FAR_FOOT_BEYOND_M) & (pts[:, 2] >= ELEV_GROUND_Z_M)
     plain = solid & ~rect
-    base = _F.render_splats(pts[plain], cols[plain], foot[plain], chase, labels=None if labels is None else np.asarray(labels)[plain])
+    if splat_px is None:
+        base = _F.render_splats(pts[plain], cols[plain], foot[plain], chase, labels=None if labels is None else np.asarray(labels)[plain])
+    else:
+        base = render_round_splats(pts[plain], cols[plain], foot[plain], chase, size_px=float(splat_px),
+                                   labels=None if labels is None else np.asarray(labels)[plain])
     if rect.any():
         r_rgb, r_dep, r_obs, r_lab, r_hgt, s_rgb, s_dep, s_alp = render_gap_rects(
             pts, cols, np.asarray(foot0, np.float64), nbr, chase, np.nonzero(rect)[0], labels=labels)
@@ -762,7 +898,7 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
         base = _F.SplatRender(rgb0, dep0, obs0, lab0, base.point_count + int(rect.sum()), hgt0)
     if close_gaps:
         base = close_backdrop(base, chase)
-    if bridge_gaps and neighbours is not None:
+    if bridge_gaps and neighbours is not None and splat_px is None:
         b_rgb, b_dep, b_obs, b_hgt = bridge_disocclusions(base.rgb, base.depth_m, base.observed, base.height_m)
         base = _F.SplatRender(b_rgb, b_dep, b_obs, base.label, base.point_count, b_hgt)
     if solid.all():
@@ -790,21 +926,22 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
 
 
 def render_memory_far(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray, *, fade: bool = True,
-                      dilate_px: int = _F.MEMORY_DILATE_PX, voxel_m: float = _F.MEMORY_VOXEL_M):
+                      dilate_px: int = _F.MEMORY_DILATE_PX, voxel_m: float = _F.MEMORY_VOXEL_M, renderer=None):
     """v7: ``rv_far_view.render_memory`` with the occluder fade (the opt-in far path's memory layer).
 
     The fresh cloud is faded by ``render_far`` but the memory layer was drawn opaque (``occluder_alpha`` never saw its points), so a tunnel
     ceiling that lay between the chase camera and the ego, seen only on earlier ticks, was filled in at alpha 1. Here the memory points get
     the same ``occluder_alpha`` (points already in the chase frame, like ``render_memory``): solid points render as usual; faded ones are drawn
     in ``FADE_LEVELS`` alpha layers, most transparent first, blended over what the solid memory layer shows (never over something nearer).
-    With nothing faded (or ``fade=False``) the result is ``render_memory`` exactly. ``label`` = age in ms, as in ``render_memory``."""
+    With nothing faded (or ``fade=False``) the result is ``render_memory`` exactly. ``label`` = age in ms, as in ``render_memory``.
+    ``renderer`` goes to every ``render_memory`` call (rv-splats round splats; None = square tiles)."""
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(rgb, np.uint8).reshape(-1, 3)
     ft = np.asarray(foot, np.float64).reshape(-1)
     age = np.asarray(age_s, np.float64).reshape(-1)
     alpha = occluder_alpha(p, chase) if (fade and len(p)) else np.ones(len(p), np.float32)
     solid = alpha >= 0.999
-    base = _F.render_memory(p[solid], cols[solid], ft[solid], age[solid], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m)
+    base = _F.render_memory(p[solid], cols[solid], ft[solid], age[solid], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m, renderer=renderer)
     if solid.all():
         return base
     rgbf = base.rgb.astype(np.float64)
@@ -819,7 +956,7 @@ def render_memory_far(pts, rgb, foot, age_s, chase: CameraPose, observed: np.nda
         if sel.size == 0:
             continue
         a_k = FADE_ALPHA_FLOOR + (1.0 - FADE_ALPHA_FLOOR) * k / (FADE_LEVELS - 1)
-        lay = _F.render_memory(p[sel], cols[sel], ft[sel], age[sel], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m)
+        lay = _F.render_memory(p[sel], cols[sel], ft[sel], age[sel], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m, renderer=renderer)
         show = lay.observed & (~base.observed | (lay.depth_m < base.depth_m))
         rgbf[show] = a_k * lay.rgb[show].astype(np.float64) + (1.0 - a_k) * rgbf[show]
         new = show & ~obs

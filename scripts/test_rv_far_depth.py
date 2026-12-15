@@ -765,6 +765,58 @@ def test_row_gaps() -> None:
     print(f"test_rv_far_depth: row gaps OK (t160 stripe_frac {m['stripe_frac']:.4f}, v3 0.0000, v4 0.0794)")
 
 
+def _gap_rect_scene(layers: int, seed: int = 0):
+    """A 40 x 23 source grid (24 px apart on the 960 x 540 chase view) repeated at 'layers' planar depths: every point is fully connected to its
+    grid neighbours, so each draws a 24 x 24 px rectangle and the layers overlap ('layers' x 518 k writes in all)."""
+    from python.viz.reality_view_c import chase_pose_preset
+
+    chase = chase_pose_preset("far", 960, 540)
+    rows, cols = np.arange(6, 540, 24), np.arange(6, 960, 24)
+    nr, nc = len(rows), len(cols)
+    pts = np.concatenate([_chase_pts(chase, rows, cols, 20.0 + 3.0 * (k // 2)) for k in range(layers)])  # pairs of layers share a depth (z ties)
+    rng = np.random.default_rng(seed)
+    cols_rgb = rng.integers(0, 256, (len(pts), 3), dtype=np.uint8)
+    nb = np.full((len(pts), 4), -1, np.int32)
+    for k in range(layers):
+        for r in range(nr):
+            for c in range(nc):
+                i = k * nr * nc + r * nc + c
+                nb[i] = (i + nc if r + 1 < nr else -1, i - nc if r else -1, i + 1 if c + 1 < nc else -1, i - 1 if c else -1)
+    return chase, pts, cols_rgb, np.full(len(pts), 5.0), nb
+
+
+def test_gap_rects_bounded() -> None:
+    """RSS: render_gap_rects (the dots path of render_far, default since rv-splats a791169) builds its writes in bounded chunks. The old code
+    materialised every (point, row, col) write at once: a 26-layer scene (13.5 M writes) peaked at >1 GB of numpy temporaries (clip_015 t060:
+    peak RSS 4.0 GB vs the ~1 GB per tick round rule). Chunks are cut in paint order, so the picture is bit-identical to one chunk."""
+    import tracemalloc
+
+    chase, pts, rgb, ft, nb = _gap_rect_scene(26)
+    sel = np.arange(len(pts))
+    tracemalloc.start()
+    try:
+        D.render_gap_rects(pts, rgb, ft, nb, chase, sel)
+        peak = tracemalloc.get_traced_memory()[1] / 1048576.0
+    finally:
+        tracemalloc.stop()
+    assert peak < 250.0, f"render_gap_rects peak numpy allocation {peak:.0f} MB for 13.5 M rectangle writes (bound 250 MB): the writes are not chunked"
+    # same picture as ONE chunk (the old all-at-once order: farthest first, ties by point index, nearest written last)
+    chase, pts, rgb, ft, nb = _gap_rect_scene(6, seed=3)
+    sel = np.arange(len(pts))
+    keep = D._RECT_WRITE_CHUNK
+    try:
+        D._RECT_WRITE_CHUNK = 10 ** 9
+        one = D.render_gap_rects(pts, rgb, ft, nb, chase, sel, labels=np.arange(len(pts)))
+        D._RECT_WRITE_CHUNK = 5000  # ~ 600 chunks: cuts fall inside z ties and across overlapping rectangles
+        many = D.render_gap_rects(pts, rgb, ft, nb, chase, sel, labels=np.arange(len(pts)))
+    finally:
+        D._RECT_WRITE_CHUNK = keep
+    for name, a, b in zip(("rgb", "depth", "observed", "label", "height", "soft_rgb", "soft_depth", "soft_alpha"), one, many):
+        assert np.array_equal(a, b), f"render_gap_rects {name} differs between one chunk and many chunks"
+    assert one[2].sum() > 400000, "precondition: the scene covers most of the frame"
+    print(f"test_rv_far_depth: gap rects bounded OK (peak {peak:.0f} MB, 13.5 M writes; chunked == one chunk)")
+
+
 def _real_cloud(E, tick: int):
     """clip_015 points / colours / footprints of the three front cameras at ``tick`` (+ the source-grid neighbour table when the module has one)."""
     src = E.Src("clip015")
@@ -897,6 +949,7 @@ def main() -> None:
     test_no_stretch()
     test_neighbours()
     test_row_gaps()
+    test_gap_rects_bounded()
     test_sky_inpaint()
     print("test_rv_far_depth: OK")
 

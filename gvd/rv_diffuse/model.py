@@ -491,6 +491,7 @@ class RVSmoother(nn.Module):
         """Runtime fallback (gvd.rv_diffuse.fallback): if the model path raises, finishes after timeout_s, or the
         process RSS is over rss_limit_mb, rv is returned unchanged (bit-exact), logged and counted. Input validation
         errors still raise. fallback=False re-raises instead.
+        timeout_s is per caller (pass your own value); the 10 s default is kept on purpose, not raised, so slow CPU frames stay visible as timeout fallbacks.
         Returns an ndarray. return_status=True returns (out, status) instead, status = {"applied", "fallback",
         "reason": None | "exception" | "timeout" | "rss", "error"}; the same status is kept in last_smooth_status and
         counted in smooth_stats on this smoother (Skeptic N1: the caller can tell a fallback from a real result).
@@ -498,6 +499,7 @@ class RVSmoother(nn.Module):
         bit-exact. feather_px is legacy (it fed MEMORY px): with only holes editable it has no effect.
         strict=False: legacy low-band mode (VALID low band locked, MEMORY / UNKNOWN free).
         depth HxW float metres / bev HxWx4 float (gvd.rv_diffuse.geometry): optional 3D conditioning."""
+        self.last_smooth_status = None     # a call that raises leaves no stale status from the previous call
         out, status = self._smooth_with_status(rv, valid, steps, binary_mask=binary_mask, strict=strict,
                                                feather_px=feather_px, seed=seed, fallback=fallback,
                                                timeout_s=timeout_s, rss_limit_mb=rss_limit_mb, depth=depth, bev=bev)
@@ -516,7 +518,6 @@ class RVSmoother(nn.Module):
 
     def _smooth_with_status(self, rv, valid, steps, *, binary_mask, strict, feather_px, seed, fallback, timeout_s,
                             rss_limit_mb, depth=None, bev=None):
-        geo = {"depth": depth, "bev": bev} if (depth is not None or bev is not None) else {}
         rv = check_rv(rv)
         tri = tri_state(valid, rv.shape[:2], binary_mask)
         if depth is not None or bev is not None:
@@ -532,6 +533,10 @@ class RVSmoother(nn.Module):
             return FB.unchanged(rv), self._note_status("rss", d)
         try:
             res = self._smooth_checked(rv, tri, steps, strict, seed, depth, bev)
+        except FB.InvalidOutput as e:
+            d = str(e)
+            FB.record("invalid_output", d)
+            return FB.unchanged(rv), self._note_status("invalid_output", d)
         except Exception as e:  # noqa: BLE001  (any model failure -> renderer's own rv)
             d = f"{type(e).__name__}: {e}"
             FB.record("exception", d)
@@ -555,6 +560,7 @@ class RVSmoother(nn.Module):
             out = self.generate(rv, tri, steps, self.seed if seed is None else seed, depth=depth, bev=bev)
         finally:
             self.train(was)
+        FB.check_output(out)           # NaN / inf / outside [0, 255] -> InvalidOutput -> fallback "invalid_output"
         if strict:
             out = keep_non_holes(out, rv, tri)
         else:

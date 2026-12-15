@@ -4,12 +4,15 @@
 Locked (GVD ruling 9:24 AM CT) = layers 1 (observed), 3 (memory), 4 (sky). True holes for the hole ACs = layers 0
 (unfilled) + 2 (renderer hole fill). Also reports pair valid>0 (drawn, includes layer 2) for the #362 lock comparison.
 
-  python scripts/rv_diffuse_guard_eval.py [--pairs DIR] [--backbone tiny|sdxs-512-dreamshaper] [--limit N]
+  python scripts/rv_diffuse_guard_eval.py [--pairs DIR] [--backbone tiny|sdxs-512-dreamshaper] [--limit N] [--timeout-s S|none]
 
 Default pairs: $GVD_RV_VAL_SNAPSHOT or /workspace/gvd-data/rv_diffuse/zeroshot/val_snapshot/val. If the directory is
 absent the script prints SKIP and exits 0. --backbone tiny = random-weight TinyBackbone with the rv+valid side conv
 given random weights (worst case, no downloads); a checkpoint name needs the optional extra + fetched weights.
-Prints one JSON line. smooth() runs with timeout_s=None so a slow CPU frame is measured, not replaced by the timeout fallback; fallbacks counts any fallback that still happened. numpy + OpenCV (+ torch for the model).
+Prints one JSON line. Per-frame smooth(return_status=True): a frame whose status.fallback is true (exception, timeout
+or rss; rv returned unchanged) is NOT a smoothed frame: it is excluded from every pixel metric and counted in
+"fallbacks" {total, exception, timeout, rss}; "frames_smoothed" counts the applied frames. --timeout-s SECONDS sets the
+per-caller timeout (default: smooth()'s own 10 s default; "none" disables it). numpy + OpenCV (+ torch for the model). numpy + OpenCV (+ torch for the model).
 """
 from __future__ import annotations
 
@@ -23,6 +26,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from gvd.rv_diffuse.fallback import DEFAULT_TIMEOUT_S as FB_DEFAULT  # noqa: E402
 
 DEFAULT_PAIRS = "/workspace/gvd-data/rv_diffuse/zeroshot/val_snapshot/val"
 LOCKED_LAYERS = (1, 3, 4)
@@ -42,28 +47,34 @@ def build(backbone: str, seed: int = 5):
     return RVSmoother.from_pretrained(backbone)
 
 
-def evaluate(pairs: Path, backbone: str, limit: int | None = None) -> dict:
+def evaluate(pairs: Path, backbone: str, limit: int | None = None, timeout_s: float | None = FB_DEFAULT) -> dict:
     from gvd.rv_diffuse.data import iter_pairs
     m = build(backbone)
     files = sorted(pairs.glob("*.npz"))[: limit or None]
     c = {k: 0 for k in ("locked", "locked_changed", "holes02", "holes02_changed", "drawn", "drawn_changed", "layer2",
                         "layer2_changed", "layer5", "layer5_changed")}
-    fallbacks = 0
-    from gvd.rv_diffuse import fallback as FB
-    FB.reset_fallback_stats()
+    fallbacks = {"total": 0, "exception": 0, "timeout": 0, "rss": 0}
+    frames_smoothed = 0
+    n_pairs = 0
     for f in files:
         (q,) = list(iter_pairs(f))
         if "layer" not in q:
             continue
+        n_pairs += 1
         rv, layer = q["rv"], q["layer"]
-        out = m.smooth(rv, q["tri"], steps=1, timeout_s=None)   # offline measurement: do not let the runtime timeout hide the guard
+        out, st = m.smooth(rv, q["tri"], steps=1, timeout_s=timeout_s, return_status=True)
+        if st["fallback"]:                       # rv unchanged: not a smoothed frame, never enters the pixel metrics
+            fallbacks["total"] += 1
+            fallbacks[st["reason"]] += 1
+            continue
+        frames_smoothed += 1
         ch = (out != rv).any(-1)
         for name, mask in (("locked", np.isin(layer, LOCKED_LAYERS)), ("holes02", np.isin(layer, HOLE_LAYERS)),
                            ("drawn", q["valid"] > 0), ("layer2", layer == 2), ("layer5", layer == 5)):
             c[name] += int(mask.sum())
             c[name + "_changed"] += int(ch[mask].sum())
-    fallbacks = FB.fallback_stats()["total"]
-    res = {"pairs": len(files), "backbone": backbone, "fallbacks": fallbacks}
+    res = {"pairs": n_pairs, "backbone": backbone, "frames_smoothed": frames_smoothed, "fallbacks": fallbacks,
+           "timeout_s": timeout_s}
     for name in ("locked", "holes02", "drawn", "layer2", "layer5"):
         res[name + "_px"] = c[name]
         res[name + "_changed"] = c[name + "_changed"]
@@ -76,12 +87,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pairs", default=os.environ.get("GVD_RV_VAL_SNAPSHOT", DEFAULT_PAIRS))
     ap.add_argument("--backbone", default="tiny")
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--timeout-s", default=None, help="per-caller smooth timeout in seconds, or 'none' (default: smooth's 10 s)")
     a = ap.parse_args(argv)
     pairs = Path(a.pairs)
     if not pairs.is_dir() or not any(pairs.glob("*.npz")):
         print(f"SKIP rv_diffuse_guard_eval: pairs absent ({pairs})")
         return 0
-    print(json.dumps(evaluate(pairs, a.backbone, a.limit)))
+    t = FB_DEFAULT if a.timeout_s is None else (None if str(a.timeout_s).lower() == "none" else float(a.timeout_s))
+    print(json.dumps(evaluate(pairs, a.backbone, a.limit, timeout_s=t)))
     return 0
 
 

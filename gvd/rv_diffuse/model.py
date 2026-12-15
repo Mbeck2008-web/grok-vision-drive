@@ -383,6 +383,7 @@ class RVSmoother(nn.Module):
         """Runtime fallback (gvd.rv_diffuse.fallback): if the model path raises, finishes after timeout_s, or the
         process RSS is over rss_limit_mb, rv is returned unchanged (bit-exact), logged and counted. Input validation
         errors still raise. fallback=False re-raises instead.
+        timeout_s is per caller (pass your own value); the 10 s default is kept on purpose, not raised, so slow CPU frames stay visible as timeout fallbacks.
         Returns an ndarray. return_status=True returns (out, status) instead, status = {"applied", "fallback",
         "reason": None | "exception" | "timeout" | "rss", "error"}; the same status is kept in last_smooth_status and
         counted in smooth_stats on this smoother (Skeptic N1: the caller can tell a fallback from a real result).

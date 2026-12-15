@@ -58,7 +58,7 @@ def _run(fail_on: set[int], reason: str = "exception") -> tuple[dict, dict]:
                 if reason == "exception":
                     raise RuntimeError(f"injected failure on frame {i}")
                 import time
-                time.sleep(0.3)
+                time.sleep(6.0)
             return real_gen(*a, **k)
         m.generate = gen
         return m
@@ -68,22 +68,24 @@ def _run(fail_on: set[int], reason: str = "exception") -> tuple[dict, dict]:
         _write_pairs(d)
         E.build = build
         try:
-            kw = {"timeout_s": 0.05} if reason == "timeout" else {}
+            kw = {"timeout_s": 3.0} if reason == "timeout" else {}
             res = E.evaluate(d, "tiny", **kw)
         finally:
             E.build = real_build
         # expected pixel counts over the applied frames only, recomputed with a fresh model that never fails
         m = real_build("tiny")
-        exp = {k: 0 for k in ("locked", "locked_changed", "holes02", "holes02_changed")}
-        allf = {k: 0 for k in exp}
+        exp = {k: 0 for k in ("locked", "locked_changed", "holes02", "holes02_changed", "layer2", "layer2_changed")}
+        allf = {k: 0 for k in ("locked", "locked_changed", "holes02", "holes02_changed")}
         for i, f in enumerate(sorted(d.glob("*.npz"))):
             (q,) = list(iter_pairs(f))
             out = m.smooth(q["rv"], q["tri"], steps=1, timeout_s=None, fallback=False)
             ch = (out != q["rv"]).any(-1)
             layer = q["layer"]
-            for name, mask in (("locked", np.isin(layer, (1, 3, 4))), ("holes02", np.isin(layer, (0, 2)))):
-                allf[name] += int(mask.sum())
-                allf[name + "_changed"] += int(ch[mask].sum())
+            for name, mask in (("locked", np.isin(layer, (1, 3, 4))), ("holes02", np.isin(layer, (0, 2))),
+                               ("layer2", layer == 2)):
+                if name != "layer2":
+                    allf[name] += int(mask.sum())
+                    allf[name + "_changed"] += int(ch[mask].sum())
                 if i not in fail_on:
                     exp[name] += int(mask.sum())
                     exp[name + "_changed"] += int(ch[mask].sum())
@@ -98,8 +100,8 @@ def test_exception_fallback_frames_excluded_and_counted() -> None:
     assert isinstance(fb, dict), f"fallbacks must report total + by reason, got {fb!r}"
     assert fb["total"] == 2 and fb["exception"] == 2 and fb["timeout"] == 0 and fb["rss"] == 0, fb
     for k in ("locked", "locked_changed", "holes02", "holes02_changed"):
-        assert res[k] == exp[k], (k, res[k], exp[k])
-    assert res["holes02_changed"] == exp["holes02_changed"] < exp["_all_holes02_changed"] or exp["holes02_changed"] == exp["_all_holes02_changed"]
+        assert res[k + "_px" if not k.endswith("_changed") else k] == exp[k], (k, res, exp)
+    assert exp["holes02_changed"] < exp["_all_holes02_changed"], "fixture: applied frames must change hole px"
 
 
 def test_timeout_fallback_frames_excluded_and_counted() -> None:
@@ -110,6 +112,8 @@ def test_timeout_fallback_frames_excluded_and_counted() -> None:
     assert fb["total"] == 1 and fb["timeout"] == 1 and fb["exception"] == 0, fb
     assert res["holes02_px"] == exp["holes02"], (res["holes02_px"], exp["holes02"])
     assert res["holes02_changed"] == exp["holes02_changed"], (res["holes02_changed"], exp["holes02_changed"])
+    # the fallback frame's unchanged rv would otherwise count as unsmoothed hole px
+    assert res["layer2_changed"] == exp["layer2_changed"], (res["layer2_changed"], exp["layer2_changed"])
 
 
 def test_no_fallback_counts_all_frames() -> None:

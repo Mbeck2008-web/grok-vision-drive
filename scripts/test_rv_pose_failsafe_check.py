@@ -116,6 +116,52 @@ def f4_negative_graded_lag_is_graded() -> None:
     print("F4 OK: narrow injected -0.057 s is graded and passes when recovered")
 
 
+def f5_near_bar_and_threshold_boundary() -> None:
+    # T1 (Skeptic 3e66e63): (a) a +0.02 s offset on the applied lag of a graded camera must fail (bar 0.01425 s);
+    # (b) a camera injected at exactly -0.2 s is fail-safe and must apply no lag; (c) a camera injected at -0.19 s is graded.
+    import rv_pose_failsafe_check as F
+    import rv_pose_synth as S
+    tmp = Path(tempfile.mkdtemp(prefix="rvpose_f5a_"))
+    S.write_clip(tmp, {**F.OTHERS, "wide": F.CASES["A"]}, 46, seed=F.SEED)
+    base = _quiet(F.judge_case, tmp, F.CASES["A"], log=lambda *_: None)
+    assert base["ok"] and abs(base["recovery_bar_s"] - 0.01425) < 1e-12, base["recovery_bar_s"]
+    for cam, inj in F.OTHERS.items():
+        real, fake = _tampered(F, cam, lag_s=inj + 0.02)
+        F.T.build_table = fake
+        try:
+            r = _quiet(F.judge_case, tmp, F.CASES["A"], log=lambda *_: None)
+        finally:
+            F.T.build_table = real
+        assert not r["ok"] and not r["per_cam_wrong_lag_rule"][cam]["ok"], (cam, r["per_cam_wrong_lag_rule"])
+    # a +0.01 s offset is inside the bar and must still pass (the bar itself is not moved)
+    real, fake = _tampered(F, "narrow", lag_s=F.OTHERS["narrow"] + 0.01)
+    F.T.build_table = fake
+    try:
+        assert _quiet(F.judge_case, tmp, F.CASES["A"], log=lambda *_: None)["ok"]
+    finally:
+        F.T.build_table = real
+
+    def judge_with_narrow(inj_narrow: float):
+        d = Path(tempfile.mkdtemp(prefix="rvpose_f5_"))
+        old = dict(F.OTHERS)
+        F.OTHERS = {"narrow": inj_narrow, "narrowB": 0.067}
+        try:
+            S.write_clip(d, {**F.OTHERS, "wide": F.CASES["A"]}, 46, seed=F.SEED)
+            return _quiet(F.judge_case, d, F.CASES["A"], log=lambda *_: None)
+        finally:
+            F.OTHERS = old
+
+    rb = judge_with_narrow(-0.2)
+    nb = rb["per_cam_wrong_lag_rule"]["narrow"]
+    assert nb["injected_s"] == -0.2 and nb["rule"].startswith("fail-safe"), nb  # exactly -0.2 is fail-safe
+    assert nb["applied_s"] == 0.0 and not nb["identified"] and nb["ok"], nb  # and it applies no lag
+    rc_ = judge_with_narrow(-0.19)
+    nc = rc_["per_cam_wrong_lag_rule"]["narrow"]
+    assert nc["injected_s"] == -0.19 and nc["rule"].startswith("graded"), nc  # -0.19 is graded
+    print(f"F5 OK: +0.02 s offset fails (bar {base['recovery_bar_s']}); narrow -0.2 -> {nb['rule']}, identified={nb['identified']}, applied {nb['applied_s']}; "
+          f"narrow -0.19 -> {nc['rule']}, identified={nc['identified']}, applied {nc['applied_s']}, ok={nc['ok']}")
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("F1-F2", "cv2 not installed")
@@ -124,6 +170,7 @@ def main() -> None:
     f2_every_camera_checked()
     f3_wide_tamper_and_exit_code()
     f4_negative_graded_lag_is_graded()
+    f5_near_bar_and_threshold_boundary()
     print("test_rv_pose_failsafe_check: OK")
 
 

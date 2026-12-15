@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Offline guard eval on real Tracer val pairs: how many locked / hole pixels the DEFAULT RVSmoother.smooth changes.
 
+Numbers from this script are a MASK CHECK with a random tiny backbone, not model quality (locked px are held by
+keep_non_holes for any model output).
+
 Locked (GVD ruling 9:24 AM CT) = layers 1 (observed), 3 (memory), 4 (sky). True holes for the hole ACs = layers 0
 (unfilled) + 2 (renderer hole fill). Also reports pair valid>0 (drawn, includes layer 2) for the #362 lock comparison.
 

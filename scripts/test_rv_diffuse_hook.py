@@ -735,6 +735,14 @@ def h10_swallowed_model_failure():
             check(f"H10b2 make_status {form}/{reason}: raw frame, FAILED, reason in the log line", o is rv and h.last == {"status": "failed"} and len(log.lines) == 1 and reason in log.lines[0] and "ValueError: x" in log.lines[0], str(log.lines))
         h, log, _ = hook(_StatusFake(FB.make_status(None), form))
         check(f"H10b2 make_status(None) {form} -> applied", h.apply(rv, tri, lock=lk) is not rv and h.stats["applied"] == 1 and not log.lines)
+    # (b3) each key of #361's status alone must be enough (no redundancy hiding a dropped key)
+    for form in ("dict", "obj"):
+        for label, st in (("fallback flag only", {"fallback": True, "reason": "rss", "error": None}), ("applied False only", {"applied": False, "reason": "rss", "error": None})):
+            h, log, _ = hook(_StatusFake(st, form))
+            check(f"H10b3 {form} {label}: FAILED", h.apply(rv, tri, lock=lk) is rv and h.last == {"status": "failed"} and len(log.lines) == 1, str(log.lines))
+        for label, st in (("fallback False only", {"fallback": False}), ("applied True only", {"applied": True})):
+            h, log, _ = hook(_StatusFake(st, form))
+            check(f"H10b3 {form} {label}: applied", h.apply(rv, tri, lock=lk) is not rv and h.stats["applied"] == 1 and not log.lines, str(log.lines))
     # (c2) last_smooth_status (#361 attribute) without return_status
     for st, bad in ((FB.make_status("timeout", "9 s > 5 s"), True), (FB.make_status(None), False)):
         class LSS:

@@ -402,37 +402,40 @@ def check_o9_render_hash(tmp: Path) -> None:
     print(f"O9 render: {len(clip.t) - 3 + 1} render_tick images (memory on + off) == 938903c sha256 {RENDER_HASH_938903C[:12]} OK")
 
 
-def check_o12_partial_view() -> None:
+def check_o12_partial_view(only="abc") -> None:
     from python.viz import rv_obj_memory as OM
 
     gnd = _ground(-5, 5, 0, 5)
-    # (a) stationary car at (10, 20): whole x3, then only its x >= 10 half visible (centroid of the visible part jumps ~1.1 m), then hidden
-    m = OM.ObjectMemory()
-    for k in range(3):
-        _ing(m, [_car(10.0, 20.0), gnd], 0.15 * k)
-    _ing(m, [_cut(_car(10.0, 20.0), xmin=10.0), gnd], 0.15 * 3)  # one half-visible tick, then it is gone (a steady half view would reset v to 0)
-    t_last = 0.15 * 3  # last time any part of the car was seen
-    for k in range(1, 8):  # hidden: only far ground is ingested
-        _ing(m, [gnd], t_last + 0.15 * k)
-    for dt in (0.0, 5.0, 14.8):
-        b = m.query(t_last + dt)
-        assert len(b.ids) == 1, (dt, b.ids)
-        err = float(np.hypot(*(b.centre[0] - np.array([10.0, 20.0]))))
-        assert err < 1.5 and float(np.hypot(*b.vel[0])) < 0.5, f"stationary half-occluded car drifted {err:.2f} m, v {b.vel[0]} at +{dt} s"
-    # (b) whole, whole, half, whole (last seen): still stationary, the whole box is adopted back and no half <-> whole velocity sticks
-    m = OM.ObjectMemory()
-    for k, part in enumerate([_car(10.0, 20.0), _car(10.0, 20.0), _cut(_car(10.0, 20.0), xmin=10.0), _car(10.0, 20.0)]):
-        _ing(m, [part, gnd], 0.15 * k)
-    b = m.query(0.45 + 14.0)
-    assert len(b.ids) == 1 and float(np.hypot(*b.vel[0])) < 0.5 and float(np.hypot(*(b.centre[0] - [10.0, 20.0]))) < 0.5, (b.centre, b.vel)
-    # (c) 5 m/s car seen whole at t = 0 / 0.5, then only its far half is visible at t = 1.0 (true centre x = 15): the 5 m/s track must survive
-    m = OM.ObjectMemory()
-    _ing(m, [_car(10.0, 20.0), gnd], 0.0)
-    _ing(m, [_car(12.5, 20.0), gnd], 0.5)
-    _ing(m, [_cut(_car(15.0, 20.0), xmin=15.0), gnd], 1.0)
-    b = m.query(4.0)  # true centre x = 10 + 5 * 4 = 30
-    assert len(b.ids) == 1 and abs(b.centre[0, 0] - 30.0) < 1.5 and abs(b.vel[0, 0] - 5.0) < 0.5, f"moving partly hidden car: centre {b.centre[0]}, v {b.vel[0]}"
-    print("O12 partial view: stationary half-hidden car stays within 1.5 m for 14.8 s (v < 0.5), whole -> half -> whole stays put, 5 m/s car keeps its track OK")
+    if "a" in only:
+        # (a) stationary car at (10, 20): whole x3, then only its x >= 10 half visible (centroid of the visible part jumps ~1.1 m), then hidden
+        m = OM.ObjectMemory()
+        for k in range(3):
+            _ing(m, [_car(10.0, 20.0), gnd], 0.15 * k)
+        _ing(m, [_cut(_car(10.0, 20.0), xmin=10.0), gnd], 0.15 * 3)  # one half-visible tick, then it is gone (a steady half view would reset v to 0)
+        t_last = 0.15 * 3  # last time any part of the car was seen
+        for k in range(1, 8):  # hidden: only far ground is ingested
+            _ing(m, [gnd], t_last + 0.15 * k)
+        for dt in (0.0, 5.0, 14.8):
+            b = m.query(t_last + dt)
+            assert len(b.ids) == 1, (dt, b.ids)
+            err = float(np.hypot(*(b.centre[0] - np.array([10.0, 20.0]))))
+            assert err < 1.5 and float(np.hypot(*b.vel[0])) < 0.5, f"stationary half-occluded car drifted {err:.2f} m, v {b.vel[0]} at +{dt} s"
+    if "b" in only:
+        # (b) whole, whole, half, whole (last seen): still stationary, the whole box is adopted back and no half <-> whole velocity sticks
+        m = OM.ObjectMemory()
+        for k, part in enumerate([_car(10.0, 20.0), _car(10.0, 20.0), _cut(_car(10.0, 20.0), xmin=10.0), _car(10.0, 20.0)]):
+            _ing(m, [part, gnd], 0.15 * k)
+        b = m.query(0.45 + 14.0)
+        assert len(b.ids) == 1 and float(np.hypot(*b.vel[0])) < 0.5 and float(np.hypot(*(b.centre[0] - [10.0, 20.0]))) < 0.5, (b.centre, b.vel)
+    if "c" in only:
+        # (c) 5 m/s car seen whole at t = 0 / 0.5, then only its far half is visible at t = 1.0 (true centre x = 15): the 5 m/s track must survive
+        m = OM.ObjectMemory()
+        _ing(m, [_car(10.0, 20.0), gnd], 0.0)
+        _ing(m, [_car(12.5, 20.0), gnd], 0.5)
+        _ing(m, [_cut(_car(15.0, 20.0), xmin=15.0), gnd], 1.0)
+        b = m.query(4.0)  # true centre x = 10 + 5 * 4 = 30
+        assert len(b.ids) == 1 and abs(b.centre[0, 0] - 30.0) < 1.5 and abs(b.vel[0, 0] - 5.0) < 0.5, f"moving partly hidden car: centre {b.centre[0]}, v {b.vel[0]}"
+    print(f"O12[{only}] partial view: stationary half-hidden car stays within 1.5 m for 14.8 s (v < 0.5), whole -> half -> whole stays put, 5 m/s car keeps its track OK")
 
 
 def _leak_p(P, target: str, ticks, how: str):

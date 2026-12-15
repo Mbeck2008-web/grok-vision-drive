@@ -4,8 +4,13 @@ Per tracked dynamic object (CAR / TRUCK / TRUCK_TRAILERS points) keep the last w
 last-seen time; propagate at constant velocity for up to OBJ_MAX_AGE_S (== the RV memory age cap, 15 s) with confidence decaying
 linearly to 0 there; drop an object when a live view shows its propagated footprint empty (contradicted).
 
+Velocity only from consistent views (prereg addendum 2, A2-1): a matched detection whose box is SMALLER than the stored one by more than
+OBJ_VEL_EXTENT_TOL_M is a partial view (the visible-part centroid jumps with the visible share, which a one-step difference would read as a
+velocity): the stored box and velocity are kept (centre propagated), only t_seen is refreshed; a LARGER box (more of the car seen) replaces
+the stored one without a velocity update. No smoothing, no lower speed cap, never run on real vehicle clouds (clip015 has none).
+
 Consumers: python/viz/rv_diff_cond.py (extra BEV conditioning planes, opt-in) and the AC1 eval script only. Never drawn into the splat /
-dot render, never a driving-model input, no safety-path imports (numpy + stdlib only; pinned by scripts/test_rv_bev_objmem.py O10).
+dot render, never a driving-model input, no safety-path imports (numpy + stdlib + the age constant from rv_bev_densify only; pinned by scripts/test_rv_bev_objmem.py O10).
 World frame = z up, metres. Deterministic: the result does not depend on the order of the input points.
 """
 from __future__ import annotations
@@ -23,6 +28,7 @@ OBJ_MIN_PTS = 15  # a vehicle component with fewer points is not an object
 OBJ_MIN_EXTENT_M = 0.5  # each box extent is at least this
 ASSOC_GATE_M = 3.0  # propagated centre -> detection centre gate
 OBJ_MAX_SPEED_MPS = 60.0
+OBJ_VEL_EXTENT_TOL_M = 0.3  # a half extent this much smaller than the stored one = partial view: no velocity update (< one 0.4 m cell)
 CONTRA_FRAC = 0.5  # share of footprint cells seen empty that drops an unmatched object
 CONTRA_MIN_CELLS = 2
 OBJ_MAX_OBJECTS = 512  # RAM bound: the most recently seen are kept
@@ -194,7 +200,12 @@ class ObjectMemory:
                 matched_obj[i] = matched_det[j] = True
                 centre, yaw, half, z0, z1, cls = dets[j]
                 dt = t - self._t[i]
-                if dt > 0:
+                hs_old, hs_new = np.sort(self._half[i]), np.sort(half)
+                if np.any(hs_new < hs_old - OBJ_VEL_EXTENT_TOL_M):  # partial view: keep the fuller box and the velocity, only refresh t_seen
+                    self._c[i] = self._c[i] + self._v[i] * max(dt, 0.0)
+                    self._t[i] = t
+                    continue
+                if dt > 0 and not np.any(hs_new > hs_old + OBJ_VEL_EXTENT_TOL_M):  # consistent view: velocity from the centre shift
                     v = (centre - self._c[i]) / dt
                     sp = float(np.hypot(v[0], v[1]))
                     self._v[i] = v * (OBJ_MAX_SPEED_MPS / sp) if sp > OBJ_MAX_SPEED_MPS else v

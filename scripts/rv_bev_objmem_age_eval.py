@@ -9,6 +9,7 @@ ticks incrementally (== a fresh warm-up of every earlier tick, scripts/test_rv_b
 the conditioning is fused with rv_diff_cond.conditioning_from_cloud exactly as fuse_conditioning does, once per cap. GT = the held-out cam's
 own recorded depth, read after both fusions, in this process only. PRIMARY = pairs whose row is >= 15 s after the clip start.
 Bar: median P10(15 s) >= median P10(10 s) - 0.020 on PRIMARY -> MET, else UNMET AC; < 10 GT-readable PRIMARY pairs -> NOT JUDGED.
+Report-only TAIL (prereg addendum 2, A2-3; no bar, no verdict change): per-pair d = P10(15 s) - P10(10 s): n_worse, worst 5, p10 / p50 / p90, mean.
 P10 = share of GT-valid depth px within 10 %; C10 = within-10 % px / GT-valid px (coverage, reported); px_mem reported. CPU only.
 """
 from __future__ import annotations
@@ -55,6 +56,17 @@ def incremental(P, clip, cam: str, rows, caps, road, dynamic):
                 m.ingest(w, cl.cols, cl.labels, cl.cam_index, float(clip.t[k]), dynamic_ids=dynamic)
 
 
+def tail_report(per, lo="cap10", hi="cap15", k=5):
+    """Paired tail of d = P10(hi) - P10(lo) over per-pair records (report-only): counts worse, worst k pairs, p10 / p50 / p90, mean."""
+    if not per:
+        return {"pairs": 0}
+    d = np.array([r[hi]["P10"] - r[lo]["P10"] for r in per], np.float64)
+    order = sorted(range(len(per)), key=lambda i: (d[i], per[i]["pair"]))[:k]
+    return {"pairs": len(per), "n_worse": int((d < 0).sum()), "n_worse_gt_1pt": int((d < -0.01).sum()),
+            "worst5": [{"pair": per[i]["pair"], "d": float(d[i]), "px_mem_delta": int(per[i][hi]["px_mem"] - per[i][lo]["px_mem"])} for i in order],
+            "p10": float(np.percentile(d, 10)), "p50": float(np.percentile(d, 50)), "p90": float(np.percentile(d, 90)), "mean": float(d.mean())}
+
+
 def med(xs):
     return None if not xs else float(np.median(xs))
 
@@ -64,11 +76,19 @@ def main(argv=None) -> int:
     import rv_far_preview as P
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--pairs-dir", required=True)
-    ap.add_argument("--clip", required=True, help="NAME=DIR")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--pairs-dir")
+    ap.add_argument("--clip", help="NAME=DIR")
+    ap.add_argument("--out")
     ap.add_argument("--caps", default="10,15")
+    ap.add_argument("--retail", default=None, help="print the tail of an existing result json and exit (no measurement)")
     a = ap.parse_args(argv)
+    if a.retail:
+        res = json.loads(Path(a.retail).read_text())
+        lo, hi = f"cap{min(res['caps']):g}", f"cap{max(res['caps']):g}"
+        print(json.dumps({n: tail_report(sel, lo, hi) for n, sel in (("PRIMARY", [r for r in res["per_pair"] if r["primary"]]), ("ALL", res["per_pair"]))}, indent=1))
+        return 0
+    if not (a.pairs_dir and a.clip and a.out):
+        ap.error("--pairs-dir, --clip and --out are required unless --retail is given")
     name, _, cdir = a.clip.partition("=")
     caps = tuple(float(x) for x in a.caps.split(","))
     t_start = time.time()
@@ -136,6 +156,8 @@ def main(argv=None) -> int:
                       "px_mem_median": med([r[k]["px_mem"] for r in sel]), "px_mem_total": int(sum(r[k]["px_mem"] for r in sel)),
                       "gt_valid_cov_median": med([r[k]["gt_valid_cov"] for r in sel])}
         out[setname] = agg
+    out["TAIL"] = {n: tail_report(sel, f"cap{min(caps):g}", f"cap{max(caps):g}")
+                   for n, sel in (("PRIMARY", [r for r in per if r["primary"]]), ("ALL", per))}
     pr = out["PRIMARY"]
     lo, hi = f"cap{min(caps):g}", f"cap{max(caps):g}"
     if pr["pairs"] < MIN_PRIMARY:
@@ -146,7 +168,7 @@ def main(argv=None) -> int:
     out["wall_s"] = round(time.time() - t_start, 1)
     out["peak_rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
     Path(a.out).write_text(json.dumps(out, indent=1) + "\n")
-    print(json.dumps({k: out[k] for k in ("head", "n_pairs", "n_scored", "PRIMARY", "ALL", "AC1_verdict", "wall_s", "peak_rss_mb")}))
+    print(json.dumps({k: out[k] for k in ("head", "n_pairs", "n_scored", "PRIMARY", "ALL", "TAIL", "AC1_verdict", "wall_s", "peak_rss_mb")}))
     return 0
 
 

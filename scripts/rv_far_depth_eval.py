@@ -222,7 +222,7 @@ def run_tick(src: Src, i: int, mode: str, chase, **over):
 
 
 # ---- v6: "seen but dropped" (Redesigner's B) without the voxel store ---------------------------------------------------------
-B_WINDOW_S = 10.0  # F.MEMORY_MAX_AGE_S
+B_WINDOW_S = 10.0  # own 10 s eval window of this script; NOT F.MEMORY_MAX_AGE_S (now 15 s, rv-bev-objmem); follow-up: bind or keep, GVD ruling 4:10 PM CT
 
 
 def pose_clip(src: Src):

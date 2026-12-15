@@ -394,6 +394,12 @@ def make_enhance(clip: Clip, *, retex: bool = True, memory: bool = True, sky: bo
     return Enhance(retex=retex, sky=sky, shadow=shadow, memory=F.WorldMemory() if memory else None, vehicle_ids=veh)
 
 
+def bev_ingest_tick(clip: Clip, i: int, mask_mode: str, road: set[int], stride=None, budget=None) -> None:
+    """BEV memory ingest of recorded tick i, independent of the image-space memory (so --no-memory / --legacy do not starve it)."""
+    cloud, _ = gather(clip, i, mask_mode, road, stride=stride, budget=budget)
+    bev_ingest(clip, i, cloud)
+
+
 def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> None:
     """Store this tick's points in world coordinates; GT vehicle-labelled points (and their margin) are not."""
     if getattr(clip, "bev_densify", False):
@@ -569,11 +575,24 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         if nb is not None:
             nbr_out[0] = nb
         pts = rc.pts
+    # L5: the renderer breaks an exact depth tie by point index (later index wins). Memory / fill points are appended AFTER the
+    # camera points, so they would win ties. Draw them FIRST (camera points last) so an equal-depth camera point keeps its pixel;
+    # strictly nearer points still win by depth. The returned cloud keeps camera points first.
+    d_pts, d_cols, d_foot, d_lab, d_nbr = pts, rc.cols, rc.foot, rc.labels, (nbr_out[0] if nbr_out else None)
+    n_cam = cloud.pts.shape[0]
+    if bev is not None and pts.shape[0] > n_cam:
+        order = np.concatenate([np.arange(n_cam, pts.shape[0]), np.arange(n_cam)])
+        inv = np.empty_like(order)
+        inv[order] = np.arange(order.size)
+        d_pts, d_cols, d_foot, d_lab = pts[order], rc.cols[order], rc.foot[order], rc.labels[order]
+        if d_nbr is not None:
+            nb2 = d_nbr[order]
+            d_nbr = np.where(nb2 >= 0, inv[np.where(nb2 >= 0, nb2, 0)], -1).astype(d_nbr.dtype)
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
-        sc = RFD.render_far(pts, rc.cols, rc.foot, chase, labels=rc.labels, neighbours=nbr_out[0] if nbr_out else None,
+        sc = RFD.render_far(d_pts, d_cols, d_foot, chase, labels=d_lab, neighbours=d_nbr,
                             **({} if clip.splat_px is None else {"splat_px": clip.splat_px}))
     else:
-        sc = F.render_splats(pts, rc.cols, rc.foot, chase, labels=rc.labels)
+        sc = F.render_splats(d_pts, d_cols, d_foot, chase, labels=d_lab)
     img = sc.rgb.copy()
     h, w = sc.observed.shape
     layers: dict = {}
@@ -871,6 +890,10 @@ def main(argv=None) -> None:
     load_start = os.getloadavg()[0]
     if enh is not None and enh.memory is not None:
         warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road)
+    elif a.bev_densify:  # --no-memory / --legacy: the image-space memory is off, the BEV memory is still warmed
+        warm_clip = clip
+        for k in range(max(0, a.start - a.memory_warmup), a.start):
+            bev_ingest_tick(warm_clip, k, a.mask, road, a.stride, a.point_budget)
     if a.fps is None:
         a.fps = a.target_fps
     stills = {int(s) for s in a.stills.split(",") if s.strip()}
@@ -893,6 +916,8 @@ def main(argv=None) -> None:
                 update_memory(enh, clip, i, cloud)
                 pending_ingest_s += time.time() - t_in
                 ingested += 1
+            elif a.bev_densify:
+                bev_ingest_tick(clip, i, a.mask, road, a.stride, a.point_budget)
             continue
         n = len(metrics)
         t_f = time.time()
@@ -900,6 +925,8 @@ def main(argv=None) -> None:
                              stride=a.stride, budget=a.point_budget)
         if enh is not None and enh.memory is not None:
             ingested += 1
+        elif a.bev_densify and enh is None:  # --legacy: render_tick never calls update_memory, ingest the rendered tick here
+            bev_ingest_tick(clip, i, a.mask, road, a.stride, a.point_budget)
         m["ingest_s_before"] = round(pending_ingest_s, 2)
         m["wall_s"] = round(time.time() - t_f + pending_ingest_s, 2)
         pending_ingest_s = 0.0

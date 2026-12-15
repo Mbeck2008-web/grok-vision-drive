@@ -1341,6 +1341,136 @@ def check_incremental_matches_reference() -> None:
 
 
 
+def check_cli_bev_memory_flags() -> None:
+    """L2: through main(), --bev-densify fills the BEV memory the same way with default flags, --no-memory and --legacy."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("cli_bev_memory_flags", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+
+    tmp = Path(tempfile.mkdtemp(prefix="rv3dl2_"))
+    try:
+        cdir = TP.build_clip(tmp / "clip")
+        got = {}
+        for name, extra in (("default", []), ("no_memory", ["--no-memory"]), ("legacy", ["--legacy"])):
+            outd = tmp / ("out_" + name)
+            P.main(["--clip", str(cdir), "--out", str(outd), "--start", "6", "--frames", "6", "--stills", "0", "--width", "160",
+                    "--height", "90", "--target-fps", "1", "--fps", "1", "--memory-warmup", "3", "--bev-densify"] + extra)
+            mj = json.loads((outd / "metrics.json").read_text())
+            got[name] = [(f["i"], f.get("bev", {}).get("mem_points")) for f in mj["frames"]]
+        assert got["default"] and all(b is not None for _, b in got["default"]), got
+        assert any((b or 0) > 0 for _, b in got["default"]), ("default flags must draw from the BEV memory", got)
+        for name in ("no_memory", "legacy"):
+            assert got[name] == got["default"], (name, "BEV memory fill differs from default flags", got)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("check_cli_bev_memory_flags OK")
+
+
+
+def _preview_splat_render(clip, i, chase, far):
+    """render_tick's splat stage only: returns the SplatRender the preview draws (spy on render_splats / render_far)."""
+    import rv_far_preview as P
+    got = {}
+    real_s, real_f = P.F.render_splats, P.RFD.render_far
+
+    def spy_s(*a, **k):
+        r = real_s(*a, **k)
+        got.setdefault("r", r)
+        return r
+
+    def spy_f(*a, **k):
+        r = real_f(*a, **k)
+        got.setdefault("r", r)
+        return r
+    P.F.render_splats, P.RFD.render_far = spy_s, spy_f
+    try:
+        P.render_tick(clip, i, chase, None, "all", P.road_classes(clip.sem), "green", 10.0, enh=None if far else P.make_enhance(clip))
+    finally:
+        P.F.render_splats, P.RFD.render_far = real_s, real_f
+    return got["r"]
+
+
+def check_depth_tie_preview() -> None:
+    """L5 at preview level: memory / fill points are appended after the camera points, and the renderer breaks an exact depth
+    tie by point index (later wins). The preview must draw the new points FIRST so an exact tie keeps the camera pixel, while a
+    strictly nearer new point still wins. Ties are forced: appended copies of 25% of the camera points at exactly the same
+    position, moved 2 cm nearer along the camera -> point ray, or moved 2 cm farther. Checked on render_splats and render_far."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("depth_tie_preview", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+
+    tmp = Path(tempfile.mkdtemp(prefix="rv3dtie_"))
+    real_bev = P.bev_densify_cloud
+    try:
+        cdir = TP.build_clip(tmp / "clip")
+        for far in (False, True):
+            clip = P.Clip(cdir, far_at_cap=far)
+            clip.bev_densify = True
+            road = P.road_classes(clip.sem)
+            P.warm_memory(clip, P.make_enhance(clip, memory=False), 0, 7, "all", road)
+            chase = P.make_chase(160, 90)
+            cam_pos = np.asarray(chase.position if hasattr(chase, "position") else chase.pos, dtype=np.float64)
+            render = (lambda pts, cols, foot: P.RFD.render_far(pts, cols, foot, chase)) if far else (lambda pts, cols, foot: F.render_splats(pts, cols, foot, chase))
+            for mode in ("tie", "nearer", "farther"):
+                def forced(clip_, i, cloud, nbr, mode=mode):
+                    out, stats, nb = real_bev(clip_, i, cloud, nbr)
+                    n = cloud.pts.shape[0]
+                    rng = np.random.default_rng(3)
+                    idx = np.sort(rng.choice(n, max(1, n // 4), replace=False))
+                    p = cloud.pts[idx].astype(np.float64)
+                    if mode != "tie":
+                        d = p - cam_pos
+                        u = d / np.linalg.norm(d, axis=1, keepdims=True)
+                        p = p + (-0.02 if mode == "nearer" else 0.02) * u
+                    cols = 255 - cloud.cols[idx]
+                    fo = F.MergedCloud(np.concatenate([cloud.pts, p]), np.concatenate([cloud.cols, cols]),
+                                       np.concatenate([out.foot[:n], cloud.foot[idx]]),
+                                       np.concatenate([cloud.labels, cloud.labels[idx]]),
+                                       np.concatenate([cloud.cam_index, cloud.cam_index[idx]]), cloud.used_cams)
+                    nb2 = None if nb is None else np.concatenate([nb[:n], np.full((idx.size, nb.shape[1]), -1, nb.dtype)])
+                    return fo, stats, nb2
+                P.bev_densify_cloud = forced
+                try:
+                    drawn = _preview_splat_render(clip, 7, chase, far)
+                finally:
+                    P.bev_densify_cloud = real_bev
+                cloud, _ = P.gather(clip, 7, "all", road)
+                out, _, _ = forced(clip, 7, cloud, None)
+                n = cloud.pts.shape[0]
+                new = slice(n, out.pts.shape[0])
+                cam_only = render(cloud.pts, cloud.cols, cloud.foot)
+                first = render(np.concatenate([out.pts[new], cloud.pts]), np.concatenate([out.cols[new], cloud.cols]),
+                               np.concatenate([out.foot[new], cloud.foot]))
+                appended = render(out.pts, out.cols, out.foot)
+                seen = cam_only.observed
+                diff = lambda a, b: seen & np.any(a.rgb != b.rgb, axis=-1)
+                app_changed = int(diff(appended, cam_only).sum())
+                pre_changed = int(diff(drawn, cam_only).sum())
+                assert np.array_equal(drawn.rgb, first.rgb) and np.array_equal(drawn.depth_m, first.depth_m), \
+                    ("preview must draw the appended points first", far, mode)
+                if mode == "tie":
+                    assert app_changed > 0, ("fixture must exercise ties in appended order", far)
+                    assert pre_changed == 0, ("an appended point at exactly the camera depth overwrote camera pixels", far,
+                                              pre_changed, int(seen.sum()))
+                if mode == "nearer":
+                    assert pre_changed > 0, ("a strictly nearer appended point must still win", far)
+                    assert np.all(drawn.depth_m[diff(drawn, cam_only)] < cam_only.depth_m[diff(drawn, cam_only)])
+                print(f"  far={far} {mode}: camera px changed: appended order {app_changed}, preview {pre_changed} (of {int(seen.sum())})")
+    finally:
+        P.bev_densify_cloud = real_bev
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("check_depth_tie_preview OK")
+
+
+
 # ---------------------------------------------------------------- hypothesis properties
 
 def _scene(draw):
@@ -1605,9 +1735,68 @@ if given is not None:
             assert not np.isin(qa[2], list(DYN)).any()
 
 
+
+    _tie_fx: dict = {}
+
+    def _tie_fixture(far):
+        if far not in _tie_fx:
+            import rv_far_preview as P
+            import test_rv_far_preview as TP
+            tmp = Path(tempfile.mkdtemp(prefix="rv3dtiep_"))
+            cdir = TP.build_clip(tmp / "clip")
+            clip = P.Clip(cdir, far_at_cap=far)
+            clip.bev_densify = True
+            P.warm_memory(clip, P.make_enhance(clip, memory=False), 0, 7, "all", P.road_classes(clip.sem))
+            _tie_fx[far] = (tmp, clip, P.make_chase(160, 90))
+        return _tie_fx[far][1], _tie_fx[far][2]
+
+    @PSET
+    @given(seed=st.integers(0, 2**31 - 1), frac=st.floats(0.02, 0.6), delta=st.sampled_from([0.0, 0.0, 0.0, -0.05, -0.01, 0.01, 0.05]),
+           far=st.booleans())
+    def prop_preview_depth_tie_keeps_camera_pixel(seed, frac, delta, far):
+        """L5: with --bev-densify, no camera-drawn pixel may change unless the covering point is strictly nearer. Appended copies of
+        random camera points: exact same position (delta 0, tie), nearer or farther along the camera -> point ray."""
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            return
+        import rv_far_preview as P
+        clip, chase = _tie_fixture(far)
+        real_bev = P.bev_densify_cloud
+        cam_pos = np.asarray(chase.pos, dtype=np.float64)
+        render = (lambda pts, cols, foot: P.RFD.render_far(pts, cols, foot, chase)) if far else (lambda pts, cols, foot: F.render_splats(pts, cols, foot, chase))
+
+        def forced(clip_, i, cloud, nbr):
+            out, stats, nb = real_bev(clip_, i, cloud, nbr)
+            n = cloud.pts.shape[0]
+            rng = np.random.default_rng(seed)
+            idx = np.sort(rng.choice(n, max(1, int(n * frac)), replace=False))
+            p = cloud.pts[idx].astype(np.float64)
+            if delta != 0.0:
+                d = p - cam_pos
+                p = p + delta * d / np.linalg.norm(d, axis=1, keepdims=True)
+            fo = F.MergedCloud(np.concatenate([cloud.pts, p]), np.concatenate([cloud.cols, 255 - cloud.cols[idx]]),
+                               np.concatenate([out.foot[:n], cloud.foot[idx]]), np.concatenate([cloud.labels, cloud.labels[idx]]),
+                               np.concatenate([cloud.cam_index, cloud.cam_index[idx]]), cloud.used_cams)
+            nb2 = None if nb is None else np.concatenate([nb[:n], np.full((idx.size, nb.shape[1]), -1, nb.dtype)])
+            return fo, stats, nb2
+        P.bev_densify_cloud = forced
+        try:
+            drawn = _preview_splat_render(clip, 7, chase, far)
+        finally:
+            P.bev_densify_cloud = real_bev
+        cloud, _ = P.gather(clip, 7, "all", P.road_classes(clip.sem))
+        cam_only = render(cloud.pts, cloud.cols, cloud.foot)
+        seen = cam_only.observed
+        changed = seen & np.any(drawn.rgb != cam_only.rgb, axis=-1)
+        if delta >= 0.0:
+            assert not changed.any(), ("camera pixel overwritten by a point not strictly nearer", far, delta, int(changed.sum()))
+        assert np.all(drawn.depth_m[changed] < cam_only.depth_m[changed]), "overdraw only by strictly nearer depth"
+
     PROPS = [prop_permutation_invariant, prop_fill_contract, prop_held_out_invariant, prop_nonfinite_is_inert,
              prop_memory_contract, prop_held_out_memory_isolation, prop_memory_deterministic,
-             prop_splats_never_overdraw_camera_pixels, prop_agreement_permutation_invariant, prop_incremental_ingest_equals_full_lexsort]
+             prop_splats_never_overdraw_camera_pixels, prop_agreement_permutation_invariant, prop_incremental_ingest_equals_full_lexsort,
+             prop_preview_depth_tie_keeps_camera_pixel]
 else:
     PROPS = []
 
@@ -1627,7 +1816,7 @@ CHECKS = [check_tags_and_cam_count, check_small_holes_filled_edges_not_grown, ch
           check_key_codec, check_in_sorted_and_mode, check_cell_stats_exact, check_fill_rules_exact, check_cap_edge_direction,
           check_agreement_reference, check_memory_input, check_more_guards, check_bevmemory_ingest_api,
           check_memory_fill_basic, check_memory_precedence_and_age, check_memory_dynamic_rule, check_agreement_tie_order,
-          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli, check_memory_exact, check_incremental_matches_reference]
+          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli, check_memory_exact, check_incremental_matches_reference, check_cli_bev_memory_flags, check_depth_tie_preview]
 
 
 def main() -> None:

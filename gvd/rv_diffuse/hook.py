@@ -56,6 +56,11 @@ def _fallback_info(st: Any) -> tuple[Any, Any] | None:
     return None
 
 
+def _last_status_attr(sm: Any) -> Any:
+    """The smoother's own last-status attribute (#361: last_smooth_status; older/other: last_status), or None."""
+    return getattr(sm, "last_smooth_status", None) or getattr(sm, "last_status", None)
+
+
 def _fallback_total() -> int | None:
     """#361's process-wide runtime-fallback counter (gvd.rv_diffuse.fallback), or None when that module is not there."""
     try:
@@ -118,10 +123,14 @@ class SmoothHook:
     def _smooth(self, rv: np.ndarray, tri: np.ndarray) -> tuple[Any, tuple[Any, Any] | None]:
         """Run the smoother; returns (out, fallback) where fallback is None or (reason, error) when the smoother swallowed a model failure.
 
-        Detection, most explicit first: (1) smooth(..., return_status=True) -> (out, status) when the signature names return_status (#361 e3d0920);
-        (2) smoother.last_smooth_status (#361) or last_status when it exists; (3) the delta of #361's fallback counter (gvd.rv_diffuse.fallback.fallback_stats()
-        ['total'], process-wide, so another thread's fallback would also trip it; the hook is single-threaded viz). (2) and (3) keep it working on a #361 head
-        without return_status. A bare "out == rv" is NOT used: strict smoothing legitimately
+        Detection, most explicit first; an EXPLICIT status always wins, the counter is only a fallback when no status exists at all:
+        (1) smooth(..., return_status=True) -> (out, status) when the signature names return_status (#361 e3d0920);
+        (2) smoother.last_smooth_status (#361) or last_status, but only if it was refreshed by THIS call (a status object that is
+        identical to the one seen before the call is stale: it belongs to an earlier call or another hook, N8);
+        (3) only when (1) and (2) produced no status: the delta of #361's fallback counter (gvd.rv_diffuse.fallback.fallback_stats()['total'],
+        process-wide, so another thread's fallback would trip it; the hook is single-threaded viz). An explicit healthy status is NOT
+        overridden by the counter (N7: another RVSmoother instance or thread bumping the process-wide counter must not disable this hook).
+        A bare "out == rv" is NOT used: strict smoothing legitimately
         returns rv when the frame has no true holes. The smoother gets a COPY of rv so an in-place smoother cannot corrupt the bit-exact restore."""
         sm = self._smoother
         src = rv.copy()
@@ -131,6 +140,8 @@ class SmoothHook:
         except (TypeError, ValueError):
             named = False
         st = None
+        prev = _last_status_attr(sm)
+        prev_copy = dict(prev) if isinstance(prev, dict) else None
         if named:
             res = sm.smooth(src, tri, steps=self.steps, return_status=True)
             if isinstance(res, tuple) and len(res) == 2:
@@ -139,9 +150,11 @@ class SmoothHook:
                 out = res
         else:
             out = sm.smooth(src, tri, steps=self.steps)
-            st = getattr(sm, "last_smooth_status", None) or getattr(sm, "last_status", None)
+            st = _last_status_attr(sm)
+            if st is not None and st is prev and (prev_copy is None or st == prev_copy):
+                st = None  # not refreshed by this call: stale (N8), do not read it as this call's result
         fb = _fallback_info(st)
-        if fb is None and before is not None:
+        if fb is None and st is None and before is not None:  # counter = last resort, only when no explicit status exists (N7)
             after = _fallback_total()
             if after is not None and after > before:
                 fb = ("counter", "runtime fallback counter increased")

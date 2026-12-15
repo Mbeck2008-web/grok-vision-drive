@@ -19,6 +19,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,16 @@ GOLDEN = {  # md5 of render_tick RGB on the synthetic 8-cam clip, 320x180, ticks
     ("plain", 5): "b043e96317eff7020a43689103e9dcb1", ("enh", 3): "894c1526f8c10ecc734f4a0059b39f14",
     ("enh", 4): "b1e9b42d33ce5699b6a3c4c0df2f965d", ("enh", 5): "cd96d786fe3f040e784890d96046f752",
 }
+# The md5 above is a function of the cv2/numpy build too (cv2 5.0.0 vs 5.1.0 differ on these same renders), so each golden is tied to the env it was measured in.
+# The env-independent flag-off proof is the in-process render vs the base source (git show BASE_SHA), which CI must be able to run (fetch-depth: 0).
+GOLDEN_BY_ENV = {
+    ("2.5.4", "5.0.0"): GOLDEN,  # box venv312
+    ("2.5.5", "5.1.0"): {  # CI ubuntu-26.04 pip numpy 2.5.5 / opencv-python-headless 5.1.0.95 (run 49583742015 log), reproduced offline
+        ("plain", 3): "dee50e33374a457ad38a1f925a98e242", ("plain", 4): "99e6f68813feebf1cdcb874f0304f06b",
+        ("plain", 5): "d773c4893f92f041c181da72941a5da6", ("enh", 3): "aee90fabcf26b45a01bcc72382ec2b29",
+        ("enh", 4): "74e8af194fa0c1d11ea9bffac0b8dd6a", ("enh", 5): "bf5b947e01163e113e286fd21619eee5",
+    },
+}
 TIMING_KEYS = {"render_s", "peak_rss_mb", "box_load_1min", "wall_s"}
 RES: list[bool] = []
 
@@ -49,6 +60,24 @@ RES: list[bool] = []
 def check(name: str, cond: bool, info: str = "") -> None:
     print(("PASS " if cond else "FAIL ") + name, info, flush=True)
     RES.append(bool(cond))
+
+
+def require_live() -> bool:
+    """CI sets GVD_REQUIRE_LIVE=1: a check that cannot run there is a failure, never a skip."""
+    return (os.environ.get("GVD_REQUIRE_LIVE") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def cannot_run(name: str, reason: str, rec=None) -> None:
+    """A check that cannot run on this host: SKIP locally, FAIL when GVD_REQUIRE_LIVE=1 (CI). rec(name, ok, info) defaults to check()."""
+    if require_live():
+        (rec or check)(f"{name}: REQUIRED under GVD_REQUIRE_LIVE=1 but cannot run", False, reason)
+    else:
+        skip_check(name, reason)
+
+
+def golden_for(np_ver: str, cv_ver: str):
+    """The frozen golden md5 table measured in exactly this numpy/cv2 build, or None when this env has none (then the in-process base comparison is the proof)."""
+    return GOLDEN_BY_ENV.get((np_ver, cv_ver))
 
 
 class Log:
@@ -318,7 +347,7 @@ def h7_safety():
     ref = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else BASE_SHA
     cp = subprocess.run(["git", "diff", "--name-only", ref, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if cp.returncode != 0:
-        skip_check("H7 diff vs parent", f"git object {ref} not available")
+        cannot_run("H7 diff vs parent", f"git object {ref} not available (shallow checkout? CI needs fetch-depth: 0)")
         return
     names = set(cp.stdout.split())
     # vs the weights parent (#362, merge-base) when it is reachable: this branch must not touch the model / lock / fallback / data modules either
@@ -365,7 +394,7 @@ def h1_c1_render():
     try:
         import cv2  # noqa: F401
     except ImportError:
-        skip_check("H1/C1", "cv2 not installed")
+        cannot_run("H1/C1", "cv2 not installed")
         return
     import shutil
 
@@ -385,7 +414,7 @@ def h1_c1_render():
             sys.modules["rv_far_preview_base"] = base_mod
             exec(compile(cp.stdout.decode("utf-8"), base_mod.__file__, "exec"), base_mod.__dict__)
         else:
-            skip_check("H1 vs base aaa1a13", f"git object {BASE_SHA} not available (shallow checkout)")
+            cannot_run(f"H1 vs base {BASE_SHA}", f"git object {BASE_SHA} not available (shallow checkout? CI needs fetch-depth: 0)")
         results = {}
         for kind in ("plain", "enh"):
             enh_new = enh_old = enh_none = None
@@ -409,10 +438,15 @@ def h1_c1_render():
                     img_b, m_b = base_mod.render_tick(Bc, k, chase, None, "all", road, "green", 10.0, enh=enh_old)
                     mb = {x: y for x, y in m_b.items() if x not in TIMING_KEYS}
                     check(f"H1 {kind} tick {k}: byte-identical to base {BASE_SHA} (image + metrics)", img_a.tobytes() == img_b.tobytes() and ma == mb)
-        if sys.platform == "linux":
-            check("H1 frozen golden md5 (6 renders, measured at base)", results == GOLDEN, str({k: v for k, v in results.items() if GOLDEN[k] != v}))
+        import cv2
+
+        gold = golden_for(np.__version__, cv2.__version__) if sys.platform == "linux" else None
+        if gold is not None:
+            check(f"H1 frozen golden md5 (6 renders, measured at base, numpy {np.__version__} cv2 {cv2.__version__})", results == gold, str({k: v for k, v in results.items() if gold[k] != v}))
         else:
-            skip_check("H1 golden md5", "linux-only (float determinism)")
+            # not a skip: the golden is a per-build table; the byte-identical-to-base check above is the env-independent proof (it FAILS, never skips, when the base is missing under GVD_REQUIRE_LIVE=1)
+            print(f"INFO H1 frozen golden md5: no table for {sys.platform} numpy {np.__version__} cv2 {cv2.__version__}; the in-process render vs base {BASE_SHA} is the flag-off proof", flush=True)
+            check("H1 base comparison ran in this env (6 renders compared with the base source)", base_mod is not None, f"{len(results)} renders")
         # CLI: explicit --rv-smooth off == flag omitted
         frames = {}
         for tag, extra in (("omit", []), ("off", ["--rv-smooth", "off"])):
@@ -562,7 +596,7 @@ def c3_render_lock_is_drawn_mask():
     try:
         import cv2  # noqa: F401
     except ImportError:
-        skip_check("C3", "cv2 not installed")
+        cannot_run("C3", "cv2 not installed")
         return
     import shutil
 
@@ -623,7 +657,7 @@ def c4_layer2_free_through_hook():
     try:
         import cv2  # noqa: F401
     except ImportError:
-        skip_check("C4", "cv2 not installed")
+        cannot_run("C4", "cv2 not installed")
         return
     import shutil
 
@@ -678,11 +712,14 @@ class _StatusFake:
 
 
 class _LastStatusFake:
+    """No return_status; publishes a fresh last_status object on every call (like #361's _note_status)."""
+
     def __init__(self, status):
-        self.last_status, self.calls = status, 0
+        self._st, self.last_status, self.calls = status, None, 0
 
     def smooth(self, rv, tri, steps=1):
         self.calls += 1
+        self.last_status = dict(self._st)
         return rv.copy()
 
 
@@ -697,7 +734,7 @@ def h10_swallowed_model_failure():
         import torch  # noqa: F401
         from gvd.rv_diffuse.model import RVSmoother, TinyBackbone
     except ImportError:
-        skip_check("H10a real RVSmoother", "torch not installed")
+        cannot_run("H10a real RVSmoother", "torch not installed")
     else:
         sm = RVSmoother(TinyBackbone(), strength=1.0)
         calls = []
@@ -745,10 +782,11 @@ def h10_swallowed_model_failure():
             check(f"H10b3 {form} {label}: applied", h.apply(rv, tri, lock=lk) is not rv and h.stats["applied"] == 1 and not log.lines, str(log.lines))
     # (c2) last_smooth_status (#361 attribute) without return_status
     for st, bad in ((FB.make_status("timeout", "9 s > 5 s"), True), (FB.make_status(None), False)):
-        class LSS:
-            last_smooth_status = st
+        class LSS:  # like #361's _note_status: publishes a fresh status object on every call
+            last_smooth_status = None
 
-            def smooth(self, rv, tri, steps=1):
+            def smooth(self, rv, tri, steps=1, _st=st):
+                self.last_smooth_status = dict(_st)
                 return rv.copy()
 
         h, log, _ = hook(LSS())
@@ -814,8 +852,125 @@ def h10_swallowed_model_failure():
     check("H10f in-place smoother cannot corrupt the locked px (smoother gets a copy)", np.array_equal(rv, rv0) and np.array_equal(o[lk], rv0[lk]), str(log.lines))
 
 
+def h11_status_beats_counter():
+    """N7 (Skeptic round 3): an explicit status wins; the process-wide fallback counter is only a last resort when NO status exists.
+    N8: a status object that this call did not refresh is stale, not this call's result."""
+    from gvd.rv_diffuse import fallback as FB
+
+    rv, tri = frame(7, 64, 64)
+    lk = tri != UNKNOWN
+
+    class Bump:  # another smoother instance / thread records a fallback inside our call window (module-global counter)
+        @staticmethod
+        def other():
+            FB.record("exception", "someone else")
+
+    class NamedHealthy(_StatusFake):
+        def smooth(self, rv, tri, steps=1, return_status=False):
+            Bump.other()
+            return super().smooth(rv, tri, steps, return_status)
+
+    class UnnamedHealthy:
+        def __init__(self):
+            self.last_smooth_status = None
+
+        def smooth(self, rv, tri, steps=1):
+            Bump.other()
+            self.last_smooth_status = FB.make_status(None)  # healthy, fresh object
+            return rv.copy()
+
+    class NoStatus(Fake):
+        def smooth(self, rv, tri, steps=1):
+            Bump.other()
+            return rv.copy()
+
+    for form in ("dict", "obj"):
+        FB.reset_fallback_stats()
+        h, log, _ = hook(NamedHealthy(FB.make_status(None), form))
+        o = h.apply(rv, tri, lock=lk)
+        check(f"H11a N7 return_status {form} healthy + counter bumped by someone else -> applied", o is not rv and h.last.get("status", "").startswith("applied") and h.stats["applied"] == 1 and not h.stats["failed"] and not log.lines, f"{h.last} {log.lines}")
+    FB.reset_fallback_stats()
+    h, log, _ = hook(NamedHealthy({"status": "applied"}, "dict"))
+    check("H11a N7 return_status {'status': 'applied'} + counter bumped -> applied", h.apply(rv, tri, lock=lk) is not rv and not h.stats["failed"] and not log.lines, str(log.lines))
+    FB.reset_fallback_stats()
+    h, log, _ = hook(UnnamedHealthy())
+    check("H11b N7 last_smooth_status healthy + counter bumped -> applied", h.apply(rv, tri, lock=lk) is not rv and not h.stats["failed"] and not log.lines, str(log.lines))
+    FB.reset_fallback_stats()
+    h, log, _ = hook(NoStatus("copy"))
+    o = h.apply(rv, tri, lock=lk)
+    check("H11c no status at all: the counter IS still the fallback signal -> FAILED", o is rv and h.last == {"status": "failed"} and len(log.lines) == 1 and "counter" in log.lines[0], str(log.lines))
+    # an explicit FAILED status is still a failure even when the counter did not move
+    FB.reset_fallback_stats()
+    h, log, _ = hook(_StatusFake(FB.make_status("exception", "boom"), "dict"))
+    check("H11d explicit fallback status, counter untouched -> FAILED", h.apply(rv, tri, lock=lk) is rv and h.last == {"status": "failed"} and "exception" in log.lines[0], str(log.lines))
+
+    # N8: stale status on an unnamed smoother
+    class Stale:
+        def __init__(self, st):
+            self.last_smooth_status = st
+
+        def smooth(self, rv, tri, steps=1):
+            return rv.copy()  # never refreshes the attribute
+
+    FB.reset_fallback_stats()
+    old_fail = FB.make_status("timeout", "from an earlier call / other hook")
+    h, log, _ = hook(Stale(old_fail))
+    check("H11e N8 stale fallback status (not refreshed by this call), counter quiet -> applied", h.apply(rv, tri, lock=lk) is not rv and not h.stats["failed"] and not log.lines, str(log.lines))
+    FB.reset_fallback_stats()
+    h, log, _ = hook(_LastStatusFake({"status": "fallback", "reason": "rss", "error": None}))
+    check("H11f N8 fresh fallback status object published by this call -> FAILED", h.apply(rv, tri, lock=lk) is rv and h.last == {"status": "failed"} and "rss" in log.lines[0], str(log.lines))
+    # the same dict object mutated in place to a fallback by this call is also a refresh (equality against the pre-call copy)
+    class InPlace:
+        def __init__(self):
+            self.last_smooth_status = {"applied": True, "fallback": False, "reason": None, "error": None}
+
+        def smooth(self, rv, tri, steps=1):
+            self.last_smooth_status.update(applied=False, fallback=True, reason="exception", error="E")
+            return rv.copy()
+
+    FB.reset_fallback_stats()
+    h, log, _ = hook(InPlace())
+    check("H11g N8 status dict mutated in place into a fallback by this call -> FAILED", h.apply(rv, tri, lock=lk) is rv and "exception" in log.lines[0], str(log.lines))
+    FB.reset_fallback_stats()
+
+
+def h12_ci_policy():
+    """A check that cannot run in CI is a FAIL, not a skip (GVD_REQUIRE_LIVE=1); the golden md5 is tied to the numpy/cv2 build it was measured in."""
+    seen: list[tuple[str, bool, str]] = []
+
+    def rec(name, ok, info=""):
+        seen.append((name, ok, info))
+
+    old = os.environ.get("GVD_REQUIRE_LIVE")
+    skip_log = os.environ.pop("GVD_SKIP_LOG", None)  # keep this probe's own skip line out of the suite's skip tally
+    try:
+        os.environ["GVD_REQUIRE_LIVE"] = "1"
+        cannot_run("probe", "git object x not available", rec)
+        check("H12a GVD_REQUIRE_LIVE=1: an unrunnable check is recorded as a FAIL", len(seen) == 1 and seen[0][1] is False and "REQUIRED" in seen[0][0], str(seen))
+        for v in ("true", "YES", " 1 "):
+            os.environ["GVD_REQUIRE_LIVE"] = v
+            check(f"H12a GVD_REQUIRE_LIVE={v!r} counts as set", require_live())
+        for v in ("", "0", "no"):
+            os.environ["GVD_REQUIRE_LIVE"] = v
+            check(f"H12b GVD_REQUIRE_LIVE={v!r} counts as unset", not require_live())
+        os.environ.pop("GVD_REQUIRE_LIVE")
+        seen.clear()
+        cannot_run("probe", "git object x not available", rec)
+        check("H12b unset: an unrunnable check is a local SKIP, nothing recorded as pass/fail", seen == [], str(seen))
+    finally:
+        if old is None:
+            os.environ.pop("GVD_REQUIRE_LIVE", None)
+        else:
+            os.environ["GVD_REQUIRE_LIVE"] = old
+        if skip_log is not None:
+            os.environ["GVD_SKIP_LOG"] = skip_log
+    check("H12c golden tables: box (numpy 2.5.4 / cv2 5.0.0) and CI (2.5.5 / 5.1.0) differ, unknown env has none",
+          golden_for("2.5.4", "5.0.0") is GOLDEN and golden_for("2.5.5", "5.1.0") not in (None, GOLDEN) and golden_for("9.9.9", "9.9") is None)
+    check("H12c every golden table has the 6 renders", all(set(t) == set(GOLDEN) for t in GOLDEN_BY_ENV.values()))
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_hook: {len(RES) - nf} passed, {nf} failed", flush=True)

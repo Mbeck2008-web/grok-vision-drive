@@ -6,5 +6,9 @@ The original prereg (docs/rv_diffuse_hook_prereg.md, 0bd1f8c) is not edited. Thi
 |---|---|---|
 | H5' | drawn px (lock.drawn_mask) are bit-exact to the raw frame after the hook, on every applied frame | replaces H5, which tested the VALID-only 8x8 projection and is vacuous once drawn px are restored |
 | H5'' | byte-equal through render_tick ONLY on the locked layers {1 observed, 3 memory, 4 sky}; layer 2 (hole fill) and layer 5 (shadow) are FREE (the model may change them) — tests C3 (locked byte-equal), C4 (2 and 5 not locked) | corrected 2026-12-15 after GVD ruling 9:24 AM CT / 10:26 AM CT; the first wording (fill/shadow byte-equal) was wrong |
-| N1 | a model failure that #361's smooth() swallows (returns rv) is a hook failure: one log line, disabled, raw frames, never counted applied | detection: return_status, else last_status, else the fallback counter; tests H10a-f |
+| N1 | a model failure that #361's smooth() swallows (returns rv) is a hook failure: one log line, disabled, raw frames, never counted applied | detection: return_status, else the smoother's status attribute (last_smooth_status / last_status; stale = not refreshed by this call), else the fallback counter ONLY when no status exists (round 4: explicit status wins, N7/N8); tests H10a-f, H11 |
 | H8' | H8 re-run on the lock path (same synthetic 960x540 frame, nice 10, <= 6 threads, 1 warm-up + 5): p50 <= 10 s, peak RSS <= 6 GB, overhead excl. smooth <= 100 ms | old H8 numbers came from the old guard path |
+
+## Round 4 note (after Skeptic round 3; written after the fact, not a pre-registration of any measurement)
+- N6: the frozen golden md5 depends on the numpy/cv2 build (CI's cv2 5.1.0.95 renders differ from the box's cv2 5.0.0 on the same base code), so goldens are per build, and the env-independent flag-off proof is the in-process render vs base aaa1a13 source (needs full git history: CI checkout fetch-depth: 0). Under GVD_REQUIRE_LIVE=1 a check that cannot run FAILS instead of skipping (H12).
+- N7: the fallback counter is consulted only when no status exists at all. N8: a status object this call did not refresh is stale.

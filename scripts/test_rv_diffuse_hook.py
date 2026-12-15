@@ -80,6 +80,10 @@ def weights_parent() -> tuple:
     mb = _git("merge-base", "HEAD", "origin/gvd/rv-diff-weights")
     if mb.returncode == 0 and mb.stdout.strip():
         return mb.stdout.strip(), "merge-base with origin/gvd/rv-diff-weights"
+    # CI pull_request checkout is a merge commit: first parent = the PR base (the weights branch tip, which may be newer than the pinned sha).
+    par = _git("rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
+    if len(par) == 3 and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, par[1]).returncode == 0:
+        return par[1], f"first parent {par[1][:7]} of the merge commit HEAD (branch ref absent)"
     if _git("cat-file", "-e", WEIGHTS_PARENT_SHA + "^{commit}").returncode == 0 and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "HEAD").returncode == 0:
         return WEIGHTS_PARENT_SHA, f"pinned sha {WEIGHTS_PARENT_SHA[:7]} (branch ref absent)"
     if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "origin/main").returncode == 0:

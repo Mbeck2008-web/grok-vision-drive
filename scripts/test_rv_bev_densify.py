@@ -1074,6 +1074,122 @@ def check_eval_cli() -> None:
 
 
 
+def check_memory_exact() -> None:
+    """Exact-value checks on BevMemory.ingest and the memory-drawn path (written to kill surviving mutants, see mutants_equivalence.md)."""
+    import itertools
+
+    def ing(m, pts, rgb=None, lab=None, t=0.0):
+        p = np.asarray(pts, np.float64).reshape(-1, 3)
+        c = np.zeros((p.shape[0], 3), np.uint8) if rgb is None else np.asarray(rgb, np.uint8).reshape(-1, 3)
+        lb = np.full(p.shape[0], GRASS, np.int32) if lab is None else np.asarray(lab, np.int32)
+        m.ingest(p, c, lb, np.zeros(p.shape[0], np.int8), t, dynamic_ids=DYN)
+
+    def nvox(pts):
+        m = DZ.BevMemory()
+        ing(m, pts)
+        return len(m)
+
+    # constructor limits: the exact boundaries are legal, one step beyond is not
+    DZ.BevMemory(cell_m=DZ.BEV_MIN_CELL_M)
+    DZ.BevMemory(max_age_s=0.5)
+    DZ.BevMemory(max_voxels=1)
+    for kw in ({"cell_m": DZ.BEV_MIN_CELL_M / 2}, {"max_age_s": 0.0}, {"max_voxels": 0}):
+        try:
+            DZ.BevMemory(**kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"BevMemory({kw}) must raise")
+    # range / finiteness gate (x, y at the limit are kept, beyond dropped; any non-finite coordinate drops the point)
+    L = DZ.BEV_MAX_ABS_M
+    keep_pts = [[L, 0.1, 0.1], [-L, 0.1, 0.1], [0.1, L, 0.1], [0.1, -L, 0.1]]
+    assert nvox(keep_pts) == 4
+    for bad in ([L + 1.0, 0.1, 0.1], [-L - 1.0, 0.1, 0.1], [0.1, L + 1.0, 0.1], [0.1, -L - 1.0, 0.1],
+                [0.1, 0.1, np.nan], [np.nan, 0.1, 0.1], [0.1, np.inf, 0.1], [0.1, 0.1, -np.inf]):
+        assert nvox([[0.5, 0.5, 0.1], [0.1, 0.1, 0.1], bad]) == 2, bad
+    # voxel boundaries are half-open [k*cell, (k+1)*cell): a point exactly on a boundary belongs to the upper voxel
+    assert nvox([[0.2, 0.1, 0.1], [0.19, 0.1, 0.1]]) == 2
+    assert nvox([[0.1, 0.2, 0.1], [0.1, 0.19, 0.1]]) == 2
+    assert nvox([[0.1, 0.1, 0.2], [0.1, 0.1, 0.19]]) == 2
+    assert nvox([[0.2, 0.1, 0.1], [0.3, 0.1, 0.1]]) == 1 and nvox([[0.1, 0.2, 0.1], [0.1, 0.3, 0.1]]) == 1
+    assert nvox([[0.1, 0.1, 0.2], [0.1, 0.1, 0.3]]) == 1
+    # z bins are clipped at +-2**20 bins: far-away heights collapse, nearby ones do not
+    assert nvox([[0.1, 0.1, 1.0e5], [0.1, 0.1, 1.5e5]]) == 2
+    assert nvox([[0.1, 0.1, 3.0e5], [0.1, 0.1, 4.0e5]]) == 1 and nvox([[0.1, 0.1, -3.0e5], [0.1, 0.1, -4.0e5]]) == 1
+    # voxel mean position / rgb for group shapes A,B,B and A,A,B and A,B,C (the groups are sorted by cell key)
+    A = [0.1, 0.1, 0.1]
+    Bs = [[0.45, 0.1, 0.1], [0.5, 0.1, 0.1], [0.55, 0.1, 0.1]]
+    rgbs = [[10, 20, 30], [11, 21, 31], [11, 21, 32]]
+    m = DZ.BevMemory()
+    ing(m, [A] + Bs, rgb=[[1, 2, 3]] + rgbs)
+    pos, rgb, _lab, _age = m.query(0.0)
+    o = np.argsort(pos[:, 0])
+    assert len(m) == 2 and np.allclose(pos[o][0], A) and np.allclose(pos[o][1], [0.5, 0.1, 0.1])
+    assert rgb[o][0].tolist() == [1, 2, 3] and rgb[o][1].tolist() == [11, 21, 31], rgb[o].tolist()  # means 10.67 21 31.0 -> rint 11 21 31
+    m = DZ.BevMemory()
+    ing(m, [[0.05, 0.1, 0.1], [0.15, 0.1, 0.1], [0.45, 0.1, 0.1]], rgb=[[10, 10, 10], [11, 11, 11], [50, 50, 50]])
+    pos, rgb, _l, _a = m.query(0.0)
+    o = np.argsort(pos[:, 0])
+    assert len(m) == 2 and np.allclose(pos[o][0], [0.1, 0.1, 0.1]) and rgb[o][0].tolist() == [10, 10, 10] and rgb[o][1].tolist() == [50, 50, 50]
+    m = DZ.BevMemory()
+    ing(m, [[0.1, 0.1, 0.1], [0.5, 0.1, 0.1], [0.9, 0.1, 0.1]])
+    assert len(m) == 3
+    # newest wins per voxel: the same voxel observed at t=1 and t=2 keeps the t=2 colour and time; older voxel elsewhere stays
+    m = DZ.BevMemory()
+    ing(m, [A, [0.7, 0.1, 0.1]], rgb=[[1, 1, 1], [7, 7, 7]], t=1.0)
+    ing(m, [A], rgb=[[9, 9, 9]], t=2.0)
+    pos, rgb, _l, age = m.query(2.0)
+    o = np.argsort(pos[:, 0])
+    assert len(m) == 2 and rgb[o].tolist() == [[9, 9, 9], [7, 7, 7]] and np.allclose(age[o], [0.0, 1.0])
+    # the float sum never depends on the input order: points of one voxel that tie on two coordinates and differ on the third
+    rng = np.random.default_rng(5)
+    vals = np.random.default_rng(11).uniform(0.001, 0.199, 10)
+    for axis in range(3):
+        base = np.full((vals.size, 3), 0.05)
+        base[:, axis] = vals
+        def seq(a):  # plain left-to-right float sum (python's sum() is compensated since 3.12)
+            acc = 0.0
+            for v in a.tolist():
+                acc += v
+            return acc
+
+        s_forward = seq(base[:, axis])
+        assert any(seq(base[rng.permutation(vals.size), axis]) != s_forward for _ in range(50)), "power: the sum must be order dependent"
+        ref = None
+        for _ in range(12):
+            m = DZ.BevMemory()
+            ing(m, base[rng.permutation(vals.size)])
+            cur = m._pos.tobytes()
+            assert ref is None or cur == ref, f"axis {axis}: voxel mean depends on input order"
+            ref = cur
+    # capacity: exactly max_voxels voxels are all kept; one more drops the oldest
+    m = DZ.BevMemory(max_voxels=3)
+    ing(m, [[0.1, 0.1, 0.1], [0.5, 0.1, 0.1], [0.9, 0.1, 0.1]], t=1.0)
+    assert len(m) == 3
+    ing(m, [[1.3, 0.1, 0.1]], t=2.0)
+    assert len(m) == 3 and not np.any(np.isclose(m._pos[:, 0], 0.1))
+    # drawn path: a memory-only voxel in the lowest-key cell is drawn; one voxel / one donor cell fills when min_donors allows it
+    mem = DZ.BevMemory()
+    ing(mem, [[-50.0, -50.0, 0.0]], t=0.0)
+    cam = cloud_from_cells([(3, 3), (4, 3), (3, 4), (4, 4)], per=2)
+    res = DZ.densify(cam[0], cam[1], np.full(cam[0].shape[0], 0.3), cam[2], cam[3], ground_ids=GROUND, dynamic_ids=DYN, memory=mem, t_now=1.0)
+    assert res.stats["mem_points"] == 1 and res.mem_pts[0, 0] == -50.0
+    g1 = DZ.build_bev(*cloud_from_cells([(0, 0)], per=2), ground_ids=GROUND, dynamic_ids=DYN)
+    assert DZ.fill_ground_holes(g1, passes=1, min_donors=1).keys.size == 8
+    cc = cloud_from_cells([(0, 0)], per=2)
+    wall = cloud_from_cells([(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1)], per=2, label=WALL)
+    g2 = DZ.build_bev(*cat(cc, wall), ground_ids=GROUND, dynamic_ids=DYN)
+    assert DZ.fill_ground_holes(g2, passes=1, min_donors=1).keys.size == 1
+    # foot cap: a foot exactly at the cap is not counted as capped
+    full = cloud_from_cells([(i, j) for i in range(5) for j in range(5)], per=2)
+    exact = np.full(full[0].shape[0], DZ.FOOT_CELL_GAIN * DZ.BEV_CELL_M)
+    r_ex = DZ.densify(full[0], full[1], exact, full[2], full[3], ground_ids=GROUND, dynamic_ids=DYN)
+    r_hi = DZ.densify(full[0], full[1], exact * 2.0, full[2], full[3], ground_ids=GROUND, dynamic_ids=DYN)
+    assert r_ex.stats["foot_capped"] == 0 and r_hi.stats["foot_capped"] > 0
+    print("check_memory_exact OK")
+
+
+
 def check_preview_render_path() -> None:
     """Render path does not pay for agreement stats; fills / memory points are appended after the camera points."""
     try:
@@ -1366,7 +1482,7 @@ CHECKS = [check_tags_and_cam_count, check_small_holes_filled_edges_not_grown, ch
           check_key_codec, check_in_sorted_and_mode, check_cell_stats_exact, check_fill_rules_exact, check_cap_edge_direction,
           check_agreement_reference, check_memory_input, check_more_guards, check_bevmemory_ingest_api,
           check_memory_fill_basic, check_memory_precedence_and_age, check_memory_dynamic_rule, check_agreement_tie_order,
-          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli]
+          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli, check_memory_exact]
 
 
 def main() -> None:

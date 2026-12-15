@@ -456,7 +456,35 @@ def check_flag_off_fails_bound() -> None:
     assert max(row_e) > BOUND_S and max(wall_e) > BOUND_S
 
 
-CHECKS = [check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
+def check_map_window_units() -> None:
+    """sim_stamp.map_window / SimStamper / cam_sim_t on hand values: exact lerp, never extrapolated."""
+    from python.data import sim_stamp as ss
+
+    prev, cur = (10.0, 100.0), (10.4, 100.2)  # sim at half wall rate
+    f = ss.map_window(prev, cur, 10.1, 10.14)
+    assert f["sim_how"] == "read" and f["sim_clock"] == cs.CLOCK_SIM, f
+    assert abs(f["sim_lo"] - 100.05) < 1e-9 and abs(f["sim_hi"] - 100.07) < 1e-9 and abs(f["sim_est"] - 100.06) < 1e-9, f
+    for args in ((None, cur, 10.1, 10.2), (prev, None, 10.1, 10.2), (prev, cur, 9.99, 10.1), (prev, cur, 10.3, 10.41),
+                 (prev, cur, 10.2, 10.1), (prev, cur, None, 10.1), (prev, (10.4, 100.0), 10.1, 10.2), (prev, (10.4, 99.0), 10.1, 10.2),
+                 ((10.0, 100.0), (11.2, 101.0), 10.5, 10.6)):  # outside, reversed, sim not advancing, > MAX_STAMP_AGE_S apart
+        g = ss.map_window(*args)
+        assert g["sim_how"] == "none" and g["sim_est"] is None and g["sim_clock"] is None, (args, g)
+    st = ss.SimStamper()
+    a = {"main": {"pc_before": 10.1, "pc_after": 10.14, "cap_how": "changed"}}
+    assert st.tick({"main": {"pc_before": 9.9, "pc_after": 9.95}}, 9.98, 10.02, 100.0) == 10.0  # anchor = window middle
+    assert st.tick(a, 10.38, 10.42, 100.2) == 10.4
+    assert abs(a["main"]["sim_est"] - 100.06) < 1e-9 and a["main"]["sim_how"] == "read", a
+    b = {"main": {"pc_before": 10.5, "pc_after": 10.52, "cap_how": "repeat"}}
+    st.tick(b, 10.58, 10.62, 100.3)
+    assert b["main"]["sim_how"] == "repeat" and b["main"]["sim_est"] == a["main"]["sim_est"], b
+    row = {"cams": {"main": {"sim_est": 5.0, "sim_clock": "perf"}}}
+    assert ss.cam_sim_t(row, "main") is None
+    row["cams"]["main"]["sim_clock"] = cs.CLOCK_SIM
+    assert ss.cam_sim_t(row, "main") == 5.0
+    print("  map_window/SimStamper units ok")
+
+
+CHECKS = [check_map_window_units, check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
 
 
 def main() -> int:

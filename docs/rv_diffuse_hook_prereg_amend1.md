@@ -12,3 +12,9 @@ The original prereg (docs/rv_diffuse_hook_prereg.md, 0bd1f8c) is not edited. Thi
 ## Round 4 note (after Skeptic round 3; written after the fact, not a pre-registration of any measurement)
 - N6: the frozen golden md5 depends on the numpy/cv2 build (CI's cv2 5.1.0.95 renders differ from the box's cv2 5.0.0 on the same base code), so goldens are per build, and the env-independent flag-off proof is the in-process render vs base aaa1a13 source (needs full git history: CI checkout fetch-depth: 0). Under GVD_REQUIRE_LIVE=1 a check that cannot run FAILS instead of skipping (H12).
 - N7: the fallback counter is consulted only when no status exists at all. N8: a status object this call did not refresh is stale.
+
+## Addendum 2 (H8' verdict rules) — written before the H8' measurement on the round-5 head, no H8' number exists yet
+- Bars unchanged from the H8' row: apply p50 <= 10 s, peak RSS <= 6 GB (6144 MB), hook overhead excluding smoother.smooth <= 100 ms. Overhead is judged on the MAX of the 5 measured frames (strictest reading); p50 of overhead is also reported.
+- Verdict words: PASS, or UNMET AC when a bar is missed. NOT JUDGED when the model load fails, the hook disables itself, or any measured frame is not applied (fallback / skip): a fallback returns the raw frame fast and would fake a latency pass.
+- Frame: the same synthetic 960x540 frame as measure_h8.py (seed 7). Lock = drawn_mask(layers): observed = VALID px, memory = the MEMORY band, sky = top 90 rows; the scattered holes are layer 2 (free). Also recorded, not a bar: locked px bit-exact to the raw frame.
+- Protocol: CPU only, nice 10, <= 6 threads, 1 warm-up + 5 frames, one process, ru_maxrss, load average at start/end, under flock offline_suite.lock with xvfb-run. Every run is recorded.

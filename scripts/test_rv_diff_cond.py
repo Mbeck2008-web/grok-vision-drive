@@ -207,15 +207,17 @@ def check_bev_alignment() -> None:
     cols = colour(pts[:, 0], pts[:, 1])
     # a 1.0 m box (non-ground) on its own cells: a top layer only, so the lookup's height there is the top
     bx, by = np.meshgrid(np.arange(2.0, 3.0, 0.05) + 0.025, np.arange(12.0, 13.0, 0.05) + 0.025)
-    bpts = np.stack([bx.ravel(), by.ravel(), np.full(bx.size, 1.0)], 1)
+    bpts = np.concatenate([np.stack([bx.ravel(), by.ravel(), np.full(bx.size, zb)], 1) for zb in (0.5, 1.0)])  # top != lower median
     allp = np.concatenate([pts, bpts])
     allc = np.concatenate([cols, np.full((bpts.shape[0], 3), 200, np.uint8)])
     labels = np.concatenate([np.full(len(pts), 2), np.full(len(bpts), 7)])
     source = np.zeros(len(allp), np.int64)
     foot = np.full(len(allp), 0.05)
     tgt = _cam(w=80, h=60, fx=40.0, fy=40.0, pos=(0.0, 0.0, 1.5), fwd=(0.0, 1.0, -0.35))
-    ident = lambda p: np.asarray(p, float)  # noqa: E731  (world == ego origin frame)
-    depth, bev = C.conditioning_from_cloud(allp, allc, foot, labels, source, tgt, to_world=ident, to_origin=ident,
+    off = np.array([100.0, -50.0, 7.0])  # world = ego origin + off (cell-aligned in x/y; z tests the ego-frame height)
+    ident = lambda p: np.asarray(p, float) + off  # noqa: E731
+    back = lambda p: np.asarray(p, float) - off  # noqa: E731
+    depth, bev = C.conditioning_from_cloud(allp, allc, foot, labels, source, tgt, to_world=ident, to_origin=back,
                                            ground_ids={2}, dynamic_ids=set())
     from dataclasses import replace
 
@@ -247,11 +249,24 @@ def check_bev_alignment() -> None:
     assert ok_n[grid_px].all(), "BEV colour is not the pixel's own cell (or a border neighbour)"
     assert exact[grid_px].mean() > 0.9, exact[grid_px].mean()
     assert np.allclose(bev[grid_px, 0], 0.0), "ground height must be 0 in the ego frame"
+    # the densify fills are part of both outputs: drawn into depth, and their cells are in the BEV table
+    st: dict = {}
+    C.conditioning_from_cloud(allp, allc, foot, labels, source, tgt, to_world=ident, to_origin=back, ground_ids={2},
+                              dynamic_ids=set(), stats=st)
+    res = DZ.densify(ident(allp), allc, foot, labels, source, ground_ids={2}, dynamic_ids=set(), agreement=False)
+    assert st["n_fills"] == res.fill.keys.size > 0, (st, res.fill.keys.size)
+    tk = C.bev_table(res)[0]
+    assert tk.size == int(res.grid.seen.sum()) + res.fill.keys.size and np.all(np.isin(res.fill.keys, tk))
+    hi = _cam(w=640, h=480, fx=320.0, fy=320.0, pos=(0.0, 0.0, 1.5), fwd=(0.0, 1.0, -0.35))  # px << cell: fills visible
+    d_hi, _ = C.conditioning_from_cloud(allp, allc, foot, labels, source, hi, to_world=ident, to_origin=back, ground_ids={2},
+                                        dynamic_ids=set())
+    cam_only = C.zbuffer_depth(allp, res.foot, hi)
+    assert int(((d_hi > 0) & (cam_only == 0)).sum()) > 0, "fill points must be drawn into the depth"
     # pixels WITHOUT a fused point: the lookup goes through the ground hit. Full-grid table, depth all 0.
     fx_, fy_ = gx + 0.0, gy + 0.0
-    full = DZ.densify(np.stack([fx_, fy_, np.zeros(fx_.size)], 1), colour(fx_, fy_), np.full(fx_.size, 0.05),
+    full = DZ.densify(np.stack([fx_, fy_, np.zeros(fx_.size)], 1) + off, colour(fx_, fy_), np.full(fx_.size, 0.05),
                       np.full(fx_.size, 2), np.zeros(fx_.size, np.int64), ground_ids={2}, dynamic_ids=set(), agreement=False)
-    bz = C.sample_bev(np.zeros_like(depth), tgt, C.bev_table(full), cell, to_world=ident, to_origin=ident)
+    bz = C.sample_bev(np.zeros_like(depth), tgt, C.bev_table(full), cell, to_world=ident, to_origin=back)
     gpx = on_grid
     exact_h = np.all(bz[..., 1:4] == colour(hit[..., 0], hit[..., 1]).astype(np.float32), -1)
     assert exact_h[gpx].all(), "ground-hit lookup must give the hit cell's colour"

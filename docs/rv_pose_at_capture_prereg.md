@@ -3,7 +3,7 @@
 Spec: shared-cache/handoffs/rv_diff_next_tracer3.md. Data: clip015 (indicative only; the holdout is empty until IQU45 is back; final proof needs c017).
 
 ## DISCLOSURE (read first)
-Detective probes ran on clip015 BEFORE this file was committed (logs/rv_pose/probes/p1..p5, file mtimes 08:3x-09:1x CST 2026-12-15). So two things below are
+Detective probes ran on clip015 BEFORE this file was committed (logs/rv_pose/probes/p1..p5, file mtimes 08:20-08:27 CST 2026-12-15; the first prereg commit e268e1a is 08:28 CST. The earlier text here said 08:3x-09:1x, which was wrong). So two things below are
 post-hoc observations, not predictions: (a) the pose axis of the recording is ego.sim_t, not the wall clock; (b) narrow vs main shows lag 0.000 s.
 What this commit time proves: the table builder (scripts/rv_pose_table.py), the loader option and the warp-ratio rerun did NOT exist and were not run
 on real data before this commit. The bars in sections 2-4 are fixed here, before that run.
@@ -34,3 +34,11 @@ dt after re-interpolation: n/a on clip015 (no chase raw frames). Reported instea
 ## 5. Tests (synthetic, no real data)
 T1 a known per-camera lag (e.g. 0.037 s) is recovered within 1 ms. T2 lag 0 is the identity (pose bit-equal to the row pose). T3 lags are applied per
 camera, not globally. T4 no table = the loader returns the row pose (default output unchanged). T5 SLERP/lerp exact on a constant-rate track.
+
+## 6. Addendum (committed with the code, BEFORE the first run of the builder on real data)
+Per-frame fit gates and parameters, fixed now: lag grid -0.4..1.0 s step 0.05 then two refinement passes (0.005, 0.0005); a frame is fitted only if >= 60 % of the
+coarse grid has >= 100 counted pixels, the minimum is not on the grid edge, and (median - min) of the residual curve >= 0.5 levels; residual = trimmed mean
+(drop top 25 %) of the channel-mean abs difference at 1/4 resolution; pixels with GT depth in [0.5, 80] m, not on a depth edge (3x3 range > 10 %), not occluded
+in the target camera (planar depth agrees within max(0.5 m, 6 %)). Chains: narrow<-main, wide<-main, pillarL<-wide, pillarR<-wide (lag of the chain sums;
+its CI bounds add). repeatL, repeatR, rear, chase have no overlap path to main: n/a, identified=false. Table lag applies only if identified.
+Warp-ratio rerun: temporal.py and the eval pair set from gvd/rv-diff-temporal @ 1350934 unchanged; the only change is the pose source (CapturePoses with the table).

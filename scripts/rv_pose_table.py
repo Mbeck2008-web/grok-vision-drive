@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Build a pose-at-capture table for a recorded clip (rv-pose-at-capture, Tracer): per-camera capture lag on the ego.sim_t clock.
+
+For every camera X with a reference chain (default narrow:main, wide:main, pillarL:wide, pillarR:wide) and every row where both cameras have a frame and a
+GT depth, scan the lag of X (X's pose = track at row sim_t - lag; the reference at its own lag) by the photometric residual of X's frame against the reference
+camera's frame (python/viz/rv_pose_time.cross_cam_residuals), fit per frame, then take the median over frames with a block-bootstrap CI. A camera is
+"identified" only with >= 30 fitted frames and a CI width <= 0.04 s; every other camera is written with lag 0.0, identified=false and the reason.
+The reference camera (main) is lag 0 by definition: a constant shift of all cameras together cannot be observed from images.
+Nothing is written into the clip; the table is the only output (plus <out>.frames.json with every per-frame fit).
+
+  python scripts/rv_pose_table.py --clip <clip_dir> [--gt-depth <root with <cam>_depth/000/NNNNNN.png>] --out table.json
+Use it: python scripts/rv_far_preview.py --clip <clip_dir> --pose-table table.json ...
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+import rv_far_preview as P  # noqa: E402
+from python.viz import rv_far_view as F  # noqa: E402
+from python.viz import rv_pose_time as PT  # noqa: E402
+
+DEFAULT_CHAINS = "narrow:main,wide:main,pillarL:wide,pillarR:wide"
+LAG_LO, LAG_HI, LAG_STEP = -0.4, 1.0, 0.05
+
+
+def load_view(clip: P.Clip, gt_depth: Path | None, cam: str, row: int, scale: int):
+    """(image float32 BGR, planar depth m, (fx, fy, cx, cy)) at 1/scale resolution, or None when a file is missing."""
+    bgr = cv2.imread(str(clip.frame_file(cam, row)), cv2.IMREAD_COLOR)
+    f = gt_depth / f"{cam}_depth" / "000" / f"{row:06d}.png" if gt_depth is not None else clip.frame_file(cam, row, "_depth")
+    dcm = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
+    if bgr is None or dcm is None:
+        return None
+    h, w = bgr.shape[:2]
+    img = cv2.resize(bgr, (w // scale, h // scale), interpolation=cv2.INTER_AREA).astype(np.float32)
+    dep = F.recorded_depth_to_m(dcm, clip.cams[cam]["far_m"])[::scale, ::scale][: img.shape[0], : img.shape[1]]
+    k = clip.cams[cam]["intrinsics"]
+    return img, dep, (k["fx"] / scale, k["fy"] / scale, k["cx"] / scale, k["cy"] / scale)
+
+
+def wall_vs_sim_gap(clip: P.Clip, track: PT.PoseTrack) -> dict:
+    """Per camera, over consecutive rows that store a frame of it: |wall gap - sim gap| (s). The error of treating the wall clock as the pose clock."""
+    out = {}
+    for cam in clip.cams:
+        js = [r["i"] for r in clip.rows if cam in (r.get("cams") or {}) and track.time_of_row(r["i"]) is not None]
+        if len(js) < 2:
+            out[cam] = {"n": 0}
+            continue
+        d = np.array([abs((clip.t[b] - clip.t[a]) - (track.time_of_row(b) - track.time_of_row(a))) for a, b in zip(js[:-1], js[1:])])
+        out[cam] = {"n": int(len(d)), "median_s": round(float(np.median(d)), 4), "p95_s": round(float(np.percentile(d, 95)), 4)}
+    return out
+
+
+def build_table(clip: P.Clip, gt_depth: Path | None, chains: dict[str, str], *, scale: int = 4, log=print) -> tuple[PT.PoseCorrection, dict]:
+    track = PT.PoseTrack.from_rows(clip.rows, PT.CS.CLOCK_SIM)
+    ref_cam = "main"
+    cams: dict[str, PT.CamLag] = {ref_cam: PT.CamLag(0.0, (0.0, 0.0), 0, True, "reference (lag 0 by definition)")}
+    frames: dict[str, list] = {}
+    done: dict[str, PT.CamLag] = dict(cams)
+
+    def c2w(cam: str, row: int, lag: float) -> np.ndarray:
+        c = clip.cams[cam]
+        s = track.time_of_row(row) - lag
+        rot, pos = track.at(s)
+        return PT.cam_to_world(rot, pos, clip.ref, cam_pos_o=c["pos_m"], cam_dir_o=c["direction"], cam_up_o=c["up"])
+
+    order = sorted(chains, key=lambda c: 0 if chains[c] == ref_cam else 1)  # a camera is fitted after its reference
+    for cam in order:
+        ref = chains[cam]
+        if cam not in clip.cams or ref not in done:
+            cams[cam] = PT.CamLag(0.0, None, 0, False, f"reference {ref} not available")
+            continue
+        lag_ref = done[ref].lag_s if done[ref].identified else 0.0
+        if not done[ref].identified:
+            cams[cam] = PT.CamLag(0.0, None, 0, False, f"reference {ref} not identified")
+            done[cam] = cams[cam]
+            continue
+        rows_ok = [r["i"] for r in clip.rows if cam in r["cams"] and f"{cam}_depth" in r["cams"] and ref in r["cams"] and f"{ref}_depth" in r["cams"]
+                   and track.time_of_row(r["i"]) is not None]
+        per_frame, t0 = [], time.time()
+        for j in rows_ok:
+            a, b = load_view(clip, gt_depth, ref, j, scale), load_view(clip, gt_depth, cam, j, scale)
+            if a is None or b is None:
+                continue
+            ca = c2w(ref, j, lag_ref)
+            fit = PT.fit_lag(lambda lags: PT.cross_cam_residuals(lags, a[1], a[0], a[2], b[0], b[1], b[2], ca, lambda l, j=j: c2w(cam, j, l), min_px=100),
+                             LAG_LO, LAG_HI, LAG_STEP)
+            per_frame.append({"row": j, "lag_s": None if fit is None else round(fit[0], 5), "resid": None if fit is None else round(fit[1], 3)})
+        frames[cam] = per_frame
+        fitted = [x["lag_s"] for x in per_frame if x["lag_s"] is not None]
+        rel = PT.fit_camera_lag(fitted)
+        if rel.identified:  # the lag against main = the lag against the reference + the reference's own lag
+            ci = None if rel.ci_s is None else (rel.ci_s[0] + (done[ref].ci_s or (0, 0))[0] + lag_ref, rel.ci_s[1] + (done[ref].ci_s or (0, 0))[1] + lag_ref)
+            cl = PT.CamLag(rel.lag_s + lag_ref, ci, rel.n, True, f"fitted vs {ref}" + ("" if ref == ref_cam else f" (+ {ref}'s lag)"))
+        else:
+            cl = PT.CamLag(0.0, rel.ci_s, rel.n, False, f"vs {ref}: {rel.reason}")
+        cams[cam] = cl
+        done[cam] = cl
+        log(f"{cam} vs {ref}: rows {len(rows_ok)} fitted {len(fitted)} -> {cl.lag_s:+.4f} s ci {cl.ci_s} identified={cl.identified} ({cl.reason}) {time.time() - t0:.0f}s")
+    for cam in clip.cams:
+        cams.setdefault(cam, PT.CamLag(0.0, None, 0, False, "no overlapping reference camera / no frames on disk: n/a"))
+    meta = {"clip": str(clip.dir), "pose_clock": PT.pose_clock_report(clip.rows), "wall_vs_sim_gap": wall_vs_sim_gap(clip, track),
+            "chains": chains, "scale": scale, "grid_s": [LAG_LO, LAG_HI, LAG_STEP], "gauge": "main = 0 (a shift of all cameras together is not observable)"}
+    return PT.PoseCorrection(cams, ref_cam, PT.CS.CLOCK_SIM, meta), frames
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--clip", required=True)
+    ap.add_argument("--gt-depth", default=None, help="root with <cam>_depth/000/<row:06d>.png (GT depth kept outside the clip dir)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--chains", default=DEFAULT_CHAINS, help="cam:reference,... (default %(default)s)")
+    ap.add_argument("--scale", type=int, default=4, help="working resolution = full / scale")
+    a = ap.parse_args(argv)
+    clip = P.Clip(Path(a.clip))
+    chains = dict(x.split(":", 1) for x in a.chains.split(",") if x)
+    corr, frames = build_table(clip, None if a.gt_depth is None else Path(a.gt_depth), chains, scale=a.scale)
+    corr.save(a.out)
+    Path(str(a.out) + ".frames.json").write_text(json.dumps(frames))
+    print(f"wrote {a.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

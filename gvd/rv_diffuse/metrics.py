@@ -148,7 +148,26 @@ def ssim(a, b, mask=None):
         if not m.any():
             return None
         s = s[m]
-    return float(np.clip(s.mean(), -1.0, 1.0))
+    # No clip: the mean of the per-pixel SSIM is already in [-1, 1] for uint8 inputs (see the bound below), so a clip
+    # could never bind and only hid a surviving mutant (ssim_no_clip).
+    # Bound (Skeptic fix 2). Blur = cv2 Gaussian 11x11 sigma 1.5, reflect borders, float64. Let w_j >= 0 be the weights it
+    # applies at one output pixel, S = sum w_j, <z> = sum w_j z_j, Q_ab = S <ab> - <a><b>. Then Q_xx, Q_yy >= 0 and
+    # Q_xx + Q_yy - 2 Q_xy = Q_dd >= 0 for d = x - y (weighted variance), and |Q_xy| <= sqrt(Q_xx Q_yy). With exact weighted
+    # moments the SSIM is L * CS with L = (2 <x><y> + C1 S^2)/(<x>^2 + <y>^2 + C1 S^2) in (0, 1] and
+    # CS = (2 Q_xy + C2 S^2)/(Q_xx + Q_yy + C2 S^2) in (-1, 1], so it lies in (-1, 1].
+    # Rounding: |S - 1| <= 1e-14, |B(z) - <z>| <= 1e-11 for means and <= 1e-9 for squares/products (measured maxima over
+    # shapes 1x1..100x7 are 3.3e-16, 8.2e-14, 2.6e-11), plus float64 rounding of the products and differences.
+    # Write s = 1 - margin / den with margin = Bc (mx - my)^2 + (2 mx my + C1) N, N = vx + vy - 2 cxy, Bc = vx + vy + C2,
+    # den = (mx^2 + my^2 + C1) Bc > 0. If N >= 0 then margin >= 0. If N < 0 then |N - Q_dd / S^2| <= 3.1e-8, so
+    # Q_dd < 3.1e-8. A non-constant integer d on the support has Q_dd >= w_min (S - w_min) >= 1.06e-6 (w_min = 1.06e-6 is the
+    # smallest Gaussian tap; smaller images have larger minima), so d is constant on the support: either d = 0, where
+    # x == y makes N = 0 exactly, or |d| >= 1, where (mx - my)^2 >= 0.999. Then
+    # (2 mx my + C1) |N| <= 1.3e5 * 3.1e-8 = 0.0040 < 57.9 <= Bc (mx - my)^2, so margin > 0.
+    # Lower end: CS + 1 >= 2 C2 S^2 / (Q_xx + Q_yy + C2 S^2) >= 0.00359 because Q_xx + Q_yy <= S^2 * 2 * (255/2)^2, and the
+    # rounding perturbation is < 1e-6, so s >= -0.9965 > -1.
+    # Final arithmetic: the float64 evaluation differs from the exact value of the expression on its operands by < 1e-14, and
+    # a value <= 1 rounds to a float <= 1.
+    return float(s.mean())
 
 
 def _down2(x):

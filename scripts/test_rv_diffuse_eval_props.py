@@ -638,7 +638,7 @@ def test_manifest_gates_and_val_only() -> None:
         p = subprocess.run(cmd, capture_output=True, text=True)
         assert p.returncode == 2 and "sha mismatch" in p.stderr, "the default sha is Tracer's, not this manifest's"
         p = subprocess.run(cmd + ["--expected-split-sha", sha], capture_output=True, text=True)
-        assert p.returncode == 0, p.stderr
+        assert p.returncode == 3, p.stderr  # exit 3: verdict NOT JUDGED, < 10 effective blocks (prereg amendment 1)
 
 
 def test_split_dir_leaks_refused() -> None:
@@ -673,7 +673,7 @@ def test_holdout_is_never_read_without_allow_flag() -> None:
         finally:
             E.np.load = real
         p = subprocess.run([sys.executable, str(ROOT / "scripts" / "rv_diffuse_eval.py"), "--pairs-dir", str(root), "--method", "identity", "--split-manifest", str(mp), "--expected-split-sha", sha, "--out", str(Path(td) / "o.json")], capture_output=True, text=True)
-        assert p.returncode == 0 and "FINAL AC: NOT JUDGED" in p.stdout, p.stdout + p.stderr
+        assert p.returncode == 3 and "FINAL AC: NOT JUDGED" in p.stdout, p.stdout + p.stderr  # exit 3: verdict NOT JUDGED, < 10 effective blocks (prereg amendment 1)
         assert json.loads((Path(td) / "o.json").read_text())["split"]["holdout_pairs_read"] is False, "the CLI never reads holdout unless --allow-holdout"
         bad, bsha = _man(td, "bad.json", holdout=["a"])
         expect_raises(E.Refused, E.prepare, root, bad, bsha, text="holdout clips also in train")
@@ -698,7 +698,7 @@ def test_tuned_clip_runs_are_labelled_indicative() -> None:
         assert E.prepare(root, mp2, sha2, tuned_clips="")[1]["label"] is not None, "manifest tuned_on counts"
         out = Path(td) / "r.json"
         p = subprocess.run([sys.executable, str(ROOT / "scripts" / "rv_diffuse_eval.py"), "--pairs-dir", str(root), "--method", "baseline", "--split-manifest", str(mp), "--expected-split-sha", sha, "--out", str(out)], capture_output=True, text=True)
-        assert p.returncode == 0, p.stderr
+        assert p.returncode == 3, p.stderr  # exit 3: verdict NOT JUDGED, < 10 effective blocks (prereg amendment 1)
         j = json.loads(out.read_text(encoding="utf-8"))
         assert j["label"].startswith("INDICATIVE — tuned-on clip") and j["split"]["label"] == j["label"], j["label"]
         assert "**INDICATIVE — tuned-on clip" in p.stdout and j["final_ac"]["status"] == "NOT JUDGED"
@@ -842,13 +842,13 @@ def test_cli_identity_and_skip_and_compare() -> None:
         script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
         out = Path(td) / "ident.json"
         p = subprocess.run([sys.executable, script, "--pairs-dir", str(Path(td) / "pairs"), "--method", "identity", "--out", str(out)], capture_output=True, text=True)
-        assert p.returncode == 0, p.stderr
+        assert p.returncode == 3, p.stderr  # exit 3: verdict NOT JUDGED, < 10 effective blocks (prereg amendment 1)
         j = json.loads(out.read_text())
         assert j["status"] == "ok" and j["n_pairs"] == 6 and j["peak_rss_mb"] > 0 and not j["split"]["frozen"]
         assert j["gates"]["D1_frozen_split"]["status"] == "UNPROVEN" and "| PSNR hole dB |" in p.stdout
         cmp_out = Path(td) / "cmp.json"
         p = subprocess.run([sys.executable, script, "--pairs-dir", str(Path(td) / "pairs"), "--compare", "identity,baseline,model:zeroshot", "--out", str(cmp_out)], capture_output=True, text=True)
-        assert p.returncode == 0, p.stderr
+        assert p.returncode == 3, p.stderr  # exit 3: verdict NOT JUDGED, < 10 effective blocks (prereg amendment 1)
         rs = json.loads(cmp_out.read_text())
         assert [r["method"] for r in rs] == ["identity", "baseline", "model"] and rs[2]["tag"] == "zeroshot"
         if rs[2]["status"] == "skipped":
@@ -1372,6 +1372,134 @@ def test_verdict_tolerates_missing_interval_entries_and_gap_sign() -> None:
         pairs.append(q)
     r = E.run_eval(list(reversed(E.order_pairs(pairs))), lambda rv, v: rv.copy())
     assert r["agg"]["flicker"]["median_gap_s"] == 1.0, "gap is a magnitude whatever the list order"
+
+
+def _block_pairs(d, blocks):
+    """One clip, one cam, dt = 1 s, block 3.0 s = 3 slots => effective blocks = n_slots // 3. n_slots = 3 * blocks."""
+    pairs = [synth(seed=i, clip="h", t=float(i)) for i in range(3 * blocks)]
+    write_shards(Path(d) / "pairs", pairs)
+    return Path(d) / "pairs"
+
+
+def test_block_rule_boundary_9_10_11() -> None:
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    for blocks, want_rc in ((9, 3), (10, 0), (11, 0)):
+        with tempfile.TemporaryDirectory() as td:
+            pd = _block_pairs(td, blocks)
+            out = Path(td) / "o.json"
+            p = subprocess.run([sys.executable, script, "--pairs-dir", str(pd), "--method", "identity", "--out", str(out)], capture_output=True, text=True)
+            j = json.loads(out.read_text())
+            assert j["bootstrap"]["effective_blocks"] == blocks, (blocks, j["bootstrap"])
+            assert p.returncode == want_rc, (blocks, p.returncode, p.stdout[-600:], p.stderr)
+            if want_rc == 3:
+                assert f"NOT JUDGED: {blocks} blocks < 10" in p.stdout and "VERDICT REFUSED" in p.stdout, p.stdout
+                assert j["final_ac"]["status"] == "NOT JUDGED" and j["verdict_exit"] == 3, j["final_ac"]
+                assert "| PSNR hole dB |" in p.stdout, "indicative metrics still print"
+            else:
+                assert "VERDICT REFUSED" not in p.stdout and "blocks < 10" not in j["final_ac"]["detail"], p.stdout
+            # compare mode propagates the same verdict exit
+            p2 = subprocess.run([sys.executable, script, "--pairs-dir", str(pd), "--compare", "identity,baseline"], capture_output=True, text=True)
+            assert p2.returncode == want_rc, (blocks, p2.returncode, p2.stderr)
+            assert (want_rc == 0) or ("VERDICT REFUSED" in p2.stdout)
+
+
+def test_block_rule_never_shrinks_block_length_and_holdout() -> None:
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    with tempfile.TemporaryDirectory() as td:
+        pd = _block_pairs(td, 9)
+        # shrinking the block to 1 s would give 27 blocks; the verdict must still be NOT JUDGED
+        p = subprocess.run([sys.executable, script, "--pairs-dir", str(pd), "--method", "identity", "--block-s", "1.0"], capture_output=True, text=True)
+        assert p.returncode == 2 and "REFUSED" in p.stderr and "--block-s" in p.stderr, (p.returncode, p.stderr)
+        p = subprocess.run([sys.executable, script, "--pairs-dir", str(pd), "--method", "identity", "--block-s", "1.0", "--exploratory"], capture_output=True, text=True)
+        assert p.returncode == 3 and "NOT AC" in p.stdout, (p.returncode, p.stdout[-500:])
+    # unit level: holdout run with 9 blocks is NOT JUDGED; with 10 blocks the gates decide
+    ho = {"split": {"scored_on": "holdout"}, "bootstrap": {"block_s": 3.0, "effective_blocks": 9}}
+    assert E.final_verdict(ho, {"A": {"status": "PASS"}})["status"] == "NOT JUDGED"
+    ho["bootstrap"]["effective_blocks"] = 10
+    assert E.final_verdict(ho, {"A": {"status": "PASS"}})["status"] == "PASS"
+    assert E.blocks_not_judged({"bootstrap": {"block_s": 3.0, "effective_blocks": 9}}) == "NOT JUDGED: 9 blocks < 10"
+    assert E.blocks_not_judged({"bootstrap": {"block_s": 3.0, "effective_blocks": 10}}) is None
+    assert E.verdict_exit([{"status": "ok", "bootstrap": {"block_s": 3.0, "effective_blocks": 11}}]) == 0
+    assert E.verdict_exit([{"status": "skipped"}]) == 0
+
+
+def test_per_camera_rows_missing_camera_is_na() -> None:
+    pairs = []
+    for ti in range(3):
+        for cam in ("pillarL", "pillarR"):
+            q = synth(seed=ti, clip="c", t=float(ti))
+            q["meta"]["cam"] = cam
+            pairs.append(q)
+    r = E.run_eval(E.order_pairs(pairs), lambda rv, v: rv.copy())
+    rows = {row["cam"]: row for row in E.camera_breakdown(r)}
+    assert list(rows) == ["pillarL", "pillarR", "chase"], list(rows)
+    assert rows["chase"]["n"] == 0 and rows["chase"]["psnr_hole"] is None
+    assert rows["pillarL"]["n"] == 3 and rows["pillarR"]["n"] == 3
+    idx = [i for i, c in enumerate(r["pair_meta"]["cam"]) if c == "pillarL"]
+    assert abs(rows["pillarL"]["psnr_hole"] - float(np.mean([r["series"]["psnr_hole"][i] for i in idx]))) < 1e-12
+    txt = E.camera_table([{**r, "method": "identity", "status": "ok"}])
+    assert "| identity | chase | 0 | n/a | n/a | n/a | n/a | n/a | n/a |" in txt, txt
+    # a camera missing entirely from the data (pillarR) is still listed as n/a
+    only = [q for q in pairs if q["meta"]["cam"] == "pillarL"]
+    r2 = E.run_eval(only, lambda rv, v: rv.copy())
+    rows2 = {row["cam"]: row for row in E.camera_breakdown(r2)}
+    assert rows2["pillarR"]["n"] == 0 and rows2["chase"]["n"] == 0 and rows2["pillarL"]["n"] == 3
+    # an unexpected camera is appended, not dropped
+    extra = synth(seed=9, clip="c", t=0.0)
+    extra["meta"]["cam"] = "front"
+    r3 = E.run_eval(only + [extra], lambda rv, v: rv.copy())
+    assert [row["cam"] for row in E.camera_breakdown(r3)] == ["pillarL", "pillarR", "chase", "front"]
+    # CLI prints the table
+    with tempfile.TemporaryDirectory() as td:
+        write_shards(Path(td) / "pairs", pairs)
+        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "rv_diffuse_eval.py"), "--pairs-dir", str(Path(td) / "pairs"), "--method", "identity"], capture_output=True, text=True)
+        assert "| identity | chase | 0 | n/a |" in p.stdout, p.stdout
+
+
+def test_prereg_bootstrap_params_refused_unless_exploratory() -> None:
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    with tempfile.TemporaryDirectory() as td:
+        pd = _block_pairs(td, 12)  # 12 blocks: enough, so only the parameter rule decides
+        base = [sys.executable, script, "--pairs-dir", str(pd), "--method", "identity"]
+        p = subprocess.run(base, capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stdout[-400:], p.stderr)
+        for flag, val in (("--block-s", "1.0"), ("--block-s", "6.0"), ("--bootstrap-b", "1999"), ("--bootstrap-b", "500"), ("--bootstrap-seed", "1"), ("--bootstrap-seed", "20261216")):
+            p = subprocess.run(base + [flag, val], capture_output=True, text=True)
+            assert p.returncode == 2 and "REFUSED" in p.stderr and flag in p.stderr and "prereg" in p.stderr, (flag, val, p.returncode, p.stderr)
+            # compare mode refuses too
+            p = subprocess.run([sys.executable, script, "--pairs-dir", str(pd), "--compare", "identity,baseline", flag, val], capture_output=True, text=True)
+            assert p.returncode == 2 and "REFUSED" in p.stderr, (flag, val, p.returncode, p.stderr)
+        # explicit prereg values are accepted
+        p = subprocess.run(base + ["--block-s", "3.0", "--bootstrap-b", "2000", "--bootstrap-seed", "20261215"], capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stderr)
+        # exploratory: allowed, labelled NOT AC, verdict NOT JUDGED
+        out = Path(td) / "x.json"
+        p = subprocess.run(base + ["--block-s", "1.0", "--exploratory", "--out", str(out)], capture_output=True, text=True)
+        j = json.loads(out.read_text())
+        assert "NOT AC" in p.stdout and j["exploratory"] is True and j["final_ac"]["status"] == "NOT JUDGED", (p.returncode, p.stdout[:400])
+        assert p.returncode == 3, p.returncode
+        p = subprocess.run([sys.executable, script, "--pairs-dir", str(pd), "--compare", "identity,baseline", "--bootstrap-seed", "5", "--exploratory"], capture_output=True, text=True)
+        assert "NOT AC" in p.stdout and p.returncode == 3, (p.returncode, p.stdout[:300], p.stderr)
+        # --exploratory with prereg values is still labelled NOT AC
+        p = subprocess.run(base + ["--exploratory"], capture_output=True, text=True)
+        assert "NOT AC" in p.stdout and p.returncode == 3, (p.returncode, p.stdout[:300])
+
+
+def test_block_length_rule_and_exit_aggregation_direct() -> None:
+    # a stored result with a non-prereg block length (e.g. loaded via --compare *.json) is NOT JUDGED even with enough blocks
+    odd = {"status": "ok", "bootstrap": {"block_s": 1.0, "effective_blocks": 40}}
+    assert E.blocks_not_judged(odd) == "NOT JUDGED: block length 1.0 s is not the fixed 3.0 s"
+    good = {"status": "ok", "bootstrap": {"block_s": 3.0, "effective_blocks": 40}}
+    short = {"status": "ok", "bootstrap": {"block_s": 3.0, "effective_blocks": 9}}
+    assert E.blocks_not_judged(good) is None
+    assert E.final_verdict({**odd, "split": {"scored_on": "holdout"}}, {"A": {"status": "PASS"}})["status"] == "NOT JUDGED"
+    assert E.verdict_exit([good]) == 0
+    assert E.verdict_exit([good, short]) == 3, "one refused result refuses the verdict"
+    assert E.verdict_exit([short, good]) == 3
+    assert E.verdict_exit([good, odd]) == 3
+    assert E.verdict_exit([]) == 0
+    assert E.verdict_exit([{"status": "skipped"}, good]) == 0
+    assert E.verdict_exit([{"status": "skipped"}]) == 0
 
 
 def main() -> int:

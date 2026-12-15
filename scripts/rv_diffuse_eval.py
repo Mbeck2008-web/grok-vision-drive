@@ -37,6 +37,7 @@ PRE-DECLARED LIMITS (rv_diff_eval_prereg.md r2 + r3 addendum, written BEFORE any
   D1 manifest sha mismatch or val clip in train => refuse (exit 2)
   D2 |dt_s| > 0.05 s flagged; > 5 % flagged => TIME_OFFSET_WARN
 Exit codes: 0 ok (a skipped model is exit 0, status "skipped"), 2 refused/bad input.
+3 verdict NOT JUDGED: fewer than 10 effective blocks, or block length != 3.0 s (prereg amendment 1).
 """
 from __future__ import annotations
 
@@ -499,8 +500,31 @@ def ac_verdicts(res, base=None, bounds=None):
     return g
 
 
+def blocks_not_judged(res):
+    """None when the run has enough blocks at the fixed block length, else the 'NOT JUDGED: ...' reason."""
+    b = res.get("bootstrap")
+    if not b:
+        return None
+    if res.get("exploratory"):
+        return "NOT JUDGED: NOT AC (exploratory bootstrap parameters)"
+    if float(b["block_s"]) != BS.DEFAULT_BLOCK_S:
+        return f"NOT JUDGED: block length {b['block_s']} s is not the fixed {BS.DEFAULT_BLOCK_S} s"
+    if int(b["effective_blocks"]) < BS.MIN_BLOCKS:
+        return f"NOT JUDGED: {b['effective_blocks']} blocks < {BS.MIN_BLOCKS}"
+    return None
+
+
+def verdict_exit(results):
+    """Exit code of the verdict: 3 when an ok result is NOT JUDGED because of the block rule (amendment 1), else 0."""
+    return 3 if any(r.get("status") == "ok" and blocks_not_judged(r) for r in results) else 0
+
+
 def final_verdict(res, gates):
-    """The final AC is judged on holdout only."""
+    """The final AC is judged on holdout only. Amendment 1 (prereg_amend1): fewer than MIN_BLOCKS effective blocks => NOT JUDGED,
+    and a block length other than the pre-registered 3.0 s => NOT JUDGED (blocks are never shrunk after the fact)."""
+    why = blocks_not_judged(res)
+    if why:
+        return {"status": "NOT JUDGED", "detail": why}
     if res.get("split", {}).get("scored_on") != "holdout":
         return {"status": "NOT JUDGED", "detail": res.get("split", {}).get("final_ac", "no holdout run")}
     st = {v["status"] for v in gates.values()}
@@ -522,6 +546,7 @@ def run_method(args, pairs, split):
     steps = args.steps if args.method == "model" else 1
     res = run_eval(pairs, fn, steps, block_s=args.block_s, B=args.bootstrap_b, seed=args.bootstrap_seed)
     res.update({**base, "status": "ok", "load_s": load_s, "peak_rss_mb": peak_rss_mb(), **info})
+    res["exploratory"] = bool(getattr(args, "exploratory", False))
     res["gates"] = ac_verdicts(res)
     res["final_ac"] = final_verdict(res, res["gates"])
     return res
@@ -540,6 +565,8 @@ def _cell(ci, point, n=4):
 
 def banner(results):
     lines = []
+    if any(r.get("exploratory") for r in results):
+        lines.append("**NOT AC — exploratory bootstrap parameters (not the prereg 3.0 s / 2000 / seed 20261215); verdict NOT JUDGED**")
     for r in results:
         if r.get("label"):
             lines.append(f"**{r['label']}** — {r['method']}{':' + r['tag'] if r.get('tag') else ''}")
@@ -576,6 +603,39 @@ def table(results):
     out = ["| metric (mean [95 % CI]) | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
     out += ["| " + " | ".join(row) + " |" for row in rows]
     return "\n".join(out)
+
+
+EXPECTED_CAMS = ("pillarL", "pillarR", "chase")  # chase is out of scope this round: always listed, n=0 => n/a
+
+
+def camera_breakdown(res, expected=EXPECTED_CAMS):
+    """Per-camera rows for one result: every expected camera plus every camera seen. A camera with 0 pairs is n/a, n=0."""
+    cams = list(expected) + sorted({c for c in res["pair_meta"]["cam"] if c not in expected})
+    rows = []
+    for cam in cams:
+        idx = [i for i, c in enumerate(res["pair_meta"]["cam"]) if c == cam]
+        row = {"cam": cam, "n": len(idx)}
+        for k in ("psnr_valid", "psnr_hole", "ssim_valid", "ssim_hole", "lpips_lite_hole", "seam"):
+            vals = [res["series"][k][i] for i in idx if res["series"][k][i] is not None]
+            row[k] = float(np.mean(vals)) if vals else None
+        rows.append(row)
+    return rows
+
+
+def camera_table(results, expected=EXPECTED_CAMS):
+    lines = ["", "per-camera breakdown (point means, no CI; a camera with 0 pairs is n/a, n=0; chase is out of scope this round)"]
+    lines.append("| method | cam | n | PSNR valid | PSNR hole | SSIM valid | SSIM hole | LPIPS-lite hole | seam |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
+    for r in results:
+        if r.get("status") != "ok":
+            continue
+        rows = camera_breakdown(r, expected)
+        r["per_camera"] = rows
+        name = f"{r['method']}{':' + r['tag'] if r.get('tag') else ''}"
+        for row in rows:
+            cells = [_f(row[k]) if row["n"] else "n/a" for k in ("psnr_valid", "psnr_hole", "ssim_valid", "ssim_hole", "lpips_lite_hole", "seam")]
+            lines.append(f"| {name} | {row['cam']} | {row['n']} | " + " | ".join(cells) + " |")
+    return chr(10).join(lines)
 
 
 def gates_text(results):
@@ -631,12 +691,28 @@ def build_parser():
     ap.add_argument("--bootstrap-b", type=int, default=BS.DEFAULT_B)
     ap.add_argument("--bootstrap-seed", type=int, default=BS.DEFAULT_SEED)
     ap.add_argument("--out", default=None, help="write JSON here")
+    ap.add_argument("--exploratory", action="store_true", help="allow non-prereg --block-s/--bootstrap-b/--bootstrap-seed; output is labelled NOT AC and the verdict is NOT JUDGED")
     ap.add_argument("--compare", default=None, help="comma list: identity,baseline,model:zeroshot,model:finetuned=ADAPTER or *.json result files")
     return ap
 
 
+def prereg_param_mismatch(args):
+    """Bootstrap parameters that differ from the pre-registered ones (amendment 1 / Skeptic fix d)."""
+    bad = []
+    for flag, got, want in (("--block-s", float(args.block_s), BS.DEFAULT_BLOCK_S), ("--bootstrap-b", int(args.bootstrap_b), BS.DEFAULT_B),
+                            ("--bootstrap-seed", int(args.bootstrap_seed), BS.DEFAULT_SEED)):
+        if got != want:
+            bad.append(f"{flag} {got} != prereg {want}")
+    return bad
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    bad = prereg_param_mismatch(args)
+    if bad and not args.exploratory:
+        print("REFUSED: bootstrap parameters are fixed by the prereg in AC/verdict mode (" + "; ".join(bad) + "). "
+              "Pass --exploratory to run them as a NOT AC exploratory run.", file=sys.stderr)
+        return 2
     try:
         if args.steps < 1:
             raise Refused("--steps must be >= 1")
@@ -655,12 +731,16 @@ def main(argv=None):
         print(f"{res['method']} {res.get('tag') or ''} impl={res['impl']} n={res['n_pairs']} K={res['steps_k']}")
         print(banner([res]))
         print(table([res]))
+        print(camera_table([res]))
         for k, v in res["gates"].items():
             print(f"{k}: {v['status']} - {v['detail']}")
         print(f"FINAL AC: {res['final_ac']['status']} - {res['final_ac']['detail']}")
+        if blocks_not_judged(res):
+            print(f"VERDICT REFUSED: {blocks_not_judged(res)} (metrics above are indicative only)")
     if args.out:
+        res["verdict_exit"] = verdict_exit([res]) if res["status"] == "ok" else 0
         Path(args.out).write_text(json.dumps(res, indent=1, ensure_ascii=False))
-    return 0
+    return verdict_exit([res]) if res["status"] == "ok" else 0
 
 
 def _compare(args):
@@ -677,13 +757,15 @@ def _compare(args):
                    "--bootstrap-b", str(args.bootstrap_b), "--bootstrap-seed", str(args.bootstrap_seed)]
             if args.allow_holdout:
                 cmd.append("--allow-holdout")
+            if args.exploratory:
+                cmd.append("--exploratory")
             for flag, val in (("--model-tag", tag), ("--model-checkpoint", args.model_checkpoint), ("--model-adapter", adapter or args.model_adapter),
                               ("--split-manifest", args.split_manifest), ("--baseline-script", args.baseline_script),
                               ("--max-pairs", str(args.max_pairs) if args.max_pairs else None)):
                 if val is not None:
                     cmd += [flag, val]
             p = subprocess.run(cmd, capture_output=True, text=True)  # one process per method: clean peak RSS
-            if p.returncode != 0:
+            if p.returncode not in (0, 3):  # 3 = verdict NOT JUDGED (< 10 blocks): results are still written
                 raise Refused(f"{name}:{tag}: child exit {p.returncode}: {p.stderr.strip()[-400:]}")
             results.append(json.loads(outp.read_text()))
     for r in results:
@@ -694,9 +776,14 @@ def _compare(args):
     print(table(ok if ok else results))
     print()
     print(gates_text(results))
+    print(camera_table(ok))
+    code = verdict_exit(ok)
+    if code:
+        why = sorted({blocks_not_judged(r) for r in ok if blocks_not_judged(r)})
+        print(f"VERDICT REFUSED: {'; '.join(why)} (metrics above are indicative only)")
     if args.out:
         Path(args.out).write_text(json.dumps(results, indent=1, ensure_ascii=False))
-    return 0
+    return code
 
 
 if __name__ == "__main__":

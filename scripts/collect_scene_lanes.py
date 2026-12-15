@@ -669,6 +669,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--step-fps", type=int, default=60, help="--stepped: set_deterministic fps; steps per tick = 0.1 s x fps (60 -> 6).")
     parser.add_argument("--stepped-max-reads", type=int, default=6, help="--stepped: cap on camera reads per tick; a camera still changing is flagged unsettled.")
     parser.add_argument("--stepped-gap-s", type=float, default=0.1, help="--stepped: wall seconds between settle re-reads (shared-memory re-reads need real time to change).")
+    parser.add_argument(
+        "--sim-stamp",
+        choices=("on", "off"),
+        default="off",
+        help=(
+            "on: stamp every camera read in the pose's clock (State.time = ego.sim_t): cams.<id>.sim_lo/sim_est/sim_hi/"
+            "sim_how/sim_clock, mapped from its perf read window through the ego polls around it, and ego.sim_pc "
+            "(python/data/sim_stamp.py). Wall fields unchanged. off (default): the recording is byte-identical."
+        ),
+    )
+    parser.add_argument(
+        "--sim-state-age-s", type=float, default=0.1,
+        help=("--sim-stamp: declared bound (perf s) on how long before the ego read window the State sample may have been taken (a cached State; "
+              "clip015's State.time sits on a 0.1 s grid). Default 0.1 = unproven, conservative: every stamp is 'wide' until the live probe P-A sets a smaller bound."),
+    )
+    parser.add_argument(
+        "--sim-render-age-s", type=float, default=0.1,
+        help=("--sim-stamp: declared bound (perf s) on how long before its read window a camera frame may have been rendered. Default 0.1 = unproven, "
+              "conservative (clip015 re-serves frames at ~0.125 s gaps); a smaller bound needs the live probe P-B."),
+    )
+    parser.add_argument(
+        "--sim-rate-max", type=float, default=3.0,
+        help=("--sim-stamp: declared ceiling on the sim rate (sim seconds per perf second) used in every stamp's sim_unc_s. Default 3.0 = unproven, conservative "
+              "(clip015: 0.3 sim s steps over 0.12 s wall gaps = 2.5); a lower value needs the live probe P-R."),
+    )
+    parser.add_argument(
+        "--sim-probe-ref", default=None, metavar="FILE",
+        help=("--sim-stamp: JSON file with the live probe results P-A / P-B / P-R (schema c017_probe_v1). Its path and sha256 are recorded on every stamp; "
+              "the live checkers refuse (NOT JUDGED) declared ages below the floor, or a ceiling below the default, without a verified reference."),
+    )
     return parser
 
 
@@ -1795,6 +1825,18 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None, run: RunStop) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    args._sim_probe_sha = None
+    if str(getattr(args, "sim_stamp", "off")) == "on":  # refuse bad --sim-* values before anything starts (flag off: nothing here runs)
+        import hashlib  # not imported at module level, so no shadowing; math IS (module level): a local import math here broke every flag-off run (N1)
+
+        for flag, val, lo_open in (("--sim-state-age-s", args.sim_state_age_s, False), ("--sim-render-age-s", args.sim_render_age_s, False), ("--sim-rate-max", args.sim_rate_max, True)):
+            if not math.isfinite(val) or val < 0 or (lo_open and val <= 0):
+                parser.error(f"{flag} must be a finite number {'> 0' if lo_open else '>= 0'}, got {val}")
+        if args.sim_probe_ref:
+            try:
+                args._sim_probe_sha = hashlib.sha256(Path(args.sim_probe_ref).read_bytes()).hexdigest()
+            except OSError as exc:
+                parser.error(f"--sim-probe-ref {args.sim_probe_ref}: {exc}")
     if args.stepped:
         from python.collect.stepped import steps_per_tick
 
@@ -2237,6 +2279,19 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         # Phase-scheduled capture (raw_frames.CameraSchedule). Reset on
         # respawn and level load; the first tick after is the new anchor.
         cam_sched = CameraSchedule(cam_rates)
+        # --sim-stamp (default off): camera reads stamped on the pose clock (python/data/sim_stamp.py).
+        sim_stamper = None
+        if str(getattr(args, "sim_stamp", "off")) == "on":
+            from python.data.sim_stamp import SimStamper
+
+            from python.data.sim_stamp import AGE_FLOOR_S, DEFAULT_RATE_MAX_S
+
+            probe_ref, probe_sha = (str(args.sim_probe_ref) if args.sim_probe_ref else None), args._sim_probe_sha
+            sim_stamper = SimStamper(float(args.sim_state_age_s), float(args.sim_render_age_s), float(args.sim_rate_max), probe_ref, probe_sha)
+            if probe_ref is None and (args.sim_state_age_s < AGE_FLOOR_S or args.sim_render_age_s < AGE_FLOOR_S or args.sim_rate_max < DEFAULT_RATE_MAX_S):
+                print(f"collect sim_stamp WARNING: declared ages {args.sim_state_age_s}/{args.sim_render_age_s} s or rate ceiling {args.sim_rate_max} are below the floor "
+                      f"({AGE_FLOOR_S} s / {AGE_FLOOR_S} s / {DEFAULT_RATE_MAX_S}) and no --sim-probe-ref is given; recorded as declared, the live checkers will not judge this recording", flush=True)
+            print("collect sim_stamp on (cams.<id>.sim_* on State.time via ego polls)", flush=True)
         # Training-only depth/sem drop to every other frame per camera while the
         # loop runs behind the 10 Hz plan; colour frames are never thinned.
         gt_gate = TrainGtGate(1.0 / COLLECT_HZ, thin=str(getattr(args, "gt_thin", "auto")) != "off")
@@ -3300,6 +3355,10 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 pipelined=ctl_pipelined,
             )
             ego_pc1 = time.perf_counter()
+            sim_pc = None
+            if sim_stamper is not None:
+                # Every camera read of this tick (written or not) gets its sim stamp; the same dicts feed due_stamps.
+                sim_pc = sim_stamper.tick(stamps if isinstance(stamps, dict) else {}, ego_pc0, ego_pc1, sample.get("sim_t"))
             if want_probe:
                 run.ctl_reads["probes"] += 1
                 run.ctl_reads["probe_null"] += probe_reply is None
@@ -3993,6 +4052,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     "sim_t": sample.get("sim_t"),
                     **({"pc_before": round(ego_pc0, 6), "pc_after": round(ego_pc1, 6)}
                        if _CAPTURE_BRACKET["on"] else {}),
+                    **({"sim_pc": sim_pc} if sim_stamper is not None else {}),
                 },
                 wheel={
                     "steer": sample.get("steer"),

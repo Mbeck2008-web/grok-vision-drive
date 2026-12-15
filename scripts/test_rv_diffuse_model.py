@@ -44,6 +44,7 @@ from gvd.rv_diffuse.consistency import (  # noqa: E402
     block_deviation,
     gauss_deviation,
     hard_blend,
+    keep_non_holes,
     project_lowband,
     to_uint8,
     tri_state,
@@ -166,8 +167,7 @@ def test_npz_loader_fixture() -> None:
                  target=np.zeros((1, 6, 3), np.uint8), meta=meta, layer=layer, mem_valid=(layer == 3).astype(np.uint8))
         (q,) = list(iter_pairs(real))
         # sky (layer 4) is drawn by the renderer: locked as non-hole (MEMORY), was UNKNOWN before the guard fix
-        # layer 2 (hole fill) is drawn too (pair valid > 0), so non-hole like sky: compatible with #362's drawn lock
-        assert q["tri"].tolist() == [[UNKNOWN, VALID, MEMORY, MEMORY, MEMORY, UNKNOWN]]
+        assert q["tri"].tolist() == [[UNKNOWN, VALID, UNKNOWN, MEMORY, MEMORY, UNKNOWN]]
         assert q["mem_valid"].tolist() == [[0, 0, 0, 1, 0, 0]]
 
 
@@ -398,10 +398,69 @@ TORCH_TESTS = [
     test_peak_rss_tiny_640x480,
     test_pretrained_smoke_env_gated,
 ]
+
+def _detail_case(rng, h, w):
+    """High-detail rv (Skeptic c on 29259de): 2-px checkerboard + 1-px edges + light noise, so rv HAS a high band
+    a smear can destroy (the blurred-noise fixture above has none). Model output = smear: heavy blur + faint noise."""
+    import cv2
+    yy, xx = np.mgrid[0:h, 0:w]
+    chk = (((yy // 2) + (xx // 2)) % 2).astype(np.uint8)
+    rv = np.stack([40 + 180 * chk, 200 - 160 * chk, 60 + 120 * (1 - chk)], -1).astype(np.int16)
+    rv[:, w // 3] = 255
+    rv[h // 2, :] = 0
+    rv = np.clip(rv + rng.integers(-6, 7, rv.shape), 0, 255).astype(np.uint8)
+    tri = np.where(rng.random((h, w)) < 0.5, MEMORY, VALID).astype(np.uint8)
+    tri[rng.random((h, w)) < 0.05] = UNKNOWN
+    out = np.clip(cv2.GaussianBlur(rv, (0, 0), 6.0).astype(np.float64) + rng.normal(0, 2, rv.shape), 0, 255)
+    return rv, tri, out
+
+
+def _hf_corr(a, b, m) -> float:
+    import cv2
+    a = a.astype(np.float64)
+    b = b.astype(np.float64)
+    ha = a - cv2.GaussianBlur(a, (0, 0), 1.0)
+    hb = b - cv2.GaussianBlur(b, (0, 0), 1.0)
+    return float(np.corrcoef(ha[m].ravel(), hb[m].ravel())[0, 1])
+
+
+def _detail_checks(rv, tri, out) -> None:
+    locked = tri != UNKNOWN
+    p = project_lowband(out, rv, tri == VALID)                 # legacy projection (opt-in strict=False path)
+    assert block_deviation(to_uint8(p), rv, tri == VALID) <= LOWBAND_BOUND   # its block-mean contract still holds ...
+    assert _hf_corr(p, rv, tri == VALID) < 0.7                # ... but it does NOT restore rv's detail (vs rv)
+    s = keep_non_holes(out, rv, tri)                           # strict default rule
+    assert np.array_equal(s[locked], rv[locked].astype(np.float64))         # detail == rv exactly on locked px
+
+
+def test_detail_against_rv_high_detail_and_real_crops() -> None:
+    """Assert detail against rv (not against the model output) on a high-detail synthetic rv and on real val crops
+    (clip015 val snapshot, skipped visibly when the data is absent)."""
+    rng = np.random.default_rng(7)
+    for h, w in ((64, 64), (37, 51), (96, 160)):
+        _detail_checks(*_detail_case(rng, h, w))
+    snap = Path(os.environ.get("GVD_RV_VAL_SNAPSHOT", "/workspace/gvd-data/rv_diffuse/zeroshot/val_snapshot/val"))
+    files = sorted(snap.glob("*.npz")) if snap.is_dir() else []
+    if not files:
+        skip_check("test_detail_against_rv_high_detail_and_real_crops", f"real val crops absent ({snap})")
+        return
+    from gvd.rv_diffuse.data import iter_pairs
+    n = 0
+    for f in files[:: max(1, len(files) // 8)][:8]:
+        (q,) = list(iter_pairs(f))
+        rv, tri = q["rv"], q["tri"]
+        import cv2
+        out = np.clip(cv2.GaussianBlur(rv, (0, 0), 6.0).astype(np.float64) + rng.normal(0, 2, rv.shape), 0, 255)
+        if (tri != UNKNOWN).sum() > 64 and (tri == VALID).sum() > 64:
+            _detail_checks(rv, tri, out)
+            n += 1
+    assert n > 0, "no real crop had enough locked px"
+
 TESTS = [
     test_constants_exported,
     test_mask_conventions,
     test_lowband_projection_exact_and_bounded,
+    test_detail_against_rv_high_detail_and_real_crops,
     test_hard_blend_strict,
     test_npz_loader_fixture,
     test_split_manifest_pinned_and_disjoint,

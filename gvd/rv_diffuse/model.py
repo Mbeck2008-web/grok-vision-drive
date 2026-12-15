@@ -29,6 +29,7 @@ requirements-rv-diffuse.txt; TinyBackbone is a pure-torch stand-in for tests (no
 from __future__ import annotations
 
 import gc
+import time
 import json
 import math
 from pathlib import Path
@@ -39,6 +40,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import VALID
+from . import fallback as FB
 from .consistency import check_rv, keep_non_holes, prefill, project_lowband, to_uint8, tri_state
 from .geometry import GEO_CHANNELS, geo_planes
 
@@ -482,8 +484,12 @@ class RVSmoother(nn.Module):
 
     def smooth(self, rv: np.ndarray, valid: np.ndarray, steps: int = 1, *, depth: np.ndarray | None = None,
                bev: np.ndarray | None = None, binary_mask: bool = False, strict: bool = True, feather_px: int = 0,
-               seed: int | None = None) -> np.ndarray:
-        """strict=True (default): only UNKNOWN (true hole) px may differ from rv; VALID, MEMORY and sky are copied bit-exact.
+               seed: int | None = None, fallback: bool = True, timeout_s: float | None = FB.DEFAULT_TIMEOUT_S,
+               rss_limit_mb: float | None = FB.DEFAULT_RSS_LIMIT_MB) -> np.ndarray:
+        """Runtime fallback (gvd.rv_diffuse.fallback): if the model path raises, finishes after timeout_s, or the
+        process RSS is over rss_limit_mb, rv is returned unchanged (bit-exact), logged and counted. Input validation
+        errors still raise. fallback=False re-raises instead.
+        strict=True (default): only UNKNOWN (true hole) px may differ from rv; VALID, MEMORY and sky are copied bit-exact.
         feather_px is legacy (#361 strict fed MEMORY px): with nothing but holes editable there is no px to
         feather into, so it has no effect. strict=False: legacy low-band mode (see module docstring).
         depth HxW float metres / bev HxWx4 float (gvd.rv_diffuse.geometry): optional 3D conditioning."""
@@ -491,6 +497,28 @@ class RVSmoother(nn.Module):
         tri = tri_state(valid, rv.shape[:2], binary_mask)
         if depth is not None or bev is not None:
             geo_planes(depth, bev, rv.shape[:2])          # validate before spending a forward pass
+        if not fallback:
+            return self._smooth_checked(rv, tri, steps, strict, seed, depth, bev)
+        t0 = time.perf_counter()
+        if FB.rss_exceeded(rss_limit_mb):
+            FB.record("rss", f"before the call: RSS {FB.current_rss_mb():.0f} MB > {rss_limit_mb} MB")
+            return FB.unchanged(rv)
+        try:
+            res = self._smooth_checked(rv, tri, steps, strict, seed, depth, bev)
+        except Exception as e:  # noqa: BLE001  (any model failure -> renderer's own rv)
+            FB.record("exception", f"{type(e).__name__}: {e}")
+            return FB.unchanged(rv)
+        dt = time.perf_counter() - t0
+        if timeout_s is not None and dt > timeout_s:
+            FB.record("timeout", f"{dt:.3f} s > {timeout_s} s")
+            return FB.unchanged(rv)
+        if FB.rss_exceeded(rss_limit_mb):
+            FB.record("rss", f"after the call: RSS {FB.current_rss_mb():.0f} MB > {rss_limit_mb} MB")
+            return FB.unchanged(rv)
+        return res
+
+    def _smooth_checked(self, rv: np.ndarray, tri: np.ndarray, steps: int, strict: bool, seed: int | None,
+                        depth: np.ndarray | None = None, bev: np.ndarray | None = None) -> np.ndarray:
         was = self.training
         self.eval()
         try:

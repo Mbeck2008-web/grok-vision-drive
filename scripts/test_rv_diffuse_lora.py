@@ -324,6 +324,21 @@ def test_synth_holes_in_layer1_and_loss_breakdown_logged() -> None:
         assert k in bd and k + "_cov" in bd, (k, bd)
     assert bd["synth_cov"] > 0 and bd["synth"] is not None
 
+
+def test_synth_geo_bev_does_not_leak_target() -> None:
+    """Skeptic minor (data.py synth_geo): the synthetic BEV colour must not be derived from the target (oracle)."""
+    from gvd.rv_diffuse.data import synth_geo
+    sp = synth_pair(4, 64, 64)
+    d1, b1 = synth_geo(np.random.default_rng(1), sp["target"], sp["valid"])
+    other = (255 - sp["target"]).astype(np.uint8)
+    d2, b2 = synth_geo(np.random.default_rng(1), other, sp["valid"])
+    assert np.array_equal(d1, d2)
+    assert np.array_equal(np.nan_to_num(b1, nan=-1), np.nan_to_num(b2, nan=-1)), "synth BEV changes with the target: leak"
+    known = np.isfinite(b1[..., 0])
+    err_rv = float(np.abs(b1[..., 1:][known] - sp["rv"][known].astype(np.float32)).mean())
+    err_tg = float(np.abs(b1[..., 1:][known] - sp["target"][known].astype(np.float32)).mean())
+    assert err_rv < err_tg, (err_rv, err_tg)                  # BEV colour follows rv (what other cameras saw), not target
+
 def test_lowband_guard_survives_training() -> None:
     from gvd.rv_diffuse.consistency import block_deviation
     from gvd.rv_diffuse.train import build, train
@@ -648,6 +663,7 @@ NUMPY_TESTS = [
     test_geo_planes_spec,
     test_sample_bev_aligns_bev_grid_to_render,
     test_bev_never_reaches_driving_code,
+    test_synth_geo_bev_does_not_leak_target,
     test_depth_channel_is_planar_camera_z_not_ray_length]
 
 

@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from gvd.rv_diffuse.data import iter_split, load_split_manifest, save_pair  # noqa: E402
-from gvd.rv_diffuse.lock import MODES as LOCK_MODES, apply_lock, lock_mask  # noqa: E402
+from gvd.rv_diffuse.lock import MODES as LOCK_MODES, apply_lock, drawn_mask  # noqa: E402
 
 # split v2 (Tracer 1a95f3f, dt-filtered pairs, empty holdout). v1 = 651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8 (frozen,
 # pass it with --manifest-sha and --manifest-ref origin/gvd/rv-diff-pairs:data/rv_diffuse_split.json). The holdout key is never read.
@@ -119,12 +119,13 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
         from rv_diffuse_baselines import smooth_baseline
 
         def run1(p):
-            return smooth_baseline(p["rv"], p["valid"])
+            # same drawn-pixel lock as the SDXS path (--lock), so --lock is never silently ignored by the baseline
+            return apply_lock(smooth_baseline(p["rv"], p["valid"]), p["rv"], drawn_mask(valid=p["valid"]), lock)
     else:
         def run1(p):
             # the smoother only locks the tri-state's VALID px (observed); the pair's drawn mask (valid) is what must not be repainted
             # (docs/rv_diffuse_lock_prereg.md): composite with rv on it, hard by default
-            return apply_lock(smoother.smooth(p["rv"], p["tri"], steps=steps), p["rv"], lock_mask(p["valid"]), lock)
+            return apply_lock(smoother.smooth(p["rv"], p["tri"], steps=steps), p["rv"], drawn_mask(valid=p["valid"]), lock)
 
     load0 = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
     t0 = time.perf_counter()
@@ -147,7 +148,7 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
                             out=out, **extra)
     peak = peak_rss_mb()
     n_par = count_params(smoother) if backend != "baseline" else None
-    rep = {"n": len(lat), "crop": int(crop), "resized_from": src_size if src_size != crop else None, "backend": backend, "steps": int(steps), "lock": lock if backend != "baseline" else None,
+    rep = {"n": len(lat), "crop": int(crop), "resized_from": src_size if src_size != crop else None, "backend": backend, "steps": int(steps), "lock": lock,
            "p50_s": round(percentile(lat, 50), 4), "p95_s": round(percentile(lat, 95), 4), "max_s": round(max(lat), 4),
            "min_s": round(min(lat), 4), "cpu_p50_s": round(percentile(cpu, 50), 4), "cpu_p95_s": round(percentile(cpu, 95), 4), "mean_s": round(float(np.mean(lat)), 4), "warmup_s": round(warm_s, 3), "warmup_n": int(warmup),
            "threads": threads, "nice": nice, "load_start": load0, "load_end": os.getloadavg()[0] if hasattr(os, "getloadavg") else None,
@@ -189,6 +190,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--steps", type=int, default=1)
+    ap.add_argument("--judge", action="store_true", help="after the run, judge the outputs against the pre-registered bars (scripts/rv_diffuse_judge.py); exit 1 on FAIL / NOT JUDGED")
+    ap.add_argument("--judge-baseline", default=None, help="baseline output dir for HQ2")
+    ap.add_argument("--judge-prefix", default=None, help="pre-fix SDXS output dir for HQ4")
     ap.add_argument("--lock", choices=LOCK_MODES, default="hard", help="hold the pair's drawn (valid) px: hard = bit-exact (default), off = pre-fix behaviour (comparison only)")
     return ap
 
@@ -212,6 +216,13 @@ def main(argv=None) -> int:
                        split_ref=a.manifest if a.manifest else a.manifest_ref, lock=a.lock)
     print(f"zeroshot {a.backend} crop={a.crop} n={rep['n']} p50={rep['p50_s']}s p95={rep['p95_s']}s peak_rss={rep['peak_rss_mb']}MB "
           f"threads={rep['threads']} load {rep['load_start']}->{rep['load_end']} -> {a.out}")
+    if a.judge:
+        import rv_diffuse_judge as J
+
+        jr = J.judge(a.out, a.judge_baseline, a.judge_prefix)
+        (Path(a.out) / "judge.json").write_text(json.dumps(jr, indent=1))
+        print(f"JUDGE {jr['verdict']} holes={jr['holes']['verdict']} latency={ {k: v['result'] for k, v in jr['latency'].items() if isinstance(v, dict)} }", flush=True)
+        return 0 if jr["verdict"] == "PASS" else 1
     return 0
 
 

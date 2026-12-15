@@ -46,7 +46,7 @@ def apply_lock(out: np.ndarray, rv: np.ndarray, lock: np.ndarray, mode: str = "h
     if mode not in MODES:
         raise ValueError(f"lock mode must be one of {MODES}, got {mode!r}")
     lock = np.asarray(lock, bool)
-    if out.shape != rv.shape or lock.shape != rv.shape[:2] or out.dtype != np.uint8 or rv.dtype != np.uint8:
+    if out.shape != rv.shape or lock.ndim != 2 or lock.shape != rv.shape[:2] or out.dtype != np.uint8 or rv.dtype != np.uint8:
         raise ValueError(f"out/rv must be same-shape HxWx3 uint8 and lock HxW, got {out.shape} {out.dtype} {rv.shape} {rv.dtype} {lock.shape}")
     if mode == "off" or not lock.any():
         return out

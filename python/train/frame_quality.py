@@ -702,8 +702,15 @@ def apply_frame_quality(
     cache: Any = None,
     cam_loader: Callable[[Any, int, str], Any] | None = None,
     clip_sidecar: Path | str | None = None,
+    drop_garage: bool = False,
+    garage_zones: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Apply the enabled filters. Both off returns copies of the same rows.
+    """Apply the enabled filters. All off returns copies of the same rows.
+
+    ``drop_garage`` drops rows whose ego is inside a multi-deck parking structure
+    (``garage_deck.flag_rows``: ``label_unsafe="garage_deck"``) found in the road
+    dump (``roads``, ``road_dump``, or the rows' map). A missing dump keeps those
+    frames and warns once. ``garage_zones`` is a precomputed ``garage_deck.garage_zones``.
 
     When ``drop_wrong_way`` is set and no road dump can be loaded, raise
     ``FrameQualityError`` if ``require_road_dump`` is true (the user passed
@@ -726,8 +733,11 @@ def apply_frame_quality(
         "clip_decoded": 0,
         "clip_cache_hits": 0,
         "clip_sidecar_hits": 0,
+        "garage_deck": 0,
+        "garage_dump_missing": 0,
     }
     out = [dict(row) for row in rows]
+    loaded: list[QualityRoad] | None = roads
     if drop_wrong_way:
         use = roads
         if use is None:
@@ -755,8 +765,25 @@ def apply_frame_quality(
                 _warn_quality(msg, warn)
                 use = None
         if use is not None:
+            loaded = use
             out, ww = drop_wrong_way_rows(out, use)
             stats.update(ww)
+    if drop_garage:
+        from python.train import garage_deck
+
+        zones = garage_zones
+        if zones is None:
+            if loaded is None and not stats["dump_missing"]:
+                try:
+                    loaded = load_quality_roads(resolve_road_dump(out, road_dump))
+                except (FrameQualityError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    stats["garage_dump_missing"] = 1
+                    _warn_quality(f"no road dump for this map; keeping garage-deck frames. ({exc})", warn)
+            if loaded is not None:
+                zones = garage_deck.garage_zones(loaded)
+        if zones is not None:
+            flagged, stats["garage_deck"] = garage_deck.flag_rows(out, zones)
+            out = garage_deck.drop_label_unsafe(flagged)
     if float(max_road_clip) >= 0.0:
         store: dict[tuple[str, int], dict[str, float]] = {}
         side = Path(clip_sidecar) if clip_sidecar else None
@@ -779,7 +806,9 @@ def apply_frame_quality(
 
 
 def describe_quality(stats: Mapping[str, int], before: int) -> str:
-    after = before - int(stats.get("wrong_way", 0)) - int(stats.get("overexposed", 0))
+    garage = int(stats.get("garage_deck", 0))
+    after = before - int(stats.get("wrong_way", 0)) - int(stats.get("overexposed", 0)) - garage
+    garage_txt = f" garage_deck={garage}" if garage else ""
     missing = " dump_missing=1 (wrong-way kept)" if int(stats.get("dump_missing", 0)) else ""
     decoded = ""
     if any(int(stats.get(key, 0)) for key in ("clip_decoded", "clip_cache_hits", "clip_sidecar_hits")):
@@ -790,7 +819,7 @@ def describe_quality(stats: Mapping[str, int], before: int) -> str:
         )
     return (
         f"before={int(before)} wrong_way={int(stats.get('wrong_way', 0))} "
-        f"overexposed={int(stats.get('overexposed', 0))} kept={after} "
+        f"overexposed={int(stats.get('overexposed', 0))}{garage_txt} kept={after} "
         f"ok={int(stats.get('ok', 0))} unknown={int(stats.get('unknown', 0))}{missing}{decoded} "
         f"(filtered-run metrics are not comparable to an unfiltered run)"
     )

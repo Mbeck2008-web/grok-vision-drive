@@ -732,7 +732,9 @@ def check_recipe_off_is_bit_identical() -> None:
     added = {k: got[k] for k in set(got) - set(pin)}
     # Exact: the SSL flags plus the four PR 6 recipe flags at their off defaults, nothing else.
     recipe_flags = {"recipe": "", "stage": "", "accum": 0, "kd": False}
-    assert added == dict(NEW_FLAGS, no_ssl_pretrain=True, **recipe_flags), added
+    # #294 garage mask: --keep-garage-decks, off (= drop garage decks) by default.
+    garage_flags = {"keep_garage_decks": False}
+    assert added == dict(NEW_FLAGS, no_ssl_pretrain=True, **recipe_flags, **garage_flags), added
     assert not set(pin) - set(got), set(pin) - set(got)
     changed = sorted(k for k in pin if got[k] != pin[k])
     assert not changed, f"pre-existing train_scene defaults changed: {changed}"

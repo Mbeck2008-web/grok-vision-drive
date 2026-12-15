@@ -9,6 +9,8 @@ import math
 import re
 from typing import Any
 
+from python.debug.gt_geom import ego_ground_z, same_deck
+
 SIGN_CLASSES = ("stop_sign", "yield", "traffic_light", "speed_limit")
 LAMP_STATES = ("unknown", "red", "yellow", "green")
 
@@ -75,6 +77,79 @@ def _xy(value: Any) -> tuple[float, float] | None:
     if isinstance(value, (list, tuple)) and len(value) >= 2 and value[0] is not None and value[1] is not None:
         return float(value[0]), float(value[1])
     return None
+
+
+# Steepest grade between the car and a signal off its grade line. Drivable nav
+# grade p99 is 24.8% on wcusa but 53.6% on east_coast_usa (notes/zgate/
+# deck_spacing.json), and clip_000 "stop 148" sits 13.7 m up a hill 46 m
+# behind the car: 0.25 dropped it, 0.35 and 0.5 keep every clip_000 signal
+# (notes/deckassign2/signal_effect.log). 0.5 covers the east-coast p99.
+SIGNAL_GRADE_MAX = 0.5
+# Caps on that allowance (audit G1: with the grade alone 182/182 real signals within
+# 120 m stayed, 83 of them > 3 m off). Off the car's grade line a signal stays only
+# within SIGNAL_RANGE_M in plan and SIGNAL_DZ_MAX of the reference: 6.0 m = two
+# 3.0 m deck spacings. clip_000 stop 148 seen from its own 26% hill (f55-f79,
+# <= 33 m) is at most 4.61 m off; stop 115 on the overpass over stacked_under
+# 890836_6 is 8.35 m off at 30 m (notes/audit/sig_dist.py). 100 m is 2.5x the
+# stop_events window (40 m), past a 110 km/h stop at 0.5 g (95 m).
+SIGNAL_DZ_MAX = 6.0
+SIGNAL_RANGE_M = 100.0
+
+
+def _z(value: Any) -> float | None:
+    """Finite z of a ``pos`` / ``dir`` dict or list, else None."""
+    raw = value.get("z") if isinstance(value, dict) else value[2] if isinstance(value, (list, tuple)) and len(value) >= 3 else None
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        z = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return z if math.isfinite(z) else None
+
+
+def on_ego_deck(sig_pos: Any, ego_pos: Any, ego_dir: Any) -> bool:
+    """False for a signal on another deck than the car.
+
+    Signal ``pos.z`` sits on its road: |z - nav| <= 0.91 m for all 331 wcusa
+    signals with nav within 15 m (Historian, notes/zgate/signal_z.json). It is
+    compared (``gt_geom.same_deck``) with the car's ground
+    (``gt_geom.ego_ground_z``) carried along the car's own grade line (the
+    pitch of ``ego_dir``) to the signal's station, plus SIGNAL_GRADE_MAX per
+    plan metre, so a light up the ramp the car is on stays and the light on
+    the road 10.5 m over the clip015 tunnel is dropped (at every distance:
+    within 21 m by the grade allowance, past it by SIGNAL_DZ_MAX). Off the
+    grade line a signal also needs to be within SIGNAL_RANGE_M in plan and
+    SIGNAL_DZ_MAX of the reference. Signal z, ego z or a usable direction
+    missing / NaN: kept (2-D, as before).
+    """
+    ez, sz = _z(ego_pos), _z(sig_pos)
+    sxy, exy, dxy = _xy(sig_pos), _xy(ego_pos), _xy(ego_dir)
+    if ez is None or sz is None or sxy is None or exy is None:
+        return True
+    grade = 0.0
+    dz = _z(ego_dir)
+    if dxy is not None and dz is not None and math.hypot(*dxy) > 1e-6:
+        grade = dz / math.hypot(*dxy)
+    ahead = 0.0
+    if dxy is not None and math.hypot(*dxy) > 1e-6:
+        n = math.hypot(*dxy)
+        ahead = ((sxy[0] - exy[0]) * dxy[0] + (sxy[1] - exy[1]) * dxy[1]) / n
+    line = ego_ground_z(ez) + grade * ahead
+    if same_deck(sz, line):
+        return True
+    # Off the car's grade line: still its deck when a road from the car could
+    # climb or drop that far by then (terrain, a cross street up the hill:
+    # 888 of the 914 drops within 100 m on clip_000 without this). A deck
+    # stacked over or under the car stays out to spacing / SIGNAL_GRADE_MAX
+    # in plan: 6 m for a 3.0 m garage level, 21 m for the 10.5 m tunnel roof.
+    plan = math.hypot(sxy[0] - exy[0], sxy[1] - exy[1])
+    # Either reference: the grade line, or the flat ground (the car pitched on a
+    # 26% slope at spawn put clip_000 "stop 148", 18 m back up its own hill,
+    # 2.7-3.5 m over the ground but 4.4+ m off the line).
+    if plan > SIGNAL_RANGE_M:
+        return False
+    return min(abs(sz - line), abs(sz - ego_ground_z(ez))) < min(SIGNAL_GRADE_MAX * plan, SIGNAL_DZ_MAX)
 
 
 def world_to_ego(
@@ -150,7 +225,7 @@ def sign_id(cls: str, world_xy: tuple[float, float]) -> str:
 
 
 def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, Any]]:
-    """Ego-frame signs. Unknown class or pose is dropped, not guessed."""
+    """Ego-frame signs on the car's deck (``on_ego_deck``). Unknown class or pose is dropped, not guessed."""
     out: list[dict[str, Any]] = []
     for item in _as_signal_list(raw):
         if not isinstance(item, dict):
@@ -164,8 +239,9 @@ def labels_from_signals(raw: Any, ego_pos: Any, ego_dir: Any) -> list[dict[str, 
         )
         if cls is None or cls not in SIGN_CLASSES:
             continue
-        pos = _xy(item.get("pos") or item.get("position") or item.get("xyz"))
-        if pos is None:
+        raw_pos = item.get("pos") or item.get("position") or item.get("xyz")
+        pos = _xy(raw_pos)
+        if pos is None or not on_ego_deck(raw_pos, ego_pos, ego_dir):
             continue
         ego = world_to_ego(pos, ego_pos, ego_dir)
         if ego is None:

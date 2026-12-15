@@ -57,6 +57,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep wrong-way frames (opt out of the default drop).",
     )
+    parser.add_argument(
+        "--keep-garage-decks",
+        action="store_true",
+        help="Keep frames whose ego is in a multi-deck garage (label_unsafe=garage_deck; default drops them).",
+    )
     parser.add_argument("--road-dump", default="", help="Same as train_scene --road-dump.")
     from python.train.frame_quality import DEFAULT_MAX_ROAD_CLIP
 
@@ -104,6 +109,7 @@ def prepare_holdout(
     cache: Any,
     cam_age: bool,
     route_cond: bool,
+    drop_garage: bool = False,
 ) -> tuple[list[Mapping[str, Any]], list[dict[str, Any]], str, Path]:
     """The trainer's selected rows and pass plan, in the same order as train_directory."""
     from python.data.raw_frames import refuse_lossy
@@ -142,7 +148,7 @@ def prepare_holdout(
         rows, mask_sources = apply_mask_files_multi(strip_roots, rows, mask_files)
     elif mask_sources:
         rows = drop_masked(rows, set().union(*(source["ids"] for source in mask_sources)))
-    if drop_wrong_way or float(max_road_clip) >= 0.0:
+    if drop_wrong_way or float(max_road_clip) >= 0.0 or drop_garage:
         from python.train.frame_quality import (
             ROAD_CLIP_SIDECAR,
             FrameQualityError,
@@ -163,6 +169,7 @@ def prepare_holdout(
                 max_road_clip=float(max_road_clip),
                 road_dump=road_dump or None,
                 require_road_dump=bool(require_road_dump),
+                drop_garage=bool(drop_garage),
                 cams=cams,
                 cache=cache,
                 clip_sidecar=sidecar,
@@ -231,6 +238,7 @@ def evaluate_checkpoint(
     max_road_clip: float,
     road_dump: str,
     seed: int,
+    drop_garage: bool = False,
 ) -> dict[str, Any]:
     import torch
 
@@ -271,6 +279,7 @@ def evaluate_checkpoint(
         cache=cache,
         cam_age=cam_age,
         route_cond=route_cond,
+        drop_garage=bool(drop_garage),
     )
     del rows  # plan already references the selected rows
     device = torch.device("cpu")
@@ -379,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
             max_road_clip=max_road_clip,
             road_dump=road_dump,
             seed=int(args.seed),
+            drop_garage=not bool(getattr(args, "keep_garage_decks", False)),
         )
         print(json.dumps(result, sort_keys=True), flush=True)
         return 0

@@ -256,9 +256,11 @@ class CapturePoses:
         return self._tracks[clock]
 
     def stamp_gate(self, cam: str) -> CamLag:
-        """The per-camera identification of the stamped lags (same gate as a table lag: n, CI width, constant-lag fit); a failing camera's stamps are not applied."""
+        """Validity gate of the stamped lags of a camera: finite values and a count (>= MIN_FRAMES stamped rows). NOT the constant-lag / CI-width gate of a fitted table lag: a stamp is a
+        per-row difference of two stamps, and a lag that varies per frame is exactly what it is for (prereg 9.2). A camera below the count falls back to table / row pose."""
         if cam not in self._gates:
-            self._gates[cam] = fit_camera_lag([stamp_lag_s(r, cam, self.ref_cams) for r in self.rows])
+            v = [x for x in (stamp_lag_s(r, cam, self.ref_cams) for r in self.rows) if x is not None and math.isfinite(x)]
+            self._gates[cam] = CamLag(float(np.median(v)) if v else 0.0, None, len(v), len(v) >= MIN_FRAMES, f"{len(v)} finite stamped lags" + ("" if len(v) >= MIN_FRAMES else f" < {MIN_FRAMES}"))
         return self._gates[cam]
 
     def _resolve(self, cam: str, j: int) -> tuple[str, str, float]:
@@ -419,8 +421,9 @@ def compose_chain(fit: CamLag, ref: CamLag, ref_name: str, max_ci_width_s: float
     if not ref.identified or fit.ci_s is None or ref.ci_s is None:
         return CamLag(0.0, fit.ci_s, fit.n, False, f"reference {ref_name} not identified")
     lag = fit.lag_s
-    lo = min(fit.ci_s[0] - max(ref.ci_s[1] - ref.lag_s, 0.0), lag)
-    hi = max(fit.ci_s[1] + max(ref.lag_s - ref.ci_s[0], 0.0), lag)
+    # fit = true lag + (ref_est - ref_true), ref_true in [ref_lo, ref_hi]  =>  true lag in [fit_lo - (ref_est - ref_lo), fit_hi + (ref_hi - ref_est)]
+    lo = min(fit.ci_s[0] - max(ref.lag_s - ref.ci_s[0], 0.0), lag)
+    hi = max(fit.ci_s[1] + max(ref.ci_s[1] - ref.lag_s, 0.0), lag)
     if hi - lo > max_ci_width_s:
         return CamLag(0.0, (lo, hi), fit.n, False, f"chain vs {ref_name}: combined CI width {hi - lo:.3f} s > {max_ci_width_s} s")
     return CamLag(lag, (lo, hi), fit.n, True, f"fitted vs {ref_name}" + ("" if ref.n == 0 else f" (reference {ref_name} corrected by its own lag)"))

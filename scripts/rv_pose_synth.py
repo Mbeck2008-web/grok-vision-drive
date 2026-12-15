@@ -19,6 +19,7 @@ W, H, FOV = 96, 72, 60.0
 FX = (W / 2) / math.tan(math.radians(FOV / 2))
 K = (FX, FX, W / 2, H / 2)
 WALL_SEED = 20261216
+SPEED_MPS = 30.0  # prereg 10.2: the ego speed of the synthetic scene (raised from 15 so uncorrected poses fail the warp precondition)
 RIG = {  # id: (pos_m, direction, up) in the vehicle-origin frame (+X right, +Y forward, +Z up)
     "main": ((0.0, 1.2, 1.26), (0.0, 0.9945, -0.1045), (0.0, 0.1045, 0.9945)),
     "narrow": ((0.3, 1.2, 1.30), (0.08, 0.9903, -0.1130), (0.0, 0.1130, 0.9936)),
@@ -28,30 +29,30 @@ RIG = {  # id: (pos_m, direction, up) in the vehicle-origin frame (+X right, +Y 
 FRAMED = ("main", "narrow", "wide", "narrowB")
 
 
-def pose_fn(s: float):
+def pose_fn(s: float, speed: float = SPEED_MPS):
     """Analytic ego pose at sim time s: (pos, dir, up)."""
-    pos = np.array([12.0 * math.sin(0.25 * s), 15.0 * s, 0.0])
-    d = np.array([3.0 * math.cos(0.25 * s), 15.0, 0.0])
+    pos = np.array([12.0 * math.sin(0.25 * s), speed * s, 0.0])
+    d = np.array([3.0 * math.cos(0.25 * s), speed, 0.0])
     up = np.array([0.02 * math.sin(0.7 * s), 0.03 * math.cos(0.5 * s), 1.0])
     return pos, d / np.linalg.norm(d), up / np.linalg.norm(up)
 
 
-def make_rows(n: int, sim_dt: float = 0.1, seed: int = WALL_SEED) -> list[dict]:
+def make_rows(n: int, sim_dt: float = 0.1, seed: int = WALL_SEED, speed: float = SPEED_MPS) -> list[dict]:
     rng = np.random.default_rng(seed)
     wall = 5000.0
     rows = []
     for j in range(n):
         s = 10.0 + sim_dt * j
-        pos, d, up = pose_fn(s)
+        pos, d, up = pose_fn(s, speed)
         wall += float(rng.uniform(0.12, 0.34))
-        rows.append({"i": j, "t": wall, "ego": {"pos": pos.tolist(), "dir": d.tolist(), "up": up.tolist(), "sim_t": s, "speed_mps": 15.0}, "cams": {}})
+        rows.append({"i": j, "t": wall, "ego": {"pos": pos.tolist(), "dir": d.tolist(), "up": up.tolist(), "sim_t": s, "speed_mps": speed}, "cams": {}})
     return rows
 
 
-def render(cam: str, s: float, ref):
+def render(cam: str, s: float, ref, speed: float = SPEED_MPS):
     """(uint8-range float image HxWx3, planar depth HxW m) of camera cam with the ego at sim time s."""
     from python.viz import rv_pose_time as PT
-    pos, d, up = pose_fn(s)
+    pos, d, up = pose_fn(s, speed)
     rot = PT.ego_rot(d, up)
     cp, cd, cu = (np.asarray(x, float) for x in RIG[cam])
     org = (cp - np.asarray(ref, float)) @ rot + pos
@@ -71,7 +72,7 @@ def render(cam: str, s: float, ref):
     return np.where(ok[..., None], img, 0.0), np.where(ok, t, np.nan)
 
 
-def write_clip(out: Path, lags: dict[str, float], n_rows: int = 46, seed: int = WALL_SEED) -> list[dict]:
+def write_clip(out: Path, lags: dict[str, float], n_rows: int = 46, seed: int = WALL_SEED, speed: float = SPEED_MPS) -> list[dict]:
     """Write the clip (frames of every camera in FRAMED, every row). lags: cam -> injected lag in s (missing = 0)."""
     import cv2
     import rv_far_preview as P
@@ -82,13 +83,13 @@ def write_clip(out: Path, lags: dict[str, float], n_rows: int = 46, seed: int = 
     (out / "cameras.json").write_text(json.dumps({"cameras": cams}))
     (out / "collect.json").write_text(json.dumps({"ego": {"model": "sbr"}}))
     (out / "sem_classes.json").write_text(json.dumps({"classes": {"0": "unknown", "21": "SKY"}}))
-    rows = make_rows(n_rows, seed=seed)
+    rows = make_rows(n_rows, seed=seed, speed=speed)
     (out / "state.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     ref = np.asarray(P.Clip(out).ref, float)  # the vehicle-origin node the loader derives; render with the same one
     for r in rows:
         j, s = r["i"], r["ego"]["sim_t"]
         for cid in FRAMED:
-            img, dep = render(cid, s - float(lags.get(cid, 0.0)), ref)
+            img, dep = render(cid, s - float(lags.get(cid, 0.0)), ref, speed)
             for kind, arr in (("", np.clip(img, 0, 255).astype(np.uint8)), ("_depth", np.where(np.isfinite(dep), np.clip(dep * 100.0, 0, 29999), 30000).astype(np.uint16))):
                 rel = f"raw/{cid}{kind}/000/{j:06d}.png"
                 (out / rel).parent.mkdir(parents=True, exist_ok=True)

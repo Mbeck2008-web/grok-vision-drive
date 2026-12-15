@@ -4,11 +4,13 @@ does not hide the others (the runner prints one line per check and exits 1 when 
 
 F1a chain through the builder CLI (narrowB <- narrow, known lags 0.043 / 0.030): the chained lag is the lag vs main (not the reference's lag added again), its CI contains it and is <= 0.04 s wide.
 F1b a chain whose combined CI is wider than 0.04 s is NOT identified although each link is <= 0.04 s (absolute bar on the combined width).
-F1c compose_chain: widths add, the point estimate is inside the CI, main as reference is the identity, unidentified links stay unidentified.
+F1c compose_chain: widths add, the point estimate is inside the CI, main as reference is the identity, unidentified links stay unidentified; an ASYMMETRIC reference CI shifts the interval the right way.
+F1d real pipeline: a perturbed (off by +0.010 s) but honest reference estimate with an asymmetric CI still yields a chained CI that contains the true lag.
+F1e a chained camera whose reference is not identified is not fitted at all (no per-frame fits, n = 0, reason names the reference).
 F2  the builder exits 3 (table still written) when no camera other than the reference is identified.
 F3  a bimodal per-frame lag distribution whose median CI is narrow is not identified; a clean one with a few outliers still is.
 F4  from_json re-validates a hand-edited table (identified without CI / lag outside CI / wide CI / n < 30 / unidentified with a lag / wrong clock / reference with a lag).
-F5  stamped lags go through the same gate: bimodal, too few or consistent stamps; a failing camera falls back to the table / the row pose.
+F5  stamped lags: validity gate only (finite values, >= 30 stamped rows); per-frame-varying stamped lags are USED, not fallen back; < 30 stamped rows falls back to the table / the row pose.
 """
 from __future__ import annotations
 
@@ -98,8 +100,53 @@ def f1c_compose_chain() -> None:
     assert not nr.identified and nr.lag_s == 0.0 and "not identified" in nr.reason, nr
     bad = PT.compose_chain(PT.CamLag(0.0, (0.0, 0.0), 10, False, "n_frames 10 < 30"), ref, "narrow")
     assert not bad.identified and bad.lag_s == 0.0 and "n_frames" in bad.reason, bad
+    asy = PT.compose_chain(PT.CamLag(0.030, (0.028, 0.032), 45, True, "fitted"), PT.CamLag(0.043, (0.040, 0.055), 45, True, "fitted"), "narrow")
+    # fit = true + (ref_est - ref_true), ref_true in [0.040, 0.055]: true in [0.028 - (0.043 - 0.040), 0.032 + (0.055 - 0.043)] = [0.025, 0.044]
+    assert asy.identified and abs(asy.ci_s[0] - 0.025) < 1e-9 and abs(asy.ci_s[1] - 0.044) < 1e-9, asy
     wide = PT.compose_chain(PT.CamLag(0.03, (0.01, 0.04), 45, True, "fitted"), PT.CamLag(0.043, (0.03, 0.06), 45, True, "fitted"), "narrow")
     assert not wide.identified and "combined CI width" in wide.reason, wide
+
+
+def f1d_perturbed_reference_real_pipeline() -> None:
+    if cv2 is None:
+        return skip_check("F1d", "cv2 not installed")
+    import rv_pose_synth as S
+    import rv_far_preview as P
+    import rv_pose_table as T
+    tmp = Path(tempfile.mkdtemp(prefix="rvpose_f1d_"))
+    S.write_clip(tmp / "clip", {"narrow": 0.043, "narrowB": 0.030}, 46)
+    orig, calls = PT.fit_camera_lag, []
+
+    def fake(v, **kw):  # the reference (narrow) comes out 0.010 s too high, with an asymmetric CI that still covers the truth 0.043; the chained camera is fitted for real against it
+        calls.append(1)
+        if len(calls) == 1:
+            return PT.CamLag(0.053, (0.040, 0.056), 45, True, "perturbed reference")
+        return orig(v, **kw)
+
+    PT.fit_camera_lag = fake
+    try:
+        corr, _ = T.build_table(P.Clip(tmp / "clip"), None, {"narrow": "main", "narrowB": "narrow"}, scale=1, log=lambda *_: None)
+    finally:
+        PT.fit_camera_lag = orig
+    b = corr.cams["narrowB"]
+    assert b.identified, b
+    assert abs(b.lag_s - 0.040) < 2e-3, ("fit = true lag + the reference's error (0.030 + 0.010)", b)
+    assert b.ci_s[0] <= 0.030 <= b.ci_s[1], ("the chained CI must contain the true lag 0.030", b)  # swapped offsets give [0.037, 0.053]
+
+
+def f1e_unidentified_reference_not_fitted() -> None:
+    if cv2 is None:
+        return skip_check("F1e", "cv2 not installed")
+    import rv_pose_synth as S
+    import rv_far_preview as P
+    import rv_pose_table as T
+    tmp = Path(tempfile.mkdtemp(prefix="rvpose_f1e_"))
+    S.write_clip(tmp / "clip", {"narrow": 0.043, "narrowB": 0.030}, 8)  # 8 rows: narrow has < 30 fitted frames -> not identified
+    corr, frames = T.build_table(P.Clip(tmp / "clip"), None, {"narrow": "main", "narrowB": "narrow"}, scale=1, log=lambda *_: None)
+    assert not corr.cams["narrow"].identified
+    b = corr.cams["narrowB"]
+    assert "narrow" in frames and "narrowB" not in frames, list(frames)  # nothing was fitted for the chained camera
+    assert not b.identified and b.n == 0 and b.ci_s is None and b.reason == "reference narrow not identified", b
 
 
 def f2_exit_nonzero_when_nothing_identified() -> None:
@@ -173,16 +220,19 @@ def f5_stamped_gate() -> None:
     rng = np.random.default_rng(5)
     good = PT.CapturePoses(_stamped_rows(40, lambda j: 0.25 + rng.normal(0, 0.003)), table)
     assert good.how("narrow", 15) == "stamped" and abs(good.lag_s("narrow", 15) - 0.25) < 0.02, (good.how("narrow", 15), good.lag_s("narrow", 15))
+    ex = rng.uniform(0.05, 0.45, 60)  # a stamped lag that varies per frame by 0.4 s: exactly what stamps are for
+    var = PT.CapturePoses(_stamped_rows(60, lambda j: float(ex[j])), table)
+    for j in (7, 15, 33, 50):
+        assert var.how("narrow", j) == "stamped" and abs(var.lag_s("narrow", j) - ex[j]) < 1e-9, (j, var.how("narrow", j), var.lag_s("narrow", j), ex[j])
     bi = rng.permutation(np.r_[np.ones(42, bool), np.zeros(18, bool)])
     bimodal = PT.CapturePoses(_stamped_rows(60, lambda j: 0.25 if bi[j] else 0.40), table)
-    assert bimodal.how("narrow", 15) == "table" and bimodal.lag_s("narrow", 15) == 0.4, (bimodal.how("narrow", 15), bimodal.lag_s("narrow", 15))
-    assert PT.CapturePoses(_stamped_rows(60, lambda j: 0.25 if bi[j] else 0.40)).how("narrow", 15) == "row"  # no table: the row pose
+    assert bimodal.how("narrow", 15) == "stamped" and abs(bimodal.lag_s("narrow", 15) - (0.25 if bi[15] else 0.40)) < 1e-9
     few = PT.CapturePoses(_stamped_rows(20, lambda j: 0.25), table)
     assert few.how("narrow", 10) == "table", few.how("narrow", 10)  # 20 stamped rows < 30: not identified
     assert good.how("main", 15) == "stamped" and good.lag_s("main", 15) == 0.0
 
 
-TESTS = [f1a_chain_cli, f1b_wide_chain_not_identified, f1c_compose_chain, f2_exit_nonzero_when_nothing_identified, f3_bimodal_not_identified, f4_from_json_revalidates, f5_stamped_gate]
+TESTS = [f1a_chain_cli, f1b_wide_chain_not_identified, f1c_compose_chain, f1d_perturbed_reference_real_pipeline, f1e_unidentified_reference_not_fitted, f2_exit_nonzero_when_nothing_identified, f3_bimodal_not_identified, f4_from_json_revalidates, f5_stamped_gate]
 
 
 def main() -> int:

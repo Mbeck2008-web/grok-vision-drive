@@ -11,13 +11,24 @@ gvd/rv_diffuse/model.py is Redesigner's #361 code and is not edited.
 
 modes:  hard (default)  out = where(lock, rv, out): locked px bit-exact, the model only fills the free px.
         off             no lock (comparison only; never used by the hook).
+crops:  crop_plan / smooth_crops run the model only on padded, 64-snapped boxes around the {0,2} holes (docs/rv_diffuse_crop_prereg.md).
         (a "low" mode, project_lowband over the whole lock, failed its pre-registered bars and was removed.)
 """
 from __future__ import annotations
 
 import numpy as np
 
+try:  # OpenCV is already a dependency of the package (consistency.py); only used for connected components here
+    import cv2
+except ImportError:  # pragma: no cover
+    cv2 = None
+
 MODES = ("hard", "off")
+
+# hole crops (docs/rv_diffuse_crop_prereg.md, fixed before any measurement)
+CROP_PAD = 32        # px of context around each hole component, at the run resolution
+CROP_SNAP = 64       # crop edges snapped outward to multiples of 64 (SDXS pad_multiple; a multiple of 8), then clipped to the frame
+CROP_FULL_FRAC = 0.5  # summed crop area > 50 % of the frame -> run the full frame
 
 
 LOCKED_LAYERS = (1, 3, 4)  # GVD ruling 9:24 AM CT: observed, memory, sky are restored bit-exact; 0 unfilled, 2 hole fill, 5 shadow stay free
@@ -60,3 +71,56 @@ def apply_lock(out: np.ndarray, rv: np.ndarray, lock: np.ndarray, mode: str = "h
     if mode == "off" or not lock.any():
         return out
     return np.where(lock[..., None], rv, out)
+
+
+def _components(hole: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """8-connected hole components -> bboxes (y0, y1, x0, x1), end exclusive."""
+    n, _lab, st, _c = cv2.connectedComponentsWithStats(hole.astype(np.uint8), connectivity=8)
+    return [(int(y), int(y + h), int(x), int(x + w)) for x, y, w, h, _a in st[1:n]]
+
+
+def _touch(a, b) -> bool:
+    return a[0] <= b[1] and b[0] <= a[1] and a[2] <= b[3] and b[2] <= a[3]
+
+
+def crop_plan(hole: np.ndarray, pad: int = CROP_PAD, snap: int = CROP_SNAP, full_frac: float = CROP_FULL_FRAC) -> dict:
+    """Where to run the model (prereg rule). Returns {'mode': 'skip'|'crops'|'full', 'boxes': [(y0, y1, x0, x1)], 'area_frac'}.
+    skip: no hole px. full: frame not /8, or summed box area > full_frac. crops: padded, snapped, merged boxes."""
+    hole = np.asarray(hole, bool)
+    H, W = hole.shape
+    if not hole.any():
+        return {"mode": "skip", "boxes": [], "area_frac": 0.0}
+    if H % 8 or W % 8:
+        return {"mode": "full", "boxes": [(0, H, 0, W)], "area_frac": 1.0, "reason": "frame not a multiple of 8"}
+    boxes = [(max(0, (y0 - pad) // snap * snap), min(H, -(-(y1 + pad) // snap) * snap),
+              max(0, (x0 - pad) // snap * snap), min(W, -(-(x1 + pad) // snap) * snap)) for y0, y1, x0, x1 in _components(hole)]
+    merged = True
+    while merged:  # overlap or touch (gap 0) -> union bbox, until stable
+        merged = False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                if _touch(boxes[i], boxes[j]):
+                    a, b = boxes[i], boxes.pop(j)
+                    boxes[i] = (min(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), max(a[3], b[3]))
+                    merged = True
+                    break
+            if merged:
+                break
+    area = sum((y1 - y0) * (x1 - x0) for y0, y1, x0, x1 in boxes) / float(H * W)
+    if area > full_frac:
+        return {"mode": "full", "boxes": [(0, H, 0, W)], "area_frac": area}
+    return {"mode": "crops", "boxes": sorted(boxes), "area_frac": area}
+
+
+def smooth_crops(smooth_fn, rv: np.ndarray, tri: np.ndarray, hole: np.ndarray, **plan_kw) -> tuple[np.ndarray, dict]:
+    """Run smooth_fn(rv_crop, tri_crop) -> uint8 crop only where crop_plan says, paste back into a copy of rv. No hole px -> no call, rv copy.
+    The caller still applies the hard lock (apply_lock) on the full frame afterwards."""
+    plan = crop_plan(hole, **plan_kw)
+    if plan["mode"] == "skip":
+        return rv.copy(), plan
+    if plan["mode"] == "full":
+        return smooth_fn(rv, tri), plan
+    out = rv.copy()
+    for y0, y1, x0, x1 in plan["boxes"]:
+        out[y0:y1, x0:x1] = smooth_fn(np.ascontiguousarray(rv[y0:y1, x0:x1]), np.ascontiguousarray(tri[y0:y1, x0:x1]))
+    return out, plan

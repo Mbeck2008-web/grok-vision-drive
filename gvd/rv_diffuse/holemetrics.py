@@ -31,6 +31,22 @@ def hole_changed(out: np.ndarray, rv: np.ndarray, hole: np.ndarray) -> float | N
     return float((out != rv).any(axis=2)[hole].mean())
 
 
+def hole_psnr_delta(frames: list[dict]) -> dict:
+    """C2 (docs/rv_diffuse_crop_prereg.md): frames [{'name', 'out' (crop run), 'full' (full-frame run), 'target', 'hole'}].
+    delta_db = mean over frames with hole px of hole_psnr(out) - hole_psnr(full); only hole px enter. Frames without holes are skipped."""
+    rows = []
+    for f in frames:
+        h = np.asarray(f["hole"], bool)
+        if not h.any():
+            continue
+        a, b = hole_psnr(f["out"], f["target"], h), hole_psnr(f["full"], f["target"], h)
+        rows.append({"name": f.get("name"), "crop_db": a, "full_db": b, "delta_db": a - b})
+    if not rows:
+        return {"n": 0, "delta_db": None, "per_frame": []}
+    d = [r["delta_db"] for r in rows]
+    return {"n": len(rows), "delta_db": float(np.mean(d)), "min_delta_db": float(min(d)), "per_frame": rows}
+
+
 def _mean(xs):
     xs = [x for x in xs if x is not None]
     return float(np.mean(xs)) if xs else None

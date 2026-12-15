@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from gvd.rv_diffuse.data import iter_split, load_split_manifest, save_pair  # noqa: E402
-from gvd.rv_diffuse.lock import MODES as LOCK_MODES, apply_lock, drawn_mask  # noqa: E402
+from gvd.rv_diffuse.lock import MODES as LOCK_MODES, apply_lock, drawn_mask, hole_mask, smooth_crops  # noqa: E402
 
 # split v2 (Tracer 1a95f3f, dt-filtered pairs, empty holdout). v1 = 651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8 (frozen,
 # pass it with --manifest-sha and --manifest-ref origin/gvd/rv-diff-pairs:data/rv_diffuse_split.json). Only the holdout clip IDS are compared (overlap refusal in data.load_split_manifest); no holdout content is read.
@@ -92,7 +92,7 @@ def count_params(smoother) -> int | None:
 
 
 def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha, *, backend="sdxs", threads=6, warmup=1, limit=None,
-                 steps=1, rss_after_load_mb=None, nice=0, split_ref=None, lock="hard") -> dict:
+                 steps=1, rss_after_load_mb=None, nice=0, split_ref=None, lock="hard", crop_holes=True) -> dict:
     """Smooth every val pair, write NPZs + report.json, return the report. Refuses a manifest whose sha256 is not the pinned one."""
     splits = load_split_manifest(manifest_path, manifest_sha)  # ValueError before anything is written
     threads = clamp_threads(threads)
@@ -124,14 +124,23 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
     else:
         def run1(p):
             # the smoother only locks the tri-state's VALID px (observed); the locked px (layers 1,3,4; GVD ruling) are what must not be repainted
-            # (docs/rv_diffuse_lock_prereg.md): composite with rv on them, hard by default
-            return apply_lock(smoother.smooth(p["rv"], p["tri"], steps=steps), p["rv"], drawn_mask(valid=p["valid"], layer=p.get("layer")), lock)
+            # (docs/rv_diffuse_lock_prereg.md): composite with rv on them, hard by default.
+            # crop_holes (docs/rv_diffuse_crop_prereg.md): the model runs only on padded crops around the {0,2} holes (none -> no call)
+            fn = lambda r, t: smoother.smooth(r, t, steps=steps)  # noqa: E731
+            if crop_holes:
+                out, plan = smooth_crops(fn, p["rv"], p["tri"], hole_mask(layer=p.get("layer"), valid=p["valid"]))
+            else:
+                out, plan = fn(p["rv"], p["tri"]), {"mode": "off", "area_frac": 1.0}
+            plans.append(plan)
+            return apply_lock(out, p["rv"], drawn_mask(valid=p["valid"], layer=p.get("layer")), lock)
 
+    plans: list[dict] = []
     load0 = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
     t0 = time.perf_counter()
     for i in range(max(0, warmup)):
         run1(resize_pair(pairs[i % len(pairs)], crop))
     warm_s = time.perf_counter() - t0 if warmup else 0.0
+    del plans[:]
     out_dir.mkdir(parents=True, exist_ok=True)
     lat, cpu, names = [], [], []
     n_nolayer = 0
@@ -159,6 +168,12 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
            "lock_mask_source": "layer codes {1,3,4}" if not n_nolayer else f"valid>0 FALLBACK on {n_nolayer} of {len(pairs)} frames (no layer codes)", "frames_without_layer": n_nolayer,
            "note": "val = clip015, contaminated (used to tune #357/#351): indicative only, never a pass/fail on quality", "pairs_dir": str(pairs_dir),
            "files": names[:3] + (["..."] if len(names) > 3 else []), "per_frame_s": [round(x, 4) for x in lat]}
+    if backend != "baseline":
+        modes = [q["mode"] for q in plans]
+        rep["crop_holes"] = bool(crop_holes)
+        rep["crop_modes"] = {m: modes.count(m) for m in sorted(set(modes))}
+        rep["crop_area_frac_p50"] = round(percentile([q["area_frac"] for q in plans], 50), 4) if plans else None
+        rep["per_frame_crop"] = [{"mode": q["mode"], "area_frac": round(q["area_frac"], 4), "boxes": len(q.get("boxes", []))} for q in plans]
     if backend not in ("baseline",) and n_par:
         w = n_par * 2 / 1e9
         act = max(0.0, ((peak or 0) - (rss_after_load_mb or 0)) / 1024.0 / 2.0) if rss_after_load_mb else None
@@ -196,6 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--judge", action="store_true", help="after the run, judge the outputs against the pre-registered bars (scripts/rv_diffuse_judge.py); exit 1 on FAIL / NOT JUDGED")
     ap.add_argument("--judge-baseline", default=None, help="baseline output dir for HQ2")
     ap.add_argument("--judge-prefix", default=None, help="pre-fix SDXS output dir for HQ4")
+    ap.add_argument("--crop-holes", choices=("on", "off"), default="on", help="run the model only on padded crops around the layer {0,2} holes (docs/rv_diffuse_crop_prereg.md); off = full frame (comparison)")
     ap.add_argument("--lock", choices=LOCK_MODES, default="hard", help="hold the locked px (layers 1,3,4; valid>0 only for pairs without layer codes): hard = bit-exact (default), off = no lock (comparison only)")
     return ap
 
@@ -216,7 +232,7 @@ def main(argv=None) -> int:
         rss_load = cur_rss_mb()
     rep = run_zeroshot(a.pairs, a.out, a.crop, sm, man, a.manifest_sha, backend=a.backend, threads=a.threads, warmup=a.warmup,
                        limit=a.limit, steps=a.steps, rss_after_load_mb=rss_load, nice=a.nice,
-                       split_ref=a.manifest if a.manifest else a.manifest_ref, lock=a.lock)
+                       split_ref=a.manifest if a.manifest else a.manifest_ref, lock=a.lock, crop_holes=a.crop_holes == "on")
     print(f"zeroshot {a.backend} crop={a.crop} n={rep['n']} p50={rep['p50_s']}s p95={rep['p95_s']}s peak_rss={rep['peak_rss_mb']}MB "
           f"threads={rep['threads']} load {rep['load_start']}->{rep['load_end']} -> {a.out}")
     if a.judge:

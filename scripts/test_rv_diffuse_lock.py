@@ -94,7 +94,14 @@ def l2_runner_path():
         man.write_text(json.dumps({"version": 1, "train": ["t1"], "val": ["v1"]}))
         msha = hashlib.sha256(man.read_bytes()).hexdigest()
         out = td / "out"
-        ZS.run_zeroshot(pd, out, 256, Replay(table), man, msha, backend="replay", threads=2, warmup=0)
+        # full-frame path: Replay is keyed on the full-frame rv, and V5 here is measured on valid == 0 px, which on these 3 frames are
+        # layers 3 + 5 only (no {0,2} hole). The crop path (docs/rv_diffuse_crop_prereg.md item 7) skips such frames: checked right below.
+        ZS.run_zeroshot(pd, out, 256, Replay(table), man, msha, backend="replay", threads=2, warmup=0, crop_holes=False)
+        rp = Replay(table)
+        rep_c = ZS.run_zeroshot(pd, td / "out_crop", 256, rp, man, msha, backend="replay", threads=2, warmup=0, crop_holes=True)
+        same = all(np.array_equal(np.load(td / "out_crop" / f"{n}.npz")["out"], d["rv"]) for n, (_t, d) in frames.items())
+        check("L2 crop path: these frames have no layer 0/2 px -> model never called, out == rv (shadow not repainted; prereg item 7)",
+              rp.calls == 0 and same and rep_c["crop_modes"] == {"skip": 3})
         for name, (tag, d) in frames.items():
             z = np.load(out / f"{name}.npz", allow_pickle=False)
             L = d["valid"] == 1
@@ -550,8 +557,179 @@ def l14_pinned_sets_and_holdout():
             check(f"L14 holdout id also in {name} -> refused (ids only)", "holdout" in msg and "h1" in msg, msg)
 
 
+def _boxes_ok(boxes, H, W):
+    return all(y0 % 8 == 0 and y1 % 8 == 0 and x0 % 8 == 0 and x1 % 8 == 0 and 0 <= y0 < y1 <= H and 0 <= x0 < x1 <= W for y0, y1, x0, x1 in boxes)
+
+
+def _touch(a, b):
+    return a[0] <= b[1] and b[0] <= a[1] and a[2] <= b[3] and b[2] <= a[3]
+
+
+def l15_hole_crops():
+    """docs/rv_diffuse_crop_prereg.md: SDXS only on padded, 64-snapped (/8) crops around the layer {0,2} holes, merged when touching,
+    full frame above X = 50 % crop area, no model call when there are no holes; C2 PSNR delta on hole px only."""
+    try:
+        from gvd.rv_diffuse import lock as LK
+        from gvd.rv_diffuse import holemetrics as HM
+        plan_fn, run_fn, delta_fn = LK.crop_plan, LK.smooth_crops, HM.hole_psnr_delta
+    except (ImportError, AttributeError) as e:
+        for nm in ("L15a locked px {1,3,4} byte-identical to the full-frame lock output", "L15b crops /8-aligned and inside the frame",
+                   "L15c boxes merge as specified", "L15d full-frame fallback above X", "L15e no holes -> model skipped, input returned",
+                   "L15f PSNR delta on hole px only"):
+            check(nm, False, f"crop API missing: {e!r}")
+        return
+    check("L15 prereg constants: pad 32, snap 64 (/8), X = 0.5", (LK.CROP_PAD, LK.CROP_SNAP, LK.CROP_FULL_FRAC) == (32, 64, 0.5) and LK.CROP_SNAP % 8 == 0)
+    rng = np.random.default_rng(15)
+    # (b) /8-aligned, inside the frame, covering every hole px with >= pad context (clipped at the frame edge)
+    ok_al, ok_cov = True, True
+    for H, W in ((512, 512), (256, 256), (200, 328), (512, 904)):
+        for _ in range(12):
+            hole = np.zeros((H, W), bool)
+            for _k in range(int(rng.integers(1, 6))):
+                y, x = int(rng.integers(0, H)), int(rng.integers(0, W))
+                hole[y: y + int(rng.integers(1, 20)), x: x + int(rng.integers(1, 20))] = True
+            pl = plan_fn(hole)
+            if pl["mode"] != "crops":
+                continue
+            ok_al &= _boxes_ok(pl["boxes"], H, W)
+            cov = np.zeros((H, W), bool)
+            for y0, y1, x0, x1 in pl["boxes"]:
+                cov[y0:y1, x0:x1] = True
+            ys, xs = np.nonzero(hole)
+            for y, x in zip(ys, xs):
+                if not cov[max(0, y - 32): y + 33, max(0, x - 32): x + 33].all():
+                    ok_cov = False
+                    break
+    check("L15b crops are /8-aligned (64-snapped) and stay inside the frame", ok_al)
+    check("L15b crops cover every hole px with >= 32 px context (clipped at the frame edge)", ok_cov)
+    odd = np.zeros((203, 300), bool)
+    odd[50:60, 50:60] = True
+    check("L15b frame not a multiple of 8 -> full-frame path (no aligned crop exists)", plan_fn(odd)["mode"] == "full")
+    # (c) merge rule: overlap or touch after pad+snap -> union; far apart -> separate; no final pair overlaps/touches
+    two_near = np.zeros((512, 512), bool)
+    two_near[100:110, 100:110] = True
+    two_near[100:110, 125:135] = True
+    pn = plan_fn(two_near)
+    check("L15c two holes 15 px apart merge into one box", pn["mode"] == "crops" and pn["boxes"] == [(64, 192, 64, 192)], str(pn["boxes"]))
+    far = np.zeros((512, 512), bool)
+    far[40:50, 40:50] = True
+    far[440:450, 440:450] = True
+    pf = plan_fn(far)
+    check("L15c two far holes stay two boxes", pf["mode"] == "crops" and sorted(pf["boxes"]) == [(0, 128, 0, 128), (384, 512, 384, 512)], str(pf["boxes"]))
+    chain = np.zeros((512, 512), bool)
+    chain[40:44, 40:44] = True    # -> (0,128,0,128)
+    chain[150:154, 140:144] = True  # -> (64,192,64,192): overlaps the first -> union (0,192,0,192)
+    chain[220:224, 220:224] = True  # -> (128,256,128,256): overlaps the union -> (0,256,0,256)
+    pc = plan_fn(chain)
+    check("L15c merging repeats until stable (chain of overlapping boxes -> one union)", pc["mode"] == "crops" and pc["boxes"] == [(0, 256, 0, 256)], str(pc["boxes"]))
+    corner = np.zeros((512, 512), bool)
+    corner[40:50, 40:50] = True     # -> (0,128,0,128)
+    corner[170:180, 170:180] = True  # -> (128,256,128,256): touches at the corner only -> merge
+    pk = plan_fn(corner)
+    check("L15c boxes touching at an edge/corner (gap 0) merge", pk["mode"] == "crops" and pk["boxes"] == [(0, 256, 0, 256)], str(pk["boxes"]))
+    ok_sep = True
+    for _ in range(40):
+        hole = rng.random((64, 64)) < 0.004
+        hole = hole.repeat(8, 0).repeat(8, 1)
+        pl = plan_fn(hole)
+        if pl["mode"] == "crops":
+            b = pl["boxes"]
+            ok_sep &= all(not _touch(b[i], b[j]) for i in range(len(b)) for j in range(i + 1, len(b)))
+    check("L15c no two final boxes overlap or touch", ok_sep)
+    # (d) full-frame fallback above X = 50 % of the frame
+    big = np.zeros((512, 512), bool)
+    big[0:300, 0:300] = True  # pad+snap -> 384x384 = 56.25 % > 50 %
+    mid = np.zeros((512, 512), bool)
+    mid[0:250, 0:250] = True  # -> 320x320 = 39.06 % <= 50 %
+    pb, pm = plan_fn(big), plan_fn(mid)
+    check("L15d crop area 56 % > X -> full frame", pb["mode"] == "full" and abs(pb["area_frac"] - 0.5625) < 1e-9, f"{pb['mode']} {pb['area_frac']}")
+    check("L15d crop area 39 % <= X -> crops", pm["mode"] == "crops" and pm["boxes"] == [(0, 320, 0, 320)], f"{pm['mode']} {pm['boxes']}")
+    calls = []
+
+    def paint(r, t):
+        calls.append(r.shape[:2])
+        return (255 - r).astype(np.uint8)
+
+    rv = rng.integers(0, 256, (512, 512, 3), dtype=np.uint8)
+    tri = np.full((512, 512), 2, np.uint8)
+    o_full, plf = run_fn(paint, rv, tri, big)
+    check("L15d full mode: one model call on the full frame", calls == [(512, 512)] and plf["mode"] == "full" and np.array_equal(o_full, 255 - rv), str(calls))
+    # (e) no holes -> the model is never called and the input comes back
+    calls.clear()
+    o_none, pln = run_fn(paint, rv, tri, np.zeros((512, 512), bool))
+    check("L15e no hole px -> model skipped, output == input rv", calls == [] and pln["mode"] == "skip" and np.array_equal(o_none, rv) and o_none is not rv)
+    calls.clear()
+    o_c, plc = run_fn(paint, rv, tri, far)
+    exp = rv.copy()
+    for y0, y1, x0, x1 in plc["boxes"]:
+        exp[y0:y1, x0:x1] = 255 - rv[y0:y1, x0:x1]
+    check("L15 crops mode: one call per box, each on its crop, pasted back; rest of the frame = rv", sorted(calls) == [(128, 128), (128, 128)] and np.array_equal(o_c, exp))
+    # (a) runner: locked px {1,3,4} byte-identical to the full-frame lock output; (e) through the runner too
+    if HAVE_TORCH:
+        import rv_diffuse_zeroshot as ZS
+
+        class Paint:
+            backbone = None
+
+            def __init__(self):
+                self.shapes = []
+
+            def smooth(self, rv, tri, steps=1, **kw):
+                self.shapes.append(rv.shape[:2])
+                return (255 - rv).astype(np.uint8)
+
+        d = {k: np.load(FIX / "val_layer2_r00018.npz")[k] for k in ("rv", "valid", "layer")}
+
+        def run(layer, crop_holes, sm):
+            with tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                pd = td / "pairs"
+                pd.mkdir()
+                np.savez_compressed(pd / "v1__pillarL__r00000.npz", rv=d["rv"], valid=d["valid"], target=255 - d["rv"], layer=layer,
+                                    meta=np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "pillarL", "row": 0})))
+                man = td / "split.json"
+                man.write_text(json.dumps({"version": 1, "train": ["t1"], "val": ["v1"]}))
+                rep = ZS.run_zeroshot(pd, td / "o", 512, sm, man, hashlib.sha256(man.read_bytes()).hexdigest(), backend="replay", threads=2, warmup=0,
+                                      crop_holes=crop_holes)
+                z = np.load(td / "o" / "v1__pillarL__r00000.npz")
+                return z["out"], z["layer"], z["rv"], rep
+
+        sc, sf = Paint(), Paint()
+        oc, lay, rv5, repc = run(d["layer"], True, sc)
+        of, _, _, repf = run(d["layer"], False, sf)
+        lk = np.isin(lay, (1, 3, 4))
+        hl = np.isin(lay, (0, 2))
+        check("L15a runner: locked px {1,3,4} of the crop output byte-identical to the full-frame lock output (and = rv)",
+              lk.any() and np.array_equal(oc[lk], of[lk]) and np.array_equal(oc[lk], rv5[lk]))
+        check("L15a runner: crop path ran on crops smaller than the frame; full path on the frame",
+              bool(sc.shapes) and all(h * w < 512 * 512 for h, w in sc.shapes) and sf.shapes == [(512, 512)], f"{sc.shapes} vs {sf.shapes}")
+        check("L15a runner: hole px {0,2} identical for a pixelwise smoother (crops cover the holes)", hl.any() and np.array_equal(oc[hl], of[hl]))
+        check("L15 report.json records the crop plan", repc.get("crop_holes") is True and repf.get("crop_holes") is False and repc.get("crop_modes", {}).get("crops") == 1, str({k: repc.get(k) for k in ("crop_holes", "crop_modes")}))
+        nolay = np.where(np.isin(d["layer"], (0, 2)), 1, d["layer"]).astype(d["layer"].dtype)
+        sn = Paint()
+        on, _, rvn, repn = run(nolay, True, sn)
+        check("L15e runner: frame without layer 0/2 px -> smoother never called, out == rv", sn.shapes == [] and np.array_equal(on, rvn) and repn.get("crop_modes", {}).get("skip") == 1)
+    else:
+        skip_check("L15a runner crop path", "torch missing")
+    # (f) C2 PSNR delta on hole px only
+    tg = rng.integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    hole = np.zeros((64, 64), bool)
+    hole[10:20, 10:20] = True
+    a = tg.copy()
+    a[hole] = np.clip(tg[hole].astype(int) + 10, 0, 255).astype(np.uint8)
+    b = a.copy()
+    b[~hole] = 0  # wildly different OUTSIDE the hole only
+    r0 = delta_fn([{"name": "f", "out": b, "full": a, "target": tg, "hole": hole}])
+    check("L15f delta ignores non-hole px (identical holes -> 0 dB)", r0["n"] == 1 and abs(r0["delta_db"]) < 1e-9, str(r0.get("delta_db")))
+    c = a.copy()
+    c[hole] = np.clip(tg[hole].astype(int) + 20, 0, 255).astype(np.uint8)
+    r1 = delta_fn([{"name": "f", "out": c, "full": a, "target": tg, "hole": hole}, {"name": "g", "out": c, "full": a, "target": tg, "hole": np.zeros((64, 64), bool)}])
+    want = HM.hole_psnr(c, tg, hole) - HM.hole_psnr(a, tg, hole)
+    check("L15f delta = mean of per-frame hole PSNR(crop) - hole PSNR(full); frames without holes skipped", r1["n"] == 1 and abs(r1["delta_db"] - want) < 1e-9 and want < 0, f"{r1.get('delta_db')} vs {want}")
+
+
 def main() -> None:
-    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay, l8_broadcast_shapes, l9_judge, l10_baseline_lock, l11_locked_set_134, l12_judge_layer_masks, l13_judge_cli_and_rules, l14_pinned_sets_and_holdout):
+    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay, l8_broadcast_shapes, l9_judge, l10_baseline_lock, l11_locked_set_134, l12_judge_layer_masks, l13_judge_cli_and_rules, l14_pinned_sets_and_holdout, l15_hole_crops):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_lock: {len(RES) - nf} passed, {nf} failed", flush=True)

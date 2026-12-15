@@ -1005,11 +1005,12 @@ def check_holdout_and_gt_tools(tmp0: Path) -> None:
     orig_png = {p_: p_.read_bytes() for p_ in gt_pngs}
     on_files = [e["file"] for e in json.loads((tmp / "on" / "manifest.json").read_text())["files"]]
     seen = {"floor": 0, "tol_band": 0, "neg": 0, "pos": 0, "within": 0, "qc_pos": 0}
-    for scale in (1.0, 0.87, 0.05, 0.1, 1.6, "c5000", "c5500"):  # a float scales the recorded GT, "cNNNN" = constant GT of NNNN cm
+    for si, scale in enumerate((1.0, 0.87, 0.05, 0.1, 1.6, "c5000", "c5500")):
+        old_dir = "on" if si % 2 == 0 else "off"  # OLD = the flag-on cache half the time (then S_mem is non-empty), the flag-off cache otherwise  # a float scales the recorded GT, "cNNNN" = constant GT of NNNN cm
         for p_ in gt_pngs:
             a_ = _cv2.imdecode(np.frombuffer(orig_png[p_], np.uint8), _cv2.IMREAD_UNCHANGED).astype(np.float64)
             _cv2.imwrite(str(p_), np.full(a_.shape, int(scale[1:]), np.uint16) if isinstance(scale, str) else np.clip(a_ * scale, 1, 65534).astype(np.uint16))
-        acc2 = ["--off", str(tmp / "off"), "--old", str(tmp / "off"), "--new", str(tmp / "on"), "--pairs-dir", str(pairs), "--clip", f"cA={clip_dir}",
+        acc2 = ["--off", str(tmp / "off"), "--old", str(tmp / old_dir), "--new", str(tmp / "on"), "--pairs-dir", str(pairs), "--clip", f"cA={clip_dir}",
                 "--clip", f"cB={clip_dir}", "--out", str(tmp / "acc2.json")]
         with contextlib.redirect_stdout(io.StringIO()):
             assert ACC.main(acc2) == 0
@@ -1018,7 +1019,7 @@ def check_holdout_and_gt_tools(tmp0: Path) -> None:
         kq, ng = {"n": 0, "equal": 0}, {"off": 0, "old": 0, "new": 0}
         exp = {k: {"pm": {}, "pool": {}, "gtc": [], "qc": []} for k in ("off", "old", "new")}
         for fn in on_files:
-            zn, zo = np.load(tmp / "on" / fn), np.load(tmp / "off" / fn)
+            zn, zo, zl = np.load(tmp / "on" / fn), np.load(tmp / "off" / fn), np.load(tmp / old_dir / fn)
             m = json.loads(str(zn["meta"]))
             gtp = V.gt_depth(P.Clip(clip_dir), m["cam"], m["row"], m["crop"], m["size"])
             G = np.isfinite(gtp) & (gtp > 0.5) & (gtp <= 200)
@@ -1028,15 +1029,16 @@ def check_holdout_and_gt_tools(tmp0: Path) -> None:
             kq["n"] += int((G & (do0 > 0)).sum())
             kq["equal"] += int((G & (do0 > 0) & (dn0 == do0)).sum())
             ng["off"] += int(((do0 > 0) & ~G).sum())
-            ng["old"] += int(((do0 > 0) & ~G).sum())
+            ng["old"] += int(((zl["depth"].astype(np.float32) > 0) & ~G).sum())
             ng["new"] += int(((dn0 > 0) & ~G).sum())
             if m["clip"] != "cA":
                 continue
             seen["floor"] += int(((gtp > 0.5) & (gtp <= 5.0)).sum())
             dn, do = zn["depth"].astype(np.float32), zo["depth"].astype(np.float32)
-            dd = {"off": do, "old": do, "new": dn}
+            dl = zl["depth"].astype(np.float32)
+            dd = {"off": do, "old": dl, "new": dn}
             s_cam = G & (do > 0)
-            s_all = G & (dn > 0) & (do > 0)
+            s_all = G & (dn > 0) & (dl > 0)
             for k in ("off", "old", "new"):
                 valid = G & (dd[k] > 0)
                 re = np.where(valid, np.abs(dd[k] - gtp) / np.where(G, gtp, 1.0), np.nan)
@@ -1059,6 +1061,9 @@ def check_holdout_and_gt_tools(tmp0: Path) -> None:
             cov = g2[k]["coverage_of_GT_valid_px"]
             assert abs(cov["gt_valid_cov_median"] - float(np.median(exp[k]["gtc"]))) < 1e-9, (scale, k)
             assert abs(cov["within_10pct_cov_median"] - float(np.median(exp[k]["qc"]))) < 1e-9, (scale, k, "tol")
+            for nm in ("S_cam", "S_all", "S_mem"):  # the script's sets hold exactly the expected pixels (an empty expected set has 0 px)
+                if nm in g2[k]:
+                    assert g2[k][nm]["n_px"] == sum(a.size for a in exp[k]["pool"].get(nm, [])), (scale, k, nm, "n_px")
             for nm, pl in exp[k]["pool"].items():
                 allp = np.concatenate(pl)
                 assert abs(g2[k][nm]["pooled_median"] - float(np.median(allp))) < 1e-6 and g2[k][nm]["n_px"] == allp.size, (scale, k, nm)

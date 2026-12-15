@@ -1116,6 +1116,45 @@ def check_memory_exact() -> None:
     # z bins are clipped at +-2**20 bins: far-away heights collapse, nearby ones do not
     assert nvox([[0.1, 0.1, 1.0e5], [0.1, 0.1, 1.5e5]]) == 2
     assert nvox([[0.1, 0.1, 3.0e5], [0.1, 0.1, 4.0e5]]) == 1 and nvox([[0.1, 0.1, -3.0e5], [0.1, 0.1, -4.0e5]]) == 1
+    # z-bin clip limit is exactly +-2**20 bins (209715.2 m): bins 600000 and 800000 differ, both above 2**19 = 524288
+    assert nvox([[0.1, 0.1, 120000.1], [0.1, 0.1, 160000.1]]) == 2
+    assert nvox([[0.1, 0.1, -120000.1], [0.1, 0.1, -160000.1]]) == 2
+    # voxel groups of >= 3 points in one cell, stacked in z: every z-bin boundary is found (not only the first)
+    G = lambda z, x=0.1, y=0.1: [x, y, z]  # noqa: E731
+    m = DZ.BevMemory()
+    ing(m, [G(0.1), G(0.1), G(0.3), G(0.3)])
+    pos, _r, _l, _a = m.query(0.0)
+    assert len(m) == 2 and np.allclose(np.sort(pos[:, 2]), [0.1, 0.3]), pos
+    m = DZ.BevMemory()
+    ing(m, [G(0.1), G(0.3), G(0.5)])
+    pos, _r, _l, _a = m.query(0.0)
+    assert len(m) == 3 and np.allclose(np.sort(pos[:, 2]), [0.1, 0.3, 0.5]), pos
+    m = DZ.BevMemory()
+    ing(m, [G(0.1), G(0.1), G(0.3)])
+    pos, _r, _l, _a = m.query(0.0)
+    assert len(m) == 2 and np.allclose(np.sort(pos[:, 2]), [0.1, 0.3]), pos
+    # a voxel holding 3 points whose positions differ inside the bin: splitting the group would change the stored mean
+    m = DZ.BevMemory()
+    ing(m, [G(0.02), G(0.10), G(0.18)])
+    assert len(m) == 1 and np.allclose(m._pos[0], [0.1, 0.1, 0.10]), m._pos
+    m = DZ.BevMemory()  # a lower voxel comes first in the sorted order, then the 3-point voxel
+    ing(m, [G(-0.5), G(0.02), G(0.10), G(0.18)])
+    o = np.argsort(m._pos[:, 2])
+    assert len(m) == 2 and np.allclose(m._pos[o][1], [0.1, 0.1, 0.10]), m._pos
+    m = DZ.BevMemory()  # lower voxel first, then a voxel observed at t=1 and again at t=2: ONE voxel, the t=2 colour
+    ing(m, [G(-0.5), G(0.1)], rgb=[[3, 3, 3], [1, 1, 1]], t=1.0)
+    ing(m, [G(0.1)], rgb=[[9, 9, 9]], t=2.0)
+    pos, rgb, _l, _a = m.query(2.0)
+    o = np.argsort(pos[:, 2])
+    assert len(m) == 2 and rgb[o].tolist() == [[3, 3, 3], [9, 9, 9]], (len(m), rgb[o].tolist())
+    # merge of old and new voxels: groups of >= 3 rows with the same (cell, z bin) collapse to ONE voxel, newest wins
+    m = DZ.BevMemory()
+    ing(m, [G(0.1), G(0.7)], rgb=[[1, 1, 1], [7, 7, 7]], t=1.0)
+    ing(m, [G(0.1), G(0.1)], rgb=[[9, 9, 9], [9, 9, 9]], t=2.0)
+    ing(m, [G(0.1)], rgb=[[5, 5, 5]], t=1.5)
+    pos, rgb, _l, _a = m.query(2.0)
+    o = np.argsort(pos[:, 2])
+    assert len(m) == 2 and rgb[o].tolist() == [[9, 9, 9], [7, 7, 7]], (len(m), rgb[o].tolist())
     # voxel mean position / rgb for group shapes A,B,B and A,A,B and A,B,C (the groups are sorted by cell key)
     A = [0.1, 0.1, 0.1]
     Bs = [[0.45, 0.1, 0.1], [0.5, 0.1, 0.1], [0.55, 0.1, 0.1]]

@@ -2,8 +2,15 @@
 
 * NPZ pair shards (shared contract): keys rv (HxWx3 uint8), valid (HxW uint8, 0/1/2), target (HxWx3
   uint8, the real camera view at the same capture time) and meta (JSON str with clip, t, cam).
-* Split manifest: real pairs are used ONLY through a frozen, sha256-pinned manifest that names the
-  val clips (JSON with "val_clips": [...] or "splits": {"val": [...]}). Training never reads a val clip.
+  Optional keys kept when present: layer (HxW uint8, RV layer codes 0 unfilled 1 observed 2 hole
+  3 memory 4 sky 5 shadow) and mem_valid. Tracer's builder writes valid as binary 0/1 (= drawn:
+  observed|hole|memory|sky) plus layer, so the smoother's tri-state mask comes from layer when it is
+  present: VALID = observed, MEMORY = memory, UNKNOWN = everything else (see tri_from_pair).
+* Split manifest: real pairs are used ONLY through a frozen, sha256-pinned manifest. Accepted forms:
+  {"train": [...], "val": [...]} (Tracer's data/rv_diffuse_split.json), {"splits": {"train", "val"}},
+  or {"val_clips": [...]} (train = every other clip). Only "train" and "val" are ever read: any
+  other key (e.g. a holdout list) is never looked at, and a pair whose clip is in neither split is
+  skipped. Training reads train only; val is for indicative numbers.
 * Synthetic pairs: procedural road scenes + simulated RV damage, so the fine-tune runs before real
   pairs exist. Damage: holes (UNKNOWN), stale memory patches (MEMORY), and INSIDE VALID px: seam lines,
   hatch noise, regional flicker gain, sensor noise. 'band' marks the seam/hatch px (all VALID).
@@ -21,6 +28,19 @@ import numpy as np
 from . import MEMORY, UNKNOWN, VALID
 
 PAIR_KEYS = ("rv", "valid", "target", "meta")
+OPTIONAL_KEYS = ("layer", "mem_valid")
+LAYER_OBSERVED, LAYER_MEMORY = 1, 3
+
+
+def tri_from_pair(d: dict) -> np.ndarray:
+    """Tri-state mask (0 UNKNOWN / 1 MEMORY / 2 VALID) for a pair: from layer if present, else valid."""
+    layer = d.get("layer")
+    if layer is not None:
+        tri = np.full(layer.shape, UNKNOWN, np.uint8)
+        tri[layer == LAYER_MEMORY] = MEMORY
+        tri[layer == LAYER_OBSERVED] = VALID
+        return tri
+    return np.asarray(d["valid"], np.uint8)
 
 
 def validate_pair(d: dict) -> dict:
@@ -42,7 +62,15 @@ def validate_pair(d: dict) -> dict:
     for k in ("clip", "t", "cam"):
         if k not in meta:
             raise ValueError(f"meta missing {k}")
-    return {"rv": rv, "valid": valid, "target": target, "meta": meta}
+    out = {"rv": rv, "valid": valid, "target": target, "meta": meta}
+    for k in OPTIONAL_KEYS:
+        if d.get(k) is not None:
+            a = np.asarray(d[k])
+            if a.shape != rv.shape[:2] or a.dtype != np.uint8:
+                raise ValueError(f"{k} must be HxW uint8, got {a.shape} {a.dtype}")
+            out[k] = a
+    out["tri"] = tri_from_pair(out)
+    return out
 
 
 def load_pair(path: str | Path) -> dict:
@@ -51,7 +79,7 @@ def load_pair(path: str | Path) -> dict:
         missing = [k for k in PAIR_KEYS if k not in z.files]
         if missing:
             raise ValueError(f"{path}: missing keys {missing}")
-        d = {k: z[k] for k in PAIR_KEYS}
+        d = {k: z[k] for k in PAIR_KEYS + OPTIONAL_KEYS if k in z.files}
     return d
 
 
@@ -60,7 +88,8 @@ def iter_pairs(path: str | Path) -> Iterator[dict]:
     if np.asarray(d["rv"]).ndim == 4:
         metas = np.asarray(d["meta"]).reshape(-1)
         for i in range(d["rv"].shape[0]):
-            yield validate_pair({"rv": d["rv"][i], "valid": d["valid"][i], "target": d["target"][i], "meta": metas[i]})
+            item = {k: d[k][i] for k in ("rv", "valid", "target") + OPTIONAL_KEYS if k in d}
+            yield validate_pair({**item, "meta": metas[i]})
     else:
         yield validate_pair(d)
 
@@ -70,28 +99,39 @@ def save_pair(path: str | Path, rv, valid, target, meta: dict) -> None:
     np.savez_compressed(path, rv=rv, valid=valid, target=target, meta=np.array(json.dumps(meta)))
 
 
-def load_split_manifest(path: str | Path, sha256: str) -> set[str]:
-    """Val clip ids from a frozen manifest; refuses a manifest whose sha256 is not the pinned one."""
+def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | None]:
+    """{"train": clips or None (= every non-val clip), "val": clips} from a frozen, pinned manifest.
+
+    Refuses a manifest whose sha256 is not the pinned one. Reads only the train / val lists.
+    """
     raw = Path(path).read_bytes()
     got = hashlib.sha256(raw).hexdigest()
     if got != sha256:
         raise ValueError(f"split manifest sha256 {got} != pinned {sha256}")
     data = json.loads(raw)
-    val = data.get("val_clips")
-    if val is None:
-        val = (data.get("splits") or {}).get("val")
+    src = data["splits"] if isinstance(data.get("splits"), dict) else data
+    val = src.get("val", data.get("val_clips"))
+    train = src.get("train")
     if not val:
         raise ValueError("split manifest has no val clips")
-    return {str(c) for c in val}
+    val = {str(c) for c in val}
+    train = None if train is None else {str(c) for c in train}
+    if train is not None and train & val:
+        raise ValueError(f"clips in both train and val: {sorted(train & val)}")
+    return {"train": train, "val": val}
 
 
-def iter_split(pair_dir: str | Path, val_clips: set[str], split: str) -> Iterator[dict]:
-    """Pairs of 'train' (clip not in val_clips) or 'val' (clip in val_clips)."""
+def iter_split(pair_dir: str | Path, split_sets: dict, split: str) -> Iterator[dict]:
+    """Pairs (any *.npz under pair_dir, recursively) whose clip is in the requested split."""
     if split not in ("train", "val"):
-        raise ValueError(split)
-    for p in sorted(Path(pair_dir).glob("*.npz")):
+        raise ValueError(f"split must be 'train' or 'val', not {split!r}")
+    val, train = split_sets["val"], split_sets["train"]
+    for p in sorted(Path(pair_dir).rglob("*.npz")):
         for pair in iter_pairs(p):
-            if (str(pair["meta"]["clip"]) in val_clips) == (split == "val"):
+            clip = str(pair["meta"]["clip"])
+            in_val = clip in val
+            in_train = (clip in train) if train is not None else not in_val
+            if (split == "val" and in_val) or (split == "train" and in_train):
                 yield pair
 
 
@@ -183,7 +223,7 @@ def synth_pair(seed: int, h: int = 128, w: int = 128) -> dict:
     rng = np.random.default_rng(seed)
     target = synth_scene(rng, h, w)
     rv, valid, band = synth_damage(rng, target)
-    return {"rv": rv, "valid": valid, "target": target, "band": band,
+    return {"rv": rv, "valid": valid, "tri": valid, "target": target, "band": band,
             "meta": {"clip": f"synthetic-{seed}", "t": 0, "cam": "synthetic"}}
 
 
@@ -196,6 +236,6 @@ def synth_sequence(seed: int, frames: int = 8, h: int = 128, w: int = 128) -> li
     for f in range(frames):
         frng = np.random.default_rng(seed * 1000 + f + 1)
         rv, valid, band = synth_damage(frng, target, phase=float(f), holes=holes)
-        out.append({"rv": rv, "valid": valid, "target": target, "band": band,
+        out.append({"rv": rv, "valid": valid, "tri": valid, "target": target, "band": band,
                     "meta": {"clip": f"synthetic-seq-{seed}", "t": f, "cam": "synthetic"}})
     return out

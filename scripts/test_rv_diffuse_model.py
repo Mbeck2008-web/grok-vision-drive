@@ -158,6 +158,14 @@ def test_npz_loader_fixture() -> None:
         _raises(ValueError, lambda: list(iter_pairs(bad)))
         np.savez(bad, rv=p["rv"], valid=p["valid"] + 3, target=p["target"], meta=meta)
         _raises(ValueError, lambda: list(iter_pairs(bad)))
+        # Tracer's builder: binary valid (drawn) + layer codes -> tri-state from layer
+        layer = np.array([[0, 1, 2, 3, 4, 5]], np.uint8)
+        real = Path(td) / "real.npz"
+        np.savez(real, rv=np.zeros((1, 6, 3), np.uint8), valid=np.array([[0, 1, 1, 1, 1, 0]], np.uint8),
+                 target=np.zeros((1, 6, 3), np.uint8), meta=meta, layer=layer, mem_valid=(layer == 3).astype(np.uint8))
+        (q,) = list(iter_pairs(real))
+        assert q["tri"].tolist() == [[UNKNOWN, VALID, UNKNOWN, MEMORY, UNKNOWN, UNKNOWN]]
+        assert q["mem_valid"].tolist() == [[0, 0, 0, 1, 0, 0]]
 
 
 def test_split_manifest_pinned_and_disjoint() -> None:
@@ -171,10 +179,23 @@ def test_split_manifest_pinned_and_disjoint() -> None:
         man.write_text(json.dumps({"val_clips": ["c2", "c4"]}))
         sha = hashlib.sha256(man.read_bytes()).hexdigest()
         _raises(ValueError, load_split_manifest, man, "0" * 64)
-        val = load_split_manifest(man, sha)
-        tr = {q["meta"]["clip"] for q in iter_split(d, val, "train")}
-        va = {q["meta"]["clip"] for q in iter_split(d, val, "val")}
+        sets = load_split_manifest(man, sha)
+        tr = {q["meta"]["clip"] for q in iter_split(d, sets, "train")}
+        va = {q["meta"]["clip"] for q in iter_split(d, sets, "val")}
         assert tr == {"c1", "c3"} and va == {"c2", "c4"} and not tr & va
+        # Tracer's form: explicit train / val lists (+ a holdout list that must never be read)
+        (d / "sub").mkdir()
+        p = synth_pair(9, 16, 16)
+        save_pair(d / "sub" / "c5.npz", p["rv"], p["valid"], p["target"], {"clip": "c5", "t": 0, "cam": "f"})
+        man.write_text(json.dumps({"version": 1, "train": ["c1"], "val": ["c2"], "holdout": ["c5"]}))
+        sets = load_split_manifest(man, hashlib.sha256(man.read_bytes()).hexdigest())
+        assert set(sets) == {"train", "val"}
+        tr = {q["meta"]["clip"] for q in iter_split(d, sets, "train")}
+        va = {q["meta"]["clip"] for q in iter_split(d, sets, "val")}
+        assert tr == {"c1"} and va == {"c2"}                     # c3/c4 in no split, holdout c5 never read
+        _raises(ValueError, lambda: list(iter_split(d, sets, "holdout")))
+        man.write_text(json.dumps({"train": ["c1", "c2"], "val": ["c2"]}))
+        _raises(ValueError, load_split_manifest, man, hashlib.sha256(man.read_bytes()).hexdigest())
 
 
 def test_synthetic_damage_contract() -> None:
@@ -320,6 +341,7 @@ def test_finetune_smoke_and_overfit_one_batch() -> None:
         assert Path(s["ckpt"]).is_file() and Path(s["ckpt"]).parent == Path(td).resolve()
     _raises(ValueError, check_out_dir, ROOT / "ckpt")
     _raises(ValueError, train, backbone="tiny", steps=1, pairs="/nonexistent")            # needs pinned manifest
+    _raises(ValueError, train, backbone="tiny", steps=1, pairs="/nonexistent", manifest=str(ROOT / "README.md"))
     o = train(backbone="tiny", steps=60, batch=4, crop=64, lr=1e-2, fixed_batch=True, log_every=0)
     assert o["base_frozen"] and o["loss_last"] <= 0.5 * o["loss_first"], (o["loss_first"], o["loss_last"])
 

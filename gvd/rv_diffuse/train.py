@@ -33,6 +33,9 @@ from .model import RVSmoother, TinyBackbone, inject_lora, lora_parameters, lora_
 from .weights import ROOT
 
 CROPS = (64, 128)
+# Tracer's frozen split (gvd/rv-diff-pairs @ f6f1cf3, data/rv_diffuse_split.json). Changes when a new
+# split version is frozen: pass --manifest-sha then.
+DEFAULT_SPLIT_SHA = "651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8"
 
 
 def peak_rss_mb() -> float | None:
@@ -78,7 +81,7 @@ def _crop(rng: np.random.Generator, pair: dict, size: int) -> dict:
     if h < size or w < size:
         raise ValueError(f"pair {h}x{w} smaller than crop {size}")
     y, x = int(rng.integers(0, h - size + 1)), int(rng.integers(0, w - size + 1))
-    return {k: pair[k][y:y + size, x:x + size] for k in ("rv", "valid", "target")}
+    return {k: pair[k][y:y + size, x:x + size] for k in ("rv", "valid", "tri", "target")}
 
 
 def synthetic_batch(rng: np.random.Generator, batch: int, size: int) -> list[dict]:
@@ -86,9 +89,9 @@ def synthetic_batch(rng: np.random.Generator, batch: int, size: int) -> list[dic
 
 
 def batch_tensors(smoother: RVSmoother, pairs: list[dict]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    x_init = torch.cat([smoother.to_tensor(prefill(p["rv"], p["valid"])) for p in pairs])
+    x_init = torch.cat([smoother.to_tensor(prefill(p["rv"], p.get("tri", p["valid"]))) for p in pairs])
     x_tgt = torch.cat([smoother.to_tensor(p["target"]) for p in pairs])
-    tri = torch.cat([smoother.tri_tensor(p["valid"]) for p in pairs])
+    tri = torch.cat([smoother.tri_tensor(p.get("tri", p["valid"])) for p in pairs])
     return smoother.pad(x_init)[0], smoother.pad(x_tgt)[0], smoother.pad(tri)[0]
 
 
@@ -128,7 +131,7 @@ def build(backbone: str, *, weights_root=None, rank: int = 4, seed: int = 0, str
 
 def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 2, crop: int = 64, lr: float = 1e-4,
           rank: int = 4, seed: int = 0, out: str | Path | None = None, pairs: str | None = None,
-          manifest: str | None = None, manifest_sha: str | None = None, weights_root=None,
+          manifest: str | None = None, manifest_sha: str = DEFAULT_SPLIT_SHA, weights_root=None,
           minutes: float | None = None, log_every: int = 1, fixed_batch: bool = False,  # fixed_batch: overfit probe
           smoother: RVSmoother | None = None) -> dict:
     """Run the LoRA fine-tune; returns a summary (losses, timings, peak RSS, frozen/changed checks)."""
@@ -151,8 +154,7 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 2, crop: int 
     ts = train_timesteps(sm)
     pool = None
     if pairs:
-        val = load_split_manifest(manifest, manifest_sha)
-        pool = list(iter_split(pairs, val, "train"))
+        pool = list(iter_split(pairs, load_split_manifest(manifest, manifest_sha), "train"))
         if not pool:
             raise ValueError("no train-split pairs")
     fixed = None
@@ -211,8 +213,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=None, help="LoRA checkpoint dir (outside the repo)")
     ap.add_argument("--weights-root", default=None)
     ap.add_argument("--pairs", default=None, help="dir of NPZ pair shards (needs --manifest + --manifest-sha)")
-    ap.add_argument("--manifest", default=None)
-    ap.add_argument("--manifest-sha", default=None)
+    ap.add_argument("--manifest", default=None, help="frozen split manifest JSON (train/val by clip)")
+    ap.add_argument("--manifest-sha", default=DEFAULT_SPLIT_SHA, help="pinned sha256 of the manifest")
     ap.add_argument("--min-free-gb", type=float, default=4.0)
     ap.add_argument("--summary", default=None, help="write the JSON summary here")
     args = ap.parse_args(argv)

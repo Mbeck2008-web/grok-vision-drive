@@ -32,6 +32,7 @@ import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -47,7 +48,10 @@ import rv_far_preview as P  # noqa: E402
 
 DEFAULT_SIZE = 256
 FRONT_CAMS = ("main", "narrow", "wide")
-DT_MAX_S = 0.12  # pre-registered (handoffs/rv_diff_pairs_ACS_prereg.md, A1)
+DT_MAX_S = 0.05  # AMENDED by GVD 2026-12-15 6:20 AM CST (was 0.12 in the first pre-registration; handoffs/rv_diff_pairs_ACS_prereg.md, A1)
+DT_MEDIAN_MAX_S = 0.035  # AMENDED: median |dt_s| of the kept set (was 0.02; the 0.02 returns after the c017 cap_est fix)
+SPLITS = ("train", "val", "holdout")
+_STAGE = ["init"]  # what the builder is doing now, tagged into the RSS trace
 LAYER_CODES = {"unfilled": 0, "observed": 1, "hole": 2, "memory": 3, "sky": 4, "shadow": 5}
 _FRAME_FILE = P.Clip.frame_file  # unpatched original: the builder reads TARGET frames through this, never through the guarded one
 
@@ -60,6 +64,14 @@ def check_size(size: int) -> int:
     if not isinstance(size, int) or size <= 0 or size % 64:
         raise ValueError(f"size must be a positive multiple of 64 (SD latent /8 x UNet /8), got {size!r}")
     return size
+
+
+def dt_median_gate(dts: list, max_median: float = DT_MEDIAN_MAX_S) -> dict:
+    """The amended median AC over the KEPT pairs' dt_s."""
+    if not dts:
+        return {"n": 0, "median_abs_s": None, "max_median_s": max_median, "ok": False}
+    med = float(np.median(np.abs(np.asarray(dts, float))))
+    return {"n": len(dts), "median_abs_s": round(med, 4), "max_median_s": max_median, "ok": med <= max_median}
 
 
 def mono_mid(ent: dict) -> float:
@@ -178,27 +190,37 @@ def sha256_file(p: Path) -> str:
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
-def write_split_manifest(path: Path, train: list, val: list, note: str = "") -> dict:
+def write_split_manifest(path: Path, train: list, val: list, holdout: list | None = None, note: str = "", version: int = 1,
+                         supersedes_sha256: str | None = None, holdout_status: str | None = None) -> dict:
+    """Split by clip. 'holdout' may be empty (blocked on a third untouched clip); train / val / holdout never share a clip."""
+    holdout = list(holdout or [])
     if not train or not val:
-        raise ValueError("both splits need at least one clip")
-    if set(train) & set(val):
-        raise ValueError(f"clip in both splits: {sorted(set(train) & set(val))}")
-    man = {"version": 1, "split_by": "clip", "train": sorted(train), "val": sorted(val), "note": note}
+        raise ValueError("train and val need at least one clip")
+    for x, y, nx, ny in ((train, val, "train", "val"), (train, holdout, "train", "holdout"), (val, holdout, "val", "holdout")):
+        if set(x) & set(y):
+            raise ValueError(f"clip in both {nx} and {ny}: {sorted(set(x) & set(y))}")
+    man = {"version": version, "split_by": "clip", "train": sorted(train), "val": sorted(val), "holdout": sorted(holdout), "note": note}
+    if holdout_status:
+        man["holdout_status"] = holdout_status
+    if supersedes_sha256:
+        man["supersedes_sha256"] = supersedes_sha256
     Path(path).write_text(json.dumps(man, indent=1) + "\n")
     return man
 
 
 def load_split(path: Path) -> dict:
     man = json.loads(Path(path).read_text())
-    if set(man["train"]) & set(man["val"]):
-        raise ValueError("clip in both splits")
+    man.setdefault("holdout", [])  # v1 manifests have no holdout
+    for x, y in (("train", "val"), ("train", "holdout"), ("val", "holdout")):
+        if set(man[x]) & set(man[y]):
+            raise ValueError(f"clip in both {x} and {y}")
     return man
 
 
 def check_split_no_leak(out_dir: Path, manifest: Path) -> dict:
     man = load_split(manifest)
     found = {}
-    for split in ("train", "val"):
+    for split in SPLITS:
         clips = set()
         d = Path(out_dir) / split
         for f in sorted(d.glob("*.npz")) if d.is_dir() else []:
@@ -207,8 +229,9 @@ def check_split_no_leak(out_dir: Path, manifest: Path) -> dict:
         wrong = clips - set(man[split])
         if wrong:
             raise ValueError(f"clip leak: {sorted(wrong)} found under {split}/ but the manifest assigns it elsewhere / nowhere")
-    if set(found["train"]) & set(found["val"]):
-        raise ValueError(f"clip leak across splits: {sorted(set(found['train']) & set(found['val']))}")
+    for x, y in (("train", "val"), ("train", "holdout"), ("val", "holdout")):
+        if set(found[x]) & set(found[y]):
+            raise ValueError(f"clip leak across splits {x}/{y}: {sorted(set(found[x]) & set(found[y]))}")
     return found
 
 
@@ -259,6 +282,7 @@ def build_clip_pairs(clip_dir, clip_name: str, split: str, out_dir, cams: list, 
                 for i in cands:
                     _skip(stats, "no_target_frame_at_tick" if cam_ent(i, cam) is None else "target_file_missing")
                 continue
+            _STAGE[0] = f"{clip_name}:{cam}"
             enh = P.make_enhance(clip)
             probe = Probe()
             pose = clip.source_pose(cam)
@@ -381,7 +405,7 @@ def _dist(xs: list) -> dict:
 def summarize(stats: dict) -> dict:
     return {"kept": stats["kept"], "candidates": stats["candidates"], "skipped": stats["skipped"], "dt_s": _dist(stats["dt_s"]),
             "dt_wall_s": _dist(stats["dt_wall_s"]), "dt_src_max_abs_s": _dist(stats["dt_src_max_abs_s"]), "first_reject": stats["first_reject"],
-            "first_dt_over_0p05": stats["first_dt_over_0p05"], "rejected_dt": _dist(stats["rejected_dt"]), "pre_render_rejects": stats["pre_render_rejects"], "render_s": _dist(stats["render_s"]), "peak_rss_mb": stats["peak_rss_mb"]}
+            "dt_median_gate": dt_median_gate(stats["dt_s"]), "first_dt_over_0p05": stats["first_dt_over_0p05"], "rejected_dt": _dist(stats["rejected_dt"]), "pre_render_rejects": stats["pre_render_rejects"], "render_s": _dist(stats["render_s"]), "peak_rss_mb": stats["peak_rss_mb"]}
 
 
 def main(argv=None) -> None:
@@ -398,10 +422,30 @@ def main(argv=None) -> None:
     ap.add_argument("--trace-dir", required=True)
     ap.add_argument("--far-at-cap", action="store_true")
     ap.add_argument("--max-dt", type=float, default=DT_MAX_S, help="reject pairs with |dt_s| above this (default = the pre-registered AC)")
+    ap.add_argument("--rss-trace", default=None, help="write a VmRSS/VmHWM sample per second (jsonl) tagged with the clip:cam being built")
     ap.add_argument("--tag", default="all", help="name of this run's summary file (parallel runs write separate summaries)")
     ap.add_argument("--index-only", action="store_true", help="build nothing: leak-check the shards, write index.json, merge build_summary_*.json")
     a = ap.parse_args(argv)
     check_size(a.size)
+    rss_stop = None
+    if a.rss_trace:
+        rss_stop = threading.Event()
+        Path(a.rss_trace).parent.mkdir(parents=True, exist_ok=True)
+
+        def _sample() -> None:
+            t0 = time.time()
+            with open(a.rss_trace, "w") as fh:
+                while not rss_stop.is_set():
+                    d = {}
+                    for line in open("/proc/self/status"):
+                        if line.startswith(("VmRSS", "VmHWM")):
+                            k, v = line.split(":")
+                            d[k] = round(int(v.split()[0]) / 1024.0, 1)
+                    fh.write(json.dumps({"t": round(time.time() - t0, 1), "stage": _STAGE[0], **d}) + "\n")
+                    fh.flush()
+                    rss_stop.wait(1.0)
+
+        threading.Thread(target=_sample, daemon=True).start()
     man = load_split(Path(a.split))
     out, tdir = Path(a.out), Path(a.trace_dir)
     tdir.mkdir(parents=True, exist_ok=True)
@@ -410,9 +454,9 @@ def main(argv=None) -> None:
     sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     for spec in ([] if a.index_only else a.clip):
         name, _, d = spec.partition("=")
-        split = "train" if name in man["train"] else "val" if name in man["val"] else None
+        split = next((sp for sp in SPLITS if name in man[sp]), None)
         if split is None:
-            raise SystemExit(f"clip {name!r} is in neither split of {a.split}: refusing to build (split is by clip)")
+            raise SystemExit(f"clip {name!r} is in no split of {a.split}: refusing to build (split is by clip)")
         st = new_stats()
         tp = tdir / f"trace_{name}_{a.tag}.jsonl"
         tp.unlink(missing_ok=True)
@@ -424,15 +468,21 @@ def main(argv=None) -> None:
     files = sorted(out.glob("*/*.npz"))
     summary = {"head": sha, "size": a.size, "cams": a.cams, "tick_stride": a.tick_stride, "max_pairs": a.max_pairs, "split_manifest": a.split,
                "split_sha256": sha256_file(Path(a.split)), "clips_by_split": found, "per_clip": all_stats,
-               "pairs": {s: len(list((out / s).glob("*.npz"))) for s in ("train", "val")},
+               "pairs": {s: len(list((out / s).glob("*.npz"))) for s in SPLITS},
                "shard_total_mb": round(sum(f.stat().st_size for f in files) / 1e6, 2), "shard_max_mb": round(max((f.stat().st_size for f in files), default=0) / 1e6, 3),
                "wall_s": round(time.time() - wall0, 1), "peak_rss_mb": P._peak_rss_mb()}
+    dts = [json.loads(str(np.load(f, allow_pickle=False)["meta"]))["dt_s"] for f in files]
+    summary["dt_s_all_kept"] = _dist(dts)
+    summary["dt_median_gate"] = dt_median_gate(dts)
+    summary["dt_max_s"] = a.max_dt
     (out / "index.json").write_text(json.dumps({"files": [str(f.relative_to(out)) for f in files], "summary": summary}, indent=1))
     (tdir / f"build_summary_{a.tag}.json").write_text(json.dumps(summary, indent=1))
     if a.index_only:
         parts = {f.name: json.loads(f.read_text()) for f in sorted(tdir.glob("build_summary_*.json")) if f.name != f"build_summary_{a.tag}.json"}
         summary["runs"] = {k: {"wall_s": v["wall_s"], "peak_rss_mb": v["peak_rss_mb"], "per_clip": v["per_clip"]} for k, v in parts.items()}
         (tdir / f"build_summary_{a.tag}.json").write_text(json.dumps(summary, indent=1))
+    if rss_stop is not None:
+        rss_stop.set()
     print(json.dumps(summary))
 
 

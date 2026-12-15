@@ -144,7 +144,7 @@ def test_p3_split_by_clip_no_leak() -> None:
         _, _, pb, _ = _build(root, "clipB", "val")
         man = root / "split.json"
         MP.write_split_manifest(man, train=["clipA"], val=["clipB"])
-        assert MP.check_split_no_leak(out, man) == {"train": ["clipA"], "val": ["clipB"]}
+        assert MP.check_split_no_leak(out, man) == {"train": ["clipA"], "val": ["clipB"], "holdout": []}
         try:
             MP.write_split_manifest(root / "bad.json", train=["clipA"], val=["clipA"])
         except ValueError:
@@ -261,6 +261,103 @@ def test_p8_builder_rejects_measured_offset() -> None:
         assert paths == [] and stats["kept"] == 0, (paths, stats["skipped"])
         assert stats["skipped"].get("dt_over_threshold", 0) >= 4 and min(abs(x) for x in stats["rejected_dt"]) > 0.4, stats
         assert not list((root / "pairs").rglob("*.npz"))
+
+
+def test_p9_pairs_stream_to_disk_before_next_render() -> None:
+    """No accumulation: every kept pair is on disk before the next render starts, and the builder returns / keeps only paths and scalars."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        clip = build_mini(root, "clipS")
+        out = root / "pairs"
+        orig = MP.P.render_tick
+        seen = []
+
+        def spy(*a, **k):
+            seen.append((len(list(out.rglob("*.npz"))), stats["kept"]))
+            return orig(*a, **k)
+
+        MP.P.render_tick = spy
+        stats = MP.new_stats()
+        try:
+            paths = MP.build_clip_pairs(clip, "clipS", "train", out, ["pillarR", "chase"], size=64, tick_stride=2, warm=2, stats=stats)
+        finally:
+            MP.P.render_tick = orig
+        assert len(paths) >= 6 and len(seen) >= 6
+        assert all(files == kept for files, kept in seen), seen  # on disk == counted, before every next render
+        assert all(isinstance(p, str) for p in paths)
+
+        def scalar_only(x):
+            if isinstance(x, np.ndarray):
+                return False
+            if isinstance(x, dict):
+                return all(scalar_only(v) for v in x.values())
+            if isinstance(x, (list, tuple)):
+                return len(x) <= 10000 and all(scalar_only(v) for v in x)
+            return True
+
+        assert scalar_only(stats)
+
+
+def test_p10_amended_dt_rule() -> None:
+    """GVD 2026-12-15 6:20 AM: drop (and count) |dt_s| > 0.05 s, median |dt_s| of the kept set <= 0.035 s. The original 0.02 is recorded, not used."""
+    assert MP.DT_MAX_S == 0.05 and MP.DT_MEDIAN_MAX_S == 0.035
+    with tempfile.TemporaryDirectory() as d:
+        clip = build_mini(Path(d))
+        rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
+        used = {"main": 0, "narrow": 0, "wide": 0}
+        for off, want in ((0.04, True), (0.049, True), (0.06, False), (0.11, False)):
+            r2 = json.loads(json.dumps(rows))
+            for k in ("mono_before", "mono_after"):
+                r2[4]["cams"]["pillarR"][k] += off - CAM_MONO_OFFSET["pillarR"]
+            ev = MP.evaluate_pair(r2, 4, "pillarR", used)
+            assert ev["accepted"] is want, (off, ev)
+            assert want or ev["reason"] == "dt_over_threshold"
+    assert MP.dt_median_gate([0.03, -0.034, 0.0, 0.05])["ok"] is True  # median |dt| 0.0315
+    assert MP.dt_median_gate([0.04, 0.04, 0.05])["ok"] is False  # median 0.04 > 0.035
+    assert MP.dt_median_gate([])["ok"] is False
+
+
+def test_p11_holdout_manifest_and_builder() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        # empty holdout is valid (blocked on a third clip) and checks clean
+        man0 = root / "m0.json"
+        MP.write_split_manifest(man0, train=["clipA"], val=["clipB"], holdout=[], holdout_status="BLOCKED")
+        assert MP.load_split(man0)["holdout"] == []
+        # three splits, one clip each, built and checked
+        _, out, _, _ = _build(root, "clipA", "train")
+        _build(root, "clipB", "val")
+        _, _, ph, _ = _build(root, "clipH", "holdout")
+        assert ph and all("/holdout/" in p for p in ph)
+        man = root / "m3.json"
+        MP.write_split_manifest(man, train=["clipA"], val=["clipB"], holdout=["clipH"])
+        assert MP.check_split_no_leak(out, man) == {"train": ["clipA"], "val": ["clipB"], "holdout": ["clipH"]}
+        for bad in (dict(train=["x"], val=["y"], holdout=["x"]), dict(train=["x"], val=["y"], holdout=["y"]), dict(train=["x"], val=["x"], holdout=[])):
+            try:
+                MP.write_split_manifest(root / "bad.json", **bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"clip shared across splits must be refused: {bad}")
+        # a holdout clip's shard under train/ is a leak
+        import shutil
+        shutil.copy(ph[0], out / "train" / Path(ph[0]).name)
+        try:
+            MP.check_split_no_leak(out, man)
+        except ValueError as e:
+            assert "leak" in str(e)
+        else:
+            raise AssertionError("holdout clip under train/ must be caught")
+
+
+def test_p12_split_v2_frozen_and_disjoint() -> None:
+    v1, v2 = ROOT / "data" / "rv_diffuse_split.json", ROOT / "data" / "rv_diffuse_split_v2.json"
+    m1, m2 = MP.load_split(v1), MP.load_split(v2)
+    assert m2["version"] == 2 and m2["supersedes_sha256"] == MP.sha256_file(v1)  # v1 is kept, byte for byte
+    assert m2["train"] == m1["train"] and m2["val"] == m1["val"]
+    assert not (set(m2["train"]) & set(m2["val"])) and not (set(m2["train"]) & set(m2["holdout"])) and not (set(m2["val"]) & set(m2["holdout"]))
+    assert MP.sha256_file(v2) == (ROOT / "data" / "rv_diffuse_split_v2.sha256").read_text().split()[0], "v2 split changed: it is frozen"
+    if not m2["holdout"]:
+        assert str(m2.get("holdout_status", "")).startswith("BLOCKED")  # an empty holdout must say why, never pass as a holdout
 
 
 def main() -> None:

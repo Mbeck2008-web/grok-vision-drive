@@ -787,6 +787,59 @@ def check_cli_cache_reuse(tmp0: Path) -> None:
     print("C13b exporter shares one gather cache across pairs (10 gathers for rows 5,6,7 instead of 21) OK")
 
 
+def check_coverage_script(tmp0: Path) -> None:
+    """scripts/rv_diff_cond_coverage.py: the M1 statistic / bar edge, M2 identity, trace shares, on a fake cache with known coverage."""
+    import rv_diff_cond_coverage as K
+
+    tmp = tmp0 / "covs"
+    tmp.mkdir()
+
+    def make(name, covs, n_clip000=0, mem=True, tweak=None):
+        root = tmp / name
+        files, per_pair = [], []
+        for n, cv in enumerate(list(covs) + [0.1] * n_clip000):
+            clip = "clip015" if n < len(covs) else "clip000"
+            fn = f"{'val' if clip == 'clip015' else 'train'}/{clip}__pillarL__r{n:05d}.npz"
+            d = np.zeros((256, 256), np.float16)
+            d.reshape(-1)[: int(round(cv * 65536))] = 3.0
+            if tweak and n == 0:
+                d.reshape(-1)[-1] = 250.0 if tweak == "range" else 3.0
+            meta = {"clip": clip, "cam": "pillarL", "row": n, "split": "val" if clip == "clip015" else "train", "source_cams": ["main"]}
+            (root / fn).parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(root / fn, depth=d, bev=np.zeros((256, 256, 4), np.float16), geo=np.zeros((256, 256, 7), np.float16),
+                                meta=np.array(json.dumps(meta)))
+            files.append({"file": fn})
+            per_pair.append({"pair": fn, "s": 1.0, "load1": 1.0, "px_cam": 100, "px_fill": 0, "px_mem": int(round(cv * 65536)) - 100,
+                             "px_none": 65536 - int(round(cv * 65536)), "mem_dynamic_label_pts": 0, "mem_in_dynamic_3x3_pts": 0,
+                             "mem_ticks_ingested": 12, "mem_voxels": 5})
+        (root / "manifest.json").write_text(json.dumps({"files": files, "head": "x"}))
+        (root / "export_run.json").write_text(json.dumps({"per_pair": per_pair, "source_mismatch": [], "peak_rss_mb": 900.0, "wall_s": 5.0}))
+        return root
+
+    def judge(on, off, old):
+        out = tmp / "r.json"
+        K.main(["--on", str(on), "--off", str(off), "--old", str(old), "--out", str(out)])
+        return json.loads(out.read_text())
+
+    lo = [0.30] * 40 + [0.50] * 40  # median = mean of the two middle values = 0.40 -> PASS (>=)
+    base = make("off", [0.1] * 80, 3)
+    with contextlib.redirect_stdout(io.StringIO()):
+        r = judge(make("on1", lo, 3), base, base)
+        assert r["M1_verdict"]["result"] == "PASS" and abs(r["M1_verdict"]["clip015_median_on"] - 0.40) < 1e-4, r["M1_verdict"]
+        assert r["M2"]["result"] == "PASS" and r["M2"]["byte_identical"] == 83
+        assert r["M1"]["clip015"]["off_rerun"]["median"] < 0.11 and r["pairs_hit_bar_clip015"] == 40
+        assert abs(r["trace_share_of_pixels"]["clip015"]["px_mem"]["median"] - 0.40) < 0.01
+        r = judge(make("on2", [0.30] * 41 + [0.50] * 39, 3), base, base)
+        assert r["M1_verdict"]["result"] == "MISS", r["M1_verdict"]  # median 0.30 < 0.40
+        r = judge(make("on3", [0.9] * 79, 3), base, base)
+        assert r["M1_verdict"]["result"] == "MISS" and r["M1_verdict"]["n"] == 79, r["M1_verdict"]  # not the 80 prereg'd frames
+        r = judge(make("on4", [0.9] * 80, 3, tweak="range"), base, base)
+        assert r["M3"]["range_fail_files"] == 1 and r["M1_verdict"]["result"] == "PASS"
+        r = judge(make("on5", lo, 3), make("off2", [0.1] * 80, 3, tweak="same-px"), base)
+        assert r["M2"]["result"] == "FAIL" and r["M2"]["byte_identical"] == 82, r["M2"]  # one flag-off array differs from the old cache
+    print("C14 coverage script: median of 80 (>= 0.40 bar, edge exactly 0.40 passes, 79 pairs / median 0.30 miss), M2 identity, range, trace OK")
+
+
 def check_cli_memory(tmp0: Path) -> None:
     tmp = tmp0 / "climem"  # own pairs dir: check_cli leaves a misplaced pair in tmp / "pairs"
     tmp.mkdir()
@@ -846,6 +899,7 @@ def main() -> None:
         check_memory_age_and_cars(tmp)
         check_cli_memory(tmp)
         check_cli_cache_reuse(tmp)
+        check_coverage_script(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("test_rv_diff_cond: all checks passed")

@@ -361,7 +361,7 @@ def check_preview_flag() -> None:
         clip.bev_densify = True
         enh2 = P.make_enhance(clip)
         img_on, m_on = P.render_tick(clip, 3, chase, None, "all", road, "green", 10.0, enh=enh2)
-        assert "bev" in m_on and m_on["points"] == ref_m["points"] + m_on["bev"]["fill_cells"]
+        assert "bev" in m_on and m_on["points"] == ref_m["points"] + m_on["bev"]["fill_cells"] + m_on["bev"]["mem_points"]
         assert img_on.shape == img.shape and img_on.dtype == np.uint8
     finally:
         P.DZ.densify = real
@@ -893,7 +893,7 @@ def check_preview_heldout_isolation() -> None:
     try:
         src = TP.build_clip(tmp / "a")
         for ho in ("pillarL", "main"):
-            dst = tmp / f"b_{ho}"
+            dst = tmp / f"b_{ho}" / src.name  # same basename: the render caption prints the clip dir name
             shutil.copytree(src, dst)
             n = _rewrite_cam_frames(dst, [ho], seed=7)
             assert n >= 12, n

@@ -197,12 +197,7 @@ def fill_ground_holes(grid: BevGrid, *, passes: int = FILL_MAX_PASSES, min_donor
                       donor_dz_m: float = FILL_DONOR_DZ_M) -> FillCells:
     """Small ground holes only (see module doc). Deterministic: everything is keyed and sorted."""
     occ = grid.keys  # seen, hidden, dynamic, non-ground: every occupied cell (sorted)
-    dyn = grid.keys[grid.dynamic]
-    if dyn.size:
-        dx, dy = decode_keys(dyn)
-        blocked = np.unique(np.concatenate([cell_keys(dx + ox, dy + oy) for ox in (-1, 0, 1) for oy in (-1, 0, 1)]))
-    else:
-        blocked = np.zeros(0, np.int64)
+    blocked = _dyn_blocked_keys(grid.keys[grid.dynamic])
     dk = grid.keys[grid.ground]
     dz = grid.z_ground[grid.ground]
     drgb = grid.rgb[grid.ground].astype(np.int64)
@@ -275,7 +270,7 @@ def camera_agreement(grid: BevGrid, pts, cols, source, *, only=None) -> dict:
     up, inv = np.unique(pair, return_inverse=True)
     inv = inv.reshape(-1)
     n = np.bincount(inv, minlength=up.size).astype(np.float64)
-    o = np.lexsort((p[sel, 2], inv))
+    o = np.lexsort((p[sel, 0], p[sel, 1], p[sel, 2], inv))  # total order: the float sum never depends on the input order
     zsum = np.zeros(up.size)
     np.add.at(zsum, inv[o], p[sel, 2][o])
     zm = zsum / n
@@ -294,6 +289,110 @@ def camera_agreement(grid: BevGrid, pts, cols, source, *, only=None) -> dict:
     return res
 
 
+MEMORY_FILL_MAX_AGE_S: float = 10.0  # == rv_far_view.MEMORY_MAX_AGE_S (pinned by test); decision in prereg addendum 1 s3
+MEM_MAX_VOXELS: int = 4_000_000
+MEM_Z_BIN_M: float = 0.2
+SRC_MEMFILL: int = -3
+_MEM_IZ_LIM = 1 << 20
+
+
+def _dyn_blocked_keys(dyn_keys: np.ndarray) -> np.ndarray:
+    """Sorted unique keys of the 3x3 around every dynamic cell."""
+    if dyn_keys.size == 0:
+        return np.zeros(0, np.int64)
+    dx, dy = decode_keys(dyn_keys)
+    return np.unique(np.concatenate([cell_keys(dx + ox, dy + oy) for ox in (-1, 0, 1) for oy in (-1, 0, 1)]))
+
+
+class BevMemory:
+    """World-frame (z up) memory of earlier camera views: one voxel per (0.2 m cell, 0.2 m height bin), newest observation wins.
+
+    Static only: dynamic-labelled points never enter, voxels in the 3x3 around any cell that is dynamic in an ingested frame are
+    erased, and static points inside that 3x3 of the same frame are not stored. The held-out camera never enters (held_out_source).
+    Everything is keyed and sorted: the result does not depend on the order of the input points.
+    """
+
+    def __init__(self, cell_m: float = BEV_CELL_M, max_age_s: float = MEMORY_FILL_MAX_AGE_S, max_voxels: int = MEM_MAX_VOXELS):
+        if not (isinstance(cell_m, (int, float)) and math.isfinite(cell_m) and cell_m >= BEV_MIN_CELL_M):
+            raise ValueError(f"cell_m must be finite and >= {BEV_MIN_CELL_M}, got {cell_m!r}")
+        if not (math.isfinite(max_age_s) and max_age_s > 0):
+            raise ValueError(f"max_age_s must be finite and > 0, got {max_age_s!r}")
+        if int(max_voxels) < 1:
+            raise ValueError("max_voxels must be >= 1")
+        self.cell_m, self.max_age_s, self.max_voxels = float(cell_m), float(max_age_s), int(max_voxels)
+        self._ck = np.empty(0, np.int64)
+        self._iz = np.empty(0, np.int64)
+        self._pos = np.empty((0, 3), np.float64)
+        self._rgb = np.empty((0, 3), np.uint8)
+        self._lab = np.empty(0, np.int32)
+        self._t = np.empty(0, np.float64)
+
+    def __len__(self) -> int:
+        return int(self._ck.size)
+
+    def _select(self, idx: np.ndarray) -> None:
+        self._ck, self._iz, self._pos, self._rgb, self._lab, self._t = (
+            self._ck[idx], self._iz[idx], self._pos[idx], self._rgb[idx], self._lab[idx], self._t[idx])
+
+    def ingest(self, pts, cols, labels, source, t, *, dynamic_ids, held_out_source=None) -> None:
+        """Add one tick of CAMERA points (source >= 0) seen at time t (s). pts are world-frame metres."""
+        t = float(t)
+        if not math.isfinite(t):
+            raise ValueError(f"t must be finite, got {t!r}")
+        p, c, lab, src = _validate(pts, cols, labels, source)
+        if np.any(src < 0):
+            raise ValueError("memory ingests camera points only (source >= 0)")
+        with np.errstate(invalid="ignore"):
+            keep = np.all(np.isfinite(p), axis=1) & (np.abs(p[:, 0]) <= BEV_MAX_ABS_M) & (np.abs(p[:, 1]) <= BEV_MAX_ABS_M)
+        if held_out_source is not None:
+            keep &= src != int(held_out_source)
+        ki = np.nonzero(keep)[0]
+        ck = cell_keys(np.floor(p[ki, 0] / self.cell_m).astype(np.int64), np.floor(p[ki, 1] / self.cell_m).astype(np.int64))
+        isdyn = np.isin(lab[ki], np.asarray(sorted(dynamic_ids), np.int64))
+        blocked = _dyn_blocked_keys(np.unique(ck[isdyn]))
+        if blocked.size and self._ck.size:
+            self._select(np.nonzero(~_in_sorted(blocked, self._ck))[0])
+        use = ~isdyn & ~_in_sorted(blocked, ck)
+        ki, ck = ki[use], ck[use]
+        if ki.size:
+            iz = np.clip(np.floor(p[ki, 2] / MEM_Z_BIN_M), -_MEM_IZ_LIM, _MEM_IZ_LIM).astype(np.int64)
+            o = np.lexsort((p[ki, 1], p[ki, 0], p[ki, 2], iz, ck))  # total order on the voxel group, then on the point
+            gk, gz = ck[o], iz[o]
+            first = np.r_[True, (gk[1:] != gk[:-1]) | (gz[1:] != gz[:-1])]
+            starts = np.nonzero(first)[0]
+            cnt = np.diff(np.append(starts, gk.size))
+            gid = np.cumsum(first) - 1
+            npos = np.add.reduceat(p[ki][o], starts, axis=0) / cnt[:, None]
+            nrgb = np.clip(np.rint(np.add.reduceat(c[ki][o].astype(np.int64), starts, axis=0) / cnt[:, None]), 0, 255).astype(np.uint8)
+            nlab = _group_mode(gid, lab[ki][o], starts.size)
+            nck, niz = gk[starts], gz[starts]
+            ck_all = np.concatenate([self._ck, nck])
+            iz_all = np.concatenate([self._iz, niz])
+            t_all = np.concatenate([self._t, np.full(starts.size, t)])
+            seq = np.concatenate([np.zeros(self._ck.size, np.int8), np.ones(starts.size, np.int8)])
+            self._ck, self._iz, self._t = ck_all, iz_all, t_all
+            self._pos = np.concatenate([self._pos, npos])
+            self._rgb = np.concatenate([self._rgb, nrgb])
+            self._lab = np.concatenate([self._lab, nlab])
+            so = np.lexsort((seq, t_all, iz_all, ck_all))
+            last = np.r_[(ck_all[so][1:] != ck_all[so][:-1]) | (iz_all[so][1:] != iz_all[so][:-1]), True]
+            self._select(so[last])
+        if self._ck.size:
+            self._select(np.nonzero(self._t >= t - self.max_age_s)[0])
+        if self._ck.size > self.max_voxels:
+            newest = np.argsort(self._t, kind="stable")[-self.max_voxels:]
+            self._select(np.sort(newest))
+
+    def query(self, t_now):
+        """(pts, rgb, labels, age_s) of every voxel with 0 <= t_now - t_seen <= max_age_s."""
+        t_now = float(t_now)
+        if not math.isfinite(t_now):
+            raise ValueError(f"t_now must be finite, got {t_now!r}")
+        age = t_now - self._t
+        ok = (age >= 0.0) & (age <= self.max_age_s)
+        return self._pos[ok], self._rgb[ok], self._lab[ok], age[ok]
+
+
 @dataclass(frozen=True)
 class DensifyResult:
     """Fill points (BEV / world frame) + the footprint for the kept input points (same order as the kept input)."""
@@ -305,14 +404,23 @@ class DensifyResult:
     fill_foot: np.ndarray
     fill_labels: np.ndarray
     fill_source: np.ndarray
+    mem_pts: np.ndarray
+    mem_cols: np.ndarray
+    mem_foot: np.ndarray
+    mem_labels: np.ndarray
+    mem_source: np.ndarray
+    mem_age: np.ndarray
     grid: BevGrid
     fill: FillCells
     stats: dict = field(default_factory=dict)
 
 
-def densify(pts, cols, foot, labels, source, *, ground_ids, dynamic_ids, memory_pts=None, held_out_source=None,
+def densify(pts, cols, foot, labels, source, *, ground_ids, dynamic_ids, memory=None, t_now=None, held_out_source=None,
             cell_m: float = BEV_CELL_M, cap_foot: bool = True, agreement: bool = True) -> DensifyResult:
-    """Fuse the cameras (+ memory) in the BEV and close small ground holes. pts in a z-up world frame."""
+    """Fuse the cameras (+ BevMemory) in the BEV and close small ground holes. pts in a z-up world frame.
+
+    Order: camera points (kept as given) -> cells no camera sees now are drawn from memory (static, <= age cap, not next to a
+    dynamic cell) -> invented fill, ground only, only into cells nobody drew. memory needs t_now (the tick time, s)."""
     p, c, lab, src = _validate(pts, cols, labels, source)
     f = np.asarray(foot, np.float64).reshape(-1)
     if f.shape[0] != p.shape[0]:
@@ -321,13 +429,22 @@ def densify(pts, cols, foot, labels, source, *, ground_ids, dynamic_ids, memory_
         raise ValueError("memory points go in memory_pts, not in the camera cloud")
     keep = np.ones(p.shape[0], bool) if held_out_source is None else src != int(held_out_source)
     p, c, lab, src, f = p[keep], c[keep], lab[keep], src[keep], f[keep]
-    mp = np.empty((0, 3)) if memory_pts is None else np.asarray(memory_pts, np.float64).reshape(-1, 3)
+    if memory is None:
+        mp, mc, ml, mage = np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty(0, np.int32), np.empty(0)
+    elif t_now is None:
+        raise ValueError("memory needs t_now")
+    else:
+        mp, mc, ml, mage = memory.query(t_now)
     nm = mp.shape[0]
     allp = np.concatenate([p, mp])
-    allc = np.concatenate([c, np.zeros((nm, 3), np.uint8)])
-    alll = np.concatenate([lab, np.full(nm, -1, np.int64)])
+    allc = np.concatenate([c, mc])
+    alll = np.concatenate([lab, ml.astype(np.int64)])
     alls = np.concatenate([src, np.full(nm, SRC_MEMORY, np.int64)])
     grid = build_bev(allp, allc, alll, alls, ground_ids=ground_ids, dynamic_ids=dynamic_ids, cell_m=cell_m)
+    # memory-drawn voxels: in a cell no camera sees now and not within the 3x3 of a dynamic cell
+    blocked_cell = _in_sorted(_dyn_blocked_keys(grid.keys[grid.dynamic]), grid.keys)
+    mcell = grid.point_cell[p.shape[0]:]
+    drawn = (mcell >= 0) & grid.hidden[np.maximum(mcell, 0)] & ~blocked_cell[np.maximum(mcell, 0)]
     fill = fill_ground_holes(grid)
     fx, fy = decode_keys(fill.keys)
     fill_pts = np.stack([(fx + 0.5) * grid.cell_m, (fy + 0.5) * grid.cell_m, fill.z], axis=1).astype(np.float64)
@@ -347,7 +464,8 @@ def densify(pts, cols, foot, labels, source, *, ground_ids, dynamic_ids, memory_
             hit = on & (foot_out > cap)
         foot_out[hit] = cap
         n_capped = int(hit.sum())
-    stats = {"cells": int(grid.keys.size), "cells_seen": int(grid.seen.sum()), "cells_hidden": int(grid.hidden.sum()),
+    mem_foot = np.full(int(drawn.sum()), FILL_FOOT_GAIN * grid.cell_m)
+    stats = {"mem_points": int(drawn.sum()), "mem_cells_drawn": int(np.unique(mcell[drawn]).size), "cells": int(grid.keys.size), "cells_seen": int(grid.seen.sum()), "cells_hidden": int(grid.hidden.sum()),
              "cells_dynamic": int(grid.dynamic.sum()), "cells_ground": int(grid.ground.sum()),
              "cells_multi_cam": int((grid.cam_count >= 2).sum()), "fill_cells": int(fill.keys.size),
              "fill_passes": int(fill.passes), "foot_capped": n_capped}
@@ -355,4 +473,6 @@ def densify(pts, cols, foot, labels, source, *, ground_ids, dynamic_ids, memory_
         stats["agree_all"] = camera_agreement(grid, allp, allc, alls)
         stats["agree_ground"] = camera_agreement(grid, allp, allc, alls, only=grid.ground)
     return DensifyResult(keep, foot_out, fill_pts, fill.rgb.copy(), fill_foot, fill.label.copy(),
-                         np.full(fill.keys.size, SRC_FILL, np.int8), grid, fill, stats)
+                         np.full(fill.keys.size, SRC_FILL, np.int8), mp[drawn].copy(), mc[drawn].copy(), mem_foot,
+                         ml[drawn].astype(np.int32), np.full(int(drawn.sum()), SRC_MEMFILL, np.int8), mage[drawn].copy(),
+                         grid, fill, stats)

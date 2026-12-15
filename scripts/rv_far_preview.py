@@ -95,6 +95,8 @@ class Clip:
         # opt-in (--far-at-cap): a NON-sky pixel at the sensor's no-return value is drawn at the sensor far range
         # (rv_far_depth.depth_cap_m) instead of being dropped; default OFF = output identical to main
         self.far_at_cap = bool(far_at_cap)
+        self.held_out = None  # rv-3d-densify: --held-out CAM: that camera is skipped in gather(), so no render, memory, warm-up, retexture or sky sample ever sees it
+        self.bev_memory = None  # rv-3d-densify: DZ.BevMemory, created on first use when bev_densify is on
         self.bev_densify = False  # rv-3d-densify: --bev-densify (opt-in); off = output byte-identical to before
         self.splat_px = None  # rv-splats: --splat-px (far path only): round splats of this minimum diameter instead of dots / rectangles
         clip = self.dir
@@ -223,6 +225,8 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
     stride = STRIDE if stride is None else int(stride)
     items, used = [], {}
     for cid in RIG:
+        if cid == getattr(clip, "held_out", None):
+            continue  # held out: never fused, never remembered (gather feeds the render, update_memory and warm_memory alike)
         js = [j for j in clip.avail[cid] if j <= i]
         if not js:
             continue
@@ -392,6 +396,8 @@ def make_enhance(clip: Clip, *, retex: bool = True, memory: bool = True, sky: bo
 
 def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> None:
     """Store this tick's points in world coordinates; GT vehicle-labelled points (and their margin) are not."""
+    if getattr(clip, "bev_densify", False):
+        bev_ingest(clip, i, cloud)  # every ingested tick, warm-up included, goes through gather(): held-out cam absent
     if enh.memory is None or cloud.pts.shape[0] == 0:
         return
     veh = np.isin(cloud.labels, list(enh.vehicle_ids)) if enh.vehicle_ids else None
@@ -400,7 +406,7 @@ def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> Non
 
 def warm_memory(clip: Clip, enh: Enhance, first: int, count: int, mask_mode: str, road: set[int]) -> None:
     """Prime the memory with ticks first..first+count-1 (earlier frames, nothing rendered)."""
-    if enh.memory is None:
+    if enh.memory is None and not getattr(clip, "bev_densify", False):
         return
     for k in range(max(0, first), min(len(clip.rows), first + count)):
         cloud, _ = gather(clip, k, mask_mode, road)
@@ -500,27 +506,47 @@ def _peak_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)  # Linux: KiB
 
 
-def bev_densify_cloud(clip: Clip, i: int, cloud: F.MergedCloud, enh: Enhance | None, nbr: np.ndarray | None):
-    """rv-3d-densify: fuse this tick's cameras (+ world memory, BEV only) in a world-frame BEV and append small ground-hole fills.
-
-    Original points are returned exactly as gathered (never round-tripped); only the fill points are mapped back to the origin
-    frame. The far-path neighbour table gets -1 rows ("no neighbour") for the fills."""
-    t0 = time.time()
+def bev_ids(clip: Clip) -> tuple[set, set]:
+    """(ground ids, dynamic ids) of the clip's sem classes for the BEV (prereg addendum 1 s3)."""
     ground = road_classes(clip.sem) | {clip.sem[n] for n in BEV_TERRAIN_CLASSES if n in clip.sem}
     dynamic = {clip.sem[n] for n in VEHICLE_CLASSES if n in clip.sem}
-    mem = None
-    if enh is not None and enh.memory is not None and len(enh.memory) > 0:
-        mem = enh.memory.points(float(clip.t[i]))[0]
+    return ground, dynamic
+
+
+def bev_ingest(clip: Clip, i: int, cloud: F.MergedCloud) -> None:
+    """Remember this tick's camera points (static only) in the BEV memory; the held-out cam is already absent from the cloud."""
+    if clip.bev_memory is None:
+        clip.bev_memory = DZ.BevMemory()
+    if cloud.pts.shape[0] == 0:
+        return
+    _g, dynamic = bev_ids(clip)
+    ho = None if clip.held_out is None else RIG.index(clip.held_out)
+    clip.bev_memory.ingest(clip.to_world(cloud.pts, i), cloud.cols, cloud.labels, cloud.cam_index, float(clip.t[i]),
+                           dynamic_ids=dynamic, held_out_source=ho)
+
+
+def bev_densify_cloud(clip: Clip, i: int, cloud: F.MergedCloud, nbr: np.ndarray | None):
+    """rv-3d-densify: fuse this tick's cameras in a world-frame BEV, draw cells no camera sees now from the static BEV memory, then
+    append small ground-hole fills (invented, ground only).
+
+    Original points are returned exactly as gathered (never round-tripped); fill and memory points are mapped back to the origin
+    frame and appended. The far-path neighbour table gets -1 rows ("no neighbour"). Agreement stats are not computed here."""
+    t0 = time.time()
+    ground, dynamic = bev_ids(clip)
+    if clip.bev_memory is None:
+        clip.bev_memory = DZ.BevMemory()
+    ho = None if clip.held_out is None else RIG.index(clip.held_out)
     world = clip.to_world(cloud.pts, i) if cloud.pts.shape[0] else cloud.pts
     res = DZ.densify(world, cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, ground_ids=ground, dynamic_ids=dynamic,
-                     memory_pts=mem)
-    fill_o = clip.to_origin(res.fill_pts, i) if res.fill_pts.shape[0] else np.empty((0, 3))
-    out = F.MergedCloud(np.concatenate([cloud.pts, fill_o]), np.concatenate([cloud.cols, res.fill_cols]),
-                        np.concatenate([res.foot, res.fill_foot]),
-                        np.concatenate([cloud.labels, res.fill_labels.astype(cloud.labels.dtype)]),
-                        np.concatenate([cloud.cam_index, res.fill_source]), cloud.used_cams)
+                     memory=clip.bev_memory, t_now=float(clip.t[i]), held_out_source=ho, agreement=False)
+    new_w = np.concatenate([res.mem_pts, res.fill_pts])
+    new_o = clip.to_origin(new_w, i) if new_w.shape[0] else np.empty((0, 3))
+    out = F.MergedCloud(np.concatenate([cloud.pts, new_o]), np.concatenate([cloud.cols, res.mem_cols, res.fill_cols]),
+                        np.concatenate([res.foot, res.mem_foot, res.fill_foot]),
+                        np.concatenate([cloud.labels, res.mem_labels, res.fill_labels]).astype(cloud.labels.dtype),
+                        np.concatenate([cloud.cam_index, res.mem_source, res.fill_source]), cloud.used_cams)
     if nbr is not None:
-        nbr = np.concatenate([nbr, np.full((res.fill_pts.shape[0], nbr.shape[1]), -1, nbr.dtype)])
+        nbr = np.concatenate([nbr, np.full((new_w.shape[0], nbr.shape[1]), -1, nbr.dtype)])
     stats = dict(res.stats)
     stats["densify_s"] = round(time.time() - t0, 3)
     return out, stats, nbr
@@ -539,7 +565,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     pts = cloud.pts
     rc, bev = cloud, None  # rc: the cloud that is drawn (== cloud unless --bev-densify); memory always ingests the gathered cloud
     if getattr(clip, "bev_densify", False):  # Clip stand-ins built without __init__ (tests) are off
-        rc, bev, nb = bev_densify_cloud(clip, i, cloud, enh, nbr_out[0] if nbr_out else None)
+        rc, bev, nb = bev_densify_cloud(clip, i, cloud, nbr_out[0] if nbr_out else None)
         if nb is not None:
             nbr_out[0] = nb
         pts = rc.pts
@@ -715,6 +741,8 @@ def parse_args(argv=None):
                          "(default off = dots / rectangles / square memory tiles; 0 = off; opt-in: stripes the t160 hillside, no gap rects / bridge)")
     ap.add_argument("--bev-densify", action="store_true",
                     help="rv-3d-densify: fuse the cameras in a world BEV and fill small ground holes before rendering (off = unchanged)")
+    ap.add_argument("--held-out", choices=RIG, default=None,
+                    help="rv-3d-densify: this camera is never fused and never remembered (held out for a review render from its own pose)")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -831,6 +859,7 @@ def main(argv=None) -> None:
         raise SystemExit("--splat-px needs --far-at-cap")
     clip.splat_px = splat_px_from_args(a)
     clip.bev_densify = bool(a.bev_densify)
+    clip.held_out = a.held_out
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)

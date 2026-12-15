@@ -151,8 +151,18 @@ def test_p3_split_by_clip_no_leak() -> None:
             pass
         else:
             raise AssertionError("a clip in both splits must be refused")
-        # move a train shard under val/: caught
+        # a train-clip shard that sits ONLY under val/ (manifest says train): caught by the manifest check, not only by the cross-split check
         import shutil
+        solo = root / "pairs_solo"
+        (solo / "val").mkdir(parents=True)
+        shutil.copy(pa[0], solo / "val" / Path(pa[0]).name)
+        try:
+            MP.check_split_no_leak(solo, man)
+        except ValueError as e:
+            assert "leak" in str(e) and "manifest" in str(e), e
+        else:
+            raise AssertionError("a train clip under val/ must be caught")
+        # move a train shard under val/: caught
         bad = out / "val" / Path(pa[0]).name
         shutil.copy(pa[0], bad)
         try:

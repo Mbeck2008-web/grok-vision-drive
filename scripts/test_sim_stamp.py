@@ -5,7 +5,9 @@ Stub: a fake clock drives time.time / perf_counter / monotonic / sleep. The sim 
 per-tick rate drawn from U(0.55, 1.0) x a per-advance wobble U(0.95, 1.05) of wall time. Each camera
 read takes 2-10 ms and paints the sim time it saw into the picture; the vehicle poll comes 0.10-0.30 s
 after the camera reads (injected jitter), so wall ticks run ~0.12-0.34 s. Every 7th read of a camera
-re-serves the previous picture (no re-render: the clip015 duplicate-frame pattern).
+re-serves the previous picture (no re-render: the clip015 duplicate-frame pattern). The 0.10-0.30 s work
+gap sits between _poll_cameras and the ego read (outside both windows); the State read takes 4-12 ms with
+the pose sampled in its middle. Helper-thread sleeps do not move the fake clock.
 
 Checks:
 * AC1 flag off is byte-identical to origin/main 4661094 on the same stub (golden sha256 below was
@@ -21,6 +23,7 @@ import json
 import math
 import random
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -41,59 +44,60 @@ STATE_AHEAD_S = 0.667  # State.time = sim + 0.667 (as on the live fake in test_c
 BOUND_S = 0.02
 REPEAT_EVERY = 7
 # sha256 of every deterministic output file of a flag-off stub run on origin/main 4661094 (seed 15, 24 polls).
-# collect.json and ticks.jsonl differ between two base runs (real wall/cpu inside) and are not compared.
+# collect.json and ticks.jsonl carry real wall/cpu time and differ between base runs: not compared.
 GOLDEN: dict[str, str] = {
     'STOP': '6c45cb72a36e63d522aa54ed8adbd7a29a989474f2f77e0458af8800564ef3cb',
     'cameras.json': '79c71ec7072aec99823d476dd070eca511d951ec40e41ea207ae8d35fded58e8',
-    'gt.jsonl': '586c1aafe9dc508c3a63e63dd7fa6612100d9b03b2a9ae6963c83d113d694332',
+    'gt.jsonl': '612a0342e4e3fdf506aeb0ab961ed03d9506b673b795f0533662217568edcd4c',
     'raw/main/000/000000.png': 'cabb72e758156fe1e7a6981955be0f7fa6327cdd874151df90f44165d2376dde',
-    'raw/main/000/000001.png': '853ac5642fd763eafeb554223b98296137a3d060525799b6ab3d23d46e637b10',
-    'raw/main/000/000002.png': '7ee6ecd64df661279f92c5ff51e100bcc8c408d26a65be7dcedd9d633b6e2f0a',
-    'raw/main/000/000003.png': '5581bf1bdc70c33f87604f0798926a4a8f1cd88db5969e14a9b081a82d498d12',
-    'raw/main/000/000004.png': '990eef30c493e4d8b831a2ac049a4e35b4467e4ad443462a7329cf29501286e7',
-    'raw/main/000/000005.png': '61cfdb2ced0038834cc119fbd73283c06329f4bab7dab9f8dda3b6a387eb6c29',
-    'raw/main/000/000006.png': '61cfdb2ced0038834cc119fbd73283c06329f4bab7dab9f8dda3b6a387eb6c29',
-    'raw/main/000/000007.png': '2a67d38f63cfcf7741dea7e4f7208415b15fc7e41048a0964aecefd0a5e7ac97',
-    'raw/main/000/000008.png': 'df47aeae9ca8123b7b4791fea1fe72218c8fdf511df01117cfadeb1673651c8d',
-    'raw/main/000/000009.png': '20de51c0ef3f0771a7b0312486bc96de2aa6f0e0799fda5777b8f1401df29edc',
-    'raw/main/000/000010.png': 'aef4b1efb96acaabf60971dc32bd39adfebb760cb0500d9816a52c575fa82044',
-    'raw/main/000/000011.png': '0c7484eeea812fe18643ab4c3c2ceb48e53c8e28852c88b322404a5ccae6b689',
-    'raw/main/000/000012.png': '334975027d72041335024a6caf0db8ac8bfc85fdf542f6f663b67a7bb4f39e06',
-    'raw/main/000/000013.png': '334975027d72041335024a6caf0db8ac8bfc85fdf542f6f663b67a7bb4f39e06',
-    'raw/main/000/000014.png': '9e1ae4ee8b8bfb3a5c2e36bb9a5c96aae486eb9da6cc2482a43e984e7124c358',
-    'raw/main/000/000015.png': '8ba2269043a08a0c15e1034ef41b353792ce61806d7ce7f7d6e15427f39727d6',
-    'raw/main/000/000016.png': '4726970ddfed8c6ee24e87e8c9ef4dda37a16be354a38635bbc8c48e961bc736',
-    'raw/main/000/000017.png': 'dddc48650fe4cdd60e203f1f4fc2cbe5b36f6e6355472d41b58584b3441d3ca3',
-    'raw/main/000/000018.png': '50bd92f9cc6a4142dc8f423ebe889c5ad535b3e1fe071eb0a6f3aa5b5aee9a4b',
-    'raw/main/000/000019.png': '4378e14d4f56d2f6bcc9613d3a4adf7d4ab4da3b7b77470c71475909fb1d7cf9',
-    'raw/main/000/000020.png': '4378e14d4f56d2f6bcc9613d3a4adf7d4ab4da3b7b77470c71475909fb1d7cf9',
-    'raw/main/000/000021.png': 'ec83c63dd20b6235b7d1271812888108eac1936a5985d19043ed4d56a1ad1d56',
-    'raw/main/000/000022.png': '8caed26da75342136ed80b19b312e0a35ad05c3930956191b02c421940c2ce0d',
-    'raw/main/000/000023.png': 'bfa11ca6bf9a809a89701d89b0049f4d0d5ba9b64074df29af6d333eaafb9363',
-    'raw/pillarL/000/000001.png': 'efc8718d4df83ced5f0865d3d4812f8239a451fdd197cd6aa006900d87b49528',
-    'raw/pillarL/000/000002.png': 'af46c3524f95dc2258d0ce58b3bb7e1b190418eef1849fef67425a77730f796d',
-    'raw/pillarL/000/000003.png': '15a2b277eeac1d3775bbc75c400f8bef63e6cf5e08d91584b1c03c1d89ffd93d',
-    'raw/pillarL/000/000004.png': 'df4a32c2537a99cc86f96daf849b7930455468b3f98a17c5a14237a685b972a4',
-    'raw/pillarL/000/000005.png': '3b5933e80fc12ad46c5f1db506476cf742b289c2db3aedb0d16bf312e439f352',
-    'raw/pillarL/000/000006.png': '3b5933e80fc12ad46c5f1db506476cf742b289c2db3aedb0d16bf312e439f352',
-    'raw/pillarL/000/000007.png': '6da9fdb9710360eb489312f91334dfe4e94a1dea8deb0891e46369dfddcf2c5d',
-    'raw/pillarL/000/000009.png': 'bcfc5b5e1bca66e697681d3e7fbb5137a4d993eeac24ce84d137f1103b4373cd',
-    'raw/pillarL/000/000010.png': 'f69add2230863364afd891f50969e1e0ee7adb174683c8c90858f76e81dfea9b',
-    'raw/pillarL/000/000011.png': '0814e1a0ac35440799293f0b82308073884a1ab25ee6eabd420de94ddbef137a',
-    'raw/pillarL/000/000012.png': 'd43f4c964af74e5f61272bbd6557b222ef1b6ccb7c30e25e06ec26fbb6114e24',
-    'raw/pillarL/000/000013.png': 'd43f4c964af74e5f61272bbd6557b222ef1b6ccb7c30e25e06ec26fbb6114e24',
-    'raw/pillarL/000/000014.png': 'de0283414400486e021dc17593ff83e8e9f50f54dfa23e23d3b93f3f8de69f04',
-    'raw/pillarL/000/000016.png': '43dbf7d7e27a0180fc54cac0f2e48db0f568df94f2c4668b89a9585d3ed34168',
-    'raw/pillarL/000/000017.png': '5ca8f48a36bda7b050b7a5dfa19743c4a7afde36b2d83df3a7fa877a981cad09',
-    'raw/pillarL/000/000018.png': '72e720d12cb4676e5c133e29d0742ee620ae66c289f867fb584b6981ed96a2ff',
-    'raw/pillarL/000/000019.png': '6e5e8187729f996131d2d800f56fe8ac781585bfa9502a0961aa71a1a8b69e2a',
-    'raw/pillarL/000/000020.png': '6e5e8187729f996131d2d800f56fe8ac781585bfa9502a0961aa71a1a8b69e2a',
-    'raw/pillarL/000/000021.png': '52b2720c3b2ba8572f26d62e4725760126d1a69f7dcfaa4f64228ae775392ae2',
-    'raw/pillarL/000/000022.png': '1257791e886643057b73345cabaddc8b311f0defa97ee065e7d37fa05c1076c0',
-    'raw/pillarL/000/000023.png': '09e5d883d08d3f5743aa26cf10e1c6fb58f59b618af309e4fe60bcf2015e4b82',
+    'raw/main/000/000001.png': 'c35c7a98447a2c85869743c3981714ae900030f226e24f1085b0950ce911e435',
+    'raw/main/000/000002.png': 'f69e5f45a8491db4ec082a12f20c7b86f70f39a20ddf3aabb5536a7eebb83e31',
+    'raw/main/000/000003.png': '4f667925a550ca66c849254f2c60b30eeb836bb1796f8674d67addefa20c67ef',
+    'raw/main/000/000004.png': 'd115fc8d25ce01700eaf333cd7dd28ce6d508f28e9bf40f67ae7293c88846e7b',
+    'raw/main/000/000005.png': 'b10c4444d5bc74792a3c0cedf58f1b7f4159ae34dad417f08fc24775f69973bc',
+    'raw/main/000/000006.png': 'b10c4444d5bc74792a3c0cedf58f1b7f4159ae34dad417f08fc24775f69973bc',
+    'raw/main/000/000007.png': '26485fad9d4bd7d310c1d5a7402b262fe17e66eef192bfc5e20a9f169f211c29',
+    'raw/main/000/000008.png': '7d00d47edc9da4ad00e3c8e4dac4b304774e16529f90ce13d7aef641c3d1c941',
+    'raw/main/000/000009.png': '3f548d43fb44750b305e4eb8e4aa28270ebd4abae4567d8fd0d288572c944363',
+    'raw/main/000/000010.png': '46461e0b06678d5b93c3d1abf0df69a56830facc782815599ada284fc7168397',
+    'raw/main/000/000011.png': '39ff786604b0f3621a2eb13fb18210c59a7a30632cb2d09fbc5fa4fb72489a17',
+    'raw/main/000/000012.png': '5d19e5d652e12d265ceb6d3887a3995733cd968915845a9a0a929a87e67842c8',
+    'raw/main/000/000013.png': '5d19e5d652e12d265ceb6d3887a3995733cd968915845a9a0a929a87e67842c8',
+    'raw/main/000/000014.png': '59af6e37382fd4a6b31925c980eb27c4e1f51334e277a93c7765c1683992f037',
+    'raw/main/000/000015.png': 'c7a89365cb306543aae7968900e0bb7505190676ab971441a5764640a6cbd1e0',
+    'raw/main/000/000016.png': 'd0d23a286f9c91b39ee5b77836e633b23fa4fc07492e37755a82496e8cbaeaa1',
+    'raw/main/000/000017.png': '12ca397cc4ee83047a2f4c45ec48296160ef04323119d3333a9e292982e6a074',
+    'raw/main/000/000018.png': 'c2d805560787078e485e7e3636063395f7c7e44ee6fd8538715f97c99cad66f6',
+    'raw/main/000/000019.png': '89205f66c416ec36168274264ee70864280ebb47c291384ca84dc88d35594408',
+    'raw/main/000/000020.png': '89205f66c416ec36168274264ee70864280ebb47c291384ca84dc88d35594408',
+    'raw/main/000/000021.png': 'f567041c624fdfe29de2da5dc674f4319c55cdca015137e9ad36b079a7e0290e',
+    'raw/main/000/000022.png': 'dc03dcbe7ccc5687735fc754739d663ec56b980d6e2c667fbdd59b88eaa38805',
+    'raw/main/000/000023.png': '49e259a7608a7c050d24039871b7a3dbcd640cf31a5a4c6539a2ff551e5c1fa5',
+    'raw/pillarL/000/000001.png': '70612f35aa3375ddc00493597cb898012b8c953b7466180560885006f21adfc2',
+    'raw/pillarL/000/000002.png': '3d5d663b21aa18b9c6827cc99f58ceb6970b7262da8e360fb5e8b687fe71d60b',
+    'raw/pillarL/000/000003.png': '9d3853efceab38154d9a2e3976665f2acdeb4cbc57460d7fd8902976f82920d8',
+    'raw/pillarL/000/000004.png': '77e254194f1105e83c7d740db499a4622fd808a651d77589030b04594d7837fc',
+    'raw/pillarL/000/000005.png': '831c54964a165ed878511f1b52b417da9d5b8b348562ef5e97108b322ac0c3d9',
+    'raw/pillarL/000/000006.png': '831c54964a165ed878511f1b52b417da9d5b8b348562ef5e97108b322ac0c3d9',
+    'raw/pillarL/000/000008.png': '5c0a339022aa3fd6b896623a7da22fc2c72842a4223e28d94302085bdf8b94f9',
+    'raw/pillarL/000/000009.png': '036736e70fc5a498b23f5e89347f28207048d6e76fb386d928d802010ce460cd',
+    'raw/pillarL/000/000010.png': '174f52c16f73f63f2dabfc7a04f64f2f164c0b454251be5cdb6dc4aabeb38b74',
+    'raw/pillarL/000/000011.png': '2e70899f802c7f5a83cd26f8527261855549093c1b6d9b306875330cfb5394c5',
+    'raw/pillarL/000/000012.png': '6e42030ce752eb28f0a069882b67d6fd4f7fb06c6f88f573ca287ab271c1388f',
+    'raw/pillarL/000/000013.png': '6e42030ce752eb28f0a069882b67d6fd4f7fb06c6f88f573ca287ab271c1388f',
+    'raw/pillarL/000/000014.png': '441910a7dc94e98a4d16804108f2ad5f390d4735cf86477ac8798e1ce2c37b0c',
+    'raw/pillarL/000/000015.png': '5d3dcb26e04919a00fef8b9d3b05f1707770a913fa903f16c91bd67d0bcaeb87',
+    'raw/pillarL/000/000016.png': '95b9a2d1a358d70abca7787ea69457917ed9d1415b2eca73657373f8ae6b559f',
+    'raw/pillarL/000/000017.png': '69a72574e7f447ed7d7b4fa32dece75f32804680992b693b589e6bd0cef063b0',
+    'raw/pillarL/000/000018.png': 'b34010c816db1f842241b01d83224f8413430389f602bdd3796ad2aeb95585a1',
+    'raw/pillarL/000/000019.png': '2f49e5bc4702c9b26b0b00680c668f9199411bd0d69b3717ff38659f341f17bd',
+    'raw/pillarL/000/000020.png': '2f49e5bc4702c9b26b0b00680c668f9199411bd0d69b3717ff38659f341f17bd',
+    'raw/pillarL/000/000021.png': 'f0d0f0996708911f319d21e209c41f48c1f73d86bc0fcab275fd1d99cf1d6a72',
+    'raw/pillarL/000/000022.png': 'd979f7d50f623851bae77d4655746f53d8211696a7002524acb99f23651c938d',
+    'raw/pillarL/000/000023.png': '7c794e68437052e8057b4b8fa6b0bf06d69575721179855a28d028ca618d047a',
     'raw_layout.json': '8c0cc5cb1646990f0e43472281289b46333c1e151d59d4f2aa3fc8b2bee9f611',
-    'signals.jsonl': 'f94208dd16c09f105626f6f903028ebcffd29526c188dff422c2c909a32ca8a7',
-    'state.jsonl': '74e8107ac231c1ede808535376277d45e6806e46a6d6f32cdf18765fd637b2cc',
+    'signals.jsonl': '014101108b06bd3a3d0b65be9b80fe53c34c15e82932f78cc7a23d0b83e8222c',
+    'state.jsonl': 'd15fdcb53371eeed4a948cdf07d8c8551fc4ec1913a87d2c771a82a56d75e038',
 }
 
 
@@ -128,7 +132,18 @@ class _Patch:
         time.time = lambda: c.t  # type: ignore[assignment]
         time.perf_counter = lambda: c.t - 4000.0  # type: ignore[assignment]
         time.monotonic = lambda: c.t - 3000.0  # type: ignore[assignment]
-        time.sleep = lambda s=0.0: c.advance(float(s or 0.0))  # type: ignore[assignment]
+        real_sleep = self.saved["sleep"]
+
+        def _sleep(s=0.0):
+            # Only the collector loop's own sleeps move the fake clock; helper threads and library
+            # wait loops (subprocess.wait polls with sleep) must not: their count depends on real timing.
+            caller = sys._getframe(1).f_code.co_filename.replace("\\", "/")
+            if threading.current_thread() is threading.main_thread() and caller.endswith("scripts/collect_scene_lanes.py"):
+                c.advance(float(s or 0.0))
+            else:
+                real_sleep(min(float(s or 0.0), 0.001))
+
+        time.sleep = _sleep  # type: ignore[assignment]
         return self
 
     def __exit__(self, *exc) -> None:
@@ -172,7 +187,7 @@ class _Vehicle(tick._Vehicle):
 
     def poll_sensors(self) -> None:
         c = self.clock
-        c.advance(c.rng.uniform(0.10, 0.30))  # work between the camera reads and the pose read
+        c.advance(c.rng.uniform(0.002, 0.006))  # the State read itself; the pose is sampled mid-read
         if self._last_t is not None:
             c.tick_gaps.append(c.t - self._last_t)
         self._last_t = c.t
@@ -182,11 +197,39 @@ class _Vehicle(tick._Vehicle):
         self.state["pos"] = [0.4, 12.0 + V * s, 0.5]
         self.state["dir"] = [0.0, 1.0, 0.0]
         self.state["vel"] = [0.0, V * c.rate, 0.0]
+        c.advance(c.rng.uniform(0.002, 0.006))
         c.new_tick_rate()
 
 
-def run(extra: list[str], *, seed: int = 15, polls: int = 24, keep_files: bool = False):
-    """One collector run on the stub. Returns (rows, {relpath: bytes-sha256}, {relpath: picture sim}, clock, error)."""
+class _ClockView:
+    def __init__(self, tick_gaps: list[float]) -> None:
+        self.tick_gaps = tick_gaps
+
+
+def run(extra: list[str], *, seed: int = 15, polls: int = 24):
+    """One collector run on the stub, in a fresh interpreter (a second in-process run inherits module state
+    and is not reproducible). Returns (rows, {relpath: sha256}, {relpath: picture sim}, clock view, error, stdout)."""
+    import subprocess
+
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--child", json.dumps({"extra": list(extra), "seed": seed, "polls": polls})]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=str(ROOT))
+    marker = "@@SIMSTAMP@@"
+    line = next((x for x in proc.stdout.splitlines() if x.startswith(marker)), None)
+    if line is None:
+        return [], {}, {}, _ClockView([]), RuntimeError(f"child rc={proc.returncode}: {proc.stderr[-800:]}"), proc.stdout
+    d = json.loads(line[len(marker):])
+    err = None if d["error"] is None else RuntimeError(d["error"])
+    return d["rows"], d["hashes"], d["pictures"], _ClockView(d["tick_gaps"]), err, d["text"]
+
+
+def _child(spec: dict) -> None:
+    rows, hashes, pictures, clock, error, text = _run_inproc(spec["extra"], seed=int(spec["seed"]), polls=int(spec["polls"]))
+    print("@@SIMSTAMP@@" + json.dumps({"rows": rows, "hashes": hashes, "pictures": pictures, "tick_gaps": clock.tick_gaps,
+                                       "error": None if error is None else repr(error), "text": text[-4000:]}))
+
+
+def _run_inproc(extra: list[str], *, seed: int = 15, polls: int = 24):
+    """One collector run on the stub in this process."""
     clock = FakeClock(seed)
     cams = {"main": _Cam(clock, "main"), "pillarL": _Cam(clock, "pillarL")}
     hashes: dict[str, str] = {}
@@ -198,6 +241,12 @@ def run(extra: list[str], *, seed: int = 15, polls: int = 24, keep_files: bool =
         vehicle = _Vehicle(stop_file(out), clock, polls)
         bng = tick._Bng(vehicle)
         orig_cams = collect._attach_cameras
+        orig_poll = collect._poll_cameras
+
+        def _poll_then_work(*a, **k):
+            got = orig_poll(*a, **k)
+            clock.advance(clock.rng.uniform(0.10, 0.30))  # decode/other work between the camera reads and the pose read
+            return got
         import contextlib
         import io
 
@@ -215,6 +264,7 @@ def run(extra: list[str], *, seed: int = 15, polls: int = 24, keep_files: bool =
                 tech.release_tech_beamngpy = lambda *a, **k: None
                 gt_logger.load_road_polys = lambda s: ([tick.RoadPoly("r", [(0.0, 0.0), (0.0, 800.0)], 7.0)], "")
                 collect._attach_cameras = lambda s, v, c: dict(cams)
+                collect._poll_cameras = _poll_then_work
                 with contextlib.redirect_stdout(buf):
                     collect.main(["--minutes", "1", "--data-dir", str(root), "--out", str(out), "--host", "127.0.0.1",
                                   "--port", "1", "--rates", "main=10,pillarL=4"] + list(extra))
@@ -222,6 +272,7 @@ def run(extra: list[str], *, seed: int = 15, polls: int = 24, keep_files: bool =
                 error = exc
             finally:
                 collect._attach_cameras = orig_cams
+                collect._poll_cameras = orig_poll
                 tech.open_tech_beamngpy, tech.widen_socket_timeout, tech.release_tech_beamngpy, gt_logger.load_road_polys = saved
         path = out / "state.jsonl"
         if path.is_file():
@@ -409,6 +460,9 @@ CHECKS = [check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fa
 
 
 def main() -> int:
+    if "--child" in sys.argv:
+        _child(json.loads(sys.argv[sys.argv.index("--child") + 1]))
+        return 0
     if "--golden" in sys.argv:
         golden()
         return 0

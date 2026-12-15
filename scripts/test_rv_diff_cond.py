@@ -205,9 +205,9 @@ def check_bev_alignment() -> None:
     keep = ~hole & ~box
     pts = np.stack([gx[keep], gy[keep], np.zeros(keep.sum())], 1)
     cols = colour(pts[:, 0], pts[:, 1])
-    # a 1.5 m box (non-ground) on its own cells: a top layer only, so the lookup's height there is the top
+    # a 1.0 m box (non-ground) on its own cells: a top layer only, so the lookup's height there is the top
     bx, by = np.meshgrid(np.arange(2.0, 3.0, 0.05) + 0.025, np.arange(12.0, 13.0, 0.05) + 0.025)
-    bpts = np.stack([bx.ravel(), by.ravel(), np.full(bx.size, 1.5)], 1)
+    bpts = np.stack([bx.ravel(), by.ravel(), np.full(bx.size, 1.0)], 1)
     allp = np.concatenate([pts, bpts])
     allc = np.concatenate([cols, np.full((bpts.shape[0], 3), 200, np.uint8)])
     labels = np.concatenate([np.full(len(pts), 2), np.full(len(bpts), 7)])
@@ -217,17 +217,26 @@ def check_bev_alignment() -> None:
     ident = lambda p: np.asarray(p, float)  # noqa: E731  (world == ego origin frame)
     depth, bev = C.conditioning_from_cloud(allp, allc, foot, labels, source, tgt, to_world=ident, to_origin=ident,
                                            ground_ids={2}, dynamic_ids=set())
-    hit = C.pixel_points(np.zeros_like(depth), tgt)  # pure ground hits (independent of the cloud)
+    from dataclasses import replace
+
+    hit = C.pixel_points(np.zeros_like(depth), tgt)  # pure ground hits through the pixel centre (independent of the cloud)
     ok_hit = np.isfinite(hit).all(-1)
-    in_hole = ok_hit & (hit[..., 0] > -0.8) & (hit[..., 0] < 0.8) & (hit[..., 1] > 8.2) & (hit[..., 1] < 10.8)
+    # a pixel is "inside the hole" only when the ground hits of all 4 pixel corners are inside it (a pixel covers ~0.5 m)
+    corners = [C.pixel_points(np.zeros_like(depth), replace(tgt, cx=tgt.cx + sx, cy=tgt.cy + sy))
+               for sx in (-0.5, 0.5) for sy in (-0.5, 0.5)]
+    in_hole = ok_hit.copy()
+    for cp in corners:
+        in_hole &= np.isfinite(cp).all(-1) & (cp[..., 0] > -0.95) & (cp[..., 0] < 0.95) & (cp[..., 1] > 8.05) & (cp[..., 1] < 10.95)
     on_grid = ok_hit & (hit[..., 0] > -5.8) & (hit[..., 0] < 5.8) & (hit[..., 1] > 2.2) & (hit[..., 1] < 19.8)
-    on_box_cells = ok_hit & (hit[..., 0] > 1.8) & (hit[..., 0] < 3.2) & (hit[..., 1] > 11.8) & (hit[..., 1] < 13.2)
     assert in_hole.sum() >= 4, int(in_hole.sum())
-    assert np.all(depth[in_hole] == 0), "hole pixels must have no fused depth"
-    # hole pixels: ground hit -> fill cell or unknown, never another cell's colour; with points: their own cell (+-1 at borders)
-    grid_px = on_grid & ~on_box_cells & (depth > 0)
-    assert grid_px.sum() > 200
+    assert np.all(depth[in_hole] == 0), "pixels whose whole footprint is in the hole must have no fused depth"
+    assert np.all(np.isnan(bev[in_hole, 0])) and np.all(bev[in_hole, 1:4] == 0), "no BEV cell exists there: nothing invented"
     pp = C.pixel_points(depth, tgt)
+    px_, py_ = np.nan_to_num(pp[..., 0], nan=1e9), np.nan_to_num(pp[..., 1], nan=1e9)
+    # pixels whose fused point is >= 0.3 m from every lattice / hole / box edge (a pixel spans up to ~0.5 m of ground)
+    grid_px = on_grid & (depth > 0) & (np.abs(px_) < 5.7) & (py_ > 2.3) & (py_ < 19.7)
+    grid_px &= ~((px_ > -1.3) & (px_ < 1.3) & (py_ > 7.7) & (py_ < 11.3)) & ~((px_ > 1.7) & (px_ < 3.3) & (py_ > 11.7) & (py_ < 13.3))
+    assert grid_px.sum() > 200
     want = colour(pp[..., 0], pp[..., 1]).astype(np.float32)
     got = bev[..., 1:4]
     exact = np.all(got == want, -1)
@@ -238,18 +247,22 @@ def check_bev_alignment() -> None:
     assert ok_n[grid_px].all(), "BEV colour is not the pixel's own cell (or a border neighbour)"
     assert exact[grid_px].mean() > 0.9, exact[grid_px].mean()
     assert np.allclose(bev[grid_px, 0], 0.0), "ground height must be 0 in the ego frame"
-    hv = bev[in_hole, 0]
-    known = np.isfinite(hv)
-    assert known.any(), "the closed 2 m hole must be looked up through ground hits (fill cells)"
-    hw_ = colour(hit[..., 0], hit[..., 1]).astype(np.float32)
-    # fill colour = mean of donors, so it differs from the pattern; it must at least be a fill-cell lookup at height ~0
-    assert np.all(np.abs(hv[known]) <= 0.05)
-    _ = hw_
-    top = on_box_cells & (depth > 0) & np.isfinite(bev[..., 0]) & np.all(bev[..., 1:4] == 200, -1)
-    assert top.any(), "box cells not looked up"
-    assert np.allclose(bev[top, 0], 1.5, atol=1e-5), bev[top, 0]
-    print(f"C5 BEV: {int(grid_px.sum())} ground px ({exact[grid_px].mean():.3f} exact cell), {int(known.sum())}/{int(in_hole.sum())}"
-          f" hole px via ground hit, box top 1.5 m OK")
+    # pixels WITHOUT a fused point: the lookup goes through the ground hit. Full-grid table, depth all 0.
+    fx_, fy_ = gx + 0.0, gy + 0.0
+    full = DZ.densify(np.stack([fx_, fy_, np.zeros(fx_.size)], 1), colour(fx_, fy_), np.full(fx_.size, 0.05),
+                      np.full(fx_.size, 2), np.zeros(fx_.size, np.int64), ground_ids={2}, dynamic_ids=set(), agreement=False)
+    bz = C.sample_bev(np.zeros_like(depth), tgt, C.bev_table(full), cell, to_world=ident, to_origin=ident)
+    gpx = on_grid
+    exact_h = np.all(bz[..., 1:4] == colour(hit[..., 0], hit[..., 1]).astype(np.float32), -1)
+    assert exact_h[gpx].all(), "ground-hit lookup must give the hit cell's colour"
+    assert np.allclose(bz[gpx, 0], 0.0) and np.all(np.isnan(bz[~ok_hit, 0])), "height 0 on the ground, unknown above the horizon"
+    known = gpx
+    on_box = (depth > 0) & (px_ > 2.05) & (px_ < 2.95) & (py_ > 12.05) & (py_ < 12.95)
+    assert on_box.sum() >= 2, int(on_box.sum())
+    assert np.all(np.all(bev[on_box, 1:4] == 200, -1)), "box pixels must look up the box cells"
+    assert np.allclose(bev[on_box, 0], 1.0, atol=1e-5), bev[on_box, 0]
+    print(f"C5 BEV: {int(grid_px.sum())} px with a point ({exact[grid_px].mean():.3f} exact cell), {int(known.sum())} ground-hit px"
+          f" exact, {int(in_hole.sum())} hole px unknown, box top 1.0 m OK")
 
 
 def _synth_clip(root: Path) -> Path:
@@ -286,10 +299,13 @@ def check_held_out(tmp: Path) -> None:
     a2, _ = run()
     for k in a0:
         assert a0[k].tobytes() == a2[k].tobytes(), f"deleting the held-out cam changed {k}"
-    for f in sorted((clip_dir / "raw").glob("narrow_depth/*/*.png")):
+    changed = 0
+    for f in sorted(p for c in ("narrow", "main", "wide", "repeatL", "rear") for p in (clip_dir / "raw").glob(f"{c}_depth/*/*.png")):
+        changed += 1
         d = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
         d[5:9, :] = 2500  # 25 m instead of 40 m
         assert cv2.imwrite(str(f), d)
+    assert changed > 0
     a3, _ = run()
     assert a3["depth"].tobytes() != a0["depth"].tobytes(), "a source cam change must change the export (non-vacuous)"
     # the guard: any held-out file read raises
@@ -327,7 +343,7 @@ def check_cli(tmp: Path) -> None:
     exe = str(ROOT / "scripts" / "rv_diff_cond_export.py")
     base = [py, exe, "--pairs-dir", str(pairs), "--split", str(split), "--clip", f"cA={clip_dir}", "--clip", f"cB={clip_dir}"]
     bad = subprocess.run(base + ["--out", str(tmp / "o0"), "--expected-split-sha", "0" * 64], capture_output=True, text=True)
-    assert bad.returncode == 2, (bad.returncode, bad.stderr[-400:])
+    assert bad.returncode == 2 and "refused: split sha256" in bad.stderr, (bad.returncode, bad.stderr[-400:])
     outs = []
     for k in (1, 2):
         r = subprocess.run(base + ["--out", str(tmp / f"o{k}"), "--expected-split-sha", sha], capture_output=True, text=True)
@@ -347,7 +363,8 @@ def check_cli(tmp: Path) -> None:
     # a pair sitting in a split its clip is not in -> refused
     (pairs / "val" / "cA__pillarL__r00010.npz").write_bytes((pairs / "train" / "cA__pillarL__r00004.npz").read_bytes())
     r = subprocess.run(base + ["--out", str(tmp / "o3"), "--expected-split-sha", sha], capture_output=True, text=True)
-    assert r.returncode == 2, (r.returncode, r.stderr[-400:])
+    assert r.returncode == 2 and "refused: pair" in r.stderr, (r.returncode, r.stderr[-400:])
+    assert not (tmp / "o3" / "manifest.json").exists(), "a refused run must not write a manifest"
     print("C7 CLI: manifest + per-file sha, rerun byte-identical, wrong split sha / misplaced pair refused (exit 2) OK")
 
 

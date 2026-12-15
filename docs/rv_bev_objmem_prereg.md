@@ -135,3 +135,10 @@ A3-3 New O13 pin (same idea, x3 clock, 16.5 s): default render layer-mask sha256
   recorded base reference, tolerance 8. Kept: default == 15 s render, 15 s != 10 s render.
 A3-4 Limits stated: the block-mean pin is a tolerance pin, so a colour-only change that moves every 6 x 8 block mean by <= 8 levels and leaves the layer
   masks unchanged is not caught; layer-mask changes (coverage, memory fill, sky, shadow) are caught exactly. Mutants that change the render are run and logged.
+
+## ADDENDUM 3b (fix round 2, before the round-2 test commit): the pin gets a third part
+The 6 x 8 block-mean pin (tolerance 8) alone let three render mutants survive: brightness +6, a 1 px shift, shadow darkening 0.55 -> 0.40
+(notes/rv-bev-objmem/ff_round2/render_mutants_newpin.log, first run). Added: per-layer mean colour (mean RGB of the decoded buffer over the pixels of
+each of the 5 layer masks, per memory-on frame) within RENDER_PIN_LAYER_TOL = 3.0 levels of the reference recorded from base 938903c (host
+difference measured <= 2.2; those mutants move it by 3.2-4.1). Still no skip. Limit: a colour change smaller than the host spread (e.g. +3
+brightness) can pass; the pin is a tolerance pin, not byte-identity.

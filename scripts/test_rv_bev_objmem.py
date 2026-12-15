@@ -13,15 +13,16 @@ O6 (AC5) deterministic: shuffled point order and reruns give byte-identical boxe
 O7 (AC3) flag OFF byte-identical (default == object_memory=False); ON changes nothing but the 3 appended planes (depth, bev[..., :4], geo equal).
 O8 (AC3) channel geometry: a pixel whose ray crosses the box behind an occluder gets the box confidence; vx / vy in the ego frame
    (shifted and rotated world frame); pixels off the box are 0.
-O9 (AC4) splat/dot render byte-identity for a clip with nothing older than 10 s: default (15 s) render == the same render with a 10 s memory
-   (relative, host-independent); where the host reproduces the sha256 recorded at base 938903c (the box) that absolute pin is asserted as well.
+O9 (AC4) splat/dot render pin for a clip with nothing older than 10 s (prereg addendum 3, host-stable, never skipped): the layer masks
+   (observed / hole / memory / sky / shadow) have the sha256 recorded from base 938903c and the 6 x 8 block means of the decoded RGB buffer are
+   within 8 levels of the recorded base reference (scripts/rv_render_pin_ref.npz); also default (15 s) render == the same render with a 10 s memory.
 O10 (AC isolation) only python/viz/rv_diff_cond.py, the AC1 eval script and this test import rv_obj_memory; render modules import neither
     it nor rv_diff_cond; rv_obj_memory imports numpy / stdlib + the age constant from rv_bev_densify (addendum 2 erratum), nothing else.
 O11 (AC1 measurement validity) the eval's incremental per-cam memories == fresh BevMemory warm-ups (cap 10 and 15, binding clock).
 O12 (addendum 2 A2-1, Skeptic 1) partial view: a stationary car seen whole then half hidden keeps v ~ 0 and stays within 1.5 m for 14.9 s; a car
     moving at 5 m/s that is then only half visible keeps its 5 m/s track (centre within 1.5 m at +3 s). Fails on fd2646d (centroid-jump velocity).
-O13 (A2-6) 10-15 s render regime (O9 spans 5.5 s only): same clip, clock x3 (16.5 s): default render == the 15 s memory render, the 10 s memory render
-    differs (relative); absolute recorded hashes (10 s one == base 938903c default) asserted only where the host reproduces the base sha256.  O14 (A2-3) AC1 tail report on a synthetic per-pair list.
+O13 (A2-6, addendum 3) 10-15 s render regime (O9 spans 5.5 s only): same clip, clock x3 (16.5 s): default render == 15 s memory render, 10 s memory
+    render differs; layer-mask sha256 and block means pinned to the recorded 15 s reference (default) and the base 10 s reference (10 s memory).  O14 (A2-3) AC1 tail report on a synthetic per-pair list.
 """
 from __future__ import annotations
 
@@ -48,9 +49,6 @@ except ImportError:  # pragma: no cover
 
 CAR = 5
 VEH = {5}
-RENDER_HASH_938903C = "66cc778beb9610c7d28ac09894d21635c3c8caf9473b808294325baba441130c"
-RENDER_HASH_X3_CAP15 = "7d4cd405038e6084b74e8f7a651eb7fd5b9f21e5ffe15405da00c67f90e75880"  # O13: default (15 s) render of the x3-clock preview clip
-RENDER_HASH_X3_CAP10 = "fcf79d8b1d25430a382887e88c660cdc0c185d7b069062d5cd63981bdc9a81ae"  # O13: WorldMemory(max_age_s=10.0) render of the same clip == what base 938903c renders by default
 
 
 def _car(cx, cy, L=4.5, W=1.8, H=1.5, step=0.2, yaw=0.0):
@@ -384,53 +382,91 @@ def check_o8_geometry() -> None:
           f"{int(behind.sum())} px behind a wall carry the car OK")
 
 
-_HOST_BASE = {}  # memoised: does this host reproduce the sha256 recorded at base 938903c?
+RENDER_PIN_REF = ROOT / "scripts" / "rv_render_pin_ref.npz"  # committed reference recorded from base 938903c (3.2 KB)
+RENDER_PIN_TILE_TOL = 8  # levels; host difference of the 6 x 8 block means measured <= 7 (box numpy 2.5.4 / cv2 5.0.0 vs CI numpy 2.5.5 / cv2 5.1.0)
+RENDER_PIN_LAYER_TOL = 3.0  # levels; per-layer mean colour: host difference measured <= 2.2, small colour / shift / shadow changes move it by 3.2-4.1
+RENDER_PIN_TILES = (6, 8)
 
 
-def _o9_digests(tmp: Path):
-    """(default-cap render sha256, WorldMemory(max_age_s=10.0) render sha256) of the 5.5 s synthetic preview clip (nothing older than 10 s)."""
+def _render_frames(tmp: Path, tag: str, scale: float, cap, extra_nomem: bool):
+    """(RGB uint8 frames, layer masks [frames, 5, H, W] = observed/hole/memory/sky/shadow of enh.last) of the synthetic preview clip."""
     import rv_far_preview as P
     import test_rv_far_preview as TFP
     from python.viz import rv_far_view as F
 
-    out = []
-    for cap in (None, 10.0):
-        clip = P.Clip(TFP.build_clip(tmp / f"o9_{cap}"))
-        road = P.road_classes(clip.sem)
-        chase = P.make_chase(320, 180)
-        enh = P.make_enhance(clip)
-        if cap is not None:
-            enh.memory = F.WorldMemory(max_age_s=cap)
-        P.warm_memory(clip, enh, 0, 3, "all", road)
-        h = hashlib.sha256()
-        for k in range(3, len(clip.t)):
-            img, _ = P.render_tick(clip, k, chase, None, "all", road, "green", 10.0, enh=enh)
-            h.update(img.tobytes())
+    clip = P.Clip(TFP.build_clip(tmp / tag))
+    clip.t = clip.t * scale
+    road = P.road_classes(clip.sem)
+    chase = P.make_chase(320, 180)
+    enh = P.make_enhance(clip)
+    if cap is not None:
+        enh.memory = F.WorldMemory(max_age_s=cap)
+    P.warm_memory(clip, enh, 0, 3, "all", road)
+    frames, masks = [], []
+    for k in range(3, len(clip.t)):
+        img, _ = P.render_tick(clip, k, chase, None, "all", road, "green", 10.0, enh=enh)
+        frames.append(img.copy())
+        last = enh.last
+        masks.append(np.stack([last["observed"], last["hole"], last["memory"], last["sky"], last["shadow"]]))
+    if extra_nomem:
         img, _ = P.render_tick(clip, 4, chase, None, "all", road, "green", 10.0)
-        h.update(img.tobytes())
-        out.append(h.hexdigest())
-    return out[0], out[1]
+        frames.append(img.copy())
+    return np.stack(frames), np.stack(masks)
 
 
-def _host_matches_base(tmp: Path) -> bool:
-    if "v" not in _HOST_BASE:
-        d15, d10 = _o9_digests(tmp)
-        _HOST_BASE["v"] = (d10 == RENDER_HASH_938903C, d15, d10)
-    return _HOST_BASE["v"][0]
+def _mask_sha(masks: np.ndarray) -> str:
+    return hashlib.sha256(np.packbits(masks.astype(bool)).tobytes()).hexdigest()
+
+
+def _tiles(frames: np.ndarray) -> np.ndarray:
+    n, h, w, c = frames.shape
+    ty, tx = RENDER_PIN_TILES
+    return np.rint(frames.astype(np.float64).reshape(n, ty, h // ty, tx, w // tx, c).mean(axis=(2, 4)))
+
+
+def _layer_means(frames: np.ndarray, masks: np.ndarray) -> np.ndarray:
+    """[memory-on frames, 5 layers, 3] mean RGB of the decoded render buffer over each layer's pixels."""
+    out = np.full((masks.shape[0], 5, 3), np.nan)
+    for i in range(masks.shape[0]):
+        for j in range(5):
+            m = masks[i, j]
+            if m.any():
+                out[i, j] = frames[i][m].astype(np.float64).mean(axis=0)
+    return out
+
+
+def _pin_check(name: str, frames: np.ndarray, masks: np.ndarray, ref_tiles: np.ndarray, ref_mask_sha: str, ref_layer: np.ndarray) -> tuple:
+    """Host-stable render pin: exact layer-mask sha256 + 6 x 8 block means of the decoded RGB buffer within RENDER_PIN_TILE_TOL + per-layer mean
+    colour within RENDER_PIN_LAYER_TOL. Never skipped."""
+    got = _mask_sha(masks)
+    assert got == ref_mask_sha, f"{name}: render layer masks differ from the base 938903c reference ({got[:12]} != {ref_mask_sha[:12]})"
+    t = _tiles(frames)
+    assert t.shape == ref_tiles.shape, f"{name}: frame count / size changed {t.shape} vs {ref_tiles.shape}"
+    d = float(np.abs(t - ref_tiles.astype(np.float64)).max())
+    assert d <= RENDER_PIN_TILE_TOL, f"{name}: render block means differ from the base reference by {d:.1f} levels (> {RENDER_PIN_TILE_TOL})"
+    lm = _layer_means(frames, masks)
+    assert lm.shape == ref_layer.shape, f"{name}: layer mean shape {lm.shape} vs {ref_layer.shape}"
+    dl = float(np.nanmax(np.abs(lm - ref_layer.astype(np.float64))))
+    assert dl <= RENDER_PIN_LAYER_TOL, f"{name}: per-layer mean colour differs from the base reference by {dl:.2f} levels (> {RENDER_PIN_LAYER_TOL})"
+    return d, dl
+
+
+def _pin_ref():
+    assert RENDER_PIN_REF.exists(), f"missing committed render pin reference {RENDER_PIN_REF}"
+    return np.load(RENDER_PIN_REF, allow_pickle=False)
 
 
 def check_o9_render_hash(tmp: Path) -> None:
-    """Render byte-identity for frames with nothing older than 10 s. The gate is RELATIVE (default 15 s memory render == the same code with a
-    10 s memory, the only difference base 938903c -> head in any render module is that constant) because float output differs across hosts
-    (GitHub runner: CI run on fd2646d / e1153e6 failed the absolute pin). Where the host reproduces the sha256 recorded at base 938903c
-    (the box), the absolute pin is asserted too."""
-    d15, d10 = _o9_digests(tmp / "o9d")
-    assert d15 == d10, f"the 15 s default changed a frame that has nothing older than 10 s: {d15} vs {d10}"
-    matches = _host_matches_base(tmp / "o9h")
-    if matches:
-        assert d15 == RENDER_HASH_938903C, d15
-    print(f"O9 render: default 15 s == 10 s memory render on the 5.5 s clip ({d15[:12]}); absolute 938903c pin "
-          f"{'asserted (host reproduces base sha256 ' + RENDER_HASH_938903C[:12] + ')' if matches else 'not asserted: this host renders base differently (' + d10[:12] + ')'} OK")
+    """AC4: frames with nothing older than 10 s render as at base 938903c. Host-stable pin (prereg addendum 3): exact sha256 of the layer masks +
+    6 x 8 block means of the decoded RGB buffer within tolerance 8, against the committed base reference; plus default == 10 s-memory render.
+    No host switch: a mismatch fails on every host."""
+    ref = _pin_ref()
+    f15, m15 = _render_frames(tmp, "o9_def", 1.0, None, True)
+    f10, _ = _render_frames(tmp, "o9_10", 1.0, 10.0, True)
+    assert f15.tobytes() == f10.tobytes(), "the 15 s default changed a frame that has nothing older than 10 s"
+    d, dl = _pin_check("O9", f15, m15, ref["o9_tiles"], str(ref["o9_mask_sha"]), ref["o9_layer_means"])
+    print(f"O9 render pin: {len(f15)} frames, layer-mask sha256 == base 938903c ({str(ref['o9_mask_sha'])[:12]}), 6x8 block means max diff {d:.1f} "
+          f"<= {RENDER_PIN_TILE_TOL}, per-layer mean colour max diff {dl:.2f} <= {RENDER_PIN_LAYER_TOL}, default == 10 s-memory render OK")
 
 
 def check_o12_partial_view(only="abc") -> None:
@@ -520,33 +556,20 @@ def check_o5c_target_only_car(tmp: Path) -> None:
 
 
 def check_o13_render_10_15s(tmp: Path) -> None:
-    import rv_far_preview as P
-    import test_rv_far_preview as TFP
-    from python.viz import rv_far_view as F
-
-    def digest(cap):
-        clip = P.Clip(TFP.build_clip(tmp / f"o13_{cap}"))
-        clip.t = clip.t * 3.0  # 16.5 s span: the 10 s and 15 s caps bind differently at the last ticks
-        road = P.road_classes(clip.sem)
-        chase = P.make_chase(320, 180)
-        enh = P.make_enhance(clip)
-        if cap is not None:
-            enh.memory = F.WorldMemory(max_age_s=cap)
-        P.warm_memory(clip, enh, 0, 3, "all", road)
-        h = hashlib.sha256()
-        for k in range(3, len(clip.t)):
-            img, _ = P.render_tick(clip, k, chase, None, "all", road, "green", 10.0, enh=enh)
-            h.update(img.tobytes())
-        return h.hexdigest()
-
-    d15, d10, dd = digest(15.0), digest(10.0), digest(None)
-    assert dd == d15, "the default memory cap must be the 15 s constant"
-    assert d15 != d10, "vacuous: 10-15 s content must change the render on the x3 clock"
-    pinned = _host_matches_base(tmp / "o9h")  # absolute hashes only where the host reproduces the base sha256 (float output is host-dependent)
-    if pinned:
-        assert d15 == RENDER_HASH_X3_CAP15 and d10 == RENDER_HASH_X3_CAP10, (d15, d10)
-    print(f"O13 render 10-15 s regime (x3 clock): default == 15 s memory render ({d15[:12]}), 10 s memory render ({d10[:12]}) differs; "
-          f"absolute hashes {'asserted' if pinned else 'not asserted on this host'} OK")
+    """10-15 s render regime (O9 spans 5.5 s only): same clip, clock x3 (16.5 s). Host-stable pin (addendum 3): default render layer masks ==
+    recorded 15 s masks, 10 s-memory render layer masks == recorded base (10 s) masks, block means within tolerance 8 of the recorded references;
+    default == 15 s render and 15 s != 10 s render (the 10-15 s content changes the render)."""
+    ref = _pin_ref()
+    fd, md = _render_frames(tmp, "o13_def", 3.0, None, False)
+    f15, _ = _render_frames(tmp, "o13_15", 3.0, 15.0, False)
+    f10, m10 = _render_frames(tmp, "o13_10", 3.0, 10.0, False)
+    assert fd.tobytes() == f15.tobytes(), "the default memory cap must be the 15 s constant"
+    assert fd.tobytes() != f10.tobytes(), "vacuous: 10-15 s content must change the render on the x3 clock"
+    d15, l15 = _pin_check("O13 default", fd, md, ref["o13_tiles_15"], str(ref["o13_mask_sha_15"]), ref["o13_layer_means_15"])
+    d10, l10 = _pin_check("O13 10 s", f10, m10, ref["o13_tiles_base10"], str(ref["o13_mask_sha_base10"]), ref["o13_layer_means_base10"])
+    assert str(ref["o13_mask_sha_15"]) != str(ref["o13_mask_sha_base10"]), "vacuous reference"
+    print(f"O13 render 10-15 s pin (x3 clock): default layer masks == 15 s reference, block diff {d15:.1f}, layer-mean diff {l15:.2f}; 10 s memory masks == base reference, "
+          f"block diff {d10:.1f}, layer-mean diff {l10:.2f}; default == 15 s, 15 s != 10 s OK")
 
 
 def check_o14_tail_report() -> None:

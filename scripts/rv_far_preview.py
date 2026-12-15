@@ -433,6 +433,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
                 stride: int | None = None, budget: int | None = None):
     """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow."""
     t0 = time.time()
+    if F.RENDER_STAGE_TIMERS is not None:  # rv-render-speed: per-stage render_splats seconds of this tick (opt-in, report only)
+        F.RENDER_STAGE_TIMERS.clear()
     cache = {} if enh is not None and enh.retex else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
@@ -535,6 +537,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
          f"ribbon = recorded future ego path (next {RIBBON_HORIZON_S:g} s), not a planner   playback x{playback:.1f}{fill_line}"],
     )
     m["render_s"] = round(time.time() - t0, 2)
+    if F.RENDER_STAGE_TIMERS is not None:
+        m["render_stage_s"] = {k: round(v, 4) for k, v in F.RENDER_STAGE_TIMERS.items()}
     return img, m
 
 

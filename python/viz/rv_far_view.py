@@ -24,6 +24,7 @@ view_select placeholder until a depth head exists).
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -38,6 +39,18 @@ RV_FAR_MAX_SPLAT_RADIUS_PX: int = 8
 # Surface-following splat footprint is capped at this multiple of the pixel's lateral footprint
 # (d / f): enough to close grazing-angle road gaps without turning foliage edges into big blocks.
 RV_FAR_FOOT_MAX_STRETCH: float = 6.0
+# rv-render-speed: per-stage wall timers of render_splats, OFF by default (None: no timer runs; output is identical either way).
+# Set it to a dict to accumulate {stage: seconds} over calls; the caller reads and resets it (render report).
+RENDER_STAGE_TIMERS: dict | None = None
+
+
+def _lap(tm: dict | None, stage: str, t0: float) -> float:
+    """Add the time since t0 to tm[stage] and return now; a no-op returning 0.0 when timers are off (tm is None)."""
+    if tm is None:
+        return 0.0
+    t1 = time.perf_counter()
+    tm[stage] = tm.get(stage, 0.0) + (t1 - t0)
+    return t1
 
 # GVD ice-blue (stage.py ICE_HI is BGR (248, 238, 214) -> RGB (214, 238, 248)).
 ICE_EDGE_RGB: tuple[int, int, int] = (214, 238, 248)
@@ -316,6 +329,8 @@ def render_splats(
     Splat size covers the source pixel's footprint (``foot_m``) at its chase depth. The only depth
     test is in front of the near plane and inside the (unbounded) far plane.
     """
+    tm = RENDER_STAGE_TIMERS
+    t = time.perf_counter() if tm is not None else 0.0
     h, w = int(chase.height), int(chase.width)
     out_rgb = np.empty((h, w, 3), np.uint8)
     out_rgb[:] = np.asarray(UNKNOWN_RGB, np.uint8)
@@ -323,6 +338,7 @@ def render_splats(
     out_obs = np.zeros((h, w), bool)
     out_lab = np.full((h, w), -1, np.int32) if labels is not None else None
     out_hgt = np.zeros((h, w), np.float32)
+    t = _lap(tm, "alloc", t)
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     n0 = p.shape[0]
     if n0 == 0:
@@ -345,6 +361,7 @@ def render_splats(
         return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0, out_hgt)
     size = chase.fy * foot[idx] / zc
     rad = np.clip(np.floor(size * 0.5 + 0.25), 0, int(max_radius_px)).astype(np.int64)
+    t = _lap(tm, "project", t)
     ys_l, xs_l, zs_l, src_l = [], [], [], []
     for r in np.unique(rad):
         sel = np.nonzero(rad == r)[0]
@@ -360,10 +377,13 @@ def render_splats(
     xs = np.concatenate(xs_l)
     zs = np.concatenate(zs_l)
     src = np.concatenate(src_l)
+    t = _lap(tm, "expand", t)
     keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
     ys, xs, zs, src = ys[keep], xs[keep], zs[keep], src[keep]
+    t = _lap(tm, "clip", t)
     order = np.lexsort((src, -zs))  # farthest first, nearest written last
     ys, xs, zs, src = ys[order], xs[order], zs[order], src[order]
+    t = _lap(tm, "sort", t)
     ci = idx[src]
     out_rgb[ys, xs] = np.asarray(cols, np.uint8).reshape(-1, 3)[ci]
     out_depth[ys, xs] = zs.astype(np.float32)
@@ -371,6 +391,7 @@ def render_splats(
     if out_lab is not None:
         out_lab[ys, xs] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
     out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
+    _lap(tm, "write", t)
     return SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size), out_hgt)
 
 

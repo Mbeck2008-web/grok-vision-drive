@@ -315,12 +315,14 @@ def build_pool(frames: dict, slots: list, cams=None) -> dict:
     return pool
 
 
-def judged(pool: dict, plan: dict) -> tuple:
+def judged(pool: dict, plan: dict, views: tuple | None = None) -> tuple:
     """(ok, reason). Breaker prereg s5: >= 10 effective blocks AND >= 15 pillarL AND >= 35 main frames with non-empty S, else NOT JUDGED."""
     why = []
     if plan["eff_blocks"] < MIN_EFF_BLOCKS:
         why.append(f"only {plan['eff_blocks']} effective blocks (< {MIN_EFF_BLOCKS})")
     for c, m in MIN_FRAMES.items():
+        if views is not None and c not in views:
+            continue  # a per-view secondary needs only its own view's frames
         if pool.get("n_" + c, 0) < m:
             why.append(f"only {pool.get('n_' + c, 0)} {c} frames with non-empty S (< {m})")
     return (not why, "; ".join(why))

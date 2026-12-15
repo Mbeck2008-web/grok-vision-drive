@@ -281,6 +281,9 @@ def main() -> None:
     assert C.assess({**base, "n_pillarL": 14}, cand(0.7), plan, quiet)["status"] == "not-judged"
     assert C.assess({**base, "n_main": 34}, cand(0.7), plan, quiet)["status"] == "not-judged"
     assert C.assess({**base, "n_pillarL": 15, "n_main": 35}, cand(0.7), plan, quiet)["status"] == "eligible"
+    ok_plan = {"eff_blocks": 12}
+    assert C.judged({"n_pillarL": 0, "n_main": 40}, ok_plan, ("main",))[0] and not C.judged({"n_pillarL": 0, "n_main": 34}, ok_plan, ("main",))[0]
+    assert C.judged({"n_pillarL": 15, "n_main": 0}, ok_plan, ("pillarL",))[0] and not C.judged({"n_pillarL": 0, "n_main": 40}, ok_plan)[0]  # pooled still needs both
     assert "NOT JUDGED" in C.assess({**base, "n_main": 34}, cand(0.7), plan, quiet)["reason"]
     # winner: best two by E; if the paired CI of their difference includes 0 the simpler wins (A' < B < B+A' < C)
     order = ["A'", "B", "B+A'", "C"]

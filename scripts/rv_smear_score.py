@@ -54,8 +54,8 @@ def _pool_from_json(j: dict) -> dict:
     return {k: (np.asarray(v, np.float64) if k in ("edge_num", "ssim_num", "hole_num", "den_S", "den_G") else v) for k, v in j.items()}
 
 
-def _scope_stats(pool: dict, plan: dict) -> dict:
-    ok, why = C.judged(pool, plan)
+def _scope_stats(pool: dict, plan: dict, views: tuple | None = None) -> dict:
+    ok, why = C.judged(pool, plan, views)
     return {"edge": C.stat_ci(pool, "edge", plan), "ssim": C.stat_ci(pool, "ssim", plan), "hole": C.stat_ci(pool, "hole", plan),
             "n_slots": plan["n_slots"], "block_slots": plan["L"], "eff_blocks": plan["eff_blocks"], "judged": ok, "not_judged_reason": None if ok else why}
 
@@ -129,7 +129,7 @@ def cmd_score(a) -> int:
             tm = [times[t] for t in sl]
             pool = C.build_pool(frames[row], sl, cams)
             pools[name] = _pool_json(pool, sl, tm)
-            summ[name] = _scope_stats(pool, plan if name == "pooled" else C.make_plan(tm))
+            summ[name] = _scope_stats(pool, plan if name == "pooled" else C.make_plan(tm), None if name == "pooled" else (name,))
         diag = {}
         for k in DIAG:
             vals = [f[k] for c in renders for f in frames[row][c].values() if f.get(k) is not None]

@@ -98,3 +98,18 @@ at start and end of each run. Only timed when the 1-min load <= 6; the observed 
 Fuzz/edge cases: empty cloud, all ground, all edge, NaN depth, single point, zero and huge footprints, points behind the camera.
 Evidence: minimal counterexamples before the fix, property list after, mutation testing on the new code (killed / survived, every
 survivor argued in a file).
+
+
+## Amendment 1 (Breaker, 2026-12-15 ~12:30 CT, before any candidate is measured; no metric, bar or frozen value changed)
+- Code landed after the prereg commit: python/viz/rv_smear.py (adjust_foot, depth_edge_mask), scripts/rv_far_preview.py flags
+  --smear-cap-px N / --smear-edge shrink (default off), gather(..., edge_out=[]). Harness interface for the scorer (Redesigner):
+  cloud, _ = P.gather(clip, i, "all", road, edge_out=eo); out, _, _ = P.bev_densify_cloud(clip, i, cloud, None);
+  e = concat(eo[0], zeros(appended)); foot = RS.adjust_foot(out.pts, out.foot, out.labels, cam, cap_px=5|None,
+  ground_ids=P.bev_ids(clip)[0], edge=e|None); then F.render_splats(out.pts, out.cols, foot, cam). Same as render_tick.
+- Scope finding: Michael's example still (skeptic/rv-splats-rss_d2ec4da/ex/out_head_t160) is the --far-at-cap path (its per-tick metrics
+  equal my far_62363f0 run: px_observed 297486, px_hole 10633). The far path draws elevated points < FAR_FOOT_BEYOND_M with
+  rv_far_depth.render_gap_rects, which ignores the footprint, so A'/B can't cap it without editing rv_far_depth.py (shared with the
+  rv-splats stack). On this head the flags refuse --far-at-cap (ValueError / SystemExit). The scored render (section 2, default
+  render_splats path) is unchanged. GVD to rule whether the far path gets its own change; until then a winner here does NOT fix that still.
+- Edge-B scope: appended memory / fill points (bev_densify) have no source grid, so B never shrinks them; A' does cap them when off-ground.
+

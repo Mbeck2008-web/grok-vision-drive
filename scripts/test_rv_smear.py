@@ -374,6 +374,30 @@ def prop_far_strips_clipped() -> None:
     print("S14 strip property:", stats)
 
 
+def check_render_far_refuses_splat_px_smear() -> None:
+    """S15 (Skeptic N1): render_far itself refuses splat_px together with any smear tuple (A', B, B+A') with ValueError, before drawing;
+    splat_px alone and smear alone still render."""
+    from python.viz import rv_far_depth as RFD
+    RFD_, pts, cols, foot, nb, chase = _wall_fixture(True)
+    n = pts.shape[0]
+    lab = np.full(n, 12, np.int32)
+    adj = RS.adjust_foot(pts, foot, lab, chase, cap_px=5, ground_ids=(), edge=None)
+    tuples = {"A'": (adj, RS.cap_radius(5), np.ones(n, bool), None),
+              "B": (foot, None, None, np.ones(n, bool)),
+              "B+A'": (adj, RS.cap_radius(5), np.ones(n, bool), np.ones(n, bool))}
+    for name, sm in tuples.items():
+        for kw in ({}, {"neighbours": nb}):
+            try:
+                RFD.render_far(pts, cols, foot, chase, labels=lab, splat_px=4.0, smear=sm, **kw)
+            except ValueError as e:
+                assert "splat_px" in str(e), ("render_far refusal message", name, str(e))
+            else:
+                raise AssertionError(("render_far accepted splat_px together with smear", name, sorted(kw)))
+    a = RFD.render_far(pts, cols, foot, chase, labels=lab, splat_px=4.0)
+    b = RFD.render_far(pts, cols, foot, chase, labels=lab, smear=tuples["A'"])
+    assert a.rgb.shape == b.rgb.shape
+
+
 def check_far_preview_gap_rects() -> None:
     """S12 render_far wiring: the smear tuple reaches render_gap_rects (spy), and A'/B change the gap-rectangle output on the wall."""
     RFD, pts, cols, foot, nb, chase = _wall_fixture(True)
@@ -717,6 +741,7 @@ def main() -> None:
     check_far_preview_gap_rects()
     check_far_soft_strips()
     prop_far_strips_clipped()
+    check_render_far_refuses_splat_px_smear()
     print("fixed property cases OK")
     check_synthetic_clip()
     if cv2 is not None:

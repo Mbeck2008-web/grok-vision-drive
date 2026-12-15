@@ -883,6 +883,8 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     rv-splats ``splat_px`` (default None = the path above, unchanged): every opaque point is drawn by ``render_round_splats`` with that
     minimum diameter (the gap rectangles and the disocclusion bridge are not used); faded points, sky inpaint as above.
 
+    splat_px together with smear raises ValueError (Skeptic N1): the refusal lives at this choke point, not only in the CLI.
+
     rv-smear smear (default None = unchanged): (foot_adj, cap_r | None, cap_mask | None, dot_mask | None). The square splats
     (opaque, round and faded layers) use the adjusted footprints foot_adj (rv_smear.adjust_foot); the gap rectangles get
     (cap_r, cap_mask, dot_mask). Connectivity still reads the unadjusted footprint."""
@@ -890,6 +892,9 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
     foot = np.asarray(foot, np.float64)
     foot0 = foot
+    if splat_px is not None and smear is not None:
+        raise ValueError("rv-smear (smear=...) cannot be combined with rv-splats splat_px: round splats use diameter "
+                         "max(splat_px, footprint), so the A'/B footprint limits do not bound the drawn splat")
     if smear is not None:  # rv-smear (opt-in)
         foot = np.asarray(smear[0], np.float64)
     zc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2] if len(pts) else np.zeros(0)

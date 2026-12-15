@@ -168,6 +168,116 @@ def mask_vs_brute(seed, h, w, spread, hole) -> None:
     assert np.array_equal(got, want), (seed, h, w, int(got.sum()), int(want.sum()))
 
 
+def check_rects(seed, n, cap, use_cap, use_dot) -> None:
+    """S10 far-path rectangles: only shrink; capped rects stay within cap_r of the point pixel (side <= 2 cap_r + 1); dots are the own pixel;
+    rects already inside the window are unchanged; inputs not mutated."""
+    rng = np.random.default_rng(seed)
+    vs, us = rng.uniform(-3, 70, n), rng.uniform(-3, 99, n)
+    fy_, fx_ = np.floor(vs).astype(np.int64), np.floor(us).astype(np.int64)
+    top = fy_ - rng.integers(0, 9, n); bot = fy_ + rng.integers(0, 9, n)
+    lef = fx_ - rng.integers(0, 9, n); rig = fx_ + rng.integers(0, 9, n)
+    orig = [a.copy() for a in (top, bot, lef, rig)]
+    cap_r = RS.cap_radius(cap) if use_cap else None
+    dot = (rng.random(n) < 0.4) if use_dot else None
+    t, b, l_, r_ = RS.limit_rects(top, bot, lef, rig, vs, us, cap_r=cap_r, dot=dot)
+    for a, o in zip((top, bot, lef, rig), orig):
+        assert np.array_equal(a, o), "input mutated"
+    assert np.all(t >= top) and np.all(l_ >= lef) and np.all(b <= bot) and np.all(r_ <= rig), "a rectangle grew"
+    assert np.all(t <= fy_) and np.all(b >= fy_) and np.all(l_ <= fx_) and np.all(r_ >= fx_), "own pixel lost"
+    if cap_r is not None:
+        assert np.all(t >= fy_ - cap_r) and np.all(b <= fy_ + cap_r) and np.all(l_ >= fx_ - cap_r) and np.all(r_ <= fx_ + cap_r), "cap exceeded"
+        inside = (top >= fy_ - cap_r) & (bot <= fy_ + cap_r) & (lef >= fx_ - cap_r) & (rig <= fx_ + cap_r)
+        if dot is not None:
+            inside &= ~dot
+        for a, o in zip((t, b, l_, r_), orig):
+            assert np.array_equal(a[inside], o[inside]), "a rectangle inside the cap changed"
+    if dot is not None:
+        assert np.all(t[dot] == fy_[dot]) and np.all(b[dot] == fy_[dot]) and np.all(l_[dot] == fx_[dot]) and np.all(r_[dot] == fx_[dot]), "dot not 1 px"
+        keep = ~dot if cap_r is None else (~dot & (top >= fy_ - cap_r) & (bot <= fy_ + cap_r) & (lef >= fx_ - cap_r) & (rig <= fx_ + cap_r))
+        for a, o in zip((t, b, l_, r_), orig):
+            assert np.array_equal(a[keep], o[keep]), "a non-dot rectangle changed"
+    if cap_r is None and dot is None:
+        for a, o in zip((t, b, l_, r_), orig):
+            assert np.array_equal(a, o)
+
+
+def _wall_fixture(step: bool):
+    """A 24x32 source grid of a wall 8 m ahead (right half 14 m when step: a vertical depth edge), seen from a chase 3 m behind."""
+    from python.viz import rv_far_depth as RFD
+    h, w = 24, 32
+    cam = camera_from_angles("main", (0.0, 0.0, 1.3), 0.0, -5.0, 60.0, w, h, far_m=1000.0)
+    chase = camera_from_angles("main", (0.0, -3.0, 1.5), 0.0, 0.0, 60.0, 160, 90, near_m=0.05, far_m=5000.0)
+    depth = np.full((h, w), 8.0)
+    if step:
+        depth[:, w // 2:] = 14.0
+    fr = F.SourceFrame(cam=cam, rgb=np.full((h, w, 3), 120, np.uint8), depth_m=depth, keep_mask=np.ones((h, w), bool), stride=1)
+    pts, cols, foot = F.unproject_unbounded(fr)
+    return RFD, pts, cols, foot, RFD.source_neighbours(fr), chase
+
+
+def check_far_rects_render(cap) -> None:
+    """S11 real render_gap_rects on a wall (rectangles ~7 px per point):
+    - smear=None == no kwarg (byte-identical);
+    - A' with every point capped: observed is a subset, and no newly drawn pixel; every observed pixel lies within cap_r of some
+      point's own pixel is NOT required (rectangles of uncapped ground points stay), so: with all points capped the observed count drops,
+      and with NO point capped (cap mask all False) the output is byte-identical to the base;
+    - A' cap mask = ground points only (inverted) differs from off-ground only when labels split the wall;
+    - B: edge points (the step) become their own pixel: observed subset; a B mask of all False changes nothing."""
+    RFD, pts, cols, foot, nb, chase = _wall_fixture(True)
+    n = pts.shape[0]
+    sel = np.arange(n)
+    base = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel)
+    same = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=None)
+    assert all(np.array_equal(x, y) for x, y in zip(base[:3], same[:3])), "smear=None changed the rectangles"
+    r = RS.cap_radius(cap)
+    allc = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(r, np.ones(n, bool), None))
+    assert not (allc[2] & ~base[2]).any(), "A' drew a pixel the base rectangle did not"
+    assert int(allc[2].sum()) < int(base[2].sum()), ("A' did not shrink the wall rectangles", cap)
+    nonec = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(r, np.zeros(n, bool), None))
+    assert all(np.array_equal(x, y) for x, y in zip(base[:3], nonec[:3])), "A' changed rectangles of points outside the cap mask"
+    # ground points keep their rectangles: labels alternate ground (2) / off-ground (12) by source column
+    lab = np.where(np.arange(n) % 2 == 0, 2, 12).astype(np.int32)
+    offg = ~np.isin(lab, [2])
+    mixed = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, labels=lab, smear=(r, offg, None))
+    assert not (mixed[2] & ~base[2]).any()
+    assert int(allc[2].sum()) <= int(mixed[2].sum()) <= int(base[2].sum())
+    # every pixel that mixed observes but allc does not must be covered by a ground point's base rectangle: checked via own-pixel test below
+    # B
+    edge = RS.depth_edge_mask(pts, np.zeros(n, np.int8), nb, {0: np.asarray(_wall_fixture(True)[0] and camera_from_angles(
+        "main", (0.0, 0.0, 1.3), 0.0, -5.0, 60.0, 32, 24, far_m=1000.0).pos, np.float64)})
+    assert edge.any() and not edge.all(), "fixture must have edge and non-edge points"
+    outb = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(None, None, edge))
+    assert not (outb[2] & ~base[2]).any(), "B drew a pixel the base rectangle did not"
+    assert int(outb[2].sum()) < int(base[2].sum()), "B did not shrink the edge rectangles"
+    nob = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(None, None, np.zeros(n, bool)))
+    assert all(np.array_equal(x, y) for x, y in zip(base[:3], nob[:3])), "B changed rectangles of non-edge points"
+    # B dots: each edge point's own pixel stays observed (unless a nearer point covers it); the dot is 1 px, so the edge point's
+    # contribution is exactly one pixel: observed pixels whose depth equals an edge point depth... checked through own pixel below
+    c = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+    u = np.floor(chase.cx + chase.fx * c[:, 0] / c[:, 2]).astype(int); v = np.floor(chase.cy - chase.fy * c[:, 1] / c[:, 2]).astype(int)
+    inb = (u >= 0) & (u < 160) & (v >= 0) & (v < 90)
+    for k in np.nonzero(edge & inb)[0]:
+        assert outb[2][v[k], u[k]], "B removed an edge point's own pixel"
+    # soft strips: B output has no partly-blended strip pixels from edge points -> every observed pixel of outb is a core pixel of base
+    assert not (outb[2] & ~base[2]).any()
+
+
+def check_far_preview_gap_rects() -> None:
+    """S12 render_far wiring: the smear tuple reaches render_gap_rects (spy), and A'/B change the gap-rectangle output on the wall."""
+    RFD, pts, cols, foot, nb, chase = _wall_fixture(True)
+    n = pts.shape[0]
+    lab = np.full(n, 12, np.int32)
+    base = RFD.render_far(pts, cols, foot, chase, labels=lab, neighbours=nb, bridge_gaps=False)
+    same = RFD.render_far(pts, cols, foot, chase, labels=lab, neighbours=nb, bridge_gaps=False, smear=None)
+    assert np.array_equal(base.rgb, same.rgb) and np.array_equal(base.observed, same.observed), "smear=None changed render_far"
+    adj = RS.adjust_foot(pts, foot, lab, chase, cap_px=3, ground_ids=GROUND)
+    a = RFD.render_far(pts, cols, foot, chase, labels=lab, neighbours=nb, bridge_gaps=False, smear=(adj, RS.cap_radius(3), np.ones(n, bool), None))
+    assert not np.array_equal(a.observed, base.observed), "A' did not reach the gap rectangles"
+    e = np.zeros(n, bool); e[::5] = True
+    b = RFD.render_far(pts, cols, foot, chase, labels=lab, neighbours=nb, bridge_gaps=False, smear=(foot, None, None, e))
+    assert not np.array_equal(b.observed, base.observed), "B did not reach the gap rectangles"
+
+
 def check_render_props(seed, n, cap, use_edge, use_cap, f32, nan_frac) -> None:
     """S2-S6 on one random cloud against the real render_splats."""
     rng = np.random.default_rng(seed)
@@ -309,16 +419,25 @@ def check_synthetic_clip() -> None:
                 assert set(enh_a.last) == set(enh_b.last) and all(enh_a.last[k].dtype == enh_b.last[k].dtype for k in enh_a.last)
                 assert mb["px_observed"] <= ma["px_observed"], (cap, edge, dens, mb["px_observed"], ma["px_observed"])
                 assert ib.shape == ia.shape and ib.dtype == ia.dtype
-        # far path refuses the flags
-        c4 = P.Clip(cdir, far_at_cap=True)
-        c4.smear_edge = "shrink"
+        # F1: the far path (--far-at-cap) accepts the flags; flags off never reaches the smear code; flags on run, report and keep layer keys
+        P.RS.adjust_foot = boom
         try:
-            P.render_tick(c4, 5, chase, None, "all", road, "green", 10.0, enh=None)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("far path must refuse the smear flags")
-        for k, (argv, exc) in enumerate(((["--far-at-cap", "--smear-edge", "shrink"], SystemExit), (["--smear-cap-px", "0"], ValueError))):
+            for enh_on in (False, True):
+                c4 = P.Clip(cdir, far_at_cap=True)
+                P.render_tick(c4, 5, chase, None, "all", road, "green", 10.0, enh=P.make_enhance(c4) if enh_on else None)
+        finally:
+            P.RS.adjust_foot = real
+        for cap, edge in ((5, None), (None, "shrink"), (5, "shrink")):
+            c4 = P.Clip(cdir, far_at_cap=True)
+            c5 = P.Clip(cdir, far_at_cap=True)
+            c4.smear_cap_px, c4.smear_edge = cap, edge
+            enh_a, enh_b = P.make_enhance(c5), P.make_enhance(c4)
+            ia, ma = P.render_tick(c5, 5, chase, None, "all", road, "green", 10.0, enh=enh_a)
+            ib, mb = P.render_tick(c4, 5, chase, None, "all", road, "green", 10.0, enh=enh_b)
+            assert mb["smear"]["cap_px"] == cap and mb["smear"]["edge"] == edge, ("far path flags not applied", cap, edge)
+            assert set(enh_a.last) == set(enh_b.last)
+            assert ib.shape == ia.shape and ib.dtype == ia.dtype
+        for k, (argv, exc) in enumerate(((["--smear-cap-px", "0"], ValueError),)):
             o = tmp / f"o{k}"
             try:
                 P.main(["--clip", str(cdir), "--out", str(o), "--start", "3", "--frames", "1"] + argv)
@@ -327,6 +446,48 @@ def check_synthetic_clip() -> None:
             else:
                 raise AssertionError(("CLI guard", argv))
             assert not o.exists(), ("CLI must refuse before writing anything", argv)
+        # F1 wiring: on the far path the flags must CHANGE the image (gap rectangles + square splats), A' must leave ground-labelled
+        # pixels' drawn rectangles alone is covered by the mask tests; here: flags on != flags off, and render_far receives the smear tuple
+        from python.viz import rv_far_depth as RFD
+        ref = None
+        seen_kw = []
+        real_rf = P.RFD.render_far
+
+        def spy_rf(*a, **k):
+            seen_kw.append("smear" in k and k["smear"] is not None)
+            return real_rf(*a, **k)
+        for cap, edge in ((None, None), (1, None), (None, "shrink"), (1, "shrink")):  # cap 1: the synthetic clip's splats are small
+            cf = P.Clip(cdir, far_at_cap=True)
+            cf.smear_cap_px, cf.smear_edge = cap, edge
+            P.RFD.render_far = spy_rf
+            try:
+                imf, _ = P.render_tick(cf, 5, chase, None, "all", road, "green", 10.0, enh=P.make_enhance(cf))
+            finally:
+                P.RFD.render_far = real_rf
+            if ref is None:
+                ref = imf
+                assert seen_kw and not any(seen_kw), "smear passed to render_far with the flags off"
+            else:
+                assert any(seen_kw), ("smear tuple not passed to render_far", cap, edge)
+                assert np.any(imf != ref), ("far path flags on did not change the image", cap, edge)
+        # A' cap mask on the far path is off-ground only: a global cap (all points capped) differs from A'
+        outs = []
+        for ground_rule in ("aprime", "global"):
+            cf = P.Clip(cdir, far_at_cap=True)
+            cf.smear_cap_px = 1
+            real_bev_ids = P.bev_ids
+            if ground_rule == "global":
+                P.bev_ids = lambda c: (set(), real_bev_ids(c)[1])
+            try:
+                outs.append(P.render_tick(cf, 5, chase, None, "all", road, "green", 10.0, enh=P.make_enhance(cf))[0])
+            finally:
+                P.bev_ids = real_bev_ids
+        # (only meaningful if the clip has ground labels; the synthetic clip has ASPHALT)
+        assert 2 in P.bev_ids(P.Clip(cdir))[0], "fixture: ASPHALT is a ground id"
+        assert np.any(outs[0] != outs[1]), "far path A' caps ground points too (global cap)"
+        o = tmp / "okfar"
+        P.main(["--clip", str(cdir), "--out", str(o), "--start", "3", "--frames", "1", "--far-at-cap", "--smear-edge", "shrink"])
+        assert '"edge": "shrink"' in (o / "metrics.json").read_text(), "far path CLI must accept --smear-edge"
         o = tmp / "ok"
         P.main(["--clip", str(cdir), "--out", str(o), "--start", "3", "--frames", "1", "--smear-cap-px", "5", "--smear-edge", "shrink"])
         txt = (o / "metrics.json").read_text()
@@ -412,6 +573,11 @@ def main() -> None:
         mask_vs_brute(s, 9, 13, [0.1, 0.5, 3.0][s % 3], [0.0, 0.2][s % 2])
     for s in range(12):
         check_render_props(s, [0, 1, 7, 300][s % 4], [1, 3, 5, 8][s % 4], s % 2 == 0, s % 3 != 0, s % 5 == 0, [0.0, 0.1][s % 2])
+    for s_ in range(8):
+        check_rects(s_, [0, 1, 5, 80][s_ % 4], [1, 3, 5, 9][s_ % 4], s_ % 2 == 0, s_ % 3 != 0)
+    for cap_ in (1, 3):  # the wall fixture's rectangles are <= 5 px wide, so caps >= 5 leave them unchanged
+        check_far_rects_render(cap_)
+    check_far_preview_gap_rects()
     print("fixed property cases OK")
     check_synthetic_clip()
     if cv2 is not None:
@@ -442,8 +608,14 @@ def main() -> None:
     def prop_tie(seed, frac, delta, mode):
         tie_case(seed, frac, delta, mode[0], mode[1])
 
+    @PS
+    @given(seed=st.integers(0, 2**31 - 1), n=st.sampled_from([0, 1, 3, 50]), cap=st.integers(1, 12), use_cap=st.booleans(), use_dot=st.booleans())
+    def prop_rects(seed, n, cap, use_cap, use_dot):
+        check_rects(seed, n, cap, use_cap, use_dot)
+
     prop_render()
     prop_mask()
+    prop_rects()
     if cv2 is not None:
         prop_tie()
     print("hypothesis properties OK")

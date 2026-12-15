@@ -86,3 +86,23 @@ def adjust_foot(pts: np.ndarray, foot: np.ndarray, labels: np.ndarray | None, ch
         m = off & front
         out[m] = np.minimum(out[m], (2 * r + 1) * zc[m] / fy)  # size <= 2r + 1 -> radius floor(<= r + 0.75) = r
     return out.astype(f0.dtype, copy=False).reshape(f0.shape)
+
+
+def limit_rects(top, bot, lef, rig, vs, us, *, cap_r: int | None = None, dot: np.ndarray | None = None):
+    """rv-smear on the far path (render_gap_rects core rectangles, inclusive integer bounds, one row per selected point).
+
+    cap_r: A' radius (cap_radius(cap_px)); an off-ground rectangle never reaches farther than cap_r px from the point's own pixel
+           (floor(v), floor(u)), so its side is <= 2 * cap_r + 1 <= cap_px. Rectangles already inside stay as they are.
+    dot:   B mask; a depth-edge point is drawn as its own pixel only.
+    Only shrinks: top / lef never decrease, bot / rig never increase. Returns new arrays."""
+    top, bot, lef, rig = (np.asarray(a, np.int64).copy() for a in (top, bot, lef, rig))
+    fy_, fx_ = np.floor(vs).astype(np.int64), np.floor(us).astype(np.int64)
+    if cap_r is not None:
+        r = int(cap_r)
+        top, bot = np.maximum(top, fy_ - r), np.minimum(bot, fy_ + r)
+        lef, rig = np.maximum(lef, fx_ - r), np.minimum(rig, fx_ + r)
+    if dot is not None:
+        d = np.asarray(dot, bool).reshape(-1)
+        top, bot = np.where(d, fy_, top), np.where(d, fy_, bot)
+        lef, rig = np.where(d, fx_, lef), np.where(d, fx_, rig)
+    return top, bot, lef, rig

@@ -592,8 +592,6 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     pstats: dict = {}
     nbr_out: list = []
     smear_cap, smear_edge = getattr(clip, "smear_cap_px", None), getattr(clip, "smear_edge", None)  # Clip stand-ins (tests) are off
-    if (smear_cap is not None or smear_edge) and clip.far_at_cap:
-        raise ValueError("rv-smear flags apply to the default splat path only (render_far's gap rectangles ignore the footprint)")
     edge_out: list | None = [] if smear_edge else None
     cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out,
                          **({} if edge_out is None else {"edge_out": edge_out}))
@@ -619,18 +617,25 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             nb2 = d_nbr[order]
             d_nbr = np.where(nb2 >= 0, inv[np.where(nb2 >= 0, nb2, 0)], -1).astype(d_nbr.dtype)
     smear_s = None
+    smear_far = None
     if smear_cap is not None or smear_edge:  # rv-smear (opt-in): shrink footprints only; positions / colours / draw order untouched
         t_sm = time.time()
         e = None
         if smear_edge:  # appended memory / fill points have no source-grid neighbours: never edges
             e = np.concatenate([edge_out[0], np.zeros(pts.shape[0] - n_cam, bool)])
             e = e if order is None else e[order]
-        d_foot = RS.adjust_foot(d_pts, d_foot, d_lab, chase, cap_px=smear_cap,
-                                ground_ids=bev_ids(clip)[0] if smear_cap is not None else (), edge=e)
+        ground = bev_ids(clip)[0] if smear_cap is not None else ()
+        adj = RS.adjust_foot(d_pts, d_foot, d_lab, chase, cap_px=smear_cap, ground_ids=ground, edge=e)
+        if clip.far_at_cap:  # far path: render_far applies adj to its square splats and the cap / dot masks to its gap rectangles
+            capm = None if smear_cap is None else ~np.isin(np.asarray(d_lab).reshape(-1), np.asarray(sorted(ground), np.int64))
+            smear_far = (adj, None if smear_cap is None else RS.cap_radius(smear_cap), capm, e)
+        else:
+            d_foot = adj
         smear_s = round(time.time() - t_sm, 3)
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
         sc = RFD.render_far(d_pts, d_cols, d_foot, chase, labels=d_lab, neighbours=d_nbr,
-                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px}))
+                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px}),
+                            **({} if smear_far is None else {"smear": smear_far}))
     else:
         sc = F.render_splats(d_pts, d_cols, d_foot, chase, labels=d_lab)
     img = sc.rgb.copy()
@@ -923,8 +928,6 @@ def main(argv=None) -> None:
     if a.splat_px is not None and not a.far_at_cap:
         raise SystemExit("--splat-px needs --far-at-cap")
     clip.splat_px = splat_px_from_args(a)
-    if (a.smear_cap_px is not None or a.smear_edge) and a.far_at_cap:
-        raise SystemExit("--smear-cap-px / --smear-edge apply to the default splat path only (not --far-at-cap)")
     if a.smear_cap_px is not None:
         RS.cap_radius(a.smear_cap_px)  # >= 1, integer
     clip.smear_cap_px = a.smear_cap_px

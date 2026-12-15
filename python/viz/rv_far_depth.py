@@ -494,10 +494,14 @@ def _rect_writes(y0, y1, x0, x1):
     return src, y0[src] + k // w, x0[src] + k % w
 
 
-def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=None):
+def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=None, smear=None):
     """v5 elevated splats that fill exactly to the next *source* row / column. Every selected point covers the screen rectangle that reaches
     half way to its projected source neighbour in each of the four directions, so neighbouring rectangles tile with no gap and no overlap
-    (a hillside seen at a grazing angle is contiguous, a wall close to the camera is its true pixel grid). A neighbour is bridged only while
+    (a hillside seen at a grazing angle is contiguous, a wall close to the camera is its true pixel grid).
+    rv-smear smear (default None = unchanged): (cap_r | None, cap_mask (N,) | None, dot_mask (N,) | None) over the full cloud;
+    rv_smear.limit_rects shrinks the core rectangle of capped off-ground points (A') and of depth-edge points (B, own pixel only). The
+    connectivity (which neighbour is bridged) and the soft strips are computed as before; strips of a B point are dropped, strips of an A'
+    point are kept only inside its cap window. A neighbour is bridged only while
     it is the same surface: ``c = clip((HI - d / foot) / (HI - LO), 0, 1)`` with d the 3-D distance to the neighbour and foot the larger
     source footprint. c = 1 bridges fully; 0 < c < 1 is drawn as a soft strip of alpha c (blended over the background, never over a
     drawn pixel); c = 0 (a depth edge) leaves the gap, the point is a ``ROW_GAP_MIN_RADIUS_PX`` dot. Returns (rgb, depth, observed, label,
@@ -541,6 +545,17 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
     bot = np.maximum(np.floor(vs + np.maximum(ext["dn"], rmin) - 0.5), fy_).astype(np.int64)
     lef = np.minimum(np.ceil(us - np.maximum(ext["lf"], rmin) - 0.5), fx_).astype(np.int64)
     rig = np.maximum(np.floor(us + np.maximum(ext["rt"], rmin) - 0.5), fx_).astype(np.int64)
+    if smear is not None:  # rv-smear (opt-in): shrink core rectangles only; paint order and connectivity unchanged
+        from python.viz import rv_smear as _RS
+        s_cap_r, s_capm, s_dot = smear
+        capm = None if s_capm is None else np.asarray(s_capm, bool)[sel]
+        dot = None if s_dot is None else np.asarray(s_dot, bool)[sel]
+        if s_cap_r is not None and capm is not None:
+            tc, bc, lc, rc = _RS.limit_rects(top, bot, lef, rig, vs, us, cap_r=s_cap_r)
+            top, bot = np.where(capm, tc, top), np.where(capm, bc, bot)
+            lef, rig = np.where(capm, lc, lef), np.where(capm, rc, rig)
+        if dot is not None:
+            top, bot, lef, rig = _RS.limit_rects(top, bot, lef, rig, vs, us, dot=dot)
     bg = np.asarray(_F.UNKNOWN_RGB, np.uint8)
 
     def paint(y0, y1, x0, x1, order_z):
@@ -594,6 +609,12 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
             continue
         y0, y1, x0, x1 = geo(e)
         on = e > 0
+        if smear is not None:  # rv-smear: no soft strip from a B point; an A' strip only where it stays inside the cap window
+            if dot is not None:
+                on = on & ~dot
+            if s_cap_r is not None and capm is not None:
+                inside = {"up": y0 >= top, "dn": y1 <= bot, "lf": x0 >= lef, "rt": x1 <= rig}[name]
+                on = on & ~(capm & ~inside)
         y0, y1, x0, x1 = (np.where(on, a, 1) for a in (y0, y1, x0, x1))  # empty ranges where there is no soft neighbour
         y1 = np.where(on, y1, y0 - 1)
         for ps, ys, xs in paint(y0, y1, x0, x1, zs):
@@ -843,7 +864,7 @@ def render_round_splats(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, cha
 
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
                fade: bool = True, limit_foot: bool = True, close_gaps: bool = False, neighbours: np.ndarray | None = None,
-               sky_fill: bool = True, bridge_gaps: bool = True, splat_px: float | None = None):
+               sky_fill: bool = True, bridge_gaps: bool = True, splat_px: float | None = None, smear=None):
     """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
     (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
     is behind them (never over something nearer). ``close_gaps`` (opt-in, default off since v4): ``close_backdrop``. v4 also caps elevated
@@ -855,11 +876,17 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     enclosed by dome take the nearest sky colour, nothing outside that footprint. Returns a SplatRender (labels / height from the opaque layer).
 
     rv-splats ``splat_px`` (default None = the path above, unchanged): every opaque point is drawn by ``render_round_splats`` with that
-    minimum diameter (the gap rectangles and the disocclusion bridge are not used); faded points, sky inpaint as above."""
+    minimum diameter (the gap rectangles and the disocclusion bridge are not used); faded points, sky inpaint as above.
+
+    rv-smear smear (default None = unchanged): (foot_adj, cap_r | None, cap_mask | None, dot_mask | None). The square splats
+    (opaque, round and faded layers) use the adjusted footprints foot_adj (rv_smear.adjust_foot); the gap rectangles get
+    (cap_r, cap_mask, dot_mask). Connectivity still reads the unadjusted footprint."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
     foot = np.asarray(foot, np.float64)
     foot0 = foot
+    if smear is not None:  # rv-smear (opt-in)
+        foot = np.asarray(smear[0], np.float64)
     zc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2] if len(pts) else np.zeros(0)
     if limit_foot:
         foot = limit_far_foot(np.where(zc > 0.9 * SKY_DOME_M, foot * DOME_FOOT_GAIN, foot), pts, chase)
@@ -880,7 +907,8 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
                                    labels=None if labels is None else np.asarray(labels)[plain])
     if rect.any():
         r_rgb, r_dep, r_obs, r_lab, r_hgt, s_rgb, s_dep, s_alp = render_gap_rects(
-            pts, cols, np.asarray(foot0, np.float64), nbr, chase, np.nonzero(rect)[0], labels=labels)
+            pts, cols, np.asarray(foot0, np.float64), nbr, chase, np.nonzero(rect)[0], labels=labels,
+            **({} if smear is None else {"smear": tuple(smear[1:])}))
         take = r_obs & (~base.observed | (r_dep < base.depth_m))
         rgb0, dep0, obs0 = base.rgb.copy(), base.depth_m.copy(), base.observed.copy()
         lab0 = None if base.label is None else base.label.copy()

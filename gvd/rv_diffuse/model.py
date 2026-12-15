@@ -17,9 +17,10 @@ Conditioning on (rv, valid):
     separate weight slice computed as its own conv, so with zero weight they add exactly 0.0: step-0 output
     is bit-identical to the model without them. Missing depth / BEV -> zero planes -> also exactly 0.
   * pixel rules after decoding (see gvd.rv_diffuse): strict=True (DEFAULT): only true holes (UNKNOWN) may change;
-    every VALID, MEMORY and sky (layer 4) px is copied from rv bit-exact. strict=False (legacy opt-in, #361 behaviour):
+    every VALID, MEMORY and sky (layer 4) px is copied from rv bit-exact. strict=False (legacy opt-in; default is strict=True):
     VALID px keep rv's low band only (8x8 block means), MEMORY / UNKNOWN px are free -> visibly smears
     a frame whose valid px are mostly MEMORY (the zero-shot smear on clip015).
+    (strict=True is the smooth() default on #361 and here; strict=False is only a legacy opt-in.)
 
 Backbone interface (nn.Module): pad_multiple, alphas_cumprod (1-D), encode(x[-1,1]) -> z,
 decode(z) -> x[-1,1], predict_eps(z, t, cond=None) -> eps, lora_root() -> module for LoRA,
@@ -42,7 +43,7 @@ import torch.nn.functional as F
 from . import VALID
 from . import fallback as FB
 from .consistency import check_rv, keep_non_holes, prefill, project_lowband, to_uint8, tri_state
-from .geometry import GEO_CHANNELS, geo_planes
+from .geometry import GEO_CHANNELS, GEO_CONFIG, geo_planes
 
 MAX_STEPS = 4          # documented budget: 1-4 steps (few-step distilled bases, live 1-4 steps)
 LORA_TARGETS = ("to_q", "to_k", "to_v", "to_out.0")
@@ -345,7 +346,7 @@ class RVSmoother(nn.Module):
 
     @classmethod
     def from_pretrained(cls, name: str | None = None, *, weights_root=None, lora: str | Path | None = None,
-                        lora_rank: int = 4, condition: bool = True, geo: bool = True,
+                        lora_rank: int = 4, condition: bool = True, geo: bool | None = None,
                         dtype: torch.dtype = torch.float32, **kw) -> "RVSmoother":
         """Load a pinned checkpoint from the weight cache (never downloads; run the fetch script)."""
         from .weights import checkpoint_dir, load_manifest, verify
@@ -366,7 +367,19 @@ class RVSmoother(nn.Module):
         if lora is not None and str(lora).endswith(".safetensors"):
             from .lora_io import load_lora_file
             state, meta = load_lora_file(lora)
-            geo = int(meta.get("geo_channels", "0")) > 0      # pre-3D checkpoints have no geo slice
+            ck_geo = int(meta.get("geo_channels", "0")) > 0   # pre-3D checkpoints have no geo slice
+            if geo is not None and bool(geo) != ck_geo:
+                raise ValueError(f"geo={geo} but {Path(lora).name} was trained with geo={ck_geo}")
+            geo = ck_geo
+            mb = meta.get("backbone")
+            aliases = {name, str(ck.get("repo", "")), Path(str(base)).name}
+            if mb is not None and mb != "tiny" and mb not in aliases:
+                raise ValueError(f"{Path(lora).name} was trained on backbone {mb!r}, not {name!r}")
+            if "geo_config" in meta and json.loads(meta["geo_config"]) != dict(GEO_CONFIG):
+                raise ValueError(f"{Path(lora).name} was trained with GEO_CONFIG {meta['geo_config']}, "
+                                 f"current {json.dumps(dict(GEO_CONFIG), sort_keys=True)}")
+        if geo is None:
+            geo = True
         if condition:
             model.enable_condition(geo=geo)
         if lora is not None:
@@ -522,6 +535,9 @@ class RVSmoother(nn.Module):
         tri = tri_state(valid, rv.shape[:2], binary_mask)
         if depth is not None or bev is not None:
             geo_planes(depth, bev, rv.shape[:2])          # validate before spending a forward pass
+            if not self.n_geo:
+                raise ValueError("this model has no 3D conditioning channels (enable_condition(geo=True)); "
+                                 "depth/bev given: caller error, not a runtime failure to fall back from")
         self.timesteps(steps)          # caller error (bad steps) raises; it is not a runtime failure to fall back from
         if not fallback:
             res = self._smooth_checked(rv, tri, steps, strict, seed, depth, bev)

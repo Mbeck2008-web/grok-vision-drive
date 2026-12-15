@@ -28,6 +28,7 @@ GEO_CONFIG = {
     "depth_min_m": 0.5,         # m; nearer depth is clipped to 0
     "depth_max_m": 200.0,       # m; farther depth is clipped to 1
     "bev_height_range_m": 4.0,  # m; |BEV height| beyond this is clipped to +-1
+    "bev_cell_m": 0.2,          # m; BEV grid cell of the fused 3D cloud (recorded; sample_bev takes res_m)
 }
 DEPTH_MIN = GEO_CONFIG["depth_min_m"]
 DEPTH_MAX = GEO_CONFIG["depth_max_m"]

@@ -55,7 +55,7 @@ def test_from_pretrained_geo_mismatch_and_backbone_check_signatures() -> None:
     sig = inspect.signature(RVSmoother.from_pretrained).parameters
     assert "geo" in sig
     src = inspect.getsource(RVSmoother.from_pretrained)
-    assert "geo = int(meta.get(" not in src, "from_pretrained must not silently override the caller's geo="
+    assert " geo = int(meta.get(" not in src and "ck_geo = int(meta.get(" in src and "but {Path(lora).name} was trained with geo=" in src, "from_pretrained must not silently override the caller geo="
     assert "backbone" in src and "meta.get(\"backbone\")" in src, "from_pretrained must compare meta backbone"
 
 
@@ -75,9 +75,8 @@ def test_checkpoint_sidecar_records_geo_config_and_split_sha() -> None:
         assert prov is not None, sorted(st)
         assert prov["geo_config"] == dict(GEO_CONFIG), prov
         assert prov["split_sha"] == DEFAULT_SPLIT_SHA, prov
-        from safetensors import safe_open
-        with safe_open(str(ck), framework="pt") as f:
-            meta = f.metadata() or {}
+        from gvd.rv_diffuse.lora_io import load_lora_file
+        _, meta = load_lora_file(ck)
         assert json.loads(meta["geo_config"]) == dict(GEO_CONFIG), meta
         assert meta["split_sha"] == DEFAULT_SPLIT_SHA, meta
 

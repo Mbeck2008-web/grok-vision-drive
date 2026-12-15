@@ -36,6 +36,7 @@ import torch
 import torch.nn.functional as F
 
 from .consistency import prefill
+from .geometry import GEO_CONFIG
 from .data import (LOW_COVERAGE_FRAC, PairStream, crop_pair, load_split_manifest, punch_synthetic_holes,
                             synth_pair)
 from .lora_io import file_sha256, load_lora_file, save_lora_file
@@ -228,13 +229,6 @@ def _sidecar(ckpt: Path) -> Path:
     return ckpt.with_suffix(".state.pt")
 
 
-def _check_lora_keys(root, state: dict) -> None:
-    want = set(lora_state_dict(root))
-    if set(state) != want:
-        raise ValueError(f"checkpoint LoRA keys differ from the model: missing {sorted(want - set(state))[:3]}, "
-                         f"unexpected {sorted(set(state) - want)[:3]}")
-
-
 def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int = 4, crop: int = 256, lr: float = 1e-4,
           rank: int = 8, lora_conv_in: bool = False, seed: int = 0, out: str | Path | None = None,
           pairs: str | None = None, manifest: str | None = None, manifest_sha: str = DEFAULT_SPLIT_SHA,
@@ -284,7 +278,6 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
             diff = sorted(k for k in config if st["config"].get(k) != config[k])
             raise ValueError(f"resume config mismatch on {diff}")
         state, _ = load_lora_file(resume)
-        _check_lora_keys(root, state)
         load_lora(root, state)
         opt.load_state_dict(st["opt"])
         start = int(st["step"])
@@ -304,9 +297,12 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
         ck = out_dir / f"lora_{backbone}_r{rank}_s{step}.safetensors"
         sha = save_lora_file(ck, lora_state_dict(root), {
             "format": "rv_diffuse_lora", "rank": str(rank), "lora_conv_in": str(lora_conv_in).lower(),
-            "backbone": backbone, "step": str(step), "seed": str(seed), "geo_channels": str(sm.n_geo)})
+            "backbone": backbone, "step": str(step), "seed": str(seed), "geo_channels": str(sm.n_geo),
+            "geo_config": json.dumps(dict(GEO_CONFIG), sort_keys=True),
+            "split_sha": str(config["manifest_sha"] or DEFAULT_SPLIT_SHA)})
         tmp = _sidecar(ck).with_name(_sidecar(ck).name + ".tmp")
-        torch.save({"step": step, "opt": opt.state_dict(), "ckpt_sha256": sha, "config": config}, tmp)
+        torch.save({"step": step, "opt": opt.state_dict(), "ckpt_sha256": sha, "config": config,
+                    "provenance": {"geo_config": dict(GEO_CONFIG), "split_sha": config["manifest_sha"] or DEFAULT_SPLIT_SHA}}, tmp)
         os.replace(tmp, _sidecar(ck))
         return ck
 

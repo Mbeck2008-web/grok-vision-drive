@@ -18,3 +18,10 @@ The original prereg (docs/rv_diffuse_hook_prereg.md, 0bd1f8c) is not edited. Thi
 - Verdict words: PASS, or UNMET AC when a bar is missed. NOT JUDGED when the model load fails, the hook disables itself, or any measured frame is not applied (fallback / skip): a fallback returns the raw frame fast and would fake a latency pass.
 - Frame: the same synthetic 960x540 frame as measure_h8.py (seed 7). Lock = drawn_mask(layers): observed = VALID px, memory = the MEMORY band, sky = top 90 rows; the scattered holes are layer 2 (free). Also recorded, not a bar: locked px bit-exact to the raw frame.
 - Protocol: CPU only, nice 10, <= 6 threads, 1 warm-up + 5 frames, one process, ru_maxrss, load average at start/end, under flock offline_suite.lock with xvfb-run. Every run is recorded.
+
+## Addendum 3 (H8' fallback handling, N13) — written before any H8' measurement on the lock path (no h8p json exists yet)
+- Problem fixed: the smoother's own defaults fall back at timeout 10 s (= the p50 bar) and RSS 3072 MB (half the 6 GB bar), and addendum 2 mapped every fallback to NOT JUDGED, so p50 and RSS could never read UNMET AC.
+- The H8' run disables both limits: smooth(..., timeout_s=None, rss_limit_mb=None). The real numbers are compared with the bars.
+- Belt and braces, verdict mapping (tested by H15): a fallback with reason "timeout" or "rss" on any frame (warm-up included) -> UNMET AC on all three bars. Reason "exception", a failed model load, or a hook disabled for another reason -> NOT JUDGED. Otherwise PASS / UNMET AC by the numbers, bars unchanged (p50 <= 10 s, peak RSS <= 6144 MB, overhead max <= 100 ms).
+- The timing wrapper keeps smooth()'s signature, so the hook uses the production return_status path.
+- Scope: CPU only (the prereg H8 row says CPU). This says nothing about GPU latency or the VRAM <= 4 GB gate.

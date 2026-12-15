@@ -30,6 +30,7 @@ from python.data import capture_stamp as CS
 REF_CAMS = ("main", "narrow", "wide")  # cameras read together in every row; the first stamped one is the lag reference
 TABLE_KIND, TABLE_VERSION = "rv_pose_correction", 1
 MIN_FRAMES, MAX_CI_WIDTH_S, BOOT_BLOCK, BOOT_B, BOOT_SEED = 30, 0.04, 10, 2000, 20261215
+MIN_COVER_PX, COVER_RADIUS_S, GRADED_NEWER_TRAVEL_M = 100, 0.005, 2.0  # prereg 14.2 / 15.1 / 14.1 (N1): in-image reference pixels a candidate lag needs; a fit needs its +-0.005 s neighbourhood covered; newer lags are graded only up to 2.0 m of travel
 NEAR_S, MIN_NEAR_FRAC = 0.02, 0.80  # constant-lag fit gate (prereg 7.3): >= 80 % of the per-frame lags within +-0.02 s of the median
 
 
@@ -351,28 +352,44 @@ def cross_cam_residuals(lags, a_depth, a_img, k_a, b_img, b_depth, k_b, c2w_a, c
     return out
 
 
-def fit_lag(curve_fn: Callable[[np.ndarray], np.ndarray], lo: float, hi: float, step: float = 0.05, refine: int = 2, min_contrast: float = 0.5):
+def fit_lag(curve_fn: Callable[[np.ndarray], np.ndarray], lo: float, hi: float, step: float = 0.05, refine: int = 2, min_contrast: float = 0.5,
+            cover_radius: float = COVER_RADIUS_S, info: dict | None = None):
     """Minimise curve_fn(lags) over [lo, hi]: coarse grid, then refine passes at step/10 around the best (resolution step/10**refine).
-    Returns (lag, residual) or None: fewer than 60 % finite coarse points, minimum on the coarse grid's edge, or contrast (median - min) < min_contrast levels."""
+    A candidate is COVERED iff curve_fn is finite there (cross_cam_residuals is NaN below MIN_COVER_PX in-image reference pixels); an uncovered candidate is excluded,
+    never scored: the argmin runs on the explicit coverage mask. Returns (lag, residual) or None: fewer than 60 % covered coarse points; minimum on the coarse grid's edge;
+    contrast (median - min) < min_contrast levels; coverage gate (N1, prereg 15.1): the candidates at fit -/+ cover_radius are not both covered (the minimum sits on the coverage edge).
+    If info is a dict it receives "why" (reason of a None, else "fitted") and "newer_uncovered" (some candidate with lag < 0 is uncovered)."""
+    def done(res, why):
+        if info is not None:
+            info["why"] = why
+        return res
+
     grid = np.arange(lo, hi + 1e-9, step)
     c = np.asarray(curve_fn(grid), np.float64)
-    if np.isfinite(c).sum() < 0.6 * len(grid):
-        return None
-    k = int(np.nanargmin(c))
+    cov = np.isfinite(c)
+    if info is not None:
+        info["newer_uncovered"] = bool((~cov & (grid < -1e-9)).any())
+    if cov.sum() < 0.6 * len(grid):
+        return done(None, f"too few covered candidates ({int(cov.sum())}/{len(grid)} < 60%)")
+    k = int(np.argmin(np.where(cov, c, np.inf)))
     if k in (0, len(grid) - 1):
-        return None
-    if float(np.nanmedian(c)) - float(c[k]) < min_contrast:
-        return None
+        return done(None, "minimum on the search window's edge")
+    if float(np.median(c[cov])) - float(c[k]) < min_contrast:
+        return done(None, "contrast below min_contrast")
     best, bc, st = float(grid[k]), float(c[k]), step
     for _ in range(refine):
         st /= 10.0
         g = best + np.arange(-10, 11) * st
         cc = np.asarray(curve_fn(g), np.float64)
-        if not np.isfinite(cc).any():
+        cv = np.isfinite(cc)
+        if not cv.any():
             break
-        j = int(np.nanargmin(cc))
+        j = int(np.argmin(np.where(cv, cc, np.inf)))
         best, bc = float(g[j]), float(cc[j])
-    return best, bc
+    nb = np.asarray(curve_fn(np.array([best - cover_radius, best + cover_radius])), np.float64)
+    if not np.isfinite(nb).all():
+        return done(None, f"coverage gate: the neighbourhood +-{cover_radius} s of the minimum {best:+.4f} s is not covered (minimum on the coverage edge)")
+    return done((best, bc), "fitted")
 
 
 def block_bootstrap_ci(values, *, block: int = BOOT_BLOCK, B: int = BOOT_B, seed: int = BOOT_SEED, stat=np.median, level: float = 95.0) -> tuple[float, float]:

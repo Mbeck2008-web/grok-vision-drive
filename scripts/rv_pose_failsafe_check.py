@@ -28,9 +28,15 @@ SEED, BOOT_SEED = 8811081, 8811082  # prereg 13.2
 OTHERS = {"narrow": 0.057, "narrowB": 0.067}
 FRAME_PERIOD_S = 0.1
 FAILSAFE_LAG_S = -0.2  # injected lag <= -0.2 s: ungraded known limit, must fall back to row poses (GVD 11:08)
+GRADED_TRAVEL_M = PT.GRADED_NEWER_TRAVEL_M  # prereg 14.1 (GVD 2:05 PM ruling on N1): a newer lag is graded only while |lag| x speed <= 2.0 m
 
 
-def judge_case(clip_dir: Path, lag: float, log=print) -> dict:
+def failsafe(inj: float, speed: float) -> bool:
+    """True iff an injected lag is ungraded: <= -0.2 s (11:08), or newer by more than GRADED_TRAVEL_M of ego travel (prereg 14.1)."""
+    return inj <= FAILSAFE_LAG_S or (inj < 0.0 and abs(inj) * speed > GRADED_TRAVEL_M + 1e-9)
+
+
+def judge_case(clip_dir: Path, lag: float, log=print, speed: float = S.SPEED_MPS) -> dict:
     clip = P.Clip(Path(clip_dir))
     table, _ = T.build_table(clip, None, C.CHAINS, scale=1, log=log, boot_seed=BOOT_SEED)
     w = table.cams["wide"]
@@ -57,9 +63,9 @@ def judge_case(clip_dir: Path, lag: float, log=print) -> dict:
         cl = table.cams.get(cam)
         applied = table.lag_s(cam)
         rows_how = [cap.how(cam, j) for j in range(len(clip.rows))]
-        if inj <= FAILSAFE_LAG_S or inj == 0.0:
+        if failsafe(inj, speed) or inj == 0.0:
             ok = applied == 0.0 and "table" not in rows_how and (cl is None or not cl.identified or cl.lag_s == 0.0)
-            why = "fail-safe: no lag may be applied"
+            why = "fail-safe: no lag may be applied" + ("" if inj == 0.0 else f" (injected {inj:+.3f} s: <= -0.2 s or {abs(inj) * speed:.1f} m of travel > {GRADED_TRAVEL_M} m)")
         else:
             ok = cl is not None and cl.identified and abs(applied - inj) <= bar + 1e-12
             why = "graded: identified and |applied - injected| <= bar"

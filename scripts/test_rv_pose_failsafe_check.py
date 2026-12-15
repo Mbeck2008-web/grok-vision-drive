@@ -155,11 +155,95 @@ def f5_near_bar_and_threshold_boundary() -> None:
     nb = rb["per_cam_wrong_lag_rule"]["narrow"]
     assert nb["injected_s"] == -0.2 and nb["rule"].startswith("fail-safe"), nb  # exactly -0.2 is fail-safe
     assert nb["applied_s"] == 0.0 and not nb["identified"] and nb["ok"], nb  # and it applies no lag
-    rc_ = judge_with_narrow(-0.19)
+    # (c) F5(c) as adjusted by prereg 14.4 (GVD 2:05 PM ruling): graded means |lag| x speed <= 2.0 m. At 30 m/s: -0.06 s (1.8 m) is graded and recovered; -0.19 s (5.7 m) is ungraded (fail-safe, no lag applied).
+    rc_ = judge_with_narrow(-0.06)
     nc = rc_["per_cam_wrong_lag_rule"]["narrow"]
-    assert nc["injected_s"] == -0.19 and nc["rule"].startswith("graded"), nc  # -0.19 is graded
+    assert nc["injected_s"] == -0.06 and nc["rule"].startswith("graded") and nc["identified"] and nc["ok"], nc
+    rd = judge_with_narrow(-0.19)
+    nd = rd["per_cam_wrong_lag_rule"]["narrow"]
+    assert nd["injected_s"] == -0.19 and nd["rule"].startswith("fail-safe") and nd["applied_s"] == 0.0 and not nd["identified"] and nd["ok"], nd
+    # at 10 m/s -0.19 s is 1.9 m: graded again
+    d10 = Path(tempfile.mkdtemp(prefix="rvpose_f5c10_"))
+    S.write_clip(d10, {"narrow": -0.19, "narrowB": 0.067, "wide": F.CASES["A"]}, 46, seed=F.SEED, speed=10.0)
+    old = dict(F.OTHERS)
+    F.OTHERS = {"narrow": -0.19, "narrowB": 0.067}
+    try:
+        re_ = _quiet(F.judge_case, d10, F.CASES["A"], log=lambda *_: None, speed=10.0)
+    finally:
+        F.OTHERS = old
+    ne = re_["per_cam_wrong_lag_rule"]["narrow"]
+    assert ne["rule"].startswith("graded") and ne["identified"] and ne["ok"], ne
+    # the classifier itself, on both sides of both limits
+    assert F.failsafe(-0.2, 10.0) and not F.failsafe(-0.19, 10.0) and F.failsafe(-0.0668, 30.0) and not F.failsafe(-0.0666, 30.0) and not F.failsafe(0.9, 30.0) and not F.failsafe(0.0, 30.0)
     print(f"F5 OK: +0.02 s offset fails (bar {base['recovery_bar_s']}); narrow -0.2 -> {nb['rule']}, identified={nb['identified']}, applied {nb['applied_s']}; "
-          f"narrow -0.19 -> {nc['rule']}, identified={nc['identified']}, applied {nc['applied_s']}, ok={nc['ok']}")
+          f"30 m/s narrow -0.06 -> graded ok={nc['ok']} applied {nc['applied_s']:+.4f}; 30 m/s narrow -0.19 -> {nd['rule'][:9]} applied {nd['applied_s']}; 10 m/s narrow -0.19 -> graded ok={ne['ok']} applied {ne['applied_s']:+.4f}")
+
+
+def _build(speed: float, lags: dict):
+    import rv_pose_failsafe_check as F
+    import rv_pose_synth as S
+    import rv_pose_synth_check as C
+    d = Path(tempfile.mkdtemp(prefix="rvpose_cov_"))
+    S.write_clip(d, lags, 46, seed=F.SEED, speed=speed)
+    clip = F.P.Clip(d)
+    return _quiet(F.T.build_table, clip, None, C.CHAINS, scale=1, log=lambda *_: None, boot_seed=F.BOOT_SEED)
+
+
+def f6_newer_lag_beyond_travel_falls_back_with_flag() -> None:
+    # N1 (GVD 2:05 PM ruling): 30 m/s, narrow injected -0.10 s = 3.0 m of travel > 2.0 m: the reference leaves the image, the covered part of the curve holds no true minimum.
+    # The camera must fall back to row poses WITH THE COVERAGE FLAG (reason "coverage gate...") and must never apply a lag; on 971b8d1 it fell back only by accident (CI width).
+    from python.viz import rv_pose_time as PT
+    table, frames = _build(30.0, {"narrow": -0.10})
+    cl = table.cams["narrow"]
+    assert not cl.identified and cl.lag_s == 0.0 and table.lag_s("narrow") == 0.0, cl
+    assert cl.reason.startswith("coverage gate"), cl.reason
+    assert sum(f["newer_uncovered"] for f in frames["narrow"]) >= 0.9 * len(frames["narrow"]), frames["narrow"][:2]  # the newer side of the search window is uncovered in (nearly) every frame: the cause the flag names
+    assert any(f["why"].startswith("coverage gate") for f in frames["narrow"])  # and the per-frame coverage-edge gate fired (the rest are scattered aliases, rejected by the camera-level gates)
+    print(f"F6 OK: 30 m/s narrow -0.10 s -> identified={cl.identified}, applied {table.lag_s('narrow')}, reason '{cl.reason}'")
+
+
+def f7_slow_ego_negative_lag_still_recovers() -> None:
+    # 10 m/s, narrow injected -0.19 s = 1.9 m of travel <= 2.0 m: graded, must still be identified and recovered within the 0.01425 s bar
+    table, _ = _build(10.0, {"narrow": -0.19})
+    cl = table.cams["narrow"]
+    assert cl.identified and abs(table.lag_s("narrow") + 0.19) <= 0.01425, cl
+    print(f"F7 OK: 10 m/s narrow -0.19 s -> identified={cl.identified}, applied {table.lag_s('narrow'):+.4f} (bar 0.01425)")
+
+
+def f8_fit_lag_coverage_gate_unit() -> None:
+    # unit (prereg 15.1): a fit whose +-0.005 s neighbourhood is not covered (minimum on the coverage edge) is rejected with reason "coverage gate"; the same minimum with coverage beyond it is kept;
+    # an uncovered candidate is excluded, never scored (a NaN inside the window does not move the argmin)
+    import numpy as np
+    from python.viz import rv_pose_time as PT
+
+    def curve(true_lag, depth, nan_below=None, nan_at=()):
+        def fn(lags):
+            lags = np.asarray(lags, float)
+            out = 40.0 + 6.0 * np.sin(lags * 23.0) - depth * np.exp(-((lags - true_lag) / 0.03) ** 2)
+            if nan_below is not None:
+                out = np.where(lags < nan_below, np.nan, out)
+            for x in nan_at:
+                out = np.where(np.abs(lags - x) < 1e-6, np.nan, out)
+            return out
+        return fn
+    info = {}
+    inner = PT.fit_lag(curve(0.10, 39.0, nan_below=-0.0499), -0.4, 1.0, 0.05, info=info)
+    assert inner is not None and abs(inner[0] - 0.10) < 0.011 and info["why"] == "fitted" and info["newer_uncovered"], (inner, info)  # interior minimum, newer side truncated: accepted
+    info = {}
+    edge = PT.fit_lag(curve(-0.0667, 39.0, nan_below=-0.0725), -0.4, 1.0, 0.05, info=info)
+    assert edge is not None and abs(edge[0] + 0.0667) < 0.006, (edge, info)  # 2.0 m: neighbourhood (-0.0717) still covered -> kept
+    info = {}
+    edge2 = PT.fit_lag(curve(-0.0725, 39.0, nan_below=-0.0725), -0.4, 1.0, 0.05, info=info)
+    assert edge2 is None and info["why"].startswith("coverage gate"), (edge2, info)  # minimum on the coverage edge: 971b8d1 returned it
+    info = {}
+    full = PT.fit_lag(curve(-0.0725, 39.0), -0.4, 1.0, 0.05, info=info)
+    assert full is not None and abs(full[0] + 0.0725) < 0.006 and not info["newer_uncovered"], (full, info)  # same minimum, coverage beyond it: kept
+    hole = PT.fit_lag(curve(0.30, 39.0, nan_at=(0.35,)), -0.4, 1.0, 0.05)  # a NaN next to the minimum is excluded, not scored: the minimum is still found
+    assert hole is not None and abs(hole[0] - 0.30) < 0.011, hole
+    gone = curve(0.30, 39.0, nan_at=(0.30,))
+    res = PT.fit_lag(gone, -0.4, 1.0, 0.05)  # the global minimum candidate itself is uncovered: the argmin lands on a covered candidate, never on the NaN
+    assert res is None or (abs(res[0] - 0.30) > 1e-6 and np.isfinite(gone(np.array([res[0]]))).all() and np.isfinite(res[1])), res
+    print("F8 OK: fit_lag coverage gate: edge minimum rejected (coverage gate), 2.0 m minimum and fully covered curve kept, interior accepted")
 
 
 def main() -> None:
@@ -171,6 +255,9 @@ def main() -> None:
     f3_wide_tamper_and_exit_code()
     f4_negative_graded_lag_is_graded()
     f5_near_bar_and_threshold_boundary()
+    f6_newer_lag_beyond_travel_falls_back_with_flag()
+    f7_slow_ego_negative_lag_still_recovers()
+    f8_fit_lag_coverage_gate_unit()
     print("test_rv_pose_failsafe_check: OK")
 
 

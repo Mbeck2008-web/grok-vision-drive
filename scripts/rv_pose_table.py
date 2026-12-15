@@ -16,6 +16,7 @@ Use it: python scripts/rv_far_preview.py --clip <clip_dir> --pose-table table.js
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 import time
@@ -95,12 +96,17 @@ def build_table(clip: P.Clip, gt_depth: Path | None, chains: dict[str, str], *, 
             if a is None or b is None:
                 continue
             ca = c2w(ref, j, lag_ref)
-            fit = PT.fit_lag(lambda lags: PT.cross_cam_residuals(lags, a[1], a[0], a[2], b[0], b[1], b[2], ca, lambda l, j=j: c2w(cam, j, l), min_px=100),
-                             LAG_LO, LAG_HI, LAG_STEP)
-            per_frame.append({"row": j, "lag_s": None if fit is None else round(fit[0], 5), "resid": None if fit is None else round(fit[1], 3)})
+            info: dict = {}
+            fit = PT.fit_lag(lambda lags: PT.cross_cam_residuals(lags, a[1], a[0], a[2], b[0], b[1], b[2], ca, lambda l, j=j: c2w(cam, j, l), min_px=PT.MIN_COVER_PX),
+                             LAG_LO, LAG_HI, LAG_STEP, info=info)
+            per_frame.append({"row": j, "lag_s": None if fit is None else round(fit[0], 5), "resid": None if fit is None else round(fit[1], 3),
+                              "why": info.get("why", "not fitted"), "newer_uncovered": bool(info.get("newer_uncovered", False))})
         frames[cam] = per_frame
         fitted = [x["lag_s"] for x in per_frame if x["lag_s"] is not None]
         cl = PT.compose_chain(PT.fit_camera_lag(fitted, seed=boot_seed), done[ref], ref)  # the fit is against the reference at ITS corrected pose = already the lag vs main; CI widened by the reference's; 0.04 s bar on the combined width
+        n_cov = sum(1 for x in per_frame if x["why"].startswith("coverage gate") or x["newer_uncovered"])
+        if not cl.identified and per_frame and n_cov * 2 > len(per_frame):  # prereg 15.1 camera-level flag: not identified and the newer side was uncovered (or coverage-gated) in most frames: a newer-than-2 m lag cannot be excluded
+            cl = dataclasses.replace(cl, lag_s=0.0, reason=f"coverage gate: newer side uncovered or coverage-gated in {n_cov} of {len(per_frame)} frames (newer lags are graded only up to {PT.GRADED_NEWER_TRAVEL_M} m of travel); not identified, row poses kept; was: {cl.reason}")
         cams[cam] = cl
         done[cam] = cl
         log(f"{cam} vs {ref}: rows {len(rows_ok)} fitted {len(fitted)} -> {cl.lag_s:+.4f} s ci {cl.ci_s} identified={cl.identified} ({cl.reason}) {time.time() - t0:.0f}s")

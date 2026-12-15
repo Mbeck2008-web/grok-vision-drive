@@ -4,7 +4,9 @@
 For every camera X with a reference chain (default narrow:main, wide:main, pillarL:wide, pillarR:wide) and every row where both cameras have a frame and a
 GT depth, scan the lag of X (X's pose = track at row sim_t - lag; the reference at its own lag) by the photometric residual of X's frame against the reference
 camera's frame (python/viz/rv_pose_time.cross_cam_residuals), fit per frame, then take the median over frames with a block-bootstrap CI. A camera is
-"identified" only with >= 30 fitted frames and a CI width <= 0.04 s; every other camera is written with lag 0.0, identified=false and the reason.
+"identified" only with >= 30 fitted frames, a CI width <= 0.04 s and a constant-lag fit (>= 80 % of the per-frame lags within +-0.02 s of the median); every other camera is written with lag 0.0,
+identified=false and the reason. A chained camera is fitted against its reference placed at the reference's own corrected pose, so its fit IS the lag vs main; its CI is its own CI widened by the
+reference's, and the combined width must also be <= 0.04 s (rv_pose_time.compose_chain). Exit code 3 (table still written) when no camera other than the reference is identified.
 The reference camera (main) is lag 0 by definition: a constant shift of all cameras together cannot be observed from images.
 Nothing is written into the clip; the table is the only output (plus <out>.frames.json with every per-frame fit).
 
@@ -98,12 +100,7 @@ def build_table(clip: P.Clip, gt_depth: Path | None, chains: dict[str, str], *, 
             per_frame.append({"row": j, "lag_s": None if fit is None else round(fit[0], 5), "resid": None if fit is None else round(fit[1], 3)})
         frames[cam] = per_frame
         fitted = [x["lag_s"] for x in per_frame if x["lag_s"] is not None]
-        rel = PT.fit_camera_lag(fitted)
-        if rel.identified:  # the lag against main = the lag against the reference + the reference's own lag
-            ci = None if rel.ci_s is None else (rel.ci_s[0] + (done[ref].ci_s or (0, 0))[0] + lag_ref, rel.ci_s[1] + (done[ref].ci_s or (0, 0))[1] + lag_ref)
-            cl = PT.CamLag(rel.lag_s + lag_ref, ci, rel.n, True, f"fitted vs {ref}" + ("" if ref == ref_cam else f" (+ {ref}'s lag)"))
-        else:
-            cl = PT.CamLag(0.0, rel.ci_s, rel.n, False, f"vs {ref}: {rel.reason}")
+        cl = PT.compose_chain(PT.fit_camera_lag(fitted), done[ref], ref)  # the fit is against the reference at ITS corrected pose = already the lag vs main; CI widened by the reference's; 0.04 s bar on the combined width
         cams[cam] = cl
         done[cam] = cl
         log(f"{cam} vs {ref}: rows {len(rows_ok)} fitted {len(fitted)} -> {cl.lag_s:+.4f} s ci {cl.ci_s} identified={cl.identified} ({cl.reason}) {time.time() - t0:.0f}s")
@@ -128,6 +125,9 @@ def main(argv=None) -> int:
     corr.save(a.out)
     Path(str(a.out) + ".frames.json").write_text(json.dumps(frames))
     print(f"wrote {a.out}")
+    if not any(c.identified for k, c in corr.cams.items() if k != corr.ref_cam):
+        print("no camera other than the reference could be identified: the table changes nothing", file=sys.stderr)
+        return 3
     return 0
 
 

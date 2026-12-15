@@ -322,7 +322,7 @@ def t6_clocks() -> None:
 
 
 def t7_stamped() -> None:
-    rows = make_rows(30)
+    rows = make_rows(40)  # >= 30 stamped rows per camera: the stamped lag passes the same identification gate as a table lag (prereg 7.3); 30 rows with one unstamped narrow frame would be 29
     off = 1000.0  # the perf clock = sim_t + 1000
     for r in rows:
         p = r["ego"]["sim_t"] + off

@@ -30,6 +30,7 @@ from python.data import capture_stamp as CS
 REF_CAMS = ("main", "narrow", "wide")  # cameras read together in every row; the first stamped one is the lag reference
 TABLE_KIND, TABLE_VERSION = "rv_pose_correction", 1
 MIN_FRAMES, MAX_CI_WIDTH_S, BOOT_BLOCK, BOOT_B, BOOT_SEED = 30, 0.04, 10, 2000, 20261215
+NEAR_S, MIN_NEAR_FRAC = 0.02, 0.80  # constant-lag fit gate (prereg 7.3): >= 80 % of the per-frame lags within +-0.02 s of the median
 
 
 # ------------------------------------------------------------------ rotations
@@ -159,6 +160,25 @@ class CamLag:
     reason: str = "not fitted"
 
 
+def _validate_cam(name: str, c: CamLag, is_ref: bool) -> None:
+    """A hand-edited table must obey the same rules the builder enforces (prereg 7.3 F4); raises ValueError."""
+    if not c.identified:
+        if c.lag_s != 0.0:
+            raise ValueError(f"camera {name}: not identified but lag_s = {c.lag_s} (must be 0.0)")
+        return
+    if c.ci_s is None or not all(math.isfinite(x) for x in c.ci_s) or c.ci_s[0] > c.ci_s[1]:
+        raise ValueError(f"camera {name}: identified without a valid CI")
+    if not (c.ci_s[0] - 1e-9 <= c.lag_s <= c.ci_s[1] + 1e-9):
+        raise ValueError(f"camera {name}: lag {c.lag_s} is outside its own CI {c.ci_s}")
+    if c.ci_s[1] - c.ci_s[0] > MAX_CI_WIDTH_S + 1e-9:
+        raise ValueError(f"camera {name}: CI width {c.ci_s[1] - c.ci_s[0]:.3f} s > {MAX_CI_WIDTH_S} s")
+    if is_ref:
+        if c.lag_s != 0.0:
+            raise ValueError(f"reference camera {name} must have lag 0")
+    elif c.n < MIN_FRAMES:
+        raise ValueError(f"camera {name}: identified with n = {c.n} < {MIN_FRAMES}")
+
+
 @dataclass
 class PoseCorrection:
     """Per-camera constant capture lag (s, on the sim clock). Only identified cameras are ever applied; the rest read 0.0 (row pose)."""
@@ -180,14 +200,21 @@ class PoseCorrection:
     def from_json(cls, d: Mapping[str, Any]) -> "PoseCorrection":
         if d.get("kind") != TABLE_KIND or d.get("version") != TABLE_VERSION:
             raise ValueError(f"not a {TABLE_KIND} v{TABLE_VERSION} table")
+        clock = str(d.get("clock", CS.CLOCK_SIM))
+        if clock != CS.CLOCK_SIM:
+            raise ValueError(f"table clock {clock!r} is not the pose clock {CS.CLOCK_SIM!r}")
+        ref_cam = str(d.get("ref_cam", "main"))
         cams = {}
         for k, v in d["cams"].items():
             lag = float(v["lag_s"])
             if not math.isfinite(lag):
                 raise ValueError(f"camera {k}: lag_s is not finite")
             ci = v.get("ci_s")
-            cams[k] = CamLag(lag, None if ci is None else (float(ci[0]), float(ci[1])), int(v.get("n", 0)), bool(v.get("identified", False)), str(v.get("reason", "")))
-        return cls(cams, str(d.get("ref_cam", "main")), str(d.get("clock", CS.CLOCK_SIM)), dict(d.get("meta") or {}))
+            ci = None if ci is None else (float(ci[0]), float(ci[1]))
+            cl = CamLag(lag, ci, int(v.get("n", 0)), bool(v.get("identified", False)), str(v.get("reason", "")))
+            _validate_cam(k, cl, k == ref_cam)
+            cams[k] = cl
+        return cls(cams, ref_cam, clock, dict(d.get("meta") or {}))
 
     @classmethod
     def load(cls, path) -> "PoseCorrection":
@@ -221,17 +248,24 @@ class CapturePoses:
     def __init__(self, rows: Sequence[Mapping[str, Any]], corr: PoseCorrection | None = None, ref_cams: Sequence[str] = REF_CAMS):
         self.rows, self.corr, self.ref_cams = rows, corr, tuple(ref_cams)
         self._tracks: dict[str, PoseTrack] = {}
+        self._gates: dict[str, CamLag] = {}
 
     def track(self, clock: str) -> PoseTrack:
         if clock not in self._tracks:
             self._tracks[clock] = PoseTrack.from_rows(self.rows, clock)
         return self._tracks[clock]
 
+    def stamp_gate(self, cam: str) -> CamLag:
+        """The per-camera identification of the stamped lags (same gate as a table lag: n, CI width, constant-lag fit); a failing camera's stamps are not applied."""
+        if cam not in self._gates:
+            self._gates[cam] = fit_camera_lag([stamp_lag_s(r, cam, self.ref_cams) for r in self.rows])
+        return self._gates[cam]
+
     def _resolve(self, cam: str, j: int) -> tuple[str, str, float]:
         """(how, clock, lag_s)."""
         row = self.rows[j]
         lag = stamp_lag_s(row, cam, self.ref_cams)
-        if lag is not None:
+        if lag is not None and self.stamp_gate(cam).identified:
             return "stamped", str(CS.cam_stamp(row, cam)[3]), lag  # type: ignore[index]
         if self.corr is not None:
             lg = self.corr.lag_s(cam)
@@ -356,7 +390,7 @@ def block_bootstrap_ci(values, *, block: int = BOOT_BLOCK, B: int = BOOT_B, seed
 
 
 def fit_camera_lag(per_frame_lags, *, min_frames: int = MIN_FRAMES, max_ci_width_s: float = MAX_CI_WIDTH_S, block: int = BOOT_BLOCK,
-                   B: int = BOOT_B, seed: int = BOOT_SEED) -> CamLag:
+                   B: int = BOOT_B, seed: int = BOOT_SEED, near_s: float = NEAR_S, min_near_frac: float = MIN_NEAR_FRAC) -> CamLag:
     """Median of the per-frame lags (time ordered) with a block-bootstrap CI. identified iff n >= min_frames and CI width <= max_ci_width_s; else lag 0.0."""
     v = np.asarray([x for x in per_frame_lags if x is not None and math.isfinite(x)], np.float64)
     n = int(len(v))
@@ -368,7 +402,28 @@ def fit_camera_lag(per_frame_lags, *, min_frames: int = MIN_FRAMES, max_ci_width
         return CamLag(0.0, ci, n, False, f"n_frames {n} < {min_frames}")
     if ci[1] - ci[0] > max_ci_width_s:
         return CamLag(0.0, ci, n, False, f"CI width {ci[1] - ci[0]:.3f} s > {max_ci_width_s} s")
+    near = float(np.mean(np.abs(v - med) <= near_s + 1e-12))  # a constant lag must fit most frames: the median's CI alone cannot tell one mode from two
+    if near < min_near_frac:
+        return CamLag(0.0, ci, n, False, f"constant lag does not fit: only {near:.2f} of the frames are within +-{near_s} s of the median (< {min_near_frac})")
     return CamLag(med, ci, n, True, "fitted")
+
+
+def compose_chain(fit: CamLag, ref: CamLag, ref_name: str, max_ci_width_s: float = MAX_CI_WIDTH_S) -> CamLag:
+    """Lag of a camera vs main from its fit (fit) against a reference camera that was placed at its OWN already-corrected pose (ref = that reference's lag vs main).
+    Because the reference was corrected, the fitted lag is already the lag vs main: it is NOT added to the reference's lag again (94e5004 did, and reported 0.073 s for a true 0.030 s;
+    prereg section 8). A reference error d shifts the fitted lag by d, so the CI is the camera's own CI widened by the reference's CI on each side: width = own + reference
+    (valid for any correlation between the two fits, which share frames of the reference). Identified iff both links are and the combined width <= max_ci_width_s.
+    The point estimate is always inside the returned CI."""
+    if not fit.identified:
+        return CamLag(0.0, fit.ci_s, fit.n, False, f"vs {ref_name}: {fit.reason}")
+    if not ref.identified or fit.ci_s is None or ref.ci_s is None:
+        return CamLag(0.0, fit.ci_s, fit.n, False, f"reference {ref_name} not identified")
+    lag = fit.lag_s
+    lo = min(fit.ci_s[0] - max(ref.ci_s[1] - ref.lag_s, 0.0), lag)
+    hi = max(fit.ci_s[1] + max(ref.lag_s - ref.ci_s[0], 0.0), lag)
+    if hi - lo > max_ci_width_s:
+        return CamLag(0.0, (lo, hi), fit.n, False, f"chain vs {ref_name}: combined CI width {hi - lo:.3f} s > {max_ci_width_s} s")
+    return CamLag(lag, (lo, hi), fit.n, True, f"fitted vs {ref_name}" + ("" if ref.n == 0 else f" (reference {ref_name} corrected by its own lag)"))
 
 
 def pose_clock_report(rows: Sequence[Mapping[str, Any]], min_speed: float = 5.0) -> dict[str, Any]:

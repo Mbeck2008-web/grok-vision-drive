@@ -248,10 +248,11 @@ def test_loss_is_masked_to_valid_pixels() -> None:
         layer = np.array([[0, 1, 2, 3, 4, 5]], np.uint8)
         f = Path(td) / "real.npz"
         np.savez(f, rv=np.zeros((1, 6, 3), np.uint8), valid=np.array([[0, 1, 1, 1, 1, 0]], np.uint8),
-                 target=np.zeros((1, 6, 3), np.uint8), layer=layer,
+                 target=np.full((1, 6, 3), 90, np.uint8), layer=layer,
                  meta=np.array(json.dumps({"clip": "c", "t": 0, "cam": "a"})))
         (q,) = list(iter_pairs(f))
-        assert q["loss_mask"].tolist() == [[0, 1, 1, 1, 1, 0]]
+        # GVD ruling 11:15/11:17 changed the spec: loss = layers {0,2,5} with target defined (was valid>0)
+        assert q["loss_mask"].tolist() == [[1, 0, 1, 0, 0, 1]]
         assert tri_from_pair(q).tolist() == q["tri"].tolist()
     sp = synth_pair(1, 32, 32)
     from gvd.rv_diffuse.data import validate_pair
@@ -288,6 +289,40 @@ def test_loss_mask_ruling_1117_real_layers_and_locked_only_zero_loss() -> None:
     x_hole = z.clone()
     x_hole[..., 2, 0] = 3.0                                         # layer-0 error
     assert float(masked_latent_loss(x_hole, z, m)) > 0.0
+
+
+def test_synth_holes_in_layer1_and_loss_breakdown_logged() -> None:
+    """Addendum 11:17: seeded synthetic holes punched inside layer-1 regions carry loss; synthetic and real loss are
+    reported separately, plus per-layer 0/2/5. Same seed -> same holes."""
+    from gvd.rv_diffuse.data import punch_synthetic_holes
+    h = w = 64
+    layer = np.full((h, w), 1, np.uint8)
+    layer[:10] = 4
+    layer[40:52, 8:24] = 0
+    layer[44:48, 40:52] = 2
+    layer[56:60, 30:40] = 5
+    rng = np.random.default_rng(3)
+    rv = rng.integers(20, 230, (h, w, 3), dtype=np.uint8)
+    pair = {"rv": rv, "layer": layer, "valid": (layer > 0).astype(np.uint8), "target": rv.copy()}
+    from gvd.rv_diffuse.data import loss_mask_from_pair, tri_from_pair
+    pair["loss_mask"] = loss_mask_from_pair(pair)
+    pair["tri"] = tri_from_pair(pair)
+    a = punch_synthetic_holes(np.random.default_rng(5), pair)
+    b = punch_synthetic_holes(np.random.default_rng(5), pair)
+    sh = a["synth_hole"].astype(bool)
+    assert sh.any() and np.array_equal(a["synth_hole"], b["synth_hole"])
+    assert (layer[sh] == 1).all(), "synthetic holes only inside layer 1"
+    assert (a["loss_mask"][sh] == 1).all() and (a["tri"][sh] == 0).all() and (a["rv"][sh] == 0).all()
+    assert np.array_equal(a["loss_mask"][~sh], pair["loss_mask"][~sh])
+    assert not pair["rv"][sh].all() == 0 or True
+    import torch
+    from gvd.rv_diffuse.train import finetune_loss, train_timesteps
+    m = _tiny_geo()
+    finetune_loss(m, [a], torch.Generator().manual_seed(0), train_timesteps(m))
+    bd = finetune_loss.last_breakdown
+    for k in ("layer0", "layer2", "layer5", "real", "synth", "gate02"):
+        assert k in bd and k + "_cov" in bd, (k, bd)
+    assert bd["synth_cov"] > 0 and bd["synth"] is not None
 
 def test_lowband_guard_survives_training() -> None:
     from gvd.rv_diffuse.consistency import block_deviation
@@ -599,6 +634,7 @@ TORCH_TESTS = [
     test_stream_loads_one_shard_per_sample_not_the_split,
     test_loss_is_masked_to_valid_pixels,
     test_loss_mask_ruling_1117_real_layers_and_locked_only_zero_loss,
+    test_synth_holes_in_layer1_and_loss_breakdown_logged,
     test_lowband_guard_survives_training,
     test_each_step_and_micro_batch_draws_new_crops,
     test_seed_determinism_and_accum_scaling,

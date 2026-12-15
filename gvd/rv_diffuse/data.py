@@ -60,16 +60,77 @@ def tri_from_pair(d: dict) -> np.ndarray:
     return np.asarray(d["valid"], np.uint8)
 
 
-def loss_mask_from_pair(d: dict) -> np.ndarray:
-    """Pixels the fine-tune loss counts (HxW uint8 0/1): where the pair carries evidence.
+LOSS_LAYERS = (0, 2, 5)          # GVD ruling 11:15/11:17: changeable layers that get loss (locked 1/3/4 get none)
+GATE_LAYERS = (0, 2)             # val gate: real layers {0,2} only (layer 5 report-only)
+LOW_COVERAGE_FRAC = 0.005        # {0,2} px under 0.5 % of a batch: log it, never skip silently
 
-    Tracer's pairs: binary valid (1 = observed / hole fill / memory / sky; 0 = never seen or shadow fill),
-    recognised by the layer key. Pairs without layer (synthetic, fixtures): the target camera view is fully
-    defined, so every pixel counts (their valid is tri-state and UNKNOWN holes are the cases to learn).
+
+def target_defined(target: np.ndarray) -> np.ndarray:
+    """Held-out GT defined: any channel > 0."""
+    return (np.asarray(target) > 0).any(-1)
+
+
+def loss_mask_from_pair(d: dict) -> np.ndarray:
+    """Pixels the fine-tune loss counts (HxW uint8 0/1).
+
+    GVD ruling 11:15 + 11:17 AM CT (replaces "masked to valid px"): real pairs (layer key present) count layers
+    {0, 2, 5} where the held-out target is defined (GT > 0). Locked layers {1, 3, 4} get no loss: smooth() copies
+    them from rv bit-exact. Pairs without layer (synthetic, fixtures): the target is fully defined and their
+    UNKNOWN holes are the cases to learn, so every pixel counts.
     """
     if d.get("layer") is not None:
-        return (np.asarray(d["valid"]) > 0).astype(np.uint8)
+        layer = np.asarray(d["layer"])
+        return (np.isin(layer, LOSS_LAYERS) & target_defined(d["target"])).astype(np.uint8)
     return np.ones(np.asarray(d["valid"]).shape, np.uint8)
+
+
+def punch_synthetic_holes(rng: np.random.Generator, pair: dict, bank: list[np.ndarray] | None = None) -> dict:
+    """Addendum 11:17: punch seeded synthetic holes inside layer-1 (observed) regions and put loss on them.
+
+    The hole shape is sampled from bank (real layer-0/2 hole masks) when given, else from the pair's own layer-0/2
+    mask; placed at a random offset so it overlaps layer 1. Returns a copy with rv blacked in the synthetic hole,
+    tri UNKNOWN there, loss_mask 1 there, and synth_hole (HxW uint8). Pairs without layer are returned unchanged.
+    """
+    if pair.get("layer") is None:
+        return pair
+    layer = np.asarray(pair["layer"])
+    obs = layer == LAYER_OBSERVED
+    if not obs.any():
+        return pair
+    shapes = [b for b in (bank or []) if b.any()]
+    if not shapes:
+        own = np.isin(layer, (0, 2))
+        shapes = [own] if own.any() else [None]
+    shp = shapes[int(rng.integers(0, len(shapes)))]
+    h, w = layer.shape
+    if shp is None:
+        hole = np.zeros((h, w), bool)
+        y, x = int(rng.integers(0, h)), int(rng.integers(0, w))
+        hole[max(0, y - 4):y + 4, max(0, x - 4):x + 4] = True
+    else:
+        ys, xs = np.nonzero(shp)
+        oy, ox = int(rng.integers(-ys.min(), h - ys.max())), int(rng.integers(-xs.min(), w - xs.max()))
+        hole = np.zeros((h, w), bool)
+        hole[ys + oy, xs + ox] = True
+    hole &= obs
+    if not hole.any():                                   # no overlap: centre the shape on a random observed px
+        ys, xs = np.nonzero(obs)
+        k = int(rng.integers(0, len(ys)))
+        hole = np.zeros((h, w), bool)
+        hole[max(0, ys[k] - 3):ys[k] + 3, max(0, xs[k] - 3):xs[k] + 3] = True
+        hole &= obs
+    out = dict(pair)
+    rv = np.array(pair["rv"], copy=True)
+    rv[hole] = 0
+    out["rv"] = rv
+    tri = np.array(pair.get("tri", tri_from_pair(pair)), copy=True)
+    tri[hole] = UNKNOWN
+    out["tri"] = tri
+    lm = np.array(pair["loss_mask"], copy=True)
+    lm[hole] = 1
+    out["loss_mask"] = lm
+    out["synth_hole"] = hole.astype(np.uint8)
+    return out
 
 
 def tri_from_masks(observed: np.ndarray, memory: np.ndarray | None = None, sky: np.ndarray | None = None) -> np.ndarray:
@@ -259,7 +320,7 @@ def crop_pair(rng: np.random.Generator, pair: dict, size: int, min_valid: float 
         if frac >= min_valid:
             break
     y, x = best
-    keys = [k for k in ("rv", "valid", "tri", "target", "loss_mask") + GEO_KEYS if k in pair]
+    keys = [k for k in ("rv", "valid", "tri", "target", "loss_mask", "layer", "synth_hole") + GEO_KEYS if k in pair]
     out = {k: pair[k][y:y + size, x:x + size] for k in keys}
     out["meta"] = pair.get("meta", {})
     return out

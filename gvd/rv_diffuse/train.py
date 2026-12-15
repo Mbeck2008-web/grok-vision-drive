@@ -36,7 +36,8 @@ import torch
 import torch.nn.functional as F
 
 from .consistency import prefill
-from .data import PairStream, crop_pair, load_split_manifest, synth_pair
+from .data import (LOW_COVERAGE_FRAC, PairStream, crop_pair, load_split_manifest, punch_synthetic_holes,
+                            synth_pair)
 from .lora_io import file_sha256, load_lora_file, save_lora_file
 from .model import (RVSmoother, TinyBackbone, inject_lora, inject_lora_conv_in, load_lora, lora_parameters,
                     lora_state_dict)
@@ -121,6 +122,55 @@ def masked_latent_loss(x0: torch.Tensor, z_tgt: torch.Tensor, mask: torch.Tensor
     return se.sum() / (w.sum() * z_tgt.shape[1]).clamp_min(1e-8)
 
 
+def loss_breakdown(smoother: RVSmoother, pairs: list[dict], x0: torch.Tensor, z_tgt: torch.Tensor) -> dict:
+    """Report-only losses (no grad): real px per layer 0 / 2 / 5, real {0,2,5}, synthetic-hole px; plus coverage.
+    Real = loss px that are not synthetic holes. Pairs without layer count as real."""
+    dev = x0.device
+
+    def m_of(fn):
+        ms = []
+        for p in pairs:
+            h, w = p["rv"].shape[:2]
+            ms.append(smoother.tri_tensor(fn(p, h, w).astype(np.uint8)))
+        m = torch.cat(ms)
+        ph, pw = x0.shape[-2] * 1 - m.shape[-2], 0
+        return m
+
+    def parts(p, h, w):
+        lm = np.asarray(p["loss_mask"], bool) if "loss_mask" in p else np.ones((h, w), bool)
+        sh = np.asarray(p["synth_hole"], bool) if "synth_hole" in p else np.zeros((h, w), bool)
+        return lm, sh
+
+    def pad(m):
+        return F.pad(m, (0, z_tgt.shape[-1] * 0, 0, 0))
+
+    out = {}
+    groups = {}
+    for p in pairs:
+        pass
+    def group(name, fn):
+        ms = []
+        for p in pairs:
+            h, w = p["rv"].shape[:2]
+            ms.append(torch.from_numpy(fn(p).astype(np.float32))[None, None])
+        m = torch.cat(ms).to(dev)
+        cov = float(m.mean())                                   # pixel-resolution coverage
+        out[name] = float(masked_latent_loss(x0, z_tgt, m)) if m.sum() > 0 else None
+        out[name + "_cov"] = round(cov, 6)
+
+    x_pad_shape = tuple(x0.shape[-2:])
+    for lay in (0, 2, 5):
+        group(f"layer{lay}", lambda p, lay=lay: (np.asarray(p["loss_mask"], bool) & (np.asarray(p["layer"]) == lay)
+                                               & ~(np.asarray(p["synth_hole"], bool) if "synth_hole" in p else False))
+              if "layer" in p and "loss_mask" in p else np.zeros(p["rv"].shape[:2], bool))
+    group("real", lambda p: ((np.asarray(p["loss_mask"], bool) if "loss_mask" in p else np.ones(p["rv"].shape[:2], bool))
+                             & ~(np.asarray(p["synth_hole"], bool) if "synth_hole" in p else False)))
+    group("synth", lambda p: (np.asarray(p["synth_hole"], bool) if "synth_hole" in p else np.zeros(p["rv"].shape[:2], bool)))
+    group("gate02", lambda p: (np.isin(np.asarray(p["layer"]), (0, 2)) & np.asarray(p["loss_mask"], bool))
+          if "layer" in p and "loss_mask" in p else np.zeros(p["rv"].shape[:2], bool))
+    return out
+
+
 def finetune_loss(smoother: RVSmoother, pairs: list[dict], g: torch.Generator, ts: list[int]) -> torch.Tensor:
     bb = smoother.backbone
     x_init, x_tgt, tri, mask, geo = batch_tensors(smoother, pairs)
@@ -131,7 +181,12 @@ def finetune_loss(smoother: RVSmoother, pairs: list[dict], g: torch.Generator, t
     t = torch.tensor(ts, dtype=torch.long)[idx]
     eps = torch.randn(z_init.shape, generator=g)
     x0 = smoother.denoise_x0(smoother.noised(z_init, t, eps), t, cond)
+    with torch.no_grad():
+        finetune_loss.last_breakdown = loss_breakdown(smoother, pairs, x0, z_tgt)   # report-only, read by train()
     return masked_latent_loss(x0, z_tgt, mask)
+
+
+finetune_loss.last_breakdown = None
 
 
 def build(backbone: str, *, weights_root=None, rank: int = 8, seed: int = 0, strength: float | None = None,
@@ -185,7 +240,7 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
           pairs: str | None = None, manifest: str | None = None, manifest_sha: str = DEFAULT_SPLIT_SHA,
           weights_root=None, minutes: float | None = None, log_every: int = 1, fixed_batch: bool = False,
           resume: str | Path | None = None, save_every: int = 0,
-          smoother: RVSmoother | None = None) -> dict:
+          smoother: RVSmoother | None = None, synth_holes: bool = True) -> dict:
     """Run the LoRA fine-tune for steps optimizer steps (total, absolute when resuming); returns a summary.
 
     Each optimizer step averages the gradient of accum micro-batches of batch crops. fixed_batch (overfit
@@ -241,6 +296,8 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
     g = torch.Generator()
     fixed = None
     losses, t_start, micro = [], time.perf_counter(), 0
+    bd_log: list[dict] = []
+    low_cov = 0
 
     def save(step: int) -> Path:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -268,9 +325,19 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
                 rng = np.random.default_rng([seed, step, k])
                 items = [stream.sample(rng, crop) if stream is not None else
                          synthetic_batch(rng, 1, crop)[0] for _ in range(batch)]
+            if stream is not None and synth_holes:
+                hrng = np.random.default_rng([seed, step, k, 0x5A17])
+                items = [punch_synthetic_holes(hrng, it) for it in items]
             fixed = items
             g.manual_seed(_micro_seed(seed, 0 if fixed_batch else step, 0 if fixed_batch else k))
+            finetune_loss.last_breakdown = None
             loss = finetune_loss(sm, items, g, ts)
+            bd = dict(finetune_loss.last_breakdown or {})
+            bd_log.append(bd)
+            if bd.get("gate02_cov", 0.0) < LOW_COVERAGE_FRAC and any("layer" in it for it in items):
+                low_cov += 1
+                print(json.dumps({"step": step, "micro": k, "low_coverage_02": bd.get("gate02_cov"),
+                                  "note": "{0,2} px under 0.5% of the batch (logged, not skipped)"}), flush=True)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss at step {step}")
             loss.backward()     # unscaled; the sum is divided by accum once below (scaling inside backward
@@ -298,6 +365,8 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
         "seconds": secs, "s_per_step": secs / len(losses) if losses else None, "micro_batches": micro,
         "accum": accum, "batch": batch, "crop": crop, "rank": rank, "lora_conv_in": lora_conv_in,
         "peak_rss_mb": peak_rss_mb(), "n_shards": len(stream) if stream is not None else None,
+        "loss_breakdown_last": bd_log[-1] if bd_log else None, "low_coverage_02_batches": low_cov,
+        "synth_holes": bool(synth_holes),
         "base_frozen": param_digest(frozen) == base_before,
         "lora_changed": any(not torch.equal(a, b.detach()) for a, b in zip(lora_before, lora)),
         "lora_params": sum(p.numel() for p in lora), "base_params": sum(p.numel() for p in frozen),

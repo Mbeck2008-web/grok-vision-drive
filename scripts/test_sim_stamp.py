@@ -98,7 +98,7 @@ GOLDEN: dict[str, str] = {
     'raw_layout.json': '8c0cc5cb1646990f0e43472281289b46333c1e151d59d4f2aa3fc8b2bee9f611',
     'signals.jsonl': '014101108b06bd3a3d0b65be9b80fe53c34c15e82932f78cc7a23d0b83e8222c',
     'state.jsonl': 'd15fdcb53371eeed4a948cdf07d8c8551fc4ec1913a87d2c771a82a56d75e038',
-    'ticks.jsonl': 'norm:87c72dbc4c645229cc359ed0f579c406d0e779010775a7399b56ad7f9660db47',
+    'ticks.jsonl': 'norm:d0d619a6cc1fdfdc48a993924fce0bdad99bec4e1bda6d8ad26d175e147d8ad0',
 }
 
 
@@ -567,15 +567,15 @@ def check_map_window_units() -> None:
     from python.data import sim_stamp as ss
 
     prev, cur = (10.0, 100.0), (10.4, 100.2)  # sim at half wall rate
-    f = ss.map_window(prev, cur, 10.1, 10.14)
+    f = ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.0)  # ages 0: the hand values below are the window-only bound
     assert f["sim_how"] == "read" and f["sim_clock"] == cs.CLOCK_SIM, f
     assert abs(f["sim_lo"] - 100.05) < 1e-9 and abs(f["sim_hi"] - 100.07) < 1e-9 and abs(f["sim_est"] - 100.06) < 1e-9, f
     for args in ((None, cur, 10.1, 10.2), (prev, None, 10.1, 10.2), (prev, cur, 9.99, 10.1), (prev, cur, 10.3, 10.41),
                  (prev, cur, 10.2, 10.1), (prev, cur, None, 10.1), (prev, (10.4, 100.0), 10.1, 10.2), (prev, (10.4, 99.0), 10.1, 10.2),
                  ((10.0, 100.0), (11.2, 101.0), 10.5, 10.6)):  # outside, reversed, sim not advancing, > MAX_STAMP_AGE_S apart
-        g = ss.map_window(*args)
+        g = ss.map_window(*args, 0.0, 0.0)
         assert g["sim_how"] == "none" and g["sim_est"] is None and g["sim_clock"] is None, (args, g)
-    st = ss.SimStamper()
+    st = ss.SimStamper(0.0, 0.0)
     a = {"main": {"pc_before": 10.1, "pc_after": 10.14, "cap_how": "changed"}}
     assert st.tick({"main": {"pc_before": 9.9, "pc_after": 9.95}}, 9.99, 10.01, 100.0) == 10.0  # anchor = window middle
     assert st.tick(a, 10.39, 10.41, 100.2) == 10.4
@@ -594,11 +594,36 @@ def check_map_window_units() -> None:
         assert ss.cam_sim_t(row, "main") is None, how
     # declared uncertainty = k * (max ego half-window + camera half-window); "wide" above the 0.02 s bar
     assert abs(f["sim_unc_s"] - 0.01) < 1e-9, f  # k 0.5, camera half-window 0.02
-    lo_hw = ss.map_window((10.0, 100.0, 0.0198), (10.4, 100.2, 0.0), 10.1, 10.14)
-    hi_hw = ss.map_window((10.0, 100.0, 0.0), (10.4, 100.2, 0.0202), 10.1, 10.14)
+    lo_hw = ss.map_window((10.0, 100.0, 0.0198), (10.4, 100.2, 0.0), 10.1, 10.14, 0.0, 0.0)
+    hi_hw = ss.map_window((10.0, 100.0, 0.0), (10.4, 100.2, 0.0202), 10.1, 10.14, 0.0, 0.0)
     assert lo_hw["sim_how"] == "read" and abs(lo_hw["sim_unc_s"] - 0.0199) < 1e-9, lo_hw
     assert hi_hw["sim_how"] == "wide" and abs(hi_hw["sim_unc_s"] - 0.0201) < 1e-9 and hi_hw["sim_est"] is not None, hi_hw
-    st2 = ss.SimStamper()
+    # Amendment 4 B1: the declared State age and render age add to the bound; defaults are 0.1 + 0.1 (unproven -> wide)
+    d = ss.map_window(prev, cur, 10.1, 10.14)
+    assert d["sim_how"] == "wide" and abs(d["sim_unc_s"] - 0.5 * (0.1 + 0.02 + 0.1)) < 1e-9 and d["sim_state_age_s"] == 0.1 and d["sim_render_age_s"] == 0.1, d
+    sa = ss.map_window(prev, cur, 10.1, 10.14, 0.01, 0.0)
+    assert sa["sim_how"] == "read" and abs(sa["sim_unc_s"] - 0.5 * (0.01 + 0.02)) < 1e-9 and sa["sim_est"] == f["sim_est"], sa  # ages never shift the estimate
+    ra = ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.02)
+    assert ra["sim_how"] == "wide" and abs(ra["sim_unc_s"] - 0.5 * (0.02 + 0.02)) < 1e-9, ra
+    for bad_age in (-0.01, float("nan"), float("inf"), None):
+        for kw in ({"state_age_s": bad_age}, {"render_age_s": bad_age}):
+            try:
+                ss.map_window(prev, cur, 10.1, 10.14, **kw)
+            except ValueError:
+                continue
+            raise AssertionError(("a bad age was accepted", kw))
+    # the larger of the two interval rates bounds the anchors' sim-second offsets (the stale-State trace, logs/c017/trace_rate_bias.log)
+    fast_prev = ss.map_window((10.0, 100.0, 0.0, 1.1), cur, 10.1, 10.14, 0.0, 0.0)
+    assert fast_prev["sim_how"] == "wide" and abs(fast_prev["sim_unc_s"] - 1.1 * 0.02) < 1e-9, fast_prev  # k 0.5 alone would say 0.01 / read
+    slow_prev = ss.map_window((10.0, 100.0, 0.0, 0.2), cur, 10.1, 10.14, 0.0, 0.0)
+    assert slow_prev["sim_how"] == "read" and abs(slow_prev["sim_unc_s"] - 0.01) < 1e-9, slow_prev  # the current k is the floor
+    s3 = ss.SimStamper(0.0, 0.0)
+    s3.tick({}, 9.99, 10.01, 100.0)
+    s3.tick({}, 10.19, 10.21, 100.2)  # interval rate 1.0
+    c3 = {"main": {"pc_before": 10.3, "pc_after": 10.34, "cap_how": "changed"}}
+    s3.tick(c3, 10.59, 10.61, 100.3)  # this interval 0.25, previous 1.0
+    assert abs(c3["main"]["sim_unc_s"] - 1.0 * (0.01 + 0.02)) < 1e-6, c3
+    st2 = ss.SimStamper(0.0, 0.0)
     st2.tick({"main": {"pc_before": 9.9, "pc_after": 9.95}}, 9.80, 10.20, 100.0)  # ego read window 0.4 s wide
     w = {"main": {"pc_before": 10.1, "pc_after": 10.14, "cap_how": "changed"}}
     st2.tick(w, 10.38, 10.42, 100.2)

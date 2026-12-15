@@ -130,6 +130,17 @@ def main() -> int:
         judged(good, bs, "summary")
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(corrupt), "--summary", str(bs)], capture_output=True, text=True)
         assert r.returncode == 3 and "Traceback" not in r.stderr and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout, r.stderr[-300:])
+        # an internal error is NOT JUDGED (3), never FAIL (1)
+        orig = W.judge
+        W.judge = lambda *a_, **k_: 1 // 0  # type: ignore[assignment]
+        try:
+            import contextlib
+            import io
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                assert W.main([str(good)]) == 3
+        finally:
+            W.judge = orig
         # only a fully gated clip with a bound summary is judged: <= 0.50 passes, above fails (boundary exact)
         for ratio, want in ((0.4999, 0), (0.50, 0), (0.5001, 1), (0.6629, 1)):
             code, why, _ = W.judge(good, s(ratio)); assert code == want, (ratio, code, want, why)
@@ -151,6 +162,7 @@ def main() -> int:
         norows = td / "norows"; norows.mkdir(); (norows / "state.jsonl").write_text(json.dumps({"t": 1, "ego": {}, "cams": {}}) + "\n", encoding="utf-8")
         assert clip15(norows).returncode == 3  # rows but zero frames: nothing was judged
         assert clip15(corrupt).returncode == 3
+        assert clip15(nondict).returncode == 3
         oldc = td / "oldc"; oldc.mkdir(); (oldc / "state.jsonl").write_text("\n".join(json.dumps(x) for x in old) + "\n", encoding="utf-8")
         r = clip15(oldc); assert r.returncode == 0 and "PASS" in r.stdout, (r.returncode, r.stdout)
         r = clip15(good); assert r.returncode == 1, (r.returncode, r.stdout)

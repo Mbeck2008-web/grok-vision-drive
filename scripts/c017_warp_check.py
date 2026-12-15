@@ -10,14 +10,21 @@ summary.json -> warp_validation.median_ratio_warped_over_unwarped) must be <= 0.
 ClipGeo.c2w patched to take the pose at cam_sim_t (same pattern as logs/rv_pose/measure_warp.py). That tooling is not on main, so the
 ratio comes in as a file; this script gates everything else.
 
-Exit 0 PASS, 1 FAIL (ratio > 0.50), 3 NOT JUDGED (every reason is printed). It exits 3 until a fresh recording with stamps, a clean
+The summary must carry (Amendment 4 B2): clip_state_sha256 (sha256 of the clip's state.jsonl), pose_source "sim_stamp", sim_stamp_module_sha256 (python/data/sim_stamp.py
+at the clip's code_sha), usable_share (matches the clip within 0.001) and warp_validation.pair_ratios (median recomputed; every ratio finite and > 0; >= 20). That binds the verdict
+to the clip, the stamped-pose source and the usable share; it does not authenticate the file, so a human still reads the eval run.
+
+Exit 0 PASS, 1 FAIL (ratio > 0.50), 3 NOT JUDGED (every reason is printed; unreadable inputs and internal errors are 3, never 1). It exits 3 until a fresh recording with stamps, a clean
 code pin that contains python/data/sim_stamp.py, enough usable stamps and a real warp summary all exist. IQU45 provenance cannot be
 verified here; it is printed as unverified. Not exit 0 on clip015 (no stamps).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -28,14 +35,22 @@ sys.path.insert(0, str(ROOT))
 from python.data import sim_stamp  # noqa: E402
 
 WARP_AC = 0.50
-MIN_COVERAGE = 0.50  # of side-camera frames with a usable sim stamp (read/repeat)
-MIN_PAIRS = 20
+MIN_COVERAGE = 0.50  # of side-camera frames with a usable sim stamp (read/repeat); my choice, unratified by GVD
+MIN_PAIRS = 20  # my choice, unratified by GVD
 SIDE_CAMS = ("pillarL", "pillarR", "repeatL", "repeatR", "rear", "chase")
 PASS, FAIL, NOT_JUDGED = 0, 1, 3
 
 
 def _load_rows(path: Path) -> list[dict]:
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
+    """state.jsonl rows; ValueError on anything that is not a JSON object per line (the caller maps it to NOT JUDGED)."""
+    rows = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if line.strip():
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError(f"line {n} is not a JSON object")
+            rows.append(row)
+    return rows
 
 
 def _pin_has_module(sha: str, repo: Path) -> bool:
@@ -43,31 +58,91 @@ def _pin_has_module(sha: str, repo: Path) -> bool:
     return r.returncode == 0
 
 
+def _module_sha256(sha: str, repo: Path) -> str | None:
+    r = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:python/data/sim_stamp.py"], capture_output=True)
+    return hashlib.sha256(r.stdout).hexdigest() if r.returncode == 0 else None
+
+
+def _num(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def _check_summary(sm, state_sha: str | None, share: float | None, code_sha: str | None, repo: Path, why: list[str]) -> float | None:
+    """Binding of the temporal-eval summary to THIS clip (Amendment 4 B2). Returns the verified median ratio or None (reasons appended)."""
+    if not isinstance(sm, dict):
+        why.append("summary unreadable (not a JSON object)")
+        return None
+    wv = sm.get("warp_validation") if isinstance(sm.get("warp_validation"), dict) else {}
+    if not any(k in sm for k in ("clip_state_sha256", "pose_source", "sim_stamp_module_sha256", "usable_share")) or "pair_ratios" not in wv:
+        why.append("summary is not bound to a clip: it needs clip_state_sha256, pose_source, sim_stamp_module_sha256, usable_share and warp_validation.pair_ratios")
+    ratio, n, pairs = wv.get("median_ratio_warped_over_unwarped"), wv.get("n_pairs_ratio"), wv.get("pair_ratios")
+    if _num(ratio) is None and isinstance(ratio, (int, float)) and not isinstance(ratio, bool):
+        why.append(f"warp ratio {ratio!r} is not finite")  # nan / inf
+    elif _num(ratio) is None:
+        why.append("summary has no numeric warp_validation.median_ratio_warped_over_unwarped")
+    elif ratio <= 0:
+        why.append(f"warp ratio {ratio!r} is not > 0")
+    if not isinstance(n, int) or isinstance(n, bool) or n < MIN_PAIRS:
+        why.append(f"summary has {n!r} ratio pairs (< {MIN_PAIRS})")
+    if "pair_ratios" in wv:
+        if not isinstance(pairs, list) or any(_num(x) is None or x <= 0 for x in pairs):
+            why.append("pair_ratios must be a list of finite ratios > 0")
+        else:
+            if isinstance(n, int) and n != len(pairs):
+                why.append(f"n_pairs_ratio {n} != len(pair_ratios) {len(pairs)}")
+            if _num(ratio) is not None and pairs and abs(statistics.median(pairs) - ratio) > 1e-6:
+                why.append(f"median of pair_ratios {statistics.median(pairs):.6f} != reported median {ratio!r}")
+    if any(k in sm for k in ("clip_state_sha256", "pose_source", "sim_stamp_module_sha256", "usable_share")):
+        if state_sha is not None and sm.get("clip_state_sha256") != state_sha:
+            why.append("summary clip_state_sha256 does not match this clip's state.jsonl")
+        if sm.get("pose_source") != "sim_stamp":
+            why.append(f"summary pose_source is {sm.get('pose_source')!r}, not 'sim_stamp'")
+        if code_sha and _pin_has_module(code_sha, repo) and sm.get("sim_stamp_module_sha256") != _module_sha256(code_sha, repo):
+            why.append("summary sim_stamp_module_sha256 does not match python/data/sim_stamp.py at the clip's code_sha (module)")
+        us = _num(sm.get("usable_share"))
+        if us is None or (share is not None and abs(us - share) > 0.001):
+            why.append(f"summary usable_share {sm.get('usable_share')!r} does not match the clip's {share if share is None else round(share, 4)!r} (usable_share)")
+    if why:
+        return None
+    return float(ratio)
+
+
 def judge(clip_dir: Path, summary: Path | None, repo: Path = ROOT) -> tuple[int, list[str], dict]:
+    """Exit code, reasons, info. Every unreadable input or gate is NOT JUDGED (never an exception, never FAIL)."""
     why: list[str] = []
-    info: dict = {"provenance": "IQU45 not verifiable by this script"}
+    info: dict = {"provenance": "IQU45 not verifiable by this script",
+                  "binding": "summary is bound to the clip by hash, pose source and usable share; it is not authenticated"}
     clip_dir = Path(clip_dir)
     state = clip_dir / "state.jsonl"
     rows: list[dict] = []
+    state_sha = share = code_sha = None
     if not state.is_file():
         why.append(f"no recording: {state} missing")
     else:
-        rows = _load_rows(state)
-        side = [(k, c) for k, r in enumerate(rows) for c in (r.get("cams") or {}) if c in SIDE_CAMS]
-        usable = sum(sim_stamp.cam_sim_t(rows[k], c) is not None for k, c in side)
-        wide = sum(((rows[k]["cams"][c]).get("sim_how") == "wide") for k, c in side)
-        info.update(side_frames=len(side), usable=usable, wide=wide)
-        cov = usable / len(side) if side else 0.0
-        if cov < MIN_COVERAGE:
-            why.append(f"usable sim stamps on {usable}/{len(side)} side-camera frames ({cov:.2f} < {MIN_COVERAGE}); wide {wide}")
+        try:
+            raw = state.read_bytes()
+            state_sha = hashlib.sha256(raw).hexdigest()
+            rows = _load_rows(state)
+        except (ValueError, OSError):
+            rows = []
+            why.append("state.jsonl unreadable (corrupt JSON, not rows of objects, or I/O error)")
+        else:
+            side = [(k, c) for k, r in enumerate(rows) for c in (r.get("cams") or {}) if c in SIDE_CAMS]
+            usable = sum(sim_stamp.cam_sim_t(rows[k], c) is not None for k, c in side)
+            wide = sum(((rows[k]["cams"][c]).get("sim_how") == "wide") for k, c in side)
+            share = usable / len(side) if side else 0.0
+            info.update(side_frames=len(side), usable=usable, wide=wide)
+            if share < MIN_COVERAGE:
+                why.append(f"usable sim stamps on {usable}/{len(side)} side-camera frames ({share:.2f} < {MIN_COVERAGE}); wide {wide}")
     cj = clip_dir / "collect.json"
     if not cj.is_file():
         why.append("collect.json missing (no code pin)")
     else:
         try:
             pin = json.loads(cj.read_text(encoding="utf-8"))
-        except ValueError:
+        except (ValueError, OSError):
             pin = {}
+        pin = pin if isinstance(pin, dict) else {}
         sha = pin.get("code_sha")
         if not sha or not isinstance(sha, str):
             why.append("collect.json has no code_sha")
@@ -75,21 +150,21 @@ def judge(clip_dir: Path, summary: Path | None, repo: Path = ROOT) -> tuple[int,
             why.append(f"code pin dirty or unknown (code_dirty={pin.get('code_dirty')!r})")
         elif not _pin_has_module(sha, repo):
             why.append(f"code_sha {sha[:10]} does not contain python/data/sim_stamp.py (or is unknown here)")
+        else:
+            code_sha = sha
     ratio = None
     if summary is None or not Path(summary).is_file():
         why.append("no temporal warp summary (--summary summary.json from the temporal eval run on this clip)")
     else:
         try:
-            wv = json.loads(Path(summary).read_text(encoding="utf-8")).get("warp_validation") or {}
-            ratio = wv.get("median_ratio_warped_over_unwarped")
-            n = wv.get("n_pairs_ratio")
-        except ValueError:
-            ratio, n = None, None
-        if not isinstance(ratio, (int, float)) or isinstance(ratio, bool):
-            why.append("summary has no numeric warp_validation.median_ratio_warped_over_unwarped")
-        elif not isinstance(n, int) or n < MIN_PAIRS:
-            why.append(f"summary has {n!r} ratio pairs (< {MIN_PAIRS})")
-    info["ratio"] = ratio
+            sm = json.loads(Path(summary).read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            sm = None
+            why.append("summary unreadable (corrupt JSON or I/O error)")
+        if sm is not None:
+            ratio = _check_summary(sm, state_sha, share, code_sha, repo, why)
+            if isinstance(sm, dict):
+                info["ratio"] = (sm.get("warp_validation") or {}).get("median_ratio_warped_over_unwarped") if isinstance(sm.get("warp_validation"), dict) else None
     if why:
         return NOT_JUDGED, why, info
     return (PASS if ratio <= WARP_AC else FAIL), [f"warp ratio {ratio} vs <= {WARP_AC}"], info
@@ -100,7 +175,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("clip_dir")
     ap.add_argument("--summary", default=None)
     a = ap.parse_args(argv)
-    code, why, info = judge(Path(a.clip_dir), Path(a.summary) if a.summary else None)
+    try:
+        code, why, info = judge(Path(a.clip_dir), Path(a.summary) if a.summary else None)
+    except Exception as exc:  # noqa: BLE001 - a crash must never read as FAIL (exit 1)
+        import traceback
+
+        traceback.print_exc(file=sys.stderr)
+        code, why, info = NOT_JUDGED, [f"internal error, nothing judged: {exc!r}"], {}
     word = {PASS: "PASS", FAIL: "FAIL", NOT_JUDGED: "NOT JUDGED"}[code]
     print(f"c017 W1 warp <= {WARP_AC}: {word}")
     for line in why:

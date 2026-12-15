@@ -679,6 +679,16 @@ def build_parser() -> argparse.ArgumentParser:
             "(python/data/sim_stamp.py). Wall fields unchanged. off (default): the recording is byte-identical."
         ),
     )
+    parser.add_argument(
+        "--sim-state-age-s", type=float, default=0.1,
+        help=("--sim-stamp: declared bound (perf s) on how long before the ego read window the State sample may have been taken (a cached State; "
+              "clip015's State.time sits on a 0.1 s grid). Default 0.1 = unproven, conservative: every stamp is 'wide' until the live probe P-A sets a smaller bound."),
+    )
+    parser.add_argument(
+        "--sim-render-age-s", type=float, default=0.1,
+        help=("--sim-stamp: declared bound (perf s) on how long before its read window a camera frame may have been rendered. Default 0.1 = unproven, "
+              "conservative (clip015 re-serves frames at ~0.125 s gaps); a smaller bound needs the live probe P-B."),
+    )
     return parser
 
 
@@ -2252,7 +2262,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         if str(getattr(args, "sim_stamp", "off")) == "on":
             from python.data.sim_stamp import SimStamper
 
-            sim_stamper = SimStamper()
+            sim_stamper = SimStamper(float(args.sim_state_age_s), float(args.sim_render_age_s))
             print("collect sim_stamp on (cams.<id>.sim_* on State.time via ego polls)", flush=True)
         # Training-only depth/sem drop to every other frame per camera while the
         # loop runs behind the 10 Hz plan; colour frames are never thinned.

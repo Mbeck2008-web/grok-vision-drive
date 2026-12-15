@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """c017: the FULL clip015 must read through the sim-stamp loader as an old clip (no stamps, row-pose fallback).
 
-Exit 0 pass, 1 fail, 3 NOT JUDGED when the clip is not on this machine (never a silent pass). Not a test_*.py on purpose: CI has no clip015;
+Exit 0 pass, 1 fail, 3 NOT JUDGED when the clip is not on this machine, is empty (0 frames) or unreadable (never a silent pass). Not a test_*.py on purpose: CI has no clip015;
 the committed 40-row fixture is judged in scripts/test_sim_stamp.py (check_old_clip_reads).
 """
 from __future__ import annotations
@@ -24,7 +24,13 @@ def main() -> int:
     if not p.is_file():
         print(f"c017 old-clip read: NOT JUDGED ({p} not found)")
         return 3
-    rows = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+    try:
+        rows = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+        if not all(isinstance(r, dict) for r in rows):
+            raise ValueError("a row is not a JSON object")
+    except (ValueError, OSError) as exc:
+        print(f"c017 old-clip read: NOT JUDGED ({p} unreadable: {exc})")
+        return 3
     n = bad = 0
     for k, r in enumerate(rows):
         for c in r.get("cams", {}):
@@ -32,6 +38,9 @@ def main() -> int:
             if (sim_stamp.cam_sim_t(r, c) is not None or sim_stamp.pose_at_cam(rows, k, c) is not None
                     or cs.pose_bracket(rows, k, c)["how"] != "unstamped"):
                 bad += 1
+    if n == 0:
+        print(f"c017 old-clip read: NOT JUDGED ({len(rows)} rows, 0 frames: nothing was read)")
+        return 3
     print(f"c017 old-clip read: {'PASS' if not bad else 'FAIL'} ({len(rows)} rows, {n} frames, {bad} resolved/stamped unexpectedly)")
     return 0 if not bad else 1
 

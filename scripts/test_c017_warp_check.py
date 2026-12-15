@@ -50,7 +50,7 @@ def _stamped_rows(n: int = 10, how: str = "read", **ages) -> list[dict]:
         cams = {"main": {"file": "m%d" % i}}
         for c in ("pillarL", "pillarR"):
             cams[c] = {"file": "%s%d" % (c, i), "sim_clock": "sim_state", "sim_est": 10.0 + 0.1 * i, "sim_how": how, "sim_unc_s": 0.01, **_age_fields(**ages)}
-        rows.append({"t": 1.0 + i, "segment": 0, "ego": {"sim_t": 10.0 + 0.1 * i, "pos": [0, i, 0], "dir": [0, 1, 0]}, "cams": cams})
+        rows.append({"t": 1.0 + i, "segment": 0, "ego": {"sim_t": 10.0 + 0.1 * i, "sim_pc": 100.0 + 0.2 * i, "pos": [0, i, 0], "dir": [0, 1, 0]}, "cams": cams})
     return rows
 
 
@@ -154,6 +154,65 @@ def check_age_gate(td: Path, share_rows, S) -> None:
     relclip = _clip(rel, [dict(r_, cams={c: dict(m, **relf) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)])
     assert S.judge(relclip)[0] == 0
     print("  age gate: floor / probe reference cases ok")
+
+
+
+def check_ruling_1135_edges(td: Path, share_rows, S) -> None:
+    """GVD ruling 11:35 (Amendment 6): both sides of the floor (0.1 s), the ceiling (3.0) and PROBE_MIN_N (100), for BOTH checkers; never clamped;
+    an observed local sim rate over the declared ceiling -> NOT JUDGED (3)."""
+    def with_ages(rows, state=0.02, render=0.02, probe=True, rate=1.1):
+        return [dict(r_, cams={c: dict(m, **_age_fields(state, render, probe, rate)) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in rows]
+
+    def run(name, rows):
+        clip = _clip(td / name, rows)
+        wc, ww, wi = W.judge(clip, _summary(td / (name + ".summary.json"), 0.3, 40, clip))
+        sc, sw, si = S.judge(clip)
+        return clip, (wc, ww), (sc, sw)
+
+    def not_judged(name, rows, word):
+        clip, (wc, ww), (sc, sw) = run(name, rows)
+        assert wc == 3 and any(word in x for x in ww), (name, wc, ww)
+        assert sc == 3 and any(word in x for x in sw), (name, sc, sw)
+        after = [json.loads(x) for x in (clip / "state.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert after == rows, (name, "judging changed the recorded rows (clamped?)")
+
+    def on_merits(name, rows):
+        clip, (wc, ww), (sc, sw) = run(name, rows)
+        assert sc == 0, (name, sc, sw)
+        assert wc == 3 and len(ww) == 1 and "re-measure" in ww[0], (name, wc, ww)  # W1 never exits 0/1 (F4)
+
+    base = share_rows(100)
+    for key in ("state", "render"):
+        for v, word in ((0.1, "unproven"), (0.1001, "unproven"), (0.0999, "refused")):
+            kw = {"state": 0.1, "render": 0.1, key: v}
+            not_judged("edge_%s_%s" % (key, v), with_ages(base, probe=False, rate=3.0, **kw), word)
+    for v, word in ((3.0, "unproven"), (3.001, "unproven"), (2.999, "refused")):
+        not_judged("edge_rate_%s" % v, with_ages(base, state=0.1, render=0.1, probe=False, rate=v), word)
+    on_merits("edge_state_probe", with_ages(base, state=0.0999, render=0.1, rate=3.0))
+    on_merits("edge_render_probe", with_ages(base, state=0.1, render=0.0999, rate=3.0))
+    on_merits("edge_rate_probe", with_ages(base, state=0.1, render=0.1, rate=2.999))
+    on_merits("edge_all_low_probe", with_ages(base, state=0.0999, render=0.0999, rate=2.999))
+    f = _write_probe(td / "probe_edge_hi.json", {**PROBE_OK, "probes": {**PROBE_OK["probes"], "P-A": {"state_age_max_s": 0.09995, "n": 100}}})
+    not_judged("edge_state_probe_hi", [dict(r_, cams={c: dict(m, **f) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(base, state=0.0999)], "measured")
+    for tag, probes_, ok in (("n99a", {"P-A": {"state_age_max_s": 0.015, "n": 99}}, False), ("n100a", {"P-A": {"state_age_max_s": 0.015, "n": 100}}, True),
+                             ("n99b", {"P-B": {"render_age_max_s": 0.015, "n": 99}}, False), ("n100b", {"P-B": {"render_age_max_s": 0.015, "n": 100}}, True),
+                             ("n99r", {"P-R": {"sim_rate_max": 1.0, "n": 99}}, False), ("n100r", {"P-R": {"sim_rate_max": 1.0, "n": 100}}, True)):
+        f = _write_probe(td / ("probe_%s.json" % tag), {**PROBE_OK, "probes": {**PROBE_OK["probes"], **probes_}})
+        rows = [dict(r_, cams={c: dict(m, **f) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(base)]
+        on_merits("edge_" + tag, rows) if ok else not_judged("edge_" + tag, rows, "n >= 100")
+
+    def with_jump(rows, ds, at=50):
+        return [dict(r_, ego=dict(r_["ego"], sim_t=r_["ego"]["sim_t"] + (ds if i >= at else 0.0))) for i, r_ in enumerate(rows)]
+    ok_rows = with_ages(base)
+    on_merits("rate_obs_ok", ok_rows)
+    on_merits("rate_obs_equal", with_jump(ok_rows, 1.1 * 0.2 - 0.1))
+    not_judged("rate_obs_over", with_jump(ok_rows, 1.1001 * 0.2 - 0.1), "over the declared")
+    not_judged("rate_obs_way_over", with_jump(ok_rows, 0.5), "over the declared")
+    nopc = [dict(r_, ego={k: v for k, v in r_["ego"].items() if k != "sim_pc"}) for r_ in ok_rows]
+    not_judged("rate_obs_nopc", nopc, "cannot be computed")
+    onepc = [dict(r_, ego={k: v for k, v in r_["ego"].items() if k != "sim_pc"}) if i == 30 else r_ for i, r_ in enumerate(ok_rows)]
+    not_judged("rate_obs_one_nopc", onepc, "cannot be computed")
+    print("  ruling 11:35 edges: floor / ceiling / probe n / observed rate over ceiling ok")
 
 
 def main() -> int:
@@ -260,7 +319,7 @@ def main() -> int:
             for i in range(n + 1):
                 cams = {"pillarL": {"file": "m%d" % i, "sim_clock": "sim_state", "sim_est": 10.0 + 0.1 * i, "sim_unc_s": 0.01,
                                  **_age_fields(), "sim_how": "read" if i - 1 < n_usable else "wide"}}
-                rows.append({"t": 1.0 + i, "segment": 0, "ego": {"sim_t": 10.0 + 0.1 * i, "pos": [0, i, 0], "dir": [0, 1, 0]}, "cams": cams})
+                rows.append({"t": 1.0 + i, "segment": 0, "ego": {"sim_t": 10.0 + 0.1 * i, "sim_pc": 100.0 + 0.2 * i, "pos": [0, i, 0], "dir": [0, 1, 0]}, "cams": cams})
             rows[0]["cams"]["pillarL"].update(sim_how="none", sim_est=None, sim_clock=None)  # the first tick never has a stamp: it is not counted
             return rows
 
@@ -282,6 +341,7 @@ def main() -> int:
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_stamp_share_check.py"), str(td / "share_def")], capture_output=True, text=True)
         assert r.returncode == 3 and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout)
         check_age_gate(td, share_rows, S)
+        check_ruling_1135_edges(td, share_rows, S)
         orig_j = S.judge
         S.judge = lambda *a_, **k_: 1 // 0  # type: ignore[assignment]
         try:

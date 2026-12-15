@@ -106,30 +106,25 @@ GOLDEN: dict[str, str] = {
 # its named keys; then those keys are deleted (at any depth) and the rest is compared as parsed JSON (sorted keys). No file is dropped.
 # Derived from 6 base runs + 1 head flag-off run (logs/c017/discover_timekeys.py, disc_runs.json): these are the ONLY paths that differ between
 # runs of the same code on the stub; every other byte of every file is equal.
-#   ticks.jsonl  enc_s, commit_s  writer-thread wall seconds;  q, q_mb  writer queue depth / MB (thread timing)   -> time / thread timing
-#                (commit_s and q_mb were added after a flake under box load 47: 2/60 runs differed only in commit_s, logs/c017/loaddiff2.log)
+#   ticks.jsonl  enc_s, commit_s  writer-thread wall seconds;  q  writer queue depth (thread timing)   -> time / thread timing
+#                (commit_s was added after a flake under box load 47: 2/60 runs differed only in commit_s, logs/c017/loaddiff2.log;
+#                 q_mb is NOT ignored: it is 0.0 on every stub tick, Amendment 4 B4)
 #   collect.json argv, stop_detail  temp folder names (random per run);  code_sha, code_dirty  git state of the tree   -> run location / provenance (not time)
 IGNORED_KEYS: dict[str, frozenset] = {
-    "ticks.jsonl": frozenset({"enc_s", "commit_s", "q", "q_mb"}),
+    "ticks.jsonl": frozenset({"enc_s", "commit_s", "q"}),
     "collect.json": frozenset({"argv", "stop_detail", "code_sha", "code_dirty"}),
 }
 
 
 def strip_named(obj, names):
-    """Copy of a parsed JSON value without the keys in names (any depth). Nothing else is touched."""
+    """Copy of a parsed JSON document without the TOP-LEVEL keys in names (depth 0 only). Nothing else is touched."""
     if isinstance(obj, dict):
-        return {k: strip_named(v, names) for k, v in obj.items() if k not in names}
-    if isinstance(obj, list):
-        return [strip_named(v, names) for v in obj]
+        return {k: v for k, v in obj.items() if k not in names}
     return obj
 
 
 def _has_named(obj, names) -> bool:
-    if isinstance(obj, dict):
-        return any(k in names for k in obj) or any(_has_named(v, names) for v in obj.values())
-    if isinstance(obj, list):
-        return any(_has_named(v, names) for v in obj)
-    return False
+    return isinstance(obj, dict) and any(k in names for k in obj)
 
 
 def normalised_sha(rel: str, data: bytes) -> str:
@@ -216,12 +211,17 @@ class _Cam:
         c.advance(c.rng.uniform(0.002, 0.010))
         self.reads += 1
         if self.last is None or self.reads % REPEAT_EVERY != 0:
-            self.last = encode(int(round(c.sim * 1000.0)))
+            self.last = encode(int(round((c.sim - STUB["render_lag"] * c.rate) * 1000.0)))
         c.advance(c.rng.uniform(0.002, 0.010))
         return {"colour": self.last.copy()}
 
 
 PLACE = {"where": "pre_ego", "width": (0.10, 0.30)}
+# Stub realism knobs (Amendment 4 B1); all 0 = fresh State and fresh frames (the original stub).
+#   state_lag  : State is sampled this many perf seconds before the middle of the ego read (a cached State)
+#   state_grid : State.time is quantised down to this grid (a cached 10 Hz State; 0.1 as on clip015)
+#   render_lag : the picture was rendered this many perf seconds before its read
+STUB = {"state_lag": 0.0, "state_grid": 0.0, "render_lag": 0.0}
 # pre_ego : the 0.10-0.30 s work gap sits between _poll_cameras and the ego read (outside both windows)
 # in_start: the gap is INSIDE the ego read window and State is sampled at its START
 # in_end  : the gap is INSIDE the ego read window and State is sampled at its END (cdccd44's placement)
@@ -244,7 +244,10 @@ class _Vehicle(tick._Vehicle):
         w = c.rng.uniform(*PLACE["width"]) if where != "pre_ego" else 0.0
         if where == "in_end":
             c.advance(w)
-        s = c.sim
+        s = c.sim - STUB["state_lag"] * c.rate
+        if STUB["state_grid"] > 0.0:
+            g = STUB["state_grid"]
+            s = math.floor((s + STATE_AHEAD_S) / g) * g - STATE_AHEAD_S
         c.sample_pc.append(c.t - 4000.0)
         self.state["time"] = s + STATE_AHEAD_S
         self.state["pos"] = [0.4, 12.0 + V * s, 0.5]
@@ -264,13 +267,13 @@ class _ClockView:
         self.tick_gaps = tick_gaps
 
 
-def run(extra: list[str], *, seed: int = 15, polls: int = 24, where: str = "pre_ego", width: tuple = (0.10, 0.30)):
+def run(extra: list[str], *, seed: int = 15, polls: int = 24, where: str = "pre_ego", width: tuple = (0.10, 0.30), stub: dict | None = None):
     """One collector run on the stub, in a fresh interpreter (a second in-process run inherits module state
     and is not reproducible). Returns (rows, {relpath: sha256}, {relpath: picture sim}, clock view, error, stdout)."""
     import subprocess
 
     cmd = [sys.executable, str(Path(__file__).resolve()), "--child", json.dumps({"extra": list(extra), "seed": seed, "polls": polls,
-                                                                                   "where": where, "width": list(width)})]
+                                                                                   "where": where, "width": list(width), "stub": dict(stub or {})})]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=str(ROOT))
     marker = "@@SIMSTAMP@@"
     line = next((x for x in proc.stdout.splitlines() if x.startswith(marker)), None)
@@ -284,6 +287,7 @@ def run(extra: list[str], *, seed: int = 15, polls: int = 24, where: str = "pre_
 
 def _child(spec: dict) -> None:
     PLACE["where"], PLACE["width"] = spec.get("where", "pre_ego"), tuple(spec.get("width", (0.10, 0.30)))
+    STUB.update({k: float(v) for k, v in (spec.get("stub") or {}).items()})
     rows, hashes, pictures, clock, error, text = _run_inproc(spec["extra"], seed=int(spec["seed"]), polls=int(spec["polls"]))
     print("@@SIMSTAMP@@" + json.dumps({"rows": rows, "hashes": hashes, "norm": LAST["norm"], "texts": LAST["texts"], "pictures": pictures, "tick_gaps": clock.tick_gaps,
                                        "error": None if error is None else repr(error), "text": text[-4000:]}))
@@ -383,7 +387,7 @@ def _row_pose(row):
 def check_flag_on_accuracy() -> dict:
     from python.data import sim_stamp
 
-    rows, _h, pictures, clock, error, text = run(["--sim-stamp", "on"])
+    rows, _h, pictures, clock, error, text = run(_flag_args())
     assert error is None, (error, text[-800:])
     frames = _cam_frames(rows, pictures)
     assert len(frames) >= 15, (len(frames), text[-600:])
@@ -419,7 +423,7 @@ def check_flag_on_accuracy() -> dict:
 
 
 def check_repeat_carries_previous_stamp() -> None:
-    rows, _h, pictures, _c, error, text = run(["--sim-stamp", "on"])
+    rows, _h, pictures, _c, error, text = run(_flag_args())
     assert error is None, (error, text[-800:])
     reps = 0
     for k, row in enumerate(rows):
@@ -437,7 +441,7 @@ def check_repeat_carries_previous_stamp() -> None:
 
 
 def check_flag_on_fields() -> None:
-    rows, _h, _p, _c, error, text = run(["--sim-stamp", "on"], polls=8)
+    rows, _h, _p, _c, error, text = run(_flag_args(), polls=8)
     assert error is None, (error, text[-800:])
     assert rows, text[-600:]
     for row in rows:
@@ -445,9 +449,10 @@ def check_flag_on_fields() -> None:
         ego = row["ego"]  # the anchor is the middle of the ego read window (the pose's own read)
         assert abs(ego["sim_pc"] - 0.5 * (ego["pc_before"] + ego["pc_after"])) < 2e-6, ego
         for cid, meta in row["cams"].items():
-            for key in ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock", "sim_unc_s"):
+            for key in ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock", "sim_unc_s", "sim_state_age_s", "sim_render_age_s"):
                 assert key in meta, (cid, sorted(meta))
             assert "t" in meta  # wall clock stays its own field
+            assert meta["sim_state_age_s"] == 0.0 and meta["sim_render_age_s"] == 0.0, meta  # the declared stub assumption is written next to each stamp
             if meta["sim_est"] is not None:
                 assert meta["sim_lo"] <= meta["sim_est"] <= meta["sim_hi"] <= row["ego"]["sim_t"] + 1e-9, (meta, row["ego"])
     print(f"  flag on: {len(rows)} rows carry sim_lo/est/hi/how/clock + ego.sim_pc; wall t kept")
@@ -479,18 +484,25 @@ def check_normaliser_units() -> None:
         IGNORED_KEYS.clear()
         IGNORED_KEYS["x.json"] = frozenset({"wall"})
         a = json.dumps({"wall": 1.0, "n": {"wall": 2, "v": 3}, "v": [{"wall": 4, "z": 5}]}).encode()
-        b = json.dumps({"v": [{"z": 5, "wall": 99}], "n": {"v": 3, "wall": 7}, "wall": 8.5}).encode()
+        b = json.dumps({"v": [{"z": 5, "wall": 4}], "n": {"v": 3, "wall": 2}, "wall": 8.5}).encode()
         assert normalised_sha("x.json", a) == normalised_sha("x.json", b)  # only the named key differs
         c = json.dumps({"wall": 1.0, "n": {"wall": 2, "v": 4}, "v": [{"wall": 4, "z": 5}]}).encode()
         assert normalised_sha("x.json", a) != normalised_sha("x.json", c)  # another value differs
         d = json.dumps({"wall": 1.0, "extra": 1, "n": {"wall": 2, "v": 3}, "v": [{"wall": 4, "z": 5}]}).encode()
         assert normalised_sha("x.json", a) != normalised_sha("x.json", d)  # an added key shows
         assert normalised_sha("y.json", a) != normalised_sha("y.json", b)  # not named for this file: raw compare
+        # depth 0 only: a nested key with the same name is real data and must show
+        n1 = json.dumps({"wall": 1, "n": {"wall": 2}}).encode()
+        n2 = json.dumps({"wall": 9, "n": {"wall": 3}}).encode()
+        assert normalised_sha("x.json", n1) != normalised_sha("x.json", n2), "a nested key was stripped"
+        l1 = json.dumps({"v": [{"wall": 4}]}).encode()
+        l2 = json.dumps({"v": [{"wall": 5}]}).encode()
+        assert normalised_sha("x.json", l1) != normalised_sha("x.json", l2), "a key inside a list was stripped"
         assert normalised_sha("z.png", b"ab") == hashlib.sha256(b"ab").hexdigest()
     finally:
         IGNORED_KEYS.clear()
         IGNORED_KEYS.update(saved)
-    print("  normaliser: strips only the named keys of the named file")
+    print("  normaliser: strips only the named top-level keys of the named file")
 
 
 def _flag_exists() -> bool:
@@ -597,7 +609,22 @@ def check_map_window_units() -> None:
     print("  map_window/SimStamper units ok")
 
 
-def _flag_args() -> list[str]:
+def _ages_exist() -> bool:
+    return "--sim-state-age-s" in Path(collect.__file__).read_text(encoding="utf-8")
+
+
+def _flag_args(state_age: float = 0.0, render_age: float = 0.0) -> list[str]:
+    """--sim-stamp on; the stub's State and frames are fresh by construction, so its tests declare ages 0 (named assumption)."""
+    if not _flag_exists():
+        return []
+    out = ["--sim-stamp", "on"]
+    if _ages_exist():
+        out += ["--sim-state-age-s", str(state_age), "--sim-render-age-s", str(render_age)]
+    return out
+
+
+def _default_age_args() -> list[str]:
+    """--sim-stamp on and NOTHING else: the recorder's own (conservative) age defaults."""
     return ["--sim-stamp", "on"] if _flag_exists() else []
 
 
@@ -636,63 +663,150 @@ def check_recorded_stamps_within_bar() -> None:
     assert kinds["row"] <= 0.1 * len(frames), ("too many frames without any capture stamp", kinds)
 
 
-# A2: (label, where, width, coverage required)
+# Amendment 4b (GVD ruling 10:22 AM CT): placements x PREREGISTERED seeds, 40 polls each. Stamped share is report-only offline.
+SEEDS = (1, 2, 3, 4, 5, 6, 7, 8)
+SEED_POLLS = 40
 CASES = [
-    ("P1 gap before the ego read", "pre_ego", (0.10, 0.30), 0.90),
-    ("P2s narrow window, sampled at start", "in_start", (0.004, 0.03), 0.90),
-    ("P2e narrow window, sampled at end", "in_end", (0.004, 0.03), 0.90),
-    ("P2s wide window, sampled at start", "in_start", (0.10, 0.30), None),
-    ("P2e wide window, sampled at end", "in_end", (0.10, 0.30), None),
+    ("P1 gap before the ego read", "pre_ego", (0.10, 0.30)),
+    ("P2s narrow window, sampled at start", "in_start", (0.004, 0.03)),
+    ("P2e narrow window, sampled at end", "in_end", (0.004, 0.03)),
+    ("P2s wide window, sampled at start", "in_start", (0.10, 0.30)),
+    ("P2e wide window, sampled at end", "in_end", (0.10, 0.30)),
 ]
 
 
-def _case_stats(label, where, width):
+def _classify(rows, pictures):
+    """Per frame after row 0: resolved (loader gives a pose) -> its error; otherwise a fallback -> its stamp's declared bound vs the true error."""
     from python.data import sim_stamp
 
-    rows, _h, pictures, clock, error, text = run(_flag_args(), where=where, width=width)
-    assert error is None, (label, error, text[-800:])
     frames = [f for f in _cam_frames(rows, pictures) if f[0] >= 1]
-    assert len(frames) >= 15, (label, len(frames))
-    res_e, est_e, viol, resolved = [], [], 0, 0
+    res_e, fb_e, fb_viol, none_n, est_e = [], [], 0, 0, []
     for k, cid, truth in frames:
         meta = rows[k]["cams"][cid]
         p = sim_stamp.pose_at_cam(rows, k, cid)
         if p is not None:
-            resolved += 1
             res_e.append(_pose_err_s(p, truth))
-        if meta.get("sim_est") is not None:
-            pe = cs.ego_pose_at(rows, k, meta["sim_est"], cs.CLOCK_SIM)
-            if pe is not None:
-                e = _pose_err_s(pe, truth)
-                est_e.append(e)
-                if "sim_unc_s" in meta and meta["sim_unc_s"] is not None and e > meta["sim_unc_s"] + 0.001:
-                    viol += 1
-    return {"label": label, "n": len(frames), "resolved": resolved, "cov": resolved / len(frames), "res_max": max(res_e) if res_e else None,
-            "est_max": max(est_e) if est_e else None, "unc_violations": viol, "gap_min": min(clock.tick_gaps), "gap_max": max(clock.tick_gaps)}
+            continue
+        est, unc = meta.get("sim_est"), meta.get("sim_unc_s")
+        pe = None if est is None or unc is None else cs.ego_pose_at(rows, k, est, cs.CLOCK_SIM)
+        if pe is None:
+            none_n += 1  # fallback with no declared bound
+            continue
+        e = _pose_err_s(pe, truth)
+        est_e.append(e)
+        fb_e.append(e)
+        if e > unc + 0.001:
+            fb_viol += 1
+    return {"n": len(frames), "resolved": len(res_e), "res_max": max(res_e) if res_e else None, "fb_n": len(fb_e), "fb_viol": fb_viol,
+            "fb_max": max(fb_e) if fb_e else None, "none": none_n}
 
 
 def check_gap_placements() -> None:
-    """A2: both placements, narrow and wide ego windows. Resolved frames meet the bar; declared uncertainty bounds the error."""
-    out, wide_est = [], []
-    for label, where, width, need in CASES:
-        st = _case_stats(label, where, width)
-        out.append((st, need))
-        print("  %-38s n=%2d resolved=%2d cov=%.2f resolved-max=%s sim_est-max=%s unc-violations=%d tick gaps %.3f-%.3f s" % (
-            label, st["n"], st["resolved"], st["cov"], "-" if st["res_max"] is None else "%.4f" % st["res_max"],
-            "-" if st["est_max"] is None else "%.4f" % st["est_max"], st["unc_violations"], st["gap_min"], st["gap_max"]))
-    for st, need in out:
-        assert st["res_max"] is None or st["res_max"] <= BOUND_S, (st["label"], "a frame the loader resolves is above the bar", st)
-    for st, need in out:
-        assert st["unc_violations"] == 0, (st["label"], "error above the stamp's declared uncertainty", st)
-    for st, need in out:
-        if need is not None:
-            assert st["cov"] >= need, (st["label"], "coverage below the preregistered floor", st)
-        else:
-            wide_est.append(st["est_max"] or 0.0)
-    assert max(wide_est) > BOUND_S, ("wide in-window sim_est would have met the bar: withdraw the wide-case statement", wide_est)
+    """AC3 (GVD ruling): on 8 preregistered seeds x 5 placements, 100% of RESOLVED frames are <= 0.02 s and 100% of fallback frames
+    carry a declared sim_unc_s that bounds their true error. The stamped share is reported per seed (not a pass/fail offline)."""
+    tot = {"n": 0, "resolved": 0, "fb_n": 0, "fb_viol": 0, "none": 0}
+    res_max, fb_max, wide_est = 0.0, 0.0, []
+    bad_res, bad_fb, bad_none = [], [], []
+    for label, where, width in CASES:
+        shares = []
+        for seed in SEEDS:
+            rows, _h, pictures, _clock, error, text = run(_flag_args(), seed=seed, polls=SEED_POLLS, where=where, width=width)
+            assert error is None, (label, seed, error, text[-800:])
+            st = _classify(rows, pictures)
+            assert st["n"] >= 40, (label, seed, st)
+            shares.append(st["resolved"] / st["n"])
+            for key in tot:
+                tot[key] += st[key]
+            if st["res_max"] is not None:
+                res_max = max(res_max, st["res_max"])
+                if st["res_max"] > BOUND_S:
+                    bad_res.append((label, seed, st["res_max"]))
+            if st["fb_max"] is not None:
+                fb_max = max(fb_max, st["fb_max"])
+                if where != "pre_ego" and width[1] > 0.1:
+                    wide_est.append(st["fb_max"])
+            if st["fb_viol"]:
+                bad_fb.append((label, seed, st["fb_viol"], st["fb_n"]))
+            if st["none"]:
+                bad_none.append((label, seed, st["none"]))
+        print("  %-38s stamped share per seed %s" % (label, " ".join("%.2f" % x for x in shares)))
+    print("  AC3 over %d seeds x %d cases: frames %d, resolved %d (max err %.4f s, bar %.2f), fallback %d (max true err %.4f s, violations of declared unc %d), fallback without a declared bound %d"
+          % (len(SEEDS), len(CASES), tot["n"], tot["resolved"], res_max, BOUND_S, tot["fb_n"], fb_max, tot["fb_viol"], tot["none"]))
+    assert not bad_res, ("a frame the loader resolves is above the bar", bad_res[:5])
+    assert not bad_fb, ("a fallback frame's true error is above its declared sim_unc_s", bad_fb[:5])
+    assert not bad_none, ("a fallback frame carries no declared bound", bad_none[:5])
+    assert tot["resolved"] > 0
+    assert wide_est and max(wide_est) > BOUND_S, ("wide in-window sim_est would have met the bar: withdraw the wide-case statement", wide_est)
 
 
-CHECKS = [check_normaliser_units, check_recorded_stamps_within_bar, check_gap_placements, check_map_window_units, check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
+def _bound_stats(extra, stub, seeds=(1, 2, 3, 4, 5), where="pre_ego", width=(0.10, 0.30)):
+    """Over seeds: frames with a sim_est whose true error exceeds sim_unc_s (+1 ms), resolved frames, and their max error."""
+    n_est = viol = resolved = frames = 0
+    res_max = 0.0
+    worst = 0.0
+    for seed in seeds:
+        rows, _h, pictures, _c, error, text = run(extra, seed=seed, polls=SEED_POLLS, where=where, width=width, stub=stub)
+        assert error is None, (stub, seed, error, text[-800:])
+        for k, cid, truth in [f for f in _cam_frames(rows, pictures) if f[0] >= 1]:
+            frames += 1
+            meta = rows[k]["cams"][cid]
+            est, unc = meta.get("sim_est"), meta.get("sim_unc_s")
+            if est is not None and unc is not None:
+                pe = cs.ego_pose_at(rows, k, est, cs.CLOCK_SIM)
+                if pe is not None:
+                    e = _pose_err_s(pe, truth)
+                    n_est += 1
+                    worst = max(worst, e - unc)
+                    viol += e > unc + 0.001
+            from python.data import sim_stamp
+
+            p = sim_stamp.pose_at_cam(rows, k, cid)
+            if p is not None:
+                resolved += 1
+                res_max = max(res_max, _pose_err_s(p, truth))
+    return {"frames": frames, "stamped": n_est, "viol": viol, "resolved": resolved, "res_max": res_max, "worst_over_unc": worst}
+
+
+STALE = [("State sampled 0.02 s before the read", {"state_lag": 0.02}), ("State sampled 0.05 s before the read", {"state_lag": 0.05}),
+         ("State.time on a 0.1 s grid (cached 10 Hz)", {"state_grid": 0.1}), ("frame rendered 0.08 s before its read", {"render_lag": 0.08})]
+
+
+def check_default_ages_bound_stale_state() -> None:
+    """Behavioural fail-first (Amendment 4 B1): with the recorder's OWN defaults, sim_unc_s bounds the true error when the State is cached or the
+    frame was rendered earlier than its read window; every frame the loader resolves is <= 0.02 s. (7258b11 declared only the window widths: fails.)"""
+    bad = []
+    for label, stub in STALE:
+        st = _bound_stats(_default_age_args(), stub)
+        print("  default ages, %-42s stamped %3d  under-declared %3d (worst %.4f s over its unc)  resolved %d (max %.4f s)"
+              % (label, st["stamped"], st["viol"], st["worst_over_unc"], st["resolved"], st["res_max"]))
+        assert st["stamped"] >= 40, (label, st)
+        if st["viol"] or st["res_max"] > BOUND_S:
+            bad.append((label, st))
+    assert not bad, ("declared uncertainty under-reports with a stale State / early frame", bad[0])
+
+
+def check_declared_ages() -> None:
+    """Amendment 4 B1: the age args move the declared bound. Declared 0 with a stale State must under-declare (the stub sees it); declared >= the true
+    lag bounds the error; a small declared age still lets frames resolve and they meet the bar; the defaults make every live stamp wide."""
+    assert _ages_exist(), "--sim-state-age-s / --sim-render-age-s missing"
+    under = _bound_stats(_flag_args(), {"state_lag": 0.05}, seeds=(1, 2, 3))
+    assert under["viol"] > 0, ("declared age 0 with a 0.05 s stale State should under-declare", under)
+    ok = _bound_stats(_flag_args(state_age=0.05), {"state_lag": 0.05}, seeds=(1, 2, 3))
+    assert ok["viol"] == 0 and ok["stamped"] >= 20, ok
+    under_r = _bound_stats(_flag_args(), {"render_lag": 0.08}, seeds=(1, 2, 3))
+    assert under_r["viol"] > 0, ("declared render age 0 with a 0.08 s early frame should under-declare", under_r)
+    ok_r = _bound_stats(_flag_args(render_age=0.08), {"render_lag": 0.08}, seeds=(1, 2, 3))
+    assert ok_r["viol"] == 0 and ok_r["stamped"] >= 20, ok_r
+    small = _bound_stats(_flag_args(state_age=0.01), {"state_lag": 0.01}, seeds=(1, 2, 3))
+    assert small["viol"] == 0 and small["resolved"] >= 0.5 * small["frames"] and small["res_max"] <= BOUND_S, small
+    dflt = _bound_stats(_default_age_args(), {}, seeds=(1, 2, 3))
+    assert dflt["resolved"] == 0 and dflt["viol"] == 0 and dflt["stamped"] >= 20, ("defaults (0.1 s + 0.1 s) must leave every stamp wide", dflt)
+    print("  declared ages: state0/lag0.05 under-declares %d of %d; state0.05 -> %d; render0/lag0.08 under-declares %d; render0.08 -> %d; "
+          "0.01/0.01 resolves %d/%d (max %.4f s); defaults resolve %d of %d (all wide)"
+          % (under["viol"], under["stamped"], ok["viol"], under_r["viol"], ok_r["viol"], small["resolved"], small["frames"], small["res_max"], dflt["resolved"], dflt["frames"]))
+
+
+CHECKS = [check_normaliser_units, check_recorded_stamps_within_bar, check_gap_placements, check_default_ages_bound_stale_state, check_declared_ages, check_map_window_units, check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
 
 
 def main() -> int:

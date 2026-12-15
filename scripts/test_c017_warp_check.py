@@ -2,7 +2,9 @@
 """c017 W1 warp checker: NOT JUDGED (exit 3) until every gate holds; PASS/FAIL only on a real summary. Offline: synthetic clip dirs."""
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -39,8 +41,33 @@ def _clip(root: Path, rows, pin=True, sha=None, dirty=False) -> Path:
     return root
 
 
-def _summary(path: Path, ratio, n=40) -> Path:
-    path.write_text(json.dumps({"warp_validation": {"median_ratio_warped_over_unwarped": ratio, "n_pairs_ratio": n}}), encoding="utf-8")
+def _module_sha(sha: str) -> str:
+    return hashlib.sha256(subprocess.run(["git", "-C", str(ROOT), "show", f"{sha}:python/data/sim_stamp.py"], capture_output=True, check=True).stdout).hexdigest()
+
+
+def _bound(clip: Path, ratio, n=40, **over) -> dict:
+    """A summary bound to this clip (Amendment 4 B2): clip sha256, pose source, module sha at the clip's code pin, usable share, per-pair ratios."""
+    rows = [json.loads(x) for x in (clip / "state.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    side = [(k, c) for k, r in enumerate(rows) for c in (r.get("cams") or {}) if c in W.SIDE_CAMS]
+    usable = sum(W.sim_stamp.cam_sim_t(rows[k], c) is not None for k, c in side)
+    pin = json.loads((clip / "collect.json").read_text(encoding="utf-8")) if (clip / "collect.json").is_file() else {}
+    d = {"clip_state_sha256": hashlib.sha256((clip / "state.jsonl").read_bytes()).hexdigest(), "pose_source": "sim_stamp",
+         "sim_stamp_module_sha256": _module_sha(pin.get("code_sha") or _head()), "usable_share": usable / len(side) if side else 0.0,
+         "warp_validation": {"median_ratio_warped_over_unwarped": ratio, "n_pairs_ratio": n, "pair_ratios": [ratio] * n}}
+    for k, v in over.items():
+        if k.startswith("wv_"):
+            d["warp_validation"][k[3:]] = v
+        else:
+            d[k] = v
+    return d
+
+
+def _summary(path: Path, ratio, n=40, clip: Path | None = None, **over) -> Path:
+    """Without a clip: the OLD unbound shape (a hand-written file). With a clip: a bound summary."""
+    if clip is None:
+        path.write_text(json.dumps({"warp_validation": {"median_ratio_warped_over_unwarped": ratio, "n_pairs_ratio": n}}), encoding="utf-8")
+    else:
+        path.write_text(json.dumps(_bound(clip, ratio, n, **over)), encoding="utf-8")
     return path
 
 
@@ -48,30 +75,85 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="c017warp-") as td:
         td = Path(td)
         good = _clip(td / "good", _stamped_rows())
-        s = lambda name, r, n=40: _summary(td / name, r, n)  # noqa: E731
+        n_ = [0]
+
+        def s(r, n=40, clip=None, **over):
+            n_[0] += 1
+            return _summary(td / f"s{n_[0]}.json", r, n, clip if clip is not None else good, **over)
+
+        def u(r, n=40):  # unbound / hand-written
+            n_[0] += 1
+            return _summary(td / f"u{n_[0]}.json", r, n, None)
+
+        def judged(clip, summ, word):
+            code, why, info = W.judge(clip, summ)
+            assert code == 3 and any(word in x for x in why), (code, why, word)
+
         # gates: each alone gives NOT JUDGED (exit 3)
-        code, why, _ = W.judge(td / "missing", s("a.json", 0.3)); assert code == 3 and any("no recording" in x for x in why), why
+        code, why, _ = W.judge(td / "missing", u(0.3)); assert code == 3 and any("no recording" in x for x in why), why
         code, why, _ = W.judge(good, None); assert code == 3 and any("no temporal warp summary" in x for x in why), why
         code, why, _ = W.judge(good, td / "nope.json"); assert code == 3, why
-        code, why, _ = W.judge(good, s("b.json", None)); assert code == 3 and any("numeric" in x for x in why), why
-        code, why, _ = W.judge(good, s("c.json", 0.3, n=5)); assert code == 3 and any("ratio pairs" in x for x in why), why
-        code, why, _ = W.judge(_clip(td / "nopin", _stamped_rows(), pin=False), s("d.json", 0.3)); assert code == 3 and any("collect.json missing" in x for x in why), why
-        code, why, _ = W.judge(_clip(td / "dirty", _stamped_rows(), dirty=True), s("e.json", 0.3)); assert code == 3 and any("dirty" in x for x in why), why
-        code, why, _ = W.judge(_clip(td / "oldsha", _stamped_rows(), sha="0" * 40), s("f.json", 0.3)); assert code == 3 and any("sim_stamp.py" in x for x in why), why
-        code, why, _ = W.judge(_clip(td / "wide", _stamped_rows(how="wide")), s("g.json", 0.3)); assert code == 3 and any("usable sim stamps" in x for x in why), why
-        code, why, _ = W.judge(_clip(td / "nostamp", _stamped_rows(how=None)), s("h.json", 0.3)); assert code == 3, why
+        judged(good, s(None), "numeric")
+        judged(good, s(0.3, n=5), "pairs")
+        judged(_clip(td / "nopin", _stamped_rows(), pin=False), s(0.3, clip=td / "nopin"), "collect.json missing")
+        judged(_clip(td / "dirty", _stamped_rows(), dirty=True), s(0.3, clip=td / "dirty"), "dirty")
+        judged(_clip(td / "oldsha", _stamped_rows(), sha="0" * 40), u(0.3), "sim_stamp.py")
+        judged(_clip(td / "wide", _stamped_rows(how="wide")), s(0.3, clip=td / "wide"), "usable sim stamps")
+        judged(_clip(td / "nostamp", _stamped_rows(how=None)), s(0.3, clip=td / "nostamp"), "usable sim stamps")
         # clip015-format rows: never a pass
         old = [json.loads(x) for x in FIXTURE.read_text(encoding="utf-8").splitlines() if x.strip()]
-        code, why, info = W.judge(_clip(td / "old", old, pin=False), s("i.json", 0.1))
+        code, why, info = W.judge(_clip(td / "old", old, pin=False), u(0.1))
         assert code == 3 and info["usable"] == 0 and info["side_frames"] > 0, (code, why, info)
-        # only a fully gated clip with a real summary is judged: <= 0.50 passes, above fails (boundary exact)
+        # Major 2: a hand-written (unbound) summary is NOT judged, even with a perfect clip and a passing ratio
+        judged(good, u(0.2), "not bound")
+        # Major 2: each binding is checked
+        judged(good, s(0.2, clip_state_sha256="0" * 64), "state.jsonl")
+        judged(good, s(0.2, pose_source="row"), "pose_source")
+        judged(good, s(0.2, sim_stamp_module_sha256="0" * 64), "module")
+        judged(good, s(0.2, usable_share=0.2), "usable_share")
+        judged(good, s(0.2, wv_n_pairs_ratio=41), "pair_ratios")
+        judged(good, s(0.2, wv_median_ratio_warped_over_unwarped=0.3), "median")
+        for bad in (-1.0, 0.0, float("nan"), float("inf")):
+            judged(good, s(bad), "ratio")
+        judged(good, s(0.2, wv_pair_ratios=[0.2] * 39 + [-0.1], wv_median_ratio_warped_over_unwarped=0.2), "ratio")
+        # a clip edited after the summary was made no longer matches it
+        edited = _clip(td / "edited", _stamped_rows())
+        sm = s(0.2, clip=edited)
+        (edited / "state.jsonl").write_text((edited / "state.jsonl").read_text(encoding="utf-8") + json.dumps(_stamped_rows(1)[0]) + "\n", encoding="utf-8")
+        judged(edited, sm, "state.jsonl")
+        # Minor: unreadable files are NOT JUDGED (exit 3), never an uncaught exception (exit 1 = FAIL)
+        corrupt = _clip(td / "corrupt", _stamped_rows()); (corrupt / "state.jsonl").write_text("{not json\n", encoding="utf-8")
+        judged(corrupt, u(0.2), "unreadable")
+        nondict = _clip(td / "nondict", _stamped_rows()); (nondict / "state.jsonl").write_text("[1, 2]\n", encoding="utf-8")
+        judged(nondict, u(0.2), "unreadable")
+        bs = td / "badsummary.json"; bs.write_text("{oops", encoding="utf-8")
+        judged(good, bs, "summary")
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(corrupt), "--summary", str(bs)], capture_output=True, text=True)
+        assert r.returncode == 3 and "Traceback" not in r.stderr and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout, r.stderr[-300:])
+        # only a fully gated clip with a bound summary is judged: <= 0.50 passes, above fails (boundary exact)
         for ratio, want in ((0.4999, 0), (0.50, 0), (0.5001, 1), (0.6629, 1)):
-            code, why, _ = W.judge(good, s("r.json", ratio)); assert code == want, (ratio, code, want, why)
+            code, why, _ = W.judge(good, s(ratio)); assert code == want, (ratio, code, want, why)
         # CLI exit codes
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(td / "missing")], capture_output=True, text=True)
         assert r.returncode == 3 and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout)
-        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(good), "--summary", str(s("z.json", 0.2))], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(good), "--summary", str(s(0.2))], capture_output=True, text=True)
         assert r.returncode == 0 and "PASS" in r.stdout, (r.returncode, r.stdout)
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(good), "--summary", str(u(0.2))], capture_output=True, text=True)
+        assert r.returncode == 3 and "PASS" not in r.stdout.replace("NOT JUDGED", ""), (r.returncode, r.stdout)
+        # the old-clip checker: missing, empty, unreadable -> 3; real old rows -> PASS; a stamped row -> FAIL
+        def clip15(d):
+            return subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_clip015_check.py"), str(d)], capture_output=True, text=True)
+        assert clip15(td / "none").returncode == 3
+        empty = td / "empty"; empty.mkdir(); (empty / "state.jsonl").write_text("", encoding="utf-8")
+        r = clip15(empty); assert r.returncode == 3 and "PASS" not in r.stdout.replace("NOT JUDGED", ""), (r.returncode, r.stdout)
+        blank = td / "blank"; blank.mkdir(); (blank / "state.jsonl").write_text("\n\n", encoding="utf-8")
+        assert clip15(blank).returncode == 3
+        norows = td / "norows"; norows.mkdir(); (norows / "state.jsonl").write_text(json.dumps({"t": 1, "ego": {}, "cams": {}}) + "\n", encoding="utf-8")
+        assert clip15(norows).returncode == 3  # rows but zero frames: nothing was judged
+        assert clip15(corrupt).returncode == 3
+        oldc = td / "oldc"; oldc.mkdir(); (oldc / "state.jsonl").write_text("\n".join(json.dumps(x) for x in old) + "\n", encoding="utf-8")
+        r = clip15(oldc); assert r.returncode == 0 and "PASS" in r.stdout, (r.returncode, r.stdout)
+        r = clip15(good); assert r.returncode == 1, (r.returncode, r.stdout)
     print("OK test_c017_warp_check")
     return 0
 

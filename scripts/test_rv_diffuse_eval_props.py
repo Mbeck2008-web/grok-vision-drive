@@ -42,6 +42,7 @@ except ImportError:  # dev-only dep
     given = None
 
 import rv_diffuse_eval as E  # noqa: E402
+from gvd.rv_diffuse import bootstrap as BS  # noqa: E402
 from gvd.rv_diffuse import metrics as M  # noqa: E402
 
 H = W = 64
@@ -516,31 +517,55 @@ def _res(psnr_hole=30.0, lp_hole=0.1, psnr_valid=40.0, seam=0.1, fl=0.5, ps=100.
             "split": {"frozen": frozen}, "dt_s": dts}
 
 
+def _ci(lo, hi=None):
+    return {"point": lo, "lo": lo, "hi": lo if hi is None else hi, "n": 10}
+
+
+def _bounds(**kw):
+    """Passing defaults; each kw replaces one interval (None = no usable pair)."""
+    b = {"psnr_hole_delta": _ci(2.0), "psnr_valid_delta": _ci(0.0), "lpips_hole_excess": _ci(1.0), "seam_excess": _ci(-0.1),
+         "flicker_excess": _ci(0.5), "flicker_delta": _ci(-0.1)}
+    b.update(kw)
+    return b
+
+
 def test_ac_verdict_arithmetic() -> None:
     base = _res()
-    st_ = lambda r, k: E.ac_verdicts(r, base)[k]["status"]  # noqa: E731
-    assert st_(_res(psnr_hole=31.0), "A1_hole_quality") == "PASS"
-    assert st_(_res(psnr_hole=30.9999), "A1_hole_quality") == "FAIL"
-    assert st_(_res(lp_hole=0.09), "A1_hole_quality") == "PASS"
-    assert st_(_res(lp_hole=0.0901), "A1_hole_quality") == "FAIL"
-    assert st_(_res(psnr_valid=39.5), "A2_valid_no_regress") == "PASS"
-    assert st_(_res(psnr_valid=39.4999), "A2_valid_no_regress") == "FAIL"
-    assert st_(_res(seam=0.105), "A3_seam") == "PASS"
-    assert st_(_res(seam=0.1051), "A3_seam") == "FAIL"
-    assert st_(_res(fl=2.0), "A4_flicker") == "FAIL", "excess 2.0 > baseline 0.5"
-    b2 = _res(fl=5.0)
-    assert E.ac_verdicts(_res(fl=2.0), b2)["A4_flicker"]["status"] == "PASS"
-    assert E.ac_verdicts(_res(fl=2.0001), b2)["A4_flicker"]["status"] == "FAIL"
+    st_ = lambda r, k, **kw: E.ac_verdicts(r, base, _bounds(**kw))[k]["status"]  # noqa: E731
+    # A1: lower bound of the hole PSNR delta >= 1.0, or upper bound of (lpips - 0.9 x base) <= 0
+    assert st_(_res(), "A1_hole_quality", psnr_hole_delta=_ci(1.0, 9.0)) == "PASS"
+    assert st_(_res(), "A1_hole_quality", psnr_hole_delta=_ci(0.9999, 9.0)) == "FAIL", "judged on the LOWER bound, not the point"
+    assert st_(_res(), "A1_hole_quality", psnr_hole_delta={"point": 5.0, "lo": 0.5, "hi": 9.0, "n": 3}) == "FAIL"
+    assert st_(_res(), "A1_hole_quality", psnr_hole_delta=_ci(0.0), lpips_hole_excess=_ci(-1.0, 0.0)) == "PASS"
+    assert st_(_res(), "A1_hole_quality", psnr_hole_delta=_ci(0.0), lpips_hole_excess={"point": -1.0, "lo": -2.0, "hi": 1e-9, "n": 3}) == "FAIL", "judged on the UPPER bound"
+    assert st_(_res(), "A1_hole_quality", psnr_hole_delta=None, lpips_hole_excess=None) == "UNPROVEN"
+    assert st_(_res(), "A1_hole_quality", psnr_hole_delta=None, lpips_hole_excess=_ci(-1.0)) == "PASS"
+    # A2
+    assert st_(_res(), "A2_valid_no_regress", psnr_valid_delta=_ci(-0.5, 0.0)) == "PASS"
+    assert st_(_res(), "A2_valid_no_regress", psnr_valid_delta={"point": 0.0, "lo": -0.5001, "hi": 1.0, "n": 3}) == "FAIL"
+    assert st_(_res(), "A2_valid_no_regress", psnr_valid_delta=None) == "UNPROVEN"
+    # A3: upper bound <= 0
+    assert st_(_res(), "A3_seam", seam_excess=_ci(-1.0, 0.0)) == "PASS"
+    assert st_(_res(), "A3_seam", seam_excess={"point": -1.0, "lo": -2.0, "hi": 1e-9, "n": 3}) == "FAIL"
+    assert st_(_res(), "A3_seam", seam_excess=None) == "UNPROVEN"
+    # A4: upper bound of the excess <= 2.0 and upper bound of (excess - baseline) <= 0
+    assert st_(_res(), "A4_flicker", flicker_excess=_ci(0.0, 2.0), flicker_delta=_ci(-1.0, 0.0)) == "PASS"
+    assert st_(_res(), "A4_flicker", flicker_excess=_ci(0.0, 2.0001)) == "FAIL"
+    assert st_(_res(), "A4_flicker", flicker_delta={"point": -1.0, "lo": -2.0, "hi": 1e-9, "n": 3}) == "FAIL"
+    assert st_(_res(), "A4_flicker", flicker_excess=None) == "UNPROVEN" and st_(_res(), "A4_flicker", flicker_delta=None) == "UNPROVEN"
+    # single-measurement gates
     assert st_(_res(ps=3000.0), "A5_cpu_latency") == "PASS" and st_(_res(ps=3000.01), "A5_cpu_latency") == "FAIL"
     assert st_(_res(rss=6144.0), "A6_peak_rss") == "PASS" and st_(_res(rss=6144.1), "A6_peak_rss") == "FAIL"
     assert st_(_res(rss=None), "A6_peak_rss") == "UNPROVEN"
     assert st_(_res(status="FAIL"), "A7_contradiction") == "FAIL" and st_(_res(status="n/a"), "A7_contradiction") == "UNPROVEN"
+    assert st_(_res(status="UNPROVEN"), "A7_contradiction") == "UNPROVEN"
     assert st_(_res(frozen=False), "D1_frozen_split") == "UNPROVEN"
-    assert "D1_frozen_split" not in E.ac_verdicts(_res(), base)
-    assert st_(_res(psnr_hole=None), "A1_hole_quality") == "UNPROVEN"
+    assert "D1_frozen_split" not in E.ac_verdicts(_res(), base, _bounds())
     d = {"n": 100, "n_over": 5, "frac_over": 0.05, "limit_s": 0.05}
     assert st_(_res(dts=d), "D2_time_offset") == "PASS"
     assert st_(_res(dts={**d, "n_over": 6, "frac_over": 0.06}), "D2_time_offset") == "FAIL"
+    # no baseline => no A1-A4
+    assert "A1_hole_quality" not in E.ac_verdicts(_res())
 
 
 # ---- I10 manifest / loading / CLI -----------------------------------------------------------------------------
@@ -550,41 +575,135 @@ def _manifest(d, val, train, name="split.json"):
     return p, M.sha256_file(p)
 
 
+def _tree(td, clips_by_dir, n=2):
+    """pairs/<dir>/ shards. clips_by_dir = {"train": ["a"], "val": ["b"]}. Returns the pairs dir."""
+    root = Path(td) / "pairs"
+    for k, (dname, clips) in enumerate(clips_by_dir.items()):
+        write_shards(root / dname, [synth(seed=k * 50 + ci * 7 + i, clip=c, t=float(i)) for ci, c in enumerate(clips) for i in range(n)])
+    return root
+
+
+def _man(td, name="split.json", **kw):
+    d = {"val": ["b"], "train": ["a"]}
+    d.update(kw)
+    p = Path(td) / name
+    p.write_text(json.dumps(d))
+    return p, M.sha256_file(p)
+
+
+class _SpyZ:
+    def __init__(self, z, name, log):
+        self.z, self.name, self.log = z, name, log
+        self.files = z.files
+
+    def __getitem__(self, k):
+        self.log.append((self.name, k))
+        return self.z[k]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.z.close()
+
+
 def test_manifest_gates_and_val_only() -> None:
     with tempfile.TemporaryDirectory() as td:
-        pairs = clip_pairs(clips=("a", "b", "c"), n=2)
-        write_shards(Path(td) / "pairs", pairs)
-        mp, sha = _manifest(td, ["a"], ["b"])
-        loaded = E.load_pairs(Path(td) / "pairs")
-        got, info = E.select_pairs(loaded, mp, sha)
-        assert {p["meta"]["clip"] for p in got} == {"a"} and info["frozen"] and info["n_pairs_train_skipped"] == 2 and info["n_pairs_in_neither"] == 2, info
-        for bad_sha in (None, ""):
-            expect_raises(E.Refused, E.select_pairs, loaded, mp, bad_sha, text="expected sha256")
-        for bad_sha in ("0" * 64, sha[:-1] + ("0" if sha[-1] != "0" else "1")):
-            expect_raises(E.Refused, E.select_pairs, loaded, mp, bad_sha, text="sha mismatch")
-        expect_raises(M.ManifestError, M.load_manifest, empty_path := _manifest(td, [], ["a"], "e0.json")[0], M.sha256_file(empty_path), text="no val clips")
-        leak, lsha = _manifest(td, ["a", "b"], ["b", "c"], "leak.json")
-        expect_raises(E.Refused, E.select_pairs, loaded, leak, lsha, text="leakage")
-        none, nsha = _manifest(td, ["zzz"], ["a"], "none.json")
-        expect_raises(E.Refused, E.select_pairs, loaded, none, nsha, text="no pair")
-        empty, esha = _manifest(td, [], ["a"], "empty.json")
-        expect_raises(E.Refused, E.select_pairs, loaded, empty, esha)
-        expect_raises(E.Refused, E.select_pairs, loaded, Path(td) / "missing.json", sha)
-        # unfrozen split is labelled
-        allp, info2 = E.select_pairs(loaded)
-        assert not info2["frozen"] and len(allp) == 6
-        # a manifest edited after its sha was frozen is refused
-        mp.write_text(json.dumps({"val": ["a", "b"], "train": []}))
-        expect_raises(E.Refused, E.select_pairs, loaded, mp, sha, text="sha mismatch")
-        # CLI: exit 2 on mismatch, nothing printed as a result
-        cmd = [sys.executable, str(ROOT / "scripts" / "rv_diffuse_eval.py"), "--pairs-dir", str(Path(td) / "pairs"), "--method", "identity", "--split-manifest", str(mp), "--split-sha", "f" * 64]
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        root = _tree(td, {"train": ["a"], "val": ["b"], "other": ["c"]})
+        mp, sha = _man(td)
+        got, info = E.prepare(root, mp, sha)
+        assert {p["meta"]["clip"] for p in got} == {"b"} and info["frozen"] and info["loader"]["n_skipped_train"] == 2 and info["loader"]["n_skipped_other"] == 2, info
+        assert info["scored_on"] == "val" and "NOT JUDGED" in info["final_ac"] and info["sha256"] == sha
+        expect_raises(E.Refused, E.prepare, root, mp, "0" * 64, text="sha mismatch")
+        expect_raises(E.Refused, E.prepare, root, mp, None, text="sha mismatch")
+        assert E.DEFAULT_SPLIT_SHA == "651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8"
+        expect_raises(M.ManifestError, M.load_manifest, mp, "", text="expected sha256")
+        e0, e0sha = _man(td, "e0.json", val=[])
+        expect_raises(M.ManifestError, M.load_manifest, e0, e0sha, text="no val clips")
+        leak, lsha = _man(td, "leak.json", val=["a", "b"], train=["b", "c"])
+        expect_raises(E.Refused, E.prepare, root, leak, lsha, text="leakage")
+        none, nsha = _man(td, "none.json", val=["zzz"])
+        expect_raises(E.Refused, E.prepare, root, none, nsha, text="leak")      # val/ holds clip b, the manifest says zzz
+        write_shards(Path(td) / "flat", clip_pairs(clips=("a", "b"), n=1))
+        expect_raises(E.Refused, E.prepare, Path(td) / "flat", none, nsha, text="no pair")
+        expect_raises(E.Refused, E.prepare, root, Path(td) / "missing.json", sha)
+        mp.write_text(json.dumps({"val": ["b", "a"], "train": []}))
+        expect_raises(E.Refused, E.prepare, root, mp, sha, text="sha mismatch")
+        allp, info2 = E.prepare(root, None, None)
+        assert not info2["frozen"] and len(allp) == 6 and "UNPROVEN" in info2["note"]
+        mp, sha = _man(td)
+        cmd = [sys.executable, str(ROOT / "scripts" / "rv_diffuse_eval.py"), "--pairs-dir", str(root), "--method", "identity", "--split-manifest", str(mp)]
+        p = subprocess.run(cmd + ["--expected-split-sha", "f" * 64], capture_output=True, text=True)
         assert p.returncode == 2 and "REFUSED" in p.stderr and "sha mismatch" in p.stderr, (p.returncode, p.stderr)
-        cmd[-1] = M.sha256_file(mp)
         p = subprocess.run(cmd, capture_output=True, text=True)
+        assert p.returncode == 2 and "sha mismatch" in p.stderr, "the default sha is Tracer's, not this manifest's"
+        p = subprocess.run(cmd + ["--expected-split-sha", sha], capture_output=True, text=True)
         assert p.returncode == 0, p.stderr
-        p = subprocess.run(cmd[:-2], capture_output=True, text=True)          # manifest without --split-sha
-        assert p.returncode == 2, p.stdout
+
+
+def test_split_dir_leaks_refused() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        mp, sha = _man(td)
+        root = _tree(td, {"train": ["a", "b"], "val": ["b"]})             # a val clip under train/
+        expect_raises(E.Refused, E.prepare, root, mp, sha, text="leak")
+    with tempfile.TemporaryDirectory() as td:
+        mp, sha = _man(td)
+        root = _tree(td, {"train": ["a"], "val": ["b", "a"]})             # a train clip under val/
+        expect_raises(E.Refused, E.prepare, root, mp, sha, text="leak")
+
+
+def test_holdout_is_never_read_without_allow_flag() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = _tree(td, {"train": ["a"], "val": ["b"], "holdout": ["h"]})
+        mp, sha = _man(td, holdout=["h"])
+        hold_files = sorted(str(f) for f in (root / "holdout").glob("*.npz"))
+        train_files = sorted(str(f) for f in (root / "train").glob("*.npz"))
+        log = []
+        real = np.load
+        E.np.load = lambda f, *a, **k: _SpyZ(real(f, *a, **k), str(f), log)
+        try:
+            got, info = E.prepare(root, mp, sha)
+            assert {p["meta"]["clip"] for p in got} == {"b"} and info["loader"]["n_skipped_holdout"] == 2 and not info["holdout_pairs_read"], info
+            assert {n for n, _unused in log} == set(hold_files + train_files + sorted(str(f) for f in (root / "val").glob("*.npz"))), "every shard's meta is read to find its clip"
+            assert all(k == "meta" for n, k in log if n in hold_files + train_files), "holdout / train arrays were read without --allow-holdout"
+            log.clear()
+            got2, info2 = E.prepare(root, mp, sha, allow_holdout=True)
+            assert {p["meta"]["clip"] for p in got2} == {"b", "h"} and info2["holdout_pairs_read"] and info2["scored_on"] == "val", "val + holdout mixed is not a holdout run"
+            assert [1 for n, k in log if n in hold_files and k == "rv"], "with the flag the holdout arrays are read"
+        finally:
+            E.np.load = real
+        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "rv_diffuse_eval.py"), "--pairs-dir", str(root), "--method", "identity", "--split-manifest", str(mp), "--expected-split-sha", sha, "--out", str(Path(td) / "o.json")], capture_output=True, text=True)
+        assert p.returncode == 0 and "FINAL AC: NOT JUDGED" in p.stdout, p.stdout + p.stderr
+        assert json.loads((Path(td) / "o.json").read_text())["split"]["holdout_pairs_read"] is False, "the CLI never reads holdout unless --allow-holdout"
+        bad, bsha = _man(td, "bad.json", holdout=["a"])
+        expect_raises(E.Refused, E.prepare, root, bad, bsha, text="holdout clips also in train")
+        bad2, bsha2 = _man(td, "bad2.json", holdout=["zzz"])
+        expect_raises(E.Refused, E.prepare, root, bad2, bsha2, text="leak")
+    with tempfile.TemporaryDirectory() as td:
+        root = _tree(td, {"holdout": ["h"]})
+        mp, sha = _man(td, val=["v"], train=["a"], holdout=["h"])
+        got, info = E.prepare(root, mp, sha, allow_holdout=True)
+        assert {p["meta"]["clip"] for p in got} == {"h"} and info["scored_on"] == "holdout" and info["label"] is None and info["final_ac"] == "judged on holdout only", info
+
+
+def test_tuned_clip_runs_are_labelled_indicative() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = _tree(td, {"train": ["a"], "val": ["clip015"]})
+        mp, sha = _man(td, val=["clip015"])
+        got, info = E.prepare(root, mp, sha)
+        assert info["label"] == "INDICATIVE — tuned-on clip (clip015); not a held-out result", info["label"]
+        got, info = E.prepare(root, mp, sha, tuned_clips="")
+        assert info["label"] is None
+        mp2, sha2 = _man(td, "m2.json", val=["clip015"], tuned_on=["clip015"])
+        assert E.prepare(root, mp2, sha2, tuned_clips="")[1]["label"] is not None, "manifest tuned_on counts"
+        out = Path(td) / "r.json"
+        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "rv_diffuse_eval.py"), "--pairs-dir", str(root), "--method", "baseline", "--split-manifest", str(mp), "--expected-split-sha", sha, "--out", str(out)], capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+        j = json.loads(out.read_text(encoding="utf-8"))
+        assert j["label"].startswith("INDICATIVE — tuned-on clip") and j["split"]["label"] == j["label"], j["label"]
+        assert "**INDICATIVE — tuned-on clip" in p.stdout and j["final_ac"]["status"] == "NOT JUDGED"
+        txt = E.gates_text([{**j, "method": "model", "tag": "x"}, {**j}])
+        assert "INDICATIVE — tuned-on clip" in txt and "FINAL AC: **NOT JUDGED**" in txt
 
 
 def test_loading_formats() -> None:
@@ -593,14 +712,14 @@ def test_loading_formats() -> None:
         write_shards(Path(td) / "single", pairs)
         write_shards(Path(td) / "stacked", pairs, stacked=True)
         write_shards(Path(td) / "noextra", pairs, with_extra=False)
-        a, b = E.load_pairs(Path(td) / "single"), E.load_pairs(Path(td) / "stacked")
+        a, b = E.load_pairs(Path(td) / "single")[0], E.load_pairs(Path(td) / "stacked")[0]
         assert len(a) == len(b) == 4
         for x, y in zip(a, b):
             assert (x["rv"] == y["rv"]).all() and x["meta"] == y["meta"] and (x["labels"] == y["labels"]).all()
-        ne = E.load_pairs(Path(td) / "noextra")
+        ne = E.load_pairs(Path(td) / "noextra")[0]
         assert all(p["mem"] is None and p["labels"] is None for p in ne)
         (Path(td) / "bad").mkdir()
-        np.savez(Path(td) / "bad" / "x.npz", rv=pairs[0]["rv"])
+        np.savez(Path(td) / "bad" / "x.npz", meta=np.array("{}"), rv=pairs[0]["rv"])
         expect_raises(E.Refused, E.load_pairs, Path(td) / "bad", text="missing key")
         expect_raises(E.Refused, E.load_pairs, Path(td) / "nodir", text="no *.npz")
 
@@ -904,12 +1023,165 @@ def test_latency_excludes_first_call_with_fake_clock() -> None:
         E.time = saved
 
 
-def test_ac_equality_edges() -> None:
-    base = _res(lp_hole=1.0, seam=1.0)
-    assert E.ac_verdicts(_res(psnr_hole=30.0, lp_hole=0.9, seam=1.05), base)["A1_hole_quality"]["status"] == "PASS"
-    assert E.ac_verdicts(_res(psnr_hole=30.0, lp_hole=0.9, seam=1.05), base)["A3_seam"]["status"] == "PASS"
-    assert E.ac_verdicts(_res(psnr_hole=30.0, lp_hole=0.9001, seam=1.0501), base)["A1_hole_quality"]["status"] == "FAIL"
-    assert E.ac_verdicts(_res(psnr_hole=30.0, lp_hole=0.9001, seam=1.0501), base)["A3_seam"]["status"] == "FAIL"
+def test_final_ac_is_holdout_only() -> None:
+    val_run = {"split": {"scored_on": "val", "final_ac": "NOT JUDGED (no holdout run)"}}
+    assert E.final_verdict(val_run, {"A": {"status": "PASS"}})["status"] == "NOT JUDGED"
+    ho = {"split": {"scored_on": "holdout"}}
+    assert E.final_verdict(ho, {"A": {"status": "PASS"}, "B": {"status": "PASS"}})["status"] == "PASS"
+    assert E.final_verdict(ho, {"A": {"status": "PASS"}, "B": {"status": "UNPROVEN"}})["status"] == "UNPROVEN"
+    assert E.final_verdict(ho, {"A": {"status": "FAIL"}, "B": {"status": "UNPROVEN"}})["status"] == "FAIL"
+
+
+# ---- block bootstrap -------------------------------------------------------------------------------------------------
+def _ar1(n, phi, seed):
+    r = np.random.RandomState(seed)
+    e = r.randn(n)
+    x = np.zeros(n)
+    for i in range(n):
+        x[i] = e[i] + (phi * x[i - 1] if i else 0.0)
+    return x
+
+
+def _width(ci):
+    return ci["hi"] - ci["lo"]
+
+
+def test_block_length_and_effective_blocks() -> None:
+    ts = [i * 0.5 for i in range(100)]
+    b = BS.Boot(["c"] * 100, ts, 3.0, 50, 1)
+    assert b.L == 6 and b.info["block_slots"] == 6 and b.info["median_dt_s"] == 0.5 and b.info["effective_blocks"] == 16 and b.info["warning"] is None, b.info
+    assert BS.Boot(["c"] * 100, ts, 1.0, 50, 1).L == 2 and BS.Boot(["c"] * 100, ts, 0.2, 50, 1).L == 1, "never below one slot"
+    assert BS.Boot(["c"] * 100, ts, 3.0, 50, 1).info["block_s"] == 3.0 and BS.DEFAULT_BLOCK_S == 3.0 and BS.DEFAULT_B == 2000 and BS.DEFAULT_SEED == 20261215
+    # cams sharing a timestamp are ONE slot: 200 pairs, 100 slots
+    two = BS.Boot(["c"] * 200, [t for t in ts for _ in (0, 1)], 3.0, 50, 1)
+    assert two.n_slots == 100 and two.info["n_pairs"] == 200 and two.L == 6
+    # two clips: effective blocks add up; a short clip caps the block at its own length
+    ts2 = [i * 0.5 for i in range(60)]
+    t2 = BS.Boot(["x"] * 60 + ["y"] * 60, ts2 + ts2, 3.0, 50, 1)
+    assert t2.info["effective_blocks"] == 2 * (60 // 6) == 20 and t2.info["warning"] is None
+    short = BS.Boot(["x"] * 4 + ["y"] * 60, ts2[:4] + ts2, 3.0, 50, 1)
+    assert short.info["effective_blocks"] == 4 // 4 + 60 // 6, short.info
+    # fewer than 10 effective blocks warns; exactly 10 does not
+    few = BS.Boot(["c"] * 30, [i * 0.5 for i in range(30)], 3.0, 50, 1)
+    assert few.info["effective_blocks"] == 5 and "only 5 effective blocks" in few.info["warning"], few.info
+    ten = BS.Boot(["c"] * 60, ts2, 3.0, 50, 1)
+    assert ten.info["effective_blocks"] == 10 and ten.info["warning"] is None
+    # a single timestamp per clip has no gap: one-slot blocks
+    one = BS.Boot(["c", "d"], [5.0, 9.0], 3.0, 50, 1)
+    assert one.L == 1 and one.info["median_dt_s"] is None
+    expect_raises(ValueError, BS.Boot, ["c"], [0.0], 0.0, 10, 1, text="block_s")
+    expect_raises(ValueError, BS.make_slots, ["a"], [1.0, 2.0], text="timestamps")
+
+
+def test_block_resamples_are_circular_contiguous_and_per_clip() -> None:
+    clip = np.array([0] * 7 + [1] * 5)
+    idx = BS.resample_slot_index(clip, 3, 400, 7)
+    assert idx.shape == (400, 12)
+    assert idx[:, :7].min() >= 0 and idx[:, :7].max() <= 6 and idx[:, 7:].min() >= 7 and idx[:, 7:].max() <= 11, "clips never mix"
+    first = idx[:, :6].reshape(400, 2, 3)                 # two whole blocks of three (the third is trimmed)
+    step = (np.diff(first, axis=2)) % 7
+    assert (step == 1).all(), "each block is contiguous modulo the clip length"
+    assert ((first[:, :, 1] - first[:, :, 0]) < 0).any(), "blocks wrap around the end of the clip (circular)"
+    assert (idx == BS.resample_slot_index(clip, 3, 400, 7)).all() and not (idx == BS.resample_slot_index(clip, 3, 400, 8)).all()
+    one = BS.resample_slot_index(np.array([0] * 5), 1, 50, 1)
+    assert one.shape == (50, 5)
+    expect_raises(ValueError, BS.resample_slot_index, clip, 3, 0, 1, text="B must")
+
+
+def test_ci_helpers() -> None:
+    ts = list(np.arange(40) * 1.0)
+    b = BS.Boot(["c"] * 40, ts, 3.0, 400, 3)
+    assert b.ci([2.0] * 40) == {"point": 2.0, "lo": 2.0, "hi": 2.0, "n": 40}
+    x = np.random.RandomState(0).randn(40)
+    c = b.ci(list(x))
+    assert abs(c["point"] - x.mean()) < 1e-12 and c["lo"] < c["point"] < c["hi"] and c["n"] == 40
+    assert b.ci([None] * 40) is None and b.ci([None, 1.0] + [None] * 38)["n"] == 1
+    num, den = list(np.arange(40.0)), [2.0] * 40
+    r = b.ci(num, den)
+    assert abs(r["point"] - 0.5 * np.arange(40.0).mean()) < 1e-12
+    d = b.ci_diff(list(x), list(x))
+    assert d["point"] == 0.0 and d["lo"] == 0.0 and d["hi"] == 0.0
+    sc = b.ci_diff([1.0] * 40, [2.0] * 40, 0.5)
+    assert sc["point"] == 0.0, "a - 0.5 b"
+    miss = b.ci_diff([1.0, None] + [1.0] * 38, [1.0] * 40)
+    assert miss["n"] == 39, "pairs with a missing side are dropped from both"
+    expect_raises(ValueError, b.ci, [1.0] * 3, text="length")
+    # cams sharing a timestamp move together: values 0 and 10 at every t => every resample mean is exactly 5
+    b2 = BS.Boot(["c"] * 80, [t for t in range(40) for _ in (0, 1)], 3.0, 200, 5)
+    c2 = b2.ci([0.0, 10.0] * 40)
+    assert c2["lo"] == c2["hi"] == c2["point"] == 5.0, c2
+    # intervals are percentile 2.5 / 97.5 of the resampled statistic
+    lo, hi = BS.ALPHA_PCT
+    assert (lo, hi) == (2.5, 97.5)
+
+
+def test_block_bootstrap_wider_than_iid_under_autocorrelation() -> None:
+    n = 600
+    ts = list(np.arange(n) * 1.0)
+    ratios_ar, ratios_white = [], []
+    for seed in range(5):
+        blk = BS.Boot(["c"] * n, ts, 15.0, 600, 11 + seed)      # L = 15
+        iid = BS.Boot(["c"] * n, ts, 1.0, 600, 11 + seed)       # L = 1: the iid resample
+        assert blk.L == 15 and iid.L == 1
+        ratios_ar.append(_width(blk.ci(list(_ar1(n, 0.9, seed)))) / _width(iid.ci(list(_ar1(n, 0.9, seed)))))
+        ratios_white.append(_width(blk.ci(list(_ar1(n, 0.0, 100 + seed)))) / _width(iid.ci(list(_ar1(n, 0.0, 100 + seed)))))
+    assert min(ratios_ar) > 1.5, f"AR(1) phi=0.9: block CI must be clearly wider than iid, ratios {ratios_ar}"
+    assert all(0.75 < r < 1.35 for r in ratios_white), f"uncorrelated: widths must roughly match, ratios {ratios_white}"
+    assert np.mean(ratios_ar) > 2 * np.mean(ratios_white) - 1.0
+
+
+def test_flicker_streams_are_per_cam() -> None:
+    a = synth(1)["target"]
+    b = 255 - a
+    pairs = []
+    for ti in range(4):
+        for cam, img in (("left", a), ("right", b)):
+            q = synth(0, clip="c", t=float(ti))
+            q["target"] = img.copy()
+            q["rv"] = img.copy()
+            q["valid"] = np.ones_like(q["valid"])
+            q["meta"]["cam"] = cam
+            pairs.append(q)
+    r = E.run_eval(E.order_pairs(pairs), lambda rv, v: rv.copy())
+    assert r["agg"]["flicker"]["out"] == 0.0 and r["agg"]["flicker"]["excess"] == 0.0 and r["agg"]["flicker"]["n"] == 6, r["agg"]["flicker"]
+    assert M.flicker([a, b], [a, b])["out"] > 10, "mixing the two cams would have measured the cam difference"
+    assert r["agg"]["flicker"]["median_gap_s"] == 1.0
+
+
+def test_contradiction_verdict_uses_interval() -> None:
+    contra = {"mem": {"valid": {"frac": 0.04}, "hole": {"frac": None}}, "labels": {"valid": {"frac": None}, "hole": {"frac": None}}, "consistency": {"valid": {"frac": None}, "hole": {"frac": None}}}
+    ci = lambda hi: {"mem": {"valid": {"point": 0.04, "lo": 0.0, "hi": hi}, "hole": None}}  # noqa: E731
+    assert E.contradiction_verdict(contra, ci(0.05))["status"] == "PASS"
+    v = E.contradiction_verdict(contra, ci(0.0501))
+    assert v["status"] == "UNPROVEN" and "straddles" in v["detail"], v
+    assert E.contradiction_verdict(contra)["status"] == "PASS", "no interval given: point value only"
+    contra["mem"]["valid"]["frac"] = 0.06
+    assert E.contradiction_verdict(contra, ci(0.2))["status"] == "FAIL", "a point value over the limit fails whatever the interval"
+    assert E.ac_verdicts({**_res(status="UNPROVEN")}, None)["A7_contradiction"]["status"] == "UNPROVEN"
+
+
+def test_paired_bounds_and_bootstrap_fields() -> None:
+    pairs = clip_pairs(clips=("a", "b"), n=6)
+    ident = E.run_eval(pairs, lambda rv, v: rv.copy())
+    base = E.run_eval(pairs, E.fallback_baseline)
+    assert ident["bootstrap"]["resamples"] == 2000 and ident["bootstrap"]["seed"] == 20261215 and ident["bootstrap"]["block_s"] == 3.0
+    assert ident["bootstrap"]["effective_blocks"] == 2 * (6 // min(6, ident["bootstrap"]["block_slots"])) and ident["bootstrap"]["warning"], "12 pairs: far fewer than 10 blocks"
+    for k, c in ident["ci"].items():
+        if k != "contradiction" and c is not None:
+            assert c["lo"] <= c["point"] + 1e-9 and c["point"] <= c["hi"] + 1e-9, (k, c)
+    assert abs(ident["ci"]["psnr_hole"]["point"] - ident["agg"]["psnr_hole"]) < 1e-9
+    again = E.run_eval(pairs, lambda rv, v: rv.copy())
+    assert again["ci"] == ident["ci"] and again["series"] == ident["series"], "deterministic with a fixed seed"
+    pb = E.paired_bounds(base, ident)
+    assert pb["psnr_hole_delta"]["point"] > 5.0 and pb["psnr_hole_delta"]["lo"] > 1.0, "inpainting black holes beats leaving them"
+    same = E.paired_bounds(ident, ident)
+    assert same["psnr_hole_delta"] == {"point": 0.0, "lo": 0.0, "hi": 0.0, "n": 12} and same["flicker_delta"]["hi"] == 0.0
+    g = E.ac_verdicts({**base, "split": {"frozen": True}, "peak_rss_mb": 1.0}, ident)
+    assert g["A1_hole_quality"]["status"] == "PASS", g["A1_hole_quality"]
+    other = E.run_eval(pairs[:-1], lambda rv, v: rv.copy())
+    expect_raises(E.Refused, E.paired_bounds, other, ident, text="different pair lists")
+    g2 = E.ac_verdicts({**base, "split": {"frozen": True}, "peak_rss_mb": 1.0}, {k: v for k, v in ident.items() if k != "series"})
+    assert g2["A1_hole_quality"]["status"] == "UNPROVEN", "no series => no paired interval => unproven, never a pass"
 
 
 # ---- hypothesis properties ---------------------------------------------------------------------------------------------
@@ -979,6 +1251,22 @@ def _hyp_props() -> None:
         assert r["n_entries"] == 1 and r["n_inconsistent"] == 1, (r, h, w, base_c, amp)
         assert M.label_consistency(ref, lab, v, ref)["valid"]["n_inconsistent"] == 0
 
+    @settings(**cfg)
+    @given(st.integers(0, 10 ** 6), st.integers(1, 60), st.floats(0.5, 20.0), st.integers(1, 3), st.floats(0.1, 2.0))
+    def prop_boot_ci_ordered(seed, n, block_s, cams, dt):
+        """For any series / block length: lo <= point <= hi, both inside [min, max] of the data, deterministic, None-safe."""
+        r = np.random.RandomState(seed)
+        vals = [None if r.rand() < 0.2 else float(r.randn()) for _ in range(n * cams)]
+        b = BS.Boot(["c"] * (n * cams), [i // cams * dt for i in range(n * cams)], block_s, 60, seed)
+        c = b.ci(vals)
+        got = [v for v in vals if v is not None]
+        if not got:
+            assert c is None
+            return
+        assert c["lo"] - 1e-9 <= c["point"] <= c["hi"] + 1e-9 and min(got) - 1e-9 <= c["lo"] and c["hi"] <= max(got) + 1e-9, (c, min(got), max(got))
+        assert c == BS.Boot(["c"] * (n * cams), [i // cams * dt for i in range(n * cams)], block_s, 60, seed).ci(vals)
+
+    prop_boot_ci_ordered()
     prop_metrics()
     prop_flicker_static()
     prop_mem_frac()

@@ -2,33 +2,47 @@
 """RV diffusion smoother eval (task 4, Breaker). CPU only, torch/diffusers NOT needed unless --method model.
 
 Pairs: NPZ shards (keys rv HxWx3 uint8, valid HxW uint8, target HxWx3 uint8, meta json str {clip,t,cam,dt_s?};
-optional mem HxWx3 + mem_valid HxW, labels HxW uint8). A shard may stack N pairs (leading axis, meta = json list).
-Methods: identity (out = rv) | baseline (scripts/rv_diffuse_baselines.py if importable, else a LABELED local
-fallback: cv2.inpaint TELEA on valid == 0 + bilateral) | model (gvd.rv_diffuse.model.RVSmoother, smooth(rv, valid, steps=K);
-skipped with a message if it cannot be imported). --model-tag zeroshot|finetuned is a label; --model-checkpoint /
---model-adapter are passed to RVSmoother (keyword arguments checkpoint= / adapter=, only those its signature accepts).
+optional mem HxWx3 + mem_valid HxW, labels (or label) HxW uint8; unknown keys such as layer are ignored). A shard may stack N
+pairs (leading axis, meta = json list). Shards are found recursively (pairs/train/, pairs/val/).
+Methods: identity (out = rv) | baseline (--baseline-script PATH, e.g. Historian's rv_diffuse_baselines.py smooth_baseline; else
+scripts/rv_diffuse_baselines.py if importable; else a LABELED local fallback: cv2.inpaint TELEA on valid == 0 + bilateral) |
+model (gvd.rv_diffuse.model.RVSmoother, smooth(rv, valid, steps=K); skipped with a message if it cannot be imported).
+--model-tag zeroshot|finetuned is a label; --model-checkpoint / --model-adapter are passed to RVSmoother (keyword arguments
+checkpoint= / adapter=, only those its signature accepts).
+
+Split: --split-manifest PATH (default: pairs-dir/rv_diffuse_split.json, then ROOT/data/rv_diffuse_split.json; none found = an
+UNFROZEN run, AC unproven) with --expected-split-sha (default = Tracer's frozen manifest, below). Mismatch, val clip in train,
+a train clip under val/ (or the reverse) => REFUSED. Optional manifest key "holdout": those pairs are never read unless
+--allow-holdout. --tuned-clips (default clip015, plus manifest tuned_on): a run that scores one is labelled
+"INDICATIVE — tuned-on clip" and the FINAL AC is NOT JUDGED; the final AC is judged on holdout only.
 
 Metrics (valid region vs hole region): PSNR, SSIM (gaussian 11/1.5), LPIPS-lite (numpy proxy, NOT LPIPS), seam score
 (2D equivalent; #351's is depth geometry and is not on main), temporal flicker (consecutive outputs minus consecutive
-targets, same clip, ordered by meta clip,t), latency (ms per frame p50/p95, per step = frame / K), peak RSS (whole
+targets per (clip, cam) stream ordered by t), latency (ms per frame p50/p95, per step = frame / K), peak RSS (whole
 process, includes model load). rv_deviation = REPORT ONLY (valid px, low band sigma 4 and high band). The FAIL gate is
 contradiction (mem, labels, label consistency), reported for valid and hole px separately. See gvd/rv_diffuse/metrics.py.
+Every headline metric carries a 95 % circular moving-block bootstrap interval (gvd/rv_diffuse/bootstrap.py): blocks of
+--block-s seconds (3.0) of contiguous time slots inside each clip, 2000 resamples, seed 20261215. Margins are judged on the
+conservative bound of the paired interval.
 
-PRE-DECLARED LIMITS (rv_diff_eval_prereg.md r2, written 2026-12-15 05:28 CST BEFORE any measurement; never edit after measuring):
-  A1 hole PSNR >= baseline + 1.0 dB  OR  hole LPIPS-lite <= 0.90 x baseline
-  A2 valid PSNR >= baseline - 0.5 dB          A3 seam <= 1.05 x baseline
-  A4 flicker_excess <= 2.0 levels and <= baseline's
+PRE-DECLARED LIMITS (rv_diff_eval_prereg.md r2 + r3 addendum, written BEFORE any measurement on real pairs; never edit after measuring):
+  A1 lower bound of hole PSNR delta >= +1.0 dB  OR  upper bound of (lpips_hole - 0.90 x baseline lpips_hole) <= 0
+  A2 lower bound of valid PSNR delta >= -0.5 dB     A3 upper bound of (seam - 1.05 x baseline seam) <= 0
+  A4 upper bound of flicker_excess <= 2.0 levels and upper bound of (excess - baseline excess) <= 0
   A5 CPU p50 ms/step <= 3000 (box usability only). IQU45 target <= 12.5 ms/step fp16, <= 4 GB VRAM, 1-4 steps: UNPROVEN here
   A6 peak RSS incl. model load <= 6.0 GB
-  A7 contradiction FAIL if any set (valid or hole) of: mem frac > 0.05, label-colour frac > 0.10, label-consistency frac > 0.05.
+  A7 contradiction FAIL if any set (valid or hole) of: mem frac > 0.05, label-colour frac > 0.10, label-consistency frac > 0.05
+     (point value); PASS only if the interval's upper bound is also within the limit, else UNPROVEN.
      No mem/labels in the data => "n/a" (UNPROVEN), never PASS.
-  D1 --split-manifest needs --split-sha; sha mismatch or val clip in train => refuse (exit 2)
+  D1 manifest sha mismatch or val clip in train => refuse (exit 2)
   D2 |dt_s| > 0.05 s flagged; > 5 % flagged => TIME_OFFSET_WARN
 Exit codes: 0 ok (a skipped model is exit 0, status "skipped"), 2 refused/bad input.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import inspect
 import json
 import subprocess
@@ -45,9 +59,13 @@ for _p in (str(ROOT), str(ROOT / "scripts")):
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
+from gvd.rv_diffuse import bootstrap as BS  # noqa: E402
 from gvd.rv_diffuse import metrics as M  # noqa: E402
 
 DEFAULT_PAIRS = "/workspace/gvd-data/rv_diffuse/pairs/"
+DEFAULT_SPLIT_SHA = "651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8"   # Tracer's frozen manifest (origin/gvd/rv-diff-pairs f6f1cf3)
+DEFAULT_TUNED = "clip015"
+INDICATIVE = "INDICATIVE — tuned-on clip"
 LIM = {
     "hole_psnr_margin_db": 1.0, "hole_lpips_ratio": 0.90, "valid_psnr_drop_db": 0.5, "seam_ratio": 1.05,
     "flicker_excess_max": 2.0, "cpu_ms_per_step_max": 3000.0, "peak_rss_mb_max": 6144.0,
@@ -55,7 +73,8 @@ LIM = {
     "dt_limit_s": 0.05, "dt_warn_frac": 0.05,
 }
 IQU45_TARGET = "<= 12.5 ms/step fp16, <= 4 GB VRAM, 1-4 steps (not measurable on this box: UNPROVEN)"
-_BASELINE_NAMES = ("smooth", "baseline", "run_baseline", "classical_baseline", "inpaint_bilateral", "smooth_rv")
+_BASELINE_NAMES = ("smooth_baseline", "smooth", "baseline", "run_baseline", "classical_baseline", "inpaint_bilateral", "smooth_rv")
+_SPLIT_DIRS = ("train", "val", "holdout")
 
 
 class Refused(Exception):
@@ -70,71 +89,150 @@ def _meta(x):
     return json.loads(v) if isinstance(v, str) else v
 
 
-def _one(src, rv, valid, target, meta, mem, mem_valid, labels, idx):
-    if not isinstance(meta, dict):
-        raise Refused(f"{src}: meta is not a json object")
-    return {"src": f"{src}#{idx}", "rv": rv, "valid": valid, "target": target, "meta": meta,
-            "mem": mem, "mem_valid": mem_valid, "labels": labels}
+def _read_shard(f, meta_only=False):
+    """Lazy NPZ read: the meta member first; the arrays only when meta_only is False."""
+    with np.load(f, allow_pickle=False) as z:
+        if "meta" not in z.files:
+            raise Refused(f"{Path(f).name}: missing key meta")
+        meta = _meta(z["meta"])
+        if meta_only:
+            return meta, None
+        for k in ("rv", "valid", "target"):
+            if k not in z.files:
+                raise Refused(f"{Path(f).name}: missing key {k}")
+        arr = {k: z[k] for k in ("rv", "valid", "target")}
+        for k in ("mem", "mem_valid", "labels", "label"):
+            if k in z.files:
+                arr["labels" if k == "label" else k] = z[k]
+        return meta, arr
 
 
-def load_pairs(pairs_dir):
+def _expand(f, meta, arr, split_dir):
+    rv, valid, target = arr["rv"], arr["valid"], arr["target"]
+    opt = {k: arr.get(k) for k in ("mem", "mem_valid", "labels")}
+    if rv.ndim == 3:
+        rv, valid, target = rv[None], valid[None], target[None]
+        meta = [meta]
+        opt = {k: (None if v is None else v[None]) for k, v in opt.items()}
+    elif rv.ndim != 4:
+        raise Refused(f"{f.name}: rv must be HxWx3 or NxHxWx3, got {rv.shape}")
+    if isinstance(meta, dict):
+        meta = [meta] * len(rv)
+    if len(meta) != len(rv) or len(valid) != len(rv) or len(target) != len(rv):
+        raise Refused(f"{f.name}: rv/valid/target/meta lengths differ")
+    out = []
+    for i in range(len(rv)):
+        if not isinstance(meta[i], dict):
+            raise Refused(f"{f.name}: meta is not a json object")
+        out.append({"src": f"{f.name}#{i}", "split_dir": split_dir, "rv": rv[i], "valid": valid[i], "target": target[i], "meta": meta[i],
+                    "mem": None if opt["mem"] is None else opt["mem"][i],
+                    "mem_valid": None if opt["mem_valid"] is None else opt["mem_valid"][i],
+                    "labels": None if opt["labels"] is None else opt["labels"][i]})
+    return out
+
+
+def _clips_of(meta):
+    ms = meta if isinstance(meta, list) else [meta]
+    return {str(m.get("clip", "")) for m in ms if isinstance(m, dict)}
+
+
+def load_pairs(pairs_dir, manifest=None, allow_holdout=False, stats=None):
+    """Load pair shards. manifest = M.load_manifest(...) dict or None (None: load everything).
+    With a manifest only val clips (and holdout clips when allow_holdout) have their ARRAYS read; holdout shards are skipped
+    after reading their meta member only. A shard under val/ with a non-val clip, under train/ with a non-train clip, or under
+    holdout/ with a non-holdout clip is a leak => Refused."""
     d = Path(pairs_dir)
-    files = sorted(d.glob("*.npz"))
+    files = sorted(p for p in d.rglob("*.npz"))
     if not files:
         raise Refused(f"no *.npz pair shards in {d}")
+    st = stats if stats is not None else {}
+    st.update({"n_files": len(files), "n_loaded": 0, "n_skipped_train": 0, "n_skipped_holdout": 0, "n_skipped_other": 0})
     out = []
     for f in files:
-        with np.load(f, allow_pickle=False) as z:
-            for k in ("rv", "valid", "target", "meta"):
-                if k not in z.files:
-                    raise Refused(f"{f.name}: missing key {k}")
-            rv, valid, target, meta = z["rv"], z["valid"], z["target"], _meta(z["meta"])
-            opt = {k: (z[k] if k in z.files else None) for k in ("mem", "mem_valid", "labels")}
-        if rv.ndim == 3:
-            rv, valid, target = rv[None], valid[None], target[None]
-            meta = [meta]
-            opt = {k: (None if v is None else v[None]) for k, v in opt.items()}
-        elif rv.ndim != 4:
-            raise Refused(f"{f.name}: rv must be HxWx3 or NxHxWx3, got {rv.shape}")
-        if isinstance(meta, dict):
-            meta = [meta] * len(rv)
-        if len(meta) != len(rv) or len(valid) != len(rv) or len(target) != len(rv):
-            raise Refused(f"{f.name}: rv/valid/target/meta lengths differ")
-        for i in range(len(rv)):
-            out.append(_one(f.name, rv[i], valid[i], target[i], meta[i],
-                            None if opt["mem"] is None else opt["mem"][i],
-                            None if opt["mem_valid"] is None else opt["mem_valid"][i],
-                            None if opt["labels"] is None else opt["labels"][i], i))
-    return out
+        sdir = f.parent.name if f.parent.name in _SPLIT_DIRS else None
+        if manifest is None:
+            meta, arr = _read_shard(f)
+            out.extend(_expand(f, meta, arr, sdir))
+            st["n_loaded"] += 1
+            continue
+        meta, _unused = _read_shard(f, meta_only=True)
+        clips = _clips_of(meta)
+        want = {"val": manifest["val"], "train": manifest["train"], "holdout": manifest["holdout"]}
+        if sdir is not None and not clips <= want[sdir]:
+            raise Refused(f"leak: {f.name} sits under {sdir}/ but its clip {sorted(clips - want[sdir])} is not a {sdir} clip in the manifest")
+        if clips & manifest["holdout"] and not allow_holdout:
+            st["n_skipped_holdout"] += 1
+            continue
+        if clips & manifest["train"] and not clips & (manifest["val"] | (manifest["holdout"] if allow_holdout else set())):
+            st["n_skipped_train"] += 1
+            continue
+        if not clips & (manifest["val"] | (manifest["holdout"] if allow_holdout else set())):
+            st["n_skipped_other"] += 1
+            continue
+        meta, arr = _read_shard(f)
+        out.extend(_expand(f, meta, arr, sdir))
+        st["n_loaded"] += 1
+    return out, st
+
+
+def _t(p, i):
+    try:
+        return float(p["meta"].get("t", i))
+    except (TypeError, ValueError):
+        return float(i)
 
 
 def _tkey(p, i):
     t = p["meta"].get("t", i)
+    cam = str(p["meta"].get("cam", ""))
     try:
-        return (str(p["meta"].get("clip", "")), 0, float(t), "")
+        return (str(p["meta"].get("clip", "")), 0, float(t), "", cam)
     except (TypeError, ValueError):
-        return (str(p["meta"].get("clip", "")), 1, 0.0, str(t))
+        return (str(p["meta"].get("clip", "")), 1, 0.0, str(t), cam)
 
 
 def order_pairs(pairs):
     return [p for _, p in sorted(((_tkey(p, i), p) for i, p in enumerate(pairs)), key=lambda kp: kp[0])]
 
 
-def select_pairs(pairs, manifest=None, split_sha=None):
-    """Apply the frozen split. Returns (pairs, split_info). Raises Refused on a failed D1 gate."""
-    if manifest is None:
-        return order_pairs(pairs), {"frozen": False, "note": "NO split manifest: all pairs scored, AC UNPROVEN"}
-    try:
-        val, train = M.load_manifest(manifest, split_sha)
-    except M.ManifestError as e:
-        raise Refused(str(e))
-    keep = [p for p in pairs if str(p["meta"].get("clip", "")) in val]
-    if not keep:
-        raise Refused(f"no pair belongs to a val clip (val clips: {sorted(val)})")
-    n_train = sum(1 for p in pairs if str(p["meta"].get("clip", "")) in train)
-    return order_pairs(keep), {"frozen": True, "manifest": str(manifest), "sha256": split_sha, "n_val_clips": len(val),
-                               "n_pairs_val": len(keep), "n_pairs_train_skipped": n_train,
-                               "n_pairs_in_neither": len(pairs) - len(keep) - n_train}
+def find_manifest(pairs_dir):
+    for c in (Path(pairs_dir) / "rv_diffuse_split.json", Path(pairs_dir) / "split.json", ROOT / "data" / "rv_diffuse_split.json"):
+        if c.is_file():
+            return c
+    return None
+
+
+def prepare(pairs_dir, manifest_path=None, expected_sha=None, allow_holdout=False, tuned_clips=DEFAULT_TUNED):
+    """Frozen-split load. Returns (ordered pairs, split_info). Raises Refused on a failed D1 gate."""
+    if manifest_path is None:
+        manifest_path = find_manifest(pairs_dir)
+    stats = {}
+    if manifest_path is None:
+        pairs, _unused = load_pairs(pairs_dir, None, False, stats)
+        man = None
+    else:
+        try:
+            man = M.load_manifest(manifest_path, expected_sha or DEFAULT_SPLIT_SHA)
+        except M.ManifestError as e:
+            raise Refused(str(e))
+        pairs, _unused = load_pairs(pairs_dir, man, allow_holdout, stats)
+        if not pairs:
+            raise Refused(f"no pair belongs to a val clip (val clips: {sorted(man['val'])})")
+    tuned = {c.strip() for c in str(tuned_clips or "").split(",") if c.strip()} | (man["tuned_on"] if man else set())
+    clips = sorted({str(p["meta"].get("clip", "")) for p in pairs})
+    hit = sorted(set(clips) & tuned)
+    holdout_run = bool(man) and allow_holdout and set(clips) <= man["holdout"] and bool(clips)
+    info = {"frozen": man is not None, "manifest": None if manifest_path is None else str(manifest_path),
+            "sha256": None if man is None else (expected_sha or DEFAULT_SPLIT_SHA), "scored_clips": clips,
+            "allow_holdout": bool(allow_holdout), "holdout_pairs_read": bool(allow_holdout and man and man["holdout"] & set(clips)),
+            "loader": stats, "scored_on": "holdout" if holdout_run else "val",
+            "label": (f"{INDICATIVE} ({', '.join(hit)}); not a held-out result" if hit else None),
+            "final_ac": "judged on holdout only" if holdout_run else "NOT JUDGED (no holdout run: final AC is judged on holdout only)"}
+    if man is None:
+        info["note"] = "NO split manifest: all pairs scored, AC UNPROVEN"
+    else:
+        info.update({"n_val_clips": len(man["val"]), "n_holdout_clips": len(man["holdout"])})
+    return order_pairs(pairs), info
 
 
 # ---- methods ----------------------------------------------------------------------------------------
@@ -149,15 +247,32 @@ def fallback_baseline(rv, valid):
     return cv2.bilateralFilter(filled, 5, 25, 5)
 
 
-def method_baseline():
-    try:
-        import rv_diffuse_baselines as B  # type: ignore
-    except ImportError:
-        return fallback_baseline, {"impl": "FALLBACK local cv2.inpaint TELEA + bilateral (scripts/rv_diffuse_baselines.py not importable)"}
+def _load_module_from_path(path):
+    path = Path(path)
+    if not path.is_file():
+        raise Refused(f"--baseline-script not found: {path}")
+    spec = importlib.util.spec_from_file_location("rv_diffuse_baselines_ext", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["rv_diffuse_baselines_ext"] = mod
+    spec.loader.exec_module(mod)
+    return mod, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def method_baseline(script=None):
+    sha = None
+    if script is not None:
+        B, sha = _load_module_from_path(script)
+        where = str(script)
+    else:
+        try:
+            import rv_diffuse_baselines as B  # type: ignore
+        except ImportError:
+            return fallback_baseline, {"impl": "FALLBACK local cv2.inpaint TELEA + bilateral (scripts/rv_diffuse_baselines.py not importable)"}
+        where = "scripts/rv_diffuse_baselines"
     for n in _BASELINE_NAMES:
         fn = getattr(B, n, None)
         if callable(fn):
-            return (lambda rv, valid, _f=fn: _f(rv, valid)), {"impl": f"scripts/rv_diffuse_baselines.{n}"}
+            return (lambda rv, valid, _f=fn: _f(rv, valid)), {"impl": f"{where}.{n}" + (f" sha256={sha}" if sha else "")}
     return fallback_baseline, {"impl": "FALLBACK local (rv_diffuse_baselines has none of " + ",".join(_BASELINE_NAMES) + ")"}
 
 
@@ -199,7 +314,7 @@ def peak_rss_mb():
 
 # ---- evaluation --------------------------------------------------------------------------------------
 def _pool(per_pair, key):
-    """Pool {valid,hole}: {n_bad,n_px} over pairs. Returns {set: frac or None}, plus n."""
+    """Pool {valid,hole}: {n_bad,n_px} over pairs. Returns {set: {n_bad, n_px, frac}}."""
     res = {}
     for s in ("valid", "hole"):
         bad = sum(p[key][s]["n_bad"] for p in per_pair if p[key] and p[key][s])
@@ -217,10 +332,11 @@ def _pool_cons(per_pair):
     return res
 
 
-def contradiction_verdict(contra):
-    """FAIL if any set of any check is over its limit; n/a (not a pass) when no check had data."""
+def contradiction_verdict(contra, ci=None):
+    """FAIL if the point value of any set of any check is over its limit. PASS needs the interval's upper bound within the limit too
+    (when ci is given), else UNPROVEN. n/a (not a pass) when no check had data."""
     lims = {"mem": LIM["mem_frac_max"], "labels": LIM["label_frac_max"], "consistency": LIM["cons_frac_max"]}
-    ran, fails = [], []
+    ran, fails, straddle = [], [], []
     for chk, lim in lims.items():
         for s in ("valid", "hole"):
             f = contra[chk][s]["frac"]
@@ -229,14 +345,31 @@ def contradiction_verdict(contra):
             ran.append(f"{chk}/{s}")
             if f > lim:
                 fails.append(f"{chk}/{s} {f:.4f} > {lim}")
+                continue
+            c = None if ci is None else (ci.get(chk) or {}).get(s)
+            if c is not None and c["hi"] > lim:
+                straddle.append(f"{chk}/{s} {f:.4f} (upper bound {c['hi']:.4f} > {lim})")
     if not ran:
         return {"status": "n/a", "detail": "no mem, no labels in the pairs: contradiction not measured (UNPROVEN)", "checks_run": []}
     if fails:
         return {"status": "FAIL", "detail": "; ".join(fails), "checks_run": ran}
+    if straddle:
+        return {"status": "UNPROVEN", "detail": "interval straddles the limit: " + "; ".join(straddle), "checks_run": ran}
     return {"status": "PASS", "detail": "all measured checks within limits", "checks_run": ran}
 
 
-def run_eval(pairs, smooth, steps=1, dt_limit=None):
+def _series(per, key, sub=None):
+    out = []
+    for r in per:
+        v = r[key]
+        if sub is not None:
+            for s in sub:
+                v = None if v is None else v[s]
+        out.append(v)
+    return out
+
+
+def run_eval(pairs, smooth, steps=1, dt_limit=None, block_s=BS.DEFAULT_BLOCK_S, B=BS.DEFAULT_B, seed=BS.DEFAULT_SEED):
     """pairs: ordered list of pair dicts. smooth(rv, valid) -> HxWx3 uint8. Returns the metrics dict (no gates)."""
     dt_limit = LIM["dt_limit_s"] if dt_limit is None else dt_limit
     per, lat, outs = [], [], []
@@ -253,23 +386,52 @@ def run_eval(pairs, smooth, steps=1, dt_limit=None):
             raise Refused(f"method output: shape {out.shape} != rv {rv.shape}")
         outs.append(out)
         per.append(M.pair_metrics(rv, v, tgt, out, p.get("mem"), p.get("mem_valid"), p.get("labels")))
+    n = len(pairs)
     keys = ("psnr_valid", "psnr_hole", "ssim_valid", "ssim_hole", "lpips_lite_valid", "lpips_lite_hole", "seam")
-    agg = {k: M.mean_or_none([r[k] for r in per]) for k in keys}
-    dev = {}
+    series = {k: [r[k] for r in per] for k in keys}
+    agg = {k: M.mean_or_none(series[k]) for k in keys}
     for band in ("total", "low", "high"):
-        dev[band] = {m: M.mean_or_none([r["rv_deviation"][band][m] for r in per if r["rv_deviation"]]) for m in ("mean_abs_dev", "frac_over")}
-    agg["rv_deviation"] = dev
-    # flicker per clip (pairs are ordered by clip, t)
-    by = {}
-    for p, o in zip(pairs, outs):
-        by.setdefault(str(p["meta"].get("clip", "")), []).append((o, p["target"]))
-    fl = [f for f in (M.flicker([a for a, _ in g], [b for _, b in g]) for g in by.values()) if f]
-    nfl = sum(f["n"] for f in fl)
-    agg["flicker"] = ({k: sum(f[k] * f["n"] for f in fl) / nfl for k in ("out", "target", "excess")} | {"n": nfl}) if nfl else None
+        series[f"rvdev_{band}"] = [r["rv_deviation"][band]["mean_abs_dev"] if r["rv_deviation"] else None for r in per]
+    agg["rv_deviation"] = {band: {"mean_abs_dev": M.mean_or_none(series[f"rvdev_{band}"]),
+                                  "frac_over": M.mean_or_none([r["rv_deviation"][band]["frac_over"] for r in per if r["rv_deviation"]])}
+                           for band in ("total", "low", "high")}
+    # flicker: one stream per (clip, cam), ordered by t (pairs arrive ordered by clip, t, cam)
+    streams, fl_out, fl_tgt, fl_exc = {}, [None] * n, [None] * n, [None] * n
+    for i, p in enumerate(pairs):
+        streams.setdefault((str(p["meta"].get("clip", "")), str(p["meta"].get("cam", ""))), []).append(i)
+    gaps = []
+    for ids in streams.values():
+        for a, b in zip(ids, ids[1:]):
+            f = M.flicker([outs[a], outs[b]], [pairs[a]["target"], pairs[b]["target"]])
+            fl_out[b], fl_tgt[b], fl_exc[b] = f["out"], f["target"], f["excess"]
+            gaps.append(abs(_t(pairs[b], b) - _t(pairs[a], a)))
+    series.update({"flicker_out": fl_out, "flicker_target": fl_tgt, "flicker_excess": fl_exc})
+    nf = sum(1 for x in fl_exc if x is not None)
+    agg["flicker"] = {"out": M.mean_or_none(fl_out), "target": M.mean_or_none(fl_tgt), "excess": M.mean_or_none(fl_exc), "n": nf,
+                      "median_gap_s": float(np.median(gaps)) if gaps else None} if nf else None
     contra = {"mem": _pool(per, "contradiction_mem"), "labels": _pool(per, "contradiction_labels"), "consistency": _pool_cons(per)}
+    cser = {}
+    for chk, key in (("mem", "contradiction_mem"), ("labels", "contradiction_labels")):
+        for s in ("valid", "hole"):
+            cser[f"{chk}_{s}_bad"] = _series(per, key, (s, "n_bad"))
+            cser[f"{chk}_{s}_n"] = _series(per, key, (s, "n_px"))
+    for s in ("valid", "hole"):
+        cser[f"consistency_{s}_bad"] = _series(per, "label_consistency", (s, "n_inconsistent"))
+        cser[f"consistency_{s}_n"] = _series(per, "label_consistency", (s, "n_entries"))
+    series.update(cser)
+    # block bootstrap
+    clips = [str(p["meta"].get("clip", "")) for p in pairs]
+    ts = [_t(p, i) for i, p in enumerate(pairs)]
+    boot = BS.Boot(clips, ts, block_s, B, seed)
+    ci = {k: boot.ci(series[k]) for k in keys}
+    ci.update({f"rvdev_{b}": boot.ci(series[f"rvdev_{b}"]) for b in ("total", "low", "high")})
+    ci.update({k: boot.ci(series[k]) for k in ("flicker_out", "flicker_target", "flicker_excess")})
+    ci["contradiction"] = {chk: {s: boot.ci(cser[f"{chk}_{s}_bad"], cser[f"{chk}_{s}_n"]) for s in ("valid", "hole")} for chk in ("mem", "labels", "consistency")}
     steady = lat[1:] if len(lat) >= 3 else lat
     return {
-        "n_pairs": len(pairs), "steps_k": steps, "agg": agg, "contradiction": contra, "contradiction_verdict": contradiction_verdict(contra),
+        "n_pairs": n, "steps_k": steps, "agg": agg, "ci": ci, "bootstrap": boot.info, "series": series,
+        "pair_meta": {"clip": clips, "cam": [str(p["meta"].get("cam", "")) for p in pairs], "t": ts, "src": [p.get("src") for p in pairs]},
+        "contradiction": contra, "contradiction_verdict": contradiction_verdict(contra, ci["contradiction"]),
         "latency_ms": {"frame_p50": M.percentile(steady, 50), "frame_p95": M.percentile(steady, 95), "first_call": lat[0] if lat else None,
                        "per_step_p50": (M.percentile(steady, 50) / steps) if steady else None,
                        "note": "p50/p95 exclude the first call when >= 3 frames"},
@@ -277,8 +439,30 @@ def run_eval(pairs, smooth, steps=1, dt_limit=None):
     }
 
 
-def ac_verdicts(res, base=None):
-    """PASS/FAIL/UNPROVEN per pre-declared criterion. base = the baseline method's result (for A1-A4)."""
+def paired_bounds(res, base):
+    """Paired block-bootstrap intervals of candidate vs baseline (same pairs, same resamples)."""
+    if res["pair_meta"] != base["pair_meta"]:
+        raise Refused("candidate and baseline scored different pair lists: no paired interval")
+    b = res["bootstrap"]
+    boot = BS.Boot(res["pair_meta"]["clip"], res["pair_meta"]["t"], b["block_s"], b["resamples"], b["seed"])
+    s, o = res["series"], base["series"]
+    return {
+        "psnr_hole_delta": boot.ci_diff(s["psnr_hole"], o["psnr_hole"]),
+        "psnr_valid_delta": boot.ci_diff(s["psnr_valid"], o["psnr_valid"]),
+        "lpips_hole_excess": boot.ci_diff(s["lpips_lite_hole"], o["lpips_lite_hole"], LIM["hole_lpips_ratio"]),
+        "seam_excess": boot.ci_diff(s["seam"], o["seam"], LIM["seam_ratio"]),
+        "flicker_excess": boot.ci(s["flicker_excess"]),
+        "flicker_delta": boot.ci_diff(s["flicker_excess"], o["flicker_excess"]),
+    }
+
+
+def _fmt(c, n=3):
+    return "n/a" if c is None else f"{c['point']:.{n}f} [{c['lo']:.{n}f}, {c['hi']:.{n}f}]"
+
+
+def ac_verdicts(res, base=None, bounds=None):
+    """PASS/FAIL/UNPROVEN per pre-declared criterion. base = the baseline method's result; A1-A4 are judged on the conservative
+    bound of the paired block-bootstrap interval (bounds, computed from the two series when not given)."""
     g = {}
     c = res["contradiction_verdict"]
     g["A7_contradiction"] = {"status": {"n/a": "UNPROVEN"}.get(c["status"], c["status"]), "detail": c["detail"]}
@@ -292,54 +476,80 @@ def ac_verdicts(res, base=None):
     if not res.get("split", {}).get("frozen"):
         g["D1_frozen_split"] = {"status": "UNPROVEN", "detail": "no split manifest: AC cannot be claimed"}
     if base is not None:
-        a, b = res["agg"], base["agg"]
-
-        def have(*xs):
-            return all(x is not None for x in xs)
-
-        if have(a["psnr_hole"], b["psnr_hole"], a["lpips_lite_hole"], b["lpips_lite_hole"]):
-            m = a["psnr_hole"] - b["psnr_hole"]
-            ok = m >= LIM["hole_psnr_margin_db"] or a["lpips_lite_hole"] <= LIM["hole_lpips_ratio"] * b["lpips_lite_hole"]
-            g["A1_hole_quality"] = {"status": "PASS" if ok else "FAIL", "detail": f"hole PSNR margin {m:+.3f} dB (need >= {LIM['hole_psnr_margin_db']}) or LPIPS-lite {a['lpips_lite_hole']:.5f} vs 0.9 x {b['lpips_lite_hole']:.5f}"}
+        if bounds is None:
+            bounds = paired_bounds(res, base) if res.get("series") and base.get("series") else {}
+        unp = {"status": "UNPROVEN", "detail": "no paired interval (missing series or no usable pair)"}
+        bh, bl = bounds.get("psnr_hole_delta"), bounds.get("lpips_hole_excess")
+        if bh is None and bl is None:
+            g["A1_hole_quality"] = dict(unp)
         else:
-            g["A1_hole_quality"] = {"status": "UNPROVEN", "detail": "no hole px"}
-        if have(a["psnr_valid"], b["psnr_valid"]):
-            d = a["psnr_valid"] - b["psnr_valid"]
-            g["A2_valid_no_regress"] = {"status": "PASS" if d >= -LIM["valid_psnr_drop_db"] else "FAIL", "detail": f"valid PSNR delta {d:+.3f} dB (need >= -{LIM['valid_psnr_drop_db']})"}
+            ok = (bh is not None and bh["lo"] >= LIM["hole_psnr_margin_db"]) or (bl is not None and bl["hi"] <= 0.0)
+            g["A1_hole_quality"] = {"status": "PASS" if ok else "FAIL",
+                                    "detail": f"hole PSNR delta {_fmt(bh)} dB (lower bound must be >= {LIM['hole_psnr_margin_db']}) or lpips_hole - {LIM['hole_lpips_ratio']} x base {_fmt(bl, 5)} (upper bound must be <= 0)"}
+        bv = bounds.get("psnr_valid_delta")
+        g["A2_valid_no_regress"] = dict(unp) if bv is None else {"status": "PASS" if bv["lo"] >= -LIM["valid_psnr_drop_db"] else "FAIL", "detail": f"valid PSNR delta {_fmt(bv)} dB (lower bound must be >= -{LIM['valid_psnr_drop_db']})"}
+        bs = bounds.get("seam_excess")
+        g["A3_seam"] = dict(unp) if bs is None else {"status": "PASS" if bs["hi"] <= 0.0 else "FAIL", "detail": f"seam - {LIM['seam_ratio']} x base {_fmt(bs, 5)} (upper bound must be <= 0)"}
+        fe, fd = bounds.get("flicker_excess"), bounds.get("flicker_delta")
+        if fe is None or fd is None:
+            g["A4_flicker"] = {"status": "UNPROVEN", "detail": "needs >= 2 frames per (clip, cam) stream"}
         else:
-            g["A2_valid_no_regress"] = {"status": "UNPROVEN", "detail": "no valid px"}
-        g["A3_seam"] = {"status": "PASS" if a["seam"] <= LIM["seam_ratio"] * b["seam"] else "FAIL", "detail": f"seam {a['seam']:.6f} vs {LIM['seam_ratio']} x {b['seam']:.6f}"}
-        fa, fb = a["flicker"], b["flicker"]
-        if fa and fb:
-            ok = fa["excess"] <= LIM["flicker_excess_max"] and fa["excess"] <= fb["excess"]
-            g["A4_flicker"] = {"status": "PASS" if ok else "FAIL", "detail": f"flicker excess {fa['excess']:+.4f} (limit {LIM['flicker_excess_max']}, baseline {fb['excess']:+.4f})"}
-        else:
-            g["A4_flicker"] = {"status": "UNPROVEN", "detail": "needs >= 2 frames per clip"}
+            ok = fe["hi"] <= LIM["flicker_excess_max"] and fd["hi"] <= 0.0
+            g["A4_flicker"] = {"status": "PASS" if ok else "FAIL", "detail": f"flicker excess {_fmt(fe)} (upper bound must be <= {LIM['flicker_excess_max']}); vs baseline {_fmt(fd)} (upper bound must be <= 0)"}
     return g
+
+
+def final_verdict(res, gates):
+    """The final AC is judged on holdout only."""
+    if res.get("split", {}).get("scored_on") != "holdout":
+        return {"status": "NOT JUDGED", "detail": res.get("split", {}).get("final_ac", "no holdout run")}
+    st = {v["status"] for v in gates.values()}
+    return {"status": "FAIL" if "FAIL" in st else ("PASS" if st == {"PASS"} else "UNPROVEN"), "detail": "holdout run"}
 
 
 def run_method(args, pairs, split):
     t_start = time.perf_counter()
-    base = {"method": args.method, "tag": args.model_tag, "split": split}
+    base = {"method": args.method, "tag": args.model_tag, "split": split, "label": split.get("label")}
     if args.method == "identity":
         fn, info = method_identity()
     elif args.method == "baseline":
-        fn, info = method_baseline()
+        fn, info = method_baseline(args.baseline_script)
     else:
         fn, info = method_model(args.steps, args.model_checkpoint, args.model_adapter)
     if fn is None:
         return {**base, "status": "skipped", **info}
     load_s = time.perf_counter() - t_start
     steps = args.steps if args.method == "model" else 1
-    res = run_eval(pairs, fn, steps)
+    res = run_eval(pairs, fn, steps, block_s=args.block_s, B=args.bootstrap_b, seed=args.bootstrap_seed)
     res.update({**base, "status": "ok", "load_s": load_s, "peak_rss_mb": peak_rss_mb(), **info})
     res["gates"] = ac_verdicts(res)
+    res["final_ac"] = final_verdict(res, res["gates"])
     return res
 
 
 # ---- reporting ---------------------------------------------------------------------------------------
 def _f(x, n=4):
     return "n/a" if x is None else (f"{x:.{n}f}" if isinstance(x, float) else str(x))
+
+
+def _cell(ci, point, n=4):
+    if ci is None:
+        return _f(point, n)
+    return f"{ci['point']:.{n}f} [{ci['lo']:.{n}f}, {ci['hi']:.{n}f}]"
+
+
+def banner(results):
+    lines = []
+    for r in results:
+        if r.get("label"):
+            lines.append(f"**{r['label']}** — {r['method']}{':' + r['tag'] if r.get('tag') else ''}")
+    b = next((r.get("bootstrap") for r in results if r.get("bootstrap")), None)
+    if b:
+        lines.append(f"95 % circular moving-block bootstrap: block {b['block_s']} s = {b['block_slots']} slots (median dt {_f(b['median_dt_s'], 3)} s), "
+                     f"{b['n_slots']} slots / {b['n_pairs']} pairs, effective blocks {b['effective_blocks']}, B={b['resamples']}, seed {b['seed']}")
+        if b.get("warning"):
+            lines.append(f"WARNING: {b['warning']}")
+    return "\n".join(lines)
 
 
 def table(results):
@@ -351,19 +561,19 @@ def table(results):
 
     for k, lab in (("psnr_valid", "PSNR valid dB"), ("psnr_hole", "PSNR hole dB"), ("ssim_valid", "SSIM valid"), ("ssim_hole", "SSIM hole"),
                    ("lpips_lite_valid", "LPIPS-lite valid (proxy)"), ("lpips_lite_hole", "LPIPS-lite hole (proxy)"), ("seam", "seam (2D equiv)")):
-        add(lab, lambda r, k=k: _f(r["agg"][k]))
-    add("flicker excess", lambda r: _f(r["agg"]["flicker"]["excess"]) if r["agg"]["flicker"] else "n/a")
+        add(lab, lambda r, k=k: _cell(r["ci"][k], r["agg"][k]))
+    add("flicker excess", lambda r: _cell(r["ci"]["flicker_excess"], r["agg"]["flicker"]["excess"] if r["agg"]["flicker"] else None))
     for band in ("low", "high", "total"):
-        add(f"rv_dev {band} (report only)", lambda r, b=band: f"{_f(r['agg']['rv_deviation'][b]['mean_abs_dev'])} / {_f(r['agg']['rv_deviation'][b]['frac_over'])}")
+        add(f"rv_dev {band} mean abs (report only)", lambda r, b=band: _cell(r["ci"][f"rvdev_{b}"], r["agg"]["rv_deviation"][b]["mean_abs_dev"]))
     for chk in ("mem", "labels", "consistency"):
         for s in ("valid", "hole"):
-            add(f"contradiction {chk}/{s} frac", lambda r, c=chk, s=s: _f(r["contradiction"][c][s]["frac"]))
+            add(f"contradiction {chk}/{s} frac", lambda r, c=chk, s=s: _cell(r["ci"]["contradiction"][c][s], r["contradiction"][c][s]["frac"]))
     add("contradiction verdict", lambda r: r["contradiction_verdict"]["status"])
     add("K steps", lambda r: str(r["steps_k"]))
     add("latency ms/frame p50 / p95", lambda r: f"{_f(r['latency_ms']['frame_p50'], 2)} / {_f(r['latency_ms']['frame_p95'], 2)}")
     add("latency ms/step p50", lambda r: _f(r["latency_ms"]["per_step_p50"], 2))
     add("peak RSS MB (incl. load)", lambda r: _f(r["peak_rss_mb"], 1))
-    out = ["| metric | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
+    out = ["| metric (mean [95 % CI]) | " + " | ".join(names) + " |", "|---|" + "---|" * len(names)]
     out += ["| " + " | ".join(row) + " |" for row in rows]
     return "\n".join(out)
 
@@ -375,8 +585,13 @@ def gates_text(results):
         if r.get("status") != "ok" or r["method"] in ("identity", "baseline"):
             continue
         lines.append(f"### {r['method']}:{r.get('tag') or ''} vs baseline ({base['impl'] if base else 'NO BASELINE RUN'})")
-        for k, v in ac_verdicts(r, base).items():
+        if r.get("label"):
+            lines.append(f"**{r['label']}**")
+        g = ac_verdicts(r, base)
+        for k, v in g.items():
             lines.append(f"- {k}: **{v['status']}** — {v['detail']}")
+        fv = final_verdict(r, g)
+        lines.append(f"- FINAL AC: **{fv['status']}** — {fv['detail']}")
     return "\n".join(lines)
 
 
@@ -405,10 +620,16 @@ def build_parser():
     ap.add_argument("--model-tag", default=None, help="label, e.g. zeroshot / finetuned")
     ap.add_argument("--model-checkpoint", default=None)
     ap.add_argument("--model-adapter", default=None)
+    ap.add_argument("--baseline-script", default=None, help="path to Historian's rv_diffuse_baselines.py (loaded from the path, never merged)")
     ap.add_argument("--steps", type=int, default=1, help="sampler steps K (model only)")
     ap.add_argument("--max-pairs", type=int, default=0)
     ap.add_argument("--split-manifest", default=None)
-    ap.add_argument("--split-sha", default=None)
+    ap.add_argument("--expected-split-sha", default=DEFAULT_SPLIT_SHA)
+    ap.add_argument("--allow-holdout", action="store_true", help="read the manifest's holdout pairs (final AC run only)")
+    ap.add_argument("--tuned-clips", default=DEFAULT_TUNED, help="comma list: results on these clips are INDICATIVE")
+    ap.add_argument("--block-s", type=float, default=BS.DEFAULT_BLOCK_S)
+    ap.add_argument("--bootstrap-b", type=int, default=BS.DEFAULT_B)
+    ap.add_argument("--bootstrap-seed", type=int, default=BS.DEFAULT_SEED)
     ap.add_argument("--out", default=None, help="write JSON here")
     ap.add_argument("--compare", default=None, help="comma list: identity,baseline,model:zeroshot,model:finetuned=ADAPTER or *.json result files")
     return ap
@@ -419,12 +640,9 @@ def main(argv=None):
     try:
         if args.steps < 1:
             raise Refused("--steps must be >= 1")
-        if args.split_sha and not args.split_manifest:
-            raise Refused("--split-sha without --split-manifest")
         if args.compare:
             return _compare(args)
-        pairs = load_pairs(args.pairs_dir)
-        pairs, split = select_pairs(pairs, args.split_manifest, args.split_sha)
+        pairs, split = prepare(args.pairs_dir, args.split_manifest, args.expected_split_sha, args.allow_holdout, args.tuned_clips)
         if args.max_pairs > 0:
             pairs = pairs[:args.max_pairs]
         res = run_method(args, pairs, split)
@@ -435,11 +653,13 @@ def main(argv=None):
         print(f"SKIP {args.method}: {res['skipped']}")
     else:
         print(f"{res['method']} {res.get('tag') or ''} impl={res['impl']} n={res['n_pairs']} K={res['steps_k']}")
+        print(banner([res]))
         print(table([res]))
         for k, v in res["gates"].items():
             print(f"{k}: {v['status']} - {v['detail']}")
+        print(f"FINAL AC: {res['final_ac']['status']} - {res['final_ac']['detail']}")
     if args.out:
-        Path(args.out).write_text(json.dumps(res, indent=1))
+        Path(args.out).write_text(json.dumps(res, indent=1, ensure_ascii=False))
     return 0
 
 
@@ -452,9 +672,13 @@ def _compare(args):
                 results.append(json.loads(Path(tag).read_text()))
                 continue
             outp = Path(td) / f"r{i}.json"
-            cmd = [sys.executable, str(Path(__file__).resolve()), "--pairs-dir", args.pairs_dir, "--method", name, "--steps", str(args.steps), "--out", str(outp)]
+            cmd = [sys.executable, str(Path(__file__).resolve()), "--pairs-dir", args.pairs_dir, "--method", name, "--steps", str(args.steps), "--out", str(outp),
+                   "--expected-split-sha", args.expected_split_sha, "--tuned-clips", args.tuned_clips, "--block-s", str(args.block_s),
+                   "--bootstrap-b", str(args.bootstrap_b), "--bootstrap-seed", str(args.bootstrap_seed)]
+            if args.allow_holdout:
+                cmd.append("--allow-holdout")
             for flag, val in (("--model-tag", tag), ("--model-checkpoint", args.model_checkpoint), ("--model-adapter", adapter or args.model_adapter),
-                              ("--split-manifest", args.split_manifest), ("--split-sha", args.split_sha),
+                              ("--split-manifest", args.split_manifest), ("--baseline-script", args.baseline_script),
                               ("--max-pairs", str(args.max_pairs) if args.max_pairs else None)):
                 if val is not None:
                     cmd += [flag, val]
@@ -466,11 +690,12 @@ def _compare(args):
         if r.get("status") != "ok":
             print(f"SKIP {r['method']}:{r.get('tag') or ''}: {r.get('skipped')}")
     ok = [r for r in results if r.get("status") == "ok"]
+    print(banner(ok))
     print(table(ok if ok else results))
     print()
     print(gates_text(results))
     if args.out:
-        Path(args.out).write_text(json.dumps(results, indent=1))
+        Path(args.out).write_text(json.dumps(results, indent=1, ensure_ascii=False))
     return 0
 
 

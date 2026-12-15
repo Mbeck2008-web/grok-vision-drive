@@ -405,10 +405,12 @@ def sha256_file(path) -> str:
 
 
 def load_manifest(path, expected_sha):
-    """Return (val_clips, train_clips) as sets. Refuse (ManifestError) on a missing/mismatching sha or val/train overlap.
-    Accepted JSON: {"val": [...], "train": [...]}, the same under "splits", or "val_clips"/"train_clips"."""
+    """Return {"val","train","holdout","tuned_on"} (sets of clip names). Refuse (ManifestError) on a missing/mismatching sha,
+    val/train overlap, or a holdout clip that is also in train or val.
+    Accepted JSON: {"val": [...], "train": [...], "holdout": [...] (optional), "tuned_on": [...] (optional)}, the same under
+    "splits", or "val_clips"/"train_clips"."""
     if not expected_sha:
-        raise ManifestError("split manifest given without an expected sha256 (--split-sha)")
+        raise ManifestError("split manifest given without an expected sha256 (--expected-split-sha)")
     p = Path(path)
     if not p.is_file():
         raise ManifestError(f"split manifest not found: {p}")
@@ -423,10 +425,17 @@ def load_manifest(path, expected_sha):
     train = d.get("train", d.get("train_clips"))
     if not isinstance(val, list) or not isinstance(train, list):
         raise ManifestError("split manifest needs list keys val and train")
-    val, train = {str(c) for c in val}, {str(c) for c in train}
+    hold = d.get("holdout", [])
+    tuned = d.get("tuned_on", [])
+    if not isinstance(hold, list) or not isinstance(tuned, list):
+        raise ManifestError("split manifest keys holdout / tuned_on must be lists")
+    val, train, hold, tuned = ({str(c) for c in x} for x in (val, train, hold, tuned))
     if not val:
         raise ManifestError("split manifest has no val clips")
     both = sorted(val & train)
     if both:
         raise ManifestError(f"val clips also in train (leakage): {both}")
-    return val, train
+    leak = sorted(hold & (train | val))
+    if leak:
+        raise ManifestError(f"holdout clips also in train/val (leakage): {leak}")
+    return {"val": val, "train": train, "holdout": hold, "tuned_on": tuned}

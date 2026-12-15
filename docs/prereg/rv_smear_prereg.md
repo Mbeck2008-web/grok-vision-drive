@@ -176,3 +176,31 @@ Far-at-cap scoring waits for Redesigner's far baseline: **PENDING**.
 Scorer = Redesigner's branch **gvd/rv-smear-score @ f5b852b** (read-only; handoff /workspace/shared-cache/handoffs/rv_smear_score_a6802eb.md).
 Scripts: scripts/rv_smear_render.py (render), scripts/rv_smear_score.py (score / compare), scripts/rv_smear_report.py. No scorer is written on
 this branch. The NOT JUDGED rule is enforced by that harness (exit 3).
+
+## Amendment 3 (amend3, before any candidate is scored; Breaker swarm-4, 2026-12-15 ~14:30 CT)
+No candidate score has been computed. Candidate layer1 renders (A', B) were already produced by the harness renderer from the e6e1664 code,
+but none has been scored or compared. Where this amendment and anything above disagree, THIS amendment wins.
+Source: GVD update 14:22 CT (relayed by the parent); Redesigner's final harness handoff /workspace/shared-cache/handoffs/rv_smear_score_32ecca9.md.
+
+### A3.1 Harness repointed
+- Scorer = **gvd/rv-smear-score @ 32ecca9** (FINAL; read-only). Replaces f5b852b in A2.2 and A2.7.
+- f5b852b..32ecca9 = dda385f (frozen BO_far masks) + 32ecca9 (baseline score JSONs). Scorer and renderer code are unchanged
+  ("git diff --stat f5b852b 32ecca9": only docs/specs/rv_smear_score/frozen/BO_far_* and results/*).
+- G masks unchanged: 0 G_*.png files differ. From the repo root, "sha256sum docs/specs/rv_smear_score/frozen/G_*.png | sha256sum" =
+  **2cfcbd703805c952ac9ac06523b99716467de51bb63ce7945a18ab19c3c7cb75** (same value as A2.2; this is the exact command, run from the repo root).
+- frozen_manifest.json at 32ecca9 (BO_far entries added): sha256 **bba6dce0576bcc9a81851696fde097ee44fc6d5f452e0216c58296906c637dc6**.
+
+### A3.2 Far path judged on the drawn image (GVD ruling 14:22)
+- The far path (--far-at-cap, full layer stack, 12-tick warm-up, bev_densify off) is judged on the **drawn image**: S = G (GT-valid), and a
+  pixel of S the render leaves empty (drawn mask 0) scores black. In the harness this is the *_all definition (edge_all, ssim_all) and
+  hole = hole_any (share of G not drawn). The far layer-1 "gt_valid" row is reported, not deciding.
+- Same bars and winner rule as A2.5 (edge >= 20% better with CI excluding 0, SSIM CI lower >= -0.01, hole CI upper <= +1 pt, latency rule).
+- The 32ecca9 harness reports edge_all / ssim_all / hole_any only as per-frame diagnostic means (no pooled paired-bootstrap CI). Breaker does
+  not write a scorer. Until the harness gives a CI for the drawn-image row, far results are reported as indicative and the far verdict is
+  **PENDING** (no far winner is declared).
+- Canonical far frame for Michael's still: Redesigner's held-out **main t160** far render (harness renderer, 640x480). Michael's-still counts
+  and flags-off byte-identity checks use that frame; the older out_head_t160 counts (px_observed 297486, px_hole 10633, a different view)
+  are superseded.
+
+### A3.3 Unchanged
+Layer1 path, baseline 62363f0, primary S, secondary row (not gated), metric, frames, CI, NOT JUDGED rule, winner/tie rule, latency rule.

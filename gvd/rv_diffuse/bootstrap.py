@@ -68,11 +68,10 @@ def resample_slot_index(slot_clip, L, B, seed):
     for c in np.unique(slot_clip):
         where = np.nonzero(slot_clip == c)[0]
         a, n = int(where[0]), len(where)
-        Lc = min(L, n)
-        k = -(-n // Lc)
+        k = -(-n // L)
         starts = rng.integers(0, n, size=(B, k))
-        pos = (starts[:, :, None] + np.arange(Lc)[None, None, :]) % n
-        out[:, a:a + n] = a + pos.reshape(B, k * Lc)[:, :n]
+        pos = (starts[:, :, None] + np.arange(L)[None, None, :]) % n
+        out[:, a:a + n] = a + pos.reshape(B, k * L)[:, :n]
     return out
 
 
@@ -106,8 +105,6 @@ class Boot:
             return None
         sn, sd = self._slot_sum(num, ok), self._slot_sum(d, ok)
         den_pt = sd.sum()
-        if den_pt == 0:
-            return None
         boot_n, boot_d = sn[self.idx].sum(axis=1), sd[self.idx].sum(axis=1)
         good = boot_d != 0
         if not good.any():

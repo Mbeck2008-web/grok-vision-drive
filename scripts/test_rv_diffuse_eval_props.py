@@ -1284,6 +1284,96 @@ def test_hypothesis_props() -> None:
     skip_check("hypothesis_properties", "hypothesis not installed (dev-only dep; CI installs it)")
 
 
+def _boot_res(n, **series):
+    return {"pair_meta": {"clip": ["a"] * n, "t": [0.5 * i for i in range(n)]}, "series": series,
+            "bootstrap": {"block_s": 5.0, "resamples": 300, "seed": 7}}
+
+
+def test_paired_bounds_values_signs_and_params() -> None:
+    n = 40
+    f = lambda v: [v] * n  # noqa: E731
+    cand = _boot_res(n, psnr_hole=f(30.0), psnr_valid=f(40.0), lpips_lite_hole=f(0.095), seam=f(0.11), flicker_excess=f(3.0))
+    base = _boot_res(n, psnr_hole=f(28.0), psnr_valid=f(41.0), lpips_lite_hole=f(0.1), seam=f(0.1), flicker_excess=f(1.0))
+    pb = E.paired_bounds(cand, base)
+    want = {"psnr_hole_delta": 2.0, "psnr_valid_delta": -1.0, "lpips_hole_excess": 0.095 - 0.9 * 0.1, "seam_excess": 0.11 - 1.05 * 0.1,
+            "flicker_excess": 3.0, "flicker_delta": 2.0}
+    for k, v in want.items():
+        assert abs(pb[k]["point"] - v) < 1e-9 and abs(pb[k]["lo"] - v) < 1e-9 and abs(pb[k]["hi"] - v) < 1e-9, (k, pb[k], v)
+    r = np.random.RandomState(3)
+    x = np.cumsum(r.randn(n)) * 0.2
+    cand = _boot_res(n, psnr_hole=list(x), psnr_valid=list(x), lpips_lite_hole=list(x), seam=list(x), flicker_excess=list(x))
+    base = _boot_res(n, psnr_hole=f(0.0), psnr_valid=f(0.0), lpips_lite_hole=f(0.0), seam=f(0.0), flicker_excess=f(0.0))
+    pb = E.paired_bounds(cand, base)
+    direct = BS.Boot(["a"] * n, [0.5 * i for i in range(n)], 5.0, 300, 7).ci_diff(list(x), f(0.0))
+    wrong = BS.Boot(["a"] * n, [0.5 * i for i in range(n)], 1.0, 300, 7).ci_diff(list(x), f(0.0))
+    assert pb["psnr_hole_delta"] == direct and direct != wrong, "paired bounds use the run's block length / resamples / seed"
+    base["pair_meta"]["t"][0] = 99.0
+    expect_raises(E.Refused, E.paired_bounds, cand, base, text="different pair lists")
+
+
+def test_bootstrap_edges_and_warning_threshold() -> None:
+    assert BS.block_len_slots(0.5, 1.8) == 4 and BS.block_len_slots(0.5, 1.7) == 3, "round, not floor"
+    assert BS.block_len_slots(0.5, 0.1) == 1 and BS.block_len_slots(None, 5.0) == 1 and BS.block_len_slots(0.0, 5.0) == 1
+    expect_raises(ValueError, BS.block_len_slots, 0.5, 0.0)
+    z = np.zeros(4, dtype=np.int64)
+    assert BS.median_dt(z, np.array([0.0, 0.0, 0.5, 0.5])) == 0.5, "zero gaps are not frame gaps"
+    assert BS.median_dt(np.zeros(5, dtype=np.int64), np.array([0.0, 0.5, 1.0, 1.5, 6.5])) == 0.5, "median, not mean"
+    assert BS.median_dt(np.zeros(1, dtype=np.int64), np.array([0.0])) is None
+    b9 = BS.Boot(["a"] * 18, [float(i) for i in range(18)], 2.0, 50, 1)
+    b10 = BS.Boot(["a"] * 20, [float(i) for i in range(20)], 2.0, 50, 1)
+    assert b9.info["effective_blocks"] == 9 and b9.info["warning"], "9 blocks warn"
+    assert b10.info["effective_blocks"] == 10 and b10.info["warning"] is None, "10 blocks do not"
+    assert b10.info["circular"] is True
+    assert b10.ci([1.0] * 20, [0.0] * 20) is None, "zero denominator"
+    c = b10.ci([1.0, 2.0, 3.0, 4.0] * 5, [1.0, None, 1.0, 1.0] * 5)
+    assert c is not None and abs(c["point"] - 8 / 3) < 1e-9 and np.isfinite(c["lo"]) and np.isfinite(c["hi"]), c
+    c2 = b10.ci([5.0, None] * 10)
+    assert c2["point"] == 5.0 and c2["n"] == 10
+
+
+def test_manifest_holdout_overlaps_and_default_sha() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = _tree(td, {"train": ["a"], "val": ["b"]})
+        mv, shv = _man(td, "hv.json", holdout=["b"])
+        expect_raises(E.Refused, E.prepare, root, mv, shv, text="holdout clips also in train/val")
+        mt, sht = _man(td, "ht.json", holdout=["a"])
+        expect_raises(E.Refused, E.prepare, root, mt, sht, text="holdout clips also in train/val")
+        mp, sha = _man(td)
+        old = E.DEFAULT_SPLIT_SHA
+        E.DEFAULT_SPLIT_SHA = sha
+        try:
+            got, info = E.prepare(root, mp)
+            assert info["sha256"] == sha and {p["meta"]["clip"] for p in got} == {"b"}, "expected sha defaults to DEFAULT_SPLIT_SHA"
+        finally:
+            E.DEFAULT_SPLIT_SHA = old
+        expect_raises(E.Refused, E.prepare, root, mp, text="sha")
+    with tempfile.TemporaryDirectory() as td:
+        root = _tree(td, {"holdout": ["h"]})
+        mp, sha = _man(td, val=["v"], train=["a"], holdout=["h"])
+        orig = E.load_pairs
+        E.load_pairs = lambda d, m, allow, st: orig(d, m, True, st)  # a loader bug that reads holdout anyway
+        try:
+            got, info = E.prepare(root, mp, sha)
+        finally:
+            E.load_pairs = orig
+        assert got and info["scored_on"] == "val" and info["final_ac"].startswith("NOT JUDGED"), "no --allow-holdout: never a holdout run"
+
+
+def test_verdict_tolerates_missing_interval_entries_and_gap_sign() -> None:
+    contra = {"mem": {"valid": {"frac": 0.04}, "hole": {"frac": 0.01}}, "labels": {"valid": {"frac": None}, "hole": {"frac": None}}, "consistency": {"valid": {"frac": None}, "hole": {"frac": None}}}
+    for ci in ({}, {"mem": None}, {"mem": {"valid": None}}, {"mem": {"valid": None, "hole": None}}):
+        assert E.contradiction_verdict(contra, ci)["status"] == "PASS", ci
+    a = synth(1)["target"]
+    pairs = []
+    for ti in range(4):
+        q = synth(0, clip="c", t=float(ti))
+        q["target"] = a.copy()
+        q["rv"] = a.copy()
+        pairs.append(q)
+    r = E.run_eval(list(reversed(E.order_pairs(pairs))), lambda rv, v: rv.copy())
+    assert r["agg"]["flicker"]["median_gap_s"] == 1.0, "gap is a magnitude whatever the list order"
+
+
 def main() -> int:
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for name, fn in tests:

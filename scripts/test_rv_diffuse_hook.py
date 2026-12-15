@@ -37,6 +37,9 @@ import gvd.rv_diffuse.hook as HK  # noqa: E402  (fails first: module does not ex
 from gvd.rv_diffuse import MEMORY, UNKNOWN, VALID  # noqa: E402
 from gvd.rv_diffuse.consistency import block_deviation  # noqa: E402
 
+import shutil as _shutil
+
+REAL_GIT = _shutil.which("git")  # resolved at import, before any test puts a shim on PATH
 BASE_SHA = "aaa1a13"
 GOLDEN = {  # md5 of render_tick RGB on the synthetic 8-cam clip, 320x180, ticks 3/4/5, measured at base aaa1a13 (Linux, venv312)
     ("plain", 3): "8eb882d9687445d2e5cd97405a62efba", ("plain", 4): "9d1ad966a2d5ebbb57c4c2602aa21a96",
@@ -55,11 +58,35 @@ GOLDEN_BY_ENV = {
 }
 TIMING_KEYS = {"render_s", "peak_rss_mb", "box_load_1min", "wall_s"}
 RES: list[bool] = []
+GOLDEN_DRIFT: list[str] = []
 
 
 def check(name: str, cond: bool, info: str = "") -> None:
     print(("PASS " if cond else "FAIL ") + name, info, flush=True)
     RES.append(bool(cond))
+
+
+# N12: the weights parent (#362) is found from the branch ref while it exists, else from the pinned sha recorded here (the object stays
+# reachable through this branch's own merge commit after the branch is deleted), else from origin/main once #362 is merged into it.
+WEIGHTS_PARENT_SHA = "afbccadc77f6c1b8e840407cb74d4549ec8409f4"
+
+
+def _git(*args) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+
+
+def weights_parent() -> tuple:
+    """(sha, how) of the weights parent to diff H7 against, or (None, why) when it is genuinely unreachable."""
+    mb = _git("merge-base", "HEAD", "origin/gvd/rv-diff-weights")
+    if mb.returncode == 0 and mb.stdout.strip():
+        return mb.stdout.strip(), "merge-base with origin/gvd/rv-diff-weights"
+    if _git("cat-file", "-e", WEIGHTS_PARENT_SHA + "^{commit}").returncode == 0 and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "HEAD").returncode == 0:
+        return WEIGHTS_PARENT_SHA, f"pinned sha {WEIGHTS_PARENT_SHA[:7]} (branch ref absent)"
+    if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "origin/main").returncode == 0:
+        mb2 = _git("merge-base", "HEAD", "origin/main")
+        if mb2.returncode == 0 and mb2.stdout.strip():
+            return mb2.stdout.strip(), "merge-base with origin/main (pinned sha is in main)"
+    return None, "branch ref absent, pinned sha not reachable, not in origin/main"
 
 
 def require_live() -> bool:
@@ -84,7 +111,9 @@ def golden_verdict(results: dict, gold: dict, base_cmp: list, env: str, rec=None
     rec = rec or check
     diff = {k: v for k, v in results.items() if gold.get(k) != v}
     if len(base_cmp) == 6:
-        print(("PASS " if not diff else "INFO ") + f"H1 frozen golden md5 (6 renders, {env}; base comparison ran, so reported only)" + ("" if not diff else f" differs: {diff}"), flush=True)
+        if diff and rec is None:  # only the real H1 check, not the H13f self-test probe
+            GOLDEN_DRIFT.append(str(diff))
+        print(("PASS " if not diff else "INFO GOLDEN DRIFT ") + f"H1 frozen golden md5 (6 renders, {env}; base comparison ran, so reported only)" + ("" if not diff else f" differs: {diff}"), flush=True)
         if not diff:
             RES.append(True)
         return
@@ -359,12 +388,12 @@ def h7_safety():
             if any(m == "gvd" or m.startswith("gvd.") for m in mods):
                 bad.append(str(p.relative_to(ROOT)))
     check("H7 nothing under python/ imports gvd.*", not bad, str(bad[:3]))
-    mb = subprocess.run(["git", "merge-base", "HEAD", "origin/gvd/rv-diff-weights"], cwd=ROOT, capture_output=True, text=True)
-    parent_ok = mb.returncode == 0 and bool(mb.stdout.strip())
-    ref = mb.stdout.strip() if parent_ok else BASE_SHA
+    ref, how = weights_parent()
+    parent_ok = ref is not None
     if not parent_ok:
+        ref = BASE_SHA
         # N11: without the weights parent the forbidden set silently loses model.py/lock.py/fallback.py/data.py. Never silent.
-        why = f"merge-base HEAD origin/gvd/rv-diff-weights failed ({(mb.stderr or '').strip()[:120]}); the model/lock/fallback/data guard cannot be checked"
+        why = f"weights parent not reachable ({how}); the model/lock/fallback/data guard cannot be checked"
         if require_live():
             check("H7 weights parent reachable: REQUIRED under GVD_REQUIRE_LIVE=1", False, why)
         else:
@@ -1009,13 +1038,23 @@ def _git_shim(tmp, fail_cmds):
     return d
 
 
+def _git_shim_weights_ref_gone(tmp):
+    """git wrapper: only merge-base with origin/gvd/rv-diff-weights fails (the branch ref was deleted); everything else, including the pinned sha, works."""
+    d = Path(tmp) / "shim_weights_ref_gone"
+    d.mkdir(exist_ok=True)
+    real = REAL_GIT
+    (d / "git").write_text('#!/bin/bash\nif [ "$1" = merge-base ]; then for a in "$@"; do if [ "$a" = origin/gvd/rv-diff-weights ]; then echo "fatal: Not a valid object name origin/gvd/rv-diff-weights" >&2; exit 128; fi; done; fi\nexec ' + real + ' "$@"\n')
+    (d / "git").chmod(0o755)
+    return d
+
+
 def _run_self(env_extra, shim=None):
     env = {k: v for k, v in os.environ.items() if k not in ("GVD_SKIP_LOG", "GVD_REQUIRE_LIVE")}
     env.update(env_extra)
     import shutil
 
-    real_dir = "/usr/bin"  # the system git; shutil.which would find a shim earlier on PATH
-    env["PATH"] = real_dir + ":/usr/bin:/bin"  # a parent run under a git shim must not leak into the "no shim" child
+    real_dir = os.path.dirname(REAL_GIT) if REAL_GIT else ""  # git's own directory, wherever it lives (captured before any shim is built)
+    env["PATH"] = os.pathsep.join([p for p in (real_dir, os.environ.get("PATH", "")) if p])  # real git first: a parent run under a git shim must not leak into the "no shim" child
     if shim is not None:
         env["PATH"] = f"{shim}:" + env["PATH"]
     cp = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--h7-only"], capture_output=True, text=True, env=env, timeout=300)
@@ -1071,7 +1110,7 @@ def h13_h7_parent_missing_and_nits():
         n_after_info = len(RES)
         golden_verdict({("plain", 3): "b"}, g, [], "env", lambda n, ok, i="": got.append((n, ok)))
         golden_verdict({("plain", 3): "b"}, g, [True] * 5, "env", lambda n, ok, i="": got.append((n, ok)))
-    check("H13f golden differs but base comparison ran on all 6 -> INFO, not a FAIL", "INFO H1 frozen golden" in buf.getvalue() and got[:0] == [] and n_after_info == before, buf.getvalue()[:200])
+    check("H13f golden differs but base comparison ran on all 6 -> INFO GOLDEN DRIFT, not a FAIL", "INFO GOLDEN DRIFT H1 frozen golden" in buf.getvalue() and got[:0] == [] and n_after_info == before, buf.getvalue()[:200])
     check("H13g golden differs and base comparison did not run (0 or 5 of 6) -> strict FAIL recorded", len(got) == 2 and all(ok is False for _, ok in got), str(got))
 
     # N8 non-dict status mutated in place
@@ -1109,10 +1148,70 @@ def h13_h7_parent_missing_and_nits():
     FB.reset_fallback_stats()
 
 
+def h14_weights_parent_resolution():
+    """N12: H7 must stay green when origin/gvd/rv-diff-weights is deleted after #362 merges, as long as the pinned sha is reachable; a genuinely unreachable parent still FAILs under REQUIRE_LIVE."""
+    import tempfile
+
+    if os.name == "nt" or REAL_GIT is None:
+        cannot_run("H14 weights parent resolution", "needs a POSIX bash git shim and git on PATH")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        gone = _git_shim_weights_ref_gone(tmp)
+        rc, out = _run_self({"GVD_REQUIRE_LIVE": "1"}, gone)
+        check("H14a N12 weights branch ref gone, pinned sha reachable, REQUIRE_LIVE=1 -> H7 passes (exit 0, no FAIL)", rc == 0 and "FAIL H7" not in out and "PASS H7 no python/ file changed" in out,
+              f"rc={rc} " + " | ".join(l for l in out.splitlines() if "H7" in l)[:300])
+        rc, out = _run_self({}, gone)
+        check("H14b same without REQUIRE_LIVE -> exit 0, no NOT CHECKED", rc == 0 and "NOT CHECKED H7" not in out, f"rc={rc}")
+        d = Path(tmp) / "shim_all_gone"
+        d.mkdir()
+        (d / "git").write_text('#!/bin/bash\nif [ "$1" = merge-base ] || [ "$1" = cat-file ]; then for a in "$@"; do case "$a" in origin/gvd/rv-diff-weights|origin/main|' + WEIGHTS_PARENT_SHA + '*) echo "fatal: shimmed missing" >&2; exit 128;; esac; done; fi\nexec ' + REAL_GIT + ' "$@"\n')
+        (d / "git").chmod(0o755)
+        rc, out = _run_self({"GVD_REQUIRE_LIVE": "1"}, d)
+        check("H14c parent genuinely unreachable + REQUIRE_LIVE=1 -> FAIL", rc != 0 and "FAIL H7 weights parent reachable" in out, f"rc={rc}")
+        rc, out = _run_self({}, d)
+        check("H14d parent genuinely unreachable, REQUIRE_LIVE unset -> NOT CHECKED, exit 0", rc == 0 and "NOT CHECKED H7 weights-parent half" in out, f"rc={rc}")
+    ref, how = weights_parent()
+    check("H14e the weights parent resolves on this checkout and descends from the pinned sha", ref is not None and subprocess.run(["git", "merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, ref], cwd=ROOT).returncode == 0, f"{ref} via {how}")
+
+
+def h8p_verdict(res: dict) -> dict:
+    """H8' verdict mapping (prereg addendum 3). Bars: apply p50 <= 10 s, peak RSS <= 6144 MB, overhead excl. smooth <= 100 ms (max of the 5 frames).
+    A frame that fell back with reason timeout or rss is UNMET AC on every bar (the limits are disabled, so it means the run was too slow / too fat or the limits were not disabled);
+    reason exception, a failed load, or a hook that disabled itself for another reason is NOT JUDGED. Otherwise PASS / UNMET AC by the real numbers."""
+    reasons = set(res.get("fallback_reasons") or [])
+    if reasons & {"timeout", "rss"}:
+        return {"p50": "UNMET AC", "rss": "UNMET AC", "overhead": "UNMET AC"}
+    if (not res.get("load_ok")) or reasons or res.get("hook_failed") or not res.get("all_applied", True):
+        return {"p50": "NOT JUDGED", "rss": "NOT JUDGED", "overhead": "NOT JUDGED"}
+    return {"p50": "PASS" if res["apply_p50_s"] <= 10.0 else "UNMET AC",
+            "rss": "PASS" if res["peak_rss_mb"] <= 6144 else "UNMET AC",
+            "overhead": "PASS" if res["overhead_max_ms"] <= 100.0 else "UNMET AC"}
+
+
+def h15_h8p_mapping():
+    """N13: the H8' verdict mapping must be able to say UNMET AC."""
+    base = {"load_ok": True, "apply_p50_s": 3.7, "peak_rss_mb": 2400.0, "overhead_max_ms": 40.0, "all_applied": True, "hook_failed": False, "fallback_reasons": []}
+    def V(**kw):
+        return h8p_verdict({**base, **kw})
+    check("H15a clean run inside the bars -> PASS x3", V() == {"p50": "PASS", "rss": "PASS", "overhead": "PASS"}, str(V()))
+    check("H15b p50 12 s -> UNMET AC on p50 only", V(apply_p50_s=12.0) == {"p50": "UNMET AC", "rss": "PASS", "overhead": "PASS"}, str(V(apply_p50_s=12.0)))
+    check("H15c RSS 7000 MB -> UNMET AC on rss", V(peak_rss_mb=7000.0)["rss"] == "UNMET AC")
+    check("H15d overhead 150 ms -> UNMET AC on overhead", V(overhead_max_ms=150.0)["overhead"] == "UNMET AC")
+    check("H15e timeout fallback -> UNMET AC x3 (not NOT JUDGED)", V(fallback_reasons=["timeout"], all_applied=False) == {"p50": "UNMET AC", "rss": "UNMET AC", "overhead": "UNMET AC"}, str(V(fallback_reasons=["timeout"])))
+    check("H15f rss fallback -> UNMET AC x3 (not NOT JUDGED)", V(fallback_reasons=["rss"], all_applied=False) == {"p50": "UNMET AC", "rss": "UNMET AC", "overhead": "UNMET AC"}, str(V(fallback_reasons=["rss"])))
+    check("H15g exception fallback -> NOT JUDGED x3", V(fallback_reasons=["exception"], all_applied=False) == {"p50": "NOT JUDGED", "rss": "NOT JUDGED", "overhead": "NOT JUDGED"})
+    check("H15h load failed -> NOT JUDGED", V(load_ok=False)["p50"] == "NOT JUDGED")
+    check("H15i boundaries: p50 10.0 s, RSS 6144 MB, overhead 100 ms are PASS; just over is UNMET", V(apply_p50_s=10.0, peak_rss_mb=6144.0, overhead_max_ms=100.0) == {"p50": "PASS", "rss": "PASS", "overhead": "PASS"}
+          and V(apply_p50_s=10.01)["p50"] == "UNMET AC" and V(peak_rss_mb=6144.1)["rss"] == "UNMET AC" and V(overhead_max_ms=100.1)["overhead"] == "UNMET AC")
+    check("H15j timeout together with exception -> UNMET AC (timeout wins)", V(fallback_reasons=["exception", "timeout"], all_applied=False)["p50"] == "UNMET AC")
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h15_h8p_mapping):
         fn()
     nf = RES.count(False)
+    if GOLDEN_DRIFT:
+        print(f"GOLDEN DRIFT SUMMARY: the frozen golden md5 differed from this build's renders in {len(GOLDEN_DRIFT)} check(s) while the base comparison decided H1: {GOLDEN_DRIFT}", flush=True)
     print(f"test_rv_diffuse_hook: {len(RES) - nf} passed, {nf} failed", flush=True)
     if nf:
         raise SystemExit(1)

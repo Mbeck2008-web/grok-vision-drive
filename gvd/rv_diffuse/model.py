@@ -16,8 +16,8 @@ Conditioning on (rv, valid):
     depth from the fused render + a BEV crop aligned to the render (gvd.rv_diffuse.geometry). They are a
     separate weight slice computed as its own conv, so with zero weight they add exactly 0.0: step-0 output
     is bit-identical to the model without them. Missing depth / BEV -> zero planes -> also exactly 0.
-  * pixel rules after decoding (see gvd.rv_diffuse): strict=True (DEFAULT): only holes (UNKNOWN) may change;
-    every VALID and MEMORY px is copied from rv bit-exact. strict=False (legacy opt-in, #361 behaviour):
+  * pixel rules after decoding (see gvd.rv_diffuse): strict=True (DEFAULT): only true holes (UNKNOWN) may change;
+    every VALID, MEMORY and sky (layer 4) px is copied from rv bit-exact. strict=False (legacy opt-in, #361 behaviour):
     VALID px keep rv's low band only (8x8 block means), MEMORY / UNKNOWN px are free -> visibly smears
     a frame whose valid px are mostly MEMORY (the zero-shot smear on clip015).
 
@@ -480,7 +480,7 @@ class RVSmoother(nn.Module):
     def smooth(self, rv: np.ndarray, valid: np.ndarray, steps: int = 1, *, depth: np.ndarray | None = None,
                bev: np.ndarray | None = None, binary_mask: bool = False, strict: bool = True, feather_px: int = 0,
                seed: int | None = None) -> np.ndarray:
-        """strict=True (default): only UNKNOWN (hole) px may differ from rv; VALID and MEMORY are copied bit-exact.
+        """strict=True (default): only UNKNOWN (true hole) px may differ from rv; VALID, MEMORY and sky are copied bit-exact.
         feather_px is legacy (#361 strict fed MEMORY px): with nothing but holes editable there is no px to
         feather into, so it has no effect. strict=False: legacy low-band mode (see module docstring).
         depth HxW float metres / bev HxWx4 float (gvd.rv_diffuse.geometry): optional 3D conditioning."""

@@ -21,9 +21,15 @@ from __future__ import annotations
 import numpy as np
 
 GEO_CHANNELS = 7
-DEPTH_MIN = 0.5        # m; nearer is clipped to 0
-DEPTH_MAX = 200.0      # m; farther is clipped to 1
-BEV_HEIGHT_RANGE = 4.0  # m; |height| beyond this is clipped to +-1
+# Named config constants for the 3D condition planes (the 7:52 doc gives no ranges; these are the defaults).
+GEO_CONFIG = {
+    "depth_min_m": 0.5,         # m; nearer depth is clipped to 0
+    "depth_max_m": 200.0,       # m; farther depth is clipped to 1
+    "bev_height_range_m": 4.0,  # m; |BEV height| beyond this is clipped to +-1
+}
+DEPTH_MIN = GEO_CONFIG["depth_min_m"]
+DEPTH_MAX = GEO_CONFIG["depth_max_m"]
+BEV_HEIGHT_RANGE = GEO_CONFIG["bev_height_range_m"]
 
 
 def _shape_check(a, shape, ndim_last, name):

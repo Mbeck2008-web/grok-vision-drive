@@ -201,7 +201,7 @@ def fill_ground_holes(grid: BevGrid, *, passes: int = FILL_MAX_PASSES, min_donor
         dx, dy = decode_keys(dyn)
         blocked = np.unique(np.concatenate([cell_keys(dx + ox, dy + oy) for ox in (-1, 0, 1) for oy in (-1, 0, 1)]))
     else:
-        blocked = np.empty(0, np.int64)
+        blocked = np.zeros(0, np.int64)
     dk = grid.keys[grid.ground]
     dz = grid.z_ground[grid.ground]
     drgb = grid.rgb[grid.ground].astype(np.int64)

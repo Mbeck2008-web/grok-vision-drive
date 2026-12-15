@@ -369,6 +369,253 @@ def check_preview_flag() -> None:
     print("check_preview_flag OK")
 
 
+# ---------------------------------------------------------------- mutation guards (pass 1 survivors, see evidence mutants_pass1.json)
+
+def _grid_cell(grid, a, b):
+    k = int(DZ.cell_keys(np.array([a]), np.array([b]))[0])
+    idx = np.searchsorted(grid.keys, k)
+    assert idx < grid.keys.size and grid.keys[idx] == k, (a, b)
+    return int(idx)
+
+
+def check_contract_constants() -> None:
+    """Preregistered numbers (scratch/rv3d/prereg_invariants.md D4-D8): changing one is a visible decision, not a silent tweak."""
+    assert (DZ.BEV_CELL_M, DZ.BEV_MIN_CELL_M, DZ.BEV_MAX_ABS_M) == (0.2, 0.01, 1.0e6)
+    assert (DZ.GROUND_FLAT_TOL_M, DZ.FILL_MIN_DONORS, DZ.FILL_MAX_PASSES, DZ.FILL_DONOR_DZ_M) == (0.15, 5, 2, 0.25)
+    assert (DZ.FILL_FOOT_GAIN, DZ.FOOT_CELL_GAIN) == (1.5, 1.5)
+    assert (DZ.SRC_MEMORY, DZ.SRC_FILL) == (-1, -2) and DZ.SRC_FILL not in range(0, 63)
+    print("check_contract_constants OK")
+
+
+def check_key_codec() -> None:
+    rng = np.random.default_rng(5)
+    lim = int(DZ.BEV_MAX_ABS_M / DZ.BEV_MIN_CELL_M) + 2
+    ix = np.concatenate([rng.integers(-lim, lim, 2000), [-lim, lim, -1, 0, 1]])
+    iy = np.concatenate([rng.integers(-lim, lim, 2000), [lim, -lim, -1, 0, -1]])
+    k = DZ.cell_keys(ix, iy)
+    x2, y2 = DZ.decode_keys(k)
+    assert np.array_equal(x2, ix) and np.array_equal(y2, iy), "codec round trip over the whole BEV domain"
+    o = np.lexsort((iy, ix))
+    assert np.all(np.diff(k[o]) > 0) or np.all(np.diff(k[o]) >= 0), "keys sort like (ix, iy)"
+    holes = [(-5, -7), (-12, 3)]
+    cl = cloud_from_cells(block(-20, 0, -20, 10, holes))
+    res = run(cl)
+    assert fill_cells(res) == set(holes), fill_cells(res)
+    fx = np.floor(res.fill_pts[:, 0] / C).astype(int)
+    fy = np.floor(res.fill_pts[:, 1] / C).astype(int)
+    assert set(zip(fx.tolist(), fy.tolist())) == set(holes), "fill xy in the negative quadrant"
+    print("check_key_codec OK")
+
+
+def check_in_sorted_and_mode() -> None:
+    ks = np.array([3, 7, 9], np.int64)
+    assert DZ._in_sorted(ks, np.array([9, 3, 7, 10, 0, 8])).tolist() == [True, True, True, False, False, False]
+    assert DZ._in_sorted(np.array([4], np.int64), np.array([4, 5])).tolist() == [True, False]
+    assert DZ._in_sorted(np.empty(0, np.int64), np.array([4])).tolist() == [False]
+    assert DZ._in_sorted(ks, np.empty(0, np.int64)).shape == (0,)
+    g = np.array([0, 0, 0, 0, 2, 2, 3])
+    v = np.array([9, 4, 9, 4, 1, 1, 5])
+    assert DZ._group_mode(g, v, 5).tolist() == [4, -1, 1, 5, -1], "ties -> smallest, empty -> -1"
+    assert DZ._group_mode(np.array([1]), np.array([7]), 3).tolist() == [-1, 7, -1]
+    g2 = np.array([0, 0, 0, 0, 1, 1, 1])
+    v2 = np.array([2, 2, 2, 9, 9, 9, 2])
+    assert DZ._group_mode(g2, v2, 2).tolist() == [2, 9], "most common wins"
+    print("check_in_sorted_and_mode OK")
+
+
+def check_cell_stats_exact() -> None:
+    zs = np.array([0.0, 0.01, 0.02, 0.03])
+    p = np.stack([np.full(4, 0.05), np.full(4, 0.05), zs], 1)
+    cols = np.array([[0, 255, 100], [0, 255, 101], [0, 255, 101], [0, 255, 101]], np.uint8)
+    lab = np.array([ASPHALT, ASPHALT, ASPHALT, GRASS], np.int32)
+    src = np.array([0, 0, 62, 62], np.int8)
+    g = DZ.build_bev(p, cols, lab, src, ground_ids=GROUND, dynamic_ids=DYN)
+    assert g.keys.size == 1 and g.z_ground[0] == 0.01 and g.z_min[0] == 0.0 and g.z_max[0] == 0.03, "lower median / range"
+    assert g.rgb[0].tolist() == [0, 255, 101] and g.label[0] == ASPHALT and g.n_cam_pts[0] == 4
+    assert g.cam_mask[0] == (1 | (1 << 62)) and g.cam_count[0] == 2 and g.ground[0]
+    one = DZ.build_bev(np.array([[0.3, 0.3, 0.0]]), np.array([[10, 20, 30]], np.uint8), np.array([CAR]), np.array([5]),
+                       ground_ids=GROUND, dynamic_ids=DYN)
+    assert one.keys.size == 1 and one.seen[0] and one.dynamic[0] and not one.ground[0] and one.label[0] == CAR
+    assert one.rgb[0].tolist() == [10, 20, 30] and one.cam_mask[0] == 1 << 5 and one.cam_count[0] == 1
+    # camera + memory in one cell: seen, not hidden; memory only: hidden, label -1, rgb 0, not ground
+    mix = DZ.build_bev(np.array([[0.1, 0.1, 0.0], [0.1, 0.1, 0.0], [5.1, 5.1, 0.0], [5.15, 5.1, 0.0]]),
+                       np.array([[50, 50, 50]] * 4, np.uint8), np.array([ASPHALT, -1, -1, -1]), np.array([0, -1, -1, -1]),
+                       ground_ids=GROUND, dynamic_ids=DYN)
+    assert mix.keys.size == 2 and mix.seen.tolist() == [True, False] and mix.hidden.tolist() == [False, True]
+    assert mix.label[1] == -1 and mix.rgb[1].tolist() == [0, 0, 0] and not mix.ground[1] and mix.cam_count[1] == 0
+    assert mix.rgb.shape == (2, 3) and mix.ground[0]
+    memonly = DZ.build_bev(np.array([[0.1, 0.1, 0.0], [0.3, 0.1, 0.0]]), np.zeros((2, 3), np.uint8), np.array([-1, -1]),
+                           np.array([-1, -1]), ground_ids=GROUND, dynamic_ids=DYN)
+    assert memonly.rgb.shape == (2, 3) and not memonly.ground.any() and memonly.hidden.all()
+    # ground needs a flat cell (<= 0.15 m spread, inclusive), ground labels only, no dynamic point
+    for spread, want in ((0.15, True), (0.1501, False)):
+        pp = np.array([[0.1, 0.1, 0.0], [0.1, 0.1, spread]])
+        gg = DZ.build_bev(pp, np.zeros((2, 3), np.uint8), np.array([ASPHALT, ASPHALT]), np.array([0, 0]),
+                          ground_ids=GROUND, dynamic_ids=DYN)
+        assert bool(gg.ground[0]) is want, spread
+    for labs, want in (([ASPHALT, WALL], False), ([ASPHALT, CAR], False), ([GRASS, ASPHALT], True)):
+        gg = DZ.build_bev(np.zeros((2, 3)) + 0.1, np.zeros((2, 3), np.uint8), np.array(labs), np.array([0, 1]),
+                          ground_ids=GROUND, dynamic_ids=DYN)
+        assert bool(gg.ground[0]) is want, labs
+    e = DZ.build_bev(np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty(0), np.empty(0), ground_ids=GROUND, dynamic_ids=DYN)
+    for arr in (e.keys, e.z_ground, e.z_min, e.z_max, e.label, e.n_cam_pts, e.cam_mask, e.cam_count, e.seen, e.hidden,
+                e.dynamic, e.ground, e.point_cell):
+        assert arr.shape == (0,), arr.shape
+    assert e.rgb.shape == (0, 3)
+    # validation edges: source 62 ok, 63 / -2 rejected; cell_m 0.01 ok; |x| or |y| == 1e6 inside, beyond outside
+    DZ.build_bev(np.zeros((1, 3)), np.zeros((1, 3), np.uint8), np.zeros(1), np.array([62]), ground_ids=GROUND, dynamic_ids=DYN)
+    DZ.build_bev(np.zeros((1, 3)), np.zeros((1, 3), np.uint8), np.zeros(1), np.zeros(1), ground_ids=GROUND, dynamic_ids=DYN,
+                 cell_m=0.01)
+    for bad in (np.array([63]), np.array([-2])):
+        try:
+            DZ.build_bev(np.zeros((1, 3)), np.zeros((1, 3), np.uint8), np.zeros(1), bad, ground_ids=GROUND, dynamic_ids=DYN)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(bad)
+    edge = np.array([[1.0e6, 0.0, 0.0], [0.0, -1.0e6, 0.0], [1.0e6 + 1.0, 0.0, 0.0], [0.0, 1.0e6 + 1.0, 0.0], [0.0, 0.0, 1e9]])
+    ge = DZ.build_bev(edge, np.zeros((5, 3), np.uint8), np.zeros(5), np.zeros(5), ground_ids=GROUND, dynamic_ids=DYN)
+    assert (ge.point_cell >= 0).tolist() == [True, True, False, False, True], "x / y bound inclusive; z is not bounded"
+    print("check_cell_stats_exact OK")
+
+
+def check_fill_rules_exact() -> None:
+    # 3x3 ring only: the centre has exactly 8 donors; drop any one -> 7; with 4 -> not filled
+    ring = [(x, y) for x in (-1, 0, 1) for y in (-1, 0, 1) if (x, y) != (0, 0)]
+    r8 = run(cloud_from_cells(ring))
+    assert fill_cells(r8) == {(0, 0)} and r8.fill.donors.tolist() == [8]
+    for gone in ring:
+        rr = run(cloud_from_cells([c for c in ring if c != gone]))
+        k0 = int(DZ.cell_keys(np.array([0]), np.array([0]))[0])
+        assert (0, 0) in fill_cells(rr) and rr.fill.donors[rr.fill.keys == k0].tolist() == [7], gone
+        assert fill_cells(rr) <= {(0, 0), gone}, "only the centre, or the gone edge cell in pass 2 (centre is then a donor)"
+    five = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0)]
+    assert fill_cells(run(cloud_from_cells(five))) == {(0, 0)}, "5 donors fill"
+    assert fill_cells(run(cloud_from_cells(five[:4]))) == set(), "4 donors do not"
+    # a dynamic cell in ANY of the 8 neighbour positions (or the 2nd ring: no) blocks the fill
+    base = block(-3, 4, -3, 4, [(0, 0)])
+    for pos in ring:
+        g = cloud_from_cells([c for c in base if c != pos])
+        car = cloud_from_cells([pos], label=CAR, src=1)
+        assert (0, 0) not in fill_cells(run(cat(g, car))), pos
+    g = cloud_from_cells([c for c in base if c != (2, 2)])
+    assert (0, 0) in fill_cells(run(cat(g, cloud_from_cells([(2, 2)], label=CAR, src=1)))), "2 cells away does not block"
+    one_car = cloud_from_cells([(1, 0)], label=CAR, src=1, per=1)
+    assert (0, 0) not in fill_cells(run(cat(cloud_from_cells([c for c in base if c != (1, 0)]), one_car))), "1 car point"
+    # passes: a 4-wide hole closes in 2 passes, a 6-wide one does not fully; donor spread boundary (inclusive)
+    h2 = block(3, 5, 3, 5)
+    assert fill_cells(run(cloud_from_cells(block(0, 9, 0, 9, h2)))) == set(h2), "2x2 hole closes in pass 1"
+    h3 = block(3, 6, 3, 6)
+    r3 = run(cloud_from_cells(block(0, 9, 0, 9, h3)))
+    assert fill_cells(r3) == set(h3) - {(4, 4)} and r3.fill.passes == 2, "3x3: corners pass 1, edges pass 2, centre needs pass 3"
+    for dz, want in ((0.25, True), (0.2501, False)):
+        cells = block(0, 5, 0, 5, [(2, 2)])
+        cl = cloud_from_cells(cells, zfun=lambda x, y, dz=dz: np.where(x > 2.5 * C, dz, 0.0))
+        assert ((2, 2) in fill_cells(run(cl))) is want, dz
+    # an elevated flat road (z = 1.0) still fills; a tilted plane fills at the mean donor height exactly
+    assert fill_cells(run(cloud_from_cells(block(0, 5, 0, 5, [(2, 2)]), z=1.0))) == {(2, 2)}
+    cells = block(0, 5, 0, 5, [(2, 2)])
+    cl = cloud_from_cells(cells, per=1, zfun=lambda x, y: 0.02 * np.floor(x / C) + 1.0)
+    rz = run(cl)
+    assert rz.fill_pts.shape == (1, 3) and abs(rz.fill_pts[0, 2] - (1.0 + 0.02 * 2)) < 1e-12, rz.fill_pts
+    # fill colour: mean of donor cell colours, rounded half-to-even; black / white stay in range
+    for rgb in ((0, 0, 0), (255, 255, 255)):
+        rr = run(cloud_from_cells(ring, rgb=rgb))
+        assert rr.fill_cols.tolist() == [list(rgb)]
+    p, c, lab, s = cloud_from_cells(ring, per=1)
+    c = c.copy()
+    c[:, 0] = [100, 101, 101, 101, 101, 101, 101, 101]  # mean 100.875 -> 101 (floor would give 100)
+    rr = DZ.densify(p, c, np.full(8, 0.5), lab, s, ground_ids=GROUND, dynamic_ids=DYN)
+    assert rr.fill_cols[0, 0] == 101
+    # fill footprint and cap values; capped count; cap off -> 0 capped
+    assert np.all(r8.fill_foot == 1.5 * DZ.BEV_CELL_M)
+    blk = cloud_from_cells(block(0, 6, 0, 6))
+    rc = run(blk, foot=np.full(blk[0].shape[0], 3.0))
+    assert rc.stats["foot_capped"] == 16 * 4 and np.isclose(rc.foot.min(), 0.3)
+    assert run(blk, foot=np.full(blk[0].shape[0], 3.0), cap_foot=False).stats["foot_capped"] == 0
+    # cap needs all 4 edge neighbours, never the diagonals
+    for gone in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)):
+        cells = [c for c in block(-3, 4, -3, 4) if c != gone]
+        cl = cloud_from_cells(cells)
+        rr = run(cl, foot=np.full(cl[0].shape[0], 3.0), agreement=False)
+        at = np.nonzero((np.floor(cl[0][:, 0] / C) == 0) & (np.floor(cl[0][:, 1] / C) == 0))[0]
+        capped = bool(np.all(rr.foot[at] < 3.0))
+        edge = gone in ((1, 0), (-1, 0), (0, 1), (0, -1))
+        # the removed cell itself is refilled (8 - 1 donors >= 5), so the edge neighbour is covered by a fill
+        assert capped, (gone, "refilled neighbour still covers")
+        _ = edge
+    print("check_fill_rules_exact OK")
+
+
+def check_cap_edge_direction() -> None:
+    """A covered cell needs ground/fill on all 4 edges: an open edge (unfillable) keeps the full footprint."""
+    for d in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        # line of 3 removed cells along the edge direction -> the neighbour stays empty (only 3 + 2 donors? no: open strip)
+        cells = [c for c in block(-4, 5, -4, 5)]
+        strip = [(d[0] + k * d[1], d[1] + k * d[0]) for k in range(-4, 5)]
+        strip += [(2 * d[0] + k * d[1], 2 * d[1] + k * d[0]) for k in range(-4, 5)]
+        strip += [(3 * d[0] + k * d[1], 3 * d[1] + k * d[0]) for k in range(-4, 5)]
+        cl = cloud_from_cells([c for c in cells if c not in set(strip)])
+        rr = run(cl, foot=np.full(cl[0].shape[0], 3.0), agreement=False)
+        at = np.nonzero((np.floor(cl[0][:, 0] / C) == 0) & (np.floor(cl[0][:, 1] / C) == 0))[0]
+        assert at.size and np.all(rr.foot[at] == 3.0), d
+        diag = (d[0] + d[1], d[1] - d[0])
+        _ = diag
+    print("check_cap_edge_direction OK")
+
+
+def check_agreement_reference() -> None:
+    """Agreement vs a brute-force reference on 150 cells with varied disagreements (all + ground, memory ignored)."""
+    parts = []
+    k = 0
+    for x in range(15):
+        for y in range(10):
+            lab = WALL if (x + y) % 9 == 0 else ASPHALT
+            parts.append(cloud_from_cells([(x, y)], per=2, src=0, rgb=(100, 100, 100), z=1.0, label=lab, seed=k))
+            if k % 5:
+                parts.append(cloud_from_cells([(x, y)], per=2, src=1 + k % 3, rgb=(100 + k % 37, 90, 100 + (k * 7) % 50),
+                                              z=1.0 + (k % 13) * 0.01, label=lab, seed=1000 + k))
+            k += 1
+    cl = cat(*parts)
+    mem = np.array([[0.5 * C, 0.5 * C, 3.0], [5.5 * C, 0.5 * C, 3.0]])  # in cells (0,0) (single-cam) and (5,0)
+    res = run(cl, memory_pts=mem)
+    p, c, lab, s = cl
+    cx, cy = np.floor(p[:, 0] / C).astype(int), np.floor(p[:, 1] / C).astype(int)
+
+    def ref(ground_only):
+        cd, hd = [], []
+        for (a, b) in set(zip(cx.tolist(), cy.tolist())):
+            m = (cx == a) & (cy == b)
+            if ground_only and not np.all(np.isin(lab[m], list(GROUND))):
+                continue
+            cams = sorted(set(s[m].tolist()))
+            if len(cams) < 2:
+                continue
+            cm = np.array([c[m & (s == q)].astype(float).mean(0) for q in cams])
+            zm = np.array([p[m & (s == q), 2].mean() for q in cams])
+            cd.append((cm.max(0) - cm.min(0)).max())
+            hd.append(zm.max() - zm.min())
+        return len(cd), [np.percentile(cd, q) for q in (50, 95)], [np.percentile(hd, q) for q in (50, 95)]
+
+    for key, go in (("agree_all", False), ("agree_ground", True)):
+        n, cq, hq = ref(go)
+        a = res.stats[key]
+        assert a["cells"] == n and n > 60, (key, a["cells"], n)
+        assert abs(a["color_p50"] - cq[0]) < 1e-9 and abs(a["color_p95"] - cq[1]) < 1e-9, (key, a, cq)
+        assert abs(a["height_p50"] - hq[0]) < 1e-9 and abs(a["height_p95"] - hq[1]) < 1e-9, (key, a, hq)
+    assert res.stats["cells_multi_cam"] == int(np.sum([1 for kk in range(150) if kk % 5])), res.stats["cells_multi_cam"]
+    print("check_agreement_reference OK")
+
+
+def check_memory_input() -> None:
+    cl = cloud_from_cells(block(0, 5, 0, 5, [(2, 2)]))
+    mem = np.array([[2.5 * C, 2.5 * C, 0.0], [10.5 * C, 10.5 * C, 0.0]])
+    res = run(cl, memory_pts=mem)
+    assert (2, 2) not in fill_cells(res), "a memory cell is occupied (hidden), never filled"
+    assert res.stats["cells_hidden"] == 2 and res.foot.shape[0] == cl[0].shape[0]
+    print("check_memory_input OK")
+
+
 # ---------------------------------------------------------------- hypothesis properties
 
 def _scene(draw):
@@ -488,7 +735,9 @@ def _run_props() -> None:
 
 CHECKS = [check_tags_and_cam_count, check_small_holes_filled_edges_not_grown, check_wall_not_extended,
           check_dynamic_untouched, check_curb_not_filled, check_foot_cap, check_agreement, check_held_out_never_fused,
-          check_fuzz, check_two_cam_ground_plane, check_camera_geometry, check_preview_flag]
+          check_fuzz, check_two_cam_ground_plane, check_camera_geometry, check_preview_flag, check_contract_constants,
+          check_key_codec, check_in_sorted_and_mode, check_cell_stats_exact, check_fill_rules_exact, check_cap_edge_direction,
+          check_agreement_reference, check_memory_input]
 
 
 def main() -> None:

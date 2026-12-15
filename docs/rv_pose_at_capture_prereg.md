@@ -94,3 +94,18 @@ Seeds: wall-jitter seed 20261216; bootstrap seed 20261215 (unchanged); no other 
 - Pixel set: target pixels with finite GT depth in [0.5, 80] m whose warped position lies inside the source image (bilinear sample); the unwarped residual uses exactly the same pixels, sampled at the same pixel position.
 - Control (c) compares the table-pose ratio and row-pose ratio on the same 39 pairs.
 - The builder runs with the default chains narrow:main, wide:main, narrowB:narrow, scale 1.
+
+## 8. Amendment 2 - AFTER the first synthetic measurement (run1, logs/rv_pose/synth/run1.json, 08:5x CST). Post-hoc by definition; read as such.
+What run1 showed (preregistered check of 7.2, code as first written, nothing tuned): table lags recovered for narrow (0.0430 vs 0.043) and wide (-0.0310 vs -0.031) exactly; control clean (lags 0.0, ratio delta 0.0);
+warp ratio with table poses 0.0510 (bar <= 0.50, met); BUT
+ 1. chained camera narrowB: table lag 0.073 vs injected 0.030 -> (a) NOT MET. Cause (trace, not a guess): the per-frame fit of narrowB scans narrowB's lag against the reference frame placed at the reference's
+    ALREADY-CORRECTED pose (c2w(ref, j, lag_ref)), so the fitted value is already the lag against main; both 94e5004 and the first draft of 7.3-F1 then added lag_ref a second time (0.043 + 0.030 = 0.073).
+    The sampled error also shows the way the reference's own error enters: a reference error d shifts the fitted lag by d (fitted = true lag + d).
+    CORRECTED RULE (replaces the F1 bullet of 7.3): chained lag = the fitted lag as is (no addition); CI = [fit_lo - (ref_hi - ref_lag), fit_hi + (ref_lag - ref_lo)] (own bootstrap CI widened by the reference's
+    CI on each side: width = own width + reference width, valid for any correlation); identified iff both links are and the combined width <= 0.04 s. Bars of 7.2 unchanged.
+ 2. Non-discriminating (b): the warp ratio with the ROW poses is 0.0509, also <= 0.50 (printed discriminating=False, as 7.2 said it would be). Reason: a constant lag shifts BOTH frames of a same-camera pair, the
+    relative pose of the pair barely changes (the same fact as T8, which I had noted in 7.2's test list and did not apply to the metric). So (b) as preregistered is met but cannot tell a right table from none.
+    It is kept, unmodified, as preregistered, and reported as non-discriminating.
+ 3. Added, POST-HOC, bar fixed now before it has been run: (d) cross-camera warp: for each injected camera X and rows j = 3, 6, ... <= n_rows - 6 (39 pairs), X's frame of row j is warped into MAIN's view of row j with main's GT depth;
+    same pixel rule and trimmed residual as 7.4; unwarped = X sampled at the same pixel. Median ratio with the table poses must be <= 0.50; (c) is extended: the control's cross-camera ratio with table poses differs from the
+    one with row poses by <= 0.02. Reported with it: the cross-camera ratio with the row poses on the lagged clip (non-discriminating if <= 0.50). (d) is added to the exit condition; I label it post-hoc because I added it after seeing run1.

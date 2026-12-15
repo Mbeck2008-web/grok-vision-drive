@@ -154,8 +154,12 @@ def test_r3_non_prereg_params_refused_or_not_judged() -> None:
         assert s["judgement"]["judged"] is False
         bad = [(p, v) for p, v in verdict_strings(s) if isinstance(v, str) and v in ("PASS", "FAIL", "INDETERMINATE") and p != "/warp_validation/verdict"]
         assert not bad, f"exploratory run carries a verdict: {bad}"
-        rc, s, log = run(fx, Path(td) / "o_prereg_expl", "--exploratory")  # exploratory flag alone: parameters are the prereg ones, still not judged
+        rc, s, log = run(fx, Path(td) / "o_prereg_expl", "--exploratory")  # exploratory flag alone: warp OK, not low-signal, prereg parameters, still not judged
+        assert s is not None, log[-600:]
         assert s["judgement"]["judged"] is False
+        assert s["judgement"]["reasons"] == ["exploratory (non-prereg parameters)"], s["judgement"]  # the ONLY reason is --exploratory
+        assert s["low_signal"] is False and s["warp_validation"]["verdict"] == "within_limit", s["warp_validation"]
+        assert rc == 3, f"--exploratory alone is NOT_JUDGED: expected exit 3, got {rc}"
 
 
 def test_r4_low_signal_is_not_judged() -> None:
@@ -236,13 +240,21 @@ def test_r8_not_judged_runs_contain_no_pass_string() -> None:
         "low_signal": (dict(frames_move=True, flicker=0.0), ()),
         "exploratory": (dict(frames_move=True, flicker=6.0), ("--exploratory",)),
         "exploratory_gap": (dict(frames_move=True, flicker=6.0), ("--max-gap-s", "1.3", "--exploratory")),
+        "empty_pairs": (dict(frames_move=True, flicker=6.0), ()),
     }
     with tempfile.TemporaryDirectory() as td:
         for name, (kw, extra) in cases.items():
             fx = build_fixture(Path(td) / name, **kw)
+            if name == "empty_pairs":
+                for p in fx["pairs"].glob("*.npz"):
+                    p.unlink()
+                for d in (fx["same"], fx["noisy"]):
+                    for p in d.glob("*.npz"):
+                        p.unlink()
             out = Path(td) / ("out_" + name)
             rc, s, log = run(fx, out, *extra)
             assert s is not None, (name, log[-600:])
+            assert rc == 3, (name, f"not-judged run: expected exit 3, got {rc}")  # empty pair set: warp AC n/a, so 3 (observed behaviour of the runner)
             assert s["judgement"]["judged"] is False, (name, s["judgement"])
             blob = log + (out / "summary.json").read_text() + (out / "pairs.jsonl").read_text()
             hits = _pass_hits(blob)

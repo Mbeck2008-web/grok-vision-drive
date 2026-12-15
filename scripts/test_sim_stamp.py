@@ -373,6 +373,8 @@ def check_flag_on_fields() -> None:
     assert rows, text[-600:]
     for row in rows:
         assert row["ego"].get("sim_pc") is not None, row["ego"]
+        ego = row["ego"]  # the anchor is the middle of the ego read window (the pose's own read)
+        assert abs(ego["sim_pc"] - 0.5 * (ego["pc_before"] + ego["pc_after"])) < 2e-6, ego
         for cid, meta in row["cams"].items():
             for key in ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock"):
                 assert key in meta, (cid, sorted(meta))

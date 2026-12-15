@@ -69,8 +69,13 @@ def check_pack_ranges() -> None:
     unk = rng.random((h, w)) < 0.3
     bev[unk, 0] = np.nan
     bev[unk, 1:] = 0.0
+    depth[1, :4] = [0.1, 0.49, 250.0, -1.0]
+    bev[1, 0, :] = [1.0, 300.0, -4.0, 255.5]
+    unk[1, 0] = False
     out = C.pack(depth, bev)
     assert set(out) == {"depth", "bev", "geo"}, sorted(out)
+    assert out["depth"][1, :4].astype(np.float32).tolist() == [0.5, 0.5, 200.0, 0.0], out["depth"][1, :4]
+    assert out["bev"][1, 0].astype(np.float32).tolist() == [1.0, 255.0, 0.0, 255.0], out["bev"][1, 0]
     assert out["depth"].shape == (h, w) and out["bev"].shape == (h, w, 4) and out["geo"].shape == (h, w, 7)
     assert all(a.dtype == np.float16 for a in out.values())
     d = out["depth"].astype(np.float32)
@@ -132,6 +137,10 @@ def check_crop_camera() -> None:
     inside = (u >= 80) & (u < 560) & (v >= 0) & (v < 480)
     assert inside.sum() > 50
     assert np.allclose(uc[inside], (u[inside] - 80) * k, atol=1e-9) and np.allclose(vc[inside], v[inside] * k, atol=1e-9)
+    ns = C.crop_camera(cam, [40, 100, 400, 300], 64)  # non-square crop: x scale 64/300, y scale 64/400
+    un, vn, _ = _project(ns, p)
+    ins = (u >= 100) & (u < 400) & (v >= 40) & (v < 440)
+    assert np.allclose(un[ins], (u[ins] - 100) * 64 / 300, atol=1e-9) and np.allclose(vn[ins], (v[ins] - 40) * 64 / 400, atol=1e-9)
     print(f"C3 crop_camera: {int(inside.sum())} points map to floor((u-x0)*k) OK")
 
 
@@ -173,6 +182,19 @@ def check_depth_alignment() -> None:
     d2 = C.zbuffer_depth(np.stack([p_near, p_far]), np.full(2, 1e-4), cam)
     d3 = C.zbuffer_depth(np.stack([p_far, p_near]), np.full(2, 1e-4), cam)
     assert d2.max() == np.float32(5.0) and np.array_equal(d2, d3)
+    # near plane (render_splats: z > near_m = 0.05): a point at z = 0.03 is not drawn, z = 0.07 is
+    p_n = np.stack([np.asarray(cam.pos) + 0.03 * np.asarray(cam.fwd), np.asarray(cam.pos) + 0.07 * np.asarray(cam.fwd) + 0.0])
+    dn = C.zbuffer_depth(p_n[:1], np.full(1, 1e-6), cam)
+    assert not (dn > 0).any(), "a point inside the near plane must not be drawn"
+    assert (C.zbuffer_depth(p_n[1:], np.full(1, 1e-6), cam) > 0).sum() == 1
+    # ground hits beyond DEPTH_MAX are unknown: a level camera 1.2 m up sees ground out to the horizon
+    lvl = _cam(w=64, h=400, fx=400.0, fy=400.0, pos=(0.0, 0.0, 1.2))
+    gh = C.pixel_points(np.zeros((400, 64)), lvl)
+    cz = (gh - np.asarray(lvl.pos)) @ np.asarray(lvl.fwd)
+    fin = np.isfinite(gh).all(-1)
+    below = np.arange(400)[:, None] + 0.5 > lvl.cy
+    assert fin.any() and np.nanmax(np.where(fin, cz, np.nan)) <= 200.0, "ground hit beyond 200 m kept"
+    assert (below & ~fin).any(), "rays just below the horizon (hit > 200 m) must be unknown"
     # same footprint rule as the fused render
     n = 20000
     cloud = np.asarray(cam.pos) + np.stack([rng.uniform(-30, 30, n), rng.uniform(-1, 120, n), rng.uniform(-3, 6, n)], 1)
@@ -301,6 +323,27 @@ def check_held_out(tmp: Path) -> None:
     assert "pillarL" not in info0["source_cams"] and len(info0["source_cams"]) == 7, info0
     assert P.RIG == tuple(P.F.RV_FAR_RIG) and "pillarL" in P.RIG, "RIG must be restored after the export"
     assert (a0["depth"] > 0).any() and np.isfinite(a0["bev"][..., 0].astype(np.float32)).any(), "vacuous export"
+    clip = P.Clip(clip_dir)
+    with C.held_out(P, "pillarL"):
+        cloud_all, _ = P.gather(clip, 6, "all", P.road_classes(clip.sem))
+        cloud_road, _ = P.gather(clip, 6, "road", P.road_classes(clip.sem))
+    assert info0["n_points"] == cloud_all.pts.shape[0] > cloud_road.pts.shape[0], "export must use every non-sky pixel (mask all)"
+
+    class LeakyP:  # a gather that (wrongly) reports the target camera: the export's own check must refuse
+        def __getattr__(self, k):
+            return getattr(P, k)
+
+        @staticmethod
+        def gather(*a, **k):
+            cl, used = P.gather(*a, **k)
+            return cl, {**used, "pillarL": 0}
+
+    try:
+        C.export_pair(LeakyP(), clip, 6, "pillarL", [0, 2, 12, 12], 64)
+    except C.HoldoutLeak:
+        pass
+    else:
+        raise AssertionError("a gather reporting the target cam must raise HoldoutLeak")
     rng = np.random.default_rng(4)
     for f in sorted((clip_dir / "raw").glob("pillarL*/*/*.png")):
         img = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)

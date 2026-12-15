@@ -109,3 +109,29 @@ A2-6 (Skeptic 7 / ruling). O9's synthetic preview clip spans 5.5 s, so it cannot
   NEW behaviour, passes on fd2646d by design): same clip with its clock x3 (16.5 s): default render sha256 == the recorded 15 s-cap hash, the
   render with WorldMemory(max_age_s=10.0) == a second recorded hash, the two differ (non-vacuous), and the 10 s hash is also what base 938903c
   renders by default (one-off check recorded in the round-1 notes, not a test). N06 in test_rv_far_view.py already pins 14 s kept / 16 s dropped.
+
+
+---
+## ADDENDUM 3 / ERRATUM (fix round 2, Skeptic provisional 6.9 REWORK on 3b7b832; committed BEFORE the round-2 test change)
+Finding: /workspace/shared-cache/handoffs/skeptic_findings_3b7b832_objmem.md Fix 1 [Major]: the 3b7b832 O9 / O13 were loosened. The relative check
+(default 15 s render == 10 s render) is true by construction on the 5.5 s clip, and the absolute sha256 pin was asserted only when the render under
+test hashed to the base value, so a regression switched its own guard off. GVD ruling (rv_bev_objmem_ruling.md): "O9 byte-identity for frames with
+nothing older than 10 s stays pinned".
+
+A3-1 Why the absolute sha256 failed on CI: the GitHub runner installs numpy 2.5.5 / opencv 5.1.0, this box has numpy 2.5.4 / opencv 5.0.0. Measured with a
+  local venv of the runner's versions: the runner's O9 hash f6b0a5c8... and O13 hashes are reproduced exactly, and the synthetic clip's PNG inputs are
+  byte-identical. Pixel colours differ on 14 % of pixels (max 242 levels) because the clip's colours are random noise and small float differences pick
+  different source pixels; the five per-pixel layer masks that render_tick reports (enh.last: observed, hole, memory, sky, shadow) are IDENTICAL on both
+  hosts, for the head and for base 938903c, on the 5.5 s clip and on the x3 clock.
+A3-2 New O9 pin (host-stable, cannot skip, no switch): on the 5.5 s synthetic preview clip, the same frames as before (render_tick k = 3..last with memory,
+  plus tick 4 without memory):
+  (a) sha256 of the packed layer masks of the memory-on frames == the value recorded from base 938903c (exact, host-independent);
+  (b) per frame, the 6 x 8 block means of the decoded RGB uint8 render buffer (all frames, memory on and off) compared with the reference recorded from
+      base 938903c: max abs difference <= RENDER_PIN_TILE_TOL = 8 levels (host difference measured <= 6.4 levels on both envs);
+  (c) kept: default render == 10 s-memory render (byte-identical, same host).
+  Reference: scripts/rv_render_pin_ref.npz (a few KB, compressed; generated from base 938903c on this box). Any mismatch FAILS; nothing is skipped.
+A3-3 New O13 pin (same idea, x3 clock, 16.5 s): default render layer-mask sha256 == recorded 15 s value, WorldMemory(10 s) layer-mask sha256 == recorded
+  10 s value (== base 938903c default), the two differ; block means of the default render vs the recorded 15 s reference and of the 10 s render vs the
+  recorded base reference, tolerance 8. Kept: default == 15 s render, 15 s != 10 s render.
+A3-4 Limits stated: the block-mean pin is a tolerance pin, so a colour-only change that moves every 6 x 8 block mean by <= 8 levels and leaves the layer
+  masks unchanged is not caught; layer-mask changes (coverage, memory fill, sky, shadow) are caught exactly. Mutants that change the render are run and logged.

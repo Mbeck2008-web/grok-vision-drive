@@ -262,6 +262,7 @@ def h6_bad_inputs():
     bad = tri.copy()
     bad[0, 0] = 7
     check("H6 mask value 7 -> raw + logged", h.apply(rv, bad) is rv and len(log.lines) == 1)
+    check("H6 mask value 7 is refused by the explicit input validation ('bad input'), not by a later exception", len(log.lines) == 1 and "bad input" in log.lines[0], str(log.lines))
     h, log, _ = hook(Fake("copy"))
     check("H6 non-uint8 rv -> raw + logged", h.apply(rv.astype(np.float32), tri, lock=(tri != UNKNOWN)).dtype == np.float32 and len(log.lines) == 1)
 
@@ -546,6 +547,7 @@ def h6b_bad_output_is_refused():
         outs = [h.apply(rv, tri, lock=(tri != UNKNOWN)) for _ in range(3)]
         check(f"H6b bad smoother output ({kind}) -> raw frame object, one log line, disabled", all(o is rv for o in outs) and len(log.lines) == 1
               and h.stats["failed"] is True and fk.calls == 1, f"{len(log.lines)} lines, {fk.calls} calls")
+        check(f"H6b bad smoother output ({kind}) is refused by the explicit output validation ('smoother returned ...'), not by a later exception", len(log.lines) == 1 and "smoother returned" in log.lines[0], str(log.lines))
 
 
 def c3_render_lock_is_drawn_mask():

@@ -204,3 +204,30 @@ Source: GVD update 14:22 CT (relayed by the parent); Redesigner's final harness 
 
 ### A3.3 Unchanged
 Layer1 path, baseline 62363f0, primary S, secondary row (not gated), metric, frames, CI, NOT JUDGED rule, winner/tie rule, latency rule.
+
+## Amendment 4 (amend4, docs-only, before any far verdict; Breaker swarm-4, 2026-12-15 ~14:50 CT)
+No far verdict exists. Where this amendment and anything above disagree, THIS amendment wins.
+Sources: Redesigner's harness handoff /workspace/shared-cache/handoffs/rv_smear_score_3e2d88f.md; GVD ruling 14:42 CT (relayed by the parent).
+
+### A4.1 Harness repointed (far)
+- Scorer = **gvd/rv-smear-score @ 3e2d88f** (read-only). Replaces 32ecca9 in A3.1.
+- 32ecca9..3e2d88f = 72f42c9 (harness prereg amend2) -> b59e54d, 71bf354 (tests) -> 3e2d88f (implementation + far baselines).
+  Changed code: python/viz/rv_smear_score.py, scripts/rv_smear_score.py, scripts/rv_smear_report.py, tests.
+  scripts/rv_smear_render.py and docs/specs/rv_smear_score/frozen/ are unchanged. G hash unchanged (2cfcbd70…); manifest bba6dce0… unchanged.
+
+### A4.2 Far gated row
+- **Far gated row = `gt_valid_drawn`**: drawn image, S = G (GT-valid), pixels no layer drew scored black; hole = share of G no
+  layer drew. This is GVD's 14:22 drawn-image ruling (A3.2). Same pooled ratio-of-sums, paired circular 3.0 s block bootstrap,
+  B=2000, seed 20261215, same NOT JUDGED rules, same bars and winner/tie rule (A2.5).
+- Scopes: pooled decides; **main is judged** (14 blocks); **pillarL alone is NOT JUDGED** (8 effective blocks < 10) and is secondary.
+- Old far row gt_valid (layer-1 image) is report-only on far; G∩BO stays reported, NOT gated.
+- Far scoring is done by Redesigner at 3e2d88f (handoffs/rv_smear_far_af7ce16.md), per GVD 14:42. A3.2's "far verdict PENDING" is
+  superseded only in that the harness now provides the drawn-image CI.
+
+### A4.3 Layer1 results stand
+- The layer1 results scored at 32ecca9 stand: no eligible candidate, no winner (A' and B+A' dead on layer1; no retune).
+- Why: on the layer1 path, rows_for("layer1") returns the old rows and gated_row("layer1") returns gt_valid; the new drawn-row code is
+  reached only for path == "far".
+- Checked empirically (layer1_recheck_3e2d88f.log): base 62363f0, A', B, B+A' layer1 score JSONs re-scored at 3e2d88f are identical to
+  the 32ecca9 ones (no top-level key differs). compare is identical in every row and candidate assessment; only the decision "note"
+  text changed ("gt_valid_x_baseline_observed is reported" -> "the other rows are reported"). Winner null, all three ineligible.

@@ -34,6 +34,8 @@ HAVE_TORCH = importlib.util.find_spec("torch") is not None
 FIX = ROOT / "tests" / "fixtures" / "rv_diffuse"
 TAGS = ("r00076", "r00092", "r00168")
 RES: list[bool] = []
+# hand-built report.json fixtures follow the runner schema: status recorded for every model call, none fell back (Skeptic e01d919 finding 4)
+OK_STATUS = {"fallback_calls": 0, "fallback_frames": 0, "fallback_by_reason": {}, "status_unavailable_calls": 0, "timeout_s": "none"}
 
 
 def check(name: str, cond: bool, info: str = "") -> None:
@@ -93,15 +95,18 @@ def l2_runner_path():
         man = td / "split.json"
         man.write_text(json.dumps({"version": 1, "train": ["t1"], "val": ["v1"]}))
         msha = hashlib.sha256(man.read_bytes()).hexdigest()
-        out = td / "out"
-        # full-frame path: Replay is keyed on the full-frame rv, and V5 here is measured on valid == 0 px, which on these 3 frames are
-        # layers 3 + 5 only (no {0,2} hole). The crop path (docs/rv_diffuse_crop_prereg.md item 7) skips such frames: checked right below.
-        ZS.run_zeroshot(pd, out, 256, Replay(table), man, msha, backend="replay", threads=2, warmup=0, crop_holes=False)
+        # shipped default config (crop on): V5 is judged here, not on a switched-off config (GVD ruling 11:28 AM CT, docs/rv_diffuse_crop_prereg.md
+        # amendment). These 3 real frames have no layer 0/2 px, so the model is not called (prereg item 7): they are COUNTED AND NAMED in report.json
+        # (frames_no_hole), never silently skipped, and V5 is computed over the remaining frames (none here; V5 on frames with holes: test_rv_diffuse_crop_r4.py).
         rp = Replay(table)
-        rep_c = ZS.run_zeroshot(pd, td / "out_crop", 256, rp, man, msha, backend="replay", threads=2, warmup=0, crop_holes=True)
-        same = all(np.array_equal(np.load(td / "out_crop" / f"{n}.npz")["out"], d["rv"]) for n, (_t, d) in frames.items())
-        check("L2 crop path: these frames have no layer 0/2 px -> model never called, out == rv (shadow not repainted; prereg item 7)",
+        out = td / "out"
+        rep_c = ZS.run_zeroshot(pd, out, 256, rp, man, msha, backend="replay", threads=2, warmup=0)
+        same = all(np.array_equal(np.load(out / f"{n}.npz")["out"], d["rv"]) for n, (_t, d) in frames.items())
+        check("L2 default (crop on): these frames have no layer 0/2 px -> model never called, out == rv (shadow not repainted; prereg item 7)",
               rp.calls == 0 and same and rep_c["crop_modes"] == {"skip": 3})
+        nh = rep_c.get("frames_no_hole") or {}
+        check("L2 frames without {0,2} px are counted and named in report.json (not silently skipped); V5 frames = the rest",
+              nh.get("count") == 3 and sorted(nh.get("names", [])) == sorted(frames) and nh.get("v5_frames") == 0, str(nh))
         for name, (tag, d) in frames.items():
             z = np.load(out / f"{name}.npz", allow_pickle=False)
             L = d["valid"] == 1
@@ -109,7 +114,8 @@ def l2_runner_path():
             check(f"L2 {tag}: V1 low-pass MAD <= {LM.BAR_MAD} and max <= {LM.BAR_MAX} on valid px", LM.meets_v1(rep), fmt(rep))
             check(f"L2 {tag}: V2 ssim >= {LM.BAR_SSIM}, grad ratio in {LM.BAR_GRAD}", LM.meets_v2(rep), fmt(rep))
             check(f"L2 {tag}: V4 valid px bit-exact", rep["exact"])
-            check(f"L2 {tag}: V5 model not disabled (>= {LM.BAR_HOLE:.0%} of hole px differ from rv)", rep["hole_changed"] >= LM.BAR_HOLE, f"{rep['hole_changed']:.3f}")
+            if name not in nh.get("names", []):  # V5 only over frames that have {0,2} hole px
+                check(f"L2 {tag}: V5 model not disabled (>= {LM.BAR_HOLE:.0%} of hole px differ from rv)", rep["hole_changed"] >= LM.BAR_HOLE, f"{rep['hole_changed']:.3f}")
 
 
 def _synth(size=128, hole_frac=0.0, seed=3):
@@ -303,7 +309,7 @@ def l9_judge():
             for k, o in (("run", good), ("base", base), ("pre", good)):
                 np.savez_compressed(dirs[k] / f"p{i}.npz", rv=rv, valid=valid, target=target, out=o.astype(np.uint8), meta=meta)
             for k in dirs:
-                (dirs[k] / "report.json").write_text(json.dumps({"crop": 256, "lock": "hard", "p50_s": 0.5, "p95_s": 1.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1}))
+                (dirs[k] / "report.json").write_text(json.dumps({"crop": 256, "lock": "hard", "p50_s": 0.5, "p95_s": 1.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1, **OK_STATUS}))
         r = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
         check("L9 judge: good holes + references -> PASS, exit-relevant verdict PASS", r["verdict"] == "PASS" and r["holes"]["verdict"] == "PASS", str(r["holes"]["checks"]))
         r2 = J.judge(dirs["run"], None, dirs["pre"], old_p50=0.5)
@@ -438,7 +444,7 @@ def l12_judge_layer_masks():
             np.savez_compressed(td / f"lb{i}.npz", rv=rv, valid=valid, target=target, out=locked_bad.astype(np.uint8), meta=meta, layer=layer)
             np.savez_compressed(td / f"mb{i}.npz", rv=rv, valid=valid, target=target, out=mem_bad.astype(np.uint8), meta=meta, layer=layer)
             for k in dirs:
-                (dirs[k] / "report.json").write_text(json.dumps({"crop": 256, "lock": "hard", "p50_s": 0.5, "p95_s": 1.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1}))
+                (dirs[k] / "report.json").write_text(json.dumps({"crop": 256, "lock": "hard", "p50_s": 0.5, "p95_s": 1.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1, **OK_STATUS}))
         r = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
         check("L12 judge uses layer codes", r["mask_source"].startswith("layer codes") and r["holes"]["mask"] == "layers {0,2}", r["mask_source"])
         check("L12 good output: holes {0,2} filled -> HQ1' PASS, K1 PASS", r["holes"]["checks"]["HQ1"]["result"] == "PASS" and r["drawn_px"]["result"] == "PASS", str(r["holes"]["checks"]))
@@ -482,7 +488,7 @@ def l13_judge_cli_and_rules():
             meta = np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "c", "row": i}))
             for k in dirs:
                 np.savez_compressed(dirs[k] / f"p{i}.npz", rv=rv, valid=valid, target=target, out=good, meta=meta, layer=layer)
-        rep = {"crop": 512, "lock": "hard", "p50_s": 1.0, "p95_s": 39.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1}
+        rep = {"crop": 512, "lock": "hard", "p50_s": 1.0, "p95_s": 39.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1, **OK_STATUS}
         for k in dirs:
             (dirs[k] / "report.json").write_text(json.dumps(rep))
         r = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=1.0)

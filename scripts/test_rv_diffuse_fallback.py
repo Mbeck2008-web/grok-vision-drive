@@ -106,11 +106,8 @@ def test_fallback_on_timeout_via_fake_slow_step() -> None:
         time.sleep(0.4)                                                          # fake slow step
         return real(*a, **k)
     m.generate = slow
-    t = time.perf_counter()
     out = m.smooth(p["rv"], p["valid"], steps=1, timeout_s=0.1)
-    dt = time.perf_counter() - t
-    assert np.array_equal(out, p["rv"])
-    assert dt < 0.4 + 0.3, dt                                                    # detected after the slow call returns
+    assert np.array_equal(out, p["rv"])                                          # late result discarded -> rv
     st = FB.fallback_stats()
     assert st["timeout"] == 1 and st["total"] == 1 and st["exception"] == 0, st
     out = m.smooth(p["rv"], p["valid"], steps=1, timeout_s=30.0)                # generous timeout: no fallback

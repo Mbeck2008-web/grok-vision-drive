@@ -262,6 +262,34 @@ def check_far_rects_render(cap) -> None:
     assert not (outb[2] & ~base[2]).any()
 
 
+def check_far_soft_strips() -> None:
+    """S13 soft strips (partly connected neighbours, 0 < c < 1) on a wall with a 2.5 m step: B dots draw no strip; capped A' points
+    draw no strip (a strip lies outside the core rectangle by construction, so never inside the cap window); points outside both
+    masks keep their strips byte-identical."""
+    from python.viz import rv_far_depth as RFD
+    h, w = 24, 32
+    cam = camera_from_angles("main", (0.0, 0.0, 1.3), 0.0, -5.0, 60.0, w, h, far_m=1000.0)
+    chase = camera_from_angles("main", (0.0, -3.0, 1.5), 0.0, 0.0, 60.0, 160, 90, near_m=0.05, far_m=5000.0)
+    depth = np.full((h, w), 8.0)
+    depth[:, w // 2:] += 2.5
+    fr = F.SourceFrame(cam=cam, rgb=np.full((h, w, 3), 120, np.uint8), depth_m=depth, keep_mask=np.ones((h, w), bool), stride=1)
+    pts, cols, foot = F.unproject_unbounded(fr)
+    nb = RFD.source_neighbours(fr)
+    n = pts.shape[0]
+    sel = np.arange(n)
+    base = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel)
+    assert (base[7] > 0).any(), "fixture must produce soft strips"
+    for capv in (1, 3, 9):
+        a = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(RS.cap_radius(capv), np.ones(n, bool), None))
+        assert not (a[7] > 0).any(), ("capped A' point drew a soft strip", capv)
+        z = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(RS.cap_radius(capv), np.zeros(n, bool), None))
+        assert np.array_equal(z[7], base[7]), "A' changed strips of uncapped points"
+    d = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(None, None, np.ones(n, bool)))
+    assert not (d[7] > 0).any(), "B dot drew a soft strip"
+    z = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(None, None, np.zeros(n, bool)))
+    assert np.array_equal(z[7], base[7]), "B changed strips of non-edge points"
+
+
 def check_far_preview_gap_rects() -> None:
     """S12 render_far wiring: the smear tuple reaches render_gap_rects (spy), and A'/B change the gap-rectangle output on the wall."""
     RFD, pts, cols, foot, nb, chase = _wall_fixture(True)
@@ -470,6 +498,28 @@ def check_synthetic_clip() -> None:
             else:
                 assert any(seen_kw), ("smear tuple not passed to render_far", cap, edge)
                 assert np.any(imf != ref), ("far path flags on did not change the image", cap, edge)
+        # exact tuple: (adjusted foot, cap radius, off-ground mask over the drawn cloud, edge mask or None)
+        got_t = {}
+        real_rf2 = P.RFD.render_far
+
+        def spy_t(pts_, cols_, foot_, chase_, **k):
+            got_t["t"], got_t["lab"], got_t["foot"] = k.get("smear"), np.asarray(k.get("labels")).copy(), np.asarray(foot_).copy()
+            return real_rf2(pts_, cols_, foot_, chase_, **k)
+        for capv in (1, 3, 5):
+            cf = P.Clip(cdir, far_at_cap=True)
+            cf.smear_cap_px = capv
+            P.RFD.render_far = spy_t
+            try:
+                P.render_tick(cf, 5, chase, None, "all", road, "green", 10.0, enh=None)
+            finally:
+                P.RFD.render_far = real_rf2
+            t_ = got_t["t"]
+            assert t_[1] == RS.cap_radius(capv), ("far cap radius", capv, t_[1])
+            want = ~np.isin(got_t["lab"], sorted(P.bev_ids(cf)[0]))
+            assert np.array_equal(t_[2], want), "far cap mask must be the off-ground mask"
+            assert want.any() and not want.all(), "fixture: both ground and off-ground points"
+            assert t_[3] is None
+            assert np.all(t_[0] <= got_t["foot"]), "far adjusted foot grew"
         # A' cap mask on the far path is off-ground only: a global cap (all points capped) differs from A'
         outs = []
         for ground_rule in ("aprime", "global"):
@@ -578,6 +628,7 @@ def main() -> None:
     for cap_ in (1, 3):  # the wall fixture's rectangles are <= 5 px wide, so caps >= 5 leave them unchanged
         check_far_rects_render(cap_)
     check_far_preview_gap_rects()
+    check_far_soft_strips()
     print("fixed property cases OK")
     check_synthetic_clip()
     if cv2 is not None:

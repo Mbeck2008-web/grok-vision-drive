@@ -306,10 +306,12 @@ def test_smooth_valid_rules() -> None:
         p = synth_pair(30 + s, 48, 64)
         vm = p["valid"] == VALID
         for k in (1, 4):
-            o = m.smooth(p["rv"], p["valid"], steps=k, strict=False)  # legacy low-band mode, now opt-in
-            assert block_deviation(o, p["rv"], vm) <= LOWBAND_BOUND
-            assert (o[vm] != p["rv"][vm]).any()                   # no hard blend in low-band mode: HF is free
-            assert np.array_equal(m.smooth(p["rv"], p["valid"], steps=k)[vm], p["rv"][vm])   # default = strict
+            o = m.smooth(p["rv"], p["valid"], steps=k)            # default config (Skeptic finding 1)
+            mm = p["valid"] == MEMORY
+            assert np.array_equal(o[vm], p["rv"][vm])             # default: VALID px == rv exactly (was: may change)
+            assert np.array_equal(o[mm], p["rv"][mm])             # default: MEMORY px == rv exactly
+            lo = m.smooth(p["rv"], p["valid"], steps=k, strict=False)  # legacy low-band mode, opt-in only
+            assert block_deviation(lo, p["rv"], vm) <= LOWBAND_BOUND
             so = m.smooth(p["rv"], p["valid"], steps=k, strict=True, feather_px=2)
             assert np.array_equal(so[vm], p["rv"][vm])
         b = (p["valid"] == VALID).astype(np.uint8)

@@ -34,10 +34,10 @@ synthetic pairs, seed 0. Whatever loss it reaches is what gets evaluated.
 
 ## 3D conditioning AC — RATIFIED (GVD 11:15 AM CT, Dec 15; addendum 11:17 AM CT)
 Copied from /workspace/shared-cache/handoffs/rv_diffuse_ac_ruling_1115.md (Michael 7:50: fuse all cams in 3D via the BEV, not 2D).
-1. The depth and BEV-height channels come from the FUSED multi-camera 3D cloud (all non-held-out cams plus static memory), rendered into the target view. They are not the target cam's own depth.
-2. Cross-camera test: changing only a non-target cam's points changes the conditioning channels in the overlapping region, and changing only the held-out cam changes nothing.
+1. The depth and BEV-height channels come from the FUSED multi-camera 3D cloud (all non-held-out cams plus static memory), rendered into the target view. They are not the target cam's own depth. **Status (#368, GVD 12:03): cache-only, PENDING #370 import.** The conditioning in use is the cache Tracer's #370 exported to /workspace/rv_cond_cache; #368 does not stack on #370 and will import rv_diff_cond from main once #370 lands.
+2. Cross-camera test: changing only a non-target cam's points changes the conditioning channels in the overlapping region, and changing only the held-out cam changes nothing. **Status (#368, GVD 12:03): UNMET (blocked on #370).**
 3. Zero-init conv_in: at step 0, output with conditioning is bit-identical to the 3-channel base on the same seed.
-4. Ablation on val (80 pairs), preregistered before running: real conditioning vs zeroed conditioning, metric on {0,2} pixels only. Report it honestly. If it's no better, the result is "conditioning not shown to help", never green-washed.
+4. Ablation on val (80 pairs), preregistered before running: real conditioning vs zeroed conditioning, metric on {0,2} pixels only. Report it honestly. If it's no better, the result is "conditioning not shown to help", never green-washed. **Status (#368, GVD 12:03): DEFERRED, not met.** Deferred to IQU45 until a geo LoRA has trained; not run on the box.
 5. Constants (depth 0.5–200 m planar z, BEV ±4 m, 0.2 m cell) live in config, with one test that pins them.
 
 Item 1 conditioning is produced by Tracer's #370 code (origin/gvd/rv-diff-cond, python/viz/rv_diff_cond.py), imported, with no second fusion path.

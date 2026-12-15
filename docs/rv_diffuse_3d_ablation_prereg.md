@@ -1,5 +1,7 @@
 # RV diffusion 3D conditioning ablation — pre-registration (#368, gvd/rv-diff-lora)
 
+**Status (GVD 12:03): DEFERRED, not met.** Deferred to IQU45 until a geo LoRA has trained. Not run on the box; the tiny backbone is not a stand-in. This prereg stays fixed for that later run.
+
 Committed BEFORE any ablation run. Fixed by the 3D AC item 4 (RATIFIED, GVD 11:15 AM CT Dec 15):
 "Ablation on val (80 pairs), preregistered before running: real conditioning vs zeroed conditioning,
 metric on {0,2} pixels only. Report it honestly. If it's no better, the result is 'conditioning not

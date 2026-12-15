@@ -28,12 +28,25 @@ def lock_mask(valid: np.ndarray | None, tri: np.ndarray | None = None) -> np.nda
     return np.asarray(tri) != UNKNOWN
 
 
+def drawn_mask(valid: np.ndarray | None = None, layers: dict | None = None) -> np.ndarray:
+    """THE definition of "drawn" px, used by the zero-shot runner and the RV hook alike: pair valid > 0, or in the render path every px the
+    scene filled (observed | hole | memory | sky | shadow). Never tri != UNKNOWN: that misses the fills (layer 2 etc.)."""
+    if valid is not None:
+        return np.asarray(valid) > 0
+    if layers is not None:
+        d = np.zeros(np.asarray(layers["observed"]).shape, bool)
+        for k in ("observed", "hole", "memory", "sky", "shadow"):
+            d |= np.asarray(layers[k], bool)
+        return d
+    raise ValueError("drawn_mask needs valid or layers")
+
+
 def apply_lock(out: np.ndarray, rv: np.ndarray, lock: np.ndarray, mode: str = "hard") -> np.ndarray:
     """Composite the smoother output with rv on the lock mask. Returns uint8 HxWx3 (the same `out` object only when nothing changes)."""
     if mode not in MODES:
         raise ValueError(f"lock mode must be one of {MODES}, got {mode!r}")
     lock = np.asarray(lock, bool)
-    if out.shape != rv.shape or lock.shape != rv.shape[:2] or out.dtype != np.uint8 or rv.dtype != np.uint8:
+    if out.shape != rv.shape or lock.ndim != 2 or lock.shape != rv.shape[:2] or out.dtype != np.uint8 or rv.dtype != np.uint8:
         raise ValueError(f"out/rv must be same-shape HxWx3 uint8 and lock HxW, got {out.shape} {out.dtype} {rv.shape} {rv.dtype} {lock.shape}")
     if mode == "off" or not lock.any():
         return out

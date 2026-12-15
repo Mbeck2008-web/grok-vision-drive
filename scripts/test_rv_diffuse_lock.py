@@ -146,11 +146,14 @@ def l3_synthetic():
 
     sm = RVSmoother(TinyBackbone(), strength=1.0)  # random weights: worst case, the output is not close to rv by itself
     rv, valid = _synth(128, 0.0)
-    raw = sm.smooth(rv, tri_from_pair({"rv": rv, "valid": valid}), steps=1)
-    d_raw = int(np.abs(raw.astype(int) - rv).max())
-    check(f"L3 valid=1.0: the unlocked model output is far from rv (counterexample, max abs {d_raw})", d_raw > 8)
+    tri = tri_from_pair({"rv": rv, "valid": valid})
+    legacy = sm.smooth(rv, tri, steps=1, strict=False)  # the pre-7cac405 default: only the VALID low band is held
+    d_raw = int(np.abs(legacy.astype(int) - rv).max())
+    check(f"L3 valid=1.0: the LEGACY (strict=False) model output is far from rv (counterexample, max abs {d_raw})", d_raw > 8)
+    strict = sm.smooth(rv, tri, steps=1)
+    check("L3 valid=1.0: #361 strict default (7cac405) already restores every non-hole px by itself", int(np.abs(strict.astype(int) - rv).max()) == 0)
     off = _run_pair(ZS, sm, rv, valid, "off")
-    check("L3 valid=1.0 lock=off reproduces the bug (max abs > 8)", int(np.abs(off.astype(int) - rv).max()) > 8)
+    check("L3 valid=1.0 lock=off: output equals the strict-default model output (lock adds nothing here)", np.array_equal(off, strict))
     hard = _run_pair(ZS, sm, rv, valid, "hard")
     check(f"L3 valid=1.0 lock=hard: V3 max abs(out - rv) <= {LM.BAR_SYN_MAXABS}", int(np.abs(hard.astype(int) - rv).max()) <= LM.BAR_SYN_MAXABS)
     rv, valid = _synth(128, 0.25)
@@ -257,8 +260,97 @@ def l6_real_replay():
         check(f"L6 {tag}: lock=hard on the REAL saved output: V1+V2+V4+V5", LM.meets_v1(rh) and LM.meets_v2(rh) and rh["exact"] and rh["hole_changed"] >= LM.BAR_HOLE, fmt(rh))
 
 
+def l8_broadcast_shapes():
+    from gvd.rv_diffuse import lock as LK
+
+    rng = np.random.default_rng(9)
+    rv = rng.integers(0, 256, (32, 48, 3), dtype=np.uint8)
+    out = rng.integers(0, 256, (32, 48, 3), dtype=np.uint8)
+    for name, bad in (("(W,)", np.ones(48, bool)), ("(H,1)", np.ones((32, 1), bool)), ("(1,W)", np.ones((1, 48), bool)), ("(H,W,1)", np.ones((32, 48, 1), bool))):
+        check(f"L8 broadcastable lock {name} refused", _raises(lambda: LK.apply_lock(out, rv, bad, "hard")))
+    check("L8 a correct HxW lock is accepted", LK.apply_lock(out, rv, np.ones((32, 48), bool), "hard").shape == rv.shape)
+
+
+def l9_judge():
+    """Hole-only judge: passes on a good synthetic case, fails when holes are left as rv / differ from the pre-fix holes, NOT JUDGED without references."""
+    import rv_diffuse_judge as J
+
+    rng = np.random.default_rng(2)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        dirs = {k: td / k for k in ("run", "base", "pre")}
+        for d in dirs.values():
+            d.mkdir()
+        for i in range(4):
+            rv = rng.integers(0, 256, (32, 32, 3), dtype=np.uint8)
+            target = rv.copy()
+            valid = np.ones((32, 32), np.uint8)
+            valid[10:20, 10:20] = 0
+            target[10:20, 10:20] = 100
+            good = rv.copy()
+            good[10:20, 10:20] = 100 + rng.integers(-4, 5, (10, 10, 3))
+            base = rv.copy()
+            base[10:20, 10:20] = 100 + rng.integers(-8, 9, (10, 10, 3))
+            meta = np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "c", "row": i}))
+            for k, o in (("run", good), ("base", base), ("pre", good)):
+                np.savez_compressed(dirs[k] / f"p{i}.npz", rv=rv, valid=valid, target=target, out=o.astype(np.uint8), meta=meta)
+            for k in dirs:
+                (dirs[k] / "report.json").write_text(json.dumps({"crop": 256, "lock": "hard", "p50_s": 0.5, "p95_s": 1.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1}))
+        r = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
+        check("L9 judge: good holes + references -> PASS, exit-relevant verdict PASS", r["verdict"] == "PASS" and r["holes"]["verdict"] == "PASS", str(r["holes"]["checks"]))
+        r2 = J.judge(dirs["run"], None, dirs["pre"], old_p50=0.5)
+        check("L9 judge: missing baseline -> NOT JUDGED (never a pass)", r2["verdict"] == "NOT JUDGED" and r2["holes"]["checks"]["HQ2"]["result"] == "NOT JUDGED")
+        # holes left as rv: HQ1 fails
+        for i in range(4):
+            z = dict(np.load(dirs["run"] / f"p{i}.npz"))
+            z["out"] = z["rv"].copy()
+            np.savez_compressed(dirs["run"] / f"p{i}.npz", **z)
+        r3 = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
+        check("L9 judge: holes left unfilled -> HQ1 FAIL and HQ4 FAIL (holes differ from pre-fix)", r3["verdict"] == "FAIL" and r3["holes"]["checks"]["HQ1"]["result"] == "FAIL"
+              and r3["holes"]["checks"]["HQ4"]["result"] == "FAIL", str(r3["holes"]["checks"]))
+        # latency miss is a FAIL
+        rep = json.loads((dirs["run"] / "report.json").read_text())
+        rep["p50_s"] = 0.7
+        (dirs["run"] / "report.json").write_text(json.dumps(rep))
+        r4 = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
+        check("L9 judge: p50 ratio 1.4 > 1.25 -> V6 FAIL", r4["latency"]["V6_p50_ratio"]["result"] == "FAIL" and r4["verdict"] == "FAIL")
+        rep["p50_s"], rep["p95_s"] = 0.5, 11.0
+        (dirs["run"] / "report.json").write_text(json.dumps(rep))
+        r5 = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
+        check("L9 judge: 256 p95 11 s > 10 s -> W_p95 FAIL", r5["latency"]["W_p95"]["result"] == "FAIL")
+
+
+def l10_baseline_lock():
+    if not HAVE_TORCH:
+        skip_check("L10 baseline honours --lock", "torch not installed")
+        return
+    import rv_diffuse_zeroshot as ZS
+
+    try:
+        import rv_diffuse_baselines  # noqa: F401
+    except ImportError:
+        skip_check("L10 baseline honours --lock", "baseline module missing")
+        return
+    rv, valid = _synth(96, 0.25)
+    L = valid == 1
+    outs = {}
+    for mode in ("hard", "off"):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            pd = td / "pairs"
+            pd.mkdir()
+            np.savez_compressed(pd / "v1__pillarL__r00000.npz", rv=rv, valid=valid, target=255 - rv, meta=np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "pillarL", "row": 0})))
+            man = td / "split.json"
+            man.write_text(json.dumps({"version": 1, "train": ["t1"], "val": ["v1"]}))
+            rep = ZS.run_zeroshot(pd, td / "o", 96, None, man, hashlib.sha256(man.read_bytes()).hexdigest(), backend="baseline", threads=2, warmup=0, lock=mode)
+            outs[mode] = np.load(td / "o" / "v1__pillarL__r00000.npz")["out"]
+            check(f"L10 baseline report records lock={mode}", rep.get("lock") == mode, str(rep.get("lock")))
+    check("L10 baseline lock=hard: drawn px bit-exact", np.array_equal(outs["hard"][L], rv[L]))
+    check("L10 baseline lock=off: drawn px are the baseline's own (differs from rv somewhere)", not np.array_equal(outs["off"][L], rv[L]))
+
+
 def main() -> None:
-    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay):
+    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay, l8_broadcast_shapes, l9_judge, l10_baseline_lock):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_lock: {len(RES) - nf} passed, {nf} failed", flush=True)

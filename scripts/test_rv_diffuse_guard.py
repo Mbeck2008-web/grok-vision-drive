@@ -98,8 +98,7 @@ def test_default_smooth_tracer_pair_memory_and_sky_locked() -> None:
     layer = np.full((h, w), 3, np.uint8)                                # mostly memory
     layer[rng.random((h, w)) < 0.08] = 1                                # some observed
     layer[:6, :] = 4                                                    # sky band, drawn by the renderer
-    layer[rng.random((h, w)) < 0.01] = 2                                # hole fills (drawn by the renderer)
-    layer[rng.random((h, w)) < 0.01] = 5                                # shadow (never drawn = true hole)
+    layer[rng.random((h, w)) < 0.01] = 2                                # true holes
     valid = (layer != 0).astype(np.uint8)
     rv = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
     q = validate_pair({"rv": rv, "valid": valid, "target": rv, "layer": layer,
@@ -111,7 +110,7 @@ def test_default_smooth_tracer_pair_memory_and_sky_locked() -> None:
     c = _changed(out, rv, keep)
     assert c == 0.0, f"tracer pair default: {c:.4f} of observed/memory/sky px changed"
     assert (q["tri"][layer == 4] != UNKNOWN).all(), "sky (layer 4) must map to a non-hole state"
-    holes = layer == 5
+    holes = layer == 2
     assert holes.any() and (out[holes] != rv[holes]).any()
 
 
@@ -172,20 +171,21 @@ def test_lora_load_refuses_missing_or_unexpected_keys() -> None:
     _raises(ValueError, load_lora, m.backbone, {**sd, base_key: m.backbone.state_dict()[base_key]})
 
 
-def test_tracer_drawn_mask_bit_exact_like_362_lock() -> None:
-    """Port of Historian's #362 lock test pattern (test_rv_diffuse_lock.py L1/L6): on Tracer-format pairs the DRAWN
-    mask is the pair's binary valid (observed + memory + hole fills + sky); every drawn px must come out bit-exact
-    from the DEFAULT smooth, and the never-drawn px (valid == 0: unfilled, shadow) stay the model's.
-    Measured on the 80 clip015 val pairs: layer 2 (hole fill) is drawn 100 %, layer 5 (shadow) drawn 0 %."""
+def test_tracer_locked_layers_bit_exact_and_362_lock_conflict() -> None:
+    """Port of Historian's #362 lock test pattern (test_rv_diffuse_lock.py L1/L6), updated for GVD ruling 9:24 AM CT:
+    locked = layers 1 (observed), 3 (memory), 4 (sky) come out bit-exact from the DEFAULT smooth; true holes =
+    layers 0 (unfilled) + 2 (renderer hole fill) stay the model's. #362's lock.py restores pair valid > 0, which
+    INCLUDES layer 2, so applying it after smooth would re-lock the hole fill: the test records that conflict
+    (layer-2 px that the model changed are put back to rv by the valid>0 lock)."""
     rng = np.random.default_rng(4)
     h = w = 64
     layer = np.full((h, w), 3, np.uint8)
     layer[rng.random((h, w)) < 0.08] = 1
     layer[:6, :] = 4
-    layer[6:8, :] = 2                                                   # hole fill: drawn by the renderer
+    layer[6:8, :] = 2                                                   # hole fill: invented by classic inpaint = true hole
     layer[8:10, :] = 5                                                  # shadow: never drawn
     layer[rng.random((h, w)) < 0.005] = 0                               # unfilled
-    valid = np.isin(layer, (1, 2, 3, 4)).astype(np.uint8)               # Tracer's binary drawn mask
+    valid = np.isin(layer, (1, 2, 3, 4)).astype(np.uint8)               # Tracer's binary drawn mask (includes layer 2)
     rv = _detail_rv(rng, h, w)
     q = validate_pair({"rv": rv, "valid": valid, "target": 255 - rv, "layer": layer,
                        "meta": json.dumps({"clip": "c", "t": 0, "cam": "pillarL"})})
@@ -193,13 +193,14 @@ def test_tracer_drawn_mask_bit_exact_like_362_lock() -> None:
     assert drawn.mean() > 0.9 and (layer == 1)[drawn].mean() < 0.2      # L1: the mask mismatch (layer-VALID is small)
     m = _tiny(8)
     out = m.smooth(q["rv"], q["tri"], steps=1)                          # default, tri-state from layer (runner call)
-    c = _changed(out, rv, drawn)
-    assert c == 0.0, f"default: {c:.4f} of DRAWN px changed"
-    assert np.array_equal(out[drawn], rv[drawn])                        # V4 exact
-    assert (out[~drawn] != rv[~drawn]).any()                            # V5: never-drawn px still the model's
-    locked = np.where(drawn[..., None], rv, out)                        # #362 apply_lock(hard) on top: no-op here
-    assert np.array_equal(locked, out), "#361 default must already hold what #362's call-site lock holds"
-
+    locked = np.isin(layer, (1, 3, 4))
+    c = _changed(out, rv, locked)
+    assert c == 0.0, f"default: {c:.4f} of locked (layer 1/3/4) px changed"
+    holes = np.isin(layer, (0, 2))
+    assert holes.any() and (out[holes] != rv[holes]).any()              # V5: true holes (0+2) still the model's
+    l2 = layer == 2
+    relocked = np.where(drawn[..., None], rv, out)                      # #362 apply_lock(hard): valid > 0
+    assert (out[l2] != rv[l2]).any() and np.array_equal(relocked[l2], rv[l2])   # conflict: #362 would undo layer-2 edits
 
 
 def test_layer2_hole_fill_is_a_true_hole_and_model_may_replace_it() -> None:
@@ -233,7 +234,7 @@ TESTS = [test_default_smooth_changes_no_valid_or_memory_px_at_valid_099,
          test_hard_blend_copies_memory_too,
          test_step_cap_is_documented_1_to_4,
          test_lora_load_refuses_missing_or_unexpected_keys,
-         test_tracer_drawn_mask_bit_exact_like_362_lock,
+         test_tracer_locked_layers_bit_exact_and_362_lock_conflict,
          test_layer2_hole_fill_is_a_true_hole_and_model_may_replace_it]
 
 

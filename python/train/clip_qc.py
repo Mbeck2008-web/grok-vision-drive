@@ -1450,7 +1450,34 @@ def analyze_rows(
         "usable_train_s": round(usable_train_s, 3),
         "span_s": round(span_s, 3),
         "highway_lane_spread": _compute_highway_spread(rows, road_info),
+        "real_impact": real_impact(rows, impacts),
     }
+
+
+def real_impact(raw_rows: Iterable[Mapping[str, Any]], impacts: Iterable[Mapping[str, Any]] = ()) -> bool:
+    """True when the clip has ego damage or an impact that cost damage or stopped the car.
+
+    A speed drop with no damage that leaves the car moving (a map bump) is a
+    row mask, not a reason to demote the clip. An impact record carries
+    ``confirmed`` (``damage`` / ``near_stop``) when the collector saw one;
+    older records and row flags are real only when the car ended under
+    STALL_SPEED_MPS (or the record has no speed).
+    """
+
+    def stopped(speed: Any) -> bool:
+        v = _num(speed)
+        return v is None or v < STALL_SPEED_MPS
+
+    for r in raw_rows:
+        ego = r.get("ego") if isinstance(r.get("ego"), Mapping) else {}
+        if (_num(ego.get("damage")) or 0.0) > 0.0:
+            return True
+        if r.get("impact") and stopped(ego.get("speed_mps")):
+            return True
+    return any(
+        imp.get("kind") == "impact" and (imp.get("confirmed") or stopped(imp.get("speed_after_mps")))
+        for imp in impacts
+    )
 
 
 def _check_raw_images(clip_dir: Path) -> tuple[bool, list[str]]:
@@ -1540,9 +1567,7 @@ def classify_clip(
     if median_speed < MIN_MOVING_MPS:
         pretrain_reasons.append("low_median_speed")
 
-    if int(rc.get("impact") or 0) > 0 or any(
-        (_num((r.get("ego") or {}).get("damage")) or 0.0) > 0.0 for r in raw_rows
-    ):
+    if analysis.get("real_impact"):
         pretrain_reasons.append("ego_damaged_or_impact")
 
     observed = tags.get("edge_case_observed")

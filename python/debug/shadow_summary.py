@@ -212,7 +212,7 @@ def _row_masks(rows: list[dict]) -> list[list[str]]:
             reasons.append("settle")
         settling = bool(reasons and reasons[-1] in ("respawn", "settle"))
         dt = 0.0 if (t is None or prev_t is None) else t - prev_t
-        if impact.update(dt, speed, settling=settling) is not None:
+        if impact.update(dt, speed, settling=settling, damage=_num(row.get("damage"))) is not None:
             reasons.append("impact")
         prev_t = t if t is not None else prev_t
         out.append(reasons)

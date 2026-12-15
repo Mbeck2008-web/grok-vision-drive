@@ -34,8 +34,13 @@ TIP_UP_Z = 0.5
 TIP_DIR_Z_LIVE = 0.5
 # Rows this long after a spawn, teleport, or recover carry ``settle``.
 SETTLE_FLAG_S = 3.0
-# Longitudinal deceleration from consecutive speeds above this is an impact.
+# Longitudinal deceleration from consecutive speeds above this is a hard-decel
+# tick. It becomes an impact only when ego damage rises (more than
+# IMPACT_DAMAGE_MIN) or the speed falls under STALL_SPEED_MPS within
+# IMPACT_CONFIRM_S. A map bump that costs speed and no damage is neither.
 IMPACT_DECEL_MPS2 = 15.0
+IMPACT_CONFIRM_S = 1.0
+IMPACT_DAMAGE_MIN = 0.05
 IMPACT_DT_MIN_S = 0.02
 IMPACT_DT_MAX_S = 0.5
 IMPACT_DEBOUNCE_S = 2.0
@@ -274,13 +279,20 @@ def wait_for_stable_rate(
 class ImpactWatch:
     """Impacts from the speed trace, and when to give up on the car.
 
-    ``update`` returns the deceleration when this sample is a new impact.
+    ``update`` returns the deceleration of the hard-decel tick once an impact
+    is confirmed (``how``: ``damage`` or ``near_stop``); the run-up counts from
+    that tick. A hard-decel tick that is never confirmed is not an impact.
     ``should_respawn`` is True once the car has sat under STALL_SPEED_MPS for
     IMPACT_STALL_S after an impact. ``note_row`` keeps the last rows so the
     collector can name the PRE_IMPACT_S run-up.
 
     Not every crash is seen: only a longitudinal speed drop counts, so a
-    sideswipe that keeps the speed is missed, and a tick gap outside
+    sideswipe that keeps the speed is missed, a crash that neither costs
+    damage nor stops the car is missed, damage that rises on the tick before
+    the hard-decel tick (with the car still moving) is missed, a candidate
+    still pending at a reset or at the end of the clip is dropped silently,
+    confirmation only counts within IMPACT_CONFIRM_S of tick time (the sum of
+    the ``dt_s`` passed in), and a tick gap outside
     [IMPACT_DT_MIN_S, IMPACT_DT_MAX_S] (over 0.5 s) is never scored.
     """
 
@@ -294,24 +306,56 @@ class ImpactWatch:
         self.since_impact: float | None = None
         self.stall_s = 0.0
         self.speed_before: float | None = None
+        self.prev_damage: float | None = None
+        self.pending: tuple[float, float, float] | None = None  # (decel, speed before, clock) of a hard-decel tick
+        self.pending_s = 0.0
+        self.anchor: float | None = None
+        self.how = ""
         self.rows.clear()
 
-    def update(self, dt_s: float, speed_mps: float | None, *, settling: bool = False) -> float | None:
+    def update(
+        self,
+        dt_s: float,
+        speed_mps: float | None,
+        *,
+        settling: bool = False,
+        damage: float | None = None,
+    ) -> float | None:
         dt = max(0.0, float(dt_s or 0.0))
         self.clock += dt
         speed = None if speed_mps is None else float(speed_mps)
+        dmg = None if damage is None else float(damage)
+        dmg_up = dmg is not None and self.prev_damage is not None and dmg - self.prev_damage > IMPACT_DAMAGE_MIN
+        if dmg is not None:
+            self.prev_damage = dmg
+        self.anchor = None
         if settling:
             # Post-teleport physics drop/bounce must not trigger false impacts during settle.
             self.prev_speed = speed
+            self.pending = None
             return None
         hit: float | None = None
-        if speed is not None and self.prev_speed is not None and IMPACT_DT_MIN_S <= dt <= IMPACT_DT_MAX_S:
-            decel = (self.prev_speed - speed) / dt
+        before = self.prev_speed
+        if self.pending is not None:
+            self.pending_s += dt
+            if self.pending_s > IMPACT_CONFIRM_S:
+                self.pending = None
+        if (
+            self.pending is None
+            and speed is not None
+            and before is not None
+            and IMPACT_DT_MIN_S <= dt <= IMPACT_DT_MAX_S
+        ):
+            decel = (before - speed) / dt
             fresh = self.since_impact is None or self.since_impact >= IMPACT_DEBOUNCE_S
             if decel > IMPACT_DECEL_MPS2 and fresh:
-                hit = decel
-        before = self.prev_speed
+                self.pending = (decel, before, self.clock)
+                self.pending_s = 0.0
         self.prev_speed = speed
+        if self.pending is not None and (dmg_up or (speed is not None and speed < STALL_SPEED_MPS)):
+            hit, before, self.anchor = self.pending
+            self.how = "damage" if dmg_up else "near_stop"
+            self.pending = None
         if hit is not None:
             self.since_impact = 0.0
             self.stall_s = 0.0
@@ -326,13 +370,14 @@ class ImpactWatch:
 
     def note_row(self, t: float, index: int | None) -> None:
         self.rows.append((self.clock, float(t), index))
-        while self.rows and self.rows[0][0] < self.clock - PRE_IMPACT_S - 1.0:
+        while self.rows and self.rows[0][0] < self.clock - PRE_IMPACT_S - IMPACT_CONFIRM_S - 1.0:
             self.rows.popleft()
 
     def pre_window(self) -> tuple[float | None, int | None]:
         """``(t, i)`` of the first noted row inside PRE_IMPACT_S before now."""
+        ref = self.clock if self.anchor is None else self.anchor
         for clock, t, index in self.rows:
-            if clock >= self.clock - PRE_IMPACT_S - 1e-9:
+            if clock >= ref - PRE_IMPACT_S - 1e-9:
                 return t, index
         return None, None
 

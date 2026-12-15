@@ -124,3 +124,24 @@ Skeptic's point (accepted): the checks of 7.2 / section 8 can be passed by a do-
 - Item 4: N26 test: when the reference of a chained camera is not identified the builder must not fit the chained camera at all (no entry in the per-frame fits, reason "reference <ref> not identified", n = 0).
 ### 9.3 What section 8 is
 Section 8 and check (d) are POST-HOC and are NOT independent evidence: row poses already pass its 0.50 bar (0.4495). The order of events rests on file/commit timestamps (run1 08:56:59, section 8 08:57:49, synthetic code committed 09:05:00). The in-check 10x margin of 9.1 is the real gate, and it was added after those runs, which is disclosed here.
+
+## 10. Amendment 4 - 2026-12-15 10:20:22 CST: GVD ruling amendment (10:20 AM CT) supersedes 9.1's bars for the synthetic check
+Source (quoted, section "GVD ruling amendment (10:20 AM CT, Dec 15) - non-vacuous synthetic check" at the end of /workspace/shared-cache/handoffs/rv_pose_at_capture_94e5004.md):
+"Precondition row (must hold, or the check is INVALID and exits 3): on the synthetic clip, the UNCORRECTED row-pose warp ratio is > 0.50 for every lagged cam. If uncorrected poses already pass, raise the injected lags or the ego speed (preregistered) until they fail.
+Injected lags are preregistered and must include at least one >= 3 frame periods and at least one that isn't a whole number of frames.
+Recovery bar: |est - true| <= min(0.25 x the smallest nonzero injected lag, 0.5 x the frame period). It has to be tighter than the lags themselves.
+Pass: corrected warp <= 0.50 for every lagged cam AND a >= 30% relative drop vs uncorrected; the zero-lag control stays at identity."
+### 10.1 DISCLOSURE of what was measured before this text (all of it SUPERSEDED, none of it is evidence for the bars below)
+Between 09:37 CST (section 9 commit bba765f) and this commit I ran, under MY bars of 9.1 (recovery 0.005 s, table <= 0.10 x row, injected lags narrow +0.043 / wide -0.031 / narrowB +0.030 at 15 m/s): the module tests (S1-S5 pass), the null-table probe on 732f5d7 (logs/rv_pose/failfirst_round2_null_table_on_732f5d7.log: an all-zero table with a CI that covers the lags passed the check, all_ok=True) and on the working tree (null_table_probe_on_new.log), and mutants3.log. Those runs showed the same numbers as run2 (errors 0.000 s; cross-camera ratio 0.0146 table vs 0.4495 row poses). They are labelled superseded; the mutant run is repeated on the code of this amendment.
+### 10.2 The check as of this amendment (all inside scripts/rv_pose_synth_check.py; fixed BEFORE any measurement under it)
+- Scene: as 7.2 (analytic textured ground plane, 46 rows, frame period 0.1 s on ego.sim_t, wall jitter seed 20261216) but ego speed 30 m/s (was 15; the amendment's "raise the ego speed"; chosen a priori, not calibrated). Command-line --speed exists only to prove that a too slow scene is NOT JUDGED.
+- Injected lags (s): narrow +0.043 (0.43 frame periods: not a whole number), narrowB +0.030 (0.30; chained narrowB <- narrow), wide -0.350 (3.5 frame periods: >= 3 AND not a whole number; negative sign = the frame is NEWER than the row pose). Smallest nonzero |lag| = 0.030 s.
+- THE warp used for the precondition and the pass is the CROSS-CAMERA warp (camera X at row j warped into main's view at row j, as in section 8): the same-camera warp of 7.2 cannot satisfy the precondition by construction (a constant lag shifts both frames of a pair; measured 0.0510 vs 0.0509), so it is only REPORTED. This is my reading of the amendment's "warp"; it is stated so GVD can overrule it.
+- Precondition: the median cross-camera ratio with the ROW poses (no table) is > 0.50 for EVERY lagged camera, separately. If not: the check is NOT JUDGED, prints "NOT JUDGED" (and none of the words of a verdict), exits 3.
+- (a) Recovery bar = min(0.25 x 0.030, 0.5 x 0.1) = 0.0075 s: |table lag - injected lag| <= 0.0075 s for every injected camera, identified; the chained camera's combined CI <= 0.04 s and contains the truth.
+- (b) For every lagged camera: cross-camera ratio with the table <= 0.50 AND relative drop vs the row-pose ratio (row - table) / row >= 0.30. (Replaces 9.1's 10x margin with GVD's 30 % drop.)
+- (c) Zero-lag control, same scene and speed: every identified lag |lag| <= 0.001 s, and the cross- and same-camera ratio with the table differ from the row-pose ratio by <= 0.02.
+- Exit 0 only if precondition, (a), (b), (c) all hold; exit 3 otherwise (NOT JUDGED or NOT MET). The post-hoc (d) of section 8 is folded into (b) and no longer a separate post-hoc condition.
+- Tests: an all-zero table (CI covering each injected lag) and a row-pose table both exit 3 with the precondition holding and (a), (b) failing; a too slow scene exits 3 NOT JUDGED; each bar is falsifiable at judge level.
+### 10.3 Things that stay as in 9
+9.2 (chain CI offsets, stamped validity gate only, N26 test) and 9.3 (section 8 is post-hoc, not independent evidence) stand.

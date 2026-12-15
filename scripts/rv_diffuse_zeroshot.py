@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from gvd.rv_diffuse.data import iter_split, load_split_manifest, save_pair  # noqa: E402
+from gvd.rv_diffuse.lock import MODES as LOCK_MODES, apply_lock, lock_mask  # noqa: E402
 
 # split v2 (Tracer 1a95f3f, dt-filtered pairs, empty holdout). v1 = 651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8 (frozen,
 # pass it with --manifest-sha and --manifest-ref origin/gvd/rv-diff-pairs:data/rv_diffuse_split.json). The holdout key is never read.
@@ -91,7 +92,7 @@ def count_params(smoother) -> int | None:
 
 
 def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha, *, backend="sdxs", threads=6, warmup=1, limit=None,
-                 steps=1, rss_after_load_mb=None, nice=0, split_ref=None) -> dict:
+                 steps=1, rss_after_load_mb=None, nice=0, split_ref=None, lock="hard") -> dict:
     """Smooth every val pair, write NPZs + report.json, return the report. Refuses a manifest whose sha256 is not the pinned one."""
     splits = load_split_manifest(manifest_path, manifest_sha)  # ValueError before anything is written
     threads = clamp_threads(threads)
@@ -121,7 +122,9 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
             return smooth_baseline(p["rv"], p["valid"])
     else:
         def run1(p):
-            return smoother.smooth(p["rv"], p["tri"], steps=steps)
+            # the smoother only locks the tri-state's VALID px (observed); the pair's drawn mask (valid) is what must not be repainted
+            # (docs/rv_diffuse_lock_prereg.md): composite with rv on it, hard by default
+            return apply_lock(smoother.smooth(p["rv"], p["tri"], steps=steps), p["rv"], lock_mask(p["valid"]), lock)
 
     load0 = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
     t0 = time.perf_counter()
@@ -144,7 +147,7 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
                             out=out, **extra)
     peak = peak_rss_mb()
     n_par = count_params(smoother) if backend != "baseline" else None
-    rep = {"n": len(lat), "crop": int(crop), "resized_from": src_size if src_size != crop else None, "backend": backend, "steps": int(steps),
+    rep = {"n": len(lat), "crop": int(crop), "resized_from": src_size if src_size != crop else None, "backend": backend, "steps": int(steps), "lock": lock if backend != "baseline" else None,
            "p50_s": round(percentile(lat, 50), 4), "p95_s": round(percentile(lat, 95), 4), "max_s": round(max(lat), 4),
            "min_s": round(min(lat), 4), "cpu_p50_s": round(percentile(cpu, 50), 4), "cpu_p95_s": round(percentile(cpu, 95), 4), "mean_s": round(float(np.mean(lat)), 4), "warmup_s": round(warm_s, 3), "warmup_n": int(warmup),
            "threads": threads, "nice": nice, "load_start": load0, "load_end": os.getloadavg()[0] if hasattr(os, "getloadavg") else None,
@@ -171,7 +174,7 @@ def _manifest_from_git(ref: str) -> Path:
     return Path(fh.name)
 
 
-def main(argv=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--pairs", default="/workspace/gvd-data/rv_diffuse/pairs")
     ap.add_argument("--manifest", default=None, help="split manifest file (default: read --manifest-ref from git, read-only)")
@@ -186,7 +189,12 @@ def main(argv=None) -> int:
     ap.add_argument("--warmup", type=int, default=1)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--steps", type=int, default=1)
-    a = ap.parse_args(argv)
+    ap.add_argument("--lock", choices=LOCK_MODES, default="hard", help="hold the pair's drawn (valid) px: hard = bit-exact (default), off = pre-fix behaviour (comparison only)")
+    return ap
+
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv)
     man = Path(a.manifest) if a.manifest else _manifest_from_git(a.manifest_ref)
     sm, rss_load = None, None
     if a.backend == "sdxs":
@@ -201,7 +209,7 @@ def main(argv=None) -> int:
         rss_load = cur_rss_mb()
     rep = run_zeroshot(a.pairs, a.out, a.crop, sm, man, a.manifest_sha, backend=a.backend, threads=a.threads, warmup=a.warmup,
                        limit=a.limit, steps=a.steps, rss_after_load_mb=rss_load, nice=a.nice,
-                       split_ref=a.manifest if a.manifest else a.manifest_ref)
+                       split_ref=a.manifest if a.manifest else a.manifest_ref, lock=a.lock)
     print(f"zeroshot {a.backend} crop={a.crop} n={rep['n']} p50={rep['p50_s']}s p95={rep['p95_s']}s peak_rss={rep['peak_rss_mb']}MB "
           f"threads={rep['threads']} load {rep['load_start']}->{rep['load_end']} -> {a.out}")
     return 0

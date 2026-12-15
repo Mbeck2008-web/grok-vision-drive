@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Offline CPU checks for the valid-pixel lock (zero-shot runner call site; bars pre-registered in docs/rv_diffuse_lock_prereg.md).
+
+Bug (GVD, #362 @ aaa1a13): sdxs zero-shot outputs repaint ~90 % of each frame although pair valid = 0.99. The runner built the tri-state from the
+pair's layer codes (observed -> VALID only 6-9 % of px), so the smoother's low-band guard held only those and the rest of the DRAWN mask was free.
+L1 REAL saved outputs of the unfixed run (3 GVD frames, tests/fixtures/rv_diffuse/zeroshot_old_*.npz) violate V1 -> counterexample on record
+L2 the same frames replayed through run_zeroshot (current code path, no model needed) must meet V1/V2/V4/V5   <- FAILS on aaa1a13
+L3 synthetic valid = 1.0 everywhere through the real RVSmoother (random-weight TinyBackbone): out ~ rv (V3)
+L4 helper unit checks (gvd.rv_diffuse.lock): hard = exact on lock, off = untouched, bad shapes refused
+L5 metric sanity: identical -> mad 0 / ssim 1 / ratio 1; a mush frame fails the same bars (the metrics can fail)
+L6 REAL saved model output through apply_lock: hard meets V1/V2/V4/V5
+(lock mode "low" was measured, failed the prereg bars, and was removed: notes/rv-diff-weights/lock_low_mode_measured.log)
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from gvd_test_env import skip_check  # noqa: E402
+
+from gvd.rv_diffuse import lockmetrics as LM  # noqa: E402
+
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
+FIX = ROOT / "tests" / "fixtures" / "rv_diffuse"
+TAGS = ("r00076", "r00092", "r00168")
+RES: list[bool] = []
+
+
+def check(name: str, cond: bool, info: str = "") -> None:
+    print(("PASS " if cond else "FAIL ") + name, info, flush=True)
+    RES.append(bool(cond))
+
+
+def fmt(r: dict) -> str:
+    return " ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in r.items())
+
+
+def load(tag):
+    z = np.load(FIX / f"zeroshot_old_{tag}.npz", allow_pickle=False)
+    return {k: z[k] for k in ("rv", "valid", "layer", "out_old")}
+
+
+class Replay:
+    """Stands in for the real SDXS: returns the saved real model output for the matching rv (keyed by rv hash)."""
+
+    def __init__(self, table):
+        self.table, self.calls = table, 0
+        self.backbone = None
+
+    def smooth(self, rv, tri, steps=1, **kw):
+        self.calls += 1
+        return self.table[hashlib.sha1(np.ascontiguousarray(rv).tobytes()).hexdigest()].copy()
+
+
+def l1_counterexample():
+    for tag in TAGS:
+        d = load(tag)
+        L = d["valid"] == 1
+        rep = LM.report(d["out_old"], d["rv"], L)
+        check(f"L1 {tag}: saved UNFIXED output violates the low-band bar on valid px (counterexample)", not LM.meets_v1(rep) and rep["lowpass_mad"] > 5.0, fmt(rep))
+        check(f"L1 {tag}: pair valid >= 0.9 of px, layer-VALID < 0.2 (the mask mismatch)", L.mean() >= 0.9 and (d["layer"] == 1).mean() < 0.2,
+              f"valid {L.mean():.3f} layer1 {(d['layer'] == 1).mean():.3f}")
+
+
+def l2_runner_path():
+    if not HAVE_TORCH:
+        skip_check("L2 runner path", "torch not installed (run_zeroshot imports the model stack)")
+        return
+    import rv_diffuse_zeroshot as ZS
+    from gvd.rv_diffuse.data import iter_split  # noqa: F401
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        pd = td / "pairs"
+        pd.mkdir()
+        table, frames = {}, {}
+        for k, tag in enumerate(TAGS):
+            d = load(tag)
+            meta = {"clip": "v1", "t": float(k), "cam": "pillarL", "row": k, "size": 256}
+            np.savez_compressed(pd / f"v1__pillarL__r{k:05d}.npz", rv=d["rv"], valid=d["valid"], target=d["rv"], meta=np.array(json.dumps(meta)), layer=d["layer"])
+            table[hashlib.sha1(np.ascontiguousarray(d["rv"]).tobytes()).hexdigest()] = d["out_old"]
+            frames[f"v1__pillarL__r{k:05d}"] = (tag, d)
+        man = td / "split.json"
+        man.write_text(json.dumps({"version": 1, "train": ["t1"], "val": ["v1"]}))
+        msha = hashlib.sha256(man.read_bytes()).hexdigest()
+        out = td / "out"
+        ZS.run_zeroshot(pd, out, 256, Replay(table), man, msha, backend="replay", threads=2, warmup=0)
+        for name, (tag, d) in frames.items():
+            z = np.load(out / f"{name}.npz", allow_pickle=False)
+            L = d["valid"] == 1
+            rep = LM.report(z["out"], d["rv"], L)
+            check(f"L2 {tag}: V1 low-pass MAD <= {LM.BAR_MAD} and max <= {LM.BAR_MAX} on valid px", LM.meets_v1(rep), fmt(rep))
+            check(f"L2 {tag}: V2 ssim >= {LM.BAR_SSIM}, grad ratio in {LM.BAR_GRAD}", LM.meets_v2(rep), fmt(rep))
+            check(f"L2 {tag}: V4 valid px bit-exact", rep["exact"])
+            check(f"L2 {tag}: V5 model not disabled (>= {LM.BAR_HOLE:.0%} of hole px differ from rv)", rep["hole_changed"] >= LM.BAR_HOLE, f"{rep['hole_changed']:.3f}")
+
+
+def _synth(size=128, hole_frac=0.0, seed=3):
+    from gvd.rv_diffuse.data import synth_scene
+
+    rng = np.random.default_rng(seed)
+    rv = synth_scene(rng, size, size)
+    valid = np.ones((size, size), np.uint8)
+    if hole_frac:
+        valid[rng.random((size // 8, size // 8)).repeat(8, 0).repeat(8, 1) < hole_frac] = 0
+    return rv, valid
+
+
+def _run_pair(ZS, sm, rv, valid, mode):
+    return _run_pair_crop(ZS, sm, rv, valid, rv.shape[0], mode)
+
+
+def _run_pair_crop(ZS, sm, rv, valid, crop, mode="hard"):
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        pd = td / "pairs"
+        pd.mkdir()
+        np.savez_compressed(pd / "v1__pillarL__r00000.npz", rv=rv, valid=valid, target=rv, meta=np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "pillarL", "row": 0})))
+        man = td / "split.json"
+        man.write_text(json.dumps({"version": 1, "train": ["t1"], "val": ["v1"]}))
+        ZS.run_zeroshot(pd, td / "o", crop, sm, man, hashlib.sha256(man.read_bytes()).hexdigest(), backend="tiny", threads=2, warmup=0, lock=mode)
+        return np.load(td / "o" / "v1__pillarL__r00000.npz")["out"]
+
+
+def l3_synthetic():
+    if not HAVE_TORCH:
+        skip_check("L3 synthetic through the real RVSmoother", "torch not installed")
+        return
+    import rv_diffuse_zeroshot as ZS
+    from gvd.rv_diffuse.data import tri_from_pair
+    from gvd.rv_diffuse.model import RVSmoother, TinyBackbone
+
+    sm = RVSmoother(TinyBackbone(), strength=1.0)  # random weights: worst case, the output is not close to rv by itself
+    rv, valid = _synth(128, 0.0)
+    raw = sm.smooth(rv, tri_from_pair({"rv": rv, "valid": valid}), steps=1)
+    d_raw = int(np.abs(raw.astype(int) - rv).max())
+    check(f"L3 valid=1.0: the unlocked model output is far from rv (counterexample, max abs {d_raw})", d_raw > 8)
+    off = _run_pair(ZS, sm, rv, valid, "off")
+    check("L3 valid=1.0 lock=off reproduces the bug (max abs > 8)", int(np.abs(off.astype(int) - rv).max()) > 8)
+    hard = _run_pair(ZS, sm, rv, valid, "hard")
+    check(f"L3 valid=1.0 lock=hard: V3 max abs(out - rv) <= {LM.BAR_SYN_MAXABS}", int(np.abs(hard.astype(int) - rv).max()) <= LM.BAR_SYN_MAXABS)
+    rv, valid = _synth(128, 0.25)
+    L = valid == 1
+    for mode in ("hard",):
+        out = _run_pair(ZS, sm, rv, valid, mode)
+        rep = LM.report(out, rv, L)
+        check(f"L3 holes lock={mode}: V1 on the drawn px, V5 holes still filled by the model", LM.meets_v1(rep) and rep["hole_changed"] >= LM.BAR_HOLE, fmt(rep))
+        if mode == "hard":
+            check("L3 holes lock=hard: V4 drawn px bit-exact", rep["exact"])
+
+
+def l3c_resize():
+    if not HAVE_TORCH:
+        skip_check("L3c crop != pair size", "torch not installed")
+        return
+    import rv_diffuse_zeroshot as ZS
+    from gvd.rv_diffuse.model import RVSmoother, TinyBackbone
+
+    sm = RVSmoother(TinyBackbone(), strength=1.0)
+    rv, valid = _synth(96, 0.25)
+    out = _run_pair_crop(ZS, sm, rv, valid, 192)
+    q = ZS.resize_pair({"rv": rv, "valid": valid, "target": rv, "meta": {}}, 192)
+    rep = LM.report(out, q["rv"], q["valid"] == 1)
+    check("L3c crop 192 from a 96 pair: the mask is resized with the frame, drawn px bit-exact vs the resized rv, holes filled", rep["exact"] and rep["hole_changed"] >= LM.BAR_HOLE and (q["valid"] == 0).any(), fmt(rep))
+
+
+def l7_cli_defaults():
+    import rv_diffuse_zeroshot as ZS
+
+    a = ZS.build_parser().parse_args(["--out", "x"])
+    check("L7 CLI --lock defaults to hard; off is selectable, 'low' is refused", a.lock == "hard" and ZS.build_parser().parse_args(["--out", "x", "--lock", "off"]).lock == "off")
+    try:
+        import contextlib
+        import io
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            ZS.build_parser().parse_args(["--out", "x", "--lock", "low"])
+        ok = False
+    except SystemExit:
+        ok = True
+    check("L7 --lock low refused", ok)
+    import inspect
+
+    check("L7 run_zeroshot(lock=) defaults to hard", inspect.signature(ZS.run_zeroshot).parameters["lock"].default == "hard")
+
+
+def _raises(fn):
+    try:
+        fn()
+    except ValueError:
+        return True
+    return False
+
+
+def l4_helper():
+    from gvd.rv_diffuse import lock as LK
+
+    rng = np.random.default_rng(5)
+    rv = rng.integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    out = rng.integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    lock = np.zeros((64, 64), bool)
+    lock[8:56, 8:56] = True
+    h = LK.apply_lock(out, rv, lock, "hard")
+    check("L4 hard: exact on lock, model output outside", h.dtype == np.uint8 and np.array_equal(h[lock], rv[lock]) and np.array_equal(h[~lock], out[~lock]))
+    check("L4 off: returns the output object as is", LK.apply_lock(out, rv, lock, "off") is out)
+    check("L4 empty lock: nothing to hold, output returned", LK.apply_lock(out, rv, np.zeros_like(lock), "hard") is out)
+    for name, fn in (("bad mode (low was removed)", lambda: LK.apply_lock(out, rv, lock, "low")), ("shape", lambda: LK.apply_lock(out[:-1], rv, lock)),
+                     ("mask shape", lambda: LK.apply_lock(out, rv, lock[:-1])), ("float out", lambda: LK.apply_lock(out.astype(np.float32), rv, lock))):
+        check(f"L4 {name} refused", _raises(fn))
+    v = np.array([[0, 1], [2, 0]], np.uint8)
+    check("L4 lock_mask: valid > 0 (binary and tri-state), tri fallback", LK.lock_mask(v).tolist() == [[False, True], [True, False]] and LK.lock_mask(None, v).tolist() == [[False, True], [True, False]])
+    check("L4 lock_mask needs a mask", _raises(lambda: LK.lock_mask(None, None)))
+
+
+def l5_metrics():
+    import cv2
+
+    d = load("r00076")
+    rv, L = d["rv"], d["valid"] == 1
+    same = LM.report(rv, rv, L)
+    check("L5 identical -> mad 0, ssim 1, ratio 1, exact", same["lowpass_mad"] == 0 and abs(same["ssim"] - 1) < 1e-9 and abs(same["grad_ratio"] - 1) < 1e-9 and same["exact"])
+    mush = cv2.GaussianBlur(rv, (0, 0), 12)
+    m = LM.report(mush, rv, L)
+    check("L5 a blurred frame fails the structure bar (grad ratio < 0.5, ssim < 0.9) and is not exact", not LM.meets_v2(m) and m["grad_ratio"] < 0.5 and m["ssim"] < 0.9 and not m["exact"], fmt(m))
+    shifted = np.clip(rv.astype(int) + 12, 0, 255).astype(np.uint8)
+    s = LM.report(shifted, rv, L)
+    check("L5 a +12 colour shift fails the low-band bar", not LM.meets_v1(s) and s["lowpass_mad"] > 4, fmt(s))
+    noise = np.clip(rv.astype(int) + np.random.default_rng(0).integers(-3, 4, rv.shape), 0, 255).astype(np.uint8)
+    n = LM.report(noise, rv, L)
+    check("L5 +-3 noise keeps the low band (mad < 1) but is not bit-exact", n["lowpass_mad"] < 1.0 and not n["exact"], fmt(n))
+
+
+def l6_real_replay():
+    from gvd.rv_diffuse.lock import apply_lock
+
+    for tag in TAGS:
+        d = load(tag)
+        L = d["valid"] == 1
+        rh = LM.report(apply_lock(d["out_old"], d["rv"], L, "hard"), d["rv"], L)
+        check(f"L6 {tag}: lock=hard on the REAL saved output: V1+V2+V4+V5", LM.meets_v1(rh) and LM.meets_v2(rh) and rh["exact"] and rh["hole_changed"] >= LM.BAR_HOLE, fmt(rh))
+
+
+def main() -> None:
+    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay):
+        fn()
+    nf = RES.count(False)
+    print(f"test_rv_diffuse_lock: {len(RES) - nf} passed, {nf} failed", flush=True)
+    if nf:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

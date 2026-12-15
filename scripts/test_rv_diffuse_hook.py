@@ -101,11 +101,12 @@ def weights_parent() -> tuple:
         if _is_ci_pr_merge(par):  # GitHub's pull_request merge commit: p1 = PR base tip (may be newer than the pinned sha), p2 = the PR head
             if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, par[1]).returncode == 0:
                 return par[1], f"first parent {par[1][:7]} of the CI pull_request merge commit (branch ref absent; GITHUB_SHA == HEAD, event head == 2nd parent)"
-        else:  # F1: a local merge (git merge main) puts the BRANCH TIP first, so p1 is not the base. The base side is the parent that is already on origin/main (and holds the pinned sha).
-            for side in (par[2], par[1]):
-                if (_git("merge-base", "--is-ancestor", side, "origin/main").returncode == 0
-                        and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, side).returncode == 0):
-                    return side, f"parent {side[:7]} of the local merge HEAD that is on origin/main (branch ref absent)"
+        else:  # F1 / H16f: a local merge is not CI's. Its parents are the branch tip and main in EITHER order (git merge main on the branch, or the branch merged into main),
+            # and after the merge is on origin/main BOTH parents are ancestors of origin/main, so "the parent on origin/main" cannot tell the sides apart.
+            # The merge-base of the two parents is the point where the branch left the base: side-independent, and never newer than the true base (an older base can only cause a false FAIL).
+            mbp = _git("merge-base", par[1], par[2]).stdout.strip()
+            if mbp and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, mbp).returncode == 0:
+                return mbp, f"merge-base {mbp[:7]} of the two parents of the local merge HEAD (branch ref absent)"
     if _git("cat-file", "-e", WEIGHTS_PARENT_SHA + "^{commit}").returncode == 0 and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "HEAD").returncode == 0:
         return WEIGHTS_PARENT_SHA, f"pinned sha {WEIGHTS_PARENT_SHA[:7]} (branch ref absent)"
     if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "origin/main").returncode == 0:
@@ -1266,6 +1267,19 @@ def build_synth_repos(tmp) -> dict:
     ev.write_text(json.dumps({"pull_request": {"head": {"sha": p}}}))
     out["ci_merge"] = dict(root=r, pinned=a, env={"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": head, "GITHUB_EVENT_PATH": str(ev)}, added=set(), base_tip=w)
 
+    # reversed local merge: same history as local_merge, but main is checked out and the branch is merged in -> p1 = main (on origin/main), p2 = branch tip
+    r = fresh("reversed_local_merge")
+    a = _commit(r, "docs/a.txt", "a", "A pinned")
+    _g(r, "checkout", "-q", "-b", "br")
+    bt = _commit(r, "python/evil_probe.py", "x = 1\n", "branch adds python/")
+    _g(r, "checkout", "-q", "main")
+    m1 = _commit(r, "docs/m.txt", "m", "M1 main moves")
+    _g(r, "merge", "-q", "--no-ff", "-m", "merge branch into main (reversed)", "br")
+    _g(r, "update-ref", "refs/remotes/origin/main", _g(r, "rev-parse", "HEAD"))  # origin/main = the merge itself, as after the merge is pushed
+    par = _g(r, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert par[1] == m1 and par[2] == bt, par
+    out["reversed_local_merge"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"}, main_tip=m1)
+
     r = fresh("unresolvable")
     a = _commit(r, "docs/a.txt", "a", "A")
     _g(r, "checkout", "-q", "-b", "br")
@@ -1314,6 +1328,8 @@ def h16_local_merge_base_side():
         sc = build_synth_repos(tmp)
         ref, how, py = h7_py_names(sc["local_merge"])
         check("H16a local merge of main (first parent = branch tip): H7 sees the added python/ file", py == sc["local_merge"]["added"], f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["reversed_local_merge"])
+        check("H16f reversed local merge (main checked out, branch merged in: first parent = main): H7 sees the added python/ file", py == sc["reversed_local_merge"]["added"], f"{ref} via {how}; python/ names {py}")
         ref, how, py = h7_py_names(sc["ci_env_spoof"])
         check("H16b pull_request env but event head != 2nd parent: not trusted as CI merge, python/ file still seen", py == sc["ci_env_spoof"]["added"] and "CI pull_request merge" not in how, f"{ref} via {how}; python/ names {py}")
         ref, how, py = h7_py_names(sc["ci_merge"])

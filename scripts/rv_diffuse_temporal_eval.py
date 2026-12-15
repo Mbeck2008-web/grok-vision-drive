@@ -30,6 +30,10 @@ from gvd.rv_diffuse import temporal as T  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
 
 
+LOW_SIGNAL_LEVEL = 0.5  # prereg section 3: raw mean flicker below this level -> low_signal, verdict NOT_JUDGED
+EXIT_WARP_AC_NOT_PASSED = 3  # the warp AC failed or is n/a: no smoother may read as a pass, exit nonzero
+EXIT_PARAM_REFUSED = 2  # a prereg parameter was changed without --exploratory
+PREREG_PARAMS = {"max_gap_s": T.MAX_GAP_S, "block_s": T.BLOCK_S, "bootstrap_b": T.BOOT_B, "bootstrap_seed": T.BOOT_SEED}
 WARP_TRUST_RATIO = 0.5  # amendment 2 (post-hoc): a pair is warp-trusted iff its real-frame warped/unwarped residual ratio is <= this
 
 
@@ -115,7 +119,12 @@ def main(argv=None) -> int:
     ap.add_argument("--bootstrap-seed", type=int, default=T.BOOT_SEED)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--png", action="store_true", help="write one side-by-side strip (the first usable pair)")
+    ap.add_argument("--exploratory", action="store_true", help="allow non-prereg gap / block / B / seed; the result is then NOT_JUDGED")
     a = ap.parse_args(argv)
+    changed = {k: getattr(a, k) for k, v in PREREG_PARAMS.items() if getattr(a, k) != v}
+    if changed and not a.exploratory:
+        print(f"refused: {changed} differ from the prereg values {PREREG_PARAMS}; pass --exploratory to run them as NOT_JUDGED", file=sys.stderr)
+        return EXIT_PARAM_REFUSED
     t0 = time.time()
     out_dir = Path(a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -193,8 +202,46 @@ def main(argv=None) -> int:
     summary["raw"] = {"valid_static": T.aggregate(recs["raw"]), "hole_informational": T.aggregate(recs["raw_hole"]),
                       "mean_ci": boot_t.ci_mean([r["sum_abs"] if r["status"] == "ok" else None for r in recs["raw"]], [r["n"] if r["status"] == "ok" else None for r in recs["raw"]]),
                       "p95_ci": boot_t.ci_p95(recs["raw"])}
-    # prereg reading: all consecutive pairs. If the warp AC failed the smoother numbers are NOT a verdict (kept, labelled).
-    usable = summary["warp_validation"]["verdict"] == "PASS"
+    # prereg reading: all consecutive pairs. A smoother is JUDGED only if the warp AC passed, the run is not exploratory, and raw flicker is not low-signal.
+    warp_ac = summary["warp_validation"]["verdict"]
+    raw_mean = summary["raw"]["valid_static"]["mean"]
+    low_signal = raw_mean is not None and raw_mean < LOW_SIGNAL_LEVEL
+    reasons = []
+    if warp_ac != "PASS":
+        reasons.append("warp AC " + ("failed" if warp_ac == "FAIL" else "n/a"))
+    if a.exploratory or changed:
+        reasons.append("exploratory (non-prereg parameters)")
+    if low_signal:
+        reasons.append(f"low_signal (raw mean flicker {raw_mean:.3f} < {LOW_SIGNAL_LEVEL})")
+    judged = not reasons
+    summary["params"] = {"max_gap_s": a.max_gap_s, "block_s": a.block_s, "bootstrap_b": a.bootstrap_b, "bootstrap_seed": a.bootstrap_seed, "prereg": PREREG_PARAMS,
+                         "non_prereg": changed, "exploratory": bool(a.exploratory)}
+    summary["low_signal"] = bool(low_signal)
+    summary["judgement"] = {"judged": judged, "reasons": reasons}
+    summary["exit_code"] = 0 if warp_ac == "PASS" else EXIT_WARP_AC_NOT_PASSED
+
+    def gate(c: dict) -> dict:
+        """compare() result -> reported result. Judged: verdicts as compare() gave them. Not judged: every 'verdict' key is NOT_JUDGED and the compare()
+        verdicts move to ratio_reading (a reading of the ratios, never a pass)."""
+        if judged:
+            return c
+        out = {}
+        for k, v in c.items():
+            if k == "verdict":
+                out["ratio_reading"] = v
+                out["verdict"] = "NOT_JUDGED"
+            elif isinstance(v, dict):
+                out[k] = gate(v)
+            else:
+                out[k] = v
+        return out
+
+    def exploratory(c: dict) -> dict:
+        """post-hoc trusted subset: ratios only, no verdict of any kind."""
+        return {"exploratory_ratio": {"mean": {k: c["mean"].get(k) for k in ("point", "lo", "hi")}, "p95": {k: c["p95"].get(k) for k in ("point", "lo", "hi")},
+                                      "margins_not_applied": c["margins"], "n_pairs_both_ok": c["n_pairs_both_ok"], "boot": c["boot"],
+                                      "label": "EXPLORATORY post-hoc subset (warp-trusted pairs, amendment 2); not a verdict, no pass/fail"}}
+
     trusted = [i for i, (r, u) in enumerate(zip(tw, tu)) if r["status"] == "ok" and u["status"] == "ok" and u["mean"] > 0 and r["mean"] / u["mean"] <= WARP_TRUST_RATIO]
     summary["trusted_pairs"] = {"rule": f"real-frame warped/unwarped <= {WARP_TRUST_RATIO} per pair (post-hoc, amendment 2)", "n": len(trusted), "of": len(who),
                                 "rows": [[meta_rows[i]["cam"], meta_rows[i]["row_prev"], meta_rows[i]["row"]] for i in trusted]}
@@ -202,14 +249,11 @@ def main(argv=None) -> int:
     for n in methods:
         c = T.compare(recs["raw"], recs[n], clips_l, ts, block_s=a.block_s, B=a.bootstrap_b, seed=a.bootstrap_seed)
         ch = T.compare(recs["raw_hole"], recs[n + "_hole"], clips_l, ts, block_s=a.block_s, B=a.bootstrap_b, seed=a.bootstrap_seed)
-        c["verdict_if_warp_usable"] = c["verdict"]
-        c["verdict"] = c["verdict"] if usable else "NOT_A_VERDICT (warp AC failed)"
-        entry = {"valid_static": c, "hole_informational": {k: ch[k] for k in ("n_pairs_both_ok", "mean", "p95", "raw", "out")}}
+        entry = {"valid_static": gate(c), "hole_informational": gate({k: ch[k] for k in ("n_pairs_both_ok", "mean", "p95", "raw", "out")})}
         if trusted:
             ct = T.compare([recs["raw"][i] for i in trusted], [recs[n][i] for i in trusted], [clips_l[i] for i in trusted], [ts[i] for i in trusted],
                            block_s=a.block_s, B=a.bootstrap_b, seed=a.bootstrap_seed)
-            ct["label"] = "EXPLORATORY post-hoc subset (warp-trusted pairs); not a verdict"
-            entry["trusted_subset_exploratory"] = ct
+            entry.update(exploratory(ct))
         summary["methods"][n] = entry
     summary["bootstrap"] = boot_t.info
     summary["peak_rss_mb"] = round(peak_rss_mb(), 1)
@@ -223,16 +267,23 @@ def main(argv=None) -> int:
                 row[k] = {"status": x["status"], "n": x["n"], "mean": x["mean"], "p95": x["p95"]}
             fh.write(json.dumps(row) + "\n")
     (out_dir / "trace_warp.json").write_text(json.dumps(trace, indent=1))
-    print(json.dumps({k: summary[k] for k in ("n_consecutive_pairs", "warp_validation", "raw", "bootstrap", "peak_rss_mb", "wall_s")}, indent=1, default=str))
+    print(json.dumps({k: summary[k] for k in ("n_consecutive_pairs", "warp_validation", "raw", "low_signal", "judgement", "bootstrap", "peak_rss_mb", "wall_s")}, indent=1, default=str))
+
     def line(tag, c):
-        return (f"{tag}: verdict {c['verdict']}  mean ratio {c['mean'].get('point')} [{c['mean'].get('lo')}, {c['mean'].get('hi')}] ({c['mean']['verdict']}, margin {c['mean']['margin']})  "
-                f"p95 ratio {c['p95'].get('point')} [{c['p95'].get('lo')}, {c['p95'].get('hi')}] ({c['p95']['verdict']}, margin {c['p95']['margin']})  pairs {c['n_pairs_both_ok']}/{c['n_pairs']}  eff_blocks {c['boot']['effective_blocks']}")
+        v = c["verdict"]
+        extra = f" (ratio reading {c['ratio_reading']})" if "ratio_reading" in c else ""
+        mv, pv = c["mean"]["verdict"], c["p95"]["verdict"]
+        return (f"{tag}: verdict {v}{extra}  mean ratio {c['mean'].get('point')} [{c['mean'].get('lo')}, {c['mean'].get('hi')}] ({mv}, margin {c['mean']['margin']})  "
+                f"p95 ratio {c['p95'].get('point')} [{c['p95'].get('lo')}, {c['p95'].get('hi')}] ({pv}, margin {c['p95']['margin']})  pairs {c['n_pairs_both_ok']}/{c['n_pairs']}  eff_blocks {c['boot']['effective_blocks']}")
     print("trusted pairs:", summary["trusted_pairs"]["n"], "of", summary["trusted_pairs"]["of"])
     for n, v in summary["methods"].items():
         print(line(n + " [all pairs]", v["valid_static"]))
-        if "trusted_subset_exploratory" in v:
-            print(line(n + " [trusted subset, EXPLORATORY]", v["trusted_subset_exploratory"]))
-    return 0
+        if "exploratory_ratio" in v:
+            e = v["exploratory_ratio"]
+            print(f"{n} [trusted subset, EXPLORATORY, not a verdict]: mean ratio {e['mean']['point']} [{e['mean']['lo']}, {e['mean']['hi']}]  p95 ratio {e['p95']['point']} [{e['p95']['lo']}, {e['p95']['hi']}]")
+    if summary["exit_code"]:
+        print(f"warp AC {warp_ac}: exit {summary['exit_code']}", file=sys.stderr)
+    return summary["exit_code"]
 
 
 if __name__ == "__main__":

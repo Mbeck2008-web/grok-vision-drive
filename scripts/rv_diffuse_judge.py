@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from gvd.rv_diffuse import holemetrics as HM  # noqa: E402
+from gvd.rv_diffuse import lock as LK  # noqa: E402
 from gvd.rv_diffuse import lockmetrics as LM  # noqa: E402
 
 OLD = {256: {"p50": 0.5744, "p95": 2.7506}, 512: {"p50": 1.9761, "p95": 2.2348}}  # aaa1a13 zero-shot, same val_snapshot
@@ -41,23 +42,55 @@ def judge(out_dir, baseline_dir=None, prefix_dir=None, old_p50=None, old_p95=Non
     cur = load_dir(out_dir)
     crop = int(rep["crop"])
     res: dict = {"out": str(out_dir), "crop": crop, "n": len(cur), "lock": rep.get("lock"), "drawn_px": {}, "latency": {}}
-    # drawn-pixel regression guards (vacuous in hard mode)
+    # masks: GVD ruling 9:24 AM CT -> locked = layers {1,3,4}, hole region = layers {0,2}, shadow = layer 5 reported separately
+    has_layer = bool(cur) and all("layer" in d for d in cur.values())
+    res["mask_source"] = "layer codes (locked {1,3,4}, holes {0,2})" if has_layer else "FALLBACK valid (outputs have no layer codes): locked valid>0, holes valid==0"
+    # locked-pixel bars K1 (docs/rv_diffuse_lock134_prereg.md): regression guard, vacuous in hard mode (restored by construction)
     v = {"V1": 0, "V2": 0, "V4": 0}
+    locked_frac = []
     for name, d in cur.items():
-        L = d["valid"] > 0
+        L = LK.drawn_mask(layer=d["layer"]) if has_layer else d["valid"] > 0
+        locked_frac.append(float(L.mean()))
         r = LM.report(d["out"], d["rv"], L)
         v["V1"] += LM.meets_v1(r)
         v["V2"] += LM.meets_v2(r)
         v["V4"] += bool(r["exact"])
     n = len(cur)
     res["drawn_px"] = {k: f"{c}/{n}" for k, c in v.items()}
-    res["drawn_px"]["label"] = "VACUOUS in hard mode (drawn px restored to rv by construction); regression guard only" if rep.get("lock") == "hard" else "lock is not hard"
-    res["drawn_px"]["result"] = "PASS" if all(c == n for c in v.values()) else "FAIL"
-    # holes
+    res["drawn_px"]["locked_frac_mean"] = round(float(np.mean(locked_frac)), 4) if locked_frac else None
+    res["drawn_px"]["label"] = "K1 regression guard; VACUOUS in hard mode (locked px restored to rv by construction)" if rep.get("lock") == "hard" else "lock is not hard"
+    res["drawn_px"]["result"] = "PASS" if n and all(c == n for c in v.values()) else "FAIL"
+    # holes = layers {0,2} (HQ1'-HQ3' prereg bars; HQ4' reported only)
     base = {k: d["out"] for k, d in load_dir(Path(baseline_dir)).items()} if baseline_dir else None
     pre = {k: d["out"] for k, d in load_dir(Path(prefix_dir)).items()} if prefix_dir else None
-    frames = [{"name": k, "out": d["out"], "rv": d["rv"], "valid": d["valid"], "target": d["target"]} for k, d in cur.items()]
-    res["holes"] = HM.judge_holes(frames, base, pre)
+    frames = [{"name": k, "out": d["out"], "rv": d["rv"], "valid": d["valid"], "target": d["target"],
+               "hole": LK.hole_mask(d["layer"]) if has_layer else None} for k, d in cur.items()]
+    hres = HM.judge_holes(frames, base, pre)
+    chk = hres.get("checks", {})
+    if "HQ4" in chk:
+        eq = dict(chk.pop("HQ4"))
+        eq.pop("result", None)
+        eq["result"] = "REPORTED (HQ4': layer 2 was locked before the {1,3,4} ruling, so holes may differ from pre-fix; not pass/fail)"
+        chk["HQ4'"] = eq
+    if chk:
+        rr = [c["result"] for c in chk.values()]
+        hres["verdict"] = "FAIL" if "FAIL" in rr else ("NOT JUDGED" if "NOT JUDGED" in rr else "PASS")
+    fills = [r["hole_changed"] for r in hres.get("per_frame", []) if r.get("hole_changed") is not None]
+    hres["fill_fraction_mean"] = round(float(np.mean(fills)), 4) if fills else None
+    hres["hole_px_frac_mean"] = round(float(np.mean([r["hole_px"] / cur[r["name"]]["rv"].shape[0] / cur[r["name"]]["rv"].shape[1] for r in hres.get("per_frame", [])])), 4) if hres.get("per_frame") else None
+    hres["mask"] = "layers {0,2}" if has_layer else "valid == 0 (fallback)"
+    res["holes"] = hres
+    # shadow (layer 5): reported separately, no bar
+    if has_layer:
+        sh = []
+        for d in cur.values():
+            m = d["layer"] == 5
+            if m.any():
+                ps = HM.hole_psnr(d["out"], d["target"], m)
+                sh.append({"changed": HM.hole_changed(d["out"], d["rv"], m), "psnr": ps, "frac": float(m.mean())})
+        res["shadow_layer5"] = {"frames": len(sh), "px_frac_mean": round(float(np.mean([x["frac"] for x in sh])), 4) if sh else None,
+                                "changed_mean": round(float(np.mean([x["changed"] for x in sh])), 4) if sh else None,
+                                "psnr_mean": round(float(np.mean([x["psnr"] for x in sh if x["psnr"] is not None])), 3) if sh else None, "bar": "none (report only)"}
     # latency / RSS
     lat = {}
     p95_bar = W_P95.get(crop)
@@ -69,8 +102,13 @@ def judge(out_dir, baseline_dir=None, prefix_dir=None, old_p50=None, old_p95=Non
     if o50:
         ratio = rep["p50_s"] / o50
         lat["V6_p50_ratio"] = {"value": round(ratio, 3), "bar": V6_RATIO, "old_p50": o50, "result": "PASS" if ratio <= V6_RATIO else "FAIL"}
+        if ratio > V6_RATIO:
+            lat["V6_p50_ratio"]["note"] = f"UNMET AC: p50 ratio {ratio:.3f}x > {V6_RATIO}x"
     else:
         lat["V6_p50_ratio"] = {"result": "NOT JUDGED"}
+    for k, c in lat.items():
+        if isinstance(c, dict) and c.get("result") == "FAIL":
+            c.setdefault("note", f"MISS: {k} {c.get('value')} fails bar {c.get('bar', c.get('bar_mb'))}")
     lat["load"] = [rep.get("load_start"), rep.get("load_end")]
     res["latency"] = lat
     allr = [res["drawn_px"]["result"], res["holes"]["verdict"]] + [x["result"] for x in lat.values() if isinstance(x, dict)]
@@ -93,6 +131,12 @@ def main(argv=None) -> int:
     print(f"holes verdict: {r['holes']['verdict']} (frames with holes {r['holes'].get('frames_with_holes')})")
     for k, c in r["latency"].items():
         print(f"{k}: {c}")
+    print(f"masks: {r['mask_source']}")
+    if "shadow_layer5" in r:
+        print(f"shadow layer 5 (report only): {r['shadow_layer5']}")
+    for k, c in list(r["latency"].items()) + list(r["holes"].get("checks", {}).items()):
+        if isinstance(c, dict) and c.get("result") == "FAIL":
+            print(f"MISS {k}: {c.get('note', c)}")
     print(f"JUDGE {r['verdict']} ({a.out})")
     return 0 if r["verdict"] == "PASS" else 1
 

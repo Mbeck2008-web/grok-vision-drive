@@ -46,7 +46,7 @@ def judge_holes(frames: list[dict], baseline: dict | None, prefix: dict | None) 
     """
     rows, skipped = [], 0
     for f in frames:
-        h = hole_mask(f["valid"])
+        h = f["hole"] if f.get("hole") is not None else hole_mask(f["valid"])
         if not h.any():
             skipped += 1
             continue

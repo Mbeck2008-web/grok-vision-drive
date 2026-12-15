@@ -1,4 +1,4 @@
-"""Call-site lock: hold the DRAWN (valid) pixels, whatever mask the smoother was given (numpy + OpenCV only).
+"""Call-site lock: hold the LOCKED pixels (layers 1 observed, 3 memory, 4 sky; GVD ruling 9:24 AM CT), whatever mask the smoother was given, whatever mask the smoother was given (numpy + OpenCV only).
 
 Why: RVSmoother.smooth only locks the px its tri-state calls VALID (observed this tick). Tracer's pairs carry a binary `valid` = the DRAWN mask
 (observed + memory + hole/sky/shadow fills, 0.99 of px) and the runner derived the tri-state from `layer`, where VALID is only 6-9 % of px; MEMORY
@@ -28,17 +28,30 @@ def lock_mask(valid: np.ndarray | None, tri: np.ndarray | None = None) -> np.nda
     return np.asarray(tri) != UNKNOWN
 
 
-def drawn_mask(valid: np.ndarray | None = None, layers: dict | None = None) -> np.ndarray:
-    """THE definition of "drawn" px, used by the zero-shot runner and the RV hook alike: pair valid > 0, or in the render path every px the
-    scene filled (observed | hole | memory | sky | shadow). Never tri != UNKNOWN: that misses the fills (layer 2 etc.)."""
-    if valid is not None:
-        return np.asarray(valid) > 0
+LOCKED_LAYERS = (1, 3, 4)  # GVD ruling 9:24 AM CT: observed, memory, sky are restored bit-exact; 0 unfilled, 2 hole fill, 5 shadow stay free
+FREE_HOLE_LAYERS = (0, 2)  # hole-region ACs are measured here
+
+
+def drawn_mask(valid: np.ndarray | None = None, layers: dict | None = None, layer: np.ndarray | None = None) -> np.ndarray:
+    """THE locked-pixel definition, shared by the zero-shot runner and the RV hook (GVD ruling 9:24 AM CT):
+    locked = layer codes {1 observed, 3 memory, 4 sky}; free = {0 unfilled, 2 renderer hole fill, 5 shadow}.
+    Pair path: pass the pair's `layer` codes. Render path: pass the layer masks dict (locked = observed | memory | sky).
+    Only when neither is available does it fall back to valid > 0 (pairs without layer codes)."""
+    if layer is not None:
+        return np.isin(np.asarray(layer), LOCKED_LAYERS)
     if layers is not None:
         d = np.zeros(np.asarray(layers["observed"]).shape, bool)
-        for k in ("observed", "hole", "memory", "sky", "shadow"):
+        for k in ("observed", "memory", "sky"):
             d |= np.asarray(layers[k], bool)
         return d
-    raise ValueError("drawn_mask needs valid or layers")
+    if valid is not None:
+        return np.asarray(valid) > 0
+    raise ValueError("drawn_mask needs layer, layers or valid")
+
+
+def hole_mask(layer: np.ndarray) -> np.ndarray:
+    """Hole-region px for the ACs: layer codes {0 unfilled, 2 hole fill}."""
+    return np.isin(np.asarray(layer), FREE_HOLE_LAYERS)
 
 
 def apply_lock(out: np.ndarray, rv: np.ndarray, lock: np.ndarray, mode: str = "hard") -> np.ndarray:

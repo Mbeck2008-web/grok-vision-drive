@@ -42,7 +42,7 @@ from . import VALID
 from .consistency import check_rv, keep_non_holes, prefill, project_lowband, to_uint8, tri_state
 from .geometry import GEO_CHANNELS, geo_planes
 
-MAX_STEPS = 8
+MAX_STEPS = 4          # documented budget: 1-4 steps (few-step distilled bases, live 1-4 steps)
 LORA_TARGETS = ("to_q", "to_k", "to_v", "to_out.0")
 
 
@@ -182,9 +182,12 @@ def lora_state_dict(module: nn.Module) -> dict[str, torch.Tensor]:
 
 
 def load_lora(module: nn.Module, state: dict[str, torch.Tensor]) -> None:
-    missing = set(state) - set(module.state_dict())
-    if missing:
-        raise ValueError(f"LoRA keys not in model: {sorted(missing)[:3]}")
+    """Load adapter weights; the key set must match the model's adapter keys exactly (a missing key would
+    silently leave that adapter at its zero init, an unexpected key is not an adapter of this model)."""
+    want = set(lora_state_dict(module))
+    got = set(state)
+    if got != want:
+        raise ValueError(f"LoRA key mismatch: missing {sorted(want - got)[:3]}, unexpected {sorted(got - want)[:3]}")
     module.load_state_dict(state, strict=False)
 
 

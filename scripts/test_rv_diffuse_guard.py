@@ -6,6 +6,13 @@ hard-copied (strict=True is the default). So with the DEFAULT call, no pixel tha
 VALID, MEMORY (world-memory evidence) and sky (layer 4, drawn by the renderer) must come out bit-exact, on a
 binary mask, a tri-state mask, and a Tracer-format pair (binary valid + layer, memory-dominant like clip015).
 strict=False stays as the explicit legacy low-band opt-in.
+
+Skeptic static findings on 6ae761d (/workspace/skeptic/rv-diff-model_6ae761d/findings_static.md):
+(2) the default must be pinned (flipping strict back to False must fail a test); (3) the old fixtures are
+blurred noise (sigma=3) and compared detail against the model output, so they cannot see a smear: here the rv
+is high-detail (2-px checkerboard + 1-px edges) and the assertion is against rv; (4) hard_blend (strict helper)
+copied only VALID: MEMORY must be copied too; (5) step cap must be the documented 1..4; the LoRA loader must
+refuse missing or unexpected adapter keys.
 """
 from __future__ import annotations
 
@@ -38,6 +45,25 @@ def _tiny(seed: int = 5):
         g = torch.Generator().manual_seed(seed)
         w.copy_(torch.randn(w.shape, generator=g) * 0.05)
     return m
+
+
+def _raises(exc, fn, *a, **k) -> None:
+    try:
+        fn(*a, **k)
+    except exc:
+        return
+    raise AssertionError(f"{getattr(fn, '__name__', fn)} did not raise {exc.__name__}")
+
+
+def _detail_rv(rng, h, w) -> np.ndarray:
+    """High-detail rv: 2-px checkerboard plus 1-px bright/dark edges (real high band a smear would destroy)."""
+    yy, xx = np.mgrid[0:h, 0:w]
+    chk = (((yy // 2) + (xx // 2)) % 2).astype(np.uint8)
+    rv = np.stack([40 + 180 * chk, 200 - 160 * chk, 60 + 120 * (1 - chk)], -1).astype(np.uint8)
+    rv[:, w // 3] = (255, 255, 255)
+    rv[h // 2, :] = (0, 0, 0)
+    rv = rv.astype(np.int16) + rng.integers(-6, 7, rv.shape)
+    return np.clip(rv, 0, 255).astype(np.uint8)
 
 
 def _changed(out, rv, keep) -> float:
@@ -88,8 +114,69 @@ def test_default_smooth_tracer_pair_memory_and_sky_locked() -> None:
     assert holes.any() and (out[holes] != rv[holes]).any()
 
 
+def test_default_is_pinned_strict_and_high_detail_rv_kept() -> None:
+    import inspect
+    from gvd.rv_diffuse.model import RVSmoother
+    assert inspect.signature(RVSmoother.smooth).parameters["strict"].default is True, "strict must default True"
+    m = _tiny(7)
+    rng = np.random.default_rng(2)
+    h, w = 64, 96
+    rv = _detail_rv(rng, h, w)
+    tri = np.where(rng.random((h, w)) < 0.5, MEMORY, VALID).astype(np.uint8)
+    tri[rng.random((h, w)) < 0.03] = UNKNOWN
+    d = m.smooth(rv, tri, steps=1)                                   # default config, no strict argument
+    for name, keep in (("VALID", tri == VALID), ("MEMORY", tri == MEMORY)):
+        c = _changed(d, rv, keep)
+        assert c == 0.0, f"default: {c:.4f} of {name} px of the high-detail rv changed"
+    assert np.array_equal(d, m.smooth(rv, tri, steps=1, strict=True))
+    legacy = m.smooth(rv, tri, steps=1, strict=False)
+    assert _changed(legacy, rv, tri != UNKNOWN) > 0.5                # the legacy mode is the smear: distinguishable
+
+
+def test_hard_blend_copies_memory_too() -> None:
+    from gvd.rv_diffuse.consistency import hard_blend
+    rng = np.random.default_rng(3)
+    rv = _detail_rv(rng, 20, 30)
+    tri = rng.integers(0, 3, (20, 30)).astype(np.uint8)
+    model = rng.uniform(0, 255, (20, 30, 3))
+    for feather in (0, 3):
+        o = hard_blend(model, rv, tri, feather)
+        assert np.array_equal(o[tri == VALID], rv[tri == VALID].astype(np.float64))
+        assert np.array_equal(o[tri == MEMORY], rv[tri == MEMORY].astype(np.float64)), "MEMORY must be copied"
+        assert np.array_equal(o[tri == UNKNOWN], model[tri == UNKNOWN])   # true holes: model output
+
+
+def test_step_cap_is_documented_1_to_4() -> None:
+    from gvd.rv_diffuse import model as M
+    assert M.MAX_STEPS == 4, M.MAX_STEPS
+    m = _tiny(1)
+    p_steps = [len(m.timesteps(k)) for k in (1, 2, 3, 4)]
+    assert p_steps == [1, 2, 3, 4]
+    _raises(ValueError, m.timesteps, 5)
+    _raises(ValueError, m.timesteps, 8)
+
+
+def test_lora_load_refuses_missing_or_unexpected_keys() -> None:
+    import torch
+    from gvd.rv_diffuse.model import inject_lora, load_lora, lora_state_dict
+    m = _tiny(1, )
+    inject_lora(m.backbone.lora_root(), rank=4)
+    sd = lora_state_dict(m.backbone)
+    assert sd
+    load_lora(m.backbone, sd)                               # exact key set loads
+    k0 = sorted(sd)[0]
+    _raises(ValueError, load_lora, m.backbone, {k: v for k, v in sd.items() if k != k0})
+    _raises(ValueError, load_lora, m.backbone, {**sd, "unet.not_an_adapter.weight": torch.zeros(1)})
+    base_key = next(k for k in m.backbone.state_dict() if "lora_" not in k)
+    _raises(ValueError, load_lora, m.backbone, {**sd, base_key: m.backbone.state_dict()[base_key]})
+
+
 TESTS = [test_default_smooth_changes_no_valid_or_memory_px_at_valid_099,
-         test_default_smooth_tracer_pair_memory_and_sky_locked]
+         test_default_smooth_tracer_pair_memory_and_sky_locked,
+         test_default_is_pinned_strict_and_high_detail_rv_kept,
+         test_hard_blend_copies_memory_too,
+         test_step_cap_is_documented_1_to_4,
+         test_lora_load_refuses_missing_or_unexpected_keys]
 
 
 def main() -> int:

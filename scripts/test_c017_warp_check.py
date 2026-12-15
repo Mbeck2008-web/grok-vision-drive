@@ -113,8 +113,8 @@ def main() -> int:
         judged(good, s(0.2, usable_share=0.2), "usable_share")
         judged(good, s(0.2, wv_n_pairs_ratio=41), "pair_ratios")
         judged(good, s(0.2, wv_median_ratio_warped_over_unwarped=0.3), "median")
-        for bad in (-1.0, 0.0, float("nan"), float("inf")):
-            judged(good, s(bad), "ratio")
+        for bad, word in ((-1.0, "not > 0"), (0.0, "not > 0"), (float("nan"), "not finite"), (float("inf"), "not finite")):
+            judged(good, s(bad), word)
         judged(good, s(0.2, wv_pair_ratios=[0.2] * 39 + [-0.1], wv_median_ratio_warped_over_unwarped=0.2), "ratio")
         # a clip edited after the summary was made no longer matches it
         edited = _clip(td / "edited", _stamped_rows())

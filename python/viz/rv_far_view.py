@@ -302,6 +302,9 @@ def unproject_labels(view: SourceFrame) -> np.ndarray:
     return np.asarray(view.labels)[valid]
 
 
+_SPLAT_CHUNK_ENTRIES = 1 << 21  # max splat-pixel candidates built at once in render_splats (~2M x ~70 B = ~150 MB)
+
+
 def render_splats(
     pts: np.ndarray,
     cols: np.ndarray,
@@ -345,32 +348,43 @@ def render_splats(
         return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0, out_hgt)
     size = chase.fy * foot[idx] / zc
     rad = np.clip(np.floor(size * 0.5 + 0.25), 0, int(max_radius_px)).astype(np.int64)
-    ys_l, xs_l, zs_l, src_l = [], [], [], []
+    # Nearest wins; ties go to the larger source index (what the former global lexsort + last-write did). The candidate list used to be built for
+    # ALL splats at once (4 int64 arrays x sum((2r+1)^2) entries: 2-4 GB when the camera sits near a wall). It is now built in chunks of at most
+    # _SPLAT_CHUNK_ENTRIES candidates; a candidate is written only if it beats the pixel's best so far, so the image is bit-identical.
+    cols_u8 = np.asarray(cols, np.uint8).reshape(-1, 3)
+    lab_flat = None if out_lab is None else np.asarray(labels).reshape(-1)
+    best_z = np.full((h, w), np.inf, np.float64)
+    best_s = np.full((h, w), -1, np.int64)
     for r in np.unique(rad):
-        sel = np.nonzero(rad == r)[0]
+        sel_all = np.nonzero(rad == r)[0]
         offs = np.arange(-r, r + 1, dtype=np.int64)
         dy, dx = np.meshgrid(offs, offs, indexing="ij")
         dy = dy.reshape(-1)
         dx = dx.reshape(-1)
-        ys_l.append((v[sel, None] + dy[None, :]).reshape(-1))
-        xs_l.append((u[sel, None] + dx[None, :]).reshape(-1))
-        zs_l.append(np.repeat(zc[sel], dy.size))
-        src_l.append(np.repeat(sel, dy.size))
-    ys = np.concatenate(ys_l)
-    xs = np.concatenate(xs_l)
-    zs = np.concatenate(zs_l)
-    src = np.concatenate(src_l)
-    keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
-    ys, xs, zs, src = ys[keep], xs[keep], zs[keep], src[keep]
-    order = np.lexsort((src, -zs))  # farthest first, nearest written last
-    ys, xs, zs, src = ys[order], xs[order], zs[order], src[order]
-    ci = idx[src]
-    out_rgb[ys, xs] = np.asarray(cols, np.uint8).reshape(-1, 3)[ci]
-    out_depth[ys, xs] = zs.astype(np.float32)
-    out_obs[ys, xs] = True
-    if out_lab is not None:
-        out_lab[ys, xs] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
-    out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
+        step = max(1, int(_SPLAT_CHUNK_ENTRIES) // dy.size)
+        for a0 in range(0, sel_all.size, step):
+            sel = sel_all[a0:a0 + step]
+            ys = (v[sel, None] + dy[None, :]).reshape(-1)
+            xs = (u[sel, None] + dx[None, :]).reshape(-1)
+            zs = np.repeat(zc[sel], dy.size)
+            src = np.repeat(sel, dy.size)
+            keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+            ys, xs, zs, src = ys[keep], xs[keep], zs[keep], src[keep]
+            win = (zs < best_z[ys, xs]) | ((zs == best_z[ys, xs]) & (src > best_s[ys, xs]))
+            ys, xs, zs, src = ys[win], xs[win], zs[win], src[win]
+            if ys.size == 0:
+                continue
+            order = np.lexsort((src, -zs))  # farthest first, nearest written last
+            ys, xs, zs, src = ys[order], xs[order], zs[order], src[order]
+            ci = idx[src]
+            out_rgb[ys, xs] = cols_u8[ci]
+            out_depth[ys, xs] = zs.astype(np.float32)
+            out_obs[ys, xs] = True
+            if out_lab is not None:
+                out_lab[ys, xs] = lab_flat[ci].astype(np.int32)
+            out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
+            best_z[ys, xs] = zs
+            best_s[ys, xs] = src
     return SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size), out_hgt)
 
 
@@ -644,17 +658,21 @@ class SkyModel:
         return np.clip(np.rint(top * (1.0 - we) + bot * we), 0, 255).astype(np.uint8)
 
 
-def sky_fill(img_rgb: np.ndarray, observed: np.ndarray, chase: CameraPose, model: SkyModel):
+def sky_fill(img_rgb: np.ndarray, observed: np.ndarray, chase: CameraPose, model: SkyModel, *, up=None):
     """Fill unobserved pixels that look at the sky: ``(image, mask)``; observed pixels are never touched.
 
-    A pixel is sky when nothing observes it and its ray is at or above the ego-frame horizon, or no
-    observed pixel lies above it in its image column (the open top of the picture).
+    A pixel is sky when nothing observes it and its ray points at or above the horizon: per-pixel ray elevation against
+    ``up`` (the world up direction in the ego frame; default ego +Z), so the chase camera's pitch / roll and the ego's
+    own pitch / roll on a slope are all accounted for. rv-splats: an unobserved pixel below the horizon is NOT sky, even
+    with nothing observed above it in its column (the old "open top" rule painted the unseen road behind a lead car as
+    sky); it is left exactly as it was (the renderer's UNKNOWN_RGB gap).
     """
     obs = np.asarray(observed, bool)
     out = np.array(img_rgb, copy=True)
     dirs = chase_ray_dirs(chase)
-    open_top = np.cumsum(obs, axis=0) == 0
-    mask = ~obs & ((dirs[..., 2] >= 0.0) | open_top)
+    u = np.array([0.0, 0.0, 1.0]) if up is None else np.asarray(up, np.float64).reshape(3)
+    u = u / np.linalg.norm(u)
+    mask = ~obs & ((dirs @ u) >= 0.0)
     if mask.any():
         out[mask] = model.colors(dirs[mask])
     return out, mask
@@ -789,7 +807,7 @@ def memory_render_footprint(foot, voxel_m: float = MEMORY_VOXEL_M) -> np.ndarray
 
 
 def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray,
-                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M) -> SplatRender:
+                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M, renderer=None) -> SplatRender:
     """Splat memory points (already in the chase's frame) only near pixels nothing observes.
 
     Each point is splatted with at least ``MEMORY_FOOT_VOXEL_FACTOR * voxel_m`` so the one-point-per-voxel
@@ -797,6 +815,9 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
 
     ``label`` of the result is the age in milliseconds. Memory far from any unobserved pixel is not
     rendered at all (it could not be used), which bounds the splat count at full memory density.
+
+    rv-splats ``renderer`` (default None = ``render_splats``, square tiles): ``f(pts, cols, foot, chase, labels=)`` -> SplatRender, e.g.
+    ``rv_far_depth.render_round_splats`` so the memory layer is drawn with the same round splats as the live points.
     """
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     h, w = int(chase.height), int(chase.width)
@@ -814,8 +835,8 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
     ui, vi = np.where(ok, u, 0).astype(np.int64), np.where(ok, v, 0).astype(np.int64)
     sel = np.nonzero(ok & near[vi, ui])[0]
     labels = np.rint(np.asarray(age_s, np.float64).reshape(-1)[sel] * 1000.0).astype(np.int32)
-    return render_splats(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel],
-                         memory_render_footprint(foot, voxel_m)[sel], chase, labels=labels)
+    return (render_splats if renderer is None else renderer)(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel],
+                                                             memory_render_footprint(foot, voxel_m)[sel], chase, labels=labels)
 
 
 def fill_unobserved(img_rgb: np.ndarray, observed: np.ndarray, layer: SplatRender):
@@ -827,12 +848,12 @@ def fill_unobserved(img_rgb: np.ndarray, observed: np.ndarray, layer: SplatRende
 
 
 def shadow_fill(img_rgb: np.ndarray, taken: np.ndarray, chase: CameraPose, ground_rgb,
-                radius_m: float = SHADOW_RADIUS_M, ground_z: float = 0.0, darken: float = SHADOW_DARKEN):
+                radius_m: float = SHADOW_RADIUS_M, ground_z: float = 0.0, darken: float = SHADOW_DARKEN, blockers=None):
     """Soft road-coloured shadow where no frame ever saw the ground near the ego: ``(image, mask)``.
 
     Only pixels not ``taken`` by any layer whose ray hits the ground plane within ``radius_m`` of the
     ego are touched, darkened and feathered toward the radius. It states "not observed", it invents no
-    detail.
+    detail. rv-splats: a pixel with a ``blockers`` pixel (default ``taken``) below it in its column is left alone.
     """
     tk = np.asarray(taken, bool)
     out = np.array(img_rgb, copy=True)
@@ -844,6 +865,11 @@ def shadow_fill(img_rgb: np.ndarray, taken: np.ndarray, chase: CameraPose, groun
         alpha = np.clip((radius_m - r) / (0.4 * radius_m), 0.0, 1.0)
     alpha = np.where(np.isfinite(alpha), alpha, 0.0)
     mask = ~tk & (alpha >= SHADOW_MIN_ALPHA)
+    # rv-splats: a gap with drawn geometry below it in its column (default: any taken pixel; the preview passes the elevated drawn
+    # pixels) is the area that geometry hides, e.g. the road behind a lead car: it stays the honest gap, never a ground shade
+    bl = tk if blockers is None else np.asarray(blockers, bool)
+    below = np.cumsum(bl[::-1], axis=0)[::-1] - bl.astype(np.int64)  # drawn blockers strictly below, per column
+    mask &= below == 0
     if mask.any():
         col = np.asarray(ground_rgb, np.float64) * float(darken)
         a = alpha[mask][:, None]

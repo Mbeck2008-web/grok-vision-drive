@@ -25,6 +25,7 @@ placeholder until a depth head is exported (docs/specs/reality_view_3dgs.md step
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import resource
@@ -42,6 +43,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m  # noqa: E402
+from python.viz import rv_far_depth as RFD  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
     FAR_CHASE_FOV_V_DEG,
@@ -56,6 +58,7 @@ RIG = F.RV_FAR_RIG
 STYLE = "photo"
 RIBBON_HORIZON_S = 10.0
 MAX_STALE_S = 3.0
+MAX_CAP_AGE_S = 2.0  # rv-splats (cap_pose only): a frame captured more than this long before the tick is dropped (not drawn torn)
 VEHICLE_CLASSES = ("CAR", "TRUCK", "TRUCK_TRAILERS")
 NOSE_Y_M = 2.4
 STRIDE = 1  # every pixel; a stride would drop pixels while the budget below is unused
@@ -84,8 +87,12 @@ def ego_rot(d, u) -> np.ndarray:
 
 
 class Clip:
-    def __init__(self, clip: Path):
+    def __init__(self, clip: Path, far_at_cap: bool = False):
         self.dir = Path(clip)
+        # opt-in (--far-at-cap): a NON-sky pixel at the sensor's no-return value is drawn at the sensor far range
+        # (rv_far_depth.depth_cap_m) instead of being dropped; default OFF = output identical to main
+        self.far_at_cap = bool(far_at_cap)
+        self.splat_px = None  # rv-splats: --splat-px (far path only): round splats of this minimum diameter instead of dots / rectangles
         clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
         if [r["i"] for r in self.rows] != list(range(len(self.rows))):
@@ -104,6 +111,16 @@ class Clip:
                 if c in (r.get("cams") or {}) and f"{c}_depth" in r["cams"]:
                     self.avail[c].append(r["i"])
         self.sem = sem_ids(clip)
+        # rv-splats: a ``cap_how == "repeat"`` frame (repeaters, rear) stored at row j was captured 0.5 - 1.3 s BEFORE row j; its pixels are old but
+        # row j's ego pose was used for them. With cap_pose the frame is unprojected with the pose interpolated at row j's time minus its lag
+        # behind the front cams of that row (see cap_lag_s).
+        self.dirs = np.array([r["ego"]["dir"] for r in self.rows], np.float64)
+        self.ups = np.array([r["ego"]["up"] for r in self.rows], np.float64)
+        try:
+            self.pcs = np.array([0.5 * (r["ego"]["pc_before"] + r["ego"]["pc_after"]) for r in self.rows], np.float64)
+        except (KeyError, TypeError):
+            self.pcs = None
+        self.cap_pose = bool(far_at_cap) and self.pcs is not None and bool((np.diff(self.pcs) > 0).all())
 
     # origin frame of tick i <-> world
     def to_world(self, pts, i):
@@ -111,6 +128,39 @@ class Clip:
 
     def to_origin(self, pts, i):
         return (pts - self.pos[i]) @ self.rot[i].T + self.ref
+
+    def cap_lag_s(self, cid: str, j: int):
+        """How much older the frame stored at row j is than the front cams stored in the same row (``cap_est`` difference), or None.
+        0 for a frame captured with them; 0.5 - 0.9 s for a ``cap_how == "repeat"`` frame (repeaters, rear). Only this DIFFERENCE is used:
+        ``cap_est`` is on the perf clock and sits a variable 0.1 - 0.25 s before the row's pose time, so putting a frame at its raw
+        ``cap_est`` mis-places even the frames captured with the front cams (measured: pillarR-wide seam 1 % -> 6 % at c017 t240)."""
+        rows = self.rows[j].get("cams", {})
+        e = rows.get(cid)
+        ref = next((rows[c] for c in ("main", "narrow", "wide") if isinstance(rows.get(c), dict) and isinstance(rows[c].get("cap_est"), (int, float))), None)
+        if not isinstance(e, dict) or ref is None or not isinstance(e.get("cap_est"), (int, float)):
+            return None
+        lag = float(ref["cap_est"]) - float(e["cap_est"])
+        return lag if np.isfinite(lag) else None
+
+    def pose_at_pc(self, pc: float):
+        """Ego (rot, pos) interpolated at pose-clock time ``pc`` (ego pc_before / pc_after mean; clamped to the recording)."""
+        t = self.pcs
+        k = int(np.clip(np.searchsorted(t, pc) - 1, 0, len(t) - 2))
+        a = float(np.clip((pc - t[k]) / (t[k + 1] - t[k]), 0.0, 1.0))
+        d = (1 - a) * self.dirs[k] + a * self.dirs[k + 1]
+        u = (1 - a) * self.ups[k] + a * self.ups[k + 1]
+        return ego_rot(d, u), (1 - a) * self.pos[k] + a * self.pos[k + 1]
+
+    def cam_pose(self, cid: str, j: int):
+        """Ego (rot, pos) at which the frame stored at row j was captured: row j's pose minus the frame's lag behind the front cams
+        (``cap_pose`` only; otherwise, or without cap_est, row j's pose)."""
+        lag = self.cap_lag_s(cid, j) if self.cap_pose else None
+        return (self.rot[j], self.pos[j]) if lag is None else self.pose_at_pc(float(self.pcs[j]) - lag)
+
+    def cap_age_s(self, cid: str, i: int, j: int) -> float | None:
+        """Age of the frame stored at row j at tick i (pose clock), or None."""
+        lag = self.cap_lag_s(cid, j) if self.cap_pose else None
+        return None if lag is None else float(self.pcs[i] - self.pcs[j]) + lag
 
     def source_pose(self, cid: str) -> CameraPose:
         c = self.cams[cid]
@@ -159,7 +209,7 @@ SKY_SAMPLE_STEP = 3  # every 3rd pixel in x and y is enough to colour a smooth s
 
 def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
            budget: int | None = None, cache: dict | None = None, sky_out: list | None = None,
-           stats: dict | None = None):
+           stats: dict | None = None, nbr_out: list | None = None):
     """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks}).
 
     ``cache`` receives ``{cam: (frame tick, RGB, planar depth m)}`` for re-texturing; ``sky_out`` receives
@@ -181,13 +231,22 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
         if bgr is None or dcm is None or sem is None:
             continue
         depth = F.recorded_depth_to_m(dcm, clip.cams[cid]["far_m"])
+        if clip.far_at_cap:
+            cam_far = clip.cams[cid]["far_m"]
+            no_return = (dcm >= min(65535, int(round(float(cam_far) * 100.0)))) & (dcm > 0)
+            depth, _ = RFD.far_to_cap(depth, no_return, sem == sky, RFD.depth_cap_m(cam_far),
+                                      RFD.ground_range_cap(clip.source_pose(cid)))
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         keep = sem != sky
         if mask_mode == "road":
             keep &= np.isin(sem, list(road))
         cam = clip.source_pose(cid)
         view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, keep_mask=keep, stride=stride, labels=sem)
-        tf = None if j == i else F.stale_transform(clip.rot[i], clip.pos[i], clip.rot[j], clip.pos[j], clip.ref)
+        age = clip.cap_age_s(cid, i, j)
+        if age is not None and age > MAX_CAP_AGE_S:
+            continue  # rv-splats: too old to place by its capture-time pose: dropped, never drawn torn
+        rj, pj = clip.cam_pose(cid, j)
+        tf = None if (j == i and not clip.cap_pose) else F.stale_transform(clip.rot[i], clip.pos[i], rj, pj, clip.ref)
         items.append((cid, view, tf))
         used[cid] = int(i - j)
         if cache is not None:
@@ -201,7 +260,12 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
             pick = grid & ((sem == sky) | ~np.isfinite(depth))
             if pick.any():
                 sky_out.append((_sky_rays(cam, pick, tf), rgb[pick]))
-    return F.merge_cameras(items, POINT_BUDGET if budget is None else int(budget)), used
+    cloud = F.merge_cameras(items, POINT_BUDGET if budget is None else int(budget))
+    if nbr_out is not None and clip.far_at_cap and (POINT_BUDGET if budget is None else budget) is None and cloud.pts.shape[0]:
+        nb = RFD.merged_neighbours(items)  # v5: source-grid neighbours of the merged cloud (only when nothing was thinned)
+        if nb.shape[0] == cloud.pts.shape[0]:
+            nbr_out.append(nb)
+    return cloud, used
 
 
 def small_hole_fill(rgb: np.ndarray, obs: np.ndarray, k: int = HOLE_FILL_PX):
@@ -269,7 +333,11 @@ def _retex_sample(clip, i, p_i, cache, best, col, src) -> None:
             continue
         j, rgb, sd = cache[cid]
         cam = clip.source_pose(cid)
-        pj = clip.to_origin(pw, j) if j != i else p_i
+        if clip.cap_pose:
+            rj, pos_j = clip.cam_pose(cid, j)
+            pj = (pw - pos_j) @ rj.T + clip.ref
+        else:
+            pj = clip.to_origin(pw, j) if j != i else p_i
         c = (pj - np.asarray(cam.pos)) @ cam.rotation_matrix().T
         zc = c[:, 2]
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -436,9 +504,14 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     cache = {} if enh is not None and enh.retex else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
-    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)
+    nbr_out: list = []
+    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out)
     pts = cloud.pts
-    sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+    if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
+        sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, neighbours=nbr_out[0] if nbr_out else None,
+                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px}))
+    else:
+        sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()
     h, w = sc.observed.shape
     layers: dict = {}
@@ -458,7 +531,9 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         if enh.memory is not None and len(enh.memory) > 0:
             pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
-            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
+            mem_r = None if clip.splat_px is None else functools.partial(RFD.render_round_splats, size_px=clip.splat_px)  # same round splats as the live points
+            # merge #344 v7 + #351: the far path fades its memory layer (render_memory_far, occluder_alpha) AND draws it with the round splats (renderer=)
+            layer = (RFD.render_memory_far if clip.far_at_cap else F.render_memory)(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, renderer=mem_r)
             img, mem = F.fill_unobserved(img, taken, layer)
             ages = layer.label[mem].astype(np.float64) / 1000.0
         taken = taken | mem
@@ -471,13 +546,14 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             else:
                 model = F.SkyModel.from_samples(np.empty((0, 3)), np.empty((0, 3), np.uint8))
             sky_source = model.source
-            img, skym = F.sky_fill(img, taken, chase, model)
+            img, skym = F.sky_fill(img, taken, chase, model, up=clip.rot[i][:, 2])  # world up in the ego frame (ego pitch / roll)
         taken = taken | skym
         shm = np.zeros_like(obs)
         if enh.shadow:
             g = obs & (sc.height_m < 0.3) & (sc.depth_m > 0) & (sc.depth_m < 40.0)
             ground = np.median(sc.rgb[g], axis=0) if g.sum() > 20 else np.array([70, 70, 72])
-            img, shm = F.shadow_fill(img, taken, chase, ground)
+            img, shm = F.shadow_fill(img, taken, chase, ground,
+                                     blockers=obs & (sc.height_m >= RFD.ELEV_GROUND_Z_M))  # never the area a car / wall hides
         layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "shadow": shm}
         enh.last = layers
         update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames
@@ -594,6 +670,11 @@ def parse_args(argv=None):
     ap.add_argument("--no-memory", action="store_true", help="skip the world-anchored memory fill")
     ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
     ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
+    ap.add_argument("--far-at-cap", action="store_true",
+                    help="draw non-sky pixels at the sensor's no-return value at the sensor far range (rv_far_depth); default off")
+    ap.add_argument("--splat-px", type=float, default=None,
+                    help="with --far-at-cap: draw points (and the memory layer) as round soft splats of at least this diameter in px "
+                         "(default off = dots / rectangles / square memory tiles; 0 = off; opt-in: stripes the t160 hillside, no gap rects / bridge)")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -697,9 +778,18 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
     return s
 
 
+def splat_px_from_args(a):
+    """--splat-px (far path only): None = dots (default: the round splats skip #344's gap rects + disocclusion bridge and stripe the
+    t160 hillside, stripe_frac 0.093 vs 0.007), N > 0 = round splats of at least N px, 0 = dots."""
+    return float(a.splat_px) if a.far_at_cap and a.splat_px is not None and a.splat_px > 0 else None
+
+
 def main(argv=None) -> None:
     a = parse_args(argv)
-    clip = Clip(Path(a.clip))
+    clip = Clip(Path(a.clip), far_at_cap=a.far_at_cap)
+    if a.splat_px is not None and not a.far_at_cap:
+        raise SystemExit("--splat-px needs --far-at-cap")
+    clip.splat_px = splat_px_from_args(a)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)
@@ -764,7 +854,7 @@ def main(argv=None) -> None:
     (out / "metrics.json").write_text(json.dumps({
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
-        "width": a.width, "height": a.height, "legacy": bool(a.legacy),
+        "width": a.width, "height": a.height, "legacy": bool(a.legacy), "far_at_cap": bool(a.far_at_cap),
         "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
                                             "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),

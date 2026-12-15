@@ -3,7 +3,7 @@
 
 Each arm is an rv_far_view.py file loaded as its own module (same process, same inputs). Per tick: one untimed warm-up
 call per arm, then --reps repetitions in ABBA order (rep r even: A then B, odd: B then A). Every call runs with the arm's
-RENDER_STAGE_TIMERS set to {} when the arm has it (total wall time is the outer perf_counter either way) and is hashed
+stage timers on when it has them (RENDER_STAGE_TIMERS dict or RENDER_STAGE_TIMER hook) (total wall time is the outer perf_counter either way) and is hashed
 field by field (sha256 of dtype + shape + bytes of rgb, depth_m, observed, label, height_m and point_count).
 loadavg is read before and after every repetition. Output: one JSON per run (--out), nothing is overwritten.
 
@@ -51,15 +51,23 @@ def hashes(sc) -> dict:
 
 
 def call(mod, z, cam) -> tuple[float, dict | None, dict]:
-    has = hasattr(mod, "RENDER_STAGE_TIMERS")
-    if has:
+    """One timed call; stage timers on when the arm has them (dict RENDER_STAGE_TIMERS of 39f9235, or the callable
+    RENDER_STAGE_TIMER hook of the final head), restored to off after the call."""
+    from python.viz.rv_stage_timer import StageTimer
+    kind = "dict" if hasattr(mod, "RENDER_STAGE_TIMERS") else "hook" if hasattr(mod, "RENDER_STAGE_TIMER") else None
+    st_obj = StageTimer() if kind == "hook" else None
+    if kind == "dict":
         mod.RENDER_STAGE_TIMERS = {}
+    elif kind == "hook":
+        mod.RENDER_STAGE_TIMER = st_obj
     t0 = time.perf_counter()
     sc = mod.render_splats(z["pts"], z["cols"], z["foot"], cam, labels=z["labels"])
     dt = time.perf_counter() - t0
-    st = dict(mod.RENDER_STAGE_TIMERS) if has else None
-    if has:
+    st = dict(mod.RENDER_STAGE_TIMERS) if kind == "dict" else dict(st_obj.stages) if kind == "hook" else None
+    if kind == "dict":
         mod.RENDER_STAGE_TIMERS = None
+    elif kind == "hook":
+        mod.RENDER_STAGE_TIMER = None
     return dt, st, hashes(sc)
 
 

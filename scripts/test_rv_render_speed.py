@@ -12,7 +12,7 @@ S1  byte identity: every SplatRender field (rgb, depth_m, observed, label, point
     NaN / inf points and footprints, labels None, empty, nothing on screen, max_radius_px 0 and 1, tiny canvases.
 S2  real inputs (optional): the dumped clip015 render-stage inputs in $RV_RENDER_SPEED_INPUTS (main / pillarL held out,
     #369 c0f7f8b densified clouds) -> byte identity as S1; SKIP-CHECK when the directory is absent (CI).
-S3  stage timers: rv_far_view.RENDER_STAGE_TIMERS is None by default; None -> no stage recorded; a dict -> the stages
+S3  stage timers: rv_far_view.RENDER_STAGE_TIMER is None by default; None -> no stage recorded; a StageTimer -> the stages
     alloc, project, rank, splat, resolve, write are accumulated (seconds >= 0) and the output is byte-identical either way.
 S4  render report: rv_far_preview.render_tick puts the per-stage seconds in metrics["render_stage_s"] only when timers are
     on (absent by default), and the image is identical with and without timers.
@@ -203,27 +203,29 @@ def check_real_inputs() -> str:
 
 
 def check_stage_timers() -> None:
-    assert hasattr(F, "RENDER_STAGE_TIMERS"), "S3 rv_far_view.RENDER_STAGE_TIMERS missing (no per-stage timers)"
-    assert F.RENDER_STAGE_TIMERS is None, "S3 timers must be OFF by default"
+    assert hasattr(F, "RENDER_STAGE_TIMER"), "S3 rv_far_view.RENDER_STAGE_TIMER missing (no per-stage timers)"
+    assert F.RENDER_STAGE_TIMER is None, "S3 timers must be OFF by default"
+    from python.viz.rv_stage_timer import StageTimer
     rng = np.random.default_rng(7)
     c = cam()
     pts, cols, foot, labels = scene(rng, 3000, c, bad=True)
     off = F.render_splats(pts, cols, foot, c, labels=labels)
+    st = StageTimer()
     try:
-        F.RENDER_STAGE_TIMERS = {}
+        F.RENDER_STAGE_TIMER = st
         on = F.render_splats(pts, cols, foot, c, labels=labels)
-        tm = dict(F.RENDER_STAGE_TIMERS)
+        tm = dict(st.stages)
         _ = F.render_splats(pts, cols, foot, c, labels=labels)
-        tm2 = dict(F.RENDER_STAGE_TIMERS)
+        tm2 = dict(st.stages)
     finally:
-        F.RENDER_STAGE_TIMERS = None
+        F.RENDER_STAGE_TIMER = None
     assert set(tm) == STAGES, f"S3 stages {sorted(tm)} != {sorted(STAGES)}"
     assert all(v >= 0.0 for v in tm.values()) and sum(tm.values()) > 0.0, tm
     assert all(tm2[k] >= tm[k] for k in STAGES), "S3 timers accumulate over calls"
     assert not same(off, on), "S3 output changed with timers on"
     assert not same(off, _reference_render_splats(pts, cols, foot, c, labels=labels)), "S3 output != reference"
     again = F.render_splats(pts, cols, foot, c, labels=labels)
-    assert F.RENDER_STAGE_TIMERS is None and not same(off, again)
+    assert F.RENDER_STAGE_TIMER is None and not same(off, again)
 
 
 def check_render_report() -> str:
@@ -240,11 +242,12 @@ def check_render_report() -> str:
         chase = P.make_chase(320, 180)
         img0, m0 = P.render_tick(clip, 3, chase, None, "all", road, "green", 10.0)
         assert "render_stage_s" not in m0, "S4 render_stage_s must be absent when timers are off"
-        F.RENDER_STAGE_TIMERS = {}
+        from python.viz.rv_stage_timer import StageTimer
+        F.RENDER_STAGE_TIMER = StageTimer()
         try:
             img1, m1 = P.render_tick(clip, 3, chase, None, "all", road, "green", 10.0)
         finally:
-            F.RENDER_STAGE_TIMERS = None
+            F.RENDER_STAGE_TIMER = None
         st = m1.get("render_stage_s")
         assert isinstance(st, dict) and set(st) == STAGES and all(v >= 0.0 for v in st.values()), f"S4 render report stages: {st}"
         assert img0.tobytes() == img1.tobytes(), "S4 image changed with timers on"

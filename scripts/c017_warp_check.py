@@ -176,7 +176,7 @@ def judge(clip_dir: Path, summary: Path | None, repo: Path = ROOT) -> tuple[int,
         info.update(gate_info)
     if ratio is not None:
         info["supplied_ratio_unverified"] = ratio
-        why.append(f"ratio not re-measured: the supplied median {ratio} is UNVERIFIED (limit <= {WARP_AC}); a verdict needs an independent re-measure from the raw "
+        why.append(f"ratio not re-measured: the supplied value {ratio} is UNVERIFIED (limit <= {WARP_AC}); a verdict needs an independent re-measure from the raw "
                    "IQU45 frames with the pinned eval tool (gvd/rv-diff-temporal, #364), which this script does not reimplement")
     return NOT_JUDGED, why, info
 

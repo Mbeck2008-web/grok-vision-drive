@@ -196,10 +196,10 @@ def main() -> int:
         judged(good, s(0.2, sim_stamp_module_sha256="0" * 64), "module")
         judged(good, s(0.2, usable_share=0.2), "usable_share")
         judged(good, s(0.2, wv_n_pairs_ratio=41), "pair_ratios")
-        judged(good, s(0.2, wv_median_ratio_warped_over_unwarped=0.3), "median")
+        judged(good, s(0.2, wv_median_ratio_warped_over_unwarped=0.3), "median of pair_ratios")
         for bad, word in ((-1.0, "not > 0"), (0.0, "not > 0"), (float("nan"), "not finite"), (float("inf"), "not finite")):
             judged(good, s(bad), word)
-        judged(good, s(0.2, wv_pair_ratios=[0.2] * 39 + [-0.1], wv_median_ratio_warped_over_unwarped=0.2), "ratio")
+        judged(good, s(0.2, wv_pair_ratios=[0.2] * 39 + [-0.1], wv_median_ratio_warped_over_unwarped=0.2), "finite ratios")
         # a clip edited after the summary was made no longer matches it
         edited = _clip(td / "edited", _stamped_rows())
         sm = s(0.2, clip=edited)

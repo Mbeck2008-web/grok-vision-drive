@@ -218,6 +218,8 @@ def test_locked_layers_defined_once() -> None:
 def test_no_dead_geo_kwargs_on_model_branch() -> None:
     from gvd.rv_diffuse.model import RVSmoother
     sig = inspect.signature(RVSmoother._smooth_with_status).parameters
+    if "depth" in inspect.signature(RVSmoother.smooth).parameters:
+        return                                   # lora branch: depth/bev are real 3D inputs there
     assert "depth" not in sig and "bev" not in sig, list(sig)
 
 

@@ -6,7 +6,7 @@
   3 memory 4 sky 5 shadow) and mem_valid. Tracer's builder writes valid as binary 0/1 (= drawn:
   observed|hole|memory|sky) plus layer, so the smoother's tri-state mask comes from layer when it is
   present: VALID = observed, MEMORY = memory, UNKNOWN = everything else (see tri_from_pair).
-* 3D conditioning keys (optional, CHANGE 7:52): depth (HxW float32, metres from the fused render; <= 0 or
+* 3D conditioning keys (optional, CHANGE 7:52): depth (HxW float32, planar camera z in metres from the fused render; <= 0 or
   non-finite = no point) and bev (HxWx4 float32, BEV height + RGB resampled to the render grid; NaN height =
   unknown), see gvd.rv_diffuse.geometry. Tracer's pairs (split v1/v2) do NOT carry them: the fused-render depth
   and the BEV map are not saved by the pair builder yet, so real pairs train with zero 3D planes until the 3D

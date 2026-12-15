@@ -4,7 +4,9 @@ Review / Reality-View only: nothing here (or anywhere in gvd.rv_diffuse) is a dr
 
 Inputs (both optional; missing -> its planes are all zero, which the zero-init conv_in channels turn into an
 exact no-op, at init and after training, because those channels carry no bias):
-  depth: HxW float32, metres along the ray from the fused multi-camera render. Invalid = non-finite or <= 0
+  depth: HxW float32, planar camera z in metres (distance along the camera optical axis, NOT the
+         Euclidean camera-to-point distance) from the fused multi-camera render, the same quantity as SplatRender.depth_m
+         (rv_far_view.render_splats) and Tracer's #370 cond cache (GVD depth-convention ruling). Invalid = non-finite or <= 0
          (no fused point behind that px; typically the holes).
   bev:   HxWx4 float32 = the BEV height/colour map already resampled to the render grid (see sample_bev):
          [..., 0] height in metres relative to the ego ground plane (NaN = BEV cell unknown), [..., 1:4] RGB 0..255.

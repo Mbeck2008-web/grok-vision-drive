@@ -302,6 +302,9 @@ def unproject_labels(view: SourceFrame) -> np.ndarray:
     return np.asarray(view.labels)[valid]
 
 
+_SPLAT_CHUNK_ENTRIES = 1 << 21  # max splat-pixel candidates built at once in render_splats (~2M x ~70 B = ~150 MB)
+
+
 def render_splats(
     pts: np.ndarray,
     cols: np.ndarray,
@@ -345,32 +348,43 @@ def render_splats(
         return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0, out_hgt)
     size = chase.fy * foot[idx] / zc
     rad = np.clip(np.floor(size * 0.5 + 0.25), 0, int(max_radius_px)).astype(np.int64)
-    ys_l, xs_l, zs_l, src_l = [], [], [], []
+    # Nearest wins; ties go to the larger source index (what the former global lexsort + last-write did). The candidate list used to be built for
+    # ALL splats at once (4 int64 arrays x sum((2r+1)^2) entries: 2-4 GB when the camera sits near a wall). It is now built in chunks of at most
+    # _SPLAT_CHUNK_ENTRIES candidates; a candidate is written only if it beats the pixel's best so far, so the image is bit-identical.
+    cols_u8 = np.asarray(cols, np.uint8).reshape(-1, 3)
+    lab_flat = None if out_lab is None else np.asarray(labels).reshape(-1)
+    best_z = np.full((h, w), np.inf, np.float64)
+    best_s = np.full((h, w), -1, np.int64)
     for r in np.unique(rad):
-        sel = np.nonzero(rad == r)[0]
+        sel_all = np.nonzero(rad == r)[0]
         offs = np.arange(-r, r + 1, dtype=np.int64)
         dy, dx = np.meshgrid(offs, offs, indexing="ij")
         dy = dy.reshape(-1)
         dx = dx.reshape(-1)
-        ys_l.append((v[sel, None] + dy[None, :]).reshape(-1))
-        xs_l.append((u[sel, None] + dx[None, :]).reshape(-1))
-        zs_l.append(np.repeat(zc[sel], dy.size))
-        src_l.append(np.repeat(sel, dy.size))
-    ys = np.concatenate(ys_l)
-    xs = np.concatenate(xs_l)
-    zs = np.concatenate(zs_l)
-    src = np.concatenate(src_l)
-    keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
-    ys, xs, zs, src = ys[keep], xs[keep], zs[keep], src[keep]
-    order = np.lexsort((src, -zs))  # farthest first, nearest written last
-    ys, xs, zs, src = ys[order], xs[order], zs[order], src[order]
-    ci = idx[src]
-    out_rgb[ys, xs] = np.asarray(cols, np.uint8).reshape(-1, 3)[ci]
-    out_depth[ys, xs] = zs.astype(np.float32)
-    out_obs[ys, xs] = True
-    if out_lab is not None:
-        out_lab[ys, xs] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
-    out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
+        step = max(1, int(_SPLAT_CHUNK_ENTRIES) // dy.size)
+        for a0 in range(0, sel_all.size, step):
+            sel = sel_all[a0:a0 + step]
+            ys = (v[sel, None] + dy[None, :]).reshape(-1)
+            xs = (u[sel, None] + dx[None, :]).reshape(-1)
+            zs = np.repeat(zc[sel], dy.size)
+            src = np.repeat(sel, dy.size)
+            keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+            ys, xs, zs, src = ys[keep], xs[keep], zs[keep], src[keep]
+            win = (zs < best_z[ys, xs]) | ((zs == best_z[ys, xs]) & (src > best_s[ys, xs]))
+            ys, xs, zs, src = ys[win], xs[win], zs[win], src[win]
+            if ys.size == 0:
+                continue
+            order = np.lexsort((src, -zs))  # farthest first, nearest written last
+            ys, xs, zs, src = ys[order], xs[order], zs[order], src[order]
+            ci = idx[src]
+            out_rgb[ys, xs] = cols_u8[ci]
+            out_depth[ys, xs] = zs.astype(np.float32)
+            out_obs[ys, xs] = True
+            if out_lab is not None:
+                out_lab[ys, xs] = lab_flat[ci].astype(np.int32)
+            out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
+            best_z[ys, xs] = zs
+            best_s[ys, xs] = src
     return SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size), out_hgt)
 
 

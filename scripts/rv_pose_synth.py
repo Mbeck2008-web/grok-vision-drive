@@ -49,7 +49,7 @@ def make_rows(n: int, sim_dt: float = 0.1, seed: int = WALL_SEED, speed: float =
     return rows
 
 
-def render(cam: str, s: float, ref, speed: float = SPEED_MPS):
+def render(cam: str, s: float, ref, speed: float = SPEED_MPS, phase=(0.0, 0.0, 0.0)):
     """(uint8-range float image HxWx3, planar depth HxW m) of camera cam with the ego at sim time s."""
     from python.viz import rv_pose_time as PT
     pos, d, up = pose_fn(s, speed)
@@ -68,11 +68,12 @@ def render(cam: str, s: float, ref, speed: float = SPEED_MPS):
     t = np.where(ok, -org[2] / np.where(ok, ray[..., 2], -1.0), np.nan)
     hit = org + t[..., None] * ray
     x, y = hit[..., 0], hit[..., 1]
-    img = np.stack([128 + 50 * np.sin(0.9 * x + 0.35 * y) + 35 * np.sin(1.7 * x - 0.8 * y + 1.0) + 25 * np.sin(0.45 * y + 2.0 * x * 0.3 + p) for p in (0.0, 1.0, 2.0)], -1)
+    img = np.stack([128 + 50 * np.sin(0.9 * x + 0.35 * y) + 35 * np.sin(1.7 * x - 0.8 * y + 1.0) + 25 * np.sin(0.45 * y + 2.0 * x * 0.3 + p + ph) for p, ph in zip((0.0, 1.0, 2.0), phase)], -1)
     return np.where(ok[..., None], img, 0.0), np.where(ok, t, np.nan)
 
 
 def write_clip(out: Path, lags: dict[str, float], n_rows: int = 46, seed: int = WALL_SEED, speed: float = SPEED_MPS) -> list[dict]:
+    # prereg 12.2: a non-default seed also shifts the three texture phases (drawn from its own rng); the default seed keeps the phases exactly as before
     """Write the clip (frames of every camera in FRAMED, every row). lags: cam -> injected lag in s (missing = 0)."""
     import cv2
     import rv_far_preview as P
@@ -85,11 +86,12 @@ def write_clip(out: Path, lags: dict[str, float], n_rows: int = 46, seed: int = 
     (out / "sem_classes.json").write_text(json.dumps({"classes": {"0": "unknown", "21": "SKY"}}))
     rows = make_rows(n_rows, seed=seed, speed=speed)
     (out / "state.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    phase = (0.0, 0.0, 0.0) if seed == WALL_SEED else tuple(float(x) for x in np.random.default_rng(seed).uniform(0.0, 2.0 * math.pi, 3))
     ref = np.asarray(P.Clip(out).ref, float)  # the vehicle-origin node the loader derives; render with the same one
     for r in rows:
         j, s = r["i"], r["ego"]["sim_t"]
         for cid in FRAMED:
-            img, dep = render(cid, s - float(lags.get(cid, 0.0)), ref, speed)
+            img, dep = render(cid, s - float(lags.get(cid, 0.0)), ref, speed, phase)
             for kind, arr in (("", np.clip(img, 0, 255).astype(np.uint8)), ("_depth", np.where(np.isfinite(dep), np.clip(dep * 100.0, 0, 29999), 30000).astype(np.uint16))):
                 rel = f"raw/{cid}{kind}/000/{j:06d}.png"
                 (out / rel).parent.mkdir(parents=True, exist_ok=True)

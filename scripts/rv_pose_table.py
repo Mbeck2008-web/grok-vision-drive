@@ -63,7 +63,7 @@ def wall_vs_sim_gap(clip: P.Clip, track: PT.PoseTrack) -> dict:
     return out
 
 
-def build_table(clip: P.Clip, gt_depth: Path | None, chains: dict[str, str], *, scale: int = 4, log=print) -> tuple[PT.PoseCorrection, dict]:
+def build_table(clip: P.Clip, gt_depth: Path | None, chains: dict[str, str], *, scale: int = 4, log=print, boot_seed: int = PT.BOOT_SEED) -> tuple[PT.PoseCorrection, dict]:
     track = PT.PoseTrack.from_rows(clip.rows, PT.CS.CLOCK_SIM)
     ref_cam = "main"
     cams: dict[str, PT.CamLag] = {ref_cam: PT.CamLag(0.0, (0.0, 0.0), 0, True, "reference (lag 0 by definition)")}
@@ -100,7 +100,7 @@ def build_table(clip: P.Clip, gt_depth: Path | None, chains: dict[str, str], *, 
             per_frame.append({"row": j, "lag_s": None if fit is None else round(fit[0], 5), "resid": None if fit is None else round(fit[1], 3)})
         frames[cam] = per_frame
         fitted = [x["lag_s"] for x in per_frame if x["lag_s"] is not None]
-        cl = PT.compose_chain(PT.fit_camera_lag(fitted), done[ref], ref)  # the fit is against the reference at ITS corrected pose = already the lag vs main; CI widened by the reference's; 0.04 s bar on the combined width
+        cl = PT.compose_chain(PT.fit_camera_lag(fitted, seed=boot_seed), done[ref], ref)  # the fit is against the reference at ITS corrected pose = already the lag vs main; CI widened by the reference's; 0.04 s bar on the combined width
         cams[cam] = cl
         done[cam] = cl
         log(f"{cam} vs {ref}: rows {len(rows_ok)} fitted {len(fitted)} -> {cl.lag_s:+.4f} s ci {cl.ci_s} identified={cl.identified} ({cl.reason}) {time.time() - t0:.0f}s")

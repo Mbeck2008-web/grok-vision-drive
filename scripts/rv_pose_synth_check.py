@@ -105,11 +105,11 @@ def null_table(kind: str, injected: dict[str, float]) -> PT.PoseCorrection:
     return PT.PoseCorrection({})
 
 
-def measure(clip_dir: Path, injected: dict[str, float], *, log=lambda *_: None, table_kind: str = "built") -> dict:
+def measure(clip_dir: Path, injected: dict[str, float], *, log=lambda *_: None, table_kind: str = "built", boot_seed: int = PT.BOOT_SEED) -> dict:
     """Build the table from the clip on disk (or use a null table, table_kind zero|none) and measure recovery + warp ratios (table poses and row poses)."""
     clip = P.Clip(Path(clip_dir))
     if table_kind == "built":
-        table, _ = T.build_table(clip, None, CHAINS, scale=1, log=log)
+        table, _ = T.build_table(clip, None, CHAINS, scale=1, log=log, boot_seed=boot_seed)
     else:
         table = null_table(table_kind, injected)
     return evaluate(clip, table, injected)
@@ -172,14 +172,15 @@ def judge(lagged: dict, control: dict) -> dict:
             "not_judged": not pre_ok, "all_ok": bool(pre_ok and a_ok and b_ok and c_ok)}
 
 
-def run(workdir: Path, n_rows: int = 46, log=print, table_kind: str = "built", speed: float = S.SPEED_MPS, injected: dict[str, float] | None = None) -> dict:
+def run(workdir: Path, n_rows: int = 46, log=print, table_kind: str = "built", speed: float = S.SPEED_MPS, injected: dict[str, float] | None = None,
+        seed: int = S.WALL_SEED, boot_seed: int = PT.BOOT_SEED) -> dict:
     workdir = Path(workdir)
     injected = dict(INJECTED if injected is None else injected)
-    S.write_clip(workdir / "lagged", injected, n_rows, speed=speed)
-    S.write_clip(workdir / "control", {}, n_rows, speed=speed)
-    lagged = measure(workdir / "lagged", injected, log=log, table_kind=table_kind)
-    control = measure(workdir / "control", {c: 0.0 for c in injected}, log=log, table_kind=table_kind)
-    return {"injected": injected, "speed_mps": speed, "lagged": lagged, "control": control, "judge": judge(lagged, control)}
+    S.write_clip(workdir / "lagged", injected, n_rows, seed=seed, speed=speed)
+    S.write_clip(workdir / "control", {}, n_rows, seed=seed, speed=speed)
+    lagged = measure(workdir / "lagged", injected, log=log, table_kind=table_kind, boot_seed=boot_seed)
+    control = measure(workdir / "control", {c: 0.0 for c in injected}, log=log, table_kind=table_kind, boot_seed=boot_seed)
+    return {"injected": injected, "speed_mps": speed, "seed": seed, "boot_seed": boot_seed, "lagged": lagged, "control": control, "judge": judge(lagged, control)}
 
 
 def main(argv=None) -> int:
@@ -189,9 +190,13 @@ def main(argv=None) -> int:
     ap.add_argument("--n-rows", type=int, default=46)
     ap.add_argument("--speed", type=float, default=S.SPEED_MPS, help="ego speed m/s (preregistered 30; a slower scene must come out NOT JUDGED)")
     ap.add_argument("--table-kind", choices=("built", "zero", "none"), default="built", help="zero / none = a do-nothing table the check must refuse (exit 3)")
+    ap.add_argument("--seed", type=int, default=S.WALL_SEED, help="clip seed (prereg 12.2: a non-default seed also shifts the texture phases)")
+    ap.add_argument("--boot-seed", type=int, default=PT.BOOT_SEED, help="block-bootstrap CI seed")
+    ap.add_argument("--lags", default=None, help="injected lags, e.g. narrow=0.057,wide=0.325,narrowB=0.067 (default: the prereg 11.3 set)")
     a = ap.parse_args(argv)
     work = Path(a.workdir) if a.workdir else Path(tempfile.mkdtemp(prefix="rvpose_synth_"))
-    res = run(work, a.n_rows, table_kind=a.table_kind, speed=a.speed)
+    inj = None if a.lags is None else {k: float(v) for k, v in (x.split("=") for x in a.lags.split(","))}
+    res = run(work, a.n_rows, table_kind=a.table_kind, speed=a.speed, injected=inj, seed=a.seed, boot_seed=a.boot_seed)
     j = res["judge"]
     if a.out:
         Path(a.out).write_text(json.dumps(res, indent=1, sort_keys=True) + "\n")

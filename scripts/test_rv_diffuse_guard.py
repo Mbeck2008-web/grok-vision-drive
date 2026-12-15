@@ -98,7 +98,8 @@ def test_default_smooth_tracer_pair_memory_and_sky_locked() -> None:
     layer = np.full((h, w), 3, np.uint8)                                # mostly memory
     layer[rng.random((h, w)) < 0.08] = 1                                # some observed
     layer[:6, :] = 4                                                    # sky band, drawn by the renderer
-    layer[rng.random((h, w)) < 0.01] = 2                                # true holes
+    layer[rng.random((h, w)) < 0.01] = 2                                # hole fills (drawn by the renderer)
+    layer[rng.random((h, w)) < 0.01] = 5                                # shadow (never drawn = true hole)
     valid = (layer != 0).astype(np.uint8)
     rv = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
     q = validate_pair({"rv": rv, "valid": valid, "target": rv, "layer": layer,
@@ -110,7 +111,7 @@ def test_default_smooth_tracer_pair_memory_and_sky_locked() -> None:
     c = _changed(out, rv, keep)
     assert c == 0.0, f"tracer pair default: {c:.4f} of observed/memory/sky px changed"
     assert (q["tri"][layer == 4] != UNKNOWN).all(), "sky (layer 4) must map to a non-hole state"
-    holes = layer == 2
+    holes = layer == 5
     assert holes.any() and (out[holes] != rv[holes]).any()
 
 

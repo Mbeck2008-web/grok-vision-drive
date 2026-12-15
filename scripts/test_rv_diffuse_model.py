@@ -166,7 +166,8 @@ def test_npz_loader_fixture() -> None:
                  target=np.zeros((1, 6, 3), np.uint8), meta=meta, layer=layer, mem_valid=(layer == 3).astype(np.uint8))
         (q,) = list(iter_pairs(real))
         # sky (layer 4) is drawn by the renderer: locked as non-hole (MEMORY), was UNKNOWN before the guard fix
-        assert q["tri"].tolist() == [[UNKNOWN, VALID, UNKNOWN, MEMORY, MEMORY, UNKNOWN]]
+        # layer 2 (hole fill) is drawn too (pair valid > 0), so non-hole like sky: compatible with #362's drawn lock
+        assert q["tri"].tolist() == [[UNKNOWN, VALID, MEMORY, MEMORY, MEMORY, UNKNOWN]]
         assert q["mem_valid"].tolist() == [[0, 0, 0, 1, 0, 0]]
 
 

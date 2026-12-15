@@ -120,12 +120,12 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
 
         def run1(p):
             # same drawn-pixel lock as the SDXS path (--lock), so --lock is never silently ignored by the baseline
-            return apply_lock(smooth_baseline(p["rv"], p["valid"]), p["rv"], drawn_mask(valid=p["valid"]), lock)
+            return apply_lock(smooth_baseline(p["rv"], p["valid"]), p["rv"], drawn_mask(valid=p["valid"], layer=p.get("layer")), lock)
     else:
         def run1(p):
-            # the smoother only locks the tri-state's VALID px (observed); the pair's drawn mask (valid) is what must not be repainted
-            # (docs/rv_diffuse_lock_prereg.md): composite with rv on it, hard by default
-            return apply_lock(smoother.smooth(p["rv"], p["tri"], steps=steps), p["rv"], drawn_mask(valid=p["valid"]), lock)
+            # the smoother only locks the tri-state's VALID px (observed); the locked px (layers 1,3,4; GVD ruling) are what must not be repainted
+            # (docs/rv_diffuse_lock_prereg.md): composite with rv on them, hard by default
+            return apply_lock(smoother.smooth(p["rv"], p["tri"], steps=steps), p["rv"], drawn_mask(valid=p["valid"], layer=p.get("layer")), lock)
 
     load0 = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
     t0 = time.perf_counter()

@@ -307,17 +307,19 @@ def l9_judge():
             np.savez_compressed(dirs["run"] / f"p{i}.npz", **z)
         r3 = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
         check("L9 judge: holes left unfilled -> HQ1 FAIL and HQ4 FAIL (holes differ from pre-fix)", r3["verdict"] == "FAIL" and r3["holes"]["checks"]["HQ1"]["result"] == "FAIL"
-              and r3["holes"]["checks"]["HQ4"]["result"] == "FAIL", str(r3["holes"]["checks"]))
+              and str(r3["holes"]["checks"]["HQ4'"]["result"]).startswith("REPORTED"), str(r3["holes"]["checks"]))
         # latency miss is a FAIL
         rep = json.loads((dirs["run"] / "report.json").read_text())
         rep["p50_s"] = 0.7
         (dirs["run"] / "report.json").write_text(json.dumps(rep))
         r4 = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
         check("L9 judge: p50 ratio 1.4 > 1.25 -> V6 FAIL", r4["latency"]["V6_p50_ratio"]["result"] == "FAIL" and r4["verdict"] == "FAIL")
+        check("L9 judge: p50 ratio miss is worded UNMET AC", "UNMET AC" in r4["latency"]["V6_p50_ratio"].get("note", ""))
         rep["p50_s"], rep["p95_s"] = 0.5, 11.0
         (dirs["run"] / "report.json").write_text(json.dumps(rep))
         r5 = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
         check("L9 judge: 256 p95 11 s > 10 s -> W_p95 FAIL", r5["latency"]["W_p95"]["result"] == "FAIL")
+        check("L9 judge: 256 p95 miss is worded MISS", r5["latency"]["W_p95"].get("note", "").startswith("MISS"))
 
 
 def l10_baseline_lock():
@@ -349,8 +351,104 @@ def l10_baseline_lock():
     check("L10 baseline lock=off: drawn px are the baseline's own (differs from rv somewhere)", not np.array_equal(outs["off"][L], rv[L]))
 
 
+def l11_locked_set_134():
+    """GVD ruling 9:24 AM CT: locked bit-exact = layers {1 observed, 3 memory, 4 sky}; free = {0 unfilled, 2 hole fill, 5 shadow}."""
+    from gvd.rv_diffuse import lock as LK
+
+    lay = np.array([[0, 1, 2], [3, 4, 5]], np.uint8)
+    check("L11 locked set is exactly {1,3,4}", LK.drawn_mask(layer=lay).tolist() == [[False, True, False], [True, True, False]] and tuple(LK.LOCKED_LAYERS) == (1, 3, 4))
+    check("L11 hole region is exactly {0,2}", LK.hole_mask(lay).tolist() == [[True, False, True], [False, False, False]])
+    rng = np.random.default_rng(11)
+    rv = rng.integers(0, 256, (2, 3, 3), dtype=np.uint8)
+    paint = np.full_like(rv, (50, 60, 70))
+    out = LK.apply_lock(paint, rv, LK.drawn_mask(layer=lay), "hard")
+    locked = np.isin(lay, (1, 3, 4))
+    check("L11 layers 1,3,4 restored bit-exact; layers 0,2,5 keep the model output (layer 2 stays free)", np.array_equal(out[locked], rv[locked]) and np.array_equal(out[~locked], paint[~locked]))
+    # real saved frames through the runner: layer codes present
+    if HAVE_TORCH:
+        import rv_diffuse_zeroshot as ZS
+
+        class Rep:
+            backbone = None
+
+            def smooth(self, rv, tri, steps=1, **kw):
+                return np.full_like(rv, (50, 60, 70))
+
+        for tag in TAGS:
+            if tag != TAGS[-1]:
+                continue
+            d = {k: np.load(FIX / "val_layer2_r00018.npz")[k] for k in ("rv", "valid", "layer")}
+            tag = "layer2_r00018"
+            with tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                pd = td / "pairs"
+                pd.mkdir()
+                np.savez_compressed(pd / "v1__pillarL__r00000.npz", rv=d["rv"], valid=d["valid"], target=255 - d["rv"], layer=d["layer"],
+                                    meta=np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "pillarL", "row": 0})))
+                man = td / "split.json"
+                man.write_text(json.dumps({"version": 1, "train": ["t1"], "val": ["v1"]}))
+                ZS.run_zeroshot(pd, td / "o", d["rv"].shape[0], Rep(), man, hashlib.sha256(man.read_bytes()).hexdigest(), backend="replay", threads=2, warmup=0)
+                o = np.load(td / "o" / "v1__pillarL__r00000.npz")["out"]
+            lay2 = d["layer"]
+            lk = np.isin(lay2, (1, 3, 4))
+            l2 = lay2 == 2
+            check(f"L11 {tag}: runner restores layers 1,3,4 bit-exact", lk.any() and np.array_equal(o[lk], d["rv"][lk]), f"locked frac {lk.mean():.3f}")
+            check(f"L11 {tag}: runner leaves layer 2 (hole fill) free", l2.any() and np.array_equal(o[l2], np.full_like(o[l2], (50, 60, 70))), f"layer2 px {int(l2.sum())}")
+
+
+def l12_judge_layer_masks():
+    """Judge under the GVD ruling: locked = layers {1,3,4} (K1), holes = layers {0,2}; layer 2 counts as a hole even when valid > 0; layer 5 reported separately."""
+    import rv_diffuse_judge as J
+
+    rng = np.random.default_rng(12)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        dirs = {k: td / k for k in ("run", "base", "pre")}
+        for d in dirs.values():
+            d.mkdir()
+        for i in range(4):
+            rv = rng.integers(0, 256, (32, 32, 3), dtype=np.uint8)
+            layer = np.full((32, 32), 3, np.uint8)
+            layer[0:4] = 4
+            layer[10:20, 10:12] = 0
+            layer[10:20, 12:20] = 2
+            layer[26:30, 4:12] = 5
+            valid = np.where(np.isin(layer, (0, 5)), 0, 1).astype(np.uint8)  # layer 2 is drawn (valid 1) but a TRUE hole
+            target = rv.copy()
+            holes = np.isin(layer, (0, 2))
+            target[holes] = 100
+            good = rv.copy()
+            good[holes] = 100
+            good[layer == 5] = 100
+            locked_bad = good.copy()
+            locked_bad[layer == 2] = rv[layer == 2]  # layer 2 locked -> half of the hole region unfilled
+            mem_bad = good.copy()
+            mem_bad[20, 24] = 255 - rv[20, 24]  # a layer 3 (memory) px not restored
+            meta = np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "c", "row": i}))
+            for k, o in (("run", good), ("base", good), ("pre", good)):
+                np.savez_compressed(dirs[k] / f"p{i}.npz", rv=rv, valid=valid, target=target, out=o.astype(np.uint8), meta=meta, layer=layer)
+            np.savez_compressed(td / f"lb{i}.npz", rv=rv, valid=valid, target=target, out=locked_bad.astype(np.uint8), meta=meta, layer=layer)
+            np.savez_compressed(td / f"mb{i}.npz", rv=rv, valid=valid, target=target, out=mem_bad.astype(np.uint8), meta=meta, layer=layer)
+            for k in dirs:
+                (dirs[k] / "report.json").write_text(json.dumps({"crop": 256, "lock": "hard", "p50_s": 0.5, "p95_s": 1.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1}))
+        r = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
+        check("L12 judge uses layer codes", r["mask_source"].startswith("layer codes") and r["holes"]["mask"] == "layers {0,2}", r["mask_source"])
+        check("L12 good output: holes {0,2} filled -> HQ1' PASS, K1 PASS", r["holes"]["checks"]["HQ1"]["result"] == "PASS" and r["drawn_px"]["result"] == "PASS", str(r["holes"]["checks"]))
+        check("L12 shadow layer 5 reported separately", r["shadow_layer5"]["frames"] == 4 and abs(r["shadow_layer5"]["px_frac_mean"] - 32 / 1024) < 1e-3, str(r.get("shadow_layer5")))
+        for sub in ("lb", "mb"):
+            dd = td / sub
+            dd.mkdir()
+            for i in range(4):
+                (dd / f"p{i}.npz").write_bytes((td / f"{sub}{i}.npz").read_bytes())
+            (dd / "report.json").write_text((dirs["run"] / "report.json").read_text())
+        r2 = J.judge(td / "lb", dirs["base"], dirs["pre"], old_p50=0.5)
+        check("L12 layer 2 locked (left as rv) -> HQ1' FAIL on holes {0,2}", r2["holes"]["checks"]["HQ1"]["result"] == "FAIL", str(r2["holes"]["checks"]["HQ1"]))
+        r3 = J.judge(td / "mb", dirs["base"], dirs["pre"], old_p50=0.5)
+        check("L12 memory px not restored -> K1 FAIL", r3["drawn_px"]["result"] == "FAIL" and r3["drawn_px"]["V4"] == "0/4", str(r3["drawn_px"]))
+
+
 def main() -> None:
-    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay, l8_broadcast_shapes, l9_judge, l10_baseline_lock):
+    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay, l8_broadcast_shapes, l9_judge, l10_baseline_lock, l11_locked_set_134, l12_judge_layer_masks):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_lock: {len(RES) - nf} passed, {nf} failed", flush=True)

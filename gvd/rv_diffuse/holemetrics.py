@@ -1,6 +1,7 @@
 """Hole-only metrics and the pre-registered hole verdict (numpy only). Bars: docs/rv_diffuse_hole_prereg.md (HQ1-HQ5).
 
-Drawn px are restored to rv by the hard lock, so drawn-pixel bars are vacuous; quality is judged on holes (valid == 0) only.
+Locked px (layers {1,3,4}) are restored to rv by the hard lock, so locked-pixel bars are vacuous; quality is judged on the hole region only.
+The hole mask (layers {0,2}; valid == 0 only as the labelled no-layer fallback) is defined in gvd/rv_diffuse/lock.py:hole_mask and passed in per frame.
 """
 from __future__ import annotations
 
@@ -8,10 +9,6 @@ import numpy as np
 
 HQ1_CHANGED, HQ1_FRAME_FRAC = 0.5, 0.95
 HQ2_MARGIN_DB = 1.0
-
-
-def hole_mask(valid: np.ndarray) -> np.ndarray:
-    return np.asarray(valid) == 0
 
 
 def hole_psnr(out: np.ndarray, target: np.ndarray, hole: np.ndarray) -> float | None:
@@ -40,13 +37,13 @@ def _mean(xs):
 
 
 def judge_holes(frames: list[dict], baseline: dict | None, prefix: dict | None) -> dict:
-    """frames: [{'name', 'out', 'rv', 'valid', 'target'}] of the judged run. baseline / prefix: {name: out} or None (missing -> NOT JUDGED).
+    """frames: [{'name', 'out', 'rv', 'hole' (bool HxW), 'target'}] of the judged run. baseline / prefix: {name: out} or None (missing -> NOT JUDGED).
 
     Returns {'verdict': PASS|FAIL|NOT JUDGED, 'checks': {...}, ...}. Verdict is PASS only if HQ1-HQ4 all pass.
     """
     rows, skipped = [], 0
     for f in frames:
-        h = f["hole"] if f.get("hole") is not None else hole_mask(f["valid"])
+        h = f["hole"]
         if not h.any():
             skipped += 1
             continue

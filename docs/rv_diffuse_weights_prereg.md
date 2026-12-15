@@ -24,3 +24,10 @@ start and end (the box is shared, latency is load-dependent), median/p95 over al
 the 256 px val pair resized x2 (bicubic rv/target, nearest valid/layer) because Tracer's val pairs are 256 px; labelled as such.
 VRAM: fp16 estimate only (param count x 2 bytes + activations), labelled EST; no GPU on the box.
 Baseline latency (OpenCV, same pairs) is reported side by side with no threshold.
+
+---
+Amendment index (appended 2026-12-15, no bar above was changed; the original text stays as written):
+- split: v1 (651ef2b7...) was superseded by split v2 (b6771fd8..., Tracer 1a95f3f, empty holdout); amendment A1 in docs/rv_diffuse_hole_prereg.md.
+- locked / hole pixel definitions: docs/rv_diffuse_lock_prereg.md (valid-based, superseded) -> docs/rv_diffuse_lock134_prereg.md (layers {1,3,4} locked, holes {0,2}; GVD ruling 9:24 AM CT).
+- HQ4 is report-only (GVD 10:26 AM CT); a missing pre-fix dir is NOT JUDGED.
+- Latency: W3 (512 p95 <= 40 s) and the V6 1.25x p50 ratio are unchanged; the loaded 512 run missed both (UNMET AC / MISS) until a quiet rerun under the lock says otherwise.

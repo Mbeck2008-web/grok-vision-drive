@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Judge a zero-shot output dir against the pre-registered bars and print PASS/FAIL. Exit 0 only if every judged bar passes.
 
-  python scripts/rv_diffuse_judge.py --out <sdxs dir> --baseline <baseline_cv dir> --prefix <pre-fix sdxs dir> [--crop 256|512] [--old-p50 S --old-p95 S]
+  python scripts/rv_diffuse_judge.py --out <sdxs dir> --baseline <baseline_cv dir> --prefix <pre-fix sdxs dir> [--old-p50 S]
 
-Drawn-pixel bars V1-V4 (docs/rv_diffuse_lock_prereg.md) are computed and printed but labelled VACUOUS in hard mode (drawn px are restored to rv).
-Hole-only bars HQ1-HQ4 (docs/rv_diffuse_hole_prereg.md) are the quality verdict. Latency/RSS bars: W1-W4 (weights prereg) and V6 (lock prereg, p50 ratio
-<= 1.25x the old run). A missing reference or an unjudged bar is NOT JUDGED and exits nonzero. Writes judge.json next to report.json.
+The crop (256|512) is read from report.json. Locked-pixel bars K1 (layers {1,3,4}, docs/rv_diffuse_lock134_prereg.md) are computed but labelled VACUOUS
+in hard mode (locked px are restored to rv). Hole bars HQ1'-HQ3' (layers {0,2}) are the quality verdict; HQ4' (holes vs the pre-fix output) is REPORTED, not a gate
+(GVD 10:26 AM CT), but a missing pre-fix dir makes it NOT JUDGED. Latency/RSS bars: W1-W4 (weights prereg) and V6 (p50 ratio <= 1.25x the old run).
+A missing reference or an unjudged bar is NOT JUDGED and exits nonzero. Writes judge.json next to report.json. A non-PASS run prints only the bars
+that are not met (no per-bar PASS lines under a FAIL / NOT JUDGED verdict).
 """
 from __future__ import annotations
 
@@ -49,7 +51,7 @@ def judge(out_dir, baseline_dir=None, prefix_dir=None, old_p50=None, old_p95=Non
     v = {"V1": 0, "V2": 0, "V4": 0}
     locked_frac = []
     for name, d in cur.items():
-        L = LK.drawn_mask(layer=d["layer"]) if has_layer else d["valid"] > 0
+        L = LK.drawn_mask(layer=d["layer"]) if has_layer else LK.drawn_mask(valid=d["valid"])
         locked_frac.append(float(L.mean()))
         r = LM.report(d["out"], d["rv"], L)
         v["V1"] += LM.meets_v1(r)
@@ -63,17 +65,18 @@ def judge(out_dir, baseline_dir=None, prefix_dir=None, old_p50=None, old_p95=Non
     # holes = layers {0,2} (HQ1'-HQ3' prereg bars; HQ4' reported only)
     base = {k: d["out"] for k, d in load_dir(Path(baseline_dir)).items()} if baseline_dir else None
     pre = {k: d["out"] for k, d in load_dir(Path(prefix_dir)).items()} if prefix_dir else None
-    frames = [{"name": k, "out": d["out"], "rv": d["rv"], "valid": d["valid"], "target": d["target"],
-               "hole": LK.hole_mask(d["layer"]) if has_layer else None} for k, d in cur.items()]
+    frames = [{"name": k, "out": d["out"], "rv": d["rv"], "target": d["target"],
+               "hole": LK.hole_mask(layer=d["layer"]) if has_layer else LK.hole_mask(valid=d["valid"])} for k, d in cur.items()]
     hres = HM.judge_holes(frames, base, pre)
     chk = hres.get("checks", {})
     if "HQ4" in chk:
         eq = dict(chk.pop("HQ4"))
-        eq.pop("result", None)
-        eq["result"] = "REPORTED (HQ4': layer 2 was locked before the {1,3,4} ruling, so holes may differ from pre-fix; not pass/fail)"
+        if eq["result"] != "NOT JUDGED":  # a missing pre-fix dir stays NOT JUDGED (GVD 10:26 AM CT); present -> report only, not a gate
+            eq["result"] = "REPORTED"
+            eq["note"] = "HQ4': layer 2 was locked before the {1,3,4} ruling, so holes differ from pre-fix by design; reported, not a gate (GVD 10:26 AM CT)"
         chk["HQ4'"] = eq
     if chk:
-        rr = [c["result"] for c in chk.values()]
+        rr = [c["result"] for c in chk.values() if c["result"] != "REPORTED"]
         hres["verdict"] = "FAIL" if "FAIL" in rr else ("NOT JUDGED" if "NOT JUDGED" in rr else "PASS")
     fills = [r["hole_changed"] for r in hres.get("per_frame", []) if r.get("hole_changed") is not None]
     hres["fill_fraction_mean"] = round(float(np.mean(fills)), 4) if fills else None
@@ -116,6 +119,34 @@ def judge(out_dir, baseline_dir=None, prefix_dir=None, old_p50=None, old_p95=Non
     return res
 
 
+def render_lines(r: dict, out: str) -> list[str]:
+    """Console report. Under PASS: every bar. Under FAIL / NOT JUDGED: only the bars that are not met, plus a count of the met ones (no PASS lines,
+    no per-bar green words next to a failing run); the full detail is always in judge.json."""
+    ok = r["verdict"] == "PASS"
+    lines = [f"masks: {r['mask_source']}"]
+    dp = r["drawn_px"]
+    lines.append(f"K1 locked px V1/V2/V4 {dp['V1']} {dp['V2']} {dp['V4']} (locked frac {dp.get('locked_frac_mean')}): {dp['label']}")
+    bars = {**{k: c for k, c in r["holes"].get("checks", {}).items()}, **{k: c for k, c in r["latency"].items() if isinstance(c, dict)}}
+    met = 0
+    for k, c in bars.items():
+        res = c.get("result")
+        if res == "PASS":
+            met += 1
+            if ok:
+                lines.append(f"{k}: {c}")
+        elif res is not None:
+            tag = "UNMET AC" if k == "V6_p50_ratio" and res == "FAIL" else ("MISS" if res == "FAIL" else res)
+            lines.append(f"{tag} {k}: {c}")
+    if not ok:
+        lines.append(f"bars met: {met} (detail in judge.json)")
+    lines.append(f"holes: {r['holes']['verdict'] if ok else 'see bars above'} (frames with holes {r['holes'].get('frames_with_holes')}, fill {r['holes'].get('fill_fraction_mean')}, hole px {r['holes'].get('hole_px_frac_mean')})")
+    if "shadow_layer5" in r:
+        lines.append(f"shadow layer 5 (report only): {r['shadow_layer5']}")
+    lines.append(f"load {r['latency'].get('load')}")
+    lines.append(f"JUDGE {r['verdict']} ({out})")
+    return lines
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--out", required=True)
@@ -125,19 +156,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     r = judge(a.out, a.baseline, a.prefix, a.old_p50)
     (Path(a.out) / "judge.json").write_text(json.dumps(r, indent=1))
-    print(f"drawn px (V1/V2/V4): {r['drawn_px']}")
-    for k, c in r["holes"].get("checks", {}).items():
-        print(f"{k}: {c}")
-    print(f"holes verdict: {r['holes']['verdict']} (frames with holes {r['holes'].get('frames_with_holes')})")
-    for k, c in r["latency"].items():
-        print(f"{k}: {c}")
-    print(f"masks: {r['mask_source']}")
-    if "shadow_layer5" in r:
-        print(f"shadow layer 5 (report only): {r['shadow_layer5']}")
-    for k, c in list(r["latency"].items()) + list(r["holes"].get("checks", {}).items()):
-        if isinstance(c, dict) and c.get("result") == "FAIL":
-            print(f"MISS {k}: {c.get('note', c)}")
-    print(f"JUDGE {r['verdict']} ({a.out})")
+    print("\n".join(render_lines(r, a.out)))
     return 0 if r["verdict"] == "PASS" else 1
 
 

@@ -225,8 +225,9 @@ def l4_helper():
                      ("mask shape", lambda: LK.apply_lock(out, rv, lock[:-1])), ("float out", lambda: LK.apply_lock(out.astype(np.float32), rv, lock))):
         check(f"L4 {name} refused", _raises(fn))
     v = np.array([[0, 1], [2, 0]], np.uint8)
-    check("L4 lock_mask: valid > 0 (binary and tri-state), tri fallback", LK.lock_mask(v).tolist() == [[False, True], [True, False]] and LK.lock_mask(None, v).tolist() == [[False, True], [True, False]])
-    check("L4 lock_mask needs a mask", _raises(lambda: LK.lock_mask(None, None)))
+    check("L4 drawn_mask(valid) fallback: valid > 0 (binary and tri-state)", LK.drawn_mask(valid=v).tolist() == [[False, True], [True, False]])
+    check("L4 drawn_mask / hole_mask need a mask", _raises(lambda: LK.drawn_mask()) and _raises(lambda: LK.hole_mask()))
+    check("L4 hole_mask(valid) fallback == valid == 0; the removed second definition lock_mask is gone", LK.hole_mask(valid=v).tolist() == [[True, False], [False, True]] and not hasattr(LK, "lock_mask"))
 
 
 def l5_metrics():
@@ -306,8 +307,8 @@ def l9_judge():
             z["out"] = z["rv"].copy()
             np.savez_compressed(dirs["run"] / f"p{i}.npz", **z)
         r3 = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=0.5)
-        check("L9 judge: holes left unfilled -> HQ1 FAIL and HQ4 FAIL (holes differ from pre-fix)", r3["verdict"] == "FAIL" and r3["holes"]["checks"]["HQ1"]["result"] == "FAIL"
-              and str(r3["holes"]["checks"]["HQ4'"]["result"]).startswith("REPORTED"), str(r3["holes"]["checks"]))
+        check("L9 judge: holes left unfilled -> HQ1 FAIL, HQ4' only REPORTED (not a gate, GVD 10:26)", r3["verdict"] == "FAIL" and r3["holes"]["checks"]["HQ1"]["result"] == "FAIL"
+              and r3["holes"]["checks"]["HQ4'"]["result"] == "REPORTED", str(r3["holes"]["checks"]))
         # latency miss is a FAIL
         rep = json.loads((dirs["run"] / "report.json").read_text())
         rep["p50_s"] = 0.7
@@ -447,8 +448,110 @@ def l12_judge_layer_masks():
         check("L12 memory px not restored -> K1 FAIL", r3["drawn_px"]["result"] == "FAIL" and r3["drawn_px"]["V4"] == "0/4", str(r3["drawn_px"]))
 
 
+def l13_judge_cli_and_rules():
+    """GVD 10:26 AM CT + Skeptic: missing HQ4 prefix -> NOT JUDGED (never overwritten); no PASS words under FAIL / NOT JUDGED; CLI exit codes; W3 512 bar; mask source."""
+    import contextlib
+    import io
+
+    import rv_diffuse_judge as J
+
+    rng = np.random.default_rng(13)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        dirs = {k: td / k for k in ("run", "base", "pre")}
+        for d in dirs.values():
+            d.mkdir()
+        for i in range(4):
+            rv = rng.integers(0, 256, (32, 32, 3), dtype=np.uint8)
+            layer = np.full((32, 32), 3, np.uint8)
+            layer[10:20, 10:20] = 0
+            layer[12:16, 12:16] = 2
+            valid = (layer != 0).astype(np.uint8)
+            target = rv.copy()
+            hole = np.isin(layer, (0, 2))
+            target[hole] = 100
+            good = rv.copy()
+            good[hole] = 100
+            meta = np.array(json.dumps({"clip": "v1", "t": 0.0, "cam": "c", "row": i}))
+            for k in dirs:
+                np.savez_compressed(dirs[k] / f"p{i}.npz", rv=rv, valid=valid, target=target, out=good, meta=meta, layer=layer)
+        rep = {"crop": 512, "lock": "hard", "p50_s": 1.0, "p95_s": 39.0, "peak_rss_mb": 1000.0, "load_start": 1, "load_end": 1}
+        for k in dirs:
+            (dirs[k] / "report.json").write_text(json.dumps(rep))
+        r = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=1.0)
+        check("L13 all bars met (512 p95 39 s <= 40 s) -> PASS, HQ4' REPORTED", r["verdict"] == "PASS" and r["holes"]["checks"]["HQ4'"]["result"] == "REPORTED", str(r["holes"]["checks"]["HQ4'"]))
+        r_np = J.judge(dirs["run"], dirs["base"], None, old_p50=1.0)
+        check("L13 missing prefix dir -> HQ4' NOT JUDGED and the verdict is NOT JUDGED (the row is never overwritten)",
+              r_np["holes"]["checks"]["HQ4'"]["result"] == "NOT JUDGED" and r_np["verdict"] == "NOT JUDGED", str(r_np["holes"]["checks"]["HQ4'"]))
+        rep["p95_s"] = 41.0
+        (dirs["run"] / "report.json").write_text(json.dumps(rep))
+        r_w3 = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=1.0)
+        check("L13 512 p95 41 s > 40 s -> W3 FAIL worded MISS, verdict FAIL", r_w3["latency"]["W_p95"]["result"] == "FAIL" and r_w3["latency"]["W_p95"]["note"].startswith("MISS") and r_w3["verdict"] == "FAIL")
+        check("L13 mask source reported", r["mask_source"].startswith("layer codes") and r["holes"]["mask"] == "layers {0,2}")
+        # console output through the real CLI entry point
+        (dirs["run"] / "report.json").write_text(json.dumps({**rep, "p95_s": 39.0}))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_ok = J.main(["--out", str(dirs["run"]), "--baseline", str(dirs["base"]), "--prefix", str(dirs["pre"]), "--old-p50", "1.0"])
+        check("L13 CLI exit 0 on PASS and the PASS run prints its bars", rc_ok == 0 and "JUDGE PASS" in buf.getvalue() and buf.getvalue().count("PASS") >= 2, buf.getvalue()[-200:])
+        (dirs["run"] / "report.json").write_text(json.dumps({**rep, "p95_s": 41.0}))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_f = J.main(["--out", str(dirs["run"]), "--baseline", str(dirs["base"]), "--prefix", str(dirs["pre"]), "--old-p50", "1.0"])
+        out_f = buf.getvalue()
+        check("L13 CLI exit 1 on FAIL; no 'PASS' word anywhere in a FAIL run's output; MISS line present", rc_f == 1 and "PASS" not in out_f and "MISS W_p95" in out_f and "JUDGE FAIL" in out_f, out_f[-400:])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_n = J.main(["--out", str(dirs["run"]), "--baseline", str(dirs["base"]), "--old-p50", "1.0"])
+        out_n = buf.getvalue()
+        (dirs["run"] / "report.json").write_text(json.dumps({**rep, "p95_s": 39.0}))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_n = J.main(["--out", str(dirs["run"]), "--baseline", str(dirs["base"]), "--old-p50", "1.0"])
+        out_n = buf.getvalue()
+        check("L13 CLI exit 1 on NOT JUDGED (no prefix); no 'PASS' word in its output; NOT JUDGED line present", rc_n == 1 and "PASS" not in out_n and "NOT JUDGED HQ4'" in out_n and "JUDGE NOT JUDGED" in out_n, out_n[-400:])
+        # the runner's judge printer is the same function
+        lines = "\n".join(J.render_lines(J.judge(dirs["run"], dirs["base"], None, old_p50=1.0), "x"))
+        check("L13 render_lines (also used by zeroshot --judge) has no PASS under NOT JUDGED", "PASS" not in lines)
+
+
+def l14_pinned_sets_and_holdout():
+    """One source of truth for the locked set (pinned to data.tri_from_pair) and the holdout id-overlap refusal."""
+    from gvd.rv_diffuse import lock as LK
+    from gvd.rv_diffuse.data import load_split_manifest
+    from gvd.rv_diffuse import MEMORY, UNKNOWN, VALID
+    from gvd.rv_diffuse.data import tri_from_pair
+
+    layer = np.tile(np.arange(6, dtype=np.uint8), (2, 1))
+    tri = tri_from_pair({"rv": None, "valid": np.ones_like(layer), "layer": layer})
+    pinned = tuple(int(k) for k in range(6) if bool((tri[0, k] != UNKNOWN)))
+    check("L14 lock.LOCKED_LAYERS == the layers tri_from_pair does not leave UNKNOWN (one truth, pinned)", pinned == tuple(LK.LOCKED_LAYERS) == (1, 3, 4), str(pinned))
+    check("L14 tri_from_pair: layer 1 VALID, 3 and 4 MEMORY, 0 / 2 / 5 UNKNOWN", [int(x) for x in tri[0]] == [UNKNOWN, VALID, UNKNOWN, MEMORY, MEMORY, UNKNOWN])
+    with tempfile.TemporaryDirectory() as td:
+        def man(**kw):
+            p = Path(td) / "m.json"
+            p.write_text(json.dumps({"version": 2, **kw}))
+            return p, hashlib.sha256(p.read_bytes()).hexdigest()
+
+        p, sha = man(train=["t1"], val=["v1"], holdout=["h1"])
+        check("L14 disjoint holdout ids are accepted", load_split_manifest(p, sha)["val"] == {"v1"})
+        p, sha = man(train=["t1"], val=["v1"], holdout=[])
+        check("L14 empty holdout (v2) is accepted", load_split_manifest(p, sha)["train"] == {"t1"})
+        p, sha = man(train=["t1"], val=["v1"])
+        check("L14 no holdout key is accepted", load_split_manifest(p, sha)["val"] == {"v1"})
+        for name, kw in (("val", dict(train=["t1"], val=["v1", "h1"], holdout=["h1"])), ("train", dict(train=["t1", "h1"], val=["v1"], holdout=["h1"])),
+                         ("val (train None)", dict(val=["v1", "h1"], holdout=["h1"]))):
+            p, sha = man(**kw)
+            msg = ""
+            try:
+                load_split_manifest(p, sha)
+            except ValueError as e:
+                msg = str(e)
+            check(f"L14 holdout id also in {name} -> refused (ids only)", "holdout" in msg and "h1" in msg, msg)
+
+
 def main() -> None:
-    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay, l8_broadcast_shapes, l9_judge, l10_baseline_lock, l11_locked_set_134, l12_judge_layer_masks):
+    for fn in (l1_counterexample, l2_runner_path, l3_synthetic, l3c_resize, l7_cli_defaults, l4_helper, l5_metrics, l6_real_replay, l8_broadcast_shapes, l9_judge, l10_baseline_lock, l11_locked_set_134, l12_judge_layer_masks, l13_judge_cli_and_rules, l14_pinned_sets_and_holdout):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_lock: {len(RES) - nf} passed, {nf} failed", flush=True)

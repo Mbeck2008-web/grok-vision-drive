@@ -72,3 +72,40 @@ test_rv_far_view.py N06 and test_rv_bev_densify.py (the preregistered value chan
 
 ## Non-goals (spec)
 No objects drawn in splats; no diffusion retraining (the "bev_obj" planes need the follow-up); world-anchored guess cache = separate follow-up.
+
+
+---
+## ADDENDUM 2 (fix round 1, Skeptic REWORK 6.7 on fd2646d; committed BEFORE the tests, code and re-run of this round; history above is not rewritten)
+Findings: /workspace/shared-cache/handoffs/skeptic_findings_fd2646d_objmem.md. Ruling on the single constant: /workspace/shared-cache/handoffs/rv_bev_objmem_ruling.md
+(GVD 4:10 PM CT, Michael 2:31 PM CT: RV memory lasts 15 s, ONE constant rv_far_view.MEMORY_MAX_AGE_S = 15.0; hidden objects never enter the splat render).
+
+A2-1 (Skeptic 1, velocity from a partial view). D2 "matched: velocity = (centre - previous centre) / dt" is amended. Real occlusion gives partial
+  views: the visible-part centroid jumps when the visible share changes, which the one-step difference reads as a velocity (a parked car half
+  hidden -> metres per tick -> up to 60 m/s x 15 s). New rule, constant OBJ_VEL_EXTENT_TOL_M = 0.3 m (a bit under one 0.4 m cell):
+  a matched detection is "consistent" when each sorted half extent (long, short) is within 0.3 m of the stored box's;
+  consistent -> as before (velocity = centre diff / dt, box refreshed);
+  SHRUNK (a half extent smaller by > 0.3 m: the car is now only partly visible) -> velocity kept (a new object has 0), the stored box
+  (centre propagated at the kept velocity, yaw / extents / z of the fuller box) is kept, only t_seen is refreshed;
+  GREW (larger by > 0.3 m, none shrunk: we now see more of the car) -> the detection's box replaces the stored one, velocity kept.
+  Not done (stated, not hidden): no smoothing over several observations and no lower speed cap (OBJ_MAX_SPEED_MPS stays 60); a whole-car
+  one-step velocity still carries centroid noise; no real-data run exists (clip015 has no vehicle labels) -> ObjectMemory on real clouds stays NOT JUDGED.
+  New fail-first test O12: stationary car, whole then half-hidden then hidden: must stay within 1.5 m of its true position for the whole
+  14.9 s; a moving car (5 m/s) that is partly hidden keeps its 5 m/s track within 1.5 m at +3 s; both fail on fd2646d.
+A2-2 (Skeptic 2, O5b dropped a preregistered property). Restored as O5c: points of the held-out target camera (cam_index == the target) injected
+  through the fuse_conditioning stand-in gather give 0 tracked objects, and the same car from a source cam gives 1. (fd2646d wrapped its OWN held_out
+  around P.gather, so the guard inside fuse_conditioning was untested; O5c uses a stand-in that does NOT wrap held_out.)
+A2-3 (Skeptic 3, AC1 tail). The AC1 bar is unchanged (median P10(15 s) >= median P10(10 s) - 0.020 on PRIMARY). Added REPORT-ONLY tail on the
+  same per-pair deltas d = P10(15 s) - P10(10 s) (PRIMARY and ALL): n_worse (d < 0) / n, n_worse_by_gt_1pt, worst 5 pairs with d and px_mem
+  delta, p10 / p50 / p90 of d, mean d. No tail bar, no verdict change; the tail is stated next to the median in every report. Eval re-run on the
+  new head with the same script (scripts/rv_bev_objmem_age_eval.py, same pairs, same clip) -> ac1_age_<newsha>.json; the tail function is also
+  run on the old fd2646d json (29/56 worse, worst -11.1 pt, per Skeptic) as a cross-check. Tail test O14 (synthetic per-pair list).
+A2-4 (Skeptic 4, erratum). (a) D2 says "numpy only": rv_obj_memory also imports python.viz.rv_bev_densify (MEMORY_FILL_MAX_AGE_S, the age
+  constant); O10's own-import allow-list is exactly {numpy, stdlib, that constant}. (b) O5 "car seen only by the target cam -> no object":
+  fd2646d's O5b used a stand-in car from a source cam (the real clip has no instance cars), so the property moved to O5c above. (c) O7 was
+  strengthened (tracked == 1, px > 0), O11 query-at-yield fix (a test bug, not a loosening). Docstrings of rv_obj_memory.py and the test updated.
+A2-5 (Skeptic 5, nit). scripts/rv_far_depth_eval.py B_WINDOW_S stays 10.0 (value untouched, other PR's eval window); only the false comment
+  "# F.MEMORY_MAX_AGE_S" is corrected.
+A2-6 (Skeptic 7 / ruling). O9's synthetic preview clip spans 5.5 s, so it cannot see the 10-15 s regime (stated). O13 (non-regression pin of the
+  NEW behaviour, passes on fd2646d by design): same clip with its clock x3 (16.5 s): default render sha256 == the recorded 15 s-cap hash, the
+  render with WorldMemory(max_age_s=10.0) == a second recorded hash, the two differ (non-vacuous), and the 10 s hash is also what base 938903c
+  renders by default (one-off check recorded in the round-1 notes, not a test). N06 in test_rv_far_view.py already pins 14 s kept / 16 s dropped.

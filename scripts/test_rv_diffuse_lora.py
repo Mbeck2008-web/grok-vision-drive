@@ -481,6 +481,31 @@ def test_geo_channels_zero_init_step0_equals_unconditioned_exactly() -> None:
                               new.generate(p["rv"], p["valid"], 1, 0))      # depth/BEV actually reach the UNet
 
 
+
+def test_depth_channel_is_planar_camera_z_not_ray_length() -> None:
+    """GVD ruling: the depth channel is planar camera z (as render_splats / SplatRender.depth_m and Tracer's #370 cond
+    cache), not distance along the ray. A plane of constant camera z = 10 m must encode the same value at the image
+    centre and at an off-axis pixel; read as ray length the off-axis value would be larger."""
+    import gvd.rv_diffuse.geometry as G
+    from gvd.rv_diffuse.geometry import DEPTH_MAX, DEPTH_MIN, geo_planes
+    h, w = 48, 64
+    fx = fy = 40.0
+    cx, cy = w / 2.0, h / 2.0
+    z = 10.0
+    u, v = 60, 44                                                   # off-axis pixel
+    x = (u + 0.5 - cx) / fx * z
+    y = (cy - (v + 0.5)) / fy * z
+    ray = float(np.sqrt(x * x + y * y + z * z))
+    assert ray > z * 1.2, ray                                       # the two conventions really differ here
+    enc = lambda d: float(np.clip(np.log(d / DEPTH_MIN) / np.log(DEPTH_MAX / DEPTH_MIN), 0.0, 1.0))
+    g = geo_planes(np.full((h, w), z, np.float32), None, (h, w))     # fronto-parallel plane: planar z = 10 everywhere
+    assert abs(float(g[int(cy), int(cx), 0]) - enc(z)) < 1e-6
+    assert abs(float(g[v, u, 0]) - enc(z)) < 1e-6, (float(g[v, u, 0]), enc(z), enc(ray))
+    assert abs(float(g[v, u, 0]) - enc(ray)) > 1e-2                  # not the ray norm
+    assert np.allclose(g[..., 0], enc(z), atol=1e-6)                 # constant across the plane
+    doc = (G.__doc__ or "").lower()
+    assert "planar" in doc and "along the ray" not in doc, "geometry.py must document depth as planar camera z"
+
 def test_pairs_carry_depth_and_bev_and_training_uses_them() -> None:
     import torch
     from gvd.rv_diffuse.data import PairStream, crop_pair, iter_pairs, load_split_manifest, validate_pair
@@ -556,7 +581,7 @@ NUMPY_TESTS = [
     test_geo_planes_spec,
     test_sample_bev_aligns_bev_grid_to_render,
     test_bev_never_reaches_driving_code,
-]
+    test_depth_channel_is_planar_camera_z_not_ray_length]
 
 
 def main() -> int:

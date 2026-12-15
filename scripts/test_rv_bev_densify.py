@@ -574,7 +574,7 @@ def check_agreement_reference() -> None:
             parts.append(cloud_from_cells([(x, y)], per=2, src=0, rgb=(100, 100, 100), z=1.0, label=lab, seed=k))
             if k % 5:
                 parts.append(cloud_from_cells([(x, y)], per=2, src=1 + k % 3, rgb=(100 + k % 37, 90, 100 + (k * 7) % 50),
-                                              z=1.0 + (k % 13) * 0.01, label=lab, seed=1000 + k))
+                                              z=1.0 + ((k * 37) % 101) * 0.001, label=lab, seed=1000 + k))
             k += 1
     cl = cat(*parts)
     mem = np.array([[0.5 * C, 0.5 * C, 3.0], [5.5 * C, 0.5 * C, 3.0]])  # in cells (0,0) (single-cam) and (5,0)
@@ -614,6 +614,37 @@ def check_memory_input() -> None:
     assert (2, 2) not in fill_cells(res), "a memory cell is occupied (hidden), never filled"
     assert res.stats["cells_hidden"] == 2 and res.foot.shape[0] == cl[0].shape[0]
     print("check_memory_input OK")
+
+
+def check_more_guards() -> None:
+    """Pass-2 survivors: 4-edge cap rule vs diagonals, 5-point lower median, frozen results, single query, passes on no fill."""
+    import dataclasses
+    edges = ((1, 0), (-1, 0), (0, 1), (0, -1))
+    diags = ((1, 1), (-1, -1), (1, -1), (-1, 1))
+    for pos in edges + diags:
+        g = cloud_from_cells([c for c in block(-3, 4, -3, 4) if c != pos])
+        wall = cloud_from_cells([pos], label=WALL, src=1, zfun=lambda x, y: np.linspace(0.0, 2.0, x.size))
+        cl = cat(g, wall)
+        rr = run(cl, foot=np.full(cl[0].shape[0], 3.0), agreement=False)
+        at = np.nonzero((np.floor(cl[0][:, 0] / C) == 0) & (np.floor(cl[0][:, 1] / C) == 0))[0]
+        capped = bool(np.all(rr.foot[at] < 3.0))
+        assert capped is (pos in diags), (pos, capped)
+    zs = np.array([0.04, 0.0, 0.03, 0.01, 0.02])
+    p = np.stack([np.full(5, 0.05), np.full(5, 0.05), zs], 1)
+    g5 = DZ.build_bev(p, np.zeros((5, 3), np.uint8), np.full(5, ASPHALT), np.zeros(5), ground_ids=GROUND, dynamic_ids=DYN)
+    assert g5.z_ground[0] == 0.02, g5.z_ground
+    res = run(cloud_from_cells(block(0, 4, 0, 4)))
+    assert res.fill.keys.size == 0 and res.fill.passes == 0 and res.stats["fill_passes"] == 0
+    assert run(cloud_from_cells([])).fill.passes == 0
+    for obj in (res, res.grid, res.fill):
+        try:
+            setattr(obj, dataclasses.fields(obj)[0].name, None)
+        except dataclasses.FrozenInstanceError:
+            pass
+        else:
+            raise AssertionError(f"{type(obj).__name__} must be frozen")
+    assert DZ._in_sorted(np.array([3, 7, 9], np.int64), np.array([7])).tolist() == [True]
+    print("check_more_guards OK")
 
 
 # ---------------------------------------------------------------- hypothesis properties
@@ -737,7 +768,7 @@ CHECKS = [check_tags_and_cam_count, check_small_holes_filled_edges_not_grown, ch
           check_dynamic_untouched, check_curb_not_filled, check_foot_cap, check_agreement, check_held_out_never_fused,
           check_fuzz, check_two_cam_ground_plane, check_camera_geometry, check_preview_flag, check_contract_constants,
           check_key_codec, check_in_sorted_and_mode, check_cell_stats_exact, check_fill_rules_exact, check_cap_edge_direction,
-          check_agreement_reference, check_memory_input]
+          check_agreement_reference, check_memory_input, check_more_guards]
 
 
 def main() -> None:

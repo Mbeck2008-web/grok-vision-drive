@@ -102,7 +102,13 @@ def main(argv=None) -> int:
          "agree_ground_color_p95_med": pmed("agree_ground", "color_p95"), "agree_ground_height_p95_med": pmed("agree_ground", "height_p95"),
          "agree_all_color_p95_med": pmed("agree_all", "color_p95"), "agree_all_height_p95_med": pmed("agree_all", "height_p95"),
          "densify_s_med": med("densify_s"), "peak_rss_gb": round(rss_gb, 3), "prereg": PREREG}
-    if rows:
+    no_ground = all(r["stats"]["cells_ground"] == 0 for r in rows)
+    if rows and no_ground:  # e.g. a clip whose sem frames carry no classes: nothing is ground, densify is a no-op by design
+        nj = "NOT JUDGED: 0 ground cells on every tick (no road / terrain labels in this clip's sem frames)"
+        s.update({"P1_hole": nj, "P1_ground_hole": nj, "P2_seam": nj, "P3_agree": nj})
+        s["P4_rss"] = rss_gb <= PREREG["rss_gb_max"]
+        s["P5_time"] = s["densify_s_med"] <= PREREG["densify_s_median_max"]
+    elif rows:
         s["P1_hole"] = s["hole_on_med"] <= PREREG["hole_ratio_max"] * s["hole_off_med"]
         s["P1_ground_hole"] = s["ghole_on_med"] <= PREREG["ground_hole_ratio_max"] * s["ghole_off_med"]
         s["P2_seam"] = s["seam_on_med"] <= s["seam_off_med"] + PREREG["seam_pp_max"] / 100.0

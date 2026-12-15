@@ -156,7 +156,8 @@ def build_bev(pts, cols, labels, source, *, ground_ids, dynamic_ids, cell_m: flo
         z_max[g] = zs[starts + cnt - 1]
         z_ground[g] = zs[starts + (cnt - 1) // 2]
         sums = np.stack([np.bincount(cinv, weights=c[ci, k].astype(np.float64), minlength=m) for k in range(3)], axis=1)
-        mean = sums / np.maximum(n_cam, 1)[:, None]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean = np.where((n_cam > 0)[:, None], sums / np.maximum(n_cam, 1)[:, None], 0.0)  # memory-only cell: rgb 0
         rgb = np.clip(np.rint(mean), 0, 255).astype(np.uint8)
         bits = np.left_shift(np.int64(1), src[ci][o]).astype(np.int64)
         cam_mask[g] = np.bitwise_or.reduceat(bits, starts)

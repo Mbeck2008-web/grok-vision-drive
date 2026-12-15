@@ -45,6 +45,9 @@ import rv_diffuse_eval as E  # noqa: E402
 from gvd.rv_diffuse import metrics as M  # noqa: E402
 
 H = W = 64
+# characterization pins for LPIPS-lite (values printed by the implementation at pin time, see test_lpips_lite_pinned_values)
+LPIPS_PINS = (0.06714642583975865, 0.028068698331533627, 0.3008504539825488)
+LPIPS_STEP_PIN = 0.12663398692810457
 SKY, ROAD, MID = 1, 2, 3
 
 
@@ -475,9 +478,7 @@ def test_label_consistency_boundaries_and_flatness() -> None:
     ok[2:12, 2:12] = 1
     assert M.label_consistency(np.full((30, 30, 3), 255, np.uint8), ok, v, ref)["valid"]["n_entries"] == 1
     ok2 = np.zeros((30, 30), np.uint8)
-    ok2[2:12, 2:12] = 1
-    ok2[2, 2] = 0
-    ok2[3, 3] = 0  # 63 interior px left? interior is rows/cols 3..10 -> (3,3) removed => 63
+    ok2[2:11, 2:13] = 1                                # 9x11 class -> 7x9 = 63 interior px
     assert M.label_consistency(np.full((30, 30, 3), 255, np.uint8), ok2, v, ref)["valid"]["n_entries"] == 0
     # ref = mem with ref_valid: px outside ref_valid never count
     rvm = np.zeros((30, 30), np.uint8)
@@ -557,8 +558,11 @@ def test_manifest_gates_and_val_only() -> None:
         loaded = E.load_pairs(Path(td) / "pairs")
         got, info = E.select_pairs(loaded, mp, sha)
         assert {p["meta"]["clip"] for p in got} == {"a"} and info["frozen"] and info["n_pairs_train_skipped"] == 2 and info["n_pairs_in_neither"] == 2, info
-        for bad_sha in (None, "", "0" * 64, sha[:-1] + ("0" if sha[-1] != "0" else "1")):
-            expect_raises(E.Refused, E.select_pairs, loaded, mp, bad_sha)
+        for bad_sha in (None, ""):
+            expect_raises(E.Refused, E.select_pairs, loaded, mp, bad_sha, text="expected sha256")
+        for bad_sha in ("0" * 64, sha[:-1] + ("0" if sha[-1] != "0" else "1")):
+            expect_raises(E.Refused, E.select_pairs, loaded, mp, bad_sha, text="sha mismatch")
+        expect_raises(M.ManifestError, M.load_manifest, empty_path := _manifest(td, [], ["a"], "e0.json")[0], M.sha256_file(empty_path), text="no val clips")
         leak, lsha = _manifest(td, ["a", "b"], ["b", "c"], "leak.json")
         expect_raises(E.Refused, E.select_pairs, loaded, leak, lsha, text="leakage")
         none, nsha = _manifest(td, ["zzz"], ["a"], "none.json")
@@ -748,6 +752,164 @@ def test_compare_gates_text_uses_baseline() -> None:
     assert "NO BASELINE RUN" in E.gates_text([good])
     t = E.table([base, good])
     assert t.count("\n") > 15 and "finetuned" in t
+
+
+
+# ---- survivors of mutation pass 1, killed here -----------------------------------------------------------------
+def _ssim_reference(a, b):
+    """Independent SSIM: explicit 11x11 gaussian (sigma 1.5, normalised), symmetric (reflect) padding, C1 = 6.5025, C2 = 58.5225."""
+    g = np.exp(-((np.arange(11) - 5) ** 2) / (2 * 1.5 ** 2))
+    k = np.outer(g, g)
+    k /= k.sum()
+    h, w = a.shape[:2]
+    out = np.zeros((h, w))
+    for ch in range(3):
+        x = np.pad(a[..., ch].astype(np.float64), 5, mode="symmetric")
+        y = np.pad(b[..., ch].astype(np.float64), 5, mode="symmetric")
+        for i in range(h):
+            for j in range(w):
+                wx, wy = x[i:i + 11, j:j + 11], y[i:i + 11, j:j + 11]
+                mx, my = (k * wx).sum(), (k * wy).sum()
+                vx, vy = (k * wx * wx).sum() - mx * mx, (k * wy * wy).sum() - my * my
+                cxy = (k * wx * wy).sum() - mx * my
+                out[i, j] += ((2 * mx * my + 6.5025) * (2 * cxy + 58.5225)) / ((mx * mx + my * my + 6.5025) * (vx + vy + 58.5225))
+    return out / 3.0
+
+
+def test_ssim_matches_independent_reference() -> None:
+    r = np.random.RandomState(4)
+    for shape in ((12, 13, 3), (3, 20, 3), (1, 1, 3)):
+        a = r.randint(0, 256, shape, dtype=np.uint8)
+        b = np.clip(a.astype(np.int16) + r.randint(-40, 41, shape), 0, 255).astype(np.uint8)
+        ref = _ssim_reference(a, b)
+        assert abs(M.ssim_map(a, b) - ref).max() < 1e-9, shape
+        assert abs(M.ssim(a, b) - ref.mean()) < 1e-9
+    a = r.randint(0, 256, (12, 13, 3), dtype=np.uint8)
+    b = np.clip(a.astype(np.int16) + r.randint(-40, 41, a.shape), 0, 255).astype(np.uint8)
+    m = np.zeros((12, 13), np.uint8)
+    m[2:6, 3:9] = 1
+    assert abs(M.ssim(a, b, m) - _ssim_reference(a, b)[m != 0].mean()) < 1e-9, "masked SSIM averages the map over the mask only"
+    assert M.PSNR_CAP == 100.0 and M.psnr(a, a) == 100.0
+    # a difference far from the mask (> window radius) cannot touch the masked score
+    c = a.copy()
+    c[:, 30 - 20:] = 0
+    wide = r.randint(0, 256, (10, 40, 3), dtype=np.uint8)
+    wide2 = wide.copy()
+    wide2[:, 30:] = 0
+    mm = np.zeros((10, 40), np.uint8)
+    mm[:, :20] = 1
+    assert M.ssim(wide, wide2, mm) == 1.0 and M.ssim(wide, wide2) < 1.0
+
+
+def test_lpips_lite_pinned_values() -> None:
+    """Characterization pins (the metric is a proxy defined by this code): they guard the feature set, the levels and the masking."""
+    a = synth(0)["target"]
+    b = synth(0)["rv"]
+    m = synth(0)["valid"]
+    got = (M.lpips_lite(a, b), M.lpips_lite(a, b, m), M.lpips_lite(a, b, 1 - m))
+    want = LPIPS_PINS
+    assert all(abs(g - w) < 1e-9 for g, w in zip(got, want)), (got, want)
+    # a step edge: colour, Laplacian and gradient channels all contribute; flat vs flat differs only in colour
+    flat = np.full((16, 16, 3), 100, np.uint8)
+    step = flat.copy()
+    step[:, 8:] = 200
+    s_ = M.lpips_lite(flat, step)
+    assert abs(s_ - LPIPS_STEP_PIN) < 1e-9, s_
+
+
+def test_consistency_gradient_limits_between() -> None:
+    lab = np.zeros((30, 30), np.uint8)
+    lab[2:28, 2:28] = 1
+    v = np.ones((30, 30), np.uint8)
+    ref = np.full((30, 30, 3), 100, np.uint8)
+
+    def ramp(slope, x0, x1, axis=1):
+        """Triangle wave of slope +-slope over [x0, x1) (zero mean-ish, returns to the reference level): gradient energy ~ slope * width / 24."""
+        out = ref.astype(np.int16)
+        i = np.arange(x1 - x0, dtype=np.int16)
+        tri = slope * np.minimum(i, x1 - x0 - 1 - i)
+        if axis == 1:
+            out[:, x0:x1] += tri[None, :, None]
+        else:
+            out[x0:x1, :] += tri[:, None, None]
+        return np.clip(out, 0, 255).astype(np.uint8)
+    for x1, want in ((20, 0), (24, 1)):                  # slope 4: width 17 -> ~2.5 (< 3, > 2), width 21 -> ~3.2 (> 3)
+        out = ramp(4, 3, x1)
+        e = float(M._grad_mag(out)[3:27, 3:27].mean())
+        assert (2.2 < e < 2.8) if want == 0 else (3.05 < e < 3.6), e
+        assert M.label_consistency(out, lab, v, ref)["valid"]["n_inconsistent"] == want, (x1, e)
+    # exactly 3.0 levels/px of added gradient energy is within the limit (float noise must not decide)
+    exact = np.clip(100 + 3 * (np.arange(30)[None, :, None] - 15), 0, 255).astype(np.uint8).repeat(30, axis=0).repeat(3, axis=2)
+    assert M.label_consistency(exact, lab, v, ref)["valid"]["n_inconsistent"] == 0
+    # vertical texture counts too (gradient is 2D, not x only)
+    assert M.label_consistency(ramp(4, 3, 27, axis=0), lab, v, ref)["valid"]["n_inconsistent"] == 1
+    # ref_valid: a difference only where the reference is not valid is not inconsistent
+    rvm = np.zeros((30, 30), np.uint8)
+    rvm[:, :15] = 1
+    out = ref.copy()
+    out[:, 18:] = 255
+    assert M.label_consistency(out, lab, v, ref, rvm)["valid"]["n_inconsistent"] == 0
+    assert M.label_consistency(out, lab, v, ref)["valid"]["n_inconsistent"] == 1
+
+
+def test_labels_reference_is_median_not_mean() -> None:
+    rv = np.zeros((20, 20, 3), np.uint8)
+    rv.flat[:] = 0
+    rv[:12] = 255                                       # 60 % white, 40 % black: median 255, mean 153
+    lab = np.ones((20, 20), np.uint8)
+    v = np.ones((20, 20), np.uint8)
+    out = np.full((20, 20, 3), 255, np.uint8)
+    assert M.contradiction_labels(out, rv, v, lab)["valid"]["n_bad"] == 0
+    out2 = np.zeros((20, 20, 3), np.uint8)
+    assert M.contradiction_labels(out2, rv, v, lab)["valid"]["n_bad"] == 400
+
+
+def test_rv_deviation_band_edges() -> None:
+    p = synth(0)
+    rv, v = p["rv"], p["valid"]
+    for dev, want in ((16, 0.0), (17, 1.0)):
+        o = rv.copy().astype(np.int16)
+        o[:, :, 1] += dev
+        o = np.clip(o, 0, 255)
+        rv2 = np.clip(rv.astype(np.int16), 0, 238).astype(np.uint8)
+        o2 = np.clip(rv2.astype(np.int16) + np.array([0, dev, 0]), 0, 255).astype(np.uint8)
+        assert M.rv_deviation(o2, rv2, v)["total"]["frac_over"] == want, dev
+    # a 16-px wavelength sinusoid of amplitude 20 survives a sigma-4 low-pass at ~0.29: mean abs ~3.7 (sigma 8 -> 0.09, sigma 2 -> 9)
+    xx = np.arange(64)[None, :, None]
+    wave = (20 * np.sin(2 * np.pi * xx / 16)).repeat(64, axis=0).repeat(3, axis=2)
+    base = np.full((64, 64, 3), 128, np.uint8)
+    out = np.clip(base + wave, 0, 255).astype(np.uint8)
+    d = M.rv_deviation(out, base, np.ones((64, 64), np.uint8))
+    assert 2.5 < d["low"]["mean_abs_dev"] < 5.0 and d["high"]["mean_abs_dev"] > 8.0, d
+
+
+def test_latency_excludes_first_call_with_fake_clock() -> None:
+    class Clock:
+        def __init__(self, ticks):
+            self.t = iter(ticks)
+
+        def perf_counter(self):
+            return next(self.t)
+    saved = E.time
+    try:
+        pairs = [synth(i, clip="a", t=float(i)) for i in range(4)]
+        E.time = Clock([0.0, 0.100, 1.0, 1.001, 2.0, 2.001, 3.0, 3.001])
+        r = E.run_eval(pairs, lambda rv, v: rv.copy(), steps=2)
+        lat = r["latency_ms"]
+        assert abs(lat["first_call"] - 100.0) < 1e-6 and abs(lat["frame_p50"] - 1.0) < 1e-6 and abs(lat["per_step_p50"] - 0.5) < 1e-6, lat
+        E.time = Clock([0.0, 0.100, 1.0, 1.001])
+        r2 = E.run_eval(pairs[:2], lambda rv, v: rv.copy())
+        assert abs(r2["latency_ms"]["frame_p95"] - np.percentile([100.0, 1.0], 95)) < 1e-6, "with < 3 frames nothing is dropped"
+    finally:
+        E.time = saved
+
+
+def test_ac_equality_edges() -> None:
+    base = _res(lp_hole=1.0, seam=1.0)
+    assert E.ac_verdicts(_res(psnr_hole=30.0, lp_hole=0.9, seam=1.05), base)["A1_hole_quality"]["status"] == "PASS"
+    assert E.ac_verdicts(_res(psnr_hole=30.0, lp_hole=0.9, seam=1.05), base)["A3_seam"]["status"] == "PASS"
+    assert E.ac_verdicts(_res(psnr_hole=30.0, lp_hole=0.9001, seam=1.0501), base)["A1_hole_quality"]["status"] == "FAIL"
+    assert E.ac_verdicts(_res(psnr_hole=30.0, lp_hole=0.9001, seam=1.0501), base)["A3_seam"]["status"] == "FAIL"
 
 
 # ---- hypothesis properties ---------------------------------------------------------------------------------------------

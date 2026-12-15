@@ -272,10 +272,8 @@ def rv_deviation(out, rv, valid):
 
 
 # ---- contradiction family (the FAIL gates) ------------------------------------------------------------
-def _sets(v, extra=None):
-    """The two reported pixel sets: valid and hole, optionally intersected with a mask."""
-    if extra is None:
-        return {"valid": v, "hole": ~v}
+def _sets(v, extra):
+    """The two reported pixel sets: valid and hole, each intersected with a mask."""
     return {"valid": v & extra, "hole": (~v) & extra}
 
 
@@ -354,7 +352,7 @@ def label_consistency(out, labels, valid, ref, ref_valid=None):
             if int(m.sum()) < CONS_MIN_PX:
                 continue
             cd = float(np.abs(o[m].astype(np.float64).mean(axis=0) - r[m].astype(np.float64).mean(axis=0)).max())
-            ge = float(go[m].mean() - gr[m].mean())
+            ge = round(float(go[m].mean() - gr[m].mean()), 9)   # float noise must not decide a verdict at the limit
             res[k]["n_entries"] += 1
             if cd > CONS_COLOR_THRESH or ge > CONS_GRAD_THRESH:
                 res[k]["n_inconsistent"] += 1

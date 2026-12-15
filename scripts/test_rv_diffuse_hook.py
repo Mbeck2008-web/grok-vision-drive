@@ -222,7 +222,7 @@ def h5b_lock():
     check("H5b drawn_mask(valid) == lock_mask(valid) == valid > 0", np.array_equal(drawn_mask(valid=v), lock_mask(v)) and drawn_mask(valid=v).tolist() == [[False, True], [True, False]])
     lay = {k: np.zeros((4, 4), bool) for k in ("observed", "hole", "memory", "sky", "shadow")}
     lay["observed"][0, 0] = lay["hole"][1, 1] = lay["memory"][2, 2] = lay["sky"][3, 3] = lay["shadow"][0, 3] = True
-    check("H5b drawn_mask(layers) = observed|hole|memory|sky|shadow", int(drawn_mask(layers=lay).sum()) == 5)
+    check("H5b drawn_mask(layers) = observed|memory|sky (locked {1,3,4}; hole fill and shadow stay free, GVD ruling)", drawn_mask(layers=lay).tolist() == [[True, False, False, False], [False, False, False, False], [False, False, True, False], [False, False, False, True]])
 
 
 def h5c_real_output():
@@ -241,7 +241,7 @@ def h5c_real_output():
         z = np.load(ROOT / "tests" / "fixtures" / "rv_diffuse" / f"zeroshot_old_{tag}.npz", allow_pickle=False)
         rv, valid, layer, old = z["rv"], z["valid"], z["layer"], z["out_old"]
         tri = tri_from_pair({"rv": rv, "valid": valid, "layer": layer})
-        L = valid > 0
+        L = np.isin(layer, (1, 3, 4))  # locked set {1,3,4} (GVD ruling)
         h_new, _, _ = hook(Replay(old))
         new = h_new.apply(rv, tri, lock=L)
         rn = LM.report(new, rv, L)
@@ -450,8 +450,8 @@ def h1_c1_render():
         want[L["observed"]] = VALID
         check("C1 tri mask: observed->VALID, memory->MEMORY, rest UNKNOWN", np.array_equal(tri, want) and (tri == VALID).any())
         solid = np.all(img_on == (50, 60, 70), axis=2)
-        drawn = L["observed"] | L["hole"] | L["memory"] | L["sky"] | L["shadow"]
-        check("C1 lock mask handed to the hook = every drawn px (observed|hole|memory|sky|shadow), bool HxW",
+        drawn = L["observed"] | L["memory"] | L["sky"]
+        check("C1 lock mask handed to the hook = locked px (observed|memory|sky, layers {1,3,4}), bool HxW",
               spy.lock_seen is not None and spy.lock_seen.dtype == np.bool_ and np.array_equal(spy.lock_seen, drawn) and drawn.sum() > (tri == VALID).sum(), str(drawn.mean()))
         check("C1 hook output is the scene; overlays (ribbon/HUD) are drawn AFTER it", 0.2 < solid.mean() < 1.0 and not np.array_equal(img_on, img_off), f"solid {solid.mean():.3f}")
         check("C1 hook input is the scene without overlays (differs from the finished frame, same size)",
@@ -601,17 +601,59 @@ def c3_render_lock_is_drawn_mask():
         painted = np.all(img_on == (50, 60, 70), axis=2)
         check("C3 every drawn px is either byte-equal to the flag-off render or covered by an overlay; none shows the smoother paint",
               bool(np.all(same[drawn] | ~painted[drawn])) and not bool((painted & drawn).any()), f"drawn {drawn.mean():.3f}")
-        for name in ("memory", "hole", "sky", "shadow"):
+        for name in ("memory", "sky"):
             m = np.asarray(L[name], bool)
             if m.any():
                 check(f"C3 {name} px (fills/memory) never carry the smoother paint", not bool((painted & m).any()), f"{int(m.sum())} px")
-        check("C3 the never-drawn px do carry the smoother output somewhere", bool((painted & ~drawn).any()))
+        hole = np.asarray(L["hole"], bool)
+        check("C3 layer 2 (renderer hole fill) stays FREE: hole px carry the smoother output (GVD ruling)", hole.any() and float((painted & hole).sum() / hole.sum()) > 0.5, f"hole {int(hole.sum())} px, painted {int((painted & hole).sum())}")
+        check("C3 the free px (hole fill, shadow, unfilled) do carry the smoother output somewhere", bool((painted & ~drawn).any()))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def c4_layer2_free_through_hook():
+    """GVD ruling: through render_tick the lock is exactly observed|memory|sky; layer 2 hole fill and shadow are not locked."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("C4", "cv2 not installed")
+        return
+    import shutil
+
+    P = _load_P()
+    tmp, clip_dir = _fixture()
+    try:
+        clip = P.Clip(clip_dir)
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(480, 270)
+        enh = P.make_enhance(clip)
+        P.warm_memory(clip, enh, 0, 3, "all", road)
+        seen = {}
+
+        class Spy:
+            last = {}
+
+            def apply(self, img, tri, elapsed_s=0.0, lock=None):
+                seen["lock"] = None if lock is None else lock.copy()
+                return img
+
+        P.render_tick(clip, 4, chase, None, "all", road, "green", 10.0, enh=enh, smoother=Spy())
+        L = enh.last
+        lk = seen.get("lock")
+        want = L["observed"] | L["memory"] | L["sky"]
+        fr = {k: round(float(np.asarray(L[k]).mean()), 4) for k in ("observed", "hole", "memory", "sky", "shadow")}
+        check("C4 render lock == observed|memory|sky exactly", lk is not None and np.array_equal(lk, want), str(fr))
+        hole = np.asarray(L["hole"], bool)
+        check("C4 layer 2 hole fill px are not locked", lk is not None and bool(hole.any()) and not bool((lk & hole).any()), f"hole px {int(hole.sum())}")
+        sh = np.asarray(L["shadow"], bool)
+        check("C4 shadow px are not locked", lk is not None and ((not sh.any()) or not bool((lk & sh).any())), f"shadow px {int(sh.sum())}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_hook: {len(RES) - nf} passed, {nf} failed", flush=True)

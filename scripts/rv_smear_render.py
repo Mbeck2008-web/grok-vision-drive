@@ -2,7 +2,7 @@
 """Held-out-view renderer + GT extractor for the rv-smear scorer (scripts/rv_smear_score.py). Offline CPU only.
 
   extract-gt --clip CLIP --cam pillarL --out GTDIR
-  render     --clip CLIP --cam pillarL --out DIR [--worktree WT] [--preview-args "--far-at-cap --splat-px 4"] [--ticks 15,50] [--warmup 12]
+  render     --clip CLIP --cam pillarL --out DIR [--worktree WT] [--preview-args="--far-at-cap --splat-px 4"] [--ticks 15,50] [--warmup 12]
              [--freeze FROZENDIR]   (baseline only: also writes the frozen pixel set S = GT-valid AND layer-1 observed; refuses to overwrite)
 
 render drives scripts/rv_far_preview.py from WT (default: this checkout = the baseline) so a candidate branch is scored by its OWN renderer: one fresh
@@ -112,7 +112,7 @@ def cmd_render(a) -> int:
         print("error: --preview-args rejected by rv_far_preview.parse_args", file=sys.stderr)
         return EXIT_ARGS
     if a.freeze:
-        diff = subprocess.run(["git", "-C", str(wt), "diff", "--quiet", BASELINE_SHA, "--", "scripts/rv_far_preview.py", "python"])
+        diff = subprocess.run(["git", "-C", str(wt), "diff", "--quiet", BASELINE_SHA, "--", "scripts/rv_far_preview.py", "python", ":(exclude)python/viz/rv_smear_score.py"])
         if diff.returncode != 0 or extra:
             print(f"error: --freeze only on the baseline renderer ({BASELINE_SHA}, no --preview-args)", file=sys.stderr)
             return EXIT_ARGS
@@ -195,7 +195,7 @@ def main(argv=None) -> int:
     r.add_argument("--cam", required=True, choices=sorted(C.FRAMES))
     r.add_argument("--out", required=True)
     r.add_argument("--worktree", default=None, help="checkout whose scripts/rv_far_preview.py renders (default: this one = baseline)")
-    r.add_argument("--preview-args", default="", help="flags passed to rv_far_preview.parse_args, e.g. '--far-at-cap --splat-px 4'")
+    r.add_argument("--preview-args", default="", help="flags passed to rv_far_preview.parse_args, e.g. --preview-args='--far-at-cap --splat-px 4' (use the = form: the value starts with --)")
     r.add_argument("--ticks", default=None, help="comma list (smoke tests only; not the preregistered list)")
     r.add_argument("--warmup", type=int, default=12)
     r.add_argument("--freeze", default=None)

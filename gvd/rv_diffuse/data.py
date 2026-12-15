@@ -10,7 +10,10 @@
   {"train": [...], "val": [...]} (Tracer's data/rv_diffuse_split.json), {"splits": {"train", "val"}},
   or {"val_clips": [...]} (train = every other clip). Pairs come only from train / val. The manifest's
   holdout list, if any, is read as clip IDS only (never any holdout content) so an id that is also in
-  train/val is refused; a pair whose clip is in neither split is skipped. Training reads train only; val is for indicative numbers.
+  train/val is refused; with no train list (val_clips form) train = every clip not in val, so any
+  non-empty holdout list is refused there. This is an id check, not a proof of isolation (the same
+  recording under another id is not detectable). A pair whose clip is in neither split is skipped.
+  Training reads train only; val is for indicative numbers.
 * Synthetic pairs: procedural road scenes + simulated RV damage, so the fine-tune runs before real
   pairs exist. Damage: holes (UNKNOWN), stale memory patches (MEMORY), and INSIDE VALID px: seam lines,
   hatch noise, regional flicker gain, sensor noise. 'band' marks the seam/hatch px (all VALID).
@@ -123,7 +126,8 @@ def save_pair(path: str | Path, rv, valid, target, meta: dict) -> None:
 def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | None]:
     """{"train": clips or None (= every non-val clip), "val": clips} from a frozen, pinned manifest.
 
-    Refuses a manifest whose sha256 is not the pinned one. Reads only the train / val lists.
+    Refuses a manifest whose sha256 is not the pinned one. Reads the train / val lists, plus the holdout list as
+    clip ids only, to refuse holdout ids that overlap train/val (or any holdout id when there is no train list).
     """
     raw = Path(path).read_bytes()
     got = hashlib.sha256(raw).hexdigest()
@@ -139,11 +143,18 @@ def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | N
     train = None if train is None else {str(c) for c in train}
     if train is not None and train & val:
         raise ValueError(f"clips in both train and val: {sorted(train & val)}")
-    # holdout overlap guard: compares clip ids/keys only. No holdout pair, frame or label content is ever opened; a manifest with an empty or absent holdout list passes.
+    # holdout overlap guard (ported from #362 d80568f, moved to #361 by GVD ownership ruling): compares clip ids only.
+    # No holdout pair, frame or label content is ever opened; an empty or absent holdout list passes.
     hold = src.get("holdout", data.get("holdout", data.get("holdout_clips")))
     if hold:
         hold = {str(c) for c in hold}
-        bad = sorted(hold & (val | (train or set())))
+        if train is None:
+            # val_clips form: train = every clip not in val, so a holdout id outside val would be read as train.
+            bad = sorted(hold & val)
+            raise ValueError(f"manifest has no train list (train = every clip not in val), so holdout clip ids "
+                             f"cannot be kept out of train: {sorted(hold)}"
+                             + (f" (also in val: {bad})" if bad else ""))
+        bad = sorted(hold & (val | train))
         if bad:
             raise ValueError(f"clip ids in the holdout list are also in train/val: {bad}")
     return {"train": train, "val": val}

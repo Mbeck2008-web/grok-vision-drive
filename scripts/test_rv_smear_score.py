@@ -199,7 +199,8 @@ def main() -> None:
     x = np.array([0.2, 0.5, 0.1, 0.9, 0.4, 0.3, 0.7])
     a1, a2 = C.bootstrap_ci(x), C.bootstrap_ci(x)
     assert a1 == a2
-    assert C.bootstrap_ci(x, seed=7) != a1
+    xl = np.random.default_rng(3).normal(0, 1, 40)  # 7 discrete values can give coincident percentiles; 40 continuous values cannot
+    assert C.bootstrap_ci(xl, seed=7) != C.bootstrap_ci(xl) and not (C.boot_indices(7, seed=7) == C.boot_indices(7)).all()
     lo, hi = a1["ci"]
     assert lo <= a1["mean"] <= hi and abs(a1["mean"] - x.mean()) < 1e-15
     assert C.bootstrap_ci(np.full(9, 0.25))["ci"] == (0.25, 0.25)

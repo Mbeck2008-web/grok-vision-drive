@@ -1041,6 +1041,15 @@ def check_eval_cli() -> None:
         assert j["verdict"] == "judged" and "NOT AC" in j["label"] and "EXPLORATORY" in j["label"] and j["locked_args"] is False
         assert j["n"] == 2 and j["held_out"] == "pillarL" and j["warmup_ticks"] == 2 and "P4_rss" in j and "P5_time" in j
         assert j["load_avg_start"] and j["load_avg_end"] and "densify_s_agree_med" in j and "densify_s_render_med" in j
+        # L1/L1b: end-to-end per tick includes gather, BEV-memory ingest, densify and render; P5 is judged on it (GVD ruling 11:19)
+        assert set(j["stage_s_med"]) == {"gather", "ingest", "densify_render", "densify_agree", "render_on", "render_off"}, j["stage_s_med"]
+        assert all(v is not None and v >= 0 for v in j["stage_s_med"].values()) and j["stage_s_med"]["ingest"] > 0
+        assert j["e2e_bar_s"] == 1.5 and j["e2e_s_med"] is not None
+        for rr in json.loads(Path(o).read_text())["rows"]:
+            st = rr["stage_s"]
+            assert rr["e2e_s"] >= st["gather"] + st["ingest"] + st["densify_render"] + st["render_on"] - 4e-4, rr
+            assert rr["e2e_s"] > rr["densify_s_render"], rr
+        assert j["P5_time"] == (j["e2e_s_med"] <= 1.5)
         # no labels (all-zero sem): NOT JUDGED -> exit 3, neutral numbers, no pass / fail booleans
         for f in sorted(cdir.glob("raw/*_sem/*/*.png")):
             old = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)

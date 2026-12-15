@@ -89,7 +89,9 @@ def main(argv=None) -> int:
         for j in range(max(0, i - a.warmup), i):
             cj, _u = P.gather(clip, j, "all", road)  # held-out cam skipped inside gather
             P.update_memory(P.Enhance(memory=None), clip, j, cj)
+        t0 = time.perf_counter()
         cloud, _used = P.gather(clip, i, "all", road)
+        dt_gather = time.perf_counter() - t0
         assert not np.any(cloud.cam_index == k)
         cam = clip.source_pose(ho)
         dcm = cv2.imread(str(clip.frame_file(ho, i, "_depth")), cv2.IMREAD_UNCHANGED)
@@ -97,23 +99,38 @@ def main(argv=None) -> int:
         depth = F.recorded_depth_to_m(dcm, clip.cams[ho]["far_m"])
         valid = np.isfinite(depth) & (depth > 0) & (sem != sky)
         gvalid = valid & np.isin(sem, list(ground))
-        off = F.render_splats(cloud.pts, cloud.cols, cloud.foot, cam, labels=cloud.cam_index.astype(np.int32))
         # timing 1: with agreement stats (the 28eefc5 definition)
-        t0 = time.time()
+        t0 = time.perf_counter()
         world = clip.to_world(cloud.pts, i)
         res = DZ.densify(world, cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, ground_ids=ground, dynamic_ids=dynamic,
                          memory=clip.bev_memory, t_now=float(clip.t[i]), held_out_source=k)
         _ = clip.to_origin(np.concatenate([res.mem_pts, res.fill_pts]), i) if (res.mem_pts.shape[0] + res.fill_pts.shape[0]) else None
-        dt_agree = time.time() - t0
+        dt_agree = time.perf_counter() - t0
         # timing 2: the render path (agreement off) = what rv_far_preview calls
-        t0 = time.time()
+        t0 = time.perf_counter()
         out, bstats, _nb = P.bev_densify_cloud(clip, i, cloud, None)
-        dt_render = time.time() - t0
+        dt_render = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        off = F.render_splats(cloud.pts, cloud.cols, cloud.foot, cam, labels=cloud.cam_index.astype(np.int32))
+        dt_render_off = time.perf_counter() - t0
+        t0 = time.perf_counter()
         on = F.render_splats(out.pts, out.cols, out.foot, cam, labels=out.cam_index.astype(np.int32))
+        dt_render_on = time.perf_counter() - t0
+        # the live preview ingests this tick into the BEV memory after drawing it (update_memory): part of the tick's cost
+        t0 = time.perf_counter()
+        P.bev_ingest(clip, i, cloud)
+        dt_ingest = time.perf_counter() - t0
+        # GVD ruling 11:19: the 1.5 s bar is END-TO-END per tick = gather + ingest + densify (render path) + render (+ agreement
+        # when on; the preview renders with agreement off). Diagnostic only; the bar is unchanged.
+        e2e = dt_gather + dt_ingest + dt_render + dt_render_on
+        e2e_agree = dt_gather + dt_ingest + dt_agree + dt_render_on
         nv, ng = max(int(valid.sum()), 1), max(int(gvalid.sum()), 1)
         row = {"i": i, "points": int(cloud.pts.shape[0]), "fills": int(res.fill_pts.shape[0]),
                "mem_points": int(res.mem_pts.shape[0]), "mem_cells_drawn": res.stats["mem_cells_drawn"], "memory_voxels": len(clip.bev_memory),
                "densify_s_agree": round(dt_agree, 3), "densify_s_render": round(dt_render, 3),
+               "stage_s": {"gather": round(dt_gather, 4), "ingest": round(dt_ingest, 4), "densify_render": round(dt_render, 4),
+                           "densify_agree": round(dt_agree, 4), "render_on": round(dt_render_on, 4), "render_off": round(dt_render_off, 4)},
+               "e2e_s": round(e2e, 4), "e2e_agree_s": round(e2e_agree, 4),
                "hole_off": float((valid & ~off.observed).sum()) / nv, "hole_on": float((valid & ~on.observed).sum()) / nv,
                "ghole_off": float((gvalid & ~off.observed).sum()) / ng, "ghole_on": float((gvalid & ~on.observed).sum()) / ng,
                "seam_off": seam_frac(off.rgb, off.observed, off.label), "seam_on": seam_frac(on.rgb, on.observed, on.label),
@@ -137,6 +154,11 @@ def main(argv=None) -> int:
          "mem_points_med": med("mem_points"), "mem_cells_drawn_med": med("mem_cells_drawn"), "fills_med": med("fills"),
          "memory_voxels_med": med("memory_voxels"),
          "densify_s_agree_med": med("densify_s_agree"), "densify_s_render_med": med("densify_s_render"),
+         "stage_s_med": {kk: (float(np.median([r["stage_s"][kk] for r in rows])) if rows else None)
+                         for kk in ("gather", "ingest", "densify_render", "densify_agree", "render_on", "render_off")},
+         "e2e_s_med": med("e2e_s"), "e2e_agree_s_med": med("e2e_agree_s"),
+         "e2e_bar_s": PREREG["densify_s_median_max"],
+         "e2e_scope": "end-to-end per tick (GVD ruling 11:19): gather + BEV-memory ingest + densify + render; agreement reported separately",
          "load_avg_start": [round(x, 2) for x in load_start], "load_avg_end": [round(x, 2) for x in os.getloadavg()],
          "wall_s": round(time.time() - t_start, 1), "peak_rss_gb": round(rss_gb, 3), "prereg": PREREG}
     no_ground = all(r["stats"]["cells_ground"] == 0 for r in rows)
@@ -160,7 +182,7 @@ def main(argv=None) -> int:
         s["P3_agree"] = (s["agree_ground_color_p95_med"] is not None and s["agree_ground_color_p95_med"] <= PREREG["agree_color_p95_max"]
                          and s["agree_ground_height_p95_med"] <= PREREG["agree_height_p95_max"])
         s["P4_rss"] = rss_gb <= PREREG["rss_gb_max"]
-        s["P5_time"] = s["densify_s_render_med"] <= PREREG["densify_s_median_max"]
+        s["P5_time"] = s["e2e_s_med"] <= PREREG["densify_s_median_max"]
     Path(a.out).write_text(json.dumps({"summary": s, "rows": rows}, indent=1))
     print(json.dumps(s))
     return code

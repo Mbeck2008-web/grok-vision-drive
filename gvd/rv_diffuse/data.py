@@ -6,6 +6,11 @@
   3 memory 4 sky 5 shadow) and mem_valid. Tracer's builder writes valid as binary 0/1 (= drawn:
   observed|hole|memory|sky) plus layer, so the smoother's tri-state mask comes from layer when it is
   present: VALID = observed, MEMORY = memory, UNKNOWN = everything else (see tri_from_pair).
+* 3D conditioning keys (optional, CHANGE 7:52): depth (HxW float32, metres from the fused render; <= 0 or
+  non-finite = no point) and bev (HxWx4 float32, BEV height + RGB resampled to the render grid; NaN height =
+  unknown), see gvd.rv_diffuse.geometry. Tracer's pairs (split v1/v2) do NOT carry them: the fused-render depth
+  and the BEV map are not saved by the pair builder yet, so real pairs train with zero 3D planes until the 3D
+  side (gvd/rv-3d-densify) writes them. Synthetic pairs carry both.
 * Split manifest: real pairs are used ONLY through a frozen, sha256-pinned manifest. Accepted forms:
   {"train": [...], "val": [...]} (Tracer's data/rv_diffuse_split.json), {"splits": {"train", "val"}},
   or {"val_clips": [...]} (train = every other clip). Only "train" and "val" are ever read: any
@@ -26,9 +31,11 @@ import cv2
 import numpy as np
 
 from . import MEMORY, UNKNOWN, VALID
+from .geometry import check_bev, check_depth
 
 PAIR_KEYS = ("rv", "valid", "target", "meta")
 OPTIONAL_KEYS = ("layer", "mem_valid")
+GEO_KEYS = ("depth", "bev")
 LAYER_OBSERVED, LAYER_MEMORY = 1, 3
 
 
@@ -81,6 +88,10 @@ def validate_pair(d: dict) -> dict:
             if a.shape != rv.shape[:2] or a.dtype != np.uint8:
                 raise ValueError(f"{k} must be HxW uint8, got {a.shape} {a.dtype}")
             out[k] = a
+    if d.get("depth") is not None:
+        out["depth"] = check_depth(d["depth"], rv.shape[:2])
+    if d.get("bev") is not None:
+        out["bev"] = check_bev(d["bev"], rv.shape[:2])
     out["tri"] = tri_from_pair(out)
     out["loss_mask"] = loss_mask_from_pair(out)
     return out
@@ -92,7 +103,7 @@ def load_pair(path: str | Path) -> dict:
         missing = [k for k in PAIR_KEYS if k not in z.files]
         if missing:
             raise ValueError(f"{path}: missing keys {missing}")
-        d = {k: z[k] for k in PAIR_KEYS + OPTIONAL_KEYS if k in z.files}
+        d = {k: z[k] for k in PAIR_KEYS + OPTIONAL_KEYS + GEO_KEYS if k in z.files}
     return d
 
 
@@ -101,15 +112,16 @@ def iter_pairs(path: str | Path) -> Iterator[dict]:
     if np.asarray(d["rv"]).ndim == 4:
         metas = np.asarray(d["meta"]).reshape(-1)
         for i in range(d["rv"].shape[0]):
-            item = {k: d[k][i] for k in ("rv", "valid", "target") + OPTIONAL_KEYS if k in d}
+            item = {k: d[k][i] for k in ("rv", "valid", "target") + OPTIONAL_KEYS + GEO_KEYS if k in d}
             yield validate_pair({**item, "meta": metas[i]})
     else:
         yield validate_pair(d)
 
 
-def save_pair(path: str | Path, rv, valid, target, meta: dict) -> None:
-    validate_pair({"rv": rv, "valid": valid, "target": target, "meta": json.dumps(meta)})
-    np.savez_compressed(path, rv=rv, valid=valid, target=target, meta=np.array(json.dumps(meta)))
+def save_pair(path: str | Path, rv, valid, target, meta: dict, *, depth=None, bev=None) -> None:
+    geo = {k: np.asarray(v, np.float32) for k, v in (("depth", depth), ("bev", bev)) if v is not None}
+    validate_pair({"rv": rv, "valid": valid, "target": target, "meta": json.dumps(meta), **geo})
+    np.savez_compressed(path, rv=rv, valid=valid, target=target, meta=np.array(json.dumps(meta)), **geo)
 
 
 def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | None]:
@@ -174,7 +186,7 @@ def crop_pair(rng: np.random.Generator, pair: dict, size: int, min_valid: float 
         if frac >= min_valid:
             break
     y, x = best
-    keys = [k for k in ("rv", "valid", "tri", "target", "loss_mask") if k in pair]
+    keys = [k for k in ("rv", "valid", "tri", "target", "loss_mask") + GEO_KEYS if k in pair]
     out = {k: pair[k][y:y + size, x:x + size] for k in keys}
     out["meta"] = pair.get("meta", {})
     return out
@@ -313,8 +325,28 @@ def synth_pair(seed: int, h: int = 128, w: int = 128) -> dict:
     rng = np.random.default_rng(seed)
     target = synth_scene(rng, h, w)
     rv, valid, band = synth_damage(rng, target)
-    return {"rv": rv, "valid": valid, "tri": valid, "target": target, "band": band,
+    depth, bev = synth_geo(np.random.default_rng([seed, 7]), target, valid)
+    return {"rv": rv, "valid": valid, "tri": valid, "target": target, "band": band, "depth": depth, "bev": bev,
             "meta": {"clip": f"synthetic-{seed}", "t": 0, "cam": "synthetic"}}
+
+
+def synth_geo(rng: np.random.Generator, target: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Synthetic 3D planes for a synthetic pair (own rng: rv / valid / target are unchanged by this).
+    depth: flat ground below a horizon row (pinhole: d ~ 1/(row - horizon)), no fused point in sky or in
+    UNKNOWN holes. bev: height 0 on the ground, colour = the true scene slightly blurred (other cameras saw
+    it), ~10 % of cells unknown, none above the horizon. So the BEV carries information inside the holes."""
+    h, w = valid.shape
+    hz = 0.4 * h
+    rows = np.arange(h, dtype=np.float32)[:, None] - hz
+    depth = np.where(rows > 0, 1.6 * max(h, 1) / np.maximum(rows, 1e-3), 0.0).astype(np.float32)
+    depth = np.broadcast_to(depth, (h, w)).copy()
+    depth[valid == UNKNOWN] = 0.0
+    bev = np.zeros((h, w, 4), np.float32)
+    bev[..., 1:] = cv2.GaussianBlur(target, (0, 0), 1.5).astype(np.float32)
+    unknown = (rng.random((h, w)) < 0.1) | np.broadcast_to(rows <= 0, (h, w))
+    bev[..., 0] = np.where(unknown, np.nan, 0.0)
+    bev[unknown, 1:] = 0.0
+    return depth, bev
 
 
 def synth_sequence(seed: int, frames: int = 8, h: int = 128, w: int = 128) -> list[dict]:

@@ -5,10 +5,10 @@ Guarantees (from the spec + Skeptic pre-gate), one or more checks each:
 G1 contract: smooth(rv HxWx3 uint8, valid HxW, steps=K) -> HxWx3 uint8 for any HxW >= 1, K = 1..4.
 G2 mask convention: tri-state 0 UNKNOWN / 1 MEMORY / 2 VALID; binary 0/1 only when asked
    (binary_mask=True); anything else raises.
-G3 valid low band (default): on VALID px the masked 8x8 block means of the output equal rv's
+G3 valid low band (strict=False, legacy opt-in; was the default before CHANGE 7:52): on VALID px the masked 8x8 block means of the output equal rv's
    (float: exact; uint8: <= LOWBAND_BOUND); the sigma=4 masked Gaussian band is pulled to rv's;
    non-VALID px are untouched by the projection; the high band stays the model's (no hard blend).
-G4 strict=True: VALID px == rv bit-exact; feather only into MEMORY px.
+G4 strict=True (DEFAULT since CHANGE 7:52): VALID px == rv bit-exact (hole-only rule: test_rv_diffuse_lora).
 G5 determinism: same seed -> same output; seed changes the noise.
 G6 LoRA: base weights frozen, adapters zero-init (wrapping changes nothing), only adapters train,
    one fixed batch overfits (loss falls clearly), checkpoints only outside the repo.
@@ -305,9 +305,10 @@ def test_smooth_valid_rules() -> None:
         p = synth_pair(30 + s, 48, 64)
         vm = p["valid"] == VALID
         for k in (1, 4):
-            o = m.smooth(p["rv"], p["valid"], steps=k)
+            o = m.smooth(p["rv"], p["valid"], steps=k, strict=False)  # legacy low-band mode, now opt-in
             assert block_deviation(o, p["rv"], vm) <= LOWBAND_BOUND
-            assert (o[vm] != p["rv"][vm]).any()                   # no hard blend by default: HF is free
+            assert (o[vm] != p["rv"][vm]).any()                   # no hard blend in low-band mode: HF is free
+            assert np.array_equal(m.smooth(p["rv"], p["valid"], steps=k)[vm], p["rv"][vm])   # default = strict
             so = m.smooth(p["rv"], p["valid"], steps=k, strict=True, feather_px=2)
             assert np.array_equal(so[vm], p["rv"][vm])
         b = (p["valid"] == VALID).astype(np.uint8)

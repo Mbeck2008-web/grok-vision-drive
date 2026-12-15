@@ -508,7 +508,7 @@ def test_pairs_carry_depth_and_bev_and_training_uses_them() -> None:
         c = crop_pair(np.random.default_rng(0), rd, 32)
         assert c["depth"].shape == (32, 32) and c["bev"].shape == (32, 32, 4)
         man = Path(td) / "split.json"
-        man.write_text(json.dumps({"train": ["c1"], "val": []}))
+        man.write_text(json.dumps({"train": ["c1"], "val": ["c2"]}))
         sha = hashlib.sha256(man.read_bytes()).hexdigest()
         s = PairStream(d, load_split_manifest(man, sha), "train").sample(np.random.default_rng(1), 32)
         assert "depth" in s and "bev" in s

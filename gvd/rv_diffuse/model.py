@@ -12,9 +12,14 @@ Conditioning on (rv, valid):
     (mask = UNKNOWN fraction per latent px). A 4-channel UNet (SDXS) gets conv_in widened by
     enable_condition() to [z_t | valid/2, z_rv] through a zero-initialised, trainable side conv
     (CondConvIn): zero-shot it is the plain model; the LoRA fine-tune learns to use rv + valid.
-  * pixel rules after decoding (see gvd.rv_diffuse): VALID px keep rv's low band (exact 8x8 masked
-    block means; sigma=4 Gaussian band pulled to rv), MEMORY / UNKNOWN px are free. strict=True copies
-    VALID px from rv bit-exact instead.
+  * 3D conditioning (CHANGE 7:52, Michael): GEO_CHANNELS more zero-init conv_in channels carry per-pixel
+    depth from the fused render + a BEV crop aligned to the render (gvd.rv_diffuse.geometry). They are a
+    separate weight slice computed as its own conv, so with zero weight they add exactly 0.0: step-0 output
+    is bit-identical to the model without them. Missing depth / BEV -> zero planes -> also exactly 0.
+  * pixel rules after decoding (see gvd.rv_diffuse): strict=True (DEFAULT): only holes (UNKNOWN) may change;
+    every VALID and MEMORY px is copied from rv bit-exact. strict=False (legacy opt-in, #361 behaviour):
+    VALID px keep rv's low band only (8x8 block means), MEMORY / UNKNOWN px are free -> visibly smears
+    a frame whose valid px are mostly MEMORY (the zero-shot smear on clip015).
 
 Backbone interface (nn.Module): pad_multiple, alphas_cumprod (1-D), encode(x[-1,1]) -> z,
 decode(z) -> x[-1,1], predict_eps(z, t, cond=None) -> eps, lora_root() -> module for LoRA,
@@ -34,7 +39,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import VALID
-from .consistency import check_rv, hard_blend, prefill, project_lowband, to_uint8, tri_state
+from .consistency import check_rv, keep_non_holes, prefill, project_lowband, to_uint8, tri_state
+from .geometry import GEO_CHANNELS, geo_planes
 
 MAX_STEPS = 8
 LORA_TARGETS = ("to_q", "to_k", "to_v", "to_out.0")
@@ -84,10 +90,18 @@ class CondConvIn(nn.Module):
     """conv_in widened for extra condition channels: base(x[:, :n]) + lora_cond(x[:, n:]).
 
     base frozen; lora_cond zero-initialised (so the widened model starts identical) and trainable.
+    split (channel counts summing to extra, e.g. (5, GEO_CHANNELS)): each group is convolved with its own
+    slice of lora_cond.weight and the results summed, so an all-zero group adds exactly 0.0 (a zero-init
+    group is bit-exact to the model without it, not just close). Input may omit whole trailing groups
+    (= zero planes for them); any other channel count fails in the conv.
     """
 
-    def __init__(self, base: nn.Conv2d, extra: int):
+    def __init__(self, base: nn.Conv2d, extra: int, split: tuple[int, ...] | None = None):
         super().__init__()
+        split = tuple(int(c) for c in (split or (extra,)))
+        if sum(split) != extra or min(split) < 1:
+            raise ValueError(f"split {split} must be positive and sum to {extra}")
+        self.split = split
         self.base = base
         base.requires_grad_(False)
         self.n_base = base.in_channels
@@ -97,7 +111,19 @@ class CondConvIn(nn.Module):
         self.in_channels = base.in_channels + extra
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.base(x[:, :self.n_base]) + self.lora_cond(x[:, self.n_base:])
+        out = self.base(x[:, :self.n_base])
+        if len(self.split) == 1:
+            return out + self.lora_cond(x[:, self.n_base:])
+        c = self.lora_cond
+        have = x.shape[1] - self.n_base
+        a = 0
+        for k in self.split:
+            if a == have:   # trailing groups absent (e.g. no 3D planes passed): they would add exactly 0
+                break
+            out = out + F.conv2d(x[:, self.n_base + a:self.n_base + a + k], c.weight[:, a:a + k].contiguous(), None,
+                                 c.stride, c.padding, c.dilation, c.groups)
+            a += k
+        return out
 
 
 class LoRAConv2d(nn.Module):
@@ -220,9 +246,9 @@ class TinyBackbone(nn.Module):
     def lora_root(self) -> nn.Module:
         return self.unet
 
-    def widen(self, extra: int) -> None:
-        self.unet["conv_in"] = CondConvIn(self.unet["conv_in"], extra)
-        self.cond_mode = "widened"
+    def widen(self, extra: int, split: tuple[int, ...] | None = None, mode: str = "widened") -> None:
+        self.unet["conv_in"] = CondConvIn(self.unet["conv_in"], extra, split)
+        self.cond_mode = mode
 
 
 class DiffusersBackbone(nn.Module):
@@ -292,9 +318,9 @@ class DiffusersBackbone(nn.Module):
     def lora_root(self) -> nn.Module:
         return self.unet
 
-    def widen(self, extra: int) -> None:
-        self.unet.conv_in = CondConvIn(self.unet.conv_in, extra)
-        self.cond_mode = "widened"
+    def widen(self, extra: int, split: tuple[int, ...] | None = None, mode: str = "widened") -> None:
+        self.unet.conv_in = CondConvIn(self.unet.conv_in, extra, split)
+        self.cond_mode = mode
 
 
 # ------------------------------------------------------------------ smoother
@@ -308,11 +334,12 @@ class RVSmoother(nn.Module):
         self.backbone = backbone
         self.strength = float(strength)
         self.seed = int(seed)
+        self.n_geo = 0          # 3D condition planes in conv_in (GEO_CHANNELS after enable_condition(geo=True))
 
     @classmethod
     def from_pretrained(cls, name: str | None = None, *, weights_root=None, lora: str | Path | None = None,
-                        lora_rank: int = 4, condition: bool = True, dtype: torch.dtype = torch.float32,
-                        **kw) -> "RVSmoother":
+                        lora_rank: int = 4, condition: bool = True, geo: bool = True,
+                        dtype: torch.dtype = torch.float32, **kw) -> "RVSmoother":
         """Load a pinned checkpoint from the weight cache (never downloads; run the fetch script)."""
         from .weights import checkpoint_dir, load_manifest, verify
 
@@ -328,12 +355,15 @@ class RVSmoother(nn.Module):
                                lcm_lora_dir=lcm)
         kw.setdefault("strength", ck.get("strength", 0.5))
         model = cls(bb, **kw)
+        state = meta = None
+        if lora is not None and str(lora).endswith(".safetensors"):
+            from .lora_io import load_lora_file
+            state, meta = load_lora_file(lora)
+            geo = int(meta.get("geo_channels", "0")) > 0      # pre-3D checkpoints have no geo slice
         if condition:
-            model.enable_condition()
+            model.enable_condition(geo=geo)
         if lora is not None:
-            if str(lora).endswith(".safetensors"):
-                from .lora_io import load_lora_file
-                state, meta = load_lora_file(lora)
+            if meta is not None:
                 lora_rank = int(meta.get("rank", lora_rank))
                 inject_lora(model.backbone.lora_root(), lora_rank)
                 if meta.get("lora_conv_in") == "true":
@@ -344,13 +374,28 @@ class RVSmoother(nn.Module):
             load_lora(model.backbone, state)
         return model.eval()
 
-    def enable_condition(self) -> None:
-        """Feed rv + valid to a 4-ch UNet through a zero-init side conv (no-op for a 9-ch inpaint UNet)."""
+    def enable_condition(self, geo: bool = True) -> None:
+        """Feed rv + valid (+ the 3D planes when geo) to a 4-ch UNet through zero-init side conv slices; a 9-ch
+        inpaint UNet keeps its native channels and gets only the zero-init 3D slice."""
+        g = GEO_CHANNELS if geo else 0
         if self.backbone.cond_mode is None:
-            self.backbone.widen(5)
+            self.backbone.widen(5 + g, (5, g) if g else None)
+        elif self.backbone.cond_mode == "inpaint9" and g:
+            self.backbone.widen(g, None, mode="inpaint9")
+        self.n_geo = g
 
-    def condition(self, z_rv: torch.Tensor, tri: torch.Tensor, x_init: torch.Tensor) -> torch.Tensor | None:
-        """Condition channels at latent res. tri: Bx1xHxW float in {0,1,2} (padded like x)."""
+    def geo_tensor(self, depth, bev, shape: tuple[int, int]) -> torch.Tensor | None:
+        """1xGxHxW (unpadded) 3D planes, or None when the model has no 3D channels (then 3D inputs are refused)."""
+        if not self.n_geo:
+            if depth is not None or bev is not None:
+                raise ValueError("this model has no 3D conditioning channels (enable_condition(geo=True))")
+            return None
+        return torch.from_numpy(geo_planes(depth, bev, shape)).permute(2, 0, 1)[None]
+
+    def condition(self, z_rv: torch.Tensor, tri: torch.Tensor, x_init: torch.Tensor,
+                  geo: torch.Tensor | None = None) -> torch.Tensor | None:
+        """Condition channels at latent res. tri: Bx1xHxW float in {0,1,2}; geo: BxGxHxW 3D planes (both padded
+        like x); geo None on a 3D model = zero planes (no 3D info)."""
         mode = self.backbone.cond_mode
         if mode is None:
             return None
@@ -358,8 +403,13 @@ class RVSmoother(nn.Module):
         if mode == "inpaint9":
             hole = F.adaptive_avg_pool2d((tri == 0).float(), size)
             z_masked = self.backbone.encode(x_init * (tri != 0).float())
-            return torch.cat([hole, z_masked], 1)
-        return torch.cat([F.adaptive_avg_pool2d(tri / 2.0, size), z_rv], 1)
+            parts = [hole, z_masked]
+        else:
+            parts = [F.adaptive_avg_pool2d(tri / 2.0, size), z_rv]
+        if self.n_geo:
+            parts.append(F.adaptive_avg_pool2d(geo.float(), size) if geo is not None else
+                         z_rv.new_zeros((z_rv.shape[0], self.n_geo) + tuple(size)))
+        return torch.cat(parts, 1)
 
     # timesteps: trailing spacing inside the img2img strength, e.g. strength .5: K=1 [499], K=2 [499, 249]
     def timesteps(self, steps: int) -> list[int]:
@@ -412,30 +462,40 @@ class RVSmoother(nn.Module):
         return torch.from_numpy(np.ascontiguousarray(tri)).float()[None, None]
 
     @torch.no_grad()
-    def generate(self, rv: np.ndarray, tri: np.ndarray, steps: int, seed: int) -> np.ndarray:
+    def generate(self, rv: np.ndarray, tri: np.ndarray, steps: int, seed: int, *, depth=None, bev=None) -> np.ndarray:
         """Raw model output (float HxWx3 in 0..255) before the valid-pixel rules."""
         x, (h, w) = self.pad(self.to_tensor(prefill(rv, tri)))
         tt, _ = self.pad(self.tri_tensor(tri))
+        geo = self.geo_tensor(depth, bev, rv.shape[:2])
         dev = next(self.backbone.parameters()).device
         x, tt = x.to(dev), tt.to(dev)
+        if geo is not None:
+            geo = self.pad(geo)[0].to(dev)
         g = torch.Generator().manual_seed(int(seed))
         z0 = self.backbone.encode(x)
-        z = self.sample(z0, steps, g, self.condition(z0, tt, x))
+        z = self.sample(z0, steps, g, self.condition(z0, tt, x, geo))
         img = self.backbone.decode(z)[0, :, :h, :w].clamp(-1, 1)
         return ((img.permute(1, 2, 0).cpu().double().numpy() + 1.0) * 127.5)
 
-    def smooth(self, rv: np.ndarray, valid: np.ndarray, steps: int = 1, *, binary_mask: bool = False,
-               strict: bool = False, feather_px: int = 0, seed: int | None = None) -> np.ndarray:
+    def smooth(self, rv: np.ndarray, valid: np.ndarray, steps: int = 1, *, depth: np.ndarray | None = None,
+               bev: np.ndarray | None = None, binary_mask: bool = False, strict: bool = True, feather_px: int = 0,
+               seed: int | None = None) -> np.ndarray:
+        """strict=True (default): only UNKNOWN (hole) px may differ from rv; VALID and MEMORY are copied bit-exact.
+        feather_px is legacy (#361 strict fed MEMORY px): with nothing but holes editable there is no px to
+        feather into, so it has no effect. strict=False: legacy low-band mode (see module docstring).
+        depth HxW float metres / bev HxWx4 float (gvd.rv_diffuse.geometry): optional 3D conditioning."""
         rv = check_rv(rv)
         tri = tri_state(valid, rv.shape[:2], binary_mask)
+        if depth is not None or bev is not None:
+            geo_planes(depth, bev, rv.shape[:2])          # validate before spending a forward pass
         was = self.training
         self.eval()
         try:
-            out = self.generate(rv, tri, steps, self.seed if seed is None else seed)
+            out = self.generate(rv, tri, steps, self.seed if seed is None else seed, depth=depth, bev=bev)
         finally:
             self.train(was)
         if strict:
-            out = hard_blend(out, rv, tri, feather_px)
+            out = keep_non_holes(out, rv, tri)
         else:
             out = project_lowband(out, rv, tri == VALID)
         return to_uint8(out)

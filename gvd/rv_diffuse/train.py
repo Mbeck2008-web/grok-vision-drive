@@ -1,7 +1,8 @@
 """LoRA fine-tune of the RV smoother's UNet on (rv, valid, target) pairs. CPU-capable, seeded, resumable.
 
 Only adapters train: LoRA (default rank 8 on to_q/to_k/to_v/to_out.0 of the UNet attention, optional LoRA
-on the UNet conv_in) plus the zero-init condition conv (CondConvIn.lora_cond, rv + valid into a 4-ch UNet);
+on the UNet conv_in) plus the zero-init condition conv (CondConvIn.lora_cond: rv + valid + the 3D planes
+(fused-render depth + aligned BEV crop, gvd.rv_diffuse.geometry) into a 4-ch UNet);
 the pretrained UNet / VAE / text encoder stay frozen. Loss: img2img restoration in latent space. For a pair,
 z_init = VAE(prefill(rv)), z_tgt = VAE(target); pick an inference timestep t (from the 1-4 step schedules),
 noise z_init to t, predict x0 and take the MSE(x0_hat, z_tgt) over the pair's valid pixels only (pair mask
@@ -95,15 +96,21 @@ def synthetic_batch(rng: np.random.Generator, batch: int, size: int) -> list[dic
 
 
 def batch_tensors(smoother: RVSmoother, pairs: list[dict]):
-    """(x_init, x_tgt, tri, mask), all padded to the backbone's multiple; mask = loss mask, zero-padded."""
+    """(x_init, x_tgt, tri, mask, geo), all padded to the backbone's multiple; mask = loss mask, zero-padded;
+    geo = Bx GEO_CHANNELS 3D planes from the pair's depth / bev (zeros where a pair has none), or None when
+    the model has no 3D channels."""
     x_init = torch.cat([smoother.to_tensor(prefill(p["rv"], p.get("tri", p["valid"]))) for p in pairs])
     x_tgt = torch.cat([smoother.to_tensor(p["target"]) for p in pairs])
     tri = torch.cat([smoother.tri_tensor(p.get("tri", p["valid"])) for p in pairs])
     mask = torch.cat([smoother.tri_tensor(p["loss_mask"]) if "loss_mask" in p else torch.ones_like(tri[:1])
                       for p in pairs])
+    geo = None
+    if smoother.n_geo:
+        geo = smoother.pad(torch.cat([smoother.geo_tensor(p.get("depth"), p.get("bev"), p["rv"].shape[:2])
+                                      for p in pairs]))[0]
     x_init = smoother.pad(x_init)[0]
     ph, pw = x_init.shape[-2] - mask.shape[-2], x_init.shape[-1] - mask.shape[-1]
-    return x_init, smoother.pad(x_tgt)[0], smoother.pad(tri)[0], F.pad(mask, (0, pw, 0, ph))
+    return x_init, smoother.pad(x_tgt)[0], smoother.pad(tri)[0], F.pad(mask, (0, pw, 0, ph)), geo
 
 
 def masked_latent_loss(x0: torch.Tensor, z_tgt: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -116,10 +123,10 @@ def masked_latent_loss(x0: torch.Tensor, z_tgt: torch.Tensor, mask: torch.Tensor
 
 def finetune_loss(smoother: RVSmoother, pairs: list[dict], g: torch.Generator, ts: list[int]) -> torch.Tensor:
     bb = smoother.backbone
-    x_init, x_tgt, tri, mask = batch_tensors(smoother, pairs)
+    x_init, x_tgt, tri, mask, geo = batch_tensors(smoother, pairs)
     with torch.no_grad():
         z_init, z_tgt = bb.encode(x_init), bb.encode(x_tgt)
-        cond = smoother.condition(z_init, tri, x_init)
+        cond = smoother.condition(z_init, tri, x_init, geo)
     idx = torch.randint(0, len(ts), (z_init.shape[0],), generator=g)
     t = torch.tensor(ts, dtype=torch.long)[idx]
     eps = torch.randn(z_init.shape, generator=g)
@@ -206,7 +213,8 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
             raise ValueError("no train-split pairs")
     config = {"backbone": backbone, "rank": rank, "lora_conv_in": lora_conv_in, "seed": seed, "crop": crop,
               "batch": batch, "accum": accum, "lr": lr, "manifest_sha": manifest_sha if pairs else None,
-              "n_shards": len(stream) if stream is not None else None, "fixed_batch": fixed_batch}
+              "n_shards": len(stream) if stream is not None else None, "fixed_batch": fixed_batch,
+              "geo_channels": sm.n_geo}
     opt = torch.optim.AdamW(lora, lr=lr, weight_decay=0.0)
     start = 0
     if resume is not None:
@@ -239,7 +247,7 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
         ck = out_dir / f"lora_{backbone}_r{rank}_s{step}.safetensors"
         sha = save_lora_file(ck, lora_state_dict(root), {
             "format": "rv_diffuse_lora", "rank": str(rank), "lora_conv_in": str(lora_conv_in).lower(),
-            "backbone": backbone, "step": str(step), "seed": str(seed)})
+            "backbone": backbone, "step": str(step), "seed": str(seed), "geo_channels": str(sm.n_geo)})
         tmp = _sidecar(ck).with_name(_sidecar(ck).name + ".tmp")
         torch.save({"step": step, "opt": opt.state_dict(), "ckpt_sha256": sha, "config": config}, tmp)
         os.replace(tmp, _sidecar(ck))
@@ -265,9 +273,13 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
             loss = finetune_loss(sm, items, g, ts)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"non-finite loss at step {step}")
-            (loss / accum).backward()
-            total += float(loss.detach()) / accum
-            micro += 1
+            loss.backward()     # unscaled; the sum is divided by accum once below (scaling inside backward
+            total += float(loss.detach()) / accum   # re-rounds every op of the graph: Adam amplifies that noise
+            micro += 1          # on near-zero grads, so accum=k of identical batches drifted from accum=1)
+        if accum > 1:
+            for q in lora:
+                if q.grad is not None:
+                    q.grad.div_(accum)
         opt.step()
         losses.append(total)
         if log_every and (step % log_every == 0):

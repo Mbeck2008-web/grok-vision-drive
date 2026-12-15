@@ -475,6 +475,9 @@ def merged_neighbours(items) -> np.ndarray:
     return np.concatenate(out) if out else np.empty((0, 4), np.int32)
 
 
+_RECT_WRITE_CHUNK: int = 1 << 20  # render_gap_rects builds at most ~this many (point, row, col) writes at a time (~80 MB of int64 temporaries)
+
+
 def _rect_writes(y0, y1, x0, x1):
     """Per-point inclusive integer rectangles -> flat (point index, row, col) writes."""
     hh = np.maximum(y1 - y0 + 1, 0)
@@ -541,11 +544,24 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
     bg = np.asarray(_F.UNKNOWN_RGB, np.uint8)
 
     def paint(y0, y1, x0, x1, order_z):
-        ps, ys, xs = _rect_writes(y0, y1, x0, x1)
-        keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
-        ps, ys, xs = ps[keep], ys[keep], xs[keep]
-        o = np.lexsort((ps, -order_z[ps]))  # farthest first, nearest written last
-        return ps[o], ys[o], xs[o]
+        """Yield (point idx, row, col) writes in paint order (farthest first, ties by point index, nearest written last), in chunks of at most
+        ~_RECT_WRITE_CHUNK rectangle pixels: the writes of all points at once were 1-4 GB (clip_015 t060: 13 M+ writes of int64 temporaries)."""
+        cnt = np.maximum(y1 - y0 + 1, 0) * np.maximum(x1 - x0 + 1, 0)
+        order = np.lexsort((np.arange(cnt.size), -order_z))
+        cum = np.cumsum(cnt[order])
+        a = 0
+        while a < order.size:
+            b = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + int(_RECT_WRITE_CHUNK), side="right"))
+            b = max(b, a + 1)
+            idx = order[a:b]
+            a = b
+            ps, ys, xs = _rect_writes(y0[idx], y1[idx], x0[idx], x1[idx])
+            if ps.size == 0:
+                continue
+            ps = idx[ps]
+            keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+            if keep.any():
+                yield ps[keep], ys[keep], xs[keep]
 
     out_rgb = np.empty((h, w, 3), np.uint8)
     out_rgb[:] = bg
@@ -553,14 +569,16 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
     out_obs = np.zeros((h, w), bool)
     out_lab = np.full((h, w), -1, np.int32) if labels is not None else None
     out_hgt = np.zeros((h, w), np.float32)
-    ps, ys, xs = paint(top, bot, lef, rig, zs)
-    gi = sel[ps]
-    out_rgb[ys, xs] = np.asarray(cols, np.uint8)[gi]
-    out_depth[ys, xs] = zs[ps].astype(np.float32)
-    out_obs[ys, xs] = True
-    if out_lab is not None:
-        out_lab[ys, xs] = np.asarray(labels).reshape(-1)[gi].astype(np.int32)
-    out_hgt[ys, xs] = pts[gi, 2].astype(np.float32)
+    cols_u8 = np.asarray(cols, np.uint8)
+    labels_flat = None if out_lab is None else np.asarray(labels).reshape(-1)
+    for ps, ys, xs in paint(top, bot, lef, rig, zs):
+        gi = sel[ps]
+        out_rgb[ys, xs] = cols_u8[gi]
+        out_depth[ys, xs] = zs[ps].astype(np.float32)
+        out_obs[ys, xs] = True
+        if out_lab is not None:
+            out_lab[ys, xs] = labels_flat[gi].astype(np.int32)
+        out_hgt[ys, xs] = pts[gi, 2].astype(np.float32)
     s_rgb = np.zeros((h, w, 3), np.float32)
     s_dep = np.zeros((h, w), np.float32)
     s_alp = np.zeros((h, w), np.float32)
@@ -578,13 +596,11 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
         on = e > 0
         y0, y1, x0, x1 = (np.where(on, a, 1) for a in (y0, y1, x0, x1))  # empty ranges where there is no soft neighbour
         y1 = np.where(on, y1, y0 - 1)
-        ps, ys, xs = paint(y0, y1, x0, x1, zs)
-        if ps.size == 0:
-            continue
-        gi = sel[ps]
-        s_rgb[ys, xs] = np.asarray(cols, np.uint8)[gi]
-        s_dep[ys, xs] = zs[ps]
-        s_alp[ys, xs] = salpha[name][ps]
+        for ps, ys, xs in paint(y0, y1, x0, x1, zs):
+            gi = sel[ps]
+            s_rgb[ys, xs] = cols_u8[gi]
+            s_dep[ys, xs] = zs[ps]
+            s_alp[ys, xs] = salpha[name][ps]
     return out_rgb, out_depth, out_obs, out_lab, out_hgt, s_rgb, s_dep, s_alp
 
 

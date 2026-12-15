@@ -6,6 +6,13 @@ and increments a counter. RV is review-only; nothing here touches the drive path
 
 Counters: fallback_stats() -> {"exception", "timeout", "rss", "total"}; reset_fallback_stats() zeroes them.
 
+Status (Skeptic N1): a fallback returns rv, which a caller cannot tell apart from a real result by looking at the
+output. smooth(..., return_status=True) returns (out, status) with status = make_status(reason, error):
+{"applied": bool, "fallback": bool, "reason": None | "exception" | "timeout" | "rss", "error": str | None}.
+The default call still returns a plain ndarray. Every RVSmoother also keeps last_smooth_status (the status of its last
+smooth() call, plain or with return_status) and smooth_stats (per-object counts: applied, exception, timeout, rss,
+fallbacks, calls). Counters are plain ints, fine for the single-threaded preview path.
+
 Timeout (simple, CPU-safe): a wall-clock deadline checked cooperatively. It is checked before the model runs and after
 it returns; a call that finishes late is discarded and rv is returned. It cannot interrupt a torch kernel mid-call, so
 the worst-case latency of a hung call is the call itself; in exchange there are no threads, processes or signals, so
@@ -82,3 +89,14 @@ def record(reason: str, detail: str) -> None:
 
 def unchanged(rv: np.ndarray) -> np.ndarray:
     return np.array(rv, dtype=np.uint8, copy=True)
+
+
+def make_status(reason: str | None, error: str | None = None) -> dict:
+    """Status of one smooth() call: reason None = the model result was applied."""
+    if reason is not None and reason not in REASONS:
+        raise ValueError(f"unknown fallback reason {reason!r}")
+    return {"applied": reason is None, "fallback": reason is not None, "reason": reason, "error": error}
+
+
+def new_object_stats() -> dict[str, int]:
+    return {"applied": 0, **{k: 0 for k in REASONS}, "fallbacks": 0, "calls": 0}

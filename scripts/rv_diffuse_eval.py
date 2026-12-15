@@ -503,10 +503,12 @@ def ac_verdicts(res, base=None, bounds=None):
 def blocks_not_judged(res):
     """None when the run has enough blocks at the fixed block length, else the 'NOT JUDGED: ...' reason."""
     b = res.get("bootstrap")
-    if not b:
-        return None
     if res.get("exploratory"):
         return "NOT JUDGED: NOT AC (exploratory bootstrap parameters)"
+    if not b:
+        return "NOT JUDGED: result has no bootstrap block info (missing bootstrap key)"
+    if "effective_blocks" not in b or "block_s" not in b:
+        return "NOT JUDGED: bootstrap block info incomplete (effective_blocks / block_s missing)"
     if float(b["block_s"]) != BS.DEFAULT_BLOCK_S:
         return f"NOT JUDGED: block length {b['block_s']} s is not the fixed {BS.DEFAULT_BLOCK_S} s"
     if int(b["effective_blocks"]) < BS.MIN_BLOCKS:
@@ -514,9 +516,43 @@ def blocks_not_judged(res):
     return None
 
 
+def not_judged_reason(res):
+    """None when the AC of this result is actually judged (a holdout run with enough blocks at the fixed block length),
+    else the 'NOT JUDGED: ...' reason. Every NOT JUDGED exits 3."""
+    why = blocks_not_judged(res)
+    if why:
+        return why
+    if res.get("split", {}).get("scored_on") != "holdout":
+        return "NOT JUDGED: " + str(res.get("split", {}).get("final_ac", "no holdout run: final AC is judged on holdout only"))
+    fa = res.get("final_ac")
+    if isinstance(fa, dict) and fa.get("status") == "NOT JUDGED":
+        return str(fa.get("detail") or "NOT JUDGED")  # stored verdict of a loaded result
+    return None
+
+
 def verdict_exit(results):
-    """Exit code of the verdict: 3 when an ok result is NOT JUDGED because of the block rule (amendment 1), else 0."""
-    return 3 if any(r.get("status") == "ok" and blocks_not_judged(r) for r in results) else 0
+    """Exit code of the verdict: 3 when an ok result is NOT JUDGED (block rule, missing bootstrap info, exploratory, or not a
+    holdout run), else 0. Exit 0 only when the AC is judged on the holdout."""
+    return 3 if any(r.get("status") == "ok" and not_judged_reason(r) for r in results) else 0
+
+
+def _is_judged(res):
+    """True only when this result's AC is actually judged: a holdout run with enough blocks at the fixed block length whose
+    stored final_ac (if present) is a judged status. A result loaded from an old JSON may carry a stale final_ac."""
+    return not not_judged_reason(res)
+
+
+def _run_judged(results):
+    """A report (single method or compare) is judged only when every ok result in it is judged."""
+    ok = [r for r in results if r.get("status") == "ok"]
+    return bool(ok) and all(_is_judged(r) for r in ok)
+
+
+def verdict_word(status, judged):
+    """Gate status as printed. Under NOT JUDGED the judged verdict words are replaced by within_limit/over_limit."""
+    if judged:
+        return status
+    return {"PASS": "within_limit", "FAIL": "over_limit"}.get(status, status)
 
 
 def final_verdict(res, gates):
@@ -571,7 +607,10 @@ def banner(results):
         if r.get("label"):
             lines.append(f"**{r['label']}** — {r['method']}{':' + r['tag'] if r.get('tag') else ''}")
     b = next((r.get("bootstrap") for r in results if r.get("bootstrap")), None)
-    if b:
+    bkeys = ("block_s", "block_slots", "median_dt_s", "n_slots", "n_pairs", "effective_blocks", "resamples", "seed")
+    if b and any(k not in b for k in bkeys):
+        lines.append("bootstrap block info incomplete in a loaded result (" + ", ".join(k for k in bkeys if k not in b) + " missing); verdict NOT JUDGED")
+    elif b:
         lines.append(f"95 % circular moving-block bootstrap: block {b['block_s']} s = {b['block_slots']} slots (median dt {_f(b['median_dt_s'], 3)} s), "
                      f"{b['n_slots']} slots / {b['n_pairs']} pairs, effective blocks {b['effective_blocks']}, B={b['resamples']}, seed {b['seed']}")
         if b.get("warning"):
@@ -579,7 +618,7 @@ def banner(results):
     return "\n".join(lines)
 
 
-def table(results):
+def table(results, judged=None):
     names = [f"{r['method']}{':' + r['tag'] if r.get('tag') else ''}" for r in results]
     rows = []
 
@@ -595,7 +634,7 @@ def table(results):
     for chk in ("mem", "labels", "consistency"):
         for s in ("valid", "hole"):
             add(f"contradiction {chk}/{s} frac", lambda r, c=chk, s=s: _cell(r["ci"]["contradiction"][c][s], r["contradiction"][c][s]["frac"]))
-    add("contradiction verdict", lambda r: r["contradiction_verdict"]["status"])
+    add("contradiction verdict", lambda r: verdict_word(r["contradiction_verdict"]["status"], _run_judged(results) if judged is None else judged))
     add("K steps", lambda r: str(r["steps_k"]))
     add("latency ms/frame p50 / p95", lambda r: f"{_f(r['latency_ms']['frame_p50'], 2)} / {_f(r['latency_ms']['frame_p95'], 2)}")
     add("latency ms/step p50", lambda r: _f(r["latency_ms"]["per_step_p50"], 2))
@@ -648,10 +687,16 @@ def gates_text(results):
         if r.get("label"):
             lines.append(f"**{r['label']}**")
         g = ac_verdicts(r, base)
-        for k, v in g.items():
-            lines.append(f"- {k}: **{v['status']}** — {v['detail']}")
         fv = final_verdict(r, g)
-        lines.append(f"- FINAL AC: **{fv['status']}** — {fv['detail']}")
+        # judged only if the recomputed verdict, the stored verdict of a loaded result, and the whole report are judged
+        judged = fv["status"] != "NOT JUDGED" and _is_judged(r) and _run_judged(results)
+        for k, v in g.items():
+            lines.append(f"- {k}: **{verdict_word(v['status'], judged)}** — {v['detail']}")
+        if judged:
+            lines.append(f"- FINAL AC: **{fv['status']}** — {fv['detail']}")
+        else:
+            why = fv["detail"] if fv["status"] == "NOT JUDGED" else (not_judged_reason(r) or "NOT JUDGED: another result in this report is NOT JUDGED")
+            lines.append(f"- FINAL AC: **NOT JUDGED** — {why}")
     return "\n".join(lines)
 
 
@@ -706,6 +751,26 @@ def prereg_param_mismatch(args):
     return bad
 
 
+def report_view(res, judged_override=None):
+    """Copy of a result for the JSON report. Under NOT JUDGED the gate statuses are written as within_limit/over_limit, never PASS/FAIL."""
+    if res.get("status") != "ok":
+        return res
+    judged = _is_judged(res) if judged_override is None else judged_override
+    if judged:
+        return res
+    out = dict(res)
+    why = not_judged_reason(res)
+    if "final_ac" in out and (out.get("final_ac") or {}).get("status") != "NOT JUDGED":
+        # stale verdict stored in an old JSON, or a judged result inside a report that is NOT JUDGED as a whole
+        out["final_ac"] = {"status": "NOT JUDGED", "detail": why or "NOT JUDGED: another result in this report is NOT JUDGED"}
+    if "gates" in res:
+        out["gates"] = {k: {**v, "status": verdict_word(v["status"], False)} for k, v in res["gates"].items()}
+    if "contradiction_verdict" in out:
+        out["contradiction_verdict"] = {**out["contradiction_verdict"], "status": verdict_word(out["contradiction_verdict"]["status"], False)}
+    out["gate_status_words"] = "within_limit/over_limit (NOT JUDGED: verdict words are not used)"
+    return out
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     bad = prereg_param_mismatch(args)
@@ -732,14 +797,15 @@ def main(argv=None):
         print(banner([res]))
         print(table([res]))
         print(camera_table([res]))
+        judged = res["final_ac"]["status"] != "NOT JUDGED"
         for k, v in res["gates"].items():
-            print(f"{k}: {v['status']} - {v['detail']}")
+            print(f"{k}: {verdict_word(v['status'], judged)} - {v['detail']}")
         print(f"FINAL AC: {res['final_ac']['status']} - {res['final_ac']['detail']}")
-        if blocks_not_judged(res):
-            print(f"VERDICT REFUSED: {blocks_not_judged(res)} (metrics above are indicative only)")
+        if not_judged_reason(res):
+            print(f"VERDICT REFUSED: {not_judged_reason(res)} (metrics above are indicative only)")
     if args.out:
         res["verdict_exit"] = verdict_exit([res]) if res["status"] == "ok" else 0
-        Path(args.out).write_text(json.dumps(res, indent=1, ensure_ascii=False))
+        Path(args.out).write_text(json.dumps(report_view(res), indent=1, ensure_ascii=False))
     return verdict_exit([res]) if res["status"] == "ok" else 0
 
 
@@ -779,10 +845,11 @@ def _compare(args):
     print(camera_table(ok))
     code = verdict_exit(ok)
     if code:
-        why = sorted({blocks_not_judged(r) for r in ok if blocks_not_judged(r)})
+        why = sorted({not_judged_reason(r) for r in ok if not_judged_reason(r)})
         print(f"VERDICT REFUSED: {'; '.join(why)} (metrics above are indicative only)")
     if args.out:
-        Path(args.out).write_text(json.dumps(results, indent=1, ensure_ascii=False))
+        rj = _run_judged(results)
+        Path(args.out).write_text(json.dumps([report_view(r, rj) for r in results], indent=1, ensure_ascii=False))
     return code
 
 

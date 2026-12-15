@@ -22,6 +22,7 @@ I12 --model-tag/checkpoint/adapter reach RVSmoother, steps K reaches smooth(); a
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -865,7 +866,7 @@ def test_compare_gates_text_uses_baseline() -> None:
     base = {**E.run_eval(pairs, E.fallback_baseline), "method": "baseline", "tag": None, "status": "ok", "impl": "x", "peak_rss_mb": 10.0, "split": {"frozen": True}}
     good = {**E.run_eval(pairs, oracle(pairs)), "method": "model", "tag": "finetuned", "status": "ok", "impl": "fake", "peak_rss_mb": 10.0, "split": {"frozen": True}}
     txt = E.gates_text([base, good])
-    assert "A1_hole_quality: **PASS**" in txt and "A7_contradiction: **PASS**" in txt, txt
+    assert "A1_hole_quality: **within_limit**" in txt and "A7_contradiction: **within_limit**" in txt, txt  # val run: NOT JUDGED, no PASS/FAIL words
     skipped = {"method": "model", "tag": "zeroshot", "status": "skipped", "skipped": "no model"}
     assert "zeroshot" not in E.gates_text([base, skipped])
     assert "NO BASELINE RUN" in E.gates_text([good])
@@ -1026,7 +1027,7 @@ def test_latency_excludes_first_call_with_fake_clock() -> None:
 def test_final_ac_is_holdout_only() -> None:
     val_run = {"split": {"scored_on": "val", "final_ac": "NOT JUDGED (no holdout run)"}}
     assert E.final_verdict(val_run, {"A": {"status": "PASS"}})["status"] == "NOT JUDGED"
-    ho = {"split": {"scored_on": "holdout"}}
+    ho = {"split": {"scored_on": "holdout"}, "bootstrap": {"block_s": 3.0, "effective_blocks": 12}}
     assert E.final_verdict(ho, {"A": {"status": "PASS"}, "B": {"status": "PASS"}})["status"] == "PASS"
     assert E.final_verdict(ho, {"A": {"status": "PASS"}, "B": {"status": "UNPROVEN"}})["status"] == "UNPROVEN"
     assert E.final_verdict(ho, {"A": {"status": "FAIL"}, "B": {"status": "UNPROVEN"}})["status"] == "FAIL"
@@ -1383,7 +1384,7 @@ def _block_pairs(d, blocks):
 
 def test_block_rule_boundary_9_10_11() -> None:
     script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
-    for blocks, want_rc in ((9, 3), (10, 0), (11, 0)):
+    for blocks, want_rc in ((9, 3), (10, 3), (11, 3)):  # no holdout run: NOT JUDGED whatever the block count
         with tempfile.TemporaryDirectory() as td:
             pd = _block_pairs(td, blocks)
             out = Path(td) / "o.json"
@@ -1391,12 +1392,12 @@ def test_block_rule_boundary_9_10_11() -> None:
             j = json.loads(out.read_text())
             assert j["bootstrap"]["effective_blocks"] == blocks, (blocks, j["bootstrap"])
             assert p.returncode == want_rc, (blocks, p.returncode, p.stdout[-600:], p.stderr)
-            if want_rc == 3:
+            if blocks < 10:
                 assert f"NOT JUDGED: {blocks} blocks < 10" in p.stdout and "VERDICT REFUSED" in p.stdout, p.stdout
                 assert j["final_ac"]["status"] == "NOT JUDGED" and j["verdict_exit"] == 3, j["final_ac"]
                 assert "| PSNR hole dB |" in p.stdout, "indicative metrics still print"
             else:
-                assert "VERDICT REFUSED" not in p.stdout and "blocks < 10" not in j["final_ac"]["detail"], p.stdout
+                assert "VERDICT REFUSED" in p.stdout and j["final_ac"]["status"] == "NOT JUDGED", p.stdout
             # compare mode propagates the same verdict exit
             p2 = subprocess.run([sys.executable, script, "--pairs-dir", str(pd), "--compare", "identity,baseline"], capture_output=True, text=True)
             assert p2.returncode == want_rc, (blocks, p2.returncode, p2.stderr)
@@ -1419,7 +1420,8 @@ def test_block_rule_never_shrinks_block_length_and_holdout() -> None:
     assert E.final_verdict(ho, {"A": {"status": "PASS"}})["status"] == "PASS"
     assert E.blocks_not_judged({"bootstrap": {"block_s": 3.0, "effective_blocks": 9}}) == "NOT JUDGED: 9 blocks < 10"
     assert E.blocks_not_judged({"bootstrap": {"block_s": 3.0, "effective_blocks": 10}}) is None
-    assert E.verdict_exit([{"status": "ok", "bootstrap": {"block_s": 3.0, "effective_blocks": 11}}]) == 0
+    assert E.verdict_exit([{"status": "ok", "split": {"scored_on": "holdout"}, "bootstrap": {"block_s": 3.0, "effective_blocks": 11}}]) == 0
+    assert E.verdict_exit([{"status": "ok", "split": {"scored_on": "val"}, "bootstrap": {"block_s": 3.0, "effective_blocks": 11}}]) == 3, "not a holdout run: NOT JUDGED"
     assert E.verdict_exit([{"status": "skipped"}]) == 0
 
 
@@ -1462,7 +1464,7 @@ def test_prereg_bootstrap_params_refused_unless_exploratory() -> None:
         pd = _block_pairs(td, 12)  # 12 blocks: enough, so only the parameter rule decides
         base = [sys.executable, script, "--pairs-dir", str(pd), "--method", "identity"]
         p = subprocess.run(base, capture_output=True, text=True)
-        assert p.returncode == 0, (p.returncode, p.stdout[-400:], p.stderr)
+        assert p.returncode == 3 and "FINAL AC: NOT JUDGED" in p.stdout, (p.returncode, p.stdout[-400:], p.stderr)  # not a holdout run
         for flag, val in (("--block-s", "1.0"), ("--block-s", "6.0"), ("--bootstrap-b", "1999"), ("--bootstrap-b", "500"), ("--bootstrap-seed", "1"), ("--bootstrap-seed", "20261216")):
             p = subprocess.run(base + [flag, val], capture_output=True, text=True)
             assert p.returncode == 2 and "REFUSED" in p.stderr and flag in p.stderr and "prereg" in p.stderr, (flag, val, p.returncode, p.stderr)
@@ -1471,7 +1473,7 @@ def test_prereg_bootstrap_params_refused_unless_exploratory() -> None:
             assert p.returncode == 2 and "REFUSED" in p.stderr, (flag, val, p.returncode, p.stderr)
         # explicit prereg values are accepted
         p = subprocess.run(base + ["--block-s", "3.0", "--bootstrap-b", "2000", "--bootstrap-seed", "20261215"], capture_output=True, text=True)
-        assert p.returncode == 0, (p.returncode, p.stderr)
+        assert p.returncode == 3, (p.returncode, p.stderr)  # accepted parameters, but not a holdout run
         # exploratory: allowed, labelled NOT AC, verdict NOT JUDGED
         out = Path(td) / "x.json"
         p = subprocess.run(base + ["--block-s", "1.0", "--exploratory", "--out", str(out)], capture_output=True, text=True)
@@ -1489,7 +1491,7 @@ def test_block_length_rule_and_exit_aggregation_direct() -> None:
     # a stored result with a non-prereg block length (e.g. loaded via --compare *.json) is NOT JUDGED even with enough blocks
     odd = {"status": "ok", "bootstrap": {"block_s": 1.0, "effective_blocks": 40}}
     assert E.blocks_not_judged(odd) == "NOT JUDGED: block length 1.0 s is not the fixed 3.0 s"
-    good = {"status": "ok", "bootstrap": {"block_s": 3.0, "effective_blocks": 40}}
+    good = {"status": "ok", "split": {"scored_on": "holdout"}, "bootstrap": {"block_s": 3.0, "effective_blocks": 40}}
     short = {"status": "ok", "bootstrap": {"block_s": 3.0, "effective_blocks": 9}}
     assert E.blocks_not_judged(good) is None
     assert E.final_verdict({**odd, "split": {"scored_on": "holdout"}}, {"A": {"status": "PASS"}})["status"] == "NOT JUDGED"
@@ -1500,6 +1502,214 @@ def test_block_length_rule_and_exit_aggregation_direct() -> None:
     assert E.verdict_exit([]) == 0
     assert E.verdict_exit([{"status": "skipped"}, good]) == 0
     assert E.verdict_exit([{"status": "skipped"}]) == 0
+
+
+def _holdout_tree(td, blocks):
+    """pairs/holdout/ with one clip 'h', one cam, dt = 1 s: effective blocks = n_slots // 3."""
+    root = Path(td) / "pairs"
+    write_shards(root / "holdout", [synth(seed=i, clip="h", t=float(i)) for i in range(3 * blocks)])
+    mp, sha = _man(td, val=["v"], train=["a"], holdout=["h"])
+    return root, mp, sha
+
+
+def test_holdout_boundary_9_10_11_exit_codes() -> None:
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    for blocks in (9, 10, 11):
+        with tempfile.TemporaryDirectory() as td:
+            root, mp, sha = _holdout_tree(td, blocks)
+            cmd = [sys.executable, script, "--pairs-dir", str(root), "--split-manifest", str(mp), "--expected-split-sha", sha, "--allow-holdout"]
+            p = subprocess.run(cmd + ["--method", "identity"], capture_output=True, text=True)
+            p2 = subprocess.run(cmd + ["--compare", "identity,baseline"], capture_output=True, text=True)
+            if blocks == 9:
+                assert p.returncode == 3 and p2.returncode == 3, (blocks, p.returncode, p2.returncode, p.stdout[-400:], p.stderr)
+                assert "NOT JUDGED: 9 blocks < 10" in p.stdout, p.stdout
+            else:
+                assert p.returncode == 0 and p2.returncode == 0, (blocks, p.returncode, p2.returncode, p.stdout[-600:], p.stderr)
+                assert "FINAL AC: NOT JUDGED" not in p.stdout, p.stdout
+
+
+# Verdict-word scan. A verdict word is pass/fail (any case, optional es/ed/ing suffix) that is not part of a longer
+# identifier: not preceded by a letter, digit or underscore, and not followed by a letter, digit or underscore.
+# So "bypass", "password", "fail_first", "passes_dir" do not match, while "PASS", "FAIL", "**PASS**", "passed" do.
+VERDICT_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])(?:pass(?:es|ed|ing)?|fail(?:s|ed|ing)?)(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def test_verdict_word_regex_is_careful() -> None:
+    for bad in ("bypass", "password", "fail_first", "/tmp/bypass/x", "passes_dir", "failure_modes_x"):
+        if bad == "failure_modes_x":
+            continue
+        assert not VERDICT_WORD_RE.search(bad), bad
+    for good in ("PASS", "fail", "**PASS**", "passed", "FAIL:", "(FAIL)", "Fail"):
+        assert VERDICT_WORD_RE.search(good), good
+
+
+def test_not_judged_output_has_no_pass_or_fail_verdict_words() -> None:
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    with tempfile.TemporaryDirectory() as td:
+        # a path containing "bypass" must not trip the scan
+        root = Path(td) / "bypass_dir" / "pairs"
+        write_shards(root / "val", [synth(seed=i, clip="b", t=float(i)) for i in range(36)])  # 12 blocks, still not holdout
+        mp, sha = _man(td, val=["b"])
+        for extra in ([], ["--exploratory"]):
+            out = Path(td) / "bypass_dir" / "r.json"
+            p = subprocess.run([sys.executable, script, "--pairs-dir", str(root), "--method", "identity", "--split-manifest", str(mp), "--expected-split-sha", sha, "--out", str(out)] + extra, capture_output=True, text=True)
+            assert p.returncode == 3, (p.returncode, p.stderr)
+            hits = VERDICT_WORD_RE.findall(p.stdout + p.stderr)
+            assert not hits, (hits, p.stdout)
+            body = out.read_text(encoding="utf-8")
+            hits = VERDICT_WORD_RE.findall(body)
+            assert not hits, (hits, body[:800])
+            assert "within_limit" in p.stdout or "over_limit" in p.stdout or "UNPROVEN" in p.stdout, p.stdout
+        cmp_out = Path(td) / "bypass_dir" / "cmp.json"
+        fake = _with_fake_model(_FakeSmoother)
+        try:
+            p = subprocess.run([sys.executable, script, "--pairs-dir", str(root), "--compare", "identity,baseline,model:finetuned", "--split-manifest", str(mp), "--expected-split-sha", sha, "--out", str(cmp_out)], capture_output=True, text=True)
+        finally:
+            _restore_model(fake)
+        assert p.returncode == 3, (p.returncode, p.stderr)
+        hits = VERDICT_WORD_RE.findall(p.stdout + p.stderr)
+        assert not hits, (hits, p.stdout)
+        hits = VERDICT_WORD_RE.findall(cmp_out.read_text(encoding="utf-8"))
+        assert not hits, hits
+
+
+def test_missing_bootstrap_key_is_not_judged() -> None:
+    assert E.blocks_not_judged({"status": "ok"}) == "NOT JUDGED: result has no bootstrap block info (missing bootstrap key)"
+    assert E.blocks_not_judged({"bootstrap": {}}) is not None
+    assert E.blocks_not_judged({"bootstrap": {"block_s": 3.0}}) is not None
+    assert E.not_judged_reason({"status": "ok", "split": {"scored_on": "holdout"}}) is not None
+    assert E.verdict_exit([{"status": "ok", "split": {"scored_on": "holdout"}}]) == 3
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    with tempfile.TemporaryDirectory() as td:
+        root, mp, sha = _holdout_tree(td, 12)
+        out = Path(td) / "h.json"
+        cmd = [sys.executable, script, "--pairs-dir", str(root), "--split-manifest", str(mp), "--expected-split-sha", sha, "--allow-holdout"]
+        p = subprocess.run(cmd + ["--method", "identity", "--out", str(out)], capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stdout[-400:], p.stderr)
+        old = json.loads(out.read_text())
+        assert old["bootstrap"]
+        del old["bootstrap"]
+        oldp = Path(td) / "old.json"
+        oldp.write_text(json.dumps(old))
+        p = subprocess.run(cmd + ["--compare", f"{oldp},baseline"], capture_output=True, text=True)
+        assert p.returncode == 3, (p.returncode, p.stdout[-500:], p.stderr)
+        assert "missing bootstrap key" in p.stdout, p.stdout
+        # the old JSON stored a judged FAIL/PASS; under NOT JUDGED neither stdout nor the report may show a verdict word
+        hits = VERDICT_WORD_RE.findall(p.stdout + p.stderr)
+        assert not hits, (hits, p.stdout)
+        cmp_out = Path(td) / "c.json"
+        p = subprocess.run(cmd + ["--compare", f"{oldp},baseline", "--out", str(cmp_out)], capture_output=True, text=True)
+        assert p.returncode == 3, (p.returncode, p.stderr)
+        hits = VERDICT_WORD_RE.findall(cmp_out.read_text(encoding="utf-8"))
+        assert not hits, hits
+        # incomplete bootstrap info is NOT JUDGED too
+        part = json.loads(out.read_text())
+        del part["bootstrap"]["effective_blocks"]
+        partp = Path(td) / "part.json"
+        partp.write_text(json.dumps(part))
+        p = subprocess.run(cmd + ["--compare", f"{partp},baseline"], capture_output=True, text=True)
+        assert p.returncode == 3 and "bootstrap block info incomplete" in p.stdout, (p.returncode, p.stdout[-400:])
+
+
+
+def test_holdout_exploratory_is_not_judged() -> None:
+    """--exploratory on a holdout run with >= 10 blocks and prereg bootstrap values is still NOT AC: exit 3, no verdict words."""
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    with tempfile.TemporaryDirectory() as td:
+        root, mp, sha = _holdout_tree(td, 12)
+        out = Path(td) / "x.json"
+        cmd = [sys.executable, script, "--pairs-dir", str(root), "--split-manifest", str(mp), "--expected-split-sha", sha, "--allow-holdout", "--exploratory"]
+        p = subprocess.run(cmd + ["--method", "identity", "--out", str(out)], capture_output=True, text=True)
+        assert p.returncode == 3, (p.returncode, p.stdout[-500:], p.stderr)
+        j = json.loads(out.read_text())
+        assert j["split"]["scored_on"] == "holdout" and j["exploratory"] is True and j["final_ac"]["status"] == "NOT JUDGED", j["final_ac"]
+        assert not VERDICT_WORD_RE.findall(p.stdout + p.stderr), p.stdout
+        assert not VERDICT_WORD_RE.findall(out.read_text(encoding="utf-8"))
+        p2 = subprocess.run(cmd + ["--compare", "identity,baseline"], capture_output=True, text=True)
+        assert p2.returncode == 3, (p2.returncode, p2.stdout[-500:], p2.stderr)
+        assert not VERDICT_WORD_RE.findall(p2.stdout + p2.stderr), p2.stdout
+        # unit: exploratory with a holdout split and enough blocks
+        ex = {"status": "ok", "exploratory": True, "split": {"scored_on": "holdout"}, "bootstrap": {"block_s": 3.0, "effective_blocks": 12}}
+        assert E.verdict_exit([ex]) == 3
+
+
+def test_loaded_json_with_stored_not_judged_stays_not_judged() -> None:
+    """A loaded result whose stored final_ac is NOT JUDGED is not treated as judged, even if its split/bootstrap look judgeable."""
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    with tempfile.TemporaryDirectory() as td:
+        root, mp, sha = _holdout_tree(td, 12)
+        out = Path(td) / "h.json"
+        cmd = [sys.executable, script, "--pairs-dir", str(root), "--split-manifest", str(mp), "--expected-split-sha", sha, "--allow-holdout"]
+        p = subprocess.run(cmd + ["--method", "identity", "--out", str(out)], capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stderr)
+        stale = json.loads(out.read_text())
+        assert stale["final_ac"]["status"] in ("PASS", "FAIL", "UNPROVEN")
+        assert E._is_judged(stale)
+        stale["final_ac"] = {"status": "NOT JUDGED", "detail": "NOT JUDGED: stored by an earlier rule"}
+        assert not E._is_judged(stale)
+        assert E.report_view(stale)["final_ac"]["status"] == "NOT JUDGED"
+        sp = Path(td) / "stale.json"
+        sp.write_text(json.dumps(stale))
+        cmp_out = Path(td) / "c.json"
+        p = subprocess.run(cmd + ["--compare", f"{sp},baseline", "--out", str(cmp_out)], capture_output=True, text=True)
+        assert p.returncode == 3, (p.returncode, p.stdout[-500:], p.stderr)  # stored NOT JUDGED is NOT JUDGED: exit 3
+        row = [l for l in p.stdout.splitlines() if l.startswith("| contradiction verdict")]
+        assert row and ("over_limit" in row[0] or "within_limit" in row[0]), (p.returncode, row, p.stdout[-600:])
+        assert not VERDICT_WORD_RE.findall(p.stdout + p.stderr), p.stdout
+        hits = VERDICT_WORD_RE.findall(cmp_out.read_text(encoding="utf-8"))
+        assert not hits, hits
+
+
+
+def test_loaded_model_json_with_stored_not_judged_prints_no_verdict_words() -> None:
+    """Compare gate lines of a loaded model result whose stored final_ac is NOT JUDGED: neutral words, FINAL AC NOT JUDGED, exit 3."""
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    with tempfile.TemporaryDirectory() as td:
+        root, mp, sha = _holdout_tree(td, 12)
+        out = Path(td) / "h.json"
+        cmd = [sys.executable, script, "--pairs-dir", str(root), "--split-manifest", str(mp), "--expected-split-sha", sha, "--allow-holdout"]
+        p = subprocess.run(cmd + ["--method", "identity", "--out", str(out)], capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stderr)
+        stale = json.loads(out.read_text())
+        stale["method"] = "model"
+        stale["tag"] = "finetuned"
+        stale["final_ac"] = {"status": "NOT JUDGED", "detail": "NOT JUDGED: stored by an earlier rule"}
+        sp = Path(td) / "stale_model.json"
+        sp.write_text(json.dumps(stale))
+        cmp_out = Path(td) / "cm.json"
+        p = subprocess.run(cmd + ["--compare", f"{sp},baseline", "--out", str(cmp_out)], capture_output=True, text=True)
+        assert p.returncode == 3, (p.returncode, p.stdout[-500:], p.stderr)
+        assert "### model:finetuned" in p.stdout and "- FINAL AC: **NOT JUDGED**" in p.stdout, p.stdout
+        hits = VERDICT_WORD_RE.findall(p.stdout + p.stderr)
+        assert not hits, (hits, p.stdout)
+        hits = VERDICT_WORD_RE.findall(cmp_out.read_text(encoding="utf-8"))
+        assert not hits, hits
+
+
+
+def test_compare_gate_lines_neutral_when_another_result_not_judged() -> None:
+    """A judged model result inside a compare report that is NOT JUDGED as a whole (another result lacks bootstrap info):
+    its gate lines and FINAL AC line use neutral words."""
+    script = str(ROOT / "scripts" / "rv_diffuse_eval.py")
+    with tempfile.TemporaryDirectory() as td:
+        root, mp, sha = _holdout_tree(td, 12)
+        out = Path(td) / "h.json"
+        cmd = [sys.executable, script, "--pairs-dir", str(root), "--split-manifest", str(mp), "--expected-split-sha", sha, "--allow-holdout"]
+        p = subprocess.run(cmd + ["--method", "baseline", "--out", str(out)], capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stderr)
+        judged = json.loads(out.read_text())
+        assert judged["final_ac"]["status"] in ("PASS", "FAIL", "UNPROVEN")
+        model = {**judged, "method": "model", "tag": "finetuned"}
+        noboot = {**judged, "method": "identity", "tag": None}
+        del noboot["bootstrap"]
+        assert E._is_judged(model) and not E._run_judged([model, noboot])
+        txt = E.gates_text([model, noboot])
+        assert "### model:finetuned" in txt and "- FINAL AC: **NOT JUDGED**" in txt, txt
+        hits = VERDICT_WORD_RE.findall(txt)
+        assert not hits, (hits, txt)
+        # control: the same model result alone in a judged report keeps its verdict words
+        txt2 = E.gates_text([model, judged])
+        assert VERDICT_WORD_RE.findall(txt2) and "- FINAL AC: **NOT JUDGED**" not in txt2, txt2
 
 
 def main() -> int:

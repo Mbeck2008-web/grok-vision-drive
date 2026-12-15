@@ -172,13 +172,29 @@ def stop_file(out: Path | str) -> Path:
 
 
 def collect_argv(opts: AutoOptions, script: Path | str, python: str | None = None) -> list[str]:
-    """Command line for the raw collector. Does not start it."""
+    """Command line for the raw collector. Does not start it.
+
+    Raises ValueError when traffic is on but no map and no rotation is set.
+    """
     cmd = [python or sys.executable, str(script)]
     if opts.until_disk or float(opts.minutes) <= 0.0:
         cmd += ["--until-disk"]
     else:
         cmd += ["--minutes", str(float(opts.minutes))]
-    if opts.map_name:
+    # Companion cars are placed only on a --maps rotation (the deck spawn).
+    # --map X or a current-level run never takes that path. When traffic is on,
+    # a selected single map becomes a one-map rotation; Automatic Mode has no
+    # current-level name, so no map and no rotation fails here rather than
+    # launching a collector that would exit 2 with traffic_unplaceable.
+    maps = str(opts.maps or "")
+    one_map_traffic = bool(opts.traffic) and not maps
+    if one_map_traffic and not str(opts.map_name or ""):
+        raise ValueError(
+            "traffic is on but no map is set: companion cars need a --maps rotation, "
+            "and Automatic Mode has no current-level name to fall back to. "
+            "Pick a map or enable the multi-map rotation, or turn traffic off."
+        )
+    if opts.map_name and not one_map_traffic:
         cmd += ["--map", str(opts.map_name)]
     cmd += ["--route", str(opts.route or "span")]
     if opts.waypoints:
@@ -204,10 +220,19 @@ def collect_argv(opts: AutoOptions, script: Path | str, python: str | None = Non
         cmd += ["--excursion-gap-max-s", str(float(opts.excursion_gap_max_s))]
     if opts.excursion_seed is not None:
         cmd += ["--excursion-seed", str(int(opts.excursion_seed))]
-    if opts.maps:
-        cmd += ["--maps", str(opts.maps), "--segment-min", str(float(opts.segment_min))]
+    if maps:
+        cmd += ["--maps", maps, "--segment-min", str(float(opts.segment_min))]
         if not opts.vary_env:
             cmd.append("--no-vary-env")
+    elif one_map_traffic:
+        # One segment covers the planned minutes (24 h cap when until-disk): the
+        # collector default of 12 min would teleport mid-run. --no-vary-env keeps
+        # the user's sky; a rotation would otherwise rewrite weather each chunk.
+        if opts.until_disk or float(opts.minutes) <= 0.0:
+            seg_min = 1440.0
+        else:
+            seg_min = max(float(opts.segment_min), float(opts.minutes))
+        cmd += ["--maps", str(opts.map_name), "--segment-min", str(seg_min), "--no-vary-env"]
     if float(opts.smoke_s) > 0.0:
         cmd += ["--smoke-s", str(float(opts.smoke_s))]
     if opts.out is not None:
@@ -264,7 +289,7 @@ class AutoSession:
         launcher = popen or subprocess.Popen
         try:
             self.proc = launcher(collect_argv(self.options, self.script))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self.error = str(exc)
             self.proc = None
             return False

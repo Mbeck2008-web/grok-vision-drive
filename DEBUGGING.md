@@ -20,7 +20,7 @@ BeamNG AI collection. The GVD VISION **AUTO** tab (`U`, then Start / Stop) and t
 ```
 py -3 scripts\collect_scene_lanes.py --minutes 45
 py -3 scripts\collect_scene_lanes.py --map west_coast_usa --route random --waypoints a,b --speed-min 8 --speed-max 16 --minutes 30
-py -3 scripts\collect_scene_lanes.py --until-disk --traffic --cameras main,narrow,wide --time-of-day 0.5 --weather clear
+py -3 scripts\collect_scene_lanes.py --until-disk --maps west_coast_usa --traffic --cameras main,narrow,wide --time-of-day 0.5 --weather clear
 ```
 
 `--until-disk` ignores the clock and stops only under 20 GB free. `--traffic` uses the traffic AI. Off is span, traffic-free. Time of day and weather are sent when set. Empty leaves the sky alone.

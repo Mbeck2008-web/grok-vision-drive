@@ -51,7 +51,7 @@ PAINT_KEYS = {
     "gt_ref_right_of_origin_m",
 }
 IQU45_SMOKE = (
-    "py -3 scripts\\collect_scene_lanes.py --minutes 1 --no-excursions "
+    "py -3 scripts\\collect_scene_lanes.py --minutes 1 --maps west_coast_usa --no-excursions "
     "--traffic 2 --smoke-s 15 --ctl-probe-every 1"
 )
 

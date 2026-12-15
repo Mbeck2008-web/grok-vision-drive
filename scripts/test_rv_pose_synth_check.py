@@ -50,6 +50,10 @@ def s1_to_s3() -> None:
     wrong = PT.PoseCorrection({k: PT.CamLag(v + 0.15, (v + 0.14, v + 0.16), 45, True, "wrong") for k, v in inj.items()})
     jw = C.judge(C.evaluate(clip, wrong, inj), res["control"])
     assert not jw["a_recovery"]["ok"] and not jw["all_ok"], jw  # 0.15 s off > 1 frame period
+    one = {k: PT.CamLag(v, (v - 0.001, v + 0.001), 45, True, "ok") for k, v in inj.items()}
+    one["narrow"] = PT.CamLag(inj["narrow"] + 0.15, (inj["narrow"] + 0.149, inj["narrow"] + 0.151), 45, True, "narrow 0.15 s off")  # a non-chained camera alone is off by > 1 frame period
+    j1 = C.judge(C.evaluate(clip, PT.PoseCorrection(one), inj), res["control"])
+    assert not j1["a_recovery"]["ok"] and not j1["a_recovery"]["per_cam"]["narrow"]["ok"] and j1["a_recovery"]["per_cam"]["wide"]["ok"], j1
     tab = {k: PT.CamLag(v, (v - 0.001, v + 0.001), 45, True, "ok") for k, v in inj.items()}
     tab["narrowB"] = PT.CamLag(inj["narrowB"], (inj["narrowB"] - 0.03, inj["narrowB"] + 0.03), 45, True, "wide chain")  # 0.06 s wide
     jc = C.judge(C.evaluate(clip, PT.PoseCorrection(tab), inj), res["control"])
@@ -71,6 +75,12 @@ def s1_to_s3() -> None:
     miss = copy.deepcopy(res["lagged"])
     miss["recovery"]["wide"].update(table_lag_s=None, identified=False)  # a camera that is absent / unidentified is a failure, never a skip
     assert not C.judge(miss, res["control"])["a_recovery"]["ok"]
+    lb = copy.deepcopy(res["control"])
+    lb["recovery"]["narrow"].update(table_lag_s=0.005, identified=True)  # an identified 5 ms lag on a zero-lag clip (ratios unchanged) breaks the 1 ms identity bar
+    assert not C.judge(res["lagged"], lb)["c_control_identity"]["ok"]
+    un = copy.deepcopy(res["lagged"])
+    un["recovery"]["wide"]["identified"] = False  # a lag that happens to be right but was not identified is not a recovery
+    assert not C.judge(un, res["control"])["a_recovery"]["ok"]
     ci = copy.deepcopy(res["lagged"])
     ci["recovery"]["narrowB"]["ci_s"] = [0.05, 0.06]  # the chained camera's CI no longer contains the injected lag
     assert not C.judge(ci, res["control"])["a_recovery"]["ok"]

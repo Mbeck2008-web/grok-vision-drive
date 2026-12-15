@@ -15,8 +15,7 @@ import json
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+ROOT = Path(__file__).resolve().parents[1]  # NOT put on sys.path: the temporal checkout's own python/ package must win (its rv_far_preview imports modules this branch lacks)
 
 
 def main(argv=None) -> int:
@@ -35,9 +34,13 @@ def main(argv=None) -> int:
     if a.table != "none" and not Path(a.table).is_file():
         print(f"--table {a.table}: no such file", file=sys.stderr)
         return 2
-    from python.viz import rv_pose_time as PT  # the repo's own module, imported before the temporal root takes sys.path precedence
+    import importlib.util
     sys.path.insert(0, str(tr / "scripts"))
     sys.path.insert(0, str(tr))
+    spec = importlib.util.spec_from_file_location("rv_pose_time_under_test", ROOT / "python" / "viz" / "rv_pose_time.py")  # this repo's module, loaded by path
+    PT = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = PT
+    spec.loader.exec_module(PT)
     import rv_diffuse_temporal_eval as E  # noqa: E402
     from gvd.rv_diffuse import temporal as T  # noqa: E402
     table = None if a.table == "none" else PT.PoseCorrection.load(a.table)

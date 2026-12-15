@@ -94,6 +94,8 @@ def f1c_compose_chain() -> None:
     m = PT.compose_chain(fit, PT.CamLag(0.0, (0.0, 0.0), 0, True, "reference"), "main")
     assert m.identified and m.lag_s == 0.030 and m.ci_s == (0.028, 0.032), m  # main as the reference: identity
     assert not PT.compose_chain(fit, PT.CamLag(0.0, None, 0, False, "x"), "narrow").identified
+    nr = PT.compose_chain(fit, PT.CamLag(0.0, (0.0, 0.01), 20, False, "n_frames 20 < 30"), "narrow")  # unidentified reference WITH a CI: still not identified
+    assert not nr.identified and nr.lag_s == 0.0 and "not identified" in nr.reason, nr
     bad = PT.compose_chain(PT.CamLag(0.0, (0.0, 0.0), 10, False, "n_frames 10 < 30"), ref, "narrow")
     assert not bad.identified and bad.lag_s == 0.0 and "n_frames" in bad.reason, bad
     wide = PT.compose_chain(PT.CamLag(0.03, (0.01, 0.04), 45, True, "fitted"), PT.CamLag(0.043, (0.03, 0.06), 45, True, "fitted"), "narrow")

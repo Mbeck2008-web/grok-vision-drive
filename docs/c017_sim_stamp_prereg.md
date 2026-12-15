@@ -239,3 +239,17 @@ The W1 row's PASS requires an independent re-measure of the ratio from the raw I
 
 ### F5. Comments and logging
 Comments saying "unratified" are refreshed to the 10:49 ruling. Every mutant run, including hand re-runs, is logged to logs/c017/mutants5_*.log (the round-3 W13 and S1-S6 reruns were not logged; they are re-run in logged form).
+
+---
+
+## Amendment 5b — 2026-12-15 (F3 result; committed before the fix is written or measured)
+
+The F3 stress promised in Amendment 5 FAILED on 9065391 (logs/c017/rate_stress_on_9065391.log, sim rate U(0.15, 2.5) per tick, declared age = true lag): State 0.05 s early 17 of 369 stamps over their declared sim_unc_s (worst 0.0217 s), State.time on a 0.1 s grid 7 of 351 (worst 0.0331 s),
+and the AC3 matrix on seeds 1-8 had 17 fallback frames over their declared bound (one of them with fresh State and frames, P2s wide window). Conclusion: max(k, k_prev) is a fit to the stub's U(0.55, 1.0), not a bound.
+Decision (Skeptic's second option): a DECLARED sim-rate ceiling.
+- New recorder arg --sim-rate-max (sim seconds per perf second), default 3.0 (unproven, conservative; clip015 shows 0.3 sim s steps over 0.12 s wall gaps = 2.5). Written on every stamp as sim_rate_max_s.
+- sim_unc_s = max(k, k_prev, sim_rate_max_s) * (max ego half-window + state_age + camera half-window + render_age). map_window's ceiling argument is optional (None = no ceiling) for the unit checks; SimStamper and the recorder always pass one.
+- The probe file (Amendment 5 F1) gets a third probe: "P-R": {"sim_rate_max": r, "n": N >= 100} (the highest observed sim s per perf s between consecutive ego reads on IQU45). The live checkers require the declared sim_rate_max_s >= r, and a stamp without sim_rate_max_s is NOT JUDGED.
+- The stub's rate is at most 1.0 x 1.05 (wobble) = 1.05, so its tests declare --sim-rate-max 1.1; the stress declares 2.7 (max 2.5 x 1.05 = 2.625). These are named test assumptions. With the 3.0 default every live stamp stays wide anyway (the ages are unproven too), so the live behaviour does not change; the report-only stub share drops (ceiling 1.1 vs the mean rate).
+- Liveness test "small declared ages still resolve" uses ages 0.004 (was 0.01), because the ceiling raises the bound; the 0.02 s bar on resolved frames and the 100% fallback-honesty rule are unchanged.
+- Required result after the fix: the F3 stress (same cases, seeds, polls) has 0 frames over their declared bound and 0 resolved frames above 0.02 s; AC3 matrix (seeds 1-8) unchanged rules. The in-tick rate variation is still not modelled (disclosed).

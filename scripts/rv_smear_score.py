@@ -129,7 +129,8 @@ def cmd_compare(a) -> int:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_ARGS
     if row != "pillarL":
-        decision = {**decision, "winner": None, "provisional": None, "row": row,
+        decision = {"winner": None, "best_edge": None, "provisional": None, "row": row,
+                    "reason": f"{row} is the secondary row: it never decides",
                     "note": f"{row} is the secondary row: it never makes a candidate eligible and never wins; numbers only"}
     else:
         decision = {**decision, "row": row, "note": "primary row (pillarL) decides; main is reported as a flag only"}

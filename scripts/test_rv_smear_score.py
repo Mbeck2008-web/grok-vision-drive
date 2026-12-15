@@ -299,6 +299,80 @@ def main() -> None:
     assert sm["n"] == 2 and sm["n_not_judged"] == 1 and abs(sm["mean"] - 0.6) < 1e-12
     assert C.summarize_metric([{"ssim": None}], "ssim")["mean"] is None
 
+    # S12 (mutation-driven additions; every expected value is derived independently of the implementation) ----------------------
+    # gray = BT.601 luma
+    px = np.array([[[255, 0, 0], [0, 255, 0], [0, 0, 255]]], np.uint8)
+    assert np.allclose(C.gray(px)[0], [76.245, 149.685, 29.07], atol=1e-9)
+    # SSIM of two flat images is the luminance term only: (2*a*b + c1) / (a^2 + b^2 + c1), c1 = (0.01 * 255)^2; structure term = c2 / c2 = 1
+    fa, fb = np.full((H, W, 3), 100, np.uint8), np.full((H, W, 3), 50, np.uint8)
+    c1 = (0.01 * 255) ** 2
+    assert abs(C.ssim_mean(fa, fb, FULL) - (2 * 100 * 50 + c1) / (100 ** 2 + 50 ** 2 + c1)) < 1e-12
+    # SSIM map against an independent Gaussian (scipy, 11x11 window = radius 5 at sigma 1.5), compared away from the borders
+    try:
+        from scipy.ndimage import gaussian_filter
+    except ImportError:  # pragma: no cover
+        gaussian_filter = None
+    if gaussian_filter is not None:
+        ga, gb = C.gray(gt), C.gray(np.clip(gt.astype(np.int16) + rng.integers(-25, 26, gt.shape), 0, 255).astype(np.uint8))
+        g = lambda z: gaussian_filter(z, 1.5, truncate=5 / 1.5, mode="reflect")  # noqa: E731
+        ma, mb = g(ga), g(gb)
+        va, vb, cab = g(ga * ga) - ma * ma, g(gb * gb) - mb * mb, g(ga * gb) - ma * mb
+        k1, k2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+        ref = ((2 * ma * mb + k1) * (2 * cab + k2)) / ((ma * ma + mb * mb + k1) * (va + vb + k2))
+        mine = C.ssim_map(ga, gb)
+        assert np.abs(mine[6:-6, 6:-6] - ref[6:-6, 6:-6]).max() < 1e-9
+        Sin = np.zeros((H, W), bool)
+        Sin[8:40, 8:56] = True
+        noisy = np.clip(gt.astype(np.int16) + rng.integers(-25, 26, gt.shape), 0, 255).astype(np.uint8)
+        # ssim_mean restricts both images to S first, so compare to the independent map of the restricted images, averaged over S
+        ra, rb = C.gray(C.restrict(gt, Sin)), C.gray(C.restrict(noisy, Sin))
+        ma, mb = g(ra), g(rb)
+        va, vb, cab = g(ra * ra) - ma * ma, g(rb * rb) - mb * mb, g(ra * rb) - ma * mb
+        ref2 = ((2 * ma * mb + k1) * (2 * cab + k2)) / ((ma * ma + mb * mb + k1) * (va + vb + k2))
+        assert abs(C.ssim_mean(noisy, gt, Sin) - ref2[Sin].mean()) < 1e-9
+    # edge error is a mean OVER S: step 0 -> 100 inside S = columns 20..43 -> Sobel magnitude 400 on columns 31, 32 (up) and 43 (down; col 44 is outside S)
+    Sc = np.zeros((H, W), bool)
+    Sc[:, 20:44] = True
+    assert abs(C.edge_error(step, flatgt, Sc) - 3 * 400.0 / 24) < 1e-9
+    # flat5 needs ALL channels constant: R constant everywhere, G/B vary -> not flat
+    rconst = gt.copy()
+    rconst[..., 0] = 7
+    assert C.flat5_share(rconst, gt, FULL) == 0.0
+    # frozen set: a pixel MOVED (same px count) and a manifest px edit are both caught (sha and px checked separately)
+    tmp2 = Path(tempfile.mkdtemp(prefix="smear_f_"))
+    try:
+        Sx = np.zeros((H, W), bool)
+        Sx[10:20, 10:20] = True
+        C.save_frozen(tmp2, {("main", 5): Sx})
+        pf = tmp2 / "main_t000005.png"
+        z = cv2.imread(str(pf), cv2.IMREAD_UNCHANGED)
+        z[10, 10], z[30, 30] = 0, 255
+        cv2.imwrite(str(pf), z)
+        try:
+            C.load_frozen(tmp2, "main", [5])
+            raise AssertionError("moved pixel accepted")
+        except C.FrozenSetError:
+            pass
+        C.save_frozen(tmp2, {("main", 5): Sx})
+        mpth = tmp2 / "frozen_manifest.json"
+        mj = json.loads(mpth.read_text())
+        mj["main"]["5"]["px"] += 1
+        mpth.write_text(json.dumps(mj))
+        try:
+            C.load_frozen(tmp2, "main", [5])
+            raise AssertionError("edited px count accepted")
+        except C.FrozenSetError:
+            pass
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
+    # SSIM gate reads the CI lower bound, not the mean: 1 frame in 17 loses 0.1 -> mean -0.0059 (>= -0.01) but the CI reaches below -0.01
+    spiky = {**cand_f(0.7), "ssim": base_f["ssim"] + np.array([0.0] * 16 + [-0.1])}
+    sp = C.assess(base_f, spiky, quiet)
+    assert sp["gates"]["ssim"]["delta"]["mean"] > -0.01 and sp["gates"]["ssim"]["delta"]["ci"][0] < -0.01 and sp["gates"]["ssim"]["pass"] is False
+    # a NaN metric never enters a summary
+    sn = C.summarize_metric([{"ssim": float("nan")}, {"ssim": 0.5}], "ssim")
+    assert sn["n"] == 1 and sn["n_not_judged"] == 1 and sn["mean"] == 0.5
+
     # S11 ----------------------------------------------------------------------------------------------------------
     import rv_smear_score as CLI  # noqa: E402  (scripts/rv_smear_score.py, the CLI)
 

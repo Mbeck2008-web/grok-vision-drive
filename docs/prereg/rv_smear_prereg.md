@@ -231,3 +231,14 @@ Sources: Redesigner's harness handoff /workspace/shared-cache/handoffs/rv_smear_
 - Checked empirically (layer1_recheck_3e2d88f.log): base 62363f0, A', B, B+A' layer1 score JSONs re-scored at 3e2d88f are identical to
   the 32ecca9 ones (no top-level key differs). compare is identical in every row and candidate assessment; only the decision "note"
   text changed ("gt_valid_x_baseline_observed is reported" -> "the other rows are reported"). Winner null, all three ineligible.
+
+## Erratum (Breaker swarm-4, after Skeptic review of a57344f, F3/F4). Earlier text is left as written; this note corrects it.
+Commit times from: git log --format='%H %ad' --date=iso-local
+- 8499684 2026-12-15 13:22:50 -0600 · 0ce71b7 14:12:40 · e6e1664 14:14:28 · af7ce16 14:23:54 · a57344f 14:44:14.
+- F3: the amend3 header says "~14:30 CT"; amend3 was committed in af7ce16 at 14:23:54 CT. The amend4 header says "~14:50 CT"; amend4 was
+  committed in a57344f at 14:44:14 CT. Both headers name a time later than their own commit.
+- F4: amend3 says the A'/B layer1 candidate renders "were already produced by the harness renderer from the e6e1664 code". The render_meta
+  heads recorded by the harness differ per candidate and camera: A' pillarL 8499684 (far edits uncommitted), A' main e6e1664, B pillarL
+  e6e1664, B main af7ce16, B+A' pillarL and main af7ce16. Layer1 never reaches the far code, and A' pillarL t110 re-rendered at af7ce16 is
+  byte-identical, so no score changes. The sentence was still inaccurate.
+- Push times cannot be checked independently from this box; commit times are the reference.

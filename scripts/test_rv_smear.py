@@ -262,10 +262,17 @@ def check_far_rects_render(cap) -> None:
     assert not (outb[2] & ~base[2]).any()
 
 
+def _strip_ids(out) -> np.ndarray:
+    c = out[5].astype(np.int64)
+    return c[..., 0] + 251 * c[..., 1] + 251 * 251 * c[..., 2]
+
+
 def check_far_soft_strips() -> None:
-    """S13 soft strips (partly connected neighbours, 0 < c < 1) on a wall with a 2.5 m step: B dots draw no strip; capped A' points
-    draw no strip (a strip lies outside the core rectangle by construction, so never inside the cap window); points outside both
-    masks keep their strips byte-identical."""
+    """S13 soft strips (partly connected neighbours, 0 < c < 1) on a wall with a 2.5 m step: B dots draw no strip; an A' strip of a
+    capped point is CLIPPED to that point's cap window (own pixel +/- cap_r, GVD ruling option (a)): every kept strip pixel lies in the
+    window of the point that wrote it, every baseline strip pixel that lies in its writer's window is kept, strips are only removed
+    (subset of the baseline strips, same alpha), and some strips survive for cap >= 3 (the old code dropped them all). Points outside
+    both masks keep their strips byte-identical."""
     from python.viz import rv_far_depth as RFD
     h, w = 24, 32
     cam = camera_from_angles("main", (0.0, 0.0, 1.3), 0.0, -5.0, 60.0, w, h, far_m=1000.0)
@@ -277,17 +284,94 @@ def check_far_soft_strips() -> None:
     nb = RFD.source_neighbours(fr)
     n = pts.shape[0]
     sel = np.arange(n)
+    cols = np.stack([np.arange(n) % 251, (np.arange(n) // 251) % 251, np.arange(n) // (251 * 251)], 1).astype(np.uint8)
     base = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel)
-    assert (base[7] > 0).any(), "fixture must produce soft strips"
+    sb = base[7] > 0
+    assert sb.any(), "fixture must produce soft strips"
+    cc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+    ov = np.floor(chase.cy - chase.fy * cc[:, 1] / cc[:, 2]).astype(int)
+    ou = np.floor(chase.cx + chase.fx * cc[:, 0] / cc[:, 2]).astype(int)
+    yy, xx = np.mgrid[0:sb.shape[0], 0:sb.shape[1]]
+    bid = _strip_ids(base)
     for capv in (1, 3, 9):
-        a = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(RS.cap_radius(capv), np.ones(n, bool), None))
-        assert not (a[7] > 0).any(), ("capped A' point drew a soft strip", capv)
-        z = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(RS.cap_radius(capv), np.zeros(n, bool), None))
-        assert np.array_equal(z[7], base[7]), "A' changed strips of uncapped points"
+        r = RS.cap_radius(capv)
+        a = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(r, np.ones(n, bool), None))
+        sa = a[7] > 0
+        aid = _strip_ids(a)
+        assert not (sa & ~sb).any(), ("A' strip pixel that the baseline strip did not draw", capv)
+        # (alpha may differ where clipping removed a later writer and an earlier strip shows through)
+        inwin_a = (np.abs(yy - ov[aid]) <= r) & (np.abs(xx - ou[aid]) <= r)
+        assert not (sa & ~inwin_a).any(), ("A' strip pixel outside its writer's cap window", capv)
+        inwin_b = sb & (np.abs(yy - ov[bid]) <= r) & (np.abs(xx - ou[bid]) <= r)
+        assert not (inwin_b & ~sa).any(), ("A' dropped a baseline strip pixel inside its writer's cap window", capv)
+        if capv >= 3:
+            assert sa.any() and inwin_b.any(), ("fixture: strips inside the cap window must survive", capv)
+        else:
+            assert not sa.any() and not inwin_b.any(), "fixture: cap 1 strips all lie outside the window"
+        z = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(r, np.zeros(n, bool), None))
+        assert np.array_equal(z[7], base[7]) and np.array_equal(z[5], base[5]), "A' changed strips of uncapped points"
     d = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(None, None, np.ones(n, bool)))
     assert not (d[7] > 0).any(), "B dot drew a soft strip"
     z = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(None, None, np.zeros(n, bool)))
     assert np.array_equal(z[7], base[7]), "B changed strips of non-edge points"
+
+
+def prop_far_strips_clipped() -> None:
+    """S14 property (hypothesis): random depth grids (stripes, slants, random patches) and caps 1..9. With every point capped, A' strips
+    are a subset of the baseline strips with unchanged alpha; every kept strip pixel is within cap_r (Chebyshev) of the own pixel of the
+    point that wrote it; with no point capped the strips are byte-identical; B dots draw no strip."""
+    from hypothesis import given, settings, strategies as st
+    from python.viz import rv_far_depth as RFD
+    h, w = 32, 40
+    cam = camera_from_angles("main", (0.0, 0.0, 1.3), 0.0, -5.0, 60.0, w, h, far_m=1000.0)
+    chase = camera_from_angles("main", (0.0, -3.0, 1.5), 0.0, 0.0, 60.0, 160, 90, near_m=0.05, far_m=5000.0)
+    stats = {"cases": 0, "kept": 0, "clipped": 0}
+
+    @settings(max_examples=60, deadline=None, database=None)
+    @given(seed=st.integers(0, 10**6), kind=st.integers(0, 3), z0=st.floats(4.0, 20.0), amp=st.floats(0.2, 4.0),
+           capv=st.sampled_from([1, 3, 5, 7, 9]))
+    def prop(seed, kind, z0, amp, capv):
+        rng = np.random.default_rng(seed)
+        if kind == 0:
+            depth = z0 + amp * (np.arange(w)[None, :] % 2) * np.ones((h, 1))
+        elif kind == 1:
+            depth = z0 + 0.15 * amp * np.arange(w)[None, :] * np.ones((h, 1)) + rng.normal(0, 0.05, (h, w))
+        elif kind == 2:
+            depth = z0 + amp * (rng.random((h, w)) < 0.3)
+        else:
+            depth = z0 * np.exp(0.02 * amp * np.arange(h)[:, None]) * np.ones((1, w)) + amp * 0.5 * (np.arange(w)[None, :] % 3 == 0)
+        fr = F.SourceFrame(cam=cam, rgb=np.full((h, w, 3), 120, np.uint8), depth_m=depth, keep_mask=np.ones((h, w), bool), stride=1)
+        pts, cols, foot = F.unproject_unbounded(fr)
+        nb = RFD.source_neighbours(fr)
+        n = pts.shape[0]
+        sel = np.arange(n)
+        cols = np.stack([np.arange(n) % 251, (np.arange(n) // 251) % 251, np.arange(n) // (251 * 251)], 1).astype(np.uint8)
+        base = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel)
+        r = RS.cap_radius(capv)
+        a = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(r, np.ones(n, bool), None))
+        sb, sa = base[7] > 0, a[7] > 0
+        assert not (sa & ~sb).any(), "A' strip outside the baseline strips"
+        # (alpha may differ where clipping removed a later writer and an earlier strip shows through)
+        cc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+        ov = np.floor(chase.cy - chase.fy * cc[:, 1] / cc[:, 2]).astype(int)
+        ou = np.floor(chase.cx + chase.fx * cc[:, 0] / cc[:, 2]).astype(int)
+        yy, xx = np.mgrid[0:sb.shape[0], 0:sb.shape[1]]
+        aid = _strip_ids(a)
+        assert not (sa & ~((np.abs(yy - ov[aid]) <= r) & (np.abs(xx - ou[aid]) <= r))).any(), "A' strip pixel outside its writer's cap window"
+        bid = _strip_ids(base)
+        inwin_b = sb & (np.abs(yy - ov[bid]) <= r) & (np.abs(xx - ou[bid]) <= r)
+        assert not (inwin_b & ~sa).any(), "A' dropped a baseline strip pixel inside its writer's cap window"
+        z = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(r, np.zeros(n, bool), None))
+        assert np.array_equal(z[7], base[7]) and np.array_equal(z[5], base[5]), "A' changed strips of uncapped points"
+        d = RFD.render_gap_rects(pts, cols, foot, nb, chase, sel, smear=(None, None, np.ones(n, bool)))
+        assert not (d[7] > 0).any(), "B dot drew a soft strip"
+        stats["cases"] += 1
+        stats["kept"] += int(sa.any())
+        stats["clipped"] += int((sb & ~sa).any())
+
+    prop()
+    assert stats["kept"] > 0 and stats["clipped"] > 0, ("property never exercised kept / clipped strips", stats)
+    print("S14 strip property:", stats)
 
 
 def check_far_preview_gap_rects() -> None:
@@ -465,7 +549,10 @@ def check_synthetic_clip() -> None:
             assert mb["smear"]["cap_px"] == cap and mb["smear"]["edge"] == edge, ("far path flags not applied", cap, edge)
             assert set(enh_a.last) == set(enh_b.last)
             assert ib.shape == ia.shape and ib.dtype == ia.dtype
-        for k, (argv, exc) in enumerate(((["--smear-cap-px", "0"], ValueError),)):
+        for k, (argv, exc) in enumerate(((["--smear-cap-px", "0"], ValueError),
+                                         (["--far-at-cap", "--splat-px", "4", "--smear-cap-px", "5"], SystemExit),
+                                         (["--far-at-cap", "--splat-px", "4", "--smear-edge", "shrink"], SystemExit),
+                                         (["--far-at-cap", "--splat-px", "4", "--smear-cap-px", "5", "--smear-edge", "shrink"], SystemExit))):
             o = tmp / f"o{k}"
             try:
                 P.main(["--clip", str(cdir), "--out", str(o), "--start", "3", "--frames", "1"] + argv)
@@ -629,6 +716,7 @@ def main() -> None:
         check_far_rects_render(cap_)
     check_far_preview_gap_rects()
     check_far_soft_strips()
+    prop_far_strips_clipped()
     print("fixed property cases OK")
     check_synthetic_clip()
     if cv2 is not None:

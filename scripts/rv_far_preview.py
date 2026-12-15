@@ -928,6 +928,9 @@ def main(argv=None) -> None:
     if a.splat_px is not None and not a.far_at_cap:
         raise SystemExit("--splat-px needs --far-at-cap")
     clip.splat_px = splat_px_from_args(a)
+    if clip.splat_px is not None and (a.smear_cap_px is not None or a.smear_edge):
+        raise SystemExit("rv-smear flags (--smear-cap-px / --smear-edge) cannot be combined with --splat-px: round splats use "
+                         "diameter max(splat_px, footprint), so the A'/B footprint limits do not bound the drawn splat")
     if a.smear_cap_px is not None:
         RS.cap_radius(a.smear_cap_px)  # >= 1, integer
     clip.smear_cap_px = a.smear_cap_px

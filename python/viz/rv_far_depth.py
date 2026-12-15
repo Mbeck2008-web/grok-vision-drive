@@ -609,12 +609,17 @@ def render_gap_rects(pts, cols, foot0, nbr, chase: CameraPose, sel, *, labels=No
             continue
         y0, y1, x0, x1 = geo(e)
         on = e > 0
-        if smear is not None:  # rv-smear: no soft strip from a B point; an A' strip only where it stays inside the cap window
+        if smear is not None:  # rv-smear: no soft strip from a B point; an A' strip is clipped to the point's cap window
             if dot is not None:
                 on = on & ~dot
             if s_cap_r is not None and capm is not None:
-                inside = {"up": y0 >= top, "dn": y1 <= bot, "lf": x0 >= lef, "rt": x1 <= rig}[name]
-                on = on & ~(capm & ~inside)
+                # window = own pixel +/- cap_r (same window limit_rects uses for the core); a strip lies just outside the capped core,
+                # so it survives only where the core did not already reach the window edge, and then only inside the window
+                wy0, wy1 = fy_.astype(np.int64) - int(s_cap_r), fy_.astype(np.int64) + int(s_cap_r)
+                wx0, wx1 = fx_.astype(np.int64) - int(s_cap_r), fx_.astype(np.int64) + int(s_cap_r)
+                y0, y1 = np.where(capm, np.maximum(y0, wy0), y0), np.where(capm, np.minimum(y1, wy1), y1)
+                x0, x1 = np.where(capm, np.maximum(x0, wx0), x0), np.where(capm, np.minimum(x1, wx1), x1)
+                on = on & ~(capm & ((y1 < y0) | (x1 < x0)))
         y0, y1, x0, x1 = (np.where(on, a, 1) for a in (y0, y1, x0, x1))  # empty ranges where there is no soft neighbour
         y1 = np.where(on, y1, y0 - 1)
         for ps, ys, xs in paint(y0, y1, x0, x1, zs):

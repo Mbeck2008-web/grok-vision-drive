@@ -405,6 +405,15 @@ def build_parser() -> argparse.ArgumentParser:
         "one reading per camera per tick. serial: one after another.",
     )
     parser.add_argument(
+        "--cam-own-buffers",
+        default=None,
+        choices=["on", "off"],
+        help="on: copy each camera's shared-memory reading inside its timed window, so call_s and the "
+        "capture stamps include the real read and the frame is a snapshot (fewer torn frames; ~0.5 ms per "
+        f"1280x960 camera per tick). off: slice only, as before (call_s is the ~4 us view). Default: env "
+        f"{OWN_BUFFERS_ENV} (on/off), else on.",
+    )
+    parser.add_argument(
         "--gt-thin",
         default="auto",
         choices=["auto", "off"],
@@ -1940,7 +1949,12 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     _CAM_TRANSPORT["mode"] = str(getattr(args, "cam_transport", "shmem") or "shmem")
     cam_parallel = str(getattr(args, "cam_fetch", "parallel")) == "parallel"
     _CAM_FETCH["parallel"] = cam_parallel
-    print(f"collect cameras transport={_CAM_TRANSPORT['mode']} fetch={'parallel' if cam_parallel else 'serial'}", flush=True)
+    _CAM_OWN["on"] = own_buffers_setting(getattr(args, "cam_own_buffers", None))
+    print(
+        f"collect cameras transport={_CAM_TRANSPORT['mode']} fetch={'parallel' if cam_parallel else 'serial'} "
+        f"read_mode={cam_read_mode()}",
+        flush=True,
+    )
     base_cam_cfg = load_camera_config()
     cam_cfg = rig_for_model(base_cam_cfg, rig_for)
     camera_rig = rig_model(base_cam_cfg, rig_for)
@@ -3327,6 +3341,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
             ticks.note(
                 sim_t=sample.get("sim_t"),
                 cam_t=main_stamp.get("sensor_t") if isinstance(main_stamp, dict) else None,
+                cam_read_mode=main_stamp.get("cam_read_mode") if isinstance(main_stamp, dict) else None,
             )
             if stepper is not None:
                 ticks.note(reads=max((e["reads"] for e in settle_info.values()), default=0),
@@ -4409,6 +4424,30 @@ def _camera_resolution(cam: Any) -> tuple[int, int] | None:
     return width, height
 
 
+def _own_buffers(raw: Any) -> Any:
+    """``raw`` with every shared-memory view copied out, so the read is done when this returns.
+
+    BeamNGpy 1.36 ``stream_raw`` / ``poll_raw`` return ``ShmemHandle.read()``,
+    a ``memoryview`` slice of the live buffer: nothing is copied in that call
+    (~4 us). The pixels were first read later, in ``colour_to_bgr``, outside the
+    ``perf_before``/``perf_after`` window: ``call_s`` logged ~0, ``cap_hi`` was
+    stamped before the pixels were read, and the game could overwrite them
+    mid-read. Copying here puts the real read inside the window.
+    """
+    import numpy as np
+
+    if isinstance(raw, dict):
+        return {k: _own_buffers(v) for k, v in raw.items()}
+    if raw is None or isinstance(raw, (bytes, str, int, float, bool, np.generic)):
+        return raw
+    if isinstance(raw, np.ndarray):
+        return raw if raw.flags.owndata else raw.copy()
+    try:
+        return bytes(memoryview(raw))
+    except TypeError:  # not a buffer: nothing to copy
+        return raw
+
+
 def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tuple[Any, str, Any]:
     """One picture, why it was dropped, and the raw reading for its timestamp.
 
@@ -4428,16 +4467,20 @@ def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tu
     # call, and time.time() after it. The frame was captured inside it.
     # ``perf_before``/``perf_after`` (time.perf_counter(), inside the
     # monotonic pair) only time the call: on Windows the monotonic pair can
-    # read equal (15.6 ms clock).
+    # read equal (15.6 ms clock). The call includes ``_own_buffers``: the
+    # shared-memory read itself, not just taking a view of it.
     window = {} if window is None else window
+    own = _own_buffers if _CAM_OWN["on"] else (lambda value: value)
+    window["read_mode"] = "poll"
     if getattr(cam, "gvd_transport", "shmem") == "socket" and callable(getattr(cam, "poll_raw", None)):
         # --cam-transport socket: the picture comes back in the PollCamera reply
         # (no shared memory). One GE round trip per camera; never run in parallel.
         how = "poll_raw"
+        window["read_mode"] = cam_read_mode(how)
         window["mono_before"] = time.monotonic()
         window["perf_before"] = time.perf_counter()
         try:
-            raw = cam.poll_raw()
+            raw = own(cam.poll_raw())
         except Exception as exc:
             return None, f"poll_raw {type(exc).__name__}: {exc}", None
         finally:
@@ -4446,10 +4489,11 @@ def _read_camera(cid: str, cam: Any, window: dict[str, Any] | None = None) -> tu
             window["wall"] = time.time()
     elif callable(getattr(cam, "stream_raw", None)):
         how = "stream_raw"
+        window["read_mode"] = cam_read_mode(how)
         window["mono_before"] = time.monotonic()
         window["perf_before"] = time.perf_counter()
         try:
-            raw = cam.stream_raw()
+            raw = own(cam.stream_raw())
         except Exception as exc:
             return None, f"stream_raw {type(exc).__name__}: {exc}", None
         finally:
@@ -4512,6 +4556,10 @@ def _fetch_camera(cid: str, cam: Any) -> dict[str, Any]:
     """
     window: dict[str, Any] = {}
     image, reason, raw = _read_camera(cid, cam, window)
+    if image is not None and isinstance(raw, dict) and _CAM_OWN["on"]:
+        # The pixels are in ``image``; keep the rest of the reading (timestamp, depth,
+        # annotation) but not a second copy of the colour bytes until the tick ends.
+        raw = {k: v for k, v in raw.items() if k not in ("colour", "color", "image")}
     if image is not None and _CAPTURE_BRACKET["on"]:
         from python.data.capture_stamp import frame_sig
 
@@ -4557,6 +4605,8 @@ def _fetch_pool(n: int) -> Any:
     return _FETCH_POOL["pool"]
 
 
+OWN_BUFFERS_ENV = "GVD_CAM_OWN_BUFFERS"
+
 # Capture bracket (python/data/capture_stamp.py): per-camera perf_counter window,
 # pixel signature, and the previous read's state. "on" is a switch for the
 # same-run timing comparison (probe), not a CLI flag. _CAP_PREV is per camera id.
@@ -4567,6 +4617,37 @@ _CAP_PREV: dict[str, dict[str, Any]] = {}
 # --cam-fetch (set by main). Module state, so a test that swaps in its own
 # ``_poll_cameras(cams)`` keeps working.
 _CAM_FETCH: dict[str, bool] = {"parallel": False}
+
+# --cam-own-buffers / GVD_CAM_OWN_BUFFERS (set by main): copy the shared-memory reading inside the
+# timed window. Default ON: it cut torn frames from 100% / 20.8% / 3.6% to 2.25% / 0% / 0% against
+# a cross-process writer (logs/camtime/tear_ab.txt) for ~0.5 ms per 1280x960 camera per tick.
+_CAM_OWN: dict[str, bool] = {"on": True}
+
+
+def own_buffers_setting(cli: str | None, env: Any = None) -> bool:
+    """CLI value ('on'/'off') wins, then ``GVD_CAM_OWN_BUFFERS``, then ON. An unreadable env value is ignored."""
+    if cli in ("on", "off"):
+        return cli == "on"
+    raw = (os.environ if env is None else env).get(OWN_BUFFERS_ENV)
+    if raw is not None:
+        text = str(raw).strip().lower()
+        if text in ("on", "1", "true", "yes"):
+            return True
+        if text in ("off", "0", "false", "no"):
+            return False
+        print(f"collect WARNING {OWN_BUFFERS_ENV}={raw!r} is not on/off; using the default (on)", flush=True)
+    return True
+
+
+def cam_read_mode(how: str = "stream_raw") -> str:
+    """What ``call_s`` (and the capture stamps) cover for a camera read.
+
+    ``copy``: the shared-memory bytes were copied inside the window. ``slice``: only a view of the live
+    buffer was taken (~4 us, the pixels are read later, outside the window). ``poll``: BeamNGpy's own
+    ``poll`` (a game-engine round trip and its decode)."""
+    if how == "poll":
+        return "poll"
+    return "copy" if _CAM_OWN["on"] else "slice"
 
 
 def _poll_cameras(
@@ -4628,6 +4709,7 @@ def _poll_cameras(
             "mono_before": window.get("mono_before"),
             "mono_after": window.get("mono_after"),
             "call_s": None if perf0 is None or perf1 is None else round(perf1 - perf0, 6),
+            "cam_read_mode": window.get("read_mode"),  # what call_s / the stamps cover: copy | slice | poll
             "sensor_t": sensor_t,
         }
         if _CAPTURE_BRACKET["on"]:

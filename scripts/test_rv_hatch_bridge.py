@@ -296,44 +296,171 @@ def test_bridge_cost_bound() -> None:
     print("test_rv_hatch_bridge: cost bound (points, splat writes, determinism) OK")
 
 
-GOLDEN = {  # sha256 of rgb + observed + depth + height of the base output on these fixtures (golden.py; identical at 7e6c03e and at a791169 = render_far unchanged by #351 for these paths)
-    ("PLANE", "default_v5"): "e156ccd7d0fdd419492fa31e00cee232e2bfdbaba42ef3083455d32cc5dd0e9e",
-    ("PLANE", "splat2"): "4c2b31f23d4077952bd95fb4530c21e2a85cc4799dcc0320e2465cb9af8f4658",
-    ("PLANE", "noneigh"): "6ffb23417c59f37973eaa1ef8cdf2cd10f621bf1f6e3ae61ac586ffbea91c702",
-    ("STEP", "default_v5"): "8944629402800fe4584edea370e5c873447a0f34e30631457a765fdcbcd7f62d",
-    ("STEP", "splat2"): "97a3cb6c93516532c878ceb319e61d0d8b162b8828ac6664d7011a56bcfc6093",
-    ("STEP", "noneigh"): "15da47c24690b5d469c0be06ec72b9b357245dda1f41373425bc41bfea66b270",
-}
-GOLDEN_PREVIEW = {
-    "far_default": "8d419a80da0bd24095c6bbfe2891bb42a0879489b54a4e4c9612fa8a447b9c7b",  # a791169: far CLI default is back to dots, so == far_splat0 (7e6c03e had 2 px splats here: d610de50...)
-    "far_splat0": "8d419a80da0bd24095c6bbfe2891bb42a0879489b54a4e4c9612fa8a447b9c7b",
-}
+
+# ---- rule fixtures: each pins one safety rule of hatch_bridge_points (a mutant that loosens the rule must fail here) ----
+
+def _chase_pts(us, vs=None, z: float = 30.0) -> np.ndarray:
+    """World points that project to chase pixel columns us (rows vs, default the image middle) at depth z."""
+    us = np.asarray(us, np.float64)
+    vs = np.full(us.shape, CHASE.cy + 40.0) if vs is None else np.asarray(vs, np.float64)
+    c = np.stack([(us - CHASE.cx) * z / CHASE.fx, -(vs - CHASE.cy) * z / CHASE.fy, np.full(us.shape, z)], -1)
+    return np.asarray(CHASE.pos, np.float64)[None, :] + c @ CHASE.rotation_matrix()
 
 
-def _h(sc) -> str:
-    import hashlib
+def _strip(inv, spacing_px: float, solid=None, cut=()):
+    """One source row of len(inv) points, chase-view spacing spacing_px, inverse depth inv (1 / planar source depth).
+    Returns the u (chase column) of every inserted point of hatch_bridge_points and the source u's. cut = pair indices whose links are removed."""
+    inv = np.asarray(inv, np.float64)
+    n = len(inv)
+    us = 100.0 + spacing_px * np.arange(n)
+    pts = _chase_pts(us)
+    nb = np.full((n, 4), -1, np.int64)
+    nb[:-1, 2] = np.arange(1, n)
+    nb[1:, 3] = np.arange(n - 1)
+    for k in cut:  # cut the link between k and k+1 (as an image border / mask edge does)
+        nb[k, 2] = -1
+        nb[k + 1, 3] = -1
+    ep, _ec, _ef, _el = D.hatch_bridge_points(pts, np.full((n, 3), 128, np.uint8), np.zeros(n), 1.0 / inv, nb, CHASE, size_px=2.0, solid=solid)
+    c = (ep - np.asarray(CHASE.pos, np.float64)[None, :]) @ CHASE.rotation_matrix().T
+    return CHASE.cx + CHASE.fx * c[:, 0] / c[:, 2], us
 
-    return hashlib.sha256(sc.rgb.tobytes() + sc.observed.tobytes() + np.ascontiguousarray(sc.depth_m).tobytes() + np.ascontiguousarray(sc.height_m).tobytes()).hexdigest()
+
+def _bridged_gaps(inv, spacing_px: float = 8.0, **kw) -> list:
+    ins, us = _strip(inv, spacing_px, **kw)
+    return [bool(np.any((ins > us[k] + 1e-6) & (ins < us[k + 1] - 1e-6))) for k in range(len(us) - 1)]
+
+
+PLANE_INV = 0.02 + 0.001 * np.arange(6)
+STEP_INV = np.array([0.020, 0.021, 0.022, 0.060, 0.061, 0.062])  # depth edge between points 2 and 3 (50 m -> 16.7 m), the pair is 8 px apart: inside the 24 px span
+
+
+def test_rule_plane_bridged_non_vacuous() -> None:
+    assert _bridged_gaps(PLANE_INV) == [True] * 5, "a clean plane strip must bridge every gap (else the rule tests below are vacuous)"
+    assert _bridged_gaps(0.02 + 0.001 * np.arange(5), 20.0) == [True] * 4, "20 px gaps (inside the 24 px span) bridge"
+
+
+def test_rule_depth_step_inside_span_rejected() -> None:
+    """A depth edge 8 px apart (inside the span cap): the plane test itself must refuse the edge pair and the pairs next to it (TAU)."""
+    assert _bridged_gaps(STEP_INV) == [True, False, False, False, True], _bridged_gaps(STEP_INV)
+    assert _bridged_gaps(STEP_INV[::-1]) == [True, False, False, False, True], _bridged_gaps(STEP_INV[::-1])
+
+
+def test_rule_needs_an_outer_neighbour() -> None:
+    assert _bridged_gaps(PLANE_INV[:2]) == [False], "a pair with no outer neighbour on either side must not be bridged"
+    assert _bridged_gaps(PLANE_INV[:4], cut=(1,))[1] is False, "pair whose outer links were cut (image border / mask edge) must not be bridged"
+
+
+def test_rule_every_existing_outer_side_must_agree() -> None:
+    """Pair (1,2) of STEP_INV agrees on its previous side but not on its next side (and the mirrored strip the other way round): refused."""
+    for inv in (STEP_INV, STEP_INV[::-1]):
+        g = _bridged_gaps(inv)
+        assert g[1] is False, f"one disagreeing outer side must refuse the pair: {g}"
+    # only the previous side disagrees: strip [step | plane] read from the other end
+    g = _bridged_gaps(np.array([0.020, 0.060, 0.061, 0.062, 0.063]))
+    assert g[1] is False and g[0] is False, f"only the previous side disagrees: {g}"
+
+
+def test_rule_span_cap() -> None:
+    inv = 0.02 + 0.001 * np.arange(5)
+    for sp in (26.0, 30.0, 60.0):
+        assert _bridged_gaps(inv, sp) == [False] * 4, f"same-plane pairs {sp} px apart (> {D.HATCH_BRIDGE_MAX_SPAN_PX} px span) must not be bridged"
+
+
+def test_rule_eps_noise_on_fronto_parallel_wall() -> None:
+    """A fronto-parallel wall has ~0 inverse-depth steps; sensor noise of 0.25 % makes the relative step test fail on its own, EPS (1 % of 1/z) lets it through."""
+    wall = 0.02 + 5e-5 * (np.arange(6) % 2)
+    assert _bridged_gaps(wall) == [True] * 5, "noisy fronto-parallel wall must bridge (needs EPS)"
+    big = 0.02 + 5e-3 * (np.arange(6) % 2)  # 25 % jitter is not noise, it is relief: refused
+    assert not any(_bridged_gaps(big)), "large alternating steps must stay refused"
+
+
+def test_rule_faded_points_never_bridged() -> None:
+    solid = np.ones(6, bool)
+    solid[2] = False
+    g = _bridged_gaps(PLANE_INV, solid=solid)
+    assert g == [True, False, False, True, True], f"gaps touching the faded point must not get inserted (opaque) points: {g}"
+    # wiring: render_far(fade=True) hands the solid mask to the bridge and inserts fewer points when some are faded
+    view, pts, cols, foot, dep, nb = _scene(REPEATER, False)
+    n = len(pts)
+    got = []
+    real_b, real_a = D.hatch_bridge_points, D.occluder_alpha
+
+    def spy(*a, **k):
+        out = real_b(*a, **k)
+        got.append((None if k.get("solid") is None else np.array(k["solid"]), len(out[0])))
+        return out
+
+    try:
+        D.hatch_bridge_points = spy
+        D.occluder_alpha = lambda p, c: np.ones(len(p), np.float32)
+        D.render_far(pts, cols, foot, CHASE, fade=True, neighbours=nb, splat_px=2.0, sky_fill=False, **_kw(D.render_far, bridge_depth_m=dep))
+        faded = np.where(np.arange(n) % 5 == 0, 0.5, 1.0).astype(np.float32)
+        D.occluder_alpha = lambda p, c: faded
+        D.render_far(pts, cols, foot, CHASE, fade=True, neighbours=nb, splat_px=2.0, sky_fill=False, **_kw(D.render_far, bridge_depth_m=dep))
+    finally:
+        D.hatch_bridge_points, D.occluder_alpha = real_b, real_a
+    assert len(got) == 2 and got[0][0].all() and np.array_equal(got[1][0], faded >= 0.999), "render_far must pass the opaque mask to the bridge"
+    assert 0 < got[1][1] < got[0][1], f"faded points must reduce the inserted points: all solid {got[0][1]}, some faded {got[1][1]}"
+
+
+# ---- default output == base, computed in the same run (no byte goldens: pixels depend on the opencv / numpy build) ----
+
+def _arrays(sc):
+    return (sc.rgb, sc.observed, np.ascontiguousarray(sc.depth_m), np.ascontiguousarray(sc.height_m))
+
+
+def _same(a, b, msg: str) -> None:
+    for x, y in zip(_arrays(a), _arrays(b)):
+        assert np.array_equal(x, y), msg
+
+
+class _no_bridge_code:
+    """Base behaviour in the same run: every entry point of the bridge raises, so any default path that reaches the bridge code fails loudly."""
+
+    NAMES = ("hatch_bridge_points", "merged_source_depth", "source_depth")
+
+    def __enter__(self):
+        self.saved = {n: getattr(D, n) for n in self.NAMES}
+
+        def boom(*a, **k):
+            raise AssertionError("bridge code reached on a default (flag-off) path")
+
+        for n in self.NAMES:
+            setattr(D, n, boom)
+
+    def __exit__(self, *exc):
+        for n, f in self.saved.items():
+            setattr(D, n, f)
+
+
+def _frames(out: Path) -> dict:
+    return {f.name: f.read_bytes() for f in sorted((out / "frames").glob("*"))}
 
 
 def test_default_output_identical_to_base() -> None:
-    """No bridge_depth_m and no flag: render_far and the preview output are byte-identical to the base head a791169 (golden hashes taken from an a791169 checkout; fixtures identical at 7e6c03e)."""
+    """Flag-off output must not depend on the bridge: render_far fixtures and preview runs are compared with the same code run with the bridge entry
+    points made unreachable (same process, same opencv / numpy). Any default path that touches the bridge raises; outputs must be equal arrays / bytes."""
     for nm, args in (("PLANE", (REPEATER, False)), ("STEP", (PILLAR, True))):
         view, pts, cols, foot, dep, nb = _scene(*args)
-        got = {
-            "default_v5": _h(D.render_far(pts, cols, foot, CHASE, neighbours=nb)),
-            "splat2": _h(D.render_far(pts, cols, foot, CHASE, fade=False, neighbours=nb, splat_px=2.0, sky_fill=False)),
-            "noneigh": _h(D.render_far(pts, cols, foot, CHASE)),
+        runs = {
+            "default_v5": lambda: D.render_far(pts, cols, foot, CHASE, neighbours=nb),
+            "splat2": lambda: D.render_far(pts, cols, foot, CHASE, fade=False, neighbours=nb, splat_px=2.0, sky_fill=False),
+            "noneigh": lambda: D.render_far(pts, cols, foot, CHASE),
         }
-        for k, v in got.items():
-            assert v == GOLDEN[(nm, k)], f"{nm} {k}: render_far default output differs from base a791169"
-        # a bridge_depth_m without splat_px or without neighbours is ignored (bridge needs both)
-        assert _h(D.render_far(pts, cols, foot, CHASE, neighbours=nb, **_kw(D.render_far, bridge_depth_m=dep))) == GOLDEN[(nm, "default_v5")]
-        assert _h(D.render_far(pts, cols, foot, CHASE, fade=False, splat_px=2.0, sky_fill=False, **_kw(D.render_far, bridge_depth_m=dep))) == _h(
-            D.render_far(pts, cols, foot, CHASE, fade=False, splat_px=2.0, sky_fill=False))
-    # preview: --far-at-cap default (2 px round splats) and --splat-px 0 have no bridge unless --hatch-bridge is given
-    import hashlib
+        for k, fn in runs.items():
+            a = fn()
+            with _no_bridge_code():
+                b = fn()
+            _same(a, b, f"{nm} {k}: default render_far output changed with the bridge made unreachable")
+        # bridge_depth_m without splat_px, or without neighbours, is ignored (the bridge needs both)
+        with _no_bridge_code():
+            _same(D.render_far(pts, cols, foot, CHASE, neighbours=nb, **_kw(D.render_far, bridge_depth_m=dep)), D.render_far(pts, cols, foot, CHASE, neighbours=nb), f"{nm}: bridge_depth_m without splat_px must be ignored")
+            _same(D.render_far(pts, cols, foot, CHASE, fade=False, splat_px=2.0, sky_fill=False, **_kw(D.render_far, bridge_depth_m=dep)),
+                  D.render_far(pts, cols, foot, CHASE, fade=False, splat_px=2.0, sky_fill=False), f"{nm}: bridge_depth_m without neighbours must be ignored")
+    # preview CLI: without --hatch-bridge the bridge is never used, whatever --splat-px says (rv-splats default = dots, --splat-px N > 0 = round splats)
+    import contextlib
     import importlib.util
+    import io
     import tempfile
 
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -346,17 +473,36 @@ def test_default_output_identical_to_base() -> None:
         tmp = Path(td)
         clip_dir = tp.build_clip(tmp)
         common = ["--clip", str(clip_dir), "--start", "2", "--frames", "6", "--width", "160", "--height", "90", "--target-fps", "1000", "--memory-warmup", "0", "--far-at-cap"]
-        for nm, extra in (("far_default", []), ("far_splat0", ["--splat-px", "0"])):
-            out = tmp / ("o_" + nm)
-            import contextlib
-            import io
 
+        def run(tag: str, extra: list, guard: bool) -> dict:
+            out = tmp / tag
             with contextlib.redirect_stdout(io.StringIO()):
-                P.main(common + ["--out", str(out)] + extra)
-            fr = sorted((out / "frames").glob("*"))
-            h = hashlib.sha256(b"".join(f.name.encode() + cv2.imread(str(f), cv2.IMREAD_UNCHANGED).tobytes() for f in fr)).hexdigest()
-            assert len(fr) == 6 and h == GOLDEN_PREVIEW[nm], f"preview {nm}: output differs from base a791169"
-    print("test_rv_hatch_bridge: render_far and preview default output byte-identical to 7e6c03e OK")
+                if guard:
+                    with _no_bridge_code():
+                        P.main(common + ["--out", str(out)] + extra)
+                else:
+                    P.main(common + ["--out", str(out)] + extra)
+            return _frames(out)
+
+        for nm, extra in (("default", []), ("splat0", ["--splat-px", "0"]), ("splat2_no_flag", ["--splat-px", "2"]), ("splat4_no_flag", ["--splat-px", "4"])):
+            a, b = run(nm + "_a", extra, False), run(nm + "_b", extra, True)
+            assert len(a) == 6 and a == b, f"preview {nm}: output differs from the same run with the bridge unreachable (or a bridge call raised)"
+        # non-vacuous: with the flag the bridge is reached (so the guard above can fail), and the flag needs round splats
+        calls = []
+        real = D.hatch_bridge_points
+        D.hatch_bridge_points = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+        try:
+            run("flag_on", ["--splat-px", "2", "--hatch-bridge"], False)
+        finally:
+            D.hatch_bridge_points = real
+        assert calls, "--hatch-bridge with --splat-px 2 never reached the bridge: the no-flag checks above would be vacuous"
+        try:
+            P.main(common + ["--out", str(tmp / "bad"), "--hatch-bridge"] + ["--splat-px", "0"])
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("--hatch-bridge with --splat-px 0 must exit")
+    print("test_rv_hatch_bridge: default output == same-run base (bridge unreachable), CLI without --hatch-bridge identical OK")
 
 
 def main() -> None:
@@ -366,6 +512,13 @@ def main() -> None:
     test_no_source_point_moves()
     test_seam_no_regression()
     test_bridge_cost_bound()
+    test_rule_plane_bridged_non_vacuous()
+    test_rule_depth_step_inside_span_rejected()
+    test_rule_needs_an_outer_neighbour()
+    test_rule_every_existing_outer_side_must_agree()
+    test_rule_span_cap()
+    test_rule_eps_noise_on_fronto_parallel_wall()
+    test_rule_faded_points_never_bridged()
     test_default_output_identical_to_base()
     print("test_rv_hatch_bridge: OK")
 

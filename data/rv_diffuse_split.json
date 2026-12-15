@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "split_by": "clip",
+ "train": [
+  "clip000"
+ ],
+ "val": [
+  "clip015"
+ ],
+ "note": "Frozen 2026-12-15 by Tracer BEFORE any pair was built. Split by clip. clip000 = sgt_slice/clip_000_cut_in_west_coast_usa (8 cams + chase, real sem). clip015 = v2src/clip015 (heavy_traffic, synthesized sem, no chase files). Only 2 clips on the box have GT depth + 8 cams; one val clip is weak evidence. Add clips from IQU45 E:/GVD_data and re-freeze as a new version, never edit in place."
+}

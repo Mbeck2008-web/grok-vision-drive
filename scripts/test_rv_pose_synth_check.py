@@ -89,6 +89,23 @@ def s1_s2() -> None:
     w["cross_table"]["per_cam_median"]["narrow"] = 0.8 * row  # only a 20 % drop (and under 0.5): not enough
     jw = C.judge(w, ctrl_res)
     assert not jw["b_cross_camera_warp"]["per_cam"]["narrow"]["ok"] and not jw["all_ok"], jw
+    w = copy.deepcopy(res["lagged"])  # drop clause alone: table under the 0.50 cap but only an 18 % drop vs row poses (0.55 -> 0.45)
+    w["cross_row"]["per_cam_median"]["narrow"] = 0.55
+    w["cross_table"]["per_cam_median"]["narrow"] = 0.45
+    jd = C.judge(w, ctrl_res)["b_cross_camera_warp"]["per_cam"]["narrow"]
+    assert jd["ratio_table"] <= C.RATIO_BAR and jd["relative_drop"] < C.MIN_DROP and not jd["ok"], jd
+    w["cross_table"]["per_cam_median"]["narrow"] = 0.35  # same row ratio, 36 % drop: passes the clause
+    assert C.judge(w, ctrl_res)["b_cross_camera_warp"]["per_cam"]["narrow"]["ok"]
+    w = copy.deepcopy(res["lagged"])  # the 0.5 x frame-period cap on the recovery bar must bind when the lags are large
+    fp = w["frame_period_s"]
+    for r_ in w["recovery"].values():
+        r_["injected_s"] = 20 * (r_["injected_s"] or 0.0) if r_["injected_s"] else 0.0
+    nzmin = min(abs(r_["injected_s"]) for r_ in w["recovery"].values() if r_["injected_s"])
+    assert C.RECOVERY_FRAC * nzmin > 0.5 * fp, (nzmin, fp)  # fixture really makes the cap the smaller term
+    jb = C.judge(w, ctrl_res)
+    assert abs(jb["recovery_bar_s"] - 0.5 * fp) < 1e-12, jb["recovery_bar_s"]
+    w["recovery"]["narrow"]["table_lag_s"] = w["recovery"]["narrow"]["injected_s"] + 0.6 * fp  # off by more than half a frame period but under 0.25 x lag
+    assert w["recovery"]["narrow"]["injected_s"] and not C.judge(w, ctrl_res)["a_recovery"]["per_cam"]["narrow"]["ok"]
     w = copy.deepcopy(res["lagged"])
     w["cross_table"]["per_cam_median"]["wide"] = 0.6  # above 0.50 (a huge drop can't save it)
     w["cross_row"]["per_cam_median"]["wide"] = 5.0

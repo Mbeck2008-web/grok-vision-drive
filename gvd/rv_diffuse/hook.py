@@ -99,8 +99,7 @@ class SmoothHook:
         """Smoothed frame, or the SAME rv object when off / skipped / failed. lock = bool HxW drawn px (default tri != UNKNOWN)."""
         if self.mode == "off":
             return rv
-        if self._failed:
-            self.last = {"status": "failed"}  # a dead hook is never reported as a budget skip
+        if self._failed:  # _fail() already set last = failed; a dead hook is never reported as a budget skip
             return rv
         try:
             ok_in = (isinstance(rv, np.ndarray) and rv.dtype == np.uint8 and rv.ndim == 3 and rv.shape[2] == 3 and isinstance(tri, np.ndarray)

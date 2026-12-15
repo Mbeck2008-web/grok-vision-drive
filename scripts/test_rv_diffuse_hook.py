@@ -200,9 +200,11 @@ def h5b_lock():
     check("H5b default lock = tri != UNKNOWN: VALID and MEMORY px bit-exact, UNKNOWN px are the model's", np.array_equal(out[drawn], rv[drawn]) and not np.array_equal(out[~drawn], rv[~drawn]))
     lock = np.zeros(tri.shape, bool)
     lock[30:50, 10:40] = True
+    lock[2:6, 5:30] = True  # rows 0:8 are UNKNOWN in the tri-state: the default would leave these to the model
     h2, _, _ = hook(Fake("garbage"))
     out2 = h2.apply(rv, tri, lock=lock)
-    check("H5b explicit lock overrides the default (only that box is exact)", np.array_equal(out2[lock], rv[lock]) and not np.array_equal(out2[~lock][:200], rv[~lock][:200]))
+    check("H5b explicit lock overrides the default (exactly that box is exact, incl. tri-UNKNOWN px; a VALID px outside it is the model's)",
+          np.array_equal(out2[lock], rv[lock]) and not np.array_equal(out2[40:60, 45:60], rv[40:60, 45:60]))
     h3, log3, _ = hook(Fake("copy"))
     check("H5b lock of the wrong dtype/shape -> raw + one log line", h3.apply(rv, tri, lock=lock.astype(np.uint8)) is rv and len(log3.lines) == 1)
     h4, log4, _ = hook(Fake("copy"))

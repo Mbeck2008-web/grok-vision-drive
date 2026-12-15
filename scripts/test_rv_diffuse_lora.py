@@ -259,6 +259,36 @@ def test_loss_is_masked_to_valid_pixels() -> None:
     assert v["loss_mask"].shape == (32, 32) and v["loss_mask"].min() == 1
 
 
+
+def test_loss_mask_ruling_1117_real_layers_and_locked_only_zero_loss() -> None:
+    """GVD ruling 11:15 + 11:17: loss px = real layers {0,2,5} where the target is defined (GT > 0). Locked layers
+    {1,3,4} get no loss. A pair where only locked px differ from target gives exactly 0 loss; a layer-0 error gives > 0.
+    No synthetic holes in this test."""
+    import torch
+    from gvd.rv_diffuse.data import iter_pairs
+    from gvd.rv_diffuse.train import masked_latent_loss
+    with tempfile.TemporaryDirectory() as td:
+        layer = np.array([[0, 1, 2, 3, 4, 5, 0, 2]], np.uint8)
+        target = np.full((1, 8, 3), 90, np.uint8)
+        target[0, 6] = 0                                            # layer 0 with no target -> out
+        target[0, 7] = 0                                            # layer 2 with no target -> out
+        f = Path(td) / "real.npz"
+        np.savez(f, rv=np.zeros((1, 8, 3), np.uint8), valid=np.array([[0, 1, 1, 1, 1, 0, 0, 1]], np.uint8),
+                 target=target, layer=layer, meta=np.array(json.dumps({"clip": "c", "t": 0, "cam": "a"})))
+        (q,) = list(iter_pairs(f))
+        assert q["loss_mask"].tolist() == [[1, 0, 1, 0, 0, 1, 0, 0]], q["loss_mask"].tolist()
+    # latent loss: locked-only error -> 0; layer-0 error -> > 0
+    lay = np.array([[1, 3, 4, 1], [3, 4, 1, 3], [0, 2, 5, 1], [4, 3, 1, 4]], np.uint8)
+    lm = np.isin(lay, (0, 2, 5)).astype(np.float32)
+    m = torch.from_numpy(lm)[None, None]
+    z = torch.zeros(1, 4, 4, 4)
+    x_locked = z.clone()
+    x_locked[..., :2, :] = 3.0                                       # error only on rows 0-1 (all locked)
+    assert float(masked_latent_loss(x_locked, z, m)) == 0.0
+    x_hole = z.clone()
+    x_hole[..., 2, 0] = 3.0                                         # layer-0 error
+    assert float(masked_latent_loss(x_hole, z, m)) > 0.0
+
 def test_lowband_guard_survives_training() -> None:
     from gvd.rv_diffuse.consistency import block_deviation
     from gvd.rv_diffuse.train import build, train
@@ -568,6 +598,7 @@ TORCH_TESTS = [
     test_holdout_read_raises_and_train_stream_is_train_only,
     test_stream_loads_one_shard_per_sample_not_the_split,
     test_loss_is_masked_to_valid_pixels,
+    test_loss_mask_ruling_1117_real_layers_and_locked_only_zero_loss,
     test_lowband_guard_survives_training,
     test_each_step_and_micro_batch_draws_new_crops,
     test_seed_determinism_and_accum_scaling,

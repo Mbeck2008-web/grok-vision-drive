@@ -531,6 +531,30 @@ def check_memory_coverage_and_planar(off=(0.0, 0.0, 0.0)) -> None:
           f"C9 planar z: memory px read 12 m (ray up to {ray.max():.1f} m), layered == single z-buffer OK")
 
 
+def check_memory_camera_first() -> None:
+    """amend2 A2-D1: a stale memory wall NEARER than a live camera wall never overrides a live pixel; memory still fills the rest."""
+    cam = _cam(w=64, h=64, fx=60.0, fy=60.0)
+    live, ll = _wall(y=20.0, x0=-4.0, x1=4.0, z0=0.0, z1=6.0)  # what the camera sees now: a wall 20 m away
+    stale, sl = _wall(y=12.0, x0=-6.0, x1=6.0, z0=0.0, z1=3.0)  # remembered earlier: a wider wall 12 m away (in front of it, other cells)
+    cur = _cloud(live, ll, src=1)
+    mem = _mem_with([(_cloud(stale, sl), 0.0)])
+    d_off, _ = _cond(cam, cur)
+    st: dict = {}
+    d_on, _ = _cond(cam, cur, mem, 1.0, stats=st)
+    far = _cloud(np.array([[30.0, 40.0, 1.0]]), np.zeros(1, np.int32), src=1)
+    z_mem = _cond(cam, far, mem, 1.0)[0]  # the memory alone
+    live_px = d_off > 0
+    nearer = live_px & (z_mem > 0) & (z_mem < d_off)
+    assert live_px.sum() > 100 and nearer.sum() > 50, "vacuous: memory must be nearer than the live wall on many live pixels"
+    assert np.array_equal(d_on[live_px], d_off[live_px]), "memory overrode a live camera pixel"
+    assert st["px_mem_shadowed"] == nearer.sum(), (st["px_mem_shadowed"], int(nearer.sum()))
+    fill = (~live_px) & (z_mem > 0)
+    assert fill.sum() > 100 and np.array_equal(d_on[fill], z_mem[fill]), "memory must still fill every pixel with no live depth"
+    assert st["px_mem"] == fill.sum() and st["px_cam"] + st["px_fill"] == live_px.sum(), st
+    assert (d_on > 0).sum() == (live_px | (z_mem > 0)).sum(), "coverage is the union of live and memory pixels"
+    print(f"C8c camera-first: {int(nearer.sum())} live px with a nearer stale memory point keep their live depth; {int(fill.sum())} empty px filled from memory OK")
+
+
 def _pix_off(cam):
     vv, uu = np.mgrid[0:cam.height, 0:cam.width]
     return np.stack([(uu + 0.5 - cam.cx) / cam.fx * 12.0, (vv + 0.5 - cam.cy) / cam.fy * 12.0], -1)
@@ -788,18 +812,19 @@ def check_cli_cache_reuse(tmp0: Path) -> None:
 
 
 def check_coverage_script(tmp0: Path) -> None:
-    """scripts/rv_diff_cond_coverage.py: the M1 statistic / bar edge, M2 identity, trace shares, on a fake cache with known coverage."""
+    """scripts/rv_diff_cond_coverage.py: M1 statistic / bar edge, PASS/FAIL words + exit codes, M2 identity, trace, multi-cache merge, holdout refusal."""
     import rv_diff_cond_coverage as K
 
     tmp = tmp0 / "covs"
     tmp.mkdir()
 
-    def make(name, covs, n_clip000=0, mem=True, tweak=None):
+    def make(name, covs, n_clip000=0, tweak=None, holdout=False, holdout_meta=False, dyn=0, mismatch=False, cam_in_src=False):
         root = tmp / name
         files, per_pair = [], []
         for n, cv in enumerate(list(covs) + [0.1] * n_clip000):
             clip = "clip015" if n < len(covs) else "clip000"
-            fn = f"{'val' if clip == 'clip015' else 'train'}/{clip}__pillarL__r{n:05d}.npz"
+            sp = "holdout" if (holdout and n == 0) else ("val" if clip == "clip015" else "train")
+            fn = f"{sp}/{clip}__pillarL__r{n:05d}.npz"
             d = np.zeros((256, 256), np.float16)
             d.reshape(-1)[: int(round(cv * 65536))] = 3.0
             bev = np.zeros((256, 256, 4), np.float16)
@@ -808,52 +833,211 @@ def check_coverage_script(tmp0: Path) -> None:
                     bev[0, 0, 0] = 1.0
                 else:
                     d.reshape(-1)[-1] = 250.0 if tweak == "range" else 3.0
-            meta = {"clip": clip, "cam": "pillarL", "row": n, "split": "val" if clip == "clip015" else "train", "source_cams": ["main"]}
+            meta = {"clip": clip, "cam": "pillarL", "row": n, "split": "holdout" if (holdout_meta and n == 0) else sp,
+                    "source_cams": ["main", "pillarL"] if (cam_in_src and n == 0) else ["main"]}
             (root / fn).parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(root / fn, depth=d, bev=bev, geo=np.zeros((256, 256, 7), np.float16),
-                                meta=np.array(json.dumps(meta)))
+            np.savez_compressed(root / fn, depth=d, bev=bev, geo=np.zeros((256, 256, 7), np.float16), meta=np.array(json.dumps(meta)))
             files.append({"file": fn})
             per_pair.append({"pair": fn, "s": 1.0, "load1": 1.0, "px_cam": 100, "px_fill": 0, "px_mem": int(round(cv * 65536)) - 100,
-                             "px_none": 65536 - int(round(cv * 65536)), "mem_dynamic_label_pts": 0, "mem_in_dynamic_3x3_pts": 0,
+                             "px_none": 65536 - int(round(cv * 65536)), "px_mem_shadowed": 7, "mem_dynamic_label_pts": dyn if n == 0 else 0, "mem_in_dynamic_3x3_pts": 0,
                              "mem_ticks_ingested": 12, "mem_voxels": 5})
         (root / "manifest.json").write_text(json.dumps({"files": files, "head": "x"}))
-        (root / "export_run.json").write_text(json.dumps({"per_pair": per_pair, "source_mismatch": [], "peak_rss_mb": 900.0, "wall_s": 5.0}))
+        (root / "export_run.json").write_text(json.dumps({"per_pair": per_pair, "source_mismatch": ["x"] if mismatch else [], "peak_rss_mb": 900.0, "wall_s": 5.0}))
         return root
 
-    def judge(on, off, old):
+    def judge(on, off, old, *extra):
         out = tmp / "r.json"
-        K.main(["--on", str(on), "--off", str(off), "--old", str(old), "--out", str(out)])
-        return json.loads(out.read_text())
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = K.main(["--on", str(on), "--off", str(off), "--old", str(old), "--out", str(out)] + list(extra))
+        return code, json.loads(out.read_text()), buf.getvalue()
 
     lo = [0.30] * 40 + [0.50] * 40  # median = mean of the two middle values = 0.40 -> PASS (>=)
     base = make("off", [0.1] * 80, 3)
+    code, r, txt = judge(make("on1", lo, 3), base, base)
+    assert code == 0 and r["M1_verdict"]["result"] == "PASS" and abs(r["M1_verdict"]["clip015_median_on"] - 0.40) < 1e-4, r["M1_verdict"]
+    assert "INDICATIVE" in r["M1_verdict"]["label"] and "M1 PASS (INDICATIVE" in txt and "RESULT PASS (exit 0)" in txt, txt
+    assert r["M2"]["result"] == "PASS" and r["M2"]["byte_identical"] == 83 and r["results"]["M6"] == "PASS"
+    assert r["M1"]["clip015"]["off_rerun"]["median"] < 0.11 and r["pairs_hit_bar_clip015"] == 40
+    assert abs(r["trace_share_of_pixels"]["clip015"]["px_mem"]["median"] - 0.40) < 0.01 and r["trace_share_of_pixels"]["clip015"]["px_mem_shadowed"]["median"] == 7
+    code, r, txt = judge(make("on2", [0.30] * 41 + [0.50] * 39, 3), base, base)
+    assert code == 1 and r["M1_verdict"]["result"] == "FAIL" and "M1 FAIL" in txt and "RESULT FAIL (exit 1)" in txt, (code, r["M1_verdict"], txt)
+    code, r, txt = judge(make("on3", [0.9] * 79, 3), base, base)
+    assert code == 3 and r["M1_verdict"]["result"] == "NOT_JUDGED" and r["M1_verdict"]["n"] == 79 and "RESULT NOT_JUDGED (exit 3)" in txt, (code, r["M1_verdict"])
+    code, r, txt = judge(make("on4", [0.9] * 80, 3, tweak="range"), base, base)
+    assert code == 1 and r["M3"]["range_fail_files"] == 1 and r["M3"]["result"] == "FAIL" and r["M1_verdict"]["result"] == "PASS"
+    code, r, _ = judge(make("on5", lo, 3), make("off2", [0.1] * 80, 3, tweak="same-px"), base)
+    assert code == 1 and r["M2"]["result"] == "FAIL" and r["M2"]["byte_identical"] == 82, r["M2"]  # one flag-off array differs from the old cache
+    code, r, _ = judge(make("on6", lo, 3), make("off3", [0.1] * 80, 3, tweak="bev"), base)
+    assert code == 1 and r["M2"]["result"] == "FAIL" and r["M2"]["byte_identical"] == 82, r["M2"]  # ... in any of depth / bev / geo
+    code, r, _ = judge(make("on7", [0.3] * 41 + [0.9] * 39, 3), base, base)  # the mean is 0.59: the verdict is the MEDIAN
+    assert code == 1 and r["M1_verdict"]["result"] == "FAIL" and abs(r["M1"]["clip015"]["on"]["median"] - 0.3) < 1e-4, r["M1_verdict"]
+    K.BAR = 0.5  # a median exactly on the bar passes and every pair at the bar counts as a hit
+    try:
+        code, r, _ = judge(make("on8", [0.5] * 80, 3), base, base)
+        assert code == 0 and r["M1_verdict"]["result"] == "PASS" and r["pairs_hit_bar_clip015"] == 80, r
+        K.BAR = 0.5001
+        assert judge(make("on9", [0.5] * 80, 3), base, base)[0] == 1
+    finally:
+        K.BAR = 0.40
+    # exit-code precedence: any FAIL (1) beats NOT_JUDGED (3); M4 (dynamic from memory) and M5 (held-out / source mismatch) are FAILs too
+    code, r, _ = judge(make("p1", [0.9] * 79, 3, tweak="range"), base, base)
+    assert code == 1 and r["M1_verdict"]["result"] == "NOT_JUDGED" and r["M3"]["result"] == "FAIL"
+    code, r, _ = judge(make("p2", lo, 3, dyn=2), base, base)
+    assert code == 1 and r["M4"]["result"] == "FAIL" and r["M4"]["mem_dynamic_label_pts_total"] == 2
+    code, r, _ = judge(make("p3", lo, 3, mismatch=True), base, base)
+    assert code == 1 and r["M5"]["result"] == "FAIL"
+    code, r, _ = judge(make("p4", lo, 3, cam_in_src=True), base, base)
+    assert code == 1 and r["M5"]["result"] == "FAIL" and r["M5"]["target_cam_in_source_cams"] == 1
+    # RSS bar: over 3 GB is a FAIL
+    on10 = make("on10", lo, 3)
+    run = json.loads((on10 / "export_run.json").read_text())
+    run["peak_rss_mb"] = 4000.0
+    (on10 / "export_run.json").write_text(json.dumps(run))
+    code, r, _ = judge(on10, base, base)
+    assert code == 1 and r["M6"]["result"] == "FAIL"
+    # --on may list several cache dirs (one per clip): merged, same verdict
+    a, b = make("on11a", lo, 0), make("on11b", [], 3)
+    code, r, _ = judge(f"{a},{b}", base, base)
+    assert code == 0 and r["n_on"] == 83 and r["M6"]["processes"] == 2 and r["M1_verdict"]["result"] == "PASS", (code, r["n_on"])
+    # holdout files are refused (exit 2) unless --allow-holdout
+    ho = make("on12", lo, 3, holdout=True)
+    try:
+        judge(ho, base, base)
+    except SystemExit as e:
+        assert e.code == 2
+    else:
+        raise AssertionError("a holdout file must be refused without --allow-holdout")
+    assert judge(ho, base, base, "--allow-holdout")[0] in (0, 1, 3)
+    try:  # a file under val/ whose meta says holdout is refused too
+        judge(make("on13", lo, 3, holdout_meta=True), base, base)
+    except SystemExit as e:
+        assert e.code == 2
+    else:
+        raise AssertionError("meta split holdout must be refused")
+    print("C14 coverage script: median of 80 vs bar (edge, mean vs median), PASS/FAIL words + exit 0/1/3, M2/M3/M6 FAIL -> exit 1, multi-cache merge, holdout refused (exit 2) OK")
+
+
+def check_holdout_and_gt_tools(tmp0: Path) -> None:
+    """Holdout parity with #361 for exporter / verify / accuracy; named GT skips; accuracy numbers on a synthetic clip; --only-clip."""
+    import rv_diff_cond_accuracy as ACC
+    import rv_diff_cond_export as X
+    import rv_diff_cond_verify as V
+    import rv_far_preview as P
+
+    tmp = tmp0 / "tools"
+    tmp.mkdir()
+    clip_dir = _synth_clip(tmp / "tc")
+    pairs, split, sha = _write_pairs(tmp, clip_dir)
+    # exporter: a non-empty holdout dir is refused without the flag, exported with it; --only-clip filters
+    hd = pairs / "holdout"
+    hd.mkdir()
+    meta = {"clip": "cB", "cam": "pillarL", "row": 6, "size": 64, "crop": [0, 2, 12, 12], "source_cams": [], "split": "holdout"}
+    np.savez_compressed(hd / "cB__pillarL__r00006.npz", meta=np.array(json.dumps(meta)), layer=np.zeros((64, 64), np.uint8))
+    split.write_text(json.dumps({"train": ["cA"], "val": ["cB"], "holdout": ["cB"]}))
+    sha = hashlib.sha256(split.read_bytes()).hexdigest()
+    base = ["--pairs-dir", str(pairs), "--split", str(split), "--expected-split-sha", sha, "--clip", f"cA={clip_dir}", "--clip", f"cB={clip_dir}"]
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            X.main(base + ["--out", str(tmp / "o_ho")])
+    except SystemExit as e:
+        assert e.code == 2
+    else:
+        raise AssertionError("holdout pairs must be refused without --allow-holdout")
+    assert not (tmp / "o_ho" / "manifest.json").exists()
     with contextlib.redirect_stdout(io.StringIO()):
-        r = judge(make("on1", lo, 3), base, base)
-        assert r["M1_verdict"]["result"] == "PASS" and abs(r["M1_verdict"]["clip015_median_on"] - 0.40) < 1e-4, r["M1_verdict"]
-        assert r["M2"]["result"] == "PASS" and r["M2"]["byte_identical"] == 83
-        assert r["M1"]["clip015"]["off_rerun"]["median"] < 0.11 and r["pairs_hit_bar_clip015"] == 40
-        assert abs(r["trace_share_of_pixels"]["clip015"]["px_mem"]["median"] - 0.40) < 0.01
-        r = judge(make("on2", [0.30] * 41 + [0.50] * 39, 3), base, base)
-        assert r["M1_verdict"]["result"] == "MISS", r["M1_verdict"]  # median 0.30 < 0.40
-        r = judge(make("on3", [0.9] * 79, 3), base, base)
-        assert r["M1_verdict"]["result"] == "MISS" and r["M1_verdict"]["n"] == 79, r["M1_verdict"]  # not the 80 prereg'd frames
-        r = judge(make("on4", [0.9] * 80, 3, tweak="range"), base, base)
-        assert r["M3"]["range_fail_files"] == 1 and r["M1_verdict"]["result"] == "PASS"
-        r = judge(make("on5", lo, 3), make("off2", [0.1] * 80, 3, tweak="same-px"), base)
-        assert r["M2"]["result"] == "FAIL" and r["M2"]["byte_identical"] == 82, r["M2"]  # one flag-off array differs from the old cache
-        r = judge(make("on6", lo, 3), make("off3", [0.1] * 80, 3, tweak="bev"), base)
-        assert r["M2"]["result"] == "FAIL" and r["M2"]["byte_identical"] == 82, r["M2"]  # ... in any of depth / bev / geo
-        r = judge(make("on7", [0.3] * 41 + [0.9] * 39, 3), base, base)  # the mean is 0.59: the verdict is the MEDIAN
-        assert r["M1_verdict"]["result"] == "MISS" and abs(r["M1"]["clip015"]["on"]["median"] - 0.3) < 1e-4, r["M1_verdict"]
-        K.BAR = 0.5  # a median exactly on the bar passes and every pair at the bar counts as a hit
-        try:
-            r = judge(make("on8", [0.5] * 80, 3), base, base)
-            assert r["M1_verdict"]["result"] == "PASS" and r["pairs_hit_bar_clip015"] == 80, r
-            K.BAR = 0.5001
-            assert judge(make("on9", [0.5] * 80, 3), base, base)["M1_verdict"]["result"] == "MISS"
-        finally:
-            K.BAR = 0.40
-    print("C14 coverage script: median of 80 (>= 0.40 bar, edge exactly 0.40 passes, 79 pairs / median 0.30 miss), M2 identity, range, trace OK")
+        X.main(base + ["--out", str(tmp / "o_all"), "--allow-holdout"])
+        X.main(base + ["--out", str(tmp / "o_cA"), "--allow-holdout", "--only-clip", "cA"])
+    assert len(json.loads((tmp / "o_all" / "manifest.json").read_text())["files"]) == 4
+    assert [e["file"].split("/")[0] for e in json.loads((tmp / "o_cA" / "manifest.json").read_text())["files"]] == ["train", "train"]
+    # verify / accuracy refuse a manifest with holdout files before reading any target frame or GT
+    man = json.loads((tmp / "o_all" / "manifest.json").read_text())
+    try:
+        V.refuse_holdout(man, False)
+    except SystemExit as e:
+        assert e.code == 2
+    else:
+        raise AssertionError("verify must refuse holdout files")
+    V.refuse_holdout(man, True)
+    V.refuse_holdout(json.loads((tmp / "o_cA" / "manifest.json").read_text()), False)
+    try:
+        ACC.main(["--off", str(tmp / "o_all"), "--old", str(tmp / "o_all"), "--new", str(tmp / "o_all"), "--pairs-dir", str(pairs),
+                  "--clip", f"cA={clip_dir}", "--out", str(tmp / "acc_ho.json")])
+    except SystemExit as e:
+        assert e.code == 2 and not (tmp / "acc_ho.json").exists()
+    else:
+        raise AssertionError("accuracy must refuse holdout files")
+    shutil.rmtree(hd)
+    # accuracy on the synthetic clip: OFF = flag off, OLD = NEW = flag on (camera-first) -> sets, equality and named skips
+    with contextlib.redirect_stdout(io.StringIO()):
+        X.main(base + ["--out", str(tmp / "off")])
+        X.main(base + ["--out", str(tmp / "on"), "--memory-fill"])
+    clip = P.Clip(clip_dir)
+    gt = V.gt_depth(clip, "pillarL", 6, [0, 2, 12, 12], 64)
+    assert gt.shape == (64, 64) and gt.dtype == np.float32 and np.isfinite(gt).any()
+    acc = ["--off", str(tmp / "off"), "--old", str(tmp / "on"), "--new", str(tmp / "on"), "--pairs-dir", str(pairs), "--clip", f"cA={clip_dir}",
+           "--clip", f"cB={clip_dir}"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert ACC.main(acc + ["--out", str(tmp / "acc.json")]) == 0
+    r = json.loads((tmp / "acc.json").read_text())
+    assert r["gt_skipped_n"] == 0 and r["S_cam_px_new_equals_off"]["n"] > 0 and r["depth_px_where_GT_invalid_total"]["new"] >= 0
+    g = r["groups"]["cA:all"]
+    assert g["off"]["S_cam"]["n_px"] > 0 and g["new"]["S_cam"]["n_px"] == g["off"]["S_cam"]["n_px"] and g["new"]["S_cam"]["set_px_without_depth"] == 0
+    assert g["new"]["S_all"]["n_px"] >= g["new"]["S_cam"]["n_px"] and "S_mem" in g["new"] and "S_mem" not in g["off"]
+    assert g["new"]["coverage_of_GT_valid_px"]["gt_valid_cov_median"] >= g["off"]["coverage_of_GT_valid_px"]["gt_valid_cov_median"]
+    assert g["new"]["S_cam"]["pooled_median"] == g["old"]["S_cam"]["pooled_median"]
+    # independent recomputation of the accuracy numbers (pooled medians, GT-invalid depth px) straight from the arrays
+    pooled = {"S_cam": [], "S_mem": [], "S_all": []}
+    nogt = {"off": 0, "new": 0}
+    for e in json.loads((tmp / "on" / "manifest.json").read_text())["files"]:
+        zn, zo = np.load(tmp / "on" / e["file"]), np.load(tmp / "off" / e["file"])
+        m = json.loads(str(zn["meta"]))
+        if m["clip"] != "cA":
+            continue
+        gtp = V.gt_depth(P.Clip(clip_dir), m["cam"], m["row"], m["crop"], m["size"])
+        G = np.isfinite(gtp) & (gtp > 0.5) & (gtp <= 200)
+        dn, do = zn["depth"].astype(np.float32), zo["depth"].astype(np.float32)
+        nogt["new"] += int(((dn > 0) & ~G).sum())
+        nogt["off"] += int(((do > 0) & ~G).sum())
+        sc, sa = G & (do > 0), G & (dn > 0)
+        for nm, sm in (("S_cam", sc), ("S_mem", sa & ~sc), ("S_all", sa)):
+            pooled[nm].append((np.abs(dn - gtp) / np.where(G, gtp, 1.0))[sm])
+    for nm, arrs in pooled.items():
+        assert abs(g["new"][nm]["pooled_median"] - float(np.median(np.concatenate(arrs)))) < 1e-9 and g["new"][nm]["n_px"] == sum(a.size for a in arrs), nm
+    assert r["depth_px_where_GT_invalid_total"]["new"] >= nogt["new"] and r["depth_px_where_GT_invalid_total"]["off"] >= nogt["off"]
+    # end-to-end verify (A1-A3, A6, A7 + GT error): a pair whose GT cannot be read is NAMED in gt_skipped (never silently dropped)
+    import cv2 as _cv2
+
+    for f in sorted(pairs.glob("*/*.npz")):
+        m = json.loads(str(np.load(f)["meta"]))
+        cm = json.loads(str(np.load(tmp / "off" / f.relative_to(pairs))["meta"]))
+        bgr = _cv2.imread(str(clip.frame_file(m["cam"], m["row"])), _cv2.IMREAD_COLOR)
+        m["source_cams"] = cm["source_cams"]
+        np.savez_compressed(f, meta=np.array(json.dumps(m)), layer=np.zeros((64, 64), np.uint8),
+                            target=V.fit(_cv2.cvtColor(bgr, _cv2.COLOR_BGR2RGB), m["crop"], 64, _cv2.INTER_AREA))
+    vargs = ["--cache", str(tmp / "off"), "--pairs-dir", str(pairs), "--clip", f"cA={clip_dir}", "--clip", f"cB={clip_dir}"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        V.main(vargs + ["--out", str(tmp / "v1.json")])
+    v1 = json.loads((tmp / "v1.json").read_text())
+    assert v1["fails"] == {k: 0 for k in v1["fails"]} and v1["gt_skipped_n"] == 0 and v1["indicative"]["gt_n"] == 3, v1
+    # a pair whose GT cannot be read is NAMED with its reason, never dropped silently
+    shutil.rmtree(clip_dir / "raw" / "pillarR_depth")
+    with contextlib.redirect_stdout(io.StringIO()):
+        V.main(vargs + ["--out", str(tmp / "v2.json")])
+    v2 = json.loads((tmp / "v2.json").read_text())
+    assert v2["gt_skipped_n"] == 1 and v2["indicative"]["gt_n"] == 2 and "pillarR" in v2["gt_skipped"][0]["pair"], v2["gt_skipped"]
+    assert "missing or unreadable" in v2["gt_skipped"][0]["reason"] or "KeyError" in v2["gt_skipped"][0]["reason"], v2["gt_skipped"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        ACC.main(acc + ["--out", str(tmp / "acc2.json")])
+    r2 = json.loads((tmp / "acc2.json").read_text())
+    assert r2["gt_skipped_n"] == 1 and "pillarR" in r2["gt_skipped"][0]["pair"] and r2["gt_skipped"][0]["reason"], r2["gt_skipped"]
+    assert "missing or unreadable" in r2["gt_skipped"][0]["reason"] or "KeyError" in r2["gt_skipped"][0]["reason"], r2["gt_skipped"]
+    try:
+        V.gt_depth(clip, "pillarR", 6, [0, 2, 12, 12], 64)
+    except V.GT_ERRORS as e:
+        assert str(e) or type(e).__name__
+    else:
+        raise AssertionError("an unreadable GT must raise")
+    print("C16 tools: exporter refuses holdout w/o --allow-holdout, --only-clip; verify / accuracy refuse holdout before reading GT; accuracy fixed sets; unreadable GT named OK")
 
 
 def check_single_fusion_path(tmp0: Path) -> None:
@@ -952,6 +1136,7 @@ def main() -> None:
     check_bev_alignment()
     check_memory_coverage_and_planar()
     check_memory_coverage_and_planar((100.0, -37.0, 5.0))
+    check_memory_camera_first()
     check_memory_dynamic()
     check_memory_dynamic_detectors()
     tmp = Path(tempfile.mkdtemp(prefix="rv_cond_"))
@@ -965,6 +1150,7 @@ def main() -> None:
         check_cli_cache_reuse(tmp)
         check_coverage_script(tmp)
         check_single_fusion_path(tmp)
+        check_holdout_and_gt_tools(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("test_rv_diff_cond: all checks passed")

@@ -16,7 +16,7 @@ Per pair (prereg docs/rv_diff_cond_prereg.md, D1-D6):
   height = the cell top in the ego origin frame, rgb = the cell mean colour.
 Stateless by default (no world memory). Opt-in memory fill (prereg amendment 1, docs/rv_diff_cond_prereg_amend1.md): export_pair(...,
 memory_ticks=W>0) ingests the W earlier ticks (target camera held out at each) into #369's rv_bev_densify.BevMemory and densify() draws
-the static remembered cells no camera sees now; depth stays planar z, dynamic cells never come from memory (#369 rule). Default off =
+the static remembered cells no camera sees now, camera-first (amend2: memory only where no live depth); depth stays planar z, dynamic cells never come from memory (#369 rule). Default off =
 byte-identical to before. Review / Reality-View only: never a driving-model input; no safety-path imports.
 """
 from __future__ import annotations
@@ -212,13 +212,19 @@ def conditioning_from_cloud(pts, cols, foot, labels, source, cam: CameraPose, *,
         zc = zbuffer_depth(p[res.keep], cam_f, cam)
         zf = zbuffer_depth(fill_o, fill_f, cam)
         zm = zbuffer_depth(mem_o, np.asarray(res.mem_foot, np.float64), cam)
-        depth, src = nearest_depth(zm, zf, zc)  # memory first: an exact tie favours it, as in #369's append order
+        # camera-first (prereg amend2 A2-D1): live camera / fill depth always wins; memory only fills pixels with none (a nearer stale
+        # remembered point never overrides a live pixel)
+        dcf, scf = nearest_depth(zf, zc)  # fill first on an exact tie, as in the flag-off path
+        mem_only = (dcf == 0) & (zm > 0)
+        depth = np.where(mem_only, zm, dcf).astype(np.float32)
         table = bev_table(res, cell_m)
         blocked = DZ._dyn_blocked_keys(res.grid.keys[res.grid.dynamic])
         mk = DZ.cell_keys(np.floor(res.mem_pts[:, 0] / cell_m).astype(np.int64), np.floor(res.mem_pts[:, 1] / cell_m).astype(np.int64))
         dyn = np.asarray(sorted(dynamic_ids), np.int64)
-        extra = {"px_mem": int((src == 0).sum()), "px_fill": int((src == 1).sum()), "px_cam": int((src == 2).sum()),
-                 "px_none": int((src < 0).sum()), "mem_points": int(res.mem_pts.shape[0]), "mem_voxels": int(len(memory)),
+        extra = {"px_mem": int(mem_only.sum()), "px_fill": int((scf == 0).sum()), "px_cam": int((scf == 1).sum()),
+                 "px_none": int(((dcf == 0) & (zm == 0)).sum()),
+                 "px_mem_shadowed": int(((dcf > 0) & (zm > 0) & (zm < dcf)).sum()),  # live px a nearer memory point would have overwritten
+                 "mem_points": int(res.mem_pts.shape[0]), "mem_voxels": int(len(memory)),
                  "mem_cells_drawn": int(np.unique(mk).size),
                  "mem_voxels_dynamic": int(np.isin(memory._lab, dyn).sum()),  # M4: must be 0 (car voxels are never stored)
                  "mem_dynamic_label_pts": int(np.isin(res.mem_labels, dyn).sum()),  # M4: must be 0
@@ -333,11 +339,12 @@ def fuse_conditioning(clip, row: int, cam: str, crop, size: int, *, memory_ticks
     Outputs
       depth  float32 [size, size], METRES, PLANAR camera z (distance along the optical axis, NOT the ray length) of the nearest fused
              point (camera points, ground fills, memory points; z-buffered with render_splats' footprint rule); 0 = no point.
+             Priority (camera-first): live camera / fill depth wins; memory depth only on pixels with none.
              Raw range (0.5, 200] up to far plane; pack() clips to {0} U [0.5, 200].
       bev    float32 [size, size, 4] = [height m of the BEV cell top above the ego ground plane (NaN = unknown), r, g, b 0..255]; the
              cell under each pixel's fused point, else under its ray's hit on the ego ground plane. pack() clips height to +-4 m.
       info   dict: source_cams (sorted ids that contributed; never cam), n_points, n_fills, n_cells and, with memory_ticks > 0,
-             mem_ticks_ingested, px_cam / px_fill / px_mem / px_none (where each pixel's depth came from), mem_points, mem_voxels and the
+             mem_ticks_ingested, px_cam / px_fill / px_mem / px_none (where each pixel's depth came from), px_mem_shadowed (live px with a nearer memory point, kept live), mem_points, mem_voxels and the
              M4 audit counters (all must be 0).
     Use pack(depth, bev) for the fp16 cache arrays {depth, bev, geo}; geo_planes(depth, bev) gives the 7 conv_in planes.
     Constants (DEPTH_MIN/MAX, BEV_HEIGHT_RANGE, DZ.BEV_CELL_M 0.2 m) are module-level."""

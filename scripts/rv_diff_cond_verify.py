@@ -30,6 +30,25 @@ def fit(img, crop, size, interp):
     return cv2.resize(np.ascontiguousarray(img[y0:y0 + hh, x0:x0 + ww]), (size, size), interpolation=interp)
 
 
+def gt_depth(clip, cam: str, row: int, crop, size: int) -> np.ndarray:
+    """The held-out camera's own recorded depth (m, float32), cropped and nearest-resized to the pair grid; raises (never returns junk)."""
+    dcm = cv2.imread(str(clip.frame_file(cam, row, "_depth")), cv2.IMREAD_UNCHANGED)
+    if dcm is None:
+        raise FileNotFoundError("GT depth png missing or unreadable")
+    return fit(F.recorded_depth_to_m(dcm, clip.cams[cam]["far_m"]).astype(np.float32), crop, size, cv2.INTER_NEAREST)
+
+
+GT_ERRORS = (KeyError, TypeError, ValueError, IndexError, OSError, cv2.error)
+
+
+def refuse_holdout(man: dict, allow: bool) -> None:
+    """Exit 2 before any target frame / GT depth is read when the manifest lists holdout files (parity with #361)."""
+    ho = [e["file"] for e in man["files"] if str(e["file"]).split("/")[0] == "holdout"]
+    if ho and not allow:
+        print(f"refused: {len(ho)} holdout file(s) in the manifest (e.g. {ho[0]}); pass --allow-holdout to read their target / GT", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cache", required=True)
@@ -37,11 +56,14 @@ def main(argv=None) -> None:
     ap.add_argument("--clip", action="append", required=True)
     ap.add_argument("--rerun-dir", default=None, help="a second export of some pairs: arrays must be byte-identical")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--allow-holdout", action="store_true", help="read target frames / GT of holdout files (refused by default)")
     a = ap.parse_args(argv)
     cache, pairs_dir = Path(a.cache), Path(a.pairs_dir)
     clips = dict(s.split("=", 1) for s in a.clip)
     man = json.loads((cache / "manifest.json").read_text())
+    refuse_holdout(man, a.allow_holdout)
     msha = hashlib.sha256((cache / "manifest.json").read_bytes()).hexdigest()
+    gt_skipped: list = []
     fails: dict = {k: [] for k in ("sha", "A1", "A2", "A3", "A6", "A7")}
     n_pairs = len(list(pairs_dir.glob("*/*.npz")))
     a3_max, cov, rel_errs, per_cam = 0.0, [], [], {}
@@ -93,15 +115,16 @@ def main(argv=None) -> None:
                     "depth_in_unknown": float((d32 > 0)[unk].mean()) if unk.any() else None,
                     "bev_in_unknown": float((~nan)[unk].mean()) if unk.any() else None})
         try:
-            dcm = cv2.imread(str(clip.frame_file(cam, row, "_depth")), cv2.IMREAD_UNCHANGED)
-            gt = fit(F.recorded_depth_to_m(dcm, clip.cams[cam]["far_m"]).astype(np.float32), pm["crop"], s, cv2.INTER_NEAREST)
+            gt = gt_depth(clip, cam, row, pm["crop"], s)
             both = (d32 > 0) & np.isfinite(gt) & (gt > 0.5) & (gt <= 200)
             if both.sum() > 50:
                 r = float(np.median(np.abs(d32[both] - gt[both]) / gt[both]))
                 rel_errs.append(r)
                 per_cam.setdefault(f"{cname}:{cam}", []).append(r)
-        except (KeyError, TypeError, cv2.error):
-            pass
+            else:
+                gt_skipped.append({"pair": name, "reason": f"only {int(both.sum())} px with both depth and GT (need > 50)"})
+        except GT_ERRORS as ex:  # named, never silent
+            gt_skipped.append({"pair": name, "reason": f"{type(ex).__name__}: {str(ex)[:100]}"})
     rerun = None
     if a.rerun_dir:
         rr = Path(a.rerun_dir)
@@ -114,7 +137,7 @@ def main(argv=None) -> None:
     med = lambda xs: float(np.median(xs)) if xs else None  # noqa: E731
     res = {"manifest_sha256": msha, "n_manifest": len(man["files"]), "n_pairs_dir": n_pairs, "total_bytes": man["total_bytes"],
            "fails": {k: len(v) for k, v in fails.items()}, "fail_examples": {k: v[:5] for k, v in fails.items() if v},
-           "A3_max_abs": a3_max, "rerun": rerun,
+           "A3_max_abs": a3_max, "rerun": rerun, "gt_skipped_n": len(gt_skipped), "gt_skipped": gt_skipped,
            "indicative": {"depth_valid_frac_median": med([c["depth"] for c in cov]), "bev_valid_frac_median": med([c["bev"] for c in cov]),
                           "depth_in_unknown_median": med([c["depth_in_unknown"] for c in cov if c["depth_in_unknown"] is not None]),
                           "bev_in_unknown_median": med([c["bev_in_unknown"] for c in cov if c["bev_in_unknown"] is not None]),

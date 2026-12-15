@@ -49,12 +49,14 @@ def peak_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
 
 
-def list_pairs(pairs_dir: Path, split: dict) -> list[dict]:
+def list_pairs(pairs_dir: Path, split: dict, allow_holdout: bool = False) -> list[dict]:
     out = []
     for sp in SPLITS:
         d = pairs_dir / sp
         if not d.is_dir():
             continue
+        if sp == "holdout" and not allow_holdout and any(d.glob("*.npz")):
+            refuse("holdout pairs present: pass --allow-holdout to export them (never read for GT here; parity with #361)")
         allowed = set(split.get(sp) or [])
         for f in sorted(d.glob("*.npz")):
             with np.load(f, allow_pickle=False) as z:
@@ -74,6 +76,8 @@ def parse_args(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=None, help="export only the first N pairs (smoke / size projection)")
     ap.add_argument("--max-cache-gb", type=float, default=1.5, help="stop (exit 3) when the projected cache exceeds this")
+    ap.add_argument("--allow-holdout", action="store_true", help="export holdout pairs too (refused by default, #361 parity)")
+    ap.add_argument("--only-clip", default=None, help="export only the pairs of this clip name (speed: run clips in parallel into separate --out dirs)")
     ap.add_argument("--memory-fill", action="store_true", help="opt-in: memory fill from earlier ticks (#369 BevMemory); default off")
     ap.add_argument("--memory-warmup", type=int, default=C.MEMORY_WARMUP_TICKS, help="earlier ticks ingested per pair with --memory-fill (prereg: 12)")
     ap.add_argument("--project-after", type=int, default=8, help="files written before the size projection is checked")
@@ -94,7 +98,11 @@ def main(argv=None) -> None:
         if not name or not d:
             refuse(f"--clip {spec!r} is not NAME=DIR")
         clips[name] = Path(d)
-    pairs = list_pairs(Path(a.pairs_dir), split)
+    pairs = list_pairs(Path(a.pairs_dir), split, a.allow_holdout)
+    if a.only_clip is not None:
+        pairs = [p for p in pairs if p["meta"]["clip"] == a.only_clip]
+        if not pairs:
+            refuse(f"--only-clip {a.only_clip!r} matches no pair")
     missing = sorted({p["meta"]["clip"] for p in pairs} - set(clips))
     if missing:
         refuse(f"no --clip for {missing}")

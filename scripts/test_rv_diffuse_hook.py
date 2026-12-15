@@ -727,6 +727,47 @@ def h10_swallowed_model_failure():
             o = h.apply(rv, tri, lock=lk)
             check(f"H10b return_status {form}/{reason}: raw frame, FAILED, one log line", o is rv and h.last == {"status": "failed"} and len(log.lines) == 1 and "fell back" in log.lines[0]
                   and (form == "str" or reason in log.lines[0]), str(log.lines))
+    # (b2) #361's real status format (make_status): {"applied", "fallback", "reason", "error"}, no "status" key
+    for form in ("dict", "obj"):
+        for reason in ("exception", "timeout", "rss"):
+            h, log, _ = hook(_StatusFake(FB.make_status(reason, "ValueError: x"), form))
+            o = h.apply(rv, tri, lock=lk)
+            check(f"H10b2 make_status {form}/{reason}: raw frame, FAILED, reason in the log line", o is rv and h.last == {"status": "failed"} and len(log.lines) == 1 and reason in log.lines[0] and "ValueError: x" in log.lines[0], str(log.lines))
+        h, log, _ = hook(_StatusFake(FB.make_status(None), form))
+        check(f"H10b2 make_status(None) {form} -> applied", h.apply(rv, tri, lock=lk) is not rv and h.stats["applied"] == 1 and not log.lines)
+    # (c2) last_smooth_status (#361 attribute) without return_status
+    for st, bad in ((FB.make_status("timeout", "9 s > 5 s"), True), (FB.make_status(None), False)):
+        class LSS:
+            last_smooth_status = st
+
+            def smooth(self, rv, tri, steps=1):
+                return rv.copy()
+
+        h, log, _ = hook(LSS())
+        o = h.apply(rv, tri, lock=lk)
+        check(f"H10c2 last_smooth_status {'fallback' if bad else 'applied'}", (o is rv and h.last == {"status": "failed"} and "timeout" in log.lines[0]) if bad else (o is not rv and h.stats["applied"] == 1), str(log.lines))
+    # (a2) the real smoother with the counter blinded: the explicit status alone must catch it
+    try:
+        import torch  # noqa: F401
+        from gvd.rv_diffuse.model import RVSmoother, TinyBackbone
+    except ImportError:
+        pass
+    else:
+        sm = RVSmoother(TinyBackbone(), strength=1.0)
+
+        def boom2(*a, **k):
+            raise ValueError("model exploded 2")
+
+        sm._smooth_checked = boom2
+        keep = HK._fallback_total
+        HK._fallback_total = lambda: None
+        try:
+            h, log, _ = hook(lambda: sm)
+            o = h.apply(rv, tri, lock=lk)
+        finally:
+            HK._fallback_total = keep
+        check("H10a2 real smoother, fallback counter blinded: return_status alone fails the hook, reason + error in the log",
+              o is rv and h.last == {"status": "failed"} and len(log.lines) == 1 and "exception" in log.lines[0] and "model exploded 2" in log.lines[0], str(log.lines))
     fk = _StatusFake({"status": "applied", "reason": None, "error": None})
     h, log, _ = hook(fk)
     check("H10b return_status 'applied' -> applied, no log", h.apply(rv, tri, lock=lk) is not rv and h.stats["applied"] == 1 and not log.lines)

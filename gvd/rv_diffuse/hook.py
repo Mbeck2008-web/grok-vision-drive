@@ -35,18 +35,23 @@ EMA = 0.5
 
 
 def _fallback_info(st: Any) -> tuple[Any, Any] | None:
-    """(reason, error) when a smoother status says it fell back to rv, else None. Accepts a str, a dict or an object with status/reason/error."""
+    """(reason, error) when a smoother status says it fell back to rv, else None.
+
+    #361's format (gvd.rv_diffuse.fallback.make_status): {"applied": bool, "fallback": bool, "reason": None|"exception"|"timeout"|"rss", "error": str|None}.
+    Also accepted: an object with the same attributes, a str ("fallback"), or {"status": "fallback"}."""
     if st is None:
         return None
     if isinstance(st, str):
-        s, reason, err = st, None, None
+        s, flag, reason, err = st, None, None, None
     elif isinstance(st, dict):
-        s, reason, err = st.get("status", st.get("state")), st.get("reason"), st.get("error")
+        s, flag, reason, err = st.get("status", st.get("state")), st.get("fallback"), st.get("reason"), st.get("error")
+        if flag is None and st.get("applied") is False:
+            flag = True
     else:
-        s, reason, err = getattr(st, "status", getattr(st, "state", None)), getattr(st, "reason", None), getattr(st, "error", None)
-        if getattr(st, "fallback", False) is True:
-            s = "fallback"
-    if isinstance(s, str) and s.lower() in ("fallback", "fell_back", "failed"):
+        s, flag, reason, err = getattr(st, "status", getattr(st, "state", None)), getattr(st, "fallback", None), getattr(st, "reason", None), getattr(st, "error", None)
+        if flag is None and getattr(st, "applied", None) is False:
+            flag = True
+    if flag is True or (isinstance(s, str) and s.lower() in ("fallback", "fell_back", "failed")):
         return reason, err
     return None
 
@@ -113,9 +118,10 @@ class SmoothHook:
     def _smooth(self, rv: np.ndarray, tri: np.ndarray) -> tuple[Any, tuple[Any, Any] | None]:
         """Run the smoother; returns (out, fallback) where fallback is None or (reason, error) when the smoother swallowed a model failure.
 
-        Detection, most explicit first: (1) smooth(..., return_status=True) -> (out, status) when the signature names return_status (#361 follow-up);
-        (2) smoother.last_status when it exists; (3) the delta of #361's fallback counter (gvd.rv_diffuse.fallback.fallback_stats()['total'], process-wide,
-        so another thread's fallback would also trip it; the hook is single-threaded viz). A bare "out == rv" is NOT used: strict smoothing legitimately
+        Detection, most explicit first: (1) smooth(..., return_status=True) -> (out, status) when the signature names return_status (#361 e3d0920);
+        (2) smoother.last_smooth_status (#361) or last_status when it exists; (3) the delta of #361's fallback counter (gvd.rv_diffuse.fallback.fallback_stats()
+        ['total'], process-wide, so another thread's fallback would also trip it; the hook is single-threaded viz). (2) and (3) keep it working on a #361 head
+        without return_status. A bare "out == rv" is NOT used: strict smoothing legitimately
         returns rv when the frame has no true holes. The smoother gets a COPY of rv so an in-place smoother cannot corrupt the bit-exact restore."""
         sm = self._smoother
         src = rv.copy()
@@ -133,7 +139,7 @@ class SmoothHook:
                 out = res
         else:
             out = sm.smooth(src, tri, steps=self.steps)
-            st = getattr(sm, "last_status", None)
+            st = getattr(sm, "last_smooth_status", None) or getattr(sm, "last_status", None)
         fb = _fallback_info(st)
         if fb is None and before is not None:
             after = _fallback_total()

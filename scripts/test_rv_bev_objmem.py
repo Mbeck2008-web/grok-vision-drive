@@ -7,15 +7,20 @@ O2 (AC2, AC5) a car seen at two ticks then hidden persists at the constant-veloc
 O3 (AC2, AC5) contradicted -> dropped: live non-vehicle points inside the propagated footprint drop it; points elsewhere or above it do not.
 O4 (AC2, AC5) > 15 s -> gone (14.9 s present with conf 1/150; 15.0 s and later gone, also pruned on ingest).
 O5 (AC5) held-out cam never ingested: unit (held_out_source) and through fuse_conditioning on the synthetic clip (noise / delete the target
-   cam -> byte-identical channels; a car seen only by the target cam -> no object).
+   cam -> byte-identical channels). O5c (prereg addendum 2, restores the O5 property): a car whose points come only from the held-out target
+   cam (reported in used_cams, in the warm-up ticks or in the live tick) -> HoldoutLeak, never an object; the same car from a source cam -> 1 object.
 O6 (AC5) deterministic: shuffled point order and reruns give byte-identical boxes; association keeps ids inside the 3 m gate.
 O7 (AC3) flag OFF byte-identical (default == object_memory=False); ON changes nothing but the 3 appended planes (depth, bev[..., :4], geo equal).
 O8 (AC3) channel geometry: a pixel whose ray crosses the box behind an occluder gets the box confidence; vx / vy in the ego frame
    (shifted and rotated world frame); pixels off the box are 0.
 O9 (AC4) splat/dot render hash pin: render_tick images on the synthetic preview clip == sha256 recorded at base 938903c.
 O10 (AC isolation) only python/viz/rv_diff_cond.py, the AC1 eval script and this test import rv_obj_memory; render modules import neither
-    it nor rv_diff_cond; rv_obj_memory imports numpy / stdlib only.
+    it nor rv_diff_cond; rv_obj_memory imports numpy / stdlib + the age constant from rv_bev_densify (addendum 2 erratum), nothing else.
 O11 (AC1 measurement validity) the eval's incremental per-cam memories == fresh BevMemory warm-ups (cap 10 and 15, binding clock).
+O12 (addendum 2 A2-1, Skeptic 1) partial view: a stationary car seen whole then half hidden keeps v ~ 0 and stays within 1.5 m for 14.9 s; a car
+    moving at 5 m/s that is then only half visible keeps its 5 m/s track (centre within 1.5 m at +3 s). Fails on fd2646d (centroid-jump velocity).
+O13 (A2-6) 10-15 s render regime (O9 spans 5.5 s only): same clip, clock x3 (16.5 s): default render == recorded 15 s hash, 10 s memory render
+    == recorded second hash (== base 938903c default), the two differ.  O14 (A2-3) AC1 tail report on a synthetic per-pair list.
 """
 from __future__ import annotations
 
@@ -43,6 +48,8 @@ except ImportError:  # pragma: no cover
 CAR = 5
 VEH = {5}
 RENDER_HASH_938903C = "66cc778beb9610c7d28ac09894d21635c3c8caf9473b808294325baba441130c"
+RENDER_HASH_X3_CAP15 = "7d4cd405038e6084b74e8f7a651eb7fd5b9f21e5ffe15405da00c67f90e75880"  # O13: default (15 s) render of the x3-clock preview clip
+RENDER_HASH_X3_CAP10 = "fcf79d8b1d25430a382887e88c660cdc0c185d7b069062d5cd63981bdc9a81ae"  # O13: WorldMemory(max_age_s=10.0) render of the same clip == what base 938903c renders by default
 
 
 def _car(cx, cy, L=4.5, W=1.8, H=1.5, step=0.2, yaw=0.0):
@@ -74,6 +81,17 @@ def _ground(x0, x1, y0, y1, z=0.0, step=0.2, label=2):
 
 def _cat(*parts):
     return np.concatenate([p for p, _ in parts]), np.concatenate([lab for _, lab in parts])
+
+
+def _cut(part, xmin=None, xmax=None):
+    """The visible part of (points, labels): keep x >= xmin / x <= xmax (an occluder hides the rest)."""
+    p, lab = part
+    m = np.ones(p.shape[0], bool)
+    if xmin is not None:
+        m &= p[:, 0] >= xmin
+    if xmax is not None:
+        m &= p[:, 0] <= xmax
+    return p[m], lab[m]
 
 
 def _ing(mem, parts, t, src=0, **kw):
@@ -384,6 +402,133 @@ def check_o9_render_hash(tmp: Path) -> None:
     print(f"O9 render: {len(clip.t) - 3 + 1} render_tick images (memory on + off) == 938903c sha256 {RENDER_HASH_938903C[:12]} OK")
 
 
+def check_o12_partial_view() -> None:
+    from python.viz import rv_obj_memory as OM
+
+    gnd = _ground(-5, 5, 0, 5)
+    # (a) stationary car at (10, 20): whole x3, then only its x >= 10 half visible (centroid of the visible part jumps ~1.1 m), then hidden
+    m = OM.ObjectMemory()
+    for k in range(3):
+        _ing(m, [_car(10.0, 20.0), gnd], 0.15 * k)
+    _ing(m, [_cut(_car(10.0, 20.0), xmin=10.0), gnd], 0.15 * 3)  # one half-visible tick, then it is gone (a steady half view would reset v to 0)
+    t_last = 0.15 * 3  # last time any part of the car was seen
+    for k in range(1, 8):  # hidden: only far ground is ingested
+        _ing(m, [gnd], t_last + 0.15 * k)
+    for dt in (0.0, 5.0, 14.8):
+        b = m.query(t_last + dt)
+        assert len(b.ids) == 1, (dt, b.ids)
+        err = float(np.hypot(*(b.centre[0] - np.array([10.0, 20.0]))))
+        assert err < 1.5 and float(np.hypot(*b.vel[0])) < 0.5, f"stationary half-occluded car drifted {err:.2f} m, v {b.vel[0]} at +{dt} s"
+    # (b) whole, whole, half, whole (last seen): still stationary, the whole box is adopted back and no half <-> whole velocity sticks
+    m = OM.ObjectMemory()
+    for k, part in enumerate([_car(10.0, 20.0), _car(10.0, 20.0), _cut(_car(10.0, 20.0), xmin=10.0), _car(10.0, 20.0)]):
+        _ing(m, [part, gnd], 0.15 * k)
+    b = m.query(0.45 + 14.0)
+    assert len(b.ids) == 1 and float(np.hypot(*b.vel[0])) < 0.5 and float(np.hypot(*(b.centre[0] - [10.0, 20.0]))) < 0.5, (b.centre, b.vel)
+    # (c) 5 m/s car seen whole at t = 0 / 0.5, then only its far half is visible at t = 1.0 (true centre x = 15): the 5 m/s track must survive
+    m = OM.ObjectMemory()
+    _ing(m, [_car(10.0, 20.0), gnd], 0.0)
+    _ing(m, [_car(12.5, 20.0), gnd], 0.5)
+    _ing(m, [_cut(_car(15.0, 20.0), xmin=15.0), gnd], 1.0)
+    b = m.query(4.0)  # true centre x = 10 + 5 * 4 = 30
+    assert len(b.ids) == 1 and abs(b.centre[0, 0] - 30.0) < 1.5 and abs(b.vel[0, 0] - 5.0) < 0.5, f"moving partly hidden car: centre {b.centre[0]}, v {b.vel[0]}"
+    print("O12 partial view: stationary half-hidden car stays within 1.5 m for 14.8 s (v < 0.5), whole -> half -> whole stays put, 5 m/s car keeps its track OK")
+
+
+def _leak_p(P, target: str, ticks, how: str):
+    """gather stand-in: the real held-out gather, then a car at `ticks` that is attributed to the TARGET cam (how = "used": in the returned
+    used set; "cloud": in cloud.used_cams). It deliberately does NOT hide the leak: fuse_conditioning's own guard must catch it."""
+    from python.viz import rv_diff_cond as C
+    from python.viz.rv_far_view import MergedCloud
+
+    class LeakP:
+        def __getattr__(self, k):
+            return getattr(P, k)
+
+        @staticmethod
+        def gather(clip, i, *a, **k):
+            with C.held_out(P, target):
+                cl, used = P.gather(clip, i, *a, **k)
+            if i not in ticks or cl.pts.shape[0] == 0:
+                return cl, used
+            wp, lab = _car(-10.0, 4.0 + 2.0 * float(clip.t[i] - clip.t[0]))
+            ep = np.asarray(clip.to_origin(wp, i), np.float64)
+            n = ep.shape[0]
+            src = np.full(n, int(cl.cam_index[0]), cl.cam_index.dtype)
+            ucams = tuple(cl.used_cams) + ((target,) if how == "cloud" else ())
+            cl2 = MergedCloud(np.concatenate([cl.pts, ep]), np.concatenate([cl.cols, np.zeros((n, 3), cl.cols.dtype)]),
+                              np.concatenate([cl.foot, np.full(n, 0.2, cl.foot.dtype)]),
+                              np.concatenate([cl.labels, lab.astype(cl.labels.dtype)]), np.concatenate([cl.cam_index, src]), ucams)
+            return cl2, (set(used) | {target} if how == "used" else used)
+
+    return LeakP()
+
+
+def check_o5c_target_only_car(tmp: Path) -> None:
+    import rv_far_preview as P
+    from python.viz import rv_diff_cond as C
+
+    clip_dir = _car_clip(tmp / "o5c", cams=())
+    n = 0
+    for how in ("used", "cloud"):
+        for ticks in ({3}, {8}):  # a warm-up tick / the live tick (row 8)
+            try:
+                C.fuse_conditioning(P.Clip(clip_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, object_memory=True,
+                                    P=_leak_p(P, "pillarL", ticks, how))
+            except C.HoldoutLeak:
+                n += 1
+            else:
+                raise AssertionError(f"a car attributed to the held-out target cam must never reach the object memory (how={how}, ticks={sorted(ticks)})")
+    _, _, ok = C.fuse_conditioning(P.Clip(clip_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, object_memory=True,
+                                   P=_car_p(P, "pillarL"))
+    assert ok["obj_tracked"] == 1, "the same car from a source cam is one object"
+    print(f"O5c target-only car: {n}/4 leak variants (used / cloud.used_cams x warm-up / live tick) raise HoldoutLeak, 0 objects; same car from a source cam -> 1 object OK")
+
+
+def check_o13_render_10_15s(tmp: Path) -> None:
+    import rv_far_preview as P
+    import test_rv_far_preview as TFP
+    from python.viz import rv_far_view as F
+
+    def digest(cap):
+        clip = P.Clip(TFP.build_clip(tmp / f"o13_{cap}"))
+        clip.t = clip.t * 3.0  # 16.5 s span: the 10 s and 15 s caps bind differently at the last ticks
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        enh = P.make_enhance(clip)
+        if cap is not None:
+            enh.memory = F.WorldMemory(max_age_s=cap)
+        P.warm_memory(clip, enh, 0, 3, "all", road)
+        h = hashlib.sha256()
+        for k in range(3, len(clip.t)):
+            img, _ = P.render_tick(clip, k, chase, None, "all", road, "green", 10.0, enh=enh)
+            h.update(img.tobytes())
+        return h.hexdigest()
+
+    d15, d10, dd = digest(15.0), digest(10.0), digest(None)
+    assert dd == d15, "the default memory cap must be the 15 s constant"
+    assert d15 != d10, "vacuous: 10-15 s content must change the render on the x3 clock"
+    assert d15 == RENDER_HASH_X3_CAP15 and d10 == RENDER_HASH_X3_CAP10, (d15, d10)
+    print(f"O13 render 10-15 s regime (x3 clock): default == 15 s hash {d15[:12]}, 10 s memory hash {d10[:12]} (== base default), they differ OK")
+
+
+def check_o14_tail_report() -> None:
+    import rv_bev_objmem_age_eval as E
+
+    def rec(pair, a, b, ma=100, mb=100):
+        return {"pair": pair, "cap10": {"P10": a, "px_mem": ma}, "cap15": {"P10": b, "px_mem": mb}}
+
+    per = [rec("p1", 0.60, 0.50, 10, 4010), rec("p2", 0.50, 0.495), rec("p3", 0.40, 0.40), rec("p4", 0.30, 0.31), rec("p5", 0.20, 0.25)] + \
+          [rec(f"q{i}", 0.5, 0.5 + 0.001 * i) for i in range(10)]
+    t = E.tail_report(per)
+    assert t["pairs"] == 15 and t["n_worse"] == 2 and t["n_worse_gt_1pt"] == 1, t
+    assert [w["pair"] for w in t["worst5"]][:2] == ["p1", "p2"] and abs(t["worst5"][0]["d"] + 0.10) < 1e-9 and t["worst5"][0]["px_mem_delta"] == 4000, t
+    d = np.array([-0.10, -0.005, 0.0, 0.01, 0.05] + [0.001 * i for i in range(10)])
+    assert abs(t["p10"] - float(np.percentile(d, 10))) < 1e-9 and abs(t["p90"] - float(np.percentile(d, 90))) < 1e-9 and abs(t["mean"] - float(d.mean())) < 1e-9, t
+    assert E.tail_report([])["pairs"] == 0
+    print(f"O14 tail report: n_worse {t['n_worse']}/{t['pairs']}, worst {t['worst5'][0]['pair']} {t['worst5'][0]['d']:+.3f}, p10 {t['p10']:+.4f} p90 {t['p90']:+.4f} OK")
+
+
 def _imports(path: Path) -> set[str]:
     try:
         tree = ast.parse(path.read_text(errors="replace"))
@@ -458,9 +603,10 @@ def main() -> int:
         return 0
     tmp = Path(tempfile.mkdtemp(prefix="rv_objmem_"))
     checks = [("O1", check_o1_constant, ()), ("O2", check_o2_persist, ()), ("O3", check_o3_contradicted, ()), ("O4", check_o4_age, ()),
-              ("O5a", check_o5_held_out_unit, ()), ("O5b", check_o5_held_out_export, (tmp,)), ("O6", check_o6_deterministic, ()),
+              ("O5a", check_o5_held_out_unit, ()), ("O5b", check_o5_held_out_export, (tmp,)), ("O5c", check_o5c_target_only_car, (tmp,)), ("O6", check_o6_deterministic, ()),
               ("O7", check_o7_flag, (tmp,)), ("O8", check_o8_geometry, ()), ("O9", check_o9_render_hash, (tmp,)),
-              ("O10", check_o10_isolation, ()), ("O11", check_o11_eval_memory, (tmp,))]
+              ("O10", check_o10_isolation, ()), ("O11", check_o11_eval_memory, (tmp,)),
+              ("O12", check_o12_partial_view, ()), ("O13", check_o13_render_10_15s, (tmp,)), ("O14", check_o14_tail_report, ())]
     failed = []
     try:
         for name, fn, args in checks:

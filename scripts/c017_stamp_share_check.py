@@ -74,6 +74,9 @@ def judge(clip_dir: Path, repo: Path = ROOT) -> tuple[int, list[str], dict]:
         gate_why, gate_info = sim_stamp.ages_gate(metas, clip_dir, repo)
         why.extend(gate_why)
         info.update(gate_info)
+        rate_why, rate_info = sim_stamp.observed_rate_gate(rows)
+        why.extend(rate_why)
+        info.update(rate_info)
     share = usable / frames if frames else 0.0
     info.update(frames=frames, stamped=stamped, usable=usable, share=round(share, 4))
     if why:

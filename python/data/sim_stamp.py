@@ -230,3 +230,48 @@ def ages_gate(metas: Sequence[Mapping[str, Any]], clip_dir: Path, repo: Path) ->
             if t[i] < measured[key]:
                 why.append(f"declared {key} {t[i]} is below the probe-measured maximum {measured[key]}")
     return why, info
+
+
+def observed_rate_gate(rows: Sequence[Mapping[str, Any]]) -> tuple[list[str], dict[str, Any]]:
+    """NOT JUDGED reasons when the OBSERVED local sim rate of a stamped recording exceeds the declared ceiling (GVD ruling 11:35, Amendment 6).
+
+    Observed rate of an interval = (ego.sim_t[i] - ego.sim_t[i-1]) / (ego.sim_pc[i] - ego.sim_pc[i-1]) between consecutive rows, both recorded.
+    Nothing is clamped: the declared ceiling is only compared. Fail closed: a stamped row without a finite ego.sim_pc / ego.sim_t, or a recording
+    with no usable interval, is NOT JUDGED too. Sim time standing still or going back is rate 0 (not over)."""
+    why: list[str] = []
+    info: dict[str, Any] = {}
+    stamped_rows = [r for r in rows if isinstance(r, Mapping) and isinstance(r.get("cams"), Mapping)
+                    and any(isinstance(m, Mapping) and "sim_how" in m for m in r["cams"].values())]
+    if not stamped_rows:
+        return why, info
+    anchors: list[tuple[float, float] | None] = []
+    missing = 0
+    for r in rows:
+        ego = r.get("ego") if isinstance(r, Mapping) and isinstance(r.get("ego"), Mapping) else {}
+        pc, st = _finite(ego.get("sim_pc")), _finite(ego.get("sim_t"))
+        anchors.append(None if pc is None or st is None else (pc, st))
+    for r in stamped_rows:
+        ego = r.get("ego") if isinstance(r.get("ego"), Mapping) else {}
+        missing += _finite(ego.get("sim_pc")) is None or _finite(ego.get("sim_t")) is None
+    if missing:
+        why.append(f"{missing} stamped rows carry no finite ego.sim_pc / ego.sim_t: the observed sim rate cannot be computed, not judged")
+        return why, info
+    declared = [_finite(m.get("sim_rate_max_s")) for r in stamped_rows for m in r["cams"].values() if isinstance(m, Mapping) and "sim_how" in m]
+    declared = [d for d in declared if d is not None and d > 0]
+    if not declared:
+        return why, info  # ages_gate already reports the missing ceiling
+    ceiling = min(declared)
+    rates = []
+    for a, b in zip(anchors, anchors[1:]):
+        if a is None or b is None or not b[0] > a[0]:
+            continue
+        rates.append(max(0.0, (b[1] - a[1]) / (b[0] - a[0])))
+    if not rates:
+        why.append("no interval between consecutive ego anchors with advancing perf time: the observed sim rate cannot be computed, not judged")
+        return why, info
+    info["observed_rate_max"] = round(max(rates), 6)
+    info["observed_rate_intervals"] = len(rates)
+    over = sum(k > ceiling for k in rates)
+    if over:
+        why.append(f"{over} of {len(rates)} ego intervals have an observed sim rate over the declared ceiling {ceiling} (max observed {max(rates):.4f}): not judged")
+    return why, info

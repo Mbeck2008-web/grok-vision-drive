@@ -174,6 +174,9 @@ def judge(clip_dir: Path, summary: Path | None, repo: Path = ROOT) -> tuple[int,
         gate_why, gate_info = sim_stamp.ages_gate([m for r in rows for m in (r.get("cams") or {}).values()], clip_dir, repo)
         why.extend(gate_why)
         info.update(gate_info)
+        rate_why, rate_info = sim_stamp.observed_rate_gate(rows)
+        why.extend(rate_why)
+        info.update(rate_info)
     if ratio is not None:
         info["supplied_ratio_unverified"] = ratio
         why.append(f"ratio not re-measured: the supplied value {ratio} is UNVERIFIED (limit <= {WARP_AC}); a verdict needs an independent re-measure from the raw "

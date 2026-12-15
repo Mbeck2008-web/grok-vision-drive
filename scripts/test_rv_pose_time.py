@@ -91,7 +91,7 @@ def render(cam: str, s: float):
     return np.where(ok[..., None], img, 0.0), np.where(ok, t, np.nan)  # |ray . fwd| = 1, so t is the planar depth
 
 
-def lag_fit_rows(rows, lag_true: float, cam: str = "narrow", rows_sel=range(6, 50, 3)):
+def lag_fit_rows(rows, lag_true: float, cam: str = "narrow", rows_sel=range(6, 50, 3), corrupt: bool = False):
     tr = PT.PoseTrack.from_rows(rows, CS.CLOCK_SIM)
     ref = {c: dict(pos_m=RIG[c][0], direction=RIG[c][1], up=RIG[c][2]) for c in RIG}
 
@@ -104,6 +104,9 @@ def lag_fit_rows(rows, lag_true: float, cam: str = "narrow", rows_sel=range(6, 5
         s = rows[j]["ego"]["sim_t"]
         ia, da = render("main", s)
         ib, db = render(cam, s - lag_true)  # the frame of cam was captured lag_true seconds BEFORE the row's pose time
+        if corrupt:  # a "vehicle" / glare block in B: 17 % of B's pixels are noise that no pose explains
+            ib = ib.copy()
+            ib[10:40, 20:60] = np.random.default_rng(j).uniform(0, 255, (30, 40, 3))
         fit = PT.fit_lag(lambda lags: PT.cross_cam_residuals(lags, da, ia, K, ib, db, K, c2w("main", s), lambda l: c2w(cam, s - l), min_px=200), -0.2, 0.2)
         out.append(None if fit is None else fit[0])
     return out
@@ -135,6 +138,8 @@ def t1_recover_lag() -> None:
         med = float(np.median(fit))
         assert abs(med - lag_true) < 1e-3, (lag_true, med)
         assert float(np.max(np.abs(np.asarray(fit) - lag_true))) < 3e-3, (lag_true, max(fit), min(fit))  # every frame, not just the median
+    dirty = [g for g in lag_fit_rows(rows, 0.037, corrupt=True) if g is not None]
+    assert len(dirty) >= 12 and abs(float(np.median(dirty)) - 0.037) < 1e-3, (len(dirty), np.median(dirty))  # the trimmed residual shrugs off moving objects
     zero = [g for g in lag_fit_rows(rows, 0.0) if g is not None]
     assert abs(float(np.median(zero))) < 1e-3, np.median(zero)
     print("T1 recover lag OK (0.037, -0.021, 0.0 within 1 ms)")
@@ -200,14 +205,25 @@ def t4_loader() -> None:
     c0, u0 = P.gather(base, 6, "all", road)
     c1, u1 = P.gather(fixed, 6, "all", road)
     assert u0 == u1 and c0.pts.shape == c1.pts.shape
-    kp = P.F.RV_FAR_RIG.index("pillarL")
     for k, cid in enumerate(P.F.RV_FAR_RIG):
         a, b = c0.pts[c0.cam_index == k], c1.pts[c1.cam_index == k]
         if cid == "pillarL":
             assert np.allclose(b - a, np.array([0.0, -0.5, 0.0]), atol=1e-9), (b - a)[:2]
         else:
             assert np.array_equal(a, b), cid  # every other camera: byte-identical points
-    del kp
+    calls = []
+
+    class Spy(P.Clip):
+        def to_origin_cam(self, pts, cid, j):
+            calls.append((cid, j))
+            return super().to_origin_cam(pts, cid, j)
+
+    spy = Spy(clip_dir, pose_table=tmp / "table.json")
+    n = 50
+    p_i = np.stack([np.linspace(-1, 1, n), np.full(n, 8.0), np.zeros(n)], 1)
+    h, w = spy.cams["pillarL"]["resolution"][1], spy.cams["pillarL"]["resolution"][0]
+    P._retex_sample(spy, 6, p_i, {"pillarL": (4, np.zeros((h, w, 3), np.uint8), np.full((h, w), 8.0, np.float32))}, np.full(n, 1e9), np.zeros((n, 3), np.float32), np.full(n, -1))
+    assert calls == [("pillarL", 4)], calls  # retexture places the cached frame with the camera's capture pose, not the row pose
     try:  # a table on a clip without a sim_t pose clock is refused up front
         for r in rows:
             del r["ego"]["sim_t"]
@@ -321,6 +337,7 @@ def t9_guards() -> None:
     assert PT.fit_lag(lambda x: np.full(len(x), 5.0), -0.2, 0.2) is None  # flat: nothing to fit
     assert PT.fit_lag(lambda x: np.abs(x - 0.3) + 1.0, -0.2, 0.2) is None  # minimum on the edge: the true lag is outside the grid
     assert PT.fit_lag(lambda x: np.full(len(x), np.nan), -0.2, 0.2) is None
+    assert PT.fit_lag(lambda x: 5.0 + 0.1 * np.abs(x - 0.05), -0.2, 0.2) is None  # interior minimum but no contrast (textureless scene): not fitted
     got = PT.fit_lag(lambda x: 10 * np.abs(x - 0.0137) + 1.0, -0.2, 0.2)
     assert got is not None and abs(got[0] - 0.0137) < 5e-4, got
     v = [0.02, 0.021, 0.019, 0.02] * 10

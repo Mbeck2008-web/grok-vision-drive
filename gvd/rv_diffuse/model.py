@@ -497,6 +497,7 @@ class RVSmoother(nn.Module):
         tri = tri_state(valid, rv.shape[:2], binary_mask)
         if depth is not None or bev is not None:
             geo_planes(depth, bev, rv.shape[:2])          # validate before spending a forward pass
+        self.timesteps(steps)          # caller error (bad steps) raises; it is not a runtime failure to fall back from
         if not fallback:
             return self._smooth_checked(rv, tri, steps, strict, seed, depth, bev)
         t0 = time.perf_counter()

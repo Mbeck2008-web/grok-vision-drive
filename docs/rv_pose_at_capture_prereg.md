@@ -209,3 +209,10 @@ For the wide camera of every case:
 Reported, not graded: the narrow / narrowB results of the same clips, and the CIs (zero-width on this noise-free synthetic scene, report-only).
 ### 13.4 Procedure
 This commit is pushed first; then the runner scripts/rv_pose_failsafe_check.py is added; then run5b is run ONCE. The result is reported exactly as it comes out. No re-tuning, no re-run.
+### 13.5 Result of run5b (recorded after the run; logs/rv_pose/synth/run5b.log, run5b.json)
+Order: prereg 13 committed edbdd38 at 11:08:40 CST and pushed; runner e241a55 at 11:08:52 CST; run5b started 11:08:58 CST, ended 11:09:25 CST, exit 0. One run, no re-run.
+- case A (wide -0.380): wide not identified, lag 0.0 (CI width 0.281 s > 0.04); how row 46/46; pose == row pose 46/46; cross warp table 1.1024 == row poses 1.1024.
+- case B (wide -0.270): wide not identified, lag 0.0 (CI width 0.209 s > 0.04); how row 46/46; pose == row pose 46/46; cross warp table 1.1710 == row poses 1.1710.
+- case C (wide -0.220): wide not identified, lag 0.0 (CI width 0.327 s > 0.04); how row 46/46; pose == row pose 46/46; cross warp table 1.3956 == row poses 1.3956.
+- narrow +0.057 and narrowB +0.067 (report only) identified in all three cases.
+Verdict: ALL CONDITIONS HOLD, exit 0. Note: the fail-safe triggered because the CI was wide (0.21-0.33 s), not because the fit was refused for another reason; the fitted per-frame lags were scattered around +0.3..+0.7 s, i.e. wrong, and the CI-width gate kept them out of the table.

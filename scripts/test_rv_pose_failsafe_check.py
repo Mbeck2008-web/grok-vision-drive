@@ -2,6 +2,7 @@
 """Offline checks for the run5b newer-frame fail-safe runner (scripts/rv_pose_failsafe_check.py; prereg 13; GVD AC amendment 11:08 AM CT, Dec 15).
 
 F1 the runner's three preregistered cases (wide -0.380 / -0.270 / -0.220 s, fresh seeds) all hold: exit 0.
+F3 wide tampered to identified (lag 0.0 or an applied lag) fails the case, and a failing run exits 3.
 F2 (N3) the wrong-lag rule covers EVERY camera, not only wide: a table that applies a wrong lag to narrow or to narrowB, or leaves a graded camera
    unidentified, makes the case fail; the unpatched table passes.
 """
@@ -70,12 +71,40 @@ def f2_every_camera_checked() -> None:
     print("F2 OK: a wrong applied lag (or no identification) on narrow / narrowB fails the case")
 
 
+def f3_wide_tamper_and_exit_code() -> None:
+    import rv_pose_failsafe_check as F
+    import rv_pose_synth as S
+    tmp = Path(tempfile.mkdtemp(prefix="rvpose_f3_"))
+    S.write_clip(tmp, {**F.OTHERS, "wide": F.CASES["A"]}, 46, seed=F.SEED)
+    assert _quiet(F.judge_case, tmp, F.CASES["A"], log=lambda *_: None)["ok"]
+    # wide claims to be identified at lag 0.0: the fail-safe flag is not set (c1), even though no lag is applied
+    real, fake = _tampered(F, "wide", identified=True, lag_s=0.0)
+    F.T.build_table = fake
+    try:
+        r = _quiet(F.judge_case, tmp, F.CASES["A"], log=lambda *_: None)
+    finally:
+        F.T.build_table = real
+    assert not r["c1_failsafe_flag"] and not r["ok"], r
+    # wide applies a lag: the case fails
+    real, fake = _tampered(F, "wide", identified=True, lag_s=-0.38, ci_s=(-0.39, -0.37))
+    F.T.build_table = fake
+    try:
+        r = _quiet(F.judge_case, tmp, F.CASES["A"], log=lambda *_: None)
+        rc = _quiet(F.main, ["--workdir", tempfile.mkdtemp(prefix="rvpose_f3m_")])
+    finally:
+        F.T.build_table = real
+    assert not r["ok"] and not r["c5_every_camera_no_wrong_applied_lag"], r
+    assert rc == 3, rc  # a failing case makes the runner exit 3
+    print("F3 OK: wide identified at lag 0 fails the flag check; wide applying a lag fails; a failing run exits 3")
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("F1-F2", "cv2 not installed")
         return
     f1_runner_passes()
     f2_every_camera_checked()
+    f3_wide_tamper_and_exit_code()
     print("test_rv_pose_failsafe_check: OK")
 
 

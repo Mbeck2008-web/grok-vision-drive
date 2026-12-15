@@ -3,10 +3,12 @@
 Spec: shared-cache/handoffs/rv_diff_next_tracer3.md. Data: clip015 (indicative only; the holdout is empty until IQU45 is back; final proof needs c017).
 
 ## DISCLOSURE (read first)
-Detective probes ran on clip015 BEFORE this file was committed (logs/rv_pose/probes/p1..p5, file mtimes 08:20-08:27 CST 2026-12-15; the first prereg commit e268e1a is 08:28 CST. The earlier text here said 08:3x-09:1x, which was wrong). So two things below are
+Detective probes ran on clip015 BEFORE this file was first committed (logs/rv_pose/probes/p1..p5, file mtimes 08:20:03-08:27:21 CST 2026-12-15; the first prereg commit e268e1a is 08:28:48 CST).
+Correction of the earlier wording (which said 08:3x-09:1x, then 08:20-08:27): two probe outputs are later, from re-runs of p2 on 2026-12-15: p2_gap_fit_main_pillarL.json 08:36:48 and
+p2_gap_fit.json 08:37:25 CST, i.e. AFTER the addendum commit bbb5da5 (08:35:08 CST). The true probe window by file mtime is 08:20:03 - 08:37:25 CST. The first real-data run of the table builder
+(logs/rv_pose/table_clip015.log, 08:36:22 CST) and of the warp rerun (warp_rerun.log, 08:38:02 CST) is also after bbb5da5. So two things below are
 post-hoc observations, not predictions: (a) the pose axis of the recording is ego.sim_t, not the wall clock; (b) narrow vs main shows lag 0.000 s.
-What this commit time proves: the table builder (scripts/rv_pose_table.py), the loader option and the warp-ratio rerun did NOT exist and were not run
-on real data before this commit. The bars in sections 2-4 are fixed here, before that run.
+What the commit times prove: the bars in sections 2-4 were committed (e268e1a, bbb5da5) before the first builder and warp-rerun output on real data. They do NOT prove the probes came after the bars.
 
 ## 1. Clocks (observed, probe A)
 Pose spacing correlates 1.000 with ego.sim_t spacing and -0.435 with the wall spacing (row.t / cams.t). Rule: poses are interpolated on the sim_t axis
@@ -42,3 +44,46 @@ coarse grid has >= 100 counted pixels, the minimum is not on the grid edge, and 
 in the target camera (planar depth agrees within max(0.5 m, 6 %)). Chains: narrow<-main, wide<-main, pillarL<-wide, pillarR<-wide (lag of the chain sums;
 its CI bounds add). repeatL, repeatR, rear, chase have no overlap path to main: n/a, identified=false. Table lag applies only if identified.
 Warp-ratio rerun: temporal.py and the eval pair set from gvd/rv-diff-temporal @ 1350934 unchanged; the only change is the pose source (CapturePoses with the table).
+
+## 7. Amendment (committed BEFORE the synthetic measurement and before the code that fixes Skeptic's static findings on 94e5004; the commit time of this amendment is the proof of order)
+### 7.1 GVD ruling that replaces the clip015 warp AC for #365
+GVD ruling (8:53 AM CT, Dec 15), section "GVD ruling (8:53 AM CT, Dec 15) - #365 warp AC" at the end of /workspace/shared-cache/handoffs/rv_pose_at_capture_94e5004.md (quoted):
+"The clip015 warp ratio (<=0.50) is REPORT-ONLY / n/a for #365. [...] The <=0.50 clip015 warp AC moves unchanged to c017 (gvd/c017-sim-stamp), and it is proved on IQU45 data recorded after the fix.
+Replacement pass/fail AC for #365: a synthetic clip with a known injected per-camera lag (preregister the lag values and seed before measuring). The estimator has to recover each lag within
++-1 frame period, and the warp ratio after the pose table has to be <=0.50 there, while staying at identity (no change) on the zero-lag control."
+So section 3 is superseded: clip015 is REPORT-ONLY; the numbers are reported exactly as measured and are expected to be identical (0.6629 before and after) BY CONSTRUCTION, because every
+clip015 table lag is 0 / unidentified. That is not a pass and not a fail.
+
+### 7.2 The synthetic injected-lag check (pass/fail for #365), fixed now
+Script scripts/rv_pose_synth_check.py (clip generator scripts/rv_pose_synth.py), test scripts/test_rv_pose_synth_check.py. Synthetic data only, no clip015.
+Clip: analytic textured ground plane (same renderer family as the section 5 tests), 46 rows, row period = frame period = 0.1 s on ego.sim_t, wall clock jittered 0.12-0.34 s per row
+(wall seed 20261216), ego ~15 m/s on a curve. Cameras: main (reference), narrow, wide (both vs main), narrowB (chained narrowB <- narrow). Images 96x72, scale 1.
+Injected lag of a camera = its frame in row j is rendered at the pose of sim_t - lag (lag > 0: frame older than the row pose). Injected lags (s): narrow +0.043, wide -0.031, narrowB +0.030
+(narrowB's lag relative to narrow is -0.013; the table must report it against main).
+Control clip: identical scene and seed, all injected lags 0.
+Pass/fail (all three must hold; a missing camera or an unidentified camera is a FAIL, never skipped):
+ (a) recovery: every injected camera is identified and |table lag - injected lag| <= 1 frame period = 0.1 s. Also required of the same clip: the 95 % CI of each camera
+     contains its table lag, and the combined CI of the chained camera has width <= 0.04 s and contains the injected lag. (Reported, not a bar: the actual errors, expected ~1 ms.)
+ (b) warp: pairs (row j, row j+2) of each injected camera (frame j+2 is warped to the view of frame j with the GT depth of frame j and the poses given by the pose source;
+     residual = trimmed mean (drop the top 25 %) of the channel-mean |warped - target| on pixels with finite depth that project inside; unwarped residual = same statistic of the
+     raw frames with no warp). ratio = warped residual / unwarped residual per pair; the check value is the median over all pairs of all injected cameras, with the poses of the table
+     (CapturePoses(rows, table)). Bar: <= 0.50.
+ (c) identity on the control clip: the table is built the same way from the control clip; every identified lag has |lag| <= 0.001 s (so the poses move by <= 0.015 m at 15 m/s),
+     and the warp ratio with the table differs from the warp ratio with the row poses by <= 0.02 (the same "surprise" threshold as section 3).
+ Reported with it (not a bar): the same warp ratio with the ROW poses on the lagged clip. Non-vacuity: if that ratio is already <= 0.50 the check is printed as NON_DISCRIMINATING.
+ The runner exits 0 only if (a), (b) and (c) hold, 3 otherwise; it prints each number.
+Seeds: wall-jitter seed 20261216; bootstrap seed 20261215 (unchanged); no other randomness.
+
+### 7.3 Fixes to the estimator, fixed now (answers to Skeptic's static findings F1-F4 on 94e5004)
+- F1 chain CI: lag(C vs main) = lag(C vs B) + lag(B vs main); the CI is the interval sum [lo_CB + lo_Bmain, hi_CB + hi_Bmain] (valid for any correlation between the two fits, since the
+  fits share frames of B). The reference's lag is NOT added a second time to the bounds. Identified iff both links are identified AND the combined width <= 0.04 s (absolute bar, same as a single camera).
+- F3 constant-lag fit gate: a camera is identified only if, besides n >= 30 and CI width <= 0.04 s, at least 80 % of its per-frame lags are within +-0.02 s of the median.
+  X = 0.02 s: half the CI bar, and about 7x the per-frame error of the estimator on clean synthetic frames (T1: max 3 ms), so a true constant lag passes with margin; F = 0.80 so up to 20 %
+  gross per-frame outliers (moving vehicles, exposure) are tolerated, while a two-mode distribution whose modes are > 0.04 s apart cannot put 80 % of its frames near one mode.
+  Disclosure: X and F were chosen after I had seen clip015's per-frame lag histogram (narrow: 115 of 201 frames at 0.00 s, 47 at -0.05 s; wide: 55 at -0.05 s), and Skeptic's note that it is bimodal. They are not tuned
+  to a number: with them narrow and wide stay unidentified on clip015, as before.
+- F4 table re-validation on load: an identified camera needs a CI that contains its lag, CI width <= 0.04 s, n >= 30 (the reference camera, lag 0 / n 0, is exempt), finite numbers; an unidentified camera must have lag 0.0;
+  clock must be "sim_state" (the only pose clock the loader supports). Anything else raises ValueError at load.
+- Stamped lags get the same gate: per camera, the per-row stamped lags go through the same identification test (n >= 30, CI width <= 0.04 s, 80 % within +-0.02 s of the median);
+  a camera that fails it falls back to table / row pose, per row, as if it were unstamped.
+- Builder exit code: scripts/rv_pose_table.py writes the table and exits 3 when no camera other than the reference is identified.

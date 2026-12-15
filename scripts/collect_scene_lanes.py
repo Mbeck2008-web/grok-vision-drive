@@ -1827,8 +1827,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
     args = parser.parse_args(argv)
     args._sim_probe_sha = None
     if str(getattr(args, "sim_stamp", "off")) == "on":  # refuse bad --sim-* values before anything starts (flag off: nothing here runs)
-        import hashlib
-        import math
+        import hashlib  # not imported at module level, so no shadowing; math IS (module level): a local import math here broke every flag-off run (N1)
 
         for flag, val, lo_open in (("--sim-state-age-s", args.sim_state_age_s, False), ("--sim-render-age-s", args.sim_render_age_s, False), ("--sim-rate-max", args.sim_rate_max, True)):
             if not math.isfinite(val) or val < 0 or (lo_open and val <= 0):

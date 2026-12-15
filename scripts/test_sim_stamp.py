@@ -915,6 +915,27 @@ def check_declared_ages() -> None:
 CHECKS = [check_normaliser_units, check_recorded_stamps_within_bar, check_gap_placements, check_default_ages_bound_stale_state, check_declared_ages, check_probe_ref_recorded, check_rate_stress, check_map_window_units, check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
 
 
+def check_flag_off_collector_tests() -> None:
+    """N1 (Skeptic 959a6ba): the flag-off recorder must still run the collector paths that use module-level math (weave guard).
+    The stub run never enters the excursion block, so run the CI collector tests that do. Also: no function-local import may shadow a module-level import."""
+    import ast
+    import subprocess
+
+    src = (ROOT / "scripts" / "collect_scene_lanes.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    mod = {a.asname or a.name.split(".")[0] for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+    shadows = [(fn.name, n.lineno, nm) for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+               for n in ast.walk(fn) if isinstance(n, (ast.Import, ast.ImportFrom)) for nm in [a.asname or a.name.split(".")[0] for a in n.names] if nm in mod]
+    assert not shadows, ("function-local import shadows a module-level import", shadows)
+    for t in ("test_collect_spawn_fix", "test_collect_speed_plan", "test_abort_aggression_reset", "test_excursion_gap"):
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / f"{t}.py")], capture_output=True, text=True, timeout=900, cwd=str(ROOT))
+        assert r.returncode == 0, (t, r.returncode, (r.stdout + r.stderr)[-800:])
+    print("  flag-off collector tests (spawn_fix, speed_plan, abort_aggression_reset, excursion_gap) pass; no shadowing local import")
+
+
+CHECKS.append(check_flag_off_collector_tests)
+
+
 def main() -> int:
     if "--child" in sys.argv:
         _child(json.loads(sys.argv[sys.argv.index("--child") + 1]))

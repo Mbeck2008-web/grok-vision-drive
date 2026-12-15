@@ -43,11 +43,11 @@ V = 20.0  # m per sim second along +y
 STATE_AHEAD_S = 0.667  # State.time = sim + 0.667 (as on the live fake in test_collect_stepped)
 BOUND_S = 0.02
 REPEAT_EVERY = 7
-# sha256 of every deterministic output file of a flag-off stub run on origin/main 4661094 (seed 15, 24 polls).
-# collect.json and ticks.jsonl carry real wall/cpu time and differ between base runs: not compared.
+# sha256 of EVERY output file of a flag-off stub run on origin/main 4661094 (seed 15, 24 polls), after normalised_sha (IGNORED_KEYS only).
 GOLDEN: dict[str, str] = {
     'STOP': '6c45cb72a36e63d522aa54ed8adbd7a29a989474f2f77e0458af8800564ef3cb',
     'cameras.json': '79c71ec7072aec99823d476dd070eca511d951ec40e41ea207ae8d35fded58e8',
+    'collect.json': 'norm:13bcaa0b7f88ea228941179e183cc61f156738e7878829369ea6df60627029fa',
     'gt.jsonl': '612a0342e4e3fdf506aeb0ab961ed03d9506b673b795f0533662217568edcd4c',
     'raw/main/000/000000.png': 'cabb72e758156fe1e7a6981955be0f7fa6327cdd874151df90f44165d2376dde',
     'raw/main/000/000001.png': 'c35c7a98447a2c85869743c3981714ae900030f226e24f1085b0950ce911e435',
@@ -98,7 +98,47 @@ GOLDEN: dict[str, str] = {
     'raw_layout.json': '8c0cc5cb1646990f0e43472281289b46333c1e151d59d4f2aa3fc8b2bee9f611',
     'signals.jsonl': '014101108b06bd3a3d0b65be9b80fe53c34c15e82932f78cc7a23d0b83e8222c',
     'state.jsonl': 'd15fdcb53371eeed4a948cdf07d8c8551fc4ec1913a87d2c771a82a56d75e038',
+    'ticks.jsonl': 'norm:efce10eca948dae721af1fd15106a49704a06a4e8b39089887de11c4ae4359ea',
 }
+
+
+# A3: the only fields excluded from the flag-off comparison, per file, by name. A file is compared raw unless it holds one of
+# its named keys; then those keys are deleted (at any depth) and the rest is compared as parsed JSON (sorted keys). No file is dropped.
+# Derived from 6 base runs + 1 head flag-off run (logs/c017/discover_timekeys.py, disc_runs.json): these are the ONLY paths that differ between
+# runs of the same code on the stub; every other byte of every file is equal.
+#   ticks.jsonl  enc_s  encoder-thread wall seconds;  q  writer queue depth (thread timing)   -> time / thread timing
+#   collect.json argv, stop_detail  temp folder names (random per run);  code_sha, code_dirty  git state of the tree   -> run location / provenance (not time)
+IGNORED_KEYS: dict[str, frozenset] = {
+    "ticks.jsonl": frozenset({"enc_s", "q"}),
+    "collect.json": frozenset({"argv", "stop_detail", "code_sha", "code_dirty"}),
+}
+
+
+def strip_named(obj, names):
+    """Copy of a parsed JSON value without the keys in names (any depth). Nothing else is touched."""
+    if isinstance(obj, dict):
+        return {k: strip_named(v, names) for k, v in obj.items() if k not in names}
+    if isinstance(obj, list):
+        return [strip_named(v, names) for v in obj]
+    return obj
+
+
+def _has_named(obj, names) -> bool:
+    if isinstance(obj, dict):
+        return any(k in names for k in obj) or any(_has_named(v, names) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_has_named(v, names) for v in obj)
+    return False
+
+
+def normalised_sha(rel: str, data: bytes) -> str:
+    names = IGNORED_KEYS.get(rel)
+    if names and rel.endswith((".json", ".jsonl")):
+        docs = [json.loads(x) for x in data.decode("utf-8").splitlines() if x.strip()] if rel.endswith(".jsonl") else [json.loads(data.decode("utf-8"))]
+        if any(_has_named(d, names) for d in docs):
+            text = "\n".join(json.dumps(strip_named(d, names), sort_keys=True, separators=(",", ":")) for d in docs)
+            return "norm:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(data).hexdigest()
 
 
 class FakeClock:
@@ -108,6 +148,7 @@ class FakeClock:
         self.sim = 0.0
         self.rate = 0.8
         self.tick_gaps: list[float] = []
+        self.sample_pc: list[float] = []  # ground truth for traces: the perf instant State was sampled
 
     def advance(self, dt: float) -> None:
         dt = max(0.0, float(dt))
@@ -179,6 +220,12 @@ class _Cam:
         return {"colour": self.last.copy()}
 
 
+PLACE = {"where": "pre_ego", "width": (0.10, 0.30)}
+# pre_ego : the 0.10-0.30 s work gap sits between _poll_cameras and the ego read (outside both windows)
+# in_start: the gap is INSIDE the ego read window and State is sampled at its START
+# in_end  : the gap is INSIDE the ego read window and State is sampled at its END (cdccd44's placement)
+
+
 class _Vehicle(tick._Vehicle):
     def __init__(self, stop: Path, clock: FakeClock, stop_after: int) -> None:
         super().__init__(stop, stop_after)
@@ -192,13 +239,23 @@ class _Vehicle(tick._Vehicle):
             c.tick_gaps.append(c.t - self._last_t)
         self._last_t = c.t
         super().poll_sensors()
+        where = PLACE["where"]
+        w = c.rng.uniform(*PLACE["width"]) if where != "pre_ego" else 0.0
+        if where == "in_end":
+            c.advance(w)
         s = c.sim
+        c.sample_pc.append(c.t - 4000.0)
         self.state["time"] = s + STATE_AHEAD_S
         self.state["pos"] = [0.4, 12.0 + V * s, 0.5]
         self.state["dir"] = [0.0, 1.0, 0.0]
         self.state["vel"] = [0.0, V * c.rate, 0.0]
+        if where == "in_start":
+            c.advance(w)
         c.advance(c.rng.uniform(0.002, 0.006))
         c.new_tick_rate()
+
+
+LAST: dict = {"norm": {}, "texts": {}}  # the last run's per-file normalised sha256 and the json/jsonl texts
 
 
 class _ClockView:
@@ -206,25 +263,28 @@ class _ClockView:
         self.tick_gaps = tick_gaps
 
 
-def run(extra: list[str], *, seed: int = 15, polls: int = 24):
+def run(extra: list[str], *, seed: int = 15, polls: int = 24, where: str = "pre_ego", width: tuple = (0.10, 0.30)):
     """One collector run on the stub, in a fresh interpreter (a second in-process run inherits module state
     and is not reproducible). Returns (rows, {relpath: sha256}, {relpath: picture sim}, clock view, error, stdout)."""
     import subprocess
 
-    cmd = [sys.executable, str(Path(__file__).resolve()), "--child", json.dumps({"extra": list(extra), "seed": seed, "polls": polls})]
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--child", json.dumps({"extra": list(extra), "seed": seed, "polls": polls,
+                                                                                   "where": where, "width": list(width)})]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=str(ROOT))
     marker = "@@SIMSTAMP@@"
     line = next((x for x in proc.stdout.splitlines() if x.startswith(marker)), None)
     if line is None:
         return [], {}, {}, _ClockView([]), RuntimeError(f"child rc={proc.returncode}: {proc.stderr[-800:]}"), proc.stdout
     d = json.loads(line[len(marker):])
+    LAST["norm"], LAST["texts"] = d.get("norm", {}), d.get("texts", {})
     err = None if d["error"] is None else RuntimeError(d["error"])
     return d["rows"], d["hashes"], d["pictures"], _ClockView(d["tick_gaps"]), err, d["text"]
 
 
 def _child(spec: dict) -> None:
+    PLACE["where"], PLACE["width"] = spec.get("where", "pre_ego"), tuple(spec.get("width", (0.10, 0.30)))
     rows, hashes, pictures, clock, error, text = _run_inproc(spec["extra"], seed=int(spec["seed"]), polls=int(spec["polls"]))
-    print("@@SIMSTAMP@@" + json.dumps({"rows": rows, "hashes": hashes, "pictures": pictures, "tick_gaps": clock.tick_gaps,
+    print("@@SIMSTAMP@@" + json.dumps({"rows": rows, "hashes": hashes, "norm": LAST["norm"], "texts": LAST["texts"], "pictures": pictures, "tick_gaps": clock.tick_gaps,
                                        "error": None if error is None else repr(error), "text": text[-4000:]}))
 
 
@@ -233,6 +293,8 @@ def _run_inproc(extra: list[str], *, seed: int = 15, polls: int = 24):
     clock = FakeClock(seed)
     cams = {"main": _Cam(clock, "main"), "pillarL": _Cam(clock, "pillarL")}
     hashes: dict[str, str] = {}
+    norm: dict[str, str] = {}
+    texts: dict[str, str] = {}
     pictures: dict[str, float] = {}
     rows: list[dict] = []
     error = None
@@ -245,7 +307,8 @@ def _run_inproc(extra: list[str], *, seed: int = 15, polls: int = 24):
 
         def _poll_then_work(*a, **k):
             got = orig_poll(*a, **k)
-            clock.advance(clock.rng.uniform(0.10, 0.30))  # decode/other work between the camera reads and the pose read
+            if PLACE["where"] == "pre_ego":
+                clock.advance(clock.rng.uniform(0.10, 0.30))  # decode/other work between the camera reads and the pose read
             return got
         import contextlib
         import io
@@ -279,13 +342,18 @@ def _run_inproc(extra: list[str], *, seed: int = 15, polls: int = 24):
             rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
         for f in sorted(p for p in out.rglob("*") if p.is_file()):
             rel = f.relative_to(out).as_posix()
-            hashes[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+            data = f.read_bytes()
+            hashes[rel] = hashlib.sha256(data).hexdigest()
+            norm[rel] = normalised_sha(rel, data)
+            if rel.endswith((".json", ".jsonl")):
+                texts[rel] = data.decode("utf-8")
             if f.suffix == ".png" and rel.startswith("raw/"):
                 import cv2
 
                 im = cv2.imread(str(f), cv2.IMREAD_COLOR)
                 if im is not None:
                     pictures[rel] = decode(im)
+    LAST["norm"], LAST["texts"] = norm, texts
     return rows, hashes, pictures, clock, error, buf.getvalue()
 
 
@@ -384,33 +452,57 @@ def check_flag_on_fields() -> None:
     print(f"  flag on: {len(rows)} rows carry sim_lo/est/hi/how/clock + ego.sim_pc; wall t kept")
 
 
-def _deterministic(h: dict[str, str]) -> dict[str, str]:
-    return {k: v for k, v in h.items() if k in GOLDEN}
-
-
 def check_flag_off_byte_identical() -> None:
+    """Every output file (and the file SET) equals the base 4661094 golden, after stripping only the named IGNORED_KEYS."""
     assert GOLDEN, "no golden"
     for extra in ([], ["--sim-stamp", "off"]):
         if extra and not _flag_exists():
             raise AssertionError("--sim-stamp flag missing")
-        rows, h, _p, _c, error, text = run(extra)
+        rows, _h, _p, _c, error, text = run(extra)
         assert error is None, (error, text[-800:])
-        got = _deterministic(h)
-        diff = sorted(k for k in GOLDEN if got.get(k) != GOLDEN[k])
+        got = dict(LAST["norm"])
+        missing, extra_files = sorted(set(GOLDEN) - set(got)), sorted(set(got) - set(GOLDEN))
+        assert not missing and not extra_files, ("file set differs from base 4661094", missing[:6], extra_files[:6])
+        diff = sorted(k for k in GOLDEN if got[k] != GOLDEN[k])
         assert not diff, ("differs from base 4661094", diff[:6])
         assert all("sim_est" not in m for r in rows for m in r["cams"].values()), "flag off wrote sim fields"
         assert all("sim_pc" not in r["ego"] for r in rows)
-    print(f"  flag off (default and explicit): {len(GOLDEN)} files byte-identical to base 4661094")
+    print(f"  flag off (default and explicit): all {len(GOLDEN)} files + file set equal to base 4661094; stripped keys: "
+          + json.dumps({k: sorted(v) for k, v in IGNORED_KEYS.items()}, sort_keys=True))
+
+
+def check_normaliser_units() -> None:
+    """Only the named keys of the named file are ignored; any other change, a missing or an extra file shows."""
+    saved = dict(IGNORED_KEYS)
+    try:
+        IGNORED_KEYS.clear()
+        IGNORED_KEYS["x.json"] = frozenset({"wall"})
+        a = json.dumps({"wall": 1.0, "n": {"wall": 2, "v": 3}, "v": [{"wall": 4, "z": 5}]}).encode()
+        b = json.dumps({"v": [{"z": 5, "wall": 99}], "n": {"v": 3, "wall": 7}, "wall": 8.5}).encode()
+        assert normalised_sha("x.json", a) == normalised_sha("x.json", b)  # only the named key differs
+        c = json.dumps({"wall": 1.0, "n": {"wall": 2, "v": 4}, "v": [{"wall": 4, "z": 5}]}).encode()
+        assert normalised_sha("x.json", a) != normalised_sha("x.json", c)  # another value differs
+        d = json.dumps({"wall": 1.0, "extra": 1, "n": {"wall": 2, "v": 3}, "v": [{"wall": 4, "z": 5}]}).encode()
+        assert normalised_sha("x.json", a) != normalised_sha("x.json", d)  # an added key shows
+        assert normalised_sha("y.json", a) != normalised_sha("y.json", b)  # not named for this file: raw compare
+        assert normalised_sha("z.png", b"ab") == hashlib.sha256(b"ab").hexdigest()
+    finally:
+        IGNORED_KEYS.clear()
+        IGNORED_KEYS.update(saved)
+    print("  normaliser: strips only the named keys of the named file")
 
 
 def _flag_exists() -> bool:
     return "--sim-stamp" in Path(collect.__file__).read_text(encoding="utf-8")
 
 
+FIXTURE = ROOT / "tests" / "fixtures" / "clip015_rows40.jsonl"
+
+
 def check_old_clip_reads() -> None:
+    """Old-format rows (no cap_*, no sim_*) read through the helper and the capture loader: synthetic rows and 40 REAL clip015 rows."""
     from python.data import sim_stamp
 
-    # clip015-format rows (pre-#299): no cap_*, no sim_*, ego.sim_t present.
     rows = []
     for i in range(4):
         rows.append({"t": 100.0 + 0.2 * i, "segment": 0, "ego": {"pos": [0.0, 2.0 * i, 0.0], "dir": [0.0, 1.0, 0.0], "sim_t": 50.0 + 0.1 * i},
@@ -419,23 +511,22 @@ def check_old_clip_reads() -> None:
         assert sim_stamp.cam_sim_t(rows[k], "main") is None
         assert sim_stamp.pose_at_cam(rows, k, "main") is None
         assert cs.pose_bracket(rows, k, "main")["how"] == "unstamped"
-    # and the real clip015 rows when present on this box
-    p = Path("/workspace/rv-preview/v2src/clip015/state.jsonl")
-    if p.is_file():
-        real = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()]
-        n = sum(sim_stamp.pose_at_cam(real, k, c) is not None for k, r in enumerate(real) for c in r.get("cams", {}))
-        assert n == 0, n
-        print(f"  old clip: synthetic rows + clip015 ({len(real)} rows) read, every frame falls back to row pose")
-    else:
-        print("  old clip: synthetic rows read, fallback to row pose (clip015 not on this box)")
+    assert FIXTURE.is_file(), f"fixture missing: {FIXTURE}"
+    real = [json.loads(x) for x in FIXTURE.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert len(real) == 40 and all("sim_est" not in m and "cap_est" not in m for r in real for m in r["cams"].values())
+    frames = [(k, c) for k, r in enumerate(real) for c in r["cams"]]
+    assert len(frames) >= 60, len(frames)
+    for k, c in frames:
+        assert sim_stamp.cam_sim_t(real[k], c) is None and sim_stamp.pose_at_cam(real, k, c) is None
+        assert cs.pose_bracket(real, k, c)["how"] == "unstamped"
+    print(f"  old clip: 4 synthetic rows + {len(real)} real clip015 rows ({len(frames)} frames) read, every frame falls back to the row pose")
 
 
 def golden() -> None:
-    _rows, h, _p, _c, error, text = run([])
+    """Print this tree's per-file normalised sha256 and the json/jsonl texts (used on the BASE worktree to make GOLDEN)."""
+    _rows, _h, _p, _c, error, text = run([])
     assert error is None, (error, text[-800:])
-    _rows2, h2, *_ = run([])
-    det = {k: v for k, v in h.items() if h2.get(k) == v}
-    print(json.dumps({"deterministic": det, "nondeterministic": sorted(set(h) - set(det))}, indent=1, sort_keys=True))
+    print(json.dumps({"norm": LAST["norm"], "texts": LAST["texts"]}, sort_keys=True))
 
 
 def check_flag_off_fails_bound() -> None:
@@ -486,7 +577,102 @@ def check_map_window_units() -> None:
     print("  map_window/SimStamper units ok")
 
 
-CHECKS = [check_map_window_units, check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
+def _flag_args() -> list[str]:
+    return ["--sim-stamp", "on"] if _flag_exists() else []
+
+
+def _best_pose(rows, k, cid):
+    """The best pose the recording itself offers for this frame: sim stamp, else the perf cap_est bracket pose, else the row pose."""
+    try:
+        from python.data import sim_stamp
+    except ImportError:
+        sim_stamp = None  # type: ignore[assignment]
+    if sim_stamp is not None:
+        p = sim_stamp.pose_at_cam(rows, k, cid)
+        if p is not None:
+            return p, "sim"
+    pb = cs.pose_bracket(rows, k, cid)
+    if pb is not None and pb["how"] == "stamped":
+        return pb["poses"][1], "perf"
+    return _row_pose(rows[k]), "row"
+
+
+def check_recorded_stamps_within_bar() -> None:
+    """Behavioural (A4): the best pose each recorded frame carries is within 0.02 s-equivalent of where the car was at capture.
+
+    On base 4661094 (no flag) that is the perf cap_est bracket pose: it fails this with numbers, not with an ImportError."""
+    rows, _h, pictures, _clock, error, text = run(_flag_args())
+    assert error is None, (error, text[-800:])
+    frames = [f for f in _cam_frames(rows, pictures) if f[0] >= 1]
+    errs, kinds = [], {"sim": 0, "perf": 0, "row": 0}
+    for k, cid, truth in frames:
+        pose, kind = _best_pose(rows, k, cid)
+        kinds[kind] += 1
+        if kind != "row":
+            errs.append(_pose_err_s(pose, truth))
+    print("  recorded stamps: frames %d by source %s; stamped max %.4f s p50 %.4f s (bar %.2f)"
+          % (len(frames), kinds, max(errs) if errs else -1.0, float(np.median(errs)) if errs else -1.0, BOUND_S))
+    assert errs and max(errs) <= BOUND_S, ("stamped pose error above the bar", round(max(errs), 4) if errs else None, kinds)
+    assert kinds["row"] <= 0.1 * len(frames), ("too many frames without any capture stamp", kinds)
+
+
+# A2: (label, where, width, coverage required)
+CASES = [
+    ("P1 gap before the ego read", "pre_ego", (0.10, 0.30), 0.90),
+    ("P2s narrow window, sampled at start", "in_start", (0.004, 0.03), 0.90),
+    ("P2e narrow window, sampled at end", "in_end", (0.004, 0.03), 0.90),
+    ("P2s wide window, sampled at start", "in_start", (0.10, 0.30), None),
+    ("P2e wide window, sampled at end", "in_end", (0.10, 0.30), None),
+]
+
+
+def _case_stats(label, where, width):
+    from python.data import sim_stamp
+
+    rows, _h, pictures, clock, error, text = run(_flag_args(), where=where, width=width)
+    assert error is None, (label, error, text[-800:])
+    frames = [f for f in _cam_frames(rows, pictures) if f[0] >= 1]
+    assert len(frames) >= 15, (label, len(frames))
+    res_e, est_e, viol, resolved = [], [], 0, 0
+    for k, cid, truth in frames:
+        meta = rows[k]["cams"][cid]
+        p = sim_stamp.pose_at_cam(rows, k, cid)
+        if p is not None:
+            resolved += 1
+            res_e.append(_pose_err_s(p, truth))
+        if meta.get("sim_est") is not None:
+            pe = cs.ego_pose_at(rows, k, meta["sim_est"], cs.CLOCK_SIM)
+            if pe is not None:
+                e = _pose_err_s(pe, truth)
+                est_e.append(e)
+                if "sim_unc_s" in meta and meta["sim_unc_s"] is not None and e > meta["sim_unc_s"] + 0.001:
+                    viol += 1
+    return {"label": label, "n": len(frames), "resolved": resolved, "cov": resolved / len(frames), "res_max": max(res_e) if res_e else None,
+            "est_max": max(est_e) if est_e else None, "unc_violations": viol, "gap_min": min(clock.tick_gaps), "gap_max": max(clock.tick_gaps)}
+
+
+def check_gap_placements() -> None:
+    """A2: both placements, narrow and wide ego windows. Resolved frames meet the bar; declared uncertainty bounds the error."""
+    out, wide_est = [], []
+    for label, where, width, need in CASES:
+        st = _case_stats(label, where, width)
+        out.append((st, need))
+        print("  %-38s n=%2d resolved=%2d cov=%.2f resolved-max=%s sim_est-max=%s unc-violations=%d tick gaps %.3f-%.3f s" % (
+            label, st["n"], st["resolved"], st["cov"], "-" if st["res_max"] is None else "%.4f" % st["res_max"],
+            "-" if st["est_max"] is None else "%.4f" % st["est_max"], st["unc_violations"], st["gap_min"], st["gap_max"]))
+    for st, need in out:
+        assert st["res_max"] is None or st["res_max"] <= BOUND_S, (st["label"], "a frame the loader resolves is above the bar", st)
+    for st, need in out:
+        assert st["unc_violations"] == 0, (st["label"], "error above the stamp's declared uncertainty", st)
+    for st, need in out:
+        if need is not None:
+            assert st["cov"] >= need, (st["label"], "coverage below the preregistered floor", st)
+        else:
+            wide_est.append(st["est_max"] or 0.0)
+    assert max(wide_est) > BOUND_S, ("wide in-window sim_est would have met the bar: withdraw the wide-case statement", wide_est)
+
+
+CHECKS = [check_normaliser_units, check_recorded_stamps_within_bar, check_gap_placements, check_map_window_units, check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
 
 
 def main() -> int:

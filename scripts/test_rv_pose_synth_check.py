@@ -171,21 +171,31 @@ def s6_newer_frame_fail_safe() -> None:
     import rv_pose_synth_check as C
     import rv_pose_table as T
     import rv_far_preview as P
-    for lag in (-0.20, -0.35):
-        tmp = Path(tempfile.mkdtemp(prefix="rvpose_s6_"))
-        S.write_clip(tmp, {"narrow": -0.043, "wide": lag, "narrowB": -0.080}, 46)
-        clip = P.Clip(tmp)
-        table, _ = T.build_table(clip, None, C.CHAINS, scale=1, log=lambda *_: None)
-        w = table.cams["wide"]
-        assert not w.identified and w.lag_s == 0.0, (lag, w)  # not identified, and no (wrong) lag is claimed
-        assert table.lag_s("wide") == 0.0, (lag, table.lag_s("wide"))
-        cap = PT.CapturePoses(clip.rows, table)
-        for j in range(5, 40):
-            assert cap.how("wide", j) == "row", (lag, j, cap.how("wide", j))
-            (r1, p1), (r0, p0) = cap.pose("wide", j), cap._row_pose(j)
-            assert np.array_equal(r1, r0) and np.array_equal(p1, p0), (lag, j)  # row poses kept
-        assert table.cams["narrow"].identified and table.cams["narrowB"].identified, (lag, table.cams)  # the other cameras are unaffected
-    print("S6 OK: wide lag -0.20 / -0.35 s (newer frame) is not identified, lag 0.0, row poses kept (fail-safe)")
+    # widened (Skeptic a573ff2 N4): 5 lags incl. the run5b lags, two scenes (run4 scene on the default seed, run5b scene on the run5b fresh seed),
+    # ALL rows, the cross-camera warp vs the row-pose baseline, and the wrong-lag rule on every camera
+    scenes = [({"narrow": -0.043, "narrowB": -0.080}, S.WALL_SEED), ({"narrow": 0.057, "narrowB": 0.067}, 8811081)]
+    for others, seed in scenes:
+        for lag in (-0.20, -0.22, -0.27, -0.35, -0.38):
+            tmp = Path(tempfile.mkdtemp(prefix="rvpose_s6_"))
+            injected = {**others, "wide": lag}
+            S.write_clip(tmp, injected, 46, seed=seed)
+            clip = P.Clip(tmp)
+            table, _ = T.build_table(clip, None, C.CHAINS, scale=1, log=lambda *_: None)
+            w = table.cams["wide"]
+            assert not w.identified and w.lag_s == 0.0, (lag, seed, w)  # not identified, and no (wrong) lag is claimed
+            assert table.lag_s("wide") == 0.0, (lag, table.lag_s("wide"))
+            cap = PT.CapturePoses(clip.rows, table)
+            for j in range(len(clip.rows)):
+                assert cap.how("wide", j) == "row", (lag, j, cap.how("wide", j))
+                (r1, p1), (r0, p0) = cap.pose("wide", j), cap._row_pose(j)
+                assert np.array_equal(r1, r0) and np.array_equal(p1, p0), (lag, j)  # row poses kept
+            xt = C.warp_ratio(clip, clip.rows, table, ["wide"], cross=True)["per_cam_median"]["wide"]
+            xr = C.warp_ratio(clip, clip.rows, None, ["wide"], cross=True)["per_cam_median"]["wide"]
+            assert xt is not None and xr is not None and xt <= xr + 1e-9, (lag, seed, xt, xr)  # no worse than the row-pose baseline
+            bar = min(C.RECOVERY_FRAC * min(abs(v) for v in injected.values()), 0.5 * 0.1)
+            for cam, inj in others.items():  # every other camera: graded, so identified and within the recovery bar (no wrong applied lag)
+                assert table.cams[cam].identified and abs(table.lag_s(cam) - inj) <= bar + 1e-12, (lag, seed, cam, table.cams[cam], bar)
+    print("S6 OK: wide lags -0.20/-0.22/-0.27/-0.35/-0.38 s (newer frame), 2 scenes/seeds: not identified, lag 0.0, row poses kept on all rows, cross warp <= baseline, other cameras within the bar")
 
 
 def main() -> None:

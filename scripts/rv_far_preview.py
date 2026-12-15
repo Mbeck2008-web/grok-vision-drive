@@ -43,6 +43,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m  # noqa: E402
+from python.viz import rv_bev_densify as DZ  # noqa: E402
 from python.viz import rv_far_depth as RFD  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
@@ -60,6 +61,8 @@ RIBBON_HORIZON_S = 10.0
 MAX_STALE_S = 3.0
 MAX_CAP_AGE_S = 2.0  # rv-splats (cap_pose only): a frame captured more than this long before the tick is dropped (not drawn torn)
 VEHICLE_CLASSES = ("CAR", "TRUCK", "TRUCK_TRAILERS")
+# rv-3d-densify (--bev-densify, opt-in): ground = road classes + these terrain classes; dynamic = VEHICLE_CLASSES
+BEV_TERRAIN_CLASSES = ("GRASS", "MUD", "SAND", "SIDEWALK")
 NOSE_Y_M = 2.4
 STRIDE = 1  # every pixel; a stride would drop pixels while the budget below is unused
 # No default point budget: every valid pixel of every camera, every tick (Skeptic Major on PR #323: a 2M budget thinned
@@ -92,6 +95,7 @@ class Clip:
         # opt-in (--far-at-cap): a NON-sky pixel at the sensor's no-return value is drawn at the sensor far range
         # (rv_far_depth.depth_cap_m) instead of being dropped; default OFF = output identical to main
         self.far_at_cap = bool(far_at_cap)
+        self.bev_densify = False  # rv-3d-densify: --bev-densify (opt-in); off = output byte-identical to before
         self.splat_px = None  # rv-splats: --splat-px (far path only): round splats of this minimum diameter instead of dots / rectangles
         clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
@@ -496,6 +500,32 @@ def _peak_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)  # Linux: KiB
 
 
+def bev_densify_cloud(clip: Clip, i: int, cloud: F.MergedCloud, enh: Enhance | None, nbr: np.ndarray | None):
+    """rv-3d-densify: fuse this tick's cameras (+ world memory, BEV only) in a world-frame BEV and append small ground-hole fills.
+
+    Original points are returned exactly as gathered (never round-tripped); only the fill points are mapped back to the origin
+    frame. The far-path neighbour table gets -1 rows ("no neighbour") for the fills."""
+    t0 = time.time()
+    ground = road_classes(clip.sem) | {clip.sem[n] for n in BEV_TERRAIN_CLASSES if n in clip.sem}
+    dynamic = {clip.sem[n] for n in VEHICLE_CLASSES if n in clip.sem}
+    mem = None
+    if enh is not None and enh.memory is not None and len(enh.memory) > 0:
+        mem = enh.memory.points(float(clip.t[i]))[0]
+    world = clip.to_world(cloud.pts, i) if cloud.pts.shape[0] else cloud.pts
+    res = DZ.densify(world, cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, ground_ids=ground, dynamic_ids=dynamic,
+                     memory_pts=mem)
+    fill_o = clip.to_origin(res.fill_pts, i) if res.fill_pts.shape[0] else np.empty((0, 3))
+    out = F.MergedCloud(np.concatenate([cloud.pts, fill_o]), np.concatenate([cloud.cols, res.fill_cols]),
+                        np.concatenate([res.foot, res.fill_foot]),
+                        np.concatenate([cloud.labels, res.fill_labels.astype(cloud.labels.dtype)]),
+                        np.concatenate([cloud.cam_index, res.fill_source]), cloud.used_cams)
+    if nbr is not None:
+        nbr = np.concatenate([nbr, np.full((res.fill_pts.shape[0], nbr.shape[1]), -1, nbr.dtype)])
+    stats = dict(res.stats)
+    stats["densify_s"] = round(time.time() - t0, 3)
+    return out, stats, nbr
+
+
 def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str, road: set[int],
                 ribbon_style: str, playback: float, enh: Enhance | None = None,
                 stride: int | None = None, budget: int | None = None):
@@ -507,11 +537,17 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     nbr_out: list = []
     cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out)
     pts = cloud.pts
+    rc, bev = cloud, None  # rc: the cloud that is drawn (== cloud unless --bev-densify); memory always ingests the gathered cloud
+    if getattr(clip, "bev_densify", False):  # Clip stand-ins built without __init__ (tests) are off
+        rc, bev, nb = bev_densify_cloud(clip, i, cloud, enh, nbr_out[0] if nbr_out else None)
+        if nb is not None:
+            nbr_out[0] = nb
+        pts = rc.pts
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
-        sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, neighbours=nbr_out[0] if nbr_out else None,
+        sc = RFD.render_far(pts, rc.cols, rc.foot, chase, labels=rc.labels, neighbours=nbr_out[0] if nbr_out else None,
                             **({} if clip.splat_px is None else {"splat_px": clip.splat_px}))
     else:
-        sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+        sc = F.render_splats(pts, rc.cols, rc.foot, chase, labels=rc.labels)
     img = sc.rgb.copy()
     h, w = sc.observed.shape
     layers: dict = {}
@@ -583,6 +619,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         "rgb_finite": bool(np.isfinite(sc.depth_m).all()), "speed_mps": round(spd, 2),
         "style": STYLE, "ribbon_style": ribbon_style, "render_s": None,
     }
+    if bev is not None:
+        m["bev"] = bev
     fill_line = ""
     if enh is not None:
         touched = layers["hole"] | layers["memory"] | layers["sky"] | layers["shadow"]
@@ -675,6 +713,8 @@ def parse_args(argv=None):
     ap.add_argument("--splat-px", type=float, default=None,
                     help="with --far-at-cap: draw points (and the memory layer) as round soft splats of at least this diameter in px "
                          "(default off = dots / rectangles / square memory tiles; 0 = off; opt-in: stripes the t160 hillside, no gap rects / bridge)")
+    ap.add_argument("--bev-densify", action="store_true",
+                    help="rv-3d-densify: fuse the cameras in a world BEV and fill small ground holes before rendering (off = unchanged)")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -790,6 +830,7 @@ def main(argv=None) -> None:
     if a.splat_px is not None and not a.far_at_cap:
         raise SystemExit("--splat-px needs --far-at-cap")
     clip.splat_px = splat_px_from_args(a)
+    clip.bev_densify = bool(a.bev_densify)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)
@@ -855,6 +896,7 @@ def main(argv=None) -> None:
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
         "width": a.width, "height": a.height, "legacy": bool(a.legacy), "far_at_cap": bool(a.far_at_cap),
+        **({"bev_densify": True} if a.bev_densify else {}),
         "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
                                             "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),

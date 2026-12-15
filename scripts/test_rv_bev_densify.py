@@ -119,12 +119,14 @@ def check_small_holes_filled_edges_not_grown() -> None:
 
 def check_wall_not_extended() -> None:
     wall_cells = [(x, 6) for x in range(0, 12)]
-    gnd = cloud_from_cells(block(0, 12, 0, 12, [(5, 5), (6, 5)] + wall_cells))
+    gnd = cloud_from_cells(block(0, 12, 0, 12, [(5, 5), (3, 2)] + wall_cells))
     wall = cloud_from_cells(wall_cells, label=WALL, src=1, per=8, zfun=lambda x, y: np.linspace(0.0, 3.0, x.size))
     res = run(cat(gnd, wall))
     assert np.all(np.isin(res.fill_labels, list(GROUND))), "fills are ground only"
     assert res.fill_pts.shape[0] == 0 or res.fill_pts[:, 2].max() <= 1e-9, "never above the ground donors"
+    assert fill_cells(res) == {(5, 5), (3, 2)}, f"the hole at the wall foot fills with ground only: {fill_cells(res)}"
     assert not (fill_cells(res) & set(wall_cells)), "wall cells never refilled"
+    assert not any(y > 6 for _x, y in fill_cells(res)), "nothing beyond the wall"
     n_g = gnd[0].shape[0]
     assert np.array_equal(res.foot[n_g:], np.full(wall[0].shape[0], 0.5)), "wall footprint untouched"
     print(f"check_wall_not_extended OK ({res.fill.keys.size} ground fills)")
@@ -226,7 +228,7 @@ def check_fuzz() -> None:
                      lambda: DZ.densify(np.zeros((1, 3)), np.zeros((1, 3), np.uint8), np.ones(1), np.zeros(1), np.full(1, -1),
                                         ground_ids=GROUND, dynamic_ids=DYN),
                      lambda: DZ.build_bev(np.zeros((1, 3)), np.zeros((1, 3), np.uint8), np.zeros(1), np.zeros(1),
-                                          ground_ids=GROUND, dynamic_ids=DYN, cell_m=0.0),
+                                          ground_ids=GROUND, dynamic_ids=DYN, cell_m=0.001),
                      lambda: DZ.build_bev(np.zeros((1, 3)), np.zeros((1, 3), np.uint8), np.zeros(1), np.zeros(1),
                                           ground_ids=GROUND, dynamic_ids=DYN, cell_m=float("nan"))):
         try:
@@ -412,6 +414,18 @@ if given is not None:
         gz = g.z_ground[g.ground]
         if fk.size:
             assert res.fill_pts[:, 2].min() >= gz.min() - 1e-12 and res.fill_pts[:, 2].max() <= gz.max() + 1e-12, "I5 height"
+        # independent of the key codec: each fill sits in a cell with >= FILL_MIN_DONORS ground-or-filled neighbours,
+        # recomputed from the raw points' floor(x / C), floor(y / C)
+        if fk.size:
+            okp = g.point_cell >= 0
+            gcell = {(int(a), int(b)) for a, b, gg in zip(np.floor(cl[0][okp, 0] / C), np.floor(cl[0][okp, 1] / C),
+                                                          g.ground[g.point_cell[okp]]) if gg}
+            fcell = {(int(a), int(b)) for a, b in zip(np.floor(res.fill_pts[:, 0] / C), np.floor(res.fill_pts[:, 1] / C))}
+            occ_xy = {(int(a), int(b)) for a, b in zip(np.floor(cl[0][okp, 0] / C), np.floor(cl[0][okp, 1] / C))}
+            assert len(fcell) == fk.size and not (fcell & occ_xy), "fill xy lands in an empty cell"
+            for (a, b) in fcell:
+                nb = [(a + dx, b + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if (dx, dy) != (0, 0)]
+                assert sum((q in gcell) or (q in fcell) for q in nb) >= DZ.FILL_MIN_DONORS, (a, b)
         dyn = g.keys[g.dynamic]
         dx, dy = DZ.decode_keys(dyn)
         near = set(DZ.cell_keys(np.repeat(dx, 9) + np.tile([-1, -1, -1, 0, 0, 0, 1, 1, 1], dx.size),

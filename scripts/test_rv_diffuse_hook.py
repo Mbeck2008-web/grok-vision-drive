@@ -103,9 +103,12 @@ def weights_parent() -> tuple:
                 return par[1], f"first parent {par[1][:7]} of the CI pull_request merge commit (branch ref absent; GITHUB_SHA == HEAD, event head == 2nd parent)"
         else:  # F1 / H16f: a local merge is not CI's. Its parents are the branch tip and main in EITHER order (git merge main on the branch, or the branch merged into main),
             # and after the merge is on origin/main BOTH parents are ancestors of origin/main, so "the parent on origin/main" cannot tell the sides apart.
-            # The merge-base of the two parents is the point where the branch left the base: side-independent, and never newer than the true base (an older base can only cause a false FAIL).
+            # The merge-base of the two parents is side-independent, but it is the point where the branch left the base ONLY if it is on main's history. F5: when the two parents share branch-owned history
+            # (git pull merge of two writers of the same branch, --no-ff merge of a stacked branch) the merge-base is a commit the branch itself made, and diffing against it hides the branch's python/ changes.
+            # So accept it only if it is also an ancestor of origin/main; otherwise fall to the pinned sha (which can only be older, so it errs toward a false FAIL).
             mbp = _git("merge-base", par[1], par[2]).stdout.strip()
-            if mbp and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, mbp).returncode == 0:
+            if (mbp and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, mbp).returncode == 0
+                    and _git("merge-base", "--is-ancestor", mbp, "origin/main").returncode == 0):
                 return mbp, f"merge-base {mbp[:7]} of the two parents of the local merge HEAD (branch ref absent)"
     if _git("cat-file", "-e", WEIGHTS_PARENT_SHA + "^{commit}").returncode == 0 and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "HEAD").returncode == 0:
         return WEIGHTS_PARENT_SHA, f"pinned sha {WEIGHTS_PARENT_SHA[:7]} (branch ref absent)"
@@ -1280,6 +1283,36 @@ def build_synth_repos(tmp) -> dict:
     assert par[1] == m1 and par[2] == bt, par
     out["reversed_local_merge"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"}, main_tip=m1)
 
+    # F5 P1: git pull merge of two writers of the same branch. Both parents descend from C0 (the branch commit that added python/evil_probe.py), so merge-base(p1, p2) = C0, a branch-owned commit.
+    r = fresh("pull_merge_two_writers")
+    a = _commit(r, "docs/a.txt", "a", "A pinned")
+    _g(r, "update-ref", "refs/remotes/origin/main", a)
+    _g(r, "checkout", "-q", "-b", "br")
+    c0 = _commit(r, "python/evil_probe.py", "x = 1\n", "branch adds python/")
+    w1 = _commit(r, "docs/w1.txt", "w1", "writer 1")
+    _g(r, "checkout", "-q", "-b", "br2", c0)
+    w2 = _commit(r, "docs/w2.txt", "w2", "writer 2")
+    _g(r, "checkout", "-q", "br")
+    _g(r, "merge", "-q", "--no-ff", "-m", "pull merge of writer 2", "br2")
+    par = _g(r, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert par[1] == w1 and par[2] == w2, par
+    out["pull_merge_two_writers"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"})
+
+    # F5 P2: --no-ff merge of a downstream stacked branch X (X contains C0) into the branch: merge-base(p1, p2) = the branch tip, again branch-owned.
+    r = fresh("stacked_no_ff_merge")
+    a = _commit(r, "docs/a.txt", "a", "A pinned")
+    _g(r, "update-ref", "refs/remotes/origin/main", a)
+    _g(r, "checkout", "-q", "-b", "br")
+    c0 = _commit(r, "python/evil_probe.py", "x = 1\n", "branch adds python/")
+    b1 = _commit(r, "docs/b1.txt", "b1", "branch moves on")
+    _g(r, "checkout", "-q", "-b", "stacked", c0)
+    x = _commit(r, "docs/x.txt", "x", "stacked branch")
+    _g(r, "checkout", "-q", "br")
+    _g(r, "merge", "-q", "--no-ff", "-m", "merge stacked branch", "stacked")
+    par = _g(r, "rev-list", "--parents", "-n", "1", "HEAD").split()
+    assert par[1] == b1 and par[2] == x, par
+    out["stacked_no_ff_merge"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"})
+
     r = fresh("unresolvable")
     a = _commit(r, "docs/a.txt", "a", "A")
     _g(r, "checkout", "-q", "-b", "br")
@@ -1330,6 +1363,10 @@ def h16_local_merge_base_side():
         check("H16a local merge of main (first parent = branch tip): H7 sees the added python/ file", py == sc["local_merge"]["added"], f"{ref} via {how}; python/ names {py}")
         ref, how, py = h7_py_names(sc["reversed_local_merge"])
         check("H16f reversed local merge (main checked out, branch merged in: first parent = main): H7 sees the added python/ file", py == sc["reversed_local_merge"]["added"], f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["pull_merge_two_writers"])
+        check("H16g F5 git pull merge of two writers of the same branch (merge-base of the parents is branch-owned): H7 sees the added python/ file", py == sc["pull_merge_two_writers"]["added"], f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["stacked_no_ff_merge"])
+        check("H16h F5 --no-ff merge of a downstream stacked branch (merge-base of the parents is branch-owned): H7 sees the added python/ file", py == sc["stacked_no_ff_merge"]["added"], f"{ref} via {how}; python/ names {py}")
         ref, how, py = h7_py_names(sc["ci_env_spoof"])
         check("H16b pull_request env but event head != 2nd parent: not trusted as CI merge, python/ file still seen", py == sc["ci_env_spoof"]["added"] and "CI pull_request merge" not in how, f"{ref} via {how}; python/ names {py}")
         ref, how, py = h7_py_names(sc["ci_merge"])

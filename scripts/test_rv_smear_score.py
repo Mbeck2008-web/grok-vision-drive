@@ -280,6 +280,23 @@ def main() -> None:
     assert short["eff_blocks"] == 9 and C.assess(base, cand(0.7), short, quiet)["status"] == "not-judged"
     assert C.assess({**base, "n_pillarL": 14}, cand(0.7), plan, quiet)["status"] == "not-judged"
     assert C.assess({**base, "n_main": 34}, cand(0.7), plan, quiet)["status"] == "not-judged"
+    ten = C.make_plan(times[:30])  # exactly 10 effective blocks is enough (the bar is >= 10)
+    assert ten["eff_blocks"] == 10 and C.assess(base, cand(0.7), ten, quiet)["status"] != "not-judged"
+    assert C.assess(base, cand(0.70), plan, {**quiet, "load_end": 9.0})["status"] == "pending-latency"  # load must be quiet at the END too
+    assert C.assess(base, cand(0.70), plan, {**quiet, "load_start": 9.0})["status"] == "pending-latency"
+    skew = list(map(float, range(20))) + [200.0 + i for i in range(20)]  # one huge gap: the MEDIAN gap (1 s) sets L, not the mean
+    assert C.make_plan(skew)["L"] == 3
+    dd = C.delta_ci(mkpool(np.full(ns, 5.0), np.full(ns, 0.5), np.full(ns, 0.1), dS, dG), mkpool(np.full(ns, 5.0), np.full(ns, 0.6), np.full(ns, 0.1), dS, dG), "ssim", plan)
+    assert abs(dd["point"] - 0.1) < 1e-9  # delta = candidate - base
+    rng = np.random.default_rng(3)
+    gt5 = rng.integers(0, 255, (40, 40, 3), dtype=np.uint8)
+    r5 = gt5.copy()
+    r5[:, :20] = 0  # flat only on the left half
+    Sr = np.zeros((40, 40), bool)
+    Sr[:, 24:] = True
+    Sl = np.zeros((40, 40), bool)
+    Sl[:, :16] = True
+    assert C.flat5_share(r5, gt5, Sr) == 0.0 and C.flat5_share(r5, gt5, Sl) > 0.5  # restricted to S, not the whole frame
     assert C.assess({**base, "n_pillarL": 15, "n_main": 35}, cand(0.7), plan, quiet)["status"] == "eligible"
     ok_plan = {"eff_blocks": 12}
     assert C.judged({"n_pillarL": 0, "n_main": 40}, ok_plan, ("main",))[0] and not C.judged({"n_pillarL": 0, "n_main": 34}, ok_plan, ("main",))[0]

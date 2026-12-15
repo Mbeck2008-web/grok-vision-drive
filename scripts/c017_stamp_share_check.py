@@ -4,7 +4,7 @@
     scripts/c017_stamp_share_check.py <clip_dir>
 
 stamped share = camera frames (rows after the first) the loader resolves (python.data.sim_stamp.cam_sim_t) / all camera frames.
-Exit 0 PASS (>= 0.90), 1 FAIL (< 0.90), 3 NOT JUDGED: no recording, unreadable state.jsonl, no stamped frames at all (clip015, flag off), no clean
+Exit 3 NOT JUDGED always (N4, Amendment 7: a share PASS needs a critic recompute from the raw frames; this script never exits 0 or 1), including: no recording, unreadable state.jsonl, no stamped frames at all (clip015, flag off), no clean
 code pin that contains python/data/sim_stamp.py, declared ages / rate ceiling without a verified probe-results reference (Amendment 5 F1 / 5b: below the
 committed floor refused, at/above it unproven; GVD 10:49: with the unproven defaults every stamp is wide, expected, on the IQU45 live-prove list), or an internal error.
 Offline this share is report-only (scripts/test_sim_stamp.py prints it per seed). IQU45 provenance cannot be verified here.
@@ -81,7 +81,8 @@ def judge(clip_dir: Path, repo: Path = ROOT) -> tuple[int, list[str], dict]:
     info.update(frames=frames, stamped=stamped, usable=usable, share=round(share, 4))
     if why:
         return NOT_JUDGED, why, info
-    return (PASS if share >= FLOOR else FAIL), [f"stamped share {share:.4f} vs >= {FLOOR}"], info
+    info["supplied_share_unverified"] = round(share, 4)
+    return NOT_JUDGED, [f"share not re-derived by a critic: this script computed {share:.4f} (floor {FLOOR}) from the stamps themselves; a PASS needs a critic recompute from the raw frames"], info
 
 
 def main(argv: list[str] | None = None) -> int:

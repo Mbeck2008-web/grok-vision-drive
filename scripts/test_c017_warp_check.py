@@ -119,7 +119,7 @@ def check_age_gate(td: Path, share_rows, S) -> None:
     both("rate_missing", norate, "valid declared sim_rate_max_s")
     # a reference that verifies: judged on its merits (share row PASS; W1 only the re-measure reason)
     ok = _clip(td / "age_ok", with_ages(stamped, state=0.02, render=0.02))
-    code, why, _ = S.judge(ok); assert code == 0, (code, why)
+    code, why, _ = S.judge(ok); assert code == 3 and len(why) == 1 and "critic" in why[0], (code, why)  # N4: share row never exits 0/1
     code, why, _ = W.judge(ok, _summary(td / "age_ok.json", 0.3, 40, ok)); assert code == 3 and len(why) == 1 and "re-measure" in why[0], why
     # declared below what the probe measured -> 3
     both("age_below_probe", with_ages(stamped, state=0.01, render=0.02), "measured")
@@ -152,7 +152,7 @@ def check_age_gate(td: Path, share_rows, S) -> None:
     rel = td / "age_rel"; rel.mkdir(); _write_probe(rel / "probe.json")
     relf = {"sim_probe_ref": "probe.json", "sim_probe_sha256": hashlib.sha256((rel / "probe.json").read_bytes()).hexdigest()}
     relclip = _clip(rel, [dict(r_, cams={c: dict(m, **relf) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)])
-    assert S.judge(relclip)[0] == 0
+    assert S.judge(relclip)[0] == 3 and any("critic" in x for x in S.judge(relclip)[1])
     print("  age gate: floor / probe reference cases ok")
 
 
@@ -178,7 +178,7 @@ def check_ruling_1135_edges(td: Path, share_rows, S) -> None:
 
     def on_merits(name, rows):
         clip, (wc, ww), (sc, sw) = run(name, rows)
-        assert sc == 0, (name, sc, sw)
+        assert sc == 3 and len(sw) == 1 and "critic" in sw[0], (name, sc, sw)  # N4: judged on merits = only the critic-recompute reason remains
         assert wc == 3 and len(ww) == 1 and "re-measure" in ww[0], (name, wc, ww)  # W1 never exits 0/1 (F4)
 
     base = share_rows(100)
@@ -333,12 +333,12 @@ def main() -> int:
             rows[0]["cams"]["pillarL"].update(sim_how="none", sim_est=None, sim_clock=None)  # the first tick never has a stamp: it is not counted
             return rows
 
-        for usable, want in ((100, 0), (90, 0), (89, 1), (0, 1)):
+        for usable, want in ((100, 3), (90, 3), (89, 3), (0, 3)):  # N4: never 0/1
             clip = _clip(td / f"share{usable}", share_rows(usable))
             code, why, info = S.judge(clip)
-            assert code == want, (usable, code, why, info)
+            assert code == want and any("critic" in x for x in why), (usable, code, why, info)
             r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_stamp_share_check.py"), str(clip)], capture_output=True, text=True)
-            assert r.returncode == want and ("PASS" in r.stdout) == (want == 0), (usable, r.returncode, r.stdout)
+            assert r.returncode == want and ": PASS" not in r.stdout and "NOT JUDGED" in r.stdout, (usable, r.returncode, r.stdout)
         assert S.judge(td / "missing_share")[0] == 3
         assert S.judge(_clip(td / "share_nopin", share_rows(100), pin=False))[0] == 3
         assert S.judge(_clip(td / "share_dirty", share_rows(100), dirty=True))[0] == 3

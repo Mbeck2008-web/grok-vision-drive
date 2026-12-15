@@ -44,7 +44,7 @@ SIM_KEYS = ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock", "sim_unc_s", 
 DEFAULT_STATE_AGE_S = 0.1  # unproven; clip015 State.time sits on a 0.1 s grid (a cached State can be that old)
 DEFAULT_RENDER_AGE_S = 0.1  # unproven; clip015 re-serves frames at ~0.125 s read gaps
 DEFAULT_RATE_MAX_S = 3.0  # unproven declared ceiling on sim s per perf s (clip015: 0.3 sim s steps over 0.12 s wall gaps = 2.5); Amendment 5b
-AGE_FLOOR_S = 0.1  # committed floor (Amendment 5 F1, GVD to ratify): declared ages below it, or a ceiling below DEFAULT_RATE_MAX_S, need verified probe results
+AGE_FLOOR_S = 0.1  # committed floor (Amendment 5 F1; RATIFIED by GVD 11:35): declared ages below it, or a ceiling below DEFAULT_RATE_MAX_S, need verified probe results
 SIM_UNC_MAX_S = 0.02  # the preregistered bar; a stamp declaring more is "wide" and not used
 USABLE_HOW = ("read", "repeat")
 
@@ -97,6 +97,10 @@ def map_window(prev: tuple[float, ...] | None, cur: tuple[float, ...] | None,
         k_unc = max(k_unc, rate_max_s)  # a DECLARED ceiling on the local rate (Amendment 5b): the neighbour-rate max above is only a fit
     lo, hi = s0 + (b - p0) * k, s0 + (a - p0) * k
     unc = k_unc * (hw + state_age_s + 0.5 * (a - b) + render_age_s)
+    if rate_max_s is not None:
+        # chord term (N2, Amendment 7): the sim rate may change INSIDE the anchor interval. If it stays within [0, ceiling], the true sim time
+        # differs from the chord by at most ceiling * (p1 - p0).
+        unc += rate_max_s * (p1 - p0)
     return {"sim_lo": round(lo, 6), "sim_est": round(0.5 * (lo + hi), 6), "sim_hi": round(hi, 6),
             "sim_how": "read" if unc <= SIM_UNC_MAX_S else "wide", "sim_clock": CLOCK_SIM, "sim_unc_s": round(unc, 6),
             "sim_state_age_s": state_age_s, "sim_render_age_s": render_age_s, "sim_rate_max_s": rate_max_s}
@@ -146,6 +150,8 @@ def cam_sim_t(row: Mapping[str, Any], cam: str) -> float | None:
     meta = cams.get(cam) if isinstance(cams, Mapping) else None
     if not isinstance(meta, Mapping) or meta.get("sim_clock") != CLOCK_SIM or meta.get("sim_how") not in USABLE_HOW:
         return None
+    if not meta.get("sim_probe_ref") or not meta.get("sim_probe_sha256"):
+        return None  # N3: a stamp from a recording without --sim-probe-ref is never used as exact (the loader cannot verify ages itself)
     return _finite(meta.get("sim_est"))
 
 
@@ -158,7 +164,7 @@ def pose_at_cam(rows: Sequence[Mapping[str, Any]], k: int, cam: str) -> dict[str
 # ---- declared ages / ceiling must be backed by probe results before a live checker will judge a recording (Amendment 5 F1 / 5b) -----------------
 
 PROBE_SCHEMA = "c017_probe_v1"
-PROBE_MIN_N = 100  # my choice, GVD to ratify
+PROBE_MIN_N = 100  # RATIFIED by GVD 11:35
 PROBES = (("P-A", "state_age_max_s", "sim_state_age_s"), ("P-B", "render_age_max_s", "sim_render_age_s"), ("P-R", "sim_rate_max", "sim_rate_max_s"))
 
 

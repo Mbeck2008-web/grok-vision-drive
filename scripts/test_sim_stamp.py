@@ -402,7 +402,7 @@ def check_flag_on_accuracy() -> dict:
         e = _pose_err_s(pose, truth)
         if e is None:
             skipped += 1  # first read / no bracketing ego reads: row-pose fallback, declared
-            assert meta.get("sim_est") is None or k <= 1, (k, cid, meta)
+            assert meta.get("sim_est") is None or k <= 1 or meta.get("sim_how") == "wide" or not meta.get("sim_probe_ref"), (k, cid, meta)  # wide, or no probe ref (N3): row-pose fallback, declared
             continue
         on.append(e)
         row_e.append(_pose_err_s(_row_pose(rows[k]), truth))
@@ -431,7 +431,7 @@ def check_repeat_carries_previous_stamp() -> None:
         for cid, meta in row["cams"].items():
             if meta.get("cap_how") == "repeat":
                 reps += 1
-                assert meta.get("sim_how") == "repeat", meta
+                assert meta.get("sim_how") in ("repeat", "wide"), meta  # a repeat of a wide stamp stays wide (chord term, N2: every stamp is wide)
                 f = str(meta.get("file"))
                 if f in pictures and meta.get("sim_est") is not None:
                     truth = pictures[f] + STATE_AHEAD_S
@@ -586,7 +586,7 @@ def check_map_window_units() -> None:
     b = {"main": {"pc_before": 10.5, "pc_after": 10.52, "cap_how": "repeat"}}
     st.tick(b, 10.59, 10.61, 100.3)
     assert b["main"]["sim_how"] == "repeat" and b["main"]["sim_est"] == a["main"]["sim_est"], b
-    row = {"cams": {"main": {"sim_est": 5.0, "sim_clock": "perf", "sim_how": "read"}}}
+    row = {"cams": {"main": {"sim_est": 5.0, "sim_clock": "perf", "sim_how": "read", "sim_probe_ref": "/x/probe.json", "sim_probe_sha256": "0" * 64}}}
     assert ss.cam_sim_t(row, "main") is None
     row["cams"]["main"]["sim_clock"] = cs.CLOCK_SIM
     assert ss.cam_sim_t(row, "main") == 5.0
@@ -617,9 +617,9 @@ def check_map_window_units() -> None:
             raise AssertionError(("a bad age was accepted", kw))
     # Amendment 5b: a declared sim-rate ceiling joins the max (None = no ceiling)
     rc = ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.0, rate_max_s=2.0)
-    assert rc["sim_how"] == "wide" and abs(rc["sim_unc_s"] - 2.0 * 0.02) < 1e-9 and rc["sim_rate_max_s"] == 2.0, rc
-    rl = ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.0, rate_max_s=0.1)  # below k: k still floors it
-    assert rl["sim_how"] == "read" and abs(rl["sim_unc_s"] - 0.01) < 1e-9, rl
+    assert rc["sim_how"] == "wide" and abs(rc["sim_unc_s"] - (2.0 * 0.02 + 2.0 * 0.4)) < 1e-9 and rc["sim_rate_max_s"] == 2.0, rc
+    rl = ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.0, rate_max_s=0.1)  # below k: k still floors it; + chord term 0.1 * 0.4 (N2)
+    assert rl["sim_how"] == "wide" and abs(rl["sim_unc_s"] - (0.01 + 0.1 * 0.4)) < 1e-9, rl
     for bad_rate in (0.0, -1.0, float("nan"), float("inf")):
         try:
             ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.0, rate_max_s=bad_rate)
@@ -655,6 +655,7 @@ def _ages_exist() -> bool:
 
 def _rate_exists() -> bool:
     return "--sim-rate-max" in Path(collect.__file__).read_text(encoding="utf-8")
+
 
 
 def _flag_args(state_age: float = 0.0, render_age: float = 0.0, rate_max: float = 1.1) -> list[str]:

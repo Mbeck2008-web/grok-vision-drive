@@ -125,7 +125,11 @@ def render_lines(r: dict, out: str) -> list[str]:
     ok = r["verdict"] == "PASS"
     lines = [f"masks: {r['mask_source']}"]
     dp = r["drawn_px"]
-    lines.append(f"K1 locked px V1/V2/V4 {dp['V1']} {dp['V2']} {dp['V4']} (locked frac {dp.get('locked_frac_mean')}): {dp['label']}")
+    k1 = dp.get("result")
+    if k1 == "PASS":
+        lines.append(f"K1 locked px V1/V2/V4 {dp['V1']} {dp['V2']} {dp['V4']} (locked frac {dp.get('locked_frac_mean')}): {dp['label']}")
+    else:  # a failing / unjudged K1 is named like every other unmet bar (Skeptic afbccad #3); no per-check PASS words next to it
+        lines.append(f"{'MISS' if k1 == 'FAIL' else k1} K1 locked px {{1,3,4}}: {k1} (locked frac {dp.get('locked_frac_mean')}; per-check detail in judge.json)")
     bars = {**{k: c for k, c in r["holes"].get("checks", {}).items()}, **{k: c for k, c in r["latency"].items() if isinstance(c, dict)}}
     met = 0
     for k, c in bars.items():

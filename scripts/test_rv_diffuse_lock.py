@@ -507,16 +507,30 @@ def l13_judge_cli_and_rules():
             rc_f = J.main(["--out", str(dirs["run"]), "--baseline", str(dirs["base"]), "--prefix", str(dirs["pre"]), "--old-p50", "1.0"])
         out_f = buf.getvalue()
         check("L13 CLI exit 1 on FAIL; no 'PASS' word anywhere in a FAIL run's output; MISS line present", rc_f == 1 and "PASS" not in out_f and "MISS W_p95" in out_f and "JUDGE FAIL" in out_f, out_f[-400:])
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc_n = J.main(["--out", str(dirs["run"]), "--baseline", str(dirs["base"]), "--old-p50", "1.0"])
-        out_n = buf.getvalue()
         (dirs["run"] / "report.json").write_text(json.dumps({**rep, "p95_s": 39.0}))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc_n = J.main(["--out", str(dirs["run"]), "--baseline", str(dirs["base"]), "--old-p50", "1.0"])
         out_n = buf.getvalue()
         check("L13 CLI exit 1 on NOT JUDGED (no prefix); no 'PASS' word in its output; NOT JUDGED line present", rc_n == 1 and "PASS" not in out_n and "NOT JUDGED HQ4'" in out_n and "JUDGE NOT JUDGED" in out_n, out_n[-400:])
+        # Skeptic afbccad #3: a FAIL whose only failing bar is K1 (or a single hole bar) must name that bar, never print PASS, and not count it as met
+        import copy
+
+        r_ok = J.judge(dirs["run"], dirs["base"], dirs["pre"], old_p50=1.0)
+        r_k1 = copy.deepcopy(r_ok)
+        r_k1["drawn_px"]["result"] = "FAIL"
+        r_k1["verdict"] = "FAIL"
+        lk1 = J.render_lines(r_k1, "x")
+        met_ok = sum(1 for c in list(r_ok["holes"]["checks"].values()) + [c for c in r_ok["latency"].values() if isinstance(c, dict)] if c.get("result") == "PASS")
+        check("L13b K1-only FAIL: a 'MISS K1' line is printed, no 'PASS' word, K1 not counted as met",
+              r_ok["verdict"] == "PASS" and any(x.startswith("MISS K1") for x in lk1) and "PASS" not in "\n".join(lk1) and f"bars met: {met_ok} " in "\n".join(lk1), "\n".join(lk1)[-500:])
+        r_h = copy.deepcopy(r_ok)
+        hk = sorted(k for k, c in r_h["holes"]["checks"].items() if c.get("result") == "PASS")[0]
+        r_h["holes"]["checks"][hk]["result"] = "FAIL"
+        r_h["holes"]["verdict"] = "FAIL"
+        r_h["verdict"] = "FAIL"
+        lh = J.render_lines(r_h, "x")
+        check(f"L13b single hole-bar FAIL ({hk}): 'MISS {hk}' printed, no 'PASS' word", any(x.startswith(f"MISS {hk}") for x in lh) and "PASS" not in "\n".join(lh), "\n".join(lh)[-500:])
         # the runner's judge printer is the same function
         lines = "\n".join(J.render_lines(J.judge(dirs["run"], dirs["base"], None, old_p50=1.0), "x"))
         check("L13 render_lines (also used by zeroshot --judge) has no PASS under NOT JUDGED", "PASS" not in lines)

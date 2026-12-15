@@ -193,7 +193,8 @@ def test_tracer_locked_layers_bit_exact_and_362_lock_conflict() -> None:
     assert drawn.mean() > 0.9 and (layer == 1)[drawn].mean() < 0.2      # L1: the mask mismatch (layer-VALID is small)
     m = _tiny(8)
     out = m.smooth(q["rv"], q["tri"], steps=1)                          # default, tri-state from layer (runner call)
-    locked = np.isin(layer, (1, 3, 4))
+    from gvd.rv_diffuse.data import LOCKED_LAYERS
+    locked = np.isin(layer, LOCKED_LAYERS)
     c = _changed(out, rv, locked)
     assert c == 0.0, f"default: {c:.4f} of locked (layer 1/3/4) px changed"
     holes = np.isin(layer, (0, 2))
@@ -221,7 +222,8 @@ def test_layer2_hole_fill_is_a_true_hole_and_model_may_replace_it() -> None:
     assert (q["tri"][layer == 2] == UNKNOWN).all(), "layer 2 (hole fill) must map to a hole state (UNKNOWN)"
     m = _tiny(9)
     out = m.smooth(q["rv"], q["tri"], steps=1)
-    locked = np.isin(layer, (1, 3, 4))
+    from gvd.rv_diffuse.data import LOCKED_LAYERS
+    locked = np.isin(layer, LOCKED_LAYERS)
     c = _changed(out, rv, locked)
     assert c == 0.0, f"default: {c:.4f} of locked (layer 1/3/4) px changed"
     l2 = layer == 2

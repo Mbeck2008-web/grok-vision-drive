@@ -390,6 +390,7 @@ class RVSmoother(nn.Module):
         strict=True (default): only UNKNOWN (true hole) px may differ from rv; VALID, MEMORY and sky are copied
         bit-exact. feather_px is legacy (it fed MEMORY px): with only holes editable it has no effect.
         strict=False: legacy low-band mode (VALID low band locked, MEMORY / UNKNOWN free)."""
+        self.last_smooth_status = None     # a call that raises leaves no stale status from the previous call
         out, status = self._smooth_with_status(rv, valid, steps, binary_mask=binary_mask, strict=strict,
                                                feather_px=feather_px, seed=seed, fallback=fallback,
                                                timeout_s=timeout_s, rss_limit_mb=rss_limit_mb)
@@ -407,13 +408,12 @@ class RVSmoother(nn.Module):
         return st
 
     def _smooth_with_status(self, rv, valid, steps, *, binary_mask, strict, feather_px, seed, fallback, timeout_s,
-                            rss_limit_mb, depth=None, bev=None):
-        geo = {"depth": depth, "bev": bev} if (depth is not None or bev is not None) else {}
+                            rss_limit_mb):
         rv = check_rv(rv)
         tri = tri_state(valid, rv.shape[:2], binary_mask)
         self.timesteps(steps)          # caller error (bad steps) raises; it is not a runtime failure to fall back from
         if not fallback:
-            res = self._smooth_checked(rv, tri, steps, strict, seed, **geo)
+            res = self._smooth_checked(rv, tri, steps, strict, seed)
             return res, self._note_status(None)
         t0 = time.perf_counter()
         if FB.rss_exceeded(rss_limit_mb):
@@ -421,7 +421,11 @@ class RVSmoother(nn.Module):
             FB.record("rss", d)
             return FB.unchanged(rv), self._note_status("rss", d)
         try:
-            res = self._smooth_checked(rv, tri, steps, strict, seed, **geo)
+            res = self._smooth_checked(rv, tri, steps, strict, seed)
+        except FB.InvalidOutput as e:
+            d = str(e)
+            FB.record("invalid_output", d)
+            return FB.unchanged(rv), self._note_status("invalid_output", d)
         except Exception as e:  # noqa: BLE001  (any model failure -> renderer's own rv)
             d = f"{type(e).__name__}: {e}"
             FB.record("exception", d)
@@ -444,6 +448,7 @@ class RVSmoother(nn.Module):
             out = self.generate(rv, tri, steps, self.seed if seed is None else seed)
         finally:
             self.train(was)
+        FB.check_output(out)           # NaN / inf / outside [0, 255] -> InvalidOutput -> fallback "invalid_output"
         if strict:
             out = keep_non_holes(out, rv, tri)
         else:

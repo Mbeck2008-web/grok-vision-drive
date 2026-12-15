@@ -33,6 +33,8 @@ from . import MEMORY, UNKNOWN, VALID
 PAIR_KEYS = ("rv", "valid", "target", "meta")
 OPTIONAL_KEYS = ("layer", "mem_valid")
 LAYER_OBSERVED, LAYER_MEMORY, LAYER_SKY = 1, 3, 4
+LOCKED_LAYERS = (LAYER_OBSERVED, LAYER_MEMORY, LAYER_SKY)   # bit-exact under the strict default (GVD 9:24 AM CT)
+HOLE_LAYERS = (0, 2)                                        # true holes; hole-region ACs are measured here
 
 
 def tri_from_pair(d: dict) -> np.ndarray:
@@ -123,6 +125,35 @@ def save_pair(path: str | Path, rv, valid, target, meta: dict) -> None:
     np.savez_compressed(path, rv=rv, valid=valid, target=target, meta=np.array(json.dumps(meta)))
 
 
+HOLDOUT_KEYS = ("holdout", "holdout_clips")
+
+
+def _norm_clip_id(c) -> str:
+    """Clip id for the holdout overlap check: strip, drop any dir prefix and a trailing .npz, lowercase.
+    Id check only: the same recording under a different name is not detectable."""
+    s = str(c).strip().replace("\\", "/")
+    s = s.rsplit("/", 1)[-1]
+    if s.lower().endswith(".npz"):
+        s = s[:-4]
+    return s.lower()
+
+
+def _holdout_ids(src: dict, data: dict) -> set[str]:
+    """Normalised holdout ids from every present holdout / holdout_clips list (top level and under "splits").
+    An empty list never hides a non-empty one. Only a list / tuple of str is accepted."""
+    ids: set[str] = set()
+    seen = []
+    for d in (src, data):
+        for k in HOLDOUT_KEYS:
+            if k in d and not any(d is sd and k == sk for sd, sk in seen):
+                seen.append((d, k))
+                v = d[k]
+                if not isinstance(v, (list, tuple)) or not all(isinstance(c, str) for c in v):
+                    raise ValueError(f"holdout list {k!r} must be a list of clip id strings, got {type(v).__name__}")
+                ids |= {_norm_clip_id(c) for c in v}
+    return ids
+
+
 def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | None]:
     """{"train": clips or None (= every non-val clip), "val": clips} from a frozen, pinned manifest.
 
@@ -145,9 +176,12 @@ def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | N
         raise ValueError(f"clips in both train and val: {sorted(train & val)}")
     # holdout overlap guard (ported from #362 d80568f, moved to #361 by GVD ownership ruling): compares clip ids only.
     # No holdout pair, frame or label content is ever opened; an empty or absent holdout list passes.
-    hold = src.get("holdout", data.get("holdout", data.get("holdout_clips")))
+    hold = _holdout_ids(src, data)
     if hold:
-        hold = {str(c) for c in hold}
+        if train is not None:                      # compare normalised ids (case, dir prefix, .npz)
+            val, train = {_norm_clip_id(c) for c in val}, {_norm_clip_id(c) for c in train}
+        else:
+            val = {_norm_clip_id(c) for c in val}
         if train is None:
             # val_clips form: train = every clip not in val, so a holdout id outside val would be read as train.
             bad = sorted(hold & val)

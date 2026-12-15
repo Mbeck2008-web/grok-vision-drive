@@ -30,8 +30,7 @@ sys.path.insert(0, str(ROOT))
 from gvd.rv_diffuse.fallback import DEFAULT_TIMEOUT_S as FB_DEFAULT  # noqa: E402
 
 DEFAULT_PAIRS = "/workspace/gvd-data/rv_diffuse/zeroshot/val_snapshot/val"
-LOCKED_LAYERS = (1, 3, 4)
-HOLE_LAYERS = (0, 2)
+from gvd.rv_diffuse.data import HOLE_LAYERS, LOCKED_LAYERS  # noqa: E402  (one definition, data.py)
 
 
 def build(backbone: str, seed: int = 5):

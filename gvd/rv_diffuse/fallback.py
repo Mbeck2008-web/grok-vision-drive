@@ -39,7 +39,7 @@ TIMEOUT_FACTOR = 2.0          # ruling: default timeout = 2x the p50 budget
 DEFAULT_TIMEOUT_S = TIMEOUT_FACTOR * P50_BUDGET_S
 DEFAULT_RSS_LIMIT_MB = 3072.0  # AC8: inference process <= 3 GB
 
-REASONS = ("exception", "timeout", "rss")
+REASONS = ("exception", "timeout", "rss", "invalid_output")
 _COUNTS = {k: 0 for k in REASONS}
 _LOGGED: set[str] = set()
 
@@ -100,3 +100,20 @@ def make_status(reason: str | None, error: str | None = None) -> dict:
 
 def new_object_stats() -> dict[str, int]:
     return {"applied": 0, **{k: 0 for k in REASONS}, "fallbacks": 0, "calls": 0}
+
+
+class InvalidOutput(ValueError):
+    """The model returned a non-finite value or a value outside [0, 255] (e.g. the fp16 all-black / NaN failure)."""
+
+
+OUTPUT_LO, OUTPUT_HI, OUTPUT_TOL = 0.0, 255.0, 1e-3
+
+
+def check_output(out) -> None:
+    """Raise InvalidOutput if the raw model output is not finite or lies outside [0, 255] (small fp tolerance)."""
+    a = np.asarray(out, dtype=np.float64)
+    if not np.isfinite(a).all():
+        raise InvalidOutput(f"model output has {int((~np.isfinite(a)).sum())} non-finite values")
+    lo, hi = float(a.min()), float(a.max())
+    if lo < OUTPUT_LO - OUTPUT_TOL or hi > OUTPUT_HI + OUTPUT_TOL:
+        raise InvalidOutput(f"model output range [{lo:.3f}, {hi:.3f}] outside [0, 255]")

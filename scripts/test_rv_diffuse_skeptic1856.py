@@ -210,7 +210,7 @@ def test_locked_layers_defined_once() -> None:
     import rv_diffuse_guard_eval as E
     assert E.LOCKED_LAYERS is data.LOCKED_LAYERS or tuple(E.LOCKED_LAYERS) == tuple(data.LOCKED_LAYERS)
     src = (ROOT / "gvd" / "rv_diffuse" / "data.py").read_text()
-    assert "LAYER_OBSERVED, LAYER_MEMORY, LAYER_SKY = 1, 3, 4" not in src
+    assert "LOCKED_LAYERS = (LAYER_OBSERVED, LAYER_MEMORY, LAYER_SKY)" in src
     sig = inspect.signature(data.tri_from_masks).parameters
     assert "sky" in sig
 

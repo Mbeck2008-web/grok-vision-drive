@@ -113,3 +113,66 @@ survivor argued in a file).
   render_splats path) is unchanged. GVD to rule whether the far path gets its own change; until then a winner here does NOT fix that still.
 - Edge-B scope: appended memory / fill points (bev_densify) have no source grid, so B never shrinks them; A' does cap them when off-ground.
 
+
+
+## Amendment 2 (amend2, before measurement; Breaker swarm-4, 2026-12-15 ~13:25 CT)
+No candidate has been measured. Where this amendment and sections 0-8 or amendment 1 disagree, THIS amendment wins.
+Sources: spec 11:18 + 11:50 amendments; GVD room rulings 12:31 (relayed by the parent); Skeptic static findings on 222bf87 (F2, F3, F4, F5, F6).
+Note: /workspace/shared-cache/handoffs/rv_smear_fix_spec.md on the box ends at the 11:50 amendment (mtime 11:48:36 CT); no later text is in that
+file, so the 12:31 rulings are taken from the relay.
+
+### A2.1 Baseline (F4)
+- Scored baseline SHA = **62363f0** (spec 11:18). The branch base stays 7b5dc35 (spec: "62363f0 or newer").
+- Fact: 62363f0..7b5dc35 includes the #369 L5 depth-tie draw-order fix (30334c5), which can change rendered pixels where appended memory/fill
+  points tie a camera point in depth. On the scored layer1 path, Redesigner's renders (read-only,
+  /workspace/swarm/swarm-3/smearscore-evidence/base_{62363f0,7b5dc35}_layer1/) are identical so far: pillarL 17/17 frames rgb_px_diff 0 and
+  obs_px_diff 0; main 31/42 frames done at 13:23 CT, all 0. The remaining 11 main frames are checked before scoring and reported in the handoff.
+- 7b5dc35 flags-off is NOT a scored row (the spec does not define one). Dropped.
+
+### A2.2 Pixel sets (F2; GVD 12:31)
+- **PRIMARY, gated: S = G = GT-valid only** at the held-out view: recorded depth finite, 0.5 m <= d <= camera far cap, sem != SKY, not ego body.
+  Any pixel of S the render leaves empty is scored as black.
+- **Secondary, reported, NOT gated: G intersect baseline-observed**, baseline = 62363f0 render of the same path.
+- Frozen files: the harness's G masks, gvd/rv-smear-score @ f5b852b, docs/specs/rv_smear_score/frozen/G_<cam>_t<tick>.png (59 files,
+  pillarL 17 + main 42), listed with per-file sha256 in frozen_manifest.json (sha256 of the manifest
+  7c7b73c75e590cfa27795fa460e35a934ce0e73df87bad45baa71174a5f7bacc). sha256 over the sorted "sha256sum G_*.png" listing:
+  **2cfcbd703805c952ac9ac06523b99716467de51bb63ce7945a18ab19c3c7cb75**. G comes from GT depth/sem only, so it does not depend on any render.
+  The harness checks this manifest and exits 2 on tamper. The files are not copied into this branch (disk ~100% full).
+- Secondary BO masks: the harness froze BO_layer1 from the 7b5dc35 render. If 62363f0 and 7b5dc35 observed masks are identical on every frame
+  (pillarL already 17/17), BO_layer1 is also the 62363f0 set; otherwise the secondary row is reported as "BO from 7b5dc35" and labelled so.
+
+### A2.3 Metric (F3)
+Spec 11:18 verbatim: "AC2 (smear, mechanism-free): edge-error = mean |Sobel(render) - Sobel(GT)| on the frozen set, plus a block-boundary
+artifact score (8x8 grid-aligned gradient excess). Both are scored identically for A, B and C."
+Winner rule verbatim: "a candidate is eligible only if AC2 edge-error improves >=20% vs baseline (CI excludes 0), ..." and "Among eligible
+candidates, the best AC2 wins."
+- Narrowest literal reading adopted: the spec gives no weights and no block-score formula, and its eligibility and ranking sentences name
+  edge-error. So **AC2 for eligibility and ranking = Sobel edge-error** (definition in section 4), and the **block-boundary score is reported for
+  every candidate, not deciding**. Block score formula (frozen here): gray BT.601 float64; boundary pairs = horizontally/vertically adjacent pixel
+  pairs crossing a column/row that is a multiple of 8, both in S; interior pairs = adjacent pairs not crossing such a line, both in S;
+  block8 = mean |dI| over boundary pairs - mean |dI| over interior pairs, render minus GT. Lower = less block artifact.
+- AMBIGUITY (flagged): if GVD meant a weighted sum, the weights are not written anywhere; none is invented here.
+- AC1 SSIM, AC3 hole: as in section 4, on the primary S. Hole = share of G left empty by layer 1.
+
+### A2.4 Frames, CI, minimum n
+Unchanged from section 5: every 5th tick, pillarL 17 + main 42; paired circular moving-block bootstrap, 3.0 s blocks, B=2000, seed 20261215;
+NOT JUDGED unless pooled effective blocks >= 10 and >= 15 pillarL and >= 35 main frames with non-empty S.
+
+### A2.5 Winner and tie rule (F6)
+Spec 11:18 verbatim: "Winner rule: a candidate is eligible only if AC2 edge-error improves >=20% vs baseline (CI excludes 0), AC1 is not worse
+(CI lower bound >= -0.01), hole % rises by at most 1 pt, and latency is <=1.5 s. Among eligible candidates, the best AC2 wins. If CIs overlap,
+the simpler one wins (A < B < C). No eligible candidate means no winner, and we report that."
+Spec 11:50 verbatim: "Simplicity order is A' < B < B+A' < C."
+- Operational reading of the tie (F6 chain case): among eligible candidates, take the one with the lowest E; the winner is the simplest eligible
+  candidate whose paired CI of (E_cand - E_best) includes 0. Decided on the primary row only.
+
+### A2.6 Paths (GVD 12:31)
+Both paths are scored, each against its own 62363f0 baseline:
+- **layer1** (scored render): held-out cam skipped at gather, bev_densify on, BEV memory warmed with the 3 earlier ticks, layer 1 only.
+- **far** (Michael's t160 still): --far-at-cap, full layer stack, 12-tick warm-up, bev_densify off (harness preset).
+Far-at-cap scoring waits for Redesigner's far baseline: **PENDING**.
+
+### A2.7 Harness (F5)
+Scorer = Redesigner's branch **gvd/rv-smear-score @ f5b852b** (read-only; handoff /workspace/shared-cache/handoffs/rv_smear_score_a6802eb.md).
+Scripts: scripts/rv_smear_render.py (render), scripts/rv_smear_score.py (score / compare), scripts/rv_smear_report.py. No scorer is written on
+this branch. The NOT JUDGED rule is enforced by that harness (exit 3).

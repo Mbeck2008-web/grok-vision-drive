@@ -6,6 +6,7 @@ property block skips visibly without it, every hand-written example check still 
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import shutil
@@ -1269,6 +1270,170 @@ def check_preview_render_path() -> None:
     print("check_preview_render_path OK")
 
 
+# ---------------------------------------------------------------- speedups must be byte-identical to c0f7f8b
+# _reference_build_bev is rv_bev_densify.build_bev as of c0f7f8b (np.unique + a separate (z, cell) lexsort), copied verbatim with DZ. prefixes.
+def _reference_build_bev(pts, cols, labels, source, *, ground_ids, dynamic_ids, cell_m: float = DZ.BEV_CELL_M) -> DZ.BevGrid:
+    """Bin camera (source >= 0) and memory (source == SRC_MEMORY) points into the BEV."""
+    if not (isinstance(cell_m, (int, float)) and math.isfinite(cell_m) and cell_m >= DZ.BEV_MIN_CELL_M):
+        raise ValueError(f"cell_m must be finite and >= {DZ.BEV_MIN_CELL_M}, got {cell_m!r}")
+    p, c, lab, src = DZ._validate(pts, cols, labels, source)
+    n = p.shape[0]
+    with np.errstate(invalid="ignore"):
+        ok = np.all(np.isfinite(p), axis=1) & (np.abs(p[:, 0]) <= DZ.BEV_MAX_ABS_M) & (np.abs(p[:, 1]) <= DZ.BEV_MAX_ABS_M)
+    oi = np.nonzero(ok)[0]
+    if oi.size == 0:
+        return DZ._empty_grid(cell_m, n)
+    point_cell = np.full(n, -1, np.int64)
+    ix = np.floor(p[oi, 0] / cell_m).astype(np.int64)
+    iy = np.floor(p[oi, 1] / cell_m).astype(np.int64)
+    keys, inv = np.unique(DZ.cell_keys(ix, iy), return_inverse=True)
+    inv = inv.reshape(-1)
+    point_cell[oi] = inv
+    m = keys.size
+    cam = src[oi] >= 0
+    ci, cinv = oi[cam], inv[cam]
+    n_cam = np.bincount(cinv, minlength=m).astype(np.int64)
+    n_mem = np.bincount(inv[~cam], minlength=m).astype(np.int64)
+    z_ground = np.full(m, np.nan)
+    z_min = np.full(m, np.nan)
+    z_max = np.full(m, np.nan)
+    rgb = np.zeros((m, 3), np.uint8)
+    cam_mask = np.zeros(m, np.int64)
+    if ci.size:
+        z = p[ci, 2]
+        o = np.lexsort((z, cinv))
+        zs, gs = z[o], cinv[o]
+        starts = np.nonzero(np.r_[True, gs[1:] != gs[:-1]])[0]
+        cnt = np.diff(np.append(starts, gs.size))
+        g = gs[starts]
+        z_min[g] = zs[starts]
+        z_max[g] = zs[starts + cnt - 1]
+        z_ground[g] = zs[starts + (cnt - 1) // 2]
+        sums = np.stack([np.bincount(cinv, weights=c[ci, k].astype(np.float64), minlength=m) for k in range(3)], axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean = np.where((n_cam > 0)[:, None], sums / np.maximum(n_cam, 1)[:, None], 0.0)  # memory-only cell: rgb 0
+        rgb = np.clip(np.rint(mean), 0, 255).astype(np.uint8)
+        bits = np.left_shift(np.int64(1), src[ci][o]).astype(np.int64)
+        cam_mask[g] = np.bitwise_or.reduceat(bits, starts)
+    cam_count = np.zeros(m, np.int64)
+    for b in range(63):
+        cam_count += (cam_mask >> b) & 1
+    dyn_pt = np.isin(lab[ci], np.asarray(sorted(dynamic_ids), np.int64))
+    gnd_pt = np.isin(lab[ci], np.asarray(sorted(ground_ids), np.int64))
+    dynamic = np.bincount(cinv[dyn_pt], minlength=m) > 0
+    all_ground = np.bincount(cinv[gnd_pt], minlength=m) == n_cam
+    seen = n_cam > 0
+    with np.errstate(invalid="ignore"):
+        flat = (z_max - z_min) <= DZ.GROUND_FLAT_TOL_M
+    ground = seen & all_ground & ~dynamic & flat
+    label = DZ._group_mode(cinv, lab[ci], m)
+    hidden = ~seen & (n_mem > 0)
+    return DZ.BevGrid(float(cell_m), keys, z_ground, z_min, z_max, rgb, label, n_cam, cam_mask, cam_count, seen, hidden,
+                   dynamic, ground, point_cell)
+
+
+def _grid_bytes(g):
+    out = []
+    for f in dataclasses.fields(g):
+        v = getattr(g, f.name)
+        out.append((f.name, v.dtype.str, v.shape, v.tobytes()) if isinstance(v, np.ndarray) else (f.name, v))
+    return out
+
+
+def _speed_cloud(rng, n, span, zlevels, mem_frac):
+    """Ties everywhere: coordinates drawn from a few levels so equal (cell, z), (x, y) pairs and exact duplicates are common."""
+    x = rng.integers(-span, span + 1, n) * 0.1 + rng.choice([0.0, 0.05], n)
+    y = rng.integers(-span, span + 1, n) * 0.1 + rng.choice([0.0, 0.05], n)
+    z = rng.integers(-zlevels, zlevels + 1, n) * 0.1 + rng.choice([0.0, -0.0, 0.07], n)
+    p = np.stack([x, y, z], axis=1).astype(np.float64)
+    if n:
+        k = rng.integers(0, n, max(n // 10, 1))
+        p[k] = p[rng.integers(0, n, k.size)]  # exact duplicate points
+        bad = rng.integers(0, n, max(n // 25, 1))
+        p[bad[: bad.size // 2], 0] = np.nan
+        p[bad[bad.size // 2:], 1] = np.inf
+        p[rng.integers(0, n, max(n // 30, 1)), 0] = 2.0e8  # outside the BEV
+    c = rng.integers(0, 256, (n, 3)).astype(np.uint8)
+    lab = rng.choice([ASPHALT, GRASS, WALL, CAR], n).astype(np.int32)
+    src = rng.integers(0, 5, n).astype(np.int8)
+    src[rng.random(n) < mem_frac] = DZ.SRC_MEMORY
+    return p, c, lab, src
+
+
+def check_world_cache_byte_identical() -> None:
+    """world_of: one to_world per (tick, point values); identical output to recomputing; never stale after an in-place edit or a new tick."""
+    import rv_far_preview as P
+
+    class Stub:
+        calls = 0
+        ref = np.array([1.0, -2.0, 0.5])
+        rot = [np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]), np.eye(3)]
+        pos = [np.array([3.0, 4.0, 0.0]), np.array([-1.0, 0.0, 2.0])]
+        to_world = P.Clip.to_world
+
+    def counting(self, pts, i):
+        Stub.calls += 1
+        return P.Clip.to_world(self, pts, i)
+    Stub.to_world = counting
+    clip = Stub()
+    rng = np.random.default_rng(5)
+    pts = rng.normal(size=(50, 3)) * 20
+    w1 = P.world_of(clip, pts, 0)
+    w2 = P.world_of(clip, pts, 0)
+    assert Stub.calls == 1 and w1 is w2, "second call for the same tick / values must hit the cache"
+    assert w1.tobytes() == P.Clip.to_world(clip, pts, 0).tobytes()
+    Stub.calls = 0
+    P.world_of(clip, pts, 1)
+    assert Stub.calls == 1, "a different tick must recompute"
+    pts2 = pts.copy()
+    w3 = P.world_of(clip, pts2, 1)
+    assert Stub.calls == 1 and w3.tobytes() == P.Clip.to_world(clip, pts2, 1).tobytes(), "equal values hit"
+    pts2[3, 1] += 1e-9
+    w4 = P.world_of(clip, pts2, 1)
+    assert Stub.calls == 2 and w4.tobytes() == P.Clip.to_world(clip, pts2, 1).tobytes(), "an in-place edit must recompute"
+    assert w4.tobytes() != w3.tobytes()
+    # edit the very array that was cached (the cache must hold a private copy, not the caller's array)
+    Stub.calls = 0
+    pts3 = pts.copy()
+    w5 = P.world_of(clip, pts3, 0)
+    pts3[0, 0] += 1.0
+    w6 = P.world_of(clip, pts3, 0)
+    assert Stub.calls == 2, Stub.calls
+    assert w6.tobytes() == P.Clip.to_world(clip, pts3, 0).tobytes() and w6.tobytes() != w5.tobytes(), "edit of the cached array must not hit"
+    print("check_world_cache_byte_identical OK")
+
+
+def check_speedups_byte_identical() -> None:
+    """build_bev and the ingest voxel order == the c0f7f8b implementations, byte for byte, on tie-heavy random clouds."""
+    rng = np.random.default_rng(11)
+    ground, dynamic = {ASPHALT}, set(DYN)
+    for trial in range(60):
+        n = int(rng.choice([0, 1, 2, 7, 60, 400, 3000]))
+        p, c, lab, src = _speed_cloud(rng, n, int(rng.choice([1, 3, 12])), int(rng.choice([0, 1, 4])), float(rng.choice([0.0, 0.3])))
+        a = DZ.build_bev(p, c, lab, src, ground_ids=ground, dynamic_ids=dynamic)
+        b = _reference_build_bev(p, c, lab, src, ground_ids=ground, dynamic_ids=dynamic)
+        assert _grid_bytes(a) == _grid_bytes(b), ("build_bev differs", trial, n)
+        ok = np.all(np.isfinite(p), axis=1) & (np.abs(p[:, 0]) <= DZ.BEV_MAX_ABS_M) & (np.abs(p[:, 1]) <= DZ.BEV_MAX_ABS_M)
+        q = p[ok]
+        if q.shape[0]:
+            ck = DZ.cell_keys(np.floor(q[:, 0] / 0.2).astype(np.int64), np.floor(q[:, 1] / 0.2).astype(np.int64))
+            iz = np.clip(np.floor(q[:, 2] / DZ.MEM_Z_BIN_M), -DZ._MEM_IZ_LIM, DZ._MEM_IZ_LIM).astype(np.int64)
+            assert np.array_equal(DZ._voxel_point_order(q, iz, ck), np.lexsort((q[:, 1], q[:, 0], q[:, 2], iz, ck))), ("order", trial)
+    # exact tie cases, smallest sizes (the early return for < 2 points must not skip a 2-point tie): same cell, same z, only x / y differ
+    def order5(q):
+        ck = DZ.cell_keys(np.floor(q[:, 0] / 0.2).astype(np.int64), np.floor(q[:, 1] / 0.2).astype(np.int64))
+        iz = np.clip(np.floor(q[:, 2] / DZ.MEM_Z_BIN_M), -DZ._MEM_IZ_LIM, DZ._MEM_IZ_LIM).astype(np.int64)
+        return DZ._voxel_point_order(q, iz, ck), np.lexsort((q[:, 1], q[:, 0], q[:, 2], iz, ck))
+    for q, want in (([[0.15, 0.05, 0.3], [0.05, 0.15, 0.3]], [1, 0]),                      # x decides
+                    ([[0.05, 0.15, 0.3], [0.05, 0.05, 0.3]], [1, 0]),                      # x equal, y decides
+                    ([[0.05, 0.05, 0.3], [0.05, 0.05, 0.3]], [0, 1]),                      # full tie keeps input order
+                    ([[0.15, 0.05, 0.3], [0.05, 0.15, 0.3], [0.1, 0.1, 0.3]], [1, 2, 0]),  # three tied points
+                    ([[0.1, 0.1, 0.3], [0.0, 0.1, 0.3], [0.1, 0.0, 0.3]], [1, 2, 0])):
+        got, ref = order5(np.array(q, np.float64))
+        assert got.tolist() == ref.tolist() == want, (q, got.tolist(), ref.tolist(), want)
+    print("check_speedups_byte_identical OK")
+
+
 # ---------------------------------------------------------------- incremental ingest == full lexsort (GVD 11:19)
 def _reference_ingest(m, pts, cols, labels, source, t, *, dynamic_ids, held_out_source=None):
     """BevMemory.ingest as of 62363f0: the merge step is a full lexsort over (seq, t, iz, ck) of store + new voxels."""
@@ -1802,10 +1967,31 @@ if given is not None:
             assert not changed.any(), ("camera pixel overwritten by a point not strictly nearer", far, delta, int(changed.sum()))
         assert np.all(drawn.depth_m[changed] < cam_only.depth_m[changed]), "overdraw only by strictly nearer depth"
 
+    @PSET
+    @given(seed=st.integers(0, 2**31 - 1), n=st.sampled_from([0, 1, 2, 5, 40, 300, 2000]), span=st.sampled_from([1, 3, 12]),
+           zl=st.sampled_from([0, 1, 4]))
+    def prop_voxel_order_equals_5key_lexsort(seed, n, span, zl):
+        """The cheaper ingest order == np.lexsort((y, x, z, iz, ck)) (the c0f7f8b one) on tie-heavy clouds (equal z, equal x/y, -0.0,
+        exact duplicates); and ingest of such a cloud equals the reference ingest byte for byte."""
+        rng = np.random.default_rng(seed)
+        p, c, lab, src = _speed_cloud(rng, n, span, zl, 0.0)
+        src = np.where(src < 0, 0, src).astype(np.int8)
+        ok = np.all(np.isfinite(p), axis=1) & (np.abs(p[:, 0]) <= DZ.BEV_MAX_ABS_M) & (np.abs(p[:, 1]) <= DZ.BEV_MAX_ABS_M)
+        q = p[ok]
+        if q.shape[0]:
+            ck = DZ.cell_keys(np.floor(q[:, 0] / 0.2).astype(np.int64), np.floor(q[:, 1] / 0.2).astype(np.int64))
+            iz = np.clip(np.floor(q[:, 2] / DZ.MEM_Z_BIN_M), -DZ._MEM_IZ_LIM, DZ._MEM_IZ_LIM).astype(np.int64)
+            assert np.array_equal(DZ._voxel_point_order(q, iz, ck), np.lexsort((q[:, 1], q[:, 0], q[:, 2], iz, ck)))
+        a, b = DZ.BevMemory(), DZ.BevMemory()
+        for t in (0.0, 1.0):
+            a.ingest(p, c, lab, src, t, dynamic_ids=DYN)
+            _reference_ingest(b, p, c, lab, src, t, dynamic_ids=DYN)
+            assert _state(a) == _state(b)
+
     PROPS = [prop_permutation_invariant, prop_fill_contract, prop_held_out_invariant, prop_nonfinite_is_inert,
              prop_memory_contract, prop_held_out_memory_isolation, prop_memory_deterministic,
              prop_splats_never_overdraw_camera_pixels, prop_agreement_permutation_invariant, prop_incremental_ingest_equals_full_lexsort,
-             prop_preview_depth_tie_keeps_camera_pixel]
+             prop_preview_depth_tie_keeps_camera_pixel, prop_voxel_order_equals_5key_lexsort]
 else:
     PROPS = []
 
@@ -1825,7 +2011,7 @@ CHECKS = [check_tags_and_cam_count, check_small_holes_filled_edges_not_grown, ch
           check_key_codec, check_in_sorted_and_mode, check_cell_stats_exact, check_fill_rules_exact, check_cap_edge_direction,
           check_agreement_reference, check_memory_input, check_more_guards, check_bevmemory_ingest_api,
           check_memory_fill_basic, check_memory_precedence_and_age, check_memory_dynamic_rule, check_agreement_tie_order,
-          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli, check_memory_exact, check_incremental_matches_reference, check_cli_bev_memory_flags, check_depth_tie_preview]
+          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli, check_memory_exact, check_incremental_matches_reference, check_speedups_byte_identical, check_world_cache_byte_identical, check_cli_bev_memory_flags, check_depth_tie_preview]
 
 
 def main() -> None:

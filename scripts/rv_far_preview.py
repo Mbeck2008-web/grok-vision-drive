@@ -519,6 +519,18 @@ def bev_ids(clip: Clip) -> tuple[set, set]:
     return ground, dynamic
 
 
+def world_of(clip: Clip, pts: np.ndarray, i: int) -> np.ndarray:
+    """clip.to_world(pts, i), computed once per (tick, point values): the same tick's densify and BEV-memory ingest share it.
+    A hit needs the very same values (np.array_equal against a private copy), so an array edited in place or a different cloud never
+    returns a stale result; the arithmetic is the unchanged clip.to_world, so the output is byte-identical to recomputing."""
+    c = getattr(clip, "_world_cache", None)
+    if c is not None and c[0] == i and c[1].shape == pts.shape and np.array_equal(c[1], pts):
+        return c[2]
+    w = clip.to_world(pts, i)
+    clip._world_cache = (i, np.array(pts, copy=True), w)
+    return w
+
+
 def bev_ingest(clip: Clip, i: int, cloud: F.MergedCloud) -> None:
     """Remember this tick's camera points (static only) in the BEV memory; the held-out cam is already absent from the cloud."""
     if clip.bev_memory is None:
@@ -527,7 +539,7 @@ def bev_ingest(clip: Clip, i: int, cloud: F.MergedCloud) -> None:
         return
     _g, dynamic = bev_ids(clip)
     ho = None if clip.held_out is None else RIG.index(clip.held_out)
-    clip.bev_memory.ingest(clip.to_world(cloud.pts, i), cloud.cols, cloud.labels, cloud.cam_index, float(clip.t[i]),
+    clip.bev_memory.ingest(world_of(clip, cloud.pts, i), cloud.cols, cloud.labels, cloud.cam_index, float(clip.t[i]),
                            dynamic_ids=dynamic, held_out_source=ho)
 
 
@@ -542,7 +554,7 @@ def bev_densify_cloud(clip: Clip, i: int, cloud: F.MergedCloud, nbr: np.ndarray 
     if clip.bev_memory is None:
         clip.bev_memory = DZ.BevMemory()
     ho = None if clip.held_out is None else RIG.index(clip.held_out)
-    world = clip.to_world(cloud.pts, i) if cloud.pts.shape[0] else cloud.pts
+    world = world_of(clip, cloud.pts, i) if cloud.pts.shape[0] else cloud.pts
     res = DZ.densify(world, cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, ground_ids=ground, dynamic_ids=dynamic,
                      memory=clip.bev_memory, t_now=float(clip.t[i]), held_out_source=ho, agreement=False)
     new_w = np.concatenate([res.mem_pts, res.fill_pts])

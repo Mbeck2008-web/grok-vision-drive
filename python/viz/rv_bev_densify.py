@@ -57,6 +57,25 @@ def _in_sorted(sorted_keys: np.ndarray, q: np.ndarray) -> np.ndarray:
     return sorted_keys[pos] == q
 
 
+def _voxel_point_order(pk: np.ndarray, iz: np.ndarray, ck: np.ndarray) -> np.ndarray:
+    """Same permutation as np.lexsort((y, x, z, iz, ck)) (stable; keys least significant first), cheaper: sort on (ck, iz, z) only and
+    re-sort by (x, y) just the runs of points whose (ck, iz, z) are all equal (the only places the last two keys can matter)."""
+    z = pk[:, 2]
+    o = np.lexsort((z, iz, ck))
+    if o.size < 2:
+        return o
+    gk, gz, zz = ck[o], iz[o], z[o]
+    same = (gk[1:] == gk[:-1]) & (gz[1:] == gz[:-1]) & (zz[1:] == zz[:-1])
+    if not same.any():
+        return o
+    rid = np.cumsum(np.r_[True, ~same]) - 1
+    idx = np.nonzero(np.bincount(rid)[rid] > 1)[0]
+    sub = o[idx]
+    o = o.copy()
+    o[idx] = sub[np.lexsort((pk[sub, 1], pk[sub, 0], rid[idx]))]  # stable: full ties keep their input order, as in the 5-key sort
+    return o
+
+
 def _group_mode(g: np.ndarray, v: np.ndarray, n: int) -> np.ndarray:
     """Most common value of v per group id g in [0, n); ties -> smallest value; empty group -> -1."""
     out = np.full(n, -1, np.int32)
@@ -356,7 +375,7 @@ class BevMemory:
         ki, ck = ki[use], ck[use]
         if ki.size:
             iz = np.clip(np.floor(p[ki, 2] / MEM_Z_BIN_M), -_MEM_IZ_LIM, _MEM_IZ_LIM).astype(np.int64)
-            o = np.lexsort((p[ki, 1], p[ki, 0], p[ki, 2], iz, ck))  # total order on the voxel group, then on the point
+            o = _voxel_point_order(p[ki], iz, ck)  # == lexsort((y, x, z, iz, ck)): voxel group, then a total order on the point
             gk, gz = ck[o], iz[o]
             first = np.r_[True, (gk[1:] != gk[:-1]) | (gz[1:] != gz[:-1])]
             starts = np.nonzero(first)[0]

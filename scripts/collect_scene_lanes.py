@@ -669,6 +669,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--step-fps", type=int, default=60, help="--stepped: set_deterministic fps; steps per tick = 0.1 s x fps (60 -> 6).")
     parser.add_argument("--stepped-max-reads", type=int, default=6, help="--stepped: cap on camera reads per tick; a camera still changing is flagged unsettled.")
     parser.add_argument("--stepped-gap-s", type=float, default=0.1, help="--stepped: wall seconds between settle re-reads (shared-memory re-reads need real time to change).")
+    parser.add_argument(
+        "--sim-stamp",
+        choices=("on", "off"),
+        default="off",
+        help=(
+            "on: stamp every camera read in the pose's clock (State.time = ego.sim_t): cams.<id>.sim_lo/sim_est/sim_hi/"
+            "sim_how/sim_clock, mapped from its perf read window through the ego polls around it, and ego.sim_pc "
+            "(python/data/sim_stamp.py). Wall fields unchanged. off (default): the recording is byte-identical."
+        ),
+    )
     return parser
 
 
@@ -2237,6 +2247,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         # Phase-scheduled capture (raw_frames.CameraSchedule). Reset on
         # respawn and level load; the first tick after is the new anchor.
         cam_sched = CameraSchedule(cam_rates)
+        # --sim-stamp (default off): camera reads stamped on the pose clock (python/data/sim_stamp.py).
+        sim_stamper = None
+        if str(getattr(args, "sim_stamp", "off")) == "on":
+            from python.data.sim_stamp import SimStamper
+
+            sim_stamper = SimStamper()
+            print("collect sim_stamp on (cams.<id>.sim_* on State.time via ego polls)", flush=True)
         # Training-only depth/sem drop to every other frame per camera while the
         # loop runs behind the 10 Hz plan; colour frames are never thinned.
         gt_gate = TrainGtGate(1.0 / COLLECT_HZ, thin=str(getattr(args, "gt_thin", "auto")) != "off")
@@ -3300,6 +3317,10 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                 pipelined=ctl_pipelined,
             )
             ego_pc1 = time.perf_counter()
+            sim_pc = None
+            if sim_stamper is not None:
+                # Every camera read of this tick (written or not) gets its sim stamp; the same dicts feed due_stamps.
+                sim_pc = sim_stamper.tick(stamps if isinstance(stamps, dict) else {}, ego_pc0, ego_pc1, sample.get("sim_t"))
             if want_probe:
                 run.ctl_reads["probes"] += 1
                 run.ctl_reads["probe_null"] += probe_reply is None
@@ -3993,6 +4014,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     "sim_t": sample.get("sim_t"),
                     **({"pc_before": round(ego_pc0, 6), "pc_after": round(ego_pc1, 6)}
                        if _CAPTURE_BRACKET["on"] else {}),
+                    **({"sim_pc": sim_pc} if sim_stamper is not None else {}),
                 },
                 wheel={
                     "steer": sample.get("steer"),

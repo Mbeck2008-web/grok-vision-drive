@@ -29,23 +29,39 @@ from . import MEMORY, UNKNOWN, VALID
 
 PAIR_KEYS = ("rv", "valid", "target", "meta")
 OPTIONAL_KEYS = ("layer", "mem_valid")
-LAYER_OBSERVED, LAYER_HOLE_FILL, LAYER_MEMORY, LAYER_SKY = 1, 2, 3, 4
+LAYER_OBSERVED, LAYER_MEMORY, LAYER_SKY = 1, 3, 4
 
 
 def tri_from_pair(d: dict) -> np.ndarray:
     """Tri-state mask (0 UNKNOWN / 1 MEMORY / 2 VALID) for a pair: from layer if present, else valid.
 
-    Sky (layer 4) and hole fills (layer 2) are MEMORY: the renderer drew them (pair valid > 0 on the clip015 val
-    pairs: layer 2 100 %, layer 4 99.9 %), so they are not true holes and the strict default keeps them bit-exact
-    (GVD 2026-12-15: diffusion only touches true holes). This makes tri != UNKNOWN cover the drawn mask that
-    Historian's #362 call-site lock holds (lock.py, valid > 0), so the two compose without conflict."""
+    Sky (layer 4) is MEMORY: the renderer drew it, so it is not a true hole and the strict default keeps it
+    bit-exact (GVD 2026-12-15: diffusion only touches true holes). Locked: layers 1, 3, 4. Holes: layers 0
+    (unfilled) and 2 (renderer hole fill, invented by classic inpaint; GVD ruling 9:24 AM CT), plus 5 (shadow).
+    Hole-region ACs are measured on layers 0+2."""
     layer = d.get("layer")
     if layer is not None:
         tri = np.full(layer.shape, UNKNOWN, np.uint8)
-        tri[(layer == LAYER_MEMORY) | (layer == LAYER_SKY) | (layer == LAYER_HOLE_FILL)] = MEMORY
+        tri[(layer == LAYER_MEMORY) | (layer == LAYER_SKY)] = MEMORY
         tri[layer == LAYER_OBSERVED] = VALID
         return tri
     return np.asarray(d["valid"], np.uint8)
+
+
+def tri_from_masks(observed: np.ndarray, memory: np.ndarray | None = None, sky: np.ndarray | None = None) -> np.ndarray:
+    """Tri-state mask from boolean layer masks (the hook path, cf. hook.tri_from_masks on gvd/rv-diff-hook):
+    observed -> VALID, memory and sky -> MEMORY (both locked by the strict default), everything else UNKNOWN.
+    Pass sky: without it sky stays UNKNOWN and the model may repaint it. Same result as tri_from_pair on layer codes."""
+    observed = np.asarray(observed, bool)
+    tri = np.full(observed.shape, UNKNOWN, np.uint8)
+    for m in (memory, sky):
+        if m is not None:
+            m = np.asarray(m, bool)
+            if m.shape != observed.shape:
+                raise ValueError(f"mask shape {m.shape} != observed shape {observed.shape}")
+            tri[m] = MEMORY
+    tri[observed] = VALID
+    return tri
 
 
 def validate_pair(d: dict) -> dict:

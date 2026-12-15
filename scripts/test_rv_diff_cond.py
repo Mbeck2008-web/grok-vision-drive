@@ -802,11 +802,15 @@ def check_coverage_script(tmp0: Path) -> None:
             fn = f"{'val' if clip == 'clip015' else 'train'}/{clip}__pillarL__r{n:05d}.npz"
             d = np.zeros((256, 256), np.float16)
             d.reshape(-1)[: int(round(cv * 65536))] = 3.0
+            bev = np.zeros((256, 256, 4), np.float16)
             if tweak and n == 0:
-                d.reshape(-1)[-1] = 250.0 if tweak == "range" else 3.0
+                if tweak == "bev":
+                    bev[0, 0, 0] = 1.0
+                else:
+                    d.reshape(-1)[-1] = 250.0 if tweak == "range" else 3.0
             meta = {"clip": clip, "cam": "pillarL", "row": n, "split": "val" if clip == "clip015" else "train", "source_cams": ["main"]}
             (root / fn).parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(root / fn, depth=d, bev=np.zeros((256, 256, 4), np.float16), geo=np.zeros((256, 256, 7), np.float16),
+            np.savez_compressed(root / fn, depth=d, bev=bev, geo=np.zeros((256, 256, 7), np.float16),
                                 meta=np.array(json.dumps(meta)))
             files.append({"file": fn})
             per_pair.append({"pair": fn, "s": 1.0, "load1": 1.0, "px_cam": 100, "px_fill": 0, "px_mem": int(round(cv * 65536)) - 100,
@@ -837,6 +841,18 @@ def check_coverage_script(tmp0: Path) -> None:
         assert r["M3"]["range_fail_files"] == 1 and r["M1_verdict"]["result"] == "PASS"
         r = judge(make("on5", lo, 3), make("off2", [0.1] * 80, 3, tweak="same-px"), base)
         assert r["M2"]["result"] == "FAIL" and r["M2"]["byte_identical"] == 82, r["M2"]  # one flag-off array differs from the old cache
+        r = judge(make("on6", lo, 3), make("off3", [0.1] * 80, 3, tweak="bev"), base)
+        assert r["M2"]["result"] == "FAIL" and r["M2"]["byte_identical"] == 82, r["M2"]  # ... in any of depth / bev / geo
+        r = judge(make("on7", [0.3] * 41 + [0.9] * 39, 3), base, base)  # the mean is 0.59: the verdict is the MEDIAN
+        assert r["M1_verdict"]["result"] == "MISS" and abs(r["M1"]["clip015"]["on"]["median"] - 0.3) < 1e-4, r["M1_verdict"]
+        K.BAR = 0.5  # a median exactly on the bar passes and every pair at the bar counts as a hit
+        try:
+            r = judge(make("on8", [0.5] * 80, 3), base, base)
+            assert r["M1_verdict"]["result"] == "PASS" and r["pairs_hit_bar_clip015"] == 80, r
+            K.BAR = 0.5001
+            assert judge(make("on9", [0.5] * 80, 3), base, base)["M1_verdict"]["result"] == "MISS"
+        finally:
+            K.BAR = 0.40
     print("C14 coverage script: median of 80 (>= 0.40 bar, edge exactly 0.40 passes, 79 pairs / median 0.30 miss), M2 identity, range, trace OK")
 
 

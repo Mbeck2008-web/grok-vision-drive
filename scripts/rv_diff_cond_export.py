@@ -80,6 +80,7 @@ def parse_args(argv=None):
     ap.add_argument("--only-clip", default=None, help="export only the pairs of this clip name (speed: run clips in parallel into separate --out dirs)")
     ap.add_argument("--memory-fill", action="store_true", help="opt-in: memory fill from earlier ticks (#369 BevMemory); default off")
     ap.add_argument("--memory-warmup", type=int, default=C.MEMORY_WARMUP_TICKS, help="earlier ticks ingested per pair with --memory-fill (prereg: 12)")
+    ap.add_argument("--object-memory", action="store_true", help="opt-in: hidden-object memory planes (bev_obj, rv-bev-objmem); default off")
     ap.add_argument("--project-after", type=int, default=8, help="files written before the size projection is checked")
     return ap.parse_args(argv)
 
@@ -126,7 +127,7 @@ def main(argv=None) -> None:
         clip = loaded[name]
         t0 = time.time()
         arrs, info = C.export_pair(P, clip, int(m["row"]), m["cam"], m["crop"], int(m["size"]), memory_ticks=mem_ticks,
-                                   gather_cache=gather_cache)
+                                   gather_cache=gather_cache, **({"object_memory": True} if a.object_memory else {}))
         meta = {"pair": f"{pr['split']}/{pr['path'].name}", "pair_sha256": sha256_file(pr["path"]), "clip": name, "cam": m["cam"],
                 "row": int(m["row"]), "crop": list(m["crop"]), "size": int(m["size"]), "split": pr["split"],
                 "source_cams": info["source_cams"], "pair_source_cams": sorted(m.get("source_cams") or []),
@@ -135,6 +136,8 @@ def main(argv=None) -> None:
                 "n_points": info["n_points"], "n_fills": info["n_fills"]}
         if mem_ticks:  # memory keys only when on: flag-off meta is unchanged
             meta["memory_fill"] = {"warmup_ticks": mem_ticks, **{k: info[k] for k in sorted(info) if k.startswith(("px_", "mem_"))}}
+        if a.object_memory:  # object keys only when on: flag-off meta is unchanged
+            meta["object_memory"] = {k: info[k] for k in sorted(info) if k.startswith("obj_")}
         dst = out / pr["split"] / pr["path"].name
         dst.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(dst, meta=np.array(json.dumps(meta, sort_keys=True)), **arrs)
@@ -155,6 +158,9 @@ def main(argv=None) -> None:
                     "bev": "HxWx4 fp16 [height m above ego ground clipped +-4 (NaN unknown), r, g, b]",
                     "geo": "HxWx7 fp16 = geo_planes(depth, bev) (5e10cb6 order)"},
            "total_bytes": written_bytes, "files": entries}
+    if a.object_memory:  # manifest keys only when on
+        man["object_memory"] = True
+        man["keys"]["bev_obj"] = "HxWx3 fp16 [occupancy x confidence 0..1, vx, vy m/s ego frame] of remembered objects (rv-bev-objmem)"
     mp = out / "manifest.json"
     mp.write_text(json.dumps(man, indent=1, sort_keys=True) + "\n")
     msha = sha256_file(mp)

@@ -189,17 +189,53 @@ def _car_clip(tmp: Path, cams=("narrow", "main", "wide")) -> Path:
     return clip_dir
 
 
+def _car_p(P, target: str, peek_target: bool = False):
+    """A gather stand-in: the real held-out gather + car-labelled points from a SOURCE camera at ticks 0..5 (world centre (-10, 4 + 2 t),
+    hidden from tick 6). peek_target=True decides the car from the target cam's own sem file instead (must raise under the guard)."""
+    from python.viz import rv_diff_cond as C
+    from python.viz.rv_far_view import MergedCloud
+
+    class CarP:
+        def __getattr__(self, k):
+            return getattr(P, k)
+
+        @staticmethod
+        def gather(clip, i, *a, **k):
+            with C.held_out(P, target):
+                cl, used = P.gather(clip, i, *a, **k)
+            if peek_target:
+                clip.frame_file(target, i, "_sem")
+            if i > 5 or cl.pts.shape[0] == 0:
+                return cl, used
+            t = float(clip.t[i] - clip.t[0])
+            wp, lab = _car(-10.0, 4.0 + 2.0 * t)
+            ep = np.asarray(clip.to_origin(wp, i), np.float64)
+            n = ep.shape[0]
+            src = np.full(n, int(cl.cam_index[0]), cl.cam_index.dtype)
+            return MergedCloud(np.concatenate([cl.pts, ep]), np.concatenate([cl.cols, np.zeros((n, 3), cl.cols.dtype)]),
+                               np.concatenate([cl.foot, np.full(n, 0.2, cl.foot.dtype)]),
+                               np.concatenate([cl.labels, lab.astype(cl.labels.dtype)]), np.concatenate([cl.cam_index, src]),
+                               cl.used_cams), used
+
+    return CarP()
+
+
 def check_o5_held_out_export(tmp: Path) -> None:
     import rv_far_preview as P
     from python.viz import rv_diff_cond as C
 
-    clip_dir = _car_clip(tmp / "o5")
+    clip_dir = _car_clip(tmp / "o5", cams=())  # CAR class in sem_classes; the car itself comes from a source cam (stand-in gather)
+    PP = _car_p(P, "pillarL")
 
     def run():
-        return C.fuse_conditioning(P.Clip(clip_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, object_memory=True, P=P)
+        return C.fuse_conditioning(P.Clip(clip_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, object_memory=True, P=PP)
 
     d0, b0, i0 = run()
-    assert b0.shape == (64, 64, 7) and i0["obj_tracked"] > 0 and i0["obj_ticks_ingested"] == 9, i0
+    clip = P.Clip(clip_dir)
+    conf = 1.0 - float(clip.t[8] - clip.t[5]) / 15.0
+    assert b0.shape == (64, 64, 7) and i0["obj_tracked"] == 1 and i0["obj_ticks_ingested"] == 9, i0
+    vals = np.unique(b0[..., 4])
+    assert i0["obj_px"] > 0 and all(v == 0.0 or abs(v - conf) < 1e-6 for v in vals.tolist()), (vals, conf, i0["obj_px"])
     rng = np.random.default_rng(7)
     for f in sorted((clip_dir / "raw").glob("pillarL*/*/*.png")):
         img = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
@@ -210,11 +246,16 @@ def check_o5_held_out_export(tmp: Path) -> None:
     shutil.rmtree(clip_dir / "raw" / "pillarL")
     d2, b2, _ = run()
     assert d2.tobytes() == d0.tobytes() and b2.tobytes() == b0.tobytes(), "deleting the held-out cam changed the object channels"
-    only_t = _car_clip(tmp / "o5t", cams=("pillarL",))
-    _, bt, it = C.fuse_conditioning(P.Clip(only_t), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, object_memory=True, P=P)
-    assert it["obj_tracked"] == 0 and not bt[..., 4:].any(), "a car seen only by the held-out target cam must not exist"
-    print(f"O5b held-out via fuse_conditioning: {i0['obj_tracked']} objects from the source cams; noise / delete target -> byte-identical; "
-          "car seen only by the target -> 0 objects, 0 channel OK")
+    peek_dir = _car_clip(tmp / "o5t", cams=())
+    try:
+        C.fuse_conditioning(P.Clip(peek_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, object_memory=True,
+                            P=_car_p(P, "pillarL", peek_target=True))
+    except C.HoldoutLeak:
+        pass
+    else:
+        raise AssertionError("a car decided from the held-out target cam's own files must be refused (HoldoutLeak)")
+    print(f"O5b held-out via fuse_conditioning: 1 object from a source cam (hidden 1.5 s, conf {conf:.3f}, {i0['obj_px']} px); "
+          "noise / delete target -> byte-identical; a car read from the target cam's files raises HoldoutLeak OK")
 
 
 def check_o6_deterministic() -> None:
@@ -252,22 +293,24 @@ def check_o7_flag(tmp: Path) -> None:
     import rv_far_preview as P
     from python.viz import rv_diff_cond as C
 
-    clip_dir = _car_clip(tmp / "o7")
+    clip_dir = _car_clip(tmp / "o7", cams=())
     clip = P.Clip(clip_dir)
-    kw = dict(memory_ticks=12, P=P)
+    PP = _car_p(P, "pillarL")
+    kw = dict(memory_ticks=12, P=PP)
     dd, bd, idf = C.fuse_conditioning(clip, 8, "pillarL", [0, 2, 12, 12], 64, **kw)
     df, bf, iff = C.fuse_conditioning(clip, 8, "pillarL", [0, 2, 12, 12], 64, object_memory=False, **kw)
     assert dd.tobytes() == df.tobytes() and bd.tobytes() == bf.tobytes() and idf == iff and bd.shape == (64, 64, 4)
     assert not any(k.startswith("obj_") for k in idf)
     don, bon, ion = C.fuse_conditioning(clip, 8, "pillarL", [0, 2, 12, 12], 64, object_memory=True, **kw)
+    assert ion["obj_tracked"] == 1 and ion["obj_px"] > 0 and bon[..., 4].max() > 0, ion
     assert don.tobytes() == df.tobytes() and np.ascontiguousarray(bon[..., :4]).tobytes() == bf.tobytes(), "objects leaked into depth / bev"
     pk_off, pk_on = C.pack(df, bf), C.pack(don, bon)
     assert set(pk_off) == {"depth", "bev", "geo"} and set(pk_on) == {"depth", "bev", "geo", "bev_obj"}
     assert all(pk_on[k].tobytes() == pk_off[k].tobytes() for k in pk_off) and pk_on["bev_obj"].dtype == np.float16
-    a_on, _ = C.export_pair(P, clip, 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, object_memory=True)
+    a_on, _ = C.export_pair(PP, clip, 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, object_memory=True)
     assert all(a_on[k].tobytes() == pk_on[k].tobytes() for k in pk_on), "export_pair == pack(fuse_conditioning) with the flag on"
-    d0, b0, _ = C.fuse_conditioning(clip, 8, "pillarL", [0, 2, 12, 12], 64, P=P)
-    d0b, b0b, _ = C.fuse_conditioning(clip, 8, "pillarL", [0, 2, 12, 12], 64, object_memory=True, P=P)
+    d0, b0, _ = C.fuse_conditioning(clip, 8, "pillarL", [0, 2, 12, 12], 64, P=PP)  # memory off: live tick only
+    d0b, b0b, _ = C.fuse_conditioning(clip, 8, "pillarL", [0, 2, 12, 12], 64, object_memory=True, P=PP)
     assert d0.tobytes() == d0b.tobytes() and np.ascontiguousarray(b0b[..., :4]).tobytes() == b0.tobytes()
     print(f"O7 flag: default == OFF (4-ch bev, no obj_ keys); ON: depth / bev[:4] / geo byte-identical, +bev_obj fp16, "
           f"{ion['obj_tracked']} objects, {ion['obj_px']} px OK")
@@ -373,8 +416,9 @@ def check_o10_isolation() -> None:
         if f.exists():
             bad = [m for m in _imports(f) if "rv_obj_memory" in m or "rv_diff_cond" in m]
             assert not bad, f"{rel} imports {bad}"
-    own = {m.split(".")[0] for m in _imports(ROOT / "python/viz/rv_obj_memory.py")}
-    assert own <= {"__future__", "math", "dataclasses", "numpy"}, own
+    own = _imports(ROOT / "python/viz/rv_obj_memory.py")
+    own = {m for m in own if m.split(".")[0] not in ("__future__", "math", "dataclasses", "numpy")}
+    assert own <= {"python.viz.rv_bev_densify", "python.viz.rv_bev_densify.MEMORY_FILL_MAX_AGE_S"}, own  # stdlib / numpy + the age constant
     print(f"O10 isolation: rv_obj_memory imported only by {sorted(users)}; render modules import neither it nor rv_diff_cond; "
           f"its own imports {sorted(own)} OK")
 
@@ -389,7 +433,9 @@ def check_o11_eval_memory(tmp: Path) -> None:
     clip.t = clip.t * 5.0  # 2.5 s / tick: at row 8 the 10 s cap is binding, the 15 s one keeps more
     road = P.road_classes(clip.sem)
     dyn = {clip.sem[n] for n in P.VEHICLE_CLASSES if n in clip.sem}
-    got = {row: {cap: m for cap, m in mems.items()} for row, mems, _cloud in E.incremental(P, clip, "pillarL", [5, 8], (10.0, 15.0), road, dyn)}
+    got = {}  # query at yield time: the generator keeps ingesting into the same memories afterwards
+    for row, mems, _cloud in E.incremental(P, clip, "pillarL", [5, 8], (10.0, 15.0), road, dyn):
+        got[row] = {cap: tuple(np.array(x, copy=True) for x in m.query(float(clip.t[row]))) for cap, m in mems.items()}
     assert sorted(got) == [5, 8]
     n = {}
     for row in (5, 8):
@@ -399,8 +445,7 @@ def check_o11_eval_memory(tmp: Path) -> None:
                 with C.held_out(P, "pillarL"):
                     cl, _ = P.gather(clip, k, "all", road)
                 ref.ingest(clip.to_world(cl.pts, k), cl.cols, cl.labels, cl.cam_index, float(clip.t[k]), dynamic_ids=dyn)
-            a, b = got[row][cap], ref
-            pa, pb = a.query(float(clip.t[row])), b.query(float(clip.t[row]))
+            pa, pb = got[row][cap], ref.query(float(clip.t[row]))
             assert all(np.asarray(x).tobytes() == np.asarray(y).tobytes() for x, y in zip(pa, pb)), (row, cap)
             n[(row, cap)] = int(pa[0].shape[0])
     assert n[(8, 10.0)] < n[(8, 15.0)], f"vacuous: the 10 s cap must bind at row 8 on the x5 clock {n}"

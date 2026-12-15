@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from python.viz.rv_far_view import MEMORY_MAX_AGE_S as _RV_MEMORY_MAX_AGE_S
+
 BEV_CELL_M: float = 0.2
 BEV_MIN_CELL_M: float = 0.01
 BEV_MAX_ABS_M: float = 1.0e6  # |x| or |y| beyond this: passes through untouched, outside the BEV (never dropped)
@@ -289,7 +291,7 @@ def camera_agreement(grid: BevGrid, pts, cols, source, *, only=None) -> dict:
     return res
 
 
-MEMORY_FILL_MAX_AGE_S: float = 10.0  # == rv_far_view.MEMORY_MAX_AGE_S (pinned by test); decision in prereg addendum 1 s3
+MEMORY_FILL_MAX_AGE_S: float = _RV_MEMORY_MAX_AGE_S  # bound to rv_far_view.MEMORY_MAX_AGE_S (15 s, rv-bev-objmem AC1: one constant)
 MEM_MAX_VOXELS: int = 4_000_000
 MEM_Z_BIN_M: float = 0.2
 SRC_MEMFILL: int = -3

@@ -776,7 +776,7 @@ def check_bevmemory_ingest_api() -> None:
              dynamic_ids=DYN)
     q = m.query(0.0)
     assert len(m) == 2 and abs(q[0][0, 2] - 0.02) < 1e-12 and q[1][0].tolist() == [15, 0, 0] and q[2].tolist() == [GRASS, WALL]
-    assert DZ.MEMORY_FILL_MAX_AGE_S == 10.0 and DZ.SRC_MEMFILL == -3 and DZ.MEM_MAX_VOXELS == 4_000_000 and DZ.MEM_Z_BIN_M == 0.2
+    assert DZ.MEMORY_FILL_MAX_AGE_S == 15.0 and DZ.SRC_MEMFILL == -3 and DZ.MEM_MAX_VOXELS == 4_000_000 and DZ.MEM_Z_BIN_M == 0.2
     assert DZ.MEMORY_FILL_MAX_AGE_S == F.MEMORY_MAX_AGE_S, "same age contract as the world memory"
     print("check_bevmemory_ingest_api OK")
 

@@ -748,7 +748,7 @@ def check_memory_age_and_cars(tmp: Path) -> None:
     import rv_far_preview as P
     from python.viz import rv_diff_cond as C
 
-    # (a) the 10 s age cap is applied with the recorded tick times: stretching the clock x5 (2.5 s / tick) ages ticks 0..3 out at row 8
+    # (a) the age cap (15 s since rv-bev-objmem) is applied with the recorded tick times: stretching the clock x5 (2.5 s / tick) ages ticks 0..3 out at row 8
     clip_dir = _synth_clip(tmp / "age")
     _, i_norm = C.export_pair(P, P.Clip(clip_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12)
     clip = P.Clip(clip_dir)
@@ -773,7 +773,7 @@ def check_memory_age_and_cars(tmp: Path) -> None:
     _, i_car = C.export_pair(P, clip, 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12)
     assert i_car["mem_voxels_dynamic"] == 0 and i_car["mem_dynamic_label_pts"] == 0 and i_car["mem_in_dynamic_3x3_pts"] == 0, i_car
     assert i_car["mem_voxels"] > 0
-    print(f"C12b memory: 10 s age cap uses the recorded clock (voxels {i_norm['mem_voxels']} -> {i_str['mem_voxels']} at x5); "
+    print(f"C12b memory: age cap uses the recorded clock (voxels {i_norm['mem_voxels']} -> {i_str['mem_voxels']} at x5); "
           f"car-labelled points ({int((cl.labels == 5).sum())} per tick) never reach memory through the export path OK")
 
 

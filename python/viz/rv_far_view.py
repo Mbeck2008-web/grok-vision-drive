@@ -534,7 +534,7 @@ SKY_FALLBACK_HORIZON_RGB: tuple[int, int, int] = (196, 218, 238)
 SKY_FALLBACK_ZENITH_RGB: tuple[int, int, int] = (88, 138, 208)
 
 MEMORY_VOXEL_M: float = 0.1
-MEMORY_MAX_AGE_S: float = 10.0
+MEMORY_MAX_AGE_S: float = 15.0  # THE one RV memory age constant (rv-bev-objmem AC1, Michael 2:31 PM CST: memory lasts 15 s); rv_bev_densify / rv_obj_memory bind to it
 MEMORY_MAX_VOXELS: int = 12_000_000
 MEMORY_VEHICLE_MARGIN_M: float = 1.5
 MEMORY_DILATE_PX: int = 8

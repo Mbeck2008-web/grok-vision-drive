@@ -6,6 +6,7 @@ property block skips visibly without it, every hand-written example check still 
 """
 from __future__ import annotations
 
+import json
 import math
 import shutil
 import sys
@@ -81,7 +82,7 @@ def check_tags_and_cam_count() -> None:
     g2 = cloud_from_cells([(0, 0)], src=3)
     car = cloud_from_cells([(5, 5)], label=CAR, src=1, z=0.8)
     wall = cloud_from_cells([(9, 9)], label=WALL, src=2, zfun=lambda x, y: np.linspace(0.0, 3.0, x.size))
-    res = run(cat(g, g2, car, wall), memory_pts=np.array([[20.5 * C, 20.5 * C, 0.0]]))
+    res = run(cat(g, g2, car, wall), memory=make_mem(cloud_from_cells([(20, 20)], per=1, label=GRASS)), t_now=1.0)
     grid = res.grid
     tag = {k: i for i, k in enumerate(grid.keys.tolist())}
     k = lambda a, b: tag[int(DZ.cell_keys(np.array([a]), np.array([b]))[0])]  # noqa: E731
@@ -361,7 +362,7 @@ def check_preview_flag() -> None:
         clip.bev_densify = True
         enh2 = P.make_enhance(clip)
         img_on, m_on = P.render_tick(clip, 3, chase, None, "all", road, "green", 10.0, enh=enh2)
-        assert "bev" in m_on and m_on["points"] == ref_m["points"] + m_on["bev"]["fill_cells"]
+        assert "bev" in m_on and m_on["points"] == ref_m["points"] + m_on["bev"]["fill_cells"] + m_on["bev"]["mem_points"]
         assert img_on.shape == img.shape and img_on.dtype == np.uint8
     finally:
         P.DZ.densify = real
@@ -578,7 +579,7 @@ def check_agreement_reference() -> None:
             k += 1
     cl = cat(*parts)
     mem = np.array([[0.5 * C, 0.5 * C, 3.0], [5.5 * C, 0.5 * C, 3.0]])  # in cells (0,0) (single-cam) and (5,0)
-    res = run(cl, memory_pts=mem)
+    res = run(cl, memory=make_mem((mem, np.zeros((2, 3), np.uint8), np.full(2, ASPHALT, np.int32), np.zeros(2, np.int8))), t_now=1.0)
     p, c, lab, s = cl
     cx, cy = np.floor(p[:, 0] / C).astype(int), np.floor(p[:, 1] / C).astype(int)
 
@@ -610,7 +611,7 @@ def check_agreement_reference() -> None:
 def check_memory_input() -> None:
     cl = cloud_from_cells(block(0, 5, 0, 5, [(2, 2)]))
     mem = np.array([[2.5 * C, 2.5 * C, 0.0], [10.5 * C, 10.5 * C, 0.0]])
-    res = run(cl, memory_pts=mem)
+    res = run(cl, memory=make_mem((mem, np.zeros((2, 3), np.uint8), np.full(2, GRASS, np.int32), np.zeros(2, np.int8))), t_now=1.0)
     assert (2, 2) not in fill_cells(res), "a memory cell is occupied (hidden), never filled"
     assert res.stats["cells_hidden"] == 2 and res.foot.shape[0] == cl[0].shape[0]
     print("check_memory_input OK")
@@ -645,6 +646,618 @@ def check_more_guards() -> None:
             raise AssertionError(f"{type(obj).__name__} must be frozen")
     assert DZ._in_sorted(np.array([3, 7, 9], np.int64), np.array([7])).tolist() == [True]
     print("check_more_guards OK")
+
+
+# ---------------------------------------------------------------- memory fill (addendum 1, section 3)
+
+def make_mem(cloud, t=0.0, **kw):
+    m = DZ.BevMemory()
+    p, c, lab, s = cloud
+    m.ingest(p, c, lab, s, t, dynamic_ids=DYN, **kw)
+    return m
+
+
+def cells_of(pts):
+    pts = np.asarray(pts).reshape(-1, 3)
+    return set(zip(np.floor(pts[:, 0] / C).astype(int).tolist(), np.floor(pts[:, 1] / C).astype(int).tolist()))
+
+
+def check_memory_fill_basic() -> None:
+    now = cloud_from_cells([(x, 0) for x in range(6)], per=3, rgb=(10, 20, 30))  # current: cells (0..5, 0)
+    past = cat(cloud_from_cells([(2, 0), (8, 0)], per=3, rgb=(200, 100, 50), z=0.5, label=GRASS),  # (2,0) is seen now
+               cloud_from_cells([(8, 1)], per=3, label=WALL, rgb=(1, 2, 3), zfun=lambda x, y: np.linspace(0.0, 1.0, x.size)))
+    mem = make_mem(past, t=4.0)
+    res = run(now, memory=mem, t_now=7.0)
+    assert cells_of(res.mem_pts) == {(8, 0), (8, 1)}, "only cells no camera sees now"
+    assert np.all(res.mem_source == DZ.SRC_MEMFILL) and res.mem_source.dtype == np.int8
+    assert np.allclose(res.mem_age, 3.0) and np.all(res.mem_foot == DZ.FILL_FOOT_GAIN * C)
+    g = res.mem_cols[res.mem_labels == GRASS]
+    assert g.shape[0] == 1 and g[0].tolist() == [200, 100, 50], "remembered rgb"
+    z = res.mem_pts[res.mem_labels == GRASS][:, 2]
+    assert abs(z[0] - 0.5) < 1e-12, "remembered z"
+    wall = res.mem_pts[res.mem_labels == WALL]
+    assert wall.shape[0] >= 2 and wall[:, 2].max() - wall[:, 2].min() > 0.4, "a remembered wall keeps its height (observed, not invented)"
+    assert res.stats["cells_hidden"] == 2 and res.stats["mem_points"] == res.mem_pts.shape[0]
+    assert run(now).mem_pts.shape == (0, 3)
+    assert run(now, memory=DZ.BevMemory(), t_now=1.0).mem_pts.shape == (0, 3)
+    try:
+        run(now, memory=mem)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("memory without t_now must be refused")
+    print("check_memory_fill_basic OK")
+
+
+def check_memory_precedence_and_age() -> None:
+    holes = [(5, 5), (9, 9)]
+    cur = cloud_from_cells(block(0, 14, 0, 14, holes))
+    mem = make_mem(cloud_from_cells([(5, 5)], per=2, rgb=(255, 0, 0), label=GRASS), t=0.0)
+    res = run(cur, memory=mem, t_now=5.0)
+    assert fill_cells(res) == {(9, 9)}, "memory cell is drawn, not invented over"
+    assert cells_of(res.mem_pts) == {(5, 5)} and res.mem_cols[0].tolist() == [255, 0, 0]
+    at = run(cur, memory=mem, t_now=DZ.MEMORY_FILL_MAX_AGE_S)
+    assert cells_of(at.mem_pts) == {(5, 5)} and fill_cells(at) == {(9, 9)}, "age == cap is drawn"
+    over = run(cur, memory=mem, t_now=DZ.MEMORY_FILL_MAX_AGE_S + 1e-6)
+    assert over.mem_pts.shape[0] == 0 and fill_cells(over) == set(holes), "over the cap: never drawn, then invented (ground only)"
+    assert over.stats["cells_hidden"] == 0
+    assert run(cur, memory=mem, t_now=-1.0).mem_pts.shape[0] == 0, "a voxel from the future (clock jump) is never drawn"
+    assert np.all(over.fill_labels == ASPHALT)
+    wmem = make_mem(cloud_from_cells([(9, 9)], per=2, label=WALL, rgb=(9, 9, 9), zfun=lambda x, y: np.linspace(0.0, 2.0, x.size)), t=0.0)
+    rw = run(cur, memory=wmem, t_now=1.0)
+    assert cells_of(rw.mem_pts) == {(9, 9)} and fill_cells(rw) == {(5, 5)}
+    print("check_memory_precedence_and_age OK")
+
+
+def check_memory_dynamic_rule() -> None:
+    assert len(make_mem(cloud_from_cells([(3, 3)], label=CAR, src=1, rgb=(1, 1, 1)), t=0.0)) == 0, "dynamic points never enter memory"
+    m = make_mem(cloud_from_cells([(3, 3), (7, 7)], per=2, label=GRASS, rgb=(5, 6, 7)), t=0.0)
+    n0 = len(m)
+    assert n0 >= 2
+    now = cat(cloud_from_cells([(4, 3)], label=CAR, src=2, z=0.4), cloud_from_cells(block(10, 12, 10, 12)))
+    res = run(now, memory=m, t_now=1.0)
+    assert cells_of(res.mem_pts) == {(7, 7)}, cells_of(res.mem_pts)
+    m.ingest(*cloud_from_cells([(3, 3)], label=CAR, src=2), 2.0, dynamic_ids=DYN)
+    assert len(m) < n0 and cells_of(m.query(2.0)[0]) == {(7, 7)}, "a car now at (3,3): what was remembered there is erased"
+    m2 = DZ.BevMemory()
+    m2.ingest(*cat(cloud_from_cells([(3, 3)], label=CAR, src=2), cloud_from_cells([(4, 4), (9, 9)], per=2, label=GRASS)), 1.0,
+              dynamic_ids=DYN)
+    assert cells_of(m2.query(1.0)[0]) == {(9, 9)}, "static points in the car's 3x3 are not stored"
+    m3 = DZ.BevMemory()
+    m3.ingest(*cat(cloud_from_cells([(3, 3)], label=CAR, src=2), cloud_from_cells([(5, 5)], per=2, label=GRASS)), 1.0, dynamic_ids=DYN)
+    assert cells_of(m3.query(1.0)[0]) == {(5, 5)}, "the 2nd ring is not blocked"
+    m4 = DZ.BevMemory()
+    m4.ingest(*cloud_from_cells([(0, 0)], label=27, src=0), 0.0, dynamic_ids={27, 28})
+    assert len(m4) == 0
+    print("check_memory_dynamic_rule OK")
+
+
+def check_bevmemory_ingest_api() -> None:
+    cl = cat(cloud_from_cells([(0, 0)], per=2, src=1), cloud_from_cells([(1, 0)], per=2, src=3), cloud_from_cells([(2, 0)], per=2, src=5))
+    for ho, gone in ((3, (1, 0)), (1, (0, 0)), (None, None)):
+        m = make_mem(cl, held_out_source=ho)
+        want = {(0, 0), (1, 0), (2, 0)} - ({gone} if gone else set())
+        assert cells_of(m.query(0.0)[0]) == want, (ho, cells_of(m.query(0.0)[0]))
+    bad = cat(cl, (np.array([[np.nan, 0, 0], [1e9, 0, 0], [0, np.inf, 0]]), np.zeros((3, 3), np.uint8), np.zeros(3, np.int32),
+                   np.zeros(3, np.int8)))
+    assert len(make_mem(bad)) == len(make_mem(cl))
+    neg = (np.zeros((1, 3)), np.zeros((1, 3), np.uint8), np.zeros(1, np.int32), np.array([-1], np.int8))
+    for fn in (lambda: make_mem(cat(cl, neg)), lambda: make_mem(cl, t=float("nan")), lambda: make_mem(cl, t=float("inf")),
+               lambda: DZ.BevMemory(max_age_s=0.0), lambda: DZ.BevMemory(max_voxels=0), lambda: DZ.BevMemory(cell_m=0.0),
+               lambda: DZ.BevMemory().query(float("nan"))):
+        try:
+            fn()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("expected ValueError")
+    m = DZ.BevMemory()
+    m.ingest(*cloud_from_cells([(0, 0), (1, 0)], per=1, rgb=(1, 1, 1), label=GRASS), 1.0, dynamic_ids=DYN)
+    m.ingest(*cloud_from_cells([(0, 0)], per=1, rgb=(9, 9, 9), label=ASPHALT, seed=5), 2.0, dynamic_ids=DYN)
+    p, c, lab, age = m.query(3.0)
+    d = {tuple(np.floor(q[:2] / C).astype(int)): (c[i].tolist(), int(lab[i]), float(age[i])) for i, q in enumerate(p)}
+    assert d[(0, 0)] == ([9, 9, 9], ASPHALT, 1.0) and d[(1, 0)] == ([1, 1, 1], GRASS, 2.0), d
+    m.ingest(*cloud_from_cells([(0, 0)], per=1, rgb=(7, 7, 7), seed=6), 2.0, dynamic_ids=DYN)
+    got = {tuple(np.floor(q[:2] / C).astype(int)): m.query(2.0)[1][i].tolist() for i, q in enumerate(m.query(2.0)[0])}
+    assert got[(0, 0)] == [7, 7, 7], "equal t: the later ingest wins"
+    m = DZ.BevMemory(max_age_s=5.0)
+    m.ingest(*cloud_from_cells([(0, 0)], per=1), 0.0, dynamic_ids=DYN)
+    m.ingest(*cloud_from_cells([(9, 9)], per=1), 5.0, dynamic_ids=DYN)
+    assert len(m) == 2
+    m.ingest(*cloud_from_cells([(9, 9)], per=1, seed=3), 5.5, dynamic_ids=DYN)
+    assert cells_of(m.query(5.5)[0]) == {(9, 9)} and len(m) == 1, "older than the cap at ingest time is pruned"
+    m = DZ.BevMemory(max_voxels=3)
+    for k in range(5):
+        m.ingest(*cloud_from_cells([(k, 0)], per=1), float(k), dynamic_ids=DYN)
+    assert len(m) == 3 and cells_of(m.query(4.0)[0]) == {(2, 0), (3, 0), (4, 0)}, "capacity drops the oldest"
+    m = DZ.BevMemory()
+    pts = np.array([[0.05, 0.05, 0.01], [0.05, 0.05, 0.03], [0.05, 0.05, 0.45]])
+    m.ingest(pts, np.array([[10, 0, 0], [20, 0, 0], [0, 0, 0]], np.uint8), np.array([GRASS, GRASS, WALL]), np.zeros(3), 0.0,
+             dynamic_ids=DYN)
+    q = m.query(0.0)
+    assert len(m) == 2 and abs(q[0][0, 2] - 0.02) < 1e-12 and q[1][0].tolist() == [15, 0, 0] and q[2].tolist() == [GRASS, WALL]
+    assert DZ.MEMORY_FILL_MAX_AGE_S == 10.0 and DZ.SRC_MEMFILL == -3 and DZ.MEM_MAX_VOXELS == 4_000_000 and DZ.MEM_Z_BIN_M == 0.2
+    assert DZ.MEMORY_FILL_MAX_AGE_S == F.MEMORY_MAX_AGE_S, "same age contract as the world memory"
+    print("check_bevmemory_ingest_api OK")
+
+
+def check_agreement_tie_order() -> None:
+    """F4: the summation order inside a (cell, camera) group must not depend on input order, even for tied x / y."""
+    zs = np.array([1.0e16, 1.0, -1.0e16, 3.0, 2.0, 1.0e-3])
+    pts = np.stack([np.full(6, 0.05), np.full(6, 0.05), zs], 1)
+    other = np.array([[0.1, 0.1, 0.0]])
+    base = None
+    rng = np.random.default_rng(11)
+    for k in range(40):
+        pm = rng.permutation(6)
+        p = np.concatenate([pts[pm], other])
+        c = np.zeros((7, 3), np.uint8)
+        lab = np.full(7, ASPHALT, np.int32)
+        s = np.array([0] * 6 + [1], np.int8)
+        r = DZ.densify(p, c, np.full(7, 0.5), lab, s, ground_ids=GROUND, dynamic_ids=DYN).stats["agree_all"]
+        key = (r["height_p50"], r["height_p95"], r["color_p95"])
+        assert base is None or key == base, (k, key, base)
+        base = key
+    print("check_agreement_tie_order OK")
+
+
+def _render_cam():
+    return camera_from_angles("chase", (0.0, -3.0, 3.5), 0.0, -32.0, 45.0, 160, 120, near_m=0.05, far_m=1.0e6)
+
+
+def check_shared_hole_gain() -> None:
+    """F3: where BOTH cameras miss a patch (a real shared hole) the held-out render gets fewer holes; the earlier
+    12.96 % -> 12.96 % scenario had no shared hole (each punched hole was covered by the other camera)."""
+    slope = 0.03
+    a = camera_from_angles("main", (-0.6, 0.0, 1.6), -12.0, -35.0, 50.0, 160, 120)
+    b = camera_from_angles("wide", (0.6, 0.0, 1.6), 12.0, -35.0, 50.0, 160, 120)
+    ho = camera_from_angles("narrow", (0.0, -0.5, 2.2), 0.0, -40.0, 45.0, 160, 120)
+    centres = np.array([[0.0, 2.2], [0.5, 2.9], [-0.5, 2.9]])
+
+    def view(cam):
+        v = _plane_view(cam, slope, [])
+        h, w = cam.height, cam.width
+        u, vv = np.arange(w) + 0.5, np.arange(h) + 0.5
+        xc, yc = (u[None, :] - cam.cx) / cam.fx, -(vv[:, None] - cam.cy) / cam.fy
+        rot = cam.rotation_matrix()
+        d = xc[..., None] * rot[0] + yc[..., None] * rot[1] + rot[2]
+        t = np.asarray(v.depth_m, np.float64)
+        g = np.asarray(cam.pos) + t[..., None] * d
+        near = np.zeros((h, w), bool)
+        for cx, cy in centres:
+            near |= np.hypot(g[..., 0] - cx, g[..., 1] - cy) < 0.45
+        depth = np.where(near, np.nan, v.depth_m).astype(np.float32)
+        return F.SourceFrame(cam=cam, rgb=v.rgb, depth_m=depth, labels=v.labels)
+
+    cloud = F.merge_cameras([("main", view(a), None), ("wide", view(b), None)])
+    res = DZ.densify(cloud.pts, cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, ground_ids=GROUND, dynamic_ids=DYN,
+                     cap_foot=False)
+    assert res.fill.keys.size >= 3, res.fill.keys.size
+    off = F.render_splats(cloud.pts, cloud.cols, cloud.foot, ho)
+    on = F.render_splats(np.concatenate([cloud.pts, res.fill_pts]), np.concatenate([cloud.cols, res.fill_cols]),
+                         np.concatenate([cloud.foot, res.fill_foot]), ho)
+    truth = np.isfinite(_plane_view(ho, slope, []).depth_m)
+    h_off = float((~off.observed & truth).sum()) / truth.sum()
+    h_on = float((~on.observed & truth).sum()) / truth.sum()
+    assert h_on < h_off, (h_on, h_off)
+    print(f"check_shared_hole_gain OK (held-out holes {100 * h_off:.2f}% -> {100 * h_on:.2f}%, fills {res.fill.keys.size})")
+
+
+def _rewrite_cam_frames(clip_dir, cam_ids, seed):
+    """Overwrite every rgb / depth / sem frame of the given cameras with noise (same shape / dtype)."""
+    import cv2
+    rng = np.random.default_rng(seed)
+    n = 0
+    for cid in cam_ids:
+        for kind in ("", "_depth", "_sem"):
+            for f in sorted(Path(clip_dir).glob(f"raw/{cid}{kind}/*/*.png")):
+                old = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
+                if kind == "":
+                    new = rng.integers(0, 256, old.shape, dtype=np.uint8)
+                elif kind == "_depth":
+                    new = rng.integers(50, 4000, old.shape).astype(old.dtype)
+                else:
+                    new = rng.integers(0, 6, old.shape).astype(old.dtype)
+                cv2.imwrite(str(f), new)
+                n += 1
+    return n
+
+
+def _preview_run(clip_dir, ho, tick):
+    import rv_far_preview as P
+    clip = P.Clip(clip_dir)
+    clip.held_out = ho
+    clip.bev_densify = True
+    road = P.road_classes(clip.sem)
+    chase = P.make_chase(160, 90)
+    enh = P.make_enhance(clip)
+    P.warm_memory(clip, enh, 0, tick, "all", road)
+    img, m = P.render_tick(clip, tick, chase, None, "all", road, "green", 10.0, enh=enh)
+    mem = enh.memory.points(None)
+    bm = clip.bev_memory
+    blob = [img.tobytes(), repr(sorted((k, v) for k, v in m.items() if k not in ("render_s", "peak_rss_mb", "box_load_1min", "bev"))),
+            b"".join(np.asarray(x).tobytes() for x in mem), bm._pos.tobytes(), bm._rgb.tobytes(), bm._lab.tobytes(), bm._t.tobytes()]
+    return blob, (len(enh.memory), len(bm))
+
+
+def check_preview_heldout_isolation() -> None:
+    """F1: the held-out camera never reaches memory (world memory AND BEV memory) nor the render: rewriting ALL its frames,
+    warm-up included, changes nothing byte-wise (pillarL primary, main secondary). Negative control: without held_out it does."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("preview_heldout_isolation", "cv2 not installed")
+        return
+    import test_rv_far_preview as TP
+
+    tmp = Path(tempfile.mkdtemp(prefix="rv3dho_"))
+    try:
+        src = TP.build_clip(tmp / "a")
+        for ho in ("pillarL", "main"):
+            dst = tmp / f"b_{ho}" / src.name  # same basename: the render caption prints the clip dir name
+            shutil.copytree(src, dst)
+            n = _rewrite_cam_frames(dst, [ho], seed=7)
+            assert n >= 12, n
+            ref, nref = _preview_run(src, ho, 8)
+            mut, nmut = _preview_run(dst, ho, 8)
+            assert nref == nmut and nref[0] > 0 and nref[1] > 0, nref
+            assert ref == mut, f"held-out {ho} influenced the render or a memory"
+            # negative control (the test has power): the same rewrite with nothing held out is visible
+            lref, _ = _preview_run(src, None, 8)
+            lmut, _ = _preview_run(dst, None, 8)
+            assert lref != lmut, f"control: rewriting {ho} must matter when it is not held out"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("check_preview_heldout_isolation OK")
+
+
+def check_preview_bev_contract() -> None:
+    """Preview-level contract of the BEV memory path (kills the integration mutants): bev_ids, ingest drops dynamic and held-out,
+    the --no-memory warm-up still fills the BEV memory, the appended tail == the direct densify result mapped to the origin frame,
+    neighbour padding, camera points untouched and first, t_now honoured, --held-out reaches the clip."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("preview_bev_contract", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+
+    tmp = Path(tempfile.mkdtemp(prefix="rv3dbc_"))
+    try:
+        cdir = TP.build_clip(tmp)
+        sc = json.loads((cdir / "sem_classes.json").read_text())
+        sc["classes"].update({"7": "CAR", "8": "TRUCK", "9": "TRUCK_TRAILERS"})
+        (cdir / "sem_classes.json").write_text(json.dumps(sc))
+        clip = P.Clip(cdir)
+        clip.bev_densify = True
+        road = P.road_classes(clip.sem)
+        ground, dynamic = P.bev_ids(clip)
+        assert dynamic == {7, 8, 9} and 2 in ground and 21 not in ground, (ground, dynamic)
+        HO = 3  # pillarL
+        assert P.RIG[HO] == "pillarL"
+        # --no-memory warm-up still fills the BEV memory
+        enh = P.make_enhance(clip, memory=False)
+        assert enh.memory is None
+        P.warm_memory(clip, enh, 0, 6, "all", road)
+        assert clip.bev_memory is not None and len(clip.bev_memory) > 0
+        tick = 7
+        cloud, _u = P.gather(clip, tick, "all", road)
+        assert (cloud.cam_index == HO).any(), "scene must contain pillarL points for the second-wall checks"
+        n = cloud.pts.shape[0]
+        nbr = np.arange(n * 4, dtype=np.int64).reshape(n, 4)
+        out, stats, nb = P.bev_densify_cloud(clip, tick, cloud, nbr)
+        assert stats["mem_points"] > 0, stats
+        for a_, b_ in ((out.pts[:n], cloud.pts), (out.cols[:n], cloud.cols), (out.foot[:n], cloud.foot), (out.labels[:n], cloud.labels),
+                       (out.cam_index[:n], cloud.cam_index), (nb[:n], nbr)):
+            assert np.array_equal(a_, b_), "camera points and their neighbours come first and are untouched"
+        res = DZ.densify(clip.to_world(cloud.pts, tick), cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, ground_ids=ground,
+                         dynamic_ids=dynamic, memory=clip.bev_memory, t_now=float(clip.t[tick]), agreement=False)
+        tail_w = np.concatenate([res.mem_pts, res.fill_pts])
+        assert out.pts.shape[0] == n + tail_w.shape[0] and tail_w.shape[0] > 0
+        assert np.allclose(out.pts[n:], clip.to_origin(tail_w, tick), atol=1e-6)
+        assert np.array_equal(out.cam_index[n:], np.concatenate([res.mem_source, res.fill_source]))
+        assert nb.shape == (out.pts.shape[0], 4) and np.all(nb[n:] == -1)
+        # held-out is a second wall inside bev_densify_cloud: pillarL points in the input must not change what is appended
+        keep = cloud.cam_index != HO
+        sub = F.MergedCloud(cloud.pts[keep], cloud.cols[keep], cloud.foot[keep], cloud.labels[keep], cloud.cam_index[keep], cloud.used_cams)
+        # pillarL "sees" exactly the cells memory would draw: they are only drawn when pillarL is held out
+        m = min(60, res.mem_pts.shape[0])
+        ex = F.MergedCloud(clip.to_origin(res.mem_pts[:m] + np.array([0.0, 0.0, 0.0]), tick), res.mem_cols[:m], np.full(m, 0.3),
+                           np.full(m, 2, sub.labels.dtype), np.full(m, HO, sub.cam_index.dtype), cloud.used_cams)
+        cloud = F.MergedCloud(np.concatenate([sub.pts, ex.pts]), np.concatenate([sub.cols, ex.cols]), np.concatenate([sub.foot, ex.foot]),
+                              np.concatenate([sub.labels, ex.labels]), np.concatenate([sub.cam_index, ex.cam_index]), cloud.used_cams)
+        clip.held_out = "pillarL"
+        full_o, _s, _n = P.bev_densify_cloud(clip, tick, cloud, None)
+        sub_o, _s2, _n2 = P.bev_densify_cloud(clip, tick, sub, None)
+        t_full, t_sub = full_o.pts[cloud.pts.shape[0]:], sub_o.pts[sub.pts.shape[0]:]
+        assert t_full.shape == t_sub.shape and np.array_equal(t_full, t_sub), "held-out points influenced what is drawn/filled"
+        clip.held_out = None
+        ctl_o, _s3, _n3 = P.bev_densify_cloud(clip, tick, cloud, None)
+        assert not (ctl_o.pts[cloud.pts.shape[0]:].shape == t_sub.shape and np.array_equal(ctl_o.pts[cloud.pts.shape[0]:], t_sub)), \
+            "control: with nothing held out the pillarL points must matter"
+        # held-out is a second wall inside bev_ingest
+        def ingest_state(cl, cld):
+            cl.bev_memory = DZ.BevMemory()
+            P.bev_ingest(cl, tick, cld)
+            m = cl.bev_memory
+            return len(m), m._pos.tobytes(), m._rgb.tobytes(), m._t.tobytes()
+        clip.held_out = "pillarL"
+        assert ingest_state(clip, cloud) == ingest_state(clip, sub), "held-out points entered the BEV memory"
+        clip.held_out = None
+        assert ingest_state(clip, cloud) != ingest_state(clip, sub), "control: pillarL points enter memory when not held out"
+        # dynamic-labelled points never enter memory
+        dyn = cloud.labels.copy()
+        dyn[np.arange(dyn.size) % 5 == 0] = 7
+        dcloud = F.MergedCloud(cloud.pts, cloud.cols, cloud.foot, dyn, cloud.cam_index, cloud.used_cams)
+        clip.bev_memory = DZ.BevMemory()
+        P.bev_ingest(clip, tick, dcloud)
+        assert len(clip.bev_memory) > 0 and not np.any(np.isin(clip.bev_memory._lab, [7, 8, 9]))
+        clip.bev_memory = DZ.BevMemory()
+        P.bev_ingest(clip, tick, cloud)
+        assert len(clip.bev_memory) > 0
+        # --held-out reaches the clip and the memory is skipped for it: metrics record what the run held out
+        outd = tmp / "out_ho"
+        P.main(["--clip", str(cdir), "--out", str(outd), "--start", "4", "--frames", "1", "--stills", "0", "--width", "160", "--height", "90",
+                "--bev-densify", "--held-out", "pillarL"])
+        mj = json.loads((outd / "metrics.json").read_text())
+        assert mj.get("held_out") == "pillarL" and mj.get("bev_densify") is True, mj
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("check_preview_bev_contract OK")
+
+
+
+def check_eval_cli() -> None:
+    """rv_bev_densify_eval: exit 2 on bad / locked args, exit 3 on NOT JUDGED or zero ticks (no pass/fail booleans), 0 when judged;
+    exploratory output is stamped NOT AC; the held-out camera is never in the cloud."""
+    try:
+        import cv2
+    except ImportError:
+        skip_check("eval_cli", "cv2 not installed")
+        return
+    import rv_bev_densify_eval as EV
+    import test_rv_far_preview as TP
+
+    def code_of(argv):
+        try:
+            return EV.main(argv)
+        except SystemExit as e:
+            return e.code
+
+    tmp = Path(tempfile.mkdtemp(prefix="rv3dev_"))
+    try:
+        cdir = TP.build_clip(tmp / "clip")
+        o = str(tmp / "o.json")
+        base = ["--clip", str(cdir), "--out", o]
+        assert code_of(base + ["--held-out", "nope"]) == 2
+        assert code_of(base + ["--every", "5"]) == 2 and code_of(base + ["--max-ticks", "3"]) == 2 and code_of(base + ["--warmup", "1"]) == 2
+        assert code_of(base + ["--every", "0", "--exploratory"]) == 2 and code_of(base + ["--max-ticks", "0", "--exploratory"]) == 2
+        assert code_of(base + ["--warmup", "-1", "--exploratory"]) == 2
+        assert not Path(o).exists()
+        expl = ["--exploratory", "--every", "1", "--max-ticks", "2", "--warmup", "2"]
+        assert code_of(base + expl + ["--held-out", "pillarL"]) == 0
+        j = json.loads(Path(o).read_text())["summary"]
+        assert j["verdict"] == "judged" and "NOT AC" in j["label"] and "EXPLORATORY" in j["label"] and j["locked_args"] is False
+        assert j["n"] == 2 and j["held_out"] == "pillarL" and j["warmup_ticks"] == 2 and "P4_rss" in j and "P5_time" in j
+        assert j["load_avg_start"] and j["load_avg_end"] and "densify_s_agree_med" in j and "densify_s_render_med" in j
+        # no labels (all-zero sem): NOT JUDGED -> exit 3, neutral numbers, no pass / fail booleans
+        for f in sorted(cdir.glob("raw/*_sem/*/*.png")):
+            old = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
+            cv2.imwrite(str(f), np.zeros_like(old))
+        o2 = str(tmp / "o2.json")
+        assert code_of(["--clip", str(cdir), "--out", o2] + expl + ["--held-out", "main"]) == 3
+        s2 = json.loads(Path(o2).read_text())["summary"]
+        assert s2["verdict"].startswith("NOT JUDGED") and "NOT AC" in s2["label"]
+        assert not any(k.startswith("P") and k[1:2].isdigit() for k in s2), [k for k in s2 if k.startswith("P")]
+        assert s2["rss_gb_bar"] == 3.0 and s2["densify_s_bar"] == 1.5 and s2["rss_gb"] > 0 and s2["densify_s_render_median"] >= 0
+        # zero ticks: the held-out camera has no frames at all -> exit 3, verdict says so
+        real_clip = EV.P.Clip
+
+        class NoMain(real_clip):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self.avail["main"] = []
+
+        EV.P.Clip = NoMain
+        try:
+            o3 = str(tmp / "o3.json")
+            assert code_of(["--clip", str(cdir), "--out", o3, "--exploratory", "--every", "1", "--max-ticks", "2", "--warmup", "0",
+                            "--held-out", "main"]) == 3
+        finally:
+            EV.P.Clip = real_clip
+        s3 = json.loads(Path(o3).read_text())["summary"]
+        assert s3["n"] == 0 and s3["verdict"] == "NOT JUDGED: zero ticks" and not any(k.startswith("P") and k[1:2].isdigit() for k in s3)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("check_eval_cli OK")
+
+
+
+def check_memory_exact() -> None:
+    """Exact-value checks on BevMemory.ingest and the memory-drawn path (written to kill surviving mutants, see mutants_equivalence.md)."""
+    import itertools
+
+    def ing(m, pts, rgb=None, lab=None, t=0.0):
+        p = np.asarray(pts, np.float64).reshape(-1, 3)
+        c = np.zeros((p.shape[0], 3), np.uint8) if rgb is None else np.asarray(rgb, np.uint8).reshape(-1, 3)
+        lb = np.full(p.shape[0], GRASS, np.int32) if lab is None else np.asarray(lab, np.int32)
+        m.ingest(p, c, lb, np.zeros(p.shape[0], np.int8), t, dynamic_ids=DYN)
+
+    def nvox(pts):
+        m = DZ.BevMemory()
+        ing(m, pts)
+        return len(m)
+
+    # constructor limits: the exact boundaries are legal, one step beyond is not
+    DZ.BevMemory(cell_m=DZ.BEV_MIN_CELL_M)
+    DZ.BevMemory(max_age_s=0.5)
+    DZ.BevMemory(max_voxels=1)
+    for kw in ({"cell_m": DZ.BEV_MIN_CELL_M / 2}, {"max_age_s": 0.0}, {"max_voxels": 0}):
+        try:
+            DZ.BevMemory(**kw)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"BevMemory({kw}) must raise")
+    # range / finiteness gate (x, y at the limit are kept, beyond dropped; any non-finite coordinate drops the point)
+    L = DZ.BEV_MAX_ABS_M
+    keep_pts = [[L, 0.1, 0.1], [-L, 0.1, 0.1], [0.1, L, 0.1], [0.1, -L, 0.1]]
+    assert nvox(keep_pts) == 4
+    for bad in ([L + 1.0, 0.1, 0.1], [-L - 1.0, 0.1, 0.1], [0.1, L + 1.0, 0.1], [0.1, -L - 1.0, 0.1],
+                [0.1, 0.1, np.nan], [np.nan, 0.1, 0.1], [0.1, np.inf, 0.1], [0.1, 0.1, -np.inf]):
+        assert nvox([[0.5, 0.5, 0.1], [0.1, 0.1, 0.1], bad]) == 2, bad
+    # voxel boundaries are half-open [k*cell, (k+1)*cell): a point exactly on a boundary belongs to the upper voxel
+    assert nvox([[0.2, 0.1, 0.1], [0.19, 0.1, 0.1]]) == 2
+    assert nvox([[0.1, 0.2, 0.1], [0.1, 0.19, 0.1]]) == 2
+    assert nvox([[0.1, 0.1, 0.2], [0.1, 0.1, 0.19]]) == 2
+    assert nvox([[0.2, 0.1, 0.1], [0.3, 0.1, 0.1]]) == 1 and nvox([[0.1, 0.2, 0.1], [0.1, 0.3, 0.1]]) == 1
+    assert nvox([[0.1, 0.1, 0.2], [0.1, 0.1, 0.3]]) == 1
+    # z bins are clipped at +-2**20 bins: far-away heights collapse, nearby ones do not
+    assert nvox([[0.1, 0.1, 1.0e5], [0.1, 0.1, 1.5e5]]) == 2
+    assert nvox([[0.1, 0.1, 3.0e5], [0.1, 0.1, 4.0e5]]) == 1 and nvox([[0.1, 0.1, -3.0e5], [0.1, 0.1, -4.0e5]]) == 1
+    # z-bin clip limit is exactly +-2**20 bins (209715.2 m): bins 600000 and 800000 differ, both above 2**19 = 524288
+    assert nvox([[0.1, 0.1, 120000.1], [0.1, 0.1, 160000.1]]) == 2
+    assert nvox([[0.1, 0.1, -120000.1], [0.1, 0.1, -160000.1]]) == 2
+    # voxel groups of >= 3 points in one cell, stacked in z: every z-bin boundary is found (not only the first)
+    G = lambda z, x=0.1, y=0.1: [x, y, z]  # noqa: E731
+    m = DZ.BevMemory()
+    ing(m, [G(0.1), G(0.1), G(0.3), G(0.3)])
+    pos, _r, _l, _a = m.query(0.0)
+    assert len(m) == 2 and np.allclose(np.sort(pos[:, 2]), [0.1, 0.3]), pos
+    m = DZ.BevMemory()
+    ing(m, [G(0.1), G(0.3), G(0.5)])
+    pos, _r, _l, _a = m.query(0.0)
+    assert len(m) == 3 and np.allclose(np.sort(pos[:, 2]), [0.1, 0.3, 0.5]), pos
+    m = DZ.BevMemory()
+    ing(m, [G(0.1), G(0.1), G(0.3)])
+    pos, _r, _l, _a = m.query(0.0)
+    assert len(m) == 2 and np.allclose(np.sort(pos[:, 2]), [0.1, 0.3]), pos
+    # a voxel holding 3 points whose positions differ inside the bin: splitting the group would change the stored mean
+    m = DZ.BevMemory()
+    ing(m, [G(0.02), G(0.10), G(0.18)])
+    assert len(m) == 1 and np.allclose(m._pos[0], [0.1, 0.1, 0.10]), m._pos
+    m = DZ.BevMemory()  # a lower voxel comes first in the sorted order, then the 3-point voxel
+    ing(m, [G(-0.5), G(0.02), G(0.10), G(0.18)])
+    o = np.argsort(m._pos[:, 2])
+    assert len(m) == 2 and np.allclose(m._pos[o][1], [0.1, 0.1, 0.10]), m._pos
+    m = DZ.BevMemory()  # lower voxel first, then a voxel observed at t=1 and again at t=2: ONE voxel, the t=2 colour
+    ing(m, [G(-0.5), G(0.1)], rgb=[[3, 3, 3], [1, 1, 1]], t=1.0)
+    ing(m, [G(0.1)], rgb=[[9, 9, 9]], t=2.0)
+    pos, rgb, _l, _a = m.query(2.0)
+    o = np.argsort(pos[:, 2])
+    assert len(m) == 2 and rgb[o].tolist() == [[3, 3, 3], [9, 9, 9]], (len(m), rgb[o].tolist())
+    # merge of old and new voxels: groups of >= 3 rows with the same (cell, z bin) collapse to ONE voxel, newest wins
+    m = DZ.BevMemory()
+    ing(m, [G(0.1), G(0.7)], rgb=[[1, 1, 1], [7, 7, 7]], t=1.0)
+    ing(m, [G(0.1), G(0.1)], rgb=[[9, 9, 9], [9, 9, 9]], t=2.0)
+    ing(m, [G(0.1)], rgb=[[5, 5, 5]], t=1.5)
+    pos, rgb, _l, _a = m.query(2.0)
+    o = np.argsort(pos[:, 2])
+    assert len(m) == 2 and rgb[o].tolist() == [[9, 9, 9], [7, 7, 7]], (len(m), rgb[o].tolist())
+    # voxel mean position / rgb for group shapes A,B,B and A,A,B and A,B,C (the groups are sorted by cell key)
+    A = [0.1, 0.1, 0.1]
+    Bs = [[0.45, 0.1, 0.1], [0.5, 0.1, 0.1], [0.55, 0.1, 0.1]]
+    rgbs = [[10, 20, 30], [11, 21, 31], [11, 21, 32]]
+    m = DZ.BevMemory()
+    ing(m, [A] + Bs, rgb=[[1, 2, 3]] + rgbs)
+    pos, rgb, _lab, _age = m.query(0.0)
+    o = np.argsort(pos[:, 0])
+    assert len(m) == 2 and np.allclose(pos[o][0], A) and np.allclose(pos[o][1], [0.5, 0.1, 0.1])
+    assert rgb[o][0].tolist() == [1, 2, 3] and rgb[o][1].tolist() == [11, 21, 31], rgb[o].tolist()  # means 10.67 21 31.0 -> rint 11 21 31
+    m = DZ.BevMemory()
+    ing(m, [[0.05, 0.1, 0.1], [0.15, 0.1, 0.1], [0.45, 0.1, 0.1]], rgb=[[10, 10, 10], [11, 11, 11], [50, 50, 50]])
+    pos, rgb, _l, _a = m.query(0.0)
+    o = np.argsort(pos[:, 0])
+    assert len(m) == 2 and np.allclose(pos[o][0], [0.1, 0.1, 0.1]) and rgb[o][0].tolist() == [10, 10, 10] and rgb[o][1].tolist() == [50, 50, 50]
+    m = DZ.BevMemory()
+    ing(m, [[0.1, 0.1, 0.1], [0.5, 0.1, 0.1], [0.9, 0.1, 0.1]])
+    assert len(m) == 3
+    # newest wins per voxel: the same voxel observed at t=1 and t=2 keeps the t=2 colour and time; older voxel elsewhere stays
+    m = DZ.BevMemory()
+    ing(m, [A, [0.7, 0.1, 0.1]], rgb=[[1, 1, 1], [7, 7, 7]], t=1.0)
+    ing(m, [A], rgb=[[9, 9, 9]], t=2.0)
+    pos, rgb, _l, age = m.query(2.0)
+    o = np.argsort(pos[:, 0])
+    assert len(m) == 2 and rgb[o].tolist() == [[9, 9, 9], [7, 7, 7]] and np.allclose(age[o], [0.0, 1.0])
+    # the float sum never depends on the input order: points of one voxel that tie on two coordinates and differ on the third
+    rng = np.random.default_rng(5)
+    vals = np.random.default_rng(11).uniform(0.001, 0.199, 10)
+    for axis in range(3):
+        base = np.full((vals.size, 3), 0.05)
+        base[:, axis] = vals
+        def seq(a):  # plain left-to-right float sum (python's sum() is compensated since 3.12)
+            acc = 0.0
+            for v in a.tolist():
+                acc += v
+            return acc
+
+        s_forward = seq(base[:, axis])
+        assert any(seq(base[rng.permutation(vals.size), axis]) != s_forward for _ in range(50)), "power: the sum must be order dependent"
+        ref = None
+        for _ in range(12):
+            m = DZ.BevMemory()
+            ing(m, base[rng.permutation(vals.size)])
+            cur = m._pos.tobytes()
+            assert ref is None or cur == ref, f"axis {axis}: voxel mean depends on input order"
+            ref = cur
+    # capacity: exactly max_voxels voxels are all kept; one more drops the oldest
+    m = DZ.BevMemory(max_voxels=3)
+    ing(m, [[0.1, 0.1, 0.1], [0.5, 0.1, 0.1], [0.9, 0.1, 0.1]], t=1.0)
+    assert len(m) == 3
+    ing(m, [[1.3, 0.1, 0.1]], t=2.0)
+    assert len(m) == 3 and not np.any(np.isclose(m._pos[:, 0], 0.1))
+    # drawn path: a memory-only voxel in the lowest-key cell is drawn; one voxel / one donor cell fills when min_donors allows it
+    mem = DZ.BevMemory()
+    ing(mem, [[-50.0, -50.0, 0.0]], t=0.0)
+    cam = cloud_from_cells([(3, 3), (4, 3), (3, 4), (4, 4)], per=2)
+    res = DZ.densify(cam[0], cam[1], np.full(cam[0].shape[0], 0.3), cam[2], cam[3], ground_ids=GROUND, dynamic_ids=DYN, memory=mem, t_now=1.0)
+    assert res.stats["mem_points"] == 1 and res.mem_pts[0, 0] == -50.0
+    g1 = DZ.build_bev(*cloud_from_cells([(0, 0)], per=2), ground_ids=GROUND, dynamic_ids=DYN)
+    assert DZ.fill_ground_holes(g1, passes=1, min_donors=1).keys.size == 8
+    cc = cloud_from_cells([(0, 0)], per=2)
+    wall = cloud_from_cells([(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1)], per=2, label=WALL)
+    g2 = DZ.build_bev(*cat(cc, wall), ground_ids=GROUND, dynamic_ids=DYN)
+    assert DZ.fill_ground_holes(g2, passes=1, min_donors=1).keys.size == 1
+    # foot cap: a foot exactly at the cap is not counted as capped
+    full = cloud_from_cells([(i, j) for i in range(5) for j in range(5)], per=2)
+    exact = np.full(full[0].shape[0], DZ.FOOT_CELL_GAIN * DZ.BEV_CELL_M)
+    r_ex = DZ.densify(full[0], full[1], exact, full[2], full[3], ground_ids=GROUND, dynamic_ids=DYN)
+    r_hi = DZ.densify(full[0], full[1], exact * 2.0, full[2], full[3], ground_ids=GROUND, dynamic_ids=DYN)
+    assert r_ex.stats["foot_capped"] == 0 and r_hi.stats["foot_capped"] > 0
+    print("check_memory_exact OK")
+
+
+
+def check_preview_render_path() -> None:
+    """Render path does not pay for agreement stats; fills / memory points are appended after the camera points."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("preview_render_path", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+
+    tmp = Path(tempfile.mkdtemp(prefix="rv3drp_"))
+    real = P.DZ.densify
+    seen = {}
+
+    def spy(*a, **k):
+        seen.update(k)
+        return real(*a, **k)
+
+    try:
+        clip = P.Clip(TP.build_clip(tmp))
+        clip.bev_densify = True
+        P.DZ.densify = spy
+        P.render_tick(clip, 5, P.make_chase(160, 90), None, "all", P.road_classes(clip.sem), "green", 10.0, enh=P.make_enhance(clip))
+        assert seen.get("agreement") is False, seen
+        assert "memory" in seen and "t_now" in seen
+    finally:
+        P.DZ.densify = real
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("check_preview_render_path OK")
 
 
 # ---------------------------------------------------------------- hypothesis properties
@@ -750,7 +1363,145 @@ if given is not None:
         assert np.array_equal(a.fill_pts, b.fill_pts) and a.stats == b.stats, "I8"
         assert np.all(b.grid.point_cell[cl[0].shape[0]:] == -1) and np.all(np.isfinite(b.foot))
 
-    PROPS = [prop_permutation_invariant, prop_fill_contract, prop_held_out_invariant, prop_nonfinite_is_inert]
+
+    def _frames(draw):
+        k = draw(st.integers(1, 3))
+        return [draw(scenes) for _ in range(k + 1)]  # k past frames + the current one
+
+    frame_sets = st.composite(lambda draw: _frames(draw))()
+
+    def _build_mem(frames, ho=None, perm_seed=None):
+        m = DZ.BevMemory()
+        for k, f in enumerate(frames[:-1]):
+            if perm_seed is not None:
+                pm = np.random.default_rng(perm_seed + k).permutation(f[0].shape[0])
+                f = tuple(x[pm] for x in f)
+            m.ingest(*f, 3.0 * k, dynamic_ids=DYN, held_out_source=ho)
+        return m
+
+    def _car_cells(f):
+        car = np.isin(f[2], list(DYN)) & np.all(np.isfinite(f[0]), axis=1)
+        return {(a + dx, b + dy) for a, b in cells_of(f[0][car]) for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+
+    @PSET
+    @given(frame_sets, st.sampled_from([0.0, 2.0, 7.0, 10.0, 10.5, 25.0]))
+    def prop_memory_contract(frames, extra):
+        """dynamic never drawn / over-cap never drawn / memory before invented fill."""
+        mem = _build_mem(frames)
+        cur = frames[-1]
+        t_now = 3.0 * (len(frames) - 2) + extra
+        res = run(cur, memory=mem, t_now=t_now)
+        assert not np.isin(res.mem_labels, list(DYN)).any() and not np.isin(mem.query(t_now)[2], list(DYN)).any()
+        now_block = _car_cells(cur)
+        mc = np.floor(res.mem_pts[:, :2] / C).astype(int)
+        for (a, b), age in zip(map(tuple, mc.tolist()), res.mem_age):
+            assert (a, b) not in now_block, "never drawn next to a car seen now"
+            assert 0.0 <= age <= DZ.MEMORY_FILL_MAX_AGE_S, "never over the cap"
+            k = int(round((t_now - age) / 3.0))
+            assert abs(t_now - age - 3.0 * k) < 1e-9
+            for j in range(k, len(frames) - 1):
+                assert (a, b) not in _car_cells(frames[j]), "a car seen at or after the voxel was stored erases it"
+        fin = np.all(np.isfinite(cur[0]), axis=1)
+        assert not (cells_of(res.mem_pts) & cells_of(cur[0][fin])), "a camera-seen cell is never drawn from memory"
+        elig = cells_of(mem.query(t_now)[0])
+        assert not (fill_cells(res) & elig), "memory takes precedence over invented fill"
+        assert not (fill_cells(res) & cells_of(res.mem_pts))
+        assert np.all(np.isin(res.fill_labels, list(GROUND)))
+
+    @PSET
+    @given(frame_sets, st.sampled_from([3, 1]), st.integers(0, 2 ** 16), st.sampled_from([0.0, 4.0]))
+    def prop_held_out_memory_isolation(frames, ho, seed, extra):
+        """Mutating the held-out cam's data in ALL past frames (and now) gives byte-identical output (pillarL=3, main=1)."""
+        rng = np.random.default_rng(seed)
+
+        def mutate(f):
+            p, c, lab, s = (np.array(x) for x in f)
+            m = s == ho
+            n = int(m.sum())
+            p[m] = np.stack([rng.uniform(-3, 3, n), rng.uniform(-3, 3, n), rng.uniform(-1, 3, n)], 1)
+            c[m] = rng.integers(0, 256, (n, 3), dtype=np.uint8)
+            lab[m] = rng.choice([ASPHALT, CAR, WALL, -1, GRASS], n)
+            en = int(rng.integers(0, 6))
+            ep = np.stack([rng.uniform(-3, 3, en), rng.uniform(-3, 3, en), rng.uniform(-1, 3, en)], 1)
+            if rng.random() < 0.3:
+                ep[::2] = np.nan
+            return (np.concatenate([p, ep]), np.concatenate([c, rng.integers(0, 256, (en, 3), dtype=np.uint8)]),
+                    np.concatenate([lab, rng.choice([CAR, ASPHALT], en).astype(np.int32)]),
+                    np.concatenate([s, np.full(en, ho, np.int8)]))
+
+        frames2 = [mutate(f) for f in frames]
+        t_now = 3.0 * (len(frames) - 2) + extra
+        outs = []
+        for fr in (frames, frames2):
+            mem = _build_mem(fr, ho=ho)
+            res = run(fr[-1], memory=mem, t_now=t_now, held_out_source=ho)
+            q = mem.query(t_now)
+            outs.append((mem._pos.tobytes(), mem._rgb.tobytes(), mem._lab.tobytes(), mem._t.tobytes(), mem._ck.tobytes(),
+                         mem._iz.tobytes(), q[0].tobytes(), res.fill_pts.tobytes(), res.fill_cols.tobytes(),
+                         res.fill_labels.tobytes(), res.fill_foot.tobytes(), res.mem_pts.tobytes(), res.mem_cols.tobytes(),
+                         res.mem_labels.tobytes(), res.mem_age.tobytes(), res.mem_foot.tobytes(), repr(res.stats)))
+        assert outs[0] == outs[1], "held-out camera data influenced the output"
+
+    @PSET
+    @given(frame_sets, st.integers(0, 2 ** 16))
+    def prop_memory_deterministic(frames, seed):
+        t_now = 3.0 * (len(frames) - 2) + 1.0
+        a_mem = _build_mem(frames)
+        b_mem = _build_mem(frames, perm_seed=seed)
+        cur = frames[-1]
+        pm = np.random.default_rng(seed + 99).permutation(cur[0].shape[0])
+        a = run(cur, memory=a_mem, t_now=t_now)
+        b = run(tuple(x[pm] for x in cur), memory=b_mem, t_now=t_now)
+        for nm in ("_pos", "_rgb", "_lab", "_t", "_ck", "_iz"):
+            assert getattr(a_mem, nm).tobytes() == getattr(b_mem, nm).tobytes(), nm
+        for name in ("mem_pts", "mem_cols", "mem_labels", "mem_age", "mem_foot", "fill_pts", "fill_cols"):
+            assert getattr(a, name).tobytes() == getattr(b, name).tobytes(), name
+        c = run(cur, memory=a_mem, t_now=t_now)
+        assert c.mem_pts.tobytes() == a.mem_pts.tobytes() and repr(c.stats) == repr(a.stats), "no state between calls"
+
+    @PSET
+    @given(st.sets(st.tuples(st.integers(-6, 6), st.integers(-6, 6)), max_size=30), frame_sets,
+           st.sampled_from([0.0, 3.0, 12.0]), st.integers(0, 2 ** 16))
+    def prop_splats_never_overdraw_camera_pixels(holes, frames, extra, seed):
+        """A pixel the plain render draws keeps its colour with fills + memory unless the new point is strictly nearer."""
+        gnd = cloud_from_cells(block(-8, 9, -8, 9, holes), per=3, seed=seed)
+        cl = cat(gnd, frames[-1])
+        mem = _build_mem(frames)
+        t_now = 3.0 * (len(frames) - 2) + extra
+        res = run(cl, memory=mem, t_now=t_now, cap_foot=False)
+        cam = _render_cam()
+        fin = np.all(np.isfinite(cl[0]), axis=1)
+        off = F.render_splats(cl[0][fin], cl[1][fin], np.full(int(fin.sum()), 0.5), cam)
+        pts = np.concatenate([cl[0][fin], res.fill_pts, res.mem_pts])
+        cols = np.concatenate([cl[1][fin], res.fill_cols, res.mem_cols])
+        foot = np.concatenate([np.full(int(fin.sum()), 0.5), res.fill_foot, res.mem_foot])
+        on = F.render_splats(pts, cols, foot, cam)
+        seen = off.observed
+        changed = seen & (np.any(on.rgb != off.rgb, axis=-1) | (on.depth_m != off.depth_m))
+        assert np.all(on.observed[seen]), "a drawn pixel stays drawn"
+        assert np.all(on.depth_m[changed] < off.depth_m[changed]), "only a strictly nearer new point may overdraw"
+        assert not np.any(np.any(on.rgb != off.rgb, axis=-1) & (on.depth_m == off.depth_m) & seen)
+
+    @PSET
+    @given(st.lists(st.tuples(st.floats(0, 0.19), st.floats(0, 0.19), st.sampled_from([1e16, 1.0, -1e16, 3.0, 2.0, 1e-3, 0.0])),
+                    min_size=3, max_size=8), st.integers(0, 2 ** 16))
+    def prop_agreement_permutation_invariant(rows, seed):
+        pts = np.array(rows, np.float64)
+        n = pts.shape[0]
+        c = np.zeros((n, 3), np.uint8)
+        c[:, 0] = np.arange(n) * 7
+        cam = np.zeros(n, np.int8)
+        cam[::3] = 1
+        res = []
+        for pm in (np.arange(n), np.random.default_rng(seed).permutation(n)):
+            r = DZ.densify(pts[pm], c[pm], np.full(n, 0.5), np.full(n, ASPHALT, np.int32), cam[pm], ground_ids=GROUND,
+                           dynamic_ids=DYN)
+            res.append(repr(r.stats))
+        assert res[0] == res[1], "agreement stats must not depend on input order (bitwise)"
+
+    PROPS = [prop_permutation_invariant, prop_fill_contract, prop_held_out_invariant, prop_nonfinite_is_inert,
+             prop_memory_contract, prop_held_out_memory_isolation, prop_memory_deterministic,
+             prop_splats_never_overdraw_camera_pixels, prop_agreement_permutation_invariant]
 else:
     PROPS = []
 
@@ -768,7 +1519,9 @@ CHECKS = [check_tags_and_cam_count, check_small_holes_filled_edges_not_grown, ch
           check_dynamic_untouched, check_curb_not_filled, check_foot_cap, check_agreement, check_held_out_never_fused,
           check_fuzz, check_two_cam_ground_plane, check_camera_geometry, check_preview_flag, check_contract_constants,
           check_key_codec, check_in_sorted_and_mode, check_cell_stats_exact, check_fill_rules_exact, check_cap_edge_direction,
-          check_agreement_reference, check_memory_input, check_more_guards]
+          check_agreement_reference, check_memory_input, check_more_guards, check_bevmemory_ingest_api,
+          check_memory_fill_basic, check_memory_precedence_and_age, check_memory_dynamic_rule, check_agreement_tie_order,
+          check_shared_hole_gain, check_preview_heldout_isolation, check_preview_render_path, check_preview_bev_contract, check_eval_cli, check_memory_exact]
 
 
 def main() -> None:

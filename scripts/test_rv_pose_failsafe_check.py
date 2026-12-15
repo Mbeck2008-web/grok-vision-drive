@@ -98,6 +98,24 @@ def f3_wide_tamper_and_exit_code() -> None:
     print("F3 OK: wide identified at lag 0 fails the flag check; wide applying a lag fails; a failing run exits 3")
 
 
+def f4_negative_graded_lag_is_graded() -> None:
+    # a camera injected in (-0.2, 0) is GRADED: correctly identified and recovered it must pass the every-camera rule (kills a threshold moved from -0.2 to 0)
+    import rv_pose_failsafe_check as F
+    import rv_pose_synth as S
+    tmp = Path(tempfile.mkdtemp(prefix="rvpose_f4_"))
+    old = dict(F.OTHERS)
+    F.OTHERS = {"narrow": -0.057, "narrowB": 0.067}
+    try:
+        S.write_clip(tmp, {**F.OTHERS, "wide": F.CASES["A"]}, 46, seed=F.SEED)
+        r = _quiet(F.judge_case, tmp, F.CASES["A"], log=lambda *_: None)
+    finally:
+        F.OTHERS = old
+    n = r["per_cam_wrong_lag_rule"]["narrow"]
+    assert n["injected_s"] == -0.057 and n["identified"] and abs(n["applied_s"] + 0.057) <= r["recovery_bar_s"], n  # precondition: it really was recovered
+    assert n["rule"].startswith("graded") and n["ok"] and r["c5_every_camera_no_wrong_applied_lag"], n
+    print("F4 OK: narrow injected -0.057 s is graded and passes when recovered")
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("F1-F2", "cv2 not installed")
@@ -105,6 +123,7 @@ def main() -> None:
     f1_runner_passes()
     f2_every_camera_checked()
     f3_wide_tamper_and_exit_code()
+    f4_negative_graded_lag_is_graded()
     print("test_rv_pose_failsafe_check: OK")
 
 

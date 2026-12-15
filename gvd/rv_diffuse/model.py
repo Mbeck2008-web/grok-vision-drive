@@ -386,6 +386,7 @@ class RVSmoother(nn.Module):
         strict=False: legacy low-band mode (VALID low band locked, MEMORY / UNKNOWN free)."""
         rv = check_rv(rv)
         tri = tri_state(valid, rv.shape[:2], binary_mask)
+        self.timesteps(steps)          # caller error (bad steps) raises; it is not a runtime failure to fall back from
         if not fallback:
             return self._smooth_checked(rv, tri, steps, strict, seed)
         t0 = time.perf_counter()

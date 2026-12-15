@@ -414,7 +414,7 @@ def main(argv=None) -> None:
         if split is None:
             raise SystemExit(f"clip {name!r} is in neither split of {a.split}: refusing to build (split is by clip)")
         st = new_stats()
-        tp = tdir / f"trace_{name}.jsonl"
+        tp = tdir / f"trace_{name}_{a.tag}.jsonl"
         tp.unlink(missing_ok=True)
         build_clip_pairs(Path(d), name, split, out, [c for c in a.cams.split(",") if c], size=a.size, tick_stride=a.tick_stride, warm=a.warm,
                          max_pairs=a.max_pairs, stats=st, trace_path=tp, label_ok=name not in a.no_label, far_at_cap=a.far_at_cap, max_dt=a.max_dt)

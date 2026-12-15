@@ -34,16 +34,30 @@ def signal_tick_row(t: Any, raw: Any, err: str | None) -> dict[str, Any]:
     return {"t": t, "signals": raw}
 
 
-def append_signal_tick(path: Path | str, bng: Any, t: Any) -> None:
-    """Append one signal payload. A missing API or a bad write does not raise."""
+def append_signal_row(path: Path | str, t: Any, raw: Any, err: str | None) -> None:
+    """Write one ``signals.jsonl`` row for an already-read reply. A bad write does not raise.
+
+    The one place that turns ``(t, raw, err)`` into bytes: ``append_signal_tick`` (read, then write) and the
+    send-ahead path (``python/collect/signals_prefetch.py``: read earlier, write here) share it, so a row is the
+    same bytes whichever way its reply was fetched.
+    """
     try:
-        raw, err = read_map_node_signals(bng)
         text = json.dumps(signal_tick_row(t, raw, err), sort_keys=True)
     except Exception as exc:  # noqa: BLE001 — the collect keeps going
-        try:
-            text = json.dumps({"err": f"signals tick failed: {exc}", "t": t}, sort_keys=True)
-        except Exception:
+        text = _signal_failure_text(exc, t)
+        if text is None:
             return
+    _append_signal_text(path, text)
+
+
+def _signal_failure_text(exc: BaseException, t: Any) -> str | None:
+    try:
+        return json.dumps({"err": f"signals tick failed: {exc}", "t": t}, sort_keys=True)
+    except Exception:
+        return None
+
+
+def _append_signal_text(path: Path | str, text: str) -> None:
     try:
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -51,6 +65,18 @@ def append_signal_tick(path: Path | str, bng: Any, t: Any) -> None:
             handle.write(text + "\n")
     except Exception:
         return
+
+
+def append_signal_tick(path: Path | str, bng: Any, t: Any) -> None:
+    """Append one signal payload. A missing API or a bad write does not raise."""
+    try:
+        raw, err = read_map_node_signals(bng)
+        text = json.dumps(signal_tick_row(t, raw, err), sort_keys=True)
+    except Exception as exc:  # noqa: BLE001 — the collect keeps going
+        text = _signal_failure_text(exc, t)
+        if text is None:
+            return
+    _append_signal_text(path, text)
 
 
 def _log_once(kind: str, detail: str) -> None:

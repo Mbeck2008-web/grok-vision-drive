@@ -221,6 +221,111 @@ def test_f6_live_percam_hand() -> None:
     print("test_rv_clip015_harness: F6 live per-cam hand fixture OK", r)
 
 
+# ------------------------------------------------------------------ boundary fixtures, one per surviving Skeptic mutant (verdict_1ad8825, Fix 1-6)
+# Each fixture sits ON the threshold, so the real code and the mutant give different answers. Expected values are computed BY HAND below.
+def _square():
+    """200x200 canvas, observed 140x140 square (rows 30..169, cols 30..169)."""
+    obs = np.zeros((200, 200), bool)
+    obs[30:170, 30:170] = True
+    return obs
+
+
+def test_b1_hatch_area_bar_hand() -> None:
+    """B1 (kills H1: area >= 15 -> >= 8). Two horizontal 1 px gaps inside the square, far apart:
+       gap A: row 70, cols 60..73 = 14 px long. gap B: row 120, cols 60..74 = 15 px long.
+       Both are 1 px high, so the 5x5 opening removes them -> both thin. Both have max bbox side >= 10 (14 and 15).
+       Area bar: A 14 < 15 -> NOT a hatch line; B 15 >= 15 -> a hatch line. (Mutant >= 8 would count A too.)
+       HAND: hatch_lines = 1; thin_hole_px = 14 + 15 = 29."""
+    obs = _square()
+    obs[70, 60:74] = False
+    obs[120, 60:75] = False
+    r = H.hatch(obs)
+    assert r["hatch_lines"] == 1, r
+    assert r["thin_hole_px"] == 29, r
+    print("test_rv_clip015_harness: B1 hatch area bar boundary OK (14 px not counted, 15 px counted -> 1)")
+
+
+def test_b2_opening_kernel_hand() -> None:
+    """B2 (kills H2: opening 5x5 -> 3x3). One gap 3 px wide x 12 px long: rows 80..91, cols 100..102.
+       5x5 opening: a 3 px wide gap cannot hold the 5x5 kernel -> removed -> thin. (3x3 opening: the middle column survives -> not thin.)
+       Component area 3 * 12 = 36 >= 15, max bbox side 12 >= 10 -> a hatch line.
+       HAND: thin_hole_px = 36; hatch_lines = 1."""
+    obs = _square()
+    obs[80:92, 100:103] = False
+    r = H.hatch(obs)
+    assert r["thin_hole_px"] == 36, r
+    assert r["hatch_lines"] == 1, r
+    print("test_rv_clip015_harness: B2 opening kernel boundary OK (3 px wide gap thin -> 36 px, 1 line)")
+
+
+def test_b3_disc_strict_bar_hand() -> None:
+    """B3 (kills H3: d > 8 -> d >= 8). Two memory points 32 m in front of the chase (z = 32 m is exact in float; at 40 m the F1 point
+       came out 7.999999999999998). foot = d * z / fy with d = 8 and d = 8.5.
+       HAND: fy * foot / z = 8 * 32 / 32 = 8.0 exactly -> NOT > 8; 8.5 > 8 -> counted. disc share = 100 * 1 / 2 = 50.0 %.
+       (Mutant >= 8 would count both -> 100 %.)"""
+    chase = chase_pose_preset("far", 960, 540)
+    pts, foot = _disc_points(chase, [8.0, 8.5], 32.0)
+    z = H.chase_z(pts, chase)
+    d = chase.fy * foot / z
+    assert d[0] == 8.0, d  # the fixture really sits on the bar
+    n, g = H.disc_counts(pts, foot, chase)
+    assert (n, g) == (2, 1), (n, g)
+    assert round(100.0 * g / n, 3) == 50.0
+    print("test_rv_clip015_harness: B3 disc strict bar OK (d exactly 8.0 not counted, 1 of 2 -> 50.0 %)")
+
+
+def test_b4_smear_seen_tolerance_hand() -> None:
+    """B4 (kills H4: seen tolerance rel 5 % -> 10 %). Source camera = chase camera, source depth 10 m everywhere.
+       One 10 x 10 memory-fill block drawn at 10.8 m. |dz| = 0.8 m.
+       5 % rule: tol = max(0.5, 0.05 * 10.8) = 0.54 m; 0.8 > 0.54 -> not seen; source nearer: 10 < 10.8 - 0.54 = 10.26 -> smear.
+       (10 % rule: tol = max(0.5, 0.10 * 10.8) = 1.08 m; 0.8 <= 1.08 -> seen -> not smear.)
+       HAND: smear_any = 100."""
+    cam = camera_from_angles("main", (0.0, 0.0, 1.0), 0.0, 0.0, 40.0, 320, 180, near_m=0.05, far_m=1e6)
+    views = [("main", cam, np.full((180, 320), 10.0, np.float32), np.zeros((180, 320), np.uint8), None)]
+    obs = np.zeros((180, 320), bool)
+    dep = np.zeros((180, 320), np.float32)
+    obs[80:90, 60:70] = True
+    dep[80:90, 60:70] = np.float32(10.8)
+    assert abs(float(dep[85, 65]) - 10.8) < 1e-6
+    _car, anyb = H.smear_masks(cam, obs, dep, views, set(), 100.0)
+    assert int(anyb.sum()) == 100, int(anyb.sum())
+    print("test_rv_clip015_harness: B4 smear seen-tolerance boundary OK (|dz| 0.8 m at 10.8 m -> 100)")
+
+
+def test_b6_gap_margin_hand() -> None:
+    """B6 (kills H6: gap margin +1 -> +0). Source camera at the chase position, 60 x 80, hfov 60 deg (wider than the far chase),
+       flat depth 40 m, tf None. A wider source spreads neighbouring pixels farther apart in the chase, so some same-surface pairs
+       fall in the margin band. Pairs counted independently below with plain projection arithmetic (numpy only, not the harness):
+       HAND: all 8665 neighbour pairs of visible px are same-surface (flat 40 m). By margin m = spacing - mean diam:
+       vertical pairs: 1472 with m > 1, 608 with 0 < m <= 1; horizontal pairs: 1027 with m > 1, 2198 with 0 < m <= 1.
+       gap (+1): 1472 + 1027 = 2499 -> gap_pairs = 2499, gap_pct = 100 * 2499 / 8665 = 28.840 %.
+       The band 0 < m <= 1 holds 608 + 2198 = 2806 pairs: NOT gaps with +1, gaps with +0 (mutant -> 2499 + 2806 = 5305). gap_pairs > 0."""
+    code = H.load_code(ROOT)
+    chase = chase_pose_preset("far", 960, 540)
+    cam = camera_from_angles("main", (0.0, 0.0, 1.0), 0.0, 0.0, 60.0, 80, 60, near_m=0.05, far_m=1e6)
+    d = np.full((60, 80), 40.0, np.float32)
+    view = F.SourceFrame(cam=cam, rgb=np.full((60, 80, 3), 100, np.uint8), depth_m=d, keep_mask=np.ones((60, 80), bool), stride=1, labels=None)
+    r = H.live_percam_metrics(code, view, None, chase)
+    assert r["gap_same_pairs"] == 8665, r
+    assert r["gap_pairs"] == 2499 and r["gap_pairs"] > 0, r
+    assert r["gap_pct"] == 28.84, r
+    print("test_rv_clip015_harness: B6 gap margin boundary OK (2499 of 8665 -> 28.84 %)", r)
+
+
+def test_b7_connectivity_hand() -> None:
+    """B7 (kills H7: connectivity 8 -> 4). A diagonal 1 px staircase of 15 px: (60+i, 60+i) for i = 0..14.
+       Each px touches the next only at a corner -> ONE component under 8-connectivity, 15 single-px components under 4-connectivity.
+       The staircase is thin (opening removes it). Area 15 >= 15, bbox 15 x 15 -> max side 15 >= 10.
+       HAND: hatch_lines = 1; thin_hole_px = 15. (Mutant 4-connectivity: 15 components of area 1 -> 0 lines.)"""
+    obs = _square()
+    for i in range(15):
+        obs[60 + i, 60 + i] = False
+    r = H.hatch(obs)
+    assert r["hatch_lines"] == 1, r
+    assert r["thin_hole_px"] == 15, r
+    print("test_rv_clip015_harness: B7 connectivity boundary OK (diagonal staircase -> 1 line)")
+
+
 # ------------------------------------------------------------------ pinned definitions
 def test_p_pinned_definitions() -> None:
     want = dict(disc_share="memory_layer", live_percam="reported_as_live_disc_pct_and_gap_pct", smear="smear_any", hatch="hatch_lines_thin_hole_px",
@@ -298,6 +403,12 @@ def main() -> None:
     test_f6_live_percam_hand()
     test_p_pinned_definitions()
     test_p5_smear_pose_row()
+    test_b1_hatch_area_bar_hand()
+    test_b2_opening_kernel_hand()
+    test_b3_disc_strict_bar_hand()
+    test_b4_smear_seen_tolerance_hand()
+    test_b6_gap_margin_hand()
+    test_b7_connectivity_hand()
     test_d_real_runs_deterministic()
     print("PASS test_rv_clip015_harness")
 

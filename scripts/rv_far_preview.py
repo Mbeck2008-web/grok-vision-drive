@@ -87,11 +87,13 @@ def ego_rot(d, u) -> np.ndarray:
 
 
 class Clip:
+    hatch_bridge = False  # class default: Clips built without __init__ (object.__new__ in tests) keep the bridge off
     def __init__(self, clip: Path, far_at_cap: bool = False):
         self.dir = Path(clip)
         # opt-in (--far-at-cap): a NON-sky pixel at the sensor's no-return value is drawn at the sensor far range
         # (rv_far_depth.depth_cap_m) instead of being dropped; default OFF = output identical to main
         self.far_at_cap = bool(far_at_cap)
+        self.hatch_bridge = False  # --hatch-bridge (far path with round splats only): same-surface elongated bridge, opt-in, default off = output identical to rv-splats
         self.splat_px = None  # rv-splats: --splat-px (far path only): round splats of this minimum diameter instead of dots / rectangles
         clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
@@ -265,6 +267,10 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
         nb = RFD.merged_neighbours(items)  # v5: source-grid neighbours of the merged cloud (only when nothing was thinned)
         if nb.shape[0] == cloud.pts.shape[0]:
             nbr_out.append(nb)
+            if clip.hatch_bridge:
+                dep = RFD.merged_source_depth(items)  # hatch bridge: planar source depth of the same points
+                if dep.shape[0] == nb.shape[0]:
+                    nbr_out.append(dep)
     return cloud, used
 
 
@@ -509,7 +515,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     pts = cloud.pts
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
         sc = RFD.render_far(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, neighbours=nbr_out[0] if nbr_out else None,
-                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px}))
+                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px, **({"bridge_depth_m": nbr_out[1]} if clip.hatch_bridge and len(nbr_out) > 1 else {})}))
     else:
         sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
     img = sc.rgb.copy()
@@ -675,6 +681,8 @@ def parse_args(argv=None):
     ap.add_argument("--splat-px", type=float, default=None,
                     help="with --far-at-cap: draw points (and the memory layer) as round soft splats of at least this diameter in px "
                          "(default off = dots / rectangles / square memory tiles; 0 = off; opt-in: stripes the t160 hillside, no gap rects / bridge)")
+    ap.add_argument("--hatch-bridge", action="store_true",
+                    help="with --far-at-cap and round splats (--splat-px > 0): bridge same-surface neighbour pairs whose splats do not touch (hatch lines on grazing ground); default off")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -790,6 +798,9 @@ def main(argv=None) -> None:
     if a.splat_px is not None and not a.far_at_cap:
         raise SystemExit("--splat-px needs --far-at-cap")
     clip.splat_px = splat_px_from_args(a)
+    if a.hatch_bridge and clip.splat_px is None:
+        raise SystemExit("--hatch-bridge needs --far-at-cap and round splats (--splat-px > 0)")
+    clip.hatch_bridge = bool(a.hatch_bridge)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)

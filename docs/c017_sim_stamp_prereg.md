@@ -213,3 +213,29 @@ The ruling names no seed list; fixed here, before any run: seeds 1,2,3,4,5,6,7,8
 Amendment 4b made the 0.90 stamped-share floor a live NOT JUDGED row. scripts/c017_stamp_share_check.py is that row: exit 3 until a fresh --sim-stamp on recording with a clean code pin exists (clip015, flag-off, empty, unreadable, internal
 error all 3); then 0 at >= 0.90, 1 below. The share is loader-resolved camera frames (rows after the first) / all camera frames. A real recording made with the recorder's default ages (0.1 s + 0.1 s, unproven) will have every stamp "wide": a measured
 FAIL that prints the declared ages, not a NOT JUDGED. Tests in scripts/test_c017_warp_check.py. Timestamp note: the Amendment 4b commit (95a2880) is stamped 10:21:26 by this box's clock while the GVD ruling it quotes is labelled 10:22 AM CT; the clocks of the two agents are not synchronised; the seeds were run after 4b (first run 10:23).
+
+---
+
+## Amendment 5 — 2026-12-15 (Skeptic round 3 on 9065391, /workspace/shared-cache/handoffs/skeptic_findings_9065391.md; committed before any measurement for it)
+
+GVD ruling 10:49 AM CT (end of /workspace/shared-cache/handoffs/c017_sim_stamp_9065391.md) RATIFIED: MIN_COVERAGE = 0.5, MIN_PAIRS = 20, seeds 1-8 as the AC3 set; the 0.1 s age default is UNPROVEN and goes on the IQU45 live-prove list (probes P-A, P-B). The "unratified" wording in 4b/4d/the script comments is superseded.
+
+### F1. Declared ages are locked (Major)
+- Committed floor: AGE_FLOOR_S = 0.1 for both the State age and the render age (= the recorder defaults). RULING: the floor value is my choice until the probes exist; GVD to ratify or replace it.
+- The recorder keeps accepting any value >= 0 and records exactly what was declared (each stamp: sim_state_age_s, sim_render_age_s), and prints a WARNING when a value is below the floor with no probe reference. It does not refuse.
+- Probe reference: recorder arg --sim-probe-ref FILE. Each stamp then also carries sim_probe_ref (the path as given) and sim_probe_sha256 (sha256 of the file at record time); both None without it. (Kept off collect.json/the pin on purpose: the pin is also written into the heartbeat payload, a safety-path file.)
+- Probe file schema c017_probe_v1 (JSON): {"schema": "c017_probe_v1", "source": "IQU45", "probes": {"P-A": {"state_age_max_s": x, "n": N}, "P-B": {"render_age_max_s": y, "n": N}}}, each n >= 100 (mine, GVD to ratify), x and y finite >= 0.
+- Both live checkers (c017_warp_check.py, c017_stamp_share_check.py) read the ages and the reference from the clip's stamped frames and return NOT JUDGED (3) unless: every stamped frame carries ages and one verified reference (file found by absolute path, else relative to the clip dir, else the repo; its sha256 equals sim_probe_sha256; schema valid) and each declared age >= the probe's measured maximum. No verified reference = 3 whatever the declared ages are (below the floor: "refused"; at/above the floor: "unproven"). Ages are printed in the output.
+- Fail-first: clips declaring ages 0/0 (and a probe-less clip at the floor) judged by both checkers: on 9065391 the share checker returns 0 or 1 for them, not 3.
+
+### F2. Default-age recording (Minor)
+Supersedes Amendment 4d: the stamped-share row on a recording whose ages are not probe-verified is NOT JUDGED (3), not FAIL. GVD 10:49: every live stamp wide with the defaults is expected, on the live-prove list.
+
+### F3. Rate stress (Minor, pending)
+I run my own stress before touching the bound: stub knob rate_lo/rate_hi (sim rate per tick U(0.15, 2.5) instead of U(0.55, 1.0)), the four stale cases of B1 with the declared age = the true lag, seeds 1-5, 40 polls, P1 placement, plus a wide-rate run of the AC3 matrix on seeds 1-8. Required: 0 frames whose true error exceeds their declared sim_unc_s + 0.001. If it fails, a follow-up amendment fixes the bound (before the fix is measured) and the failing run is logged as the fail-first. The stub does not model the sim rate changing INSIDE a tick; that stays a disclosed assumption.
+
+### F4. W1 re-measure (Minor)
+The W1 row's PASS requires an independent re-measure of the ratio from the raw IQU45 frames with the pinned eval tool; hashes are a binding, not authentication. The tool (gvd/rv_diffuse/temporal.py and scripts/rv_diffuse_temporal_eval.py on gvd/rv-diff-temporal, #364) needs GT depth, the clip loader and ClipGeo from modules that are not on this branch, so I do NOT reimplement it here. Chosen option: the checker exits 3 whenever it cannot re-measure, which today is always: it still checks the binding, the ages (F1), the coverage and the pin, prints the supplied ratio labelled UNVERIFIED, and never exits 0 or 1 from a supplied number. (A re-measuring implementation would need its own amendment.)
+
+### F5. Comments and logging
+Comments saying "unratified" are refreshed to the 10:49 ruling. Every mutant run, including hand re-runs, is logged to logs/c017/mutants5_*.log (the round-3 W13 and S1-S6 reruns were not logged; they are re-run in logged form).

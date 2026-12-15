@@ -14,7 +14,10 @@ Per pair (prereg docs/rv_diff_cond_prereg.md, D1-D6):
   directly on the output grid (the target intrinsics cropped by the pair's crop and scaled to the pair size);
 - bev = the cell under each pixel: at the pixel's fused point, else at its ray's hit on the ego ground plane (origin z = 0);
   height = the cell top in the ego origin frame, rgb = the cell mean colour.
-Stateless (no world memory). Review / Reality-View only: never a driving-model input; no safety-path imports.
+Stateless by default (no world memory). Opt-in memory fill (prereg amendment 1, docs/rv_diff_cond_prereg_amend1.md): export_pair(...,
+memory_ticks=W>0) ingests the W earlier ticks (target camera held out at each) into #369's rv_bev_densify.BevMemory and densify() draws
+the static remembered cells no camera sees now; depth stays planar z, dynamic cells never come from memory (#369 rule). Default off =
+byte-identical to before. Review / Reality-View only: never a driving-model input; no safety-path imports.
 """
 from __future__ import annotations
 
@@ -119,15 +122,45 @@ def pixel_points(depth, cam: CameraPose, ground_z: float = GROUND_Z_M) -> np.nda
     return pos + t[..., None] * rays
 
 
-def bev_table(res: DZ.DensifyResult):
-    """(sorted cell keys, cell top z (world), cell rgb) over the camera-seen cells + the fill cells."""
+def memory_cells(res: DZ.DensifyResult, cell_m: float):
+    """(keys, top z (world), mean rgb) of the cells drawn from memory: top = max z of the drawn points, rgb = their rounded mean."""
+    mp = np.asarray(res.mem_pts, np.float64).reshape(-1, 3)
+    if mp.shape[0] == 0:
+        return np.empty(0, np.int64), np.empty(0), np.empty((0, 3), np.uint8)
+    k = DZ.cell_keys(np.floor(mp[:, 0] / cell_m).astype(np.int64), np.floor(mp[:, 1] / cell_m).astype(np.int64))
+    uk, inv = np.unique(k, return_inverse=True)
+    inv = inv.reshape(-1)
+    top = np.full(uk.size, -np.inf)
+    np.maximum.at(top, inv, mp[:, 2])
+    n = np.bincount(inv, minlength=uk.size).astype(np.float64)
+    c = np.asarray(res.mem_cols, np.float64).reshape(-1, 3)
+    rgb = np.stack([np.bincount(inv, weights=c[:, j], minlength=uk.size) / n for j in range(3)], 1)
+    return uk, top, np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+
+
+def bev_table(res: DZ.DensifyResult, cell_m: float | None = None):
+    """(sorted cell keys, cell top z (world), cell rgb) over the camera-seen cells + the fill cells (+ the memory-drawn cells when
+    cell_m is given; a cell already in the table keeps its camera / fill entry)."""
     g, fc = res.grid, res.fill
     seen = g.seen & np.isfinite(g.z_max)
     keys = np.concatenate([g.keys[seen], np.asarray(fc.keys, np.int64)])
     top = np.concatenate([g.z_max[seen], np.asarray(fc.z, np.float64)])
     rgb = np.concatenate([g.rgb[seen], np.asarray(fc.rgb, np.uint8).reshape(-1, 3)])
+    if cell_m is not None:
+        mk, mt, mr = memory_cells(res, cell_m)
+        new = ~np.isin(mk, keys)
+        keys, top, rgb = np.concatenate([keys, mk[new]]), np.concatenate([top, mt[new]]), np.concatenate([rgb, mr[new]])
     o = np.argsort(keys, kind="stable")
     return keys[o], top[o], rgb[o]
+
+
+def nearest_depth(*zs):
+    """(depth, src) of the nearest positive depth among HxW layers; src = index into zs of the winner (first on a tie), -1 = none."""
+    st = np.stack([np.where(z > 0, z, np.inf) for z in zs])
+    i = np.argmin(st, axis=0)
+    m = np.take_along_axis(st, i[None], 0)[0]
+    ok = np.isfinite(m)
+    return np.where(ok, m, 0.0).astype(np.float32), np.where(ok, i, -1)
 
 
 def sample_bev(depth, cam: CameraPose, table, cell_m: float, *, to_world, to_origin) -> np.ndarray:
@@ -157,19 +190,41 @@ def sample_bev(depth, cam: CameraPose, table, cell_m: float, *, to_world, to_ori
 
 
 def conditioning_from_cloud(pts, cols, foot, labels, source, cam: CameraPose, *, to_world, to_origin, ground_ids, dynamic_ids,
-                            cell_m: float = DZ.BEV_CELL_M, stats: dict | None = None):
-    """(depth HxW float32, bev HxWx4 float32) for cam from an ego-frame cloud that must not contain the target camera."""
+                            cell_m: float = DZ.BEV_CELL_M, stats: dict | None = None, memory=None, t_now=None):
+    """(depth HxW float32, bev HxWx4 float32) for cam from an ego-frame cloud that must not contain the target camera.
+
+    memory (a DZ.BevMemory holding earlier ticks, target camera never in it) + t_now (s) = opt-in memory fill; None = as before.
+    held_out_source is deliberately NOT passed: the target camera is absent from the cloud and from the (reduced) RIG, so a RIG index
+    would name a different camera."""
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     world = np.asarray(to_world(p), np.float64).reshape(-1, 3) if p.shape[0] else p
-    res = DZ.densify(world, cols, foot, labels, source, ground_ids=ground_ids, dynamic_ids=dynamic_ids, memory_pts=None,
+    res = DZ.densify(world, cols, foot, labels, source, ground_ids=ground_ids, dynamic_ids=dynamic_ids, memory=memory, t_now=t_now,
                      cell_m=cell_m, agreement=False)
     fill_o = np.asarray(to_origin(res.fill_pts), np.float64).reshape(-1, 3) if res.fill_pts.shape[0] else np.empty((0, 3))
-    allp = np.concatenate([p[res.keep], fill_o])
-    allf = np.concatenate([np.asarray(res.foot, np.float64), np.asarray(res.fill_foot, np.float64)])
-    depth = zbuffer_depth(allp, allf, cam)
-    bev = sample_bev(depth, cam, bev_table(res), cell_m, to_world=to_world, to_origin=to_origin)
+    cam_f = np.asarray(res.foot, np.float64)
+    fill_f = np.asarray(res.fill_foot, np.float64)
+    extra = {}
+    if memory is None:
+        depth = zbuffer_depth(np.concatenate([p[res.keep], fill_o]), np.concatenate([cam_f, fill_f]), cam)
+        table = bev_table(res)
+    else:
+        mem_o = np.asarray(to_origin(res.mem_pts), np.float64).reshape(-1, 3) if res.mem_pts.shape[0] else np.empty((0, 3))
+        zc = zbuffer_depth(p[res.keep], cam_f, cam)
+        zf = zbuffer_depth(fill_o, fill_f, cam)
+        zm = zbuffer_depth(mem_o, np.asarray(res.mem_foot, np.float64), cam)
+        depth, src = nearest_depth(zm, zf, zc)  # memory first: an exact tie favours it, as in #369's append order
+        table = bev_table(res, cell_m)
+        blocked = DZ._dyn_blocked_keys(res.grid.keys[res.grid.dynamic])
+        mk = DZ.cell_keys(np.floor(res.mem_pts[:, 0] / cell_m).astype(np.int64), np.floor(res.mem_pts[:, 1] / cell_m).astype(np.int64))
+        dyn = np.asarray(sorted(dynamic_ids), np.int64)
+        extra = {"px_mem": int((src == 0).sum()), "px_fill": int((src == 1).sum()), "px_cam": int((src == 2).sum()),
+                 "px_none": int((src < 0).sum()), "mem_points": int(res.mem_pts.shape[0]), "mem_voxels": int(len(memory)),
+                 "mem_cells_drawn": int(np.unique(mk).size),
+                 "mem_dynamic_label_pts": int(np.isin(res.mem_labels, dyn).sum()),  # M4: must be 0
+                 "mem_in_dynamic_3x3_pts": int(np.isin(mk, blocked).sum())}  # M4: must be 0
+    bev = sample_bev(depth, cam, table, cell_m, to_world=to_world, to_origin=to_origin)
     if stats is not None:
-        stats.update({"n_points": int(p.shape[0]), "n_fills": int(res.fill_pts.shape[0]), "n_cells": int(res.grid.keys.size)})
+        stats.update({"n_points": int(p.shape[0]), "n_fills": int(res.fill_pts.shape[0]), "n_cells": int(res.grid.keys.size), **extra})
     return depth, bev
 
 
@@ -226,8 +281,42 @@ def held_out(P, cam: str):
         P.RIG, P.Clip.frame_file = orig_rig, orig_ff
 
 
-def export_pair(P, clip, row: int, cam: str, crop, size: int):
-    """(packed fp16 arrays, info) for one pair: the conditioning of cam at row from every OTHER camera."""
+MEMORY_WARMUP_TICKS = 12  # == rv_far_preview.MEMORY_WARMUP_TICKS (the preview default); prereg amendment 1 M-D2
+
+
+def warm_memory(P, clip, cam: str, row: int, ticks: int, road, dynamic, cache: dict | None = None):
+    """Fresh DZ.BevMemory ingesting ticks max(0, row - ticks) .. row - 1 ascending, the target cam held out at each (never tick row).
+
+    cache (optional, caller-owned) holds each tick's world-frame ingest inputs under (clip.dir, cam, tick); it is pruned to the window
+    and to this (clip, cam), so a run over ascending rows gathers each tick once. Same inputs as without it (a pure speed-up)."""
+    mem = DZ.BevMemory()
+    lo = max(0, int(row) - int(ticks))
+    if cache is not None:
+        for key in [k for k in cache if k[:2] != (clip.dir, cam) or not (lo <= k[2] < int(row))]:
+            del cache[key]
+    n_ing = 0
+    for k in range(lo, int(row)):
+        ent = None if cache is None else cache.get((clip.dir, cam, k))
+        if ent is None:
+            with held_out(P, cam):
+                cl, used = P.gather(clip, k, "all", road)
+            if cam in used or cam in tuple(cl.used_cams):
+                raise HoldoutLeak(f"target cam {cam} in the warm-up cloud of tick {k}")
+            w = np.asarray(clip.to_world(cl.pts, k), np.float64).reshape(-1, 3) if cl.pts.shape[0] else None
+            ent = None if w is None else (w, np.asarray(cl.cols), np.asarray(cl.labels), np.asarray(cl.cam_index), float(clip.t[k]))
+            if cache is not None:
+                cache[(clip.dir, cam, k)] = ent
+        if ent is None:
+            continue
+        mem.ingest(ent[0], ent[1], ent[2], ent[3], ent[4], dynamic_ids=dynamic)  # no held_out_source: the cam is not in the cloud
+        n_ing += 1
+    return mem, n_ing
+
+
+def export_pair(P, clip, row: int, cam: str, crop, size: int, *, memory_ticks: int = 0, gather_cache: dict | None = None):
+    """(packed fp16 arrays, info) for one pair: the conditioning of cam at row from every OTHER camera.
+
+    memory_ticks = 0 (default): stateless, as before. memory_ticks = W > 0: opt-in memory fill from the W earlier ticks (see module doc)."""
     i = int(row)
     tcam = crop_camera(clip.source_pose(cam), crop, size)
     road = P.road_classes(clip.sem)
@@ -238,8 +327,12 @@ def export_pair(P, clip, row: int, cam: str, crop, size: int):
     ground = set(road) | {clip.sem[n] for n in P.BEV_TERRAIN_CLASSES if n in clip.sem}
     dynamic = {clip.sem[n] for n in P.VEHICLE_CLASSES if n in clip.sem}
     st: dict = {}
+    mem, t_now = None, None
+    if int(memory_ticks) > 0:
+        mem, st["mem_ticks_ingested"] = warm_memory(P, clip, cam, i, int(memory_ticks), road, dynamic, gather_cache)
+        t_now = float(clip.t[i])
     depth, bev = conditioning_from_cloud(cloud.pts, cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, tcam,
                                          to_world=lambda q: clip.to_world(q, i), to_origin=lambda q: clip.to_origin(q, i),
-                                         ground_ids=ground, dynamic_ids=dynamic, stats=st)
+                                         ground_ids=ground, dynamic_ids=dynamic, stats=st, memory=mem, t_now=t_now)
     st["source_cams"] = sorted(used)
     return pack(depth, bev), st

@@ -8,13 +8,15 @@ One <split>/<pair name>.npz per pair (keys depth HxW fp16, bev HxWx4 fp16, geo H
 every file + of its pair file) and manifest.sha256. Only each pair's meta member is read (never its target/rv arrays); the
 target camera is held out of its own conditioning (python/viz/rv_diff_cond.held_out). Exit 2 = refused (split sha mismatch,
 a pair in a split its clip is not in, unknown clip), exit 3 = stopped by the projected cache size. Prereg:
-docs/rv_diff_cond_prereg.md. Review / Reality-View only.
+docs/rv_diff_cond_prereg.md + docs/rv_diff_cond_prereg_amend1.md. Opt-in --memory-fill [--memory-warmup N, default 12]: draw static
+remembered cells from the N earlier ticks (#369 BevMemory); default off = byte-identical arrays to before. Review / Reality-View only.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import resource
 import subprocess
 import sys
@@ -72,6 +74,8 @@ def parse_args(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=None, help="export only the first N pairs (smoke / size projection)")
     ap.add_argument("--max-cache-gb", type=float, default=1.5, help="stop (exit 3) when the projected cache exceeds this")
+    ap.add_argument("--memory-fill", action="store_true", help="opt-in: memory fill from earlier ticks (#369 BevMemory); default off")
+    ap.add_argument("--memory-warmup", type=int, default=C.MEMORY_WARMUP_TICKS, help="earlier ticks ingested per pair with --memory-fill (prereg: 12)")
     ap.add_argument("--project-after", type=int, default=8, help="files written before the size projection is checked")
     return ap.parse_args(argv)
 
@@ -99,8 +103,12 @@ def main(argv=None) -> None:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    if a.memory_warmup < 1:
+        refuse(f"--memory-warmup must be >= 1, got {a.memory_warmup}")
+    mem_ticks = int(a.memory_warmup) if a.memory_fill else 0
     entries, runlog, written_bytes = [], [], 0
     loaded: dict = {}
+    gather_cache: dict = {}
     for n, pr in enumerate(pairs, 1):
         m = pr["meta"]
         name = m["clip"]
@@ -109,20 +117,24 @@ def main(argv=None) -> None:
             loaded[name] = P.Clip(clips[name])
         clip = loaded[name]
         t0 = time.time()
-        arrs, info = C.export_pair(P, clip, int(m["row"]), m["cam"], m["crop"], int(m["size"]))
+        arrs, info = C.export_pair(P, clip, int(m["row"]), m["cam"], m["crop"], int(m["size"]), memory_ticks=mem_ticks,
+                                   gather_cache=gather_cache)
         meta = {"pair": f"{pr['split']}/{pr['path'].name}", "pair_sha256": sha256_file(pr["path"]), "clip": name, "cam": m["cam"],
                 "row": int(m["row"]), "crop": list(m["crop"]), "size": int(m["size"]), "split": pr["split"],
                 "source_cams": info["source_cams"], "pair_source_cams": sorted(m.get("source_cams") or []),
                 "depth_kind": C.DEPTH_KIND, "pose": "row ego pose (= the pair's rv / target pose; #365 table not applied)",
                 "contract": "origin/gvd/rv-diff-lora 5e10cb6 gvd/rv_diffuse/geometry.py", "head": head,
                 "n_points": info["n_points"], "n_fills": info["n_fills"]}
+        if mem_ticks:  # memory keys only when on: flag-off meta is unchanged
+            meta["memory_fill"] = {"warmup_ticks": mem_ticks, **{k: info[k] for k in sorted(info) if k.startswith(("px_", "mem_"))}}
         dst = out / pr["split"] / pr["path"].name
         dst.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(dst, meta=np.array(json.dumps(meta, sort_keys=True)), **arrs)
         written_bytes += dst.stat().st_size
         entries.append({"file": meta["pair"], "sha256": sha256_file(dst), "bytes": dst.stat().st_size, "pair_sha256": meta["pair_sha256"]})
         runlog.append({"pair": meta["pair"], "s": round(time.time() - t0, 3), "rss_mb": peak_rss_mb(),
-                       "source_match": info["source_cams"] == meta["pair_source_cams"]})
+                       "source_match": info["source_cams"] == meta["pair_source_cams"], **meta.get("memory_fill", {}),
+                       "cov": round(float((arrs["depth"] > 0).mean()), 5), "load1": round(os.getloadavg()[0], 1)})
         print(f"[{n}/{len(pairs)}] {meta['pair']} {runlog[-1]['s']} s peak {runlog[-1]['rss_mb']} MB", flush=True)
         if n == a.project_after or (n == len(pairs) and n < a.project_after):
             proj_gb = written_bytes / n * len(pairs) / 1e9
@@ -130,7 +142,7 @@ def main(argv=None) -> None:
             if proj_gb > a.max_cache_gb:
                 print(f"stopped: projected {proj_gb:.3f} GB > {a.max_cache_gb} GB", file=sys.stderr)
                 raise SystemExit(3)
-    man = {"split": str(split_path), "split_sha256": sha, "pairs_dir": str(a.pairs_dir), "head": head, "n_files": len(entries),
+    man = {"memory_fill": bool(mem_ticks), "memory_warmup": mem_ticks, "split": str(split_path), "split_sha256": sha, "pairs_dir": str(a.pairs_dir), "head": head, "n_files": len(entries),
            "keys": {"depth": "HxW fp16 m, planar z, 0 = no point, else [0.5, 200]",
                     "bev": "HxWx4 fp16 [height m above ego ground clipped +-4 (NaN unknown), r, g, b]",
                     "geo": "HxWx7 fp16 = geo_planes(depth, bev) (5e10cb6 order)"},

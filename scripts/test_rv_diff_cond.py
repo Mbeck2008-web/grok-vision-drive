@@ -11,6 +11,14 @@ C5 (A5) BEV: per-cell colours under pixels with AND without a fused point (groun
 C6 (A6) held-out: on a synthetic 8-cam clip, changing / deleting every held-out-camera file leaves the export byte-identical,
    changing a source camera changes it; a held-out file read inside the guard raises; source cams exclude the target.
 C7 (A10) CLI end to end on the synthetic clip: manifest sha256 per file + manifest sha, rerun byte-identical, split sha refused.
+Memory fill (opt-in; prereg amendment docs/rv_diff_cond_prereg_amend1.md, committed before this code):
+C8 (M1) coverage: a wall seen only at an earlier tick gets depth with memory and none without; source trace adds up to every pixel.
+C9 (M3) memory depth is planar camera z (the wall plane y = 12 m reads 12 m on every memory pixel) and == one z-buffer over all points.
+C10 (M4) dynamic cells never come from memory: car points never remembered, nothing drawn in the 3x3 of a car cell now or earlier.
+C11 (M2) flag off: arrays are the d82cd04 arrays (golden sha256 taken from the d82cd04 code), memory_ticks=0 == default.
+C12 (M5) held-out with memory on: noise / delete the target cam (warm-up rows included) -> byte-identical; source change -> differs;
+    a warm-up gather that reports the target raises; gather cache is a pure speed-up (byte-identical, pruned to the window).
+C13 CLI --memory-fill: manifest says so, memory meta only then, rerun byte-identical, flag-off meta unchanged.
 """
 from __future__ import annotations
 
@@ -427,6 +435,241 @@ def check_cli(tmp: Path) -> None:
     print("C7 CLI: manifest + per-file sha, rerun byte-identical, wrong split sha / misplaced pair refused (exit 2) OK")
 
 
+# ---- opt-in memory fill (prereg amendment 1) ----
+
+def _wall(y=12.0, x0=-2.0, x1=2.0, z0=0.0, z1=3.0, step=0.1, label=0):
+    xs = np.arange(x0, x1 + 1e-9, step)
+    zs = np.arange(z0, z1 + 1e-9, step)
+    gx, gz = np.meshgrid(xs, zs)
+    p = np.stack([gx.ravel(), np.full(gx.size, y), gz.ravel()], 1)
+    return p, np.full(p.shape[0], label, np.int32)
+
+
+def _cloud(p, lab, src=0, rgb=(10, 200, 30)):
+    n = p.shape[0]
+    return p, np.tile(np.asarray(rgb, np.uint8), (n, 1)), np.full(n, 0.2), lab, np.full(n, src, np.int64)
+
+
+def _ident(q):
+    return np.asarray(q, np.float64)
+
+
+def _cond(cam, cur, mem=None, t_now=None, dyn=(5,), stats=None):
+    from python.viz import rv_diff_cond as C
+
+    p, c, f, lab, src = cur
+    return C.conditioning_from_cloud(p, c, f, lab, src, cam, to_world=_ident, to_origin=_ident, ground_ids={2}, dynamic_ids=set(dyn),
+                                     stats=stats, memory=mem, t_now=t_now)
+
+
+def _mem_with(ticks, dyn=(5,)):
+    from python.viz import rv_bev_densify as DZ
+
+    mem = DZ.BevMemory()
+    for (p, c, f, lab, src), t in ticks:
+        mem.ingest(p, c, lab, src, t, dynamic_ids=set(dyn))
+    return mem
+
+
+def check_memory_coverage_and_planar() -> None:
+    from python.viz import rv_diff_cond as C
+
+    cam = _cam(w=64, h=64, fx=60.0, fy=60.0)
+    wall, wl = _wall()
+    far = np.array([[30.0, 40.0, 1.0]])  # something the camera sees now elsewhere, so the BEV grid is non-empty
+    cur = _cloud(far, np.zeros(1, np.int32), src=1)
+    mem = _mem_with([(_cloud(wall, wl), 0.0)])
+    d_off, _ = _cond(cam, cur)
+    st: dict = {}
+    d_on, bev_on = _cond(cam, cur, mem, 1.0, stats=st)
+    ok_off, ok_on = d_off > 0, d_on > 0
+    assert ok_off.sum() <= 1 and ok_on.sum() > 300, (int(ok_off.sum()), int(ok_on.sum()))  # C8: memory-only coverage
+    assert st["px_mem"] + st["px_fill"] + st["px_cam"] + st["px_none"] == 64 * 64, st
+    assert st["px_mem"] >= ok_on.sum() - 1 and st["px_none"] == 64 * 64 - ok_on.sum(), st
+    assert st["mem_points"] > 100 and st["mem_dynamic_label_pts"] == 0 and st["mem_in_dynamic_3x3_pts"] == 0, st
+    # C9: planar z. the wall is the plane y = 12 and the camera looks down +y from y = 0: every memory pixel reads 12 m (not the ray length)
+    vals = d_on[ok_on & (d_off == 0)]
+    assert np.allclose(vals, 12.0, rtol=1e-3), (vals.min(), vals.max())
+    ray = np.hypot(np.hypot(*(_pix_off(cam)[ok_on & (d_off == 0)].T)), 12.0)
+    assert ray.max() > 12.1, "fixture must be off-axis, else planar z == ray length and the check is vacuous"
+    # the BEV lookup also sees the remembered cells (height = cell top in the ego frame, colour = the memory colour)
+    hb = bev_on[ok_on & (d_off == 0)]
+    assert np.isfinite(hb[:, 0]).mean() > 0.9 and np.allclose(hb[np.isfinite(hb[:, 0]), 1:], [10, 200, 30]), hb[:3]
+    # C9b: nearest_depth over the layers == one z-buffer over every point (what the flag-off path does for camera + fill)
+    rng = np.random.default_rng(3)
+    pts = np.concatenate([rng.uniform([-3, 5, 0], [3, 30, 3], (400, 3)) for _ in range(3)])
+    ft = rng.uniform(0.05, 0.6, 1200)
+    z_all = C.zbuffer_depth(pts, ft, cam)
+    zs = [C.zbuffer_depth(pts[k * 400:(k + 1) * 400], ft[k * 400:(k + 1) * 400], cam) for k in range(3)]
+    dn, srcix = C.nearest_depth(*zs)
+    assert np.array_equal(dn, z_all) and np.array_equal(srcix >= 0, z_all > 0), "layered nearest != single z-buffer"
+    print(f"C8 coverage: wall px off={int(ok_off.sum())} on={int(ok_on.sum())} (trace mem={st['px_mem']} none={st['px_none']}); "
+          f"C9 planar z: memory px read 12 m (ray up to {ray.max():.1f} m), layered == single z-buffer OK")
+
+
+def _pix_off(cam):
+    vv, uu = np.mgrid[0:cam.height, 0:cam.width]
+    return np.stack([(uu + 0.5 - cam.cx) / cam.fx * 12.0, (vv + 0.5 - cam.cy) / cam.fy * 12.0], -1)
+
+
+def check_memory_dynamic() -> None:
+    cam = _cam(w=64, h=64, fx=60.0, fy=60.0)
+    wall, wl = _wall()
+    car_box, _ = _wall(y=12.0, x0=-0.4, x1=0.4, z0=0.6, z1=1.4)
+    far = _cloud(np.array([[30.0, 40.0, 1.0]]), np.zeros(1, np.int32), src=1)
+    # (a) a car seen at an earlier tick is never remembered, nor the wall points in the 3x3 around it
+    t0 = _cloud(np.concatenate([wall, car_box]), np.concatenate([wl, np.full(car_box.shape[0], 5, np.int32)]))
+    mem = _mem_with([(t0, 0.0)])
+    d_clean, _ = _cond(cam, far, _mem_with([(_cloud(wall, wl), 0.0)]), 1.0)
+    st: dict = {}
+    d, _ = _cond(cam, far, mem, 1.0, stats=st)
+    assert st["mem_dynamic_label_pts"] == 0 and st["mem_in_dynamic_3x3_pts"] == 0, st
+    cx0, cy0 = int(cam.cx - 0.4 * 60 / 12), int(cam.cy - 0.4 * 60 / 12)
+    hole = d[cy0 + 2: cam.height - cy0 - 2, cx0 + 2: cam.width - cx0 - 2]
+    # the car's own pixels (and one 0.2 m cell around them) hold no memory depth; the wall beside the car still does
+    assert (hole > 0).sum() == 0, int((hole > 0).sum())
+    assert (d_clean > 0).sum() > (d > 0).sum() + 20 and (d > 0).sum() > 200, (int((d_clean > 0).sum()), int((d > 0).sum()))
+    # (b) memory of a static wall, then a car appears in front of it NOW: the 3x3 around the car cells draws nothing from memory
+    now = _cloud(car_box, np.full(car_box.shape[0], 5, np.int32), src=1)
+    mem2 = _mem_with([(_cloud(wall, wl), 0.0)])
+    st2: dict = {}
+    d2, _ = _cond(cam, now, mem2, 1.0, stats=st2)
+    assert st2["mem_dynamic_label_pts"] == 0 and st2["mem_in_dynamic_3x3_pts"] == 0, st2
+    # independent of the stats: the BEV is x-y, so the 3x3 around the car cells blocks whole columns: x cells -2..1 (+-0.4 m) widened by one
+    # cell = x in [-0.6, 0.6) at every height. No drawn memory point there, and no memory-only pixel inside the car's own columns.
+    from python.viz import rv_bev_densify as DZ
+
+    p, c, f, lab, src = _cloud(car_box, np.full(car_box.shape[0], 5, np.int32), src=1)
+    res = DZ.densify(p, c, f, lab, src, ground_ids={2}, dynamic_ids={5}, memory=mem2, t_now=1.0, agreement=False)
+    assert res.mem_pts.shape[0] > 100, "vacuous: memory must draw the wall beside the car"
+    assert not ((res.mem_pts[:, 0] >= -0.6 - 1e-9) & (res.mem_pts[:, 0] < 0.6 - 1e-9)).any(), "memory drawn in the 3x3 of a car cell"
+    mo = (d2 > 0) & (_cond(cam, now)[0] == 0)
+    ys, xs = np.nonzero(mo)
+    wx = (xs + 0.5 - cam.cx) / cam.fx * 12.0
+    assert mo.sum() > 100 and not (np.abs(wx) <= 0.3).any(), int((np.abs(wx) <= 0.3).sum())
+    # (c) the car is erased from memory when seen as a car later: the earlier static voxels under it do not come back next tick
+    mem3 = _mem_with([(_cloud(wall, wl), 0.0), (now, 0.5)])
+    d3, _ = _cond(cam, far, mem3, 1.0)
+    assert (d3 > 0).sum() < (d_clean > 0).sum(), "voxels in the 3x3 of a later-seen car must be erased from memory"
+    print(f"C10 dynamic: car never remembered ({int((d_clean > 0).sum()) - int((d > 0).sum())} px withheld around it), nothing drawn in the 3x3 of a car cell now / earlier OK")
+
+
+GOLDEN_FLAGOFF = {  # sha256[:16] of the packed arrays, taken from the d82cd04 code (logs/rv_cond/golden_flagoff_d82cd04.json)
+    "narrow@10": ("05fec47afee7e37d", "a4d37399e75c001e", "44b804a87334605a", 3702),
+    "pillarL@4": ("192c0010840502d4", "d5ee8bbe806cf57c", "c544cbf6099e23fb", 345),
+    "pillarL@6": ("192c0010840502d4", "d5ee8bbe806cf57c", "c544cbf6099e23fb", 345),
+    "pillarR@8": ("913cfee019de4ed7", "72b6669746d146cb", "2c6debea4a2155b8", 327),
+}
+
+
+def check_flag_off_identity(tmp: Path) -> None:
+    import rv_far_preview as P
+    from python.viz import rv_diff_cond as C
+
+    clip = P.Clip(_synth_clip(tmp / "g"))
+    n_diff = 0
+    for key, (hb, hd, hg, nv) in GOLDEN_FLAGOFF.items():
+        cam, row = key.split("@")[0], int(key.split("@")[1])
+        for kw in ({}, {"memory_ticks": 0}):
+            arrs, info = C.export_pair(P, clip, row, cam, [0, 2, 12, 12], 64, **kw)
+            got = tuple(hashlib.sha256(arrs[k].tobytes()).hexdigest()[:16] for k in ("bev", "depth", "geo"))
+            assert got == (hb, hd, hg) and int((arrs["depth"] > 0).sum()) == nv, (key, kw, got)
+            assert not any(k.startswith(("px_", "mem_")) for k in info), info
+        on, _ = C.export_pair(P, clip, row, cam, [0, 2, 12, 12], 64, memory_ticks=12)
+        n_diff += on["depth"].tobytes() != arrs["depth"].tobytes()
+    assert n_diff >= 2, "non-vacuous: the flag must change the output on the synthetic clip"
+    print(f"C11 flag off: {len(GOLDEN_FLAGOFF)} pairs == d82cd04 golden hashes (default and memory_ticks=0); flag on differs on {n_diff}/4 OK")
+
+
+def check_memory_held_out(tmp: Path) -> None:
+    import rv_far_preview as P
+    from python.viz import rv_diff_cond as C
+
+    clip_dir = _synth_clip(tmp / "m")
+
+    def run(**kw):
+        return C.export_pair(P, P.Clip(clip_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, **kw)
+
+    a0, i0 = run()
+    assert i0["mem_ticks_ingested"] == 8 and i0["px_mem"] > 0 and "pillarL" not in i0["source_cams"], i0
+    cache: dict = {}
+    a_c, i_c = run(gather_cache=cache)
+    assert all(a0[k].tobytes() == a_c[k].tobytes() for k in a0) and {k[2] for k in cache} == set(range(0, 8)), sorted(cache)
+    a_c2, _ = C.export_pair(P, P.Clip(clip_dir), 9, "pillarL", [0, 2, 12, 12], 64, memory_ticks=3, gather_cache=cache)
+    assert {k[2] for k in cache} == {6, 7, 8}, "cache must be pruned to the window of the last call"
+    ref, _ = C.export_pair(P, P.Clip(clip_dir), 9, "pillarL", [0, 2, 12, 12], 64, memory_ticks=3)
+    assert all(ref[k].tobytes() == a_c2[k].tobytes() for k in ref), "gather cache changed the output"
+
+    class LeakyP:  # a gather that reports the target camera at a warm-up tick: refused, not remembered
+        def __getattr__(self, k):
+            return getattr(P, k)
+
+        @staticmethod
+        def gather(clip, i, *a, **k):
+            with C.held_out(P, "pillarL"):
+                cl, used = P.gather(clip, i, *a, **k)
+            return cl, ({**used, "pillarL": 0} if i == 5 else used)
+
+    try:
+        C.export_pair(LeakyP(), P.Clip(clip_dir), 8, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12)
+    except C.HoldoutLeak as e:
+        assert "warm-up cloud of tick 5" in str(e), e
+    else:
+        raise AssertionError("a warm-up gather reporting the target cam must raise HoldoutLeak")
+    rng = np.random.default_rng(5)
+    for f in sorted((clip_dir / "raw").glob("pillarL*/*/*.png")):  # every row: warm-up rows 0..7 included
+        img = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
+        assert cv2.imwrite(str(f), rng.integers(0, np.iinfo(img.dtype).max, img.shape, dtype=img.dtype))
+    a1, _ = run()
+    assert all(a0[k].tobytes() == a1[k].tobytes() for k in a0), "held-out cam data (warm-up rows) changed the memory export"
+    shutil.rmtree(clip_dir / "raw" / "pillarL_depth")
+    shutil.rmtree(clip_dir / "raw" / "pillarL")
+    a2, _ = run()
+    assert all(a0[k].tobytes() == a2[k].tobytes() for k in a0), "deleting the held-out cam changed the memory export"
+    for f in sorted(p for c in ("narrow", "main", "wide", "repeatL", "rear") for p in (clip_dir / "raw").glob(f"{c}_depth/*/00000[0-5].png")):
+        d = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
+        d[5:9, :] = 2500
+        assert cv2.imwrite(str(f), d)
+    a3, _ = run()
+    assert a3["depth"].tobytes() != a0["depth"].tobytes(), "a source change at a WARM-UP row must change the export (memory is live)"
+    print("C12 held-out with memory: noise / delete target cam at every row -> byte-identical; warm-up source change -> differs; "
+          "warm-up leak raises; gather cache pure + pruned OK")
+
+
+def check_cli_memory(tmp0: Path) -> None:
+    tmp = tmp0 / "climem"  # own pairs dir: check_cli leaves a misplaced pair in tmp / "pairs"
+    tmp.mkdir()
+    clip_dir = _synth_clip(tmp / "cm")
+    pairs, split, sha = _write_pairs(tmp, clip_dir)
+    py = sys.executable
+    exe = str(ROOT / "scripts" / "rv_diff_cond_export.py")
+    base = [py, exe, "--pairs-dir", str(pairs), "--split", str(split), "--clip", f"cA={clip_dir}", "--clip", f"cB={clip_dir}",
+            "--expected-split-sha", sha]
+    outs = {}
+    for name, extra in (("off", []), ("on1", ["--memory-fill"]), ("on2", ["--memory-fill"]), ("w3", ["--memory-fill", "--memory-warmup", "3"])):
+        r = subprocess.run(base + ["--out", str(tmp / name)] + extra, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-1500:]
+        outs[name] = tmp / name
+    bad = subprocess.run(base + ["--out", str(tmp / "bad"), "--memory-fill", "--memory-warmup", "0"], capture_output=True, text=True)
+    assert bad.returncode == 2 and "--memory-warmup" in bad.stderr, (bad.returncode, bad.stderr[-300:])
+    mo = {n: json.loads((p / "manifest.json").read_text()) for n, p in outs.items()}
+    assert (mo["off"]["memory_fill"], mo["on1"]["memory_fill"], mo["on1"]["memory_warmup"], mo["w3"]["memory_warmup"]) == (False, True, 12, 3)
+    n_diff = 0
+    for e in mo["off"]["files"]:
+        z = {n: np.load(outs[n] / e["file"], allow_pickle=False) for n in outs}
+        for k in ("depth", "bev", "geo"):
+            assert z["on1"][k].tobytes() == z["on2"][k].tobytes(), ("memory rerun not byte-identical", e["file"], k)
+        n_diff += z["on1"]["depth"].tobytes() != z["off"]["depth"].tobytes()
+        m_off, m_on = json.loads(str(z["off"]["meta"])), json.loads(str(z["on1"]["meta"]))
+        assert "memory_fill" not in m_off and m_on["memory_fill"]["warmup_ticks"] == 12 and m_on["memory_fill"]["mem_dynamic_label_pts"] == 0
+        assert m_on["memory_fill"]["px_mem"] + m_on["memory_fill"]["px_fill"] + m_on["memory_fill"]["px_cam"] + m_on["memory_fill"]["px_none"] == 64 * 64
+        assert json.loads(str(z["w3"]["meta"]))["memory_fill"]["warmup_ticks"] == 3
+    assert n_diff >= 2
+    run = json.loads((outs["on1"] / "export_run.json").read_text())
+    assert all("cov" in r and "px_mem" in r for r in run["per_pair"]) and "px_mem" not in json.loads((outs["off"] / "export_run.json").read_text())["per_pair"][0]
+    print(f"C13 CLI --memory-fill: manifest flag, memory meta only when on, rerun byte-identical, differs from off on {n_diff}/3, warmup 0 refused OK")
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("all", "cv2 not installed")
@@ -436,10 +679,15 @@ def main() -> None:
     check_crop_camera()
     check_depth_alignment()
     check_bev_alignment()
+    check_memory_coverage_and_planar()
+    check_memory_dynamic()
     tmp = Path(tempfile.mkdtemp(prefix="rv_cond_"))
     try:
         check_held_out(tmp)
         check_cli(tmp)
+        check_flag_off_identity(tmp)
+        check_memory_held_out(tmp)
+        check_cli_memory(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("test_rv_diff_cond: all checks passed")

@@ -112,3 +112,20 @@ measurement adapter has not run on real stamped data.
 ### A7. Mutants and order
 New mutants are added for the new logic (unc formula, wide threshold, loader gate, repeat-of-wide, normaliser, fixture gate) and all must be killed or listed.
 Order: this amendment -> behavioural/placement tests committed and run FAILING on 7741473 / base -> fix -> tests pass.
+
+---
+
+## Amendment 2 — 2026-12-15 09:46 AM CST (disclosure of deviations from Amendment 1; written after the Amendment-1 tests were run and failed behaviourally, before the checker/test below were run)
+
+- Timestamp correction: Amendment 1's heading says 09:50 AM; its commit (1ebd95b) is dated 09:39:40 AM CST. The commit date is the authoritative order.
+- A3: the keys ignored in the flag-off compare are not all time keys. Base-vs-base (6 runs) + head flag-off differ only in ticks.jsonl enc_s, q (encoder-thread seconds,
+  writer queue depth: time / thread timing) and collect.json argv, stop_detail, code_sha, code_dirty (random temp folder names and git state: run location / provenance).
+  The test calls the list IGNORED_KEYS, per file, and prints it. Everything else (54 files, the file set, every PNG) is compared. Files holding a named key are compared as
+  parsed JSON without those keys, not byte-for-byte (key order and whitespace are not compared for those two files only).
+- A6/W1: the repo does not contain the temporal warp tooling (gvd/rv-diff-temporal), so scripts/c017_warp_check.py takes the temporal eval's summary.json as input (--summary)
+  and gates everything else (stamps, code pin, coverage, pair count). No measurement adapter was written: it could not be tested on stamped data. W1 stays UNMET / NOT JUDGED
+  until an IQU45 recording with --sim-stamp on and a summary from the eval run with stamped poses exist. Minimum pairs 20 and usable-stamp coverage 0.5 are my choices, made now.
+- A5: scripts/test_c017_warp_check.py (suite) tests the gates and exit codes on synthetic clip dirs.
+- Order: the A2 narrow placement already met the bar on 7741473 (0.0094 / 0.0131 s); only the wide placements failed there (0.1015 / 0.1183 s). The fix (sim_unc_s, "wide", loader gate)
+  is 0ef1670, after the failing run logs/c017/failfirst_7741473_tests_v3.log. The unit-check updates for the new signature were made in the fix commit, not fail-first.
+- Narrow in-window coverage is 29/32 = 0.906 against the preregistered floor 0.90: it passes with almost no margin and is one seed. Reported as is.

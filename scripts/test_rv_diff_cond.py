@@ -22,7 +22,9 @@ C13 CLI --memory-fill: manifest says so, memory meta only then, rerun byte-ident
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import math
 import shutil
@@ -490,6 +492,16 @@ def check_memory_coverage_and_planar(off=(0.0, 0.0, 0.0)) -> None:
     assert st["px_mem"] + st["px_fill"] + st["px_cam"] + st["px_none"] == 64 * 64, st
     assert st["px_mem"] >= ok_on.sum() - 1 and st["px_none"] == 64 * 64 - ok_on.sum(), st
     assert st["mem_points"] > 100 and st["mem_dynamic_label_pts"] == 0 and st["mem_in_dynamic_3x3_pts"] == 0, st
+    from python.viz import rv_bev_densify as DZ
+
+    p_, c_, f_, l_, s_ = cur  # independent of conditioning_from_cloud: the memory-only depth == a z-buffer of the drawn memory points at #369's footprint
+    o_ = np.asarray(off, np.float64)
+    res = DZ.densify(p_ + o_, c_, f_, l_, s_, ground_ids={2}, dynamic_ids={5}, memory=mem, t_now=1.0, agreement=False)
+    assert res.mem_pts.shape[0] > 100 and np.all(res.mem_foot > 0.05)
+    z_ref = C.zbuffer_depth(res.mem_pts - o_, res.mem_foot, cam)
+    z_far = C.zbuffer_depth(p_, f_, cam)
+    only = (z_far == 0)
+    assert np.array_equal(d_on[only], z_ref[only]) and (z_ref > 0).sum() == ok_on.sum(), "memory depth != z-buffer of the drawn memory points"
     # C9: planar z. the wall is the plane y = 12 and the camera looks down +y from y = 0: every memory pixel reads 12 m (not the ray length)
     vals = d_on[ok_on & (d_off == 0)]
     assert np.allclose(vals, 12.0, rtol=1e-3), (vals.min(), vals.max())
@@ -639,9 +651,34 @@ def check_memory_held_out(tmp: Path) -> None:
 
     a0, i0 = run()
     assert i0["mem_ticks_ingested"] == 8 and i0["px_mem"] > 0 and "pillarL" not in i0["source_cams"], i0
+    # independent replica of the warm-up (same inputs, written out here): the export's memory holds exactly these voxels
+    from python.viz import rv_bev_densify as DZ
+
+    rp = P.Clip(clip_dir)
+    road = P.road_classes(rp.sem)
+    dyn = {rp.sem[n] for n in P.VEHICLE_CLASSES if n in rp.sem}
+    ref = DZ.BevMemory()
+    for k in range(0, 8):
+        with C.held_out(P, "pillarL"):
+            cl_k, _ = P.gather(rp, k, "all", road)
+        ref.ingest(rp.to_world(cl_k.pts, k), cl_k.cols, cl_k.labels, cl_k.cam_index, float(rp.t[k]), dynamic_ids=dyn)
+    assert i0["mem_voxels"] == len(ref) > 1000, (i0["mem_voxels"], len(ref))
     cache: dict = {}
     a_c, i_c = run(gather_cache=cache)
     assert all(a0[k].tobytes() == a_c[k].tobytes() for k in a0) and {k[2] for k in cache} == set(range(0, 8)), sorted(cache)
+    n_g = [0]
+    real_gather = P.gather
+
+    def counting(*a, **k):
+        n_g[0] += 1
+        return real_gather(*a, **k)
+
+    P.gather = counting
+    try:
+        C.export_pair(P, P.Clip(clip_dir), 9, "pillarL", [0, 2, 12, 12], 64, memory_ticks=12, gather_cache=cache)
+    finally:
+        P.gather = real_gather
+    assert n_g[0] == 2, f"row 9 with a warm cache gathers its own tick + the one new warm-up tick 8 only, got {n_g[0]}"
     a_c2, _ = C.export_pair(P, P.Clip(clip_dir), 9, "pillarL", [0, 2, 12, 12], 64, memory_ticks=3, gather_cache=cache)
     assert {k[2] for k in cache} == {6, 7, 8}, "cache must be pruned to the window of the last call"
     ref, _ = C.export_pair(P, P.Clip(clip_dir), 9, "pillarL", [0, 2, 12, 12], 64, memory_ticks=3)
@@ -716,6 +753,40 @@ def check_memory_age_and_cars(tmp: Path) -> None:
           f"car-labelled points ({int((cl.labels == 5).sum())} per tick) never reach memory through the export path OK")
 
 
+def check_cli_cache_reuse(tmp0: Path) -> None:
+    """The exporter hands one gather cache to every pair: consecutive rows of a cam gather each earlier tick once."""
+    import rv_diff_cond_export as X
+    import rv_far_preview as P
+
+    tmp = tmp0 / "clicache"
+    tmp.mkdir()
+    clip_dir = _synth_clip(tmp / "cc")
+    pairs = tmp / "pairs" / "train"
+    pairs.mkdir(parents=True)
+    for row in (5, 6, 7):
+        meta = {"clip": "cA", "cam": "pillarL", "row": row, "size": 64, "crop": [0, 2, 12, 12], "source_cams": [], "split": "train"}
+        np.savez_compressed(pairs / f"cA__pillarL__r{row:05d}.npz", meta=np.array(json.dumps(meta)), layer=np.zeros((64, 64), np.uint8))
+    split = tmp / "split.json"
+    split.write_text(json.dumps({"train": ["cA"], "val": [], "holdout": []}))
+    sha = hashlib.sha256(split.read_bytes()).hexdigest()
+    n_g = [0]
+    real_gather = P.gather
+
+    def counting(*a, **k):
+        n_g[0] += 1
+        return real_gather(*a, **k)
+
+    P.gather = counting
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            X.main(["--pairs-dir", str(tmp / "pairs"), "--split", str(split), "--expected-split-sha", sha, "--clip", f"cA={clip_dir}",
+                    "--out", str(tmp / "out"), "--memory-fill"])
+    finally:
+        P.gather = real_gather
+    assert n_g[0] == 3 + 7, f"3 own ticks + warm-up ticks 0..6 once each = 10 gathers, got {n_g[0]}"
+    print("C13b exporter shares one gather cache across pairs (10 gathers for rows 5,6,7 instead of 21) OK")
+
+
 def check_cli_memory(tmp0: Path) -> None:
     tmp = tmp0 / "climem"  # own pairs dir: check_cli leaves a misplaced pair in tmp / "pairs"
     tmp.mkdir()
@@ -746,6 +817,9 @@ def check_cli_memory(tmp0: Path) -> None:
         assert json.loads(str(z["w3"]["meta"]))["memory_fill"]["warmup_ticks"] == 3
     assert n_diff >= 2
     run = json.loads((outs["on1"] / "export_run.json").read_text())
+    for r_ in run["per_pair"]:  # the trace's coverage is the exported depth's valid fraction
+        zf = np.load(outs["on1"] / r_["pair"], allow_pickle=False)
+        assert r_["cov"] == round(float((zf["depth"] > 0).mean()), 5), (r_["pair"], r_["cov"])
     assert all("cov" in r and "px_mem" in r for r in run["per_pair"]) and "px_mem" not in json.loads((outs["off"] / "export_run.json").read_text())["per_pair"][0]
     print(f"C13 CLI --memory-fill: manifest flag, memory meta only when on, rerun byte-identical, differs from off on {n_diff}/3, warmup 0 refused OK")
 
@@ -771,6 +845,7 @@ def main() -> None:
         check_memory_held_out(tmp)
         check_memory_age_and_cars(tmp)
         check_cli_memory(tmp)
+        check_cli_cache_reuse(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("test_rv_diff_cond: all checks passed")

@@ -174,7 +174,7 @@ def f5_near_bar_and_threshold_boundary() -> None:
     ne = re_["per_cam_wrong_lag_rule"]["narrow"]
     assert ne["rule"].startswith("graded") and ne["identified"] and ne["ok"], ne
     # the classifier itself, on both sides of both limits
-    assert F.failsafe(-0.2, 10.0) and not F.failsafe(-0.19, 10.0) and F.failsafe(-0.0668, 30.0) and not F.failsafe(-0.0666, 30.0) and not F.failsafe(0.9, 30.0) and not F.failsafe(0.0, 30.0)
+    assert F.failsafe(-0.2, 10.0) and not F.failsafe(-0.19, 10.0) and F.failsafe(-0.0668, 30.0) and not F.failsafe(-0.0666, 30.0) and not F.failsafe(0.9, 30.0) and not F.failsafe(0.0, 30.0) and not F.failsafe(-0.1, 20.0)  # exactly 2.0 m of travel is still graded (kills > -> >=)
     print(f"F5 OK: +0.02 s offset fails (bar {base['recovery_bar_s']}); narrow -0.2 -> {nb['rule']}, identified={nb['identified']}, applied {nb['applied_s']}; "
           f"30 m/s narrow -0.06 -> graded ok={nc['ok']} applied {nc['applied_s']:+.4f}; 30 m/s narrow -0.19 -> {nd['rule'][:9]} applied {nd['applied_s']}; 10 m/s narrow -0.19 -> graded ok={ne['ok']} applied {ne['applied_s']:+.4f}")
 

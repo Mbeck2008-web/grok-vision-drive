@@ -239,3 +239,8 @@ What happened (disclosure): after prereg 14 I wrote the fail-first tests (logs/r
 - Known gap, stated in advance: an alias that is interior (e.g. 0.5 s) is not rejected per frame by this rule; the CI-width and near-fit gates reject the camera, and the camera-level flag names the cause. A bidirectional estimator is the follow-up (ruling item 4).
 ### 15.2 Reruns
 Procedure of 14.3 unchanged: after this amendment is pushed and the code is in, run5 and run5b are run once each with the unchanged seeds, lags and bars; a failure is a failure.
+
+### 15.3 Results of the N1 reruns (recorded after the runs; nothing was re-run or re-tuned)
+Code head for both runs: 77c5cb6 (committed 14:22:35 CST, prereg 14 at 14:06:48 and prereg 15 at 14:14:08 are both earlier). Each run once, unchanged seeds, lags and bars of 12.x / 13.x.
+- run5 (started 14:22:37 CST; logs/rv_pose/synth/run5_n1rerun.log, .json): exit 0, "SYNTH CHECK: ALL CONDITIONS HOLD". Recovery narrow +0.057 -> 0.057 (err 0.0), wide +0.325 -> 0.32375 (err 0.00125), narrowB +0.067 -> 0.067 (err 0.0), bar 0.01425. Cross-camera warp row poses -> table: narrow 0.7705 -> 0.0122, wide 1.0579 -> 0.1109, narrowB 0.8780 -> 0.0123. Control identity holds. Same numbers as the original run5.
+- run5b (started 14:22:53 CST; logs/rv_pose/synth/run5b_n1rerun.log, .json): exit 0, "RUN5B: ALL CONDITIONS HOLD". Cases A/B/C (wide -0.380 / -0.270 / -0.220): wide not identified, lag 0.0, all 46 rows on row poses, cross warp table == row poses, narrow +0.057 and narrowB +0.067 recovered exactly. Wide's reason now carries the coverage flag ("coverage gate: ... was: CI width ...").

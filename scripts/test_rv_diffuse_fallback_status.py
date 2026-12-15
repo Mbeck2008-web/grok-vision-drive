@@ -101,7 +101,7 @@ def test_per_object_counter_and_plain_call_updates_last_status() -> None:
     m.smooth(p["rv"], p["valid"], steps=1)
     assert not m.last_smooth_status["fallback"] and m.last_smooth_status["applied"]
     s = m.smooth_stats
-    assert s["exception"] == before["exception"] + 1 and s["applied"] == before["applied"] + 2, (before, s)
+    assert s["exception"] == before["exception"] + 1 and s["applied"] == before["applied"] + 1, (before, s)   # one applied call after before
     assert s["fallbacks"] == s["exception"] + s["timeout"] + s["rss"]
     other = _tiny()                                                  # counters are per smoother object
     assert other.smooth_stats["calls"] == 0

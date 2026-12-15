@@ -267,6 +267,8 @@ class RVSmoother(nn.Module):
         self.backbone = backbone
         self.strength = float(strength)
         self.seed = int(seed)
+        self.last_smooth_status: dict | None = None
+        self.smooth_stats: dict[str, int] = FB.new_object_stats()
 
     @classmethod
     def from_pretrained(cls, name: str | None = None, *, weights_root=None, lora: str | Path | None = None,
@@ -377,35 +379,62 @@ class RVSmoother(nn.Module):
     def smooth(self, rv: np.ndarray, valid: np.ndarray, steps: int = 1, *, binary_mask: bool = False,
                strict: bool = True, feather_px: int = 0, seed: int | None = None,
                fallback: bool = True, timeout_s: float | None = FB.DEFAULT_TIMEOUT_S,
-               rss_limit_mb: float | None = FB.DEFAULT_RSS_LIMIT_MB) -> np.ndarray:
+               rss_limit_mb: float | None = FB.DEFAULT_RSS_LIMIT_MB, return_status: bool = False):
         """Runtime fallback (gvd.rv_diffuse.fallback): if the model path raises, finishes after timeout_s, or the
         process RSS is over rss_limit_mb, rv is returned unchanged (bit-exact), logged and counted. Input validation
         errors still raise. fallback=False re-raises instead.
+        Returns an ndarray. return_status=True returns (out, status) instead, status = {"applied", "fallback",
+        "reason": None | "exception" | "timeout" | "rss", "error"}; the same status is kept in last_smooth_status and
+        counted in smooth_stats on this smoother (Skeptic N1: the caller can tell a fallback from a real result).
         strict=True (default): only UNKNOWN (true hole) px may differ from rv; VALID, MEMORY and sky are copied
         bit-exact. feather_px is legacy (it fed MEMORY px): with only holes editable it has no effect.
         strict=False: legacy low-band mode (VALID low band locked, MEMORY / UNKNOWN free)."""
+        out, status = self._smooth_with_status(rv, valid, steps, binary_mask=binary_mask, strict=strict,
+                                               feather_px=feather_px, seed=seed, fallback=fallback,
+                                               timeout_s=timeout_s, rss_limit_mb=rss_limit_mb)
+        return (out, status) if return_status else out
+
+    def _note_status(self, reason: str | None, error: str | None = None) -> dict:
+        st = FB.make_status(reason, error)
+        self.last_smooth_status = st
+        self.smooth_stats["calls"] += 1
+        if reason is None:
+            self.smooth_stats["applied"] += 1
+        else:
+            self.smooth_stats[reason] += 1
+            self.smooth_stats["fallbacks"] += 1
+        return st
+
+    def _smooth_with_status(self, rv, valid, steps, *, binary_mask, strict, feather_px, seed, fallback, timeout_s,
+                            rss_limit_mb, depth=None, bev=None):
+        geo = {"depth": depth, "bev": bev} if (depth is not None or bev is not None) else {}
         rv = check_rv(rv)
         tri = tri_state(valid, rv.shape[:2], binary_mask)
         self.timesteps(steps)          # caller error (bad steps) raises; it is not a runtime failure to fall back from
         if not fallback:
-            return self._smooth_checked(rv, tri, steps, strict, seed)
+            res = self._smooth_checked(rv, tri, steps, strict, seed, **geo)
+            return res, self._note_status(None)
         t0 = time.perf_counter()
         if FB.rss_exceeded(rss_limit_mb):
-            FB.record("rss", f"before the call: RSS {FB.current_rss_mb():.0f} MB > {rss_limit_mb} MB")
-            return FB.unchanged(rv)
+            d = f"before the call: RSS {FB.current_rss_mb():.0f} MB > {rss_limit_mb} MB"
+            FB.record("rss", d)
+            return FB.unchanged(rv), self._note_status("rss", d)
         try:
-            res = self._smooth_checked(rv, tri, steps, strict, seed)
+            res = self._smooth_checked(rv, tri, steps, strict, seed, **geo)
         except Exception as e:  # noqa: BLE001  (any model failure -> renderer's own rv)
-            FB.record("exception", f"{type(e).__name__}: {e}")
-            return FB.unchanged(rv)
+            d = f"{type(e).__name__}: {e}"
+            FB.record("exception", d)
+            return FB.unchanged(rv), self._note_status("exception", d)
         dt = time.perf_counter() - t0
         if timeout_s is not None and dt > timeout_s:
-            FB.record("timeout", f"{dt:.3f} s > {timeout_s} s")
-            return FB.unchanged(rv)
+            d = f"{dt:.3f} s > {timeout_s} s"
+            FB.record("timeout", d)
+            return FB.unchanged(rv), self._note_status("timeout", d)
         if FB.rss_exceeded(rss_limit_mb):
-            FB.record("rss", f"after the call: RSS {FB.current_rss_mb():.0f} MB > {rss_limit_mb} MB")
-            return FB.unchanged(rv)
-        return res
+            d = f"after the call: RSS {FB.current_rss_mb():.0f} MB > {rss_limit_mb} MB"
+            FB.record("rss", d)
+            return FB.unchanged(rv), self._note_status("rss", d)
+        return res, self._note_status(None)
 
     def _smooth_checked(self, rv: np.ndarray, tri: np.ndarray, steps: int, strict: bool, seed: int | None) -> np.ndarray:
         was = self.training

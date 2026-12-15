@@ -171,12 +171,42 @@ def test_lora_load_refuses_missing_or_unexpected_keys() -> None:
     _raises(ValueError, load_lora, m.backbone, {**sd, base_key: m.backbone.state_dict()[base_key]})
 
 
+def test_tracer_drawn_mask_bit_exact_like_362_lock() -> None:
+    """Port of Historian's #362 lock test pattern (test_rv_diffuse_lock.py L1/L6): on Tracer-format pairs the DRAWN
+    mask is the pair's binary valid (observed + memory + hole fills + sky); every drawn px must come out bit-exact
+    from the DEFAULT smooth, and the never-drawn px (valid == 0: unfilled, shadow) stay the model's.
+    Measured on the 80 clip015 val pairs: layer 2 (hole fill) is drawn 100 %, layer 5 (shadow) drawn 0 %."""
+    rng = np.random.default_rng(4)
+    h = w = 64
+    layer = np.full((h, w), 3, np.uint8)
+    layer[rng.random((h, w)) < 0.08] = 1
+    layer[:6, :] = 4
+    layer[6:8, :] = 2                                                   # hole fill: drawn by the renderer
+    layer[8:10, :] = 5                                                  # shadow: never drawn
+    layer[rng.random((h, w)) < 0.005] = 0                               # unfilled
+    valid = np.isin(layer, (1, 2, 3, 4)).astype(np.uint8)               # Tracer's binary drawn mask
+    rv = _detail_rv(rng, h, w)
+    q = validate_pair({"rv": rv, "valid": valid, "target": 255 - rv, "layer": layer,
+                       "meta": json.dumps({"clip": "c", "t": 0, "cam": "pillarL"})})
+    drawn = q["valid"] > 0
+    assert drawn.mean() > 0.9 and (layer == 1)[drawn].mean() < 0.2      # L1: the mask mismatch (layer-VALID is small)
+    m = _tiny(8)
+    out = m.smooth(q["rv"], q["tri"], steps=1)                          # default, tri-state from layer (runner call)
+    c = _changed(out, rv, drawn)
+    assert c == 0.0, f"default: {c:.4f} of DRAWN px changed"
+    assert np.array_equal(out[drawn], rv[drawn])                        # V4 exact
+    assert (out[~drawn] != rv[~drawn]).any()                            # V5: never-drawn px still the model's
+    locked = np.where(drawn[..., None], rv, out)                        # #362 apply_lock(hard) on top: no-op here
+    assert np.array_equal(locked, out), "#361 default must already hold what #362's call-site lock holds"
+
+
 TESTS = [test_default_smooth_changes_no_valid_or_memory_px_at_valid_099,
          test_default_smooth_tracer_pair_memory_and_sky_locked,
          test_default_is_pinned_strict_and_high_detail_rv_kept,
          test_hard_blend_copies_memory_too,
          test_step_cap_is_documented_1_to_4,
-         test_lora_load_refuses_missing_or_unexpected_keys]
+         test_lora_load_refuses_missing_or_unexpected_keys,
+         test_tracer_drawn_mask_bit_exact_like_362_lock]
 
 
 def main() -> int:

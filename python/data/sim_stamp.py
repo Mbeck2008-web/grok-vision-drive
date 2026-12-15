@@ -14,6 +14,13 @@ MAX_STAMP_AGE_S apart -> sim_how "none" and sim_* None (row pose fallback). A re
 (capture_bracket cap_how "repeat": same frame signature as the camera's previous read) keeps the previous
 read's sim stamp, sim_how "repeat". The wall clock stays where it was (cams.<cid>.t, row t).
 
+Each stamp declares its own uncertainty: the State sample can sit anywhere inside the ego read window and
+the picture anywhere inside the camera's, so sim_unc_s = k * (max ego half-window of the two anchors + camera
+half-window), k = sim s per perf s. A stamp with sim_unc_s > SIM_UNC_MAX_S (0.02 s, the bar) is sim_how
+"wide": it is written, but the loader does not use it (row pose fallback). A repeat of a wide stamp stays wide.
+(Traced in logs/c017/trace_inwindow.log: the pose error equals k * (true sample instant - window middle),
+which the recorder cannot observe; it cannot be fixed at the source, only bounded and declared.)
+
 Assumes the sim rate is ~constant inside one tick and that the frame was rendered inside its read
 window (shared-memory render age is not modelled; see docs/c017_sim_stamp_prereg.md).
 """
@@ -23,49 +30,56 @@ from typing import Any, Mapping, MutableMapping, Sequence
 
 from python.data.capture_stamp import CLOCK_SIM, MAX_STAMP_AGE_S, _finite, ego_pose_at
 
-SIM_KEYS = ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock")
+SIM_KEYS = ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock", "sim_unc_s")
+SIM_UNC_MAX_S = 0.02  # the preregistered bar; a stamp declaring more is "wide" and not used
+USABLE_HOW = ("read", "repeat")
 
 
 def _none(how: str = "none") -> dict[str, Any]:
-    return {"sim_lo": None, "sim_est": None, "sim_hi": None, "sim_how": how, "sim_clock": None}
+    return {"sim_lo": None, "sim_est": None, "sim_hi": None, "sim_how": how, "sim_clock": None, "sim_unc_s": None}
 
 
-def map_window(prev: tuple[float, float] | None, cur: tuple[float, float] | None,
+def map_window(prev: tuple[float, ...] | None, cur: tuple[float, ...] | None,
                pc_before: Any, pc_after: Any) -> dict[str, Any]:
-    """Sim stamp of one read window between two (perf, sim) anchors; sim_how "read" or "none"."""
+    """Sim stamp of one read window between two anchors (perf, sim[, half-window of that ego read]).
+
+    sim_how "read" (declared uncertainty within the bar), "wide" (above it) or "none"."""
     b, a = _finite(pc_before), _finite(pc_after)
     if prev is None or cur is None or b is None or a is None or a < b:
         return _none()
-    (p0, s0), (p1, s1) = prev, cur
+    p0, s0 = prev[0], prev[1]
+    p1, s1 = cur[0], cur[1]
+    hw = max(float(prev[2]) if len(prev) > 2 else 0.0, float(cur[2]) if len(cur) > 2 else 0.0)
     if not (p1 > p0 and s1 > s0) or p1 - p0 > MAX_STAMP_AGE_S:
         return _none()
     if not (p0 <= b and a <= p1):
         return _none()
     k = (s1 - s0) / (p1 - p0)
     lo, hi = s0 + (b - p0) * k, s0 + (a - p0) * k
+    unc = k * (hw + 0.5 * (a - b))
     return {"sim_lo": round(lo, 6), "sim_est": round(0.5 * (lo + hi), 6), "sim_hi": round(hi, 6),
-            "sim_how": "read", "sim_clock": CLOCK_SIM}
+            "sim_how": "read" if unc <= SIM_UNC_MAX_S else "wide", "sim_clock": CLOCK_SIM, "sim_unc_s": round(unc, 6)}
 
 
 class SimStamper:
     """Per-run state: the previous tick's ego anchor and each camera's last sim stamp."""
 
     def __init__(self) -> None:
-        self.prev: tuple[float, float] | None = None
+        self.prev: tuple[float, float, float] | None = None
         self.last: dict[str, dict[str, Any]] = {}
 
     def tick(self, stamps: MutableMapping[str, Any], ego_pc0: Any, ego_pc1: Any, sim_t: Any) -> float | None:
         """Stamp every camera read of this tick in place; returns this tick's ego anchor perf (ego.sim_pc)."""
         b, a, s = _finite(ego_pc0), _finite(ego_pc1), _finite(sim_t)
-        cur = None if b is None or a is None or s is None or a < b else (0.5 * (a + b), s)
+        cur = None if b is None or a is None or s is None or a < b else (0.5 * (a + b), s, 0.5 * (a - b))
         for cid, st in stamps.items():
             if not isinstance(st, MutableMapping):
                 continue
             key = str(cid)
             if st.get("cap_how") == "repeat" and key in self.last:
                 fields = dict(self.last[key])
-                if fields.get("sim_est") is not None:
-                    fields["sim_how"] = "repeat"
+                if fields.get("sim_how") == "read":
+                    fields["sim_how"] = "repeat"  # a repeat of a wide (or none) stamp stays wide (none)
             else:
                 fields = map_window(self.prev, cur, st.get("pc_before"), st.get("pc_after"))
                 self.last[key] = fields
@@ -75,10 +89,10 @@ class SimStamper:
 
 
 def cam_sim_t(row: Mapping[str, Any], cam: str) -> float | None:
-    """The camera's sim-clock capture estimate, or None (old clip, flag off, unstamped)."""
+    """The camera's sim-clock capture estimate, or None (old clip, flag off, unstamped, or a "wide" stamp)."""
     cams = row.get("cams") if isinstance(row.get("cams"), Mapping) else {}
     meta = cams.get(cam) if isinstance(cams, Mapping) else None
-    if not isinstance(meta, Mapping) or meta.get("sim_clock") != CLOCK_SIM:
+    if not isinstance(meta, Mapping) or meta.get("sim_clock") != CLOCK_SIM or meta.get("sim_how") not in USABLE_HOW:
         return None
     return _finite(meta.get("sim_est"))
 

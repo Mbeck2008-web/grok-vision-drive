@@ -444,7 +444,7 @@ def check_flag_on_fields() -> None:
         ego = row["ego"]  # the anchor is the middle of the ego read window (the pose's own read)
         assert abs(ego["sim_pc"] - 0.5 * (ego["pc_before"] + ego["pc_after"])) < 2e-6, ego
         for cid, meta in row["cams"].items():
-            for key in ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock"):
+            for key in ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock", "sim_unc_s"):
                 assert key in meta, (cid, sorted(meta))
             assert "t" in meta  # wall clock stays its own field
             if meta["sim_est"] is not None:
@@ -564,16 +564,35 @@ def check_map_window_units() -> None:
         assert g["sim_how"] == "none" and g["sim_est"] is None and g["sim_clock"] is None, (args, g)
     st = ss.SimStamper()
     a = {"main": {"pc_before": 10.1, "pc_after": 10.14, "cap_how": "changed"}}
-    assert st.tick({"main": {"pc_before": 9.9, "pc_after": 9.95}}, 9.98, 10.02, 100.0) == 10.0  # anchor = window middle
-    assert st.tick(a, 10.38, 10.42, 100.2) == 10.4
+    assert st.tick({"main": {"pc_before": 9.9, "pc_after": 9.95}}, 9.99, 10.01, 100.0) == 10.0  # anchor = window middle
+    assert st.tick(a, 10.39, 10.41, 100.2) == 10.4
     assert abs(a["main"]["sim_est"] - 100.06) < 1e-9 and a["main"]["sim_how"] == "read", a
     b = {"main": {"pc_before": 10.5, "pc_after": 10.52, "cap_how": "repeat"}}
-    st.tick(b, 10.58, 10.62, 100.3)
+    st.tick(b, 10.59, 10.61, 100.3)
     assert b["main"]["sim_how"] == "repeat" and b["main"]["sim_est"] == a["main"]["sim_est"], b
-    row = {"cams": {"main": {"sim_est": 5.0, "sim_clock": "perf"}}}
+    row = {"cams": {"main": {"sim_est": 5.0, "sim_clock": "perf", "sim_how": "read"}}}
     assert ss.cam_sim_t(row, "main") is None
     row["cams"]["main"]["sim_clock"] = cs.CLOCK_SIM
     assert ss.cam_sim_t(row, "main") == 5.0
+    row["cams"]["main"]["sim_how"] = "repeat"
+    assert ss.cam_sim_t(row, "main") == 5.0
+    for how in ("wide", "none", None):  # a wide stamp (or one with no how) is never used by the loader
+        row["cams"]["main"]["sim_how"] = how
+        assert ss.cam_sim_t(row, "main") is None, how
+    # declared uncertainty = k * (max ego half-window + camera half-window); "wide" above the 0.02 s bar
+    assert abs(f["sim_unc_s"] - 0.01) < 1e-9, f  # k 0.5, camera half-window 0.02
+    lo_hw = ss.map_window((10.0, 100.0, 0.0198), (10.4, 100.2, 0.0), 10.1, 10.14)
+    hi_hw = ss.map_window((10.0, 100.0, 0.0), (10.4, 100.2, 0.0202), 10.1, 10.14)
+    assert lo_hw["sim_how"] == "read" and abs(lo_hw["sim_unc_s"] - 0.0199) < 1e-9, lo_hw
+    assert hi_hw["sim_how"] == "wide" and abs(hi_hw["sim_unc_s"] - 0.0201) < 1e-9 and hi_hw["sim_est"] is not None, hi_hw
+    st2 = ss.SimStamper()
+    st2.tick({"main": {"pc_before": 9.9, "pc_after": 9.95}}, 9.80, 10.20, 100.0)  # ego read window 0.4 s wide
+    w = {"main": {"pc_before": 10.1, "pc_after": 10.14, "cap_how": "changed"}}
+    st2.tick(w, 10.38, 10.42, 100.2)
+    assert w["main"]["sim_how"] == "wide", w
+    w2 = {"main": {"pc_before": 10.5, "pc_after": 10.52, "cap_how": "repeat"}}
+    st2.tick(w2, 10.58, 10.62, 100.3)
+    assert w2["main"]["sim_how"] == "wide" and w2["main"]["sim_unc_s"] == w["main"]["sim_unc_s"], w2  # a repeat of a wide stamp stays wide
     print("  map_window/SimStamper units ok")
 
 

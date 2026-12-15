@@ -35,3 +35,11 @@ The original prereg (docs/rv_diffuse_hook_prereg.md, 0bd1f8c) is not edited. Thi
 - The queued f48a993 (H8') and ca8d6e5 (suite) jobs were still waiting on the lock with no child running; they were killed (killed_jobs.log) because they measured stale heads without bounds. Every run, including aborted ones, is recorded; a re-run is a new recorded run.
 - Environment: PYTHONPATH adds the diffusers/transformers extra (read-only, swarm-3 scratch pydeps) exactly as for the earlier H8 runs, because venv312 has no diffusers (without it the model load fails -> NOT JUDGED).
 - Scope as in addendum 3: CPU only; says nothing about GPU latency or the VRAM gate.
+
+## Addendum 5 (H8' watchdog scope and cap, F4 of Skeptic round 7) — written before any H8' measurement; no h8p json exists yet
+- Bars and verdict words unchanged (p50 <= 10 s, peak RSS <= 6144 MB, overhead max <= 100 ms; PASS / UNMET AC / NOT JUDGED). Only the watchdog changes.
+- Scope: the watchdog sums VmRSS over the measured process and ALL its descendants (children, grandchildren), not only its own VmRSS. Polled every 2 s.
+- Cap: effective cap = min(11264 MB, MemAvailable - 2048 MB). MemAvailable is sampled ONCE, at the watchdog's start. The json records mem_available_start_mb, rss_cap_fixed_mb and rss_cap_effective_mb (also on a normal finish), plus the tree RSS. Reason: 11264 MB is above MemAvailable on this box (about 8-9 GB, no swap), so the old cap could let the kernel OOM-killer act first.
+- Mapping: a watchdog kill or a timeout kill (self-deadline or outer timeout) = UNMET AC on all three bars, reason recorded. An uncaught exception = NOT JUDGED, recorded in the json as "aborted": "exception". A harness failure that writes no json is logged as NOT JUDGED, never a pass.
+- Note: the effective cap can fall below the 6144 MB RSS bar when MemAvailable is under 8192 MB. A run killed there is UNMET AC with the cap in the json; that is the conservative direction.
+- The outer bound stays `flock LOCK timeout -k 30 1200` (clock starts when the lock is held). Smoke tests of the kill paths run outside the lock with a dummy child and no model load.

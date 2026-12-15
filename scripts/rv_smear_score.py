@@ -92,7 +92,14 @@ def cmd_score(a) -> int:
            "rows_meta": {C.ROW_GATED: {"gated": True, "what": "every GT-valid px at the held-out view; a px the render leaves empty scores black"},
                          C.ROW_REPORTED: {"gated": False, "what": "GT-valid AND baseline layer-1 observed; reported, NOT gated"}},
            "cams": {c: {"head": m.get("head"), "flags": m.get("flags"), "baseline_sha": m.get("baseline_sha"), "ticks": ticks[c]} for c, m in metas.items()}}
-    frames = {r: {c: {} for c in renders} for r in C.ROWS}
+    rows = C.rows_for(a.path)
+    gated = C.gated_row(a.path)
+    if a.path == "far":
+        res["rows_meta"] = {
+            C.ROW_DRAWN: {"gated": True, "what": "far path GATED (GVD 14:22): every GT-valid px scored on the DRAWN image; a px no layer drew scores black"},
+            C.ROW_GATED: {"gated": False, "what": "every GT-valid px, layer-1 image (non-observed px black), layer-1 hole; REPORT-ONLY on the far path"},
+            C.ROW_REPORTED: {"gated": False, "what": "GT-valid AND baseline layer-1 observed; reported, NOT gated"}}
+    frames = {r: {c: {} for c in renders} for r in rows}
     problems = []
     for cam, d in renders.items():
         for t in ticks[cam]:
@@ -104,9 +111,15 @@ def cmd_score(a) -> int:
             if miss:
                 problems.append(f"{cam} tick {t}: missing {','.join(miss)}")
                 continue
-            for row in C.ROWS:
+            for row in rows:
                 try:
-                    frames[row][cam][t] = C.frame_metrics(r, dr, ob, g, G[cam][t], C.scored_set(G[cam][t], BO[cam][t], row))
+                    fm = C.frame_metrics(r, dr, ob, g, G[cam][t], C.scored_set(G[cam][t], BO[cam][t], C.ROW_GATED if row == C.ROW_DRAWN else row))
+                    if row == C.ROW_DRAWN:
+                        fm = C.drawn_view(fm)
+                        S_d = C.scored_set(G[cam][t], BO[cam][t], C.ROW_GATED)
+                        r_drawn = C._black(r, dr.astype(bool) | ob.astype(bool))  # drawn image: only px no layer drew are black
+                        fm["block8"], fm["flat5"] = C.block8_score(r_drawn, g, S_d), C.flat5_share(r_drawn, g, S_d)
+                    frames[row][cam][t] = fm
                 except ValueError as e:
                     print(f"error: {cam} tick {t}: {e}", file=sys.stderr)
                     return EXIT_ARGS
@@ -121,7 +134,7 @@ def cmd_score(a) -> int:
     plan = C.make_plan(res["times"])
     res["plan"] = {k: v for k, v in plan.items() if k != "idx"}
     res["rows"] = {}
-    for row in C.ROWS:
+    for row in rows:
         scopes = {"pooled": (slots, list(renders))}
         scopes.update({c: (ticks[c], [c]) for c in renders})
         pools, summ = {}, {}
@@ -134,7 +147,7 @@ def cmd_score(a) -> int:
         for k in DIAG:
             vals = [f[k] for c in renders for f in frames[row][c].values() if f.get(k) is not None]
             diag[k] = float(np.mean(vals)) if vals else None
-        res["rows"][row] = {"gated": row == C.ROW_GATED, "frames": {c: [{"tick": t, **frames[row][c][t]} for t in ticks[c]] for c in renders},
+        res["rows"][row] = {"gated": row == gated, "frames": {c: [{"tick": t, **frames[row][c][t]} for t in ticks[c]] for c in renders},
                             "pools": pools, "summary": summ, "diagnostic_frame_means": diag}
     lat_cam = "main" if "main" in metas else next(iter(metas))
     rs = metas[lat_cam].get("render_s") or {}
@@ -142,11 +155,11 @@ def cmd_score(a) -> int:
     res["latency"] = {"cam": lat_cam, "median_s": float(np.median(vals)) if vals else None, "p90_s": float(np.percentile(vals, 90)) if vals else None,
                       "load_start": metas[lat_cam].get("load_start"), "load_end": metas[lat_cam].get("load_end"),
                       "quiet": None if not vals else bool(metas[lat_cam].get("load_start", 99) <= C.QUIET_LOAD1_MAX and metas[lat_cam].get("load_end", 99) <= C.QUIET_LOAD1_MAX)}
-    pooled = res["rows"][C.ROW_GATED]["summary"]["pooled"]
+    pooled = res["rows"][gated]["summary"]["pooled"]
     res["verdict"] = "judged" if pooled["judged"] else "NOT JUDGED: " + pooled["not_judged_reason"] + " (numbers below are raw, no verdict)"
     _dump(Path(a.out), res)
-    s = res["rows"][C.ROW_GATED]["summary"]["pooled"]
-    print(f"{a.path} gated pooled: edge={s['edge']['point']:.3f} ci={s['edge']['ci']} ssim={s['ssim']['point']:.4f} hole={s['hole']['point']:.4f} "
+    s = res["rows"][gated]["summary"]["pooled"]
+    print(f"{a.path} gated[{gated}] pooled: edge={s['edge']['point']:.3f} ci={s['edge']['ci']} ssim={s['ssim']['point']:.4f} hole={s['hole']['point']:.4f} "
           f"eff_blocks={s['eff_blocks']} -> {res['verdict'].split(':')[0]}")
     return EXIT_OK if pooled["judged"] else EXIT_NOT_JUDGED
 
@@ -171,7 +184,9 @@ def cmd_compare(a) -> int:
         plan = C.make_plan(base["times"])
         out_rows = {}
         decision = None
-        for row in C.ROWS:
+        rows = C.rows_for(base["path"])
+        gated = C.gated_row(base["path"])
+        for row in rows:
             bp = _load_pools(base, row)
             entries = {}
             for n, c in cands.items():
@@ -185,19 +200,19 @@ def cmd_compare(a) -> int:
                 for n in cands:
                     r = views[cam][n]["edge_rel_improvement"]
                     views[cam][n]["contradicts"] = bool(r["point"] is not None and r["point"] < 0 and r["ci"][0] is not None and r["ci"][0] < 0)
-            out_rows[row] = {"gated": row == C.ROW_GATED, "candidates": {n: {"assessment": e["assessment"]} for n, e in entries.items()}, "views": views,
+            out_rows[row] = {"gated": row == gated, "candidates": {n: {"assessment": e["assessment"]} for n, e in entries.items()}, "views": views,
                              "baseline": {k: C.stat_ci(bp["pooled"], k, plan) for k in ("edge", "ssim", "hole")}}
-            if row == C.ROW_GATED:
+            if row == gated:
                 decision = C.pick_winner(entries, order, plan)
     except (OSError, ValueError, KeyError) as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_ARGS
     out = {"path": base["path"], "base_heads": {c: v["head"] for c, v in base["cams"].items()}, "order": order, "prereg": PREREG,
            "boot": base["boot"], "plan": {k: v for k, v in plan.items() if k != "idx"}, "rows": out_rows,
-           "decision": {**decision, "row": C.ROW_GATED, "note": "decided on the GATED row (gt_valid) only; gt_valid_x_baseline_observed is reported, NOT gated"}}
+           "decision": {**decision, "row": gated, "note": f"decided on the GATED row ({gated}) only; the other rows are reported, NOT gated"}}
     Path(a.out).write_text(json.dumps(out, indent=1, sort_keys=True, allow_nan=False) + "\n")
     print(json.dumps({"winner": decision["winner"], "provisional": decision.get("provisional"), "reason": decision["reason"],
-                      "status": {n: out_rows[C.ROW_GATED]["candidates"][n]["assessment"]["status"] for n in cands}}))
+                      "status": {n: out_rows[gated]["candidates"][n]["assessment"]["status"] for n in cands}}))
     return EXIT_OK
 
 

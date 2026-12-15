@@ -31,6 +31,27 @@ SIMPLICITY_ORDER = ("A'", "B", "B+A'", "C")
 ROW_GATED = "gt_valid"  # primary, gated: every GT-valid pixel, empty = black
 ROW_REPORTED = "gt_valid_x_baseline_observed"  # reported, NOT gated
 ROWS = (ROW_GATED, ROW_REPORTED)
+ROW_DRAWN = "gt_valid_drawn"  # far path only (GVD 14:22, prereg amend2): GT-valid pixels scored on the DRAWN image, empty = black
+
+
+def gated_row(path: str) -> str:
+    """The row that decides: layer1 -> gt_valid (layer-1 image); far -> gt_valid_drawn (drawn image)."""
+    return ROW_DRAWN if path == "far" else ROW_GATED
+
+
+def rows_for(path: str) -> tuple:
+    return (ROW_DRAWN, ROW_GATED, ROW_REPORTED) if path == "far" else ROWS
+
+
+def drawn_view(fm: dict) -> dict:
+    """A frame_metrics dict re-expressed on the DRAWN image: primary = *_all (only never-drawn px black), hole = hole_any (no layer drew it)."""
+    g = dict(fm)
+    ns = fm["n_S"]
+    g["ssim"], g["edge"] = fm["ssim_all"], fm["edge_all"]
+    g["ssim_sum"] = None if fm["ssim_all"] is None else fm["ssim_all"] * ns
+    g["edge_sum"] = None if fm["edge_all"] is None else fm["edge_all"] * ns
+    g["hole_num"], g["hole_l1"] = fm["hole_any_num"], fm["hole_any"]
+    return g
 
 FRAMES = {
     "pillarL": [15, 50, 65, 80, 110, 115, 120, 125, 140, 155, 160, 165, 175, 180, 190, 200, 205],

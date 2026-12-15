@@ -152,7 +152,7 @@ class FakeClock:
         self.t += dt
 
     def new_tick_rate(self) -> None:
-        self.rate = self.rng.uniform(0.55, 1.0)
+        self.rate = self.rng.uniform(STUB["rate_lo"], STUB["rate_hi"])
 
 
 class _Patch:
@@ -221,7 +221,8 @@ PLACE = {"where": "pre_ego", "width": (0.10, 0.30)}
 #   state_lag  : State is sampled this many perf seconds before the middle of the ego read (a cached State)
 #   state_grid : State.time is quantised down to this grid (a cached 10 Hz State; 0.1 as on clip015)
 #   render_lag : the picture was rendered this many perf seconds before its read
-STUB = {"state_lag": 0.0, "state_grid": 0.0, "render_lag": 0.0}
+#   rate_lo/hi : the per-tick sim rate is drawn from U(rate_lo, rate_hi) (default 0.55-1.0; the F3 stress uses 0.15-2.5)
+STUB = {"state_lag": 0.0, "state_grid": 0.0, "render_lag": 0.0, "rate_lo": 0.55, "rate_hi": 1.0}
 # pre_ego : the 0.10-0.30 s work gap sits between _poll_cameras and the ego read (outside both windows)
 # in_start: the gap is INSIDE the ego read window and State is sampled at its START
 # in_end  : the gap is INSIDE the ego read window and State is sampled at its END (cdccd44's placement)
@@ -449,10 +450,12 @@ def check_flag_on_fields() -> None:
         ego = row["ego"]  # the anchor is the middle of the ego read window (the pose's own read)
         assert abs(ego["sim_pc"] - 0.5 * (ego["pc_before"] + ego["pc_after"])) < 2e-6, ego
         for cid, meta in row["cams"].items():
-            for key in ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock", "sim_unc_s", "sim_state_age_s", "sim_render_age_s"):
+            for key in ("sim_lo", "sim_est", "sim_hi", "sim_how", "sim_clock", "sim_unc_s", "sim_state_age_s", "sim_render_age_s", "sim_rate_max_s", "sim_probe_ref", "sim_probe_sha256"):
                 assert key in meta, (cid, sorted(meta))
             assert "t" in meta  # wall clock stays its own field
             assert meta["sim_state_age_s"] == 0.0 and meta["sim_render_age_s"] == 0.0, meta  # the declared stub assumption is written next to each stamp
+            assert meta["sim_probe_ref"] is None and meta["sim_probe_sha256"] is None, meta  # no --sim-probe-ref given
+            assert meta["sim_rate_max_s"] == 1.1, meta  # the stub's declared sim-rate ceiling
             if meta["sim_est"] is not None:
                 assert meta["sim_lo"] <= meta["sim_est"] <= meta["sim_hi"] <= row["ego"]["sim_t"] + 1e-9, (meta, row["ego"])
     print(f"  flag on: {len(rows)} rows carry sim_lo/est/hi/how/clock + ego.sim_pc; wall t kept")
@@ -612,6 +615,18 @@ def check_map_window_units() -> None:
             except ValueError:
                 continue
             raise AssertionError(("a bad age was accepted", kw))
+    # Amendment 5b: a declared sim-rate ceiling joins the max (None = no ceiling)
+    rc = ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.0, rate_max_s=2.0)
+    assert rc["sim_how"] == "wide" and abs(rc["sim_unc_s"] - 2.0 * 0.02) < 1e-9 and rc["sim_rate_max_s"] == 2.0, rc
+    rl = ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.0, rate_max_s=0.1)  # below k: k still floors it
+    assert rl["sim_how"] == "read" and abs(rl["sim_unc_s"] - 0.01) < 1e-9, rl
+    for bad_rate in (0.0, -1.0, float("nan"), float("inf")):
+        try:
+            ss.map_window(prev, cur, 10.1, 10.14, 0.0, 0.0, rate_max_s=bad_rate)
+        except ValueError:
+            continue
+        raise AssertionError(("a bad ceiling was accepted", bad_rate))
+    assert ss.SimStamper().rate_max_s == 3.0 and ss.map_window(prev, cur, 10.1, 10.14)["sim_rate_max_s"] is None
     # the larger of the two interval rates bounds the anchors' sim-second offsets (the stale-State trace, logs/c017/trace_rate_bias.log)
     fast_prev = ss.map_window((10.0, 100.0, 0.0, 1.1), cur, 10.1, 10.14, 0.0, 0.0)
     assert fast_prev["sim_how"] == "wide" and abs(fast_prev["sim_unc_s"] - 1.1 * 0.02) < 1e-9, fast_prev  # k 0.5 alone would say 0.01 / read
@@ -638,13 +653,20 @@ def _ages_exist() -> bool:
     return "--sim-state-age-s" in Path(collect.__file__).read_text(encoding="utf-8")
 
 
-def _flag_args(state_age: float = 0.0, render_age: float = 0.0) -> list[str]:
-    """--sim-stamp on; the stub's State and frames are fresh by construction, so its tests declare ages 0 (named assumption)."""
+def _rate_exists() -> bool:
+    return "--sim-rate-max" in Path(collect.__file__).read_text(encoding="utf-8")
+
+
+def _flag_args(state_age: float = 0.0, render_age: float = 0.0, rate_max: float = 1.1) -> list[str]:
+    """--sim-stamp on; the stub's State and frames are fresh by construction, so its tests declare ages 0 (named assumption), and its sim rate is
+    at most 1.0 x 1.05 wobble, so they declare a ceiling of 1.1 (Amendment 5b)."""
     if not _flag_exists():
         return []
     out = ["--sim-stamp", "on"]
     if _ages_exist():
         out += ["--sim-state-age-s", str(state_age), "--sim-render-age-s", str(render_age)]
+    if _rate_exists():
+        out += ["--sim-rate-max", str(rate_max)]
     return out
 
 
@@ -810,6 +832,61 @@ def check_default_ages_bound_stale_state() -> None:
     assert not bad, ("declared uncertainty under-reports with a stale State / early frame", bad[0])
 
 
+def check_probe_ref_recorded() -> None:
+    """Amendment 5 F1: --sim-probe-ref is recorded on every stamp (path + sha256 at record time); the recorder warns (does not refuse) on
+    declared ages below the 0.1 s floor without it, and records the declared values as given."""
+    import tempfile
+
+    assert _ages_exist() and "--sim-probe-ref" in Path(collect.__file__).read_text(encoding="utf-8"), "--sim-probe-ref missing"
+    with tempfile.TemporaryDirectory(prefix="c017probe-") as td:
+        pf = Path(td) / "probe.json"
+        pf.write_text(json.dumps({"schema": "c017_probe_v1", "source": "IQU45", "probes": {"P-A": {"state_age_max_s": 0.0, "n": 100}, "P-B": {"render_age_max_s": 0.0, "n": 100}, "P-R": {"sim_rate_max": 1.0, "n": 100}}}), encoding="utf-8")
+        sha = hashlib.sha256(pf.read_bytes()).hexdigest()
+        rows, _h, _p, _c, error, text = run(_flag_args() + ["--sim-probe-ref", str(pf)], polls=6)
+        assert error is None, (error, text[-600:])
+        stamped = [m for r in rows for m in r["cams"].values()]
+        assert stamped and all(m["sim_probe_ref"] == str(pf) and m["sim_probe_sha256"] == sha for m in stamped), stamped[:2]
+        assert all(m["sim_state_age_s"] == 0.0 and m["sim_render_age_s"] == 0.0 for m in stamped)  # declared values recorded as given
+        assert "WARNING" not in text, text[:400]
+        rows, _h, _p, _c, error, text = run(_flag_args(), polls=6)  # ages 0, no reference: warns, still records
+        assert error is None and "WARNING" in text and "0.1" in text and "3.0" in text, (error, text[:600])
+        assert all(m["sim_probe_ref"] is None and m["sim_state_age_s"] == 0.0 for r in rows for m in r["cams"].values())
+        rows, _h, _p, _c, error, text = run(_default_age_args(), polls=6)  # the defaults: no warning
+        assert error is None and "WARNING" not in text, (error, text[:400])
+        _r, _h, _p, _c, error, text = run(_flag_args() + ["--sim-probe-ref", str(Path(td) / "nope.json")], polls=6)
+        assert error is not None, "a missing probe file must stop the recorder, not be recorded"
+    print("  probe reference: recorded on every stamp, warning below the floor, missing file refused")
+
+
+def check_rate_stress() -> None:
+    """Amendment 5 F3: the declared bound holds when the sim rate swings U(0.15, 2.5) per tick (the stub's default is U(0.55, 1.0))."""
+    stub_rate = {"rate_lo": 0.15, "rate_hi": 2.5}
+    bad = []
+    for label, stub, age_kw in (("State 0.02 s early", {"state_lag": 0.02}, {"state_age": 0.02}), ("State 0.05 s early", {"state_lag": 0.05}, {"state_age": 0.05}),
+                                ("State.time on a 0.1 s grid", {"state_grid": 0.1}, {"state_age": 0.1}), ("frame 0.08 s early", {"render_lag": 0.08}, {"render_age": 0.08}),
+                                ("fresh State and frame", {}, {})):
+        st = _bound_stats(_flag_args(**age_kw, rate_max=2.7), {**stub, **stub_rate})
+        print("  rate stress U(0.15,2.5), %-28s stamped %3d  under-declared %3d (worst %.4f s over its unc)  resolved %3d (max %.4f s)"
+              % (label, st["stamped"], st["viol"], st["worst_over_unc"], st["resolved"], st["res_max"]))
+        if st["viol"] or st["res_max"] > BOUND_S:
+            bad.append((label, st))
+    tot = {"n": 0, "resolved": 0, "fb_n": 0, "fb_viol": 0, "none": 0}
+    res_max = 0.0
+    for label, where, width in CASES:
+        for seed in SEEDS:
+            rows, _h, pictures, _c, error, text = run(_flag_args(rate_max=2.7), seed=seed, polls=SEED_POLLS, where=where, width=width, stub=stub_rate)
+            assert error is None, (label, seed, error, text[-600:])
+            st = _classify(rows, pictures)
+            for key in tot:
+                tot[key] += st[key]
+            res_max = max(res_max, st["res_max"] or 0.0)
+            if (st["res_max"] or 0.0) > BOUND_S or st["fb_viol"] or st["none"]:
+                bad.append((label, seed, st))
+    print("  rate stress AC3 matrix: frames %d, resolved %d (max %.4f s), fallback %d (violations of declared unc %d), without a bound %d"
+          % (tot["n"], tot["resolved"], res_max, tot["fb_n"], tot["fb_viol"], tot["none"]))
+    assert not bad, ("the declared bound or the 0.02 s bar fails under a wide sim-rate swing", bad[:3])
+
+
 def check_declared_ages() -> None:
     """Amendment 4 B1: the age args move the declared bound. Declared 0 with a stale State must under-declare (the stub sees it); declared >= the true
     lag bounds the error; a small declared age still lets frames resolve and they meet the bar; the defaults make every live stamp wide."""
@@ -822,16 +899,16 @@ def check_declared_ages() -> None:
     assert under_r["viol"] > 0, ("declared render age 0 with a 0.08 s early frame should under-declare", under_r)
     ok_r = _bound_stats(_flag_args(render_age=0.08), {"render_lag": 0.08}, seeds=(1, 2, 3))
     assert ok_r["viol"] == 0 and ok_r["stamped"] >= 20, ok_r
-    small = _bound_stats(_flag_args(state_age=0.01), {"state_lag": 0.01}, seeds=(1, 2, 3))
+    small = _bound_stats(_flag_args(state_age=0.004), {"state_lag": 0.004}, seeds=(1, 2, 3))
     assert small["viol"] == 0 and small["resolved"] >= 0.5 * small["frames"] and small["res_max"] <= BOUND_S, small
     dflt = _bound_stats(_default_age_args(), {}, seeds=(1, 2, 3))
     assert dflt["resolved"] == 0 and dflt["viol"] == 0 and dflt["stamped"] >= 20, ("defaults (0.1 s + 0.1 s) must leave every stamp wide", dflt)
     print("  declared ages: state0/lag0.05 under-declares %d of %d; state0.05 -> %d; render0/lag0.08 under-declares %d; render0.08 -> %d; "
-          "0.01/0.01 resolves %d/%d (max %.4f s); defaults resolve %d of %d (all wide)"
+          "0.004/0.004 resolves %d/%d (max %.4f s); defaults resolve %d of %d (all wide)"
           % (under["viol"], under["stamped"], ok["viol"], under_r["viol"], ok_r["viol"], small["resolved"], small["frames"], small["res_max"], dflt["resolved"], dflt["frames"]))
 
 
-CHECKS = [check_normaliser_units, check_recorded_stamps_within_bar, check_gap_placements, check_default_ages_bound_stale_state, check_declared_ages, check_map_window_units, check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
+CHECKS = [check_normaliser_units, check_recorded_stamps_within_bar, check_gap_placements, check_default_ages_bound_stale_state, check_declared_ages, check_probe_ref_recorded, check_rate_stress, check_map_window_units, check_old_clip_reads, check_flag_off_byte_identical, check_flag_off_fails_bound, check_flag_on_fields, check_flag_on_accuracy, check_repeat_carries_previous_stamp]
 
 
 def main() -> int:

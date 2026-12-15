@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""c017 W1 warp checker: NOT JUDGED (exit 3) until every gate holds; PASS/FAIL only on a real summary. Offline: synthetic clip dirs."""
+"""c017 live checkers (W1 warp, stamped share, old-clip): NOT JUDGED (exit 3) until every gate holds. W1 never exits 0/1 from a supplied ratio
+(Amendment 5 F4); both live rows need a verified probe reference for the declared ages (F1). Offline: synthetic clip dirs."""
 from __future__ import annotations
 
 import contextlib
@@ -25,12 +26,30 @@ def _head() -> str:
     return subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def _stamped_rows(n: int = 10, how: str = "read") -> list[dict]:
+PROBE: dict = {}  # path/sha of the probe-results file the verified clips reference (set in main)
+PROBE_OK = {"schema": "c017_probe_v1", "source": "IQU45", "probes": {"P-A": {"state_age_max_s": 0.015, "n": 100}, "P-B": {"render_age_max_s": 0.015, "n": 100},
+                                                                                                "P-R": {"sim_rate_max": 1.0, "n": 100}}}
+
+
+def _write_probe(path: Path, doc=None) -> dict:
+    path.write_text(json.dumps(PROBE_OK if doc is None else doc), encoding="utf-8")
+    return {"sim_probe_ref": str(path), "sim_probe_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def _age_fields(state=0.02, render=0.02, probe=True, rate=1.1) -> dict:
+    """The declared ages (and the probe reference) every stamp of a recording carries."""
+    d = {"sim_state_age_s": state, "sim_render_age_s": render, "sim_rate_max_s": rate, "sim_probe_ref": None, "sim_probe_sha256": None}
+    if probe:
+        d.update(PROBE)
+    return d
+
+
+def _stamped_rows(n: int = 10, how: str = "read", **ages) -> list[dict]:
     rows = []
     for i in range(n):
         cams = {"main": {"file": "m%d" % i}}
         for c in ("pillarL", "pillarR"):
-            cams[c] = {"file": "%s%d" % (c, i), "sim_clock": "sim_state", "sim_est": 10.0 + 0.1 * i, "sim_how": how, "sim_unc_s": 0.01}
+            cams[c] = {"file": "%s%d" % (c, i), "sim_clock": "sim_state", "sim_est": 10.0 + 0.1 * i, "sim_how": how, "sim_unc_s": 0.01, **_age_fields(**ages)}
         rows.append({"t": 1.0 + i, "segment": 0, "ego": {"sim_t": 10.0 + 0.1 * i, "pos": [0, i, 0], "dir": [0, 1, 0]}, "cams": cams})
     return rows
 
@@ -73,9 +92,72 @@ def _summary(path: Path, ratio, n=40, clip: Path | None = None, **over) -> Path:
     return path
 
 
+def check_age_gate(td: Path, share_rows, S) -> None:
+    """F1: declared ages need a verified probe reference, for BOTH live checkers; below-floor or probe-less -> 3 (never 0/1)."""
+    def with_ages(rows, **kw):
+        return [dict(r_, cams={c: dict(m, **_age_fields(**kw)) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in rows]
+
+    def both(name, rows, want_word, share_want=3):
+        clip = _clip(td / name, rows)
+        why = W.judge(clip, _summary(td / (name + ".json"), 0.3, 40, clip))[1]
+        assert any(want_word in x for x in why), (name, want_word, why)
+        c2, w2, i2 = S.judge(clip)
+        assert c2 == share_want and (share_want != 3 or any(want_word in x for x in w2)), (name, c2, w2, i2)
+        return why, w2
+
+    stamped = share_rows(100)
+    both("ages0", with_ages(stamped, state=0.0, render=0.0, probe=False), "refused")          # below the 0.1 s floor, no probe results
+    both("ages_floor", with_ages(stamped, state=0.1, render=0.1, rate=3.0, probe=False), "unproven")    # the defaults: unproven
+    both("ages_above_floor", with_ages(stamped, state=0.3, render=0.3, rate=5.0, probe=False), "unproven")
+    both("ages_state_low", with_ages(stamped, state=0.0, render=0.2, rate=3.0, probe=False), "refused")
+    both("rate_low_no_probe", with_ages(stamped, state=0.1, render=0.1, rate=1.1, probe=False), "refused")  # a ceiling below the 3.0 default needs results too
+    # no ages at all on a stamped frame (an older recording): unknown -> 3
+    noage = [dict(r_, cams={c: {k: v for k, v in m.items() if k not in ("sim_state_age_s", "sim_render_age_s")} for c, m in r_["cams"].items()}) for r_ in stamped]
+    both("ages_missing", noage, "ages")
+    norate = [dict(r_, cams={c: {k: v for k, v in m.items() if k != "sim_rate_max_s"} for c, m in r_["cams"].items()}) for r_ in stamped]
+    both("rate_missing", norate, "rate")
+    # a reference that verifies: judged on its merits (share row PASS; W1 only the re-measure reason)
+    ok = _clip(td / "age_ok", with_ages(stamped, state=0.02, render=0.02))
+    code, why, _ = S.judge(ok); assert code == 0, (code, why)
+    code, why, _ = W.judge(ok, _summary(td / "age_ok.json", 0.3, 40, ok)); assert code == 3 and len(why) == 1 and "re-measure" in why[0], why
+    # declared below what the probe measured -> 3
+    both("age_below_probe", with_ages(stamped, state=0.01, render=0.02), "measured")
+    both("age_below_probe_r", with_ages(stamped, state=0.02, render=0.01), "measured")
+    both("rate_below_probe", with_ages(stamped, rate=0.9), "measured")  # probe measured 1.0
+    # reference problems -> 3
+    bad = td / "probe_bad_sha.json"; fields = _write_probe(bad); bad.write_text(bad.read_text(encoding="utf-8") + " ", encoding="utf-8")  # edited after the recording
+    both("probe_sha", [dict(r_, cams={c: dict(m, sim_probe_ref=fields["sim_probe_ref"], sim_probe_sha256=fields["sim_probe_sha256"]) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)], "sha256")
+    gone = dict(sim_probe_ref=str(td / "no_such_probe.json"), sim_probe_sha256="0" * 64)
+    both("probe_gone", [dict(r_, cams={c: dict(m, **gone) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)], "probe")
+    def probes(a=("state_age_max_s", 0.015, 100), b=("render_age_max_s", 0.015, 100), r=("sim_rate_max", 1.0, 100)):
+        d = {}
+        for name, spec in (("P-A", a), ("P-B", b), ("P-R", r)):
+            if spec is not None:
+                d[name] = {spec[0]: spec[1], "n": spec[2]}
+        return {**PROBE_OK, "probes": d}
+
+    for tag, doc in (("few", probes(a=("state_age_max_s", 0.015, 99))), ("fewr", probes(r=("sim_rate_max", 1.0, 99))), ("schema", {**PROBE_OK, "schema": "v0"}),
+                     ("nan", probes(a=("state_age_max_s", float("nan"), 100))), ("nop_b", probes(b=None)), ("norate", probes(r=None)),
+                     ("neg", probes(a=("state_age_max_s", -0.1, 100))), ("zerorate", probes(r=("sim_rate_max", 0.0, 100)))):
+        f = _write_probe(td / f"probe_{tag}.json", doc)
+        both("probe_" + tag, [dict(r_, cams={c: dict(m, **f) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)], "probe")
+    # two different references in one recording -> 3
+    f2 = _write_probe(td / "probe_other.json", {**PROBE_OK, "source": "IQU45", "note": "other"})
+    mixed = with_ages(stamped)
+    mixed[5] = dict(mixed[5], cams={c: dict(m, **f2) if "sim_how" in m else m for c, m in mixed[5]["cams"].items()})
+    both("probe_mixed", mixed, "probe")
+    # relative path (to the clip dir) resolves
+    rel = td / "age_rel"; rel.mkdir(); _write_probe(rel / "probe.json")
+    relf = {"sim_probe_ref": "probe.json", "sim_probe_sha256": hashlib.sha256((rel / "probe.json").read_bytes()).hexdigest()}
+    relclip = _clip(rel, [dict(r_, cams={c: dict(m, **relf) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)])
+    assert S.judge(relclip)[0] == 0
+    print("  age gate: floor / probe reference cases ok")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="c017warp-") as td:
         td = Path(td)
+        PROBE.update(_write_probe(td / "probe_ok.json"))
         good = _clip(td / "good", _stamped_rows())
         n_ = [0]
 
@@ -141,13 +223,16 @@ def main() -> int:
         finally:
             W.judge = orig
         # only a fully gated clip with a bound summary is judged: <= 0.50 passes, above fails (boundary exact)
-        for ratio, want in ((0.4999, 0), (0.50, 0), (0.5001, 1), (0.6629, 1)):
-            code, why, _ = W.judge(good, s(ratio)); assert code == want, (ratio, code, want, why)
+        # (Amendment 5 F4) the ratio is not re-measured here: even a clip that passes every gate with a bound summary is NOT JUDGED, whatever the supplied ratio.
+        for ratio in (0.4999, 0.50, 0.5001, 0.6629):
+            code, why, info = W.judge(good, s(ratio))
+            assert code == 3 and len(why) == 1 and "re-measure" in why[0] and "UNVERIFIED" in why[0], (ratio, code, why)
+            assert info["supplied_ratio_unverified"] == ratio, info
         # CLI exit codes
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(td / "missing")], capture_output=True, text=True)
         assert r.returncode == 3 and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout)
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(good), "--summary", str(s(0.2))], capture_output=True, text=True)
-        assert r.returncode == 0 and "PASS" in r.stdout, (r.returncode, r.stdout)
+        assert r.returncode == 3 and "re-measure" in r.stdout and "PASS" not in r.stdout.replace("NOT JUDGED", ""), (r.returncode, r.stdout)
         r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_warp_check.py"), str(good), "--summary", str(u(0.2))], capture_output=True, text=True)
         assert r.returncode == 3 and "PASS" not in r.stdout.replace("NOT JUDGED", ""), (r.returncode, r.stdout)
         # the old-clip checker: missing, empty, unreadable -> 3; real old rows -> PASS; a stamped row -> FAIL
@@ -171,10 +256,10 @@ def main() -> int:
         def share_rows(n_usable, n=100):
             rows = []
             for i in range(n + 1):
-                cams = {"main": {"file": "m%d" % i, "sim_clock": "sim_state", "sim_est": 10.0 + 0.1 * i, "sim_unc_s": 0.01,
-                                 "sim_state_age_s": 0.0, "sim_render_age_s": 0.0, "sim_how": "read" if i - 1 < n_usable else "wide"}}
+                cams = {"pillarL": {"file": "m%d" % i, "sim_clock": "sim_state", "sim_est": 10.0 + 0.1 * i, "sim_unc_s": 0.01,
+                                 **_age_fields(), "sim_how": "read" if i - 1 < n_usable else "wide"}}
                 rows.append({"t": 1.0 + i, "segment": 0, "ego": {"sim_t": 10.0 + 0.1 * i, "pos": [0, i, 0], "dir": [0, 1, 0]}, "cams": cams})
-            rows[0]["cams"]["main"].update(sim_how="none", sim_est=None, sim_clock=None)  # the first tick never has a stamp: it is not counted
+            rows[0]["cams"]["pillarL"].update(sim_how="none", sim_est=None, sim_clock=None)  # the first tick never has a stamp: it is not counted
             return rows
 
         for usable, want in ((100, 0), (90, 0), (89, 1), (0, 1)):
@@ -189,8 +274,12 @@ def main() -> int:
         assert S.judge(_clip(td / "share_oldsha", share_rows(100), sha="0" * 40))[0] == 3
         assert S.judge(_clip(td / "share_old015", old, pin=True))[0] == 3  # clip015 format: no stamps at all
         assert S.judge(corrupt)[0] == 3 and S.judge(empty)[0] == 3
-        code, why, info = S.judge(_clip(td / "share_def", [dict(r_, cams={c: dict(m, sim_state_age_s=0.1, sim_render_age_s=0.1, sim_how="wide") for c, m in r_["cams"].items()}) for r_ in share_rows(0)]))
-        assert code == 1 and [0.1, 0.1] in info["declared_ages_state_render"], (code, info)  # defaults: a measured FAIL that names the declared ages
+        # F2: the recorder's default ages (0.1 + 0.1, every stamp wide) are unproven -> NOT JUDGED, not FAIL
+        code, why, info = S.judge(_clip(td / "share_def", [dict(r_, cams={c: dict(m, **_age_fields(0.1, 0.1, probe=False, rate=3.0), sim_how="wide") for c, m in r_["cams"].items()}) for r_ in share_rows(0)]))
+        assert code == 3 and any("unproven" in x for x in why) and [0.1, 0.1] in info["declared_ages_state_render"], (code, why, info)
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_stamp_share_check.py"), str(td / "share_def")], capture_output=True, text=True)
+        assert r.returncode == 3 and "NOT JUDGED" in r.stdout, (r.returncode, r.stdout)
+        check_age_gate(td, share_rows, S)
         orig_j = S.judge
         S.judge = lambda *a_, **k_: 1 // 0  # type: ignore[assignment]
         try:

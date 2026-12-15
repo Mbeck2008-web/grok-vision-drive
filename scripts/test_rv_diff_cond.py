@@ -335,13 +335,14 @@ def check_held_out(tmp: Path) -> None:
 
         @staticmethod
         def gather(*a, **k):
-            cl, used = P.gather(*a, **k)
+            with C.held_out(P, "pillarL"):  # the real module's RIG (the export patched only this proxy's attribute)
+                cl, used = P.gather(*a, **k)
             return cl, {**used, "pillarL": 0}
 
     try:
         C.export_pair(LeakyP(), clip, 6, "pillarL", [0, 2, 12, 12], 64)
-    except C.HoldoutLeak:
-        pass
+    except C.HoldoutLeak as e:
+        assert "in the fused cloud" in str(e), e  # the export's own check, not the file guard
     else:
         raise AssertionError("a gather reporting the target cam must raise HoldoutLeak")
     rng = np.random.default_rng(4)

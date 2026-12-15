@@ -1,5 +1,5 @@
 # rv_diff_temporal PREREG — Tracer, gvd/rv-diff-temporal (task rv_diff_next_tracer2.md)
-Written: 2026-12-15 07:30:16 CST (box clock, America/Chicago), BEFORE any flicker, residual or warp measurement on real data.
+Claimed write time: 2026-12-15 07:30:16 CST (box clock, America/Chicago), stated as before any flicker, residual or warp measurement on real data. CORRECTED (Skeptic, 08:08 CST): that write cannot be proven (see DISCLOSURE at the end); the bars below count as POST-MEASUREMENT for the clip015 numbers.
 What I had looked at before writing this (structure only, no pixel statistics): the NPZ keys of one pair, the clip015 state.jsonl row layout and cameras.json, the row/time gaps of the 80 val pairs, the file lists of zeroshot/. Nothing was warped or differenced.
 Status of every clip015 number produced under this prereg: **INDICATIVE ONLY** (one val clip, no holdout: split v2 holdout is empty/BLOCKED). No AC is judged on it; nobody tunes on it.
 

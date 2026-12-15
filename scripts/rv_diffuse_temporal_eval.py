@@ -31,9 +31,10 @@ from python.viz import rv_far_view as F  # noqa: E402
 
 
 LOW_SIGNAL_LEVEL = 0.5  # prereg section 3: raw mean flicker below this level -> low_signal, verdict NOT_JUDGED
-EXIT_WARP_AC_NOT_PASSED = 3  # the warp AC failed or is n/a: no smoother may read as a pass, exit nonzero
+EXIT_WARP_AC_NOT_PASSED = 3  # not judged (warp AC failed or n/a, low_signal, exploratory): exit 3, never a success code
 EXIT_PARAM_REFUSED = 2  # a prereg parameter was changed without --exploratory
 PREREG_PARAMS = {"max_gap_s": T.MAX_GAP_S, "block_s": T.BLOCK_S, "bootstrap_b": T.BOOT_B, "bootstrap_seed": T.BOOT_SEED}
+NEUTRAL_READING = {"PASS": "within_margin", "FAIL": "outside_margin", "INDETERMINATE": "margin_undecided"}
 WARP_TRUST_RATIO = 0.5  # amendment 2 (post-hoc): a pair is warp-trusted iff its real-frame warped/unwarped residual ratio is <= this
 
 
@@ -123,7 +124,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     changed = {k: getattr(a, k) for k, v in PREREG_PARAMS.items() if getattr(a, k) != v}
     if changed and not a.exploratory:
-        print(f"refused: {changed} differ from the prereg values {PREREG_PARAMS}; pass --exploratory to run them as NOT_JUDGED", file=sys.stderr)
+        print(f"refused: {changed} differ from the prereg values {PREREG_PARAMS}; use --exploratory to run them as NOT_JUDGED", file=sys.stderr)
         return EXIT_PARAM_REFUSED
     t0 = time.time()
     out_dir = Path(a.out_dir)
@@ -218,7 +219,9 @@ def main(argv=None) -> int:
                          "non_prereg": changed, "exploratory": bool(a.exploratory)}
     summary["low_signal"] = bool(low_signal)
     summary["judgement"] = {"judged": judged, "reasons": reasons}
-    summary["exit_code"] = 0 if warp_ac == "PASS" else EXIT_WARP_AC_NOT_PASSED
+    if not judged and summary["warp_validation"]["verdict"] == "PASS":  # a not-judged run must not carry the string PASS anywhere (Skeptic rule)
+        summary["warp_validation"]["verdict"] = "within_limit"
+    summary["exit_code"] = 0 if judged else EXIT_WARP_AC_NOT_PASSED  # every NOT_JUDGED run (warp AC fail/n-a, low_signal, exploratory) exits 3
 
     def gate(c: dict) -> dict:
         """compare() result -> reported result. Judged: verdicts as compare() gave them. Not judged: every 'verdict' key is NOT_JUDGED and the compare()
@@ -228,7 +231,7 @@ def main(argv=None) -> int:
         out = {}
         for k, v in c.items():
             if k == "verdict":
-                out["ratio_reading"] = v
+                out["ratio_reading"] = NEUTRAL_READING.get(v, v)  # within_margin / outside_margin / margin_undecided / n/a: never a pass/fail word
                 out["verdict"] = "NOT_JUDGED"
             elif isinstance(v, dict):
                 out[k] = gate(v)
@@ -240,7 +243,7 @@ def main(argv=None) -> int:
         """post-hoc trusted subset: ratios only, no verdict of any kind."""
         return {"exploratory_ratio": {"mean": {k: c["mean"].get(k) for k in ("point", "lo", "hi")}, "p95": {k: c["p95"].get(k) for k in ("point", "lo", "hi")},
                                       "margins_not_applied": c["margins"], "n_pairs_both_ok": c["n_pairs_both_ok"], "boot": c["boot"],
-                                      "label": "EXPLORATORY post-hoc subset (warp-trusted pairs, amendment 2); not a verdict, no pass/fail"}}
+                                      "label": "EXPLORATORY post-hoc subset (warp-trusted pairs, amendment 2); not a verdict, ratios only"}}
 
     trusted = [i for i, (r, u) in enumerate(zip(tw, tu)) if r["status"] == "ok" and u["status"] == "ok" and u["mean"] > 0 and r["mean"] / u["mean"] <= WARP_TRUST_RATIO]
     summary["trusted_pairs"] = {"rule": f"real-frame warped/unwarped <= {WARP_TRUST_RATIO} per pair (post-hoc, amendment 2)", "n": len(trusted), "of": len(who),
@@ -282,7 +285,7 @@ def main(argv=None) -> int:
             e = v["exploratory_ratio"]
             print(f"{n} [trusted subset, EXPLORATORY, not a verdict]: mean ratio {e['mean']['point']} [{e['mean']['lo']}, {e['mean']['hi']}]  p95 ratio {e['p95']['point']} [{e['p95']['lo']}, {e['p95']['hi']}]")
     if summary["exit_code"]:
-        print(f"warp AC {warp_ac}: exit {summary['exit_code']}", file=sys.stderr)
+        print(f"not judged ({'; '.join(reasons)}): exit {summary['exit_code']}", file=sys.stderr)
     return summary["exit_code"]
 
 

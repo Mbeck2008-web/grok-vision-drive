@@ -137,7 +137,7 @@ def test_r2_failed_warp_ac_never_reads_as_pass() -> None:
         rc, s, log = run(fx, Path(td) / "out")
         assert s is not None, log[-800:]
         assert s["warp_validation"]["verdict"] == "FAIL", s["warp_validation"]
-        assert rc != 0, f"warp AC failed but the runner exited {rc}"
+        assert rc == 3, f"warp AC failed: expected exit 3, got {rc}"
         bad = [(p, v) for p, v in verdict_strings(s) if isinstance(v, str) and "PASS" in v and p != "/warp_validation/verdict"]
         assert not bad, f"PASS survives a failed warp AC: {bad}"
         assert s["methods"]["same"]["valid_static"]["verdict"] == "NOT_JUDGED"
@@ -150,7 +150,7 @@ def test_r3_non_prereg_params_refused_or_not_judged() -> None:
             rc, s, log = run(fx, Path(td) / ("o_" + flag[0][2:]), *flag)
             assert rc == 2 and s is None, (flag, rc, log[-400:])
         rc, s, log = run(fx, Path(td) / "o_expl", "--max-gap-s", "1.3", "--exploratory")
-        assert rc == 0 and s is not None, (rc, log[-600:])
+        assert rc == 3 and s is not None, (rc, log[-600:])  # exploratory is NOT_JUDGED, so exit 3
         assert s["judgement"]["judged"] is False
         bad = [(p, v) for p, v in verdict_strings(s) if isinstance(v, str) and v in ("PASS", "FAIL", "INDETERMINATE") and p != "/warp_validation/verdict"]
         assert not bad, f"exploratory run carries a verdict: {bad}"
@@ -163,9 +163,10 @@ def test_r4_low_signal_is_not_judged() -> None:
         fx = build_fixture(Path(td) / "f", frames_move=True, flicker=0.0)  # rv == the noiseless render: raw flicker ~ interpolation error only
         rc, s, log = run(fx, Path(td) / "out")
         assert s is not None, log[-800:]
-        assert s["warp_validation"]["verdict"] == "PASS", s["warp_validation"]
+        assert s["warp_validation"]["verdict"] in ("PASS", "within_limit"), s["warp_validation"]  # warp AC met; a not-judged run spells it within_limit (r8 checks the no-PASS rule)
         assert s["raw"]["valid_static"]["mean"] < 0.5, s["raw"]["valid_static"]["mean"]
         assert s["low_signal"] is True
+        assert rc == 3, f"low_signal is NOT_JUDGED: expected exit 3, got {rc}"
         assert s["methods"]["same"]["valid_static"]["verdict"] == "NOT_JUDGED", s["methods"]["same"]["valid_static"]["verdict"]
         bad = [(p, v) for p, v in verdict_strings(s) if isinstance(v, str) and "PASS" in v and p != "/warp_validation/verdict"]
         assert not bad, bad
@@ -176,7 +177,9 @@ def test_r5_exploratory_subset_has_no_verdict() -> None:
         fx = build_fixture(Path(td) / "f", frames_move=True, flicker=6.0)
         rc, s, log = run(fx, Path(td) / "out")
         assert s is not None, log[-800:]
+        assert s["trusted_pairs"]["n"] > 0, "fixture has no warp-trusted pair: the exploratory block is not exercised"
         for n, m in s["methods"].items():
+            assert "exploratory_ratio" in m, f"{n}: no exploratory_ratio although trusted pairs exist"
             assert "trusted_subset_exploratory" not in m
             if "exploratory_ratio" in m:
                 assert not verdict_strings(m["exploratory_ratio"]), verdict_strings(m["exploratory_ratio"])
@@ -189,7 +192,7 @@ def test_r6_warp_ac_na_is_not_usable() -> None:
         rc, s, log = run(fx, Path(td) / "out")
         assert s is not None, log[-800:]
         assert s["warp_validation"]["verdict"] == "n/a", s["warp_validation"]
-        assert rc != 0, f"warp AC n/a but the runner exited {rc}"
+        assert rc == 3, f"warp AC n/a: expected exit 3, got {rc}"
         bad = [(p, v) for p, v in verdict_strings(s) if isinstance(v, str) and "PASS" in v]
         assert not bad, bad
 
@@ -203,6 +206,57 @@ def test_r7_hole_region_is_gated() -> None:
         h = s["methods"]["same"]["hole_informational"]
         assert h["n_pairs_both_ok"] > 0, "the fixture must have hole pixels that are compared"
         assert h["mean"]["verdict"] == "NOT_JUDGED" and h["p95"]["verdict"] == "NOT_JUDGED", h
+
+
+def _pass_hits(text: str) -> list:
+    low = text.lower()
+    return [low[max(0, i - 40):i + 44] for i in range(len(low)) if low.startswith("pass", i)]
+
+
+def json_strings(obj, path=""):
+    """every (path, string) in a JSON tree: dict KEYS and all string values, recursively."""
+    found = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            found.append((path + "/<key>", str(k)))
+            found += json_strings(v, path + "/" + str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            found += json_strings(v, path + f"[{i}]")
+    elif isinstance(obj, str):
+        found.append((path, obj))
+    return found
+
+
+def test_r8_not_judged_runs_contain_no_pass_string() -> None:
+    """Skeptic rule: when the run is not judged (warp AC fail or n/a, low_signal, exploratory), no case-insensitive 'pass' anywhere in stdout + stderr + JSON."""
+    cases = {
+        "warp_fail": (dict(frames_back=True, flicker=6.0), ()),
+        "warp_na": (dict(frames_move=True, flicker=6.0, frozen_pose=True), ()),
+        "low_signal": (dict(frames_move=True, flicker=0.0), ()),
+        "exploratory": (dict(frames_move=True, flicker=6.0), ("--exploratory",)),
+        "exploratory_gap": (dict(frames_move=True, flicker=6.0), ("--max-gap-s", "1.3", "--exploratory")),
+    }
+    with tempfile.TemporaryDirectory() as td:
+        for name, (kw, extra) in cases.items():
+            fx = build_fixture(Path(td) / name, **kw)
+            out = Path(td) / ("out_" + name)
+            rc, s, log = run(fx, out, *extra)
+            assert s is not None, (name, log[-600:])
+            assert s["judgement"]["judged"] is False, (name, s["judgement"])
+            blob = log + (out / "summary.json").read_text() + (out / "pairs.jsonl").read_text()
+            hits = _pass_hits(blob)
+            assert not hits, (name, hits[:3])
+            deep = [(p, v) for p, v in json_strings(s) if "pass" in v.lower()]  # every key and every string value, recursively
+            assert not deep, (name, deep[:3])
+            stray = [p for p, v in verdict_strings(s) if v != "NOT_JUDGED" and p != "/warp_validation/verdict"]
+            assert not stray, (name, "verdict-named fields outside the warp check must be NOT_JUDGED:", stray)
+            if (out / "trace_warp.json").exists():
+                assert not [1 for p, v in json_strings(json.loads((out / "trace_warp.json").read_text())) if "pass" in v.lower()]
+        # the refused-parameter message (exit 2, nothing judged) must not contain it either
+        fx = build_fixture(Path(td) / "ref", frames_move=True, flicker=6.0)
+        rc, s, log = run(fx, Path(td) / "out_ref", "--block-s", "1.0")
+        assert rc == 2 and not _pass_hits(log), _pass_hits(log)
 
 
 def main() -> None:

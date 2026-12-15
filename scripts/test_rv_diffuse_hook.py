@@ -127,6 +127,25 @@ def h3_failures():
     h._fail("a")
     h._fail("b")
     check("H3 _fail itself logs once however often it is called", len(log.lines) == 1)
+    # M3 (Skeptic): a failed hook with a budget is reported as failed, never as a budget skip, and never touches the loader/smoother again
+    n_load = []
+
+    def counting_bad_loader():
+        n_load.append(1)
+        raise FileNotFoundError("nope")
+
+    clock = Clock()
+    h, log, _ = hook(counting_bad_loader, budget_s=0.05, clock=clock)
+    outs = [h.apply(rv, tri, elapsed_s=0.0)] + [h.apply(rv, tri, elapsed_s=0.2) for _ in range(4)]
+    check("H3/M3 failed hook + budget: status failed, skipped_budget stays 0, raw frames", h.last == {"status": "failed"} and h.stats["skipped_budget"] == 0
+          and all(o is rv for o in outs) and h.stats["failed"] is True, f"{h.last} {h.stats}")
+    h.warm()
+    h.warm()
+    check("H3/M3 loader called once in total (apply x5, warm x2 after the failure)", len(n_load) == 1, str(n_load))
+    h2, _, _ = hook(Fake("raise"), budget_s=0.05, clock=clock)
+    h2.apply(rv, tri)
+    h2.apply(rv, tri, elapsed_s=9.0)
+    check("H3/M3 smooth() failure then over-budget frame: still failed, not skipped_budget", h2.last == {"status": "failed"} and h2.stats["skipped_budget"] == 0, str(h2.stats))
 
 
 def h4_budget():
@@ -171,6 +190,54 @@ def h5_guard():
     hp, _, _ = hook(Fake("copy"), steps=3)
     hp.apply(rv, tri)
     check("H5 steps passed through to smooth()", hp._smoother.last_steps == 3)
+
+
+def h5b_lock():
+    rv, tri = frame(4, 64, 64)
+    h, log, _ = hook(Fake("garbage"))
+    out = h.apply(rv, tri)
+    drawn = tri != UNKNOWN
+    check("H5b default lock = tri != UNKNOWN: VALID and MEMORY px bit-exact, UNKNOWN px are the model's", np.array_equal(out[drawn], rv[drawn]) and not np.array_equal(out[~drawn], rv[~drawn]))
+    lock = np.zeros(tri.shape, bool)
+    lock[30:50, 10:40] = True
+    h2, _, _ = hook(Fake("garbage"))
+    out2 = h2.apply(rv, tri, lock=lock)
+    check("H5b explicit lock overrides the default (only that box is exact)", np.array_equal(out2[lock], rv[lock]) and not np.array_equal(out2[~lock][:200], rv[~lock][:200]))
+    h3, log3, _ = hook(Fake("copy"))
+    check("H5b lock of the wrong dtype/shape -> raw + one log line", h3.apply(rv, tri, lock=lock.astype(np.uint8)) is rv and len(log3.lines) == 1)
+    h4, log4, _ = hook(Fake("copy"))
+    check("H5b lock of the wrong shape -> raw + one log line", h4.apply(rv, tri, lock=lock[:-1]) is rv and len(log4.lines) == 1)
+    check("H5b lock_mode must be hard|off", _raises(lambda: HK.SmoothHook("sdxs", lock_mode="low")))
+    check("H5b lock_mode default hard", HK.SmoothHook("sdxs").lock_mode == "hard")
+    hoff, _, _ = hook(Fake("garbage"), lock_mode="off")
+    o3 = hoff.apply(rv, tri)
+    check("H5b lock_mode off = old VALID-only guard: MEMORY px stay the model's (the bug, kept for comparison)", not np.array_equal(o3[tri == MEMORY], rv[tri == MEMORY]))
+
+
+def h5c_real_output():
+    """REAL saved SDXS output (tests/fixtures/rv_diffuse, aaa1a13 zero-shot) replayed through the hook: drawn px must come back exact (V1/V2/V4/V5)."""
+    from gvd.rv_diffuse import lockmetrics as LM
+    from gvd.rv_diffuse.data import tri_from_pair
+
+    class Replay:
+        def __init__(self, out):
+            self.out = out
+
+        def smooth(self, rv, tri, steps=1):
+            return self.out.copy()
+
+    for tag in ("r00076", "r00092", "r00168"):
+        z = np.load(ROOT / "tests" / "fixtures" / "rv_diffuse" / f"zeroshot_old_{tag}.npz", allow_pickle=False)
+        rv, valid, layer, old = z["rv"], z["valid"], z["layer"], z["out_old"]
+        tri = tri_from_pair({"rv": rv, "valid": valid, "layer": layer})
+        L = valid > 0
+        h_new, _, _ = hook(Replay(old))
+        new = h_new.apply(rv, tri, lock=L)
+        rn = LM.report(new, rv, L)
+        check(f"H5c {tag}: REAL model output through the hook (lock hard): V1+V2+V4+V5", LM.meets_v1(rn) and LM.meets_v2(rn) and rn["exact"] and rn["hole_changed"] >= LM.BAR_HOLE, str({k: round(float(v), 3) for k, v in rn.items()}))
+        h_old, _, _ = hook(Replay(old), lock_mode="off")
+        ro = LM.report(h_old.apply(rv, tri, lock=L), rv, L)
+        check(f"H5c {tag}: the same through the OLD guard violates V1 (counterexample on the hook path)", not LM.meets_v1(ro) and ro["lowpass_mad"] > 5.0, str({k: round(float(v), 3) for k, v in ro.items()}))
 
 
 def h6_bad_inputs():
@@ -255,6 +322,7 @@ def h9_cli():
     a = P.parse_args(["--clip", "x", "--out", "y", "--start", "0"])
     check("H9 defaults off / 1 / 0 / None", (a.rv_smooth, a.rv_smooth_steps, a.rv_smooth_budget_s, a.rv_smooth_weights) == ("off", 1, 0.0, None), str(a))
     b = P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--rv-smooth", "lcm", "--rv-smooth-steps", "4", "--rv-smooth-budget-s", "2.5"])
+    check("H9 --rv-smooth-lock defaults to hard, off selectable, 'low' refused", a.rv_smooth_lock == "hard" and P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--rv-smooth-lock", "off"]).rv_smooth_lock == "off")
     check("H9 flags parse", (b.rv_smooth, b.rv_smooth_steps, b.rv_smooth_budget_s) == ("lcm", 4, 2.5))
     for bad in (["--rv-smooth", "foo"], ["--rv-smooth-steps", "5"], ["--rv-smooth-steps", "0"]):
         import contextlib
@@ -353,8 +421,8 @@ def h1_c1_render():
                 self.fake = Spy()
                 self.last = {"status": "applied"}
 
-            def apply(self, img, tri, elapsed_s=0.0):
-                self.fake.tri_seen, self.fake.img_seen = tri.copy(), img.copy()
+            def apply(self, img, tri, elapsed_s=0.0, lock=None):
+                self.fake.tri_seen, self.fake.img_seen, self.lock_seen = tri.copy(), img.copy(), None if lock is None else lock.copy()
                 self.elapsed = elapsed_s
                 return self.fake.smooth(img, tri)
 
@@ -372,6 +440,9 @@ def h1_c1_render():
         want[L["observed"]] = VALID
         check("C1 tri mask: observed->VALID, memory->MEMORY, rest UNKNOWN", np.array_equal(tri, want) and (tri == VALID).any())
         solid = np.all(img_on == (50, 60, 70), axis=2)
+        drawn = L["observed"] | L["hole"] | L["memory"] | L["sky"] | L["shadow"]
+        check("C1 lock mask handed to the hook = every drawn px (observed|hole|memory|sky|shadow), bool HxW",
+              spy.lock_seen is not None and spy.lock_seen.dtype == np.bool_ and np.array_equal(spy.lock_seen, drawn) and drawn.sum() > (tri == VALID).sum(), str(drawn.mean()))
         check("C1 hook output is the scene; overlays (ribbon/HUD) are drawn AFTER it", 0.2 < solid.mean() < 1.0 and not np.array_equal(img_on, img_off), f"solid {solid.mean():.3f}")
         check("C1 hook input is the scene without overlays (differs from the finished frame, same size)",
               spy.fake.img_seen.shape == img_on.shape and bool((spy.fake.img_seen != img_off).any()))
@@ -406,7 +477,7 @@ def h1_c1_render():
         on_bytes = [p.read_bytes() for p in pngs]
         painted = float(np.all(cv2.imread(str(pngs[0])) == (70, 60, 50), axis=2).mean())  # BGR of the fake's (50, 60, 70)
         check("C2 main(--rv-smooth sdxs): every frame went through the hook, steps/budget recorded",
-              mj.get("rv_smooth", {}).get("applied") == len(pngs) and mj["rv_smooth"]["steps"] == 2 and mj["rv_smooth"]["budget_s"] == 30.0 and mj["rv_smooth"]["weights"] == "/x/w", str(mj.get("rv_smooth")))
+              mj.get("rv_smooth", {}).get("applied") == len(pngs) and mj["rv_smooth"]["steps"] == 2 and mj["rv_smooth"]["budget_s"] == 30.0 and mj["rv_smooth"]["weights"] == "/x/w" and mj["rv_smooth"]["lock_mode"] == "hard", str(mj.get("rv_smooth")))
         check("C2 main: written frames carry the smoother output (differ from flag off, painted px present; VALID px kept raw by the guard)",
               on_bytes != frames["off"] and painted > 0.0 and mj["rv_smooth"]["guard_applied"] == len(pngs), f"painted {painted:.3f}")
         check("C2 main: per-frame metrics carry rv_smooth status", all(f.get("rv_smooth", {}).get("status", "").startswith("applied") for f in mj["frames"]))
@@ -415,6 +486,15 @@ def h1_c1_render():
             out_b = run_main("tiny_budget", ["--rv-smooth", "sdxs", "--rv-smooth-budget-s", "1e-9"])
         finally:
             HK.make_hook = orig
+        HK.make_hook = lambda mode, **kw: HK.SmoothHook(mode, loader=lambda: Fake("paint"), **kw)
+        try:
+            out_off = run_main("lockoff", ["--rv-smooth", "sdxs", "--rv-smooth-lock", "off"])
+        finally:
+            HK.make_hook = orig
+        mjo = json.loads((out_off / "metrics.json").read_text())
+        painted_off = float(np.all(cv2.imread(str(sorted((out_off / "frames").glob("*.png"))[0])) == (70, 60, 50), axis=2).mean())
+        check("C2 main: --rv-smooth-lock off reaches the hook (old VALID-only guard repaints drawn px: more painted px than lock hard)",
+              mjo["rv_smooth"]["lock_mode"] == "off" and painted_off > painted, f"off {painted_off:.3f} hard {painted:.3f}")
         mjb = json.loads((out_b / "metrics.json").read_text())
         fr_b = [p.read_bytes() for p in sorted((out_b / "frames").glob("*.png"))]
         check("C2 main: budget 1e-9 s -> elapsed time reaches the hook, every frame skipped, frames == flag off",
@@ -430,7 +510,7 @@ def h1_c1_render():
 
 
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h6_bad_inputs, h7_safety, h9_cli, h1_c1_render):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h7_safety, h9_cli, h1_c1_render):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_hook: {len(RES) - nf} passed, {nf} failed", flush=True)

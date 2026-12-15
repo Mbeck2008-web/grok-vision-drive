@@ -8,8 +8,11 @@ Contract (spec /workspace/shared-cache/handoffs/rv_diff_next_historian2.md, AC d
     written; after a failure the hook stays disabled (it never retries, so it can never stall the frame loop);
   * time budget: skip the frame when elapsed + predicted smoothing cost > budget (prediction = EMA of past calls, no history = run once);
     after retry_every consecutive skips it runs again to refresh the estimate; elapsed alone over budget always skips;
-  * the valid-pixel low-band guarantee is re-checked on every result (8x8 masked block means of VALID px vs the raw frame, bound
-    LOWBAND_BOUND) and projected back if a smoother ever violates it; a good result is returned untouched.
+  * the DRAWN pixels (lock mask: everything the scene filled; default tri != UNKNOWN) are composited back from the raw frame after every
+    smoothing (lock_mode "hard", default): out = where(lock, rv, smoothed), bit-exact. RVSmoother itself only holds the VALID px of the tri-state
+    (observed this tick); MEMORY and the classical fills stay "free" there, which is how a zero-shot model repainted ~90 % of a frame whose
+    pair valid mask was 0.99 (#362 quality blocker, docs/rv_diffuse_lock_prereg.md). lock_mode "off" keeps the old 2db8300 guard (VALID-only
+    8x8 block-mean projection) for comparison only.
 Viz layer only: nothing here is imported by the supervisor, run_vision or any heartbeat/AEB/engage module. torch and diffusers are
 imported lazily, only when a mode other than off actually loads a checkpoint.
 """
@@ -21,6 +24,7 @@ from typing import Any, Callable
 import numpy as np
 
 from . import LOWBAND_BOUND, MEMORY, UNKNOWN, VALID
+from .lock import MODES as LOCK_MODES, apply_lock
 
 MODES = ("off", "sdxs", "lcm")
 CHECKPOINTS = {"sdxs": "sdxs-512-dreamshaper", "lcm": "sd15-inpaint-lcm"}  # keys of gvd/rv_diffuse/checkpoints.json
@@ -46,11 +50,15 @@ def _default_checkpoint_loader(name: str, weights_root: str | None):
 class SmoothHook:
     def __init__(self, mode: str, *, steps: int = 1, budget_s: float = 0.0, weights_root: str | None = None,
                  loader: Callable[[], Any] | None = None, checkpoint_loader: Callable[[str, str | None], Any] | None = None,
-                 log: Callable[[str], None] | None = None, clock: Callable[[], float] | None = None, retry_every: int = RETRY_EVERY):
+                 log: Callable[[str], None] | None = None, clock: Callable[[], float] | None = None, retry_every: int = RETRY_EVERY,
+                 lock_mode: str = "hard"):
         if mode not in MODES:
             raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
         if mode != "off" and not (isinstance(steps, int) and 1 <= steps <= 4):
             raise ValueError("steps must be an integer in 1..4")
+        if lock_mode not in LOCK_MODES:
+            raise ValueError(f"lock_mode must be one of {LOCK_MODES}, got {lock_mode!r}")
+        self.lock_mode = lock_mode
         if budget_s < 0:
             raise ValueError("budget_s must be >= 0 (0 = no budget)")
         self.mode, self.steps, self.budget_s = mode, int(steps), float(budget_s)
@@ -87,15 +95,20 @@ class SmoothHook:
                 return False
         return True
 
-    def apply(self, rv: np.ndarray, tri: np.ndarray, elapsed_s: float = 0.0) -> np.ndarray:
-        """Smoothed frame, or the SAME rv object when off / skipped / failed."""
-        if self.mode == "off" or self._failed:
+    def apply(self, rv: np.ndarray, tri: np.ndarray, elapsed_s: float = 0.0, lock: np.ndarray | None = None) -> np.ndarray:
+        """Smoothed frame, or the SAME rv object when off / skipped / failed. lock = bool HxW drawn px (default tri != UNKNOWN)."""
+        if self.mode == "off":
+            return rv
+        if self._failed:
+            self.last = {"status": "failed"}  # a dead hook is never reported as a budget skip
             return rv
         try:
             ok_in = (isinstance(rv, np.ndarray) and rv.dtype == np.uint8 and rv.ndim == 3 and rv.shape[2] == 3 and isinstance(tri, np.ndarray)
                      and tri.shape == rv.shape[:2] and tri.dtype == np.uint8 and (tri.size == 0 or int(tri.max()) <= VALID))
+            if lock is not None and not (isinstance(lock, np.ndarray) and lock.shape == rv.shape[:2] and lock.dtype == np.bool_):
+                ok_in = False
             if not ok_in:
-                self._fail("bad input (rv must be HxWx3 uint8, mask HxW uint8 in 0..2 and the same size)")
+                self._fail("bad input (rv must be HxWx3 uint8, mask HxW uint8 in 0..2, lock HxW bool, all the same size)")
                 return rv
             if self.budget_s > 0:
                 if elapsed_s >= self.budget_s:
@@ -110,15 +123,22 @@ class SmoothHook:
             if not (isinstance(out, np.ndarray) and out.dtype == np.uint8 and out.shape == rv.shape):
                 self._fail(f"smoother returned {getattr(out, 'dtype', None)} {getattr(out, 'shape', None)}, need uint8 {rv.shape}")
                 return rv
-            vm = tri == VALID
             status = "applied"
-            if vm.any():
-                from .consistency import block_deviation, project_lowband, to_uint8  # numpy + OpenCV only
+            if self.lock_mode == "hard":
+                locked = apply_lock(out, rv, (tri != UNKNOWN) if lock is None else lock, "hard")
+                if not np.array_equal(locked, out):
+                    self.stats["guard_applied"] += 1  # the smoother repainted drawn px; they were put back
+                    status = "applied+lock"
+                out = locked
+            else:  # "off": the pre-lock guard, VALID px only (comparison / regression tests)
+                vm = tri == VALID
+                if vm.any():
+                    from .consistency import block_deviation, project_lowband, to_uint8  # numpy + OpenCV only
 
-                if block_deviation(out, rv, vm) > LOWBAND_BOUND:
-                    out = to_uint8(project_lowband(out, rv, vm))
-                    self.stats["guard_applied"] += 1
-                    status = "applied+guard"
+                    if block_deviation(out, rv, vm) > LOWBAND_BOUND:
+                        out = to_uint8(project_lowband(out, rv, vm))
+                        self.stats["guard_applied"] += 1
+                        status = "applied+guard"
             self._pred = dt if self._pred is None else EMA * dt + (1.0 - EMA) * self._pred
             self._skips_in_row = 0
             self.stats["applied"] += 1

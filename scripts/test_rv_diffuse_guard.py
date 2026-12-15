@@ -201,13 +201,40 @@ def test_tracer_drawn_mask_bit_exact_like_362_lock() -> None:
     assert np.array_equal(locked, out), "#361 default must already hold what #362's call-site lock holds"
 
 
+
+def test_layer2_hole_fill_is_a_true_hole_and_model_may_replace_it() -> None:
+    """GVD ruling 9:24 AM CT: layer 2 (the renderer's classic-inpaint hole fill) is invented, so it is a true hole and
+    the diffusion model must be free to replace it. Locked bit-exact: layers 1 (observed), 3 (memory), 4 (sky).
+    Holes: layers 0 (unfilled) and 2. Hole-region ACs are measured on layers 0+2."""
+    rng = np.random.default_rng(9)
+    h = w = 64
+    layer = np.full((h, w), 3, np.uint8)
+    layer[rng.random((h, w)) < 0.1] = 1
+    layer[:6, :] = 4
+    layer[20:28, 10:50] = 2                                             # hole fill band
+    layer[40:44, 10:50] = 0                                             # unfilled band
+    valid = np.isin(layer, (1, 2, 3, 4)).astype(np.uint8)
+    rv = _detail_rv(rng, h, w)
+    q = validate_pair({"rv": rv, "valid": valid, "target": 255 - rv, "layer": layer,
+                       "meta": json.dumps({"clip": "c", "t": 0, "cam": "pillarL"})})
+    assert (q["tri"][layer == 2] == UNKNOWN).all(), "layer 2 (hole fill) must map to a hole state (UNKNOWN)"
+    m = _tiny(9)
+    out = m.smooth(q["rv"], q["tri"], steps=1)
+    locked = np.isin(layer, (1, 3, 4))
+    c = _changed(out, rv, locked)
+    assert c == 0.0, f"default: {c:.4f} of locked (layer 1/3/4) px changed"
+    l2 = layer == 2
+    assert (out[l2] != rv[l2]).any(), "layer 2 (hole fill) is held: the model cannot replace the invented fill"
+
+
 TESTS = [test_default_smooth_changes_no_valid_or_memory_px_at_valid_099,
          test_default_smooth_tracer_pair_memory_and_sky_locked,
          test_default_is_pinned_strict_and_high_detail_rv_kept,
          test_hard_blend_copies_memory_too,
          test_step_cap_is_documented_1_to_4,
          test_lora_load_refuses_missing_or_unexpected_keys,
-         test_tracer_drawn_mask_bit_exact_like_362_lock]
+         test_tracer_drawn_mask_bit_exact_like_362_lock,
+         test_layer2_hole_fill_is_a_true_hole_and_model_may_replace_it]
 
 
 def main() -> int:

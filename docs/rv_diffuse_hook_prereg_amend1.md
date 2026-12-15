@@ -43,3 +43,13 @@ The original prereg (docs/rv_diffuse_hook_prereg.md, 0bd1f8c) is not edited. Thi
 - Mapping: a watchdog kill or a timeout kill (self-deadline or outer timeout) = UNMET AC on all three bars, reason recorded. An uncaught exception = NOT JUDGED, recorded in the json as "aborted": "exception". A harness failure that writes no json is logged as NOT JUDGED, never a pass.
 - Note: the effective cap can fall below the 6144 MB RSS bar when MemAvailable is under 8192 MB. A run killed there is UNMET AC with the cap in the json; that is the conservative direction.
 - The outer bound stays `flock LOCK timeout -k 30 1200` (clock starts when the lock is held). Smoke tests of the kill paths run outside the lock with a dummy child and no model load.
+
+## Addendum 6 (H8' cap below the bar, F6 of Skeptic round 8; RSS measure nit) — written before any H8' measurement; no h8p json exists yet
+- Bars and verdict words unchanged (p50 <= 10 s, peak RSS <= 6144 MB, overhead max <= 100 ms; PASS / UNMET AC / NOT JUDGED).
+- Refuse to start: if the effective cap (min(11264, MemAvailable - 2048), sampled once at the watchdog's start) is below 6144 + 512 = 6656 MB, H8' does not load the model. It writes the json with "aborted": "refused", verdict NOT JUDGED on all three bars, the reason "cap below the bar", and the sampled MemAvailable and cap, then exits. No lock time is burned on a run that cannot be judged.
+- Watchdog kill with the cap below 6656 MB (only reachable if the refusal is bypassed): NOT JUDGED on all three bars, reason recorded. A kill by a cap under the bar does not show that a bar was missed.
+- Watchdog kill with the cap at or above 6656 MB: UNMET AC on all three bars, as in addendum 4 (the tree passed a cap above the bar).
+- Self-deadline (1140 s) and outer timeout (1200 s): UNMET AC, as before; the load average is recorded beside it.
+- Uncaught exception: NOT JUDGED, as in addendum 5.
+- RSS measure (nit): the RSS bar and the watchdog use the same measure. peak_rss_mb = max(self ru_maxrss, tree peak), where tree peak is the highest tree RSS (self + all descendants) seen by the watchdog sampler (every 2 s, plus one sample at the end). The json records peak_rss_self_mb and peak_rss_tree_sampled_mb separately. The sampled tree peak can miss a spike between samples; the self peak is exact for the main process.
+- Current box state: MemAvailable is about 7.3-7.6 GB, so the cap is about 5.3-5.6 GB, below 6656 MB. H8' is expected to refuse and record NOT JUDGED until the box has more free memory. That is a box-memory blocker, not a result about the hook.

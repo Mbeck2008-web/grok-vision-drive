@@ -32,7 +32,7 @@ from gvd.rv_diffuse.data import iter_split, load_split_manifest, save_pair  # no
 from gvd.rv_diffuse.lock import MODES as LOCK_MODES, apply_lock, drawn_mask  # noqa: E402
 
 # split v2 (Tracer 1a95f3f, dt-filtered pairs, empty holdout). v1 = 651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8 (frozen,
-# pass it with --manifest-sha and --manifest-ref origin/gvd/rv-diff-pairs:data/rv_diffuse_split.json). The holdout key is never read.
+# pass it with --manifest-sha and --manifest-ref origin/gvd/rv-diff-pairs:data/rv_diffuse_split.json). Only the holdout clip IDS are compared (overlap refusal in data.load_split_manifest); no holdout content is read.
 PINNED_SPLIT_SHA = "b6771fd898cd4ef74f5b3f33a9aed8a0e5e70592def09d4e2b24df658a13368a"
 DEFAULT_MANIFEST_REF = "origin/gvd/rv-diff-pairs:data/rv_diffuse_split_v2.json"
 MAX_THREADS = 6
@@ -134,8 +134,10 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
     warm_s = time.perf_counter() - t0 if warmup else 0.0
     out_dir.mkdir(parents=True, exist_ok=True)
     lat, cpu, names = [], [], []
+    n_nolayer = 0
     for i, p in enumerate(pairs):
         q = resize_pair(p, crop)
+        n_nolayer += int(q.get("layer") is None)
         t, c = time.perf_counter(), time.process_time()
         out = run1(q)
         lat.append(time.perf_counter() - t)
@@ -154,6 +156,7 @@ def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha
            "threads": threads, "nice": nice, "load_start": load0, "load_end": os.getloadavg()[0] if hasattr(os, "getloadavg") else None,
            "peak_rss_mb": peak, "rss_after_load_mb": rss_after_load_mb, "params": n_par, "split_sha256": manifest_sha, "split_ref": split_ref, "split_version": split_version,
            "val_pair_count": len(pairs), "val_pair_count_total": n_total, "indicative_only": True,
+           "lock_mask_source": "layer codes {1,3,4}" if not n_nolayer else f"valid>0 FALLBACK on {n_nolayer} of {len(pairs)} frames (no layer codes)", "frames_without_layer": n_nolayer,
            "note": "val = clip015, contaminated (used to tune #357/#351): indicative only, never a pass/fail on quality", "pairs_dir": str(pairs_dir),
            "files": names[:3] + (["..."] if len(names) > 3 else []), "per_frame_s": [round(x, 4) for x in lat]}
     if backend not in ("baseline",) and n_par:
@@ -193,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--judge", action="store_true", help="after the run, judge the outputs against the pre-registered bars (scripts/rv_diffuse_judge.py); exit 1 on FAIL / NOT JUDGED")
     ap.add_argument("--judge-baseline", default=None, help="baseline output dir for HQ2")
     ap.add_argument("--judge-prefix", default=None, help="pre-fix SDXS output dir for HQ4")
-    ap.add_argument("--lock", choices=LOCK_MODES, default="hard", help="hold the pair's drawn (valid) px: hard = bit-exact (default), off = pre-fix behaviour (comparison only)")
+    ap.add_argument("--lock", choices=LOCK_MODES, default="hard", help="hold the locked px (layers 1,3,4; valid>0 only for pairs without layer codes): hard = bit-exact (default), off = no lock (comparison only)")
     return ap
 
 
@@ -221,7 +224,7 @@ def main(argv=None) -> int:
 
         jr = J.judge(a.out, a.judge_baseline, a.judge_prefix)
         (Path(a.out) / "judge.json").write_text(json.dumps(jr, indent=1))
-        print(f"JUDGE {jr['verdict']} holes={jr['holes']['verdict']} latency={ {k: v['result'] for k, v in jr['latency'].items() if isinstance(v, dict)} }", flush=True)
+        print("\n".join(J.render_lines(jr, a.out)), flush=True)
         return 0 if jr["verdict"] == "PASS" else 1
     return 0
 

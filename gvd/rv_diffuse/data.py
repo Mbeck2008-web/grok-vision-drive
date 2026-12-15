@@ -8,9 +8,9 @@
   present: VALID = observed, MEMORY = memory, UNKNOWN = everything else (see tri_from_pair).
 * Split manifest: real pairs are used ONLY through a frozen, sha256-pinned manifest. Accepted forms:
   {"train": [...], "val": [...]} (Tracer's data/rv_diffuse_split.json), {"splits": {"train", "val"}},
-  or {"val_clips": [...]} (train = every other clip). Only "train" and "val" are ever read: any
-  other key (e.g. a holdout list) is never looked at, and a pair whose clip is in neither split is
-  skipped. Training reads train only; val is for indicative numbers.
+  or {"val_clips": [...]} (train = every other clip). Pairs come only from train / val. The manifest's
+  holdout list, if any, is read as clip IDS only (never any holdout content) so an id that is also in
+  train/val is refused; a pair whose clip is in neither split is skipped. Training reads train only; val is for indicative numbers.
 * Synthetic pairs: procedural road scenes + simulated RV damage, so the fine-tune runs before real
   pairs exist. Damage: holes (UNKNOWN), stale memory patches (MEMORY), and INSIDE VALID px: seam lines,
   hatch noise, regional flicker gain, sensor noise. 'band' marks the seam/hatch px (all VALID).
@@ -139,6 +139,13 @@ def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | N
     train = None if train is None else {str(c) for c in train}
     if train is not None and train & val:
         raise ValueError(f"clips in both train and val: {sorted(train & val)}")
+    # holdout overlap guard: compares clip ids/keys only. No holdout pair, frame or label content is ever opened; a manifest with an empty or absent holdout list passes.
+    hold = src.get("holdout", data.get("holdout", data.get("holdout_clips")))
+    if hold:
+        hold = {str(c) for c in hold}
+        bad = sorted(hold & (val | (train or set())))
+        if bad:
+            raise ValueError(f"clip ids in the holdout list are also in train/val: {bad}")
     return {"train": train, "val": val}
 
 

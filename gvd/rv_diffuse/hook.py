@@ -58,7 +58,21 @@ def _fallback_info(st: Any) -> tuple[Any, Any] | None:
 
 def _last_status_attr(sm: Any) -> Any:
     """The smoother's own last-status attribute (#361: last_smooth_status; older/other: last_status), or None."""
-    return getattr(sm, "last_smooth_status", None) or getattr(sm, "last_status", None)
+    for name in ("last_smooth_status", "last_status"):  # a falsy but present status ({}) is a status, not "absent"
+        v = getattr(sm, name, None)
+        if v is not None:
+            return v
+    return None
+
+
+def _status_snapshot(st: Any) -> Any:
+    """A value copy of a status (dict, or an object with attributes), so a status mutated in place by this call is seen as refreshed (N8, dict and non-dict)."""
+    if isinstance(st, dict):
+        return ("dict", dict(st))
+    d = getattr(st, "__dict__", None)
+    if isinstance(d, dict):
+        return ("obj", dict(d))
+    return ("same", st) if st is None or isinstance(st, (str, int, float, bool, tuple)) else ("id", id(st))
 
 
 def _fallback_total() -> int | None:
@@ -141,7 +155,7 @@ class SmoothHook:
             named = False
         st = None
         prev = _last_status_attr(sm)
-        prev_copy = dict(prev) if isinstance(prev, dict) else None
+        prev_copy = _status_snapshot(prev)
         if named:
             res = sm.smooth(src, tri, steps=self.steps, return_status=True)
             if isinstance(res, tuple) and len(res) == 2:
@@ -151,7 +165,7 @@ class SmoothHook:
         else:
             out = sm.smooth(src, tri, steps=self.steps)
             st = _last_status_attr(sm)
-            if st is not None and st is prev and (prev_copy is None or st == prev_copy):
+            if st is not None and st is prev and _status_snapshot(st) == prev_copy:
                 st = None  # not refreshed by this call: stale (N8), do not read it as this call's result
         fb = _fallback_info(st)
         if fb is None and st is None and before is not None:  # counter = last resort, only when no explicit status exists (N7)

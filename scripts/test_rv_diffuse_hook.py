@@ -47,7 +47,7 @@ GOLDEN = {  # md5 of render_tick RGB on the synthetic 8-cam clip, 320x180, ticks
 # The env-independent flag-off proof is the in-process render vs the base source (git show BASE_SHA), which CI must be able to run (fetch-depth: 0).
 GOLDEN_BY_ENV = {
     ("2.5.4", "5.0.0"): GOLDEN,  # box venv312
-    ("2.5.5", "5.1.0"): {  # CI ubuntu-26.04 pip numpy 2.5.5 / opencv-python-headless 5.1.0.95 (run 49583742015 log), reproduced offline
+    ("2.5.5", "5.1.0"): {  # CI ubuntu-26.04 pip numpy 2.5.5 / opencv-python-headless 5.1.0.95: the HEAD render md5s from the failed run 49583742015 log, reproduced offline; equals the base only because the base comparison in the same run is byte-identical
         ("plain", 3): "dee50e33374a457ad38a1f925a98e242", ("plain", 4): "99e6f68813feebf1cdcb874f0304f06b",
         ("plain", 5): "d773c4893f92f041c181da72941a5da6", ("enh", 3): "aee90fabcf26b45a01bcc72382ec2b29",
         ("enh", 4): "74e8af194fa0c1d11ea9bffac0b8dd6a", ("enh", 5): "bf5b947e01163e113e286fd21619eee5",
@@ -64,15 +64,31 @@ def check(name: str, cond: bool, info: str = "") -> None:
 
 def require_live() -> bool:
     """CI sets GVD_REQUIRE_LIVE=1: a check that cannot run there is a failure, never a skip."""
-    return (os.environ.get("GVD_REQUIRE_LIVE") or "").strip().lower() in ("1", "true", "yes", "on")
+    v = (os.environ.get("GVD_REQUIRE_LIVE") or "").strip().lower()
+    return v not in ("", "0", "false", "no", "off")  # any other value ("2", "y", ...) means required
 
 
 def cannot_run(name: str, reason: str, rec=None) -> None:
     """A check that cannot run on this host: SKIP locally, FAIL when GVD_REQUIRE_LIVE=1 (CI). rec(name, ok, info) defaults to check()."""
     if require_live():
         (rec or check)(f"{name}: REQUIRED under GVD_REQUIRE_LIVE=1 but cannot run", False, reason)
+    elif rec is not None:
+        rec(name, None, reason)  # a self-test probe: report to the caller, do not print a SKIP-CHECK line or touch the suite's skip log
     else:
         skip_check(name, reason)
+
+
+def golden_verdict(results: dict, gold: dict, base_cmp: list, env: str, rec=None) -> None:
+    """Golden md5 is keyed on numpy/cv2 version strings only (not CPU/BLAS). The proof is the in-process base comparison: when it RAN on all 6 renders, the golden is
+    reported (PASS, or INFO when it differs) and never decides; when the base comparison did not run, the golden is a strict pass/fail check."""
+    rec = rec or check
+    diff = {k: v for k, v in results.items() if gold.get(k) != v}
+    if len(base_cmp) == 6:
+        print(("PASS " if not diff else "INFO ") + f"H1 frozen golden md5 (6 renders, {env}; base comparison ran, so reported only)" + ("" if not diff else f" differs: {diff}"), flush=True)
+        if not diff:
+            RES.append(True)
+        return
+    rec(f"H1 frozen golden md5 (6 renders, {env}; base comparison did not run, strict)", results == gold, str(diff))
 
 
 def golden_for(np_ver: str, cv_ver: str):
@@ -344,7 +360,15 @@ def h7_safety():
                 bad.append(str(p.relative_to(ROOT)))
     check("H7 nothing under python/ imports gvd.*", not bad, str(bad[:3]))
     mb = subprocess.run(["git", "merge-base", "HEAD", "origin/gvd/rv-diff-weights"], cwd=ROOT, capture_output=True, text=True)
-    ref = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else BASE_SHA
+    parent_ok = mb.returncode == 0 and bool(mb.stdout.strip())
+    ref = mb.stdout.strip() if parent_ok else BASE_SHA
+    if not parent_ok:
+        # N11: without the weights parent the forbidden set silently loses model.py/lock.py/fallback.py/data.py. Never silent.
+        why = f"merge-base HEAD origin/gvd/rv-diff-weights failed ({(mb.stderr or '').strip()[:120]}); the model/lock/fallback/data guard cannot be checked"
+        if require_live():
+            check("H7 weights parent reachable: REQUIRED under GVD_REQUIRE_LIVE=1", False, why)
+        else:
+            print(f"NOT CHECKED H7 weights-parent half (model.py/lock.py/fallback.py/data.py untouched): {why}", flush=True)
     cp = subprocess.run(["git", "diff", "--name-only", ref, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if cp.returncode != 0:
         cannot_run("H7 diff vs parent", f"git object {ref} not available (shallow checkout? CI needs fetch-depth: 0)")
@@ -352,7 +376,7 @@ def h7_safety():
     names = set(cp.stdout.split())
     # vs the weights parent (#362, merge-base) when it is reachable: this branch must not touch the model / lock / fallback / data modules either
     forbidden = {"python/viz/rv_far_view.py", "gvd/rv_diffuse/checkpoints.json", "python/run_vision.py"}
-    if ref != BASE_SHA:
+    if parent_ok:
         forbidden |= {"gvd/rv_diffuse/model.py", "gvd/rv_diffuse/lock.py", "gvd/rv_diffuse/fallback.py", "gvd/rv_diffuse/data.py"}
     check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not (names & forbidden), str(sorted(names & forbidden)))
     check("H7 no python/ file changed", not [n for n in names if n.startswith("python/")], str([n for n in names if n.startswith("python/")]))
@@ -416,6 +440,7 @@ def h1_c1_render():
         else:
             cannot_run(f"H1 vs base {BASE_SHA}", f"git object {BASE_SHA} not available (shallow checkout? CI needs fetch-depth: 0)")
         results = {}
+        base_cmp = []  # per-render result of the in-process comparison with the base source
         for kind in ("plain", "enh"):
             enh_new = enh_old = enh_none = None
             Bc = base_mod.Clip(clip_dir) if base_mod else None
@@ -437,12 +462,14 @@ def h1_c1_render():
                 if base_mod:
                     img_b, m_b = base_mod.render_tick(Bc, k, chase, None, "all", road, "green", 10.0, enh=enh_old)
                     mb = {x: y for x, y in m_b.items() if x not in TIMING_KEYS}
-                    check(f"H1 {kind} tick {k}: byte-identical to base {BASE_SHA} (image + metrics)", img_a.tobytes() == img_b.tobytes() and ma == mb)
+                    same = img_a.tobytes() == img_b.tobytes() and ma == mb
+                    base_cmp.append(same)
+                    check(f"H1 {kind} tick {k}: byte-identical to base {BASE_SHA} (image + metrics)", same)
         import cv2
 
         gold = golden_for(np.__version__, cv2.__version__) if sys.platform == "linux" else None
         if gold is not None:
-            check(f"H1 frozen golden md5 (6 renders, measured at base, numpy {np.__version__} cv2 {cv2.__version__})", results == gold, str({k: v for k, v in results.items() if gold[k] != v}))
+            golden_verdict(results, gold, base_cmp, f"numpy {np.__version__} cv2 {cv2.__version__}")
         else:
             # not a skip: the golden is a per-build table; the byte-identical-to-base check above is the env-independent proof (it FAILS, never skips, when the base is missing under GVD_REQUIRE_LIVE=1)
             print(f"INFO H1 frozen golden md5: no table for {sys.platform} numpy {np.__version__} cv2 {cv2.__version__}; the in-process render vs base {BASE_SHA} is the flag-off proof", flush=True)
@@ -956,7 +983,7 @@ def h12_ci_policy():
         os.environ.pop("GVD_REQUIRE_LIVE")
         seen.clear()
         cannot_run("probe", "git object x not available", rec)
-        check("H12b unset: an unrunnable check is a local SKIP, nothing recorded as pass/fail", seen == [], str(seen))
+        check("H12b unset: an unrunnable check is a local SKIP reported to the recorder as None (not pass/fail), no SKIP-CHECK printed", seen == [("probe", None, "git object x not available")], str(seen))
     finally:
         if old is None:
             os.environ.pop("GVD_REQUIRE_LIVE", None)
@@ -969,8 +996,121 @@ def h12_ci_policy():
     check("H12c every golden table has the 6 renders", all(set(t) == set(GOLDEN) for t in GOLDEN_BY_ENV.values()))
 
 
+def _git_shim(tmp, fail_cmds):
+    """A git wrapper that fails the listed subcommands (simulates a missing ref / shallow checkout) and passes everything else to the real git."""
+    d = Path(tmp) / ("shim_" + "_".join(fail_cmds))
+    d.mkdir(exist_ok=True)
+    import shutil
+
+    real = shutil.which("git")
+    cases = "|".join(fail_cmds)
+    (d / "git").write_text(f'#!/bin/bash\ncase "$1" in {cases}) echo "fatal: shimmed failure" >&2; exit 128;; esac\nexec {real} "$@"\n')
+    (d / "git").chmod(0o755)
+    return d
+
+
+def _run_self(env_extra, shim=None):
+    env = {k: v for k, v in os.environ.items() if k not in ("GVD_SKIP_LOG", "GVD_REQUIRE_LIVE")}
+    env.update(env_extra)
+    import shutil
+
+    real_dir = "/usr/bin"  # the system git; shutil.which would find a shim earlier on PATH
+    env["PATH"] = real_dir + ":/usr/bin:/bin"  # a parent run under a git shim must not leak into the "no shim" child
+    if shim is not None:
+        env["PATH"] = f"{shim}:" + env["PATH"]
+    cp = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--h7-only"], capture_output=True, text=True, env=env, timeout=300)
+    return cp.returncode, cp.stdout + cp.stderr
+
+
+def h13_h7_parent_missing_and_nits():
+    """N11: H7's weights-parent half must not degrade silently. Nits: REQUIRE_LIVE value parse, H12 probe skip line, N8 non-dict in-place status, golden vs base comparison."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        shim = _git_shim(tmp, ["merge-base"])
+        rc, out = _run_self({"GVD_REQUIRE_LIVE": "1"}, shim)
+        check("H13a N11 weights parent unreachable + GVD_REQUIRE_LIVE=1 -> FAIL (nonzero exit, FAIL line)", rc != 0 and "FAIL H7 weights parent reachable" in out, f"rc={rc} " + " | ".join(l for l in out.splitlines() if "H7" in l)[:300])
+        rc, out = _run_self({}, shim)
+        check("H13b N11 weights parent unreachable, REQUIRE_LIVE unset -> loud NOT CHECKED line, exit 0", rc == 0 and "NOT CHECKED H7 weights-parent half" in out, f"rc={rc} " + " | ".join(l for l in out.splitlines() if "H7" in l)[:300])
+        rc, out = _run_self({"GVD_REQUIRE_LIVE": "1"})
+        check("H13c weights parent reachable + REQUIRE_LIVE=1 -> H7 passes, no parent FAIL", rc == 0 and "FAIL H7" not in out and "PASS H7" in out, f"rc={rc}")
+    # REQUIRE_LIVE parsing: any value other than empty/0/false/no/off means required
+    old = os.environ.get("GVD_REQUIRE_LIVE")
+    try:
+        for v, want in (("2", True), ("y", True), ("1", True), ("on", True), ("", False), ("0", False), ("false", False), ("off", False)):
+            os.environ["GVD_REQUIRE_LIVE"] = v
+            check(f"H13d GVD_REQUIRE_LIVE={v!r} -> required={want}", require_live() is want)
+    finally:
+        if old is None:
+            os.environ.pop("GVD_REQUIRE_LIVE", None)
+        else:
+            os.environ["GVD_REQUIRE_LIVE"] = old
+    # the H12-style probe must not print a SKIP-CHECK line
+    import io
+    import contextlib
+
+    buf = io.StringIO()
+    seen = []
+    old = os.environ.get("GVD_REQUIRE_LIVE")
+    os.environ.pop("GVD_REQUIRE_LIVE", None)
+    try:
+        with contextlib.redirect_stdout(buf):
+            cannot_run("probe", "git object x not available", lambda *a: seen.append(a))
+    finally:
+        if old is not None:
+            os.environ["GVD_REQUIRE_LIVE"] = old
+    check("H13e a self-test probe with a recorder prints no SKIP-CHECK line", "SKIP-CHECK" not in buf.getvalue() and len(seen) == 1, repr(buf.getvalue()))
+
+    # golden: with the base comparison run on all 6 renders a differing golden is INFO; without it, strict
+    g = {("plain", 3): "a"}
+    got = []
+    before = len(RES)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        golden_verdict({("plain", 3): "b"}, g, [True] * 6, "env", lambda n, ok, i="": got.append((n, ok)))
+        n_after_info = len(RES)
+        golden_verdict({("plain", 3): "b"}, g, [], "env", lambda n, ok, i="": got.append((n, ok)))
+        golden_verdict({("plain", 3): "b"}, g, [True] * 5, "env", lambda n, ok, i="": got.append((n, ok)))
+    check("H13f golden differs but base comparison ran on all 6 -> INFO, not a FAIL", "INFO H1 frozen golden" in buf.getvalue() and got[:0] == [] and n_after_info == before, buf.getvalue()[:200])
+    check("H13g golden differs and base comparison did not run (0 or 5 of 6) -> strict FAIL recorded", len(got) == 2 and all(ok is False for _, ok in got), str(got))
+
+    # N8 non-dict status mutated in place
+    from gvd.rv_diffuse import fallback as FB
+
+    rv, tri = frame(9, 64, 64)
+    lk = tri != UNKNOWN
+
+    class ObjStatus:
+        def __init__(self):
+            self.last_smooth_status = type("S", (), {"applied": True, "fallback": False, "reason": None, "error": None})()
+
+        def smooth(self, rv, tri, steps=1):
+            self.last_smooth_status.applied, self.last_smooth_status.fallback = False, True
+            self.last_smooth_status.reason, self.last_smooth_status.error = "exception", "E"
+            return rv.copy()
+
+    FB.reset_fallback_stats()
+    h, log, _ = hook(ObjStatus())
+    check("H13h N8 non-dict status object mutated in place into a fallback by this call -> FAILED", h.apply(rv, tri, lock=lk) is rv and h.last == {"status": "failed"} and "exception" in log.lines[0], str(log.lines))
+
+    class EmptyStatus:  # falsy {} status must still count as a status: here it is healthy and fresh; counter bumped by someone else
+        def __init__(self):
+            self.last_smooth_status = {"status": "fallback", "reason": "rss"}
+
+        def smooth(self, rv, tri, steps=1):
+            FB.record("exception", "someone else")
+            self.last_smooth_status = {}
+            return rv.copy()
+
+    FB.reset_fallback_stats()
+    h, log, _ = hook(EmptyStatus())
+    o = h.apply(rv, tri, lock=lk)
+    check("H13i falsy fresh status {} is a status (not treated as absent, so the counter is not consulted) -> applied", o is not rv and not h.stats["failed"], f"{h.last} {log.lines}")
+    FB.reset_fallback_stats()
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_hook: {len(RES) - nf} passed, {nf} failed", flush=True)
@@ -979,4 +1119,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if "--h7-only" in sys.argv:  # child run of the N11 checks (H13a-c)
+        h7_safety()
+        raise SystemExit(1 if RES.count(False) else 0)
     main()

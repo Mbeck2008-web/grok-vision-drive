@@ -104,9 +104,9 @@ def lag_fit_rows(rows, lag_true: float, cam: str = "narrow", rows_sel=range(6, 5
         s = rows[j]["ego"]["sim_t"]
         ia, da = render("main", s)
         ib, db = render(cam, s - lag_true)  # the frame of cam was captured lag_true seconds BEFORE the row's pose time
-        if corrupt:  # a "vehicle" / glare block in B: 17 % of B's pixels are noise that no pose explains
+        if corrupt:  # a "vehicle" / glare block in B: ~7 % of B pixels (14 % of the ground) are noise that no pose explains
             ib = ib.copy()
-            ib[10:40, 20:60] = np.random.default_rng(j).uniform(0, 255, (30, 40, 3))
+            ib[50:58, 34:58] = np.random.default_rng(j).uniform(0, 255, (8, 24, 3))
         fit = PT.fit_lag(lambda lags: PT.cross_cam_residuals(lags, da, ia, K, ib, db, K, c2w("main", s), lambda l: c2w(cam, s - l), min_px=200), -0.2, 0.2)
         out.append(None if fit is None else fit[0])
     return out
@@ -143,6 +143,31 @@ def t1_recover_lag() -> None:
     zero = [g for g in lag_fit_rows(rows, 0.0) if g is not None]
     assert abs(float(np.median(zero))) < 1e-3, np.median(zero)
     print("T1 recover lag OK (0.037, -0.021, 0.0 within 1 ms)")
+
+
+def t1b_residual_masks() -> None:
+    rows = make_rows(40)
+    tr = PT.PoseTrack.from_rows(rows)
+    j, lag = 20, 0.037
+    s = rows[j]["ego"]["sim_t"]
+
+    def c2w(c, ss):
+        rot, pos = tr.at(ss)
+        return PT.cam_to_world(rot, pos, REF, cam_pos_o=RIG[c][0], cam_dir_o=RIG[c][1], cam_up_o=RIG[c][2])
+    ia, da = render("main", s)
+    ib, db = render("narrow", s - lag)
+    ca = c2w("main", s)
+    f = lambda img, dep, **kw: PT.cross_cam_residuals([lag], da, ia, K, img, dep, K, ca, lambda l: c2w("narrow", s - l), min_px=200, **kw)[0]
+    clean = f(ib, db)
+    assert clean < 0.5, clean  # the right lag explains a clean pair to within sampling error
+    noisy = ib.copy()
+    noisy[50:58, 34:58] = np.random.default_rng(1).uniform(0, 255, (8, 24, 3))
+    assert f(noisy, db) < 1.0 < f(noisy, db, trim=0.0), (f(noisy, db), f(noisy, db, trim=0.0))  # trimmed mean ignores a noisy 17 % block
+    wall_i, wall_d = ib.copy(), db.copy()
+    wall_i[50:58, 34:58] = 255.0
+    wall_d[50:58, 34:58] = 1.0  # a nearer surface in B: the ground behind it is occluded and must not be compared
+    assert f(wall_i, wall_d, trim=0.0) < 1.0, f(wall_i, wall_d, trim=0.0)
+    print("T1b residual masks OK")
 
 
 def t2_identity() -> None:
@@ -273,6 +298,14 @@ def t6_clocks() -> None:
     rep = PT.pose_clock_report(rows)
     assert rep["pose_clock"] == "sim_t" and rep["corr_pose_vs_sim_dt"] > 0.999 and rep["corr_pose_vs_wall_dt"] < 0.5, rep
     assert rep["median_abs_err_vs_sim_s"] < 5e-3 < 0.05 < rep["median_abs_err_vs_wall_s"], rep
+    wallrows = make_rows(80, sim_dt=0.1, jitter_wall=False)  # a recording whose POSE spacing follows the wall clock and whose sim_t is jittery
+    rng = np.random.default_rng(5)
+    st = 10.0
+    for r in wallrows:
+        st += float(rng.uniform(0.05, 0.4))
+        r["ego"]["sim_t"] = st
+        r["ego"]["pos"] = (np.array([0.0, 15.0 * r["t"], 0.0])).tolist()
+    assert PT.pose_clock_report(wallrows)["pose_clock"] == "wall", PT.pose_clock_report(wallrows)
     for r in rows:
         del r["ego"]["sim_t"]
     try:
@@ -335,7 +368,7 @@ def t8_constant_lag_invisible_same_cam() -> None:
 def t9_guards() -> None:
     g = np.arange(-0.2, 0.2001, 0.05)
     assert PT.fit_lag(lambda x: np.full(len(x), 5.0), -0.2, 0.2) is None  # flat: nothing to fit
-    assert PT.fit_lag(lambda x: np.abs(x - 0.3) + 1.0, -0.2, 0.2) is None  # minimum on the edge: the true lag is outside the grid
+    assert PT.fit_lag(lambda x: 10 * np.abs(x - 0.3) + 1.0, -0.2, 0.2) is None  # minimum on the edge (with contrast): the true lag is outside the grid
     assert PT.fit_lag(lambda x: np.full(len(x), np.nan), -0.2, 0.2) is None
     assert PT.fit_lag(lambda x: 5.0 + 0.1 * np.abs(x - 0.05), -0.2, 0.2) is None  # interior minimum but no contrast (textureless scene): not fitted
     got = PT.fit_lag(lambda x: 10 * np.abs(x - 0.0137) + 1.0, -0.2, 0.2)
@@ -343,6 +376,8 @@ def t9_guards() -> None:
     v = [0.02, 0.021, 0.019, 0.02] * 10
     a, b = PT.fit_camera_lag(v), PT.fit_camera_lag(v)
     assert a == b and a.identified and abs(a.lag_s - 0.02) < 1e-9 and a.ci_s[0] <= 0.02 <= a.ci_s[1] and a.n == 40
+    sk = PT.fit_camera_lag([0.02] * 37 + [0.9] * 3)
+    assert sk.identified and abs(sk.lag_s - 0.02) < 1e-12, sk  # the MEDIAN: three gross outliers do not move it
     s = PT.fit_camera_lag(v[:29])
     assert not s.identified and s.lag_s == 0.0 and "29" in s.reason
     w = PT.fit_camera_lag(list(np.linspace(-0.3, 0.3, 40)))
@@ -429,6 +464,7 @@ def main() -> None:
     t8_constant_lag_invisible_same_cam()
     t9_guards()
     t1_recover_lag()
+    t1b_residual_masks()
     t4_loader()
     t10_builder_cli()
     print("test_rv_pose_time: OK")

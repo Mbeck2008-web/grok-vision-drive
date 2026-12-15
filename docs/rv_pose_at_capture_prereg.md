@@ -184,3 +184,28 @@ Verdict: ALL CONDITIONS HOLD, exit 0.
 5. Synthetic CIs are zero-width (the scene is noise-free; e.g. run5 wide CI [0.3235, 0.324], others [x, x]): the 0.04 s CI-width gate and the CI-contains-truth clause are vacuous on this synthetic check and are REPORT-ONLY there. The CI machinery is exercised by the unit/pipeline tests (f1b-f1d) and by real data (clip015, where the builder exits 3), not by the synthetic check.
 6. Fresh seed: the clip seed alone only changes wall-clock spacing, which the estimator ignores; the texture-phase shift (12.2) changes the same three sinusoids, so "fresh" is a phase change of the same texture, not a different texture. Disclosed.
 7. The recovery bar depends on the scene's smallest lag (0.01075 s in section 11, 0.01425 s in run5); it is fixed by the GVD formula, not chosen per run, but it is not independent of the lag set.
+
+## 13. Amendment 7 - run5b (newer-frame fail-safe), written 2026-12-15 BEFORE run5b and before any code for it; GVD AC amendment (11:08 AM CT, Dec 15), appended at the end of /workspace/shared-cache/handoffs/rv_pose_at_capture_3e2771f.md
+GVD AC amendment (11:08 AM CT, Dec 15), quoted:
+- "Graded lag range is now -0.2 s < lag <= 1.0 s. Lags <= -0.2 s are OUT of the graded estimator AC as a documented known limit (Risks section)."
+- "Run5 (prereg 12) covers the positive graded range only. That's accepted."
+- "Newer-frame lags still need evidence that the fail-safe works. Add a separate prereg (run5b) and commit it before running: fresh seeds, at least 3 lags drawn from [-0.4, -0.2]. Bar: every case falls back to row poses (fallback flag set), and the cross-cam warp is no worse than the row-pose baseline. Any case that applies a wrong estimated lag is a FAIL."
+- "Run5 and run5b must both pass. No re-tuning after results."
+Section 12a (f2295c5) was written before this amendment and says run5 "cannot confirm the ratified row for the sign coverage". That sentence is SUPERSEDED by the 11:08 amendment: run5 is accepted as covering the positive graded range. The rest of 12a (zero-width synthetic CIs report-only, texture disclosure) stands.
+### 13.1 Cases (3 cases, each a separate synthetic clip, 46 rows, speed 30 m/s, chains as before)
+Each case injects the newer-frame lag on wide; narrow +0.057 and narrowB +0.067 (the run5 values, graded range) stay on the other cameras.
+- case A: wide -0.380 s
+- case B: wide -0.270 s
+- case C: wide -0.220 s
+All three are in [-0.4, -0.2]. None of them was used in run1-5, E1, E2 or S6 (those used -0.20, -0.30, -0.35 and values above -0.2).
+### 13.2 Fresh seeds (not 20261216, 20261215, 7711025, 7711026)
+Clip seed 8811081 (shifts the texture phases as in 12.2), bootstrap seed 8811082.
+### 13.3 Bar (all must hold for every case, else FAIL; exit 0 only if all hold, else exit 3)
+For the wide camera of every case:
+1. fail-safe flag set: the table says wide identified = false and lag 0.0;
+2. fallback to row poses: for every row, CapturePoses.how(wide, j) == "row" and pose(wide, j) is bit-equal to the row pose;
+3. cross-camera warp (wide -> main) with the table <= the row-pose baseline for wide (tolerance 1e-9);
+4. no wrong applied lag: no row of wide uses a table lag (how == "table"), and the table lag applied to wide is 0.0.
+Reported, not graded: the narrow / narrowB results of the same clips, and the CIs (zero-width on this noise-free synthetic scene, report-only).
+### 13.4 Procedure
+This commit is pushed first; then the runner scripts/rv_pose_failsafe_check.py is added; then run5b is run ONCE. The result is reported exactly as it comes out. No re-tuning, no re-run.

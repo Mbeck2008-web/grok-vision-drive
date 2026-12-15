@@ -180,7 +180,9 @@ def h5_guard():
     h, log, _ = hook(Fake("garbage"))
     out = h.apply(rv, tri, lock=(tri != UNKNOWN))
     dev = block_deviation(out, rv, vm)
-    check("H5 garbage output: valid low band restored (<= 1.0)", out is not rv and dev <= 1.0, f"dev {dev:.3f}")
+    lk = tri != UNKNOWN
+    check("H5 garbage output: every LOCKED px (lock mask) restored bit-exact, free px keep the model output (the old VALID low-band guard no longer exists)",
+          out is not rv and np.array_equal(out[lk], rv[lk]) and not np.array_equal(out[~lk], rv[~lk]) and dev <= 1.0, f"dev {dev:.3f}")
     raw_dev = block_deviation(Fake("garbage").smooth(rv, tri), rv, vm)
     check("H5 the garbage really was off (dev > 20 before the guard)", raw_dev > 20, f"{raw_dev:.1f}")
     hg, _, _ = hook(Fake("copy"))
@@ -193,7 +195,7 @@ def h5_guard():
 
 
 def h5b_lock():
-    from gvd.rv_diffuse.lock import drawn_mask, lock_mask
+    from gvd.rv_diffuse.lock import drawn_mask
 
     rv, tri = frame(4, 64, 64)
     lock = np.zeros(tri.shape, bool)
@@ -219,7 +221,7 @@ def h5b_lock():
         gone = True
     check("H5b the removed lock_mode argument is refused", gone)
     v = np.array([[0, 1], [2, 0]], np.uint8)
-    check("H5b drawn_mask(valid) == lock_mask(valid) == valid > 0", np.array_equal(drawn_mask(valid=v), lock_mask(v)) and drawn_mask(valid=v).tolist() == [[False, True], [True, False]])
+    check("H5b drawn_mask(valid) fallback == valid > 0 (the second definition lock_mask is gone)", not hasattr(__import__("gvd.rv_diffuse.lock", fromlist=["x"]), "lock_mask") and drawn_mask(valid=v).tolist() == [[False, True], [True, False]])
     lay = {k: np.zeros((4, 4), bool) for k in ("observed", "hole", "memory", "sky", "shadow")}
     lay["observed"][0, 0] = lay["hole"][1, 1] = lay["memory"][2, 2] = lay["sky"][3, 3] = lay["shadow"][0, 3] = True
     check("H5b drawn_mask(layers) = observed|memory|sky (locked {1,3,4}; hole fill and shadow stay free, GVD ruling)", drawn_mask(layers=lay).tolist() == [[True, False, False, False], [False, False, False, False], [False, False, True, False], [False, False, False, True]])
@@ -312,12 +314,17 @@ def h7_safety():
             if any(m == "gvd" or m.startswith("gvd.") for m in mods):
                 bad.append(str(p.relative_to(ROOT)))
     check("H7 nothing under python/ imports gvd.*", not bad, str(bad[:3]))
-    cp = subprocess.run(["git", "diff", "--name-only", BASE_SHA, "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    mb = subprocess.run(["git", "merge-base", "HEAD", "origin/gvd/rv-diff-weights"], cwd=ROOT, capture_output=True, text=True)
+    ref = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else BASE_SHA
+    cp = subprocess.run(["git", "diff", "--name-only", ref, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if cp.returncode != 0:
-        skip_check("H7 diff vs base", f"git object {BASE_SHA} not available")
+        skip_check("H7 diff vs parent", f"git object {ref} not available")
         return
     names = set(cp.stdout.split())
-    forbidden = {"python/viz/rv_far_view.py", "gvd/rv_diffuse/checkpoints.json", "python/run_vision.py"}  # model.py: changed only by the plain merge of #361 (7cac405)
+    # vs the weights parent (#362, merge-base) when it is reachable: this branch must not touch the model / lock / fallback / data modules either
+    forbidden = {"python/viz/rv_far_view.py", "gvd/rv_diffuse/checkpoints.json", "python/run_vision.py"}
+    if ref != BASE_SHA:
+        forbidden |= {"gvd/rv_diffuse/model.py", "gvd/rv_diffuse/lock.py", "gvd/rv_diffuse/fallback.py", "gvd/rv_diffuse/data.py"}
     check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not (names & forbidden), str(sorted(names & forbidden)))
     check("H7 no python/ file changed", not [n for n in names if n.startswith("python/")], str([n for n in names if n.startswith("python/")]))
 
@@ -446,9 +453,9 @@ def h1_c1_render():
         L = enh_on.last
         tri = spy.fake.tri_seen
         want = np.full(L["observed"].shape, UNKNOWN, np.uint8)
-        want[L["memory"]] = MEMORY
+        want[L["memory"] | L["sky"]] = MEMORY  # sky is MEMORY like tri_from_pair / data.tri_from_masks
         want[L["observed"]] = VALID
-        check("C1 tri mask: observed->VALID, memory->MEMORY, rest UNKNOWN", np.array_equal(tri, want) and (tri == VALID).any())
+        check("C1 tri mask: observed->VALID, memory and sky->MEMORY, rest UNKNOWN (data.tri_from_masks)", np.array_equal(tri, want) and (tri == VALID).any())
         solid = np.all(img_on == (50, 60, 70), axis=2)
         drawn = L["observed"] | L["memory"] | L["sky"]
         check("C1 lock mask handed to the hook = locked px (observed|memory|sky, layers {1,3,4}), bool HxW",
@@ -594,13 +601,12 @@ def c3_render_lock_is_drawn_mask():
         L = enh_on.last
         want = drawn_mask(layers=L)
         check("C3 render_tick hands the hook lock.drawn_mask(layers) (one definition of drawn)", spy.lock is not None and np.array_equal(spy.lock, want))
-        # overlays are drawn after the hook on both, identically; compare the scene where the hook output survived: use pixels the hook did not paint?
-        # drawn px must equal the raw render's pixels wherever no overlay covers them: overlays change pixels, so compare only drawn px that are equal in the raw pair
         drawn = want
         same = np.all(img_on == img_off, axis=2)
         painted = np.all(img_on == (50, 60, 70), axis=2)
-        check("C3 every drawn px is either byte-equal to the flag-off render or covered by an overlay; none shows the smoother paint",
-              bool(np.all(same[drawn] | ~painted[drawn])) and not bool((painted & drawn).any()), f"drawn {drawn.mean():.3f}")
+        # overlays (ribbon/HUD) are drawn after the hook on both renders and blend over the same underlying px, so on LOCKED px the finished frames are byte-equal
+        check("C3 H5'' every LOCKED px (layers 1,3,4) of the finished frame is byte-equal to the flag-off render, whatever the smoother painted",
+              bool(drawn.any()) and np.array_equal(img_on[drawn], img_off[drawn]) and not bool((painted & drawn).any()), f"locked {drawn.mean():.3f}")
         for name in ("memory", "sky"):
             m = np.asarray(L[name], bool)
             if m.any():
@@ -647,13 +653,120 @@ def c4_layer2_free_through_hook():
         hole = np.asarray(L["hole"], bool)
         check("C4 layer 2 hole fill px are not locked", lk is not None and bool(hole.any()) and not bool((lk & hole).any()), f"hole px {int(hole.sum())}")
         sh = np.asarray(L["shadow"], bool)
-        check("C4 shadow px are not locked", lk is not None and ((not sh.any()) or not bool((lk & sh).any())), f"shadow px {int(sh.sum())}")
+        check("C4 shadow px (layer 5) are not locked (fixture has shadow px, not vacuous)", lk is not None and bool(sh.any()) and not bool((lk & sh).any()), f"shadow px {int(sh.sum())}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+class _StatusFake:
+    """smooth(..., return_status=True) -> (out, status) like #361's follow-up; status given as dict / object / str."""
+
+    def __init__(self, status, form="dict"):
+        self.status, self.form, self.calls = status, form, 0
+
+    def smooth(self, rv, tri, steps=1, return_status=False):
+        self.calls += 1
+        out = rv.copy()
+        if not return_status:
+            return out
+        st = self.status
+        if self.form == "obj":
+            st = type("S", (), dict(st))()
+        elif self.form == "str":
+            st = st["status"]
+        return out, st
+
+
+class _LastStatusFake:
+    def __init__(self, status):
+        self.last_status, self.calls = status, 0
+
+    def smooth(self, rv, tri, steps=1):
+        self.calls += 1
+        return rv.copy()
+
+
+def h10_swallowed_model_failure():
+    """N1 (Skeptic #366, Major): #361's smooth() swallows model errors and returns rv, so the hook must detect the fallback itself, log once and disable."""
+    from gvd.rv_diffuse import fallback as FB
+
+    rv, tri = frame(5, 64, 64)
+    lk = tri != UNKNOWN
+    # (a) the REAL RVSmoother whose model path raises inside: smooth() returns rv, #361's counter ticks
+    try:
+        import torch  # noqa: F401
+        from gvd.rv_diffuse.model import RVSmoother, TinyBackbone
+    except ImportError:
+        skip_check("H10a real RVSmoother", "torch not installed")
+    else:
+        sm = RVSmoother(TinyBackbone(), strength=1.0)
+        calls = []
+
+        def boom(*a, **k):
+            calls.append(1)
+            raise ValueError("model exploded")
+
+        sm._smooth_checked = boom
+        FB.reset_fallback_stats()
+        h, log, _ = hook(lambda: sm)
+        outs = [h.apply(rv, tri, lock=lk) for _ in range(3)]
+        check("H10a real smooth() raising inside: raw frames, hook FAILED (not applied), disabled after the first call (model entered once)",
+              all(o is rv for o in outs) and h.last == {"status": "failed"} and h.stats["failed"] and h.stats["applied"] == 0 and len(calls) == 1, f"{h.stats} calls {len(calls)} last {h.last}")
+        check("H10a exactly one log line, naming the fallback", len(log.lines) == 1 and "fell back" in log.lines[0], str(log.lines))
+        # a healthy real smooth() is still 'applied'
+        sm2 = RVSmoother(TinyBackbone(), strength=1.0)
+        FB.reset_fallback_stats()
+        h2, log2, _ = hook(lambda: sm2)
+        o2 = h2.apply(rv, tri, lock=lk)
+        check("H10a healthy real smooth(): applied, nothing logged", h2.stats["applied"] == 1 and not h2.stats["failed"] and not log2.lines and o2.shape == rv.shape, str(log2.lines))
+    # (b) smooth(return_status=True): status dict / object / str, every reason
+    for form in ("dict", "obj", "str"):
+        for reason in ("exception", "timeout", "rss"):
+            fk = _StatusFake({"status": "fallback", "reason": reason, "error": "ValueError: x"}, form)
+            h, log, _ = hook(fk)
+            o = h.apply(rv, tri, lock=lk)
+            check(f"H10b return_status {form}/{reason}: raw frame, FAILED, one log line", o is rv and h.last == {"status": "failed"} and len(log.lines) == 1 and "fell back" in log.lines[0]
+                  and (form == "str" or reason in log.lines[0]), str(log.lines))
+    fk = _StatusFake({"status": "applied", "reason": None, "error": None})
+    h, log, _ = hook(fk)
+    check("H10b return_status 'applied' -> applied, no log", h.apply(rv, tri, lock=lk) is not rv and h.stats["applied"] == 1 and not log.lines)
+    fk = _StatusFake({"status": "fallback", "reason": "timeout", "error": None})
+    h, log, _ = hook(fk)
+    h.apply(rv, tri, lock=lk)
+    h.apply(rv, tri, lock=lk)
+    check("H10b after a fallback the hook never calls the smoother again", fk.calls == 1 and len(log.lines) == 1)
+    # (c) last_status attribute only
+    h, log, _ = hook(_LastStatusFake({"status": "fallback", "reason": "rss", "error": None}))
+    check("H10c last_status fallback -> FAILED", h.apply(rv, tri, lock=lk) is rv and h.last == {"status": "failed"} and len(log.lines) == 1 and "rss" in log.lines[0])
+    h, log, _ = hook(_LastStatusFake({"status": "applied"}))
+    check("H10c last_status applied -> applied", h.apply(rv, tri, lock=lk) is not rv and h.stats["applied"] == 1)
+    # (d) counter delta only (current #361 head: no status API)
+    class Counting(Fake):
+        def smooth(self, rv, tri, steps=1):
+            FB.record("timeout", "9 s > 5 s")
+            return rv.copy()
+
+    FB.reset_fallback_stats()
+    h, log, _ = hook(Counting("copy"))
+    check("H10d fallback counter ticked inside smooth() -> FAILED", h.apply(rv, tri, lock=lk) is rv and h.last == {"status": "failed"} and len(log.lines) == 1, str(log.lines))
+    # (e) no false positive: a smoother that legitimately returns rv (no true holes) stays applied
+    h, log, _ = hook(Fake("copy"))
+    check("H10e smoother returning rv unchanged without any fallback signal stays applied (no equality inference)", h.apply(rv, tri, lock=lk) is not rv and h.stats["applied"] == 1 and not log.lines)
+
+    # (f) in-place smoother: the bit-exact restore must not depend on the smoother leaving its input alone
+    class Mutator(Fake):
+        def smooth(self, rv, tri, steps=1):
+            rv[...] = 7
+            return np.full_like(rv, 9)
+
+    rv0 = rv.copy()
+    h, log, _ = hook(Mutator("copy"))
+    o = h.apply(rv, tri, lock=lk)
+    check("H10f in-place smoother cannot corrupt the locked px (smoother gets a copy)", np.array_equal(rv, rv0) and np.array_equal(o[lk], rv0[lk]), str(log.lines))
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_hook: {len(RES) - nf} passed, {nf} failed", flush=True)

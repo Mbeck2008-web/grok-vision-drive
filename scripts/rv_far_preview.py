@@ -486,10 +486,10 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames
     smooth_m = None
     if smoother is not None:
-        from gvd.rv_diffuse.hook import tri_from_masks  # lazy: viz-only, numpy only
+        from gvd.rv_diffuse.data import tri_from_masks  # lazy: viz-only; #361's mask path: observed VALID, memory and sky MEMORY (= tri_from_pair)
 
-        tri = tri_from_masks(layers["observed"] if layers else sc.observed, layers["memory"] if layers else None)
-        # drawn px = everything the scene filled (observed, small-hole, memory, sky, shadow): the pair "valid" mask. The smoother must not repaint them
+        tri = tri_from_masks(layers["observed"] if layers else sc.observed, layers["memory"] if layers else None, layers["sky"] if layers else None)
+        # lock = layers {1 observed, 3 memory, 4 sky} (GVD ruling 9:24 AM CT); hole fill (2) and shadow (5) stay free for the model
         from gvd.rv_diffuse.lock import drawn_mask
 
         drawn = drawn_mask(layers=layers) if layers else np.asarray(sc.observed, bool)

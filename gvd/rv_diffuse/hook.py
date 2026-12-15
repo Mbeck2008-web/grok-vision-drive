@@ -4,26 +4,28 @@
 
 Contract (spec /workspace/shared-cache/handoffs/rv_diff_next_historian2.md, AC docs/rv_diffuse_hook_prereg.md):
   * mode off -> make_hook() returns None: no object, no import of torch/diffusers/transformers, output byte-identical to before;
-  * any failure (weights missing, OOM, exception, bad output, bad mask) -> the RAW frame object is returned and ONE log line is
-    written; after a failure the hook stays disabled (it never retries, so it can never stall the frame loop);
+  * any failure (weights missing, OOM, exception, bad output, bad mask, AND a model failure that RVSmoother.smooth swallows into its own runtime
+    fallback) -> the RAW frame object is returned and ONE log line is written; after a failure the hook stays disabled (it never retries, so it can
+    never stall the frame loop). #361's smooth() returns rv unchanged on exception / timeout / RSS cap instead of raising, so the hook detects that
+    itself (see _smooth: return_status=True when the smoother has it, else last_status, else the fallback counter delta);
   * time budget: skip the frame when elapsed + predicted smoothing cost > budget (prediction = EMA of past calls, no history = run once);
     after retry_every consecutive skips it runs again to refresh the estimate; elapsed alone over budget always skips;
-  * the DRAWN pixels (lock mask: everything the scene filled; default tri != UNKNOWN) are composited back from the raw frame after every
-    smoothing (lock_mode "hard", default): out = where(lock, rv, smoothed), bit-exact. RVSmoother itself only holds the VALID px of the tri-state
-    (observed this tick); MEMORY and the classical fills stay "free" there, which is how a zero-shot model repainted ~90 % of a frame whose
-    pair valid mask was 0.99 (#362 quality blocker, docs/rv_diffuse_lock_prereg.md). The drawn mask is ONE definition, shared with lock.py: lock.drawn_mask (pair valid > 0 / every px the scene
-    filled). The old "off" mode (the VALID-only 8x8 block-mean guard, known bad: it let the mush through) was removed.
+  * LOCKED pixels (the caller's lock mask = lock.drawn_mask: layers {1 observed, 3 memory, 4 sky}; GVD ruling 9:24 AM CT) are composited back from the raw
+    frame after every smoothing: out = where(lock, rv, smoothed), bit-exact. Free (the model may change them): layer 0 unfilled, layer 2 renderer
+    hole fill, layer 5 shadow. The lock is REQUIRED (no default); the old VALID-only 8x8 block-mean guard ("off" mode, which let the mush through) is gone.
+    The mask definition is ONE, shared with lock.py and the zero-shot runner.
 Viz layer only: nothing here is imported by the supervisor, run_vision or any heartbeat/AEB/engage module. torch and diffusers are
 imported lazily, only when a mode other than off actually loads a checkpoint.
 """
 from __future__ import annotations
 
+import inspect
 import time
 from typing import Any, Callable
 
 import numpy as np
 
-from . import LOWBAND_BOUND, MEMORY, UNKNOWN, VALID
+from . import VALID
 from .lock import apply_lock
 
 MODES = ("off", "sdxs", "lcm")
@@ -32,13 +34,30 @@ RETRY_EVERY = 30
 EMA = 0.5
 
 
-def tri_from_masks(observed: np.ndarray, memory: np.ndarray | None = None) -> np.ndarray:
-    """Tri-state mask (0 UNKNOWN / 1 MEMORY / 2 VALID): observed -> VALID, memory -> MEMORY, everything else UNKNOWN."""
-    tri = np.full(observed.shape, UNKNOWN, np.uint8)
-    if memory is not None:
-        tri[np.asarray(memory, bool)] = MEMORY
-    tri[np.asarray(observed, bool)] = VALID
-    return tri
+def _fallback_info(st: Any) -> tuple[Any, Any] | None:
+    """(reason, error) when a smoother status says it fell back to rv, else None. Accepts a str, a dict or an object with status/reason/error."""
+    if st is None:
+        return None
+    if isinstance(st, str):
+        s, reason, err = st, None, None
+    elif isinstance(st, dict):
+        s, reason, err = st.get("status", st.get("state")), st.get("reason"), st.get("error")
+    else:
+        s, reason, err = getattr(st, "status", getattr(st, "state", None)), getattr(st, "reason", None), getattr(st, "error", None)
+        if getattr(st, "fallback", False) is True:
+            s = "fallback"
+    if isinstance(s, str) and s.lower() in ("fallback", "fell_back", "failed"):
+        return reason, err
+    return None
+
+
+def _fallback_total() -> int | None:
+    """#361's process-wide runtime-fallback counter (gvd.rv_diffuse.fallback), or None when that module is not there."""
+    try:
+        from .fallback import fallback_stats
+    except ImportError:
+        return None
+    return int(fallback_stats().get("total", 0))
 
 
 def _default_checkpoint_loader(name: str, weights_root: str | None):
@@ -91,6 +110,37 @@ class SmoothHook:
                 return False
         return True
 
+    def _smooth(self, rv: np.ndarray, tri: np.ndarray) -> tuple[Any, tuple[Any, Any] | None]:
+        """Run the smoother; returns (out, fallback) where fallback is None or (reason, error) when the smoother swallowed a model failure.
+
+        Detection, most explicit first: (1) smooth(..., return_status=True) -> (out, status) when the signature names return_status (#361 follow-up);
+        (2) smoother.last_status when it exists; (3) the delta of #361's fallback counter (gvd.rv_diffuse.fallback.fallback_stats()['total'], process-wide,
+        so another thread's fallback would also trip it; the hook is single-threaded viz). A bare "out == rv" is NOT used: strict smoothing legitimately
+        returns rv when the frame has no true holes. The smoother gets a COPY of rv so an in-place smoother cannot corrupt the bit-exact restore."""
+        sm = self._smoother
+        src = rv.copy()
+        before = _fallback_total()
+        try:
+            named = "return_status" in inspect.signature(sm.smooth).parameters
+        except (TypeError, ValueError):
+            named = False
+        st = None
+        if named:
+            res = sm.smooth(src, tri, steps=self.steps, return_status=True)
+            if isinstance(res, tuple) and len(res) == 2:
+                out, st = res
+            else:
+                out = res
+        else:
+            out = sm.smooth(src, tri, steps=self.steps)
+            st = getattr(sm, "last_status", None)
+        fb = _fallback_info(st)
+        if fb is None and before is not None:
+            after = _fallback_total()
+            if after is not None and after > before:
+                fb = ("counter", "runtime fallback counter increased")
+        return out, fb
+
     def apply(self, rv: np.ndarray, tri: np.ndarray, elapsed_s: float = 0.0, lock: np.ndarray | None = None) -> np.ndarray:
         """Smoothed frame, or the SAME rv object when off / skipped / failed. lock = bool HxW drawn px (lock.drawn_mask). REQUIRED: without it the
         drawn set is undefined (tri != UNKNOWN misses the fills), so a missing lock returns the raw frame and disables the hook."""
@@ -114,8 +164,11 @@ class SmoothHook:
             if not self.warm():
                 return rv
             t0 = self._clock()
-            out = self._smoother.smooth(rv, tri, steps=self.steps)
+            out, fb = self._smooth(rv, tri)
             dt = self._clock() - t0
+            if fb is not None:  # the model failed inside smooth() and it returned rv: that is OUR failure (log once, disable, raw frames)
+                self._fail(f"smoother fell back to raw ({fb[0] or 'unknown'}: {fb[1] or 'no error text'})")
+                return rv
             if not (isinstance(out, np.ndarray) and out.dtype == np.uint8 and out.shape == rv.shape):
                 self._fail(f"smoother returned {getattr(out, 'dtype', None)} {getattr(out, 'shape', None)}, need uint8 {rv.shape}")
                 return rv

@@ -20,6 +20,9 @@ So the model only fills pixels that were never drawn. The old `--rv-smooth-lock 
 
 Failure policy: weights missing / exception / OOM / wrong output dtype or shape / bad mask / missing drawn mask -> the raw frame, one log line
 (`[GVD] rv-smooth: disabled (...)`), hook stays off for the rest of the run and is reported as `failed` (never as a budget skip).
+A model failure that #361's `RVSmoother.smooth()` swallows into its own runtime fallback (it returns rv unchanged on exception / timeout / RSS cap) counts as a hook failure too:
+the hook uses `smooth(..., return_status=True)` when the smoother has it, else `smoother.last_status`, else the delta of `gvd.rv_diffuse.fallback` counter; it does NOT infer a failure from `out == rv`
+(a frame with no true holes legitimately comes back unchanged). The smoother is handed a copy of rv, so an in-place smoother cannot corrupt the bit-exact locked px.
 
 Scope: viz layer only. Nothing under `python/` (supervisor, run_vision, heartbeat/AEB/engage) imports `gvd.rv_diffuse`; `rv_far_view.py`, `checkpoints.json` untouched (`model.py` only via the plain merge of #361). Live RV (stub child, SHM) is not wired here.
 

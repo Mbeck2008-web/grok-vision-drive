@@ -99,7 +99,8 @@ def check_age_gate(td: Path, share_rows, S) -> None:
 
     def both(name, rows, want_word, share_want=3):
         clip = _clip(td / name, rows)
-        why = W.judge(clip, _summary(td / (name + ".json"), 0.3, 40, clip))[1]
+        # the summary is NOT named name.json: probe_<tag>.json is a probe file (this overwrote it once and made the probe cases pass for the wrong reason)
+        why = W.judge(clip, _summary(td / (name + ".summary.json"), 0.3, 40, clip))[1]
         assert any(want_word in x for x in why), (name, want_word, why)
         c2, w2, i2 = S.judge(clip)
         assert c2 == share_want and (share_want != 3 or any(want_word in x for x in w2)), (name, c2, w2, i2)
@@ -113,9 +114,9 @@ def check_age_gate(td: Path, share_rows, S) -> None:
     both("rate_low_no_probe", with_ages(stamped, state=0.1, render=0.1, rate=1.1, probe=False), "refused")  # a ceiling below the 3.0 default needs results too
     # no ages at all on a stamped frame (an older recording): unknown -> 3
     noage = [dict(r_, cams={c: {k: v for k, v in m.items() if k not in ("sim_state_age_s", "sim_render_age_s")} for c, m in r_["cams"].items()}) for r_ in stamped]
-    both("ages_missing", noage, "ages")
+    both("ages_missing", noage, "valid declared ages")
     norate = [dict(r_, cams={c: {k: v for k, v in m.items() if k != "sim_rate_max_s"} for c, m in r_["cams"].items()}) for r_ in stamped]
-    both("rate_missing", norate, "rate")
+    both("rate_missing", norate, "valid declared sim_rate_max_s")
     # a reference that verifies: judged on its merits (share row PASS; W1 only the re-measure reason)
     ok = _clip(td / "age_ok", with_ages(stamped, state=0.02, render=0.02))
     code, why, _ = S.judge(ok); assert code == 0, (code, why)
@@ -128,7 +129,7 @@ def check_age_gate(td: Path, share_rows, S) -> None:
     bad = td / "probe_bad_sha.json"; fields = _write_probe(bad); bad.write_text(bad.read_text(encoding="utf-8") + " ", encoding="utf-8")  # edited after the recording
     both("probe_sha", [dict(r_, cams={c: dict(m, sim_probe_ref=fields["sim_probe_ref"], sim_probe_sha256=fields["sim_probe_sha256"]) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)], "sha256")
     gone = dict(sim_probe_ref=str(td / "no_such_probe.json"), sim_probe_sha256="0" * 64)
-    both("probe_gone", [dict(r_, cams={c: dict(m, **gone) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)], "probe")
+    both("probe_gone", [dict(r_, cams={c: dict(m, **gone) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)], "not found")
     def probes(a=("state_age_max_s", 0.015, 100), b=("render_age_max_s", 0.015, 100), r=("sim_rate_max", 1.0, 100)):
         d = {}
         for name, spec in (("P-A", a), ("P-B", b), ("P-R", r)):
@@ -136,16 +137,17 @@ def check_age_gate(td: Path, share_rows, S) -> None:
                 d[name] = {spec[0]: spec[1], "n": spec[2]}
         return {**PROBE_OK, "probes": d}
 
-    for tag, doc in (("few", probes(a=("state_age_max_s", 0.015, 99))), ("fewr", probes(r=("sim_rate_max", 1.0, 99))), ("schema", {**PROBE_OK, "schema": "v0"}),
-                     ("nan", probes(a=("state_age_max_s", float("nan"), 100))), ("nop_b", probes(b=None)), ("norate", probes(r=None)),
-                     ("neg", probes(a=("state_age_max_s", -0.1, 100))), ("zerorate", probes(r=("sim_rate_max", 0.0, 100)))):
+    for tag, doc, word in (("few", probes(a=("state_age_max_s", 0.015, 99)), "n >= 100"), ("fewr", probes(r=("sim_rate_max", 1.0, 99)), "n >= 100"),
+                           ("schema", {**PROBE_OK, "schema": "v0"}, "c017_probe_v1"), ("nan", probes(a=("state_age_max_s", float("nan"), 100)), "needs a finite"),
+                           ("nop_b", probes(b=None), "needs a finite"), ("norate", probes(r=None), "needs a finite"),
+                           ("neg", probes(a=("state_age_max_s", -0.1, 100)), "needs a finite"), ("zerorate", probes(r=("sim_rate_max", 0.0, 100)), "needs a finite")):
         f = _write_probe(td / f"probe_{tag}.json", doc)
-        both("probe_" + tag, [dict(r_, cams={c: dict(m, **f) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)], "probe")
+        both("probe_" + tag, [dict(r_, cams={c: dict(m, **f) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in with_ages(stamped)], word)
     # two different references in one recording -> 3
     f2 = _write_probe(td / "probe_other.json", {**PROBE_OK, "source": "IQU45", "note": "other"})
     mixed = with_ages(stamped)
     mixed[5] = dict(mixed[5], cams={c: dict(m, **f2) if "sim_how" in m else m for c, m in mixed[5]["cams"].items()})
-    both("probe_mixed", mixed, "probe")
+    both("probe_mixed", mixed, "more than one probe")
     # relative path (to the clip dir) resolves
     rel = td / "age_rel"; rel.mkdir(); _write_probe(rel / "probe.json")
     relf = {"sim_probe_ref": "probe.json", "sim_probe_sha256": hashlib.sha256((rel / "probe.json").read_bytes()).hexdigest()}

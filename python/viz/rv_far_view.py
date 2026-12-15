@@ -362,35 +362,37 @@ def render_splats(
     size = chase.fy * foot[idx] / zc
     rad = np.clip(np.floor(size * 0.5 + 0.25), 0, int(max_radius_px)).astype(np.int64)
     t = _lap(tm, "project", t)
-    ys_l, xs_l, zs_l, src_l = [], [], [], []
-    for r in np.unique(rad):
-        sel = np.nonzero(rad == r)[0]
-        offs = np.arange(-r, r + 1, dtype=np.int64)
-        dy, dx = np.meshgrid(offs, offs, indexing="ij")
-        dy = dy.reshape(-1)
-        dx = dx.reshape(-1)
-        ys_l.append((v[sel, None] + dy[None, :]).reshape(-1))
-        xs_l.append((u[sel, None] + dx[None, :]).reshape(-1))
-        zs_l.append(np.repeat(zc[sel], dy.size))
-        src_l.append(np.repeat(sel, dy.size))
-    ys = np.concatenate(ys_l)
-    xs = np.concatenate(xs_l)
-    zs = np.concatenate(zs_l)
-    src = np.concatenate(src_l)
-    t = _lap(tm, "expand", t)
-    keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
-    ys, xs, zs, src = ys[keep], xs[keep], zs[keep], src[keep]
-    t = _lap(tm, "clip", t)
-    order = np.lexsort((src, -zs))  # farthest first, nearest written last
-    ys, xs, zs, src = ys[order], xs[order], zs[order], src[order]
-    t = _lap(tm, "sort", t)
-    ci = idx[src]
-    out_rgb[ys, xs] = np.asarray(cols, np.uint8).reshape(-1, 3)[ci]
-    out_depth[ys, xs] = zs.astype(np.float32)
-    out_obs[ys, xs] = True
+    # rv-render-speed: same result as writing every splat entry in painter's order (farthest first, equal depth -> higher
+    # on-screen index last; the last write to a pixel wins), without the entry-sized arrays, bounds test and lexsort.
+    # The winner of a pixel is the covering point of highest painter rank, so rank the POINTS once and, per splat offset,
+    # scatter max(rank) into a canvas padded by the largest radius (centres are on screen: no bounds test). Points go in
+    # ascending rank, so a pixel hit twice within one offset (same centre) keeps the higher rank as the last write.
+    po = np.lexsort((np.arange(zc.size), -zc))  # on-screen point indices in painter order; rank of po[i] is i
+    rp = rad[po]
+    pad = int(rp.max())
+    wp = w + 2 * pad
+    cflat = (v[po] + pad) * wp + (u[po] + pad)
+    win = np.full((h + 2 * pad) * wp, -1, np.int64)
+    t = _lap(tm, "rank", t)
+    for m in range(pad + 1):  # ring m = offsets with max(|dy|, |dx|) == m, drawn by every point of radius >= m
+        sel = np.nonzero(rp >= m)[0] if m else np.arange(rp.size)
+        cf = cflat[sel]
+        ring = [(dy, dx) for dy in range(-m, m + 1) for dx in range(-m, m + 1) if max(abs(dy), abs(dx)) == m]
+        for dy, dx in ring:
+            f = cf + (dy * wp + dx)
+            win[f] = np.maximum(win[f], sel)
+    t = _lap(tm, "splat", t)
+    win = win.reshape(h + 2 * pad, wp)[pad:pad + h, pad:pad + w]
+    py, px = np.nonzero(win >= 0)
+    k = po[win[py, px]]  # winning point per covered pixel (index into the on-screen set)
+    ci = idx[k]
+    t = _lap(tm, "resolve", t)
+    out_rgb[py, px] = np.asarray(cols, np.uint8).reshape(-1, 3)[ci]
+    out_depth[py, px] = zc[k].astype(np.float32)
+    out_obs[py, px] = True
     if out_lab is not None:
-        out_lab[ys, xs] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
-    out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
+        out_lab[py, px] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
+    out_hgt[py, px] = p[ci, 2].astype(np.float32)
     _lap(tm, "write", t)
     return SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size), out_hgt)
 

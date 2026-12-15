@@ -48,6 +48,22 @@ def tri_from_pair(d: dict) -> np.ndarray:
     return np.asarray(d["valid"], np.uint8)
 
 
+def tri_from_masks(observed: np.ndarray, memory: np.ndarray | None = None, sky: np.ndarray | None = None) -> np.ndarray:
+    """Tri-state mask from boolean layer masks (the hook path, cf. hook.tri_from_masks on gvd/rv-diff-hook):
+    observed -> VALID, memory and sky -> MEMORY (both locked by the strict default), everything else UNKNOWN.
+    Pass sky: without it sky stays UNKNOWN and the model may repaint it. Same result as tri_from_pair on layer codes."""
+    observed = np.asarray(observed, bool)
+    tri = np.full(observed.shape, UNKNOWN, np.uint8)
+    for m in (memory, sky):
+        if m is not None:
+            m = np.asarray(m, bool)
+            if m.shape != observed.shape:
+                raise ValueError(f"mask shape {m.shape} != observed shape {observed.shape}")
+            tri[m] = MEMORY
+    tri[observed] = VALID
+    return tri
+
+
 def validate_pair(d: dict) -> dict:
     rv, valid, target = np.asarray(d["rv"]), np.asarray(d["valid"]), np.asarray(d["target"])
     if rv.ndim != 3 or rv.shape[2] != 3 or rv.dtype != np.uint8:

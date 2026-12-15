@@ -314,10 +314,35 @@ def warm_memory(P, clip, cam: str, row: int, ticks: int, road, dynamic, cache: d
     return mem, n_ing
 
 
-def export_pair(P, clip, row: int, cam: str, crop, size: int, *, memory_ticks: int = 0, gather_cache: dict | None = None):
-    """(packed fp16 arrays, info) for one pair: the conditioning of cam at row from every OTHER camera.
+def fuse_conditioning(clip, row: int, cam: str, crop, size: int, *, memory_ticks: int = 0, gather_cache: dict | None = None, P=None):
+    """PUBLIC: the fused multi-camera 3-D conditioning of one target camera view -> (depth, bev, info). The ONE fusion path (the export
+    script, export_pair() and #368's AC item 1 all call this; nothing else fuses).
 
-    memory_ticks = 0 (default): stateless, as before. memory_ticks = W > 0: opt-in memory fill from the W earlier ticks (see module doc)."""
+    Import:  from python.viz.rv_diff_cond import fuse_conditioning   (repo root on sys.path; scripts/ is added for rv_far_preview if P is None)
+
+    Inputs
+      clip          rv_far_preview.Clip of the recorded clip (its cams, poses, sem classes, tick times).
+      row           tick index into the clip (the pair's row); depth / BEV are as seen at that tick.
+      cam           target (held-out) camera id, e.g. "pillarL". Removed from the rig, and any read of its files raises HoldoutLeak.
+      crop, size    pair crop [y0, x0, h, w] in the target camera's full-resolution pixels, resampled to size x size.
+      memory_ticks  0 (default, OPT-IN off) = stateless: only the cameras at tick row (+ small ground-hole fills).
+                    W > 0 = also draw static remembered cells from the W earlier ticks (rows row-W .. row-1) through #369's
+                    rv_bev_densify.BevMemory (age <= 10 s, dynamic cells never; the target cam is never remembered).
+      gather_cache  optional caller-owned dict that only speeds up repeated calls over ascending rows (same output).
+      P             the rv_far_preview module (default: imported from scripts/).
+    Outputs
+      depth  float32 [size, size], METRES, PLANAR camera z (distance along the optical axis, NOT the ray length) of the nearest fused
+             point (camera points, ground fills, memory points; z-buffered with render_splats' footprint rule); 0 = no point.
+             Raw range (0.5, 200] up to far plane; pack() clips to {0} U [0.5, 200].
+      bev    float32 [size, size, 4] = [height m of the BEV cell top above the ego ground plane (NaN = unknown), r, g, b 0..255]; the
+             cell under each pixel's fused point, else under its ray's hit on the ego ground plane. pack() clips height to +-4 m.
+      info   dict: source_cams (sorted ids that contributed; never cam), n_points, n_fills, n_cells and, with memory_ticks > 0,
+             mem_ticks_ingested, px_cam / px_fill / px_mem / px_none (where each pixel's depth came from), mem_points, mem_voxels and the
+             M4 audit counters (all must be 0).
+    Use pack(depth, bev) for the fp16 cache arrays {depth, bev, geo}; geo_planes(depth, bev) gives the 7 conv_in planes.
+    Constants (DEPTH_MIN/MAX, BEV_HEIGHT_RANGE, DZ.BEV_CELL_M 0.2 m) are module-level."""
+    if P is None:
+        import rv_far_preview as P  # noqa: PLC0415 (scripts/ must be importable; the callers add it)
     i = int(row)
     tcam = crop_camera(clip.source_pose(cam), crop, size)
     road = P.road_classes(clip.sem)
@@ -336,4 +361,10 @@ def export_pair(P, clip, row: int, cam: str, crop, size: int, *, memory_ticks: i
                                          to_world=lambda q: clip.to_world(q, i), to_origin=lambda q: clip.to_origin(q, i),
                                          ground_ids=ground, dynamic_ids=dynamic, stats=st, memory=mem, t_now=t_now)
     st["source_cams"] = sorted(used)
+    return depth, bev, st
+
+
+def export_pair(P, clip, row: int, cam: str, crop, size: int, *, memory_ticks: int = 0, gather_cache: dict | None = None):
+    """(packed fp16 arrays {depth, bev, geo}, info) for one pair: pack(fuse_conditioning(...)); no fusion logic of its own."""
+    depth, bev, st = fuse_conditioning(clip, row, cam, crop, size, memory_ticks=memory_ticks, gather_cache=gather_cache, P=P)
     return pack(depth, bev), st

@@ -856,6 +856,51 @@ def check_coverage_script(tmp0: Path) -> None:
     print("C14 coverage script: median of 80 (>= 0.40 bar, edge exactly 0.40 passes, 79 pairs / median 0.30 miss), M2 identity, range, trace OK")
 
 
+def check_single_fusion_path(tmp0: Path) -> None:
+    """One fusion path: the exporter's npz arrays == pack(fuse_conditioning(...)) called directly (flag off and on), the exporter calls
+    fuse_conditioning once per pair and nothing else, and the public function works without a P argument."""
+    import rv_diff_cond_export as X
+    import rv_far_preview as P
+    from python.viz import rv_diff_cond as C
+
+    tmp = tmp0 / "single"
+    tmp.mkdir()
+    clip_dir = _synth_clip(tmp / "sc")
+    pairs, split, sha = _write_pairs(tmp, clip_dir)
+    src = (ROOT / "scripts" / "rv_diff_cond_export.py").read_text()
+    assert "conditioning_from_cloud" not in src and "densify" not in src and "zbuffer_depth" not in src, "the exporter must not fuse itself"
+    calls = []
+    real = C.fuse_conditioning
+
+    def counting(clip, row, cam, crop, size, **kw):
+        calls.append((int(row), cam, kw.get("memory_ticks")))
+        return real(clip, row, cam, crop, size, **kw)
+
+    C.fuse_conditioning = counting
+    try:
+        for name, extra, mt in (("off", [], 0), ("on", ["--memory-fill"], 12)):
+            calls.clear()
+            with contextlib.redirect_stdout(io.StringIO()):
+                X.main(["--pairs-dir", str(pairs), "--split", str(split), "--expected-split-sha", sha, "--clip", f"cA={clip_dir}",
+                        "--clip", f"cB={clip_dir}", "--out", str(tmp / name)] + extra)
+            assert sorted(calls) == sorted([(4, "pillarL", mt), (6, "pillarR", mt), (8, "pillarL", mt)]), calls
+            n_mem = 0
+            for f in sorted((tmp / name).glob("*/*.npz")):
+                z = np.load(f, allow_pickle=False)
+                m = json.loads(str(z["meta"]))
+                depth, bev, info = real(P.Clip(clip_dir), m["row"], m["cam"], m["crop"], m["size"], memory_ticks=mt)  # P omitted on purpose
+                assert depth.dtype == np.float32 and depth.shape == (64, 64) and bev.shape == (64, 64, 4) and bev.dtype == np.float32
+                direct = C.pack(depth, bev)
+                for k in ("depth", "bev", "geo"):
+                    assert z[k].tobytes() == direct[k].tobytes(), (name, f.name, k)
+                assert info["source_cams"] == m["source_cams"] and m["cam"] not in info["source_cams"]
+                n_mem += int(info.get("px_mem", 0) > 0)
+            assert (n_mem >= 2) == bool(mt), (name, n_mem)
+    finally:
+        C.fuse_conditioning = real
+    print("C15 one fusion path: exporter npz == pack(fuse_conditioning(...)) byte-for-byte, flag off and on; exporter calls it once per pair OK")
+
+
 def check_cli_memory(tmp0: Path) -> None:
     tmp = tmp0 / "climem"  # own pairs dir: check_cli leaves a misplaced pair in tmp / "pairs"
     tmp.mkdir()
@@ -916,6 +961,7 @@ def main() -> None:
         check_cli_memory(tmp)
         check_cli_cache_reuse(tmp)
         check_coverage_script(tmp)
+        check_single_fusion_path(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("test_rv_diff_cond: all checks passed")

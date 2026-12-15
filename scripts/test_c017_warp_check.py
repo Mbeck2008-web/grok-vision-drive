@@ -2,7 +2,9 @@
 """c017 W1 warp checker: NOT JUDGED (exit 3) until every gate holds; PASS/FAIL only on a real summary. Offline: synthetic clip dirs."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import math
 import subprocess
@@ -134,9 +136,6 @@ def main() -> int:
         orig = W.judge
         W.judge = lambda *a_, **k_: 1 // 0  # type: ignore[assignment]
         try:
-            import contextlib
-            import io
-
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 assert W.main([str(good)]) == 3
         finally:
@@ -166,6 +165,39 @@ def main() -> int:
         oldc = td / "oldc"; oldc.mkdir(); (oldc / "state.jsonl").write_text("\n".join(json.dumps(x) for x in old) + "\n", encoding="utf-8")
         r = clip15(oldc); assert r.returncode == 0 and "PASS" in r.stdout, (r.returncode, r.stdout)
         r = clip15(good); assert r.returncode == 1, (r.returncode, r.stdout)
+        # the live stamped-share row (GVD ruling 10:22 AM CT): >= 0.90 on a fresh stamped recording, otherwise NOT JUDGED (3) / FAIL (1)
+        import scripts.c017_stamp_share_check as S
+
+        def share_rows(n_usable, n=100):
+            rows = []
+            for i in range(n + 1):
+                cams = {"main": {"file": "m%d" % i, "sim_clock": "sim_state", "sim_est": 10.0 + 0.1 * i, "sim_unc_s": 0.01,
+                                 "sim_state_age_s": 0.0, "sim_render_age_s": 0.0, "sim_how": "read" if i - 1 < n_usable else "wide"}}
+                rows.append({"t": 1.0 + i, "segment": 0, "ego": {"sim_t": 10.0 + 0.1 * i, "pos": [0, i, 0], "dir": [0, 1, 0]}, "cams": cams})
+            rows[0]["cams"]["main"].update(sim_how="none", sim_est=None, sim_clock=None)  # the first tick never has a stamp: it is not counted
+            return rows
+
+        for usable, want in ((100, 0), (90, 0), (89, 1), (0, 1)):
+            clip = _clip(td / f"share{usable}", share_rows(usable))
+            code, why, info = S.judge(clip)
+            assert code == want, (usable, code, why, info)
+            r = subprocess.run([sys.executable, str(ROOT / "scripts" / "c017_stamp_share_check.py"), str(clip)], capture_output=True, text=True)
+            assert r.returncode == want and ("PASS" in r.stdout) == (want == 0), (usable, r.returncode, r.stdout)
+        assert S.judge(td / "missing_share")[0] == 3
+        assert S.judge(_clip(td / "share_nopin", share_rows(100), pin=False))[0] == 3
+        assert S.judge(_clip(td / "share_dirty", share_rows(100), dirty=True))[0] == 3
+        assert S.judge(_clip(td / "share_oldsha", share_rows(100), sha="0" * 40))[0] == 3
+        assert S.judge(_clip(td / "share_old015", old, pin=True))[0] == 3  # clip015 format: no stamps at all
+        assert S.judge(corrupt)[0] == 3 and S.judge(empty)[0] == 3
+        code, why, info = S.judge(_clip(td / "share_def", [dict(r_, cams={c: dict(m, sim_state_age_s=0.1, sim_render_age_s=0.1, sim_how="wide") for c, m in r_["cams"].items()}) for r_ in share_rows(0)]))
+        assert code == 1 and [0.1, 0.1] in info["declared_ages_state_render"], (code, info)  # defaults: a measured FAIL that names the declared ages
+        orig_j = S.judge
+        S.judge = lambda *a_, **k_: 1 // 0  # type: ignore[assignment]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                assert S.main([str(good)]) == 3
+        finally:
+            S.judge = orig_j
     print("OK test_c017_warp_check")
     return 0
 

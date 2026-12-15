@@ -205,3 +205,11 @@ The ruling names no seed list; fixed here, before any run: seeds 1,2,3,4,5,6,7,8
 2. Effect on the report-only stamped share (seeds 1-8, 40 polls): narrow P2s 0.60-0.82 per seed, narrow P2e 0.51-0.80 (before: 0.71-0.89 and 0.62-0.89). P1 stays 1.00, wide cases 0.00. The 0.90 floor is not an offline assertion (Amendment 4b); the live row is NOT JUDGED.
 3. Stub assumption stated: the stub's State and frames are fresh (ages 0); tests that use the recorder defaults (0.1, 0.1) show every stamp wide.
 4. B4 outcome: logs/c017/loaddiff_commit_s.log (60 flag-off runs, box load ~20): commit_s non-zero in 6/60 runs (so commit_s stays ignored, it varies with writer-thread timing); q_mb is 0.0 on all 60 ticks-files, so it is compared, not ignored; enc_s non-zero 23/60 and q varies in 60/60 (ignored, unchanged).
+
+---
+
+## Amendment 4d — 2026-12-15 10:4x AM CST (tooling for the NOT JUDGED live row; no bar changed, nothing measured on real data)
+
+Amendment 4b made the 0.90 stamped-share floor a live NOT JUDGED row. scripts/c017_stamp_share_check.py is that row: exit 3 until a fresh --sim-stamp on recording with a clean code pin exists (clip015, flag-off, empty, unreadable, internal
+error all 3); then 0 at >= 0.90, 1 below. The share is loader-resolved camera frames (rows after the first) / all camera frames. A real recording made with the recorder's default ages (0.1 s + 0.1 s, unproven) will have every stamp "wide": a measured
+FAIL that prints the declared ages, not a NOT JUDGED. Tests in scripts/test_c017_warp_check.py. Timestamp note: the Amendment 4b commit (95a2880) is stamped 10:21:26 by this box's clock while the GVD ruling it quotes is labelled 10:22 AM CT; the clocks of the two agents are not synchronised; the seeds were run after 4b (first run 10:23).

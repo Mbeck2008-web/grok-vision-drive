@@ -274,3 +274,19 @@ Plan:
   - probe n = 99: 3; n = 100: judged on merits (each of P-A, P-B, P-R).
 - "Over the ceiling": my reading is the conservative one: a recording whose OBSERVED local sim rate (consecutive ego anchors: d sim_t / d ego.sim_pc, both recorded) exceeds the declared sim_rate_max_s on any interval is NOT JUDGED (3) by both checkers, and nothing is clamped (the declared ceiling stays as recorded). Also 3 if the observed rate cannot be computed (ego.sim_pc missing / not finite on a stamped row, or no interval at all): fail closed. Sim time not advancing gives rate 0 (not over).
 - Nothing here changes the AC bars.
+
+---
+
+## Amendment 7 — 2026-12-15 (Skeptic static round 4 on 959a6ba, /workspace/shared-cache/handoffs/skeptic_findings_959a6ba.md; committed before any measurement for it)
+
+- N1: inner `import math` in collect_scene_lanes._main shadowed the module import; fixed in 3c8b334 (test runs the 4 CI collector tests).
+- N2 (in-interval sim-rate change, chord error): chosen conservative option = add a chord term to the declared bound:
+  sim_unc_s = k_unc * (max ego half-window + state_age + camera half-window + render_age) + chord, chord = sim_rate_max_s * (p1 - p0) when a ceiling is declared (0 when map_window is called without one, unit checks only).
+  Why it bounds: if the local sim rate stays within [0, ceiling] inside the anchor interval, s(pc) lies in [s0, s0 + ceiling*(pc-p0)] and in [s1 - ceiling*(p1-pc), s1], and the chord lies between s0 and s1, so |s - chord| <= ceiling * (p1 - p0). Interval <= MAX_STAMP_AGE_S = 1.0 s.
+  Consequence, stated in advance: with the 3.0 ceiling and tick gaps of 0.14-0.33 s the chord term alone is >= 0.4 s, so NO stamp can be resolved (unc <= 0.02) and the feature is inert even with probes. AC3 asserts resolved > 0, so AC3 will FAIL after this change; that assertion is NOT relaxed. Whether to keep the term, cap intervals instead, or withdraw the feature is a GVD decision (see N5). Reported, not hidden.
+  Test: Skeptic's hand case (anchors (0,0),(0.4,0.4), sim frozen 0.2 s then 2x, true sim at perf 0.3 = 0.2, chord 0.3, error 0.10 s) must have declared sim_unc_s >= 0.10.
+- N3 (loader ignores the age gate): loader-side refusal, fail closed. cam_sim_t returns None for a stamp that carries no probe reference (sim_probe_ref / sim_probe_sha256) — a recording made without --sim-probe-ref is never used as an exact stamp, whatever its ages. The loader cannot verify the probe file itself (no clip dir), so a stamp WITH a reference is used as before; the checkers verify the file. Offline stub tests that need the loader declare a probe reference (a named test assumption).
+- N4 (probe proves nothing a forger can't write; share row can exit 0): the stamped-share checker never exits 0 or 1 any more: after its gates it exits 3 with "share not re-derived by a critic". A share PASS needs a critic recompute from the raw frames, like W1. Probe raw samples: the schema is NOT changed here (needs a probe tool that does not exist yet); recorded as an open item for GVD.
+- N5 (feasibility / stop rule): PROPOSED for GVD, not adopted as a bar: if P-A max > 0.01 s or P-R > 1.2, withdraw or redesign --sim-stamp.
+- N6: observed rate over the declared ceiling -> 3 is implemented in 7eb7666.
+- N7: stale "GVD to ratify" comments updated to the 11:35 ruling.

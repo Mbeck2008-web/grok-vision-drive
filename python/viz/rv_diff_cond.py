@@ -214,7 +214,9 @@ def conditioning_from_cloud(pts, cols, foot, labels, source, cam: CameraPose, *,
         zm = zbuffer_depth(mem_o, np.asarray(res.mem_foot, np.float64), cam)
         # camera-first (prereg amend2 A2-D1): live camera / fill depth always wins; memory only fills pixels with none (a nearer stale
         # remembered point never overrides a live pixel)
-        dcf, scf = nearest_depth(zf, zc)  # fill first on an exact tie, as in the flag-off path
+        dcf, scf = nearest_depth(zf, zc)  # dcf = the nearer of fill and camera. On an exact tie the first layer (fill) is named in scf; that only
+        # decides the diagnostic counters px_fill / px_cam, the depth is the same either way. The flag-off path (above) is one combined
+        # z-buffer of camera + fill points with no attribution, so there is no tie order to match
         mem_only = (dcf == 0) & (zm > 0)
         depth = np.where(mem_only, zm, dcf).astype(np.float32)
         table = bev_table(res, cell_m)

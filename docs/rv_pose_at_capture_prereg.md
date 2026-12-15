@@ -169,3 +169,9 @@ Clip seed 7711025 and bootstrap seed 7711026. Disclosure, read from the code bef
 Precondition: uncorrected row-pose cross-camera warp > 0.50 for every lagged camera, else NOT JUDGED, exit 3. (a) recovery within the bar above, chained CI <= 0.04 s and containing the truth. (b) cross-camera warp <= 0.50 AND >= 30 % relative drop vs row poses, every lagged camera. (c) zero-lag control identity. Exit 0 iff all hold.
 ### 12.4 Procedure and failure rule
 Order: this commit is pushed first; then the code to pass seed / lags / bootstrap seed is added (defaults unchanged); then run5 is run ONCE. The result is reported exactly as it comes out. If run5 fails or is NOT JUDGED, the row FAILS: no re-tuning, no re-run, no new amendment.
+### 12.5 Result of run5 (recorded after the run; logs/rv_pose/synth/run5.log, run5.json)
+Order: prereg 12 committed eff8047 at 11:02:01 CST and pushed; plumbing 9da0f42 at 11:02:42 CST; run5 started 11:02:43 CST, ended 11:02:59 CST, exit 0. One run, no re-run.
+Recovery: narrow +0.057 -> 0.057 (err 0.000); wide +0.325 -> 0.32375 (err 0.00125); narrowB +0.067 -> 0.067 (err 0.000); bar 0.01425. All identified.
+Cross-camera warp row poses -> table: narrow 0.7705 -> 0.0122 (drop 98.4 %), wide 1.0579 -> 0.1109 (drop 89.5 %), narrowB 0.8780 -> 0.0123 (drop 98.6 %). Precondition holds for all three.
+Same-camera warp (report only) 0.1057 -> 0.1044. Control: max |lag| 0, ratio difference 0.
+Verdict: ALL CONDITIONS HOLD, exit 0.

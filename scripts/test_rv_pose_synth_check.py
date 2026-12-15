@@ -8,6 +8,8 @@ S2 each condition is falsifiable at judge level (wrong lag, 0.01 s off, wide cha
 S3 do-nothing tables are refused by the check itself: an all-zero table (CI covering each lag) and a row-pose table both exit 3 with the precondition holding and (a), (b) failing.
 S4 the clip015 report script refuses missing inputs with exit 2 (it needs gvd/rv-diff-temporal's checkout; it is report-only).
 S5 a scene whose uncorrected poses already pass (--speed 3) is NOT JUDGED: exit 3, "NOT JUDGED" printed, none of the verdict words.
+S6 known limit pinned (GVD ruling 11:02 AM CT, item 3): a large NEWER frame (wide lag -0.20 and -0.35 s) is NOT identified, the table says lag 0.0, and the
+   pose used for that camera is the row pose (fail-safe fallback), while the other cameras are still identified. This pins the limitation; it is not a pass.
 """
 from __future__ import annotations
 
@@ -163,6 +165,29 @@ def s4_report_refuses_missing() -> None:
     print("S4 OK")
 
 
+def s6_newer_frame_fail_safe() -> None:
+    import numpy as np
+    import rv_pose_synth as S
+    import rv_pose_synth_check as C
+    import rv_pose_table as T
+    import rv_far_preview as P
+    for lag in (-0.20, -0.35):
+        tmp = Path(tempfile.mkdtemp(prefix="rvpose_s6_"))
+        S.write_clip(tmp, {"narrow": -0.043, "wide": lag, "narrowB": -0.080}, 46)
+        clip = P.Clip(tmp)
+        table, _ = T.build_table(clip, None, C.CHAINS, scale=1, log=lambda *_: None)
+        w = table.cams["wide"]
+        assert not w.identified and w.lag_s == 0.0, (lag, w)  # not identified, and no (wrong) lag is claimed
+        assert table.lag_s("wide") == 0.0, (lag, table.lag_s("wide"))
+        cap = PT.CapturePoses(clip.rows, table)
+        for j in range(5, 40):
+            assert cap.how("wide", j) == "row", (lag, j, cap.how("wide", j))
+            (r1, p1), (r0, p0) = cap.pose("wide", j), cap._row_pose(j)
+            assert np.array_equal(r1, r0) and np.array_equal(p1, p0), (lag, j)  # row poses kept
+        assert table.cams["narrow"].identified and table.cams["narrowB"].identified, (lag, table.cams)  # the other cameras are unaffected
+    print("S6 OK: wide lag -0.20 / -0.35 s (newer frame) is not identified, lag 0.0, row poses kept (fail-safe)")
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("S1-S3, S5", "cv2 not installed")
@@ -170,6 +195,7 @@ def main() -> None:
         s1_s2()
         s3_null_tables_refused()
         s5_slow_scene_not_judged()
+        s6_newer_frame_fail_safe()
     s4_report_refuses_missing()
     print("test_rv_pose_synth_check: OK")
 

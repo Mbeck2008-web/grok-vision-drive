@@ -148,5 +148,15 @@ def hard_blend(out: np.ndarray, rv: np.ndarray, tri: np.ndarray, feather_px: int
     return out
 
 
+def keep_non_holes(out: np.ndarray, rv: np.ndarray, tri: np.ndarray) -> np.ndarray:
+    """strict default (CHANGE 7:52): every px that is not a true hole (VALID, MEMORY, and sky = MEMORY) = rv
+    bit-exact; only UNKNOWN px keep the model output. MEMORY counts as evidence (world memory), so it is
+    never repainted."""
+    out = np.array(out, dtype=np.float64, copy=True)
+    keep = np.asarray(tri) != UNKNOWN
+    out[keep] = rv[keep]
+    return out
+
+
 def to_uint8(x: np.ndarray) -> np.ndarray:
     return np.clip(np.rint(x), 0, 255).astype(np.uint8)

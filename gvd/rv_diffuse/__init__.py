@@ -11,14 +11,16 @@ Valid-mask convention (same as the RV state overlay): 0 UNKNOWN (hole / never dr
 only when the caller says so (binary_mask=True: 1 = valid, 0 = not valid); there is no
 auto-detection because a tri-state mask with no VALID pixels looks binary.
 
-Pixel rules of RVSmoother.smooth (default, strict=False):
+Pixel rules of RVSmoother.smooth. DEFAULT strict=True (guard fix 2026-12-15, Michael CHANGE 7:52): only true
+holes change. UNKNOWN px are the model's; VALID, MEMORY and sky (layer 4) px are copied from rv bit-exact.
+Legacy opt-in strict=False (the old default; smeared mostly-MEMORY frames, see the 2026-12-15 zero-shot):
   VALID   -> low-band locked: the output's masked mean over every 8x8 block equals rv's (exact up to
              uint8 rounding, <= LOWBAND_BOUND) and the sigma=LOWBAND_SIGMA masked Gaussian low band
              is pulled to rv's. High frequency (seams, hatch, flicker sparkle) is the model's to fix;
              geometry / colour (low band) is not.
   MEMORY  -> model output, free.
   UNKNOWN -> model output, free (init is an OpenCV inpaint of the hole, then the model refines).
-strict=True: VALID px are copied from rv bit-exact (hard blend); optional feather into MEMORY px only.
+consistency.hard_blend (VALID-only copy + feather into MEMORY) is kept as a helper; smooth no longer uses it.
 """
 UNKNOWN = 0
 MEMORY = 1

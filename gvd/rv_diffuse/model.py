@@ -13,8 +13,9 @@ Conditioning on (rv, valid):
     enable_condition() to [z_t | valid/2, z_rv] through a zero-initialised, trainable side conv
     (CondConvIn): zero-shot it is the plain model; the LoRA fine-tune learns to use rv + valid.
   * pixel rules after decoding (see gvd.rv_diffuse): VALID px keep rv's low band (exact 8x8 masked
-    block means; sigma=4 Gaussian band pulled to rv), MEMORY / UNKNOWN px are free. strict=True copies
-    VALID px from rv bit-exact instead.
+    block means; sigma=4 Gaussian band pulled to rv), MEMORY / UNKNOWN px are free. Default since the
+    2026-12-15 guard fix: strict=True copies every non-hole px (VALID, MEMORY, sky) from rv bit-exact, so only
+    true holes (UNKNOWN) change. strict=False = legacy low-band mode, opt-in only.
 
 Backbone interface (nn.Module): pad_multiple, alphas_cumprod (1-D), encode(x[-1,1]) -> z,
 decode(z) -> x[-1,1], predict_eps(z, t, cond=None) -> eps, lora_root() -> module for LoRA,
@@ -34,7 +35,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import VALID
-from .consistency import check_rv, hard_blend, prefill, project_lowband, to_uint8, tri_state
+from .consistency import check_rv, keep_non_holes, prefill, project_lowband, to_uint8, tri_state
 
 MAX_STEPS = 8
 LORA_TARGETS = ("to_q", "to_k", "to_v", "to_out.0")
@@ -369,7 +370,10 @@ class RVSmoother(nn.Module):
         return ((img.permute(1, 2, 0).cpu().double().numpy() + 1.0) * 127.5)
 
     def smooth(self, rv: np.ndarray, valid: np.ndarray, steps: int = 1, *, binary_mask: bool = False,
-               strict: bool = False, feather_px: int = 0, seed: int | None = None) -> np.ndarray:
+               strict: bool = True, feather_px: int = 0, seed: int | None = None) -> np.ndarray:
+        """strict=True (default): only UNKNOWN (true hole) px may differ from rv; VALID, MEMORY and sky are copied
+        bit-exact. feather_px is legacy (it fed MEMORY px): with only holes editable it has no effect.
+        strict=False: legacy low-band mode (VALID low band locked, MEMORY / UNKNOWN free)."""
         rv = check_rv(rv)
         tri = tri_state(valid, rv.shape[:2], binary_mask)
         was = self.training
@@ -379,7 +383,7 @@ class RVSmoother(nn.Module):
         finally:
             self.train(was)
         if strict:
-            out = hard_blend(out, rv, tri, feather_px)
+            out = keep_non_holes(out, rv, tri)
         else:
             out = project_lowband(out, rv, tri == VALID)
         return to_uint8(out)

@@ -132,7 +132,8 @@ def test_hard_blend_strict() -> None:
         assert np.array_equal(o[tri == VALID], rv[tri == VALID].astype(np.float64))
         assert np.array_equal(o[tri == UNKNOWN], model[tri == UNKNOWN])        # never pulled to junk rv
     o0 = hard_blend(model, rv, tri, 0)
-    assert np.array_equal(o0[tri == MEMORY], model[tri == MEMORY])
+    # MEMORY is evidence: copied bit-exact like VALID (Skeptic finding 4; was: MEMORY left as model output)
+    assert np.array_equal(o0[tri == MEMORY], rv[tri == MEMORY].astype(np.float64))
 
 
 def test_npz_loader_fixture() -> None:

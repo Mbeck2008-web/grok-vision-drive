@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Held-out-view renderer + GT extractor for the rv-smear scorer (scripts/rv_smear_score.py). Offline CPU only.
+"""Held-out-view renderer + GT / frozen-mask extractor for the rv-smear scorer (scripts/rv_smear_score.py). Offline CPU only.
 
-  extract-gt --clip CLIP --cam pillarL --out GTDIR
-  render     --clip CLIP --cam pillarL --out DIR [--worktree WT] [--preview-args="--far-at-cap --splat-px 4"] [--ticks 15,50] [--warmup 12]
-             [--freeze FROZENDIR]   (baseline only: also writes the frozen pixel set S = GT-valid AND layer-1 observed; refuses to overwrite)
+  extract-gt --clip CLIP --out GTDIR --frozen FROZENDIR
+        GT rgb of every preregistered (cam, tick), times.json, and the GT-valid masks G (kind "G") into FROZENDIR (never overwritten).
+  render     --clip CLIP --cam pillarL|main --path layer1|far --out DIR [--worktree WT] [--preview-args="--smear-cap-px 5"] [--ticks 15,50]
+             [--freeze FROZENDIR]   (baseline renderer only: also writes the baseline layer-1 observed masks, kind "BO_<path>"; never overwritten)
 
-render drives scripts/rv_far_preview.py from WT (default: this checkout = the baseline) so a candidate branch is scored by its OWN renderer: one fresh
-memory per tick, warmed with the --warmup earlier ticks, the held-out camera skipped at gather time, the render made from the held-out camera's own pose
-and resolution with the full layer stack but NO ribbon / HUD / ego mesh. Per tick it writes t<tick>_rgb.png, _drawn.png (any layer) and _obs.png (layer 1).
-Prereg: docs/specs/rv_smear_score/prereg.md. Candidate flags are passed through --preview-args to rv_far_preview.parse_args exactly as on its CLI; flags the
-baseline parser does not know are listed in render_meta.json "new_args" and, if the renderer module defines apply_args(clip, args), it is called.
+Two render paths, both from the held-out camera's OWN pose and resolution, the held-out camera skipped at gather time, no ribbon / HUD / ego mesh:
+  layer1  Breaker's prereg s2 / amend1: bev_densify ON, BEV memory warmed with the 3 earlier ticks, layer 1 only (no retexture / hole fill / memory
+          layer / sky / shadow). The candidate flags (--smear-cap-px, --smear-edge) are applied by the renderer's own render_tick.
+  far     the --far-at-cap preview path (Michael's t160 still, rv_far_depth.render_gap_rects), flags otherwise default, full layer stack (retex,
+          memory 12-tick warm-up, sky, shadow), bev_densify off. Layer 1 of that render = what render_far observed.
+Per tick: t<tick>_rgb.png, _drawn.png (any layer), _obs.png (layer 1). The scorer blackens every non-observed px for the primary metrics.
+A candidate is rendered by ITS OWN renderer: --worktree points at a checkout of the candidate branch (this script only drives it).
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ import argparse
 import importlib.util
 import json
 import os
+import resource
 import shlex
 import subprocess
 import sys
@@ -25,7 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-BASELINE_SHA = "62363f0"
+BASELINE_SHA = "7b5dc35"
 EXIT_OK, EXIT_ARGS, EXIT_NOT_JUDGED = 0, 2, 3
 
 
@@ -42,8 +46,12 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 BASE_ARGS = ["--start", "0", "--out", "/dev/null"]
-# rv_far_preview.parse_args destinations at the baseline 62363f0; anything else a candidate adds is reported in render_meta.json "new_args"
-BASELINE_DESTS = frozenset(['bev_densify', 'clip', 'far_at_cap', 'fps', 'frames', 'height', 'held_out', 'legacy', 'mask', 'memory_warmup', 'no_memory', 'no_retex', 'no_shadow', 'no_sky', 'out', 'point_budget', 'ribbon', 'ribbon_check', 'splat_px', 'start', 'stills', 'stride', 'target_fps', 'width'])
+# rv_far_preview.parse_args destinations at the baseline; anything else a candidate adds is reported in render_meta.json "new_args"
+BASELINE_DESTS = frozenset(['bev_densify', 'clip', 'far_at_cap', 'fps', 'frames', 'height', 'held_out', 'legacy', 'mask', 'memory_warmup', 'no_memory',
+                            'no_retex', 'no_shadow', 'no_sky', 'out', 'point_budget', 'ribbon', 'ribbon_check', 'splat_px', 'start', 'stills', 'stride',
+                            'target_fps', 'width'])
+PRESETS = {"layer1": {"far_at_cap": False, "bev_densify": True, "layers": False, "warmup": 3},
+           "far": {"far_at_cap": True, "bev_densify": False, "layers": True, "warmup": 12}}
 
 
 def load_preview(worktree: Path):
@@ -59,29 +67,51 @@ def git_head(wt: Path) -> str:
     return subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
 
-def gt_frame(P, clip, cam: str, tick: int):
+def gt_valid(P, clip, cam: str, tick: int):
+    """(GT rgb, G): recorded depth finite, 0.5 m <= d <= the camera's far cap, sem != SKY, not ego body (Breaker prereg s3)."""
     F = P.F
     rgb = cv2.cvtColor(cv2.imread(str(clip.frame_file(cam, tick)), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
     dcm = cv2.imread(str(clip.frame_file(cam, tick, "_depth")), cv2.IMREAD_UNCHANGED)
     sem = cv2.imread(str(clip.frame_file(cam, tick, "_sem")), cv2.IMREAD_UNCHANGED)
     if rgb is None or dcm is None or sem is None:
         raise FileNotFoundError(f"GT files missing for {cam} tick {tick}")
-    depth = F.recorded_depth_to_m(dcm, clip.cams[cam]["far_m"])
-    valid = np.isfinite(depth) & (depth > 0) & (sem != clip.sem.get("SKY", -999))
-    return rgb, valid
+    far = float(clip.cams[cam]["far_m"])
+    depth = F.recorded_depth_to_m(dcm, far)
+    ok = np.isfinite(depth) & (depth >= 0.5) & (depth <= far) & (sem != clip.sem.get("SKY", -999))
+    G = ok.copy()
+    if ok.any():
+        view = F.SourceFrame(cam=clip.source_pose(cam), rgb=np.zeros(depth.shape + (3,), np.uint8), depth_m=np.where(ok, depth, np.nan).astype(np.float32),
+                             keep_mask=ok, stride=1)
+        pts, _c, _f = F.unproject_unbounded(view)
+        ys, xs = np.nonzero(ok)  # unproject walks the valid px in row-major order
+        if len(ys) != pts.shape[0]:
+            raise RuntimeError("unproject_unbounded returned a different point count than the valid-pixel count")
+        G[ys, xs] = F.outside_ego_body(pts)
+    return rgb, G
 
 
 def cmd_extract_gt(a) -> int:
     P = load_preview(ROOT)
     clip = P.Clip(Path(a.clip))
-    ticks = C.FRAMES[a.cam]
-    d = Path(a.out) / a.cam
-    d.mkdir(parents=True, exist_ok=True)
-    for t in ticks:
-        rgb, valid = gt_frame(P, clip, a.cam, t)
-        cv2.imwrite(str(d / f"t{t:06d}_rgb.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-        cv2.imwrite(str(d / f"t{t:06d}_valid.png"), np.where(valid, 255, 0).astype(np.uint8))
-    print(f"wrote GT for {a.cam}: {len(ticks)} ticks -> {d}")
+    mp = Path(a.frozen) / "frozen_manifest.json"
+    if mp.exists() and "G" in json.loads(mp.read_text()):
+        print(f"error: GT-valid masks already exist in {a.frozen}: they are never overwritten", file=sys.stderr)
+        return EXIT_ARGS
+    times, masks = {}, {}
+    for cam, ticks in C.FRAMES.items():
+        d = Path(a.out) / cam
+        d.mkdir(parents=True, exist_ok=True)
+        for t in ticks:
+            if t not in clip.avail[cam]:
+                print(f"error: {cam} has no recorded frame at tick {t}", file=sys.stderr)
+                return EXIT_NOT_JUDGED
+            rgb, G = gt_valid(P, clip, cam, t)
+            cv2.imwrite(str(d / f"t{t:06d}_rgb.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            masks[(cam, t)] = G
+            times[str(t)] = float(clip.t[t])
+    (Path(a.out) / "times.json").write_text(json.dumps(times, indent=1, sort_keys=True) + "\n")
+    C.save_frozen(a.frozen, masks, kind="G")
+    print(f"wrote GT rgb + times + {len(masks)} GT-valid masks")
     return EXIT_OK
 
 
@@ -89,14 +119,14 @@ def memo_gather(P, keep: int = 14):
     """Warm-up gathers of overlapping windows are identical (same clip, same held-out): cache the cloud per tick. Results are unchanged."""
     orig, store = P.gather, {}
 
-    def wrapped(clip, i, mask_mode, road, stride=None, budget=None, cache=None, sky_out=None, stats=None, nbr_out=None):
-        if cache is not None or sky_out is not None or stats is not None or nbr_out is not None:
-            return orig(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=stats, nbr_out=nbr_out)
-        key = (i, clip.held_out, mask_mode, stride, budget)
+    def wrapped(clip, i, mask_mode, road, **kw):
+        if any(kw.get(k) is not None for k in ("cache", "sky_out", "stats", "nbr_out", "edge_out")):
+            return orig(clip, i, mask_mode, road, **kw)
+        key = (i, clip.held_out, mask_mode, kw.get("stride"), kw.get("budget"))
         if key not in store:
             if len(store) >= keep:
                 store.pop(next(iter(store)))
-            store[key] = orig(clip, i, mask_mode, road, stride=stride, budget=budget)
+            store[key] = orig(clip, i, mask_mode, road, **kw)
         return store[key]
 
     P.gather = wrapped
@@ -105,11 +135,18 @@ def memo_gather(P, keep: int = 14):
 def cmd_render(a) -> int:
     wt = Path(a.worktree or ROOT).resolve()
     P = load_preview(wt)
+    pre = PRESETS[a.path]
     try:
         extra = shlex.split(a.preview_args or "")
         args = P.parse_args(["--clip", a.clip, *BASE_ARGS, "--held-out", a.cam, *extra])
     except SystemExit:
         print("error: --preview-args rejected by rv_far_preview.parse_args", file=sys.stderr)
+        return EXIT_ARGS
+    if args.far_at_cap != pre["far_at_cap"] and args.far_at_cap:
+        print(f"error: --far-at-cap belongs to --path far (path {a.path} was asked)", file=sys.stderr)
+        return EXIT_ARGS
+    if args.splat_px is not None and not pre["far_at_cap"]:
+        print("error: --splat-px applies to --path far only", file=sys.stderr)
         return EXIT_ARGS
     if a.freeze:
         diff = subprocess.run(["git", "-C", str(wt), "diff", "--quiet", BASELINE_SHA, "--", "scripts/rv_far_preview.py", "python", ":(exclude)python/viz/rv_smear_score.py"])
@@ -117,46 +154,52 @@ def cmd_render(a) -> int:
             print(f"error: --freeze only on the baseline renderer ({BASELINE_SHA}, no --preview-args)", file=sys.stderr)
             return EXIT_ARGS
         mp = Path(a.freeze) / "frozen_manifest.json"
-        if mp.exists() and a.cam in json.loads(mp.read_text()):
-            print(f"error: frozen set for {a.cam} already exists in {a.freeze}: it is never overwritten", file=sys.stderr)
+        if mp.exists() and a.cam in json.loads(mp.read_text()).get("BO_" + a.path, {}):
+            print(f"error: BO_{a.path} for {a.cam} already exists in {a.freeze}: never overwritten", file=sys.stderr)
             return EXIT_ARGS
     ticks = [int(t) for t in a.ticks.split(",")] if a.ticks else list(C.FRAMES[a.cam])
     if not a.ticks:
         C.check_ticks(a.cam, ticks)
+    warmup = pre["warmup"] if a.warmup is None else a.warmup
     F = P.F
     P.hud = lambda *x, **k: None  # no text overlay in a scored image
     F.composite_ribbon = lambda *x, **k: None  # no ribbon either
     if not a.no_memo:
         memo_gather(P)
-    clip = P.Clip(Path(a.clip), far_at_cap=args.far_at_cap)
-    if args.splat_px is not None and not args.far_at_cap:
-        print("error: --splat-px needs --far-at-cap", file=sys.stderr)
-        return EXIT_ARGS
-    clip.splat_px = P.splat_px_from_args(args)
-    clip.bev_densify = bool(args.bev_densify)
+    clip = P.Clip(Path(a.clip), far_at_cap=pre["far_at_cap"])
+    clip.splat_px = P.splat_px_from_args(args) if hasattr(P, "splat_px_from_args") else None
+    clip.bev_densify = bool(pre["bev_densify"] or args.bev_densify)
     clip.held_out = a.cam
+    for name in ("smear_cap_px", "smear_edge"):  # candidate flags: the renderer's own render_tick reads them off the Clip
+        if hasattr(args, name):
+            setattr(clip, name, getattr(args, name))
     if hasattr(P, "apply_args"):
         P.apply_args(clip, args)
     new_args = sorted(set(vars(args)) - BASELINE_DESTS)
     if new_args:
-        print(f"note: flags unknown to the baseline parser: {new_args} (applied only if the renderer reads them from the Clip / apply_args)", file=sys.stderr)
+        print(f"note: flags unknown to the baseline parser: {new_args} (set on the Clip when named smear_*; else only via apply_args)", file=sys.stderr)
     road = P.road_classes(clip.sem)
     chase = clip.source_pose(a.cam)
     out = Path(a.out)
     (out / a.cam).mkdir(parents=True, exist_ok=True)
-    frozen = {}
-    render_s, per = {}, {}
+    obs_masks, render_s, per = {}, {}, {}
     load_start = os.getloadavg()[0]
     for t in ticks:
         if t not in clip.avail[a.cam]:
             print(f"error: held-out camera {a.cam} has no frame at tick {t}", file=sys.stderr)
             return EXIT_NOT_JUDGED
         clip.bev_memory = None
-        enh = P.make_enhance(clip, retex=not args.no_retex, memory=not args.no_memory, sky=not args.no_sky, shadow=not args.no_shadow)
-        if enh.memory is not None:
-            P.warm_memory(clip, enh, t - a.warmup, a.warmup, args.mask, road)
+        enh = P.make_enhance(clip, retex=pre["layers"], memory=pre["layers"], sky=pre["layers"], shadow=pre["layers"])
+        if a.path == "far" and (args.no_retex or args.no_memory or args.no_sky or args.no_shadow):
+            enh = P.make_enhance(clip, retex=not args.no_retex, memory=not args.no_memory, sky=not args.no_sky, shadow=not args.no_shadow)
+        if enh.memory is not None or clip.bev_densify:
+            P.warm_memory(clip, enh, t - warmup, warmup, args.mask, road)
         t0 = time.time()
-        img, m = P.render_tick(clip, t, chase, None, args.mask, road, args.ribbon, 1.0, enh=enh)
+        try:
+            img, m = P.render_tick(clip, t, chase, None, args.mask, road, args.ribbon, 1.0, enh=enh)
+        except ValueError as e:  # e.g. a candidate renderer refusing a flag on the far path
+            print(f"error: renderer refused: {e}", file=sys.stderr)
+            return EXIT_ARGS
         render_s[str(t)] = round(time.time() - t0, 3)
         layers = getattr(enh, "last", None) or {}
         obs = np.asarray(layers["observed"], bool)
@@ -164,22 +207,21 @@ def cmd_render(a) -> int:
         for v in layers.values():
             if isinstance(v, np.ndarray) and v.dtype == bool and v.shape == obs.shape:
                 drawn |= v
-        _rgb, valid = gt_frame(P, clip, a.cam, t)
         base = out / a.cam / f"t{t:06d}"
         cv2.imwrite(f"{base}_rgb.png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
         cv2.imwrite(f"{base}_drawn.png", np.where(drawn, 255, 0).astype(np.uint8))
         cv2.imwrite(f"{base}_obs.png", np.where(obs, 255, 0).astype(np.uint8))
-        frozen[(a.cam, t)] = C.frozen_set(valid, obs)
-        per[str(t)] = {"obs_px": int(obs.sum()), "drawn_px": int(drawn.sum()), "valid_px": int(valid.sum()), "S_px": int(frozen[(a.cam, t)].sum()),
-                       "points": m.get("points"), "peak_rss_mb": m.get("peak_rss_mb")}
-        print(json.dumps({"tick": t, "render_s": render_s[str(t)], **per[str(t)]}), flush=True)
-    meta = {"cam": a.cam, "ticks": ticks, "clip": str(a.clip), "head": git_head(wt), "worktree": str(wt), "baseline_sha": BASELINE_SHA,
-            "flags": extra, "new_args": new_args, "warmup": a.warmup, "render_s": render_s, "load_start": round(load_start, 2), "load_end": round(os.getloadavg()[0], 2),
-            "per_tick": per, "memo_gather": not a.no_memo, "peak_rss_mb": round(__import__("resource").getrusage(__import__("resource").RUSAGE_SELF).ru_maxrss / 1024.0, 1)}
+        obs_masks[(a.cam, t)] = obs
+        per[str(t)] = {"obs_px": int(obs.sum()), "drawn_px": int(drawn.sum()), "points": m.get("points"), "peak_rss_mb": m.get("peak_rss_mb"),
+                       "smear": m.get("smear")}
+        print(json.dumps({"tick": t, "render_s": render_s[str(t)], **{k: v for k, v in per[str(t)].items() if k != "smear"}}), flush=True)
+    meta = {"cam": a.cam, "path": a.path, "ticks": ticks, "clip": str(a.clip), "head": git_head(wt), "worktree": str(wt), "baseline_sha": BASELINE_SHA,
+            "flags": extra, "new_args": new_args, "warmup": warmup, "render_s": render_s, "load_start": round(load_start, 2), "load_end": round(os.getloadavg()[0], 2),
+            "per_tick": per, "memo_gather": not a.no_memo, "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)}
     (out / "render_meta.json").write_text(json.dumps(meta, indent=1, sort_keys=True) + "\n")
     if a.freeze:
-        C.save_frozen(a.freeze, frozen)
-        print(f"froze {len(frozen)} masks -> {a.freeze}")
+        C.save_frozen(a.freeze, obs_masks, kind="BO_" + a.path)
+        print(f"froze {len(obs_masks)} baseline-observed masks (BO_{a.path}) -> {a.freeze}")
     return EXIT_OK
 
 
@@ -188,16 +230,17 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("extract-gt")
     g.add_argument("--clip", required=True)
-    g.add_argument("--cam", required=True, choices=sorted(C.FRAMES))
     g.add_argument("--out", required=True)
+    g.add_argument("--frozen", required=True)
     r = sub.add_parser("render")
     r.add_argument("--clip", required=True)
     r.add_argument("--cam", required=True, choices=sorted(C.FRAMES))
+    r.add_argument("--path", required=True, choices=sorted(PRESETS))
     r.add_argument("--out", required=True)
-    r.add_argument("--worktree", default=None, help="checkout whose scripts/rv_far_preview.py renders (default: this one = baseline)")
-    r.add_argument("--preview-args", default="", help="flags passed to rv_far_preview.parse_args, e.g. --preview-args='--far-at-cap --splat-px 4' (use the = form: the value starts with --)")
+    r.add_argument("--worktree", default=None, help="checkout whose scripts/rv_far_preview.py renders (default: this one)")
+    r.add_argument("--preview-args", default="", help="flags for rv_far_preview.parse_args; use the = form: --preview-args='--smear-cap-px 5'")
     r.add_argument("--ticks", default=None, help="comma list (smoke tests only; not the preregistered list)")
-    r.add_argument("--warmup", type=int, default=12)
+    r.add_argument("--warmup", type=int, default=None, help="memory warm-up ticks (default: 3 for layer1, 12 for far)")
     r.add_argument("--freeze", default=None)
     r.add_argument("--no-memo", action="store_true", help="disable the warm-up gather cache (identical output, slower)")
     try:

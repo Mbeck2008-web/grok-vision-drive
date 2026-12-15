@@ -10,10 +10,9 @@ S3 SSIM: 1.0 on identical, symmetric, low on unrelated noise.
 S4 black fill: an S pixel the candidate left undrawn is scored black (worse than drawn, = scoring an explicit black pixel); pixels outside S
    (drawn or not, any colour) never change a metric.
 S5 dropping hard (edge) pixels costs: dropping the edge pixels of S scores worse than keeping them.
-S6 frozen set: built only from (GT-valid, baseline layer-1); invariant to the candidate; sha256-verified on load (tamper => error).
-S7 bootstrap: deterministic with the seed, differs with another seed, B=2000, constant data => zero-width CI, paired CI of identical = [0,0].
-S8 eligibility / winner rule from the 11:18 amendment: 19% vs 21% edge improvement, CI-excludes-0, SSIM lower bound -0.01, hole +1 pt,
-   latency quiet / loaded, tie rule A' < B < B+A' < C.
+S6 scored sets (GATED = GT-valid only, REPORTED = GT-valid x baseline-observed); frozen masks sha256-verified on load.
+S7 paired circular moving-block bootstrap (3.0 s blocks, B=2000, seed 20261215): block length, wrap, determinism, ratio-of-sums, zero-width CI.
+S8 eligibility / winner rule (11:18 amendment + Breaker prereg s6) on pooled sums, NOT JUDGED below 10 blocks / 15 pillarL / 35 main frames.
 S9 frame list: prereg lists (pillarL 17, main 42, all multiples of 5) and refusal of a different tick list.
 S10 edge cases: empty S (NOT JUDGED), shape mismatch, no-drawn render, all-black render, single-pixel S.
 S11 CLI: exit 0 judged / 2 bad args or sha mismatch or wrong ticks / 3 NOT JUDGED; byte-identical output on a rerun; main row cannot win.
@@ -155,29 +154,34 @@ def main() -> None:
     cull = C.frame_metrics(edgy, dropped, dropped, edgy, FULL, Sfull)
     assert cull["ssim"] < keep["ssim"] and cull["edge"] > keep["edge"], (cull, keep)
 
-    # S6 -----------------------------------------------------------------------------------------------------------
+    # S6 ----------------------------------------------------------------------------------------------------------
+    # scored sets: GATED row = every GT-valid px (empty = black); REPORTED row = GT-valid AND baseline-observed (GVD ruling 12:31). No candidate input.
+    import inspect
     v = np.zeros((H, W), bool)
     v[4:30, 4:30] = True
     o = np.zeros((H, W), bool)
     o[10:40, 10:40] = True
-    Sf = C.frozen_set(v, o)
-    assert Sf.dtype == bool and (Sf == (v & o)).all() and Sf.sum() == 20 * 20
-    import inspect
-    assert list(inspect.signature(C.frozen_set).parameters) == ["gt_valid", "baseline_observed"], "S may depend on GT + baseline only"
+    assert (C.scored_set(v, o, C.ROW_GATED) == v).all() and C.scored_set(v, o, C.ROW_GATED).sum() == 26 * 26
+    rep = C.scored_set(v, o, C.ROW_REPORTED)
+    assert (rep == (v & o)).all() and rep.sum() == 20 * 20
+    assert list(inspect.signature(C.scored_set).parameters) == ["gt_valid", "baseline_observed", "row"], "a set may depend on GT + baseline only"
+    assert C.ROWS == ("gt_valid", "gt_valid_x_baseline_observed")
+    try:
+        C.scored_set(v, o, "candidate_observed")
+        raise AssertionError("unknown row accepted")
+    except ValueError:
+        pass
     tmp = Path(tempfile.mkdtemp(prefix="smear_t_"))
     try:
         fr = tmp / "frozen"
-        C.save_frozen(fr, {("pillarL", 15): Sf, ("pillarL", 50): ~Sf})
+        C.save_frozen(fr, {("pillarL", 15): v, ("pillarL", 50): ~v})
+        C.save_frozen(fr, {("pillarL", 15): o}, kind="BO_layer1")
         loaded = C.load_frozen(fr, "pillarL", [15, 50])
-        assert (loaded[15] == Sf).all() and (loaded[50] == ~Sf).all()
+        assert (loaded[15] == v).all() and (loaded[50] == ~v).all()
+        assert (C.load_frozen(fr, "pillarL", [15], kind="BO_layer1")[15] == o).all()  # kinds do not mix
         man = json.loads((fr / "frozen_manifest.json").read_text())
-        assert man["pillarL"]["15"]["px"] == 400
-        # score two very different candidates against the SAME loaded set: S never moves
-        for cand in (np.zeros((H, W, 3), np.uint8), gt):
-            again = C.load_frozen(fr, "pillarL", [15, 50])
-            assert (again[15] == Sf).all()
-        # tamper: flip one pixel of a mask file -> sha mismatch -> error
-        p = fr / "pillarL_t000015.png"
+        assert man["G"]["pillarL"]["15"]["px"] == 676 and man["BO_layer1"]["pillarL"]["15"]["px"] == 900
+        p = fr / "G_pillarL_t000015.png"
         a = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
         a[0, 0] = 255 - a[0, 0]
         cv2.imwrite(str(p), a)
@@ -186,86 +190,123 @@ def main() -> None:
             raise AssertionError("tampered mask accepted")
         except C.FrozenSetError:
             pass
+        for bad in ([15, 51],):
+            try:
+                C.load_frozen(fr, "pillarL", bad)
+                raise AssertionError("missing tick accepted")
+            except C.FrozenSetError:
+                pass
         try:
-            C.load_frozen(fr, "pillarL", [15, 51])
-            raise AssertionError("missing tick accepted")
+            C.load_frozen(fr, "main", [15])
+            raise AssertionError("missing cam accepted")
         except C.FrozenSetError:
             pass
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # S7 -----------------------------------------------------------------------------------------------------------
-    assert C.BOOT_B == 2000 and C.BOOT_SEED == 20261215
-    x = np.array([0.2, 0.5, 0.1, 0.9, 0.4, 0.3, 0.7])
-    a1, a2 = C.bootstrap_ci(x), C.bootstrap_ci(x)
-    assert a1 == a2
-    xl = np.random.default_rng(3).normal(0, 1, 40)  # 7 discrete values can give coincident percentiles; 40 continuous values cannot
-    assert C.bootstrap_ci(xl, seed=7) != C.bootstrap_ci(xl) and not (C.boot_indices(7, seed=7) == C.boot_indices(7)).all()
-    lo, hi = a1["ci"]
-    assert lo <= a1["mean"] <= hi and abs(a1["mean"] - x.mean()) < 1e-15
-    assert C.bootstrap_ci(np.full(9, 0.25))["ci"] == (0.25, 0.25)
-    pd = C.paired_ci(x, x)  # identical series: delta 0 in every resample
-    assert pd["mean"] == 0.0 and pd["ci"] == (0.0, 0.0)
-    idx1, idx2 = C.boot_indices(7), C.boot_indices(7)
-    assert idx1.shape == (2000, 7) and (idx1 == idx2).all() and idx1.min() >= 0 and idx1.max() < 7
-    # relative improvement: 1 - cand/base, resampled together (same frames)
-    base = np.array([10.0, 10.0, 10.0, 10.0, 10.0])
-    cand = np.array([5.0, 5.0, 5.0, 5.0, 5.0])
-    ri = C.rel_improvement_ci(base, cand)
-    assert ri["mean"] == 0.5 and ri["ci"] == (0.5, 0.5)
+    # S7 ----------------------------------------------------------------------------------------------------------
+    # paired circular moving-block bootstrap, 3.0 s blocks, B = 2000, seed 20261215 (Breaker prereg s5)
+    assert C.BOOT_B == 2000 and C.BOOT_SEED == 20261215 and C.BLOCK_S == 3.0
+    times = 100.0 + 1.015 * np.arange(42)
+    assert C.slot_block_len(times) == 3 and C.slot_block_len(0.2 * np.arange(40)) == 15  # round(3 / 1.015) = 3, round(3 / 0.2) = 15
+    assert C.slot_block_len([5.0]) == 1 and C.slot_block_len([5.0, 5.0]) == 1 and C.slot_block_len([]) == 1
+    assert C.effective_blocks(42, 3) == 14 and C.effective_blocks(17, 2) == 8 and C.effective_blocks(0, 3) == 0 and C.effective_blocks(2, 5) == 1
+    idx = C.block_indices(42, 3)
+    assert idx.shape == (2000, 42) and idx.min() >= 0 and idx.max() < 42
+    inblock = np.arange(41) % 3 != 2  # positions 0,1 of each 3-slot block continue the block, position 2 starts the next
+    assert (((idx[:, 1:] - idx[:, :-1]) % 42)[:, inblock] == 1).all()  # circular runs of consecutive slots
+    assert ((idx[:, :-1] == 41) & (idx[:, 1:] == 0))[:, inblock].any()  # a block that runs past the end wraps to slot 0
+    assert (idx == C.block_indices(42, 3)).all() and not (idx == C.block_indices(42, 3, seed=7)).all()
+    assert C.block_indices(10, 4, B=5).shape == (5, 10)  # ceil(10 / 4) = 3 blocks trimmed to n
+    assert not (((C.block_indices(42, 1)[:, 1:] - C.block_indices(42, 1)[:, :-1]) % 42) == 1).all()  # L = 1 is iid
+    plan = C.make_plan(times)
+    assert plan["L"] == 3 and plan["eff_blocks"] == 14 and plan["n_slots"] == 42 and plan["idx"].shape == (2000, 42) and abs(plan["median_dt_s"] - 1.015) < 1e-9
+    # ratio of sums, NOT mean of per-frame means: (200 + 300) / (100 + 300) = 1.25 (per-frame means would average to 1.5)
+    assert C._point_ratio(np.array([200.0, 300.0]), np.array([100.0, 300.0])) == 1.25 and C._point_ratio([1.0], [0.0]) is None
 
-    # S8 -----------------------------------------------------------------------------------------------------------
-    n = 17
-    r0 = np.random.default_rng(5)
-    base_f = {"edge": 20.0 + r0.normal(0, 0.5, n), "ssim": 0.60 + r0.normal(0, 0.01, n), "hole_l1": 0.05 + r0.normal(0, 0.002, n)}
+    def mkpool(edge, ssim, hole, dS, dG, nP=17, nM=42):
+        return {"edge_num": dS * edge, "ssim_num": dS * ssim, "hole_num": dG * hole, "den_S": dS, "den_G": dG, "n_pillarL": nP, "n_main": nM}
 
-    def cand_f(edge_factor=0.7, dssim=0.0, dhole=0.0):
-        r = np.random.default_rng(6)
-        return {"edge": base_f["edge"] * edge_factor + r.normal(0, 0.05, n), "ssim": base_f["ssim"] + dssim + r.normal(0, 0.001, n),
-                "hole_l1": base_f["hole_l1"] + dhole + r.normal(0, 0.0005, n)}
+    ns = 42
+    dS, dG = np.full(ns, 20000.0), np.full(ns, 100000.0)
+    cst = mkpool(np.full(ns, 5.0), np.full(ns, 0.5), np.full(ns, 0.1), dS * np.arange(1, ns + 1), dG)
+    sc = C.stat_ci(cst, "edge", plan)
+    assert sc["point"] == 5.0 and sc["ci"] == (5.0, 5.0)  # constant ratio: zero-width CI whatever the weights
+    same = C.delta_ci(cst, cst, "edge", plan)
+    assert same["point"] == 0.0 and same["ci"] == (0.0, 0.0) and C.rel_improvement(cst, cst, "edge", plan)["point"] == 0.0
+    ri = C.rel_improvement(cst, mkpool(np.full(ns, 2.5), np.full(ns, 0.5), np.full(ns, 0.1), dS * np.arange(1, ns + 1), dG), "edge", plan)
+    assert ri["point"] == 0.5 and ri["ci"] == (0.5, 0.5) and ri["diff_point"] == 2.5 and ri["diff_ci"] == (2.5, 2.5)
+
+    # S8 ----------------------------------------------------------------------------------------------------------
+    # eligibility / winner (spec 11:18 + Breaker prereg s6), on pooled per-slot sums with hand-built series
+    rg = np.random.default_rng(5)
+    base_e, base_s, base_h = 20 + rg.normal(0, 0.5, ns), 0.60 + rg.normal(0, 0.01, ns), 0.05 + rg.normal(0, 0.002, ns)
+    alt = np.where(np.arange(ns) % 2 == 0, 1.0, -1.0)  # zero-mean +-1 alternation (42 slots): shifts spread, not the mean
+    base = mkpool(base_e, base_s, base_h, dS, dG)
+
+    def cand(edge_factor=0.7, dssim=0.0, dhole=0.0, hole_noise=0.0, edge=None):
+        e = base_e * edge_factor if edge is None else edge
+        return mkpool(e, base_s + dssim, base_h + dhole + hole_noise * alt, dS, dG)
 
     quiet = {"median_s": 1.2, "load_start": 0.5, "load_end": 0.7}
-    loaded_ = {"median_s": 1.2, "load_start": 9.0, "load_end": 9.0}
-    slow = {"median_s": 1.6, "load_start": 0.5, "load_end": 0.7}
-    assert C.assess(base_f, cand_f(0.70), quiet)["status"] == "eligible"
-    assert C.assess(base_f, cand_f(0.79), quiet)["status"] == "eligible"  # 21% >= the 20% bar
-    assert C.assess(base_f, cand_f(0.81), quiet)["status"] == "ineligible"  # 19%
-    a_ssim = C.assess(base_f, cand_f(0.70, dssim=-0.02), quiet)
-    assert a_ssim["status"] == "ineligible" and a_ssim["gates"]["ssim"]["pass"] is False
-    assert C.assess(base_f, cand_f(0.70, dssim=-0.002), quiet)["gates"]["ssim"]["pass"] is True
-    assert C.assess(base_f, cand_f(0.70, dhole=0.015), quiet)["status"] == "ineligible"  # +1.5 pt
-    assert C.assess(base_f, cand_f(0.70, dhole=0.009), quiet)["gates"]["hole"]["pass"] is True  # +0.9 pt
-    assert C.assess(base_f, cand_f(0.70), slow)["status"] == "ineligible"
-    pend = C.assess(base_f, cand_f(0.70), loaded_)
+    assert C.assess(base, cand(0.70), plan, quiet)["status"] == "eligible"
+    assert C.assess(base, cand(0.79), plan, quiet)["status"] == "eligible"  # 21% >= the 20% bar
+    assert C.assess(base, cand(0.81), plan, quiet)["status"] == "ineligible"  # 19%
+    assert C.assess(base, cand(0.70, dssim=-0.02), plan, quiet)["gates"]["ssim"]["pass"] is False
+    assert C.assess(base, cand(0.70, dssim=-0.002), plan, quiet)["gates"]["ssim"]["pass"] is True
+    assert C.assess(base, cand(0.70, dhole=0.015), plan, quiet)["gates"]["hole"]["pass"] is False  # +1.5 pt
+    h_hi = C.assess(base, cand(0.70, dhole=0.009, hole_noise=0.01), plan, quiet)["gates"]["hole"]
+    assert h_hi["delta"]["point"] <= 0.01 and h_hi["delta"]["ci"][1] > 0.01 and h_hi["pass"] is False  # point <= 1 pt but the CI upper bound is the bar
+    assert C.assess(base, cand(0.70, dhole=0.005, hole_noise=0.01), plan, quiet)["gates"]["hole"]["pass"] is True
+    # SSIM gate reads the CI lower bound, not the point: one slot loses 0.3 -> point -0.0071 (>= -0.01) but a resample hits it twice
+    spiky = mkpool(base_e * 0.7, base_s + np.array([0.0] * 41 + [-0.3]), base_h, dS, dG)
+    sp = C.assess(base, spiky, plan, quiet)["gates"]["ssim"]
+    assert sp["delta"]["point"] > -0.01 and sp["delta"]["ci"][0] < -0.01 and sp["pass"] is False
+    # edge gate: point >= 20% is not enough, the CI of (E_base - E_cand) must exclude 0. base 10 everywhere; cand 5.5 on 41 slots and 100 on one:
+    # point = 1 - (41*5.5 + 100)/42/10 = 22.5%; a resample hitting the spike twice has mean >= 10 (P ~ 0.26) so the CI reaches 0
+    b10 = mkpool(np.full(ns, 10.0), base_s, base_h, dS, dG)
+    spike = mkpool(np.array([5.5] * 41 + [100.0]), base_s, base_h, dS, dG)
+    ge = C.assess(b10, spike, plan, quiet)["gates"]["edge"]
+    assert abs(ge["rel_improvement"]["point"] - (1 - (41 * 5.5 + 100) / 42 / 10)) < 1e-12 and ge["rel_improvement"]["point"] > 0.2
+    assert ge["rel_improvement"]["diff_ci"][0] <= 0 and ge["pass"] is False
+    # latency: measured on a quiet box only (1-min load <= 6)
+    assert C.assess(base, cand(0.70), plan, {"median_s": 1.6, "load_start": 0.5, "load_end": 0.7})["status"] == "ineligible"
+    assert C.assess(base, cand(0.70), plan, {"median_s": 1.2, "load_start": 5.9, "load_end": 6.0})["status"] == "eligible"
+    pend = C.assess(base, cand(0.70), plan, {"median_s": 1.2, "load_start": 9.0, "load_end": 9.0})
     assert pend["status"] == "pending-latency" and pend["gates"]["latency"]["pass"] is None
-    # hand-built: base edge 10 on every frame; candidate 5.5 on 16 frames and 40 on one: point improvement = 1 - 7.53/10 = 24.7% (>= 20%),
-    # but a resample drawing the 40 frame 3+ times (P = 7.9% for Bin(17, 1/17)) has mean >= 10, so the CI lower bound is <= 0
-    nb_base = {**base_f, "edge": np.full(n, 10.0)}
-    nb_cand = {**cand_f(0.7), "edge": np.array([5.5] * 16 + [40.0])}
-    nb = C.assess(nb_base, nb_cand, quiet)
-    assert abs(nb["gates"]["edge"]["rel_improvement"]["mean"] - (1 - (5.5 * 16 + 40) / 17 / 10)) < 1e-12 and nb["gates"]["edge"]["rel_improvement"]["mean"] > 0.2
-    assert nb["gates"]["edge"]["rel_improvement"]["ci"][0] <= 0 and nb["gates"]["edge"]["pass"] is False  # point >= 20% but CI includes 0
-
-    # tie rule: A' < B < B+A' < C by simplicity
+    assert C.assess(base, cand(0.70), plan, None)["status"] == "pending-latency"
+    # NOT JUDGED: < 10 effective blocks, < 15 pillarL frames, < 35 main frames (a status, never a pass/fail)
+    short = C.make_plan(times[:27])  # 27 slots, L = 3 -> 9 blocks
+    assert short["eff_blocks"] == 9 and C.assess(base, cand(0.7), short, quiet)["status"] == "not-judged"
+    assert C.assess({**base, "n_pillarL": 14}, cand(0.7), plan, quiet)["status"] == "not-judged"
+    assert C.assess({**base, "n_main": 34}, cand(0.7), plan, quiet)["status"] == "not-judged"
+    assert C.assess({**base, "n_pillarL": 15, "n_main": 35}, cand(0.7), plan, quiet)["status"] == "eligible"
+    assert "NOT JUDGED" in C.assess({**base, "n_main": 34}, cand(0.7), plan, quiet)["reason"]
+    # winner: best two by E; if the paired CI of their difference includes 0 the simpler wins (A' < B < B+A' < C)
     order = ["A'", "B", "B+A'", "C"]
 
-    def entry(edge, **kw):
-        c = {**cand_f(0.7, **kw), "edge": edge}
-        return {"assessment": C.assess(base_f, c, quiet), "frames": c}
+    def entry(edge):
+        p = cand(edge=edge)
+        return {"assessment": C.assess(base, p, plan, quiet), "pool": p}
 
-    a_edge = base_f["edge"] * 0.7
-    clear = {"A'": entry(a_edge), "C": entry(a_edge - 5.0)}  # C is better on EVERY frame by 5: paired CI of the difference excludes 0
+    a_edge = base_e * 0.7
+    clear = {"A'": entry(a_edge), "C": entry(a_edge - 5.0)}  # C is better on EVERY slot by 5: paired CI excludes 0
     assert clear["A'"]["assessment"]["status"] == "eligible" and clear["C"]["assessment"]["status"] == "eligible"
-    assert C.pick_winner(clear, order, base_f)["winner"] == "C"
-    wiggle = np.where(np.arange(n) % 2 == 0, -0.5, 0.5)  # 9 frames -0.5, 8 frames +0.5: C better by 0.03 on average, CI spans 0
-    tied = {"A'": entry(a_edge), "C": entry(a_edge + wiggle)}
-    assert tied["C"]["frames"]["edge"].mean() < tied["A'"]["frames"]["edge"].mean()  # C is nominally the best, so only the tie rule can pick A'
-    assert C.pick_winner(tied, order, base_f)["winner"] == "A'"
-    none_ok = {"A'": entry(base_f["edge"] * 0.95), "B": entry(base_f["edge"] * 0.9)}
-    assert C.pick_winner(none_ok, order, base_f)["winner"] is None
-    prov = {"A'": {"assessment": pend, "frames": cand_f(0.7)}}
-    pw = C.pick_winner(prov, order, base_f)
-    assert pw["winner"] is None and pw["provisional"] == "A'"
+    assert C.pick_winner(clear, order, plan)["winner"] == "C"
+    wig = np.where(np.arange(ns) < 22, -0.5, 0.5)  # 22 slots -0.5, 20 slots +0.5: C better by 0.024 on average, CI spans 0
+    tied = {"A'": entry(a_edge), "C": entry(a_edge + wig)}
+    assert tied["C"]["pool"]["edge_num"].sum() < tied["A'"]["pool"]["edge_num"].sum()  # C is nominally best: only the tie rule can pick A'
+    assert C.pick_winner(tied, order, plan)["winner"] == "A'"
+    third = {"A'": entry(a_edge + 3.0), "B": entry(a_edge), "C": entry(a_edge - 0.0001 * alt)}  # best two are B and C (A' is clearly worse)
+    assert C.pick_winner(third, order, plan)["winner"] == "B"
+    none_ok = {"A'": entry(base_e * 0.95), "B": entry(base_e * 0.9)}
+    assert C.pick_winner(none_ok, order, plan)["winner"] is None
+    assert C.pick_winner({"A'": {"assessment": pend, "pool": cand(0.7)}}, order, plan)["provisional"] == "A'"
+    try:
+        C.pick_winner({"Z": clear["A'"]}, order, plan)
+        raise AssertionError("unknown candidate accepted")
+    except ValueError:
+        pass
 
     # S9 -----------------------------------------------------------------------------------------------------------
     assert len(C.FRAMES["pillarL"]) == 17 and len(C.FRAMES["main"]) == 42
@@ -294,11 +335,6 @@ def main() -> None:
     one[20, 20] = True
     m1 = C.frame_metrics(gt, drawn_all, drawn_all, gt, FULL, one)  # single-pixel S: no 8-grid pairs inside S -> block8 undefined, not 0
     assert m1["n_S"] == 1 and m1["ssim"] == 1.0 and m1["block8"] is None
-    # NaN / garbage never leaks: summary of frames with None entries excludes them and counts them
-    sm = C.summarize_metric([{"ssim": 0.5}, {"ssim": None}, {"ssim": 0.7}], "ssim")
-    assert sm["n"] == 2 and sm["n_not_judged"] == 1 and abs(sm["mean"] - 0.6) < 1e-12
-    assert C.summarize_metric([{"ssim": None}], "ssim")["mean"] is None
-
     # S12 (mutation-driven additions; every expected value is derived independently of the implementation) ----------------------
     # gray = BT.601 luma
     px = np.array([[[255, 0, 0], [0, 255, 0], [0, 0, 255]]], np.uint8)
@@ -344,7 +380,7 @@ def main() -> None:
         Sx = np.zeros((H, W), bool)
         Sx[10:20, 10:20] = True
         C.save_frozen(tmp2, {("main", 5): Sx})
-        pf = tmp2 / "main_t000005.png"
+        pf = tmp2 / "G_main_t000005.png"
         z = cv2.imread(str(pf), cv2.IMREAD_UNCHANGED)
         z[10, 10], z[30, 30] = 0, 255
         cv2.imwrite(str(pf), z)
@@ -356,7 +392,7 @@ def main() -> None:
         C.save_frozen(tmp2, {("main", 5): Sx})
         mpth = tmp2 / "frozen_manifest.json"
         mj = json.loads(mpth.read_text())
-        mj["main"]["5"]["px"] += 1
+        mj["G"]["main"]["5"]["px"] += 1
         mpth.write_text(json.dumps(mj))
         try:
             C.load_frozen(tmp2, "main", [5])
@@ -365,89 +401,110 @@ def main() -> None:
             pass
     finally:
         shutil.rmtree(tmp2, ignore_errors=True)
-    # SSIM gate reads the CI lower bound, not the mean: 1 frame in 17 loses 0.1 -> mean -0.0059 (>= -0.01) but the CI reaches below -0.01
-    spiky = {**cand_f(0.7), "ssim": base_f["ssim"] + np.array([0.0] * 16 + [-0.1])}
-    sp = C.assess(base_f, spiky, quiet)
-    assert sp["gates"]["ssim"]["delta"]["mean"] > -0.01 and sp["gates"]["ssim"]["delta"]["ci"][0] < -0.01 and sp["gates"]["ssim"]["pass"] is False
-    # a NaN metric never enters a summary
-    sn = C.summarize_metric([{"ssim": float("nan")}, {"ssim": 0.5}], "ssim")
-    assert sn["n"] == 1 and sn["n_not_judged"] == 1 and sn["mean"] == 0.5
 
     # S11 ----------------------------------------------------------------------------------------------------------
     import rv_smear_score as CLI  # noqa: E402  (scripts/rv_smear_score.py, the CLI)
 
     tmp = Path(tempfile.mkdtemp(prefix="smear_cli_"))
     try:
-        ticks = [15, 50, 65]
-        gtd, frd, base_d, cand_d = tmp / "gt", tmp / "frozen", tmp / "base", tmp / "cand"
+        gtd, frd = tmp / "gt", tmp / "frozen"
         Sm = np.zeros((H, W), bool)
         Sm[6:42, 6:58] = True
-        frozen = {}
-        for t in ticks:
-            frozen[("pillarL", t)] = Sm
-            d = gtd / "pillarL"
-            d.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(d / f"t{t:06d}_rgb.png"), cv2.cvtColor(gt, cv2.COLOR_RGB2BGR))
-            cv2.imwrite(str(d / f"t{t:06d}_valid.png"), np.where(FULL, 255, 0).astype(np.uint8))
-        C.save_frozen(frd, frozen)
-
-        def write_render(root, img, drawn, obs, s_med):
-            for t in ticks:
-                d = root / "pillarL"
+        times = {}
+        for cam in ("pillarL", "main"):
+            for t in C.FRAMES[cam]:
+                times[t] = 100.0 + 0.2 * t  # 5 ticks = 1.0 s per slot -> 3.0 s blocks = 3 slots, 14 effective blocks
+                d = gtd / cam
                 d.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(d / f"t{t:06d}_rgb.png"), cv2.cvtColor(gt, cv2.COLOR_RGB2BGR))
+            C.save_frozen(frd, {(cam, t): FULL for t in C.FRAMES[cam]}, kind="G")
+            C.save_frozen(frd, {(cam, t): Sm for t in C.FRAMES[cam]}, kind="BO_layer1")
+        (gtd / "times.json").write_text(json.dumps({str(k): v for k, v in times.items()}))
+
+        def write_render(root, cam, img, drawn, obs, s_med, load=0.4, path="layer1"):
+            d = root / cam
+            d.mkdir(parents=True, exist_ok=True)
+            for t in C.FRAMES[cam]:
                 cv2.imwrite(str(d / f"t{t:06d}_rgb.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
                 cv2.imwrite(str(d / f"t{t:06d}_drawn.png"), np.where(drawn, 255, 0).astype(np.uint8))
                 cv2.imwrite(str(d / f"t{t:06d}_obs.png"), np.where(obs, 255, 0).astype(np.uint8))
             (root / "render_meta.json").write_text(json.dumps({
-                "cam": "pillarL", "ticks": ticks, "render_s": {str(t): s_med for t in ticks}, "load_start": 0.4, "load_end": 0.6,
+                "cam": cam, "path": path, "ticks": C.FRAMES[cam], "render_s": {str(t): s_med for t in C.FRAMES[cam]}, "load_start": load, "load_end": load,
                 "head": "test", "flags": []}))
 
-        write_render(base_d, blocky(gt, 6), FULL, FULL, 1.0)  # "baseline": blocky
-        write_render(cand_d, gt, FULL, FULL, 1.0)  # "candidate": perfect
-        argv = ["--gt", str(gtd), "--frozen", str(frd), "--exploratory-ticks"]
-        rc = CLI.main(["score", "--renders", str(base_d), "--out", str(tmp / "base.json"), *argv])
-        assert rc == 0, rc
-        rc = CLI.main(["score", "--renders", str(cand_d), "--out", str(tmp / "cand.json"), *argv])
-        assert rc == 0
-        b = json.loads((tmp / "base.json").read_text())
-        c = json.loads((tmp / "cand.json").read_text())
-        assert b["summary"]["ssim"]["mean"] < c["summary"]["ssim"]["mean"] == 1.0 and c["summary"]["edge"]["mean"] == 0.0
-        assert b["label"].startswith("NOT AC")  # non-prereg ticks are stamped
-        # deterministic: rerun => byte-identical file
+        def make(name, img, drawn, obs, s_med=1.0, load=0.4):
+            for cam in ("pillarL", "main"):
+                write_render(tmp / name / cam, cam, img, drawn, obs, s_med, load)
+
+        make("base", blocky(gt, 6), FULL, FULL)  # "baseline": blocky, every px observed
+        make("cand", gt, FULL, FULL)  # "candidate": perfect
+        make("empty", gt, ~Sm, ~Sm)  # a candidate that drops EVERY px of Sm (the baseline-observed set), keeps the rest
+
+        def score(name, extra=(), path="layer1"):
+            return CLI.main(["score", "--render", f"pillarL={tmp / name / 'pillarL'}", "--render", f"main={tmp / name / 'main'}", "--path", path,
+                             "--gt", str(gtd), "--frozen", str(frd), "--out", str(tmp / f"{name}.json"), *extra])
+
+        assert score("base") == 0 and score("cand") == 0 and score("empty") == 0
+        b, c, e = (json.loads((tmp / f"{n}.json").read_text()) for n in ("base", "cand", "empty"))
+        gb, gc, ge = (j["rows"][C.ROW_GATED]["summary"]["pooled"] for j in (b, c, e))
+        assert b["verdict"] == "judged" and b["plan"]["eff_blocks"] == 14 and b["plan"]["L"] == 3 and len(b["slots"]) == 42
+        assert gb["ssim"]["point"] < gc["ssim"]["point"] and abs(gc["ssim"]["point"] - 1.0) < 1e-12 and gc["edge"]["point"] == 0.0 and gb["edge"]["point"] > 0
+        # rows are labelled; only gt_valid is gated; GATED row scores EVERY GT-valid px (all of FULL), REPORTED row only the baseline-observed Sm
+        assert b["rows_meta"][C.ROW_GATED]["gated"] is True and b["rows_meta"][C.ROW_REPORTED]["gated"] is False
+        f0g, f0r = b["rows"][C.ROW_GATED]["frames"]["main"][0], b["rows"][C.ROW_REPORTED]["frames"]["main"][0]
+        assert f0g["n_S"] == H * W and f0r["n_S"] == int(Sm.sum())
+        # empty = black on the GATED row: the dropping candidate is far worse than the perfect one
+        assert ge["edge"]["point"] > gc["edge"]["point"] and ge["ssim"]["point"] < gc["ssim"]["point"]
+        assert e["rows"][C.ROW_GATED]["frames"]["main"][0]["n_unobserved_S"] == int(Sm.sum())
+        assert e["rows"][C.ROW_REPORTED]["frames"]["main"][0]["n_unobserved_S"] == int(Sm.sum())
+        assert ge["hole"]["point"] == float(Sm.sum()) / (H * W)  # hole % = G px layer 1 left empty
+        # deterministic: byte-identical rerun
         first = (tmp / "cand.json").read_bytes()
-        CLI.main(["score", "--renders", str(cand_d), "--out", str(tmp / "cand2.json"), *argv])
-        assert (tmp / "cand2.json").read_bytes() == first
-        # wrong ticks without --exploratory-ticks: exit 2
-        assert CLI.main(["score", "--renders", str(cand_d), "--out", str(tmp / "x.json"), "--gt", str(gtd), "--frozen", str(frd)]) == 2
-        # tampered frozen mask: exit 2
-        pm = frd / "pillarL_t000015.png"
+        assert score("cand") == 0 and (tmp / "cand.json").read_bytes() == first
+        # exit 2: wrong path in meta, tampered frozen mask; exit 3: missing GT
+        assert score("cand", path="far") == 2
+        pm = frd / "G_main_t000015.png"
         z = cv2.imread(str(pm), cv2.IMREAD_UNCHANGED)
-        z[0, 0] = 255
-        cv2.imwrite(str(pm), z)
-        assert CLI.main(["score", "--renders", str(cand_d), "--out", str(tmp / "y.json"), *argv]) == 2
         z[0, 0] = 0
         cv2.imwrite(str(pm), z)
-        # missing GT => NOT JUDGED (exit 3), never a number
-        (gtd / "pillarL" / "t000050_rgb.png").unlink()
-        assert CLI.main(["score", "--renders", str(cand_d), "--out", str(tmp / "z.json"), *argv]) == 3
-        assert json.loads((tmp / "z.json").read_text())["verdict"].startswith("NOT JUDGED")
-        # winner: compare writes eligibility; the main row can never win
-        cv2.imwrite(str(gtd / "pillarL" / "t000050_rgb.png"), cv2.cvtColor(gt, cv2.COLOR_RGB2BGR))
-        CLI.main(["score", "--renders", str(base_d), "--out", str(tmp / "base.json"), *argv])
-        CLI.main(["score", "--renders", str(cand_d), "--out", str(tmp / "cand.json"), *argv])
-        rc = CLI.main(["compare", "--base", str(tmp / "base.json"), "--cand", "A'=" + str(tmp / "cand.json"), "--out", str(tmp / "cmp.json")])
-        assert rc == 0
-        cmp_ = json.loads((tmp / "cmp.json").read_text())
-        assert cmp_["candidates"]["A'"]["assessment"]["gates"]["edge"]["rel_improvement"]["mean"] == 1.0
-        assert cmp_["decision"]["winner"] == "A'" and cmp_["decision"]["row"] == "pillarL"
-        # the main (secondary) row never wins, and a main row that contradicts raises the flag instead of a winner
-        for nm in ("base", "cand"):
-            j = json.loads((tmp / f"{nm}.json").read_text())
-            j["cam"] = "main"
-            (tmp / f"{nm}_main.json").write_text(json.dumps(j))
-        rc = CLI.main(["compare", "--base", str(tmp / "base_main.json"), "--cand", "A'=" + str(tmp / "cand_main.json"), "--out", str(tmp / "cmp_main.json")])
-        cm = json.loads((tmp / "cmp_main.json").read_text())
-        assert rc == 0 and cm["decision"]["winner"] is None and cm["decision"]["row"] == "main" and "secondary" in cm["decision"]["note"]
+        assert score("cand") == 2
+        z[0, 0] = 255
+        cv2.imwrite(str(pm), z)
+        assert score("cand") == 0
+        (gtd / "main" / "t000050_rgb.png").unlink()
+        assert score("cand") == 3 and json.loads((tmp / "cand.json").read_text())["verdict"].startswith("NOT JUDGED")
+        cv2.imwrite(str(gtd / "main" / "t000050_rgb.png"), cv2.cvtColor(gt, cv2.COLOR_RGB2BGR))
+        # a render whose tick list is not the preregistered one: exit 2
+        m = json.loads((tmp / "cand" / "main" / "render_meta.json").read_text())
+        m["ticks"] = m["ticks"][:-1]
+        (tmp / "cand" / "main" / "render_meta.json").write_text(json.dumps(m))
+        assert score("cand") == 2
+        m["ticks"] = C.FRAMES["main"]
+        (tmp / "cand" / "main" / "render_meta.json").write_text(json.dumps(m))
+        # compare: winner on the GATED row; latency quiet -> eligible
+        assert score("base") == 0 and score("cand") == 0
+        cmpf = tmp / "cmp.json"
+        assert CLI.main(["compare", "--base", str(tmp / "base.json"), "--cand", "A'=" + str(tmp / "cand.json"), "--out", str(cmpf)]) == 0
+        cj = json.loads(cmpf.read_text())
+        assert cj["decision"]["winner"] == "A'" and cj["decision"]["row"] == C.ROW_GATED and "NOT gated" in cj["decision"]["note"]
+        assert cj["rows"][C.ROW_GATED]["gated"] is True and cj["rows"][C.ROW_REPORTED]["gated"] is False
+        assert cj["rows"][C.ROW_GATED]["candidates"]["A'"]["assessment"]["gates"]["edge"]["rel_improvement"]["point"] == 1.0
+        assert set(cj["rows"][C.ROW_GATED]["views"]) == {"pillarL", "main"}
+        # loaded box: the same candidate is PENDING on latency, no winner, provisional named
+        make("cand_loaded", gt, FULL, FULL, s_med=1.0, load=9.0)
+        assert score("cand_loaded") == 0
+        assert CLI.main(["compare", "--base", str(tmp / "base.json"), "--cand", "A'=" + str(tmp / "cand_loaded.json"), "--out", str(cmpf)]) == 0
+        cj = json.loads(cmpf.read_text())
+        assert cj["decision"]["winner"] is None and cj["decision"]["provisional"] == "A'"
+        # the dropping candidate is ineligible on the GATED row (SSIM and hole gates)
+        assert score("empty") == 0
+        assert CLI.main(["compare", "--base", str(tmp / "base.json"), "--cand", "B=" + str(tmp / "empty.json"), "--out", str(cmpf)]) == 0
+        cj = json.loads(cmpf.read_text())
+        assert cj["decision"]["winner"] is None and cj["rows"][C.ROW_GATED]["candidates"]["B"]["assessment"]["status"] == "ineligible"
+        # fewer than 15 pillarL frames with a render: NOT JUDGED, exit 3
+        for t in C.FRAMES["pillarL"][:3]:
+            (tmp / "cand" / "pillarL" / "pillarL" / f"t{t:06d}_obs.png").unlink()
+        assert score("cand") == 3
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("test_rv_smear_score: OK")

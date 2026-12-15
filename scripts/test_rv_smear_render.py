@@ -39,6 +39,7 @@ def main() -> None:
         skip_check("test_rv_smear_render", "cv2 missing")
         return
     import rv_smear_render as R  # noqa: E402
+    from python.viz import rv_smear_score as C  # noqa: E402
     import test_rv_far_preview as T  # noqa: E402
 
     tmp = Path(tempfile.mkdtemp(prefix="smear_r_"))
@@ -46,11 +47,12 @@ def main() -> None:
         clip = T.build_clip(tmp)
         cam = "pillarL"
         tick = max(i for i in range(T.ROWS) if i % T.CAMS[cam][4] == 0 and i >= 4)
-        common = ["--clip", str(clip), "--cam", cam, "--ticks", str(tick), "--warmup", "3"]
+        common = ["--clip", str(clip), "--cam", cam, "--path", "layer1", "--ticks", str(tick), "--warmup", "3"]
+        R.BASELINE_SHA = "HEAD"  # this checkout is the "baseline" for the freeze check (its renderer files are unchanged vs HEAD)
         o1, o2 = tmp / "o1", tmp / "o2"
         assert R.main(["render", *common, "--out", str(o1)]) == 0
         meta = json.loads((o1 / "render_meta.json").read_text())
-        assert meta["cam"] == cam and meta["ticks"] == [tick] and meta["flags"] == [] and meta["new_args"] == [] and meta["baseline_sha"] == "62363f0"
+        assert meta["cam"] == cam and meta["ticks"] == [tick] and meta["flags"] == [] and meta["new_args"] == [] and meta["path"] == "layer1" and meta["warmup"] == 3
         assert str(tick) in meta["render_s"] and meta["render_s"][str(tick)] >= 0
         res = T.CAMS[cam]
         rgb = cv2.imread(str(o1 / cam / f"t{tick:06d}_rgb.png"))
@@ -78,17 +80,19 @@ def main() -> None:
         o4 = tmp / "o4"
         assert R.main(["render", *common, "--out", str(o4), "--freeze", str(fz)]) == 0
         man = json.loads((fz / "frozen_manifest.json").read_text())
-        assert list(man) == [cam] and list(man[cam]) == [str(tick)]
-        S = cv2.imread(str(fz / f"{cam}_t{tick:06d}.png"), cv2.IMREAD_UNCHANGED) > 127
-        # GT of the garbled clip is garbage, so S == valid & obs only for the garbled valid mask: recompute it the same way
-        P = R.load_preview(ROOT)
-        from python.viz import rv_smear_score as C  # noqa: E402
-        cl = P.Clip(clip)
-        _g, valid = R.gt_frame(P, cl, cam, tick)
-        assert (S == (valid & obs)).all() and man[cam][str(tick)]["px"] == int(S.sum())
+        assert list(man) == ["BO_layer1"] and list(man["BO_layer1"][cam]) == [str(tick)]
+        bo = C.load_frozen(fz, cam, [tick], kind="BO_layer1")[tick]
+        assert (bo == obs).all() and man["BO_layer1"][cam][str(tick)]["px"] == int(obs.sum())  # the baseline's layer-1 coverage, nothing else
         assert R.main(["render", *common, "--out", str(tmp / "o5"), "--freeze", str(fz)]) == 2  # never overwritten
         assert R.main(["render", *common, "--out", str(tmp / "o6"), "--freeze", str(tmp / "fz2"), "--preview-args=--no-memory"]) == 2  # baseline only
-        assert R.main(["render", "--clip", str(clip), "--cam", cam, "--ticks", "1", "--out", str(tmp / "o7")]) == 3  # no frame of the held-out cam at that tick
+        assert R.main(["render", "--clip", str(clip), "--cam", cam, "--path", "layer1", "--ticks", "1", "--out", str(tmp / "o7")]) == 3  # no frame of the held-out cam at that tick
+        # R7: the far path renders too (default flags), meta says so; GT-valid mask drops sky (also sky WITH a finite depth)
+        o10 = tmp / "o10"
+        assert R.main(["render", "--clip", str(clip), "--cam", cam, "--path", "far", "--ticks", str(tick), "--warmup", "2", "--out", str(o10)]) == 0
+        assert json.loads((o10 / "render_meta.json").read_text())["path"] == "far"
+        P = R.load_preview(ROOT)
+        _rgb, G = R.gt_valid(P, P.Clip(clip), "main", 4)
+        assert not G[0:2, :].any() and not G[2, 0:2].any() and G[5:9, :].sum() > 0 and G.dtype == bool
         # R6
         assert R.main(["render", *common, "--out", str(tmp / "o8"), "--preview-args=--not-a-flag"]) == 2
         assert R.main(["render", *common, "--out", str(tmp / "o9"), "--preview-args=--splat-px 4"]) == 2  # needs --far-at-cap

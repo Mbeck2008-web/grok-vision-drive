@@ -1,7 +1,8 @@
-"""rv-smear scoring library: one metric path for every render of the held-out view (docs/specs/rv_smear_score/prereg.md).
+"""rv-smear scoring library: one metric path for every render of a held-out view (docs/specs/rv_smear_score/prereg.md + amend1).
 
 Pure numpy / OpenCV. Nothing here reads a flag, a splat size or any candidate-specific field: a render is an RGB image plus two
-coverage masks (drawn by ANY layer / observed by layer 1), and every metric is computed on the frozen pixel set S only.
+coverage masks (drawn by ANY layer / observed by layer 1). Primary metrics use layer 1 only: every non-observed pixel is black
+(Breaker prereg s3); the same metrics with every layer drawn are reported as *_all.
 """
 from __future__ import annotations
 
@@ -14,16 +15,22 @@ import numpy as np
 
 BOOT_B = 2000
 BOOT_SEED = 20261215
+BLOCK_S = 3.0
 CI_PCT = (2.5, 97.5)
 BLOCK = 8
 FLAT_WIN = 5
-# eligibility thresholds (spec 11:18 AM amendment)
+MIN_EFF_BLOCKS = 10
+MIN_FRAMES = {"pillarL": 15, "main": 35}
+# eligibility thresholds (spec 11:18 AM amendment; Breaker prereg s6)
 EDGE_MIN_REL_IMPROVEMENT = 0.20
 SSIM_LOWER_BOUND_MIN = -0.01
-HOLE_MAX_RISE = 0.01  # 1 percentage point, as a fraction
+HOLE_MAX_RISE_UPPER = 0.01  # CI upper bound of the hole delta, 1 percentage point as a fraction
 LATENCY_MAX_S = 1.5
-QUIET_LOAD1_MAX = 2.0
+QUIET_LOAD1_MAX = 6.0
 SIMPLICITY_ORDER = ("A'", "B", "B+A'", "C")
+ROW_GATED = "gt_valid"  # primary, gated: every GT-valid pixel, empty = black
+ROW_REPORTED = "gt_valid_x_baseline_observed"  # reported, NOT gated
+ROWS = (ROW_GATED, ROW_REPORTED)
 
 FRAMES = {
     "pillarL": [15, 50, 65, 80, 110, 115, 120, 125, 140, 155, 160, 165, 175, 180, 190, 200, 205],
@@ -131,60 +138,59 @@ def _black(render: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 def frame_metrics(render, drawn, observed, gt, valid, S) -> dict:
-    """All metrics of one frame. drawn = any layer drew the pixel, observed = layer 1 (splats) drew it; undrawn S px count as black."""
+    """All metrics of one frame. observed = layer 1 drew the pixel, drawn = any layer drew it. Primary (ssim, edge, block8, flat5): every
+    non-observed pixel is black. *_all: only pixels no layer drew are black. valid = G (hole % denominator), S = the scored pixel set."""
     for name, a in (("drawn", drawn), ("observed", observed), ("valid", valid), ("S", S)):
         if a.shape != render.shape[:2]:
             raise ValueError(f"{name} shape {a.shape} != render {render.shape[:2]}")
     if gt.shape != render.shape or render.ndim != 3 or render.shape[2] != 3:
         raise ValueError(f"gt shape {gt.shape} != render {render.shape}")
-    drawn = drawn.astype(bool) | observed.astype(bool)
-    observed, valid, S = observed.astype(bool), valid.astype(bool), S.astype(bool)
-    r_any, r_l1 = _black(render, drawn), _black(render, observed)
-    nv = int(valid.sum())
+    observed = observed.astype(bool)
+    drawn = drawn.astype(bool) | observed
+    valid, S = valid.astype(bool), S.astype(bool)
+    r_l1, r_all = _black(render, observed), _black(render, drawn)
+    nv, ns = int(valid.sum()), int(S.sum())
+    ssim, edge = ssim_mean(r_l1, gt, S), edge_error(r_l1, gt, S)
     return {
-        "n_S": int(S.sum()), "n_undrawn_S": int((S & ~drawn).sum()), "n_valid": nv,
-        "ssim": ssim_mean(r_any, gt, S), "edge": edge_error(r_any, gt, S), "block8": block8_score(r_any, gt, S),
-        "flat5": flat5_share(r_any, gt, S),
-        "ssim_l1": ssim_mean(r_l1, gt, S), "edge_l1": edge_error(r_l1, gt, S),
+        "n_S": ns, "n_undrawn_S": int((S & ~drawn).sum()), "n_G": nv, "n_unobserved_S": int((S & ~observed).sum()),
+        "ssim": ssim, "edge": edge, "block8": block8_score(r_l1, gt, S), "flat5": flat5_share(r_l1, gt, S),
+        "ssim_all": ssim_mean(r_all, gt, S), "edge_all": edge_error(r_all, gt, S),
+        "ssim_sum": None if ssim is None else ssim * ns, "edge_sum": None if edge is None else edge * ns,
+        "hole_num": int((valid & ~observed).sum()), "hole_any_num": int((valid & ~drawn).sum()),
         "hole_l1": None if nv == 0 else float((valid & ~observed).sum()) / nv,
         "hole_any": None if nv == 0 else float((valid & ~drawn).sum()) / nv,
     }
 
 
-# ---------------------------------------------------------------- frozen pixel set
-def frozen_set(gt_valid: np.ndarray, baseline_observed: np.ndarray) -> np.ndarray:
-    """S = GT-valid AND baseline layer-1 observed. Takes nothing else: no candidate can move it."""
-    return gt_valid.astype(bool) & baseline_observed.astype(bool)
-
-
+# ---------------------------------------------------------------- frozen masks (kind "G" = GT-valid, "BO_<path>" = baseline layer-1 observed)
 def _mask_sha(m: np.ndarray) -> str:
     return hashlib.sha256(np.ascontiguousarray(m.astype(np.uint8)).tobytes() + str(m.shape).encode()).hexdigest()
 
 
-def save_frozen(dirpath, masks: dict) -> None:
+def save_frozen(dirpath, masks: dict, kind: str = "G") -> None:
     d = Path(dirpath)
     d.mkdir(parents=True, exist_ok=True)
     mp = d / "frozen_manifest.json"
     man = json.loads(mp.read_text()) if mp.exists() else {}
     for (cam, tick), m in sorted(masks.items()):
         m = m.astype(bool)
-        cv2.imwrite(str(d / f"{cam}_t{int(tick):06d}.png"), np.where(m, 255, 0).astype(np.uint8))
-        man.setdefault(cam, {})[str(int(tick))] = {"sha256": _mask_sha(m), "px": int(m.sum()), "shape": list(m.shape)}
+        cv2.imwrite(str(d / f"{kind}_{cam}_t{int(tick):06d}.png"), np.where(m, 255, 0).astype(np.uint8))
+        man.setdefault(kind, {}).setdefault(cam, {})[str(int(tick))] = {"sha256": _mask_sha(m), "px": int(m.sum()), "shape": list(m.shape)}
     mp.write_text(json.dumps(man, indent=1, sort_keys=True) + "\n")
 
 
-def load_frozen(dirpath, cam: str, ticks) -> dict:
+def load_frozen(dirpath, cam: str, ticks, kind: str = "G") -> dict:
     d = Path(dirpath)
     mp = d / "frozen_manifest.json"
     if not mp.exists():
         raise FrozenSetError(f"no frozen_manifest.json in {d}")
-    man = json.loads(mp.read_text()).get(cam, {})
+    man = json.loads(mp.read_text()).get(kind, {}).get(cam, {})
     out = {}
     for t in ticks:
         ent = man.get(str(int(t)))
-        f = d / f"{cam}_t{int(t):06d}.png"
+        f = d / f"{kind}_{cam}_t{int(t):06d}.png"
         if ent is None or not f.exists():
-            raise FrozenSetError(f"frozen set has no mask for {cam} tick {t}")
+            raise FrozenSetError(f"frozen set {kind} has no mask for {cam} tick {t}")
         a = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
         if a is None:
             raise FrozenSetError(f"unreadable frozen mask {f}")
@@ -195,12 +201,52 @@ def load_frozen(dirpath, cam: str, ticks) -> dict:
     return out
 
 
-# ---------------------------------------------------------------- bootstrap
-def boot_indices(n: int, B: int = BOOT_B, seed: int = BOOT_SEED) -> np.ndarray:
-    return np.random.default_rng(seed).integers(0, n, size=(B, n))
+def scored_set(gt_valid: np.ndarray, baseline_observed: np.ndarray, row: str) -> np.ndarray:
+    """ROW_GATED: all GT-valid pixels (empty = black). ROW_REPORTED: GT-valid AND baseline layer-1 observed. Nothing from a candidate."""
+    g = gt_valid.astype(bool)
+    if row == ROW_GATED:
+        return g
+    if row == ROW_REPORTED:
+        return g & baseline_observed.astype(bool)
+    raise ValueError(f"unknown row {row!r}")
 
 
-def _ci(v: np.ndarray) -> tuple:
+# ---------------------------------------------------------------- circular moving-block bootstrap over time slots (paired)
+def slot_block_len(times, block_s: float = BLOCK_S) -> int:
+    t = np.sort(np.asarray(times, np.float64))
+    g = np.diff(t)
+    g = g[g > 0]
+    if g.size == 0:
+        return 1
+    return max(1, int(round(block_s / float(np.median(g)))))
+
+
+def effective_blocks(n: int, L: int) -> int:
+    return n // min(L, n) if n else 0
+
+
+def block_indices(n: int, L: int, B: int = BOOT_B, seed: int = BOOT_SEED) -> np.ndarray:
+    """[B, n] slot indices: ceil(n/L) circular blocks of L consecutive slots, trimmed to n (same algorithm as gvd/rv_diffuse/bootstrap.py, one clip)."""
+    if n < 1 or L < 1 or B < 1:
+        raise ValueError("n, L, B must be >= 1")
+    rng = np.random.default_rng(seed)
+    k = -(-n // L)
+    starts = rng.integers(0, n, size=(B, k))
+    pos = (starts[:, :, None] + np.arange(L)[None, None, :]) % n
+    return pos.reshape(B, k * L)[:, :n]
+
+
+def make_plan(times, block_s: float = BLOCK_S, B: int = BOOT_B, seed: int = BOOT_SEED) -> dict:
+    n = len(times)
+    L = slot_block_len(times, block_s)
+    t = np.sort(np.asarray(times, np.float64))
+    g = np.diff(t)
+    g = g[g > 0]
+    return {"n_slots": n, "L": L, "eff_blocks": effective_blocks(n, L), "block_s": block_s, "B": B, "seed": seed,
+            "median_dt_s": float(np.median(g)) if g.size else None, "idx": block_indices(n, L, B, seed)}
+
+
+def _pct(v: np.ndarray) -> tuple:
     v = v[np.isfinite(v)]
     if v.size == 0:
         return (None, None)
@@ -208,48 +254,90 @@ def _ci(v: np.ndarray) -> tuple:
     return (float(lo), float(hi))
 
 
-def bootstrap_ci(x, B: int = BOOT_B, seed: int = BOOT_SEED) -> dict:
-    x = np.asarray(x, np.float64)
-    means = x[boot_indices(len(x), B, seed)].mean(axis=1)
-    return {"mean": float(x.mean()), "ci": _ci(means), "n": int(len(x))}
-
-
-def paired_ci(base, cand, B: int = BOOT_B, seed: int = BOOT_SEED) -> dict:
-    """delta = cand - base on the same resampled frames."""
-    d = np.asarray(cand, np.float64) - np.asarray(base, np.float64)
-    return bootstrap_ci(d, B, seed)
-
-
-def rel_improvement_ci(base, cand, B: int = BOOT_B, seed: int = BOOT_SEED) -> dict:
-    """1 - mean(cand)/mean(base) over resampled frames (same frames for both)."""
-    b, c = np.asarray(base, np.float64), np.asarray(cand, np.float64)
-    idx = boot_indices(len(b), B, seed)
-    mb, mc = b[idx].mean(axis=1), c[idx].mean(axis=1)
+def _boot_ratio(num, den, idx):
+    num, den = np.asarray(num, np.float64), np.asarray(den, np.float64)
+    bn, bd = num[idx].sum(axis=1), den[idx].sum(axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
-        rel = np.where(mb != 0, 1.0 - mc / mb, np.nan)
-    point = None if b.mean() == 0 else float(1.0 - c.mean() / b.mean())
-    return {"mean": point, "ci": _ci(rel), "n": int(len(b))}
+        return np.where(bd != 0, bn / bd, np.nan)
 
 
-def summarize_metric(frames: list, key: str) -> dict:
-    vals = [f[key] for f in frames if f.get(key) is not None and np.isfinite(f[key])]
-    out = {"n": len(vals), "n_not_judged": len(frames) - len(vals)}
-    if not vals:
-        return {**out, "mean": None, "ci": (None, None)}
-    return {**out, **{k: v for k, v in bootstrap_ci(vals).items() if k != "n"}}
+def _point_ratio(num, den):
+    d = float(np.sum(den))
+    return None if d == 0 else float(np.sum(num) / d)
 
 
-# ---------------------------------------------------------------- eligibility / winner (prereg s6)
-def assess(base: dict, cand: dict, latency: dict | None) -> dict:
-    """Per-frame arrays edge, ssim, hole_l1 (same ticks) for baseline and candidate + the candidate's latency record."""
-    rel = rel_improvement_ci(base["edge"], cand["edge"])
-    d_ssim = paired_ci(base["ssim"], cand["ssim"])
-    d_hole = paired_ci(base["hole_l1"], cand["hole_l1"])
+STATS = {"edge": ("edge_num", "den_S"), "ssim": ("ssim_num", "den_S"), "hole": ("hole_num", "den_G")}
+
+
+def stat_ci(pool: dict, which: str, plan: dict) -> dict:
+    """Ratio of sums over the slots (pooled statistic), with the block-bootstrap interval."""
+    nk, dk = STATS[which]
+    return {"point": _point_ratio(pool[nk], pool[dk]), "ci": _pct(_boot_ratio(pool[nk], pool[dk], plan["idx"]))}
+
+
+def delta_ci(base: dict, cand: dict, which: str, plan: dict) -> dict:
+    """cand - base of the pooled statistic on the SAME resamples."""
+    nk, dk = STATS[which]
+    pb, pc = _point_ratio(base[nk], base[dk]), _point_ratio(cand[nk], cand[dk])
+    boot = _boot_ratio(cand[nk], cand[dk], plan["idx"]) - _boot_ratio(base[nk], base[dk], plan["idx"])
+    return {"point": None if pb is None or pc is None else pc - pb, "ci": _pct(boot)}
+
+
+def rel_improvement(base: dict, cand: dict, which: str, plan: dict) -> dict:
+    """1 - cand/base of the pooled statistic, plus the CI of the difference (base - cand) that the winner rule needs to exclude 0."""
+    nk, dk = STATS[which]
+    pb, pc = _point_ratio(base[nk], base[dk]), _point_ratio(cand[nk], cand[dk])
+    bb, bc = _boot_ratio(base[nk], base[dk], plan["idx"]), _boot_ratio(cand[nk], cand[dk], plan["idx"])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rel = np.where(bb != 0, 1.0 - bc / bb, np.nan)
+    return {"point": None if not pb else 1.0 - pc / pb, "ci": _pct(rel), "diff_point": None if pb is None or pc is None else pb - pc,
+            "diff_ci": _pct(bb - bc)}
+
+
+def build_pool(frames: dict, slots: list, cams=None) -> dict:
+    """frames: cam -> {tick: frame_metrics dict}. Per-slot sums over the cams present (ratio-of-sums inputs) + frame counts with non-empty S."""
+    cams = list(frames) if cams is None else list(cams)
+    n = len(slots)
+    pool = {k: np.zeros(n) for k in ("edge_num", "ssim_num", "hole_num", "den_S", "den_G")}
+    for j, t in enumerate(slots):
+        for c in cams:
+            f = frames.get(c, {}).get(t)
+            if f is None:
+                continue
+            pool["den_G"][j] += f["n_G"]
+            pool["hole_num"][j] += f["hole_num"]
+            if f["n_S"] > 0:
+                pool["den_S"][j] += f["n_S"]
+                pool["edge_num"][j] += f["edge_sum"]
+                pool["ssim_num"][j] += f["ssim_sum"]
+    for c in ("pillarL", "main"):
+        pool["n_" + c] = int(sum(1 for t in slots if frames.get(c, {}).get(t) is not None and frames[c][t]["n_S"] > 0)) if c in cams else 0
+    return pool
+
+
+def judged(pool: dict, plan: dict) -> tuple:
+    """(ok, reason). Breaker prereg s5: >= 10 effective blocks AND >= 15 pillarL AND >= 35 main frames with non-empty S, else NOT JUDGED."""
+    why = []
+    if plan["eff_blocks"] < MIN_EFF_BLOCKS:
+        why.append(f"only {plan['eff_blocks']} effective blocks (< {MIN_EFF_BLOCKS})")
+    for c, m in MIN_FRAMES.items():
+        if pool.get("n_" + c, 0) < m:
+            why.append(f"only {pool.get('n_' + c, 0)} {c} frames with non-empty S (< {m})")
+    return (not why, "; ".join(why))
+
+
+# ---------------------------------------------------------------- eligibility / winner (spec 11:18 + Breaker prereg s6)
+def assess(base: dict, cand: dict, plan: dict, latency: dict | None) -> dict:
+    ok, why = judged(base, plan)
+    if not ok:
+        return {"status": "not-judged", "reason": "NOT JUDGED: " + why, "gates": {}}
+    rel = rel_improvement(base, cand, "edge", plan)
+    d_ssim, d_hole = delta_ci(base, cand, "ssim", plan), delta_ci(base, cand, "hole", plan)
     gates = {
         "edge": {"rel_improvement": rel, "bar": EDGE_MIN_REL_IMPROVEMENT,
-                 "pass": bool(rel["mean"] is not None and rel["ci"][0] is not None and rel["mean"] >= EDGE_MIN_REL_IMPROVEMENT and rel["ci"][0] > 0)},
-        "ssim": {"delta": d_ssim, "bar_ci_lower": SSIM_LOWER_BOUND_MIN, "pass": bool(d_ssim["ci"][0] >= SSIM_LOWER_BOUND_MIN)},
-        "hole": {"delta": d_hole, "bar": HOLE_MAX_RISE, "pass": bool(d_hole["mean"] <= HOLE_MAX_RISE + 1e-12)},
+                 "pass": bool(rel["point"] is not None and rel["diff_ci"][0] is not None and rel["point"] >= EDGE_MIN_REL_IMPROVEMENT and rel["diff_ci"][0] > 0)},
+        "ssim": {"delta": d_ssim, "bar_ci_lower": SSIM_LOWER_BOUND_MIN, "pass": bool(d_ssim["ci"][0] is not None and d_ssim["ci"][0] >= SSIM_LOWER_BOUND_MIN)},
+        "hole": {"delta": d_hole, "bar_ci_upper": HOLE_MAX_RISE_UPPER, "pass": bool(d_hole["ci"][1] is not None and d_hole["ci"][1] <= HOLE_MAX_RISE_UPPER)},
     }
     if not latency or latency.get("median_s") is None:
         gates["latency"] = {"median_s": None, "quiet": None, "bar": LATENCY_MAX_S, "pass": None}
@@ -263,33 +351,33 @@ def assess(base: dict, cand: dict, latency: dict | None) -> dict:
         status = "pending-latency"
     else:
         status = "eligible"
-    return {"status": status, "gates": gates}
+    return {"status": status, "reason": None, "gates": gates}
 
 
-def _select(names: list, cands: dict, order: list) -> dict:
-    rank = {n: order.index(n) for n in names}
-    best = min(names, key=lambda n: (float(np.mean(cands[n]["frames"]["edge"])), rank[n]))
-    for n in sorted(names, key=lambda n: rank[n]):
-        if rank[n] >= rank[best]:
-            break
-        d = paired_ci(cands[best]["frames"]["edge"], cands[n]["frames"]["edge"])  # edge_n - edge_best
-        if d["ci"][0] <= 0:  # the simpler one is not significantly worse than the best
-            return {"pick": n, "best": best, "reason": f"{n} is simpler than {best} and its edge-error is not significantly worse (paired CI lower {d['ci'][0]:.4g} <= 0)"}
-    return {"pick": best, "best": best, "reason": f"{best} has the lowest edge-error and no simpler eligible candidate is within its CI"}
+def _pair_pick(names: list, cands: dict, order: list, plan: dict) -> dict:
+    ranked = sorted(names, key=lambda n: (_point_ratio(cands[n]["pool"]["edge_num"], cands[n]["pool"]["den_S"]), order.index(n)))
+    best = ranked[0]
+    if len(ranked) == 1:
+        return {"pick": best, "best": best, "reason": f"{best} is the only candidate in this class"}
+    second = ranked[1]
+    d = delta_ci(cands[best]["pool"], cands[second]["pool"], "edge", plan)  # E_second - E_best
+    if d["ci"][0] is not None and d["ci"][0] <= 0 <= d["ci"][1] and order.index(second) < order.index(best):
+        return {"pick": second, "best": best, "reason": f"{second} is simpler than {best} and the paired CI of E_{second} - E_{best} includes 0 [{d['ci'][0]:.4g}, {d['ci'][1]:.4g}]"}
+    return {"pick": best, "best": best, "reason": f"{best} has the lowest edge-error; vs {second} the paired CI of the difference is [{d['ci'][0]:.4g}, {d['ci'][1]:.4g}]"}
 
 
-def pick_winner(cands: dict, order: list, base: dict | None = None) -> dict:
-    """cands: name -> {"assessment": assess(...), "frames": {"edge": per-frame array, ...}}. Simplicity order = order (simplest first)."""
+def pick_winner(cands: dict, order: list, plan: dict) -> dict:
+    """cands: name -> {"assessment": assess(...), "pool": pool}. Best two by E; if their paired CI includes 0 the simpler wins (order = simplest first)."""
     for n in cands:
         if n not in order:
             raise ValueError(f"candidate {n!r} not in the simplicity order {order}")
     elig = [n for n, c in cands.items() if c["assessment"]["status"] == "eligible"]
     pend = [n for n, c in cands.items() if c["assessment"]["status"] == "pending-latency"]
     if elig:
-        s = _select(elig, cands, order)
+        s = _pair_pick(elig, cands, order, plan)
         return {"winner": s["pick"], "best_edge": s["best"], "provisional": None, "reason": s["reason"]}
     if pend:
-        s = _select(pend, cands, order)
+        s = _pair_pick(pend, cands, order, plan)
         return {"winner": None, "best_edge": None, "provisional": s["pick"],
                 "reason": "no candidate is eligible; " + s["pick"] + " would win but its latency is NOT JUDGED (not a quiet box)"}
     return {"winner": None, "best_edge": None, "provisional": None, "reason": "no eligible candidate: no winner"}

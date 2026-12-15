@@ -163,12 +163,12 @@ def test_lora_load_refuses_missing_or_unexpected_keys() -> None:
     inject_lora(m.backbone.lora_root(), rank=4)
     sd = lora_state_dict(m.backbone)
     assert sd
-    load_lora(m.backbone.lora_root(), sd)                               # exact key set loads
+    load_lora(m.backbone, sd)                               # exact key set loads
     k0 = sorted(sd)[0]
-    _raises(ValueError, load_lora, m.backbone.lora_root(), {k: v for k, v in sd.items() if k != k0})
-    _raises(ValueError, load_lora, m.backbone.lora_root(), {**sd, "unet.not_an_adapter.weight": torch.zeros(1)})
-    base_key = next(k for k in m.backbone.lora_root().state_dict() if "lora_" not in k)
-    _raises(ValueError, load_lora, m.backbone.lora_root(), {**sd, base_key: m.backbone.lora_root().state_dict()[base_key]})
+    _raises(ValueError, load_lora, m.backbone, {k: v for k, v in sd.items() if k != k0})
+    _raises(ValueError, load_lora, m.backbone, {**sd, "unet.not_an_adapter.weight": torch.zeros(1)})
+    base_key = next(k for k in m.backbone.state_dict() if "lora_" not in k)
+    _raises(ValueError, load_lora, m.backbone, {**sd, base_key: m.backbone.state_dict()[base_key]})
 
 
 TESTS = [test_default_smooth_changes_no_valid_or_memory_px_at_valid_099,

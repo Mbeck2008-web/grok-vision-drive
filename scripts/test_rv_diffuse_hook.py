@@ -114,12 +114,12 @@ def h3_failures():
         raise FileNotFoundError("weights incomplete")
 
     h, log, _ = hook(bad_loader)
-    outs = [h.apply(rv, tri) for _ in range(5)]
+    outs = [h.apply(rv, tri, lock=(tri != UNKNOWN)) for _ in range(5)]
     check("H3 loader failure: raw object returned every frame", all(o is rv for o in outs))
     check("H3 loader failure: exactly one log line", len(log.lines) == 1 and "weights incomplete" in log.lines[0], str(log.lines))
     fk = Fake("raise")
     h, log, _ = hook(fk)
-    outs = [h.apply(rv, tri) for _ in range(5)]
+    outs = [h.apply(rv, tri, lock=(tri != UNKNOWN)) for _ in range(5)]
     check("H3 smooth raises: raw object returned every frame", all(o is rv for o in outs))
     check("H3 smooth raises: one log line, no retries", len(log.lines) == 1 and fk.calls == 1, f"{len(log.lines)} lines, {fk.calls} calls")
     check("H3 stats say failed", h.stats["failed"] is True and h.stats["applied"] == 0)
@@ -136,15 +136,15 @@ def h3_failures():
 
     clock = Clock()
     h, log, _ = hook(counting_bad_loader, budget_s=0.05, clock=clock)
-    outs = [h.apply(rv, tri, elapsed_s=0.0)] + [h.apply(rv, tri, elapsed_s=0.2) for _ in range(4)]
+    outs = [h.apply(rv, tri, elapsed_s=0.0, lock=(tri != UNKNOWN))] + [h.apply(rv, tri, elapsed_s=0.2, lock=(tri != UNKNOWN)) for _ in range(4)]
     check("H3/M3 failed hook + budget: status failed, skipped_budget stays 0, raw frames", h.last == {"status": "failed"} and h.stats["skipped_budget"] == 0
           and all(o is rv for o in outs) and h.stats["failed"] is True, f"{h.last} {h.stats}")
     h.warm()
     h.warm()
     check("H3/M3 loader called once in total (apply x5, warm x2 after the failure)", len(n_load) == 1, str(n_load))
     h2, _, _ = hook(Fake("raise"), budget_s=0.05, clock=clock)
-    h2.apply(rv, tri)
-    h2.apply(rv, tri, elapsed_s=9.0)
+    h2.apply(rv, tri, lock=(tri != UNKNOWN))
+    h2.apply(rv, tri, elapsed_s=9.0, lock=(tri != UNKNOWN))
     check("H3/M3 smooth() failure then over-budget frame: still failed, not skipped_budget", h2.last == {"status": "failed"} and h2.stats["skipped_budget"] == 0, str(h2.stats))
 
 
@@ -153,67 +153,76 @@ def h4_budget():
     clock = Clock()
     fk = Fake("copy", clock, cost=0.2)
     h, log, _ = hook(fk, budget_s=0.05, clock=clock)
-    outs = [h.apply(rv, tri) for _ in range(70)]
+    outs = [h.apply(rv, tri, lock=(tri != UNKNOWN)) for _ in range(70)]
     check("H4 first frame smoothed (no history)", outs[0] is not rv and fk.calls >= 1)
     check("H4 slow smoother: calls at frames 0, 31, 62 only", fk.calls == 3, f"calls {fk.calls}")
     check("H4 skipped frames return the raw object", sum(o is rv for o in outs) == 67, str(sum(o is rv for o in outs)))
     check("H4 stats count skips", h.stats["skipped_budget"] == 67 and h.stats["applied"] == 3, str(h.stats))
     fk2 = Fake("copy", clock, cost=0.001)
     h2, _, _ = hook(fk2, budget_s=0.05, clock=clock)
-    o = [h2.apply(rv, tri) for _ in range(5)]
+    o = [h2.apply(rv, tri, lock=(tri != UNKNOWN)) for _ in range(5)]
     check("H4 fast smoother under budget runs every frame", fk2.calls == 5 and all(x is not rv for x in o))
     fk3 = Fake("copy", clock, cost=0.001)
     h3, _, _ = hook(fk3, budget_s=0.05, clock=clock)
-    check("H4 elapsed alone over budget skips (no smoother call)", h3.apply(rv, tri, elapsed_s=0.06) is rv and fk3.calls == 0)
+    check("H4 elapsed alone over budget skips (no smoother call)", h3.apply(rv, tri, elapsed_s=0.06, lock=(tri != UNKNOWN)) is rv and fk3.calls == 0)
     fk4 = Fake("copy", clock, cost=0.03)
     h4, _, _ = hook(fk4, budget_s=0.05, clock=clock)
-    h4.apply(rv, tri, elapsed_s=0.0)
-    check("H4 predicted 0.03 + elapsed 0.03 > 0.05 skips", h4.apply(rv, tri, elapsed_s=0.03) is rv and fk4.calls == 1)
-    check("H4 predicted 0.03 + elapsed 0.01 <= 0.05 runs", h4.apply(rv, tri, elapsed_s=0.01) is not rv and fk4.calls == 2)
+    h4.apply(rv, tri, elapsed_s=0.0, lock=(tri != UNKNOWN))
+    check("H4 predicted 0.03 + elapsed 0.03 > 0.05 skips", h4.apply(rv, tri, elapsed_s=0.03, lock=(tri != UNKNOWN)) is rv and fk4.calls == 1)
+    check("H4 predicted 0.03 + elapsed 0.01 <= 0.05 runs", h4.apply(rv, tri, elapsed_s=0.01, lock=(tri != UNKNOWN)) is not rv and fk4.calls == 2)
     hn, _, _ = hook(Fake("copy", clock, cost=5.0), budget_s=0.0, clock=clock)
-    check("H4 budget 0 means no budget", all(hn.apply(rv, tri, elapsed_s=99.0) is not rv for _ in range(3)))
+    check("H4 budget 0 means no budget", all(hn.apply(rv, tri, elapsed_s=99.0, lock=(tri != UNKNOWN)) is not rv for _ in range(3)))
 
 
 def h5_guard():
     rv, tri = frame(3, 64, 64)
     vm = tri == VALID
     h, log, _ = hook(Fake("garbage"))
-    out = h.apply(rv, tri)
+    out = h.apply(rv, tri, lock=(tri != UNKNOWN))
     dev = block_deviation(out, rv, vm)
     check("H5 garbage output: valid low band restored (<= 1.0)", out is not rv and dev <= 1.0, f"dev {dev:.3f}")
     raw_dev = block_deviation(Fake("garbage").smooth(rv, tri), rv, vm)
     check("H5 the garbage really was off (dev > 20 before the guard)", raw_dev > 20, f"{raw_dev:.1f}")
     hg, _, _ = hook(Fake("copy"))
-    out2 = hg.apply(rv, tri)
+    out2 = hg.apply(rv, tri, lock=(tri != UNKNOWN))
     check("H5 a good output is returned untouched", np.array_equal(out2, rv) and hg.stats["guard_applied"] == 0)
     check("H5 garbage counted as guarded", h.stats["guard_applied"] == 1)
     hp, _, _ = hook(Fake("copy"), steps=3)
-    hp.apply(rv, tri)
+    hp.apply(rv, tri, lock=(tri != UNKNOWN))
     check("H5 steps passed through to smooth()", hp._smoother.last_steps == 3)
 
 
 def h5b_lock():
+    from gvd.rv_diffuse.lock import drawn_mask, lock_mask
+
     rv, tri = frame(4, 64, 64)
-    h, log, _ = hook(Fake("garbage"))
-    out = h.apply(rv, tri)
-    drawn = tri != UNKNOWN
-    check("H5b default lock = tri != UNKNOWN: VALID and MEMORY px bit-exact, UNKNOWN px are the model's", np.array_equal(out[drawn], rv[drawn]) and not np.array_equal(out[~drawn], rv[~drawn]))
     lock = np.zeros(tri.shape, bool)
     lock[30:50, 10:40] = True
-    lock[2:6, 5:30] = True  # rows 0:8 are UNKNOWN in the tri-state: the default would leave these to the model
+    lock[2:6, 5:30] = True  # rows 0:8 are UNKNOWN in the tri-state (fills): still drawn when the caller's mask says so
     h2, _, _ = hook(Fake("garbage"))
     out2 = h2.apply(rv, tri, lock=lock)
-    check("H5b explicit lock overrides the default (exactly that box is exact, incl. tri-UNKNOWN px; a VALID px outside it is the model's)",
+    check("H5b the caller's drawn mask is honoured exactly (incl. tri-UNKNOWN fill px; a VALID px outside it is the model's)",
           np.array_equal(out2[lock], rv[lock]) and not np.array_equal(out2[40:60, 45:60], rv[40:60, 45:60]))
     h3, log3, _ = hook(Fake("copy"))
-    check("H5b lock of the wrong dtype/shape -> raw + one log line", h3.apply(rv, tri, lock=lock.astype(np.uint8)) is rv and len(log3.lines) == 1)
+    check("H5b lock of the wrong dtype -> raw + one log line", h3.apply(rv, tri, lock=lock.astype(np.uint8)) is rv and len(log3.lines) == 1)
     h4, log4, _ = hook(Fake("copy"))
     check("H5b lock of the wrong shape -> raw + one log line", h4.apply(rv, tri, lock=lock[:-1]) is rv and len(log4.lines) == 1)
-    check("H5b lock_mode must be hard|off", _raises(lambda: HK.SmoothHook("sdxs", lock_mode="low")))
-    check("H5b lock_mode default hard", HK.SmoothHook("sdxs").lock_mode == "hard")
-    hoff, _, _ = hook(Fake("garbage"), lock_mode="off")
-    o3 = hoff.apply(rv, tri)
-    check("H5b lock_mode off = old VALID-only guard: MEMORY px stay the model's (the bug, kept for comparison)", not np.array_equal(o3[tri == MEMORY], rv[tri == MEMORY]))
+    h5, log5, _ = hook(Fake("copy"))
+    check("H5b MISSING lock -> raw + one log line (no silent tri != UNKNOWN default)", h5.apply(rv, tri) is rv and len(log5.lines) == 1 and h5.stats["failed"])
+    for name, bad in (("(W,)", np.ones(64, bool)), ("(H,1)", np.ones((64, 1), bool))):
+        hb, logb, _ = hook(Fake("copy"))
+        check(f"H5b broadcastable lock {name} -> raw + one log line", hb.apply(rv, tri, lock=bad) is rv and len(logb.lines) == 1)
+    try:
+        HK.SmoothHook("sdxs", lock_mode="off")
+        gone = False
+    except TypeError:
+        gone = True
+    check("H5b the removed lock_mode argument is refused", gone)
+    v = np.array([[0, 1], [2, 0]], np.uint8)
+    check("H5b drawn_mask(valid) == lock_mask(valid) == valid > 0", np.array_equal(drawn_mask(valid=v), lock_mask(v)) and drawn_mask(valid=v).tolist() == [[False, True], [True, False]])
+    lay = {k: np.zeros((4, 4), bool) for k in ("observed", "hole", "memory", "sky", "shadow")}
+    lay["observed"][0, 0] = lay["hole"][1, 1] = lay["memory"][2, 2] = lay["sky"][3, 3] = lay["shadow"][0, 3] = True
+    check("H5b drawn_mask(layers) = observed|hole|memory|sky|shadow", int(drawn_mask(layers=lay).sum()) == 5)
 
 
 def h5c_real_output():
@@ -237,16 +246,15 @@ def h5c_real_output():
         new = h_new.apply(rv, tri, lock=L)
         rn = LM.report(new, rv, L)
         check(f"H5c {tag}: REAL model output through the hook (lock hard): V1+V2+V4+V5", LM.meets_v1(rn) and LM.meets_v2(rn) and rn["exact"] and rn["hole_changed"] >= LM.BAR_HOLE, str({k: round(float(v), 3) for k, v in rn.items()}))
-        h_old, _, _ = hook(Replay(old), lock_mode="off")
-        ro = LM.report(h_old.apply(rv, tri, lock=L), rv, L)
-        check(f"H5c {tag}: the same through the OLD guard violates V1 (counterexample on the hook path)", not LM.meets_v1(ro) and ro["lowpass_mad"] > 5.0, str({k: round(float(v), 3) for k, v in ro.items()}))
+        ro = LM.report(old, rv, L)
+        check(f"H5c {tag}: the saved UNFIXED model output itself violates V1 (counterexample)", not LM.meets_v1(ro) and ro["lowpass_mad"] > 5.0, str({k: round(float(v), 3) for k, v in ro.items()}))
 
 
 def h6_bad_inputs():
     rv, tri = frame()
     for mode in ("badshape", "baddtype"):
         h, log, _ = hook(Fake(mode))
-        outs = [h.apply(rv, tri) for _ in range(3)]
+        outs = [h.apply(rv, tri, lock=(tri != UNKNOWN)) for _ in range(3)]
         check(f"H6 {mode}: raw frame, one log line", all(o is rv for o in outs) and len(log.lines) == 1, str(log.lines))
     h, log, _ = hook(Fake("copy"))
     check("H6 mask shape mismatch -> raw + logged", h.apply(rv, tri[:-1]) is rv and len(log.lines) == 1)
@@ -255,7 +263,7 @@ def h6_bad_inputs():
     bad[0, 0] = 7
     check("H6 mask value 7 -> raw + logged", h.apply(rv, bad) is rv and len(log.lines) == 1)
     h, log, _ = hook(Fake("copy"))
-    check("H6 non-uint8 rv -> raw + logged", h.apply(rv.astype(np.float32), tri).dtype == np.float32 and len(log.lines) == 1)
+    check("H6 non-uint8 rv -> raw + logged", h.apply(rv.astype(np.float32), tri, lock=(tri != UNKNOWN)).dtype == np.float32 and len(log.lines) == 1)
 
 
 def h2_lazy_off():
@@ -308,8 +316,8 @@ def h7_safety():
         skip_check("H7 diff vs base", f"git object {BASE_SHA} not available")
         return
     names = set(cp.stdout.split())
-    forbidden = {"python/viz/rv_far_view.py", "gvd/rv_diffuse/model.py", "gvd/rv_diffuse/checkpoints.json", "python/run_vision.py"}
-    check("H7 branch leaves rv_far_view.py / model.py / checkpoints.json / run_vision.py alone", not (names & forbidden), str(sorted(names & forbidden)))
+    forbidden = {"python/viz/rv_far_view.py", "gvd/rv_diffuse/checkpoints.json", "python/run_vision.py"}  # model.py: changed only by the plain merge of #361 (7cac405)
+    check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not (names & forbidden), str(sorted(names & forbidden)))
     check("H7 no python/ file changed", not [n for n in names if n.startswith("python/")], str([n for n in names if n.startswith("python/")]))
 
 
@@ -324,7 +332,6 @@ def h9_cli():
     a = P.parse_args(["--clip", "x", "--out", "y", "--start", "0"])
     check("H9 defaults off / 1 / 0 / None", (a.rv_smooth, a.rv_smooth_steps, a.rv_smooth_budget_s, a.rv_smooth_weights) == ("off", 1, 0.0, None), str(a))
     b = P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--rv-smooth", "lcm", "--rv-smooth-steps", "4", "--rv-smooth-budget-s", "2.5"])
-    check("H9 --rv-smooth-lock defaults to hard, off selectable, 'low' refused", a.rv_smooth_lock == "hard" and P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--rv-smooth-lock", "off"]).rv_smooth_lock == "off")
     check("H9 flags parse", (b.rv_smooth, b.rv_smooth_steps, b.rv_smooth_budget_s) == ("lcm", 4, 2.5))
     for bad in (["--rv-smooth", "foo"], ["--rv-smooth-steps", "5"], ["--rv-smooth-steps", "0"]):
         import contextlib
@@ -479,7 +486,7 @@ def h1_c1_render():
         on_bytes = [p.read_bytes() for p in pngs]
         painted = float(np.all(cv2.imread(str(pngs[0])) == (70, 60, 50), axis=2).mean())  # BGR of the fake's (50, 60, 70)
         check("C2 main(--rv-smooth sdxs): every frame went through the hook, steps/budget recorded",
-              mj.get("rv_smooth", {}).get("applied") == len(pngs) and mj["rv_smooth"]["steps"] == 2 and mj["rv_smooth"]["budget_s"] == 30.0 and mj["rv_smooth"]["weights"] == "/x/w" and mj["rv_smooth"]["lock_mode"] == "hard", str(mj.get("rv_smooth")))
+              mj.get("rv_smooth", {}).get("applied") == len(pngs) and mj["rv_smooth"]["steps"] == 2 and mj["rv_smooth"]["budget_s"] == 30.0 and mj["rv_smooth"]["weights"] == "/x/w", str(mj.get("rv_smooth")))
         check("C2 main: written frames carry the smoother output (differ from flag off, painted px present; VALID px kept raw by the guard)",
               on_bytes != frames["off"] and painted > 0.0 and mj["rv_smooth"]["guard_applied"] == len(pngs), f"painted {painted:.3f}")
         check("C2 main: per-frame metrics carry rv_smooth status", all(f.get("rv_smooth", {}).get("status", "").startswith("applied") for f in mj["frames"]))
@@ -488,15 +495,16 @@ def h1_c1_render():
             out_b = run_main("tiny_budget", ["--rv-smooth", "sdxs", "--rv-smooth-budget-s", "1e-9"])
         finally:
             HK.make_hook = orig
-        HK.make_hook = lambda mode, **kw: HK.SmoothHook(mode, loader=lambda: Fake("paint"), **kw)
+        import contextlib
+        import io
+
         try:
-            out_off = run_main("lockoff", ["--rv-smooth", "sdxs", "--rv-smooth-lock", "off"])
-        finally:
-            HK.make_hook = orig
-        mjo = json.loads((out_off / "metrics.json").read_text())
-        painted_off = float(np.all(cv2.imread(str(sorted((out_off / "frames").glob("*.png"))[0])) == (70, 60, 50), axis=2).mean())
-        check("C2 main: --rv-smooth-lock off reaches the hook (old VALID-only guard repaints drawn px: more painted px than lock hard)",
-              mjo["rv_smooth"]["lock_mode"] == "off" and painted_off > painted, f"off {painted_off:.3f} hard {painted:.3f}")
+            with contextlib.redirect_stderr(io.StringIO()):
+                P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--rv-smooth-lock", "off"])
+            gone = False
+        except SystemExit:
+            gone = True
+        check("C2 the known-bad --rv-smooth-lock off mode is removed from the CLI", gone)
         mjb = json.loads((out_b / "metrics.json").read_text())
         fr_b = [p.read_bytes() for p in sorted((out_b / "frames").glob("*.png"))]
         check("C2 main: budget 1e-9 s -> elapsed time reaches the hook, every frame skipped, frames == flag off",
@@ -511,8 +519,97 @@ def h1_c1_render():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+class BadOut(Fake):
+    def __init__(self, kind):
+        super().__init__("copy")
+        self.kind = kind
+
+    def smooth(self, rv, tri, steps=1):
+        self.calls += 1
+        if self.kind == "float01":
+            return rv.astype(np.float32) / 255.0  # a 0..1 float output: same shape
+        if self.kind == "int16":
+            return rv.astype(np.int16)
+        if self.kind == "chw":
+            return np.transpose(rv, (2, 0, 1)).copy()  # 3xHxW
+        if self.kind == "list":
+            return rv.tolist()
+        return rv[:-1]
+
+
+def h6b_bad_output_is_refused():
+    """M11 (Skeptic): the output dtype/shape validation is the ONLY thing between a bad smoother output and the lock composite."""
+    rv, tri = frame(6)
+    for kind in ("float01", "int16", "chw", "list", "short"):
+        fk = BadOut(kind)
+        h, log, _ = hook(fk)
+        outs = [h.apply(rv, tri, lock=(tri != UNKNOWN)) for _ in range(3)]
+        check(f"H6b bad smoother output ({kind}) -> raw frame object, one log line, disabled", all(o is rv for o in outs) and len(log.lines) == 1
+              and h.stats["failed"] is True and fk.calls == 1, f"{len(log.lines)} lines, {fk.calls} calls")
+
+
+def c3_render_lock_is_drawn_mask():
+    """Fill / memory pixels come out byte-equal to the raw render through render_tick, and the lock handed to the hook is lock.drawn_mask(layers)."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("C3", "cv2 not installed")
+        return
+    import shutil
+
+    from gvd.rv_diffuse.lock import drawn_mask
+
+    P = _load_P()
+    tmp, clip_dir = _fixture()
+    try:
+        clip = P.Clip(clip_dir)
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(480, 270)
+        enh_on = P.make_enhance(clip)
+        P.warm_memory(clip, enh_on, 0, 3, "all", road)
+        enh_off = P.make_enhance(clip)
+        P.warm_memory(clip, enh_off, 0, 3, "all", road)
+
+        class PaintSpy(Fake):
+            def smooth(self, rv, tri, steps=1):
+                self.calls += 1
+                return np.full_like(rv, (50, 60, 70))
+
+        class Spy:
+            def __init__(self):
+                self.h = HK.SmoothHook("sdxs", loader=lambda: PaintSpy())
+                self.last = self.h.last
+
+            def apply(self, img, tri, elapsed_s=0.0, lock=None):
+                self.lock = None if lock is None else lock.copy()
+                out = self.h.apply(img, tri, elapsed_s, lock=lock)
+                self.last = self.h.last
+                return out
+
+        spy = Spy()
+        img_on, _ = P.render_tick(clip, 4, chase, None, "all", road, "green", 10.0, enh=enh_on, smoother=spy)
+        img_off, _ = P.render_tick(clip, 4, chase, None, "all", road, "green", 10.0, enh=enh_off)
+        L = enh_on.last
+        want = drawn_mask(layers=L)
+        check("C3 render_tick hands the hook lock.drawn_mask(layers) (one definition of drawn)", spy.lock is not None and np.array_equal(spy.lock, want))
+        # overlays are drawn after the hook on both, identically; compare the scene where the hook output survived: use pixels the hook did not paint?
+        # drawn px must equal the raw render's pixels wherever no overlay covers them: overlays change pixels, so compare only drawn px that are equal in the raw pair
+        drawn = want
+        same = np.all(img_on == img_off, axis=2)
+        painted = np.all(img_on == (50, 60, 70), axis=2)
+        check("C3 every drawn px is either byte-equal to the flag-off render or covered by an overlay; none shows the smoother paint",
+              bool(np.all(same[drawn] | ~painted[drawn])) and not bool((painted & drawn).any()), f"drawn {drawn.mean():.3f}")
+        for name in ("memory", "hole", "sky", "shadow"):
+            m = np.asarray(L[name], bool)
+            if m.any():
+                check(f"C3 {name} px (fills/memory) never carry the smoother paint", not bool((painted & m).any()), f"{int(m.sum())} px")
+        check("C3 the never-drawn px do carry the smoother output somewhere", bool((painted & ~drawn).any()))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h7_safety, h9_cli, h1_c1_render):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask):
         fn()
     nf = RES.count(False)
     print(f"test_rv_diffuse_hook: {len(RES) - nf} passed, {nf} failed", flush=True)

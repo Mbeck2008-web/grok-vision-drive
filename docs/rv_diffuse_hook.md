@@ -9,12 +9,16 @@
 | `--rv-smooth-budget-s` | 0 (none) | skip when elapsed + predicted smooth cost > budget; retry after 30 skips |
 | `--rv-smooth-weights` | model default | weights root; never downloads (`scripts/rv_diffuse_fetch_weights.py` does that) |
 
-Mask: observed -> VALID, world-memory -> MEMORY, everything else UNKNOWN.
+Tri-state passed to the model: observed -> VALID, world-memory -> MEMORY, everything else UNKNOWN.
 
-Failure policy: weights missing / exception / OOM / wrong output dtype or shape / bad mask -> the raw frame, one log line
-(`[GVD] rv-smooth: disabled (...)`), hook stays off for the rest of the run. The valid-pixel low-band bound
-(8x8 block means <= LOWBAND_BOUND) is re-checked on every result and projected back if violated.
+Drawn pixels: after smoothing, every DRAWN pixel is restored bit-exact from the raw frame (`out = where(drawn, rv, smoothed)`).
+"Drawn" has ONE definition, `gvd.rv_diffuse.lock.drawn_mask`: in the render path every px the scene filled (observed | hole | memory | sky | shadow),
+in the pair path `valid > 0`. It is NOT `tri != UNKNOWN` (that misses the fills). The hook requires the drawn mask; a missing mask returns the raw frame.
+So the model only fills pixels that were never drawn. The old `--rv-smooth-lock off` mode (VALID-only 8x8 low-band guard, which let the mush through) was removed.
 
-Scope: viz layer only. Nothing under `python/` (supervisor, run_vision, heartbeat/AEB/engage) imports `gvd.rv_diffuse`; `rv_far_view.py`, `model.py`, `checkpoints.json` untouched. Live RV (stub child, SHM) is not wired here.
+Failure policy: weights missing / exception / OOM / wrong output dtype or shape / bad mask / missing drawn mask -> the raw frame, one log line
+(`[GVD] rv-smooth: disabled (...)`), hook stays off for the rest of the run and is reported as `failed` (never as a budget skip).
 
-Acceptance criteria were pre-registered in `docs/rv_diffuse_hook_prereg.md` before any hook code or measurement.
+Scope: viz layer only. Nothing under `python/` (supervisor, run_vision, heartbeat/AEB/engage) imports `gvd.rv_diffuse`; `rv_far_view.py`, `checkpoints.json` untouched (`model.py` only via the plain merge of #361). Live RV (stub child, SHM) is not wired here.
+
+Acceptance criteria were pre-registered in `docs/rv_diffuse_hook_prereg.md`; the amendment `docs/rv_diffuse_hook_prereg_amend1.md` adds the drawn-pixel exactness row.

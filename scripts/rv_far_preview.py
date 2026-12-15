@@ -490,7 +490,9 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
 
         tri = tri_from_masks(layers["observed"] if layers else sc.observed, layers["memory"] if layers else None)
         # drawn px = everything the scene filled (observed, small-hole, memory, sky, shadow): the pair "valid" mask. The smoother must not repaint them
-        drawn = (layers["observed"] | layers["hole"] | layers["memory"] | layers["sky"] | layers["shadow"]) if layers else sc.observed
+        from gvd.rv_diffuse.lock import drawn_mask
+
+        drawn = drawn_mask(layers=layers) if layers else np.asarray(sc.observed, bool)
         img = smoother.apply(img, tri, elapsed_s=time.time() - t0, lock=drawn)
         smooth_m = dict(smoother.last)
     tr = future_track(clip, i)
@@ -616,9 +618,6 @@ def parse_args(argv=None):
     ap.add_argument("--rv-smooth-steps", type=int, default=1, choices=(1, 2, 3, 4), help="denoise steps per frame (default 1)")
     ap.add_argument("--rv-smooth-budget-s", type=float, default=0.0,
                     help="per-frame time budget in s: skip smoothing when elapsed + predicted cost exceeds it (0 = no budget)")
-    ap.add_argument("--rv-smooth-lock", choices=("hard", "off"), default="hard",
-                    help="hard (default): every drawn px (observed, memory, hole/sky/shadow fills) is put back bit-exact after smoothing, the model only fills "
-                         "what was never drawn; off = the old VALID-only low-band guard (comparison)")
     ap.add_argument("--rv-smooth-weights", default=None,
                     help="weights root (default: gvd-data/rv_diffuse/weights via GVD_RV_DIFFUSE_WEIGHTS / the model default)")
     return ap.parse_args(argv)
@@ -738,8 +737,7 @@ def main(argv=None) -> None:
     if a.rv_smooth != "off":
         from gvd.rv_diffuse.hook import make_hook  # lazy: only when the flag is on
 
-        smoother = make_hook(a.rv_smooth, steps=a.rv_smooth_steps, budget_s=a.rv_smooth_budget_s, weights_root=a.rv_smooth_weights,
-                              lock_mode=a.rv_smooth_lock)
+        smoother = make_hook(a.rv_smooth, steps=a.rv_smooth_steps, budget_s=a.rv_smooth_budget_s, weights_root=a.rv_smooth_weights)
         smoother.warm()  # loads now; a failure is logged once and every frame is then raw
     load_start = os.getloadavg()[0]
     if enh is not None and enh.memory is not None:
@@ -794,7 +792,7 @@ def main(argv=None) -> None:
         "max_gap_recorded_s": round(float(np.diff(clip.t[sel]).max()), 4) if len(sel) > 1 else 0.0,
         "wall_total_s": round(time.time() - wall0, 2),
     }
-    extra = {} if smoother is None else {"rv_smooth": {"mode": smoother.mode, "steps": smoother.steps, "budget_s": smoother.budget_s, "lock_mode": smoother.lock_mode,
+    extra = {} if smoother is None else {"rv_smooth": {"mode": smoother.mode, "steps": smoother.steps, "budget_s": smoother.budget_s,
                                                        "weights": smoother.weights_root, **smoother.stats}}
     (out / "metrics.json").write_text(json.dumps({**extra,
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,

@@ -193,3 +193,15 @@ The ruling names no seed list; fixed here, before any run: seeds 1,2,3,4,5,6,7,8
 - Stamped share (resolved / frames) is printed per seed and case. It is report-only offline. The offline 0.90 assertion is removed. The 0.90 floor (and the usable-share gate in the W1 checker stays >= 0.5 as the coverage gate; the 0.90 floor is a separate live row) is a NOT JUDGED row: scripts/c017_clip015_check.py-style exit 3 until the first stamped IQU45 recording; judged there at >= 0.90 next to the warp row (<=0.50).
 - The single-seed (15) results quoted before this ruling (resolved max 0.0094 / 0.0102 on the narrow cases, coverage 29/32 = 0.906) were measured BEFORE the ruling and before these seeds; they are not evidence for AC3 under the new wording.
 - The stale-State/render-lag cases of B1 run on P1 with seeds 1..5, 40 polls.
+
+---
+
+## Amendment 4c — 2026-12-15 10:3x AM CST (disclosure, written after the first run of the stale-State tests; bars unchanged)
+
+1. Found while running the B1 test "declared age = true lag": with --sim-state-age-s 0.05 and a State sampled 0.05 s early, 24 of 222 stamped frames still had true error above their declared sim_unc_s (worst 0.0105 s over, logs/c017/ with the test run
+   in this commit's session; trace logs/c017/trace_rate_bias.log: 22 of the 24 have the previous interval's sim rate k above this interval's). Cause: an anchor's offsets (half-window, State age) are in sim seconds at that anchor's LOCAL rate;
+   the stub changes the sim rate every tick (U(0.55, 1.0)), so the interval-average k under-states the earlier anchor's offset. Fix in the same commit as the ages (e02bc0c): sim_unc_s uses max(k of this interval, k of the previous interval).
+   It is a conservative change to the declared bound (it can only turn some narrow-window "read" stamps into "wide"); no bar moved. This was not in B1 as committed; it is disclosed here instead of being folded in silently.
+2. Effect on the report-only stamped share (seeds 1-8, 40 polls): narrow P2s 0.60-0.82 per seed, narrow P2e 0.51-0.80 (before: 0.71-0.89 and 0.62-0.89). P1 stays 1.00, wide cases 0.00. The 0.90 floor is not an offline assertion (Amendment 4b); the live row is NOT JUDGED.
+3. Stub assumption stated: the stub's State and frames are fresh (ages 0); tests that use the recorder defaults (0.1, 0.1) show every stamp wide.
+4. B4 outcome: logs/c017/loaddiff_commit_s.log (60 flag-off runs, box load ~20): commit_s non-zero in 6/60 runs (so commit_s stays ignored, it varies with writer-thread timing); q_mb is 0.0 on all 60 ticks-files, so it is compared, not ignored; enc_s non-zero 23/60 and q varies in 60/60 (ignored, unchanged).

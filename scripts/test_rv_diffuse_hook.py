@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Offline CPU checks for the RV smoother hook (gvd/rv_diffuse/hook.py + the --rv-smooth call site in scripts/rv_far_preview.py).
+
+Spec: /workspace/shared-cache/handoffs/rv_diff_next_historian2.md; AC: docs/rv_diffuse_hook_prereg.md (committed first).
+H1  flag OFF is byte-identical to the base (aaa1a13) render_tick: image + metrics, enhanced and plain; frozen golden md5 on Linux;
+    explicit smoother=None == omitted; CLI '--rv-smooth off' frames == frames without the flag
+H2  off: make_hook('off') is None; importing/constructing it never imports torch / diffusers / transformers
+H3  smoother raises (loader or smooth) -> raw frame object back, ONE log line over 5 frames, no retries
+H4  time budget: skip when elapsed+predicted > budget (injected clock), one retry every 30 skipped frames; elapsed alone over budget skips
+H5  guard: garbage output still gets the valid-pixel low band (8x8 block-mean dev <= 1.0); a good output is returned untouched
+H6  bad output (shape/dtype) or bad mask -> raw frame, logged once
+H7  safety path: nothing under python/ imports gvd.rv_diffuse; branch does not touch rv_far_view.py / model.py / checkpoints.json
+H9  CLI: defaults off / 1 / 0, steps outside 1..4 rejected, modes {off,sdxs,lcm}
+C1  call site: hook runs on the final scene BEFORE ribbon/ego/HUD overlays; tri mask = observed->VALID, memory->MEMORY, else UNKNOWN;
+    metrics get an rv_smooth entry only when the hook is on; world memory ingestion unchanged
+"""
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib.util
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import numpy as np  # noqa: E402
+
+from gvd_test_env import skip_check  # noqa: E402
+
+import gvd.rv_diffuse.hook as HK  # noqa: E402  (fails first: module does not exist yet)
+from gvd.rv_diffuse import MEMORY, UNKNOWN, VALID  # noqa: E402
+from gvd.rv_diffuse.consistency import block_deviation  # noqa: E402
+
+BASE_SHA = "aaa1a13"
+GOLDEN = {  # md5 of render_tick RGB on the synthetic 8-cam clip, 320x180, ticks 3/4/5, measured at base aaa1a13 (Linux, venv312)
+    ("plain", 3): "8eb882d9687445d2e5cd97405a62efba", ("plain", 4): "9d1ad966a2d5ebbb57c4c2602aa21a96",
+    ("plain", 5): "b043e96317eff7020a43689103e9dcb1", ("enh", 3): "894c1526f8c10ecc734f4a0059b39f14",
+    ("enh", 4): "b1e9b42d33ce5699b6a3c4c0df2f965d", ("enh", 5): "cd96d786fe3f040e784890d96046f752",
+}
+TIMING_KEYS = {"render_s", "peak_rss_mb", "box_load_1min", "wall_s"}
+RES: list[bool] = []
+
+
+def check(name: str, cond: bool, info: str = "") -> None:
+    print(("PASS " if cond else "FAIL ") + name, info, flush=True)
+    RES.append(bool(cond))
+
+
+class Log:
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def __call__(self, s: str) -> None:
+        self.lines.append(s)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class Fake:
+    """smooth(rv, tri, steps) stand-in. mode: 'copy' | 'garbage' | 'raise' | 'badshape' | 'baddtype'; cost advances the injected clock."""
+
+    def __init__(self, mode="copy", clock: Clock | None = None, cost=0.0):
+        self.mode, self.clock, self.cost, self.calls, self.last_steps = mode, clock, cost, 0, None
+
+    def smooth(self, rv, tri, steps=1):
+        self.calls += 1
+        self.last_steps = steps
+        if self.clock is not None:
+            self.clock.t += self.cost
+        if self.mode == "raise":
+            raise RuntimeError("boom")
+        if self.mode == "garbage":
+            return np.random.default_rng(1).integers(0, 256, rv.shape, dtype=np.uint8)
+        if self.mode == "badshape":
+            return rv[:-1]
+        if self.mode == "baddtype":
+            return rv.astype(np.float32)
+        if self.mode == "paint":
+            return np.full_like(rv, (50, 60, 70))
+        return rv.copy()
+
+
+def frame(seed=0, h=48, w=64):
+    rng = np.random.default_rng(seed)
+    rv = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    tri = np.full((h, w), VALID, np.uint8)
+    tri[:8] = UNKNOWN
+    tri[8:16] = MEMORY
+    return rv, tri
+
+
+def hook(fake_or_exc, **kw):
+    log = Log()
+    clock = kw.pop("clock", None) or Clock()
+    h = HK.SmoothHook("sdxs", loader=(fake_or_exc if callable(fake_or_exc) else (lambda: fake_or_exc)), log=log, clock=clock, **kw)
+    return h, log, clock
+
+
+def h3_failures():
+    rv, tri = frame()
+
+    def bad_loader():
+        raise FileNotFoundError("weights incomplete")
+
+    h, log, _ = hook(bad_loader)
+    outs = [h.apply(rv, tri) for _ in range(5)]
+    check("H3 loader failure: raw object returned every frame", all(o is rv for o in outs))
+    check("H3 loader failure: exactly one log line", len(log.lines) == 1 and "weights incomplete" in log.lines[0], str(log.lines))
+    fk = Fake("raise")
+    h, log, _ = hook(fk)
+    outs = [h.apply(rv, tri) for _ in range(5)]
+    check("H3 smooth raises: raw object returned every frame", all(o is rv for o in outs))
+    check("H3 smooth raises: one log line, no retries", len(log.lines) == 1 and fk.calls == 1, f"{len(log.lines)} lines, {fk.calls} calls")
+    check("H3 stats say failed", h.stats["failed"] is True and h.stats["applied"] == 0)
+
+
+def h4_budget():
+    rv, tri = frame()
+    clock = Clock()
+    fk = Fake("copy", clock, cost=0.2)
+    h, log, _ = hook(fk, budget_s=0.05, clock=clock)
+    outs = [h.apply(rv, tri) for _ in range(70)]
+    check("H4 first frame smoothed (no history)", outs[0] is not rv and fk.calls >= 1)
+    check("H4 slow smoother: calls at frames 0, 31, 62 only", fk.calls == 3, f"calls {fk.calls}")
+    check("H4 skipped frames return the raw object", sum(o is rv for o in outs) == 67, str(sum(o is rv for o in outs)))
+    check("H4 stats count skips", h.stats["skipped_budget"] == 67 and h.stats["applied"] == 3, str(h.stats))
+    fk2 = Fake("copy", clock, cost=0.001)
+    h2, _, _ = hook(fk2, budget_s=0.05, clock=clock)
+    o = [h2.apply(rv, tri) for _ in range(5)]
+    check("H4 fast smoother under budget runs every frame", fk2.calls == 5 and all(x is not rv for x in o))
+    fk3 = Fake("copy", clock, cost=0.001)
+    h3, _, _ = hook(fk3, budget_s=0.05, clock=clock)
+    check("H4 elapsed alone over budget skips (no smoother call)", h3.apply(rv, tri, elapsed_s=0.06) is rv and fk3.calls == 0)
+    fk4 = Fake("copy", clock, cost=0.03)
+    h4, _, _ = hook(fk4, budget_s=0.05, clock=clock)
+    h4.apply(rv, tri, elapsed_s=0.0)
+    check("H4 predicted 0.03 + elapsed 0.03 > 0.05 skips", h4.apply(rv, tri, elapsed_s=0.03) is rv and fk4.calls == 1)
+    check("H4 predicted 0.03 + elapsed 0.01 <= 0.05 runs", h4.apply(rv, tri, elapsed_s=0.01) is not rv and fk4.calls == 2)
+    hn, _, _ = hook(Fake("copy", clock, cost=5.0), budget_s=0.0, clock=clock)
+    check("H4 budget 0 means no budget", all(hn.apply(rv, tri, elapsed_s=99.0) is not rv for _ in range(3)))
+
+
+def h5_guard():
+    rv, tri = frame(3, 64, 64)
+    vm = tri == VALID
+    h, log, _ = hook(Fake("garbage"))
+    out = h.apply(rv, tri)
+    dev = block_deviation(out, rv, vm)
+    check("H5 garbage output: valid low band restored (<= 1.0)", out is not rv and dev <= 1.0, f"dev {dev:.3f}")
+    raw_dev = block_deviation(Fake("garbage").smooth(rv, tri), rv, vm)
+    check("H5 the garbage really was off (dev > 20 before the guard)", raw_dev > 20, f"{raw_dev:.1f}")
+    hg, _, _ = hook(Fake("copy"))
+    out2 = hg.apply(rv, tri)
+    check("H5 a good output is returned untouched", np.array_equal(out2, rv) and hg.stats["guard_applied"] == 0)
+    check("H5 garbage counted as guarded", h.stats["guard_applied"] == 1)
+    hp, _, _ = hook(Fake("copy"), steps=3)
+    hp.apply(rv, tri)
+    check("H5 steps passed through to smooth()", hp._smoother.last_steps == 3)
+
+
+def h6_bad_inputs():
+    rv, tri = frame()
+    for mode in ("badshape", "baddtype"):
+        h, log, _ = hook(Fake(mode))
+        outs = [h.apply(rv, tri) for _ in range(3)]
+        check(f"H6 {mode}: raw frame, one log line", all(o is rv for o in outs) and len(log.lines) == 1, str(log.lines))
+    h, log, _ = hook(Fake("copy"))
+    check("H6 mask shape mismatch -> raw + logged", h.apply(rv, tri[:-1]) is rv and len(log.lines) == 1)
+    h, log, _ = hook(Fake("copy"))
+    bad = tri.copy()
+    bad[0, 0] = 7
+    check("H6 mask value 7 -> raw + logged", h.apply(rv, bad) is rv and len(log.lines) == 1)
+    h, log, _ = hook(Fake("copy"))
+    check("H6 non-uint8 rv -> raw + logged", h.apply(rv.astype(np.float32), tri).dtype == np.float32 and len(log.lines) == 1)
+
+
+def h2_lazy_off():
+    code = ("import sys; import gvd.rv_diffuse.hook as h; assert h.make_hook('off') is None; "
+            "x = h.SmoothHook('off'); import numpy as np; "
+            "bad = [m for m in ('torch','diffusers','transformers') if m in sys.modules]; "
+            "print('BAD', bad) if bad else print('CLEAN')")
+    cp = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, env={"PYTHONDONTWRITEBYTECODE": "1", "PATH": "/usr/bin:/bin"})
+    check("H2 off: no torch/diffusers/transformers import, make_hook('off') is None", cp.stdout.strip() == "CLEAN", (cp.stdout + cp.stderr)[-300:])
+    check("H2 unknown mode rejected", _raises(lambda: HK.make_hook("dream")))
+    check("H2 steps 0 / 5 rejected", _raises(lambda: HK.make_hook("sdxs", steps=0, loader=lambda: Fake())) and _raises(lambda: HK.make_hook("sdxs", steps=5, loader=lambda: Fake())))
+    seen = {}
+
+    def loader_spy(name, root):
+        seen["a"] = (name, root)
+        return Fake()
+
+    for mode, ck in (("sdxs", "sdxs-512-dreamshaper"), ("lcm", "sd15-inpaint-lcm")):
+        h = HK.make_hook(mode, weights_root="/x/y", checkpoint_loader=loader_spy)
+        h.warm()
+        check(f"H2 mode {mode} -> checkpoint {ck}, weights root passed", seen.get("a") == (ck, "/x/y"), str(seen))
+
+
+def _raises(fn) -> bool:
+    try:
+        fn()
+    except ValueError:
+        return True
+    return False
+
+
+def h7_safety():
+    bad = []
+    for p in (ROOT / "python").rglob("*.py"):
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        for n in ast.walk(tree):
+            mods = []
+            if isinstance(n, ast.Import):
+                mods = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom) and n.module:
+                mods = [n.module]
+            if any(m == "gvd" or m.startswith("gvd.") for m in mods):
+                bad.append(str(p.relative_to(ROOT)))
+    check("H7 nothing under python/ imports gvd.*", not bad, str(bad[:3]))
+    cp = subprocess.run(["git", "diff", "--name-only", BASE_SHA, "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    if cp.returncode != 0:
+        skip_check("H7 diff vs base", f"git object {BASE_SHA} not available")
+        return
+    names = set(cp.stdout.split())
+    forbidden = {"python/viz/rv_far_view.py", "gvd/rv_diffuse/model.py", "gvd/rv_diffuse/checkpoints.json", "python/run_vision.py"}
+    check("H7 branch leaves rv_far_view.py / model.py / checkpoints.json / run_vision.py alone", not (names & forbidden), str(sorted(names & forbidden)))
+    check("H7 no python/ file changed", not [n for n in names if n.startswith("python/")], str([n for n in names if n.startswith("python/")]))
+
+
+def _load_P():
+    import rv_far_preview as P
+
+    return P
+
+
+def h9_cli():
+    P = _load_P()
+    a = P.parse_args(["--clip", "x", "--out", "y", "--start", "0"])
+    check("H9 defaults off / 1 / 0 / None", (a.rv_smooth, a.rv_smooth_steps, a.rv_smooth_budget_s, a.rv_smooth_weights) == ("off", 1, 0.0, None), str(a))
+    b = P.parse_args(["--clip", "x", "--out", "y", "--start", "0", "--rv-smooth", "lcm", "--rv-smooth-steps", "4", "--rv-smooth-budget-s", "2.5"])
+    check("H9 flags parse", (b.rv_smooth, b.rv_smooth_steps, b.rv_smooth_budget_s) == ("lcm", 4, 2.5))
+    for bad in (["--rv-smooth", "foo"], ["--rv-smooth-steps", "5"], ["--rv-smooth-steps", "0"]):
+        import contextlib
+        import io
+
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                P.parse_args(["--clip", "x", "--out", "y", "--start", "0"] + bad)
+            ok = False
+        except SystemExit:
+            ok = True
+        check(f"H9 rejects {' '.join(bad)}", ok)
+
+
+def _fixture():
+    import test_rv_far_preview as T
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvhook_"))
+    return tmp, T.build_clip(tmp)
+
+
+def h1_c1_render():
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("H1/C1", "cv2 not installed")
+        return
+    import shutil
+
+    P = _load_P()
+    tmp, clip_dir = _fixture()
+    try:
+        clip = P.Clip(clip_dir)
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        base_mod = None
+        cp = subprocess.run(["git", "show", f"{BASE_SHA}:scripts/rv_far_preview.py"], cwd=ROOT, capture_output=True)
+        if cp.returncode == 0:
+            import types
+
+            base_mod = types.ModuleType("rv_far_preview_base")
+            base_mod.__file__ = str(ROOT / "scripts" / "rv_far_preview.py")  # so ROOT inside the base source resolves to this checkout
+            sys.modules["rv_far_preview_base"] = base_mod
+            exec(compile(cp.stdout.decode("utf-8"), base_mod.__file__, "exec"), base_mod.__dict__)
+        else:
+            skip_check("H1 vs base aaa1a13", f"git object {BASE_SHA} not available (shallow checkout)")
+        results = {}
+        for kind in ("plain", "enh"):
+            enh_new = enh_old = enh_none = None
+            Bc = base_mod.Clip(clip_dir) if base_mod else None
+            if kind == "enh":
+                enh_new = P.make_enhance(clip)
+                P.warm_memory(clip, enh_new, 0, 3, "all", road)
+                enh_none = P.make_enhance(clip)
+                P.warm_memory(clip, enh_none, 0, 3, "all", road)
+                if base_mod:
+                    enh_old = base_mod.make_enhance(Bc)
+                    base_mod.warm_memory(Bc, enh_old, 0, 3, "all", road)
+            for k in (3, 4, 5):
+                img_a, m_a = P.render_tick(clip, k, chase, None, "all", road, "green", 10.0, enh=enh_new)
+                img_n, m_n = P.render_tick(clip, k, chase, None, "all", road, "green", 10.0, enh=enh_none, smoother=None)
+                results[(kind, k)] = hashlib.md5(img_a.tobytes()).hexdigest()
+                ma = {x: y for x, y in m_a.items() if x not in TIMING_KEYS}
+                mn = {x: y for x, y in m_n.items() if x not in TIMING_KEYS}
+                check(f"H1 {kind} tick {k}: smoother=None == omitted (image + metrics)", np.array_equal(img_a, img_n) and ma == mn and "rv_smooth" not in m_n)
+                if base_mod:
+                    img_b, m_b = base_mod.render_tick(Bc, k, chase, None, "all", road, "green", 10.0, enh=enh_old)
+                    mb = {x: y for x, y in m_b.items() if x not in TIMING_KEYS}
+                    check(f"H1 {kind} tick {k}: byte-identical to base {BASE_SHA} (image + metrics)", img_a.tobytes() == img_b.tobytes() and ma == mb)
+        if sys.platform == "linux":
+            check("H1 frozen golden md5 (6 renders, measured at base)", results == GOLDEN, str({k: v for k, v in results.items() if GOLDEN[k] != v}))
+        else:
+            skip_check("H1 golden md5", "linux-only (float determinism)")
+        # CLI: explicit --rv-smooth off == flag omitted
+        frames = {}
+        for tag, extra in (("omit", []), ("off", ["--rv-smooth", "off"])):
+            out = tmp / f"cli_{tag}"
+            cp = subprocess.run([sys.executable, str(ROOT / "scripts" / "rv_far_preview.py"), "--clip", str(clip_dir), "--out", str(out), "--start", "3",
+                                 "--frames", "3", "--width", "480", "--height", "270", "--target-fps", "30"] + extra, capture_output=True, text=True,
+                                env={"PYTHONDONTWRITEBYTECODE": "1", "PATH": "/usr/bin:/bin"})
+            if cp.returncode != 0:
+                check(f"H1 CLI {tag} runs", False, cp.stderr[-300:])
+                return
+            frames[tag] = [p.read_bytes() for p in sorted((out / "frames").glob("*.png"))]
+        check("H1 CLI '--rv-smooth off' frames byte-identical to the flag omitted", frames["omit"] and frames["omit"] == frames["off"], f"{len(frames['omit'])} frames")
+
+        # C1: call site before overlays, tri mask from layers, metrics only when on, memory ingestion unchanged
+        class Spy(Fake):
+            def __init__(self):
+                super().__init__("paint")
+                self.tri_seen = None
+                self.img_seen = None
+
+        class SpyHook:
+            def __init__(self):
+                self.fake = Spy()
+                self.last = {"status": "applied"}
+
+            def apply(self, img, tri, elapsed_s=0.0):
+                self.fake.tri_seen, self.fake.img_seen = tri.copy(), img.copy()
+                self.elapsed = elapsed_s
+                return self.fake.smooth(img, tri)
+
+        enh_on = P.make_enhance(clip)
+        P.warm_memory(clip, enh_on, 0, 3, "all", road)
+        enh_off = P.make_enhance(clip)
+        P.warm_memory(clip, enh_off, 0, 3, "all", road)
+        spy = SpyHook()
+        img_on, m_on = P.render_tick(clip, 4, chase, None, "all", road, "green", 10.0, enh=enh_on, smoother=spy)
+        img_off, m_off = P.render_tick(clip, 4, chase, None, "all", road, "green", 10.0, enh=enh_off)
+        L = enh_on.last
+        tri = spy.fake.tri_seen
+        want = np.full(L["observed"].shape, UNKNOWN, np.uint8)
+        want[L["memory"]] = MEMORY
+        want[L["observed"]] = VALID
+        check("C1 tri mask: observed->VALID, memory->MEMORY, rest UNKNOWN", np.array_equal(tri, want) and (tri == VALID).any())
+        solid = np.all(img_on == (50, 60, 70), axis=2)
+        check("C1 hook output is the scene; overlays (ribbon/HUD) are drawn AFTER it", 0.2 < solid.mean() < 1.0 and not np.array_equal(img_on, img_off), f"solid {solid.mean():.3f}")
+        check("C1 hook input is the scene without overlays (differs from the finished frame, same size)",
+              spy.fake.img_seen.shape == img_on.shape and bool((spy.fake.img_seen != img_off).any()))
+        check("C1 metrics carry rv_smooth only when on", "rv_smooth" in m_on and "rv_smooth" not in m_off)
+        check("C1 world memory ingestion identical with the hook on", len(enh_on.memory) == len(enh_off.memory))
+        check("C1 elapsed time handed to the hook", spy.elapsed >= 0.0)
+        # legacy (no enh) path: tri from sc.observed
+        spy2 = SpyHook()
+        P.render_tick(clip, 4, chase, None, "all", road, "green", 10.0, smoother=spy2)
+        t2 = spy2.fake.tri_seen
+        check("C1 plain path: tri has only VALID/UNKNOWN", set(np.unique(t2).tolist()) <= {UNKNOWN, VALID} and (t2 == VALID).any())
+
+        # C2: end to end through main(): flag on with a fake smoother (patched make_hook) vs the failure path with real (absent) weights
+        import cv2
+
+        def run_main(tag, extra):
+            out = tmp / f"main_{tag}"
+            P.main(["--clip", str(clip_dir), "--out", str(out), "--start", "3", "--frames", "3", "--width", "480", "--height", "270",
+                    "--target-fps", "30"] + extra)
+            return out
+
+        orig = HK.make_hook
+        HK.make_hook = lambda mode, **kw: HK.SmoothHook(mode, loader=lambda: Fake("paint"), **kw)
+        try:
+            out_on = run_main("on", ["--rv-smooth", "sdxs", "--rv-smooth-steps", "2", "--rv-smooth-budget-s", "30"])
+        finally:
+            HK.make_hook = orig
+        import json
+
+        mj = json.loads((out_on / "metrics.json").read_text())
+        pngs = sorted((out_on / "frames").glob("*.png"))
+        on_bytes = [p.read_bytes() for p in pngs]
+        painted = float(np.all(cv2.imread(str(pngs[0])) == (70, 60, 50), axis=2).mean())  # BGR of the fake's (50, 60, 70)
+        check("C2 main(--rv-smooth sdxs): every frame went through the hook, steps/budget recorded",
+              mj.get("rv_smooth", {}).get("applied") == len(pngs) and mj["rv_smooth"]["steps"] == 2 and mj["rv_smooth"]["budget_s"] == 30.0, str(mj.get("rv_smooth")))
+        check("C2 main: written frames carry the smoother output (differ from flag off, painted px present; VALID px kept raw by the guard)",
+              on_bytes != frames["off"] and painted > 0.0 and mj["rv_smooth"]["guard_applied"] == len(pngs), f"painted {painted:.3f}")
+        check("C2 main: per-frame metrics carry rv_smooth status", all(f.get("rv_smooth", {}).get("status", "").startswith("applied") for f in mj["frames"]))
+        cp = subprocess.run([sys.executable, str(ROOT / "scripts" / "rv_far_preview.py"), "--clip", str(clip_dir), "--out", str(tmp / "cli_fail"), "--start", "3",
+                             "--frames", "3", "--width", "480", "--height", "270", "--target-fps", "30", "--rv-smooth", "sdxs",
+                             "--rv-smooth-weights", str(tmp / "no_weights_here")], capture_output=True, text=True, env={"PYTHONDONTWRITEBYTECODE": "1", "PATH": "/usr/bin:/bin"})
+        fr_fail = [p.read_bytes() for p in sorted((tmp / "cli_fail" / "frames").glob("*.png"))]
+        check("C2 weights missing: exit 0, frames byte-identical to flag off, exactly one rv-smooth log line",
+              cp.returncode == 0 and fr_fail == frames["off"] and cp.stdout.count("[GVD] rv-smooth: disabled") == 1, (cp.stdout + cp.stderr)[-200:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main() -> None:
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h6_bad_inputs, h7_safety, h9_cli, h1_c1_render):
+        fn()
+    nf = RES.count(False)
+    print(f"test_rv_diffuse_hook: {len(RES) - nf} passed, {nf} failed", flush=True)
+    if nf:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

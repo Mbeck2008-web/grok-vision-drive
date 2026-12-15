@@ -205,7 +205,10 @@ def check_ruling_1135_edges(td: Path, share_rows, S) -> None:
         return [dict(r_, ego=dict(r_["ego"], sim_t=r_["ego"]["sim_t"] + (ds if i >= at else 0.0))) for i, r_ in enumerate(rows)]
     ok_rows = with_ages(base)
     on_merits("rate_obs_ok", ok_rows)
-    on_merits("rate_obs_equal", with_jump(ok_rows, 1.1 * 0.2 - 0.1))
+    eq_rows = with_jump(ok_rows, 0.12)  # jump interval 0.22 sim s / 0.2 perf s; declare exactly that float as the ceiling
+    kj = ((10.0 + 0.1 * 50 + 0.12) - (10.0 + 0.1 * 49 + 0.0)) / ((100.0 + 0.2 * 50) - (100.0 + 0.2 * 49))
+    eq_rows = [dict(r_, cams={c: dict(m, sim_rate_max_s=kj) if "sim_how" in m else m for c, m in r_["cams"].items()}) for r_ in eq_rows]
+    on_merits("rate_obs_equal", eq_rows)
     not_judged("rate_obs_over", with_jump(ok_rows, 1.1001 * 0.2 - 0.1), "over the declared")
     not_judged("rate_obs_way_over", with_jump(ok_rows, 0.5), "over the declared")
     nopc = [dict(r_, ego={k: v for k, v in r_["ego"].items() if k != "sim_pc"}) for r_ in ok_rows]

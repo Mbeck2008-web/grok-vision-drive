@@ -926,7 +926,8 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
 
 
 def render_memory_far(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray, *, fade: bool = True,
-                      dilate_px: int = _F.MEMORY_DILATE_PX, voxel_m: float = _F.MEMORY_VOXEL_M, renderer=None):
+                      dilate_px: int = _F.MEMORY_DILATE_PX, voxel_m: float = _F.MEMORY_VOXEL_M, renderer=None,
+                      age_tiers_s=None):
     """v7: ``rv_far_view.render_memory`` with the occluder fade (the opt-in far path's memory layer).
 
     The fresh cloud is faded by ``render_far`` but the memory layer was drawn opaque (``occluder_alpha`` never saw its points), so a tunnel
@@ -934,14 +935,15 @@ def render_memory_far(pts, rgb, foot, age_s, chase: CameraPose, observed: np.nda
     the same ``occluder_alpha`` (points already in the chase frame, like ``render_memory``): solid points render as usual; faded ones are drawn
     in ``FADE_LEVELS`` alpha layers, most transparent first, blended over what the solid memory layer shows (never over something nearer).
     With nothing faded (or ``fade=False``) the result is ``render_memory`` exactly. ``label`` = age in ms, as in ``render_memory``.
-    ``renderer`` goes to every ``render_memory`` call (rv-splats round splats; None = square tiles)."""
+    ``renderer`` goes to every ``render_memory`` call (rv-splats round splats; None = square tiles).
+    rv-nearest-time-fill ``age_tiers_s`` goes to every ``render_memory`` call too (None = unchanged): newest age tier wins inside each call."""
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(rgb, np.uint8).reshape(-1, 3)
     ft = np.asarray(foot, np.float64).reshape(-1)
     age = np.asarray(age_s, np.float64).reshape(-1)
     alpha = occluder_alpha(p, chase) if (fade and len(p)) else np.ones(len(p), np.float32)
     solid = alpha >= 0.999
-    base = _F.render_memory(p[solid], cols[solid], ft[solid], age[solid], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m, renderer=renderer)
+    base = _F.render_memory(p[solid], cols[solid], ft[solid], age[solid], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m, renderer=renderer, age_tiers_s=age_tiers_s)
     if solid.all():
         return base
     rgbf = base.rgb.astype(np.float64)
@@ -956,7 +958,7 @@ def render_memory_far(pts, rgb, foot, age_s, chase: CameraPose, observed: np.nda
         if sel.size == 0:
             continue
         a_k = FADE_ALPHA_FLOOR + (1.0 - FADE_ALPHA_FLOOR) * k / (FADE_LEVELS - 1)
-        lay = _F.render_memory(p[sel], cols[sel], ft[sel], age[sel], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m, renderer=renderer)
+        lay = _F.render_memory(p[sel], cols[sel], ft[sel], age[sel], chase, observed, dilate_px=dilate_px, voxel_m=voxel_m, renderer=renderer, age_tiers_s=age_tiers_s)
         show = lay.observed & (~base.observed | (lay.depth_m < base.depth_m))
         rgbf[show] = a_k * lay.rgb[show].astype(np.float64) + (1.0 - a_k) * rgbf[show]
         new = show & ~obs

@@ -538,6 +538,7 @@ MEMORY_MAX_AGE_S: float = 10.0
 MEMORY_MAX_VOXELS: int = 12_000_000
 MEMORY_VEHICLE_MARGIN_M: float = 1.5
 MEMORY_DILATE_PX: int = 8
+MEMORY_AGE_TIERS_S: tuple = (0.25, 0.5, 1.0, 2.0, 4.0)  # rv-nearest-time-fill: age tier edges (s) for render_memory(age_tiers_s=)
 MEMORY_FOOT_VOXEL_FACTOR: float = 2.0  # a stored memory point covers at least 2 voxel pitches (worst case: points in
 # neighbouring voxels sit at opposite voxel corners, almost 2 pitches apart; diagonal sqrt(2) x that in 3D is
 # foreshortened on the ground), so voxel-pitch gaps are not painted as the "never seen" shadow
@@ -793,7 +794,7 @@ def memory_render_footprint(foot, voxel_m: float = MEMORY_VOXEL_M) -> np.ndarray
 
 
 def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray,
-                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M, renderer=None) -> SplatRender:
+                  dilate_px: int = MEMORY_DILATE_PX, voxel_m: float = MEMORY_VOXEL_M, renderer=None, age_tiers_s=None) -> SplatRender:
     """Splat memory points (already in the chase's frame) only near pixels nothing observes.
 
     Each point is splatted with at least ``MEMORY_FOOT_VOXEL_FACTOR * voxel_m`` so the one-point-per-voxel
@@ -804,6 +805,10 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
 
     rv-splats ``renderer`` (default None = ``render_splats``, square tiles): ``f(pts, cols, foot, chase, labels=)`` -> SplatRender, e.g.
     ``rv_far_depth.render_round_splats`` so the memory layer is drawn with the same round splats as the live points.
+
+    rv-nearest-time-fill ``age_tiers_s`` (default None = one depth-sorted pass, unchanged): ascending age edges in s. Points are split into
+    age tiers (age < e0, e0..e1, ..., >= e_last), each tier is drawn on its own (nearest depth wins inside a tier), and a pixel takes the
+    NEWEST tier that covers it; older tiers fill only pixels the newer tiers left empty (coverage never shrinks). Output ignores input order.
     """
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     h, w = int(chase.height), int(chase.width)
@@ -821,8 +826,25 @@ def render_memory(pts, rgb, foot, age_s, chase: CameraPose, observed: np.ndarray
     ui, vi = np.where(ok, u, 0).astype(np.int64), np.where(ok, v, 0).astype(np.int64)
     sel = np.nonzero(ok & near[vi, ui])[0]
     labels = np.rint(np.asarray(age_s, np.float64).reshape(-1)[sel] * 1000.0).astype(np.int32)
-    return (render_splats if renderer is None else renderer)(p[sel], np.asarray(rgb, np.uint8).reshape(-1, 3)[sel],
-                                                             memory_render_footprint(foot, voxel_m)[sel], chase, labels=labels)
+    draw = render_splats if renderer is None else renderer
+    cols, fp = np.asarray(rgb, np.uint8).reshape(-1, 3)[sel], memory_render_footprint(foot, voxel_m)[sel]
+    if age_tiers_s is None or sel.size == 0:
+        return draw(p[sel], cols, fp, chase, labels=labels)
+    tier = np.searchsorted(np.asarray(age_tiers_s, np.float64), np.asarray(age_s, np.float64).reshape(-1)[sel], side="right")
+    out = None
+    for k in np.unique(tier):  # newest tier first
+        m = np.nonzero(tier == k)[0]
+        lay = draw(p[sel][m], cols[m], fp[m], chase, labels=labels[m])
+        if out is None:
+            rgb_o, dep_o, obs_o, lab_o, hgt_o, n_o = (np.array(lay.rgb), np.array(lay.depth_m), np.array(lay.observed),
+                                                       np.array(lay.label), np.array(lay.height_m), int(lay.point_count))
+            out = True
+            continue
+        new = np.asarray(lay.observed, bool) & ~obs_o
+        rgb_o[new], dep_o[new], lab_o[new], hgt_o[new] = lay.rgb[new], lay.depth_m[new], lay.label[new], lay.height_m[new]
+        obs_o |= new
+        n_o += int(lay.point_count)
+    return SplatRender(rgb_o, dep_o, obs_o, lab_o, n_o, hgt_o)
 
 
 def fill_unobserved(img_rgb: np.ndarray, observed: np.ndarray, layer: SplatRender):

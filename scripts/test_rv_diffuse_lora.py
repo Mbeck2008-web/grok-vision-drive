@@ -326,18 +326,19 @@ def test_synth_holes_in_layer1_and_loss_breakdown_logged() -> None:
 
 
 def test_synth_geo_bev_does_not_leak_target() -> None:
-    """Skeptic minor (data.py synth_geo): the synthetic BEV colour must not be derived from the target (oracle)."""
-    from gvd.rv_diffuse.data import synth_geo
-    sp = synth_pair(4, 64, 64)
-    d1, b1 = synth_geo(np.random.default_rng(1), sp["target"], sp["valid"])
-    other = (255 - sp["target"]).astype(np.uint8)
-    d2, b2 = synth_geo(np.random.default_rng(1), other, sp["valid"])
-    assert np.array_equal(d1, d2)
-    assert np.array_equal(np.nan_to_num(b1, nan=-1), np.nan_to_num(b2, nan=-1)), "synth BEV changes with the target: leak"
-    known = np.isfinite(b1[..., 0])
-    err_rv = float(np.abs(b1[..., 1:][known] - sp["rv"][known].astype(np.float32)).mean())
-    err_tg = float(np.abs(b1[..., 1:][known] - sp["target"][known].astype(np.float32)).mean())
-    assert err_rv < err_tg, (err_rv, err_tg)                  # BEV colour follows rv (what other cameras saw), not target
+    """Skeptic minor (data.py synth_geo): the synthetic BEV colour must not be derived from the target (oracle).
+    Checked on synth_pair itself: BEV colour must be closer to rv than to the target."""
+    er, et = [], []
+    for seed in range(4, 10):
+        sp = synth_pair(seed, 64, 64)
+        known = np.isfinite(sp["bev"][..., 0])
+        import cv2
+        brv = cv2.GaussianBlur(sp["rv"], (0, 0), 1.5).astype(np.float32)      # the generator's blur of rv
+        btg = cv2.GaussianBlur(sp["target"], (0, 0), 1.5).astype(np.float32)  # the old (leaking) source
+        er.append(float(np.abs(sp["bev"][..., 1:][known] - brv[known]).mean()))
+        et.append(float(np.abs(sp["bev"][..., 1:][known] - btg[known]).mean()))
+    assert np.mean(er) < 0.5 * np.mean(et), (er, et)
+
 
 def test_lowband_guard_survives_training() -> None:
     from gvd.rv_diffuse.consistency import block_deviation

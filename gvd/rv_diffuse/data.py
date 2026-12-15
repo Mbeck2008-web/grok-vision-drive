@@ -459,16 +459,17 @@ def synth_pair(seed: int, h: int = 128, w: int = 128) -> dict:
     rng = np.random.default_rng(seed)
     target = synth_scene(rng, h, w)
     rv, valid, band = synth_damage(rng, target)
-    depth, bev = synth_geo(np.random.default_rng([seed, 7]), target, valid)
+    depth, bev = synth_geo(np.random.default_rng([seed, 7]), rv, valid)
     return {"rv": rv, "valid": valid, "tri": valid, "target": target, "band": band, "depth": depth, "bev": bev,
             "meta": {"clip": f"synthetic-{seed}", "t": 0, "cam": "synthetic"}}
 
 
-def synth_geo(rng: np.random.Generator, target: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def synth_geo(rng: np.random.Generator, rv: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Synthetic 3D planes for a synthetic pair (own rng: rv / valid / target are unchanged by this).
     depth: flat ground below a horizon row (pinhole: d ~ 1/(row - horizon)), no fused point in sky or in
-    UNKNOWN holes. bev: height 0 on the ground, colour = the true scene slightly blurred (other cameras saw
-    it), ~10 % of cells unknown, none above the horizon. So the BEV carries information inside the holes."""
+    UNKNOWN holes. bev: height 0 on the ground, colour = rv (the render, i.e. what the source cameras saw)
+    slightly blurred + noise, ~10 % of cells unknown, none above the horizon. Never the target: the target is the
+    held-out camera view, so a target-derived BEV would leak the answer (Skeptic 3f972ba minor)."""
     h, w = valid.shape
     hz = 0.4 * h
     rows = np.arange(h, dtype=np.float32)[:, None] - hz
@@ -476,7 +477,8 @@ def synth_geo(rng: np.random.Generator, target: np.ndarray, valid: np.ndarray) -
     depth = np.broadcast_to(depth, (h, w)).copy()
     depth[valid == UNKNOWN] = 0.0
     bev = np.zeros((h, w, 4), np.float32)
-    bev[..., 1:] = cv2.GaussianBlur(target, (0, 0), 1.5).astype(np.float32)
+    bev[..., 1:] = np.clip(cv2.GaussianBlur(rv, (0, 0), 1.5).astype(np.float32)
+                          + rng.normal(0, 4, rv.shape), 0, 255)
     unknown = (rng.random((h, w)) < 0.1) | np.broadcast_to(rows <= 0, (h, w))
     bev[..., 0] = np.where(unknown, np.nan, 0.0)
     bev[unknown, 1:] = 0.0

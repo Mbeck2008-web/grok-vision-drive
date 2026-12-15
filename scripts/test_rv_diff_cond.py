@@ -894,6 +894,9 @@ def check_single_fusion_path(tmp0: Path) -> None:
                 for k in ("depth", "bev", "geo"):
                     assert z[k].tobytes() == direct[k].tobytes(), (name, f.name, k)
                 assert info["source_cams"] == m["source_cams"] and m["cam"] not in info["source_cams"]
+                if not mt:  # the opt-in is OFF by default on the public function itself
+                    d0, b0, i0 = real(P.Clip(clip_dir), m["row"], m["cam"], m["crop"], m["size"])
+                    assert d0.tobytes() == depth.tobytes() and b0.tobytes() == bev.tobytes() and "px_mem" not in i0
                 n_mem += int(info.get("px_mem", 0) > 0)
             assert (n_mem >= 2) == bool(mt), (name, n_mem)
     finally:

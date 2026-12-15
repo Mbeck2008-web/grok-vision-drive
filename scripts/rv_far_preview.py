@@ -46,6 +46,7 @@ from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_fr
 from python.viz import rv_bev_densify as DZ  # noqa: E402
 from python.viz import rv_far_depth as RFD  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
+from python.viz import rv_smear as RS  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
     FAR_CHASE_FOV_V_DEG,
     FAR_CHASE_PITCH_DEG,
@@ -98,6 +99,8 @@ class Clip:
         self.held_out = None  # rv-3d-densify: --held-out CAM: that camera is skipped in gather(), so no render, memory, warm-up, retexture or sky sample ever sees it
         self.bev_memory = None  # rv-3d-densify: DZ.BevMemory, created on first use when bev_densify is on
         self.bev_densify = False  # rv-3d-densify: --bev-densify (opt-in); off = output byte-identical to before
+        self.smear_cap_px = None  # rv-smear A': --smear-cap-px N, off-ground splats at most N px wide (default off = unchanged)
+        self.smear_edge = None  # rv-smear B: --smear-edge shrink, depth-edge points drawn as 1 px dots (default off = unchanged)
         self.splat_px = None  # rv-splats: --splat-px (far path only): round splats of this minimum diameter instead of dots / rectangles
         clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
@@ -215,11 +218,12 @@ SKY_SAMPLE_STEP = 3  # every 3rd pixel in x and y is enough to colour a smooth s
 
 def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
            budget: int | None = None, cache: dict | None = None, sky_out: list | None = None,
-           stats: dict | None = None, nbr_out: list | None = None):
+           stats: dict | None = None, nbr_out: list | None = None, edge_out: list | None = None):
     """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks}).
 
     ``cache`` receives ``{cam: (frame tick, RGB, planar depth m)}`` for re-texturing; ``sky_out`` receives
     ``(ray dirs, RGB)`` of the cameras' own sky pixels (sky class or sensor no-return).
+    rv-smear: ``edge_out`` receives the (N,) depth-edge mask of the returned cloud (rv_smear.depth_edge_mask on the source-grid neighbours).
     """
     sky = clip.sem.get("SKY", -999)
     stride = STRIDE if stride is None else int(stride)
@@ -269,6 +273,14 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
             if pick.any():
                 sky_out.append((_sky_rays(cam, pick, tf), rgb[pick]))
     cloud = F.merge_cameras(items, POINT_BUDGET if budget is None else int(budget))
+    if edge_out is not None:  # rv-smear B (opt-in): source-grid depth edges of the merged cloud
+        if (POINT_BUDGET if budget is None else budget) is not None:
+            raise ValueError("rv-smear depth edges need the unthinned cloud (no --point-budget)")
+        order = {c: k for k, c in enumerate(F.RV_FAR_RIG)}
+        centres = {order[cid]: (np.asarray(view.cam.pos, np.float64) if tf is None else F.rigid(np.asarray(view.cam.pos, np.float64)[None, :], *tf)[0])
+                   for cid, view, tf in items}
+        nb = RFD.merged_neighbours(items) if cloud.pts.shape[0] else np.empty((0, 4), np.int32)
+        edge_out.append(RS.depth_edge_mask(cloud.pts, cloud.cam_index, nb, centres))
     if nbr_out is not None and clip.far_at_cap and (POINT_BUDGET if budget is None else budget) is None and cloud.pts.shape[0]:
         nb = RFD.merged_neighbours(items)  # v5: source-grid neighbours of the merged cloud (only when nothing was thinned)
         if nb.shape[0] == cloud.pts.shape[0]:
@@ -579,7 +591,10 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
     nbr_out: list = []
-    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out)
+    smear_cap, smear_edge = getattr(clip, "smear_cap_px", None), getattr(clip, "smear_edge", None)  # Clip stand-ins (tests) are off
+    edge_out: list | None = [] if smear_edge else None
+    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats, nbr_out=nbr_out,
+                         **({} if edge_out is None else {"edge_out": edge_out}))
     pts = cloud.pts
     rc, bev = cloud, None  # rc: the cloud that is drawn (== cloud unless --bev-densify); memory always ingests the gathered cloud
     if getattr(clip, "bev_densify", False):  # Clip stand-ins built without __init__ (tests) are off
@@ -592,6 +607,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     # strictly nearer points still win by depth. The returned cloud keeps camera points first.
     d_pts, d_cols, d_foot, d_lab, d_nbr = pts, rc.cols, rc.foot, rc.labels, (nbr_out[0] if nbr_out else None)
     n_cam = cloud.pts.shape[0]
+    order = None
     if bev is not None and pts.shape[0] > n_cam:
         order = np.concatenate([np.arange(n_cam, pts.shape[0]), np.arange(n_cam)])
         inv = np.empty_like(order)
@@ -600,9 +616,26 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         if d_nbr is not None:
             nb2 = d_nbr[order]
             d_nbr = np.where(nb2 >= 0, inv[np.where(nb2 >= 0, nb2, 0)], -1).astype(d_nbr.dtype)
+    smear_s = None
+    smear_far = None
+    if smear_cap is not None or smear_edge:  # rv-smear (opt-in): shrink footprints only; positions / colours / draw order untouched
+        t_sm = time.time()
+        e = None
+        if smear_edge:  # appended memory / fill points have no source-grid neighbours: never edges
+            e = np.concatenate([edge_out[0], np.zeros(pts.shape[0] - n_cam, bool)])
+            e = e if order is None else e[order]
+        ground = bev_ids(clip)[0] if smear_cap is not None else ()
+        adj = RS.adjust_foot(d_pts, d_foot, d_lab, chase, cap_px=smear_cap, ground_ids=ground, edge=e)
+        if clip.far_at_cap:  # far path: render_far applies adj to its square splats and the cap / dot masks to its gap rectangles
+            capm = None if smear_cap is None else ~np.isin(np.asarray(d_lab).reshape(-1), np.asarray(sorted(ground), np.int64))
+            smear_far = (adj, None if smear_cap is None else RS.cap_radius(smear_cap), capm, e)
+        else:
+            d_foot = adj
+        smear_s = round(time.time() - t_sm, 3)
     if clip.far_at_cap:  # opt-in far path: far splats are dots, occluders on the camera -> ego line of sight fade
         sc = RFD.render_far(d_pts, d_cols, d_foot, chase, labels=d_lab, neighbours=d_nbr,
-                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px}))
+                            **({} if clip.splat_px is None else {"splat_px": clip.splat_px}),
+                            **({} if smear_far is None else {"smear": smear_far}))
     else:
         sc = F.render_splats(d_pts, d_cols, d_foot, chase, labels=d_lab)
     img = sc.rgb.copy()
@@ -678,6 +711,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     }
     if bev is not None:
         m["bev"] = bev
+    if smear_s is not None:
+        m["smear"] = {"cap_px": smear_cap, "edge": smear_edge, "smear_s": smear_s}
     fill_line = ""
     if enh is not None:
         touched = layers["hole"] | layers["memory"] | layers["sky"] | layers["shadow"]
@@ -774,6 +809,10 @@ def parse_args(argv=None):
                     help="rv-3d-densify: fuse the cameras in a world BEV and fill small ground holes before rendering (off = unchanged)")
     ap.add_argument("--held-out", choices=RIG, default=None,
                     help="rv-3d-densify: this camera is never fused and never remembered (held out for a review render from its own pose)")
+    ap.add_argument("--smear-cap-px", type=int, default=None,
+                    help="rv-smear A' (opt-in, default off): off-ground splats at most this many px wide; ground splats keep their size")
+    ap.add_argument("--smear-edge", choices=("shrink",), default=None,
+                    help="rv-smear B (opt-in, default off): points on a source-grid depth edge (> 20%% range jump) drawn as 1 px dots")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
     return ap.parse_args(argv)
 
@@ -889,6 +928,13 @@ def main(argv=None) -> None:
     if a.splat_px is not None and not a.far_at_cap:
         raise SystemExit("--splat-px needs --far-at-cap")
     clip.splat_px = splat_px_from_args(a)
+    if clip.splat_px is not None and (a.smear_cap_px is not None or a.smear_edge):
+        raise SystemExit("rv-smear flags (--smear-cap-px / --smear-edge) cannot be combined with --splat-px: round splats use "
+                         "diameter max(splat_px, footprint), so the A'/B footprint limits do not bound the drawn splat")
+    if a.smear_cap_px is not None:
+        RS.cap_radius(a.smear_cap_px)  # >= 1, integer
+    clip.smear_cap_px = a.smear_cap_px
+    clip.smear_edge = a.smear_edge
     clip.bev_densify = bool(a.bev_densify)
     clip.held_out = a.held_out
     out = Path(a.out)

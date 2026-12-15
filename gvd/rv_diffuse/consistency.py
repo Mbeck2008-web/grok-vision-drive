@@ -134,17 +134,22 @@ def project_lowband(out: np.ndarray, rv: np.ndarray, vm: np.ndarray, *, sigma: f
 
 
 def hard_blend(out: np.ndarray, rv: np.ndarray, tri: np.ndarray, feather_px: int = 0) -> np.ndarray:
-    """strict mode: VALID px = rv exactly; with feather_px > 0, MEMORY px within that distance of a
-    VALID px fade from rv to the model (UNKNOWN px are never blended toward rv: rv there is junk)."""
+    """strict helper: every non-hole px (VALID and MEMORY) = rv exactly; UNKNOWN px keep the model output.
+    feather_px is ignored (kept for signature compatibility): it used to fade MEMORY px toward rv, but MEMORY
+    is evidence and is copied bit-exact (Skeptic finding 4 on 6ae761d)."""
     out = np.array(out, dtype=np.float64, copy=True)
-    vm = tri == VALID
-    if feather_px > 0 and vm.any() and not vm.all():
-        dist = cv2.distanceTransform((~vm).astype(np.uint8), cv2.DIST_L2, 3)
-        w = np.clip(1.0 - dist / float(feather_px + 1), 0.0, 1.0)
-        w[tri != MEMORY] = 0.0
-        w = w[..., None]
-        out = w * rv.astype(np.float64) + (1.0 - w) * out
-    out[vm] = rv[vm]
+    keep = np.asarray(tri) != UNKNOWN
+    out[keep] = rv[keep]
+    return out
+
+
+def keep_non_holes(out: np.ndarray, rv: np.ndarray, tri: np.ndarray) -> np.ndarray:
+    """strict default (CHANGE 7:52): every px that is not a true hole (VALID, MEMORY, and sky = MEMORY) = rv
+    bit-exact; only UNKNOWN px keep the model output. MEMORY counts as evidence (world memory), so it is
+    never repainted."""
+    out = np.array(out, dtype=np.float64, copy=True)
+    keep = np.asarray(tri) != UNKNOWN
+    out[keep] = rv[keep]
     return out
 
 

@@ -253,3 +253,24 @@ Decision (Skeptic's second option): a DECLARED sim-rate ceiling.
 - The stub's rate is at most 1.0 x 1.05 (wobble) = 1.05, so its tests declare --sim-rate-max 1.1; the stress declares 2.7 (max 2.5 x 1.05 = 2.625). These are named test assumptions. With the 3.0 default every live stamp stays wide anyway (the ages are unproven too), so the live behaviour does not change; the report-only stub share drops (ceiling 1.1 vs the mean rate).
 - Liveness test "small declared ages still resolve" uses ages 0.004 (was 0.01), because the ceiling raises the bound; the 0.02 s bar on resolved frames and the 100% fallback-honesty rule are unchanged.
 - Required result after the fix: the F3 stress (same cases, seeds, polls) has 0 frames over their declared bound and 0 resolved frames above 0.02 s; AC3 matrix (seeds 1-8) unchanged rules. The in-tick rate variation is still not modelled (disclosed).
+
+---
+
+## Amendment 6 — 2026-12-15 (GVD ruling 11:35 AM CT on 959a6ba; committed before any measurement for it)
+
+GVD ruling, quoted from /workspace/shared-cache/handoffs/c017_ruling_1135.md:
+"(1) Ratified: an age floor of 0.1 s / 0.1 s and a sim-rate ceiling of 3.0. The ceiling is a fail-safe bound, not a tuned value (it comes from one clip015 observation, 2.5). Over the ceiling or under the floor without a verified --sim-probe-ref, exit 3 and fail closed. Never clamp. Tests must cover the floor, the ceiling, and both sides of the edge.
+(2) Ratified: PROBE_MIN_N=100. With fewer samples, fail closed the same way.
+(3) Added: P-R, a sim-rate ceiling probe, joins the IQU45 live-prove list. It stays UNPROVEN until it runs on IQU45.
+F4: accepted. A PASS requires Skeptic to re-measure W1 from the raw frames. The drop in the report-only narrow share (0.11-0.29) gets reported, not gated."
+
+Plan:
+- Audit: no clamp may exist on declared ages / ceiling (recorder records what was declared; checkers judge, never rewrite). If one is found it is removed, test first.
+- Edge tests for BOTH live checkers (ages_gate path), exact edges and just past them:
+  - state age 0.1 / 0.1001 and render age 0.1 / 0.1001 without a probe: NOT JUDGED (3) "unproven" (F2 / GVD 10:49: the defaults are unproven). "Accepted" for these means not "refused" as below the floor; it does NOT mean judged.
+  - state age 0.0999, render age 0.0999, ceiling 2.999 without a probe: 3 "refused".
+  - ceiling 3.0 / 3.001 without a probe: 3 "unproven".
+  - each of state 0.0999, render 0.0999, ceiling 2.999 WITH a verified probe whose measured values they cover: judged on merits (share row 0; W1 exits 3 only for the re-measure reason, F4).
+  - probe n = 99: 3; n = 100: judged on merits (each of P-A, P-B, P-R).
+- "Over the ceiling": my reading is the conservative one: a recording whose OBSERVED local sim rate (consecutive ego anchors: d sim_t / d ego.sim_pc, both recorded) exceeds the declared sim_rate_max_s on any interval is NOT JUDGED (3) by both checkers, and nothing is clamped (the declared ceiling stays as recorded). Also 3 if the observed rate cannot be computed (ego.sim_pc missing / not finite on a stamped row, or no interval at all): fail closed. Sim time not advancing gives rate 0 (not over).
+- Nothing here changes the AC bars.

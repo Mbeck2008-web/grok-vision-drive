@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Zero-shot RVSmoother (pretrained few-step SDXS, no LoRA) on Tracer's val pairs, CPU, 1 step: latency + RSS + NPZ outputs.
+
+Reads pairs through gvd.rv_diffuse.data.iter_split with a sha256-pinned split manifest (only "train"/"val" are read, only val is
+processed; the manifest is read from a git ref read-only or from a file). Writes one NPZ per pair with the shared-contract keys
+(rv, valid, target, meta, + layer/mem_valid when the pair has them) plus "out" (HxWx3 uint8, same shape as rv), and report.json.
+--backend baseline runs the OpenCV floor (scripts/rv_diffuse_baselines.py, smooth-valid) on the same pairs for a latency comparison.
+
+  nice -n 10 python scripts/rv_diffuse_zeroshot.py --crop 256 --out /workspace/gvd-data/rv_diffuse/zeroshot/sdxs/256 --threads 6
+Crop N != pair size resizes the pair to NxN (bicubic rv/target, nearest valid/layer/mem_valid); Tracer's val pairs are 256 px, so
+crop 512 is a x2 upsample (labelled in the report as 'resized_from').
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from gvd.rv_diffuse.data import iter_split, load_split_manifest, save_pair  # noqa: E402
+
+PINNED_SPLIT_SHA = "651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8"
+DEFAULT_MANIFEST_REF = "origin/gvd/rv-diff-pairs:data/rv_diffuse_split.json"
+MAX_THREADS = 6
+
+
+def clamp_threads(n: int) -> int:
+    return max(1, min(MAX_THREADS, int(n)))
+
+
+def peak_rss_mb() -> float | None:
+    try:
+        import resource
+    except ImportError:
+        return None
+    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(r / (1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0), 1)
+
+
+def cur_rss_mb() -> float | None:
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return round(int(line.split()[1]) / 1024.0, 1)
+    except OSError:
+        pass
+    return None
+
+
+def resize_pair(p: dict, crop: int) -> dict:
+    h = p["rv"].shape[0]
+    if h == crop and p["rv"].shape[1] == crop:
+        return p
+    out = dict(p)
+    for k in ("rv", "target"):
+        out[k] = cv2.resize(p[k], (crop, crop), interpolation=cv2.INTER_CUBIC if crop > h else cv2.INTER_AREA)
+    for k in ("valid", "layer", "mem_valid", "tri"):
+        if k in p and p[k] is not None:
+            out[k] = cv2.resize(p[k], (crop, crop), interpolation=cv2.INTER_NEAREST)
+    return out
+
+
+def pair_name(p: dict, i: int) -> str:
+    m = p["meta"]
+    row = m.get("row", i)
+    return f"{m['clip']}__{m['cam']}__r{int(row):05d}"
+
+
+def percentile(xs, q):
+    return float(np.percentile(np.asarray(xs, np.float64), q)) if len(xs) else None
+
+
+def count_params(smoother) -> int | None:
+    try:
+        return int(sum(p.numel() for p in smoother.backbone.parameters()))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def run_zeroshot(pairs_dir, out_dir, crop, smoother, manifest_path, manifest_sha, *, backend="sdxs", threads=6, warmup=1, limit=None,
+                 steps=1, rss_after_load_mb=None, nice=0) -> dict:
+    """Smooth every val pair, write NPZs + report.json, return the report. Refuses a manifest whose sha256 is not the pinned one."""
+    splits = load_split_manifest(manifest_path, manifest_sha)  # ValueError before anything is written
+    threads = clamp_threads(threads)
+    if nice:
+        try:
+            os.nice(nice)
+        except (AttributeError, OSError):
+            pass
+    cv2.setNumThreads(threads)
+    if backend != "baseline":
+        import torch
+
+        torch.set_num_threads(threads)
+    out_dir = Path(out_dir)
+    pairs = list(iter_split(pairs_dir, splits, "val"))
+    if limit:
+        pairs = pairs[: int(limit)]
+    if not pairs:
+        raise ValueError(f"no val pairs under {pairs_dir}")
+    src_size = int(pairs[0]["rv"].shape[0])
+    if backend == "baseline":
+        from rv_diffuse_baselines import smooth_baseline
+
+        def run1(p):
+            return smooth_baseline(p["rv"], p["valid"])
+    else:
+        def run1(p):
+            return smoother.smooth(p["rv"], p["tri"], steps=steps)
+
+    load0 = os.getloadavg()[0] if hasattr(os, "getloadavg") else None
+    t0 = time.perf_counter()
+    for i in range(max(0, warmup)):
+        run1(resize_pair(pairs[i % len(pairs)], crop))
+    warm_s = time.perf_counter() - t0 if warmup else 0.0
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lat, names = [], []
+    for i, p in enumerate(pairs):
+        q = resize_pair(p, crop)
+        t = time.perf_counter()
+        out = run1(q)
+        lat.append(time.perf_counter() - t)
+        assert out.dtype == np.uint8 and out.shape == q["rv"].shape, (out.dtype, out.shape)
+        name = pair_name(q, i)
+        names.append(name)
+        extra = {k: q[k] for k in ("layer", "mem_valid") if k in q}
+        np.savez_compressed(out_dir / f"{name}.npz", rv=q["rv"], valid=q["valid"], target=q["target"], meta=np.array(json.dumps(q["meta"])),
+                            out=out, **extra)
+    peak = peak_rss_mb()
+    n_par = count_params(smoother) if backend != "baseline" else None
+    rep = {"n": len(lat), "crop": int(crop), "resized_from": src_size if src_size != crop else None, "backend": backend, "steps": int(steps),
+           "p50_s": round(percentile(lat, 50), 4), "p95_s": round(percentile(lat, 95), 4), "max_s": round(max(lat), 4),
+           "min_s": round(min(lat), 4), "mean_s": round(float(np.mean(lat)), 4), "warmup_s": round(warm_s, 3), "warmup_n": int(warmup),
+           "threads": threads, "nice": nice, "load_start": load0, "load_end": os.getloadavg()[0] if hasattr(os, "getloadavg") else None,
+           "peak_rss_mb": peak, "rss_after_load_mb": rss_after_load_mb, "params": n_par, "split_sha256": manifest_sha, "pairs_dir": str(pairs_dir),
+           "files": names[:3] + (["..."] if len(names) > 3 else []), "per_frame_s": [round(x, 4) for x in lat]}
+    if backend not in ("baseline",) and n_par:
+        w = n_par * 2 / 1e9
+        act = max(0.0, ((peak or 0) - (rss_after_load_mb or 0)) / 1024.0 / 2.0) if rss_after_load_mb else None
+        rep["vram_fp16_est_gb"] = {"label": "ESTIMATE, not measured (no GPU on the box)", "weights_gb": round(w, 3),
+                                   "activations_gb": None if act is None else round(act, 3),
+                                   "total_gb": None if act is None else round(w + act + 0.4, 3),
+                                   "basis": "params x 2 bytes + (CPU fp32 RSS rise during inference)/2 + ~0.4 GB CUDA context"}
+    (out_dir / "report.json").write_text(json.dumps(rep, indent=1))
+    return rep
+
+
+def _manifest_from_git(ref: str) -> Path:
+    raw = subprocess.run(["git", "show", ref], cwd=ROOT, capture_output=True, check=True).stdout
+    fh = tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False)
+    fh.write(raw)
+    fh.close()
+    return Path(fh.name)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--pairs", default="/workspace/gvd-data/rv_diffuse/pairs")
+    ap.add_argument("--manifest", default=None, help="split manifest file (default: read --manifest-ref from git, read-only)")
+    ap.add_argument("--manifest-ref", default=DEFAULT_MANIFEST_REF)
+    ap.add_argument("--manifest-sha", default=PINNED_SPLIT_SHA)
+    ap.add_argument("--crop", type=int, default=256)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--backend", choices=("sdxs", "baseline"), default="sdxs")
+    ap.add_argument("--name", default="sdxs-512-dreamshaper", help="checkpoint id in checkpoints.json")
+    ap.add_argument("--threads", type=int, default=6)
+    ap.add_argument("--nice", type=int, default=10)
+    ap.add_argument("--warmup", type=int, default=1)
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--steps", type=int, default=1)
+    a = ap.parse_args(argv)
+    man = Path(a.manifest) if a.manifest else _manifest_from_git(a.manifest_ref)
+    sm, rss_load = None, None
+    if a.backend == "sdxs":
+        import torch
+
+        torch.set_num_threads(clamp_threads(a.threads))
+        t = time.perf_counter()
+        from gvd.rv_diffuse.model import RVSmoother
+
+        sm = RVSmoother.from_pretrained(a.name)  # never downloads; zero-shot = no LoRA, condition conv at zero
+        print(f"loaded {a.name} in {time.perf_counter() - t:.1f}s", flush=True)
+        rss_load = cur_rss_mb()
+    rep = run_zeroshot(a.pairs, a.out, a.crop, sm, man, a.manifest_sha, backend=a.backend, threads=a.threads, warmup=a.warmup,
+                       limit=a.limit, steps=a.steps, rss_after_load_mb=rss_load, nice=a.nice)
+    print(f"zeroshot {a.backend} crop={a.crop} n={rep['n']} p50={rep['p50_s']}s p95={rep['p95_s']}s peak_rss={rep['peak_rss_mb']}MB "
+          f"threads={rep['threads']} load {rep['load_start']}->{rep['load_end']} -> {a.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

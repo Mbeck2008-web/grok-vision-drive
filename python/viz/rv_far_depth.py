@@ -869,7 +869,7 @@ def render_round_splats(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, cha
 
 def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: CameraPose, *, labels: np.ndarray | None = None,
                fade: bool = True, limit_foot: bool = True, close_gaps: bool = False, neighbours: np.ndarray | None = None,
-               sky_fill: bool = True, bridge_gaps: bool = True, splat_px: float | None = None, smear=None):
+               sky_fill: bool = True, bridge_gaps: bool = True, splat_px: float | None = None, smear=None, smear_c=None):
     """``rv_far_view.render_splats`` for the opt-in far path: far splats limited to dots (limit_far_foot) and occluders faded
     (occluder_alpha). Opaque points render as usual; faded points are drawn in ``FADE_LEVELS`` alpha layers and blended over what
     is behind them (never over something nearer). ``close_gaps`` (opt-in, default off since v4): ``close_backdrop``. v4 also caps elevated
@@ -887,7 +887,11 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
 
     rv-smear smear (default None = unchanged): (foot_adj, cap_r | None, cap_mask | None, dot_mask | None). The square splats
     (opaque, round and faded layers) use the adjusted footprints foot_adj (rv_smear.adjust_foot); the gap rectangles get
-    (cap_r, cap_mask, dot_mask). Connectivity still reads the unadjusted footprint."""
+    (cap_r, cap_mask, dot_mask). Connectivity still reads the unadjusted footprint.
+
+    rv-smear candidate C smear_c (default None = unchanged, rv_smear_c is not even imported): (normals (N, 3), ellipse, c2prime). The square
+    splats (opaque and faded layers) are drawn by rv_smear_c.render_splats_c (C1 ellipse clip / C2' nearest-plane-wins colour blend, no rejection); the gap rectangles and
+    the bridge are untouched. splat_px together with smear_c raises ValueError."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
     foot = np.asarray(foot, np.float64)
@@ -895,8 +899,16 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     if splat_px is not None and smear is not None:
         raise ValueError("rv-smear (smear=...) cannot be combined with rv-splats splat_px: round splats use diameter "
                          "max(splat_px, footprint), so the A'/B footprint limits do not bound the drawn splat")
+    if splat_px is not None and smear_c is not None:
+        raise ValueError("rv-smear C (smear_c=...) cannot be combined with rv-splats splat_px: round splats are a different rasterizer")
     if smear is not None:  # rv-smear (opt-in)
         foot = np.asarray(smear[0], np.float64)
+    if smear_c is not None:  # rv-smear candidate C (opt-in)
+        from python.viz import rv_smear_c as _RSC
+        c_nrm = np.asarray(smear_c[0], np.float64).reshape(-1, 3)
+        if c_nrm.shape[0] != len(pts):
+            raise ValueError(f"smear_c normals {c_nrm.shape} / pts {pts.shape} mismatch")
+        c_kw = {"ellipse": bool(smear_c[1]), "c2prime": bool(smear_c[2])}
     zc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2] if len(pts) else np.zeros(0)
     if limit_foot:
         foot = limit_far_foot(np.where(zc > 0.9 * SKY_DOME_M, foot * DOME_FOOT_GAIN, foot), pts, chase)
@@ -910,7 +922,10 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
             raise ValueError(f"neighbours {nbr.shape} / pts {pts.shape} mismatch")
         rect = solid & np.isfinite(zc) & (zc > 0.0) & (zc <= FAR_FOOT_BEYOND_M) & (pts[:, 2] >= ELEV_GROUND_Z_M)
     plain = solid & ~rect
-    if splat_px is None:
+    if splat_px is None and smear_c is not None:
+        base = _RSC.render_splats_c(pts[plain], cols[plain], foot[plain], chase, labels=None if labels is None else np.asarray(labels)[plain],
+                                    normals=c_nrm[plain], **c_kw)
+    elif splat_px is None:
         base = _F.render_splats(pts[plain], cols[plain], foot[plain], chase, labels=None if labels is None else np.asarray(labels)[plain])
     else:
         base = render_round_splats(pts[plain], cols[plain], foot[plain], chase, size_px=float(splat_px),
@@ -953,7 +968,10 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
             if sel.size == 0:
                 continue
             a_k = FADE_ALPHA_FLOOR + (1.0 - FADE_ALPHA_FLOOR) * k / (FADE_LEVELS - 1)
-            lay = _F.render_splats(pts[sel], cols[sel], foot[sel], chase)
+            if smear_c is None:
+                lay = _F.render_splats(pts[sel], cols[sel], foot[sel], chase)
+            else:
+                lay = _RSC.render_splats_c(pts[sel], cols[sel], foot[sel], chase, normals=c_nrm[sel], **c_kw)
             show = lay.observed & (~base.observed | (lay.depth_m < base.depth_m))
             rgb[show] = a_k * lay.rgb[show].astype(np.float64) + (1.0 - a_k) * rgb[show]
             depth[show & ~obs] = lay.depth_m[show & ~obs]

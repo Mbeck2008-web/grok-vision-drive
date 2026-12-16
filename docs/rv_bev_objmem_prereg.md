@@ -142,3 +142,23 @@ The 6 x 8 block-mean pin (tolerance 8) alone let three render mutants survive: b
 each of the 5 layer masks, per memory-on frame) within RENDER_PIN_LAYER_TOL = 3.0 levels of the reference recorded from base 938903c (host
 difference measured <= 2.2; those mutants move it by 3.2-4.1). Still no skip. Limit: a colour change smaller than the host spread (e.g. +3
 brightness) can pass; the pin is a tolerance pin, not byte-identity.
+
+---
+## ADDENDUM 4 (fix round 3, Skeptic provisional 7.7 REWORK on cd57b7e; committed BEFORE the round-3 test change)
+Finding: /workspace/shared-cache/handoffs/skeptic_findings_cd57b7e_objmem.md Fix 1 [Minor]: the colour part of the O9 / O13 pin cannot see changes
+below the host spread (+3 brightness passes). Fix 2 [Nit]: no committed generator for scripts/rv_render_pin_ref.npz; test header lacks the
+per-layer-mean tolerance.
+
+A4-1 Measurement (before choosing the threshold; box numpy 2.5.4 / cv2 5.0.0 vs a local venv with the runner's numpy 2.5.5 / cv2 5.1.0):
+  fraction of pixels whose RGB is exactly equal between the two hosts, over all frames of the pin: 0.8579 overall; per frame 0.8568 .. 0.8587
+  (O9 5.5 s clip, O13 x3 default, O13 x3 with 10 s memory). A uniform +3 brightness leaves only ~0.20 of pixels equal; +6 ~0.19; a 1 px shift ~0.45;
+  shadow darkening 0.55 -> 0.40 leaves 0.89 or more equal (caught by the per-layer-mean part, not by this term).
+A4-2 New pin part (d), O9 and O13: for every frame, the fraction of pixels whose RGB equals the stored reference frame exactly must be
+  >= RENDER_PIN_EXACT_FRAC = 0.80. Chosen as 0.80: 5.7 points below the lowest measured per-frame host match (0.8568) and far above what a
+  uniform +-1 brightness leaves. Reference frames = the decoded RGB uint8 frames recorded from base 938903c (O9: 10 frames; O13 10 s side: 9 frames)
+  and, for the O13 15 s side, from the head (golden of the new behaviour), stored LZMA-compressed inside the npz. Existing parts (a) layer-mask
+  sha256, (b) 6 x 8 block means tol 8, (c) per-layer mean colour tol 3.0 stay. No skip, no host switch.
+A4-3 Limit stated: a change that alters fewer than 20 % of pixels in every frame and moves no block / layer mean past its tolerance is not caught
+  (e.g. a change confined to a small region).
+A4-4 Nit: scripts/rv_render_pin_ref_gen.py regenerates the reference deterministically (documented in its header); the test header lists parts
+  (c) and (d) and their thresholds.

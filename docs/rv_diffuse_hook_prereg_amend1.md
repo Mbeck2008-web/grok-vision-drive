@@ -53,3 +53,12 @@ The original prereg (docs/rv_diffuse_hook_prereg.md, 0bd1f8c) is not edited. Thi
 - Uncaught exception: NOT JUDGED, as in addendum 5.
 - RSS measure (nit): the RSS bar and the watchdog use the same measure. peak_rss_mb = max(self ru_maxrss, tree peak), where tree peak is the highest tree RSS (self + all descendants) seen by the watchdog sampler (every 2 s, plus one sample at the end). The json records peak_rss_self_mb and peak_rss_tree_sampled_mb separately. The sampled tree peak can miss a spike between samples; the self peak is exact for the main process.
 - Current box state: MemAvailable is about 7.3-7.6 GB, so the cap is about 5.3-5.6 GB, below 6656 MB. H8' is expected to refuse and record NOT JUDGED until the box has more free memory. That is a box-memory blocker, not a result about the hook.
+
+## Addendum 7 (H8' verdict mapping for refused runs and RSS kills, Skeptic round 9 nits 2 and 3) — written before the round-10 code; no new H8' measurement is planned or made for this change
+- Bars unchanged (p50 <= 10 s, peak RSS <= 6144 MB, overhead max <= 100 ms). Only verdict words for aborted runs change, and only toward NOT JUDGED.
+- The whole mapping moves into h8p_verdict (tested by H15), and the harness calls it for every abort, including refused and cap-limited ones.
+- Refused to start (cap below 6656 MB): NOT JUDGED on all three bars.
+- RSS watchdog kill with the effective cap below 6656 MB, or with no cap recorded: NOT JUDGED on all three bars (cap-limited; the kill does not show a bar was missed).
+- RSS watchdog kill with the effective cap at or above 6656 MB: rss = UNMET AC (the tree passed a cap above the bar); p50 = NOT JUDGED and overhead = NOT JUDGED (not measured). This replaces "UNMET AC on all three bars".
+- Self-deadline and outer timeout: UNMET AC on all three bars, as before. Exception: NOT JUDGED, as before.
+- The H8' result on eab695b (p50 UNMET AC, rss PASS, overhead PASS) is a completed run with numbers; none of these rules applies to it, and it is not re-measured.

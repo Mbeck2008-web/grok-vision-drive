@@ -361,7 +361,7 @@ def train_visible(rcams, ncams, *, steps: int, lift_zero: bool = False, drop_hid
     from python.perception.occ_sparse import SparseOccNet
 
     torch.manual_seed(0)
-    torch.set_num_threads(4)
+    torch.set_num_threads(1)  # see check_memory_gap: 1 intra-op thread = bit-repeatable and load-proof
     # Camera-only overfit: unseen decode would fill phantom occluders and
     # mark the visible leg unobserved, so memory would never see it.
     net = SparseOccNet(ncams, config="cheap", decode_unseen=False)
@@ -558,7 +558,10 @@ def check_memory_gap() -> None:
 
     torch.manual_seed(0)
     np.random.seed(0)
-    torch.set_num_threads(4)
+    # One intra-op thread. With 4, train_visible was not repeatable (3 different weight sha256 in 4
+    # identical runs at low load; 1 thread: 4/4 identical) and under suite load (~14 on 8 cores) the
+    # OpenMP barriers starve: one 160-step training went from ~5 s to >6 min. Same speed at low load.
+    torch.set_num_threads(1)
     try:
         torch.set_num_interop_threads(1)
     except RuntimeError:

@@ -374,7 +374,7 @@ def judged(pool: dict, plan: dict, views: tuple | None = None) -> tuple:
 
 
 # ---------------------------------------------------------------- eligibility / winner (spec 11:18 + Breaker prereg s6)
-def assess(base: dict, cand: dict, plan: dict, latency: dict | None) -> dict:
+def assess(base: dict, cand: dict, plan: dict, latency: dict | None, hole_bar: float = HOLE_MAX_RISE_UPPER) -> dict:
     ok, why = judged(base, plan)
     if not ok:
         return {"status": "not-judged", "reason": "NOT JUDGED: " + why, "gates": {}}
@@ -384,7 +384,7 @@ def assess(base: dict, cand: dict, plan: dict, latency: dict | None) -> dict:
         "edge": {"rel_improvement": rel, "bar": EDGE_MIN_REL_IMPROVEMENT,
                  "pass": bool(rel["point"] is not None and rel["diff_ci"][0] is not None and rel["point"] >= EDGE_MIN_REL_IMPROVEMENT and rel["diff_ci"][0] > 0)},
         "ssim": {"delta": d_ssim, "bar_ci_lower": SSIM_LOWER_BOUND_MIN, "pass": bool(d_ssim["ci"][0] is not None and d_ssim["ci"][0] >= SSIM_LOWER_BOUND_MIN)},
-        "hole": {"delta": d_hole, "bar_ci_upper": HOLE_MAX_RISE_UPPER, "pass": bool(d_hole["ci"][1] is not None and d_hole["ci"][1] <= HOLE_MAX_RISE_UPPER)},
+        "hole": {"delta": d_hole, "bar_ci_upper": hole_bar, "pass": bool(d_hole["ci"][1] is not None and d_hole["ci"][1] <= hole_bar)},
     }
     if not latency or latency.get("median_s") is None:
         gates["latency"] = {"median_s": None, "quiet": None, "bar": LATENCY_MAX_S, "pass": None}
@@ -428,3 +428,58 @@ def pick_winner(cands: dict, order: list, plan: dict) -> dict:
         return {"winner": None, "best_edge": None, "provisional": s["pick"],
                 "reason": "no candidate is eligible; " + s["pick"] + " would win but its latency is NOT JUDGED (not a quiet box)"}
     return {"winner": None, "best_edge": None, "provisional": None, "reason": "no eligible candidate: no winner"}
+
+
+# ---------------------------------------------------------------- post-hoc tie rule for clip000 C judging (coordinator ruling 2026-12-16 06:45 CT)
+COMBO_CONDITIONS = ("C1+C2'",)
+
+
+def _edge_point(pool: dict):
+    return _point_ratio(pool["edge_num"], pool["den_S"])
+
+
+def tied_within_noise(pa: dict, pb: dict, plan: dict) -> bool:
+    """Two candidates tie within the measurement's noise when the paired block-bootstrap CI of (E_a - E_b) includes 0 (same test the
+    preregistered simplicity tie uses), or when either CI bound is undefined."""
+    d = delta_ci(pa, pb, "edge", plan)
+    return d["ci"][0] is None or d["ci"][1] is None or (d["ci"][0] <= 0 <= d["ci"][1])
+
+
+def _smaller_diff_pick(tied: list, sizes: dict) -> tuple:
+    """(pick or None, why) among candidates tied within noise. sizes: name -> changed non-test lines (CLI input)."""
+    if len(tied) == 1:
+        return tied[0], f"{tied[0]} is the only candidate tied for the lowest edge-error"
+    known = {n: sizes[n] for n in tied if n in sizes}
+    if len(known) == len(tied):
+        m = min(known.values())
+        small = sorted(n for n in tied if known[n] == m)
+        if len(small) == 1:
+            return small[0], f"tied within noise {sorted(tied)}; {small[0]} has the smaller diff ({m} changed non-test lines)"
+        return None, f"tie: {small} tied within noise with the same diff size ({m} changed non-test lines): no winner"
+    singles = sorted(n for n in tied if n not in COMBO_CONDITIONS)
+    combos = sorted(n for n in tied if n in COMBO_CONDITIONS)
+    if len(singles) == 1 and not [n for n in tied if n in sizes]:
+        return singles[0], f"tied within noise {sorted(tied)}; diff sizes not supplied, the single {singles[0]} beats {combos} (ruling)"
+    return None, (f"tie: {sorted(tied)} tied within noise and diff sizes are not supplied for all of them "
+                  f"(singles among them: {singles}): no winner")
+
+
+def pick_winner_smaller_diff(cands: dict, plan: dict, sizes: dict | None = None) -> dict:
+    """Post-hoc tie rule (clip000 C judging): lowest gated edge-error; every candidate whose paired CI of (E - E_best) includes 0 is tied
+    with the best; among the tied, the smaller diff (fewest changed non-test lines) wins; both singles still tied -> no winner."""
+    sizes = dict(sizes or {})
+    def pick_in(names):
+        best = min(names, key=lambda n: (_edge_point(cands[n]["pool"]), n))
+        tied = [n for n in names if n == best or tied_within_noise(cands[n]["pool"], cands[best]["pool"], plan)]
+        pick, why = _smaller_diff_pick(sorted(tied), sizes)
+        return pick, best, why, sorted(tied)
+    elig = [n for n, c in cands.items() if c["assessment"]["status"] == "eligible"]
+    pend = [n for n, c in cands.items() if c["assessment"]["status"] == "pending-latency"]
+    if elig:
+        pick, best, why, tied = pick_in(elig)
+        return {"winner": pick, "best_edge": best, "provisional": None, "reason": why, "tied_within_noise": tied, "tie_rule": "smaller-diff (post-hoc)"}
+    if pend:
+        pick, best, why, tied = pick_in(pend)
+        return {"winner": None, "best_edge": None, "provisional": pick, "tied_within_noise": tied, "tie_rule": "smaller-diff (post-hoc)",
+                "reason": "no candidate is eligible; " + (f"{pick} would win" if pick else "no pick (" + why + ")") + " but latency is NOT JUDGED (not a quiet box)"}
+    return {"winner": None, "best_edge": None, "provisional": None, "reason": "no eligible candidate: no winner", "tie_rule": "smaller-diff (post-hoc)"}

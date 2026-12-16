@@ -66,7 +66,7 @@ def test_r1_hole_bar_flag() -> None:
         rng = np.random.default_rng(7)
         strip_w = {}
         for cam in frames:
-            strip_w[cam] = {t: int(rng.integers(0, 3)) for t in frames[cam]}  # 0..2 columns of 48 rows
+            strip_w[cam] = {t: 1 if rng.random() < 0.5 else 0 for t in frames[cam]}  # 0..1 column of 48 rows
 
         def render(name, cam, kind):
             d = tmp / name / cam / cam
@@ -78,7 +78,7 @@ def test_r1_hole_bar_flag() -> None:
                     img, drawn = T0._blocky(gt), FULL
                 else:
                     drawn = FULL.copy()
-                    w = strip_w[cam][t] + (1 if kind == "holes" else 0)
+                    w = strip_w[cam][t] if kind == "holes" else 0
                     drawn[:, 10:10 + w] = False
                     img = gt.copy()
                 cv2.imwrite(str(d / f"t{t:06d}_rgb.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))

@@ -108,6 +108,8 @@ def cmd_score(a) -> int:
         res["clip"] = clip
         if clip == "clip000":
             res["label"] = "clip000 is the JUDGED clip for candidate C (GVD ratification; Breaker C prereg s5); clip015 is tuning-only for C"
+    if getattr(a, "hole_bar_pt", None) is not None and float(a.hole_bar_pt) != 1.0:
+        res["hole_bar_pt"] = float(a.hole_bar_pt)  # recorded only when it differs from the default 1.0, so default output is unchanged
     if a.path == "far":
         res["rows_meta"] = {
             C.ROW_DRAWN: {"gated": True, "what": "far path GATED (GVD 14:22): every GT-valid px scored on the DRAWN image; a px no layer drew scores black"},
@@ -184,6 +186,8 @@ def _load_pools(j: dict, row: str) -> dict:
 
 def cmd_compare(a) -> int:
     clip = getattr(a, "clip", C.DEFAULT_CLIP)
+    hb = getattr(a, "hole_bar_pt", None)
+    hole_bar_pt = 1.0 if hb is None else float(hb)
     order = [s.strip() for s in a.order.split(",")]
     if clip != C.DEFAULT_CLIP and a.order == ",".join(C.SIMPLICITY_ORDER) and C.CLIP_CONDITIONS.get(clip) is not None:
         # clip000: the judged C conditions are the candidates; no simplicity order among them is preregistered, so the default
@@ -199,6 +203,18 @@ def cmd_compare(a) -> int:
         for what, j in [("baseline", base), *[(f"candidate {n}", c) for n, c in cands.items()]]:
             if j.get("clip", C.DEFAULT_CLIP) != clip:
                 raise ValueError(f"{what} score was made for {j.get('clip', C.DEFAULT_CLIP)}, not {clip} (pass the matching --clip)")
+        for what, j in [("baseline", base), *[(f"candidate {n}", c) for n, c in cands.items()]]:
+            if "hole_bar_pt" in j and float(j["hole_bar_pt"]) != hole_bar_pt:
+                raise ValueError(f"{what} score records --hole-bar-pt {j.get('hole_bar_pt')}, compare uses {hole_bar_pt}")
+        sizes = {}
+        for spec in getattr(a, "diff_lines", None) or []:
+            nm, _, v = spec.partition("=")
+            if not nm or not v.isdigit():
+                raise ValueError(f"--diff-lines wants NAME=N (non-negative integer changed non-test lines), got {spec!r}")
+            sizes[nm] = int(v)
+        unknown = [n for n in sizes if n not in cands]
+        if unknown:
+            raise ValueError(f"--diff-lines names no compared candidate: {unknown}")
         allowed = C.CLIP_CONDITIONS.get(clip)
         if allowed is not None:
             bad = [n for n in cands if n not in allowed]
@@ -219,7 +235,8 @@ def cmd_compare(a) -> int:
             entries = {}
             for n, c in cands.items():
                 cp = _load_pools(c, row)
-                entries[n] = {"pool": cp["pooled"], "assessment": C.assess(bp["pooled"], cp["pooled"], plan, c.get("latency"))}
+                entries[n] = {"pool": cp["pooled"], "assessment": C.assess(bp["pooled"], cp["pooled"], plan, c.get("latency"),
+                                                                            hole_bar=hole_bar_pt / 100.0)}
             views = {}
             for cam in (k for k in bp if k != "pooled"):
                 vplan = C.make_plan(bp[cam]["times"])
@@ -231,7 +248,12 @@ def cmd_compare(a) -> int:
             out_rows[row] = {"gated": row == gated, "candidates": {n: {"assessment": e["assessment"]} for n, e in entries.items()}, "views": views,
                              "baseline": {k: C.stat_ci(bp["pooled"], k, plan) for k in ("edge", "ssim", "hole")}}
             if row == gated:
-                decision = C.pick_winner(entries, order, plan)
+                if clip == "clip000":
+                    decision = C.pick_winner_smaller_diff(entries, plan, sizes)
+                else:
+                    if sizes:
+                        raise ValueError("--diff-lines applies to the clip000 post-hoc tie rule only")
+                    decision = C.pick_winner(entries, order, plan)
     except (OSError, ValueError, KeyError) as e:
         print(f"error: {e}", file=sys.stderr)
         return EXIT_ARGS
@@ -240,10 +262,25 @@ def cmd_compare(a) -> int:
            "decision": {**decision, "row": gated, "note": f"decided on the GATED row ({gated}) only; the other rows are reported, NOT gated"}}
     if clip != C.DEFAULT_CLIP:
         out["clip"] = clip
+    if hb is not None and hole_bar_pt != 1.0:
+        out["hole_bar_pt"] = hole_bar_pt
+    if clip == "clip000":
+        out["diff_lines"] = sizes
     Path(a.out).write_text(json.dumps(out, indent=1, sort_keys=True, allow_nan=False) + "\n")
     print(json.dumps({"winner": decision["winner"], "provisional": decision.get("provisional"), "reason": decision["reason"],
                       "status": {n: out_rows[gated]["candidates"][n]["assessment"]["status"] for n in cands}}))
     return EXIT_OK
+
+
+def _hole_bar(v: str) -> float:
+    import math
+    try:
+        x = float(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"--hole-bar-pt wants a number, got {v!r}")
+    if not math.isfinite(x) or x < 0:
+        raise argparse.ArgumentTypeError(f"--hole-bar-pt must be a finite number >= 0, got {v!r}")
+    return x
 
 
 def main(argv=None) -> int:
@@ -256,12 +293,17 @@ def main(argv=None) -> int:
     s.add_argument("--frozen", required=True)
     s.add_argument("--out", required=True)
     s.add_argument("--clip", default=C.DEFAULT_CLIP, choices=sorted(C.CLIP_FRAMES), help="preregistered frame lists (default clip015)")
+    s.add_argument("--hole-bar-pt", type=_hole_bar, default=None, help="hole-delta bar in percentage points, recorded on the score (default 1.0)")
     c = sub.add_parser("compare")
     c.add_argument("--base", required=True)
     c.add_argument("--cand", action="append", required=True, metavar="NAME=score.json")
     c.add_argument("--out", required=True)
     c.add_argument("--order", default=",".join(C.SIMPLICITY_ORDER))
     c.add_argument("--clip", default=C.DEFAULT_CLIP, choices=sorted(C.CLIP_FRAMES), help="clip the scores were made for (default clip015)")
+    c.add_argument("--hole-bar-pt", type=_hole_bar, default=None,
+                   help="hole-delta CI upper bound bar in percentage points (default 1.0; C judging on clip000 uses 0.0)")
+    c.add_argument("--diff-lines", action="append", default=[], metavar="NAME=N",
+                   help="clip000 post-hoc tie rule: changed non-test lines of candidate NAME (smaller wins a tie within noise)")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:

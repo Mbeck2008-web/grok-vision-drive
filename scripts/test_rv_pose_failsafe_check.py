@@ -26,6 +26,57 @@ except Exception:  # pragma: no cover
 from gvd_test_env import skip_check  # noqa: E402
 
 
+# Runtime only (no assertion changed): identical synthetic clips are rendered once and copied, and identical table builds
+# (same clip bytes, same arguments, same build_table code) are computed once. Keyed by the clip content, so a different
+# texture, seed, speed or lag is a different key. Cuts repeated renders/fits across F1-F12 so the file stays under the suite timeout.
+import hashlib
+import shutil
+
+_CLIP_KEY: dict = {}
+_RENDERED: dict = {}
+_TABLES: dict = {}
+
+
+def _dir_hash(d: Path) -> str:
+    h = hashlib.sha1()
+    for f in sorted(x for x in Path(d).rglob("*") if x.is_file()):
+        h.update(str(f.relative_to(d)).encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def _install_cache() -> None:
+    import rv_pose_synth as S
+    import rv_pose_table as TB
+    orig_write = S.write_clip
+
+    def write_clip(out, lags, *a, **k):
+        key = (repr(sorted(dict(lags).items())), repr(a), repr(sorted(k.items())), S.render.__code__.co_code)
+        out = Path(out)
+        if key in _RENDERED:
+            shutil.copytree(_RENDERED[key], out, dirs_exist_ok=True)
+            import json
+            rows = [json.loads(x) for x in (out / "state.jsonl").read_text().splitlines()]
+        else:
+            rows = orig_write(out, lags, *a, **k)
+            _RENDERED[key] = out
+        _CLIP_KEY[str(out.resolve())] = key
+        return rows
+    S.write_clip = write_clip
+
+    def memoize(fn):
+        tag = fn.__code__.co_code
+
+        def build_table(clip, *a, **k):
+            d = str(Path(clip.dir).resolve())
+            key = (_CLIP_KEY.get(d) or _dir_hash(d), d if d not in _CLIP_KEY else None, repr(a), repr(sorted((n, repr(v)) for n, v in k.items() if n != "log")), tag)
+            if key not in _TABLES:
+                _TABLES[key] = fn(clip, *a, **k)
+            return _TABLES[key]
+        return build_table
+    TB.build_table = memoize(TB.build_table)
+
+
 def _quiet(fn, *a, **k):
     with contextlib.redirect_stdout(io.StringIO()):
         return fn(*a, **k)
@@ -283,13 +334,20 @@ def _stripes_clip(lags: dict, speed: float = 30.0):
         im = np.stack([128.0 + 70.0 * np.sin(2.0 * np.pi * y / 12.0 + ph) + 12.0 * np.sin(0.7 * x + ch) for ch, ph in enumerate((0.0, 1.1, 2.3))], -1)
         return np.where(ok[..., None], im, 0.0), dep
     from python.viz import rv_pose_time as PT_
+    skey = ("stripes", tuple(sorted(lags.items())), speed)
+    if skey in _STRIPES:
+        return _STRIPES[skey]
     d = Path(tempfile.mkdtemp(prefix="rvpose_stripes_"))
     S.render = render
     try:
         S.write_clip(d, lags, 46, speed=speed)
     finally:
         S.render = orig
+    _STRIPES[skey] = d
     return d
+
+
+_STRIPES: dict = {}
 
 
 def _table_of(d):
@@ -340,6 +398,46 @@ def _forward_only_table(d):
     return _quiet(ns["build_table"], clip, None, C.CHAINS, scale=1, log=lambda *_: None, boot_seed=F.BOOT_SEED)
 
 
+def _f11_parallel(scenes, workers: int = 4):
+    """Run _f11_scene for every scene in up to 'workers' fresh subprocesses of this file (runtime only; results identical to serial)."""
+    import pickle
+    import subprocess
+    tmp = Path(tempfile.mkdtemp(prefix="rvpose_f11_par_"))
+    chunks = [list(range(i, len(scenes), workers)) for i in range(workers)]
+    procs = []
+    for w, idx in enumerate(chunks):
+        if not idx:
+            continue
+        inp = tmp / f"in_{w}.pkl"
+        inp.write_bytes(pickle.dumps([scenes[i] for i in idx]))
+        procs.append((idx, tmp / f"out_{w}.pkl", subprocess.Popen([sys.executable, str(Path(__file__).resolve().with_name("test_rv_pose_failsafe_stripes_check.py")), "--f11-worker", str(inp), str(tmp / f"out_{w}.pkl")])))
+    out = [None] * len(scenes)
+    for idx, outp, pr in procs:
+        rc = pr.wait()
+        assert rc == 0, ("F11 worker failed", rc)
+        for i, res in zip(idx, pickle.loads(outp.read_bytes())):
+            out[i] = res
+    return out
+
+
+def _f11_worker(inp: str, outp: str) -> None:
+    import pickle
+    scenes = pickle.loads(Path(inp).read_bytes())
+    Path(outp).write_bytes(pickle.dumps([_f11_scene(sc) for sc in scenes]))
+
+
+def _f11_scene(scene):
+    import rv_pose_synth as S
+    name, tex, lags, speed = scene
+    d = _stripes_clip(lags, speed) if tex == "stripes" else None
+    if d is None:
+        d = Path(tempfile.mkdtemp(prefix="rvpose_f11_"))
+        S.write_clip(d, lags, 46, speed=speed)
+    full, _ = _table_of(d)
+    fwd, _ = _forward_only_table(d)
+    return full, fwd
+
+
 def f11_veto_only_property() -> None:
     # GVD ruling 6:30 AM condition (a): the veto may only remove an applied lag. For every camera of every scene: final lag in {forward lag, 0 / row-pose fallback}.
     import rv_pose_synth as S
@@ -353,13 +451,8 @@ def f11_veto_only_property() -> None:
     scenes.append(("repo synth default", None, {"narrow": -0.043, "wide": 0.350, "narrowB": -0.080}, 30.0))
     scenes.append(("repo 10 m/s", None, {"narrow": -0.19}, 10.0))
     n_checked = 0
-    for name, tex, lags, speed in scenes:
-        d = _stripes_clip(lags, speed) if tex == "stripes" else None
-        if d is None:
-            d = Path(tempfile.mkdtemp(prefix="rvpose_f11_"))
-            S.write_clip(d, lags, 46, speed=speed)
-        full, _ = _table_of(d)
-        fwd, _ = _forward_only_table(d)
+    results = _f11_parallel(scenes)
+    for (name, tex, lags, speed), (full, fwd) in zip(scenes, results):
         for cam in ("narrow", "wide", "narrowB"):
             a, b = full.lag_s(cam), fwd.lag_s(cam)
             assert abs(a - b) < 1e-12 or a == 0.0, (name, cam, "final", a, "forward", b)
@@ -386,6 +479,7 @@ def main() -> None:
     if cv2 is None:
         skip_check("F1-F2", "cv2 not installed")
         return
+    _install_cache()
     f1_runner_passes()
     f2_every_camera_checked()
     f3_wide_tamper_and_exit_code()
@@ -394,12 +488,12 @@ def main() -> None:
     f6_newer_lag_beyond_travel_falls_back_with_flag()
     f7_slow_ego_negative_lag_still_recovers()
     f8_fit_lag_coverage_gate_unit()
-    f9_stripes_interior_alias_not_applied()
-    f10_flag_only_when_coverage_gate_rejected_most_frames()
-    f11_veto_only_property()
     f12_reverse_unidentified_falls_back()
     print("test_rv_pose_failsafe_check: OK")
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 4 and sys.argv[1] == "--f11-worker":
+        _f11_worker(sys.argv[2], sys.argv[3])
+    else:
+        main()

@@ -47,3 +47,48 @@ Enforced inside `draw()` (redraw, `INNER_TRIES`) and by `validate(..., geometry=
 - `validate()` returns a list of problems and never raises.
 Tests: `scripts/test_scenario_gen.py` (plain python), `scripts/test_scenario_gen_props.py` (Breaker's hypothesis gate,
 dev-only, SKIPs without hypothesis; `SCENGEN_PROPS_STRICT=1` makes every property count).
+
+## Addendum: round 3, scenario adapter (next slice toward live-ready)
+
+Gap check against the spec and the original brief at 8b1ba35:
+- AC1-14 (determinism, dedupe, bounds, coverage incl. registry round-trip, default path golden, opt-in files,
+  R1-R5, geometry rulings): implemented and tested in `scripts/test_scenario_gen.py`.
+- Spec "Files" lists `--scenario-registry` on `collect_clips.py`; it was never implemented (the registry is always
+  `<out>/scenario_registry.json`, or a `Registry` passed to `run_clips`). Left out of this slice; noted.
+- Brief: "Use beamngpy and our mod/Lua only" and "actor maneuvers ... instance motion". Nothing yet turns a
+  generated scenario into spawn / AI calls, so a live run has nothing to execute. **This is the slice.**
+
+Scope: NEW `python/collect/scenario_adapter.py` (stdlib only, imports no beamngpy) plus
+`scripts/test_scenario_adapter.py` (plain python3, fake client) and `scripts/mutants_scenario_adapter.py` (dev-only).
+Not wired into `run_clips`, `collect_clips.py` or the collector, so the default and opt-in recorder output is unchanged.
+
+Contract:
+1. `scenario_plan(scenario, ego_pose)` is pure. `scenario` is a scenario dict or a `scenario.json` doc.
+   `ego_pose` = `(x, y, z, heading_rad)` of the ego at clip start; heading is the travel direction, 0 = +x,
+   counter-clockwise. Road frame -> world: `forward = (cos h, sin h)`, `right = (sin h, -cos h)` (d is right-positive).
+   It refuses (ValueError) a scenario that `validate(..., geometry=True)` rejects, a bad pose, or a bad step.
+2. The plan (`kind` `gvd_scenario_plan`) holds `spawns` (t=0: the ego at the pose, one `scenario_actor_0` at
+   its `actor_track` start) and time-ordered `events`:
+   - ego: `lua` `ai.setSpeedMode("limit")` + `ai.setSpeed(v)` at t=0 (speed0), at `speed_change_t_s` and at the
+     ramp end `speed_change_t_s + EGO_RAMP_S` when the speed changes (speed1). The live AI follows the road, so the
+     ego route kind stays recorded (`ego_route`), not executed.
+   - actor `lane_change` / `follow` / `cross`: ONE `set_line` at t=0 (the `("set_line", line, cling)` shape of
+     `excursion.set_line_command`; node speeds govern) through the `actor_track` points every `PLAN_STEP_S = 0.5` s
+     plus the maneuver start/end, up to `duration_s`; `cross` is not clung (it leaves the road lanes). Never
+     re-issued (a mid-drive `set_line` teleports, see long_route.py).
+   - actor `hold` (stalled): `lua` `ai.setMode("stop")` at t=0.
+3. `execute_plan(plan, client, vehicles)` applies the plan to a duck-typed client: `spawn(name, pos, rot_quat)`,
+   `set_line(name, line, cling)`, `queue_lua_command(name, chunk)`, `advance(dt)`. Events at the same t keep plan order.
+   `vehicles` maps plan names to client vehicle names.
+4. `FakeBeamNG` records every call; its kinematic model drives each vehicle along its last `set_line` (node
+   speeds) or at its last `ai.setSpeed`, and `ai.setMode("stop")` holds it.
+
+Acceptance:
+- A1 plan is deterministic and JSON round-trips; invalid scenario / pose / step refused.
+- A2 frame: ego spawn = pose; an actor at (s, d) lands at pose + s*forward + d*right; headings as above.
+- A3 independent check: a `FakeBeamNG` running the plan, sampled every 0.1 s, matches `actor_track` /
+  `ego_position` of the same scenario within 0.5 m (s and d), for every family, over generated scenarios.
+- A4 each scripted actor gets exactly one `set_line`; the stalled car gets `ai.setMode("stop")` and never moves.
+- A5 client errors propagate; unknown plan vehicle names are a KeyError before anything is sent.
+- A6 mutants of the adapter (frame, side, timing, node speeds, single set_line, validation) are killed by the test.
+- Live execution in BeamNG stays UNPROVEN until IQU45 is back.

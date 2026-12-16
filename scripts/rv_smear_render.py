@@ -37,6 +37,43 @@ BASELINE_SHA = "7b5dc35"
 EXIT_OK, EXIT_ARGS, EXIT_NOT_JUDGED = 0, 2, 3
 
 
+class SmearFlagError(Exception):
+    pass
+
+
+def _is_off(v) -> bool:
+    return v is None or v is False
+
+
+def forward_smear_flags(clip, args) -> dict:
+    """Copy EVERY parsed smear_* argument (A' --smear-cap-px, B --smear-edge, C1 --smear-ellipse, C2' --smear-softz, and any future
+    --smear-*) onto the Clip, then verify it landed. A requested flag the Clip cannot hold, or one that did not land, raises
+    SmearFlagError: a flag is never silently dropped. Returns the active smear flags read back from the Clip."""
+    names = sorted(k for k in vars(args) if k.startswith("smear_"))
+    for name in names:
+        want = getattr(args, name)
+        if not hasattr(clip, name):
+            if not _is_off(want):
+                raise SmearFlagError(f"--{name.replace('_', '-')} = {want!r} requested, but this renderer's Clip has no attribute {name!r}")
+            continue
+        setattr(clip, name, want)
+    active = {}
+    for name in names:
+        want = getattr(args, name)
+        if not hasattr(clip, name):
+            continue
+        got = getattr(clip, name)
+        same = (bool(got) == bool(want)) if isinstance(want, bool) else (got == want)
+        if not same:
+            raise SmearFlagError(f"--{name.replace('_', '-')} = {want!r} did not reach the Clip (Clip.{name} = {got!r})")
+        active[name] = got
+    return active
+
+
+def clip_smear_state(clip) -> dict:
+    return {k: getattr(clip, k) for k in sorted(vars(clip)) if k.startswith("smear_")} if hasattr(clip, "__dict__") else {}
+
+
 def _load_lib():
     spec = importlib.util.spec_from_file_location("rv_smear_score_lib", ROOT / "python" / "viz" / "rv_smear_score.py")
     mod = importlib.util.module_from_spec(spec)
@@ -186,11 +223,27 @@ def cmd_render(a) -> int:
     clip.splat_px = P.splat_px_from_args(args) if hasattr(P, "splat_px_from_args") else None
     clip.bev_densify = bool(pre["bev_densify"] or args.bev_densify)
     clip.held_out = a.cam
-    for name in ("smear_cap_px", "smear_edge"):  # candidate flags: the renderer's own render_tick reads them off the Clip
-        if hasattr(args, name):
-            setattr(clip, name, getattr(args, name))
+    try:
+        forward_smear_flags(clip, args)  # every smear_* flag (A', B, C1, C2', ...): the renderer's own render_tick reads them off the Clip
+    except SmearFlagError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_ARGS
     if hasattr(P, "apply_args"):
         P.apply_args(clip, args)
+    try:
+        smear_active = forward_smear_flags(clip, args)  # re-apply + verify after apply_args
+    except SmearFlagError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_ARGS
+    smear_seen = []
+
+    def _check_clip_flags(cl):
+        st = clip_smear_state(cl)
+        for k, v in smear_active.items():
+            got = st.get(k)
+            if (bool(got) if isinstance(v, bool) else got) != (bool(v) if isinstance(v, bool) else v):
+                raise SmearFlagError(f"Clip.{k} = {got!r} at render time, requested {v!r}")
+        smear_seen.append(st)
     new_args = sorted(set(vars(args)) - BASELINE_DESTS)
     if new_args:
         print(f"note: flags unknown to the baseline parser: {new_args} (set on the Clip when named smear_*; else only via apply_args)", file=sys.stderr)
@@ -212,8 +265,9 @@ def cmd_render(a) -> int:
             P.warm_memory(clip, enh, t - warmup, warmup, args.mask, road)
         t0 = time.time()
         try:
+            _check_clip_flags(clip)  # the flags on the Clip right before this tick renders must be the requested ones
             img, m = P.render_tick(clip, t, chase, None, args.mask, road, args.ribbon, 1.0, enh=enh)
-        except ValueError as e:  # e.g. a candidate renderer refusing a flag on the far path
+        except (ValueError, SmearFlagError) as e:  # e.g. a candidate renderer refusing a flag on the far path
             print(f"error: renderer refused: {e}", file=sys.stderr)
             return EXIT_ARGS
         render_s[str(t)] = round(time.time() - t0, 3)
@@ -235,6 +289,11 @@ def cmd_render(a) -> int:
             "flags": extra, "new_args": new_args, "warmup": warmup, "render_s": render_s, "load_start": round(load_start, 2), "load_end": round(os.getloadavg()[0], 2),
             "per_tick": per, "memo_gather": not a.no_memo, "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)}
     (out / "render_meta.json").write_text(json.dumps(meta, indent=1, sort_keys=True) + "\n")
+    # active smear flags, read back from the Clip at every render_tick, + candidate head (sidecar: render_meta.json unchanged)
+    flags_doc = {"cam": a.cam, "path": a.path, "ticks": ticks, "frames_clip": a.frames_clip, "head": meta["head"], "worktree": str(wt),
+                 "preview_args": extra, "smear_flags": smear_active, "clip_smear_state_seen": sorted({json.dumps(x, sort_keys=True) for x in smear_seen}),
+                 "ticks_checked": len(smear_seen), "harness_render": git_head(ROOT)}
+    (out / "smear_flags.json").write_text(json.dumps(flags_doc, indent=1, sort_keys=True) + "\n")
     if a.freeze:
         C.save_frozen(a.freeze, obs_masks, kind="BO_" + a.path)
         print(f"froze {len(obs_masks)} baseline-observed masks (BO_{a.path}) -> {a.freeze}")

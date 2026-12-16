@@ -38,6 +38,21 @@ def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+
+LABEL_FLAGS = {"C1": (True, False), "C2'": (False, True), "C1+C2'": (True, True)}
+
+
+def tag_meta(src: Path, dst: Path, label) -> Path:
+    """Give a fixture score the render flag metadata (smear_flags.json sidecar content) that its arm label requires.
+    clip000 compare refuses C arms without it or with flags that do not match the label (C-flag ruling)."""
+    j = json.loads(Path(src).read_text())
+    ell, sz = (False, False) if label is None else LABEL_FLAGS[label]
+    j["smear_flags"] = {cam: {"head": "fixture", "smear_flags": {"smear_cap_px": None, "smear_edge": None, "smear_ellipse": ell,
+                        "smear_softz": sz}, "preview_args": [], "ticks_checked": len(j["cams"][cam]["ticks"])} for cam in j["cams"]}
+    Path(dst).write_text(json.dumps(j))
+    return Path(dst)
+
+
 def test_r1_hole_bar_flag() -> None:
     if cv2 is None:
         skip_check("test_r1_hole_bar_flag", "cv2 missing")
@@ -106,6 +121,11 @@ def test_r1_hole_bar_flag() -> None:
                 args += ["--cand", f"{n}={tmp / (k + '.json')}"]
             rc = CLI.main([*args, "--out", str(out), *extra])
             return rc, (json.loads(Path(out).read_text()) if Path(out).exists() else None)
+
+        # render flag metadata (C-flag ruling): baseline flags-off, C1 candidates ellipse on / softz off
+        tag_meta(tmp / "base.json", tmp / "base.json", None)
+        for k in ("holes", "clean", "holes_hb0"):
+            tag_meta(tmp / f"{k}.json", tmp / f"{k}.json", "C1")
 
         rc, j = cmp({"C1": "holes"}, tmp / "d.json")
         a = j["rows"]["gt_valid_drawn"]["candidates"]["C1"]["assessment"]

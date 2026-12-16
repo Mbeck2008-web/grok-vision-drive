@@ -196,6 +196,21 @@ def run_clip015_fixture(CLI, out: Path) -> dict:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+LABEL_FLAGS = {"C1": (True, False), "C2'": (False, True), "C1+C2'": (True, True)}
+
+
+def tag_meta(src: Path, dst: Path, label) -> Path:
+    """Give a fixture score the render flag metadata (smear_flags.json sidecar content) that its arm label requires.
+    clip000 compare refuses C arms without it or with flags that do not match the label (C-flag ruling)."""
+    j = json.loads(Path(src).read_text())
+    ell, sz = (False, False) if label is None else LABEL_FLAGS[label]
+    j["smear_flags"] = {cam: {"head": "fixture", "smear_flags": {"smear_cap_px": None, "smear_edge": None, "smear_ellipse": ell,
+                        "smear_softz": sz}, "preview_args": [], "ticks_checked": len(j["cams"][cam]["ticks"])} for cam in j["cams"]}
+    Path(dst).write_text(json.dumps(j))
+    return Path(dst)
+
+
 def test_c2_clip_flag_and_clip015_byte_identical() -> None:
     if cv2 is None:
         skip_check("test_c2_clip_flag_and_clip015_byte_identical", "cv2 missing")
@@ -241,8 +256,13 @@ def test_c2_clip_flag_and_clip015_byte_identical() -> None:
         assert score("c1", tmp / "c000_c1.json", ["--clip", "clip000"]) == 0
         assert score("base", tmp / "bad.json", ["--clip", "clip999"]) == 2
 
+        # render flag metadata per arm label (C-flag ruling): baseline flags-off, each C label with its own flags
+        tag_meta(tmp / "c000_base.json", tmp / "c000_base.json", None)
+        lab = {n: tag_meta(tmp / "c000_c1.json", tmp / ("c000_c1_" + n.replace("'", "p").replace("+", "_") + ".json"), n) for n in LABEL_FLAGS}
+
         def cmp(names, out, extra=()):
-            return CLI.main(["compare", "--base", str(tmp / "c000_base.json"), *sum([["--cand", f"{n}={tmp / 'c000_c1.json'}"] for n in names], []),
+            return CLI.main(["compare", "--base", str(tmp / "c000_base.json"),
+                             *sum([["--cand", f"{n}={lab.get(n, tmp / 'c000_c1.json')}"] for n in names], []),
                              "--out", str(out), *extra])
         # judged conditions for C on clip000: exactly C1, C2', C1+C2'
         assert C.CLIP_CONDITIONS["clip000"] == ("C1", "C2'", "C1+C2'")
@@ -255,6 +275,11 @@ def test_c2_clip_flag_and_clip015_byte_identical() -> None:
         assert cmp(["C1"], tmp / "c000_cmp_noclip.json") == 2
         assert CLI.main(["compare", "--base", str(tmp / "default" / "far_base.json"), "--cand", "C1=" + str(tmp / "default" / "far_cand.json"),
                          "--out", str(tmp / "x.json"), "--clip", "clip000"]) == 2
+        # a clip000 C arm whose score has no render flag metadata, or metadata of another label, is refused
+        assert CLI.main(["compare", "--clip", "clip000", "--base", str(tmp / "c000_base.json"), "--cand", "C1=" + str(tmp / "c000_c1.json"),
+                         "--out", str(tmp / "nometa.json")]) == 2
+        assert CLI.main(["compare", "--clip", "clip000", "--base", str(tmp / "c000_base.json"), "--cand", "C2'=" + str(lab["C1"]),
+                         "--out", str(tmp / "wronglabel.json")]) == 2
         # render / extract-gt: --clip is the clip DIRECTORY there, so the list selector is --frames-clip (default clip015)
         import rv_smear_render as R
         assert R.frames_clip_of([]) == "clip015"

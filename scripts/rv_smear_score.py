@@ -78,7 +78,7 @@ def cmd_score(a) -> int:
             print(f"error: --render wants CAM=DIR with CAM in {sorted(C.FRAMES)}, got {spec!r}", file=sys.stderr)
             return EXIT_ARGS
         renders[cam] = Path(d)
-    metas, ticks = {}, {}
+    metas, ticks, smear_meta = {}, {}, {}
     for cam, d in renders.items():
         try:
             m = json.loads((d / "render_meta.json").read_text())
@@ -90,6 +90,13 @@ def cmd_score(a) -> int:
             print(f"error: {cam}: {e}", file=sys.stderr)
             return EXIT_ARGS
         metas[cam] = m
+        sf = d / "smear_flags.json"
+        if sf.exists():
+            try:
+                smear_meta[cam] = json.loads(sf.read_text())
+            except ValueError as e:
+                print(f"error: {cam}: unreadable smear_flags.json: {e}", file=sys.stderr)
+                return EXIT_ARGS
     try:
         G = {cam: C.load_frozen(a.frozen, cam, ticks[cam], kind="G") for cam in renders}
         BO = {cam: C.load_frozen(a.frozen, cam, ticks[cam], kind="BO_" + a.path) for cam in renders}
@@ -104,6 +111,9 @@ def cmd_score(a) -> int:
            "cams": {c: {"head": m.get("head"), "flags": m.get("flags"), "baseline_sha": m.get("baseline_sha"), "ticks": ticks[c]} for c, m in metas.items()}}
     rows = C.rows_for(a.path)
     gated = C.gated_row(a.path)
+    if smear_meta:
+        res["smear_flags"] = {cam: {"head": j.get("head"), "smear_flags": j.get("smear_flags"), "preview_args": j.get("preview_args"),
+                                   "ticks_checked": j.get("ticks_checked")} for cam, j in smear_meta.items()}
     if clip != C.DEFAULT_CLIP:
         res["clip"] = clip
         if clip == "clip000":
@@ -184,6 +194,32 @@ def _load_pools(j: dict, row: str) -> dict:
     return {k: _pool_from_json(v) for k, v in j["rows"][row]["pools"].items()}
 
 
+# clip000 C arm label -> required (smear_ellipse, smear_softz); A'/B flags must be off on every C arm and on the baseline
+ARM_FLAGS = {"C1": (True, False), "C2'": (False, True), "C1+C2'": (True, True)}
+
+
+def check_arm_flags(label: str, score: dict, arm) -> None:
+    """clip000: the render metadata recorded by score (smear_flags.json of each render dir) must match the arm label."""
+    meta = score.get("smear_flags")
+    if not meta:
+        if arm is None:
+            return  # baseline rendered before smear_flags.json existed (legacy): accepted, nothing to check
+        raise ValueError(f"{label}: no render flag metadata (smear_flags.json) recorded in the score; clip000 C arms need it")
+    want = (False, False) if arm is None else ARM_FLAGS[arm]
+    missing = sorted(set(score.get("cams", {})) - set(meta))
+    if missing:
+        raise ValueError(f"{label}: render flag metadata missing for camera(s) {missing}")
+    for cam, j in sorted(meta.items()):
+        f = j.get("smear_flags") or {}
+        got = (bool(f.get("smear_ellipse", False)), bool(f.get("smear_softz", False)))
+        if got != want:
+            raise ValueError(f"{label} {cam}: render flags ellipse/softz = {got}, label requires {want}")
+        if f.get("smear_cap_px") is not None or f.get("smear_edge") is not None:
+            raise ValueError(f"{label} {cam}: A'/B smear flags active in a clip000 C comparison: {f}")
+        if not j.get("ticks_checked"):
+            raise ValueError(f"{label} {cam}: render flag metadata has no checked ticks")
+
+
 def cmd_compare(a) -> int:
     clip = getattr(a, "clip", C.DEFAULT_CLIP)
     hb = getattr(a, "hole_bar_pt", None)
@@ -220,6 +256,10 @@ def cmd_compare(a) -> int:
             bad = [n for n in cands if n not in allowed]
             if bad:
                 raise ValueError(f"{clip} judged conditions are exactly {', '.join(allowed)}; not judged: {', '.join(bad)}")
+        if clip == "clip000":
+            check_arm_flags("baseline", base, None)
+            for n, c in cands.items():
+                check_arm_flags(n, c, n)
         if base.get("verdict") != "judged" or any(c.get("verdict") != "judged" for c in cands.values()):
             raise ValueError("a score file is NOT JUDGED")
         for n, c in cands.items():

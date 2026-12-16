@@ -40,24 +40,32 @@ TICK = 2  # clip000 pillarL has a frame at tick 2 (s5 list)
 ARMS = {"off": "", "C1": "--smear-ellipse", "C2'": "--smear-softz", "C1+C2'": "--smear-ellipse --smear-softz"}
 
 
+def drop_candidate_modules() -> None:
+    """rv_far_preview and its python.viz imports are cached per process; drop them so each checkout loads its own."""
+    for k in [k for k in sys.modules if k == "rv_far_preview" or k == "python" or k.startswith("python.")]:
+        del sys.modules[k]
+    sys.path[:] = [q for q in sys.path if "cand_c" not in q]
+
+
 def candidate_checkout(tmp: Path):
-    """Extract gvd/rv-smear-c (ca3f572) from this repo's object store into tmp; None if the commit is not available."""
+    """Detached worktree of gvd/rv-smear-c (ca3f572) under tmp, so the render metadata carries a real head sha."""
     if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", C_REF + "^{commit}"], capture_output=True).returncode != 0:
-        subprocess.run(["git", "-C", str(ROOT), "fetch", "-q", "origin", "gvd/rv-smear-c"], capture_output=True)
-        if subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", C_REF + "^{commit}"], capture_output=True).returncode != 0:
-            return None
+        return None
     dst = tmp / "cand_c"
-    dst.mkdir()
-    tar = subprocess.run(["git", "-C", str(ROOT), "archive", C_REF], capture_output=True, check=True).stdout
-    with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
-        tf.extractall(dst, filter="data")
-    return dst
+    r = subprocess.run(["git", "-C", str(ROOT), "worktree", "add", "--detach", str(dst), C_REF], capture_output=True, text=True)
+    return dst if r.returncode == 0 else None
+
+
+def remove_checkout(dst) -> None:
+    if dst is not None and Path(dst).exists():
+        subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(dst)], capture_output=True)
 
 
 def test_f1_forwarding() -> None:
     import rv_smear_render as R
     tmp = Path(tempfile.mkdtemp(prefix="smear_cf1_"))
     try:
+        drop_candidate_modules()
         cand = candidate_checkout(tmp)
         if cand is None:
             skip_check("test_f1_forwarding", f"candidate commit {C_REF} not available")
@@ -100,6 +108,7 @@ def test_f1_forwarding() -> None:
             pass
         R.forward_smear_flags(NoC(), P.parse_args(base))  # off: fine
     finally:
+        remove_checkout(tmp / "cand_c")
         shutil.rmtree(tmp, ignore_errors=True)
     print("F1 every --smear-* flag forwarded onto the Clip; missing attribute refused: OK")
 
@@ -119,6 +128,7 @@ def test_f2_f3_real_render() -> dict:
     tmp = Path(tempfile.mkdtemp(prefix="smear_cf2_"))
     outs = {}
     try:
+        drop_candidate_modules()
         cand = candidate_checkout(tmp)
         if cand is None:
             skip_check("test_f2_f3_real_render", f"candidate commit {C_REF} not available")
@@ -154,12 +164,105 @@ def test_f2_f3_real_render() -> dict:
         print("F3 smear_flags.json written per render dir with active flags + head: OK")
         return saved
     finally:
+        remove_checkout(tmp / "cand_c")
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+F4_ARMS = {"base": (False, False), "C1": (True, False), "C2'": (False, True), "C1+C2'": (True, True)}
+
+
+def test_f4_compare_label_check() -> None:
+    """Score real fixture render dirs that carry smear_flags.json sidecars, then compare --clip clip000 under each label."""
+    if cv2 is None:
+        skip_check("test_f4_compare_label_check", "cv2 missing")
+        return
+    drop_candidate_modules()
+    import rv_smear_score as CLI
+    import test_rv_smear_clip000 as T0
+    tmp = Path(tempfile.mkdtemp(prefix="smear_cf4_"))
+    try:
+        frames = {c: T0.PREREG_S5[c] for c in T0.PREREG_S5}
+        fx = T0.Fixture(tmp, frames, "f4")
+        FULL, half = fx.masks["FULL"], fx.masks["half"]
+        imgs = {"base": T0._blocky(fx.gt_img), "C1": fx.gt_img, "C2'": fx.gt_img, "C1+C2'": fx.gt_img}
+
+        def build(tag, arm, sidecar=True, cams=("pillarL", "main"), extra=None):
+            dirs = {}
+            for cam in ("pillarL", "main"):
+                d = fx.render(f"f4_{tag}", cam, imgs[arm], FULL, half, "far")
+                if sidecar and cam in cams:
+                    ell, sz = F4_ARMS[arm]
+                    doc = {"cam": cam, "path": "far", "ticks": frames[cam], "frames_clip": "clip000", "head": "fixture",
+                           "smear_flags": {"smear_cap_px": None, "smear_edge": None, "smear_ellipse": ell, "smear_softz": sz},
+                           "ticks_checked": len(frames[cam])}
+                    if extra:
+                        doc["smear_flags"].update(extra)
+                    (d / "smear_flags.json").write_text(json.dumps(doc))
+                dirs[cam] = d
+            out = tmp / f"{tag}.json"
+            rc = CLI.main(["score", "--clip", "clip000", "--render", f"pillarL={dirs['pillarL']}", "--render", f"main={dirs['main']}",
+                           "--path", "far", "--gt", str(fx.gt), "--frozen", str(fx.frozen), "--out", str(out)])
+            assert rc == 0, (tag, rc)
+            return out
+
+        sc = {arm: build(arm.replace("'", "p").replace("+", "_"), arm) for arm in F4_ARMS}
+        legacy_base = build("legacy_base", "base", sidecar=False)
+        legacy_c = {arm: build("legacy_" + arm.replace("'", "p").replace("+", "_"), arm, sidecar=False) for arm in ("C1", "C2'", "C1+C2'")}
+        partial = build("partial_c1", "C1", cams=("pillarL",))
+        capon = build("capon_c1", "C1", extra={"smear_cap_px": 5})
+
+        def cmp(base, cands, clip, extra=()):
+            out = tmp / "cmp.json"
+            if out.exists():
+                out.unlink()
+            args = ["compare", "--base", str(base), *sum([["--cand", f"{n}={p}"] for n, p in cands.items()], []), "--out", str(out), *extra]
+            if clip:
+                args += ["--clip", clip]
+            return CLI.main(args), out
+
+        allc = {n: sc[n] for n in ("C1", "C2'", "C1+C2'")}
+        rc, out = cmp(sc["base"], allc, "clip000")
+        assert rc == 0, ("matching metadata refused", rc)
+        rc, out = cmp(legacy_base, allc, "clip000")
+        assert rc == 0, ("legacy baseline without metadata refused", rc)
+        cases = {
+            "C1 labelled C2'": (sc["base"], {"C2'": sc["C1"]}),
+            "C2' labelled C1": (sc["base"], {"C1": sc["C2'"]}),
+            "C1+C2' labelled C1": (sc["base"], {"C1": sc["C1+C2'"]}),
+            "flags-off labelled C2'": (sc["base"], {"C2'": sc["base"]}),
+            "C1 labelled baseline": (sc["C1"], {"C2'": sc["C2'"]}),
+            "C1 without metadata": (sc["base"], {"C1": legacy_c["C1"]}),
+            "C2' without metadata": (sc["base"], {"C2'": legacy_c["C2'"]}),
+            "C1+C2' without metadata": (sc["base"], {"C1+C2'": legacy_c["C1+C2'"]}),
+            "C1 metadata for one camera only": (sc["base"], {"C1": partial}),
+            "C1 with A' cap active": (sc["base"], {"C1": capon}),
+        }
+        for what, (b, c) in cases.items():
+            rc, out = cmp(b, c, "clip000")
+            assert rc == 2, f"clip000 compare accepted {what} (exit {rc})"
+        # clip015 compares without metadata (legacy) keep scoring, default and --clip clip015, byte-identical to 6379d01
+        g = T0.run_clip015_fixture(CLI, tmp / "c015_default")
+        assert g == T0.GOLDEN_6379D01, f"clip015 default output changed vs 6379d01: {g}"
+        orig = CLI.main
+
+        def with_clip(argv):
+            argv = list(argv)
+            return orig([argv[0], "--clip", "clip015", *argv[1:]])
+        CLI.main = with_clip
+        try:
+            g2 = T0.run_clip015_fixture(CLI, tmp / "c015_explicit")
+        finally:
+            CLI.main = orig
+        assert g2 == T0.GOLDEN_6379D01, f"--clip clip015 output changed vs 6379d01: {g2}"
+        print(f"F4 clip000 compare refuses {len(cases)} label/metadata mismatches; matching + legacy baseline accepted; clip015 legacy OK")
+    finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> None:
     test_f2_f3_real_render()  # real render first: the failure must show whether a C arm equals flags-off
     test_f1_forwarding()
+    test_f4_compare_label_check()
     print("test_rv_smear_cflags: OK")
 
 

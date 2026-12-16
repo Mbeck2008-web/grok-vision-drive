@@ -1611,6 +1611,27 @@ def h17_hole_crops():
         o4 = h3.apply(rv, tri, lock=lock)
         check(f"H17i {mode} in a crop -> raw frame object back, one log line, hook disabled", o3 is rv and o4 is rv and len(log3.lines) == 1 and h3.stats["failed"], f"calls={fk3.calls} lines={len(log3.lines)}")
     check("H17j the scene needs more than one crop (otherwise H17i is vacuous)", len(crops) >= 2, f"crops={len(crops)}")
+    # crop-mutant killers (round 10): c2 unlocked non-hole px inside a crop, c5 merging, c10 locked UNKNOWN (sky) is not a hole
+    lock_k = lock.copy()
+    lock_k[30:34, 78:80] = False  # unlocked VALID px right next to the interior hole: inside its crop, not a true hole
+    ref_k = np.full_like(rv, (9, 99, 199))
+    ref_k[lock_k] = rv[lock_k]
+    fk5 = CropFake()
+    h5, _, _ = hook(fk5)
+    o5 = h5.apply(rv, tri, lock=lock_k)
+    check("H17k an unlocked non-hole px inside a crop takes the model output, as in the full-frame path", np.array_equal(o5[30:34, 78:80], ref_k[30:34, 78:80]), f"{o5[30, 78]} vs {ref_k[30, 78]}")
+    def _near(a, b, g):
+        return a[0] <= b[1] + g and b[0] <= a[1] + g and a[2] <= b[3] + g and b[2] <= a[3] + g
+    pre = [(y0 + 0, y1, x0, x1) for (y0, y1, x0, x1) in crops]
+    raw_boxes = HK.SmoothHook.hole_crops(tri, lock, margin=0)
+    check("H17l hole groups closer than CROP_GAP are merged: no two (margin-0) crops are within the gap of each other", all(not _near(a, b, HK.CROP_GAP) for i, a in enumerate(raw_boxes) for b in raw_boxes[i + 1:]), f"{raw_boxes}")
+    tri_s = np.full(tri.shape, VALID, np.uint8)
+    tri_s[:10] = UNKNOWN
+    lock_s = np.ones(tri.shape, bool)  # the UNKNOWN rows are sky: locked
+    fk6 = CropFake()
+    h6, _, _ = hook(fk6)
+    o6 = h6.apply(rv, tri_s, lock=lock_s)
+    check("H17m UNKNOWN px that are locked (sky) are not holes: no crop, no model call", HK.SmoothHook.hole_crops(tri_s, lock_s) == [] and fk6.calls == 0 and np.array_equal(o6, rv), f"calls={fk6.calls}")
 
 
 def main() -> None:

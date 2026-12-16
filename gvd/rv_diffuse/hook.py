@@ -162,7 +162,7 @@ class SmoothHook:
         return [(max(0, y0 - margin), min(h, y1 + margin), max(0, x0 - margin), min(w, x1 + margin)) for (y0, y1, x0, x1) in boxes]
 
     def _smooth_crops(self, rv: np.ndarray, tri: np.ndarray, lock: np.ndarray) -> tuple[Any, tuple[Any, Any] | None, int]:
-        """Amendment 8: smooth only the crops that contain true holes; paste the smoothed TRUE-HOLE pixels of each crop into a copy of rv.
+        """Amendment 8: smooth only the crops that contain true holes; paste every unlocked px of each crop (holes included) into a copy of rv; px outside every crop stay raw.
         Returns (out, fallback, n_crops). No true hole -> rv unchanged, no model call. A fallback in any crop is returned as the frame's fallback."""
         crops = self.hole_crops(tri, lock)
         if not crops:

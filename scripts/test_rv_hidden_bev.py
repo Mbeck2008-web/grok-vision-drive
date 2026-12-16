@@ -345,12 +345,156 @@ def g5_hard_caps():
     assert bev.dtype == np.float32 and bev.shape == R.BEV_SHAPE and float(bev.min()) >= 0.0 and float(bev.max()) <= 1.0
 
 
+# ----------------------------------------------------------------------------------------------- Skeptic minors
+# Early-clear rule (rv_hidden_bev docstring / Skeptic finding 1): a cell clears early only when >= 2 ground points in
+# the same 0.25 deg azimuth bin lie more than 1 m beyond it. Implementation: clear iff
+#   reach[bin(cell centre)] > range(cell centre) + 1.0,  reach = 2nd-farthest ground range in that bin (-inf if < 2 pts).
+# Geometry: eye at (0, 0); one vehicle point at (0.25, 20.25) stamps the cell whose centre is (0.25, 20.25)
+# (range cr, bin 722 of 1440). Ground points are placed on rays from the eye at exact range offsets from cr.
+def _az(xy):
+    from python.viz import rv_hidden_bev as R
+    xy = np.asarray(xy, np.float64).reshape(-1, 2)
+    b = (np.floor((np.arctan2(xy[:, 0], xy[:, 1]) + np.pi) / (2.0 * np.pi) * R.HIDDEN_AZ_BINS).astype(np.int64)
+         % R.HIDDEN_AZ_BINS)
+    return b, np.hypot(xy[:, 0], xy[:, 1])
+
+
+def _rot(p, deg):
+    t = math.radians(deg)
+    return np.array([p[0] * math.cos(t) + p[1] * math.sin(t), -p[0] * math.sin(t) + p[1] * math.cos(t)])
+
+
+def _carve_case(ground_pts):
+    """Stamp one vehicle cell, then one tick of ground-only points. Returns (kept cell count, centre bin, ground bins)."""
+    from python.viz import rv_hidden_bev as R
+    mem = R.HiddenObjectBev()
+    mem.observe(np.array([[0.25, 20.25, 0.8]]), np.array([True]), 0.0)
+    assert len(mem) == 1
+    cen = mem.cells(0.0)[0][:, :2]
+    assert np.allclose(cen[0], [0.25, 20.25]), cen
+    g = np.array([[x, y, 0.0] for x, y in ground_pts], np.float64).reshape(-1, 3)
+    mem.observe(g, np.zeros(len(g), bool), 0.1, eye_xy=(0.0, 0.0), ground=np.ones(len(g), bool))
+    return len(mem), int(_az(cen)[0][0]), _az(g[:, :2])[0].tolist() if len(g) else []
+
+
+def _ray_pts(offsets_m, rot_deg=0.0):
+    c = np.array([0.25, 20.25])
+    cr = float(np.hypot(*c))
+    u = c / cr
+    return [_rot(u * (cr + d), rot_deg) for d in offsets_m], cr
+
+
+def g6_early_clear_count_boundary_1_vs_2_points():
+    pts, _ = _ray_pts([5.0, 6.0])
+    kept, cb, gb = _carve_case(pts[:1])
+    assert gb == [cb], (cb, gb)
+    assert kept == 1, "1 ground point > 1 m beyond, same bin: must NOT clear"
+    kept, cb, gb = _carve_case(pts)
+    assert gb == [cb, cb], (cb, gb)
+    assert kept == 0, "2 ground points > 1 m beyond, same bin: clears"
+    # the 2nd-farthest decides: one far point + one only 0.5 m beyond is not 2 points > 1 m beyond
+    pts, _ = _ray_pts([0.5, 6.0])
+    kept, _, _ = _carve_case(pts)
+    assert kept == 1, "only 1 of 2 ground points is > 1 m beyond: must NOT clear"
+
+
+def g6_early_clear_distance_boundary_1m():
+    from python.viz import rv_hidden_bev as R
+    assert R.HIDDEN_SEE_THROUGH_M == 1.0 and R.HIDDEN_SEE_THROUGH_MIN_PTS == 2
+    pts, cr = _ray_pts([1.0, 3.0])
+    got = float(np.hypot(*pts[0])) - cr
+    assert got == 1.0, ("fixture: ground point exactly 1.0 m beyond", got)
+    kept, _, _ = _carve_case(pts)
+    assert kept == 1, "2 ground points, nearer one exactly 1.0 m beyond: must NOT clear (strict >)"
+    pts, cr = _ray_pts([1.0, 1.0])
+    kept, _, _ = _carve_case(pts)
+    assert kept == 1, "2 ground points exactly 1.0 m beyond: must NOT clear"
+    pts, cr = _ray_pts([1.001, 3.0])
+    got = float(np.hypot(*pts[0])) - cr
+    assert got > 1.0, got
+    kept, _, _ = _carve_case(pts)
+    assert kept == 0, "2 ground points just over 1.0 m beyond (1.001 m): clears"
+
+
+def g6_early_clear_needs_same_bearing_bin():
+    from python.viz import rv_hidden_bev as R
+    assert R.HIDDEN_AZ_BINS == 1440, "0.25 deg bins"
+    # adjacent bin on each side: smallest rotation that leaves the cell's bin (computed, not assumed)
+    c = np.array([0.25, 20.25])
+    cb0 = int(_az(c)[0][0])
+    for sgn in (1.0, -1.0):
+        d = next(sgn * k * 0.005 for k in range(1, 200) if int(_az(_rot(c, sgn * k * 0.005))[0][0]) != cb0)
+        pts, _ = _ray_pts([5.0, 6.0], rot_deg=d)
+        kept, cb, gb = _carve_case(pts)
+        assert cb == cb0 and all(b != cb for b in gb), (d, cb, gb)
+        assert kept == 1, ("2 ground points > 1 m beyond in the adjacent bin: must NOT clear", d, gb)
+    # split: one point in the cell's bin, one in the adjacent bin -> only 1 in the same bin
+    a, _ = _ray_pts([5.0])
+    d = next(k * 0.005 for k in range(1, 200) if int(_az(_rot(c, k * 0.005))[0][0]) != cb0)
+    b, _ = _ray_pts([6.0], rot_deg=d)
+    kept, cb, gb = _carve_case(a + b)
+    assert sorted(gb) != [cb, cb] and kept == 1, ("1 point same bin + 1 adjacent bin: must NOT clear", gb)
+    # same bin but rotated inside it still clears (bin membership, not exact angle)
+    pts, _ = _ray_pts([5.0, 6.0], rot_deg=-0.1)
+    kept, cb, gb = _carve_case(pts)
+    if gb == [cb, cb]:
+        assert kept == 0, "-0.1 deg stays in the cell's bin here: clears"
+
+
+def g6_early_clear_ignores_ground_in_front():
+    pts, _ = _ray_pts([-10.0, -5.0])
+    kept, cb, gb = _carve_case(pts)
+    assert gb == [cb, cb] and kept == 1, "2 ground points in front of the cell, same bin: must NOT clear"
+    pts, _ = _ray_pts([0.0, -5.0])
+    kept, _, _ = _carve_case(pts)
+    assert kept == 1, "ground at the cell's own range: must NOT clear"
+    pts, _ = _ray_pts([-5.0, 6.0])
+    kept, _, _ = _carve_case(pts)
+    assert kept == 1, "1 ground point beyond + 1 in front: must NOT clear"
+
+
+def g6_bev_objects_off_by_default_no_flag_run():
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("g6_default_off", "cv2 not installed")
+        return
+    import inspect
+    import json
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+    assert inspect.signature(P.make_enhance).parameters["bev_objects"].default is False
+    assert P.parse_args(["--clip", "x", "--out", "y", "--start", "0"]).bev_objects is False, "CLI default off"
+    tmp = Path(tempfile.mkdtemp(prefix="rvhid_off_"))
+    try:
+        clip_dir = TP.build_clip(tmp)
+        clip = P.Clip(clip_dir)
+        assert P.make_enhance(clip).objects is None, "make_enhance default: no object memory"
+        base = ["--clip", str(clip_dir), "--start", "2", "--frames", "2", "--stills", "0",
+                "--width", "160", "--height", "90", "--fps", "10"]
+        out = tmp / "out_noflag"
+        P.main(base + ["--out", str(out)])
+        assert not (out / "bev").exists(), "no-flag run writes no bev/ output"
+        fr = json.loads((out / "metrics.json").read_text())["frames"]
+        assert fr and not any("bev_object_cells" in m for m in fr), "no-flag run records no BEV object cells"
+        assert json.loads((out / "metrics.json").read_text())["layers"]["bev_objects"] is False
+        out_on = tmp / "out_flag"
+        P.main(base + ["--out", str(out_on), "--bev-objects"])
+        assert sorted(p.name for p in (out_on / "bev").glob("*.png")) == ["0000.png", "0001.png"], \
+            "control: --bev-objects writes bev/NNNN.png (so the no-flag check is not vacuous)"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     for fn in (g1_horizon_is_one_15s_constant, g1_world_memory_expiry_pinned_at_15s,
                g2_occluded_car_persists_in_bev_then_expires, g2_live_only_would_leave_a_blank,
                g2_seen_through_drops_visible_car_never_dropped, g2_deterministic,
                g3_render_byte_identical_with_hidden_tracks, g3_render_library_and_driving_path_never_reach_object_memory,
-               g4_seen_beats_guess, g4_seen_beats_guess_property, g4_cap_evicts_guesses_before_seen, g5_hard_caps):
+               g4_seen_beats_guess, g4_seen_beats_guess_property, g4_cap_evicts_guesses_before_seen, g5_hard_caps,
+               g6_early_clear_count_boundary_1_vs_2_points, g6_early_clear_distance_boundary_1m,
+               g6_early_clear_needs_same_bearing_bin, g6_early_clear_ignores_ground_in_front,
+               g6_bev_objects_off_by_default_no_flag_run):
         check(fn)
     if FAILS:
         print("test_rv_hidden_bev: FAILED", len(FAILS), FAILS)

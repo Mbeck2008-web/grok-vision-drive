@@ -32,3 +32,37 @@ The prereg itself, docs/prereg/rv_smear_C_prereg.md (committed in 8a9ba7a), is N
 - ACCEPTED. rv_far_view.py stays off-limits on this branch. rv_smear_c.render_splats_c duplicates rv_far_view.render_splats; drift is
   guarded by the byte-identity test (scripts/test_rv_smear_c.py check_identity / prop p_identity: render_splats_c with no flag or no
   usable normal == rv_far_view.render_splats byte for byte). Named under Risks in the PR body.
+
+## Diff-lines for the clip000 tie rule (erratum add, Breaker swarm-4, 2026-12-16 ~07:50 CT)
+Per coordinator ruling /workspace/shared-cache/handoffs/rv_smear_clip000_ruling.md item 2 (tie within block-bootstrap noise ->
+smaller diff wins), committed before any clip000 C score run. Counted on ca3f572 against 8a9ba7a (the branch base).
+
+Method:
+- Changed lines = added + removed lines of `git diff 8a9ba7a ca3f572` (git numstat). A rewritten line counts as 1 removed + 1 added.
+- Only non-test production code counts: python/viz/rv_smear_c.py (new), python/viz/rv_far_depth.py, scripts/rv_far_preview.py.
+  Excluded: scripts/test_rv_smear_c.py (+921) and docs/prereg/rv_smear_C_amend.md (+34).
+- Each changed line is classed C1-only (ellipse path), C2'-only (soft-z / colour-blend path) or shared (needed by every C arm:
+  grid normals, the render_splats_c copy of the baseline rasterizer, flag / Clip / gather / render_far plumbing).
+  - rv_smear_c.py C1-only: module docstring lines 6-13, ELLIPSE_SCALE / MINOR_MIN_PX (30-31), ellipse_axes incl. trailing blanks
+    (84-124), ellipse_keep incl. trailing blanks (125-134), `if ellipse:` axes call (197-198), ellipse keep call (211-213).
+  - rv_smear_c.py C2'-only: module docstring lines 14-21, C2PRIME_TAU_* (33-34), plane_depth incl. trailing blanks (135-150),
+    plane-depth call (214-215), the colour-blend block (236-247), c2prime_weights (251-260).
+  - rv_smear_c.py all other lines: shared.
+  - rv_far_depth.py: all 22 added + 4 removed lines shared (smear_c plumbing for both flags).
+  - scripts/rv_far_preview.py: `self.smear_ellipse` (105) and `--smear-ellipse` (839-840) C1-only; `self.smear_softz` (106) and
+    `--smear-softz` (841-842) C2'-only; the other 29 added + 3 removed lines shared.
+- JUDGED values = INCLUSIVE: each arm's own lines plus the shared lines it needs. C1 = C1-only + shared; C2' = C2'-only + shared;
+  C1+C2' = C1-only + C2'-only + shared.
+
+Per-file counts (added lines by class; removed lines all shared):
+| file | C1-only | C2'-only | shared added | removed (shared) | total |
+|---|---|---|---|---|---|
+| python/viz/rv_smear_c.py | 66 | 50 | 144 | 0 | 260 |
+| python/viz/rv_far_depth.py | 0 | 0 | 22 | 4 | 26 |
+| scripts/rv_far_preview.py | 3 | 3 | 29 | 3 | 38 |
+| total | 69 | 53 | 195 | 7 | 324 |
+
+Judged (inclusive): **C1=271, C2'=255, C1+C2'=324**.
+Literal-only (own lines only for the singles; combo = union + shared): C1=69, C2'=53, C1+C2'=324.
+Under both methods the order is the same: C2' < C1 < C1+C2'.
+Counter script: /workspace/swarm/swarm-4/rv-smear-evidence/c/clip000/count_diff_lines.py (output diff_lines_count.json).

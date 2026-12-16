@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """rv-smear scorer CLI: score render dirs the same way for every candidate, or compare scored candidates to the baseline.
 
-  score   --render pillarL=DIR --render main=DIR --path layer1|far --gt GTDIR --frozen FROZENDIR --out score.json
-  compare --base base.json --cand NAME=cand.json [--cand ...] --order "A',B,B+A',C" --out cmp.json
+  score   --render pillarL=DIR --render main=DIR --path layer1|far --gt GTDIR --frozen FROZENDIR --out score.json [--clip clip015|clip000]
+  compare --base base.json --cand NAME=cand.json [--cand ...] --order "A',B,B+A',C" --out cmp.json [--clip clip015|clip000]
+
+--clip (default clip015) picks the preregistered frame lists: clip015 = the lists above; clip000 = Breaker C prereg s5 (pillarL 54,
+main 54). clip000 score / compare JSONs carry "clip": "clip000"; clip015 output is unchanged. On clip000 compare accepts only the
+judged C conditions C1, C2', C1+C2' (GVD ruling on the C amendment, condition 2) and refuses scores not made with --clip clip000.
 
 Render dir = scripts/rv_smear_render.py output (render_meta.json + <cam>/t<tick>_{rgb,drawn,obs}.png). GT dir: <cam>/t<tick>_rgb.png + times.json.
 Frozen dir: G_<cam>_t<tick>.png (GT-valid) and BO_<path>_<cam>_t<tick>.png (baseline layer-1 observed), sha256-verified.
@@ -61,10 +65,16 @@ def _scope_stats(pool: dict, plan: dict, views: tuple | None = None) -> dict:
 
 
 def cmd_score(a) -> int:
+    clip = getattr(a, "clip", C.DEFAULT_CLIP)
+    try:
+        frames = C.frames_for(clip)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_ARGS
     renders = {}
     for spec in a.render:
         cam, _, d = spec.partition("=")
-        if cam not in C.FRAMES or not d:
+        if cam not in frames or not d:
             print(f"error: --render wants CAM=DIR with CAM in {sorted(C.FRAMES)}, got {spec!r}", file=sys.stderr)
             return EXIT_ARGS
         renders[cam] = Path(d)
@@ -75,7 +85,7 @@ def cmd_score(a) -> int:
             if m["cam"] != cam or m.get("path") != a.path:
                 raise ValueError(f"meta says cam={m['cam']} path={m.get('path')}, expected {cam} / {a.path}")
             ticks[cam] = [int(t) for t in m["ticks"]]
-            C.check_ticks(cam, ticks[cam])
+            C.check_ticks(cam, ticks[cam], clip=clip)
         except (OSError, KeyError, ValueError) as e:
             print(f"error: {cam}: {e}", file=sys.stderr)
             return EXIT_ARGS
@@ -94,6 +104,10 @@ def cmd_score(a) -> int:
            "cams": {c: {"head": m.get("head"), "flags": m.get("flags"), "baseline_sha": m.get("baseline_sha"), "ticks": ticks[c]} for c, m in metas.items()}}
     rows = C.rows_for(a.path)
     gated = C.gated_row(a.path)
+    if clip != C.DEFAULT_CLIP:
+        res["clip"] = clip
+        if clip == "clip000":
+            res["label"] = "clip000 is the JUDGED clip for candidate C (GVD ratification; Breaker C prereg s5); clip015 is tuning-only for C"
     if a.path == "far":
         res["rows_meta"] = {
             C.ROW_DRAWN: {"gated": True, "what": "far path GATED (GVD 14:22): every GT-valid px scored on the DRAWN image; a px no layer drew scores black"},
@@ -169,13 +183,27 @@ def _load_pools(j: dict, row: str) -> dict:
 
 
 def cmd_compare(a) -> int:
+    clip = getattr(a, "clip", C.DEFAULT_CLIP)
     order = [s.strip() for s in a.order.split(",")]
+    if clip != C.DEFAULT_CLIP and a.order == ",".join(C.SIMPLICITY_ORDER) and C.CLIP_CONDITIONS.get(clip) is not None:
+        # clip000: the judged C conditions are the candidates; no simplicity order among them is preregistered, so the default
+        # --order lists them in ruling order and an exact E tie between two of them keeps the lowest-E one (see handoff risk)
+        order = list(C.CLIP_CONDITIONS[clip])
     try:
+        C.frames_for(clip)
         base = json.loads(Path(a.base).read_text())
         cands = {}
         for spec in a.cand:
             name, _, path = spec.partition("=")
             cands[name] = json.loads(Path(path).read_text())
+        for what, j in [("baseline", base), *[(f"candidate {n}", c) for n, c in cands.items()]]:
+            if j.get("clip", C.DEFAULT_CLIP) != clip:
+                raise ValueError(f"{what} score was made for {j.get('clip', C.DEFAULT_CLIP)}, not {clip} (pass the matching --clip)")
+        allowed = C.CLIP_CONDITIONS.get(clip)
+        if allowed is not None:
+            bad = [n for n in cands if n not in allowed]
+            if bad:
+                raise ValueError(f"{clip} judged conditions are exactly {', '.join(allowed)}; not judged: {', '.join(bad)}")
         if base.get("verdict") != "judged" or any(c.get("verdict") != "judged" for c in cands.values()):
             raise ValueError("a score file is NOT JUDGED")
         for n, c in cands.items():
@@ -210,6 +238,8 @@ def cmd_compare(a) -> int:
     out = {"path": base["path"], "base_heads": {c: v["head"] for c, v in base["cams"].items()}, "order": order, "prereg": PREREG,
            "boot": base["boot"], "plan": {k: v for k, v in plan.items() if k != "idx"}, "rows": out_rows,
            "decision": {**decision, "row": gated, "note": f"decided on the GATED row ({gated}) only; the other rows are reported, NOT gated"}}
+    if clip != C.DEFAULT_CLIP:
+        out["clip"] = clip
     Path(a.out).write_text(json.dumps(out, indent=1, sort_keys=True, allow_nan=False) + "\n")
     print(json.dumps({"winner": decision["winner"], "provisional": decision.get("provisional"), "reason": decision["reason"],
                       "status": {n: out_rows[gated]["candidates"][n]["assessment"]["status"] for n in cands}}))
@@ -225,11 +255,13 @@ def main(argv=None) -> int:
     s.add_argument("--gt", required=True)
     s.add_argument("--frozen", required=True)
     s.add_argument("--out", required=True)
+    s.add_argument("--clip", default=C.DEFAULT_CLIP, choices=sorted(C.CLIP_FRAMES), help="preregistered frame lists (default clip015)")
     c = sub.add_parser("compare")
     c.add_argument("--base", required=True)
     c.add_argument("--cand", action="append", required=True, metavar="NAME=score.json")
     c.add_argument("--out", required=True)
     c.add_argument("--order", default=",".join(C.SIMPLICITY_ORDER))
+    c.add_argument("--clip", default=C.DEFAULT_CLIP, choices=sorted(C.CLIP_FRAMES), help="clip the scores were made for (default clip015)")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:

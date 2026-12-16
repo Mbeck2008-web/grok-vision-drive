@@ -59,16 +59,40 @@ FRAMES = {
 }
 
 
+# clip000 (candidate C judged clip, GVD ratification; Breaker C prereg s5): for each camera and each slot k = 0, 5, ..., 265, the tick
+# with a recorded frame for that camera nearest to k within +-2 ticks; ties -> earlier tick; a tick never used twice. Derived from
+# clip000 frame availability only (pillarL 54, main 54); identical to the lists written in s5.
+CLIP000_FRAMES = {
+    "pillarL": [2, 6, 10, 15, 19, 23, 28, 37, 41, 45, 49, 53, 61, 66, 70, 74, 78, 83, 91, 95, 100, 104, 109, 113, 118, 123, 132, 136,
+                141, 145, 149, 154, 158, 163, 171, 175, 180, 185, 190, 195, 199, 204, 209, 213, 218, 223, 228, 233, 242, 246, 250, 256,
+                261, 266],
+    "main": [0, 4, 10, 14, 20, 24, 30, 34, 40, 44, 50, 54, 60, 64, 70, 74, 80, 84, 90, 94, 100, 104, 110, 114, 120, 124, 130, 134, 140,
+             144, 150, 154, 160, 164, 170, 174, 180, 184, 190, 194, 200, 204, 210, 214, 220, 224, 230, 234, 240, 244, 250, 254, 260, 264],
+}
+DEFAULT_CLIP = "clip015"
+CLIP_FRAMES = {"clip015": FRAMES, "clip000": CLIP000_FRAMES}
+# judged conditions per clip (GVD ruling on the C amendment, condition 2); None = no restriction (clip015 keeps its A'/B/B+A'/C order)
+CLIP_CONDITIONS = {"clip015": None, "clip000": ("C1", "C2'", "C1+C2'")}
+
+
+def frames_for(clip: str = DEFAULT_CLIP) -> dict:
+    if clip not in CLIP_FRAMES:
+        raise ValueError(f"unknown clip {clip!r}; known: {sorted(CLIP_FRAMES)}")
+    return CLIP_FRAMES[clip]
+
+
 class FrozenSetError(Exception):
     pass
 
 
-def check_ticks(cam: str, ticks) -> None:
+def check_ticks(cam: str, ticks, clip: str = DEFAULT_CLIP) -> None:
     """The tick list of a run must be exactly the preregistered list for that camera (no cherry-picking)."""
-    if cam not in FRAMES:
-        raise ValueError(f"unknown held-out camera {cam!r}; preregistered: {sorted(FRAMES)}")
-    if [int(t) for t in ticks] != FRAMES[cam]:
-        raise ValueError(f"tick list for {cam} differs from the preregistered list ({len(FRAMES[cam])} ticks)")
+    frames = frames_for(clip)
+    if cam not in frames:
+        raise ValueError(f"unknown held-out camera {cam!r}; preregistered: {sorted(frames)}")
+    if [int(t) for t in ticks] != frames[cam]:
+        where = "" if clip == DEFAULT_CLIP else f" of {clip}"
+        raise ValueError(f"tick list for {cam} differs from the preregistered list{where} ({len(frames[cam])} ticks)")
 
 
 # ---------------------------------------------------------------- image metrics (all on S only)

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Held-out-view renderer + GT / frozen-mask extractor for the rv-smear scorer (scripts/rv_smear_score.py). Offline CPU only.
 
-  extract-gt --clip CLIP --out GTDIR --frozen FROZENDIR
+  extract-gt --clip CLIP --out GTDIR --frozen FROZENDIR [--frames-clip clip015|clip000]
         GT rgb of every preregistered (cam, tick), times.json, and the GT-valid masks G (kind "G") into FROZENDIR (never overwritten).
   render     --clip CLIP --cam pillarL|main --path layer1|far --out DIR [--worktree WT] [--preview-args="--smear-cap-px 5"] [--ticks 15,50]
-             [--freeze FROZENDIR]   (baseline renderer only: also writes the baseline layer-1 observed masks, kind "BO_<path>"; never overwritten)
+             [--freeze FROZENDIR] [--frames-clip clip015|clip000]
+             (baseline renderer only: also writes the baseline layer-1 observed masks, kind "BO_<path>"; never overwritten)
+
+--clip is the clip DIRECTORY. --frames-clip (default clip015) picks the preregistered frame lists of that clip: clip015 = the
+clip015 lists; clip000 = Breaker C prereg s5 (pillarL 54, main 54).
 
 Two render paths, both from the held-out camera's OWN pose and resolution, the held-out camera skipped at gather time, no ribbon / HUD / ego mesh:
   layer1  Breaker's prereg s2 / amend1: bev_densify ON, BEV memory warmed with the 3 earlier ticks, layer 1 only (no retexture / hole fill / memory
@@ -90,15 +94,27 @@ def gt_valid(P, clip, cam: str, tick: int):
     return rgb, G
 
 
+def frames_clip_of(argv) -> str:
+    """The --frames-clip value in argv (default clip015), for callers that inspect an invocation."""
+    argv = list(argv)
+    for i, x in enumerate(argv):
+        if x == "--frames-clip" and i + 1 < len(argv):
+            return argv[i + 1]
+        if x.startswith("--frames-clip="):
+            return x.split("=", 1)[1]
+    return C.DEFAULT_CLIP
+
+
 def cmd_extract_gt(a) -> int:
     P = load_preview(ROOT)
     clip = P.Clip(Path(a.clip))
+    frames = C.frames_for(a.frames_clip)
     mp = Path(a.frozen) / "frozen_manifest.json"
     if mp.exists() and "G" in json.loads(mp.read_text()):
         print(f"error: GT-valid masks already exist in {a.frozen}: they are never overwritten", file=sys.stderr)
         return EXIT_ARGS
     times, masks = {}, {}
-    for cam, ticks in C.FRAMES.items():
+    for cam, ticks in frames.items():
         d = Path(a.out) / cam
         d.mkdir(parents=True, exist_ok=True)
         for t in ticks:
@@ -157,9 +173,9 @@ def cmd_render(a) -> int:
         if mp.exists() and a.cam in json.loads(mp.read_text()).get("BO_" + a.path, {}):
             print(f"error: BO_{a.path} for {a.cam} already exists in {a.freeze}: never overwritten", file=sys.stderr)
             return EXIT_ARGS
-    ticks = [int(t) for t in a.ticks.split(",")] if a.ticks else list(C.FRAMES[a.cam])
+    ticks = [int(t) for t in a.ticks.split(",")] if a.ticks else list(C.frames_for(a.frames_clip)[a.cam])
     if not a.ticks:
-        C.check_ticks(a.cam, ticks)
+        C.check_ticks(a.cam, ticks, clip=a.frames_clip)
     warmup = pre["warmup"] if a.warmup is None else a.warmup
     F = P.F
     P.hud = lambda *x, **k: None  # no text overlay in a scored image
@@ -232,6 +248,7 @@ def main(argv=None) -> int:
     g.add_argument("--clip", required=True)
     g.add_argument("--out", required=True)
     g.add_argument("--frozen", required=True)
+    g.add_argument("--frames-clip", default=C.DEFAULT_CLIP, choices=sorted(C.CLIP_FRAMES), help="preregistered frame lists (default clip015)")
     r = sub.add_parser("render")
     r.add_argument("--clip", required=True)
     r.add_argument("--cam", required=True, choices=sorted(C.FRAMES))
@@ -242,6 +259,7 @@ def main(argv=None) -> int:
     r.add_argument("--ticks", default=None, help="comma list (smoke tests only; not the preregistered list)")
     r.add_argument("--warmup", type=int, default=None, help="memory warm-up ticks (default: 3 for layer1, 12 for far)")
     r.add_argument("--freeze", default=None)
+    r.add_argument("--frames-clip", default=C.DEFAULT_CLIP, choices=sorted(C.CLIP_FRAMES), help="preregistered frame lists (default clip015)")
     r.add_argument("--no-memo", action="store_true", help="disable the warm-up gather cache (identical output, slower)")
     try:
         a = ap.parse_args(argv)

@@ -71,7 +71,7 @@ def test_c1_clip000_lists_follow_s5() -> None:
     # the rule itself, checked by hand on small cases
     assert s5_rule([1, 4, 9], slots=[0, 5, 10]) == [1, 4, 9]
     assert s5_rule([3, 7], slots=[5]) == [3]  # tie at distance 2 -> earlier tick
-    assert s5_rule([2, 6], slots=[0, 5]) == [2, 6]  # never twice: slot 5 cannot reuse 6? -> 6 is free, 2 taken
+    assert s5_rule([2, 6], slots=[0, 5]) == [2, 6]  # slot 0 takes 2, slot 5 takes 6
     assert s5_rule([8], slots=[5]) == []  # outside +-2
     for cam in ("pillarL", "main"):
         exp = s5_rule(CLIP000_AVAIL[cam])

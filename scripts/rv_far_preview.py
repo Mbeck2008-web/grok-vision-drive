@@ -42,7 +42,8 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m  # noqa: E402
-from python.viz import rv_far_view as F  # noqa: E402
+from python.viz import rv_far_view as F
+from python.viz import rv_hidden_bev as R  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
     FAR_CHASE_FOV_V_DEG,
     FAR_CHASE_PITCH_DEG,
@@ -310,25 +311,41 @@ class Enhance:
     memory: F.WorldMemory | None = None
     vehicle_ids: frozenset = frozenset()
     last: dict = field(default_factory=dict)
+    # hidden-object memory: feeds ONLY the BEV channel below, never the render (rv_hidden_bev; opt-in)
+    objects: R.HiddenObjectBev | None = None
+    bev: np.ndarray | None = None
 
 
 def make_enhance(clip: Clip, *, retex: bool = True, memory: bool = True, sky: bool = True,
-                 shadow: bool = True) -> Enhance:
+                 shadow: bool = True, bev_objects: bool = False) -> Enhance:
     veh = frozenset(clip.sem[n] for n in VEHICLE_CLASSES if n in clip.sem)
-    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=F.WorldMemory() if memory else None, vehicle_ids=veh)
+    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=F.WorldMemory() if memory else None, vehicle_ids=veh,
+                   objects=R.HiddenObjectBev() if bev_objects else None)
+
+
+def ingests(enh: Enhance | None) -> bool:
+    return enh is not None and (enh.memory is not None or enh.objects is not None)
 
 
 def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> None:
-    """Store this tick's points in world coordinates; GT vehicle-labelled points (and their margin) are not."""
-    if enh.memory is None or cloud.pts.shape[0] == 0:
+    """Store this tick's points in world coordinates; GT vehicle-labelled points (and their margin) are not.
+
+    The vehicle points the render memory refuses go to the hidden-object memory (BEV only) when it is on.
+    """
+    if not ingests(enh) or cloud.pts.shape[0] == 0:
         return
     veh = np.isin(cloud.labels, list(enh.vehicle_ids)) if enh.vehicle_ids else None
-    enh.memory.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh)
+    world = clip.to_world(cloud.pts, i)
+    if enh.memory is not None:
+        enh.memory.add(world, cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh)
+    if enh.objects is not None:
+        v = np.zeros(cloud.pts.shape[0], bool) if veh is None else veh
+        enh.objects.observe(world, v, float(clip.t[i]), eye_xy=clip.pos[i][:2], ground=(cloud.pts[:, 2] < 0.3) & ~v)
 
 
 def warm_memory(clip: Clip, enh: Enhance, first: int, count: int, mask_mode: str, road: set[int]) -> None:
     """Prime the memory with ticks first..first+count-1 (earlier frames, nothing rendered)."""
-    if enh.memory is None:
+    if not ingests(enh):
         return
     for k in range(max(0, first), min(len(clip.rows), first + count)):
         cloud, _ = gather(clip, k, mask_mode, road)
@@ -481,6 +498,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "shadow": shm}
         enh.last = layers
         update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames
+        if enh.objects is not None:  # BEV channel only; the image above is final and never sees it
+            enh.bev = enh.objects.bev(float(clip.t[i]), lambda p: clip.to_origin(p, i))
     tr = future_track(clip, i)
     rrgb, ralpha, rdepth = F.render_ribbon_layer(tr, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m,
                                                  style=ribbon_style)
@@ -592,6 +611,9 @@ def parse_args(argv=None):
                     help="earlier ticks that prime the world memory before --start")
     ap.add_argument("--no-retex", action="store_true", help="skip pass A (re-texture + <= 9 px hole fill)")
     ap.add_argument("--no-memory", action="store_true", help="skip the world-anchored memory fill")
+    ap.add_argument("--bev-objects", action="store_true",
+                    help="OPT-IN hidden-object memory: write the BEV object channel per output frame to bev/NNNN.png "
+                         "(confidence x 255, ego frame, row 0 = front). Never drawn into the render")
     ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
     ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
@@ -707,9 +729,11 @@ def main(argv=None) -> None:
     ego_layer = render_ego_layer(mesh, chase) if mesh is not None else None
     road = road_classes(clip.sem)
     enh = None if a.legacy else make_enhance(clip, retex=not a.no_retex, memory=not a.no_memory, sky=not a.no_sky,
-                                             shadow=not a.no_shadow)
+                                             shadow=not a.no_shadow, bev_objects=a.bev_objects)
+    if enh is not None and enh.objects is not None:
+        (out / "bev").mkdir(parents=True, exist_ok=True)
     load_start = os.getloadavg()[0]
-    if enh is not None and enh.memory is not None:
+    if ingests(enh):
         warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road)
     if a.fps is None:
         a.fps = a.target_fps
@@ -727,7 +751,7 @@ def main(argv=None) -> None:
     for i in range(a.start, end):
         if i not in selset:
             # not rendered, but the world memory still ingests this recorded frame
-            if enh is not None and enh.memory is not None:
+            if ingests(enh):
                 t_in = time.time()
                 cloud, _ = gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget)
                 update_memory(enh, clip, i, cloud)
@@ -738,12 +762,15 @@ def main(argv=None) -> None:
         t_f = time.time()
         img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback, enh=enh,
                              stride=a.stride, budget=a.point_budget)
-        if enh is not None and enh.memory is not None:
+        if ingests(enh):
             ingested += 1
         m["ingest_s_before"] = round(pending_ingest_s, 2)
         m["wall_s"] = round(time.time() - t_f + pending_ingest_s, 2)
         pending_ingest_s = 0.0
         cv2.imwrite(str(out / "frames" / f"{n:04d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+        if enh is not None and enh.bev is not None:
+            cv2.imwrite(str(out / "bev" / f"{n:04d}.png"), np.rint(enh.bev * 255.0).astype(np.uint8))
+            m["bev_object_cells"] = len(enh.objects)
         if (i - a.start) in stills:
             cv2.imwrite(str(out / f"still_tick{i:05d}.png"), cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
             if a.ribbon_check:
@@ -766,7 +793,8 @@ def main(argv=None) -> None:
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
         "width": a.width, "height": a.height, "legacy": bool(a.legacy),
         "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
-                                            "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
+                                            "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup,
+                                            "bev_objects": enh.objects is not None},
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),
         "ref_source": clip.ref_src, "chase": {"pos": FAR_CHASE_POS_M, "pitch": FAR_CHASE_PITCH_DEG, "vfov": FAR_CHASE_FOV_V_DEG,
                                               "far_m": chase.far_m},

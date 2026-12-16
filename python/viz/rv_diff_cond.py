@@ -17,7 +17,10 @@ Per pair (prereg docs/rv_diff_cond_prereg.md, D1-D6):
 Stateless by default (no world memory). Opt-in memory fill (prereg amendment 1, docs/rv_diff_cond_prereg_amend1.md): export_pair(...,
 memory_ticks=W>0) ingests the W earlier ticks (target camera held out at each) into #369's rv_bev_densify.BevMemory and densify() draws
 the static remembered cells no camera sees now, camera-first (amend2: memory only where no live depth); depth stays planar z, dynamic cells never come from memory (#369 rule). Default off =
-byte-identical to before. Review / Reality-View only: never a driving-model input; no safety-path imports.
+byte-identical to before. Opt-in hidden-object memory (rv-bev-objmem, docs/rv_bev_objmem_prereg.md): fuse_conditioning(...,
+object_memory=True) feeds a rv_obj_memory.ObjectMemory the same held-out warm-up ticks + the live tick and appends 3 planes to bev only
+(occupancy x confidence, vx, vy); depth / bev[..., :4] / memory are unchanged by it, pack() keeps bev / geo and adds "bev_obj". Default off =
+byte-identical. Review / Reality-View only: never a driving-model input; no safety-path imports.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import numpy as np
 
 from python.viz import rv_bev_densify as DZ
 from python.viz import rv_far_view as F
+from python.viz import rv_obj_memory as OM
 from python.viz.reality_view_c import CameraPose
 
 # 5e10cb6 gvd/rv_diffuse/geometry.py GEO_CONFIG (consumer constants; do not tune here)
@@ -190,12 +194,13 @@ def sample_bev(depth, cam: CameraPose, table, cell_m: float, *, to_world, to_ori
 
 
 def conditioning_from_cloud(pts, cols, foot, labels, source, cam: CameraPose, *, to_world, to_origin, ground_ids, dynamic_ids,
-                            cell_m: float = DZ.BEV_CELL_M, stats: dict | None = None, memory=None, t_now=None):
+                            cell_m: float = DZ.BEV_CELL_M, stats: dict | None = None, memory=None, t_now=None, objects=None):
     """(depth HxW float32, bev HxWx4 float32) for cam from an ego-frame cloud that must not contain the target camera.
 
     memory (a DZ.BevMemory holding earlier ticks, target camera never in it) + t_now (s) = opt-in memory fill; None = as before.
     held_out_source is deliberately NOT passed: the target camera is absent from the cloud and from the (reduced) RIG, so a RIG index
-    would name a different camera."""
+    would name a different camera.
+    objects (OM.ObjBoxes at the tick time, opt-in) appends object_planes() as bev[..., 4:7]; depth and bev[..., :4] do not depend on it."""
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     world = np.asarray(to_world(p), np.float64).reshape(-1, 3) if p.shape[0] else p
     res = DZ.densify(world, cols, foot, labels, source, ground_ids=ground_ids, dynamic_ids=dynamic_ids, memory=memory, t_now=t_now,
@@ -232,9 +237,62 @@ def conditioning_from_cloud(pts, cols, foot, labels, source, cam: CameraPose, *,
                  "mem_dynamic_label_pts": int(np.isin(res.mem_labels, dyn).sum()),  # M4: must be 0
                  "mem_in_dynamic_3x3_pts": int(np.isin(mk, blocked).sum())}  # M4: must be 0
     bev = sample_bev(depth, cam, table, cell_m, to_world=to_world, to_origin=to_origin)
+    if objects is not None:
+        op = object_planes(cam, objects, to_world=to_world, to_origin=to_origin)
+        bev = np.concatenate([bev, op], axis=-1)
+        extra = {**extra, "obj_tracked": int(len(objects.ids)), "obj_px": int((op[..., 0] > 0).sum())}
     if stats is not None:
         stats.update({"n_points": int(p.shape[0]), "n_fills": int(res.fill_pts.shape[0]), "n_cells": int(res.grid.keys.size), **extra})
     return depth, bev
+
+
+OBJ_PLANES = 3  # rv-bev-objmem: [occupancy x confidence 0..1, vx, vy (m/s, ego origin frame)]
+
+
+def object_planes(cam: CameraPose, boxes, *, to_world, to_origin) -> np.ndarray:
+    """HxWx3 float32 [max confidence over the object boxes the pixel's ray crosses (planar z 0..DEPTH_MAX, behind occluders included),
+    vx, vy of that box in the ego origin frame]; 0 where no box. Ties: the lower object id (boxes are sorted by id)."""
+    h, w = int(cam.height), int(cam.width)
+    out = np.zeros((h, w, OBJ_PLANES), np.float32)
+    n = len(boxes.ids)
+    if n == 0:
+        return out
+    pos = np.asarray(cam.pos, np.float64)
+    rays = pixel_rays(cam).reshape(-1, 3)
+    o_w = np.asarray(to_world(pos[None]), np.float64).reshape(3)
+    d_w = np.asarray(to_world(pos[None] + rays), np.float64).reshape(-1, 3) - o_w  # forward component 1: t = planar z
+    best = np.zeros(h * w)
+    flat = out.reshape(-1, OBJ_PLANES)
+    for k in sorted(range(n), key=lambda j: (-float(boxes.conf[j]), int(boxes.ids[j]))):
+        cf = float(boxes.conf[k])
+        if cf <= 0:
+            continue
+        c, s = np.cos(boxes.yaw[k]), np.sin(boxes.yaw[k])
+        rx, ry, rz = o_w[0] - boxes.centre[k, 0], o_w[1] - boxes.centre[k, 1], o_w[2]
+        lo_o = np.array([c * rx + s * ry, -s * rx + c * ry, rz])
+        ld = np.stack([c * d_w[:, 0] + s * d_w[:, 1], -s * d_w[:, 0] + c * d_w[:, 1], d_w[:, 2]], 1)
+        lo = np.array([-boxes.half[k, 0], -boxes.half[k, 1], boxes.z0[k]])
+        hi = np.array([boxes.half[k, 0], boxes.half[k, 1], boxes.z1[k]])
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t1 = (lo - lo_o) / ld
+            t2 = (hi - lo_o) / ld
+        par = ld == 0  # parallel to a slab: inside it for every t, or never
+        inside = (lo_o >= lo) & (lo_o <= hi)
+        tmin = np.where(par, np.where(inside, -np.inf, np.inf), np.minimum(t1, t2))
+        tmax = np.where(par, np.where(inside, np.inf, -np.inf), np.maximum(t1, t2))
+        t_in = np.maximum(tmin.max(1), 0.0)
+        t_out = np.minimum(tmax.min(1), DEPTH_MAX)
+        hit = (t_in <= t_out) & (cf > best)
+        if not hit.any():
+            continue
+        cw = np.array([boxes.centre[k, 0], boxes.centre[k, 1], 0.0])
+        vw = np.array([boxes.vel[k, 0], boxes.vel[k, 1], 0.0])
+        ve = (np.asarray(to_origin((cw + vw)[None]), np.float64) - np.asarray(to_origin(cw[None]), np.float64)).reshape(3)
+        best[hit] = cf
+        flat[hit, 0] = cf
+        flat[hit, 1] = ve[0]
+        flat[hit, 2] = ve[1]
+    return out
 
 
 def geo_planes(depth, bev) -> np.ndarray:
@@ -259,8 +317,13 @@ def geo_planes(depth, bev) -> np.ndarray:
 
 
 def pack(depth, bev) -> dict:
-    """fp16 cache arrays: depth in {0} U [0.5, 200], bev height clipped to +-4 m (NaN = unknown, rgb 0 there), geo planes."""
+    """fp16 cache arrays: depth in {0} U [0.5, 200], bev height clipped to +-4 m (NaN = unknown, rgb 0 there), geo planes.
+    A 7-channel bev (object_memory on) keeps bev / geo on its first 4 channels and adds "bev_obj" (fp16 HxWx3)."""
     d = np.asarray(depth, np.float64)
+    full = np.asarray(bev, np.float64)
+    obj = None
+    if full.ndim == 3 and full.shape[-1] == 4 + OBJ_PLANES:
+        bev, obj = full[..., :4], full[..., 4:]
     ok = np.isfinite(d) & (d > 0)
     d16 = np.where(ok, np.clip(np.nan_to_num(d), DEPTH_MIN, DEPTH_MAX), 0.0).astype(np.float16)
     b = np.asarray(bev, np.float64)
@@ -269,7 +332,9 @@ def pack(depth, bev) -> dict:
     b16[..., 0] = np.where(okb, np.clip(np.nan_to_num(b[..., 0]), -BEV_HEIGHT_RANGE, BEV_HEIGHT_RANGE), np.nan)
     b16[..., 1:4] = np.where(okb[..., None], np.clip(np.nan_to_num(b[..., 1:4]), 0.0, 255.0), 0.0)
     geo = geo_planes(d16.astype(np.float32), b16.astype(np.float32)).astype(np.float16)
-    return {"depth": d16, "bev": b16, "geo": geo}
+    if obj is None:
+        return {"depth": d16, "bev": b16, "geo": geo}
+    return {"depth": d16, "bev": b16, "geo": geo, "bev_obj": obj.astype(np.float16)}
 
 
 @contextlib.contextmanager
@@ -293,11 +358,12 @@ def held_out(P, cam: str):
 MEMORY_WARMUP_TICKS = 12  # == rv_far_preview.MEMORY_WARMUP_TICKS (the preview default); prereg amendment 1 M-D2
 
 
-def warm_memory(P, clip, cam: str, row: int, ticks: int, road, dynamic, cache: dict | None = None):
+def warm_memory(P, clip, cam: str, row: int, ticks: int, road, dynamic, cache: dict | None = None, objects=None):
     """Fresh DZ.BevMemory ingesting ticks max(0, row - ticks) .. row - 1 ascending, the target cam held out at each (never tick row).
 
     cache (optional, caller-owned) holds each tick's world-frame ingest inputs under (clip.dir, cam, tick); it is pruned to the window
-    and to this (clip, cam), so a run over ascending rows gathers each tick once. Same inputs as without it (a pure speed-up)."""
+    and to this (clip, cam), so a run over ascending rows gathers each tick once. Same inputs as without it (a pure speed-up).
+    objects (an OM.ObjectMemory, opt-in) ingests the same held-out ticks; the BevMemory is unchanged by it."""
     mem = DZ.BevMemory()
     lo = max(0, int(row) - int(ticks))
     if cache is not None:
@@ -318,11 +384,14 @@ def warm_memory(P, clip, cam: str, row: int, ticks: int, road, dynamic, cache: d
         if ent is None:
             continue
         mem.ingest(ent[0], ent[1], ent[2], ent[3], ent[4], dynamic_ids=dynamic)  # no held_out_source: the cam is not in the cloud
+        if objects is not None:
+            objects.ingest(ent[0], ent[2], ent[3], ent[4], vehicle_ids=dynamic)
         n_ing += 1
     return mem, n_ing
 
 
-def fuse_conditioning(clip, row: int, cam: str, crop, size: int, *, memory_ticks: int = 0, gather_cache: dict | None = None, P=None):
+def fuse_conditioning(clip, row: int, cam: str, crop, size: int, *, memory_ticks: int = 0, gather_cache: dict | None = None, P=None,
+                      object_memory: bool = False):
     """PUBLIC: the fused multi-camera 3-D conditioning of one target camera view -> (depth, bev, info). The ONE fusion path (the export
     script, export_pair() and #368's AC item 1 all call this; nothing else fuses).
 
@@ -362,18 +431,28 @@ def fuse_conditioning(clip, row: int, cam: str, crop, size: int, *, memory_ticks
     ground = set(road) | {clip.sem[n] for n in P.BEV_TERRAIN_CLASSES if n in clip.sem}
     dynamic = {clip.sem[n] for n in P.VEHICLE_CLASSES if n in clip.sem}
     st: dict = {}
-    mem, t_now = None, None
+    mem, t_now, om, boxes = None, None, None, None
+    if object_memory:  # opt-in: hidden-object memory for the BEV planes only (same held-out ticks as the BevMemory + the live tick)
+        om = OM.ObjectMemory()
     if int(memory_ticks) > 0:
-        mem, st["mem_ticks_ingested"] = warm_memory(P, clip, cam, i, int(memory_ticks), road, dynamic, gather_cache)
+        mem, st["mem_ticks_ingested"] = warm_memory(P, clip, cam, i, int(memory_ticks), road, dynamic, gather_cache, objects=om)
         t_now = float(clip.t[i])
+    if om is not None:
+        if cloud.pts.shape[0]:
+            om.ingest(np.asarray(clip.to_world(cloud.pts, i), np.float64).reshape(-1, 3), cloud.labels, cloud.cam_index, float(clip.t[i]),
+                      vehicle_ids=dynamic)
+        st["obj_ticks_ingested"] = int(st.get("mem_ticks_ingested", 0)) + int(cloud.pts.shape[0] > 0)
+        boxes = om.query(float(clip.t[i]))
     depth, bev = conditioning_from_cloud(cloud.pts, cloud.cols, cloud.foot, cloud.labels, cloud.cam_index, tcam,
                                          to_world=lambda q: clip.to_world(q, i), to_origin=lambda q: clip.to_origin(q, i),
-                                         ground_ids=ground, dynamic_ids=dynamic, stats=st, memory=mem, t_now=t_now)
+                                         ground_ids=ground, dynamic_ids=dynamic, stats=st, memory=mem, t_now=t_now, objects=boxes)
     st["source_cams"] = sorted(used)
     return depth, bev, st
 
 
-def export_pair(P, clip, row: int, cam: str, crop, size: int, *, memory_ticks: int = 0, gather_cache: dict | None = None):
-    """(packed fp16 arrays {depth, bev, geo}, info) for one pair: pack(fuse_conditioning(...)); no fusion logic of its own."""
-    depth, bev, st = fuse_conditioning(clip, row, cam, crop, size, memory_ticks=memory_ticks, gather_cache=gather_cache, P=P)
+def export_pair(P, clip, row: int, cam: str, crop, size: int, *, memory_ticks: int = 0, gather_cache: dict | None = None,
+                object_memory: bool = False):
+    """(packed fp16 arrays {depth, bev, geo[, bev_obj]}, info) for one pair: pack(fuse_conditioning(...)); no fusion logic of its own."""
+    kw = {"object_memory": True} if object_memory else {}  # flag off: the exact pre-objmem call
+    depth, bev, st = fuse_conditioning(clip, row, cam, crop, size, memory_ticks=memory_ticks, gather_cache=gather_cache, P=P, **kw)
     return pack(depth, bev), st

@@ -846,17 +846,17 @@ def check_default_merge_keeps_every_valid_pixel() -> None:
 
 
 
-def check_memory_default_max_age_is_10s() -> None:
-    """Mutant N06 (MEMORY_MAX_AGE_S 10 -> 100): the default memory max age is 10 s (spec AC12)."""
-    assert F.MEMORY_MAX_AGE_S == 10.0, F.MEMORY_MAX_AGE_S
-    mem = F.WorldMemory()                                   # default-constructed: must use the 10 s default
-    assert mem.max_age_s == 10.0, mem.max_age_s
+def check_memory_default_max_age_is_15s() -> None:
+    """Mutant N06 (MEMORY_MAX_AGE_S -> 100): the default memory max age is 15 s (was 10 s, spec AC12; rv-bev-objmem AC1, Michael 2:31 PM CST)."""
+    assert F.MEMORY_MAX_AGE_S == 15.0, F.MEMORY_MAX_AGE_S
+    mem = F.WorldMemory()                                   # default-constructed: must use the 15 s default
+    assert mem.max_age_s == 15.0, mem.max_age_s
     g, gc = _mem_ground()
     mem.add(g, gc, np.full(len(g), 0.1), 0.0)
     n = len(mem)
     assert n > 0
-    assert len(mem.points(9.0)[0]) == n, "a 9 s old point is kept under the 10 s default"
-    assert len(mem.points(11.0)[0]) == 0, "an 11 s old point is dropped under the 10 s default"
+    assert len(mem.points(14.0)[0]) == n, "a 14 s old point is kept under the 15 s default"
+    assert len(mem.points(16.0)[0]) == 0, "a 16 s old point is dropped under the 15 s default"
 
 
 def check_shadow_radius_is_25m() -> None:
@@ -917,7 +917,7 @@ def main() -> None:
     check_memory_footprint_covers_voxel_pitch_under_ego()
     check_shadow_fallback_is_plain_and_local()
     check_default_merge_keeps_every_valid_pixel()
-    check_memory_default_max_age_is_10s()
+    check_memory_default_max_age_is_15s()
     check_shadow_radius_is_25m()
     check_memory_splat_centred_on_observed_pixel_fills_adjacent_unobserved()
     print("test_rv_far_view: OK")

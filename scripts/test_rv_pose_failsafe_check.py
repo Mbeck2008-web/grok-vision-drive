@@ -112,8 +112,12 @@ def f4_negative_graded_lag_is_graded() -> None:
         F.OTHERS = old
     n = r["per_cam_wrong_lag_rule"]["narrow"]
     assert n["injected_s"] == -0.057 and n["identified"] and abs(n["applied_s"] + 0.057) <= r["recovery_bar_s"], n  # precondition: it really was recovered
-    assert n["rule"].startswith("graded") and n["ok"] and r["c5_every_camera_no_wrong_applied_lag"], n
-    print("F4 OK: narrow injected -0.057 s is graded and passes when recovered")
+    assert n["rule"].startswith("graded") and n["ok"], n
+    # prereg 16b (POST-HOC): narrowB +0.067 chained on narrow -0.057 is an accepted loss (reverse fit not identified -> fallback). It may fall back, but it must not apply a wrong lag.
+    nb = r["per_cam_wrong_lag_rule"]["narrowB"]
+    assert nb["ok"] or (nb["applied_s"] == 0.0 and not nb["identified"]), nb
+    assert all(d["ok"] or (d["applied_s"] == 0.0 and not d["identified"]) for d in r["per_cam_wrong_lag_rule"].values()), r["per_cam_wrong_lag_rule"]
+    print(f"F4 OK: narrow injected -0.057 s is graded and passes when recovered; narrowB applied {nb['applied_s']} (prereg 16b: fallback allowed, wrong lag not)")
 
 
 def f5_near_bar_and_threshold_boundary() -> None:
@@ -321,6 +325,63 @@ def f10_flag_only_when_coverage_gate_rejected_most_frames() -> None:
     print(f"F10 OK: stripes narrow +0.057 not identified for a non-coverage reason; reason '{cl.reason[:70]}'")
 
 
+def _forward_only_table(d):
+    """The table the FORWARD fit alone would give: the reverse-direction check is switched off by making its trigger unreachable."""
+    import rv_pose_table as TB
+    src_path = Path(TB.__file__)
+    src = src_path.read_text()
+    key = "if cl.identified and per_frame and n_nu * 2 > len(per_frame):"
+    assert key in src
+    ns = dict(TB.__dict__)
+    exec(compile(src.replace(key, "if False:", 1), str(src_path), "exec"), ns)
+    import rv_pose_failsafe_check as F
+    import rv_pose_synth_check as C
+    clip = F.P.Clip(d)
+    return _quiet(ns["build_table"], clip, None, C.CHAINS, scale=1, log=lambda *_: None, boot_seed=F.BOOT_SEED)
+
+
+def f11_veto_only_property() -> None:
+    # GVD ruling 6:30 AM condition (a): the veto may only remove an applied lag. For every camera of every scene: final lag in {forward lag, 0 / row-pose fallback}.
+    import rv_pose_synth as S
+    scenes = []
+    scenes.append(("repo run5", None, {"narrow": 0.057, "wide": 0.325, "narrowB": 0.067}, 30.0))
+    for lag in (-0.380, -0.270, -0.220):
+        scenes.append((f"repo run5b {lag}", None, {"narrow": 0.057, "narrowB": 0.067, "wide": lag}, 30.0))
+    for lag in (-0.08, -0.10, -0.15, -0.19, -0.20, -0.05, 0.10, 0.325):
+        scenes.append((f"stripes narrow {lag}", "stripes", {"narrow": lag}, 30.0))
+    scenes.append(("stripes wide -0.08", "stripes", {"wide": -0.08}, 30.0))
+    scenes.append(("repo synth default", None, {"narrow": -0.043, "wide": 0.350, "narrowB": -0.080}, 30.0))
+    scenes.append(("repo 10 m/s", None, {"narrow": -0.19}, 10.0))
+    n_checked = 0
+    for name, tex, lags, speed in scenes:
+        d = _stripes_clip(lags, speed) if tex == "stripes" else None
+        if d is None:
+            d = Path(tempfile.mkdtemp(prefix="rvpose_f11_"))
+            S.write_clip(d, lags, 46, speed=speed)
+        full, _ = _table_of(d)
+        fwd, _ = _forward_only_table(d)
+        for cam in ("narrow", "wide", "narrowB"):
+            a, b = full.lag_s(cam), fwd.lag_s(cam)
+            assert abs(a - b) < 1e-12 or a == 0.0, (name, cam, "final", a, "forward", b)
+            if a == 0.0 and b != 0.0:
+                assert not full.cams[cam].identified, (name, cam)
+            n_checked += 1
+    print(f"F11 OK: veto-only property holds for {n_checked} camera results over {len(scenes)} scenes: final lag in {{forward lag, 0}}")
+
+
+def f12_reverse_unidentified_falls_back() -> None:
+    # prereg 16b (GVD 6:30 AM, option b): stripes wide injected -0.08 s: forward fit identified at the alias +0.3167, reverse fit NOT identified, newer side uncovered in most frames.
+    # The lag cannot be confirmed, so the camera must fall back to row poses with the flag set and the reason must name it. On 8d6223d the alias +0.3167 was applied.
+    table, frames = _table_of(_stripes_clip({"wide": -0.08}))
+    cl = table.cams["wide"]
+    fwd, _ = _forward_only_table(_stripes_clip({"wide": -0.08}))
+    assert fwd.cams["wide"].identified and abs(fwd.lag_s("wide") - 0.3167) < 0.01, fwd.cams["wide"]  # precondition: the forward fit alone applies the alias
+    assert sum(x["newer_uncovered"] for x in frames["wide"]) * 2 > len(frames["wide"]), "precondition: newer side uncovered in most frames"
+    assert not cl.identified and table.lag_s("wide") == 0.0, cl
+    assert "reverse-direction check: not confirmed" in cl.reason, cl.reason
+    print(f"F12 OK: stripes wide -0.08: forward alias {fwd.lag_s('wide'):+.4f} -> final identified={cl.identified}, applied {table.lag_s('wide')}, reason '{cl.reason[:90]}'")
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("F1-F2", "cv2 not installed")
@@ -335,6 +396,8 @@ def main() -> None:
     f8_fit_lag_coverage_gate_unit()
     f9_stripes_interior_alias_not_applied()
     f10_flag_only_when_coverage_gate_rejected_most_frames()
+    f11_veto_only_property()
+    f12_reverse_unidentified_falls_back()
     print("test_rv_pose_failsafe_check: OK")
 
 

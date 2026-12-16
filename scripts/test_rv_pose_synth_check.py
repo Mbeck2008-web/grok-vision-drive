@@ -56,11 +56,16 @@ def s1_s2() -> None:
     assert max(abs(v) for v in inj.values()) >= 3 * fp - 1e-9, inj  # one lag >= 3 frame periods
     assert any(abs(abs(v) / fp - round(abs(v) / fp)) > 0.05 for v in inj.values()), inj  # one that is not a whole number of frames
     assert abs(j["recovery_bar_s"] - min(0.25 * min(abs(v) for v in inj.values()), 0.5 * fp)) < 1e-12 and j["recovery_bar_s"] < min(abs(v) for v in inj.values()), j["recovery_bar_s"]
-    assert rc == 0 and j["all_ok"] and not j["not_judged"], j
-    assert j["precondition_row_poses_fail_the_warp"]["ok"] and all(d["row_pose_ratio"] > 0.5 for d in j["precondition_row_poses_fail_the_warp"]["per_cam"].values()), j
-    assert j["a_recovery"]["ok"] and j["b_cross_camera_warp"]["ok"] and j["c_control_identity"]["ok"], j
-    assert all(d["relative_drop"] >= 0.30 and d["ratio_table"] <= 0.5 for d in j["b_cross_camera_warp"]["per_cam"].values()), j
-    assert "SYNTH CHECK: ALL CONDITIONS HOLD" in text and "NOT JUDGED" not in text
+    # prereg 16b (POST-HOC, GVD 6:30 AM CST): an older lag whose reverse fit is not identified falls back to row poses (accepted loss, like run5 wide +0.325).
+    # On this default scene wide +0.350 is that case: the check is NOT MET because wide is not recovered; narrow and narrowB stay recovered; no wrong lag is applied.
+    assert j["precondition_row_poses_fail_the_warp"]["ok"] and not j["not_judged"], j
+    assert rc == 3 and not j["all_ok"], (rc, j)
+    assert j["a_recovery"]["per_cam"]["narrow"]["ok"] and j["a_recovery"]["per_cam"]["narrowB"]["ok"] and not j["a_recovery"]["per_cam"]["wide"]["ok"], j["a_recovery"]
+    assert res["lagged"]["recovery"]["wide"]["table_lag_s"] in (0.0, None) and not res["lagged"]["recovery"]["wide"]["identified"], res["lagged"]["recovery"]["wide"]  # fallback, not a wrong lag
+    assert j["b_cross_camera_warp"]["per_cam"]["narrow"]["ok"] and j["b_cross_camera_warp"]["per_cam"]["narrowB"]["ok"] and not j["b_cross_camera_warp"]["per_cam"]["wide"]["ok"], j["b_cross_camera_warp"]
+    assert j["c_control_identity"]["ok"], j
+    assert all(j["b_cross_camera_warp"]["per_cam"][c]["relative_drop"] >= 0.30 and j["b_cross_camera_warp"]["per_cam"][c]["ratio_table"] <= 0.5 for c in ("narrow", "narrowB")), j
+    assert "NOT JUDGED" not in text
     # S2: falsifiable
     clip, ctrl = P.Clip(tmp / "lagged"), P.Clip(tmp / "control")
     ctrl_res = res["control"]

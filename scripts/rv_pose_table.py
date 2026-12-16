@@ -124,7 +124,9 @@ def build_table(clip: P.Clip, gt_depth: Path | None, chains: dict[str, str], *, 
             rc = PT.fit_camera_lag(rev, seed=boot_seed)
             fwd_rel = cl.lag_s - lag_ref  # the forward fit is the lag vs main; relative to the reference camera it is that minus the reference's lag
             if not rc.identified:
-                pass  # prereg 16a: the reverse fit is not identified: no evidence either way, the forward result is kept
+                # prereg 16b (POST-HOC fail-safe veto, GVD ruling 2026-12-16 6:30 AM CST): the reverse fit is not identified, so the forward lag cannot be confirmed in the low-cover regime: fall back to row poses, flag set.
+                # The veto only removes an applied lag; it never adds, changes or re-picks one.
+                cl = dataclasses.replace(cl, lag_s=0.0, identified=False, reason=f"coverage gate: reverse-direction check: not confirmed (reverse fit not identified: {rc.reason}); forward {fwd_rel:+.4f} s vs {ref}; row poses kept")
             elif abs(fwd_rel - rc.lag_s) > PT.MAX_CI_WIDTH_S:
                 cl = dataclasses.replace(cl, lag_s=0.0, identified=False, reason=f"coverage gate: reverse-direction check: forward {fwd_rel:+.4f} s vs {ref} disagrees with the reverse fit {rc.lag_s:+.4f} s by more than {PT.MAX_CI_WIDTH_S} s; row poses kept")
         cams[cam] = cl

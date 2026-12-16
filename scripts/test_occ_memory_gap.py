@@ -106,7 +106,30 @@ def world(leg: bool, occluder: bool) -> ss.Scene:
     return ss.Scene("memgap", roads, boxes, 0.0)
 
 
+# frame() is a pure function of (ego_y, leg, occluder, rig): no RNG, no clock. It costs ~3 s
+# (visible_keys at stride 1 marches every ray), and the same 20 frames were rebuilt 49 times
+# (3 trainings x 12, hidden_leg x 5, eval x 8): ~150 of ~170 s, the whole 300 s suite timeout
+# under load. Build each frame once; arrays come back read-only so a consumer that writes
+# into a cached frame raises instead of silently changing a later training or eval.
+_FRAMES: dict = {}
+
+
 def frame(ego_y: float, leg: bool, occluder: bool, rcams):
+    key = (float(ego_y), bool(leg), bool(occluder), repr(sorted(rcams.items())))
+    if key not in _FRAMES:
+        _FRAMES[key] = _freeze(_frame(float(ego_y), bool(leg), bool(occluder), rcams))
+    return _FRAMES[key]
+
+
+def _freeze(f: dict) -> dict:
+    for v in f.values():
+        for a in (v.values() if isinstance(v, dict) else (v,)):
+            if isinstance(a, np.ndarray):
+                a.setflags(write=False)
+    return f
+
+
+def _frame(ego_y: float, leg: bool, occluder: bool, rcams):
     sc = world(leg, occluder).shifted(ego_y)
     rend = {cid: ss.render(cam, sc) for cid, cam in rcams.items()}
     planes = {cid: r[:2] for cid, r in rend.items()}
@@ -347,7 +370,7 @@ def train_visible(rcams, ncams, *, steps: int, lift_zero: bool = False, drop_hid
     for s in TRAIN_STARTS:
         for leg in (True, False):
             cache[(s, leg, 0)] = frame(s, leg, False, rcams)
-            cache[(s, leg, 1)] = frame(s + STEP_M, leg, True, rcams)
+            # tick 1 (occluder) is only read by wall batches (P_WALL > 0): built on first use
     rng = np.random.default_rng(0)
     hist = []
     net.train()
@@ -367,7 +390,7 @@ def train_visible(rcams, ncams, *, steps: int, lift_zero: bool = False, drop_hid
             wall = bool(late and P_WALL > 0 and rng.random() < P_WALL)
 
             tick = 1 if wall else 0
-            f = cache[(s, leg, tick)]
+            f = cache[(s, leg, 0)] if tick == 0 else frame(s + STEP_M, leg, True, rcams)
             qrng = np.random.default_rng((it, int(s * 10), int(leg), tick))
             if wall:
                 # Wall-only batch on the tick-1 image: do not sample the rest of

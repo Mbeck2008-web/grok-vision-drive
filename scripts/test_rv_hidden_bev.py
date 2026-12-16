@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Reality View 15 s memory + hidden-object BEV memory (Redesigner, spec-derived; assign rv_memory_15s_hidden_assign.md).
+
+Guarantees (from Michael's 2026-12-15 rules + AC, nothing else):
+G1  The RV world-memory horizon is ONE constant, 15.0 s. An entry seen at t0 is kept at t0 + 15.0 and gone after it.
+G2  A vehicle seen briefly, then hidden behind an occluder, stays in the BEV object channel at its world spot for
+    <= 15 s after it was last seen (confidence decays to 0 at 15 s), and is gone after. A live view that sees the
+    ground beyond the spot (the camera saw through it) drops it at once. A visible car is never dropped.
+G3  Hidden objects are never drawn: the render (image + every layer tag) is byte-identical with or without hidden
+    tracks, the render library does not import the object memory, and no planner / actuation / safety module
+    reaches it (the BEV is never a driving-model input).
+G4  Seen beats guess: once a world cell is observed, a model guess never overwrites it; a guess on a never-seen cell
+    is world-anchored (a later guess does not flicker it); under the cap, guesses are evicted before seen cells.
+G5  RAM is bounded: every store has a hard cell cap with a fixed byte cost per cell.
+"""
+from __future__ import annotations
+
+import ast
+import math
+import shutil
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import numpy as np  # noqa: E402
+
+from gvd_test_env import skip_check  # noqa: E402
+
+FAILS: list[str] = []
+
+
+def check(fn):
+    try:
+        fn()
+        print("PASS", fn.__name__, flush=True)
+    except Exception:  # noqa: BLE001 - every guarantee is reported, not just the first failing one
+        FAILS.append(fn.__name__)
+        print("FAIL", fn.__name__, flush=True)
+        traceback.print_exc(limit=3)
+
+
+# ----------------------------------------------------------------------------------------------- G1
+def g1_horizon_is_one_15s_constant():
+    from python.viz import rv_far_view as F
+    from python.viz import rv_hidden_bev as R
+    assert F.MEMORY_MAX_AGE_S == 15.0, F.MEMORY_MAX_AGE_S
+    assert R.HIDDEN_MAX_AGE_S is F.MEMORY_MAX_AGE_S, "one constant: the object memory reuses rv_far_view's horizon"
+    assert F.WorldMemory().max_age_s == 15.0
+    assert R.HiddenObjectBev().max_age_s == 15.0
+
+
+def g1_world_memory_expiry_pinned_at_15s():
+    from python.viz import rv_far_view as F
+    mem = F.WorldMemory()
+    p = np.array([[1.0, 2.0, 0.0], [5.0, 2.0, 0.0]])
+    mem.add(p, np.full((2, 3), 100, np.uint8), np.full(2, 0.1), 100.0)
+    assert len(mem.points(100.0 + 10.5)[0]) == 2, "10.5 s old: kept (the old 10 s horizon would drop it)"
+    assert len(mem.points(115.0)[0]) == 2, "exactly 15.0 s old: still kept"
+    assert len(mem.points(115.0 + 1e-6)[0]) == 0, "older than 15 s: hidden"
+    mem.prune(115.0)
+    assert len(mem) == 2
+    mem.prune(115.001)
+    assert len(mem) == 0, "older than 15 s: pruned"
+
+
+# ----------------------------------------------------------------------------------------------- G2
+# Synthetic occluder clip: ego drives +y at 1 m/s from (0, 0). A car (box |x-6|<=1, |y-20|<=2.2) and a wall
+# (x = 3, 14 <= y <= 40). 2D ray cast from the ego, 0.25 deg rays, 40 m range: every ray emits ground points every
+# 0.5 m up to its first hit and then the hit point (car = vehicle, z 0.8; wall = static, z 1.0). The car is visible
+# while y_ego < ~8.3 m and hidden behind the wall after that.
+CAR = (6.0, 20.0, 1.0, 2.2)
+WALL = (3.0, 14.0, 40.0)
+DT = 0.1
+
+
+def _ray_box(o, d, cx, cy, hx, hy):
+    t0, t1 = -math.inf, math.inf
+    for k, (c, h) in enumerate(((cx, hx), (cy, hy))):
+        if abs(d[k]) < 1e-12:
+            if abs(o[k] - c) > h:
+                return math.inf
+            continue
+        a, b = (c - h - o[k]) / d[k], (c + h - o[k]) / d[k]
+        t0, t1 = max(t0, min(a, b)), min(t1, max(a, b))
+    return t0 if t1 >= t0 and t0 > 0 else math.inf
+
+
+def scene_points(y_ego: float, car: bool = True):
+    o = np.array([0.0, y_ego])
+    pts, veh = [], []
+    for ang in np.arange(0.0, 360.0, 0.25):
+        d = np.array([math.sin(math.radians(ang)), math.cos(math.radians(ang))])
+        hit, kind = 40.0, None
+        if abs(d[0]) > 1e-12:
+            t = (WALL[0] - o[0]) / d[0]
+            y = o[1] + t * d[1]
+            if t > 0 and WALL[1] <= y <= WALL[2] and t < hit:
+                hit, kind = t, "wall"
+        if car:
+            t = _ray_box(o, d, *CAR)
+            if t < hit:
+                hit, kind = t, "car"
+        for r in np.arange(1.0, hit, 0.5):
+            pts.append((o[0] + r * d[0], o[1] + r * d[1], 0.0)); veh.append(False)
+        if kind is not None:
+            pts.append((o[0] + hit * d[0], o[1] + hit * d[1], 0.8 if kind == "car" else 1.0)); veh.append(kind == "car")
+    return np.array(pts), np.array(veh)
+
+
+def _car_conf(R, mem, t, y_ego):
+    bev = mem.bev(t, lambda p: p - np.array([0.0, y_ego, 0.0]))
+    xs = np.arange(CAR[0] - CAR[2], CAR[0] + CAR[2] + 1e-9, 0.25)
+    ys = np.arange(CAR[1] - CAR[3], CAR[1] + CAR[3] + 1e-9, 0.25) - y_ego
+    gx, gy = np.meshgrid(xs, ys)
+    r, c, ok = R.bev_index(gx.ravel(), gy.ravel())
+    return float(bev[r[ok], c[ok]].max()) if ok.any() else 0.0
+
+
+def g2_occluded_car_persists_in_bev_then_expires():
+    from python.viz import rv_hidden_bev as R
+    mem = R.HiddenObjectBev()
+    t, last_seen = 0.0, None
+    # drive 0..20 m (car visible, then hidden by the wall), recording when the car was last seen
+    while t <= 20.0 + 1e-9:
+        y = t * 1.0
+        p, v = scene_points(y)
+        if v.any():
+            last_seen = t
+        mem.observe(p, v, t, eye_xy=(0.0, y), ground=(p[:, 2] < 0.3) & ~v)
+        t = round(t + DT, 6)
+    assert last_seen is not None and 7.5 < last_seen < 9.0, last_seen
+    # stop at y = 20 m (wall still hides the car); time goes on with the same hidden view
+    p, v = scene_points(20.0)
+    assert not v.any(), "car is hidden at y=20"
+    seen = []
+    for t_q in (last_seen + 1.0, last_seen + 7.5, last_seen + 14.9, last_seen + 15.05, last_seen + 16.0):
+        mem.observe(p, v, t_q, eye_xy=(0.0, 20.0), ground=(p[:, 2] < 0.3) & ~v)
+        seen.append(_car_conf(R, mem, t_q, 20.0))
+    assert seen[0] > 0.9 and seen[1] > 0.4 and seen[2] > 0.0, seen
+    assert seen[0] > seen[1] > seen[2], ("confidence decays", seen)
+    assert seen[3] == 0.0 and seen[4] == 0.0, ("gone after 15 s", seen)
+    assert len(mem) == 0, "expired cells are pruned, not just hidden"
+
+
+def g2_live_only_would_leave_a_blank():
+    """Control: without memory (fresh store per tick) the hidden car is not in the BEV: memory is what fills it."""
+    from python.viz import rv_hidden_bev as R
+    p, v = scene_points(20.0)
+    fresh = R.HiddenObjectBev()
+    fresh.observe(p, v, 0.0, eye_xy=(0.0, 20.0), ground=(p[:, 2] < 0.3) & ~v)
+    assert _car_conf(R, fresh, 0.0, 20.0) == 0.0
+
+
+def g2_seen_through_drops_visible_car_never_dropped():
+    from python.viz import rv_hidden_bev as R
+    mem = R.HiddenObjectBev()
+    for k in range(40):  # car visible for 4 s (y 0..4): every tick refreshes it, ground beyond never carves it
+        t = k * DT
+        p, v = scene_points(t)
+        assert v.any()
+        mem.observe(p, v, t, eye_xy=(0.0, t), ground=(p[:, 2] < 0.3) & ~v)
+        assert _car_conf(R, mem, t, t) > 0.99, ("a visible car stays", t)
+    n_before = len(mem)
+    assert n_before > 0
+    # the car drives off at t = 4.0 while the spot is still in view (wall does not hide it before y ~ 8)
+    t = 4.0
+    p, v = scene_points(t, car=False)
+    mem.observe(p, v, t, eye_xy=(0.0, t), ground=(p[:, 2] < 0.3) & ~v)
+    assert _car_conf(R, mem, t, t) == 0.0, "the camera saw the ground through the old spot: dropped"
+
+
+def g2_deterministic():
+    from python.viz import rv_hidden_bev as R
+    outs = []
+    for _ in range(2):
+        mem = R.HiddenObjectBev()
+        for k in range(0, 120, 3):
+            t = k * DT
+            p, v = scene_points(t)
+            mem.observe(p, v, t, eye_xy=(0.0, t), ground=(p[:, 2] < 0.3) & ~v)
+        outs.append(mem.bev(12.0, lambda q: q - np.array([0.0, 12.0, 0.0])).tobytes())
+    assert outs[0] == outs[1]
+
+
+# ----------------------------------------------------------------------------------------------- G3
+def g3_render_byte_identical_with_hidden_tracks():
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("g3_render", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    from python.viz import rv_hidden_bev as R
+    import test_rv_far_preview as TP
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvhid_"))
+    try:
+        clip = P.Clip(TP.build_clip(tmp))
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        outs = []
+        for with_objects in (False, True):
+            enh = P.make_enhance(clip, bev_objects=with_objects)
+            assert (enh.objects is not None) == with_objects
+            P.warm_memory(clip, enh, 0, 3, "all", road)
+            if with_objects:
+                # hidden tracks right in front of the chase camera, recent and confident
+                carp = np.stack(np.meshgrid(np.arange(-1, 1.01, 0.25), np.arange(6, 10.01, 0.25), [0.8]), -1).reshape(-1, 3)
+                enh.objects.observe(clip.to_world(carp, 3), np.ones(len(carp), bool), float(clip.t[3]) - 0.1)
+                assert len(enh.objects) > 0
+            img, m = P.render_tick(clip, 3, chase, None, "all", road, "photo", 1.0, enh=enh)
+            if with_objects:
+                assert enh.bev is not None and enh.bev.max() > 0.5, "the hidden tracks do reach the BEV"
+            m = {k: v for k, v in m.items() if not any(s in k for s in ("_s", "rss", "load"))}
+            outs.append((img.tobytes(), {k: v.tobytes() for k, v in enh.last.items()}, m))
+        assert outs[0][0] == outs[1][0], "render output is byte-identical with or without hidden tracks"
+        assert outs[0][1] == outs[1][1], "every layer tag is identical"
+        assert outs[0][2] == outs[1][2], "frame metrics identical"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _imports(p: Path) -> set[str]:
+    deps = set()
+    for n in ast.walk(ast.parse(p.read_text(errors="ignore"))):
+        if isinstance(n, ast.Import):
+            deps.update(a.name for a in n.names)
+        elif isinstance(n, ast.ImportFrom) and n.module:
+            deps.add(n.module)
+            deps.update(n.module + "." + a.name for a in n.names)
+    return deps
+
+
+def g3_render_library_and_driving_path_never_reach_object_memory():
+    assert (ROOT / "python" / "viz" / "rv_hidden_bev.py").is_file()
+    assert not any("rv_hidden_bev" in d for d in _imports(ROOT / "python" / "viz" / "rv_far_view.py")), \
+        "the splat render library does not import the object memory"
+    files = [p for sub in ("python", "scripts") for p in (ROOT / sub).rglob("*.py")]
+    mods = {".".join(p.relative_to(ROOT).with_suffix("").parts): p for p in files}
+    for p in files:
+        if p.parent.name == "scripts":
+            mods.setdefault(p.stem, p)
+    keys = ("heartbeat", "aeb", "engage", "actuat", "supervis", "deadman", "watchdog")
+    roots = ["python.perception.pipeline", "python.planning.path_predictor", "python.perception.cipv",
+             "python.control.actuate", "python.control.engage_io", "python.run_vision"]
+    roots += [m for m, p in mods.items() if any(k in p.name.lower() for k in keys) and not p.name.startswith("test_")]
+    missing = [r for r in roots[:6] if r not in mods]
+    assert not missing, missing
+    seen, stack, hits = set(), list(roots), []
+    while stack:
+        m = stack.pop()
+        if m in seen or m not in mods:
+            continue
+        seen.add(m)
+        for d in _imports(mods[m]):
+            if "rv_hidden_bev" in d or "rv_far_preview" in d:
+                hits.append((m, d))
+            if d in mods:
+                stack.append(d)
+    assert len(seen) > 6 and not hits, hits
+
+
+# ----------------------------------------------------------------------------------------------- G4
+def g4_seen_beats_guess():
+    from python.viz import rv_hidden_bev as R
+    g = R.SeenOverGuess()
+    xy = np.array([[0.1, 0.1], [10.2, -3.3], [50.0, 7.7]])
+    G1, G2, S1, S2 = (np.full((3, 3), c, np.uint8) for c in (10, 20, 200, 210))
+    g.put(xy, G1, seen=False)
+    rgb, st = g.get(xy)
+    assert (st == R.GUESS).all() and (rgb == 10).all()
+    g.put(xy, G2, seen=False)
+    rgb, st = g.get(xy)
+    assert (rgb == 10).all(), "a guess is world-anchored: a later guess does not flicker it"
+    g.put(xy[:2], S1[:2], seen=True)
+    rgb, st = g.get(xy)
+    assert list(st) == [R.SEEN, R.SEEN, R.GUESS] and (rgb[:2] == 200).all(), "seen replaces the guess"
+    g.put(xy, G2, seen=False)
+    rgb, st = g.get(xy)
+    assert (rgb[:2] == 200).all() and list(st[:2]) == [R.SEEN, R.SEEN], "a guess never overwrites a seen cell"
+    g.put(xy[:1], S2[:1], seen=True)
+    assert (g.get(xy[:1])[0] == 210).all(), "a newer real view updates a seen cell"
+    _, st = g.get(np.array([[-99.0, -99.0]]))
+    assert st[0] == R.NONE
+
+
+def g4_seen_beats_guess_property():
+    from python.viz import rv_hidden_bev as R
+    rng = np.random.default_rng(7)
+    g = R.SeenOverGuess()
+    cells = rng.uniform(-20, 20, (60, 2))
+    last_seen = {}
+    for step in range(600):
+        idx = rng.choice(60, size=rng.integers(1, 12), replace=False)
+        seen = bool(rng.random() < 0.3)
+        col = rng.integers(0, 256, (len(idx), 3)).astype(np.uint8)
+        g.put(cells[idx], col, seen=seen)
+        if seen:
+            for k, c in zip(idx, col):
+                last_seen[int(k)] = c.copy()
+        rgb, st = g.get(cells)
+        for k, c in last_seen.items():
+            assert st[k] == R.SEEN and np.array_equal(rgb[k], c), (step, k)
+
+
+def g4_cap_evicts_guesses_before_seen():
+    from python.viz import rv_hidden_bev as R
+    g = R.SeenOverGuess(max_cells=100)
+    seen_xy = np.stack([np.arange(60) * 1.0, np.zeros(60)], 1)
+    g.put(seen_xy, np.full((60, 3), 9, np.uint8), seen=True)
+    guess_xy = np.stack([np.arange(200) * 1.0, np.full(200, 50.0)], 1)
+    g.put(guess_xy, np.full((200, 3), 1, np.uint8), seen=False)
+    assert len(g) <= 100
+    _, st = g.get(seen_xy)
+    assert (st == R.SEEN).all(), "seen cells survive the cap while guesses exist"
+
+
+# ----------------------------------------------------------------------------------------------- G5
+def g5_hard_caps():
+    from python.viz import rv_hidden_bev as R
+    mem = R.HiddenObjectBev(max_cells=50)
+    for k in range(20):
+        p = np.stack([np.arange(10) * 1.0 + 100 * k, np.zeros(10), np.full(10, 0.8)], 1)
+        mem.observe(p, np.ones(10, bool), float(k))
+    assert len(mem) == 50, len(mem)
+    assert mem.cells(19.0)[2].min() >= 15.0, "over the cap the oldest cells go first"
+    assert mem.nbytes <= 50 * R.HIDDEN_BYTES_PER_CELL
+    assert R.HIDDEN_MAX_CELLS * R.HIDDEN_BYTES_PER_CELL <= 64 * 2**20, "object memory steady state <= 64 MiB"
+    assert R.GUESS_MAX_CELLS * R.GUESS_BYTES_PER_CELL <= 64 * 2**20
+    bev = mem.bev(19.0, lambda q: q)
+    assert bev.dtype == np.float32 and bev.shape == R.BEV_SHAPE and float(bev.min()) >= 0.0 and float(bev.max()) <= 1.0
+
+
+def main() -> int:
+    for fn in (g1_horizon_is_one_15s_constant, g1_world_memory_expiry_pinned_at_15s,
+               g2_occluded_car_persists_in_bev_then_expires, g2_live_only_would_leave_a_blank,
+               g2_seen_through_drops_visible_car_never_dropped, g2_deterministic,
+               g3_render_byte_identical_with_hidden_tracks, g3_render_library_and_driving_path_never_reach_object_memory,
+               g4_seen_beats_guess, g4_seen_beats_guess_property, g4_cap_evicts_guesses_before_seen, g5_hard_caps):
+        check(fn)
+    if FAILS:
+        print("test_rv_hidden_bev: FAILED", len(FAILS), FAILS)
+        return 1
+    print("test_rv_hidden_bev: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

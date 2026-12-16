@@ -102,3 +102,41 @@ Round 3 implementation notes (where the code is more specific than the contract 
   profile speed over that step (same distance as the ramp), then speed1 at the ramp end.
 - `execute_plan` advances the client from t=0 to `duration_s`; `FakeBeamNG.advance` moves line followers node to node
   at the speed stored on the node a segment leaves.
+
+## Addendum: round 4, real beamngpy shim (Skeptic findings on 4144e3d)
+
+Source: /workspace/shared-cache/handoffs/skeptic_findings_4144e3d_scengen.md. GVD ruling: build a real shim; the
+invented facade (`client.spawn(name, …)`, `client.set_line(name, …)`, `client.advance(dt)`) is not acceptable.
+
+beamngpy signatures, read from the installed beamngpy 1.36 at
+`/home/box/.local/lib/python3.13/site-packages/beamngpy` (system python3; not in venv312):
+- `VehiclesApi.spawn(self, vehicle: Vehicle, pos: Float3, rot_quat: Quat = (0, 0, 0, 1), safe_spawn: bool = True, cling: bool | None = None, connect: bool = True) -> bool`
+  — api/beamng/vehicles.py:31-39 (called as `bng.vehicles.spawn(...)`, `self.vehicles = VehiclesApi(self)` beamng/beamng.py:371).
+- `AIApi.set_line(self, line: List[Dict[str, Float3 | float]], cling: bool = True) -> None` — api/vehicle/ai.py:155-156.
+  Nodes are `pos` (x, y, z) and `speed` only (docstring lines 160-163).
+- `AIApi.set_script(self, script: List[Dict[str, float]], cling: bool = True) -> None` — api/vehicle/ai.py:173.
+  Nodes are `x`, `y`, `z` and `t` (seconds relative to the start of playback); fewer than 3 nodes raises (lines 190-191).
+- `AIApi.set_speed(self, speed: float, mode: str = "limit") -> None` — api/vehicle/ai.py:45.
+- `AIApi.set_mode(self, mode: str) -> None` — api/vehicle/ai.py:20 (`stopping`: come to a halt).
+- `ControlApi.step(self, count: int, wait: bool = True) -> None` — api/beamng/control.py:19 (`bng.control`, beamng/beamng.py:302).
+- `Vehicle.queue_lua_command(self, chunk: str, response: bool = False)` — vehicle/vehicle.py:449 (no longer used by the adapter).
+
+Contract:
+1. The adapter drives beamngpy objects directly: `bng.vehicles.spawn(vehicle, pos, rot_quat, safe_spawn=False)`
+   (safe_spawn off so the planned position is not moved), `vehicle.ai.set_script(script, cling)`,
+   `vehicle.ai.set_speed(speed, mode="set")`, `vehicle.ai.set_mode("stopping")`, and `bng.control.step(count, wait=True)`.
+   `vehicles` maps plan names to `Vehicle` objects. Time -> steps: `count = round(dt * steps_per_second)`,
+   default `steps_per_second = 60` (the collector's `--step-fps` default).
+2. Actor timing uses `ai.set_script` with `x, y, z, t` nodes. `set_line` is not used by the plan, and no `t`
+   field is put on `set_line` nodes. Scripts with fewer than 3 nodes are padded with repeated end nodes.
+3. `FakeBeamNG` mirrors the real object graph and signatures: `fake.vehicles.spawn(vehicle, pos, rot_quat=..., safe_spawn=..., cling=..., connect=...)`,
+   `fake.control.step(count, wait=True)`, `vehicle.ai.set_line(line, cling=True)`, `vehicle.ai.set_script(script, cling=True)`,
+   `vehicle.ai.set_speed(speed, mode="limit")`, `vehicle.ai.set_mode(mode)`. A script follower is interpolated by the
+   node `t` values; a `set_line` follower uses `pos`/`speed` only.
+4. Signature drift test: a committed snapshot `scripts/beamngpy_signatures_1_36.json`, generated from the installed
+   source with `inspect.signature`, pins each signature above. The test compares the fake's bound methods with the
+   snapshot always, and the snapshot with the live beamngpy classes when `beamngpy` is importable. beamngpy is not
+   added to CI or requirements.
+5. The determinism test builds two independent plans from two independent generators with the same seed and compares
+   them, and checks the JSON round-trip against the original plan.
+Live execution in BeamNG stays UNPROVEN (IQU45 offline).

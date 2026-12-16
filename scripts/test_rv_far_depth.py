@@ -345,11 +345,83 @@ def _exact_b(clip_name: str, tick: int) -> float:
     import rv_review_sheet as S
 
     tmp = Path(tempfile.mkdtemp(prefix="rvfd_exactb_"))
+    orig_cover = S._cover
+    cover_mod = _CoverOnlySplats(None)
+
+    def cover(F, pts, foot, chase, chunk: int = 250_000):
+        # raw-cover pass: observed mask only (identical mask, see _CoverOnlySplats)
+        cover_mod._F = F
+        return orig_cover(cover_mod, pts, foot, chase, chunk)
+
     try:
+        S._cover = cover
         m = S.measure_tick(S._load_head(ROOT), clip_name, tick, tmp)
         return float(m["result"].counts()["pct"]["B"])
     finally:
+        S._cover = orig_cover
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+class _ObservedOnly:
+    """Just the observed mask of a splat render (all _cover reads)."""
+
+    __slots__ = ("observed",)
+
+    def __init__(self, observed: np.ndarray) -> None:
+        self.observed = observed
+
+
+class _CoverOnlySplats:
+    """Stand-in for rv_far_view inside rv_review_sheet._cover: render_splats computes only observed.
+
+    Same projection, near/far test, centre-pixel test, radius and per-pixel offsets as render_splats; the painter's
+    order (lexsort) and the colour / depth / label / height writes only decide which splat wins a pixel, never whether a
+    pixel is covered. So observed is identical (checked bit for bit per call on clip015), ~3x cheaper. Every other
+    attribute falls through to the real module."""
+
+    def __init__(self, F) -> None:
+        self._F = F
+
+    def __getattr__(self, name: str):
+        return getattr(self._F, name)
+
+    def render_splats(self, pts, cols, foot_m, chase, *, labels=None, max_radius_px=None):
+        F = self._F
+        h, w = int(chase.height), int(chase.width)
+        obs = np.zeros((h, w), bool)
+        p = np.asarray(pts, np.float64).reshape(-1, 3)
+        if p.shape[0] == 0:
+            return _ObservedOnly(obs)
+        c = (p - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+        zc = c[:, 2]
+        foot = np.asarray(foot_m, np.float64).reshape(-1)
+        with np.errstate(invalid="ignore"):
+            ok = np.all(np.isfinite(c), axis=1) & np.isfinite(foot) & (zc > chase.near_m) & (zc <= chase.far_m)
+        idx = np.nonzero(ok)[0]
+        if idx.size == 0:
+            return _ObservedOnly(obs)
+        c = c[idx]
+        zc = c[:, 2]
+        u = np.floor(chase.cx + chase.fx * c[:, 0] / zc).astype(np.int64)
+        v = np.floor(chase.cy - chase.fy * c[:, 1] / zc).astype(np.int64)
+        inside = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        idx, u, v, zc = idx[inside], u[inside], v[inside], zc[inside]
+        if idx.size == 0:
+            return _ObservedOnly(obs)
+        size = chase.fy * foot[idx] / zc
+        rmax = int(F.RV_FAR_MAX_SPLAT_RADIUS_PX if max_radius_px is None else max_radius_px)
+        rad = np.clip(np.floor(size * 0.5 + 0.25), 0, rmax).astype(np.int64)
+        for r in np.unique(rad):
+            sel = np.nonzero(rad == r)[0]
+            ur, vr = u[sel], v[sel]
+            for dy in range(-int(r), int(r) + 1):
+                yy = vr + dy
+                oky = (yy >= 0) & (yy < h)
+                for dx in range(-int(r), int(r) + 1):
+                    xx = ur + dx
+                    k = oky & (xx >= 0) & (xx < w)
+                    obs[yy[k], xx[k]] = True
+        return _ObservedOnly(obs)
 
 
 def _exact_b_job(job: tuple[str, int]) -> float:

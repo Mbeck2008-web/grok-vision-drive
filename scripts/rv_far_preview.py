@@ -721,6 +721,9 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
 
 def main(argv=None) -> None:
     a = parse_args(argv)
+    if a.legacy and a.bev_objects:  # legacy builds no Enhance, so the BEV object channel cannot be written
+        print("rv_far_preview: warning: --bev-objects is ignored with --legacy (no BEV object channel is written)",
+              file=sys.stderr, flush=True)
     clip = Clip(Path(a.clip))
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)

@@ -51,7 +51,17 @@ def _install_cache() -> None:
     orig_write = S.write_clip
 
     def write_clip(out, lags, *a, **k):
-        key = (repr(sorted(dict(lags).items())), repr(a), repr(sorted(k.items())), S.render.__code__.co_code)
+        # texture-aware (Skeptic 8d67e4c finding 1): co_code of a closure does not hold its captured values (e.g. the stripe period),
+        # so the key also carries co_consts, the closure cell values and an explicit texture id set on the render function.
+        cells = []
+        for c in (S.render.__closure__ or ()):
+            try:
+                v = c.cell_contents
+            except ValueError:
+                v = None
+            cells.append(v.__code__.co_code if hasattr(v, "__code__") else repr(v))
+        key = (repr(sorted(dict(lags).items())), repr(a), repr(sorted(k.items())), S.render.__code__.co_code, repr(S.render.__code__.co_consts),
+               tuple(cells), getattr(S.render, "_texture_id", None))
         out = Path(out)
         if key in _RENDERED:
             shutil.copytree(_RENDERED[key], out, dirs_exist_ok=True)
@@ -307,7 +317,7 @@ def f8_fit_lag_coverage_gate_unit() -> None:
     print("F8 OK: fit_lag coverage gate: edge minimum rejected (coverage gate), 2.0 m minimum and fully covered curve kept, interior accepted")
 
 
-def _stripes_clip(lags: dict, speed: float = 30.0):
+def _stripes_clip(lags: dict, speed: float = 30.0, period: float = 12.0):
     """Stripes scene (period 12 m along track, Skeptic finding 5) from the existing synth helpers: same geometry, depth and rows, only the ground texture differs."""
     import numpy as np
     import rv_pose_synth as S
@@ -331,13 +341,14 @@ def _stripes_clip(lags: dict, speed: float = 30.0):
         t = np.where(ok, -org[2] / np.where(ok, ray[..., 2], -1.0), np.nan)
         hit = org + t[..., None] * ray
         x, y = np.nan_to_num(hit[..., 0]), np.nan_to_num(hit[..., 1])
-        im = np.stack([128.0 + 70.0 * np.sin(2.0 * np.pi * y / 12.0 + ph) + 12.0 * np.sin(0.7 * x + ch) for ch, ph in enumerate((0.0, 1.1, 2.3))], -1)
+        im = np.stack([128.0 + 70.0 * np.sin(2.0 * np.pi * y / period + ph) + 12.0 * np.sin(0.7 * x + ch) for ch, ph in enumerate((0.0, 1.1, 2.3))], -1)
         return np.where(ok[..., None], im, 0.0), dep
     from python.viz import rv_pose_time as PT_
-    skey = ("stripes", tuple(sorted(lags.items())), speed)
+    skey = ("stripes", float(period), tuple(sorted(lags.items())), speed)
     if skey in _STRIPES:
         return _STRIPES[skey]
     d = Path(tempfile.mkdtemp(prefix="rvpose_stripes_"))
+    render._texture_id = ("stripes", float(period))
     S.render = render
     try:
         S.write_clip(d, lags, 46, speed=speed)
@@ -398,7 +409,7 @@ def _forward_only_table(d):
     return _quiet(ns["build_table"], clip, None, C.CHAINS, scale=1, log=lambda *_: None, boot_seed=F.BOOT_SEED)
 
 
-def _f11_parallel(scenes, workers: int = 4):
+def _f11_parallel(scenes, workers: int = 6):
     """Run _f11_scene for every scene in up to 'workers' fresh subprocesses of this file (runtime only; results identical to serial)."""
     import pickle
     import subprocess
@@ -475,6 +486,54 @@ def f12_reverse_unidentified_falls_back() -> None:
     print(f"F12 OK: stripes wide -0.08: forward alias {fwd.lag_s('wide'):+.4f} -> final identified={cl.identified}, applied {table.lag_s('wide')}, reason '{cl.reason[:90]}'")
 
 
+def f13_render_cache_key_is_texture_aware() -> None:
+    # Skeptic 8d67e4c finding 1: the test caches must tell stripe textures apart. Periods 12 m and 6 m, same lags and speed, must give different clips.
+    d12 = _stripes_clip({"wide": -0.08}, 30.0, period=12.0)
+    d6 = _stripes_clip({"wide": -0.08}, 30.0, period=6.0)
+    assert d12 != d6 and _dir_hash(d12) != _dir_hash(d6), "stripe periods 12 m and 6 m produced the same cached clip (cache key ignores the stripe period)"
+    # _stripes_clip renders into a fresh dir, so this goes through the render cache in write_clip as well as the _STRIPES dir cache.
+    print("F13 OK: stripe periods 12 m and 6 m give different clips (clip cache and render cache are texture-aware)")
+
+
+def f14_margin_pin_travel_vs_coverage() -> None:
+    # GVD margin ruling 2026-12-16 9:05 AM CST, condition (b): pin the disclosed margin (0.0008 s at true lag -0.0667 s, 30 m/s) so a change to the travel
+    # range or the coverage gate that shrinks it below 0 fails loudly. Test-only, no new tunable: uses the existing PT constants and the repo synth scene (default seed).
+    # Margin = deepest coverage edge (lowest covered candidate lag over the frames, fully covered frames excluded) minus the neighbourhood edge (true - COVER_RADIUS_S);
+    # positive = the neighbourhood of the true lag is still covered in the frames that reach furthest.
+    import numpy as np
+    import rv_pose_synth as S
+    import rv_pose_table as T
+    import rv_far_preview as P
+    from python.viz import rv_pose_time as PT
+    true = -PT.GRADED_NEWER_TRAVEL_M / 30.0  # -0.0667 s: 2.0 m of travel at 30 m/s
+    nb = true - PT.COVER_RADIUS_S
+    d = Path(tempfile.mkdtemp(prefix="rvpose_f14_"))
+    S.write_clip(d, {"narrow": -0.0667}, 46)
+    clip = P.Clip(d)
+    track = PT.PoseTrack.from_rows(clip.rows, PT.CS.CLOCK_SIM)
+
+    def c2w(cm, row, lag):
+        c = clip.cams[cm]
+        s = track.time_of_row(row) - lag
+        rot, pos = track.at(s)
+        return PT.cam_to_world(rot, pos, clip.ref, cam_pos_o=c["pos_m"], cam_dir_o=c["direction"], cam_up_o=c["up"])
+    grid = np.round(np.arange(-0.12, -0.060 + 1e-9, 0.0005), 6)  # the coverage edge on this scene lies in this band; a frame covered at -0.080 would show as edge -0.080
+    edges = []
+    for j in range(len(clip.rows)):
+        a, b = T.load_view(clip, None, "main", j, 1), T.load_view(clip, None, "narrow", j, 1)
+        if a is None or b is None:
+            continue
+        c = np.asarray(PT.cross_cam_residuals(grid, a[1], a[0], a[2], b[0], b[1], b[2], c2w("main", j, 0.0), lambda m, j=j: c2w("narrow", j, m), min_px=PT.MIN_COVER_PX), float)
+        idx = np.where(np.isfinite(c))[0]
+        if len(idx) and grid[idx.min()] > -0.1199:  # covered at the band start = covered further out, not an edge in this band
+            edges.append(float(grid[idx.min()]))
+    deepest = min(edges)
+    margin = nb - deepest
+    assert margin >= 0.0, (margin, deepest, nb)  # the ruling's floor: the margin must not shrink below 0
+    assert abs(margin - 0.0008) < 0.00025, (margin, deepest, nb)  # pins the disclosed 0.0008 s (grid step 0.0005 s)
+    print(f"F14 OK: margin at true {true:+.4f} s: neighbourhood edge {nb:+.4f}, deepest coverage edge {deepest:+.4f}, margin {margin:.4f} s (pinned 0.0008)")
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("F1-F2", "cv2 not installed")
@@ -489,6 +548,8 @@ def main() -> None:
     f7_slow_ego_negative_lag_still_recovers()
     f8_fit_lag_coverage_gate_unit()
     f12_reverse_unidentified_falls_back()
+    f13_render_cache_key_is_texture_aware()
+    f14_margin_pin_travel_vs_coverage()
     print("test_rv_pose_failsafe_check: OK")
 
 

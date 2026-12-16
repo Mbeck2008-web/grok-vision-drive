@@ -92,3 +92,13 @@ Acceptance:
 - A5 client errors propagate; unknown plan vehicle names are a KeyError before anything is sent.
 - A6 mutants of the adapter (frame, side, timing, node speeds, single set_line, validation) are killed by the test.
 - Live execution in BeamNG stays UNPROVEN until IQU45 is back.
+
+Round 3 implementation notes (where the code is more specific than the contract above):
+- set_line node `speed` is the segment speed that reaches the next node on time (segment length / time to the next
+  node), not the actor's road speed: a runner's `speed0_mps` is not its crossing speed over `maneuver_s`, and a lane
+  change path is longer than its along-road distance. Each node also carries `t` (plan metadata; the fake uses it to
+  wait at repeated points before the trigger / after the maneuver).
+- ego ramp: `ai.setSpeed` holds a speed, so the 2 s ramp is sent as steps of `step_s`, each commanding the mean
+  profile speed over that step (same distance as the ramp), then speed1 at the ramp end.
+- `execute_plan` advances the client from t=0 to `duration_s`; `FakeBeamNG.advance` moves line followers node to node
+  at the speed stored on the node a segment leaves.

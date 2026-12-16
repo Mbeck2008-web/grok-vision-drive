@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import multiprocessing
+import os
 import shutil
 import sys
 import tempfile
@@ -350,6 +352,23 @@ def _exact_b(clip_name: str, tick: int) -> float:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _exact_b_job(job: tuple[str, int]) -> float:
+    return _exact_b(*job)
+
+
+def _exact_b_all(jobs: list[tuple[str, int]]) -> list[float]:
+    """``_exact_b`` for every (clip, tick), same order. Each tick is an independent ``measure_tick`` (own Src / Clip /
+    WorldMemory / tmp dir, no RNG, no shared state), ~75 s single-threaded: 5 in a row were the whole 300 s suite budget.
+    Forked workers compute the same numbers in parallel; without fork (Windows) it falls back to the serial loop."""
+    if len(jobs) < 2 or "fork" not in multiprocessing.get_all_start_methods():
+        return [_exact_b(*j) for j in jobs]
+    from concurrent.futures import ProcessPoolExecutor
+
+    workers = max(1, min(len(jobs), os.cpu_count() or 1))
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("fork")) as ex:
+        return list(ex.map(_exact_b_job, jobs))
+
+
 def test_t060_dropped_and_slab() -> None:
     """#344 AC (GVD decision (b) + amendment 2026-12-09 8:2x PM), all B = Redesigner's EXACT B (no stride proxy):
     t060 exact B <= 2.90% AND slab contamination <= 4.4%; c017 t130 exact B <= 1.292% (no-regress at 9444f4a);
@@ -362,17 +381,19 @@ def test_t060_dropped_and_slab() -> None:
     import rv_far_depth_eval as E
 
     slab = E.contamination(E.Src("clip015"), 60)
-    b60 = _exact_b("clip015", 60)
-    print(f"test_rv_far_depth: t060 exact B {b60:.3f}%  slab {slab['bad']}/{slab['drawn']} = {slab['frac']:.2%}")
-    assert slab["frac"] <= SLAB_MAX, f"t060 slab contamination {slab['frac']:.2%} > {SLAB_MAX:.1%}"
-    assert b60 <= B_T060_MAX_PCT, f"t060 exact B {b60:.3f}% > {B_T060_MAX_PCT}%"
-    seen = []
+    present = []
     for name, tick, bound in (("clip015", 110, B_OTHER_MAX_PCT), ("clip015", 160, B_OTHER_MAX_PCT), ("clip015", 200, B_OTHER_MAX_PCT),
                               ("c017", 130, B_C017_T130_MAX_PCT), ("c017", 240, B_OTHER_MAX_PCT)):
         if name not in E.CLIPS or not E.CLIPS[name]["dir"].is_dir():
             skip_check(f"{name} t{tick} exact B", "clip not on this box")
             continue
-        bv = _exact_b(name, tick)
+        present.append((name, tick, bound))
+    b60, *b_rest = _exact_b_all([("clip015", 60)] + [(n, t) for n, t, _b in present])
+    print(f"test_rv_far_depth: t060 exact B {b60:.3f}%  slab {slab['bad']}/{slab['drawn']} = {slab['frac']:.2%}")
+    assert slab["frac"] <= SLAB_MAX, f"t060 slab contamination {slab['frac']:.2%} > {SLAB_MAX:.1%}"
+    assert b60 <= B_T060_MAX_PCT, f"t060 exact B {b60:.3f}% > {B_T060_MAX_PCT}%"
+    seen = []
+    for (name, tick, bound), bv in zip(present, b_rest, strict=True):
         seen.append(f"{name} t{tick} {bv:.3f}% (bound {bound}%)")
         assert bv <= bound, f"{name} t{tick}: exact B {bv:.3f}% > {bound}%"
     print("test_rv_far_depth: exact B OK: t060 %.3f%%; " % b60 + "; ".join(seen))

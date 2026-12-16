@@ -70,46 +70,55 @@ def g1_world_memory_expiry_pinned_at_15s():
 
 # ----------------------------------------------------------------------------------------------- G2
 # Synthetic occluder clip: ego drives +y at 1 m/s from (0, 0). A car (box |x-6|<=1, |y-20|<=2.2) and a wall
-# (x = 3, 14 <= y <= 40). 2D ray cast from the ego, 0.25 deg rays, 40 m range: every ray emits ground points every
-# 0.5 m up to its first hit and then the hit point (car = vehicle, z 0.8; wall = static, z 1.0). The car is visible
-# while y_ego < ~8.3 m and hidden behind the wall after that.
+# (x = 3, 14 <= y <= 40). 2D ray cast from the ego, 0.1 deg rays, 40 m range: every ray emits ground points every
+# 0.5 m up to its first hit and then the hit point (car = vehicle, z 0.8; wall = static, z 1.0). The car's last
+# visible corner (7, 17.8) goes behind the wall's end (3, 14) at y_ego = 11.15 m; hidden after that.
 CAR = (6.0, 20.0, 1.0, 2.2)
 WALL = (3.0, 14.0, 40.0)
 DT = 0.1
 
 
 def _ray_box(o, d, cx, cy, hx, hy):
-    t0, t1 = -math.inf, math.inf
-    for k, (c, h) in enumerate(((cx, hx), (cy, hy))):
-        if abs(d[k]) < 1e-12:
-            if abs(o[k] - c) > h:
-                return math.inf
-            continue
-        a, b = (c - h - o[k]) / d[k], (c + h - o[k]) / d[k]
-        t0, t1 = max(t0, min(a, b)), min(t1, max(a, b))
-    return t0 if t1 >= t0 and t0 > 0 else math.inf
+    """Entry distance of rays o + t d (d: (N, 2)) into the axis-aligned box, inf on a miss."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t0 = np.full(d.shape[0], -np.inf)
+        t1 = np.full(d.shape[0], np.inf)
+        for k, (c, h) in enumerate(((cx, hx), (cy, hy))):
+            par = np.abs(d[:, k]) < 1e-12
+            a_ = (c - h - o[k]) / d[:, k]
+            b_ = (c + h - o[k]) / d[:, k]
+            lo = np.where(par, np.where(abs(o[k] - c) <= h, -np.inf, np.inf), np.minimum(a_, b_))
+            hi = np.where(par, np.where(abs(o[k] - c) <= h, np.inf, -np.inf), np.maximum(a_, b_))
+            t0, t1 = np.maximum(t0, lo), np.minimum(t1, hi)
+    return np.where((t1 >= t0) & (t0 > 0), t0, np.inf)
 
 
-def scene_points(y_ego: float, car: bool = True):
+ANG = np.radians(np.arange(0.0, 360.0, 0.1))
+DIRS = np.stack([np.sin(ANG), np.cos(ANG)], axis=1)
+RANGES = np.arange(1.0, 40.0, 0.5)
+
+
+def scene_points(y_ego: float, car: bool = True, wall: bool = True):
     o = np.array([0.0, y_ego])
-    pts, veh = [], []
-    for ang in np.arange(0.0, 360.0, 0.25):
-        d = np.array([math.sin(math.radians(ang)), math.cos(math.radians(ang))])
-        hit, kind = 40.0, None
-        if abs(d[0]) > 1e-12:
-            t = (WALL[0] - o[0]) / d[0]
-            y = o[1] + t * d[1]
-            if t > 0 and WALL[1] <= y <= WALL[2] and t < hit:
-                hit, kind = t, "wall"
-        if car:
-            t = _ray_box(o, d, *CAR)
-            if t < hit:
-                hit, kind = t, "car"
-        for r in np.arange(1.0, hit, 0.5):
-            pts.append((o[0] + r * d[0], o[1] + r * d[1], 0.0)); veh.append(False)
-        if kind is not None:
-            pts.append((o[0] + hit * d[0], o[1] + hit * d[1], 0.8 if kind == "car" else 1.0)); veh.append(kind == "car")
-    return np.array(pts), np.array(veh)
+    d = DIRS
+    hit = np.full(d.shape[0], 40.0)
+    kind = np.zeros(d.shape[0], np.int8)  # 0 none, 1 wall, 2 car
+    if wall:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t = (WALL[0] - o[0]) / d[:, 0]
+            y = o[1] + t * d[:, 1]
+        w = (np.abs(d[:, 0]) > 1e-12) & (t > 0) & (y >= WALL[1]) & (y <= WALL[2]) & (t < hit)
+        hit[w], kind[w] = t[w], 1
+    if car:
+        t = _ray_box(o, d, *CAR)
+        c = t < hit
+        hit[c], kind[c] = t[c], 2
+    gm = RANGES[None, :] < hit[:, None]
+    ri, rk = np.nonzero(gm)
+    g = np.column_stack([o[0] + RANGES[rk] * d[ri, 0], o[1] + RANGES[rk] * d[ri, 1], np.zeros(ri.shape[0])])
+    hk = kind > 0
+    h = np.column_stack([o[0] + hit[hk] * d[hk, 0], o[1] + hit[hk] * d[hk, 1], np.where(kind[hk] == 2, 0.8, 1.0)])
+    return np.concatenate([g, h]), np.r_[np.zeros(g.shape[0], bool), kind[hk] == 2]
 
 
 def _car_conf(R, mem, t, y_ego):
@@ -133,7 +142,7 @@ def g2_occluded_car_persists_in_bev_then_expires():
             last_seen = t
         mem.observe(p, v, t, eye_xy=(0.0, y), ground=(p[:, 2] < 0.3) & ~v)
         t = round(t + DT, 6)
-    assert last_seen is not None and 7.5 < last_seen < 9.0, last_seen
+    assert last_seen is not None and 10.9 < last_seen < 11.3, last_seen
     # stop at y = 20 m (wall still hides the car); time goes on with the same hidden view
     p, v = scene_points(20.0)
     assert not v.any(), "car is hidden at y=20"
@@ -159,17 +168,17 @@ def g2_live_only_would_leave_a_blank():
 def g2_seen_through_drops_visible_car_never_dropped():
     from python.viz import rv_hidden_bev as R
     mem = R.HiddenObjectBev()
-    for k in range(40):  # car visible for 4 s (y 0..4): every tick refreshes it, ground beyond never carves it
+    for k in range(40):  # no wall: car visible for 4 s (y 0..4); every tick refreshes it, ground beyond never carves it
         t = k * DT
-        p, v = scene_points(t)
+        p, v = scene_points(t, wall=False)
         assert v.any()
         mem.observe(p, v, t, eye_xy=(0.0, t), ground=(p[:, 2] < 0.3) & ~v)
         assert _car_conf(R, mem, t, t) > 0.99, ("a visible car stays", t)
     n_before = len(mem)
     assert n_before > 0
-    # the car drives off at t = 4.0 while the spot is still in view (wall does not hide it before y ~ 8)
+    # the car drives off at t = 4.0 with the spot in plain view
     t = 4.0
-    p, v = scene_points(t, car=False)
+    p, v = scene_points(t, car=False, wall=False)
     mem.observe(p, v, t, eye_xy=(0.0, t), ground=(p[:, 2] < 0.3) & ~v)
     assert _car_conf(R, mem, t, t) == 0.0, "the camera saw the ground through the old spot: dropped"
 
@@ -213,7 +222,7 @@ def g3_render_byte_identical_with_hidden_tracks():
                 carp = np.stack(np.meshgrid(np.arange(-1, 1.01, 0.25), np.arange(6, 10.01, 0.25), [0.8]), -1).reshape(-1, 3)
                 enh.objects.observe(clip.to_world(carp, 3), np.ones(len(carp), bool), float(clip.t[3]) - 0.1)
                 assert len(enh.objects) > 0
-            img, m = P.render_tick(clip, 3, chase, None, "all", road, "photo", 1.0, enh=enh)
+            img, m = P.render_tick(clip, 3, chase, None, "all", road, P.F.DEFAULT_RIBBON_STYLE, 1.0, enh=enh)
             if with_objects:
                 assert enh.bev is not None and enh.bev.max() > 0.5, "the hidden tracks do reach the BEV"
             m = {k: v for k, v in m.items() if not any(s in k for s in ("_s", "rss", "load"))}

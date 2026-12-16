@@ -104,9 +104,29 @@ def build_table(clip: P.Clip, gt_depth: Path | None, chains: dict[str, str], *, 
         frames[cam] = per_frame
         fitted = [x["lag_s"] for x in per_frame if x["lag_s"] is not None]
         cl = PT.compose_chain(PT.fit_camera_lag(fitted, seed=boot_seed), done[ref], ref)  # the fit is against the reference at ITS corrected pose = already the lag vs main; CI widened by the reference's; 0.04 s bar on the combined width
-        n_cov = sum(1 for x in per_frame if x["why"].startswith("coverage gate") or x["newer_uncovered"])
-        if not cl.identified and per_frame and n_cov * 2 > len(per_frame):  # prereg 15.1 camera-level flag: not identified and the newer side was uncovered (or coverage-gated) in most frames: a newer-than-2 m lag cannot be excluded
-            cl = dataclasses.replace(cl, lag_s=0.0, reason=f"coverage gate: newer side uncovered or coverage-gated in {n_cov} of {len(per_frame)} frames (newer lags are graded only up to {PT.GRADED_NEWER_TRAVEL_M} m of travel); not identified, row poses kept; was: {cl.reason}")
+        n_cov = sum(1 for x in per_frame if x["why"].startswith("coverage gate"))  # Skeptic e9a1bd2 finding 2: only frames the coverage gate rejected; an uncovered newer side alone is the normal state at 30 m/s
+        if not cl.identified and per_frame and n_cov * 2 > len(per_frame):  # camera-level flag: not identified and the coverage gate rejected most frames
+            cl = dataclasses.replace(cl, lag_s=0.0, reason=f"coverage gate: the coverage gate rejected {n_cov} of {len(per_frame)} frames (newer lags are graded only up to {PT.GRADED_NEWER_TRAVEL_M} m of travel); not identified, row poses kept; was: {cl.reason}")
+        n_nu = sum(1 for x in per_frame if x["newer_uncovered"])
+        if cl.identified and per_frame and n_nu * 2 > len(per_frame):
+            # prereg 16.1 reverse-direction check: the newer side was uncovered in most frames, so an interior alias of an uncovered newer lag is possible. Fit the same pairs with the roles swapped
+            # (this camera's frame is the reference, the reference camera's lag is searched); the camera's lag relative to its reference is minus that fit.
+            rev = []
+            for j in rows_ok:
+                a, b = load_view(clip, gt_depth, ref, j, scale), load_view(clip, gt_depth, cam, j, scale)
+                if a is None or b is None:
+                    continue
+                cb = c2w(cam, j, lag_ref)  # the camera at its reference's corrected lag: the reverse fit is then relative to the reference camera, like the forward fit
+                rf = PT.fit_lag(lambda ms: PT.cross_cam_residuals(ms, b[1], b[0], b[2], a[0], a[1], a[2], cb, lambda m, j=j: c2w(ref, j, lag_ref + m), min_px=PT.MIN_COVER_PX),
+                                LAG_LO, LAG_HI, LAG_STEP)
+                if rf is not None:
+                    rev.append(-rf[0])
+            rc = PT.fit_camera_lag(rev, seed=boot_seed)
+            fwd_rel = cl.lag_s - lag_ref  # the forward fit is the lag vs main; relative to the reference camera it is that minus the reference's lag
+            if not rc.identified:
+                pass  # prereg 16a: the reverse fit is not identified: no evidence either way, the forward result is kept
+            elif abs(fwd_rel - rc.lag_s) > PT.MAX_CI_WIDTH_S:
+                cl = dataclasses.replace(cl, lag_s=0.0, identified=False, reason=f"coverage gate: reverse-direction check: forward {fwd_rel:+.4f} s vs {ref} disagrees with the reverse fit {rc.lag_s:+.4f} s by more than {PT.MAX_CI_WIDTH_S} s; row poses kept")
         cams[cam] = cl
         done[cam] = cl
         log(f"{cam} vs {ref}: rows {len(rows_ok)} fitted {len(fitted)} -> {cl.lag_s:+.4f} s ci {cl.ci_s} identified={cl.identified} ({cl.reason}) {time.time() - t0:.0f}s")

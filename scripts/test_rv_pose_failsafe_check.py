@@ -252,6 +252,75 @@ def f8_fit_lag_coverage_gate_unit() -> None:
     print("F8 OK: fit_lag coverage gate: edge minimum rejected (coverage gate), 2.0 m minimum and fully covered curve kept, interior accepted")
 
 
+def _stripes_clip(lags: dict, speed: float = 30.0):
+    """Stripes scene (period 12 m along track, Skeptic finding 5) from the existing synth helpers: same geometry, depth and rows, only the ground texture differs."""
+    import numpy as np
+    import rv_pose_synth as S
+    orig = S.render
+
+    def render(cam, s, ref, speed=S.SPEED_MPS, phase=(0.0, 0.0, 0.0)):
+        img, dep = orig(cam, s, ref, speed, phase)
+        pos, d, up = S.pose_fn(s, speed)
+        rot = PT_.ego_rot(d, up)
+        cp, cd, cu = (np.asarray(x, float) for x in S.RIG[cam])
+        org = (cp - np.asarray(ref, float)) @ rot + pos
+        fwd = cd @ rot
+        fwd /= np.linalg.norm(fwd)
+        upw = cu @ rot
+        right = np.cross(fwd, upw)
+        right /= np.linalg.norm(right)
+        upw = np.cross(right, fwd)
+        ys, xs = np.mgrid[0:S.H, 0:S.W]
+        ray = fwd[None, None] + ((xs + 0.5 - S.K[2]) / S.K[0])[..., None] * right - ((ys + 0.5 - S.K[3]) / S.K[1])[..., None] * upw
+        ok = ray[..., 2] < -1e-3
+        t = np.where(ok, -org[2] / np.where(ok, ray[..., 2], -1.0), np.nan)
+        hit = org + t[..., None] * ray
+        x, y = np.nan_to_num(hit[..., 0]), np.nan_to_num(hit[..., 1])
+        im = np.stack([128.0 + 70.0 * np.sin(2.0 * np.pi * y / 12.0 + ph) + 12.0 * np.sin(0.7 * x + ch) for ch, ph in enumerate((0.0, 1.1, 2.3))], -1)
+        return np.where(ok[..., None], im, 0.0), dep
+    from python.viz import rv_pose_time as PT_
+    d = Path(tempfile.mkdtemp(prefix="rvpose_stripes_"))
+    S.render = render
+    try:
+        S.write_clip(d, lags, 46, speed=speed)
+    finally:
+        S.render = orig
+    return d
+
+
+def _table_of(d):
+    import rv_pose_failsafe_check as F
+    import rv_pose_synth_check as C
+    clip = F.P.Clip(d)
+    return _quiet(F.T.build_table, clip, None, C.CHAINS, scale=1, log=lambda *_: None, boot_seed=F.BOOT_SEED)
+
+
+def f9_stripes_interior_alias_not_applied() -> None:
+    # Skeptic e9a1bd2 finding 5: stripes (period 12 m), 30 m/s, newer lags beyond coverage. On e9a1bd2 narrow -0.10 / -0.15 / -0.19 were IDENTIFIED at the alias (+0.2967 / +0.2470 / +0.2070): a wrong applied lag.
+    # Now: no lag may be applied (fallback), and the reason names the reverse-direction check.
+    for inj in (-0.10, -0.15, -0.19):
+        table, _ = _table_of(_stripes_clip({"narrow": inj}))
+        cl = table.cams["narrow"]
+        assert not cl.identified and table.lag_s("narrow") == 0.0, (inj, cl)
+        assert "reverse-direction check" in cl.reason, (inj, cl.reason)
+    for cam in ("wide", "narrowB"):
+        table, _ = _table_of(_stripes_clip({cam: -0.10}))
+        assert not table.cams[cam].identified and table.lag_s(cam) == 0.0, (cam, table.cams[cam])
+    print("F9 OK: stripes 30 m/s newer lags -0.10/-0.15/-0.19 (narrow) and -0.10 (wide, narrowB): not identified, no lag applied, reverse-direction check named")
+
+
+def f10_flag_only_when_coverage_gate_rejected_most_frames() -> None:
+    # Skeptic e9a1bd2 findings 2 and 3: stripes narrow +0.057 is NOT identified because the constant-lag fit fails (0.77 of frames within +-0.02 s), while the newer side is uncovered in 45 of 46 frames and the coverage gate rejected 0.
+    # The reason must NOT claim coverage (on e9a1bd2 it said "coverage gate: newer side uncovered or coverage-gated in 45 of 46 frames").
+    table, frames = _table_of(_stripes_clip({"narrow": 0.057}))
+    cl = table.cams["narrow"]
+    f = frames["narrow"]
+    assert not cl.identified and table.lag_s("narrow") == 0.0, cl
+    assert sum(x["newer_uncovered"] for x in f) > len(f) / 2 and sum(x["why"].startswith("coverage gate") for x in f) * 2 <= len(f), "precondition: newer side uncovered in most frames, coverage gate rejected at most half"
+    assert not cl.reason.startswith("coverage gate"), cl.reason
+    print(f"F10 OK: stripes narrow +0.057 not identified for a non-coverage reason; reason '{cl.reason[:70]}'")
+
+
 def main() -> None:
     if cv2 is None:
         skip_check("F1-F2", "cv2 not installed")
@@ -264,6 +333,8 @@ def main() -> None:
     f6_newer_lag_beyond_travel_falls_back_with_flag()
     f7_slow_ego_negative_lag_still_recovers()
     f8_fit_lag_coverage_gate_unit()
+    f9_stripes_interior_alias_not_applied()
+    f10_flag_only_when_coverage_gate_rejected_most_frames()
     print("test_rv_pose_failsafe_check: OK")
 
 

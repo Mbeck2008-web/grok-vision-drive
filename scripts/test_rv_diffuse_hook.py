@@ -308,7 +308,7 @@ def h5b_lock():
     h2, _, _ = hook(Fake("garbage"))
     out2 = h2.apply(rv, tri, lock=lock)
     check("H5b the caller's drawn mask is honoured exactly (incl. tri-UNKNOWN fill px; a VALID px outside it is the model's)",
-          np.array_equal(out2[lock], rv[lock]) and not np.array_equal(out2[40:60, 45:60], rv[40:60, 45:60]))
+          np.array_equal(out2[lock], rv[lock]) and not np.array_equal(out2[0:2, 40:60], rv[0:2, 40:60]))  # amendment 8: probe moved from rows 40:60 (outside every hole crop, now raw by design) to rows 0:2 = unlocked true holes inside the crop
     h3, log3, _ = hook(Fake("copy"))
     check("H5b lock of the wrong dtype -> raw + one log line", h3.apply(rv, tri, lock=lock.astype(np.uint8)) is rv and len(log3.lines) == 1)
     h4, log4, _ = hook(Fake("copy"))
@@ -1531,8 +1531,90 @@ def h15_h8p_mapping():
     check("H15r exception abort -> NOT JUDGED x3", v == NJ, str(v))
 
 
+class CropFake:
+    """Painter that records the crop shapes it was called with. paint: every px -> (9, 99, 199) (also touches locked px, which the hook must restore).
+    mode 'fallback_second': the 2nd call reports a swallowed exception fallback. 'raise_second': the 2nd call raises."""
+
+    def __init__(self, mode="paint"):
+        self.mode, self.calls, self.shapes = mode, 0, []
+        self.last_smooth_status = None
+
+    def smooth(self, rv, tri, steps=1, return_status=False):
+        self.calls += 1
+        self.shapes.append(tuple(rv.shape[:2]))
+        out = np.full_like(rv, (9, 99, 199))
+        st = {"applied": True, "fallback": False, "reason": None, "error": None}
+        if self.mode == "fallback_second" and self.calls == 2:
+            out = rv.copy()
+            st = {"applied": False, "fallback": True, "reason": "exception", "error": "boom"}
+        if self.mode == "raise_second" and self.calls == 2:
+            raise RuntimeError("crop boom")
+        self.last_smooth_status = st
+        return (out, st) if return_status else out
+
+
+def _crop_scene(h=120, w=160):
+    """Raw frame with locked px (observed | memory | sky) and true holes placed: interior, on the frame border, and in a corner."""
+    rng = np.random.default_rng(3)
+    rv = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+    tri = np.full((h, w), VALID, np.uint8)
+    lock = np.zeros((h, w), bool)
+    tri[:10] = UNKNOWN
+    lock[:10] = True  # sky: UNKNOWN in tri but locked
+    tri[50:60, 20:40] = MEMORY
+    lock[50:60, 20:40] = True
+    holes = [(30, 34, 70, 76), (60, 66, 0, 5), (h - 4, h, w - 4, w), (100, 104, 120, 124), (31, 33, 90, 92)]
+    for (y0, y1, x0, x1) in holes:
+        tri[y0:y1, x0:x1] = UNKNOWN
+    lock |= (tri == VALID) | (tri == MEMORY)
+    return rv, tri, lock
+
+
+def h17_hole_crops():
+    """Amendment 8: the smoother runs only on crops that contain true holes. Locked px equal the full-frame path (bit-exact to raw), every hole is covered, crop edges are handled."""
+    rv, tri, lock = _crop_scene()
+    hole = (tri == UNKNOWN) & ~lock
+    # reference: the full-frame path = fake paints the whole frame, then the lock restores locked px
+    ref = np.full_like(rv, (9, 99, 199))
+    ref[lock] = rv[lock]
+    fk = CropFake()
+    h, log, _ = hook(fk)
+    out = h.apply(rv, tri, lock=lock)
+    check("H17a locked px of the crop path are bit-exact to the raw frame and equal the full-frame path", np.array_equal(out[lock], rv[lock]) and np.array_equal(out[lock], ref[lock]), f"calls={fk.calls} shapes={fk.shapes}")
+    check("H17b every true hole is covered (changed by the smoother) and equals the full-frame path there", bool((out[hole] != rv[hole]).any(axis=1).all()) and np.array_equal(out[hole], ref[hole]), f"holes={int(hole.sum())}")
+    free_other = ~lock & ~hole
+    check("H17c px that are neither locked nor true holes are untouched (raw)", np.array_equal(out[free_other], rv[free_other]))
+    check("H17d the smoother was called on crops smaller than the frame, not on the full frame", fk.calls >= 1 and all(s != rv.shape[:2] for s in fk.shapes) and all(s[0] * s[1] < rv.shape[0] * rv.shape[1] for s in fk.shapes), f"calls={fk.calls} shapes={fk.shapes}")
+    crops = HK.SmoothHook.hole_crops(tri, lock)
+    cover = np.zeros(hole.shape, bool)
+    for (y0, y1, x0, x1) in crops:
+        cover[y0:y1, x0:x1] = True
+    check("H17e every true hole lies inside some crop", bool(cover[hole].all()), f"crops={crops}")
+    inside = [c for c in crops if c[0] <= 30 and c[1] >= 34 and c[2] <= 70 and c[3] >= 76]
+    check("H17f crop edges: an interior hole's crop carries the context margin on every side", bool(inside) and inside[0][0] <= max(0, 30 - HK.CROP_MARGIN) and inside[0][1] >= 34 + HK.CROP_MARGIN and inside[0][2] <= 70 - HK.CROP_MARGIN and inside[0][3] >= 76 + HK.CROP_MARGIN, f"{inside}")
+    edge_ok = all(0 <= c[0] < c[1] <= rv.shape[0] and 0 <= c[2] < c[3] <= rv.shape[1] for c in crops)
+    border = [c for c in crops if c[2] <= 0 and c[0] <= 60 and c[1] >= 66]
+    corner = [c for c in crops if c[1] >= rv.shape[0] and c[3] >= rv.shape[1]]
+    check("H17g crop edges: crops are clipped to the frame; holes on the border and in the corner are covered", edge_ok and bool(border) and bool(corner) and bool((out[60:66, 0:5] != rv[60:66, 0:5]).any(axis=2).all()) and bool((out[-4:, -4:] != rv[-4:, -4:]).any(axis=2).all()), f"crops={crops}")
+    # no true hole -> no model call, raw content
+    tri2 = np.full(tri.shape, VALID, np.uint8)
+    lock2 = np.ones(lock.shape, bool)
+    fk2 = CropFake()
+    h2, _, _ = hook(fk2)
+    out2 = h2.apply(rv, tri2, lock=lock2)
+    check("H17h no true hole: no smoother call, output equals raw", fk2.calls == 0 and np.array_equal(out2, rv), f"calls={fk2.calls}")
+    # fallback / exception in a later crop fails the whole frame: raw object back, one log line, disabled
+    for mode in ("fallback_second", "raise_second"):
+        fk3 = CropFake(mode)
+        h3, log3, _ = hook(fk3)
+        o3 = h3.apply(rv, tri, lock=lock)
+        o4 = h3.apply(rv, tri, lock=lock)
+        check(f"H17i {mode} in a crop -> raw frame object back, one log line, hook disabled", o3 is rv and o4 is rv and len(log3.lines) == 1 and h3.stats["failed"], f"calls={fk3.calls} lines={len(log3.lines)}")
+    check("H17j the scene needs more than one crop (otherwise H17i is vacuous)", len(crops) >= 2, f"crops={len(crops)}")
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops):
         fn()
     nf = RES.count(False)
     if GOLDEN_DRIFT:

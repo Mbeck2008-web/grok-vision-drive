@@ -25,13 +25,15 @@ from typing import Any, Callable
 
 import numpy as np
 
-from . import VALID
+from . import UNKNOWN, VALID
 from .lock import apply_lock
 
 MODES = ("off", "sdxs", "lcm")
 CHECKPOINTS = {"sdxs": "sdxs-512-dreamshaper", "lcm": "sd15-inpaint-lcm"}  # keys of gvd/rv_diffuse/checkpoints.json
 RETRY_EVERY = 30
 EMA = 0.5
+CROP_MARGIN = 32  # context px around a hole group (amendment 8)
+CROP_GAP = 32     # hole boxes closer than this are smoothed as one crop
 
 
 def _fallback_info(st: Any) -> tuple[Any, Any] | None:
@@ -111,6 +113,7 @@ class SmoothHook:
         self._failed = False
         self._pred: float | None = None
         self._skips_in_row = 0
+        self._crop_repainted = False
         self.stats = {"applied": 0, "skipped_budget": 0, "guard_applied": 0, "failed": False}
         self.last: dict = {"status": "off" if mode == "off" else "idle"}
 
@@ -133,6 +136,55 @@ class SmoothHook:
                 self._fail(f"load failed: {type(exc).__name__}: {exc}")
                 return False
         return True
+
+    @staticmethod
+    def hole_crops(tri: np.ndarray, lock: np.ndarray, margin: int = CROP_MARGIN, gap: int = CROP_GAP) -> list:
+        """Crops [(y0, y1, x0, x1)] that together contain every true hole (tri == UNKNOWN and not locked), each grown by 'margin' px of context and clipped to the frame.
+        Holes are grouped by 8-connected components; boxes closer than 'gap' px are merged (repeated until stable). Returns [] when there is no true hole."""
+        hole = (tri == UNKNOWN) & ~lock
+        if not hole.any():
+            return []
+        h, w = hole.shape
+        boxes = _component_boxes(hole)
+        changed = True
+        while changed:
+            changed = False
+            out: list = []
+            for b in boxes:
+                for i, o in enumerate(out):
+                    if b[0] <= o[1] + gap and o[0] <= b[1] + gap and b[2] <= o[3] + gap and o[2] <= b[3] + gap:
+                        out[i] = (min(o[0], b[0]), max(o[1], b[1]), min(o[2], b[2]), max(o[3], b[3]))
+                        changed = True
+                        break
+                else:
+                    out.append(b)
+            boxes = out
+        return [(max(0, y0 - margin), min(h, y1 + margin), max(0, x0 - margin), min(w, x1 + margin)) for (y0, y1, x0, x1) in boxes]
+
+    def _smooth_crops(self, rv: np.ndarray, tri: np.ndarray, lock: np.ndarray) -> tuple[Any, tuple[Any, Any] | None, int]:
+        """Amendment 8: smooth only the crops that contain true holes; paste the smoothed TRUE-HOLE pixels of each crop into a copy of rv.
+        Returns (out, fallback, n_crops). No true hole -> rv unchanged, no model call. A fallback in any crop is returned as the frame's fallback."""
+        crops = self.hole_crops(tri, lock)
+        if not crops:
+            return rv.copy(), None, 0
+        hole = (tri == UNKNOWN) & ~lock
+        res = rv.copy()
+        repainted = False
+        for (y0, y1, x0, x1) in crops:
+            sub_rv = np.ascontiguousarray(rv[y0:y1, x0:x1])
+            sub_tri = np.ascontiguousarray(tri[y0:y1, x0:x1])
+            out, fb = self._smooth(sub_rv, sub_tri)
+            if fb is not None:
+                return out, fb, len(crops)
+            if not (isinstance(out, np.ndarray) and out.dtype == np.uint8 and out.shape == sub_rv.shape):
+                return out, None, len(crops)  # apply() rejects it (bad output) exactly as for the full frame
+            m = ~lock[y0:y1, x0:x1]  # every unlocked px of the crop takes the model's output, as in the full-frame path (the lock restore decides the rest)
+            dst = res[y0:y1, x0:x1]
+            dst[m] = out[m]
+            if not np.array_equal(out[lock[y0:y1, x0:x1]], sub_rv[lock[y0:y1, x0:x1]]):
+                repainted = True  # the smoother repainted drawn px inside this crop; apply_lock puts them back
+        self._crop_repainted = repainted
+        return res, None, len(crops)
 
     def _smooth(self, rv: np.ndarray, tri: np.ndarray) -> tuple[Any, tuple[Any, Any] | None]:
         """Run the smoother; returns (out, fallback) where fallback is None or (reason, error) when the smoother swallowed a model failure.
@@ -197,7 +249,7 @@ class SmoothHook:
             if not self.warm():
                 return rv
             t0 = self._clock()
-            out, fb = self._smooth(rv, tri)
+            out, fb, n_crops = self._smooth_crops(rv, tri, lock)
             dt = self._clock() - t0
             if fb is not None:  # the model failed inside smooth() and it returned rv: that is OUR failure (log once, disable, raw frames)
                 self._fail(f"smoother fell back to raw ({fb[0] or 'unknown'}: {fb[1] or 'no error text'})")
@@ -207,14 +259,14 @@ class SmoothHook:
                 return rv
             status = "applied"
             locked = apply_lock(out, rv, lock, "hard")
-            if not np.array_equal(locked, out):
+            if not np.array_equal(locked, out) or self._crop_repainted:
                 self.stats["guard_applied"] += 1  # the smoother repainted drawn px; they were put back
                 status = "applied+lock"
             out = locked
             self._pred = dt if self._pred is None else EMA * dt + (1.0 - EMA) * self._pred
             self._skips_in_row = 0
             self.stats["applied"] += 1
-            self.last = {"status": status, "smooth_ms": round(dt * 1e3, 2), "steps": self.steps}
+            self.last = {"status": status, "smooth_ms": round(dt * 1e3, 2), "steps": self.steps, "crops": n_crops}
             return out
         except Exception as exc:  # noqa: BLE001  a smoother must never take the frame loop down
             self._fail(f"{type(exc).__name__}: {exc}")
@@ -225,6 +277,32 @@ class SmoothHook:
         self.stats["skipped_budget"] += 1
         self.last = {"status": "skipped_budget"}
         return rv
+
+
+def _component_boxes(mask: np.ndarray) -> list:
+    """Bounding boxes (y0, y1, x0, x1), exclusive ends, of the 8-connected components of a bool mask. Pure numpy/python (no cv2 dependency here)."""
+    h, w = mask.shape
+    seen = np.zeros_like(mask, dtype=bool)
+    boxes = []
+    ys, xs = np.nonzero(mask)
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if seen[sy, sx]:
+            continue
+        seen[sy, sx] = True
+        stack = [(sy, sx)]
+        y0 = y1 = sy
+        x0 = x1 = sx
+        while stack:
+            y, x = stack.pop()
+            y0, y1, x0, x1 = min(y0, y), max(y1, y), min(x0, x), max(x1, x)
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    ny, nx = y + dy, x + dx
+                    if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        boxes.append((y0, y1 + 1, x0, x1 + 1))
+    return boxes
 
 
 def make_hook(mode: str, **kw) -> SmoothHook | None:

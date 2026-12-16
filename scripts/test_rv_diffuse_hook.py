@@ -1383,7 +1383,16 @@ def h8p_verdict(res: dict) -> dict:
     A frame that fell back with reason timeout or rss is UNMET AC on every bar (the limits are disabled, so it means the run was too slow / too fat or the limits were not disabled);
     reason exception, a failed load, or a hook that disabled itself for another reason is NOT JUDGED. Otherwise PASS / UNMET AC by the real numbers."""
     reasons = set(res.get("fallback_reasons") or [])
-    if res.get("aborted") in ("timeout", "rss_watchdog") or reasons & {"timeout", "rss"}:  # addendum 4: the outer timeout / RSS watchdog killed the run = the run did not meet the bars
+    NJ = {"p50": "NOT JUDGED", "rss": "NOT JUDGED", "overhead": "NOT JUDGED"}
+    ab = res.get("aborted")
+    if ab in ("refused", "exception"):  # addendum 6/7: refused to start (cap below the bar + margin), or an uncaught exception
+        return dict(NJ)
+    if ab == "rss_watchdog":  # addendum 7
+        cap = res.get("rss_cap_effective_mb")
+        if cap is None or cap < 6656.0:  # cap below 6144 + 512, or unknown: cap-limited, the kill does not show a bar was missed
+            return dict(NJ)
+        return {"p50": "NOT JUDGED", "rss": "UNMET AC", "overhead": "NOT JUDGED"}  # the tree passed a cap above the bar; p50 and overhead were not measured
+    if ab == "timeout" or reasons & {"timeout", "rss"}:  # addendum 4: the self-deadline / outer timeout killed the run = the run did not meet the bars
         return {"p50": "UNMET AC", "rss": "UNMET AC", "overhead": "UNMET AC"}
     if (not res.get("load_ok")) or reasons or res.get("hook_failed") or not res.get("all_applied", True):
         return {"p50": "NOT JUDGED", "rss": "NOT JUDGED", "overhead": "NOT JUDGED"}
@@ -1407,10 +1416,34 @@ def h15_h8p_mapping():
     check("H15h load failed -> NOT JUDGED", V(load_ok=False)["p50"] == "NOT JUDGED")
     check("H15i boundaries: p50 10.0 s, RSS 6144 MB, overhead 100 ms are PASS; just over is UNMET", V(apply_p50_s=10.0, peak_rss_mb=6144.0, overhead_max_ms=100.0) == {"p50": "PASS", "rss": "PASS", "overhead": "PASS"}
           and V(apply_p50_s=10.01)["p50"] == "UNMET AC" and V(peak_rss_mb=6144.1)["rss"] == "UNMET AC" and V(overhead_max_ms=100.1)["overhead"] == "UNMET AC")
-    for why in ("timeout", "rss_watchdog"):
+    for why in ("timeout",):  # addendum 7: an rss_watchdog record with no cap is H15n (NOT JUDGED), no longer UNMET AC x3
         v = h8p_verdict({"load_ok": True, "aborted": why})  # the harness writes only this when it kills the run: no numbers exist
         check(f"H15k outer kill ({why}) with no numbers -> UNMET AC x3, never PASS / NOT JUDGED", v == {"p50": "UNMET AC", "rss": "UNMET AC", "overhead": "UNMET AC"}, str(v))
     check("H15j timeout together with exception -> UNMET AC (timeout wins)", V(fallback_reasons=["exception", "timeout"], all_applied=False)["p50"] == "UNMET AC")
+    # addendum 7: refused / cap-limited / RSS-kill mapping lives in h8p_verdict
+    NJ = {"p50": "NOT JUDGED", "rss": "NOT JUDGED", "overhead": "NOT JUDGED"}
+    def A(**kw):  # an abort record has no numbers
+        try:
+            return h8p_verdict({"load_ok": True, **kw})
+        except Exception as e:  # a mapping that cannot judge an abort record is a failed check, not a crashed suite
+            return f"raised {type(e).__name__}"
+    v = A(aborted="refused", rss_cap_effective_mb=3888.0)
+    check("H15l refused to start (cap below 6656 MB) -> NOT JUDGED x3", v == NJ, str(v))
+    v = A(aborted="rss_watchdog", rss_cap_effective_mb=6000.0)
+    check("H15m RSS kill with the cap below 6656 MB -> NOT JUDGED x3 (cap-limited)", v == NJ, str(v))
+    for cap_mid in (6144.0, 6400.0, 6655.9):
+        v = A(aborted="rss_watchdog", rss_cap_effective_mb=cap_mid)
+        check(f"H15s RSS kill with the cap {cap_mid} MB (at or above the 6144 MB bar but below 6656) -> NOT JUDGED x3 (the margin is part of the rule)", v == NJ, str(v))
+    v = A(aborted="rss_watchdog")
+    check("H15n RSS kill with no cap recorded -> NOT JUDGED x3 (cannot show the cap was above the bar)", v == NJ, str(v))
+    v = A(aborted="rss_watchdog", rss_cap_effective_mb=6656.0)
+    check("H15o RSS kill with the cap at 6656 MB -> rss UNMET AC, p50 and overhead NOT JUDGED", v == {"p50": "NOT JUDGED", "rss": "UNMET AC", "overhead": "NOT JUDGED"}, str(v))
+    v = A(aborted="rss_watchdog", rss_cap_effective_mb=7334.8)
+    check("H15p RSS kill with the cap above 6656 MB -> rss UNMET AC, p50 and overhead NOT JUDGED", v == {"p50": "NOT JUDGED", "rss": "UNMET AC", "overhead": "NOT JUDGED"}, str(v))
+    v = A(aborted="timeout", rss_cap_effective_mb=7334.8)
+    check("H15q timeout kill -> UNMET AC x3 (unchanged)", v == {"p50": "UNMET AC", "rss": "UNMET AC", "overhead": "UNMET AC"}, str(v))
+    v = A(aborted="exception")
+    check("H15r exception abort -> NOT JUDGED x3", v == NJ, str(v))
 
 
 def main() -> None:

@@ -1313,6 +1313,80 @@ def build_synth_repos(tmp) -> dict:
     assert par[1] == b1 and par[2] == x, par
     out["stacked_no_ff_merge"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"})
 
+    # ---- round 10: scenarios that pin the checks the surviving mutants n01, n02, n09, q01, r02, m06 removed ----
+    def proven_env(r, evname, sha_of_head, event_head, tag):
+        ev = tmp / f"ev_{tag}.json"
+        ev.write_text(json.dumps({"pull_request": {"head": {"sha": event_head}}}))
+        return {"GITHUB_EVENT_NAME": evname, "GITHUB_SHA": sha_of_head, "GITHUB_EVENT_PATH": str(ev)}
+
+    # n01 / n02: CI-shaped merge geometry (p1 = base tip, p2 = PR head) but the env is stale: event name is "push" (n01), or GITHUB_SHA is another commit (n02).
+    # The event file names p2, so only the event-name / GITHUB_SHA checks stop the first parent from being trusted. p1 here does NOT hold the pinned sha and owns python/base_only.py,
+    # so trusting it would blame the base's file on the PR... the assertion is on the resolution itself: it must NOT be "via first parent ... CI pull_request".
+    for tag, kind in (("stale_event_push", "push"), ("stale_sha", "sha")):
+        r = fresh(tag)
+        a = _commit(r, "docs/a.txt", "a", "A pinned")
+        _g(r, "update-ref", "refs/remotes/origin/main", a)
+        _g(r, "checkout", "-q", "-b", "pr")
+        p = _commit(r, "docs/hook.txt", "hook", "PR head (no python/)")
+        _g(r, "checkout", "-q", "-b", "basebr", a)
+        w = _commit(r, "python/base_only.py", "y = 2\n", "base tip newer than pinned, owns a python/ file")
+        _g(r, "checkout", "-q", "--detach", w)
+        _g(r, "merge", "-q", "--no-ff", "-m", "Merge PR into base", p)
+        head = _g(r, "rev-parse", "HEAD")
+        env = proven_env(r, "push" if kind == "push" else "pull_request", head if kind == "push" else p, p, tag)
+        out[tag] = dict(root=r, pinned=a, env=env, added=set(), base_tip=w)
+
+    # n09: proven CI merge whose first parent does NOT contain the pinned sha (the base is unrelated to the weights parent). Trusting p1 would be wrong; must fall to the pin.
+    r = fresh("ci_merge_pin_not_in_base")
+    a = _commit(r, "docs/a.txt", "a", "A pinned")
+    _g(r, "checkout", "-q", "-b", "pr")
+    p = _commit(r, "docs/hook.txt", "hook", "PR head")
+    _g(r, "checkout", "-q", "--orphan", "other")
+    _g(r, "rm", "-rfq", "--cached", ".")
+    for leftover in ("docs/a.txt", "docs/hook.txt"):
+        (r / leftover).unlink()
+    o = _commit(r, "docs/o.txt", "o", "unrelated base")
+    _g(r, "update-ref", "refs/remotes/origin/main", o)
+    _g(r, "merge", "-q", "--no-ff", "--allow-unrelated-histories", "-m", "Merge PR into unrelated base", p)
+    head = _g(r, "rev-parse", "HEAD")
+    out["ci_merge_pin_not_in_base"] = dict(root=r, pinned=a, env=proven_env(r, "pull_request", head, p, "n09"), added=set(), base_tip=o)
+
+    # q01: local merge of main into the branch (p1 = branch tip, which added python/evil_probe.py), and the merge is already on origin/main, so p1 IS an ancestor of origin/main.
+    r = fresh("local_merge_landed")
+    a = _commit(r, "docs/a.txt", "a", "A pinned")
+    _g(r, "checkout", "-q", "-b", "br")
+    _commit(r, "python/evil_probe.py", "x = 1\n", "branch adds python/")
+    _g(r, "checkout", "-q", "main")
+    m1 = _commit(r, "docs/m.txt", "m", "M1 main moves")
+    _g(r, "checkout", "-q", "br")
+    _g(r, "merge", "-q", "--no-ff", "-m", "merge main into branch", m1)
+    _g(r, "update-ref", "refs/remotes/origin/main", _g(r, "rev-parse", "HEAD"))
+    out["local_merge_landed"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"})
+
+    # r02: local merge whose parents' merge-base is on origin/main but does NOT contain the pinned sha (pin is on a side line of main). The merge-base must be refused, else... see H16l.
+    r = fresh("mbp_without_pin")
+    a0 = _commit(r, "docs/a.txt", "a", "A root")
+    _g(r, "checkout", "-q", "-b", "side")
+    a = _commit(r, "docs/pin.txt", "p", "pinned sha on a side line")
+    _g(r, "checkout", "-q", "main")
+    m1 = _commit(r, "docs/m.txt", "m", "main moves")
+    _g(r, "update-ref", "refs/remotes/origin/main", m1)
+    _g(r, "checkout", "-q", "-b", "br", a)
+    _commit(r, "python/evil_probe.py", "x = 1\n", "branch adds python/")
+    _g(r, "merge", "-q", "--no-ff", "-m", "merge main into branch", "main")
+    out["mbp_without_pin"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"}, root_sha=a0)
+
+    # m06: the pinned sha is in origin/main but HEAD does not descend from it (HEAD branched off BEFORE the pin, and adds python/evil_probe.py).
+    # Step 3 (pin reachable and ancestor of HEAD) fails; step 4 (pin in origin/main -> merge-base(HEAD, origin/main)) must resolve the base.
+    r = fresh("pin_in_main_only")
+    a0 = _commit(r, "docs/a.txt", "a", "A root")
+    a = _commit(r, "docs/pin.txt", "p", "pinned sha")
+    m2 = _commit(r, "docs/m2.txt", "m", "main moves on")
+    _g(r, "update-ref", "refs/remotes/origin/main", m2)
+    _g(r, "checkout", "-q", "-b", "old", a0)
+    _commit(r, "python/evil_probe.py", "x = 1\n", "head adds python/")
+    out["pin_in_main_only"] = dict(root=r, pinned=a, env={}, added={"python/evil_probe.py"})
+
     r = fresh("unresolvable")
     a = _commit(r, "docs/a.txt", "a", "A")
     _g(r, "checkout", "-q", "-b", "br")
@@ -1374,6 +1448,17 @@ def h16_local_merge_base_side():
         env_off = dict(sc["ci_merge"], env={})
         ref, how, py = h7_py_names(env_off)
         check("H16d same merge without CI env: first parent not trusted, falls to the pinned sha (older base errs toward FAIL: base_only.py is blamed)", ref == sc["ci_merge"]["pinned"] and py == {"python/base_only.py"}, f"{ref} via {how}; python/ names {py}")
+        for tag, label in (("stale_event_push", "H16i n01 event name is push (stale env), event head matches 2nd parent"), ("stale_sha", "H16j n02 GITHUB_SHA is another commit (stale env), event head matches 2nd parent")):
+            ref, how, py = h7_py_names(sc[tag])
+            check(f"{label}: not trusted as CI merge, base is not the first parent", "CI pull_request merge" not in how and ref != sc[tag]["base_tip"], f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["ci_merge_pin_not_in_base"])
+        check("H16k n09 proven CI merge whose first parent does not contain the pinned sha: first parent not used", "CI pull_request merge" not in how and ref != sc["ci_merge_pin_not_in_base"]["base_tip"], f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["local_merge_landed"])
+        check("H16l q01 local merge of main into the branch, merge already on origin/main (first parent = branch tip, on origin/main): H7 sees the added python/ file", py == sc["local_merge_landed"]["added"], f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["mbp_without_pin"])
+        check("H16m r02 merge-base of the parents is on origin/main but does not contain the pinned sha: refused, falls to the pinned sha, and H7 sees the added python/ file", ref == sc["mbp_without_pin"]["pinned"] and py == sc["mbp_without_pin"]["added"], f"{ref} via {how}; python/ names {py}")
+        ref, how, py = h7_py_names(sc["pin_in_main_only"])
+        check("H16n m06 HEAD unrelated to the pinned sha, pin is in origin/main: resolved via origin/main (not None)", ref is not None and "origin/main" in how, f"{ref} via {how}; python/ names {py}")
         ref, how, py = h7_py_names(sc["unresolvable"])
         check("H16e genuinely unresolvable base -> (None, reason), which H14c turns into FAIL under GVD_REQUIRE_LIVE=1", ref is None and "not reachable" in how, f"{ref} via {how}")
 

@@ -396,6 +396,10 @@ def g6_early_clear_count_boundary_1_vs_2_points():
     pts, _ = _ray_pts([0.5, 6.0])
     kept, _, _ = _carve_case(pts)
     assert kept == 1, "only 1 of 2 ground points is > 1 m beyond: must NOT clear"
+    # 3 points: exactly 2 of them > 1 m beyond (the 2nd-farthest decides, not the nearest) -> clears
+    pts, _ = _ray_pts([0.2, 5.0, 6.0])
+    kept, cb, gb = _carve_case(pts)
+    assert gb == [cb] * 3 and kept == 0, "3 ground points, 2 of them > 1 m beyond, same bin: clears"
 
 
 def g6_early_clear_distance_boundary_1m():
@@ -486,6 +490,50 @@ def g6_bev_objects_off_by_default_no_flag_run():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def g6_legacy_with_bev_objects_is_not_silently_dropped():
+    """Skeptic nit: --legacy --bev-objects gave no BEV and said nothing. It must warn (or be rejected), and the
+    legacy output itself must stay as it is."""
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        skip_check("g6_legacy_bev", "cv2 not installed")
+        return
+    import contextlib
+    import io
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+    tmp = Path(tempfile.mkdtemp(prefix="rvhid_leg_"))
+    try:
+        clip_dir = TP.build_clip(tmp)
+        base = ["--clip", str(clip_dir), "--start", "2", "--frames", "2", "--stills", "0",
+                "--width", "160", "--height", "90", "--fps", "10"]
+
+        def run(name, extra):
+            err = io.StringIO()
+            rc = 0
+            with contextlib.redirect_stderr(err):
+                try:
+                    P.main(base + ["--out", str(tmp / name)] + extra)
+                except SystemExit as e:
+                    rc = e.code
+            return rc, err.getvalue()
+
+        rc, err_plain = run("legacy", ["--legacy"])
+        assert rc in (0, None) and "bev-objects" not in err_plain, ("plain --legacy unchanged, no warning", rc, err_plain)
+        rc, err_both = run("legacy_bev", ["--legacy", "--bev-objects"])
+        rejected = rc not in (0, None)
+        warned = "warning" in err_both.lower() and "--bev-objects" in err_both and "--legacy" in err_both
+        assert rejected or warned, ("--legacy --bev-objects drops the BEV silently: expected a warning or a rejection",
+                                    rc, err_both)
+        if not rejected:
+            assert not (tmp / "legacy_bev" / "bev").exists()
+            a = sorted((tmp / "legacy" / "frames").glob("*.png"))
+            b = sorted((tmp / "legacy_bev" / "frames").glob("*.png"))
+            assert a and [p.read_bytes() for p in a] == [p.read_bytes() for p in b], "legacy frames unchanged by the warning"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     for fn in (g1_horizon_is_one_15s_constant, g1_world_memory_expiry_pinned_at_15s,
                g2_occluded_car_persists_in_bev_then_expires, g2_live_only_would_leave_a_blank,
@@ -494,7 +542,8 @@ def main() -> int:
                g4_seen_beats_guess, g4_seen_beats_guess_property, g4_cap_evicts_guesses_before_seen, g5_hard_caps,
                g6_early_clear_count_boundary_1_vs_2_points, g6_early_clear_distance_boundary_1m,
                g6_early_clear_needs_same_bearing_bin, g6_early_clear_ignores_ground_in_front,
-               g6_bev_objects_off_by_default_no_flag_run):
+               g6_bev_objects_off_by_default_no_flag_run,
+               g6_legacy_with_bev_objects_is_not_silently_dropped):
         check(fn)
     if FAILS:
         print("test_rv_hidden_bev: FAILED", len(FAILS), FAILS)

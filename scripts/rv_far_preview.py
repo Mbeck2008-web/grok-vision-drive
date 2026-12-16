@@ -103,7 +103,7 @@ class Clip:
         self.smear_cap_px = None  # rv-smear A': --smear-cap-px N, off-ground splats at most N px wide (default off = unchanged)
         self.smear_edge = None  # rv-smear B: --smear-edge shrink, depth-edge points drawn as 1 px dots (default off = unchanged)
         self.smear_ellipse = False  # rv-smear C1: --smear-ellipse, normal-oriented elliptical splats (default off = unchanged)
-        self.smear_softz = False  # rv-smear C2: --smear-softz, soft z-buffer on per-pixel plane depth (default off = unchanged)
+        self.smear_softz = False  # rv-smear C2': --smear-softz (flag name kept from the prereg), nearest-plane-wins colour blend, no rejection (default off = unchanged)
         self.splat_px = None  # rv-splats: --splat-px (far path only): round splats of this minimum diameter instead of dots / rectangles
         clip = self.dir
         self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
@@ -658,7 +658,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
                             **({} if smear_far is None else {"smear": smear_far}),
                             **({} if smear_c is None else {"smear_c": smear_c}))
     elif smear_c is not None:
-        sc = RSC.render_splats_c(d_pts, d_cols, d_foot, chase, labels=d_lab, normals=smear_c[0], ellipse=c_el, softz=c_sz)
+        sc = RSC.render_splats_c(d_pts, d_cols, d_foot, chase, labels=d_lab, normals=smear_c[0], ellipse=c_el, c2prime=c_sz)
     else:
         sc = F.render_splats(d_pts, d_cols, d_foot, chase, labels=d_lab)
     img = sc.rgb.copy()
@@ -737,7 +737,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     if smear_s is not None:
         m["smear"] = {"cap_px": smear_cap, "edge": smear_edge, "smear_s": smear_s}
     if smear_c is not None:
-        m["smear_c"] = {"ellipse": c_el, "softz": c_sz, "normals_ok": int(normal_out[0][1].sum())}
+        m["smear_c"] = {"ellipse": c_el, "c2prime": c_sz, "normals_ok": int(normal_out[0][1].sum())}
     fill_line = ""
     if enh is not None:
         touched = layers["hole"] | layers["memory"] | layers["sky"] | layers["shadow"]
@@ -839,7 +839,7 @@ def parse_args(argv=None):
     ap.add_argument("--smear-ellipse", action="store_true",
                     help="rv-smear C1 (opt-in, default off): square splats clipped to the image of a surface-normal-oriented disk")
     ap.add_argument("--smear-softz", action="store_true",
-                    help="rv-smear C2 (opt-in, default off): soft z-buffer on each splat pixel's tangent-plane depth")
+                    help="rv-smear C2' (opt-in, default off): nearest-plane-wins colour blend, no rejection, on each splat pixel's tangent-plane depth")
     ap.add_argument("--smear-edge", choices=("shrink",), default=None,
                     help="rv-smear B (opt-in, default off): points on a source-grid depth edge (> 20%% range jump) drawn as 1 px dots")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")

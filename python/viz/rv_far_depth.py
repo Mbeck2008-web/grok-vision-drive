@@ -889,8 +889,8 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
     (opaque, round and faded layers) use the adjusted footprints foot_adj (rv_smear.adjust_foot); the gap rectangles get
     (cap_r, cap_mask, dot_mask). Connectivity still reads the unadjusted footprint.
 
-    rv-smear candidate C smear_c (default None = unchanged, rv_smear_c is not even imported): (normals (N, 3), ellipse, softz). The square
-    splats (opaque and faded layers) are drawn by rv_smear_c.render_splats_c (C1 ellipse clip / C2 soft z-buffer); the gap rectangles and
+    rv-smear candidate C smear_c (default None = unchanged, rv_smear_c is not even imported): (normals (N, 3), ellipse, c2prime). The square
+    splats (opaque and faded layers) are drawn by rv_smear_c.render_splats_c (C1 ellipse clip / C2' nearest-plane-wins colour blend, no rejection); the gap rectangles and
     the bridge are untouched. splat_px together with smear_c raises ValueError."""
     pts = np.asarray(pts, np.float64).reshape(-1, 3)
     cols = np.asarray(cols, np.uint8).reshape(-1, 3)
@@ -908,7 +908,7 @@ def render_far(pts: np.ndarray, cols: np.ndarray, foot: np.ndarray, chase: Camer
         c_nrm = np.asarray(smear_c[0], np.float64).reshape(-1, 3)
         if c_nrm.shape[0] != len(pts):
             raise ValueError(f"smear_c normals {c_nrm.shape} / pts {pts.shape} mismatch")
-        c_kw = {"ellipse": bool(smear_c[1]), "softz": bool(smear_c[2])}
+        c_kw = {"ellipse": bool(smear_c[1]), "c2prime": bool(smear_c[2])}
     zc = (pts - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T[:, 2] if len(pts) else np.zeros(0)
     if limit_foot:
         foot = limit_far_foot(np.where(zc > 0.9 * SKY_DOME_M, foot * DOME_FOOT_GAIN, foot), pts, chase)

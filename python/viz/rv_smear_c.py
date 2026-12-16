@@ -1,4 +1,5 @@
-"""rv-smear candidate C (gvd/rv-smear-c, prereg docs/prereg/rv_smear_C_prereg.md, sha256 6d5e9956...). Breaker swarm-4.
+"""rv-smear candidate C (gvd/rv-smear-c, prereg docs/prereg/rv_smear_C_prereg.md, sha256 6d5e9956...; erratum docs/prereg/rv_smear_C_amend.md).
+Breaker swarm-4.
 
 Behind flags, default off. With every flag off nothing here is called and the output is byte-identical to 8a9ba7a.
 
@@ -10,13 +11,14 @@ C1 ellipse: each square splat (render_splats: square of half-side r = floor(size
    ELLIPSE_SCALE = sqrt(2) makes the rho = 1 ellipse circumscribe the square, so a surface facing the camera keeps exactly the baseline
    square; only grazing surfaces lose pixels, and only across the surface (the major axis still spans the square). C1 only removes
    pixels: positions, colours, depths and draw order of what is drawn are untouched. Points without a normal keep the square.
-C2 softz: every splat pixel gets its own depth, the depth of the point's tangent plane along the pixel's ray (offset from the point's
+C2' softz (nearest-plane-wins colour blend, no rejection; renamed from C2 by the erratum): every splat pixel gets its own depth, the depth of the point's tangent plane along the pixel's ray (offset from the point's
    exact sub-pixel projection, so the centre pixel keeps zc exactly), clamped to [zc / 2, 2 zc]. Nearest plane depth wins the pixel
    (exact tie: later index, as #369). Other candidates WITH a normal (source-grid surface points) blend into the colour with weight 1
-   for 0 < dz <= tau, falling linearly to 0 at 2 tau (tau = max(SOFTZ_TAU_ABS_M, SOFTZ_TAU_REL * z_front)); exact-tie losers and
+   for 0 < dz <= tau, falling linearly to 0 at 2 tau (tau = max(C2PRIME_TAU_ABS_M, C2PRIME_TAU_REL * z_front)); exact-tie losers and
    points without a normal (appended memory / fill points: no measured surface) weigh 0, so #369 L5 holds: a camera pixel changes only
    under a strictly nearer point. Weights are normalised (sum 1, each in [0, 1], non-increasing in dz). Coverage (observed) is exactly
-   the baseline's: C2 rejects nothing into a hole. Without any normal C2 is the baseline byte for byte.
+   the baseline's: C2' rejects nothing into a hole (it is NOT the prereg's rejecting z-test). Without any normal C2' is the
+   baseline byte for byte.
 """
 from __future__ import annotations
 
@@ -28,8 +30,8 @@ from python.viz.rv_smear import EDGE_REL
 ELLIPSE_SCALE = float(np.sqrt(2.0))  # rho = 1 ellipse circumscribes the square -> fronto-parallel splats unchanged
 MINOR_MIN_PX = 0.5  # an edge-on disk still keeps a 1 px wide (8-connected) line along its major axis
 NORMAL_EPS = 1e-9  # |t_u x t_v| <= eps * |t_u| |t_v| -> degenerate (collinear / zero tangents) -> no normal
-SOFTZ_TAU_ABS_M = 0.05
-SOFTZ_TAU_REL = 0.02
+C2PRIME_TAU_ABS_M = 0.05
+C2PRIME_TAU_REL = 0.02
 
 
 def grid_normals(pts: np.ndarray, nbr: np.ndarray | None, cam_index: np.ndarray, centres: dict, rel: float = EDGE_REL):
@@ -146,10 +148,16 @@ def plane_depth(c: np.ndarray, n_cam: np.ndarray, uf: np.ndarray, vf: np.ndarray
     return np.where(has, t, zc)
 
 
-def render_splats_c(pts, cols, foot_m, chase, *, labels=None, normals=None, ellipse: bool = False, softz: bool = False,
+def render_splats_c(pts, cols, foot_m, chase, *, labels=None, normals=None, ellipse: bool = False, c2prime: bool = False,
                     max_radius_px: int = _F.RV_FAR_MAX_SPLAT_RADIUS_PX):
-    """rv_far_view.render_splats with C1 (ellipse) and / or C2 (softz). Both off (or no normals) -> the same arrays as render_splats
-    byte for byte (same projection, radius, square, painter's order). normals (N, 3) in the cloud frame, 0 rows = none."""
+    """rv_far_view.render_splats with C1 (ellipse) and / or C2' (c2prime). Both off (or no normals) -> the same arrays as render_splats
+    byte for byte (same projection, radius, square, painter's order). normals (N, 3) in the cloud frame, 0 rows = none.
+
+    MUST TRACK rv_far_view.render_splats: the projection, validity filter, radius, square offsets, bounds and painter's order
+    below are a copy of it (rv_far_view.py is off-limits on this branch, Skeptic N1 / GVD ruling). Drift is guarded by the
+    byte-parity property check_identity / p_identity in scripts/test_rv_smear_c.py: render_splats_c with no flag (or with no
+    usable normal) must equal rv_far_view.render_splats byte for byte on rgb, depth, observed, label, height and point_count.
+    Any change to render_splats must be mirrored here, or that test fails."""
     h, w = int(chase.height), int(chase.width)
     out_rgb = np.empty((h, w, 3), np.uint8)
     out_rgb[:] = np.asarray(_F.UNKNOWN_RGB, np.uint8)
@@ -178,7 +186,7 @@ def render_splats_c(pts, cols, foot_m, chase, *, labels=None, normals=None, elli
         return _F.SplatRender(out_rgb, out_depth, out_obs, out_lab, 0, out_hgt)
     size = chase.fy * foot[idx] / zc
     rad = np.clip(np.floor(size * 0.5 + 0.25), 0, int(max_radius_px)).astype(np.int64)
-    use_n = normals is not None and (ellipse or softz)
+    use_n = normals is not None and (ellipse or c2prime)
     if use_n:
         nrm = np.asarray(normals, np.float64).reshape(-1, 3)
         if nrm.shape[0] != n0:
@@ -203,7 +211,7 @@ def render_splats_c(pts, cols, foot_m, chase, *, labels=None, normals=None, elli
         if use_n and ellipse:
             keep = ellipse_keep(np.broadcast_to(dx[None, :], ys.shape), np.broadcast_to(dy[None, :], ys.shape),
                                 np.full(sel.size, r), e1[sel], rho[sel], has[sel])
-        if use_n and softz:
+        if use_n and c2prime:
             zs = plane_depth(c[sel], n_cam[sel], uf[sel], vf[sel], dx[None, :].astype(np.float64), dy[None, :].astype(np.float64), chase)
         ys_l.append(ys[keep])
         xs_l.append(xs[keep])
@@ -225,13 +233,13 @@ def render_splats_c(pts, cols, foot_m, chase, *, labels=None, normals=None, elli
     if out_lab is not None:
         out_lab[ys, xs] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
     out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
-    if use_n and softz:
+    if use_n and c2prime:
         flat = ys * w + xs
         win = np.empty(h * w, np.int64)  # read only where written below
         win[flat] = src  # last write = the winner
         zf = np.empty(h * w)  # read only where written below
         zf[flat] = zs
-        wt = softz_weights(zs, zf[flat], src, win[flat], good[src])
+        wt = c2prime_weights(zs, zf[flat], src, win[flat], good[src])
         wsum = np.bincount(flat, wt, minlength=h * w)
         acc = np.stack([np.bincount(flat, wt * cc[ci, k].astype(np.float64), minlength=h * w) for k in range(3)], 1)
         seen = out_obs.reshape(-1)
@@ -240,12 +248,12 @@ def render_splats_c(pts, cols, foot_m, chase, *, labels=None, normals=None, elli
     return _F.SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size), out_hgt)
 
 
-def softz_weights(z: np.ndarray, z_front: np.ndarray, src: np.ndarray, winner: np.ndarray, has_n: np.ndarray) -> np.ndarray:
-    """Raw C2 weight of each candidate write: winner 1; dz = z - z_front in (0, tau] -> 1, (tau, 2 tau) -> linear to 0, >= 2 tau -> 0;
+def c2prime_weights(z: np.ndarray, z_front: np.ndarray, src: np.ndarray, winner: np.ndarray, has_n: np.ndarray) -> np.ndarray:
+    """Raw C2' weight of each candidate write: winner 1; dz = z - z_front in (0, tau] -> 1, (tau, 2 tau) -> linear to 0, >= 2 tau -> 0;
     exact ties (dz == 0) that are not the winner -> 0 (#369: the later index keeps the pixel); a loser without a normal -> 0 (#369 L5)."""
     z = np.asarray(z, np.float64)
     zf = np.asarray(z_front, np.float64)
-    tau = np.maximum(SOFTZ_TAU_ABS_M, SOFTZ_TAU_REL * zf)
+    tau = np.maximum(C2PRIME_TAU_ABS_M, C2PRIME_TAU_REL * zf)
     dz = z - zf
     s = np.clip((2.0 * tau - dz) / tau, 0.0, 1.0)
     s = np.where((dz > 0.0) & np.asarray(has_n, bool), s, 0.0)

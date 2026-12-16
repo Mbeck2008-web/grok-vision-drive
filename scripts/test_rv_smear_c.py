@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""rv-smear candidate C invariants (gvd/rv-smear-c, prereg docs/prereg/rv_smear_C_prereg.md sha256 6d5e9956...). Breaker swarm-4.
+"""rv-smear candidate C invariants (gvd/rv-smear-c, prereg docs/prereg/rv_smear_C_prereg.md sha256 6d5e9956...;
+erratum docs/prereg/rv_smear_C_amend.md, C2 renamed C2'). Breaker swarm-4.
 
 Fixed checks always; hypothesis properties when hypothesis is importable (dev-only dep), else skipped visibly.
 C0  flags off: render_far(smear_c=None) / render_tick never call rv_smear_c; preview defaults off; CLI refuses C with --splat-px.
@@ -13,9 +14,9 @@ C3  ellipse_axes: fronto-parallel disk (n along the optical axis, fx == fy) -> r
 C4  ellipse_keep: subset of the square; centre always kept; rho == 1 -> the whole square; major extent max|q.e1| >= r - 1.
 C5  C1 render: observed subset of baseline observed (C1 only removes pixels); depth >= baseline depth on common pixels; every drawn
     colour / label / height comes from a point; point_count unchanged; deterministic; fronto-parallel normals -> byte-identical.
-C6  C2 render: observed == baseline observed (no hole created); no NaN depth; without normals depth / label / height == baseline;
+C6  C2' render: observed == baseline observed (no hole created); no NaN depth; without normals depth / label / height == baseline;
     weights in [0, 1], winner 1, non-increasing in dz, exact-tie losers 0 (#369: later index keeps the pixel), losers without a normal 0.
-C9  #369 L5 through the preview with C on (C1, C2, C1+C2): appended copies (tie / nearer / farther) change a camera pixel only where
+C9  #369 L5 through the preview with C on (C1, C2', C1+C2'): appended copies (tie / nearer / farther) change a camera pixel only where
     strictly nearer; an exact tie keeps the camera colour (tie_case_c).
 C7  render_far(smear_c): splat_px + smear_c -> ValueError; (normals, False, False) and ellipse with no normals == smear_c None.
 C8  preview: gather(normal_out) = grid_normals of the merged cloud; flags-on render_tick (layer1 and far) finite, C1 observed subset of
@@ -96,7 +97,7 @@ def check_identity(seed, n, nan_frac, f32) -> None:
         foot = foot.astype(np.float32)
     base = F.render_splats(pts, cols, foot, CHASE, labels=lab)
     nr = rand_normals(rng, n)
-    for kw in ({}, {"normals": nr}, {"ellipse": True}, {"softz": True}, {"ellipse": True, "softz": True},
+    for kw in ({}, {"normals": nr}, {"ellipse": True}, {"c2prime": True}, {"ellipse": True, "c2prime": True},
                {"normals": np.zeros((n, 3)), "ellipse": True}, {"normals": np.full((n, 3), np.nan), "ellipse": True}):
         got = RSC.render_splats_c(pts, cols, foot, CHASE, labels=lab, **kw)
         assert same_render(got, base), ("C1 identity broken", sorted(kw), seed, n)
@@ -262,40 +263,40 @@ def check_render_c(seed, n, nan_frac, zero_frac) -> None:
     # unchanged pixels: where C1 and the baseline drew the same depth, the drawn point is the same up to an exact depth tie
     fr = RSC.render_splats_c(pts, cols, foot, CHASE, labels=lab, normals=fronto(n), ellipse=True)
     assert same_render(fr, base), "fronto-parallel normals must leave the render unchanged"
-    s = RSC.render_splats_c(pts, cols, foot, CHASE, labels=lab, normals=nr, softz=True)
-    assert np.array_equal(s.observed, base.observed), "C2 changed coverage"
+    s = RSC.render_splats_c(pts, cols, foot, CHASE, labels=lab, normals=nr, c2prime=True)
+    assert np.array_equal(s.observed, base.observed), "C2' changed coverage"
     assert np.isfinite(s.depth_m).all() and s.point_count == base.point_count
-    s0 = RSC.render_splats_c(pts, cols, foot, CHASE, labels=lab, normals=np.zeros((n, 3)), softz=True)
-    assert same_render(s0, base), "C2 without normals must be the baseline"
-    es = RSC.render_splats_c(pts, cols, foot, CHASE, labels=lab, normals=nr, ellipse=True, softz=True)
+    s0 = RSC.render_splats_c(pts, cols, foot, CHASE, labels=lab, normals=np.zeros((n, 3)), c2prime=True)
+    assert same_render(s0, base), "C2' without normals must be the baseline"
+    es = RSC.render_splats_c(pts, cols, foot, CHASE, labels=lab, normals=nr, ellipse=True, c2prime=True)
     assert not (es.observed & ~base.observed).any() and np.isfinite(es.depth_m).all()
 
 
-def check_softz_weights(seed) -> None:
+def check_c2prime_weights(seed) -> None:
     rng = np.random.default_rng(seed)
     zf = rng.uniform(0.1, 3000, 400)
     dz = rng.choice([0.0, 1e-6, 0.01, 0.05, 0.3, 5.0, 100.0], 400) * rng.uniform(0, 2, 400)
     src = rng.integers(0, 5, 400)
     win = np.where(dz == 0, rng.integers(0, 5, 400), 99)
     hn = rng.random(400) < 0.8
-    wt = RSC.softz_weights(zf + dz, zf, src, win, hn)
+    wt = RSC.c2prime_weights(zf + dz, zf, src, win, hn)
     assert np.all(wt[(src != win) & ~hn] == 0.0), "#369 L5: a loser without a normal must weigh 0"
-    wt = RSC.softz_weights(zf + dz, zf, src, win, np.ones(400, bool))
+    wt = RSC.c2prime_weights(zf + dz, zf, src, win, np.ones(400, bool))
     assert np.all((wt >= 0) & (wt <= 1)) and np.isfinite(wt).all()
     assert np.all(wt[src == win] == 1.0), "winner weight must be 1"
     tie_loser = (dz == 0) & (src != win)
     assert np.all(wt[tie_loser] == 0.0), "#369: an exact-tie loser must weigh 0"
-    tau = np.maximum(RSC.SOFTZ_TAU_ABS_M, RSC.SOFTZ_TAU_REL * zf)
+    tau = np.maximum(RSC.C2PRIME_TAU_ABS_M, RSC.C2PRIME_TAU_REL * zf)
     lose = src != win
     assert np.all(wt[lose & (dz > 0) & (dz <= tau)] == 1.0) and np.all(wt[lose & (dz >= 2 * tau)] == 0.0)
     # monotone: for one front depth, weight non-increasing in dz
     zf1 = float(zf[0])
     dzs = np.sort(rng.uniform(1e-9, 4 * max(0.05, 0.02 * zf1), 200))
-    w1 = RSC.softz_weights(zf1 + dzs, np.full(200, zf1), np.zeros(200, int), np.ones(200, int), np.ones(200, bool))
-    assert np.all(np.diff(w1) <= 1e-12), "C2 weight not monotone in depth"
+    w1 = RSC.c2prime_weights(zf1 + dzs, np.full(200, zf1), np.zeros(200, int), np.ones(200, int), np.ones(200, bool))
+    assert np.all(np.diff(w1) <= 1e-12), "C2' weight not monotone in depth"
 
 
-def check_softz_pixel() -> None:
+def check_c2prime_pixel() -> None:
     """Hand case: 3 coincident fronto splats (same pixel, 1 px): front A at 10 m, B 0.1 m behind (inside tau = 0.2 m), C 0.3 m behind
     (weight (0.4 - 0.3) / 0.2 = 0.5) -> colour (A + B + 0.5 C) / 2.5; a 4th exact tie earlier than A weighs 0."""
     cam = CHASE
@@ -306,7 +307,7 @@ def check_softz_pixel() -> None:
     cols = np.array([[200, 0, 0], [0, 0, 250], [0, 100, 0], [0, 0, 50]], np.uint8)
     foot = np.full(4, 1e-4)
     nrm = fronto(4)
-    s = RSC.render_splats_c(pts, cols, foot, cam, normals=nrm, softz=True)
+    s = RSC.render_splats_c(pts, cols, foot, cam, normals=nrm, c2prime=True)
     v, u = int(np.floor(cam.cy)), int(np.floor(cam.cx))
     assert s.observed[v, u]
     tau = max(0.05, 0.02 * 10.0)
@@ -412,7 +413,7 @@ def check_preview() -> None:
                 c.smear_ellipse, c.smear_softz = el, sz
                 img, m = P.render_tick(c, 5, chase, None, "all", road, "green", 10.0, enh=None)
                 assert img.shape == off[0].shape and img.dtype == np.uint8
-                assert m["smear_c"]["ellipse"] is el and m["smear_c"]["softz"] is sz
+                assert m["smear_c"]["ellipse"] is el and m["smear_c"]["c2prime"] is sz
         for argv in (["--far-at-cap", "--splat-px", "4", "--smear-ellipse"], ["--far-at-cap", "--splat-px", "4", "--smear-softz"]):
             o = tmp / "o.mp4"
             try:
@@ -478,7 +479,7 @@ def tie_case_c(seed, frac, delta, el, sz, strict=True):
     drawn = got["r"]
     no: list = []
     cl, _ = P.gather(clip, 7, "all", P.road_classes(clip.sem), normal_out=no)
-    cam_only = real_c(cl.pts, cl.cols, cl.foot, chase, normals=no[0][0], ellipse=el, softz=sz)
+    cam_only = real_c(cl.pts, cl.cols, cl.foot, chase, normals=no[0][0], ellipse=el, c2prime=sz)
     seen = cam_only.observed
     changed = seen & np.any(drawn.rgb != cam_only.rgb, axis=-1)
     bad_near = int((changed & ~(drawn.depth_m < cam_only.depth_m)).sum())
@@ -715,7 +716,7 @@ def check_plane_depth_vs_ref(seed) -> None:
             assert abs(got[i, k] - ref) <= 1e-9 * max(1.0, abs(ref)), ("plane depth != reference", seed, i, k, got[i, k], ref)
 
 
-def check_softz_render_depth() -> None:
+def check_c2prime_render_depth() -> None:
     """One tilted splat alone: every drawn pixel's depth is the reference plane depth at that pixel's offset."""
     cam = CHASE
     R = cam.rotation_matrix()
@@ -725,19 +726,19 @@ def check_softz_render_depth() -> None:
         c = np.array([0.7, -0.4, 12.0])
         p = np.asarray(cam.pos, np.float64) + R.T @ c
         s = RSC.render_splats_c(p[None, :], np.array([[1, 2, 3]], np.uint8), np.array([3.0]), cam, normals=(R.T @ n_cam)[None, :],
-                                softz=True)
+                                c2prime=True)
         uf, vf = cam.cx + cam.fx * c[0] / c[2], cam.cy - cam.fy * c[1] / c[2]
         u0, v0 = int(np.floor(uf)), int(np.floor(vf))
         ys, xs = np.nonzero(s.observed)
         assert ys.size >= 9
         for y_, x_ in zip(ys, xs):
             ref = ref_plane(c, n_cam, uf, vf, x_ - u0, y_ - v0, cam)
-            assert abs(float(s.depth_m[y_, x_]) - ref) <= 1e-5 * ref, ("softz pixel depth", tilt, az, y_ - v0, x_ - u0, s.depth_m[y_, x_], ref)
+            assert abs(float(s.depth_m[y_, x_]) - ref) <= 1e-5 * ref, ("C2' pixel depth", tilt, az, y_ - v0, x_ - u0, s.depth_m[y_, x_], ref)
 
 
-def check_softz_tau_literal() -> None:
+def check_c2prime_tau_literal() -> None:
     """At 1 m tau = max(0.05, 0.02) = 0.05 m: a candidate 0.075 m behind weighs (0.1 - 0.075) / 0.05 = 0.5; 0.1 m behind weighs 0."""
-    w = RSC.softz_weights(np.array([1.075, 1.1, 1.04]), np.ones(3), np.array([0, 1, 2]), np.full(3, 9), np.ones(3, bool))
+    w = RSC.c2prime_weights(np.array([1.075, 1.1, 1.04]), np.ones(3), np.array([0, 1, 2]), np.full(3, 9), np.ones(3, bool))
     assert np.allclose(w, [0.5, 0.0, 1.0]), w
 
 
@@ -754,10 +755,10 @@ def check_normals_filter() -> None:
     foot = np.full(m, 3.0)
     up = np.tile([[0.0, 0.0, 1.0]], (m, 1))
     base = F.render_splats(pts, cols, foot, cam)
-    live = RSC.render_splats_c(pts, cols, foot, cam, normals=up * 0.9, ellipse=True, softz=True)
+    live = RSC.render_splats_c(pts, cols, foot, cam, normals=up * 0.9, ellipse=True, c2prime=True)
     assert not same_render(live, base), "fixture: a usable grazing normal must change the render"
     for bad in (up * 0.5, up * 0.3, up * 0.0, np.where(np.arange(3) == 0, np.nan, 0.97 * up), np.where(np.arange(3) == 1, np.inf, up)):
-        for kw in ({"ellipse": True}, {"softz": True}, {"ellipse": True, "softz": True}):
+        for kw in ({"ellipse": True}, {"c2prime": True}, {"ellipse": True, "c2prime": True}):
             assert same_render(RSC.render_splats_c(pts, cols, foot, cam, normals=bad, **kw), base), ("unusable normal used", kw)
 
 
@@ -784,7 +785,7 @@ def check_identity_edges() -> None:
     bad_n[1::3] *= 0.3
     bad_n[2::3, 0] = np.nan
     base = F.render_splats(pts, cols, foot, cam)
-    for kw in ({}, {"normals": bad_n, "ellipse": True}, {"normals": bad_n, "softz": True}, {"normals": bad_n, "ellipse": True, "softz": True}):
+    for kw in ({}, {"normals": bad_n, "ellipse": True}, {"normals": bad_n, "c2prime": True}, {"normals": bad_n, "ellipse": True, "c2prime": True}):
         assert same_render(RSC.render_splats_c(pts, cols, foot, cam, **kw), base), ("edge identity", sorted(kw))
     zc = (pts - np.asarray(cam.pos)[None, :]) @ R.T
     for f in ("near_m", "far_m"):
@@ -801,7 +802,7 @@ def main() -> None:
         check_normals_plane(s, [1, 2, 5, 9, 12, 3][s], [1, 7, 5, 3, 12, 9][s], [0, 30, 60, 80, 45, 10][s], 40.0 * s, 5.0 + s, [0, .2][s % 2])
         check_render_c(s, [0, 1, 7, 300, 2000, 50][s], [0.0, 0.1][s % 2], [0.0, 0.3, 1.0][s % 3])
         check_render_far_c(s, [1, 7, 300, 50, 2, 120][s])
-        check_softz_weights(s)
+        check_c2prime_weights(s)
         check_ellipse_keep(s, [0, 1, 2, 5, 8, 3][s], s * 0.7, [1.0, 0.0, 0.3, 0.05, 0.9, 1.0][s])
         for mode in ("same", "nan", "huge", "rand"):
             check_normals_fuzz(s, [1, 1, 2, 12, 30, 5][s], [1, 9, 1, 12, 30, 6][s], mode)
@@ -809,8 +810,8 @@ def main() -> None:
     check_normals_boundaries()
     check_axes_literal()
     check_keep_literal()
-    check_softz_tau_literal()
-    check_softz_render_depth()
+    check_c2prime_tau_literal()
+    check_c2prime_render_depth()
     check_identity_edges()
     check_normals_filter()
     for s in range(8):
@@ -821,7 +822,7 @@ def main() -> None:
                           ["x", "y", "r"][s % 3], [0.0, 30.0, 60.0, 85.0, 10.0, 45.0, 75.0, 89.0][s])
         check_keep_vs_ref([0, 1, 2, 3, 5, 8, 4, 6][s], s * 0.83, [0.0, 0.1, 0.33, 0.5, 0.7, 0.9, 1.0, 0.05][s])
         check_plane_depth_vs_ref(s)
-    check_softz_pixel()
+    check_c2prime_pixel()
     check_grazing_trim()
     print("fixed C cases OK")
     check_preview()
@@ -870,7 +871,7 @@ def main() -> None:
     @PS
     @given(seed=seeds)
     def p_weights(seed):
-        check_softz_weights(seed)
+        check_c2prime_weights(seed)
 
     @settings(max_examples=20, deadline=None, derandomize=True, suppress_health_check=list(HealthCheck))
     @given(seed=seeds, n=st.sampled_from([1, 5, 60, 300]))

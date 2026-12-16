@@ -62,3 +62,11 @@ The original prereg (docs/rv_diffuse_hook_prereg.md, 0bd1f8c) is not edited. Thi
 - RSS watchdog kill with the effective cap at or above 6656 MB: rss = UNMET AC (the tree passed a cap above the bar); p50 = NOT JUDGED and overhead = NOT JUDGED (not measured). This replaces "UNMET AC on all three bars".
 - Self-deadline and outer timeout: UNMET AC on all three bars, as before. Exception: NOT JUDGED, as before.
 - The H8' result on eab695b (p50 UNMET AC, rss PASS, overhead PASS) is a completed run with numbers; none of these rules applies to it, and it is not re-measured.
+
+## Amendment 8 (2026-12-16, H8' latency: hole crops instead of the full frame) — written before the H8' re-measure on the fix head
+- GVD ruling 2026-12-16 9:45 AM CST: the 10 s bar is NOT amended. The eab695b H8' result (p50 12.534 s) stays on record as UNMET AC.
+- Approach: the hook runs the smoother only on crops that contain true holes (tri == UNKNOWN and not locked), instead of the full 960x540 frame. Each crop is the bounding box of a group of holes plus a context margin; the smoothed hole pixels are pasted back into a copy of the raw frame. Locked px are composited back from the raw frame exactly as before (apply_lock), so they stay bit-exact.
+- Unchanged: weights, checkpoint, steps, seed, strict mode, the fallback detection (return_status / status / counter), the guard, the failure rule (any crop that falls back fails the frame: raw frame, one log line, disabled), the time budget, flag off byte-identity.
+- Bars unchanged: p50 <= 10 s, peak RSS <= 6 GB, overhead excl. smooth <= 100 ms; same synthetic frame, CPU, nice 10, <= 6 threads, 1 warm-up + 5, load recorded; bounded script and MemAvailable refusal rule unchanged.
+- Known limit: the crop output is not required to equal the full-frame output inside holes (diffusion depends on context). It must equal it on locked px, cover every hole, and handle crop edges.
+- If the hole-crop path cannot get p50 to <= 10 s, the numbers are reported and #366 parks, per the ruling.

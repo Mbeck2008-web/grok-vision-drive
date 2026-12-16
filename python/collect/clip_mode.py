@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from python.collect import long_route as _lr
+from python.collect import scenario_gen as _sg
 from python.collect.auto_mode import hour_to_beamng_tod
 from python.collect.spawn_mix import CITY, HIGHWAY, SPEED, classify_roads, load_nav_roads, spawn_roads_path
 from python.sensors.tech import TECH_GFX
@@ -415,6 +416,70 @@ def plan_clip(
         traffic_ahead_m=CUT_IN_AHEAD_M if case == "cut_in" else None,
         notes=notes,
     )
+
+
+SCENARIO_TAG = "scenario_gen"
+SCENARIO_FILE = "scenario.json"
+SCENARIO_REGISTRY_FILE = "scenario_registry.json"
+SCENARIO_COVERAGE_FILE = "scenario_coverage.json"
+
+
+def scenario_clip_plan(scenario: Mapping[str, Any], index: int, seed: int) -> ClipPlan:
+    """The ``ClipPlan`` for a generated scenario (opt-in ``--scenario-gen``; ``plan_clip`` is not used).
+
+    Only what ``collect_scene_lanes.py`` already has flags for reaches it: map, spawn seed and kind, traffic count,
+    weather, time of day, clip length, the ego speed clamp, and (cut-in) ``--traffic-ahead-m``. The actor
+    maneuvers and the ego route kind stay in ``scenario.json``; nothing executes them yet (unproven live).
+    ``edge_case`` is the family name, so a cut-in clip is read by the same cut-in observer as the edge case.
+    """
+    fam = str(scenario["family"])
+    lo, hi = _sg.ego_speed(scenario)
+    h = _sg.scenario_hash(scenario)
+    return ClipPlan(
+        index=int(index),
+        seed=int(seed),
+        edge_case=fam,
+        map=str(scenario["map"]),
+        traffic=int(scenario["traffic"]),
+        weather=str(scenario["weather"]),
+        time_of_day_h=float(scenario["tod_h"]),
+        duration_s=float(scenario["duration_s"]),
+        spawn_seed=int(scenario["spawn_seed"]),
+        spawn_kind=scenario["spawn_kind"],
+        min_paint_cov=None,
+        traffic_ahead_m=float(scenario["actors"][0]["s0_m"]) if fam == "cut_in" else None,
+        notes=[f"scenario {h}"],
+        speed_min=float(lo),
+        speed_max=float(hi),
+        tags=[SCENARIO_TAG, fam],
+    )
+
+
+def write_scenario(clip: Path | str, scenario: Mapping[str, Any], *, seed: int, index: int) -> Path:
+    """``scenario.json`` beside the recording (created once; an existing file is never replaced)."""
+    path = Path(clip) / SCENARIO_FILE
+    with open(path, "x", encoding="utf-8") as fh:
+        fh.write(json.dumps(_sg.scenario_doc(scenario, seed=seed, index=index), indent=2) + "\n")
+    return path
+
+
+def write_scenario_coverage(
+    session: Path | str, registry: "_sg.Registry", maps: Iterable[str], max_traffic: int = _sg.TRAFFIC_MAX
+) -> Path:
+    """``scenario_coverage.json`` in the session folder: the cumulative coverage table at this moment."""
+    path = Path(session) / SCENARIO_COVERAGE_FILE
+    tmp = path.with_suffix(".json.tmp")
+    payload = {
+        "kind": "gvd_scenario_coverage",
+        "schema": _sg.SCHEMA,
+        "accepted": registry.accepted,
+        "rejected_duplicates": registry.rejected,
+        "coverage": {f: dict(sorted(b.items())) for f, b in sorted(registry.coverage.items())},
+        "report": registry.report(tuple(maps), max_traffic),
+    }
+    tmp.write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
 
 
 def clip_argv(
@@ -846,6 +911,8 @@ def run_clips(
     long_max_s: float = DEFAULT_LONG_CLIP_MAX_S,
     long_highway_frac: float = DEFAULT_LONG_HIGHWAY_FRAC,
     session_id: str | None = None,
+    scenario_gen: "_sg.ScenarioGenerator | None" = None,
+    scenario_registry: "_sg.Registry | None" = None,
 ) -> Path:
     """Record ``clips`` clips into a new session folder. ``runner(argv)`` runs the collector.
 
@@ -856,8 +923,20 @@ def run_clips(
     ``stop_file``: checked before each clip. When it exists the batch ends with
     ``stop_reason=stop_file``; a clip already recording finishes and is tagged
     first. The file is never deleted here (remove it to resume).
+
+    ``scenario_gen`` (opt-in, default off): plan every clip from the scenario generator instead of ``plan_clip``.
+    Each clip gets ``scenario.json``; the dedupe registry (``<root>/scenario_registry.json``, or
+    ``scenario_registry``) is updated and saved after every clip, and ``scenario_coverage.json`` is written to the
+    session. Not combined with long clips. With ``scenario_gen=None`` nothing here changes.
     """
     maps = tuple(maps)
+    if scenario_gen is not None:
+        if int(long_clips) > 0:
+            raise ValueError("scenario_gen cannot be combined with long clips")
+        if scenario_registry is None:
+            scenario_registry = _sg.Registry.load(Path(root) / SCENARIO_REGISTRY_FILE)
+        if scenario_registry.path is None:
+            scenario_registry.path = Path(root) / SCENARIO_REGISTRY_FILE
     cases = tuple(edge_cases or EDGE_CASES)
     session = new_session_dir(root, session_id)
     results: list[dict[str, Any]] = []
@@ -894,6 +973,14 @@ def run_clips(
             "long_route_totals": route_totals(route_measures),
             "results": results,
         }
+        if scenario_gen is not None:
+            payload["scenario_gen"] = {
+                "seed": scenario_gen.seed,
+                "families": list(scenario_gen.families),
+                "skipped_families": list(scenario_gen.skipped_families),
+                "max_traffic": scenario_gen.max_traffic,
+                "registry": str(scenario_registry.path),
+            }
         if stop_reason:
             payload["stop_reason"] = stop_reason
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -917,7 +1004,17 @@ def run_clips(
             log(f"session stop reason={stop_reason} ({stop_file}); {index} clip(s) recorded")
             _save()
             break
-        plan = plan_clip(index, seed, maps, max_traffic, min_s=min_s, max_s=max_s, edge_cases=cases)
+        if scenario_gen is not None:
+            scenario = scenario_gen.next(index, scenario_registry)
+            problems = _sg.validate(scenario, maps=scenario_gen.maps, max_traffic=scenario_gen.max_traffic, geometry=True)
+            if problems:  # validate before planning: an invalid scenario never reaches the registry, a clip folder or the collector
+                raise ValueError(f"scenario for clip {index} is invalid: {problems}")
+            scenario_registry.add(scenario)
+            scenario_registry.save()
+            plan = scenario_clip_plan(scenario, index, scenario_gen.seed)
+        else:
+            scenario = None
+            plan = plan_clip(index, seed, maps, max_traffic, min_s=min_s, max_s=max_s, edge_cases=cases)
         if index in long_at:
             plan = apply_long_highway(
                 plan, min_s=long_min_s, max_s=long_max_s, maps=maps,
@@ -926,6 +1023,9 @@ def run_clips(
             # apply_long_highway always returns a long plan (it raises on an empty pool): planned, not yet delivered.
             long_planned[plan.long_route] += 1
         clip = new_clip_dir(session, plan)
+        if scenario is not None:
+            write_scenario(clip, scenario, seed=scenario_gen.seed, index=index)
+            write_scenario_coverage(session, scenario_registry, scenario_gen.maps, scenario_gen.max_traffic)
         route = plan_route(plan)
         route_file = write_route_plan(session, clip, route) if route is not None else None
         argv = clip_argv(plan, clip, chase=chase, extra=extra, route_plan=route_file)
@@ -939,8 +1039,13 @@ def run_clips(
             code = 99
         qc = quality_check(clip, plan, exit_code=code)
         info: dict[str, Any] = {"collector_exit": code, "argv": argv, "started_wall": started}
+        if scenario is not None:
+            info["scenario"] = {"hash": _sg.scenario_hash(scenario), "family": scenario["family"],
+                                "bucket": _sg.bucket_of(scenario), "file": SCENARIO_FILE}
         entry: dict[str, Any] = {"dir": clip.name, "edge_case": plan.edge_case, "map": plan.map,
                                  "quality": qc["quality"], "exit": code}
+        if scenario is not None:
+            entry["scenario_hash"] = info["scenario"]["hash"]
         if route is not None:
             measure = measure_clip(clip, route)
             info["route_measure"] = measure

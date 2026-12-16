@@ -1,0 +1,34 @@
+{
+ "beamngpy_version": "1.36",
+ "generated_from": "/home/box/.local/lib/python3.13/site-packages/beamngpy",
+ "signatures": {
+  "AIApi.set_line": {
+   "signature": "(self, line: 'List[Dict[str, Float3 | float]]', cling: 'bool' = True) -> 'None'",
+   "source": "api/vehicle/ai.py:155"
+  },
+  "AIApi.set_mode": {
+   "signature": "(self, mode: 'str') -> 'None'",
+   "source": "api/vehicle/ai.py:20"
+  },
+  "AIApi.set_script": {
+   "signature": "(self, script: 'List[Dict[str, float]]', cling: 'bool' = True) -> 'None'",
+   "source": "api/vehicle/ai.py:173"
+  },
+  "AIApi.set_speed": {
+   "signature": "(self, speed: 'float', mode: 'str' = 'limit') -> 'None'",
+   "source": "api/vehicle/ai.py:45"
+  },
+  "ControlApi.step": {
+   "signature": "(self, count: 'int', wait: 'bool' = True) -> 'None'",
+   "source": "api/beamng/control.py:19"
+  },
+  "Vehicle.queue_lua_command": {
+   "signature": "(self, chunk: 'str', response: 'bool' = False) -> 'StrDict'",
+   "source": "vehicle/vehicle.py:449"
+  },
+  "VehiclesApi.spawn": {
+   "signature": "(self, vehicle: 'Vehicle', pos: 'Float3', rot_quat: 'Quat' = (0, 0, 0, 1), safe_spawn: 'bool' = True, cling: 'bool | None' = None, connect: 'bool' = True) -> 'bool'",
+   "source": "api/beamng/vehicles.py:31"
+  }
+ }
+}

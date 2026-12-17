@@ -673,6 +673,11 @@ def build_parser() -> argparse.ArgumentParser:
         "lane weights or held-out eval vs Hough exist yet (scripts/eval_learned_lanes.py).",
     )
     ap.add_argument(
+        "--canonical-warp",
+        action="store_true",
+        help="Opt-in fixed per-camera canonical pose warp across all 8 cameras (default OFF).",
+    )
+    ap.add_argument(
         "--scene-onnx",
         default="",
         help="Scene-net ONNX path. Empty uses models/e2e_scene.onnx.",
@@ -1487,7 +1492,11 @@ def main(clock=None) -> None:
 
             # Loaded detector / lanes / planner / E2E shadow run every tick, engaged or not.
             # The stitch is this grab only: eight cameras, one timestamp.
-            rig_view = stitch_frames(bundle_tick_frames(bundle))
+            rig_view = (
+                stitch_frames(bundle_tick_frames(bundle), canonical_warp=True)
+                if bool(getattr(args, "canonical_warp", False))
+                else stitch_frames(bundle_tick_frames(bundle))
+            )
             pout = perc.tick(
                 main,
                 stitch_bgr=rig_view.bgr,
@@ -1654,7 +1663,10 @@ def main(clock=None) -> None:
                     # Hold-last strip and the 8 ages (python.sensors.live_hold).
                     frames, tick_ages = bundle_ages(bundle)
                 t_compose = time.perf_counter()
-                strip = compose_strip(frames if isinstance(frames, dict) else None)
+                strip = compose_strip(
+                    frames if isinstance(frames, dict) else None,
+                    canonical_warp=bool(getattr(args, "canonical_warp", False)),
+                )
                 compose_ms = (time.perf_counter() - t_compose) * 1000.0
                 was_hold = scene_guard.hold is not None
                 route_vec = None

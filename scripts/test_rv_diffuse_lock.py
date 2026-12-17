@@ -107,6 +107,9 @@ def l2_runner_path():
         nh = rep_c.get("frames_no_hole") or {}
         check("L2 frames without {0,2} px are counted and named in report.json (not silently skipped); V5 frames = the rest",
               nh.get("count") == 3 and sorted(nh.get("names", [])) == sorted(frames) and nh.get("v5_frames") == 0, str(nh))
+        if nh.get("v5_frames") == 0:  # Skeptic 1f5fea0 nit 3: say it out loud instead of silently checking nothing
+            check("L2 V5 over 0 frames: every L2 frame has no {0,2} px, so V5 is not computed here (V5 on the default config: test_rv_diffuse_crop_r4.py R5)", True,
+                  f"v5_frames 0, no-hole frames named: {sorted(nh.get('names', []))}")
         for name, (tag, d) in frames.items():
             z = np.load(out / f"{name}.npz", allow_pickle=False)
             L = d["valid"] == 1

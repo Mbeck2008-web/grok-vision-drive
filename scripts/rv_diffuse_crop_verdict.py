@@ -74,10 +74,14 @@ def verdicts(Q, expected_n: int = 80) -> dict:
              + ("" if nfr == expected_n else f" [frames {nfr} != expected {expected_n}: NOT JUDGED]"))
     gc = _gate_text(("b1", "f"), gates)
     d = HM.hole_psnr_delta(frames)
-    res["C2"] = "NOT JUDGED" if gc else ("PASS" if d["delta_db"] >= -0.2 else "MISS")
     no_hole = sum(1 for fr in frames if not fr["hole"].any())
-    L.append(f"C2 hole PSNR delta (layers 0,2 only) crop - full = {d['delta_db']:.4f} dB over {d['n']} frames ({no_hole} frames without {{0,2}} px skipped), worst frame "
-             f"{d['min_delta_db']:.4f} dB (bar >= -0.2 dB): {res['C2']}" + (f" -- fallback rule: the reference or the crop run was not model output: {gc}" if gc else ""))
+    if d["delta_db"] is None:  # no frame has {0,2} px: nothing to compare (Skeptic 1f5fea0 nit 4)
+        res["C2"] = "NOT JUDGED"
+        L.append(f"C2 hole PSNR delta (layers 0,2 only): NOT JUDGED -- no frame has {{0,2}} px ({no_hole} frames without {{0,2}} px, {nfr} frames read)")
+    else:
+        res["C2"] = "NOT JUDGED" if gc else ("PASS" if d["delta_db"] >= -0.2 else "MISS")
+        L.append(f"C2 hole PSNR delta (layers 0,2 only) crop - full = {d['delta_db']:.4f} dB over {d['n']} frames ({no_hole} frames without {{0,2}} px skipped), worst frame "
+                 f"{d['min_delta_db']:.4f} dB (bar >= -0.2 dB): {res['C2']}" + (f" -- fallback rule: the reference or the crop run was not model output: {gc}" if gc else ""))
     l5 = rep["b1"].get("layer5") or {}
     L.append(f"layer 5 left at rv outside every crop (b1, report only; intended scope cut, GVD 11:28 AM CT): {l5.get('outside_crops_px')} of {l5.get('px')} px = {l5.get('outside_crops_frac')}")
     nh = (rep["b1"].get("frames_no_hole") or {})

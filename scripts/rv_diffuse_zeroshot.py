@@ -98,6 +98,8 @@ TIMEOUT_DEFAULT = "default"  # sentinel: do not pass timeout_s, the smoother kee
 def parse_timeout(v):
     """--timeout-s: 'default' -> sentinel (unchanged behaviour), 'none' -> None (no timeout, slow CPU frames are measured not replaced), else seconds > 0."""
     if v is None or isinstance(v, (int, float)):
+        if v is not None and float(v) <= 0:
+            raise ValueError("--timeout-s must be 'default', 'none' or seconds > 0")
         return None if v is None else float(v)
     t = str(v).strip().lower()
     if t == TIMEOUT_DEFAULT:

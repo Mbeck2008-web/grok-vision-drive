@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import multiprocessing
+import os
 import shutil
 import sys
 import tempfile
@@ -343,11 +345,100 @@ def _exact_b(clip_name: str, tick: int) -> float:
     import rv_review_sheet as S
 
     tmp = Path(tempfile.mkdtemp(prefix="rvfd_exactb_"))
+    orig_cover = S._cover
+    cover_mod = _CoverOnlySplats(None)
+
+    def cover(F, pts, foot, chase, chunk: int = 250_000):
+        # raw-cover pass: observed mask only (identical mask, see _CoverOnlySplats)
+        cover_mod._F = F
+        return orig_cover(cover_mod, pts, foot, chase, chunk)
+
     try:
+        S._cover = cover
         m = S.measure_tick(S._load_head(ROOT), clip_name, tick, tmp)
         return float(m["result"].counts()["pct"]["B"])
     finally:
+        S._cover = orig_cover
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+class _ObservedOnly:
+    """Just the observed mask of a splat render (all _cover reads)."""
+
+    __slots__ = ("observed",)
+
+    def __init__(self, observed: np.ndarray) -> None:
+        self.observed = observed
+
+
+class _CoverOnlySplats:
+    """Stand-in for rv_far_view inside rv_review_sheet._cover: render_splats computes only observed.
+
+    Same projection, near/far test, centre-pixel test, radius and per-pixel offsets as render_splats; the painter's
+    order (lexsort) and the colour / depth / label / height writes only decide which splat wins a pixel, never whether a
+    pixel is covered. So observed is identical (checked bit for bit per call on clip015), ~3x cheaper. Every other
+    attribute falls through to the real module."""
+
+    def __init__(self, F) -> None:
+        self._F = F
+
+    def __getattr__(self, name: str):
+        return getattr(self._F, name)
+
+    def render_splats(self, pts, cols, foot_m, chase, *, labels=None, max_radius_px=None):
+        F = self._F
+        h, w = int(chase.height), int(chase.width)
+        obs = np.zeros((h, w), bool)
+        p = np.asarray(pts, np.float64).reshape(-1, 3)
+        if p.shape[0] == 0:
+            return _ObservedOnly(obs)
+        c = (p - np.asarray(chase.pos, np.float64)[None, :]) @ chase.rotation_matrix().T
+        zc = c[:, 2]
+        foot = np.asarray(foot_m, np.float64).reshape(-1)
+        with np.errstate(invalid="ignore"):
+            ok = np.all(np.isfinite(c), axis=1) & np.isfinite(foot) & (zc > chase.near_m) & (zc <= chase.far_m)
+        idx = np.nonzero(ok)[0]
+        if idx.size == 0:
+            return _ObservedOnly(obs)
+        c = c[idx]
+        zc = c[:, 2]
+        u = np.floor(chase.cx + chase.fx * c[:, 0] / zc).astype(np.int64)
+        v = np.floor(chase.cy - chase.fy * c[:, 1] / zc).astype(np.int64)
+        inside = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+        idx, u, v, zc = idx[inside], u[inside], v[inside], zc[inside]
+        if idx.size == 0:
+            return _ObservedOnly(obs)
+        size = chase.fy * foot[idx] / zc
+        rmax = int(F.RV_FAR_MAX_SPLAT_RADIUS_PX if max_radius_px is None else max_radius_px)
+        rad = np.clip(np.floor(size * 0.5 + 0.25), 0, rmax).astype(np.int64)
+        for r in np.unique(rad):
+            sel = np.nonzero(rad == r)[0]
+            ur, vr = u[sel], v[sel]
+            for dy in range(-int(r), int(r) + 1):
+                yy = vr + dy
+                oky = (yy >= 0) & (yy < h)
+                for dx in range(-int(r), int(r) + 1):
+                    xx = ur + dx
+                    k = oky & (xx >= 0) & (xx < w)
+                    obs[yy[k], xx[k]] = True
+        return _ObservedOnly(obs)
+
+
+def _exact_b_job(job: tuple[str, int]) -> float:
+    return _exact_b(*job)
+
+
+def _exact_b_all(jobs: list[tuple[str, int]]) -> list[float]:
+    """``_exact_b`` for every (clip, tick), same order. Each tick is an independent ``measure_tick`` (own Src / Clip /
+    WorldMemory / tmp dir, no RNG, no shared state), ~75 s single-threaded: 5 in a row were the whole 300 s suite budget.
+    Forked workers compute the same numbers in parallel; without fork (Windows) it falls back to the serial loop."""
+    if len(jobs) < 2 or "fork" not in multiprocessing.get_all_start_methods():
+        return [_exact_b(*j) for j in jobs]
+    from concurrent.futures import ProcessPoolExecutor
+
+    workers = max(1, min(len(jobs), os.cpu_count() or 1))
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("fork")) as ex:
+        return list(ex.map(_exact_b_job, jobs))
 
 
 def test_t060_dropped_and_slab() -> None:
@@ -362,17 +453,19 @@ def test_t060_dropped_and_slab() -> None:
     import rv_far_depth_eval as E
 
     slab = E.contamination(E.Src("clip015"), 60)
-    b60 = _exact_b("clip015", 60)
-    print(f"test_rv_far_depth: t060 exact B {b60:.3f}%  slab {slab['bad']}/{slab['drawn']} = {slab['frac']:.2%}")
-    assert slab["frac"] <= SLAB_MAX, f"t060 slab contamination {slab['frac']:.2%} > {SLAB_MAX:.1%}"
-    assert b60 <= B_T060_MAX_PCT, f"t060 exact B {b60:.3f}% > {B_T060_MAX_PCT}%"
-    seen = []
+    present = []
     for name, tick, bound in (("clip015", 110, B_OTHER_MAX_PCT), ("clip015", 160, B_OTHER_MAX_PCT), ("clip015", 200, B_OTHER_MAX_PCT),
                               ("c017", 130, B_C017_T130_MAX_PCT), ("c017", 240, B_OTHER_MAX_PCT)):
         if name not in E.CLIPS or not E.CLIPS[name]["dir"].is_dir():
             skip_check(f"{name} t{tick} exact B", "clip not on this box")
             continue
-        bv = _exact_b(name, tick)
+        present.append((name, tick, bound))
+    b60, *b_rest = _exact_b_all([("clip015", 60)] + [(n, t) for n, t, _b in present])
+    print(f"test_rv_far_depth: t060 exact B {b60:.3f}%  slab {slab['bad']}/{slab['drawn']} = {slab['frac']:.2%}")
+    assert slab["frac"] <= SLAB_MAX, f"t060 slab contamination {slab['frac']:.2%} > {SLAB_MAX:.1%}"
+    assert b60 <= B_T060_MAX_PCT, f"t060 exact B {b60:.3f}% > {B_T060_MAX_PCT}%"
+    seen = []
+    for (name, tick, bound), bv in zip(present, b_rest, strict=True):
         seen.append(f"{name} t{tick} {bv:.3f}% (bound {bound}%)")
         assert bv <= bound, f"{name} t{tick}: exact B {bv:.3f}% > {bound}%"
     print("test_rv_far_depth: exact B OK: t060 %.3f%%; " % b60 + "; ".join(seen))

@@ -405,7 +405,11 @@ def check_default_off_bit_exact_and_safety() -> None:
         )
         base_mod = types.ModuleType("_origin_main_scene_net")
         base_mod.__file__ = str(ROOT / "python/train/scene_net.py")
-        exec(compile(base_src, base_mod.__file__, "exec"), base_mod.__dict__)
+        sys.modules[base_mod.__name__] = base_mod
+        try:
+            exec(compile(base_src, base_mod.__file__, "exec"), base_mod.__dict__)
+        finally:
+            sys.modules.pop(base_mod.__name__, None)
 
         base_net = base_mod.SceneNet().eval()
         assert list(net.state_dict().keys()) == list(base_net.state_dict().keys())

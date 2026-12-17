@@ -53,7 +53,7 @@ from python.train.scene_net import (
     scene_loss,
 )
 from python.train.train_scene import _prediction_at as train_prediction_at
-from python.train.train_scene import parse_args
+from python.train.train_scene import build_parser
 
 
 def _check_laplace_scale() -> None:
@@ -61,12 +61,13 @@ def _check_laplace_scale() -> None:
     b = laplace_scale(raw, eps=1e-3, max_scale=1e3)
     assert b.dtype == torch.float32
     assert torch.isfinite(b).all(), f"non-finite scales: {b}"
-    assert float(b.min()) >= 1e-3 - 1e-9
-    assert float(b.max()) <= 1e3 + 1e-9
+    bd = b.detach()
+    assert float(bd.min()) >= 1e-3 - 1e-9
+    assert float(bd.max()) <= 1e3 + 1e-9
     # Non-decreasing across raw, strictly increasing in the active region [-5, 50].
-    diffs = b[1:] - b[:-1]
-    assert bool((diffs >= 0.0).all()), f"scale not monotone: {b}"
-    assert float(b[3]) > float(b[2]) and float(b[4]) > float(b[3])
+    diffs = bd[1:] - bd[:-1]
+    assert bool((diffs >= 0.0).all()), f"scale not monotone: {bd}"
+    assert float(bd[3]) > float(bd[2]) and float(bd[4]) > float(bd[3])
     b.sum().backward()
     assert raw.grad is not None and torch.isfinite(raw.grad).all()
     assert float(raw.grad[3]) > 0.0
@@ -139,7 +140,7 @@ def _check_laplace_nll_mask_and_nan_safety() -> None:
         mask=torch.zeros(2),
         reduction="mean",
     )
-    assert float(loss2) == 0.0
+    assert float(loss2.detach()) == 0.0
     loss2.backward()
     assert torch.equal(mu2.grad, torch.zeros_like(mu2))
     assert torch.equal(raw_b2.grad, torch.zeros_like(raw_b2))
@@ -306,18 +307,21 @@ def _check_scene_net_opt_in_and_8cam() -> None:
     assert pred.lead_scale is not None and tuple(pred.lead_scale.shape) == (LEAD_K, LEAD_FEAT)
 
     for t in (pred.lanes_scale, pred.lane_gt_scale, pred.objects_scale, pred.lead_scale):
-        assert float(t.min()) >= LAPLACE_MIN_SCALE - 1e-9
-        assert float(t.max()) <= LAPLACE_MAX_SCALE + 1e-9
-    assert float(pred.lead_prob.min()) > 0.0 and float(pred.lead_prob.max()) < 1.0
+        td = t.detach()
+        assert float(td.min()) >= LAPLACE_MIN_SCALE - 1e-9
+        assert float(td.max()) <= LAPLACE_MAX_SCALE + 1e-9
+    lp = pred.lead_prob.detach()
+    assert float(lp.min()) > 0.0 and float(lp.max()) < 1.0
 
     # All 8 cameras feed the shared GRU -> perturbing ANY sector changes lead_mu.
     base_lead = pred.lead_mu.detach().clone()
-    for cam, (x0, x1) in SECTORS.items():
-        mod = strip.clone()
-        mod[:, :, :, x0:x1] = 0.8
-        p_mod, _ = net(mod, 0.1, net.initial_state(batch=1))
-        diff = float((p_mod.lead_mu - base_lead).abs().max())
-        assert diff > 1e-6, f"sector {cam} did not affect lead_mu (diff={diff})"
+    with torch.no_grad():
+        for sec in SECTORS:
+            mod = strip.clone()
+            mod[:, :, :, sec.x0 : sec.x1] = 0.8
+            p_mod, _ = net(mod, 0.1, net.initial_state(batch=1))
+            diff = float((p_mod.lead_mu - base_lead).abs().max())
+            assert diff > 1e-6, f"sector {sec.cam_id} did not affect lead_mu (diff={diff})"
 
     # forward_window + train_prediction_at preserve all new fields.
     win_strips = torch.zeros(1, 2, 3, CANVAS_H, CANVAS_W, dtype=torch.float32)
@@ -335,7 +339,7 @@ def _check_scene_net_opt_in_and_8cam() -> None:
     tgt = _dummy_targets(strip.device)
     losses = scene_loss(pred_tr, tgt, laplace_uncert=True, lead_weight=1.0)
     assert torch.isfinite(losses["total"])
-    assert float(losses["lead_forecast"]) > 0.0
+    assert float(losses["lead_forecast"].detach()) > 0.0
     losses["total"].backward()
 
     for head_name in ("lane_scale_head", "lane_gt_scale_head", "object_scale_head", "lead_forecast_head"):
@@ -379,15 +383,16 @@ def _check_default_off_invariance() -> None:
     assert float(loss_a["lead_forecast"]) == 0.0
 
     # CLI flags default OFF and parse cleanly when enabled.
-    args_def = parse_args(["--recordings", "/tmp/none"])
+    args_def = build_parser().parse_args([])
     assert args_def.laplace_uncert is False
     assert args_def.lead_forecast is False
-    args_on = parse_args(["--recordings", "/tmp/none", "--laplace-uncert", "--lead-forecast"])
+    args_on = build_parser().parse_args(["--laplace-uncert", "--lead-forecast"])
     assert args_on.laplace_uncert is True
     assert args_on.lead_forecast is True
 
 
 def main() -> int:
+    torch.set_num_threads(1)
     _check_laplace_scale()
     _check_laplace_nll_math_and_grads()
     _check_laplace_nll_mask_and_nan_safety()

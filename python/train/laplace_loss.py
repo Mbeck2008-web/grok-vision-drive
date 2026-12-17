@@ -1,0 +1,235 @@
+"""Numerically stable Laplace NLL uncertainty loss and lead-vehicle forecast helpers.
+
+Opt-in module for 8-camera GVD training (default OFF). All loss math runs in
+FP32 so Pascal (GTX 1080 Ti) and CPU training stay numerically identical.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+
+try:
+    import torch
+    import torch.nn.functional as _F
+except ImportError:  # pragma: no cover - exercised when torch is absent
+    torch = None
+    _F = None
+
+LAPLACE_MIN_SCALE = 1e-3
+LAPLACE_MAX_SCALE = 1e3
+
+# Lead-in-path forecast horizons: current offset (0 s) + 2 s steps through 10 s.
+LEAD_HORIZONS_S = (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)
+LEAD_K = len(LEAD_HORIZONS_S)
+# Continuous lead features per horizon: ego-frame longitudinal/lateral offset, speed, accel.
+LEAD_FEAT_NAMES = ("x_m", "y_m", "v_mps", "a_mps2")
+LEAD_FEAT = len(LEAD_FEAT_NAMES)
+# Raw head outputs per horizon: 1 prob logit + LEAD_FEAT mu + LEAD_FEAT raw scale.
+LEAD_HEAD_DIM = LEAD_K * (1 + 2 * LEAD_FEAT)
+
+
+def laplace_scale(
+    raw: Any,
+    *,
+    eps: float = LAPLACE_MIN_SCALE,
+    max_scale: float = LAPLACE_MAX_SCALE,
+) -> Any:
+    """Map unconstrained real tensor ``raw`` to strictly positive scale ``b`` in ``[eps, max_scale]``.
+
+    Uses ``softplus(raw) + eps`` clamped at ``max_scale`` in FP32: smooth,
+    monotone, never overflows like ``exp`` for large positive inputs, and never
+    underflows to zero for large negative inputs.
+    """
+    if torch is None:
+        raise ImportError("PyTorch is not installed")
+    lo = float(eps)
+    hi = float(max_scale)
+    if not (math.isfinite(lo) and lo > 0.0):
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
+    if not (math.isfinite(hi) and hi >= lo):
+        raise ValueError(f"max_scale must be finite and >= eps, got {max_scale}")
+    b = _F.softplus(raw.float()) + lo
+    return b.clamp(min=lo, max=hi)
+
+
+def laplace_nll(
+    mu: Any,
+    scale: Any,
+    target: Any,
+    mask: Any = None,
+    *,
+    eps: float = LAPLACE_MIN_SCALE,
+    max_scale: float = LAPLACE_MAX_SCALE,
+    scale_is_positive: bool = False,
+    reduction: str = "mean",
+) -> Any:
+    """Exact Laplace negative log-likelihood ``log(2b) + |y - mu| / b`` in FP32.
+
+    ``mask`` (optional, broadcastable to ``mu``) marks active slots (> 0.5).
+    Non-finite ``target`` entries are automatically excluded from the active
+    mask and substituted before subtraction so masked NaNs/infs never leak
+    ``NaN * 0 = NaN`` into the loss or gradients. Non-finite model predictions
+    (``mu`` or ``scale``) on active slots are NOT hidden.
+    """
+    if torch is None:
+        raise ImportError("PyTorch is not installed")
+    if reduction not in ("mean", "sum", "none"):
+        raise ValueError(f"reduction must be 'mean', 'sum', or 'none', got {reduction!r}")
+
+    mu_f = mu.float()
+    tgt_f = target.to(device=mu_f.device, dtype=torch.float32)
+    if scale_is_positive:
+        lo = float(eps)
+        hi = float(max_scale)
+        b = scale.to(device=mu_f.device, dtype=torch.float32).clamp(min=lo, max=hi)
+    else:
+        b = laplace_scale(scale.to(device=mu_f.device), eps=eps, max_scale=max_scale)
+
+    tgt_ok = torch.isfinite(tgt_f)
+    if mask is not None:
+        mask_b = (mask.to(device=mu_f.device, dtype=torch.float32) > 0.5) & tgt_ok
+    else:
+        mask_b = tgt_ok
+    mask_b = torch.broadcast_to(mask_b, mu_f.shape)
+
+    safe_tgt = torch.where(mask_b, tgt_f, torch.zeros_like(tgt_f))
+    err = torch.abs(safe_tgt - mu_f)
+    nll = torch.log(2.0 * b) + err / b
+    nll_masked = torch.where(mask_b, nll, torch.zeros_like(nll))
+
+    if reduction == "none":
+        return nll_masked
+    if reduction == "sum":
+        return nll_masked.sum()
+    denom = mask_b.to(dtype=torch.float32).sum().clamp(min=1.0)
+    return nll_masked.sum() / denom
+
+
+def uncertainty_to_confidence(
+    scale: Any,
+    *,
+    ref_scale: float = 1.0,
+    eps: float = LAPLACE_MIN_SCALE,
+) -> Any:
+    """Calibrated Laplace confidence ``P(|Y - mu| <= ref_scale) = 1 - exp(-ref_scale / b)``.
+
+    Maps positive Laplace scale ``b`` to ``(0, 1]``:
+    - ``b -> 0+`` gives confidence ``-> 1.0``.
+    - ``b -> +inf`` gives confidence ``-> 0.0``.
+    - Under a calibrated ``Laplace(mu, b)`` predictive distribution, this is
+      the exact probability mass within ``±ref_scale`` of ``mu``.
+    Supports ``torch.Tensor``, ``numpy.ndarray``, and Python floats.
+    """
+    r = float(ref_scale)
+    lo = float(eps)
+    if not (math.isfinite(r) and r > 0.0):
+        raise ValueError(f"ref_scale must be finite and > 0, got {ref_scale}")
+    if not (math.isfinite(lo) and lo > 0.0):
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
+
+    if torch is not None and torch.is_tensor(scale):
+        b = scale.float().clamp(min=lo)
+        return (-torch.expm1(-r / b)).clamp(0.0, 1.0)
+    if isinstance(scale, np.ndarray):
+        b = np.maximum(np.asarray(scale, dtype=np.float64), lo)
+        return np.clip(-np.expm1(-r / b), 0.0, 1.0)
+    b_f = max(float(scale), lo)
+    return float(min(1.0, max(0.0, -math.expm1(-r / b_f))))
+
+
+def split_lead_head(
+    raw: Any,
+    *,
+    eps: float = LAPLACE_MIN_SCALE,
+    max_scale: float = LAPLACE_MAX_SCALE,
+) -> tuple[Any, Any, Any]:
+    """Split ``(..., LEAD_HEAD_DIM)`` raw linear output into ``(prob, mu, scale)``.
+
+    Returns:
+      - ``prob``: ``(..., LEAD_K)`` in ``(0, 1)`` via sigmoid.
+      - ``mu``: ``(..., LEAD_K, LEAD_FEAT)`` predicted ``(x_m, y_m, v_mps, a_mps2)``.
+      - ``scale``: ``(..., LEAD_K, LEAD_FEAT)`` positive Laplace scale ``b``.
+    """
+    if torch is None:
+        raise ImportError("PyTorch is not installed")
+    prefix = raw.shape[:-1]
+    view = raw.reshape(*prefix, LEAD_K, 1 + 2 * LEAD_FEAT)
+    prob = torch.sigmoid(view[..., 0])
+    mu = view[..., 1 : 1 + LEAD_FEAT]
+    raw_scale = view[..., 1 + LEAD_FEAT :]
+    scale = laplace_scale(raw_scale, eps=eps, max_scale=max_scale)
+    return prob, mu, scale
+
+
+def lead_forecast_loss(
+    lead_prob: Any,
+    lead_mu: Any,
+    lead_scale: Any,
+    target_valid: Any,
+    target_values: Any,
+    *,
+    target_mask: Any = None,
+    prob_weight: float = 1.0,
+    use_laplace: bool = True,
+    eps: float = LAPLACE_MIN_SCALE,
+    max_scale: float = LAPLACE_MAX_SCALE,
+) -> dict[str, Any]:
+    """Masked BCE + Laplace NLL (or smooth-L1) for the 8-cam lead-vehicle forecast head.
+
+    - ``target_mask`` (optional, shape ``(..., LEAD_K)`` or broadcastable): marks
+      labelled horizons (0 on short clip tails -> neither BCE nor regression).
+    - ``target_valid`` (shape ``(..., LEAD_K)``): 1 when a lead vehicle is
+      present at that horizon, 0 when no lead is present (trains BCE toward 0,
+      masks out continuous regression).
+    - ``target_values`` (shape ``(..., LEAD_K, LEAD_FEAT)``): ``(x_m, y_m, v_mps, a_mps2)``.
+    """
+    if torch is None:
+        raise ImportError("PyTorch is not installed")
+    device = lead_mu.device
+    prob_f = lead_prob.to(device=device, dtype=torch.float32).clamp(1e-6, 1.0 - 1e-6)
+    mu_f = lead_mu.to(device=device, dtype=torch.float32)
+    tgt_v = target_valid.to(device=device, dtype=torch.float32)
+    tgt_y = target_values.to(device=device, dtype=torch.float32)
+
+    valid_ok = torch.isfinite(tgt_v)
+    if target_mask is not None:
+        m = target_mask.to(device=device, dtype=torch.float32)
+        if m.ndim == tgt_y.ndim and m.shape[-1] == LEAD_FEAT:
+            horizon_mask = (m > 0.5).any(dim=-1) & valid_ok
+            reg_base_mask = m > 0.5
+        else:
+            horizon_mask = (m > 0.5) & valid_ok
+            reg_base_mask = horizon_mask.unsqueeze(-1).expand_as(mu_f)
+    else:
+        horizon_mask = valid_ok
+        reg_base_mask = horizon_mask.unsqueeze(-1).expand_as(mu_f)
+
+    safe_valid = torch.where(horizon_mask, tgt_v.clamp(0.0, 1.0), torch.zeros_like(tgt_v))
+    bce_per = _F.binary_cross_entropy(prob_f, safe_valid, reduction="none")
+    bce_masked = torch.where(horizon_mask, bce_per, torch.zeros_like(bce_per))
+    bce_term = bce_masked.sum() / horizon_mask.to(dtype=torch.float32).sum().clamp(min=1.0)
+
+    lead_on = (horizon_mask & (safe_valid > 0.5)).unsqueeze(-1).expand_as(mu_f)
+    reg_mask = reg_base_mask & lead_on & torch.isfinite(tgt_y)
+
+    if use_laplace and lead_scale is not None:
+        reg_term = laplace_nll(
+            mu_f,
+            lead_scale,
+            tgt_y,
+            mask=reg_mask.to(dtype=torch.float32),
+            eps=eps,
+            max_scale=max_scale,
+            scale_is_positive=True,
+            reduction="mean",
+        )
+    else:
+        safe_y = torch.where(reg_mask, tgt_y, torch.zeros_like(tgt_y))
+        per = _F.smooth_l1_loss(mu_f, safe_y, reduction="none")
+        per_m = torch.where(reg_mask, per, torch.zeros_like(per))
+        reg_term = per_m.sum() / reg_mask.to(dtype=torch.float32).sum().clamp(min=1.0)
+
+    total = float(prob_weight) * bce_term + reg_term
+    return {"lead_prob": bce_term, "lead_reg": reg_term, "total": total}

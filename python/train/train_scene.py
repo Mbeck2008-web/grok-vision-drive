@@ -427,6 +427,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--sector-tokens",
+        nargs="?",
+        const="default",
+        default=None,
+        help=(
+            "Opt-in per-camera spatial token preservation (default OFF). Pass bare --sector-tokens "
+            "for 2x4 on main/narrow + 2x2 on the other 6 cameras (dim=32), or a spec like "
+            "'2x2,main=2x4,narrow=2x4,dim=32'."
+        ),
+    )
+    parser.add_argument(
         "--aux-depth",
         action="store_true",
         help="Training-only depth aux from raw/<cam>_depth (uint16 cm PNG). Not an inference input.",
@@ -2717,6 +2728,7 @@ def train_directory(
     exact_epochs: int | None = None,
     ctl_cond: bool = False,
     route_cond: bool = False,
+    sector_tokens: Any = None,
     ctl_loss: str = "huber",
     val_worst: int = VAL_WORST_N,
     val_worst_png: bool = False,
@@ -3194,6 +3206,7 @@ def train_directory(
                     stop_line=use_stop_line,
                     route_cond=bool(route_cond),
                     depth_hires=use_depth_hires,
+                    sector_tokens=sector_tokens,
                     **dict(model_net_kwargs or {}),
                 ).to(device)
                 if grad_ckpt:
@@ -3483,6 +3496,7 @@ def train_directory(
             **({"ctl_cond_dim": int(ctl_cond_dim)} if ctl_cond_dim else {}),
             **({"ctl_loss": ctl_kind} if ctl_kind != "huber" else {}),
             **({"route_cond": True} if route_cond else {}),
+            **({"sector_tokens": net.sector_tokens_cfg.to_dict()} if getattr(net, "sector_tokens_cfg", None) is not None else {}),
             "heads": list(train_heads or ()),
             "scale": float(input_scale),
             "backbone": str(backbone),
@@ -4654,6 +4668,7 @@ def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[s
         ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
         ctl_cond=bool(args.ctl_cond),
         route_cond=bool(args.route_cond),
+        sector_tokens=args.sector_tokens,
         ctl_loss=str(args.ctl_loss),
         init_head_bias=bool(args.init_head_bias),
         eval_chunk=int(args.eval_chunk),
@@ -5251,6 +5266,7 @@ def main(argv: list[str] | None = None) -> None:
                 ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
                 ctl_cond=bool(args.ctl_cond),
                 route_cond=bool(args.route_cond),
+        sector_tokens=args.sector_tokens,
                 ctl_loss=str(args.ctl_loss),
                 init_head_bias=bool(args.init_head_bias),
                 eval_chunk=int(args.eval_chunk),

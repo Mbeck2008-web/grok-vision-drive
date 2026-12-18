@@ -244,7 +244,11 @@ def lead_forecast_loss(
 
 
 def _row_clip_key(row: dict[str, Any]) -> tuple[str, str]:
-    """Identify which recording clip/session a row belongs to so overlapping ``t`` never mixes."""
+    """Identify which recording clip/session a row belongs to so overlapping ``t`` never mixes.
+
+    Only session-level keys are used. ``segment`` is deliberately excluded: it is a
+    map-segment label that changes inside one continuous recording.
+    """
     from pathlib import Path as _Path
 
     root = str(row.get("source_root") or row.get("clip_root") or row.get("root") or "")
@@ -254,7 +258,6 @@ def _row_clip_key(row: dict[str, Any]) -> tuple[str, str]:
         or row.get("clip")
         or row.get("clip_id")
         or row.get("run")
-        or row.get("segment")
         or ""
     )
     if not root and not sess:
@@ -269,11 +272,70 @@ def _row_clip_key(row: dict[str, Any]) -> tuple[str, str]:
 def _extract_item_vid(item: Any) -> str | None:
     if not isinstance(item, dict):
         return None
-    for key in ("id", "vid", "track_id", "vehicle_id", "name"):
+    # ``name`` is excluded: it holds reusable slot names such as ``gvd_traffic_N``.
+    for key in ("id", "vid", "track_id", "vehicle_id"):
         val = item.get(key)
         if val is not None and str(val) != "":
             return str(val)
     return None
+
+
+def _kept_traffic_items(row: dict[str, Any], traffic: list[Any]) -> list[Any]:
+    """Raw traffic items that ``vehicle_labels._boxes`` keeps, in packed-slot order.
+
+    Mirrors the skip rules of ``_boxes`` (non-dict, bad ``pos``, failed ego transform,
+    bad ``dir``/``vel``, cap at ``N_OBJECTS``) so each packed box stays paired with the
+    raw item it came from even when an earlier item was skipped.
+    """
+    from python.collect.signal_labels import world_to_ego
+    from python.train.scene_net import N_OBJECTS
+    from python.train.vehicle_labels import _ego_pose, _pair, _speed, _yaw
+
+    ego_pos, ego_dir = _ego_pose(row)
+    kept: list[Any] = []
+    for item in traffic:
+        if len(kept) >= N_OBJECTS:
+            break
+        if not isinstance(item, dict):
+            continue
+        pos = _pair(item.get("pos"))
+        if pos is None:
+            continue
+        xy = world_to_ego(pos, ego_pos, ego_dir)
+        yaw = _yaw(item.get("dir"), ego_pos, ego_dir)
+        speed = _speed(item.get("vel"))
+        if xy is None or yaw is None or speed is None:
+            continue
+        kept.append(item)
+    return kept
+
+
+def _kept_tech_items(value: Any) -> list[Any]:
+    """Raw ``tech.objects``/``tracks`` items that ``scene_net._object_matrix`` keeps, in slot order."""
+    from python.train.scene_net import N_OBJECTS, OBJECT_CLASSES, OBJECT_FEAT, _class_index
+
+    if value is None:
+        return []
+    try:
+        candidate = np.asarray(value, dtype=np.float64)
+        if (
+            candidate.ndim == 2
+            and candidate.shape[1] >= OBJECT_FEAT
+            and np.issubdtype(np.asarray(value).dtype, np.number)
+        ):
+            return [None] * min(N_OBJECTS, candidate.shape[0])
+    except (TypeError, ValueError):
+        pass
+    kept: list[Any] = []
+    for obj in value or []:
+        if len(kept) >= N_OBJECTS:
+            break
+        if not isinstance(obj, dict):
+            continue
+        if _class_index(obj.get("cls", obj.get("class", "vehicle")), OBJECT_CLASSES) is None:
+            continue
+        kept.append(obj)
+    return kept
 
 
 def _row_lead_state(
@@ -287,7 +349,8 @@ def _row_lead_state(
     Returns ``None`` when the row has no probed traffic/object data (e.g. off-tick
     ``traffic: null``), ``("clear", None)`` when probed with no in-lane lead, or
     ``("lead", (x, y, speed, vid))`` for the closest ahead vehicle in ego frame
-    (``+x`` right, ``+y`` forward).
+    (``+x`` right, ``+y`` forward). ``vid`` comes from the raw item that produced the
+    packed box (paired by replaying the packer's skip rules), never from a raw index.
     """
     from collections.abc import Mapping
 
@@ -296,7 +359,7 @@ def _row_lead_state(
 
     tech = row.get("tech") if isinstance(row.get("tech"), Mapping) else row
     has_traffic = "traffic" in row or (isinstance(tech, Mapping) and "traffic" in tech)
-    raw_items: list[Any] | None = None
+    kept_items: list[Any] | None = None
     if has_traffic:
         raw_t = row.get("traffic") if "traffic" in row else tech.get("traffic")
         if not isinstance(raw_t, list):
@@ -304,14 +367,14 @@ def _row_lead_state(
         packed = traffic_object_labels(row)
         objs = packed.get("objects")
         valid = packed.get("object_valid")
-        raw_items = raw_t
+        kept_items = _kept_traffic_items(row, raw_t)
     elif isinstance(tech, Mapping) and ("objects" in tech or "tracks" in tech):
         packed = labels_from_tech(tech)
         objs = packed.get("objects")
         valid = packed.get("object_valid")
         raw_o = tech.get("objects", tech.get("tracks"))
         if isinstance(raw_o, list):
-            raw_items = raw_o
+            kept_items = _kept_tech_items(raw_o)
     else:
         return None
     if objs is None or valid is None:
@@ -331,7 +394,7 @@ def _row_lead_state(
             continue
         if y < best_y:
             best_y = y
-            vid = _extract_item_vid(raw_items[k]) if (raw_items is not None and k < len(raw_items)) else None
+            vid = _extract_item_vid(kept_items[k]) if (kept_items is not None and k < len(kept_items)) else None
             best = (x, y, spd if math.isfinite(spd) else math.nan, vid)
     if best is None:
         return ("clear", None)

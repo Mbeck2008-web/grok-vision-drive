@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -675,6 +676,127 @@ def _check_lead_targets_round2_invariants() -> None:
     assert np.allclose(q[1]["lead_valid"][:2], 0.0)
 
 
+def _check_lead_targets_round3_invariants() -> None:
+    """Segment-free clip grouping, N5 jump guard, packed-slot ID pairing, and no slot-name IDs."""
+    from python.train.laplace_loss import _extract_item_vid, _row_clip_key, _row_lead_state, attach_lead_targets
+
+    def _car(y: float, v: float, x: float = 0.0, **extra: Any) -> dict[str, Any]:
+        return {"cls": "car", "x": x, "y": y, "yaw": 0.0, "speed_mps": v, **extra}
+
+    # (1) `segment` is a map-segment label: one continuous recording that crosses a
+    #     segment boundary must stay one clip and keep lead targets across the transition.
+    seg_rows = [
+        {"t": float(t), "source_root": "rec_c", "segment": "west_coast_usa#0" if t < 4 else "west_coast_usa#1",
+         "tech": {"objects": [_car(20.0 + 2.0 * t, 10.0, id="L")]}}
+        for t in range(0, 11, 2)
+    ]
+    assert _row_clip_key(seg_rows[0]) == _row_clip_key(seg_rows[-1]), "segment transition split one recording"
+    seg_train = [dict(seg_rows[0]), dict(seg_rows[1])]
+    attach_lead_targets(seg_rows, seg_train)
+    # t=0 -> horizons t=0..10 all in range; t=2 -> t=2..10 in range.
+    assert np.allclose(seg_train[0]["lead_valid"], 1.0), f"lead targets lost across segment: {seg_train[0]['lead_valid']}"
+    assert np.allclose(seg_train[1]["lead_valid"][:5], 1.0), f"lead targets lost across segment: {seg_train[1]['lead_valid']}"
+    assert np.allclose(seg_train[0]["lead_mask"][:, :3], 1.0)
+    # Rows without source_root but with a frame path also stay grouped across segments.
+    path_rows = [dict(r, strip=f"clips/rec_c/strip_{i:03d}.png") for i, r in enumerate(seg_rows)]
+    for r in path_rows:
+        r.pop("source_root")
+    path_train = [dict(path_rows[0])]
+    attach_lead_targets(path_rows, path_train)
+    assert np.allclose(path_train[0]["lead_valid"], 1.0), f"path-grouped lead targets lost: {path_train[0]['lead_valid']}"
+
+    # (2) N5: same-speed, no-ID lead switch with a position jump. dv/dt == 0 so the |a| <= 12
+    #     limit cannot reject it; only the lateral/longitudinal jump guard can.
+    for label, x1, y1 in (("longitudinal", 0.0, 45.0), ("lateral", 2.2, 21.0)):
+        jump = [
+            {"t": 0.0, "session": f"n5_{label}", "tech": {"objects": [_car(20.0, 10.0)]}},
+            {"t": 1.0, "session": f"n5_{label}", "tech": {"objects": [_car(y1, 10.0, x=x1)]}},
+        ]
+        out = [dict(jump[0])]
+        attach_lead_targets(jump, out)
+        o = out[0]
+        assert float(o["lead_valid"][0]) == 1.0
+        assert np.allclose(o["lead_mask"][0, :3], 1.0), f"{label}: x/y/v must stay valid"
+        assert float(o["lead_mask"][0, 3]) == 0.0, f"{label} same-speed lead switch must mask out accel"
+    # Control: continuous same-speed motion without a jump keeps accel (guard is not blanket).
+    smooth = [
+        {"t": 0.0, "session": "n5_ok", "tech": {"objects": [_car(20.0, 10.0)]}},
+        {"t": 1.0, "session": "n5_ok", "tech": {"objects": [_car(30.0, 10.0, x=0.3)]}},
+    ]
+    out_ok = [dict(smooth[0])]
+    attach_lead_targets(smooth, out_ok)
+    assert float(out_ok[0]["lead_mask"][0, 3]) == 1.0 and abs(float(out_ok[0]["lead_values"][0, 3])) < 1e-6
+
+    # (3) Vehicle IDs pair with the packed box, not the raw index: a malformed earlier
+    #     traffic item is skipped by packing and must not shift IDs onto later vehicles.
+    ego = {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}
+
+    def _traffic(world_y: float, vid: str, speed: float = 10.0) -> dict[str, Any]:
+        return {"id": vid, "name": "gvd_traffic_0", "pos": [0.0, world_y, 0.0], "vel": [0.0, speed, 0.0],
+                "dir": [0.0, 1.0, 0.0]}
+
+    skipped_first = [
+        {"id": "SKIPPED", "name": "gvd_traffic_9"},  # malformed: no pos -> dropped during packing
+        "not-a-dict",
+        _traffic(20.0, "A"),
+        _traffic(45.0, "B"),
+    ]
+    st = _row_lead_state({"t": 0.0, "ego": ego, "traffic": skipped_first})
+    assert st is not None and st[0] == "lead"
+    assert abs(st[1][1] - 20.0) < 1e-4, f"closest lead not selected: {st}"
+    assert st[1][3] == "A", f"ID shifted by skipped earlier item: got {st[1][3]!r}, expected 'A'"
+    # Same for tech.objects, where an unknown class is skipped during packing.
+    st_tech = _row_lead_state({"t": 0.0, "tech": {"objects": [
+        {"cls": "not_a_class", "id": "SKIPPED", "x": 0.0, "y": 5.0, "speed_mps": 1.0},
+        _car(20.0, 10.0, id="A"),
+        _car(45.0, 10.0, id="B"),
+    ]}})
+    assert st_tech is not None and st_tech[0] == "lead" and st_tech[1][3] == "A", f"tech ID shifted: {st_tech}"
+    # End to end: the skipped item carries the NEXT row's lead id, so a shifted lookup would
+    # wrongly see "matching" IDs. Row 1 has no skipped item and a different vehicle "C".
+    shift_rows = [
+        {"t": 0.0, "session": "shift", "ego": ego, "traffic": [
+            {"id": "C", "pos": None}, _traffic(20.0, "A")]},
+        {"t": 1.0, "session": "shift", "ego": ego, "traffic": [_traffic(22.0, "C", speed=11.0)]},
+    ]
+    out_shift = [dict(shift_rows[0])]
+    attach_lead_targets(shift_rows, out_shift)
+    assert float(out_shift[0]["lead_mask"][0, 3]) == 0.0, "A -> C lead switch (with skipped item) must mask accel"
+    # Control: same pairing, same vehicle A on both rows -> accel kept and equals dv/dt.
+    keep_rows = [
+        {"t": 0.0, "session": "keep", "ego": ego, "traffic": [
+            {"id": "Z", "pos": None}, _traffic(20.0, "A")]},
+        {"t": 1.0, "session": "keep", "ego": ego, "traffic": [_traffic(30.0, "A", speed=11.0)]},
+    ]
+    out_keep = [dict(keep_rows[0])]
+    attach_lead_targets(keep_rows, out_keep)
+    assert float(out_keep[0]["lead_mask"][0, 3]) == 1.0, "same vehicle A across skipped item must keep accel"
+    assert abs(float(out_keep[0]["lead_values"][0, 3]) - 1.0) < 1e-4
+
+    # (4) `name` holds reusable slot names (gvd_traffic_N) and is not a vehicle ID.
+    assert _extract_item_vid({"name": "gvd_traffic_0"}) is None, "slot name treated as vehicle ID"
+    assert _extract_item_vid({"name": "gvd_traffic_0", "id": 1092512}) == "1092512"
+    for key in ("id", "vid", "track_id", "vehicle_id"):
+        assert _extract_item_vid({key: "V7", "name": "gvd_traffic_3"}) == "V7"
+    # Slot name reused by a different vehicle must not make the accel guard think it is the same car:
+    # here the ID differs, so accel is masked even though both carry name gvd_traffic_0.
+    slot_rows = [
+        {"t": 0.0, "session": "slot", "tech": {"objects": [_car(20.0, 10.0, id="A", name="gvd_traffic_0")]}},
+        {"t": 1.0, "session": "slot", "tech": {"objects": [_car(21.0, 10.5, id="B", name="gvd_traffic_0")]}},
+    ]
+    out_slot = [dict(slot_rows[0])]
+    attach_lead_targets(slot_rows, out_slot)
+    assert float(out_slot[0]["lead_mask"][0, 3]) == 0.0
+    # Conversely a slot-name change alone (no IDs, smooth kinematics) must not mask accel.
+    rename_rows = [
+        {"t": 0.0, "session": "rename", "tech": {"objects": [_car(20.0, 10.0, name="gvd_traffic_0")]}},
+        {"t": 1.0, "session": "rename", "tech": {"objects": [_car(30.0, 10.5, name="gvd_traffic_1")]}},
+    ]
+    out_rename = [dict(rename_rows[0])]
+    attach_lead_targets(rename_rows, out_rename)
+    assert float(out_rename[0]["lead_mask"][0, 3]) == 1.0, "slot-name change wrongly treated as vehicle switch"
+
+
 def main() -> int:
     torch.set_num_threads(1)
     _check_laplace_scale()
@@ -689,6 +811,7 @@ def main() -> int:
     _check_attach_lead_targets_and_loss()
     _check_mutant_killers()
     _check_lead_targets_round2_invariants()
+    _check_lead_targets_round3_invariants()
     print("test_laplace_uncertainty: OK")
     return 0
 

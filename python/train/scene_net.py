@@ -940,12 +940,23 @@ def labels_for_row(
     if "ctl" in row and "ctl_valid" in row:
         labels["ctl"] = np.asarray(row["ctl"], dtype=np.float32).reshape(3, CTL_K)
         labels["ctl_valid"] = np.asarray(row["ctl_valid"], dtype=np.float32).reshape(3, CTL_K)
+    if "lead_valid" in row and "lead_values" in row:
+        from python.train.laplace_loss import LEAD_FEAT, LEAD_K
+
+        labels["lead_valid"] = np.asarray(row["lead_valid"], dtype=np.float32).reshape(LEAD_K)
+        labels["lead_values"] = np.asarray(row["lead_values"], dtype=np.float32).reshape(LEAD_K, LEAD_FEAT)
+        if "lead_mask" in row:
+            labels["lead_mask"] = np.asarray(row["lead_mask"], dtype=np.float32).reshape(LEAD_K, LEAD_FEAT)
     qc_masked = bool(row.get("clip_qc_masked")) or bool(row.get("driving_target_masked"))
     labels["driving_target_valid"] = np.float32(0.0 if qc_masked else 1.0)
     if qc_masked:
         labels["lane_gt_valid"] = np.zeros_like(labels["lane_gt_valid"])
         if "ctl_valid" in labels:
             labels["ctl_valid"] = np.zeros_like(labels["ctl_valid"])
+        if "lead_valid" in labels:
+            labels["lead_valid"] = np.full_like(labels["lead_valid"], np.nan)
+        if "lead_mask" in labels:
+            labels["lead_mask"] = np.zeros_like(labels["lead_mask"])
     # Separate road-edge capability only when the head is requested. Not paint.
     if road_edge:
         record: dict[str, Any] = {}
@@ -1655,15 +1666,28 @@ def _scene_loss_body(
         and "lead_valid" in target
         and "lead_values" in target
     ):
-        from python.train.laplace_loss import lead_forecast_loss
+        from python.train.laplace_loss import LEAD_FEAT, LEAD_K, lead_forecast_loss
 
+        lead_p = pred.lead_prob.reshape(-1, LEAD_K)
+        lead_m = pred.lead_mu.reshape(-1, LEAD_K, LEAD_FEAT)
+        lead_s = getattr(pred, "lead_scale", None)
+        if lead_s is not None:
+            lead_s = lead_s.reshape(-1, LEAD_K, LEAD_FEAT)
+        lead_v_t = target["lead_valid"].reshape(-1, LEAD_K)
+        lead_val_t = target["lead_values"].reshape(-1, LEAD_K, LEAD_FEAT)
+        lead_msk_t = target.get("lead_mask")
+        if lead_msk_t is not None:
+            if lead_msk_t.ndim >= 2 and lead_msk_t.shape[-1] == LEAD_FEAT:
+                lead_msk_t = lead_msk_t.reshape(-1, LEAD_K, LEAD_FEAT)
+            else:
+                lead_msk_t = lead_msk_t.reshape(-1, LEAD_K)
         lead_parts = lead_forecast_loss(
-            pred.lead_prob,
-            pred.lead_mu,
-            getattr(pred, "lead_scale", None),
-            target["lead_valid"],
-            target["lead_values"],
-            target_mask=target.get("lead_mask"),
+            lead_p,
+            lead_m,
+            lead_s,
+            lead_v_t,
+            lead_val_t,
+            target_mask=lead_msk_t,
             use_laplace=True,
         )
         lead_term = lead_parts["total"]
@@ -1748,7 +1772,6 @@ def _scene_loss_body(
         "ctl": ctl_term,
         "road_edge": road_edge_term,
         "stop_line": stop_line_term,
-        "lead_forecast": lead_term,
         "aux_depth": aux_depth_term,
         "aux_sem": aux_sem_term,
         "total": total,
@@ -1756,6 +1779,8 @@ def _scene_loss_body(
         "lane_reg": lane_reg,
         "conf_bce": conf_bce,
     }
+    if getattr(pred, "lead_prob", None) is not None:
+        out["lead_forecast"] = lead_term
     if set(LOSS_TERMS) - set(out):
         raise RuntimeError("scene loss is missing a term")
     return out

@@ -380,7 +380,7 @@ def _check_default_off_invariance() -> None:
     loss_a = scene_loss(pred_a, tgt)
     loss_b = scene_loss(pred_b, tgt, laplace_uncert=False)
     assert torch.equal(loss_a["total"], loss_b["total"])
-    assert float(loss_a["lead_forecast"]) == 0.0
+    assert "lead_forecast" not in loss_a, "default-OFF scene_loss must omit opt-in lead_forecast key"
 
     # CLI flags default OFF and parse cleanly when enabled.
     args_def = build_parser().parse_args([])
@@ -389,6 +389,216 @@ def _check_default_off_invariance() -> None:
     args_on = build_parser().parse_args(["--laplace-uncert", "--lead-forecast"])
     assert args_on.laplace_uncert is True
     assert args_on.lead_forecast is True
+
+
+
+
+def _check_masked_nonfinite_mu_and_scale() -> None:
+    """Masked-out non-finite mu/scale must not leak NaN; active ones must stay NaN."""
+    for positive in (False, True):
+        mu = torch.tensor([1.0, float("nan"), float("inf")], dtype=torch.float32, requires_grad=True)
+        sc = torch.tensor([0.5, float("nan"), float("-inf")], dtype=torch.float32, requires_grad=True)
+        tgt = torch.tensor([1.5, 0.0, 0.0], dtype=torch.float32)
+        mask = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float32)
+
+        loss = laplace_nll(mu, sc, tgt, mask=mask, scale_is_positive=positive)
+        assert torch.isfinite(loss), f"masked non-finite mu/scale leaked into loss (positive={positive})"
+        loss.backward()
+        assert mu.grad is not None and torch.isfinite(mu.grad).all(), f"mu.grad NaN leak: {mu.grad}"
+        assert sc.grad is not None and torch.isfinite(sc.grad).all(), f"scale.grad NaN leak: {sc.grad}"
+        assert float(mu.grad[1]) == 0.0 and float(mu.grad[2]) == 0.0
+        assert float(sc.grad[1]) == 0.0 and float(sc.grad[2]) == 0.0
+        assert float(mu.grad[0]) != 0.0
+
+        # Active (masked-in) NaN in mu or scale must NOT be silently hidden.
+        mu_bad = torch.tensor([float("nan"), 0.0], dtype=torch.float32)
+        sc_ok = torch.tensor([0.5, 0.5], dtype=torch.float32)
+        tgt2 = torch.tensor([0.0, 0.0], dtype=torch.float32)
+        mask2 = torch.tensor([1.0, 0.0], dtype=torch.float32)
+        assert torch.isnan(laplace_nll(mu_bad, sc_ok, tgt2, mask=mask2, scale_is_positive=positive))
+
+        mu_ok = torch.tensor([0.0, 0.0], dtype=torch.float32)
+        sc_bad = torch.tensor([float("nan"), 0.5], dtype=torch.float32)
+        assert torch.isnan(laplace_nll(mu_ok, sc_bad, tgt2, mask=mask2, scale_is_positive=positive))
+
+
+def _check_epoch_ckpt_roundtrip() -> None:
+    """epoch_ckpt.build_net + load_into_net round-trips all flag combinations cleanly."""
+    import tempfile
+    from pathlib import Path as _Path
+
+    from python.train.epoch_ckpt import build_net, load_epoch_ckpt, load_into_net, write_epoch_ckpt
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = _Path(tmp)
+        for idx, (lap, lead) in enumerate(((False, False), (True, False), (False, True), (True, True))):
+            torch.manual_seed(100 + idx)
+            net = SceneNet(scale=0.25, laplace_uncert=lap, lead_forecast=lead).eval()
+            meta = {
+                "epoch": 1,
+                "step": 10,
+                "run": f"rt_{idx}",
+                "scale": 0.25,
+                "backbone": "scratch",
+                **({"laplace_uncert": True} if lap else {}),
+                **({"lead_forecast": True} if lead else {}),
+            }
+            ckpt_path = tmp_dir / f"rt_{idx}_e001_s000010.npz"
+            weights = {k: v.detach().cpu().numpy() for k, v in net.state_dict().items()}
+            write_epoch_ckpt(ckpt_path, weights, meta, min_free_bytes=0)
+            loaded = load_epoch_ckpt(ckpt_path)
+
+            # 1) Normal load with meta + weights
+            rebuilt = build_net(loaded["meta"], loaded["weights"]).eval()
+            load_into_net(rebuilt, loaded["weights"])
+            assert bool(rebuilt.laplace_uncert) is lap
+            assert bool(rebuilt.lead_forecast) is lead
+
+            strip = torch.randn(1, 3, net.canvas_h, net.canvas_w, dtype=torch.float32).clamp(0.0, 1.0)
+            with torch.no_grad():
+                p1, _ = net(strip, 0.1, net.initial_state(batch=1))
+                p2, _ = rebuilt(strip, 0.1, rebuilt.initial_state(batch=1))
+            assert torch.equal(p1.lanes, p2.lanes)
+            if lap:
+                assert torch.equal(p1.lanes_scale, p2.lanes_scale)
+                assert torch.equal(p1.lane_gt_scale, p2.lane_gt_scale)
+                assert torch.equal(p1.objects_scale, p2.objects_scale)
+            else:
+                assert p2.lanes_scale is None
+            if lead:
+                assert torch.equal(p1.lead_prob, p2.lead_prob)
+                assert torch.equal(p1.lead_mu, p2.lead_mu)
+                assert torch.equal(p1.lead_scale, p2.lead_scale)
+            else:
+                assert p2.lead_prob is None
+
+            # 2) Legacy fallback: meta omits flags, weights alone trigger detection
+            stripped_meta = {k: v for k, v in loaded["meta"].items() if k not in ("laplace_uncert", "lead_forecast")}
+            rebuilt_legacy = build_net(stripped_meta, loaded["weights"]).eval()
+            load_into_net(rebuilt_legacy, loaded["weights"])
+            assert bool(rebuilt_legacy.laplace_uncert) is lap
+            assert bool(rebuilt_legacy.lead_forecast) is lead
+
+        # 3) Non-scratch backbone with laplace/lead meta raises ValueError
+        for bad_meta in (
+            {"backbone": "resnet18", "laplace_uncert": True},
+            {"backbone": "resnet18", "lead_forecast": True},
+        ):
+            try:
+                build_net(bad_meta)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected ValueError for {bad_meta}")
+
+
+def _check_attach_lead_targets_and_loss() -> None:
+    """attach_lead_targets extracts real multi-horizon lead labels and drives scene_loss."""
+    from python.train.laplace_loss import attach_lead_targets
+    from python.train.scene_net import labels_for_row
+
+    # 12s clip at 1 Hz: lead vehicle in lane from t=0..6s (v=10 + 0.5*t), clear at t=8..10s,
+    # out-of-lane car at x=4.0m (must be ignored), plus an off-tick traffic:null at t=5.5s.
+    state_rows = []
+    for t in range(11):
+        objs = [{"cls": "car", "x": 4.0, "y": 15.0, "yaw": 0.0, "speed_mps": 12.0}]  # out of lane
+        if t <= 6:
+            v = 10.0 + 0.5 * t
+            objs.append({"cls": "car", "x": 0.2, "y": 20.0 + t * 2.0, "yaw": 0.0, "speed_mps": v})
+        state_rows.append({"t": float(t), "source_root": "clip_a", "tech": {"objects": objs}})
+    state_rows.append({"t": 5.5, "source_root": "clip_a", "traffic": None})
+
+    train_rows = [dict(state_rows[0]), dict(state_rows[4])]
+    counts = attach_lead_targets(state_rows, train_rows)
+    assert counts["rows"] == 2
+    assert counts["valid_horizons"] > 0
+    assert counts["positive_horizons"] > 0
+
+    # Row at t=0: horizons 0,2,4,6 -> lead_valid=1; horizons 8,10 -> lead_valid=0 (clear).
+    r0 = train_rows[0]
+    assert np.allclose(r0["lead_valid"][:4], 1.0)
+    assert np.allclose(r0["lead_valid"][4:], 0.0)
+    assert abs(float(r0["lead_values"][0, 0]) - 0.2) < 1e-5
+    assert abs(float(r0["lead_values"][0, 1]) - 20.0) < 1e-5
+    assert abs(float(r0["lead_values"][0, 2]) - 10.0) < 1e-5
+    assert abs(float(r0["lead_values"][0, 3]) - 0.5) < 1e-3  # dv/dt = 0.5 m/s^2
+    assert float(r0["lead_mask"][0, 3]) == 1.0
+
+    # Row at t=4: horizons 0,2 (t=4,6) -> 1; horizons 4,6 (t=8,10) -> 0; horizons 8,10 (t=12,14) -> NaN.
+    r4 = train_rows[1]
+    assert np.allclose(r4["lead_valid"][:2], 1.0)
+    assert np.allclose(r4["lead_valid"][2:4], 0.0)
+    assert np.isnan(r4["lead_valid"][4:]).all()
+
+    # Flows through labels_for_row -> scene_loss with finite, non-zero gradient.
+    lbl = labels_for_row(r0)
+    assert "lead_valid" in lbl and "lead_values" in lbl and "lead_mask" in lbl
+    # QC-masked row zeroes/NaNs lead labels.
+    r0_qc = dict(r0, clip_qc_masked=True)
+    lbl_qc = labels_for_row(r0_qc)
+    assert np.isnan(lbl_qc["lead_valid"]).all()
+    assert float(lbl_qc["lead_mask"].sum()) == 0.0
+
+    torch.manual_seed(7)
+    net = SceneNet(scale=0.25, laplace_uncert=True, lead_forecast=True)
+    strip = torch.randn(1, 3, net.canvas_h, net.canvas_w, dtype=torch.float32).clamp(0.0, 1.0)
+    pred, _ = net(strip, 0.1, net.initial_state(batch=1))
+    tgt = _dummy_targets(strip.device)
+    tgt["lead_valid"] = torch.from_numpy(lbl["lead_valid"]).unsqueeze(0)
+    tgt["lead_values"] = torch.from_numpy(lbl["lead_values"]).unsqueeze(0)
+    tgt["lead_mask"] = torch.from_numpy(lbl["lead_mask"]).unsqueeze(0)
+    losses = scene_loss(pred, tgt, laplace_uncert=True)
+    assert "lead_forecast" in losses
+    assert torch.isfinite(losses["lead_forecast"]) and float(losses["lead_forecast"].detach()) > 0.0
+    losses["lead_forecast"].backward()
+    assert net.lead_forecast_head.weight.grad is not None
+    assert float(net.lead_forecast_head.weight.grad.abs().sum()) > 0.0
+
+
+
+
+def _check_mutant_killers() -> None:
+    """Targeted invariants killing mask-mean, split-channel, lead-reg, and pause_arch mutants."""
+    # M4: mean reduction divides by VALID element count, not total element count.
+    mu = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+    sc = torch.tensor([0.5, 0.5, 0.5, 0.5], dtype=torch.float32)
+    tgt = torch.tensor([1.5, 0.0, 0.0, 0.0], dtype=torch.float32)
+    mask = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    mean_loss = laplace_nll(mu, sc, tgt, mask=mask, scale_is_positive=True, reduction="mean")
+    expected_single = math.log(2.0 * 0.5) + abs(1.5 - 1.0) / 0.5
+    assert abs(float(mean_loss) - expected_single) < 1e-6, f"mean divided by wrong count: {mean_loss} vs {expected_single}"
+
+    from python.train.laplace_loss import LEAD_HEAD_DIM, split_lead_head
+
+    # M6: split_lead_head channel order is [logit, mu(4), raw_scale(4)] per horizon.
+    raw = torch.zeros(1, LEAD_HEAD_DIM, dtype=torch.float32)
+    raw_view = raw.view(1, LEAD_K, 1 + 2 * LEAD_FEAT)
+    raw_view[:, :, 0] = 1.25
+    raw_view[:, :, 1 : 1 + LEAD_FEAT] = torch.tensor([10.0, 20.0, 30.0, 40.0])
+    raw_view[:, :, 1 + LEAD_FEAT :] = torch.tensor([-2.0, -1.0, 0.0, 1.0])
+    prob, lmu, lsc = split_lead_head(raw)
+    assert torch.allclose(prob, torch.sigmoid(raw_view[:, :, 0]), atol=1e-6)
+    assert torch.allclose(lmu, raw_view[:, :, 1 : 1 + LEAD_FEAT], atol=1e-6)
+    assert torch.allclose(lsc, laplace_scale(raw_view[:, :, 1 + LEAD_FEAT :]), atol=1e-6)
+
+    # M7: lead_forecast_loss regression ignores horizons where target_valid == 0 (no lead).
+    p_in = torch.full((LEAD_K,), 0.5, dtype=torch.float32)
+    m_base = torch.zeros((LEAD_K, LEAD_FEAT), dtype=torch.float32, requires_grad=True)
+    s_in = torch.full((LEAD_K, LEAD_FEAT), 0.5, dtype=torch.float32)
+    tv = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    tval_a = torch.zeros((LEAD_K, LEAD_FEAT), dtype=torch.float32)
+    tval_b = tval_a.clone()
+    tval_b[1:] = 999.0
+    reg_a = lead_forecast_loss(p_in, m_base, s_in, tv, tval_a)["lead_reg"]
+    reg_b = lead_forecast_loss(p_in, m_base, s_in, tv, tval_b)["lead_reg"]
+    assert torch.equal(reg_a, reg_b), f"no-lead horizons leaked into reg loss: {reg_a} vs {reg_b}"
+    reg_b.backward()
+    assert m_base.grad is not None and float(m_base.grad[1:].abs().sum()) == 0.0
+
+    # M14: pause_arch tags opt-in laplace / lead heads cleanly while default stays None.
+    assert getattr(SceneNet(scale=0.25), "pause_arch", None) is None
+    assert ":laplace_uncert=1" in str(getattr(SceneNet(scale=0.25, laplace_uncert=True), "pause_arch", ""))
+    assert ":lead_forecast=" in str(getattr(SceneNet(scale=0.25, lead_forecast=True), "pause_arch", ""))
 
 
 def main() -> int:
@@ -400,6 +610,10 @@ def main() -> int:
     _check_lead_forecast_loss_masking()
     _check_scene_net_opt_in_and_8cam()
     _check_default_off_invariance()
+    _check_masked_nonfinite_mu_and_scale()
+    _check_epoch_ckpt_roundtrip()
+    _check_attach_lead_targets_and_loss()
+    _check_mutant_killers()
     print("test_laplace_uncertainty: OK")
     return 0
 

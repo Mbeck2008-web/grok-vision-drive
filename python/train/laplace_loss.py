@@ -80,12 +80,7 @@ def laplace_nll(
 
     mu_f = mu.float()
     tgt_f = target.to(device=mu_f.device, dtype=torch.float32)
-    if scale_is_positive:
-        lo = float(eps)
-        hi = float(max_scale)
-        b = scale.to(device=mu_f.device, dtype=torch.float32).clamp(min=lo, max=hi)
-    else:
-        b = laplace_scale(scale.to(device=mu_f.device), eps=eps, max_scale=max_scale)
+    scale_f = torch.broadcast_to(scale.to(device=mu_f.device, dtype=torch.float32), mu_f.shape)
 
     tgt_ok = torch.isfinite(tgt_f)
     if mask is not None:
@@ -94,8 +89,21 @@ def laplace_nll(
         mask_b = tgt_ok
     mask_b = torch.broadcast_to(mask_b, mu_f.shape)
 
+    # Sanitize targets, mu, and scale in masked-out slots before differentiable ops
+    # so non-finite values outside the mask cannot leak NaN into gradients, while
+    # active (masked-in) non-finite predictions remain NaN (never silently hidden).
     safe_tgt = torch.where(mask_b, tgt_f, torch.zeros_like(tgt_f))
-    err = torch.abs(safe_tgt - mu_f)
+    safe_mu = torch.where(mask_b, mu_f, torch.zeros_like(mu_f))
+    if scale_is_positive:
+        lo = float(eps)
+        hi = float(max_scale)
+        safe_scale_in = torch.where(mask_b, scale_f, torch.full_like(scale_f, lo))
+        b = safe_scale_in.clamp(min=lo, max=hi)
+    else:
+        safe_scale_in = torch.where(mask_b, scale_f, torch.zeros_like(scale_f))
+        b = laplace_scale(safe_scale_in, eps=eps, max_scale=max_scale)
+
+    err = torch.abs(safe_tgt - safe_mu)
     nll = torch.log(2.0 * b) + err / b
     nll_masked = torch.where(mask_b, nll, torch.zeros_like(nll))
 
@@ -233,3 +241,167 @@ def lead_forecast_loss(
 
     total = float(prob_weight) * bce_term + reg_term
     return {"lead_prob": bce_term, "lead_reg": reg_term, "total": total}
+
+
+def _row_lead_state(
+    row: dict[str, Any],
+    *,
+    lane_half_width_m: float = 2.5,
+    min_forward_m: float = 0.5,
+) -> tuple[str, tuple[float, float, float] | None] | None:
+    """Extract closest in-lane lead vehicle ``(x_m, y_m, speed_mps)`` from one state row.
+
+    Returns ``None`` when the row has no probed traffic/object data (e.g. off-tick
+    ``traffic: null``), ``("clear", None)`` when probed with no in-lane lead, or
+    ``("lead", (x, y, speed))`` for the closest ahead vehicle in ego frame
+    (``+x`` right, ``+y`` forward).
+    """
+    from collections.abc import Mapping
+
+    from python.train.scene_net import labels_from_tech
+    from python.train.vehicle_labels import traffic_object_labels
+
+    tech = row.get("tech") if isinstance(row.get("tech"), Mapping) else row
+    has_traffic = "traffic" in row or (isinstance(tech, Mapping) and "traffic" in tech)
+    if has_traffic:
+        raw_t = row.get("traffic") if "traffic" in row else tech.get("traffic")
+        if not isinstance(raw_t, list):
+            return None
+        packed = traffic_object_labels(row)
+        objs = packed.get("objects")
+        valid = packed.get("object_valid")
+    elif isinstance(tech, Mapping) and ("objects" in tech or "tracks" in tech):
+        packed = labels_from_tech(tech)
+        objs = packed.get("objects")
+        valid = packed.get("object_valid")
+    else:
+        return None
+    if objs is None or valid is None:
+        return None
+
+    best: tuple[float, float, float] | None = None
+    best_y = float("inf")
+    for k in range(len(valid)):
+        if float(valid[k]) <= 0.5:
+            continue
+        x = float(objs[k, 0])
+        y = float(objs[k, 1])
+        spd = float(objs[k, 5])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        if y <= float(min_forward_m) or abs(x) > float(lane_half_width_m):
+            continue
+        if y < best_y:
+            best_y = y
+            best = (x, y, spd if math.isfinite(spd) else math.nan)
+    if best is None:
+        return ("clear", None)
+    return ("lead", best)
+
+
+def attach_lead_targets(
+    state_rows: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    *,
+    lane_half_width_m: float = 2.5,
+    min_forward_m: float = 0.5,
+    max_dt_s: float = 0.5,
+) -> dict[str, int]:
+    """Attach multi-horizon ``lead_valid``, ``lead_values``, ``lead_mask`` to training rows.
+
+    Reads ego-frame vehicles from ``state_rows`` (supporting both 2 Hz ``traffic``
+    probes and ``tech.objects``) at ``t + dt`` for each horizon in
+    ``LEAD_HORIZONS_S`` (0, 2, 4, 6, 8, 10 s). Horizons without a probed future
+    row within ``max_dt_s`` stay ``NaN`` in ``lead_valid`` (masked out of both
+    presence BCE and regression loss).
+    """
+    by_clip: dict[str, list[tuple[float, str, tuple[float, float, float] | None]]] = {}
+    for srow in state_rows:
+        t_raw = srow.get("t")
+        try:
+            t_val = float(t_raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(t_val):
+            continue
+        state = _row_lead_state(
+            srow,
+            lane_half_width_m=lane_half_width_m,
+            min_forward_m=min_forward_m,
+        )
+        if state is None:
+            continue
+        clip_key = str(srow.get("source_root") or "")
+        by_clip.setdefault(clip_key, []).append((t_val, state[0], state[1]))
+
+    clip_index: dict[str, tuple[np.ndarray, list[tuple[float, str, tuple[float, float, float] | None]]]] = {}
+    for clip_key, entries in by_clip.items():
+        entries.sort(key=lambda item: item[0])
+        clip_index[clip_key] = (np.asarray([e[0] for e in entries], dtype=np.float64), entries)
+
+    valid_horizons = 0
+    positive_horizons = 0
+    for row in rows:
+        lead_valid = np.full((LEAD_K,), np.nan, dtype=np.float32)
+        lead_values = np.zeros((LEAD_K, LEAD_FEAT), dtype=np.float32)
+        lead_mask = np.zeros((LEAD_K, LEAD_FEAT), dtype=np.float32)
+
+        t_raw = row.get("t")
+        try:
+            t0 = float(t_raw)
+        except (TypeError, ValueError):
+            t0 = math.nan
+        clip_key = str(row.get("source_root") or "")
+        indexed = clip_index.get(clip_key)
+
+        if math.isfinite(t0) and indexed is not None:
+            t_arr, entries = indexed
+            n_entries = len(entries)
+            for h, dt_h in enumerate(LEAD_HORIZONS_S):
+                target_t = t0 + float(dt_h)
+                pos = int(np.searchsorted(t_arr, target_t))
+                best_idx = -1
+                best_err = float(max_dt_s) + 1e-9
+                for cand in (pos - 1, pos):
+                    if 0 <= cand < n_entries:
+                        err = abs(float(t_arr[cand]) - target_t)
+                        if err <= best_err:
+                            best_err = err
+                            best_idx = cand
+                if best_idx < 0:
+                    continue
+                t_hit, kind, vals = entries[best_idx]
+                valid_horizons += 1
+                if kind == "clear" or vals is None:
+                    lead_valid[h] = 0.0
+                    continue
+                x, y, spd = vals
+                lead_valid[h] = 1.0
+                positive_horizons += 1
+                lead_values[h, 0] = x
+                lead_mask[h, 0] = 1.0
+                lead_values[h, 1] = y
+                lead_mask[h, 1] = 1.0
+                if math.isfinite(spd):
+                    lead_values[h, 2] = spd
+                    lead_mask[h, 2] = 1.0
+                    # Estimate longitudinal acceleration from nearest adjacent lead sample.
+                    for step in (1, -1):
+                        j = best_idx + step
+                        if 0 <= j < n_entries and entries[j][1] == "lead" and entries[j][2] is not None:
+                            dt_v = float(entries[j][0]) - float(t_hit)
+                            v_adj = float(entries[j][2][2])
+                            if 0.1 <= abs(dt_v) <= 2.5 and math.isfinite(v_adj):
+                                lead_values[h, 3] = (v_adj - spd) / dt_v
+                                lead_mask[h, 3] = 1.0
+                                break
+
+        row["lead_valid"] = lead_valid
+        row["lead_values"] = lead_values
+        row["lead_mask"] = lead_mask
+
+    return {
+        "rows": len(rows),
+        "valid_horizons": valid_horizons,
+        "positive_horizons": positive_horizons,
+    }

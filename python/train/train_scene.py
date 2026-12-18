@@ -3125,6 +3125,14 @@ def train_directory(
     print(sign_counts_line(attach_sign_labels(rows, default_root=sidecar_root)), flush=True)
     if use_stop_line:
         print(stop_counts_line(attach_stop_lines(rows, default_root=sidecar_root)), flush=True)
+    if lead_forecast:
+        from python.train.laplace_loss import attach_lead_targets
+
+        lead_counts = attach_lead_targets(state_rows, rows)
+        print(
+            f"lead_forecast targets: rows={lead_counts['rows']} valid_horizons={lead_counts['valid_horizons']} positive={lead_counts['positive_horizons']}",
+            flush=True,
+        )
     if route_cond:
         from python.train.route_cond import attach_route_cmds, route_counts_line
 
@@ -4695,8 +4703,8 @@ def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[s
         ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
         ctl_cond=bool(args.ctl_cond),
         route_cond=bool(args.route_cond),
-        laplace_uncert=bool(getattr(args, 'laplace_uncert', False)),
-        lead_forecast=bool(getattr(args, 'lead_forecast', False)),
+        laplace_uncert=bool(getattr(args, "laplace_uncert", False)),
+        lead_forecast=bool(getattr(args, "lead_forecast", False)),
         ctl_loss=str(args.ctl_loss),
         init_head_bias=bool(args.init_head_bias),
         eval_chunk=int(args.eval_chunk),
@@ -5294,8 +5302,8 @@ def main(argv: list[str] | None = None) -> None:
                 ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
                 ctl_cond=bool(args.ctl_cond),
                 route_cond=bool(args.route_cond),
-        laplace_uncert=bool(getattr(args, 'laplace_uncert', False)),
-        lead_forecast=bool(getattr(args, 'lead_forecast', False)),
+                laplace_uncert=bool(getattr(args, "laplace_uncert", False)),
+                lead_forecast=bool(getattr(args, "lead_forecast", False)),
                 ctl_loss=str(args.ctl_loss),
                 init_head_bias=bool(args.init_head_bias),
                 eval_chunk=int(args.eval_chunk),

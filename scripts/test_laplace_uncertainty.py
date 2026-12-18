@@ -504,7 +504,8 @@ def _check_attach_lead_targets_and_loss() -> None:
         objs = [{"cls": "car", "x": 4.0, "y": 15.0, "yaw": 0.0, "speed_mps": 12.0}]  # out of lane
         if t <= 6:
             v = 10.0 + 0.5 * t
-            objs.append({"cls": "car", "x": 0.2, "y": 20.0 + t * 2.0, "yaw": 0.0, "speed_mps": v})
+            objs.append({"cls": "car", "id": "far", "x": -0.3, "y": 45.0 + t * 2.0, "yaw": 0.0, "speed_mps": v + 5.0})
+            objs.append({"cls": "car", "id": "near", "x": 0.2, "y": 20.0 + t * 2.0, "yaw": 0.0, "speed_mps": v})
         state_rows.append({"t": float(t), "source_root": "clip_a", "tech": {"objects": objs}})
     state_rows.append({"t": 5.5, "source_root": "clip_a", "traffic": None})
 
@@ -601,6 +602,79 @@ def _check_mutant_killers() -> None:
     assert ":lead_forecast=" in str(getattr(SceneNet(scale=0.25, lead_forecast=True), "pause_arch", ""))
 
 
+
+
+def _check_lead_targets_round2_invariants() -> None:
+    """Clear-horizon presence BCE grad, same-vehicle accel guard, and session grouping."""
+    from python.train.laplace_loss import attach_lead_targets
+
+    # (a) Clear (no-lead) horizons must produce NONZERO presence gradient and ZERO reg gradient;
+    #     tail (NaN) horizons must produce ZERO presence and ZERO reg gradient.
+    state_rows = [
+        {"t": 0.0, "source_root": "c1", "tech": {"objects": []}},
+        {"t": 2.0, "source_root": "c1", "tech": {"objects": []}},
+        {"t": 4.0, "source_root": "c1", "tech": {"objects": []}},
+    ]
+    train_rows = [dict(state_rows[0])]
+    attach_lead_targets(state_rows, train_rows)
+    r = train_rows[0]
+    # Horizons 0,1,2 (t=0,2,4) are observed clear -> lead_valid=0, lead_mask=1; horizons 3,4,5 (t=6,8,10) -> NaN, mask=0.
+    assert np.allclose(r["lead_valid"][:3], 0.0)
+    assert np.allclose(r["lead_mask"][:3], 1.0)
+    assert np.isnan(r["lead_valid"][3:]).all()
+    assert float(r["lead_mask"][3:].sum()) == 0.0
+
+    prob = torch.full((LEAD_K,), 0.6, dtype=torch.float32, requires_grad=True)
+    lmu = torch.zeros((LEAD_K, LEAD_FEAT), dtype=torch.float32, requires_grad=True)
+    lsc = torch.full((LEAD_K, LEAD_FEAT), 0.5, dtype=torch.float32, requires_grad=True)
+    parts = lead_forecast_loss(
+        prob,
+        lmu,
+        lsc,
+        torch.from_numpy(r["lead_valid"]),
+        torch.from_numpy(r["lead_values"]),
+        target_mask=torch.from_numpy(r["lead_mask"]),
+        use_laplace=True,
+    )
+    assert float(parts["lead_prob"].detach()) > 0.0
+    assert float(parts["lead_reg"].detach()) == 0.0
+    parts["total"].backward()
+    assert prob.grad is not None
+    assert (prob.grad[:3] > 0.0).all(), f"clear horizons got zero presence grad: {prob.grad}"
+    assert torch.equal(prob.grad[3:], torch.zeros(3)), f"tail NaN horizons leaked grad: {prob.grad}"
+    assert lmu.grad is not None and float(lmu.grad.abs().sum()) == 0.0
+    assert lsc.grad is not None and float(lsc.grad.abs().sum()) == 0.0
+
+    # (b) Switching lead vehicles (by id OR by impossible accel/jump) must mask out a_mps2.
+    sw_id = [
+        {"t": 0.0, "session": "sw1", "tech": {"objects": [{"id": "A", "cls": "car", "x": 0.0, "y": 20.0, "yaw": 0.0, "speed_mps": 10.0}]}},
+        {"t": 1.0, "session": "sw1", "tech": {"objects": [{"id": "B", "cls": "car", "x": 0.0, "y": 22.0, "yaw": 0.0, "speed_mps": 12.0}]}},
+    ]
+    out_id = [dict(sw_id[0])]
+    attach_lead_targets(sw_id, out_id)
+    assert float(out_id[0]["lead_mask"][0, 3]) == 0.0, "different vehicle id must mask out accel"
+
+    sw_jump = [
+        {"t": 0.0, "session": "sw2", "tech": {"objects": [{"cls": "car", "x": 0.0, "y": 20.0, "yaw": 0.0, "speed_mps": 5.0}]}},
+        {"t": 1.0, "session": "sw2", "tech": {"objects": [{"cls": "car", "x": 0.0, "y": 25.0, "yaw": 0.0, "speed_mps": 25.0}]}},
+    ]
+    out_jump = [dict(sw_jump[0])]
+    attach_lead_targets(sw_jump, out_jump)
+    assert float(out_jump[0]["lead_mask"][0, 3]) == 0.0, "20 m/s^2 lead switch must mask out accel"
+
+    # (c) Overlapping-t sessions without source_root must not mix.
+    sess_rows = [
+        {"t": 0.0, "session": "s1", "tech": {"objects": [{"cls": "car", "x": 0.0, "y": 15.0, "yaw": 0.0, "speed_mps": 10.0}]}},
+        {"t": 2.0, "session": "s1", "tech": {"objects": [{"cls": "car", "x": 0.0, "y": 17.0, "yaw": 0.0, "speed_mps": 10.0}]}},
+        {"t": 0.0, "session": "s2", "tech": {"objects": []}},
+        {"t": 2.0, "session": "s2", "tech": {"objects": []}},
+    ]
+    q = [dict(sess_rows[0]), dict(sess_rows[2])]
+    attach_lead_targets(sess_rows, q)
+    assert np.allclose(q[0]["lead_valid"][:2], 1.0)
+    assert np.allclose(q[1]["lead_valid"][:2], 0.0)
+
+
 def main() -> int:
     torch.set_num_threads(1)
     _check_laplace_scale()
@@ -614,6 +688,7 @@ def main() -> int:
     _check_epoch_ckpt_roundtrip()
     _check_attach_lead_targets_and_loss()
     _check_mutant_killers()
+    _check_lead_targets_round2_invariants()
     print("test_laplace_uncertainty: OK")
     return 0
 

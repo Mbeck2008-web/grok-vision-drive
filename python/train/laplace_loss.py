@@ -243,17 +243,50 @@ def lead_forecast_loss(
     return {"lead_prob": bce_term, "lead_reg": reg_term, "total": total}
 
 
+def _row_clip_key(row: dict[str, Any]) -> tuple[str, str]:
+    """Identify which recording clip/session a row belongs to so overlapping ``t`` never mixes."""
+    from pathlib import Path as _Path
+
+    root = str(row.get("source_root") or row.get("clip_root") or row.get("root") or "")
+    sess = str(
+        row.get("session")
+        or row.get("session_id")
+        or row.get("clip")
+        or row.get("clip_id")
+        or row.get("run")
+        or row.get("segment")
+        or ""
+    )
+    if not root and not sess:
+        for path_key in ("strip", "frame", "image", "path", "state_path"):
+            val = row.get(path_key)
+            if isinstance(val, str) and val:
+                root = str(_Path(val).parent)
+                break
+    return (root, sess)
+
+
+def _extract_item_vid(item: Any) -> str | None:
+    if not isinstance(item, dict):
+        return None
+    for key in ("id", "vid", "track_id", "vehicle_id", "name"):
+        val = item.get(key)
+        if val is not None and str(val) != "":
+            return str(val)
+    return None
+
+
 def _row_lead_state(
     row: dict[str, Any],
     *,
     lane_half_width_m: float = 2.5,
     min_forward_m: float = 0.5,
-) -> tuple[str, tuple[float, float, float] | None] | None:
-    """Extract closest in-lane lead vehicle ``(x_m, y_m, speed_mps)`` from one state row.
+) -> tuple[str, tuple[float, float, float, str | None] | None] | None:
+    """Extract closest in-lane lead vehicle ``(x_m, y_m, speed_mps, vid)`` from one state row.
 
     Returns ``None`` when the row has no probed traffic/object data (e.g. off-tick
     ``traffic: null``), ``("clear", None)`` when probed with no in-lane lead, or
-    ``("lead", (x, y, speed))`` for the closest ahead vehicle in ego frame
+    ``("lead", (x, y, speed, vid))`` for the closest ahead vehicle in ego frame
     (``+x`` right, ``+y`` forward).
     """
     from collections.abc import Mapping
@@ -263,6 +296,7 @@ def _row_lead_state(
 
     tech = row.get("tech") if isinstance(row.get("tech"), Mapping) else row
     has_traffic = "traffic" in row or (isinstance(tech, Mapping) and "traffic" in tech)
+    raw_items: list[Any] | None = None
     if has_traffic:
         raw_t = row.get("traffic") if "traffic" in row else tech.get("traffic")
         if not isinstance(raw_t, list):
@@ -270,16 +304,20 @@ def _row_lead_state(
         packed = traffic_object_labels(row)
         objs = packed.get("objects")
         valid = packed.get("object_valid")
+        raw_items = raw_t
     elif isinstance(tech, Mapping) and ("objects" in tech or "tracks" in tech):
         packed = labels_from_tech(tech)
         objs = packed.get("objects")
         valid = packed.get("object_valid")
+        raw_o = tech.get("objects", tech.get("tracks"))
+        if isinstance(raw_o, list):
+            raw_items = raw_o
     else:
         return None
     if objs is None or valid is None:
         return None
 
-    best: tuple[float, float, float] | None = None
+    best: tuple[float, float, float, str | None] | None = None
     best_y = float("inf")
     for k in range(len(valid)):
         if float(valid[k]) <= 0.5:
@@ -293,7 +331,8 @@ def _row_lead_state(
             continue
         if y < best_y:
             best_y = y
-            best = (x, y, spd if math.isfinite(spd) else math.nan)
+            vid = _extract_item_vid(raw_items[k]) if (raw_items is not None and k < len(raw_items)) else None
+            best = (x, y, spd if math.isfinite(spd) else math.nan, vid)
     if best is None:
         return ("clear", None)
     return ("lead", best)
@@ -306,16 +345,20 @@ def attach_lead_targets(
     lane_half_width_m: float = 2.5,
     min_forward_m: float = 0.5,
     max_dt_s: float = 0.5,
+    max_accel_mps2: float = 12.0,
 ) -> dict[str, int]:
     """Attach multi-horizon ``lead_valid``, ``lead_values``, ``lead_mask`` to training rows.
 
     Reads ego-frame vehicles from ``state_rows`` (supporting both 2 Hz ``traffic``
     probes and ``tech.objects``) at ``t + dt`` for each horizon in
-    ``LEAD_HORIZONS_S`` (0, 2, 4, 6, 8, 10 s). Horizons without a probed future
-    row within ``max_dt_s`` stay ``NaN`` in ``lead_valid`` (masked out of both
-    presence BCE and regression loss).
+    ``LEAD_HORIZONS_S`` (0, 2, 4, 6, 8, 10 s).
+    - Observed no-lead horizons get ``lead_valid[h] = 0.0`` and ``lead_mask[h, :] = 1.0``
+      so presence BCE trains on negative examples while regression stays masked out.
+    - Unobserved / tail horizons stay ``NaN`` in ``lead_valid`` and ``0.0`` in ``lead_mask``.
+    - Acceleration ``a_mps2`` requires same-vehicle continuity (matching vehicle id when
+      present, bounded lateral/longitudinal jump, and ``|a| <= max_accel_mps2``).
     """
-    by_clip: dict[str, list[tuple[float, str, tuple[float, float, float] | None]]] = {}
+    by_clip: dict[tuple[str, str], list[tuple[float, str, tuple[float, float, float, str | None] | None]]] = {}
     for srow in state_rows:
         t_raw = srow.get("t")
         try:
@@ -331,10 +374,13 @@ def attach_lead_targets(
         )
         if state is None:
             continue
-        clip_key = str(srow.get("source_root") or "")
+        clip_key = _row_clip_key(srow)
         by_clip.setdefault(clip_key, []).append((t_val, state[0], state[1]))
 
-    clip_index: dict[str, tuple[np.ndarray, list[tuple[float, str, tuple[float, float, float] | None]]]] = {}
+    clip_index: dict[
+        tuple[str, str],
+        tuple[np.ndarray, list[tuple[float, str, tuple[float, float, float, str | None] | None]]],
+    ] = {}
     for clip_key, entries in by_clip.items():
         entries.sort(key=lambda item: item[0])
         clip_index[clip_key] = (np.asarray([e[0] for e in entries], dtype=np.float64), entries)
@@ -351,7 +397,7 @@ def attach_lead_targets(
             t0 = float(t_raw)
         except (TypeError, ValueError):
             t0 = math.nan
-        clip_key = str(row.get("source_root") or "")
+        clip_key = _row_clip_key(row)
         indexed = clip_index.get(clip_key)
 
         if math.isfinite(t0) and indexed is not None:
@@ -373,9 +419,12 @@ def attach_lead_targets(
                 t_hit, kind, vals = entries[best_idx]
                 valid_horizons += 1
                 if kind == "clear" or vals is None:
+                    # Observed negative horizon: train presence BCE toward 0;
+                    # regression stays masked out inside lead_forecast_loss because lead_valid == 0.
                     lead_valid[h] = 0.0
+                    lead_mask[h, :] = 1.0
                     continue
-                x, y, spd = vals
+                x, y, spd, vid_hit = vals
                 lead_valid[h] = 1.0
                 positive_horizons += 1
                 lead_values[h, 0] = x
@@ -385,14 +434,21 @@ def attach_lead_targets(
                 if math.isfinite(spd):
                     lead_values[h, 2] = spd
                     lead_mask[h, 2] = 1.0
-                    # Estimate longitudinal acceleration from nearest adjacent lead sample.
+                    # Estimate longitudinal acceleration only when adjacent sample is the same vehicle.
                     for step in (1, -1):
                         j = best_idx + step
                         if 0 <= j < n_entries and entries[j][1] == "lead" and entries[j][2] is not None:
                             dt_v = float(entries[j][0]) - float(t_hit)
-                            v_adj = float(entries[j][2][2])
-                            if 0.1 <= abs(dt_v) <= 2.5 and math.isfinite(v_adj):
-                                lead_values[h, 3] = (v_adj - spd) / dt_v
+                            x_adj, y_adj, v_adj, vid_adj = entries[j][2]
+                            if not (0.1 <= abs(dt_v) <= 2.5 and math.isfinite(v_adj)):
+                                continue
+                            if vid_hit is not None and vid_adj is not None and vid_adj != vid_hit:
+                                continue
+                            if abs(x_adj - x) > 1.5 or abs(y_adj - y) > (2.0 + 15.0 * abs(dt_v)):
+                                continue
+                            accel = (v_adj - spd) / dt_v
+                            if abs(accel) <= float(max_accel_mps2):
+                                lead_values[h, 3] = accel
                                 lead_mask[h, 3] = 1.0
                                 break
 

@@ -42,7 +42,7 @@ from gvd_test_env import skip_check  # noqa: E402
 try:
     from hypothesis import HealthCheck, given, settings
     from hypothesis import strategies as st
-except ImportError:  # dev-only dep (requirements-dev.txt)
+except ImportError:  # dev-only dep (hypothesis, pinned in requirements.txt)
     given = None
 
 import python.runtime.state_io as S  # noqa: E402
@@ -396,7 +396,7 @@ def _run_hypothesis_props_or_skip() -> None:
         return
     if _ci_requires_hypothesis():
         raise SystemExit("FAIL hypothesis_properties: hypothesis is not installed under CI "
-                         "(CI must install requirements-dev.txt).")
+                         "(CI must install requirements.txt, which pins hypothesis).")
     skip_check("hypothesis_properties", "hypothesis not installed (dev-only dep; CI installs it)")
 
 

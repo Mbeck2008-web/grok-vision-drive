@@ -6,7 +6,7 @@ Windows-friendly: double-click ``scripts\\make_release_zip.bat`` or run
 
 Ships the **retail** slice a player double-clicks:
   install.bat / uninstall.bat / play_gvd.bat, beamng_mod/, python/ (runtime),
-  config/, requirements.txt + requirements-retail.txt, LICENSE, README.md,
+  config/, requirements.txt, LICENSE, README.md,
   AGENTS.md, docs/*.md, docs/media/ (synthetic README shots), VERSION.txt.
 
 Never ships: data/clips/, extra weights (*.pt, e2e ONNX, random blobs),
@@ -45,9 +45,8 @@ INCLUDE_FILES = (
     "AGENTS.md",
 )
 INCLUDE_GLOBS = (
-    # Retail zip: base + retail only (no beamng/perception/viz extras).
+    # Retail zip: the single requirements.txt (beamngpy listed, ultralytics commented out).
     "requirements.txt",
-    "requirements-retail.txt",
     "docs/*.md",
     "docs/media/*.md",
     "docs/media/*.png",
@@ -67,7 +66,6 @@ MUST_HAVE = (
     "LICENSE",
     "README.md",
     "requirements.txt",
-    "requirements-retail.txt",
     "beamng_mod/scripts/gvd/modScript.lua",
     "beamng_mod/lua/ge/extensions/gvd/main.lua",
     "beamng_mod/ui/modules/apps/GVD/app.json",
@@ -235,7 +233,7 @@ def version_text(version: str) -> str:
         *HONESTY_LINES,
         "",
         "Install: double-click install.bat -> restart BeamNG -> enable GVD in Mod Manager.",
-        "Play:    double-click play_gvd.bat (needs Python 3 + pip install -r requirements-retail.txt).",
+        "Play:    double-click play_gvd.bat (needs Python 3 + pip install -r requirements.txt).",
         "Remove:  double-click uninstall.bat.",
     ]
     return "\r\n".join(lines) + "\r\n"

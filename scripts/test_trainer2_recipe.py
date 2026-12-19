@@ -476,7 +476,8 @@ def check_recipe_off_is_bit_identical() -> None:
     want_new = {"no_ssl_pretrain": False, "ssl_epochs": 1, "ssl_max_rows": 4000,
                 "recipe": "", "stage": "", "accum": 0, "kd": False,
                 "holdout_clips": "", "holdout_buffer_m": 10.0,
-                "laplace_uncert": False, "lead_forecast": False, "sector_tokens": None}
+                "laplace_uncert": False, "lead_forecast": False, "sector_tokens": None,
+                "canonical_warp": False}
     assert new == want_new, new
     print(f"recipe off: {len(want)} pre-existing train_scene argparse defaults == main 8ce34d5 pin OK "
           f"({len(added)} newer flag(s) pinned exactly: {added})")

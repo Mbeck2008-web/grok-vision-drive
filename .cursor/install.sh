@@ -19,7 +19,7 @@ if command -v apt-get >/dev/null 2>&1; then
 fi
 
 # Python virtualenv with the retail (1-cam window) + viz runtime deps.
-# Windows-only wheels in requirements-retail.txt are guarded by platform markers
+# Windows-only wheels in requirements.txt are guarded by platform markers
 # and are simply skipped on Linux.
 if [ ! -x ".venv/bin/python" ]; then
   python3 -m venv .venv
@@ -27,6 +27,6 @@ fi
 # shellcheck disable=SC1091
 . .venv/bin/activate
 python -m pip install --upgrade pip
-pip install -r requirements-retail.txt -r requirements-viz.txt
+pip install -r requirements.txt
 
 echo "[gvd-install] done: $(python --version) | $(python -c 'import cv2; print("opencv", cv2.__version__)')"

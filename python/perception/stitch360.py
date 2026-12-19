@@ -196,11 +196,24 @@ def forward_lane_view(bgr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(bgr[:, x0:x1])
 
 
-def stitch_frames(frames: Mapping[str, Any] | Any | None) -> Stitch360:
+def stitch_frames(
+    frames: Mapping[str, Any] | Any | None,
+    *,
+    canonical_warp: bool = False,
+    warp_rig: Any = None,
+) -> Stitch360:
     """Lay delivered frames into one strip. Missing slots stay empty."""
     if frames is not None and not isinstance(frames, Mapping) and hasattr(frames, "frames"):
         frames = getattr(frames, "frames")
     src: Mapping[str, Any] = frames if isinstance(frames, Mapping) else {}
+    rig = None
+    if canonical_warp:
+        if warp_rig is not None:
+            rig = warp_rig
+        else:
+            from python.viz.cam_warp import default_canonical_rig
+
+            rig = default_canonical_rig()
 
     n = len(STITCH_ORDER)
     width = n * SECTOR_W + (n - 1) * GAP_PX
@@ -213,7 +226,10 @@ def stitch_frames(frames: Mapping[str, Any] | Any | None) -> Stitch360:
         ego_span: tuple[int, int] | None = None
         present = raw is not None
         if raw is not None:
-            placed = _resize(raw, SECTOR_W, SECTOR_H)
+            if rig is not None:
+                placed = rig.warp_frame(cam_id, raw, SECTOR_W, SECTOR_H)
+            else:
+                placed = _resize(raw, SECTOR_W, SECTOR_H)
             ego_span = ego_columns(cam_id, SECTOR_W)
             if ego_span is not None:
                 x0e, x1e = ego_span

@@ -1,6 +1,6 @@
 """Optional Foxglove WebSocket publisher. Inference stays vision-only.
 
-Install: pip install -r requirements-foxglove.txt
+Install: pip install -r requirements.txt
 Enable: config/sensors.yaml foxglove.enabled=true, GVD_FOXGLOVE=1, or --foxglove.
 Connect the Foxglove app to ws://127.0.0.1:8765. Missing SDK → honest skip.
 """
@@ -32,7 +32,7 @@ class FoxgloveBridge:
             import foxglove  # type: ignore
         except Exception as e:
             self.note = f"foxglove-sdk missing ({e})"
-            print(f"[GVD] Foxglove off: {self.note}. pip install -r requirements-foxglove.txt", flush=True)
+            print(f"[GVD] Foxglove off: {self.note}. pip install -r requirements.txt", flush=True)
             return
         try:
             kwargs: dict[str, Any] = {"port": self.port}

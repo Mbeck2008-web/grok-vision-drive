@@ -252,10 +252,19 @@ def support_ref_drop(view: SourceFrame, moving_mask=None, support_map=None, dyna
         valid = np.isfinite(d) & (d > 0.0)
     sem = view.labels
     mv = np.zeros((h, w), bool)
+    sup = None
+    if support_map is not None:  # validated whenever given, whatever min_support
+        sup = np.asarray(support_map)
+        if sup.shape != (h, w):
+            raise ValueError("support_map shape mismatch")
+        if sup.dtype.kind not in "uib":
+            raise ValueError("support_map must be an integer SPECTRA-style map")
     if moving_mask is not None:
         m = np.asarray(moving_mask)
         if m.shape != (h, w):
             raise ValueError("moving_mask shape mismatch")
+        if m.dtype.kind not in "uib":
+            raise ValueError("moving_mask must be bool or integer")
         mv |= m if m.dtype == bool else ((m == 255) if m.size and int(m.max()) > 1 else m.astype(bool))
     elif dynamic_ids is not None and sem is not None:
         mv |= np.isin(np.asarray(sem), list(dynamic_ids))
@@ -273,8 +282,10 @@ def support_ref_drop(view: SourceFrame, moving_mask=None, support_map=None, dyna
             grown |= pad[:, k:k + w]
         mv = grown
     drop = mv.copy()
+    if sup is not None:
+        drop |= sup == 255  # SPECTRA support 255 = no depth: dropped even when min_support == 0
     if float(min_support) > 0.0:
-        if support_map is None:
+        if sup is None:
             conf = np.where(valid, 1.0, 0.0)  # sensor depth: every valid pixel observed, interior confidence 1
             b = 4
             ramp = np.ones((h, w))
@@ -284,11 +295,9 @@ def support_ref_drop(view: SourceFrame, moving_mask=None, support_map=None, dyna
                 ramp = np.clip(np.minimum(rr, cc) / float(b), 0.0, 1.0)
             conf = np.where(valid, 0.75 + 0.25 * ramp, 0.0)
         else:
-            s = np.asarray(support_map)
-            if s.shape != (h, w):
-                raise ValueError("support_map shape mismatch")
+            s = sup
             observed = valid & (s == 0)
-            filled = valid & ~observed
+            filled = valid & ~observed & (s != 255)
             sv = s.astype(np.float64)
             fd = np.where((sv >= 1) & (sv <= 254), sv, 254.0)
             b = 4

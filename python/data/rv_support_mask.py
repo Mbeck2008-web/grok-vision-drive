@@ -165,6 +165,7 @@ def depth_support(
     * neither: every valid depth pixel is observed (GVD BeamNG sensor depth).
     Confidence: observed = OBSERVED_BORDER_MIN + (1 - OBSERVED_BORDER_MIN) * border ramp (1 in the interior);
     filled = FILLED_CONF_MAX * exp(-(d - 1) / FILLED_DECAY_PX) in (0, FILLED_CONF_MAX]; invalid = 0.
+    With a support map, support == 255 (SUPPORT_NO_DEPTH) is invalid: not valid, confidence 0.
     """
     d = _as_depth(depth)
     valid, _nonfinite = valid_depth_mask(d, zero_is_invalid=zero_is_invalid)
@@ -176,10 +177,11 @@ def depth_support(
         s = _same_shape("support", np.asarray(support), shape)
         if s.dtype.kind not in "uib":
             raise ValueError("support must be an integer SPECTRA-style map")
+        valid = valid & (s != SUPPORT_NO_DEPTH)  # SPECTRA 255 = no depth, even where dense depth is > 0
         observed = valid & (s == SUPPORT_MEASURED)
         filled = valid & ~observed
         sv = s.astype(np.float64)
-        fill_d = np.where(filled, np.where((sv >= 1) & (sv <= SUPPORT_FILLED_MAX), sv, float(SUPPORT_FILLED_MAX)), 0.0)
+        fill_d = np.where(filled, sv, 0.0)
     elif sparse is not None:
         sp = _same_shape("sparse", np.asarray(sparse), shape)
         sp_valid, _ = valid_depth_mask(sp, zero_is_invalid=zero_is_invalid)

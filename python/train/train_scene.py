@@ -432,6 +432,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--laplace-uncert",
+        action="store_true",
+        help=(
+            "Opt-in Laplace NLL uncertainty scales (mu + scale b) on continuous lane and object targets. "
+            "Off by default; zero change to default checkpoints or outputs."
+        ),
+    )
+    parser.add_argument(
+        "--lead-forecast",
+        action="store_true",
+        help=(
+            "Opt-in lead-in-path forecast head (offset + speed/accel at 2 s steps to 10 s) on the shared "
+            "8-camera GRU state. Off by default; zero change to default checkpoints or outputs."
+        ),
+    )
+    parser.add_argument(
         "--aux-depth",
         action="store_true",
         help="Training-only depth aux from raw/<cam>_depth (uint16 cm PNG). Not an inference input.",
@@ -928,8 +944,20 @@ def _prediction_at(pred: ScenePrediction, index: int) -> ScenePrediction:
     from python.train.scene_net import CTL_OUTPUT_FIELDS
 
     extra = {name: getattr(pred, name)[index] for name in CTL_OUTPUT_FIELDS if getattr(pred, name, None) is not None}
-    # Training-only aux / road_edge: must travel with the slice or scene_loss skips them.
-    for name in ("aux_depth", "aux_depth_far", "aux_sem_logits", "road_edge", "stop_line"):
+    # Training-only aux / road_edge / opt-in Laplace & lead: must travel with the slice or scene_loss skips them.
+    for name in (
+        "aux_depth",
+        "aux_depth_far",
+        "aux_sem_logits",
+        "road_edge",
+        "stop_line",
+        "lanes_scale",
+        "lane_gt_scale",
+        "objects_scale",
+        "lead_prob",
+        "lead_mu",
+        "lead_scale",
+    ):
         value = getattr(pred, name, None)
         if value is not None:
             extra[name] = value[index]
@@ -947,6 +975,8 @@ def _loss_terms(net: Any) -> tuple[str, ...]:
         extra.append("road_edge")
     if bool(getattr(net, "stop_line", False)):
         extra.append("stop_line")
+    if bool(getattr(net, "lead_forecast", False)):
+        extra.append("lead_forecast")
     if bool(getattr(net, "aux_sensors", False)):
         extra.extend(("aux_depth", "aux_sem"))
     return tuple(LOSS_TERMS) + tuple(extra)
@@ -1818,6 +1848,7 @@ def _optimizer_step(
             step = scene_loss(
                 one, _as_target(labels, device), heads, lane_loss=lane_loss, conf_weight=conf_weight,
                 ctl_weight=ctl_weight, ctl_loss=ctl_loss, aux_depth_weight=aux_depth_w, aux_sem_weight=aux_sem_w, road_edge_weight=float(road_edge_weight),
+                laplace_uncert=bool(getattr(net, "laplace_uncert", False)),
             )
             if trace is not None and trace.get("print_shapes") and not trace.get("shapes_printed"):
                 _print_step_shapes(image, one, step, state)
@@ -2028,6 +2059,7 @@ def _optimizer_group(
             step = scene_loss(
                 one, _as_target(labels, device), heads, lane_loss=lane_loss, conf_weight=conf_weight,
                 ctl_weight=ctl_weight, ctl_loss=ctl_loss, aux_depth_weight=aux_depth_w, aux_sem_weight=aux_sem_w, road_edge_weight=float(road_edge_weight),
+                laplace_uncert=bool(getattr(net, "laplace_uncert", False)),
             )
             value = step["total"]
             total = value if total is None else total + value
@@ -2240,6 +2272,7 @@ def _eval_sequence(
                 step = scene_loss(
                     one, target, heads, conf_weight=conf_weight, ctl_weight=ctl_weight, aux_depth_weight=aux_depth_w, aux_sem_weight=aux_sem_w, road_edge_weight=float(road_edge_weight),
                     ctl_loss=ctl_loss,
+                    laplace_uncert=bool(getattr(net, "laplace_uncert", False)),
                 )
                 if aux_eval is not None:
                     _measure_aux(aux_eval, one, target)
@@ -2722,6 +2755,8 @@ def train_directory(
     exact_epochs: int | None = None,
     ctl_cond: bool = False,
     route_cond: bool = False,
+    laplace_uncert: bool = False,
+    lead_forecast: bool = False,
     ctl_loss: str = "huber",
     val_worst: int = VAL_WORST_N,
     val_worst_png: bool = False,
@@ -2791,6 +2826,8 @@ def train_directory(
         raise SystemExit("--heads ...,depth_hires needs --aux-depth (it replaces the 12x16 aux_depth grid)")
     if use_stop_line and backbone not in ("", "scratch"):
         raise SystemExit("stop_line is wired into the scratch net only (--backbone scratch)")
+    if (laplace_uncert or lead_forecast) and backbone not in ("", "scratch"):
+        raise SystemExit("--laplace-uncert / --lead-forecast are wired into the scratch net only (--backbone scratch)")
     if use_ctl and backbone not in ("", "scratch"):
         raise SystemExit("ctl is wired into the scratch net only (--backbone scratch)")
     if ctl_cond and not use_ctl:
@@ -3093,6 +3130,14 @@ def train_directory(
     print(sign_counts_line(attach_sign_labels(rows, default_root=sidecar_root)), flush=True)
     if use_stop_line:
         print(stop_counts_line(attach_stop_lines(rows, default_root=sidecar_root)), flush=True)
+    if lead_forecast:
+        from python.train.laplace_loss import attach_lead_targets
+
+        lead_counts = attach_lead_targets(state_rows, rows)
+        print(
+            f"lead_forecast targets: rows={lead_counts['rows']} valid_horizons={lead_counts['valid_horizons']} positive={lead_counts['positive_horizons']}",
+            flush=True,
+        )
     if route_cond:
         from python.train.route_cond import attach_route_cmds, route_counts_line
 
@@ -3199,6 +3244,8 @@ def train_directory(
                     stop_line=use_stop_line,
                     route_cond=bool(route_cond),
                     depth_hires=use_depth_hires,
+                    laplace_uncert=bool(laplace_uncert),
+                    lead_forecast=bool(lead_forecast),
                     **dict(model_net_kwargs or {}),
                 ).to(device)
                 if grad_ckpt:
@@ -3488,6 +3535,8 @@ def train_directory(
             **({"ctl_cond_dim": int(ctl_cond_dim)} if ctl_cond_dim else {}),
             **({"ctl_loss": ctl_kind} if ctl_kind != "huber" else {}),
             **({"route_cond": True} if route_cond else {}),
+            **({"laplace_uncert": True} if laplace_uncert else {}),
+            **({"lead_forecast": True} if lead_forecast else {}),
             "heads": list(train_heads or ()),
             "scale": float(input_scale),
             "backbone": str(backbone),
@@ -4659,6 +4708,8 @@ def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[s
         ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
         ctl_cond=bool(args.ctl_cond),
         route_cond=bool(args.route_cond),
+        laplace_uncert=bool(getattr(args, "laplace_uncert", False)),
+        lead_forecast=bool(getattr(args, "lead_forecast", False)),
         ctl_loss=str(args.ctl_loss),
         init_head_bias=bool(args.init_head_bias),
         eval_chunk=int(args.eval_chunk),
@@ -5261,6 +5312,8 @@ def main(argv: list[str] | None = None) -> None:
                 ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
                 ctl_cond=bool(args.ctl_cond),
                 route_cond=bool(args.route_cond),
+                laplace_uncert=bool(getattr(args, "laplace_uncert", False)),
+                lead_forecast=bool(getattr(args, "lead_forecast", False)),
                 ctl_loss=str(args.ctl_loss),
                 init_head_bias=bool(args.init_head_bias),
                 eval_chunk=int(args.eval_chunk),

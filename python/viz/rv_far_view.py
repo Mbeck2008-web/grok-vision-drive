@@ -38,6 +38,9 @@ RV_FAR_MAX_SPLAT_RADIUS_PX: int = 8
 # Surface-following splat footprint is capped at this multiple of the pixel's lateral footprint
 # (d / f): enough to close grazing-angle road gaps without turning foliage edges into big blocks.
 RV_FAR_FOOT_MAX_STRETCH: float = 6.0
+# rv-render-speed: opt-in per-stage timer of render_splats, None (default) = no timing. Set it to a callable taking a stage
+# name, e.g. python.viz.rv_stage_timer.StageTimer(): called with "begin" at entry, then with each stage name at its end.
+RENDER_STAGE_TIMER = None
 
 # GVD ice-blue (stage.py ICE_HI is BGR (248, 238, 214) -> RGB (214, 238, 248)).
 ICE_EDGE_RGB: tuple[int, int, int] = (214, 238, 248)
@@ -316,6 +319,9 @@ def render_splats(
     Splat size covers the source pixel's footprint (``foot_m``) at its chase depth. The only depth
     test is in front of the near plane and inside the (unbounded) far plane.
     """
+    tm = RENDER_STAGE_TIMER
+    if tm is not None:
+        tm("begin")
     h, w = int(chase.height), int(chase.width)
     out_rgb = np.empty((h, w, 3), np.uint8)
     out_rgb[:] = np.asarray(UNKNOWN_RGB, np.uint8)
@@ -323,6 +329,8 @@ def render_splats(
     out_obs = np.zeros((h, w), bool)
     out_lab = np.full((h, w), -1, np.int32) if labels is not None else None
     out_hgt = np.zeros((h, w), np.float32)
+    if tm is not None:
+        tm("alloc")
     p = np.asarray(pts, np.float64).reshape(-1, 3)
     n0 = p.shape[0]
     if n0 == 0:
@@ -345,32 +353,44 @@ def render_splats(
         return SplatRender(out_rgb, out_depth, out_obs, out_lab, 0, out_hgt)
     size = chase.fy * foot[idx] / zc
     rad = np.clip(np.floor(size * 0.5 + 0.25), 0, int(max_radius_px)).astype(np.int64)
-    ys_l, xs_l, zs_l, src_l = [], [], [], []
-    for r in np.unique(rad):
-        sel = np.nonzero(rad == r)[0]
-        offs = np.arange(-r, r + 1, dtype=np.int64)
-        dy, dx = np.meshgrid(offs, offs, indexing="ij")
-        dy = dy.reshape(-1)
-        dx = dx.reshape(-1)
-        ys_l.append((v[sel, None] + dy[None, :]).reshape(-1))
-        xs_l.append((u[sel, None] + dx[None, :]).reshape(-1))
-        zs_l.append(np.repeat(zc[sel], dy.size))
-        src_l.append(np.repeat(sel, dy.size))
-    ys = np.concatenate(ys_l)
-    xs = np.concatenate(xs_l)
-    zs = np.concatenate(zs_l)
-    src = np.concatenate(src_l)
-    keep = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
-    ys, xs, zs, src = ys[keep], xs[keep], zs[keep], src[keep]
-    order = np.lexsort((src, -zs))  # farthest first, nearest written last
-    ys, xs, zs, src = ys[order], xs[order], zs[order], src[order]
-    ci = idx[src]
-    out_rgb[ys, xs] = np.asarray(cols, np.uint8).reshape(-1, 3)[ci]
-    out_depth[ys, xs] = zs.astype(np.float32)
-    out_obs[ys, xs] = True
+    if tm is not None:
+        tm("project")
+    # rv-render-speed: same result as writing every splat entry in painter's order (farthest first, equal depth -> higher
+    # on-screen index last; the last write to a pixel wins), without the entry-sized arrays, bounds test and lexsort.
+    # The winner of a pixel is the covering point of highest painter rank, so rank the POINTS once and, per splat offset,
+    # scatter max(rank) into a canvas padded by the largest radius (centres are on screen: no bounds test). Points go in
+    # ascending rank, so a pixel hit twice within one offset (same centre) keeps the higher rank as the last write.
+    po = np.lexsort((np.arange(zc.size), -zc))  # on-screen point indices in painter order; rank of po[i] is i
+    rp = rad[po]
+    pad = int(rp.max())
+    wp = w + 2 * pad
+    cflat = (v[po] + pad) * wp + (u[po] + pad)
+    win = np.full((h + 2 * pad) * wp, -1, np.int64)
+    if tm is not None:
+        tm("rank")
+    for m in range(pad + 1):  # ring m = offsets with max(|dy|, |dx|) == m, drawn by every point of radius >= m
+        sel = np.nonzero(rp >= m)[0] if m else np.arange(rp.size)
+        cf = cflat[sel]
+        ring = [(dy, dx) for dy in range(-m, m + 1) for dx in range(-m, m + 1) if max(abs(dy), abs(dx)) == m]
+        for dy, dx in ring:
+            f = cf + (dy * wp + dx)
+            win[f] = np.maximum(win[f], sel)
+    if tm is not None:
+        tm("splat")
+    win = win.reshape(h + 2 * pad, wp)[pad:pad + h, pad:pad + w]
+    py, px = np.nonzero(win >= 0)
+    k = po[win[py, px]]  # winning point per covered pixel (index into the on-screen set)
+    ci = idx[k]
+    if tm is not None:
+        tm("resolve")
+    out_rgb[py, px] = np.asarray(cols, np.uint8).reshape(-1, 3)[ci]
+    out_depth[py, px] = zc[k].astype(np.float32)
+    out_obs[py, px] = True
     if out_lab is not None:
-        out_lab[ys, xs] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
-    out_hgt[ys, xs] = p[ci, 2].astype(np.float32)
+        out_lab[py, px] = np.asarray(labels).reshape(-1)[ci].astype(np.int32)
+    out_hgt[py, px] = p[ci, 2].astype(np.float32)
+    if tm is not None:
+        tm("write")
     return SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size), out_hgt)
 
 

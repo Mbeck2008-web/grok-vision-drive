@@ -749,6 +749,56 @@ def check_plan_label_input_guards() -> None:
     print("check_plan_label_input_guards OK")
 
 
+def check_qc_masked_rows_zero_plan_targets() -> None:
+    """Skeptic R2 Minor (mutant R2f): clip_qc_masked / driving_target_masked rows must not train the plan heads."""
+    torch = _torch()
+    if torch is None:
+        skip_check("check_qc_masked_rows_zero_plan_targets", "torch not installed")
+        return
+    from python.train.plan_labels import attach_plan_targets
+    from python.train.scene_net import SceneNet, labels_for_row, scene_loss
+    from python.train.train_scene import _as_target, _prediction_at
+
+    tt = np.linspace(0.0, 14.0, 141)
+    rows = _make_straight_rows(tt, speed_mps=9.0)
+    for j, r in enumerate(rows):
+        r["i"] = j
+        r["t"] = float(tt[j])
+    train_rows = [dict(r) for r in rows]
+    attach_plan_targets(rows, train_rows)
+
+    torch.manual_seed(3)
+    net = SceneNet(plan_head=True).eval()
+    strip = _plan_strip(torch, 1)
+    with torch.no_grad():
+        pred, _ = net(strip, 0.2, net.initial_state(batch=1))
+    one = _prediction_at(pred, 0) if pred.plan_traj is not None and pred.plan_traj.dim() == 3 else pred
+
+    def plan_loss_of(row: dict) -> tuple[dict, float]:
+        lab = labels_for_row(row)
+        assert "plan_mask" in lab and "plan_action_valid" in lab, sorted(lab)
+        with torch.no_grad():
+            loss = scene_loss(one, _as_target(lab, "cpu"))
+        return lab, float(loss["plan"].detach())
+
+    # Positive control: unmasked row keeps valid plan targets and a nonzero plan loss.
+    lab_ok, loss_ok = plan_loss_of(dict(train_rows[0]))
+    assert float(np.asarray(lab_ok["plan_mask"]).sum()) > 0.0, lab_ok["plan_mask"]
+    assert float(np.asarray(lab_ok["plan_action_valid"]).sum()) > 0.0, lab_ok["plan_action_valid"]
+    assert loss_ok > 0.0, loss_ok
+
+    for flag in ("clip_qc_masked", "driving_target_masked"):
+        row = dict(train_rows[0])
+        row[flag] = True
+        lab, loss = plan_loss_of(row)
+        pm = np.asarray(lab["plan_mask"])
+        pav = np.asarray(lab["plan_action_valid"])
+        assert pm.shape == np.asarray(lab_ok["plan_mask"]).shape and np.all(pm == 0.0), (flag, pm)
+        assert pav.shape == (2,) and np.all(pav == 0.0), (flag, pav)
+        assert loss == 0.0, (flag, loss)
+    print("check_qc_masked_rows_zero_plan_targets OK")
+
+
 def main() -> None:
     check_horizon_grid()
     check_ego_frame_straight_and_turn()
@@ -761,6 +811,7 @@ def main() -> None:
     check_epoch_ckpt_plan_roundtrip()
     check_plan_head_cli_and_loss()
     check_plan_label_input_guards()
+    check_qc_masked_rows_zero_plan_targets()
     print("ALL op_plan_action_head CHECKS PASSED")
 
 

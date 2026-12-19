@@ -41,7 +41,7 @@ from python.debug.lane_targets import (  # noqa: E402
 try:
     from hypothesis import HealthCheck, given, settings
     from hypothesis import strategies as st
-except ImportError:  # dev-only dep (requirements-dev.txt)
+except ImportError:  # dev-only dep (hypothesis, pinned in requirements.txt)
     given = None
 
 SHORT = {"lane_gt": [0.4, -1.5, 2.3], "lane_gt_valid": [1, 1, 1]}

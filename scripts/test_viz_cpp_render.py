@@ -222,7 +222,7 @@ def _start_xvfb():
 
 
 def _grab_display_rgb(display: str):
-    """Screenshot the X display with mss (requirements-retail).
+    """Screenshot the X display with mss (requirements.txt).
 
     A hand-rolled libX11 ctypes grab SIGSEGVed the CI suite
     (test_viz_cpp_render.py exit -11) because untyped X11 calls

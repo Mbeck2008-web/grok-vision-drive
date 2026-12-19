@@ -137,18 +137,35 @@ def _clear_ego(cam_id: str, placed: np.ndarray) -> np.ndarray:
     return placed
 
 
-def place_sector(cam_id: str, img: np.ndarray) -> np.ndarray:
-    """One camera's sector pixels: fit to the sector, then the ego-edge mask.
+def place_sector(
+    cam_id: str,
+    img: np.ndarray,
+    *,
+    canonical_warp: bool = False,
+    warp_rig: Any = None,
+) -> np.ndarray:
+    """One camera's sector pixels: fit (or canonical warp) to the sector, then ego-edge mask.
 
     The one function the live strip (``compose_strip``) and the training frame
     cache (``frame_cache.build_frame_cache``) both call, so their sectors are
     byte-equal.
     """
     width = sector_width(cam_id)
+    if canonical_warp:
+        if warp_rig is None:
+            from python.viz.cam_warp import default_canonical_rig
+
+            warp_rig = default_canonical_rig()
+        return _clear_ego(cam_id, warp_rig.warp_frame(cam_id, img, width, CANVAS_H))
     return _clear_ego(cam_id, _fit(img, width, CANVAS_H))
 
 
-def compose_strip(frames: Mapping[str, Any] | None) -> np.ndarray:
+def compose_strip(
+    frames: Mapping[str, Any] | None,
+    *,
+    canonical_warp: bool = False,
+    warp_rig: Any = None,
+) -> np.ndarray:
     """Paint this call's pictures onto a fresh canvas.
 
     A missing camera stays black. No sector is filled from a previous call.
@@ -161,7 +178,9 @@ def compose_strip(frames: Mapping[str, Any] | None) -> np.ndarray:
             img = _picture(src.get("cam_main"))
         if img is None:
             continue
-        canvas[:, sec.x0 : sec.x1] = place_sector(sec.cam_id, img)
+        canvas[:, sec.x0 : sec.x1] = place_sector(
+            sec.cam_id, img, canonical_warp=canonical_warp, warp_rig=warp_rig
+        )
     return canvas
 
 

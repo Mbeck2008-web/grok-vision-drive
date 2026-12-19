@@ -24,6 +24,7 @@ Rules (``docs/specs/labels_v4.md``):
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -39,7 +40,15 @@ OCC_OTHER, OCC_DRIVABLE, OCC_VEHICLE = 0, 1, 2
 # (sgt_2h_20261105: CAR, TRUCK, TRUCK_TRAILERS). Exact names only.
 VEHICLE_CLASS_ALLOWLIST = frozenset({"CAR", "TRUCK", "TRUCK_TRAILERS"})
 # Same recording: STREET is the road surface, DRIVING_INSTRUCTIONS the paint on it.
-OCC_DRIVABLE_ALLOWLIST = DRIVABLE_CLASS_ALLOWLIST | frozenset({"STREET", "DRIVING_INSTRUCTIONS"})
+OCC_DRIVABLE_ALLOWLIST = DRIVABLE_CLASS_ALLOWLIST | frozenset({
+    "STREET",
+    "DRIVING_INSTRUCTIONS",
+    "DASHED_LINE",
+    "SOLID_LINE",
+    "ZEBRA_CROSSING",
+    "COBBLESTONE",
+    "SPEED_BUMP",
+})
 # Pixel stride for back-projection (each camera). Stride 2 keeps 68% of the
 # stride-1 cells at 11% of the time on a real frame (spec, measurements).
 PIXEL_STRIDE = 2
@@ -140,12 +149,15 @@ def vehicles_in_ego(traffic: Any, ego: Mapping[str, Any] | None) -> list[dict[st
             c = world_to_ego(np.asarray([car["pos"]], dtype=np.float64), ego["pos"], ego["dir"], ego.get("up"))[0]
         except Exception:
             continue
+        if not np.isfinite(c).all():
+            continue
         row: dict[str, Any] = {"center": c, "name": str(car.get("name") or "")}
         if car.get("dir") is not None:
             d = world_to_ego(np.asarray([car["dir"]], dtype=np.float64), (0, 0, 0), ego["dir"], ego.get("up"))[0]
-            row["yaw"] = float(np.arctan2(d[0], d[1]))
-        size = [car.get(k) for k in ("length", "width", "height")]
-        if all(isinstance(s, (int, float)) and s > 0 for s in size):
+            if np.isfinite(d[:2]).all() and float(np.hypot(d[0], d[1])) > 1e-9:
+                row["yaw"] = float(np.arctan2(d[0], d[1]))
+        size = [car.get(k) if car.get(k) is not None else car.get(f"{k}_m") for k in ("length", "width", "height")]
+        if all(not isinstance(s, bool) and isinstance(s, (int, float)) and math.isfinite(float(s)) and float(s) > 0 for s in size):
             row["size"] = tuple(float(s) for s in size)
         out.append(row)
     return out
@@ -210,19 +222,30 @@ def build_occ_labels(
             cam = cam.scaled(max(d.shape))
             if (d.shape[1], d.shape[0]) != (cam.width, cam.height):
                 raise ValueError(f"{cid} depth {d.shape} does not match camera {cam.width}x{cam.height}")
+        if sem is not None:
+            sem_arr = np.asarray(sem)
+            if sem_arr.shape != d.shape:
+                raise ValueError(f"{cid} sem {sem_arr.shape} does not match depth {d.shape}")
+        else:
+            sem_arr = None
         vs, us = np.mgrid[s // 2 : d.shape[0] : s, s // 2 : d.shape[1] : s]
         us, vs = us.reshape(-1), vs.reshape(-1)
-        dm = d[vs, us].astype(np.float64) / 100.0
-        valid = dm > 0.0
-        hit = valid & (dm < FAR_FRAC * cam.far_m)
+        raw_d = d[vs, us]
+        dm = raw_d.astype(np.float64) / 100.0
+        valid = np.isfinite(dm) & (dm > 0.0)
+        if d.dtype == np.uint16:
+            eff_far = min(float(cam.far_m), 655.35)
+            hit = valid & (raw_d < 65535) & (dm < FAR_FRAC * eff_far)
+        else:
+            hit = valid & (dm < FAR_FRAC * float(cam.far_m))
         used.append(cid)
         # Occupied cells from hits.
         if np.any(hit):
             pts = backproject(cam, dm[hit], us[hit], vs[hit], radial=radial)
             keep = grid.inside(pts) & ~_ego_clear(pts)
             pts = pts[keep]
-            if sem is not None:
-                c = lut[np.asarray(sem)[vs[hit], us[hit]][keep]]
+            if sem_arr is not None:
+                c = lut[sem_arr[vs[hit], us[hit]][keep]]
             else:
                 c = np.zeros((pts.shape[0],), dtype=np.uint8)
             all_keys.append(grid.keys_of(pts))
@@ -254,6 +277,8 @@ def build_occ_labels(
         if "size" in v:
             bk = np.unique(_box_cells(grid, v))
             bk = bk[bk >= 0]
+            if bk.size:
+                bk = bk[~_ego_clear(grid.centers_of_keys(bk))]
             merged = np.union1d(keys, bk)
             mcls = np.zeros(merged.shape, dtype=np.uint8)
             mcls[np.searchsorted(merged, keys)] = cls

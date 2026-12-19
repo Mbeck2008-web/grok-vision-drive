@@ -88,7 +88,9 @@ class OccGrid:
         keys = np.full(p.shape[:-1], -1, dtype=np.int64)
         ok = self.inside(p)
         if np.any(ok):
-            keys[ok] = self.key_of_cell(self.cell_of(p[ok]))
+            hi_cell = np.array(self.shape, dtype=np.int64) - 1
+            cells = np.clip(self.cell_of(p[ok]), 0, hi_cell)
+            keys[ok] = self.key_of_cell(cells)
         return keys
 
     def centers_of_keys(self, key: np.ndarray) -> np.ndarray:
@@ -112,10 +114,20 @@ class PinholeCam:
     fov_v_deg: float
     near_m: float
     far_m: float
+    cx: float | None = None
+    cy: float | None = None
 
     @property
     def focal_px(self) -> float:
         return (float(self.height) / 2.0) / math.tan(math.radians(float(self.fov_v_deg)) / 2.0)
+
+    @property
+    def cx_px(self) -> float:
+        return float(self.width) / 2.0 if self.cx is None else float(self.cx)
+
+    @property
+    def cy_px(self) -> float:
+        return float(self.height) / 2.0 if self.cy is None else float(self.cy)
 
     def rotation(self) -> np.ndarray:
         """Rows are the camera right / up / forward axes in the ego frame."""
@@ -124,10 +136,13 @@ class PinholeCam:
     def scaled(self, long_side: int) -> "PinholeCam":
         """Same camera at a new resolution (long side), same vertical FOV."""
         s = float(long_side) / float(max(self.width, self.height))
+        nw = max(1, int(round(self.width * s)))
+        nh = max(1, int(round(self.height * s)))
+        ncx = None if self.cx is None else float(self.cx) * (float(nw) / float(self.width))
+        ncy = None if self.cy is None else float(self.cy) * (float(nh) / float(self.height))
         return PinholeCam(
             self.cam_id, self.pos, self.right, self.up, self.fwd,
-            max(1, int(round(self.width * s))), max(1, int(round(self.height * s))),
-            self.fov_v_deg, self.near_m, self.far_m,
+            nw, nh, self.fov_v_deg, self.near_m, self.far_m, ncx, ncy,
         )
 
 
@@ -146,6 +161,9 @@ def cam_from_sidecar(rec: Mapping[str, Any]) -> PinholeCam:
     right = _unit(np.cross(fwd, up))
     up = _unit(np.cross(right, fwd))
     w, h = rec["resolution"]
+    intr = rec.get("intrinsics") if isinstance(rec.get("intrinsics"), Mapping) else None
+    cx = float(intr["cx"]) if intr is not None and intr.get("cx") is not None else None
+    cy = float(intr["cy"]) if intr is not None and intr.get("cy") is not None else None
     return PinholeCam(
         str(rec["id"]),
         tuple(float(v) for v in rec["pos_m"]),
@@ -153,6 +171,7 @@ def cam_from_sidecar(rec: Mapping[str, Any]) -> PinholeCam:
         tuple(float(v) for v in up),
         tuple(float(v) for v in fwd),
         int(w), int(h), float(rec["fov_v"]), float(rec["near_m"]), float(rec["far_m"]),
+        cx, cy,
     )
 
 
@@ -170,8 +189,8 @@ def project(cam: PinholeCam, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
     z = c[:, 2]
     f = cam.focal_px
     safe = np.where(z > 1e-6, z, 1.0)
-    u = cam.width / 2.0 + f * c[:, 0] / safe
-    v = cam.height / 2.0 - f * c[:, 1] / safe
+    u = cam.cx_px + f * c[:, 0] / safe
+    v = cam.cy_px - f * c[:, 1] / safe
     ok = (z > cam.near_m) & (z < cam.far_m) & (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
     return np.stack([u, v], axis=-1), z, ok
 
@@ -179,8 +198,8 @@ def project(cam: PinholeCam, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
 def pixel_rays(cam: PinholeCam, us: np.ndarray, vs: np.ndarray) -> np.ndarray:
     """Ego-frame ray directions with camera-z component 1 (planar depth scale)."""
     f = cam.focal_px
-    x = (np.asarray(us, dtype=np.float64) + 0.5 - cam.width / 2.0) / f
-    y = -(np.asarray(vs, dtype=np.float64) + 0.5 - cam.height / 2.0) / f
+    x = (np.asarray(us, dtype=np.float64) + 0.5 - cam.cx_px) / f
+    y = -(np.asarray(vs, dtype=np.float64) + 0.5 - cam.cy_px) / f
     cam_dirs = np.stack([x, y, np.ones_like(x)], axis=-1)
     return cam_dirs @ cam.rotation()
 

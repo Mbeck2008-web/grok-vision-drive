@@ -1,3 +1,41 @@
+# Grok Vision Drive (GVD) Python requirements: one file for everything.
+# pip install -r requirements.txt
+# Windows-only wheels are guarded by platform markers and are skipped elsewhere.
+
+# --- Core ---
 numpy>=1.23
 opencv-python>=4.8
+# smoke-only hosts may use opencv-python-headless instead; --viz needs GUI build
 PyYAML>=6.0
+
+# --- Runtime / retail capture (1-cam window capture + GVD VISION window) ---
+onnxruntime>=1.16
+mss>=9.0.0
+bettercam>=1.0.0; platform_system=="Windows"
+pywin32>=306; platform_system=="Windows"  # BeamNG window title match
+
+# --- BeamNG.tech (8-cam rig + BeamNGpy direct control) ---
+# Pin BeamNGpy to the Tech build in use. config/tech.yaml beamngpy_pin must match.
+# Tech 0.39 -> beamngpy 1.36.x.
+beamngpy>=1.36,<1.37
+
+# --- Foxglove live view (optional runtime; not required to drive) ---
+# Enable with foxglove.enabled: true in config/sensors.yaml, GVD_FOXGLOVE=1, or --foxglove.
+foxglove-sdk>=0.8
+
+# --- Dev / CI property tests (not needed to run GVD) ---
+# Property + fuzz tests: scripts/test_learned_lanes_props.py and
+# scripts/test_rv_c_proto.py (CI fails those checks if hypothesis is missing).
+# scripts/test_lane_gt_nan_pad.py and scripts/test_photometric_jitter.py also use
+# it, derandomized, and skip visibly without it.
+hypothesis==6.170.17
+# Mutation testing is run by hand (not in CI):
+# mutmut==3.8.1
+
+# --- Optional GPU / heavy extras (commented out on purpose) ---
+# GPU EP on Windows/Pascal (optional):
+# onnxruntime-gpu>=1.16
+# Optional AGPL-3.0: only if you use UltraYoloDetector or scripts/download_yolov8n.py.
+# Not needed for the shipped YOLOX-Nano detector. Not in the retail zip.
+# ultralytics>=8.0
+# torch comes with ultralytics; prefer cu118/cu121 Pascal wheels on the Pascal / 1080 Ti machine

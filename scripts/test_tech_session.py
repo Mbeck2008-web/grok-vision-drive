@@ -2294,7 +2294,7 @@ def check_tech_hold_gate() -> None:
     assert r"Bin64\BeamNG" not in bat
     assert "--tech-hold" in bat
     assert "quit BeamNG" not in bat
-    req = (ROOT / "requirements-beamng.txt").read_text(encoding="utf-8")
+    req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
     assert "beamngpy>=1.36,<1.37" in req
     assert "beamngpy>=1.35" not in req
     assert "beamngpy>=1.26" not in req

@@ -139,15 +139,17 @@ def check_lidar_flag_no_valueerror() -> None:
         assert "ultrasonic" in str(e).lower()
 
 
-def check_foxglove_reqs_not_in_retail_glob() -> None:
+def check_single_requirements_in_retail_glob() -> None:
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("make_release_zip", ROOT / "scripts" / "make_release_zip.py")
     assert spec and spec.loader
     rel = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(rel)
-    assert "requirements-foxglove.txt" not in rel.INCLUDE_GLOBS
-    assert "requirements-foxglove.txt" not in rel.INCLUDE_FILES
+    # One requirements file: the retail zip ships requirements.txt and no separate per-feature requirements files.
+    listed = tuple(rel.INCLUDE_GLOBS) + tuple(rel.INCLUDE_FILES)
+    assert "requirements.txt" in listed
+    assert not [x for x in listed if x.startswith("requirements") and x != "requirements.txt"], listed
 
 
 def main() -> None:
@@ -160,7 +162,7 @@ def main() -> None:
     check_foxglove_disabled_without_sdk()
     check_perception_stays_vision()
     check_lidar_flag_no_valueerror()
-    check_foxglove_reqs_not_in_retail_glob()
+    check_single_requirements_in_retail_glob()
     print("test_sensor_extras: OK")
 
 

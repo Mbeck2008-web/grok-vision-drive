@@ -436,6 +436,319 @@ def check_default_off_bit_exact_and_safety() -> None:
     print("check_default_off_bit_exact_and_safety OK")
 
 
+# ---------------------------------------------------------------- Round 2 (Skeptic R1 fixes)
+
+
+def check_mutant_killers_m04_m13_m14() -> None:
+    """Kill Skeptic R1 survivors M04 (torch curvature square), M13 (curvature speed step), M14 (vel z)."""
+    from python.train.plan_labels import extract_plan_labels_from_arrays, lat_accel_to_curvature
+
+    # M04: torch-tensor path of lat_accel_to_curvature. v=10, a_lat=2 -> kappa = 2 / 100 = 0.02 (not 2/10).
+    torch = _torch()
+    if torch is None:
+        skip_check("check_mutant_killers_m04_m13_m14.torch", "torch not installed")
+    else:
+        a = torch.tensor([2.0, -2.0, 3.0], dtype=torch.float32, requires_grad=True)
+        v = torch.tensor([10.0, 10.0, -5.0], dtype=torch.float32, requires_grad=True)
+        k = lat_accel_to_curvature(a, v)
+        assert torch.is_tensor(k) and k.dtype == torch.float32, type(k)
+        assert torch.allclose(k, torch.tensor([0.02, -0.02, 0.12]), atol=1e-7), k
+        # low-speed floor on tensors: |v| < 1 -> divide by 1^2
+        k_low = lat_accel_to_curvature(torch.tensor([2.5, 2.5]), torch.tensor([0.0, -0.3]))
+        assert torch.allclose(k_low, torch.tensor([2.5, 2.5]), atol=1e-7), k_low
+        # numpy path agrees with torch path
+        k_np = lat_accel_to_curvature(np.array([2.0, -2.0, 3.0]), np.array([10.0, 10.0, -5.0]))
+        assert np.allclose(k_np, [0.02, -0.02, 0.12], atol=1e-9), k_np
+        # gradient check: d kappa / d a_lat = 1/v^2 = 0.01 ; d kappa / d v = -2 a / v^3
+        k.sum().backward()
+        assert torch.allclose(a.grad, torch.tensor([0.01, 0.01, 0.04]), atol=1e-7), a.grad
+        assert torch.allclose(v.grad, torch.tensor([-2 * 2 / 1000, -2 * -2 / 1000, -2 * 3 / -125]), atol=1e-6), v.grad
+
+    # M14: speed only from vel with nonzero z -> horizontal hypot(3, 4) = 5.0, not 3D norm 13.0.
+    tt = np.linspace(0.0, 12.0, 61)
+    pos = np.stack([np.zeros_like(tt), 5.0 * tt], axis=-1)
+    vel = np.tile(np.array([3.0, 4.0, 12.0]), (len(tt), 1))
+    pv, mv = extract_plan_labels_from_arrays(
+        sim_t=tt, pos=pos, direction=np.tile([0.0, 1.0, 0.0], (len(tt), 1)), vel=vel
+    )
+    assert np.all(mv[0] == 1.0)
+    assert np.allclose(pv[0, :, 3], 5.0, atol=1e-5), (pv[0, :3, 3], "expected horizontal speed 5.0")
+    print("check_mutant_killers_m04_m13_m14 OK")
+
+
+def _plan_strip(torch, batch: int = 1):
+    from python.data.strip_writer import CANVAS_H, CANVAS_W
+
+    g = torch.Generator().manual_seed(11)
+    return torch.rand(batch, 3, CANVAS_H, CANVAS_W, generator=g)
+
+
+def check_plan_curvature_uses_step0_speed() -> None:
+    """M13: pred.plan_curvature == lat_accel_to_curvature(plan_action[:, 0], plan_traj[:, 0, 3])."""
+    torch = _torch()
+    if torch is None:
+        skip_check("check_plan_curvature_uses_step0_speed", "torch not installed")
+        return
+    from python.train.plan_labels import PLAN_STEPS, lat_accel_to_curvature
+    from python.train.scene_net import SceneNet
+
+    torch.manual_seed(5)
+    net = SceneNet(plan_head=True).eval()
+    # Force the trajectory head's speed outputs: step 0 -> 10 m/s, last step -> 4 m/s (distinct).
+    with torch.no_grad():
+        last = net.plan_traj_head[-1]
+        last.weight.zero_()
+        last.bias.zero_()
+        last.bias[0 * 4 + 3] = 10.0
+        last.bias[(PLAN_STEPS - 1) * 4 + 3] = 4.0
+        act_last = net.plan_action_head[-1]
+        act_last.weight.zero_()
+        act_last.bias.zero_()
+        act_last.bias[0] = 2.0  # a_lat = 2
+    strip = _plan_strip(torch, 2)
+    with torch.no_grad():
+        pred, _ = net.forward_batch(strip, [0.2, 0.2], net.initial_state(batch=2))
+    assert torch.allclose(pred.plan_traj[:, 0, 3], torch.full((2,), 10.0))
+    assert torch.allclose(pred.plan_traj[:, -1, 3], torch.full((2,), 4.0))
+    want0 = lat_accel_to_curvature(pred.plan_action[:, 0], pred.plan_traj[:, 0, 3])
+    want_last = lat_accel_to_curvature(pred.plan_action[:, 0], pred.plan_traj[:, -1, 3])
+    assert not torch.allclose(want0, want_last), "fixture must separate step-0 and step--1 speeds"
+    assert torch.allclose(pred.plan_curvature, want0, atol=1e-7), (pred.plan_curvature, want0, want_last)
+    assert torch.allclose(pred.plan_curvature, torch.full((2,), 0.02), atol=1e-6), pred.plan_curvature
+    with torch.no_grad():
+        single, _ = net(strip[:1], 0.2, net.initial_state(batch=1))
+    assert torch.allclose(single.plan_curvature, lat_accel_to_curvature(single.plan_action[0], single.plan_traj[0, 3]))
+    print("check_plan_curvature_uses_step0_speed OK")
+
+
+def _roundtrip(torch, tmp, tag: str, **kw):
+    from python.train.epoch_ckpt import build_net, load_epoch_ckpt, load_into_net, write_epoch_ckpt
+
+    torch.manual_seed(abs(hash(tag)) % 10000)
+    net = SceneNet_for_test(**kw).eval()
+    meta = {"epoch": 1, "step": 3, "run": tag, "cams": list(net.cams), "backbone": "scratch",
+            "arch": getattr(net, "pause_arch", None)}
+    for key in ("ctl", "route_cond", "laplace_uncert", "lead_forecast"):
+        if kw.get(key):
+            meta[key] = True
+    if kw.get("plan_head"):
+        meta["plan_head"] = True
+        meta["plan_steps"] = int(net.plan_steps)
+    weights = {k: v.detach().cpu().numpy() for k, v in net.state_dict().items()}
+    path = tmp / f"{tag}_e001_s000003.npz"
+    write_epoch_ckpt(path, weights, meta, min_free_bytes=0)
+    loaded = load_epoch_ckpt(path)
+    strip = _plan_strip(torch, 1)
+    results = {}
+    variants = {
+        "meta": dict(loaded["meta"]),
+        "weights_only": {k: v for k, v in loaded["meta"].items() if k not in ("plan_head", "plan_steps", "arch")},
+        "arch_only": {k: v for k, v in loaded["meta"].items() if k not in ("plan_head", "plan_steps")},
+    }
+    for vname, vmeta in variants.items():
+        vweights = None if vname == "arch_only" else loaded["weights"]
+        if vname == "arch_only" and not kw.get("plan_head"):
+            continue
+        rebuilt = build_net(vmeta, vweights).eval()
+        load_into_net(rebuilt, loaded["weights"])
+        assert bool(getattr(rebuilt, "plan_head", False)) is bool(kw.get("plan_head")), (tag, vname)
+        if kw.get("plan_head"):
+            assert int(rebuilt.plan_steps) == int(net.plan_steps), (tag, vname, rebuilt.plan_steps)
+        assert getattr(rebuilt, "pause_arch", None) == getattr(net, "pause_arch", None), (tag, vname)
+        with torch.no_grad():
+            p1, s1 = net(strip, 0.2, net.initial_state(batch=1))
+            p2, s2 = rebuilt(strip, 0.2, rebuilt.initial_state(batch=1))
+        assert torch.equal(p1.lanes, p2.lanes), (tag, vname)
+        assert torch.equal(s1.h, s2.h), (tag, vname)
+        for field in ("plan_traj", "plan_action", "plan_curvature", "lanes_scale", "lead_mu", "ctl_steer"):
+            a, b = getattr(p1, field, None), getattr(p2, field, None)
+            assert (a is None) == (b is None), (tag, vname, field)
+            if a is not None:
+                assert torch.equal(a, b), (tag, vname, field)
+        results[vname] = rebuilt
+    return net, results
+
+
+def SceneNet_for_test(**kw):
+    from python.train.scene_net import SceneNet
+
+    return SceneNet(**kw)
+
+
+def check_epoch_ckpt_plan_roundtrip() -> None:
+    """Skeptic R1 Major: plan-head epoch checkpoints reload (meta, weights-only, arch-token-only)."""
+    torch = _torch()
+    if torch is None:
+        skip_check("check_epoch_ckpt_plan_roundtrip", "torch not installed")
+        return
+    import tempfile
+    from pathlib import Path as _P
+
+    from python.train.epoch_ckpt import build_net
+    from python.train.scene_net import SceneNet
+    from python.train.train_scene import pause_matches_stem, stamp_pause
+
+    combos = {
+        "default": {},
+        "plan": {"plan_head": True},
+        "plan_ctl": {"plan_head": True, "ctl": True},
+        "plan_route": {"plan_head": True, "route_cond": True},
+        "plan_laplace_lead": {"plan_head": True, "laplace_uncert": True, "lead_forecast": True},
+        "plan17": {"plan_head": True, "plan_steps": 17},
+        "laplace_lead": {"laplace_uncert": True, "lead_forecast": True},
+    }
+    with tempfile.TemporaryDirectory() as td:
+        for tag, kw in combos.items():
+            _roundtrip(torch, _P(td), tag, **kw)
+    # Non-scratch backbone naming a plan head is refused like the other scratch-only heads.
+    try:
+        build_net({"backbone": "resnet18", "plan_head": True})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for plan_head on a non-scratch backbone")
+
+    # Pause/resume arch token: default-OFF unchanged (None), plan ON tagged, cross-resume refused.
+    assert getattr(SceneNet(), "pause_arch", None) is None
+    plan_arch = getattr(SceneNet(plan_head=True), "pause_arch", None)
+    assert plan_arch is not None and ":plan=33x4" in plan_arch, plan_arch
+    paused_plan = stamp_pause({}, None, plan_arch)
+    assert pause_matches_stem(paused_plan, None, plan_arch)
+    assert not pause_matches_stem(paused_plan, None, getattr(SceneNet(), "pause_arch", None))
+    paused_default = stamp_pause({}, None, getattr(SceneNet(), "pause_arch", None))
+    assert pause_matches_stem(paused_default, None, getattr(SceneNet(), "pause_arch", None))
+    assert not pause_matches_stem(paused_default, None, plan_arch)
+    print(f"check_epoch_ckpt_plan_roundtrip OK ({len(combos)} combos x meta/weights/arch-token)")
+
+
+def check_plan_head_cli_and_loss() -> None:
+    """Skeptic R1 Minor: --plan-head CLI default OFF; default loss keys unchanged; plan loss trains heads + GRU."""
+    torch = _torch()
+    if torch is None:
+        skip_check("check_plan_head_cli_and_loss", "torch not installed")
+        return
+    import json
+
+    from python.train.plan_labels import PLAN_FEAT, PLAN_STEPS, attach_plan_targets
+    from python.train.scene_net import LOSS_TERMS, SceneNet, labels_for_row, scene_loss
+    from python.train.train_scene import _as_target, _prediction_at, build_parser
+
+    parser = build_parser()
+    assert parser.parse_args([]).plan_head is False
+    assert parser.parse_args(["--plan-head"]).plan_head is True
+
+    strip = _plan_strip(torch, 2)
+    base = SceneNet().eval()
+    with torch.no_grad():
+        pb, _ = base.forward_batch(strip, [0.2, 0.2], base.initial_state(batch=2))
+    lab = _as_target(labels_for_row({}), "cpu")
+    off = scene_loss(_prediction_at(pb, 0), lab)
+    assert "plan" not in off, sorted(off)
+    assert set(LOSS_TERMS) <= set(off)
+
+    # Targets from a synthetic straight clip attach onto training rows and flow through labels_for_row.
+    tt = np.linspace(0.0, 14.0, 141)
+    rows = _make_straight_rows(tt, speed_mps=9.0)
+    for j, r in enumerate(rows):
+        r["i"] = j
+        r["t"] = float(tt[j])
+    train_rows = [dict(r) for r in rows]
+    counts = attach_plan_targets(rows, train_rows)
+    assert counts["attached"] == len(rows) and counts["valid_steps"] > 0, counts
+    lab_plan = labels_for_row(train_rows[0])
+    assert lab_plan["plan_traj"].shape == (PLAN_STEPS, PLAN_FEAT) and lab_plan["plan_mask"].shape == (PLAN_STEPS,)
+    assert "plan_traj" not in labels_for_row(rows[0]), "rows without attach must carry no plan targets"
+
+    torch.manual_seed(3)
+    net = SceneNet(plan_head=True)
+    net.train()
+    pred, _ = net.forward_batch(strip, [0.2, 0.2], net.initial_state(batch=2))
+    one = _prediction_at(pred, 0)
+    assert one.plan_traj is not None and one.plan_traj.shape == (PLAN_STEPS, PLAN_FEAT), "train_scene slice dropped plan outputs"
+
+    # No targets: clean zero no-op, finite, total equals the base loss.
+    none = scene_loss(one, lab)
+    assert "plan" in none and float(none["plan"].detach()) == 0.0, none.get("plan")
+    assert torch.equal(none["total"], scene_loss(one, lab, plan_weight=0.0)["total"])
+
+    tgt = _as_target(lab_plan, "cpu")
+    step = scene_loss(one, tgt)
+    assert torch.isfinite(step["total"]) and float(step["plan"].detach()) > 0.0, step["plan"]
+    net.zero_grad(set_to_none=True)
+    step["total"].backward()
+    for name in ("plan_traj_head", "plan_action_head", "gru"):
+        grads = [p.grad for p in getattr(net, name).parameters() if p.grad is not None]
+        assert grads and any(float(g.abs().max()) > 0.0 for g in grads), f"no plan-loss gradient in {name}"
+        assert all(torch.isfinite(g).all() for g in grads)
+
+    # Masked steps do not pull: zero mask + zero action valid -> 0.
+    masked = dict(tgt)
+    masked["plan_mask"] = torch.zeros_like(tgt["plan_mask"])
+    masked["plan_action_valid"] = torch.zeros(2)
+    assert float(scene_loss(one, masked)["plan"].detach()) == 0.0
+    # NaN target values under a clear mask stay finite.
+    nan_t = dict(tgt)
+    nan_t["plan_traj"] = tgt["plan_traj"].clone()
+    nan_t["plan_traj"][3] = float("nan")
+    assert torch.isfinite(scene_loss(one, nan_t)["plan"])
+    print("check_plan_head_cli_and_loss OK")
+
+
+
+def check_plan_label_input_guards() -> None:
+    """Breaker audit: malformed t_idxs / max_gap_s rejected; duplicate timestamps split cleanly."""
+    from python.train.plan_labels import PLAN_T_IDXS, extract_plan_labels, extract_plan_labels_from_arrays
+
+    tt = np.linspace(0.0, 14.0, 141)
+    pos = np.stack([np.zeros_like(tt), 9.0 * tt], axis=-1)
+    direction = np.tile([0.0, 1.0], (len(tt), 1))
+    speed = np.full(len(tt), 9.0)
+
+    def expect_error(name: str, **kw) -> None:
+        try:
+            extract_plan_labels_from_arrays(sim_t=tt, pos=pos, direction=direction, speed=speed, **kw)
+        except ValueError:
+            return
+        raise AssertionError(f"{name}: expected ValueError")
+
+    base_grid = list(PLAN_T_IDXS)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        g = list(base_grid)
+        g[5] = bad
+        expect_error(f"t_idxs {bad}", t_idxs=g)
+    expect_error("negative t_idxs", t_idxs=[-1.0] + base_grid[1:])
+    expect_error("unsorted t_idxs", t_idxs=base_grid[::-1])
+    expect_error("duplicate t_idxs", t_idxs=[0.0, 0.0] + base_grid[2:])
+    for bad_gap in (float("nan"), float("inf"), 0.0, -1.0):
+        expect_error(f"max_gap_s {bad_gap}", max_gap_s=bad_gap)
+    try:
+        extract_plan_labels(_make_straight_rows(tt), max_gap_s=float("nan"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("extract_plan_labels must reject NaN max_gap_s")
+
+    # Valid inputs unchanged.
+    p_ok, m_ok = extract_plan_labels_from_arrays(sim_t=tt, pos=pos, direction=direction, speed=speed)
+    assert np.all(m_ok[0] == 1.0) and np.all(np.isfinite(p_ok))
+
+    # Duplicate timestamps: split the run at dt == 0 (no bridging across the duplicate, no NaN).
+    t_dup = tt.copy()
+    t_dup[50] = t_dup[49]
+    pos_dup = pos.copy()
+    pos_dup[50, 0] = 3.0  # conflicting pose at the same timestamp
+    p_d, m_d = extract_plan_labels_from_arrays(sim_t=t_dup, pos=pos_dup, direction=direction, speed=speed)
+    assert np.all(np.isfinite(p_d)) and np.all(np.isfinite(m_d))
+    t49 = float(t_dup[49])
+    tg = np.asarray(PLAN_T_IDXS)
+    # Anchor 0 future beyond the duplicate is masked (run ends at frame 49).
+    assert np.all(m_d[0, tg > t49 + 1e-9] == 0.0), m_d[0]
+    assert np.all(m_d[0, tg <= t49 + 1e-9] == 1.0), m_d[0]
+    # The second duplicate starts a fresh run and labels normally.
+    assert m_d[50, 0] == 1.0 and np.allclose(p_d[50, 0], [0.0, 0.0, 0.0, 9.0])
+    print("check_plan_label_input_guards OK")
+
+
 def main() -> None:
     check_horizon_grid()
     check_ego_frame_straight_and_turn()
@@ -443,6 +756,11 @@ def main() -> None:
     check_curvature_accel_and_lookahead_targets()
     check_scenenet_plan_head_forward_and_grads()
     check_default_off_bit_exact_and_safety()
+    check_mutant_killers_m04_m13_m14()
+    check_plan_curvature_uses_step0_speed()
+    check_epoch_ckpt_plan_roundtrip()
+    check_plan_head_cli_and_loss()
+    check_plan_label_input_guards()
     print("ALL op_plan_action_head CHECKS PASSED")
 
 

@@ -176,6 +176,24 @@ def extract_plan_labels(
     )
 
 
+def _check_plan_grid(t_grid: np.ndarray, max_gap_s: Any) -> None:
+    """Reject malformed label grids: non-finite / negative / not strictly increasing ``t_idxs``,
+    and non-finite or <= 0 ``max_gap_s`` (which would otherwise silently mask or bridge frames)."""
+    g = np.asarray(t_grid, dtype=np.float64).reshape(-1)
+    if not np.all(np.isfinite(g)):
+        raise ValueError("t_idxs must be finite")
+    if np.any(g < 0.0):
+        raise ValueError("t_idxs must be >= 0")
+    if g.size > 1 and not np.all(np.diff(g) > 0.0):
+        raise ValueError("t_idxs must be strictly increasing (no duplicates)")
+    try:
+        gap = float(max_gap_s)
+    except (TypeError, ValueError):
+        raise ValueError(f"max_gap_s must be a finite number > 0, got {max_gap_s!r}") from None
+    if not math.isfinite(gap) or gap <= 0.0:
+        raise ValueError(f"max_gap_s must be a finite number > 0, got {max_gap_s!r}")
+
+
 def extract_plan_labels_from_arrays(
     *,
     sim_t: Any,
@@ -190,6 +208,7 @@ def extract_plan_labels_from_arrays(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Extract ego-frame trajectory labels (x, y, yaw, speed) + valid mask from arrays."""
     t_grid = np.asarray(t_idxs, dtype=np.float64)
+    _check_plan_grid(t_grid, max_gap_s)
     k = int(t_grid.shape[0])
     t_arr = np.asarray(sim_t, dtype=np.float64).reshape(-1)
     n = int(t_arr.shape[0])
@@ -251,7 +270,7 @@ def extract_plan_labels_from_arrays(
         j = i
         while j + 1 < n and valid_frame[j + 1]:
             dt = float(t_arr[j + 1] - t_arr[j])
-            if dt < 0.0 or dt > gap_limit:
+            if dt <= 0.0 or dt > gap_limit:  # duplicate timestamps (dt == 0) split the run cleanly
                 break
             if segment is not None and segment[j + 1] != segment[j]:
                 break
@@ -392,3 +411,90 @@ def extract_lookahead_action(
         "valid_lat": float(valid_lat),
         "valid_lon": float(valid_lon),
     }
+
+
+def _clip_key(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Session-level clip key (same convention as laplace_loss._row_clip_key: ``segment`` excluded)."""
+    from pathlib import Path as _Path
+
+    root = str(row.get("source_root") or row.get("clip_root") or row.get("root") or "")
+    sess = str(
+        row.get("session")
+        or row.get("session_id")
+        or row.get("clip")
+        or row.get("clip_id")
+        or row.get("run")
+        or ""
+    )
+    if not root and not sess:
+        for path_key in ("strip", "frame", "image", "path", "state_path"):
+            val = row.get(path_key)
+            if isinstance(val, str) and val:
+                root = str(_Path(val).parent)
+                break
+    return (root, sess)
+
+
+def _row_anchor_key(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    ego = row.get("ego") if isinstance(row.get("ego"), Mapping) else {}
+    t = _num(ego.get("sim_t"))
+    if t is None:
+        t = _num(row.get("sim_t"))
+    if t is None:
+        t = _num(row.get("t"))
+    return (*_clip_key(row), row.get("i"), None if t is None else round(float(t), 6))
+
+
+def attach_plan_targets(
+    state_rows: Sequence[Mapping[str, Any]],
+    rows: Sequence[Any],
+    *,
+    t_idxs: Sequence[float] = PLAN_T_IDXS,
+    max_gap_s: float = DEFAULT_MAX_GAP_S,
+    steer_lookahead_s: float = DEFAULT_STEER_LOOKAHEAD_S,
+    accel_lookahead_s: float = DEFAULT_ACCEL_LOOKAHEAD_S,
+) -> dict[str, int]:
+    """Attach opt-in ``--plan-head`` targets to training ``rows`` (only called when the plan head is on).
+
+    Writes ``plan_traj`` (K, 4) float32, ``plan_mask`` (K,) float32, ``plan_action`` (a_lat, a_lon)
+    float32 and ``plan_action_valid`` (valid_lat, valid_lon) float32 on each dict row. Plans are
+    extracted per clip from ``state_rows`` (the full recording, so dropped training frames still
+    fill the future) and matched to training rows by clip + ``i`` + ego time. Rows with no match
+    get an all-zero mask (no pull).
+    """
+    groups: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for srow in state_rows:
+        if isinstance(srow, Mapping):
+            groups.setdefault(_clip_key(srow), []).append(srow)
+    table: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    k = len(t_idxs)
+    valid_steps = 0
+    for clip_rows in groups.values():
+        plan, mask = extract_plan_labels(clip_rows, t_idxs=t_idxs, max_gap_s=max_gap_s)
+        for idx, srow in enumerate(clip_rows):
+            act = extract_lookahead_action(
+                plan[idx], mask[idx], steer_lookahead_s=steer_lookahead_s, accel_lookahead_s=accel_lookahead_s, t_idxs=t_idxs
+            )
+            table[_row_anchor_key(srow)] = (
+                plan[idx].astype(np.float32),
+                mask[idx].astype(np.float32),
+                np.asarray([act["a_lat"], act["a_lon"]], dtype=np.float32),
+                np.asarray([act["valid_lat"], act["valid_lon"]], dtype=np.float32),
+            )
+    attached = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        hit = table.get(_row_anchor_key(row))
+        if hit is None:
+            hit = (
+                np.zeros((k, PLAN_FEAT), dtype=np.float32),
+                np.zeros((k,), dtype=np.float32),
+                np.zeros((2,), dtype=np.float32),
+                np.zeros((2,), dtype=np.float32),
+            )
+        else:
+            attached += 1
+            valid_steps += int((hit[1] > 0.5).sum())
+        row["plan_traj"], row["plan_mask"], row["plan_action"], row["plan_action_valid"] = (a.copy() for a in hit)
+    return {"rows": len(rows), "attached": attached, "valid_steps": valid_steps}

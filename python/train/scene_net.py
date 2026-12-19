@@ -948,12 +948,36 @@ def labels_for_row(
     if "ctl" in row and "ctl_valid" in row:
         labels["ctl"] = np.asarray(row["ctl"], dtype=np.float32).reshape(3, CTL_K)
         labels["ctl_valid"] = np.asarray(row["ctl_valid"], dtype=np.float32).reshape(3, CTL_K)
+    if "lead_valid" in row and "lead_values" in row:
+        from python.train.laplace_loss import LEAD_FEAT, LEAD_K
+
+        labels["lead_valid"] = np.asarray(row["lead_valid"], dtype=np.float32).reshape(LEAD_K)
+        labels["lead_values"] = np.asarray(row["lead_values"], dtype=np.float32).reshape(LEAD_K, LEAD_FEAT)
+        if "lead_mask" in row:
+            labels["lead_mask"] = np.asarray(row["lead_mask"], dtype=np.float32).reshape(LEAD_K, LEAD_FEAT)
+    # Opt-in --plan-head targets exist only on rows attach_plan_targets wrote them to.
+    if "plan_traj" in row and "plan_mask" in row:
+        plan_arr = np.asarray(row["plan_traj"], dtype=np.float32)
+        labels["plan_traj"] = plan_arr.reshape(-1, PLAN_FEAT)
+        labels["plan_mask"] = np.asarray(row["plan_mask"], dtype=np.float32).reshape(-1)
+        if "plan_action" in row:
+            labels["plan_action"] = np.asarray(row["plan_action"], dtype=np.float32).reshape(2)
+        if "plan_action_valid" in row:
+            labels["plan_action_valid"] = np.asarray(row["plan_action_valid"], dtype=np.float32).reshape(2)
     qc_masked = bool(row.get("clip_qc_masked")) or bool(row.get("driving_target_masked"))
     labels["driving_target_valid"] = np.float32(0.0 if qc_masked else 1.0)
     if qc_masked:
         labels["lane_gt_valid"] = np.zeros_like(labels["lane_gt_valid"])
         if "ctl_valid" in labels:
             labels["ctl_valid"] = np.zeros_like(labels["ctl_valid"])
+        if "lead_valid" in labels:
+            labels["lead_valid"] = np.full_like(labels["lead_valid"], np.nan)
+        if "lead_mask" in labels:
+            labels["lead_mask"] = np.zeros_like(labels["lead_mask"])
+        if "plan_mask" in labels:
+            labels["plan_mask"] = np.zeros_like(labels["plan_mask"])
+        if "plan_action_valid" in labels:
+            labels["plan_action_valid"] = np.zeros_like(labels["plan_action_valid"])
     # Separate road-edge capability only when the head is requested. Not paint.
     if road_edge:
         record: dict[str, Any] = {}
@@ -1218,6 +1242,13 @@ class ScenePrediction:
     plan_traj: Any = None
     plan_action: Any = None
     plan_curvature: Any = None
+    # Opt-in Laplace uncertainty scales & lead forecast (default OFF; not ONNX outputs).
+    lanes_scale: Any = None
+    lane_gt_scale: Any = None
+    objects_scale: Any = None
+    lead_prob: Any = None
+    lead_mu: Any = None
+    lead_scale: Any = None
 
     def as_dict(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in OUTPUT_FIELDS}
@@ -1256,6 +1287,7 @@ def _lane_gt_parts(
     zero: Any = None,
     *,
     lane_loss: str = "huber",
+    use_laplace: bool = False,
 ) -> tuple[Any, Any] | None:
     """``(conf_bce, lane_reg)``: BCE on the confidence, smooth-L1 on the rest.
 
@@ -1287,6 +1319,11 @@ def _lane_gt_parts(
     goal_v = torch.where(goal_ok, goal_raw, torch.zeros_like(goal_raw))
     value_mask = mask[:, :-1] * goal_ok.to(dtype)
     denom = value_mask.sum().clamp(min=1.0)
+    if use_laplace and getattr(pred, "lane_gt_scale", None) is not None:
+        from python.train.laplace_loss import laplace_nll
+
+        scale_v = pred.lane_gt_scale.to(device=device, dtype=dtype).reshape(-1, LANE_GT_DIM - 1)
+        return bce, laplace_nll(values, scale_v, goal_raw, mask=value_mask, scale_is_positive=True)
     kind = str(lane_loss or "huber").strip().lower()
     if kind in ("mse", "l2"):
         residual = functional.mse_loss(values, goal_v, reduction="none")
@@ -1479,6 +1516,47 @@ def _ctl_stack(pred: ScenePrediction) -> Any:
     return torch.stack(parts, dim=-2)
 
 
+def _plan_loss(functional: Any, pred: ScenePrediction, target: Mapping[str, Any], device: Any, dtype: Any) -> Any:
+    """Masked Huber (smooth-L1, beta 1) on plan_traj (K, 4) and plan_action (a_lat, a_lon).
+
+    Missing targets, or an all-zero mask, give a differentiable 0. Non-finite
+    predictions or targets are masked out (no NaN in the total).
+    """
+    pt = pred.plan_traj.to(device=device, dtype=dtype)
+    pa = pred.plan_action.to(device=device, dtype=dtype)
+    zero = (pt.sum() + pa.sum()) * 0.0
+    if "plan_traj" not in target or "plan_mask" not in target:
+        return zero
+    gt = torch.as_tensor(target["plan_traj"], device=device, dtype=dtype).reshape(-1, PLAN_FEAT)
+    mask = torch.as_tensor(target["plan_mask"], device=device, dtype=dtype).reshape(-1)
+    pt2 = pt.reshape(-1, PLAN_FEAT)
+    steps = min(int(pt2.shape[0]), int(gt.shape[0]), int(mask.shape[0]))
+    pt2, gt, mask = pt2[:steps], gt[:steps], mask[:steps]
+    finite = torch.isfinite(pt2).all(dim=-1) & torch.isfinite(gt).all(dim=-1) & torch.isfinite(mask)
+    m = torch.where(finite & (mask > 0.5), torch.ones_like(mask), torch.zeros_like(mask))
+    gt_safe = torch.where(torch.isfinite(gt), gt, torch.zeros_like(gt))
+    pt_safe = torch.where(torch.isfinite(pt2), pt2, torch.zeros_like(pt2))
+    per = functional.smooth_l1_loss(pt_safe, gt_safe, reduction="none").mean(dim=-1)
+    traj_term = (per * m).sum() / m.sum().clamp(min=1.0)
+    act_term = zero
+    if "plan_action" in target:
+        ga = torch.as_tensor(target["plan_action"], device=device, dtype=dtype).reshape(2)
+        if "plan_action_valid" in target:
+            va = torch.as_tensor(target["plan_action_valid"], device=device, dtype=dtype).reshape(2)
+        else:
+            va = torch.ones(2, device=device, dtype=dtype)
+        pa2 = pa.reshape(-1)[:2]
+        ok = torch.isfinite(pa2) & torch.isfinite(ga) & torch.isfinite(va) & (va > 0.5)
+        ma = torch.where(ok, torch.ones_like(va), torch.zeros_like(va))
+        per_a = functional.smooth_l1_loss(
+            torch.where(torch.isfinite(pa2), pa2, torch.zeros_like(pa2)),
+            torch.where(torch.isfinite(ga), ga, torch.zeros_like(ga)),
+            reduction="none",
+        )
+        act_term = (per_a * ma).sum() / ma.sum().clamp(min=1.0)
+    return traj_term + act_term
+
+
 def _scene_loss_body(
     pred: ScenePrediction,
     target: Mapping[str, Any],
@@ -1491,6 +1569,9 @@ def _scene_loss_body(
     aux_depth_weight: float = 0.0,
     aux_sem_weight: float = 0.0,
     road_edge_weight: float = 1.0,
+    laplace_uncert: bool = False,
+    lead_weight: float = 1.0,
+    plan_weight: float = 1.0,
 ) -> dict[str, Any]:
     if torch is None:
         raise ImportError("PyTorch is not installed")
@@ -1523,7 +1604,17 @@ def _scene_loss_body(
         lane_on = lane_v > 0.5
         if bool(lane_on.any()):
             gt_lanes = target["lanes"].to(device=device, dtype=dtype)
-            lane_points = lane_points + functional.smooth_l1_loss(pred.lanes[lane_on].float(), gt_lanes[lane_on])
+            if laplace_uncert and getattr(pred, "lanes_scale", None) is not None:
+                from python.train.laplace_loss import laplace_nll
+
+                lane_points = lane_points + laplace_nll(
+                    pred.lanes[lane_on].float(),
+                    pred.lanes_scale[lane_on].float(),
+                    gt_lanes[lane_on],
+                    scale_is_positive=True,
+                )
+            else:
+                lane_points = lane_points + functional.smooth_l1_loss(pred.lanes[lane_on].float(), gt_lanes[lane_on])
 
     if "curbs" in wanted:
         curb_v = target["curb_valid"].to(device=device, dtype=dtype).reshape(-1)
@@ -1560,6 +1651,7 @@ def _scene_loss_body(
             gt_state=None,
             lamps=None,
             feature_keep=feature_keep,
+            pred_scale=(pred.objects_scale if laplace_uncert else None),
         )
     if "signs" in wanted:
         sign_points, classes, sign_valid, lamps = _match_continuous(
@@ -1579,7 +1671,9 @@ def _scene_loss_body(
             lamps=lamps,
         )
     if "lane_gt" in wanted:
-        parts = _lane_gt_parts(functional, pred, target, device, dtype, lane_loss=lane_loss)
+        parts = _lane_gt_parts(
+            functional, pred, target, device, dtype, lane_loss=lane_loss, use_laplace=bool(laplace_uncert)
+        )
     else:
         parts = None
     if parts is not None:
@@ -1630,6 +1724,48 @@ def _scene_loss_body(
 
         stop_line_term = stop_line_loss(pred.stop_line, target["stop_line"], target["stop_line_valid"])
         total = total + stop_line_term
+    # Opt-in lead-vehicle forecast head (default OFF; 0 when head or targets absent).
+    lead_term = zero.clone()
+    if (
+        float(lead_weight) > 0.0
+        and getattr(pred, "lead_prob", None) is not None
+        and getattr(pred, "lead_mu", None) is not None
+        and "lead_valid" in target
+        and "lead_values" in target
+    ):
+        from python.train.laplace_loss import LEAD_FEAT, LEAD_K, lead_forecast_loss
+
+        lead_p = pred.lead_prob.reshape(-1, LEAD_K)
+        lead_m = pred.lead_mu.reshape(-1, LEAD_K, LEAD_FEAT)
+        lead_s = getattr(pred, "lead_scale", None)
+        if lead_s is not None:
+            lead_s = lead_s.reshape(-1, LEAD_K, LEAD_FEAT)
+        lead_v_t = target["lead_valid"].reshape(-1, LEAD_K)
+        lead_val_t = target["lead_values"].reshape(-1, LEAD_K, LEAD_FEAT)
+        lead_msk_t = target.get("lead_mask")
+        if lead_msk_t is not None:
+            if lead_msk_t.ndim >= 2 and lead_msk_t.shape[-1] == LEAD_FEAT:
+                lead_msk_t = lead_msk_t.reshape(-1, LEAD_K, LEAD_FEAT)
+            else:
+                lead_msk_t = lead_msk_t.reshape(-1, LEAD_K)
+        lead_parts = lead_forecast_loss(
+            lead_p,
+            lead_m,
+            lead_s,
+            lead_v_t,
+            lead_val_t,
+            target_mask=lead_msk_t,
+            use_laplace=True,
+        )
+        lead_term = lead_parts["total"]
+        total = total + float(lead_weight) * lead_term
+    # Opt-in --plan-head: masked Huber on the 10 s plan trajectory + lookahead (a_lat, a_lon).
+    # Default OFF (no plan outputs -> no key, total unchanged); 0 when plan targets are absent.
+    plan_on = getattr(pred, "plan_traj", None) is not None and getattr(pred, "plan_action", None) is not None
+    plan_term = zero.clone()
+    if plan_on and float(plan_weight) > 0.0:
+        plan_term = _plan_loss(functional, pred, target, device, dtype)
+        total = total + float(plan_weight) * plan_term
     # Dense aux (depth/sem): weight 0 keeps default totals identical.
     aux_depth_term = zero.clone()
     aux_sem_term = zero.clone()
@@ -1717,6 +1853,10 @@ def _scene_loss_body(
         "lane_reg": lane_reg,
         "conf_bce": conf_bce,
     }
+    if getattr(pred, "lead_prob", None) is not None:
+        out["lead_forecast"] = lead_term
+    if plan_on:
+        out["plan"] = plan_term
     if set(LOSS_TERMS) - set(out):
         raise RuntimeError("scene loss is missing a term")
     return out
@@ -1739,6 +1879,7 @@ def _match_continuous(
     gt_state: Any,
     lamps: Any,
     feature_keep: Any = None,
+    pred_scale: Any = None,
 ) -> tuple[Any, Any, Any] | tuple[Any, Any, Any, Any]:
     if torch is None:
         raise ImportError("PyTorch is not installed")
@@ -1759,7 +1900,17 @@ def _match_continuous(
         target_valid[pred_i] = 1
         pred_f = pred_cont[pred_i].float()
         gt_f = gt_cont[gt_i].float()
-        if feature_keep is None:
+        if pred_scale is not None:
+            from python.train.laplace_loss import laplace_nll
+
+            scale_f = pred_scale[pred_i].float()
+            if feature_keep is None:
+                points = points + laplace_nll(pred_f, scale_f, gt_f, scale_is_positive=True)
+            else:
+                keep = feature_keep.to(device=pred_f.device, dtype=pred_f.dtype)
+                keep_m = keep.reshape(1, -1).expand_as(pred_f) if keep.ndim == 1 else keep[gt_i]
+                points = points + laplace_nll(pred_f, scale_f, gt_f, mask=keep_m, scale_is_positive=True)
+        elif feature_keep is None:
             points = points + functional.smooth_l1_loss(pred_f, gt_f)
         else:
             per = functional.smooth_l1_loss(pred_f, gt_f, reduction="none")
@@ -1801,6 +1952,9 @@ def scene_loss(
     aux_depth_weight: float = 0.0,
     aux_sem_weight: float = 0.0,
     road_edge_weight: float = 1.0,
+    laplace_uncert: bool = False,
+    lead_weight: float = 1.0,
+    plan_weight: float = 1.0,
 ) -> dict[str, Any]:
     """Smooth-L1 on points, cross-entropy on class and lamps, match on objects and signs.
 
@@ -1823,6 +1977,9 @@ def scene_loss(
         aux_depth_weight=aux_depth_weight,
         aux_sem_weight=aux_sem_weight,
         road_edge_weight=road_edge_weight,
+        laplace_uncert=laplace_uncert,
+        lead_weight=lead_weight,
+        plan_weight=plan_weight,
     )
 
 
@@ -1888,6 +2045,8 @@ if torch is not None:
             stem_channels: tuple[int, ...] | None = None,
             gru_hidden: int | None = None,
             preset: str = "small",
+            laplace_uncert: bool = False,
+            lead_forecast: bool = False,
         ) -> None:
             super().__init__()
             from python.data.cam_hold import CAM_AGE_N
@@ -2000,6 +2159,22 @@ if torch is not None:
             if self.preset not in ("", "small"):
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":preset={self.preset}"
+            # Opt-in Laplace uncertainty scale heads (default OFF).
+            self.laplace_uncert = bool(laplace_uncert)
+            if self.laplace_uncert:
+                self.lane_scale_head = nn.Linear(hidden, N_LANES * LANE_POINTS * 2)
+                self.lane_gt_scale_head = nn.Linear(hidden, LANE_GT_DIM - 1)
+                self.object_scale_head = nn.Linear(hidden, N_OBJECTS * OBJECT_FEAT)
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                self.pause_arch = arch + ":laplace_uncert=1"
+            # Opt-in lead-in-path forecast head on shared 8-cam GRU state (default OFF).
+            self.lead_forecast = bool(lead_forecast)
+            if self.lead_forecast:
+                from python.train.laplace_loss import LEAD_FEAT, LEAD_HEAD_DIM, LEAD_K
+
+                self.lead_forecast_head = nn.Linear(hidden, int(LEAD_HEAD_DIM))
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                self.pause_arch = arch + f":lead_forecast={int(LEAD_K)}x{int(LEAD_FEAT)}"
 
         def initial_state(self, device: Any = None, dtype: Any = None, batch: int = 1) -> SceneState:
             device = device or torch.device("cpu")
@@ -2401,7 +2576,29 @@ if torch is not None:
             stop_line=_stop_line_output(net, feat),
             **_ctl_outputs(net, feat, cond),
             **_plan_outputs(net, feat, lookahead),
+            **_laplace_outputs(net, feat),
+            **_lead_forecast_outputs(net, feat),
         )
+
+    def _laplace_outputs(net: SceneNet, feat: Any) -> dict[str, Any]:
+        if not bool(getattr(net, "laplace_uncert", False)):
+            return {}
+        from python.train.laplace_loss import laplace_scale
+
+        width = int(feat.shape[0])
+        return {
+            "lanes_scale": laplace_scale(net.lane_scale_head(feat)).view(width, N_LANES, LANE_POINTS, 2),
+            "lane_gt_scale": laplace_scale(net.lane_gt_scale_head(feat)).view(width, LANE_GT_DIM - 1),
+            "objects_scale": laplace_scale(net.object_scale_head(feat)).view(width, N_OBJECTS, OBJECT_FEAT),
+        }
+
+    def _lead_forecast_outputs(net: SceneNet, feat: Any) -> dict[str, Any]:
+        if not bool(getattr(net, "lead_forecast", False)):
+            return {}
+        from python.train.laplace_loss import split_lead_head
+
+        prob, mu, scale = split_lead_head(net.lead_forecast_head(feat))
+        return {"lead_prob": prob, "lead_mu": mu, "lead_scale": scale}
 
     def _ctl_outputs(net: SceneNet, feat: Any, cond: Any = None) -> dict[str, Any]:
         """tanh steer, sigmoid throttle and brake, each ``(B, K)``. Empty for a net without the head.
@@ -2422,7 +2619,20 @@ if torch is not None:
 
     def _prediction_at(pred: ScenePrediction, index: int) -> ScenePrediction:
         extra = {name: getattr(pred, name)[index] for name in CTL_OUTPUT_FIELDS if getattr(pred, name) is not None}
-        for name in ("aux_depth", "aux_depth_far", "aux_sem_logits", "road_edge", "stop_line", *PLAN_OUTPUT_FIELDS):
+        for name in (
+            "aux_depth",
+            "aux_depth_far",
+            "aux_sem_logits",
+            "road_edge",
+            "stop_line",
+            "lanes_scale",
+            "lane_gt_scale",
+            "objects_scale",
+            "lead_prob",
+            "lead_mu",
+            "lead_scale",
+            *PLAN_OUTPUT_FIELDS,
+        ):
             value = getattr(pred, name, None)
             if value is not None:
                 extra[name] = value[index]

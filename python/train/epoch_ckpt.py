@@ -266,6 +266,33 @@ def _arch_flag(meta: Mapping[str, Any], weights: Mapping[str, Any] | None, key: 
     return bool(token) and token in arch
 
 
+def _plan_steps(meta: Mapping[str, Any], weights: Mapping[str, Any] | None) -> int | None:
+    """plan_steps of an opt-in plan-head checkpoint: meta, else the ``:plan=<steps>x<feat>`` arch token, else the traj head shape."""
+    from python.train.plan_labels import PLAN_FEAT
+
+    raw = meta.get("plan_steps")
+    if raw is not None:
+        try:
+            steps = int(raw)
+        except (TypeError, ValueError):
+            steps = 0
+        if steps >= 1:
+            return steps
+    match = re.search(r":plan=(\d+)x(\d+)", str(meta.get("arch") or ""))
+    if match and int(match.group(1)) >= 1:
+        return int(match.group(1))
+    if weights:
+        # The last Linear of plan_traj_head emits plan_steps * PLAN_FEAT values.
+        last = sorted(
+            str(name) for name in weights if str(name).startswith("plan_traj_head.") and str(name).endswith(".weight")
+        )
+        if last:
+            shape = getattr(weights[last[-1]], "shape", None)
+            if shape is not None and len(shape) >= 1 and int(shape[0]) % int(PLAN_FEAT) == 0 and int(shape[0]) >= PLAN_FEAT:
+                return int(shape[0]) // int(PLAN_FEAT)
+    return None
+
+
 def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None) -> Any:
     """A CPU net of the checkpoint's architecture (cams, scale, backbone, cam_age).
 
@@ -283,6 +310,16 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
     stop_line_on = _arch_flag(meta, weights, "stop_line", ("stop_line_head.",), ":stop_line=")
     route = _arch_flag(meta, weights, "route_cond", ("route_proj.",), ":route_cond=")
     depth_hi = _arch_flag(meta, weights, "depth_hires", ("depth_hires_head.",), ":depth_hi=")
+    laplace = _arch_flag(
+        meta,
+        weights,
+        "laplace_uncert",
+        ("lane_scale_head.", "lane_gt_scale_head.", "object_scale_head."),
+        ":laplace_uncert=",
+    )
+    lead = _arch_flag(meta, weights, "lead_forecast", ("lead_forecast_head.",), ":lead_forecast=")
+    plan = _arch_flag(meta, weights, "plan_head", ("plan_traj_head.", "plan_action_head."), ":plan=")
+    plan_steps = _plan_steps(meta, weights) if plan else None
     if backbone in ("", "scratch"):
         from python.train.model_size import checkpoint_preset, scene_net_kwargs
         from python.train.scene_net import SceneNet
@@ -298,9 +335,13 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
             stop_line=stop_line_on,
             route_cond=route,
             depth_hires=depth_hi,
+            laplace_uncert=laplace,
+            lead_forecast=lead,
+            plan_head=plan,
+            **({"plan_steps": plan_steps} if plan_steps else {}),
             **scene_net_kwargs(checkpoint_preset(meta)),
         )
-    if meta.get("cam_age") or meta.get("ctl") or aux or road or route or stop_line_on:
+    if meta.get("cam_age") or meta.get("ctl") or aux or road or route or stop_line_on or laplace or lead or plan:
         raise ValueError("a --cam-age, ctl, aux, road_edge, or route_cond checkpoint is a scratch-net checkpoint; this one names a backbone")
     from python.train.pretrained_net import build_scene_net
 

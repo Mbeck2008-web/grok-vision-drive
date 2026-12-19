@@ -285,7 +285,7 @@ def test_occ_map_labels_visible_keys_scaling_and_degenerate_road() -> None:
     # Inf depth must not raise OverflowError
     d_inf = np.full((48, 64), np.inf, dtype=np.float64)
     vk_inf = visible_keys({"main": (d_inf, None)}, {"main": _make_cam("main", w=64, h=48)}, stride=8)
-    assert vk_inf.ndim == 1
+    assert vk_inf.ndim == 1 and vk_inf.size == 0
     # 1-point road and NaN road must not crash build_map_labels
     ml = build_map_labels([MapRoad(np.array([[0.0, 5.0]]), 4.0), MapRoad(np.array([[np.nan, 0.0], [1.0, 5.0]]), 4.0)])
     assert ml.keys.size == DEFAULT_GRID.shape[0] * DEFAULT_GRID.shape[1]

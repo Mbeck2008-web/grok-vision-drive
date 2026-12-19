@@ -561,18 +561,34 @@ class SceneCkptRuntime:
     def wants_route(self) -> bool:
         return bool(getattr(self.net, "route_cond", False))
 
-    def observe(self, frames: Any, dt_s: float | None, route: Any = None) -> SceneCkptPred:
+    def observe(
+        self,
+        frames: Any,
+        dt_s: float | None,
+        route: Any = None,
+        *,
+        canonical_warp: bool = False,
+    ) -> SceneCkptPred:
         """One tick. ``frames`` is the live camera frame dict (``CameraFrameBundle.frames``).
 
         The strip is ``compose_strip`` of that whole dict, the same call the live lane path
         makes, so every camera in the dict (wide included) lands in its sector.
+        ``canonical_warp=True`` (opt-in ``--canonical-warp``) builds that strip with the same
+        canonical pose warp as the live strip / ``FrameCache``; default False is unchanged.
         """
         pics = _require_frames(frames)
         missing = _missing_cams(frames if isinstance(frames, Mapping) else None, self.cams)
         self._note_missing(missing)
         if pics is None:
             return SceneCkptPred(missing_cams=missing)
-        canvas = _main_canvas(pics, self.cams, self.canvas_h, self.canvas_w, float(getattr(self.net, "scale", 1.0) or 1.0))
+        canvas = _main_canvas(
+            pics,
+            self.cams,
+            self.canvas_h,
+            self.canvas_w,
+            float(getattr(self.net, "scale", 1.0) or 1.0),
+            canonical_warp=bool(canonical_warp),
+        )
         import torch
 
         with torch.inference_mode():
@@ -670,13 +686,18 @@ def _main_canvas(
     canvas_h: int,
     canvas_w: int,
     scale: float,
+    *,
+    canonical_warp: bool = False,
 ) -> np.ndarray:
-    """The model canvas from the live 8-camera frame dict: ``compose_strip(frames)``, cut to ``cams``."""
+    """The model canvas from the live 8-camera frame dict: ``compose_strip(frames)``, cut to ``cams``.
+
+    ``canonical_warp`` is passed straight to ``compose_strip`` (default False: same call as before).
+    """
     from python.data.strip_writer import compose_strip
     from python.train.cam_strip import extract_cams, scale_canvas
 
     names = cams or ("main",)
-    strip = compose_strip(frames)
+    strip = compose_strip(frames, canonical_warp=bool(canonical_warp))
     packed = extract_cams(strip, names)
     if float(scale) < 0.999:
         packed = scale_canvas(packed, scale, names)

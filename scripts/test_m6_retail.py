@@ -105,13 +105,12 @@ def check_release_zip() -> None:
             assert "models/e2e_current.onnx" not in rels
             assert "models/yolov8n.pt" not in rels
             assert not any(r.startswith((".git/", "data/", "dist/", "scripts/")) for r in rels)
-            assert "requirements-beamng.txt" not in rels
+            assert "requirements.txt" in rels
+            assert not [r for r in rels if r.startswith("requirements") and r != "requirements.txt"], rels
             assert "play_gvd_tech.bat" not in rels  # Tech launcher stays out of the retail zip
             assert "config/tech.yaml" in rels
             assert "python/sensors/tech.py" in rels
             assert not any("clips" in r for r in rels)
-            assert "requirements-perception.txt" not in rels
-            assert "requirements-viz.txt" not in rels
             # Mod entry point + UI icon survive; tests do not.
             assert "beamng_mod/scripts/gvd/modScript.lua" in rels
             assert "beamng_mod/ui/modules/apps/GVD/app.png" in rels
@@ -146,7 +145,8 @@ def check_release_zip() -> None:
     assert "models/LICENSE-YOLOX.txt" in real
     assert not any(f.endswith(".pt") for f in real)
     assert not any(f.endswith(".onnx") and f != "models/yolox_nano.onnx" for f in real)
-    assert "requirements-foxglove.txt" not in real
+    assert "requirements.txt" in real
+    assert not [f for f in real if f.startswith("requirements") and f != "requirements.txt"], real
     assert "config/sensors.yaml" in real
     assert "python/sensors/extras.py" in real
     assert "python/viz/foxglove_bridge.py" in real
@@ -1655,7 +1655,7 @@ def check_no_chrome() -> None:
             text = f.read_text(encoding="utf-8", errors="ignore")
             assert not CHROME_RE.search(text), f"chrome in {f.relative_to(ROOT)}"
     # Launchers and the release tooling banner.
-    for f in ("install.bat", "uninstall.bat", "play_gvd.bat", "play_gvd_tech.bat", "requirements-retail.txt"):
+    for f in ("install.bat", "uninstall.bat", "play_gvd.bat", "play_gvd_tech.bat", "requirements.txt"):
         assert not CHROME_RE.search((ROOT / f).read_text(encoding="utf-8", errors="ignore")), f
     # Runtime strings players see (titles, prints); docstrings/comments may still state the honesty rule.
     for f in [
@@ -1698,14 +1698,22 @@ def check_player_docs() -> None:
         for bad in ("cannot drive", "does not steer", "does not drive", "no-op sink", "never steers"):
             assert bad not in text, f"{f.name}: stale wording {bad!r}"
     assert "1-cam window capture only" in rel.version_text("test") and "gvd_cmd.json" in rel.version_text("test")
-    # Soft: retail zip ships base+retail only
-    assert "requirements-beamng.txt" not in (ROOT / "scripts" / "make_release_zip.py").read_text()
+    # Soft: retail zip ships the single requirements.txt only
+    zip_src = (ROOT / "scripts" / "make_release_zip.py").read_text()
+    assert '"requirements.txt"' in zip_src
     assert '"requirements*.txt"' not in (ROOT / "scripts" / "make_release_zip.py").read_text()
     bat = (ROOT / "play_gvd.bat").read_text(encoding="utf-8", errors="ignore")
     assert 'set "GVD_BACKEND=window"' in bat and "--backend %GVD_BACKEND%" in bat
     assert "--backend auto" not in bat
-    reqs = (ROOT / "requirements-retail.txt").read_text(encoding="utf-8")
-    assert "mss" in reqs and "beamngpy" not in reqs.replace("# No beamngpy here", "")
+    # Single requirements.txt: retail capture deps + the Tech beamngpy pin are listed;
+    # the AGPL-3.0 ultralytics extra stays commented out.
+    reqs = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    active = [ln.split("#", 1)[0].strip() for ln in reqs.splitlines()]
+    active = [ln for ln in active if ln]
+    assert any(ln.startswith("mss") for ln in active), active
+    assert "beamngpy>=1.36,<1.37" in active, active
+    assert not any(ln.startswith("ultralytics") for ln in active), active
+    assert not any(ln.startswith("onnxruntime-gpu") for ln in active), active
 
 
 def main() -> None:

@@ -236,10 +236,16 @@ class FrameCache:
         return array
 
 
-def _fit_sector(image: np.ndarray, cam: str) -> np.ndarray:
+def _fit_sector(
+    image: np.ndarray,
+    cam: str,
+    *,
+    canonical_warp: bool = False,
+    warp_rig: Any = None,
+) -> np.ndarray:
     from python.data.strip_writer import place_sector
 
-    return place_sector(cam, image)
+    return place_sector(cam, image, canonical_warp=canonical_warp, warp_rig=warp_rig)
 
 
 def _read_cam(root: Path, cam: str, index: int) -> np.ndarray | None:
@@ -263,6 +269,8 @@ def build_frame_cache(
     *,
     scale: float = 1.0,
     progress: Any = None,
+    canonical_warp: bool = False,
+    warp_rig: Any = None,
 ) -> dict[str, Any]:
     """Decode ``cams`` at sector size into chunked ``.npy`` files under ``dest``.
 
@@ -319,7 +327,9 @@ def build_frame_cache(
             image = _read_cam(root, cam, index)
             if image is None:
                 continue
-            fitted = _fit_sector(np.asarray(image), cam)
+            fitted = _fit_sector(
+                np.asarray(image), cam, canonical_warp=canonical_warp, warp_rig=warp_rig
+            )
             if factor < 0.999:
                 import cv2
 
@@ -329,9 +339,13 @@ def build_frame_cache(
             if len(batch_ids) >= limit:
                 flush()
         flush()
-    manifest = {
+    manifest: dict[str, Any] = {
         "format": CACHE_FORMAT,
-        "sector": "strip_writer.place_sector (fit, then the repeater ego-edge mask)",
+        "sector": (
+            "strip_writer.place_sector (canonical warp, then the repeater ego-edge mask)"
+            if canonical_warp
+            else "strip_writer.place_sector (fit, then the repeater ego-edge mask)"
+        ),
         "cams": list(names),
         "canvas_h": CANVAS_H if factor >= 0.999 else max(1, int(round(CANVAS_H * factor))),
         "canvas_w": canvas_width(names) if factor >= 0.999 else max(1, int(round(canvas_width(names) * factor))),
@@ -339,6 +353,8 @@ def build_frame_cache(
         "chunks": chunks,
         "frames": written // max(1, len(names)),
     }
+    if canonical_warp:
+        manifest["canonical_warp"] = True
     data = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     _create(out / MANIFEST, data)
     digest = _sha256(data)
@@ -356,6 +372,8 @@ def build_multi_frame_cache(
     *,
     scale: float = 1.0,
     progress: Any = None,
+    canonical_warp: bool = False,
+    warp_rig: Any = None,
 ) -> dict[str, Any]:
     """Decode cams from multiple recording roots into format-3 chunks under ``dest``.
 
@@ -421,7 +439,9 @@ def build_multi_frame_cache(
                 image = _read_cam(root, cam, index)
                 if image is None:
                     continue
-                fitted = _fit_sector(np.asarray(image), cam)
+                fitted = _fit_sector(
+                    np.asarray(image), cam, canonical_warp=canonical_warp, warp_rig=warp_rig
+                )
                 if factor < 0.999:
                     import cv2
 
@@ -432,9 +452,13 @@ def build_multi_frame_cache(
                     flush()
             flush()
     newline = "\n"
-    manifest = {
+    manifest: dict[str, Any] = {
         "format": CACHE_FORMAT_MULTI,
-        "sector": "strip_writer.place_sector (fit, then the repeater ego-edge mask)",
+        "sector": (
+            "strip_writer.place_sector (canonical warp, then the repeater ego-edge mask)"
+            if canonical_warp
+            else "strip_writer.place_sector (fit, then the repeater ego-edge mask)"
+        ),
         "cams": list(names),
         "canvas_h": CANVAS_H if factor >= 0.999 else max(1, int(round(CANVAS_H * factor))),
         "canvas_w": canvas_width(names) if factor >= 0.999 else max(1, int(round(canvas_width(names) * factor))),
@@ -443,6 +467,8 @@ def build_multi_frame_cache(
         "chunks": chunks,
         "frames": written // max(1, len(names)),
     }
+    if canonical_warp:
+        manifest["canonical_warp"] = True
     data = (json.dumps(manifest, indent=2) + newline).encode("utf-8")
     _create(out / MANIFEST, data)
     digest = _sha256(data)

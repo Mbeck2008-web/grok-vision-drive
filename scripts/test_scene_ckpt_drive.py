@@ -598,7 +598,12 @@ def check_same_tick_observe_documented() -> None:
     pred-age/frame-id gate is required while observe always uses the current frame.
     """
     src = (ROOT / "python" / "run_vision.py").read_text()
-    assert "ckpt_pred = scene_ckpt.observe(ckpt_frames, tick_dt, route=route_vec)" in src
+    # Same-tick call, now also threading the opt-in --canonical-warp (default False) into the ckpt strip.
+    assert (
+        "ckpt_pred = scene_ckpt.observe(\n"
+        "                        ckpt_frames, tick_dt, route=route_vec, "
+        "canonical_warp=bool(getattr(args, \"canonical_warp\", False))\n"
+    ) in src
     assert "apply_scene_ckpt_lane(pout, ckpt_pred, drive=True)" in src
     # No last-pred reuse cache in the runtime.
     rt = (ROOT / "python" / "train" / "scene_ckpt_runtime.py").read_text()

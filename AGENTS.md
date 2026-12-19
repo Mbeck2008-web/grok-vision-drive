@@ -22,7 +22,7 @@ py -3 -m pip install torch --index-url https://download.pytorch.org/whl/cu126
 
 Then `onnx` and `onnxruntime`. Confirm `torch.cuda.get_device_capability()`. **Pascal (6.1) stays FP32. Compute 7.0 and newer use mixed precision.** The exported ONNX graph is FP32 either way. Do not lower the trainer learning rate. The default is `1e-3`.
 
-Match BeamNGpy to Tech: 0.39 uses beamngpy 1.36 (`config/tech.yaml` `beamngpy_pin`). Install `requirements-beamng.txt` for the Tech extras. Do not put beamngpy into the retail requirements file.
+Match BeamNGpy to Tech: 0.39 uses beamngpy 1.36 (`config/tech.yaml` `beamngpy_pin`). Install `requirements.txt` (one file for core, retail, Tech, Foxglove, and dev deps).
 
 ## 3. Data disk
 

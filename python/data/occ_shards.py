@@ -329,7 +329,8 @@ def recording_to_shards(
                 if not planes:
                     continue
                 tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
-                veh = vehicles_in_ego(tags.get("traffic"), row.get("ego"))
+                traffic = row.get("traffic") if row.get("traffic") is not None else tags.get("traffic")
+                veh = vehicles_in_ego(traffic, row.get("ego"))
                 diag: dict[str, Any] | None = {} if support_ref else None
                 lab = build_occ_labels(planes, geo, sem_classes=sem_classes, vehicles=veh,
                                        rng=np.random.default_rng(int(row.get("i") or 0)),

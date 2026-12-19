@@ -103,6 +103,12 @@ def build_map_labels(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, 
     drv = np.zeros(xy.shape[0], bool)
     for r in roads:
         a, b = _segments(r)
+        if a.shape[0] == 0:
+            continue
+        ok_seg = np.isfinite(a).all(axis=1) & np.isfinite(b).all(axis=1)
+        if not np.any(ok_seg):
+            continue
+        a, b = a[ok_seg], b[ok_seg]
         lo = np.minimum(a, b).min(0) - r.width_m
         hi = np.maximum(a, b).max(0) + r.width_m
         near = (xy[:, 0] >= lo[0]) & (xy[:, 0] <= hi[0]) & (xy[:, 1] >= lo[1]) & (xy[:, 1] <= hi[1])
@@ -124,7 +130,7 @@ def map_edges(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, step: f
             for p, q in zip(a, b):
                 d = q - p
                 L = float(np.hypot(*d))
-                if L < 1e-6:
+                if not np.isfinite(L) or L < 1e-6:
                     continue
                 n = np.array([d[1], -d[0]]) / L  # right normal
                 for t in np.arange(0.0, L, step):
@@ -136,14 +142,19 @@ def map_edges(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, step: f
             for j, o in enumerate(roads):
                 if j != i and keep.any():
                     oa, ob = _segments(o)
-                    keep[keep] &= _seg_dist(P[keep], oa, ob) > o.width_m / 2.0 - 0.2
+                    if oa.shape[0] == 0:
+                        continue
+                    ok_o = np.isfinite(oa).all(axis=1) & np.isfinite(ob).all(axis=1)
+                    if not np.any(ok_o):
+                        continue
+                    keep[keep] &= _seg_dist(P[keep], oa[ok_o], ob[ok_o]) > o.width_m / 2.0 - 0.2
             if keep.sum() >= 2:
                 out.append(P[keep])
     return out
 
 
 def visible_keys(planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str, PinholeCam], *,
-                 grid: OccGrid = DEFAULT_GRID, stride: int = VIS_STRIDE) -> np.ndarray:
+                 grid: OccGrid = DEFAULT_GRID, stride: int = VIS_STRIDE, radial: bool = False) -> np.ndarray:
     """Sorted keys of every cell a camera ray crosses, up to and including its depth hit.
 
     Sky / far-plane pixels count as free rays to the grid edge. Only for the
@@ -151,18 +162,29 @@ def visible_keys(planes: Mapping[str, tuple[np.ndarray, Any]], cams: Mapping[str
     """
     out: list[np.ndarray] = []
     step = float(grid.voxel_m) * 0.5
+    grid_diag = float(np.linalg.norm(grid.hi - grid.lo)) + step
     for cid, (depth_cm, _sem) in planes.items():
         cam = cams[cid]
-        d = np.asarray(depth_cm, dtype=np.float64)[::stride, ::stride] / 100.0
-        vs, us = np.mgrid[0:depth_cm.shape[0]:stride, 0:depth_cm.shape[1]:stride]
-        vs, us, d = vs.ravel(), us.ravel(), d.ravel()
-        ok = d > 0.0
-        d = np.where(d >= FAR_FRAC * cam.far_m, cam.far_m, d)
-        hit = backproject(cam, d[ok], us[ok], vs[ok])
+        raw = np.asarray(depth_cm)
+        if (raw.shape[1], raw.shape[0]) != (cam.width, cam.height):
+            cam = cam.scaled(max(raw.shape))
+        sub = raw[::stride, ::stride]
+        d = sub.astype(np.float64) / 100.0
+        vs, us = np.mgrid[0:raw.shape[0]:stride, 0:raw.shape[1]:stride]
+        vs, us, d, sub_flat = vs.ravel(), us.ravel(), d.ravel(), sub.ravel()
+        ok = np.isfinite(d) & (d > 0.0)
+        if raw.dtype == np.uint16:
+            eff_far = min(float(cam.far_m), 655.35)
+            d = np.where((sub_flat >= 65535) | (d >= FAR_FRAC * eff_far), cam.far_m, d)
+        else:
+            d = np.where(d >= FAR_FRAC * float(cam.far_m), cam.far_m, d)
+        if not np.any(ok):
+            continue
+        hit = backproject(cam, d[ok], us[ok], vs[ok], radial=radial)
         o = np.asarray(cam.pos, dtype=np.float64)
         vec = hit - o
-        dist = np.linalg.norm(vec, axis=1)
-        unit = vec / np.maximum(dist, 1e-9)[:, None]
+        dist = np.minimum(np.linalg.norm(vec, axis=1), grid_diag)
+        unit = vec / np.maximum(np.linalg.norm(vec, axis=1), 1e-9)[:, None]
         n_max = int(np.ceil(dist.max() / step)) + 1 if dist.size else 0
         for c0 in range(0, unit.shape[0], 2048):
             u, dd = unit[c0:c0 + 2048], dist[c0:c0 + 2048]

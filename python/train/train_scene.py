@@ -311,6 +311,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Decode --cams into this directory (chunks under 3.5 GB) and exit.",
     )
     parser.add_argument(
+        "--canonical-warp",
+        action="store_true",
+        help="Opt-in fixed per-camera canonical pose warp when building frame caches (default OFF).",
+    )
+    parser.add_argument(
         "--clip",
         type=float,
         default=1.0,
@@ -5003,10 +5008,15 @@ def main(argv: list[str] | None = None) -> None:
         except DataDriveError as exc:
             print(f"[GVD] scene train: {exc}")
             sys.exit(2)
+        use_warp = bool(getattr(args, "canonical_warp", False))
         if len(strip_roots) == 1:
-            manifest = build_frame_cache(strip_roots[0], args.build_cache, cam_names, scale=float(args.scale))
+            manifest = build_frame_cache(
+                strip_roots[0], args.build_cache, cam_names, scale=float(args.scale), canonical_warp=use_warp
+            )
         else:
-            manifest = build_multi_frame_cache(strip_roots, args.build_cache, cam_names, scale=float(args.scale))
+            manifest = build_multi_frame_cache(
+                strip_roots, args.build_cache, cam_names, scale=float(args.scale), canonical_warp=use_warp
+            )
         print(
             f"[GVD] cache {args.build_cache} cams={','.join(cam_names)} "
             f"chunks={len(manifest.get('chunks') or [])} frames={manifest.get('frames')} "

@@ -629,7 +629,7 @@ def _run_hypothesis_props_or_skip() -> None:
         raise SystemExit(
             "FAIL hypothesis_properties: hypothesis is not installed under CI "
             f"(CI={os.environ.get('CI')!r}, GITHUB_ACTIONS={os.environ.get('GITHUB_ACTIONS')!r}). "
-            "CI must install requirements-dev.txt (hypothesis==6.170.17)."
+            "CI must install requirements.txt, which pins hypothesis==6.170.17."
         )
     skip_check("hypothesis_properties", "hypothesis not installed (dev-only dep; CI installs it)")
 

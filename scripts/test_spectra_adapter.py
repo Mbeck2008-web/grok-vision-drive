@@ -397,6 +397,8 @@ def main() -> None:
         check_unnormalized_quats(tmp)
         check_support_empty_gate(tmp)
         check_calib_validation(tmp)
+        check_shape_mismatch_gate(tmp)
+        check_missing_moving_gate(tmp)
     print("test_spectra_adapter: all OK")
 
 
@@ -551,6 +553,55 @@ def check_calib_validation(tmp: Path) -> None:
     c = write_and_load(base)
     assert c.cameras["rgb_left"].resolution == (W, H)
     print("calib validation: NaN/inf distortion and malformed resolution -> SpectraFormatError OK")
+
+
+# ---------------------------------------------------------------- Round 2 test additions (N6, N7)
+def check_shape_mismatch_gate(tmp: Path) -> None:
+    """N6: dense/support shape mismatch -> sequence builds, frame invalid with empty_depth."""
+    import cv2
+
+    root = make_sequence(tmp / "shape_mismatch", n_pairs=12)
+    stems = [r.stem for r in sa.SpectraSequence(root).records if r.valid]
+    target = stems[4]
+    sup_path = root / "depth" / "support" / f"{target}.png"
+    support = cv2.imread(str(sup_path), cv2.IMREAD_UNCHANGED)
+    dense = cv2.imread(str(root / "depth" / "dense" / f"{target}.png"), cv2.IMREAD_UNCHANGED)
+    assert support.shape == dense.shape and (dense > 0).any() and (support < 255).any()
+    half = np.ascontiguousarray(support[: support.shape[0] // 2])
+    _save(sup_path, half)
+    try:
+        seq = sa.SpectraSequence(root, include_invalid=True)
+    except Exception as exc:  # noqa: BLE001
+        raise AssertionError(f"shape-mismatched support must not raise while indexing: {type(exc).__name__}: {exc}")
+    rec = seq.record(target)
+    assert not rec.valid and rec.invalid_reasons == ["empty_depth"], (rec.valid, rec.invalid_reasons)
+    assert seq.summary()["valid"] == len(stems) - 1, seq.summary()
+    # width mismatch too
+    _save(sup_path, np.ascontiguousarray(support[:, : support.shape[1] // 2]))
+    rec_w = sa.SpectraSequence(root, include_invalid=True).record(target)
+    assert not rec_w.valid and rec_w.invalid_reasons == ["empty_depth"], rec_w.invalid_reasons
+    print("shape mismatch: support half height / half width -> builds OK, invalid ['empty_depth'] OK")
+
+
+def check_missing_moving_gate(tmp: Path) -> None:
+    """N7: moving PNG missing while dense + support exist -> missing_depth, plus empty_depth iff support has no valid px."""
+    import cv2
+
+    root = make_sequence(tmp / "no_moving", n_pairs=12)
+    stems = [r.stem for r in sa.SpectraSequence(root).records if r.valid]
+    normal, all255 = stems[2], stems[5]
+    for stem in (normal, all255):
+        (root / "depth" / "moving" / f"{stem}.png").unlink()
+    sup_path = root / "depth" / "support" / f"{all255}.png"
+    support = cv2.imread(str(sup_path), cv2.IMREAD_UNCHANGED)
+    _save(sup_path, np.full(support.shape, 255, np.uint8))
+    seq = sa.SpectraSequence(root, include_invalid=True)
+    rn = seq.record(normal)
+    ra = seq.record(all255)
+    assert not rn.valid and rn.invalid_reasons == ["missing_depth"], rn.invalid_reasons
+    assert not ra.valid and ra.invalid_reasons == ["missing_depth", "empty_depth"], ra.invalid_reasons
+    assert seq.summary()["valid"] == len(stems) - 2, seq.summary()
+    print("missing moving: normal support -> ['missing_depth']; all-255 support -> ['missing_depth', 'empty_depth'] OK")
 
 
 if __name__ == "__main__":

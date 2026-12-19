@@ -1,4 +1,0 @@
-numpy>=1.23
-opencv-python>=4.8
-# smoke-only hosts may use opencv-python-headless instead; --viz needs GUI build
-PyYAML>=6.0

@@ -24,7 +24,7 @@ if not defined RUN if exist "%GVD_DOCS_DIR%\python\run_vision.py" (
 echo [GVD] bus: %GVD_DOCS_DIR%
 echo [GVD] product=drive. Supervisor and GELua must print the same python_bus/lua_bus folder.
 echo [GVD] link=MISMATCH means Drive vs Tech, leftover GVD_DOCS_DIR, or gvd_*.json under current\ (not Documents\GVD).
-set "REQS=%~dp0requirements-retail.txt"
+set "REQS=%~dp0requirements.txt"
 
 if not defined RUN (
   echo [GVD] python\run_vision.py not found - skipped supervisor. Run install.bat first.
@@ -44,7 +44,7 @@ if not exist "%REQS%" (
   echo [GVD] Run:  %PY% -m pip install numpy opencv-python PyYAML mss    then re-run play_gvd.bat
   goto :launch
 )
-choice /C YN /N /M "[GVD] Install them now with pip -r requirements-retail.txt? [Y/N] "
+choice /C YN /N /M "[GVD] Install them now with pip -r requirements.txt? [Y/N] "
 if errorlevel 2 (
   echo [GVD] Skipped supervisor. Later:  %PY% -m pip install -r "%REQS%"
   goto :launch

@@ -39,7 +39,7 @@ from gvd_test_env import skip_check  # noqa: E402
 try:
     from hypothesis import HealthCheck, given, settings
     from hypothesis import strategies as st
-except ImportError:  # dev-only dep (requirements-dev.txt)
+except ImportError:  # dev-only dep (hypothesis, pinned in requirements.txt)
     given = None
 
 from python.train import holdout_split as H  # noqa: E402

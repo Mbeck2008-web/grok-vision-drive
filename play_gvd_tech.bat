@@ -25,7 +25,7 @@ if not defined RUN if exist "%GVD_DOCS_DIR%\python\run_vision.py" (
   set "RUN=%GVD_DOCS_DIR%\python\run_vision.py"
   set "RUNROOT=%GVD_DOCS_DIR%"
 )
-set "REQS=%~dp0requirements-beamng.txt"
+set "REQS=%~dp0requirements.txt"
 
 if not defined BNG_HOME if defined BEAMNG_HOME set "BNG_HOME=%BEAMNG_HOME%"
 
@@ -45,11 +45,11 @@ if not errorlevel 1 goto :supervisor
 
 echo [GVD] Missing Python packages for Tech: numpy, opencv-python, PyYAML, beamngpy.
 if not exist "%REQS%" (
-  echo [GVD] Run:  %PY% -m pip install -r requirements-beamng.txt
+  echo [GVD] Run:  %PY% -m pip install -r requirements.txt
   pause
   exit /b 1
 )
-choice /C YN /N /M "[GVD] Install them now with pip -r requirements-beamng.txt? [Y/N] "
+choice /C YN /N /M "[GVD] Install them now with pip -r requirements.txt? [Y/N] "
 if errorlevel 2 (
   echo [GVD] Skipped. Later:  %PY% -m pip install -r "%REQS%"
   pause

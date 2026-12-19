@@ -85,11 +85,7 @@ def wrap_yaw(a: Any) -> Any:
 
 
 def quat_xyzw_to_rot(q: Sequence[float]) -> np.ndarray:
-    q = np.asarray(q, dtype=np.float64)
-    n = float(np.linalg.norm(q))
-    if not np.isfinite(n) or n < 1e-9:
-        raise SpectraFormatError(f"bad quaternion {q.tolist()}")
-    x, y, z, w = q / n
+    x, y, z, w = _unit_quat(q)
     return np.array([
         [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
@@ -97,7 +93,18 @@ def quat_xyzw_to_rot(q: Sequence[float]) -> np.ndarray:
     ])
 
 
+def _unit_quat(q: Sequence[float]) -> np.ndarray:
+    q = np.asarray(q, dtype=np.float64)
+    n = float(np.linalg.norm(q))
+    if not np.isfinite(n) or n < 1e-9:
+        raise SpectraFormatError(f"bad quaternion {q.tolist()}")
+    return q / n
+
+
 def slerp(q0: np.ndarray, q1: np.ndarray, a: float) -> np.ndarray:
+    """Spherical interpolation of two quaternions (xyzw); inputs are normalized first."""
+    q0 = _unit_quat(q0)
+    q1 = _unit_quat(q1)
     d = float(np.dot(q0, q1))
     if d < 0:
         q1 = -q1
@@ -178,6 +185,21 @@ class SpectraCalib:
         return (CAM_TO_GVD @ R_rect_lidar).T
 
 
+def _resolution(res: Any, name: Any) -> tuple[int, int]:
+    """Validate cameras.<name>.resolution: [width, height], finite and > 0."""
+    if isinstance(res, (str, bytes)) or not isinstance(res, Sequence) or len(res) != 2:
+        raise SpectraFormatError(f"calib.yaml: cameras.{name}.resolution must be [width, height], got {res!r}")
+    out = []
+    for v in res:
+        if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)):
+            raise SpectraFormatError(f"calib.yaml: cameras.{name}.resolution must be numeric, got {res!r}")
+        fv = float(v)
+        if not math.isfinite(fv) or fv <= 0:
+            raise SpectraFormatError(f"calib.yaml: cameras.{name}.resolution must be finite and > 0, got {res!r}")
+        out.append(int(round(fv)))
+    return out[0], out[1]
+
+
 def load_calib(path: str | Path) -> SpectraCalib:
     path = Path(path)
     if path.is_dir():
@@ -200,10 +222,14 @@ def load_calib(path: str | Path) -> SpectraCalib:
         if not isinstance(c, Mapping):
             raise SpectraFormatError(f"calib.yaml: cameras.{name} must be a mapping")
         fu, fv, cu, cv_ = _mat(c.get("intrinsics_fu_fv_cu_cv"), (4,), f"cameras.{name}.intrinsics_fu_fv_cu_cv")
-        dist = np.asarray(c.get("distortion", [0, 0, 0, 0]), dtype=np.float64).reshape(-1)
-        res = c.get("resolution", [0, 0])
+        try:
+            dist = np.asarray(c.get("distortion", [0, 0, 0, 0]), dtype=np.float64).reshape(-1)
+        except (TypeError, ValueError) as exc:
+            raise SpectraFormatError(f"calib.yaml: cameras.{name}.distortion is not numeric") from exc
+        if not np.all(np.isfinite(dist)):
+            raise SpectraFormatError(f"calib.yaml: cameras.{name}.distortion must be finite, got {dist.tolist()}")
         cams[str(name)] = CameraCalib(
-            name=str(name), model=str(c.get("model", "")), resolution=(int(res[0]), int(res[1])),
+            name=str(name), model=str(c.get("model", "")), resolution=_resolution(c.get("resolution", [0, 0]), name),
             K=np.array([[fu, 0.0, cu], [0.0, fv, cv_], [0.0, 0.0, 1.0]]), distortion=dist,
         )
     ext_raw = raw.get("extrinsics") or {}
@@ -290,6 +316,12 @@ class Trajectory:
         t, pos, quat = t[order], pos[order], quat[order]
         keep = np.concatenate([[True], np.diff(t) > 0]) if len(t) else np.zeros(0, bool)
         self.t, self.pos, self.quat = t[keep], pos[keep], quat[keep]
+        quat_arr = np.asarray(self.quat, dtype=np.float64).reshape(-1, 4)
+        norms = np.linalg.norm(quat_arr, axis=1)
+        bad = ~np.isfinite(norms) | (norms < 1e-9)
+        if np.any(bad):
+            raise SpectraFormatError(f"traj.txt: {int(bad.sum())} zero or non-finite quaternion(s)")
+        self.quat = quat_arr / norms[:, None]
         self.R_lidar_ego = np.asarray(R_lidar_ego, dtype=np.float64)
         self._R = [quat_xyzw_to_rot(q) for q in self.quat]
         self._speed = self._compute_speed()
@@ -524,6 +556,7 @@ class SpectraSequence:
                 t_s = int(stem) / 1e9
             except ValueError as exc:
                 raise SpectraFormatError(f"bad frame stem {stem!r}") from exc
+            has_dense = self._depth_path("dense", stem).is_file()
             has_depth = all(self._depth_path(ly, stem).is_file() for ly in ("dense", "support", "moving"))
             meta = self.frames_meta.get(stem)
             status = meta.get("status") if meta else None
@@ -532,8 +565,12 @@ class SpectraSequence:
                 reasons.append(REASON_MISSING_DEPTH)
             elif status is not None and status.strip().lower() != "ok":
                 reasons.append(REASON_STATUS)
-            if has_depth and REASON_STATUS not in reasons:
-                if not np.any(np.isfinite(decode_depth(_read_png(self._depth_path("dense", stem))))):
+            if has_dense and self._depth_path("support", stem).is_file() and REASON_STATUS not in reasons:
+                # same definition as load(): valid_depth = finite dense & support < 255
+                dense_raw = _read_png(self._depth_path("dense", stem))
+                support_raw = _read_png(self._depth_path("support", stem))
+                decode_depth(dense_raw)
+                if dense_raw.shape != support_raw.shape or not np.any((dense_raw > 0) & (support_raw < 255)):
                     reasons.append(REASON_EMPTY_DEPTH)
             pose_ok = self.traj.pose(t_s, self.pose_edge_tol_s) is not None
             if not pose_ok:

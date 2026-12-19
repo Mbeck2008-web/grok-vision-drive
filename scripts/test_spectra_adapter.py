@@ -393,7 +393,164 @@ def main() -> None:
         check_plan_geometry(tmp)
         check_gap_mask(tmp)
         check_matches_381()
+        check_pitched_camera(tmp)
+        check_unnormalized_quats(tmp)
+        check_support_empty_gate(tmp)
+        check_calib_validation(tmp)
     print("test_spectra_adapter: all OK")
+
+
+
+# ---------------------------------------------------------------- Round 1 fixes
+def _rot_zyx_quat(psi: float, pitch_down: float) -> tuple[float, float, float, float]:
+    """Lidar body (x fwd, y left, z up) -> ENU: heading psi, then pitch down about body y."""
+    cz, sz = math.cos(psi), math.sin(psi)
+    cp, sp = math.cos(pitch_down), math.sin(pitch_down)
+    Rz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+    Ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+    R = Rz @ Ry
+    # rot -> quat xyzw
+    t = float(np.trace(R))
+    if t > 0:
+        s = math.sqrt(t + 1.0) * 2
+        return ((R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s, 0.25 * s)
+    if R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+        return (0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s, (R[2, 1] - R[1, 2]) / s)
+    if R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+        return ((R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s, (R[0, 2] - R[2, 0]) / s)
+    s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+    return ((R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s, (R[1, 0] - R[0, 1]) / s)
+
+
+def _rewrite_traj(root: Path, pitch_deg: float = 0.0, climb_mps: float = 0.0, quat_scales=None) -> None:
+    """Re-orient an existing synthetic traj (pitch) and add a vertical climb; optionally rescale quaternion norms."""
+    path = root / "lidar_ins" / "traj.txt"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    head = [ln for ln in lines if ln.startswith("#")]
+    rows = [[float(v) for v in ln.split()] for ln in lines if ln.strip() and not ln.startswith("#")]
+    t0 = rows[0][0]
+    out = list(head)
+    for i, r in enumerate(rows):
+        q = np.asarray(r[4:8])
+        # recover heading from level quaternion (z, w)
+        psi = 2.0 * math.atan2(q[2], q[3])
+        q2 = _rot_zyx_quat(psi, math.radians(pitch_deg))
+        if quat_scales is not None:
+            q2 = tuple(v * quat_scales[i % len(quat_scales)] for v in q2)
+        z = climb_mps * (r[0] - t0)
+        out.append(f"{r[0]:.6f} {r[1]:.6f} {r[2]:.6f} {z:.6f} " + " ".join(f"{v:.12f}" for v in q2))
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def check_pitched_camera(tmp: Path) -> None:
+    speed = 4.0
+    results = []
+    for pitch, climb in ((10.0, 0.0), (10.0, 0.5), (-7.0, -0.3), (0.0, 0.4)):
+        root = make_sequence(tmp / f"pitch_{pitch}_{climb}", n_pairs=30, speed=speed)
+        _rewrite_traj(root, pitch_deg=pitch, climb_mps=climb)
+        f = next(iter(sa.SpectraSequence(root)))
+        ok = f["plan_mask"] >= 0.5
+        ok[0] = False
+        hs = f["plan_horizons_s"]
+        assert ok.sum() >= 8, (pitch, climb, ok.sum())
+        err_y = float(np.max(np.abs(f["plan"][ok, 1] - speed * hs[ok])))
+        err_x = float(np.max(np.abs(f["plan"][ok, 0])))
+        err_z = float(np.max(np.abs(f["plan_xyz"][ok, 2] - climb * hs[ok])))
+        err_yaw = float(np.max(np.abs(f["plan"][ok, 2])))
+        assert err_y < 2e-3, f"pitch {pitch} climb {climb}: plan y != speed*dt (max err {err_y:.4f})"
+        assert err_x < 2e-3, f"pitch {pitch} climb {climb}: plan x != 0 (max err {err_x:.4f})"
+        assert err_z < 2e-3, f"pitch {pitch} climb {climb}: plan_xyz z != dz (max err {err_z:.4f})"
+        assert err_yaw < 2e-3, (pitch, climb, err_yaw)
+        results.append(f"pitch {pitch:+.0f} deg climb {climb:+.1f} m/s: y err {err_y:.1e}, x err {err_x:.1e}, z err {err_z:.1e}")
+    for line in results:
+        print("pitched:", line)
+    print("pitched camera: horizontal plan y == speed*dt, x == 0, plan_xyz z == dz OK")
+
+
+def check_unnormalized_quats(tmp: Path) -> None:
+    ref = make_sequence(tmp / "quat_ref", n_pairs=30, motion="diag", turn_rate=0.3)
+    alt = make_sequence(tmp / "quat_alt", n_pairs=30, motion="diag", turn_rate=0.3)
+    _rewrite_traj(ref, pitch_deg=8.0)
+    _rewrite_traj(alt, pitch_deg=8.0, quat_scales=(0.5, 2.0, 1.0, 3.7))
+    a = sa.SpectraSequence(ref)
+    b = sa.SpectraSequence(alt)
+    assert np.allclose(np.linalg.norm(b.traj.quat, axis=1), 1.0)
+    worst = 0.0
+    ts = np.linspace(a.traj.t[0], a.traj.t[-1], 200)  # includes interpolated (slerp) times
+    for t in ts:
+        pa, pb = a.traj.pose(float(t)), b.traj.pose(float(t))
+        worst = max(worst, float(np.max(np.abs(pa[1] - pb[1]))), float(np.max(np.abs(pa[0] - pb[0]))))
+    assert worst < 1e-9, f"non-unit quaternions changed poses (max err {worst})"
+    fa = [f["plan"] for f in a]
+    fb = [f["plan"] for f in b]
+    assert np.max(np.abs(np.asarray(fa) - np.asarray(fb))) < 1e-5
+    # direct slerp with mixed norms
+    q0 = np.array(_rot_zyx_quat(0.2, 0.1))
+    q1 = np.array(_rot_zyx_quat(0.9, -0.2))
+    for s0, s1 in ((0.5, 2.0), (3.0, 0.1)):
+        qa = sa.slerp(q0, q1, 0.37)
+        qb = sa.slerp(q0 * s0, q1 * s1, 0.37)
+        assert np.max(np.abs(sa.quat_xyzw_to_rot(qa) - sa.quat_xyzw_to_rot(qb))) < 1e-12
+    for bad in (np.zeros(4), np.array([np.nan, 0, 0, 1.0])):
+        try:
+            sa.Trajectory(np.array([0.0, 1.0]), np.zeros((2, 3)), np.stack([q0, bad]), np.eye(3))
+        except sa.SpectraFormatError:
+            pass
+        else:
+            raise AssertionError("zero/NaN quaternion accepted")
+        try:
+            sa.slerp(q0, bad, 0.5)
+        except sa.SpectraFormatError:
+            pass
+        else:
+            raise AssertionError("slerp accepted zero/NaN quaternion")
+    print(f"unnormalized quaternions: norms 0.5/2.0/3.7 match unit poses (max err {worst:.1e}); zero/NaN rejected OK")
+
+
+def check_support_empty_gate(tmp: Path) -> None:
+    import cv2
+
+    root = make_sequence(tmp / "sup255", n_pairs=12)
+    seq0 = sa.SpectraSequence(root)
+    stems = [r.stem for r in seq0.records if r.valid]
+    target = stems[3]
+    sup_path = root / "depth" / "support" / f"{target}.png"
+    dense = cv2.imread(str(root / "depth" / "dense" / f"{target}.png"), cv2.IMREAD_UNCHANGED)
+    assert (dense > 0).any()
+    _save(sup_path, np.full(dense.shape, 255, np.uint8))
+    seq = sa.SpectraSequence(root, include_invalid=True)
+    rec = seq.record(target)
+    assert not rec.valid and "empty_depth" in rec.invalid_reasons, (rec.valid, rec.invalid_reasons)
+    loaded = seq.load(target)
+    assert not loaded["valid_depth_mask"].any() and not loaded["depth_cm"].any()
+    assert seq.summary()["valid"] == len(stems) - 1
+    # support missing -> missing_depth, no crash
+    sup_path.unlink()
+    rec2 = sa.SpectraSequence(root, include_invalid=True).record(target)
+    assert not rec2.valid and "missing_depth" in rec2.invalid_reasons, rec2.invalid_reasons
+    print("support gate: non-zero dense + all-255 support -> invalid empty_depth (matches load()); missing support -> missing_depth OK")
+
+
+def check_calib_validation(tmp: Path) -> None:
+    p = tmp / "calib_bad"
+    p.mkdir()
+    base = _calib_text()
+
+    def write_and_load(text: str):
+        (p / "calib.yaml").write_text(text, encoding="utf-8")
+        return sa.load_calib(p)
+
+    for bad in ("[0.0, .nan, 0.0, 0.0]", "[.inf, 0, 0, 0]", "[-.inf, 0, 0, 0]"):
+        _expect_error(lambda b=bad: write_and_load(base.replace("distortion: [0.0, 0.0, 0.0, 0.0]", f"distortion: {b}", 1)), "distortion must be finite")
+    for bad in ("[]", "[64]", "null", "[a, b]", "[0, 48]", "[-64, 48]", "[64, .nan]", "64"):
+        text = base.replace(f"resolution: [{W}, {H}]", f"resolution: {bad}", 1)
+        assert text != base
+        _expect_error(lambda t=text: write_and_load(t), "resolution")
+    c = write_and_load(base)
+    assert c.cameras["rgb_left"].resolution == (W, H)
+    print("calib validation: NaN/inf distortion and malformed resolution -> SpectraFormatError OK")
 
 
 if __name__ == "__main__":

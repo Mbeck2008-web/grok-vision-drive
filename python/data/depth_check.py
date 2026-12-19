@@ -88,6 +88,7 @@ def fit_ground_plane(
     """
     pts_all = backproject(np.asarray(depth_cm, dtype=np.float64) / 100.0, intr, kind)
     pts = pts_all[np.asarray(mask, dtype=bool)]
+    pts = pts[np.isfinite(pts).all(axis=1)]
     n_px = int(pts.shape[0])
     if n_px < 50:
         return {"kind": kind, "n": n_px, "height_m": None, "pitch_deg": None, "rms_m": None, "inlier_frac": None}
@@ -104,10 +105,13 @@ def fit_ground_plane(
         count = int((np.abs(pts @ normal + off) < RANSAC_BAND_M).sum())
         if best is None or count > best[0]:
             best = (count, normal, off)
-    assert best is not None
+    if best is None:
+        return {"kind": kind, "n": n_px, "height_m": None, "pitch_deg": None, "rms_m": None, "inlier_frac": None}
     _count, normal, off = best
     inl = np.abs(pts @ normal + off) < INLIER_BAND_M
     q = pts[inl]
+    if q.shape[0] < 3:
+        return {"kind": kind, "n": n_px, "height_m": None, "pitch_deg": None, "rms_m": None, "inlier_frac": None}
     centre = q.mean(axis=0)
     _u, _s, vt = np.linalg.svd(q - centre, full_matrices=False)
     normal = vt[-1]

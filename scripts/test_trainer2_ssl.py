@@ -734,7 +734,7 @@ def check_recipe_off_is_bit_identical() -> None:
     # holdout_clips "" = old #187 split (whole-clip holdout off); holdout_buffer_m 10.0 is only read with it.
     recipe_flags = {"recipe": "", "stage": "", "accum": 0, "kd": False,
                     "holdout_clips": "", "holdout_buffer_m": 10.0,
-                    "laplace_uncert": False, "lead_forecast": False,
+                    "laplace_uncert": False, "lead_forecast": False, "sector_tokens": None,
                     "plan_head": False,
                     "canonical_warp": False}
     assert added == dict(NEW_FLAGS, no_ssl_pretrain=True, **recipe_flags), added

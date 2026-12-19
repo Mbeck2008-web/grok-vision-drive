@@ -432,6 +432,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--sector-tokens",
+        nargs="?",
+        const="default",
+        default=None,
+        help=(
+            "Opt-in per-camera spatial token preservation (default OFF). Pass bare --sector-tokens "
+            "for 2x4 on main/narrow + 2x2 on the other 6 cameras (dim=32), or a spec like "
+            "'2x2,main=2x4,narrow=2x4,dim=32'."
+        ),
+    )
+    parser.add_argument(
         "--laplace-uncert",
         action="store_true",
         help=(
@@ -2765,6 +2776,7 @@ def train_directory(
     exact_epochs: int | None = None,
     ctl_cond: bool = False,
     route_cond: bool = False,
+    sector_tokens: Any = None,
     laplace_uncert: bool = False,
     lead_forecast: bool = False,
     plan_head: bool = False,
@@ -3265,6 +3277,7 @@ def train_directory(
                     stop_line=use_stop_line,
                     route_cond=bool(route_cond),
                     depth_hires=use_depth_hires,
+                    sector_tokens=sector_tokens,
                     laplace_uncert=bool(laplace_uncert),
                     lead_forecast=bool(lead_forecast),
                     plan_head=bool(plan_head),
@@ -3557,6 +3570,7 @@ def train_directory(
             **({"ctl_cond_dim": int(ctl_cond_dim)} if ctl_cond_dim else {}),
             **({"ctl_loss": ctl_kind} if ctl_kind != "huber" else {}),
             **({"route_cond": True} if route_cond else {}),
+            **({"sector_tokens": net.sector_tokens_cfg.to_dict()} if getattr(net, "sector_tokens_cfg", None) is not None else {}),
             **({"laplace_uncert": True} if laplace_uncert else {}),
             **({"lead_forecast": True} if lead_forecast else {}),
             **({"plan_head": True, "plan_steps": int(getattr(net, "plan_steps", 0) or 0)} if plan_head else {}),
@@ -4731,6 +4745,7 @@ def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[s
         ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
         ctl_cond=bool(args.ctl_cond),
         route_cond=bool(args.route_cond),
+        sector_tokens=args.sector_tokens,
         laplace_uncert=bool(getattr(args, "laplace_uncert", False)),
         lead_forecast=bool(getattr(args, "lead_forecast", False)),
         plan_head=bool(getattr(args, "plan_head", False)),
@@ -5336,6 +5351,7 @@ def main(argv: list[str] | None = None) -> None:
                 ctl_weight=1.0 if args.ctl_weight is None else float(args.ctl_weight),
                 ctl_cond=bool(args.ctl_cond),
                 route_cond=bool(args.route_cond),
+                sector_tokens=args.sector_tokens,
                 laplace_uncert=bool(getattr(args, "laplace_uncert", False)),
                 lead_forecast=bool(getattr(args, "lead_forecast", False)),
         plan_head=bool(getattr(args, "plan_head", False)),

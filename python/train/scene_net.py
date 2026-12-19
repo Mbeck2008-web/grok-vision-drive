@@ -1993,7 +1993,7 @@ if torch is not None:
         still changes the vector.
         """
 
-        def __init__(self, channels: tuple[int, ...] | None = None) -> None:
+        def __init__(self, channels: tuple[int, ...] | None = None, *, with_fc: bool = True) -> None:
             super().__init__()
             layers: list[nn.Module] = []
             spec = stem_spec() if channels is None else stem_spec(channels)
@@ -2008,7 +2008,7 @@ if torch is not None:
                     raise RuntimeError(f"stem has no {kind} layer")
             self.conv = nn.Sequential(*layers)
             self.out_channels = STEM_CHANNELS[-1] if channels is None else int(tuple(channels)[-1])
-            self.fc = nn.Linear(self.out_channels * HORIZ_BINS, SECTOR_FEAT)
+            self.fc = nn.Linear(self.out_channels * HORIZ_BINS, SECTOR_FEAT) if with_fc else None
 
         def features(self, x: Any) -> Any:
             """Spatial stem map (C x H x W) before the sector token pool."""
@@ -2018,6 +2018,8 @@ if torch is not None:
             import torch.nn.functional as functional
 
             horiz = feat.mean(dim=2)
+            if self.fc is None:
+                raise RuntimeError("SharedStem was built with with_fc=False (sector_tokens handles projection)")
             pooled = functional.adaptive_avg_pool1d(horiz, HORIZ_BINS)
             return self.fc(pooled.flatten(1))
 
@@ -2040,6 +2042,7 @@ if torch is not None:
             route_cond: bool = False,
             *,
             depth_hires: bool = False,
+            sector_tokens: Any = None,
             plan_head: bool = False,
             plan_steps: int = PLAN_STEPS,
             stem_channels: tuple[int, ...] | None = None,
@@ -2055,9 +2058,16 @@ if torch is not None:
             self.cams = parse_cams(",".join(cams) if cams else "")
             self.scale = 1.0 if float(scale) >= 0.999 else float(scale)
             self.sectors, self.canvas_h, self.canvas_w = scaled_layout(self.cams, self.scale)
-            sector_dim = len(self.sectors) * SECTOR_FEAT
-            if self.cams == tuple(STRIP_ORDER) and sector_dim != TOKEN_DIM:
-                raise RuntimeError("8 sector features must concatenate to the 512-d token")
+            from python.train.sector_tokens import SectorTokenProjector, parse_sector_tokens
+
+            self.sector_tokens_cfg = parse_sector_tokens(sector_tokens, self.cams)
+            self.sector_tokens = self.sector_tokens_cfg is not None
+            if self.sector_tokens:
+                sector_dim = int(self.sector_tokens_cfg.total_dim)
+            else:
+                sector_dim = len(self.sectors) * SECTOR_FEAT
+                if self.cams == tuple(STRIP_ORDER) and sector_dim != TOKEN_DIM:
+                    raise RuntimeError("8 sector features must concatenate to the 512-d token")
             # --cam-age: the 8 per-camera hold ages (cam_hold.CAM_AGE_ORDER) are
             # appended to the token. The stem is unchanged.
             self.cam_age = bool(cam_age)
@@ -2077,7 +2087,15 @@ if torch is not None:
                 self.pause_arch = arch + (f":cond={self.cond_dim}" if self.cond_dim else "")
             self.preset = str(preset or "small")
             self.gru_hidden = GRU_HIDDEN if gru_hidden is None else int(gru_hidden)
-            self.stem = SharedStem() if stem_channels is None else SharedStem(tuple(int(c) for c in stem_channels))
+            self.stem = (
+                SharedStem(with_fc=not self.sector_tokens)
+                if stem_channels is None
+                else SharedStem(tuple(int(c) for c in stem_channels), with_fc=not self.sector_tokens)
+            )
+            if self.sector_tokens:
+                self.sector_token_proj = SectorTokenProjector(self.stem.out_channels, self.sector_tokens_cfg)
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                self.pause_arch = arch + self.sector_tokens_cfg.arch_token()
             # The dropped tensor is the GRU input. ``state.h`` is not dropped.
             self.gru_in_drop = nn.Dropout(p=GRU_IN_DROPOUT)
             self.gru = nn.GRU(self.token_dim + 1, self.gru_hidden, num_layers=1, batch_first=True)
@@ -2384,7 +2402,13 @@ if torch is not None:
                     else:
                         feat_map = self.stem.features(crop)
                         main_feat = feat_map
-                    parts.append(self.stem.embed(feat_map))
+                    if self.sector_tokens:
+                        parts.append(self.sector_token_proj.project_sector(str(sec.cam_id), feat_map).flatten(1))
+                    else:
+                        parts.append(self.stem.embed(feat_map))
+                elif self.sector_tokens:
+                    feat_map = self.stem.features(crop)
+                    parts.append(self.sector_token_proj.project_sector(str(sec.cam_id), feat_map).flatten(1))
                 else:
                     parts.append(self.stem(crop))
             return torch.cat(parts, dim=-1).unsqueeze(1), main_feat

@@ -30,6 +30,7 @@ import math
 import os
 import platform
 import resource
+import shutil
 import sys
 import tempfile
 import time
@@ -346,7 +347,14 @@ def load_spectra(root: str | Path, max_frames: int = 200) -> FrameList:
         if not gate_depth_frame(dm, valid):
             stats["bad_depth_gated"] += 1
             continue
-        t = pose_t.get(stem, int(stem) / 1e9)
+        if stem in pose_t:
+            t = pose_t[stem]
+        else:
+            try:
+                t = int(stem) / 1e9   # nanosecond stem fallback
+            except ValueError:
+                stats["no_pose_gated"] += 1   # non-numeric stem without a frames.csv pose time
+                continue
         if t < times[0] - 0.1 or t > times[-1] + 0.1:
             stats["no_pose_gated"] += 1
             continue
@@ -605,7 +613,8 @@ def inject(frames, kind: str):
         for f in out:
             f["depth"] = -f["depth"]
     elif kind == "nan_frame":
-        out[len(out) // 2]["depth"][0, 0] = np.nan
+        if out:   # empty frame list: nothing to corrupt, return it unchanged
+            out[len(out) // 2]["depth"][0, 0] = np.nan
     elif kind == "occ_axes_swap":
         for f in out:
             f["occ"] = np.ascontiguousarray(f["occ"].T)
@@ -933,51 +942,62 @@ def main() -> None:
     a = ap.parse_args()
     import torch
     torch.set_num_threads(a.threads)
-    t0 = time.time()
-    labels = {}
-    tmp = None
-    if a.synthetic:
-        tmp = tempfile.mkdtemp(prefix="spectra_align_syn_")
-        b = load_beamng(write_synthetic_beamng(Path(tmp) / "beamng"), a.max_frames)
-        s = load_spectra(write_synthetic_spectra(Path(tmp) / "spectra"), a.max_frames)
-        labels = {"beamng": "synthetic", "spectra": "synthetic"}
-    else:
-        b = load_beamng(a.beamng_dir, a.max_frames)
-        labels["beamng"] = f"real {a.beamng_dir}"
-        if _find_spectra_seq(Path(a.spectra_dir)) is not None:
-            s = load_spectra(a.spectra_dir, a.max_frames)
-            labels["spectra"] = f"real {a.spectra_dir}"
-        else:
+    try:
+        t0 = time.time()
+        labels = {}
+        tmp = None
+        if a.synthetic:
             tmp = tempfile.mkdtemp(prefix="spectra_align_syn_")
-            s = load_spectra(write_synthetic_spectra(Path(tmp) / "spectra"), a.max_frames)
-            labels["spectra"] = "SYNTHETIC-SPECTRA (real sample not present)"
-        if not len(b):
-            tmp = tmp or tempfile.mkdtemp(prefix="spectra_align_syn_")
             b = load_beamng(write_synthetic_beamng(Path(tmp) / "beamng"), a.max_frames)
-            labels["beamng"] = "SYNTHETIC-BEAMNG (no clips found)"
-    res = run_smoke(b, s, steps=a.steps, batch=a.batch, seed=a.seed)
-    res["sources"] = labels
-    res["loader_stats"] = {"beamng": b.stats, "spectra": s.stats}
-    res["label_alignment"] = {"beamng": label_alignment_report(b), "spectra": label_alignment_report(s)}
-    res["negative_injections"] = {}
-    for ds_name, ds in (("beamng", b), ("spectra", s)):
-        res["negative_injections"][ds_name] = {
-            k: {"caught": not (r := label_alignment_report(inject(ds, k), ref=ds))["ok"], "flags": r["flags"]}
-            for k in ("pose_forward_flip", "pose_lateral_flip", "pose_axes_swap", "enu_unconverted", "depth_mm",
-                      "depth_sign_flip", "nan_frame", "occ_axes_swap", "occ_out_of_bounds")}
-    cmp_ = compare_settings(res)
-    res["comparison"] = cmp_["rows"]
-    res["wall_total_s"] = time.time() - t0
-    res["peak_rss_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
-    res["host"] = platform.node()
-    js = json.dumps(_jsonable(res), indent=1)
-    if a.out_json:
-        Path(a.out_json).write_text(js)
-    if a.out_md:
-        Path(a.out_md).write_text(cmp_["markdown"] + "\n")
-    print(js)
-    print(cmp_["markdown"])
+            s = load_spectra(write_synthetic_spectra(Path(tmp) / "spectra"), a.max_frames)
+            labels = {"beamng": "synthetic", "spectra": "synthetic"}
+        else:
+            b = load_beamng(a.beamng_dir, a.max_frames)
+            labels["beamng"] = f"real {a.beamng_dir}"
+            if _find_spectra_seq(Path(a.spectra_dir)) is not None:
+                s = load_spectra(a.spectra_dir, a.max_frames)
+                labels["spectra"] = f"real {a.spectra_dir}"
+            else:
+                tmp = tempfile.mkdtemp(prefix="spectra_align_syn_")
+                s = load_spectra(write_synthetic_spectra(Path(tmp) / "spectra"), a.max_frames)
+                labels["spectra"] = "SYNTHETIC-SPECTRA (real sample not present)"
+            if not len(b):
+                tmp = tmp or tempfile.mkdtemp(prefix="spectra_align_syn_")
+                b = load_beamng(write_synthetic_beamng(Path(tmp) / "beamng"), a.max_frames)
+                labels["beamng"] = "SYNTHETIC-BEAMNG (no clips found)"
+        if not len(s):
+            # sequence found but every frame gated out (no depth / bad depth / no pose): clear diagnostic, no IndexError
+            print(f"ERROR: no valid SPECTRA frames from {labels.get('spectra')} (stats={dict(s.stats)})", file=sys.stderr)
+            raise SystemExit(2)
+        if not len(b):
+            print(f"ERROR: no valid BeamNG frames (stats={dict(b.stats)})", file=sys.stderr)
+            raise SystemExit(2)
+        res = run_smoke(b, s, steps=a.steps, batch=a.batch, seed=a.seed)
+        res["sources"] = labels
+        res["loader_stats"] = {"beamng": b.stats, "spectra": s.stats}
+        res["label_alignment"] = {"beamng": label_alignment_report(b), "spectra": label_alignment_report(s)}
+        res["negative_injections"] = {}
+        for ds_name, ds in (("beamng", b), ("spectra", s)):
+            res["negative_injections"][ds_name] = {
+                k: {"caught": not (r := label_alignment_report(inject(ds, k), ref=ds))["ok"], "flags": r["flags"]}
+                for k in ("pose_forward_flip", "pose_lateral_flip", "pose_axes_swap", "enu_unconverted", "depth_mm",
+                          "depth_sign_flip", "nan_frame", "occ_axes_swap", "occ_out_of_bounds")}
+        cmp_ = compare_settings(res)
+        res["comparison"] = cmp_["rows"]
+        res["wall_total_s"] = time.time() - t0
+        res["peak_rss_mb"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+        res["host"] = platform.node()
+        js = json.dumps(_jsonable(res), indent=1)
+        if a.out_json:
+            Path(a.out_json).write_text(js)
+        if a.out_md:
+            Path(a.out_md).write_text(cmp_["markdown"] + "\n")
+        print(js)
+        print(cmp_["markdown"])
 
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)   # synthetic fixture dir, never leaked
 
 if __name__ == "__main__":
     main()

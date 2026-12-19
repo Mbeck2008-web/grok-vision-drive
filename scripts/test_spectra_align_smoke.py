@@ -8,10 +8,12 @@ mm/m scale blowup, NaN frame), candidate settings comparison, CPU-only and RSS <
 """
 from __future__ import annotations
 
-import copy
 import importlib.util
 import math
 import resource
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -31,8 +33,15 @@ def _load():
     return mod
 
 
-def _quat_yaw_z(yaw: float):
-    return (0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2))
+def _tmpdir_snapshot() -> set:
+    import glob
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), "spectra_align_*")))
+
+
+def _run_cli(args: list[str], tmpdir: str) -> subprocess.CompletedProcess:
+    env = {**os.environ, "PYTHONNOUSERSITE": "1", "TMPDIR": tmpdir, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+    return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=ROOT, capture_output=True, text=True,
+                          timeout=240, env=env)
 
 
 def main() -> None:
@@ -41,7 +50,18 @@ def main() -> None:
 
     torch.set_num_threads(1)
     m = _load()
+    tmp_before = _tmpdir_snapshot()
     tmp = Path(tempfile.mkdtemp(prefix="spectra_align_test_"))
+    try:
+        _run_checks(m, torch, tmp, t0, tmp_before)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert not tmp.exists(), tmp
+    leaked = _tmpdir_snapshot() - tmp_before
+    assert not leaked, leaked   # no spectra_align_* temp dirs left behind by test or CLI runs
+
+
+def _run_checks(m, torch, tmp: Path, t0: float, tmp_before: set) -> None:
     bdir = m.write_synthetic_beamng(tmp / "beamng", n=40, seed=1)
     sdir = m.write_synthetic_spectra(tmp / "spectra", n=44, n_edge=3, seed=2)
 
@@ -67,8 +87,15 @@ def main() -> None:
         dy = np.concatenate([f["plan"][f["plan_valid"] > 0][:, 1] for f in ds if f["plan_valid"].any()])
         frac_fwd = np.mean([np.all(f["plan"][f["plan_valid"] > 0][:, 1] > 0) for f in ds if f["plan_valid"].any()])
         assert frac_fwd > 0.9, (name, frac_fwd)
-        # speed sanity: last horizon dy consistent with speed*dt within 2x
-        assert dy.size
+    # speed sanity (BeamNG records speed): last-horizon forward displacement ~ speed * horizon, within 2x
+    kl = m.PLAN_K - 1
+    checked = 0
+    for f in b:
+        if f["plan_valid"][kl] > 0 and np.isfinite(f["speed"]) and f["speed"] > 0.5:
+            expect = f["speed"] * m.PLAN_T[kl]
+            assert 0.5 * expect <= f["plan"][kl, 1] <= 2.0 * expect, (f["plan"][kl, 1], expect)
+            checked += 1
+    assert checked > 10, checked
 
     # gates: empty depth and NaN depth frames are dropped
     g = m.gate_depth_frame(np.zeros((48, 64), np.float32))
@@ -158,9 +185,124 @@ def main() -> None:
         for k in ("setting", "dataset", "loss_before", "loss_after"):
             assert k in row, row
 
+    # ---- Round 2: exact metric depth decoding (kills wrong depth divisors) ----------
+    # Synthetic BeamNG obstacle patch is exactly 9.0 m (uint16 planar_z_cm = 900);
+    # synthetic SPECTRA obstacle patch is exactly 7.0 m (uint16 = 7*256 = 1792).
+    for name, ds, gt in (("beamng", b, 9.0), ("spectra", s, 7.0)):
+        for i, fr in enumerate(ds):
+            v = fr["depth_valid"] > 0
+            n_hit = int(np.sum(np.abs(fr["depth"][v] - gt) <= 0.05))
+            assert n_hit >= 20, (name, i, "obstacle depth", gt, "cells within 0.05 m:", n_hit)
+    bmed = float(np.median(np.concatenate([f["depth"][f["depth_valid"] > 0] for f in b])))
+    assert abs(bmed - 9.0) <= 0.05, ("beamng median depth", bmed)
+    # SPECTRA: decoded obstacle cells must equal the raw uint16 / 256 exactly
+    import cv2
+    raw_s = sorted((Path(sdir) / "depth" / "dense").glob("*.png"))
+    assert raw_s
+    raw = cv2.imread(str(raw_s[len(raw_s) // 2]), cv2.IMREAD_UNCHANGED)
+    assert raw.dtype == np.uint16 and np.any(raw == 7 * 256), np.unique(raw)[:5]
+
+    # ---- Round 2: depth_target valid-weighted mean on a partially valid patch --------
+    H2, W2 = 2 * m.DEPTH_H, 2 * m.DEPTH_W   # 2x2 input pixels per output cell
+    dpt = np.full((H2, W2), 12.0, np.float32)
+    vpt = np.ones((H2, W2), np.float32)
+    vpt[1::2, :] = 0.0                        # every other row invalid -> den == 0.5 per cell
+    dpt[vpt == 0] = 0.0
+    out_dt, ok_dt = m.depth_target(dpt, vpt)
+    assert ok_dt.all(), ok_dt.sum()
+    assert np.allclose(out_dt, 12.0, atol=1e-4), (float(out_dt.min()), float(out_dt.max()))
+    # 75% valid variant
+    vpt2 = np.ones((H2, W2), np.float32)
+    vpt2[1::2, 1::2] = 0.0
+    dpt2 = np.where(vpt2 > 0, 12.0, 0.0).astype(np.float32)
+    out2, ok2 = m.depth_target(dpt2, vpt2)
+    assert ok2.all() and np.allclose(out2, 12.0, atol=1e-4), (float(out2.min()), float(out2.max()))
+    # fully invalid -> no valid cells, zeros
+    out3, ok3 = m.depth_target(np.zeros((H2, W2), np.float32), np.zeros((H2, W2), np.float32))
+    assert not ok3.any() and not out3.any()
+
+    # ---- Round 2: BEV occupancy axis order (row = forward iy, col = lateral ix) ------
+    x_pt, y_pt = 3.5, 10.5
+    ix = int(np.floor((x_pt - m.OCC_X[0]) / (m.OCC_X[1] - m.OCC_X[0]) * m.OCC_NX))
+    iy = int(np.floor((y_pt - m.OCC_Y[0]) / (m.OCC_Y[1] - m.OCC_Y[0]) * m.OCC_NY))
+    assert ix != iy and ix < m.OCC_NY and iy < m.OCC_NX, (ix, iy)
+    occ_a, obs_a = m.bev_occupancy(np.array([[x_pt, y_pt, 1.0]]), ground_z=0.0)
+    assert occ_a[iy, ix] == 1.0 and occ_a[ix, iy] == 0.0 and occ_a.sum() == 1.0, (np.argwhere(occ_a > 0), ix, iy)
+    assert obs_a[iy, ix] == 1.0 and obs_a[ix, iy] == 0.0 and obs_a.sum() == 1.0, (np.argwhere(obs_a > 0), ix, iy)
+    # left-side obstacle (x < 0) lands in the left columns, far obstacle in later rows
+    occ_l, _ = m.bev_occupancy(np.array([[-8.5, 30.5, 1.0]]), ground_z=0.0)
+    assert occ_l[30, 3] == 1.0 and occ_l.sum() == 1.0, np.argwhere(occ_l > 0)
+
+    # ---- Round 2: empty frame list in inject() ---------------------------------------
+    for kind in ("nan_frame", "pose_forward_flip", "depth_mm", "occ_axes_swap"):
+        e = m.inject(m.FrameList([], {"kept": 0}), kind)
+        assert len(e) == 0 and isinstance(e, m.FrameList), (kind, e)
+    assert len(m.inject([], "nan_frame")) == 0
+    # non-empty nan_frame still injects a NaN
+    assert not np.isfinite(m.inject(b, "nan_frame")[len(b) // 2]["depth"]).all()
+
+    # ---- Round 2: non-integer SPECTRA stems ------------------------------------------
+    def _rename_stems(src: Path, dst: Path, with_frames_csv: bool) -> dict:
+        shutil.copytree(src, dst)
+        rows = list(__import__("csv").DictReader(open(dst / "pairs.csv")))
+        mapping = {}
+        for j, r in enumerate(rows):
+            old = r["stem"]
+            new = f"frame_{j:03d}"
+            mapping[old] = new
+            r["stem"] = new
+            for key, sub in (("left_file", "rgb/left"),):
+                (dst / sub / (old + ".png")).rename(dst / sub / (new + ".png"))
+                r[key] = new + ".png"
+            dp = dst / "depth" / "dense" / (old + ".png")
+            if dp.exists():
+                dp.rename(dst / "depth" / "dense" / (new + ".png"))
+        import csv as _csv
+        with open(dst / "pairs.csv", "w", newline="") as f:
+            w = _csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            w.writeheader()
+            w.writerows(rows)
+        if with_frames_csv:
+            with open(dst / "depth" / "frames.csv", "w") as f:
+                f.write("stem,status,t_pose_s\n")
+                for old, new in mapping.items():
+                    f.write(f"{new},ok,{int(old) / 1e9:.6f}\n")
+        return mapping
+
+    sp = m.load_spectra(sdir, max_frames=200)
+    sd_in = tmp / "spectra_stem_in"
+    _rename_stems(Path(sdir), sd_in, with_frames_csv=True)
+    s_in = m.load_spectra(sd_in, max_frames=200)   # non-integer stem present in pose_t
+    assert len(s_in) == len(sp) and len(s_in) > 10, (len(s_in), len(sp), s_in.stats)
+    assert np.allclose(sorted(f["t"] for f in s_in), sorted(f["t"] for f in sp), atol=1e-6)
+    sd_out = tmp / "spectra_stem_out"
+    _rename_stems(Path(sdir), sd_out, with_frames_csv=False)
+    s_out = m.load_spectra(sd_out, max_frames=200)   # non-integer stem absent from pose_t -> gated, no crash
+    assert len(s_out) == 0 and s_out.stats["no_pose_gated"] == len(sp), (len(s_out), s_out.stats)
+
+    # ---- Round 2: CLI handles 0 valid SPECTRA frames + cleans synthetic temp dirs ----
+    cli_tmp = tmp / "cli_tmp"
+    cli_tmp.mkdir()
+    r_syn = _run_cli(["--synthetic", "--steps", "2", "--threads", "1"], str(cli_tmp))
+    assert r_syn.returncode == 0, (r_syn.returncode, r_syn.stderr[-800:])
+    assert not list(cli_tmp.glob("spectra_align_*")), list(cli_tmp.iterdir())
+    bdir_cli = m.write_synthetic_beamng(tmp / "beamng_cli", n=12, seed=3)
+    r_empty = _run_cli(["--spectra-dir", str(sd_out), "--beamng-dir", str(bdir_cli), "--steps", "2",
+                        "--threads", "1", "--max-frames", "20"], str(cli_tmp))
+    assert r_empty.returncode == 2, (r_empty.returncode, r_empty.stderr[-800:])
+    assert "no valid SPECTRA frames" in r_empty.stderr, r_empty.stderr[-800:]
+    assert "IndexError" not in r_empty.stderr and "Traceback" not in r_empty.stderr, r_empty.stderr[-800:]
+    assert not list(cli_tmp.glob("spectra_align_*")), list(cli_tmp.iterdir())
+
     rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
     assert rss_mb < 2048, rss_mb
-    assert not torch.cuda.is_available() or True
+    # CPU-only: freshly built model parameters and a forward pass stay on CPU
+    mdl = m.build_model(0)
+    assert all(p.device.type == "cpu" for p in mdl.parameters())
+    with torch.no_grad():
+        outs = mdl(torch.zeros(1, 3, m.IN_H, m.IN_W))
+    assert all(o.device.type == "cpu" for o in outs)
+    assert res["device"] == "cpu"
     dt = time.time() - t0
     assert dt < 150, dt  # wall clock; box is shared and can be heavily loaded
     print(f"test_spectra_align_smoke: OK ({dt:.1f}s, peak RSS {rss_mb:.0f} MB)")

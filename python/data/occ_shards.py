@@ -271,11 +271,18 @@ def recording_to_shards(
     rgb_cams: Sequence[str] | None = None,
     max_bytes: int = SHARD_MAX_BYTES,
     limit: int | None = None,
+    support_ref: bool = False,
+    support_diag_path: Path | str | None = None,
 ) -> list[Path]:
     """Offline: one recording's loose frames + depth/sem/traffic -> shards.
 
     A tick is written when every ``rgb_cams`` frame is present; labels use
     every ``<cam>_depth`` / ``<cam>_sem`` plane recorded on that tick.
+
+    ``support_ref`` (default False = unchanged shards): opt-in SPECTRA-format-reference
+    labels (``build_occ_labels(support_ref=True)``: semantic vehicle pixels + margin
+    dropped). ``support_diag_path`` (only used when ``support_ref``) gets one JSON line
+    per written tick with the per-camera frame validity diagnostics.
     """
     from python.data.raw_frames import read_image_file
     from python.data.strip_writer import read_state_jsonl
@@ -288,42 +295,55 @@ def recording_to_shards(
     want = tuple(rgb_cams) if rgb_cams else tuple(geo)
     sem_classes = read_sem_classes(root)
     rows = read_state_jsonl(root / "state.jsonl")
-    with ShardWriter(out_dir, max_bytes=max_bytes) as w:
-        for row in rows:
-            if limit is not None and w.samples >= int(limit):
-                break
-            files = row.get("cams") or {}
-            def path_of(name: str) -> Path | None:
-                ent = files.get(name)
-                f = ent.get("file") if isinstance(ent, Mapping) else None
-                return (root / f) if f else None
-            imgs = {}
-            for cam in want:
-                p = path_of(cam)
-                img = read_image_file(p) if p else None
-                if img is None:
+    diag_f = None
+    if support_ref and support_diag_path is not None:
+        Path(support_diag_path).parent.mkdir(parents=True, exist_ok=True)
+        diag_f = open(support_diag_path, "w", encoding="utf-8")
+    try:
+        with ShardWriter(out_dir, max_bytes=max_bytes) as w:
+            for row in rows:
+                if limit is not None and w.samples >= int(limit):
                     break
-                imgs[cam] = img
-            if len(imgs) != len(want):
-                continue
-            planes = {}
-            for cam in geo:
-                dp, sp = path_of(f"{cam}_depth"), path_of(f"{cam}_sem")
-                d = read_image_file(dp) if dp else None
-                if d is None:
+                files = row.get("cams") or {}
+                def path_of(name: str) -> Path | None:
+                    ent = files.get(name)
+                    f = ent.get("file") if isinstance(ent, Mapping) else None
+                    return (root / f) if f else None
+                imgs = {}
+                for cam in want:
+                    p = path_of(cam)
+                    img = read_image_file(p) if p else None
+                    if img is None:
+                        break
+                    imgs[cam] = img
+                if len(imgs) != len(want):
                     continue
-                s = read_image_file(sp) if sp else None
-                planes[cam] = (d, s)
-            if not planes:
-                continue
-            tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
-            traffic = row.get("traffic") if row.get("traffic") is not None else tags.get("traffic")
-            veh = vehicles_in_ego(traffic, row.get("ego"))
-            lab = build_occ_labels(planes, geo, sem_classes=sem_classes, vehicles=veh,
-                                   rng=np.random.default_rng(int(row.get("i") or 0)))
-            meta = {"t": row.get("t"), "i": row.get("i"), "session": row.get("session"),
-                    "recovery": is_recovery(row), "label_cams": list(lab.cams)}
-            w.write(f"{root.name.replace('.', '_')}_{int(row.get('i') or 0):08d}", imgs, lab.as_arrays(), meta)
+                planes = {}
+                for cam in geo:
+                    dp, sp = path_of(f"{cam}_depth"), path_of(f"{cam}_sem")
+                    d = read_image_file(dp) if dp else None
+                    if d is None:
+                        continue
+                    s = read_image_file(sp) if sp else None
+                    planes[cam] = (d, s)
+                if not planes:
+                    continue
+                tags = row.get("tags") if isinstance(row.get("tags"), Mapping) else {}
+                traffic = row.get("traffic") if row.get("traffic") is not None else tags.get("traffic")
+                veh = vehicles_in_ego(traffic, row.get("ego"))
+                diag: dict[str, Any] | None = {} if support_ref else None
+                lab = build_occ_labels(planes, geo, sem_classes=sem_classes, vehicles=veh,
+                                       rng=np.random.default_rng(int(row.get("i") or 0)),
+                                       **({"support_ref": True, "support_diag": diag} if support_ref else {}))
+                meta = {"t": row.get("t"), "i": row.get("i"), "session": row.get("session"),
+                        "recovery": is_recovery(row), "label_cams": list(lab.cams)}
+                key = f"{root.name.replace('.', '_')}_{int(row.get('i') or 0):08d}"
+                w.write(key, imgs, lab.as_arrays(), meta)
+                if diag_f is not None:
+                    diag_f.write(json.dumps({"key": key, "cams": diag}, sort_keys=True) + "\n")
+    finally:
+        if diag_f is not None:
+            diag_f.close()
     return w.paths
 
 
@@ -340,10 +360,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--rgb-cams", default="", help="comma list; default all 8 rig cams")
     ap.add_argument("--max-mb", type=int, default=SHARD_MAX_BYTES // 2 ** 20)
     ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--support-mask-ref", action="store_true",
+                    help="OPT-IN: SPECTRA-format-reference labels (drop semantic vehicle pixels + margin) "
+                         "and write support_ref_diagnostics.jsonl in out_dir. Default: off, shards unchanged")
     a = ap.parse_args(argv)
     cfg = yaml.safe_load(a.cameras.read_text(encoding="utf-8"))
     rgb = [c for c in a.rgb_cams.split(",") if c] or None
-    paths = recording_to_shards(a.recording, a.out_dir, cfg, rgb_cams=rgb, max_bytes=a.max_mb * 2 ** 20, limit=a.limit)
+    extra = ({"support_ref": True, "support_diag_path": a.out_dir / "support_ref_diagnostics.jsonl"}
+             if a.support_mask_ref else {})
+    paths = recording_to_shards(a.recording, a.out_dir, cfg, rgb_cams=rgb, max_bytes=a.max_mb * 2 ** 20, limit=a.limit,
+                                **extra)
     n = sum(len(_scan_index(p)) for p in paths) if paths else 0
     print(json.dumps({"shards": [str(p) for p in paths], "samples": n}))
     return 0 if paths else 1

@@ -457,7 +457,10 @@ _MAIN_BEC57991_SD = {
 }
 
 
-# Recorded from a clean `git archive origin/main` (bec57991) tree: per output tensor of the
+# Recorded from a clean `git archive origin/main` (bec57991) tree; re-checked against clean
+# `git archive origin/main` c3ed9da after #381 added the opt-in plan head: every recorded value is
+# unchanged, and #381 only added pred.plan_traj/plan_action/plan_curvature, all None when
+# --plan-head is OFF (state_dict SHA256 + nparams unchanged). Per output tensor of the
 # _fingerprint forward (seed 5 init, seed 9 strips, 3 ticks): shape, mean, std, maxabs, and 8
 # evenly spaced flattened samples. Compared with allclose(atol=1e-5, rtol=1e-4), which tolerates
 # cross-CPU/BLAS rounding (~1e-6) but catches real default-OFF forward drift vs main.
@@ -484,6 +487,9 @@ _MAIN_BEC57991_FWD = {
             'pred.aux_sem_logits': None,
             'pred.road_edge': None,
             'pred.stop_line': None,
+            'pred.plan_traj': None,
+            'pred.plan_action': None,
+            'pred.plan_curvature': None,
             'pred.lanes_scale': None,
             'pred.lane_gt_scale': None,
             'pred.objects_scale': None,
@@ -515,6 +521,9 @@ _MAIN_BEC57991_FWD = {
             'pred.aux_sem_logits': None,
             'pred.road_edge': None,
             'pred.stop_line': None,
+            'pred.plan_traj': None,
+            'pred.plan_action': None,
+            'pred.plan_curvature': None,
             'pred.lanes_scale': None,
             'pred.lane_gt_scale': None,
             'pred.objects_scale': None,
@@ -546,6 +555,9 @@ _MAIN_BEC57991_FWD = {
             'pred.aux_sem_logits': None,
             'pred.road_edge': None,
             'pred.stop_line': None,
+            'pred.plan_traj': None,
+            'pred.plan_action': None,
+            'pred.plan_curvature': None,
             'pred.lanes_scale': None,
             'pred.lane_gt_scale': None,
             'pred.objects_scale': None,
@@ -579,6 +591,9 @@ _MAIN_BEC57991_FWD = {
             'pred.aux_sem_logits': None,
             'pred.road_edge': None,
             'pred.stop_line': None,
+            'pred.plan_traj': None,
+            'pred.plan_action': None,
+            'pred.plan_curvature': None,
             'pred.lanes_scale': ((2, 6, 16, 2), 0.6952436, 0.1271917, 1.016523, (0.6176972, 0.8049874, 0.7496744, 0.8993444, 0.8655336, 0.7995846, 0.740606, 0.7907482)),
             'pred.lane_gt_scale': ((2, 13), 0.669298, 0.06867091, 0.8253428, (0.6232388, 0.5980595, 0.7305359, 0.6392074, 0.5716073, 0.6790082, 0.710139, 0.5892671)),
             'pred.objects_scale': ((2, 16, 8), 0.6988795, 0.1205601, 1.028715, (0.9560883, 0.7513956, 0.699549, 0.4271623, 0.5799941, 0.8348508, 0.5308901, 0.7416482)),
@@ -610,6 +625,9 @@ _MAIN_BEC57991_FWD = {
             'pred.aux_sem_logits': None,
             'pred.road_edge': None,
             'pred.stop_line': None,
+            'pred.plan_traj': None,
+            'pred.plan_action': None,
+            'pred.plan_curvature': None,
             'pred.lanes_scale': ((2, 6, 16, 2), 0.6941245, 0.1324099, 1.060005, (0.6243269, 0.7988362, 0.7447613, 0.8691028, 0.8811272, 0.81211, 0.7463106, 0.7897217)),
             'pred.lane_gt_scale': ((2, 13), 0.6660887, 0.07503226, 0.8517947, (0.6248177, 0.6088977, 0.7303918, 0.633001, 0.5531007, 0.6773694, 0.7063262, 0.574915)),
             'pred.objects_scale': ((2, 16, 8), 0.7009029, 0.1257324, 1.075345, (0.984049, 0.7431549, 0.6971513, 0.4159184, 0.5881779, 0.8290058, 0.52795, 0.740854)),
@@ -641,6 +659,9 @@ _MAIN_BEC57991_FWD = {
             'pred.aux_sem_logits': None,
             'pred.road_edge': None,
             'pred.stop_line': None,
+            'pred.plan_traj': None,
+            'pred.plan_action': None,
+            'pred.plan_curvature': None,
             'pred.lanes_scale': ((2, 6, 16, 2), 0.6937872, 0.136118, 1.085702, (0.627214, 0.7941223, 0.7391472, 0.8531222, 0.8898323, 0.8177378, 0.7503113, 0.7894551)),
             'pred.lane_gt_scale': ((2, 13), 0.6648252, 0.07868206, 0.8634695, (0.6248555, 0.614621, 0.7317586, 0.6314209, 0.5438992, 0.6807988, 0.703283, 0.5666853)),
             'pred.objects_scale': ((2, 16, 8), 0.702082, 0.1292378, 1.100847, (0.9982924, 0.7391735, 0.6954018, 0.4108339, 0.5954517, 0.8241142, 0.5247694, 0.7403639)),
@@ -742,7 +763,8 @@ def test_sector_laplace_lead_checkpoint_roundtrip() -> None:
 
 
 def test_default_off_fingerprint_matches_main() -> None:
-    """Default-OFF (and #380 laplace/lead ON, sector OFF) match origin/main bec57991.
+    """Default-OFF (and #380 laplace/lead ON, sector OFF) match origin/main bec57991
+    (forward golden re-checked vs c3ed9da: only #381 plan fields, None when OFF, were added).
 
     Cross-host: state_dict SHA256 + nparams pin, plus portable forward summaries vs main
     (allclose atol=1e-5, rtol=1e-4). Same-host: bit-exact forward across OFF spellings.

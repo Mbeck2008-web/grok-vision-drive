@@ -735,6 +735,7 @@ def check_recipe_off_is_bit_identical() -> None:
     recipe_flags = {"recipe": "", "stage": "", "accum": 0, "kd": False,
                     "holdout_clips": "", "holdout_buffer_m": 10.0,
                     "laplace_uncert": False, "lead_forecast": False, "sector_tokens": None,
+                    "plan_head": False,
                     "canonical_warp": False}
     assert added == dict(NEW_FLAGS, no_ssl_pretrain=True, **recipe_flags), added
     assert not set(pin) - set(got), set(pin) - set(got)

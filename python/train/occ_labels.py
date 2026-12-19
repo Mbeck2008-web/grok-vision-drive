@@ -198,11 +198,26 @@ def build_occ_labels(
     free_per_cam: int = FREE_PER_CAM,
     rng: np.random.Generator | None = None,
     radial: bool = False,
+    support_ref: bool = False,
+    moving_masks: Mapping[str, np.ndarray] | None = None,
+    support_maps: Mapping[str, np.ndarray] | None = None,
+    dynamic_from_sem: bool = True,
+    moving_dilate_px: int = 2,
+    min_support: float = 0.0,
+    support_diag: dict[str, Any] | None = None,
 ) -> OccLabels:
     """Fuse every camera that has a depth plane this tick into sparse labels.
 
     ``planes[cam_id] = (depth_cm uint16 HxW, sem uint8 HxW or None)``. A camera
     listed in ``planes`` but not in ``cams`` is refused (no silent drop).
+
+    ``support_ref`` (default False = unchanged): opt-in SPECTRA-format-reference
+    filtering (``python/data/rv_support_mask.py``). Pixels on moving objects plus
+    ``moving_dilate_px`` are dropped from hits and free samples, so dynamic cars do
+    not enter static occupancy cells. Moving = ``moving_masks[cam]`` when given,
+    else (``dynamic_from_sem``) the semantic vehicle ids. Pixels with support
+    confidence < ``min_support`` are dropped too. ``support_diag`` receives the
+    per-camera frame validity report. Traffic-row vehicle boxes are unchanged.
     """
     rng = rng if rng is not None else np.random.default_rng(0)
     lut = class_lut(sem_classes)
@@ -211,6 +226,10 @@ def build_occ_labels(
     free: list[np.ndarray] = []
     used: list[str] = []
     s = max(1, int(stride))
+    veh_ids: np.ndarray | None = None
+    if support_ref:
+        from python.data.rv_support_mask import static_keep_mask
+        veh_ids = np.flatnonzero(lut == OCC_VEHICLE)
     for cid, (depth_cm, sem) in planes.items():
         if cid not in cams:
             raise KeyError(f"no camera geometry for {cid}")
@@ -239,6 +258,20 @@ def build_occ_labels(
         else:
             hit = valid & (dm < FAR_FRAC * float(cam.far_m))
         used.append(cid)
+        if support_ref:
+            mv = None if moving_masks is None else moving_masks.get(cid)
+            ids = veh_ids if (dynamic_from_sem and sem is not None and mv is None) else ()
+            keep_ref, diag = static_keep_mask(
+                d, support=None if support_maps is None else support_maps.get(cid), moving=mv,
+                sem=sem, dynamic_ids=ids, moving_dilate_px=moving_dilate_px, min_support=min_support,
+                zero_is_invalid=True)
+            if keep_ref.shape != d.shape:
+                raise ValueError(f"{cid} support mask shape mismatch")
+            kr = keep_ref[vs, us]
+            valid = valid & kr
+            hit = hit & kr
+            if support_diag is not None:
+                support_diag[cid] = diag.to_dict()
         # Occupied cells from hits.
         if np.any(hit):
             pts = backproject(cam, dm[hit], us[hit], vs[hit], radial=radial)

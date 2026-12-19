@@ -459,6 +459,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--plan-head",
+        action="store_true",
+        help=(
+            "Opt-in OpenPilot-style 10 s trajectory plan head + lat/long action head (steer/accel lookahead) "
+            "on the shared 8-camera GRU state, with a masked Huber plan loss. "
+            "Off by default; zero change to default checkpoints, outputs, or loss keys."
+        ),
+    )
+    parser.add_argument(
         "--aux-depth",
         action="store_true",
         help="Training-only depth aux from raw/<cam>_depth (uint16 cm PNG). Not an inference input.",
@@ -952,7 +961,7 @@ def _as_target(labels: dict[str, Any], device: Any) -> dict[str, Any]:
 
 
 def _prediction_at(pred: ScenePrediction, index: int) -> ScenePrediction:
-    from python.train.scene_net import CTL_OUTPUT_FIELDS
+    from python.train.scene_net import CTL_OUTPUT_FIELDS, PLAN_OUTPUT_FIELDS
 
     extra = {name: getattr(pred, name)[index] for name in CTL_OUTPUT_FIELDS if getattr(pred, name, None) is not None}
     # Training-only aux / road_edge / opt-in Laplace & lead: must travel with the slice or scene_loss skips them.
@@ -968,6 +977,7 @@ def _prediction_at(pred: ScenePrediction, index: int) -> ScenePrediction:
         "lead_prob",
         "lead_mu",
         "lead_scale",
+        *PLAN_OUTPUT_FIELDS,
     ):
         value = getattr(pred, name, None)
         if value is not None:
@@ -2769,6 +2779,7 @@ def train_directory(
     sector_tokens: Any = None,
     laplace_uncert: bool = False,
     lead_forecast: bool = False,
+    plan_head: bool = False,
     ctl_loss: str = "huber",
     val_worst: int = VAL_WORST_N,
     val_worst_png: bool = False,
@@ -2840,6 +2851,8 @@ def train_directory(
         raise SystemExit("stop_line is wired into the scratch net only (--backbone scratch)")
     if (laplace_uncert or lead_forecast) and backbone not in ("", "scratch"):
         raise SystemExit("--laplace-uncert / --lead-forecast are wired into the scratch net only (--backbone scratch)")
+    if plan_head and backbone not in ("", "scratch"):
+        raise SystemExit("--plan-head is wired into the scratch net only (--backbone scratch)")
     if use_ctl and backbone not in ("", "scratch"):
         raise SystemExit("ctl is wired into the scratch net only (--backbone scratch)")
     if ctl_cond and not use_ctl:
@@ -3150,6 +3163,14 @@ def train_directory(
             f"lead_forecast targets: rows={lead_counts['rows']} valid_horizons={lead_counts['valid_horizons']} positive={lead_counts['positive_horizons']}",
             flush=True,
         )
+    if plan_head:
+        from python.train.plan_labels import attach_plan_targets
+
+        plan_counts = attach_plan_targets(state_rows, rows)
+        print(
+            f"plan_head targets: rows={plan_counts['rows']} attached={plan_counts['attached']} valid_steps={plan_counts['valid_steps']}",
+            flush=True,
+        )
     if route_cond:
         from python.train.route_cond import attach_route_cmds, route_counts_line
 
@@ -3259,6 +3280,7 @@ def train_directory(
                     sector_tokens=sector_tokens,
                     laplace_uncert=bool(laplace_uncert),
                     lead_forecast=bool(lead_forecast),
+                    plan_head=bool(plan_head),
                     **dict(model_net_kwargs or {}),
                 ).to(device)
                 if grad_ckpt:
@@ -3551,6 +3573,7 @@ def train_directory(
             **({"sector_tokens": net.sector_tokens_cfg.to_dict()} if getattr(net, "sector_tokens_cfg", None) is not None else {}),
             **({"laplace_uncert": True} if laplace_uncert else {}),
             **({"lead_forecast": True} if lead_forecast else {}),
+            **({"plan_head": True, "plan_steps": int(getattr(net, "plan_steps", 0) or 0)} if plan_head else {}),
             "heads": list(train_heads or ()),
             "scale": float(input_scale),
             "backbone": str(backbone),
@@ -4725,6 +4748,7 @@ def _recipe_stage_kwargs(args: argparse.Namespace, stage_id: str, ctx: Mapping[s
         sector_tokens=args.sector_tokens,
         laplace_uncert=bool(getattr(args, "laplace_uncert", False)),
         lead_forecast=bool(getattr(args, "lead_forecast", False)),
+        plan_head=bool(getattr(args, "plan_head", False)),
         ctl_loss=str(args.ctl_loss),
         init_head_bias=bool(args.init_head_bias),
         eval_chunk=int(args.eval_chunk),
@@ -5330,6 +5354,7 @@ def main(argv: list[str] | None = None) -> None:
                 sector_tokens=args.sector_tokens,
                 laplace_uncert=bool(getattr(args, "laplace_uncert", False)),
                 lead_forecast=bool(getattr(args, "lead_forecast", False)),
+        plan_head=bool(getattr(args, "plan_head", False)),
                 ctl_loss=str(args.ctl_loss),
                 init_head_bias=bool(args.init_head_bias),
                 eval_chunk=int(args.eval_chunk),

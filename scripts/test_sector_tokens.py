@@ -442,8 +442,9 @@ def _fingerprint(kw: dict) -> tuple[str, str, int]:
 
 
 # Recorded from a clean `git archive origin/main` (bec57991, #380 laplace/lead merged) tree.
-# Only state_dict SHA256 + param count are pinned cross-host; float forward bytes vary by CPU/BLAS,
-# so forward parity is asserted bit-exact same-host across all default-OFF spellings.
+# state_dict SHA256 + param count are pinned cross-host. Float forward bytes vary by CPU/BLAS, so
+# forward parity vs main uses portable summaries (_MAIN_BEC57991_FWD, allclose), and bit-exact
+# forward parity is asserted same-host across all default-OFF spellings.
 _MAIN_BEC57991_SD = {
     (): (
         "088e14c5937f7ab0bbd18db2e10c6dfd9ae878d896ae79971134dc238a792db6",
@@ -452,6 +453,204 @@ _MAIN_BEC57991_SD = {
     (("laplace_uncert", True), ("lead_forecast", True)): (
         "c3d17f98a0c14a8a3ff035c588590b028713f2a80a48473a03e86b61329317cb",
         2394017,
+    ),
+}
+
+
+# Recorded from a clean `git archive origin/main` (bec57991) tree: per output tensor of the
+# _fingerprint forward (seed 5 init, seed 9 strips, 3 ticks): shape, mean, std, maxabs, and 8
+# evenly spaced flattened samples. Compared with allclose(atol=1e-5, rtol=1e-4), which tolerates
+# cross-CPU/BLAS rounding (~1e-6) but catches real default-OFF forward drift vs main.
+_MAIN_BEC57991_FWD = {
+    'default': (
+        {
+            'pred.lanes': ((2, 6, 16, 2), -0.0125728, 0.2350549, 0.6205196, (0.1770442, -0.0006650952, -0.2283551, 0.1039006, -0.04019942, -0.008113572, -0.4120377, 0.2003932)),
+            'pred.lane_valid': ((2, 6), 0.531453, 0.07121774, 0.6418123, (0.535168, 0.5292059, 0.4352674, 0.4572726, 0.5349756, 0.5285537, 0.4357292, 0.4566211)),
+            'pred.curbs': ((2, 2, 16, 2), -0.0003663785, 0.200741, 0.5121678, (0.08907564, -0.2612265, 0.09951286, 0.1476099, 0.3866098, 0.1465269, 0.5105767, -0.2557697)),
+            'pred.curb_valid': ((2, 2), 0.5275361, 0.02621747, 0.5538097, (0.501132, 0.5538097, 0.501506, 0.5536966)),
+            'pred.objects': ((2, 16, 8), -0.01021823, 0.2289789, 0.5899091, (-0.2215169, 0.1286323, 0.09529109, 0.5620457, -0.09091941, -0.02816396, 0.3227062, 0.1582301)),
+            'pred.object_class': ((2, 16, 5), -0.03117875, 0.216202, 0.5734001, (0.1933778, -0.09377158, -0.5401661, 0.03555238, 0.2282159, -0.1530633, 0.1449436, 0.2584834)),
+            'pred.object_valid': ((2, 16), 0.5057353, 0.0642852, 0.630496, (0.5279469, 0.4442264, 0.4081095, 0.5076158, 0.4477544, 0.4603384, 0.5767164, 0.5790026)),
+            'pred.signs': ((2, 8, 4), -0.05412155, 0.2710967, 0.580991, (-0.1948711, 0.05677955, -0.3394179, -0.02025355, 0.3790665, 0.009203874, 0.06416506, -0.2223318)),
+            'pred.sign_class': ((2, 8, 4), 0.0685596, 0.2407007, 0.4958747, (-0.3583774, 0.1669146, -0.2797937, 0.1459799, 0.06292062, 0.2588923, 0.4937456, 0.3661808)),
+            'pred.sign_state': ((2, 8, 4), 0.0692267, 0.2744968, 0.8058108, (0.2956756, 0.2603682, 0.138274, -0.6371413, 0.04937628, -0.0173095, 0.4215493, 0.06549929)),
+            'pred.sign_valid': ((2, 8), 0.5084539, 0.04315219, 0.5860972, (0.5860972, 0.5088318, 0.4273363, 0.5058832, 0.509481, 0.4857503, 0.495562, 0.5501143)),
+            'pred.lane_gt': ((2, 14), 0.02026314, 0.264083, 0.5631027, (0.1418307, 0.4228614, -0.1806602, -0.4033928, -0.03079149, -0.3466329, 0.1882591, 0.562933)),
+            'pred.ctl_steer': None,
+            'pred.ctl_throttle': None,
+            'pred.ctl_brake': None,
+            'pred.aux_depth': None,
+            'pred.aux_depth_far': None,
+            'pred.aux_sem_logits': None,
+            'pred.road_edge': None,
+            'pred.stop_line': None,
+            'pred.lanes_scale': None,
+            'pred.lane_gt_scale': None,
+            'pred.objects_scale': None,
+            'pred.lead_prob': None,
+            'pred.lead_mu': None,
+            'pred.lead_scale': None,
+            'state.h': ((1, 2, 512), 0.0001522298, 0.1062335, 0.3031245, (-0.1134417, -0.1023522, 0.02709848, 0.2087837, -0.02769151, 0.06700108, 0.04317876, 0.0846337)),
+            'state.tokens': ((2, 90, 512), 0.0005850815, 0.0410409, 0.9871747, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2999566)),
+            'state.mask': ((2, 90), 2.571111, 0.2725372, 2.6, (2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 0.0)),
+        },
+        {
+            'pred.lanes': ((2, 6, 16, 2), -0.01328403, 0.2430616, 0.6409335, (0.1741472, 0.0350912, -0.2372563, 0.1929749, -0.07026171, -0.05796521, -0.4026654, 0.235985)),
+            'pred.lane_valid': ((2, 6), 0.5288881, 0.07153983, 0.6373225, (0.5319328, 0.5284861, 0.4327419, 0.4522986, 0.5315712, 0.5279477, 0.4333067, 0.4518134)),
+            'pred.curbs': ((2, 2, 16, 2), -0.004196802, 0.2103066, 0.5160748, (0.03114738, -0.262332, 0.1338761, 0.1092986, 0.4206413, 0.1607365, 0.5154201, -0.3005983)),
+            'pred.curb_valid': ((2, 2), 0.5175941, 0.02955653, 0.5472839, (0.488011, 0.547017, 0.4880645, 0.5472839)),
+            'pred.objects': ((2, 16, 8), -0.01373811, 0.2390313, 0.5762697, (-0.3185067, 0.1185003, 0.05036571, 0.5757554, -0.1035981, -0.01588403, 0.3484589, 0.1695831)),
+            'pred.object_class': ((2, 16, 5), -0.03194061, 0.2179942, 0.6116841, (0.1838641, -0.1253382, -0.4853851, -0.001845762, 0.1920012, -0.1443575, 0.1226038, 0.2837498)),
+            'pred.object_valid': ((2, 16), 0.5056832, 0.06485226, 0.6210496, (0.5439606, 0.4413752, 0.3995933, 0.4984301, 0.4482504, 0.4704508, 0.5616553, 0.5899716)),
+            'pred.signs': ((2, 8, 4), -0.0546186, 0.2753948, 0.5790998, (-0.1580413, 0.01386593, -0.2671407, -0.03366455, 0.3504793, 0.01818516, 0.0600328, -0.2497253)),
+            'pred.sign_class': ((2, 8, 4), 0.06962854, 0.2444647, 0.5178844, (-0.3473432, 0.2080657, -0.3040453, 0.1205276, 0.06947514, 0.2864672, 0.5172398, 0.3324523)),
+            'pred.sign_state': ((2, 8, 4), 0.06206187, 0.2815757, 0.8201807, (0.2908739, 0.2234209, 0.1613529, -0.6346397, -0.02240441, -0.0008412767, 0.426712, 0.06959531)),
+            'pred.sign_valid': ((2, 8), 0.5081654, 0.04521601, 0.5934656, (0.5934656, 0.5041161, 0.4274935, 0.5084927, 0.5074556, 0.4795835, 0.496797, 0.5489292)),
+            'pred.lane_gt': ((2, 14), 0.03298424, 0.2521558, 0.5610849, (0.1079563, 0.4443438, -0.1345995, -0.3348605, -0.0304355, -0.2923227, 0.2035943, 0.5610582)),
+            'pred.ctl_steer': None,
+            'pred.ctl_throttle': None,
+            'pred.ctl_brake': None,
+            'pred.aux_depth': None,
+            'pred.aux_depth_far': None,
+            'pred.aux_sem_logits': None,
+            'pred.road_edge': None,
+            'pred.stop_line': None,
+            'pred.lanes_scale': None,
+            'pred.lane_gt_scale': None,
+            'pred.objects_scale': None,
+            'pred.lead_prob': None,
+            'pred.lead_mu': None,
+            'pred.lead_scale': None,
+            'state.h': ((1, 2, 512), 0.0009177184, 0.1587719, 0.4207364, (-0.1952501, -0.1657862, 0.04408649, 0.2946351, -0.04275773, 0.07027446, 0.06786573, 0.1526994)),
+            'state.tokens': ((2, 90, 512), 0.001172889, 0.05803462, 0.9871747, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2992822)),
+            'state.mask': ((2, 90), 2.641111, 0.3906958, 2.7, (2.7, 2.7, 2.7, 2.7, 2.7, 2.7, 2.7, 0.0)),
+        },
+        {
+            'pred.lanes': ((2, 6, 16, 2), -0.01361608, 0.2486276, 0.6798816, (0.1687783, 0.05409994, -0.2335967, 0.2356576, -0.08821539, -0.08435975, -0.4045435, 0.2519418)),
+            'pred.lane_valid': ((2, 6), 0.5275705, 0.07192847, 0.6347781, (0.5291741, 0.5291017, 0.4317957, 0.4489193, 0.5288478, 0.528715, 0.4319182, 0.4485085)),
+            'pred.curbs': ((2, 2, 16, 2), -0.006219271, 0.2166956, 0.5170188, (-0.008989833, -0.2567678, 0.1564736, 0.0905209, 0.4428066, 0.1636341, 0.5162815, -0.3193583)),
+            'pred.curb_valid': ((2, 2), 0.5117883, 0.03063698, 0.5425233, (0.4810894, 0.5423272, 0.4812136, 0.5425233)),
+            'pred.objects': ((2, 16, 8), -0.01617701, 0.2454338, 0.5833322, (-0.3725504, 0.1132676, 0.02471505, 0.5820987, -0.107219, -0.01446187, 0.3614699, 0.1765557)),
+            'pred.object_class': ((2, 16, 5), -0.03238069, 0.2197334, 0.632867, (0.175937, -0.1421133, -0.4508962, -0.02015512, 0.1738144, -0.1381764, 0.1091764, 0.3046002)),
+            'pred.object_valid': ((2, 16), 0.5057395, 0.06590857, 0.6171933, (0.5525494, 0.4388236, 0.3941388, 0.4929705, 0.4493421, 0.475284, 0.553596, 0.5973224)),
+            'pred.signs': ((2, 8, 4), -0.05571857, 0.2780766, 0.5700148, (-0.1363064, -0.01404831, -0.2187788, -0.05256194, 0.3401258, 0.02182824, 0.05548233, -0.2657095)),
+            'pred.sign_class': ((2, 8, 4), 0.07129465, 0.2485301, 0.5352211, (-0.3388463, 0.2254419, -0.3248781, 0.1038788, 0.07199763, 0.303125, 0.534364, 0.3207171)),
+            'pred.sign_state': ((2, 8, 4), 0.05851862, 0.2868227, 0.8269572, (0.2806202, 0.206244, 0.1711317, -0.628957, -0.06997491, 0.01412257, 0.4285194, 0.07752341)),
+            'pred.sign_valid': ((2, 8), 0.5081914, 0.04680104, 0.598262, (0.598262, 0.5028401, 0.4266581, 0.5094519, 0.5061935, 0.476697, 0.4973925, 0.5489485)),
+            'pred.lane_gt': ((2, 14), 0.03685685, 0.2474957, 0.5615348, (0.08636609, 0.4480082, -0.1035852, -0.3018069, -0.03496337, -0.2752029, 0.2061315, 0.5615348)),
+            'pred.ctl_steer': None,
+            'pred.ctl_throttle': None,
+            'pred.ctl_brake': None,
+            'pred.aux_depth': None,
+            'pred.aux_depth_far': None,
+            'pred.aux_sem_logits': None,
+            'pred.road_edge': None,
+            'pred.stop_line': None,
+            'pred.lanes_scale': None,
+            'pred.lane_gt_scale': None,
+            'pred.objects_scale': None,
+            'pred.lead_prob': None,
+            'pred.lead_mu': None,
+            'pred.lead_scale': None,
+            'state.h': ((1, 2, 512), 0.0018295, 0.1862292, 0.4881262, (-0.2504833, -0.2034103, 0.05498468, 0.3308173, -0.05203569, 0.06110263, 0.08260334, 0.2005141)),
+            'state.tokens': ((2, 90, 512), 0.001759153, 0.0710682, 0.9871747, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3008959)),
+            'state.mask': ((2, 90), 2.71, 0.484894, 2.8, (2.8, 2.8, 2.8, 2.8, 2.8, 2.8, 2.8, 0.0)),
+        },
+    ),
+    'laplace_lead': (
+        {
+            'pred.lanes': ((2, 6, 16, 2), -0.0125728, 0.2350549, 0.6205196, (0.1770442, -0.0006650952, -0.2283551, 0.1039006, -0.04019942, -0.008113572, -0.4120377, 0.2003932)),
+            'pred.lane_valid': ((2, 6), 0.531453, 0.07121774, 0.6418123, (0.535168, 0.5292059, 0.4352674, 0.4572726, 0.5349756, 0.5285537, 0.4357292, 0.4566211)),
+            'pred.curbs': ((2, 2, 16, 2), -0.0003663785, 0.200741, 0.5121678, (0.08907564, -0.2612265, 0.09951286, 0.1476099, 0.3866098, 0.1465269, 0.5105767, -0.2557697)),
+            'pred.curb_valid': ((2, 2), 0.5275361, 0.02621747, 0.5538097, (0.501132, 0.5538097, 0.501506, 0.5536966)),
+            'pred.objects': ((2, 16, 8), -0.01021823, 0.2289789, 0.5899091, (-0.2215169, 0.1286323, 0.09529109, 0.5620457, -0.09091941, -0.02816396, 0.3227062, 0.1582301)),
+            'pred.object_class': ((2, 16, 5), -0.03117875, 0.216202, 0.5734001, (0.1933778, -0.09377158, -0.5401661, 0.03555238, 0.2282159, -0.1530633, 0.1449436, 0.2584834)),
+            'pred.object_valid': ((2, 16), 0.5057353, 0.0642852, 0.630496, (0.5279469, 0.4442264, 0.4081095, 0.5076158, 0.4477544, 0.4603384, 0.5767164, 0.5790026)),
+            'pred.signs': ((2, 8, 4), -0.05412155, 0.2710967, 0.580991, (-0.1948711, 0.05677955, -0.3394179, -0.02025355, 0.3790665, 0.009203874, 0.06416506, -0.2223318)),
+            'pred.sign_class': ((2, 8, 4), 0.0685596, 0.2407007, 0.4958747, (-0.3583774, 0.1669146, -0.2797937, 0.1459799, 0.06292062, 0.2588923, 0.4937456, 0.3661808)),
+            'pred.sign_state': ((2, 8, 4), 0.0692267, 0.2744968, 0.8058108, (0.2956756, 0.2603682, 0.138274, -0.6371413, 0.04937628, -0.0173095, 0.4215493, 0.06549929)),
+            'pred.sign_valid': ((2, 8), 0.5084539, 0.04315219, 0.5860972, (0.5860972, 0.5088318, 0.4273363, 0.5058832, 0.509481, 0.4857503, 0.495562, 0.5501143)),
+            'pred.lane_gt': ((2, 14), 0.02026314, 0.264083, 0.5631027, (0.1418307, 0.4228614, -0.1806602, -0.4033928, -0.03079149, -0.3466329, 0.1882591, 0.562933)),
+            'pred.ctl_steer': None,
+            'pred.ctl_throttle': None,
+            'pred.ctl_brake': None,
+            'pred.aux_depth': None,
+            'pred.aux_depth_far': None,
+            'pred.aux_sem_logits': None,
+            'pred.road_edge': None,
+            'pred.stop_line': None,
+            'pred.lanes_scale': ((2, 6, 16, 2), 0.6952436, 0.1271917, 1.016523, (0.6176972, 0.8049874, 0.7496744, 0.8993444, 0.8655336, 0.7995846, 0.740606, 0.7907482)),
+            'pred.lane_gt_scale': ((2, 13), 0.669298, 0.06867091, 0.8253428, (0.6232388, 0.5980595, 0.7305359, 0.6392074, 0.5716073, 0.6790082, 0.710139, 0.5892671)),
+            'pred.objects_scale': ((2, 16, 8), 0.6988795, 0.1205601, 1.028715, (0.9560883, 0.7513956, 0.699549, 0.4271623, 0.5799941, 0.8348508, 0.5308901, 0.7416482)),
+            'pred.lead_prob': ((2, 6), 0.488692, 0.04212132, 0.5774937, (0.4675964, 0.4781884, 0.4965574, 0.4599883, 0.4678254, 0.4780025, 0.4977465, 0.4608307)),
+            'pred.lead_mu': ((2, 6, 4), 0.0279364, 0.2113453, 0.4072773, (0.131433, -0.1393228, 0.02029835, -0.1481781, 0.126389, -0.2503544, -0.2405144, 0.007158613)),
+            'pred.lead_scale': ((2, 6, 4), 0.7031725, 0.08700978, 0.8659319, (0.7367131, 0.6684576, 0.7561825, 0.7079817, 0.7252691, 0.5413759, 0.8109795, 0.6955761)),
+            'state.h': ((1, 2, 512), 0.0001522298, 0.1062335, 0.3031245, (-0.1134417, -0.1023522, 0.02709848, 0.2087837, -0.02769151, 0.06700108, 0.04317876, 0.0846337)),
+            'state.tokens': ((2, 90, 512), 0.0005850815, 0.0410409, 0.9871747, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2999566)),
+            'state.mask': ((2, 90), 2.571111, 0.2725372, 2.6, (2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 2.6, 0.0)),
+        },
+        {
+            'pred.lanes': ((2, 6, 16, 2), -0.01328403, 0.2430616, 0.6409335, (0.1741472, 0.0350912, -0.2372563, 0.1929749, -0.07026171, -0.05796521, -0.4026654, 0.235985)),
+            'pred.lane_valid': ((2, 6), 0.5288881, 0.07153983, 0.6373225, (0.5319328, 0.5284861, 0.4327419, 0.4522986, 0.5315712, 0.5279477, 0.4333067, 0.4518134)),
+            'pred.curbs': ((2, 2, 16, 2), -0.004196802, 0.2103066, 0.5160748, (0.03114738, -0.262332, 0.1338761, 0.1092986, 0.4206413, 0.1607365, 0.5154201, -0.3005983)),
+            'pred.curb_valid': ((2, 2), 0.5175941, 0.02955653, 0.5472839, (0.488011, 0.547017, 0.4880645, 0.5472839)),
+            'pred.objects': ((2, 16, 8), -0.01373811, 0.2390313, 0.5762697, (-0.3185067, 0.1185003, 0.05036571, 0.5757554, -0.1035981, -0.01588403, 0.3484589, 0.1695831)),
+            'pred.object_class': ((2, 16, 5), -0.03194061, 0.2179942, 0.6116841, (0.1838641, -0.1253382, -0.4853851, -0.001845762, 0.1920012, -0.1443575, 0.1226038, 0.2837498)),
+            'pred.object_valid': ((2, 16), 0.5056832, 0.06485226, 0.6210496, (0.5439606, 0.4413752, 0.3995933, 0.4984301, 0.4482504, 0.4704508, 0.5616553, 0.5899716)),
+            'pred.signs': ((2, 8, 4), -0.0546186, 0.2753948, 0.5790998, (-0.1580413, 0.01386593, -0.2671407, -0.03366455, 0.3504793, 0.01818516, 0.0600328, -0.2497253)),
+            'pred.sign_class': ((2, 8, 4), 0.06962854, 0.2444647, 0.5178844, (-0.3473432, 0.2080657, -0.3040453, 0.1205276, 0.06947514, 0.2864672, 0.5172398, 0.3324523)),
+            'pred.sign_state': ((2, 8, 4), 0.06206187, 0.2815757, 0.8201807, (0.2908739, 0.2234209, 0.1613529, -0.6346397, -0.02240441, -0.0008412767, 0.426712, 0.06959531)),
+            'pred.sign_valid': ((2, 8), 0.5081654, 0.04521601, 0.5934656, (0.5934656, 0.5041161, 0.4274935, 0.5084927, 0.5074556, 0.4795835, 0.496797, 0.5489292)),
+            'pred.lane_gt': ((2, 14), 0.03298424, 0.2521558, 0.5610849, (0.1079563, 0.4443438, -0.1345995, -0.3348605, -0.0304355, -0.2923227, 0.2035943, 0.5610582)),
+            'pred.ctl_steer': None,
+            'pred.ctl_throttle': None,
+            'pred.ctl_brake': None,
+            'pred.aux_depth': None,
+            'pred.aux_depth_far': None,
+            'pred.aux_sem_logits': None,
+            'pred.road_edge': None,
+            'pred.stop_line': None,
+            'pred.lanes_scale': ((2, 6, 16, 2), 0.6941245, 0.1324099, 1.060005, (0.6243269, 0.7988362, 0.7447613, 0.8691028, 0.8811272, 0.81211, 0.7463106, 0.7897217)),
+            'pred.lane_gt_scale': ((2, 13), 0.6660887, 0.07503226, 0.8517947, (0.6248177, 0.6088977, 0.7303918, 0.633001, 0.5531007, 0.6773694, 0.7063262, 0.574915)),
+            'pred.objects_scale': ((2, 16, 8), 0.7009029, 0.1257324, 1.075345, (0.984049, 0.7431549, 0.6971513, 0.4159184, 0.5881779, 0.8290058, 0.52795, 0.740854)),
+            'pred.lead_prob': ((2, 6), 0.4940695, 0.0430616, 0.5832253, (0.4779468, 0.4754345, 0.5084757, 0.4637985, 0.4777834, 0.4755783, 0.5091535, 0.4641442)),
+            'pred.lead_mu': ((2, 6, 4), 0.02862422, 0.2229192, 0.4850007, (0.1121836, -0.1506279, 0.02829187, -0.09601521, 0.09414691, -0.2742435, -0.2637011, 0.0149158)),
+            'pred.lead_scale': ((2, 6, 4), 0.709907, 0.08770689, 0.8428315, (0.7289436, 0.6676639, 0.791733, 0.6887146, 0.7274935, 0.5387418, 0.8326533, 0.7136435)),
+            'state.h': ((1, 2, 512), 0.0009177184, 0.1587719, 0.4207364, (-0.1952501, -0.1657862, 0.04408649, 0.2946351, -0.04275773, 0.07027446, 0.06786573, 0.1526994)),
+            'state.tokens': ((2, 90, 512), 0.001172889, 0.05803462, 0.9871747, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2992822)),
+            'state.mask': ((2, 90), 2.641111, 0.3906958, 2.7, (2.7, 2.7, 2.7, 2.7, 2.7, 2.7, 2.7, 0.0)),
+        },
+        {
+            'pred.lanes': ((2, 6, 16, 2), -0.01361608, 0.2486276, 0.6798816, (0.1687783, 0.05409994, -0.2335967, 0.2356576, -0.08821539, -0.08435975, -0.4045435, 0.2519418)),
+            'pred.lane_valid': ((2, 6), 0.5275705, 0.07192847, 0.6347781, (0.5291741, 0.5291017, 0.4317957, 0.4489193, 0.5288478, 0.528715, 0.4319182, 0.4485085)),
+            'pred.curbs': ((2, 2, 16, 2), -0.006219271, 0.2166956, 0.5170188, (-0.008989833, -0.2567678, 0.1564736, 0.0905209, 0.4428066, 0.1636341, 0.5162815, -0.3193583)),
+            'pred.curb_valid': ((2, 2), 0.5117883, 0.03063698, 0.5425233, (0.4810894, 0.5423272, 0.4812136, 0.5425233)),
+            'pred.objects': ((2, 16, 8), -0.01617701, 0.2454338, 0.5833322, (-0.3725504, 0.1132676, 0.02471505, 0.5820987, -0.107219, -0.01446187, 0.3614699, 0.1765557)),
+            'pred.object_class': ((2, 16, 5), -0.03238069, 0.2197334, 0.632867, (0.175937, -0.1421133, -0.4508962, -0.02015512, 0.1738144, -0.1381764, 0.1091764, 0.3046002)),
+            'pred.object_valid': ((2, 16), 0.5057395, 0.06590857, 0.6171933, (0.5525494, 0.4388236, 0.3941388, 0.4929705, 0.4493421, 0.475284, 0.553596, 0.5973224)),
+            'pred.signs': ((2, 8, 4), -0.05571857, 0.2780766, 0.5700148, (-0.1363064, -0.01404831, -0.2187788, -0.05256194, 0.3401258, 0.02182824, 0.05548233, -0.2657095)),
+            'pred.sign_class': ((2, 8, 4), 0.07129465, 0.2485301, 0.5352211, (-0.3388463, 0.2254419, -0.3248781, 0.1038788, 0.07199763, 0.303125, 0.534364, 0.3207171)),
+            'pred.sign_state': ((2, 8, 4), 0.05851862, 0.2868227, 0.8269572, (0.2806202, 0.206244, 0.1711317, -0.628957, -0.06997491, 0.01412257, 0.4285194, 0.07752341)),
+            'pred.sign_valid': ((2, 8), 0.5081914, 0.04680104, 0.598262, (0.598262, 0.5028401, 0.4266581, 0.5094519, 0.5061935, 0.476697, 0.4973925, 0.5489485)),
+            'pred.lane_gt': ((2, 14), 0.03685685, 0.2474957, 0.5615348, (0.08636609, 0.4480082, -0.1035852, -0.3018069, -0.03496337, -0.2752029, 0.2061315, 0.5615348)),
+            'pred.ctl_steer': None,
+            'pred.ctl_throttle': None,
+            'pred.ctl_brake': None,
+            'pred.aux_depth': None,
+            'pred.aux_depth_far': None,
+            'pred.aux_sem_logits': None,
+            'pred.road_edge': None,
+            'pred.stop_line': None,
+            'pred.lanes_scale': ((2, 6, 16, 2), 0.6937872, 0.136118, 1.085702, (0.627214, 0.7941223, 0.7391472, 0.8531222, 0.8898323, 0.8177378, 0.7503113, 0.7894551)),
+            'pred.lane_gt_scale': ((2, 13), 0.6648252, 0.07868206, 0.8634695, (0.6248555, 0.614621, 0.7317586, 0.6314209, 0.5438992, 0.6807988, 0.703283, 0.5666853)),
+            'pred.objects_scale': ((2, 16, 8), 0.702082, 0.1292378, 1.100847, (0.9982924, 0.7391735, 0.6954018, 0.4108339, 0.5954517, 0.8241142, 0.5247694, 0.7403639)),
+            'pred.lead_prob': ((2, 6), 0.4962259, 0.04379894, 0.5854781, (0.4825803, 0.4747367, 0.5139716, 0.4655671, 0.4826891, 0.4747329, 0.5141231, 0.4656565)),
+            'pred.lead_mu': ((2, 6, 4), 0.02852122, 0.2312123, 0.5326523, (0.103021, -0.1571152, 0.04177864, -0.06367511, 0.07001022, -0.2920473, -0.2740655, 0.02041405)),
+            'pred.lead_scale': ((2, 6, 4), 0.7135741, 0.08932908, 0.8679901, (0.7204694, 0.6668038, 0.8121053, 0.6799794, 0.7250115, 0.539385, 0.8470284, 0.7210358)),
+            'state.h': ((1, 2, 512), 0.0018295, 0.1862292, 0.4881262, (-0.2504833, -0.2034103, 0.05498468, 0.3308173, -0.05203569, 0.06110263, 0.08260334, 0.2005141)),
+            'state.tokens': ((2, 90, 512), 0.001759153, 0.0710682, 0.9871747, (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3008959)),
+            'state.mask': ((2, 90), 2.71, 0.484894, 2.8, (2.8, 2.8, 2.8, 2.8, 2.8, 2.8, 2.8, 0.0)),
+        },
     ),
 }
 
@@ -543,13 +742,18 @@ def test_sector_laplace_lead_checkpoint_roundtrip() -> None:
 
 
 def test_default_off_fingerprint_matches_main() -> None:
-    """Default-OFF (and #380 laplace/lead ON, sector OFF) match origin/main bec57991 state_dict & stay bit-exact same-host."""
+    """Default-OFF (and #380 laplace/lead ON, sector OFF) match origin/main bec57991.
+
+    Cross-host: state_dict SHA256 + nparams pin, plus portable forward summaries vs main
+    (allclose atol=1e-5, rtol=1e-4). Same-host: bit-exact forward across OFF spellings.
+    """
     import torch
 
     torch.set_num_threads(1)
     for key, (want_sd, want_nparams) in _MAIN_BEC57991_SD.items():
         flags = dict(key)
         base_sd, base_fwd, base_n = _fingerprint(dict(flags))
+        _assert_forward_matches_main(flags)
         assert (base_sd, base_n) == (want_sd, want_nparams), (
             f"{flags}: state_dict/nparams {(base_sd, base_n)} != origin/main bec57991 {(want_sd, want_nparams)}"
         )
@@ -559,6 +763,270 @@ def test_default_off_fingerprint_matches_main() -> None:
                 f"{flags} {off}: state_dict/nparams {(got_sd, got_n)} != origin/main bec57991 {(want_sd, want_nparams)}"
             )
             assert got_fwd == base_fwd, f"{flags} {off}: forward SHA {got_fwd} != default-omitted {base_fwd}"
+
+
+def test_token_grid_orientation_and_row_major_order() -> None:
+    """Kills pool (gw, gh) swap (M04) and token flatten reorder (M05) on non-square grids."""
+    import torch
+    import torch.nn.functional as functional
+
+    from python.train.sector_tokens import SectorTokenProjector, parse_sector_tokens
+
+    torch.set_num_threads(1)
+    torch.manual_seed(23)
+    # main/narrow default 2x4 plus an explicit 3x5 so gh != gw and gh, gw > 2.
+    cfg = parse_sector_tokens("3x5,repeatL=2x4,dim=16")
+    proj = SectorTokenProjector(64, cfg).eval()
+    with torch.no_grad():
+        # Trained-like positional embedding: distinct per token so order errors are visible.
+        proj.pos_embed.copy_(torch.randn_like(proj.pos_embed))
+    slices = cfg.token_slices()
+
+    def _cell_constant(values: Any, gh: int, gw: int, h: int, w: int) -> Any:
+        # values (C, gh, gw) -> (1, C, h, w), constant inside each adaptive-pool bin.
+        return values.repeat_interleave(h // gh, 1).repeat_interleave(w // gw, 2)[None]
+
+    for cam in ("main", "repeatL", "pillarL"):
+        gh, gw = cfg.grid_for(cam)
+        assert gh != gw, (cam, gh, gw)
+        h, w = gh * 4, gw * 4
+
+        # M05: distinct value per (channel, cell); compare to an independent row-major reference.
+        g = torch.Generator().manual_seed(100 + gh * 10 + gw)
+        cells = torch.randn(64, gh, gw, generator=g) * 2.0
+        feat = _cell_constant(cells, gh, gw, h, w)
+        with torch.no_grad():
+            got = proj.project_sector(cam, feat)
+            pooled = functional.adaptive_avg_pool2d(feat, (gh, gw))
+            assert torch.allclose(pooled[0], cells, atol=1e-6)
+            per_cell = proj.proj(pooled)[0]  # (D, gh, gw)
+            ref = torch.stack([per_cell[:, r, c] for r in range(gh) for c in range(gw)], dim=0)[None]
+            ref = proj.norm(ref + proj.pos_embed[:, slices[cam], :])
+        assert got.shape == (1, gh * gw, cfg.token_dim), (cam, tuple(got.shape))
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5), (
+            f"{cam}: token order/layout differs from row-major (gh, gw) reference, "
+            f"max diff {(got - ref).abs().max().item():.3e}"
+        )
+
+        # M04: orientation. Left/right split must separate token COLUMNS, top/bottom split token ROWS.
+        # Zero pos-embed here so tokens on the same side of a split are identical.
+        saved_pos = proj.pos_embed.detach().clone()
+        with torch.no_grad():
+            proj.pos_embed.zero_()
+        ones = torch.ones(64, gh, gw)
+
+        def _halves(mask_a: Any) -> tuple[Any, Any]:
+            a = torch.where(mask_a, ones, torch.zeros_like(ones))
+            return _cell_constant(a, gh, gw, h, w), _cell_constant(1.0 - a, gh, gw, h, w)
+
+        cols = torch.arange(gw)[None, :].expand(gh, gw)
+        rows = torch.arange(gh)[:, None].expand(gh, gw)
+        left, right = _halves(cols < gw // 2)
+        top, bottom = _halves(rows < gh // 2)
+        with torch.no_grad():
+            d_lr = (proj.project_sector(cam, left) - proj.project_sector(cam, right)).abs().mean(-1)[0]
+            d_tb = (proj.project_sector(cam, top) - proj.project_sector(cam, bottom)).abs().mean(-1)[0]
+        d_lr = d_lr.reshape(gh, gw)
+        d_tb = d_tb.reshape(gh, gw)
+        # Same side of the vertical split -> identical tokens across the left/right pair (diff 0);
+        # opposite sides -> differ. So within each half the diff is constant per column group.
+        left_cols = [c for c in range(gw) if c < gw // 2]
+        right_cols = [c for c in range(gw) if c >= gw // 2]
+        for r in range(gh):
+            for group in (left_cols, right_cols):
+                vals = d_lr[r, group]
+                assert (vals - vals[0]).abs().max().item() < 1e-5, (
+                    f"{cam}: left/right split does not follow token columns: {d_lr.tolist()}"
+                )
+        top_rows = [r for r in range(gh) if r < gh // 2]
+        bot_rows = [r for r in range(gh) if r >= gh // 2]
+        for c in range(gw):
+            for group in (top_rows, bot_rows):
+                vals = d_tb[group, c]
+                assert (vals - vals[0]).abs().max().item() < 1e-5, (
+                    f"{cam}: top/bottom split does not follow token rows: {d_tb.tolist()}"
+                )
+        # And the split must actually be visible across the boundary.
+        lr_tok = proj.project_sector(cam, left).detach().reshape(gh, gw, -1)
+        assert (lr_tok[:, left_cols].mean(1) - lr_tok[:, right_cols].mean(1)).abs().max().item() > 1e-4, (
+            f"{cam}: left vs right halves indistinguishable"
+        )
+        tb_tok = proj.project_sector(cam, top).detach().reshape(gh, gw, -1)
+        assert (tb_tok[top_rows].mean(0) - tb_tok[bot_rows].mean(0)).abs().max().item() > 1e-4, (
+            f"{cam}: top vs bottom halves indistinguishable"
+        )
+        with torch.no_grad():
+            proj.pos_embed.copy_(saved_pos)
+
+
+def test_pos_embed_slice_is_per_camera() -> None:
+    """Kills M11: every camera must add its own pos-embed slice, not slice 0."""
+    import torch
+    import torch.nn.functional as functional
+
+    from python.train.sector_tokens import SectorTokenProjector, parse_sector_tokens
+
+    torch.set_num_threads(1)
+    torch.manual_seed(29)
+    cfg = parse_sector_tokens(True)
+    proj = SectorTokenProjector(64, cfg).eval()
+    slices = cfg.token_slices()
+    with torch.no_grad():
+        # Distinct, non-zero embedding per global token index.
+        n, d = cfg.total_tokens, cfg.token_dim
+        idx = torch.arange(n, dtype=torch.float32)[:, None]
+        dim = torch.arange(d, dtype=torch.float32)[None, :]
+        proj.pos_embed.copy_((1.0 + idx) * torch.cos(0.37 * dim + 0.11 * idx)[None] + 0.5 * idx[None])
+    starts = {cam: slices[cam].start for cam in cfg.cams}
+    assert starts[cfg.cams[0]] == 0 and all(starts[c] > 0 for c in cfg.cams[1:])
+
+    g = torch.Generator().manual_seed(7)
+    for cam in cfg.cams:
+        gh, gw = cfg.grid_for(cam)
+        feat = torch.randn(2, 64, gh * 3, gw * 3, generator=g)
+        with torch.no_grad():
+            got = proj.project_sector(cam, feat)
+            tokens = proj.proj(functional.adaptive_avg_pool2d(feat, (gh, gw))).flatten(2).transpose(1, 2)
+            own = proj.norm(tokens + proj.pos_embed[:, slices[cam], :])
+            zero = proj.norm(tokens + proj.pos_embed[:, : gh * gw, :])
+        assert torch.allclose(got, own, atol=1e-5, rtol=1e-5), (
+            f"{cam}: pos-embed slice {slices[cam]} not applied, max diff {(got - own).abs().max().item():.3e}"
+        )
+        if slices[cam].start != 0 and slices[cam].stop - slices[cam].start == gh * gw:
+            assert not torch.allclose(own, zero, atol=1e-4), f"{cam}: own slice indistinguishable from slice 0"
+            assert not torch.allclose(got, zero, atol=1e-4), f"{cam}: read pos-embed slice 0"
+
+
+def test_sector_tokens_cli_reaches_training() -> None:
+    """Kills M15: --sector-tokens must reach train_directory from main() and _recipe_stage_kwargs."""
+    import contextlib
+    import io
+    import os
+
+    import python.train.train_scene as ts
+
+    specs = (
+        ([], None),
+        (["--sector-tokens"], "default"),
+        (["--sector-tokens", "2x2,main=2x4,dim=16"], "2x2,main=2x4,dim=16"),
+        (["--sector-tokens", "off"], "off"),
+    )
+
+    # Recipe path: kwargs built for each supervised stage.
+    for argv, want in specs:
+        args = ts.build_parser().parse_args(argv)
+        for stage in ("1", "2"):
+            kw = ts._recipe_stage_kwargs(
+                args,
+                stage,
+                {"strip_roots": (ROOT,), "holdout_root": ROOT, "cam_names": None},
+            )
+            assert "sector_tokens" in kw and kw["sector_tokens"] == want, (
+                f"_recipe_stage_kwargs stage {stage} {argv}: sector_tokens={kw.get('sector_tokens')!r}, want {want!r}"
+            )
+
+    # main() path: intercept train_directory and capture its kwargs (no training runs).
+    class _Captured(Exception):
+        pass
+
+    captured: dict = {}
+    orig_td = ts.train_directory
+    orig_env = os.environ.get("GVD_DATA_DIR")
+
+    def _fake(holdout_root: Any, **kw: Any) -> dict:
+        captured.clear()
+        captured.update(kw)
+        raise _Captured
+
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        (base / "data").mkdir()
+        (base / "strips").mkdir()
+        try:
+            os.environ["GVD_DATA_DIR"] = str(base / "data")
+            ts.train_directory = _fake
+            for argv, want in specs:
+                captured.clear()
+                full = ["--strips", str(base / "strips"), "--no-panel", "--no-resume", *argv]
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        ts.main(full)
+                except _Captured:
+                    pass
+                assert captured, f"main({argv}) never called train_directory"
+                assert captured.get("sector_tokens") == want, (
+                    f"main({argv}): train_directory sector_tokens={captured.get('sector_tokens')!r}, want {want!r}"
+                )
+        finally:
+            ts.train_directory = orig_td
+            if orig_env is None:
+                os.environ.pop("GVD_DATA_DIR", None)
+            else:
+                os.environ["GVD_DATA_DIR"] = orig_env
+
+
+def _forward_summaries(kw: dict) -> list[dict]:
+    """Per-tick output summaries (same recipe as the recorded origin/main bec57991 golden)."""
+    import dataclasses
+
+    import torch
+
+    from python.data.strip_writer import CANVAS_H, CANVAS_W
+    from python.train.scene_net import SceneNet
+
+    torch.manual_seed(5)
+    net = SceneNet(**kw).eval()
+    torch.manual_seed(9)
+    strips = torch.randn(2, 3, 3, CANVAS_H, CANVAS_W)
+    state = net.initial_state(batch=2)
+    ticks = []
+    with torch.no_grad():
+        for t in range(3):
+            pred, state = net.forward_batch(strips[:, t], [0.1, 0.1], state)
+            row = {}
+            for f in dataclasses.fields(pred):
+                row["pred." + f.name] = getattr(pred, f.name)
+            for f in ("h", "tokens", "mask"):
+                row["state." + f] = getattr(state, f)
+            ticks.append({k: (None if v is None else v.detach().cpu()) for k, v in row.items()})
+    return ticks
+
+
+def _assert_forward_matches_main(flags: dict) -> None:
+    import torch
+
+    key = "laplace_lead" if flags.get("laplace_uncert") else "default"
+    golden = _MAIN_BEC57991_FWD[key]
+    ticks = _forward_summaries(dict(flags))
+    assert len(ticks) == len(golden) == 3
+    for t, (got, want) in enumerate(zip(ticks, golden)):
+        assert set(got) == set(want), (flags, t, sorted(set(got) ^ set(want)))
+        for name, ref in want.items():
+            v = got[name]
+            if ref is None or v is None:
+                assert ref is None and v is None, f"{flags} tick {t} {name}: None-ness differs from origin/main"
+                continue
+            shape, mean, std, maxabs, vals = ref
+            assert tuple(v.shape) == tuple(shape), f"{flags} tick {t} {name}: shape {tuple(v.shape)} != main {tuple(shape)}"
+            f = v.float().reshape(-1)
+            n = f.numel()
+            k = len(vals)
+            idx = sorted(set(round(i * (n - 1) / 7) for i in range(8))) if k > 1 or n > 1 else [0]
+            assert len(idx) == k, (name, idx, k)
+            stats = torch.tensor(
+                [float(f.double().mean()), float(f.double().std(unbiased=False)), float(f.abs().max())],
+                dtype=torch.float64,
+            )
+            ref_stats = torch.tensor([mean, std, maxabs], dtype=torch.float64)
+            assert torch.allclose(stats, ref_stats, atol=1e-5, rtol=1e-4), (
+                f"{flags} tick {t} {name}: stats {stats.tolist()} != origin/main {ref_stats.tolist()}"
+            )
+            samples = f[idx].double()
+            ref_samples = torch.tensor(vals, dtype=torch.float64)
+            assert torch.allclose(samples, ref_samples, atol=1e-5, rtol=1e-4), (
+                f"{flags} tick {t} {name}: samples differ from origin/main bec57991, "
+                f"max diff {(samples - ref_samples).abs().max().item():.3e}"
+            )
 
 
 def test_bench_script_smoke() -> None:
@@ -601,6 +1069,9 @@ def main() -> int:
         test_edge_cases_and_combos,
         test_sector_laplace_lead_checkpoint_roundtrip,
         test_default_off_fingerprint_matches_main,
+        test_token_grid_orientation_and_row_major_order,
+        test_pos_embed_slice_is_per_camera,
+        test_sector_tokens_cli_reaches_training,
         test_bench_script_smoke,
     ]
     for fn in tests:

@@ -186,6 +186,14 @@ HEAD_NAMES = ("lanes", "curbs", "objects", "signs", "lane_gt")
 # OUTPUT_FIELDS / LOSS_TERMS / HEAD_NAMES, so a default net, its export and
 # its loss are unchanged.
 from python.train.ctl_targets import CTL_FIELDS, CTL_HORIZONS_S, CTL_OUTPUT_FIELDS  # noqa: E402,F401
+from python.train.plan_labels import (  # noqa: E402,F401
+    DEFAULT_ACCEL_LOOKAHEAD_S,
+    DEFAULT_STEER_LOOKAHEAD_S,
+    PLAN_FEAT,
+    PLAN_OUTPUT_FIELDS,
+    PLAN_STEPS,
+    lat_accel_to_curvature,
+)
 
 CTL_K = len(CTL_HORIZONS_S)
 CTL_BETA = 0.1
@@ -947,6 +955,15 @@ def labels_for_row(
         labels["lead_values"] = np.asarray(row["lead_values"], dtype=np.float32).reshape(LEAD_K, LEAD_FEAT)
         if "lead_mask" in row:
             labels["lead_mask"] = np.asarray(row["lead_mask"], dtype=np.float32).reshape(LEAD_K, LEAD_FEAT)
+    # Opt-in --plan-head targets exist only on rows attach_plan_targets wrote them to.
+    if "plan_traj" in row and "plan_mask" in row:
+        plan_arr = np.asarray(row["plan_traj"], dtype=np.float32)
+        labels["plan_traj"] = plan_arr.reshape(-1, PLAN_FEAT)
+        labels["plan_mask"] = np.asarray(row["plan_mask"], dtype=np.float32).reshape(-1)
+        if "plan_action" in row:
+            labels["plan_action"] = np.asarray(row["plan_action"], dtype=np.float32).reshape(2)
+        if "plan_action_valid" in row:
+            labels["plan_action_valid"] = np.asarray(row["plan_action_valid"], dtype=np.float32).reshape(2)
     qc_masked = bool(row.get("clip_qc_masked")) or bool(row.get("driving_target_masked"))
     labels["driving_target_valid"] = np.float32(0.0 if qc_masked else 1.0)
     if qc_masked:
@@ -957,6 +974,10 @@ def labels_for_row(
             labels["lead_valid"] = np.full_like(labels["lead_valid"], np.nan)
         if "lead_mask" in labels:
             labels["lead_mask"] = np.zeros_like(labels["lead_mask"])
+        if "plan_mask" in labels:
+            labels["plan_mask"] = np.zeros_like(labels["plan_mask"])
+        if "plan_action_valid" in labels:
+            labels["plan_action_valid"] = np.zeros_like(labels["plan_action_valid"])
     # Separate road-edge capability only when the head is requested. Not paint.
     if road_edge:
         record: dict[str, Any] = {}
@@ -1217,6 +1238,10 @@ class ScenePrediction:
     road_edge: Any = None
     # Training-only stop-line scalar (y_m, valid). Not an ONNX output.
     stop_line: Any = None
+    # Opt-in OpenPilot-style 10 s trajectory plan + lat/long action head (default OFF, not in OUTPUT_FIELDS).
+    plan_traj: Any = None
+    plan_action: Any = None
+    plan_curvature: Any = None
     # Opt-in Laplace uncertainty scales & lead forecast (default OFF; not ONNX outputs).
     lanes_scale: Any = None
     lane_gt_scale: Any = None
@@ -1491,6 +1516,47 @@ def _ctl_stack(pred: ScenePrediction) -> Any:
     return torch.stack(parts, dim=-2)
 
 
+def _plan_loss(functional: Any, pred: ScenePrediction, target: Mapping[str, Any], device: Any, dtype: Any) -> Any:
+    """Masked Huber (smooth-L1, beta 1) on plan_traj (K, 4) and plan_action (a_lat, a_lon).
+
+    Missing targets, or an all-zero mask, give a differentiable 0. Non-finite
+    predictions or targets are masked out (no NaN in the total).
+    """
+    pt = pred.plan_traj.to(device=device, dtype=dtype)
+    pa = pred.plan_action.to(device=device, dtype=dtype)
+    zero = (pt.sum() + pa.sum()) * 0.0
+    if "plan_traj" not in target or "plan_mask" not in target:
+        return zero
+    gt = torch.as_tensor(target["plan_traj"], device=device, dtype=dtype).reshape(-1, PLAN_FEAT)
+    mask = torch.as_tensor(target["plan_mask"], device=device, dtype=dtype).reshape(-1)
+    pt2 = pt.reshape(-1, PLAN_FEAT)
+    steps = min(int(pt2.shape[0]), int(gt.shape[0]), int(mask.shape[0]))
+    pt2, gt, mask = pt2[:steps], gt[:steps], mask[:steps]
+    finite = torch.isfinite(pt2).all(dim=-1) & torch.isfinite(gt).all(dim=-1) & torch.isfinite(mask)
+    m = torch.where(finite & (mask > 0.5), torch.ones_like(mask), torch.zeros_like(mask))
+    gt_safe = torch.where(torch.isfinite(gt), gt, torch.zeros_like(gt))
+    pt_safe = torch.where(torch.isfinite(pt2), pt2, torch.zeros_like(pt2))
+    per = functional.smooth_l1_loss(pt_safe, gt_safe, reduction="none").mean(dim=-1)
+    traj_term = (per * m).sum() / m.sum().clamp(min=1.0)
+    act_term = zero
+    if "plan_action" in target:
+        ga = torch.as_tensor(target["plan_action"], device=device, dtype=dtype).reshape(2)
+        if "plan_action_valid" in target:
+            va = torch.as_tensor(target["plan_action_valid"], device=device, dtype=dtype).reshape(2)
+        else:
+            va = torch.ones(2, device=device, dtype=dtype)
+        pa2 = pa.reshape(-1)[:2]
+        ok = torch.isfinite(pa2) & torch.isfinite(ga) & torch.isfinite(va) & (va > 0.5)
+        ma = torch.where(ok, torch.ones_like(va), torch.zeros_like(va))
+        per_a = functional.smooth_l1_loss(
+            torch.where(torch.isfinite(pa2), pa2, torch.zeros_like(pa2)),
+            torch.where(torch.isfinite(ga), ga, torch.zeros_like(ga)),
+            reduction="none",
+        )
+        act_term = (per_a * ma).sum() / ma.sum().clamp(min=1.0)
+    return traj_term + act_term
+
+
 def _scene_loss_body(
     pred: ScenePrediction,
     target: Mapping[str, Any],
@@ -1505,6 +1571,7 @@ def _scene_loss_body(
     road_edge_weight: float = 1.0,
     laplace_uncert: bool = False,
     lead_weight: float = 1.0,
+    plan_weight: float = 1.0,
 ) -> dict[str, Any]:
     if torch is None:
         raise ImportError("PyTorch is not installed")
@@ -1692,6 +1759,13 @@ def _scene_loss_body(
         )
         lead_term = lead_parts["total"]
         total = total + float(lead_weight) * lead_term
+    # Opt-in --plan-head: masked Huber on the 10 s plan trajectory + lookahead (a_lat, a_lon).
+    # Default OFF (no plan outputs -> no key, total unchanged); 0 when plan targets are absent.
+    plan_on = getattr(pred, "plan_traj", None) is not None and getattr(pred, "plan_action", None) is not None
+    plan_term = zero.clone()
+    if plan_on and float(plan_weight) > 0.0:
+        plan_term = _plan_loss(functional, pred, target, device, dtype)
+        total = total + float(plan_weight) * plan_term
     # Dense aux (depth/sem): weight 0 keeps default totals identical.
     aux_depth_term = zero.clone()
     aux_sem_term = zero.clone()
@@ -1781,6 +1855,8 @@ def _scene_loss_body(
     }
     if getattr(pred, "lead_prob", None) is not None:
         out["lead_forecast"] = lead_term
+    if plan_on:
+        out["plan"] = plan_term
     if set(LOSS_TERMS) - set(out):
         raise RuntimeError("scene loss is missing a term")
     return out
@@ -1878,6 +1954,7 @@ def scene_loss(
     road_edge_weight: float = 1.0,
     laplace_uncert: bool = False,
     lead_weight: float = 1.0,
+    plan_weight: float = 1.0,
 ) -> dict[str, Any]:
     """Smooth-L1 on points, cross-entropy on class and lamps, match on objects and signs.
 
@@ -1902,6 +1979,7 @@ def scene_loss(
         road_edge_weight=road_edge_weight,
         laplace_uncert=laplace_uncert,
         lead_weight=lead_weight,
+        plan_weight=plan_weight,
     )
 
 
@@ -1962,6 +2040,8 @@ if torch is not None:
             route_cond: bool = False,
             *,
             depth_hires: bool = False,
+            plan_head: bool = False,
+            plan_steps: int = PLAN_STEPS,
             stem_channels: tuple[int, ...] | None = None,
             gru_hidden: int | None = None,
             preset: str = "small",
@@ -2057,6 +2137,25 @@ if torch is not None:
                 self.route_proj = nn.Linear(int(ROUTE_COND_DIM), hidden)
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":route_cond={int(ROUTE_COND_DIM)}"
+            # Opt-in 10 s trajectory plan + lat/long action head on the shared 512-d GRU state.
+            # Default OFF: zero extra params/buffers/keys when plan_head=False.
+            self.plan_head = bool(plan_head)
+            self.plan_steps = int(plan_steps)
+            if self.plan_head:
+                if self.plan_steps < 1:
+                    raise ValueError(f"plan_steps must be >= 1, got {self.plan_steps}")
+                self.plan_traj_head = nn.Sequential(
+                    nn.Linear(hidden, 256),
+                    nn.ReLU(),
+                    nn.Linear(256, self.plan_steps * PLAN_FEAT),
+                )
+                self.plan_action_head = nn.Sequential(
+                    nn.Linear(hidden + 2, 128),
+                    nn.ReLU(),
+                    nn.Linear(128, 2),
+                )
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                self.pause_arch = arch + f":plan={self.plan_steps}x{PLAN_FEAT}"
             if self.preset not in ("", "small"):
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":preset={self.preset}"
@@ -2089,7 +2188,15 @@ if torch is not None:
             )
 
         def forward(
-            self, strip: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None, route: Any = None
+            self,
+            strip: Any,
+            dt: Any,
+            state: SceneState,
+            ages: Any = None,
+            cond: Any = None,
+            route: Any = None,
+            steer_lookahead_s: Any = None,
+            accel_lookahead_s: Any = None,
         ) -> tuple[ScenePrediction, SceneState]:
             """One strip, seconds since the previous strip, and the GRU state.
 
@@ -2099,15 +2206,27 @@ if torch is not None:
             ``cond_dim`` net needs ``cond`` (``ctl_targets.COND_FIELDS``).
             """
             image = _strip_nchw(strip, width=self.canvas_w, height=self.canvas_h)
-            pred, new_state = self._forward_batched(image, dt, state, ages, cond, route)
+            pred, new_state = self._forward_batched(
+                image, dt, state, ages, cond, route, steer_lookahead_s, accel_lookahead_s
+            )
             return _prediction_at(pred, 0), new_state
 
         def forward_batch(
-            self, strip: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None, route: Any = None
+            self,
+            strip: Any,
+            dt: Any,
+            state: SceneState,
+            ages: Any = None,
+            cond: Any = None,
+            route: Any = None,
+            steer_lookahead_s: Any = None,
+            accel_lookahead_s: Any = None,
         ) -> tuple[ScenePrediction, SceneState]:
             """Several strips in one step. Outputs keep the batch dimension."""
             image = _strip_nchw(strip, allow_batch=True, width=self.canvas_w, height=self.canvas_h)
-            return self._forward_batched(image, dt, state, ages, cond, route)
+            return self._forward_batched(
+                image, dt, state, ages, cond, route, steer_lookahead_s, accel_lookahead_s
+            )
 
         def forward_window(
             self,
@@ -2117,6 +2236,8 @@ if torch is not None:
             ages: Any = None,
             cond: Any = None,
             route: Any = None,
+            steer_lookahead_s: Any = None,
+            accel_lookahead_s: Any = None,
         ) -> tuple[ScenePrediction, SceneState, SceneState]:
             """One stem launch and one GRU over T ticks.
 
@@ -2149,6 +2270,7 @@ if torch is not None:
             cond = _window_cond(self, cond, image, batch, ticks)
             ages_col = _window_ages(self, ages, image, batch, ticks)
             route = _window_route(self, route, image, batch, ticks)
+            lookahead = _window_lookahead(self, steer_lookahead_s, accel_lookahead_s, image, batch, ticks)
             state = _state_on(state, image[:batch] if batch > 0 else image)
             token, main_feat = self._encode(image)
             token = token.reshape(batch, ticks, 1, token.shape[-1]).squeeze(2)
@@ -2182,17 +2304,26 @@ if torch is not None:
                 feats.append(gru_out[:, tick, :] + residual)
             feat = torch.stack(feats, dim=1).reshape(batch * ticks, -1)
             feat = _apply_route(self, feat, route)
-            pred = _heads_batch(self, feat, cond)
+            pred = _heads_batch(self, feat, cond, lookahead)
             if bool(getattr(self, "aux_sensors", False)) and main_feat is not None:
                 _aux_dense(self, main_feat, pred)
             end_state = SceneState(h=h_new, tokens=tokens_ring, mask=mask_ring)
             return pred, end_state, end_state
 
         def _forward_batched(
-            self, image: Any, dt: Any, state: SceneState, ages: Any = None, cond: Any = None, route: Any = None
+            self,
+            image: Any,
+            dt: Any,
+            state: SceneState,
+            ages: Any = None,
+            cond: Any = None,
+            route: Any = None,
+            steer_lookahead_s: Any = None,
+            accel_lookahead_s: Any = None,
         ) -> tuple[ScenePrediction, SceneState]:
             cond = _cond_rows(self, cond, image)
             route = _route_rows(self, route, image)
+            lookahead = _lookahead_rows(self, steer_lookahead_s, accel_lookahead_s, image)
             state = _state_on(state, image)
             token, main_feat = self._encode(image)
             if self.cam_age:
@@ -2217,7 +2348,7 @@ if torch is not None:
                 residual = self.skip(residual)
             feat = gru_out[:, 0, :] + residual
             feat = _apply_route(self, feat, route)
-            pred = _heads_batch(self, feat, cond)
+            pred = _heads_batch(self, feat, cond, lookahead)
             if bool(getattr(self, "aux_sensors", False)) and main_feat is not None:
                 _aux_dense(self, main_feat, pred)
             return pred, SceneState(h=h_new, tokens=new_tokens, mask=new_mask)
@@ -2351,7 +2482,82 @@ if torch is not None:
             raise ValueError(f"cond batch {int(cond.shape[0])} does not match strips {width}")
         return cond
 
-    def _heads_batch(net: SceneNet, feat: Any, cond: Any = None) -> ScenePrediction:
+    def _as_lookahead_col(value: Any, default: float, width: int, image: Any, name: str) -> Any:
+        if value is None:
+            return torch.full((width, 1), float(default), device=image.device, dtype=image.dtype)
+        if torch.is_tensor(value):
+            t = value.to(device=image.device, dtype=image.dtype)
+        else:
+            t = torch.as_tensor(np.asarray(value, dtype=np.float32), device=image.device, dtype=image.dtype)
+        t = t.reshape(-1)
+        if int(t.shape[0]) == 1 and width != 1:
+            t = t.expand(width)
+        if int(t.shape[0]) != width:
+            raise ValueError(f"{name} batch {int(t.shape[0])} does not match strips {width}")
+        if not bool(torch.isfinite(t).all()):
+            raise ValueError(f"{name} must be finite")
+        return t.reshape(width, 1)
+
+    def _lookahead_rows(net: SceneNet, steer_la: Any, accel_la: Any, image: Any) -> Any:
+        if not bool(getattr(net, "plan_head", False)):
+            if steer_la is not None or accel_la is not None:
+                raise ValueError("this scene net has no plan head; lookahead was given")
+            return None
+        width = int(image.shape[0])
+        s_col = _as_lookahead_col(steer_la, DEFAULT_STEER_LOOKAHEAD_S, width, image, "steer_lookahead_s")
+        a_col = _as_lookahead_col(accel_la, DEFAULT_ACCEL_LOOKAHEAD_S, width, image, "accel_lookahead_s")
+        return torch.cat([s_col, a_col], dim=-1)
+
+    def _window_lookahead(net: SceneNet, steer_la: Any, accel_la: Any, image: Any, batch: int, ticks: int) -> Any:
+        if not bool(getattr(net, "plan_head", False)):
+            if steer_la is not None or accel_la is not None:
+                raise ValueError("this scene net has no plan head; lookahead was given")
+            return None
+        total = int(batch) * int(ticks)
+
+        def _win_col(val: Any, default: float, name: str) -> Any:
+            if val is None:
+                return torch.full((total, 1), float(default), device=image.device, dtype=image.dtype)
+            if torch.is_tensor(val):
+                t = val.to(device=image.device, dtype=image.dtype)
+            else:
+                t = torch.as_tensor(np.asarray(val, dtype=np.float32), device=image.device, dtype=image.dtype)
+            if t.numel() == 1:
+                t = t.reshape(1).expand(total)
+            elif t.numel() == int(batch) and int(ticks) > 1:
+                t = t.reshape(int(batch), 1).expand(int(batch), int(ticks)).reshape(total)
+            elif t.numel() == total:
+                t = t.reshape(total)
+            else:
+                raise ValueError(f"{name} elements {t.numel()} do not match window {batch}x{ticks}")
+            if not bool(torch.isfinite(t).all()):
+                raise ValueError(f"{name} must be finite")
+            return t.reshape(total, 1)
+
+        s_col = _win_col(steer_la, DEFAULT_STEER_LOOKAHEAD_S, "steer_lookahead_s")
+        a_col = _win_col(accel_la, DEFAULT_ACCEL_LOOKAHEAD_S, "accel_lookahead_s")
+        return torch.cat([s_col, a_col], dim=-1)
+
+    def _plan_outputs(net: SceneNet, feat: Any, lookahead: Any = None) -> dict[str, Any]:
+        if not bool(getattr(net, "plan_head", False)):
+            return {}
+        width = int(feat.shape[0])
+        if lookahead is None:
+            lookahead = torch.tensor(
+                [DEFAULT_STEER_LOOKAHEAD_S, DEFAULT_ACCEL_LOOKAHEAD_S],
+                device=feat.device,
+                dtype=feat.dtype,
+            ).reshape(1, 2).expand(width, 2)
+        traj = net.plan_traj_head(feat).view(width, int(net.plan_steps), PLAN_FEAT)
+        action = net.plan_action_head(torch.cat([feat, lookahead], dim=-1))
+        curvature = lat_accel_to_curvature(action[:, 0], traj[:, 0, 3])
+        return {
+            "plan_traj": traj,
+            "plan_action": action,
+            "plan_curvature": curvature,
+        }
+
+    def _heads_batch(net: SceneNet, feat: Any, cond: Any = None, lookahead: Any = None) -> ScenePrediction:
         width = int(feat.shape[0])
         return ScenePrediction(
             lanes=net.lane_head(feat).view(width, N_LANES, LANE_POINTS, 2),
@@ -2369,6 +2575,7 @@ if torch is not None:
             road_edge=_road_edge_output(net, feat),
             stop_line=_stop_line_output(net, feat),
             **_ctl_outputs(net, feat, cond),
+            **_plan_outputs(net, feat, lookahead),
             **_laplace_outputs(net, feat),
             **_lead_forecast_outputs(net, feat),
         )
@@ -2424,6 +2631,7 @@ if torch is not None:
             "lead_prob",
             "lead_mu",
             "lead_scale",
+            *PLAN_OUTPUT_FIELDS,
         ):
             value = getattr(pred, name, None)
             if value is not None:

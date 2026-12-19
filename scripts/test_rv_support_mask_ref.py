@@ -310,6 +310,15 @@ def F_SourceFrame(cam, d, sem):
     return F.SourceFrame(cam=cam, rgb=np.zeros(d.shape + (3,), np.uint8), depth_m=d, labels=sem)
 
 
+def _errmsg(fn):
+    """None if fn() does not raise ValueError, else str(exception)."""
+    try:
+        fn()
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def _raises(fn):
     try:
         fn()
@@ -325,6 +334,16 @@ def test_rv_support_ref_validation_and_255():
     for ms in (0.0, 0.5):
         check(_raises(lambda: F.support_ref_drop(v, support_map=np.zeros((3, 3), np.uint8), min_support=ms)),
               f"rv support_map wrong shape refused (min_support={ms})")
+        for bad_shape in ((1, w), (h, 1), (1, 1)):
+            msg = _errmsg(lambda: F.support_ref_drop(v, support_map=np.zeros(bad_shape, np.uint8), min_support=ms))
+            check(msg == "support_map shape mismatch",
+                  f"rv support_map broadcastable shape {bad_shape} refused with 'support_map shape mismatch' "
+                  f"(min_support={ms}): {msg!r}")
+            m1 = _errmsg(lambda: R.depth_support(d, support=np.zeros(bad_shape, np.uint8)))
+            m2 = _errmsg(lambda: R.static_keep_mask(d, support=np.zeros(bad_shape, np.uint8), min_support=ms))
+            check(m1 is not None and "does not match depth shape" in m1 and m2 is not None
+                  and "does not match depth shape" in m2,
+                  f"module support broadcastable shape {bad_shape} refused (min_support={ms}): {m1!r} / {m2!r}")
         check(_raises(lambda: F.support_ref_drop(v, support_map=np.zeros((h, w), np.float32), min_support=ms)),
               f"rv float support_map refused (min_support={ms})")
     check(_raises(lambda: F.support_ref_drop(v, moving_mask=np.zeros((h, w), np.float32))), "rv float moving_mask refused")
@@ -340,6 +359,33 @@ def test_rv_support_ref_validation_and_255():
     p0 = F.unproject_unbounded(v)[0]
     p255 = F.unproject_unbounded(v, support_ref=True, support_map=np.full((h, w), 255, np.uint8))[0]
     check(p0.shape[0] > 0 and p255.shape[0] == 0, "rv ON all-255 support map leaves no points")
+
+
+def test_support_out_of_range_parity():
+    """Signed int16 support values outside 0..255 behave identically in depth_support and support_ref_drop."""
+    from python.viz import rv_far_view as F
+    v, d, sem, rng = _rv_view(seed=7)
+    h, w = d.shape
+    valid = np.isfinite(d) & (d > 0)
+    for val in (-1, -5, 256, 300):
+        sup = np.zeros((h, w), np.int16)
+        sup[8:20, 10:30] = val
+        sup[24:28, 4:44] = 30
+        sm = R.depth_support(d, support=sup)
+        far = R.FILLED_CONF_MAX * np.exp(-(R.SUPPORT_FILLED_MAX - 1.0) / R.FILLED_DECAY_PX)
+        vb = (np.isfinite(d) & (d > 0))[8:20, 10:30]
+        blk = sm.filled_mask[8:20, 10:30]
+        cb = sm.confidence[8:20, 10:30][vb]
+        check(vb.any() and np.array_equal(blk, vb) and np.allclose(cb, far, rtol=1e-6),
+              f"module support {val}: valid pixels filled at the far-end confidence {far:.3e} ({cb.max():.3e})")
+        check(np.array_equal(sm.fill_distance_px[8:20, 10:30][vb], np.full(int(blk.sum()), 254.0, np.float32)),
+              f"module support {val}: fill distance clamped to 254")
+        for ms in (0.0, 0.3, 0.45, 0.5):
+            keep, _ = R.static_keep_mask(d, support=sup, min_support=ms)
+            kept_rv = valid & ~F.support_ref_drop(v, support_map=sup, min_support=ms)
+            check(np.array_equal(keep, kept_rv), f"support {val} min_support {ms}: module and rv_far_view keep the same pixels")
+        k, _ = R.static_keep_mask(d, support=sup, min_support=0.3)
+        check(not k[8:20, 10:30].any(), f"support {val}: out-of-range block dropped at min_support 0.3")
 
 
 def test_rv_min_support_parity():

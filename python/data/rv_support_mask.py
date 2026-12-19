@@ -181,7 +181,8 @@ def depth_support(
         observed = valid & (s == SUPPORT_MEASURED)
         filled = valid & ~observed
         sv = s.astype(np.float64)
-        fill_d = np.where(filled, sv, 0.0)
+        # out-of-range signed values (< 0 or > 254) count as the far end, as in rv_far_view.support_ref_drop
+        fill_d = np.where(filled, np.where((sv >= 1) & (sv <= SUPPORT_FILLED_MAX), sv, float(SUPPORT_FILLED_MAX)), 0.0)
     elif sparse is not None:
         sp = _same_shape("sparse", np.asarray(sparse), shape)
         sp_valid, _ = valid_depth_mask(sp, zero_is_invalid=zero_is_invalid)

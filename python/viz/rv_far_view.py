@@ -132,13 +132,19 @@ def stale_transform(rot_i, pos_i, rot_j, pos_j, ref) -> tuple[np.ndarray, np.nda
     return m.T, t
 
 
-def merge_cameras(items, budget: int | None = None) -> MergedCloud:
+def merge_cameras(items, budget: int | None = None, *, support_ref: bool = False,
+                  moving_masks=None, support_maps=None, dynamic_ids=None,
+                  moving_dilate_px: int = 2, min_support: float = 0.0) -> MergedCloud:
     """Merge (cam_id, SourceFrame, (R, t) | None) from the rig into one cloud.
 
     Every valid pixel of every camera is kept; ego-body points are cut; ``(R, t)`` moves a stale
     camera into the current ego frame. ``budget`` is None by default: nothing is thinned. Only an explicit
     ``budget`` (an opt-in level-of-detail cut) thins the cloud when the total exceeds it, by a uniform stride over
     the points (``budget_indices``), never by distance.
+
+    ``support_ref`` (default False = unchanged): opt-in SPECTRA-format-reference filter. Pixels on moving
+    objects plus ``moving_dilate_px`` (``moving_masks[cam]``, else ``frame.labels`` ids in ``dynamic_ids``)
+    and pixels with support confidence < ``min_support`` are not turned into points.
     """
     order = {c: k for k, c in enumerate(RV_FAR_RIG)}
     for cid, _, _ in items:
@@ -146,8 +152,15 @@ def merge_cameras(items, budget: int | None = None) -> MergedCloud:
             raise ValueError(f"camera {cid!r} is not in the rig {RV_FAR_RIG}")
     pts_l, col_l, foot_l, lab_l, idx_l, used = [], [], [], [], [], []
     for cid, frame, tf in sorted(items, key=lambda it: order[it[0]]):
-        p, c, f = unproject_unbounded(frame)
-        lab = unproject_labels(frame) if frame.labels is not None else np.full(p.shape[0], -1, np.int32)
+        if support_ref:
+            ref = dict(support_ref=True, moving_mask=None if moving_masks is None else moving_masks.get(cid),
+                       support_map=None if support_maps is None else support_maps.get(cid),
+                       dynamic_ids=dynamic_ids, moving_dilate_px=moving_dilate_px, min_support=min_support)
+            p, c, f = unproject_unbounded(frame, **ref)
+            lab = unproject_labels(frame, **ref) if frame.labels is not None else np.full(p.shape[0], -1, np.int32)
+        else:
+            p, c, f = unproject_unbounded(frame)
+            lab = unproject_labels(frame) if frame.labels is not None else np.full(p.shape[0], -1, np.int32)
         body = outside_ego_body(p)
         p, c, f, lab = p[body], c[body], f[body], lab[body]
         if tf is not None:
@@ -225,7 +238,82 @@ def horizon_v(cam: CameraPose) -> float:
     return float(cam.cy - cam.fy * c[1] / c[2])
 
 
-def unproject_unbounded(view: SourceFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def support_ref_drop(view: SourceFrame, moving_mask=None, support_map=None, dynamic_ids=None,
+                     moving_dilate_px: int = 2, min_support: float = 0.0) -> np.ndarray:
+    """Opt-in SPECTRA-format-reference drop mask (True = pixel removed): moving objects + margin, low support.
+
+    Depth is Reality View metres (NaN = no return), so NaN is invalid, never static.
+    """
+    # Inlined (same rules as python/data/rv_support_mask.static_keep_mask): this module's import
+    # allowlist (test_rv_far_view default-off contract) admits no other python module.
+    d = np.asarray(view.depth_m, np.float64)
+    h, w = d.shape
+    with np.errstate(invalid="ignore"):
+        valid = np.isfinite(d) & (d > 0.0)
+    sem = view.labels
+    mv = np.zeros((h, w), bool)
+    sup = None
+    if support_map is not None:  # validated whenever given, whatever min_support
+        sup = np.asarray(support_map)
+        if sup.shape != (h, w):
+            raise ValueError("support_map shape mismatch")
+        if sup.dtype.kind not in "uib":
+            raise ValueError("support_map must be an integer SPECTRA-style map")
+    if moving_mask is not None:
+        m = np.asarray(moving_mask)
+        if m.shape != (h, w):
+            raise ValueError("moving_mask shape mismatch")
+        if m.dtype.kind not in "uib":
+            raise ValueError("moving_mask must be bool or integer")
+        mv |= m if m.dtype == bool else ((m == 255) if m.size and int(m.max()) > 1 else m.astype(bool))
+    elif dynamic_ids is not None and sem is not None:
+        mv |= np.isin(np.asarray(sem), list(dynamic_ids))
+    r = int(moving_dilate_px)
+    if r < 0:
+        raise ValueError("moving_dilate_px must be >= 0")
+    if r > 0 and mv.any():
+        pad = np.pad(mv, ((r, r), (0, 0)))
+        rows = np.zeros_like(mv)
+        for k in range(2 * r + 1):
+            rows |= pad[k:k + h]
+        pad = np.pad(rows, ((0, 0), (r, r)))
+        grown = np.zeros_like(mv)
+        for k in range(2 * r + 1):
+            grown |= pad[:, k:k + w]
+        mv = grown
+    drop = mv.copy()
+    if sup is not None:
+        drop |= sup == 255  # SPECTRA support 255 = no depth: dropped even when min_support == 0
+    if float(min_support) > 0.0:
+        if sup is None:
+            conf = np.where(valid, 1.0, 0.0)  # sensor depth: every valid pixel observed, interior confidence 1
+            b = 4
+            ramp = np.ones((h, w))
+            if b > 0 and h and w:
+                rr = np.minimum(np.arange(h), np.arange(h)[::-1])[:, None]
+                cc = np.minimum(np.arange(w), np.arange(w)[::-1])[None, :]
+                ramp = np.clip(np.minimum(rr, cc) / float(b), 0.0, 1.0)
+            conf = np.where(valid, 0.75 + 0.25 * ramp, 0.0)
+        else:
+            s = sup
+            observed = valid & (s == 0)
+            filled = valid & ~observed & (s != 255)
+            sv = s.astype(np.float64)
+            fd = np.where((sv >= 1) & (sv <= 254), sv, 254.0)
+            b = 4
+            rr = np.minimum(np.arange(h), np.arange(h)[::-1])[:, None]
+            cc = np.minimum(np.arange(w), np.arange(w)[::-1])[None, :]
+            ramp = np.clip(np.minimum(rr, cc) / float(b), 0.0, 1.0) if b > 0 else np.ones((h, w))
+            conf = np.where(observed, 0.75 + 0.25 * ramp, 0.0)
+            conf = np.where(filled, np.clip(0.5 * np.exp(-np.maximum(fd - 1.0, 0.0) / 16.0),
+                                            np.finfo(np.float32).tiny, 0.5), conf)
+        drop |= ~(conf.astype(np.float32) >= float(min_support))
+    return drop
+
+
+def unproject_unbounded(view: SourceFrame, *, support_ref: bool = False, moving_mask=None, support_map=None,
+                        dynamic_ids=None, moving_dilate_px: int = 2,
+                        min_support: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Valid pixels -> ego points (N, 3), colours (N, 3) uint8, splat footprint (N,) metres.
 
     Valid = finite depth > 0 and the keep mask. No near/far range test: distance never drops a
@@ -250,6 +338,8 @@ def unproject_unbounded(view: SourceFrame) -> tuple[np.ndarray, np.ndarray, np.n
         if km.shape != (h, w):
             raise ValueError("keep_mask shape mismatch")
         valid &= km
+    if support_ref:
+        valid &= ~support_ref_drop(view, moving_mask, support_map, dynamic_ids, moving_dilate_px, min_support)
     if s > 1:
         grid = np.zeros((h, w), bool)
         grid[::s, ::s] = True
@@ -287,7 +377,8 @@ def unproject_unbounded(view: SourceFrame) -> tuple[np.ndarray, np.ndarray, np.n
     return grid_pts[gys, gxs], rgb[ys, xs].astype(np.uint8), foot[gys, gxs]
 
 
-def unproject_labels(view: SourceFrame) -> np.ndarray:
+def unproject_labels(view: SourceFrame, *, support_ref: bool = False, moving_mask=None, support_map=None,
+                     dynamic_ids=None, moving_dilate_px: int = 2, min_support: float = 0.0) -> np.ndarray:
     """Labels for the same pixels ``unproject_unbounded`` keeps (same order)."""
     if view.labels is None:
         raise ValueError("view has no labels")
@@ -297,6 +388,8 @@ def unproject_labels(view: SourceFrame) -> np.ndarray:
         valid = np.isfinite(d) & (d > 0.0)
     if view.keep_mask is not None:
         valid &= np.asarray(view.keep_mask, bool)
+    if support_ref:
+        valid &= ~support_ref_drop(view, moving_mask, support_map, dynamic_ids, moving_dilate_px, min_support)
     s = int(view.stride)
     if s > 1:
         grid = np.zeros((h, w), bool)

@@ -330,10 +330,145 @@ def test_latency_overhead() -> None:
 
 
 def test_cli_flags_default_off() -> None:
-    rv_src = (ROOT / "python" / "run_vision.py").read_text(encoding="utf-8")
-    ts_src = (ROOT / "python" / "train" / "train_scene.py").read_text(encoding="utf-8")
-    assert '"--canonical-warp"' in rv_src
-    assert '"--canonical-warp"' in ts_src
+    """Real argparse check on both CLIs: default OFF, and --canonical-warp turns it ON."""
+    import python.run_vision as run_vision
+    from python.train import train_scene
+
+    for name, mod in (("run_vision", run_vision), ("train_scene", train_scene)):
+        default = mod.build_parser().parse_args([]).canonical_warp
+        enabled = mod.build_parser().parse_args(["--canonical-warp"]).canonical_warp
+        assert default is False, f"{name}: --canonical-warp default is {default!r}, expected False"
+        assert enabled is True, f"{name}: --canonical-warp parsed as {enabled!r}, expected True"
+
+
+def _pitched_frames() -> dict[str, np.ndarray]:
+    """Synthetic horizon frames from a rig pitched/rolled away from the canonical poses."""
+    frames: dict[str, np.ndarray] = {}
+    for i, cid in enumerate(STRIP_ORDER):
+        base = CANONICAL_POSES[cid]
+        pose = CamPose(
+            yaw_deg=base.yaw_deg,
+            pitch_deg=base.pitch_deg - 6.0 + 1.5 * i,
+            roll_deg=base.roll_deg + (5.0 if i % 2 == 0 else -4.0),
+            fov_v_deg=base.fov_v_deg,
+        )
+        h, w = _native_hw(cid)
+        frames[cid] = _render_synthetic_horizon(pose, w, h)
+    return frames
+
+
+def _capture_observe(runtime, frames, **kwargs):
+    """runtime.observe(...) and the uint8 canvas SceneNet.forward actually received."""
+    from python.train import scene_net
+
+    real = scene_net._strip_nchw
+    seen: list[np.ndarray] = []
+
+    def spy(strip, **kw):
+        seen.append(np.array(strip, copy=True))
+        return real(strip, **kw)
+
+    scene_net._strip_nchw = spy
+    try:
+        runtime.observe(frames, 0.1, **kwargs)
+    finally:
+        scene_net._strip_nchw = real
+    assert len(seen) == 1, f"forward built {len(seen)} inputs, expected 1"
+    return seen[0]
+
+
+def _scene_ckpt_runtime(tmp: Path, cams: tuple[str, ...]):
+    import torch
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from python.train.scene_ckpt_runtime import SceneCkptRuntime
+    from python.train.scene_net import SceneNet
+    from test_scene_ckpt_shadow import _write_ckpt
+
+    torch.manual_seed(11)
+    net = SceneNet(cams=cams).cpu().eval()
+    return SceneCkptRuntime(_write_ckpt(tmp, net))
+
+
+def test_scene_ckpt_runtime_canonical_warp_parity() -> None:
+    """--scene-ckpt live path: observe(canonical_warp=...) must match compose_strip / FrameCache."""
+    import inspect
+
+    import cv2
+
+    from python.train.cam_strip import extract_cams
+    from python.train.scene_ckpt_runtime import SceneCkptRuntime, _main_canvas
+
+    sig = inspect.signature(SceneCkptRuntime.observe).parameters
+    assert "canonical_warp" in sig and sig["canonical_warp"].default is False, sig.get("canonical_warp")
+
+    pitched = _pitched_frames()
+    rng = np.random.default_rng(2027)
+    noisy = {cid: rng.integers(10, 245, size=(*_native_hw(cid), 3), dtype=np.uint8) for cid in STRIP_ORDER}
+    subsets = [tuple(STRIP_ORDER), ("main",), ("main", "wide", "narrow")]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for label, frames in (("pitched", pitched), ("noise", noisy)):
+            rec = Path(tmp) / f"rec_{label}"
+            for cid, img in frames.items():
+                d = rec / "raw" / cid
+                d.mkdir(parents=True, exist_ok=True)
+                assert cv2.imwrite(str(d / "000000.png"), img)
+            (rec / "state.jsonl").write_text(json.dumps({"i": 0, "t": 0.0}) + "\n", encoding="utf-8")
+
+        for cams in subsets:
+            runtime = _scene_ckpt_runtime(Path(tmp) / f"ck_{len(cams)}_{cams[0]}", cams)
+            for label, frames in (("pitched", pitched), ("noise", noisy)):
+                got_def = _capture_observe(runtime, frames)
+                got_off = _capture_observe(runtime, frames, canonical_warp=False)
+                got_on = _capture_observe(runtime, frames, canonical_warp=True)
+                want_off = extract_cams(compose_strip(frames), cams)
+                want_on = extract_cams(compose_strip(frames, canonical_warp=True), cams)
+                tag = f"{label} cams={cams}"
+                assert got_def.dtype == np.uint8 and got_def.shape == want_off.shape, (tag, got_def.shape)
+                assert got_def.tobytes() == want_off.tobytes(), f"{tag}: default observe != unwarped compose_strip"
+                assert got_off.tobytes() == got_def.tobytes(), f"{tag}: canonical_warp=False != default"
+                assert want_on.tobytes() != want_off.tobytes(), f"{tag}: warp had no effect (vacuous)"
+                assert got_on.tobytes() == want_on.tobytes(), (
+                    f"{tag}: observe(canonical_warp=True) != warped compose_strip"
+                )
+                h, w = want_off.shape[:2]
+                assert _main_canvas(frames, cams, h, w, 1.0).tobytes() == want_off.tobytes()
+                assert _main_canvas(frames, cams, h, w, 1.0, canonical_warp=True).tobytes() == want_on.tobytes()
+                # FrameCache built with the same flag, cut to the ckpt's cams
+                for flag, want, got in ((False, want_off, got_off), (True, want_on, got_on)):
+                    cdir = Path(tmp) / f"cache_{label}_{len(cams)}_{cams[0]}_{int(flag)}"
+                    build_frame_cache(
+                        Path(tmp) / f"rec_{label}", cdir, ",".join(STRIP_ORDER), canonical_warp=flag
+                    )
+                    cached = FrameCache(cdir).canvas(0)
+                    assert cached is not None
+                    cached_cams = extract_cams(cached, cams)
+                    assert cached_cams.tobytes() == want.tobytes(), f"{tag}: cache flag={flag} mismatch"
+                    assert got.tobytes() == cached_cams.tobytes(), f"{tag}: scene_ckpt observe flag={flag} != FrameCache"
+    print("scene_ckpt_runtime canonical_warp: OFF byte-identical, ON == compose_strip/FrameCache (3 cam subsets) OK")
+
+
+def test_run_vision_passes_canonical_warp_to_scene_ckpt() -> None:
+    """The one scene_ckpt.observe call in run_vision passes canonical_warp=bool(args.canonical_warp)."""
+    import ast
+
+    src = (ROOT / "python" / "run_vision.py").read_text(encoding="utf-8")
+    calls = [
+        n
+        for n in ast.walk(ast.parse(src))
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "observe"
+        and isinstance(n.func.value, ast.Name)
+        and n.func.value.id == "scene_ckpt"
+    ]
+    assert len(calls) == 1, f"expected one scene_ckpt.observe call, found {len(calls)}"
+    kw = {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
+    assert "canonical_warp" in kw, f"scene_ckpt.observe lacks canonical_warp: {kw}"
+    expr = kw["canonical_warp"].replace('"', "'")
+    assert expr in ("bool(getattr(args, 'canonical_warp', False))", "bool(args.canonical_warp)"), expr
+    print(f"run_vision -> scene_ckpt.observe(canonical_warp={kw['canonical_warp']}) OK")
 
 
 def main() -> None:
@@ -344,6 +479,8 @@ def main() -> None:
     test_edge_cases_and_lut_caching()
     test_latency_overhead()
     test_cli_flags_default_off()
+    test_scene_ckpt_runtime_canonical_warp_parity()
+    test_run_vision_passes_canonical_warp_to_scene_ckpt()
     print("test_cam_canonical_warp: OK")
 
 

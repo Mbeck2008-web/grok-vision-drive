@@ -1713,7 +1713,9 @@ def main(clock=None) -> None:
                             st.get("nav") if isinstance(st.get("nav"), dict) else {}, route_intent_result
                         )
                     ckpt_frames = getattr(bundle, "frames", None)
-                    ckpt_pred = scene_ckpt.observe(ckpt_frames, tick_dt, route=route_vec)
+                    ckpt_pred = scene_ckpt.observe(
+                        ckpt_frames, tick_dt, route=route_vec, canonical_warp=bool(getattr(args, "canonical_warp", False))
+                    )
                 except SceneCkptInputError as exc:
                     print(f"[GVD] scene-ckpt input: {exc}", flush=True)
                     ckpt_pred = None

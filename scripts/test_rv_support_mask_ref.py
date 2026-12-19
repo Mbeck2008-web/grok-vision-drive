@@ -64,6 +64,10 @@ def test_support_native_spectra_encoding():
     check(float(s.confidence[6, 10]) > float(s.confidence[41, 12]), "near fill > far fill")
     check(not np.any(s.observed_mask & s.filled_mask), "observed and filled disjoint")
     check(np.array_equal(s.valid_mask, s.observed_mask | s.filled_mask), "valid = observed | filled")
+    # support says 255 (no depth) but the dense depth is non-zero: never observed, confidence in the filled band
+    s3 = R.depth_support(d, support=sup)
+    check(not bool(s3.observed_mask[10, 0]) and bool(s3.filled_mask[10, 0]), "support 255 is never observed")
+    check(0.0 < float(s3.confidence[10, 0]) <= R.FILLED_CONF_MAX, "support 255 confidence stays in the filled band")
 
 
 def test_support_beamng_depth_is_observed():
@@ -259,6 +263,10 @@ def test_rv_unproject_hook_default_off_and_on():
     p2, c2, f2 = F.unproject_unbounded(v, support_ref=True, moving_mask=mv, moving_dilate_px=0)
     l2 = F.unproject_labels(v, support_ref=True, moving_mask=mv, moving_dilate_px=0)
     check(p2.shape[0] == p0.shape[0] - 20 * 20, f"rv ON removes the moving car pixels ({p2.shape[0]} vs {p0.shape[0]})")
+    p3, _c3, _f3 = F.unproject_unbounded(v, support_ref=True, moving_mask=mv, moving_dilate_px=2)
+    l3 = F.unproject_labels(v, support_ref=True, moving_mask=mv, moving_dilate_px=2)
+    check(p3.shape[0] == p0.shape[0] - 24 * 24, f"rv ON dilation 2 removes car + 2 px margin ({p3.shape[0]} vs {p0.shape[0] - 24 * 24})")
+    check(l3.shape[0] == p3.shape[0], "rv ON dilated labels aligned")
     check(l2.shape[0] == p2.shape[0], "rv ON labels stay aligned with points")
     check(l0.shape[0] == p0.shape[0], "rv labels aligned OFF")
     items = [("main", v, None)]
@@ -277,6 +285,59 @@ def test_shards_hook_default_off():
           "recording_to_shards has support_ref=False")
     src = inspect.getsource(occ_shards.main)
     check("--support-mask-ref" in src, "occ_shards CLI --support-mask-ref")
+
+
+def test_shards_cli_opt_in_end_to_end():
+    import tempfile
+    import cv2
+    import yaml
+    from python.data import occ_shards
+    from python.data.occ_shards import OccShardDataset, recording_to_shards
+    from python.perception.occ_geometry import rig_cams
+    sys.path.insert(0, str(ROOT / "tests"))
+    from synthetic_occ import SEM_CLASSES, render
+    cfg0 = yaml.safe_load((ROOT / "config" / "cameras.yaml").read_text(encoding="utf-8"))
+    cams = {c.cam_id: c.scaled(64) for c in rig_cams(cfg0)}
+    cfg = dict(cfg0)
+    cfg["cameras"] = [dict(c, live_res=[64, 48] if c.get("live_res", [0, 0])[1] == 480 else [64, 36])
+                      for c in cfg0["cameras"]]
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        rec = tmp / "rec8"
+        rows = []
+        for i in range(3):
+            files = {}
+            for cid, cam in cams.items():
+                d, s, bgr = render(cam)
+                for kind, arr in (("", bgr), ("_depth", d), ("_sem", s)):
+                    rel = f"raw/{cid}{kind}/{i:06d}.png"
+                    (rec / rel).parent.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(rec / rel), arr)
+                    files[f"{cid}{kind}"] = {"file": rel}
+            rows.append({"i": i, "t": 0.1 * i, "cams": files, "tags": {}, "ego": {"pos": [0, 0, 0], "dir": [0, 1, 0]}})
+        rec.mkdir(parents=True, exist_ok=True)
+        (rec / "state.jsonl").write_text("".join(json.dumps(r) + chr(10) for r in rows))
+        (rec / "sem_classes.json").write_text(json.dumps(SEM_CLASSES))
+        (tmp / "cams.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        recording_to_shards(rec, tmp / "api_default", cfg)
+        check(occ_shards.main([str(rec), str(tmp / "cli_off"), "--cameras", str(tmp / "cams.yaml")]) == 0, "cli off runs")
+        check(occ_shards.main([str(rec), str(tmp / "cli_on"), "--cameras", str(tmp / "cams.yaml"),
+                               "--support-mask-ref"]) == 0, "cli on runs")
+        names = lambda dd: sorted(p.name for p in dd.iterdir())
+        check(names(tmp / "cli_off") == names(tmp / "api_default") and all(
+            (tmp / "cli_off" / n).read_bytes() == (tmp / "api_default" / n).read_bytes() for n in names(tmp / "api_default")),
+            "shards CLI default OFF byte-identical, no diagnostics file")
+        check("support_ref_diagnostics.jsonl" in names(tmp / "cli_on"), "shards CLI --support-mask-ref writes diagnostics")
+        a, b = OccShardDataset(tmp / "cli_off"), OccShardDataset(tmp / "cli_on")
+        diff = any(x["keys"].tobytes() != y["keys"].tobytes() or x["cls"].tobytes() != y["cls"].tobytes()
+                   for x, y in zip(a, b))
+        a.close()
+        b.close()
+        veh_ids = [int(k) for k, v in dict(SEM_CLASSES.get("classes") or {}).items()
+                   if v in ("CAR", "TRUCK", "TRUCK_TRAILERS")]
+        print("synthetic sem vehicle ids:", veh_ids)
+        if veh_ids:
+            check(diff, "shards CLI --support-mask-ref changes labels (vehicle pixels dropped)")
 
 
 def test_safety_untouched():

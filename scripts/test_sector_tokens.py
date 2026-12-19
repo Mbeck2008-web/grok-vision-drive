@@ -406,6 +406,154 @@ def test_edge_cases_and_combos() -> None:
         raise AssertionError("expected ValueError for unknown camera")
 
 
+def _fingerprint(kw: dict) -> tuple[str, str, int]:
+    """sha256 of (state_dict keys+values, 3-tick forward outputs + GRU state) for a seeded net."""
+    import dataclasses
+    import hashlib
+
+    import torch
+
+    from python.data.strip_writer import CANVAS_H, CANVAS_W
+    from python.train.scene_net import SceneNet
+
+    torch.manual_seed(5)
+    net = SceneNet(**kw).eval()
+    h = hashlib.sha256()
+    for k, v in net.state_dict().items():
+        h.update(k.encode())
+        h.update(v.detach().cpu().contiguous().numpy().tobytes())
+    torch.manual_seed(9)
+    strips = torch.randn(2, 3, 3, CANVAS_H, CANVAS_W)
+    state = net.initial_state(batch=2)
+    o = hashlib.sha256()
+    with torch.no_grad():
+        for t in range(3):
+            pred, state = net.forward_batch(strips[:, t], [0.1, 0.1], state)
+            for f in dataclasses.fields(pred):
+                v = getattr(pred, f.name)
+                o.update(f.name.encode())
+                if v is not None:
+                    o.update(v.detach().cpu().contiguous().numpy().tobytes())
+            for f in ("h", "tokens", "mask"):
+                v = getattr(state, f)
+                if v is not None:
+                    o.update(v.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest(), o.hexdigest(), sum(p.numel() for p in net.parameters())
+
+
+# Recorded from a clean `git archive origin/main` (bec57991, #380 laplace/lead merged) tree.
+_MAIN_BEC57991_FP = {
+    (): (
+        "088e14c5937f7ab0bbd18db2e10c6dfd9ae878d896ae79971134dc238a792db6",
+        "1d23f018ad5bc3221d31a7b93df6ee6aec608787bdd813cd6403da3a90511a9c",
+        2195486,
+    ),
+    (("laplace_uncert", True), ("lead_forecast", True)): (
+        "c3d17f98a0c14a8a3ff035c588590b028713f2a80a48473a03e86b61329317cb",
+        "04bd2a8f9ccdb8baa0a98a2d33e64cf62e7af8c57775f5f912a1038f4f579567",
+        2394017,
+    ),
+}
+
+
+def test_sector_laplace_lead_checkpoint_roundtrip() -> None:
+    """sector_tokens + laplace_uncert + lead_forecast together: build_net reload is bit-exact."""
+    import dataclasses
+
+    import torch
+
+    from python.train.epoch_ckpt import build_net, load_into_net
+    from python.train.scene_net import SceneNet
+    from python.train.train_scene import build_parser
+
+    torch.set_num_threads(1)
+
+    def _same_outputs(a: Any, b: Any) -> None:
+        for f in dataclasses.fields(a):
+            va, vb = getattr(a, f.name), getattr(b, f.name)
+            assert (va is None) == (vb is None), f"{f.name}: presence differs"
+            if va is not None:
+                assert torch.equal(va, vb), f"{f.name}: reload output differs"
+
+    combos = [
+        dict(sector_tokens=True, laplace_uncert=True, lead_forecast=True),
+        dict(sector_tokens="3x3,main=4x4,dim=16", laplace_uncert=True, lead_forecast=True),
+        dict(sector_tokens=True, laplace_uncert=True, lead_forecast=True, cam_age=True),
+        dict(sector_tokens=True, laplace_uncert=True, lead_forecast=True, ctl=True, cond_dim=5, route_cond=True),
+        dict(sector_tokens=True, laplace_uncert=True),
+        dict(sector_tokens=True, lead_forecast=True),
+    ]
+    for kw in combos:
+        torch.manual_seed(3)
+        net = SceneNet(**kw).eval()
+        assert net.sector_tokens and net.laplace_uncert == kw.get("laplace_uncert", False)
+        assert net.lead_forecast == kw.get("lead_forecast", False)
+        weights = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
+        base = {"cams": list(net.cams), "scale": 1.0, "cam_age": bool(kw.get("cam_age")),
+                "ctl": bool(kw.get("ctl")), "ctl_cond_dim": int(kw.get("cond_dim", 0)),
+                "route_cond": bool(kw.get("route_cond"))}
+        metas = {
+            "full": dict(base, arch=net.pause_arch, sector_tokens=net.sector_tokens_cfg.to_dict(),
+                         laplace_uncert=net.laplace_uncert, lead_forecast=net.lead_forecast),
+            "arch_only": dict(base, arch=net.pause_arch),
+            "meta_flags_no_arch": dict(base, sector_tokens=net.sector_tokens_cfg.to_dict(),
+                                       laplace_uncert=net.laplace_uncert, lead_forecast=net.lead_forecast),
+        }
+        ages = torch.zeros(2, 8) if kw.get("cam_age") else None
+        cond = torch.full((2, 5), 0.3) if kw.get("cond_dim") else None
+        route = torch.zeros(2, 5) if kw.get("route_cond") else None
+        torch.manual_seed(11)
+        strips = torch.rand(2, 3, 3, net.canvas_h, net.canvas_w)
+        for name, meta in metas.items():
+            rebuilt = build_net(meta, weights).eval()
+            load_into_net(rebuilt, weights)
+            assert rebuilt.sector_tokens_cfg == net.sector_tokens_cfg, (kw, name)
+            assert rebuilt.laplace_uncert == net.laplace_uncert, (kw, name)
+            assert rebuilt.lead_forecast == net.lead_forecast, (kw, name)
+            assert rebuilt.pause_arch == net.pause_arch, (kw, name, rebuilt.pause_arch, net.pause_arch)
+            got = rebuilt.state_dict()
+            assert list(got) == list(weights), (kw, name)
+            for k in weights:
+                assert torch.equal(got[k].cpu(), weights[k]), f"{kw} {name}: weight {k} not bit-exact"
+            s1 = net.initial_state(batch=2)
+            s2 = rebuilt.initial_state(batch=2)
+            with torch.no_grad():
+                for t in range(3):
+                    p1, s1 = net.forward_batch(strips[:, t], [0.1, 0.1], s1, ages=ages, cond=cond, route=route)
+                    p2, s2 = rebuilt.forward_batch(strips[:, t], [0.1, 0.1], s2, ages=ages, cond=cond, route=route)
+                    _same_outputs(p1, p2)
+                    assert torch.equal(s1.h, s2.h) and torch.equal(s1.tokens, s2.tokens), (kw, name)
+            if net.laplace_uncert:
+                assert p1.lanes_scale is not None and p1.objects_scale is not None
+            if net.lead_forecast:
+                assert p1.lead_mu is not None and p1.lead_prob is not None
+
+    # A pretrained-backbone meta must still reject the combo loudly.
+    try:
+        build_net({"backbone": "resnet18", "sector_tokens": True, "laplace_uncert": True, "lead_forecast": True})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("pretrained backbone must reject sector_tokens + laplace/lead")
+
+    args = build_parser().parse_args(["--sector-tokens", "--laplace-uncert", "--lead-forecast"])
+    assert args.sector_tokens == "default" and args.laplace_uncert is True and args.lead_forecast is True
+    args0 = build_parser().parse_args([])
+    assert args0.sector_tokens is None and args0.laplace_uncert is False and args0.lead_forecast is False
+
+
+def test_default_off_fingerprint_matches_main() -> None:
+    """Default-OFF (and #380 laplace/lead ON, sector OFF) stay bit-exact vs origin/main bec57991."""
+    import torch
+
+    torch.set_num_threads(1)
+    for key, want in _MAIN_BEC57991_FP.items():
+        flags = dict(key)
+        for off in ({}, {"sector_tokens": False}, {"sector_tokens": None}, {"sector_tokens": "off"}):
+            got = _fingerprint(dict(flags, **off))
+            assert got == want, f"{flags} {off}: fingerprint {got} != origin/main bec57991 {want}"
+
+
 def test_bench_script_smoke() -> None:
     with tempfile.TemporaryDirectory() as td:
         out_json = Path(td) / "bench.json"
@@ -444,6 +592,8 @@ def main() -> int:
         test_deterministic_forward_backward_window_and_memory,
         test_checkpoint_roundtrip_and_cli,
         test_edge_cases_and_combos,
+        test_sector_laplace_lead_checkpoint_roundtrip,
+        test_default_off_fingerprint_matches_main,
         test_bench_script_smoke,
     ]
     for fn in tests:

@@ -7,6 +7,7 @@ labels are a separate ``gt.jsonl``. Debug drawings never touch these files.
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
@@ -804,13 +805,75 @@ def sem_class_ids(palette: Mapping[str, Any] | None) -> dict[str, int]:
     return {name: i + 1 for i, name in enumerate(sorted(str(k) for k in dict(palette or {})))}
 
 
+def _palette_keys(palette: Mapping[str, Any]) -> tuple[tuple[int, int], ...]:
+    """Immutable snapshot of palette contents: ``(packed r<<16|g<<8|b, cid)``.
+
+    Rebuilt from the current RGB ints and class ids on every call, in
+    class-id order. In-place mutation of palette lists or ndarrays changes
+    this tuple, so it is a safe ``lru_cache`` key (the cache never hashes
+    the palette object or any other mutable). Raises on a malformed entry
+    exactly where the per-class loop did.
+    """
+    out = []
+    for name, cid in sem_class_ids(palette).items():
+        r, g, b = (int(v) for v in list(palette[name])[:3])
+        out.append(((r << 16) | (g << 8) | b, min(cid, 255)))
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=2)
+def _sem_lut(keys: tuple[tuple[int, int], ...]) -> np.ndarray:
+    """uint8 class id for every 24-bit colour, indexed by ``r | g<<8 | b<<16``.
+
+    That index is the little-endian uint32 of an RGBA pixel with alpha masked
+    off. Later entries overwrite earlier ones (the loop's last-wins). A packed
+    key outside 0..2**24-1 can never equal a uint8 pixel's key and is skipped.
+    16 MiB per palette; one palette per session, cache of 2.
+
+    ``functools.lru_cache`` only inserts after this function returns, so a
+    reader never sees a half-built LUT (two threads may each build a
+    complete copy; one is stored). The array is then ``setflags(write=False)``
+    so no caller can mutate a cached LUT. The LUT is not written after insert.
+    """
+    lut = np.zeros(1 << 24, dtype=np.uint8)
+    for key, cid in keys:
+        if 0 <= key < (1 << 24):
+            lut[((key >> 16) & 0xFF) | (key & 0xFF00) | ((key & 0xFF) << 16)] = cid
+    lut.setflags(write=False)
+    return lut
+
+
+def _sem_ids(arr: np.ndarray, palette: Mapping[str, Any]) -> np.ndarray:
+    """Class id per pixel: one LUT gather instead of one full-frame pass per class."""
+    if arr.dtype != np.uint8 or arr.ndim != 3 or arr.shape[-1] < 3:
+        # Not a uint8 colour buffer: the original per-class compare, unchanged.
+        rgb = arr[..., :3].astype(np.int32)
+        key = (rgb[..., 0] << 16) | (rgb[..., 1] << 8) | rgb[..., 2]
+        sem = np.zeros(key.shape, dtype=np.uint8)
+        for k, cid in _palette_keys(palette):
+            sem[key == k] = cid
+        return sem
+    keys = _palette_keys(palette)
+    if arr.shape[-1] == 4 and arr.flags.c_contiguous:
+        idx = arr.view("<u4")[..., 0] & np.uint32(0xFFFFFF)
+    else:
+        idx = arr[..., 0].astype(np.uint32)
+        idx |= arr[..., 1].astype(np.uint32) << np.uint32(8)
+        idx |= arr[..., 2].astype(np.uint32) << np.uint32(16)
+    return np.take(_sem_lut(keys), idx)
+
+
 def train_gt_from_raw(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
     """``<cam>_depth`` uint16 cm and ``<cam>_sem`` uint8 class id from one reading.
 
     Depth is BeamNG's float32 buffer in [0, 1], scaled by the camera far
     plane (assumed linear; unverified until the live spot-check) and
-    clamped at 65535 cm (655.35 m). Annotation RGB is looked up in the
-    palette from ``get_annotations()``; an unknown colour is class 0.
+    clamped at 65535 cm (655.35 m). NaN, +/-inf and negative samples are not
+    measurements: they are written as 0 (invalid / unknown), never as the
+    clamp, which readers take as the far plane (sky, free space). A far plane
+    past 655.35 m (narrow is 800 m) saturates at 65535 and still means far.
+    Annotation RGB is looked up in the palette from ``get_annotations()``; an
+    unknown colour is class 0.
     """
     if not isinstance(raw, Mapping):
         return {}
@@ -824,8 +887,20 @@ def train_gt_from_raw(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
         depth = _plane(raw.get("depth"), np.float32, (h, w))
         if depth is not None:
             far = float((getattr(cam, "near_far_planes", None) or (0.0, 0.0))[1])
-            cm = np.nan_to_num(depth.astype(np.float64) * far * 100.0, nan=DEPTH_CM_MAX, posinf=DEPTH_CM_MAX)
-            out[f"{cam_id}_depth"] = np.clip(np.rint(cm), 0, DEPTH_CM_MAX).astype(np.uint16)
+            # One float64 working copy. NaN, +/-inf and negative samples are not
+            # measurements: NaN/+/-inf in the *input* become 0 (unknown), never
+            # the 65535 clamp that readers take as the far plane (same encoding
+            # as depth-sentinel 91cc1fd); negatives clip to 0 below.
+            bad = np.isfinite(depth)
+            np.logical_not(bad, out=bad)
+            with np.errstate(invalid="ignore", over="ignore"):
+                cm = depth.astype(np.float64, copy=True)
+                cm *= far
+                cm *= 100.0
+            np.putmask(cm, bad, 0.0)
+            np.rint(cm, out=cm)
+            np.clip(cm, 0, DEPTH_CM_MAX, out=cm)
+            out[f"{cam_id}_depth"] = cm.astype(np.uint16)
     if getattr(cam, "is_render_annotations", False):
         ann = raw.get("annotation")
         arr = None
@@ -834,14 +909,8 @@ def train_gt_from_raw(cam_id: str, cam: Any, raw: Any) -> dict[str, np.ndarray]:
         elif ann is not None:
             arr = _plane(ann, np.uint8, (h, w, 4))
         if arr is not None:
-            rgb = arr[..., :3].astype(np.int32)
-            key = (rgb[..., 0] << 16) | (rgb[..., 1] << 8) | rgb[..., 2]
-            sem = np.zeros(key.shape, dtype=np.uint8)
             palette = dict(getattr(cam, "gvd_sem_palette", None) or {})
-            for name, cid in sem_class_ids(palette).items():
-                r, g, b = (int(v) for v in list(palette[name])[:3])
-                sem[key == ((r << 16) | (g << 8) | b)] = min(cid, 255)
-            out[f"{cam_id}_sem"] = sem
+            out[f"{cam_id}_sem"] = _sem_ids(arr, palette)
     return out
 
 

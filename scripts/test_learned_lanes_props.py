@@ -911,7 +911,11 @@ def check_selector_plumbing() -> None:
 
     ke = selector_with(KeyErr()).select(painted_frame(), strip=STRIP)
     assert ke.fallback_reason == "runtime_error: KeyError", ke.fallback_reason
-    assert selector_with(untrained=("curb_valid",)).select(painted_frame(), strip=STRIP).fallback_reason == "lanes_untrained: curb_valid"
+    # Untrained curb outputs are not a lane fallback: lanes drive, curbs are absent with a status.
+    cu = selector_with(untrained=("curb_valid",)).select(painted_frame(), strip=STRIP)
+    assert cu.source == "learned" and cu.fallback_reason == "" and cu.curbs_bev == [], cu
+    assert cu.curbs_status == "curbs_untrained" and cu.telemetry()["curbs"] == "curbs_untrained", cu.telemetry()
+    assert selector_with(untrained=("lane_valid",)).select(painted_frame(), strip=STRIP).fallback_reason == "lanes_untrained: lane_valid"
     # Paint exactly at the floor passes; one under is gated.
     real = ls.paint_evidence_px
     try:

@@ -21,6 +21,11 @@ flips to ON only when `scripts/eval_learned_lanes.py` reports
    output is not usable: `model_missing`, `model_refused`, `no_frame`, `runtime_error`,
    `lanes_untrained`, `bad_shape`, `nonfinite_output`, `out_of_range`, `low_conf`
    (no slot >= 0.5, or conf < 0.40), `learned_disabled` (shape error, latched).
+   A model that marks only `curbs` / `curb_valid` untrained (Trainer 2.0 never trains curbs) is
+   **not** a fallback: its lanes are used, the curb outputs are never read, `curbs_bev` is empty and
+   `lane_head` carries `"curbs": "curbs_untrained"` (also on the `[GVD] lane head:` line and the start line).
+   Every Hough fallback also logs a WARNING (`gvd.perception.lane_select`) with its reason, once per
+   change of reason and at most every 5 s for a repeat.
 3. Sanitize: drop non-finite / out-of-box points (|x| <= 15 m, -10 <= y <= 120 m), clamp conf and curvature.
 4. Paint gate: no painted-stripe evidence in the forward image -> zero lanes, from either source.
 5. Telemetry: `PerceptionOut.lane_head` / `gvd_state.json` `lane_head`; a `[GVD] lane head:` line on every change.

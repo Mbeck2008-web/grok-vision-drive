@@ -891,6 +891,62 @@ def check_memory_splat_centred_on_observed_pixel_fills_adjacent_unobserved() -> 
     img, filled = F.fill_unobserved(np.zeros((H, W, 3), np.uint8), obs, layer)
     assert filled[v, u + 3], "the adjacent unobserved pixel is filled from the memory splat"
 
+_MEM_STORE = ("_keys", "_pos", "_rgb", "_foot", "_t")
+
+
+def _mem_snapshot(m) -> list:
+    return [getattr(m, k).copy() for k in _MEM_STORE]
+
+
+def _assert_mem_same(m, snap, what: str) -> None:
+    for k, b in zip(_MEM_STORE, snap):
+        assert np.array_equal(getattr(m, k), b), (what, k, "store changed")
+
+
+def check_nonfinite_timestamp_keeps_store() -> None:
+    """From 1913a1c: a NaN / +-inf frame timestamp must not wipe the rolling WorldMemory store.
+
+    The frame is skipped: ``add`` returns 0, the store is byte-identical to before, ``skipped_nonfinite_ts`` counts it.
+    """
+    rng = np.random.default_rng(3)
+    pts = rng.uniform(-5, 5, (60, 3))
+    rgb = rng.integers(0, 255, (60, 3), dtype=np.uint8)
+    foot = np.full(60, 0.05)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        m = F.WorldMemory()
+        m.add(pts, rgb, foot, 1.0)
+        before = _mem_snapshot(m)
+        n0 = len(m)
+        assert n0 > 0
+        ret = m.add(pts + 20.0, rgb, foot, bad)
+        assert ret == 0, (bad, "add returned", ret)
+        assert len(m) == n0, (bad, "store size", n0, "->", len(m))
+        _assert_mem_same(m, before, f"add({bad})")
+        assert getattr(m, "skipped_nonfinite_ts", None) == 1, (bad, "counter", getattr(m, "skipped_nonfinite_ts", None))
+    # a finite timestamp after the bad ones still works and does not count
+    ret = m.add(pts + 1.0, rgb, foot, 1.5)
+    assert m.skipped_nonfinite_ts == 1 and ret > 0
+
+
+def check_prune_nonfinite_keeps_store() -> None:
+    """From bbba66e: ``prune`` with a NaN / +-inf time must not wipe the rolling WorldMemory store: no-op + counter."""
+    rng = np.random.default_rng(5)
+    pts = rng.uniform(-5, 5, (60, 3))
+    rgb = rng.integers(0, 255, (60, 3), dtype=np.uint8)
+    foot = np.full(60, 0.05)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        m = F.WorldMemory()
+        m.add(pts, rgb, foot, 1.0)
+        n0 = len(m)
+        snap = _mem_snapshot(m)
+        m.prune(bad)
+        assert len(m) == n0, (bad, "prune wiped", n0, "->", len(m))
+        _assert_mem_same(m, snap, f"prune({bad})")
+        assert getattr(m, "skipped_nonfinite_ts", None) == 1, (bad, "counter", getattr(m, "skipped_nonfinite_ts", None))
+        m.prune(1.0)  # finite prune still works
+        assert len(m) == n0 and m.skipped_nonfinite_ts == 1
+
+
 def main() -> None:
     check_preset_pose_math()
     check_ego_lower_third()
@@ -918,6 +974,8 @@ def main() -> None:
     check_memory_default_max_age_is_10s()
     check_shadow_radius_is_25m()
     check_memory_splat_centred_on_observed_pixel_fills_adjacent_unobserved()
+    check_nonfinite_timestamp_keeps_store()
+    check_prune_nonfinite_keeps_store()
     print("test_rv_far_view: OK")
 
 
@@ -1012,3 +1070,11 @@ def test_shadow_fallback_is_plain_and_local() -> None:
 
 def test_default_merge_keeps_every_valid_pixel() -> None:
     check_default_merge_keeps_every_valid_pixel()
+
+
+def test_nonfinite_timestamp_keeps_store() -> None:
+    check_nonfinite_timestamp_keeps_store()
+
+
+def test_prune_nonfinite_keeps_store() -> None:
+    check_prune_nonfinite_keeps_store()

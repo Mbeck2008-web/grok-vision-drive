@@ -146,6 +146,7 @@ def build_cond(
     row id keeps its first copy.
     """
     full = [row for row in full_rows if isinstance(row, Mapping)]
+    _refuse_ambiguous_bare_keys(kept_rows)
     pos: dict[int, int] = {}
     for k, row in enumerate(full):
         rid = _row_id(row)
@@ -205,20 +206,90 @@ def lag_line(stats: Mapping[str, Any]) -> str:
     )
 
 
-def _row_id(row: Mapping[str, Any]) -> int | None:
+def _row_source(row: Mapping[str, Any]) -> str | None:
+    """Recording id stamped on multi-root rows (``strip_sources.load_multi_source_rows``)."""
+    src = row.get("source")
+    if src is None:
+        return None
+    text = str(src)
+    return text if text else None
+
+
+def _row_id(row: Mapping[str, Any]) -> int | tuple[str, int] | None:
+    """Identity of a ctl row: ``(source, i)`` when ``source`` is set, else bare ``i``.
+
+    Frame index is per-recording, so it never stands alone once a recording id
+    is present. A single-recording clip with no ``source`` keeps the bare-``i``
+    key (unchanged). An empty or missing ``source`` is not silently treated as a
+    shared frame-only key across two clips: :func:`_refuse_ambiguous_bare_keys`.
+    """
     try:
-        return int(row["i"])
+        i = int(row["i"])
     except (KeyError, TypeError, ValueError):
         return None
+    src = _row_source(row)
+    return (src, i) if src is not None else i
 
 
-def _pieces(kept: list[Mapping[str, Any]], plan: Iterable[Mapping[str, Any]] | None) -> dict[int, tuple[int, float]]:
+def _plan_row_labels(plan: Iterable[Mapping[str, Any]]) -> dict[int | tuple[str, int], str]:
+    """Like ``cam_hold.plan_labels``, but keyed by :func:`_row_id` so two roots cannot share a label."""
+    labels: dict[int | tuple[str, int], str] = {}
+    n_hold = 0
+    for item in plan:
+        if item.get("kind") == "holdout":
+            label = f"hold:{n_hold}"
+            n_hold += 1
+        else:
+            label = "train"
+        for row in item.get("rows") or []:
+            if not isinstance(row, Mapping):
+                continue
+            rid = _row_id(row)
+            if rid is not None:
+                labels[rid] = label
+    return labels
+
+
+def plan_train_rows(rows: Iterable[Mapping[str, Any]], plan: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """``rows`` the plan labels ``train``, joined on :func:`_row_id` (so root A's holdout ``i`` never selects root B's)."""
+    labels = _plan_row_labels(plan)
+    return [row for row in rows if labels.get(_row_id(row)) == "train"]
+
+
+def _refuse_ambiguous_bare_keys(kept_rows: Iterable[Mapping[str, Any]]) -> None:
+    """Raise if a missing ``source`` would join two kept rows by frame index alone.
+
+    A repeated bare ``i`` on the same recording (same session and same controls)
+    still keeps the first copy. Two clips that reuse ``i`` without a recording
+    id — different session and/or different recorded controls — are refused.
+    """
+    seen: dict[int, Mapping[str, Any]] = {}
+    for row in kept_rows:
+        if not isinstance(row, Mapping):
+            continue
+        rid = _row_id(row)
+        if not isinstance(rid, int):
+            continue
+        prev = seen.get(rid)
+        if prev is None:
+            seen[rid] = row
+            continue
+        same_session = prev.get("session") == row.get("session")
+        a, _ra = row_controls(prev)
+        b, _rb = row_controls(row)
+        same_ctl = (a is None and b is None) or (a is not None and b is not None and bool(np.allclose(a, b)))
+        if same_session and same_ctl:
+            continue
+        raise CtlDataError(
+            f"ctl join key i={rid} is ambiguous without row['source'] "
+            f"(sessions {prev.get('session')!r} and {row.get('session')!r}); "
+            f"refusing frame-only match"
+        )
+
+
+def _pieces(kept: list[Mapping[str, Any]], plan: Iterable[Mapping[str, Any]] | None) -> dict[int | tuple[str, int], tuple[int, float]]:
     """Row id -> (piece id, piece end sim_t). A piece is a run of kept rows with one plan label and segment."""
-    labels = None
-    if plan is not None:
-        from python.data.cam_hold import plan_labels
-
-        labels = plan_labels(plan)
+    labels = None if plan is None else _plan_row_labels(plan)
     out: dict[int, tuple[int, float]] = {}
     ends: dict[int, float] = {}
     piece = -1
@@ -285,6 +356,7 @@ def build_ctl(
     from python.train.event_mask import event_mask
 
     full = [row for row in full_rows if isinstance(row, Mapping)]
+    _refuse_ambiguous_bare_keys(kept_rows)
     events, _counts = event_mask(full, list(impacts))
     def _qc_masked(r: Mapping[str, Any]) -> bool:
         return bool(r.get("clip_qc_masked")) or bool(r.get("driving_target_masked"))

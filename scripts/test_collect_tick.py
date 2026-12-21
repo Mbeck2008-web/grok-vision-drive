@@ -341,10 +341,11 @@ def check_ctl_null_counts() -> None:
     for version, every, fail, probe_null, traffic_null in cases:
         r = _wire_run(every, fail, version)
         want = {"pipelined": version == "1.36", "probes": r["probes"], "probe_null": probe_null,
-                "traffic_reads": r["traffic"], "traffic_null": traffic_null}
+                "traffic_reads": r["traffic"], "traffic_null": traffic_null,
+                "lamps_skipped": 0}  # this wire always returns one car (or a null reply): never an empty skip
         assert r["status"].get("ctl_reads") == want, (r["status"].get("ctl_reads"), want)
         line = (f"collect ctl_reads pipelined={'true' if want['pipelined'] else 'false'} probes={r['probes']} "
-                f"probe_null={probe_null} traffic_reads={r['traffic']} traffic_null={traffic_null}")
+                f"probe_null={probe_null} traffic_reads={r['traffic']} traffic_null={traffic_null} lamps_skipped=0")
         assert r["text"].splitlines().count(line) == 1, (line, [x for x in r["text"].splitlines() if "ctl_reads" in x])
     print("ctl null counts ok")
 

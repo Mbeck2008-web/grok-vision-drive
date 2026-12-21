@@ -96,7 +96,9 @@ Row fields in ``state.jsonl`` written by this collector, besides the frame data:
   ``ai_cmd`` (the AI commands this collector sent), ``road`` (fields already
   computed for ``gt``), ``traffic`` (2 Hz, null on other rows; each
   non-player object has ``pos``, ``vel``, ``dir``, ``name``, and
-  ``brake_lights``, null when Electrics cannot attach), and
+  ``brake_lights``, null when Electrics cannot attach, and
+  ``brake_lights_t``, that car's own sim time of the poll that read the
+  lamp on this tick, else null; compare it with ``ego.sim_t``), and
   ``veh_meta`` on the first row after each spawn. The probe and the traffic
   read are sent before the sensor poll and answered in the same game frame,
   so they add no round-trip of their own. A failed read is null; it
@@ -1759,6 +1761,13 @@ class RunStop:
             print(f"collect ctl_reads pipelined={'true' if c['pipelined'] else 'false'} probes={c['probes']} "
                   f"probe_null={c['probe_null']} traffic_reads={c['traffic_reads']} traffic_null={c['traffic_null']}",
                   flush=True)
+            try:
+                from python.collect.recorder_v4 import LAMP_STATS
+
+                lamps = " ".join(f"{k}={LAMP_STATS[k]}" for k in sorted(LAMP_STATS))
+                print(f"collect lamp_reads {lamps}", flush=True)
+            except Exception:  # noqa: BLE001
+                pass
         print(f"collect stop reason={reason} code={code} done_s={done:.1f} target_s={target_txt}{tail}", flush=True)
         extra = {"stop_reason": reason, "stop_detail": self.detail or None, "stop_code": code, "stopped": time.time(), **self.pin}
         if self.ctl_reads is not None:
@@ -3315,11 +3324,13 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
                     traffic_now = None
                 if traffic_now is not None:
                     try:
+                        # brake_lights_t: each car's own sim time of its lamp read (null when not
+                        # read on this tick; never an older tick's value).
                         traffic_now = with_brake_lights(traffic_now, bng)
                     except Exception:
                         # The helper already masks. This only runs if it raises.
                         traffic_now = [
-                            {**car, "brake_lights": None} if isinstance(car, dict) else car
+                            {**car, "brake_lights": None, "brake_lights_t": None} if isinstance(car, dict) else car
                             for car in traffic_now
                         ]
             ticks.add("veh_s", time.monotonic() - veh_mark)

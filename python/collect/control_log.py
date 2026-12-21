@@ -66,13 +66,16 @@ VE_META_PROBE = (
     "return jsonEncode(r)"
 )
 
-TRAFFIC_EVERY_S = 0.5
+TRAFFIC_EVERY_S = 0.5  # the ``traffic`` row and its brake-lamp lookup (own round-trips) stay 2 Hz
+# On the pipelined BeamNGpy 1.36 wire the collector sends this chunk on every tick (it rides
+# the sensor poll's frame, no wait of its own) for the per-row ``traffic_pose`` labels.
 # Walks every non-player object. It does not look companions up by name.
 # Recorder v2 adds the object id (``getID``) and its spawn-world oriented box
 # (``getSpawnWorldOOBB``: half extents + three axes), each in its own pcall so
 # an object without one still reports pos/vel/dir. Only the half extents feed
 # the dimensions (pose-invariant); position and heading stay the live
-# getPosition / getDirectionVector.
+# getPosition / getDirectionVector. ``up`` (getDirectionVectorUp, own pcall: null
+# when missing) completes the rotation with ``dir``.
 TRAFFIC_CHUNK = (
     "local out={};"
     "local player=nil;"
@@ -87,11 +90,12 @@ TRAFFIC_CHUNK = (
     "pcall(function() name=tostring(o:getField('name',0) or '') end);"
     "if name=='' or name=='nil' then pcall(function() name=tostring(o:getName() or '') end) end;"
     "local p=o:getPosition();local v=o:getVelocity();local d=o:getDirectionVector();"
+    "local up=nil;pcall(function() local q=o:getDirectionVectorUp();up={q.x,q.y,q.z} end);"
     "local id=nil;pcall(function() id=o:getID() end);"
     "local box=nil;pcall(function() local b=o:getSpawnWorldOOBB();local h=b:getHalfExtents();"
     "local ax={};for k=0,2 do local a=b:getAxis(k);ax[k+1]={a.x,a.y,a.z} end;"
     "box={half={h.x,h.y,h.z},ax=ax} end);"
-    "out[#out+1]={name=name,id=id,pos={p.x,p.y,p.z},vel={v.x,v.y,v.z},dir={d.x,d.y,d.z},box=box} "
+    "out[#out+1]={name=name,id=id,pos={p.x,p.y,p.z},vel={v.x,v.y,v.z},dir={d.x,d.y,d.z},up=up,box=box} "
     "end end) end;"
     "return jsonEncode(out)"
 )
@@ -200,6 +204,7 @@ def parse_traffic(reply: Any) -> list[dict[str, Any]] | None:
                 "pos": _vec(car.get("pos")),
                 "vel": _vec(car.get("vel")),
                 "dir": direction,
+                "up": _vec(car.get("up")),
                 "heading_rad": (
                     None
                     if direction is None or direction[0] is None or direction[1] is None

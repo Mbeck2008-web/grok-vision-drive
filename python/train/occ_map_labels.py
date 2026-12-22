@@ -145,26 +145,40 @@ def map_edges(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, step: f
         for side in (-1.0, 1.0):
             pts = []
             for p, q in zip(a, b):
-                d = q - p
-                L = float(np.hypot(*d))
+                with np.errstate(over="ignore", invalid="ignore"):
+                    d = q - p
+                    L = float(np.hypot(*d))
                 if not np.isfinite(L) or L < 1e-6:
                     continue
                 n = np.array([d[1], -d[0]]) / L  # right normal
-                off = side * n * r.width_m / 2.0
+                with np.errstate(over="ignore", invalid="ignore"):
+                    off = side * n * r.width_m / 2.0
+                    p0s = p + off
+                if not (np.isfinite(off).all() and np.isfinite(p0s).all()):
+                    continue  # outline offset overflowed to inf: nothing of it is in the grid
                 # Only samples k*step whose offset point can land inside the grid are generated
                 # (same k*step positions as before). Without this, a segment 1e7 m long spent
                 # minutes in this Python loop building points the grid test then dropped.
+                # The offset point is p0 + u*dd with u = t/L in [0, 1], so the slab bounds are
+                # solved for the normalised u first and clamped to [0, 1] before scaling by
+                # L / step: no intermediate can overflow for any finite coordinates.
                 k_lo, k_hi = 0, int(np.ceil(L / step)) - 1  # last k with k*step < L (arange)
-                hw = abs(float(r.width_m)) / 2.0
                 for p0, dd, lo, hi in (
-                    (p[0] + off[0], d[0], grid.x_min - hw - 1e-6, grid.x_max + hw + 1e-6),
-                    (p[1] + off[1], d[1], grid.y_min - hw - 1e-6, grid.y_max + hw + 1e-6),
+                    (p0s[0], d[0], grid.x_min - 1e-6, grid.x_max + 1e-6),
+                    (p0s[1], d[1], grid.y_min - 1e-6, grid.y_max + 1e-6),
                 ):
                     if abs(dd) < 1e-12:
                         if not (lo <= p0 + dd <= hi):
                             k_lo, k_hi = 1, 0
                         continue
-                    ta, tb = sorted(((lo - p0) * L / dd, (hi - p0) * L / dd))
+                    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                        ua, ub = (lo - p0) / dd, (hi - p0) / dd
+                    ua, ub = min(ua, ub), max(ua, ub)
+                    if not (ub >= 0.0 and ua <= 1.0):  # slab misses the segment (NaN bounds too)
+                        k_lo, k_hi = 1, 0
+                        continue
+                    ta = max(ua, 0.0) * L
+                    tb = min(ub, 1.0) * L
                     k_lo = max(k_lo, int(np.ceil(ta / step - 1e-9)))
                     k_hi = min(k_hi, int(np.floor(tb / step + 1e-9)))
                 k_lo = max(k_lo, 0)

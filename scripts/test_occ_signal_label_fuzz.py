@@ -23,7 +23,8 @@ Fixed bugs pinned here (see regression tests named bNN_*):
   B11 occ:    width <= 0 produced centreline 'edge' outlines
   B12 occ:    ground_z=NaN -> ValueError cannot convert NaN to integer
   B13 occ:    roads_to_ego with width_m None / non-numeric raised
-  B14 occ:    map_edges on a segment reaching 1e7 m took minutes (per-0.4 m Python loop)
+  B14 occ:    map_edges on a segment reaching 1e7 m took minutes (per-0.4 m Python loop);
+              R2: float64 overflow on coords +-1e160 and ~1 GB alloc on width_m=1e8
   B15 route:  ego coord that is a huge int (10**400) raised OverflowError
 """
 from __future__ import annotations
@@ -215,6 +216,15 @@ def test_b04_recorder_nested_ego_pose() -> None:
     top = sl.signs_for_state({"t": 1.0, "pos": [0.0, 0.0], "dir": [0.0, 1.0],
                               "ego": {"pos": [100.0, 100.0], "dir": [1.0, 0.0]}}, sig)
     assert top == flat, (top, flat)
+    # nested 'direction' alias with no nested 'dir' (recorder rows may use either name)
+    alias = sl.signs_for_state({"t": 1.0, "ego": {"pos": [0.0, 0.0, 0.0], "direction": [0.0, 1.0, 0.0]}}, sig)
+    assert "err" not in alias, alias
+    assert alias == flat and len(alias["signs"]) == len(flat["signs"]), (alias, flat)
+    alias_sig = {"t": 1.0, "signals": [{"cls": "stop", "pos": [3.0, 5.0]}]}
+    alias2 = sl.signs_for_state({"t": 1.0, "ego": {"pos": [0.0, 0.0], "direction": [0.0, 1.0]}}, alias_sig)
+    flat2 = sl.signs_for_state({"t": 1.0, "pos": [0.0, 0.0], "dir": [0.0, 1.0]}, alias_sig)
+    assert "err" not in alias2 and len(alias2["signs"]) == 1, alias2
+    assert alias2 == flat2, (alias2, flat2)
     none_row = sl.signs_for_state({"t": 1.0, "ego": None}, sig)
     assert none_row == {"err": "missing ego pose", "t": 1.0}, none_row
     ok("b04_recorder_nested_ego_pose")
@@ -463,6 +473,14 @@ def test_b07_b08_b09_graph_robustness() -> None:
     loop = ri.Graph(nodes={"a": (0.0, 0.0), "b": (10.0, 0.0), "c": (20.0, 0.0)},
                     edges=(("a", "b", False), ("b", "c", False), ("b", "b", False)))
     assert loop.degree("b") == 2 and loop.junctions() == frozenset(), (loop.degree("b"), loop.junctions())
+    # finite extreme nodes: the projection offset overflows to NaN, the edge is never snappable
+    gx = ri.Graph(nodes={"a": (-1e308, 0.0), "b": (1e308, 0.0)}, edges=[("a", "b", False)])
+    assert ri._snap_edge(gx, 0.0, 0.0) is None
+    res = ri.intent_from_pose(gx, (0.0, 0.0), goal="b")
+    assert res == ri.result_message("none", None), res
+    gx2 = ri.Graph(nodes=dict(g.nodes, x0=(-1e308, 0.0), x1=(1e308, 0.0)),
+                   edges=g.edges + (("x0", "x1", False),))
+    assert ri.intent_from_pose(gx2, (5.0, 0.0), goal="d") == base
     ok("b07_b08_b09_graph_robustness")
 
 
@@ -619,6 +637,16 @@ def test_b10_b11_bad_width_isolated() -> None:
         assert np.array_equal(ml.cls, ref.cls) and len(ml.edges) == len(ref.edges), w
         alone = om.build_map_labels([R(LINE, w)])
         assert int((alone.cls == 1).sum()) == 0 and alone.edges == [], w
+    # non-numeric / unconvertible widths passed straight in (no roads_to_ego sanitising)
+    for w in (None, "bad", 10 ** 400):
+        assert om.map_edges([R(LINE, w)]) == [], w
+        got = om.map_edges([R(LINE, w), R(OTHER, 6.0)])
+        assert len(got) == 2 and all(np.array_equal(a, b) for a, b in zip(got, good)), (w, [len(e) for e in got])
+        alone = om.build_map_labels([R(LINE, w)])
+        assert int((alone.cls == 1).sum()) == 0 and alone.edges == [], w
+        ml = om.build_map_labels([R(LINE, w), R(OTHER, 6.0)])
+        ref = om.build_map_labels([R(OTHER, 6.0)])
+        assert np.array_equal(ml.cls, ref.cls) and len(ml.edges) == len(ref.edges), w
     ok("b10_b11_bad_width_isolated")
 
 
@@ -794,6 +822,56 @@ def test_b14_huge_segment_bounded_time() -> None:
     for e in diag:
         assert np.isfinite(e).all()
     ok("b14_huge_segment_bounded_time", f"1e7 m segment {dt * 1000:.1f} ms")
+
+
+def test_b14_extreme_coords_and_wide_roads() -> None:
+    """R2: B14 slab bounds must not overflow float64 (extreme finite coords) and must not be
+    widened by the road half-width (a finite width 1e8 road allocated ~1 GB for one segment)."""
+    import tracemalloc
+
+    g = DEFAULT_GRID
+    cases = {
+        "coords 1e160": R(np.array([[-1e160, 0.0], [1e160, 0.0]]), 6.0),
+        "coords 1e300": R(np.array([[-1e300, 0.0], [1e300, 0.0]]), 6.0),
+        "coords 1e308": R(np.array([[-1e308, 0.0], [1e308, 0.0]]), 6.0),
+        "coords 1e308 diag": R(np.array([[-1e308, -1e308], [1e308, 1e308]]), 6.0),
+        "wide 1e8": R(np.array([[0.0, 0.0], [1e8, 0.0]]), 1e8),
+        "wide 1e10": R(np.array([[0.0, 0.0], [1e8, 0.0]]), 1e10),
+        "wide 1e308 diag": R(np.array([[-1e6, -5.0], [1e6, 5.0]]), 1e308),
+    }
+    worst_t, worst_mb = 0.0, 0.0
+    for name, road in cases.items():
+        for fn in (om.map_edges, om.build_map_labels):
+            tracemalloc.start()
+            t0 = time.monotonic()
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                out = fn([road])
+            dt = time.monotonic() - t0
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            edges = out if fn is om.map_edges else out.edges
+            bad = sorted({str(x.message) for x in w if issubclass(x.category, RuntimeWarning)})
+            if fn is om.map_edges:  # edge sampling itself must be warning-free
+                assert not bad, (name, fn.__name__, bad)
+            assert dt < 5.0, f"{name} {fn.__name__} took {dt:.2f}s"
+            assert peak < 64e6, f"{name} {fn.__name__} allocated {peak / 1e6:.1f} MB"
+            npts = sum(len(e) for e in edges)
+            assert npts <= 4 * (g.shape[0] + g.shape[1]) * 4, (name, npts)
+            for e in edges:
+                assert np.isfinite(e).all(), name
+                assert np.all((e[:, 0] > g.x_min) & (e[:, 0] < g.x_max)
+                              & (e[:, 1] > g.y_min) & (e[:, 1] < g.y_max)), name
+            worst_t, worst_mb = max(worst_t, dt), max(worst_mb, peak / 1e6)
+    # a wide road whose outline offset is finite but far outside the grid has no outlines in it
+    assert om.map_edges([R(np.array([[0.0, -1e5], [0.0, 1e5]]), 1e5)]) == []
+    # moderate huge coords (float64 still resolves 0.4 m steps) keep the exact clipped samples
+    ref = om.map_edges([R(np.array([[-200.0, 0.0], [200.0, 0.0]]), 6.0)])
+    for m in (1e6, 1e9, 1e12):
+        got = om.map_edges([R(np.array([[-m, 0.0], [m, 0.0]]), 6.0)])
+        assert len(got) == 2 and all(len(e) > 100 for e in got), (m, [len(e) for e in got])
+    assert len(ref) == 2
+    ok("b14_extreme_coords_and_wide_roads", f"worst {worst_t * 1000:.0f} ms, worst alloc {worst_mb:.1f} MB")
 
 
 def test_occ_junction_mouth_edges_and_closed_loop() -> None:
@@ -1045,6 +1123,7 @@ def main() -> None:
         test_occ_seeded_fuzz_against_bruteforce,
         lambda: _hyp(_hyp_occ),
         test_b14_huge_segment_bounded_time,
+        test_b14_extreme_coords_and_wide_roads,
         test_occ_junction_mouth_edges_and_closed_loop,
         test_occ_merge_and_visible_edges,
         test_occ_roads_to_ego_pose_fuzz,

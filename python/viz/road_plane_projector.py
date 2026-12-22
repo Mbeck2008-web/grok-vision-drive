@@ -1257,13 +1257,19 @@ def project_ribbon(
                     raw_w = half_width_m(s_f)
                 except (OverflowError, FloatingPointError):
                     raw_w = math.inf
-                try:
-                    w = _arg_float(raw_w, "half_width_m(s)")
-                except ValueError:
-                    # Width overflowed for an extreme arc length: hold last finite width.
-                    if last_w is None:
-                        raise
+                # Hold the previous width ONLY for positive-infinity overflow of the
+                # callback (e.g. linear width at an extreme arc length). NaN, None,
+                # bool and non-numeric values are invalid and always raise ValueError.
+                if (
+                    last_w is not None
+                    and isinstance(raw_w, (float, np.floating))
+                    and not isinstance(raw_w, (bool, np.bool_))
+                    and math.isinf(float(raw_w))
+                    and float(raw_w) > 0.0
+                ):
                     w = last_w
+                else:
+                    w = _arg_float(raw_w, "half_width_m(s)")
                 if w <= 0.0:
                     raise ValueError(f"half_width_m({s_f}) must be positive, got {w}")
                 last_w = w

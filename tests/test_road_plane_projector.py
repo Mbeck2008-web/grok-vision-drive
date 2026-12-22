@@ -898,6 +898,107 @@ def test_r2_ribbon_quads_and_widths() -> None:
     res_c = project_ribbon(traj, [1, 1, 1], calib, half_width_m=0.4, step_m=None)
     assert len(res_w.quads_px) == len(res_c.quads_px) > 0
 
+
+# ---------------------------------------------------------------------------
+# R3 regression tests (Skeptic 2 R2 verdict on PR #403: 6 Minors).
+# ---------------------------------------------------------------------------
+
+
+def test_r3_callable_width_invalid_later_samples() -> None:
+    calib = load_camera_calibration(_sample_cameras_json(), "main", allow_fallback=False)
+    traj = [[0.0, 5.0], [0.0, 15.0], [0.0, 25.0]]
+    mask = [1, 1, 1]
+
+    # Minor 1: NaN / None / bool / non-numeric on a LATER sample must raise ValueError.
+    for bad in (float("nan"), None, True, False, np.True_, "0.5", [0.5], float("-inf"), -1.0, 0.0):
+        fn = (lambda s, bad=bad: 0.5 if s < 1.0 else bad)
+        for step in (None, 2.0):
+            exc = _expect_raises(ValueError, project_ribbon, traj, mask, calib, half_width_m=fn, step_m=step)
+            assert not isinstance(exc, CalibrationError), (bad, exc)
+        # ... and on the first sample as well.
+        _expect_raises(ValueError, project_ribbon, traj, mask, calib, half_width_m=lambda s, bad=bad: bad, step_m=None)
+
+    # R2N19: callable returning bool rejected (first and later samples).
+    _expect_raises(ValueError, project_ribbon, traj, mask, calib, half_width_m=lambda s: True, step_m=None)
+    _expect_raises(ValueError, project_ribbon, traj, mask, calib, half_width_m=lambda s: s < 1.0, step_m=None)
+
+    # R2N20: later +inf (overflow) holds the previous finite width.
+    ref = project_ribbon(traj, mask, calib, half_width_m=0.5, step_m=None)
+    held = _no_warnings(project_ribbon, traj, mask, calib, half_width_m=lambda s: 0.5 if s < 1.0 else float("inf"), step_m=None)
+    assert len(held.quads_px) == len(ref.quads_px) > 0
+    for a, b in zip(held.left_edge_runs_px, ref.left_edge_runs_px):
+        assert np.allclose(a, b, atol=1e-9)
+    for a, b in zip(held.right_edge_runs_px, ref.right_edge_runs_px):
+        assert np.allclose(a, b, atol=1e-9)
+    held_ovf = _no_warnings(project_ribbon, traj, mask, calib, half_width_m=lambda s: 0.5 if s < 1.0 else 1e308 * 1e10, step_m=None)
+    assert len(held_ovf.quads_px) == len(ref.quads_px)
+
+    def _raises_overflow(s):
+        if s < 1.0:
+            return 0.5
+        raise OverflowError("width overflow")
+    held_exc = project_ribbon(traj, mask, calib, half_width_m=_raises_overflow, step_m=None)
+    assert len(held_exc.quads_px) == len(ref.quads_px)
+
+    # +inf on the FIRST sample has no previous width -> ValueError.
+    _expect_raises(ValueError, project_ribbon, traj, mask, calib, half_width_m=lambda s: float("inf"), step_m=None)
+
+    # Later NaN after an overflow-held sample still raises.
+    def _inf_then_nan(s):
+        if s < 1.0:
+            return 0.5
+        return float("inf") if s < 15.0 else float("nan")
+    _expect_raises(ValueError, project_ribbon, traj, mask, calib, half_width_m=_inf_then_nan, step_m=None)
+
+
+def test_r3_overflow_paths_pinned() -> None:
+    from python.viz import road_plane_projector as R
+
+    # R2N11: near-zero direction with unit up is degenerate -> rejected.
+    for mag in (1e-10, 1e-12, 5e-324):
+        d = {"id": "main", "pos_m": [0, 1, 1], "direction": [0.0, mag, 0.0], "up": [0.0, 0.0, 1.0],
+             "fov_v": 60.0, "resolution": [640, 480]}
+        exc = _expect_raises(CalibrationError, load_camera_calibration, d, "main", allow_fallback=False)
+        assert "direction vector has zero or non-finite norm" in str(exc), (mag, exc)
+        fb = load_camera_calibration(d, "main", allow_fallback=True)
+        assert fb.is_fallback and "direction vector has zero or non-finite norm" in str(fb.fallback_reason)
+        u = dict(d, direction=[0.0, 1.0, 0.0], up=[0.0, 0.0, mag])
+        exc_u = _expect_raises(CalibrationError, load_camera_calibration, u, "main", allow_fallback=False)
+        assert "up vector has zero or non-finite norm" in str(exc_u), (mag, exc_u)
+    ok = load_camera_calibration(
+        {"id": "main", "pos_m": [0, 1, 1], "direction": [0.0, 1e-8, 0.0], "up": [0.0, 0.0, 1.0],
+         "fov_v": 60.0, "resolution": [640, 480]}, "main", allow_fallback=False)
+    assert not ok.is_fallback
+
+    # R2N14: +/-1e308 segment length overflows to inf; huge step keeps exactly the 2 endpoints.
+    seg = np.array([[0.0, -1e308, 0.0], [0.0, 1e308, 0.0]])
+    lens = _no_warnings(R._segment_lengths, seg)
+    assert lens.shape == (1,) and math.isinf(float(lens[0])), lens
+    seg2 = np.array([[-1e308, -1e308, 0.0], [1e308, 1e308, 0.0]])
+    assert math.isinf(float(_no_warnings(R._segment_lengths, seg2)[0]))
+    for step in (1e306, 1.2e306, 1.4e306):
+        out = _no_warnings(R._densify_run, seg, step)
+        assert out.shape == (2, 3) and np.array_equal(out, seg), (step, out.shape)
+        out2 = _no_warnings(R._densify_run, seg2, step)
+        assert out2.shape == (2, 3), (step, out2.shape)
+    # A finite huge length (1e200) is still computed accurately.
+    assert abs(float(R._segment_lengths(np.array([[0.0, 0.0], [0.0, 1e200]]))[0]) / 1e200 - 1.0) < 1e-12
+
+    # R2N15: normals across +/-1e308 use the correctly scaled delta.
+    pts = np.array([[-1e308, 0.0, 0.0], [1e308, 1e10, 0.0], [-1e308, 2e10, 0.0]])
+    nrm = _no_warnings(R._compute_xy_normals, pts)
+    assert np.allclose(nrm, [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], atol=1e-12), nrm
+    assert np.allclose(np.linalg.norm(nrm[:, :2], axis=1), 1.0, atol=1e-12)
+    # Ribbon edge offsets across +/-1e308 stay finite and match constant-width geometry.
+    calib = load_camera_calibration(_sample_cameras_json(), "main", allow_fallback=False)
+    res = _no_warnings(project_ribbon, [[0.0, 5.0], [-1e308, 1e308]], [1, 1], calib, step_m=None, half_width_m=0.85)
+    for runs in (res.left_edge_runs_px, res.right_edge_runs_px, res.quads_px):
+        for r_ in runs:
+            assert np.all(np.isfinite(r_))
+    dense = np.array([[0.0, 5.0, 0.0], [-1e308, 1e308, 0.0]])
+    n2 = R._compute_xy_normals(dense)
+    assert np.all(np.isfinite(n2)) and np.allclose(np.linalg.norm(n2[:, :2], axis=1), 1.0, atol=1e-12)
+
 def main() -> int:
     tests = [
         test_pinhole_projection_and_roundtrip_exact,
@@ -915,6 +1016,8 @@ def main() -> int:
         test_r2_clippers,
         test_r2_mask_z_and_steps,
         test_r2_ribbon_quads_and_widths,
+        test_r3_callable_width_invalid_later_samples,
+        test_r3_overflow_paths_pinned,
     ]
     for fn in tests:
         fn()

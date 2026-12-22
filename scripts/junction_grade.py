@@ -44,13 +44,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from python.debug.gt_geom import parse_road_edges  # noqa: E402
+from python.debug.gt_geom import ego_ground_z, parse_road_edges, pose_z, same_deck  # noqa: E402
 
 THROUGH_DEG = 20.0  # |heading change| below this is "through"
 NEAR_M = 20.0  # a pose this close to a junction node is inside the junction
 LEAD_M = 25.0  # how far along a road its direction at a node is measured
 MERGE_M = 4.0  # road ends this close together are one node
 JUMP_M = 30.0  # a pose step longer than this is a respawn, not driving
+# Road ends / a pose's ground (gt_geom.ego_ground_z) not strictly within
+# gt_geom.DECK_DZ_M (1.5 m, half the 3.0 m measured garage / spiral spacing)
+# in height are on different decks (overpass over a through road, tunnel
+# under a junction, garage levels): never one node, never a split, never
+# "inside". Over MERGE_M of plan distance a 15% grade is only 0.6 m, so real
+# same-level junctions still merge. A point without a height is judged in
+# plan only, as before.
 CLASSES = ("left", "through", "right")
 
 
@@ -73,6 +80,8 @@ class Edge:
     xy: list[tuple[float, float]]
     oneway: bool = False
     name: str = ""
+    # Road height per ``xy`` point (None where unknown); None for a 2-D edge.
+    z: list[float | None] | None = None
 
     @property
     def length(self) -> float:
@@ -83,12 +92,23 @@ class Edge:
 class Graph:
     nodes: dict[str, tuple[float, float]] = field(default_factory=dict)
     edges: list[Edge] = field(default_factory=list)
+    # Height of a node where its first road end had one.
+    node_z: dict[str, float] = field(default_factory=dict)
 
     def incident(self, node: str) -> list[Edge]:
         return [e for e in self.edges if e.a == node or e.b == node]
 
     def junctions(self) -> list[str]:
         return [n for n in self.nodes if len(self.incident(n)) >= 3]
+
+
+def _same_deck(za: float | None, zb: float | None) -> bool:
+    """False only when both heights are known and not on one deck (gt_geom.same_deck)."""
+    return za is None or zb is None or same_deck(za, zb)
+
+
+def _lerp_z(za: float | None, zb: float | None, t: float) -> float | None:
+    return None if za is None or zb is None else za + (zb - za) * t
 
 
 def _point_along(xy: list[tuple[float, float]], dist: float) -> tuple[float, float]:
@@ -144,7 +164,7 @@ def graph_from_network(spec: Any) -> Graph:
     """
     if isinstance(spec, dict) and isinstance(spec.get("roads"), dict):
         spec = spec["roads"]
-    lines: list[tuple[str, list[tuple[float, float]], bool]] = []
+    lines: list[tuple[str, list[tuple[float, float]], bool, list[float | None]]] = []
     for road_id, road in (spec or {}).items() if isinstance(spec, dict) else []:
         if not _drivable(road):
             continue
@@ -153,58 +173,68 @@ def graph_from_network(spec: Any) -> Graph:
         if poly is None or len(poly.xy) < 2:
             continue
         oneway = bool(isinstance(road, dict) and (road.get("oneWay") or road.get("oneway")))
-        lines.append((str(road_id), [(float(x), float(y)) for x, y in poly.xy], oneway))
+        zs = list(poly.z) if poly.z is not None and len(poly.z) == len(poly.xy) else [None] * len(poly.xy)
+        lines.append((str(road_id), [(float(x), float(y)) for x, y in poly.xy], oneway, zs))
     graph = Graph()
 
-    def node_for(p: tuple[float, float]) -> str:
+    def node_for(p: tuple[float, float], z: float | None) -> str:
         for name, q in graph.nodes.items():
-            if math.hypot(p[0] - q[0], p[1] - q[1]) <= MERGE_M:
+            if math.hypot(p[0] - q[0], p[1] - q[1]) <= MERGE_M and _same_deck(z, graph.node_z.get(name)):
+                if z is not None and name not in graph.node_z:
+                    graph.node_z[name] = z
                 return name
         name = f"n{len(graph.nodes)}"
         graph.nodes[name] = p
+        if z is not None:
+            graph.node_z[name] = z
         return name
 
-    ends = [p for _rid, xy, _ow in lines for p in (xy[0], xy[-1])]
-    for p in ends:
-        node_for(p)
-    for rid, xy, oneway in lines:
-        # Split points: other roads' ends that sit on this road's interior.
-        cuts: list[tuple[float, tuple[float, float]]] = []
+    ends = [(xy[k], zs[k]) for _rid, xy, _ow, zs in lines for k in (0, -1)]
+    for p, z in ends:
+        node_for(p, z)
+    for rid, xy, oneway, zs in lines:
+        # Split points: other roads' ends that sit on this road's interior,
+        # on the same deck (road height at the foot vs the end's height).
+        cuts: list[tuple[float, tuple[float, float], float | None]] = []
         run = 0.0
-        for p, q in zip(xy, xy[1:]):
+        for k, (p, q) in enumerate(zip(xy, xy[1:])):
             dx, dy = q[0] - p[0], q[1] - p[1]
             seg2 = dx * dx + dy * dy
             if seg2 <= 1e-9:
                 continue
-            for e in ends:
+            for e, ez in ends:
                 t = max(0.0, min(1.0, ((e[0] - p[0]) * dx + (e[1] - p[1]) * dy) / seg2))
                 c = (p[0] + dx * t, p[1] + dy * t)
-                if math.hypot(e[0] - c[0], e[1] - c[1]) <= MERGE_M:
-                    cuts.append((run + math.sqrt(seg2) * t, c))
+                cz = _lerp_z(zs[k], zs[k + 1], t)
+                if math.hypot(e[0] - c[0], e[1] - c[1]) <= MERGE_M and _same_deck(ez, cz):
+                    cuts.append((run + math.sqrt(seg2) * t, c, cz))
             run += math.sqrt(seg2)
         total = run
-        cuts = sorted(c for c in cuts if MERGE_M < c[0] < total - MERGE_M)
-        pieces: list[list[tuple[float, float]]] = []
-        cur = [xy[0]]
+        cuts = sorted((c for c in cuts if MERGE_M < c[0] < total - MERGE_M), key=lambda c: c[0])
+        pieces: list[tuple[list[tuple[float, float]], list[float | None]]] = []
+        cur, cur_z = [xy[0]], [zs[0]]
         run = 0.0
         ci = 0
-        for p, q in zip(xy, xy[1:]):
+        for k, (p, q) in enumerate(zip(xy, xy[1:])):
             seg = math.hypot(q[0] - p[0], q[1] - p[1])
             while ci < len(cuts) and cuts[ci][0] <= run + seg:
                 cur.append(cuts[ci][1])
-                pieces.append(cur)
-                cur = [cuts[ci][1]]
+                cur_z.append(cuts[ci][2])
+                pieces.append((cur, cur_z))
+                cur, cur_z = [cuts[ci][1]], [cuts[ci][2]]
                 ci += 1
             cur.append(q)
+            cur_z.append(zs[k + 1])
             run += seg
-        pieces.append(cur)
-        for i, piece in enumerate(pieces):
+        pieces.append((cur, cur_z))
+        for i, (piece, piece_z) in enumerate(pieces):
             if len(piece) < 2:
                 continue
-            a, b = node_for(piece[0]), node_for(piece[-1])
+            a, b = node_for(piece[0], piece_z[0]), node_for(piece[-1], piece_z[-1])
             if a == b:
                 continue
-            graph.edges.append(Edge(a, b, piece, oneway, rid if len(pieces) == 1 else f"{rid}#{i}"))
+            edge_z = None if all(v is None for v in piece_z) else piece_z
+            graph.edges.append(Edge(a, b, piece, oneway, rid if len(pieces) == 1 else f"{rid}#{i}", edge_z))
     return graph
 
 
@@ -285,6 +315,54 @@ def _best_edge(graph: Graph, node: str, angle: float) -> Edge | None:
     return None if best is None else best[1]
 
 
+def _edge_dz(edge: Edge, x: float, y: float, z: float) -> tuple[float, float | None] | None:
+    """``(plan distance, dz)``: how far ``edge`` is off height ``z`` at the plan foot of (x, y).
+
+    ``dz`` is None without heights there; None overall for an edge without a segment.
+
+    The larger of the road height at the foot (clamped to the segment) and the
+    segment's grade line at the pose's own station (unclamped), as in
+    gt_geom._off_deck: a clamped end of a graded road 16 m along is not the
+    road under the pose (shrunk: tunnel 4 m under a 6.25% road, accepted at
+    the junction node).
+    """
+    zs = edge.z if edge.z is not None and len(edge.z) == len(edge.xy) else [None] * len(edge.xy)
+    best: tuple[float, float | None] | None = None
+    for k, (p, q) in enumerate(zip(edge.xy, edge.xy[1:])):
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        seg2 = dx * dx + dy * dy
+        if seg2 <= 1e-9:
+            continue
+        t_raw = ((x - p[0]) * dx + (y - p[1]) * dy) / seg2
+        t = max(0.0, min(1.0, t_raw))
+        d = math.hypot(x - (p[0] + dx * t), y - (p[1] + dy * t))
+        foot = _lerp_z(zs[k], zs[k + 1], t)
+        line = _lerp_z(zs[k], zs[k + 1], t_raw)
+        dz = None if foot is None or line is None else max(abs(foot - z), abs(line - z))
+        if best is None or d < best[0]:
+            best = (d, dz)
+    return best
+
+
+def _on_junction_deck(incident: list[Edge], x: float, y: float, z: float | None) -> bool:
+    """False when the pose is on another deck than the incident road under it.
+
+    The road under it is the incident edge nearest in plan. It is compared at
+    the pose's own foot point, not at the node, so a car climbing a ramp into
+    the junction is still on it, and a tunnel under it is not (a flat side
+    road 16 m away does not count). ``z`` is the pose's ground height
+    (gt_geom.ego_ground_z). With no pose height or no road height there,
+    plan distance only (as before).
+    """
+    if z is None:
+        return True
+    near = [got for got in (_edge_dz(e, x, y, z) for e in incident) if got is not None]
+    if not near:
+        return True
+    _d, dz = min(near, key=lambda item: item[0])
+    return dz is None or same_deck(dz, 0.0)
+
+
 def crossings(rows: list[dict[str, Any]], graph: Graph) -> list[dict[str, Any]]:
     """One record per junction the log drives through, in log order."""
     poses = [_pose(r) for r in rows]
@@ -297,10 +375,17 @@ def crossings(rows: list[dict[str, Any]], graph: Graph) -> list[dict[str, Any]]:
             cur += 1
         stretch.append(cur)
         last = p
+    heights = [None if z is None else ego_ground_z(z) for z in (pose_z(r.get("pos")) for r in rows)]
     found: list[dict[str, Any]] = []
     for node in graph.junctions():
         nx, ny = graph.nodes[node]
-        inside = [p is not None and math.hypot(p[0] - nx, p[1] - ny) <= NEAR_M for p in poses]
+        incident = graph.incident(node)
+        inside = [
+            p is not None
+            and math.hypot(p[0] - nx, p[1] - ny) <= NEAR_M
+            and _on_junction_deck(incident, p[0], p[1], z)
+            for p, z in zip(poses, heights)
+        ]
         i = 0
         while i < len(inside):
             if not inside[i]:

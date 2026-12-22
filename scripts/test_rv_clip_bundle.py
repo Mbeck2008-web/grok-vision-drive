@@ -745,6 +745,25 @@ def check_r2_skeptic2_rework() -> None:
             _write_manifest(bdir, m)
             _assert_raises(RvBundleError, load_clip_bundle, bdir, verify_checksums=True)
 
+        # --- N13: poses.json that is not a JSON object (with matching checksum) -> RvBundleError ---
+        for i, bad_poses in enumerate ([[1], [], "frames", 5, None]):
+            bdir = _export_fresh(tmp, f"poses_not_object_{i}")
+            pj = bdir / "poses.json"
+            pj.write_text(json.dumps(bad_poses), encoding="utf-8")
+            m = _read_manifest(bdir)
+            m["files"]["poses.json"] = hashlib.sha256(pj.read_bytes()).hexdigest()
+            _write_manifest(bdir, m)
+            try:
+                load_clip_bundle(bdir, verify_checksums=True)
+            except RvBundleError:
+                pass
+            except Exception as e:
+                raise AssertionError(
+                    f"poses.json={bad_poses!r} raised {type(e).__name__} instead of RvBundleError: {e}"
+                )
+            else:
+                raise AssertionError(f"poses.json={bad_poses!r} loaded without error")
+
         # --- cam_id validation on export (no traversal / separators / drive / whitespace) ---
         fr0 = frames[0]
         for bad_cam in ("../../escaped_cam", "..", "a/b", "a\\b", "C:cam", "", " ", "main cam", "cam.npz"):
@@ -755,7 +774,10 @@ def check_r2_skeptic2_rework() -> None:
                 splats=fr0.splats, conditioning=evil_cond, bev_memory=fr0.bev_memory,
             )
             out = tmp / "camid_parent" / "bundle"
+            assert not out.exists()
             _assert_raises(RvBundleError, export_clip_bundle, out, clip_id="evil", frames=[evil], sky=sky)
+            # N06: bad cam_id must be rejected BEFORE any directory/file is created (no partial bundle)
+            assert not out.exists(), f"rejected export for cam_id={bad_cam!r} left partial output dir {out}"
             assert not (tmp / "camid_parent" / "escaped_cam.npz").exists()
             assert not (tmp / "escaped_cam.npz").exists()
         for ok_cam in ("main", "rear-left", "cam_2"):

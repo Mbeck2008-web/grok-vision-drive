@@ -287,6 +287,73 @@ def test_strip_writer_o1_meta_and_streaming() -> None:
         we.write({"main": frame}, t=6.0)
         assert json.loads((root_ext / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 1
 
+        # m5: external shrink/replace to complete JSON WITHOUT trailing newline fails loudly, no glue
+        for case, payload in (
+            ("drop_final_nl", None),
+            ("smaller_unterminated", b'{"i": 9}'),
+            ("two_lines_last_unterminated", b'{"i": 9}\n{"i": 8}'),
+            ("trailing_spaces", b'{"i": 9}  '),
+            ("one_byte_unterminated", b"9"),
+        ):
+            root_sh = Path(td) / f"strips_shrink_{case}"
+            ws = strip_writer.StripWriter(root_sh)
+            for k in range(3):
+                ws.write({"main": frame}, t=1.0 + k)
+            sp = root_sh / "state.jsonl"
+            sp.write_bytes(sp.read_bytes()[:-1] if payload is None else payload)
+            before = sp.read_bytes()
+            try:
+                ws.write({"main": frame}, t=9.0)
+                raise AssertionError(f"expected JSONDecodeError on shrunk unterminated state.jsonl ({case})")
+            except json.JSONDecodeError:
+                pass
+            assert sp.read_bytes() == before, f"write() must not glue onto unterminated state.jsonl ({case})"
+
+        # m5: shrink to 0 bytes is valid and resets the count
+        root_z = Path(td) / "strips_shrink_zero"
+        wz = strip_writer.StripWriter(root_z)
+        wz.write({"main": frame}, t=1.0)
+        wz.write({"main": frame}, t=2.0)
+        (root_z / "state.jsonl").write_bytes(b"")
+        rec_z = wz.write({"main": frame}, t=3.0)
+        assert len(strip_writer.read_state_jsonl(root_z / "state.jsonl")) == 1
+        assert json.loads((root_z / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 1
+        assert rec_z.index >= 2
+
+        # m5: shrink to a CR-terminated file is valid
+        root_cr = Path(td) / "strips_shrink_cr"
+        wr = strip_writer.StripWriter(root_cr)
+        for k in range(3):
+            wr.write({"main": frame}, t=1.0 + k)
+        (root_cr / "state.jsonl").write_bytes(b'{"i": 9}\r')
+        wr.write({"main": frame}, t=9.0)
+        assert [row["i"] for row in strip_writer.read_state_jsonl(root_cr / "state.jsonl")][0] == 9
+        assert len(strip_writer.read_state_jsonl(root_cr / "state.jsonl")) == 2
+        assert json.loads((root_cr / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 2
+
+        # m6 (P_reopen_no_cr): reopening a CR-terminated state.jsonl succeeds and appends cleanly
+        root_rcr = Path(td) / "strips_reopen_cr"
+        wq = strip_writer.StripWriter(root_rcr)
+        wq.write({"main": frame}, t=1.0)
+        wq.write({"main": frame}, t=2.0)
+        rp = root_rcr / "state.jsonl"
+        rp.write_bytes(rp.read_bytes()[:-1] + b"\r")
+        wq2 = strip_writer.StripWriter(root_rcr)
+        wq2.write({"main": frame}, t=3.0)
+        rows_rcr = strip_writer.read_state_jsonl(rp)
+        assert [row["i"] for row in rows_rcr] == [0, 1, 2], rows_rcr
+        assert json.loads((root_rcr / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 3
+
+        # m7 (P_reopen_size_gt0): reopening an empty (0-byte) state.jsonl succeeds and starts at index 0
+        root_re = Path(td) / "strips_reopen_empty"
+        strip_writer.StripWriter(root_re)
+        (root_re / "state.jsonl").write_bytes(b"")
+        wre = strip_writer.StripWriter(root_re)
+        rec_re = wre.write({"main": frame}, t=1.0)
+        assert rec_re.index == 0
+        assert [row["i"] for row in strip_writer.read_state_jsonl(root_re / "state.jsonl")] == [0]
+        assert json.loads((root_re / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 1
+
 
 def test_occ_shards_selective_cam_read() -> None:
     cams = ("main", "wide", "narrow", "rear", "pillarL", "pillarR", "repeatL", "repeatR")

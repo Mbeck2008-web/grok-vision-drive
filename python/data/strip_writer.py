@@ -419,6 +419,11 @@ class StripWriter:
         if size < self._state_size:
             # File was truncated externally; re-validate from the start.
             rows = read_state_jsonl(self.state_path)
+            if size > 0:
+                with self.state_path.open("rb") as fh:
+                    fh.seek(-1, 2)
+                    if fh.read(1) not in (b"\n", b"\r"):
+                        raise json.JSONDecodeError("torn state.jsonl tail (missing newline)", "", 0)
             self._row_count = len(rows)
             self._state_size = size
             return

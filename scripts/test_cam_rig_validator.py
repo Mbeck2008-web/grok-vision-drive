@@ -8,6 +8,7 @@ Usage:
 from __future__ import annotations
 
 import ast
+import numpy as np
 import copy
 import json
 import math
@@ -578,6 +579,235 @@ def test_cli(tmp):
     check("cli: --pos-tol 0.1 accepts 0.05 m error", cli(tol, "--pos-tol", "0.1").returncode == 0 and cli(tol).returncode == 1)
 
 
+def _npy(hdr: bytes, major: int = 1) -> bytes:
+    if major == 1:
+        return b"\x93NUMPY\x01\x00" + len(hdr).to_bytes(2, "little") + hdr
+    return b"\x93NUMPY" + bytes([major, 0]) + len(hdr).to_bytes(4, "little") + hdr
+
+
+def cam_errs(rep, cid):
+    return [i.code for i in rep.issues if i.camera == cid and i.severity == "error"]
+
+
+def test_r2_regressions(tmp):
+    # ---- Major 1: chase warnings must not silence rig-camera missing-file errors
+    base = tmp / "cap"; base.mkdir()
+    d = rig(); write(base, d)
+    rows = [{"i": k, "t": 0.1 * k, "cams": {"chase": {"file": f"raw/chase/{k:04d}.png"}}} for k in range(7)]
+    rows.append({"i": 7, "t": 0.7, "cams": {"main": {"file": "raw/main/0007.png"}}})
+    rows.append({"i": 8, "t": 0.8, "cams": {"wide": {"file": "raw/wide/0008.png"}}})
+    (base / "state.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    r = V.validate_rig(base / "cameras.json", base / "state.jsonl")
+    check("R2-1: 7 missing chase + missing main/wide -> main & wide errors, ok=False",
+          (not r.ok) and "main" in [i.camera for i in r.issues if i.code == "state_file_missing" and i.severity == "error"]
+          and "wide" in [i.camera for i in r.issues if i.code == "state_file_missing" and i.severity == "error"], r.codes())
+    check("R2-1: chase missing still reported as warnings", "chase" in [i.camera for i in r.issues if i.code == "state_file_missing" and i.severity == "warning"])
+    p = cli(base / "cameras.json", "--state-jsonl", base / "state.jsonl")
+    check("R2-1: CLI exit 1", p.returncode == 1, p.returncode)
+
+    # real clip015 shape: chase warnings first, then a rig miss
+    # ---- Major 2: cross-check with only one of yaw/pitch present
+    d = rig(); c = get(d, "narrow"); del c["pitch_deg"]
+    c["direction"] = [1.0, 0.0, 0.0]; c["up"] = [0.0, 0.0, 1.0]
+    r = run(tmp, d)
+    check("R2-2: yaw_deg only, direction 90 deg off -> dir_mismatch", "dir_mismatch" in cam_errs(r, "narrow") and not r.ok, cam_errs(r, "narrow"))
+    d = rig(); c = get(d, "narrow"); del c["yaw_deg"]
+    dd, uu = V.yaw_pitch_to_dir_up(0.0, 45.0); c["direction"], c["up"] = list(dd), list(uu)
+    r = run(tmp, d)
+    check("R2-2: pitch_deg only, direction 49 deg off -> dir_mismatch", "dir_mismatch" in cam_errs(r, "narrow") and not r.ok, cam_errs(r, "narrow"))
+    d = rig(); c = get(d, "narrow"); del c["yaw_deg"]
+    dd, uu = V.yaw_pitch_to_dir_up(0.0, -4.0); dd, uu = V.yaw_pitch_to_dir_up(30.0, -4.0)
+    # up inconsistent with pitch? use correct pitch but rolled up: rotate up about direction
+    c["direction"], c["up"] = list(dd), list(uu)
+    r = run(tmp, d)
+    check("R2-2: pitch_deg only, consistent direction passes", "dir_mismatch" not in cam_errs(r, "narrow"), cam_errs(r, "narrow"))
+    d = rig(); c = get(d, "pillarL"); del c["pitch_deg"]
+    r = run(tmp, d)
+    check("R2-2: pitch omitted but consistent -> passes", r.ok, r.codes())
+    d = rig(); c = get(d, "pillarL"); del c["yaw_deg"]
+    r = run(tmp, d)
+    check("R2-2: yaw omitted but consistent -> passes", r.ok, r.codes())
+
+    # ---- Minor 3: camera id path traversal in frames audit
+    base = tmp / "trav"; outside = base / "outside"; frames = base / "clip" / "frames"
+    outside.mkdir(parents=True); frames.mkdir(parents=True)
+    (outside / "0000.png").write_bytes(png_header(640, 480))
+    d = rig(chase=False); get(d, "narrow")["id"] = "../../outside"
+    write(base / "clip", d)
+    r = V.validate_rig(base / "clip" / "cameras.json", frames_dir=frames)
+    info = (r.frames_audit or {}).get("cameras", {}).get("../../outside", {})
+    check("R2-3: id '../../outside' cannot escape frames_dir", info.get("dir") is None and "frames_dir_missing" in errs(r), info)
+    base = tmp / "trav2"; outside = base / "outside"; clip = base / "clip"; frames = clip / "raw"
+    outside.mkdir(parents=True); frames.mkdir(parents=True)
+    (outside / "0000.png").write_bytes(png_header(640, 480))
+    os.symlink(outside, frames / "narrow")
+    write(clip, rig(chase=False))
+    r = V.validate_rig(clip / "cameras.json", frames_dir=clip)
+    info = (r.frames_audit or {}).get("cameras", {}).get("narrow", {})
+    check("R2-3: symlinked camera dir escaping frames_dir rejected", info.get("dir") is None, info)
+
+    # ---- Minor 4: invalid UTF-8 state.jsonl
+    base = tmp / "utf8"; base.mkdir(); write(base, rig(chase=False))
+    (base / "state.jsonl").write_bytes(b"\xff\xfe\x00\x01not utf8\n")
+    try:
+        r = V.validate_rig(base / "cameras.json", base / "state.jsonl")
+        ok = (not r.ok) and "state_encoding" in errs(r)
+    except Exception as e:
+        ok = False; r = None
+    check("R2-4: non-UTF-8 state.jsonl -> state_encoding error, no crash", ok, None if r is None else r.codes())
+    p = cli(base / "cameras.json", "--state-jsonl", base / "state.jsonl", "--json")
+    check("R2-4: CLI non-UTF-8 state -> exit 1 + JSON", p.returncode == 1 and json.loads(p.stdout)["ok"] is False, (p.returncode, p.stderr[-200:]))
+
+    # ---- Minor 5: malformed NPY headers
+    bad_npys = {
+        "truncated 6-byte": b"\x93NUMPY",
+        "truncated 8-byte": b"\x93NUMPY\x01\x00",
+        "non-dict header": _npy(b"123\n"),
+        "int shape": _npy(b"{'shape': 42}\n"),
+        "string shape": _npy(b"{'shape': 'abc'}\n"),
+        "corrupt header": _npy(b"{'shape': (4,\n"),
+        "negative dim": _npy(b"{'shape': (-4, 8)}\n"),
+        "bool dim": _npy(b"{'shape': (True, 8)}\n"),
+        "float dim": _npy(b"{'shape': (4.0, 8)}\n"),
+        "bad version": b"\x93NUMPY\x09\x00\x04\x00{}\n",
+        "v2 truncated len": b"\x93NUMPY\x02\x00\x04\x00",
+    }
+    for name, data in bad_npys.items():
+        pth = _wb(tmp, "bad.npy", data)
+        try:
+            sz = V.image_size(pth); crashed = False
+        except Exception as e:
+            sz = None; crashed = True
+        check(f"R2-5: npy {name} -> None, no crash", sz is None and not crashed, sz)
+    import numpy as np
+    np.save(tmp / "v3.npy", np.zeros((12, 16), dtype=np.float32))
+    check("R2-5: valid npy still parsed", V.image_size(tmp / "v3.npy") == (16, 12))
+    base = tmp / "npyclip"; (base / "raw" / "narrow").mkdir(parents=True)
+    (base / "raw" / "narrow" / "0000.npy").write_bytes(b"\x93NUMPY")
+    write(base, rig(chase=False))
+    try:
+        r = V.validate_rig(base / "cameras.json", frames_dir=base)
+        ok = "frame_unreadable" in cam_errs(r, "narrow")
+    except Exception:
+        ok = False; r = None
+    check("R2-5: truncated npy frame -> frame_unreadable", ok, None if r is None else r.codes())
+
+    # ---- Minor 6: overflow in symmetry never breaks --json
+    d = rig(); get(d, "pillarL")["pos_m"][0] = -1e308; get(d, "pillarR")["pos_m"][0] = -1e308
+    pth = write(tmp, d, "huge.json")
+    r = V.validate_rig(pth)
+    try:
+        js = json.dumps(r.to_dict(), allow_nan=False); ok = True
+    except ValueError:
+        ok = False
+    sym = [x for x in r.symmetry if x["pair"][0] == "pillarL"]
+    check("R2-6: pos 1e308 overflow -> report strict-JSON safe", ok)
+    check("R2-6: overflow reported as sym_non_finite/sym error and not ok",
+          (not r.ok) and sym and sym[0]["lateral_mirror_m"] is None or any(v is None for v in (sym[0].values() if sym else [])), sym)
+    p = cli(pth, "--json")
+    check("R2-6: CLI --json with 1e308 -> exit 1, valid JSON", p.returncode == 1 and json.loads(p.stdout)["ok"] is False, (p.returncode, p.stderr[-200:]))
+    d = rig(); get(d, "repeatL")["pos_m"] = [-1e308, 1e308, -1e308]; get(d, "repeatR")["pos_m"] = [1e308, -1e308, 1e308]
+    get(d, "repeatL")["yaw_deg"] = -1e308; get(d, "repeatR")["fov_v"] = 1e308
+    p = cli(write(tmp, d, "huge2.json"), "--json")
+    try:
+        json.loads(p.stdout); ok = p.returncode == 1
+    except Exception:
+        ok = False
+    check("R2-6: CLI --json with huge pos/yaw/fov -> exit 1, valid JSON", ok, (p.returncode, p.stderr[-200:]))
+
+    # ---- M10: up_mismatch with matching direction and rolled unit/orthogonal up
+    d = rig(); c = get(d, "main")
+    dd = np.array(c["direction"]); uu = np.array(c["up"])
+    right = np.cross(dd, uu)
+    ang = math.radians(20.0)
+    rolled = math.cos(ang) * uu + math.sin(ang) * right  # rotate up about direction: unit, orthogonal, same handedness
+    c["up"] = [float(x) for x in rolled]
+    r = run(tmp, d)
+    e = cam_errs(r, "main")
+    check("R2-7 (M10): rolled up with correct direction -> up_mismatch", "up_mismatch" in e and "dir_mismatch" not in e
+          and "not_orthogonal" not in e and "up_not_unit" not in e and "left_handed" not in e, e)
+
+    # ---- M11: near == far
+    d = rig(); get(d, "main")["near_m"] = 300.0; get(d, "main")["far_m"] = 300.0
+    r = run(tmp, d)
+    check("R2-8 (M11): near_m == far_m -> range", "range" in cam_errs(r, "main"), cam_errs(r, "main"))
+
+    # ---- M15: sym_side_pos on L only (both at +X)
+    d = rig(); get(d, "pillarL")["pos_m"][0] = 0.88
+    r = run(tmp, d)
+    side = [(i.code, i.camera) for i in r.issues if i.code == "sym_side_pos"]
+    check("R2-9 (M15): pillarL at +X -> sym_side_pos on pillarL", ("sym_side_pos", "pillarL") in side and not r.ok, side)
+
+    # ---- M16: sym_side_yaw on L only (both positive yaw)
+    d = rig(); set_pose(d, "pillarL", yaw=78.0)
+    r = run(tmp, d)
+    side = [(i.code, i.camera) for i in r.issues if i.code == "sym_side_yaw"]
+    check("R2-10 (M16): pillarL yaw +78 -> sym_side_yaw on pillarL", ("sym_side_yaw", "pillarL") in side and not r.ok, side)
+
+    # ---- M18: blind spot straddling 0/360 merged
+    c = _cov([("r", 180.0, 200.0)])
+    bs = c["blind_spots"]
+    check("R2-11 (M18): single rear cam hfov 200 -> one merged 160 deg blind spot across 0", len(bs) == 1 and close(bs[0]["width_deg"], 160.0)
+          and close(bs[0]["start_deg"], -80.0) and close(bs[0]["end_deg"], 80.0)
+          and close(bs[0]["start_360"], 280.0) and close(bs[0]["end_360"], 440.0), bs)
+    check("R2-11 (M18): covered = 200", close(c["covered_deg"], 200.0), c["covered_deg"])
+    rep = V.ValidationReport(source="x", tolerances=V.Tolerances(max_blind_deg=160.0))
+    V.check_coverage(rep, [V.CameraSpec("r", (0, 0, 0), 180.0, 0.0, 60.0, 1, 1, 200.0)])
+    check("R2-11 (M18): --max-blind 160 -> merged blind spot is a warning", "blind_spot" in rep.codes("warning") and "blind_spot" not in rep.codes("error"), rep.codes())
+    rep = V.ValidationReport(source="x", tolerances=V.Tolerances(max_blind_deg=159.9))
+    V.check_coverage(rep, [V.CameraSpec("r", (0, 0, 0), 180.0, 0.0, 60.0, 1, 1, 200.0)])
+    check("R2-11 (M18): --max-blind 159.9 -> merged blind spot is an error", "blind_spot" in rep.codes("error"), rep.codes())
+
+    # ---- M23: duplicate i
+    base = tmp / "dupi"; base.mkdir()
+    def dupi(lines):
+        lines[3]["i"] = lines[2]["i"]
+    clip = make_clip(base, state_mut=dupi)
+    r = V.validate_rig(clip / "cameras.json", clip / "state.jsonl", clip)
+    check("R2-12 (M23): duplicate i == prev_i -> state_index_not_monotonic", "state_index_not_monotonic" in errs(r), r.codes())
+
+    # ---- Nit 13: intrinsics codes
+    for k, val, code in (("fy", -100.0, "range"), ("fy", 0.0, "range"), ("fx", -1.0, "range"), ("fx", 0, "range"),
+                         ("fy", float("nan"), "non_finite"), ("fx", float("inf"), "non_finite"),
+                         ("fy", True, "type"), ("fx", "a", "type"), ("cx", True, "type"), ("cy", float("nan"), "non_finite")):
+        d = rig(); get(d, "narrow")["intrinsics"][k] = val
+        r = run(tmp, d)
+        e = cam_errs(r, "narrow")
+        check(f"R2-13: intrinsics.{k}={val!r} -> {code}", code in e and not (code != "non_finite" and "non_finite" in e), e)
+
+    # ---- Nit 14: bool shape
+    base = tmp / "bshape"; base.mkdir()
+    d = rig(chase=False); get(d, "narrow")["resolution"] = [1, 1]
+    write(base, d)
+    (base / "state.jsonl").write_text(json.dumps({"i": 0, "t": 0.0, "cams": {"narrow": {"shape": [True, True, 3]}}}) + "\n")
+    r = V.validate_rig(base / "cameras.json", base / "state.jsonl")
+    check("R2-14: state shape [True, True] rejected vs resolution [1, 1]", "state_shape_mismatch" in errs(r), r.codes())
+    base = tmp / "fshape"; base.mkdir()
+    write(base, rig(chase=False))
+    (base / "state.jsonl").write_text(json.dumps({"i": 0, "t": 0.0, "cams": {"main": {"shape": [480.0, 640, 3]}}}) + "\n")
+    r = V.validate_rig(base / "cameras.json", base / "state.jsonl")
+    check("R2-14: state shape with float entry rejected", "state_shape_mismatch" in errs(r), r.codes())
+
+    # ---- defensive sweep: bool i, bool t handled; NUL id; huge values JSON-safe
+    base = tmp / "sweep"; base.mkdir()
+    write(base, rig(chase=False))
+    (base / "state.jsonl").write_text(json.dumps({"i": True, "t": True, "cams": {}}) + "\n")
+    r = V.validate_rig(base / "cameras.json", base / "state.jsonl")
+    check("sweep: bool t in state -> state_time_missing", "state_time_missing" in errs(r), r.codes())
+    for field_, val in (("yaw_deg", 1e308), ("pitch_deg", -1e308)):
+        d = rig(); get(d, "main")[field_] = val
+        p = cli(write(tmp, d, "sweep.json"), "--json")
+        try:
+            json.loads(p.stdout); ok = p.returncode in (0, 1)
+        except Exception:
+            ok = False
+        check(f"sweep: {field_}={val} -> CLI --json valid, no crash", ok, (p.returncode, p.stderr[-200:]))
+    d = rig(); get(d, "main")["id"] = "main\u0000x"
+    base = tmp / "nul"; (base / "raw").mkdir(parents=True); write(base, d)
+    p = cli(base / "cameras.json", "--frames-dir", base, "--json")
+    check("sweep: NUL in camera id with frames -> no crash", p.returncode in (0, 1), (p.returncode, p.stderr[-200:]))
+
+
 def test_isolation():
     src = CLI.read_text()
     tree = ast.parse(src)
@@ -633,7 +863,7 @@ def main(argv):
     with tempfile.TemporaryDirectory(prefix="cam_rig_validator_") as td:
         tmp = Path(td)
         test_convention()
-        for fn in (test_canonical, test_schema, test_symmetry, test_coverage, test_state_frames, test_cli):
+        for fn in (test_canonical, test_schema, test_symmetry, test_coverage, test_state_frames, test_cli, test_r2_regressions):
             sub = tmp / fn.__name__
             sub.mkdir()
             fn(sub)

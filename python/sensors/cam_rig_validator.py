@@ -157,7 +157,7 @@ class ValidationReport:
         return [i.code for i in self.issues if severity is None or i.severity == severity]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        return _json_safe({
             "schema": SCHEMA,
             "source": self.source,
             "ok": self.ok,
@@ -171,7 +171,18 @@ class ValidationReport:
             "state_audit": self.state_audit,
             "frames_audit": self.frames_audit,
             "tolerances": self.tolerances.to_dict(),
-        }
+        })
+
+
+def _json_safe(v: Any) -> Any:
+    """Replace non-finite floats with None so the report is always strict-JSON serialisable."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, dict):
+        return {k: _json_safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_json_safe(x) for x in v]
+    return v
 
 
 class RigIOError(Exception):
@@ -184,6 +195,15 @@ def _finite(v: Any) -> bool:
         return math.isfinite(float(v))
     except (OverflowError, ValueError):
         return False
+
+
+def _bad_number_code(v: Any) -> str:
+    """Error code for an invalid numeric field: type (bool/str/...), non_finite (NaN/Inf), else range."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return "type"
+    if not _finite(v):
+        return "non_finite"
+    return "range"
 
 
 def _is_number(v: Any) -> bool:
@@ -337,7 +357,10 @@ def _parse_camera(rep: ValidationReport, entry: Any, idx: int, tol: Tolerances) 
                         f"image-right axis points to the camera's left (side projection {side:.4f}); rolled 180?", cid)
         if abs(dot) <= tol.ortho_tol and abs(float(right[UP])) > 1e-3:
             rep.add("warning", "roll", f"camera right axis has Z component {right[UP]:.4f} (roll != 0)", cid)
-    if direction is not None and yaw is not None and pitch is not None and yaw_source == "yaw_deg" and "pitch_deg" in entry:
+    # cross-check whenever at least one of yaw_deg / pitch_deg was given; the other angle, if omitted,
+    # is the value derived from direction, so the check reduces to the provided angle(s).
+    if (direction is not None and yaw is not None and pitch is not None
+            and ("yaw_deg" in entry or "pitch_deg" in entry)):
         ed, eu = yaw_pitch_to_dir_up(yaw, pitch)
         a = _angle_between_deg(direction, np.array(ed))
         if not (a <= tol.basis_tol_deg):
@@ -348,6 +371,21 @@ def _parse_camera(rep: ValidationReport, entry: Any, idx: int, tol: Tolerances) 
                 rep.add("error", "up_mismatch", f"up is {b:.3f} deg from yaw_pitch_to_dir_up({yaw}, {pitch})", cid)
 
     intr = entry.get("intrinsics")
+    if isinstance(intr, dict):
+        for k in ("fx", "fy"):
+            v = intr.get(k)
+            if k == "fy" and fov_source == "fov_v":
+                continue  # handled below (also compared with fov_v)
+            if v is None:
+                continue
+            if not _is_number(v) or not _finite(v):
+                rep.add("error", _bad_number_code(v), f"intrinsics.{k} invalid: {v!r}", cid)
+            elif float(v) <= 0:
+                rep.add("error", "range", f"intrinsics.{k} must be > 0, got {v}", cid)
+        for k in ("cx", "cy"):
+            v = intr.get(k)
+            if v is not None and (not _is_number(v) or not _finite(v)):
+                rep.add("error", _bad_number_code(v), f"intrinsics.{k} invalid: {v!r}", cid)
     if isinstance(intr, dict) and fov is not None and h and fov_source == "fov_v":
         fy = intr.get("fy")
         if _is_number(fy) and _finite(fy) and fy > 0:
@@ -355,7 +393,7 @@ def _parse_camera(rep: ValidationReport, entry: Any, idx: int, tol: Tolerances) 
             if abs(float(fy) - exp) > tol.intrinsics_rel_tol * exp:
                 rep.add("warning", "intrinsics_fov", f"intrinsics.fy {fy} != {exp:.4f} from fov_v/height", cid)
         elif fy is not None:
-            rep.add("error", "type" if isinstance(fy, bool) or not isinstance(fy, (int, float)) else "non_finite",
+            rep.add("error", _bad_number_code(fy) if not (_is_number(fy) and _finite(fy)) else "range",
                     f"intrinsics.fy invalid: {fy!r}", cid)
 
     for k in ("near_m", "far_m"):
@@ -456,9 +494,13 @@ def check_symmetry(rep: ValidationReport, cams: list[CameraSpec]) -> None:
             "fov_diff_deg": L.fov_v - R.fov_v,
         }
         res: dict[str, Any] = {"pair": [lid, rid]}
-        res.update({k: round(v, 9) for k, v in checks.items()})
+        # overflow (e.g. pos 1e308 + 1e308 = inf) must never put inf/nan into the JSON report
+        res.update({k: (round(v, 9) if math.isfinite(v) else None) for k, v in checks.items()})
+        for k, v in checks.items():
+            if not math.isfinite(v):
+                rep.add("error", "sym_non_finite", f"{lid}/{rid}: {k} overflowed to a non-finite value", stem)
         res["resolution_match"] = (L.width, L.height) == (R.width, R.height)
-        ok = True
+        ok = all(math.isfinite(v) for v in checks.values())
         for key, code, t, unit in (
             ("lateral_mirror_m", "sym_lateral", tol.pos_tol_m, "m"),
             ("longitudinal_diff_m", "sym_longitudinal", tol.pos_tol_m, "m"),
@@ -609,6 +651,44 @@ def check_coverage(rep: ValidationReport, cams: list[CameraSpec]) -> None:
 
 
 # --------------------------------------------------------------------------- image headers
+def _npy_size(f: Any, head: bytes) -> tuple[int, int] | None:
+    """(width, height) from an NPY header; None for any malformed / truncated / invalid header."""
+    try:
+        if len(head) < 10:
+            return None
+        major = head[6]
+        if major == 1:
+            f.seek(8)
+            raw = f.read(2)
+            if len(raw) < 2:
+                return None
+            hlen = struct.unpack("<H", raw)[0]
+        elif major in (2, 3):
+            f.seek(8)
+            raw = f.read(4)
+            if len(raw) < 4:
+                return None
+            hlen = struct.unpack("<I", raw)[0]
+        else:
+            return None
+        if hlen > 1_000_000:
+            return None
+        d = ast.literal_eval(f.read(hlen).decode("latin1"))
+        if not isinstance(d, dict):
+            return None
+        shape = d.get("shape", ())
+        if not isinstance(shape, (tuple, list)) or len(shape) < 2:
+            return None
+        hgt, wid = shape[0], shape[1]
+        for v in (hgt, wid):
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                return None
+        return int(wid), int(hgt)
+    except (OSError, ValueError, SyntaxError, TypeError, AttributeError, IndexError, OverflowError,
+            struct.error, MemoryError, RecursionError):
+        return None
+
+
 def image_size(path: Path) -> tuple[int, int] | None:
     """(width, height) from PNG / JPEG / NPY headers, stdlib only. None if unrecognised."""
     with open(path, "rb") as f:
@@ -617,14 +697,7 @@ def image_size(path: Path) -> tuple[int, int] | None:
             w, h = struct.unpack(">II", head[16:24])
             return int(w), int(h)
         if head[:6] == b"\x93NUMPY":
-            major = head[6]
-            f.seek(8)
-            hlen = struct.unpack("<H" if major == 1 else "<I", f.read(2 if major == 1 else 4))[0]
-            d = ast.literal_eval(f.read(hlen).decode("latin1"))
-            shape = tuple(d.get("shape", ()))
-            if len(shape) >= 2:
-                return int(shape[1]), int(shape[0])
-            return None
+            return _npy_size(f, head)
         if head[:2] == b"\xff\xd8":
             f.seek(2)
             while True:
@@ -678,9 +751,15 @@ def _walk_numbers(v: Any, path: str, out: list[str]) -> None:
 
 
 def _find_cam_dir(frames_dir: Path, cid: str) -> Path | None:
+    """Camera frame dir under frames_dir (or frames_dir/raw); None if absent or escaping frames_dir."""
+    if not cid or "\x00" in cid:
+        return None
     for cand in (frames_dir / cid, frames_dir / "raw" / cid):
-        if cand.is_dir():
-            return cand
+        try:
+            if cand.is_dir() and _inside(frames_dir, str(cand)) is not None:
+                return cand
+        except (OSError, ValueError):
+            continue
     return None
 
 
@@ -712,72 +791,84 @@ def audit_state_and_frames(rep: ValidationReport, cams: list[CameraSpec], clip_d
         per_cam_rows: dict[str, int] = {}
         missing_files = nonfinite = nonmono_t = nonmono_i = shape_bad = escaped = 0
         drift: set[str] = set()
-        with open(state_jsonl, encoding="utf-8") as f:
-            for ln, line in enumerate(f, 1):
-                if not line.strip():
+        missing_reported = {"warning": 0, "error": 0}
+        try:
+            state_text = state_jsonl.read_bytes().decode("utf-8")
+        except UnicodeDecodeError as e:
+            rep.add("error", "state_encoding", f"state.jsonl is not valid UTF-8: {e}")
+            rep.state_audit = {**st, "encoding_error": True}
+            state_text = None
+        except OSError as e:
+            raise RigIOError(f"cannot read {state_jsonl}: {e}") from e
+        for ln, line in enumerate((state_text or "").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line, parse_constant=lambda n: float(n))
+            except ValueError:
+                row = None
+            if not isinstance(row, dict):
+                st["bad_lines"] += 1
+                rep.add("error", "state_json", f"state.jsonl line {ln}: invalid JSON or not an object")
+                continue
+            rows += 1
+            bad: list[str] = []
+            _walk_numbers(row, "", bad)
+            if bad:
+                nonfinite += 1
+                rep.add("error", "state_non_finite", f"state.jsonl line {ln}: non-finite {bad[:5]}")
+            t = row.get("t")
+            if _is_number(t) and _finite(t):
+                if prev_t is not None and not float(t) > prev_t:
+                    nonmono_t += 1
+                    rep.add("error", "state_time_not_monotonic", f"state.jsonl line {ln}: t {t} <= previous {prev_t}")
+                prev_t = float(t)
+            else:
+                rep.add("error", "state_time_missing", f"state.jsonl line {ln}: missing/invalid 't'")
+            i = row.get("i")
+            if isinstance(i, int) and not isinstance(i, bool):
+                if prev_i is not None and not i > prev_i:
+                    nonmono_i += 1
+                    rep.add("error", "state_index_not_monotonic", f"state.jsonl line {ln}: i {i} <= previous {prev_i}")
+                prev_i = i
+            cams_row = row.get("cams")
+            if not isinstance(cams_row, dict):
+                continue
+            for key, ent in cams_row.items():
+                if key.endswith("_depth") or key.endswith("_sem") or not isinstance(ent, dict):
                     continue
-                try:
-                    row = json.loads(line, parse_constant=lambda n: float(n))
-                except ValueError:
-                    row = None
-                if not isinstance(row, dict):
-                    st["bad_lines"] += 1
-                    rep.add("error", "state_json", f"state.jsonl line {ln}: invalid JSON or not an object")
+                per_cam_rows[key] = per_cam_rows.get(key, 0) + 1
+                if key not in by:
                     continue
-                rows += 1
-                bad: list[str] = []
-                _walk_numbers(row, "", bad)
-                if bad:
-                    nonfinite += 1
-                    rep.add("error", "state_non_finite", f"state.jsonl line {ln}: non-finite {bad[:5]}")
-                t = row.get("t")
-                if _is_number(t) and _finite(t):
-                    if prev_t is not None and not float(t) > prev_t:
-                        nonmono_t += 1
-                        rep.add("error", "state_time_not_monotonic", f"state.jsonl line {ln}: t {t} <= previous {prev_t}")
-                    prev_t = float(t)
-                else:
-                    rep.add("error", "state_time_missing", f"state.jsonl line {ln}: missing/invalid 't'")
-                i = row.get("i")
-                if isinstance(i, int) and not isinstance(i, bool):
-                    if prev_i is not None and not i > prev_i:
-                        nonmono_i += 1
-                        rep.add("error", "state_index_not_monotonic", f"state.jsonl line {ln}: i {i} <= previous {prev_i}")
-                    prev_i = i
-                cams_row = row.get("cams")
-                if not isinstance(cams_row, dict):
-                    continue
-                for key, ent in cams_row.items():
-                    if key.endswith("_depth") or key.endswith("_sem") or not isinstance(ent, dict):
-                        continue
-                    per_cam_rows[key] = per_cam_rows.get(key, 0) + 1
-                    if key not in by:
-                        continue
-                    c = by[key]
-                    fp = ent.get("file")
-                    if isinstance(fp, str):
-                        declared.setdefault(key, []).append(fp)
-                        p = _inside(clip_dir, fp)
-                        if p is None:
-                            escaped += 1
-                            rep.add("error", "state_file_escape", f"line {ln}: {key} file {fp!r} escapes clip dir", key)
-                        elif not p.is_file():
-                            missing_files += 1
-                            if missing_files <= 5:
-                                sev = "warning" if c.recording_only else "error"
-                                rep.add(sev, "state_file_missing", f"line {ln}: {key} file {fp} not found", key)
-                    shp = ent.get("shape")
-                    if isinstance(shp, list) and len(shp) >= 2 and [shp[0], shp[1]] != [c.height, c.width]:
-                        shape_bad += 1
-                        if shape_bad <= 5:
-                            rep.add("error", "state_shape_mismatch",
-                                    f"line {ln}: {key} shape {shp[:2]} != [H,W]=[{c.height},{c.width}]", key)
-                    for k in ("yaw_deg", "pitch_deg", "fov_v"):
-                        v = ent.get(k)
-                        if _is_number(v) and _finite(v) and abs(float(v) - getattr(c, k)) > 1e-6 and key not in drift:
-                            drift.add(key)
-                            rep.add("warning", "state_calib_drift",
-                                    f"line {ln}: {key} {k}={v} differs from cameras.json {getattr(c, k)}", key)
+                c = by[key]
+                fp = ent.get("file")
+                if isinstance(fp, str):
+                    declared.setdefault(key, []).append(fp)
+                    p = _inside(clip_dir, fp)
+                    if p is None:
+                        escaped += 1
+                        rep.add("error", "state_file_escape", f"line {ln}: {key} file {fp!r} escapes clip dir", key)
+                    elif not p.is_file():
+                        missing_files += 1
+                        sev = "warning" if c.recording_only else "error"
+                        # cap per severity, so recording-only warnings can never hide rig-camera errors
+                        if missing_reported[sev] < 5:
+                            missing_reported[sev] += 1
+                            rep.add(sev, "state_file_missing", f"line {ln}: {key} file {fp} not found", key)
+                shp = ent.get("shape")
+                if isinstance(shp, list) and len(shp) >= 2 and (
+                        any(isinstance(x, bool) or not isinstance(x, int) for x in shp[:2])
+                        or [shp[0], shp[1]] != [c.height, c.width]):
+                    shape_bad += 1
+                    if shape_bad <= 5:
+                        rep.add("error", "state_shape_mismatch",
+                                f"line {ln}: {key} shape {shp[:2]} != [H,W]=[{c.height},{c.width}]", key)
+                for k in ("yaw_deg", "pitch_deg", "fov_v"):
+                    v = ent.get(k)
+                    if _is_number(v) and _finite(v) and abs(float(v) - getattr(c, k)) > 1e-6 and key not in drift:
+                        drift.add(key)
+                        rep.add("warning", "state_calib_drift",
+                                f"line {ln}: {key} {k}={v} differs from cameras.json {getattr(c, k)}", key)
         st.update({"rows": rows, "non_finite_rows": nonfinite, "non_monotonic_t": nonmono_t,
                    "non_monotonic_i": nonmono_i, "rows_per_camera": per_cam_rows,
                    "declared_files_missing": missing_files, "declared_files_escaping": escaped,

@@ -26,8 +26,7 @@ def check_default_path_parity() -> None:
     torch.manual_seed(0)
     left = SceneNet(cams=("main",))
     torch.manual_seed(0)
-    right = SceneNet(cams=("main",), **scene_net_kwargs("small"))
-    assert scene_net_kwargs("small") == {}
+    right = SceneNet(cams=("main",))
     assert left.preset == "small"
     assert left.gru_hidden == 512
     assert not hasattr(left, "pause_arch")
@@ -38,6 +37,9 @@ def check_default_path_parity() -> None:
         assert torch.equal(left_sd[key], right_sd[key]), key
     full = SceneNet()
     assert sum(p.numel() for p in full.parameters()) == architecture_parameter_count()
+    scaled_small = SceneNet(cams=("main",), **scene_net_kwargs("small"))
+    assert scaled_small.preset == "small"
+    assert scaled_small.gru_hidden == 1280
 
 
 
@@ -53,7 +55,7 @@ def check_ckpt_meta_matrix() -> None:
 
     preset_only = build_net({"preset": "tiny", "cams": ["main"], "scale": 1.0, "backbone": "scratch"})
     assert preset_only.preset == "tiny"
-    assert preset_only.gru_hidden == 256
+    assert preset_only.gru_hidden == 512
     assert not bool(preset_only.route_cond)
     assert str(preset_only.pause_arch).endswith(":preset=tiny")
     assert ":route_cond=" not in str(preset_only.pause_arch)
@@ -70,7 +72,7 @@ def check_ckpt_meta_matrix() -> None:
         {"preset": "tiny", "cams": ["main"], "scale": 1.0, "backbone": "scratch", "route_cond": True}
     )
     assert both.preset == "tiny"
-    assert both.gru_hidden == 256
+    assert both.gru_hidden == 512
     assert bool(both.route_cond)
     assert hasattr(both, "route_proj")
     assert ":route_cond=" in str(both.pause_arch)
@@ -81,7 +83,7 @@ def check_preset_roundtrip_and_mismatch(tmp: Path) -> None:
     torch.manual_seed(1)
     tiny = SceneNet(cams=("main",), **scene_net_kwargs("tiny"))
     assert tiny.preset == "tiny"
-    assert tiny.gru_hidden == 256
+    assert tiny.gru_hidden == 512
     assert str(tiny.pause_arch).endswith(":preset=tiny")
     meta = {"preset": "tiny", "cams": ["main"], "scale": 1.0, "backbone": "scratch"}
     rebuilt = build_net(meta)

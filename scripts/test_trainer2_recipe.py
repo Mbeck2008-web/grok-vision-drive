@@ -291,7 +291,8 @@ def check_student_export_fits_deploy() -> None:
 
     assert PRESETS["tiny"].est_vram_gb <= 4.0
     assert PRESETS["small"].est_vram_gb <= 4.0
-    assert PRESETS["medium"].est_vram_gb > 4.0
+    assert PRESETS["xl"].est_vram_gb <= 4.0
+    assert PRESETS["big_boy"].est_vram_gb > 4.0
     assert rec.DEPLOY_PRESETS == frozenset({"tiny", "small"})
     assert rec.live_vram_fits(4.0) is True
     assert rec.live_vram_fits(4.0001) is False
@@ -992,11 +993,11 @@ def check_more_pins() -> None:
     assert rec.default_heads_exist()["3"] is False and rec.default_heads_exist()["4"] is False
     # the preset-known and VRAM guards are independent of the deploy-size list (defence in depth)
     from python.train.model_size import PRESETS
-    assert float(PRESETS["medium"].est_vram_gb) > rec.LIVE_INFER_VRAM_GB
+    assert float(PRESETS["big_boy"].est_vram_gb) > rec.LIVE_INFER_VRAM_GB
     saved = rec.DEPLOY_PRESETS
-    rec.DEPLOY_PRESETS = frozenset(saved | {"medium", "no_such_preset"})
+    rec.DEPLOY_PRESETS = frozenset(saved | {"big_boy", "no_such_preset"})
     try:
-        for name, word in (("medium", "GB"), ("no_such_preset", "unknown")):
+        for name, word in (("big_boy", "GB"), ("no_such_preset", "unknown")):
             try:
                 rec.student_export_fits_deploy(preset=name, student_param_count=1, exported_param_count=1)
             except rec.RecipeRefused as exc:

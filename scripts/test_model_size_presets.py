@@ -1,13 +1,13 @@
 # gvd-ci: requires torch
-"""Stress-test SceneNet model-size presets, custom test sizes, head toggles,
-VRAM budget guards, ONNX canvas metadata, and checkpoint preset roundtrips.
+"""Stress-test SceneNet model-size presets (micro..xl + offline big_boy),
+custom test sizes, head toggles, VRAM budget guards, ONNX canvas metadata,
+and checkpoint preset roundtrips.
 
 Standalone script (no pytest required).
 """
 
 from __future__ import annotations
 
-import json
 import math
 import sys
 import tempfile
@@ -23,9 +23,11 @@ import torch  # noqa: E402
 from python.data.strip_writer import STRIP_ORDER  # noqa: E402
 from python.train.epoch_ckpt import build_net, load_into_net, write_epoch_ckpt  # noqa: E402
 from python.train.model_size import (  # noqa: E402
+    LIVE_PRESET_ORDER,
     PRESETS,
     PRESET_ORDER,
     GpuFacts,
+    PresetBudgetError,
     PresetMismatch,
     checkpoint_preset,
     checkpoint_scene_net_kwargs,
@@ -33,6 +35,7 @@ from python.train.model_size import (  # noqa: E402
     refuse_preset_mismatch,
     scene_net_kwargs,
     select_model,
+    step_down_for_pressure,
     vram_cost,
 )
 from python.train.route_cond import ROUTE_COND_DIM  # noqa: E402
@@ -49,11 +52,64 @@ def _weights(net: SceneNet) -> dict[str, np.ndarray]:
     return {k: v.detach().cpu().numpy() for k, v in net.state_dict().items()}
 
 
+def check_meta_param_ladder_and_fp32_math() -> None:
+    """Verify exact param counts & FP32 weight MB on meta device for micro..xl + big_boy (0 real RAM)."""
+    assert PRESET_ORDER == ("micro", "tiny", "small", "medium", "large", "xl", "big_boy")
+    assert LIVE_PRESET_ORDER == ("tiny", "small", "medium", "large", "xl")
+
+    # Target param bands (1-cam SceneNet): micro < 0.5M, tiny 1-2M, small 8-10M,
+    # medium 20-25M, large 45-55M, xl 90-110M, big_boy 950M-1.05B.
+    bands_1cam = {
+        "micro": (100_000, 500_000),
+        "tiny": (1_000_000, 2_000_000),
+        "small": (8_000_000, 10_000_000),
+        "medium": (20_000_000, 25_000_000),
+        "large": (45_000_000, 55_000_000),
+        "xl": (90_000_000, 110_000_000),
+        "big_boy": (950_000_000, 1_050_000_000),
+    }
+
+    counts_1cam: list[int] = []
+    counts_8cam: list[int] = []
+    vram_ests: list[float] = []
+    for name in PRESET_ORDER:
+        p = PRESETS[name]
+        with torch.device("meta"):
+            net1 = SceneNet(cams=("main",), **scene_net_kwargs(name))
+            net8 = SceneNet(cams=None, **scene_net_kwargs(name))
+        n1 = sum(x.numel() for x in net1.parameters())
+        n8 = sum(x.numel() for x in net8.parameters())
+        fp32_mb_1 = n1 * 4 / (1024 ** 2)
+        lo, hi = bands_1cam[name]
+        assert lo <= n1 <= hi, f"{name}: 1-cam params {n1:,} outside [{lo:,}, {hi:,}]"
+        assert n8 > n1, f"{name}: expected 8-cam params ({n8:,}) > 1-cam ({n1:,})"
+        assert p.est_vram_gb * 1024.0 > fp32_mb_1, f"{name}: est_vram_gb must exceed raw FP32 weights"
+        counts_1cam.append(n1)
+        counts_8cam.append(n8)
+        vram_ests.append(p.est_vram_gb)
+
+        if name == "big_boy":
+            assert p.offline_only is True
+            assert p.est_vram_gb > 4.0
+            assert 950_000_000 <= n8 <= 1_050_000_000
+            assert str(net1.pause_arch).endswith(":preset=big_boy")
+        else:
+            assert p.offline_only is False
+            assert p.est_vram_gb <= 4.0, f"{name}: live preset est_vram_gb {p.est_vram_gb} > 4.0"
+
+    for left, right in zip(counts_1cam, counts_1cam[1:]):
+        assert left < right, f"expected strictly monotonic 1-cam params, got {counts_1cam}"
+    for left, right in zip(counts_8cam, counts_8cam[1:]):
+        assert left < right, f"expected strictly monotonic 8-cam params, got {counts_8cam}"
+    for left, right in zip(vram_ests, vram_ests[1:]):
+        assert left < right, f"expected strictly monotonic est_vram_gb, got {vram_ests}"
+
+
 def check_all_presets_and_custom_small_sizes() -> None:
-    """All 5 presets + tiny custom sizes run forward / batch / window cleanly."""
+    """Real forward / batch / window on micro/tiny/small + tiny custom sizes; default parity."""
     torch.set_num_threads(1)
     param_counts: list[int] = []
-    for preset in PRESET_ORDER:
+    for preset in ("micro", "tiny", "small"):
         net = SceneNet(cams=("main",), scale=0.5, **scene_net_kwargs(preset)).eval()
         param_counts.append(sum(p.numel() for p in net.parameters()))
         h, w = net.canvas_h, net.canvas_w
@@ -73,23 +129,23 @@ def check_all_presets_and_custom_small_sizes() -> None:
             assert st_w.h.shape == (1, 1, net.gru_hidden)
             assert pred_w.lane_gt.shape[0] == 2 and torch.isfinite(pred_w.lane_gt).all()
 
-    # Parameter counts must strictly increase from tiny -> xl.
     for left, right in zip(param_counts, param_counts[1:]):
-        assert left < right, f"expected monotonic preset params, got {param_counts}"
+        assert left < right, f"expected monotonic params across micro/tiny/small, got {param_counts}"
 
     # Extreme small custom test sizes (1-stage and 4-stage micro).
     for stem_ch, gru_h in (((8,), 32), ((8, 16, 32, 32), 64)):
-        micro = SceneNet(cams=("main",), scale=0.25, stem_channels=stem_ch, gru_hidden=gru_h).eval()
-        assert hasattr(micro, "pause_arch") and f":gru={gru_h}" in micro.pause_arch
-        strip = np.zeros((micro.canvas_h, micro.canvas_w, 3), dtype=np.uint8)
+        custom = SceneNet(cams=("main",), scale=0.25, stem_channels=stem_ch, gru_hidden=gru_h).eval()
+        assert hasattr(custom, "pause_arch") and f":gru={gru_h}" in custom.pause_arch
+        strip = np.zeros((custom.canvas_h, custom.canvas_w, 3), dtype=np.uint8)
         with torch.inference_mode():
-            pred, st = micro.forward(strip, 0.1, micro.initial_state())
+            pred, st = custom.forward(strip, 0.1, custom.initial_state())
             assert st.h.shape == (1, 1, gru_h)
             assert torch.isfinite(pred.lane_gt).all()
 
-    # Default small must still have NO pause_arch attribute (parity gate).
+    # Default bare SceneNet() must still have NO pause_arch attribute (parity gate).
     default_net = SceneNet(cams=("main",))
     assert not hasattr(default_net, "pause_arch")
+    assert default_net.gru_hidden == 512
 
 
 def check_invalid_stem_and_gru_rejected() -> None:
@@ -114,10 +170,10 @@ def check_invalid_stem_and_gru_rejected() -> None:
 
 
 def check_all_heads_and_ckpt_runtime_roundtrip() -> None:
-    """All opt-in heads together work across presets and roundtrip through epoch_ckpt + runtime."""
+    """All opt-in heads together work across micro/tiny/small and roundtrip through epoch_ckpt + runtime."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        for preset in ("tiny", "small", "medium"):
+        for preset in ("micro", "tiny", "small"):
             net = SceneNet(
                 cams=("main", "wide"),
                 scale=0.5,
@@ -157,21 +213,53 @@ def check_all_heads_and_ckpt_runtime_roundtrip() -> None:
 
 
 def check_checkpoint_preset_arch_fallback_and_conflict() -> None:
-    """checkpoint_preset reads :preset=<name> from meta['arch'] and rejects conflicts."""
+    """checkpoint_preset reads :preset=<name> (including micro and big_boy) and rejects conflicts."""
     assert checkpoint_preset({"arch": "groupnorm-stem:main:preset=tiny"}) == "tiny"
+    assert checkpoint_preset({"arch": "groupnorm-stem:main:preset=micro"}) == "micro"
+    assert checkpoint_preset({"arch": "groupnorm-stem:main:preset=big_boy"}) == "big_boy"
+    assert checkpoint_preset({"preset": "", "arch": "groupnorm-stem:main:preset=big_boy"}) == "big_boy"
+    assert checkpoint_preset({"preset": "big_boy", "arch": "groupnorm-stem:main:preset=big_boy"}) == "big_boy"
     assert checkpoint_preset({"preset": "", "arch": "groupnorm-stem:main:preset=tiny"}) == "tiny"
     assert checkpoint_preset({"preset": "tiny", "arch": "groupnorm-stem:main:preset=tiny"}) == "tiny"
     assert checkpoint_preset({"arch": "groupnorm-stem:main"}) == "small"
     assert checkpoint_preset(None) == "small"
 
+    # Legacy bare small (no preset or stem/gru tag) vs explicit scaled small.
+    assert checkpoint_scene_net_kwargs(None) == {}
+    assert checkpoint_scene_net_kwargs({"cams": ["main"], "scale": 1.0}) == {}
+    assert checkpoint_scene_net_kwargs({"preset": "small", "arch": "groupnorm-stem:2195486:cams=main"}) == {}
+    assert checkpoint_scene_net_kwargs({"preset": "small"}) == scene_net_kwargs("small")
+    assert checkpoint_scene_net_kwargs({"preset": "small", "arch": "groupnorm-stem:2195486:cams=main:preset=small"}) == scene_net_kwargs("small")
+    assert checkpoint_scene_net_kwargs({"preset": "tiny", "arch": "groupnorm-stem:2195486:cams=main"}) == scene_net_kwargs("tiny")
+    assert checkpoint_scene_net_kwargs({"preset": "small", "arch": "groupnorm-stem:2195486:cams=main:stem=8x16"}) == {
+        "preset": "small",
+        "stem_channels": (8, 16),
+        "gru_hidden": 1280,
+    }
+    assert checkpoint_scene_net_kwargs({"preset": "small", "arch": "groupnorm-stem:2195486:cams=main:gru=256"}) == {
+        "preset": "small",
+        "stem_channels": (96, 192, 384, 384),
+        "gru_hidden": 256,
+    }
+    assert checkpoint_scene_net_kwargs({"arch": "groupnorm-stem:main:preset=big_boy"}) == scene_net_kwargs("big_boy")
+
+    # Meta-device build_net for big_boy (verifies arch-tag rebuild without allocating 4 GB on CPU).
+    with torch.device("meta"):
+        bb = build_net({"cams": ["main"], "scale": 1.0, "arch": "groupnorm-stem:main:preset=big_boy"})
+    assert bb.preset == "big_boy" and bb.gru_hidden == 15616
+
     for bad_meta in (
         {"preset": "small", "arch": "groupnorm-stem:main:preset=tiny"},
         {"preset": "medium", "arch": "groupnorm-stem:main:preset=large"},
+        {"preset": "xl", "arch": "groupnorm-stem:main:preset=big_boy"},
         {"arch": "groupnorm-stem:main:preset=mega"},
         {"arch": "groupnorm-stem:main:preset="},
         {"arch": "groupnorm-stem:main:preset=TINY"},
+        {"arch": "groupnorm-stem:main:preset=BIG_BOY"},
+        {"arch": "groupnorm-stem:main:preset=big_boy!"},
         {"arch": "groupnorm-stem:main:preset=tiny."},
         {"arch": "groupnorm-stem:main:preset=tiny:preset=large"},
+        {"arch": "groupnorm-stem:main:preset=big_boy:preset=big_boy"},
         {"preset": "tiny", "arch": "groupnorm-stem:main:preset="},
         {"preset": "mega"},
     ):
@@ -181,14 +269,14 @@ def check_checkpoint_preset_arch_fallback_and_conflict() -> None:
         except PresetMismatch:
             pass
 
-    # M-A / m-B / M31 / M32: custom stem/gru tags work for small AND non-small presets,
-    # stem-only, gru-only, and stem+gru, and round-trip cleanly through write_epoch_ckpt/build_net/load_into_net.
+    # M-A / m-B / M31 / M32: custom stem/gru tags work for small AND non-small presets.
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         custom_cases = [
             ("small_both", dict(stem_channels=(8,), gru_hidden=32), "small"),
             ("small_stem_only", dict(stem_channels=(8, 16)), "small"),
             ("small_gru_only", dict(gru_hidden=256), "small"),
+            ("micro_custom", dict(preset="micro", stem_channels=(8,), gru_hidden=32), "micro"),
             ("tiny_custom", dict(preset="tiny", stem_channels=(8,), gru_hidden=32), "tiny"),
             ("medium_gru_only", dict(preset="medium", gru_hidden=256), "medium"),
             ("xl_custom", dict(preset="xl", stem_channels=(8, 16), gru_hidden=64), "xl"),
@@ -231,11 +319,11 @@ def check_checkpoint_preset_arch_fallback_and_conflict() -> None:
         except PresetMismatch:
             pass
 
-    # build_net must rebuild a tiny net when only arch carries :preset=tiny.
-    tiny = SceneNet(cams=("main",), scale=0.5, **scene_net_kwargs("tiny")).eval()
-    rebuilt = build_net({"cams": ["main"], "scale": 0.5, "arch": tiny.pause_arch}, _weights(tiny))
-    assert rebuilt.preset == "tiny" and rebuilt.gru_hidden == 256
-    load_into_net(rebuilt, _weights(tiny))
+    # build_net must rebuild a micro net when only arch carries :preset=micro.
+    micro = SceneNet(cams=("main",), scale=0.5, **scene_net_kwargs("micro")).eval()
+    rebuilt = build_net({"cams": ["main"], "scale": 0.5, "arch": micro.pause_arch}, _weights(micro))
+    assert rebuilt.preset == "micro" and rebuilt.gru_hidden == 128
+    load_into_net(rebuilt, _weights(micro))
 
     # refuse_preset_mismatch also catches arch-only preset mismatch.
     try:
@@ -249,16 +337,14 @@ def check_export_scene_onnx_stamps_scaled_canvas_h() -> None:
     """export_scene_onnx stamps net.canvas_h (not hardcoded CANVAS_H) when scale < 1.0."""
     captured: dict[str, str] = {}
     with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "tiny_half.onnx"
-        net = SceneNet(cams=("main",), scale=0.5, **scene_net_kwargs("tiny")).eval()
+        out = Path(tmp) / "micro_half.onnx"
+        net = SceneNet(cams=("main",), scale=0.5, **scene_net_kwargs("micro")).eval()
         assert net.canvas_h == CANVAS_H // 2
 
         def _fake_trace(_model, args, path_str):
-            # Verify traced input tensor matches net.canvas_h x net.canvas_w.
             assert tuple(args[0].shape) == (1, 3, net.canvas_h, net.canvas_w)
             Path(path_str).write_bytes(b"stub")
 
-        # Monkey-patch stamp_onnx_metadata to capture the stamped properties dict.
         import python.train.cam_strip as cam_strip
 
         orig_stamp = cam_strip.stamp_onnx_metadata
@@ -275,13 +361,52 @@ def check_export_scene_onnx_stamps_scaled_canvas_h() -> None:
     assert int(captured["gvd_canvas_w"]) == net.canvas_w
 
 
+def check_big_boy_live_guard_and_step_down() -> None:
+    """big_boy is strictly refused by the 4 GB GTX 1080 Ti live budget guard and never picked by auto."""
+    gtx1080ti = GpuFacts(name="NVIDIA GeForce GTX 1080 Ti", vram_gb=11.0, capability=(6, 1), ram_gb=32.0, cpu_count=16)
+    h100 = GpuFacts(name="NVIDIA H100 80GB", vram_gb=80.0, capability=(9, 0), ram_gb=256.0, cpu_count=64)
+
+    # 1. Live mode (default allow_offline=False) strictly refuses big_boy on GTX 1080 Ti AND on H100.
+    for card in (gtx1080ti, h100):
+        try:
+            select_model("big_boy", card)
+            raise AssertionError(f"expected PresetBudgetError for big_boy on {card.name}")
+        except PresetBudgetError as exc:
+            msg = str(exc)
+            assert isinstance(exc, ValueError)
+            assert "big_boy" in msg and "offline" in msg.lower(), msg
+
+    # 2. Even with allow_offline=True, GTX 1080 Ti (4 GB cap) still refuses big_boy (~12 GB > 4 GB).
+    try:
+        select_model("big_boy", gtx1080ti, allow_offline=True)
+        raise AssertionError("expected PresetBudgetError for big_boy on GTX 1080 Ti even with allow_offline=True")
+    except PresetBudgetError as exc:
+        assert "big_boy" in str(exc) and "4.00 GB" in str(exc), str(exc)
+
+    # 3. With allow_offline=True and sufficient budget on a big GPU, big_boy succeeds.
+    ok_bb = select_model("big_boy", h100, allow_offline=True, vram_budget_gb=16.0)
+    assert ok_bb.preset == "big_boy" and ok_bb.est_vram_gb == 12.0
+
+    # 4. auto NEVER picks big_boy (even on 80 GB GPU with allow_offline=True) and NEVER picks micro on CPU.
+    auto_h100 = select_model("auto", h100, allow_offline=True, vram_budget_gb=64.0)
+    assert auto_h100.preset == "xl", auto_h100
+    auto_cpu = select_model("auto", GpuFacts())
+    assert auto_cpu.preset == "tiny", auto_cpu
+
+    # 5. step_down_for_pressure handles micro (floor) and big_boy (-> xl) cleanly.
+    nxt, stepped, why = step_down_for_pressure("micro", free_vram_gb=0.1)
+    assert nxt == "micro" and not stepped and "micro" in why
+    nxt, stepped, why = step_down_for_pressure("big_boy", free_vram_gb=0.1)
+    assert nxt == "xl" and stepped and "free VRAM" in why
+
+
 def check_model_size_vram_cap_and_input_guards() -> None:
     """GTX 1080 Ti stays <= 4 GB vision cap; invalid long_side / non-finite budgets are rejected."""
     gtx1080ti = GpuFacts(name="NVIDIA GeForce GTX 1080 Ti", vram_gb=11.0, capability=(6, 1), ram_gb=32.0, cpu_count=16)
     plan = select_model("auto", gtx1080ti)
     assert plan.vision_budget_gb <= 4.0 + 1e-6
     assert plan.est_vram_gb <= plan.vision_budget_gb + 1e-6
-    assert plan.preset in ("tiny", "small")
+    assert plan.preset in LIVE_PRESET_ORDER
 
     # Negative / zero / non-int (float, bool) long_side must raise ValueError everywhere.
     for bad_side in (0, -1, -640, 0.5, 640.0, True, False):
@@ -344,11 +469,13 @@ def check_model_size_vram_cap_and_input_guards() -> None:
 
 def main() -> int:
     checks = [
+        check_meta_param_ladder_and_fp32_math,
         check_all_presets_and_custom_small_sizes,
         check_invalid_stem_and_gru_rejected,
         check_all_heads_and_ckpt_runtime_roundtrip,
         check_checkpoint_preset_arch_fallback_and_conflict,
         check_export_scene_onnx_stamps_scaled_canvas_h,
+        check_big_boy_live_guard_and_step_down,
         check_model_size_vram_cap_and_input_guards,
     ]
     for fn in checks:

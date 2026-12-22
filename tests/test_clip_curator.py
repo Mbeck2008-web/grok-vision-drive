@@ -992,6 +992,26 @@ def test_r3_mutants_grade_cap_dedup_content_collect_duration_dist_none() -> None
         s = score_clip_dir(c)
         assert s.stopped_car_present is False and s.stopped_car_frames == 0
 
+
+def test_r4_huge_int_arguments_raise_value_error() -> None:
+    """Kills R3_09: huge ints passed as weights/budget/diversity must raise ValueError, not OverflowError."""
+    huge = 10**400
+    cases = {
+        "ScoringWeights": lambda: ScoringWeights(huge, 1, 1, 1, 1),
+        "ScoringWeights_negative": lambda: ScoringWeights(-(10**400), 1, 1, 1, 1),
+        "budget_gb": lambda: plan_box_cache_rotation([], budget_gb=huge),
+        "diversity_weight": lambda: plan_box_cache_rotation([], budget_gb=1, diversity_weight=huge),
+    }
+    for name, fn in cases.items():
+        try:
+            fn()
+        except ValueError as exc:
+            assert type(exc) is ValueError, f"{name}: expected ValueError, got {type(exc).__name__}"
+        except Exception as exc:  # noqa: BLE001
+            raise AssertionError(f"{name}: expected ValueError, got {type(exc).__name__}: {exc}") from exc
+        else:
+            raise AssertionError(f"{name}: expected ValueError, nothing raised")
+
 def main() -> int:
     tests = [
         test_cam_completeness_and_layout,
@@ -1016,6 +1036,7 @@ def main() -> int:
         test_r3_huge_json_integers_are_skipped_not_crashing,
         test_r3_deeply_nested_json_is_malformed_not_recursion_error,
         test_r3_mutants_grade_cap_dedup_content_collect_duration_dist_none,
+        test_r4_huge_int_arguments_raise_value_error,
     ]
     for fn in tests:
         fn()

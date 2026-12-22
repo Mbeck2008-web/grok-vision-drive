@@ -387,11 +387,15 @@ def check_big_boy_live_guard_and_step_down() -> None:
     ok_bb = select_model("big_boy", h100, allow_offline=True, vram_budget_gb=16.0)
     assert ok_bb.preset == "big_boy" and ok_bb.est_vram_gb == 12.0
 
-    # 4. auto NEVER picks big_boy (even on 80 GB GPU with allow_offline=True) and NEVER picks micro on CPU.
+    # 4. auto NEVER picks big_boy (even on 80 GB GPU with allow_offline=True) and NEVER picks micro
+    # even on tight budgets where micro (0.4 GB) would fit while tiny (0.8 GB) does not (kills M17).
     auto_h100 = select_model("auto", h100, allow_offline=True, vram_budget_gb=64.0)
     assert auto_h100.preset == "xl", auto_h100
     auto_cpu = select_model("auto", GpuFacts())
     assert auto_cpu.preset == "tiny", auto_cpu
+    for tight_gb in (0.5, 0.6):
+        auto_tight = select_model("auto", gtx1080ti, vram_budget_gb=tight_gb)
+        assert auto_tight.preset == "tiny", f"budget {tight_gb} GB picked {auto_tight.preset!r}, want 'tiny'"
 
     # 5. step_down_for_pressure handles micro (floor) and big_boy (-> xl) cleanly.
     nxt, stepped, why = step_down_for_pressure("micro", free_vram_gb=0.1)
@@ -467,6 +471,91 @@ def check_model_size_vram_cap_and_input_guards() -> None:
     assert plan_nan_probe.vision_budget_gb <= 4.0 + 1e-6
 
 
+def check_live_runtime_refuses_big_boy_ckpt_and_cli() -> None:
+    """Live SceneCkptRuntime and run_vision refuse big_boy before any weight allocation."""
+    import json
+    from unittest import mock
+    import numpy as np
+    import python.run_vision as run_vision
+    import python.train.epoch_ckpt as epoch_ckpt
+    import python.train.model_size as model_size_mod
+    import python.train.scene_ckpt_runtime as scr_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt_explicit = Path(tmp) / "fake_big_boy.npz"
+        meta_explicit = {
+            "format": "gvd-epoch-ckpt-1",
+            "preset": "big_boy",
+            "arch": "groupnorm-stem:main:preset=big_boy:stem=1024x2048x4096x4096:gru=15616",
+            "cams": ["main"],
+            "weight_names": [],
+        }
+        np.savez(ckpt_explicit, meta=np.array(json.dumps(meta_explicit)))
+
+        ckpt_arch_only = Path(tmp) / "fake_big_boy_arch.npz"
+        meta_arch_only = {
+            "format": "gvd-epoch-ckpt-1",
+            "arch": "groupnorm-stem:main:preset=big_boy",
+            "cams": ["main"],
+            "weight_names": [],
+        }
+        np.savez(ckpt_arch_only, meta=np.array(json.dumps(meta_arch_only)))
+
+        built: list[dict] = []
+
+        def _forbid_build_net(m, _w):
+            built.append(m)
+            raise AssertionError("build_net must never be called for an offline_only checkpoint")
+
+        # 1. SceneCkptRuntime refuses offline_only checkpoints for every requested_preset value before build_net.
+        with mock.patch.object(epoch_ckpt, "build_net", side_effect=_forbid_build_net):
+            for ckpt_path in (ckpt_explicit, ckpt_arch_only):
+                for req in (None, "", "auto", "small", "big_boy"):
+                    try:
+                        SceneCkptRuntime(ckpt_path, requested_preset=req)
+                        raise AssertionError(f"expected PresetBudgetError for {ckpt_path.name} req={req!r}")
+                    except PresetBudgetError as exc:
+                        assert "big_boy" in str(exc) and "offline" in str(exc).lower(), str(exc)
+        assert built == [], f"build_net was called: {built}"
+
+        # 2. run_vision --model-size big_boy exits rc=2 immediately on PresetBudgetError, never entering SceneCkptRuntime.
+        scr_calls: list[tuple] = []
+
+        def _record_scr(*args, **kwargs):
+            scr_calls.append((args, kwargs))
+            raise AssertionError("SceneCkptRuntime must not be reached when --model-size big_boy is refused")
+
+        with (
+            mock.patch.object(sys, "argv", ["run_vision.py", "--model-size", "big_boy", "--scene-ckpt", str(ckpt_explicit)]),
+            mock.patch.object(scr_mod, "SceneCkptRuntime", side_effect=_record_scr),
+        ):
+            try:
+                run_vision.main()
+                raise AssertionError("expected SystemExit(2) for --model-size big_boy")
+            except SystemExit as exc:
+                assert exc.code == 2, f"expected rc=2, got {exc.code!r}"
+        assert scr_calls == [], f"SceneCkptRuntime was called: {scr_calls}"
+
+        # 3. If plan_from_namespace hits a non-budget error ("staying on small"), run_vision pins "small" (never None).
+        pinned_seen: list[object] = []
+
+        def _capture_pin(_path, requested_preset=None):
+            pinned_seen.append(requested_preset)
+            raise ValueError("stop_after_pin_check")
+
+        with (
+            mock.patch.object(sys, "argv", ["run_vision.py", "--scene-ckpt", str(ckpt_explicit)]),
+            mock.patch.object(model_size_mod, "plan_from_namespace", side_effect=RuntimeError("probe boom")),
+            mock.patch.object(scr_mod, "SceneCkptRuntime", side_effect=_capture_pin),
+        ):
+            try:
+                run_vision.main()
+                raise AssertionError("expected SystemExit(2)")
+            except SystemExit as exc:
+                assert exc.code == 2, f"expected rc=2, got {exc.code!r}"
+        assert pinned_seen == ["small"], f"expected pinned=['small'], got {pinned_seen!r}"
+
+
 def main() -> int:
     checks = [
         check_meta_param_ladder_and_fp32_math,
@@ -477,6 +566,7 @@ def main() -> int:
         check_export_scene_onnx_stamps_scaled_canvas_h,
         check_big_boy_live_guard_and_step_down,
         check_model_size_vram_cap_and_input_guards,
+        check_live_runtime_refuses_big_boy_ckpt_and_cli,
     ]
     for fn in checks:
         fn()

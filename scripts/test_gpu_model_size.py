@@ -62,10 +62,14 @@ def check_default_stays_small() -> None:
 
 def check_game_reserve_knob() -> None:
     card = _gpu("GeForce GTX 1080 Ti", 11, 6, 1)
-    held = select_model("auto", card, game_reserve_gb=9.5)
-    assert held.reserve_source == "flag"
-    assert held.game_reserve_gb == 9.5
-    assert held.preset == "tiny", held
+    held_small = select_model("auto", card, game_reserve_gb=9.5)
+    assert held_small.reserve_source == "flag"
+    assert held_small.game_reserve_gb == 9.5
+    assert held_small.preset == "small", held_small
+    held_tiny = select_model("auto", card, game_reserve_gb=10.0)
+    assert held_tiny.reserve_source == "flag"
+    assert held_tiny.game_reserve_gb == 10.0
+    assert held_tiny.preset == "tiny", held_tiny
     measured = select_model("auto", _gpu("GeForce RTX 3090", 24, 8, 6), measured_beamng_vram_gb=20)
     assert measured.reserve_source == "measured"
     assert measured.preset == "xl", measured
@@ -307,3 +311,7 @@ def main() -> None:
     check_drive_loop_never_calls_vram_probe()
     check_run_vision_loop_has_no_sync_probe()
     print("test_gpu_model_size: ok")
+
+
+if __name__ == "__main__":
+    main()

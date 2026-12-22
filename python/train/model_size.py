@@ -1,9 +1,10 @@
 """GPU-aware SceneNet sizes.
 
-``small`` is today's net: the stem widths and the GRU width stay the module
-constants, and ``scene_net_kwargs("small")`` is empty. ``auto`` picks the
-largest preset whose frame time fits the latency budget. VRAM, system RAM,
-and CPU threads are a sanity check after that, with BeamNG reserved first.
+``small`` is the default scaled FP32 preset (stem (96, 192, 384, 384), GRU 1280);
+bare ``SceneNet()`` stays the legacy 512-GRU net for untagged checkpoints.
+``auto`` picks the largest live preset whose frame time fits the latency budget.
+VRAM, system RAM, and CPU threads are a sanity check after that, with BeamNG
+reserved first. ``big_boy`` (~1B params) is offline/big-GPU only.
 
 Per-frame times are estimates unless a startup micro-benchmark is cached for
 this GPU and driver. A measured BeamNG VRAM reading wins over the per-tier
@@ -47,7 +48,7 @@ LIVE_LONG_SIDE = 640
 
 @dataclass(frozen=True)
 class Preset:
-    """One architecture. ``stem`` / ``gru`` of None means today's constants."""
+    """One architecture. ``stem`` / ``gru`` of None means legacy ``SceneNet()`` defaults."""
 
     name: str
     stem: tuple[int, ...] | None
@@ -107,7 +108,7 @@ class SizePlan:
 
     @property
     def net_kwargs(self) -> dict:
-        """Keyword args for ``SceneNet``. Empty for ``small``."""
+        """Keyword args for ``SceneNet`` for the chosen preset."""
         return scene_net_kwargs(self.preset)
 
     @property
@@ -1040,12 +1041,12 @@ def _nvidia_smi_facts() -> tuple[str, float, float | None] | None:
 
 
 def add_model_size_args(parser: argparse.ArgumentParser) -> None:
-    """Shared flags. The default size is ``small`` so today's net stays today's net."""
+    """Shared flags. The default size is ``small`` (scaled FP32 preset)."""
     parser.add_argument(
         "--model-size",
         default="small",
         choices=["auto", *PRESET_ORDER],
-        help="SceneNet preset. small is today's net. auto picks the largest preset inside the latency budget, then checks VRAM.",
+        help="SceneNet preset (default small; big_boy is offline-only). auto picks the largest live preset inside the latency budget, then checks VRAM.",
     )
     parser.add_argument(
         "--vram-budget-gb",
@@ -1199,7 +1200,7 @@ def lookup_benchmark(facts: GpuFacts) -> dict[str, float] | None:
 
 
 def _sizing_requested(ns: argparse.Namespace) -> bool:
-    """True when this process asked for something other than today's net."""
+    """True when this process asked for non-default sizing flags."""
     if str(getattr(ns, "model_size", "small") or "small") != "small":
         return True
     if str(getattr(ns, "precision", "auto") or "auto") != "auto":

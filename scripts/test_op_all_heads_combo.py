@@ -22,8 +22,10 @@ Checks:
      and default-OFF bit-exact parity.
   5. Real BeamNG clip015 verification (frames + state.jsonl + plan_labels + canonical_warp
      + all-heads-ON forward/loss/backward/ckpt reload + peak RSS <= 12 GB + est VRAM <= 4 GB).
-     Guarded with SKIP-CHECK ONLY when clip015 is absent on CI runners.
+     clip015 part guarded with skip_check ONLY when clip015 is absent on CI runners.
+  6. RSS <= 12 GB + est VRAM <= 4 GB budget check, always run (independent of clip015).
 """
+# gvd-ci: requires torch
 
 from __future__ import annotations
 
@@ -43,6 +45,8 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
 
 from python.data.strip_writer import STRIP_ORDER, compose_strip
 from python.train.cam_strip import extract_cams
@@ -68,6 +72,8 @@ from python.train.train_scene import (
     build_parser,
     train_directory,
 )
+
+from gvd_test_env import skip_check  # noqa: E402
 
 CLIP015_DIR = Path("/workspace/rv-preview/v2src/clip015")
 LIVE_VRAM_BUDGET_GB = 4.0
@@ -620,10 +626,10 @@ def check_32_combos_and_hypothesis_properties() -> None:
     print("check_32_combos_and_hypothesis_properties: OK (32/32 matrix + 12 Hypothesis examples)")
 
 
-def check_real_clip015_and_budgets() -> None:
-    """Real BeamNG clip015 end-to-end all-heads-ON + RSS <= 12 GB + est VRAM <= 4 GB."""
+def check_real_clip015() -> None:
+    """Real BeamNG clip015 end-to-end all-heads-ON (skip_check ONLY when clip015 is absent)."""
     if not (CLIP015_DIR / "state.jsonl").exists():
-        print(f"SKIP-CHECK test_op_all_heads_combo.py real_clip015: {CLIP015_DIR} not present on this host")
+        skip_check("real_clip015", f"{CLIP015_DIR} not present on this host")
         return
 
     rows = [json.loads(line) for line in (CLIP015_DIR / "state.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -652,7 +658,6 @@ def check_real_clip015_and_budgets() -> None:
     assert raw_strip.tobytes() != warp_strip.tobytes(), "canonical_warp had no effect on real clip015"
 
     torch.manual_seed(31)
-    net_base = SceneNet(cams=STRIP_ORDER, scale=1.0).eval()
     net_all = SceneNet(
         cams=STRIP_ORDER,
         scale=1.0,
@@ -691,6 +696,21 @@ def check_real_clip015_and_budgets() -> None:
     assert torch.equal(p1.lead_mu, p2.lead_mu)
     assert torch.equal(s1.h, s2.h)
 
+    print(f"check_real_clip015: OK (rows={len(rows)} plan_steps={plan_stats['valid_steps']})")
+
+
+def check_vram_and_rss_budgets() -> None:
+    """RSS <= 12 GB + est VRAM <= 4 GB for all-heads-ON SceneNet; always runs (no clip015 needed)."""
+    torch.manual_seed(31)
+    net_base = SceneNet(cams=STRIP_ORDER, scale=1.0).eval()
+    net_all = SceneNet(
+        cams=STRIP_ORDER,
+        scale=1.0,
+        sector_tokens=True,
+        laplace_uncert=True,
+        lead_forecast=True,
+        plan_head=True,
+    )
     # VRAM & RSS budget checks (GTX 1080 Ti <= 4.0 GB VRAM, supervisor CPU RSS <= 12.0 GB)
     p_base = sum(int(p.numel()) for p in net_base.parameters())
     p_all = sum(int(p.numel()) for p in net_all.parameters())
@@ -704,9 +724,8 @@ def check_real_clip015_and_budgets() -> None:
     assert est_total_vram_gb <= LIVE_VRAM_BUDGET_GB, f"est VRAM {est_total_vram_gb:.3f} GB > {LIVE_VRAM_BUDGET_GB} GB"
     assert peak_rss_gb <= SUPERVISOR_RSS_BUDGET_GB, f"peak RSS {peak_rss_gb:.3f} GB > {SUPERVISOR_RSS_BUDGET_GB} GB"
     print(
-        f"check_real_clip015_and_budgets: OK "
-        f"(rows={len(rows)} plan_steps={plan_stats['valid_steps']} "
-        f"params={p_all:,} est_vram={est_total_vram_gb:.3f}GB<={LIVE_VRAM_BUDGET_GB}GB "
+        f"check_vram_and_rss_budgets: OK "
+        f"(params={p_all:,} est_vram={est_total_vram_gb:.3f}GB<={LIVE_VRAM_BUDGET_GB}GB "
         f"peak_rss={peak_rss_gb:.3f}GB<={SUPERVISOR_RSS_BUDGET_GB}GB)"
     )
 
@@ -716,7 +735,8 @@ def main() -> None:
     check_all_heads_forward_backward_and_edges()
     check_epoch_ckpt_and_runtime_and_cli()
     check_32_combos_and_hypothesis_properties()
-    check_real_clip015_and_budgets()
+    check_real_clip015()
+    check_vram_and_rss_budgets()
     print("test_op_all_heads_combo: OK")
 
 

@@ -13,8 +13,11 @@ default when ``--game-vram-reserve-gb`` is not set. The flag wins over both.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -135,20 +138,88 @@ def scene_net_kwargs(name: str) -> dict:
     return kwargs
 
 
-def checkpoint_preset(meta: dict | None) -> str:
-    """A checkpoint with no preset field is ``small``."""
-    if not isinstance(meta, dict):
+_ARCH_PRESET_TOKEN_RE = re.compile(r"(?:^|:)preset=([^:]*)")
+_ARCH_STEM_TOKEN_RE = re.compile(r"(?:^|:)stem=([^:]*)")
+_ARCH_GRU_TOKEN_RE = re.compile(r"(?:^|:)gru=([^:]*)")
+_POS_INT_RE = re.compile(r"[0-9]+")
+_STEM_VAL_RE = re.compile(r"[0-9]+(?:x[0-9]+)*")
+_STEM_GROUPS = 8
+
+
+def _single_arch_token(arch: str, pattern: re.Pattern[str], label: str) -> str | None:
+    matches = pattern.findall(arch)
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise PresetMismatch(f"checkpoint arch has duplicate {label} tags: {matches!r}")
+    return matches[0]
+
+
+def _arch_preset_tag(meta: Mapping) -> str | None:
+    arch = str(meta.get("arch") or "")
+    return _single_arch_token(arch, _ARCH_PRESET_TOKEN_RE, ":preset=")
+
+
+def checkpoint_preset(meta: Mapping | None) -> str:
+    """Resolve the checkpoint's preset from ``meta['preset']`` or ``:preset=`` in ``meta['arch']``.
+
+    A checkpoint with neither is ``small``. Unknown, malformed, duplicate, or conflicting
+    preset tags raise ``PresetMismatch``.
+    """
+    if not isinstance(meta, Mapping):
         return "small"
     raw = meta.get("preset")
+    arch_tag = _arch_preset_tag(meta)
+    if arch_tag is not None and arch_tag not in PRESETS:
+        raise PresetMismatch(
+            f"checkpoint arch preset {arch_tag!r} is not a GVD size "
+            f"({', '.join(PRESET_ORDER)}); a file with no preset field is small"
+        )
     if raw in (None, ""):
-        return "small"
+        return arch_tag if arch_tag is not None else "small"
     name = str(raw)
     if name not in PRESETS:
         raise PresetMismatch(
             f"checkpoint preset {name!r} is not a GVD size "
             f"({', '.join(PRESET_ORDER)}); a file with no preset field is small"
         )
+    if arch_tag is not None and arch_tag != name:
+        raise PresetMismatch(
+            f"checkpoint preset {name!r} conflicts with arch tag :preset={arch_tag!r}"
+        )
     return name
+
+
+def checkpoint_scene_net_kwargs(meta: Mapping | None) -> dict:
+    """Resolve ``SceneNet`` size kwargs from checkpoint metadata, including custom ``:stem=``/``:gru=`` tags."""
+    kwargs = scene_net_kwargs(checkpoint_preset(meta))
+    if not isinstance(meta, Mapping):
+        return kwargs
+    arch = str(meta.get("arch") or "")
+    stem_raw = _single_arch_token(arch, _ARCH_STEM_TOKEN_RE, ":stem=")
+    if stem_raw is not None:
+        if not _STEM_VAL_RE.fullmatch(stem_raw):
+            raise PresetMismatch(f"checkpoint arch has invalid :stem= tag {stem_raw!r}")
+        widths = tuple(int(part) for part in stem_raw.split("x"))
+        if any(w <= 0 or (w % _STEM_GROUPS) != 0 for w in widths):
+            raise PresetMismatch(
+                f"checkpoint arch :stem={stem_raw!r} widths must be positive multiples of {_STEM_GROUPS}"
+            )
+        kwargs["stem_channels"] = widths
+    gru_raw = _single_arch_token(arch, _ARCH_GRU_TOKEN_RE, ":gru=")
+    if gru_raw is not None:
+        if not _POS_INT_RE.fullmatch(gru_raw) or int(gru_raw) <= 0:
+            raise PresetMismatch(f"checkpoint arch has invalid :gru= tag {gru_raw!r}")
+        kwargs["gru_hidden"] = int(gru_raw)
+    return kwargs
+
+
+def _validate_long_side(long_side: Any) -> int:
+    if isinstance(long_side, bool) or not isinstance(long_side, int):
+        raise ValueError(f"long_side must be a positive integer, got {long_side!r}")
+    if long_side <= 0:
+        raise ValueError(f"long_side must be positive, got {long_side!r}")
+    return long_side
 
 
 def refuse_preset_mismatch(requested: str | None, meta: dict | None) -> None:
@@ -246,7 +317,7 @@ def estimate_ms(
     else:
         factor = _capability_factor(capability)
     relative = float(preset.est_vram_gb) / PRESETS["small"].est_vram_gb
-    side = LIVE_LONG_SIDE if not long_side else int(long_side)
+    side = _validate_long_side(long_side) if long_side is not None else LIVE_LONG_SIDE
     spatial = (float(side) / float(preset.long_side)) ** 2
     ms = SMALL_FP32_MS * relative * spatial / max(factor, 1e-6)
     tensor = precision in ("fp16", "bf16", "tf32") and capability is not None and capability >= (7, 0)
@@ -257,7 +328,7 @@ def estimate_ms(
 
 
 def vram_cost(preset: Preset, *, batch: int, long_side: int | None) -> float:
-    side = int(long_side) if long_side else int(preset.long_side)
+    side = _validate_long_side(long_side) if long_side is not None else int(preset.long_side)
     scale = (float(side) / float(preset.long_side)) ** 2
     copies = 1 if batch is None or int(batch) < 1 else int(batch)
     return float(preset.est_vram_gb) * scale * copies
@@ -265,9 +336,14 @@ def vram_cost(preset: Preset, *, batch: int, long_side: int | None) -> float:
 
 def _reserve(facts: GpuFacts, game_reserve_gb: float | None, measured: float | None) -> tuple[float, str]:
     if game_reserve_gb is not None:
-        return max(0.0, float(game_reserve_gb)), "flag"
+        val = float(game_reserve_gb)
+        if not math.isfinite(val):
+            raise ValueError(f"game_reserve_gb must be finite, got {game_reserve_gb!r}")
+        return max(0.0, val), "flag"
     if measured is not None:
-        return max(0.0, float(measured)), "measured"
+        val = float(measured)
+        if math.isfinite(val):
+            return max(0.0, val), "measured"
     return default_game_reserve_gb(facts.vram_gb), "tier default"
 
 
@@ -277,14 +353,22 @@ def _budget(
     vram_budget_gb: float | None,
     free_vram_gb: float | None,
 ) -> float:
-    if float(facts.vram_gb or 0.0) <= 0.0:
+    vram = float(facts.vram_gb or 0.0)
+    if not math.isfinite(vram) or vram <= 0.0:
         room = 0.0
     else:
-        room = max(0.0, float(facts.vram_gb) - float(reserve_gb))
-    cap = float(vram_budget_gb) if vram_budget_gb is not None else default_vision_cap_gb(facts.vram_gb)
+        room = max(0.0, vram - float(reserve_gb))
+    if vram_budget_gb is not None:
+        cap = float(vram_budget_gb)
+        if not math.isfinite(cap):
+            raise ValueError(f"vram_budget_gb must be finite, got {vram_budget_gb!r}")
+    else:
+        cap = default_vision_cap_gb(vram if math.isfinite(vram) else 0.0)
     budget = min(room, max(0.0, cap))
     if free_vram_gb is not None:
-        budget = min(budget, max(0.0, float(free_vram_gb) - FREE_VRAM_MARGIN_GB))
+        free_val = float(free_vram_gb)
+        if math.isfinite(free_val):
+            budget = min(budget, max(0.0, free_val - FREE_VRAM_MARGIN_GB))
     return budget
 
 
@@ -366,8 +450,10 @@ def select_model(
     free = facts.free_vram_gb if free_vram_gb is None else free_vram_gb
     budget = _budget(facts, reserve, vram_budget_gb, free)
     warnings = list(prec_warnings)
-    if long_side is not None and int(long_side) > 1920:
-        warnings.append(f"live input long side {int(long_side)} is above 1920")
+    if long_side is not None:
+        validated_side = _validate_long_side(long_side)
+        if validated_side > 1920:
+            warnings.append(f"live input long side {validated_side} is above 1920")
     if max_infer_ms is not None and float(max_infer_ms) > 0:
         limit_ms = float(max_infer_ms)
     elif target_hz and float(target_hz) > 0:

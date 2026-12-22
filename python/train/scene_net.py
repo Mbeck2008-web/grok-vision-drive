@@ -280,6 +280,21 @@ def groupnorm_parameter_count(num_channels: int) -> int:
     return 2 * int(num_channels)
 
 
+def _validate_stem_channels(channels: Any) -> tuple[int, ...]:
+    widths: list[int] = []
+    for cout in channels:
+        if isinstance(cout, bool) or not isinstance(cout, int):
+            raise ValueError(f"stem width must be a positive integer, got {cout!r}")
+        if cout <= 0:
+            raise ValueError(f"stem width {cout} must be positive")
+        if cout % STEM_GROUPS != 0:
+            raise ValueError(f"stem width {cout} is not divisible by {STEM_GROUPS} groups")
+        widths.append(cout)
+    if not widths:
+        raise ValueError("stem_channels must not be empty")
+    return tuple(widths)
+
+
 def stem_spec(channels: tuple[int, ...] | None = None) -> tuple[tuple[str, int, int], ...]:
     """Shared stem as Conv, GroupNorm, ReLU for each width.
 
@@ -288,11 +303,8 @@ def stem_spec(channels: tuple[int, ...] | None = None) -> tuple[tuple[str, int, 
     """
     rows: list[tuple[str, int, int]] = []
     cin = 3
-    widths = STEM_CHANNELS if channels is None else tuple(int(width) for width in channels)
-    for cout in widths:
-        width = int(cout)
-        if width % STEM_GROUPS != 0:
-            raise ValueError(f"stem width {width} is not divisible by {STEM_GROUPS} groups")
+    widths = STEM_CHANNELS if channels is None else _validate_stem_channels(channels)
+    for width in widths:
         rows.append(("conv", cin, width))
         rows.append(("groupnorm", STEM_GROUPS, width))
         rows.append(("relu", 0, width))
@@ -2086,11 +2098,19 @@ if torch is not None:
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams)) + f":ctl=3x{CTL_K}"
                 self.pause_arch = arch + (f":cond={self.cond_dim}" if self.cond_dim else "")
             self.preset = str(preset or "small")
-            self.gru_hidden = GRU_HIDDEN if gru_hidden is None else int(gru_hidden)
+            if gru_hidden is None:
+                self.gru_hidden = GRU_HIDDEN
+            else:
+                if isinstance(gru_hidden, bool) or not isinstance(gru_hidden, int):
+                    raise ValueError(f"gru_hidden must be a positive integer, got {gru_hidden!r}")
+                if gru_hidden <= 0:
+                    raise ValueError(f"gru_hidden must be positive, got {gru_hidden}")
+                self.gru_hidden = gru_hidden
+            resolved_stem = None if stem_channels is None else _validate_stem_channels(stem_channels)
             self.stem = (
                 SharedStem(with_fc=not self.sector_tokens)
-                if stem_channels is None
-                else SharedStem(tuple(int(c) for c in stem_channels), with_fc=not self.sector_tokens)
+                if resolved_stem is None
+                else SharedStem(resolved_stem, with_fc=not self.sector_tokens)
             )
             if self.sector_tokens:
                 self.sector_token_proj = SectorTokenProjector(self.stem.out_channels, self.sector_tokens_cfg)
@@ -2174,9 +2194,22 @@ if torch is not None:
                 )
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":plan={self.plan_steps}x{PLAN_FEAT}"
+            expected_stem = STEM_CHANNELS
+            expected_gru = GRU_HIDDEN
             if self.preset not in ("", "small"):
+                from python.train.model_size import PRESETS
+
+                preset_cfg = PRESETS.get(self.preset)
+                if preset_cfg is not None:
+                    expected_stem = preset_cfg.stem or STEM_CHANNELS
+                    expected_gru = preset_cfg.gru or GRU_HIDDEN
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":preset={self.preset}"
+            actual_stem = STEM_CHANNELS if resolved_stem is None else resolved_stem
+            if actual_stem != expected_stem or self.gru_hidden != expected_gru:
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                stem_tag = "x".join(str(c) for c in actual_stem)
+                self.pause_arch = arch + f":stem={stem_tag}:gru={self.gru_hidden}"
             # Opt-in Laplace uncertainty scale heads (default OFF).
             self.laplace_uncert = bool(laplace_uncert)
             if self.laplace_uncert:
@@ -2931,9 +2964,10 @@ def export_scene_onnx(
     from python.train.cam_strip import gt_frame_props, metadata_dict, stamp_onnx_metadata
 
     used = tuple(getattr(net, "cams", ()) or ())
+    height = int(getattr(net, "canvas_h", CANVAS_H))
     width = int(getattr(net, "canvas_w", CANVAS_W))
     props = (
-        metadata_dict(used, heads, height=CANVAS_H, width=width, cam_age=bool(getattr(net, "cam_age", False)),
+        metadata_dict(used, heads, height=height, width=width, cam_age=bool(getattr(net, "cam_age", False)),
                       cond_dim=int(getattr(net, "cond_dim", 0) or 0))
         if used
         else {}

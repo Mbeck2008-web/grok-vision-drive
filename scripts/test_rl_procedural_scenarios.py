@@ -414,6 +414,255 @@ class TestValidatorPhysics(unittest.TestCase):
         self.assertFalse(validate_scenario(None).ok)
 
 
+def _retime(d: dict) -> dict:
+    """Recompute waypoints / collector duration after an edit and drop stored cross-check values,
+    so a negative test exercises the edited invariant rather than stale waypoints or metrics."""
+    times = ps._times(d["timing"]["total_duration_s"])
+    d["ego"]["waypoints"] = ps._waypoints(lambda t: ps._ego_state(d["ego"], t), times)
+    for a in d["actors"]:
+        a["waypoints"] = ps._waypoints((lambda a: lambda t: ps._actor_state(a, t))(a), times)
+        if a.get("trigger_gap_m") is not None:
+            a["trigger_gap_m"] = None
+    d["collector"]["target_duration_s"] = d["timing"]["total_duration_s"]
+    d["feasibility_metrics"] = {}
+    return d
+
+
+def _role(d: dict, role: str) -> dict:
+    return [a for a in d["actors"] if a["role"] == role][0]
+
+
+def _extra_actor(d: dict, s_m: float, d_m: float) -> dict:
+    """A stationary background vehicle (not a hazard role) placed at (s_m, d_m)."""
+    import copy
+
+    a = copy.deepcopy(d["actors"][0])
+    a.update({"id": "bg", "role": "background_vehicle", "speed_mps": 0.0, "maneuver": {"kind": "static"},
+              "trigger_gap_m": None})
+    a["spawn"]["s_m"] = s_m
+    a["spawn"]["d_m"] = d_m
+    d["actors"].append(a)
+    return a
+
+
+class TestR2ValidatorContracts(unittest.TestCase):
+    """R2 regressions for Skeptic PR #390 R1 fix list (items 1-3)."""
+
+    def assertRejected(self, d: dict, code: str) -> ValidationResult:  # noqa: N802
+        r = validate_scenario(d)
+        self.assertFalse(r.ok, (code, r.violations))
+        self.assertIn(code, _codes(r), r.violations)
+        return r
+
+    # ---- item 1 (Major): cut_in completion must include the lateral lane-change duration T
+    def test_cut_in_completion_includes_lateral_duration(self) -> None:
+        seen_T_gt_ttc = 0
+        for diff in ("easy", "medium", "hard"):
+            for seed in range(12):
+                d = _spec("cut_in", seed, difficulty=diff)
+                T = _role(d, "cut_in_vehicle")["maneuver"]["lateral_duration_s"]
+                r = validate_scenario(d)
+                self.assertTrue(r.ok, r.violations)
+                self.assertGreaterEqual(r.metrics["event_completion_s"], T - 1e-6, (diff, seed))
+                self.assertGreaterEqual(r.metrics["event_completion_s"], r.metrics["ttc_s"] - 1e-6)
+                self.assertAlmostEqual(d["feasibility_metrics"]["event_completion_s"],
+                                       r.metrics["event_completion_s"], places=3)
+                if T > r.metrics["ttc_s"] + 0.2:
+                    seen_T_gt_ttc += 1
+                    # ttc < event_duration_s < T: the lane change has not finished -> must be rejected
+                    mid = 0.5 * (T + r.metrics["ttc_s"])
+                    e = _spec("cut_in", seed, difficulty=diff)
+                    e["timing"]["event_duration_s"] = mid
+                    e["timing"]["total_duration_s"] = e["timing"]["run_up_s"] + mid + e["timing"]["recovery_s"]
+                    rr = self.assertRejected(_retime(e), "event_completion_exceeds_duration")
+                    self.assertGreaterEqual(rr.metrics["event_completion_s"], T - 1e-6)
+        self.assertGreater(seen_T_gt_ttc, 0, "need cut-ins with T > ttc to exercise the bug")
+
+    def test_cut_in_hard_seed0_completion_is_max_T_ttc(self) -> None:
+        d = _spec("cut_in", 0, difficulty="hard")
+        T = _role(d, "cut_in_vehicle")["maneuver"]["lateral_duration_s"]
+        r = validate_scenario(d)
+        self.assertGreater(T, r.metrics["ttc_s"])
+        self.assertAlmostEqual(r.metrics["event_completion_s"], T, places=3)
+
+    # ---- item 2 (Minor): validator contract gaps
+    def test_actor_dimensions_must_be_positive(self) -> None:
+        for t in SCENARIO_TYPES:
+            for key in ("length_m", "width_m"):
+                for bad in (0.0, -1.0):
+                    d = _spec(t, 3)
+                    d["actors"][-1][key] = bad
+                    self.assertRejected(_retime(d), "non_positive_geometry")
+            for i in range(len(_spec(t, 3)["actors"])):
+                d = _spec(t, 3)
+                d["actors"][i]["width_m"] = 0.0
+                self.assertRejected(_retime(d), "non_positive_geometry")
+
+    def test_maneuver_kind_per_family(self) -> None:
+        cases = [
+            ("cut_in", "cut_in_vehicle", "static"),
+            ("cut_in", "cut_in_vehicle", "constant"),
+            ("lead_hard_brake", "lead_vehicle", "constant"),
+            ("lead_hard_brake", "lead_vehicle", "static"),
+            ("occlusion_reveal", "emerging_hazard", "static"),
+            ("occlusion_reveal", "emerging_hazard", "lane_change"),
+        ]
+        for t, role, kind in cases:
+            d = _spec(t, 2)
+            _role(d, role)["maneuver"]["kind"] = kind
+            self.assertRejected(_retime(d), "maneuver_kind")
+
+    def test_stalled_vehicle_must_be_stationary_in_ego_lane(self) -> None:
+        for sp in (0.5, 1.0, 10.0, -0.5):
+            d = _spec("stalled_obstacle", 1)
+            _role(d, "stalled_vehicle")["speed_mps"] = sp
+            self.assertRejected(_retime(d), "stalled_not_stationary")
+        for dd in (4.0, -4.0, 0.5):
+            d = _spec("stalled_obstacle", 1)
+            _role(d, "stalled_vehicle")["spawn"]["d_m"] = dd
+            self.assertRejected(_retime(d), "stalled_lane_mismatch")
+
+    def test_lead_vehicle_must_be_in_ego_lane(self) -> None:
+        for dd in (4.0, -4.0):
+            d = _spec("lead_hard_brake", 2)
+            _role(d, "lead_vehicle")["spawn"]["d_m"] = dd
+            self.assertRejected(_retime(d), "lead_lane_mismatch")
+
+    def test_merge_target_lane_vehicle_must_be_in_target_lane(self) -> None:
+        for seed in range(4):
+            d = _spec("lane_merge", seed)
+            tv = _role(d, "target_lane_vehicle")
+            tv["spawn"]["d_m"] = -tv["spawn"]["d_m"]
+            self.assertRejected(_retime(d), "target_lane_mismatch")
+
+    def test_retime_helper_keeps_valid_specs_valid(self) -> None:
+        for t in SCENARIO_TYPES:
+            self.assertTrue(validate_scenario(_retime(_spec(t, 4))).ok, t)
+
+    # ---- item 3: Skeptic mutants M01-M17
+    def test_m01_trigger_time_equals_run_up(self) -> None:
+        d = _spec("stalled_obstacle", 5)
+        d["timing"]["event_trigger_s"] = d["timing"]["run_up_s"] + 0.5
+        self.assertRejected(d, "trigger_time_mismatch")
+
+    def test_m02_collector_target_duration_matches_total(self) -> None:
+        d = _spec("lane_merge", 5)
+        d["collector"]["target_duration_s"] = d["timing"]["total_duration_s"] + 1.0
+        self.assertRejected(d, "collector_duration_mismatch")
+
+    def test_m03_collector_context_not_above_run_up(self) -> None:
+        d = _spec("lane_merge", 6)
+        d["collector"]["min_context_s"] = d["timing"]["run_up_s"] + 1.0
+        self.assertRejected(d, "collector_context_short")
+
+    def test_m04_event_tag_matches_family(self) -> None:
+        d = _spec("sharp_curve", 5)
+        d["collector"]["expected_event_tag"] = "cut_in"
+        self.assertRejected(d, "event_tag_mismatch")
+
+    def test_m05_merge_taper_length(self) -> None:
+        d = _spec("lane_merge", 7)
+        T = d["ego"]["maneuver"]["lateral_duration_s"]
+        d["road"]["merge_taper_length_m"] = 0.5 * d["ego"]["speed_mps"] * T
+        self.assertRejected(d, "merge_taper_short")
+        d["road"]["merge_taper_length_m"] = None
+        self.assertRejected(d, "merge_taper_short")
+
+    def test_m06_merge_single_lane_shift(self) -> None:
+        for shift in (0.0, 2.0):
+            d = _spec("lane_merge", 8)
+            em = d["ego"]["maneuver"]
+            sgn = 1.0 if em["target_d_m"] > 0 else -1.0
+            em["target_d_m"] = sgn * shift * d["road"]["lane_width_m"]
+            _role(d, "target_lane_vehicle")["spawn"]["d_m"] = em["target_d_m"]
+            self.assertRejected(_retime(d), "merge_lateral_shift")
+
+    def test_m07_curve_angle_range(self) -> None:
+        for ang in (0.0, -30.0, 180.5, 270.0, None):
+            d = _spec("sharp_curve", 5)
+            d["road"]["curve_angle_deg"] = ang
+            self.assertRejected(d, "curve_angle_invalid")
+
+    def test_m08_curve_start_at_ego_trigger_position(self) -> None:
+        for delta in (5.0, -5.0):
+            d = _spec("sharp_curve", 6)
+            d["road"]["curve_start_s_m"] += delta
+            self.assertRejected(d, "curve_start_mismatch")
+
+    def test_m09_cut_in_finishes_in_ego_lane(self) -> None:
+        d = _spec("cut_in", 5)
+        c = _role(d, "cut_in_vehicle")
+        c["maneuver"]["target_d_m"] = c["spawn"]["d_m"]  # never leaves its own lane
+        self.assertRejected(_retime(d), "cut_in_target_lane")
+
+    def test_m10_cut_in_starts_in_adjacent_lane(self) -> None:
+        d = _spec("cut_in", 6)
+        _role(d, "cut_in_vehicle")["spawn"]["d_m"] = d["ego"]["spawn"]["d_m"]
+        self.assertRejected(_retime(d), "cut_in_start_lane")
+
+    def test_m11_reveal_emerge_ends_at_trigger(self) -> None:
+        for delta in (0.5, -0.5):
+            d = _spec("occlusion_reveal", 5)
+            _role(d, "emerging_hazard")["maneuver"]["emerge_start_s"] += delta
+            self.assertRejected(_retime(d), "reveal_time_mismatch")
+
+    def test_m12_same_lane_gap_below_5m_during_run_up(self) -> None:
+        # Background vehicle stopped behind ego, same lane, bumper gap 3 m (>= 0, < 5 m).
+        d = _spec("lead_hard_brake", 5)
+        _extra_actor(d, d["ego"]["spawn"]["s_m"] - 0.5 * (d["ego"]["length_m"] + d["actors"][0]["length_m"]) - 3.0,
+                     d["ego"]["spawn"]["d_m"])
+        r = self.assertRejected(_retime(d), "spawn_clearance")
+        self.assertEqual(len(r.violations), 1, r.violations)
+
+    def test_m13_adjacent_side_clearance_below_half_metre(self) -> None:
+        # Static vehicle beside the ego lane on a normal 4 m lane grid: side gap 2.3 - 2.0 = 0.3 m.
+        d = _spec("occlusion_reveal", 5)
+        self.assertEqual(d["road"]["lane_width_m"], 4.0)
+        _extra_actor(d, d["ego"]["spawn"]["s_m"] + 30.0, 2.3)
+        r = self.assertRejected(_retime(d), "lateral_clearance")
+        self.assertEqual(len(r.violations), 1, r.violations)
+        ok = _spec("occlusion_reveal", 5)
+        _extra_actor(ok, ok["ego"]["spawn"]["s_m"] + 30.0, 2.5)  # side gap exactly 0.5 m is allowed
+        self.assertTrue(validate_scenario(_retime(ok)).ok)
+
+    def test_m14_stored_trigger_gap_cross_check(self) -> None:
+        for t, role in (("cut_in", "cut_in_vehicle"), ("stalled_obstacle", "stalled_vehicle"),
+                        ("lead_hard_brake", "lead_vehicle"), ("occlusion_reveal", "emerging_hazard")):
+            d = _spec(t, 5)
+            _role(d, role)["trigger_gap_m"] += 2.0
+            self.assertRejected(d, "trigger_gap_mismatch")
+
+    def test_m15_waypoints_cover_full_duration(self) -> None:
+        d = _spec("cut_in", 9)
+        d["actors"][0]["waypoints"] = d["actors"][0]["waypoints"][:-4]
+        self.assertLess(d["actors"][0]["waypoints"][-1]["t_s"], d["timing"]["total_duration_s"] - 1.0)
+        self.assertRejected(d, "trajectory_mismatch")
+        d = _spec("cut_in", 9)
+        d["ego"]["waypoints"] = d["ego"]["waypoints"][1:]
+        self.assertRejected(d, "trajectory_mismatch")
+
+    def test_m16_unknown_difficulty_rejected(self) -> None:
+        for bad in ("insane", "", None, 3):
+            d = _spec("lead_hard_brake", 5)
+            d["difficulty"] = bad
+            self.assertRejected(d, "unknown_difficulty")
+
+    def test_m17_cut_in_trigger_gap_below_5m_independent_of_ttc(self) -> None:
+        # g = 4.0 m, closing 1.5 m/s -> TTC 2.67 s (>= 1.5) and req decel ~0.56 m/s^2 (solvable):
+        # only the cut-in trigger-gap bound can reject it.
+        d = _spec("cut_in", 5)
+        c = _role(d, "cut_in_vehicle")
+        v = d["ego"]["speed_mps"]
+        gap, closing = 4.0, 1.5
+        c["spawn"]["s_m"] -= c["trigger_gap_m"] - gap
+        old = c["speed_mps"]
+        c["speed_mps"] = v - closing
+        c["spawn"]["s_m"] += (old - c["speed_mps"]) * d["timing"]["run_up_s"]
+        r = self.assertRejected(_retime(d), "trigger_gap_short")
+        self.assertEqual(_codes(r), {"trigger_gap_short"}, r.violations)
+        self.assertGreaterEqual(r.metrics["ttc_s"], ps.MIN_TTC_S)
+
+
 class TestExportLoad(TempDirCase):
     def test_export_schema(self) -> None:
         for t in SCENARIO_TYPES:

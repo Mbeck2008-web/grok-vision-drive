@@ -480,6 +480,11 @@ def validate_scenario(spec: Any, *, check_stored: bool = True) -> ValidationResu
         violations.append(f"ego_speed_out_of_bounds: ego_speed_mps={v} (need {MIN_SPEED_MPS} <= v <= {MAX_SPEED_MPS})")
     if lw <= 0.0 or ego_len <= 0.0 or ego_wid <= 0.0:
         return _fail(violations + ["non_positive_geometry: lane width / vehicle size"], metrics)
+    for i, a in enumerate(actors):
+        if float(a["length_m"]) <= 0.0 or float(a["width_m"]) <= 0.0:
+            violations.append(
+                f"non_positive_geometry: actors[{i}] length_m={a['length_m']} width_m={a['width_m']} (need both > 0)"
+            )
     if not (total > 0.0) or total / WAYPOINT_DT_S > MAX_WAYPOINTS:
         return _fail(violations + [f"duration_out_of_range: total_duration_s={total}"], metrics)
 
@@ -517,6 +522,11 @@ def validate_scenario(spec: Any, *, check_stored: bool = True) -> ValidationResu
                 violations.append(f"merge_taper_short: merge_taper_length_m={taper} < v*T={v * T:.3f}")
             if abs(abs(tgt - ego_d0) - lw) > 1e-6:
                 violations.append("merge_lateral_shift: ego merge must shift exactly one lane")
+            tv = roles["target_lane_vehicle"]
+            if abs(float(tv["spawn"]["d_m"]) - tgt) > 1e-6:
+                violations.append(
+                    f"target_lane_mismatch: target_lane_vehicle d_m={tv['spawn']['d_m']} != ego merge target_d_m={tgt}"
+                )
         elif em["kind"] != "lane_keep":
             violations.append(f"maneuver_kind: ego.maneuver.kind={em['kind']!r}, expected 'lane_keep'")
 
@@ -544,6 +554,9 @@ def validate_scenario(spec: Any, *, check_stored: bool = True) -> ValidationResu
             if T <= 0.0:
                 return _fail(violations + [f"lateral_duration_nonpositive: {T}"], metrics)
             a_lat = QUINTIC_PEAK_ACCEL * abs(tgt - float(a["spawn"]["d_m"])) / (T * T)
+            completion = T  # the lane change itself must finish inside the event window
+            if a["maneuver"]["kind"] != "lane_change":
+                violations.append(f"maneuver_kind: cut_in_vehicle kind={a['maneuver']['kind']!r}, expected 'lane_change'")
             if abs(float(a["trigger_time_s"]) - trig_t) > 1e-6:
                 violations.append("trigger_time_mismatch: cut-in trigger != run_up")
             if abs(tgt - ego_d0) > 1e-6:
@@ -556,6 +569,10 @@ def validate_scenario(spec: Any, *, check_stored: bool = True) -> ValidationResu
             if dec is None:
                 return _fail(violations, metrics)
             metrics["lead_decel_mps2"] = dec
+            if a["maneuver"]["kind"] != "hard_brake":
+                violations.append(f"maneuver_kind: lead_vehicle kind={a['maneuver']['kind']!r}, expected 'hard_brake'")
+            if abs(float(a["spawn"]["d_m"]) - ego_d0) > 1e-6:
+                violations.append(f"lead_lane_mismatch: lead_vehicle d_m={a['spawn']['d_m']} != ego lane d_m={ego_d0}")
             if dec <= 0.0 or dec > MAX_DECEL_MPS2:
                 violations.append(f"lead_decel_exceeded: lead decel {dec} (need 0 < a <= {MAX_DECEL_MPS2})")
             if abs(float(a["trigger_time_s"]) - trig_t) > 1e-6:
@@ -568,11 +585,23 @@ def validate_scenario(spec: Any, *, check_stored: bool = True) -> ValidationResu
                 return _fail(violations, metrics)
             if T <= 0.0:
                 return _fail(violations + [f"lateral_duration_nonpositive: {T}"], metrics)
+            if hz0["maneuver"]["kind"] != "emerge":
+                violations.append(
+                    f"maneuver_kind: emerging_hazard kind={hz0['maneuver']['kind']!r}, expected 'emerge'"
+                )
             if abs(t_em + T - trig_t) > 1e-6:
                 violations.append(f"reveal_time_mismatch: hazard emerge ends at {t_em + T}, reveal/trigger at {trig_t}")
             tgt = hz0["maneuver"].get("target_d_m")
             if not _finite(tgt) or abs(float(tgt) - ego_d0) > 1e-6:
                 violations.append("reveal_target_lane: emerging hazard must end in the ego lane")
+        if stype == "stalled_obstacle":
+            a = roles["stalled_vehicle"]
+            if abs(float(a["speed_mps"])) > 1e-9:
+                violations.append(f"stalled_not_stationary: stalled_vehicle speed_mps={a['speed_mps']} != 0")
+            if abs(float(a["spawn"]["d_m"]) - ego_d0) > 1e-6:
+                violations.append(
+                    f"stalled_lane_mismatch: stalled_vehicle d_m={a['spawn']['d_m']} != ego lane d_m={ego_d0}"
+                )
     except (TypeError, ValueError) as exc:
         return _fail(violations + [f"malformed_spec: {exc}"], metrics)
 

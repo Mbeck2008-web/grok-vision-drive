@@ -913,6 +913,111 @@ class R2ReviewTests(unittest.TestCase):
             self.assertEqual(c["rows_dropped"], 0)
 
 
+class R3ReviewTests(unittest.TestCase):
+    """Skeptic 2 R2 fix list (PR #401)."""
+
+    @staticmethod
+    def ttc_rows(d, yaw=1.0):
+        hx, hy = math.cos(1.0), math.sin(1.0)
+        rows = []
+        for k in range(3):
+            ego = {"sim_t": k * 0.1, "pos": [hx * 10 * k * 0.1, hy * 10 * k * 0.1], "vel": [hx * 10, hy * 10]}
+            if d is not None:
+                ego["dir"] = d
+            if yaw is not None:
+                ego["yaw"] = yaw
+            rows.append({"t": k * 0.1, "ego": ego, "traffic": [{"pos": [hx * 30, hy * 30], "vel": [0.0, 0.0]}]})
+        return rows
+
+    # minor 1 + minor 4
+    def test_degenerate_dir_falls_back_to_yaw_ttc(self):
+        for d in ([0.0, 0.0], [1e-12, 0.0], [1e-320, 1e-320], [-0.0, 0.0]):
+            with self.subTest(d=d):
+                smp = dm._parse_state_row(self.ttc_rows(d)[0], 0)
+                self.assertAlmostEqual(smp.yaw, 1.0, delta=1e-12)
+                self.assertIsNotNone(smp.heading)
+                self.assertAlmostEqual(smp.heading[0], math.cos(1.0), delta=1e-12)
+                self.assertAlmostEqual(smp.heading[1], math.sin(1.0), delta=1e-12)
+                sf = dm.evaluate_rows(self.ttc_rows(d))["safety"]
+                self.assertIsNotNone(sf["min_ttc_s"])
+                self.assertAlmostEqual(sf["min_ttc_s"], 2.8, delta=1e-3)
+                # same as having no dir at all
+                self.assertEqual(sf["min_ttc_s"], dm.evaluate_rows(self.ttc_rows(None))["safety"]["min_ttc_s"])
+
+    def test_degenerate_dir_heading_rad_fallback(self):
+        rows = self.ttc_rows([0.0, 0.0], yaw=None)
+        for r in rows:
+            r["ego"]["heading_rad"] = 1.0
+        smp = dm._parse_state_row(rows[0], 0)
+        self.assertAlmostEqual(smp.yaw, 1.0, delta=1e-12)
+        self.assertAlmostEqual(dm.evaluate_rows(rows)["safety"]["min_ttc_s"], 2.8, delta=1e-3)
+
+    def test_degenerate_dir_yaw_rate_fallback_spinout(self):
+        for d in ([0.0, 0.0], [1e-320, 1e-320]):
+            with self.subTest(d=d):
+                rows = [{"t": k * 0.1, "speed": 10.0, "dir": d, "yaw": 0.1 * k * 1.5} for k in range(5)]
+                sc = dm.evaluate_rows(rows)
+                self.assertAlmostEqual(sc["safety"]["max_abs_yaw_rate_rps"], 1.5, delta=1e-9)
+                self.assertEqual(sc["safety"]["spinout_event_count"], 1)
+                self.assertAlmostEqual(sc["comfort"]["a_lat"]["rms"], 15.0, delta=1e-9)
+
+    def test_degenerate_dir_without_yaw_no_crash(self):
+        for d in ([0.0, 0.0], [1e-320, 0.0], [0.0, -1e-320]):
+            with self.subTest(d=d):
+                rows = self.ttc_rows(d, yaw=None)
+                smp = dm._parse_state_row(rows[0], 0)
+                self.assertIsNone(smp.yaw)
+                self.assertIsNone(smp.heading)
+                sf = dm.evaluate_rows(rows)["safety"]
+                self.assertIsNone(sf["min_ttc_s"])
+                strict(dm.evaluate_rows(rows))
+
+    def test_valid_dir_still_wins_over_yaw(self):
+        rows = self.ttc_rows([3.0, 4.0], yaw=1.0)
+        smp = dm._parse_state_row(rows[0], 0)
+        self.assertAlmostEqual(smp.heading[0], 0.6, delta=1e-12)
+        self.assertAlmostEqual(smp.heading[1], 0.8, delta=1e-12)
+
+    # minor 2
+    def test_bool_frame_keys_rejected(self):
+        self.assertIsNone(dm._frame_key(True))
+        self.assertIsNone(dm._frame_key(False))
+        # no time fields in gt -> matching is by frame key, else by index when the state key is unusable.
+        # state i=True/False must NOT match gt i=1/0 by key; index fallback picks gt[0].
+        for b, other in ((True, 1), (False, 0)):
+            with self.subTest(b=b):
+                state = [{"i": b, "t": 0.0}]
+                gt = [{"i": 5, "lane_gt": {"lateral_error_m": 0.2}}, {"i": other, "lane_gt": {"lateral_error_m": 0.9}}]
+                ln = dm.evaluate_rows(state, gt)["lane"]
+                self.assertEqual(ln["lane_valid_samples"], 1)
+                self.assertAlmostEqual(ln["lane_center_rmse_m"], 0.2, delta=1e-12)
+        # gt row keyed True must not be stored as key 1: state i=1 -> index fallback gt[0]
+        state = [{"i": 1, "t": 0.0}]
+        gt = [{"i": 5, "lane_gt": {"lateral_error_m": 0.2}}, {"i": True, "lane_gt": {"lateral_error_m": 0.9}}]
+        ln = dm.evaluate_rows(state, gt)["lane"]
+        self.assertIsNone(ln["lane_center_rmse_m"])  # mutant keying True as 1 would give 0.9
+        # gt row keyed False must not be stored as key 0
+        state = [{"i": 0, "t": 0.0}]
+        gt = [{"i": 5, "lane_gt": {"lateral_error_m": 0.2}}, {"i": False, "lane_gt": {"lateral_error_m": 0.9}}]
+        self.assertIsNone(dm.evaluate_rows(state, gt)["lane"]["lane_center_rmse_m"])
+
+    # minor 3
+    def test_nonintegral_float_frame_keys_rejected(self):
+        self.assertIsNone(dm._frame_key(1.5))
+        self.assertIsNone(dm._frame_key(-0.25))
+        self.assertEqual(dm._frame_key(1.0), 1)
+        # state i=1.5 must not match gt i=1.5 by key; index fallback -> gt[0]
+        state = [{"i": 1.5, "t": 0.0}]
+        gt = [{"i": 9, "lane_gt": {"lateral_error_m": 0.2}}, {"i": 1.5, "lane_gt": {"lateral_error_m": 0.7}}]
+        ln = dm.evaluate_rows(state, gt)["lane"]
+        self.assertEqual(ln["lane_valid_samples"], 1)
+        self.assertAlmostEqual(ln["lane_center_rmse_m"], 0.2, delta=1e-12)
+        # integral float 2.0 still matches int key 2
+        state = [{"i": 2.0, "t": 0.0}]
+        gt = [{"i": 9, "lane_gt": {"lateral_error_m": 0.2}}, {"i": 2, "lane_gt": {"lateral_error_m": 0.7}}]
+        self.assertAlmostEqual(dm.evaluate_rows(state, gt)["lane"]["lane_center_rmse_m"], 0.7, delta=1e-12)
+
+
 class IoCliTests(unittest.TestCase):
     def run_cli(self, args, enc=None):
         env = dict(os.environ, PYTHONNOUSERSITE="1")

@@ -330,7 +330,6 @@ def _parse_state_row(row: Mapping[str, Any], idx: int) -> _Sample | None:
             n = math.hypot(sx, sy)
             heading = (sx / n, sy / n)
             yaw = math.atan2(sy, sx)
-        yaw = math.atan2(d[1], d[0])
     if yaw is None:
         y = _num(_get(row, "ego.yaw", "ego.heading_rad", "yaw", "heading_rad"))
         if y is not None:

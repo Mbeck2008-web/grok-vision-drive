@@ -182,10 +182,10 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
             continue
         depth = F.recorded_depth_to_m(dcm, clip.cams[cid]["far_m"])
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        keep = sem != sky
+        cam = clip.source_pose(cid)
+        keep = (sem != sky) & ~F.ego_body_mask(cam, depth)
         if mask_mode == "road":
             keep &= np.isin(sem, list(road))
-        cam = clip.source_pose(cid)
         view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, keep_mask=keep, stride=stride, labels=sem)
         tf = None if j == i else F.stale_transform(clip.rot[i], clip.pos[i], clip.rot[j], clip.pos[j], clip.ref)
         items.append((cid, view, tf))
@@ -459,10 +459,21 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         mem = np.zeros_like(obs)
         ages = np.empty(0)
         if enh.memory is not None and len(enh.memory) > 0:
+            fresh_cams = [(clip.source_pose(cid), sd) for cid, (j, _, sd) in (cache or {}).items() if j == i]
+            enh.memory.carve_dynamic(lambda p: clip.to_origin(p, i), fresh_cams)
             pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
             layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
             img, mem = F.fill_unobserved(img, taken, layer)
+            if mem.any():
+                sm = cv2.bilateralFilter(img, d=9, sigmaColor=40, sigmaSpace=9)
+                img[mem] = sm[mem]
+                dist = cv2.distanceTransform((~taken).astype(np.uint8), cv2.DIST_L2, 3)
+                seam = mem & (dist > 0) & (dist <= 6.0)
+                if seam.any():
+                    blur = cv2.GaussianBlur(img, (9, 9), 2.5)
+                    blend_w = np.clip(1.0 - dist[seam] / 6.0, 0.0, 1.0) * 0.65
+                    img[seam] = np.clip(np.rint(img[seam] * (1.0 - blend_w[:, None]) + blur[seam] * blend_w[:, None]), 0, 255).astype(np.uint8)
             ages = layer.label[mem].astype(np.float64) / 1000.0
         taken = taken | mem
         skym = np.zeros_like(obs)

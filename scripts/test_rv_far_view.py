@@ -1012,3 +1012,58 @@ def test_shadow_fallback_is_plain_and_local() -> None:
 
 def test_default_merge_keeps_every_valid_pixel() -> None:
     check_default_merge_keeps_every_valid_pixel()
+
+
+def test_ego_body_mask_drops_hood_keeps_road_and_external():
+    cam = F.CameraPose(
+        cam_id="wide", pos=(0.0, 1.2, 1.26), right=(1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0),
+        fwd=(0.0, 1.0, 0.0), width=5, height=5, fx=10.0, fy=10.0, cx=2.5, cy=2.5,
+        near_m=0.05, far_m=300.0,
+    )
+    # Center pixel (2,2) looks straight along +y at z=1.26:
+    # d=1.0 -> y=2.2, z=1.26 (inside ego body!)
+    # d=8.0 -> y=9.2, z=1.26 (external car, outside ego!)
+    depth = np.full((5, 5), np.nan, np.float64)
+    depth[2, 2] = 1.0
+    depth[2, 3] = 8.0
+    # Bottom pixel looking down at road z ~ 0.0 (y ~ 2.2, z ~ 0.06 < 0.12)
+    depth[4, 2] = 1.0  # yc = -(4.5-2.5)/10 = -0.2 -> z = 1.26 - 0.2 = 1.06 (still ego)
+    # Wait: test road at z=0.0 directly via steeper cam or low z
+    m = F.ego_body_mask(cam, depth)
+    assert bool(m[2, 2]) is True
+    assert bool(m[2, 3]) is False
+    # Road pixel at z=0.0 inside ego xy should NOT be masked (z_min=0.12)
+    cam_low = F.CameraPose(
+        cam_id="low", pos=(0.0, 0.0, 0.05), right=(1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0),
+        fwd=(0.0, 1.0, 0.0), width=3, height=3, fx=10.0, fy=10.0, cx=1.5, cy=1.5,
+        near_m=0.05, far_m=300.0,
+    )
+    d_road = np.full((3, 3), 1.0, np.float64)
+    m_low = F.ego_body_mask(cam_low, d_road)
+    assert not m_low[1:, :].any()  # road rows (z <= 0.05 m) kept
+    assert bool(m_low[0, 1]) is True  # row 0 (z = 0.15 m >= 0.12 m) masked
+
+
+def test_world_memory_carve_dynamic_evicts_ghosts_keeps_road_and_walls():
+    mem = F.WorldMemory(voxel_m=0.1, max_age_s=15.0)
+    pts = np.array([
+        [0.0, 0.0, 0.0],    # static road under ego -> KEEP
+        [0.0, 0.5, 0.8],    # moved car inside ego corridor -> EVICT
+        [0.0, 10.0, 0.8],   # moved car ahead on ray (camera now sees road at 25m) -> EVICT
+        [0.0, 25.0, 0.8],   # static wall at camera depth 25m -> KEEP
+    ], np.float64)
+    cols = np.full((4, 3), 120, np.uint8)
+    foot = np.full(4, 0.1, np.float64)
+    mem.add(pts, cols, foot, t_s=1.0)
+    cam = F.CameraPose(
+        cam_id="main", pos=(0.0, 0.0, 0.8), right=(1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0),
+        fwd=(0.0, 1.0, 0.0), width=11, height=11, fx=50.0, fy=50.0, cx=5.5, cy=5.5,
+        near_m=0.05, far_m=300.0,
+    )
+    depth = np.full((11, 11), 25.0, np.float64)
+    dropped = mem.carve_dynamic(lambda p: p, [(cam, depth)])
+    assert dropped == 2
+    rem, _, _, _ = mem.points(1.5)
+    assert rem.shape[0] == 2
+    ys = sorted(rem[:, 1].tolist())
+    assert abs(ys[0] - 0.0) < 1e-4 and abs(ys[1] - 25.0) < 1e-4

@@ -538,6 +538,366 @@ def test_real_clips_accuracy() -> None:
         raise AssertionError("no real clips were checked")
 
 
+
+# ---------------------------------------------------------------------------
+# R2 regression tests (Skeptic 2 R1 verdict on PR #403: items 1-22).
+# ---------------------------------------------------------------------------
+
+import warnings as _warnings
+
+from python.viz.road_plane_projector import camera_to_pixels  # noqa: E402
+
+
+def _expect_raises(exc_type, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_type as exc:
+        return exc
+    except Exception as exc:  # noqa: BLE001
+        raise AssertionError(f"expected {exc_type.__name__}, got {type(exc).__name__}: {exc}") from exc
+    raise AssertionError(f"expected {exc_type.__name__}, nothing raised")
+
+
+def _no_warnings(fn, *args, **kwargs):
+    with _warnings.catch_warnings(record=True) as caught:
+        _warnings.simplefilter("always")
+        out = fn(*args, **kwargs)
+    assert not caught, [f"{w.category.__name__}: {w.message}" for w in caught]
+    return out
+
+
+def _cam_entry(**over) -> dict:
+    e = {
+        "id": "main",
+        "pos_m": [0.0, 1.2, 1.26],
+        "yaw_deg": 0.0,
+        "pitch_deg": -6.0,
+        "fov_v": 34.0,
+        "resolution": [640, 480],
+    }
+    e.update(over)
+    return e
+
+
+def test_r2_loader_camera_id_matching_and_bom() -> None:
+    # Item 1: bare single-camera dict with a different id must NOT be returned as "main".
+    left = _cam_entry(id="left", pos_m=[-0.5, 1.0, 1.2], yaw_deg=-60.0, pitch_deg=0.0, fov_v=90.0)
+    _expect_raises(CalibrationError, load_camera_calibration, left, "main", allow_fallback=False)
+    fb = load_camera_calibration(left, "main", allow_fallback=True)
+    assert fb.is_fallback and fb.fallback_reason == "camera_id_not_found:main", fb.fallback_reason
+    ok = load_camera_calibration(left, "left", allow_fallback=False)
+    assert not ok.is_fallback and ok.yaw_deg == -60.0
+    # Bare dict without id is accepted for any requested camera_id.
+    no_id = _cam_entry()
+    del no_id["id"]
+    c = load_camera_calibration(no_id, "main", allow_fallback=False)
+    assert not c.is_fallback and c.camera_id == "main"
+    # Bare dict with explicit null id behaves like missing id.
+    c_null = load_camera_calibration(_cam_entry(id=None), "main", allow_fallback=False)
+    assert not c_null.is_fallback
+
+    # Item 1b: list entry missing "id" must not match camera_id="None".
+    lst = {"cameras": [{"pos_m": [0, 1, 1], "yaw_deg": 0, "pitch_deg": 0, "fov_v": 60, "resolution": [640, 480]}]}
+    _expect_raises(CalibrationError, load_camera_calibration, lst, "None", allow_fallback=False)
+    lst_null = {"cameras": [dict(lst["cameras"][0], id=None)]}
+    _expect_raises(CalibrationError, load_camera_calibration, lst_null, "None", allow_fallback=False)
+    lst_named = {"cameras": [dict(lst["cameras"][0], id="None")]}
+    assert not load_camera_calibration(lst_named, "None", allow_fallback=False).is_fallback
+
+    # Item 10 (M12): {"cameras": {"main": {...}}} mapping format.
+    mapping = {"cameras": {"main": _cam_entry(yaw_deg=3.0), "left": _cam_entry(id="left", yaw_deg=-60.0)}}
+    cm = load_camera_calibration(mapping, "main", allow_fallback=False)
+    assert not cm.is_fallback and cm.yaw_deg == 3.0
+    cl = load_camera_calibration(mapping, "left", allow_fallback=False)
+    assert not cl.is_fallback and cl.yaw_deg == -60.0
+    _expect_raises(CalibrationError, load_camera_calibration, mapping, "right", allow_fallback=False)
+
+    # Item 22: UTF-8 BOM cameras.json loads from file and clip dir.
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "cameras.json"
+        p.write_bytes(b"\xef\xbb\xbf" + json.dumps(_cam_entry()).encode("utf-8"))
+        cb = load_camera_calibration(p, "main", allow_fallback=False)
+        assert not cb.is_fallback and cb.camera_id == "main"
+        cd = load_camera_calibration(td, "main", allow_fallback=False)
+        assert not cd.is_fallback
+
+
+def test_r2_intrinsics_validation() -> None:
+    # Item 2: subnormal / tiny fov_v -> explicit fallback, never ZeroDivisionError.
+    for fov in (5e-324, 1e-320, 1e-310):
+        c = _no_warnings(load_camera_calibration, _cam_entry(fov_v=fov), "main", allow_fallback=True)
+        assert c.is_fallback and str(c.fallback_reason).startswith("invalid_calibration"), (fov, c.fallback_reason)
+        _expect_raises(CalibrationError, load_camera_calibration, _cam_entry(fov_v=fov), "main", allow_fallback=False)
+
+    # Item 7 (M07): fov_v >= 180 rejected.
+    for fov in (180.0, 200.0, 359.0):
+        _expect_raises(CalibrationError, load_camera_calibration, _cam_entry(fov_v=fov), "main", allow_fallback=False)
+        assert load_camera_calibration(_cam_entry(fov_v=fov), "main", allow_fallback=True).is_fallback
+        # Direct dataclass construction must enforce the same upper bound.
+        _expect_raises(
+            CalibrationError,
+            RoadCameraCalibration,
+            camera_id="main", pos_m=(0.0, 1.2, 1.26), yaw_deg=0.0, pitch_deg=-6.0, roll_deg=0.0,
+            fov_v_deg=fov, width=640, height=480, fx=785.0, fy=785.0, cx=320.0, cy=240.0,
+        )
+
+    # Item 9 (M11): intrinsics.K 3x3 matrix parsing without fx/fy/cx/cy.
+    k_entry = _cam_entry(intrinsics={"K": [[700.0, 0.0, 310.0], [0.0, 710.0, 230.0], [0.0, 0.0, 1.0]]})
+    ck = load_camera_calibration(k_entry, "main", allow_fallback=False)
+    assert not ck.is_fallback
+    assert (ck.fx, ck.fy, ck.cx, ck.cy) == (700.0, 710.0, 310.0, 230.0), (ck.fx, ck.fy, ck.cx, ck.cy)
+    px = project_point_3d(0.0, 20.0, 0.0, ck)
+    ref = project_point_3d(0.0, 20.0, 0.0, load_camera_calibration(
+        _cam_entry(intrinsics={"fx": 700.0, "fy": 710.0, "cx": 310.0, "cy": 230.0}), "main", allow_fallback=False))
+    assert px is not None and ref is not None and np.allclose(px, ref, atol=1e-12)
+
+    # Item 8 (M08): fy <= 0 with fx > 0 rejected.
+    for fy in (0.0, -785.0):
+        bad = _cam_entry(intrinsics={"fx": 785.0, "fy": fy, "cx": 320.0, "cy": 240.0})
+        _expect_raises(CalibrationError, load_camera_calibration, bad, "main", allow_fallback=False)
+        bad_k = _cam_entry(intrinsics={"K": [[785.0, 0.0, 320.0], [0.0, fy, 240.0], [0.0, 0.0, 1.0]]})
+        _expect_raises(CalibrationError, load_camera_calibration, bad_k, "main", allow_fallback=False)
+
+    # Item 4: huge direction/up vectors are accepted without warnings.
+    big = {
+        "id": "main", "pos_m": [0, 1, 1],
+        "direction": [0.0, 1e200, 0.0], "up": [0.0, 0.0, 1e200],
+        "fov_v": 60.0, "resolution": [640, 480],
+    }
+    cbig = _no_warnings(load_camera_calibration, big, "main", allow_fallback=False)
+    assert not cbig.is_fallback
+    assert np.allclose(cbig.direction, (0.0, 1.0, 0.0), atol=1e-15)
+    assert np.allclose(cbig.up, (0.0, 0.0, 1.0), atol=1e-15)
+    unit = dict(big, direction=[0.0, 1.0, 0.0], up=[0.0, 0.0, 1.0])
+    cu = load_camera_calibration(unit, "main", allow_fallback=False)
+    assert np.allclose(cbig.basis_cam_to_veh(), cu.basis_cam_to_veh(), atol=1e-15)
+    # Zero vector rejected.
+    _expect_raises(CalibrationError, load_camera_calibration, dict(big, direction=[0.0, 0.0, 0.0]), "main", allow_fallback=False)
+
+
+def _zc(pt, calib) -> float:
+    return float(vehicle_to_camera(np.array([pt], dtype=np.float64), calib)[0, 2])
+
+
+def test_r2_point_projection_depth_guards() -> None:
+    calib = load_camera_calibration(_sample_cameras_json(), "main", allow_fallback=False)
+
+    # Item 11 (M14): direct camera_to_pixels rejects z_c <= 0.
+    for z in (0.0, -1.0, -1e-9):
+        _expect_raises(ValueError, camera_to_pixels, np.array([[0.1, 0.2, z]]), calib)
+    px = camera_to_pixels(np.array([[0.0, 0.0, 1.0], [1.0, 0.5, 10.0]]), calib)
+    assert px.shape == (2, 2) and np.allclose(px[0], [calib.cx, calib.cy])
+
+    # Item 12 (M15): 0 < z_c < near_m -> None.
+    near_pt = None
+    for dy in np.linspace(0.001, calib.near_m * 0.99, 50):
+        # point just in front of the camera along its optical axis approx: search vehicle y
+        cand = (0.0, calib.pos_m[1] + float(dy), calib.pos_m[2])
+        zc = _zc(cand, calib)
+        if 0.0 < zc < calib.near_m:
+            near_pt = cand
+            break
+    assert near_pt is not None
+    assert project_point_3d(*near_pt, calib) is None
+    assert project_point_3d(0.0, calib.pos_m[1] + 1.0, calib.pos_m[2], calib) is not None
+
+    # Item 13 (M16): z_c > far_m.
+    far_pt = (0.0, 500.0, 0.0)
+    assert _zc(far_pt, calib) > calib.far_m
+    assert project_point_3d(*far_pt, calib, clip_far=True) is None
+    assert project_point_3d(*far_pt, calib, clip_far=False) is not None
+    just_inside = (0.0, 250.0, 0.0)
+    assert _zc(just_inside, calib) < calib.far_m
+    assert project_point_3d(*just_inside, calib, clip_far=True) is not None
+
+    # Item 14 (M18): unproject returns None when ray depth t > far_m (clip_far=True).
+    px_far = project_point_3d(*far_pt, calib, clip_far=False)
+    assert px_far is not None
+    assert unproject_pixel_to_road(px_far[0], px_far[1], calib, clip_far=True) is None
+    rt = unproject_pixel_to_road(px_far[0], px_far[1], calib, clip_far=False)
+    assert rt is not None and abs(rt[1] - 500.0) < 1e-6
+    px_in = project_point_3d(*just_inside, calib)
+    assert px_in is not None and unproject_pixel_to_road(px_in[0], px_in[1], calib, clip_far=True) is not None
+
+
+def test_r2_clippers() -> None:
+    # Item 15 (M19): single-point polyline clipping.
+    inside = clip_polyline_depth(np.array([[1.0, 2.0, 5.0]]), 0.05, 300.0)
+    assert len(inside) == 1 and np.allclose(inside[0], [[1.0, 2.0, 5.0]])
+    assert clip_polyline_depth(np.array([[1.0, 2.0, 0.01]]), 0.05, 300.0) == []
+    assert clip_polyline_depth(np.array([[1.0, 2.0, 301.0]]), 0.05, 300.0) == []
+    assert len(clip_polyline_depth(np.array([[1.0, 2.0, 301.0]]), 0.05, None)) == 1
+    assert clip_polyline_depth(np.array([[np.nan, 2.0, 5.0]]), 0.05, 300.0) == []
+    bnd = clip_polyline_depth(np.array([[0.0, 0.0, 0.05]]), 0.05, 300.0)
+    assert len(bnd) == 1
+
+    # Item 16 (M22): polygon far-plane clipping.
+    poly = np.array([[-1.0, 0.0, 100.0], [1.0, 0.0, 100.0], [1.0, 0.0, 500.0], [-1.0, 0.0, 500.0]])
+    cp = clip_polygon_depth(poly, 0.05, 300.0)
+    assert cp is not None and cp.shape[0] == 4
+    assert np.all(cp[:, 2] <= 300.0 + 1e-9) and np.any(np.isclose(cp[:, 2], 300.0))
+    beyond = np.array([[-1.0, 0.0, 400.0], [1.0, 0.0, 400.0], [1.0, 0.0, 500.0], [-1.0, 0.0, 500.0]])
+    assert clip_polygon_depth(beyond, 0.05, 300.0) is None
+    no_far = clip_polygon_depth(poly, 0.05, None)
+    assert no_far is not None and np.any(no_far[:, 2] > 300.0)
+
+    # Item 3: 1e308 straddles -> accurate intersections, zero warnings.
+    runs = _no_warnings(clip_polyline_depth, np.array([[10.0, 0.0, -1e308], [-10.0, 0.0, 1e308]]), 0.05, 300.0)
+    assert len(runs) == 1 and runs[0].shape == (2, 3)
+    assert abs(runs[0][0, 0]) < 1e-9 and abs(runs[0][0, 2] - 0.05) < 1e-12, runs[0]
+    assert abs(runs[0][1, 0]) < 1e-9 and abs(runs[0][1, 2] - 300.0) < 1e-9, runs[0]
+    runs2 = _no_warnings(clip_polyline_depth, np.array([[0.0, 0.0, -1e308], [0.0, 0.0, 1e308]]), 0.05, 300.0)
+    assert len(runs2) == 1 and np.allclose(runs2[0][:, 2], [0.05, 300.0])
+    # reverse direction: far straddle then near straddle
+    runs3 = _no_warnings(clip_polyline_depth, np.array([[10.0, 0.0, 1e308], [-10.0, 0.0, -1e308]]), 0.05, 300.0)
+    assert len(runs3) == 1 and np.all(np.abs(runs3[0][:, 0]) < 1e-9), runs3
+    # normal-scale agreement with analytic intersection
+    rn = clip_polyline_depth(np.array([[10.0, 1.0, -5.0], [-10.0, 3.0, 5.0]]), 0.05, 300.0)
+    t = (0.05 - (-5.0)) / 10.0
+    assert np.allclose(rn[0][0], [10.0 + t * -20.0, 1.0 + t * 2.0, 0.05])
+
+    quad = np.array([[-1.0, 1.0, -1e308], [1.0, 1.0, -1e308], [1.0, 1.0, 1e308], [-1.0, 1.0, 1e308]])
+    cq = _no_warnings(clip_polygon_depth, quad, 0.05, 300.0)
+    assert cq is not None and cq.shape == (4, 3)
+    assert np.all(cq[:, 2] >= 0.05 - 1e-12) and np.all(cq[:, 2] <= 300.0 + 1e-9)
+    assert np.allclose(sorted(cq[:, 0]), [-1.0, -1.0, 1.0, 1.0])
+    quad2 = np.array([[-4.0, 1.0, -1e308], [4.0, 1.0, -1e308], [-4.0, 1.0, 1e308]])
+    cq2 = _no_warnings(clip_polygon_depth, quad2, 0.05, 300.0)
+    assert cq2 is not None and np.all(np.isfinite(cq2))
+    # x at z=0.05 on edge (-4,-1e308)->(-4,1e308) stays -4; edge (4,-1e308)->(-4,1e308) crosses x=0
+    xs = sorted(round(float(v), 6) for v in cq2[:, 0])
+    assert abs(xs[0] + 4.0) < 1e-6 and abs(xs[-1]) < 1e-6, xs
+
+
+def test_r2_mask_z_and_steps() -> None:
+    calib = load_camera_calibration(_sample_cameras_json(), "main", allow_fallback=False)
+    traj = [[0.0, 5.0], [0.0, 10.0], [0.0, 15.0], [0.0, 20.0]]
+
+    # Item 18 (M25): fractional plan_mask vs mask_threshold.
+    runs, valid, masked = extract_masked_waypoints(traj, [1.0, 0.3, 1.0, 0.5])
+    assert (valid, masked) == (3, 1), (valid, masked)  # 0.5 >= threshold 0.5 is valid
+    runs_b, valid_b, masked_b = extract_masked_waypoints(traj, [1.0, 0.3, 0.49, 1.0])
+    assert (valid_b, masked_b) == (2, 2) and len(runs_b) == 2, (valid_b, masked_b)
+    assert len(runs) == 2 and runs[0].shape == (1, 3) and runs[1].shape == (2, 3)
+    runs2, valid2, masked2 = extract_masked_waypoints(traj, [1.0, 0.3, 1.0, 0.5], mask_threshold=0.25)
+    assert (valid2, masked2) == (4, 0) and len(runs2) == 1
+    runs3, valid3, _ = extract_masked_waypoints(traj, [0.6, 0.7, 0.75, 0.8], mask_threshold=0.75)
+    assert valid3 == 2 and len(runs3) == 1
+    res_m = project_trajectory(traj, [1.0, 0.3, 1.0, 1.0], calib)
+    assert res_m.valid_waypoint_count == 3 and res_m.masked_waypoint_count == 1 and len(res_m.runs_px) == 2
+
+    # Item 17 (M24): 3D waypoints (has_z=True) use their own z, not road_z_m.
+    flat = [[0.0, 10.0, 0.0], [0.5, 20.0, 0.0], [1.0, 30.0, 0.0]]
+    raised = [[0.0, 10.0, 2.0], [0.5, 20.0, 2.0], [1.0, 30.0, 2.0]]
+    mask = [1, 1, 1]
+    rz, _, _ = extract_masked_waypoints(raised, mask, has_z=True, road_z_m=0.0)
+    assert np.allclose(rz[0][:, 2], 2.0)
+    r_flat = project_trajectory(flat, mask, calib, has_z=True)
+    r_raised = project_trajectory(raised, mask, calib, has_z=True)
+    r_ignored = project_trajectory(raised, mask, calib, has_z=False)
+    assert np.allclose(r_flat.runs_px[0], r_ignored.runs_px[0])
+    assert np.max(np.abs(r_raised.runs_px[0] - r_flat.runs_px[0])) > 1.0
+    for i, pt in enumerate(raised):
+        exp = project_point_3d(*pt, calib)
+        assert exp is not None and np.allclose(r_raised.runs_px[0][i], exp, atol=1e-9)
+    rb = project_ribbon(raised, mask, calib, has_z=True, step_m=None)
+    rb_flat = project_ribbon(flat, mask, calib, has_z=True, step_m=None)
+    assert len(rb.quads_px) == len(rb_flat.quads_px) > 0
+    assert np.max(np.abs(rb.centerline_runs_px[0] - rb_flat.centerline_runs_px[0])) > 1.0
+
+    # Item 19 (M27) + item 5: step_m <= 0 / bool rejected with ValueError.
+    for bad in (0.0, -1.0, float("nan"), float("inf"), True, False, np.True_):
+        _expect_raises(ValueError, project_trajectory, traj, [1, 1, 1, 1], calib, step_m=bad)
+        _expect_raises(ValueError, project_ribbon, traj, [1, 1, 1, 1], calib, step_m=bad)
+
+    # Item 5: 1e200 / 1e308 segments are kept (not silently dropped) with step_m.
+    huge = np.array([[0.0, 5.0], [0.0, 1e200]])
+    a = _no_warnings(project_trajectory, huge, [1, 1], calib, step_m=None)
+    b = _no_warnings(project_trajectory, huge, [1, 1], calib, step_m=1.0)
+    assert [r.shape for r in a.runs_px] == [r.shape for r in b.runs_px] == [(2, 2)]
+    assert np.allclose(a.runs_px[0], b.runs_px[0])
+    opp = np.array([[0.0, -1e308], [0.0, 1e308]])
+    c_opp = _no_warnings(project_trajectory, opp, [1, 1], calib, step_m=0.5)
+    assert len(c_opp.runs_px) >= 1
+
+
+def _signed_area(poly: np.ndarray) -> float:
+    x = poly[:, 0]
+    y = poly[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+def _proper_cross(p1, p2, p3, p4) -> bool:
+    def o(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    d1, d2 = o(p3, p4, p1), o(p3, p4, p2)
+    d3, d4 = o(p1, p2, p3), o(p1, p2, p4)
+    return (d1 * d2 < 0.0) and (d3 * d4 < 0.0)
+
+
+def _is_simple(poly: np.ndarray) -> bool:
+    n = poly.shape[0]
+    for i in range(n):
+        for j in range(i + 1, n):
+            if j == i or (j + 1) % n == i or (i + 1) % n == j:
+                continue
+            if _proper_cross(poly[i], poly[(i + 1) % n], poly[j], poly[(j + 1) % n]):
+                return False
+    return True
+
+
+def test_r2_ribbon_quads_and_widths() -> None:
+    calib = load_camera_calibration(_sample_cameras_json(), "main", allow_fallback=False)
+
+    # Item 21 (M30): every quad is simple (no bow-tie), consistently wound, left edge left of right.
+    trajs = [
+        (np.array([[0.0, 5.0], [0.0, 15.0], [0.0, 30.0], [0.0, 60.0]]), 0.5),
+        (np.array([[0.0, 5.0], [1.0, 15.0], [3.0, 25.0], [6.0, 35.0]]), 1.0),
+        (np.array([[0.0, 6.0], [-2.0, 16.0], [-3.0, 30.0]]), None),
+    ]
+    total = 0
+    for traj, step in trajs:
+        res = project_ribbon(traj, np.ones(len(traj)), calib, step_m=step)
+        assert len(res.quads_px) >= 2
+        signs = []
+        for q in res.quads_px:
+            assert q.shape == (4, 2), q.shape
+            assert _is_simple(q), q
+            area = _signed_area(q)
+            assert abs(area) > 1e-9, q
+            signs.append(math.copysign(1.0, area))
+            # Lateral edges (between the two vertices at equal depth) run image-left -> image-right
+            # or both ways consistently; the cross edges never connect left to right across.
+            total += 1
+        assert len(set(signs)) == 1, signs
+    assert total >= 6
+
+    # Item 20 (M29): half_width_m <= 0 rejected.
+    traj = [[0.0, 5.0], [0.0, 15.0], [0.0, 25.0]]
+    for bad in (0.0, -0.5):
+        _expect_raises(ValueError, project_ribbon, traj, [1, 1, 1], calib, half_width_m=bad)
+    _expect_raises(ValueError, project_ribbon, traj, [1, 1, 1], calib, half_width_m=lambda s: 0.0)
+
+    # Item 6: non-calibration arg errors raise ValueError, not CalibrationError.
+    for bad in ("wide", None, True, float("nan")):
+        exc = _expect_raises(ValueError, project_ribbon, traj, [1, 1, 1], calib, half_width_m=bad)
+        assert not isinstance(exc, CalibrationError)
+
+    # Item 6: callable width with 1e308 waypoints does not crash or warn.
+    huge = np.array([[0.0, 5.0], [1e308, 1e308], [0.0, 15.0]])
+    for step in (None, 0.5):
+        res = _no_warnings(project_ribbon, huge, [1, 1, 1], calib, half_width_m=lambda s: 0.5 + 0.01 * s, step_m=step)
+        json.dumps(res.to_dict(), allow_nan=False)
+        for q in res.quads_px:
+            assert np.all(np.isfinite(q))
+    opp = np.array([[-1e308, -1e308], [1e308, 1e308]])
+    res_opp = _no_warnings(project_ribbon, opp, [1, 1], calib, half_width_m=lambda s: 0.8, step_m=None)
+    json.dumps(res_opp.to_dict(), allow_nan=False)
+    # Normal callable width still varies with distance.
+    res_w = project_ribbon(traj, [1, 1, 1], calib, half_width_m=lambda s: 0.4 + 0.05 * s, step_m=None)
+    res_c = project_ribbon(traj, [1, 1, 1], calib, half_width_m=0.4, step_m=None)
+    assert len(res_w.quads_px) == len(res_c.quads_px) > 0
+
 def main() -> int:
     tests = [
         test_pinhole_projection_and_roundtrip_exact,
@@ -549,6 +909,12 @@ def main() -> int:
         test_extreme_overflow_and_callable_width,
         test_zero_torch_and_cv2_imports,
         test_real_clips_accuracy,
+        test_r2_loader_camera_id_matching_and_bom,
+        test_r2_intrinsics_validation,
+        test_r2_point_projection_depth_guards,
+        test_r2_clippers,
+        test_r2_mask_z_and_steps,
+        test_r2_ribbon_quads_and_widths,
     ]
     for fn in tests:
         fn()

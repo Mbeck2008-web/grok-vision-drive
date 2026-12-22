@@ -42,6 +42,17 @@ DEFAULT_FAR_M: float = 300.0
 DEFAULT_RIBBON_HALF_WIDTH_M: float = 0.85
 
 _ORTHO_TOL = 1e-2
+_ARC_CAP = 1.0e300
+
+
+def _arg_float(val: Any, name: str) -> float:
+    """Validate a non-calibration numeric argument; raises ``ValueError`` (never CalibrationError)."""
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite number, got {type(val).__name__}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return out
 _NORM_EPS = 1e-9
 
 
@@ -104,15 +115,30 @@ def _dir_up_to_basis(
     """Build and validate orthonormal ``(right, down, forward)`` from ``(direction, up)``."""
     d = np.array(direction, dtype=np.float64)
     u = np.array(up, dtype=np.float64)
-    dn = float(np.linalg.norm(d))
-    un = float(np.linalg.norm(u))
-    if not (math.isfinite(dn) and dn > _NORM_EPS):
+    # Scale by max-abs first so huge (e.g. 1e200) but valid vectors neither overflow
+    # the squared norm nor emit RuntimeWarnings.
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
+        dmax = float(np.max(np.abs(d))) if np.all(np.isfinite(d)) else math.inf
+        umax = float(np.max(np.abs(u))) if np.all(np.isfinite(u)) else math.inf
+        if not (math.isfinite(dmax) and dmax > 0.0):
+            raise CalibrationError("direction vector has zero or non-finite norm")
+        if not (math.isfinite(umax) and umax > 0.0):
+            raise CalibrationError("up vector has zero or non-finite norm")
+        ds = d / dmax
+        us = u / umax
+        dn = float(np.linalg.norm(ds))
+        un = float(np.linalg.norm(us))
+        forward = ds / dn
+        u_hat = us / un
+        dot_du = float(np.dot(forward, u_hat))
+    # Original-scale magnitude (may be inf for astronomically large inputs; only
+    # used to reject degenerate near-zero vectors).
+    dn_scaled = dmax * dn if dmax <= 1.0 else (dn if dmax > _NORM_EPS else dmax * dn)
+    un_scaled = umax * un if umax <= 1.0 else (un if umax > _NORM_EPS else umax * un)
+    if not (math.isfinite(dn) and dn_scaled > _NORM_EPS):
         raise CalibrationError("direction vector has zero or non-finite norm")
-    if not (math.isfinite(un) and un > _NORM_EPS):
+    if not (math.isfinite(un) and un_scaled > _NORM_EPS):
         raise CalibrationError("up vector has zero or non-finite norm")
-    forward = d / dn
-    u_hat = u / un
-    dot_du = float(np.dot(forward, u_hat))
     if not math.isfinite(dot_du) or abs(dot_du) > _ORTHO_TOL:
         raise CalibrationError(f"direction and up are not orthogonal (dot={dot_du:.4g})")
     right = np.cross(forward, u_hat)
@@ -149,7 +175,12 @@ def _basis_to_euler_deg(
 
 def _derive_intrinsics(width: int, height: int, fov_v_deg: float) -> tuple[float, float, float, float]:
     """Derive square-pixel pinhole ``(fx, fy, cx, cy)`` matching GVD ``cameras.json``."""
-    f = (float(height) * 0.5) / math.tan(math.radians(fov_v_deg) * 0.5)
+    half_tan = math.tan(math.radians(fov_v_deg) * 0.5)
+    if not math.isfinite(half_tan) or half_tan <= 0.0:
+        raise CalibrationError(f"fov_v_deg too small to derive finite focal length, got {fov_v_deg!r}")
+    f = (float(height) * 0.5) / half_tan
+    if not math.isfinite(f) or f <= 0.0:
+        raise CalibrationError(f"derived focal length not finite/positive for fov_v_deg={fov_v_deg!r}")
     cx = float(width) * 0.5
     cy = float(height) * 0.5
     return f, f, cx, cy
@@ -501,7 +532,7 @@ def load_camera_calibration(
         if not p.is_file():
             return _fail(f"missing_cameras_json:{p}")
         try:
-            raw_text = p.read_text(encoding="utf-8")
+            raw_text = p.read_text(encoding="utf-8-sig")
             data = json.loads(raw_text)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             return _fail(f"unreadable_cameras_json:{type(exc).__name__}")
@@ -518,15 +549,23 @@ def load_camera_calibration(
         cams = data["cameras"]
         if isinstance(cams, list):
             for c in cams:
-                if isinstance(c, Mapping) and str(c.get("id")) == camera_id:
+                if (
+                    isinstance(c, Mapping)
+                    and c.get("id") is not None
+                    and str(c.get("id")) == camera_id
+                ):
                     entry = c
                     break
         elif isinstance(cams, Mapping):
             entry = cams.get(camera_id)
         else:
             return _fail("cameras_field_invalid_type")
-    elif str(data.get("id", "")) == camera_id or "pos_m" in data:
-        entry = data
+    elif "pos_m" in data or "id" in data:
+        # Bare single-camera dict: only accept it when it carries no "id" or its
+        # "id" matches the requested camera_id (never silently return another camera).
+        own_id = data.get("id")
+        if "id" not in data or own_id is None or str(own_id) == camera_id:
+            entry = data
 
     if entry is None:
         return _fail(f"camera_id_not_found:{camera_id}")
@@ -636,6 +675,38 @@ def unproject_pixel_to_road(
     return (float(x), float(y), float(rz))
 
 
+def _plane_intersection(a: np.ndarray, b: np.ndarray, plane_z: float) -> np.ndarray | None:
+    """Intersection of segment ``a -> b`` with ``z = plane_z`` (overflow-safe).
+
+    Uses halved z values so ``zb - za`` cannot overflow for |z| near 1e308, and a
+    convex combination ``(1 - t) * a + t * b`` so ``b - a`` cannot overflow either.
+    """
+    za = float(a[2])
+    zb = float(b[2])
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        denom = 0.5 * zb - 0.5 * za
+        if not (abs(denom) > 0.0) or not math.isfinite(denom):
+            return None
+        t = (0.5 * float(plane_z) - 0.5 * za) / denom
+        if not math.isfinite(t):
+            return None
+        t = min(1.0, max(0.0, t))
+        aa = np.asarray(a, dtype=np.float64)
+        bb = np.asarray(b, dtype=np.float64)
+        # Scale x/y by their max magnitude to keep the convex combination finite.
+        inter = np.empty(3, dtype=np.float64)
+        for k in range(2):
+            m = max(abs(float(aa[k])), abs(float(bb[k])))
+            if m > 0.0 and math.isfinite(m):
+                inter[k] = m * ((1.0 - t) * (float(aa[k]) / m) + t * (float(bb[k]) / m))
+            else:
+                inter[k] = (1.0 - t) * float(aa[k]) + t * float(bb[k])
+        inter[2] = plane_z
+    if not np.all(np.isfinite(inter)):
+        return None
+    return inter
+
+
 def _clip_polyline_halfspace(
     pts_cam: np.ndarray, *, plane_z: float, keep_ge: bool
 ) -> list[np.ndarray]:
@@ -679,23 +750,15 @@ def _clip_polyline_halfspace(
         elif ina and not inb:
             if not cur:
                 cur.append(a.copy())
-            denom = zb - za
-            if abs(denom) > 0.0:
-                t = (plane_z - za) / denom
-                inter = a + t * (b - a)
-                inter[2] = plane_z
-                if np.all(np.isfinite(inter)):
-                    cur.append(inter)
+            inter = _plane_intersection(a, b, plane_z)
+            if inter is not None:
+                cur.append(inter)
             _flush()
         elif not ina and inb:
             _flush()
-            denom = zb - za
-            if abs(denom) > 0.0:
-                t = (plane_z - za) / denom
-                inter = a + t * (b - a)
-                inter[2] = plane_z
-                if np.all(np.isfinite(inter)):
-                    cur.append(inter)
+            inter = _plane_intersection(a, b, plane_z)
+            if inter is not None:
+                cur.append(inter)
             cur.append(b.copy())
         else:
             _flush()
@@ -739,21 +802,13 @@ def _clip_polygon_halfspace(
         if ina and inb:
             out.append(b)
         elif ina and not inb:
-            denom = zb - za
-            if abs(denom) > 0.0:
-                t = (plane_z - za) / denom
-                inter = a + t * (b - a)
-                inter[2] = plane_z
-                if np.all(np.isfinite(inter)):
-                    out.append(inter)
+            inter = _plane_intersection(a, b, plane_z)
+            if inter is not None:
+                out.append(inter)
         elif not ina and inb:
-            denom = zb - za
-            if abs(denom) > 0.0:
-                t = (plane_z - za) / denom
-                inter = a + t * (b - a)
-                inter[2] = plane_z
-                if np.all(np.isfinite(inter)):
-                    out.append(inter)
+            inter = _plane_intersection(a, b, plane_z)
+            if inter is not None:
+                out.append(inter)
             out.append(b)
     if len(out) < 3:
         return None
@@ -853,29 +908,97 @@ def extract_masked_waypoints(
     return runs, valid_count, masked_count
 
 
+def _check_step_m(step_m: Any) -> float:
+    if isinstance(step_m, (bool, np.bool_)):
+        raise ValueError(f"step_m must be a positive finite number, got bool {step_m!r}")
+    try:
+        step = float(step_m)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"step_m must be positive and finite, got {step_m!r}") from exc
+    if not math.isfinite(step) or step <= 0.0:
+        raise ValueError(f"step_m must be positive and finite, got {step_m!r}")
+    return step
+
+
+def _segment_lengths(pts: np.ndarray) -> np.ndarray:
+    """Overflow-safe Euclidean lengths of consecutive segments of ``(N, >=2)`` points."""
+    n = pts.shape[0]
+    out = np.zeros(max(0, n - 1), dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for i in range(n - 1):
+            a = np.asarray(pts[i], dtype=np.float64)
+            b = np.asarray(pts[i + 1], dtype=np.float64)
+            d = b - a
+            if not np.all(np.isfinite(d)):
+                # Difference overflowed: compute in halved coordinates.
+                d = 0.5 * b - 0.5 * a
+                scale2 = 2.0
+            else:
+                scale2 = 1.0
+            m = float(np.max(np.abs(d))) if d.size else 0.0
+            if not math.isfinite(m):
+                out[i] = math.inf
+                continue
+            if m == 0.0:
+                out[i] = 0.0
+                continue
+            out[i] = scale2 * m * float(np.sqrt(np.sum((d / m) ** 2)))
+    return out
+
+
 def _densify_run(pts: np.ndarray, step_m: float | None) -> np.ndarray:
     """Linearly densify a 3D polyline so no segment exceeds ``step_m`` metres."""
+    if step_m is not None:
+        _check_step_m(step_m)
     if step_m is None or pts.shape[0] < 2:
         return pts
     step = float(step_m)
-    if not math.isfinite(step) or step <= 0.0:
-        raise ValueError(f"step_m must be positive and finite, got {step_m!r}")
+    lens = _segment_lengths(pts)
     out: list[np.ndarray] = [pts[0]]
     for i in range(pts.shape[0] - 1):
         a = pts[i]
         b = pts[i + 1]
+        seg_len = float(lens[i])
+        if math.isfinite(seg_len) and seg_len <= 1e-9:
+            # Degenerate (duplicate) segment: keep previous behavior of skipping.
+            continue
+        if not math.isfinite(seg_len) or seg_len / step > 2000.0:
+            # Huge/non-finite segment: keep both endpoints without subdividing,
+            # never drop the segment.
+            out.append(np.asarray(b, dtype=np.float64).copy())
+            continue
         with np.errstate(over="ignore", invalid="ignore"):
             d = b - a
-            seg_len = float(np.linalg.norm(d))
-        if not math.isfinite(seg_len) or seg_len <= 1e-9:
-            continue
         n_sub = max(1, int(math.ceil(seg_len / step)))
-        # Cap per-segment subdivision to prevent memory blowup on extreme coordinates.
         n_sub = min(n_sub, 2000)
         for k in range(1, n_sub + 1):
             t = k / float(n_sub)
-            out.append(a + t * d)
+            with np.errstate(over="ignore", invalid="ignore"):
+                if np.all(np.isfinite(d)):
+                    out.append(a + t * d)
+                else:
+                    out.append((1.0 - t) * a + t * b)
     return np.asarray(out, dtype=np.float64)
+
+
+def _safe_delta(b: float, a: float) -> float:
+    """Overflow-safe ``b - a`` (halved coordinates when the difference overflows)."""
+    b = float(b)
+    a = float(a)
+    with np.errstate(over="ignore", invalid="ignore"):
+        d = b - a
+        if not math.isfinite(d) and math.isfinite(a) and math.isfinite(b):
+            d = 2.0 * (0.5 * b - 0.5 * a)
+    return float(d)
+
+
+def _safe_hypot(dx: float, dy: float) -> float:
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        return math.inf
+    m = max(abs(dx), abs(dy))
+    if m == 0.0:
+        return 0.0
+    return m * math.hypot(dx / m, dy / m)
 
 
 def _compute_xy_normals(pts: np.ndarray) -> np.ndarray:
@@ -890,18 +1013,18 @@ def _compute_xy_normals(pts: np.ndarray) -> np.ndarray:
 
     for i in range(n):
         if i == 0:
-            dx = float(pts[1, 0] - pts[0, 0])
-            dy = float(pts[1, 1] - pts[0, 1])
+            dx = _safe_delta(pts[1, 0], pts[0, 0])
+            dy = _safe_delta(pts[1, 1], pts[0, 1])
         elif i == n - 1:
-            dx = float(pts[n - 1, 0] - pts[n - 2, 0])
-            dy = float(pts[n - 1, 1] - pts[n - 2, 1])
+            dx = _safe_delta(pts[n - 1, 0], pts[n - 2, 0])
+            dy = _safe_delta(pts[n - 1, 1], pts[n - 2, 1])
         else:
-            dx = float(pts[i + 1, 0] - pts[i - 1, 0])
-            dy = float(pts[i + 1, 1] - pts[i - 1, 1])
-            if math.hypot(dx, dy) < 1e-9:
-                dx = float(pts[i + 1, 0] - pts[i, 0])
-                dy = float(pts[i + 1, 1] - pts[i, 1])
-        norm = math.hypot(dx, dy)
+            dx = _safe_delta(pts[i + 1, 0], pts[i - 1, 0])
+            dy = _safe_delta(pts[i + 1, 1], pts[i - 1, 1])
+            if _safe_hypot(dx, dy) < 1e-9:
+                dx = _safe_delta(pts[i + 1, 0], pts[i, 0])
+                dy = _safe_delta(pts[i + 1, 1], pts[i, 1])
+        norm = _safe_hypot(dx, dy)
         if not math.isfinite(norm) or norm < 1e-9:
             normals[i] = normals[i - 1] if i > 0 else (1.0, 0.0, 0.0)
         else:
@@ -1074,7 +1197,7 @@ def project_ribbon(
     space, then projects to 2D pixel coordinates.
     """
     if not callable(half_width_m):
-        hw_const = _strict_float(half_width_m, "half_width_m")
+        hw_const = _arg_float(half_width_m, "half_width_m")
         if hw_const <= 0.0:
             raise ValueError(f"half_width_m must be positive, got {hw_const}")
     else:
@@ -1114,17 +1237,36 @@ def project_ribbon(
             widths = np.full(dense.shape[0], hw_const, dtype=np.float64)
         else:
             if dense.shape[0] > 1:
-                with np.errstate(over="ignore", invalid="ignore"):
-                    diffs = np.diff(dense[:, :2], axis=0)
-                    seg_lens = np.hypot(diffs[:, 0], diffs[:, 1])
-                    arc_s = np.concatenate(([0.0], np.cumsum(seg_lens)))
+                seg_lens = _segment_lengths(dense[:, :2])
+                acc = [0.0]
+                for sl in seg_lens:
+                    sl_f = float(sl) if math.isfinite(float(sl)) else _ARC_CAP
+                    prev = acc[-1]
+                    acc.append(_ARC_CAP if (sl_f >= _ARC_CAP or prev >= _ARC_CAP - sl_f) else prev + sl_f)
+                arc_s = np.asarray(acc, dtype=np.float64)
             else:
                 arc_s = np.array([0.0], dtype=np.float64)
+            # Keep arc length finite so callbacks never see inf.
+            arc_s = np.where(np.isfinite(arc_s), arc_s, _ARC_CAP)
+            arc_s = np.minimum(arc_s, _ARC_CAP)
             w_list = []
+            last_w: float | None = None
             for s in arc_s:
-                w = _strict_float(half_width_m(float(s)), "half_width_m(s)")
+                s_f = float(s)
+                try:
+                    raw_w = half_width_m(s_f)
+                except (OverflowError, FloatingPointError):
+                    raw_w = math.inf
+                try:
+                    w = _arg_float(raw_w, "half_width_m(s)")
+                except ValueError:
+                    # Width overflowed for an extreme arc length: hold last finite width.
+                    if last_w is None:
+                        raise
+                    w = last_w
                 if w <= 0.0:
-                    raise ValueError(f"half_width_m({s}) must be positive, got {w}")
+                    raise ValueError(f"half_width_m({s_f}) must be positive, got {w}")
+                last_w = w
                 w_list.append(w)
             widths = np.asarray(w_list, dtype=np.float64)
 

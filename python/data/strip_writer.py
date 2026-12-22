@@ -240,9 +240,10 @@ def read_state_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            rows.append(json.loads(line))
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                rows.append(json.loads(line))
     return rows
 
 
@@ -286,6 +287,7 @@ class StripWriter:
         self.strips.mkdir(parents=True, exist_ok=True)
         self.state_path = self.root / "state.jsonl"
         self._session = _new_session_id()
+        self._row_count = 0
         self._n = self._next_index()
         # A new session has no previous strip. dt_s on its first line is null.
         self._prev_t: float | None = None
@@ -293,14 +295,22 @@ class StripWriter:
 
     def _next_index(self) -> int:
         used: set[int] = set()
-        for row in read_state_jsonl(self.state_path):
-            raw = row.get("i")
-            if isinstance(raw, bool):
-                continue
-            try:
-                used.add(int(raw))
-            except (TypeError, ValueError):
-                continue
+        row_count = 0
+        if self.state_path.is_file():
+            with self.state_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    row_count += 1
+                    raw = row.get("i")
+                    if isinstance(raw, bool):
+                        continue
+                    try:
+                        used.add(int(raw))
+                    except (TypeError, ValueError):
+                        continue
+        self._row_count = row_count
         if self.strips.is_dir():
             for path in self.strips.iterdir():
                 if not path.is_file():
@@ -333,7 +343,7 @@ class StripWriter:
             "gap_px": GAP_PX,
             "order": list(STRIP_ORDER),
             "sectors": sectors,
-            "n_strips": len(read_state_jsonl(self.state_path)),
+            "n_strips": self._row_count,
             "fixed_hz": None,
             "note": (
                 "One JPEG per tick, written as it arrives. "
@@ -378,6 +388,7 @@ class StripWriter:
             # The jpeg stays. Crash recovery and a failed state line do not delete it.
             self._n = idx + 1
             raise
+        self._row_count += 1
         self._n = idx + 1
         self._prev_t = t_store
         self._write_meta()

@@ -829,6 +829,30 @@ def test_real_beamng_clip015() -> None:
     )
 
 
+
+def test_r3_manifest_type_guards() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        for k, payload in enumerate(["[1, 2]", '"str"', "5", "null", "true"]):
+            b = _write_synthetic_bundle(tdp / f"list_{k}", num_frames=1)
+            (b / "manifest.json").write_text(payload, encoding="utf-8")
+            _expect_rerender_error(lambda b=b: load_bundle_frames(b), f"non-object manifest {payload}")
+            _expect_rerender_error(
+                lambda b=b: run_offline_rerender(b, tdp / f"o_{k}", RerenderConfig(enabled=True)),
+                f"non-object manifest via run {payload}",
+            )
+        for k, fc in enumerate(["abc", None, True, False, 1.0, [1], {"n": 1}]):
+            b = _write_synthetic_bundle(tdp / f"fc_{k}", num_frames=1)
+            _rewrite_manifest(b, lambda m, fc=fc: m.__setitem__("frame_count", fc))
+            _expect_rerender_error(lambda b=b: load_bundle_frames(b), f"frame_count={fc!r}")
+            _expect_rerender_error(lambda b=b: load_bundle_frames(b, verify_checksums=False), f"frame_count={fc!r} (no verify)")
+        # valid integer frame_count still loads; mismatched integer still rejected
+        b = _write_synthetic_bundle(tdp / "ok", num_frames=2)
+        assert len(load_bundle_frames(b).frames) == 2
+        _rewrite_manifest(b, lambda m: m.__setitem__("frame_count", 3))
+        _expect_rerender_error(lambda: load_bundle_frames(b), "frame_count mismatch")
+    print("R3 manifest object guard & integer frame_count guard OK")
+
 def main() -> int:
     test_default_off_and_noop()
     test_seen_pixel_lock_and_pluggable_tiers()
@@ -841,6 +865,7 @@ def main() -> int:
     test_r2_bundle_corrupt_inputs_wrapped()
     test_r2_video_guards()
     test_r2_surviving_mutant_guards()
+    test_r3_manifest_type_guards()
     test_real_beamng_clip015()
     print("test_rv_offline_rerender: all OK")
     return 0

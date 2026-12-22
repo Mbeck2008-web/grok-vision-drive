@@ -273,6 +273,8 @@ def load_bundle_frames(
         manifest = json.loads(mpath.read_text(encoding="utf-8"))
     except Exception as exc:
         raise RvRerenderError(f"invalid manifest.json: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise RvRerenderError(f"manifest.json must be a JSON object, got {type(manifest).__name__}")
 
     if manifest.get("format") != BUNDLE_FORMAT:
         raise RvRerenderError(f"unexpected bundle format: {manifest.get('format')!r}")
@@ -306,6 +308,9 @@ def load_bundle_frames(
     except (ValueError, OSError) as exc:  # json.JSONDecodeError is a ValueError
         raise RvRerenderError(f"invalid poses.json: {exc}") from exc
     pose_rows = poses_obj.get("frames") if isinstance(poses_obj, dict) else None
+    frame_count = manifest.get("frame_count", -1)
+    if isinstance(frame_count, bool) or not isinstance(frame_count, int):
+        raise RvRerenderError(f"manifest.frame_count must be an integer, got {frame_count!r}")
     if not isinstance(pose_rows, list) or len(pose_rows) != int(manifest.get("frame_count", -1)):
         raise RvRerenderError("poses.json frame count does not match manifest.frame_count")
 

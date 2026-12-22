@@ -661,6 +661,76 @@ def r2_m2_stop_events_bigint_t_v_is_stop_event_error() -> None:
     ok("r2_m2_stop_events_bigint_t_v_is_stop_event_error")
 
 
+def r3_stop_events_survivor_pins() -> None:
+    """R3: pin the 7 stop_events mutants that survived Skeptic R2 (SE-129/150/210a/217a/217b/269a/234a)."""
+    # SE-129: tuple stops are accepted exactly like list stops.
+    rows = _approach()
+    base = SE.score(rows)
+    tup = [dict(r, stops=tuple(dict(s) for s in r["stops"])) for r in rows]
+    res = SE.score(tup)
+    assert res["events"] == base["events"] == 1 and res["detail"] == base["detail"], (res["detail"], base["detail"])
+
+    # SE-150: a stop target with no "y" is not in the window (no KeyError); the false brake counts.
+    fb = [{"t": i * 0.1, "v": 10.0, "split": "holdout", "source": "s", "ctl_brake": 0.9 if i == 10 else 0.0,
+           "stops": []} for i in range(30)]
+    fb[10]["stops"] = [{"id": "z", "cls": "stop_sign", "x": 0.0}]
+    assert SE.score(fb)["false_brakes"] == 1
+    assert SE._in_window({"id": "z", "cls": "stop_sign"}) is False
+
+    # SE-210a / SE-217a: id-less mapping targets are ignored wherever they sit (no KeyError).
+    for pos in ("before", "after"):
+        rr = _approach()
+        for r in rr:
+            junk = {"cls": "stop_sign", "x": 0.0, "y": 5.0}
+            r["stops"] = [junk, *r["stops"]] if pos == "before" else [*r["stops"], junk]
+        res = SE.score(rr)
+        assert res["events"] == 1 and res["detail"][0]["id"] == "a", (pos, res["detail"])
+
+    # SE-217b: junk non-mapping entries before the match in the entry row (no TypeError).
+    rr = _approach()
+    rr[0]["stops"] = [None, "x", 3, *rr[0]["stops"]]
+    res = SE.score(rr)
+    assert res["events"] == 1 and res["detail"] == base["detail"], res["detail"]
+
+    # SE-269a: red->green path (flag False) with an id-less mapping target in the window rows.
+    rg = _approach(cls="traffic_light", stop_at=None)
+    for r in rg:
+        r["stops"][0]["state"] = "green" if r["stops"][0]["y"] <= 15.0 else "red"
+        r["stops"] = [{"cls": "traffic_light", "state": "green", "x": 0.0, "y": 5.0}, *r["stops"]]
+    saved = SE.RED_TO_GREEN_PROCEED_IS_MISS
+    try:
+        SE.RED_TO_GREEN_PROCEED_IS_MISS = False
+        assert SE.score(rg)["events"] == 0
+        SE.RED_TO_GREEN_PROCEED_IS_MISS = True
+        on = SE.score(rg)
+        assert on["events"] == 1 and on["missed"] == 1, on["detail"]
+    finally:
+        SE.RED_TO_GREEN_PROCEED_IS_MISS = saved
+    assert SE.RED_TO_GREEN_PROCEED_IS_MISS is True
+
+    # SE-234a: y == -LINE_TOL_M is still inside the window (strict <), so a hold there counts.
+    def hold_at(y_hold: float) -> dict[str, Any]:
+        ys = [6.0, 4.0, 2.0, 0.5, y_hold, y_hold, y_hold, -1.5, -2.0]
+        vs = [5.0, 5.0, 5.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        return SE.score([{"t": round(i * 0.3, 3), "v": v, "split": "holdout", "source": "s", "ctl_brake": 0.0,
+                          "stops": [{"id": "a", "cls": "stop_sign", "x": 0.0, "y": y}]}
+                         for i, (y, v) in enumerate(zip(ys, vs))])
+    edge = hold_at(-SE.LINE_TOL_M)
+    assert edge["events"] == 1 and edge["missed"] == 0, edge["detail"]
+    assert edge["detail"][0]["stop_distance_m"] == -SE.LINE_TOL_M, edge["detail"]
+    past = hold_at(-SE.LINE_TOL_M - 0.001)
+    assert past["events"] == 1 and past["missed"] == 1, past["detail"]
+    ok("r3_stop_events_survivor_pins")
+
+
+def r3_ctl_num_nonfinite_is_missing() -> None:
+    """R3: ctl_targets._num maps NaN/+-inf (and 'nan'/'inf' strings) to None."""
+    for v in (NAN, INF, -INF, "nan", "inf", "-inf"):
+        assert CT._num(v) is None, v
+    assert CT._num(2.5) == 2.5 and CT._num("3") == 3.0
+    ok("r3_ctl_num_nonfinite_is_missing")
+
+
 def stop_events_seeded_fuzz(n: int = 250) -> None:
     rng = random.Random(SEED + 3)
     with warnings.catch_warnings():
@@ -911,6 +981,8 @@ def main() -> None:
         b13_stop_events_non_mapping_row_is_stop_event_error,
         r2_m1_stop_events_inf_bearing_is_none,
         r2_m2_stop_events_bigint_t_v_is_stop_event_error,
+        r3_stop_events_survivor_pins,
+        r3_ctl_num_nonfinite_is_missing,
         stop_events_contract_basics,
         stop_events_seeded_fuzz,
         b14_ctl_bigint_values_are_missing,

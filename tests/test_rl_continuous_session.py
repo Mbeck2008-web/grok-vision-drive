@@ -176,7 +176,7 @@ def test_hindsight_segments_cross_chunk_runup_and_insufficient_flags(tmp_path: P
 def test_r3_midfile_schema_invalid_and_nondict_reopen_extract_export(tmp_path: Path) -> None:
     """Minor A + N28: mid-file schema-invalid dict and non-dict JSON survive reopen -> extract -> export -> index."""
     sdir = tmp_path / "sess_mid_bad"
-    cfg = SessionConfig(
+    cfg = RecorderConfig(
         chunk_max_frames=100,
         chunk_max_duration_s=100.0,
         max_gap_s=2.0,
@@ -186,7 +186,7 @@ def test_r3_midfile_schema_invalid_and_nondict_reopen_extract_export(tmp_path: P
     with ContinuousSessionRecorder(sdir, session_id="midbad", config=cfg) as rec:
         for i in range(30):
             rec.append_frame(ts_s=i * 0.1, speed_mps=10.0)
-        rec.record_action_span(start_ts_s=2.0, end_ts_s=2.2, label="test_ev", span_id="sp_mid")
+        rec.add_span(ActionSpan("sp_mid", 2.0, 2.2, "bad", "test_ev"))
 
     chunk_path = sdir / "chunk_000000.jsonl"
     lines = chunk_path.read_text(encoding="utf-8").splitlines()
@@ -203,10 +203,10 @@ def test_r3_midfile_schema_invalid_and_nondict_reopen_extract_export(tmp_path: P
         assert seg.insufficient_runup is False
         assert len(seg.frames) > 0
         out_dir = tmp_path / "exports_midbad"
-        summary = rec2.export_hindsight_segments(out_dir)
-        assert summary["ready_count"] == 1
+        exported = rec2.export_hindsight_segments(out_dir)
+        assert len(exported) == 1
         ep = rec2.build_episode_index()
-        assert ep.ready_spans == 1
+        assert ep.hindsight_ready_count == 1
         # Appending after mid-file drop never duplicates an existing frame_index.
         new_fr = rec2.append_frame(ts_s=3.0, speed_mps=10.0)
         assert new_fr.frame_index == 30
@@ -214,7 +214,7 @@ def test_r3_midfile_schema_invalid_and_nondict_reopen_extract_export(tmp_path: P
 
 def test_r3_empty_or_corrupt_middle_chunk_and_missing_chunk0_raise(tmp_path: Path) -> None:
     """Minor B + N18: empty/corrupt middle chunk and missing chunk_000000 raise ValueError."""
-    cfg = SessionConfig(chunk_max_frames=10, chunk_max_duration_s=100.0, max_gap_s=2.0)
+    cfg = RecorderConfig(chunk_max_frames=10, chunk_max_duration_s=100.0, max_gap_s=2.0)
 
     # 1. Empty middle chunk (chunk_000001) raises ValueError.
     sdir_empty = tmp_path / "sess_empty_mid"
@@ -280,7 +280,7 @@ def test_r3_span_gap_boundaries_tail_truncation_and_suffix_mutants(tmp_path: Pat
     """Kills N03, N04, N05, N06, N09, N10, N15, N21."""
     # N03, N04, N05, N06: exact no_frames_in_span boundary at span.end_ts_s + max_gap_s.
     sdir = tmp_path / "sess_bounds"
-    cfg = SessionConfig(max_gap_s=2.0, min_pre_event_s=0.0, post_event_s=10.0)
+    cfg = RecorderConfig(max_gap_s=2.0, min_pre_event_s=0.0, post_event_s=10.0)
     with ContinuousSessionRecorder(sdir, session_id="s_bnd", config=cfg) as rec:
         rec.append_frame(ts_s=0.0, speed_mps=5.0)
         rec.append_frame(ts_s=9.9, speed_mps=5.0)
@@ -289,35 +289,35 @@ def test_r3_span_gap_boundaries_tail_truncation_and_suffix_mutants(tmp_path: Pat
         rec.append_frame(ts_s=25.0, speed_mps=5.0)
 
         # N03: span [15.0, 16.0] has anchor at 25.0 > 16.0 + 2.0 -> no_frames_in_span.
-        sp_n03 = rec.record_action_span(start_ts_s=15.0, end_ts_s=16.0, label="a", span_id="sp_n03")
+        sp_n03 = rec.add_span(ActionSpan("sp_n03", 15.0, 16.0, "bad", "a"))
         seg_n03 = rec.extract_hindsight_segment(sp_n03)
         assert seg_n03.insufficient_runup is True
         assert seg_n03.insufficient_runup_reason == "no_frames_in_span"
 
         # N04 & N06: span [10.0, 10.0] has anchor at 12.0 == span.end + max_gap (10.0 + 2.0) -> ready (strict >).
-        sp_n04 = rec.record_action_span(start_ts_s=10.0, end_ts_s=10.0, label="a", span_id="sp_n04")
+        sp_n04 = rec.add_span(ActionSpan("sp_n04", 10.0, 10.0, "bad", "a"))
         seg_n04 = rec.extract_hindsight_segment(sp_n04)
         assert seg_n04.insufficient_runup is False
 
-        # N05: span [10.0, 11.5] with anchor at 12.0? Use a separate session with anchor at 13.0 > 10.0+2.0 but <= 11.5+2.0.
+    # N05: span [10.0, 11.5] with anchor at 13.0 > 10.0+2.0 but <= 11.5+2.0 -> ready.
     sdir5 = tmp_path / "sess_n05"
     with ContinuousSessionRecorder(sdir5, session_id="s_n05", config=cfg) as rec5:
         rec5.append_frame(ts_s=0.0, speed_mps=5.0)
         rec5.append_frame(ts_s=9.9, speed_mps=5.0)
         rec5.append_frame(ts_s=13.0, speed_mps=5.0)
-        sp_n05 = rec5.record_action_span(start_ts_s=10.0, end_ts_s=11.5, label="a", span_id="sp_n05")
+        sp_n05 = rec5.add_span(ActionSpan("sp_n05", 10.0, 11.5, "bad", "a"))
         seg_n05 = rec5.extract_hindsight_segment(sp_n05)
         assert seg_n05.insufficient_runup is False
 
     # N09 & N10: gap starting AT span.start_ts_s (not strictly before) must NOT blame recording_gap_truncated_runup.
     sdir_gap = tmp_path / "sess_n09"
-    cfg_gap = SessionConfig(max_gap_s=2.0, min_pre_event_s=10.0, post_event_s=5.0)
+    cfg_gap = RecorderConfig(max_gap_s=2.0, min_pre_event_s=10.0, post_event_s=5.0)
     with ContinuousSessionRecorder(sdir_gap, session_id="s_n09", config=cfg_gap) as rec_g:
         for i in range(51):  # 0.0 .. 5.0
             rec_g.append_frame(ts_s=round(i * 0.1, 3), speed_mps=5.0)
         for i in range(51):  # 15.0 .. 20.0 (gap is [5.0, 15.0])
             rec_g.append_frame(ts_s=round(15.0 + i * 0.1, 3), speed_mps=5.0)
-        sp_g = rec_g.record_action_span(start_ts_s=5.0, end_ts_s=5.5, label="a", span_id="sp_g")
+        sp_g = rec_g.add_span(ActionSpan("sp_g", 5.0, 5.5, "bad", "a"))
         seg_g = rec_g.extract_hindsight_segment(sp_g)
         assert seg_g.insufficient_runup is True
         assert seg_g.insufficient_runup_reason == "session_start_within_pre_event_window"
@@ -338,17 +338,16 @@ def test_r3_span_gap_boundaries_tail_truncation_and_suffix_mutants(tmp_path: Pat
 
     # N21: export filename collision suffix starts at _2 (not _1).
     sdir_suf = tmp_path / "sess_n21"
-    cfg_suf = SessionConfig(max_gap_s=2.0, min_pre_event_s=0.5, post_event_s=0.5)
+    cfg_suf = RecorderConfig(max_gap_s=2.0, min_pre_event_s=0.5, post_event_s=0.5)
     with ContinuousSessionRecorder(sdir_suf, session_id="s_n21", config=cfg_suf) as rec_s:
         for i in range(20):
             rec_s.append_frame(ts_s=i * 0.1, speed_mps=5.0)
-        rec_s.record_action_span(start_ts_s=1.0, end_ts_s=1.1, label="x", span_id="a/b")
-        rec_s.record_action_span(start_ts_s=1.0, end_ts_s=1.1, label="x", span_id="a_b")
+        rec_s.add_span(ActionSpan("a/b", 1.0, 1.1, "bad", "x"))
+        rec_s.add_span(ActionSpan("a_b", 1.0, 1.1, "bad", "x"))
         out_suf = tmp_path / "exp_n21"
-        summary = rec_s.export_hindsight_segments(out_suf)
-        files = [entry["file"] for entry in summary["segments"]]
-        assert files[0].endswith("_a_b.json")
-        assert files[1].endswith("_a_b_2.json")
+        rec_s.export_hindsight_segments(out_suf)
+        names = sorted(p.name for p in out_suf.glob("segment_*.json"))
+        assert names == ["segment_a_b.json", "segment_a_b_2.json"]
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-W", "error"]))

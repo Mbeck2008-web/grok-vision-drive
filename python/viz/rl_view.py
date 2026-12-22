@@ -23,10 +23,43 @@ from typing import Any, Mapping, Sequence
 import cv2
 import numpy as np
 
-from python.collect.signal_labels import world_to_ego
 from python.train.plan_labels import PLAN_HORIZON_S, PLAN_STEPS, PLAN_T_IDXS
 
 VALID_SEVERITIES: tuple[str, ...] = ("good", "non_ideal", "bad")
+
+
+def _xy_or_none(value: Any) -> tuple[float, float] | None:
+    if isinstance(value, dict):
+        if value.get("x") is None or value.get("y") is None:
+            return None
+        return float(value["x"]), float(value["y"])
+    if isinstance(value, (list, tuple)) and len(value) >= 2 and value[0] is not None and value[1] is not None:
+        return float(value[0]), float(value[1])
+    return None
+
+
+def _world_to_ego(
+    world_xy: Sequence[float],
+    ego_pos: Any,
+    ego_dir: Any,
+) -> tuple[float, float] | None:
+    """Vehicle frame (x right, y forward); same math as signal_labels.world_to_ego.
+
+    Inlined so this viz module never imports train-only `python.collect.signal_labels`
+    (scripts/test_signal_labels.py isolation rule). Returns None for degenerate/invalid poses.
+    """
+    pos = _xy_or_none(ego_pos)
+    direction = _xy_or_none(ego_dir)
+    if pos is None or direction is None:
+        return None
+    fx, fy = direction
+    norm = math.hypot(fx, fy)
+    if norm < 1e-6:
+        return None
+    fx, fy = fx / norm, fy / norm
+    rx, ry = fy, -fx
+    dx, dy = float(world_xy[0]) - pos[0], float(world_xy[1]) - pos[1]
+    return dx * rx + dy * ry, dx * fx + dy * fy
 
 # Palette (BGR)
 _COL_BG_DARK = (20, 22, 26)
@@ -861,7 +894,7 @@ def load_beamng_rl_view_sample(
         if dt < -1e-6:
             continue
         ep = r["ego"]["pos"]
-        ego_xy = world_to_ego((ep[0], ep[1], ep[2]), pos0, dir0)
+        ego_xy = _world_to_ego((ep[0], ep[1], ep[2]), pos0, dir0)
         if ego_xy is None:
             raise RLViewError(
                 f"cannot transform future ego pose to ego frame at frame {fi} "
@@ -905,7 +938,7 @@ def load_beamng_rl_view_sample(
     for tr in row0.get("traffic") or []:
         tp = tr.get("pos")
         if tp and len(tp) >= 3:
-            tr_xy = world_to_ego((tp[0], tp[1], tp[2]), pos0, dir0)
+            tr_xy = _world_to_ego((tp[0], tp[1], tp[2]), pos0, dir0)
             if tr_xy is None:
                 raise RLViewError(
                     f"cannot transform traffic pose to ego frame at frame {fi} "

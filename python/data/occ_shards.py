@@ -354,8 +354,25 @@ def recording_to_shards(
     return w.paths
 
 
+def _shard_sample_count(path: Path) -> int:
+    """Sample count from the sibling ``.idx.json`` sidecar, falling back to a tar scan."""
+    idx_path = Path(str(path) + INDEX_SUFFIX)
+    if idx_path.is_file():
+        try:
+            payload = json.loads(idx_path.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping) and payload.get("kind") == INDEX_KIND and isinstance(payload.get("samples"), list):
+                return len(payload["samples"])
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return len(_scan_index(path))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """``python -m python.data.occ_shards <recording> <out_dir>``: offline shard build."""
+    """``python -m python.data.occ_shards <recording> <out_dir>``: offline shard build.
+
+    Prints JSON ``{"shards", "samples"}`` using each shard's freshly written
+    ``.idx.json`` sidecar (falling back to a tar scan if missing or unreadable).
+    """
     import argparse
 
     import yaml
@@ -377,14 +394,6 @@ def main(argv: Sequence[str] | None = None) -> int:
              if a.support_mask_ref else {})
     paths = recording_to_shards(a.recording, a.out_dir, cfg, rgb_cams=rgb, max_bytes=a.max_mb * 2 ** 20, limit=a.limit,
                                 **extra)
-    def _shard_sample_count(path: Path) -> int:
-        idx_path = Path(str(path) + INDEX_SUFFIX)
-        if idx_path.is_file():
-            payload = json.loads(idx_path.read_text(encoding="utf-8"))
-            if payload.get("kind") == INDEX_KIND:
-                return len(payload["samples"])
-        return len(_scan_index(path))
-
     n = sum(_shard_sample_count(p) for p in paths) if paths else 0
     print(json.dumps({"shards": [str(p) for p in paths], "samples": n}))
     return 0 if paths else 1

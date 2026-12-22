@@ -89,6 +89,13 @@ def read_json(path: Path | str | None) -> dict[str, Any] | None:
 
 
 def _tail_nonblank_lines(file: Path, need: int, chunk_size: int = 8192) -> list[str]:
+    r"""Read the last ``need`` non-blank UTF-8 lines by scanning backwards in chunks.
+
+    Splits on standard JSONL line breaks (``\n``, ``\r\n``, ``\r``) and uses
+    ``str.strip()`` so Unicode-whitespace-only lines are treated as blank.
+    Only the scanned tail window is UTF-8 decoded; earlier bytes outside that
+    window are not scanned.
+    """
     size = file.stat().st_size
     if size == 0:
         return []
@@ -96,20 +103,34 @@ def _tail_nonblank_lines(file: Path, need: int, chunk_size: int = 8192) -> list[
         pos = size
         buf = b""
         step = chunk_size
-        nonblank: list[bytes] = []
+        nonblank: list[str] = []
         while pos > 0:
             read_len = min(step, pos)
             pos -= read_len
             fh.seek(pos)
             buf = fh.read(read_len) + buf
-            nonblank = [ln for ln in buf.splitlines() if ln.strip()]
-            if len(nonblank) > need:
+            raw_lines = buf.splitlines()
+            # When pos > 0, raw_lines[0] may start mid-line (or mid-UTF-8 char);
+            # only decode and count complete lines after the first line break.
+            complete = raw_lines[1:] if pos > 0 else raw_lines
+            nonblank = []
+            for ln in complete:
+                text = ln.decode("utf-8")
+                if text.strip():
+                    nonblank.append(text)
+            if len(nonblank) >= need:
                 break
             step = min(step * 2, 1 << 20)
-    return [ln.decode("utf-8") for ln in nonblank[-need:]]
+    return nonblank[-need:]
 
 
 def tail_jsonl(path: Path | str | None, n: int = 5) -> list[dict[str, Any]]:
+    r"""Return up to the last ``n`` JSON objects from a newline-delimited JSONL file.
+
+    Reads only a bounded tail window from EOF (UTF-8); invalid UTF-8 earlier in
+    the file outside that window is not scanned, and line splitting follows
+    JSONL ``\n`` / ``\r\n`` / ``\r`` boundaries rather than Unicode separators.
+    """
     if path is None:
         return []
     file = Path(path)

@@ -288,6 +288,7 @@ class StripWriter:
         self.state_path = self.root / "state.jsonl"
         self._session = _new_session_id()
         self._row_count = 0
+        self._state_size = 0
         self._n = self._next_index()
         # A new session has no previous strip. dt_s on its first line is null.
         self._prev_t: float | None = None
@@ -311,6 +312,7 @@ class StripWriter:
                     except (TypeError, ValueError):
                         continue
         self._row_count = row_count
+        self._state_size = self.state_path.stat().st_size if self.state_path.is_file() else 0
         if self.strips.is_dir():
             for path in self.strips.iterdir():
                 if not path.is_file():
@@ -367,6 +369,7 @@ class StripWriter:
         """Write one strip. Raises ``StripTimestampError`` before any file change."""
         src: Mapping[str, Any] = frames or {}
         _require_same_tick(src, t, timestamps)
+        self._check_state_tail()
         t_store = round(float(t), 6)
         dt_s = None if self._prev_t is None else round(t_store - self._prev_t, 6)
         canvas = compose_strip(src)
@@ -389,10 +392,41 @@ class StripWriter:
             self._n = idx + 1
             raise
         self._row_count += 1
+        self._state_size = self.state_path.stat().st_size if self.state_path.is_file() else self._state_size
         self._n = idx + 1
         self._prev_t = t_store
         self._write_meta()
         return StripRecord(index=idx, path=final, t=t_store, dt_s=dt_s)
+
+    def _check_state_tail(self) -> None:
+        """O(1) guard against a torn or corrupt ``state.jsonl`` append without re-reading the file."""
+        if not self.state_path.is_file():
+            self._state_size = 0
+            return
+        size = self.state_path.stat().st_size
+        if size == self._state_size:
+            return
+        if size < self._state_size:
+            # File was truncated externally; re-validate from the start.
+            rows = read_state_jsonl(self.state_path)
+            self._row_count = len(rows)
+            self._state_size = size
+            return
+        with self.state_path.open("rb") as fh:
+            fh.seek(self._state_size)
+            tail = fh.read()
+        if tail and not tail.endswith(b"\n"):
+            text = tail.decode("utf-8", errors="replace")
+            raise json.JSONDecodeError("torn state.jsonl tail (missing newline)", text, len(text))
+        added = 0
+        for raw_line in tail.splitlines():
+            text = raw_line.decode("utf-8")
+            if not text.strip():
+                continue
+            json.loads(text)
+            added += 1
+        self._row_count += added
+        self._state_size = size
 
     def _create_exclusive(self, payload: bytes) -> tuple[int, Path]:
         """Create a new JPEG. An existing name is left untouched."""

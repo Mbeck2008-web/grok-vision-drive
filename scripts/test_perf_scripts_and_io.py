@@ -134,6 +134,43 @@ def test_tail_jsonl_parity_and_edge_cases() -> None:
         assert len(got) == 5 and got[-1]["step"] == 4999
         assert read_bytes <= 32768, f"expected bounded tail read, read {read_bytes}/{total_bytes}"
 
+        # m2: single line > 8 KiB chunk and multi-line file with last line > 8 KiB (n=1)
+        huge_single = tmp / "huge_single.jsonl"
+        huge_payload = {"step": 1, "blob": "a" * 20_000}
+        huge_single.write_text(json.dumps(huge_payload) + "\n", encoding="utf-8")
+        assert remote_status.tail_jsonl(huge_single, 1) == [huge_payload]
+        assert remote_status.tail_jsonl(huge_single, 1) == _ref_tail_jsonl(huge_single, 1)
+
+        huge_last = tmp / "huge_last.jsonl"
+        huge_last.write_text(
+            json.dumps({"step": 0}) + "\n" + json.dumps(huge_payload) + "\n",
+            encoding="utf-8",
+        )
+        assert remote_status.tail_jsonl(huge_last, 1) == [huge_payload]
+        assert remote_status.tail_jsonl(huge_last, 2) == [{"step": 0}, huge_payload]
+
+        # N1: Unicode-whitespace-only lines are treated as blank (matches str.strip())
+        u_ws = tmp / "unicode_ws.jsonl"
+        u_ws.write_text(
+            '{"step":1}\n\u00a0\n\u3000\n{"step":2}\n\u00a0\u2003\n',
+            encoding="utf-8",
+        )
+        for n in (1, 2, 3):
+            assert remote_status.tail_jsonl(u_ws, n) == _ref_tail_jsonl(u_ws, n)
+
+        # N3: bounded tail window ignores invalid UTF-8 earlier in file, raises if in tail
+        bad_head = tmp / "bad_head.jsonl"
+        bad_head.write_bytes(b"\xff\xfe\n" + (b'{"step":0,"pad":"' + b"x" * 100 + b'"}\n') * 200 + b'{"step":999}\n')
+        assert remote_status.tail_jsonl(bad_head, 1) == [{"step": 999}]
+
+        bad_tail = tmp / "bad_tail.jsonl"
+        bad_tail.write_bytes(b'{"step":1}\n\xff\xfe\n')
+        try:
+            remote_status.tail_jsonl(bad_tail, 1)
+            raise AssertionError("expected UnicodeDecodeError for invalid UTF-8 in tail")
+        except UnicodeDecodeError:
+            pass
+
 
 def test_strip_writer_o1_meta_and_streaming() -> None:
     with tempfile.TemporaryDirectory() as td:
@@ -181,6 +218,36 @@ def test_strip_writer_o1_meta_and_streaming() -> None:
         assert json.loads((root / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 6
         rows = strip_writer.read_state_jsonl(root / "state.jsonl")
         assert len(rows) == 6
+
+        # m3: reopening state.jsonl with blank lines must not inflate meta.json n_strips
+        with (root / "state.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write("\n   \n\t\n")
+        w3 = strip_writer.StripWriter(root)
+        assert w3._row_count == 6
+        assert json.loads((root / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 6
+        w3.write({"main": frame}, t=210.0)
+        assert json.loads((root / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 7
+
+        # m1: torn/corrupt state.jsonl append causes next write() to fail loudly (O(1) tail check)
+        with (root / "state.jsonl").open("ab") as fh:
+            fh.write(b'{"i": 99, "t":')  # torn partial line, no newline
+        try:
+            w3.write({"main": frame}, t=220.0)
+            raise AssertionError("expected JSONDecodeError after torn state.jsonl append")
+        except json.JSONDecodeError:
+            pass
+
+        # Corrupt complete line also fails loudly on next write()
+        root_corrupt = Path(td) / "strips_corrupt"
+        wc = strip_writer.StripWriter(root_corrupt)
+        wc.write({"main": frame}, t=1.0)
+        with (root_corrupt / "state.jsonl").open("ab") as fh:
+            fh.write(b"not-valid-json\n")
+        try:
+            wc.write({"main": frame}, t=2.0)
+            raise AssertionError("expected JSONDecodeError after corrupt state.jsonl line")
+        except json.JSONDecodeError:
+            pass
 
 
 def test_occ_shards_selective_cam_read() -> None:
@@ -239,6 +306,13 @@ def test_occ_shards_selective_cam_read() -> None:
                 pass
         finally:
             ds_missing.close()
+
+        # N4: _shard_sample_count reads sidecar normally and falls back to tar scan if corrupt
+        shard_path = next(out.glob("*.tar"))
+        assert occ_shards._shard_sample_count(shard_path) == 1
+        idx_path = Path(str(shard_path) + occ_shards.INDEX_SUFFIX)
+        idx_path.write_text("{corrupt", encoding="utf-8")
+        assert occ_shards._shard_sample_count(shard_path) == 1
 
 
 def test_rv_support_mask_valid_depth_and_dilate_parity() -> None:

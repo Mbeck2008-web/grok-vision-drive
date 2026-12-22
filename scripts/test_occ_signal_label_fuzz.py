@@ -838,6 +838,12 @@ def test_b14_extreme_coords_and_wide_roads() -> None:
         "wide 1e8": R(np.array([[0.0, 0.0], [1e8, 0.0]]), 1e8),
         "wide 1e10": R(np.array([[0.0, 0.0], [1e8, 0.0]]), 1e10),
         "wide 1e308 diag": R(np.array([[-1e6, -5.0], [1e6, 5.0]]), 1e308),
+        # R3: finite one-sided extreme segments, L / step overflows to inf for step < 1
+        "one-sided 0->1e308": R(np.array([[0.0, 0.0], [1e308, 0.0]]), 6.0),
+        "one-sided 0->1e308 diag": R(np.array([[0.0, 0.0], [1e308, 1e308]]), 6.0),
+        "one-sided 1e308 vertical": R(np.array([[1e308, 0.0], [1e308, 1e308]]), 6.0),
+        "one-sided -1e308->0": R(np.array([[-1e308, 0.0], [0.0, 0.0]]), 6.0),
+        "one-sided 0->7.2e307": R(np.array([[0.0, 0.0], [7.2e307, 0.0]]), 6.0),
     }
     worst_t, worst_mb = 0.0, 0.0
     for name, road in cases.items():
@@ -871,7 +877,87 @@ def test_b14_extreme_coords_and_wide_roads() -> None:
         got = om.map_edges([R(np.array([[-m, 0.0], [m, 0.0]]), 6.0)])
         assert len(got) == 2 and all(len(e) > 100 for e in got), (m, [len(e) for e in got])
     assert len(ref) == 2
+    # one-sided extreme segments that start inside the grid emit the same outline samples as the
+    # same road clipped to 200 m (k*step positions counted from the shared start vertex)
+    for seg in ([[0.0, 0.0], [1e308, 0.0]], [[0.0, 0.0], [7.2e307, 0.0]]):
+        for step in (0.4, 1.0, 0.1, 0.001):
+            far = om.map_edges([R(np.array(seg), 6.0)], step=step)
+            near = om.map_edges([R(np.array([[0.0, 0.0], [200.0, 0.0]]), 6.0)], step=step)
+            assert len(far) == len(near) == 2, (seg, step, len(far), len(near))
+            for f, n in zip(far, near):
+                assert len(f) == len(n) and np.allclose(f, n, rtol=0.0, atol=1e-9), (seg, step)
+            with warnings.catch_warnings():  # _seg_dist warns on these coords; must not raise
+                warnings.simplefilter("ignore", RuntimeWarning)
+                assert len(om.build_map_labels([R(np.array(seg), 6.0)]).edges) == 2, seg
+    for step in (0.4, 0.1, 0.001):
+        diag = om.map_edges([R(np.array([[0.0, 0.0], [1e308, 1e308]]), 6.0)], step=step)
+        assert len(diag) == 2 and all(len(e) >= 2 and np.isfinite(e).all() for e in diag), step
     ok("b14_extreme_coords_and_wide_roads", f"worst {worst_t * 1000:.0f} ms, worst alloc {worst_mb:.1f} MB")
+
+
+def test_b14_offset_outline_slab_and_reverse_segments() -> None:
+    """R3: the slab bounds are solved on the offset outline point p0s (not the centreline p),
+    and the slab interval is ordered, so segments traversed in the negative direction work."""
+    g = DEFAULT_GRID
+    # centreline outside the grid slab on one axis, one offset outline inside it
+    offset_cases = [
+        ([[-40.0, 54.0], [40.0, 54.0]], 1, 51.0, g.y_max),
+        ([[-40.0, 53.5], [40.0, 53.5]], 1, 50.5, g.y_max),
+        ([[-40.0, -14.5], [40.0, -14.5]], 1, -11.5, g.y_min),
+        ([[27.5, -20.0], [27.5, 60.0]], 0, 24.5, g.x_max),
+        ([[-27.5, -20.0], [-27.5, 60.0]], 0, -24.5, g.x_min),
+    ]
+    for seg, axis, coord, bound in offset_cases:
+        centre = seg[0][axis]
+        assert not (min(g.x_min, g.y_min) <= centre <= max(g.x_max, g.y_max)) or abs(centre) > abs(bound), seg
+        edges = om.map_edges([R(np.array(seg), 6.0)])
+        assert len(edges) == 1, (seg, [len(e) for e in edges])
+        e = edges[0]
+        assert len(e) > 100 and np.allclose(e[:, axis], coord), (seg, len(e), np.unique(e[:, axis]))
+        assert np.all((e[:, 0] > g.x_min) & (e[:, 0] < g.x_max) & (e[:, 1] > g.y_min) & (e[:, 1] < g.y_max))
+        assert len(om.build_map_labels([R(np.array(seg), 6.0)]).edges) == 1, seg
+    # segments traversed in the negative x and/or y direction (dd < 0): both offset outlines
+    # are emitted, sampled from the far end backwards, each at width/2 from the centreline
+    reverse_cases = [
+        [[40.0, 5.0], [-40.0, 5.0]],
+        [[5.0, 60.0], [5.0, -20.0]],
+        [[40.0, 40.0], [-40.0, -10.0]],
+        [[30.0, -10.0], [-30.0, 50.0]],
+        [[40.0, -10.0], [-40.0, 40.0]],
+    ]
+    for rev in reverse_cases:
+        a_, b_ = np.array(rev[0]), np.array(rev[1])
+        d_ = b_ - a_
+        edges = om.map_edges([R(np.array(rev), 6.0)])
+        assert len(edges) == 2, (rev, [len(e) for e in edges])
+        sides = set()
+        for e in edges:
+            assert len(e) > 100, (rev, len(e))
+            prog = (e - a_) @ d_
+            assert np.all(np.diff(prog) > 0.0), (rev, "reverse segment samples follow the segment direction")
+            lat = ((e - a_)[:, 0] * d_[1] - (e - a_)[:, 1] * d_[0]) / np.hypot(*d_)
+            assert np.allclose(np.abs(lat), 3.0), (rev, np.unique(np.round(lat, 9)))
+            sides.add(float(np.sign(lat[0])))
+            steps = np.hypot(*np.diff(e, axis=0).T)
+            assert np.allclose(steps, 0.4), (rev, steps.min(), steps.max())
+        assert sides == {-1.0, 1.0}, (rev, sides)
+        assert len(om.build_map_labels([R(np.array(rev), 6.0)]).edges) == 2, rev
+    # slab upper bound exactly on a k*step sample: the boundary sample k must be kept
+    # (the +1e-9 slack before floor), so these outlines keep their last in-grid point
+    boundary_cases = [
+        ([R(np.array([[7.61495347747595, 49.6908777827759], [33.84340455544164, -5.441069460896493],
+                      [1e-12, -39.64816411786447], [1e-12, -5.0], [-25.6, -5.0]]), 6.0),
+          R(np.array([[1.0378126146675157, -20.0], [-16.371725419556174, 60.0]]), 6.0)], 0.4,
+         [142, 203, 148, 137]),
+        ([R(np.array([[1000.0, 1e160], [5.0, 1e-13], [-1e-13, 1e-13], [-42.645734314942715, 49.20649794287827],
+                      [12.524104695128798, 38.74841314851969]]), 0.5)], 1.0, [84, 85]),
+    ]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for roads, step, want in boundary_cases:
+            got = [len(e) for e in om.map_edges(roads, step=step)]
+            assert got == want, (step, got, want)
+    ok("b14_offset_outline_slab_and_reverse_segments")
 
 
 def test_occ_junction_mouth_edges_and_closed_loop() -> None:
@@ -1124,6 +1210,7 @@ def main() -> None:
         lambda: _hyp(_hyp_occ),
         test_b14_huge_segment_bounded_time,
         test_b14_extreme_coords_and_wide_roads,
+        test_b14_offset_outline_slab_and_reverse_segments,
         test_occ_junction_mouth_edges_and_closed_loop,
         test_occ_merge_and_visible_edges,
         test_occ_roads_to_ego_pose_fuzz,

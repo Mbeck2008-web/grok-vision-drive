@@ -161,8 +161,13 @@ def map_edges(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, step: f
                 # minutes in this Python loop building points the grid test then dropped.
                 # The offset point is p0 + u*dd with u = t/L in [0, 1], so the slab bounds are
                 # solved for the normalised u first and clamped to [0, 1] before scaling by
-                # L / step: no intermediate can overflow for any finite coordinates.
-                k_lo, k_hi = 0, int(np.ceil(L / step)) - 1  # last k with k*step < L (arange)
+                # L / step. The u-interval itself is overflow-free, but scaling it back by L and
+                # dividing by step can still overflow for L beyond ~1e308 * step.
+                with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                    n_steps = np.ceil(L / step)
+                k_lo = 0
+                # last k with k*step < L (arange); None = L / step overflowed, so no finite k cap
+                k_hi = int(n_steps) - 1 if np.isfinite(n_steps) else None
                 for p0, dd, lo, hi in (
                     (p0s[0], d[0], grid.x_min - 1e-6, grid.x_max + 1e-6),
                     (p0s[1], d[1], grid.y_min - 1e-6, grid.y_max + 1e-6),
@@ -177,12 +182,17 @@ def map_edges(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, step: f
                     if not (ub >= 0.0 and ua <= 1.0):  # slab misses the segment (NaN bounds too)
                         k_lo, k_hi = 1, 0
                         continue
-                    ta = max(ua, 0.0) * L
-                    tb = min(ub, 1.0) * L
-                    k_lo = max(k_lo, int(np.ceil(ta / step - 1e-9)))
-                    k_hi = min(k_hi, int(np.floor(tb / step + 1e-9)))
+                    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                        ka = np.ceil(max(ua, 0.0) * L / step - 1e-9)
+                        kb = np.floor(min(ub, 1.0) * L / step + 1e-9)
+                    if not (np.isfinite(ka) and np.isfinite(kb)):
+                        # slab bounds at a distance no finite k*step can index: nothing to emit
+                        k_lo, k_hi = 1, 0
+                        continue
+                    k_lo = max(k_lo, int(ka))
+                    k_hi = int(kb) if k_hi is None else min(k_hi, int(kb))
                 k_lo = max(k_lo, 0)
-                if k_hi < k_lo:
+                if k_hi is None or k_hi < k_lo:
                     continue
                 ts = np.arange(k_lo, k_hi + 1, dtype=np.float64) * step
                 seg = p + (ts / L)[:, None] * d + off

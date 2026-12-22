@@ -1104,6 +1104,121 @@ def test_reason_non_finite_values_rejected_in_memory_and_on_save():
     assert cs.ledger_from_dict(cs.ledger_to_dict(ok)) == ok
 
 
+def _deep_ledger_json(depth, leaf_text):
+    d = cs.ledger_to_dict(build_ledger())
+    s = json.dumps(d)
+    nest = "[" * depth + leaf_text + "]" * depth
+    assert '"candidate_value": 0.5' in s
+    return s.replace('"candidate_value": 0.5', '"candidate_value": ' + nest, 1)
+
+
+def _deep_value(depth, leaf):
+    v = leaf
+    for _ in range(depth):
+        v = [v]
+    return v
+
+
+def test_deeply_nested_reason_values_no_recursion_error():
+    for depth in (2000, 5000):
+        with Tmp() as t:
+            p = t / "deep.json"
+            # valid finite leaf at depth 2000+
+            write_raw(p, _deep_ledger_json(depth, "0.5").encode("utf-8"))
+            led = cs.load_ledger(p)
+            assert cs.ledger_from_dict(cs.ledger_to_dict(led)) == led
+            # resave must not leak a bare RecursionError
+            try:
+                cs.save_ledger(led, t / "resave.json")
+            except cs.CheckpointSelectorError:
+                pass
+            # non-finite leaf at depth 2000+
+            write_raw(p, _deep_ledger_json(depth, "1e999").encode("utf-8"))
+            raises(cs.LedgerIntegrityError, cs.load_ledger, p)
+        # JSON decoder itself recurses at extreme depth: still a LedgerIntegrityError, never RecursionError
+        with Tmp() as t:
+            p = t / "extreme.json"
+            write_raw(p, _deep_ledger_json(50000, "0.5").encode("utf-8"))
+            raises(cs.LedgerIntegrityError, cs.load_ledger, p)
+        led = build_ledger()
+        ents = list(led.entries)
+        r0 = ents[3].reasons[0]
+        ok = replace(led, entries=tuple(ents[:3]) + (
+            replace(ents[3], reasons=(replace(r0, candidate_value=_deep_value(depth, 0.5)),)),))
+        assert cs.ledger_from_dict(cs.ledger_to_dict(ok)) == ok
+        bad = replace(led, entries=tuple(ents[:3]) + (
+            replace(ents[3], reasons=(replace(r0, limit=_deep_value(depth, float("-inf"))),)),))
+        raises(cs.CheckpointValidationError, cs.ledger_from_dict, cs.ledger_to_dict(bad))
+        with Tmp() as t:
+            try:
+                cs.save_ledger(ok, t / "s.json")
+            except cs.CheckpointSelectorError:
+                pass
+            raises(cs.CheckpointSelectorError, cs.save_ledger, bad, t / "b.json")
+
+
+def test_reason_tuple_and_numpy_non_finite_rejected():
+    led = build_ledger()
+    ents = list(led.entries)
+    r0 = ents[3].reasons[0]
+    for bad in ((1, float("inf")), (float("nan"),), [(1, (2, float("-inf")))],
+                np.float32("nan"), np.float32("inf"), np.float64("-inf"), [np.float32("nan")],
+                {"k": np.float32("nan")}, (np.float32("inf"),)):
+        for fld in ("candidate_value", "incumbent_value", "limit"):
+            bad_led = replace(led, entries=tuple(ents[:3]) + (
+                replace(ents[3], reasons=(replace(r0, **{fld: bad}),)),))
+            raises(cs.CheckpointValidationError, cs.ledger_from_dict, cs.ledger_to_dict(bad_led))
+    ok = replace(led, entries=tuple(ents[:3]) + (
+        replace(ents[3], reasons=(replace(r0, candidate_value=(1, 2.5), limit=np.float32(0.5)),)),))
+    cs.ledger_from_dict(cs.ledger_to_dict(ok))
+
+
+def test_restore_keyboardinterrupt_leaves_no_temp_file():
+    old = build_ledger()
+    with Tmp() as t:
+        p = t / "l.json"
+        cs.save_ledger(old, p)
+        before = p.read_bytes()
+        real = os.replace
+
+        def run(patch):
+            def fake(src, dst, *a, **kw):
+                if ".bak." in os.path.basename(os.fspath(src)):
+                    raise KeyboardInterrupt()
+                return real(src, dst, *a, **kw)
+            patch.setattr(os, "replace", fake)
+            _failing_replace_on_commit(patch, lambda: OSError("commit"))
+            # _failing_replace_on_commit overwrote os.replace; combine both behaviours
+            commit_fake = os.replace
+
+            def both(src, dst, *a, **kw):
+                if ".bak." in os.path.basename(os.fspath(src)):
+                    raise KeyboardInterrupt()
+                return commit_fake(src, dst, *a, **kw)
+            patch.setattr(os, "replace", both)
+            raises(KeyboardInterrupt, cs.save_ledger, cs.PromotionLedger(), p, overwrite=True)
+
+        _with_patch(run)
+        names = sorted(x.name for x in t.iterdir())
+        baks = [x for x in t.iterdir() if ".bak." in x.name]
+        assert len(baks) == 1 and baks[0].read_bytes() == before
+        assert [n for n in names if n.endswith(".tmp") and ".bak." not in n] == [], names
+
+
+def test_successful_overwrite_leaves_no_backup():
+    old = build_ledger()
+    with Tmp() as t:
+        p = t / "l.json"
+        cs.save_ledger(old, p)
+        cs.save_ledger(cs.PromotionLedger(), p, overwrite=True)
+        assert cs.load_ledger(p) == cs.PromotionLedger()
+        assert sorted(x.name for x in t.iterdir()) == ["l.json"]
+        cs.save_ledger(old, p, overwrite=True)
+        assert cs.load_ledger(p) == old
+        assert leftovers(t) == []
+        assert sorted(x.name for x in t.iterdir()) == ["l.json"]
+
+
 def test_module_is_standalone_and_ascii():
     src = (ROOT / "python" / "rl" / "checkpoint_selector.py").read_text(encoding="utf-8")
     assert src.isascii()

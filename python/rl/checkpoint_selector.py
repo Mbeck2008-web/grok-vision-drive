@@ -1015,19 +1015,22 @@ def _parse_finite_float(text: str) -> float:
 
 
 def _check_finite_json(v: Any, name: str) -> None:
-    """Reject NaN/Inf floats anywhere inside a JSON-like value."""
-    if isinstance(v, float):
-        if not math.isfinite(v):
-            raise _fail(f"{name} must be finite, got {v!r}")
-    elif isinstance(v, np.floating):
-        if not math.isfinite(float(v)):
-            raise _fail(f"{name} must be finite, got {v!r}")
-    elif isinstance(v, Mapping):
-        for k, x in v.items():
-            _check_finite_json(x, f"{name}[{k!r}]")
-    elif isinstance(v, (list, tuple)):
-        for i, x in enumerate(v):
-            _check_finite_json(x, f"{name}[{i}]")
+    """Reject NaN/Inf floats anywhere inside a JSON-like value (iterative: no depth limit)."""
+    stack: list[tuple[Any, str]] = [(v, name)]
+    while stack:
+        cur, where = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise _fail(f"{where} must be finite, got {cur!r}")
+        elif isinstance(cur, np.floating):
+            if not math.isfinite(float(cur)):
+                raise _fail(f"{where} must be finite, got {cur!r}")
+        elif isinstance(cur, Mapping):
+            for k, x in cur.items():
+                stack.append((x, f"{where}[{k!r}]"))
+        elif isinstance(cur, (list, tuple)):
+            for i, x in enumerate(cur):
+                stack.append((x, f"{where}[{i}]"))
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1108,11 +1111,16 @@ def save_ledger(ledger: PromotionLedger, path: str | os.PathLike[str], *, overwr
     if not isinstance(overwrite, bool):
         raise _fail("overwrite must be a bool")
     data_dict = ledger_to_dict(ledger)
-    ledger_from_dict(data_dict)  # reject invalid content (incl. non-finite reason values) before touching disk
+    try:
+        ledger_from_dict(data_dict)  # reject invalid content (incl. non-finite reason values) before touching disk
+    except RecursionError as exc:
+        raise _fail(f"ledger Reason values are nested too deeply to validate: {exc}") from exc
     try:
         data = (json.dumps(data_dict, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     except (TypeError, ValueError) as exc:
         raise _fail(f"ledger is not strict-JSON serializable: {exc}") from exc
+    except RecursionError as exc:
+        raise _fail(f"ledger Reason values are nested too deeply to serialize: {exc}") from exc
     ledger_from_dict(json.loads(data.decode("utf-8")))  # validate content before touching disk
 
     dest = Path(os.path.abspath(os.fspath(path)))
@@ -1151,7 +1159,10 @@ def save_ledger(ledger: PromotionLedger, path: str | os.PathLike[str], *, overwr
         except BaseException as restore_exc:
             kept = backup
             backup = None  # never let cleanup delete the only old copy
-            _unlink_quiet(tmp)
+            try:
+                _unlink_quiet(tmp)
+            except BaseException:
+                pass  # never mask the restore error or lose the backup over temp cleanup
             if isinstance(restore_exc, OSError):
                 raise LedgerIntegrityError(
                     f"ledger save failed ({pending!r}) and restoring the previous ledger failed "
@@ -1198,7 +1209,11 @@ def load_ledger(path: str | os.PathLike[str]) -> PromotionLedger:
                          object_pairs_hook=_no_duplicate_keys)
     except ValueError as exc:
         raise LedgerIntegrityError(f"ledger is not strict JSON: {src}: {exc}") from exc
+    except RecursionError as exc:
+        raise LedgerIntegrityError(f"ledger JSON is nested too deeply: {src}: {exc}") from exc
     try:
         return ledger_from_dict(obj)
     except CheckpointValidationError as exc:
         raise LedgerIntegrityError(f"ledger schema invalid: {src}: {exc}") from exc
+    except RecursionError as exc:
+        raise LedgerIntegrityError(f"ledger is nested too deeply to validate: {src}: {exc}") from exc

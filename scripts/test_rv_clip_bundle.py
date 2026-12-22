@@ -30,6 +30,7 @@ from python.data.rv_support_mask import (
 )
 from python.viz.reality_view_c import CameraPose, chase_pose_default
 from python.viz.rv_clip_bundle import (
+    _safe_bundle_path,
     BEV_MEMORY_HORIZON_S,
     BUNDLE_FORMAT,
     BUNDLE_SCHEMA_VERSION,
@@ -641,12 +642,248 @@ def check_real_clip015_roundtrip() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _export_fresh(tmp: Path, name: str, *, world_memory=None) -> Path:
+    frames, sky, wmem = _make_synthetic_bundle_inputs()
+    bdir = tmp / name
+    export_clip_bundle(
+        bdir, clip_id=name, frames=frames, sky=sky,
+        world_memory=wmem if world_memory else None,
+    )
+    return bdir
+
+
+def _read_manifest(bdir: Path) -> dict:
+    return json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _write_manifest(bdir: Path, m: dict) -> None:
+    (bdir / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+
+
+def check_r2_skeptic2_rework() -> None:
+    """Regression tests for Skeptic 2 R1 findings on PR #389."""
+    frames, sky, wmem = _make_synthetic_bundle_inputs()
+    tmp = Path(tempfile.mkdtemp(prefix="rv_bundle_r2_"))
+    try:
+        # --- [Major] every referenced artifact must be listed in manifest["files"] ---
+        referenced = [
+            "sky.npz",
+            "poses.json",
+            "world_memory.npz",
+            "frames/f000000_splats.npz",
+            "frames/f000001_bev_memory.npz",
+            "frames/f000002_cond_main.npz",
+        ]
+        for i, rel in enumerate(referenced):
+            bdir = _export_fresh(tmp, f"omit_{i}", world_memory=True)
+            m = _read_manifest(bdir)
+            assert m["has_world_memory"] is True
+            assert rel in m["files"], rel
+            del m["files"][rel]
+            _write_manifest(bdir, m)
+            # tamper the artifact too (still a valid npz / json) -> must not load silently
+            fp = bdir / rel
+            if rel.endswith(".npz"):
+                with np.load(fp, allow_pickle=False) as z:
+                    arrs = {k: z[k].copy() for k in z.files}
+                np.savez(fp, **arrs)
+            _assert_raises(RvBundleError, load_clip_bundle, bdir, verify_checksums=True)
+            # unlisted but present: verify_checksums=False does not claim integrity, still loads
+            load_clip_bundle(bdir, verify_checksums=False)
+
+        # omitted + tampered splats content (exact Skeptic 2 P1)
+        bdir = _export_fresh(tmp, "omit_tamper")
+        m = _read_manifest(bdir)
+        del m["files"]["frames/f000000_splats.npz"]
+        _write_manifest(bdir, m)
+        fp = bdir / "frames" / "f000000_splats.npz"
+        with np.load(fp, allow_pickle=False) as z:
+            arrs = {k: z[k].copy() for k in z.files}
+        arrs["xyz"][0, 0] = 999.0
+        np.savez(fp, **arrs)
+        _assert_raises(RvBundleError, load_clip_bundle, bdir, verify_checksums=True)
+
+        # --- missing artifact -> RvBundleError even when unlisted / verify_checksums=False ---
+        for verify in (True, False):
+            for rel in ("sky.npz", "poses.json", "world_memory.npz", "frames/f000001_splats.npz",
+                        "frames/f000000_bev_memory.npz", "frames/f000002_cond_main.npz"):
+                bdir = _export_fresh(tmp, f"missing_{verify}_{rel.replace('/', '_')}", world_memory=True)
+                m = _read_manifest(bdir)
+                del m["files"][rel]
+                _write_manifest(bdir, m)
+                (bdir / rel).unlink()
+                _assert_raises(RvBundleError, load_clip_bundle, bdir, verify_checksums=verify)
+            # listed but missing, verify_checksums=False
+            bdir = _export_fresh(tmp, f"missing_listed_{verify}")
+            (bdir / "sky.npz").unlink()
+            _assert_raises(RvBundleError, load_clip_bundle, bdir, verify_checksums=verify)
+
+        # --- support_ref_schema validated against #385 constants ---
+        good = {"measured": SUPPORT_MEASURED, "filled_max": 254, "no_depth": SUPPORT_NO_DEPTH, "moving": MOVING_VALUE}
+        bdir = _export_fresh(tmp, "schema_ok")
+        assert _read_manifest(bdir)["support_ref_schema"] == good
+        load_clip_bundle(bdir)
+        bad_schemas = [
+            {"measured": 99, "filled_max": 1, "no_depth": 0, "moving": 1},
+            dict(good, measured=1),
+            dict(good, filled_max=253),
+            dict(good, no_depth=0),
+            dict(good, moving=1),
+            dict(good, measured=False),
+            dict(good, no_depth=255.0),
+            {k: v for k, v in good.items() if k != "moving"},
+            None,
+            [0, 254, 255, 255],
+        ]
+        for i, bad in enumerate(bad_schemas):
+            bdir = _export_fresh(tmp, f"schema_bad_{i}")
+            m = _read_manifest(bdir)
+            if bad is None:
+                del m["support_ref_schema"]
+            else:
+                m["support_ref_schema"] = bad
+            _write_manifest(bdir, m)
+            _assert_raises(RvBundleError, load_clip_bundle, bdir, verify_checksums=True)
+
+        # --- cam_id validation on export (no traversal / separators / drive / whitespace) ---
+        fr0 = frames[0]
+        for bad_cam in ("../../escaped_cam", "..", "a/b", "a\\b", "C:cam", "", " ", "main cam", "cam.npz"):
+            evil_cond = dict(fr0.conditioning)
+            evil_cond[bad_cam] = evil_cond.pop("main")
+            evil = BundleFrame(
+                frame_index=fr0.frame_index, ego_pose=fr0.ego_pose, chase_cam=fr0.chase_cam,
+                splats=fr0.splats, conditioning=evil_cond, bev_memory=fr0.bev_memory,
+            )
+            out = tmp / "camid_parent" / "bundle"
+            _assert_raises(RvBundleError, export_clip_bundle, out, clip_id="evil", frames=[evil], sky=sky)
+            assert not (tmp / "camid_parent" / "escaped_cam.npz").exists()
+            assert not (tmp / "escaped_cam.npz").exists()
+        for ok_cam in ("main", "rear-left", "cam_2"):
+            ok_cond = {ok_cam: next(iter(fr0.conditioning.values()))}
+            okf = BundleFrame(
+                frame_index=fr0.frame_index, ego_pose=fr0.ego_pose, chase_cam=fr0.chase_cam,
+                splats=fr0.splats, conditioning=ok_cond, bev_memory=fr0.bev_memory,
+            )
+            out = tmp / f"camid_ok_{ok_cam}"
+            export_clip_bundle(out, clip_id="ok", frames=[okf], sky=sky)
+            assert ok_cam in load_clip_bundle(out).frames[0].conditioning
+
+        # --- backslash / drive-prefix paths rejected by _safe_bundle_path itself ---
+        for bad_rel in ("frames\\..\\sky.npz", "frames\\f000000_splats.npz", "C:/sky.npz", "C:sky.npz",
+                        "\\\\server\\share\\sky.npz", "/sky.npz", "frames/./f000000_splats.npz",
+                        "frames//f000000_splats.npz", "../sky.npz"):
+            bdir = _export_fresh(tmp, "bs_" + str(abs(hash(bad_rel))))
+            m = _read_manifest(bdir)
+            m["files"][bad_rel] = m["files"]["sky.npz"]
+            _write_manifest(bdir, m)
+            try:
+                load_clip_bundle(bdir, verify_checksums=True)
+            except RvBundleError as e:
+                msg = str(e)
+                assert "missing bundle artifact" not in msg, f"{bad_rel!r} rejected only by is_file(): {msg}"
+            else:
+                raise AssertionError(f"unsafe manifest path accepted: {bad_rel!r}")
+            _assert_raises(RvBundleError, _safe_bundle_path, bdir, bad_rel)
+        bdir = _export_fresh(tmp, "safe_ok")
+        assert _safe_bundle_path(bdir, "frames/f000000_splats.npz") == (bdir / "frames" / "f000000_splats.npz").resolve()
+
+        # --- select_model_tier validates custom registry specs (preferred=None) ---
+        def _spec(name, mode, **kw):
+            base = dict(
+                name=name, mode=mode, max_vram_gb=3.0, max_supervisor_rss_gb=8.0,
+                target_resolution=(640, 360), max_input_long_side=640, temporal_window_frames=4,
+                num_inference_steps=4, requires_clip_bundle=(mode == "offline"),
+                allow_live=(mode == "live"), description="t",
+            )
+            base.update(kw)
+            return ModelTierSpec(**base)
+
+        sneaky = _spec("sneaky_live", "live", target_resolution=(1280, 720), max_input_long_side=1280)
+        _assert_raises(TierBudgetError, select_model_tier, mode="live", available_vram_gb=4.0,
+                       registry={"sneaky_live": sneaky})
+        sneaky_res_only = _spec("sneaky_res", "live", target_resolution=(1280, 720), max_input_long_side=640)
+        _assert_raises(TierBudgetError, select_model_tier, mode="live", available_vram_gb=4.0,
+                       registry={"sneaky_res": sneaky_res_only})
+        sneaky_offline = _spec("sneaky_off", "offline", max_vram_gb=8.0, allow_live=True)
+        _assert_raises(ValueError, select_model_tier, mode="offline", available_vram_gb=24.0,
+                       registry={"sneaky_off": sneaky_offline})
+        # valid custom registry still selects normally
+        assert select_model_tier(mode="live", available_vram_gb=4.0,
+                                 registry={"tiny": _spec("tiny", "live")}).name == "tiny"
+
+        # --- atomic BevObjectMemory.update ---
+        mem = BevObjectMemory(horizon_s=15.0)
+        good_det = BevMemoryEntry(track_id=1, pos_xyz=(1, 2, 0), vel_xy=(0, 0), size_lwh=(4, 2, 1.5), yaw_rad=0.0)
+        bad_det = BevMemoryEntry(track_id=2, pos_xyz=(float("nan"), 2, 0), vel_xy=(0, 0), size_lwh=(4, 2, 1.5), yaw_rad=0.0)
+        mem.update(t_s=5.0, detections=[good_det])
+        before_tracks = dict(mem._tracks)
+        before_t = mem._last_t_s
+        _assert_raises(RvBundleError, mem.update, t_s=10.0, detections=[
+            BevMemoryEntry(track_id=3, pos_xyz=(5, 5, 0), vel_xy=(0, 0), size_lwh=(4, 2, 1.5), yaw_rad=0.0),
+            bad_det,
+        ])
+        assert mem._last_t_s == before_t, "failed update must not advance _last_t_s"
+        assert mem._tracks == before_tracks, "failed update must not commit partial detections"
+        snap6 = mem.update(t_s=6.0, detections=[])
+        assert len(snap6) == 1 and int(snap6.track_id[0]) == 1
+        # bad confidence / size on 2nd detection also rolls back
+        before_tracks = dict(mem._tracks)
+        before_t = mem._last_t_s
+        _assert_raises(RvBundleError, mem.update, t_s=7.0, detections=[
+            BevMemoryEntry(track_id=4, pos_xyz=(5, 5, 0), vel_xy=(0, 0), size_lwh=(4, 2, 1.5), yaw_rad=0.0),
+            BevMemoryEntry(track_id=5, pos_xyz=(5, 5, 0), vel_xy=(0, 0), size_lwh=(0, 2, 1.5), yaw_rad=0.0),
+        ])
+        assert mem._last_t_s == before_t and mem._tracks == before_tracks
+
+        # --- bev_memory_horizon_s must be finite and > 0 ---
+        for bad_h in (-5.0, 0.0, float("nan"), float("inf"), True, "15"):
+            _assert_raises(RvBundleError, export_clip_bundle, tmp / "bad_h", clip_id="h", frames=frames,
+                           sky=sky, bev_memory_horizon_s=bad_h)
+        m_ok = export_clip_bundle(tmp / "ok_h", clip_id="h", frames=frames, sky=sky, bev_memory_horizon_s=15.0)
+        assert m_ok["bev_memory_horizon_s"] == 15.0
+
+        # --- surviving mutants M02, M03, M15, M16 ---
+        # M02: offline tier may not set allow_live=True (use budgets within live caps so only this guard rejects)
+        off_allow = _spec("off_allow_live", "offline", max_vram_gb=2.0, max_supervisor_rss_gb=4.0, allow_live=True)
+        reg2: dict = {}
+        try:
+            register_model_tier(off_allow, registry=reg2)
+        except ValueError as e:
+            assert "allow_live" in str(e), f"unexpected rejection reason: {e}"
+        else:
+            raise AssertionError("register_model_tier accepted mode='offline' with allow_live=True")
+        assert "off_allow_live" not in reg2
+
+        # M03: live tier with max_input_long_side=640 but target_resolution long side 1024
+        live_big_target = _spec("live_big_target", "live", target_resolution=(1024, 576), max_input_long_side=640)
+        _assert_raises(TierBudgetError, register_model_tier, live_big_target, registry={})
+        _assert_raises(TierBudgetError, validate_tier_for_mode, live_big_target, "live")
+
+        # M15: manifest.frame_count != len(poses.frames)
+        bdir = _export_fresh(tmp, "frame_count")
+        m = _read_manifest(bdir)
+        assert m["frame_count"] == 3
+        m["frame_count"] = 2
+        _write_manifest(bdir, m)
+        _assert_raises(RvBundleError, load_clip_bundle, bdir, verify_checksums=True)
+
+        # M16: export validates target_tier for offline mode
+        _assert_raises(KeyError, export_clip_bundle, tmp / "tier_unknown", clip_id="t", frames=frames,
+                       sky=sky, target_tier="nonexistent_tier")
+        assert export_clip_bundle(tmp / "tier_medium", clip_id="t", frames=frames, sky=sky,
+                                  target_tier="medium")["target_tier"] == "medium"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("r2 skeptic2 rework: artifact listing, missing->RvBundleError, schema, cam_id, paths, tier validation, atomic BEV, horizon, M02/M03/M15/M16 OK")
+
+
 def main() -> int:
     check_model_tiers_registry()
     check_diffusion_toggle_zero_overhead()
     check_bev_object_memory_15s()
     check_bundle_roundtrip_and_determinism()
     check_bundle_validation_and_tamper_rejection()
+    check_r2_skeptic2_rework()
     check_safety_isolation()
     check_real_clip015_roundtrip()
     print("test_rv_clip_bundle: all OK")

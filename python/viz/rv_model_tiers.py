@@ -157,7 +157,7 @@ def register_model_tier(
     registry: MutableMapping[str, ModelTierSpec] | None = None,
     overwrite: bool = False,
 ) -> ModelTierSpec:
-    """Validate and register a ModelTierSpec into `registry` (defaults to a new copy if omitted? No: global)."""
+    """Validate and register a ModelTierSpec into `registry` (defaults to the global DEFAULT_MODEL_TIERS if omitted)."""
     _validate_spec(spec)
     target = DEFAULT_MODEL_TIERS if registry is None else registry
     if not overwrite and spec.name in target:
@@ -254,6 +254,9 @@ def select_model_tier(
     reg = DEFAULT_MODEL_TIERS if registry is None else registry
     candidates: list[ModelTierSpec] = []
     for spec in reg.values():
+        # Custom registries may hold specs that never went through register_model_tier:
+        # validate every candidate so an invalid tier (e.g. live > 640 px) is never returned.
+        _validate_spec(spec)
         if mode == "live":
             if not spec.allow_live or spec.mode != "live":
                 continue

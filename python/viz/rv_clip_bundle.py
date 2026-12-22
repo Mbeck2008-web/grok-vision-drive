@@ -21,9 +21,10 @@ import hashlib
 import io
 import json
 import math
+import re
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -245,9 +246,8 @@ class BevObjectMemory:
         t = float(t_s)
         if self._last_t_s is not None and t < self._last_t_s:
             raise RvBundleError(f"non-monotonic timestamp: t_s={t} < previous {self._last_t_s}")
-        self._last_t_s = t
-
-        seen_now: set[int] = set()
+        # Validate ALL detections into a staging dict before mutating any state (atomic update).
+        staged: dict[int, _TrackedObject] = {}
         for det in detections:
             tid = int(det.track_id)
             pos = _check_finite_tuple(det.pos_xyz, 3, "pos_xyz")
@@ -261,7 +261,7 @@ class BevObjectMemory:
                 raise RvBundleError(f"yaw_rad must be finite, got {det.yaw_rad!r}")
             if not (math.isfinite(conf) and 0.0 <= conf <= 1.0):
                 raise RvBundleError(f"confidence must be in [0, 1], got {det.confidence!r}")
-            self._tracks[tid] = _TrackedObject(
+            staged[tid] = _TrackedObject(
                 track_id=tid,
                 pos_xyz=(pos[0], pos[1], pos[2]),
                 vel_xy=(vel[0], vel[1]),
@@ -271,7 +271,11 @@ class BevObjectMemory:
                 last_seen_t=t,
                 base_confidence=conf,
             )
-            seen_now.add(tid)
+
+        # Commit: every input validated, now mutate
+        self._last_t_s = t
+        self._tracks.update(staged)
+        seen_now: set[int] = set(staged.keys())
 
         # Prune tracks strictly older than horizon_s
         expired = [tid for tid, tr in self._tracks.items() if (t - tr.last_seen_t) > self.horizon_s]
@@ -598,9 +602,28 @@ def _camera_pose_from_dict(d: Mapping[str, Any]) -> CameraPose:
     )
 
 
+_CAM_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _validate_cam_id(cam_id: Any) -> str:
+    """Camera ids become file-name components: only [A-Za-z0-9_-]+ is allowed."""
+    if not isinstance(cam_id, str) or _CAM_ID_RE.fullmatch(cam_id) is None:
+        raise RvBundleError(f"invalid cam_id (must match [A-Za-z0-9_-]+): {cam_id!r}")
+    return cam_id
+
+
 def _safe_bundle_path(bundle_root: Path, rel_posix: str) -> Path:
     if not isinstance(rel_posix, str) or not rel_posix or rel_posix.startswith("/"):
         raise RvBundleError(f"invalid manifest relative path: {rel_posix!r}")
+    # Cross-platform: reject backslashes, Windows drive prefixes / UNC, and non-canonical
+    # segments on both POSIX and Windows path semantics.
+    if "\\" in rel_posix or ":" in rel_posix:
+        raise RvBundleError(f"invalid manifest relative path (backslash/drive prefix): {rel_posix!r}")
+    if PureWindowsPath(rel_posix).drive or PureWindowsPath(rel_posix).is_absolute():
+        raise RvBundleError(f"invalid manifest relative path (drive/absolute): {rel_posix!r}")
+    raw_parts = rel_posix.split("/")
+    if any(seg in ("", ".") for seg in raw_parts):
+        raise RvBundleError(f"non-canonical manifest relative path: {rel_posix!r}")
     parts = Path(rel_posix).parts
     if ".." in parts:
         raise RvBundleError(f"path traversal forbidden in manifest: {rel_posix!r}")
@@ -637,6 +660,13 @@ def export_clip_bundle(
     if not isinstance(diffusion_enabled, bool):
         raise RvBundleError("diffusion_enabled must be bool")
     validate_tier_for_mode(target_tier, "offline")
+    if isinstance(bev_memory_horizon_s, bool) or not isinstance(bev_memory_horizon_s, (int, float)):
+        raise RvBundleError(f"bev_memory_horizon_s must be a positive finite number, got {bev_memory_horizon_s!r}")
+    if not (math.isfinite(float(bev_memory_horizon_s)) and float(bev_memory_horizon_s) > 0.0):
+        raise RvBundleError(f"bev_memory_horizon_s must be positive and finite, got {bev_memory_horizon_s!r}")
+    for fr in frames:
+        for cam_id in fr.conditioning.keys():
+            _validate_cam_id(cam_id)
 
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
@@ -718,9 +748,10 @@ def export_clip_bundle(
         for cam_id in sorted(fr.conditioning.keys()):
             cf = fr.conditioning[cam_id]
             all_cams.add(cam_id)
-            cond_rel = f"frames/{tag}_cond_{cam_id}.npz"
+            cond_rel = f"frames/{tag}_cond_{_validate_cam_id(cam_id)}.npz"
+            cond_path = _safe_bundle_path(root, cond_rel)
             _write_deterministic_npz(
-                root / cond_rel,
+                cond_path,
                 {
                     "rgb": cf.rgb,
                     "depth_m": cf.depth_m,
@@ -771,6 +802,45 @@ def export_clip_bundle(
     return manifest
 
 
+_EXPECTED_SUPPORT_REF_SCHEMA: dict[str, int] = {
+    "measured": int(SUPPORT_MEASURED),
+    "filled_max": int(SUPPORT_FILLED_MAX),
+    "no_depth": int(SUPPORT_NO_DEPTH),
+    "moving": int(MOVING_VALUE),
+}
+
+
+def _validate_support_ref_schema(schema: Any) -> None:
+    """manifest.support_ref_schema must match the #385 rv_support_mask constants exactly."""
+    if not isinstance(schema, dict):
+        raise RvBundleError(f"manifest missing/invalid support_ref_schema: {schema!r}")
+    for key, expected in _EXPECTED_SUPPORT_REF_SCHEMA.items():
+        if key not in schema:
+            raise RvBundleError(f"support_ref_schema missing key {key!r}")
+        val = schema[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val != expected:
+            raise RvBundleError(
+                f"support_ref_schema[{key!r}]={val!r} does not match #385 constant {expected}"
+            )
+
+
+def _load_artifact(
+    root: Path,
+    rel: Any,
+    files_map: Mapping[str, Any],
+    verify_checksums: bool,
+) -> Path:
+    """Resolve an artifact the loader reads; it must exist and (when verifying) be checksummed."""
+    if not isinstance(rel, str):
+        raise RvBundleError(f"invalid artifact reference in poses.json: {rel!r}")
+    fp = _safe_bundle_path(root, rel)
+    if verify_checksums and rel not in files_map:
+        raise RvBundleError(f"referenced artifact {rel!r} is not listed in manifest['files'] (checksum bypass)")
+    if not fp.is_file():
+        raise RvBundleError(f"missing bundle artifact: {rel}")
+    return fp
+
+
 def load_clip_bundle(
     bundle_dir: str | Path,
     *,
@@ -793,6 +863,7 @@ def load_clip_bundle(
     files_map = manifest.get("files")
     if not isinstance(files_map, dict) or not files_map:
         raise RvBundleError("manifest missing non-empty 'files' checksum table")
+    _validate_support_ref_schema(manifest.get("support_ref_schema"))
 
     for rel, expected_sha in files_map.items():
         fp = _safe_bundle_path(root, rel)
@@ -806,7 +877,7 @@ def load_clip_bundle(
                 )
 
     # Sky model
-    sky_path = _safe_bundle_path(root, "sky.npz")
+    sky_path = _load_artifact(root, "sky.npz", files_map, verify_checksums)
     with np.load(sky_path, allow_pickle=False) as zsky:
         sky_grid = np.array(zsky["grid"], dtype=np.float32)
         sky_src = bytes(zsky["source"].item()).decode("utf-8")
@@ -815,15 +886,26 @@ def load_clip_bundle(
     # Optional static WorldMemory
     w_xyz = w_rgb = w_foot = w_t = None
     if manifest.get("has_world_memory"):
-        wm_path = _safe_bundle_path(root, "world_memory.npz")
+        wm_path = _load_artifact(root, "world_memory.npz", files_map, verify_checksums)
         with np.load(wm_path, allow_pickle=False) as zwm:
             w_xyz = np.array(zwm["pos_xyz"], dtype=np.float32)
             w_rgb = np.array(zwm["rgb"], dtype=np.uint8)
             w_foot = np.array(zwm["footprint_m"], dtype=np.float32)
             w_t = np.array(zwm["t_s"], dtype=np.float64)
 
-    poses_data = json.loads(_safe_bundle_path(root, "poses.json").read_text(encoding="utf-8"))
+    try:
+        poses_data = json.loads(
+            _load_artifact(root, "poses.json", files_map, verify_checksums).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, RvBundleError):
+            raise
+        raise RvBundleError(f"invalid poses.json: {exc}") from exc
+    if not isinstance(poses_data, dict):
+        raise RvBundleError("poses.json must be a JSON object")
     pose_rows = poses_data.get("frames", [])
+    if not isinstance(pose_rows, list):
+        raise RvBundleError("poses.json 'frames' must be a list")
     if len(pose_rows) != int(manifest.get("frame_count", -1)):
         raise RvBundleError("poses.json frame count does not match manifest.frame_count")
 
@@ -832,7 +914,7 @@ def load_clip_bundle(
         ego = EgoPose.from_dict(row["ego_pose"])
         chase = _camera_pose_from_dict(row["chase_cam"])
 
-        with np.load(_safe_bundle_path(root, row["splats_file"]), allow_pickle=False) as zs:
+        with np.load(_load_artifact(root, row["splats_file"], files_map, verify_checksums), allow_pickle=False) as zs:
             has_lbl = bool(zs["has_labels"].item())
             splats = RawSplats(
                 xyz=np.array(zs["xyz"], dtype=np.float32),
@@ -841,7 +923,7 @@ def load_clip_bundle(
                 labels=np.array(zs["labels"], dtype=np.int32) if has_lbl else None,
             )
 
-        with np.load(_safe_bundle_path(root, row["bev_memory_file"]), allow_pickle=False) as zb:
+        with np.load(_load_artifact(root, row["bev_memory_file"], files_map, verify_checksums), allow_pickle=False) as zb:
             bev = BevMemorySnapshot(
                 t_s=float(zb["t_s"].item()),
                 horizon_s=float(zb["horizon_s"].item()),
@@ -858,7 +940,7 @@ def load_clip_bundle(
 
         cond_map: dict[str, ConditioningFrame] = {}
         for cam_id, cmeta in row["conditioning"].items():
-            with np.load(_safe_bundle_path(root, cmeta["file"]), allow_pickle=False) as zc:
+            with np.load(_load_artifact(root, cmeta["file"], files_map, verify_checksums), allow_pickle=False) as zc:
                 cond_map[cam_id] = ConditioningFrame(
                     cam_id=str(cam_id),
                     rgb=np.array(zc["rgb"], dtype=np.uint8),

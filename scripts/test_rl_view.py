@@ -824,6 +824,19 @@ def check_beamng_loader_synthetic() -> None:
         _write_synth_clip(root_tr, traffic=True)
         _rewrite_traffic_pos(root_tr, [inf, 0.0, 0.0], row=10)
         _assert_raises(RLViewError, load_beamng_rl_view_sample, root_tr, frame_idx=10)
+        # finite ego.dir whose math.hypot overflows to inf -> None / RLViewError (norm isfinite guard)
+        big = sys.float_info.max
+        assert not math.isfinite(math.hypot(big, big))
+        assert _world_to_ego((1.0, 2.0), (0.0, 0.0, 0.0), (big, big, 0.0)) is None
+        assert _world_to_ego((1.0, 2.0), {"x": 0.0, "y": 0.0}, {"x": -big, "y": big}) is None
+        root_big = Path(td) / "synth_hypot_overflow"
+        _write_synth_clip(root_big, n=1, traffic=False)
+        _rewrite_ego(root_big, dir_=[big, big, 0.0])
+        _assert_raises(RLViewError, load_beamng_rl_view_sample, root_big, frame_idx=0)
+        root_big_l = Path(td) / "synth_hypot_overflow_long"
+        _write_synth_clip(root_big_l, traffic=True)
+        _rewrite_ego(root_big_l, dir_=[big, big, 0.0], row=10)
+        _assert_raises(RLViewError, load_beamng_rl_view_sample, root_big_l, frame_idx=10)
         # direct helper checks
         assert _world_to_ego((1.0, 2.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)) == (1.0, 2.0)
         assert _world_to_ego((1.0, 2.0), (0.0, 0.0, 0.0), (nan, 1.0, 0.0)) is None

@@ -54,11 +54,39 @@ LIVE_YIELD_DT_MAX_S = 0.5
 LIVE_YIELD_MAX_CUTS = 3
 
 
+def _fin(value: float) -> float:
+    """``float(value)``; an int too large for a float (``10**400``) becomes +-inf, not OverflowError."""
+    try:
+        return float(value)
+    except OverflowError:
+        return float("inf") if value > 0 else float("-inf")
+
+
+def _is_finite(value: float) -> bool:
+    return value == value and value not in (float("inf"), float("-inf"))
+
+
+def _bad_num(value: Any) -> bool:
+    """True for a present numeric value that is NaN, +-inf or a too-large int."""
+    if value is None or isinstance(value, (str, bytes)):
+        return False
+    try:
+        return not _is_finite(_fin(value))
+    except (TypeError, ValueError):
+        return False
+
+
 def is_tipped(dir_z: float | None, up_z: float | None = None, tip_z: float = TIP_Z) -> bool:
     """Up vector when known (roof > 60 deg from vertical), else ``|dir_z| > tip_z``."""
     if up_z is not None:
-        return float(up_z) < TIP_UP_Z
-    return dir_z is not None and abs(float(dir_z)) > float(tip_z)
+        up = _fin(up_z)
+        # A NaN / inf up vector is an unknown orientation: tipped (fail closed).
+        return not _is_finite(up) or up < TIP_UP_Z
+    if dir_z is None:
+        return False
+    dz = abs(_fin(dir_z))
+    # A NaN dir_z is an unknown orientation: tipped (fail closed).
+    return dz != dz or dz > _fin(tip_z)
 
 
 class SettleWindow:
@@ -71,7 +99,7 @@ class SettleWindow:
     """
 
     def __init__(self, span_s: float = SETTLE_FLAG_S) -> None:
-        self.span_s = float(span_s)
+        self.span_s = _fin(span_s)
         self.until: float | None = None
         self.seq: int = 0
         self.source: str = ""
@@ -101,7 +129,7 @@ class SettleWindow:
             # by _apply_spawn) is superseded by the real spawn's settle window.
             self.windows.pop()
         self.close()
-        c0 = float(clock_s)
+        c0 = _fin(clock_s)
         self.until = c0 + self.span_s
         self.seq += 1
         self.source = str(source or "spawn")
@@ -172,7 +200,13 @@ class SettleWindow:
                 entry["t1"] = self.t0
 
     def active(self, clock_s: float) -> bool:
-        return self.until is not None and float(clock_s) < self.until
+        if self.until is None:
+            return False
+        c = _fin(clock_s)
+        if c != c:
+            # Unknown clock: keep an open settle window flagged (fail closed).
+            return True
+        return c < self.until
 
     def stamp(
         self,
@@ -236,15 +270,20 @@ def wait_for_stable_rate(
     Returns ``(ok, elapsed_s, last_hz, t0, polls, ready_ever)``.
     """
     t0 = float(now())
+    if not _is_finite(t0):
+        # A broken clock can never settle: not stable (fail closed).
+        return False, 0.0, 0.0, t0, 0, False
     steady_s = 0.0
     last_hz = 0.0
     polls = 0
     ready_ever = False
-    target_hold = max(0.0, float(hold_s))
-    target_wait = max(0.0, float(min_wait_s))
-    limit = max(target_wait, float(timeout_s))
+    target_hold = max(0.0, _fin(hold_s))
+    target_wait = max(0.0, _fin(min_wait_s))
+    limit = max(target_wait, _fin(timeout_s))
     while True:
         tick_t0 = float(now())
+        if not _is_finite(tick_t0):
+            return False, 0.0, 0.0, t0, polls, ready_ever
         ok = bool(probe())
         polls += 1
         if ok:
@@ -265,7 +304,7 @@ def wait_for_stable_rate(
             steady_s = 0.0
         if ok and total_elapsed >= target_wait and steady_s >= target_hold:
             return True, total_elapsed, last_hz, t0, polls, ready_ever
-        if cam_ready_timeout_s is not None and not ready_ever and total_elapsed >= float(cam_ready_timeout_s):
+        if cam_ready_timeout_s is not None and not ready_ever and total_elapsed >= _fin(cam_ready_timeout_s):
             return False, total_elapsed, last_hz, t0, polls, ready_ever
         if total_elapsed >= limit:
             return False, total_elapsed, last_hz, t0, polls, ready_ever
@@ -297,15 +336,21 @@ class ImpactWatch:
         self.rows.clear()
 
     def update(self, dt_s: float, speed_mps: float | None, *, settling: bool = False) -> float | None:
-        dt = max(0.0, float(dt_s or 0.0))
+        dt = max(0.0, _fin(dt_s or 0.0))
         self.clock += dt
-        speed = None if speed_mps is None else float(speed_mps)
+        speed = None if speed_mps is None else _fin(speed_mps)
+        bad_speed = speed is not None and not _is_finite(speed)
         if settling:
             # Post-teleport physics drop/bounce must not trigger false impacts during settle.
             self.prev_speed = speed
             return None
         hit: float | None = None
-        if speed is not None and self.prev_speed is not None and IMPACT_DT_MIN_S <= dt <= IMPACT_DT_MAX_S:
+        if (
+            speed is not None
+            and self.prev_speed is not None
+            and speed == speed and speed != float("inf")
+            and IMPACT_DT_MIN_S <= dt <= IMPACT_DT_MAX_S
+        ):
             decel = (self.prev_speed - speed) / dt
             fresh = self.since_impact is None or self.since_impact >= IMPACT_DEBOUNCE_S
             if decel > IMPACT_DECEL_MPS2 and fresh:
@@ -318,7 +363,8 @@ class ImpactWatch:
             self.speed_before = before
         elif self.since_impact is not None:
             self.since_impact += dt
-            if speed is None or speed < STALL_SPEED_MPS:
+            # A NaN / inf speed is unknown, a stall like a missing speed (fail closed).
+            if speed is None or bad_speed or speed < STALL_SPEED_MPS:
                 self.stall_s += dt
             else:
                 self.stall_s = 0.0
@@ -374,8 +420,8 @@ class YieldGuard:
         window_s: float = LIVE_YIELD_WINDOW_S,
         max_cuts: int = LIVE_YIELD_MAX_CUTS,
     ) -> None:
-        self.min_yield = max(0.0, float(min_yield or 0.0))
-        self.window_s = max(1.0, float(window_s))
+        self.min_yield = max(0.0, _fin(min_yield or 0.0))
+        self.window_s = max(1.0, _fin(window_s))
         self.max_cuts = max(1, int(max_cuts))
         self.in_a_row = 0
         self.total_cuts = 0
@@ -404,9 +450,9 @@ class YieldGuard:
     def update(self, dt_s: float, speed_mps: float | None, valid: bool, settling: bool) -> bool:
         if not self.enabled:
             return False
-        if settling or speed_mps is None or float(speed_mps) < LIVE_YIELD_MOVING_MPS:
+        if settling or speed_mps is None or _bad_num(speed_mps) or _fin(speed_mps) < LIVE_YIELD_MOVING_MPS:
             return False
-        dt = min(max(0.0, float(dt_s or 0.0)), LIVE_YIELD_DT_MAX_S)
+        dt = min(max(0.0, _fin(dt_s or 0.0)), LIVE_YIELD_DT_MAX_S)
         ok = bool(valid)
         self.rows.append((dt, ok))
         self.moving_s += dt
@@ -466,20 +512,30 @@ class Liveness:
     ) -> str:
         if is_tipped(dir_z, up_z, tip_z):
             return "tipped"
-        if damage is not None and self.prev_damage is not None:
-            if float(damage) - float(self.prev_damage) >= DAMAGE_SPIKE:
-                self.prev_damage = float(damage)
+        dmg = None if damage is None else _fin(damage)
+        if dmg is not None and dmg != dmg:
+            # A NaN damage reading is unknown: never a baseline, or the next real spike is missed.
+            dmg = None
+        if dmg is not None and self.prev_damage is not None:
+            if dmg - float(self.prev_damage) >= DAMAGE_SPIKE:
+                self.prev_damage = dmg
                 return "damage"
-        if damage is not None:
-            self.prev_damage = float(damage)
+        if dmg is not None:
+            self.prev_damage = dmg
         if not ai_should_move:
             self.slow_s = 0.0
             return ""
         # A missing speed is a stall while the AI should be moving. The
         # validator does not do this: older rows never stored speed.
-        speed = None if speed_mps is None else float(speed_mps)
-        if speed is None or speed < STALL_SPEED_MPS:
-            self.slow_s += max(0.0, float(dt_s))
+        speed = None if speed_mps is None else _fin(speed_mps)
+        # A NaN / inf speed is unknown: a stall, like a missing speed (fail closed).
+        if speed is None or not _is_finite(speed) or speed < STALL_SPEED_MPS:
+            step = _fin(dt_s)
+            if step != step:
+                # A NaN tick length cannot be credited; count the stall as over (fail closed).
+                self.slow_s = float("inf")
+            else:
+                self.slow_s += max(0.0, step)
             if self.slow_s > STALL_S:
                 return "stationary"
             return ""
@@ -498,7 +554,8 @@ def car_is_driving(
         return False
     if speed_mps is None:
         return False
-    return float(speed_mps) >= STALL_SPEED_MPS
+    speed = _fin(speed_mps)
+    return _is_finite(speed) and speed >= STALL_SPEED_MPS
 
 
 def _ego(row: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -512,6 +569,9 @@ def _dir_z(ego: Mapping[str, Any]) -> float | None:
         return None
     try:
         return float(direction[2])
+    except OverflowError:
+        z = direction[2]
+        return float("inf") if z > 0 else float("-inf")
     except (TypeError, ValueError):
         return None
 
@@ -521,6 +581,8 @@ def _num(value: Any) -> float | None:
         return None
     try:
         return float(value)
+    except OverflowError:
+        return float("inf") if value > 0 else float("-inf")
     except (TypeError, ValueError):
         return None
 
@@ -539,7 +601,7 @@ def bad_row_reasons(rows: list[Mapping[str, Any]]) -> dict[int, str]:
             continue
         ego = _ego(row)
         dz = _dir_z(ego)
-        if dz is not None and abs(dz) > TIP_Z:
+        if dz is not None and (dz != dz or abs(dz) > TIP_Z):
             reasons[index] = "tipped"
         damage = _num(ego.get("damage"))
         if damage is not None and prev_damage is not None and damage - prev_damage >= DAMAGE_SPIKE:
@@ -560,7 +622,8 @@ def bad_row_reasons(rows: list[Mapping[str, Any]]) -> dict[int, str]:
         stalled = speed is not None and speed < STALL_SPEED_MPS
         if stalled:
             slow_ids.append(index)
-            step = max(0.0, _num(row.get("dt_s")) or 0.0)
+            step = _num(row.get("dt_s"))
+            step = float("inf") if step is not None and step != step else max(0.0, step or 0.0)
             if switched and step > 2.0:
                 step = 0.0
             slow_s += step

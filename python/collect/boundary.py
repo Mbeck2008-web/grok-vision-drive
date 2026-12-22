@@ -32,6 +32,14 @@ from __future__ import annotations
 BOUNDARY_DEFER_CAP_S = 30.0
 
 
+def _fin(value: float) -> float:
+    """``float(value)``; an int too large for a float (``10**400``) becomes +-inf, not OverflowError."""
+    try:
+        return float(value)
+    except OverflowError:
+        return float("inf") if value > 0 else float("-inf")
+
+
 def boundary_wait_reason(phase: str, settling: bool) -> str:
     """Why a due boundary should wait: the settle window, a non-cruise phase, or '' (switch now)."""
     if settling:
@@ -46,7 +54,7 @@ class BoundaryDefer:
 
     def __init__(self, kind: str, cap_s: float = BOUNDARY_DEFER_CAP_S) -> None:
         self.kind = str(kind)
-        self.cap_s = float(cap_s)
+        self.cap_s = _fin(cap_s)
         self.since: float | None = None
         self.waited_s = 0.0  # driving seconds the last released hold waited
 
@@ -59,12 +67,15 @@ class BoundaryDefer:
 
     def hold(self, now_s: float, why: str) -> bool:
         """Call while the boundary is due. True: keep driving the current chunk or spawn this tick."""
-        now = float(now_s)
+        now = _fin(now_s)
         if self.since is None:
             if not why:
                 return False
             self.since = now
             print(f"collect boundary_defer {self.kind}:{why} 0.0", flush=True)
+            return True
+        if now != now or self.since != self.since:
+            # Unknown clock: keep holding a due boundary instead of switching mid-maneuver.
             return True
         waited = now - self.since
         if why and waited < self.cap_s - 1e-6:
@@ -92,16 +103,20 @@ class CarryOver:
         result. It is 0.0 when the caller already called ``repay(now_s)`` this tick (the
         collector does)."""
         paid = self.repay(now_s)
-        w = max(0.0, float(waited_s))
+        w = max(0.0, _fin(waited_s))
+        if w == float("inf") or w != w:
+            w = 0.0  # an unknown / infinite carry is not owed
         self.total_s += w
         self.owed_s += w
-        left = float(end_s) - float(now_s)
+        left = _fin(end_s) - _fin(now_s)
         self._rate = self.owed_s / left if left > 0.0 and left != float("inf") else 0.0
         return paid
 
     def repay(self, now_s: float) -> float:
         """Seconds to give back to the schedule since the last call (never more than owed)."""
-        now = float(now_s)
+        now = _fin(now_s)
+        if now != now:
+            return 0.0  # unknown clock: repay nothing, keep the state
         pay = min(self.owed_s, self._rate * max(0.0, now - self._at))
         self._at = max(self._at, now)
         self.owed_s -= pay

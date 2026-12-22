@@ -212,11 +212,19 @@ def weave_plan(speed_mps: float | None, room_m: float) -> tuple[float, float] | 
     guard; under WEAVE_AMP_LO_M the weave is refused.
     """
     wave = weave_wave_m(speed_mps)
-    amp = min(WEAVE_AMP_M, float(room_m), weave_amp_cap_m(speed_mps))
+    try:
+        room = float(room_m)
+    except OverflowError:
+        return None
+    if not math.isfinite(room):
+        return None  # unknown room: refuse the weave (fail closed)
+    amp = min(WEAVE_AMP_M, room, weave_amp_cap_m(speed_mps))
     v = _speed(speed_mps)
     if v is not None and v > 0.0:
         k = 2.0 * math.pi / wave
-        amp = min(amp, WEAVE_LAT_ACC_MPS2 / (k * k * v * v))
+        v2 = v * v
+        if v2 > 0.0:  # a subnormal speed squares to 0.0; its lateral acceleration is ~0
+            amp = min(amp, WEAVE_LAT_ACC_MPS2 / (k * k * v2))
     if amp < WEAVE_AMP_LO_M - 1e-9:
         return None
     return amp, wave
@@ -400,6 +408,8 @@ def _speed(speed_mps: float | None) -> float | None:
         return None
     try:
         v = abs(float(speed_mps))
+    except OverflowError:
+        return None  # an int too large for a float (10**400) is not a usable speed
     except (TypeError, ValueError):
         return None
     return v if math.isfinite(v) else None
@@ -424,8 +434,13 @@ def body_past_paint_edge(
     """
     if paint_lane is None:
         return False
-    left, right = float(paint_lane[0]), float(paint_lane[1])
-    hw = float(half_width_m)
+    try:
+        left, right = float(paint_lane[0]), float(paint_lane[1])
+        hw = float(half_width_m)
+    except OverflowError:
+        return True
+    if left != left or right != right or hw != hw:
+        return True  # unknown paint / width: treat as past the edge (fail closed)
     return hw > right + EDGE_M or -hw < left - EDGE_M
 
 
@@ -466,15 +481,30 @@ def unsafe_reason(
         if paint_lost:
             return "no_paint"
     if phase in ("weave", "lane_change", "recover") and road_width_m is not None and road_offset_m is not None:
-        if _past_paved_edge(road_offset_m, road_width_m):
+        try:
+            past = _past_paved_edge(road_offset_m, road_width_m)
+        except OverflowError:
+            past = True
+        if past:
             return "road_edge"
     else:
-        width = None if lane_width_m is None else float(lane_width_m)
-        if offset_m is not None and width is not None and width > 0.0:
-            if abs(float(offset_m)) > width * 0.5 + EDGE_M:
+        try:
+            width = None if lane_width_m is None else float(lane_width_m)
+            off = None if offset_m is None else float(offset_m)
+        except OverflowError:
+            return "road_edge"
+        if off is not None and off != off:
+            return "road_edge"  # unknown offset (NaN): unsafe (fail closed)
+        if off is not None and width is not None and width > 0.0:
+            if abs(off) > width * 0.5 + EDGE_M:
                 return "road_edge"
-    if phase != "cruise" and heading_rad is not None and abs(float(heading_rad)) > _deg(20.0):
-        return "heading"
+    if phase != "cruise" and heading_rad is not None:
+        try:
+            h = abs(float(heading_rad))
+        except OverflowError:
+            return "heading"
+        if h != h or h > _deg(20.0):
+            return "heading"  # a NaN heading is unknown: unsafe (fail closed)
     return ""
 
 
@@ -493,6 +523,8 @@ def excursion_gap_bounds(min_s: float, max_s: float) -> tuple[float, float]:
     try:
         lo = float(min_s)
         hi = float(max_s)
+    except OverflowError as exc:
+        raise ValueError(f"excursion gap min={min_s!r} max={max_s!r} must be finite") from exc
     except (TypeError, ValueError) as exc:
         raise ValueError(f"excursion gap min={min_s!r} max={max_s!r} are not numbers") from exc
     if not math.isfinite(lo) or not math.isfinite(hi):
@@ -576,7 +608,14 @@ class ExcursionClock:
         paint_lane: tuple[float, float] | None = None,
         paint_lost: bool = False,
     ) -> Excursion:
-        dt = max(0.0, float(dt_s))
+        try:
+            raw_dt = float(dt_s)
+        except OverflowError:
+            raw_dt = float("inf") if dt_s > 0 else 0.0
+        dt = max(0.0, raw_dt)
+        if raw_dt != raw_dt and self.phase in ACTIVE:
+            # A NaN tick length freezes the move timer forever: end the move (fail closed).
+            return self.force_abort("bad_dt")
         self.speed_mps = speed_mps
         reason = unsafe_reason(
             offset_m=offset_m,
@@ -755,8 +794,15 @@ def targets_for(
     """
     if phase not in ACTIVE:
         return (0.0, 0.0)
-    lane_w = 3.5 if lane_width_m is None or float(lane_width_m) <= 0.0 else float(lane_width_m)
-    road_w = float(road_width_m) if road_width_m is not None and float(road_width_m) > 0.0 else lane_w * 2.0
+    try:
+        lw_in = None if lane_width_m is None else float(lane_width_m)
+        rw_in = None if road_width_m is None else float(road_width_m)
+    except OverflowError:
+        return None
+    if (lw_in is not None and not math.isfinite(lw_in)) or (rw_in is not None and not math.isfinite(rw_in)):
+        return None  # unknown lane / road width: no target (fail closed)
+    lane_w = 3.5 if lw_in is None or lw_in <= 0.0 else lw_in
+    road_w = rw_in if rw_in is not None and rw_in > 0.0 else lane_w * 2.0
     direction = 1 if int(direction) >= 0 else -1
     centers = lane_center_offsets(road_w, lanes)
     if not centers:
@@ -813,7 +859,12 @@ def excursion_commands(
     path: list[tuple[float, float]] | list[tuple[float, float, float]] | None = None,
 ) -> list[object]:
     """AI commands for this phase. A path leaves lane-keeping; cruise puts it back."""
-    speed = float(speed_mps)
+    try:
+        speed = float(speed_mps)
+    except OverflowError:
+        speed = 0.0
+    if not math.isfinite(speed):
+        speed = 0.0  # never send ai.setSpeed(nan/inf)
     if phase in ACTIVE and path:
         return [
             'ai.setMode("manual")',

@@ -1496,6 +1496,9 @@ def _ctl_loss(pred: Any, goal: Any, valid: Any, kind: str = "huber") -> Any:
 
     goal = goal.to(device=pred.device, dtype=pred.dtype).reshape(pred.shape)
     on = valid.to(device=pred.device).reshape(pred.shape) > 0.5
+    # A valid slot whose target is NaN / +-inf is treated as masked (as _plan_loss does),
+    # so one corrupt ctl label cannot poison the loss or the gradients.
+    on = on & torch.isfinite(goal)
     safe = torch.where(on, goal, pred.detach())
     if kind not in CTL_LOSSES:
         raise ValueError(f"ctl loss {kind!r} is not one of {CTL_LOSSES}")
@@ -1575,6 +1578,13 @@ def _scene_loss_body(
 ) -> dict[str, Any]:
     if torch is None:
         raise ImportError("PyTorch is not installed")
+    try:
+        plan_weight_value = float(plan_weight)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"plan_weight must be a finite number >= 0, got {plan_weight!r}") from exc
+    if not math.isfinite(plan_weight_value) or plan_weight_value < 0.0:
+        raise ValueError(f"plan_weight must be a finite number >= 0, got {plan_weight!r}")
+    plan_weight = plan_weight_value
     import torch.nn.functional as functional
 
     device = pred.lanes.device
@@ -2056,7 +2066,13 @@ if torch is not None:
             from python.train.cam_strip import parse_cams, scaled_layout
 
             self.cams = parse_cams(",".join(cams) if cams else "")
-            self.scale = 1.0 if float(scale) >= 0.999 else float(scale)
+            try:
+                scale_value = float(scale)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"scale must be a finite number in (0, 1], got {scale!r}") from exc
+            if not math.isfinite(scale_value) or not 0.0 < scale_value <= 1.0:
+                raise ValueError(f"scale must be a finite number in (0, 1], got {scale!r}")
+            self.scale = 1.0 if scale_value >= 0.999 else scale_value
             self.sectors, self.canvas_h, self.canvas_w = scaled_layout(self.cams, self.scale)
             from python.train.sector_tokens import SectorTokenProjector, parse_sector_tokens
 
@@ -2297,8 +2313,13 @@ if torch is not None:
             elif ages is not None:
                 raise ValueError("this scene net has no cam-age input; ages were given")
             if not torch.is_tensor(dts):
-                dts = torch.as_tensor(np.asarray(dts, dtype=np.float32))
+                try:
+                    dts = torch.as_tensor(np.asarray(dts, dtype=np.float32))
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"dt must be a finite number >= 0, got {dts!r}") from exc
             dts = dts.to(device=image.device, dtype=image.dtype).reshape(batch, ticks)
+            if not bool((torch.isfinite(dts) & (dts >= 0.0)).all()):
+                raise ValueError("dt must be a finite number >= 0")
             dropped = torch.stack(
                 [self.gru_in_drop(token[:, tick]) for tick in range(ticks)],
                 dim=1,
@@ -2701,6 +2722,8 @@ if torch is not None:
             strip = strip.float()
             if float(strip.detach().max()) > 1.5:
                 strip = strip / 255.0
+        if not bool(torch.isfinite(strip).all()):
+            raise ValueError("strip pixels must be finite")
         return strip
 
     def _window_ages(net: SceneNet, ages: Any, image: Any, batch: int, ticks: int) -> Any:
@@ -2752,10 +2775,19 @@ if torch is not None:
         width = int(image.shape[0])
         if not torch.is_tensor(dt):
             if isinstance(dt, (list, tuple)):
-                dt = torch.tensor(list(dt), device=image.device, dtype=image.dtype)
+                try:
+                    dt = torch.tensor(list(dt), device=image.device, dtype=image.dtype)
+                except (RuntimeError, TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"dt must be a finite number >= 0, got {dt!r}") from exc
             else:
-                value = 0.0 if dt is None else float(dt)
-                dt = torch.full((width,), value, device=image.device, dtype=image.dtype)
+                try:
+                    value = 0.0 if dt is None else float(dt)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"dt must be a finite number >= 0, got {dt!r}") from exc
+                try:
+                    dt = torch.full((width,), value, device=image.device, dtype=image.dtype)
+                except RuntimeError as exc:  # e.g. a finite double too large for float32
+                    raise ValueError(f"dt must be a finite number >= 0, got {dt!r}") from exc
         else:
             dt = dt.to(device=image.device, dtype=image.dtype)
         dt = dt.reshape(-1)
@@ -2763,6 +2795,8 @@ if torch is not None:
             dt = dt.expand(width)
         if int(dt.numel()) != width:
             raise ValueError(f"dt length {int(dt.numel())} does not match batch {width}")
+        if not bool((torch.isfinite(dt) & (dt >= 0.0)).all()):
+            raise ValueError("dt must be a finite number >= 0")
         return dt.reshape(width, 1, 1)
 
     def _state_on(state: SceneState, image: Any) -> SceneState:

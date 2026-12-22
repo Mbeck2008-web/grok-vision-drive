@@ -32,7 +32,10 @@ from __future__ import annotations
 import itertools
 import json
 import os
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None  # Windows
 import sys
 import tempfile
 from pathlib import Path
@@ -81,10 +84,47 @@ SUPERVISOR_RSS_BUDGET_GB = 12.0
 
 
 def _peak_rss_gb() -> float:
-    raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-    if sys.platform == "darwin":
-        return raw / (1024.0**3)
-    return raw / (1024.0**2)
+    if resource is not None and os.name != "nt":
+        raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if sys.platform == "darwin":
+            return raw / (1024.0**3)
+        return raw / (1024.0**2)  # Linux reports KB
+    # Windows: psapi GetProcessMemoryInfo -> PeakWorkingSetSize (bytes)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        fn = ctypes.WinDLL("psapi").GetProcessMemoryInfo
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        if fn(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+            return float(pmc.PeakWorkingSetSize) / (1024.0**3)
+    except Exception:
+        pass
+    try:
+        import psutil  # last-resort fallback
+    except ImportError as exc:
+        raise RuntimeError("peak RSS unavailable: no resource, GetProcessMemoryInfo or psutil") from exc
+
+    return float(psutil.Process().memory_info().rss) / (1024.0**3)
 
 
 def _synth_frames(seed: int = 0, h: int = 120, w: int = 160, cams: tuple[str, ...] = STRIP_ORDER) -> dict[str, np.ndarray]:

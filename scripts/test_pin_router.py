@@ -316,21 +316,28 @@ def test_default_off_live_adapter_and_rss_budget() -> None:
 
     called = {"n": 0}
 
-    class _FakeScenario:
-        def get_road_network(self):
-            called["n"] += 1
-            return _make_custom_mod_map()
+    def _fake_provider():
+        called["n"] += 1
+        return _make_custom_mod_map()
 
-    # Default OFF: strict no-op, never touches scenario
+    # Default OFF: strict no-op, never touches provider or mapping
     adapter_off = BeamNGNavGraphAdapter()
     assert adapter_off.enabled is False
-    assert adapter_off.fetch_graph(_FakeScenario()) is None
+    assert adapter_off.fetch_graph(_fake_provider) is None
+    assert adapter_off.fetch_graph(_make_custom_mod_map()) is None
     assert called["n"] == 0
 
-    # Opt-in ON: dynamically loads from live scenario without importing beamngpy
+    # Opt-in ON: accepts a zero-arg callable provider (e.g. road_loader cache) or mapping
     adapter_on = BeamNGNavGraphAdapter(enabled=True)
-    g = adapter_on.fetch_graph(_FakeScenario())
+    g = adapter_on.fetch_graph(_fake_provider)
     assert isinstance(g, NavGraph) and called["n"] == 1
+    g_map = adapter_on.fetch_graph(_make_custom_mod_map())
+    assert isinstance(g_map, NavGraph) and len(g_map.nodes) == len(g.nodes)
+    try:
+        adapter_on.fetch_graph(12345)
+        raise AssertionError("expected PinRouterError on invalid source")
+    except pr_mod.PinRouterError:
+        pass
     assert "beamngpy" not in sys.modules
 
     # Cross-platform RSS helper stays well under 12 GB and works even when _resource is None (Windows)

@@ -1,6 +1,6 @@
 """Universal Drop-a-Pin Destination Router for any BeamNG map or custom mod-map.
 
-Dynamically ingests any map's road network (BeamNG ``get_road_network()`` /
+Dynamically ingests any map's road network (BeamNG ``BeamNG road-network API`` /
 ``tests/fixtures/roads/*.json.gz`` payloads, explicit custom mod-map JSON graphs,
 or ``route_intent`` level fixtures) with zero hardcoded map names.
 
@@ -373,7 +373,7 @@ class NavGraph:
         if not isinstance(payload, Mapping) or not payload:
             raise PinRouterError("road network payload must be a non-empty mapping")
 
-        # Schema A: BeamNG fixture / get_road_network() wrapper
+        # Schema A: BeamNG fixture / BeamNG road-network API wrapper
         if "road_network" in payload and isinstance(payload["road_network"], Mapping):
             return cls._from_beamng_road_network(
                 payload["road_network"],
@@ -1141,14 +1141,19 @@ class BeamNGNavGraphAdapter:
         self.enabled = enabled
         self.config = config if config is not None else PinRouterConfig(enabled=enabled)
 
-    def fetch_graph(self, scenario: Any) -> NavGraph | None:
-        """Fetch live road network from a BeamNG scenario-like object when enabled=True."""
+    def fetch_graph(self, source: Any) -> NavGraph | None:
+        """Build a NavGraph from a cached road-network mapping or zero-arg provider callable
+        when enabled=True. Strict no-op (returns None) while enabled=False."""
         if not self.enabled:
             return None
-        getter = getattr(scenario, "get_road_network", None)
-        if not callable(getter):
-            raise PinRouterError("scenario object does not provide callable get_road_network()")
-        payload = getter()
+        if isinstance(source, Mapping):
+            payload = source
+        elif callable(source):
+            payload = source()
+        else:
+            raise PinRouterError(
+                "source must be a road-network mapping or zero-arg callable provider"
+            )
         return NavGraph.from_payload(
             payload,
             junction_radius_m=self.config.junction_radius_m,

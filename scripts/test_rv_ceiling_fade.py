@@ -2,11 +2,23 @@
 from __future__ import annotations
 
 import ast
+import json
+import math
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
-import numpy as np
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+from gvd_test_env import skip_check  # noqa: E402
 from python.viz.rv_ceiling_fade import (
     CeilingFadeConfig,
     RvCeilingFadeError,
@@ -18,7 +30,6 @@ from python.viz.rv_ceiling_fade import (
     render_sky_dome_gradient,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 REAL_CLIP015 = Path("/workspace/rv-preview/v2src/clip015")
 
 
@@ -217,30 +228,347 @@ def test_safety_isolation() -> None:
     print("safety isolation: zero safety/actuation/heartbeat/torch/#389/#392/#393 imports OK")
 
 
+def _expect_error(fn, what: str) -> None:
+    try:
+        fn()
+    except RvCeilingFadeError:
+        return
+    raise AssertionError(f"expected RvCeilingFadeError: {what}")
+
+
+def test_smoothstep_off_midpoint_and_lateral_symmetry() -> None:
+    cfg = CeilingFadeConfig(enabled=True, min_alpha=0.20)
+    # Height ramp: roof 2.3 -> full 3.2. At t=0.25 smoothstep = 0.15625 (linear would be 0.25).
+    for t in (0.25, 0.75):
+        z = cfg.roof_clearance_m + t * (cfg.ceiling_full_fade_z_m - cfg.roof_clearance_m)
+        s = t * t * (3.0 - 2.0 * t)
+        expected = 1.0 - s * (1.0 - cfg.min_alpha)
+        got = float(compute_ceiling_alpha(np.array([[0.0, 15.0, z]]), cfg)[0])
+        assert abs(got - expected) < 1e-5, (t, got, expected)
+        linear = 1.0 - t * (1.0 - cfg.min_alpha)
+        assert abs(got - linear) > 0.05
+    # Lateral ramp is symmetric in |x|: x in +/-(7.5, 11.0) partial, |x| >= 11 opaque.
+    for ax in (8.0, 9.25, 10.5, 25.0):
+        ap = float(compute_ceiling_alpha(np.array([[ax, 15.0, 4.5]]), cfg)[0])
+        an = float(compute_ceiling_alpha(np.array([[-ax, 15.0, 4.5]]), cfg)[0])
+        assert abs(ap - an) < 1e-6, (ax, ap, an)
+    assert float(compute_ceiling_alpha(np.array([[-25.0, 15.0, 4.5]]), cfg)[0]) == 1.0
+    assert float(compute_ceiling_alpha(np.array([[-9.25, 15.0, 4.5]]), cfg)[0]) > cfg.min_alpha + 0.05
+    # Forward ramp-in partial zone and ramp-out partial zone are smooth too
+    a_near = float(compute_ceiling_alpha(np.array([[0.0, 0.5 + 0.75, 4.5]]), cfg)[0])
+    assert cfg.min_alpha < a_near < 1.0
+    print("smoothstep off-midpoint values & left/right |x| symmetry OK")
+
+
+def test_sky_dark_colors_and_zero_channels() -> None:
+    # Dark but non-black sky stays dark (not lifted to >= 1 per channel by accident) and never black.
+    cfg = CeilingFadeConfig(enabled=True, sky_zenith_rgb=(0, 0, 200), sky_horizon_rgb=(0, 100, 255))
+    sky = render_sky_dome_gradient(60, 80, cfg)
+    assert tuple(int(c) for c in sky[0, 0]) == (0, 0, 200), sky[0, 0]
+    assert int(sky[:, :, :].max(axis=2).min()) >= 1
+    cfg2 = CeilingFadeConfig(enabled=True, sky_zenith_rgb=(3, 0, 4), sky_horizon_rgb=(3, 0, 4))
+    sky2 = render_sky_dome_gradient(40, 40, cfg2)
+    assert tuple(int(c) for c in sky2[0, 0]) == (3, 0, 4), sky2[0, 0]
+    # Every sky pixel (above horizon) has at least one non-zero channel.
+    hz = int(round(40 * cfg2.sky_horizon_ratio))
+    assert int(sky2[:hz].max(axis=2).min()) >= 1
+    print("sky dome: zero channels preserved, every sky pixel non-black OK")
+
+
+def test_validation_guards_extended() -> None:
+    cfg = CeilingFadeConfig(enabled=True)
+    _expect_error(lambda: render_sky_dome_gradient(1, 8, cfg), "h<2")
+    _expect_error(lambda: render_sky_dome_gradient(8, 1, cfg), "w<2")
+    _expect_error(lambda: render_sky_dome_gradient(0, 0, cfg), "0x0")
+
+    fg = np.full((16, 24, 3), 100, dtype=np.uint8)
+    fa = np.ones((16, 24), dtype=np.float32)
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg.astype(np.float32), fa, config=cfg), "fg float")
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg[:, :, 0], fa, config=cfg), "fg 2d")
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg[:, :, :2], fa[:, :], config=cfg), "fg 2ch")
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled([[1]], fa, config=cfg), "fg list")
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg, np.ones((16, 23), dtype=np.float32), config=cfg), "fa shape")
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg, np.ones((16,), dtype=np.float32), config=cfg), "fa 1d")
+    bad_fa = fa.copy()
+    bad_fa[3, 3] = np.nan
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg, bad_fa, config=cfg), "fa nan")
+    bad_fa[3, 3] = np.inf
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg, bad_fa, config=cfg), "fa inf")
+
+    hi_ca = np.full((16, 24), 1.5, dtype=np.float32)
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg, fa, config=cfg, ceiling_alpha_map=hi_ca), "ca>1")
+    _expect_error(
+        lambda: composite_sky_and_ceiling_if_enabled(fg, fa, config=cfg, ceiling_alpha_map=np.ones((4, 4), np.float32)),
+        "ca shape",
+    )
+    nan_ca = np.ones((16, 24), dtype=np.float32)
+    nan_ca[0, 0] = np.nan
+    _expect_error(lambda: composite_sky_and_ceiling_if_enabled(fg, fa, config=cfg, ceiling_alpha_map=nan_ca), "ca nan")
+    # ceiling_alpha_map == 1 everywhere is a no-op vs no map
+    assert np.array_equal(
+        composite_sky_and_ceiling_if_enabled(fg, fa, config=cfg, ceiling_alpha_map=np.ones((16, 24), np.float32)),
+        composite_sky_and_ceiling_if_enabled(fg, fa, config=cfg),
+    )
+
+    for bad in [
+        CeilingFadeConfig(enabled=True, sky_zenith_rgb=(256, 10, 20)),
+        CeilingFadeConfig(enabled=True, sky_horizon_rgb=(10, -1, 20)),
+        CeilingFadeConfig(enabled=True, sky_zenith_rgb=(True, 10, 20)),
+        CeilingFadeConfig(enabled=True, ground_fallback_rgb=(1.5, 10, 20)),
+        CeilingFadeConfig(enabled=True, sky_zenith_rgb=(10, 20)),
+        CeilingFadeConfig(enabled=True, sky_horizon_ratio=0.99),
+        CeilingFadeConfig(enabled=True, sky_horizon_ratio=0.96),
+        CeilingFadeConfig(enabled=True, frustum_near_m=0.0),
+        CeilingFadeConfig(enabled=True, frustum_near_m=-1.0),
+        CeilingFadeConfig(enabled=True, roof_clearance_m=True),
+        CeilingFadeConfig(enabled=True, frustum_near_m=True),
+        CeilingFadeConfig(enabled=True, min_alpha=True),
+        CeilingFadeConfig(enabled=True, sky_horizon_ratio=False),
+    ]:
+        _expect_error(bad.validate, f"bad cfg {bad}")
+
+    off = CeilingFadeConfig(enabled=False)
+    _expect_error(lambda: compute_ceiling_alpha_if_enabled(np.zeros((4, 2)), off), "disabled (N,2)")
+    _expect_error(lambda: compute_ceiling_alpha_if_enabled(np.zeros((4,)), None), "disabled 1d")
+    _expect_error(lambda: compute_ceiling_alpha_if_enabled(np.zeros((2, 4, 3)), off), "disabled 3d")
+    print("extended guards: size/dtype/shape/NaN/range/bool/disabled-shape OK")
+
+
+_MAIN_K = [785.004628, 785.004628, 320.0, 240.0]
+
+
+def _write_synth_clip(
+    root: Path,
+    *,
+    ceiling: bool = True,
+    with_depth: bool = True,
+    depth_in_clip: bool = True,
+    black_rgb: bool = False,
+) -> None:
+    """Write a tiny BeamNG-format clip: main RGB + main_depth (planar_z_cm) + state.jsonl.
+
+    Camera = clip015 main mount (pos (0, 1.2, 1.26), pitch -6 deg). With ``ceiling`` the top rows
+    see a tunnel roof ~5 m above the road; otherwise they see sky (no-return at far plane).
+    """
+    h, w = 120, 160
+    pitch = math.radians(-6.0)
+    fwd = np.array([0.0, math.cos(pitch), math.sin(pitch)])
+    up = np.array([0.0, -math.sin(pitch), math.cos(pitch)])
+    down = -up
+    pos = np.array([0.0, 1.2, 1.26])
+    fx, fy, cx, cy = 196.25, 196.25, 80.0, 60.0
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    depth = np.zeros((h, w), dtype=np.uint16)
+    for v in range(h):
+        for u in range(w):
+            yc = (v - cy) / fy
+            d_cam = fwd + yc * down
+            if d_cam[2] < -1e-6:  # ray going down: hit road plane z=0
+                t = -pos[2] / d_cam[2]
+                z_plan = t * float(np.dot(d_cam, fwd))
+                if z_plan >= 300.0:  # beyond far plane: treat as no-return
+                    depth[v, u] = 30000
+                    rgb[v, u] = (150, 190, 240)
+                    continue
+                depth[v, u] = int(round(z_plan * 100.0))
+                rgb[v, u] = (90, 90, 95)
+            elif ceiling and d_cam[2] > 1e-6:  # ray going up: hit roof plane z=5.0
+                t = (5.0 - pos[2]) / d_cam[2]
+                z_plan = t * float(np.dot(d_cam, fwd))
+                if z_plan >= 300.0:
+                    depth[v, u] = 30000
+                    rgb[v, u] = (150, 190, 240)
+                    continue
+                depth[v, u] = int(round(z_plan * 100.0))
+                rgb[v, u] = (40, 38, 36)
+            else:
+                depth[v, u] = 30000  # sky no-return (far 300 m)
+                rgb[v, u] = (150, 190, 240)
+    if black_rgb:
+        rgb[:] = 0
+    (root / "raw" / "main" / "000").mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(root / "raw" / "main" / "000" / "000000.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    if with_depth:
+        droot = root if depth_in_clip else root.parent / "gt_eval_only"
+        ddir = (droot / "raw" / "main_depth" / "000") if depth_in_clip else (droot / "main_depth" / "000")
+        ddir.mkdir(parents=True, exist_ok=True)
+        assert cv2.imwrite(str(ddir / "000000.png"), depth)
+    cam = {
+        "file": "raw/main/000/000000.png",
+        "pos_m": [0.0, 1.2, 1.26],
+        "yaw_deg": 0.0,
+        "pitch_deg": -6.0,
+        "far_m": 300.0,
+        "K": [fx, fy, cx, cy],
+    }
+    dep = dict(cam, file="raw/main_depth/000/000000.png")
+    row = {"i": 0, "cams": {"main": cam, "main_depth": dep}}
+    (root / "state.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+def test_synth_clip_tempdir() -> None:
+    """Always-runs CI test: real-format clip in a temp dir, with depth inside the clip."""
+    cfg = CeilingFadeConfig(enabled=True, min_alpha=0.20)
+    with tempfile.TemporaryDirectory() as td:
+        clip = Path(td) / "clip"
+        _write_synth_clip(clip, ceiling=True)
+        out, st = composite_beamng_clip_frame(clip, frame_idx=0, config=cfg)
+        assert out.shape == (120, 160, 3) and out.dtype == np.uint8
+        assert st["depth_file"] is not None and Path(st["depth_file"]).is_relative_to(clip.resolve())
+        assert st["geometry_pixel_count"] > 0
+        assert st["faded_point_count"] > 0, st
+        assert abs(st["min_point_alpha"] - cfg.min_alpha) < 1e-5, st
+        assert st["zero_alpha_count"] == 0
+        rgb = cv2.cvtColor(cv2.imread(str(clip / "raw/main/000/000000.png")), cv2.COLOR_BGR2RGB)
+        # Roof pixel near top centre (ego y ~ ahead, z ~5): must be brightened toward sky (blended),
+        # which fails if ceiling_alpha_map is dropped.
+        top = (2, 80)
+        assert rgb[top].mean() < 60
+        assert float(out[top].mean()) > float(rgb[top].mean()) + 25.0, (out[top], rgb[top])
+        # Road pixel bottom centre must stay the road colour (opaque, below roof clearance).
+        bot = (115, 80)
+        assert np.array_equal(out[bot], rgb[bot]), (out[bot], rgb[bot])
+
+        # enabled=False: unchanged RGB, zero faded points, neutral min alpha.
+        out_off, st_off = composite_beamng_clip_frame(clip, frame_idx=0, config=CeilingFadeConfig(enabled=False))
+        assert np.array_equal(out_off, rgb)
+        assert st_off["faded_point_count"] == 0 and st_off["min_point_alpha"] == 1.0
+        out_none, _ = composite_beamng_clip_frame(clip, frame_idx=0, config=None)
+        assert out_none.shape == out.shape  # None => enabled verification (default min_alpha)
+
+        # Black RGB with the SAME depth: geometry stats may match, but the output must not.
+        clip_b = Path(td) / "clip_black"
+        _write_synth_clip(clip_b, ceiling=True, black_rgb=True)
+        out_b, st_b = composite_beamng_clip_frame(clip_b, frame_idx=0, config=cfg)
+        assert not np.array_equal(out_b, out)
+        assert abs(float(out_b[top].mean()) - float(out[top].mean())) > 3.0
+
+        # Open-sky clip: sky pixels take the sky dome (never black), nothing overhead faded to 0.
+        clip_s = Path(td) / "clip_sky"
+        _write_synth_clip(clip_s, ceiling=False)
+        out_s, st_s = composite_beamng_clip_frame(clip_s, frame_idx=0, config=cfg)
+        assert st_s["sky_pixel_count"] > 0 and st_s["sky_mean_luma"] > 80.0
+        assert st_s["zero_alpha_count"] == 0
+
+        # Depth in sibling gt_eval_only/ (recorded-clip layout) is found.
+        clip_g = Path(td) / "sub" / "clip_gt"
+        _write_synth_clip(clip_g, ceiling=True, depth_in_clip=False)
+        out_g, st_g = composite_beamng_clip_frame(clip_g, frame_idx=0, config=cfg)
+        assert np.array_equal(out_g, out) and st_g["faded_point_count"] == st["faded_point_count"]
+
+        # No depth anywhere: neutral stats, RGB unchanged (no synthetic stand-in).
+        clip_n = Path(td) / "nod" / "clip_nodepth"
+        _write_synth_clip(clip_n, ceiling=True, with_depth=False)
+        out_n, st_n = composite_beamng_clip_frame(clip_n, frame_idx=0, config=cfg)
+        assert st_n["depth_file"] is None and st_n["faded_point_count"] == 0
+    print("synthetic temp-dir clip: depth-projected ceiling fade, enabled=False neutral, gt_eval_only fallback OK")
+
+
+def test_clip_path_containment_and_errors() -> None:
+    cfg = CeilingFadeConfig(enabled=True, min_alpha=0.20)
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        secret = tdp / "outside_secret.png"
+        cv2.imwrite(str(secret), np.full((16, 16, 3), 77, dtype=np.uint8))
+        clip = tdp / "clip"
+        _write_synth_clip(clip, ceiling=True)
+        state = clip / "state.jsonl"
+        orig = json.loads(state.read_text())
+
+        def write_file_field(val: Any, key: str = "main") -> None:
+            row = json.loads(json.dumps(orig))
+            row["cams"][key]["file"] = val
+            state.write_text(json.dumps(row) + "\n")
+
+        for bad in ("../outside_secret.png", str(secret), "raw/../../outside_secret.png"):
+            write_file_field(bad)
+            _expect_error(lambda: composite_beamng_clip_frame(clip, config=cfg), f"traversal {bad}")
+        link = clip / "sym.png"
+        link.symlink_to(secret)
+        write_file_field("sym.png")
+        _expect_error(lambda: composite_beamng_clip_frame(clip, config=cfg), "symlink escape")
+        # depth path traversal / symlink escape
+        write_file_field("../outside_secret.png", key="main_depth")
+        _expect_error(lambda: composite_beamng_clip_frame(clip, config=cfg), "depth traversal")
+        dlink = clip / "dsym.png"
+        dlink.symlink_to(secret)
+        write_file_field("dsym.png", key="main_depth")
+        _expect_error(lambda: composite_beamng_clip_frame(clip, config=cfg), "depth symlink escape")
+        for bad_val in (123, ["raw/main/000/000000.png"], ""):
+            write_file_field(bad_val)
+            _expect_error(lambda: composite_beamng_clip_frame(clip, config=cfg), f"non-str {bad_val!r}")
+        state.write_text("{bad json\n")
+        _expect_error(lambda: composite_beamng_clip_frame(clip, config=cfg), "corrupt json")
+        state.write_text(json.dumps(orig) + "\n")
+        _expect_error(lambda: composite_beamng_clip_frame(clip, frame_idx=5, config=cfg), "frame range")
+        _expect_error(lambda: composite_beamng_clip_frame(clip, frame_idx=-1, config=cfg), "neg frame")
+        _expect_error(lambda: composite_beamng_clip_frame(clip, camera="nope", config=cfg), "missing cam")
+        _expect_error(lambda: composite_beamng_clip_frame(tdp / "missing_clip", config=cfg), "missing dir")
+        # in-clip symlink to an in-clip file is fine
+        (clip / "ok_link.png").symlink_to(clip / "raw/main/000/000000.png")
+        write_file_field("ok_link.png")
+        out, _ = composite_beamng_clip_frame(clip, config=cfg)
+        assert out.shape == (120, 160, 3)
+    print("clip path containment: ../, absolute, symlink escape (RGB+depth), malformed inputs OK")
+
+
 def test_real_beamng_clip015() -> None:
     if not REAL_CLIP015.is_dir():
-        print("real BeamNG clip015 not present on runner; skipped")
+        skip_check("real_beamng_clip015", f"{REAL_CLIP015} not present on this runner")
         return
 
     cfg = CeilingFadeConfig(enabled=True, min_alpha=0.20)
-    out_rgb, stats = composite_beamng_clip_frame(REAL_CLIP015, frame_idx=80, config=cfg)
+    # Frame 61 is inside the clip015 tunnel: the roof overhead must fade from real depth + camera.
+    out_rgb, stats = composite_beamng_clip_frame(REAL_CLIP015, frame_idx=61, config=cfg)
     assert out_rgb.ndim == 3 and out_rgb.shape[2] == 3 and out_rgb.dtype == np.uint8
+    assert stats["depth_file"] is not None, "real clip verification must use clip015 GT depth"
+    assert stats["geometry_pixel_count"] > 100000
     assert stats["zero_alpha_count"] == 0
     assert stats["min_point_alpha"] >= cfg.min_alpha - 1e-6
-    assert stats["faded_point_count"] > 0
-    assert stats["sky_mean_luma"] > 80.0
+    assert stats["faded_point_count"] > 10000, stats
+    src = cv2.cvtColor(cv2.imread(str(REAL_CLIP015 / "raw/main/000/000061.png")), cv2.COLOR_BGR2RGB)
+    roof = (slice(0, 30), slice(280, 360))
+    assert float(out_rgb[roof].mean()) > float(src[roof].mean()) + 20.0, "tunnel roof must blend toward sky"
+    road = (slice(420, 470), slice(200, 440))
+    assert np.array_equal(out_rgb[road], src[road]), "road must stay opaque"
+
+    out_off, st_off = composite_beamng_clip_frame(
+        REAL_CLIP015, frame_idx=61, config=CeilingFadeConfig(enabled=False, min_alpha=0.20)
+    )
+    assert np.array_equal(out_off, src)
+    assert st_off["faded_point_count"] == 0 and st_off["min_point_alpha"] == 1.0
+
+    # Replacing the real RGB with an all-black PNG must change the composited output.
+    with tempfile.TemporaryDirectory() as td:
+        fake = Path(td) / "clip015"
+        (fake / "raw" / "main" / "000").mkdir(parents=True)
+        shutil.copy(REAL_CLIP015 / "state.jsonl", fake / "state.jsonl")
+        depth_src = Path(stats["depth_file"])
+        gt = fake.parent / "gt_eval_only" / "main_depth" / "000"
+        gt.mkdir(parents=True)
+        shutil.copy(depth_src, gt / depth_src.name)
+        cv2.imwrite(str(fake / "raw/main/000/000061.png"), np.zeros_like(src))
+        out_b, st_b = composite_beamng_clip_frame(fake, frame_idx=61, config=cfg)
+        assert not np.array_equal(out_b, out_rgb)
+        assert abs(float(out_b[roof].mean()) - float(out_rgb[roof].mean())) > 3.0
     print(
-        f"real BeamNG clip015: shape={out_rgb.shape}, faded_pts={stats['faded_point_count']}, "
-        f"min_alpha={stats['min_point_alpha']:.2f}, sky_luma={stats['sky_mean_luma']:.1f} OK"
+        f"real BeamNG clip015 f0061 (tunnel): faded_pts={stats['faded_point_count']}, "
+        f"min_alpha={stats['min_point_alpha']:.2f}, sky_px={stats['sky_pixel_count']}, "
+        f"sky_luma={stats['sky_mean_luma']:.1f}, depth={stats['depth_file']} OK"
     )
 
 
 def main() -> int:
     test_default_off_passthrough()
     test_tunnel_ceiling_alpha_invariants()
+    test_smoothstep_off_midpoint_and_lateral_symmetry()
     test_sky_dome_and_compositor()
+    test_sky_dark_colors_and_zero_channels()
     test_validation_guards()
+    test_validation_guards_extended()
     test_safety_isolation()
+    test_synth_clip_tempdir()
+    test_clip_path_containment_and_errors()
     test_real_beamng_clip015()
     print("test_rv_ceiling_fade: all OK")
     return 0

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import cv2
@@ -56,6 +56,18 @@ class CeilingFadeConfig:
     ground_fallback_rgb: tuple[int, int, int] = (46, 52, 60)
 
     def validate(self) -> None:
+        for _name in (
+            "min_alpha",
+            "roof_clearance_m",
+            "ceiling_full_fade_z_m",
+            "frustum_near_m",
+            "frustum_far_m",
+            "frustum_half_width_m",
+            "lateral_margin_m",
+            "sky_horizon_ratio",
+        ):
+            if isinstance(getattr(self, _name), bool):
+                raise RvCeilingFadeError(f"{_name} must be a real number, not bool: {getattr(self, _name)!r}")
         if not math.isfinite(float(self.min_alpha)) or not (0.0 < float(self.min_alpha) < 1.0):
             raise RvCeilingFadeError(
                 f"min_alpha must be finite and strictly in (0, 1) so overhead structures are never hard-deleted; got {self.min_alpha!r}"
@@ -175,8 +187,14 @@ def render_sky_dome_gradient(
     y_sky = np.linspace(0.0, 1.0, hz, dtype=np.float32)
     t_sky = np.power(y_sky, 0.68)[:, None]
     sky_col = zen[None, :] * (1.0 - t_sky) + hor[None, :] * t_sky
-    # Guarantee strictly non-black sky pixels (>= 1 in at least one channel; clamp >= 1)
+    # Guarantee strictly non-black sky PIXELS: keep true zero channels (e.g. (0, 0, 200)),
+    # and only lift pixels whose every channel rounds to 0.
     sky_u8 = np.rint(sky_col).clip(1.0, 255.0).astype(np.uint8)
+    # Per pixel: restore true zero channels where the pixel is non-black anyway,
+    # so e.g. zenith (0, 0, 200) stays (0, 0, 200) while an all-zero pixel stays lifted to 1.
+    sky_zero_ch = np.rint(sky_col) <= 0.0
+    sky_keep = sky_zero_ch & np.any(~sky_zero_ch, axis=1, keepdims=True)
+    sky_u8[sky_keep] = 0
     out[:hz, :, :] = sky_u8[:, None, :]
 
     # Ground fallback below horizon: horizon haze -> ground base
@@ -252,6 +270,70 @@ def build_synthetic_tunnel_points() -> np.ndarray:
     return np.concatenate([road, ceil_pts, arch_l, arch_r], axis=0).astype(np.float32)
 
 
+# Depth sources for a BeamNG clip, in priority order. Recorded clips keep GT depth in the
+# sibling ``gt_eval_only/`` folder (``raw/<cam>_depth/...`` -> ``gt_eval_only/<cam>_depth/...``).
+_DEPTH_FALLBACK_DIRS = ("gt_eval_only",)
+_SKY_DEPTH_FRAC = 0.999  # depth >= 0.999 * far_m is a sensor no-return (sky)
+
+
+def _finite_floats(name: str, val: Any, n: int) -> list[float]:
+    if isinstance(val, (str, bytes)) or not isinstance(val, (tuple, list, np.ndarray)) or len(val) != n:
+        raise RvCeilingFadeError(f"{name} must be {n} finite numbers, got {val!r}")
+    out: list[float] = []
+    for c in val:
+        if isinstance(c, bool) or not isinstance(c, (int, float, np.integer, np.floating)) or not math.isfinite(float(c)):
+            raise RvCeilingFadeError(f"{name} must be {n} finite numbers, got {val!r}")
+        out.append(float(c))
+    return out
+
+
+def _resolve_clip_file(clip_root: Path, rel: Any, what: str) -> Path:
+    """Resolve ``rel`` (from state.jsonl) and require it to stay strictly inside ``clip_root``.
+
+    ``clip_root`` must already be resolved. Rejects non-str, absolute paths, ``..`` traversal
+    and symlinks whose target lies outside the clip.
+    """
+    if not isinstance(rel, str) or not rel:
+        raise RvCeilingFadeError(f"{what} file must be a non-empty relative path string, got {rel!r}")
+    if Path(rel).is_absolute() or PureWindowsPath(rel).is_absolute() or PureWindowsPath(rel).drive:
+        raise RvCeilingFadeError(f"{what} file must be relative to the clip dir, got {rel!r}")
+    try:
+        target = (clip_root / rel).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise RvCeilingFadeError(f"cannot resolve {what} file {rel!r}: {exc}") from exc
+    if target == clip_root or not target.is_relative_to(clip_root):
+        raise RvCeilingFadeError(f"{what} file {rel!r} escapes clip dir {clip_root}")
+    return target
+
+
+def _camera_basis(yaw_deg: float, pitch_deg: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Ego-frame (right, down, forward) of a camera. Matches cameras.json / yaw_pitch_to_dir_up:
+    +yaw turns right (CW from above), +pitch looks up. Ego frame +X right, +Y forward, +Z up."""
+    yaw = math.radians(yaw_deg)
+    pitch = math.radians(pitch_deg)
+    fwd = np.array([math.sin(yaw) * math.cos(pitch), math.cos(yaw) * math.cos(pitch), math.sin(pitch)])
+    up = np.array([-math.sin(yaw) * math.sin(pitch), -math.cos(yaw) * math.sin(pitch), math.cos(pitch)])
+    right = np.cross(fwd, up)
+    return right, -up, fwd
+
+
+def _find_depth_file(clip_root: Path, depth_entry: Any, camera: str) -> Path | None:
+    if not isinstance(depth_entry, dict) or not depth_entry.get("file"):
+        return None
+    rel = depth_entry["file"]
+    inside = _resolve_clip_file(clip_root, rel, f"{camera}_depth")
+    if inside.is_file():
+        return inside
+    parts = Path(rel).parts
+    if len(parts) >= 2 and parts[0] == "raw":
+        for sub in _DEPTH_FALLBACK_DIRS:
+            base = clip_root.parent / sub
+            cand = _resolve_clip_file(base.resolve(), str(Path(*parts[1:])), f"{camera}_depth")
+            if cand.is_file():
+                return cand
+    return None
+
+
 def composite_beamng_clip_frame(
     clip_dir: str | Path,
     *,
@@ -259,47 +341,148 @@ def composite_beamng_clip_frame(
     camera: str = "main",
     config: CeilingFadeConfig | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
-    """Verify sky dome + overhead tunnel ceiling fade on a real BeamNG clip frame."""
+    """Composite sky dome + overhead ceiling fade on one real BeamNG clip frame.
+
+    Uses the frame's real RGB, the camera's real GT depth (``<camera>_depth``, uint16
+    ``planar_z_cm``) and the camera mount/intrinsics from ``state.jsonl``. Every depth pixel
+    is unprojected to an ego-frame 3D point (+X right, +Y forward, +Z up); ``compute_ceiling_alpha``
+    gives its overhead-fade alpha, which becomes that pixel's ``ceiling_alpha_map`` value.
+    No-return (sky) pixels get foreground alpha 0 so the sky dome shows through. Nothing is
+    synthetic: stats are computed from this frame's own pixels/points.
+
+    ``config=None`` means enabled (this is an explicit offline verification entry point).
+    With ``enabled=False`` the RGB frame is returned unchanged and all fade stats are neutral
+    (``faded_point_count == 0``, ``min_point_alpha == 1.0``).
+
+    Depth lookup: ``<clip>/<depth file>``; if missing and the path starts with ``raw/``,
+    ``<clip>/../gt_eval_only/<rest>``. All manifest paths must resolve inside their root.
+    """
     cfg = config if config is not None else CeilingFadeConfig(enabled=True)
+    if not isinstance(cfg, CeilingFadeConfig):
+        raise RvCeilingFadeError(f"config must be CeilingFadeConfig or None, got {type(cfg).__name__}")
     cfg.validate()
     root = Path(clip_dir)
-    state_path = root / "state.jsonl"
+    try:
+        clip_root = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise RvCeilingFadeError(f"cannot resolve clip dir {root}: {exc}") from exc
+    if not clip_root.is_dir():
+        raise RvCeilingFadeError(f"clip dir not found: {root}")
+    state_path = _resolve_clip_file(clip_root, "state.jsonl", "state")
     if not state_path.is_file():
         raise RvCeilingFadeError(f"missing state.jsonl in {root}")
 
-    rows = [json.loads(line) for line in state_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    try:
+        text = state_path.read_text(encoding="utf-8")
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RvCeilingFadeError(f"cannot parse {state_path}: {exc}") from exc
+    if isinstance(frame_idx, bool) or not isinstance(frame_idx, (int, np.integer)):
+        raise RvCeilingFadeError(f"frame_idx must be an int, got {frame_idx!r}")
     if not rows or not (0 <= int(frame_idx) < len(rows)):
         raise RvCeilingFadeError(f"frame_idx {frame_idx} out of range for {len(rows)} rows")
-    cam_entry = (rows[int(frame_idx)].get("cams") or {}).get(camera)
+    row = rows[int(frame_idx)]
+    if not isinstance(row, dict):
+        raise RvCeilingFadeError(f"state.jsonl row {frame_idx} must be an object")
+    cams = row.get("cams")
+    cam_entry = cams.get(camera) if isinstance(cams, dict) else None
     if not isinstance(cam_entry, dict) or not cam_entry.get("file"):
         raise RvCeilingFadeError(f"camera {camera!r} missing in frame {frame_idx}")
-    bgr = cv2.imread(str(root / cam_entry["file"]), cv2.IMREAD_COLOR)
-    if bgr is None:
-        raise RvCeilingFadeError(f"failed to read {root / cam_entry['file']}")
+    rgb_path = _resolve_clip_file(clip_root, cam_entry["file"], f"camera {camera!r}")
+    if not rgb_path.is_file():
+        raise RvCeilingFadeError(f"missing RGB frame {rgb_path}")
+    bgr = cv2.imread(str(rgb_path), cv2.IMREAD_COLOR)
+    if bgr is None or bgr.ndim != 3:
+        raise RvCeilingFadeError(f"failed to read {rgb_path}")
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     h, w = rgb.shape[:2]
 
-    # Compute smooth per-point alphas on synthetic overhead tunnel geometry in ego frame
-    tunnel_pts = build_synthetic_tunnel_points()
-    pt_alphas = compute_ceiling_alpha(tunnel_pts, cfg)
+    depth_entry = cams.get(f"{camera}_depth")
+    depth_path = _find_depth_file(clip_root, depth_entry, camera)
+    if depth_path is None:
+        # No depth => no 3D geometry => nothing can be classified as overhead or sky.
+        # Report neutral stats derived from this frame's own RGB (never synthetic points).
+        out_rgb = rgb if not cfg.enabled else rgb.copy()
+        stats = {
+            "frame_index": int(frame_idx),
+            "camera": str(camera),
+            "enabled": bool(cfg.enabled),
+            "depth_file": None,
+            "geometry_pixel_count": 0,
+            "sky_pixel_count": 0,
+            "min_point_alpha": 1.0,
+            "max_point_alpha": 1.0,
+            "faded_point_count": 0,
+            "zero_alpha_count": 0,
+            "faded_pixel_count": 0,
+            "sky_mean_luma": 0.0,
+            "output_mean_luma": float(out_rgb.mean()),
+        }
+        return out_rgb, stats
+    depth_raw = cv2.imread(str(depth_path), cv2.IMREAD_UNCHANGED)
+    if depth_raw is None or depth_raw.ndim != 2 or depth_raw.dtype != np.uint16:
+        raise RvCeilingFadeError(f"depth {depth_path} must be a uint16 single-channel image")
+    if depth_raw.shape != (h, w):
+        raise RvCeilingFadeError(f"depth shape {depth_raw.shape} != RGB shape {(h, w)}")
 
-    # Build foreground alpha (open sky band in top 15% + real BeamNG road/scene + faded bridge band)
+    # Camera model: prefer the per-frame state entry, fall back to the depth entry.
+    src = cam_entry if "K" in cam_entry else depth_entry
+    fx, fy, cx, cy = _finite_floats("camera K", src.get("K"), 4)
+    if fx <= 0.0 or fy <= 0.0:
+        raise RvCeilingFadeError(f"camera K focal lengths must be > 0, got {src.get('K')!r}")
+    pos = np.array(_finite_floats("camera pos_m", src.get("pos_m"), 3))
+    yaw_deg = _finite_floats("camera yaw_deg", [src.get("yaw_deg", 0.0)], 1)[0]
+    pitch_deg = _finite_floats("camera pitch_deg", [src.get("pitch_deg", 0.0)], 1)[0]
+    far_m = _finite_floats("camera far_m", [src.get("far_m", 300.0)], 1)[0]
+    if far_m <= 0.0:
+        raise RvCeilingFadeError(f"camera far_m must be > 0, got {far_m!r}")
+
+    # Unproject planar depth (cm along the optical axis) to ego-frame points.
+    z_cam = depth_raw.astype(np.float64) / 100.0
+    vv, uu = np.mgrid[0:h, 0:w]
+    x_cam = (uu.astype(np.float64) - cx) * z_cam / fx
+    y_cam = (vv.astype(np.float64) - cy) * z_cam / fy
+    right, down, fwd = _camera_basis(yaw_deg, pitch_deg)
+    ego = (
+        pos[None, None, :]
+        + x_cam[..., None] * right[None, None, :]
+        + y_cam[..., None] * down[None, None, :]
+        + z_cam[..., None] * fwd[None, None, :]
+    )
+    sky_mask = (depth_raw == 0) | (z_cam >= _SKY_DEPTH_FRAC * far_m)
+    geom_mask = ~sky_mask
+
+    pts = ego[geom_mask].reshape(-1, 3)
+    pt_alphas = compute_ceiling_alpha_if_enabled(pts, cfg)
+
     fg_alpha = np.ones((h, w), dtype=np.float32)
-    sky_band_h = max(4, int(round(h * 0.14)))
-    fg_alpha[:sky_band_h, :] = 0.0
-
+    fg_alpha[sky_mask] = 0.0
     ceil_map = np.ones((h, w), dtype=np.float32)
-    bridge_y0, bridge_y1 = sky_band_h, min(h, sky_band_h + int(round(h * 0.16)))
-    bridge_x0, bridge_x1 = int(round(w * 0.18)), int(round(w * 0.82))
-    ceil_map[bridge_y0:bridge_y1, bridge_x0:bridge_x1] = float(pt_alphas.min())
+    ceil_map[geom_mask] = pt_alphas
 
     out_rgb = composite_sky_and_ceiling_if_enabled(rgb, fg_alpha, config=cfg, ceiling_alpha_map=ceil_map)
+    if not cfg.enabled:
+        out_rgb = rgb
+
+    faded = pt_alphas < 0.999
+    if not cfg.enabled:
+        faded = np.zeros_like(faded)
     stats = {
         "frame_index": int(frame_idx),
-        "min_point_alpha": float(pt_alphas.min()),
-        "max_point_alpha": float(pt_alphas.max()),
-        "faded_point_count": int(np.count_nonzero(pt_alphas < 0.999)),
+        "camera": str(camera),
+        "enabled": bool(cfg.enabled),
+        "depth_file": str(depth_path),
+        "geometry_pixel_count": int(geom_mask.sum()),
+        "sky_pixel_count": int(sky_mask.sum()),
+        "min_point_alpha": float(pt_alphas.min()) if pt_alphas.size else 1.0,
+        "max_point_alpha": float(pt_alphas.max()) if pt_alphas.size else 1.0,
+        "faded_point_count": int(np.count_nonzero(faded)),
         "zero_alpha_count": int(np.count_nonzero(pt_alphas <= 0.0)),
-        "sky_mean_luma": float(out_rgb[:sky_band_h, :, :].mean()),
+        "faded_pixel_count": int(np.count_nonzero(faded)),
+        "sky_mean_luma": float(out_rgb[sky_mask].mean()) if bool(sky_mask.any()) else 0.0,
+        "output_mean_luma": float(out_rgb.mean()),
     }
+    if not cfg.enabled:
+        stats["min_point_alpha"] = 1.0
+        stats["max_point_alpha"] = 1.0
     return out_rgb, stats

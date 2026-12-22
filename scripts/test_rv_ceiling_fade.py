@@ -23,6 +23,7 @@ from python.viz.rv_ceiling_fade import (
     CeilingFadeConfig,
     RvCeilingFadeError,
     build_synthetic_tunnel_points,
+    _resolve_clip_file,
     composite_beamng_clip_frame,
     composite_sky_and_ceiling_if_enabled,
     compute_ceiling_alpha,
@@ -469,7 +470,8 @@ def test_clip_path_containment_and_errors() -> None:
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         secret = tdp / "outside_secret.png"
-        cv2.imwrite(str(secret), np.full((16, 16, 3), 77, dtype=np.uint8))
+        cv2.imwrite(str(secret), np.full((120, 160, 3), 77, dtype=np.uint8))
+        assert cv2.imwrite(str(tdp / "outside_secret_depth.png"), np.full((120, 160), 1000, dtype=np.uint16))
         clip = tdp / "clip"
         _write_synth_clip(clip, ceiling=True)
         state = clip / "state.jsonl"
@@ -504,6 +506,56 @@ def test_clip_path_containment_and_errors() -> None:
         _expect_error(lambda: composite_beamng_clip_frame(clip, frame_idx=-1, config=cfg), "neg frame")
         _expect_error(lambda: composite_beamng_clip_frame(clip, camera="nope", config=cfg), "missing cam")
         _expect_error(lambda: composite_beamng_clip_frame(tdp / "missing_clip", config=cfg), "missing dir")
+        # --- R3: containment must reject BEFORE any read; outside files are valid same-shape images ---
+        out_rgb_ok = tdp / "outside_rgb.png"
+        cv2.imwrite(str(out_rgb_ok), np.full((120, 160, 3), 77, dtype=np.uint8))
+        out_depth_ok = tdp / "outside_depth.png"
+        assert cv2.imwrite(str(out_depth_ok), np.full((120, 160), 1000, dtype=np.uint16))
+        for bad in ("../outside_rgb.png", str(out_rgb_ok), "raw/../../outside_rgb.png"):
+            write_file_field(bad)
+            _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "clip dir", f"rgb traversal {bad}")
+        (clip / "sym_rgb.png").symlink_to(out_rgb_ok)
+        write_file_field("sym_rgb.png")
+        _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "escapes", "rgb symlink escape")
+        for bad in ("../outside_depth.png", str(out_depth_ok)):
+            write_file_field(bad, key="main_depth")
+            _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "clip dir", f"depth traversal {bad}")
+        (clip / "sym_depth.png").symlink_to(out_depth_ok)
+        write_file_field("sym_depth.png", key="main_depth")
+        _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "escapes", "depth symlink escape")
+
+        # Windows drive paths: rejected as non-relative even if a same-named relative file exists in-clip
+        (clip / "C:" / "Windows").mkdir(parents=True, exist_ok=True)
+        shutil.copy(clip / "raw/main/000/000000.png", clip / "C:" / "Windows" / "win.png")
+        for bad in ("C:/Windows/win.png", "C:\\Windows\\win.png", "C:raw/main/000/000000.png"):
+            write_file_field(bad)
+            _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "relative", f"win drive {bad}")
+        # "." resolves to the clip root itself
+        for key in ("main", "main_depth"):
+            write_file_field(".", key=key)
+            _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "escapes", f"dot path {key}")
+        # NUL byte in path -> RvCeilingFadeError (not raw ValueError)
+        for key in ("main", "main_depth"):
+            write_file_field("raw/a\x00b.png", key=key)
+            _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "NUL", f"nul path {key}")
+        try:
+            _resolve_clip_file(clip.resolve(), "raw/\x00.png", "probe")
+            raise AssertionError("NUL path accepted")
+        except RvCeilingFadeError:
+            pass
+        state.write_text(json.dumps(orig) + "\n")
+
+        # sibling gt_eval_only/: symlink inside it pointing outside gt_eval_only must be rejected
+        gclip = tdp / "gsub" / "gclip"
+        _write_synth_clip(gclip, ceiling=True, with_depth=False)
+        gdir = tdp / "gsub" / "gt_eval_only" / "main_depth" / "000"
+        gdir.mkdir(parents=True)
+        (gdir / "000000.png").symlink_to(out_depth_ok)
+        _expect_error_msg(lambda: composite_beamng_clip_frame(gclip, config=cfg), "escapes", "gt_eval_only symlink escape")
+        (gdir / "000000.png").unlink()
+        shutil.copy(clip / "raw/main_depth/000/000000.png", gdir / "000000.png")
+        _, st_g = composite_beamng_clip_frame(gclip, config=cfg)
+        assert st_g["depth_file"] is not None and st_g["faded_point_count"] > 0
         # in-clip symlink to an in-clip file is fine
         (clip / "ok_link.png").symlink_to(clip / "raw/main/000/000000.png")
         write_file_field("ok_link.png")
@@ -558,6 +610,119 @@ def test_real_beamng_clip015() -> None:
     )
 
 
+
+def _expect_error_msg(fn, needle: str, what: str) -> None:
+    try:
+        fn()
+    except RvCeilingFadeError as exc:
+        assert needle in str(exc), f"{what}: expected {needle!r} in error, got {exc}"
+        return
+    raise AssertionError(f"expected RvCeilingFadeError: {what}")
+
+
+def _write_oriented_clip(root: Path, yaw_deg: float, pitch_deg: float, depth_cm: int) -> None:
+    """Clip whose depth is a constant planar depth (fronto-parallel plane w.r.t. the camera)."""
+    h, w = 120, 160
+    (root / "raw" / "main" / "000").mkdir(parents=True, exist_ok=True)
+    (root / "raw" / "main_depth" / "000").mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(root / "raw/main/000/000000.png"), np.full((h, w, 3), (40, 38, 36), dtype=np.uint8))
+    assert cv2.imwrite(str(root / "raw/main_depth/000/000000.png"), np.full((h, w), depth_cm, dtype=np.uint16))
+    cam = {
+        "file": "raw/main/000/000000.png",
+        "pos_m": [0.0, 0.0, 1.26],
+        "yaw_deg": float(yaw_deg),
+        "pitch_deg": float(pitch_deg),
+        "far_m": 300.0,
+        "K": [196.25, 196.25, 80.0, 60.0],
+    }
+    row = {"i": 0, "cams": {"main": cam, "main_depth": dict(cam, file="raw/main_depth/000/000000.png")}}
+    (root / "state.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+
+def _changed_mask(root: Path, cfg: CeilingFadeConfig) -> np.ndarray:
+    out, _ = composite_beamng_clip_frame(root, frame_idx=0, config=cfg)
+    rgb = cv2.cvtColor(cv2.imread(str(root / "raw/main/000/000000.png")), cv2.COLOR_BGR2RGB)
+    return np.any(out != rgb, axis=2)
+
+
+def test_sky_round_half_even_black_row() -> None:
+    # Skeptic 2 counterexample: t_sky == 0.5 exactly at row 2143 -> rint([0.5, 0.5, 0]) == [0, 0, 0].
+    cfg = CeilingFadeConfig(enabled=True, sky_zenith_rgb=(1, 0, 0), sky_horizon_rgb=(0, 1, 0))
+    sky = render_sky_dome_gradient(5942, 4, cfg, horizon_row=5940)
+    assert int(sky[2143, 0].sum()) > 0, f"sky row 2143 dropped to black: {sky[2143, 0]}"
+    assert int(sky[:5940].max(axis=2).min()) >= 1
+    print("sky dome: round-half-even all-zero row lifted to non-black OK")
+
+
+def test_camera_yaw_pitch_orientation() -> None:
+    cfg = CeilingFadeConfig(enabled=True, min_alpha=0.20)
+    with tempfile.TemporaryDirectory() as td:
+        # yaw=+90 (CW right): camera looks along ego +X; image LEFT columns see ego +Y (ahead),
+        # image RIGHT columns see ego -Y (behind). Overhead plane at 6 m planar depth.
+        left = Path(td) / "yaw_p90"
+        _write_oriented_clip(left, 90.0, 0.0, 600)
+        fm = _changed_mask(left, cfg)
+        l_cnt, r_cnt = int(fm[:, :80].sum()), int(fm[:, 80:].sum())
+        assert l_cnt > 500 and r_cnt == 0, f"yaw=+90: faded left={l_cnt} right={r_cnt}"
+
+        right = Path(td) / "yaw_m90"
+        _write_oriented_clip(right, -90.0, 0.0, 600)
+        fm = _changed_mask(right, cfg)
+        l_cnt, r_cnt = int(fm[:, :80].sum()), int(fm[:, 80:].sum())
+        assert r_cnt > 500 and l_cnt == 0, f"yaw=-90: faded left={l_cnt} right={r_cnt}"
+
+        # pitch=+20 (looking up): centre ray hits the plane above the roof -> faded.
+        up = Path(td) / "pitch_p20"
+        _write_oriented_clip(up, 0.0, 20.0, 1500)
+        assert int(_changed_mask(up, cfg).sum()) > 5000, "pitch=+20 should see overhead structure"
+        # pitch=-20 (looking down): same plane distance is below -> road level -> opaque.
+        down = Path(td) / "pitch_m20"
+        _write_oriented_clip(down, 0.0, -20.0, 1500)
+        assert int(_changed_mask(down, cfg).sum()) == 0, "pitch=-20 should see road-level structure"
+    print("camera yaw (CW-right) and pitch (+up) unprojection orientation OK")
+
+
+def test_clip_guard_errors_extended() -> None:
+    cfg = CeilingFadeConfig(enabled=True, min_alpha=0.20)
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        clip = tdp / "clip"
+        _write_synth_clip(clip, ceiling=True)
+        state = clip / "state.jsonl"
+        orig = json.loads(state.read_text())
+
+        def write_row(mut) -> None:
+            row = json.loads(json.dumps(orig))
+            mut(row)
+            state.write_text(json.dumps(row) + "\n")
+
+        # frame_idx=True must be rejected (bool is an int subclass; True would silently mean frame 1)
+        _expect_error(lambda: composite_beamng_clip_frame(clip, frame_idx=True, config=cfg), "frame_idx True")
+        _expect_error(lambda: composite_beamng_clip_frame(clip, frame_idx=0.0, config=cfg), "frame_idx float")
+
+        for fx, fy in ((0.0, 196.25), (-196.25, 196.25), (196.25, 0.0), (196.25, -1.0)):
+            def mut(row, fx=fx, fy=fy):
+                row["cams"]["main"]["K"] = [fx, fy, 80.0, 60.0]
+            write_row(mut)
+            _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "focal", f"K fx={fx} fy={fy}")
+        for far in (0.0, -300.0):
+            def mut(row, far=far):
+                row["cams"]["main"]["far_m"] = far
+            write_row(mut)
+            _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "far_m", f"far_m={far}")
+        state.write_text(json.dumps(orig) + "\n")
+
+        # in-clip uint16 depth with mismatched shape
+        bad_depth = clip / "raw" / "main_depth" / "000" / "bad.png"
+        assert cv2.imwrite(str(bad_depth), np.full((60, 80), 1000, dtype=np.uint16))
+        write_row(lambda row: row["cams"]["main_depth"].__setitem__("file", "raw/main_depth/000/bad.png"))
+        _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "depth shape", "mismatched depth shape")
+        bad_dtype = clip / "raw" / "main_depth" / "000" / "u8.png"
+        cv2.imwrite(str(bad_dtype), np.full((120, 160), 10, dtype=np.uint8))
+        write_row(lambda row: row["cams"]["main_depth"].__setitem__("file", "raw/main_depth/000/u8.png"))
+        _expect_error_msg(lambda: composite_beamng_clip_frame(clip, config=cfg), "uint16", "uint8 depth")
+    print("clip guards: bool frame_idx, fx/fy>0, far_m>0, depth shape/dtype OK")
+
 def main() -> int:
     test_default_off_passthrough()
     test_tunnel_ceiling_alpha_invariants()
@@ -569,6 +734,9 @@ def main() -> int:
     test_safety_isolation()
     test_synth_clip_tempdir()
     test_clip_path_containment_and_errors()
+    test_clip_guard_errors_extended()
+    test_camera_yaw_pitch_orientation()
+    test_sky_round_half_even_black_row()
     test_real_beamng_clip015()
     print("test_rv_ceiling_fade: all OK")
     return 0

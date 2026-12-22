@@ -295,11 +295,13 @@ def _resolve_clip_file(clip_root: Path, rel: Any, what: str) -> Path:
     """
     if not isinstance(rel, str) or not rel:
         raise RvCeilingFadeError(f"{what} file must be a non-empty relative path string, got {rel!r}")
+    if "\x00" in rel:
+        raise RvCeilingFadeError(f"{what} file contains a NUL byte: {rel!r}")
     if Path(rel).is_absolute() or PureWindowsPath(rel).is_absolute() or PureWindowsPath(rel).drive:
         raise RvCeilingFadeError(f"{what} file must be relative to the clip dir, got {rel!r}")
     try:
         target = (clip_root / rel).resolve()
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         raise RvCeilingFadeError(f"cannot resolve {what} file {rel!r}: {exc}") from exc
     if target == clip_root or not target.is_relative_to(clip_root):
         raise RvCeilingFadeError(f"{what} file {rel!r} escapes clip dir {clip_root}")

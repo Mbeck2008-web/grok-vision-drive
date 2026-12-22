@@ -248,6 +248,11 @@ def observed_mask(pts: np.ndarray, cams: Sequence[PinholeCam], occl: np.ndarray,
     inv = 1.0 / v
     _ = chunk  # kept for call-site compatibility
     BS = 32
+    # Rays are independent, so they are marched in chunks of RAY_CHUNK. Each
+    # ray sees the same samples and tests as one pass over all rays; the
+    # temporaries (active x RAY_CHUNK x BS) stay a few MiB instead of
+    # growing with the point count.
+    RAY_CHUNK = 4096
     for cam in cams:
         _, _, ok = project(cam, pts)
         idx = np.flatnonzero(ok & ~obs)
@@ -257,31 +262,37 @@ def observed_mask(pts: np.ndarray, cams: Sequence[PinholeCam], occl: np.ndarray,
         if occ3d is None:
             obs[idx] = True
             continue
-        vec = pts[idx] - o
-        dist = np.linalg.norm(vec, axis=1)
-        unit = vec / np.maximum(dist, 1e-9)[:, None]
-        span = dist - v
-        dmax = float(dist.max()) if dist.size else 0.0
-        ts_all = np.arange(0.0, dmax, v * 0.5) if dmax > 0 else np.zeros(0)
-        blocked = np.zeros(idx.size, bool)
-        ox, oy, oz = o
-        for k0 in range(0, ts_all.size, BS):
-            ts = ts_all[k0:k0 + BS]
-            active = (~blocked) & (span > ts[0])
-            if not active.any():
-                break
-            x = ox + unit[active, 0:1] * ts
-            y = oy + unit[active, 1:2] * ts
-            z = oz + unit[active, 2:3] * ts
-            t_ok = ts[None, :] < span[active, None]
-            ix = np.floor((x - lo[0]) * inv).astype(np.int64)
-            iy = np.floor((y - lo[1]) * inv).astype(np.int64)
-            iz = np.floor((z - lo[2]) * inv).astype(np.int64)
-            inb = ((ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny) & (iz >= 0) & (iz < nz) & t_ok)
-            hit = np.zeros(t_ok.shape, dtype=bool)
-            if inb.any():
-                hit[inb] = occ3d[ix[inb], iy[inb], iz[inb]]
-            blocked[active] |= hit.any(axis=1)
-        obs[idx[~blocked]] = True
+        for c0 in range(0, idx.size, RAY_CHUNK):
+            _march_rays(pts, idx[c0:c0 + RAY_CHUNK], o, obs, occ3d, lo, inv, v, nx, ny, nz, BS)
     return obs
+
+
+def _march_rays(pts, idx, o, obs, occ3d, lo, inv, v, nx, ny, nz, BS) -> None:
+    """Mark ``obs`` for the rays ``idx`` of one camera (body of ``observed_mask``)."""
+    vec = pts[idx] - o
+    dist = np.linalg.norm(vec, axis=1)
+    unit = vec / np.maximum(dist, 1e-9)[:, None]
+    span = dist - v
+    dmax = float(dist.max()) if dist.size else 0.0
+    ts_all = np.arange(0.0, dmax, v * 0.5) if dmax > 0 else np.zeros(0)
+    blocked = np.zeros(idx.size, bool)
+    ox, oy, oz = o
+    for k0 in range(0, ts_all.size, BS):
+        ts = ts_all[k0:k0 + BS]
+        active = (~blocked) & (span > ts[0])
+        if not active.any():
+            break
+        x = ox + unit[active, 0:1] * ts
+        y = oy + unit[active, 1:2] * ts
+        z = oz + unit[active, 2:3] * ts
+        t_ok = ts[None, :] < span[active, None]
+        ix = np.floor((x - lo[0]) * inv).astype(np.int64)
+        iy = np.floor((y - lo[1]) * inv).astype(np.int64)
+        iz = np.floor((z - lo[2]) * inv).astype(np.int64)
+        inb = ((ix >= 0) & (ix < nx) & (iy >= 0) & (iy < ny) & (iz >= 0) & (iz < nz) & t_ok)
+        hit = np.zeros(t_ok.shape, dtype=bool)
+        if inb.any():
+            hit[inb] = occ3d[ix[inb], iy[inb], iz[inb]]
+        blocked[active] |= hit.any(axis=1)
+    obs[idx[~blocked]] = True
 

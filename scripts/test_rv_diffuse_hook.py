@@ -1211,12 +1211,14 @@ def h14_weights_parent_resolution():
         rc, out = _run_self({}, d)
         check("H14d parent genuinely unreachable, REQUIRE_LIVE unset -> NOT CHECKED, exit 0", rc == 0 and "NOT CHECKED H7 weights-parent half" in out, f"rc={rc}")
     ref, how = weights_parent()
-    # consolidated branch: HEAD merges #368 (lora) too, so merge-base(HEAD, weights) is the older common #361 commit 1856e78,
-    # which is on the #362 lineage (ancestor of the pinned #362 tip c87bc8c).
+    # consolidated branch: HEAD merges #368 (lora) too, so merge-base(HEAD, weights) is the older common #361 commit
+    # 1856e78. Lineage: the resolved ref is on HEAD's history (upper bound) and is 1856e78 or a descendant of it,
+    # or a descendant of the pinned weights sha afbccad (lower bound; nothing older than 1856e78 is accepted).
     anc = lambda a, b: subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=ROOT).returncode == 0
+    lineage_base = "1856e78d7e3f77484e26e6210e4853e12b78e954"
     check("H14e the weights parent resolves on this checkout and descends from the pinned sha",
-          ref is not None and (anc(WEIGHTS_PARENT_SHA, ref) or (anc(ref, "c87bc8cd186ad41ca726c7bbfdd32aaa140086ac")
-                                                              and anc(ref, "c87bc8cd186ad41ca726c7bbfdd32aaa140086ac"))), f"{ref} via {how}")
+          ref is not None and anc(ref, "HEAD") and (anc(WEIGHTS_PARENT_SHA, ref) or anc(lineage_base, ref)),
+          f"{ref} via {how}")
 
 
 def _g(root, *args, env=None):

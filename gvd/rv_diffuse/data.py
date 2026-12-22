@@ -395,9 +395,15 @@ class PairStream:
         if not self.paths:
             raise ValueError(f"no {self.split}-split pairs")
         p = self.paths[int(rng.integers(0, len(self.paths)))]
+        if self.cond_dir is not None:  # the cond cache is keyed by file name: one pair per NPZ (checked on the raw shard)
+            with np.load(p, allow_pickle=False) as z:
+                if np.asarray(z["rv"]).ndim != 3:
+                    raise ValueError(f"{p}: cond cache join needs one pair per NPZ file (got a multi-pair shard)")
         pairs = [q for q in iter_pairs(p) if str(q["meta"]["clip"]) in self.clips]
         if not pairs:
             raise ValueError(f"{p}: no pair of the {self.split} split")
+        if self.cond_dir is not None and len(pairs) != 1:
+            raise ValueError(f"{p}: cond cache join needs exactly one {self.split} pair per NPZ file, got {len(pairs)}")
         q = pairs[int(rng.integers(0, len(pairs)))]
         if self.cond_dir is not None:
             q = attach_cond(q, p, self.root, self.cond_dir)

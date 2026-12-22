@@ -365,19 +365,19 @@ def test_peak_rss_tiny_640x480() -> str | None:
     assert rss <= 3072, rss
 
 
-def test_pretrained_smoke_env_gated() -> str | None:
+def test_pretrained_smoke_env_gated() -> None:
     """Real SDXS: LoRA smoke (128 px crop, 1 step, 3 optimizer steps) in a child process."""
     name = "test_pretrained_smoke_env_gated"
     if os.environ.get("GVD_RV_DIFFUSE_SMOKE") != "1":
         skip_check(name, "set GVD_RV_DIFFUSE_SMOKE=1 (needs optional extra + fetched weights)")
-        return "skip"
+        return None
     if importlib.util.find_spec("diffusers") is None or importlib.util.find_spec("transformers") is None:
         skip_check(name, "optional extra requirements-rv-diffuse.txt not installed")
-        return "skip"
+        return None
     from gvd.rv_diffuse.weights import verify
     if verify(hash_files=False):
         skip_check(name, "weights not fetched (scripts/rv_diffuse_fetch.py)")
-        return "skip"
+        return None
     with tempfile.TemporaryDirectory() as td:
         summ = Path(td) / "s.json"
         proc = subprocess.run([sys.executable, "-m", "gvd.rv_diffuse.train", "--backbone", "sdxs-512-dreamshaper",

@@ -64,6 +64,8 @@ class LoraTrainConfig:
     @classmethod
     def from_dict(cls, d: dict) -> "LoraTrainConfig":
         names = {f.name for f in fields(cls)}
+        if not isinstance(d, dict):
+            raise ValueError(f"config must be a JSON object, got {type(d).__name__}")
         bad = sorted(set(d) - names)
         if bad:
             raise ValueError(f"unknown config keys {bad}; allowed {sorted(names)}")
@@ -90,9 +92,24 @@ def describe_job() -> dict[str, Any]:
             "devices": ["cpu", "cuda", "auto"]}
 
 
+def _finite(o: Any) -> Any:
+    """Copy of o with every non-finite float (NaN / +-inf) replaced by None, so strict JSON never carries NaN."""
+    if isinstance(o, float) and not math.isfinite(o):
+        return None
+    if isinstance(o, dict):
+        return {k: _finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    return o
+
+
+def _dumps(obj: Any, **kw) -> str:
+    return json.dumps(_finite(obj), allow_nan=False, **kw)
+
+
 def _write_json(path: Path, obj: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.write_text(_dumps(obj, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -115,6 +132,17 @@ def _validate(cfg: LoraTrainConfig) -> None:
         raise ValueError("cond_dir only applies to real pairs (input_dir)")
     if cfg.cond_dir is not None and not Path(cfg.cond_dir).is_dir():
         raise ValueError(f"cond_dir {cfg.cond_dir} is not a directory")
+    if cfg.minutes is not None and (isinstance(cfg.minutes, bool) or not isinstance(cfg.minutes, (int, float))
+                                    or not math.isfinite(cfg.minutes) or cfg.minutes <= 0):
+        raise ValueError(f"minutes must be a positive finite number or None, got {cfg.minutes!r}")
+    if cfg.threads is not None and (isinstance(cfg.threads, bool) or not isinstance(cfg.threads, int) or cfg.threads < 1):
+        raise ValueError(f"threads must be an int >= 1 or None, got {cfg.threads!r}")
+    if isinstance(cfg.save_every, bool) or not isinstance(cfg.save_every, int) or cfg.save_every < 0:
+        raise ValueError(f"save_every must be an int >= 0, got {cfg.save_every!r}")
+    if isinstance(cfg.seed, bool) or not isinstance(cfg.seed, int) or cfg.seed < 0:
+        raise ValueError(f"seed must be an int >= 0, got {cfg.seed!r}")
+    if not isinstance(cfg.output_dir, (str, os.PathLike)):
+        raise ValueError(f"output_dir must be a path string, got {cfg.output_dir!r}")
 
 
 def run_lora_job(cfg: LoraTrainConfig | dict, progress: Callable[[dict], None] | None = None) -> dict:
@@ -145,7 +173,7 @@ def run_lora_job(cfg: LoraTrainConfig | dict, progress: Callable[[dict], None] |
     _write_json(out / STATUS_NAME, status)
 
     def on_step(ev: dict) -> None:
-        status.update(ev)
+        status.update(_finite(ev))
         _write_json(out / STATUS_NAME, status)
         if progress is not None:
             progress(dict(status))
@@ -164,10 +192,11 @@ def run_lora_job(cfg: LoraTrainConfig | dict, progress: Callable[[dict], None] |
                     resume=cfg.resume, save_every=cfg.save_every, cond_dir=cfg.cond_dir, device=device,
                     progress=on_step, **kw)
         res = {k: v for k, v in s.items() if k != "losses"}
-        res["losses"] = [round(float(x), 6) for x in s["losses"]]
-        res["ok"] = bool(all(math.isfinite(x) for x in s["losses"]) and s["base_frozen"] and s["lora_changed"])
+        finite = all(math.isfinite(x) for x in s["losses"])
+        res["losses"] = [round(float(x), 6) if math.isfinite(x) else None for x in s["losses"]]
+        res["ok"] = bool(finite and s["base_frozen"] and s["lora_changed"])
         res["config"] = cjd
-        res = json.loads(json.dumps(res, default=str))
+        res = _finite(json.loads(_dumps(res, default=str)))
         status.update(state="done" if res["ok"] else "failed", result=res,
                       error=None if res["ok"] else "non-finite loss, base changed, or LoRA unchanged")
     except Exception as e:  # report, never leave status "running"
@@ -193,16 +222,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lora-conv-in", action="store_true", default=None)
     a = ap.parse_args(argv)
     if a.describe:
-        print(json.dumps(describe_job(), indent=2, sort_keys=True))
+        print(_dumps(describe_job(), indent=2, sort_keys=True))
         return 0
     d = json.loads(Path(a.config).read_text(encoding="utf-8")) if a.config else {}
+    if not isinstance(d, dict):
+        raise ValueError(f"--config must hold a JSON object, got {type(d).__name__}")
     for k, v in vars(a).items():
         if k not in ("config", "describe") and v is not None:
             d[k] = v
     res = run_lora_job(LoraTrainConfig.from_dict(d))
-    print(json.dumps({k: res.get(k) for k in ("ok", "ckpt", "steps", "loss_last", "error")}), flush=True)
+    print(_dumps({k: res.get(k) for k in ("ok", "ckpt", "steps", "loss_last", "error")}), flush=True)
     return 0 if res.get("ok") else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except ValueError as e:  # bad config: clean message, rc 2, no traceback
+        print(_dumps({"ok": False, "error": f"ValueError: {e}"}), flush=True)
+        raise SystemExit(2)

@@ -30,7 +30,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
-          # test_rv_diffuse_hook renders the base source from git (git show aaa1a13) and diffs against the weights parent; both need history, not a shallow clone
+          # test_rv_diffuse_hook renders the base source from git (git show 196e4120, the origin/main base of PR #429) and diffs against the weights parent; both need history, not a shallow clone
           fetch-depth: 0
 
       - uses: actions/setup-python@v5

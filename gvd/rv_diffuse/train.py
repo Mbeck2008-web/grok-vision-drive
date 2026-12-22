@@ -168,10 +168,10 @@ def loss_breakdown(smoother: RVSmoother, pairs: list[dict], x0: torch.Tensor, z_
     x_pad_shape = tuple(x0.shape[-2:])
     for lay in (0, 2, 5):
         group(f"layer{lay}", lambda p, lay=lay: (np.asarray(p["loss_mask"], bool) & (np.asarray(p["layer"]) == lay)
-                                               & ~(np.asarray(p["synth_hole"], bool) if "synth_hole" in p else False))
+                                               & ~np.asarray(p["synth_hole"] if "synth_hole" in p else np.zeros(p["rv"].shape[:2], bool), bool))
               if "layer" in p and "loss_mask" in p else np.zeros(p["rv"].shape[:2], bool))
     group("real", lambda p: ((np.asarray(p["loss_mask"], bool) if "loss_mask" in p else np.ones(p["rv"].shape[:2], bool))
-                             & ~(np.asarray(p["synth_hole"], bool) if "synth_hole" in p else False)))
+                             & ~np.asarray(p["synth_hole"] if "synth_hole" in p else np.zeros(p["rv"].shape[:2], bool), bool)))
     group("synth", lambda p: (np.asarray(p["synth_hole"], bool) if "synth_hole" in p else np.zeros(p["rv"].shape[:2], bool)))
     group("gate02", lambda p: (np.isin(np.asarray(p["layer"]), (0, 2)) & np.asarray(p["loss_mask"], bool))
           if "layer" in p and "loss_mask" in p else np.zeros(p["rv"].shape[:2], bool))

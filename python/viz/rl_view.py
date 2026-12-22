@@ -28,13 +28,23 @@ from python.train.plan_labels import PLAN_HORIZON_S, PLAN_STEPS, PLAN_T_IDXS
 VALID_SEVERITIES: tuple[str, ...] = ("good", "non_ideal", "bad")
 
 
+def _finite_xy_or_none(x: Any, y: Any) -> tuple[float, float] | None:
+    try:
+        fx_, fy_ = float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(fx_) and math.isfinite(fy_)):
+        return None
+    return fx_, fy_
+
+
 def _xy_or_none(value: Any) -> tuple[float, float] | None:
     if isinstance(value, dict):
         if value.get("x") is None or value.get("y") is None:
             return None
-        return float(value["x"]), float(value["y"])
+        return _finite_xy_or_none(value["x"], value["y"])
     if isinstance(value, (list, tuple)) and len(value) >= 2 and value[0] is not None and value[1] is not None:
-        return float(value[0]), float(value[1])
+        return _finite_xy_or_none(value[0], value[1])
     return None
 
 
@@ -48,17 +58,23 @@ def _world_to_ego(
     Inlined so this viz module never imports train-only `python.collect.signal_labels`
     (scripts/test_signal_labels.py isolation rule). Returns None for degenerate/invalid poses.
     """
+    # pos / direction non-finite -> None via _xy_or_none (which returns only finite pairs)
     pos = _xy_or_none(ego_pos)
     direction = _xy_or_none(ego_dir)
     if pos is None or direction is None:
         return None
+    world = _finite_xy_or_none(world_xy[0], world_xy[1]) if len(world_xy) >= 2 else None
+    if world is None:
+        return None
     fx, fy = direction
     norm = math.hypot(fx, fy)
+    if not math.isfinite(norm):
+        return None
     if norm < 1e-6:
         return None
     fx, fy = fx / norm, fy / norm
     rx, ry = fy, -fx
-    dx, dy = float(world_xy[0]) - pos[0], float(world_xy[1]) - pos[1]
+    dx, dy = world[0] - pos[0], world[1] - pos[1]
     return dx * rx + dy * ry, dx * fx + dy * fy
 
 # Palette (BGR)

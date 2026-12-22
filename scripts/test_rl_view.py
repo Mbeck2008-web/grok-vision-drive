@@ -42,6 +42,7 @@ from python.viz.rl_view import (  # noqa: E402
     _camera_basis,
     _scale_calib,
     camera_calib_from_cameras_json,
+    _world_to_ego,
     ego_xy_to_bev_px,
     load_beamng_rl_view_sample,
     max_lateral_divergence_m,
@@ -551,6 +552,40 @@ def check_render_feature_invariants() -> None:
     assert not np.array_equal(panels(out_yaw)[1], panels(out_plain)[1]), "traffic yaw_rad must rotate BEV box"
     assert not np.array_equal(panels(out_lbl)[1], panels(out_plain)[1]), "traffic label must be drawn in BEV"
 
+    # M27: yaw_rad is CCW-positive. A long thin box at yaw=+pi/4 must run top-left <-> bottom-right
+    # in BEV (+Y up); the CW (sign-flipped) orientation runs top-right <-> bottom-left.
+    long_box = RLTrafficBox(x_m=0.0, y_m=35.0, length_m=14.0, width_m=1.2, yaw_rad=math.pi / 4.0, label="")
+    base_tr = replace(sample, traffic=(), chosen_traj=sample.chosen_traj[:, :2] * 0.0 + np.array([[-18.0, 2.0]]),)
+    base_tr = replace(
+        base_tr,
+        chosen_traj=np.array([[-18.0, 1.0], [-18.0, 3.0]]),
+        rejected_traj=np.array([[-18.0, 1.0], [-18.0, 3.0]]),
+    )
+    bev_bg = panels(render_rl_view(frame, base_tr, config=cfg))[1]
+    bev_rot = panels(render_rl_view(frame, replace(base_tr, traffic=(long_box,)), config=cfg))[1]
+    box_mask = np.any(bev_rot != bev_bg, axis=2)
+    bx, by = ego_xy_to_bev_px(
+        0.0, 35.0, bev_w=cfg.bev_width, bev_h=cfg.cam_height,
+        max_forward_m=cfg.bev_max_forward_m, half_lat_m=cfg.bev_half_lat_m,
+    )
+    ys, xs = np.nonzero(box_mask)
+    far = (np.abs(xs - bx) + np.abs(ys - by)) >= 12  # ignore centre / ego-overlap region
+    xs, ys = xs[far], ys[far]
+    assert xs.size > 20, f"rotated long traffic box not visible, got {xs.size} px"
+    ccw_quad = int(np.count_nonzero(((xs < bx) & (ys < by)) | ((xs > bx) & (ys > by))))  # TL + BR
+    cw_quad = int(np.count_nonzero(((xs > bx) & (ys < by)) | ((xs < bx) & (ys > by))))  # TR + BL
+    assert ccw_quad > 3 * max(cw_quad, 1), (
+        f"yaw_rad=+pi/4 must rotate box CCW (top-left/bottom-right), ccw_px={ccw_quad}, cw_px={cw_quad}"
+    )
+    # negative yaw must mirror: CW orientation
+    bev_neg = panels(render_rl_view(frame, replace(base_tr, traffic=(replace(long_box, yaw_rad=-math.pi / 4.0),)), config=cfg))[1]
+    ys_n, xs_n = np.nonzero(np.any(bev_neg != bev_bg, axis=2))
+    far_n = (np.abs(xs_n - bx) + np.abs(ys_n - by)) >= 12
+    xs_n, ys_n = xs_n[far_n], ys_n[far_n]
+    cw_n = int(np.count_nonzero(((xs_n > bx) & (ys_n < by)) | ((xs_n < bx) & (ys_n > by))))
+    ccw_n = int(np.count_nonzero(((xs_n < bx) & (ys_n < by)) | ((xs_n > bx) & (ys_n > by))))
+    assert cw_n > 3 * max(ccw_n, 1), f"yaw_rad=-pi/4 must rotate box CW, cw_px={cw_n}, ccw_px={ccw_n}"
+
     # M11: severity badge colors are distinct per severity
     badge_cols: dict[str, tuple[int, int, int]] = {}
     for sev in ("bad", "non_ideal", "good"):
@@ -674,6 +709,21 @@ def _write_synth_clip(
     (root / "state.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _rewrite_ego(root: Path, *, dir_: list[float] | None = None, pos: list[float] | None = None, row: int = 0) -> None:
+    lines = [json.loads(ln) for ln in (root / "state.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if dir_ is not None:
+        lines[row]["ego"]["dir"] = dir_
+    if pos is not None:
+        lines[row]["ego"]["pos"] = pos
+    (root / "state.jsonl").write_text("\n".join(json.dumps(r) for r in lines) + "\n", encoding="utf-8")
+
+
+def _rewrite_traffic_pos(root: Path, pos: list[float], *, row: int) -> None:
+    lines = [json.loads(ln) for ln in (root / "state.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    lines[row]["traffic"][0]["pos"] = pos
+    (root / "state.jsonl").write_text("\n".join(json.dumps(r) for r in lines) + "\n", encoding="utf-8")
+
+
 def check_beamng_loader_synthetic() -> None:
     """Temp-dir unit tests for cameras.json calib + load_beamng_rl_view_sample (runs in CI without real clips)."""
     with tempfile.TemporaryDirectory(prefix="rl_view_clip_") as td:
@@ -748,6 +798,38 @@ def check_beamng_loader_synthetic() -> None:
         root_bad2 = Path(td) / "synth_bad_dir_notraffic"
         _write_synth_clip(root_bad2, ego_dir=(0.0, 0.0, 0.0), traffic=False)
         _assert_raises(RLViewError, load_beamng_rl_view_sample, root_bad2, frame_idx=0)
+
+        # non-finite ego dir / pos -> RLViewError (NaN < 1e-6 is False, so explicit isfinite guards)
+        nan, inf = float("nan"), float("inf")
+        for bad_dir in ([nan, 1.0, 0.0], [0.0, nan, 0.0], [inf, 1.0, 0.0], [0.0, -inf, 0.0]):
+            root_nan = Path(td) / "synth_nan_dir"
+            _write_synth_clip(root_nan, n=1, traffic=False)
+            _rewrite_ego(root_nan, dir_=bad_dir)
+            _assert_raises(RLViewError, load_beamng_rl_view_sample, root_nan, frame_idx=0)
+            root_nan_t = Path(td) / "synth_nan_dir_traffic"
+            _write_synth_clip(root_nan_t, traffic=True)
+            _rewrite_ego(root_nan_t, dir_=bad_dir, row=10)
+            _assert_raises(RLViewError, load_beamng_rl_view_sample, root_nan_t, frame_idx=10)
+        for bad_pos in ([nan, 0.0, 0.0], [0.0, inf, 0.0]):
+            root_nan_p = Path(td) / "synth_nan_pos"
+            _write_synth_clip(root_nan_p, n=1, traffic=False)
+            _rewrite_ego(root_nan_p, pos=bad_pos)
+            _assert_raises(RLViewError, load_beamng_rl_view_sample, root_nan_p, frame_idx=0)
+        # non-finite future ego pos / traffic pos -> RLViewError
+        root_fut = Path(td) / "synth_nan_future"
+        _write_synth_clip(root_fut, traffic=False)
+        _rewrite_ego(root_fut, pos=[nan, 0.0, 0.0], row=30)
+        _assert_raises(RLViewError, load_beamng_rl_view_sample, root_fut, frame_idx=10)
+        root_tr = Path(td) / "synth_nan_traffic"
+        _write_synth_clip(root_tr, traffic=True)
+        _rewrite_traffic_pos(root_tr, [inf, 0.0, 0.0], row=10)
+        _assert_raises(RLViewError, load_beamng_rl_view_sample, root_tr, frame_idx=10)
+        # direct helper checks
+        assert _world_to_ego((1.0, 2.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)) == (1.0, 2.0)
+        assert _world_to_ego((1.0, 2.0), (0.0, 0.0, 0.0), (nan, 1.0, 0.0)) is None
+        assert _world_to_ego((1.0, 2.0), {"x": nan, "y": 0.0}, {"x": 0.0, "y": 1.0}) is None
+        assert _world_to_ego((inf, 2.0), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)) is None
+        assert _world_to_ego((1.0, nan), (0.0, 0.0, 0.0), (0.0, 1.0, 0.0)) is None
 
         # empty state.jsonl / missing frame
         root_empty = Path(td) / "synth_empty"

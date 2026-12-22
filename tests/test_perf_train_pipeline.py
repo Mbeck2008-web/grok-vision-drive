@@ -395,6 +395,80 @@ def test_min_dist_mixed_shapes_match_reference():
         assert _same_result(a, b), (i, a[0], b[0])
 
 
+def test_min_dist_integer_dtypes_match_reference():
+    # Integer/bool (n, 2) inputs: origin/main squares with ``** 2``, which promotes, while an
+    # in-place square keeps the integer dtype and overflows. Every dtype pair must match
+    # the reference byte-for-byte (values, dtype, shape, contiguity, exception type).
+    dts = [
+        np.int8, np.int16, np.int32, np.int64,
+        np.uint8, np.uint16, np.uint32, np.uint64,
+        bool, np.float16, np.float32, np.float64,
+    ]
+    r = np.random.default_rng(21)
+
+    def mk(dt, k, mode):
+        dt = np.dtype(dt)
+        if dt.kind == "b":
+            return r.random((k, 2)) < 0.5
+        if dt.kind == "f":
+            return r.normal(0, 50, (k, 2)).astype(dt)
+        info = np.iinfo(dt)
+        if mode == "full":
+            if dt.itemsize < 8:
+                return r.integers(info.min, info.max + 1, (k, 2), dtype=dt)
+            return r.integers(-(2**62), 2**62, (k, 2)).astype(dt)
+        lo = max(info.min, -300)
+        hi = min(info.max, 300)
+        return r.integers(lo, hi + 1, (k, 2)).astype(dt)
+
+    checked = 0
+    for d1 in dts:
+        for d2 in dts:
+            for mode in ("full", "small"):
+                p = mk(d1, int(r.integers(1, 30)), mode)
+                o = mk(d2, int(r.integers(1, 20)), mode)
+                a = _call(ref_min_dist, p, o)
+                b = _call(holdout_split._min_dist, p, o)
+                assert _same_result(a, b), (np.dtype(d1).name, np.dtype(d2).name, mode, a[0], b[0])
+                checked += 1
+    # Skeptic 2's counterexample shape: int16 coordinates whose squares overflow int16.
+    p = np.array([[0, 0], [1000, -2000], [-30000, 30000]], np.int16)
+    o = np.array([[30000, 25000], [-25000, -30000]], np.int16)
+    a = _call(ref_min_dist, p, o)
+    b = _call(holdout_split._min_dist, p, o)
+    assert _same_result(a, b), ("int16 counterexample", a, b)
+    assert np.array_equal(np.isfinite(a[1]), np.isfinite(b[1]))
+    # Non-contiguous integer input.
+    p = mk(np.int32, 12, "full")[:, ::-1]
+    o = mk(np.uint16, 7, "full")
+    assert _same_result(_call(ref_min_dist, p, o), _call(holdout_split._min_dist, p, o))
+    assert checked == len(dts) * len(dts) * 2
+
+
+def test_depth_far_mask_float32_precision_through_resize():
+    # far_px must be float32 before cv2.resize(INTER_AREA): a float64 mask averages
+    # slightly differently and flips `far` cells that sit within float32 rounding of 0.5.
+    # Cases: the choice-maps from the R1 review (seed 7 stream) at 1080p and 4K.
+    g = np.random.default_rng(7)
+    stream = []
+    for s in [(1080, 1920), (720, 1280), (1080, 1920), (1080 * 1920 // 2000, 2000), (2160, 3840)]:
+        stream += [
+            np.zeros(s, np.uint16),
+            np.full(s, 30000, np.uint16),
+            g.choice(np.array([0, 1, 24999, 25000, 25001, 65535], np.uint16), s),
+            g.integers(0, 65536, s).astype(np.uint16),
+        ]
+    cases = [stream[10], stream[18]]
+    r = np.random.default_rng(9)
+    for (h, w) in ((1080, 1920), (1440, 2560), (2160, 3840)):
+        for t in range(3):
+            cases.append(r.choice(np.array([0, 1, 24999, 25000, 25001, 65535], np.uint16), (h, w)))
+    for i, d in enumerate(cases):
+        a = ref_depth_hires_targets(d)
+        b = depth_hires.depth_hires_targets(d)
+        assert _same_dict(a, b), (i, d.shape)
+
+
 def _run_all():
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

@@ -125,7 +125,16 @@ def _min_dist(points: np.ndarray, others: np.ndarray) -> np.ndarray:
     out = np.full(len(points), np.inf)
     if len(points) == 0 or len(others) == 0:
         return out
-    if points.ndim == 2 and others.ndim == 2 and points.shape[1] == 2 and others.shape[1] == 2:
+    if (
+        points.ndim == 2
+        and others.ndim == 2
+        and points.shape[1] == 2
+        and others.shape[1] == 2
+        # Integer/bool differences stay integer, and the in-place ``dx *= dx`` would
+        # overflow in that dtype, while ``(...) ** 2`` below promotes. Only a floating
+        # difference dtype keeps the in-place squares the same as the original.
+        and np.result_type(points.dtype, others.dtype).kind == "f"
+    ):
         # Same expression per axis, without the (chunk, m, 2) broadcast temporary:
         # dx*dx + dy*dy is the same two squares summed in the same order as
         # ``(...) ** 2).sum(-1)``. The sqrt is taken once on the row minimum of the

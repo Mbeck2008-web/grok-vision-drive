@@ -694,6 +694,215 @@ def test_astar_optimality_vs_dijkstra_and_minor_invariants() -> None:
     print("PASS test_astar_optimality_vs_dijkstra_and_minor_invariants")
 
 
+
+def test_r2_linker_arrival_and_yaw_guards() -> None:
+    """Regression tests pinning every Pass A/B/C, arrival, and yaw-projection guard."""
+    from python.nav.pin_router import NavGraph, PinRouter, PinRouterConfig, PinRouterError, RouteTracker
+
+    # 1. N02: Pass A must NOT self-join a same-road figure-8 crossing
+    fig8 = {
+        "road_f8": {
+            "drivability": 1.0,
+            "oneWay": False,
+            "nodes": [
+                (0.0, 0.0, 0.0),
+                (100.0, 100.0, 0.0),
+                (100.0, 0.0, 0.0),
+                (0.0, 100.0, 0.0),
+            ],
+        },
+        "other_far": {
+            "drivability": 1.0,
+            "oneWay": False,
+            "nodes": [(500.0, 500.0, 0.0), (550.0, 500.0, 0.0)],
+        },
+    }
+    g_f8 = NavGraph.from_payload({"road_network": fig8}, junction_radius_m=2.0)
+    assert len(g_f8.nodes) == 6, f"figure-8 self-crossing must not add split node: {len(g_f8.nodes)}"
+    plan_f8 = PinRouter(g_f8).route((0.0, 0.0), (0.0, 100.0))
+    assert plan_f8.total_length_m > 300.0, f"figure-8 took shortcut: {plan_f8.total_length_m}"
+
+    # 2. N03: Pass A z-guard prevents even splitting an overpass (dz=6 > 3)
+    overpass = {
+        "lower": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 50.0, 0.0), (100.0, 50.0, 0.0)]},
+        "upper": {"drivability": 1.0, "oneWay": False, "nodes": [(50.0, 0.0, 6.0), (50.0, 100.0, 6.0)]},
+    }
+    g_op = NavGraph.from_payload({"road_network": overpass}, junction_radius_m=2.0)
+    assert len(g_op.nodes) == 4, f"overpass must not gain split nodes: {len(g_op.nodes)}"
+
+    # 3. N04: z-guard boundary is inclusive (|dz| == 3.0 connects)
+    boundary_z = {
+        "low": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 50.0, 0.0), (100.0, 50.0, 0.0)]},
+        "mid": {"drivability": 1.0, "oneWay": False, "nodes": [(50.0, 0.0, 3.0), (50.0, 100.0, 3.0)]},
+    }
+    g_bz = NavGraph.from_payload({"road_network": boundary_z}, junction_radius_m=2.0)
+    plan_bz = PinRouter(g_bz).route((0.0, 50.0), (50.0, 100.0))
+    assert abs(plan_bz.total_length_m - 100.0) < 1e-3
+
+    # 4. N08: Pass A checks tb range (segment B's infinite line hits A, but B itself does not)
+    non_hit = {
+        "a": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (100.0, 10.0, 0.0)]},
+        "b": {"drivability": 1.0, "oneWay": False, "nodes": [(50.0, 7.0, 0.0), (50.0, 9.0, 0.0)]},
+    }
+    g_nh = NavGraph.from_payload({"road_network": non_hit}, junction_radius_m=1.0)
+    assert len(g_nh.nodes) == 4, f"non-overlapping segment B must not split A: {len(g_nh.nodes)}"
+    try:
+        PinRouter(g_nh).route((0.0, 0.0), (50.0, 9.0))
+        raise AssertionError("expected disconnected PinRouterError")
+    except PinRouterError:
+        pass
+
+    # 5. N10: Pass A interpolates z along sloped segment A (not stuck at az1)
+    sloped_x = {
+        "ramp": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (100.0, 0.0, 10.0)]},
+        "deck": {"drivability": 1.0, "oneWay": False, "nodes": [(50.0, -50.0, 6.0), (50.0, 50.0, 6.0)]},
+    }
+    g_sx = NavGraph.from_payload({"road_network": sloped_x}, junction_radius_m=2.0)
+    plan_sx = PinRouter(g_sx).route((0.0, 0.0), (50.0, 50.0))
+    assert abs(plan_sx.total_length_m - 100.0) < 1e-3
+
+    # 6. N12: Pass B z-guard blocks T-junction when |dz| = 5 > 3
+    t_dz = {
+        "main": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]},
+        "side": {"drivability": 1.0, "oneWay": False, "nodes": [(50.0, 1.0, 5.0), (50.0, 50.0, 5.0)]},
+    }
+    g_tdz = NavGraph.from_payload({"road_network": t_dz}, junction_radius_m=6.0)
+    try:
+        PinRouter(g_tdz).route((0.0, 0.0), (50.0, 50.0))
+        raise AssertionError("Pass B must respect z-guard (dz=5)")
+    except PinRouterError:
+        pass
+
+    # 7. N14: Pass B clamps t to [0, 1] (must not link along infinite line past segment end)
+    past_end = {
+        "main": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)]},
+        "side": {"drivability": 1.0, "oneWay": False, "nodes": [(20.0, 1.0, 0.0), (20.0, 50.0, 0.0)]},
+    }
+    g_pe = NavGraph.from_payload({"road_network": past_end}, junction_radius_m=5.0)
+    try:
+        PinRouter(g_pe).route((0.0, 0.0), (20.0, 50.0))
+        raise AssertionError("Pass B must clamp projection t to [0, 1]")
+    except PinRouterError:
+        pass
+
+    # 8. N18: Pass B spatial-hash reach scales with junction_radius_m > 10 m
+    wide_gap = {
+        "r1": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]},
+        "r2": {"drivability": 1.0, "oneWay": False, "nodes": [(50.0, 25.0, 0.0), (50.0, 80.0, 0.0)]},
+    }
+    g_wg = NavGraph.from_payload({"road_network": wide_gap}, junction_radius_m=30.0)
+    plan_wg = PinRouter(g_wg).route((0.0, 0.0), (50.0, 80.0))
+    assert abs(plan_wg.total_length_m - 130.0) < 1e-3
+
+    # 9. N19: Pass B links an endpoint to EVERY distinct nearby road within radius (not just 1)
+    multi_road = {
+        "hub": {"drivability": 1.0, "oneWay": False, "nodes": [(-50.0, 0.0, 0.0), (0.0, 0.0, 0.0)]},
+        "north": {"drivability": 1.0, "oneWay": False, "nodes": [(-50.0, 2.0, 0.0), (50.0, 2.0, 0.0)]},
+        "south": {"drivability": 1.0, "oneWay": False, "nodes": [(-50.0, -4.0, 0.0), (50.0, -4.0, 0.0)]},
+    }
+    g_mr = NavGraph.from_payload({"road_network": multi_road}, junction_radius_m=5.0)
+    plan_mr = PinRouter(g_mr).route((50.0, 2.0), (50.0, -4.0))
+    assert abs(plan_mr.total_length_m - 106.0) < 1e-3
+
+    # 10. N20: Pass C coincident merge respects z-guard (same XY, dz=5 must NOT merge)
+    coinc_dz = {
+        "low": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0)]},
+        "high": {"drivability": 1.0, "oneWay": False, "nodes": [(50.0, 0.0, 5.0), (100.0, 0.0, 5.0)]},
+    }
+    g_cdz = NavGraph.from_payload({"road_network": coinc_dz}, junction_radius_m=0.0)
+    assert len(g_cdz.nodes) == 4
+    try:
+        PinRouter(g_cdz).route((0.0, 0.0), (100.0, 0.0))
+        raise AssertionError("Pass C must not merge nodes with dz=5")
+    except PinRouterError:
+        pass
+
+    # 11. N21: Pass C merge_eps stays at mm scale (0.5 m apart with radius=0 must NOT merge)
+    half_m = {
+        "r1": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (50.0, 0.0, 0.0)]},
+        "r2": {"drivability": 1.0, "oneWay": False, "nodes": [(50.5, 0.0, 0.0), (100.0, 0.0, 0.0)]},
+    }
+    g_hm = NavGraph.from_payload({"road_network": half_m}, junction_radius_m=0.0)
+    assert len(g_hm.nodes) == 4
+    try:
+        PinRouter(g_hm).route((0.0, 0.0), (100.0, 0.0))
+        raise AssertionError("0.5 m gap must not merge at radius=0")
+    except PinRouterError:
+        pass
+
+    # 12. N25: Pass C checks 3x3 neighbour cells (0.2 mm across a 1 mm cell boundary MUST merge)
+    cell_cross = {
+        "r1": {"drivability": 1.0, "oneWay": False, "nodes": [(-50.0, 0.0, 0.0), (-0.0001, 0.0, 0.0)]},
+        "r2": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0001, 0.0, 0.0), (50.0, 0.0, 0.0)]},
+    }
+    g_cc = NavGraph.from_payload({"road_network": cell_cross}, junction_radius_m=0.0)
+    assert len(g_cc.nodes) == 3, f"0.2 mm across cell boundary must merge: {len(g_cc.nodes)}"
+    plan_cc = PinRouter(g_cc).route((-50.0, 0.0), (50.0, 0.0))
+    assert abs(plan_cc.total_length_m - 100.0) < 0.01
+
+    # 13. N27: Arrival requires on_route=True (off-route beside destination must NOT arrive)
+    straight_g = NavGraph.from_payload(
+        {"road_network": {"r": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]}}},
+        junction_radius_m=2.0,
+    )
+    cfg_arr = PinRouterConfig(off_route_threshold_m=15.0, arrival_radius_m=30.0)
+    r_off = PinRouter(straight_g, cfg_arr)
+    tr_off = RouteTracker(r_off, (0.0, 0.0), (100.0, 0.0))
+    st_off = tr_off.update(100.0, 25.0, 0.0)
+    assert st_off.arrived is False and st_off.lateral_error_m > 15.0, f"off-route must not arrive: {st_off}"
+
+    # 14 & 15. N28 & N30: Second arrival clause fires on a hook (remaining=18..20, dist_to_snapped<=10)
+    # even when the raw destination pin is off-road (>10 m away from ego)
+    hook_g = NavGraph.from_payload(
+        {"road_network": {
+            "h": {
+                "drivability": 1.0,
+                "oneWay": False,
+                "nodes": [(0.0, 0.0, 0.0), (0.0, 13.0, 0.0), (6.0, 13.0, 0.0), (6.0, 6.0, 0.0)],
+            }
+        }},
+        junction_radius_m=2.0,
+    )
+    cfg_hook = PinRouterConfig(off_route_threshold_m=15.0, arrival_radius_m=10.0)
+    # Raw pin (6, -6) snaps to (6, 6); ego at (0, 6) has remaining=20.0, dist_to_snapped=6.0<=10, dist_to_raw=13.4>10
+    r_hook = PinRouter(hook_g, cfg_hook)
+    tr_hook = RouteTracker(r_hook, (0.0, 0.0), (12.0, 6.0))
+    st_hook = tr_hook.update(0.0, 6.0, math.pi / 2.0)
+    assert st_hook.lateral_error_m <= 15.0
+    assert 15.0 <= st_hook.remaining_m <= 20.5, f"unexpected remaining: {st_hook.remaining_m}"
+    assert st_hook.arrived is True, f"second arrival clause must fire via snapped_dest: {st_hook}"
+
+    # 16. N36: Yaw disambiguation wraps angles outside [-pi, pi] (3*pi and -pi)
+    par_g = NavGraph.from_payload(
+        {"road_network": {
+            "out": {"drivability": 1.0, "oneWay": True, "nodes": [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]},
+            "turn": {"drivability": 1.0, "oneWay": True, "nodes": [(100.0, 0.0, 0.0), (100.0, 2.0, 0.0)]},
+            "ret": {"drivability": 1.0, "oneWay": True, "nodes": [(100.0, 2.0, 0.0), (0.0, 2.0, 0.0)]},
+        }},
+        junction_radius_m=0.0,
+    )
+    r_yaw = PinRouter(par_g, PinRouterConfig(off_route_threshold_m=15.0))
+    tr_yaw = RouteTracker(r_yaw, (0.0, 0.0), (0.0, 2.0))
+    for wrapped_yaw in (3.0 * math.pi, -math.pi):
+        st_w = tr_yaw.update(50.0, 1.0, wrapped_yaw)
+        assert st_w.traveled_m > 120.0, f"wrapped yaw {wrapped_yaw} picked wrong leg: {st_w.traveled_m}"
+
+    # 17. N38: Yaw alignment must NOT override a nearby leg with a far aligned leg (> off_route_threshold_m)
+    wide_u = NavGraph.from_payload(
+        {"road_network": {
+            "out": {"drivability": 1.0, "oneWay": True, "nodes": [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]},
+            "turn": {"drivability": 1.0, "oneWay": True, "nodes": [(100.0, 0.0, 0.0), (100.0, 50.0, 0.0)]},
+            "ret": {"drivability": 1.0, "oneWay": True, "nodes": [(100.0, 50.0, 0.0), (0.0, 50.0, 0.0)]},
+        }},
+        junction_radius_m=2.0,
+    )
+    r_wu = PinRouter(wide_u, PinRouterConfig(off_route_threshold_m=15.0))
+    tr_wu = RouteTracker(r_wu, (0.0, 0.0), (0.0, 50.0))
+    st_wu = tr_wu.update(50.0, 0.0, math.pi)
+    assert st_wu.lateral_error_m < 1.0 and st_wu.traveled_m < 60.0, f"far aligned leg overrode nearby leg: {st_wu}"
+
+    print("PASS test_r2_linker_arrival_and_yaw_guards")
+
 def main() -> int:
     tests = [
         test_input_validation_and_error_handling,
@@ -706,6 +915,7 @@ def main() -> int:
         test_physical_junctions_and_gridmap_connectivity,
         test_arrival_progress_and_yaw_disambiguation,
         test_astar_optimality_vs_dijkstra_and_minor_invariants,
+        test_r2_linker_arrival_and_yaw_guards,
     ]
     for fn in tests:
         fn()

@@ -87,7 +87,8 @@ class Clip:
     def __init__(self, clip: Path):
         self.dir = Path(clip)
         clip = self.dir
-        self.rows = [json.loads(line) for line in (clip / "state.jsonl").open()]
+        with (clip / "state.jsonl").open() as fh:
+            self.rows = [json.loads(line) for line in fh]
         if [r["i"] for r in self.rows] != list(range(len(self.rows))):
             raise ValueError("state.jsonl rows are not 0..N-1 in order")
         self.cams = {c["id"]: c for c in json.loads((clip / "cameras.json").read_text())["cameras"]}

@@ -82,7 +82,10 @@ def _is_bool(x: Any) -> bool:
 def _real(x: Any, name: str) -> float:
     if _is_bool(x) or not isinstance(x, (int, float, np.integer, np.floating)):
         raise DistanceDensityError(f"{name} must be a real number, got {type(x).__name__}")
-    v = float(x)
+    try:
+        v = float(x)
+    except OverflowError as exc:  # Python int beyond the float64 range (e.g. 10**400)
+        raise DistanceDensityError(f"{name} is too large to represent as a finite float") from exc
     if not math.isfinite(v):
         raise DistanceDensityError(f"{name} must be finite, got {v!r}")
     return v
@@ -106,6 +109,8 @@ def _int(x: Any, name: str, minimum: int | None = None) -> int:
     if _is_bool(x) or not isinstance(x, (int, np.integer)):
         raise DistanceDensityError(f"{name} must be an int, got {type(x).__name__}")
     v = int(x)
+    if v.bit_length() > 62:  # must fit platform index / size_t ranges used downstream
+        raise DistanceDensityError(f"{name} is too large, got an int with {v.bit_length()} bits")
     if minimum is not None and v < minimum:
         raise DistanceDensityError(f"{name} must be >= {minimum}, got {v}")
     return v
@@ -322,7 +327,13 @@ class BandSpec:
         lo = _non_negative(self.min_m, f"band {self.name} min_m")
         if _is_bool(self.max_m) or not isinstance(self.max_m, (int, float, np.integer, np.floating)):
             raise DistanceDensityError(f"band {self.name} max_m must be a real number")
-        hi = float(self.max_m)
+        try:
+            hi = float(self.max_m)
+        except OverflowError as exc:
+            if int(self.max_m) < 0:
+                raise DistanceDensityError(f"band {self.name} max_m must be > min_m") from exc
+            hi = math.inf  # +10**400 is just "unbounded", same as inf
+            object.__setattr__(self, "max_m", math.inf)  # store as inf so later float() calls are safe
         if math.isnan(hi) or hi <= lo:
             raise DistanceDensityError(f"band {self.name} max_m must be > min_m")
         cd = _positive(self.cell_deg, f"band {self.name} cell_deg")
@@ -506,37 +517,61 @@ def _is_narrow(cams: list[str] | None, n: int, narrow: Sequence[str]) -> np.ndar
     return vals[idx] if n else np.zeros(0, dtype=bool)
 
 
-def _spread_order(iaz: np.ndarray, iel: np.ndarray, ir: np.ndarray, tie: np.ndarray) -> np.ndarray:
-    """Nested stratification: any prefix of the returned order is spread in angle.
+def _rank_compress(x: np.ndarray) -> np.ndarray:
+    """Map values to 0..k-1 in sorted order (k = number of distinct values)."""
+    _, inv = np.unique(x, return_inverse=True)
+    return np.asarray(inv, dtype=np.int64).reshape(x.shape[0])
 
-    Bit-reverse the (shifted) azimuth/elevation cell indices and interleave
-    them (Morton order on reversed bits); radial bin then input index break ties.
-    Indices wider than ``bits`` fall back to their plain value (still deterministic).
+
+def _spread_order(iaz: np.ndarray, iel: np.ndarray, ir: np.ndarray, tie: np.ndarray) -> np.ndarray:
+    """Deterministic order whose prefixes stay spread over angle (azimuth AND elevation).
+
+    1. Distinct angular cells (iaz, iel) are ordered by a Morton key built from the
+       bit-reversed, rank-compressed azimuth/elevation cell indices. Rank
+       compression keeps the key within 2 * ceil(log2(n)) bits for any cell size,
+       so there is no wide-span fallback to plain angular order.
+    2. Within an angular cell the radial bins are ranked (nearest first).
+    3. Points are taken round-robin over angular cells: all cells contribute
+       their first radial sample (in spread cell order) before any cell
+       contributes a second one. So a prefix never spends the budget on radial
+       copies of a few angular cells.
     """
     n = iaz.shape[0]
     if n == 0:
         return np.zeros(0, dtype=np.int64)
-    bits = 20
-    mask = np.int64((1 << bits) - 1)
+    ra_idx = _rank_compress(iaz)
+    re_idx = _rank_compress(iel)
+    bits = max(1, int(max(int(ra_idx.max()), int(re_idx.max()))).bit_length())
 
     def rev(x: np.ndarray) -> np.ndarray:
-        x = (x - x.min()).astype(np.int64)
-        if x.max() > mask:
-            return x
         out = np.zeros(n, dtype=np.int64)
         for b in range(bits):
             out |= ((x >> b) & 1) << (bits - 1 - b)
         return out
 
-    ra = rev(iaz)
-    re_ = rev(iel)
-    if ra.max() > mask or re_.max() > mask:
-        return np.lexsort((tie, ir, iel, iaz))
+    ra = rev(ra_idx)
+    re_ = rev(re_idx)
     key = np.zeros(n, dtype=np.int64)
     for b in range(bits):
         key |= ((ra >> b) & 1) << (2 * b)
         key |= ((re_ >> b) & 1) << (2 * b + 1)
-    return np.lexsort((tie, ir, key))
+    # angular cell ids, and spread rank of each cell
+    cell = _group_ids([iaz, iel])
+    ncell = int(cell.max()) + 1
+    cell_key = np.zeros(ncell, dtype=np.int64)
+    cell_key[cell] = key
+    cell_rank = np.empty(ncell, dtype=np.int64)
+    cell_rank[np.argsort(cell_key, kind="stable")] = np.arange(ncell)
+    # radial rank within the angular cell (by radial bin, then tie)
+    order = np.lexsort((tie, ir, cell))
+    radial_rank = np.empty(n, dtype=np.int64)
+    cs = cell[order]
+    starts = np.ones(n, dtype=bool)
+    starts[1:] = cs[1:] != cs[:-1]
+    pos = np.arange(n)
+    start_pos = np.maximum.accumulate(np.where(starts, pos, 0))
+    radial_rank[order] = pos - start_pos
+    return np.lexsort((tie, cell_rank[cell], radial_rank))
 
 
 def _allocate(counts: Sequence[int], weights: Sequence[float], budget: int) -> list[int]:

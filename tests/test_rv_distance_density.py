@@ -977,6 +977,194 @@ def test_mutant_kills_budget_centre_support_newest_memory() -> None:
     assert len(q) <= 200, len(q)
 
 
+
+def _ang_cells(points: np.ndarray, deg: float = 1.0):
+    az, el = D._angles_deg(points)
+    return np.floor(az / deg).astype(np.int64), np.floor(el / deg).astype(np.int64)
+
+
+def _dense_multi_radial_cloud(seed: int = 17, n: int = 9000) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    az = rng.uniform(-40, 40, n)
+    el = rng.uniform(-25, 5, n)
+    rr = np.exp(rng.uniform(np.log(2.0), np.log(120.0), n))
+    return _rays(az, el, rr)
+
+
+def test_budget_spread_over_angular_cells_and_radial_bins() -> None:
+    """Budget prefixes must cover distinct angular cells (az AND el) before radial copies."""
+    pts = _dense_multi_radial_cloud()
+    r_all = np.linalg.norm(pts, axis=1)
+    bands = [(0.0, 15.0), (15.0, 35.0), (35.0, np.inf)]
+    for budget in (30, 100, 300, 900):
+        out = sample_distance_adaptive(pts, max_points=budget)
+        assert len(out) == budget
+        rr = np.linalg.norm(out.points, axis=1)
+        for lo, hi in bands:
+            cand = pts[(r_all >= lo) & (r_all < hi)]
+            kept = out.points[(rr >= lo) & (rr < hi)]
+            assert kept.shape[0] > 0
+            ca, ce = _ang_cells(cand)
+            ka, ke = _ang_cells(kept)
+            cand_cells = len(set(zip(ca.tolist(), ce.tolist())))
+            kept_cells = len(set(zip(ka.tolist(), ke.tolist())))
+            # every kept point sits in its own angular cell until the candidates' cells run out
+            # 1-deg measurement cells may merge neighbouring sampler cells; allow 5%
+            assert kept_cells >= 0.95 * min(kept.shape[0], cand_cells), (budget, lo, kept.shape[0], kept_cells)
+            # spread across both axes: several elevation rows and azimuth columns
+            if kept.shape[0] >= 30:
+                assert len(np.unique(ke)) >= min(5, len(np.unique(ce))), (budget, lo, np.unique(ke))
+                assert len(np.unique(ka)) >= min(8, len(np.unique(ca))), (budget, lo, np.unique(ka))
+            # elevation coverage spans most of the candidate elevation extent
+            span_c = ce.max() - ce.min()
+            span_k = ke.max() - ke.min()
+            assert span_k >= 0.6 * span_c, (budget, lo, span_k, span_c)
+    # explicit B=100 near-field regression: 34 kept near points -> 34 distinct 1-deg cells
+    out = sample_distance_adaptive(pts, max_points=100)
+    rr = np.linalg.norm(out.points, axis=1)
+    near = out.points[rr < 15.0]
+    ka, ke = _ang_cells(near)
+    assert near.shape[0] >= 30
+    assert len(set(zip(ka.tolist(), ke.tolist()))) == near.shape[0]
+    assert len(np.unique(ke)) >= 5
+    # deterministic
+    again = sample_distance_adaptive(pts, max_points=100)
+    assert np.array_equal(out.points, again.points)
+
+
+def test_spread_order_wide_cell_index_span() -> None:
+    """Cell index spans beyond 2**20 must still spread over azimuth and elevation."""
+    rng = np.random.default_rng(5)
+    # direct: 2D occupied cells with index span > 2**20 on both axes
+    span = 3_000_000
+    iaz = rng.integers(-span // 2, span // 2, 1500)
+    iel = rng.integers(-span // 2, span // 2, 1500)
+    ir = rng.integers(0, 3, 1500)  # radial copies
+    iaz = np.repeat(iaz, 2)
+    iel = np.repeat(iel, 2)
+    ir = np.concatenate([np.zeros(1500, np.int64), np.ones(1500, np.int64)])
+    tie = np.arange(iaz.size)
+    so = D._spread_order(iaz, iel, ir, tie)
+    assert sorted(so.tolist()) == list(range(iaz.size))
+    for B in (30, 100, 300):
+        sel = so[:B]
+        cells = set(zip(iaz[sel].tolist(), iel[sel].tolist()))
+        assert len(cells) == B, (B, len(cells))  # no radial copy before every cell had one
+        for arr_all, arr_sel in ((iaz, iaz[sel]), (iel, iel[sel])):
+            cov = (arr_sel.max() - arr_sel.min()) / (arr_all.max() - arr_all.min())
+            assert cov > 0.85, (B, cov)
+            qs = np.quantile(arr_all, np.linspace(0, 1, 6))
+            hit = sum(np.any((arr_sel >= qs[k]) & (arr_sel <= qs[k + 1])) for k in range(5))
+            assert hit == 5, (B, hit)
+    # end-to-end: tiny angular cells make the cell index span exceed 2**20
+    pts = _dense_multi_radial_cloud(seed=3, n=6000)
+    tiny = (BandSpec("near", 0.0, 15.0, 1e-5, 1.0),
+            BandSpec("mid", 15.0, 35.0, 1e-5, 2.0),
+            BandSpec("far", 35.0, math.inf, 1e-5, 4.0))
+    cfg = DensityConfig(bands=tiny)
+    az_all, el_all = D._angles_deg(pts)
+    assert (az_all.max() - az_all.min()) / 1e-5 > 2 ** 20
+    for budget in (100, 300):
+        out = sample_distance_adaptive(pts, config=cfg, max_points=budget)
+        assert len(out) == budget
+        az_k, el_k = D._angles_deg(out.points)
+        for a_all, a_k in ((az_all, az_k), (el_all, el_k)):
+            cov = (a_k.max() - a_k.min()) / (a_all.max() - a_all.min())
+            assert cov > 0.85, (budget, cov)
+            qs = np.quantile(a_all, np.linspace(0, 1, 6))
+            hit = sum(np.any((a_k >= qs[k]) & (a_k <= qs[k + 1])) for k in range(5))
+            assert hit == 5, (budget, hit)
+
+
+def test_huge_python_int_scalars_rejected() -> None:
+    H = 10 ** 400
+    for v in (H, -H):
+        for kw in (dict(min_m=v), dict(cell_deg=v), dict(radial_bin_m=v), dict(weight=v)):
+            base = dict(name="a", min_m=0.0, max_m=5.0, cell_deg=1.0, radial_bin_m=1.0)
+            base.update(kw)
+            _raises(lambda b=base: BandSpec(**b))
+        _raises(lambda: DensityConfig(narrow_priority_min_dist_m=v))
+        _raises(lambda: DensityConfig(camera_angular_resolution={"main": v}))
+        for kw in (dict(accum_min_dist_m=v), dict(max_age_s=v), dict(support_voxel_m=v),
+                   dict(occlusion_margin_m=v), dict(occlusion_rel_margin=v), dict(occlusion_cell_deg=v),
+                   dict(max_frames=v), dict(max_buffer_points=v), dict(max_memory_bytes=v),
+                   dict(min_support_frames=v)):
+            _raises(lambda k=kw: AccumulatorConfig(**k))
+        _raises(lambda: DensityConfig(max_points=v))
+        acc = FarFieldAccumulator()
+        _raises(lambda: acc.ingest([[0.0, 30.0, 0.0]], np.eye(4), v))
+        acc.ingest([[0.0, 30.0, 0.0]], np.eye(4), 0.0)
+        _raises(lambda: acc.query_ego(timestamp=v))
+        pts = np.array([[0.0, 5.0, 0.0], [0.0, 50.0, 0.0]])
+        for kw in (dict(bev_cell_m=v), dict(voxel_m=v), dict(angular_cell_deg=v), dict(far_min_m=v)):
+            _raises(lambda k=kw: compute_density_metrics(pts, **k))
+        _raises(lambda: sample_distance_adaptive(pts, max_points=v))
+        cam = {"intrinsics": {"fx": 100.0, "fy": 100.0, "cx": 2.0, "cy": 2.0}, "far_m": 300.0,
+               "pos_m": [0.0, 0.0, 0.0], "direction": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]}
+        depth = np.full((4, 4), 1000, dtype=np.uint16)
+        for key in ("fx", "fy", "cx", "cy"):
+            bad = dict(cam, intrinsics=dict(cam["intrinsics"], **{key: v}))
+            _raises(lambda b=bad: D.unproject_depth_to_ego(depth, b))
+        _raises(lambda: D.unproject_depth_to_ego(depth, dict(cam, far_m=v)))
+        _raises(lambda: D.unproject_depth_to_ego(depth, cam, max_range_m=v))
+        _raises(lambda: D.unproject_depth_to_ego(depth, cam, v))
+        _raises(lambda: BandSpec("a", v, math.inf, 1.0, 1.0))
+    # negative huge max_m is invalid; positive huge max_m means unbounded (== inf)
+    _raises(lambda: BandSpec("a", 0.0, -H, 1.0, 1.0))
+    assert BandSpec("a", 0.0, H, 1.0, 1.0).max_m == math.inf
+    cfg = DensityConfig(bands=(BandSpec("n", 0.0, 15.0, 0.6, 1.0), BandSpec("f", 15.0, H, 0.3, 2.0)))
+    assert len(sample_distance_adaptive(np.array([[0.0, 10.0, 0.0], [0.0, 50.0, 0.0]]), config=cfg)) == 2
+
+
+def test_mutant_kills_skeptic_r1_survivors() -> None:
+    # S17: band is part of the representative group key. Same integer (iaz, iel, ir)
+    # in two bands (different cell sizes) must keep one representative per band.
+    p_near = _rays([0.1], [0.1], [14.5])   # near: iaz=iel=0 (0.6 deg), ir=14 (1 m)
+    p_mid = _rays([0.1], [0.1], [29.0])    # mid:  iaz=iel=0 (0.3 deg), ir=14 (2 m)
+    out = sample_distance_adaptive(np.concatenate([p_near, p_mid]))
+    assert len(out) == 2, out.points
+
+    # A03 (query-time): with exactly max_frames frames buffered, a query that passes
+    # a timestamp must return the same frames as a query without one.
+    acc = FarFieldAccumulator(max_age_s=None, max_frames=2)
+    for i in range(3):
+        acc.ingest([[float(i + 1), 30.0, 0.0]], np.eye(4), float(i + 1))
+    no_ts = sorted(acc.query_ego().points[:, 0].tolist())
+    with_ts = sorted(acc.query_ego(timestamp=3.0).points[:, 0].tolist())
+    assert no_ts == [2.0, 3.0], no_ts
+    assert with_ts == [2.0, 3.0], with_ts
+    later = sorted(acc.query_ego(timestamp=9.0).points[:, 0].tolist())
+    assert later == [2.0, 3.0], later
+
+    # A10: latest hit only 0.5 m behind an old point (inside the 1 m margin) is NOT
+    # evidence that the ray passed through it -> old point kept.
+    acc = FarFieldAccumulator(max_age_s=100.0, max_frames=10, accum_min_dist_m=20.0)
+    acc.ingest(_rays([0.0], [0.0], [40.0]), np.eye(4), 0.0)
+    acc.ingest(_rays([0.0], [0.0], [40.5]), np.eye(4), 0.1)
+    q = acc.query_ego()
+    qr = np.sort(np.linalg.norm(q.points, axis=1))
+    assert qr.size == 2 and abs(qr[0] - 40.0) < 1e-6, qr
+    # ... but a hit well beyond the margin does prune the unsupported old point
+    acc = FarFieldAccumulator(max_age_s=100.0, max_frames=10, accum_min_dist_m=20.0)
+    acc.ingest(_rays([0.0], [0.0], [40.0]), np.eye(4), 0.0)
+    acc.ingest(_rays([0.0], [0.0], [45.0]), np.eye(4), 0.1)
+    qr = np.sort(np.linalg.norm(acc.query_ego().points, axis=1))
+    assert qr.size == 1 and abs(qr[0] - 45.0) < 1e-6, qr
+
+    # A11: free space uses the NEAREST hit per angular cell. An old point at 60 m
+    # behind a 30 m occluder (with background at 100 m in the same cell) is kept.
+    acc = FarFieldAccumulator(max_age_s=100.0, max_frames=10, accum_min_dist_m=20.0)
+    acc.ingest(_rays([0.0], [0.0], [60.0]), np.eye(4), 0.0)
+    acc.ingest(_rays([0.0, 0.05], [0.0, 0.0], [30.0, 100.0]), np.eye(4), 0.1)
+    qr = np.sort(np.linalg.norm(acc.query_ego().points, axis=1))
+    assert qr.size == 3 and np.allclose(qr, [30.0, 60.0, 100.0], atol=1e-6), qr
+
+    # M02: a point at exactly far_min_m counts as far (closed lower bound)
+    m = compute_density_metrics(np.array([[0.0, 35.0, 0.0], [0.0, 50.0, 0.0], [0.0, 34.9, 0.0]]))
+    assert m["far_count"] == 2, m["far_count"]
+    m = compute_density_metrics(np.array([[0.0, 20.0, 0.0], [0.0, 25.0, 0.0]]), far_min_m=20.0)
+    assert m["far_count"] == 2, m["far_count"]
+
 ALL_TESTS = [
     test_points_validation,
     test_config_validation,
@@ -1005,6 +1193,10 @@ ALL_TESTS = [
     test_zero_heavy_imports,
     test_mutant_kills_budget_centre_support_newest_memory,
     test_real_clips_density,
+    test_budget_spread_over_angular_cells_and_radial_bins,
+    test_spread_order_wide_cell_index_span,
+    test_huge_python_int_scalars_rejected,
+    test_mutant_kills_skeptic_r1_survivors,
 ]
 
 

@@ -1590,6 +1590,157 @@ def test_r3_trailing_bytes_after_npy_rejected() -> None:
         assert "trailing bytes" in str(exc), str(exc)
 
 
+# ---------------------------------------------------------------------------
+# R4 regression tests (Skeptic 2 R3 fix list: backup preserved on failed restore,
+# R3M05 dangling-symlink rollback, R3M06 KeyboardInterrupt rollback, R3M09 dir cleanup)
+# ---------------------------------------------------------------------------
+
+
+def _r4_pair():
+    b_a = _replace(_small_bundle(seed=1), bundle_id="B1")
+    b_b = _replace(_small_bundle(n_points=40, seed=2), bundle_id="B2")
+    return b_a, b_b
+
+
+def test_r4_failed_restore_preserves_backup() -> None:
+    b_a, b_b = _r4_pair()
+    real_replace = os.replace
+    real_atomic = _rbs._atomic_write_bytes
+
+    def fail_restore(src, dst, *args, **kwargs):
+        if ".bak." in Path(src).name:
+            raise OSError("injected restore failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    def fail_manifest(*args, **kwargs):
+        raise OSError("injected manifest commit failure")
+
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "spot"
+        save_rv_bundle(b_a, bdir)
+        old_payload = (bdir / "payload.npz").read_bytes()
+        os.replace = fail_restore
+        _rbs._atomic_write_bytes = fail_manifest
+        try:
+            exc = None
+            try:
+                save_rv_bundle(b_b, bdir, overwrite=True)
+            except BaseException as e:  # noqa: BLE001
+                exc = e
+        finally:
+            os.replace = real_replace
+            _rbs._atomic_write_bytes = real_atomic
+        assert exc is not None, "expected failure to propagate"
+        backups = sorted(p for p in bdir.iterdir() if ".bak." in p.name)
+        assert len(backups) == 1, f"backup of old payload must be preserved: {_dir_listing(bdir)}"
+        assert backups[0].read_bytes() == old_payload, "backup must hold the original payload bytes"
+        assert str(backups[0]) in str(exc), f"error should name the backup path: {exc}"
+        leftovers = [
+            p.name for p in bdir.iterdir() if p.name.startswith(".")
+        ]
+        assert leftovers == [], f"temp files must be cleaned: {leftovers}"
+
+
+def test_r4_dangling_symlink_payload_rollback() -> None:
+    # R3M05
+    _b_a, b_b = _r4_pair()
+    real_atomic = _rbs._atomic_write_bytes
+
+    def fail_manifest(*args, **kwargs):
+        raise OSError("injected manifest commit failure")
+
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "spot"
+        bdir.mkdir()
+        (bdir / "payload.npz").symlink_to(Path(td) / "missing_target.npz")
+        _rbs._atomic_write_bytes = fail_manifest
+        try:
+            raised = False
+            try:
+                save_rv_bundle(b_b, bdir, overwrite=True)
+            except OSError:
+                raised = True
+        finally:
+            _rbs._atomic_write_bytes = real_atomic
+        assert raised
+        link = bdir / "payload.npz"
+        assert link.is_symlink(), f"dangling payload symlink must be restored: {_dir_listing(bdir)}"
+        assert os.readlink(link) == str(Path(td) / "missing_target.npz")
+        assert _dir_listing(bdir) == ["payload.npz"], _dir_listing(bdir)
+
+
+def test_r4_keyboard_interrupt_rolls_back_overwrite() -> None:
+    # R3M06
+    b_a, b_b = _r4_pair()
+    real_atomic = _rbs._atomic_write_bytes
+    real_commit = _rbs._commit_staged_manifest
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "spot"
+        save_rv_bundle(b_a, bdir)
+        before = {p.name: p.read_bytes() for p in bdir.iterdir()}
+        _rbs._atomic_write_bytes = interrupt
+        _rbs._commit_staged_manifest = interrupt
+        try:
+            raised = False
+            try:
+                save_rv_bundle(b_b, bdir, overwrite=True)
+            except KeyboardInterrupt:
+                raised = True
+        finally:
+            _rbs._atomic_write_bytes = real_atomic
+            _rbs._commit_staged_manifest = real_commit
+        assert raised, "KeyboardInterrupt must propagate"
+        assert {p.name: p.read_bytes() for p in bdir.iterdir()} == before
+        _assert_bundles_bit_exact(b_a, load_rv_bundle(bdir))
+
+
+def test_r4_failed_fresh_save_removes_new_dir() -> None:
+    # R3M09
+    _b_a, b_b = _r4_pair()
+    real_atomic = _rbs._atomic_write_bytes
+
+    def fail_manifest(*args, **kwargs):
+        raise OSError("injected manifest commit failure")
+
+    with tempfile.TemporaryDirectory() as td:
+        fresh = Path(td) / "fresh_manifest_fail"
+        _rbs._atomic_write_bytes = fail_manifest
+        try:
+            raised = False
+            try:
+                save_rv_bundle(b_b, fresh)
+            except OSError:
+                raised = True
+        finally:
+            _rbs._atomic_write_bytes = real_atomic
+        assert raised
+        assert not fresh.exists(), "failed fresh save must remove the directory it created"
+
+        cap_dir = Path(td) / "fresh_cap_fail"
+        _expect(
+            BundleSizeCapError,
+            lambda: save_rv_bundle(b_b, cap_dir, max_bundle_bytes=512),
+            "expected BundleSizeCapError on tiny on-disk cap",
+        )
+        assert not cap_dir.exists(), "cap failure on fresh save must remove the directory it created"
+
+        pre = Path(td) / "preexisting_empty"
+        pre.mkdir()
+        _rbs._atomic_write_bytes = fail_manifest
+        try:
+            try:
+                save_rv_bundle(b_b, pre)
+            except OSError:
+                pass
+        finally:
+            _rbs._atomic_write_bytes = real_atomic
+        assert pre.is_dir() and _dir_listing(pre) == []
+
+
 def main() -> int:
     tests = [
         test_lossless_round_trip_compressed_and_uncompressed,
@@ -1613,6 +1764,10 @@ def main() -> int:
         test_r3_zip_declared_sum_precheck_before_any_decompression,
         test_r3_duplicate_zip_member_rejected,
         test_r3_trailing_bytes_after_npy_rejected,
+        test_r4_failed_restore_preserves_backup,
+        test_r4_dangling_symlink_payload_rollback,
+        test_r4_keyboard_interrupt_rolls_back_overwrite,
+        test_r4_failed_fresh_save_removes_new_dir,
     ]
     for fn in tests:
         fn()

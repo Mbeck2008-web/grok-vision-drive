@@ -832,14 +832,24 @@ def save_rv_bundle(
             _commit_staged_manifest(tmp_manifest_path, manifest_path, raw_json)
         except BaseException:
             # Roll back payload to its previous state.
-            try:
-                if backup_npz_path is not None:
+            if backup_npz_path is not None:
+                try:
                     os.replace(backup_npz_path, npz_path)
+                except OSError as restore_exc:
+                    # Keep the backup: it is the only remaining copy of the old payload.
+                    kept_backup = backup_npz_path
                     backup_npz_path = None
-                elif npz_published or not had_old_npz:
-                    npz_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                    raise BundleIntegrityError(
+                        f"manifest commit failed and restoring the previous payload.npz failed "
+                        f"({restore_exc}); the previous payload is preserved at {kept_backup}"
+                    ) from restore_exc
+                backup_npz_path = None
+            else:
+                try:
+                    if npz_published or not had_old_npz:
+                        npz_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
         if backup_npz_path is not None:
             try:

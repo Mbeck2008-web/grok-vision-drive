@@ -1255,12 +1255,8 @@ def classify_sequence(
         # Track whether ego came to a stop near a stop sign before crossing it.
         eff_obs = obs
         if obs.stop_sign_dist_m is not None:
-            # Reset memory when a new stop sign is approached (sign crossed from <=0 to >0
-            # or distance jumped positively by >5m).
-            if prev_stop_dist is not None and (
-                (prev_stop_dist <= 0.0 and obs.stop_sign_dist_m > 0.0)
-                or (obs.stop_sign_dist_m - prev_stop_dist > 5.0)
-            ):
+            # Reset memory when a new stop sign is approached after passing a prior sign (<=0 -> >0).
+            if prev_stop_dist is not None and prev_stop_dist <= 0.0 and obs.stop_sign_dist_m > 0.0:
                 stopped_near_sign = False
             if 0.0 <= obs.stop_sign_dist_m <= 5.0 and obs.speed_mps is not None and obs.speed_mps < 0.5:
                 stopped_near_sign = True
@@ -1413,11 +1409,11 @@ def carry_forward_sparse_traffic(
     *,
     max_stale_s: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """Carry forward last logged traffic across empty ``traffic: []`` rows within ``max_stale_s``.
+    """Carry forward last logged traffic across unpolled ``traffic: None`` rows within ``max_stale_s``.
 
-    BeamNG recordings such as clip015 log traffic sparsely (~1 in 3 rows). Carrying
-    forward the last logged snapshot (advancing positions by velocity * dt) prevents
-    false ``phantom_brake`` / ``unnecessary_hard_brake`` labels on intermediate rows.
+    BeamNG recordings such as clip015 log traffic sparsely (~1 in 3 rows, with ``None``
+    on unpolled rows). An explicitly logged empty list ``[]`` means no traffic is present
+    and clears the saved snapshot so subsequent rows do not inherit a departed lead car.
     """
     out: list[dict[str, Any]] = []
     last_traffic: list[Any] | None = None
@@ -1427,21 +1423,14 @@ def carry_forward_sparse_traffic(
         row = dict(st)
         t_now = _state_row_time_s(row, idx)
         raw_traffic = row.get("traffic")
-        if isinstance(raw_traffic, Sequence) and not isinstance(raw_traffic, (str, bytes)) and len(raw_traffic) > 0:
-            last_traffic = list(raw_traffic)
-            last_t = t_now
-        elif (
-            (
-                raw_traffic is None
-                or (
-                    isinstance(raw_traffic, Sequence)
-                    and not isinstance(raw_traffic, (str, bytes))
-                    and len(raw_traffic) == 0
-                )
-            )
-            and last_traffic is not None
-            and last_t is not None
-        ):
+        if isinstance(raw_traffic, Sequence) and not isinstance(raw_traffic, (str, bytes)):
+            if len(raw_traffic) > 0:
+                last_traffic = list(raw_traffic)
+                last_t = t_now
+            else:
+                last_traffic = None
+                last_t = None
+        elif raw_traffic is None and last_traffic is not None and last_t is not None:
             elapsed = t_now - last_t
             if 0.0 <= elapsed <= max_stale_s:
                 row["traffic"] = _advance_traffic_snapshot(last_traffic, elapsed)

@@ -612,42 +612,41 @@ def test_edge_branches_and_negative_guards(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         classify_clip_dir(tmp_path)
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q", "-W", "error"]))
 
 
 def test_sparse_traffic_carry_forward_synthetic() -> None:
-    """Major fix: empty/None traffic rows between logged traffic rows carry lead car forward."""
+    """Major fix: unpolled None traffic rows carry lead car forward with (vx, vy) * dt."""
     from python.rl.label_taxonomy import carry_forward_sparse_traffic
 
-    # Pattern: T, None, [], T (matches clip015 ~1-in-3 logging cadence).
+    # Pattern: T, None, None (matches real clip015 ~1-in-3 logging cadence).
     states = [
         {
             "i": 0,
             "t": 0.0,
-            "ego": {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 8.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed": 8.0},
-            "wheel": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
-            "traffic": [{"id": 1, "pos": [0.0, 15.0, 0.0], "vel": [0.0, 2.0, 0.0]}],
+            "ego": {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 8.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 8.0},
+            "pedals": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
+            "traffic": [{"id": 1, "pos": [0.0, 15.0, 0.0], "vel": [1.0, 2.0, 0.0]}],
         },
         {
             "i": 1,
             "t": 0.2,
-            "ego": {"pos": [0.0, 1.6, 0.0], "vel": [0.0, 6.5, 0.0], "dir": [0.0, 1.0, 0.0], "speed": 6.5},
-            "wheel": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
+            "ego": {"pos": [0.0, 1.6, 0.0], "vel": [0.0, 6.5, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 6.5},
+            "pedals": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
             "traffic": None,
         },
         {
             "i": 2,
             "t": 0.4,
-            "ego": {"pos": [0.0, 2.8, 0.0], "vel": [0.0, 5.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed": 5.0},
-            "wheel": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
-            "traffic": [],
+            "ego": {"pos": [0.0, 2.8, 0.0], "vel": [0.0, 5.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 5.0},
+            "pedals": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
+            "traffic": None,
         },
     ]
     carried = carry_forward_sparse_traffic(states, max_stale_s=1.0)
     assert len(carried[1]["traffic"]) == 1
     assert len(carried[2]["traffic"]) == 1
-    # Lead vehicle position advanced by vy * dt: 15.0 + 2.0 * 0.4 = 15.8.
+    # Lead vehicle position advanced by (vx, vy) * dt: x=0+1*0.4=0.4 (kills n13), y=15+2*0.4=15.8.
+    assert carried[2]["traffic"][0]["pos"][0] == pytest.approx(0.4)
     assert carried[2]["traffic"][0]["pos"][1] == pytest.approx(15.8)
 
     obs_list = []
@@ -754,3 +753,175 @@ def test_mutant_killer_m24_sim_t_preferred_over_wall_clock() -> None:
     obs1, _ = extract_frame_observation(row1, prev_obs=obs0, prev_traffic_by_id=tr0)
     assert obs1.dt_s == pytest.approx(0.2)
     assert obs1.a_lon_mps2 == pytest.approx((5.1 - 5.0) / 0.2)
+
+
+def test_logged_empty_traffic_clears_carry_forward_and_keeps_phantom_brake() -> None:
+    """Minor P1: logged [] means 'no traffic' and clears saved snapshot; phantom_brake is kept."""
+    from python.rl.label_taxonomy import carry_forward_sparse_traffic
+
+    states = [
+        {
+            "i": 0,
+            "t": 0.0,
+            "ego": {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 12.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 12.0},
+            "pedals": {"brake": 0.0, "throttle": 0.2, "steer": 0.0},
+            "traffic": [{"id": 1, "pos": [0.0, 20.0, 0.0], "vel": [0.0, 12.0, 0.0]}],
+        },
+        {
+            "i": 1,
+            "t": 0.3,
+            "ego": {"pos": [0.0, 3.6, 0.0], "vel": [0.0, 10.5, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 10.5},
+            "pedals": {"brake": 0.6, "throttle": 0.0, "steer": 0.0},
+            "traffic": [],
+        },
+        {
+            "i": 2,
+            "t": 0.5,
+            "ego": {"pos": [0.0, 6.0, 0.0], "vel": [0.0, 9.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 9.0},
+            "pedals": {"brake": 0.6, "throttle": 0.0, "steer": 0.0},
+            "traffic": None,
+        },
+    ]
+    carried = carry_forward_sparse_traffic(states, max_stale_s=1.0)
+    assert carried[1]["traffic"] == []
+    assert carried[2]["traffic"] is None
+
+    obs_list = []
+    prev_obs = None
+    prev_tr: dict = {}
+    for row in carried:
+        obs, prev_tr = extract_frame_observation(row, prev_obs=prev_obs, prev_traffic_by_id=prev_tr)
+        obs_list.append(obs)
+        prev_obs = obs
+    res = classify_sequence("empty_logged", obs_list)
+    assert "phantom_brake" in res.frames[1].labels
+    assert "phantom_brake" in res.frames[2].labels
+
+
+def test_carry_forward_staleness_and_edge_mutants(tmp_path: Path) -> None:
+    """Kills n03, n04, n05, n06, n07, n09, n17, n18, n19."""
+    import json
+    from python.rl.label_taxonomy import carry_forward_sparse_traffic
+
+    car = {"id": 1, "pos": [10.0, 20.0, 0.0], "vel": [1.0, 2.0, 0.0]}
+
+    # n03: elapsed == 1.0s exact IS carried; 1.01s is NOT carried.
+    exact = carry_forward_sparse_traffic(
+        [
+            {"t": 0.0, "traffic": [car]},
+            {"t": 1.0, "traffic": None},
+            {"t": 1.01, "traffic": None},
+        ],
+        max_stale_s=1.0,
+    )
+    assert exact[1]["traffic"] is not None
+    assert exact[2]["traffic"] is None
+
+    # n04: elapsed == 0.0s (duplicate timestamp) IS carried.
+    dup_t = carry_forward_sparse_traffic([{"t": 2.0, "traffic": [car]}, {"t": 2.0, "traffic": None}])
+    assert dup_t[1]["traffic"] is not None
+
+    # n05: negative elapsed (backward time) is NOT carried.
+    back_t = carry_forward_sparse_traffic([{"t": 5.0, "traffic": [car]}, {"t": 4.5, "traffic": None}])
+    assert back_t[1]["traffic"] is None
+
+    # n06 & n07: default max_stale_s=1.0 blocks 1.5s and 3.0s gaps.
+    stale_def = carry_forward_sparse_traffic(
+        [{"t": 0.0, "traffic": [car]}, {"t": 1.5, "traffic": None}, {"t": 3.0, "traffic": None}]
+    )
+    assert stale_def[1]["traffic"] is None
+    assert stale_def[2]["traffic"] is None
+
+    # n17: non-dict junk items in traffic list are dropped during snapshot advance.
+    junk = carry_forward_sparse_traffic([{"t": 0.0, "traffic": [car, 5, "bad"]}, {"t": 0.5, "traffic": None}])
+    assert len(junk[1]["traffic"]) == 1
+    assert isinstance(junk[1]["traffic"][0], dict)
+
+    # n18: rows without time keys fall back to idx * 0.1 (dt=0.1 -> x advances by +0.1).
+    no_t = carry_forward_sparse_traffic([{"traffic": [car]}, {"traffic": None}])
+    assert no_t[1]["traffic"][0]["pos"][0] == pytest.approx(10.1)
+
+    # n19: sim_t is preferred over wall t (sim_t gap 5s > 1s blocks carry even though t gap is 0.2s).
+    pref_sim = carry_forward_sparse_traffic(
+        [
+            {"sim_t": 0.0, "t": 100.0, "traffic": [car]},
+            {"sim_t": 5.0, "t": 100.2, "traffic": None},
+        ]
+    )
+    assert pref_sim[1]["traffic"] is None
+
+    # n09: classify_clip_dir wires max_stale_s=1.0 (not 10s), so a 2.5s gap emits phantom_brake.
+    clip_dir = tmp_path / "stale_clip"
+    clip_dir.mkdir()
+    rows = [
+        {
+            "i": 0,
+            "t": 0.0,
+            "sim_t": 0.0,
+            "ego": {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 12.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 12.0},
+            "pedals": {"brake": 0.0, "throttle": 0.2, "steer": 0.0},
+            "traffic": [{"id": 1, "pos": [0.0, 15.0, 0.0], "vel": [0.0, 12.0, 0.0]}],
+        },
+        {
+            "i": 1,
+            "t": 2.4,
+            "sim_t": 2.4,
+            "ego": {"pos": [0.0, 28.8, 0.0], "vel": [0.0, 12.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 12.0},
+            "pedals": {"brake": 0.0, "throttle": 0.2, "steer": 0.0},
+            "traffic": None,
+        },
+        {
+            "i": 2,
+            "t": 2.5,
+            "sim_t": 2.5,
+            "ego": {"pos": [0.0, 30.0, 0.0], "vel": [0.0, 11.2, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 11.2},
+            "pedals": {"brake": 0.6, "throttle": 0.0, "steer": 0.0},
+            "traffic": None,
+        },
+    ]
+    (clip_dir / "state.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    clip_res = classify_clip_dir(clip_dir)
+    assert "phantom_brake" in clip_res.frames[2].labels
+
+
+def test_stop_sign_backup_and_reset_boundary_mutants() -> None:
+    """Minor P2 + kills n21, n23, n27."""
+    # Minor P2: backing away from the SAME stop sign after stopping must NOT reset stopped_near_sign.
+    backup_seq = [
+        FrameObservation(frame_idx=i, timestamp_s=0.1 * i, speed_mps=spd, stop_sign_dist_m=dist)
+        for i, (spd, dist) in enumerate([(3.0, 6.0), (0.1, 2.0), (0.2, 8.5), (3.0, 2.0), (3.0, -1.0)])
+    ]
+    res_backup = classify_sequence("stop_backup", backup_seq)
+    assert "stop_sign_rolling" not in res_backup.label_counts
+    assert "stop_sign_overshoot" not in res_backup.label_counts
+
+    # n21: negative-to-positive crossing (-2.0 -> +2.0, jump=4m) resets memory for the next sign.
+    neg_to_pos = [
+        FrameObservation(frame_idx=0, timestamp_s=0.0, speed_mps=0.1, stop_sign_dist_m=2.0),
+        FrameObservation(frame_idx=1, timestamp_s=0.5, speed_mps=3.0, stop_sign_dist_m=-2.0),
+        FrameObservation(frame_idx=2, timestamp_s=1.0, speed_mps=3.0, stop_sign_dist_m=2.0),
+        FrameObservation(frame_idx=3, timestamp_s=1.5, speed_mps=3.0, stop_sign_dist_m=-1.5),
+    ]
+    res_n21 = classify_sequence("stop_n21", neg_to_pos)
+    assert "stop_sign_rolling" in res_n21.frames[2].labels
+    assert "stop_sign_overshoot" in res_n21.frames[3].labels
+
+    # n23: prev == 0.0 -> +3.0 resets memory (<= 0.0, not < 0.0).
+    zero_to_pos = [
+        FrameObservation(frame_idx=0, timestamp_s=0.0, speed_mps=0.1, stop_sign_dist_m=0.0),
+        FrameObservation(frame_idx=1, timestamp_s=0.5, speed_mps=3.0, stop_sign_dist_m=3.0),
+    ]
+    res_n23 = classify_sequence("stop_n23", zero_to_pos)
+    assert "stop_sign_rolling" in res_n23.frames[1].labels
+
+    # n27: -2.0 -> 0.0 at rolling speed does NOT reset (> 0.0, not >= 0.0).
+    neg_to_zero = [
+        FrameObservation(frame_idx=0, timestamp_s=0.0, speed_mps=0.1, stop_sign_dist_m=2.0),
+        FrameObservation(frame_idx=1, timestamp_s=0.5, speed_mps=3.0, stop_sign_dist_m=-2.0),
+        FrameObservation(frame_idx=2, timestamp_s=1.0, speed_mps=3.0, stop_sign_dist_m=0.0),
+    ]
+    res_n27 = classify_sequence("stop_n27", neg_to_zero)
+    assert "stop_sign_rolling" not in res_n27.frames[2].labels
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", "-W", "error"]))

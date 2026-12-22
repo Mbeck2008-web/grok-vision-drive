@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# gvd-ci: requires torch
 """Adversarial property, fuzz, and budget test suite for GVD RL contracts.
 
 Attacks three core contracts under extreme/corrupted inputs:

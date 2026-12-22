@@ -254,6 +254,51 @@ def test_far_points_and_random_points_match_main():
     _check(rng.uniform(-15.0, 30.0, (6000, 3)), CAMS[:2], occl, SMALL)
 
 
+def test_sample_exactly_at_span_is_not_tested_strict_less_than():
+    """Pin ``t_ok = ts < span``: a sample with ``ts == span`` (exactly one voxel
+    before the point) is the "last voxel before the point" and is not tested.
+
+    Axis-aligned ray from a camera at (0, 0, 1) along +Y, so distances are exact.
+    Points sit at ``dist`` where ``span = dist - v`` equals a sample step, and the
+    only occluder is the cell that boundary sample lands in. With ``<=`` those
+    points would be reported blocked.
+    """
+    grid = SMALL
+    v = float(grid.voxel_m)
+    cam = _cam("axis", (0.0, 0.0, 1.0), 0.0, 0.0, w=160, h=120, fov=90.0, near=0.1, far=120.0)
+    o = np.asarray(cam.pos, np.float64)
+    lo = np.array([grid.x_min, grid.y_min, grid.z_min], dtype=np.float64)
+    pts, keys, boundary_only = [], [], 0
+    for ky in range(4, 60):
+        p = np.array([0.0, ky * v / 2.0, 1.0])
+        dist = float(np.linalg.norm(p - o))
+        span = dist - v
+        if span <= 0.0:
+            continue
+        ts = np.arange(0.0, dist, v * 0.5)
+        tie = np.flatnonzero(ts == span)
+        if tie.size != 1:
+            continue
+        t = float(ts[tie[0]])
+        q = o + (p - o) / dist * t
+        cell = np.floor((q - lo) / v).astype(np.int64)
+        # the boundary sample's cell must not be hit by any earlier sample
+        earlier = [np.floor((o + (p - o) / dist * float(te) - lo) / v).astype(np.int64) for te in ts[ts < span]]
+        if any(np.array_equal(e, cell) for e in earlier):
+            continue
+        pts.append(p)
+        keys.append(int(grid.key_of_cell(cell)))
+        boundary_only += 1
+    assert boundary_only >= 10, boundary_only
+    pts_a = np.asarray(pts, np.float64)
+    assert int(G.project(cam, pts_a)[2].sum()) == pts_a.shape[0]  # every ray is a candidate
+    for key in sorted(set(keys)):
+        got = _check(pts_a, [cam], np.array([key], np.int64), grid)
+        # the points whose boundary cell is this occluder stay observed under '<'
+        sel = np.array([k == key for k in keys])
+        assert bool(got[sel].all()), (key, got[sel])
+
+
 def test_chunk_argument_is_still_ignored_for_compatibility():
     occl = _scene(SMALL, 13)
     pts = _all_centers(SMALL)[::2]

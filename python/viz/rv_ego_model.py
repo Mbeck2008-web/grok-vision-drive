@@ -233,7 +233,10 @@ def render_ego_layer(mesh: EgoMesh, chase: CameraPose, supersample: int = 2) -> 
         den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
         if abs(den) < 1e-12:
             continue
-        gx, gy = np.meshgrid(np.arange(xmin, xmax + 1) + 0.5, np.arange(ymin, ymax + 1) + 0.5)
+        # Pixel-centre grids, identical to np.meshgrid(..., indexing="xy") but without its
+        # broadcast + copy of both axes (same values, same float64 dtype, same (ny, nx) shapes).
+        gx = np.arange(xmin, xmax + 1) + 0.5
+        gy = (np.arange(ymin, ymax + 1) + 0.5)[:, None]
         l0 = ((y1 - y2) * (gx - x2) + (x2 - x1) * (gy - y2)) / den
         l1 = ((y2 - y0) * (gx - x2) + (x0 - x2) * (gy - y2)) / den
         l2 = 1.0 - l0 - l1

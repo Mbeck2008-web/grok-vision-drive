@@ -2,8 +2,9 @@
 
 Bridges real schema mismatches discovered during the 5-stage offline RL run:
 1. PR #387 mistake-flagger events (``reasons``, ``t_peak``, ``frame_start_idx``,
-   nested ``tech.lane_gt``) -> PR #388 hindsight-relabeler schema (``reason``,
-   ``t_event``, ``frame_index``, clip-namespaced ``event_id``, flat ``lane_gt``).
+   ``context_frame_start_idx``, nested ``tech.lane_gt``) -> PR #388
+   hindsight-relabeler schema (``reason``, ``t_event``, segment-relative
+   ``frame_index``, clip-namespaced ``event_id``, flat ``lane_gt``).
 2. ``plan_mask`` tail-zero stripping and masked error scoring so zero-padded
    invalid tail waypoints never leak into overlays or ADE/FDE metrics.
 3. Explicit ``ages``, ``cond``, and causal-GRU metadata validation to prevent
@@ -53,6 +54,10 @@ class ValidationResult:
 # ---------------------------------------------------------------------------
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, (int, np.integer)) and not isinstance(val, (bool, np.bool_))
+
+
 def _require_nonempty_str(val: Any, name: str) -> str:
     if not isinstance(val, str) or not val.strip():
         raise ContractValidationError([f"{name} must be a non-empty string, got {val!r}"])
@@ -60,11 +65,11 @@ def _require_nonempty_str(val: Any, name: str) -> str:
 
 
 def _coerce_finite_float(val: Any, name: str) -> float:
-    if isinstance(val, bool) or val is None:
+    if isinstance(val, (bool, np.bool_)) or val is None:
         raise ContractValidationError([f"{name} must be a finite float, got {val!r}"])
     try:
         f = float(val)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ContractValidationError([f"{name} must be a finite float, got {val!r}"]) from exc
     if not math.isfinite(f):
         raise ContractValidationError([f"{name} must be finite, got {val!r}"])
@@ -72,15 +77,16 @@ def _coerce_finite_float(val: Any, name: str) -> float:
 
 
 def _coerce_nonneg_int(val: Any, name: str) -> int:
-    if isinstance(val, bool) or val is None:
+    if isinstance(val, (bool, np.bool_)) or val is None:
         raise ContractValidationError([f"{name} must be a non-negative int, got {val!r}"])
-    if isinstance(val, int):
-        if val < 0:
+    if isinstance(val, (int, np.integer)):
+        iv = int(val)
+        if iv < 0:
             raise ContractValidationError([f"{name} must be >= 0, got {val!r}"])
-        return val
+        return iv
     try:
         f = float(val)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ContractValidationError([f"{name} must be a non-negative int, got {val!r}"]) from exc
     if not math.isfinite(f) or f < 0.0 or not f.is_integer():
         raise ContractValidationError([f"{name} must be a non-negative integer, got {val!r}"])
@@ -103,41 +109,61 @@ def adapt_flagger_event_387_to_388(
     event: Mapping[str, Any],
     *,
     clip_id: str,
-    default_reason: str = "unknown",
+    context_frame_start_idx: int | None = None,
+    default_reason: str | None = None,
     preserve_extra: bool = True,
 ) -> dict[str, Any]:
     """Adapt a PR #387 mistake-flagger event into the PR #388 hindsight-relabeler schema.
 
     Bridges:
-    - ``reasons`` (list[str]) -> ``reason`` (primary str) + preserved ``reasons`` tuple/list
-    - ``t_peak`` -> ``t_event`` (fallback: ``t_event``, ``t_start``)
-    - ``frame_start_idx`` -> ``frame_index`` (fallback: ``frame_index``, ``frame_idx``)
+    - ``reasons`` (list[str]) -> ``reason`` (primary str) + preserved ``reasons`` list
+      (missing/malformed reasons raise ``ContractValidationError`` unless ``default_reason`` is passed)
+    - ``t_peak`` -> ``t_event`` (precedence: ``t_event``, ``t_peak``, ``t_start``)
+    - ``frame_start_idx`` -> segment-relative ``frame_index`` when ``context_frame_start_idx``
+      is provided (either via kwarg or on the raw #387 event), preserving ``clip_frame_index``
+      for full-clip callers; already-adapted events with ``frame_index`` are idempotent
     - ``event_id`` -> clip-namespaced ``<clip_id>:<event_id>`` (idempotent)
     """
     if not isinstance(event, Mapping):
         raise ContractValidationError([f"event must be a mapping, got {type(event).__name__}"])
     cid = _require_nonempty_str(clip_id, "clip_id")
 
-    # Resolve reason(s).
+    # Resolve reason(s): validate element types rather than silently coercing garbage.
     reasons_list: list[str] = []
-    raw_reasons = event.get("reasons")
-    if isinstance(raw_reasons, str) and raw_reasons.strip():
-        reasons_list = [raw_reasons.strip()]
-    elif isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (bytes, bytearray)):
-        reasons_list = [str(r).strip() for r in raw_reasons if isinstance(r, str) and r.strip()]
+    if "reasons" in event and event["reasons"] is not None:
+        raw_reasons = event["reasons"]
+        if isinstance(raw_reasons, str):
+            if not raw_reasons.strip():
+                raise ContractValidationError(["event reasons string must be non-empty"])
+            reasons_list = [raw_reasons.strip()]
+        elif isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (bytes, bytearray)):
+            for idx, item in enumerate(raw_reasons):
+                if not isinstance(item, str) or not item.strip():
+                    raise ContractValidationError(
+                        [f"event reasons[{idx}] must be a non-empty string, got {item!r}"]
+                    )
+                reasons_list.append(item.strip())
+        else:
+            raise ContractValidationError(
+                [f"event reasons must be a string or sequence of strings, got {type(raw_reasons).__name__}"]
+            )
 
     raw_reason = event.get("reason")
-    if isinstance(raw_reason, str) and raw_reason.strip():
+    if raw_reason is not None:
+        if not isinstance(raw_reason, str) or not raw_reason.strip():
+            raise ContractValidationError([f"event reason must be a non-empty string, got {raw_reason!r}"])
         primary_reason = raw_reason.strip()
         if primary_reason not in reasons_list:
             reasons_list.insert(0, primary_reason)
     elif reasons_list:
         primary_reason = reasons_list[0]
-    else:
+    elif default_reason is not None:
         primary_reason = _require_nonempty_str(default_reason, "default_reason")
         reasons_list = [primary_reason]
+    else:
+        raise ContractValidationError(["event missing valid reason or reasons"])
 
-    # Resolve t_event (prefer #387 t_peak if t_event missing).
+    # Resolve t_event (prefer explicit t_event, then #387 t_peak, then t_start).
     if "t_event" in event and event["t_event"] is not None:
         t_event = _coerce_finite_float(event["t_event"], "t_event")
     elif "t_peak" in event and event["t_peak"] is not None:
@@ -147,17 +173,48 @@ def adapt_flagger_event_387_to_388(
     else:
         raise ContractValidationError(["event missing timestamp: expected t_event, t_peak, or t_start"])
 
-    # Resolve frame_index (prefer #387 frame_start_idx if frame_index missing).
+    # Resolve frame_index.
+    # If already adapted (explicit frame_index), preserve idempotently unless caller passes
+    # an explicit context_frame_start_idx override.
+    clip_frame_index: int | None = None
     if "frame_index" in event and event["frame_index"] is not None:
-        frame_index = _coerce_nonneg_int(event["frame_index"], "frame_index")
-    elif "frame_start_idx" in event and event["frame_start_idx"] is not None:
-        frame_index = _coerce_nonneg_int(event["frame_start_idx"], "frame_start_idx")
-    elif "frame_idx" in event and event["frame_idx"] is not None:
-        frame_index = _coerce_nonneg_int(event["frame_idx"], "frame_idx")
+        raw_frame = _coerce_nonneg_int(event["frame_index"], "frame_index")
+        if context_frame_start_idx is not None:
+            ctx_start = _coerce_nonneg_int(context_frame_start_idx, "context_frame_start_idx")
+            if raw_frame < ctx_start:
+                raise ContractValidationError(
+                    [f"frame_index {raw_frame} < context_frame_start_idx {ctx_start}"]
+                )
+            clip_frame_index = raw_frame
+            frame_index = raw_frame - ctx_start
+        else:
+            frame_index = raw_frame
+            if "clip_frame_index" in event and event["clip_frame_index"] is not None:
+                clip_frame_index = _coerce_nonneg_int(event["clip_frame_index"], "clip_frame_index")
     else:
-        raise ContractValidationError(
-            ["event missing frame index: expected frame_index, frame_start_idx, or frame_idx"]
+        if "frame_start_idx" in event and event["frame_start_idx"] is not None:
+            raw_frame = _coerce_nonneg_int(event["frame_start_idx"], "frame_start_idx")
+        elif "frame_idx" in event and event["frame_idx"] is not None:
+            raw_frame = _coerce_nonneg_int(event["frame_idx"], "frame_idx")
+        else:
+            raise ContractValidationError(
+                ["event missing frame index: expected frame_index, frame_start_idx, or frame_idx"]
+            )
+        ctx_raw = (
+            context_frame_start_idx
+            if context_frame_start_idx is not None
+            else event.get("context_frame_start_idx")
         )
+        if ctx_raw is not None:
+            ctx_start = _coerce_nonneg_int(ctx_raw, "context_frame_start_idx")
+            if raw_frame < ctx_start:
+                raise ContractValidationError(
+                    [f"frame_start_idx {raw_frame} < context_frame_start_idx {ctx_start}"]
+                )
+            clip_frame_index = raw_frame
+            frame_index = raw_frame - ctx_start
+        else:
+            frame_index = raw_frame
 
     ev_id = namespace_event_id(
         cid,
@@ -173,6 +230,8 @@ def adapt_flagger_event_387_to_388(
     out["reasons"] = reasons_list
     out["t_event"] = t_event
     out["frame_index"] = frame_index
+    if clip_frame_index is not None:
+        out["clip_frame_index"] = clip_frame_index
     return out
 
 
@@ -180,40 +239,53 @@ def adapt_flagger_events_batch(
     events: Sequence[Mapping[str, Any]],
     *,
     clip_id: str,
-    default_reason: str = "unknown",
+    context_frame_start_idx: int | None = None,
+    default_reason: str | None = None,
     preserve_extra: bool = True,
 ) -> list[dict[str, Any]]:
     """Adapt a sequence of PR #387 events and guarantee unique clip-namespaced event IDs."""
-    adapted: list[dict[str, Any]] = []
-    seen_ids: dict[str, int] = {}
-    for ev in events:
-        row = adapt_flagger_event_387_to_388(
+    adapted: list[dict[str, Any]] = [
+        adapt_flagger_event_387_to_388(
             ev,
             clip_id=clip_id,
+            context_frame_start_idx=context_frame_start_idx,
             default_reason=default_reason,
             preserve_extra=preserve_extra,
         )
+        for ev in events
+    ]
+    reserved_ids: set[str] = {row["event_id"] for row in adapted}
+    used_ids: set[str] = set()
+    for row in adapted:
         base_id = row["event_id"]
-        count = seen_ids.get(base_id, 0)
-        if count > 0:
-            row["event_id"] = f"{base_id}#{count}"
-        seen_ids[base_id] = count + 1
-        adapted.append(row)
+        if base_id not in used_ids:
+            used_ids.add(base_id)
+            continue
+        k = 1
+        while f"{base_id}#{k}" in used_ids or f"{base_id}#{k}" in reserved_ids:
+            k += 1
+        new_id = f"{base_id}#{k}"
+        row["event_id"] = new_id
+        used_ids.add(new_id)
     return adapted
 
 
-def extract_lane_gt(state_row: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Extract ``lane_gt`` from either top-level ``lane_gt`` or nested ``tech.lane_gt``."""
+def extract_lane_gt(state_row: Mapping[str, Any]) -> dict[str, Any] | list[Any] | None:
+    """Extract ``lane_gt`` (dict or list/tuple of slot offsets) from top-level or nested ``tech.lane_gt``."""
     if not isinstance(state_row, Mapping):
         raise ContractValidationError([f"state_row must be a mapping, got {type(state_row).__name__}"])
     top = state_row.get("lane_gt")
     if isinstance(top, Mapping):
         return copy.deepcopy(dict(top))
+    if isinstance(top, (list, tuple)):
+        return copy.deepcopy(list(top))
     tech = state_row.get("tech")
     if isinstance(tech, Mapping):
         nested = tech.get("lane_gt")
         if isinstance(nested, Mapping):
             return copy.deepcopy(dict(nested))
+        if isinstance(nested, (list, tuple)):
+            return copy.deepcopy(list(nested))
     return None
 
 
@@ -222,7 +294,7 @@ def adapt_state_row_387_to_388(
     *,
     clip_id: str | None = None,
 ) -> dict[str, Any]:
-    """Normalize a PR #387 state row so ``lane_gt``, ``frame_index``, and ``ts_s`` are top-level."""
+    """Normalize a PR #387 state row so ``lane_gt``, ``lane_gt_valid``, ``frame_index``, and ``ts_s`` are top-level."""
     if not isinstance(state_row, Mapping):
         raise ContractValidationError([f"state_row must be a mapping, got {type(state_row).__name__}"])
     out: dict[str, Any] = copy.deepcopy(dict(state_row))
@@ -231,8 +303,16 @@ def adapt_state_row_387_to_388(
     if lane_gt is not None:
         out["lane_gt"] = lane_gt
 
+    tech = state_row.get("tech")
+    if (
+        ("lane_gt_valid" not in out or out["lane_gt_valid"] is None)
+        and isinstance(tech, Mapping)
+        and tech.get("lane_gt_valid") is not None
+    ):
+        out["lane_gt_valid"] = copy.deepcopy(tech["lane_gt_valid"])
+
     if "frame_index" not in out or out["frame_index"] is None:
-        for alt in ("frame_idx", "frame_start_idx"):
+        for alt in ("frame_idx", "frame_start_idx", "i"):
             if alt in out and out[alt] is not None:
                 out["frame_index"] = _coerce_nonneg_int(out[alt], alt)
                 break
@@ -292,10 +372,18 @@ def strip_plan_mask_tail(
     NaN/Inf or zero-padded values in masked-OUT positions. Also splits non-contiguous
     valid runs so overlays never connect across invalid gaps.
     """
-    arr = np.asarray(plan, dtype=np.float64)
+    thresh = _coerce_finite_float(mask_threshold, "mask_threshold")
+    try:
+        arr = np.asarray(plan, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ContractValidationError([f"plan could not be converted to float64 array: {exc}"]) from exc
     if arr.ndim != 2:
         raise ContractValidationError([f"plan must be 2D (T, D), got shape {arr.shape}"])
-    mask_raw = np.asarray(plan_mask)
+
+    try:
+        mask_raw = np.asarray(plan_mask)
+    except (TypeError, ValueError) as exc:
+        raise ContractValidationError([f"plan_mask could not be converted to array: {exc}"]) from exc
     if mask_raw.ndim != 1 or mask_raw.shape[0] != arr.shape[0]:
         raise ContractValidationError(
             [f"plan_mask must be 1D of length {arr.shape[0]}, got shape {mask_raw.shape}"]
@@ -304,10 +392,13 @@ def strip_plan_mask_tail(
     if mask_raw.dtype == np.bool_:
         valid_mask = mask_raw.copy()
     else:
-        mf = mask_raw.astype(np.float64, copy=False)
+        try:
+            mf = mask_raw.astype(np.float64, copy=False)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ContractValidationError([f"plan_mask must be boolean or numeric: {exc}"]) from exc
         if not np.all(np.isfinite(mf)):
             raise ContractValidationError(["plan_mask contains non-finite values"])
-        valid_mask = mf >= float(mask_threshold)
+        valid_mask = mf >= thresh
 
     t_total = int(arr.shape[0])
     valid_idx = np.flatnonzero(valid_mask).astype(np.int64)
@@ -353,7 +444,11 @@ def compute_masked_plan_error(
     *,
     mask_threshold: float = 0.5,
 ) -> MaskedPlanError:
-    """Compute ADE, FDE, and max L2 error strictly on valid ``plan_mask`` waypoints."""
+    """Compute ADE, FDE, and max L2 error strictly on valid ``plan_mask`` waypoints.
+
+    Returns NaN metrics (with ``valid_steps=0``) when no waypoints are valid so an
+    all-masked sample can never masquerade as a 0.0 m perfect prediction.
+    """
     pred_s = strip_plan_mask_tail(pred_plan, plan_mask, mask_threshold=mask_threshold)
     gt_s = strip_plan_mask_tail(gt_plan, plan_mask, mask_threshold=mask_threshold)
     if pred_s.waypoints.shape != gt_s.waypoints.shape:
@@ -361,7 +456,7 @@ def compute_masked_plan_error(
             [f"pred_plan shape {pred_s.waypoints.shape} != gt_plan shape {gt_s.waypoints.shape}"]
         )
     if pred_s.valid_steps == 0:
-        return MaskedPlanError(valid_steps=0, ade=0.0, fde=0.0, max_err=0.0)
+        return MaskedPlanError(valid_steps=0, ade=math.nan, fde=math.nan, max_err=math.nan)
 
     diffs = pred_s.waypoints - gt_s.waypoints
     dists = np.linalg.norm(diffs, axis=1)
@@ -387,10 +482,25 @@ def validate_ages(
 ) -> ValidationResult:
     """Validate temporal memory ``ages`` (finite, non-negative, bounded <= ``max_age_s``)."""
     issues: list[str] = []
+    max_age_val: float | None = None
+    if isinstance(max_age_s, (bool, np.bool_)):
+        issues.append(f"max_age_s must be a finite non-negative float, got {max_age_s!r}")
+    else:
+        try:
+            mf = float(max_age_s)
+        except (TypeError, ValueError, OverflowError):
+            issues.append(f"max_age_s must be a finite non-negative float, got {max_age_s!r}")
+        else:
+            if not math.isfinite(mf) or mf < 0.0:
+                issues.append(f"max_age_s must be finite and >= 0, got {max_age_s!r}")
+            else:
+                max_age_val = mf
+
     try:
         arr = np.asarray(ages, dtype=np.float64)
-    except (TypeError, ValueError):
-        return ValidationResult(False, ("ages could not be converted to float64 array",), {})
+    except (TypeError, ValueError, OverflowError):
+        issues.append("ages could not be converted to float64 array")
+        return ValidationResult(False, tuple(issues), {})
 
     if arr.ndim not in (1, 2):
         issues.append(f"ages must be 1D or 2D, got ndim={arr.ndim} shape={arr.shape}")
@@ -403,14 +513,18 @@ def validate_ages(
     elif arr.size > 0:
         if float(np.min(arr)) < 0.0:
             issues.append(f"ages contains negative value min={float(np.min(arr)):.4g}")
-        if float(np.max(arr)) > float(max_age_s):
+        if max_age_val is not None and float(np.max(arr)) > max_age_val:
             issues.append(f"ages exceeds max_age_s={max_age_s}: max={float(np.max(arr)):.4g}")
-        if require_monotonic_nondecreasing and arr.shape[-1] >= 2:
+        if require_monotonic_nondecreasing and arr.ndim >= 1 and arr.shape[-1] >= 2:
             diffs = np.diff(arr, axis=-1)
             if np.any(diffs < -1e-9):
                 issues.append("ages is not monotonically non-decreasing along last axis")
 
-    norm = {"shape": tuple(arr.shape), "min": float(np.min(arr)) if (arr.size > 0 and np.all(np.isfinite(arr))) else None, "max": float(np.max(arr)) if (arr.size > 0 and np.all(np.isfinite(arr))) else None}
+    norm = {
+        "shape": tuple(arr.shape),
+        "min": float(np.min(arr)) if (arr.size > 0 and np.all(np.isfinite(arr))) else None,
+        "max": float(np.max(arr)) if (arr.size > 0 and np.all(np.isfinite(arr))) else None,
+    }
     return ValidationResult(len(issues) == 0, tuple(issues), norm)
 
 
@@ -422,10 +536,25 @@ def validate_cond(
 ) -> ValidationResult:
     """Validate conditioning tensor ``cond`` (1D or 2D finite, expected dim, bounded magnitude)."""
     issues: list[str] = []
+    max_abs_val: float | None = None
+    if isinstance(max_abs, (bool, np.bool_)):
+        issues.append(f"max_abs must be a finite non-negative float, got {max_abs!r}")
+    else:
+        try:
+            mf = float(max_abs)
+        except (TypeError, ValueError, OverflowError):
+            issues.append(f"max_abs must be a finite non-negative float, got {max_abs!r}")
+        else:
+            if not math.isfinite(mf) or mf < 0.0:
+                issues.append(f"max_abs must be finite and >= 0, got {max_abs!r}")
+            else:
+                max_abs_val = mf
+
     try:
         arr = np.asarray(cond, dtype=np.float64)
-    except (TypeError, ValueError):
-        return ValidationResult(False, ("cond could not be converted to float64 array",), {})
+    except (TypeError, ValueError, OverflowError):
+        issues.append("cond could not be converted to float64 array")
+        return ValidationResult(False, tuple(issues), {})
 
     if arr.ndim not in (1, 2):
         issues.append(f"cond must be 1D or 2D, got ndim={arr.ndim} shape={arr.shape}")
@@ -437,7 +566,7 @@ def validate_cond(
         issues.append("cond contains NaN or Inf")
     elif arr.size > 0:
         peak = float(np.max(np.abs(arr)))
-        if peak > float(max_abs):
+        if max_abs_val is not None and peak > max_abs_val:
             issues.append(f"cond max abs {peak:.4g} exceeds max_abs={max_abs}")
 
     norm = {"shape": tuple(arr.shape)}
@@ -458,53 +587,84 @@ def validate_causal_gru_metadata(
     # Strict causality check: bidirectional / non-causal GRU leaks future frames!
     if meta.get("causal") is not True:
         issues.append(f"causal-GRU metadata requires causal=True, got {meta.get('causal')!r}")
-    if meta.get("bidirectional") is True:
-        issues.append("causal-GRU metadata forbids bidirectional=True")
+    bidir = meta.get("bidirectional")
+    if bidir is not None:
+        if not isinstance(bidir, (bool, np.bool_)):
+            issues.append(f"causal-GRU metadata bidirectional must be False (bool), got {bidir!r}")
+        elif bool(bidir):
+            issues.append("causal-GRU metadata forbids bidirectional=True")
 
-    hidden_dim = meta.get("hidden_dim")
-    if isinstance(hidden_dim, bool) or not isinstance(hidden_dim, int) or hidden_dim < 1:
-        issues.append(f"hidden_dim must be a positive int, got {hidden_dim!r}")
+    raw_hd = meta.get("hidden_dim")
+    hidden_dim: int | None = None
+    if not _is_strict_int(raw_hd) or int(raw_hd) < 1:
+        issues.append(f"hidden_dim must be a positive int, got {raw_hd!r}")
+    else:
+        hidden_dim = int(raw_hd)
 
-    num_layers = meta.get("num_layers", 1)
-    if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 1:
-        issues.append(f"num_layers must be a positive int, got {num_layers!r}")
+    raw_nl = meta.get("num_layers", 1)
+    num_layers: int | None = None
+    if not _is_strict_int(raw_nl) or int(raw_nl) < 1:
+        issues.append(f"num_layers must be a positive int, got {raw_nl!r}")
+    else:
+        num_layers = int(raw_nl)
 
-    seq_len = meta.get("seq_len", 1)
-    if isinstance(seq_len, bool) or not isinstance(seq_len, int) or seq_len < 1:
-        issues.append(f"seq_len must be a positive int, got {seq_len!r}")
+    raw_sl = meta.get("seq_len", 1)
+    seq_len: int | None = None
+    if not _is_strict_int(raw_sl) or int(raw_sl) < 1:
+        issues.append(f"seq_len must be a positive int, got {raw_sl!r}")
+    else:
+        seq_len = int(raw_sl)
 
-    step_index = meta.get("step_index")
-    if step_index is not None:
-        if isinstance(step_index, bool) or not isinstance(step_index, int) or step_index < 0:
-            issues.append(f"step_index must be a non-negative int, got {step_index!r}")
+    raw_si = meta.get("step_index")
+    step_index: int | None = None
+    if raw_si is not None:
+        if not _is_strict_int(raw_si) or int(raw_si) < 0:
+            issues.append(f"step_index must be a non-negative int, got {raw_si!r}")
+        else:
+            step_index = int(raw_si)
+            if seq_len is not None and step_index >= seq_len:
+                issues.append(f"step_index {step_index} must be < seq_len {seq_len}")
 
     batch_size: int | None = None
     if hidden_state is not None:
-        hs = np.asarray(hidden_state, dtype=np.float64)
-        if hs.ndim != 3:
-            issues.append(f"hidden_state must be 3D (num_layers, batch, hidden_dim), got shape {hs.shape}")
-        else:
-            batch_size = int(hs.shape[1])
-            if isinstance(num_layers, int) and not isinstance(num_layers, bool) and hs.shape[0] != num_layers:
-                issues.append(f"hidden_state layers {hs.shape[0]} != num_layers {num_layers}")
-            if isinstance(hidden_dim, int) and not isinstance(hidden_dim, bool) and hs.shape[2] != hidden_dim:
-                issues.append(f"hidden_state dim {hs.shape[2]} != hidden_dim {hidden_dim}")
-        if hs.size > 0 and not np.all(np.isfinite(hs)):
-            issues.append("hidden_state contains NaN or Inf")
+        try:
+            hs = np.asarray(hidden_state, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            issues.append("hidden_state could not be converted to float64 array")
+            hs = None
+        if hs is not None:
+            if hs.ndim != 3:
+                issues.append(f"hidden_state must be 3D (num_layers, batch, hidden_dim), got shape {hs.shape}")
+            else:
+                batch_size = int(hs.shape[1])
+                if num_layers is not None and hs.shape[0] != num_layers:
+                    issues.append(f"hidden_state layers {hs.shape[0]} != num_layers {num_layers}")
+                if hidden_dim is not None and hs.shape[2] != hidden_dim:
+                    issues.append(f"hidden_state dim {hs.shape[2]} != hidden_dim {hidden_dim}")
+            if hs.size > 0 and not np.all(np.isfinite(hs)):
+                issues.append("hidden_state contains NaN or Inf")
 
     if reset_mask is not None:
-        rm = np.asarray(reset_mask)
-        if rm.ndim not in (1, 2):
-            issues.append(f"reset_mask must be 1D (batch,) or 2D (batch, seq_len), got shape {rm.shape}")
-        else:
-            if batch_size is not None and rm.shape[0] != batch_size:
-                issues.append(f"reset_mask batch {rm.shape[0]} != hidden_state batch {batch_size}")
-            if rm.ndim == 2 and isinstance(seq_len, int) and not isinstance(seq_len, bool) and rm.shape[1] != seq_len:
-                issues.append(f"reset_mask seq_len {rm.shape[1]} != meta seq_len {seq_len}")
-        if rm.dtype != np.bool_:
-            rm_f = rm.astype(np.float64, copy=False)
-            if not np.all(np.isfinite(rm_f)) or not np.all((rm_f == 0.0) | (rm_f == 1.0)):
-                issues.append("reset_mask must contain only boolean or 0/1 values")
+        try:
+            rm = np.asarray(reset_mask)
+        except (TypeError, ValueError):
+            issues.append("reset_mask could not be converted to array")
+            rm = None
+        if rm is not None:
+            if rm.ndim not in (1, 2):
+                issues.append(f"reset_mask must be 1D (batch,) or 2D (batch, seq_len), got shape {rm.shape}")
+            else:
+                if batch_size is not None and rm.shape[0] != batch_size:
+                    issues.append(f"reset_mask batch {rm.shape[0]} != hidden_state batch {batch_size}")
+                if rm.ndim == 2 and seq_len is not None and rm.shape[1] != seq_len:
+                    issues.append(f"reset_mask seq_len {rm.shape[1]} != meta seq_len {seq_len}")
+            if rm.dtype != np.bool_:
+                if rm.dtype.kind not in ("i", "u", "f"):
+                    issues.append("reset_mask must contain only boolean or numeric 0/1 values")
+                else:
+                    rm_f = rm.astype(np.float64, copy=False)
+                    if not np.all(np.isfinite(rm_f)) or not np.all((rm_f == 0.0) | (rm_f == 1.0)):
+                        issues.append("reset_mask must contain only boolean or 0/1 values")
 
     norm = {
         "causal": True if meta.get("causal") is True else False,

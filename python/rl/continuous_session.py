@@ -425,6 +425,7 @@ class ContinuousSessionRecorder:
         self._gaps: list[TimestampGap] = []
         self._spans: list[ActionSpan] = []
         self._total_frames: int = 0
+        self._next_frame_index: int = 0
         self._last_ts_s: float | None = None
         self._recovered_corrupt_lines: int = 0
 
@@ -511,10 +512,14 @@ class ContinuousSessionRecorder:
         prev_frame_idx = -1
         dropped_total = 0
 
-        for cid, path in numbered_chunks:
+        for idx_pos, (cid, path) in enumerate(numbered_chunks):
             rows, dropped = _recover_jsonl_file(path, validator=FrameRecord.from_dict)
             dropped_total += dropped
             if not rows:
+                if idx_pos < len(numbered_chunks) - 1:
+                    raise ValueError(
+                        f"middle chunk {path.name} has zero valid frames while later chunks exist"
+                    )
                 continue
             first_f = FrameRecord.from_dict(rows[0])
             last_f = FrameRecord.from_dict(rows[-1])
@@ -554,6 +559,7 @@ class ContinuousSessionRecorder:
         self._gaps = rebuilt_gaps
         self._spans = [ActionSpan.from_dict(r) for r in span_rows]
         self._total_frames = total_frames
+        self._next_frame_index = max(total_frames, prev_frame_idx + 1)
         self._last_ts_s = prev_ts
         self._recovered_corrupt_lines = dropped_total
         self._write_manifest()
@@ -633,7 +639,8 @@ class ContinuousSessionRecorder:
                 f"non-monotonic timestamp: ts_s={t} <= prev_ts_s={self._last_ts_s}"
             )
 
-        frame_idx = self._total_frames
+        frame_idx = self._next_frame_index
+        self._next_frame_index += 1
         if self._last_ts_s is not None:
             dt = t - self._last_ts_s
             if dt > self._config.max_gap_s:
@@ -738,7 +745,12 @@ class ContinuousSessionRecorder:
                         obj = json.loads(stripped.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         continue
-                    fr = FrameRecord.from_dict(obj)
+                    if not isinstance(obj, dict):
+                        continue
+                    try:
+                        fr = FrameRecord.from_dict(obj)
+                    except (KeyError, ValueError, TypeError):
+                        continue
                     if window_start_s <= fr.ts_s <= window_end_s:
                         frames.append(fr)
                         chunk_hit = True

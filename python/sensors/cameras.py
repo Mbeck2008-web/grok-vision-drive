@@ -275,7 +275,7 @@ def yaw_pitch_to_dir_up(yaw_deg: float, pitch_deg: float) -> tuple[tuple[float, 
 def _as_float(v: Any) -> float | None:
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: int too large for float
         return None
     if f != f or f in (float("inf"), float("-inf")):
         return None
@@ -400,7 +400,7 @@ def invert_update_priority(p: float) -> float:
 def _positive_div(v: Any, default: int) -> int:
     try:
         n = int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: inf
         return int(default)
     return n if n >= 1 else int(default)
 
@@ -408,7 +408,7 @@ def _positive_div(v: Any, default: int) -> int:
 def _nonneg_int(v: Any, default: int) -> int:
     try:
         n = int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: inf
         return int(default)
     return n if n >= 0 else int(default)
 

@@ -475,6 +475,20 @@ def test_launch_nonfinite_dt_keeps_window():
         assert c.throttle <= LG.LAUNCH_THROTTLE
 
 
+def test_launch_repeated_nonfinite_dt_never_ages_window():
+    # G17: sustained bad dt must not age the launch window (a 1.0 fallback would lift the cap after 6 ticks)
+    for bad in (NAN, INF, NINF, HUGE, -HUGE):
+        g = LG.LaunchGuard()
+        for i in range(10):
+            c, _ = _lg_tick(g, dt_s=bad)
+            assert g.age_s == 0.0, (bad, i, g.age_s)
+            assert c.throttle <= LG.LAUNCH_THROTTLE, (bad, i, c)
+        # real time still ages the window normally afterwards
+        for _ in range(70):
+            c, _ = _lg_tick(g, dt_s=0.1)
+        assert g.age_s > LG.LAUNCH_S
+
+
 def test_launch_negative_or_zero_dt_does_not_advance_age():
     g = LG.LaunchGuard()
     for dt in (0.1, 0.0, -0.5, -0.0, None):
@@ -682,6 +696,17 @@ def test_e2e_stub_single_nan_output_refused():
         p3.backend = "onnx"
         it = p3.forward(np.zeros((90, 160, 3), np.uint8), None, speed_mps=5.0)
         assert not it.ok and it.reason == "nonfinite_output", (out, it)
+
+
+def test_e2e_bigint_inputs_refuse():
+    # E03: bigint speed / steer_deg overflow float(); must refuse, not raise
+    p = _policy()
+    img = np.zeros((90, 160, 3), np.uint8)
+    for kw in (dict(speed_mps=HUGE), dict(speed_mps=-HUGE),
+               dict(speed_mps=5.0, steer_deg=HUGE), dict(speed_mps=5.0, steer_deg=-HUGE)):
+        it = p.forward(img, img, **kw)
+        assert not it.ok and it.reason == "ego_unknown", (kw, it)
+        assert (it.steer, it.throttle, it.brake) == (0.0, 0.0, 0.0), (kw, it)
 
 
 def test_e2e_nonfinite_model_output_refused():

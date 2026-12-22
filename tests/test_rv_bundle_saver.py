@@ -1741,6 +1741,43 @@ def test_r4_failed_fresh_save_removes_new_dir() -> None:
         assert pre.is_dir() and _dir_listing(pre) == []
 
 
+def test_r5_restore_keyboard_interrupt_preserves_backup() -> None:
+    # Manifest commit fails, then the rollback restore is interrupted by KeyboardInterrupt.
+    b_a, b_b = _r4_pair()
+    real_replace = os.replace
+    real_atomic = _rbs._atomic_write_bytes
+
+    def interrupt_restore(src, dst, *args, **kwargs):
+        if ".bak." in Path(src).name:
+            raise KeyboardInterrupt()
+        return real_replace(src, dst, *args, **kwargs)
+
+    def fail_manifest(*args, **kwargs):
+        raise OSError("injected manifest commit failure")
+
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "spot"
+        save_rv_bundle(b_a, bdir)
+        old_payload = (bdir / "payload.npz").read_bytes()
+        os.replace = interrupt_restore
+        _rbs._atomic_write_bytes = fail_manifest
+        try:
+            raised = False
+            try:
+                save_rv_bundle(b_b, bdir, overwrite=True)
+            except KeyboardInterrupt:
+                raised = True
+        finally:
+            os.replace = real_replace
+            _rbs._atomic_write_bytes = real_atomic
+        assert raised, "KeyboardInterrupt during restore must propagate"
+        backups = sorted(p for p in bdir.iterdir() if ".bak." in p.name)
+        assert len(backups) == 1, f"backup of old payload must be preserved: {_dir_listing(bdir)}"
+        assert backups[0].read_bytes() == old_payload, "backup must hold the original payload bytes"
+        leftovers = [p.name for p in bdir.iterdir() if p.name.startswith(".")]
+        assert leftovers == [], f"temp files must be cleaned: {leftovers}"
+
+
 def main() -> int:
     tests = [
         test_lossless_round_trip_compressed_and_uncompressed,
@@ -1768,6 +1805,7 @@ def main() -> int:
         test_r4_dangling_symlink_payload_rollback,
         test_r4_keyboard_interrupt_rolls_back_overwrite,
         test_r4_failed_fresh_save_removes_new_dir,
+        test_r5_restore_keyboard_interrupt_preserves_backup,
     ]
     for fn in tests:
         fn()

@@ -835,10 +835,16 @@ def save_rv_bundle(
             if backup_npz_path is not None:
                 try:
                     os.replace(backup_npz_path, npz_path)
-                except OSError as restore_exc:
+                except BaseException as restore_exc:
                     # Keep the backup: it is the only remaining copy of the old payload.
+                    # Applies to ANY restore failure (OSError, KeyboardInterrupt, ...).
                     kept_backup = backup_npz_path
                     backup_npz_path = None
+                    if not isinstance(restore_exc, OSError):
+                        restore_exc.add_note(
+                            f"previous payload.npz preserved at backup {kept_backup}"
+                        )
+                        raise
                     raise BundleIntegrityError(
                         f"manifest commit failed and restoring the previous payload.npz failed "
                         f"({restore_exc}); the previous payload is preserved at {kept_backup}"

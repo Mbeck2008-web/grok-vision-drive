@@ -556,6 +556,50 @@ def check_live_runtime_refuses_big_boy_ckpt_and_cli() -> None:
         assert pinned_seen == ["small"], f"expected pinned=['small'], got {pinned_seen!r}"
 
 
+def check_run_vision_pins_requested_preset_into_scene_ckpt_runtime() -> None:
+    """run_vision passes the planned preset (not always "small") to SceneCkptRuntime.
+
+    Kills mutant R27 (``pinned = "small"`` always), which would refuse a matching
+    tiny/xl checkpoint as PresetMismatch.
+    """
+    import json
+    from unittest import mock
+    import python.run_vision as run_vision
+    import python.train.model_size as model_size_mod
+    import python.train.scene_ckpt_runtime as scr_mod
+
+    # Mocked GTX 1080 Ti 11 GB: BeamNG reserve 6.0 GB, vision cap 4.0 GB, so xl (3.8 GB) fits.
+    facts = GpuFacts(name="NVIDIA GeForce GTX 1080 Ti", vram_gb=11.0, capability=(6, 1))
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt = Path(tmp) / "pin_probe.npz"
+        np.savez(ckpt, meta=np.array(json.dumps({
+            "format": "gvd-epoch-ckpt-1", "arch": "pin-probe", "cams": ["main"], "weight_names": [],
+        })))
+        for model_size, expected in (("tiny", "tiny"), ("xl", "xl"), ("small", "small"), (None, "small")):
+            seen: list[object] = []
+
+            def _capture_pin(_path, requested_preset=None, _seen=seen):
+                _seen.append(requested_preset)
+                raise ValueError("stop_after_pin_check")
+
+            argv = ["run_vision.py", "--scene-ckpt", str(ckpt)]
+            if model_size is not None:
+                argv += ["--model-size", model_size]
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch.object(model_size_mod, "detect_gpu", return_value=facts),
+                mock.patch.object(scr_mod, "SceneCkptRuntime", side_effect=_capture_pin),
+            ):
+                try:
+                    run_vision.main()
+                    raise AssertionError(f"--model-size {model_size}: expected SystemExit after pin probe")
+                except SystemExit as exc:
+                    assert exc.code == 2, f"--model-size {model_size}: expected rc=2, got {exc.code!r}"
+            assert seen == [expected], (
+                f"--model-size {model_size}: SceneCkptRuntime got requested_preset={seen!r}, want [{expected!r}]"
+            )
+
+
 def main() -> int:
     checks = [
         check_meta_param_ladder_and_fp32_math,
@@ -567,6 +611,7 @@ def main() -> int:
         check_big_boy_live_guard_and_step_down,
         check_model_size_vram_cap_and_input_guards,
         check_live_runtime_refuses_big_boy_ckpt_and_cli,
+        check_run_vision_pins_requested_preset_into_scene_ckpt_runtime,
     ]
     for fn in checks:
         fn()

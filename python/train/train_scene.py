@@ -4990,7 +4990,7 @@ def main(argv: list[str] | None = None) -> None:
             for warning in size_plan.warnings:
                 print(f"[GVD] model-size warning: {warning}", flush=True)
         else:
-            print("[GVD] model-size small (default; today's net)", flush=True)
+            print("[GVD] model-size small (default)", flush=True)
         if str(getattr(args, "model_size", "small")) == "auto":
             from python.train.model_size import apply_runtime_knobs, detect_gpu
 

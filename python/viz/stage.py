@@ -1081,7 +1081,12 @@ def _draw_edge_piece(
     overlay = img.copy()
     cv2.fillPoly(overlay, [quad], KERB)
     w = (0.22 if solid else 0.14) * alpha
-    cv2.addWeighted(overlay, w, img, 1.0 - w, 0, img)
+    # Outside the quad ``overlay`` equals ``img`` and the blend is a no-op.
+    roi = _painted_roi(img, overlay, base + top)
+    if roi is None:
+        cv2.addWeighted(overlay, w, img, 1.0 - w, 0, img)
+    else:
+        cv2.addWeighted(overlay[roi], w, img[roi], 1.0 - w, 0, img[roi])
     _stroke_poly(
         img, top, _mix(KERB, (0.85 if solid else 0.62) * alpha, (22, 20, 18)), 2,
         dashed=not solid, dash=6, gap=5,
@@ -1359,6 +1364,37 @@ def _cut_ribbon(
     return out
 
 
+def _painted_roi(
+    img: np.ndarray, overlay: np.ndarray, pts: list[tuple[int, int]], margin: int = 1,
+) -> tuple[slice, slice] | None:
+    """Box (rows, cols) holding every ``overlay`` pixel a fill of ``pts`` can touch.
+
+    ``fillPoly`` never paints outside the vertex bounding box; ``margin`` is a 1 px safety ring. Returns None
+    when the arrays are not plain uint8 HxWx3 (caller keeps the full-frame
+    path, which is also correct for those).
+    """
+    if (
+        img.dtype != np.uint8 or overlay.dtype != np.uint8
+        or img.ndim != 3 or overlay.ndim != 3 or img.shape[2] != 3 or overlay.shape != img.shape
+    ):
+        return None
+    h, w = img.shape[:2]
+    # Same int32 cast the drawing calls apply to these points.
+    arr = np.asarray(pts, dtype=np.int32).reshape(-1, 2)
+    xs, ys = arr[:, 0], arr[:, 1]
+    if xs.size == 0:
+        return None
+    x0 = max(0, min(xs) - margin)
+    y0 = max(0, min(ys) - margin)
+    x1 = min(w, max(xs) + margin + 1)
+    y1 = min(h, max(ys) + margin + 1)
+    if x1 <= x0 or y1 <= y0:
+        # Nothing of the shape lands in the frame: keep the full-frame path
+        # (an empty ROI would make cv2 raise where the original did not).
+        return None
+    return (slice(y0, y1), slice(x0, x1))
+
+
 def _draw_filled_corridor(
     img: np.ndarray,
     path: list[dict],
@@ -1431,12 +1467,21 @@ def _draw_filled_corridor(
         painted = True
         a_use = max(a_use, min(0.62, a))
     if painted and a_use > 0.0:
-        blended = img.copy()
-        cv2.addWeighted(overlay, a_use, img, 1.0 - a_use, 0, blended)
-        # Overlay is otherwise black; only replace painted pixels so the
-        # rest of the frame is not faded toward zero.
-        painted_px = np.any(overlay != 0, axis=2)
-        img[painted_px] = blended[painted_px]
+        roi = _painted_roi(img, overlay, left + right)
+        if roi is None:
+            blended = img.copy()
+            cv2.addWeighted(overlay, a_use, img, 1.0 - a_use, 0, blended)
+            # Overlay is otherwise black; only replace painted pixels so the
+            # rest of the frame is not faded toward zero.
+            painted_px = np.any(overlay != 0, axis=2)
+            img[painted_px] = blended[painted_px]
+        else:
+            # Same per-pixel math on the box that holds every filled quad.
+            base, ov = img[roi], overlay[roi]
+            blended = base.copy()
+            cv2.addWeighted(ov, a_use, base, 1.0 - a_use, 0, blended)
+            painted_px = np.any(ov != 0, axis=2)
+            base[painted_px] = blended[painted_px]
 
     for i in range(nseg):
         edge = _mix(ICE_HI, 0.8 * alphas[i])
@@ -1481,12 +1526,27 @@ def _draw_underglow(img: np.ndarray, engaged: bool, cam: Cam) -> None:
     if not engaged:
         return
     ex, ey = cam.project(0.0, 0.2, 0.02)
-    overlay = img.copy()
+    # Outside the largest disc every ``layer`` equals ``img``, so the blends
+    # leave those pixels as they were: work only inside the disc's box.
+    # An anti-aliased filled circle of radius r reaches at most r + 1 px.
+    roi = None
+    if img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 3:
+        h, w = img.shape[:2]
+        m = 42 + 2
+        x0, x1 = max(0, ex - m), min(w, ex + m + 1)
+        y0, y1 = max(0, ey + 2 - m), min(h, ey + 2 + m + 1)
+        if x1 > x0 and y1 > y0:
+            roi = (slice(y0, y1), slice(x0, x1))
+    if roi is None:
+        target, cx, cy = img, ex, ey + 2
+    else:
+        target, cx, cy = img[roi], ex - roi[1].start, ey + 2 - roi[0].start
+    overlay = target.copy()
     for r, a in ((42, 0.22), (26, 0.32), (14, 0.42)):
-        layer = img.copy()
-        cv2.circle(layer, (ex, ey + 2), r, ICE, -1, cv2.LINE_AA)
+        layer = target.copy()
+        cv2.circle(layer, (cx, cy), r, ICE, -1, cv2.LINE_AA)
         cv2.addWeighted(layer, a, overlay, 1 - a, 0, overlay)
-    img[:] = overlay
+    target[:] = overlay
 
 
 def _draw_box(

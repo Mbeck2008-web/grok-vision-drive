@@ -289,8 +289,12 @@ def stem_spec(channels: tuple[int, ...] | None = None) -> tuple[tuple[str, int, 
     rows: list[tuple[str, int, int]] = []
     cin = 3
     widths = STEM_CHANNELS if channels is None else tuple(int(width) for width in channels)
+    if not widths:
+        raise ValueError("stem_channels must not be empty")
     for cout in widths:
         width = int(cout)
+        if width <= 0:
+            raise ValueError(f"stem width {width} must be positive")
         if width % STEM_GROUPS != 0:
             raise ValueError(f"stem width {width} is not divisible by {STEM_GROUPS} groups")
         rows.append(("conv", cin, width))
@@ -2087,6 +2091,8 @@ if torch is not None:
                 self.pause_arch = arch + (f":cond={self.cond_dim}" if self.cond_dim else "")
             self.preset = str(preset or "small")
             self.gru_hidden = GRU_HIDDEN if gru_hidden is None else int(gru_hidden)
+            if self.gru_hidden <= 0:
+                raise ValueError(f"gru_hidden must be positive, got {self.gru_hidden}")
             self.stem = (
                 SharedStem(with_fc=not self.sector_tokens)
                 if stem_channels is None
@@ -2177,6 +2183,12 @@ if torch is not None:
             if self.preset not in ("", "small"):
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":preset={self.preset}"
+            else:
+                resolved_stem = STEM_CHANNELS if stem_channels is None else tuple(int(c) for c in stem_channels)
+                if resolved_stem != STEM_CHANNELS or self.gru_hidden != GRU_HIDDEN:
+                    arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                    stem_tag = "x".join(str(c) for c in resolved_stem)
+                    self.pause_arch = arch + f":stem={stem_tag}:gru={self.gru_hidden}"
             # Opt-in Laplace uncertainty scale heads (default OFF).
             self.laplace_uncert = bool(laplace_uncert)
             if self.laplace_uncert:
@@ -2931,9 +2943,10 @@ def export_scene_onnx(
     from python.train.cam_strip import gt_frame_props, metadata_dict, stamp_onnx_metadata
 
     used = tuple(getattr(net, "cams", ()) or ())
+    height = int(getattr(net, "canvas_h", CANVAS_H))
     width = int(getattr(net, "canvas_w", CANVAS_W))
     props = (
-        metadata_dict(used, heads, height=CANVAS_H, width=width, cam_age=bool(getattr(net, "cam_age", False)),
+        metadata_dict(used, heads, height=height, width=width, cam_age=bool(getattr(net, "cam_age", False)),
                       cond_dim=int(getattr(net, "cond_dim", 0) or 0))
         if used
         else {}

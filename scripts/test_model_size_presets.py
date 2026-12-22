@@ -323,6 +323,13 @@ def check_model_size_vram_cap_and_input_guards() -> None:
         assert p_bad.vision_budget_gb == 0.0 and p_bad.preset == "tiny", (
             f"expected 0.0/tiny for vram_gb={bad_vram}, got {p_bad.vision_budget_gb}/{p_bad.preset}"
         )
+        # M18 (R2 m1): an explicit vram_budget_gb must not override a non-finite facts.vram_gb.
+        for kw in ({"vram_budget_gb": 4.0}, {"vram_budget_gb": 3.0, "free_vram_gb": 6.0}):
+            p_bad_explicit = select_model("auto", bad_gpu, **kw)
+            assert p_bad_explicit.vision_budget_gb == 0.0 and p_bad_explicit.preset == "tiny", (
+                f"expected 0.0/tiny for vram_gb={bad_vram} with {kw}, "
+                f"got {p_bad_explicit.vision_budget_gb}/{p_bad_explicit.preset}"
+            )
 
     plan_nan_probe = select_model(
         "auto",

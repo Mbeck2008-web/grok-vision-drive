@@ -2096,6 +2096,9 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         )
         sem_classes_written = False
         ticks = TickLog(out / TICKS_FILE, 0.1)
+        from python.sensors import cam_rate_log
+
+        cam_rate_log.configure(out / "cam_rate.jsonl")  # attach / 30 s getters / 1 Hz repeat% rows; render_fps 'unmeasured'
         from python.data.strip_writer import STRIP_ORDER
         from python.debug.remote_status import CollectMeter, status_dir, write_collect_status
 
@@ -4599,6 +4602,10 @@ def _poll_cameras(
             reasons[str(cid)] = reason or "missing"
             continue
         frames[cid] = image
+        # Per-camera rate log (python/sensors/cam_rate_log.py): no-op unless main() configured it; never raises.
+        from python.sensors import cam_rate_log
+
+        cam_rate_log.observe(str(cid), cam, window.get("sig"))
         if got["gt_exc"] is not None:
             exc = got["gt_exc"]
             # Training-only GT never stops collection; colour frames still go out.

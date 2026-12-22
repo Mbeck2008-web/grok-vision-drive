@@ -406,6 +406,287 @@ def test_beamng_road_network_flags_and_junction_linking() -> None:
     print("PASS test_beamng_road_network_flags_and_junction_linking")
 
 
+
+
+def test_physical_junctions_and_gridmap_connectivity() -> None:
+    import gzip, json
+    from python.nav.pin_router import NavGraph, PinRouter, PinRouterConfig, PinRouterError
+
+    # 1. Exact coincident T-junction (d = 0) -> single component, 0 zero-length edges
+    t_exact = {
+        "road_network": {
+            "main": {"drivability": 1.0, "nodes": [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [100.0, 0.0, 0.0]]},
+            "side": {"drivability": 1.0, "nodes": [[50.0, 0.0, 0.0], [50.0, 40.0, 0.0]]},
+        }
+    }
+    gt = NavGraph.from_payload(t_exact, junction_radius_m=6.0)
+    assert len(gt.connected_components()) == 1
+    pt = PinRouter(gt, PinRouterConfig(weight_mode="length")).route((0.0, 0.0), (50.0, 40.0))
+    assert abs(pt.total_length_m - 90.0) < 1e-5
+
+    # 2. Exact coincident end-to-end roads (d = 0)
+    e2e = {
+        "road_network": {
+            "r1": {"drivability": 1.0, "nodes": [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0]]},
+            "r2": {"drivability": 1.0, "nodes": [[40.0, 0.0, 0.0], [80.0, 0.0, 0.0]]},
+        }
+    }
+    ge = NavGraph.from_payload(e2e, junction_radius_m=6.0)
+    assert len(ge.connected_components()) == 1
+    pe = PinRouter(ge, PinRouterConfig(weight_mode="length")).route((0.0, 0.0), (80.0, 0.0))
+    assert abs(pe.total_length_m - 80.0) < 1e-5
+
+    # 3. Mid-segment T-junction: side road ends 0.1m from middle of a 40m segment (20m from existing nodes!)
+    t_mid = {
+        "road_network": {
+            "main": {"drivability": 1.0, "nodes": [[0.0, 0.0, 0.0], [40.0, 0.0, 0.0]]},
+            "side": {"drivability": 1.0, "nodes": [[20.0, 0.1, 0.0], [20.0, 30.0, 0.0]]},
+        }
+    }
+    gm = NavGraph.from_payload(t_mid, junction_radius_m=6.0)
+    assert len(gm.connected_components()) == 1
+    pm = PinRouter(gm, PinRouterConfig(weight_mode="length")).route((0.0, 0.0), (20.0, 30.0))
+    assert abs(pm.total_length_m - 50.0) < 1e-3
+
+    # 4. Mid-span X-crossing at grade (z=0) connects; Z-separated overpass (z=6m) stays separate
+    x_grade = {
+        "road_network": {
+            "ew": {"drivability": 1.0, "nodes": [[0.0, 20.0, 0.0], [40.0, 20.0, 0.0]]},
+            "ns": {"drivability": 1.0, "nodes": [[20.0, 0.0, 0.0], [20.0, 40.0, 0.0]]},
+        }
+    }
+    gx = NavGraph.from_payload(x_grade, junction_radius_m=6.0)
+    assert len(gx.connected_components()) == 1
+    px = PinRouter(gx, PinRouterConfig(weight_mode="length")).route((0.0, 20.0), (20.0, 40.0))
+    assert abs(px.total_length_m - 40.0) < 1e-5
+
+    x_overpass = {
+        "road_network": {
+            "lower": {"drivability": 1.0, "nodes": [[0.0, 20.0, 0.0], [40.0, 20.0, 0.0]]},
+            "upper": {"drivability": 1.0, "nodes": [[20.0, 0.0, 6.0], [20.0, 40.0, 6.0]]},
+        }
+    }
+    go = NavGraph.from_payload(x_overpass, junction_radius_m=6.0)
+    assert len(go.connected_components()) == 2
+    _expect_error(
+        PinRouterError,
+        lambda: PinRouter(go, PinRouterConfig(weight_mode="length")).route((0.0, 20.0), (20.0, 40.0)),
+        "overpass Z separation",
+    )
+
+    # 5. Exact-radius boundary (d == 6.0 at junction_radius_m=6.0) must link (kills <= -> < mutant)
+    exact_rad = {
+        "road_network": {
+            "a": {"drivability": 1.0, "nodes": [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]]},
+            "b": {"drivability": 1.0, "nodes": [[26.0, 0.0, 0.0], [50.0, 0.0, 0.0]]},
+        }
+    }
+    gr = NavGraph.from_payload(exact_rad, junction_radius_m=6.0)
+    assert len(gr.connected_components()) == 1
+    pr = PinRouter(gr, PinRouterConfig(weight_mode="length")).route((0.0, 0.0), (50.0, 0.0))
+    assert abs(pr.total_length_m - 50.0) < 1e-5
+
+    # 6. Nearest target selection per road (kills nearest -> farthest mutant)
+    near_vs_far = {
+        "road_network": {
+            "main": {"drivability": 1.0, "nodes": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, -3.0, 0.0], [20.0, -3.0, 0.0]]},
+            "branch": {"drivability": 1.0, "nodes": [[10.0, 2.0, 0.0], [10.0, 30.0, 0.0]]},
+        }
+    }
+    gnf = NavGraph.from_payload(near_vs_far, junction_radius_m=6.0)
+    pnf = PinRouter(gnf, PinRouterConfig(weight_mode="length")).route((0.0, 0.0), (10.0, 30.0))
+    # Nearest segment point is (10,0) (d=2m -> total 40.0m); farthest in-radius segment is (10,-3)->(20,-3) (d=5m -> total 46.0m)
+    assert abs(pnf.total_length_m - 40.0) < 1e-3, f"expected nearest link ~40m, got {pnf.total_length_m}"
+
+    # 7. Same-road hairpin must NOT self-shortcut across a 3m gap (kills same-road link mutant)
+    hairpin = {
+        "road_network": {
+            "u_turn": {
+                "drivability": 1.0,
+                "nodes": [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [50.0, 3.0, 0.0], [0.0, 3.0, 0.0]],
+            },
+            "dummy": {"drivability": 1.0, "nodes": [[500.0, 500.0, 0.0], [550.0, 500.0, 0.0]]},
+        }
+    }
+    ghp = NavGraph.from_payload(hairpin, junction_radius_m=6.0)
+    php = PinRouter(ghp, PinRouterConfig(weight_mode="length")).route((0.0, 0.0), (0.0, 3.0))
+    assert abs(php.total_length_m - 103.0) < 1e-3, f"hairpin self-shortcutted: {php.total_length_m}"
+
+    # 8. Real BeamNG gridmap_v2.json.gz at default junction_radius_m=6.0: road 970359 -> 970364 & 970362
+    if GRIDMAP_FIXTURE.is_file():
+        with gzip.open(GRIDMAP_FIXTURE, "rt", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        rn = raw["road_network"]
+        g_gm = NavGraph.from_payload(raw, junction_radius_m=6.0)
+        assert len(g_gm.connected_components()) == 1, f"expected 1 component on gridmap_v2, got {len(g_gm.connected_components())}"
+        r_gm = PinRouter(g_gm, PinRouterConfig(weight_mode="length"))
+        p_59 = rn["970359.0"]["edges"][0]["middle"][:2]
+        p_64 = rn["970364.0"]["edges"][0]["middle"][:2]
+        p_62 = rn["970362.0"]["edges"][0]["middle"][:2]
+        assert r_gm.route(p_59, p_64).total_length_m > 10.0
+        assert r_gm.route(p_59, p_62).total_length_m > 10.0
+    print("PASS test_physical_junctions_and_gridmap_connectivity")
+
+
+def test_arrival_progress_and_yaw_disambiguation() -> None:
+    from python.nav.pin_router import NavGraph, PinRouter, PinRouterConfig, RouteTracker
+
+    # 1. Near-pin-far-by-road: straight-line dist to pin is <10m at start, but road route is ~780m
+    long_loop = {
+        "nodes": {
+            "S": [0.0, 0.0],
+            "A": [0.0, 390.0],
+            "B": [10.0, 390.0],
+            "C": [10.0, 5.0],
+            "D": [8.0, 5.0],
+        },
+        "edges": [
+            {"src": "S", "dst": "A", "oneway": True},
+            {"src": "A", "dst": "B", "oneway": True},
+            {"src": "B", "dst": "C", "oneway": True},
+            {"src": "C", "dst": "D", "oneway": True},
+        ],
+    }
+    g = NavGraph.from_payload(long_loop)
+    r = PinRouter(g, PinRouterConfig(weight_mode="length", arrival_radius_m=10.0, off_route_threshold_m=20.0))
+    tr = RouteTracker(r, origin_xy=(0.0, 0.0), destination_xy=(8.0, 5.0))
+    assert tr.active_plan.total_length_m > 750.0
+    # At (0, 4) heading north: straight-line distance to pin (8,5) is 8.06m <= 10m, but remaining is ~783m!
+    p_start = tr.update(0.0, 4.0, math.pi / 2.0)
+    assert p_start.arrived is False, f"false early arrival at start: {p_start}"
+    assert p_start.remaining_m > 700.0
+    # After traversing to (9.5, 5.0) heading west -> arrived!
+    p_end = tr.update(9.5, 5.0, math.pi)
+    assert p_end.arrived is True and p_end.remaining_m <= 10.0
+
+    # 2. Intent must be cleared on arrival even when a junction is right ahead (kills M35)
+    t_graph = {
+        "nodes": {"S": [0.0, 0.0], "J": [50.0, 0.0], "N": [50.0, 8.0], "E": [100.0, 0.0]},
+        "edges": [
+            {"src": "S", "dst": "J"},
+            {"src": "J", "dst": "N"},
+            {"src": "J", "dst": "E"},
+        ],
+    }
+    gt = NavGraph.from_payload(t_graph)
+    rt = PinRouter(gt, PinRouterConfig(weight_mode="length", arrival_radius_m=15.0))
+    trt2 = RouteTracker(rt, origin_xy=(0.0, 0.0), destination_xy=(50.0, 8.0))
+    assert trt2.active_plan.node_ids == ("S", "J", "N")
+    # At (47,0): remaining=11m <= 15m -> arrived=True, while J is 3m ahead (would emit 'left' if not cleared!)
+    p_arr = trt2.update(47.0, 0.0, 0.0)
+    assert p_arr.arrived is True
+    assert p_arr.intent == {"turn": "none", "next_jct_m": None}, f"intent not cleared on arrival: {p_arr.intent}"
+
+    # 3. ego_yaw_rad disambiguates opposing parallel legs 2m apart
+    opposing = {
+        "nodes": {"A": [0.0, 0.0], "B": [100.0, 0.0], "C": [100.0, 2.0], "D": [0.0, 2.0]},
+        "edges": [
+            {"src": "A", "dst": "B", "oneway": True},
+            {"src": "B", "dst": "C", "oneway": True},
+            {"src": "C", "dst": "D", "oneway": True},
+        ],
+    }
+    go = NavGraph.from_payload(opposing)
+    ro = PinRouter(go, PinRouterConfig(weight_mode="length", off_route_threshold_m=15.0, arrival_radius_m=5.0))
+    tro = RouteTracker(ro, origin_xy=(0.0, 0.0), destination_xy=(0.0, 2.0))
+    p_out = tro.update(50.0, 1.0, 0.0)        # heading east -> outbound leg A->B
+    p_ret = tro.update(50.0, 1.0, math.pi)    # heading west -> return leg C->D
+    assert abs(p_out.traveled_m - 50.0) < 1.0 and p_out.remaining_m > 140.0
+    assert p_ret.traveled_m > 140.0 and abs(p_ret.remaining_m - 50.0) < 1.0
+    print("PASS test_arrival_progress_and_yaw_disambiguation")
+
+
+def test_astar_optimality_vs_dijkstra_and_minor_invariants() -> None:
+    import heapq
+    from python.nav.pin_router import NavGraph, PinRouter, PinRouterConfig, RouteTracker
+
+    # Brute-force Dijkstra oracle (zero heuristic)
+    def dijkstra_cost(g: NavGraph, src: str, dst: str, mode: str) -> float:
+        pq = [(0.0, src)]
+        best = {src: 0.0}
+        while pq:
+            c, u = heapq.heappop(pq)
+            if u == dst:
+                return c
+            if c > best[u] + 1e-12:
+                continue
+            for v, length_m, spd, _ei in g.adj[u]:
+                nc = c + (length_m / spd if mode == "time" else length_m)
+                if nc < best.get(v, math.inf) - 1e-12:
+                    best[v] = nc
+                    heapq.heappush(pq, (nc, v))
+        raise AssertionError("unreachable")
+
+    # Trap graph where inadmissible heuristic (x50 or unscaled time) greedily picks suboptimal direct edge!
+    trap = {
+        "nodes": {
+            "S": [0.0, 0.0],
+            "M1": [50.0, 0.0],      # direct toward goal, but VERY slow (2 m/s) or long zig-zag
+            "M2": [100.0, 0.0],
+            "D": [120.0, 0.0],
+            "H1": [0.0, 80.0],      # goes perpendicular AWAY from goal first, then super fast (40 m/s)!
+            "H2": [120.0, 80.0],
+        },
+        "edges": [
+            {"src": "S", "dst": "M1", "speed_limit_mps": 5.0},
+            {"src": "M1", "dst": "M2", "speed_limit_mps": 5.0},
+            {"src": "M2", "dst": "D", "speed_limit_mps": 5.0},
+            {"src": "S", "dst": "H1", "speed_limit_mps": 40.0},
+            {"src": "H1", "dst": "H2", "speed_limit_mps": 40.0},
+            {"src": "H2", "dst": "D", "speed_limit_mps": 40.0},
+        ],
+    }
+    gt = NavGraph.from_payload(trap)
+    # Length mode optimality (also test a length trap: S->W(80,0)->D(100,0) via detour vs S->Q(50,60)->D)
+    plan_t = PinRouter(gt, PinRouterConfig(weight_mode="time")).route((0.0, 0.0), (120.0, 0.0))
+    opt_t = dijkstra_cost(gt, "S", "D", "time")
+    assert abs(plan_t.estimated_time_s - opt_t) < 1e-6, f"time A* suboptimal: {plan_t.estimated_time_s} vs {opt_t}"
+
+    len_trap = {
+        "nodes": {
+            "S": [0.0, 0.0],
+            "T1": [90.0, 0.0],     # looks close to D(100,0), then detours far north!
+            "T2": [90.0, 80.0],
+            "D": [100.0, 0.0],
+            "B1": [0.0, -30.0],    # moves away first, then shorter total length
+            "B2": [100.0, -30.0],
+        },
+        "edges": [
+            {"src": "S", "dst": "T1"},
+            {"src": "T1", "dst": "T2"},
+            {"src": "T2", "dst": "D"},
+            {"src": "S", "dst": "B1"},
+            {"src": "B1", "dst": "B2"},
+            {"src": "B2", "dst": "D"},
+        ],
+    }
+    gl = NavGraph.from_payload(len_trap)
+    plan_l = PinRouter(gl, PinRouterConfig(weight_mode="length")).route((0.0, 0.0), (100.0, 0.0))
+    opt_l = dijkstra_cost(gl, "S", "D", "length")
+    assert abs(plan_l.total_length_m - opt_l) < 1e-6, f"length A* suboptimal: {plan_l.total_length_m} vs {opt_l}"
+
+    # Degree-2 bend (NO side branch) must NOT emit a junction turn (kills M25)
+    bend = {
+        "nodes": {"A": [0.0, 0.0], "B": [40.0, 0.0], "C": [40.0, 40.0]},
+        "edges": [{"src": "A", "dst": "B"}, {"src": "B", "dst": "C"}],
+    }
+    gb = NavGraph.from_payload(bend)
+    rb = PinRouter(gb, PinRouterConfig(weight_mode="length"))
+    trb = RouteTracker(rb, origin_xy=(0.0, 0.0), destination_xy=(40.0, 40.0))
+    pb = trb.update(20.0, 0.0, 0.0)
+    assert pb.intent == {"turn": "none", "next_jct_m": None}, f"degree-2 bend emitted turn: {pb.intent}"
+
+    # snap_point nearest_node half check (kills M32)
+    s_lo = rb.snap_point((8.0, 0.0))
+    s_hi = rb.snap_point((32.0, 0.0))
+    assert s_lo.nearest_node == "A" and s_hi.nearest_node == "B"
+
+    # remaining_m strictly decreases along route (kills M33)
+    pb2 = trb.update(35.0, 0.0, 0.0)
+    assert pb2.remaining_m < pb.remaining_m - 10.0
+    print("PASS test_astar_optimality_vs_dijkstra_and_minor_invariants")
+
+
 def main() -> int:
     tests = [
         test_input_validation_and_error_handling,
@@ -415,6 +696,9 @@ def main() -> int:
         test_live_route_tracker_intent_reroute_and_arrival,
         test_real_beamng_gridmap_v2_end_to_end,
         test_default_off_live_adapter_and_rss_budget,
+        test_physical_junctions_and_gridmap_connectivity,
+        test_arrival_progress_and_yaw_disambiguation,
+        test_astar_optimality_vs_dijkstra_and_minor_invariants,
     ]
     for fn in tests:
         fn()

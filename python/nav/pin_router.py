@@ -473,12 +473,39 @@ class NavGraph:
         junction_radius_m: float,
         min_drivability: float,
         default_speed_mps: float,
+        max_z_diff_m: float = 3.0,
     ) -> "NavGraph":
-        nodes: dict[str, tuple[float, float]] = {}
-        edges: list[NavEdge] = []
-        seen_dir: set[tuple[str, str]] = set()
-        road_node_ids: dict[str, list[str]] = {}
-        node_to_road: dict[str, str] = {}
+        merge_eps = 1e-3  # merge coincident vertices (<= 1mm) into a single junction node
+
+        def _extract_xyz(pt: Any, label: str) -> tuple[float, float, float | None]:
+            x, y = _check_xy(pt, label)
+            z: float | None = None
+            if not isinstance(pt, Mapping) and len(pt) >= 3:
+                try:
+                    zv = float(pt[2])
+                    if math.isfinite(zv):
+                        z = zv
+                except (TypeError, ValueError):
+                    z = None
+            elif isinstance(pt, Mapping) and "z" in pt:
+                try:
+                    zv = float(pt["z"])
+                    if math.isfinite(zv):
+                        z = zv
+                except (TypeError, ValueError):
+                    z = None
+            return x, y, z
+
+        def _z_compatible(za: float | None, zb: float | None) -> bool:
+            if za is None or zb is None:
+                return True
+            return abs(za - zb) <= max_z_diff_m
+
+        # Step 1: parse kept roads into raw polylines and segments
+        road_meta: dict[str, tuple[bool, bool, float, float]] = {}  # rid -> (oneway, looped, spd, driv)
+        segments: list[tuple[str, int, float, float, float | None, float, float, float | None]] = []
+        road_segs: dict[str, list[int]] = {}
+        road_endpoints: dict[str, list[tuple[float, float, float | None, int, float]]] = {}
 
         for rid_raw, rdata in road_network.items():
             if not isinstance(rdata, Mapping):
@@ -509,37 +536,186 @@ class NavGraph:
             except (TypeError, ValueError):
                 spd = default_speed_mps
 
-            pts: list[tuple[float, float]] = []
+            pts: list[tuple[float, float, float | None]] = []
             for seg in raw_es:
                 if isinstance(seg, Mapping):
                     if "middle" not in seg:
                         continue
-                    xy = _check_xy(seg["middle"], f"road[{rid}].middle")
+                    xyz = _extract_xyz(seg["middle"], f"road[{rid}].middle")
                 else:
-                    xy = _check_xy(seg, f"road[{rid}].node")
-                if not pts or math.hypot(xy[0] - pts[-1][0], xy[1] - pts[-1][1]) > _EPS_LEN:
-                    pts.append(xy)
+                    xyz = _extract_xyz(seg, f"road[{rid}].node")
+                if not pts or math.hypot(xyz[0] - pts[-1][0], xyz[1] - pts[-1][1]) > _EPS_LEN:
+                    pts.append(xyz)
             if len(pts) < 2:
                 continue
             if oneway and flip:
                 pts.reverse()
 
-            r_nids: list[str] = []
-            for i, xy in enumerate(pts):
-                nid = f"{rid}:{i}"
-                nodes[nid] = xy
-                r_nids.append(nid)
-                node_to_road[nid] = rid
-            road_node_ids[rid] = r_nids
+            road_meta[rid] = (oneway, looped, spd, driv)
+            seg_indices: list[int] = []
+            seg_pairs: list[tuple[tuple[float, float, float | None], tuple[float, float, float | None]]] = [
+                (pts[i], pts[i + 1]) for i in range(len(pts) - 1)
+            ]
+            if looped and len(pts) >= 3:
+                if math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) > _EPS_LEN:
+                    seg_pairs.append((pts[-1], pts[0]))
 
-            pairs = list(zip(r_nids, r_nids[1:]))
-            if looped and len(r_nids) >= 3:
-                ax, ay = nodes[r_nids[-1]]
-                bx, by = nodes[r_nids[0]]
-                if math.hypot(bx - ax, by - ay) > _EPS_LEN:
-                    pairs.append((r_nids[-1], r_nids[0]))
+            for s_local, (pa, pb) in enumerate(seg_pairs):
+                g_idx = len(segments)
+                segments.append((rid, s_local, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2]))
+                seg_indices.append(g_idx)
+            road_segs[rid] = seg_indices
+            road_endpoints[rid] = [
+                (pts[0][0], pts[0][1], pts[0][2], seg_indices[0], 0.0),
+                (pts[-1][0], pts[-1][1], pts[-1][2], seg_indices[-1], 1.0),
+            ]
 
-            for u, v in pairs:
+        if not segments:
+            raise PinRouterError("no navigable roads found in BeamNG road_network payload")
+
+        # Step 2: spatial hash over all road segments for O(E) X-crossing + endpoint-to-edge linking
+        seg_splits: dict[int, list[float]] = defaultdict(list)
+        pending_links: list[tuple[int, float, int, float, float]] = []
+
+        if len(road_segs) > 1:
+            cell = max(junction_radius_m, 10.0)
+            seg_grid: dict[tuple[int, int], list[int]] = defaultdict(list)
+            for g_idx, (_rid, _sl, ax, ay, _az, bx, by, _bz) in enumerate(segments):
+                ix0 = int(math.floor(min(ax, bx) / cell))
+                ix1 = int(math.floor(max(ax, bx) / cell))
+                iy0 = int(math.floor(min(ay, by) / cell))
+                iy1 = int(math.floor(max(ay, by) / cell))
+                for gx in range(ix0, ix1 + 1):
+                    for gy in range(iy0, iy1 + 1):
+                        seg_grid[(gx, gy)].append(g_idx)
+
+            # Pass A: mid-span X-crossings between different roads (proper 2D segment intersection)
+            seen_pair: set[tuple[int, int]] = set()
+            for bucket in seg_grid.values():
+                if len(bucket) < 2:
+                    continue
+                for i in range(len(bucket)):
+                    ga = bucket[i]
+                    ra, _sla, ax1, ay1, az1, ax2, ay2, az2 = segments[ga]
+                    dax, day = ax2 - ax1, ay2 - ay1
+                    for j in range(i + 1, len(bucket)):
+                        gb = bucket[j]
+                        rb = segments[gb][0]
+                        if ra == rb:
+                            continue
+                        pair = (ga, gb) if ga < gb else (gb, ga)
+                        if pair in seen_pair:
+                            continue
+                        seen_pair.add(pair)
+                        _rb, _slb, bx1, by1, bz1, bx2, by2, bz2 = segments[gb]
+                        if max(ax1, ax2) < min(bx1, bx2) - _EPS_LEN or max(bx1, bx2) < min(ax1, ax2) - _EPS_LEN:
+                            continue
+                        if max(ay1, ay2) < min(by1, by2) - _EPS_LEN or max(by1, by2) < min(ay1, ay2) - _EPS_LEN:
+                            continue
+                        dbx, dby = bx2 - bx1, by2 - by1
+                        denom = dax * dby - day * dbx
+                        if abs(denom) <= 1e-9:
+                            continue
+                        qpx, qpy = bx1 - ax1, by1 - ay1
+                        ta = (qpx * dby - qpy * dbx) / denom
+                        tb = (qpx * day - qpy * dax) / denom
+                        if -1e-7 <= ta <= 1.0 + 1e-7 and -1e-7 <= tb <= 1.0 + 1e-7:
+                            ta_c = min(1.0, max(0.0, ta))
+                            tb_c = min(1.0, max(0.0, tb))
+                            za = None if (az1 is None or az2 is None) else (az1 + ta_c * (az2 - az1))
+                            zb = None if (bz1 is None or bz2 is None) else (bz1 + tb_c * (bz2 - bz1))
+                            if not _z_compatible(za, zb):
+                                continue
+                            if 1e-6 < ta_c < 1.0 - 1e-6:
+                                seg_splits[ga].append(ta_c)
+                            if 1e-6 < tb_c < 1.0 - 1e-6:
+                                seg_splits[gb].append(tb_c)
+
+            # Pass B: road endpoints -> nearest point on another road's segment within junction_radius_m
+            if junction_radius_m >= 0.0:
+                reach = int(math.ceil(junction_radius_m / cell)) if junction_radius_m > 0.0 else 1
+                for rid, eps in road_endpoints.items():
+                    spd_r = road_meta[rid][2]
+                    for ex, ey, ez, ep_gseg, ep_t in eps:
+                        cx = int(math.floor(ex / cell))
+                        cy = int(math.floor(ey / cell))
+                        best_by_road: dict[str, tuple[float, int, float]] = {}
+                        checked: set[int] = set()
+                        for gx in range(cx - reach, cx + reach + 1):
+                            for gy in range(cy - reach, cy + reach + 1):
+                                for cand_g in seg_grid.get((gx, gy), ()):
+                                    if cand_g in checked:
+                                        continue
+                                    checked.add(cand_g)
+                                    crid, _sl, ax, ay, az, bx, by, bz = segments[cand_g]
+                                    if crid == rid:
+                                        continue
+                                    dx, dy = bx - ax, by - ay
+                                    len2 = dx * dx + dy * dy
+                                    t = 0.0 if len2 <= 1e-12 else ((ex - ax) * dx + (ey - ay) * dy) / len2
+                                    t = min(1.0, max(0.0, t))
+                                    px, py = ax + t * dx, ay + t * dy
+                                    d = math.hypot(ex - px, ey - py)
+                                    if d <= junction_radius_m:
+                                        pz = None if (az is None or bz is None) else (az + t * (bz - az))
+                                        if not _z_compatible(ez, pz):
+                                            continue
+                                        prev = best_by_road.get(crid)
+                                        if prev is None or d < prev[0]:
+                                            best_by_road[crid] = (d, cand_g, t)
+                        for crid, (_d, tgt_g, tgt_t) in best_by_road.items():
+                            if 1e-6 < tgt_t < 1.0 - 1e-6:
+                                seg_splits[tgt_g].append(tgt_t)
+                            pending_links.append((ep_gseg, ep_t, tgt_g, tgt_t, min(spd_r, road_meta[crid][2])))
+
+        # Step 3: materialize split segments & merge coincident vertices (<= merge_eps) into shared nodes
+        nodes: dict[str, tuple[float, float]] = {}
+        node_z: dict[str, float | None] = {}
+        merge_cell = merge_eps * 2.0
+        merge_grid: dict[tuple[int, int], list[str]] = defaultdict(list)
+
+        def _get_or_create_node(x: float, y: float, z: float | None, hint: str) -> str:
+            cx, cy = int(math.floor(x / merge_cell)), int(math.floor(y / merge_cell))
+            for gx in (cx - 1, cx, cx + 1):
+                for gy in (cy - 1, cy, cy + 1):
+                    for nid in merge_grid.get((gx, gy), ()):
+                        nx, ny = nodes[nid]
+                        if math.hypot(x - nx, y - ny) <= merge_eps and _z_compatible(z, node_z[nid]):
+                            return nid
+            nodes[hint] = (x, y)
+            node_z[hint] = z
+            merge_grid[(cx, cy)].append(hint)
+            return hint
+
+        seg_point_nodes: dict[int, list[tuple[float, str]]] = {}
+        edges: list[NavEdge] = []
+        seen_dir: set[tuple[str, str]] = set()
+
+        for g_idx, (rid, s_local, ax, ay, az, bx, by, bz) in enumerate(segments):
+            oneway, _looped, spd, driv = road_meta[rid]
+            raw_ts = [0.0, 1.0] + seg_splits.get(g_idx, [])
+            raw_ts.sort()
+            ts: list[float] = []
+            for t in raw_ts:
+                if not ts or abs(t - ts[-1]) > 1e-6:
+                    ts.append(t)
+            pts_nids: list[tuple[float, str]] = []
+            for k, t in enumerate(ts):
+                px = ax + t * (bx - ax)
+                py = ay + t * (by - ay)
+                pz = None if (az is None or bz is None) else (az + t * (bz - az))
+                hint = f"{rid}:{s_local}:{k}"
+                nid = _get_or_create_node(px, py, pz, hint)
+                pts_nids.append((t, nid))
+            seg_point_nodes[g_idx] = pts_nids
+
+            for (_, u), (_, v) in zip(pts_nids, pts_nids[1:]):
+                if u == v:
+                    continue
+                ux, uy = nodes[u]
+                vx, vy = nodes[v]
+                if math.hypot(vx - ux, vy - uy) <= _EPS_LEN:
+                    continue
                 if (u, v) in seen_dir:
                     continue
                 if not oneway and (v, u) in seen_dir:
@@ -559,52 +735,47 @@ class NavGraph:
                     )
                 )
 
+        def _node_at(g_idx: int, t: float) -> str:
+            pts_nids = seg_point_nodes[g_idx]
+            best_nid = pts_nids[0][1]
+            best_dt = abs(pts_nids[0][0] - t)
+            for pt_t, nid in pts_nids[1:]:
+                dt = abs(pt_t - t)
+                if dt < best_dt:
+                    best_dt = dt
+                    best_nid = nid
+            return best_nid
+
+        # Emit junction connector edges for non-coincident links (coincident links already merged into 1 node)
+        for ep_g, ep_t, tgt_g, tgt_t, spd_j in pending_links:
+            u = _node_at(ep_g, ep_t)
+            v = _node_at(tgt_g, tgt_t)
+            if u == v:
+                continue
+            ux, uy = nodes[u]
+            vx, vy = nodes[v]
+            if math.hypot(vx - ux, vy - uy) <= _EPS_LEN:
+                continue
+            if (u, v) in seen_dir or (v, u) in seen_dir:
+                continue
+            seen_dir.add((u, v))
+            seen_dir.add((v, u))
+            rid = segments[ep_g][0]
+            edges.append(
+                NavEdge(
+                    src=u,
+                    dst=v,
+                    length_m=1.0,
+                    speed_limit_mps=spd_j,
+                    oneway=False,
+                    road_id=f"jct:{rid}",
+                    drivability=1.0,
+                )
+            )
+
         if not nodes or not edges:
             raise PinRouterError("no navigable roads found in BeamNG road_network payload")
-
-        # Link road endpoints to nearest nodes on other roads within junction_radius_m (O(N) spatial hash)
-        if junction_radius_m > 0.0 and len(road_node_ids) > 1:
-            cell = max(junction_radius_m, 1.0)
-            grid: dict[tuple[int, int], list[str]] = defaultdict(list)
-            for nid, (x, y) in nodes.items():
-                grid[(int(math.floor(x / cell)), int(math.floor(y / cell)))].append(nid)
-
-            for rid, r_nids in road_node_ids.items():
-                for ep in (r_nids[0], r_nids[-1]):
-                    ex, ey = nodes[ep]
-                    cx, cy = int(math.floor(ex / cell)), int(math.floor(ey / cell))
-                    best_by_road: dict[str, tuple[float, str]] = {}
-                    for gx in (cx - 1, cx, cx + 1):
-                        for gy in (cy - 1, cy, cy + 1):
-                            for cand in grid.get((gx, gy), ()):
-                                crid = node_to_road[cand]
-                                if crid == rid:
-                                    continue
-                                tx, ty = nodes[cand]
-                                d = math.hypot(tx - ex, ty - ey)
-                                if _EPS_LEN < d <= junction_radius_m:
-                                    prev = best_by_road.get(crid)
-                                    if prev is None or d < prev[0]:
-                                        best_by_road[crid] = (d, cand)
-                    for _crid, (_d, target) in best_by_road.items():
-                        if (ep, target) in seen_dir or (target, ep) in seen_dir:
-                            continue
-                        seen_dir.add((ep, target))
-                        seen_dir.add((target, ep))
-                        edges.append(
-                            NavEdge(
-                                src=ep,
-                                dst=target,
-                                length_m=1.0,
-                                speed_limit_mps=default_speed_mps,
-                                oneway=False,
-                                road_id=f"jct:{rid}",
-                                drivability=1.0,
-                            )
-                        )
-
         return cls(nodes, edges)
-
 
 class PinRouter:
     """Snaps arbitrary (ego, pin) coordinates to a NavGraph and routes via A*."""
@@ -810,9 +981,17 @@ class PinRouter:
 
 
 def _project_onto_polyline(
-    qx: float, qy: float, poly: np.ndarray, cum: np.ndarray
+    qx: float,
+    qy: float,
+    poly: np.ndarray,
+    cum: np.ndarray,
+    *,
+    ego_yaw_rad: float | None = None,
+    off_route_threshold_m: float = 25.0,
 ) -> tuple[tuple[float, float], float, float, int]:
-    """Return (projected_xy, lateral_error_m, traveled_m, seg_index)."""
+    """Return (projected_xy, lateral_error_m, traveled_m, seg_index).
+    Uses ego_yaw_rad to prefer forward-aligned segments when overlapping/opposing
+    legs are both within off_route_threshold_m."""
     if len(poly) < 2:
         px, py = float(poly[0, 0]), float(poly[0, 1])
         return (px, py), math.hypot(qx - px, qy - py), 0.0, 0
@@ -828,6 +1007,14 @@ def _project_onto_polyline(
     py = ay + t * dy
     dists = np.hypot(qx - px, qy - py)
     i = int(np.argmin(dists))
+    if ego_yaw_rad is not None and len(dists) > 1:
+        seg_yaws = np.arctan2(dy, dx)
+        diff = ego_yaw_rad - seg_yaws
+        ang = np.abs(np.arctan2(np.sin(diff), np.cos(diff)))
+        aligned_mask = (dists <= off_route_threshold_m) & (ang <= (math.pi * 0.5 + 1e-6)) & (len2 > 1e-12)
+        if bool(np.any(aligned_mask)):
+            masked_dists = np.where(aligned_mask, dists, np.inf)
+            i = int(np.argmin(masked_dists))
     seg_len = float(math.sqrt(float(len2[i])))
     traveled = float(cum[i]) + float(t[i]) * seg_len
     return (float(px[i]), float(py[i])), float(dists[i]), traveled, i
@@ -897,12 +1084,22 @@ class RouteTracker:
 
         cfg = self.router.config
         plan = self.active_plan
-        proj_xy, lat_err, traveled, _seg = _project_onto_polyline(ex, ey, plan.polyline_xy, plan.cum_dist_m)
+        yaw = float(ego_yaw_rad)
+        proj_xy, lat_err, traveled, _seg = _project_onto_polyline(
+            ex, ey, plan.polyline_xy, plan.cum_dist_m,
+            ego_yaw_rad=yaw, off_route_threshold_m=cfg.off_route_threshold_m,
+        )
         remaining = max(0.0, plan.total_length_m - traveled)
 
-        dist_to_pin = math.hypot(ex - self.destination_xy[0], ey - self.destination_xy[1])
-        arrived = (dist_to_pin <= cfg.arrival_radius_m) or (
-            remaining <= cfg.arrival_radius_m and lat_err <= cfg.off_route_threshold_m
+        sx, sy = plan.dest_snap.snapped_xy
+        dist_to_snapped_dest = math.hypot(ex - sx, ey - sy)
+        on_route = lat_err <= cfg.off_route_threshold_m
+        arrived = on_route and (
+            remaining <= cfg.arrival_radius_m
+            or (
+                dist_to_snapped_dest <= cfg.arrival_radius_m
+                and remaining <= max(cfg.arrival_radius_m * 2.0, cfg.off_route_threshold_m)
+            )
         )
         off_route = (not arrived) and (lat_err > cfg.off_route_threshold_m)
         rerouted = False
@@ -913,7 +1110,10 @@ class RouteTracker:
             self.reroute_count += 1
             rerouted = True
             plan = new_plan
-            proj_xy, lat_err, traveled, _seg = _project_onto_polyline(ex, ey, plan.polyline_xy, plan.cum_dist_m)
+            proj_xy, lat_err, traveled, _seg = _project_onto_polyline(
+                ex, ey, plan.polyline_xy, plan.cum_dist_m,
+                ego_yaw_rad=yaw, off_route_threshold_m=cfg.off_route_threshold_m,
+            )
             remaining = max(0.0, plan.total_length_m - traveled)
 
         intent = result_message("none", None) if arrived else self._compute_intent(plan, traveled)

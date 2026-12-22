@@ -901,6 +901,26 @@ def test_r2_linker_arrival_and_yaw_guards() -> None:
     st_wu = tr_wu.update(50.0, 0.0, math.pi)
     assert st_wu.lateral_error_m < 1.0 and st_wu.traveled_m < 60.0, f"far aligned leg overrode nearby leg: {st_wu}"
 
+
+    # 18. M33 (post-reroute site): on a rerouted tick where traveled_m > 0, remaining_m == total_length_m - traveled_m
+    reroute_g = NavGraph.from_payload(
+        {"road_network": {
+            "south": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 0.0, 0.0), (100.0, 0.0, 0.0)]},
+            "north": {"drivability": 1.0, "oneWay": False, "nodes": [(0.0, 30.0, 0.0), (40.0, 30.0, 0.0), (40.0, 80.0, 0.0)]},
+            "east": {"drivability": 1.0, "oneWay": False, "nodes": [(100.0, 0.0, 0.0), (100.0, 80.0, 0.0), (40.0, 80.0, 0.0)]},
+        }},
+        junction_radius_m=2.0,
+    )
+    r_rr = PinRouter(reroute_g, PinRouterConfig(off_route_threshold_m=15.0))
+    tr_rr = RouteTracker(r_rr, (0.0, 0.0), (40.0, 80.0))
+    st_rr = tr_rr.update(31.0, 39.0, math.pi * 0.65)
+    assert st_rr.rerouted is True
+    assert st_rr.traveled_m > 5.0, f"expected traveled_m > 5 after reroute, got {st_rr.traveled_m}"
+    expected_rem = max(0.0, tr_rr.active_plan.total_length_m - st_rr.traveled_m)
+    assert abs(st_rr.remaining_m - expected_rem) < 1e-6, (
+        f"post-reroute remaining_m mismatch: got {st_rr.remaining_m}, expected {expected_rem}"
+    )
+
     print("PASS test_r2_linker_arrival_and_yaw_guards")
 
 def main() -> int:

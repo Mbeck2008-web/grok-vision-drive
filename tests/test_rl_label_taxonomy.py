@@ -850,7 +850,10 @@ def test_carry_forward_staleness_and_edge_mutants(tmp_path: Path) -> None:
     )
     assert pref_sim[1]["traffic"] is None
 
-    # n09: classify_clip_dir wires max_stale_s=1.0 (not 10s), so a 2.5s gap emits phantom_brake.
+    # n09: classify_clip_dir wires max_stale_s=1.0 (not 10s).
+    # Stopped lead at y=40 stays 26m ahead of ego at y=14 across the 2.5s gap:
+    # with max_stale_s=1.0 the lead expires -> phantom_brake emitted;
+    # if mutated to max_stale_s=10.0 the lead stays carried at y=40 -> phantom_brake suppressed!
     clip_dir = tmp_path / "stale_clip"
     clip_dir.mkdir()
     rows = [
@@ -858,15 +861,15 @@ def test_carry_forward_staleness_and_edge_mutants(tmp_path: Path) -> None:
             "i": 0,
             "t": 0.0,
             "sim_t": 0.0,
-            "ego": {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 12.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 12.0},
+            "ego": {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 6.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 6.0},
             "pedals": {"brake": 0.0, "throttle": 0.2, "steer": 0.0},
-            "traffic": [{"id": 1, "pos": [0.0, 15.0, 0.0], "vel": [0.0, 12.0, 0.0]}],
+            "traffic": [{"id": 1, "pos": [0.0, 40.0, 0.0], "vel": [0.0, 0.0, 0.0]}],
         },
         {
             "i": 1,
             "t": 2.4,
             "sim_t": 2.4,
-            "ego": {"pos": [0.0, 28.8, 0.0], "vel": [0.0, 12.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 12.0},
+            "ego": {"pos": [0.0, 13.4, 0.0], "vel": [0.0, 6.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 6.0},
             "pedals": {"brake": 0.0, "throttle": 0.2, "steer": 0.0},
             "traffic": None,
         },
@@ -874,7 +877,7 @@ def test_carry_forward_staleness_and_edge_mutants(tmp_path: Path) -> None:
             "i": 2,
             "t": 2.5,
             "sim_t": 2.5,
-            "ego": {"pos": [0.0, 30.0, 0.0], "vel": [0.0, 11.2, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 11.2},
+            "ego": {"pos": [0.0, 14.0, 0.0], "vel": [0.0, 5.2, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 5.2},
             "pedals": {"brake": 0.6, "throttle": 0.0, "steer": 0.0},
             "traffic": None,
         },

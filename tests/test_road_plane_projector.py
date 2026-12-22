@@ -940,6 +940,32 @@ def test_r3_callable_width_invalid_later_samples() -> None:
     held_exc = project_ribbon(traj, mask, calib, half_width_m=_raises_overflow, step_m=None)
     assert len(held_exc.quads_px) == len(ref.quads_px)
 
+    # R4 (R3M06): FloatingPointError is mapped like OverflowError.
+    def _raises_fpe_later(s):
+        if s < 1.0:
+            return 0.5
+        raise FloatingPointError("width overflow")
+    for step in (None, 2.0):
+        held_fpe = _no_warnings(project_ribbon, traj, mask, calib, half_width_m=_raises_fpe_later, step_m=step)
+        ref_step = project_ribbon(traj, mask, calib, half_width_m=0.5, step_m=step)
+        assert len(held_fpe.quads_px) == len(ref_step.quads_px) > 0
+        for got, exp in (
+            (held_fpe.left_edge_runs_px, ref_step.left_edge_runs_px),
+            (held_fpe.right_edge_runs_px, ref_step.right_edge_runs_px),
+            (held_fpe.centerline_runs_px, ref_step.centerline_runs_px),
+            (held_fpe.quads_px, ref_step.quads_px),
+        ):
+            assert len(got) == len(exp)
+            for g, e in zip(got, exp):
+                assert np.array_equal(g, e)
+
+    def _raises_fpe_first(s):
+        raise FloatingPointError("width overflow")
+    exc_fpe = _expect_raises(
+        ValueError, project_ribbon, traj, mask, calib, half_width_m=_raises_fpe_first, step_m=None
+    )
+    assert not isinstance(exc_fpe, CalibrationError)
+
     # +inf on the FIRST sample has no previous width -> ValueError.
     _expect_raises(ValueError, project_ribbon, traj, mask, calib, half_width_m=lambda s: float("inf"), step_m=None)
 

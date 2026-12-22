@@ -375,6 +375,9 @@ def test_r4_kill_remaining_4_mutants(tmp_path: Path) -> None:
         b'{"frame_index": 998, "ts_s": NaN, "speed_mps": 1.0}',
         b'{"frame_index": 997, "ts_s": 0.5, "speed_mps": [1]}',
         b'\xff\xfe{"frame_index": 996, "ts_s": 0.5}',
+        b'{"frame_index": [1], "ts_s": 0.5, "speed_mps": 1.0}',
+        b'{"frame_index": null, "ts_s": 0.5, "speed_mps": 1.0}',
+        b'{bad_mid_line',
     ]
     new_lines = raw_lines[:3] + bad_payloads + raw_lines[3:]
     chunk0.write_bytes(b"\n".join(new_lines) + b"\n")
@@ -386,6 +389,8 @@ def test_r4_kill_remaining_4_mutants(tmp_path: Path) -> None:
         out_dir = tmp_path / "exp_r02"
         rec2.export_hindsight_segments(out_dir)
         assert (out_dir / "segment_sp_r02.json").exists()
+        idx = rec2.build_episode_index()
+        assert idx.total_frames == 25
 
     # R06: empty LAST chunk and fully corrupt LAST chunk both reopen without error and allow next append.
     for label, content in (("empty_last", b""), ("corrupt_last", b"not json\n[1, 2]\n")):

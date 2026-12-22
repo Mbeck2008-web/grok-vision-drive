@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
 import subprocess
@@ -29,7 +30,11 @@ def _write_jsonl(path: Path, rows: list[dict]) -> None:
 
 def _write_png(path: Path, color: tuple[int, int, int] = (40, 80, 120)) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (16, 12), color).save(path)
+    img = Image.new("RGB", (16, 12), color)
+    # Distinct bytes per filename so a moving-car fixture is not flagged stale.
+    tag = int(hashlib.md5(path.name.encode()).hexdigest()[:6], 16)
+    img.putpixel((0, 0), ((tag >> 16) & 255, (tag >> 8) & 255, tag & 255))
+    img.save(path)
 
 
 def _yaw_quat(yaw: float) -> list[float]:

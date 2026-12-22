@@ -603,6 +603,793 @@ def test_static_isolation_pure_stdlib_numpy() -> None:
             assert not (parts & forbidden_roots), f"forbidden import from: {node.module}"
 
 
+# ---------------------------------------------------------------------------
+# R2 regression tests (Skeptic 2 R1 fix list: probes p1-p11 + surviving mutants)
+# ---------------------------------------------------------------------------
+
+import dataclasses
+import io
+import struct
+import warnings
+import zipfile
+
+from python.viz import rv_bundle_saver as _rbs  # noqa: E402
+from python.viz.rv_bundle_saver import BundleError  # noqa: E402
+
+
+def _expect(exc_types, fn, msg: str) -> BaseException:
+    try:
+        fn()
+    except exc_types as exc:
+        return exc
+    raise AssertionError(msg)
+
+
+def _read_manifest(bdir: Path) -> dict:
+    return json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _write_manifest(bdir: Path, m: dict) -> None:
+    (bdir / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+
+
+def _refresh_npz_integrity(bdir: Path) -> None:
+    """Re-point manifest npz_bytes/npz_sha256 at the current payload.npz."""
+    m = _read_manifest(bdir)
+    npz = bdir / "payload.npz"
+    m["npz_bytes"] = npz.stat().st_size
+    m["npz_sha256"] = hashlib.sha256(npz.read_bytes()).hexdigest()
+    _write_manifest(bdir, m)
+
+
+def _rewrite_npz(bdir: Path, arrays: dict, *, compressed: bool = True) -> None:
+    buf = io.BytesIO()
+    if compressed:
+        np.savez_compressed(buf, **arrays)
+    else:
+        np.savez(buf, **arrays)
+    (bdir / "payload.npz").write_bytes(buf.getvalue())
+    _refresh_npz_integrity(bdir)
+
+
+def _load_npz_arrays(bdir: Path) -> dict:
+    out = {}
+    with zipfile.ZipFile(bdir / "payload.npz") as zf:
+        for zi in zf.infolist():
+            with zf.open(zi) as fh:
+                out[zi.filename[: -len(".npy")]] = np.lib.format.read_array(
+                    io.BytesIO(fh.read()), allow_pickle=True
+                )
+    return out
+
+
+def _small_bundle(**kw) -> RvBundle:
+    base = dict(n_points=16, bev_steps=4, bev_hw=(8, 8), n_cams=2)
+    base.update(kw)
+    return _make_sample_bundle(**base)
+
+
+def _replace(obj, **kw):
+    return dataclasses.replace(obj, **kw)
+
+
+def _big_grid_bundle() -> RvBundle:
+    b = _make_sample_bundle(n_points=16, bev_steps=16, bev_hw=(256, 256))
+    big_grid = np.zeros((16, 4, 256, 256), dtype=np.float32)  # 16 MiB, compresses tiny
+    return _replace(
+        b,
+        bev_memory=_replace(b.bev_memory, grid=big_grid),
+    )
+
+
+def _spy_zip_opens():
+    opened: list = []
+    orig_open = zipfile.ZipFile.open
+
+    def spy_open(self, name, *args, **kwargs):
+        fn = name if isinstance(name, str) else name.filename
+        opened.append((fn, self.getinfo(fn).file_size))
+        return orig_open(self, name, *args, **kwargs)
+
+    return opened, orig_open, spy_open
+
+
+def test_r2_zip_bomb_lying_manifest_rejected_before_decompression() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        # (a) manifest lies small on every array (probe p1)
+        bdir = Path(td) / "bomb_all"
+        m = save_rv_bundle(_big_grid_bundle(), bdir, compressed=True)
+        m["uncompressed_bytes"] = 100
+        for k in m["arrays"]:
+            m["arrays"][k]["nbytes"] = 1
+        _write_manifest(bdir, m)
+        opened, orig_open, spy_open = _spy_zip_opens()
+        zipfile.ZipFile.open = spy_open
+        try:
+            _expect(
+                BundleSizeCapError,
+                lambda: load_rv_bundle(bdir, max_uncompressed_bytes=1024),
+                "expected BundleSizeCapError for lying-manifest zip bomb",
+            )
+        finally:
+            zipfile.ZipFile.open = orig_open
+        assert opened == [], f"members decompressed before cap check: {opened}"
+
+        # (b) manifest lies ONLY about bev/grid nbytes (mutant probe)
+        bdir = Path(td) / "bomb_grid"
+        m = save_rv_bundle(_big_grid_bundle(), bdir, compressed=True)
+        m["arrays"]["bev/grid"]["nbytes"] = 64
+        m["uncompressed_bytes"] = sum(v["nbytes"] for v in m["arrays"].values())
+        _write_manifest(bdir, m)
+        opened, orig_open, spy_open = _spy_zip_opens()
+        zipfile.ZipFile.open = spy_open
+        try:
+            _expect(
+                BundleSizeCapError,
+                lambda: load_rv_bundle(bdir, max_uncompressed_bytes=512_000),
+                "expected BundleSizeCapError for bev/grid zip bomb",
+            )
+        finally:
+            zipfile.ZipFile.open = orig_open
+        assert not [x for x in opened if x[1] > 1_000_000], f"big member decompressed: {opened}"
+        assert opened == [], f"members decompressed before cap check: {opened}"
+
+
+def _forge_central_uncompressed_sizes(raw: bytes, new_size_for) -> bytes:
+    data = bytearray(raw)
+    idx = 0
+    while True:
+        j = data.find(b"PK\x01\x02", idx)
+        if j < 0:
+            break
+        nlen, xlen = struct.unpack("<HH", data[j + 28 : j + 32])
+        name = bytes(data[j + 46 : j + 46 + nlen]).decode("utf-8")
+        new = new_size_for(name)
+        if new is not None:
+            struct.pack_into("<I", data, j + 24, new)
+        idx = j + 4
+    return bytes(data)
+
+
+def test_r2_zip_bomb_forged_zip_header_bounded_streaming() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "forged"
+        save_rv_bundle(_big_grid_bundle(), bdir, compressed=True)
+        raw = (bdir / "payload.npz").read_bytes()
+        # Forge the central-directory uncompressed size of bev/grid.npy down to 100 B.
+        forged = _forge_central_uncompressed_sizes(
+            raw, lambda n: 100 if n == "bev/grid.npy" else None
+        )
+        (bdir / "payload.npz").write_bytes(forged)
+        m = _read_manifest(bdir)
+        # Manifest also lies small, and checksums are disabled so only the bounded
+        # streaming reader stands between the attacker and a 16 MiB decompression.
+        m["uncompressed_bytes"] = 100
+        for k in m["arrays"]:
+            m["arrays"][k]["nbytes"] = 1
+        _write_manifest(bdir, m)
+
+        real_read = zipfile.ZipExtFile.read
+        delivered = {"bytes": 0, "big": 0}
+
+        def spy_read(self, n=-1):
+            chunk = real_read(self, n)
+            delivered["bytes"] += len(chunk)
+            if getattr(self, "name", "") == "bev/grid.npy":
+                delivered["big"] += len(chunk)
+            return chunk
+
+        zipfile.ZipExtFile.read = spy_read
+        try:
+            _expect(
+                BundleError,
+                lambda: load_rv_bundle(
+                    bdir, verify_checksums=False, max_uncompressed_bytes=512_000
+                ),
+                "expected rejection of forged-header zip bomb",
+            )
+        finally:
+            zipfile.ZipExtFile.read = real_read
+        slack = 4096 * 64
+        assert delivered["bytes"] <= 512_000 + slack, f"streamed too much: {delivered}"
+
+
+def test_r2_actual_decompressed_cap_with_honest_small_manifest() -> None:
+    # Honest zip headers but cap between manifest-declared total and nothing else:
+    # bounded reader must reject based on cap alone.
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "cap"
+        m = save_rv_bundle(_small_bundle(), bdir, compressed=True)
+        total = m["uncompressed_bytes"]
+        load_rv_bundle(bdir, max_uncompressed_bytes=total)
+        # Manifest lies small (uncompressed_bytes and every nbytes) so only the
+        # post-decompression actual-bytes cap can reject cap = total - 1.
+        m["uncompressed_bytes"] = 1
+        for k in m["arrays"]:
+            m["arrays"][k]["nbytes"] = 1
+        _write_manifest(bdir, m)
+        # Every member is far above this tiny cap -> header pre-check rejects.
+        _expect(
+            BundleSizeCapError,
+            lambda: load_rv_bundle(bdir, max_uncompressed_bytes=1),
+            "expected BundleSizeCapError with tiny cap",
+        )
+        save_rv_bundle(_small_bundle(), bdir, overwrite=True)
+        _expect(
+            BundleSizeCapError,
+            lambda: load_rv_bundle(bdir, max_uncompressed_bytes=total - 1),
+            "expected BundleSizeCapError when cap is one byte below actual size",
+        )
+
+
+def test_r2_whitespace_camera_names_rejected() -> None:
+    b = _small_bundle(n_cams=1)
+    c0 = b.cameras[0]
+    for bad in (" main", "main ", " main ", "\tmain"):
+        c_ws = _replace(c0, name=bad)
+        b_ws = _replace(
+            b,
+            conditioning=ConditioningMaps(
+                depth_maps={}, support_masks={}, ego_pose_4x4=b.conditioning.ego_pose_4x4
+            ),
+            cameras=(c_ws,),
+        )
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(b_ws),
+            f"expected BundleSchemaError for whitespace camera name {bad!r}",
+        )
+    # Duplicate differing only by surrounding whitespace is rejected too.
+    b_dup = _replace(
+        b,
+        conditioning=ConditioningMaps(
+            depth_maps={}, support_masks={}, ego_pose_4x4=b.conditioning.ego_pose_4x4
+        ),
+        cameras=(c0, _replace(c0, name=f" {c0.name} ")),
+    )
+    _expect(
+        BundleSchemaError,
+        lambda: _rbs.validate_rv_bundle(b_dup),
+        "expected BundleSchemaError for whitespace-variant duplicate camera",
+    )
+    # Manifest-side whitespace camera name rejected on load.
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "ws_manifest"
+        save_rv_bundle(b, bdir)
+        m = _read_manifest(bdir)
+        m["cameras"][0]["name"] = f" {m['cameras'][0]['name']} "
+        _write_manifest(bdir, m)
+        _expect(
+            BundleSchemaError,
+            lambda: load_rv_bundle(bdir),
+            "expected BundleSchemaError for whitespace camera name in manifest",
+        )
+
+
+def test_r2_manifest_parse_hardening() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        # Non-UTF-8 manifest
+        bdir = Path(td) / "bad_utf8"
+        bdir.mkdir()
+        (bdir / "manifest.json").write_bytes(b"\xff\xfe\x00\x01")
+        _expect(
+            BundleIntegrityError,
+            lambda: inspect_rv_bundle_manifest(bdir),
+            "expected BundleIntegrityError for non-UTF-8 manifest",
+        )
+
+        b = _small_bundle()
+        # bool schema_version
+        bdir = Path(td) / "bool_sv"
+        save_rv_bundle(b, bdir)
+        m = _read_manifest(bdir)
+        m["schema_version"] = True
+        _write_manifest(bdir, m)
+        _expect(
+            BundleSchemaError,
+            lambda: inspect_rv_bundle_manifest(bdir),
+            "expected BundleSchemaError for bool schema_version",
+        )
+        # unsupported schema_version (M27)
+        m["schema_version"] = 2
+        _write_manifest(bdir, m)
+        _expect(
+            BundleSchemaError,
+            lambda: inspect_rv_bundle_manifest(bdir),
+            "expected BundleSchemaError for schema_version=2",
+        )
+        m["schema_version"] = "1"
+        _write_manifest(bdir, m)
+        _expect(
+            BundleSchemaError,
+            lambda: inspect_rv_bundle_manifest(bdir),
+            "expected BundleSchemaError for schema_version='1'",
+        )
+
+        # verify_rv_bundle never crashes on malformed size fields
+        for key, bad in (
+            ("total_bytes", "not-an-int"),
+            ("total_bytes", None),
+            ("uncompressed_bytes", "x"),
+            ("uncompressed_bytes", [1]),
+            ("total_bytes", True),
+        ):
+            bdir = Path(td) / "bad_tb"
+            save_rv_bundle(b, bdir)
+            m = _read_manifest(bdir)
+            m[key] = bad
+            _write_manifest(bdir, m)
+            rep = verify_rv_bundle(bdir)
+            assert isinstance(rep["total_bytes"], int) and isinstance(rep["uncompressed_bytes"], int)
+            if key in ("total_bytes",) and bad in ("not-an-int", None, True):
+                assert rep["ok"] is False, f"verify should flag malformed {key}={bad!r}"
+            shutil_rm = bdir
+            for f in shutil_rm.iterdir():
+                f.unlink()
+            shutil_rm.rmdir()
+
+        # Non-RFC-8259 constants rejected on inspect + CLI
+        for const in ("NaN", "Infinity", "-Infinity"):
+            bdir = Path(td) / "nan_m"
+            save_rv_bundle(b, bdir)
+            txt = (bdir / "manifest.json").read_text(encoding="utf-8")
+            assert '"spot_timestamp_s": 115.0' in txt
+            (bdir / "manifest.json").write_text(
+                txt.replace('"spot_timestamp_s": 115.0', f'"spot_timestamp_s": {const}'),
+                encoding="utf-8",
+            )
+            _expect(
+                BundleIntegrityError,
+                lambda: inspect_rv_bundle_manifest(bdir),
+                f"expected BundleIntegrityError for manifest constant {const}",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-m", "python.viz.rv_bundle_saver", "inspect", str(bdir)],
+                cwd=str(REPO_ROOT), capture_output=True, text=True, check=False,
+            )
+            assert proc.returncode != 0 and "Traceback" not in proc.stderr
+            for f in bdir.iterdir():
+                f.unlink()
+            bdir.rmdir()
+
+        # manifest.json symlink escaping bundle_dir
+        outside = Path(td) / "outside"
+        save_rv_bundle(b, outside)
+        link_dir = Path(td) / "link_dir"
+        link_dir.mkdir()
+        (link_dir / "manifest.json").symlink_to(outside / "manifest.json")
+        (link_dir / "payload.npz").write_bytes((outside / "payload.npz").read_bytes())
+        _expect(
+            BundleIntegrityError,
+            lambda: inspect_rv_bundle_manifest(link_dir),
+            "expected BundleIntegrityError for manifest symlink escape",
+        )
+        _expect(
+            BundleIntegrityError,
+            lambda: load_rv_bundle(link_dir),
+            "expected BundleIntegrityError for manifest symlink escape on load",
+        )
+
+        # manifest.json exceeding max_manifest_bytes (M33)
+        bdir = Path(td) / "big_manifest"
+        save_rv_bundle(b, bdir)
+        size = (bdir / "manifest.json").stat().st_size
+        inspect_rv_bundle_manifest(bdir, max_manifest_bytes=size)
+        _expect(
+            BundleSizeCapError,
+            lambda: inspect_rv_bundle_manifest(bdir, max_manifest_bytes=size - 1),
+            "expected BundleSizeCapError for oversized manifest.json",
+        )
+
+        # CLI inspect errors are clean (no traceback), non-zero exit
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "cp1252"
+        corrupt = Path(td) / "corrupt_cli"
+        corrupt.mkdir()
+        (corrupt / "manifest.json").write_text("{not json", encoding="utf-8")
+        missing_key = Path(td) / "missing_key_cli"
+        save_rv_bundle(b, missing_key)
+        m = _read_manifest(missing_key)
+        del m["schema_version"]
+        _write_manifest(missing_key, m)
+        for target in (Path(td) / "nonexistent_bundle_xyz", corrupt):
+            proc = subprocess.run(
+                [sys.executable, "-m", "python.viz.rv_bundle_saver", "inspect", str(target)],
+                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False,
+            )
+            assert proc.returncode != 0, f"CLI inspect should fail for {target}"
+            assert "Traceback" not in proc.stderr, proc.stderr
+            assert "error:" in proc.stderr, proc.stderr
+
+
+def test_r2_strict_manifest_field_validation_on_load() -> None:
+    b = _small_bundle()
+    b_nod = _replace(
+        b,
+        conditioning=ConditioningMaps(
+            depth_maps={}, support_masks={}, ego_pose_4x4=b.conditioning.ego_pose_4x4
+        ),
+    )
+
+    def mutate(fn, bundle=b):
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "m"
+            save_rv_bundle(bundle, bdir)
+            m = _read_manifest(bdir)
+            fn(m)
+            _write_manifest(bdir, m)
+            return load_rv_bundle(bdir)
+
+    def _del(path):
+        def f(m):
+            cur = m
+            for p in path[:-1]:
+                cur = cur[p]
+            del cur[path[-1]]
+        return f
+
+    def _set(path, value):
+        def f(m):
+            cur = m
+            for p in path[:-1]:
+                cur = cur[p]
+            cur[path[-1]] = value
+        return f
+
+    cases = [
+        ("null bundle_id", _set(("bundle_id",), None), b),
+        ("int clip_id", _set(("clip_id",), 5), b),
+        ("missing bundle_id", _del(("bundle_id",)), b),
+        ("missing clip_id", _del(("clip_id",)), b),
+        ("missing spot_timestamp_s", _del(("spot_timestamp_s",)), b),
+        ("bool spot_timestamp_s", _set(("spot_timestamp_s",), True), b),
+        ("missing bev_memory", _del(("bev_memory",)), b),
+        ("list bev_memory", _set(("bev_memory",), []), b),
+        ("missing resolution_m", _del(("bev_memory", "resolution_m")), b),
+        ("missing bounds_m", _del(("bev_memory", "bounds_m")), b),
+        ("bool bounds_m", _set(("bev_memory", "bounds_m"), [True, 25.0, -10.0, 70.0]), b),
+        ("missing cameras", _del(("cameras",)), b),
+        ("missing camera name", _del(("cameras", 0, "name")), b),
+        ("missing camera width", _del(("cameras", 0, "width")), b_nod),
+        ("bool width", _set(("cameras", 0, "width"), True), b_nod),
+        ("float height", _set(("cameras", 0, "height"), 24.0), b_nod),
+        ("camera entry not object", _set(("cameras", 0), "main"), b),
+        ("list extra_meta", _set(("extra_meta",), [1, 2, 3]), b),
+        ("null extra_meta", _set(("extra_meta",), None), b),
+        ("depth_cameras not list", _set(("depth_cameras",), "main"), b),
+        ("array shape not list", _set(("arrays", "points/xyz", "shape"), "16x3"), b),
+        ("array dtype not str", _set(("arrays", "points/xyz", "dtype"), 3), b),
+        ("coordinate_frame int", _set(("coordinate_frame",), 7), b),
+    ]
+    for label, fn, bundle in cases:
+        _expect(
+            BundleError,
+            lambda: mutate(fn, bundle),
+            f"expected BundleError for malformed manifest: {label}",
+        )
+
+    # Missing required arrays referenced by manifest -> BundleError, not KeyError
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "missing_arr"
+        save_rv_bundle(b, bdir)
+        arrays = _load_npz_arrays(bdir)
+        del arrays["points/xyz"]
+        _rewrite_npz(bdir, arrays)
+        m = _read_manifest(bdir)
+        del m["arrays"]["points/xyz"]
+        _write_manifest(bdir, m)
+        _expect(
+            BundleError,
+            lambda: load_rv_bundle(bdir),
+            "expected BundleError for missing points/xyz",
+        )
+
+
+def test_r2_overflow_safe_extreme_floats() -> None:
+    b = _small_bundle(n_cams=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for gp in (
+            np.array([1e200, 1e200, 1e200, 0.0]),
+            np.array([1e308, -1e308, 1e308, 1.0]),
+            np.array([0.0, 0.0, 1.0, 0.0]),
+            np.array([1e-5, 0.0, 0.0, 0.0]),
+        ):
+            bb = _replace(b, conditioning=_replace(b.conditioning, ground_plane=gp))
+            _rbs.validate_rv_bundle(bb)
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(
+                _replace(
+                    b,
+                    conditioning=_replace(
+                        b.conditioning, ground_plane=np.array([1e-9, 0.0, 0.0, 1.0])
+                    ),
+                )
+            ),
+            "expected BundleSchemaError for near-zero ground plane normal",
+        )
+        for ts in ([-1e308, 0.0, 1.0, 1e308], [0.0, 1.0, 2.0, 1e308], [-1e308, -1e308, -1e308, -1e308]):
+            bev = _replace(b.bev_memory, timestamps_s=np.array(ts, dtype=np.float64))
+            if ts[0] == ts[-1]:
+                _rbs._validate_bev_memory(bev)
+            else:
+                _expect(
+                    BundleSchemaError,
+                    lambda: _rbs._validate_bev_memory(bev),
+                    f"expected BundleSchemaError for overflowing span {ts}",
+                )
+        bev_dec = _replace(b.bev_memory, timestamps_s=np.array([1e308, -1e308, 0.0, 1.0], dtype=np.float64))
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs._validate_bev_memory(bev_dec),
+            "expected BundleSchemaError for decreasing extreme timestamps",
+        )
+        _expect(
+            BundleSchemaError,
+            lambda: trim_bev_memory_to_window(
+                _replace(b.bev_memory, timestamps_s=np.array([5.0, 4.0, 6.0, 7.0]))
+            ),
+            "expected BundleSchemaError for non-monotonic trim input",
+        )
+        cond = _replace(
+            b.conditioning,
+            pose_timestamps_s=np.array([1e308, -1e308, 0.0, 1.0, 2.0]),
+        )
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(_replace(b, conditioning=cond)),
+            "expected BundleSchemaError for decreasing extreme pose timestamps",
+        )
+
+
+def test_r2_max_points_argument_validated() -> None:
+    b = _small_bundle()
+    for bad in (True, False, -1, 2.5, "10", None):
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(b, max_points=bad),
+            f"expected BundleSchemaError for max_points={bad!r}",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            _expect(
+                BundleSchemaError,
+                lambda: save_rv_bundle(b, Path(td) / "s", max_points=bad),
+                f"expected BundleSchemaError for save max_points={bad!r}",
+            )
+            save_rv_bundle(b, Path(td) / "ok")
+            _expect(
+                BundleSchemaError,
+                lambda: load_rv_bundle(Path(td) / "ok", max_points=bad),
+                f"expected BundleSchemaError for load max_points={bad!r}",
+            )
+    _rbs.validate_rv_bundle(b, max_points=0 + 16)
+
+
+def test_r2_surviving_mutant_killers() -> None:
+    b = _small_bundle()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # M01: pickled object array inside payload.npz rejected (allow_pickle=False)
+        bdir = root / "m01"
+        save_rv_bundle(b, bdir)
+        arrays = _load_npz_arrays(bdir)
+        arrays["points/rgb"] = np.full(arrays["points/rgb"].shape, {"a": 1}, dtype=object)
+        _rewrite_npz(bdir, arrays)
+        exc = _expect(
+            BundleIntegrityError,
+            lambda: load_rv_bundle(bdir),
+            "expected BundleIntegrityError for pickled object array",
+        )
+        assert "allow_pickle=False" in str(exc), str(exc)
+
+        # M04: tampered manifest npz_bytes with matching npz_sha256
+        bdir = root / "m04"
+        save_rv_bundle(b, bdir)
+        m = _read_manifest(bdir)
+        m["npz_bytes"] = m["npz_bytes"] + 1
+        _write_manifest(bdir, m)
+        _expect(
+            BundleIntegrityError,
+            lambda: load_rv_bundle(bdir, verify_checksums=True),
+            "expected BundleIntegrityError for tampered manifest npz_bytes",
+        )
+
+        # M07: uncompressed_bytes small but sum(arrays[*].nbytes) > cap
+        bdir = root / "m07"
+        m = save_rv_bundle(b, bdir)
+        total = m["uncompressed_bytes"]
+        m["uncompressed_bytes"] = 10
+        biggest = max(m["arrays"], key=lambda k: m["arrays"][k]["nbytes"])
+        m["arrays"][biggest]["nbytes"] = total + 10_000
+        _write_manifest(bdir, m)
+        _expect(
+            BundleSizeCapError,
+            lambda: load_rv_bundle(bdir, max_uncompressed_bytes=total + 100),
+            "expected BundleSizeCapError when declared array nbytes sum exceeds cap",
+        )
+
+        # M08: manifest lies small, zip headers honest, but the FIRST decompressed
+        # array (sorted key "bev/ego_poses_4x4") alone exceeds the cap, so the
+        # actual-bytes cap must fire before any nbytes-mismatch check.
+        bdir = root / "m08"
+        bb = _small_bundle(bev_steps=64, bev_dt_s=0.2, bev_hw=(1, 1), n_cams=1)
+        m = save_rv_bundle(bb, bdir, compressed=True)
+        first_key = sorted(m["arrays"])[0]
+        assert first_key == "bev/ego_poses_4x4", first_key
+        cap = m["arrays"][first_key]["nbytes"] - 1
+        assert sum(v["nbytes"] for v in m["arrays"].values()) > cap
+        m["uncompressed_bytes"] = 1
+        for k in m["arrays"]:
+            m["arrays"][k]["nbytes"] = 1
+        _write_manifest(bdir, m)
+        exc = _expect(
+            BundleSizeCapError,
+            lambda: load_rv_bundle(bdir, max_uncompressed_bytes=cap),
+            "expected BundleSizeCapError from actual decompressed bytes > cap",
+        )
+        assert "decompressed bytes" in str(exc), str(exc)
+
+        # M28: missing / extra array key in payload.npz
+        for mode in ("missing", "extra"):
+            bdir = root / f"m28_{mode}"
+            save_rv_bundle(b, bdir)
+            arrays = _load_npz_arrays(bdir)
+            if mode == "missing":
+                arrays.pop("points/rgb")
+            else:
+                arrays["points/extra"] = np.zeros(3, dtype=np.float32)
+            _rewrite_npz(bdir, arrays)
+            _expect(
+                BundleIntegrityError,
+                lambda: load_rv_bundle(bdir),
+                f"expected BundleIntegrityError for {mode} array key",
+            )
+
+        # M29: manifest shape mismatch (same nbytes)
+        bdir = root / "m29"
+        save_rv_bundle(b, bdir)
+        m = _read_manifest(bdir)
+        shp = m["arrays"]["points/xyz"]["shape"]
+        assert shp == [16, 3]
+        m["arrays"]["points/xyz"]["shape"] = [3, 16]
+        _write_manifest(bdir, m)
+        _expect(
+            BundleIntegrityError,
+            lambda: load_rv_bundle(bdir),
+            "expected BundleIntegrityError for manifest shape mismatch",
+        )
+
+        # M30: manifest dtype mismatch (same itemsize => same nbytes & sha)
+        bdir = root / "m30"
+        save_rv_bundle(b, bdir)
+        m = _read_manifest(bdir)
+        assert m["arrays"]["points/xyz"]["dtype"] == "float32"
+        m["arrays"]["points/xyz"]["dtype"] = "int32"
+        _write_manifest(bdir, m)
+        _expect(
+            BundleIntegrityError,
+            lambda: load_rv_bundle(bdir),
+            "expected BundleIntegrityError for manifest dtype mismatch",
+        )
+
+    # M17 / M18: gt_* prefix and *_gt suffix keys
+    for key in ("gt_lanes", "lanes_gt", "GT_Lanes", "Lanes_GT"):
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(_replace(b, extra_meta={"nested": {key: 1}})),
+            f"expected BundleSchemaError for forbidden GT key {key!r}",
+        )
+
+    c0 = b.cameras[0]
+    # M20: fx <= 0 and fy <= 0
+    for (i, j) in ((0, 0), (1, 1)):
+        k = c0.intrinsics.copy()
+        k[i, j] = 0.0
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(_replace(b, cameras=(_replace(c0, intrinsics=k),) + b.cameras[1:])),
+            f"expected BundleSchemaError for focal length <= 0 at {(i, j)}",
+        )
+        k[i, j] = -5.0
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(_replace(b, cameras=(_replace(c0, intrinsics=k),) + b.cameras[1:])),
+            f"expected BundleSchemaError for negative focal length at {(i, j)}",
+        )
+
+    # M21: fov_deg >= 180
+    for fov in (180.0, 200.0):
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(_replace(b, cameras=(_replace(c0, fov_deg=fov),) + b.cameras[1:])),
+            f"expected BundleSchemaError for fov_deg={fov}",
+        )
+
+    # M22: invalid extrinsic_convention
+    _expect(
+        BundleSchemaError,
+        lambda: _rbs.validate_rv_bundle(
+            _replace(b, cameras=(_replace(c0, extrinsic_convention="T_world_from_cam"),) + b.cameras[1:])
+        ),
+        "expected BundleSchemaError for invalid extrinsic_convention",
+    )
+
+    # M23: confidence outside [0, 1]
+    for bad_val, idx in ((1.5, 0), (-0.1, 1)):
+        conf = b.points.confidence.copy()
+        conf[idx] = bad_val
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(_replace(b, points=_replace(b.points, confidence=conf))),
+            f"expected BundleSchemaError for confidence {bad_val}",
+        )
+
+    # M24: n > max_points
+    _expect(
+        BundleSchemaError,
+        lambda: _rbs.validate_rv_bundle(b, max_points=15),
+        "expected BundleSchemaError for n > max_points",
+    )
+    _rbs.validate_rv_bundle(b, max_points=16)
+
+    # M25: unpaired pose trajectory / timestamps
+    for kw in ({"pose_trajectory_4x4": None}, {"pose_timestamps_s": None}):
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(_replace(b, conditioning=_replace(b.conditioning, **kw))),
+            f"expected BundleSchemaError for unpaired pose trajectory {kw}",
+        )
+
+    # M26: non-monotonic pose timestamps
+    pts = b.conditioning.pose_timestamps_s.copy()
+    pts[3] = pts[2] - 0.25
+    _expect(
+        BundleSchemaError,
+        lambda: _rbs.validate_rv_bundle(
+            _replace(b, conditioning=_replace(b.conditioning, pose_timestamps_s=pts))
+        ),
+        "expected BundleSchemaError for non-monotonic pose_timestamps_s",
+    )
+
+    # M32: invalid bounds ordering
+    for bounds in ((25.0, -25.0, -10.0, 70.0), (-25.0, 25.0, 70.0, -10.0), (1.0, 1.0, -1.0, 1.0)):
+        _expect(
+            BundleSchemaError,
+            lambda: _rbs.validate_rv_bundle(_replace(b, bev_memory=_replace(b.bev_memory, bounds_m=bounds))),
+            f"expected BundleSchemaError for bounds_m={bounds}",
+        )
+
+    # M34: duplicate camera names
+    _expect(
+        BundleSchemaError,
+        lambda: _rbs.validate_rv_bundle(_replace(b, cameras=b.cameras + (c0,))),
+        "expected BundleSchemaError for duplicate camera names",
+    )
+
+    # M35: unknown camera key in support_masks
+    sm = dict(b.conditioning.support_masks)
+    sm["ghost_cam"] = np.ones((24, 32), dtype=np.bool_)
+    _expect(
+        BundleSchemaError,
+        lambda: _rbs.validate_rv_bundle(
+            _replace(b, conditioning=_replace(b.conditioning, support_masks=sm))
+        ),
+        "expected BundleSchemaError for unknown camera in support_masks",
+    )
+
+
+def test_r2_total_bytes_fixed_point_exact() -> None:
+    for n in (0, 16, 5000):
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "fp"
+            m = save_rv_bundle(_small_bundle(n_points=n), bdir, compressed=False)
+            on_disk = (bdir / "payload.npz").stat().st_size + (bdir / "manifest.json").stat().st_size
+            assert m["total_bytes"] == on_disk, (m["total_bytes"], on_disk)
+            assert _read_manifest(bdir)["total_bytes"] == on_disk
+
+
 def main() -> int:
     tests = [
         test_lossless_round_trip_compressed_and_uncompressed,
@@ -612,6 +1399,16 @@ def main() -> int:
         test_schema_and_numeric_validation_rejects_bad_inputs,
         test_atomic_overwrite_manifest_inspect_and_cli,
         test_static_isolation_pure_stdlib_numpy,
+        test_r2_zip_bomb_lying_manifest_rejected_before_decompression,
+        test_r2_zip_bomb_forged_zip_header_bounded_streaming,
+        test_r2_actual_decompressed_cap_with_honest_small_manifest,
+        test_r2_whitespace_camera_names_rejected,
+        test_r2_manifest_parse_hardening,
+        test_r2_strict_manifest_field_validation_on_load,
+        test_r2_overflow_safe_extreme_floats,
+        test_r2_max_points_argument_validated,
+        test_r2_surviving_mutant_killers,
+        test_r2_total_bytes_fixed_point_exact,
     ]
     for fn in tests:
         fn()

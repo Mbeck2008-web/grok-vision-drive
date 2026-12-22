@@ -16,22 +16,27 @@ Guarantees:
 - Pure stdlib + NumPy (zero torch/cv2/beamngpy/safety-path imports, 0 VRAM).
 - Lossless bit-exact round-trip for every tensor and metadata field.
 - Zip-bomb & budget protection: enforces ``max_bundle_bytes`` (on-disk) and
-  ``max_uncompressed_bytes`` (in-memory) on both save and load (checked before
-  decompressing ``payload.npz``).
+  ``max_uncompressed_bytes`` (in-memory) on both save and load. On load the
+  ``payload.npz`` members are streamed through a bounded reader whose budget is
+  derived only from the caller cap (never from ``manifest.json``), so neither a
+  lying manifest nor a forged zip header can force decompression past the cap.
 - Atomic writes (temp file + fsync + ``os.replace``); failed or over-cap saves
   leave no partial bundle behind.
 - SHA-256 integrity verification for ``payload.npz`` and every individual array;
-  ``allow_pickle=False`` on load; rejects path traversal and sim-GT metadata keys.
+  ``allow_pickle`` disabled on load; rejects path traversal and sim-GT metadata keys.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as _dt
 import hashlib
+import io
 import json
 import math
 import os
+import sys
 import tempfile
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -48,6 +53,9 @@ DEFAULT_MAX_POINTS = 500_000
 DEFAULT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024        # 64 MiB on-disk per spot
 DEFAULT_MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB in-memory safety cap
 DEFAULT_MAX_MANIFEST_BYTES = 4 * 1024 * 1024        # 4 MiB manifest cap
+# Per .npy member slack for the .npy preamble/header on top of the array bytes.
+_NPY_MEMBER_SLACK_BYTES = 4096
+_STREAM_CHUNK_BYTES = 64 * 1024
 
 CANONICAL_8_CAMS: tuple[str, ...] = (
     "narrow",
@@ -303,6 +311,10 @@ def _validate_camera(cam: CameraCalibration) -> None:
     if not isinstance(cam, CameraCalibration):
         raise BundleSchemaError(f"camera must be CameraCalibration, got {type(cam).__name__}")
     _require_non_empty_str(cam.name, "camera.name")
+    if cam.name != cam.name.strip():
+        raise BundleSchemaError(
+            f"camera.name must not have leading/trailing whitespace: {cam.name!r}"
+        )
     if "/" in cam.name or "\\" in cam.name or ".." in cam.name:
         raise BundleSchemaError(f"camera.name contains invalid path characters: {cam.name!r}")
     _require_int(cam.width, f"camera[{cam.name}].width", minimum=1)
@@ -339,6 +351,7 @@ def _validate_camera(cam: CameraCalibration) -> None:
 
 
 def _validate_points(pts: PointCloud3D, *, max_points: int = DEFAULT_MAX_POINTS) -> None:
+    max_points = _require_int(max_points, "max_points", minimum=0)
     if not isinstance(pts, PointCloud3D):
         raise BundleSchemaError(f"points must be PointCloud3D, got {type(pts).__name__}")
     xyz = _require_ndarray(pts.xyz, "points.xyz", ndim=2, shape_tail=(3,), allowed_kinds="f")
@@ -375,13 +388,17 @@ def _validate_bev_memory(bev: BevMemory15s) -> None:
     ts = _require_ndarray(
         bev.timestamps_s, "bev_memory.timestamps_s", exact_shape=(t,), allowed_kinds="f"
     )
-    if t > 1 and bool(np.any(np.diff(ts) < 0.0)):
+    if t > 1 and bool(np.any(ts[1:] < ts[:-1])):
         raise BundleSchemaError("bev_memory.timestamps_s must be non-decreasing")
     window_s = _require_finite_float(
         bev.window_s, "bev_memory.window_s", strictly_positive=True
     )
-    span_s = float(ts[-1] - ts[0]) if t > 1 else 0.0
-    if span_s > window_s + 1e-6:
+    span_s = 0.0
+    if t > 1:
+        with np.errstate(over="ignore", invalid="ignore"):
+            span_s = float(ts[-1] - ts[0])
+    # A non-finite span means the finite endpoints overflowed float64 -> definitely > window.
+    if not math.isfinite(span_s) or span_s > window_s + 1e-6:
         raise BundleSchemaError(
             f"bev_memory span {span_s:.3f}s exceeds configured window_s={window_s:.3f}s; "
             f"call trim_bev_memory_to_window() first"
@@ -485,7 +502,7 @@ def _validate_conditioning(
             exact_shape=(m,),
             allowed_kinds="f",
         )
-        if m > 1 and bool(np.any(np.diff(pts) < 0.0)):
+        if m > 1 and bool(np.any(pts[1:] < pts[:-1])):
             raise BundleSchemaError("conditioning.pose_timestamps_s must be non-decreasing")
 
     if cond.ground_plane is not None:
@@ -495,7 +512,11 @@ def _validate_conditioning(
             exact_shape=(4,),
             allowed_kinds="f",
         )
-        if float(np.linalg.norm(gp[:3])) <= 1e-6:
+        # Overflow-safe norm: scale by max|.| before squaring (1e200 components).
+        normal = np.abs(np.asarray(gp[:3], dtype=np.float64))
+        max_abs = float(np.max(normal))
+        normal_norm = max_abs * float(np.linalg.norm(normal / max_abs)) if max_abs > 0.0 else 0.0
+        if normal_norm <= 1e-6:
             raise BundleSchemaError(
                 "conditioning.ground_plane normal (a, b, c) must be non-zero"
             )
@@ -507,6 +528,7 @@ def validate_rv_bundle(
     max_points: int = DEFAULT_MAX_POINTS,
 ) -> dict[str, Any]:
     """Validate an ``RvBundle`` against the v1 schema and return clean ``extra_meta``."""
+    max_points = _require_int(max_points, "max_points", minimum=0)
     if not isinstance(bundle, RvBundle):
         raise BundleSchemaError(f"bundle must be RvBundle, got {type(bundle).__name__}")
     _require_non_empty_str(bundle.bundle_id, "bundle.bundle_id")
@@ -603,7 +625,7 @@ def trim_bev_memory_to_window(
     ts = _require_ndarray(bev.timestamps_s, "bev.timestamps_s", ndim=1, allowed_kinds="f")
     if ts.shape[0] < 1:
         raise BundleSchemaError("bev.timestamps_s must be non-empty")
-    if ts.shape[0] > 1 and bool(np.any(np.diff(ts) < 0.0)):
+    if ts.shape[0] > 1 and bool(np.any(ts[1:] < ts[:-1])):
         raise BundleSchemaError("bev.timestamps_s must be non-decreasing")
     cutoff = float(ts[-1]) - win - 1e-9
     keep = ts >= cutoff
@@ -661,6 +683,7 @@ def save_rv_bundle(
     """
     cap_disk = _require_int(max_bundle_bytes, "max_bundle_bytes", minimum=1)
     cap_mem = _require_int(max_uncompressed_bytes, "max_uncompressed_bytes", minimum=1)
+    max_points = _require_int(max_points, "max_points", minimum=0)
     clean_meta = validate_rv_bundle(bundle, max_points=max_points)
 
     out_dir = Path(bundle_dir)
@@ -744,6 +767,7 @@ def save_rv_bundle(
         }
 
         # Exact total_bytes fixed-point (manifest size depends on total_bytes digit count)
+        raw_json = b""
         for _ in range(4):
             raw_json = json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False).encode(
                 "utf-8"
@@ -752,9 +776,13 @@ def save_rv_bundle(
             if new_total == manifest["total_bytes"]:
                 break
             manifest["total_bytes"] = new_total
-        raw_json = json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
-        manifest["total_bytes"] = npz_bytes + len(raw_json)
-        raw_json = json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False).encode("utf-8")
+        else:
+            # Digit count still changing after 4 rounds cannot happen for sane sizes;
+            # re-serialize once so the written JSON always matches total_bytes.
+            manifest["total_bytes"] = npz_bytes + len(raw_json)
+            raw_json = json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False).encode(
+                "utf-8"
+            )
 
         if manifest["total_bytes"] > cap_disk:
             raise BundleSizeCapError(
@@ -777,6 +805,110 @@ def save_rv_bundle(
         raise
 
 
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-RFC-8259 JSON constant {name!r} is not allowed")
+
+
+def _require_manifest_key(mapping: Mapping[str, Any], key: str, where: str) -> Any:
+    if key not in mapping:
+        raise BundleSchemaError(f"manifest missing required key {where}.{key}")
+    return mapping[key]
+
+
+def _require_manifest_str_list(val: Any, where: str) -> list[str]:
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise BundleSchemaError(f"{where} must be a list of strings, got {val!r}")
+    return list(val)
+
+
+def _validate_manifest_structure(manifest: dict[str, Any]) -> None:
+    """Strictly type-check manifest fields used to reconstruct an ``RvBundle``.
+
+    Never coerces (``null`` -> ``"None"``, ``true`` -> ``1``); raises
+    ``BundleSchemaError`` instead of raw ``KeyError``/``TypeError``.
+    """
+    _require_non_empty_str(_require_manifest_key(manifest, "bundle_id", "manifest"), "manifest.bundle_id")
+    _require_non_empty_str(_require_manifest_key(manifest, "clip_id", "manifest"), "manifest.clip_id")
+    _require_finite_float(
+        _require_manifest_key(manifest, "spot_timestamp_s", "manifest"), "manifest.spot_timestamp_s"
+    )
+    if "coordinate_frame" in manifest:
+        _require_non_empty_str(manifest["coordinate_frame"], "manifest.coordinate_frame")
+    if "compressed" in manifest and not isinstance(manifest["compressed"], bool):
+        raise BundleSchemaError(f"manifest.compressed must be a bool, got {manifest['compressed']!r}")
+
+    bev_meta = _require_manifest_key(manifest, "bev_memory", "manifest")
+    if not isinstance(bev_meta, dict):
+        raise BundleSchemaError("manifest.bev_memory must be an object")
+    bounds_list = _require_manifest_key(bev_meta, "bounds_m", "manifest.bev_memory")
+    if not isinstance(bounds_list, list) or len(bounds_list) != 4:
+        raise BundleSchemaError("manifest.bev_memory.bounds_m must be a 4-element list")
+    for i, v in enumerate(bounds_list):
+        _require_finite_float(v, f"manifest.bev_memory.bounds_m[{i}]")
+    _require_finite_float(
+        _require_manifest_key(bev_meta, "resolution_m", "manifest.bev_memory"),
+        "manifest.bev_memory.resolution_m",
+        strictly_positive=True,
+    )
+    if "window_s" in bev_meta:
+        _require_finite_float(bev_meta["window_s"], "manifest.bev_memory.window_s", strictly_positive=True)
+    if "channel_names" in bev_meta:
+        _require_manifest_str_list(bev_meta["channel_names"], "manifest.bev_memory.channel_names")
+
+    cameras_meta = _require_manifest_key(manifest, "cameras", "manifest")
+    if not isinstance(cameras_meta, list) or not cameras_meta:
+        raise BundleSchemaError("manifest.cameras must be a non-empty list")
+    for i, cinfo in enumerate(cameras_meta):
+        where = f"manifest.cameras[{i}]"
+        if not isinstance(cinfo, dict):
+            raise BundleSchemaError(f"{where} must be an object")
+        cname = _require_non_empty_str(_require_manifest_key(cinfo, "name", where), f"{where}.name")
+        raw_name = cinfo["name"]
+        if raw_name != raw_name.strip():
+            raise BundleSchemaError(f"{where}.name must not have leading/trailing whitespace: {raw_name!r}")
+        del cname
+        _require_int(_require_manifest_key(cinfo, "width", where), f"{where}.width", minimum=1)
+        _require_int(_require_manifest_key(cinfo, "height", where), f"{where}.height", minimum=1)
+        if "distortion" in cinfo:
+            dist = cinfo["distortion"]
+            if not isinstance(dist, list):
+                raise BundleSchemaError(f"{where}.distortion must be a list")
+            for j, d in enumerate(dist):
+                _require_finite_float(d, f"{where}.distortion[{j}]")
+        if cinfo.get("fov_deg") is not None:
+            _require_finite_float(cinfo["fov_deg"], f"{where}.fov_deg", strictly_positive=True)
+        if "extrinsic_convention" in cinfo and not isinstance(cinfo["extrinsic_convention"], str):
+            raise BundleSchemaError(f"{where}.extrinsic_convention must be a string")
+
+    for key in ("depth_cameras", "support_cameras"):
+        if key in manifest:
+            _require_manifest_str_list(manifest[key], f"manifest.{key}")
+
+    arrays_meta = _require_manifest_key(manifest, "arrays", "manifest")
+    if not isinstance(arrays_meta, dict) or not arrays_meta:
+        raise BundleSchemaError("manifest.arrays must be a non-empty object")
+    for k, info in arrays_meta.items():
+        if not isinstance(info, dict):
+            raise BundleSchemaError(f"manifest.arrays[{k!r}] must be an object")
+        shape = _require_manifest_key(info, "shape", f"manifest.arrays[{k!r}]")
+        if not isinstance(shape, list):
+            raise BundleSchemaError(f"manifest.arrays[{k!r}].shape must be a list")
+        for d in shape:
+            _require_int(d, f"manifest.arrays[{k!r}].shape[]", minimum=0)
+        if not isinstance(_require_manifest_key(info, "dtype", f"manifest.arrays[{k!r}]"), str):
+            raise BundleSchemaError(f"manifest.arrays[{k!r}].dtype must be a string")
+        _require_int(
+            _require_manifest_key(info, "nbytes", f"manifest.arrays[{k!r}]"),
+            f"manifest.arrays[{k!r}].nbytes",
+            minimum=0,
+        )
+
+    if "extra_meta" in manifest and not isinstance(manifest["extra_meta"], Mapping):
+        raise BundleSchemaError(
+            f"manifest.extra_meta must be an object, got {type(manifest['extra_meta']).__name__}"
+        )
+
+
 def inspect_rv_bundle_manifest(
     bundle_dir: str | Path,
     *,
@@ -788,18 +920,29 @@ def inspect_rv_bundle_manifest(
     manifest_path = bdir / DEFAULT_MANIFEST_FILENAME
     if not manifest_path.is_file():
         raise BundleIntegrityError(f"missing manifest.json at {manifest_path}")
+    if manifest_path.resolve().parent != bdir.resolve():
+        raise BundleIntegrityError(
+            f"manifest.json escapes bundle directory via symlink: {manifest_path}"
+        )
     man_size = int(manifest_path.stat().st_size)
     if man_size > cap_man:
         raise BundleSizeCapError(
             f"manifest.json size {man_size} B exceeds max_manifest_bytes={cap_man} B"
         )
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw_text = manifest_path.read_bytes().decode("utf-8")
+        manifest = json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise BundleIntegrityError(f"failed to parse manifest.json: {exc}") from exc
 
     if not isinstance(manifest, dict):
         raise BundleSchemaError("manifest.json root must be a JSON object")
+    schema_version = manifest.get("schema_version")
+    if isinstance(schema_version, bool):
+        raise BundleSchemaError(
+            f"unsupported bundle schema_version {schema_version!r} (bool); "
+            f"expected int {BUNDLE_SCHEMA_VERSION}"
+        )
     if manifest.get("schema_version") != BUNDLE_SCHEMA_VERSION:
         raise BundleSchemaError(
             f"unsupported bundle schema_version {manifest.get('schema_version')!r}; "
@@ -807,6 +950,84 @@ def inspect_rv_bundle_manifest(
         )
     _require_safe_filename(manifest.get("npz_filename"), "manifest.npz_filename")
     return manifest
+
+
+_REQUIRED_ARRAY_KEYS: tuple[str, ...] = (
+    "points/xyz",
+    "bev/grid",
+    "bev/timestamps_s",
+    "bev/ego_poses_4x4",
+    "cond/ego_pose_4x4",
+)
+
+
+def _read_npz_members_bounded(npz_path: Path, cap_mem: int) -> dict[str, np.ndarray]:
+    """Decompress every ``payload.npz`` member through a budget derived ONLY from ``cap_mem``.
+
+    The budget never trusts ``manifest.json``. Each member is streamed in chunks and
+    the read stops as soon as the running decompressed total passes the budget, so a
+    lying manifest or a forged zip header cannot make us materialize more than
+    ``cap_mem`` (+ small per-member .npy header slack) bytes. Members are parsed with
+    ``np.lib.format.read_array`` with pickle disabled.
+    """
+    members: dict[str, np.ndarray] = {}
+    try:
+        with zipfile.ZipFile(npz_path) as zf:
+            infos = zf.infolist()
+            budget = cap_mem + _NPY_MEMBER_SLACK_BYTES * max(1, len(infos))
+            # Cheap header-only pre-check (zip central directory; no decompression).
+            declared_total = 0
+            seen: set[str] = set()
+            for zi in infos:
+                if zi.filename in seen:
+                    raise BundleIntegrityError(f"duplicate member {zi.filename!r} in payload archive")
+                seen.add(zi.filename)
+                if not zi.filename.endswith(".npy"):
+                    raise BundleIntegrityError(
+                        f"unexpected non-.npy member {zi.filename!r} in payload archive"
+                    )
+                if zi.flag_bits & 0x1:
+                    raise BundleIntegrityError(f"encrypted member {zi.filename!r} in payload archive")
+                if zi.file_size > budget:
+                    raise BundleSizeCapError(
+                        f"zip member {zi.filename!r} declares {zi.file_size} B uncompressed, "
+                        f"exceeds max_uncompressed_bytes={cap_mem} B"
+                    )
+                declared_total += int(zi.file_size)
+            if declared_total > budget:
+                raise BundleSizeCapError(
+                    f"zip members declare {declared_total} B uncompressed, "
+                    f"exceeds max_uncompressed_bytes={cap_mem} B"
+                )
+
+            streamed_total = 0
+            for zi in infos:
+                buf = io.BytesIO()
+                with zf.open(zi, "r") as fh:
+                    while True:
+                        chunk = fh.read(_STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        streamed_total += len(chunk)
+                        if streamed_total > budget:
+                            raise BundleSizeCapError(
+                                f"decompressed payload exceeds max_uncompressed_bytes={cap_mem} B "
+                                f"(bounded read stopped at {streamed_total} B)"
+                            )
+                        buf.write(chunk)
+                buf.seek(0)
+                arr = np.lib.format.read_array(buf, allow_pickle=False)
+                if buf.read(1):
+                    raise BundleIntegrityError(
+                        f"trailing bytes after array in zip member {zi.filename!r}"
+                    )
+                arr = np.ascontiguousarray(arr)
+                members[zi.filename[: -len(".npy")]] = arr
+    except BundleError:
+        raise
+    except Exception as exc:
+        raise BundleIntegrityError(f"failed to load payload archive {npz_path}: {exc}") from exc
+    return members
 
 
 def load_rv_bundle(
@@ -820,6 +1041,7 @@ def load_rv_bundle(
     """Load, size-check, and integrity-verify a saved Reality View conditioning bundle."""
     cap_disk = _require_int(max_bundle_bytes, "max_bundle_bytes", minimum=1)
     cap_mem = _require_int(max_uncompressed_bytes, "max_uncompressed_bytes", minimum=1)
+    max_points = _require_int(max_points, "max_points", minimum=0)
 
     bdir = Path(bundle_dir)
     manifest = inspect_rv_bundle_manifest(bdir)
@@ -830,7 +1052,7 @@ def load_rv_bundle(
     if not npz_path.is_file():
         raise BundleIntegrityError(f"missing payload archive at {npz_path}")
 
-    # Pre-decompression size checks (zip-bomb defense)
+    # On-disk cap (zip-bomb defense, part 1)
     actual_manifest_bytes = int((bdir / DEFAULT_MANIFEST_FILENAME).stat().st_size)
     actual_npz_bytes = int(npz_path.stat().st_size)
     actual_total_bytes = actual_manifest_bytes + actual_npz_bytes
@@ -838,6 +1060,8 @@ def load_rv_bundle(
         raise BundleSizeCapError(
             f"bundle on-disk size {actual_total_bytes} B exceeds max_bundle_bytes={cap_disk} B"
         )
+
+    _validate_manifest_structure(manifest)
 
     declared_uncomp = _require_int(
         manifest.get("uncompressed_bytes"), "manifest.uncompressed_bytes", minimum=0
@@ -847,13 +1071,9 @@ def load_rv_bundle(
             f"manifest uncompressed_bytes {declared_uncomp} B exceeds max_uncompressed_bytes={cap_mem} B"
         )
 
-    arrays_meta = manifest.get("arrays")
-    if not isinstance(arrays_meta, dict) or not arrays_meta:
-        raise BundleSchemaError("manifest.arrays must be a non-empty object")
+    arrays_meta = manifest["arrays"]
     sum_declared_nbytes = 0
     for k, info in arrays_meta.items():
-        if not isinstance(info, dict):
-            raise BundleSchemaError(f"manifest.arrays[{k!r}] must be an object")
         sum_declared_nbytes += _require_int(info.get("nbytes"), f"arrays[{k}].nbytes", minimum=0)
     if sum_declared_nbytes > cap_mem:
         raise BundleSizeCapError(
@@ -872,51 +1092,54 @@ def load_rv_bundle(
                 f"payload SHA-256 mismatch: actual={actual_sha} vs manifest={manifest.get('npz_sha256')}"
             )
 
-    loaded_arrays: dict[str, np.ndarray] = {}
+    # Zip-bomb defense, part 2: bounded streaming decompression independent of the manifest.
+    loaded_arrays = _read_npz_members_bounded(npz_path, cap_mem)
+    archive_keys = set(loaded_arrays)
+    expected_keys = set(arrays_meta.keys())
+    if archive_keys != expected_keys:
+        missing = sorted(expected_keys - archive_keys)
+        extra = sorted(archive_keys - expected_keys)
+        raise BundleIntegrityError(
+            f"payload key mismatch: missing={missing}, extra={extra}"
+        )
     actual_uncomp = 0
-    try:
-        with np.load(npz_path, allow_pickle=False) as zf:
-            archive_keys = set(zf.files)
-            expected_keys = set(arrays_meta.keys())
-            if archive_keys != expected_keys:
-                missing = sorted(expected_keys - archive_keys)
-                extra = sorted(archive_keys - expected_keys)
+    for key in sorted(expected_keys):
+        info = arrays_meta[key]
+        arr = loaded_arrays[key]
+        actual_uncomp += int(arr.nbytes)
+        if actual_uncomp > cap_mem:
+            raise BundleSizeCapError(
+                f"decompressed bytes {actual_uncomp} B exceeds max_uncompressed_bytes={cap_mem} B"
+            )
+        if list(arr.shape) != list(info["shape"]):
+            raise BundleIntegrityError(
+                f"array {key!r} shape mismatch: {list(arr.shape)} vs {info['shape']}"
+            )
+        if str(arr.dtype) != str(info["dtype"]):
+            raise BundleIntegrityError(
+                f"array {key!r} dtype mismatch: {arr.dtype} vs {info['dtype']}"
+            )
+        if int(arr.nbytes) != int(info["nbytes"]):
+            raise BundleIntegrityError(
+                f"array {key!r} nbytes mismatch: {arr.nbytes} vs {info['nbytes']}"
+            )
+        if verify_checksums:
+            arr_sha = _array_sha256(arr)
+            if arr_sha != info.get("sha256"):
                 raise BundleIntegrityError(
-                    f"payload key mismatch: missing={missing}, extra={extra}"
+                    f"array {key!r} SHA-256 mismatch: {arr_sha} vs {info.get('sha256')}"
                 )
-            for key in sorted(expected_keys):
-                info = arrays_meta[key]
-                arr = np.ascontiguousarray(zf[key])
-                actual_uncomp += int(arr.nbytes)
-                if actual_uncomp > cap_mem:
-                    raise BundleSizeCapError(
-                        f"decompressed bytes {actual_uncomp} B exceeds max_uncompressed_bytes={cap_mem} B"
-                    )
-                if list(arr.shape) != list(info["shape"]):
-                    raise BundleIntegrityError(
-                        f"array {key!r} shape mismatch: {list(arr.shape)} vs {info['shape']}"
-                    )
-                if str(arr.dtype) != str(info["dtype"]):
-                    raise BundleIntegrityError(
-                        f"array {key!r} dtype mismatch: {arr.dtype} vs {info['dtype']}"
-                    )
-                if int(arr.nbytes) != int(info["nbytes"]):
-                    raise BundleIntegrityError(
-                        f"array {key!r} nbytes mismatch: {arr.nbytes} vs {info['nbytes']}"
-                    )
-                if verify_checksums:
-                    arr_sha = _array_sha256(arr)
-                    if arr_sha != info.get("sha256"):
-                        raise BundleIntegrityError(
-                            f"array {key!r} SHA-256 mismatch: {arr_sha} vs {info.get('sha256')}"
-                        )
-                loaded_arrays[key] = arr
-    except BundleError:
-        raise
-    except Exception as exc:
-        raise BundleIntegrityError(f"failed to load payload archive {npz_path}: {exc}") from exc
 
-    # Reconstruct typed dataclasses
+    for req in _REQUIRED_ARRAY_KEYS:
+        if req not in loaded_arrays:
+            raise BundleIntegrityError(f"payload archive missing required array {req!r}")
+
+    def _need(key: str) -> np.ndarray:
+        if key not in loaded_arrays:
+            raise BundleIntegrityError(f"payload archive missing array {key!r} referenced by manifest")
+        return loaded_arrays[key]
+
+    # Reconstruct typed dataclasses (manifest fields already strictly typed above)
     points = PointCloud3D(
         xyz=loaded_arrays["points/xyz"],
         rgb=loaded_arrays.get("points/rgb"),
@@ -925,10 +1148,8 @@ def load_rv_bundle(
         timestamps_s=loaded_arrays.get("points/timestamps_s"),
     )
 
-    bev_meta = manifest.get("bev_memory") or {}
-    bounds_list = bev_meta.get("bounds_m")
-    if not isinstance(bounds_list, list) or len(bounds_list) != 4:
-        raise BundleSchemaError("manifest.bev_memory.bounds_m must be a 4-element list")
+    bev_meta = manifest["bev_memory"]
+    bounds_list = bev_meta["bounds_m"]
     bev_memory = BevMemory15s(
         grid=loaded_arrays["bev/grid"],
         timestamps_s=loaded_arrays["bev/timestamps_s"],
@@ -944,34 +1165,29 @@ def load_rv_bundle(
         channel_names=tuple(bev_meta.get("channel_names", ())),
     )
 
-    cameras_meta = manifest.get("cameras")
-    if not isinstance(cameras_meta, list) or not cameras_meta:
-        raise BundleSchemaError("manifest.cameras must be a non-empty list")
     cameras: list[CameraCalibration] = []
-    for cinfo in cameras_meta:
-        cname = str(cinfo["name"])
+    for cinfo in manifest["cameras"]:
+        cname = cinfo["name"]
         cameras.append(
             CameraCalibration(
                 name=cname,
-                width=int(cinfo["width"]),
-                height=int(cinfo["height"]),
-                intrinsics=loaded_arrays[f"cam/{cname}/intrinsics"],
-                extrinsics=loaded_arrays[f"cam/{cname}/extrinsics"],
+                width=cinfo["width"],
+                height=cinfo["height"],
+                intrinsics=_need(f"cam/{cname}/intrinsics"),
+                extrinsics=_need(f"cam/{cname}/extrinsics"),
                 distortion=tuple(float(x) for x in cinfo.get("distortion", ())),
                 fov_deg=None if cinfo.get("fov_deg") is None else float(cinfo["fov_deg"]),
-                extrinsic_convention=str(
-                    cinfo.get("extrinsic_convention", DEFAULT_EXTRINSIC_CONVENTION)
+                extrinsic_convention=cinfo.get(
+                    "extrinsic_convention", DEFAULT_EXTRINSIC_CONVENTION
                 ),
             )
         )
 
     depth_maps = {
-        str(cname): loaded_arrays[f"cond/depth/{cname}"]
-        for cname in manifest.get("depth_cameras", [])
+        cname: _need(f"cond/depth/{cname}") for cname in manifest.get("depth_cameras", [])
     }
     support_masks = {
-        str(cname): loaded_arrays[f"cond/support/{cname}"]
-        for cname in manifest.get("support_cameras", [])
+        cname: _need(f"cond/support/{cname}") for cname in manifest.get("support_cameras", [])
     }
     conditioning = ConditioningMaps(
         depth_maps=depth_maps,
@@ -983,15 +1199,15 @@ def load_rv_bundle(
     )
 
     bundle = RvBundle(
-        bundle_id=str(manifest["bundle_id"]),
-        clip_id=str(manifest["clip_id"]),
+        bundle_id=manifest["bundle_id"],
+        clip_id=manifest["clip_id"],
         spot_timestamp_s=float(manifest["spot_timestamp_s"]),
         points=points,
         bev_memory=bev_memory,
         conditioning=conditioning,
         cameras=tuple(cameras),
-        coordinate_frame=str(manifest.get("coordinate_frame", DEFAULT_COORDINATE_FRAME)),
-        extra_meta=dict(manifest.get("extra_meta") or {}),
+        coordinate_frame=manifest.get("coordinate_frame", DEFAULT_COORDINATE_FRAME),
+        extra_meta=dict(manifest["extra_meta"]) if "extra_meta" in manifest else {},
     )
     validate_rv_bundle(bundle, max_points=max_points)
     return bundle
@@ -1018,13 +1234,23 @@ def verify_rv_bundle(
     except Exception as exc:
         errors.append(f"{type(exc).__name__}: {exc}")
 
+    def _report_int(key: str) -> int:
+        val = manifest.get(key, 0)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            if key in manifest:
+                errors.append(f"BundleSchemaError: manifest.{key} must be a non-negative int, got {val!r}")
+            return 0
+        return val
+
+    report_total_bytes = _report_int("total_bytes")
+    report_uncompressed_bytes = _report_int("uncompressed_bytes")
     return {
         "ok": len(errors) == 0,
         "bundle_dir": str(bdir),
-        "bundle_id": manifest.get("bundle_id", ""),
-        "clip_id": manifest.get("clip_id", ""),
-        "total_bytes": int(manifest.get("total_bytes", 0)),
-        "uncompressed_bytes": int(manifest.get("uncompressed_bytes", 0)),
+        "bundle_id": manifest.get("bundle_id", "") if isinstance(manifest.get("bundle_id", ""), str) else "",
+        "clip_id": manifest.get("clip_id", "") if isinstance(manifest.get("clip_id", ""), str) else "",
+        "total_bytes": report_total_bytes,
+        "uncompressed_bytes": report_uncompressed_bytes,
         "array_count": len(manifest.get("arrays", {})) if isinstance(manifest.get("arrays"), dict) else 0,
         "errors": errors,
     }
@@ -1045,19 +1271,14 @@ def _cli(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.cmd == "inspect":
-        m = inspect_rv_bundle_manifest(args.bundle_dir)
-        summary = {
-            "bundle_id": m["bundle_id"],
-            "clip_id": m["clip_id"],
-            "schema_version": m["schema_version"],
-            "spot_timestamp_s": m["spot_timestamp_s"],
-            "total_bytes": m["total_bytes"],
-            "uncompressed_bytes": m["uncompressed_bytes"],
-            "compressed": m["compressed"],
-            "cameras": [c["name"] for c in m.get("cameras", [])],
-            "array_count": len(m.get("arrays", {})),
-        }
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        try:
+            m = inspect_rv_bundle_manifest(args.bundle_dir)
+            summary = _inspect_summary(m)
+            out = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False)
+        except (BundleError, KeyError, TypeError, ValueError, OSError) as exc:
+            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(out)
         return 0
 
     rep = verify_rv_bundle(
@@ -1065,8 +1286,31 @@ def _cli(argv: list[str] | None = None) -> int:
         max_bundle_bytes=args.max_bundle_bytes,
         max_uncompressed_bytes=args.max_uncompressed_bytes,
     )
-    print(json.dumps(rep, indent=2, sort_keys=True))
+    print(json.dumps(rep, indent=2, sort_keys=True, allow_nan=False))
     return 0 if rep["ok"] else 1
+
+
+def _inspect_summary(m: dict[str, Any]) -> dict[str, Any]:
+    cameras = m.get("cameras", [])
+    if not isinstance(cameras, list):
+        raise BundleSchemaError("manifest.cameras must be a list")
+    names = []
+    for c in cameras:
+        if not isinstance(c, dict) or not isinstance(c.get("name"), str):
+            raise BundleSchemaError("manifest.cameras entries must be objects with string 'name'")
+        names.append(c["name"])
+    arrays = m.get("arrays", {})
+    return {
+        "bundle_id": m.get("bundle_id"),
+        "clip_id": m.get("clip_id"),
+        "schema_version": m["schema_version"],
+        "spot_timestamp_s": m.get("spot_timestamp_s"),
+        "total_bytes": m.get("total_bytes"),
+        "uncompressed_bytes": m.get("uncompressed_bytes"),
+        "compressed": m.get("compressed"),
+        "cameras": names,
+        "array_count": len(arrays) if isinstance(arrays, dict) else 0,
+    }
 
 
 if __name__ == "__main__":

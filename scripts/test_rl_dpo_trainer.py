@@ -483,6 +483,209 @@ def test_real_beamng_clip_cpu_smoke_train() -> None:
     )
 
 
+
+
+def test_dpo_loss_beta_ref_margin_weights_and_nan_action_guards() -> None:
+    """Pin beta scaling (M01), asymmetric ref_margin (M02), is_pair clean-only + masked NaN (M05),
+    NaN/Inf action masking (M12), and dpo_weight != 1.0 (M14)."""
+    import torch
+    import torch.nn.functional as F
+    from python.rl.dpo_trainer import compute_dpo_plan_loss, plan_energy
+    from python.train.plan_labels import PLAN_FEAT, PLAN_STEPS
+
+    b, t = 2, PLAN_STEPS
+    chosen_t = torch.zeros(b, t, PLAN_FEAT)
+    rejected_t = torch.full((b, t, PLAN_FEAT), 3.0)
+    mask = torch.ones(b, t)
+    chosen_a = torch.zeros(b, 2)
+    rejected_a = torch.full((b, 2), 2.0)
+    act_valid = torch.ones(b, 2)
+    is_pair = torch.tensor([True, True])
+
+    pred_t = torch.full((b, t, PLAN_FEAT), 0.25)
+    pred_a = torch.full((b, 2), 0.25)
+    # Asymmetric ref closer to rejected than chosen -> ref_margin < 0 (non-zero!)
+    ref_t = torch.full((b, t, PLAN_FEAT), 2.2)
+    ref_a = torch.full((b, 2), 1.6)
+
+    out_b1 = compute_dpo_plan_loss(
+        pred_traj=pred_t, pred_action=pred_a,
+        chosen_traj=chosen_t, chosen_mask=mask, chosen_action=chosen_a, chosen_action_valid=act_valid,
+        rejected_traj=rejected_t, rejected_mask=mask, rejected_action=rejected_a, rejected_action_valid=act_valid,
+        is_pair=is_pair,
+        ref_traj=ref_t, ref_action=ref_a,
+        beta=0.25, dpo_weight=2.5, supervised_weight=0.5,
+    )
+    out_b2 = compute_dpo_plan_loss(
+        pred_traj=pred_t, pred_action=pred_a,
+        chosen_traj=chosen_t, chosen_mask=mask, chosen_action=chosen_a, chosen_action_valid=act_valid,
+        rejected_traj=rejected_t, rejected_mask=mask, rejected_action=rejected_a, rejected_action_valid=act_valid,
+        is_pair=is_pair,
+        ref_traj=ref_t, ref_action=ref_a,
+        beta=2.0, dpo_weight=2.5, supervised_weight=0.5,
+    )
+    # M02: asymmetric ref_margin strictly shifts dpo_margin relative to raw_margin
+    ref_margin = (
+        plan_energy(ref_t, ref_a, rejected_t, mask, rejected_a, act_valid)
+        - plan_energy(ref_t, ref_a, chosen_t, mask, chosen_a, act_valid)
+    ).mean()
+    assert abs(float(ref_margin.item())) > 0.2, f"expected non-zero ref_margin, got {ref_margin.item()}"
+    assert abs(float(out_b1["dpo_margin"].item()) - (float(out_b1["raw_margin"].item()) - float(ref_margin.item()))) < 1e-5
+    assert abs(float(out_b1["dpo_margin"].item()) - float(out_b1["raw_margin"].item())) > 0.2
+
+    # M01: beta scaling matches exact softplus(-beta * dpo_margin)
+    exp_b1 = float(F.softplus(-0.25 * out_b1["dpo_margin"]).item())
+    exp_b2 = float(F.softplus(-2.0 * out_b2["dpo_margin"]).item())
+    assert abs(float(out_b1["dpo_loss"].item()) - exp_b1) < 1e-5
+    assert abs(float(out_b2["dpo_loss"].item()) - exp_b2) < 1e-5
+    assert abs(exp_b1 - exp_b2) > 1e-2
+
+    # M14: dpo_weight != 1.0 and supervised_weight != 1.0
+    exp_total = 2.5 * float(out_b1["dpo_loss"].item()) + 0.5 * float(out_b1["sft_loss"].item())
+    assert abs(float(out_b1["loss"].item()) - exp_total) < 1e-5
+
+    # M05 + Minor #4: clean-only batch (is_pair=[False, False]) with masked-out NaN in pred_traj
+    pred_t_nan = pred_t.clone().requires_grad_(True)
+    pred_t_clean = pred_t_nan.clone()
+    pred_t_clean[0, -1, 0] = float("nan")
+    mask_nan = mask.clone()
+    mask_nan[0, -1] = 0.0
+    out_clean = compute_dpo_plan_loss(
+        pred_traj=pred_t_clean, pred_action=pred_a,
+        chosen_traj=chosen_t, chosen_mask=mask_nan, chosen_action=chosen_a, chosen_action_valid=act_valid,
+        rejected_traj=rejected_t, rejected_mask=mask_nan, rejected_action=rejected_a, rejected_action_valid=act_valid,
+        is_pair=torch.tensor([False, False]),
+        beta=0.5, dpo_weight=1.0, supervised_weight=1.0,
+    )
+    assert float(out_clean["dpo_loss"].item()) == 0.0
+    assert float(out_clean["raw_margin"].item()) == 0.0
+    assert float(out_clean["dpo_margin"].item()) == 0.0
+    assert torch.isfinite(out_clean["loss"])
+
+    # M12: NaN/Inf action targets are masked out even when action_valid=1.0, with zero grad on masked slot
+    pred_a_g = torch.tensor([[0.5, -0.5]], requires_grad=True)
+    bad_act = torch.tensor([[float("nan"), float("inf")]])
+    e_bad = plan_energy(
+        pred_t[:1], pred_a_g,
+        chosen_t[:1], mask[:1], bad_act, torch.ones(1, 2),
+        action_weight=1.0,
+    )
+    e_zero_valid = plan_energy(
+        pred_t[:1], pred_a_g.detach(),
+        chosen_t[:1], mask[:1], torch.zeros(1, 2), torch.zeros(1, 2),
+        action_weight=1.0,
+    )
+    assert torch.isfinite(e_bad).all()
+    assert abs(float(e_bad.item()) - float(e_zero_valid.item())) < 1e-6
+    e_bad.sum().backward()
+    assert pred_a_g.grad is not None and torch.all(pred_a_g.grad == 0.0)
+    print("PASS test_dpo_loss_beta_ref_margin_weights_and_nan_action_guards")
+
+
+def test_plan_head_only_freezes_backbone_and_use_ref_model_flag() -> None:
+    """Pin plan_head_only backbone requires_grad freeze/restore + p.grad is None (Major #2 / M08)
+    and train_dpo use_ref_model=True vs False (M13)."""
+    import torch
+    from python.rl.dpo_trainer import DPOTrainerConfig, train_dpo
+    from python.train.scene_net import SceneNet
+
+    recs = [_make_synthetic_record(seed=i) for i in range(4)]
+    torch.manual_seed(17)
+    net_ref = SceneNet(plan_head=True)
+    with torch.no_grad():
+        net_ref.plan_traj_head[-1].bias.fill_(1.5)
+        net_ref.plan_action_head[-1].bias.fill_(1.5)
+    backbone_before = {
+        name: p.detach().clone()
+        for name, p in net_ref.named_parameters()
+        if not (name.startswith("plan_traj_head") or name.startswith("plan_action_head"))
+    }
+    net_noref = SceneNet(plan_head=True)
+    net_noref.load_state_dict(net_ref.state_dict())
+
+    cfg_ref = DPOTrainerConfig(
+        enabled=True, epochs=1, batch_size=2, lr=1e-2, beta=0.5,
+        use_ref_model=True, plan_head_only=True, seed=17,
+    )
+    res_ref = train_dpo(net_ref, recs, config=cfg_ref)
+
+    # Major #2 / M08: backbone weights unchanged, NO backbone .grad leaked, requires_grad restored
+    for name, p in net_ref.named_parameters():
+        assert p.requires_grad is True, f"requires_grad not restored on {name}"
+        if name in backbone_before:
+            assert p.grad is None, f"backbone param {name} leaked .grad under plan_head_only=True"
+            assert torch.equal(p.detach(), backbone_before[name]), f"backbone param {name} changed"
+
+    # M13: with use_ref_model=True, pi_0 == pi_ref => initial_dpo_margin == 0.0;
+    # with use_ref_model=False, initial_dpo_margin == initial_raw_margin != 0.0.
+    cfg_noref = DPOTrainerConfig(
+        enabled=True, epochs=1, batch_size=2, lr=1e-2, beta=0.5,
+        use_ref_model=False, plan_head_only=True, seed=17,
+    )
+    res_noref = train_dpo(net_noref, recs, config=cfg_noref)
+    assert abs(res_ref.initial_dpo_margin) < 1e-5, f"expected 0 initial_dpo_margin with ref, got {res_ref.initial_dpo_margin}"
+    assert abs(res_noref.initial_dpo_margin) > 0.1, f"expected non-zero initial_dpo_margin without ref, got {res_noref.initial_dpo_margin}"
+    print("PASS test_plan_head_only_freezes_backbone_and_use_ref_model_flag")
+
+
+def test_short_traj_mask_eval_weighting_rss_fallback_and_deterministic_canvas() -> None:
+    """Pin _extract_side short-traj mask (Minor #3), _eval_dataset pair weighting (Minor #6),
+    Windows-safe _current_rss_mb fallback (Major #1), and deterministic crc32 canvas (Nit #8)."""
+    import torch
+    import python.rl.dpo_trainer as dpo_mod
+    from python.rl.dpo_trainer import DPOTrainerConfig
+    from python.train.plan_labels import PLAN_FEAT, PLAN_STEPS
+    from python.train.scene_net import SceneNet
+
+    # Minor #3: short raw_traj with raw_mask=None marks padded tail invalid (0.0)
+    short_side = {"traj": np.ones((10, PLAN_FEAT), dtype=np.float32)}
+    traj, mask, _, _ = dpo_mod._extract_side(short_side, PLAN_STEPS)
+    assert traj.shape == (PLAN_STEPS, PLAN_FEAT)
+    assert np.all(mask[:10] == 1.0)
+    assert np.all(mask[10:] == 0.0), f"padded steps must be masked 0.0, got {mask[10:]}"
+
+    # Major #1: _current_rss_mb works even when Unix resource module is unavailable (Windows)
+    orig_res = dpo_mod._resource
+    try:
+        dpo_mod._resource = None
+        rss_val = dpo_mod._current_rss_mb()
+        assert isinstance(rss_val, float) and rss_val >= 0.0
+    finally:
+        dpo_mod._resource = orig_res
+
+    # Nit #8: deterministic fallback canvas via zlib.crc32 (matches across calls)
+    c1 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16)
+    c2 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16)
+    assert np.array_equal(c1, c2)
+
+    # Minor #6: _eval_dataset does not dilute dpo_loss with clean-only batches
+    pair_recs = [_make_synthetic_record(seed=i) for i in range(2)]
+    clean_recs = [
+        {
+            "kind": "clean",
+            "source": "online_logger",
+            "segment_id": f"clean_{i}",
+            "chosen": {"plan_traj": np.zeros((PLAN_STEPS, PLAN_FEAT), dtype=np.float32).tolist()},
+        }
+        for i in range(4)
+    ]
+    torch.manual_seed(3)
+    net = SceneNet(plan_head=True)
+    cfg = DPOTrainerConfig(enabled=True, batch_size=2, use_ref_model=False)
+    items_pairs, _ = dpo_mod._normalize_records(
+        pair_recs, plan_steps=PLAN_STEPS, canvas_h=192, canvas_w=2272, include_sim_rewind=False
+    )
+    items_mixed, _ = dpo_mod._normalize_records(
+        pair_recs + clean_recs, plan_steps=PLAN_STEPS, canvas_h=192, canvas_w=2272, include_sim_rewind=False
+    )
+    m_pairs = dpo_mod._eval_dataset(net, None, items_pairs, cfg, torch.device("cpu"))
+    m_mixed = dpo_mod._eval_dataset(net, None, items_mixed, cfg, torch.device("cpu"))
+    assert abs(m_pairs["dpo_loss"] - m_mixed["dpo_loss"]) < 1e-6, (
+        f"clean batches diluted dpo_loss: pairs={m_pairs['dpo_loss']} vs mixed={m_mixed['dpo_loss']}"
+    )
+    print("PASS test_short_traj_mask_eval_weighting_rss_fallback_and_deterministic_canvas")
+
+
 def main() -> int:
     tests = [
         test_default_off_opt_in_is_noop,
@@ -492,6 +695,9 @@ def main() -> int:
         test_vram_and_rss_budget_guardrails,
         test_synthetic_cpu_smoke_train_loss_drops_margin_improves_and_ckpt,
         test_real_beamng_clip_cpu_smoke_train,
+        test_dpo_loss_beta_ref_margin_weights_and_nan_action_guards,
+        test_plan_head_only_freezes_backbone_and_use_ref_model_flag,
+        test_short_traj_mask_eval_weighting_rss_fallback_and_deterministic_canvas,
     ]
     for fn in tests:
         fn()

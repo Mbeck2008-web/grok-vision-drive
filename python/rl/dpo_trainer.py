@@ -22,9 +22,14 @@ import copy
 import json
 import math
 import os
-import resource
 import sys
 import tempfile
+import zlib
+
+try:
+    import resource as _resource
+except ImportError:  # Windows (Desktop-IQU45)
+    _resource = None  # type: ignore[assignment]
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -45,11 +50,41 @@ HARD_MAX_RSS_GB = 12.0
 
 
 def _current_rss_mb() -> float:
-    """Return current process peak RSS in MiB (Linux ru_maxrss is KiB, macOS bytes)."""
-    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    if sys.platform == "darwin":
-        return float(ru) / (1024.0 * 1024.0)
-    return float(ru) / 1024.0
+    """Return current process peak RSS in MiB (Linux, macOS, and Windows)."""
+    if _resource is not None:
+        ru = _resource.getrusage(_resource.RUSAGE_SELF).ru_maxrss
+        if sys.platform == "darwin":
+            return float(ru) / (1024.0 * 1024.0)
+        return float(ru) / 1024.0
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            fn = getattr(ctypes.windll.kernel32, "K32GetProcessMemoryInfo", None)
+            if fn is None:
+                fn = ctypes.windll.psapi.GetProcessMemoryInfo
+            if fn(handle, ctypes.byref(pmc), pmc.cb):
+                return float(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0)
+        except Exception:
+            return 0.0
+    return 0.0
 
 
 def _finite_pos(val: Any, name: str) -> float:
@@ -301,7 +336,7 @@ def compute_dpo_plan_loss(
     pair_mask = torch.as_tensor(is_pair, device=pred_traj.device, dtype=pred_traj.dtype).reshape(-1)
     pair_count = pair_mask.sum()
 
-    zero = (pred_traj.sum() + pred_action.sum()) * 0.0
+    zero = e_pi_chosen.sum() * 0.0
     if float(pair_count.item()) > 0.5:
         per_dpo = F.softplus(-float(beta) * dpo_margin_vec)
         dpo_loss = (per_dpo * pair_mask).sum() / pair_count.clamp(min=1.0)
@@ -331,10 +366,10 @@ def _extract_side(side: Mapping[str, Any], steps: int) -> tuple[np.ndarray, np.n
     if raw_traj is None:
         raise ValueError("record side missing 'plan_traj' / 'traj'")
     traj = np.asarray(raw_traj, dtype=np.float32).reshape(-1, PLAN_FEAT)
+    orig_n = min(steps, traj.shape[0])
     if traj.shape[0] != steps:
         out = np.zeros((steps, PLAN_FEAT), dtype=np.float32)
-        n = min(steps, traj.shape[0])
-        out[:n] = traj[:n]
+        out[:orig_n] = traj[:orig_n]
         traj = out
 
     raw_mask = side.get("plan_mask")
@@ -342,6 +377,8 @@ def _extract_side(side: Mapping[str, Any], steps: int) -> tuple[np.ndarray, np.n
         raw_mask = side.get("mask")
     if raw_mask is None:
         mask = np.isfinite(traj).all(axis=-1).astype(np.float32)
+        if orig_n < steps:
+            mask[orig_n:] = 0.0
     else:
         mask = np.asarray(raw_mask, dtype=np.float32).reshape(-1)
         if mask.shape[0] != steps:
@@ -403,7 +440,7 @@ def _strip_tensor_from_record(rec: Mapping[str, Any], canvas_h: int, canvas_w: i
             pass
     # Deterministic fallback feature canvas derived from record id when no image exists
     seed_str = str(rec.get("segment_id") or rec.get("frame_index") or "0")
-    seed = abs(hash(seed_str)) % (2**31 - 1)
+    seed = zlib.crc32(seed_str.encode("utf-8")) & 0x7FFFFFFF
     rng = np.random.default_rng(seed)
     return rng.uniform(0.0, 1.0, size=(3, canvas_h, canvas_w)).astype(np.float32)
 
@@ -478,7 +515,7 @@ def load_dpo_checkpoint(path: Path | str, model: Any) -> dict[str, Any]:
     """Load an atomic DPO checkpoint into ``model`` and return its metadata dict."""
     import torch
 
-    ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
+    ckpt = torch.load(str(path), map_location="cpu", weights_only=True)
     model.load_state_dict(ckpt["state_dict"], strict=True)
     return dict(ckpt.get("meta") or {})
 
@@ -494,25 +531,35 @@ def _eval_dataset(
 
     was_training = model.training
     model.eval()
-    losses, dpos, sfts, raw_ms, dpo_ms = [], [], [], [], []
+    loss_sum = 0.0
+    sft_sum = 0.0
+    n_total = 0
+    dpo_sum = 0.0
+    raw_m_sum = 0.0
+    dpo_m_sum = 0.0
+    total_pairs = 0
     with torch.no_grad():
         for start in range(0, len(items), cfg.batch_size):
             batch = items[start : start + cfg.batch_size]
+            b_n = len(batch)
+            n_pairs = sum(1 for x in batch if x["is_pair"])
             res = _forward_batch_loss(model, ref_model, batch, cfg, device)
-            losses.append(float(res["loss"].item()))
-            dpos.append(float(res["dpo_loss"].item()))
-            sfts.append(float(res["sft_loss"].item()))
-            if any(b["is_pair"] for b in batch):
-                raw_ms.append(float(res["raw_margin"].item()))
-                dpo_ms.append(float(res["dpo_margin"].item()))
+            loss_sum += float(res["loss"].item()) * b_n
+            sft_sum += float(res["sft_loss"].item()) * b_n
+            n_total += b_n
+            if n_pairs > 0:
+                dpo_sum += float(res["dpo_loss"].item()) * n_pairs
+                raw_m_sum += float(res["raw_margin"].item()) * n_pairs
+                dpo_m_sum += float(res["dpo_margin"].item()) * n_pairs
+                total_pairs += n_pairs
     if was_training:
         model.train()
     return {
-        "loss": float(np.mean(losses)) if losses else 0.0,
-        "dpo_loss": float(np.mean(dpos)) if dpos else 0.0,
-        "sft_loss": float(np.mean(sfts)) if sfts else 0.0,
-        "raw_margin": float(np.mean(raw_ms)) if raw_ms else 0.0,
-        "dpo_margin": float(np.mean(dpo_ms)) if dpo_ms else 0.0,
+        "loss": (loss_sum / n_total) if n_total > 0 else 0.0,
+        "dpo_loss": (dpo_sum / total_pairs) if total_pairs > 0 else 0.0,
+        "sft_loss": (sft_sum / n_total) if n_total > 0 else 0.0,
+        "raw_margin": (raw_m_sum / total_pairs) if total_pairs > 0 else 0.0,
+        "dpo_margin": (dpo_m_sum / total_pairs) if total_pairs > 0 else 0.0,
     }
 
 
@@ -671,40 +718,48 @@ def train_dpo(
         for p in ref_model.parameters():
             p.requires_grad_(False)
 
+    orig_req_grad = {name: p.requires_grad for name, p in model.named_parameters()}
     if cfg.plan_head_only:
-        trainable = [
-            p
-            for name, p in model.named_parameters()
-            if name.startswith("plan_traj_head") or name.startswith("plan_action_head")
-        ]
+        trainable = []
+        for name, p in model.named_parameters():
+            is_head = name.startswith("plan_traj_head") or name.startswith("plan_action_head")
+            p.requires_grad_(is_head)
+            if is_head:
+                trainable.append(p)
     else:
         trainable = [p for p in model.parameters() if p.requires_grad]
 
     if not trainable:
+        for name, p in model.named_parameters():
+            p.requires_grad_(orig_req_grad[name])
         raise ValueError("no trainable parameters selected for DPO training")
 
-    initial_metrics = _eval_dataset(model, ref_model, items, cfg, device)
-
-    optimizer = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=cfg.weight_decay)
-    model.train()
     steps_run = 0
-    order = np.arange(len(items))
+    try:
+        initial_metrics = _eval_dataset(model, ref_model, items, cfg, device)
 
-    for _epoch in range(cfg.epochs):
-        rng.shuffle(order)
-        for start in range(0, len(items), cfg.batch_size):
-            batch_idx = order[start : start + cfg.batch_size]
-            batch = [items[int(i)] for i in batch_idx]
-            optimizer.zero_grad(set_to_none=True)
-            out = _forward_batch_loss(model, ref_model, batch, cfg, device)
-            loss = out["loss"]
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"non-finite DPO loss at step {steps_run}: {loss}")
-            loss.backward()
-            if cfg.grad_clip_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(trainable, max_norm=cfg.grad_clip_norm)
-            optimizer.step()
-            steps_run += 1
+        optimizer = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=cfg.weight_decay)
+        model.train()
+        order = np.arange(len(items))
+
+        for _epoch in range(cfg.epochs):
+            rng.shuffle(order)
+            for start in range(0, len(items), cfg.batch_size):
+                batch_idx = order[start : start + cfg.batch_size]
+                batch = [items[int(i)] for i in batch_idx]
+                optimizer.zero_grad(set_to_none=True)
+                out = _forward_batch_loss(model, ref_model, batch, cfg, device)
+                loss = out["loss"]
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"non-finite DPO loss at step {steps_run}: {loss}")
+                loss.backward()
+                if cfg.grad_clip_norm > 0.0:
+                    torch.nn.utils.clip_grad_norm_(trainable, max_norm=cfg.grad_clip_norm)
+                optimizer.step()
+                steps_run += 1
+    finally:
+        for name, p in model.named_parameters():
+            p.requires_grad_(orig_req_grad[name])
 
     final_metrics = _eval_dataset(model, ref_model, items, cfg, device)
     peak_rss = _current_rss_mb()

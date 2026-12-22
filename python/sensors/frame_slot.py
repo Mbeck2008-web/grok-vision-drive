@@ -47,16 +47,15 @@ import numpy as np
 
 def percentile(values: Iterable[float], p: float) -> float:
     """Linear percentile in ``[0, 1]``. Empty input is 0."""
-    p = float(p)  # a bad p raises even for empty / 1-item input, as before
-    try:
-        data = sorted(float(v) for v in values)
-    except OverflowError:  # int too large for float: same contract as a bad sample (raise)
-        raise ValueError("percentile sample too large for float") from None
+    # Same body as before the sensors-nav hardening: samples are converted first (an int too
+    # large for float raises OverflowError), then the empty / 1-item early returns run, so p
+    # is only converted for 2+ samples (a bad p on 0 / 1 samples is ignored).
+    data = sorted(float(v) for v in values)
     if not data:
         return 0.0
     if len(data) == 1:
         return data[0]
-    frac = min(1.0, max(0.0, p))
+    frac = min(1.0, max(0.0, float(p)))
     k = (len(data) - 1) * frac
     lo = int(math.floor(k))
     hi = int(math.ceil(k))

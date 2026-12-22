@@ -590,12 +590,21 @@ def m_exception_classes_and_signature() -> None:
     # parse_lidar_points: limit and _seen stay keyword-only
     assert _raises(EX.parse_lidar_points, [[1, 2, 3]], 2) is TypeError
     assert _raises(EX.parse_lidar_points, [[1, 2, 3]], 2, frozenset()) is TypeError
-    # frame_slot.percentile: an int sample too large for float raises ValueError (same family as a bad sample)
-    for vals in ([1.0, BIG], [BIG], [-BIG, 2.0]):
-        assert _raises(FS.percentile, vals, 0.5) is ValueError, vals
-    assert _raises(FS.percentile, [], BIG) is OverflowError  # bad p keeps its original error
+    # frame_slot.percentile keeps origin/main's contract (R2 m1): an int sample too large for float
+    # raises OverflowError, and p is only converted for 2+ samples, so a bad p on empty / 1-item
+    # input is ignored and the early return value comes back.
+    for vals in ([1.0, BIG], [BIG], [-BIG, 2.0], [-BIG]):
+        assert _raises(FS.percentile, vals, 0.5) is OverflowError, vals
+    assert _raises(FS.percentile, [BIG], "x") is OverflowError  # sample error wins over bad p
+    assert FS.percentile([], "x") == 0.0 and FS.percentile([], BIG) == 0.0
+    assert FS.percentile([], None) == 0.0 and FS.percentile([1.0], "x") == 1.0
+    assert FS.percentile([1.0], BIG) == 1.0 and FS.percentile([4.0], None) == 4.0
     assert _raises(FS.percentile, [1.0, 2.0], "x") is ValueError
+    assert _raises(FS.percentile, [1.0, 2.0], BIG) is OverflowError
+    assert _raises(FS.percentile, [1.0, 2.0], None) is TypeError
     assert FS.percentile([1.0, 3.0], 0.5) == 2.0
+    # unsorted samples are sorted before interpolating
+    assert FS.percentile([3.0, 1.0, 2.0], 0.5) == 2.0 and FS.percentile([5.0, 1.0], 0.25) == 2.0
     ok("m_exception_classes_and_signature")
 
 
@@ -698,6 +707,35 @@ def m_boundary_checks_round2() -> None:
     ok("m_boundary_checks_round2")
 
 
+# ------------------------------------------- R2: pin Skeptic 2 surviving mutants E11 / L08 / T03
+def r2_mutant_pins() -> None:
+    # E11: single-dict radar branch keeps a real 0.0 az / doppler over the alternate key
+    r = EX.parse_radar_returns({"distance": 3, "az": 0.0, "azimuth": 1.0, "doppler": 0.0, "velocity": 1.0})
+    assert len(r) == 1 and r[0]["az"] == 0.0 and r[0]["doppler"] == 0.0, r
+    r = EX.parse_radar_returns({"distance": 3, "az": 0.0, "azimuth": 1.0})
+    assert r[0]["az"] == 0.0, r
+    r = EX.parse_radar_returns({"distance": 3, "doppler": 0.0, "velocity": 2.0})
+    assert r[0]["doppler"] == 0.0, r
+    # missing / None primary key still falls back on the single-dict branch
+    r = EX.parse_radar_returns({"distance": 3, "azimuth": 1.0, "doppler": None, "velocity": 2.0})
+    assert r[0]["az"] == 1.0 and r[0]["doppler"] == 2.0, r
+    # L08: dt_s inf (mono None) clamps dt to 0, so a >10 m jump is still a respawn
+    for bad_dt in (INF, -INF):
+        got = _seq([(_v((0, 0, 0), 5), bad_dt, None), (_v((30, 0, 0), 5), bad_dt, None)])
+        assert got == [None, "jump 30.0 m"], (bad_dt, got)
+    got = _seq([(_v((0, 0, 0), 5), INF, None), (_v((0.2, 0, 0), 5), INF, None), (_v((30, 0, 0), 5), INF, None)])
+    assert got[2] == "jump 29.8 m", got
+    # T03: an inf component is not a huge finite vector; _norm keeps its plain division result
+    for args, want_nan in (((INF, 1.0, 0.0), 0), ((1.0, -INF, 0.0), 1), ((-INF, 2.0, 3.0), 0),
+                           ((1.0, 0.0, INF), 2)):
+        n = TECH._norm(*args)
+        assert math.isnan(n[want_nan]), (args, n)
+        assert all(n[i] == 0.0 for i in range(3) if i != want_nan), (args, n)
+    n = TECH._norm(INF, 1.0, 0.0)
+    assert math.isnan(n[0]) and n[1] == 0.0 and n[2] == 0.0, n
+    ok("r2_mutant_pins")
+
+
 TESTS = [
     b01_numeric_parsers_bigint,
     b02_radar_zero_is_a_value,
@@ -724,6 +762,7 @@ TESTS = [
     respawn_noise_fuzz,
     m_exception_classes_and_signature,
     m_boundary_checks_round2,
+    r2_mutant_pins,
 ]
 
 

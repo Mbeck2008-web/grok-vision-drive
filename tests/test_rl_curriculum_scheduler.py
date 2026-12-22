@@ -287,6 +287,94 @@ def test_graduation_gates_promotion_blocking_and_demotion() -> None:
     assert reg.current_tier == "offline_dpo"
 
 
+
+def test_r4_config_range_string_and_scenario_mutant_killers() -> None:
+    """Kills N16/R11, N17/R12, N18/R13, R02b, R16, R18."""
+    # N16 / R11: negative demotion_critical_rate_per_1k rejected.
+    with pytest.raises(ValueError):
+        SchedulerConfig(demotion_critical_rate_per_1k=-1.0)
+    # N17 / R12: pass_score_min out of [0, 100] rejected.
+    with pytest.raises(ValueError):
+        SchedulerConfig(pass_score_min=150.0)
+    with pytest.raises(ValueError):
+        SchedulerConfig(warn_score_min=-1.0, pass_score_min=-1.0)
+    # N18 / R13: warn_score_min out of [0, 100] rejected.
+    with pytest.raises(ValueError):
+        SchedulerConfig(warn_score_min=-1.0, pass_score_min=50.0)
+    with pytest.raises(ValueError):
+        SchedulerConfig(warn_score_min=150.0, pass_score_min=100.0)
+    # R02b: string config values rejected.
+    with pytest.raises(ValueError):
+        SchedulerConfig(rate_scale_frames="1000")  # type: ignore[arg-type]
+    # R16: warn_score_min == pass_score_min is accepted.
+    eq_cfg = SchedulerConfig(warn_score_min=75.0, pass_score_min=75.0)
+    assert eq_cfg.warn_score_min == 75.0
+    assert eq_cfg.pass_score_min == 75.0
+    # R18: non-str scenario is left unchanged (not coerced to str).
+    rec_int = SessionRecord("s_int", 5, 100, {})  # type: ignore[arg-type]
+    assert rec_int.scenario == 5
+    rec_none = SessionRecord("s_none", None, 100, {})  # type: ignore[arg-type]
+    assert rec_none.scenario is None
+
+
+def test_r4_coarse_unknown_status_cap_zeroframe_and_promotion_block() -> None:
+    """Kills N23, R23, R25, and both R3 Nits (frames==0 cap + high warn_score_min promotion block)."""
+    # N23 + R23: unknown + known non_ideal keeps uncapped score (~96.08) AND status must be "warn" (not "pass").
+    rec_mix = SessionRecord("s_mix", "city_cruise", 1000, {"lane_drift": 3, "lane_drift_left": 1})
+    g_mix = grade_session(rec_mix)
+    assert g_mix.score > 90.0
+    assert g_mix.status == "warn"
+
+    # R25: a single unknown label with no known mistakes is capped to warn_score_min.
+    rec_one = SessionRecord("s_one", "city_cruise", 1000, {"lane_drift": 1})
+    g_one = grade_session(rec_one)
+    assert g_one.score == pytest.approx(DEFAULT_CONFIG.warn_score_min)
+    assert g_one.status == "warn"
+
+    # N23 (second witness): warn_score_min == pass_score_min == 75 -> coarse-only is still "warn".
+    eq_cfg = SchedulerConfig(warn_score_min=75.0, pass_score_min=75.0)
+    g_eq = grade_session(rec_one, config=eq_cfg)
+    assert g_eq.score == pytest.approx(75.0)
+    assert g_eq.status == "warn"
+
+    # Nit 1: frames == 0 coarse-only session is ALSO capped to warn_score_min (not 100.0).
+    rec_zero = SessionRecord("s_zero", "city_cruise", 0, {"lane_drift": 1})
+    g_zero = grade_session(rec_zero)
+    assert g_zero.score == pytest.approx(DEFAULT_CONFIG.warn_score_min)
+    assert g_zero.status == "warn"
+
+    # Nit 2: even with warn_score_min == pass_score_min == 75 (>= seed_bc min_mean_score=60),
+    # coarse-only sessions cannot promote; also mixed clean + zero-frame coarse cannot promote.
+    sched_hi = CurriculumScheduler(config=eq_cfg)
+    for i in range(6):
+        sc = SCENARIOS[i % len(SCENARIOS)]
+        sched_hi.ingest(SessionRecord(f"c_{i}", sc, 1000, {"lane_drift": 2}))
+    ev_hi = sched_hi.evaluate_graduation()
+    assert ev_hi.action == "hold"
+    assert ev_hi.passed is False
+    assert "coarse_or_unknown_only_sessions_in_window" in ev_hi.blocking_reasons
+
+    # Known mistakes + unknown labels do NOT trigger the coarse-only block when scores/rates pass.
+    sched_known = CurriculumScheduler(config=eq_cfg)
+    for i in range(6):
+        sc = SCENARIOS[i % len(SCENARIOS)]
+        sched_known.ingest(SessionRecord(f"k_{i}", sc, 1000, {"lane_drift": 1, "lane_drift_left": 1}))
+    ev_known = sched_known.evaluate_graduation()
+    assert "coarse_or_unknown_only_sessions_in_window" not in ev_known.blocking_reasons
+
+
+def test_r4_graduation_bad_rate_cap_strict_json() -> None:
+    """Kills R27: graduation bad_rate_per_1k capped at 1e12 and passes strict JSON (allow_nan=False)."""
+    cfg = SchedulerConfig(rate_scale_frames=1e308)
+    sched = CurriculumScheduler(config=cfg)
+    for i in range(6):
+        sc = SCENARIOS[i % len(SCENARIOS)]
+        sched.ingest(SessionRecord(f"b_{i}", sc, 1, {"crossed_centerline_left": 10**9}))
+    plan = sched.build_plan(batch_size=3, seed=0)
+    assert plan.graduation.bad_rate_per_1k == pytest.approx(1e12)
+    encoded = json.dumps(plan.to_dict(), allow_nan=False)
+    assert "1000000000000.0" in encoded or "1e+12" in encoded
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-W", "error"]))
 

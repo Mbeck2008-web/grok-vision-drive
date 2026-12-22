@@ -443,8 +443,8 @@ def grade_session(
     else:
         raw_score = 100.0 * math.exp(-weighted_penalty / config.score_decay_scale)
         score = max(0.0, min(100.0, raw_score))
-        if unknown_count > 0 and total_mistakes == 0:
-            score = min(score, config.warn_score_min)
+    if unknown_count > 0 and total_mistakes == 0:
+        score = min(score, config.warn_score_min)
 
     if sev_counts["critical"] > 0:
         worst_sev = "critical"
@@ -828,6 +828,8 @@ class CurriculumScheduler:
             reasons.append(f"bad_rate {bad_rate:.2f}/1k > {gate.max_bad_rate_per_1k:.2f}/1k")
         if worst_cat_rate > gate.max_category_rate_per_1k:
             reasons.append(f"worst_category_rate {worst_cat_rate:.2f}/1k > {gate.max_category_rate_per_1k:.2f}/1k")
+        if any(g.unknown_label_count > 0 and g.total_mistakes == 0 for g in grds):
+            reasons.append("coarse_or_unknown_only_sessions_in_window")
 
         passed = len(reasons) == 0
         next_tier = gate.to_tier if passed else self._tier

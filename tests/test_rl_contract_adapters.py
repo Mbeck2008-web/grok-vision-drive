@@ -470,5 +470,163 @@ def test_r2_new_guard_edge_cases() -> None:
     assert validate_causal_gru_metadata({"causal": True, "hidden_dim": 4, "num_layers": True}).valid is False
     assert validate_causal_gru_metadata({"causal": True, "hidden_dim": 4, "seq_len": 0}).valid is False
 
+
+def test_r3_kill_all_25_surviving_mutants() -> None:
+    """Tests-only R3: kills R1 E4, E15 and all 23 R2 non-equivalent survivors."""
+    from fractions import Fraction
+
+    # E4: frame_start_idx=5 with frame_end_idx=9 must yield frame_index=5 (not 9).
+    out_e4 = adapt_flagger_event_387_to_388(
+        {"event_id": "e4", "frame_start_idx": 5, "frame_end_idx": 9, "t_peak": 1.0, "reasons": ["r"]},
+        clip_id=" c ",
+    )
+    assert out_e4["frame_index"] == 5
+    # E15: clip_id padding stripped in output clip_id field.
+    assert out_e4["clip_id"] == "c"
+
+    # N03: nested tuple lane_gt is preserved as list (not dropped).
+    row_tuple = {"i": 0, "t_sec": 0.0, "tech": {"lane_gt": (1.0, 2.0, 3.0), "lane_gt_valid": True}}
+    assert extract_lane_gt(row_tuple) == [1.0, 2.0, 3.0]
+
+    # N04: nested list-of-lists lane_gt is deep-copied (mutating output does not mutate input).
+    nested_src = [[1.0, 2.0], [3.0, 4.0]]
+    row_nested = {"i": 0, "t_sec": 0.0, "tech": {"lane_gt": nested_src}}
+    adapted_nested = adapt_state_row_387_to_388(row_nested)
+    adapted_nested["lane_gt"][0][0] = 999.0
+    assert nested_src[0][0] == 1.0
+
+    # N07: existing top-level lane_gt_valid wins over nested tech.lane_gt_valid.
+    row_top_valid = {"i": 0, "t_sec": 0.0, "lane_gt_valid": False, "tech": {"lane_gt": [1.0], "lane_gt_valid": True}}
+    assert adapt_state_row_387_to_388(row_top_valid)["lane_gt_valid"] is False
+
+    # N62: top-level lane_gt_valid=None falls back to nested tech.lane_gt_valid.
+    row_none_valid = {"i": 0, "t_sec": 0.0, "lane_gt_valid": None, "tech": {"lane_gt": [1.0], "lane_gt_valid": True}}
+    assert adapt_state_row_387_to_388(row_none_valid)["lane_gt_valid"] is True
+
+    # N12: kwarg context_frame_start_idx overrides event context_frame_start_idx.
+    out_n12 = adapt_flagger_event_387_to_388(
+        {"event_id": "e12", "frame_start_idx": 20, "context_frame_start_idx": 2, "t_peak": 1.0, "reasons": ["r"]},
+        clip_id="c",
+        context_frame_start_idx=10,
+    )
+    assert out_n12["frame_index"] == 10
+
+    # N14: frame_start_idx == context_frame_start_idx yields frame_index == 0 (does not raise).
+    out_n14 = adapt_flagger_event_387_to_388(
+        {"event_id": "e14", "frame_start_idx": 10, "t_peak": 1.0, "reasons": ["r"]},
+        clip_id="c",
+        context_frame_start_idx=10,
+    )
+    assert out_n14["frame_index"] == 0
+
+    # N16: invalid clip_frame_index on re-adapt raises ContractValidationError.
+    with pytest.raises(ContractValidationError):
+        adapt_flagger_event_387_to_388(
+            {"event_id": "c:e16", "frame_index": 5, "clip_frame_index": -1, "ts_s": 1.0, "reason": "r", "reasons": ["r"]},
+            clip_id="c",
+        )
+
+    # N19 & N21: batch dedup on [e, e, e] produces unique #1 and #2 suffixes.
+    ev_dup = {"event_id": "e", "frame_start_idx": 1, "t_peak": 1.0, "reasons": ["r"]}
+    batch_dup = adapt_flagger_events_batch([ev_dup, ev_dup, ev_dup], clip_id="c")
+    assert [x["event_id"] for x in batch_dup] == ["c:e", "c:e#1", "c:e#2"]
+
+    # N27: non-sequence reasons=42 still raises even when default_reason is given.
+    with pytest.raises(ContractValidationError):
+        adapt_flagger_event_387_to_388(
+            {"event_id": "e27", "frame_start_idx": 1, "t_peak": 1.0, "reasons": 42},
+            clip_id="c",
+            default_reason="fb",
+        )
+
+    # N28: blank or non-str default_reason raises ContractValidationError.
+    with pytest.raises(ContractValidationError):
+        adapt_flagger_event_387_to_388(
+            {"event_id": "e28a", "frame_start_idx": 1, "t_peak": 1.0},
+            clip_id="c",
+            default_reason="   ",
+        )
+    with pytest.raises(ContractValidationError):
+        adapt_flagger_event_387_to_388(
+            {"event_id": "e28b", "frame_start_idx": 1, "t_peak": 1.0},
+            clip_id="c",
+            default_reason=123,  # type: ignore[arg-type]
+        )
+
+    # N31: disjoint primary reason="z" + reasons=["a"] inserts "z" at front -> ["z", "a"].
+    out_n31 = adapt_flagger_event_387_to_388(
+        {"event_id": "e31", "frame_start_idx": 1, "t_peak": 1.0, "reason": "z", "reasons": ["a"]},
+        clip_id="c",
+    )
+    assert out_n31["reason"] == "z"
+    assert out_n31["reasons"] == ["z", "a"]
+
+    # N33: Fraction(10**400) frame_start_idx raises ContractValidationError (not OverflowError).
+    with pytest.raises(ContractValidationError):
+        adapt_flagger_event_387_to_388(
+            {"event_id": "e33", "frame_start_idx": Fraction(10**400), "t_peak": 1.0, "reasons": ["r"]},
+            clip_id="c",
+        )
+
+    # N36 & N38: bidirectional=0 rejected; bidirectional=np.False_ accepted.
+    assert validate_causal_gru_metadata({"causal": True, "hidden_dim": 4, "bidirectional": 0}).valid is False
+    assert validate_causal_gru_metadata({"causal": True, "hidden_dim": 4, "bidirectional": np.False_}).valid is True
+
+    # N53: validate_cond rejects np.bool_ max_abs.
+    assert validate_cond([0.5], max_abs=np.False_).valid is False  # type: ignore[arg-type]
+    assert validate_cond([0.5], max_abs=np.True_).valid is False  # type: ignore[arg-type]
+
+    # N54: negative max_age_s produces a non-empty issue mentioning max_age_s.
+    res_n54 = validate_ages([0.0, 1.0], max_age_s=-1.0)
+    assert res_n54.valid is False
+    assert any("max_age_s" in msg for msg in res_n54.issues)
+
+    # N57 & N58: batch forwards context_frame_start_idx and default_reason.
+    batch_57 = adapt_flagger_events_batch(
+        [{"event_id": "e57", "frame_start_idx": 50, "t_peak": 1.0}],
+        clip_id="c",
+        context_frame_start_idx=20,
+        default_reason="fb",
+    )
+    assert batch_57[0]["frame_index"] == 30
+    assert batch_57[0]["reason"] == "fb"
+
+    # N59: explicit context_frame_start_idx kwarg on an already-adapted event rebases again.
+    adapted_base = adapt_flagger_event_387_to_388(
+        {"event_id": "e59", "frame_start_idx": 30, "t_peak": 1.0, "reasons": ["r"]},
+        clip_id="c",
+    )
+    rebased_59 = adapt_flagger_event_387_to_388(adapted_base, clip_id="c", context_frame_start_idx=10)
+    assert rebased_59["frame_index"] == 20
+
+    # N60: preserve_extra=False drops unknown extra fields.
+    out_n60 = adapt_flagger_event_387_to_388(
+        {"event_id": "e60", "frame_start_idx": 1, "t_peak": 1.0, "reasons": ["r"], "extra_key": 123},
+        clip_id="c",
+        preserve_extra=False,
+    )
+    assert "extra_key" not in out_n60
+
+    # N61: synthesized event_id uses rebased frame_index (10, not 50).
+    out_n61 = adapt_flagger_event_387_to_388(
+        {"frame_start_idx": 50, "t_peak": 1.0, "reasons": ["r"]},
+        clip_id="c",
+        context_frame_start_idx=40,
+    )
+    assert out_n61["event_id"] == "c:f10:r"
+
+    # N63: reasons=None with default_reason (or reason) succeeds cleanly.
+    out_n63a = adapt_flagger_event_387_to_388(
+        {"event_id": "e63a", "frame_start_idx": 1, "t_peak": 1.0, "reasons": None},
+        clip_id="c",
+        default_reason="fb",
+    )
+    assert out_n63a["reasons"] == ["fb"]
+    out_n63b = adapt_flagger_event_387_to_388(
+        {"event_id": "e63b", "frame_start_idx": 1, "t_peak": 1.0, "reason": "r", "reasons": None},
+        clip_id="c",
+    )
+    assert out_n63b["reasons"] == ["r"]
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-W", "error"]))

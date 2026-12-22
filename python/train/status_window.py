@@ -533,7 +533,12 @@ def read_pause_file(path: Path | str) -> dict[str, Any] | None:
     target = Path(path)
     if not target.name.endswith(PAUSE_SUFFIX) or not target.is_file():
         return None
-    return load_checkpoint(target.name[: -len(PAUSE_SUFFIX)], pause_dir=target.parent)
+    try:
+        return load_checkpoint(target.name[: -len(PAUSE_SUFFIX)], pause_dir=target.parent)
+    except Exception:
+        # A pause file torn by a power cut: the panel shows idle and the trainer's resume
+        # logs it and falls back to the latest epoch checkpoint. It must not stop the run here.
+        return None
 
 
 class TrainWindow:

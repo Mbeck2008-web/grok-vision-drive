@@ -253,6 +253,98 @@ def find_epoch_ckpt(ckpt_dir: Path | str, epoch: int, run: str | None = None) ->
     return hits[0]
 
 
+_RESUME_NAME_RE = re.compile(r"(?:^|\.)ckpt_ep(?P<epoch>\d+)_step(?P<step>\d+)\.npz$")
+
+
+def resume_candidates(ckpt_dir: Path | str) -> list[tuple[int, int, str, Path]]:
+    """Every ``*ckpt_ep<N>_step<S>.npz`` in ``ckpt_dir``, newest first.
+
+    Ordered by the numbers ``(epoch, step)`` (so ``ep10`` is above ``ep9``), then by the run stamp
+    in the name, then by name, so the order is the same on every call. A missing folder is empty.
+    """
+    folder = Path(ckpt_dir)
+    found: list[tuple[int, int, str, Path]] = []
+    try:
+        items = list(folder.iterdir())
+    except OSError:
+        return []
+    for item in items:
+        match = _RESUME_NAME_RE.search(item.name)
+        if match is None or not item.is_file():
+            continue
+        parsed = parse_ckpt_name(item)
+        found.append((int(match.group("epoch")), int(match.group("step")), parsed["run"] if parsed else "", item))
+    found.sort(key=lambda row: (row[0], row[1], row[2], row[3].name), reverse=True)
+    return found
+
+
+def select_resume_ckpt(
+    ckpt_dir: Path | str,
+    *,
+    arch: str,
+    strips: str | None = None,
+    accept: Callable[[Mapping[str, Any]], str | None] | None = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any] | None:
+    """The newest epoch checkpoint this run can continue from, or ``None``.
+
+    Walks :func:`resume_candidates` from the newest. A file is skipped (with a log line saying why)
+    when it does not load, when its name disagrees with its content, when it was written for another
+    strip folder name, when its ``arch`` is not ``arch``, or when ``accept(weights)`` returns a reason.
+    Returns ``{"path", "meta", "weights", "epoch", "step"}`` for the first file that passes. Reads only.
+    """
+    for epoch, step, _run, path in resume_candidates(ckpt_dir):
+        try:
+            loaded = load_epoch_ckpt(path)
+            meta = loaded["meta"]
+            if int(meta.get("epoch", -1)) != epoch or int(meta.get("step", -1)) != step:
+                raise ValueError(f"name says epoch {epoch} step {step}, file says epoch {meta.get('epoch')} step {meta.get('step')}")
+        except Exception as exc:  # truncated by a power cut, not an npz, wrong format, ...
+            log(f"[GVD] resume: skip {path.name}: does not load ({type(exc).__name__}: {str(exc)[:120]})")
+            continue
+        parsed = parse_ckpt_name(path)
+        if strips is not None and parsed is not None and parsed["strips"] != strips:
+            log(f"[GVD] resume: skip {path.name}: written for strips {parsed['strips']!r}, not {strips!r}")
+            continue
+        if meta.get("arch") != arch:
+            log(f"[GVD] resume: skip {path.name}: arch {meta.get('arch')!r} != {arch!r}")
+            continue
+        if accept is not None:
+            reason = accept(loaded["weights"])
+            if reason:
+                log(f"[GVD] resume: skip {path.name}: {reason}")
+                continue
+        return {"path": path, "meta": meta, "weights": loaded["weights"], "epoch": epoch, "step": step}
+    return None
+
+
+def resume_payload(picked: Mapping[str, Any]) -> dict[str, Any]:
+    """A pause-file-shaped payload from a :func:`select_resume_ckpt` result.
+
+    The checkpoint is written after epoch ``E``'s holdout val, so the run continues at epoch ``E + 1``
+    with the saved step. The file holds weights only: the optimizer, GRU carry, loss curve and
+    window cursor are not stored, so they start fresh (``resume_fields`` reads the empty values).
+    """
+    meta = picked["meta"]
+    return {
+        "step": int(picked["step"]),
+        "epoch": int(picked["epoch"]) + 1,
+        "cursor": 0,
+        "loss": None,
+        "lr": float(meta.get("lr") or 0.0),
+        "epochs": int(meta.get("epochs") or 1),
+        "batch": int(meta.get("batch") or 1),
+        "device": "cpu",
+        "recommended": True,
+        "losses": [],
+        "weights": picked["weights"],
+        "optimizer": {},
+        "scaler": None,
+        "arch": meta.get("arch"),
+        "exact_epochs": meta.get("exact_epochs"),
+    }
+
+
 def _arch_flag(meta: Mapping[str, Any], weights: Mapping[str, Any] | None, key: str, prefixes: tuple[str, ...], token: str) -> bool:
     """True when meta says so, or (for older files) the weights / arch string carry the head."""
     if meta.get(key) is True:

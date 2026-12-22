@@ -67,9 +67,17 @@ def apply_stale_speed_cap(
     stale = lane_age_s is not None and float(lane_age_s) > STALE_LANE_S
     if not held and not stale:
         return False
-    if speed_mps is None:
+    speed = None
+    if speed_mps is not None:
+        try:
+            speed = float(speed_mps)
+        except OverflowError:
+            speed = math.inf  # too large to be a float: treat as fast, brake
+        if speed != speed:
+            speed = None  # NaN is not a measured speed: unknown, not slow
+    if speed is None:
         cmd.throttle = 0.0
-    elif float(speed_mps) > STALE_SPEED_MPS:
+    elif speed > STALE_SPEED_MPS:
         cmd.throttle = 0.0
         cmd.brake = max(float(cmd.brake), 0.3)
     else:
@@ -184,7 +192,13 @@ class LaunchGuard:
         if not engaged:
             self.reset()
             return None
-        dt = 0.0 if dt_s is None or dt_s <= 0.0 else float(dt_s)
+        try:
+            dt = 0.0 if dt_s is None or dt_s <= 0.0 else float(dt_s)
+        except OverflowError:
+            dt = math.inf  # bigint too large for a float
+        if not math.isfinite(dt):
+            # A NaN/inf dt would poison age_s and skip the launch window for good.
+            dt = 0.0
         if not self.active:
             self.active = True
             self.age_s = 0.0
@@ -205,6 +219,9 @@ class LaunchGuard:
             cmd.throttle = min(float(cmd.throttle), LAUNCH_THROTTLE)
             if speed_mps is None:
                 # Unknown speed is not slow: no launch throttle. The brake is left alone.
+                cmd.throttle = 0.0
+            elif float(speed_mps) != float(speed_mps):
+                # NaN speed is unknown, not slow: no launch throttle.
                 cmd.throttle = 0.0
             elif float(speed_mps) > LAUNCH_SPEED_MPS:
                 cmd.throttle = 0.0

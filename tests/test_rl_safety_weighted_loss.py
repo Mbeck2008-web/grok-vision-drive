@@ -927,3 +927,197 @@ def test_mutation_hardening_boundaries() -> None:
         config=cfg_dpo,
     )
     assert l_neg_sw.item() == pytest.approx(l_only1.item(), rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# R2: Skeptic R1 surviving-mutant killers (M03, M05, M14, M24, M25, M26, M27,
+# M38, M39, M43)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_m03_corridor_strict_lt_at_exact_half_width() -> None:
+    cfg = SafetyWeightedLossConfig(dt=0.1, corridor_half_width_m=2.0)
+    lead_lon = torch.tensor([7.0], dtype=torch.float64)
+    exact = torch.tensor([[[2.0, 2.0], [2.0, 4.0], [2.0, 6.0]]], dtype=torch.float64)
+    inside = torch.tensor([[[1.999, 2.0], [1.999, 4.0], [1.999, 6.0]]], dtype=torch.float64)
+    _, m_exact = lead_car_safety_loss(exact, lead_lon, lead_lat=torch.tensor([0.0]), config=cfg)
+    _, m_in = lead_car_safety_loss(inside, lead_lon, lead_lat=torch.tensor([0.0]), config=cfg)
+    assert m_exact["lead_active_steps"] == 0.0
+    assert m_in["lead_active_steps"] == 3.0
+
+
+def test_r2_m05_corridor_relative_to_lead_lat_both_offset() -> None:
+    cfg = SafetyWeightedLossConfig(dt=0.1, corridor_half_width_m=2.0)
+    lead_lon = torch.tensor([7.0], dtype=torch.float64)
+    pred = torch.tensor([[[3.0, 2.0], [3.0, 4.0], [3.0, 6.0]]], dtype=torch.float64)
+    same_lane, m_same = lead_car_safety_loss(
+        pred, lead_lon, lead_lat=torch.tensor([3.0]), config=cfg
+    )
+    other_lane, m_other = lead_car_safety_loss(
+        pred, lead_lon, lead_lat=torch.tensor([0.0]), config=cfg
+    )
+    assert m_same["lead_active_steps"] == 3.0
+    assert same_lane.item() > 0.0
+    assert m_other["lead_active_steps"] == 0.0
+    assert other_lane.item() == 0.0
+    # Negative offsets on the other side behave identically.
+    neg = -pred
+    _, m_neg = lead_car_safety_loss(neg, lead_lon, lead_lat=torch.tensor([-3.0]), config=cfg)
+    assert m_neg["lead_active_steps"] == 3.0
+
+
+def test_r2_m14_ttc_deficit_ignores_negative_closing_speed() -> None:
+    cfg = SafetyWeightedLossConfig(dt=0.1, ttc_threshold_s=3.0)
+    # Step 0 masked; steps 1..3 ego reverses (v_lon = -5 m/s) while already past the
+    # per-step lead (negative clearance). relu(v_lon - lead_speed) == 0, so the TTC
+    # deficit reduces to relu(-clearance) = -clearance.
+    pred = torch.tensor([[[0.0, 5.0], [0.0, 4.5], [0.0, 4.0], [0.0, 3.5]]], dtype=torch.float64)
+    lead = torch.tensor([[3.0, 3.0, 3.0, 3.0]], dtype=torch.float64)
+    mask = torch.tensor([[False, True, True, True]])
+    _, m = lead_car_safety_loss(pred, lead, plan_mask=mask, lead_speed=torch.tensor([0.0]), config=cfg)
+    expected = (1.5 + 1.0 + 0.5) / 3.0
+    assert m["lead_min_clearance_m"] == pytest.approx(-1.5)
+    assert m["lead_ttc_deficit_m"] == pytest.approx(expected, rel=1e-9)
+    assert m["lead_min_ttc_s"] == float("inf")
+
+    # Ego slower than a faster lead while past it: closing speed negative too.
+    pred2 = torch.tensor([[[0.0, 5.0], [0.0, 5.1], [0.0, 5.2], [0.0, 5.3]]], dtype=torch.float64)
+    lead2 = torch.tensor([[4.0, 4.0, 4.0, 4.0]], dtype=torch.float64)
+    spd2 = torch.tensor([[0.0, 3.0, 3.0, 3.0]], dtype=torch.float64)
+    _, m2 = lead_car_safety_loss(pred2, lead2, plan_mask=mask, lead_speed=spd2, config=cfg)
+    assert m2["lead_ttc_deficit_m"] == pytest.approx((1.1 + 1.2 + 1.3) / 3.0, rel=1e-9)
+
+
+def test_r2_m24_distinct_lateral_and_longitudinal_jerk_limits() -> None:
+    cfg = SafetyWeightedLossConfig(
+        dt=0.1,
+        j_lat_limit_mps3=2.5,
+        j_lon_limit_mps3=3.0,
+        accel_excess_weight=0.0,
+        accel_l2_weight=0.0,
+        jerk_l2_weight=0.0,
+        jerk_excess_weight=1.0,
+    )
+    lat_zigzag = torch.tensor(
+        [[[0.0, 0.5], [0.5, 1.0], [-0.5, 1.5], [0.5, 2.0], [-0.5, 2.5]]], dtype=torch.float64
+    )
+    lon_zigzag = lat_zigzag[..., [1, 0]].clone()
+    _, m_lat = comfort_jerk_loss(lat_zigzag, config=cfg)
+    _, m_lon = comfort_jerk_loss(lon_zigzag, config=cfg)
+    assert m_lat["j_lat_rms"] == pytest.approx(m_lon["j_lon_rms"], rel=1e-12)
+    assert m_lat["jerk_excess_loss"] > 0.0 and m_lon["jerk_excess_loss"] > 0.0
+    # Same jerk magnitude, tighter lateral limit -> larger lateral-zigzag excess.
+    assert m_lat["jerk_excess_loss"] > m_lon["jerk_excess_loss"]
+
+    # Analytic: jerk sequence for zigzag with dt=0.1 (compute from finite differences).
+    def jerk_seq(x: list[float]) -> list[float]:
+        v = [(x[k] - (x[k - 1] if k else 0.0)) / 0.1 for k in range(len(x))]
+        a = [(v[k] - v[k - 1]) / 0.1 for k in range(1, len(v))]
+        return [(a[k] - a[k - 1]) / 0.1 for k in range(1, len(a))]
+
+    jl = jerk_seq([0.0, 0.5, -0.5, 0.5, -0.5])
+    exp_lat = sum(max(abs(j) - 2.5, 0.0) ** 2 for j in jl) / len(jl)
+    exp_lon = sum(max(abs(j) - 3.0, 0.0) ** 2 for j in jl) / len(jl)
+    assert m_lat["jerk_excess_loss"] == pytest.approx(exp_lat, rel=1e-9)
+    assert m_lon["jerk_excess_loss"] == pytest.approx(exp_lon, rel=1e-9)
+
+
+def test_r2_m25_init_vel_lateral_component_used() -> None:
+    cfg = SafetyWeightedLossConfig(dt=0.1)
+    # Constant lateral velocity 3 m/s and longitudinal 5 m/s, matching init_vel.
+    pred = torch.tensor([[[0.3, 0.5], [0.6, 1.0], [0.9, 1.5]]], dtype=torch.float64)
+    _, m_match = comfort_jerk_loss(pred, init_vel=torch.tensor([[3.0, 5.0]], dtype=torch.float64), config=cfg)
+    assert m_match["a_lat_rms"] == pytest.approx(0.0, abs=1e-9)
+    assert m_match["a_lon_rms"] == pytest.approx(0.0, abs=1e-9)
+    # Lateral init 0 -> first-step a_lat = (3 - 0) / 0.1 = 30.
+    _, m_zero = comfort_jerk_loss(pred, init_vel=torch.tensor([[0.0, 5.0]], dtype=torch.float64), config=cfg)
+    assert m_zero["a_lat_rms"] == pytest.approx(30.0 / math.sqrt(3.0), rel=1e-6)
+
+
+def test_r2_m26_hard_deceleration_uses_abs_a_lon() -> None:
+    cfg = SafetyWeightedLossConfig(
+        dt=0.1,
+        a_lon_limit_mps2=3.0,
+        accel_excess_weight=1.0,
+        accel_l2_weight=0.0,
+        jerk_excess_weight=0.0,
+        jerk_l2_weight=0.0,
+    )
+    pred = torch.tensor([[[0.0, 0.4], [0.0, 0.7], [0.0, 0.85], [0.0, 0.9]]], dtype=torch.float64)
+    loss, m = comfort_jerk_loss(pred, init_vel=torch.tensor([[0.0, 5.0]], dtype=torch.float64), config=cfg)
+    # v = [4, 3, 1.5, 0.5]; a = [-10, -10, -15, -10]; excess = [7, 7, 12, 7]
+    expected = (49.0 + 49.0 + 144.0 + 49.0) / 4.0
+    assert m["accel_excess_loss"] == pytest.approx(expected, rel=1e-9)
+    assert loss.item() == pytest.approx(expected, rel=1e-9)
+
+
+def test_r2_m27_logprob_dpo_sign_relative_to_ln2() -> None:
+    ln2 = math.log(2.0)
+    better, mb = dpo_preference_loss(
+        policy_chosen_logps=torch.tensor([-1.0], dtype=torch.float64),
+        policy_rejected_logps=torch.tensor([-3.0], dtype=torch.float64),
+    )
+    worse, mw = dpo_preference_loss(
+        policy_chosen_logps=torch.tensor([-3.0], dtype=torch.float64),
+        policy_rejected_logps=torch.tensor([-1.0], dtype=torch.float64),
+    )
+    assert better.item() < ln2
+    assert worse.item() > ln2
+    assert mb["dpo_accuracy"] == 1.0 and mw["dpo_accuracy"] == 0.0
+    # With reference logps the same direction holds.
+    ref_better, _ = dpo_preference_loss(
+        policy_chosen_logps=torch.tensor([-1.0], dtype=torch.float64),
+        policy_rejected_logps=torch.tensor([-2.0], dtype=torch.float64),
+        ref_chosen_logps=torch.tensor([-2.0], dtype=torch.float64),
+        ref_rejected_logps=torch.tensor([-2.0], dtype=torch.float64),
+    )
+    assert ref_better.item() < ln2
+
+
+def test_r2_m38_default_lead_speed_none_equals_zero() -> None:
+    pred = torch.tensor([[[0.0, 1.0], [0.0, 3.0], [0.0, 4.5], [0.0, 5.5]]], dtype=torch.float64)
+    lead = torch.tensor([10.0], dtype=torch.float64)
+    l_none, m_none = lead_car_safety_loss(pred, lead)
+    l_zero, m_zero = lead_car_safety_loss(pred, lead, lead_speed=torch.tensor([0.0], dtype=torch.float64))
+    l_one, _ = lead_car_safety_loss(pred, lead, lead_speed=torch.tensor([1.0], dtype=torch.float64))
+    assert l_none.item() == pytest.approx(l_zero.item(), rel=1e-12)
+    assert m_none == m_zero
+    assert l_none.item() != pytest.approx(l_one.item(), rel=1e-3)
+
+
+def test_r2_m39_nan_predicted_step_excluded_from_lead_safety() -> None:
+    lead = torch.tensor([6.0], dtype=torch.float32)
+    nan_pred = torch.tensor(
+        [[[0.0, 1.0], [0.1, 2.0], [float("nan"), 3.0], [0.2, 4.0]]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    zero_pred = torch.tensor([[[0.0, 1.0], [0.1, 2.0], [0.0, 3.0], [0.2, 4.0]]], dtype=torch.float32)
+    mask = torch.tensor([[True, True, False, True]])
+    l_nan, m_nan = lead_car_safety_loss(nan_pred, lead)
+    l_ref, m_ref = lead_car_safety_loss(zero_pred, lead, plan_mask=mask)
+    _, m_unmasked = lead_car_safety_loss(zero_pred, lead)
+    assert m_nan["lead_active_steps"] == 3.0
+    assert m_nan["lead_active_steps"] == m_ref["lead_active_steps"]
+    assert l_nan.item() == pytest.approx(l_ref.item(), rel=1e-6)
+    assert m_unmasked["lead_active_steps"] == 4.0
+    l_nan.backward()
+    assert nan_pred.grad is not None and torch.isfinite(nan_pred.grad).all()
+
+    # NaN in the longitudinal component is excluded as well.
+    nan_lon = torch.tensor(
+        [[[0.0, 1.0], [0.1, 2.0], [0.1, float("nan")], [0.2, 4.0]]], dtype=torch.float32
+    )
+    zero_lon = torch.tensor([[[0.0, 1.0], [0.1, 2.0], [0.1, 0.0], [0.2, 4.0]]], dtype=torch.float32)
+    l_nl, m_nl = lead_car_safety_loss(nan_lon, lead)
+    l_zl, m_zl = lead_car_safety_loss(zero_lon, lead, plan_mask=mask)
+    assert m_nl["lead_active_steps"] == m_zl["lead_active_steps"] == 3.0
+    assert l_nl.item() == pytest.approx(l_zl.item(), rel=1e-6)
+
+
+def test_r2_m43_min_ttc_is_minimum_over_closing_steps() -> None:
+    pred = torch.tensor([[[0.0, 1.0], [0.0, 3.0], [0.0, 4.5], [0.0, 5.5]]], dtype=torch.float64)
+    _, m = lead_car_safety_loss(pred, torch.tensor([10.0], dtype=torch.float64), lead_speed=torch.tensor([0.0]))
+    ttcs = [9.0 / 10.0, 7.0 / 20.0, 5.5 / 15.0, 4.5 / 10.0]
+    assert m["lead_min_ttc_s"] == pytest.approx(min(ttcs), rel=1e-6)
+    assert m["lead_min_ttc_s"] < max(ttcs)

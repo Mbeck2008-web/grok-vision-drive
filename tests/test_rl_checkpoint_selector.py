@@ -1005,6 +1005,105 @@ def test_save_rejects_nan_in_reason_values():
         assert not p.exists()
 
 
+def _after_backup_move_raises(patch, factory):
+    """Skeptic 2 window: the dest -> backup rename completes, then the exception lands."""
+    real = os.replace
+
+    def fake(src, dst, *a, **kw):
+        r = real(src, dst, *a, **kw)
+        if ".bak." in os.path.basename(os.fspath(dst)):
+            raise factory()
+        return r
+
+    patch.setattr(os, "replace", fake)
+
+
+def test_interrupt_right_after_backup_move_restores_old_ledger():
+    old = build_ledger()
+    for factory in (lambda: KeyboardInterrupt(), lambda: OSError("EIO")):
+        with Tmp() as t:
+            p = t / "l.json"
+            cs.save_ledger(old, p)
+            before = p.read_bytes()
+
+            def run(patch, factory=factory):
+                _after_backup_move_raises(patch, factory)
+                raises(type(factory()), cs.save_ledger, cs.PromotionLedger(), p, overwrite=True)
+
+            _with_patch(run)
+            assert p.exists(), "old ledger lost"
+            assert p.read_bytes() == before
+            assert cs.load_ledger(p) == old
+            assert leftovers(t) == []
+
+
+def test_interrupt_after_backup_move_and_restore_failure_preserves_backup():
+    old = build_ledger()
+    for restore_factory, expect in ((lambda: OSError("restore"), cs.LedgerIntegrityError),
+                                    (lambda: KeyboardInterrupt(), KeyboardInterrupt)):
+        with Tmp() as t:
+            p = t / "l.json"
+            cs.save_ledger(old, p)
+            before = p.read_bytes()
+            real = os.replace
+
+            def run(patch, restore_factory=restore_factory, expect=expect):
+                state = {"moved": False}
+
+                def fake(src, dst, *a, **kw):
+                    s_ = os.fspath(src)
+                    if ".bak." in os.path.basename(s_):
+                        raise restore_factory()  # restore backup -> dest fails
+                    r = real(src, dst, *a, **kw)
+                    if ".bak." in os.path.basename(os.fspath(dst)):
+                        raise OSError("after backup move")
+                    return r
+
+                patch.setattr(os, "replace", fake)
+                e = raises(expect, cs.save_ledger, cs.PromotionLedger(), p, overwrite=True)
+                if expect is cs.LedgerIntegrityError:
+                    assert "preserved at" in str(e) and ".bak." in str(e)
+
+            _with_patch(run)
+            baks = [x for x in t.iterdir() if ".bak." in x.name]
+            assert len(baks) == 1 and baks[0].read_bytes() == before, "backup with old ledger lost"
+
+
+def test_load_rejects_overflowing_float_literals():
+    led = build_ledger()
+    with Tmp() as t:
+        p = t / "l.json"
+        cs.save_ledger(led, p)
+        good = p.read_text(encoding="utf-8")
+        assert '"candidate_value": 0.5' in good and '"incumbent_value": 0.05' in good
+        assert '"limit": 0.05' in good and '"collision_rate": 0.1' in good
+        for tok in ("1e999", "-1e999", "1E999"):
+            for needle in ('"candidate_value": 0.5', '"incumbent_value": 0.05', '"limit": 0.05',
+                           '"collision_rate": 0.1', '"min_ttc_s": 1.5', '"vram_gb": 2.0'):
+                write_raw(p, good.replace(needle, needle.split(":")[0] + ": " + tok, 1).encode("utf-8"))
+                raises(cs.LedgerIntegrityError, cs.load_ledger, p)
+        write_raw(p, good.encode("utf-8"))
+        assert cs.load_ledger(p) == led
+
+
+def test_reason_non_finite_values_rejected_in_memory_and_on_save():
+    led = build_ledger()
+    ents = list(led.entries)
+    r0 = ents[3].reasons[0]
+    for bad in (float("inf"), float("-inf"), float("nan"), [1.0, float("inf")], {"a": float("nan")}):
+        for fld in ("candidate_value", "incumbent_value", "limit"):
+            bad_led = replace(led, entries=tuple(ents[:3]) + (
+                replace(ents[3], reasons=(replace(r0, **{fld: bad}),)),))
+            raises(cs.CheckpointValidationError, cs.ledger_from_dict, cs.ledger_to_dict(bad_led))
+            with Tmp() as t:
+                p = t / "n.json"
+                raises(cs.CheckpointSelectorError, cs.save_ledger, bad_led, p)
+                assert not p.exists()
+    # finite and non-numeric reason values stay accepted
+    ok = replace(led, entries=tuple(ents[:3]) + (replace(ents[3], reasons=(replace(r0, limit=None, incumbent_value="s1"),)),))
+    assert cs.ledger_from_dict(cs.ledger_to_dict(ok)) == ok
+
+
 def test_module_is_standalone_and_ascii():
     src = (ROOT / "python" / "rl" / "checkpoint_selector.py").read_text(encoding="utf-8")
     assert src.isascii()

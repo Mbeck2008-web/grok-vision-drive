@@ -788,6 +788,8 @@ def _reason_from_dict(v: Any, name: str) -> Reason:
         raise _fail(f"{name} must have exactly keys {sorted(keys)!r}")
     if not isinstance(v["message"], str):
         raise _fail(f"{name}.message must be a str")
+    for fld in ("candidate_value", "incumbent_value", "limit"):
+        _check_finite_json(v[fld], f"{name}.{fld}")
     return Reason(
         code=_ident(v["code"], f"{name}.code"),
         metric=_ident(v["metric"], f"{name}.metric"),
@@ -1005,6 +1007,29 @@ def _reject_constant(name: str) -> Any:
     raise ValueError(f"non-standard JSON constant {name!r} is not allowed")
 
 
+def _parse_finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number {text!r} is not allowed")
+    return value
+
+
+def _check_finite_json(v: Any, name: str) -> None:
+    """Reject NaN/Inf floats anywhere inside a JSON-like value."""
+    if isinstance(v, float):
+        if not math.isfinite(v):
+            raise _fail(f"{name} must be finite, got {v!r}")
+    elif isinstance(v, np.floating):
+        if not math.isfinite(float(v)):
+            raise _fail(f"{name} must be finite, got {v!r}")
+    elif isinstance(v, Mapping):
+        for k, x in v.items():
+            _check_finite_json(x, f"{name}[{k!r}]")
+    elif isinstance(v, (list, tuple)):
+        for i, x in enumerate(v):
+            _check_finite_json(x, f"{name}[{i}]")
+
+
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
@@ -1083,6 +1108,7 @@ def save_ledger(ledger: PromotionLedger, path: str | os.PathLike[str], *, overwr
     if not isinstance(overwrite, bool):
         raise _fail("overwrite must be a bool")
     data_dict = ledger_to_dict(ledger)
+    ledger_from_dict(data_dict)  # reject invalid content (incl. non-finite reason values) before touching disk
     try:
         data = (json.dumps(data_dict, sort_keys=True, indent=2, allow_nan=False) + "\n").encode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -1100,6 +1126,8 @@ def save_ledger(ledger: PromotionLedger, path: str | os.PathLike[str], *, overwr
     created = _missing_dirs(directory)
     tmp: Path | None = None
     backup: Path | None = None
+    committed = False
+    pending: BaseException | None = None
     try:
         directory.mkdir(parents=True, exist_ok=True)
         tmp = _write_temp(directory, f".{dest.name}.", data)
@@ -1109,35 +1137,37 @@ def save_ledger(ledger: PromotionLedger, path: str | os.PathLike[str], *, overwr
             os.close(bfd)
             backup = Path(bname)
             os.replace(dest, backup)
+        os.replace(tmp, dest)
+        tmp = None
+        committed = True
+    except BaseException as exc:
+        pending = exc
+    # Recovery is driven by on-disk state, not by flags set between statements, so an
+    # interrupt landing between any two bytecodes cannot lose the old ledger.
+    if not committed and backup is not None and os.path.lexists(backup) and not os.path.lexists(dest):
+        # dest was moved to backup and the new ledger was never published: restore.
         try:
-            os.replace(tmp, dest)
-            tmp = None
-        except BaseException as commit_exc:
-            if backup is not None:
-                try:
-                    os.replace(backup, dest)
-                except BaseException as restore_exc:
-                    kept = backup
-                    backup = None  # never let outer cleanup delete the only old copy
-                    if isinstance(restore_exc, OSError):
-                        raise LedgerIntegrityError(
-                            f"ledger commit failed ({commit_exc!r}) and restoring the previous ledger failed "
-                            f"({restore_exc!r}); previous ledger preserved at {kept}"
-                        ) from restore_exc
-                    raise
-                backup = None
-            elif os.path.lexists(dest) and not os.path.islink(dest):
-                # Fresh ledger whose commit raised after publishing: remove the partial result.
-                _unlink_quiet(dest)
+            os.replace(backup, dest)
+        except BaseException as restore_exc:
+            kept = backup
+            backup = None  # never let cleanup delete the only old copy
+            _unlink_quiet(tmp)
+            if isinstance(restore_exc, OSError):
+                raise LedgerIntegrityError(
+                    f"ledger save failed ({pending!r}) and restoring the previous ledger failed "
+                    f"({restore_exc!r}); previous ledger preserved at {kept}"
+                ) from restore_exc
             raise
-        _unlink_quiet(backup)
-        backup = None
-        _fsync_dir(directory)
-    except BaseException:
+    if not committed:
         _unlink_quiet(tmp)
-        _unlink_quiet(backup)
+        if backup is not None and os.path.lexists(dest):
+            _unlink_quiet(backup)  # dest still/again holds the old ledger: backup is a spare or placeholder
         _remove_created_dirs(created)
-        raise
+        assert pending is not None
+        raise pending
+    # Committed: the new ledger is published; the backup is now just a spare copy.
+    _unlink_quiet(backup)
+    _fsync_dir(directory)
     return dest
 
 
@@ -1164,7 +1194,8 @@ def load_ledger(path: str | os.PathLike[str]) -> PromotionLedger:
     except UnicodeDecodeError as exc:
         raise LedgerIntegrityError(f"ledger is not valid UTF-8: {src}: {exc}") from exc
     try:
-        obj = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_keys)
+        obj = json.loads(text, parse_constant=_reject_constant, parse_float=_parse_finite_float,
+                         object_pairs_hook=_no_duplicate_keys)
     except ValueError as exc:
         raise LedgerIntegrityError(f"ledger is not strict JSON: {src}: {exc}") from exc
     try:

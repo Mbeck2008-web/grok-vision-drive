@@ -6,6 +6,7 @@ import ast
 import contextlib
 import io
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -25,6 +26,7 @@ from python.tools.clip_curator import (
     format_plan_text,
     main as cli_main,
     measure_dir_bytes,
+    _portfolio_objective,
     plan_box_cache_rotation,
     score_clip_dir,
 )
@@ -503,6 +505,375 @@ def test_real_clips_readonly() -> None:
     txt.encode("cp1252")  # Windows console safe
 
 
+
+# ---------------------------------------------------------------------------
+# R2 regression tests (Skeptic 2 R1 verdict: 2 Major, 8 code Minors, 13 mutants)
+# ---------------------------------------------------------------------------
+
+import dataclasses
+import os
+import subprocess
+import warnings
+
+
+def _r2_rows(n: int = 5, **ego_kw) -> list[dict]:
+    base = {"speed_mps": 10.0, "yaw_rate": 0.0}
+    base.update(ego_kw)
+    return [{"i": i, "t": i * 0.2, "ego": dict(base, pos=[0.0, float(i * 2), 0.0])} for i in range(n)]
+
+
+def _r2_clip(root: Path, rows: list[dict] | None = None, **kw) -> Path:
+    kw.setdefault("cams", {c: 3 for c in CANONICAL_8_CAMS})
+    return _make_synthetic_clip(root, rows=_r2_rows() if rows is None else rows, **kw)
+
+
+def _assert_strict_json_finite(obj) -> None:
+    json.dumps(obj, allow_nan=False)
+
+    def walk(o, where=""):
+        if isinstance(o, float):
+            assert math.isfinite(o), f"non-finite float at {where}: {o}"
+        elif isinstance(o, dict):
+            for k, v in o.items():
+                walk(v, f"{where}.{k}")
+        elif isinstance(o, (list, tuple)):
+            for i, v in enumerate(o):
+                walk(v, f"{where}[{i}]")
+        elif isinstance(o, str):
+            low = o.lower()
+            assert "inf" not in low and "nan" not in low, f"non-finite text at {where}: {o}"
+
+    walk(obj)
+
+
+def _cli(args: list[str], env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    env = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(env_extra or {})
+    return subprocess.run(
+        [sys.executable, "-m", "python.tools.clip_curator", *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        env=env,
+        timeout=120,
+    )
+
+
+def test_r2_extreme_finite_values_stay_finite_strict_json() -> None:
+    with tempfile.TemporaryDirectory() as td, warnings.catch_warnings():
+        warnings.simplefilter("error")
+        tmp = Path(td)
+        # P1: ego.vel hypot overflow
+        c1 = _r2_clip(tmp / "p1", rows=[
+            {"i": 0, "t": 0.0, "ego": {"vel": [1.5e308, 1.5e308, 0.0], "pos": [0.0, 0.0, 0.0]}},
+            {"i": 1, "t": 0.2, "ego": {"speed_mps": 10.0, "pos": [0.0, 2.0, 0.0]}},
+        ])
+        s1 = score_clip_dir(c1)
+        _assert_strict_json_finite(s1.to_dict())
+        assert s1.speed_max_mps >= 1e308  # scaled hypot keeps the huge but finite speed
+
+        # P2: z span -1e308 .. +1e308
+        c2 = _r2_clip(tmp / "p2", rows=[
+            {"i": 0, "t": 0.0, "ego": {"speed_mps": 10.0, "pos": [0.0, 0.0, -1e308]}},
+            {"i": 1, "t": 0.2, "ego": {"speed_mps": 10.0, "pos": [0.0, 10.0, 1e308]}},
+        ])
+        s2 = score_clip_dir(c2)
+        _assert_strict_json_finite(s2.to_dict())
+        assert s2.elevation_span_m > 1e308 and s2.tunnel_overpass_present is True
+
+        # P3: accumulated |dz| overflow
+        c3 = _r2_clip(tmp / "p3", rows=[
+            {"i": 0, "t": 0.0, "ego": {"speed_mps": 10.0, "pos": [0.0, 0.0, 0.0]}},
+            {"i": 1, "t": 0.2, "ego": {"speed_mps": 10.0, "pos": [0.0, 2.0, 1e308]}},
+            {"i": 2, "t": 0.4, "ego": {"speed_mps": 10.0, "pos": [0.0, 4.0, 0.0]}},
+            {"i": 3, "t": 0.6, "ego": {"speed_mps": 10.0, "pos": [0.0, 6.0, 1e308]}},
+        ])
+        s3 = score_clip_dir(c3)
+        _assert_strict_json_finite(s3.to_dict())
+
+        # xy overflow, extreme yaw, extreme sim_t span, extreme traffic vel
+        c4 = _r2_clip(tmp / "p4", rows=[
+            {"i": 0, "t": -1e308, "ego": {"speed_mps": 10.0, "yaw_rate": 1e308, "pos": [-1e308, -1e308, 0.0]},
+             "traffic": [{"pos": [1e308, 1e308, 0.0], "vel": [1e308, 1e308, 0.0]}]},
+            {"i": 1, "t": 1e308, "ego": {"speed_mps": 1e308, "yaw_rate": -1e308, "pos": [1e308, 1e308, 5.0]}},
+        ])
+        s4 = score_clip_dir(c4)
+        _assert_strict_json_finite(s4.to_dict())
+
+        plan = plan_box_cache_rotation([s1, s2, s3, s4], budget_gb=10.0)
+        _assert_strict_json_finite(plan.to_dict())
+        plan.to_json()
+
+        # P14: CLI --format json on extreme clips is strict RFC 8259 JSON
+        for c in (c1, c2, c3, c4):
+            proc = _cli([str(c), "--format", "json"])
+            assert proc.returncode == 0, proc.stderr
+            out = proc.stdout.decode("utf-8")
+            assert "Infinity" not in out and "NaN" not in out
+            json.loads(out, parse_constant=lambda x: (_ for _ in ()).throw(AssertionError(x)))
+
+
+def test_r2_duplicate_clip_id_dedup_is_input_order_invariant() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        a = score_clip_dir(_r2_clip(tmp / "A" / "dup", rows=[{"ego": {"speed_mps": 10.0, "pos": [0, 0, 0]}}]))
+        b = score_clip_dir(_r2_clip(
+            tmp / "B" / "dup",
+            rows=[{"ego": {"speed_mps": 20.0, "yaw_rate": 0.5, "pos": [0, 0, 0]}}],
+            tags={"edge_case": "tunnel"},
+        ))
+        assert a.clip_id == b.clip_id == "dup" and a.path != b.path
+        other = _make_clip_score("other", disk_gb=0.1, quality_score=0.5)
+        for orders in (
+            ([a, b], [b, a]),
+            ([a, other, b], [b, other, a], [other, b, a], [b, a, other]),
+        ):
+            ref = plan_box_cache_rotation(orders[0], budget_gb=1.0).to_json()
+            for order in orders[1:]:
+                js = plan_box_cache_rotation(order, budget_gb=1.0).to_json()
+                assert js == ref, f"plan depends on input order for {order}"
+        kept_paths = {e.path for e in plan_box_cache_rotation([b, a], budget_gb=1.0).sync_to_box}
+        assert kept_paths == {min(a.path, b.path)}
+
+
+def test_r2_weights_overflow_normalized_by_scaling() -> None:
+    w = ScoringWeights(1e308, 1e308, 0.0, 0.0, 0.0)
+    norm = w.normalized()
+    assert all(math.isfinite(v) for v in norm)
+    assert abs(sum(norm) - 1.0) < 1e-12
+    assert abs(norm[0] - 0.5) < 1e-12 and abs(norm[1] - 0.5) < 1e-12
+    w2 = ScoringWeights(1e308, 5e307, 0.0, 0.0, 0.0).normalized()
+    assert abs(w2[0] - 2.0 / 3.0) < 1e-12
+    # default weights unchanged by scaling
+    d = ScoringWeights().normalized()
+    assert all(abs(x - y) < 1e-12 for x, y in zip(d, (0.25, 0.20, 0.20, 0.20, 0.15)))
+    with tempfile.TemporaryDirectory() as td:
+        c = _r2_clip(Path(td) / "w")
+        q = score_clip_dir(c, weights=w).quality_score
+        assert q > 0.0 and math.isfinite(q)
+
+
+def test_r2_budget_overflow_raises_value_error() -> None:
+    for bad in (1e308, 1.7e308, sys.float_info.max):
+        try:
+            plan_box_cache_rotation([], budget_gb=bad)
+            raise AssertionError(f"expected ValueError for budget_gb={bad}")
+        except ValueError:
+            pass
+    # large but representable budget still works
+    assert plan_box_cache_rotation([], budget_gb=1e9).budget_bytes == int(round(1e9 * BYTES_PER_GB))
+
+
+def test_r2_cli_bad_args_exit_2_without_traceback() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        c = _r2_clip(Path(td) / "clip")
+        for args in (
+            ["--budget-gb", "-1"],
+            ["--budget-gb", "nan"],
+            ["--budget-gb", "inf"],
+            ["--budget-gb", "1e308"],
+            ["--diversity-weight", "2.0"],
+            ["--diversity-weight", "nan"],
+        ):
+            proc = _cli([str(c), *args])
+            err = proc.stderr.decode("utf-8", "replace")
+            assert proc.returncode == 2, (args, proc.returncode, err)
+            assert "error:" in err and "Traceback" not in err, (args, err)
+
+
+def test_r2_utf8_bom_files_are_read() -> None:
+    bom = b"\xef\xbb\xbf"
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        c = _r2_clip(tmp / "bom")
+        (c / "state.jsonl").write_bytes(
+            bom
+            + b'{"i":0,"t":0.0,"ego":{"speed_mps":10.0,"pos":[0,0,0]}}\n'
+            + b'{"i":1,"t":0.2,"ego":{"speed_mps":12.0,"pos":[0,2,0]}}\n'
+        )
+        (c / "clip_tags.json").write_bytes(
+            bom + b'{"map":"italy","edge_case":"tunnel","traffic_placed":3,"duration_s":20.0}'
+        )
+        s = score_clip_dir(c)
+        assert s.frame_rows == 2 and s.malformed_rows == 0
+        assert s.map_name == "italy" and s.edge_case == "tunnel"
+        assert s.max_traffic_count == 3 and s.duration_s == 20.0
+
+        c2 = _r2_clip(tmp / "bom_collect", tags={"duration_s": -1.0})
+        (c2 / "collect.json").write_bytes(bom + b'{"done_s": 33.0}')
+        assert score_clip_dir(c2).duration_s == 33.0
+
+
+def test_r2_negative_traffic_speed_not_stopped() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        neg = _r2_clip(tmp / "neg", rows=[
+            {"i": 0, "t": 0.0, "ego": {"speed_mps": 10.0, "pos": [0.0, 0.0, 0.0]},
+             "traffic": [{"id": 1, "speed_mps": -5.0, "pos": [0.0, 10.0, 0.0]}]},
+        ])
+        s = score_clip_dir(neg)
+        assert s.stopped_car_frames == 0 and s.stopped_car_present is False
+        zero = _r2_clip(tmp / "zero", rows=[
+            {"i": 0, "t": 0.0, "ego": {"speed_mps": 10.0, "pos": [0.0, 0.0, 0.0]},
+             "traffic": [{"id": 1, "speed_mps": 0.0, "pos": [0.0, 10.0, 0.0]}]},
+        ])
+        assert score_clip_dir(zero).stopped_car_present is True
+
+
+def test_r2_negative_duration_ignored() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        c = _r2_clip(tmp / "negdur", rows=[
+            {"i": 0, "t": 0.0, "ego": {"speed_mps": 10.0, "pos": [0.0, 0.0, 0.0]}},
+            {"i": 1, "t": 4.0, "ego": {"speed_mps": 10.0, "pos": [0.0, 2.0, 0.0]}},
+        ], tags={"duration_s": -12.5})
+        assert score_clip_dir(c).duration_s == 4.0  # recomputed from timestamps
+        c2 = _r2_clip(tmp / "negdur2", tags={"duration_s": -12.5})
+        (c2 / "collect.json").write_text(json.dumps({"done_s": 7.5}), encoding="utf-8")
+        assert score_clip_dir(c2).duration_s == 7.5
+
+
+def test_r2_text_output_cp1252_safe_for_unicode_clip_ids() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        u = _r2_clip(Path(td) / "clip_\u00e9\u2192\u2603")
+        for fmt in ("text", "json"):
+            proc = _cli([str(u), "--format", fmt], {"PYTHONIOENCODING": "cp1252"})
+            assert proc.returncode == 0, proc.stderr.decode("cp1252", "replace")
+            proc.stdout.decode("cp1252")
+        s = dataclasses.replace(score_clip_dir(u), clip_id="id_\u2192_\U0001f697")
+        txt = format_plan_text(plan_box_cache_rotation([s], budget_gb=1.0))
+        txt.encode("cp1252")
+        assert "id_" in txt
+
+
+def test_r2_cli_missing_root_exits_2() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        c = _r2_clip(tmp / "ok")
+        proc = _cli([str(tmp / "does_not_exist")])
+        assert proc.returncode == 2
+        assert b"root does not exist" in proc.stderr
+        proc = _cli([str(c), str(tmp / "typo_root")])
+        assert proc.returncode == 2
+        f = tmp / "a_file"
+        f.write_text("x", encoding="utf-8")
+        assert _cli([str(f)]).returncode == 2
+        assert _cli([str(c)]).returncode == 0
+
+
+def test_r2_mutants_disk_speed_turn_traffic() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # M05: symlinked subdirectory contents are not counted
+        c = _r2_clip(tmp / "m05")
+        ext = tmp / "external"
+        ext.mkdir()
+        (ext / "big.bin").write_bytes(b"Z" * 100000)
+        base_bytes = measure_dir_bytes(c)
+        os.symlink(str(ext), str(c / "ext_dir_link"))
+        assert measure_dir_bytes(c) < base_bytes + 100000
+        assert measure_dir_bytes(c) - base_bytes < 1000
+
+        # M08: 2 frames in a regime out of 100 < min_frames (3) -> regime not covered
+        sp = [10.0] * 98 + [20.0] * 2
+        rows = [{"i": i, "t": i * 0.2, "ego": {"speed_mps": v, "yaw_rate": 0.0, "pos": [0.0, float(i), 0.0]}} for i, v in enumerate(sp)]
+        s_two = score_clip_dir(_r2_clip(tmp / "m08a", rows=rows))
+        sp3 = [10.0] * 97 + [20.0] * 3
+        rows3 = [{"i": i, "t": i * 0.2, "ego": {"speed_mps": v, "yaw_rate": 0.0, "pos": [0.0, float(i), 0.0]}} for i, v in enumerate(sp3)]
+        s_three = score_clip_dir(_r2_clip(tmp / "m08b", rows=rows3))
+        assert s_two.speed_coverage_score < 0.2
+        assert s_three.speed_coverage_score > s_two.speed_coverage_score + 0.1
+
+        # M10: curvature-only sharp turns (|yaw_rate|=0.1 < 0.25, speed 2 -> curv 0.05)
+        rows = [{"i": i, "ego": {"speed_mps": 2.0, "yaw_rate": (0.1 if i % 2 else -0.1), "pos": [0.0, float(i), 0.0]}} for i in range(20)]
+        s = score_clip_dir(_r2_clip(tmp / "m10", rows=rows))
+        assert s.sharp_turn_frac == 1.0
+        assert s.max_abs_yaw_rate < 0.25
+
+        # M12: traffic_placed tag fallback when state has no traffic entries
+        s = score_clip_dir(_r2_clip(tmp / "m12", tags={"traffic_placed": 4}))
+        assert s.traffic_frame_frac == 0.15 and s.max_traffic_count == 4
+        assert s.traffic_score > score_clip_dir(_r2_clip(tmp / "m12b")).traffic_score
+
+        # M19: negative ego speed rejected
+        rows = [{"i": i, "ego": {"speed_mps": -10.0, "pos": [0.0, float(i), 0.0]}} for i in range(5)]
+        rows += [{"i": i, "ego": {"speed_mps": 10.0, "pos": [0.0, float(i), 0.0]}} for i in range(5, 10)]
+        s = score_clip_dir(_r2_clip(tmp / "m19", rows=rows))
+        assert s.speed_min_mps == 10.0
+        assert s.speed_bins["stopped"] == 0.0
+
+        # M20: dict-form traffic parsed
+        for tr in (
+            {"a": {"pos": [0.0, 5.0, 0.0], "vel": [0, 0, 0]}, "b": {"pos": [3.0, 0.0, 0.0], "vel": [0, 10, 0]}},
+            {"veh_0": {"pos": [0.0, 5.0, 0.0], "speed_mps": 0.0}, "veh_1": {"pos": [3.0, 0.0, 0.0], "speed_mps": 10.0}},
+        ):
+            rows = [dict({"i": i, "ego": {"speed_mps": 10.0, "pos": [0.0, float(i * 10), 0.0]}}, traffic=tr) for i in range(5)]
+            s = score_clip_dir(_r2_clip(tmp / f"m20_{len(tr)}", rows=rows))
+            assert s.max_traffic_count == 2, tr
+            assert s.stopped_car_present is True, tr
+
+
+def test_r2_mutants_tunnel_grade_empty_discovery_override_diversity() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # M15: elevation/grade proxy capped at 0.75 without explicit tag
+        rows = [{"i": i, "ego": {"speed_mps": 10.0, "yaw_rate": 0.0, "pos": [0.0, float(i * 6), float(i * 3.0)]}} for i in range(10)]
+        s = score_clip_dir(_r2_clip(tmp / "m15", rows=rows))
+        assert s.tunnel_overpass_score == 0.75
+
+        # M16: isolated 0.5 m z spike over 1 m steps must not inflate grade (needs >= 5 m window)
+        zs = [0.0] * 5 + [0.5] + [0.0] * 5
+        rows = [{"i": i, "ego": {"speed_mps": 10.0, "pos": [0.0, float(i), z]}} for i, z in enumerate(zs)]
+        s = score_clip_dir(_r2_clip(tmp / "m16", rows=rows, cams={}))
+        assert abs(s.max_abs_grade - 0.1) < 1e-9
+        # sustained ramp over >= 5 m still measured
+        rows = [{"i": i, "ego": {"speed_mps": 10.0, "pos": [0.0, float(i), i * 0.05]}} for i in range(20)]
+        assert abs(score_clip_dir(_r2_clip(tmp / "m16r", rows=rows)).max_abs_grade - 0.05) < 1e-9
+
+        # M22: empty clip (0 cam frames, 0 state rows) is invalid
+        s = score_clip_dir(_r2_clip(tmp / "m22", rows=[], cams={}))
+        assert s.valid is False and "empty_clip" in s.invalid_reasons
+
+        # M23: discovery never recurses into raw/
+        r = tmp / "sess"
+        (r / "raw" / "main" / "odd").mkdir(parents=True)
+        (r / "raw" / "main" / "odd" / "cameras.json").write_text("{}", encoding="utf-8")
+        assert discover_clip_dirs([r]) == []
+        r2 = tmp / "sess2"
+        (r2 / "raw").mkdir(parents=True)
+        (r2 / "raw" / "cameras.json").write_text("{}", encoding="utf-8")
+        assert discover_clip_dirs([r2]) == []
+        clip_a = _r2_clip(tmp / "disc" / "clipA")
+        nested = clip_a / "raw" / "main" / "nested_clip"
+        nested.mkdir(parents=True, exist_ok=True)
+        (nested / "state.jsonl").write_text("{}\n", encoding="utf-8")
+        (nested / "cameras.json").write_text("{}", encoding="utf-8")
+        assert [p.name for p in discover_clip_dirs([tmp / "disc"])] == ["clipA"]
+        assert [p.name for p in discover_clip_dirs([clip_a])] == ["clipA"]
+
+        # M24: identical / overlapping roots passed twice are deduplicated
+        assert len(discover_clip_dirs([tmp / "disc" / "clipA", tmp / "disc" / "clipA"])) == 1
+        assert len(discover_clip_dirs([tmp / "disc", tmp / "disc" / "clipA", tmp / "disc"])) == 1
+
+        # M31: bool disk_bytes_override rejected
+        for bad in (True, False):
+            try:
+                score_clip_dir(clip_a, disk_bytes_override=bad)
+                raise AssertionError("expected ValueError for bool disk_bytes_override")
+            except ValueError:
+                pass
+
+        # M32: concave diminishing-returns diversity
+        base = score_clip_dir(_r2_clip(tmp / "m32"))
+        a = dataclasses.replace(base, clip_id="a", disk_bytes=1000, quality_score=0.80, map_name="m1", edge_case="e1")
+        b = dataclasses.replace(base, clip_id="b", disk_bytes=1000, quality_score=0.80, map_name="m1", edge_case="e1")
+        d = dataclasses.replace(base, clip_id="d", disk_bytes=1000, quality_score=0.80, map_name="m2", edge_case="e2", stopped_car_present=True)
+        obj = lambda sel: _portfolio_objective(sel, diversity_weight=1.0)
+        gain_same_bucket = obj([a, b]) - obj([a])
+        gain_new_bucket = obj([a, d]) - obj([a])
+        assert gain_same_bucket < gain_new_bucket
+        # second identical clip adds strictly less diversity than the first clip did
+        assert gain_same_bucket < obj([a]) - obj([])
+
 def main() -> int:
     tests = [
         test_cam_completeness_and_layout,
@@ -512,6 +883,18 @@ def main() -> int:
         test_rotation_planner_diversity_budget_and_determinism,
         test_readonly_and_isolation_ast_audit,
         test_real_clips_readonly,
+        test_r2_extreme_finite_values_stay_finite_strict_json,
+        test_r2_duplicate_clip_id_dedup_is_input_order_invariant,
+        test_r2_weights_overflow_normalized_by_scaling,
+        test_r2_budget_overflow_raises_value_error,
+        test_r2_cli_bad_args_exit_2_without_traceback,
+        test_r2_utf8_bom_files_are_read,
+        test_r2_negative_traffic_speed_not_stopped,
+        test_r2_negative_duration_ignored,
+        test_r2_text_output_cp1252_safe_for_unicode_clip_ids,
+        test_r2_cli_missing_root_exits_2,
+        test_r2_mutants_disk_speed_turn_traffic,
+        test_r2_mutants_tunnel_grade_empty_discovery_override_diversity,
     ]
     for fn in tests:
         fn()

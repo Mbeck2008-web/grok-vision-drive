@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import math
 import os
+import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence, AbstractSet
 
@@ -97,6 +98,36 @@ def _clamp01(x: float) -> float:
     return float(x)
 
 
+_MAX_FINITE = sys.float_info.max
+
+
+def _finite_or(x: float, fallback: float = 0.0) -> float:
+    """Return x as float when finite, else fallback (never leaks NaN/Inf)."""
+    try:
+        xf = float(x)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    return xf if math.isfinite(xf) else fallback
+
+
+def _safe_hypot(x: float, y: float) -> float | None:
+    """hypot that never overflows: falls back to scaled computation, None if not finite."""
+    h = math.hypot(x, y)
+    if math.isfinite(h):
+        return h
+    m = max(abs(x), abs(y))
+    if not math.isfinite(m) or m == 0.0:
+        return None
+    h = m * math.hypot(x / m, y / m)
+    # True magnitude may exceed the float range: clamp to the largest finite float.
+    return h if math.isfinite(h) else _MAX_FINITE
+
+
+def _cp1252_safe(text: str) -> str:
+    """Escape characters not representable in cp1252 so Windows consoles never raise."""
+    return text.encode("cp1252", errors="backslashreplace").decode("cp1252")
+
+
 @dataclass(frozen=True)
 class ScoringWeights:
     """Component weights for composite clip quality score (auto-normalized to sum to 1)."""
@@ -133,8 +164,11 @@ class ScoringWeights:
             float(self.traffic_stopped),
             float(self.tunnel_overpass),
         )
-        s = sum(vals)
-        return (vals[0] / s, vals[1] / s, vals[2] / s, vals[3] / s, vals[4] / s)
+        # Scale by the max weight first so huge finite weights (e.g. 1e308) never overflow the sum.
+        m = max(vals)
+        scaled = tuple(v / m for v in vals)
+        s = sum(scaled)
+        return (scaled[0] / s, scaled[1] / s, scaled[2] / s, scaled[3] / s, scaled[4] / s)
 
 
 @dataclass(frozen=True)
@@ -254,7 +288,7 @@ class RotationPlan:
         }
 
     def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True, allow_nan=False)
 
 
 def measure_dir_bytes(root: Path) -> int:
@@ -295,7 +329,7 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
     except (OSError, json.JSONDecodeError, ValueError):
         return {}
     return obj if isinstance(obj, dict) else {}
@@ -324,15 +358,22 @@ def _score_speed_coverage(speeds: np.ndarray) -> tuple[float, dict[str, float], 
     min_frames = max(1, min(3, int(math.ceil(0.03 * n))))
     covered_bins = sum(1 for c in (c_stop, c_low, c_mid, c_high) if c >= min_frames)
     bin_cov = covered_bins / 4.0
-    p05, p50, p95 = np.percentile(speeds, [5.0, 50.0, 95.0])
-    range_norm = _clamp01((float(p95) - float(p05)) / 20.0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        p05, p50, p95 = (float(v) for v in np.percentile(speeds, [5.0, 50.0, 95.0]))
+    p05 = _finite_or(p05, float(np.min(speeds)))
+    p50 = _finite_or(p50, float(np.min(speeds)))
+    p95 = _finite_or(p95, float(np.max(speeds)))
+    spread = p95 - p05
+    if not math.isfinite(spread):
+        spread = 20.0  # overflowed spread is certainly >= 20 m/s
+    range_norm = _clamp01(spread / 20.0)
     score = _clamp01(0.65 * bin_cov + 0.35 * range_norm)
     return (
         round(score, 4),
         bins,
-        round(float(np.min(speeds)), 3),
-        round(float(p50), 3),
-        round(float(np.max(speeds)), 3),
+        round(_finite_or(float(np.min(speeds))), 3),
+        round(_finite_or(p50), 3),
+        round(_finite_or(float(np.max(speeds))), 3),
     )
 
 
@@ -420,7 +461,11 @@ def _score_tunnel_overpass(
     z_span = 0.0
     max_grade = 0.0
     if z_values.size >= 2:
-        z_span = float(np.max(z_values) - np.min(z_values))
+        with np.errstate(over="ignore", invalid="ignore"):
+            z_span = float(np.max(z_values) - np.min(z_values))
+        if not math.isfinite(z_span):
+            # e.g. z=-1e308 .. +1e308: the true span overflows; clamp to the largest finite float.
+            z_span = _MAX_FINITE if z_span > 0.0 else 0.0
         if xy_positions.shape[0] == z_values.size:
             with np.errstate(over="ignore", invalid="ignore"):
                 dxy = np.diff(xy_positions, axis=0)
@@ -432,12 +477,14 @@ def _score_tunnel_overpass(
             for s_i, z_i in zip(ds, dz):
                 if not (math.isfinite(float(s_i)) and math.isfinite(float(z_i))):
                     continue
-                acc_s += float(s_i)
-                acc_z += float(z_i)
+                acc_s = min(acc_s + float(s_i), _MAX_FINITE)
+                acc_z = min(acc_z + float(z_i), _MAX_FINITE)
                 if acc_s >= 5.0:
                     g = acc_z / acc_s
-                    if g > max_grade:
+                    if math.isfinite(g) and g > max_grade:
                         max_grade = g
+                    elif not math.isfinite(g):
+                        max_grade = _MAX_FINITE
                     acc_s = 0.0
                     acc_z = 0.0
 
@@ -576,7 +623,14 @@ def score_clip_dir(
     collect = _read_json_dict(root / "collect.json")
     map_name = str(tags.get("map") or "").strip() or "unknown"
     edge_case = str(tags.get("edge_case") or "").strip() or "unknown"
-    duration_s = _safe_float(tags.get("duration_s")) or _safe_float(collect.get("done_s")) or 0.0
+    tag_dur = _safe_float(tags.get("duration_s"))
+    collect_dur = _safe_float(collect.get("done_s"))
+    # Negative durations are invalid metadata: ignore and fall through / recompute from timestamps.
+    if tag_dur is not None and tag_dur < 0.0:
+        tag_dur = None
+    if collect_dur is not None and collect_dur < 0.0:
+        collect_dur = None
+    duration_s = tag_dur or collect_dur or 0.0
     tag_traffic_placed = 0
     tp_raw = tags.get("traffic_placed")
     if isinstance(tp_raw, (int, np.integer)) and not isinstance(tp_raw, bool) and int(tp_raw) > 0:
@@ -605,7 +659,7 @@ def score_clip_dir(
 
     if has_state_jsonl:
         try:
-            with (root / "state.jsonl").open("r", encoding="utf-8", errors="replace") as fh:
+            with (root / "state.jsonl").open("r", encoding="utf-8-sig", errors="replace") as fh:
                 for raw_line in fh:
                     line = raw_line.strip()
                     if not line:
@@ -636,8 +690,8 @@ def score_clip_dir(
                         if spd is None:
                             vel = _safe_vec3(ego.get("vel"))
                             if vel is not None:
-                                spd = math.hypot(vel[0], vel[1])
-                        if spd is not None and spd >= 0.0:
+                                spd = _safe_hypot(vel[0], vel[1])
+                        if spd is not None and math.isfinite(spd) and spd >= 0.0:
                             speeds_list.append(spd)
 
                         yr = _safe_float(ego.get("yaw_rate"))
@@ -682,13 +736,14 @@ def score_clip_dir(
                             if vspd is None:
                                 vvel = _safe_vec3(vd.get("vel"))
                                 if vvel is not None:
-                                    vspd = math.hypot(vvel[0], vvel[1])
-                            if vspd is None or vspd > _STOPPED_TRAFFIC_MAX_MPS:
+                                    vspd = _safe_hypot(vvel[0], vvel[1])
+                            # Negative speeds are invalid, same as ego speed handling.
+                            if vspd is None or not math.isfinite(vspd) or vspd < 0.0 or vspd > _STOPPED_TRAFFIC_MAX_MPS:
                                 continue
                             vpos = _safe_vec3(vd.get("pos"))
                             if ego_pos is not None and vpos is not None:
-                                dist = math.hypot(vpos[0] - ego_pos[0], vpos[1] - ego_pos[1])
-                                if dist > _STOPPED_TRAFFIC_MAX_DIST_M:
+                                dist = _safe_hypot(vpos[0] - ego_pos[0], vpos[1] - ego_pos[1])
+                                if dist is None or dist > _STOPPED_TRAFFIC_MAX_DIST_M:
                                     continue
                             frame_has_stopped = True
                             break
@@ -698,7 +753,8 @@ def score_clip_dir(
             invalid_reasons.append("unreadable_state_jsonl")
 
     if duration_s <= 0.0 and len(sim_times) >= 2:
-        span = max(sim_times) - min(sim_times)
+        with np.errstate(over="ignore", invalid="ignore"):
+            span = float(max(sim_times) - min(sim_times))
         if math.isfinite(span) and span > 0.0:
             duration_s = round(span, 3)
 
@@ -735,6 +791,18 @@ def score_clip_dir(
     )
     valid = len(invalid_reasons) == 0
     quality = round(_clamp01(raw_quality if valid else raw_quality * 0.25), 4)
+
+    speed_bins = {k: _finite_or(v) for k, v in speed_bins.items()}
+    sp_min, sp_med, sp_max = _finite_or(sp_min), _finite_or(sp_med), _finite_or(sp_max)
+    left_frac, right_frac = _finite_or(left_frac), _finite_or(right_frac)
+    sharp_frac, max_yr = _finite_or(sharp_frac), _finite_or(max_yr)
+    tr_frac = _finite_or(tr_frac)
+    z_span, max_grade = _finite_or(z_span), _finite_or(max_grade)
+    duration_s = _finite_or(duration_s)
+    cam_score, speed_score, turn_score = _finite_or(cam_score), _finite_or(speed_score), _finite_or(turn_score)
+    traffic_score, to_score, quality = _finite_or(traffic_score), _finite_or(to_score), _finite_or(quality)
+    disk_gb = _finite_or(disk_gb)
+    to_signals = tuple(sig for sig in to_signals if "inf" not in sig.lower() and "nan" not in sig.lower())
 
     return ClipScore(
         clip_id=cid,
@@ -896,12 +964,22 @@ def plan_box_cache_rotation(
         raise ValueError(f"diversity_weight must be in [0, 1], got {diversity_weight!r}")
 
     budget_gb_f = float(budget_gb)
-    budget_bytes = int(round(budget_gb_f * BYTES_PER_GB))
+    budget_prod = budget_gb_f * BYTES_PER_GB
+    if not math.isfinite(budget_prod):
+        raise ValueError(f"budget_gb is too large to convert to bytes, got {budget_gb!r}")
+    try:
+        budget_bytes = int(round(budget_prod))
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"budget_gb is too large to convert to bytes, got {budget_gb!r}") from exc
     div_w = float(diversity_weight)
 
-    # Deduplicate by clip_id deterministically (keep first in sorted order if duplicate).
+    # Deduplicate by clip_id deterministically: sort by a stable content key first, so the
+    # kept duplicate never depends on input order.
+    def _dedup_key(c: ClipScore) -> tuple[str, str, str]:
+        return (c.clip_id, c.path, json.dumps(c.to_dict(), sort_keys=True, default=str))
+
     by_id: dict[str, ClipScore] = {}
-    for c in candidates:
+    for c in sorted(candidates, key=_dedup_key):
         if c.clip_id not in by_id:
             by_id[c.clip_id] = c
     all_clips = [by_id[k] for k in sorted(by_id.keys())]
@@ -1105,7 +1183,7 @@ def format_plan_text(plan: RotationPlan) -> str:
                 f"    - {e.clip_id}: {e.disk_gb:.3f} GiB, q={e.quality_score:.3f}, "
                 f"gain={e.marginal_gain:.3f} ({e.reason})"
             )
-    return "\n".join(lines)
+    return _cp1252_safe("\n".join(lines))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1154,24 +1232,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    clip_dirs = discover_clip_dirs(args.roots)
-    scores = [score_clip_dir(d) for d in clip_dirs]
-    plan = plan_box_cache_rotation(
-        scores,
-        budget_gb=args.budget_gb,
-        cached_clip_ids=frozenset(args.cached),
-        pinned_clip_ids=frozenset(args.pinned),
-        diversity_weight=args.diversity_weight,
-        require_8cam=args.require_8cam,
-    )
-    if args.format == "json":
-        payload = {
-            "scores": [s.to_dict() for s in scores],
-            "plan": plan.to_dict(),
-        }
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        print(format_plan_text(plan))
+    for r in args.roots:
+        rp = Path(r)
+        if not rp.exists():
+            parser.error(_cp1252_safe(f"root does not exist: {r}"))
+        if not rp.is_dir():
+            parser.error(_cp1252_safe(f"root is not a directory: {r}"))
+
+    try:
+        clip_dirs = discover_clip_dirs(args.roots)
+        scores = [score_clip_dir(d) for d in clip_dirs]
+        plan = plan_box_cache_rotation(
+            scores,
+            budget_gb=args.budget_gb,
+            cached_clip_ids=frozenset(args.cached),
+            pinned_clip_ids=frozenset(args.pinned),
+            diversity_weight=args.diversity_weight,
+            require_8cam=args.require_8cam,
+        )
+        if args.format == "json":
+            payload = {
+                "scores": [s.to_dict() for s in scores],
+                "plan": plan.to_dict(),
+            }
+            out = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
+        else:
+            out = format_plan_text(plan)
+    except (ValueError, OverflowError) as exc:
+        parser.error(_cp1252_safe(str(exc)))
+    print(_cp1252_safe(out))
     return 0
 
 

@@ -249,6 +249,44 @@ def test_strip_writer_o1_meta_and_streaming() -> None:
         except json.JSONDecodeError:
             pass
 
+        # m4 (C_torn_off) & m1b: complete JSON line WITHOUT trailing newline fails on live write AND on reopen
+        root_no_nl = Path(td) / "strips_no_nl"
+        wn = strip_writer.StripWriter(root_no_nl)
+        wn.write({"main": frame}, t=1.0)
+        with (root_no_nl / "state.jsonl").open("ab") as fh:
+            fh.write(b'{"i": 99, "t": 2.0}')
+        try:
+            wn.write({"main": frame}, t=3.0)
+            raise AssertionError("expected JSONDecodeError for complete JSON tail without newline")
+        except json.JSONDecodeError:
+            pass
+        try:
+            strip_writer.StripWriter(root_no_nl)
+            raise AssertionError("expected JSONDecodeError when reopening state.jsonl without trailing newline")
+        except json.JSONDecodeError:
+            pass
+
+        # m4 (C_no_added, C_blank_added, C_seek0) & N7 (CR line end): external valid + blank + CR append
+        root_ext = Path(td) / "strips_ext"
+        we = strip_writer.StripWriter(root_ext)
+        we.write({"main": frame}, t=1.0)
+        we.write({"main": frame}, t=2.0)
+        with (root_ext / "state.jsonl").open("ab") as fh:
+            fh.write(b'\n   \n{"i": 50, "t": 3.0}\r')
+        we.write({"main": frame}, t=4.0)
+        assert json.loads((root_ext / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 4
+
+        # m4 (C_shrink_dir, C_shrink_nocount): external truncation recounts cleanly
+        first_line = (root_ext / "state.jsonl").read_text(encoding="utf-8").splitlines()[0] + "\n"
+        (root_ext / "state.jsonl").write_text(first_line, encoding="utf-8")
+        we.write({"main": frame}, t=5.0)
+        assert json.loads((root_ext / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 2
+
+        # N5: external deletion resets _row_count so meta.json n_strips matches actual rows
+        (root_ext / "state.jsonl").unlink()
+        we.write({"main": frame}, t=6.0)
+        assert json.loads((root_ext / "meta.json").read_text(encoding="utf-8"))["n_strips"] == 1
+
 
 def test_occ_shards_selective_cam_read() -> None:
     cams = ("main", "wide", "narrow", "rear", "pillarL", "pillarR", "repeatL", "repeatR")
@@ -307,12 +345,18 @@ def test_occ_shards_selective_cam_read() -> None:
         finally:
             ds_missing.close()
 
-        # N4: _shard_sample_count reads sidecar normally and falls back to tar scan if corrupt
+        # N4 / N6: _shard_sample_count reads valid sidecar and falls back to tar scan on corrupt/malformed shapes
         shard_path = next(out.glob("*.tar"))
         assert occ_shards._shard_sample_count(shard_path) == 1
         idx_path = Path(str(shard_path) + occ_shards.INDEX_SUFFIX)
-        idx_path.write_text("{corrupt", encoding="utf-8")
-        assert occ_shards._shard_sample_count(shard_path) == 1
+        for bad_sidecar in (
+            "{corrupt",
+            json.dumps([1, 2, 3]),
+            json.dumps({"kind": "wrong_kind", "samples": [1, 2, 3]}),
+            json.dumps({"kind": occ_shards.INDEX_KIND, "samples": {"a": 1, "b": 2}}),
+        ):
+            idx_path.write_text(bad_sidecar, encoding="utf-8")
+            assert occ_shards._shard_sample_count(shard_path) == 1
 
 
 def test_rv_support_mask_valid_depth_and_dilate_parity() -> None:

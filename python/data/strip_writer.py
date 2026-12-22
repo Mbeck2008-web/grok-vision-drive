@@ -312,7 +312,16 @@ class StripWriter:
                     except (TypeError, ValueError):
                         continue
         self._row_count = row_count
-        self._state_size = self.state_path.stat().st_size if self.state_path.is_file() else 0
+        if self.state_path.is_file():
+            size = self.state_path.stat().st_size
+            if size > 0:
+                with self.state_path.open("rb") as fh:
+                    fh.seek(-1, 2)
+                    if fh.read(1) not in (b"\n", b"\r"):
+                        raise json.JSONDecodeError("torn state.jsonl tail (missing newline)", "", 0)
+            self._state_size = size
+        else:
+            self._state_size = 0
         if self.strips.is_dir():
             for path in self.strips.iterdir():
                 if not path.is_file():
@@ -401,6 +410,7 @@ class StripWriter:
     def _check_state_tail(self) -> None:
         """O(1) guard against a torn or corrupt ``state.jsonl`` append without re-reading the file."""
         if not self.state_path.is_file():
+            self._row_count = 0
             self._state_size = 0
             return
         size = self.state_path.stat().st_size
@@ -415,7 +425,7 @@ class StripWriter:
         with self.state_path.open("rb") as fh:
             fh.seek(self._state_size)
             tail = fh.read()
-        if tail and not tail.endswith(b"\n"):
+        if tail and not tail.endswith((b"\n", b"\r")):
             text = tail.decode("utf-8", errors="replace")
             raise json.JSONDecodeError("torn state.jsonl tail (missing newline)", text, len(text))
         added = 0

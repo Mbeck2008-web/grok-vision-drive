@@ -447,13 +447,16 @@ def _estimate_min_ttc(
     The window is bounded by sim_t (not frame counts) so it is identical in physical
     seconds at any clip rate, and never crosses a segment boundary.
     """
-    t_ev = float(sim_t[anchor]) if np.isfinite(sim_t[anchor]) else None
+    if not np.isfinite(sim_t[anchor]):
+        return float("inf")
+    t_ev = float(sim_t[anchor])
     min_ttc = float("inf")
     seg_lo, seg_hi = _segment_bounds(anchor, segment_col, len(state_rows))
     for idx in range(seg_lo, seg_hi + 1):
-        if t_ev is not None and np.isfinite(sim_t[idx]):
-            if sim_t[idx] < t_ev - 0.5 or sim_t[idx] > t_ev + 2.0:
-                continue
+        if not np.isfinite(sim_t[idx]):
+            continue  # rows without a timestamp cannot be placed in the time window
+        if sim_t[idx] < t_ev - 0.5 or sim_t[idx] > t_ev + 2.0:
+            continue
         row = state_rows[idx]
         ego = row.get("ego") if isinstance(row.get("ego"), Mapping) else row
         epos = _xy(ego.get("pos"))

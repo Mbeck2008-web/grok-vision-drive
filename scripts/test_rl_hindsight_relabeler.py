@@ -1042,6 +1042,115 @@ class TestR2MutantKillers(unittest.TestCase):
         self.assertIn("infeasible_counterfactual", res.sim_rewind_reasons)
 
 
+
+# ---------------------------------------------------------------------------
+# R3 regression tests (Skeptic 2 PR #388 R2 fix list)
+# ---------------------------------------------------------------------------
+from python.rl.hindsight_relabeler import _estimate_min_ttc  # noqa: E402
+
+
+def _seg_rows(hz: float = 10.0, duration_s: float = 40.0, anchor_t: float = 20.0):
+    rows, a = _rate_rows(hz, duration_s, anchor_t)
+    for r in rows:
+        r["segment"] = 0
+    return rows, a
+
+
+def _put_ttc_hazard(rows, j, gap_m=2.0, speed=10.0):
+    t = rows[j]["ego"]["sim_t"]
+    rows[j]["ego"]["speed_mps"] = speed
+    rows[j]["traffic"] = [{"pos": [0.0, 12.0 * t + gap_m], "vel": [0.0, 0.0]}]
+
+
+class TestR3TtcNanTimeAndBounds(unittest.TestCase):
+    def test_nan_sim_t_row_in_segment_is_skipped_for_ttc(self):
+        rows, a = _seg_rows()
+        # Row 0 far before the anchor, NaN timestamp, with a very low-TTC lead vehicle.
+        rows[0]["ego"]["sim_t"] = None
+        rows[0]["t"] = None
+        rows[0]["ego"]["pos"] = [0.0, 0.0]
+        rows[0]["traffic"] = [{"pos": [0.0, 2.0], "vel": [0.0, 0.0]}]
+        res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+        self.assertEqual(res.metrics["min_ttc_s"], -1.0)
+        self.assertNotIn("severe_ttc_blocked", res.sim_rewind_reasons)
+        sim_t = np.array([r["ego"]["sim_t"] if r["ego"]["sim_t"] is not None else np.nan for r in rows], dtype=np.float64)
+        self.assertEqual(_estimate_min_ttc(rows, a, sim_t, [0] * len(rows)), float("inf"))
+
+    def test_nan_anchor_time_returns_inf(self):
+        rows, a = _seg_rows()
+        # A real hazard inside the time window, but the anchor itself has no timestamp.
+        _put_ttc_hazard(rows, a + 5, gap_m=2.0)
+        sim_t = np.array([r["ego"]["sim_t"] for r in rows], dtype=np.float64)
+        self.assertLess(_estimate_min_ttc(rows, a, sim_t, None), 0.8)
+        sim_t_nan = sim_t.copy()
+        sim_t_nan[a] = np.nan
+        self.assertEqual(_estimate_min_ttc(rows, a, sim_t_nan, None), float("inf"))
+
+    def test_m04_ttc_hazard_before_lower_bound_ignored(self):
+        for hz in (10.0, 20.0, 60.0):
+            with self.subTest(hz=hz):
+                rows, a = _seg_rows(hz)
+                j = a - int(round(5.0 * hz))  # t_ev - 5.0 s, same segment
+                _put_ttc_hazard(rows, j)
+                res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+                self.assertEqual(res.metrics["min_ttc_s"], -1.0)
+                self.assertNotIn("severe_ttc_blocked", res.sim_rewind_reasons)
+                # Just inside the lower bound (t_ev - 0.4 s) is detected.
+                rows2, _ = _seg_rows(hz)
+                _put_ttc_hazard(rows2, a - int(round(0.4 * hz)))
+                res2 = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows2)
+                self.assertLess(res2.metrics["min_ttc_s"], 0.8)
+                self.assertIn("severe_ttc_blocked", res2.sim_rewind_reasons)
+
+
+class TestR3SegmentBoundsBackwardScan(unittest.TestCase):
+    """R2_M02: pre-anchor events in the same segment are detected; prior-segment ones excluded."""
+
+    def _mk(self, prior_boundary_off_s=None):
+        rows, a = _seg_rows(10.0)
+        if prior_boundary_off_s is not None:
+            b = a - int(round(prior_boundary_off_s * 10.0))
+            for i, r in enumerate(rows):
+                r["segment"] = 0 if i < b else 1
+        return rows, a
+
+    def test_pre_anchor_same_segment_events_detected(self):
+        # TTC at t_ev - 0.4 s
+        rows, a = self._mk(prior_boundary_off_s=3.0)
+        _put_ttc_hazard(rows, a - 4)
+        res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+        self.assertAlmostEqual(res.metrics["min_ttc_s"], 0.2, places=6)
+        self.assertIn("severe_ttc_blocked", res.sim_rewind_reasons)
+        # Yaw-rate spike at t_ev - 0.4 s
+        rows, a = self._mk(prior_boundary_off_s=3.0)
+        rows[a - 4]["ego"]["yaw_rate"] = 2.0
+        res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+        self.assertAlmostEqual(res.metrics["max_yaw_rate_rps"], 2.0, places=6)
+        self.assertIn("spin_out", res.sim_rewind_reasons)
+        # Damage step at t_ev - 1.5 s (damage returns to 0 afterwards, still inside segment)
+        rows, a = self._mk(prior_boundary_off_s=3.0)
+        rows[a - 15]["ego"]["damage"] = 0.7
+        res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+        self.assertAlmostEqual(res.metrics["damage_delta"], 0.7, places=6)
+        self.assertIn("collision_damage", res.sim_rewind_reasons)
+
+    def test_pre_anchor_prior_segment_events_excluded(self):
+        # Boundary at t_ev - 0.2 s: events at t_ev - 0.4 s belong to the prior segment.
+        rows, a = self._mk(prior_boundary_off_s=0.2)
+        _put_ttc_hazard(rows, a - 4)
+        rows[a - 4]["ego"]["yaw_rate"] = 2.0
+        res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+        self.assertEqual(res.metrics["min_ttc_s"], -1.0)
+        self.assertEqual(res.metrics["max_yaw_rate_rps"], 0.0)
+        self.assertNotIn("severe_ttc_blocked", res.sim_rewind_reasons)
+        self.assertNotIn("spin_out", res.sim_rewind_reasons)
+        # Boundary at t_ev - 1.0 s: damage at t_ev - 1.5 s belongs to the prior segment.
+        rows, a = self._mk(prior_boundary_off_s=1.0)
+        rows[a - 15]["ego"]["damage"] = 0.7
+        res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+        self.assertEqual(res.metrics["damage_delta"], 0.0)
+        self.assertNotIn("collision_damage", res.sim_rewind_reasons)
+
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--real-clip", type=Path, default=None, help="Optional BeamNG clip dir for smoke trace")

@@ -242,6 +242,134 @@ def speed_type_errors_unchanged() -> None:
     ok("speed_type_errors_unchanged", "non-numeric inputs raise as on main")
 
 
+# ------------------------------------------------------------------ R2: numbers.Real scalars (Skeptic M1) + curve-limit boundary (m1, m2)
+def _real_scalar_types() -> list[tuple[str, Any]]:
+    """Scalar constructors whose results are numbers.Real but not all int / float.
+
+    Fraction is stdlib, so it always runs; the numpy scalars run when numpy is
+    importable (bare-stdlib runs skip them and still cover Fraction).
+    """
+    import fractions
+
+    import decimal
+
+    types_: list[tuple[str, Any]] = [("Fraction", fractions.Fraction), ("Decimal", decimal.Decimal),
+                                     ("int", int), ("float", float)]
+    try:
+        import numpy as np
+    except ImportError:
+        return types_
+    types_ += [("np.float16", np.float16), ("np.float32", np.float32), ("np.float64", np.float64),
+               ("np.longdouble", np.longdouble), ("np.int32", np.int32), ("np.int64", np.int64)]
+    return types_
+
+
+def _scalar(ctor: Any, name: str, v: Any) -> Any:
+    special = {"nan": float("nan"), "inf": float("inf"), "-inf": float("-inf"), "sNaN": "sNaN"}
+    if name == "Fraction":
+        import fractions
+
+        return fractions.Fraction(v) if isinstance(v, int) else fractions.Fraction(float(v))
+    if name == "Decimal":
+        import decimal
+
+        return decimal.Decimal(v) if isinstance(v, str) else decimal.Decimal(repr(float(v)) if isinstance(v, float) else v)
+    return ctor(special.get(v, v) if isinstance(v, str) else v)
+
+
+def s_real_scalars_fail_closed() -> None:
+    """M1: np.float16/np.float32/Fraction NaN / +-inf / negative caps must fail closed like float."""
+    types_ = _real_scalar_types()
+    combos = (("off", None), ("warn", 2.0), ("off", 2.0), ("brake", None))
+    for name, ctor in types_:
+        is_int = name == "int" or name.startswith("np.int")
+        # Fraction cannot hold NaN / inf; ints cannot hold NaN
+        bad = [] if (name == "Fraction" or is_int) else ["inf", "-inf", "nan"]
+        if name == "Decimal":
+            bad.append("sNaN")
+        nan_ok = not is_int
+        for b in bad:
+            v = _scalar(ctor, name, b)
+            for aeb, ttc in combos:
+                o = _sp(ego_speed_mps=v, aeb=aeb, ttc_lead=ttc)
+                assert o.target_v == 0.0 and _target_ok(o.target_v), (name, b, "ego", aeb, ttc, o)
+                o = _sp(v_cap=v, aeb=aeb, ttc_lead=ttc)
+                assert o.target_v == 0.0 and _target_ok(o.target_v), (name, b, "cap", aeb, ttc, o)
+            if b in ("nan", "sNaN"):
+                o = _sp(curvature=v)
+                assert o.target_v == 4.0, (name, b, "curv", o)
+                o = _sp(ttc_lead=v)
+                assert o.target_v == 8.5, (name, b, "ttc", o)
+            else:
+                o = _sp(curvature=v)
+                assert o.target_v == 4.0, (name, b, "curv", o)
+        # a quiet decimal NaN compares unequal to itself without raising; only a signaling
+        # NaN raises decimal.InvalidOperation, so both must reach the close-lead cap
+        if name == "Decimal":
+            import decimal
+
+            o = _sp(ttc_lead=decimal.Decimal("sNaN"))
+            assert o.target_v == 8.5, ("Decimal sNaN ttc", o)
+        for neg in (-5, -1):
+            v = _scalar(ctor, name, neg) if neg == -5 else _scalar(ctor, name, -0.5) if nan_ok else None
+            if v is None:
+                continue
+            for curv in (0.0, 0.05):
+                o = _sp(v_cap=v, curvature=curv)
+                assert o.target_v == 0.0, (name, neg, "neg cap", o)
+        # finite non-negative scalars keep main's answer (also kills S12: fallback True -> cap 0.0)
+        for pos, want in ((5, 5.0), (2, 2.0)):
+            v = _scalar(ctor, name, pos)
+            o = _sp(v_cap=v)
+            assert o.target_v == want and type(o.target_v) is float, (name, pos, o)
+            o = _sp(ego_speed_mps=v)
+            assert o.target_v == 18.0, (name, pos, "ego", o)
+        o = _sp(v_cap=_scalar(ctor, name, 0))
+        assert o.target_v == 0.0, (name, o)
+    # bool keeps main: finite, never negative
+    assert _sp(v_cap=True).target_v == 1.0 and _sp(v_cap=False).target_v == 0.0
+    assert _sp(ego_speed_mps=True).target_v == 18.0 and _sp(curvature=False).target_v == 18.0
+    ok("s_real_scalars_fail_closed", "%s: NaN/+-inf/negative fail closed, finite caps kept"
+       % ", ".join(n for n, _ in types_))
+
+
+def s_decimal_context_traps_off() -> None:
+    """Decimal NaN comparisons only raise while the context traps InvalidOperation (default).
+
+    With the trap off they return False, so the NaN checks must not rely on the exception.
+    """
+    import decimal
+
+    saved = decimal.getcontext().traps[decimal.InvalidOperation]
+    decimal.getcontext().traps[decimal.InvalidOperation] = False
+    try:
+        for v in (decimal.Decimal("NaN"), decimal.Decimal("sNaN")):
+            assert _sp(v_cap=v).target_v == 0.0, (v, _sp(v_cap=v))
+            assert _sp(ego_speed_mps=v).target_v == 0.0, (v, _sp(ego_speed_mps=v))
+            assert _sp(curvature=v).target_v == 4.0, (v, _sp(curvature=v))
+            assert _sp(ttc_lead=v).target_v == 8.5, (v, _sp(ttc_lead=v))
+        assert _sp(v_cap=decimal.Decimal("-5")).target_v == 0.0
+        assert _sp(v_cap=decimal.Decimal("5")).target_v == 5.0
+    finally:
+        decimal.getcontext().traps[decimal.InvalidOperation] = saved
+    assert decimal.getcontext().traps[decimal.InvalidOperation] == saved
+    ok("s_decimal_context_traps_off", "Decimal NaN/sNaN fail closed with InvalidOperation trap off")
+
+
+def s_curve_limit_boundary() -> None:
+    """m1/m2: abs(curvature) > 1e-4 is strict, so |k| <= 1e-4 is a straight road even for huge caps."""
+    # S21 (> -> >=): at exactly 1e-4 the cap is kept; the mutant would give sqrt(1.5 / 1e-4) = 122.47
+    assert _sp(curvature=1e-4, v_cap=200.0).target_v == 200.0, _sp(curvature=1e-4, v_cap=200.0)
+    assert _sp(curvature=-1e-4, v_cap=200.0).target_v == 200.0
+    # S22 (> 1e-4 -> > 0): 1e-5 keeps the cap; the mutant would give sqrt(1.5 / 1e-5) = 387.30
+    assert _sp(curvature=1e-5, v_cap=500.0).target_v == 500.0, _sp(curvature=1e-5, v_cap=500.0)
+    assert _sp(curvature=-1e-5, v_cap=500.0).target_v == 500.0
+    # just above the threshold the curve limit applies
+    o = _sp(curvature=1.0001e-4, v_cap=200.0)
+    assert abs(o.target_v - math.sqrt(1.5 / 1.0001e-4)) < 1e-9 and o.target_v < 200.0, o
+    ok("s_curve_limit_boundary", "|k| = 1e-4 -> 200.0 at v_cap 200; |k| = 1e-5 -> 500.0 at v_cap 500")
+
+
 # ------------------------------------------------------------------ corridor regressions
 def c1_nonfinite_route_not_drivable() -> None:
     cases = [
@@ -462,6 +590,9 @@ TESTS = [
     s6_nan_ttc,
     s7_bad_v_cap,
     speed_type_errors_unchanged,
+    s_real_scalars_fail_closed,
+    s_decimal_context_traps_off,
+    s_curve_limit_boundary,
     c1_nonfinite_route_not_drivable,
     c2_bad_path_width,
     c3_bigint_inputs_no_crash,

@@ -151,7 +151,12 @@ class RLMarginInfo:
 
 @dataclass(frozen=True)
 class RLTrafficBox:
-    """Nearby traffic object in ego BEV coordinates (+X right, +Y forward)."""
+    """Nearby traffic object in ego BEV coordinates (+X right, +Y forward).
+
+    `yaw_rad` is the box heading relative to ego +Y, CCW positive (left turn > 0,
+    matching `python/train/plan_labels.py`). The BEV panel draws the rotated footprint and,
+    when non-empty, `label`.
+    """
 
     x_m: float
     y_m: float
@@ -261,10 +266,11 @@ def _camera_basis(calib: RLCameraCalib) -> tuple[np.ndarray, np.ndarray, np.ndar
     """Return camera (right, up, fwd) unit vectors in GVD ego frame (+X right, +Y fwd, +Z up)."""
     yaw = math.radians(calib.yaw_deg)
     pitch = math.radians(calib.pitch_deg)
-    # yaw CCW around +Z (left positive), pitch up positive around +X
+    # Same convention as python/sensors/cameras.py:yaw_pitch_to_dir_up and cameras.json:
+    # yaw CW around +Z (right positive, +78 deg = pillarR), pitch up positive.
     cy, sy = math.cos(yaw), math.sin(yaw)
     cp, sp = math.cos(pitch), math.sin(pitch)
-    fwd = np.array([-sy * cp, cy * cp, sp], dtype=np.float64)
+    fwd = np.array([sy * cp, cy * cp, sp], dtype=np.float64)
     fwd /= max(float(np.linalg.norm(fwd)), 1e-12)
     world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     right = np.cross(fwd, world_up)
@@ -518,13 +524,35 @@ def _draw_bev_panel(sample: RLViewSample, cfg: RLViewConfig) -> np.ndarray:
                 cv2.LINE_AA,
             )
 
-    # Traffic boxes
+    # Traffic boxes (rotated footprint by yaw_rad, optional label)
     for tb in sample.traffic:
         cx_p, cy_p = to_px(tb.x_m, tb.y_m)
-        hw = max(3, int(round(0.5 * tb.width_m * px_per_m_x)))
-        hl = max(5, int(round(0.5 * tb.length_m * px_per_m_y)))
-        cv2.rectangle(bev, (cx_p - hw, cy_p - hl), (cx_p + hw, cy_p + hl), (120, 130, 150), -1)
-        cv2.rectangle(bev, (cx_p - hw, cy_p - hl), (cx_p + hw, cy_p + hl), (195, 205, 220), 1)
+        hw_m = max(0.5 * tb.width_m, 3.0 / max(px_per_m_x, 1e-6))
+        hl_m = max(0.5 * tb.length_m, 5.0 / max(px_per_m_y, 1e-6))
+        cyaw_b, syaw_b = math.cos(float(tb.yaw_rad)), math.sin(float(tb.yaw_rad))
+        # CCW-positive heading: forward = (-sin, cos), left = (-cos, -sin)
+        fwd_b = (-syaw_b, cyaw_b)
+        left_b = (-cyaw_b, -syaw_b)
+        corners = []
+        for sf, sl in ((1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)):
+            wx = tb.x_m + sf * hl_m * fwd_b[0] + sl * hw_m * left_b[0]
+            wy = tb.y_m + sf * hl_m * fwd_b[1] + sl * hw_m * left_b[1]
+            corners.append(to_px(wx, wy))
+        poly_tb = np.asarray(corners, dtype=np.int32)
+        cv2.fillPoly(bev, [poly_tb], (120, 130, 150), lineType=cv2.LINE_AA)
+        cv2.polylines(bev, [poly_tb], True, (195, 205, 220), 1, lineType=cv2.LINE_AA)
+        if tb.label:
+            top_y = int(poly_tb[:, 1].min())
+            cv2.putText(
+                bev,
+                str(tb.label)[:12],
+                (max(2, min(cx_p - 12, w - 60)), max(36, top_y - 3)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.36,
+                (215, 222, 232),
+                1,
+                cv2.LINE_AA,
+            )
 
     # Helper to draw BEV trajectory with time ticks
     def draw_traj(traj: np.ndarray, line_col: tuple[int, int, int], core_col: tuple[int, int, int], thick: int) -> None:
@@ -822,7 +850,6 @@ def load_beamng_rl_view_sample(
     speed0 = float(ego0.get("speed_mps", 0.0))
     pos0 = ego0["pos"]
     dir0 = ego0["dir"]
-    up0 = ego0.get("up", [0.0, 0.0, 1.0])
 
     # Collect future ego positions in frame0 ego coords over [0, 10] s
     fut_t: list[float] = []
@@ -834,7 +861,13 @@ def load_beamng_rl_view_sample(
         if dt < -1e-6:
             continue
         ep = r["ego"]["pos"]
-        ex, ey = world_to_ego((ep[0], ep[1], ep[2]), pos0, dir0)[:2]
+        ego_xy = world_to_ego((ep[0], ep[1], ep[2]), pos0, dir0)
+        if ego_xy is None:
+            raise RLViewError(
+                f"cannot transform future ego pose to ego frame at frame {fi} "
+                f"(degenerate or invalid ego pos/dir: pos={pos0!r}, dir={dir0!r})"
+            )
+        ex, ey = ego_xy[:2]
         fut_t.append(dt)
         fut_x.append(float(ex))
         fut_y.append(float(ey))
@@ -853,15 +886,18 @@ def load_beamng_rl_view_sample(
         cy = max(speed0, 4.0) * t_grid
         cspd = np.full_like(t_grid, max(speed0, 4.0))
 
-    cyaw = np.arctan2(np.gradient(cx), np.maximum(np.gradient(cy), 1e-3))
+    # plan_labels convention: relative heading CCW positive (left turn > 0)
+    cyaw = np.arctan2(-np.gradient(cx), np.gradient(cy))
     chosen = np.stack([cx, cy, cyaw, cspd], axis=1)
 
     # Construct perturbed rejected model trajectory (smooth lateral drift + longitudinal overshoot)
     frac = t_grid / PLAN_HORIZON_S
     rx = cx + float(lateral_drift_m) * (frac**1.3)
     ry = cy + float(long_overshoot_m) * (frac**1.1)
-    rspd = np.maximum(0.0, cspd + (float(long_overshoot_m) / PLAN_HORIZON_S))
-    ryaw = np.arctan2(np.gradient(rx), np.maximum(np.gradient(ry), 1e-3))
+    # Rejected speed = chosen speed + d/dt of the longitudinal offset, so a non-zero
+    # long_overshoot_m yields a time-varying speed delta (non-zero delta_a_lon).
+    rspd = np.maximum(0.0, cspd + np.gradient(ry - cy, t_grid))
+    ryaw = np.arctan2(-np.gradient(rx), np.gradient(ry))
     rejected = np.stack([rx, ry, ryaw, rspd], axis=1)
 
     # Extract nearby traffic boxes in ego frame
@@ -869,7 +905,13 @@ def load_beamng_rl_view_sample(
     for tr in row0.get("traffic") or []:
         tp = tr.get("pos")
         if tp and len(tp) >= 3:
-            tx, ty = world_to_ego((tp[0], tp[1], tp[2]), pos0, dir0)[:2]
+            tr_xy = world_to_ego((tp[0], tp[1], tp[2]), pos0, dir0)
+            if tr_xy is None:
+                raise RLViewError(
+                    f"cannot transform traffic pose to ego frame at frame {fi} "
+                    f"(degenerate or invalid ego pos/dir: pos={pos0!r}, dir={dir0!r})"
+                )
+            tx, ty = tr_xy[:2]
             if -30.0 <= tx <= 30.0 and -5.0 <= ty <= 90.0:
                 traffic_boxes.append(RLTrafficBox(x_m=float(tx), y_m=float(ty)))
 

@@ -575,11 +575,16 @@ def test_debug_unreadable_channels_and_thresholds_fail_closed():
         o.steer_gain = bad
         out = debug_opts.apply_to_command(o, DriveCommand(steer=0.5, throttle=0.5, brake=0.0, seq=1))
         assert (out.steer, out.throttle, out.brake) == (0.0, 0.0, 1.0), (bad, out)
-    for bad in (HUGE, -HUGE):
+    # None / list raise TypeError in float(aeb_ttc) (pins the TypeError arm of the except);
+    # HUGE raises OverflowError. All are unusable thresholds -> brake, target_v 0.
+    for bad in (HUGE, -HUGE, None, [], {}, "x"):
         o = debug_opts.DebugOpts()
         o.aeb_ttc = bad
         pl = debug_opts.apply_to_perception(o, _Pout({"ttc_lead": 0.5, "aeb": "off", "target_v": 8.0})).planner
-        assert pl["aeb"] == "brake", bad
+        assert pl["aeb"] == "brake", (bad, pl)
+        assert pl["target_v"] == 0.0, (bad, pl)
+        pl = debug_opts.apply_to_perception(o, _Pout({"ttc_lead": 5.0, "aeb": "brake", "target_v": 8.0})).planner
+        assert pl["aeb"] == "brake", (bad, pl)
 
 
 def test_paths_unreadable_clock_is_not_fresh():

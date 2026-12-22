@@ -1212,8 +1212,8 @@ def h14_weights_parent_resolution():
         check("H14d parent genuinely unreachable, REQUIRE_LIVE unset -> NOT CHECKED, exit 0", rc == 0 and "NOT CHECKED H7 weights-parent half" in out, f"rc={rc}")
     ref, how = weights_parent()
     # consolidated branch: HEAD merges #368 (lora) too, so merge-base(HEAD, weights) is the older common #361 commit 1856e78,
-    # consolidated branch: HEAD merges #368 (lora) too, so merge-base(HEAD, weights) is the older common #361 commit 1856e78,
     # which is on the #362 lineage (ancestor of the pinned #362 tip c87bc8c).
+    anc = lambda a, b: subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=ROOT).returncode == 0
     check("H14e the weights parent resolves on this checkout and descends from the pinned sha",
           ref is not None and (anc(WEIGHTS_PARENT_SHA, ref) or (anc(ref, "c87bc8cd186ad41ca726c7bbfdd32aaa140086ac")
                                                               and anc(ref, "c87bc8cd186ad41ca726c7bbfdd32aaa140086ac"))), f"{ref} via {how}")

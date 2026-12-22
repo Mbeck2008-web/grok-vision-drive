@@ -1165,6 +1165,146 @@ def test_mutant_kills_skeptic_r1_survivors() -> None:
     m = compute_density_metrics(np.array([[0.0, 20.0, 0.0], [0.0, 25.0, 0.0]]), far_min_m=20.0)
     assert m["far_count"] == 2, m["far_count"]
 
+
+def _ref_spread_order(iaz, iel, ir):
+    """Independent pure-Python reference for the documented spread order.
+
+    Distinct angular cells ordered by Morton(bitrev(rank_az), bitrev(rank_el)) with
+    ranks ascending over distinct values; radial bins nearest-first inside a cell;
+    round-robin over cells by radial rank. Ties broken by input index.
+    """
+    iaz = [int(v) for v in iaz]
+    iel = [int(v) for v in iel]
+    ir = [int(v) for v in ir]
+    n = len(iaz)
+    if n == 0:
+        return []
+    ra = {v: k for k, v in enumerate(sorted(set(iaz)))}
+    re_ = {v: k for k, v in enumerate(sorted(set(iel)))}
+    top = max(max(ra.values()), max(re_.values()))
+    bits = max(1, top.bit_length())
+
+    def rev(x):
+        return int(format(x, f"0{bits}b")[::-1], 2)
+
+    cells = sorted(set(zip(iaz, iel)))
+
+    def key(c):
+        a, e = rev(ra[c[0]]), rev(re_[c[1]])
+        k = 0
+        for b in range(bits):
+            k |= ((a >> b) & 1) << (2 * b)
+            k |= ((e >> b) & 1) << (2 * b + 1)
+        return k
+
+    cell_rank = {c: k for k, c in enumerate(sorted(cells, key=key))}
+    members = {}
+    for i in range(n):
+        members.setdefault((iaz[i], iel[i]), []).append(i)
+    radial_rank = [0] * n
+    for m in members.values():
+        for k, i in enumerate(sorted(m, key=lambda i: (ir[i], i))):
+            radial_rank[i] = k
+    return sorted(range(n), key=lambda i: (radial_rank[i], cell_rank[(iaz[i], iel[i])], i))
+
+
+def test_spread_order_exact_pinned_order() -> None:
+    # small fixed 4x4 grid, one point per cell: exact bit-reversed Morton order
+    grid = [(a, e) for a in range(4) for e in range(4)]
+    iaz = np.array([g[0] for g in grid], dtype=np.int64)
+    iel = np.array([g[1] for g in grid], dtype=np.int64)
+    ir = np.zeros(len(grid), dtype=np.int64)
+    tie = np.arange(len(grid), dtype=np.int64)
+    got = [grid[i] for i in D._spread_order(iaz, iel, ir, tie)]
+    # rank 0..3, bits 2: rev = [0, 2, 1, 3]; Morton interleaves rev(az) (even bits) and rev(el)
+    expect = [(0, 0), (2, 0), (0, 2), (2, 2), (1, 0), (3, 0), (1, 2), (3, 2),
+              (0, 1), (2, 1), (0, 3), (2, 3), (1, 1), (3, 1), (1, 3), (3, 3)]
+    assert got == expect, got
+    assert [grid[i] for i in _ref_spread_order(iaz, iel, ir)] == expect
+
+    # negative, non-dense indices must order exactly like their dense ranks
+    az_map = {0: -7, 1: -3, 2: 4, 3: 40}
+    el_map = {0: -20, 1: -19, 2: -2, 3: 9}
+    naz = np.array([az_map[g[0]] for g in grid], dtype=np.int64)
+    nel = np.array([el_map[g[1]] for g in grid], dtype=np.int64)
+    az_map_inv = {v: k for k, v in az_map.items()}
+    got_neg = [(az_map_inv[int(naz[i])], {v: k for k, v in el_map.items()}[int(nel[i])])
+               for i in D._spread_order(naz, nel, ir, tie)]
+    assert got_neg == expect, got_neg
+
+    # wide raw spans (> 2**20) with gaps: shifting without rank compression changes the order
+    big = 5_000_000
+    waz = np.array([az_map[g[0]] * big for g in grid], dtype=np.int64)
+    wel = np.array([el_map[g[1]] * big - 3 * big for g in grid], dtype=np.int64)
+    got_w = [(az_map_inv[int(waz[i]) // big], {v: k for k, v in el_map.items()}[(int(wel[i]) + 3 * big) // big])
+             for i in D._spread_order(waz, wel, ir, tie)]
+    assert got_w == expect, got_w
+    # one axis gapped/negative, the other dense (separates az-only and el-only compression)
+    got_a = [(az_map_inv[int(naz[i])], int(iel[i])) for i in D._spread_order(naz, iel, ir, tie)]
+    got_e = [(int(iaz[i]), {v: k for k, v in el_map.items()}[int(nel[i])]) for i in D._spread_order(iaz, nel, ir, tie)]
+    assert got_a == expect, got_a
+    assert got_e == expect, got_e
+    # wide span on one axis only
+    got_wa = [(az_map_inv[int(waz[i]) // big], int(iel[i])) for i in D._spread_order(waz, iel, ir, tie)]
+    got_we = [(int(iaz[i]), {v: k for k, v in el_map.items()}[(int(wel[i]) + 3 * big) // big])
+              for i in D._spread_order(iaz, wel, ir, tie)]
+    assert got_wa == expect, got_wa
+    assert got_we == expect, got_we
+
+    # radial copies: every cell's nearest radial bin first, then round-robin repeats
+    rng = np.random.default_rng(9)
+    base_az = rng.integers(-50, 50, 60) * 100003
+    base_el = rng.integers(-30, 10, 60) * 70001 - 11
+    reps = rng.integers(1, 4, 60)
+    A = np.repeat(base_az, reps)
+    E = np.repeat(base_el, reps)
+    R = np.concatenate([rng.permutation(k) for k in reps]).astype(np.int64)
+    T = np.arange(A.size, dtype=np.int64)
+    got_r = D._spread_order(A, E, R, T).tolist()
+    assert got_r == _ref_spread_order(A, E, R), (got_r[:20], _ref_spread_order(A, E, R)[:20])
+    # the first pass visits each distinct cell exactly once, taking its nearest radial bin
+    ncell = len(set(zip(A.tolist(), E.tolist())))
+    first = got_r[:ncell]
+    assert len(set(zip(A[first].tolist(), E[first].tolist()))) == ncell
+    for i in first:
+        same = (A == A[i]) & (E == E[i])
+        assert R[i] == R[same].min()
+
+
+def test_budget_single_cell_keeps_nearest_radial_bins() -> None:
+    # one angular cell (same az/el), radial bins 4 m apart in the far band (radial bin 4 m)
+    ranges = np.arange(37.0, 121.0, 4.0)
+    pts = _rays(np.full(ranges.size, 3.0), np.full(ranges.size, 1.0), ranges)
+    for budget, k in ((1, 1), (3, 3), (7, 7)):
+        out = sample_distance_adaptive(pts, max_points=budget)
+        if len(out) != budget:
+            continue  # other bands empty: allocation gives the whole budget to this band
+        rr = np.sort(np.linalg.norm(out.points, axis=1))
+        assert np.allclose(rr, ranges[:k], atol=1e-9), (budget, rr)
+    # direct: a single cell returns radial bins nearest first
+    n = ranges.size
+    so = D._spread_order(np.zeros(n, np.int64), np.zeros(n, np.int64),
+                         np.arange(n, dtype=np.int64)[::-1].copy(), np.arange(n, dtype=np.int64))
+    assert so.tolist() == list(range(n))[::-1], so
+
+
+def test_int_limit_2_pow_62_boundary() -> None:
+    big = 2 ** 62
+    ok = big - 1
+    assert DensityConfig(max_points=ok).max_points == ok
+    pts = np.array([[0.0, 5.0, 0.0], [0.0, 50.0, 0.0]])
+    assert len(sample_distance_adaptive(pts, max_points=ok)) == 2
+    cam = {"intrinsics": {"fx": 100.0, "fy": 100.0, "cx": 2.0, "cy": 2.0}, "far_m": 300.0,
+           "pos_m": [0.0, 0.0, 0.0], "direction": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]}
+    depth = np.full((3, 3), 1000, dtype=np.uint16)
+    assert D.unproject_depth_to_ego(depth, cam, ok).shape == (1, 3)
+    assert AccumulatorConfig(max_frames=ok).max_frames == ok
+    for v in (big, np.int64(big) if np.int64(big) > 0 else big):
+        _raises(lambda: DensityConfig(max_points=v))
+        _raises(lambda: sample_distance_adaptive(pts, max_points=v))
+        _raises(lambda: D.unproject_depth_to_ego(depth, cam, v))
+        _raises(lambda: AccumulatorConfig(max_frames=v))
+
 ALL_TESTS = [
     test_points_validation,
     test_config_validation,
@@ -1197,6 +1337,9 @@ ALL_TESTS = [
     test_spread_order_wide_cell_index_span,
     test_huge_python_int_scalars_rejected,
     test_mutant_kills_skeptic_r1_survivors,
+    test_spread_order_exact_pinned_order,
+    test_budget_single_cell_keeps_nearest_radial_bins,
+    test_int_limit_2_pow_62_boundary,
 ]
 
 

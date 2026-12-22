@@ -519,12 +519,28 @@ def test_r3_kill_all_25_surviving_mutants() -> None:
     )
     assert out_n14["frame_index"] == 0
 
-    # N16: invalid clip_frame_index on re-adapt raises ContractValidationError.
-    with pytest.raises(ContractValidationError):
-        adapt_flagger_event_387_to_388(
-            {"event_id": "c:e16", "frame_index": 5, "clip_frame_index": -1, "ts_s": 1.0, "reason": "r", "reasons": ["r"]},
-            clip_id="c",
-        )
+    # N16: invalid clip_frame_index on re-adapt raises ContractValidationError; valid re-adapt preserves it.
+    adapted_n16 = adapt_flagger_event_387_to_388(
+        {
+            "event_id": "e16",
+            "frame_start_idx": 400,
+            "context_frame_start_idx": 250,
+            "t_peak": 1.0,
+            "reasons": ["r"],
+        },
+        clip_id="c",
+    )
+    assert adapted_n16["clip_frame_index"] == 400
+    re_adapted_n16 = adapt_flagger_event_387_to_388(dict(adapted_n16), clip_id="c")
+    assert re_adapted_n16["clip_frame_index"] == 400
+    bad_n16_neg = dict(adapted_n16)
+    bad_n16_neg["clip_frame_index"] = -1
+    with pytest.raises(ContractValidationError, match="clip_frame_index"):
+        adapt_flagger_event_387_to_388(bad_n16_neg, clip_id="c")
+    bad_n16_str = dict(adapted_n16)
+    bad_n16_str["clip_frame_index"] = "abc"
+    with pytest.raises(ContractValidationError, match="clip_frame_index"):
+        adapt_flagger_event_387_to_388(bad_n16_str, clip_id="c")
 
     # N19 & N21: batch dedup on [e, e, e] produces unique #1 and #2 suffixes.
     ev_dup = {"event_id": "e", "frame_start_idx": 1, "t_peak": 1.0, "reasons": ["r"]}
@@ -576,10 +592,10 @@ def test_r3_kill_all_25_surviving_mutants() -> None:
     assert validate_cond([0.5], max_abs=np.False_).valid is False  # type: ignore[arg-type]
     assert validate_cond([0.5], max_abs=np.True_).valid is False  # type: ignore[arg-type]
 
-    # N54: negative max_age_s produces a non-empty issue mentioning max_age_s.
+    # N54: negative max_age_s triggers the ">= 0" parameter check (not the "exceeds" branch).
     res_n54 = validate_ages([0.0, 1.0], max_age_s=-1.0)
     assert res_n54.valid is False
-    assert any("max_age_s" in msg for msg in res_n54.issues)
+    assert any(">= 0" in msg for msg in res_n54.issues)
 
     # N57 & N58: batch forwards context_frame_start_idx and default_reason.
     batch_57 = adapt_flagger_events_batch(

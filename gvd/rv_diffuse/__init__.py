@@ -3,7 +3,7 @@ plus its valid mask, LoRA fine-tuned on (rv, valid, target) pairs.
 
 Torch-free on import: the constants and the consistency / data helpers need only numpy + OpenCV.
 model / train need torch; the pretrained backbone also needs the optional extra
-requirements-rv-diffuse.txt (diffusers, transformers, safetensors) and weights fetched by
+gvd/rv_diffuse/optional_extra.txt (diffusers, transformers, safetensors) and weights fetched by
 scripts/rv_diffuse_fetch.py into a cache outside the repo.
 
 Valid-mask convention (same as the RV state overlay): 0 UNKNOWN (hole / never drawn / sky fill),

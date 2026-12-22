@@ -253,7 +253,7 @@ def test_checkpoint_manifest_and_no_weights_in_repo() -> None:
 def test_optional_extra_not_in_base_requirements() -> None:
     base = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
     assert "diffusers" not in base and "transformers" not in base
-    extra = (ROOT / "requirements-rv-diffuse.txt").read_text(encoding="utf-8").lower()
+    extra = (ROOT / "gvd/rv_diffuse/optional_extra.txt").read_text(encoding="utf-8").lower()
     assert "diffusers" in extra and "transformers" in extra
 
 
@@ -372,7 +372,7 @@ def test_pretrained_smoke_env_gated() -> None:
         skip_check(name, "set GVD_RV_DIFFUSE_SMOKE=1 (needs optional extra + fetched weights)")
         return None
     if importlib.util.find_spec("diffusers") is None or importlib.util.find_spec("transformers") is None:
-        skip_check(name, "optional extra requirements-rv-diffuse.txt not installed")
+        skip_check(name, "optional extra gvd/rv_diffuse/optional_extra.txt not installed")
         return None
     from gvd.rv_diffuse.weights import verify
     if verify(hash_files=False):

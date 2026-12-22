@@ -25,7 +25,7 @@ Conditioning on (rv, valid):
 Backbone interface (nn.Module): pad_multiple, alphas_cumprod (1-D), encode(x[-1,1]) -> z,
 decode(z) -> x[-1,1], predict_eps(z, t, cond=None) -> eps, lora_root() -> module for LoRA,
 cond_mode in {None, "inpaint9", "widened"}. DiffusersBackbone needs the optional extra
-requirements-rv-diffuse.txt; TinyBackbone is a pure-torch stand-in for tests (no weights).
+gvd/rv_diffuse/optional_extra.txt; TinyBackbone is a pure-torch stand-in for tests (no weights).
 """
 from __future__ import annotations
 

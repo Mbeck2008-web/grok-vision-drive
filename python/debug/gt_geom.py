@@ -448,6 +448,20 @@ def project_road(
     This is the raw nearest polyline. Through a junction it will pick a
     crossing road. ``project_follow`` stays on the one the car is already on.
     """
+    bag = _grid_bag(roads, x, y)
+    if bag is not None and len(bag) < len(roads):
+        best = _nearest_scan(bag, x, y, heading_rad)
+        if best is not None and best.dist_m <= _GRID_SAFE_M:
+            return best
+    return _nearest_scan(roads, x, y, heading_rad)
+
+
+def _nearest_scan(
+    roads: list[RoadPoly],
+    x: float,
+    y: float,
+    heading_rad: float | None,
+) -> RoadHit | None:
     best: RoadHit | None = None
     for road in roads:
         hit = _project_onto(road, x, y, heading_rad)
@@ -470,6 +484,22 @@ def _acquire(
     center. Prefer a centerline the car actually sits inside, aligned with
     its heading, and closest to a lane center.
     """
+    bag = _grid_bag(roads, x, y)
+    if bag is not None and len(bag) < len(roads):
+        got = _acquire_scan(bag, x, y, heading_rad)
+        # An inside pick is within OFF_NETWORK_M; a nearest pick this close
+        # cannot be beaten by a road outside the bag.
+        if got is not None and got.dist_m <= _GRID_SAFE_M:
+            return got
+    return _acquire_scan(roads, x, y, heading_rad)
+
+
+def _acquire_scan(
+    roads: list[RoadPoly],
+    x: float,
+    y: float,
+    heading_rad: float | None,
+) -> RoadHit | None:
     nearest: RoadHit | None = None
     inside: RoadHit | None = None
     inside_key: tuple[float, float, float] | None = None
@@ -572,7 +602,13 @@ def _successor(
         return None
     tip_x, tip_y, tip_h = tip
     best: tuple[float, RoadPoly] | None = None
-    for road in roads:
+    # Only roads with an end within CONNECT_M (18 m) of the tip count, and
+    # those are in the tip's grid cell. Keep map order for equal headings.
+    scan = roads
+    bag = _grid_bag(roads, tip_x, tip_y)
+    if bag is not None and len(bag) < len(roads):
+        scan = bag
+    for road in scan:
         if road.road_id == current.road_id or len(road.xy) < 2:
             continue
         # Either end can be the junction. The neighbour point is the
@@ -994,6 +1030,30 @@ def _road_grid(roads: list[RoadPoly]) -> dict[tuple[int, int], list[RoadPoly]]:
 
 
 _GRID_CACHE: dict[int, tuple[int, dict[tuple[int, int], list[RoadPoly]]]] = {}
+
+
+# A road missing from the query's grid cell has every sampled point outside the
+# 3x3 cell neighbourhood, so it is more than one 40 m cell away, and its
+# segments stay within half a 40 m sample step of a sampled point: it is more
+# than ~20 m from the query (probed minimum over 6 map dumps: 42 m).
+# _acquire only needs roads within OFF_NETWORK_M (12 m) to decide its
+# "inside" pick, and its nearest pick only when that nearest is close; a bag
+# result farther than this bound falls back to the full scan.
+_GRID_SAFE_M = 20.0
+
+
+def _grid_bag(roads: list[RoadPoly], x: float, y: float) -> list[RoadPoly] | None:
+    """Roads near ``(x, y)`` in map order, or None when the grid cannot be used."""
+    try:
+        px, py = float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return None
+    try:
+        return _cell_roads(_road_grid(roads), px, py)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _cell_roads(

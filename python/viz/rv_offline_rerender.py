@@ -33,6 +33,7 @@ import numpy as np
 
 from python.data.rv_support_mask import (
     MOVING_VALUE,
+    SUPPORT_FILLED_MAX,
     SUPPORT_MEASURED,
     SUPPORT_NO_DEPTH,
     valid_depth_mask,
@@ -67,7 +68,8 @@ class RerenderConfig:
             raise RvRerenderError(f"unsupported tier {self.tier!r}; expected one of {SUPPORTED_TIERS}")
         if not isinstance(self.camera, str) or not self.camera.strip():
             raise RvRerenderError("camera must be a non-empty string")
-        if not math.isfinite(float(self.temporal_alpha)) or not (0.0 <= float(self.temporal_alpha) <= 1.0):
+        alpha_v = float(self.temporal_alpha)
+        if not math.isfinite(alpha_v) or alpha_v < 0.0 or alpha_v > 1.0:
             raise RvRerenderError(f"temporal_alpha must be finite in [0.0, 1.0], got {self.temporal_alpha!r}")
         if int(self.inpaint_radius) < 1:
             raise RvRerenderError(f"inpaint_radius must be >= 1, got {self.inpaint_radius!r}")
@@ -193,6 +195,8 @@ def _sha256_file(path: Path) -> str:
 def _safe_bundle_path(root: Path, rel_posix: str) -> Path:
     if not isinstance(rel_posix, str) or not rel_posix or rel_posix.startswith("/") or "\\" in rel_posix:
         raise RvRerenderError(f"invalid manifest relative path: {rel_posix!r}")
+    if len(rel_posix) >= 2 and rel_posix[1] == ":" and rel_posix[0].isascii() and rel_posix[0].isalpha():
+        raise RvRerenderError(f"drive-letter path forbidden: {rel_posix!r}")
     parts = Path(rel_posix).parts
     if any(p in ("", ".", "..") for p in parts):
         raise RvRerenderError(f"path traversal forbidden in manifest: {rel_posix!r}")
@@ -203,6 +207,37 @@ def _safe_bundle_path(root: Path, rel_posix: str) -> Path:
     except ValueError as exc:
         raise RvRerenderError(f"manifest path escapes bundle root: {rel_posix!r}") from exc
     return target
+
+
+def _check_max_frames(max_frames: int | None) -> None:
+    if max_frames is None:
+        return
+    try:
+        bad = int(max_frames) < 1
+    except (TypeError, ValueError) as exc:
+        raise RvRerenderError(f"max_frames must be an integer >= 1 when set, got {max_frames!r}") from exc
+    if bad:
+        raise RvRerenderError(f"max_frames must be >= 1 when set, got {max_frames!r}")
+
+
+_EXPECTED_SUPPORT_REF_SCHEMA: dict[str, int] = {
+    "measured": int(SUPPORT_MEASURED),
+    "filled_max": int(SUPPORT_FILLED_MAX),
+    "no_depth": int(SUPPORT_NO_DEPTH),
+    "moving": int(MOVING_VALUE),
+}
+
+
+def _validate_support_ref_schema(schema: Any) -> None:
+    """If manifest.support_ref_schema is present it must match the #385 rv_support_mask constants."""
+    if not isinstance(schema, dict):
+        raise RvRerenderError(f"manifest invalid support_ref_schema: {schema!r}")
+    for key, expected in _EXPECTED_SUPPORT_REF_SCHEMA.items():
+        if key not in schema:
+            raise RvRerenderError(f"support_ref_schema missing key {key!r}")
+        val = schema[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val != expected:
+            raise RvRerenderError(f"support_ref_schema[{key!r}]={val!r} does not match #385 constant {expected}")
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -229,6 +264,7 @@ def load_bundle_frames(
     max_frames: int | None = None,
 ) -> LoadedClipSequence:
     """Standalone loader compatible with `#389` clip-bundle manifests and `#385` masks."""
+    _check_max_frames(max_frames)
     root = Path(bundle_dir)
     mpath = root / "manifest.json"
     if not mpath.is_file():
@@ -246,6 +282,8 @@ def load_bundle_frames(
     files_map = manifest.get("files")
     if not isinstance(files_map, dict) or not files_map:
         raise RvRerenderError("manifest missing non-empty 'files' checksum table")
+    if "support_ref_schema" in manifest:
+        _validate_support_ref_schema(manifest["support_ref_schema"])
 
     for rel, expected_sha in files_map.items():
         fpath = _safe_bundle_path(root, rel)
@@ -259,9 +297,34 @@ def load_bundle_frames(
     poses_path = _safe_bundle_path(root, "poses.json")
     if not poses_path.is_file():
         raise RvRerenderError("bundle missing poses.json")
-    pose_rows = json.loads(poses_path.read_text(encoding="utf-8")).get("frames")
+    # Every artifact this loader reads must be checksummed: omitting it from manifest["files"]
+    # must not bypass verify_checksums=True.
+    if verify_checksums and "poses.json" not in files_map:
+        raise RvRerenderError("'poses.json' is not listed in manifest['files'] (checksum bypass)")
+    try:
+        poses_obj = json.loads(poses_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:  # json.JSONDecodeError is a ValueError
+        raise RvRerenderError(f"invalid poses.json: {exc}") from exc
+    pose_rows = poses_obj.get("frames") if isinstance(poses_obj, dict) else None
     if not isinstance(pose_rows, list) or len(pose_rows) != int(manifest.get("frame_count", -1)):
         raise RvRerenderError("poses.json frame count does not match manifest.frame_count")
+
+    # Require every referenced conditioning artifact (all cameras, all rows) to be listed.
+    for ridx, row in enumerate(pose_rows):
+        if not isinstance(row, dict):
+            raise RvRerenderError(f"poses.json frame row {ridx} is not an object")
+        cond_all = row.get("conditioning") or {}
+        if not isinstance(cond_all, dict):
+            raise RvRerenderError(f"poses.json frame row {ridx} has invalid conditioning")
+        for cam_name, entry in cond_all.items():
+            if not isinstance(entry, dict) or not isinstance(entry.get("file"), str):
+                raise RvRerenderError(f"poses.json frame row {ridx} camera {cam_name!r} has invalid conditioning entry")
+            ref_rel = entry["file"]
+            _safe_bundle_path(root, ref_rel)
+            if verify_checksums and ref_rel not in files_map:
+                raise RvRerenderError(
+                    f"referenced artifact {ref_rel!r} is not listed in manifest['files'] (checksum bypass)"
+                )
 
     limit = len(pose_rows) if max_frames is None else min(len(pose_rows), int(max_frames))
     frames: list[RerenderInputFrame] = []
@@ -269,19 +332,33 @@ def load_bundle_frames(
         cond_map = row.get("conditioning") or {}
         if camera not in cond_map:
             raise RvRerenderError(f"camera {camera!r} missing from bundle frame {row.get('frame_index')}")
-        cond_rel = cond_map[camera]["file"]
+        try:
+            cond_rel = cond_map[camera]["file"]
+        except (KeyError, TypeError) as exc:
+            raise RvRerenderError(f"invalid conditioning entry for camera {camera!r}") from exc
         cond_path = _safe_bundle_path(root, cond_rel)
-        with np.load(cond_path, allow_pickle=False) as npz:
-            rgb = np.array(npz["rgb"], dtype=np.uint8, copy=True)
-            support = np.array(npz["support"], dtype=np.uint8, copy=True)
-            moving = (
-                np.array(npz["moving"], dtype=np.uint8, copy=True)
-                if "moving" in npz.files
-                else np.zeros(support.shape, dtype=np.uint8)
-            )
-            depth_m = np.array(npz["depth_m"], dtype=np.float32, copy=True) if "depth_m" in npz.files else None
+        if not cond_path.is_file():
+            raise RvRerenderError(f"missing conditioning file {cond_rel!r}")
+        try:
+            with np.load(cond_path, allow_pickle=False) as npz:
+                rgb = np.array(npz["rgb"], dtype=np.uint8, copy=True)
+                support = np.array(npz["support"], dtype=np.uint8, copy=True)
+                moving = (
+                    np.array(npz["moving"], dtype=np.uint8, copy=True)
+                    if "moving" in npz.files
+                    else np.zeros(support.shape, dtype=np.uint8)
+                )
+                depth_m = np.array(npz["depth_m"], dtype=np.float32, copy=True) if "depth_m" in npz.files else None
+        except RvRerenderError:
+            raise
+        except Exception as exc:  # KeyError (missing rgb/support), OSError, corrupt zip/npz, bad dtype
+            raise RvRerenderError(f"failed to load conditioning file {cond_rel!r}: {type(exc).__name__}: {exc}") from exc
+        try:
+            fidx = int(row["frame_index"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RvRerenderError(f"poses.json row missing/invalid frame_index: {exc}") from exc
         fr = RerenderInputFrame(
-            frame_index=int(row["frame_index"]),
+            frame_index=fidx,
             rgb=rgb,
             support=support,
             moving=moving,
@@ -308,6 +385,7 @@ def load_beamng_clip_frames(
     max_frames: int | None = None,
 ) -> LoadedClipSequence:
     """Load frames directly from a recorded BeamNG clip directory (`state.jsonl` + `raw/`)."""
+    _check_max_frames(max_frames)
     root = Path(clip_dir)
     state_path = root / "state.jsonl"
     if not state_path.is_file():
@@ -319,7 +397,10 @@ def load_beamng_clip_frames(
             line = line.strip()
             if not line:
                 continue
-            rows.append(json.loads(line))
+            try:
+                rows.append(json.loads(line))
+            except ValueError as exc:
+                raise RvRerenderError(f"invalid state.jsonl line in {root}: {exc}") from exc
             if max_frames is not None and len(rows) >= int(max_frames):
                 break
     if not rows:
@@ -332,7 +413,7 @@ def load_beamng_clip_frames(
         cam_entry = cams.get(camera)
         if not isinstance(cam_entry, dict) or not cam_entry.get("file"):
             raise RvRerenderError(f"camera {camera!r} missing in state.jsonl row {idx}")
-        img_path = root / cam_entry["file"]
+        img_path = _safe_bundle_path(root, cam_entry["file"])
         bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
         if bgr is None:
             raise RvRerenderError(f"failed to read image {img_path}")
@@ -343,13 +424,19 @@ def load_beamng_clip_frames(
         support = np.full((h, w), SUPPORT_MEASURED, dtype=np.uint8)
         depth_entry = cams.get(depth_key)
         if isinstance(depth_entry, dict) and depth_entry.get("file"):
-            dpath = root / depth_entry["file"]
+            dpath = _safe_bundle_path(root, depth_entry["file"])
             if dpath.is_file():
                 raw_d = cv2.imread(str(dpath), cv2.IMREAD_UNCHANGED)
-                if raw_d is not None and raw_d.shape[:2] == (h, w):
+                if raw_d is None:
+                    raise RvRerenderError(f"failed to read depth image {dpath}")
+                if raw_d.ndim != 2:
+                    raise RvRerenderError(f"depth PNG must be single-channel 2D, got shape {raw_d.shape} in {dpath}")
+                if raw_d.shape[:2] == (h, w):
                     depth_m = raw_d.astype(np.float32) / 100.0
                     valid, _ = valid_depth_mask(depth_m, zero_is_invalid=True)
                     support = np.where(valid, SUPPORT_MEASURED, SUPPORT_NO_DEPTH).astype(np.uint8)
+                else:
+                    raise RvRerenderError(f"depth PNG shape {raw_d.shape[:2]} != image shape {(h, w)} in {dpath}")
 
         moving = np.zeros((h, w), dtype=np.uint8)
         fr = RerenderInputFrame(
@@ -420,6 +507,13 @@ def hole_only_temporal_refiner(
       (with `tier == "large"` adding a second-pass edge-preserving bilateral smooth on hole pixels).
     - Applies temporal coherence blending ONLY on static holes (`moving != MOVING_VALUE`)
       when `prev_rendered` is available and matches shape.
+
+    Note: this built-in refiner is a *static-camera pixel-index* baseline. Temporal blending
+    compares the previous rendered frame at the same pixel index `(y, x)`; it does not warp by
+    ego motion. `frame.depth_m` and the bundle `ego_pose` are loaded/available for pluggable
+    `tier_fn` callables (which may do pose/depth warping) and are NOT used for warping here.
+    Under camera motion, a non-zero `temporal_alpha` can therefore ghost; use `temporal_alpha=0`
+    or a pose-aware `tier_fn` for moving-camera clips.
     """
     frame.validate()
     config.validate()
@@ -514,6 +608,9 @@ def run_offline_rerender(
         video_rel = "rerender.mp4"
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         video_writer = cv2.VideoWriter(str(out_root / video_rel), fourcc, float(cfg.video_fps), (w0, h0))
+        if not video_writer.isOpened():
+            video_writer.release()
+            raise RvRerenderError(f"failed to open video writer for {out_root / video_rel}")
 
     prev_raw: np.ndarray | None = None
     prev_out: np.ndarray | None = None
@@ -551,8 +648,11 @@ def run_offline_rerender(
                 f_mean_drift = 0.0
 
             if hole_cnt > 0:
-                # Every hole pixel with finite uint8 output is counted as filled
-                filled_cnt = int(np.count_nonzero(np.any(rendered[hole_mask] > 0, axis=1) | np.any(fr.rgb[hole_mask] == 0, axis=1)))
+                # Honest fill metric: a hole pixel counts as filled iff its OUTPUT is non-black,
+                # i.e. at least one channel > 0. A no-op refiner leaving black (0,0,0) holes
+                # untouched therefore scores 0.0%. (Limitation: a legitimately black fill counts
+                # as unfilled.)
+                filled_cnt = int(np.count_nonzero(np.any(rendered[hole_mask] > 0, axis=1)))
                 f_hole_fill_pct = 100.0 * float(filled_cnt) / float(hole_cnt)
                 total_hole_pixels += hole_cnt
                 total_hole_filled += filled_cnt
@@ -578,6 +678,11 @@ def run_offline_rerender(
                     raise RvRerenderError(f"failed to write PNG {out_root / rel}")
                 output_pngs.append(rel)
             if video_writer is not None:
+                if rendered.shape[:2] != (h0, w0):
+                    raise RvRerenderError(
+                        f"frame {pos_idx} size {tuple(rendered.shape[:2])} != video size {(h0, w0)}; "
+                        "all frames must share one (H, W) when write_video=True"
+                    )
                 video_writer.write(bgr_out)
 
             per_frame.append(

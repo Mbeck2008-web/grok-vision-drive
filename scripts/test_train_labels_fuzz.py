@@ -29,6 +29,8 @@ Fixed bugs pinned here (regressions named bNN_*):
   B16 ctl: lag t=1e308, cam -1e308 -> inf lag (RuntimeWarning)
   B17 ctl: cond speed/yaw 1e308 stored inf (RuntimeWarning)
   B18 ctl: lane_verdict(nan, 1.0) -> FAIL instead of UNPROVEN
+  R2 m1 stop_events: +/-inf target x/y gave a finite bearing (90/0/135/180 deg)
+  R2 m2 stop_events: _check t / v / speed_key int 10**400 raised OverflowError
 """
 from __future__ import annotations
 
@@ -584,6 +586,81 @@ def b13_stop_events_non_mapping_row_is_stop_event_error() -> None:
     ok("b13_stop_events_non_mapping_row_is_stop_event_error")
 
 
+def r2_m1_stop_events_inf_bearing_is_none() -> None:
+    """R2 m1: +/-inf x or y is non-finite -> bearing_deg NaN -> first_bearing_deg None."""
+    for tgt in ({"x": INF, "y": 5}, {"x": 1, "y": INF}, {"x": -INF, "y": -INF},
+                {"x": -INF, "y": 5}, {"x": 1, "y": -INF}, {"x": INF, "y": INF}):
+        assert math.isnan(SE.bearing_deg(tgt)), (tgt, SE.bearing_deg(tgt))
+    # Finite inputs are unchanged.
+    assert abs(SE.bearing_deg({"x": 1.0, "y": 1.0}) - 45.0) < 1e-9
+    assert abs(SE.bearing_deg({"x": -3.0, "y": 0.0}) - 90.0) < 1e-9
+    # End-to-end: inf x on every row.
+    for x in (INF, -INF):
+        rows = _approach(x=1.0)
+        for r in rows:
+            r["stops"][0]["x"] = x
+        res = SE.score(rows)
+        assert res["events"] == 1
+        assert res["detail"][0]["first_bearing_deg"] is None, (x, res["detail"])
+        json.dumps(res, allow_nan=False)
+    # End-to-end: inf y only at first sighting (later rows finite, so the event exists).
+    for y in (INF, -INF):
+        rows = _approach(x=1.0)
+        rows[0]["stops"][0]["y"] = y
+        res = SE.score(rows)
+        assert res["events"] == 1
+        assert res["detail"][0]["first_bearing_deg"] is None, (y, res["detail"])
+        json.dumps(res, allow_nan=False)
+    ok("r2_m1_stop_events_inf_bearing_is_none")
+
+
+def r2_m2_stop_events_bigint_t_v_is_stop_event_error() -> None:
+    """R2 m2: bigint t / v / speed_key overflow float() -> StopEventError, not OverflowError."""
+    for key in ("t", "v"):
+        for big in (BIG, -BIG):
+            rows = _approach()
+            rows[5][key] = big
+            assert _raises(SE.StopEventError, lambda: SE.score(rows)), (key, big)
+    for big in (BIG, -BIG):
+        rows = _approach()
+        for r in rows:
+            r["pred_v"] = r["v"]
+        rows[5]["pred_v"] = big
+        assert _raises(SE.StopEventError, lambda: SE.score(rows, speed_key="pred_v")), ("pred_v", big)
+        assert _raises(SE.StopEventError, lambda: SE._check(rows[5], "pred_v")), ("_check pred_v", big)
+    # The other two caught exception types stay pinned on the same lines (TypeError, ValueError).
+    for key in ("t", "v", "pred_v"):
+        for bad in ([1], {"a": 1}, "x"):
+            rows = _approach()
+            for r in rows:
+                r["pred_v"] = r["v"]
+            rows[5][key] = bad
+            assert _raises(SE.StopEventError, lambda: SE.score(rows, speed_key="pred_v")), (key, bad)
+
+    class _Boom:
+        def __float__(self) -> float:
+            raise RuntimeError("not a conversion error")
+
+    # Only conversion errors are mapped; any other exception from float() must propagate unchanged.
+    for key in ("t", "v", "pred_v"):
+        rows = _approach()
+        for r in rows:
+            r["pred_v"] = r["v"]
+        rows[5][key] = _Boom()
+        try:
+            SE.score(rows, speed_key="pred_v")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError(key + ": non-conversion error was swallowed")
+    # A valid pred_v profile still scores.
+    rows = _approach()
+    for r in rows:
+        r["pred_v"] = r["v"]
+    assert SE.score(rows, speed_key="pred_v")["events"] == 1
+    ok("r2_m2_stop_events_bigint_t_v_is_stop_event_error")
+
+
 def stop_events_seeded_fuzz(n: int = 250) -> None:
     rng = random.Random(SEED + 3)
     with warnings.catch_warnings():
@@ -832,6 +909,8 @@ def main() -> None:
         b11_stop_events_bad_brake_is_not_an_onset,
         b12_stop_events_nan_bearing_is_none,
         b13_stop_events_non_mapping_row_is_stop_event_error,
+        r2_m1_stop_events_inf_bearing_is_none,
+        r2_m2_stop_events_bigint_t_v_is_stop_event_error,
         stop_events_contract_basics,
         stop_events_seeded_fuzz,
         b14_ctl_bigint_values_are_missing,

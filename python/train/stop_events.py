@@ -118,6 +118,8 @@ def bearing_deg(target: Mapping[str, Any]) -> float:
         y = float(target["y"])
     except (KeyError, TypeError, ValueError, OverflowError):
         return math.nan
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return math.nan
     return math.degrees(math.atan2(x, y))
 
 
@@ -155,14 +157,14 @@ def _check(row: Mapping[str, Any], speed_key: str) -> None:
             raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} has no {key!r}")
     try:
         stamp = float(row["t"])
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} 't' is not a number") from exc
     if not math.isfinite(stamp):
         raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} 't' is {stamp!r}")
     for key in dict.fromkeys(("v", speed_key)):
         try:
             speed = float(row[key])
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} {key!r} is not a number") from exc
         if not math.isfinite(speed) or speed < 0.0:
             raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} {key!r} is {speed!r}, not a finite speed >= 0")

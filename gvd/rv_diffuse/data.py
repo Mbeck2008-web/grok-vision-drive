@@ -1,0 +1,269 @@
+"""Fine-tune data for the RV smoother (numpy + OpenCV only, no torch).
+
+* NPZ pair shards (shared contract): keys rv (HxWx3 uint8), valid (HxW uint8, 0/1/2), target (HxWx3
+  uint8, the real camera view at the same capture time) and meta (JSON str with clip, t, cam).
+  Optional keys kept when present: layer (HxW uint8, RV layer codes 0 unfilled 1 observed 2 hole
+  3 memory 4 sky 5 shadow) and mem_valid. Tracer's builder writes valid as binary 0/1 (= drawn:
+  observed|hole|memory|sky) plus layer, so the smoother's tri-state mask comes from layer when it is
+  present: VALID = observed, MEMORY = memory, UNKNOWN = everything else (see tri_from_pair).
+* Split manifest: real pairs are used ONLY through a frozen, sha256-pinned manifest. Accepted forms:
+  {"train": [...], "val": [...]} (Tracer's data/rv_diffuse_split.json), {"splits": {"train", "val"}},
+  or {"val_clips": [...]} (train = every other clip). Pairs come only from train / val. The manifest's
+  holdout list, if any, is read as clip IDS only (never any holdout content) so an id that is also in
+  train/val is refused; a pair whose clip is in neither split is skipped. Training reads train only; val is for indicative numbers.
+* Synthetic pairs: procedural road scenes + simulated RV damage, so the fine-tune runs before real
+  pairs exist. Damage: holes (UNKNOWN), stale memory patches (MEMORY), and INSIDE VALID px: seam lines,
+  hatch noise, regional flicker gain, sensor noise. 'band' marks the seam/hatch px (all VALID).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Iterator
+
+import cv2
+import numpy as np
+
+from . import MEMORY, UNKNOWN, VALID
+
+PAIR_KEYS = ("rv", "valid", "target", "meta")
+OPTIONAL_KEYS = ("layer", "mem_valid")
+LAYER_OBSERVED, LAYER_MEMORY, LAYER_SKY = 1, 3, 4
+
+
+def tri_from_pair(d: dict) -> np.ndarray:
+    """Tri-state mask (0 UNKNOWN / 1 MEMORY / 2 VALID) for a pair: from layer if present, else valid.
+
+    Sky (layer 4) is MEMORY: the renderer drew it, so it is not a true hole and the strict default keeps it
+    bit-exact (GVD 2026-12-15: diffusion only touches true holes). Locked: layers 1, 3, 4. Holes: layers 0
+    (unfilled) and 2 (renderer hole fill, invented by classic inpaint; GVD ruling 9:24 AM CT), plus 5 (shadow).
+    Hole-region ACs are measured on layers 0+2."""
+    layer = d.get("layer")
+    if layer is not None:
+        tri = np.full(layer.shape, UNKNOWN, np.uint8)
+        tri[(layer == LAYER_MEMORY) | (layer == LAYER_SKY)] = MEMORY
+        tri[layer == LAYER_OBSERVED] = VALID
+        return tri
+    return np.asarray(d["valid"], np.uint8)
+
+
+def tri_from_masks(observed: np.ndarray, memory: np.ndarray | None = None, sky: np.ndarray | None = None) -> np.ndarray:
+    """Tri-state mask from boolean layer masks (the hook path, cf. hook.tri_from_masks on gvd/rv-diff-hook):
+    observed -> VALID, memory and sky -> MEMORY (both locked by the strict default), everything else UNKNOWN.
+    Pass sky: without it sky stays UNKNOWN and the model may repaint it. Same result as tri_from_pair on layer codes."""
+    observed = np.asarray(observed, bool)
+    tri = np.full(observed.shape, UNKNOWN, np.uint8)
+    for m in (memory, sky):
+        if m is not None:
+            m = np.asarray(m, bool)
+            if m.shape != observed.shape:
+                raise ValueError(f"mask shape {m.shape} != observed shape {observed.shape}")
+            tri[m] = MEMORY
+    tri[observed] = VALID
+    return tri
+
+
+def validate_pair(d: dict) -> dict:
+    rv, valid, target = np.asarray(d["rv"]), np.asarray(d["valid"]), np.asarray(d["target"])
+    if rv.ndim != 3 or rv.shape[2] != 3 or rv.dtype != np.uint8:
+        raise ValueError(f"rv must be HxWx3 uint8, got {rv.shape} {rv.dtype}")
+    if target.shape != rv.shape or target.dtype != np.uint8:
+        raise ValueError(f"target must match rv {rv.shape} uint8, got {target.shape} {target.dtype}")
+    if valid.shape != rv.shape[:2] or valid.dtype != np.uint8:
+        raise ValueError(f"valid must be HxW uint8, got {valid.shape} {valid.dtype}")
+    if valid.size and valid.max() > VALID:
+        raise ValueError("valid must be 0/1/2")
+    meta = d["meta"]
+    if isinstance(meta, np.ndarray):
+        meta = meta.item()
+    if isinstance(meta, bytes):
+        meta = meta.decode("utf-8")
+    meta = json.loads(meta) if isinstance(meta, str) else dict(meta)
+    for k in ("clip", "t", "cam"):
+        if k not in meta:
+            raise ValueError(f"meta missing {k}")
+    out = {"rv": rv, "valid": valid, "target": target, "meta": meta}
+    for k in OPTIONAL_KEYS:
+        if d.get(k) is not None:
+            a = np.asarray(d[k])
+            if a.shape != rv.shape[:2] or a.dtype != np.uint8:
+                raise ValueError(f"{k} must be HxW uint8, got {a.shape} {a.dtype}")
+            out[k] = a
+    out["tri"] = tri_from_pair(out)
+    return out
+
+
+def load_pair(path: str | Path) -> dict:
+    """One NPZ file with a single pair (rv HxWx3) or a shard (rv NxHxWx3, meta N JSON strs) -> list."""
+    with np.load(path, allow_pickle=False) as z:
+        missing = [k for k in PAIR_KEYS if k not in z.files]
+        if missing:
+            raise ValueError(f"{path}: missing keys {missing}")
+        d = {k: z[k] for k in PAIR_KEYS + OPTIONAL_KEYS if k in z.files}
+    return d
+
+
+def iter_pairs(path: str | Path) -> Iterator[dict]:
+    d = load_pair(path)
+    if np.asarray(d["rv"]).ndim == 4:
+        metas = np.asarray(d["meta"]).reshape(-1)
+        for i in range(d["rv"].shape[0]):
+            item = {k: d[k][i] for k in ("rv", "valid", "target") + OPTIONAL_KEYS if k in d}
+            yield validate_pair({**item, "meta": metas[i]})
+    else:
+        yield validate_pair(d)
+
+
+def save_pair(path: str | Path, rv, valid, target, meta: dict) -> None:
+    validate_pair({"rv": rv, "valid": valid, "target": target, "meta": json.dumps(meta)})
+    np.savez_compressed(path, rv=rv, valid=valid, target=target, meta=np.array(json.dumps(meta)))
+
+
+def load_split_manifest(path: str | Path, sha256: str) -> dict[str, set[str] | None]:
+    """{"train": clips or None (= every non-val clip), "val": clips} from a frozen, pinned manifest.
+
+    Refuses a manifest whose sha256 is not the pinned one. Reads only the train / val lists.
+    """
+    raw = Path(path).read_bytes()
+    got = hashlib.sha256(raw).hexdigest()
+    if got != sha256:
+        raise ValueError(f"split manifest sha256 {got} != pinned {sha256}")
+    data = json.loads(raw)
+    src = data["splits"] if isinstance(data.get("splits"), dict) else data
+    val = src.get("val", data.get("val_clips"))
+    train = src.get("train")
+    if not val:
+        raise ValueError("split manifest has no val clips")
+    val = {str(c) for c in val}
+    train = None if train is None else {str(c) for c in train}
+    if train is not None and train & val:
+        raise ValueError(f"clips in both train and val: {sorted(train & val)}")
+    # holdout overlap guard: compares clip ids/keys only. No holdout pair, frame or label content is ever opened; a manifest with an empty or absent holdout list passes.
+    hold = src.get("holdout", data.get("holdout", data.get("holdout_clips")))
+    if hold:
+        hold = {str(c) for c in hold}
+        bad = sorted(hold & (val | (train or set())))
+        if bad:
+            raise ValueError(f"clip ids in the holdout list are also in train/val: {bad}")
+    return {"train": train, "val": val}
+
+
+def iter_split(pair_dir: str | Path, split_sets: dict, split: str) -> Iterator[dict]:
+    """Pairs (any *.npz under pair_dir, recursively) whose clip is in the requested split."""
+    if split not in ("train", "val"):
+        raise ValueError(f"split must be 'train' or 'val', not {split!r}")
+    val, train = split_sets["val"], split_sets["train"]
+    for p in sorted(Path(pair_dir).rglob("*.npz")):
+        for pair in iter_pairs(p):
+            clip = str(pair["meta"]["clip"])
+            in_val = clip in val
+            in_train = (clip in train) if train is not None else not in_val
+            if (split == "val" and in_val) or (split == "train" and in_train):
+                yield pair
+
+
+# ---------------------------------------------------------------- synthetic
+def synth_scene(rng: np.random.Generator, h: int, w: int) -> np.ndarray:
+    """Smooth procedural road scene (sky, ground, road, lane dashes, blocks), HxWx3 uint8."""
+    yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
+    horizon = rng.uniform(0.3, 0.55)
+    sky_top, sky_bot = rng.uniform(120, 230, 3), rng.uniform(170, 250, 3)
+    g_top, g_bot = rng.uniform(60, 140, 3), rng.uniform(40, 110, 3)
+    sky = sky_top + (sky_bot - sky_top) * (yy / horizon)
+    gr = g_top + (g_bot - g_top) * ((yy - horizon) / max(1e-3, 1 - horizon))
+    img = np.where(yy < horizon, sky, gr) * np.ones((1, w, 1), np.float32)
+    hy = int(horizon * h)
+    vx = rng.uniform(0.3, 0.7) * w
+    road = np.array([[vx - 2, hy], [vx + 2, hy], [w * rng.uniform(1.0, 1.4), h], [w * rng.uniform(-0.4, 0.0), h]], np.int32)
+    cv2.fillPoly(img, [road], tuple(float(c) for c in rng.uniform(50, 90, 3)))
+    for k in range(int(rng.integers(3, 8))):
+        f0, f1 = k / 8.0, k / 8.0 + 0.06
+        y0, y1 = int(hy + (h - hy) * f0 ** 1.5), int(hy + (h - hy) * f1 ** 1.5)
+        x0, x1 = int(vx + (w * 0.5 - vx) * f0 ** 1.5), int(vx + (w * 0.5 - vx) * f1 ** 1.5)
+        cv2.line(img, (x0, y0), (x1, y1), (230.0, 230.0, 220.0), max(1, int(1 + 3 * f1)))
+    for _ in range(int(rng.integers(2, 6))):
+        bw, bh = int(rng.uniform(0.05, 0.25) * w), int(rng.uniform(0.05, 0.3) * h)
+        x0 = int(rng.uniform(0, w - 1))
+        y1 = int(hy + rng.uniform(-0.02, 0.15) * h)
+        col = rng.uniform(30, 220, 3)
+        cv2.rectangle(img, (x0, max(0, y1 - bh)), (x0 + bw, y1), tuple(float(c) for c in col), -1)
+    tex = cv2.GaussianBlur(rng.normal(0, 6, (h, w, 1)).astype(np.float32), (0, 0), 1.2)
+    img = cv2.GaussianBlur(img, (0, 0), 0.7) + (tex if tex.ndim == 3 else tex[..., None])
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def _blob_mask(rng, h, w, n, rmin, rmax) -> np.ndarray:
+    m = np.zeros((h, w), np.uint8)
+    for _ in range(n):
+        c = (int(rng.uniform(0, w)), int(rng.uniform(0, h)))
+        ax = (max(1, int(rng.uniform(rmin, rmax) * w)), max(1, int(rng.uniform(rmin, rmax) * h)))
+        cv2.ellipse(m, c, ax, float(rng.uniform(0, 180)), 0, 360, 1, -1)
+    return m.astype(bool)
+
+
+def synth_damage(rng: np.random.Generator, target: np.ndarray, *, phase: float | None = None,
+                 holes: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(rv, valid, band) from a clean target. band = VALID px carrying seam/hatch damage."""
+    h, w = target.shape[:2]
+    rv = target.astype(np.float32).copy()
+    valid = np.full((h, w), VALID, np.uint8)
+    band = np.zeros((h, w), bool)
+    # seams inside VALID: thin lines with a brightness jump (splat / camera-boundary seams)
+    for _ in range(int(rng.integers(1, 4))):
+        line = np.zeros((h, w), np.uint8)
+        p0 = (int(rng.uniform(0, w)), int(rng.uniform(0, h)))
+        p1 = (int(rng.uniform(0, w)), int(rng.uniform(0, h)))
+        cv2.line(line, p0, p1, 1, int(rng.integers(1, 3)))
+        rv[line > 0] += float(rng.choice([-1, 1]) * rng.uniform(25, 60))
+        band |= cv2.dilate(line, np.ones((3, 3), np.uint8)) > 0
+    # hatch noise inside VALID: diagonal stripes in a patch
+    hm = _blob_mask(rng, h, w, int(rng.integers(1, 3)), 0.08, 0.25)
+    period = float(rng.uniform(2.0, 4.0))
+    ph = rng.uniform(0, 2 * np.pi) if phase is None else phase
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    stripes = np.sign(np.sin(2 * np.pi * (xx + yy) / period + ph)).astype(np.float32)
+    rv[hm] += (rng.uniform(8, 20) * stripes[hm])[:, None]
+    band |= hm
+    # flicker: low-frequency regional gain (VALID; low band is locked to rv, so this stays)
+    rv *= cv2.resize(rng.uniform(0.97, 1.03, (2, 2)).astype(np.float32), (w, h))[..., None]
+    rv += rng.normal(0, 1.5, rv.shape).astype(np.float32)
+    # stale memory patches (MEMORY): shifted, tinted copy of the target
+    mem = _blob_mask(rng, h, w, int(rng.integers(0, 3)), 0.06, 0.2)
+    if mem.any():
+        dx, dy = (int(v) for v in rng.integers(-4, 5, 2))
+        shifted = np.roll(target.astype(np.float32), (dy, dx), (0, 1)) + rng.uniform(-10, 10, 3)
+        rv[mem] = shifted[mem]
+        valid[mem] = MEMORY
+    # holes (UNKNOWN): blobs + thin splat-gap streaks; rv there is black (never drawn)
+    if holes is None:
+        holes = _blob_mask(rng, h, w, int(rng.integers(1, 4)), 0.04, 0.15)
+        for _ in range(int(rng.integers(0, 4))):
+            y = int(rng.uniform(0, h))
+            holes[y:y + int(rng.integers(1, 3)), int(rng.uniform(0, w / 2)):int(rng.uniform(w / 2, w))] = True
+    rv[holes] = 0.0
+    valid[holes] = UNKNOWN
+    band &= valid == VALID
+    return np.clip(np.rint(rv), 0, 255).astype(np.uint8), valid, band
+
+
+def synth_pair(seed: int, h: int = 128, w: int = 128) -> dict:
+    rng = np.random.default_rng(seed)
+    target = synth_scene(rng, h, w)
+    rv, valid, band = synth_damage(rng, target)
+    return {"rv": rv, "valid": valid, "tri": valid, "target": target, "band": band,
+            "meta": {"clip": f"synthetic-{seed}", "t": 0, "cam": "synthetic"}}
+
+
+def synth_sequence(seed: int, frames: int = 8, h: int = 128, w: int = 128) -> list[dict]:
+    """Static scene, per-frame damage (hatch phase, seams, gain, noise); holes fixed. Flicker probe."""
+    rng = np.random.default_rng(seed)
+    target = synth_scene(rng, h, w)
+    holes = _blob_mask(rng, h, w, 2, 0.05, 0.12)
+    out = []
+    for f in range(frames):
+        frng = np.random.default_rng(seed * 1000 + f + 1)
+        rv, valid, band = synth_damage(frng, target, phase=float(f), holes=holes)
+        out.append({"rv": rv, "valid": valid, "tri": valid, "target": target, "band": band,
+                    "meta": {"clip": f"synthetic-seq-{seed}", "t": f, "cam": "synthetic"}})
+    return out

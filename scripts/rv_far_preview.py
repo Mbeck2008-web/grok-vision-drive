@@ -431,8 +431,11 @@ def _peak_rss_mb() -> float:
 
 def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str, road: set[int],
                 ribbon_style: str, playback: float, enh: Enhance | None = None,
-                stride: int | None = None, budget: int | None = None):
-    """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow."""
+                stride: int | None = None, budget: int | None = None, smoother=None):
+    """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow.
+
+    ``smoother`` (default None = exactly the old code path) is a gvd.rv_diffuse.hook.SmoothHook: it gets the final scene
+    (before ribbon/ego/HUD overlays) and the observed/memory/unknown mask; on any failure it returns the raw frame."""
     t0 = time.time()
     stage_t = F.RENDER_STAGE_TIMER  # rv-render-speed: per-stage render_splats seconds of this tick (opt-in, report only)
     if stage_t is not None:
@@ -497,6 +500,17 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "shadow": shm}
         enh.last = layers
         update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames
+    smooth_m = None
+    if smoother is not None:
+        from gvd.rv_diffuse.data import tri_from_masks  # lazy: viz-only; #361's mask path: observed VALID, memory and sky MEMORY (= tri_from_pair)
+
+        tri = tri_from_masks(layers["observed"] if layers else sc.observed, layers["memory"] if layers else None, layers["sky"] if layers else None)
+        # lock = layers {1 observed, 3 memory, 4 sky} (GVD ruling 9:24 AM CT); hole fill (2) and shadow (5) stay free for the model
+        from gvd.rv_diffuse.lock import drawn_mask
+
+        drawn = drawn_mask(layers=layers) if layers else np.asarray(sc.observed, bool)
+        img = smoother.apply(img, tri, elapsed_s=time.time() - t0, lock=drawn)
+        smooth_m = dict(smoother.last)
     tr = future_track(clip, i)
     rrgb, ralpha, rdepth = F.render_ribbon_layer(tr, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m,
                                                  style=ribbon_style)
@@ -542,6 +556,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         })
         fill_line = (f"   fill: memory {m['memory_pct_of_pixels']:.1f}% (max age {m['memory_age_max_s']:.1f} s)"
                      f"  sky {100.0 * m['px_sky'] / (h * w):.1f}%  shadow {100.0 * m['px_shadow'] / (h * w):.1f}%")
+    if smooth_m is not None:
+        m["rv_smooth"] = smooth_m
     hud(
         img,
         [f"REALITY VIEW  far chase {FAR_CHASE_POS_M} m  pitch {FAR_CHASE_PITCH_DEG:g}  vfov {FAR_CHASE_FOV_V_DEG:g}",
@@ -613,6 +629,15 @@ def parse_args(argv=None):
     ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
     ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
+    ap.add_argument("--rv-smooth", choices=("off", "sdxs", "lcm"), default="off",
+                    help="diffusion smoother on the RV scene before the overlays (default off = byte-identical output). sdxs = "
+                         "sdxs-512-dreamshaper, lcm = sd15-inpaint-lcm fallback; needs the optional diffusers extra and weights "
+                         "already on disk (never downloads); any failure falls back to the raw frame with one log line")
+    ap.add_argument("--rv-smooth-steps", type=int, default=1, choices=(1, 2, 3, 4), help="denoise steps per frame (default 1)")
+    ap.add_argument("--rv-smooth-budget-s", type=float, default=0.0,
+                    help="per-frame time budget in s: skip smoothing when elapsed + predicted cost exceeds it (0 = no budget)")
+    ap.add_argument("--rv-smooth-weights", default=None,
+                    help="weights root (default: gvd-data/rv_diffuse/weights via GVD_RV_DIFFUSE_WEIGHTS / the model default)")
     return ap.parse_args(argv)
 
 
@@ -726,6 +751,12 @@ def main(argv=None) -> None:
     road = road_classes(clip.sem)
     enh = None if a.legacy else make_enhance(clip, retex=not a.no_retex, memory=not a.no_memory, sky=not a.no_sky,
                                              shadow=not a.no_shadow)
+    smoother = None
+    if a.rv_smooth != "off":
+        from gvd.rv_diffuse.hook import make_hook  # lazy: only when the flag is on
+
+        smoother = make_hook(a.rv_smooth, steps=a.rv_smooth_steps, budget_s=a.rv_smooth_budget_s, weights_root=a.rv_smooth_weights)
+        smoother.warm()  # loads now; a failure is logged once and every frame is then raw
     load_start = os.getloadavg()[0]
     if enh is not None and enh.memory is not None:
         warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road)
@@ -755,7 +786,7 @@ def main(argv=None) -> None:
         n = len(metrics)
         t_f = time.time()
         img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback, enh=enh,
-                             stride=a.stride, budget=a.point_budget)
+                             stride=a.stride, budget=a.point_budget, smoother=smoother)
         if enh is not None and enh.memory is not None:
             ingested += 1
         m["ingest_s_before"] = round(pending_ingest_s, 2)
@@ -779,7 +810,9 @@ def main(argv=None) -> None:
         "max_gap_recorded_s": round(float(np.diff(clip.t[sel]).max()), 4) if len(sel) > 1 else 0.0,
         "wall_total_s": round(time.time() - wall0, 2),
     }
-    (out / "metrics.json").write_text(json.dumps({
+    extra = {} if smoother is None else {"rv_smooth": {"mode": smoother.mode, "steps": smoother.steps, "budget_s": smoother.budget_s,
+                                                       "weights": smoother.weights_root, **smoother.stats}}
+    (out / "metrics.json").write_text(json.dumps({**extra,
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
         "width": a.width, "height": a.height, "legacy": bool(a.legacy),

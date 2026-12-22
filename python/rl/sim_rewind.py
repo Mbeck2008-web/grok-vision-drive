@@ -46,6 +46,8 @@ JOB_KIND = "gvd_sim_rewind_teacher_job"
 JOB_SCHEMA_VERSION = 1
 HARD_MIN_CONTEXT_S = 15.0
 _EPS = 1e-9
+CHECKPOINT_POS_TOL_M = 0.05
+CHECKPOINT_YAW_TOL_RAD = 0.01
 
 
 def _finite(value: Any) -> float | None:
@@ -231,7 +233,7 @@ def _prev_valid(valid: np.ndarray, j: int) -> int:
     return i
 
 
-def _linked(a: Mapping[str, Any], valid: np.ndarray, j: int) -> bool:
+def _linked(a: Mapping[str, Any], valid: np.ndarray, j: int, max_gap_s: float = DEFAULT_MAX_GAP_S) -> bool:
     """True if sample j is continuous with the previous valid sample (isolated invalid
     samples are bridged only if the time gap across them stays <= max gap; same gap /
     segment rules as #381 runs)."""
@@ -241,7 +243,7 @@ def _linked(a: Mapping[str, Any], valid: np.ndarray, j: int) -> bool:
     if i < 0:
         return False
     dt = float(a["sim_t"][j] - a["sim_t"][i])
-    if not math.isfinite(dt) or dt <= 0.0 or dt > DEFAULT_MAX_GAP_S:
+    if not math.isfinite(dt) or dt <= 0.0 or dt > float(max_gap_s):
         return False
     seg = a["segment"]
     if seg is not None and seg[j] != seg[i]:
@@ -249,11 +251,11 @@ def _linked(a: Mapping[str, Any], valid: np.ndarray, j: int) -> bool:
     return True
 
 
-def _context_start(a: Mapping[str, Any], valid: np.ndarray, idx: int) -> int:
+def _context_start(a: Mapping[str, Any], valid: np.ndarray, idx: int, max_gap_s: float = DEFAULT_MAX_GAP_S) -> int:
     s = idx
     while True:
         p = _prev_valid(valid, s)
-        if p < 0 or not _linked(a, valid, s):
+        if p < 0 or not _linked(a, valid, s, max_gap_s):
             return s
         s = p
 
@@ -337,7 +339,13 @@ def _stability_reasons(a: Mapping[str, Any], valid: np.ndarray, j: int, cfg: Sim
     yr = a["yaw_rate"][j]
     if not np.isfinite(yr):
         # derive from heading change to neighbours when the logged yaw rate is missing
-        if 0 < j < len(yr) - 1 and np.isfinite(a["yaw"][j - 1]) and np.isfinite(a["yaw"][j + 1]):
+        if (
+            0 < j < len(a["yaw"]) - 1
+            and np.isfinite(a["yaw"][j - 1])
+            and np.isfinite(a["yaw"][j + 1])
+            and np.isfinite(a["sim_t"][j - 1])
+            and np.isfinite(a["sim_t"][j + 1])
+        ):
             dt = float(a["sim_t"][j + 1] - a["sim_t"][j - 1])
             yr = float(wrap_yaw(a["yaw"][j + 1] - a["yaw"][j - 1])) / dt if dt > 0 else float("nan")
     if not np.isfinite(yr):
@@ -383,7 +391,8 @@ def compute_rewind_checkpoint(
     cp = RewindCheckpoint(ok=False, event_index=ev, t_event=t_event, t_rewind_target=target)
 
     # context available at the event bounds what any rewind can preserve
-    ev_start = _context_start(a, valid, ev) if valid[ev] else ev
+    gap = float(cfg.max_gap_s)
+    ev_start = _context_start(a, valid, ev, gap) if valid[ev] else ev
     # nominal: latest sample strictly before the event with sim_t <= target
     j = ev - 1
     while j >= 0 and ((not valid[j]) or a["sim_t"][j] > target + _EPS):
@@ -397,15 +406,15 @@ def compute_rewind_checkpoint(
     seen_unstable: list[str] = []
     context_blocked = False
     while j >= 0:
-        if j < ev_start or not _connected_forward(a, valid, j, ev):
+        if j < ev_start or not _connected_forward(a, valid, j, ev, gap):
             break
-        ctx = float(a["sim_t"][j] - a["sim_t"][_context_start(a, valid, j)]) if valid[j] else 0.0
+        ctx = float(a["sim_t"][j] - a["sim_t"][_context_start(a, valid, j, gap)]) if valid[j] else 0.0
         if ctx < cfg.min_context_s - 1e-6:
             context_blocked = True
             break
         bad = _stability_reasons(a, valid, j, cfg, base_damage)
         if not bad:
-            s = _context_start(a, valid, j)
+            s = _context_start(a, valid, j, gap)
             cp.ok = True
             cp.frame_index = j
             cp.t_rewind = float(a["sim_t"][j])
@@ -434,10 +443,12 @@ def compute_rewind_checkpoint(
     return cp
 
 
-def _connected_forward(a: Mapping[str, Any], valid: np.ndarray, j: int, ev: int) -> bool:
+def _connected_forward(
+    a: Mapping[str, Any], valid: np.ndarray, j: int, ev: int, max_gap_s: float = DEFAULT_MAX_GAP_S
+) -> bool:
     """Every valid sample in (j, ev] is continuous with its previous valid sample."""
     for k in range(j + 1, ev + 1):
-        if valid[k] and not _linked(a, valid, k):
+        if valid[k] and not _linked(a, valid, k, max_gap_s):
             return False
     return True
 
@@ -445,20 +456,35 @@ def _connected_forward(a: Mapping[str, Any], valid: np.ndarray, j: int, ev: int)
 # --------------------------------------------------------------------------- job spec
 
 
-def _reference_path(a: Mapping[str, Any], valid: np.ndarray, k: int, ev: int) -> dict[str, list[float]]:
+def _next_valid(valid: np.ndarray, j: int) -> int:
+    """Index of the closest valid sample strictly after j (len(valid) if none)."""
+    i = j + 1
+    n = len(valid)
+    while i < n and not valid[i]:
+        i += 1
+    return i
+
+
+def _reference_path(
+    a: Mapping[str, Any], valid: np.ndarray, k: int, ev: int, max_gap_s: float = DEFAULT_MAX_GAP_S
+) -> dict[str, list[float]]:
     """Reference path for the teacher: recorded positions from the context start through
     the end of the event's continuous run (the driven road geometry)."""
     n = len(a["sim_t"])
-    s = _context_start(a, valid, k)
+    s = _context_start(a, valid, k, max_gap_s)
     e = ev
-    while e + 1 < n and _linked(a, valid, e + 1):
-        e += 1
-    idx = list(range(s, e + 1))
+    while True:
+        nx = _next_valid(valid, e)
+        if nx >= n or not _linked(a, valid, nx, max_gap_s):
+            break
+        e = nx
+    # bridged isolated invalid samples are skipped: every emitted point must be finite
+    idx = [i for i in range(s, e + 1) if valid[i]]
     return {
         "t": [float(a["sim_t"][i]) for i in idx],
         "x": [float(a["pos"][i, 0]) for i in idx],
         "y": [float(a["pos"][i, 1]) for i in idx],
-        "rewind_path_index": int(k - s),
+        "rewind_path_index": int(sum(1 for i in idx if i < k)),
     }
 
 
@@ -477,7 +503,7 @@ def build_job_spec(
     a = arrays if arrays is not None else parse_state_rows(state_rows)
     valid = _valid_mask(a)
     k = checkpoint.frame_index
-    ref = _reference_path(a, valid, k, checkpoint.event_index)
+    ref = _reference_path(a, valid, k, checkpoint.event_index, float(cfg.max_gap_s))
     obs = [
         {"t": float(t), "x": float(x), "y": float(y), "radius_m": float(r)}
         for (t, x, y, r) in a["obstacles"]
@@ -741,7 +767,7 @@ class StubSimRewindBackend:
                 gap = so - s_cur - rad - 2.3 - margin - float(job.get("_stop_gap_extra", 0.0))
                 v_stop = math.sqrt(max(0.0, 2.0 * abs(a_lon_min) * 0.8 * max(0.0, gap)))
                 v_tar = min(v_tar, v_stop)
-            a_cmd = max(a_lon_min, min(a_lon_max, (v_tar - v) / max(dt, 1e-3) if v_tar >= v else (v_tar - v) / max(dt, 1e-3)))
+            a_cmd = max(a_lon_min, min(a_lon_max, (v_tar - v) / max(dt, 1e-3)))
             # steering: pure pursuit
             ld = max(self.lookahead_m, 0.6 * v)
             tx, ty = path_at(min(s_arr[-1], s_cur + ld))
@@ -881,15 +907,19 @@ def path_metrics(trace: Mapping[str, Any], job: Mapping[str, Any], state_rows: S
     finite = np.isfinite(t) & np.isfinite(pos).all(axis=1) & np.isfinite(yaw) & np.isfinite(speed)
     dt = np.diff(t)
     ok_dt = np.isfinite(dt) & (dt > 0)
-    dyaw = wrap_yaw(np.diff(np.unwrap(yaw)))
+    # non-finite samples are masked to 0 before kinematic arithmetic (no RuntimeWarning);
+    # they are still reported through all_finite=0 so validation rejects the trace.
+    yaw_c = np.where(np.isfinite(yaw), yaw, 0.0)
+    speed_c = np.where(np.isfinite(speed), speed, 0.0)
+    dyaw = wrap_yaw(np.diff(np.unwrap(yaw_c)))
     yr_kin = np.where(ok_dt, dyaw / np.where(ok_dt, dt, 1.0), 0.0)
     cands = [np.abs(yr_kin)]
     if yr is not None and np.all(np.isfinite(yr)):
         cands.append(np.abs(yr))
     max_yr = float(max(float(c.max()) if c.size else 0.0 for c in cands))
-    v_mid = 0.5 * (speed[1:] + speed[:-1])
+    v_mid = 0.5 * (speed_c[1:] + speed_c[:-1])
     a_lat = np.abs(v_mid * yr_kin)
-    a_lon = np.where(ok_dt, np.diff(speed) / np.where(ok_dt, dt, 1.0), 0.0)
+    a_lon = np.where(ok_dt, np.diff(speed_c) / np.where(ok_dt, dt, 1.0), 0.0)
     ref = job["reference_path"]
     path = np.stack([np.asarray(ref["x"], float), np.asarray(ref["y"], float)], axis=1)
     lat = _cross_track(pos, path) if np.all(np.isfinite(pos)) else np.array([float("inf")])
@@ -963,6 +993,20 @@ def validate_teacher_rollout(
         v.append("trace_gap_too_large")
     if abs(float(t[0]) - float(job["t_rewind"])) > 1e-6:
         v.append("rollout_not_from_checkpoint")
+    # shared ego-frame alignment: the rollout must start at the checkpoint pose/heading
+    cpj = job.get("checkpoint") if isinstance(job.get("checkpoint"), Mapping) else {}
+    cp_pos = cpj.get("pos")
+    cp_yaw = _finite(cpj.get("yaw_rad"))
+    if (
+        not isinstance(cp_pos, (list, tuple, np.ndarray))
+        or len(cp_pos) < 2
+        or _finite(cp_pos[0]) is None
+        or _finite(cp_pos[1]) is None
+        or math.hypot(float(pos[0, 0]) - float(cp_pos[0]), float(pos[0, 1]) - float(cp_pos[1])) > CHECKPOINT_POS_TOL_M
+    ):
+        v.append("rollout_start_pose_mismatch")
+    if cp_yaw is None or abs(float(wrap_yaw(float(yaw[0]) - cp_yaw))) > CHECKPOINT_YAW_TOL_RAD:
+        v.append("rollout_start_yaw_mismatch")
     need_end = max(float(job["t_event"]) + PLAN_HORIZON_S, float(job["t_rewind"]) + PLAN_HORIZON_S)
     if float(t[-1]) < need_end - 1e-6:
         v.append("rollout_too_short")
@@ -986,8 +1030,12 @@ def validate_teacher_rollout(
 # --------------------------------------------------------------------------- hindsight records
 
 
-def _plan_target(sim_t: np.ndarray, pos: np.ndarray, yaw: np.ndarray, speed: np.ndarray) -> dict[str, Any]:
-    plan, mask = extract_plan_labels_from_arrays(sim_t=sim_t, pos=pos, yaw=yaw, speed=speed, t_idxs=PLAN_T_IDXS)
+def _plan_target(
+    sim_t: np.ndarray, pos: np.ndarray, yaw: np.ndarray, speed: np.ndarray, max_gap_s: float = DEFAULT_MAX_GAP_S
+) -> dict[str, Any]:
+    plan, mask = extract_plan_labels_from_arrays(
+        sim_t=sim_t, pos=pos, yaw=yaw, speed=speed, t_idxs=PLAN_T_IDXS, max_gap_s=max_gap_s
+    )
     p0, m0 = plan[0].astype(np.float32), mask[0].astype(np.float32)
     act = extract_lookahead_action(
         p0, m0,
@@ -1013,25 +1061,35 @@ def build_hindsight_record(
     val: RolloutValidation,
     a: Mapping[str, Any],
     backend_name: str,
+    config: SimRewindConfig | None = None,
 ) -> dict[str, Any]:
+    cfg = config or SimRewindConfig()
+    gap = float(cfg.max_gap_s)
     k = cp.frame_index
-    rejected = _plan_target(a["sim_t"][k:], a["pos"][k:], a["yaw"][k:], a["speed"][k:])
+    rejected = _plan_target(a["sim_t"][k:], a["pos"][k:], a["yaw"][k:], a["speed"][k:], gap)
     tt = np.asarray(trace["t"], float)
     tp = np.asarray(trace["pos"], float)[:, :2]
     ty = np.asarray(trace["yaw"], float)
     ts = np.asarray(trace["speed"], float)
-    chosen = _plan_target(tt, tp, ty, ts)
+    chosen = _plan_target(tt, tp, ty, ts, gap)
     # recorded drive over the same window as the teacher rollout, for before/after metrics
     valid = _valid_mask(a)
+    n = len(a["sim_t"])
+    ridx = [k]
     e = k
-    while e + 1 < len(a["sim_t"]) and _linked(a, valid, e + 1) and a["sim_t"][e + 1] <= tt[-1] + _EPS:
-        e += 1
+    while True:
+        nx = _next_valid(valid, e)
+        if nx >= n or not _linked(a, valid, nx, gap) or a["sim_t"][nx] > tt[-1] + _EPS:
+            break
+        ridx.append(nx)
+        e = nx
+    rsel = np.asarray(ridx, dtype=int)
     rec_trace = {
-        "t": a["sim_t"][k : e + 1].tolist(),
-        "pos": a["pos"][k : e + 1].tolist(),
-        "yaw": a["yaw"][k : e + 1].tolist(),
-        "speed": a["speed"][k : e + 1].tolist(),
-        "yaw_rate": [float(x) for x in a["yaw_rate"][k : e + 1]],
+        "t": a["sim_t"][rsel].tolist(),
+        "pos": a["pos"][rsel].tolist(),
+        "yaw": a["yaw"][rsel].tolist(),
+        "speed": a["speed"][rsel].tolist(),
+        "yaw_rate": [float(x) for x in a["yaw_rate"][rsel]],
     }
     if not all(math.isfinite(x) for x in rec_trace["yaw_rate"]):
         rec_trace.pop("yaw_rate")
@@ -1041,20 +1099,20 @@ def build_hindsight_record(
     both = (np.asarray(chosen["plan_mask"]) >= 0.5) & (np.asarray(rejected["plan_mask"]) >= 0.5)
     d = np.hypot(ch[both, 0] - rj[both, 0], ch[both, 1] - rj[both, 1]) if both.any() else np.zeros(1)
     metrics = {
-        "ade_m": float(d.mean()),
-        "fde_m": float(d[-1]),
-        "delta_a_lat": float(chosen["plan_action"][0] - rejected["plan_action"][0]),
-        "delta_a_lon": float(chosen["plan_action"][1] - rejected["plan_action"][1]),
-        "recorded_max_abs_yaw_rate_rps": float(rm.get("max_abs_yaw_rate_rps", float("nan"))),
-        "teacher_max_abs_yaw_rate_rps": float(val.metrics.get("max_abs_yaw_rate_rps", float("nan"))),
-        "recorded_max_abs_lat_err_m": float(rm.get("max_abs_lat_err_m", float("nan"))),
-        "teacher_max_abs_lat_err_m": float(val.metrics.get("max_abs_lat_err_m", float("nan"))),
-        "recorded_max_abs_a_lat_mps2": float(rm.get("max_abs_a_lat_mps2", float("nan"))),
-        "teacher_max_abs_a_lat_mps2": float(val.metrics.get("max_abs_a_lat_mps2", float("nan"))),
-        "recorded_max_abs_a_lon_mps2": float(rm.get("max_abs_a_lon_mps2", float("nan"))),
-        "teacher_max_abs_a_lon_mps2": float(val.metrics.get("max_abs_a_lon_mps2", float("nan"))),
-        "recorded_max_heading_dev_rad": float(rm.get("max_heading_dev_rad", float("nan"))),
-        "teacher_max_heading_dev_rad": float(val.metrics.get("max_heading_dev_rad", float("nan"))),
+        "ade_m": _finite(d.mean()),
+        "fde_m": _finite(d[-1]),
+        "delta_a_lat": _finite(chosen["plan_action"][0] - rejected["plan_action"][0]),
+        "delta_a_lon": _finite(chosen["plan_action"][1] - rejected["plan_action"][1]),
+        "recorded_max_abs_yaw_rate_rps": _finite(rm.get("max_abs_yaw_rate_rps")),
+        "teacher_max_abs_yaw_rate_rps": _finite(val.metrics.get("max_abs_yaw_rate_rps")),
+        "recorded_max_abs_lat_err_m": _finite(rm.get("max_abs_lat_err_m")),
+        "teacher_max_abs_lat_err_m": _finite(val.metrics.get("max_abs_lat_err_m")),
+        "recorded_max_abs_a_lat_mps2": _finite(rm.get("max_abs_a_lat_mps2")),
+        "teacher_max_abs_a_lat_mps2": _finite(val.metrics.get("max_abs_a_lat_mps2")),
+        "recorded_max_abs_a_lon_mps2": _finite(rm.get("max_abs_a_lon_mps2")),
+        "teacher_max_abs_a_lon_mps2": _finite(val.metrics.get("max_abs_a_lon_mps2")),
+        "recorded_max_heading_dev_rad": _finite(rm.get("max_heading_dev_rad")),
+        "teacher_max_heading_dev_rad": _finite(val.metrics.get("max_heading_dev_rad")),
         "teacher_min_clearance_m": _finite(val.metrics.get("min_clearance_m")),
     }
     return {
@@ -1143,7 +1201,7 @@ def orchestrate_sim_rewind(
     if not val.ok:
         return SimRewindResult(status="rejected", reason_codes=list(val.violations), event_id=eid,
                                checkpoint=cp.to_dict(), job_spec=job, trace=trace, validation=vdict)
-    out = build_hindsight_record(rec, cp, job, trace, val, a, str(getattr(be, "name", type(be).__name__)))
+    out = build_hindsight_record(rec, cp, job, trace, val, a, str(getattr(be, "name", type(be).__name__)), cfg)
     for side in ("chosen", "rejected"):
         if not np.all(np.isfinite(np.asarray(out[side]["plan_traj"], float))):
             return SimRewindResult(status="rejected", reason_codes=["non_finite_plan"], event_id=eid,

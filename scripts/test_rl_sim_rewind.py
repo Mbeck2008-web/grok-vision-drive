@@ -706,7 +706,8 @@ class TestExtraGates(unittest.TestCase):
             tr.pop("yaw_rate")
         v = validate_teacher_rollout(tr, job, rows, cfg)
         self.assertFalse(v.ok)
-        self.assertEqual(v.violations, ["yaw_divergence"])
+        # constant offset includes yaw[0] -> also trips the R2 start-heading gate
+        self.assertEqual(v.violations, ["rollout_start_yaw_mismatch", "yaw_divergence"])
 
     def test_nan_checkpoint_speed_rejected(self):
         rows = synth_spin_drive()
@@ -814,6 +815,329 @@ class TestChosenMaskGuard(unittest.TestCase):
         self.assertIsNone(res.record)
         # unpatched path still succeeds
         self.assertEqual(orchestrate_sim_rewind(rewind_record(rows, 24.0), rows, config=enabled_cfg()).status, "ok")
+
+
+def _finite_tree(obj) -> bool:
+    if isinstance(obj, float):
+        return math.isfinite(obj)
+    if isinstance(obj, dict):
+        return all(_finite_tree(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return all(_finite_tree(v) for v in obj)
+    return True
+
+
+class TestR2ReviewFixes(unittest.TestCase):
+    """Regression tests for Skeptic R1 fix list on PR #397 (items 1-6)."""
+
+    # ---- item 1: missing / NaN yaw_rate must not crash _stability_reasons
+    def test_item1_missing_yaw_rate_no_crash(self):
+        from python.rl.sim_rewind import _stability_reasons, _valid_mask
+
+        rows = synth_spin_drive()
+        for r in rows:
+            r["ego"].pop("yaw_rate", None)
+        a = parse_state_rows(rows)
+        valid = _valid_mask(a)
+        cfg = enabled_cfg()
+        for j in (1, 210, len(a["yaw"]) - 2):
+            reasons = _stability_reasons(a, valid, j, cfg, 0.0)
+            self.assertNotIn("non_finite_yaw_rate", reasons, (j, reasons))
+        # last sample has no forward neighbour: cannot derive -> flagged, but must not crash
+        self.assertIn("non_finite_yaw_rate", _stability_reasons(a, valid, len(a["yaw"]) - 1, cfg, 0.0))
+        self.assertIsInstance(_stability_reasons(a, valid, 0, cfg, 0.0), list)
+        cp = compute_rewind_checkpoint(rewind_record(rows, 24.0), rows, cfg)
+        self.assertTrue(cp.ok, cp.reason_codes)
+        self.assertEqual(cp.frame_index, 210)
+        res = orchestrate_sim_rewind(rewind_record(rows, 24.0), rows, config=cfg)
+        self.assertEqual(res.status, "ok", res.reason_codes)
+
+    def test_item1_nan_yaw_rate_derived_from_neighbours(self):
+        from python.rl.sim_rewind import _stability_reasons, _valid_mask
+
+        rows = synth_spin_drive()
+        rows[210]["ego"]["yaw_rate"] = float("nan")
+        a = parse_state_rows(rows)
+        self.assertEqual(_stability_reasons(a, _valid_mask(a), 210, enabled_cfg(), 0.0), [])
+        cp = compute_rewind_checkpoint(rewind_record(rows, 24.0), rows, enabled_cfg())
+        self.assertTrue(cp.ok, cp.reason_codes)
+        self.assertEqual(cp.frame_index, 210)
+
+    def test_item1_nan_yaw_rate_at_last_sample_no_crash(self):
+        from python.rl.sim_rewind import _stability_reasons, _valid_mask
+
+        rows = synth_spin_drive()
+        last = len(rows) - 1
+        rows[last]["ego"]["yaw_rate"] = float("nan")
+        a = parse_state_rows(rows)
+        reasons = _stability_reasons(a, _valid_mask(a), last, enabled_cfg(), 0.0)
+        self.assertIn("non_finite_yaw_rate", reasons)
+
+    def test_item1_missing_yaw_rate_spinning_sample_detected(self):
+        # heading-derived yaw rate must still catch a real spin when yaw_rate is absent
+        from python.rl.sim_rewind import _stability_reasons, _valid_mask
+
+        rows = synth_spin_drive()
+        for r in rows:
+            r["ego"].pop("yaw_rate", None)
+        a = parse_state_rows(rows)
+        j = 240  # t = 24.0 s, inside the spin
+        reasons = _stability_reasons(a, _valid_mask(a), j, enabled_cfg(), 0.0)
+        self.assertIn("yaw_rate_unstable", reasons)
+
+    def test_item1_inf_neighbour_time_not_derived(self):
+        # inf neighbour time would give dt=inf -> derived yaw rate 0 (falsely stable)
+        from python.rl.sim_rewind import _stability_reasons, _valid_mask
+
+        rows = synth_spin_drive()
+        rows[210]["ego"]["yaw_rate"] = float("nan")
+        for nb in (209, 211):
+            a = parse_state_rows(rows)
+            a["sim_t"] = a["sim_t"].copy()
+            a["sim_t"][nb] = float("inf")
+            reasons = _stability_reasons(a, _valid_mask(a), 210, enabled_cfg(), 0.0)
+            self.assertIn("non_finite_yaw_rate", reasons, nb)
+
+    def test_item1_nonfinite_neighbour_time_not_derived(self):
+        from python.rl.sim_rewind import _stability_reasons, _valid_mask
+
+        rows = synth_spin_drive()
+        rows[210]["ego"]["yaw_rate"] = float("nan")
+        a = parse_state_rows(rows)
+        a["sim_t"] = a["sim_t"].copy()
+        a["sim_t"][211] = float("nan")
+        reasons = _stability_reasons(a, _valid_mask(a), 210, enabled_cfg(), 0.0)
+        self.assertIn("non_finite_yaw_rate", reasons)
+
+    # ---- item 2: bridged isolated NaN samples never leak into job / metrics / JSONL
+    def _check_nan_e2e(self, nan_at):
+        rows = synth_spin_drive(nan_at_s=nan_at)
+        res = orchestrate_sim_rewind(rewind_record(rows, 24.0), rows, config=enabled_cfg())
+        self.assertEqual(res.status, "ok", res.reason_codes)
+        ref = res.job_spec["reference_path"]
+        self.assertTrue(all(math.isfinite(x) for x in ref["t"] + ref["x"] + ref["y"]))
+        nan_idx = int(round(nan_at / 0.1))
+        self.assertEqual(len(ref["x"]), len(rows) - 1)
+        k = res.checkpoint["frame_index"]
+        a = parse_state_rows(rows)
+        expect_rpi = sum(1 for i in range(k) if all(math.isfinite(v) for v in (a["pos"][i, 0], a["pos"][i, 1])))
+        self.assertEqual(ref["rewind_path_index"], expect_rpi)
+        rp = ref["rewind_path_index"]
+        self.assertAlmostEqual(ref["x"][rp], res.checkpoint["pos"][0], places=9)
+        self.assertAlmostEqual(ref["t"][rp], res.checkpoint["t_rewind"], places=9)
+        m = res.record["metrics"]
+        for key in ("recorded_max_abs_yaw_rate_rps", "recorded_max_abs_lat_err_m", "recorded_max_abs_a_lat_mps2",
+                    "recorded_max_abs_a_lon_mps2", "recorded_max_heading_dev_rad"):
+            self.assertIsNotNone(m[key], key)
+            self.assertTrue(math.isfinite(m[key]), key)
+        self.assertTrue(_finite_tree(res.record))
+        self.assertTrue(_finite_tree(res.job_spec))
+        json.dumps(res.record, allow_nan=False)
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "o.jsonl"
+            atomic_write_jsonl(out, [res.record])
+            back = [json.loads(l) for l in out.read_text().splitlines() if l.strip()]
+            self.assertEqual(len(back), 1)
+        # recorded metrics must match the clean drive (bridged sample does not truncate the window)
+        clean = orchestrate_sim_rewind(rewind_record(synth_spin_drive(), 24.0), synth_spin_drive(), config=enabled_cfg())
+        self.assertEqual(clean.status, "ok")
+        self.assertAlmostEqual(m["recorded_max_abs_yaw_rate_rps"], clean.record["metrics"]["recorded_max_abs_yaw_rate_rps"], places=6)
+
+    def test_item2_nan_at_21_0_end_to_end(self):
+        self._check_nan_e2e(21.0)
+
+    def test_item2_nan_at_21_1_end_to_end(self):
+        self._check_nan_e2e(21.1)
+
+    def test_item2_nan_after_rewind_bridged_in_recorded_trace(self):
+        # NaN right after the rewind sample used to truncate rec_trace to 1 sample
+        rows0 = synth_spin_drive()
+        cp = compute_rewind_checkpoint(rewind_record(rows0, 24.0), rows0, enabled_cfg())
+        nan_t = (cp.frame_index + 1) * 0.1
+        self._check_nan_e2e(round(nan_t, 6))
+
+    def test_item2_metrics_none_when_unavailable_json_safe(self):
+        from python.rl.sim_rewind import _finite
+
+        self.assertIsNone(_finite(float("nan")))
+        self.assertIsNone(_finite(float("inf")))
+
+    def test_item2_nan_before_rewind_updates_rewind_path_index(self):
+        rows = synth_spin_drive(nan_at_s=10.0)
+        rec = rewind_record(rows, 24.0)
+        cp = compute_rewind_checkpoint(rec, rows, enabled_cfg())
+        self.assertTrue(cp.ok, cp.reason_codes)
+        self.assertGreater(cp.frame_index, 100)
+        job = build_job_spec(rec, cp, rows, enabled_cfg())
+        ref = job["reference_path"]
+        self.assertEqual(len(ref["x"]), len(rows) - 1)
+        self.assertEqual(ref["rewind_path_index"], cp.frame_index - 1)
+        rp = ref["rewind_path_index"]
+        self.assertAlmostEqual(ref["t"][rp], cp.t_rewind, places=9)
+        self.assertAlmostEqual(ref["x"][rp], cp.pos[0], places=9)
+        res = orchestrate_sim_rewind(rec, rows, config=enabled_cfg())
+        self.assertEqual(res.status, "ok", res.reason_codes)
+
+    def test_item2_nan_after_event_bridged_in_reference_path(self):
+        rows = synth_spin_drive(nan_at_s=25.0)  # isolated NaN after the event (24.0 s)
+        rec = rewind_record(rows, 24.0)
+        cp = compute_rewind_checkpoint(rec, rows, enabled_cfg())
+        job = build_job_spec(rec, cp, rows, enabled_cfg())
+        ref = job["reference_path"]
+        self.assertEqual(len(ref["x"]), len(rows) - 1)
+        self.assertAlmostEqual(ref["t"][-1], rows[-1]["ego"]["sim_t"], places=9)
+        self.assertTrue(all(math.isfinite(x) for x in ref["t"] + ref["x"] + ref["y"]))
+
+    def test_item2_unavailable_recorded_metrics_emit_none(self):
+        from python.rl import sim_rewind as sr
+
+        rows = synth_spin_drive()
+        orig_pm = sr.path_metrics
+
+        def recorded_unavailable(trace, *a, **k):
+            # teacher validation keeps real metrics; recorded-drive metrics unavailable
+            return orig_pm(trace, *a, **k) if isinstance(trace, dict) and "backend" in trace else {}
+
+        with mock.patch.object(sr, "path_metrics", recorded_unavailable):
+            res = orchestrate_sim_rewind(rewind_record(rows, 24.0), rows, config=enabled_cfg())
+        self.assertEqual(res.status, "ok", res.reason_codes)
+        for key, val in res.record["metrics"].items():
+            if key.startswith("recorded_"):
+                self.assertIsNone(val, key)
+        json.dumps(res.record, allow_nan=False)
+        with tempfile.TemporaryDirectory() as d:
+            atomic_write_jsonl(Path(d) / "o.jsonl", [res.record])
+
+    # ---- item 3: cfg.max_gap_s honoured
+    def test_item3_custom_max_gap_s_changes_gap_behavior(self):
+        rows = synth_spin_drive(dt=0.2)
+        rec = rewind_record(synth_spin_drive(), 24.0)
+        rec["frame_index"] = 120  # t = 24.0 s at dt=0.2
+        rec["t_event"] = rows[120]["ego"]["sim_t"]
+        self.assertTrue(compute_rewind_checkpoint(rec, rows, enabled_cfg()).ok)
+        cp = compute_rewind_checkpoint(rec, rows, enabled_cfg(max_gap_s=0.15))
+        self.assertFalse(cp.ok, cp.to_dict())
+        self.assertIn("insufficient_pre_rewind_context", cp.reason_codes)
+        res = orchestrate_sim_rewind(rec, rows, config=enabled_cfg(max_gap_s=0.15))
+        self.assertEqual(res.status, "rejected")
+
+    def test_item3_larger_max_gap_s_bridges_long_gap(self):
+        rows = synth_spin_drive()
+        # drop 1.2 s of samples (gap 1.3 s > default 1.0 s) early in the context
+        rows = rows[:50] + rows[63:]
+        rec = rewind_record(synth_spin_drive(), 24.0)
+        rec.pop("frame_index")
+        cp_def = compute_rewind_checkpoint(rec, rows, enabled_cfg())
+        cp_big = compute_rewind_checkpoint(rec, rows, enabled_cfg(max_gap_s=1.5))
+        self.assertFalse(cp_def.ok, cp_def.to_dict())
+        self.assertTrue(cp_big.ok, cp_big.reason_codes)
+
+    def test_item3_max_gap_s_bounds_reference_path(self):
+        base = synth_spin_drive()
+        rows = base[:300] + base[313:]  # 1.3 s hole after the event (> default 1.0 s)
+        rec = rewind_record(base, 24.0)
+        rec.pop("frame_index")
+        cp = compute_rewind_checkpoint(rec, rows, enabled_cfg())
+        self.assertTrue(cp.ok, cp.reason_codes)
+        ref_def = build_job_spec(rec, cp, rows, enabled_cfg())["reference_path"]
+        ref_big = build_job_spec(rec, cp, rows, enabled_cfg(max_gap_s=1.5))["reference_path"]
+        self.assertAlmostEqual(ref_def["t"][-1], base[299]["ego"]["sim_t"], places=9)
+        self.assertAlmostEqual(ref_big["t"][-1], base[-1]["ego"]["sim_t"], places=9)
+        self.assertEqual(len(ref_big["x"]), len(rows))
+
+    def test_item3_max_gap_s_reaches_plan_labels(self):
+        from python.rl import sim_rewind as sr
+
+        seen = {}
+        orig = sr.extract_plan_labels_from_arrays
+
+        def spy(**kw):
+            seen.setdefault("gaps", []).append(kw.get("max_gap_s"))
+            return orig(**kw)
+
+        rows = synth_spin_drive()
+        with mock.patch.object(sr, "extract_plan_labels_from_arrays", spy):
+            res = orchestrate_sim_rewind(rewind_record(rows, 24.0), rows, config=enabled_cfg(max_gap_s=0.7))
+        self.assertEqual(res.status, "ok", res.reason_codes)
+        self.assertTrue(seen.get("gaps"))
+        self.assertTrue(all(g == 0.7 for g in seen["gaps"]), seen)
+
+    # ---- item 4: rollout must start at checkpoint pose and heading
+    def _job(self):
+        rows = synth_spin_drive()
+        cfg = enabled_cfg()
+        rec = rewind_record(rows, 24.0)
+        cp = compute_rewind_checkpoint(rec, rows, cfg)
+        job = build_job_spec(rec, cp, rows, cfg)
+        return rows, cfg, job, StubSimRewindBackend().run(job, rows)
+
+    def test_item4_clean_start_passes(self):
+        rows, cfg, job, tr = self._job()
+        v = validate_teacher_rollout(tr, job, rows, cfg)
+        self.assertTrue(v.ok, v.violations)
+
+    def test_item4_drifted_start_pos_rejected(self):
+        rows, cfg, job, tr = self._job()
+        tr = copy.deepcopy(tr)
+        tr["pos"] = [[p[0] + 1.5, p[1]] for p in tr["pos"]]
+        v = validate_teacher_rollout(tr, job, rows, cfg)
+        self.assertFalse(v.ok)
+        self.assertIn("rollout_start_pose_mismatch", v.violations)
+        tr2 = copy.deepcopy(tr)
+        tr2["pos"][0] = [job["checkpoint"]["pos"][0], job["checkpoint"]["pos"][1] + 0.2]
+        v2 = validate_teacher_rollout(tr2, job, rows, cfg)
+        self.assertIn("rollout_start_pose_mismatch", v2.violations)
+
+    def test_item4_drifted_start_yaw_rejected(self):
+        rows, cfg, job, tr = self._job()
+        tr = copy.deepcopy(tr)
+        tr["yaw"] = [float(wrap_yaw(y + 0.3)) for y in tr["yaw"]]
+        v = validate_teacher_rollout(tr, job, rows, cfg)
+        self.assertFalse(v.ok)
+        self.assertIn("rollout_start_yaw_mismatch", v.violations)
+        tr2 = copy.deepcopy(tr)
+        tr2["yaw"][0] = float(wrap_yaw(job["checkpoint"]["yaw_rad"] + 0.05))
+        self.assertIn("rollout_start_yaw_mismatch", validate_teacher_rollout(tr2, job, rows, cfg).violations)
+
+    def test_item4_yaw_wraparound_equivalent_heading_ok(self):
+        rows, cfg, job, tr = self._job()
+        tr = copy.deepcopy(tr)
+        tr["yaw"][0] = float(job["checkpoint"]["yaw_rad"] + 2.0 * math.pi)
+        v = validate_teacher_rollout(tr, job, rows, cfg)
+        self.assertNotIn("rollout_start_yaw_mismatch", v.violations)
+
+    def test_item4_missing_checkpoint_rejected(self):
+        rows, cfg, job, tr = self._job()
+        job2 = copy.deepcopy(job)
+        job2["checkpoint"] = dict(job2["checkpoint"])
+        job2["checkpoint"].pop("yaw_rad")
+        self.assertIn("rollout_start_yaw_mismatch", validate_teacher_rollout(tr, job2, rows, cfg).violations)
+
+    # ---- item 5: no RuntimeWarning on non-finite traces
+    def test_item5_inf_nan_trace_no_runtime_warning(self):
+        import warnings
+
+        rows, cfg, job, tr = self._job()
+        for key, idx, val in (("speed", 9, float("inf")), ("speed", 9, float("nan")), ("speed", 0, float("inf")),
+                              ("yaw", 5, float("inf")), ("yaw", 5, float("nan")), ("pos", 3, float("inf"))):
+            t2 = copy.deepcopy(tr)
+            if key == "pos":
+                t2["pos"][idx] = [val, t2["pos"][idx][1]]
+            else:
+                t2[key][idx] = val
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                v = validate_teacher_rollout(t2, job, rows, cfg)
+            self.assertEqual([str(x.message) for x in w if issubclass(x.category, RuntimeWarning)], [], (key, idx, val))
+            self.assertFalse(v.ok)
+            self.assertIn("non_finite_trace", v.violations)
+
+    # ---- item 6: stub still deterministic / unchanged after dead-ternary removal
+    def test_item6_stub_accel_command_unchanged(self):
+        rows, cfg, job, tr = self._job()
+        tr2 = StubSimRewindBackend().run(job, rows)
+        self.assertEqual(tr["speed"], tr2["speed"])
+        self.assertTrue(validate_teacher_rollout(tr, job, rows, cfg).ok)
 
 
 def main() -> int:

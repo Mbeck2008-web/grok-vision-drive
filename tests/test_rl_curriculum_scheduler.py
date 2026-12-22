@@ -502,3 +502,152 @@ def test_r2_kill_all_mutants_and_edge_hardening() -> None:
     assert normalize_scenario_name("sharp_curve") == "curve_speed"
     assert normalize_scenario_name("lead_hard_brake") == "stopped_car"
     assert normalize_scenario_name("cut_in") == "cut_in"
+
+
+def test_r3_negative_float_str_and_overflow_counts() -> None:
+    """Kills M09/N02 (negative float & str frame_count/label_counts) and N04 (Fraction OverflowError)."""
+    from fractions import Fraction
+
+    # Negative float and str frame_count must clamp to 0 (not negative -> pass)
+    for bad_frames in (-5.0, "-5", "-5.5"):
+        g = grade_session(
+            SessionRecord(
+                session_id="neg_f",
+                scenario="lane_keep",
+                frame_count=bad_frames,  # type: ignore[arg-type]
+                label_counts={"lane_drift_left": 3},
+            )
+        )
+        assert g.frame_count == 0
+        assert g.status == "fail"
+
+    # Negative float and str label counts must clamp to 0
+    g2 = grade_session(
+        SessionRecord(
+            session_id="neg_l",
+            scenario="lane_keep",
+            frame_count=100,
+            label_counts={"lane_drift_left": -3.5, "lane_drift_right": "-4"},  # type: ignore[dict-item]
+        )
+    )
+    assert g2.total_mistakes == 0
+    assert g2.score == 100.0
+
+    # N04: Fraction(10**400) triggers OverflowError in float() -> cleaned to 0 without raising
+    g3 = grade_session(
+        SessionRecord(
+            session_id="frac_huge",
+            scenario="lane_keep",
+            frame_count=100,
+            label_counts={"lane_drift_left": Fraction(10**400)},  # type: ignore[dict-item]
+        )
+    )
+    assert g3.total_mistakes == 0
+
+
+def test_r3_finite_nonneg_caps_and_strict_json_under_extreme_scales() -> None:
+    """Kills N05, N06, N08, N09, N10 and Nit 5 (evaluate_graduation crit/bad rate capping)."""
+    # N05, N08, N09, Nit 5: rate_scale_frames=1e308 caps grade, window, and graduation rates at 1e12
+    cfg_rate = SchedulerConfig(rate_scale_frames=1e308)
+    sched_rate = CurriculumScheduler(current_tier="seed_bc", config=cfg_rate)
+    g = sched_rate.ingest(
+        SessionRecord(
+            session_id="r_huge",
+            scenario="lane_keep",
+            frame_count=1,
+            label_counts={"lane_drift_left": 1, "collision_front": 10**9},
+        )
+    )
+    assert g.category_rates_per_1k['lateral'] == pytest.approx(1e12)
+    assert g.severity_rates_per_1k["critical"] == pytest.approx(1e12)
+    cat_rates = sched_rate.category_failure_rates()
+    assert cat_rates['lateral'] == pytest.approx(1e12)
+    grad = sched_rate.evaluate_graduation()
+    assert grad.critical_rate_per_1k == pytest.approx(1e12)
+    assert grad.bad_rate_per_1k == pytest.approx(0.0)
+    plan_json = json.dumps(sched_rate.build_plan().to_dict(), allow_nan=False)
+    assert "Infinity" not in plan_json and "NaN" not in plan_json
+
+    # N06, N10: severity_weights=1e308 caps penalty at 1e12, score=0, finite priorities/probabilities
+    cfg_w = SchedulerConfig(
+        severity_weights={"non_ideal": 1e308, "bad": 1e308, "critical": 1e308}
+    )
+    sched_w = CurriculumScheduler(current_tier="seed_bc", config=cfg_w)
+    gw = sched_w.ingest(
+        SessionRecord(
+            session_id="w_huge",
+            scenario="lane_keep",
+            frame_count=1,
+            label_counts={"lane_drift_left": 5},
+        )
+    )
+    assert gw.weighted_penalty_per_1k == pytest.approx(1e12)
+    assert gw.score == 0.0
+    plan_w = sched_w.build_plan()
+    assert all(math.isfinite(s.raw_priority) and math.isfinite(s.probability) for s in plan_w.rankings)
+    assert sum(s.probability for s in plan_w.rankings) == pytest.approx(1.0)
+    json.dumps(plan_w.to_dict(), allow_nan=False)
+
+
+def test_r3_config_validation_nan_non_mapping_bool_and_huge_int() -> None:
+    """Kills N17, N18, N20, N22 and Nit 4 (huge-int config raises ValueError, not OverflowError)."""
+    with pytest.raises(ValueError):
+        SchedulerConfig(pass_score_min=float("nan"))  # N17
+    with pytest.raises(ValueError):
+        SchedulerConfig(warn_score_min=float("nan"))  # N18
+    with pytest.raises(ValueError):
+        SchedulerConfig(severity_weights=[1.0, 3.0, 8.0])  # type: ignore[arg-type]  # N20
+    with pytest.raises(ValueError):
+        SchedulerConfig(severity_weights={"non_ideal": True, "bad": 3.0, "critical": 8.0})  # type: ignore[dict-item]  # N22
+    # Nit 4: 10**400 in float config fields must raise ValueError (never OverflowError)
+    with pytest.raises(ValueError):
+        SchedulerConfig(severity_weights={"non_ideal": 10**400, "bad": 3.0, "critical": 8.0})
+    with pytest.raises(ValueError):
+        SchedulerConfig(demotion_critical_rate_per_1k=10**400)
+    with pytest.raises(ValueError):
+        SchedulerConfig(pass_score_min=10**400)
+    with pytest.raises(ValueError):
+        SchedulerConfig(warn_score_min=10**400)
+
+
+def test_r3_scenario_aliases_all_entries_and_ingest_normalization() -> None:
+    """Kills N27, N28 and Minor 3: all 6 PR #390 aliases normalize automatically on ingest."""
+    expected_map = {
+        "lane_merge": "merge",
+        "sharp_curve": "curve_speed",
+        "stalled_obstacle": "stopped_car",
+        "occlusion_reveal": "intersection_turn",
+        "lead_hard_brake": "stopped_car",
+        "cut_in": "cut_in",
+    }
+    from python.rl.curriculum_scheduler import normalize_scenario_name
+
+    for raw, canon in expected_map.items():
+        assert normalize_scenario_name(raw) == canon
+    for canon in SCENARIOS:
+        assert normalize_scenario_name(canon) == canon
+
+    # Ingesting raw PR #390 scenario names covers all 5 canonical scenarios!
+    sched = CurriculumScheduler(current_tier="seed_bc")
+    for idx, raw in enumerate(("lane_merge", "sharp_curve", "stalled_obstacle", "occlusion_reveal", "cut_in")):
+        sched.ingest(SessionRecord(session_id=f"s{idx}", scenario=raw, frame_count=1000, label_counts={}))
+    grad = sched.evaluate_graduation()
+    assert grad.scenarios_covered == 5
+
+
+def test_r3_coarse_only_window_cannot_promote() -> None:
+    """Nit 6: coarse/unknown-only sessions are capped below pass_score_min and cannot promote."""
+    sched = CurriculumScheduler(current_tier="seed_bc")
+    for idx in range(6):
+        g = sched.ingest(
+            SessionRecord(
+                session_id=f"coarse_{idx}",
+                scenario=SCENARIOS[idx % len(SCENARIOS)],
+                frame_count=1000,
+                label_counts={"lane_drift": 3},
+            )
+        )
+        assert g.status == "warn"
+        assert g.score < sched.config.pass_score_min
+    grad = sched.evaluate_graduation()
+    assert grad.action != "promote"

@@ -206,32 +206,52 @@ class SchedulerConfig:
     strict_labels: bool = False
 
     def __post_init__(self) -> None:
-        if not math.isfinite(self.rate_scale_frames) or self.rate_scale_frames <= 0.0:
+        def _finite_float(val: Any, name: str) -> float:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"{name} must be finite numeric, got {val!r}")
+            try:
+                f = float(val)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite numeric, got {val!r}") from exc
+            if not math.isfinite(f):
+                raise ValueError(f"{name} must be finite numeric, got {val!r}")
+            return f
+
+        rsf = _finite_float(self.rate_scale_frames, "rate_scale_frames")
+        if rsf <= 0.0:
             raise ValueError(f"rate_scale_frames must be positive finite, got {self.rate_scale_frames!r}")
-        if not math.isfinite(self.score_decay_scale) or self.score_decay_scale <= 0.0:
+        sds = _finite_float(self.score_decay_scale, "score_decay_scale")
+        if sds <= 0.0:
             raise ValueError(f"score_decay_scale must be positive finite, got {self.score_decay_scale!r}")
         if isinstance(self.window_sessions, bool) or not isinstance(self.window_sessions, int) or self.window_sessions < 1:
             raise ValueError(f"window_sessions must be an int >= 1, got {self.window_sessions!r}")
-        if not math.isfinite(self.recency_decay) or not (0.0 < self.recency_decay <= 1.0):
+        rd = _finite_float(self.recency_decay, "recency_decay")
+        if not (0.0 < rd <= 1.0):
             raise ValueError(f"recency_decay must be in (0, 1], got {self.recency_decay!r}")
         max_floor = 1.0 / len(SCENARIOS)
-        if not math.isfinite(self.exploration_floor) or not (0.0 <= self.exploration_floor <= max_floor):
+        ef = _finite_float(self.exploration_floor, "exploration_floor")
+        if not (0.0 <= ef <= max_floor):
             raise ValueError(
                 f"exploration_floor must be in [0, {max_floor:.6f}], got {self.exploration_floor!r}"
             )
-        if not math.isfinite(self.unseen_scenario_bonus) or self.unseen_scenario_bonus < 0.0:
+        usb = _finite_float(self.unseen_scenario_bonus, "unseen_scenario_bonus")
+        if usb < 0.0:
             raise ValueError(f"unseen_scenario_bonus must be >= 0, got {self.unseen_scenario_bonus!r}")
-        if not math.isfinite(self.direct_scenario_weight) or self.direct_scenario_weight < 0.0:
+        dsw = _finite_float(self.direct_scenario_weight, "direct_scenario_weight")
+        if dsw < 0.0:
             raise ValueError(f"direct_scenario_weight must be >= 0, got {self.direct_scenario_weight!r}")
-        if not math.isfinite(self.demotion_critical_rate_per_1k) or self.demotion_critical_rate_per_1k < 0.0:
+        dcr = _finite_float(self.demotion_critical_rate_per_1k, "demotion_critical_rate_per_1k")
+        if dcr < 0.0:
             raise ValueError(
                 f"demotion_critical_rate_per_1k must be finite >= 0, got {self.demotion_critical_rate_per_1k!r}"
             )
-        if not math.isfinite(self.pass_score_min) or not (0.0 <= self.pass_score_min <= 100.0):
+        psm = _finite_float(self.pass_score_min, "pass_score_min")
+        if not (0.0 <= psm <= 100.0):
             raise ValueError(f"pass_score_min must be in [0, 100], got {self.pass_score_min!r}")
-        if not math.isfinite(self.warn_score_min) or not (0.0 <= self.warn_score_min <= 100.0):
+        wsm = _finite_float(self.warn_score_min, "warn_score_min")
+        if not (0.0 <= wsm <= 100.0):
             raise ValueError(f"warn_score_min must be in [0, 100], got {self.warn_score_min!r}")
-        if self.warn_score_min > self.pass_score_min:
+        if wsm > psm:
             raise ValueError(
                 f"warn_score_min ({self.warn_score_min}) must be <= pass_score_min ({self.pass_score_min})"
             )
@@ -239,7 +259,8 @@ class SchedulerConfig:
             raise ValueError(f"severity_weights must be a Mapping, got {type(self.severity_weights).__name__}")
         for sev_key in ("non_ideal", "bad", "critical"):
             w = self.severity_weights.get(sev_key)
-            if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(float(w)) or float(w) < 0.0:
+            wf = _finite_float(w, f"severity_weights[{sev_key!r}]")
+            if wf < 0.0:
                 raise ValueError(f"severity_weights[{sev_key!r}] must be finite >= 0, got {w!r}")
 
 
@@ -303,6 +324,10 @@ class SessionRecord:
     label_counts: Mapping[str, int]
     distance_km: float | None = None
     tier: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.scenario, str) and self.scenario:
+            object.__setattr__(self, "scenario", normalize_scenario_name(self.scenario))
 
 
 def session_from_classification_dict(
@@ -418,6 +443,8 @@ def grade_session(
     else:
         raw_score = 100.0 * math.exp(-weighted_penalty / config.score_decay_scale)
         score = max(0.0, min(100.0, raw_score))
+        if unknown_count > 0 and total_mistakes == 0:
+            score = min(score, config.warn_score_min)
 
     if sev_counts["critical"] > 0:
         worst_sev = "critical"
@@ -720,12 +747,12 @@ class CurriculumScheduler:
 
         weighted_frames = sum(w * g.frame_count for w, g in zip(weights, grds))
         if weighted_frames > 0.0:
-            crit_rate = (
+            crit_rate = _finite_nonneg(
                 sum(w * g.severity_counts["critical"] for w, g in zip(weights, grds))
                 / weighted_frames
                 * self._config.rate_scale_frames
             )
-            bad_rate = (
+            bad_rate = _finite_nonneg(
                 sum(w * g.severity_counts["bad"] for w, g in zip(weights, grds))
                 / weighted_frames
                 * self._config.rate_scale_frames

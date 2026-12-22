@@ -68,12 +68,19 @@ _GRADE_OVERPASS_MIN = 0.04
 def _is_finite_number(val: Any) -> bool:
     if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
         return False
-    return math.isfinite(float(val))
+    try:
+        return math.isfinite(float(val))
+    except (OverflowError, ValueError, TypeError):
+        # e.g. a 400-digit JSON integer literal: too large for a float -> invalid value.
+        return False
 
 
 def _safe_float(val: Any) -> float | None:
     if _is_finite_number(val):
-        return float(val)
+        try:
+            return float(val)
+        except (OverflowError, ValueError, TypeError):
+            return None
     return None
 
 
@@ -99,6 +106,7 @@ def _clamp01(x: float) -> float:
 
 
 _MAX_FINITE = sys.float_info.max
+_MAX_TRAFFIC_PLACED = 1_000_000_000
 
 
 def _finite_or(x: float, fallback: float = 0.0) -> float:
@@ -330,7 +338,7 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
         return {}
     try:
         obj = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
-    except (OSError, json.JSONDecodeError, ValueError):
+    except (OSError, json.JSONDecodeError, ValueError, RecursionError):
         return {}
     return obj if isinstance(obj, dict) else {}
 
@@ -633,8 +641,9 @@ def score_clip_dir(
     duration_s = tag_dur or collect_dur or 0.0
     tag_traffic_placed = 0
     tp_raw = tags.get("traffic_placed")
-    if isinstance(tp_raw, (int, np.integer)) and not isinstance(tp_raw, bool) and int(tp_raw) > 0:
-        tag_traffic_placed = int(tp_raw)
+    if isinstance(tp_raw, (int, np.integer)) and not isinstance(tp_raw, bool) and tp_raw > 0:
+        # Huge integer literals are clamped so later float conversions cannot overflow.
+        tag_traffic_placed = min(int(tp_raw), _MAX_TRAFFIC_PLACED)
 
     explicit_to_signals: list[str] = []
     for kw in _extract_keywords(cid):
@@ -666,7 +675,7 @@ def score_clip_dir(
                         continue
                     try:
                         row = json.loads(line)
-                    except (json.JSONDecodeError, ValueError):
+                    except (json.JSONDecodeError, ValueError, RecursionError):
                         malformed_rows += 1
                         continue
                     if not isinstance(row, dict):
@@ -1258,8 +1267,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             out = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
         else:
             out = format_plan_text(plan)
-    except (ValueError, OverflowError) as exc:
-        parser.error(_cp1252_safe(str(exc)))
+    except (ValueError, OverflowError, RecursionError) as exc:
+        parser.error(_cp1252_safe(f"{type(exc).__name__}: {exc}"))
     print(_cp1252_safe(out))
     return 0
 

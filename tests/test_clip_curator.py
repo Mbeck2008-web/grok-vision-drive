@@ -874,6 +874,124 @@ def test_r2_mutants_tunnel_grade_empty_discovery_override_diversity() -> None:
         # second identical clip adds strictly less diversity than the first clip did
         assert gain_same_bucket < obj([a]) - obj([])
 
+
+# ---------------------------------------------------------------------------
+# R3 regression tests (Skeptic 2 R2 verdict: 2 code Minors, 4 surviving mutants)
+# ---------------------------------------------------------------------------
+
+_R3_BIG = "1" + "0" * 400
+_R3_DEEP = "[" * 100000 + "]" * 100000
+
+
+def _r3_write_clip(root: Path, state: str | None = None, tags: str | None = None, collect: str | None = None) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "cameras.json").write_text("{}", encoding="utf-8")
+    for cam in CANONICAL_8_CAMS:
+        d = root / "raw" / cam
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "000000.png").write_bytes(b"PNG")
+    if state is not None:
+        (root / "state.jsonl").write_text(state, encoding="utf-8")
+    if tags is not None:
+        (root / "clip_tags.json").write_text(tags, encoding="utf-8")
+    if collect is not None:
+        (root / "collect.json").write_text(collect, encoding="utf-8")
+    return root
+
+
+def test_r3_huge_json_integers_are_skipped_not_crashing() -> None:
+    big = _R3_BIG
+    cases = {
+        "speed": dict(state='{"ego":{"speed_mps": ' + big + '}}\n'),
+        "pos": dict(state='{"ego":{"speed_mps": 3, "pos": [' + big + ', 0, 0]}}\n'),
+        "yaw": dict(state='{"ego":{"yaw_rate": ' + big + '}}\n'),
+        "simt": dict(state='{"ego":{"sim_t": ' + big + '}}\n{"ego":{"sim_t": 1}}\n'),
+        "traffic_speed": dict(state='{"ego":{"speed_mps":3,"pos":[0,0,0]},"traffic":[{"speed_mps": ' + big + '}]}\n'),
+        "traffic_vel": dict(state='{"ego":{"speed_mps":3,"pos":[0,0,0]},"traffic":[{"vel": [' + big + ', 0, 0]}]}\n'),
+        "steer": dict(state='{"ego":{"speed_mps":3},"wheel":{"steer_angle_deg": ' + big + '}}\n'),
+        "tags_duration": dict(state='{"ego":{"speed_mps":3}}\n', tags='{"duration_s": ' + big + '}'),
+        "collect_done": dict(state='{"ego":{"speed_mps":3}}\n', collect='{"done_s": ' + big + '}'),
+        "traffic_placed": dict(state='{"ego":{"speed_mps":3}}\n', tags='{"traffic_placed": ' + big + '}'),
+        "neg_traffic_placed": dict(state='{"ego":{"speed_mps":3}}\n', tags='{"traffic_placed": -' + big + '}'),
+    }
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for name, kw in cases.items():
+            c = _r3_write_clip(tmp / name, **kw)
+            s = score_clip_dir(c)  # must not raise OverflowError
+            _assert_strict_json_finite(s.to_dict())
+            assert s.duration_s >= 0.0, name
+            proc = _cli([str(c), "--format", "json"])
+            assert proc.returncode == 0, (name, proc.stderr)
+            json.dumps(json.loads(proc.stdout.decode("utf-8")), allow_nan=False)
+        # huge traffic_placed is clamped, still treated as "traffic placed"
+        s = score_clip_dir(tmp / "traffic_placed")
+        assert s.max_traffic_count > 0
+        assert score_clip_dir(tmp / "neg_traffic_placed").max_traffic_count == 0
+        # huge speed literal is ignored as a speed sample (only the valid row counts)
+        c = _r3_write_clip(tmp / "mixed", state='{"ego":{"speed_mps": ' + big + '}}\n{"ego":{"speed_mps": 7.0}}\n')
+        s = score_clip_dir(c)
+        assert s.speed_max_mps == 7.0 and s.speed_min_mps == 7.0
+
+
+def test_r3_deeply_nested_json_is_malformed_not_recursion_error() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        c1 = _r3_write_clip(tmp / "deep_state", state='{"ego":' + _R3_DEEP + '}\n{"ego":{"speed_mps": 5.0}}\n')
+        s1 = score_clip_dir(c1)
+        assert s1.malformed_rows == 1 and s1.frame_rows == 1
+        c2 = _r3_write_clip(tmp / "deep_tags", state='{"ego":{"speed_mps": 5.0}}\n', tags='{"a":' + _R3_DEEP + '}')
+        s2 = score_clip_dir(c2)
+        assert s2.valid is True and s2.map_name == "unknown"
+        c3 = _r3_write_clip(tmp / "deep_collect", state='{"ego":{"speed_mps": 5.0}}\n', collect='{"a":' + _R3_DEEP + '}')
+        assert score_clip_dir(c3).valid is True
+        for c in (c1, c2, c3):
+            for fmt in ("json", "text"):
+                proc = _cli([str(c), "--format", fmt])
+                assert proc.returncode == 0, (c.name, fmt, proc.stderr[-300:])
+                assert b"Traceback" not in proc.stderr
+
+
+def test_r3_mutants_grade_cap_dedup_content_collect_duration_dist_none() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # R2_05: accumulated |dz| cap keeps max_abs_grade at ~2.996e307 (uncapped overflows to ~1.8e308)
+        rows = [{"ego": {"speed_mps": 10.0, "pos": [0.0, float(i * 2), (1e308 if i % 2 else 0.0)]}} for i in range(6)]
+        c = _r3_write_clip(tmp / "grade", state="".join(json.dumps(r) + "\n" for r in rows))
+        s = score_clip_dir(c)
+        assert math.isfinite(s.max_abs_grade)
+        assert abs(s.max_abs_grade - 2.9961552247705263e307) <= 1e293, s.max_abs_grade
+        assert s.max_abs_grade < 1e308
+
+        # R2_12: same clip_id AND same path, different content -> order independent
+        base = score_clip_dir(_r3_write_clip(tmp / "dd", state='{"ego":{"speed_mps": 10.0, "pos": [0, 0, 0]}}\n'))
+        a = dataclasses.replace(base, clip_id="x", path="/same", quality_score=0.2)
+        b = dataclasses.replace(base, clip_id="x", path="/same", quality_score=0.9)
+        p1 = plan_box_cache_rotation([a, b], budget_gb=1.0)
+        p2 = plan_box_cache_rotation([b, a], budget_gb=1.0)
+        assert p1.to_json() == p2.to_json()
+        q1 = [e.quality_score for e in (*p1.keep_on_box, *p1.sync_to_box)]
+        q2 = [e.quality_score for e in (*p2.keep_on_box, *p2.sync_to_box)]
+        assert q1 == q2
+
+        # R2_23: negative collect.json done_s ignored
+        c = _r3_write_clip(tmp / "cd", state='{"ego":{"speed_mps": 1.0}}\n', collect='{"done_s": -7.0}')
+        assert score_clip_dir(c).duration_s == 0.0
+        c = _r3_write_clip(
+            tmp / "cd2",
+            state='{"t": 0.0, "ego":{"speed_mps": 1.0}}\n{"t": 3.0, "ego":{"speed_mps": 1.0}}\n',
+            collect='{"done_s": -7.0}',
+        )
+        assert score_clip_dir(c).duration_s == 3.0
+        c = _r3_write_clip(tmp / "cd3", state='{"ego":{"speed_mps": 1.0}}\n', collect='{"done_s": 7.0}')
+        assert score_clip_dir(c).duration_s == 7.0
+
+        # R2_26: ego x=-1e308, stopped car x=+1e308 -> distance unknown/huge, NOT nearby stopped
+        row = {"ego": {"speed_mps": 10.0, "pos": [-1e308, 0, 0]}, "traffic": [{"pos": [1e308, 0, 0], "speed_mps": 0.0}]}
+        c = _r3_write_clip(tmp / "do", state=json.dumps(row) + "\n")
+        s = score_clip_dir(c)
+        assert s.stopped_car_present is False and s.stopped_car_frames == 0
+
 def main() -> int:
     tests = [
         test_cam_completeness_and_layout,
@@ -895,6 +1013,9 @@ def main() -> int:
         test_r2_cli_missing_root_exits_2,
         test_r2_mutants_disk_speed_turn_traffic,
         test_r2_mutants_tunnel_grade_empty_discovery_override_diversity,
+        test_r3_huge_json_integers_are_skipped_not_crashing,
+        test_r3_deeply_nested_json_is_malformed_not_recursion_error,
+        test_r3_mutants_grade_cap_dedup_content_collect_duration_dist_none,
     ]
     for fn in tests:
         fn()

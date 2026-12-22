@@ -47,12 +47,16 @@ import numpy as np
 
 def percentile(values: Iterable[float], p: float) -> float:
     """Linear percentile in ``[0, 1]``. Empty input is 0."""
-    data = sorted(float(v) for v in values)
+    p = float(p)  # a bad p raises even for empty / 1-item input, as before
+    try:
+        data = sorted(float(v) for v in values)
+    except OverflowError:  # int too large for float: same contract as a bad sample (raise)
+        raise ValueError("percentile sample too large for float") from None
     if not data:
         return 0.0
     if len(data) == 1:
         return data[0]
-    frac = min(1.0, max(0.0, float(p)))
+    frac = min(1.0, max(0.0, p))
     k = (len(data) - 1) * frac
     lo = int(math.floor(k))
     hi = int(math.ceil(k))
@@ -92,7 +96,7 @@ def bundle_frame_age_s(bundle: Any, now: float | None = None) -> float:
     raw = getattr(bundle, "captured_at", None)
     try:
         captured = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return math.inf
     if not math.isfinite(captured) or captured <= 0.0:
         return math.inf
@@ -101,7 +105,7 @@ def bundle_frame_age_s(bundle: Any, now: float | None = None) -> float:
     else:
         try:
             clock = float(now)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return math.inf
     if not math.isfinite(clock):
         return math.inf
@@ -209,7 +213,7 @@ def process_rss_mb() -> float:
 def _unique_n(payload: Any) -> int:
     try:
         return int(getattr(payload, "unique_gpu_n", 0) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: inf / NaN count
         return 0
 
 

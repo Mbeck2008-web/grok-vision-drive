@@ -111,6 +111,12 @@ def batch_tensors(smoother: RVSmoother, pairs: list[dict]):
         geo = smoother.pad(torch.cat([smoother.geo_tensor(p.get("depth"), p.get("bev"), p["rv"].shape[:2])
                                       for p in pairs]))[0]
     x_init = smoother.pad(x_init)[0]
+    dev = next(smoother.backbone.parameters()).device
+    if dev.type != "cpu":
+        x_init, x_tgt, tri, mask = (t.to(dev) for t in (x_init, smoother.pad(x_tgt)[0], smoother.pad(tri)[0], mask))
+        geo = None if geo is None else geo.to(dev)
+        ph, pw = x_init.shape[-2] - mask.shape[-2], x_init.shape[-1] - mask.shape[-1]
+        return x_init, x_tgt, tri, F.pad(mask, (0, pw, 0, ph)), geo
     ph, pw = x_init.shape[-2] - mask.shape[-2], x_init.shape[-1] - mask.shape[-1]
     return x_init, smoother.pad(x_tgt)[0], smoother.pad(tri)[0], F.pad(mask, (0, pw, 0, ph)), geo
 
@@ -179,8 +185,8 @@ def finetune_loss(smoother: RVSmoother, pairs: list[dict], g: torch.Generator, t
         z_init, z_tgt = bb.encode(x_init), bb.encode(x_tgt)
         cond = smoother.condition(z_init, tri, x_init, geo)
     idx = torch.randint(0, len(ts), (z_init.shape[0],), generator=g)
-    t = torch.tensor(ts, dtype=torch.long)[idx]
-    eps = torch.randn(z_init.shape, generator=g)
+    t = torch.tensor(ts, dtype=torch.long)[idx].to(z_init.device)
+    eps = torch.randn(z_init.shape, generator=g).to(z_init.device)
     x0 = smoother.denoise_x0(smoother.noised(z_init, t, eps), t, cond)
     with torch.no_grad():
         finetune_loss.last_breakdown = loss_breakdown(smoother, pairs, x0, z_tgt)   # report-only, read by train()
@@ -234,12 +240,17 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
           pairs: str | None = None, manifest: str | None = None, manifest_sha: str = DEFAULT_SPLIT_SHA,
           weights_root=None, minutes: float | None = None, log_every: int = 1, fixed_batch: bool = False,
           resume: str | Path | None = None, save_every: int = 0,
-          smoother: RVSmoother | None = None, synth_holes: bool = True) -> dict:
+          smoother: RVSmoother | None = None, synth_holes: bool = True,
+          cond_dir: str | Path | None = None, device: str = "cpu",
+          progress: "callable | None" = None) -> dict:
     """Run the LoRA fine-tune for steps optimizer steps (total, absolute when resuming); returns a summary.
 
     Each optimizer step averages the gradient of accum micro-batches of batch crops. fixed_batch (overfit
     probe): the first micro-batch and its noise are reused for every micro-batch of every step.
     resume: a .safetensors checkpoint written by an earlier run with the same config (its sidecar is checked).
+    cond_dir: optional #370 conditioning export root (depth + bev joined onto each real pair by file name).
+    device: "cpu" (default, unchanged) or "cuda" (GTX 1080 Ti; FP32). progress: optional callback(dict) after
+    every optimizer step with a JSON-serializable {step, steps, loss, elapsed_s}.
     """
     out_dir = check_out_dir(out) if out is not None else None
     if not CROP_MIN <= crop <= CROP_MAX:
@@ -248,7 +259,13 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
         raise ValueError("batch and accum must be >= 1")
     if pairs and not (manifest and manifest_sha):
         raise ValueError("real pairs need --manifest and --manifest-sha (frozen split by clip)")
+    if device not in ("cpu", "cuda"):
+        raise ValueError(f"device must be 'cpu' or 'cuda', got {device!r}")
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("device='cuda' requested but CUDA is not available")
     sm = smoother or build(backbone, weights_root=weights_root, rank=rank, seed=seed, lora_conv_in=lora_conv_in)
+    if device == "cuda":
+        sm.backbone.to("cuda")
     root = sm.backbone
     rank, lora_conv_in = _adapter_config(root)
     lora = lora_parameters(root)
@@ -257,12 +274,13 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
         raise RuntimeError("LoRA setup broken: base weights must be frozen and LoRA present")
     stream = None
     if pairs:
-        stream = PairStream(pairs, load_split_manifest(manifest, manifest_sha), "train")
+        stream = PairStream(pairs, load_split_manifest(manifest, manifest_sha), "train", cond_dir=cond_dir)
         if not len(stream):
             raise ValueError("no train-split pairs")
     config = {"backbone": backbone, "rank": rank, "lora_conv_in": lora_conv_in, "seed": seed, "crop": crop,
               "batch": batch, "accum": accum, "lr": lr, "manifest_sha": manifest_sha if pairs else None,
               "n_shards": len(stream) if stream is not None else None, "fixed_batch": fixed_batch,
+              **({"cond": "cache"} if cond_dir is not None else {}), **({"device": device} if device != "cpu" else {}),
               "geo_channels": sm.n_geo}
     opt = torch.optim.AdamW(lora, lr=lr, weight_decay=0.0)
     start = 0
@@ -348,6 +366,9 @@ def train(*, backbone: str = "tiny", steps: int = 10, batch: int = 1, accum: int
         if log_every and (step % log_every == 0):
             print(json.dumps({"step": step, "loss": round(total, 6), "s": round(time.perf_counter() - t_start, 2),
                               "rss_mb": peak_rss_mb()}), flush=True)
+        if progress is not None:
+            progress({"step": step + 1, "steps": steps, "loss": float(total),
+                      "elapsed_s": round(time.perf_counter() - t_start, 3)})
         if out_dir is not None and save_every and (step + 1) % save_every == 0 and step + 1 < steps:
             save(step + 1)
     sm.eval()

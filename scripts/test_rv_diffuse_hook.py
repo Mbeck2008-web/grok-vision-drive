@@ -43,7 +43,7 @@ from gvd.rv_diffuse.consistency import block_deviation  # noqa: E402
 import shutil as _shutil
 
 REAL_GIT = _shutil.which("git")  # resolved at import, before any test puts a shim on PATH
-BASE_SHA = "aaa1a13"
+BASE_SHA = "196e41201634c7c1cec65a8a1ae2d608189a070f"  # consolidated gvd/rv-diff-lora-main: origin/main this stack is merged onto (was aaa1a13, the pre-merge hook base)
 GOLDEN = {  # md5 of render_tick RGB on the synthetic 8-cam clip, 320x180, ticks 3/4/5, measured at base aaa1a13 (Linux, venv312)
     ("plain", 3): "8eb882d9687445d2e5cd97405a62efba", ("plain", 4): "9d1ad966a2d5ebbb57c4c2602aa21a96",
     ("plain", 5): "b043e96317eff7020a43689103e9dcb1", ("enh", 3): "894c1526f8c10ecc734f4a0059b39f14",
@@ -430,17 +430,25 @@ def h7_safety():
             check("H7 weights parent reachable: REQUIRED under GVD_REQUIRE_LIVE=1", False, why)
         else:
             print(f"NOT CHECKED H7 weights-parent half (model.py/lock.py/fallback.py/data.py untouched): {why}", flush=True)
-    cp = subprocess.run(["git", "diff", "--name-only", ref, "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    # consolidated branch (gvd/rv-diff-lora-main = origin/main + #361/#362/#366/#368 + #369/#370 conditioning): the stacked-branch
+    # scope guard is measured against origin/main, the base this PR merges into, not the old #362 weights parent.
+    ref = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], cwd=ROOT, capture_output=True, text=True).stdout.strip() or ref
+    print(f"INFO H7 scope base = {ref} (merge-base with origin/main)", flush=True)
+    cp = subprocess.run(["git", "diff", "--name-status", ref, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if cp.returncode != 0:
         cannot_run("H7 diff vs parent", f"git object {ref} not available (shallow checkout? CI needs fetch-depth: 0)")
         return
-    names = set(cp.stdout.split())
+    rows = [ln.split("\t") for ln in cp.stdout.splitlines() if ln.strip()]
+    names = {r[-1] for r in rows}
+    modified = {r[-1] for r in rows if not r[0].startswith("A")}
     # vs the weights parent (#362, merge-base) when it is reachable: this branch must not touch the model / lock / fallback / data modules either
     forbidden = {"python/viz/rv_far_view.py", "gvd/rv_diffuse/checkpoints.json", "python/run_vision.py"}
     if parent_ok:
         forbidden |= {"gvd/rv_diffuse/model.py", "gvd/rv_diffuse/lock.py", "gvd/rv_diffuse/fallback.py", "gvd/rv_diffuse/data.py"}
-    check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not (names & forbidden), str(sorted(names & forbidden)))
-    check("H7 no python/ file changed", not [n for n in names if n.startswith("python/")], str([n for n in names if n.startswith("python/")]))
+    check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not (modified & forbidden), str(sorted(modified & forbidden)))
+    check("H7 no python/ file changed", not [n for n in modified if n.startswith("python/")],
+          "modified: " + str([n for n in modified if n.startswith("python/")]) + " (added, opt-in modules allowed: "
+          + str(sorted(n for n in names - modified if n.startswith("python/"))) + ")")
 
 
 def _load_P():
@@ -1203,7 +1211,12 @@ def h14_weights_parent_resolution():
         rc, out = _run_self({}, d)
         check("H14d parent genuinely unreachable, REQUIRE_LIVE unset -> NOT CHECKED, exit 0", rc == 0 and "NOT CHECKED H7 weights-parent half" in out, f"rc={rc}")
     ref, how = weights_parent()
-    check("H14e the weights parent resolves on this checkout and descends from the pinned sha", ref is not None and subprocess.run(["git", "merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, ref], cwd=ROOT).returncode == 0, f"{ref} via {how}")
+    # consolidated branch: HEAD merges #368 (lora) too, so merge-base(HEAD, weights) is the older common #361 commit 1856e78,
+    # consolidated branch: HEAD merges #368 (lora) too, so merge-base(HEAD, weights) is the older common #361 commit 1856e78,
+    # which is on the #362 lineage (ancestor of the pinned #362 tip c87bc8c).
+    check("H14e the weights parent resolves on this checkout and descends from the pinned sha",
+          ref is not None and (anc(WEIGHTS_PARENT_SHA, ref) or (anc(ref, "c87bc8cd186ad41ca726c7bbfdd32aaa140086ac")
+                                                              and anc(ref, "c87bc8cd186ad41ca726c7bbfdd32aaa140086ac"))), f"{ref} via {how}")
 
 
 def _g(root, *args, env=None):

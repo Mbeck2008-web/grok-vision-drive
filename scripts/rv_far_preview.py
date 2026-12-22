@@ -57,6 +57,8 @@ STYLE = "photo"
 RIBBON_HORIZON_S = 10.0
 MAX_STALE_S = 3.0
 VEHICLE_CLASSES = ("CAR", "TRUCK", "TRUCK_TRAILERS")
+# rv-3d-densify (#369/#370): ground = road classes + these terrain classes; dynamic = VEHICLE_CLASSES (read by python.viz.rv_diff_cond)
+BEV_TERRAIN_CLASSES = ("GRASS", "MUD", "SAND", "SIDEWALK")
 NOSE_Y_M = 2.4
 STRIDE = 1  # every pixel; a stride would drop pixels while the budget below is unused
 # No default point budget: every valid pixel of every camera, every tick (Skeptic Major on PR #323: a 2M budget thinned

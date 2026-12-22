@@ -205,6 +205,34 @@ def iter_pairs(path: str | Path) -> Iterator[dict]:
         yield validate_pair(d)
 
 
+def attach_cond(pair: dict, pair_path: str | Path, pair_root: str | Path, cond_dir: str | Path) -> dict:
+    """Join Tracer's #370 conditioning export (depth + bev, fp16) onto a pair by file name.
+
+    Looked up as <cond_dir>/<pair path relative to pair_root> (keeps the train/ or val/ subdir), else
+    <cond_dir>/<name>. A missing file or a multi-pair shard raises (never silently zero planes).
+    """
+    pair_path, pair_root, cond_dir = Path(pair_path), Path(pair_root), Path(cond_dir)
+    if np.asarray(pair["rv"]).ndim != 3:
+        raise ValueError("cond cache join needs one pair per NPZ file")
+    try:
+        rel = pair_path.resolve().relative_to(pair_root.resolve())
+    except ValueError:
+        rel = Path(pair_path.name)
+    cands = [cond_dir / rel, cond_dir / pair_path.name]
+    src = next((c for c in cands if c.is_file()), None)
+    if src is None:
+        raise FileNotFoundError(f"no conditioning NPZ for {pair_path.name} under {cond_dir}")
+    with np.load(src, allow_pickle=False) as z:
+        missing = [k for k in GEO_KEYS if k not in z.files]
+        if missing:
+            raise ValueError(f"{src}: missing keys {missing}")
+        depth, bev = z["depth"].astype(np.float32), z["bev"].astype(np.float32)
+    hw = np.asarray(pair["rv"]).shape[:2]
+    out = dict(pair)
+    out["depth"], out["bev"] = check_depth(depth, hw), check_bev(bev, hw)
+    return out
+
+
 def save_pair(path: str | Path, rv, valid, target, meta: dict, *, depth=None, bev=None) -> None:
     geo = {k: np.asarray(v, np.float32) for k, v in (("depth", depth), ("bev", bev)) if v is not None}
     validate_pair({"rv": rv, "valid": valid, "target": target, "meta": json.dumps(meta), **geo})
@@ -336,13 +364,15 @@ class PairStream:
     mean 'every non-val clip', which could include a holdout clip).
     """
 
-    def __init__(self, pair_dir: str | Path, split_sets: dict, split: str = "train"):
+    def __init__(self, pair_dir: str | Path, split_sets: dict, split: str = "train", cond_dir: str | Path | None = None):
         _check_split(split)
         clips = split_sets[split]
         if clips is None:
             raise ValueError(f"manifest has no explicit {split} clip list; refusing to stream 'everything else'")
         self.split, self.clips = split, set(clips)
+        self.cond_dir = None if cond_dir is None else Path(cond_dir)
         root = Path(pair_dir)
+        self.root = root
         self.paths: list[Path] = []
         for p in sorted(root.rglob("*.npz")):
             if "holdout" in p.relative_to(root).parts[:-1]:
@@ -368,7 +398,10 @@ class PairStream:
         pairs = [q for q in iter_pairs(p) if str(q["meta"]["clip"]) in self.clips]
         if not pairs:
             raise ValueError(f"{p}: no pair of the {self.split} split")
-        return crop_pair(rng, pairs[int(rng.integers(0, len(pairs)))], crop, **kw)
+        q = pairs[int(rng.integers(0, len(pairs)))]
+        if self.cond_dir is not None:
+            q = attach_cond(q, p, self.root, self.cond_dir)
+        return crop_pair(rng, q, crop, **kw)
 
 
 # ---------------------------------------------------------------- synthetic

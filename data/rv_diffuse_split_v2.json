@@ -1,0 +1,14 @@
+{
+ "version": 2,
+ "split_by": "clip",
+ "train": [
+  "clip000"
+ ],
+ "val": [
+  "clip015"
+ ],
+ "holdout": [],
+ "note": "v2 = v1 (train=clip000, val=clip015 unchanged) + a holdout field. v1 file and sha256 are kept unchanged.",
+ "holdout_status": "BLOCKED: no third clip with GT depth + multi-cam images exists on the box (searched 2026-12-15 6:3x AM CST: other recorder clips are state-only, 48x64 stub images, or main-RGB-only). Needs GVD to pull a clip from IQU45 E:/GVD_data; then add it here as a new version (v3), never edit in place.",
+ "supersedes_sha256": "651ef2b7a76a41425ab28bbcec806c5eac093621da0aad31c48577cf0059abb8"
+}

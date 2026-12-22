@@ -638,7 +638,8 @@ def test_bev_never_reaches_driving_code() -> None:
     out = subprocess.run(["git", "grep", "-l", "-E", r"rv_diffuse(\.| import)"], cwd=ROOT, capture_output=True, text=True)
     users = {f for f in out.stdout.split() if not (f.startswith("gvd/rv_diffuse/") or f.startswith("scripts/test_rv_diffuse")
                                                    or f.startswith("scripts/rv_diffuse") or f.startswith("docs/"))}
-    assert users <= {"gvd/__init__.py"}, sorted(users)
+    # scripts/rv_far_preview.py: #366 opt-in --rv-smooth hook (lazy import, default off = byte-identical)
+    assert users <= {"gvd/__init__.py", "scripts/rv_far_preview.py"}, sorted(users)
 
 
 TORCH_TESTS = [

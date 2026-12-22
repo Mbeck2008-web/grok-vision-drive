@@ -62,11 +62,25 @@ def roads_to_ego(polys: Sequence[Any], ego_pos: Sequence[float], ego_dir: Sequen
         xy = np.asarray(p.xy, dtype=np.float64).reshape(-1, 2)
         if xy.shape[0] < 2:
             continue
+        try:
+            width = float(p.width_m)
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            continue  # missing / non-numeric width: no road surface, dropped not guessed
         zs = getattr(p, "z", None)
         z = np.array([np.nan if v is None else float(v) for v in zs]) if zs is not None else np.full(len(xy), np.nan)
         e = world_to_ego(np.concatenate([xy, np.nan_to_num(z, nan=float(ego_pos[2]))[:, None]], 1), ego_pos, ego_dir, ego_up)
-        out.append(MapRoad(e[:, :2], float(p.width_m), None if np.isnan(z).all() else e[:, 2]))
+        out.append(MapRoad(e[:, :2], width, None if np.isnan(z).all() else e[:, 2]))
     return out
+
+
+def _valid_width(r: MapRoad) -> bool:
+    """A road with a non-finite or non-positive width has no surface: it labels nothing
+    and must not erase other roads' outlines (``dist > nan`` is False for every point)."""
+    try:
+        w = float(r.width_m)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return bool(np.isfinite(w) and w > 0.0)
 
 
 def _segments(r: MapRoad) -> tuple[np.ndarray, np.ndarray]:
@@ -99,8 +113,10 @@ def _ground_layer(grid: OccGrid) -> np.ndarray:
 def build_map_labels(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, ground_z: float = 0.2) -> MapLabels:
     """Ground-layer drivable / other over the whole grid + edge points (ego frame)."""
     xy, ix, iy = _ground_layer(grid)
-    gk = int(np.clip(np.floor((ground_z - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1))
+    gz = float(ground_z) if np.isfinite(ground_z) else 0.2  # unknown ground z -> default layer
+    gk = int(np.clip(np.floor((gz - grid.z_min) / grid.voxel_m), 0, grid.shape[2] - 1))
     drv = np.zeros(xy.shape[0], bool)
+    roads = [r for r in roads if _valid_width(r)]
     for r in roads:
         a, b = _segments(r)
         if a.shape[0] == 0:
@@ -123,6 +139,7 @@ def build_map_labels(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, 
 def map_edges(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, step: float = EDGE_STEP_M) -> list[np.ndarray]:
     """Road outlines in the grid, points inside another road's surface removed."""
     out = []
+    roads = [r for r in roads if _valid_width(r)]
     for i, r in enumerate(roads):
         a, b = _segments(r)
         for side in (-1.0, 1.0):
@@ -133,11 +150,35 @@ def map_edges(roads: Sequence[MapRoad], *, grid: OccGrid = DEFAULT_GRID, step: f
                 if not np.isfinite(L) or L < 1e-6:
                     continue
                 n = np.array([d[1], -d[0]]) / L  # right normal
-                for t in np.arange(0.0, L, step):
-                    pts.append(p + d * (t / L) + side * n * r.width_m / 2.0)
+                off = side * n * r.width_m / 2.0
+                # Only samples k*step whose offset point can land inside the grid are generated
+                # (same k*step positions as before). Without this, a segment 1e7 m long spent
+                # minutes in this Python loop building points the grid test then dropped.
+                k_lo, k_hi = 0, int(np.ceil(L / step)) - 1  # last k with k*step < L (arange)
+                hw = abs(float(r.width_m)) / 2.0
+                for p0, dd, lo, hi in (
+                    (p[0] + off[0], d[0], grid.x_min - hw - 1e-6, grid.x_max + hw + 1e-6),
+                    (p[1] + off[1], d[1], grid.y_min - hw - 1e-6, grid.y_max + hw + 1e-6),
+                ):
+                    if abs(dd) < 1e-12:
+                        if not (lo <= p0 + dd <= hi):
+                            k_lo, k_hi = 1, 0
+                        continue
+                    ta, tb = sorted(((lo - p0) * L / dd, (hi - p0) * L / dd))
+                    k_lo = max(k_lo, int(np.ceil(ta / step - 1e-9)))
+                    k_hi = min(k_hi, int(np.floor(tb / step + 1e-9)))
+                k_lo = max(k_lo, 0)
+                if k_hi < k_lo:
+                    continue
+                ts = np.arange(k_lo, k_hi + 1, dtype=np.float64) * step
+                seg = p + (ts / L)[:, None] * d + off
+                seg = seg[(seg[:, 0] > grid.x_min) & (seg[:, 0] < grid.x_max)
+                          & (seg[:, 1] > grid.y_min) & (seg[:, 1] < grid.y_max)]
+                if len(seg):
+                    pts.append(seg)
             if not pts:
                 continue
-            P = np.asarray(pts)
+            P = np.concatenate(pts)
             keep = (P[:, 0] > grid.x_min) & (P[:, 0] < grid.x_max) & (P[:, 1] > grid.y_min) & (P[:, 1] < grid.y_max)
             for j, o in enumerate(roads):
                 if j != i and keep.any():

@@ -469,6 +469,59 @@ def test_depth_far_mask_float32_precision_through_resize():
         assert _same_dict(a, b), (i, d.shape)
 
 
+def test_min_dist_complex_dtypes_match_reference():
+    # Complex differences have dtype kind "c", so the float-only fast path must not run:
+    # an in-place dx *= dx is not the complex square. A guard that looks at only one
+    # operand's dtype lets float+complex (n, 2) inputs onto the fast path and changes
+    # the result. Compare every pair of real/complex/integer dtypes with the reference.
+    dts = [
+        np.complex64, np.complex128,
+        np.float16, np.float32, np.float64, np.longdouble,
+        np.int8, np.int16, np.int32, np.int64,
+        np.uint8, np.uint16, np.uint32, np.uint64,
+        bool,
+    ]
+    r = np.random.default_rng(33)
+
+    def mk(dt, k):
+        dt = np.dtype(dt)
+        if dt.kind == "b":
+            return r.random((k, 2)) < 0.5
+        if dt.kind == "c":
+            return (r.normal(0, 5, (k, 2)) + 1j * r.normal(0, 5, (k, 2))).astype(dt)
+        if dt.kind == "f":
+            return r.normal(0, 5, (k, 2)).astype(dt)
+        info = np.iinfo(dt)
+        return r.integers(max(info.min, -50), min(info.max, 50) + 1, (k, 2)).astype(dt)
+
+    pairs = [(a, b) for a in dts for b in dts if np.dtype(a).kind == "c" or np.dtype(b).kind == "c"]
+    for d1, d2 in pairs:
+        for shape in ((6, 4), (1, 1), (1, 7), (30, 2), (2050, 3), (0, 3), (3, 0)):
+            p = mk(d1, shape[0])
+            o = mk(d2, shape[1])
+            if shape == (30, 2):
+                p = p[::-1]  # non-contiguous
+            a = _call(ref_min_dist, p, o)
+            b = _call(holdout_split._min_dist, p, o)
+            assert _same_result(a, b), (np.dtype(d1).name, np.dtype(d2).name, shape, a[0], b[0])
+    # Named mixed cases from the R2 review.
+    named = [
+        (np.float16, np.complex64),
+        (np.complex128, np.float32),
+        (np.float32, np.complex64),
+        (np.complex64, np.float64),
+        (np.complex64, np.complex64),
+        (np.complex128, np.longdouble),
+    ]
+    for d1, d2 in named:
+        p = mk(d1, 5)
+        o = mk(d2, 4)
+        assert _same_result(_call(ref_min_dist, p, o), _call(holdout_split._min_dist, p, o)), (
+            np.dtype(d1).name,
+            np.dtype(d2).name,
+        )
+
+
 def _run_all():
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

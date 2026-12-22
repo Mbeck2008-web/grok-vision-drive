@@ -1219,6 +1219,104 @@ def test_successful_overwrite_leaves_no_backup():
         assert sorted(x.name for x in t.iterdir()) == ["l.json"]
 
 
+def _ledger_with_reason_value(value):
+    led = build_ledger()
+    ents = list(led.entries)
+    r0 = ents[3].reasons[0]
+    return replace(led, entries=tuple(ents[:3]) + (
+        replace(ents[3], reasons=(replace(r0, candidate_value=value),)),))
+
+
+def _with_alarm(seconds, fn, *a, **kw):
+    import signal
+
+    def handler(signum, frame):
+        raise TimeoutError(f"call did not finish within {seconds}s (hang)")
+
+    old = signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return fn(*a, **kw)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def _cyclic_values():
+    a = []
+    a.append(a)
+    d = {}
+    d["self"] = d
+    x = []
+    y = [x]
+    x.append(y)
+    p = {}
+    q = {"p": p}
+    p["q"] = q
+    deep = [1.0]
+    inner = deep
+    for _ in range(50):
+        inner = [inner]
+    inner.append(deep)  # cycle not at the root
+    deep.append(inner)
+    return {"self_list": a, "self_dict": d, "mutual_lists": x, "mutual_dicts": p, "nested_cycle": deep}
+
+
+def test_cyclic_reason_values_rejected_without_hang():
+    for label, val in _cyclic_values().items():
+        led = _ledger_with_reason_value(val)
+        _with_alarm(5, lambda: raises(cs.CheckpointValidationError, cs.ledger_from_dict, cs.ledger_to_dict(led),
+                                     match="circular"))
+        with Tmp() as t:
+            p = t / "c.json"
+            _with_alarm(5, lambda: raises(cs.CheckpointValidationError, cs.save_ledger, led, p, match="circular"))
+            assert not p.exists(), label
+            assert list(t.iterdir()) == [], label
+
+
+def test_shared_non_cyclic_references_accepted():
+    shared = [1.0]
+    v = [shared, shared]
+    led = _ledger_with_reason_value(v)
+    assert _with_alarm(5, cs.ledger_from_dict, cs.ledger_to_dict(led)) == led
+    sd = {"k": 2.0}
+    led2 = _ledger_with_reason_value({"a": sd, "b": [sd, (sd,)], "c": sd})
+    assert _with_alarm(5, cs.ledger_from_dict, cs.ledger_to_dict(led2)) == led2
+    # shared container appearing again after its subtree finished, deeper in another branch
+    led3 = _ledger_with_reason_value([shared, [[shared]], {"x": shared}])
+    assert _with_alarm(5, cs.ledger_from_dict, cs.ledger_to_dict(led3)) == led3
+    with Tmp() as t:
+        p = t / "s.json"
+        cs.save_ledger(led, p)
+        assert cs.load_ledger(p).entries[3].reasons[0].candidate_value == [[1.0], [1.0]]
+
+
+def test_shared_reference_with_non_finite_leaf_rejected():
+    for leaf in (float("nan"), float("inf"), np.float32("nan")):
+        bad = [leaf]
+        led = _ledger_with_reason_value([bad, bad])
+        _with_alarm(5, lambda: raises(cs.CheckpointValidationError, cs.ledger_from_dict, cs.ledger_to_dict(led)))
+        # shared container first reached through a branch that is checked, then reused
+        led2 = _ledger_with_reason_value({"a": [[bad]], "b": bad})
+        _with_alarm(5, lambda: raises(cs.CheckpointValidationError, cs.ledger_from_dict, cs.ledger_to_dict(led2)))
+
+
+def test_diamond_dag_depth_30_is_linear():
+    import time
+    a = [0.5]
+    for _ in range(30):
+        a = [a, a]
+    led = _ledger_with_reason_value(a)
+    t0 = time.perf_counter()
+    assert _with_alarm(5, cs.ledger_from_dict, cs.ledger_to_dict(led)) == led
+    assert time.perf_counter() - t0 < 2.0
+    b = [float("nan")]
+    for _ in range(30):
+        b = [b, b]
+    bad = _ledger_with_reason_value(b)
+    _with_alarm(5, lambda: raises(cs.CheckpointValidationError, cs.ledger_from_dict, cs.ledger_to_dict(bad)))
+
+
 def test_module_is_standalone_and_ascii():
     src = (ROOT / "python" / "rl" / "checkpoint_selector.py").read_text(encoding="utf-8")
     assert src.isascii()

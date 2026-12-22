@@ -1015,22 +1015,42 @@ def _parse_finite_float(text: str) -> float:
 
 
 def _check_finite_json(v: Any, name: str) -> None:
-    """Reject NaN/Inf floats anywhere inside a JSON-like value (iterative: no depth limit)."""
-    stack: list[tuple[Any, str]] = [(v, name)]
+    """Reject NaN/Inf floats anywhere inside a JSON-like value (iterative: no depth limit).
+
+    Cyclic containers are rejected with CheckpointValidationError. ``active`` holds
+    the containers on the current path (enter/exit markers); ``verified`` caches
+    containers already proven finite and acyclic, so shared references are checked
+    once and a diamond DAG stays linear.
+    """
+    stack: list[tuple[Any, str, bool]] = [(v, name, False)]
+    active: set[int] = set()
+    verified: set[int] = set()
     while stack:
-        cur, where = stack.pop()
+        cur, where, exiting = stack.pop()
+        if exiting:
+            active.remove(id(cur))
+            verified.add(id(cur))
+            continue
         if isinstance(cur, float):
             if not math.isfinite(cur):
                 raise _fail(f"{where} must be finite, got {cur!r}")
         elif isinstance(cur, np.floating):
             if not math.isfinite(float(cur)):
                 raise _fail(f"{where} must be finite, got {cur!r}")
-        elif isinstance(cur, Mapping):
-            for k, x in cur.items():
-                stack.append((x, f"{where}[{k!r}]"))
-        elif isinstance(cur, (list, tuple)):
-            for i, x in enumerate(cur):
-                stack.append((x, f"{where}[{i}]"))
+        elif isinstance(cur, (Mapping, list, tuple)):
+            cid = id(cur)
+            if cid in active:
+                raise _fail(f"{where} contains a circular reference")
+            if cid in verified:
+                continue
+            active.add(cid)
+            stack.append((cur, where, True))
+            if isinstance(cur, Mapping):
+                for k, x in cur.items():
+                    stack.append((x, f"{where}[{k!r}]", False))
+            else:
+                for i, x in enumerate(cur):
+                    stack.append((x, f"{where}[{i}]", False))
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

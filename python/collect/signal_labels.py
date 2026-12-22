@@ -34,6 +34,19 @@ _LAMP_ALIASES = {
     "y": "yellow",
     "g": "green",
 }
+# BeamNG traffic_signals lamp states: "redTrafficLight", "yellowTrafficLight", "greenTrafficLight".
+_BEAMNG_LAMP_SUFFIX = "trafficlight"
+
+
+def _finite(value: Any) -> float | None:
+    """``float(value)`` if it is a finite real number, else None (bools are not coords)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def _norm_cls(raw: Any) -> str | None:
@@ -50,7 +63,13 @@ def _norm_lamp(raw: Any, *, cls: str) -> str:
     if cls != "traffic_light":
         return "unknown"
     key = str(raw or "").strip().lower()
-    return _LAMP_ALIASES.get(key, "unknown")
+    direct = _LAMP_ALIASES.get(key)
+    if direct is not None:
+        return direct
+    compact = key.replace("-", "").replace("_", "").replace(" ", "")
+    if compact.endswith(_BEAMNG_LAMP_SUFFIX) and len(compact) > len(_BEAMNG_LAMP_SUFFIX):
+        return _LAMP_ALIASES.get(compact[: -len(_BEAMNG_LAMP_SUFFIX)], "unknown")
+    return "unknown"
 
 
 def read_map_node_signals(bng: Any) -> tuple[Any, str | None]:
@@ -68,13 +87,18 @@ def read_map_node_signals(bng: Any) -> tuple[Any, str | None]:
 
 
 def _xy(value: Any) -> tuple[float, float] | None:
+    # A non-numeric or non-finite (NaN / inf) coordinate is an unknown pose: None, never raise.
     if isinstance(value, dict):
         if value.get("x") is None or value.get("y") is None:
             return None
-        return float(value["x"]), float(value["y"])
-    if isinstance(value, (list, tuple)) and len(value) >= 2 and value[0] is not None and value[1] is not None:
-        return float(value[0]), float(value[1])
-    return None
+        x, y = _finite(value["x"]), _finite(value["y"])
+    elif isinstance(value, (list, tuple)) and len(value) >= 2 and value[0] is not None and value[1] is not None:
+        x, y = _finite(value[0]), _finite(value[1])
+    else:
+        return None
+    if x is None or y is None:
+        return None
+    return x, y
 
 
 def world_to_ego(
@@ -94,7 +118,10 @@ def world_to_ego(
     fx, fy = fx / norm, fy / norm
     rx, ry = fy, -fx
     dx, dy = world_xy[0] - pos[0], world_xy[1] - pos[1]
-    return dx * rx + dy * ry, dx * fx + dy * fy
+    ex, ey = dx * rx + dy * ry, dx * fx + dy * fy
+    if not (math.isfinite(ex) and math.isfinite(ey)):
+        return None  # overflow of finite inputs (e.g. 1e308 - (-1e308)) is an unknown pose
+    return ex, ey
 
 
 def _looks_like_entry(item: Any) -> bool:
@@ -201,11 +228,17 @@ def sidecar_row(
     return {"t": t, "signs": labels_from_signals(raw, ego_pos, ego_dir)}
 
 
-def _tkey(stamp: Any) -> str:
+def _tkey(stamp: Any) -> str | None:
+    """Join key for ``t``; None when ``t`` is missing or not a finite time (never join on it)."""
+    if stamp is None:
+        return None
     try:
-        return f"{float(stamp):.4f}"
-    except (TypeError, ValueError):
+        value = float(stamp)
+    except (TypeError, ValueError, OverflowError):
         return str(stamp)
+    if not math.isfinite(value):
+        return None
+    return f"{value:.4f}"
 
 
 def signal_payload(row: Any) -> tuple[Any, str | None]:
@@ -241,6 +274,13 @@ def signs_for_state(state_row: Any, signal_row: Any) -> dict[str, Any]:
     ego_dir = None
     if isinstance(state_row, dict):
         ego_dir = state_row.get("dir") if state_row.get("dir") is not None else state_row.get("direction")
+        # Recorder v4 state.jsonl rows nest the pose: {"ego": {"pos": [...], "dir": [...]}}.
+        ego = state_row.get("ego")
+        if isinstance(ego, dict):
+            if ego_pos is None:
+                ego_pos = ego.get("pos")
+            if ego_dir is None:
+                ego_dir = ego.get("dir") if ego.get("dir") is not None else ego.get("direction")
     if _xy(ego_pos) is None or _xy(ego_dir) is None:
         return {"err": "missing ego pose", "t": t}
     return sidecar_row(t=t, raw=raw, err=None, ego_pos=ego_pos, ego_dir=ego_dir)
@@ -255,9 +295,11 @@ def label_signs(state_rows: Any, signal_rows: Any) -> list[dict[str, Any]]:
     index: dict[str, Any] = {}
     for row in signal_rows or []:
         if isinstance(row, dict) and "t" in row:
-            index.setdefault(_tkey(row.get("t")), row)
+            key = _tkey(row.get("t"))
+            if key is not None:
+                index.setdefault(key, row)
     out: list[dict[str, Any]] = []
     for state in state_rows or []:
         key = _tkey(state.get("t") if isinstance(state, dict) else None)
-        out.append(signs_for_state(state, index.get(key)))
+        out.append(signs_for_state(state, None if key is None else index.get(key)))
     return out

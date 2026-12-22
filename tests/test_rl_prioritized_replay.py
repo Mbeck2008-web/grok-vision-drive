@@ -699,7 +699,7 @@ def test_load_rejects_corrupt_files(tmp_path, mutate):
         PrioritizedReplayBuffer.load(p)
 
 
-def test_load_rejects_seed_budget_violation(tmp_path):
+def test_load_accepts_below_floor_state_reachable_via_remove(tmp_path):
     b = PrioritizedReplayBuffer(capacity=4, seed_ratio=0.0)
     fill(b, 0, 4)
     p = tmp_path / "v.jsonl"
@@ -708,8 +708,8 @@ def test_load_rejects_seed_budget_violation(tmp_path):
     h = json.loads(lines[0])
     h["config"]["seed_ratio"] = 0.5
     p.write_text("\n".join([json.dumps(h)] + lines[1:]) + "\n")
-    with pytest.raises(ValueError):
-        PrioritizedReplayBuffer.load(p)
+    c = PrioritizedReplayBuffer.load(p)
+    assert c.counts_by_source() == {"seed": 0, "rl_failure": 4}
 
 
 # ------------------------------------------------------------------ end-to-end simulation trace
@@ -873,3 +873,136 @@ def test_remove_then_readd_gets_fresh_sequence_and_recency():
     assert [it.item_id for it in b.items()] == ["b", "a"]
     p = b.priorities()
     assert p["a"] == pytest.approx(1.0) and p["b"] == pytest.approx(0.5)
+
+
+
+# ------------------------------------------------------------------ Skeptic R1 fixes (R2)
+def _tomb_buf(**cfg):
+    base = dict(capacity=100, alpha=1.0)
+    base.update(cfg)
+    b = PrioritizedReplayBuffer(**base)
+    for i, sc in enumerate([0.1, 1.0, 10.0] + [1.0] * 7):
+        b.add(mk(f"a{i}", label="common", priority_score=sc))
+    b.add(mk("rare", label="rare", severity="critical", priority_score=1.0))
+    return b
+
+
+def _assert_prioritized(b):
+    p = b.priorities()
+    assert all(math.isfinite(v) and v > 1e-300 for v in p.values()), p
+    assert p["a2"] > p["a1"] > p["a0"]
+    assert p["a2"] / p["a1"] == pytest.approx(10 ** b.config.alpha, rel=1e-6)
+    return p
+
+
+def test_r2_remove_last_of_label_keeps_priorities():
+    b = _tomb_buf()
+    before = _assert_prioritized(b)
+    b.remove("rare")
+    after = _assert_prioritized(b)
+    for k in ("a0", "a1", "a2"):
+        assert after[k] == pytest.approx(before[k])
+    cnt = Counter(k for _ in range(3000) for k in b.sample(1).item_ids)
+    assert cnt["a2"] > 2 * cnt["a0"]
+    st = b.stats()
+    assert st["priority_percentiles"]["p100"] > 1e-3
+
+
+def test_r2_eviction_of_last_of_label_keeps_priorities():
+    b = PrioritizedReplayBuffer(capacity=4, seed_ratio=0.0, alpha=1.0)
+    b.add(mk("a0", label="common", priority_score=10.0))
+    b.add(mk("a1", label="common", priority_score=1.0))
+    b.add(mk("a2", label="common", priority_score=0.1))
+    b.add(mk("rare", label="rare", priority_score=0.0))
+    b.priorities()  # build feature arrays
+    assert b.add(mk("n1", label="common", priority_score=1.0))
+    assert "rare" not in b  # lowest priority evicted
+    p = b.priorities()
+    assert all(v > 1e-300 for v in p.values()), p
+    assert p["a0"] > p["a1"] > p["a2"]
+    assert b.add(mk("n2", label="common", priority_score=1.0))
+    assert "a2" not in b and "a0" in b  # lowest priority, not oldest/highest
+
+
+def test_r2_label_balance_alpha_zero_after_removing_last_of_label():
+    b = _tomb_buf(label_balance_alpha=0.0)
+    b.priorities()
+    b.remove("rare")
+    p = b.priorities()
+    assert all(v > 1e-300 for v in p.values()), p
+    assert p["a2"] / p["a1"] == pytest.approx(10.0, rel=1e-4)
+    assert p["a1"] / p["a0"] == pytest.approx(10.0, rel=1e-4)
+
+
+def test_r2_zero_score_uses_eps_floor():
+    b = PrioritizedReplayBuffer(alpha=1.0, eps=1e-6, label_balance_alpha=0.0)
+    b.add(mk("z", priority_score=0.0))
+    b.add(mk("one", priority_score=1.0))
+    p = b.priorities()
+    assert p["z"] / p["one"] == pytest.approx(1e-6, rel=1e-3)
+    assert p["z"] > 1e-12
+
+
+def test_r2_upsert_seed_to_rl_allowed_when_seeds_equal_floor_plus_one():
+    # capacity 10, seed_ratio 0.3 -> floor 3; seeds 4 == floor + 1
+    b = PrioritizedReplayBuffer(capacity=10, seed_ratio=0.3)
+    fill(b, 4, 6)
+    assert len(b) == 10 and b.min_seed_capacity == 3
+    assert b.add(mk("s0", "rl_failure"))
+    assert b.counts_by_source() == {"seed": 3, "rl_failure": 7}
+    # and seeds == floor -> refused
+    with pytest.raises(ValueError):
+        b.add(mk("s1", "rl_failure"))
+
+
+def test_r2_whole_pool_draw_keeps_order_and_rng_stream():
+    b = PrioritizedReplayBuffer(capacity=20, seed_ratio=0.5, seed=3, label_balance_alpha=0.0)
+    fill(b, 3, 3)
+    s1 = b.sample(6)  # each pool draw takes its whole pool (k == n)
+    assert s1.item_ids == ["s0", "s1", "s2", "r0", "r1", "r2"]
+    s2 = b.sample(4)
+    assert s2.item_ids == ["s2", "s1", "r0", "r2"]
+
+
+def test_r2_load_rejects_next_seq_equal_max_seq(tmp_path):
+    b = PrioritizedReplayBuffer(capacity=5)
+    fill(b, 1, 1)
+    p = tmp_path / "n.jsonl"
+    b.save(p)
+    lines = p.read_text().splitlines()
+    h = json.loads(lines[0])
+    mx = max(json.loads(x)["_seq"] for x in lines[1:])
+    h["next_seq"] = mx
+    p.write_text("\n".join([json.dumps(h)] + lines[1:]) + "\n")
+    with pytest.raises(ValueError):
+        PrioritizedReplayBuffer.load(p)
+    h["next_seq"] = mx + 1
+    p.write_text("\n".join([json.dumps(h)] + lines[1:]) + "\n")
+    assert len(PrioritizedReplayBuffer.load(p)) == 2
+
+
+def test_r2_rejected_inserts_counter():
+    c = PrioritizedReplayBuffer(capacity=2, seed_ratio=1.0)
+    fill(c, 2, 0)
+    assert c.stats()["rejected_inserts"] == 0
+    assert c.add(mk("r0")) is False
+    assert c.stats()["rejected_inserts"] == 1
+    assert c.add(mk("r1")) is False
+    assert c.stats()["rejected_inserts"] == 2
+
+
+def test_r2_remove_seed_refill_roundtrip(tmp_path):
+    b = PrioritizedReplayBuffer(capacity=10, seed_ratio=0.3, seed=5)
+    fill(b, 3, 7)
+    b.remove("s0")
+    assert b.add(mk("rnew"))
+    assert len(b) == 10 and b.counts_by_source() == {"seed": 2, "rl_failure": 8}
+    p = tmp_path / "rt.jsonl"
+    b.save(p)
+    c = PrioritizedReplayBuffer.load(p)
+    assert c.state_dict() == b.state_dict()
+    assert c.sample(6).item_ids == b.sample(6).item_ids
+    # runtime continues to protect remaining seeds
+    for i in range(20):
+        c.add(mk(f"rx{i}"))
+    assert c.counts_by_source()["seed"] == 2

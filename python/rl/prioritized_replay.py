@@ -465,8 +465,9 @@ class PrioritizedReplayBuffer:
         j = self._f_pos.pop(iid)
         self._f_dead[j] = True
         self._f_ndead += 1
-        if self._f_ndead > 64 and self._f_ndead * 4 > len(self._f_ids):
-            self._compact_features()
+        # Always compact: a tombstoned slot whose label has no live items left would
+        # feed log(0) into the label-balance term and poison every priority.
+        self._compact_features()
 
     def _feat_replace(self, iid: str) -> None:
         if self._f_dirty:
@@ -890,10 +891,8 @@ class PrioritizedReplayBuffer:
             raise ValueError("next_seq must exceed all stored _seq values")
         buf._next_seq = next_seq
         buf._f_dirty = True
-        buf._src_count = buf.counts_by_source() if False else {s_: sum(1 for x in buf._items.values() if x.source == s_) for s_ in SOURCES}
+        buf._src_count = {s_: sum(1 for x in buf._items.values() if x.source == s_) for s_ in SOURCES}
         buf._label_count = Counter(x.label for x in buf._items.values())
-        if len(buf) >= buf.config.capacity and buf.counts_by_source()["seed"] < buf.min_seed_capacity:
-            raise ValueError("file violates seed retention budget")
         rng_state = header.get("rng_state")
         if rng_state is not None:
             try:

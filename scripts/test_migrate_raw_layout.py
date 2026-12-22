@@ -458,27 +458,37 @@ def test_compute_valid_range_tightening() -> None:
 def test_writer_bytes_mode_and_mixed_flat_camera() -> None:
     # 1. Written sidecar is byte-identical to raw_frames.write_raw_layout (compact separators)
     #    and has the same POSIX mode as the writer's output.
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td) / "clip"
-        _write_frame(root, "main", "000", 4, ".png")
-        _write_frame(root, "main", "001", 5, ".png")
-        old_umask = os.umask(0o027)
-        try:
-            rc, out, err = _run_cli([str(root), "--write"])
-            assert rc == mod.EXIT_OK, (rc, out, err)
-            ref_root = Path(td) / "ref"
-            ref_root.mkdir()
-            ref_path = Path(raw_frames.write_raw_layout(ref_root, 5))
-            written = root / mod.RAW_LAYOUT_FILE
-            assert written.read_bytes() == ref_path.read_bytes(), written.read_bytes()
-            assert b'"kind":"gvd_raw_layout"' in written.read_bytes()
-            if os.name != "nt":
-                got_mode = stat.S_IMODE(written.stat().st_mode)
-                ref_mode = stat.S_IMODE(ref_path.stat().st_mode)
-                assert got_mode == ref_mode == (0o644 & ~0o027), (oct(got_mode), oct(ref_mode))
-        finally:
-            os.umask(old_umask)
-        assert not list(root.glob(".*.tmp"))
+    #    Mode is checked under umask 0o027 (-> 0o640) and umask 0o000 (-> 0o644, never 0o666:
+    #    at 0o027 both 0o644 & ~mask and 0o666 & ~mask give 0o640, so only umask 0 sees it).
+    mode_umasks = (0o027,) if os.name == "nt" else (0o027, 0o000)
+    for mode_umask in mode_umasks:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "clip"
+            _write_frame(root, "main", "000", 4, ".png")
+            _write_frame(root, "main", "001", 5, ".png")
+            old_umask = os.umask(mode_umask)
+            try:
+                rc, out, err = _run_cli([str(root), "--write"])
+                assert rc == mod.EXIT_OK, (rc, out, err)
+                ref_root = Path(td) / "ref"
+                ref_root.mkdir()
+                ref_path = Path(raw_frames.write_raw_layout(ref_root, 5))
+                written = root / mod.RAW_LAYOUT_FILE
+                assert written.read_bytes() == ref_path.read_bytes(), written.read_bytes()
+                assert b'"kind":"gvd_raw_layout"' in written.read_bytes()
+                if os.name != "nt":
+                    got_mode = stat.S_IMODE(written.stat().st_mode)
+                    ref_mode = stat.S_IMODE(ref_path.stat().st_mode)
+                    assert got_mode == ref_mode == (0o644 & ~mode_umask), (
+                        oct(mode_umask),
+                        oct(got_mode),
+                        oct(ref_mode),
+                    )
+                    if mode_umask == 0o000:
+                        assert got_mode == 0o644, oct(got_mode)
+            finally:
+                os.umask(old_umask)
+            assert not list(root.glob(".*.tmp"))
 
     # 2. Mixed recording: sharded 'main' + flat-only 'wide' -> cameras counts sharded cams only
     with tempfile.TemporaryDirectory() as td:

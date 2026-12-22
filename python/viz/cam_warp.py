@@ -164,9 +164,19 @@ def _as_bgr_u8(img: np.ndarray) -> np.ndarray:
     arr = np.ascontiguousarray(img)
     if arr.ndim == 2:
         arr = np.repeat(arr[:, :, None], 3, axis=2)
-    elif arr.shape[-1] > 3:
-        arr = np.ascontiguousarray(arr[:, :, :3])
+    elif arr.ndim == 3:
+        ch = int(arr.shape[-1])
+        if ch == 1:
+            arr = np.repeat(arr, 3, axis=2)
+        elif ch > 3:
+            arr = np.ascontiguousarray(arr[:, :, :3])
+        elif ch != 3:
+            raise ValueError(f"expected 1, 3, or >=4 channels for BGR image, got shape {arr.shape}")
+    else:
+        raise ValueError(f"expected 2-D or 3-D image, got shape {arr.shape}")
     if arr.dtype != np.uint8:
+        if arr.dtype.kind == "f":
+            arr = np.nan_to_num(arr, nan=0.0, posinf=255.0, neginf=0.0)
         arr = np.clip(arr, 0, 255).astype(np.uint8)
     return arr
 

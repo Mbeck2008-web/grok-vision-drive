@@ -41,6 +41,24 @@ SCENARIOS: tuple[str, ...] = (
     "merge",
 )
 
+# Maps PR #390 procedural_scenarios.SCENARIO_TYPES onto canonical curriculum scenarios.
+PROCEDURAL_SCENARIO_ALIASES: dict[str, str] = {
+    "cut_in": "cut_in",
+    "lead_hard_brake": "stopped_car",
+    "stalled_obstacle": "stopped_car",
+    "lane_merge": "merge",
+    "sharp_curve": "curve_speed",
+    "occlusion_reveal": "intersection_turn",
+}
+
+
+def normalize_scenario_name(name: str) -> str:
+    """Normalize a canonical scenario or PR #390 procedural_scenarios type."""
+    key = str(name)
+    if key in SCENARIOS:
+        return key
+    return PROCEDURAL_SCENARIO_ALIASES.get(key, key)
+
 RL_TIERS: tuple[str, ...] = (
     "seed_bc",
     "offline_dpo",
@@ -192,8 +210,8 @@ class SchedulerConfig:
             raise ValueError(f"rate_scale_frames must be positive finite, got {self.rate_scale_frames!r}")
         if not math.isfinite(self.score_decay_scale) or self.score_decay_scale <= 0.0:
             raise ValueError(f"score_decay_scale must be positive finite, got {self.score_decay_scale!r}")
-        if self.window_sessions < 1:
-            raise ValueError(f"window_sessions must be >= 1, got {self.window_sessions!r}")
+        if isinstance(self.window_sessions, bool) or not isinstance(self.window_sessions, int) or self.window_sessions < 1:
+            raise ValueError(f"window_sessions must be an int >= 1, got {self.window_sessions!r}")
         if not math.isfinite(self.recency_decay) or not (0.0 < self.recency_decay <= 1.0):
             raise ValueError(f"recency_decay must be in (0, 1], got {self.recency_decay!r}")
         max_floor = 1.0 / len(SCENARIOS)
@@ -205,6 +223,24 @@ class SchedulerConfig:
             raise ValueError(f"unseen_scenario_bonus must be >= 0, got {self.unseen_scenario_bonus!r}")
         if not math.isfinite(self.direct_scenario_weight) or self.direct_scenario_weight < 0.0:
             raise ValueError(f"direct_scenario_weight must be >= 0, got {self.direct_scenario_weight!r}")
+        if not math.isfinite(self.demotion_critical_rate_per_1k) or self.demotion_critical_rate_per_1k < 0.0:
+            raise ValueError(
+                f"demotion_critical_rate_per_1k must be finite >= 0, got {self.demotion_critical_rate_per_1k!r}"
+            )
+        if not math.isfinite(self.pass_score_min) or not (0.0 <= self.pass_score_min <= 100.0):
+            raise ValueError(f"pass_score_min must be in [0, 100], got {self.pass_score_min!r}")
+        if not math.isfinite(self.warn_score_min) or not (0.0 <= self.warn_score_min <= 100.0):
+            raise ValueError(f"warn_score_min must be in [0, 100], got {self.warn_score_min!r}")
+        if self.warn_score_min > self.pass_score_min:
+            raise ValueError(
+                f"warn_score_min ({self.warn_score_min}) must be <= pass_score_min ({self.pass_score_min})"
+            )
+        if not isinstance(self.severity_weights, Mapping):
+            raise ValueError(f"severity_weights must be a Mapping, got {type(self.severity_weights).__name__}")
+        for sev_key in ("non_ideal", "bad", "critical"):
+            w = self.severity_weights.get(sev_key)
+            if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(float(w)) or float(w) < 0.0:
+                raise ValueError(f"severity_weights[{sev_key!r}] must be finite >= 0, got {w!r}")
 
 
 DEFAULT_CONFIG = SchedulerConfig()
@@ -215,15 +251,33 @@ DEFAULT_CONFIG = SchedulerConfig()
 # ---------------------------------------------------------------------------
 
 
+_MAX_SAFE_COUNT = 1_000_000_000
+_MAX_SAFE_RATE = 1e12
+
+
+def _finite_nonneg(val: float, cap: float = _MAX_SAFE_RATE) -> float:
+    if not math.isfinite(val):
+        return cap if val > 0.0 else 0.0
+    if val <= 0.0:
+        return 0.0
+    return min(val, cap)
+
+
 def _clean_nonneg_int(val: Any) -> int:
     if isinstance(val, bool) or val is None:
         return 0
+    if isinstance(val, int):
+        if val <= 0:
+            return 0
+        return min(val, _MAX_SAFE_COUNT)
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     if not math.isfinite(f) or f <= 0.0:
         return 0
+    if f >= float(_MAX_SAFE_COUNT):
+        return _MAX_SAFE_COUNT
     return int(round(f))
 
 
@@ -260,6 +314,8 @@ def session_from_classification_dict(
     tier: str | None = None,
 ) -> SessionRecord:
     """Adapt a ``ClipClassification.to_dict()`` payload into a :class:`SessionRecord`."""
+    if not isinstance(data, Mapping):
+        data = {}
     frame_count = _clean_nonneg_int(data.get("frame_count", 0))
     raw_counts = data.get("label_counts")
     counts: dict[str, int] = {}
@@ -328,7 +384,8 @@ def grade_session(
     valid_labels: list[tuple[str, int]] = []
     unknown_count = 0
 
-    for raw_lbl, raw_cnt in (record.label_counts or {}).items():
+    raw_map = record.label_counts if isinstance(record.label_counts, Mapping) else {}
+    for raw_lbl, raw_cnt in raw_map.items():
         lbl = str(raw_lbl)
         cnt = _clean_nonneg_int(raw_cnt)
         if cnt <= 0:
@@ -347,12 +404,14 @@ def grade_session(
     total_mistakes = sum(cat_counts.values())
     scale = (config.rate_scale_frames / frames) if frames > 0 else 0.0
 
-    cat_rates = {cat: cat_counts[cat] * scale for cat in CATEGORIES}
-    sev_rates = {sev: sev_counts[sev] * scale for sev in ("non_ideal", "bad", "critical")}
+    cat_rates = {cat: _finite_nonneg(cat_counts[cat] * scale) for cat in CATEGORIES}
+    sev_rates = {sev: _finite_nonneg(sev_counts[sev] * scale) for sev in ("non_ideal", "bad", "critical")}
 
-    weighted_penalty = sum(
-        sev_rates[sev] * float(config.severity_weights.get(sev, 1.0))
-        for sev in ("non_ideal", "bad", "critical")
+    weighted_penalty = _finite_nonneg(
+        sum(
+            sev_rates[sev] * float(config.severity_weights.get(sev, 1.0))
+            for sev in ("non_ideal", "bad", "critical")
+        )
     )
     if frames == 0:
         score = 0.0 if total_mistakes > 0 else 100.0
@@ -371,7 +430,7 @@ def grade_session(
 
     if worst_sev == "critical" or score < config.warn_score_min:
         status = "fail"
-    elif score < config.pass_score_min or worst_sev == "bad":
+    elif score < config.pass_score_min or worst_sev == "bad" or unknown_count > 0:
         status = "warn"
     else:
         status = "pass"
@@ -547,7 +606,7 @@ class CurriculumScheduler:
         out: dict[str, float] = {}
         for cat in CATEGORIES:
             weighted_cnt = sum(w * g.category_counts[cat] for w, g in zip(weights, grds))
-            out[cat] = (weighted_cnt / weighted_frames) * self._config.rate_scale_frames
+            out[cat] = _finite_nonneg((weighted_cnt / weighted_frames) * self._config.rate_scale_frames)
         return out
 
     def rank_scenarios(self) -> tuple[ScenarioRank, ...]:
@@ -566,7 +625,8 @@ class CurriculumScheduler:
                 scenario_pressure[rec.scenario] += w * cfg.direct_scenario_weight * grd.weighted_penalty_per_1k
 
             scale = (cfg.rate_scale_frames / grd.frame_count) if grd.frame_count > 0 else 0.0
-            for raw_lbl, raw_cnt in (rec.label_counts or {}).items():
+            rec_map = rec.label_counts if isinstance(rec.label_counts, Mapping) else {}
+            for raw_lbl, raw_cnt in rec_map.items():
                 lbl = str(raw_lbl)
                 cnt = _clean_nonneg_int(raw_cnt)
                 if cnt <= 0:
@@ -586,8 +646,7 @@ class CurriculumScheduler:
         raw_priorities: dict[str, float] = {}
         for sc in SCENARIOS:
             bonus = cfg.unseen_scenario_bonus if scenario_session_counts[sc] == 0 else 0.0
-            val = scenario_pressure[sc] + bonus
-            raw_priorities[sc] = val if (math.isfinite(val) and val > 0.0) else 0.0
+            raw_priorities[sc] = _finite_nonneg(scenario_pressure[sc] + bonus)
 
         n_sc = len(SCENARIOS)
         floor = cfg.exploration_floor

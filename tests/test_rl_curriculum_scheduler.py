@@ -315,3 +315,190 @@ def test_graduation_individual_rate_caps_and_custom_scenario_safe() -> None:
     sched_uni.ingest(SessionRecord("u0", "stopped_car", 100, {"collision_front": 50}))
     for r in sched_uni.rank_scenarios():
         assert r.probability == pytest.approx(1.0 / len(SCENARIOS), abs=1e-9)
+
+
+def test_r2_kill_all_mutants_and_edge_hardening() -> None:
+    import numpy as np
+    from python.rl.curriculum_scheduler import PROCEDURAL_SCENARIO_ALIASES, normalize_scenario_name
+
+    # M25 & M26: exact literal table pinning category, severity, and target scenarios for ALL 39 labels.
+    expected_39: dict[str, tuple[str, str, tuple[str, ...]]] = {
+        "lane_drift_left": ("lateral", "non_ideal", ("lane_keep", "merge")),
+        "lane_drift_right": ("lateral", "non_ideal", ("lane_keep", "merge")),
+        "crossed_centerline_left": ("lateral", "bad", ("lane_keep", "curve_speed")),
+        "crossed_shoulder_right": ("lateral", "bad", ("lane_keep", "merge")),
+        "off_road_left": ("lateral", "critical", ("lane_keep", "curve_speed")),
+        "off_road_right": ("lateral", "critical", ("lane_keep", "curve_speed")),
+        "understeer_left": ("turning", "bad", ("curve_speed", "intersection_turn")),
+        "understeer_right": ("turning", "bad", ("curve_speed", "intersection_turn")),
+        "oversteer_left": ("turning", "bad", ("curve_speed", "intersection_turn")),
+        "oversteer_right": ("turning", "bad", ("curve_speed", "intersection_turn")),
+        "cut_corner_left": ("turning", "non_ideal", ("curve_speed", "intersection_turn")),
+        "cut_corner_right": ("turning", "non_ideal", ("curve_speed", "intersection_turn")),
+        "wide_turn_left": ("turning", "non_ideal", ("curve_speed", "intersection_turn")),
+        "wide_turn_right": ("turning", "non_ideal", ("curve_speed", "intersection_turn")),
+        "wrong_turn_direction": ("turning", "critical", ("intersection_turn", "curve_speed")),
+        "stopped_car_overshoot": ("longitudinal", "critical", ("stopped_car",)),
+        "late_braking_lead_car": ("longitudinal", "bad", ("stopped_car", "cut_in")),
+        "tailgating_lead_car": ("longitudinal", "non_ideal", ("stopped_car", "cut_in")),
+        "cut_in_late_yield": ("longitudinal", "bad", ("cut_in", "merge")),
+        "phantom_brake": ("longitudinal", "bad", ("lane_keep", "stopped_car")),
+        "unnecessary_hard_brake": ("longitudinal", "non_ideal", ("stopped_car", "lane_keep")),
+        "harsh_accel": ("longitudinal", "non_ideal", ("lane_keep", "merge")),
+        "speeding_over_limit": ("longitudinal", "non_ideal", ("curve_speed", "lane_keep")),
+        "too_slow_impeding": ("longitudinal", "non_ideal", ("merge", "lane_keep")),
+        "longitudinal_jerk": ("longitudinal", "non_ideal", ("stopped_car", "lane_keep")),
+        "stop_sign_overshoot": ("intersection", "bad", ("intersection_turn", "stopped_car")),
+        "stop_sign_rolling": ("intersection", "non_ideal", ("intersection_turn",)),
+        "red_light_violation": ("intersection", "critical", ("intersection_turn",)),
+        "missed_route_turn": ("intersection", "bad", ("intersection_turn",)),
+        "wrong_lane_for_turn": ("intersection", "non_ideal", ("intersection_turn", "merge")),
+        "harsh_steer_left": ("stability", "non_ideal", ("lane_keep", "curve_speed")),
+        "harsh_steer_right": ("stability", "non_ideal", ("lane_keep", "curve_speed")),
+        "steering_oscillation": ("stability", "bad", ("lane_keep", "curve_speed")),
+        "spinout_yaw": ("stability", "critical", ("curve_speed",)),
+        "collision_front": ("stability", "critical", ("stopped_car", "cut_in")),
+        "collision_side_left": ("stability", "critical", ("cut_in", "merge")),
+        "collision_side_right": ("stability", "critical", ("cut_in", "merge")),
+        "collision_rear": ("stability", "critical", ("stopped_car", "merge")),
+        "aeb_triggered": ("stability", "critical", ("stopped_car", "cut_in")),
+    }
+    assert LABEL_METADATA == expected_39
+
+    # M04: window slice keeps most-recent W sessions (drops old scenario from coverage/counts).
+    s_win = CurriculumScheduler(config=SchedulerConfig(window_sessions=3))
+    s_win.ingest(SessionRecord("old_merge", "merge", 500, {}))
+    for i in range(3):
+        s_win.ingest(SessionRecord(f"lk_{i}", "lane_keep", 500, {}))
+    rmap_win = {r.scenario: r for r in s_win.rank_scenarios()}
+    assert rmap_win["merge"].session_count == 0
+    assert s_win.evaluate_graduation().scenarios_covered == 1
+
+    # M06: pin exact PCG64 sample sequence for seed=5.
+    s_rng = CurriculumScheduler()
+    got_seq = s_rng.sample_next_scenarios(12, seed=5)
+    ref_rng = np.random.Generator(np.random.PCG64(5))
+    ref_idx = ref_rng.choice(len(SCENARIOS), size=12, replace=True, p=np.full(len(SCENARIOS), 1.0 / len(SCENARIOS)))
+    assert got_seq == tuple(SCENARIOS[int(i)] for i in ref_idx)
+
+    # M09: negative frame_count with mistakes grades as 0 frames (score 0.0 / fail).
+    g_neg = grade_session(SessionRecord("neg", "lane_keep", -5, {"lane_drift_left": 3}))
+    assert g_neg.frame_count == 0
+    assert g_neg.score == 0.0
+    assert g_neg.status == "fail"
+
+    # M10: exact min_sessions boundary (5 holds, 6 promotes).
+    s_m10 = CurriculumScheduler(current_tier="seed_bc")
+    for k in range(5):
+        s_m10.ingest(SessionRecord(f"s_{k}", SCENARIOS[k % 4], 300, {}))
+    ev5 = s_m10.evaluate_graduation()
+    assert ev5.action == "hold"
+    assert any("sessions" in r for r in ev5.blocking_reasons)
+    s_m10.ingest(SessionRecord("s_5", SCENARIOS[1], 300, {}))
+    assert s_m10.evaluate_graduation().action == "promote"
+
+    # M13: mean_score is the ONLY blocker on offline_dpo -> must hold!
+    s_m13 = CurriculumScheduler(current_tier="offline_dpo")
+    # 5 non_ideal labels x3 = 15 mistakes/1k (wait: spread across 5 categories -> 3/1k each < 14/1k cap,
+    # bad=0, crit=0, weighted_penalty=15 -> score = 100*exp(-15/25) = 54.88 < 72.0!).
+    five_cat_non_ideal = {
+        "lane_drift_left": 3,
+        "cut_corner_left": 3,
+        "harsh_accel": 3,
+        "stop_sign_rolling": 3,
+        "harsh_steer_left": 3,
+    }
+    for k in range(12):
+        s_m13.ingest(SessionRecord(f"ms_{k}", SCENARIOS[k % 6], 1000, five_cat_non_ideal))
+    ev_m13 = s_m13.evaluate_graduation()
+    assert ev_m13.action == "hold"
+    assert len(ev_m13.blocking_reasons) == 1
+    assert "mean_score" in ev_m13.blocking_reasons[0]
+
+    # M15: max_bad_rate_per_1k blocks guided_rl.
+    s_m15 = CurriculumScheduler(current_tier="guided_rl")
+    for k in range(14):
+        s_m15.ingest(SessionRecord(f"b_{k}", SCENARIOS[k % 6], 1000, {"late_braking_lead_car": 3}))
+    ev_m15 = s_m15.evaluate_graduation()
+    assert ev_m15.action == "hold"
+    assert any("bad_rate" in r for r in ev_m15.blocking_reasons)
+
+    # M16: max_category_rate_per_1k blocks closed_loop_rl.
+    s_m16 = CurriculumScheduler(current_tier="closed_loop_rl")
+    for k in range(20):
+        s_m16.ingest(SessionRecord(f"c_{k}", SCENARIOS[k % 6], 1000, {"lane_drift_left": 3}))
+    ev_m16 = s_m16.evaluate_graduation()
+    assert ev_m16.action == "hold"
+    assert any("worst_category_rate" in r for r in ev_m16.blocking_reasons)
+
+    # M17: seed_bc NEVER demotes (even with high critical rate & apply_transition=True).
+    s_m17 = CurriculumScheduler(current_tier="seed_bc")
+    for k in range(4):
+        s_m17.ingest(SessionRecord(f"sb_{k}", "stopped_car", 200, {"collision_front": 3}))
+    ev_m17 = s_m17.evaluate_graduation(apply_transition=True)
+    assert ev_m17.action == "hold"
+    assert ev_m17.next_tier == "seed_bc"
+    assert s_m17.current_tier == "seed_bc"
+
+    # M18: demotion requires >= 3 sessions (2 sessions with high crit must hold).
+    s_m18 = CurriculumScheduler(current_tier="guided_rl")
+    for k in range(2):
+        s_m18.ingest(SessionRecord(f"d2_{k}", "stopped_car", 200, {"collision_front": 3}))
+    assert s_m18.evaluate_graduation().action == "hold"
+
+    # M22 & M23: exact target-split (/ len(targets)) and direct_scenario_weight pressure.
+    s_m22 = CurriculumScheduler(
+        config=SchedulerConfig(unseen_scenario_bonus=0.0, direct_scenario_weight=0.5, recency_decay=1.0)
+    )
+    # 1 lane_drift_left in 500 frames -> rate=2.0/1k, penalty=2.0, 2 targets (lane_keep, merge).
+    # Each target gets 2.0 / 2 = 1.0; merge ALSO gets direct pressure 0.5 * 2.0 = 1.0 -> total 2.0 vs 1.0!
+    s_m22.ingest(SessionRecord("sp_0", "merge", 500, {"lane_drift_left": 1}))
+    rm22 = {r.scenario: r for r in s_m22.rank_scenarios()}
+    assert rm22["lane_keep"].raw_priority == pytest.approx(1.0)
+    assert rm22["merge"].raw_priority == pytest.approx(2.0)
+
+    # Minor 14: huge counts (10**400, 1e308) never raise OverflowError, never emit Infinity JSON,
+    # and never fall back to uniform!
+    g_huge_int = grade_session(SessionRecord("h1", "stopped_car", 10**400, {"stopped_car_overshoot": 10**400}))
+    assert math.isfinite(g_huge_int.weighted_penalty_per_1k)
+    s_huge = CurriculumScheduler()
+    for sc in SCENARIOS:
+        s_huge.ingest(SessionRecord(f"ok_{sc}", sc, 500, {}))
+    s_huge.ingest(SessionRecord("h2", "stopped_car", 1, {"stopped_car_overshoot": 1e308}))  # type: ignore[dict-item]
+    plan_huge = s_huge.build_plan(batch_size=6, seed=1)
+    # Strict JSON (allow_nan=False) succeeds, and stopped_car stays #1 (not uniform fallback)!
+    json.dumps(plan_huge.to_dict(), allow_nan=False)
+    assert plan_huge.rankings[0].scenario == "stopped_car"
+    assert plan_huge.rankings[0].probability > plan_huge.rankings[-1].probability
+
+    # Minor 15: non-Mapping payloads never crash.
+    assert session_from_classification_dict("a", "lane_keep", None).frame_count == 0  # type: ignore[arg-type]
+    assert session_from_classification_dict("b", "lane_keep", [1, 2]).frame_count == 0  # type: ignore[arg-type]
+    bad_rec = SessionRecord("c", "lane_keep", 100, ["not", "a", "dict"])  # type: ignore[arg-type]
+    assert grade_session(bad_rec).total_mistakes == 0
+    s_nm = CurriculumScheduler()
+    s_nm.ingest(bad_rec)
+    assert len(s_nm.rank_scenarios()) == 6
+
+    # Nit 17: SchedulerConfig validates window_sessions type, demotion cap, score mins, severity_weights.
+    with pytest.raises(ValueError):
+        SchedulerConfig(window_sessions=10.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SchedulerConfig(window_sessions=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SchedulerConfig(demotion_critical_rate_per_1k=float("nan"))
+    with pytest.raises(ValueError):
+        SchedulerConfig(pass_score_min=40.0, warn_score_min=60.0)
+    with pytest.raises(ValueError):
+        SchedulerConfig(severity_weights={"non_ideal": -1.0, "bad": 3.0, "critical": 8.0})
+
+    # Nit 18: coarse/unknown-only session downgrades status from "pass" to "warn".
+    g_coarse = grade_session(SessionRecord("coarse", "lane_keep", 500, {"lane_drift": 5}))
+    assert g_coarse.unknown_label_count == 5
+    assert g_coarse.status == "warn"
+
+    # Nit 19: PR #390 procedural_scenarios alias normalization.
+    assert PROCEDURAL_SCENARIO_ALIASES["lane_merge"] == "merge"
+    assert normalize_scenario_name("sharp_curve") == "curve_speed"
+    assert normalize_scenario_name("lead_hard_brake") == "stopped_car"
+    assert normalize_scenario_name("cut_in") == "cut_in"

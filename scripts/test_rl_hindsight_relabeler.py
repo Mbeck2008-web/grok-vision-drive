@@ -695,6 +695,353 @@ def _run_real_clip_smoke(clip_dir: Path) -> None:
     )
 
 
+
+# ---------------------------------------------------------------------------
+# R2 regression tests (Skeptic 2 PR #388 R1 fix list)
+# ---------------------------------------------------------------------------
+import copy as _copy  # noqa: E402
+
+from python.rl.hindsight_relabeler import _shape_speed_profile  # noqa: E402
+
+
+def _rate_rows(hz: float, duration_s: float = 40.0, anchor_t: float = 20.0):
+    """Straight constant-speed drive at a given sample rate; returns (rows, anchor_index)."""
+    dt = 1.0 / hz
+    n = int(round(duration_s * hz)) + 1
+    rows = []
+    for i in range(n):
+        t = i * dt
+        rows.append(
+            {
+                "i": i,
+                "t": t,
+                "ego": {
+                    "sim_t": t,
+                    "pos": [0.0, 12.0 * t],
+                    "dir": [0.0, 1.0],
+                    "speed_mps": 12.0,
+                    "yaw_rate": 0.0,
+                    "damage": 0.0,
+                },
+                "traffic": [],
+            }
+        )
+    return rows, int(round(anchor_t * hz))
+
+
+class TestR2SpeedProfileBackwardPass(unittest.TestCase):
+    """Major 1: backward deceleration pass must run on the caps BEFORE the forward pass."""
+
+    def test_downstream_cap_propagates_backward_pre_curve_braking(self):
+        t_grid = np.asarray(PLAN_T_IDXS, dtype=np.float64)
+        v_cap = np.where(t_grid >= 2.0, 5.0, 20.0)
+        v = _shape_speed_profile(t_grid, 20.0, v_cap, a_lon_min=-4.5, a_lon_max=2.5)
+        before = np.where(t_grid < 2.0)[0]
+        # Braking must start before the cap drop (old code held 20 m/s until the drop).
+        self.assertLess(float(v[before[-1]]), 15.0)
+        self.assertLess(float(v[before[1]]), 20.0 - 1e-6)
+        # Speed decreases monotonically toward the curve.
+        self.assertTrue(np.all(np.diff(v[t_grid <= 2.0 + 1e-9]) <= 1e-9))
+        # Decel never harder than a_lon_min.
+        acc = np.diff(v) / np.diff(t_grid)
+        self.assertGreaterEqual(float(acc.min()), -4.5 - 1e-6)
+        # Once the curve cap is reachable it is respected.
+        reach = np.where(t_grid >= 2.0 + 15.0 / 4.5)[0]
+        self.assertLessEqual(float(v[reach[0]]), 5.0 + 1e-6)
+
+    def test_backward_pass_matches_reference_on_random_caps(self):
+        t_grid = np.asarray(PLAN_T_IDXS, dtype=np.float64)
+        rng = np.random.default_rng(7)
+        for _ in range(50):
+            vc = rng.uniform(0.0, 30.0, size=len(t_grid))
+            v0 = float(rng.uniform(0.0, 30.0))
+            lim = vc.copy()
+            for i in range(len(t_grid) - 2, -1, -1):
+                lim[i] = min(lim[i], lim[i + 1] + 4.5 * float(t_grid[i + 1] - t_grid[i]))
+            ref = [v0]
+            for i in range(1, len(t_grid)):
+                dt = float(t_grid[i] - t_grid[i - 1])
+                ref.append(max(max(0.0, ref[-1] - 4.5 * dt), min(ref[-1] + 2.5 * dt, lim[i])))
+            got = _shape_speed_profile(t_grid, v0, vc, -4.5, 2.5)
+            np.testing.assert_allclose(got, ref, atol=1e-9)
+
+
+class TestR2TimeBasedWindowsMultiRate(unittest.TestCase):
+    """Major 2: hard-failure windows and the 10 s horizon are bounded by sim_t at any rate."""
+
+    RATES = (10.0, 20.0, 60.0, 100.0)
+
+    def test_horizon_parity_with_plan_labels_all_rates(self):
+        for hz in self.RATES:
+            with self.subTest(hz=hz):
+                rows, a = _rate_rows(hz)
+                ref_plan, ref_mask = extract_plan_labels(rows)
+                res = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=a), rows)
+                self.assertEqual(int(ref_mask[a].sum()), PLAN_STEPS)
+                self.assertEqual(int(res.rejected.plan_mask.sum()), PLAN_STEPS)
+                self.assertAlmostEqual(res.future_s, 10.0, places=6)
+                np.testing.assert_allclose(res.rejected.plan_traj, ref_plan[a], atol=1e-6)
+                np.testing.assert_allclose(res.rejected.plan_mask, ref_mask[a], atol=1e-6)
+
+    def test_ttc_hazard_at_plus_1s_detected_all_rates(self):
+        for hz in self.RATES:
+            with self.subTest(hz=hz):
+                rows, a = _rate_rows(hz)
+                j = a + int(round(1.0 * hz))
+                t = rows[j]["ego"]["sim_t"]
+                rows[j]["ego"]["speed_mps"] = 15.0
+                rows[j]["traffic"] = [{"pos": [0.0, 12.0 * t + 5.0], "vel": [0.0, 0.0]}]
+                res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+                self.assertAlmostEqual(res.metrics["min_ttc_s"], 5.0 / 15.0, places=6)
+                self.assertIn("severe_ttc_blocked", res.sim_rewind_reasons)
+
+    def test_ttc_outside_plus_2s_window_ignored_all_rates(self):
+        for hz in self.RATES:
+            with self.subTest(hz=hz):
+                rows, a = _rate_rows(hz)
+                j = a + int(round(3.0 * hz))
+                t = rows[j]["ego"]["sim_t"]
+                rows[j]["ego"]["speed_mps"] = 15.0
+                rows[j]["traffic"] = [{"pos": [0.0, 12.0 * t + 5.0], "vel": [0.0, 0.0]}]
+                res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+                self.assertEqual(res.metrics["min_ttc_s"], -1.0)
+                self.assertNotIn("severe_ttc_blocked", res.sim_rewind_reasons)
+
+    def test_damage_at_plus_2_5s_detected_all_rates(self):
+        for hz in self.RATES:
+            with self.subTest(hz=hz):
+                rows, a = _rate_rows(hz)
+                for i in range(a + int(round(2.5 * hz)), len(rows)):
+                    rows[i]["ego"]["damage"] = 0.5
+                res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+                self.assertAlmostEqual(res.metrics["damage_delta"], 0.5, places=6)
+                self.assertIn("collision_damage", res.sim_rewind_reasons)
+
+    def test_spin_out_at_plus_1_5s_detected_all_rates(self):
+        for hz in self.RATES:
+            with self.subTest(hz=hz):
+                rows, a = _rate_rows(hz)
+                rows[a + int(round(1.5 * hz))]["ego"]["yaw_rate"] = 2.0
+                res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+                self.assertAlmostEqual(res.metrics["max_yaw_rate_rps"], 2.0, places=6)
+                self.assertIn("spin_out", res.sim_rewind_reasons)
+
+    def test_spin_out_outside_plus_3s_window_ignored_all_rates(self):
+        for hz in self.RATES:
+            with self.subTest(hz=hz):
+                rows, a = _rate_rows(hz)
+                rows[a + int(round(3.5 * hz))]["ego"]["yaw_rate"] = 2.0
+                res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=a), rows)
+                self.assertEqual(res.metrics["max_yaw_rate_rps"], 0.0)
+                self.assertNotIn("spin_out", res.sim_rewind_reasons)
+
+
+class TestR2ReviewMinorsAndNits(unittest.TestCase):
+    """Minor 3/4/5 and Nits 14/15/16."""
+
+    def test_segment_boundary_no_bleed_damage_yaw_ttc(self):
+        rows, a = _rate_rows(10.0)
+        boundary = a + 30  # +3.0 s
+        for i, r in enumerate(rows):
+            r["segment"] = 0 if i < boundary else 1
+            if i >= boundary:
+                r["ego"]["damage"] = 1.0
+                r["ego"]["yaw_rate"] = 3.0
+        # TTC hazard in the next segment, still inside the [t_ev-0.5, t_ev+2.0] window
+        res = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=a), rows)
+        self.assertEqual(res.metrics["damage_delta"], 0.0)
+        self.assertEqual(res.metrics["max_yaw_rate_rps"], 0.0)
+        self.assertNotIn("collision_damage", res.sim_rewind_reasons)
+        self.assertNotIn("spin_out", res.sim_rewind_reasons)
+
+        rows2, a2 = _rate_rows(10.0)
+        b2 = a2 + 15  # +1.5 s
+        for i, r in enumerate(rows2):
+            r["segment"] = 0 if i < b2 else 1
+        j = a2 + 18  # +1.8 s, inside TTC window but in segment 1
+        t = rows2[j]["ego"]["sim_t"]
+        rows2[j]["ego"]["speed_mps"] = 15.0
+        rows2[j]["traffic"] = [{"pos": [0.0, 12.0 * t + 5.0], "vel": [0.0, 0.0]}]
+        res2 = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=a2), rows2)
+        self.assertEqual(res2.metrics["min_ttc_s"], -1.0)
+        self.assertNotIn("severe_ttc_blocked", res2.sim_rewind_reasons)
+        # Same hazard inside the anchor's own segment is still detected.
+        for r in rows2:
+            r["segment"] = 0
+        res3 = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=a2), rows2)
+        self.assertIn("severe_ttc_blocked", res3.sim_rewind_reasons)
+
+    def test_rewind_only_mistakes_do_not_inflate_retrain_triggers(self):
+        buf = MixedReplayBuffer(trigger_config=RetrainTriggerConfig(min_interval_s=3600.0, mistake_count_threshold=5))
+        buf.add_clean(ReplayEntry("c1", "clean", "c", 1.0, "clean"))
+        for i in range(5):
+            buf.add_mistake(ReplayEntry(f"m{i}", "mistake", "c", float(i), "bad", needs_sim_rewind=True))
+        self.assertEqual(buf.mistake_count, 5)
+        self.assertEqual(buf.new_mistakes_since_retrain, 0)
+        dec = buf.check_retrain_trigger(now_s=10.0)
+        self.assertFalse(dec.should_retrain)
+        dec_late = buf.check_retrain_trigger(now_s=100000.0)
+        self.assertFalse(dec_late.should_retrain)
+        # Trainable mistakes still count.
+        buf.add_mistake(ReplayEntry("ok", "mistake", "c", 6.0, "bad"))
+        self.assertEqual(buf.new_mistakes_since_retrain, 1)
+        # When rewind entries are sampled, they are trainable and count.
+        buf2 = MixedReplayBuffer(include_sim_rewind_in_sample=True)
+        buf2.add_mistake(ReplayEntry("r0", "mistake", "c", 0.0, "bad", needs_sim_rewind=True))
+        self.assertEqual(buf2.new_mistakes_since_retrain, 1)
+
+    def test_lane_valid_none_or_non_numeric_does_not_crash(self):
+        rows, gt = _make_synthetic_drive(duration_s=35.0, dt=0.1, speed_mps=12.0)
+        for bad in (None, "x", float("nan"), True):
+            g2 = _copy.deepcopy(gt)
+            g2[180]["tech"]["lane_gt_valid"][0] = bad
+            res = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=180), rows, gt_rows=g2)
+            self.assertTrue(np.all(np.isfinite(res.chosen.plan_traj)))
+        g3 = _copy.deepcopy(gt)
+        g3[180]["tech"]["lane_gt_valid"] = [None, None, None] * 4
+        res = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=180), rows, gt_rows=g3)
+        self.assertEqual(res.relabel_source, "pre_event_spline")
+
+    def test_priority_documented_as_reserved(self):
+        import python.rl.replay_buffer as rb
+
+        src = Path(rb.__file__).read_text(encoding="utf-8")
+        self.assertIn("priority: float = 1.0  # reserved", src)
+
+    def test_json_export_rejects_nan_payload(self):
+        tmp = Path(tempfile.mkdtemp(prefix="gvd_rl_nan_"))
+        try:
+            buf = MixedReplayBuffer(seed=1)
+            buf.add_clean(ReplayEntry("c0", "clean", "c", 1.0, "clean", {"v": float("nan")}))
+            with self.assertRaises(ValueError):
+                buf.save(tmp / "buf.json")
+            self.assertFalse((tmp / "buf.json").exists())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_jsonl_export_strict_and_roundtrip(self):
+        tmp = Path(tempfile.mkdtemp(prefix="gvd_rl_strict_"))
+        try:
+            rows, gt = _make_synthetic_drive(duration_s=35.0, dt=0.1, speed_mps=12.0)
+            with (tmp / "state.jsonl").open("w", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+            out = tmp / "out.jsonl"
+            relabel_clip(tmp, [FlaggedSegment("s", "bad", "lane_drift", frame_index=180)], out_path=out)
+            txt = out.read_text(encoding="utf-8")
+            self.assertNotIn("NaN", txt)
+            self.assertNotIn("Infinity", txt)
+            json.loads(txt.splitlines()[0], parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_config_validates_hard_lon_and_positive_bounds(self):
+        RelabelConfig()  # defaults valid
+        with self.assertRaises(ValueError):
+            RelabelConfig(a_lon_hard_min_mps2=-2.0)  # > a_lon_min (-4.5)
+        with self.assertRaises(ValueError):
+            RelabelConfig(a_lon_hard_min_mps2=float("nan"))
+        RelabelConfig(a_lon_hard_min_mps2=-4.5)  # equal allowed
+        for name in ("max_gap_s", "horizon_s", "min_ttc_s", "hard_ttc_s"):
+            for bad in (0.0, -1.0, float("nan"), float("inf")):
+                with self.subTest(name=name, bad=bad):
+                    with self.assertRaises(ValueError):
+                        RelabelConfig(**{name: bad})
+
+
+class TestR2MutantKillers(unittest.TestCase):
+    """Kill Skeptic 2 surviving mutants M02, M03, M05, M06, M07, M13, M14."""
+
+    def test_m02_context_stops_at_time_gap(self):
+        rows, _ = _make_synthetic_drive(duration_s=40.0, dt=0.1, speed_mps=10.0)
+        base = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=200), rows)
+        self.assertAlmostEqual(base.context_s, 20.0, places=3)
+        r2 = _copy.deepcopy(rows)
+        for i in range(150):  # 2 s hole between frames 149 and 150 (> max_gap_s)
+            r2[i]["ego"]["sim_t"] -= 2.0
+        res = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=200), r2)
+        self.assertAlmostEqual(res.context_s, 5.0, places=3)
+        self.assertEqual(res.context_frames, 51)
+        self.assertFalse(res.context_complete)
+
+    def test_m03_context_stops_at_segment_boundary(self):
+        rows, _ = _make_synthetic_drive(duration_s=40.0, dt=0.1, speed_mps=10.0)
+        for i, r in enumerate(rows):
+            r["segment"] = 0 if i < 150 else 1
+        res = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=200), rows)
+        self.assertAlmostEqual(res.context_s, 5.0, places=3)
+        self.assertFalse(res.context_complete)
+
+    def test_m05_curvature_speed_cap_loop_slows_chosen(self):
+        rows, _ = _make_synthetic_drive(
+            duration_s=40.0, dt=0.1, speed_mps=20.0, yaw_rate_rps=0.2, include_gt=False
+        )
+        res = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=200), rows)
+        self.assertEqual(res.relabel_source, "pre_event_spline")
+        v = res.chosen.plan_traj[:, 3]
+        self.assertLess(float(v.min()), 17.0)
+
+    def test_m06_ttc_reason_cuts_target_speed(self):
+        rows, gt = _make_synthetic_drive(duration_s=40.0, dt=0.1, speed_mps=16.0)
+        res_ttc = relabel_segment(FlaggedSegment("e", "non_ideal", "ttc_aeb", frame_index=200), rows, gt_rows=gt)
+        res_lane = relabel_segment(FlaggedSegment("e", "non_ideal", "lane_drift", frame_index=200), rows, gt_rows=gt)
+        self.assertAlmostEqual(float(res_lane.chosen.plan_traj[-1, 3]), 16.0, places=2)
+        self.assertAlmostEqual(float(res_ttc.chosen.plan_traj[-1, 3]), 8.0, places=2)
+        self.assertLess(float(res_ttc.chosen.plan_action[1]), -0.5)
+
+    def test_m07_severe_heading_error_triggers_rewind(self):
+        rows, gt = _make_synthetic_drive(duration_s=35.0, dt=0.1, speed_mps=12.0)
+        g2 = _copy.deepcopy(gt)
+        g2[180]["tech"]["heading_err_rad"] = 0.9
+        res = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=180), rows, gt_rows=g2)
+        self.assertIn("severe_heading_error", res.sim_rewind_reasons)
+        self.assertTrue(res.needs_sim_rewind)
+        g3 = _copy.deepcopy(gt)
+        g3[180]["tech"]["heading_err_rad"] = -0.9
+        res_neg = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=180), rows, gt_rows=g3)
+        self.assertIn("severe_heading_error", res_neg.sim_rewind_reasons)
+        ok = relabel_segment(FlaggedSegment("e", "bad", "lane_drift", frame_index=180), rows, gt_rows=gt)
+        self.assertNotIn("severe_heading_error", ok.sim_rewind_reasons)
+
+    def test_m13_dedup_does_not_recount_new_mistakes(self):
+        buf = MixedReplayBuffer(seed=1)
+        buf.add_mistake(ReplayEntry("m0", "mistake", "c", 1.0, "bad", {"v": 1}))
+        buf.add_mistake(ReplayEntry("m0", "mistake", "c", 2.0, "bad", {"v": 2}))
+        self.assertEqual(buf.mistake_count, 1)
+        self.assertEqual(buf.new_mistakes_since_retrain, 1)
+        self.assertEqual(buf.mistake_entries[0].payload["v"], 2)
+
+    def test_m14_shortfall_backfilled_from_clean_pool(self):
+        buf = MixedReplayBuffer(seed=3, mistake_ratio=0.5)
+        for i in range(6):
+            buf.add_clean(ReplayEntry(f"c{i}", "clean", "c", float(i), "clean"))
+        batch = buf.sample_batch(4)  # wants 2 mistakes, pool empty -> backfill from clean
+        self.assertEqual(len(batch), 4)
+        self.assertTrue(all(e.pool == "clean" for e in batch))
+        buf.add_mistake(ReplayEntry("m0", "mistake", "c", 9.0, "bad"))
+        batch2 = buf.sample_batch(4)
+        self.assertEqual(len(batch2), 4)
+        self.assertEqual(sum(1 for e in batch2 if e.pool == "mistake"), 1)
+
+    def test_m12_feasibility_lon_hard_limit_enforced(self):
+        # hard limit == comfort decel limit: a max-braking chosen profile lands a few 1e-6
+        # below -4.5 after float32 rounding -> must be flagged infeasible_counterfactual.
+        from python.rl.hindsight_relabeler import _compute_max_a_lat_and_min_a_lon
+
+        rows, gt = _make_synthetic_drive(duration_s=40.0, dt=0.1, speed_mps=27.037314542276437)
+        cfg = RelabelConfig(a_lon_hard_min_mps2=-4.5)
+        seg = FlaggedSegment(
+            "e", "non_ideal", "speed_overshoot", frame_index=200, metadata={"target_speed_mps": 3.0733861572708974}
+        )
+        res = relabel_segment(seg, rows, gt_rows=gt, config=cfg)
+        _, mn = _compute_max_a_lat_and_min_a_lon(
+            res.chosen.plan_traj, res.chosen.plan_mask, np.asarray(PLAN_T_IDXS, dtype=np.float64)
+        )
+        self.assertLess(mn, cfg.a_lon_hard_min_mps2 - 1e-6)
+        self.assertFalse(res.feasibility_ok)
+        self.assertIn("infeasible_counterfactual", res.sim_rewind_reasons)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--real-clip", type=Path, default=None, help="Optional BeamNG clip dir for smoke trace")

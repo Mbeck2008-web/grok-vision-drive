@@ -149,6 +149,15 @@ class RelabelConfig:
             raise ValueError("a_lon_max_mps2 must be finite > 0")
         if not math.isfinite(self.recovery_time_s) or self.recovery_time_s <= 0.0:
             raise ValueError("recovery_time_s must be finite > 0")
+        if not math.isfinite(self.a_lon_hard_min_mps2) or self.a_lon_hard_min_mps2 > self.a_lon_min_mps2:
+            raise ValueError(
+                f"a_lon_hard_min_mps2 must be finite and <= a_lon_min_mps2 ({self.a_lon_min_mps2}), "
+                f"got {self.a_lon_hard_min_mps2}"
+            )
+        for _name in ("max_gap_s", "horizon_s", "min_ttc_s", "hard_ttc_s"):
+            _val = float(getattr(self, _name))
+            if not math.isfinite(_val) or _val <= 0.0:
+                raise ValueError(f"{_name} must be finite > 0, got {_val}")
 
 
 @dataclass
@@ -383,7 +392,8 @@ def _extract_lane_gt_poly(gt_row: Mapping[str, Any] | None) -> tuple[np.ndarray 
             idx = 3 * k
             if idx >= len(lane_gt) or idx >= len(lane_valid):
                 break
-            if float(lane_valid[idx]) >= 0.5:
+            valid_k = _finite_float(lane_valid[idx])
+            if valid_k is not None and valid_k >= 0.5:
                 cx = _finite_float(lane_gt[idx])
                 la_f = _finite_float(la)
                 if cx is not None and la_f is not None:
@@ -408,11 +418,39 @@ def _extract_lane_gt_poly(gt_row: Mapping[str, Any] | None) -> tuple[np.ndarray 
     return None, heading_err, off_road
 
 
-def _estimate_min_ttc(state_rows: Sequence[Mapping[str, Any]], anchor: int, sim_t: np.ndarray) -> float:
-    """Estimate minimum forward TTC [s] to same-corridor lead traffic around anchor."""
+def _segment_bounds(anchor: int, segment_col: Sequence[Any] | None, n: int) -> tuple[int, int]:
+    """Inclusive [lo, hi] index range of the contiguous segment run containing ``anchor``.
+
+    Without a segment column the whole clip is one run. Keeps hard-failure windows
+    (TTC / damage / yaw rate) from bleeding across ``segment`` boundaries.
+    """
+    if segment_col is None:
+        return 0, n - 1
+    seg_id = segment_col[anchor]
+    lo = anchor
+    while lo > 0 and segment_col[lo - 1] == seg_id:
+        lo -= 1
+    hi = anchor
+    while hi + 1 < n and segment_col[hi + 1] == seg_id:
+        hi += 1
+    return lo, hi
+
+
+def _estimate_min_ttc(
+    state_rows: Sequence[Mapping[str, Any]],
+    anchor: int,
+    sim_t: np.ndarray,
+    segment_col: Sequence[Any] | None = None,
+) -> float:
+    """Estimate minimum forward TTC [s] to same-corridor lead traffic in [t_ev - 0.5 s, t_ev + 2.0 s].
+
+    The window is bounded by sim_t (not frame counts) so it is identical in physical
+    seconds at any clip rate, and never crosses a segment boundary.
+    """
     t_ev = float(sim_t[anchor]) if np.isfinite(sim_t[anchor]) else None
     min_ttc = float("inf")
-    for idx in range(max(0, anchor - 5), min(len(state_rows), anchor + 15)):
+    seg_lo, seg_hi = _segment_bounds(anchor, segment_col, len(state_rows))
+    for idx in range(seg_lo, seg_hi + 1):
         if t_ev is not None and np.isfinite(sim_t[idx]):
             if sim_t[idx] < t_ev - 0.5 or sim_t[idx] > t_ev + 2.0:
                 continue
@@ -513,23 +551,28 @@ def _shape_speed_profile(
     a_lon_min: float,
     a_lon_max: float,
 ) -> np.ndarray:
-    """Compute smooth rate-limited speed profile starting at v0 respecting [a_lon_min, a_lon_max]."""
+    """Compute smooth rate-limited speed profile starting at v0 respecting [a_lon_min, a_lon_max].
+
+    1. Backward pass on the caps first: lower each earlier cap so a downstream low-speed
+       cap (e.g. a curve) can be reached with deceleration no harder than a_lon_min.
+    2. Forward pass from v0: track the (backward-propagated) caps within the accel/decel limits.
+    """
     k = len(t_grid)
+    # Backward pass on v_cap_profile: v_lim[i] <= v_lim[i+1] + |a_lon_min| * dt
+    v_lim = np.asarray([max(0.0, float(c)) for c in v_cap_profile], dtype=np.float64)
+    for i in range(k - 2, -1, -1):
+        dt = max(0.0, float(t_grid[i + 1] - t_grid[i]))
+        v_max_back = v_lim[i + 1] - a_lon_min * dt  # a_lon_min < 0 -> + |a_lon_min| * dt
+        if v_lim[i] > v_max_back:
+            v_lim[i] = max(0.0, v_max_back)
+    # Forward pass from v0 within [a_lon_min, a_lon_max]
     v = np.empty((k,), dtype=np.float64)
     v[0] = max(0.0, float(v0))
-    # Forward pass: accelerate/decelerate toward v_cap_profile within [a_lon_min, a_lon_max]
     for i in range(1, k):
         dt = float(t_grid[i] - t_grid[i - 1])
         v_hi = v[i - 1] + a_lon_max * dt
         v_lo = max(0.0, v[i - 1] + a_lon_min * dt)
-        target = max(0.0, float(v_cap_profile[i]))
-        v[i] = max(v_lo, min(v_hi, target))
-    # Backward pass: ensure we brake early enough for downstream curvature caps
-    for i in range(k - 2, 0, -1):
-        dt = float(t_grid[i + 1] - t_grid[i])
-        v_max_back = v[i + 1] - a_lon_min * dt  # a_lon_min < 0 -> v[i] <= v[i+1] + |a_lon_min|*dt
-        if v[i] > v_max_back:
-            v[i] = max(0.0, v_max_back)
+        v[i] = max(v_lo, min(v_hi, float(v_lim[i])))
     return v
 
 
@@ -688,21 +731,19 @@ def relabel_segment(
         and np.isfinite(speed[anchor])
     )
 
-    # Extract exact #381 rejected trajectory on a local window around anchor for speed
-    win_lo = max(0, anchor - 5)
-    win_hi = min(n, anchor + 500)
-    local_anchor = anchor - win_lo
+    # Extract exact #381 rejected trajectory over the full clip arrays (no fixed frame-count
+    # window, which truncated 100 Hz clips); #381 itself bounds the horizon by sim_t.
     plan_all, mask_all = extract_plan_labels_from_arrays(
-        sim_t=sim_t[win_lo:win_hi],
-        pos=pos[win_lo:win_hi],
-        yaw=yaw[win_lo:win_hi],
-        speed=speed[win_lo:win_hi],
-        segment=(seg_col[win_lo:win_hi] if seg_col is not None else None),
+        sim_t=sim_t,
+        pos=pos,
+        yaw=yaw,
+        speed=speed,
+        segment=seg_col,
         t_idxs=cfg.t_idxs,
         max_gap_s=cfg.max_gap_s,
     )
-    rej_plan = plan_all[local_anchor].astype(np.float32)
-    rej_mask = mask_all[local_anchor].astype(np.float32)
+    rej_plan = plan_all[anchor].astype(np.float32)
+    rej_mask = mask_all[anchor].astype(np.float32)
     rej_act = extract_lookahead_action(
         rej_plan,
         rej_mask,
@@ -735,7 +776,8 @@ def relabel_segment(
 
     # Damage delta in [t_event - 2s, t_event + 5s]
     dmg_vals: list[float] = []
-    for idx in range(max(0, anchor - 40), min(n, anchor + 100)):
+    seg_lo, seg_hi = _segment_bounds(anchor, seg_col, n)
+    for idx in range(seg_lo, seg_hi + 1):
         if np.isfinite(sim_t[idx]) and np.isfinite(damage[idx]):
             if t_ev - 2.0 <= sim_t[idx] <= t_ev + 5.0:
                 dmg_vals.append(float(damage[idx]))
@@ -755,7 +797,7 @@ def relabel_segment(
 
     # Peak yaw rate in [t_event - 1s, t_event + 3s]
     yr_vals: list[float] = []
-    for idx in range(max(0, anchor - 20), min(n, anchor + 60)):
+    for idx in range(seg_lo, seg_hi + 1):
         if np.isfinite(sim_t[idx]) and np.isfinite(yaw_rate[idx]):
             if t_ev - 1.0 <= sim_t[idx] <= t_ev + 3.0:
                 yr_vals.append(abs(float(yaw_rate[idx])))
@@ -763,7 +805,7 @@ def relabel_segment(
     if max_yaw_rate > cfg.max_recoverable_yaw_rate_rps:
         sim_rewind_reasons.append("spin_out")
 
-    min_ttc = _estimate_min_ttc(state_rows, anchor, sim_t)
+    min_ttc = _estimate_min_ttc(state_rows, anchor, sim_t, seg_col)
     if min_ttc < cfg.hard_ttc_s:
         sim_rewind_reasons.append("severe_ttc_blocked")
 
@@ -829,9 +871,6 @@ def relabel_segment(
         sim_rewind_reasons.append("infeasible_counterfactual")
 
     needs_sim_rewind = bool(len(sim_rewind_reasons) > 0)
-    if needs_sim_rewind and relabel_source != "sim_rewind_required" and not anchor_valid:
-        relabel_source = "sim_rewind_required"
-
     # Preference & improvement metrics
     both_valid = (rej_mask >= 0.5) & (chosen_mask >= 0.5)
     if np.any(both_valid):
@@ -928,7 +967,7 @@ def relabel_clip(
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 for item in results:
-                    f.write(json.dumps(item.to_dict(), sort_keys=True) + "\n")
+                    f.write(json.dumps(item.to_dict(), sort_keys=True, allow_nan=False) + "\n")
             os.replace(tmp_name, dst)
         except Exception:
             try:

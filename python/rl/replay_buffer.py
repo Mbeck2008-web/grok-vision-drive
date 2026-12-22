@@ -41,7 +41,7 @@ class ReplayEntry:
     severity: str  # "clean", "non_ideal", "bad"
     payload: dict[str, Any] = field(default_factory=dict)
     needs_sim_rewind: bool = False
-    priority: float = 1.0
+    priority: float = 1.0  # reserved for future prioritized sampling; sample_batch() is uniform
 
     def __post_init__(self) -> None:
         if not self.segment_id:
@@ -203,7 +203,10 @@ class MixedReplayBuffer:
         if len(self._mistake) >= self.mistake_capacity:
             self._mistake.popitem(last=False)
         self._mistake[entry.segment_id] = entry
-        self._new_mistakes += 1
+        # Rewind-only hard failures are not trainable while excluded from sampling,
+        # so they must not inflate the retrain triggers.
+        if self.include_sim_rewind_in_sample or not entry.needs_sim_rewind:
+            self._new_mistakes += 1
 
     def add_relabeled(self, relabeled: Any, *, added_at_s: float) -> None:
         """Convenience helper to ingest a RelabeledSegment directly into the mistake pool."""
@@ -321,7 +324,7 @@ class MixedReplayBuffer:
         fd, tmp_name = tempfile.mkstemp(prefix=".replay_", suffix=".json.tmp", dir=str(dst.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(blob, f, sort_keys=True)
+                json.dump(blob, f, sort_keys=True, allow_nan=False)
             os.replace(tmp_name, dst)
         except Exception:
             try:

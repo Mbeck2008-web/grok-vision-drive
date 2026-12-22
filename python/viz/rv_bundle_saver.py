@@ -665,6 +665,19 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _commit_staged_manifest(
+    tmp_manifest_path: Path, manifest_path: Path, raw_json: bytes
+) -> None:
+    """Atomically publish ``manifest.json``.
+
+    The staged temp file is already fully written and fsynced; publishing goes
+    through ``_atomic_write_bytes`` (temp file + fsync + ``os.replace``) so the
+    manifest commit stays a single atomic replace.
+    """
+    tmp_manifest_path.unlink(missing_ok=True)
+    _atomic_write_bytes(manifest_path, raw_json)
+
+
 def save_rv_bundle(
     bundle: RvBundle,
     bundle_dir: str | Path,
@@ -717,6 +730,8 @@ def save_rv_bundle(
         prefix=".payload.", suffix=".npz.tmp", dir=str(out_dir)
     )
     tmp_npz_path = Path(tmp_npz_name)
+    tmp_manifest_path: Path | None = None
+    backup_npz_path: Path | None = None
     try:
         with os.fdopen(tmp_npz_fd, "wb") as fh:
             if compressed:
@@ -789,14 +804,56 @@ def save_rv_bundle(
                 f"bundle on-disk size {manifest['total_bytes']} B exceeds cap {cap_disk} B"
             )
 
-        os.replace(tmp_npz_path, npz_path)
-        _atomic_write_bytes(manifest_path, raw_json)
-        return manifest
-    except Exception:
+        # Stage the manifest temp file too, so both files are fully written
+        # before either published file is touched.
+        tmp_man_fd, tmp_man_name = tempfile.mkstemp(
+            prefix=".manifest.", suffix=".json.tmp", dir=str(out_dir)
+        )
+        tmp_manifest_path = Path(tmp_man_name)
+        with os.fdopen(tmp_man_fd, "wb") as fh:
+            fh.write(raw_json)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        # Commit payload first, keeping the previous payload as a backup until the
+        # new manifest is committed, so a failed commit rolls back to the old bundle.
+        had_old_npz = npz_path.exists() or npz_path.is_symlink()
+        if had_old_npz:
+            bak_fd, bak_name = tempfile.mkstemp(
+                prefix=f"{DEFAULT_NPZ_FILENAME}.bak.", suffix=".tmp", dir=str(out_dir)
+            )
+            os.close(bak_fd)
+            backup_npz_path = Path(bak_name)
+            os.replace(npz_path, backup_npz_path)
+        npz_published = False
         try:
-            tmp_npz_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            os.replace(tmp_npz_path, npz_path)
+            npz_published = True
+            _commit_staged_manifest(tmp_manifest_path, manifest_path, raw_json)
+        except BaseException:
+            # Roll back payload to its previous state.
+            try:
+                if backup_npz_path is not None:
+                    os.replace(backup_npz_path, npz_path)
+                    backup_npz_path = None
+                elif npz_published or not had_old_npz:
+                    npz_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        if backup_npz_path is not None:
+            try:
+                backup_npz_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return manifest
+    except BaseException:
+        for leftover in (tmp_npz_path, tmp_manifest_path, backup_npz_path):
+            if leftover is not None:
+                try:
+                    leftover.unlink(missing_ok=True)
+                except OSError:
+                    pass
         if not dir_existed:
             try:
                 out_dir.rmdir()

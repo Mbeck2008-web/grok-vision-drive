@@ -1390,6 +1390,206 @@ def test_r2_total_bytes_fixed_point_exact() -> None:
             assert _read_manifest(bdir)["total_bytes"] == on_disk
 
 
+# ---------------------------------------------------------------------------
+# R3 regression tests (Skeptic 2 R2 fix list: atomic overwrite rollback + R2M02/04/07)
+# ---------------------------------------------------------------------------
+
+
+def _dir_listing(bdir: Path) -> list[str]:
+    return sorted(p.name for p in bdir.iterdir())
+
+
+def test_r3_failed_overwrite_rolls_back_existing_bundle() -> None:
+    b_a = _replace(_small_bundle(), bundle_id="bundle_A")
+    b_b = _replace(_small_bundle(n_points=40, seed=7), bundle_id="bundle_B")
+    real_replace = os.replace
+
+    def failing_manifest_replace(src, dst, *args, **kwargs):
+        if Path(dst).name == "manifest.json":
+            raise OSError("injected manifest commit failure")
+        return real_replace(src, dst, *args, **kwargs)
+
+    real_commit = _rbs._commit_staged_manifest
+    real_atomic = _rbs._atomic_write_bytes
+
+    def inject(kind: str):
+        if kind == "os.replace":
+            os.replace = failing_manifest_replace
+        else:
+            def boom(*args, **kwargs):
+                raise OSError("injected manifest commit failure")
+            _rbs._commit_staged_manifest = boom
+            _rbs._atomic_write_bytes = boom
+
+    def restore():
+        os.replace = real_replace
+        _rbs._commit_staged_manifest = real_commit
+        _rbs._atomic_write_bytes = real_atomic
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1) Existing bundle A must survive a failed overwrite by B.
+        bdir = Path(td) / "spot"
+        save_rv_bundle(b_a, bdir)
+        before = {p.name: p.read_bytes() for p in bdir.iterdir()}
+        for kind in ("os.replace", "commit_hook"):
+            inject(kind)
+            try:
+              raised = False
+              try:
+                  save_rv_bundle(b_b, bdir, overwrite=True)
+              except OSError:
+                  raised = True
+            finally:
+              restore()
+            assert raised, f"expected injected manifest commit failure ({kind}) to propagate"
+            assert _dir_listing(bdir) == ["manifest.json", "payload.npz"], _dir_listing(bdir)
+            after = {p.name: p.read_bytes() for p in bdir.iterdir()}
+            assert after == before, f"failed overwrite ({kind}) must leave bundle A byte-identical"
+            rep = verify_rv_bundle(bdir)
+            assert rep["ok"] is True, rep
+            _assert_bundles_bit_exact(b_a, load_rv_bundle(bdir))
+
+        # Successful overwrite afterwards still works and leaves no temp/backup files.
+        save_rv_bundle(b_b, bdir, overwrite=True)
+        assert _dir_listing(bdir) == ["manifest.json", "payload.npz"], _dir_listing(bdir)
+        _assert_bundles_bit_exact(b_b, load_rv_bundle(bdir))
+
+        # 2) Fresh directory: failed manifest commit must not leave a lone payload.
+        fresh = Path(td) / "fresh"
+        inject("os.replace")
+        try:
+            raised = False
+            try:
+                save_rv_bundle(b_b, fresh)
+            except OSError:
+                raised = True
+        finally:
+            restore()
+        assert raised
+        assert not fresh.exists() or _dir_listing(fresh) == [], (
+            _dir_listing(fresh) if fresh.exists() else None
+        )
+
+
+def _forge_central_sizes_r3(raw: bytes, new_size: int) -> bytes:
+    data = bytearray(raw)
+    idx = 0
+    while True:
+        j = data.find(b"PK\x01\x02", idx)
+        if j < 0:
+            break
+        struct.pack_into("<I", data, j + 24, new_size)
+        idx = j + 4
+    return bytes(data)
+
+
+def _count_streamed_bytes():
+    counter = {"n": 0}
+    real_read = zipfile.ZipExtFile.read
+
+    def spy_read(self, n=-1):
+        chunk = real_read(self, n)
+        counter["n"] += len(chunk)
+        return chunk
+
+    return counter, real_read, spy_read
+
+
+def test_r3_zip_declared_sum_precheck_before_any_decompression() -> None:
+    # R2M02: every member declares <= budget, but the declared sizes sum to > budget.
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "sum_bomb"
+        save_rv_bundle(_small_bundle(n_cams=8), bdir, compressed=True)
+        raw = (bdir / "payload.npz").read_bytes()
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            n_members = len(zf.infolist())
+        assert n_members >= 4
+        cap = 200_000
+        budget = cap + 4096 * n_members
+        per_member = budget * 3 // 4  # each fits the budget, two or more exceed it
+        assert per_member <= budget and 2 * per_member > budget
+        (bdir / "payload.npz").write_bytes(_forge_central_sizes_r3(raw, per_member))
+        m = _read_manifest(bdir)
+        m["uncompressed_bytes"] = 1
+        for k in m["arrays"]:
+            m["arrays"][k]["nbytes"] = 1
+        _write_manifest(bdir, m)
+
+        counter, real_read, spy_read = _count_streamed_bytes()
+        zipfile.ZipExtFile.read = spy_read
+        try:
+            exc = _expect(
+                BundleSizeCapError,
+                lambda: load_rv_bundle(bdir, verify_checksums=False, max_uncompressed_bytes=cap),
+                "expected BundleSizeCapError when declared member sizes sum past the budget",
+            )
+        finally:
+            zipfile.ZipExtFile.read = real_read
+        assert "zip members declare" in str(exc), str(exc)
+        assert counter["n"] == 0, f"decompressed {counter['n']} B before sum pre-check"
+
+
+def _rewrite_zip_members(bdir: Path, members: list) -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in members:
+            zf.writestr(name, data)
+    (bdir / "payload.npz").write_bytes(buf.getvalue())
+    _refresh_npz_integrity(bdir)
+
+
+def _raw_zip_members(bdir: Path) -> list:
+    out = []
+    with zipfile.ZipFile(bdir / "payload.npz") as zf:
+        for zi in zf.infolist():
+            with zf.open(zi) as fh:
+                out.append((zi.filename, fh.read()))
+    return out
+
+
+def test_r3_duplicate_zip_member_rejected() -> None:
+    # R2M04
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "dup"
+        save_rv_bundle(_small_bundle(), bdir)
+        members = _raw_zip_members(bdir)
+        dup = [m for m in members if m[0] == "points/xyz.npy"]
+        assert len(dup) == 1
+        import warnings as _warnings
+
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore", UserWarning)
+            _rewrite_zip_members(bdir, members + dup)
+        with zipfile.ZipFile(bdir / "payload.npz") as zf:
+            names = [zi.filename for zi in zf.infolist()]
+        assert names.count("points/xyz.npy") == 2
+        exc = _expect(
+            BundleIntegrityError,
+            lambda: load_rv_bundle(bdir),
+            "expected BundleIntegrityError for duplicate zip member",
+        )
+        assert "duplicate member" in str(exc), str(exc)
+
+
+def test_r3_trailing_bytes_after_npy_rejected() -> None:
+    # R2M07
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "trail"
+        save_rv_bundle(_small_bundle(), bdir)
+        members = _raw_zip_members(bdir)
+        members = [
+            (name, data + b"\x00TRAILING" if name == "points/xyz.npy" else data)
+            for name, data in members
+        ]
+        _rewrite_zip_members(bdir, members)
+        exc = _expect(
+            BundleIntegrityError,
+            lambda: load_rv_bundle(bdir),
+            "expected BundleIntegrityError for trailing bytes after .npy payload",
+        )
+        assert "trailing bytes" in str(exc), str(exc)
+
+
 def main() -> int:
     tests = [
         test_lossless_round_trip_compressed_and_uncompressed,
@@ -1409,6 +1609,10 @@ def main() -> int:
         test_r2_max_points_argument_validated,
         test_r2_surviving_mutant_killers,
         test_r2_total_bytes_fixed_point_exact,
+        test_r3_failed_overwrite_rolls_back_existing_bundle,
+        test_r3_zip_declared_sum_precheck_before_any_decompression,
+        test_r3_duplicate_zip_member_rejected,
+        test_r3_trailing_bytes_after_npy_rejected,
     ]
     for fn in tests:
         fn()

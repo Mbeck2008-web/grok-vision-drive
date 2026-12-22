@@ -375,6 +375,60 @@ def test_r4_graduation_bad_rate_cap_strict_json() -> None:
     encoded = json.dumps(plan.to_dict(), allow_nan=False)
     assert "1000000000000.0" in encoded or "1e+12" in encoded
 
+
+def test_r5_kill_remaining_6_graduation_mutants() -> None:
+    """Tests-only R5: kills Q02, Q03, Q08, Q09, Q11, Q16."""
+    eq_cfg = SchedulerConfig(warn_score_min=75.0, pass_score_min=75.0, window_sessions=6)
+
+    # Q02, Q09: 1 coarse (oldest) + 5 clean -> holds with coarse_or_unknown_only_sessions_in_window.
+    sched_oldest = CurriculumScheduler(config=eq_cfg)
+    sched_oldest.ingest(SessionRecord("c_old", SCENARIOS[0], 1000, {"lane_drift": 1}))
+    for i in range(1, 6):
+        sched_oldest.ingest(SessionRecord(f"clean_o_{i}", SCENARIOS[i % len(SCENARIOS)], 1000, {}))
+    ev_old = sched_oldest.evaluate_graduation()
+    assert ev_old.action == "hold"
+    assert ev_old.passed is False
+    assert "coarse_or_unknown_only_sessions_in_window" in ev_old.blocking_reasons
+
+    # Q16: 5 clean + 1 coarse (newest) -> holds with coarse_or_unknown_only_sessions_in_window.
+    sched_newest = CurriculumScheduler(config=eq_cfg)
+    for i in range(5):
+        sched_newest.ingest(SessionRecord(f"clean_n_{i}", SCENARIOS[i % len(SCENARIOS)], 1000, {}))
+    sched_newest.ingest(SessionRecord("c_new", SCENARIOS[5 % len(SCENARIOS)], 1000, {"lane_drift": 1}))
+    ev_new = sched_newest.evaluate_graduation()
+    assert ev_new.action == "hold"
+    assert ev_new.passed is False
+    assert "coarse_or_unknown_only_sessions_in_window" in ev_new.blocking_reasons
+
+    # Q03: 6 coarse sessions each with a single unknown label ({"lane_drift": 1}) at warn=75 -> holds.
+    sched_q03 = CurriculumScheduler(config=eq_cfg)
+    for i in range(6):
+        sched_q03.ingest(SessionRecord(f"c1_{i}", SCENARIOS[i % len(SCENARIOS)], 1000, {"lane_drift": 1}))
+    ev_q03 = sched_q03.evaluate_graduation()
+    assert ev_q03.action == "hold"
+    assert ev_q03.passed is False
+    assert "coarse_or_unknown_only_sessions_in_window" in ev_q03.blocking_reasons
+
+    # Q11: 5 clean (>=1200 total frames) + 1 zero-frame coarse session -> holds.
+    sched_q11 = CurriculumScheduler(config=eq_cfg)
+    for i in range(5):
+        sched_q11.ingest(SessionRecord(f"clean_z_{i}", SCENARIOS[i % len(SCENARIOS)], 400, {}))
+    sched_q11.ingest(SessionRecord("c_zero", SCENARIOS[5 % len(SCENARIOS)], 0, {"lane_drift": 1}))
+    ev_q11 = sched_q11.evaluate_graduation()
+    assert ev_q11.action == "hold"
+    assert ev_q11.passed is False
+    assert "coarse_or_unknown_only_sessions_in_window" in ev_q11.blocking_reasons
+
+    # Q08: window_sessions=6: 1 coarse session followed by 6 clean -> coarse ages out, promotes with no coarse reason.
+    sched_q08 = CurriculumScheduler(config=eq_cfg)
+    sched_q08.ingest(SessionRecord("c_aged_out", SCENARIOS[0], 1000, {"lane_drift": 1}))
+    for i in range(6):
+        sched_q08.ingest(SessionRecord(f"clean_w_{i}", SCENARIOS[i % len(SCENARIOS)], 1000, {}))
+    ev_q08 = sched_q08.evaluate_graduation()
+    assert ev_q08.action == "promote"
+    assert ev_q08.passed is True
+    assert "coarse_or_unknown_only_sessions_in_window" not in ev_q08.blocking_reasons
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-W", "error"]))
 

@@ -714,6 +714,205 @@ class MutantKillers(unittest.TestCase):
         self.assertAlmostEqual(s["off_road_fraction"], 0.25, delta=1e-9)
 
 
+class R2ReviewTests(unittest.TestCase):
+    """Skeptic 2 R1 fix list (PR #401)."""
+
+    @staticmethod
+    def state(n=10):
+        return [{"i": i, "t": float(i) * 0.1, "ego": {"sim_t": float(i) * 0.1}} for i in range(n)]
+
+    # item 1
+    def test_off_road_fraction_bounded_mixed(self):
+        gt = []
+        for i in range(10):
+            if i < 2:
+                gt.append({"i": i, "tech": {"lane_gt": [0.0, -1.8, 1.8, 0.0], "lane_gt_valid": [1, 1, 1, 1], "off_road": False}})
+            else:
+                gt.append({"i": i, "tech": {"lane_gt": [float("nan")] * 4, "lane_gt_valid": [0, 0, 0, 0], "off_road": True}})
+        ln = dm.evaluate_rows(self.state(), gt)["lane"]
+        self.assertAlmostEqual(ln["off_road_fraction"], 0.8, delta=1e-12)
+        self.assertEqual(ln["off_road_event_count"], 1)
+
+    def test_off_road_fraction_flag_only(self):
+        gt = [{"i": i, "tech": {"off_road": i >= 5}} for i in range(10)]
+        ln = dm.evaluate_rows(self.state(), gt)["lane"]
+        self.assertTrue(ln["has_gt"])
+        self.assertAlmostEqual(ln["off_road_fraction"], 0.5, delta=1e-12)
+        self.assertIsNone(ln["lane_center_rmse_m"])
+
+    def test_off_road_fraction_err_only_and_bounds(self):
+        rows = straight_rows(40)
+        off = [False] * 40
+        for k in range(10, 20):
+            off[k] = True
+        ln = score(rows, lane_gt_rows(40, [0.1] * 40, None, off))["lane"]
+        self.assertAlmostEqual(ln["off_road_fraction"], 0.25, delta=1e-12)
+        gt = lane_gt_rows(40, [0.1] * 40)
+        for g in gt:
+            g["tech"]["off_road"] = None
+        ln2 = score(rows, gt)["lane"]
+        self.assertEqual(ln2["off_road_fraction"], 0.0)
+
+    # item 2
+    def test_lane_gt_valid_bool_mask(self):
+        state = [{"i": 0, "t": 0.0}, {"i": 1, "t": 0.1}]
+        gt = [{"i": k, "tech": {"lane_gt": [0.5, -1.5, 2.5, 0.5], "lane_gt_valid": [True, True, True, True]}} for k in range(2)]
+        ln = dm.evaluate_rows(state, gt)["lane"]
+        self.assertTrue(ln["has_gt"])
+        self.assertEqual(ln["lane_valid_samples"], 2)
+        self.assertAlmostEqual(ln["lane_center_rmse_m"], 0.5, delta=1e-12)
+        gt2 = [{"i": k, "tech": {"lane_gt": [0.5, -1.5, 2.5, 0.5], "lane_gt_valid": [False, True, True, True]}} for k in range(2)]
+        self.assertFalse(dm.evaluate_rows(state, gt2)["lane"]["has_gt"])
+
+    # item 3
+    def test_unhashable_frame_keys(self):
+        for bad in ([1, 2], {"a": 1}, True):
+            with self.subTest(bad=bad):
+                st = [{"i": bad, "t": k * 0.1} for k in range(3)]
+                gt = [{"i": k, "tech": {"lane_gt": {"lateral_error_m": 0.1}}} for k in range(3)]
+                ln = dm.evaluate_rows(st, gt)["lane"]  # falls back to index matching
+                self.assertAlmostEqual(ln["lane_center_rmse_m"], 0.1, delta=1e-12)
+                st2 = [{"i": k, "t": k * 0.1} for k in range(3)]
+                gt2 = [{"i": bad, "tech": {"lane_gt": {"lateral_error_m": 0.2}}} for _ in range(3)]
+                strict(dm.evaluate_rows(st2, gt2))
+
+    # item 4
+    def test_config_non_mapping(self):
+        for m in (123, [["max_gap_s", 1.0]], ["max_gap_s"], "x"):
+            with self.subTest(m=m):
+                with self.assertRaises(ValueError):
+                    dm.DriveMetricsConfig.from_mapping(m)
+        with tempfile.TemporaryDirectory() as td:
+            clip = write_clip(Path(td) / "clip", synth_rows(10.0, dur=1.0))
+            for payload in ("123", '[["max_gap_s", 1.0]]', '["max_gap_s"]'):
+                cfgp = Path(td) / "c.json"
+                cfgp.write_text(payload)
+                p = subprocess.run([sys.executable, "-m", "python.eval.drive_metrics", str(clip), "--config", str(cfgp)],
+                                   cwd=str(ROOT), capture_output=True, timeout=60)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertNotIn(b"Traceback", p.stderr)
+
+    # item 5
+    def test_rows_total_accounting(self):
+        c = dm.evaluate_rows([{"t": 0.0}, "bad", 123])["clip"]
+        self.assertEqual(c["rows_total"], 3)
+        self.assertEqual(c["rows_used"] + c["rows_dropped"], c["rows_total"])
+        with tempfile.TemporaryDirectory() as td:
+            pth = Path(td) / "c"
+            pth.mkdir()
+            (pth / "state.jsonl").write_text('{"ego": {"sim_t": 0}}\nnot json\n[1,2]\n{"ego": {"sim_t": 0.1}}\n')
+            c2 = dm.evaluate_clip(pth)["clip"]
+            self.assertEqual(c2["rows_total"], 4)
+            self.assertEqual(c2["rows_used"] + c2["rows_dropped"], 4)
+
+    # item 6
+    def test_overflow_safe_rms_and_hypot(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            r = dm.evaluate_rows([{"i": 0, "t": 0.0, "speed": 0.0}, {"i": 1, "t": 0.1, "speed": 1e200}],
+                                 [{"i": 0, "tech": {"lane_gt": {"lateral_error_m": 1e200}}}])
+            st = dm._stats([1e200, -1e200, 1e200])
+        a = r["comfort"]["a_lon"]
+        self.assertIsNotNone(a["rms"])
+        self.assertAlmostEqual(a["rms"] / 1e201, 1.0, delta=1e-9)  # (1e200 - 0) / 0.1 s
+        self.assertIsNotNone(r["lane"]["lane_center_rmse_m"])
+        self.assertAlmostEqual(r["lane"]["lane_center_rmse_m"] / 1e200, 1.0, delta=1e-9)
+        self.assertAlmostEqual(st["rms"] / 1e200, 1.0, delta=1e-9)
+        strict(r)
+        smp = dm._parse_state_row({"t": 0.0, "ego": {"sim_t": 0.0, "dir": [1.5e308, 1.5e308], "vel": [1.5e308, 1.5e308]}}, 0)
+        # |vel| = 2.12e308 exceeds float max: must be treated as missing, never inf
+        self.assertTrue(smp.speed is None or math.isfinite(smp.speed))
+        smp2 = dm._parse_state_row({"t": 0.0, "ego": {"sim_t": 0.0, "vel": [1e308, 1e307]}}, 0)
+        self.assertIsNotNone(smp2.speed)
+        self.assertAlmostEqual(smp2.speed / 1e308, math.sqrt(1.01), delta=1e-9)
+        self.assertAlmostEqual(smp.heading[0], math.sqrt(0.5), delta=1e-12)
+        self.assertAlmostEqual(smp.heading[1], math.sqrt(0.5), delta=1e-12)
+
+    def test_ttc_nonfinite_geometry_skipped(self):
+        st = [
+            {"t": 0.0, "ego": {"sim_t": 0.0, "pos": [-1e308, 1e308], "dir": [1.0, 1.0], "speed_mps": 10.0},
+             "traffic": [{"pos": [1e308, -1e308], "vel": [0.0, 0.0]}]},
+            {"t": 0.1, "ego": {"sim_t": 0.1, "pos": [0.0, 0.0], "dir": [0.0, 1.0], "speed_mps": 10.0},
+             "traffic": [{"pos": [0.0, 10.0], "vel": [0.0, 0.0]}]},
+        ]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            sf = dm.evaluate_rows(st)["safety"]
+        self.assertAlmostEqual(sf["min_ttc_s"], 1.0, delta=1e-12)
+
+    # items 7-15
+    def test_wrap_yaw_minus_pi(self):
+        self.assertEqual(dm.wrap_yaw(-math.pi), math.pi)
+        self.assertEqual(dm.wrap_yaw(math.pi), math.pi)
+
+    def test_num_rejects_bool(self):
+        self.assertIsNone(dm._num(True))
+        self.assertIsNone(dm._num(False))
+        smp = dm._parse_state_row({"t": 0.0, "speed": True, "brake": True}, 0)
+        self.assertIsNone(smp.speed)
+        self.assertIsNone(smp.brake)
+        sf = dm.evaluate_rows([{"t": k * 0.1, "brake": True} for k in range(5)])["safety"]
+        self.assertEqual(sf["hard_brake_event_count"], 0)
+
+    def test_flag_threshold(self):
+        self.assertIs(dm._flag(0.2), False)
+        self.assertIs(dm._flag(0.8), True)
+        self.assertIs(dm._flag(0.5), False)
+
+    def test_stats_magnitudes_all_negative(self):
+        st = dm._stats([-5.0, -3.0, -5.0])
+        self.assertEqual(st["max"], 5.0)
+        self.assertEqual(st["p95"], 5.0)
+        rows = [{"sim_t": k * 0.1, "speed": 20.0 - 0.2 * k} for k in range(20)]  # pure braking, a_lon = -2
+        c = score(rows)["comfort"]
+        for key in ("a_lon", "j_lon"):
+            for s_ in ("rms", "p95", "max"):
+                if c[key][s_] is not None:
+                    self.assertGreaterEqual(c[key][s_], 0.0, f"{key}.{s_}")
+        self.assertAlmostEqual(c["a_lon"]["max"], 2.0, delta=1e-9)
+        self.assertAlmostEqual(c["a_lon"]["p95"], 2.0, delta=1e-9)
+
+    def test_behind_slower_actor_ignored(self):
+        rows = straight_rows(10, actors=lambda t: [{"pos": [10 * t - 10.0, 0.0, 0.0], "vel": [2.0, 0.0, 0.0]}])
+        sf = score(rows)["safety"]
+        self.assertIsNone(sf["min_ttc_s"])
+        self.assertEqual(sf["severe_ttc_count"], 0)
+        smp = dm._Sample(0, 0.0, None, 10.0, 0.0, 0.0, 0.0, 0.0, False, 0.0, (0.0, 0.0), (10.0, 0.0), (1.0, 0.0),
+                         [{"pos": [-10.0, 0.0], "vel": [2.0, 0.0]}], 0, 0.0)
+        self.assertIsNone(dm._ttc_frame(smp, dm.DriveMetricsConfig()))
+
+    def test_two_actors_pick_min_ttc(self):
+        rows = straight_rows(10, actors=lambda t: [{"pos": [10 * t + 50.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0]},
+                                                  {"pos": [10 * t + 20.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0]}])
+        self.assertAlmostEqual(score(rows)["safety"]["min_ttc_s"], 2.0, delta=1e-9)
+        rows2 = straight_rows(10, actors=lambda t: [{"pos": [10 * t + 20.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0]},
+                                                   {"pos": [10 * t + 50.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0]}])
+        self.assertAlmostEqual(score(rows2)["safety"]["min_ttc_s"], 2.0, delta=1e-9)
+
+    def test_exact_boundaries(self):
+        cfg = dm.DriveMetricsConfig()
+        sf = dm.evaluate_rows([{"t": 0.0, "brake": cfg.hard_brake_pedal_thresh}, {"t": 0.1, "brake": 0.0}])["safety"]
+        self.assertEqual(sf["hard_brake_event_count"], 1)
+        sf = dm.evaluate_rows([{"t": 0.0, "brake": cfg.hard_brake_pedal_thresh - 1e-6}, {"t": 0.1, "brake": 0.0}])["safety"]
+        self.assertEqual(sf["hard_brake_event_count"], 0)
+        # dv/dt = -1.125 / 0.25 = -4.5 exactly (all binary-exact values)
+        self.assertEqual((8.875 - 10.0) / 0.25, -cfg.hard_brake_decel_mps2)
+        sf = dm.evaluate_rows([{"t": 0.0, "speed": 10.0}, {"t": 0.25, "speed": 8.875}])["safety"]
+        self.assertEqual(sf["hard_brake_event_count"], 1)
+        sf = dm.evaluate_rows([{"t": 0.0, "ego": {"sim_t": 0.0, "pos": [0, 0], "dir": [1, 0], "speed_mps": 10.0},
+                                "traffic": [{"pos": [15.0, 0.0], "vel": [0.0, 0.0]}]}])["safety"]
+        self.assertEqual(sf["min_ttc_s"], 1.5)
+        self.assertEqual(sf["severe_ttc_count"], 0)
+
+    # item 16
+    def test_utf8_bom(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "state.jsonl").write_bytes(b'\xef\xbb\xbf{"t": 0.0, "speed": 10.0}\n{"t": 0.1, "speed": 10.0}\n')
+            c = dm.evaluate_clip(td)["clip"]
+            self.assertEqual(c["rows_used"], 2)
+            self.assertEqual(c["rows_dropped"], 0)
+
+
 class IoCliTests(unittest.TestCase):
     def run_cli(self, args, enc=None):
         env = dict(os.environ, PYTHONNOUSERSITE="1")

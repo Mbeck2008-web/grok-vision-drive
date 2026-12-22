@@ -96,6 +96,8 @@ class DriveMetricsConfig:
     def from_mapping(cls, m: Mapping[str, Any] | None) -> "DriveMetricsConfig":
         if m is None:
             return cls()
+        if not isinstance(m, Mapping):
+            raise ValueError(f"config must be a JSON object / mapping, got {type(m).__name__}")
         names = {f.name for f in fields(cls)}
         unknown = sorted(set(m) - names)
         if unknown:
@@ -172,10 +174,45 @@ def _vec2(v: Any) -> tuple[float, float] | None:
     return x, y
 
 
+def _frame_key(v: Any) -> Any:
+    """Hashable scalar frame key (int/str; integral finite float), else None."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        return v
+    if isinstance(v, float) and math.isfinite(v) and v.is_integer():
+        return int(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    return None
+
+
 def _seg_key(v: Any) -> Any:
     if v is None or isinstance(v, (str, int, float, bool)):
         return v
     return json.dumps(v, sort_keys=True, default=str)
+
+
+def _rms(a: np.ndarray) -> float:
+    """Overflow-safe RMS of a non-negative array: scale by max before squaring."""
+    if a.size == 0:
+        return 0.0
+    m = float(np.max(a))
+    if not m > 0.0:
+        return 0.0
+    return m * math.sqrt(float(np.mean((a / m) ** 2)))
+
+
+def _hypot(x: float, y: float) -> float:
+    """Overflow-safe hypot."""
+    m = max(abs(x), abs(y))
+    if m == 0.0:
+        return 0.0
+    if not math.isfinite(m):
+        return math.inf
+    return m * math.hypot(x / m, y / m)
 
 
 def _stats(vals: Sequence[float]) -> dict:
@@ -183,7 +220,7 @@ def _stats(vals: Sequence[float]) -> dict:
     if a.size == 0:
         return {"rms": None, "p95": None, "max": None, "n": 0}
     return {
-        "rms": float(np.sqrt(np.mean(a * a))),
+        "rms": _rms(a),
         "p95": float(np.percentile(a, 95.0)),
         "max": float(a.max()),
         "n": int(a.size),
@@ -231,7 +268,7 @@ def load_jsonl(path: str | os.PathLike) -> tuple[list[dict], int]:
     """Return (dict rows, skipped line count). Bad JSON / non-dict lines are skipped."""
     rows: list[dict] = []
     bad = 0
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
         for line in f:
             s = line.strip()
             if not s:
@@ -281,13 +318,18 @@ def _parse_state_row(row: Mapping[str, Any], idx: int) -> _Sample | None:
     speed = _num(_get(row, "ego.speed_mps", "ego.speed", "speed_mps", "speed"))
     vel = _vec2(_get(row, "ego.vel", "vel"))
     if speed is None and vel is not None:
-        speed = math.hypot(vel[0], vel[1])
+        speed = _num(_hypot(vel[0], vel[1]))
     d = _vec2(_get(row, "ego.dir", "dir"))
     heading = None
     yaw = None
-    if d is not None and math.hypot(d[0], d[1]) >= 1e-9:
-        n = math.hypot(d[0], d[1])
-        heading = (d[0] / n, d[1] / n)
+    if d is not None:
+        # scale first so huge finite components cannot overflow the norm
+        dm_ = max(abs(d[0]), abs(d[1]))
+        if dm_ >= 1e-9 and math.isfinite(dm_):
+            sx, sy = d[0] / dm_, d[1] / dm_
+            n = math.hypot(sx, sy)
+            heading = (sx / n, sy / n)
+            yaw = math.atan2(sy, sx)
         yaw = math.atan2(d[1], d[0])
     if yaw is None:
         y = _num(_get(row, "ego.yaw", "ego.heading_rad", "yaw", "heading_rad"))
@@ -303,8 +345,9 @@ def _parse_state_row(row: Mapping[str, Any], idx: int) -> _Sample | None:
     frame = None
     for key in ("i", "frame", "frame_idx"):
         if key in row and row[key] is not None:
-            frame = row[key]
-            break
+            frame = _frame_key(row[key])
+            if frame is not None:
+                break
     return _Sample(
         idx=idx,
         t=t,
@@ -438,12 +481,16 @@ def _ttc_frame(smp: _Sample, cfg: DriveMetricsConfig) -> float | None:
         dx, dy = ap[0] - smp.pos[0], ap[1] - smp.pos[1]
         lon = dx * fx + dy * fy
         lat = dx * rx + dy * ry
+        if not (math.isfinite(lon) and math.isfinite(lat)):
+            continue
         if lon <= 0.0 or lon > cfg.ttc_max_dist_m or abs(lat) > cfg.ttc_lateral_corridor_m:
             continue
         closing = (evx - av[0]) * fx + (evy - av[1]) * fy
         if closing <= 1e-6:
             continue
         ttc = lon / closing
+        if not math.isfinite(ttc):
+            continue
         if best is None or ttc < best:
             best = ttc
     return best
@@ -496,7 +543,7 @@ def _lane_from_gt_row(g: Mapping[str, Any]) -> tuple[float | None, bool | None, 
         valid = src.get("lane_gt_valid")
         ok = True
         if isinstance(valid, (list, tuple)) and len(valid) >= 4:
-            ok = (_num(valid[0]) or 0.0) > 0.5 and (_num(valid[3]) or 0.0) > 0.5
+            ok = _flag(valid[0]) is True and _flag(valid[3]) is True
         elif valid is not None and not isinstance(valid, (list, tuple)):
             ok = _flag(valid) is True
         c5, c10 = _num(lg[0]), _num(lg[3])
@@ -522,8 +569,9 @@ def _lane_metrics(samples: Sequence[_Sample], gt_rows: list[dict] | None, links,
         key = None
         for kk in ("i", "frame", "frame_idx"):
             if kk in g and g[kk] is not None:
-                key = g[kk]
-                break
+                key = _frame_key(g[kk])
+                if key is not None:
+                    break
         parsed.append((key, _num(g.get("sim_t")), _num(g.get("t")), err, off))
     if not any_lane:
         return empty
@@ -538,6 +586,7 @@ def _lane_metrics(samples: Sequence[_Sample], gt_rows: list[dict] | None, links,
     errs: list[float] = []
     active: list[bool] = []
     matched = 0
+    known = 0  # samples with a valid lateral error OR a valid off_road flag
     for k, smp in enumerate(samples):
         hit = None
         if smp.frame is not None and smp.frame in by_frame:
@@ -561,6 +610,8 @@ def _lane_metrics(samples: Sequence[_Sample], gt_rows: list[dict] | None, links,
         if err is not None:
             errs.append(err)
             matched += 1
+        if err is not None or off is not None:
+            known += 1
         is_off = (off is True) or (err is not None and abs(err) > cfg.off_road_lat_err_m)
         active.append(bool(is_off) and (err is not None or off is not None))
     if matched == 0 and not any(active):
@@ -568,17 +619,16 @@ def _lane_metrics(samples: Sequence[_Sample], gt_rows: list[dict] | None, links,
         return out
     cnt, dur = _episodes(active, samples, links)
     a = np.abs(np.asarray(errs, dtype=np.float64))
-    valid_n = sum(1 for x in active if x) + 0
-    denom = max(matched, 1)
+    denom = known
     return {
         "has_gt": True,
         "lane_valid_samples": matched,
-        "lane_center_rmse_m": float(np.sqrt(np.mean(a * a))) if a.size else None,
+        "lane_center_rmse_m": _rms(a) if a.size else None,
         "lane_center_p95_m": float(np.percentile(a, 95.0)) if a.size else None,
         "lane_center_max_m": float(a.max()) if a.size else None,
         "off_road_event_count": cnt,
         "off_road_duration_s": dur,
-        "off_road_fraction": float(sum(active) / denom) if matched else None,
+        "off_road_fraction": float(sum(active) / denom) if denom else None,
     }
 
 
@@ -675,7 +725,7 @@ def evaluate_rows(state_rows: Iterable[Any], gt_rows: list[dict] | None = None,
         "schema_version": SCHEMA_VERSION,
         "clip": {
             "path": clip,
-            "rows_total": len(rows) - sum(1 for r in rows if not isinstance(r, Mapping)) + skipped_lines,
+            "rows_total": len(rows) + skipped_lines,
             "rows_used": n,
             "rows_dropped": bad + skipped_lines + nonmono,
             "rows_nonmonotonic": nonmono,

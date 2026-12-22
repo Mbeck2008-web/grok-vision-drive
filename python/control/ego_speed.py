@@ -16,6 +16,7 @@ When the speed counts as known:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,9 +81,16 @@ def resolve_ego(
     if tech_speed_mps is not None:
         if tech_stale:
             return EgoSpeed(None, "beamngpy", REASON_HEARTBEAT_STALE)
-        return EgoSpeed(max(0.0, float(tech_speed_mps)), "beamngpy", "poll")
+        tech = float(tech_speed_mps)
+        if not math.isfinite(tech):
+            # +inf is not a measured speed (tech's |vel| fallback can overflow): unknown.
+            return EgoSpeed(None, "beamngpy", REASON_EGO_UNKNOWN)
+        return EgoSpeed(max(0.0, tech), "beamngpy", "poll")
     if echo_status in (STATUS_FRESH, STATUS_REPEAT) and echo_speed_mps is not None:
-        return EgoSpeed(max(0.0, float(echo_speed_mps)), "lua", str(echo_status))
+        echo = float(echo_speed_mps)
+        if not math.isfinite(echo):
+            return EgoSpeed(None, "lua", REASON_EGO_UNKNOWN)
+        return EgoSpeed(max(0.0, echo), "lua", str(echo_status))
     if echo_status == STATUS_STALE:
         return EgoSpeed(None, "lua", REASON_ECHO_STALE)
     if echo_status == STATUS_OUTDATED:

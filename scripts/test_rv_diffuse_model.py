@@ -433,26 +433,40 @@ def _detail_checks(rv, tri, out) -> None:
     assert np.array_equal(s[locked], rv[locked].astype(np.float64))         # detail == rv exactly on locked px
 
 
+def _smooth_vs_rv(m, rv, tri, layer=None) -> None:
+    """Default smooth() on a high-detail rv: locked px (tri != UNKNOWN) == rv bit-exact; free px are the model's."""
+    out, st = m.smooth(rv, tri, steps=1, return_status=True, timeout_s=None)
+    assert st["applied"], st
+    locked = tri != UNKNOWN
+    assert locked.any() and np.array_equal(out[locked], rv[locked]), "smooth(): locked px must equal rv bit-exact"
+    free = ~locked if layer is None else (layer == 5)
+    assert free.any() and (out[free] != rv[free]).any(), "smooth(): free px (layer 5 / holes) must not be copied from rv"
+
+
 def test_detail_against_rv_high_detail_and_real_crops() -> None:
-    """Assert detail against rv (not against the model output) on a high-detail synthetic rv and on real val crops
-    (clip015 val snapshot, skipped visibly when the data is absent)."""
+    """Detail against rv (not against the model output), THROUGH smooth() (Skeptic 1856e78 (c)): high-detail synthetic
+    rv (always runs, CI) and real val crops (clip015 val snapshot, skipped visibly when the data is absent)."""
     rng = np.random.default_rng(7)
+    m = _tiny(7)
     for h, w in ((64, 64), (37, 51), (96, 160)):
-        _detail_checks(*_detail_case(rng, h, w))
+        rv, tri, fake = _detail_case(rng, h, w)
+        _detail_checks(rv, tri, fake)                          # legacy projection vs rv (kept)
+        _smooth_vs_rv(m, rv, tri)
     snap = Path(os.environ.get("GVD_RV_VAL_SNAPSHOT", "/workspace/gvd-data/rv_diffuse/zeroshot/val_snapshot/val"))
     files = sorted(snap.glob("*.npz")) if snap.is_dir() else []
     if not files:
         skip_check("test_detail_against_rv_high_detail_and_real_crops", f"real val crops absent ({snap})")
         return
+    import cv2
     from gvd.rv_diffuse.data import iter_pairs
     n = 0
     for f in files[:: max(1, len(files) // 8)][:8]:
         (q,) = list(iter_pairs(f))
         rv, tri = q["rv"], q["tri"]
-        import cv2
-        out = np.clip(cv2.GaussianBlur(rv, (0, 0), 6.0).astype(np.float64) + rng.normal(0, 2, rv.shape), 0, 255)
+        fake = np.clip(cv2.GaussianBlur(rv, (0, 0), 6.0).astype(np.float64) + rng.normal(0, 2, rv.shape), 0, 255)
         if (tri != UNKNOWN).sum() > 64 and (tri == VALID).sum() > 64:
-            _detail_checks(rv, tri, out)
+            _detail_checks(rv, tri, fake)
+            _smooth_vs_rv(m, rv, tri, q.get("layer"))
             n += 1
     assert n > 0, "no real crop had enough locked px"
 

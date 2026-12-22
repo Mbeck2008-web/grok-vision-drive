@@ -99,6 +99,8 @@ def test_fallback_on_exception_returns_rv_logs_and_counts() -> None:
 def test_fallback_on_timeout_via_fake_slow_step() -> None:
     from gvd.rv_diffuse import fallback as FB
     FB.reset_fallback_stats()
+    import threading
+    threads_before = threading.active_count()                                   # recorded BEFORE the calls
     m, p = _tiny(), synth_pair(5, 48, 64)
     real = m.generate
 
@@ -114,8 +116,7 @@ def test_fallback_on_timeout_via_fake_slow_step() -> None:
     assert FB.fallback_stats()["timeout"] == 1 and not np.array_equal(out[p["valid"] == 0], p["rv"][p["valid"] == 0])
     out = m.smooth(p["rv"], p["valid"], steps=1, timeout_s=None)                # None disables the timeout
     assert FB.fallback_stats()["timeout"] == 1
-    import threading
-    assert threading.active_count() == getattr(m, "_threads_before", threading.active_count())  # no helper threads
+    assert threading.active_count() == threads_before, (threading.active_count(), threads_before)  # no helper threads leaked
 
 
 def test_fallback_on_rss_guard() -> None:

@@ -12,10 +12,15 @@ Conditioning on (rv, valid):
     (mask = UNKNOWN fraction per latent px). A 4-channel UNet (SDXS) gets conv_in widened by
     enable_condition() to [z_t | valid/2, z_rv] through a zero-initialised, trainable side conv
     (CondConvIn): zero-shot it is the plain model; the LoRA fine-tune learns to use rv + valid.
-  * pixel rules after decoding (see gvd.rv_diffuse): VALID px keep rv's low band (exact 8x8 masked
-    block means; sigma=4 Gaussian band pulled to rv), MEMORY / UNKNOWN px are free. Default since the
-    2026-12-15 guard fix: strict=True copies every non-hole px (VALID, MEMORY, sky) from rv bit-exact, so only
-    true holes (UNKNOWN) change. strict=False = legacy low-band mode, opt-in only.
+  * 3D conditioning (CHANGE 7:52, Michael): GEO_CHANNELS more zero-init conv_in channels carry per-pixel
+    depth from the fused render + a BEV crop aligned to the render (gvd.rv_diffuse.geometry). They are a
+    separate weight slice computed as its own conv, so with zero weight they add exactly 0.0: step-0 output
+    is bit-identical to the model without them. Missing depth / BEV -> zero planes -> also exactly 0.
+  * pixel rules after decoding (see gvd.rv_diffuse): strict=True (DEFAULT): only true holes (UNKNOWN) may change;
+    every VALID, MEMORY and sky (layer 4) px is copied from rv bit-exact. strict=False (legacy opt-in; default is strict=True):
+    VALID px keep rv's low band only (8x8 block means), MEMORY / UNKNOWN px are free -> visibly smears
+    a frame whose valid px are mostly MEMORY (the zero-shot smear on clip015).
+    (strict=True is the smooth() default on #361 and here; strict=False is only a legacy opt-in.)
 
 Backbone interface (nn.Module): pad_multiple, alphas_cumprod (1-D), encode(x[-1,1]) -> z,
 decode(z) -> x[-1,1], predict_eps(z, t, cond=None) -> eps, lora_root() -> module for LoRA,
@@ -38,6 +43,7 @@ import torch.nn.functional as F
 from . import VALID
 from . import fallback as FB
 from .consistency import check_rv, keep_non_holes, prefill, project_lowband, to_uint8, tri_state
+from .geometry import GEO_CHANNELS, GEO_CONFIG, geo_planes
 
 MAX_STEPS = 4          # documented budget: 1-4 steps (few-step distilled bases, live 1-4 steps)
 LORA_TARGETS = ("to_q", "to_k", "to_v", "to_out.0")
@@ -87,10 +93,18 @@ class CondConvIn(nn.Module):
     """conv_in widened for extra condition channels: base(x[:, :n]) + lora_cond(x[:, n:]).
 
     base frozen; lora_cond zero-initialised (so the widened model starts identical) and trainable.
+    split (channel counts summing to extra, e.g. (5, GEO_CHANNELS)): each group is convolved with its own
+    slice of lora_cond.weight and the results summed, so an all-zero group adds exactly 0.0 (a zero-init
+    group is bit-exact to the model without it, not just close). Input may omit whole trailing groups
+    (= zero planes for them); any other channel count fails in the conv.
     """
 
-    def __init__(self, base: nn.Conv2d, extra: int):
+    def __init__(self, base: nn.Conv2d, extra: int, split: tuple[int, ...] | None = None):
         super().__init__()
+        split = tuple(int(c) for c in (split or (extra,)))
+        if sum(split) != extra or min(split) < 1:
+            raise ValueError(f"split {split} must be positive and sum to {extra}")
+        self.split = split
         self.base = base
         base.requires_grad_(False)
         self.n_base = base.in_channels
@@ -100,7 +114,66 @@ class CondConvIn(nn.Module):
         self.in_channels = base.in_channels + extra
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.base(x[:, :self.n_base]) + self.lora_cond(x[:, self.n_base:])
+        out = self.base(x[:, :self.n_base])
+        if len(self.split) == 1:
+            return out + self.lora_cond(x[:, self.n_base:])
+        c = self.lora_cond
+        have = x.shape[1] - self.n_base
+        a = 0
+        for k in self.split:
+            if a == have:   # trailing groups absent (e.g. no 3D planes passed): they would add exactly 0
+                break
+            out = out + F.conv2d(x[:, self.n_base + a:self.n_base + a + k], c.weight[:, a:a + k].contiguous(), None,
+                                 c.stride, c.padding, c.dilation, c.groups)
+            a += k
+        return out
+
+
+class LoRAConv2d(nn.Module):
+    """Optional conv_in adapter: y = base(x) + up(down(x)); down is base's kernel with rank out channels, up is 1x1.
+
+    base frozen; up zero-init, so wrapping changes nothing until trained.
+    """
+
+    def __init__(self, base: nn.Conv2d, rank: int = 8):
+        super().__init__()
+        if rank < 1:
+            raise ValueError("LoRA rank must be >= 1")
+        self.base = base
+        base.requires_grad_(False)
+        kw = dict(device=base.weight.device, dtype=base.weight.dtype)
+        self.lora_down = nn.Conv2d(base.in_channels, rank, base.kernel_size, stride=base.stride, padding=base.padding,
+                                   bias=False, **kw)
+        self.lora_up = nn.Conv2d(rank, base.out_channels, 1, bias=False, **kw)
+        nn.init.kaiming_uniform_(self.lora_down.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_up.weight)
+        self.in_channels, self.out_channels = base.in_channels, base.out_channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.lora_up(self.lora_down(x))
+
+
+def inject_lora_conv_in(root: nn.Module, rank: int = 8) -> str:
+    """LoRA on the UNet's pretrained conv_in (the widened CondConvIn's base conv when present)."""
+    holder = root["conv_in"] if isinstance(root, nn.ModuleDict) else getattr(root, "conv_in", None)
+    if holder is None:
+        raise ValueError("backbone has no conv_in to adapt")
+    if isinstance(holder, CondConvIn):
+        if isinstance(holder.base, LoRAConv2d):
+            raise ValueError("conv_in already has a LoRA")
+        holder.base = LoRAConv2d(holder.base, rank)
+    elif isinstance(holder, nn.Conv2d):
+        wrapped = LoRAConv2d(holder, rank)
+        if isinstance(root, nn.ModuleDict):
+            root["conv_in"] = wrapped
+        else:
+            root.conv_in = wrapped
+    else:
+        raise ValueError(f"conv_in is a {type(holder).__name__}, not a Conv2d")
+    for n, q in root.named_parameters():
+        if "conv_in" in n and "lora_" in n:
+            q.requires_grad_(True)
+    return "conv_in"
 
 
 def lora_parameters(module: nn.Module) -> list[nn.Parameter]:
@@ -179,9 +252,9 @@ class TinyBackbone(nn.Module):
     def lora_root(self) -> nn.Module:
         return self.unet
 
-    def widen(self, extra: int) -> None:
-        self.unet["conv_in"] = CondConvIn(self.unet["conv_in"], extra)
-        self.cond_mode = "widened"
+    def widen(self, extra: int, split: tuple[int, ...] | None = None, mode: str = "widened") -> None:
+        self.unet["conv_in"] = CondConvIn(self.unet["conv_in"], extra, split)
+        self.cond_mode = mode
 
 
 class DiffusersBackbone(nn.Module):
@@ -251,9 +324,9 @@ class DiffusersBackbone(nn.Module):
     def lora_root(self) -> nn.Module:
         return self.unet
 
-    def widen(self, extra: int) -> None:
-        self.unet.conv_in = CondConvIn(self.unet.conv_in, extra)
-        self.cond_mode = "widened"
+    def widen(self, extra: int, split: tuple[int, ...] | None = None, mode: str = "widened") -> None:
+        self.unet.conv_in = CondConvIn(self.unet.conv_in, extra, split)
+        self.cond_mode = mode
 
 
 # ------------------------------------------------------------------ smoother
@@ -267,13 +340,14 @@ class RVSmoother(nn.Module):
         self.backbone = backbone
         self.strength = float(strength)
         self.seed = int(seed)
+        self.n_geo = 0          # 3D condition planes in conv_in (GEO_CHANNELS after enable_condition(geo=True))
         self.last_smooth_status: dict | None = None
         self.smooth_stats: dict[str, int] = FB.new_object_stats()
 
     @classmethod
     def from_pretrained(cls, name: str | None = None, *, weights_root=None, lora: str | Path | None = None,
-                        lora_rank: int = 4, condition: bool = True, dtype: torch.dtype = torch.float32,
-                        **kw) -> "RVSmoother":
+                        lora_rank: int = 4, condition: bool = True, geo: bool | None = None,
+                        dtype: torch.dtype = torch.float32, **kw) -> "RVSmoother":
         """Load a pinned checkpoint from the weight cache (never downloads; run the fetch script)."""
         from .weights import checkpoint_dir, load_manifest, verify
 
@@ -289,20 +363,59 @@ class RVSmoother(nn.Module):
                                lcm_lora_dir=lcm)
         kw.setdefault("strength", ck.get("strength", 0.5))
         model = cls(bb, **kw)
+        state = meta = None
+        if lora is not None and str(lora).endswith(".safetensors"):
+            from .lora_io import load_lora_file
+            state, meta = load_lora_file(lora)
+            ck_geo = int(meta.get("geo_channels", "0")) > 0   # pre-3D checkpoints have no geo slice
+            if geo is not None and bool(geo) != ck_geo:
+                raise ValueError(f"geo={geo} but {Path(lora).name} was trained with geo={ck_geo}")
+            geo = ck_geo
+            mb = meta.get("backbone")
+            aliases = {name, str(ck.get("repo", "")), Path(str(base)).name}
+            if mb is not None and mb != "tiny" and mb not in aliases:
+                raise ValueError(f"{Path(lora).name} was trained on backbone {mb!r}, not {name!r}")
+            if "geo_config" in meta and json.loads(meta["geo_config"]) != dict(GEO_CONFIG):
+                raise ValueError(f"{Path(lora).name} was trained with GEO_CONFIG {meta['geo_config']}, "
+                                 f"current {json.dumps(dict(GEO_CONFIG), sort_keys=True)}")
+        if geo is None:
+            geo = True
         if condition:
-            model.enable_condition()
+            model.enable_condition(geo=geo)
         if lora is not None:
-            inject_lora(model.backbone.lora_root(), lora_rank)
-            load_lora(model.backbone, torch.load(lora, map_location="cpu", weights_only=True))
+            if meta is not None:
+                lora_rank = int(meta.get("rank", lora_rank))
+                inject_lora(model.backbone.lora_root(), lora_rank)
+                if meta.get("lora_conv_in") == "true":
+                    inject_lora_conv_in(model.backbone.lora_root(), lora_rank)
+            else:
+                state = torch.load(lora, map_location="cpu", weights_only=True)
+                inject_lora(model.backbone.lora_root(), lora_rank)
+            load_lora(model.backbone, state)
         return model.eval()
 
-    def enable_condition(self) -> None:
-        """Feed rv + valid to a 4-ch UNet through a zero-init side conv (no-op for a 9-ch inpaint UNet)."""
+    def enable_condition(self, geo: bool = True) -> None:
+        """Feed rv + valid (+ the 3D planes when geo) to a 4-ch UNet through zero-init side conv slices; a 9-ch
+        inpaint UNet keeps its native channels and gets only the zero-init 3D slice."""
+        g = GEO_CHANNELS if geo else 0
         if self.backbone.cond_mode is None:
-            self.backbone.widen(5)
+            self.backbone.widen(5 + g, (5, g) if g else None)
+        elif self.backbone.cond_mode == "inpaint9" and g:
+            self.backbone.widen(g, None, mode="inpaint9")
+        self.n_geo = g
 
-    def condition(self, z_rv: torch.Tensor, tri: torch.Tensor, x_init: torch.Tensor) -> torch.Tensor | None:
-        """Condition channels at latent res. tri: Bx1xHxW float in {0,1,2} (padded like x)."""
+    def geo_tensor(self, depth, bev, shape: tuple[int, int]) -> torch.Tensor | None:
+        """1xGxHxW (unpadded) 3D planes, or None when the model has no 3D channels (then 3D inputs are refused)."""
+        if not self.n_geo:
+            if depth is not None or bev is not None:
+                raise ValueError("this model has no 3D conditioning channels (enable_condition(geo=True))")
+            return None
+        return torch.from_numpy(geo_planes(depth, bev, shape)).permute(2, 0, 1)[None]
+
+    def condition(self, z_rv: torch.Tensor, tri: torch.Tensor, x_init: torch.Tensor,
+                  geo: torch.Tensor | None = None) -> torch.Tensor | None:
+        """Condition channels at latent res. tri: Bx1xHxW float in {0,1,2}; geo: BxGxHxW 3D planes (both padded
+        like x); geo None on a 3D model = zero planes (no 3D info)."""
         mode = self.backbone.cond_mode
         if mode is None:
             return None
@@ -310,8 +423,13 @@ class RVSmoother(nn.Module):
         if mode == "inpaint9":
             hole = F.adaptive_avg_pool2d((tri == 0).float(), size)
             z_masked = self.backbone.encode(x_init * (tri != 0).float())
-            return torch.cat([hole, z_masked], 1)
-        return torch.cat([F.adaptive_avg_pool2d(tri / 2.0, size), z_rv], 1)
+            parts = [hole, z_masked]
+        else:
+            parts = [F.adaptive_avg_pool2d(tri / 2.0, size), z_rv]
+        if self.n_geo:
+            parts.append(F.adaptive_avg_pool2d(geo.float(), size) if geo is not None else
+                         z_rv.new_zeros((z_rv.shape[0], self.n_geo) + tuple(size)))
+        return torch.cat(parts, 1)
 
     # timesteps: trailing spacing inside the img2img strength, e.g. strength .5: K=1 [499], K=2 [499, 249]
     def timesteps(self, steps: int) -> list[int]:
@@ -364,34 +482,40 @@ class RVSmoother(nn.Module):
         return torch.from_numpy(np.ascontiguousarray(tri)).float()[None, None]
 
     @torch.no_grad()
-    def generate(self, rv: np.ndarray, tri: np.ndarray, steps: int, seed: int) -> np.ndarray:
+    def generate(self, rv: np.ndarray, tri: np.ndarray, steps: int, seed: int, *, depth=None, bev=None) -> np.ndarray:
         """Raw model output (float HxWx3 in 0..255) before the valid-pixel rules."""
         x, (h, w) = self.pad(self.to_tensor(prefill(rv, tri)))
         tt, _ = self.pad(self.tri_tensor(tri))
+        geo = self.geo_tensor(depth, bev, rv.shape[:2])
         dev = next(self.backbone.parameters()).device
         x, tt = x.to(dev), tt.to(dev)
+        if geo is not None:
+            geo = self.pad(geo)[0].to(dev)
         g = torch.Generator().manual_seed(int(seed))
         z0 = self.backbone.encode(x)
-        z = self.sample(z0, steps, g, self.condition(z0, tt, x))
+        z = self.sample(z0, steps, g, self.condition(z0, tt, x, geo))
         img = self.backbone.decode(z)[0, :, :h, :w].clamp(-1, 1)
         return ((img.permute(1, 2, 0).cpu().double().numpy() + 1.0) * 127.5)
 
-    def smooth(self, rv: np.ndarray, valid: np.ndarray, steps: int = 1, *, binary_mask: bool = False,
-               strict: bool = True, feather_px: int = 0, seed: int | None = None,
-               fallback: bool = True, timeout_s: float | None = FB.DEFAULT_TIMEOUT_S,
+    def smooth(self, rv: np.ndarray, valid: np.ndarray, steps: int = 1, *, depth: np.ndarray | None = None,
+               bev: np.ndarray | None = None, binary_mask: bool = False, strict: bool = True, feather_px: int = 0,
+               seed: int | None = None, fallback: bool = True, timeout_s: float | None = FB.DEFAULT_TIMEOUT_S,
                rss_limit_mb: float | None = FB.DEFAULT_RSS_LIMIT_MB, return_status: bool = False):
         """Runtime fallback (gvd.rv_diffuse.fallback): if the model path raises, finishes after timeout_s, or the
         process RSS is over rss_limit_mb, rv is returned unchanged (bit-exact), logged and counted. Input validation
         errors still raise. fallback=False re-raises instead.
+        timeout_s is per caller (pass your own value); the 10 s default is kept on purpose, not raised, so slow CPU frames stay visible as timeout fallbacks.
         Returns an ndarray. return_status=True returns (out, status) instead, status = {"applied", "fallback",
         "reason": None | "exception" | "timeout" | "rss", "error"}; the same status is kept in last_smooth_status and
         counted in smooth_stats on this smoother (Skeptic N1: the caller can tell a fallback from a real result).
         strict=True (default): only UNKNOWN (true hole) px may differ from rv; VALID, MEMORY and sky are copied
         bit-exact. feather_px is legacy (it fed MEMORY px): with only holes editable it has no effect.
-        strict=False: legacy low-band mode (VALID low band locked, MEMORY / UNKNOWN free)."""
+        strict=False: legacy low-band mode (VALID low band locked, MEMORY / UNKNOWN free).
+        depth HxW float metres / bev HxWx4 float (gvd.rv_diffuse.geometry): optional 3D conditioning."""
+        self.last_smooth_status = None     # a call that raises leaves no stale status from the previous call
         out, status = self._smooth_with_status(rv, valid, steps, binary_mask=binary_mask, strict=strict,
                                                feather_px=feather_px, seed=seed, fallback=fallback,
-                                               timeout_s=timeout_s, rss_limit_mb=rss_limit_mb)
+                                               timeout_s=timeout_s, rss_limit_mb=rss_limit_mb, depth=depth, bev=bev)
         return (out, status) if return_status else out
 
     def _note_status(self, reason: str | None, error: str | None = None) -> dict:
@@ -407,12 +531,16 @@ class RVSmoother(nn.Module):
 
     def _smooth_with_status(self, rv, valid, steps, *, binary_mask, strict, feather_px, seed, fallback, timeout_s,
                             rss_limit_mb, depth=None, bev=None):
-        geo = {"depth": depth, "bev": bev} if (depth is not None or bev is not None) else {}
         rv = check_rv(rv)
         tri = tri_state(valid, rv.shape[:2], binary_mask)
+        if depth is not None or bev is not None:
+            geo_planes(depth, bev, rv.shape[:2])          # validate before spending a forward pass
+            if not self.n_geo:
+                raise ValueError("this model has no 3D conditioning channels (enable_condition(geo=True)); "
+                                 "depth/bev given: caller error, not a runtime failure to fall back from")
         self.timesteps(steps)          # caller error (bad steps) raises; it is not a runtime failure to fall back from
         if not fallback:
-            res = self._smooth_checked(rv, tri, steps, strict, seed, **geo)
+            res = self._smooth_checked(rv, tri, steps, strict, seed, depth, bev)
             return res, self._note_status(None)
         t0 = time.perf_counter()
         if FB.rss_exceeded(rss_limit_mb):
@@ -420,7 +548,11 @@ class RVSmoother(nn.Module):
             FB.record("rss", d)
             return FB.unchanged(rv), self._note_status("rss", d)
         try:
-            res = self._smooth_checked(rv, tri, steps, strict, seed, **geo)
+            res = self._smooth_checked(rv, tri, steps, strict, seed, depth, bev)
+        except FB.InvalidOutput as e:
+            d = str(e)
+            FB.record("invalid_output", d)
+            return FB.unchanged(rv), self._note_status("invalid_output", d)
         except Exception as e:  # noqa: BLE001  (any model failure -> renderer's own rv)
             d = f"{type(e).__name__}: {e}"
             FB.record("exception", d)
@@ -436,13 +568,15 @@ class RVSmoother(nn.Module):
             return FB.unchanged(rv), self._note_status("rss", d)
         return res, self._note_status(None)
 
-    def _smooth_checked(self, rv: np.ndarray, tri: np.ndarray, steps: int, strict: bool, seed: int | None) -> np.ndarray:
+    def _smooth_checked(self, rv: np.ndarray, tri: np.ndarray, steps: int, strict: bool, seed: int | None,
+                        depth: np.ndarray | None = None, bev: np.ndarray | None = None) -> np.ndarray:
         was = self.training
         self.eval()
         try:
-            out = self.generate(rv, tri, steps, self.seed if seed is None else seed)
+            out = self.generate(rv, tri, steps, self.seed if seed is None else seed, depth=depth, bev=bev)
         finally:
             self.train(was)
+        FB.check_output(out)           # NaN / inf / outside [0, 255] -> InvalidOutput -> fallback "invalid_output"
         if strict:
             out = keep_non_holes(out, rv, tri)
         else:

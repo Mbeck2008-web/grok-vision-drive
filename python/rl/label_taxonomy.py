@@ -1249,11 +1249,19 @@ def classify_sequence(
     frames: list[FrameClassification] = []
     history: list[FrameObservation] = []
     stopped_near_sign = False
+    prev_stop_dist: float | None = None
 
     for obs in observations:
         # Track whether ego came to a stop near a stop sign before crossing it.
         eff_obs = obs
         if obs.stop_sign_dist_m is not None:
+            # Reset memory when a new stop sign is approached (sign crossed from <=0 to >0
+            # or distance jumped positively by >5m).
+            if prev_stop_dist is not None and (
+                (prev_stop_dist <= 0.0 and obs.stop_sign_dist_m > 0.0)
+                or (obs.stop_sign_dist_m - prev_stop_dist > 5.0)
+            ):
+                stopped_near_sign = False
             if 0.0 <= obs.stop_sign_dist_m <= 5.0 and obs.speed_mps is not None and obs.speed_mps < 0.5:
                 stopped_near_sign = True
             elif obs.stop_sign_dist_m > 15.0:
@@ -1262,8 +1270,10 @@ def classify_sequence(
                 eff_obs = FrameObservation(
                     **{**obs.__dict__, "stop_sign_stopped_before": True},
                 )
+            prev_stop_dist = obs.stop_sign_dist_m
         else:
             stopped_near_sign = False
+            prev_stop_dist = None
 
         fc = classify_frame(eff_obs, thresholds=thresholds, history=history)
         frames.append(fc)
@@ -1360,6 +1370,85 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+
+
+def _state_row_time_s(row: Mapping[str, Any], fallback_idx: int) -> float:
+    for key in ("sim_t", "sim_time_s", "t", "timestamp_s"):
+        val = _finite_float(row.get(key))
+        if val is not None:
+            return val
+    return float(fallback_idx) * 0.1
+
+
+def _advance_traffic_snapshot(traffic: Sequence[Any], elapsed_s: float) -> list[Any]:
+    """Advance each vehicle's world (x, y) position by velocity * elapsed_s."""
+    out: list[Any] = []
+    dt = elapsed_s if (math.isfinite(elapsed_s) and 0.0 <= elapsed_s <= 2.0) else 0.0
+    for tv in traffic:
+        if not isinstance(tv, Mapping):
+            continue
+        item = dict(tv)
+        pos = tv.get("pos")
+        vel = tv.get("vel")
+        if (
+            dt > 0.0
+            and isinstance(pos, Sequence)
+            and len(pos) >= 2
+            and isinstance(vel, Sequence)
+            and len(vel) >= 2
+        ):
+            px, py = _finite_float(pos[0]), _finite_float(pos[1])
+            vx, vy = _finite_float(vel[0]), _finite_float(vel[1])
+            if px is not None and py is not None and vx is not None and vy is not None:
+                new_pos = list(pos)
+                new_pos[0] = px + vx * dt
+                new_pos[1] = py + vy * dt
+                item["pos"] = new_pos
+        out.append(item)
+    return out
+
+
+def carry_forward_sparse_traffic(
+    states: Sequence[Mapping[str, Any]],
+    *,
+    max_stale_s: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Carry forward last logged traffic across empty ``traffic: []`` rows within ``max_stale_s``.
+
+    BeamNG recordings such as clip015 log traffic sparsely (~1 in 3 rows). Carrying
+    forward the last logged snapshot (advancing positions by velocity * dt) prevents
+    false ``phantom_brake`` / ``unnecessary_hard_brake`` labels on intermediate rows.
+    """
+    out: list[dict[str, Any]] = []
+    last_traffic: list[Any] | None = None
+    last_t: float | None = None
+
+    for idx, st in enumerate(states):
+        row = dict(st)
+        t_now = _state_row_time_s(row, idx)
+        raw_traffic = row.get("traffic")
+        if isinstance(raw_traffic, Sequence) and not isinstance(raw_traffic, (str, bytes)) and len(raw_traffic) > 0:
+            last_traffic = list(raw_traffic)
+            last_t = t_now
+        elif (
+            (
+                raw_traffic is None
+                or (
+                    isinstance(raw_traffic, Sequence)
+                    and not isinstance(raw_traffic, (str, bytes))
+                    and len(raw_traffic) == 0
+                )
+            )
+            and last_traffic is not None
+            and last_t is not None
+        ):
+            elapsed = t_now - last_t
+            if 0.0 <= elapsed <= max_stale_s:
+                row["traffic"] = _advance_traffic_snapshot(last_traffic, elapsed)
+        out.append(row)
+    return out
+
+
 def classify_clip_dir(
     clip_dir: str | Path,
     *,
@@ -1388,11 +1477,12 @@ def classify_clip_dir(
 
     sig_list: list[dict[str, Any]] = _read_jsonl(sig_path) if sig_path.is_file() else []
 
+    eff_states = carry_forward_sparse_traffic(states, max_stale_s=1.0)
     obs_list: list[FrameObservation] = []
     prev_obs: FrameObservation | None = None
     prev_traffic: dict[Any, tuple[float, float]] = {}
 
-    for pos, st in enumerate(states):
+    for pos, st in enumerate(eff_states):
         idx = st.get("i", pos)
         gt_row = gt_by_i.get(idx) if isinstance(idx, int) else None
         if gt_row is None and pos < len(gt_list):

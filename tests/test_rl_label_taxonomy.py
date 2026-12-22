@@ -614,3 +614,143 @@ def test_edge_branches_and_negative_guards(tmp_path: Path) -> None:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-W", "error"]))
+
+
+def test_sparse_traffic_carry_forward_synthetic() -> None:
+    """Major fix: empty/None traffic rows between logged traffic rows carry lead car forward."""
+    from python.rl.label_taxonomy import carry_forward_sparse_traffic
+
+    # Pattern: T, None, [], T (matches clip015 ~1-in-3 logging cadence).
+    states = [
+        {
+            "i": 0,
+            "t": 0.0,
+            "ego": {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 8.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed": 8.0},
+            "wheel": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
+            "traffic": [{"id": 1, "pos": [0.0, 15.0, 0.0], "vel": [0.0, 2.0, 0.0]}],
+        },
+        {
+            "i": 1,
+            "t": 0.2,
+            "ego": {"pos": [0.0, 1.6, 0.0], "vel": [0.0, 6.5, 0.0], "dir": [0.0, 1.0, 0.0], "speed": 6.5},
+            "wheel": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
+            "traffic": None,
+        },
+        {
+            "i": 2,
+            "t": 0.4,
+            "ego": {"pos": [0.0, 2.8, 0.0], "vel": [0.0, 5.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed": 5.0},
+            "wheel": {"brake": 0.5, "throttle": 0.0, "steer": 0.0},
+            "traffic": [],
+        },
+    ]
+    carried = carry_forward_sparse_traffic(states, max_stale_s=1.0)
+    assert len(carried[1]["traffic"]) == 1
+    assert len(carried[2]["traffic"]) == 1
+    # Lead vehicle position advanced by vy * dt: 15.0 + 2.0 * 0.4 = 15.8.
+    assert carried[2]["traffic"][0]["pos"][1] == pytest.approx(15.8)
+
+    obs_list = []
+    prev_obs = None
+    prev_tr: dict = {}
+    for row in carried:
+        obs, prev_tr = extract_frame_observation(row, prev_obs=prev_obs, prev_traffic_by_id=prev_tr)
+        obs_list.append(obs)
+        prev_obs = obs
+    res = classify_sequence("sparse_clip", obs_list)
+    for fc in res.frames:
+        assert "phantom_brake" not in fc.labels
+        assert "unnecessary_hard_brake" not in fc.labels
+
+
+def test_clip015_no_false_phantom_brake_f156_173() -> None:
+    """Real clip015 regression: braking for real lead car on f156-173 must not trigger phantom/unnecessary brake."""
+    clip015 = Path("/workspace/rv-preview/v2src/clip015")
+    if not clip015.is_dir():
+        pytest.skip("clip015 not present")
+    res = classify_clip_dir(clip015)
+    for fc in res.frames:
+        if 156 <= fc.frame_idx <= 173:
+            assert "phantom_brake" not in fc.labels, f"false phantom_brake at f{fc.frame_idx}"
+            assert "unnecessary_hard_brake" not in fc.labels, f"false unnecessary_hard_brake at f{fc.frame_idx}"
+
+
+def test_clip000_worst_severity_critical() -> None:
+    """Kills m08: clip_000 has red_light_violation -> worst_severity must be critical."""
+    clip000 = Path("/workspace/rv-preview/sgt_slice/clip_000_cut_in_west_coast_usa")
+    if not clip000.is_dir():
+        pytest.skip("clip_000 not present")
+    res = classify_clip_dir(clip000)
+    assert res.worst_severity == "critical"
+
+
+def test_stop_sign_memory_resets_for_next_sign_without_none_gap() -> None:
+    """Minor fix: stopping at sign 1 must not suppress rolling/overshoot at sign 2 when dist stays non-None."""
+    seq = [
+        FrameObservation(frame_idx=0, timestamp_s=0.0, speed_mps=0.1, stop_sign_dist_m=1.0),
+        FrameObservation(frame_idx=1, timestamp_s=0.5, speed_mps=3.0, stop_sign_dist_m=-2.0),
+        FrameObservation(frame_idx=2, timestamp_s=1.0, speed_mps=6.0, stop_sign_dist_m=-9.0),
+        FrameObservation(frame_idx=3, timestamp_s=1.5, speed_mps=6.0, stop_sign_dist_m=12.0),
+        FrameObservation(frame_idx=4, timestamp_s=2.0, speed_mps=6.0, stop_sign_dist_m=2.0),
+        FrameObservation(frame_idx=5, timestamp_s=2.5, speed_mps=6.0, stop_sign_dist_m=-2.0),
+    ]
+    res = classify_sequence("two_signs", seq)
+    assert "stop_sign_rolling" in res.frames[4].labels
+    assert "stop_sign_overshoot" in res.frames[5].labels
+
+
+def test_mutant_killers_lane_gt_valid_mask_and_heading_slot12() -> None:
+    """Kills m06 (lane_gt valid mask) and m23 (heading slot 12 valid mask)."""
+    from python.rl.label_taxonomy import extract_lane_geometry
+
+    # Lookahead center slots are 0, 3, 6, 9; slot 3 has finite 9.9 but valid[3]==0.
+    # Heading slot 12 has finite 0.5 but valid[12]==0.
+    lane_gt = [0.2, -1.6, 2.0, 9.9, 0.0, 0.0, 0.2, -1.6, 2.0, 0.2, -1.6, 2.0, 0.5, 3.6]
+    valid = [1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1]
+    row = {"tech": {"lane_gt": lane_gt, "lane_gt_valid": valid}}
+    dec = extract_lane_geometry(row)
+    assert dec.valid_lookaheads == 3
+    assert dec.heading_err_rad is None
+    assert dec.lane_offset_m == pytest.approx(-0.2)
+
+
+def test_mutant_killer_m08_red_light_severity_critical() -> None:
+    """Kills m08: red_light_violation severity must be critical (not bad)."""
+    assert get_label_spec("red_light_violation").default_severity == "critical"
+    fc = classify_frame(
+        FrameObservation(frame_idx=0, timestamp_s=0.0, speed_mps=8.0, red_light_active=True, red_light_dist_m=-1.5)
+    )
+    assert "red_light_violation" in fc.labels
+    assert fc.severity == "critical"
+
+
+def test_mutant_killer_m15_lane_drift_threshold_boundary() -> None:
+    """Kills m15: lane_drift_m = 0.45 boundary (0.35 -> no drift, 0.45 -> lane_drift_right)."""
+    fc_ok = classify_frame(
+        FrameObservation(frame_idx=0, timestamp_s=0.0, speed_mps=10.0, lane_offset_m=0.35, lane_width_m=3.6)
+    )
+    assert "lane_drift_right" not in fc_ok.labels
+    fc_drift = classify_frame(
+        FrameObservation(frame_idx=1, timestamp_s=0.1, speed_mps=10.0, lane_offset_m=0.45, lane_width_m=3.6)
+    )
+    assert "lane_drift_right" in fc_drift.labels
+
+
+def test_mutant_killer_m24_sim_t_preferred_over_wall_clock() -> None:
+    """Kills m24: dt_s and a_lon prefer sim_t delta over wall-clock t / dt_s."""
+    row0 = {
+        "i": 0,
+        "t": 100.0,
+        "dt_s": 0.5,
+        "ego": {"pos": [0.0, 0.0, 0.0], "vel": [0.0, 5.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 5.0, "sim_t": 10.0},
+    }
+    row1 = {
+        "i": 1,
+        "t": 100.5,
+        "dt_s": 0.5,
+        "ego": {"pos": [0.0, 1.0, 0.0], "vel": [0.0, 5.1, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 5.1, "sim_t": 10.2},
+    }
+    obs0, tr0 = extract_frame_observation(row0)
+    obs1, _ = extract_frame_observation(row1, prev_obs=obs0, prev_traffic_by_id=tr0)
+    assert obs1.dt_s == pytest.approx(0.2)
+    assert obs1.a_lon_mps2 == pytest.approx((5.1 - 5.0) / 0.2)

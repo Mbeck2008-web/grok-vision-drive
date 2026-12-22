@@ -311,3 +311,142 @@ def test_unreferenced_public_compat_symbols_kept() -> None:
     from python.debug import gt_logger
 
     assert hasattr(gt_logger, "polys_from_network")  # re-export used by road_dump / tests
+
+
+def _huge_roads(big: float, kind: str) -> list:
+    a = G.RoadPoly("a", [(0.0, 0.0), (0.0, 100.0)], 7.0)
+    if kind == "end":
+        b = G.RoadPoly("b", [(50.0, 0.0), (big, 10.0)], 7.0)
+    elif kind == "mid":
+        b = G.RoadPoly("b", [(50.0, 0.0), (big, big), (60.0, 50.0)], 7.0)
+    else:
+        b = G.RoadPoly("b", [(big, 5.0), (50.0, 0.0)], 7.0)
+    c = G.RoadPoly("c", [(0.0, 100.0), (0.0, 200.0)], 7.0)
+    return [a, b, c]
+
+
+def _exercise_all(roads: list) -> list:
+    out = []
+    for x, y, h in ((1.0, 50.0, math.pi / 2), (0.0, 95.0, math.pi / 2), (55.0, 5.0, 0.0), (3.0, 101.0, None)):
+        out.append(_call(G.project_road, roads, x, y, h))
+        out.append(_call(G._acquire, roads, x, y, h))
+        out.append(_call(G._successor, roads, roads[0], x, y, h))
+        follow = G.RoadFollow()
+        out.append(_call(G.project_follow, roads, x, y, h, follow, 5.0))
+    return out
+
+
+def _fresh_grid() -> None:
+    G._GRID_CACHE.clear()
+    G._GRID_BAG_UNSAFE.clear()
+
+
+@pytest.mark.parametrize(
+    "big,kind",
+    [(big, kind) for big in (1e9, 1e12) for kind in ("end", "mid", "start")],
+)
+def test_huge_finite_vertex_falls_back_fast_and_matches_full_scan(big: float, kind: str) -> None:
+    """A finite vertex at 1e9 / 1e12 made the grid build sample once per 40 m
+    of span and hang. The bag must be refused and the full scan used."""
+    import time
+
+    roads = _huge_roads(big, kind)
+    _fresh_grid()
+    t0 = time.perf_counter()
+    got = _exercise_all(roads)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0, elapsed
+    assert G._grid_bag(roads, 1.0, 50.0) is None
+    _fresh_grid()
+    with _FullScan():
+        ref = _exercise_all(roads)
+    assert got == ref
+    assert got[0][0] == "ok"
+
+
+def test_huge_geometry_verdict_is_cached_per_list() -> None:
+    roads = _huge_roads(1e12, "end")
+    _fresh_grid()
+    assert G._grid_for_bag(roads) is None
+    assert G._GRID_BAG_UNSAFE.get(id(roads)) == len(roads)
+    assert G._grid_bag(roads, 1.0, 50.0) is None
+    ok = _roads("small_island")
+    assert G._grid_for_bag(ok) is not None
+
+
+@pytest.mark.parametrize("span", [9999.0, 10000.0, 10000.5, 20000.0])
+def test_span_cap_boundary_matches_full_scan(span: float) -> None:
+    a = G.RoadPoly("a", [(0.0, 0.0), (0.0, 100.0)], 7.0)
+    b = G.RoadPoly("b", [(30.0, 0.0), (30.0, span)], 7.0)
+    roads = [a, b]
+    _fresh_grid()
+    bag = G._grid_for_bag(roads)
+    assert (bag is None) == (span > G._GRID_MAX_SPAN_M)
+    got = _exercise_all(roads)
+    _fresh_grid()
+    with _FullScan():
+        ref = _exercise_all(roads)
+    assert got == ref
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_geometry_matches_full_scan(bad: float) -> None:
+    for pts in ([(50.0, 0.0), (bad, 10.0)], [(50.0, 0.0), (bad, bad), (60.0, 50.0)]):
+        roads = [G.RoadPoly("a", [(0.0, 0.0), (0.0, 100.0)], 7.0), G.RoadPoly("b", pts, 7.0)]
+        _fresh_grid()
+        assert G._grid_for_bag(roads) is None
+        got = _exercise_all(roads)
+        _fresh_grid()
+        with _FullScan():
+            ref = _exercise_all(roads)
+        assert got == ref
+
+
+def test_real_maps_still_use_the_grid() -> None:
+    for name in MAPS:
+        roads = _roads(name)
+        _fresh_grid()
+        assert G._grid_for_bag(roads) is not None, name
+
+
+def _tie_roads(order: str) -> tuple:
+    cur = G.RoadPoly("cur", [(0.0, 0.0), (0.0, 100.0)], 7.0)
+    b = G.RoadPoly("b", [(0.0, 100.0), (0.0, 200.0)], 7.0)
+    c = G.RoadPoly("c", [(0.0, 100.0), (0.0, 210.0)], 7.0)
+    # filler roads far away so the tip's cell bag is a strict subset
+    far = [G.RoadPoly(f"f{i}", [(5000.0 + 100.0 * i, 5000.0), (5000.0 + 100.0 * i, 5100.0)], 7.0) for i in range(4)]
+    pair = [b, c] if order == "bc" else [c, b]
+    return [cur] + pair + far, cur
+
+
+@pytest.mark.parametrize("order,expected", [("bc", "b"), ("cb", "c")])
+def test_successor_equal_heading_tie_keeps_map_order(order: str, expected: str) -> None:
+    """Two continuations leave the tip straight ahead (equal heading).
+    The first in map order wins, as on the full scan."""
+    roads, cur = _tie_roads(order)
+    _fresh_grid()
+    bag = G._grid_bag(roads, 0.0, 100.0)
+    assert bag is not None and len(bag) < len(roads)
+    assert {r.road_id for r in bag} >= {"b", "c"}
+    for h in (math.pi / 2, None):
+        got = G._successor(roads, cur, 0.0, 95.0, h)
+        assert got is not None and got.road_id == expected
+        with _FullScan():
+            ref = G._successor(roads, cur, 0.0, 95.0, h)
+        assert ref is not None and ref.road_id == expected
+
+
+def test_grid_rebuilt_when_roads_list_grows() -> None:
+    """The bag grid cache is keyed on (id, len): a road appended to the same
+    list object must be seen by the next query."""
+    roads = [G.RoadPoly("a", [(5.0, 0.0), (5.0, 100.0)], 7.0)]
+    _fresh_grid()
+    first = G.project_road(roads, 1.0, 50.0, math.pi / 2)
+    assert first is not None and first.road_id == "a"
+    roads.append(G.RoadPoly("b", [(0.0, 0.0), (0.0, 100.0)], 7.0))
+    for fn in (G.project_road, G._acquire):
+        hit = fn(roads, 1.0, 50.0, math.pi / 2)
+        assert hit is not None and hit.road_id == "b", fn.__name__
+    follow = G.RoadFollow()
+    hit = G.project_follow(roads, 1.0, 50.0, math.pi / 2, follow, 5.0)
+    assert hit is not None and hit.road_id == "b"

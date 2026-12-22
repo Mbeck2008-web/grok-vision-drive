@@ -1051,9 +1051,47 @@ def _grid_bag(roads: list[RoadPoly], x: float, y: float) -> list[RoadPoly] | Non
     if not (math.isfinite(px) and math.isfinite(py)):
         return None
     try:
-        return _cell_roads(_road_grid(roads), px, py)
+        grid = _grid_for_bag(roads)
+        if grid is None:
+            return None
+        return _cell_roads(grid, px, py)
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+# _road_grid samples a segment longer than one cell once per ~40 m of span,
+# so one finite vertex far away (1e9, 1e12) makes the build loop run for
+# seconds to hours. Real map segments are short (longest on the 6 map dumps:
+# ~266 m). Above this span the bag is not built and callers use the full scan.
+_GRID_MAX_SPAN_M = 10000.0
+# Same key as _GRID_CACHE: (id(roads), len(roads)).
+_GRID_BAG_UNSAFE: dict[int, int] = {}
+
+
+def _grid_for_bag(
+    roads: list[RoadPoly],
+) -> dict[tuple[int, int], list[RoadPoly]] | None:
+    """The road grid, or None when building it could be unbounded (full scan)."""
+    key = id(roads)
+    if _GRID_BAG_UNSAFE.get(key) == len(roads):
+        return None
+    cached = _GRID_CACHE.get(key)
+    if cached is not None and cached[0] == len(roads):
+        return cached[1]
+    for road in roads:
+        pts = road.xy
+        for px, py in pts:
+            if not (math.isfinite(px) and math.isfinite(py)):
+                _GRID_BAG_UNSAFE.clear()
+                _GRID_BAG_UNSAFE[key] = len(roads)
+                return None
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            span = math.hypot(x1 - x0, y1 - y0)
+            if not math.isfinite(span) or span > _GRID_MAX_SPAN_M:
+                _GRID_BAG_UNSAFE.clear()
+                _GRID_BAG_UNSAFE[key] = len(roads)
+                return None
+    return _road_grid(roads)
 
 
 def _cell_roads(

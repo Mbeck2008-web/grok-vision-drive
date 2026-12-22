@@ -36,6 +36,14 @@ The first line logs the torch and torchvision versions the test scripts see
 target, the suite stops before running anything unless they are exactly the
 pins below (a local suffix such as ``+cu126`` is allowed). Elsewhere (Linux
 CI) the line is logged only.
+
+The temp HOME also moves the per-user site-packages (``~/.local``), so a cv2
+or torch installed only for the user is invisible to the test scripts. Before
+running anything, the suite checks that the test scripts can import cv2 and
+torch (a child with the isolated environment). If one is missing it stops
+with exit 2 and says how to use venv312, instead of running on to a tally
+full of dep failures and silent skips. ``GVD_SUITE_ALLOW_MISSING_DEPS=1``
+runs anyway; the opt-out and the missing deps are printed in the summary.
 """
 from __future__ import annotations
 
@@ -83,6 +91,64 @@ _VERSIONS_CHILD = (
     "        out[name] = None\n"
     "print(json.dumps(out))\n"
 )
+
+
+# Deps the test scripts need; checked as the scripts see them (isolated env).
+SUITE_DEPS = ("cv2", "torch")
+ALLOW_MISSING_DEPS_ENV = "GVD_SUITE_ALLOW_MISSING_DEPS"
+BOX_VENV312 = "/workspace/skeptic/venv312/bin/python"
+_DEPS_CHILD = (
+    "import importlib, json\n"
+    "out = {}\n"
+    "for name in %r:\n"
+    "    try:\n"
+    "        importlib.import_module(name)\n"
+    "        out[name] = True\n"
+    "    except Exception:\n"
+    "        out[name] = False\n"
+    "print(json.dumps(out))\n"
+)
+
+
+def _suite_dep_found() -> dict[str, bool]:
+    """Which SUITE_DEPS a test script can import: a child with the isolated env."""
+    scratch = Path(tempfile.mkdtemp(prefix="gvd-suite-"))
+    try:
+        env = isolated_env(os.environ, scratch)
+        proc = subprocess.run(
+            [sys.executable, "-c", _DEPS_CHILD % (SUITE_DEPS,)],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if proc.returncode != 0:
+        return {name: False for name in SUITE_DEPS}
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def suite_env_lines(missing: list[str], allow: bool) -> list[str]:
+    """The loud block printed when the test scripts cannot import cv2 or torch."""
+    deps = ", ".join(missing)
+    if allow:
+        return [f"[suite] ENV: {deps} not importable; opt-out {ALLOW_MISSING_DEPS_ENV}=1, running anyway"]
+    return [
+        "=" * 72,
+        f"FAIL suite env: {deps} not importable by the test scripts",
+        "[suite] each test runs with its own temp HOME, so a per-user ~/.local copy does not count",
+        f"[suite] box: use venv312 -> {BOX_VENV312} scripts/run_offline_suite.py",
+        f"[suite] to run a partial env anyway: {ALLOW_MISSING_DEPS_ENV}=1 (printed in the summary)",
+        "=" * 72,
+    ]
+
+
+def suite_env_note(missing: list[str], allow: bool) -> str:
+    if not missing or not allow:
+        return ""
+    return f" [ENV: {', '.join(missing)} not importable; opt-out {ALLOW_MISSING_DEPS_ENV}=1]"
 
 
 def pin_matches(version: str | None, pin: str) -> bool:
@@ -245,6 +311,14 @@ def main() -> None:
         raise SystemExit("run_offline_suite: no scripts/test_* found")
     versions = _torch_versions()
     print(torch_version_line(versions), flush=True)
+    found = _suite_dep_found()
+    missing = [name for name in SUITE_DEPS if not found.get(name)]
+    allow_missing = os.environ.get(ALLOW_MISSING_DEPS_ENV) == "1"
+    if missing:
+        for line in suite_env_lines(missing, allow_missing):
+            print(line, flush=True)
+        if not allow_missing:
+            raise SystemExit(2)
     if torch_pins_fatal(versions, sys.platform):
         problems = "; ".join(torch_pin_problems(versions))
         print(f"FAIL torch pins: {problems} (Windows dev PC target)", flush=True)
@@ -292,7 +366,8 @@ def main() -> None:
         print(line, flush=True)
     print(
         f"run_offline_suite: {passed} passed, {failed} failed, {skipped} skipped"
-        f" (+{len(check_skips)} checks skipped inside scripts)",
+        f" (+{len(check_skips)} checks skipped inside scripts)"
+        f"{suite_env_note(missing, allow_missing)}",
         flush=True,
     )
     if failed:

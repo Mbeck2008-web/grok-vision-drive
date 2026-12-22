@@ -437,7 +437,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     stage_t = F.RENDER_STAGE_TIMER  # rv-render-speed: per-stage render_splats seconds of this tick (opt-in, report only)
     if stage_t is not None:
         stage_t.reset()
-    cache = {} if enh is not None and enh.retex else None
+    # Depth cache feeds retexture AND free-space carving, so --no-retex must still fill it while memory is on.
+    cache = {} if enh is not None and (enh.retex or enh.memory is not None) else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
     cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)

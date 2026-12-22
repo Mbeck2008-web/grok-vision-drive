@@ -918,11 +918,14 @@ def main() -> None:
     check_memory_default_max_age_is_10s()
     check_shadow_radius_is_25m()
     check_memory_splat_centred_on_observed_pixel_fills_adjacent_unobserved()
+    test_ego_body_mask_drops_hood_keeps_road_and_external()
+    test_world_memory_carve_dynamic_evicts_ghosts_keeps_road_and_walls()
+    test_ego_body_mask_bounds_pixel_centres_and_closed_edges()
+    test_carve_dynamic_candidates_range_corridor_and_frames()
+    test_carve_dynamic_projection_pitched_offaxis_edges_and_depth()
+    test_carve_dynamic_margins_exact_hit_and_infinite_depth()
     print("test_rv_far_view: OK")
 
-
-if __name__ == "__main__":
-    main()
 
 
 def test_preset_pose_math() -> None:
@@ -1026,9 +1029,7 @@ def test_ego_body_mask_drops_hood_keeps_road_and_external():
     depth = np.full((5, 5), np.nan, np.float64)
     depth[2, 2] = 1.0
     depth[2, 3] = 8.0
-    # Bottom pixel looking down at road z ~ 0.0 (y ~ 2.2, z ~ 0.06 < 0.12)
-    depth[4, 2] = 1.0  # yc = -(4.5-2.5)/10 = -0.2 -> z = 1.26 - 0.2 = 1.06 (still ego)
-    # Wait: test road at z=0.0 directly via steeper cam or low z
+    depth[4, 2] = 1.0  # bottom-centre pixel: z = 1.06 m, still inside the ego body
     m = F.ego_body_mask(cam, depth)
     assert bool(m[2, 2]) is True
     assert bool(m[2, 3]) is False
@@ -1067,3 +1068,148 @@ def test_world_memory_carve_dynamic_evicts_ghosts_keeps_road_and_walls():
     assert rem.shape[0] == 2
     ys = sorted(rem[:, 1].tolist())
     assert abs(ys[0] - 0.0) < 1e-4 and abs(ys[1] - 25.0) < 1e-4
+
+
+def _level_cam(pos=(0.0, 0.0, 1.0), w=9, h=9, f=4.0, **axes):
+    ax = dict(right=(1.0, 0.0, 0.0), up=(0.0, 0.0, 1.0), fwd=(0.0, 1.0, 0.0))
+    ax.update(axes)
+    return F.CameraPose(cam_id="t", pos=pos, width=w, height=h, fx=f, fy=f, cx=w / 2.0, cy=h / 2.0,
+                        near_m=0.05, far_m=300.0, **ax)
+
+
+def test_ego_body_mask_bounds_pixel_centres_and_closed_edges():
+    """Pins EGO_BODY_BOUNDS_M edges (closed), the +0.5 pixel-centre convention."""
+    cam = _level_cam()  # ex = ax*d, ey = d, ez = 1 + ay*d; centre pixel (4, 4)
+    d = np.full((9, 9), np.nan)
+    d[4, 8] = 1.15   # ex = +1.15 exactly (x hi edge)
+    d[4, 0] = 1.15   # ex = -1.15 exactly (x lo edge)
+    d[4, 7] = 1.15 / 0.75 + 0.01  # ex > 1.15: outside
+    m = F.ego_body_mask(cam, d)
+    assert bool(m[4, 8]) and bool(m[4, 0]), "points exactly on the x edges are inside (closed bounds)"
+    assert not bool(m[4, 7])
+    # z_min edge: camera at z = 0.12, centre ray -> ez = 0.12 exactly
+    cam_z = _level_cam(pos=(0.0, 0.0, 0.12))
+    dz = np.full((9, 9), np.nan)
+    dz[4, 4] = 1.0
+    dz[5, 4] = 1.0  # ay = -0.25 -> ez = -0.13: below the road-keeping z_min
+    mz = F.ego_body_mask(cam_z, dz)
+    assert bool(mz[4, 4]), "ez exactly z_min = 0.12 is inside"
+    assert not bool(mz[5, 4])
+    # z_max = 2.00: ez = 1.8 is body (roof), ez = 2.05 is not
+    dt = np.full((9, 9), np.nan)
+    dt[0, 4] = 0.8   # ay = 1 -> ez = 1.8
+    dt[0, 3] = 1.05  # ay = 1 -> ez = 2.05
+    mt = F.ego_body_mask(cam, dt)
+    assert bool(mt[0, 4]) and not bool(mt[0, 3])
+    # y bounds +/-2.65: ey = d
+    dy = np.full((9, 9), np.nan)
+    dy[4, 4] = 2.5    # inside 2.65, outside the old 2.4 cut
+    dy[3, 4] = 2.65   # exactly hi edge
+    dy[2, 4] = 2.70   # beyond
+    my = F.ego_body_mask(cam, dy)
+    assert bool(my[4, 4]) and bool(my[3, 4]) and not bool(my[2, 4])
+    cam_r = _level_cam(fwd=(0.0, -1.0, 0.0), right=(-1.0, 0.0, 0.0))
+    dr = np.full((9, 9), np.nan)
+    dr[4, 4] = 2.5
+    dr[3, 4] = 2.7
+    mr = F.ego_body_mask(cam_r, dr)
+    assert bool(mr[4, 4]) and not bool(mr[3, 4]), "rear y edge -2.65"
+    # pixel centres: top-centre pixel (0, 4), d = 0.9 -> ez = 1.9 (inside); without +0.5 ez = 2.0125 (outside)
+    dp = np.full((9, 9), np.nan)
+    dp[0, 4] = 0.9
+    assert bool(F.ego_body_mask(cam, dp)[0, 4])
+
+
+def _mem(pts):
+    mem = F.WorldMemory(voxel_m=0.01, max_age_s=15.0)
+    pts = np.asarray(pts, np.float64).reshape(-1, 3)
+    mem.add(pts, np.full((len(pts), 3), 100, np.uint8), np.full(len(pts), 0.1), 1.0)
+    return mem
+
+
+def _left_cam():
+    """Side camera at (-2.2, 0, 0.8) looking toward -x."""
+    return F.CameraPose(cam_id="s", pos=(-2.2, 0.0, 0.8), right=(0.0, 1.0, 0.0), up=(0.0, 0.0, 1.0),
+                        fwd=(-1.0, 0.0, 0.0), width=65, height=65, fx=32.0, fy=32.0, cx=32.5, cy=32.5,
+                        near_m=0.05, far_m=300.0)
+
+
+def _remaining_origin(mem):
+    return [tuple(np.round(p, 3)) for p in mem._pos.astype(np.float64)]
+
+
+def test_carve_dynamic_candidates_range_corridor_and_frames():
+    cam = _level_cam(pos=(0.0, 0.0, 0.8), w=65, h=65, f=32.0)
+    far = np.full((65, 65), 200.0)
+    # C03: static low point (z = 0.05 < 0.15) in free space is not carvable
+    mem = _mem([[0.0, 10.0, 0.05], [0.0, 10.0, 0.8]])
+    assert mem.carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 25.0))]) == 1
+    assert _remaining_origin(mem) == [(0.0, 10.0, 0.05)]
+    # C04: horizontal range limit 55 m; off-axis point rh = 60.8 > 55 but camera depth zc = 10 < 55
+    wide_r = _level_cam(pos=(0.0, 0.0, 0.8), w=241, h=241, f=2.0)
+    mem = _mem([[60.0, 10.0, 0.8], [0.0, 50.0, 0.8]])
+    assert mem.carve_dynamic(lambda p: p, [(wide_r, np.full((241, 241), 200.0))]) == 1
+    assert _remaining_origin(mem) == [(60.0, 10.0, 0.8)]
+    # C05: range is horizontal, not 3D: rh = 54.98 <= 55 < r3d = 55.09
+    wide = _level_cam(pos=(0.0, 0.0, 0.8), w=241, h=241, f=2.0)
+    p = [54.9, 3.0, 3.4]
+    assert np.hypot(p[0], p[1]) <= 55.0 < np.linalg.norm(p)
+    mem = _mem([p])
+    assert mem.carve_dynamic(lambda p_: p_, [(wide, np.full((241, 241), 200.0))]) == 1
+    # C19: corridor x is +/-1.6 (closed), y +/-3.5
+    mem = _mem([[-2.5, 0.0, 0.8], [2.5, 0.0, 0.8], [-1.6, 0.0, 0.8], [1.6, 0.0, 0.8], [-1.61, 0.0, 0.8],
+                [0.0, 0.0, 0.8]])
+    assert mem.carve_dynamic(lambda p_: p_, []) == 1  # only the origin voxel; +/-1.6 is not float32-exact
+    kept = sorted(_remaining_origin(mem))
+    assert kept == sorted([(-2.5, 0.0, 0.8), (2.5, 0.0, 0.8), (-1.6, 0.0, 0.8), (1.6, 0.0, 0.8),
+                           (-1.61, 0.0, 0.8)]), kept
+
+
+def test_carve_dynamic_projection_pitched_offaxis_edges_and_depth():
+    cam = _level_cam(pos=(0.0, 0.0, 0.8), w=65, h=65, f=32.0)
+    # C06: pitched + yawed real-rig-like camera; rotation must be transposed (world -> camera)
+    pc = C.camera_from_angles("p", (-0.88, 0.4, 1.18), -78.0, -6.0, 65.3, 65, 65, near_m=0.05, far_m=300.0)
+    assert np.abs(pc.rotation_matrix() - pc.rotation_matrix().T).max() > 0.5
+    mem = _mem([[-10.0, 0.4, 0.8], [-10.0, 3.0, 1.0], [-8.0, -2.0, 0.8]])
+    assert mem.carve_dynamic(lambda p: p, [(pc, np.full((65, 65), 40.0))]) == 3
+    # C07: a point 0.3 m in front of a side camera (zc <= 0.5) is too close to carve
+    mem = _mem([[-2.5, 0.0, 0.8]])
+    assert mem.carve_dynamic(lambda p: p, [(_left_cam(), np.full((65, 65), 25.0))]) == 0
+    mem = _mem([[-3.0, 0.0, 0.8]])  # zc = 0.8 > 0.5: carved
+    assert mem.carve_dynamic(lambda p: p, [(_left_cam(), np.full((65, 65), 25.0))]) == 1
+    # C08: v grows downward; point above the axis (v = 25) sees the top-half depth 25 -> carved
+    depth = np.full((65, 65), 5.0)
+    depth[:32, :] = 25.0
+    mem = _mem([[0.0, 10.0, 3.0]])
+    assert mem.carve_dynamic(lambda p: p, [(cam, depth)]) == 1
+    # C09: pixel centre. Point x = 0.1, y = 10 projects to u = 32 with -0.5 (depth 25), 33 without (depth 5)
+    d9 = np.full((65, 65), 25.0)
+    d9[:, 33] = 5.0
+    mem = _mem([[0.1, 10.0, 0.8]])
+    assert mem.carve_dynamic(lambda p: p, [(cam, d9)]) == 1
+    # C10: u == width is outside the image: kept, no IndexError
+    mem = _mem([[20.32, 20.0, 0.8]])
+    assert mem.carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 200.0))]) == 0
+    assert len(mem) == 1
+
+
+def test_carve_dynamic_margins_exact_hit_and_infinite_depth():
+    cam = _level_cam(pos=(0.0, 0.0, 0.8), w=65, h=65, f=32.0)
+    # C11 / C13: near range uses the absolute margin 0.55 m (zc = 4, gap 0.3 -> kept; gap 0.6 -> carved)
+    assert _mem([[0.0, 4.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 4.3))]) == 0
+    # gap 0.45 m: above the relative margin 0.32 m but below the absolute 0.55 m -> kept
+    assert _mem([[0.0, 4.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 4.45))]) == 0
+    assert _mem([[0.0, 4.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 4.6))]) == 1
+    # C12: far range uses the relative margin 0.08 * z (zc = 20, margin 1.6, gap 1.0 -> kept)
+    assert _mem([[0.0, 20.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 21.0))]) == 0
+    assert _mem([[0.0, 20.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 21.7))]) == 1
+    # C14: hit test is strict: zc exactly d_obs - margin (10.8 - 0.8) is kept
+    assert _mem([[0.0, 10.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 10.8))]) == 0
+    assert _mem([[0.0, 10.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), 10.81))]) == 1
+    # C16: +/-inf observed depth is not a surface -> never carves
+    assert _mem([[0.0, 10.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), np.inf))]) == 0
+    assert _mem([[0.0, 10.0, 0.8]]).carve_dynamic(lambda p: p, [(cam, np.full((65, 65), -np.inf))]) == 0
+
+
+if __name__ == "__main__":
+    main()

@@ -477,6 +477,7 @@ def main() -> None:
     test_preview_carve_wiring_frame_and_stale_cameras()
     test_preview_gather_applies_ego_body_mask()
     test_preview_memory_smoothing_and_seam_blend()
+    test_preview_retex_on_with_memory_off()
     print("test_rv_far_preview: OK")
 
 
@@ -676,6 +677,31 @@ def test_preview_memory_smoothing_and_seam_blend() -> None:
         assert np.array_equal(img[~mem], pre[~mem]), "non-memory pixels are never smoothed"
     finally:
         F.fill_unobserved, P.hud, F.composite_ribbon = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_preview_retex_on_with_memory_off() -> None:
+    """Minor N03: retex on + memory off (--no-memory) still gets the depth cache, so retexture runs."""
+    if cv2 is None:
+        skip_check("retex on memory off", "cv2 not installed")
+        return
+    import rv_far_preview as P
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvfar_nomem_"))
+    try:
+        clip = P.Clip(build_clip(tmp))
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        enh = P.make_enhance(clip, retex=True, memory=False, sky=False, shadow=False)
+        assert enh.retex and enh.memory is None
+        img, m = P.render_tick(clip, 3, chase, None, "all", road, "green", 1.0, enh)
+        assert img.shape == (180, 320, 3) and img.dtype == np.uint8, (img.shape, img.dtype)
+        assert m["px_retex"] > 0, m["px_retex"]
+        assert m["px_memory"] == 0, m["px_memory"]
+        # legacy enh=None still renders without layers
+        img0, m0 = P.render_tick(clip, 3, chase, None, "all", road, "green", 1.0)
+        assert img0.shape == (180, 320, 3) and "px_retex" not in m0
+    finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 

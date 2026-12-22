@@ -282,6 +282,12 @@ def _atomic_write_bytes(path: Path, payload: bytes) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        if os.name != "nt":
+            # Match binary_io.write_atomic, which creates with mode 0o644 & ~umask
+            # (NamedTemporaryFile would otherwise leave the sidecar at 0o600).
+            mask = os.umask(0)
+            os.umask(mask)
+            os.chmod(tmp_path, 0o644 & ~mask)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -407,6 +413,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     except MigrationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except OSError as exc:
+        # e.g. read-only root, unreadable bucket dir, raw_layout.json is a directory
+        print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
 
     source = "inferred" if info.inferred else "explicit"

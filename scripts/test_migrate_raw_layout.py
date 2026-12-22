@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import struct
 import sys
 import tempfile
@@ -78,6 +79,14 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
     return rc, out.getvalue(), err.getvalue()
 
 
+def _writer_reference_bytes(per_dir: int) -> bytes:
+    """Bytes that python/data/raw_frames.write_raw_layout writes (independent of the tool)."""
+    with tempfile.TemporaryDirectory() as ref_td:
+        ref_root = Path(ref_td)
+        ref_path = raw_frames.write_raw_layout(ref_root, per_dir)
+        return Path(ref_path).read_bytes()
+
+
 def _assert_raises_migration(fn, *args, match: str = "", **kwargs) -> str:
     try:
         fn(*args, **kwargs)
@@ -128,7 +137,8 @@ def test_unambiguous_inference_write_and_raw_frames_roundtrip() -> None:
         # Exact byte-for-byte schema match with raw_frames.write_raw_layout
         layout_file = root / mod.RAW_LAYOUT_FILE
         raw_bytes = layout_file.read_bytes()
-        assert raw_bytes == mod.layout_payload_bytes(10)
+        # Compare against the real writer, not the tool's own serializer.
+        assert raw_bytes == _writer_reference_bytes(10), raw_bytes
         assert b"\n" not in raw_bytes
         parsed = json.loads(raw_bytes.decode("utf-8"))
         assert parsed == {
@@ -256,7 +266,7 @@ def test_overwrite_protection_and_force_and_dry_run_notes() -> None:
         rc, out, err = _run_cli([str(root), "--write", "--force"])
         assert rc == mod.EXIT_OK, (rc, out, err)
         assert raw_frames.check_raw_layout(root) == 5
-        assert layout.read_bytes() == mod.layout_payload_bytes(5)
+        assert layout.read_bytes() == _writer_reference_bytes(5), layout.read_bytes()
 
 
 def test_mutually_exclusive_flags_and_invalid_frames_per_dir() -> None:
@@ -445,6 +455,103 @@ def test_compute_valid_range_tightening() -> None:
     assert mod._parse_canonical_frame(Path("1000000.png")) == (1000000, ".png")
 
 
+def test_writer_bytes_mode_and_mixed_flat_camera() -> None:
+    # 1. Written sidecar is byte-identical to raw_frames.write_raw_layout (compact separators)
+    #    and has the same POSIX mode as the writer's output.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "clip"
+        _write_frame(root, "main", "000", 4, ".png")
+        _write_frame(root, "main", "001", 5, ".png")
+        old_umask = os.umask(0o027)
+        try:
+            rc, out, err = _run_cli([str(root), "--write"])
+            assert rc == mod.EXIT_OK, (rc, out, err)
+            ref_root = Path(td) / "ref"
+            ref_root.mkdir()
+            ref_path = Path(raw_frames.write_raw_layout(ref_root, 5))
+            written = root / mod.RAW_LAYOUT_FILE
+            assert written.read_bytes() == ref_path.read_bytes(), written.read_bytes()
+            assert b'"kind":"gvd_raw_layout"' in written.read_bytes()
+            if os.name != "nt":
+                got_mode = stat.S_IMODE(written.stat().st_mode)
+                ref_mode = stat.S_IMODE(ref_path.stat().st_mode)
+                assert got_mode == ref_mode == (0o644 & ~0o027), (oct(got_mode), oct(ref_mode))
+        finally:
+            os.umask(old_umask)
+        assert not list(root.glob(".*.tmp"))
+
+    # 2. Mixed recording: sharded 'main' + flat-only 'wide' -> cameras counts sharded cams only
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _write_frame(root, "main", "000", 4, ".png")
+        _write_frame(root, "main", "001", 5, ".png")
+        _write_frame(root, "wide", None, 0, ".png")
+        _write_frame(root, "wide", None, 1, ".png")
+        info = mod.inspect_recording(root)
+        assert info.cameras == ("main",), info.cameras
+        assert info.sharded_count == 2, info.sharded_count
+        rc, out, err = _run_cli([str(root), "--dry-run"])
+        assert rc == mod.EXIT_OK, (rc, out, err)
+        assert "cameras=1 " in out and "cameras=2" not in out, out
+        assert "sharded_frames=2" in out, out
+        rc, out, err = _run_cli([str(root), "--write"])
+        assert rc == mod.EXIT_OK, (rc, out, err)
+        assert "WROTE" in out and "cameras=1 " in out and "cameras=2" not in out, out
+
+
+def _assert_cli_os_error(argv: list[str]) -> str:
+    rc, out, err = _run_cli(argv)
+    assert rc == mod.EXIT_REFUSED, (rc, out, err)
+    assert err.startswith("ERROR: "), (rc, out, err)
+    assert "Traceback" not in err, err
+    return err
+
+
+def test_os_errors_reported_as_error_exit_refused() -> None:
+    # 1. raw_layout.json is a directory: --force --write hits IsADirectoryError on replace
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _write_frame(root, "main", "000", 4, ".png")
+        _write_frame(root, "main", "001", 5, ".png")
+        (root / mod.RAW_LAYOUT_FILE).mkdir()
+        err = _assert_cli_os_error([str(root), "--write", "--force"])
+        assert "IsADirectoryError" in err or "directory" in err.lower(), err
+        assert (root / mod.RAW_LAYOUT_FILE).is_dir()
+        assert not list(root.glob(".*.tmp"))
+
+    posix_nonroot = os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0
+    if not posix_nonroot:
+        return
+
+    # 2. Read-only recording root on --write -> PermissionError
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "clip"
+        _write_frame(root, "main", "000", 4, ".png")
+        _write_frame(root, "main", "001", 5, ".png")
+        os.chmod(root, 0o555)
+        try:
+            err = _assert_cli_os_error([str(root), "--write"])
+            assert "PermissionError" in err, err
+            assert not (root / mod.RAW_LAYOUT_FILE).exists()
+            assert not list(root.glob(".*.tmp"))
+        finally:
+            os.chmod(root, 0o755)
+
+    # 3. Unreadable numbered bucket dir -> PermissionError
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        _write_frame(root, "main", "000", 4, ".png")
+        _write_frame(root, "main", "001", 5, ".png")
+        bucket = root / "raw" / "main" / "001"
+        os.chmod(bucket, 0o000)
+        try:
+            err = _assert_cli_os_error([str(root)])
+            assert "PermissionError" in err, err
+            assert not (root / mod.RAW_LAYOUT_FILE).exists()
+        finally:
+            os.chmod(bucket, 0o755)
+
+
 ALL_TESTS = [
     test_unambiguous_inference_write_and_raw_frames_roundtrip,
     test_clip015_shaped_bucket0_ambiguous_refused_then_explicit_succeeds,
@@ -454,6 +561,8 @@ ALL_TESTS = [
     test_corrupt_and_malformed_layouts_refused,
     test_atomic_write_cleanup_and_verify_rollback,
     test_compute_valid_range_tightening,
+    test_writer_bytes_mode_and_mixed_flat_camera,
+    test_os_errors_reported_as_error_exit_refused,
 ]
 
 

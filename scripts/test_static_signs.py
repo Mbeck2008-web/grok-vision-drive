@@ -13,6 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+from cam_stamp_fixture import stamped  # noqa: E402  (#297 Fix 1a: camera pose == row pose)
 
 EGO_POS = (0.0, 0.0, 0.0)
 EGO_DIR = (0.0, 1.0, 0.0)
@@ -305,7 +306,7 @@ def check_export_merges_static_catalog() -> None:
             "dir": [0.0, 1.0, 0.0],
             "tags": {"map": "west_coast_usa"},
         }
-        (root / "state.jsonl").write_text(json.dumps(state) + "\n", encoding="utf-8")
+        (root / "state.jsonl").write_text(json.dumps(stamped(state)) + "\n", encoding="utf-8")
         signals = {
             "t": 1.0,
             "signals": [{"cls": "traffic_light", "pos": [2.0, 10.0, 0.0], "state": "red"}],
@@ -357,7 +358,7 @@ def check_default_path_skips_scenetree() -> None:
             "dir": [0.0, 1.0, 0.0],
             "tags": {"map": "west_coast_usa"},
         }
-        (root / "state.jsonl").write_text(json.dumps(state) + "\n", encoding="utf-8")
+        (root / "state.jsonl").write_text(json.dumps(stamped(state)) + "\n", encoding="utf-8")
         signals = {
             "t": 1.0,
             "signals": [{"cls": "traffic_light", "pos": [2.0, 10.0, 0.0], "state": "red"}],
@@ -412,6 +413,41 @@ def check_default_path_skips_scenetree() -> None:
     print("  default collect and export skip scenetree; --static-signs queries")
 
 
+def _one_map_catalog(signs: list) -> dict:
+    return {"src": "scenetree", "maps": {"west_coast_usa": {"matches": len(signs), "signs": signs}}}
+
+
+def check_static_signs_behind_the_car_are_dropped() -> None:
+    """Fix 8: G3 applies to scenetree signs too: y=-1.5 dropped, y=-0.5 kept (SIGN_BEHIND_M = 1.0)."""
+    from python.collect.static_signs import merge_static_into_rows
+
+    state = {"t": 1.0, "tags": {"map": "west_coast_usa"}, "ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}}
+    catalog = _one_map_catalog([
+        {"cls": "stop_sign", "pos": [10.0, -1.5, 0.0], "shapeName": "/art/shapes/objects/s_sign_stop.dae"},
+        {"cls": "yield", "pos": [-10.0, -0.5, 0.0], "shapeName": "/art/shapes/objects/s_sign_yield.dae"},
+    ])
+    rows = merge_static_into_rows([{"t": 1.0, "signs": []}], [state], catalog)
+    got = [(s["cls"], round(float(s["y"]), 2)) for s in rows[0]["signs"]]
+    assert got == [("yield", -0.5)], rows
+    print("  scenetree signs: y=-1.5 behind the car dropped, y=-0.5 kept")
+
+
+def check_static_signs_read_ego_nested_pose() -> None:
+    """Fix 9 (mutant M8): a recorder row (pose only under row["ego"]) projects the static sign."""
+    from python.collect.static_signs import merge_static_into_rows
+
+    state = {"t": 1.0, "tags": {"map": "west_coast_usa"}, "ego": {"pos": [100.0, 50.0, 0.0], "dir": [1.0, 0.0, 0.0]}}
+    assert "pos" not in state and "dir" not in state
+    catalog = _one_map_catalog([
+        {"cls": "stop_sign", "pos": [120.0, 47.0, 0.0], "shapeName": "/art/shapes/objects/s_sign_stop.dae"},
+    ])
+    rows = merge_static_into_rows([{"t": 1.0, "signs": []}], [state], catalog)
+    signs = rows[0]["signs"]
+    assert len(signs) == 1 and signs[0]["src"] == "scenetree", rows
+    assert abs(float(signs[0]["y"]) - 20.0) < 1e-6 and abs(float(signs[0]["x"]) - 3.0) < 1e-6, signs
+    print("  scenetree sign projected from the ego-nested recorder pose (20 m ahead, 3 m right)")
+
+
 def main() -> None:
     check_live_path_never_reads_static_signs()
     check_scenetree_fixture_is_ego_frame()
@@ -424,6 +460,8 @@ def main() -> None:
     check_sign_class_counts_show_zero_stops()
     check_export_merges_static_catalog()
     check_default_path_skips_scenetree()
+    check_static_signs_behind_the_car_are_dropped()
+    check_static_signs_read_ego_nested_pose()
     print("test_static_signs: OK")
 
 

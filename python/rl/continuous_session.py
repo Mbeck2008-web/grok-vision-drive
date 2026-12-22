@@ -48,7 +48,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     """Atomically write JSON via temp file + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     with open(tmp, "wb") as fh:
         fh.write(data)
         fh.flush()
@@ -56,8 +56,18 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _recover_jsonl_file(path: Path) -> tuple[list[dict[str, Any]], int]:
-    """Read a JSONL file, truncating any torn/corrupt trailing line cleanly.
+def _recover_jsonl_file(
+    path: Path,
+    validator: Any = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Read a JSONL file, recovering cleanly from torn tail lines and corrupt mid-file lines.
+
+    - A corrupt/incomplete **tail** line (crash mid-write) is truncated on disk so
+      subsequent appends stay well-formed.
+    - A corrupt **middle** line followed by valid lines is skipped without discarding
+      the subsequent good records.
+    - When ``validator`` is supplied (e.g. ``FrameRecord.from_dict``), records missing
+      required keys or with invalid field types are treated as corrupt.
 
     Returns ``(parsed_records, dropped_corrupt_lines)``.
     """
@@ -68,28 +78,48 @@ def _recover_jsonl_file(path: Path) -> tuple[list[dict[str, Any]], int]:
         return [], 0
 
     lines = raw_bytes.splitlines(keepends=True)
-    records: list[dict[str, Any]] = []
-    valid_byte_end = 0
-    dropped = 0
-
-    for idx, raw_line in enumerate(lines):
+    parsed_per_line: list[tuple[bool, dict[str, Any] | None, int]] = []
+    for raw_line in lines:
         stripped = raw_line.strip()
         if not stripped:
-            valid_byte_end += len(raw_line)
+            parsed_per_line.append((True, None, len(raw_line)))
             continue
         try:
             obj = json.loads(stripped.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            # If the corrupt line is at the tail (crash mid-write), truncate it cleanly.
-            dropped += len(lines) - idx
-            break
-        if not isinstance(obj, dict):
-            dropped += len(lines) - idx
-            break
-        records.append(obj)
-        valid_byte_end += len(raw_line)
+            if not isinstance(obj, dict):
+                raise ValueError("JSONL record must be an object")
+            if validator is not None:
+                validator(obj)
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, ValueError, TypeError):
+            parsed_per_line.append((False, None, len(raw_line)))
+            continue
+        parsed_per_line.append((True, obj, len(raw_line)))
 
-    if dropped > 0:
+    # Find last valid non-empty record to distinguish torn tail from mid-file corruption.
+    last_good_idx = -1
+    for idx, (ok, obj, _) in enumerate(parsed_per_line):
+        if ok and obj is not None:
+            last_good_idx = idx
+
+    records: list[dict[str, Any]] = []
+    dropped = 0
+    has_torn_tail = False
+    valid_byte_end = 0
+    offset = 0
+    for idx, (ok, obj, length) in enumerate(parsed_per_line):
+        if ok:
+            if obj is not None:
+                records.append(obj)
+            offset += length
+            if idx <= last_good_idx:
+                valid_byte_end = offset
+        else:
+            dropped += 1
+            offset += length
+            if idx > last_good_idx:
+                has_torn_tail = True
+
+    if has_torn_tail:
         with open(path, "r+b") as fh:
             fh.truncate(valid_byte_end)
             fh.flush()
@@ -444,7 +474,36 @@ class ContinuousSessionRecorder:
 
     def _recover_or_init(self) -> None:
         """Rebuild state cleanly from chunk files and spans.jsonl on reopen or after a crash."""
-        chunk_files = sorted(self._dir.glob("chunk_*.jsonl"))
+        manifest_path = self._dir / MANIFEST_FILENAME
+        if manifest_path.is_file():
+            try:
+                existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                existing_manifest = None
+            if isinstance(existing_manifest, dict):
+                existing_sid = existing_manifest.get("session_id")
+                if isinstance(existing_sid, str) and existing_sid and existing_sid != self._session_id:
+                    raise ValueError(
+                        f"session_id mismatch on reopen: existing={existing_sid!r}, requested={self._session_id!r}"
+                    )
+
+        numbered_chunks: list[tuple[int, Path]] = []
+        for path in sorted(self._dir.glob("chunk_*.jsonl")):
+            stem = path.stem  # chunk_000000
+            try:
+                cid = int(stem.split("_", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            numbered_chunks.append((cid, path))
+        numbered_chunks.sort(key=lambda item: item[0])
+
+        if numbered_chunks:
+            present_cids = {cid for cid, _ in numbered_chunks}
+            max_cid = numbered_chunks[-1][0]
+            missing_cids = [c for c in range(0, max_cid + 1) if c not in present_cids]
+            if missing_cids:
+                raise ValueError(f"missing chunk file(s) in session directory: {missing_cids}")
+
         rebuilt_chunks: list[ChunkMeta] = []
         rebuilt_gaps: list[TimestampGap] = []
         total_frames = 0
@@ -452,13 +511,8 @@ class ContinuousSessionRecorder:
         prev_frame_idx = -1
         dropped_total = 0
 
-        for path in chunk_files:
-            stem = path.stem  # chunk_000000
-            try:
-                cid = int(stem.split("_", 1)[1])
-            except (IndexError, ValueError):
-                continue
-            rows, dropped = _recover_jsonl_file(path)
+        for cid, path in numbered_chunks:
+            rows, dropped = _recover_jsonl_file(path, validator=FrameRecord.from_dict)
             dropped_total += dropped
             if not rows:
                 continue
@@ -493,7 +547,7 @@ class ContinuousSessionRecorder:
             )
             total_frames += len(rows)
 
-        span_rows, dropped_spans = _recover_jsonl_file(self._dir / SPANS_FILENAME)
+        span_rows, dropped_spans = _recover_jsonl_file(self._dir / SPANS_FILENAME, validator=ActionSpan.from_dict)
         dropped_total += dropped_spans
 
         self._chunks = rebuilt_chunks
@@ -612,7 +666,7 @@ class ContinuousSessionRecorder:
             brake=br,
             metadata=dict(metadata) if metadata is not None else {},
         )
-        line = (json.dumps(rec.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        line = (json.dumps(rec.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
         self._active_chunk_fh.write(line)
         self._active_chunk_fh.flush()
         if self._config.fsync_on_flush:
@@ -627,7 +681,7 @@ class ContinuousSessionRecorder:
 
     def add_span(self, span: ActionSpan) -> ActionSpan:
         """Persist a labeled good / non_ideal / bad / critical action span."""
-        line = (json.dumps(span.to_dict(), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        line = (json.dumps(span.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
         with open(self._dir / SPANS_FILENAME, "ab") as fh:
             fh.write(line)
             fh.flush()
@@ -736,14 +790,27 @@ class ContinuousSessionRecorder:
                 max_abs_steer=0.0,
             )
 
-        # Find the anchor frame closest to (or first >=) span.start_ts_s.
+        # Find the first frame at or after span.start_ts_s.
         anchor_idx: int | None = None
         for i, fr in enumerate(raw_frames):
             if fr.ts_s >= span.start_ts_s:
                 anchor_idx = i
                 break
         if anchor_idx is None:
-            anchor_idx = len(raw_frames) - 1
+            return HindsightSegment(
+                span=span,
+                session_id=self._session_id,
+                frames=(),
+                chunk_ids=(),
+                requested_pre_event_s=req_pre,
+                actual_pre_event_s=0.0,
+                actual_post_event_s=0.0,
+                max_internal_dt_s=0.0,
+                insufficient_runup=True,
+                insufficient_runup_reason="event_after_session_end",
+                mean_speed_mps=0.0,
+                max_abs_steer=0.0,
+            )
 
         # Walk backward from anchor while frame-to-frame dt <= max_gap_s,
         # stopping once we reach the first frame at or before win_start.
@@ -781,11 +848,17 @@ class ContinuousSessionRecorder:
 
         # Determine whether the pre-event run-up guarantee holds (allowing 1 frame-step tolerance? No: strict >= req_pre - 1e-6).
         eps = 1e-6
-        if actual_pre < req_pre - eps:
+        gap_in_pre_window = gap_cut_pre or any(
+            g.start_ts_s < span.start_ts_s and g.end_ts_s > win_start for g in self._gaps
+        )
+        if raw_frames[anchor_idx].ts_s > span.end_ts_s + self._config.max_gap_s:
+            insufficient = True
+            reason = "no_frames_in_span"
+        elif actual_pre < req_pre - eps:
             insufficient = True
             reason = (
                 "recording_gap_truncated_runup"
-                if gap_cut_pre
+                if gap_in_pre_window
                 else "session_start_within_pre_event_window"
             )
         else:
@@ -828,6 +901,8 @@ class ContinuousSessionRecorder:
         dest.mkdir(parents=True, exist_ok=True)
         qset = set(qualities)
         exported: list[HindsightSegment] = []
+        used_filenames: set[str] = set()
+        segment_summaries: list[dict[str, Any]] = []
 
         for span in self._spans:
             if span.quality not in qset:
@@ -839,11 +914,21 @@ class ContinuousSessionRecorder:
             )
             exported.append(seg)
             safe_id = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in span.span_id)
+            fname = f"segment_{safe_id}.json"
+            if fname in used_filenames:
+                suffix = 2
+                while f"segment_{safe_id}_{suffix}.json" in used_filenames:
+                    suffix += 1
+                fname = f"segment_{safe_id}_{suffix}.json"
+            used_filenames.add(fname)
+            summary = seg.to_summary_dict()
+            summary["filename"] = fname
+            segment_summaries.append(summary)
             seg_payload = {
-                "summary": seg.to_summary_dict(),
+                "summary": summary,
                 "frames": [f.to_dict() for f in seg.frames],
             }
-            _atomic_write_json(dest / f"segment_{safe_id}.json", seg_payload)
+            _atomic_write_json(dest / fname, seg_payload)
 
         _atomic_write_json(
             dest / "hindsight_export_index.json",
@@ -852,7 +937,7 @@ class ContinuousSessionRecorder:
                 "segment_count": len(exported),
                 "ready_count": sum(1 for s in exported if s.has_sufficient_runup),
                 "insufficient_runup_count": sum(1 for s in exported if s.insufficient_runup),
-                "segments": [s.to_summary_dict() for s in exported],
+                "segments": segment_summaries,
             },
         )
         return tuple(exported)

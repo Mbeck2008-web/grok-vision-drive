@@ -19,7 +19,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import resource
 import sys
 import time
 import warnings
@@ -27,6 +26,54 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+try:
+    import resource  # POSIX only (absent on Windows)
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
+
+
+def _peak_rss_gb() -> float:
+    """Peak resident set size of this process in GB (POSIX, macOS, Windows)."""
+    if resource is not None:
+        ru = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        # macOS reports bytes; Linux/BSD report KiB.
+        return ru / float(1024 ** 3) if sys.platform == "darwin" else ru / float(1024 * 1024)
+    if sys.platform == "win32":  # pragma: no cover - Windows
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        fn = getattr(k32, "K32GetProcessMemoryInfo", None)
+        if fn is None:
+            fn = ctypes.windll.psapi.GetProcessMemoryInfo  # type: ignore[attr-defined]
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        if fn(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+            return float(pmc.PeakWorkingSetSize) / float(1024 ** 3)
+    try:  # pragma: no cover - last-resort fallback
+        import psutil  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError("cannot measure RSS: no resource, Win32 API, or psutil") from exc
+    return float(psutil.Process().memory_info().rss) / float(1024 ** 3)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -88,9 +135,24 @@ def test_plan_labels_wrap_yaw_properties() -> None:
     # Scalar vs numpy parity on special values (Bug 4 regression: inf scalar)
     for special in (float("nan"), float("inf"), float("-inf")):
         out_s = pl.wrap_yaw(special)
-        out_a = pl.wrap_yaw(np.array([special], dtype=np.float64))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out_a = pl.wrap_yaw(np.array([special], dtype=np.float64))
+        rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert not rt_warns, (
+            f"wrap_yaw(array([{special!r}])) emitted RuntimeWarning(s): "
+            f"{[str(w.message) for w in rt_warns]}"
+        )
         assert math.isnan(float(out_s)), f"wrap_yaw({special!r}) expected nan, got {out_s!r}"
         assert bool(np.isnan(out_a[0])), f"wrap_yaw(array([{special!r}])) expected nan, got {out_a!r}"
+
+    # Multi-element special array must also stay warning-free (M05: errstate removal)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out_mix = pl.wrap_yaw(np.array([np.inf, -np.inf, np.nan, 0.0], dtype=np.float64))
+    rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not rt_warns, f"wrap_yaw(array([inf, -inf, nan, 0])) emitted: {[str(w.message) for w in rt_warns]}"
+    assert bool(np.isnan(out_mix[:3]).all()) and abs(float(out_mix[3])) < 1e-12
 
     # Boundary values: -pi wraps to +pi
     assert abs(pl.wrap_yaw(-math.pi) - math.pi) < 1e-12
@@ -479,6 +541,19 @@ def test_cam_warp_corrupted_frames_and_channels() -> None:
     out_nan = cw.warp_frame(np.full((48, 64, 3), np.nan, dtype=np.float32), lut)
     assert int(out_nan.max()) == 0
 
+    # +Inf float frame saturates to white (255), -Inf maps to black (0) (M16: posinf=0.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        direct_inf = cw._as_bgr_u8(np.array([[[np.inf, -np.inf, np.nan]]], dtype=np.float32))
+        out_posinf = cw.warp_frame(np.full((48, 64, 3), np.inf, dtype=np.float32), lut)
+        out_neginf = cw.warp_frame(np.full((48, 64, 3), -np.inf, dtype=np.float32), lut)
+    assert direct_inf.tolist() == [[[255, 0, 0]]], f"_as_bgr_u8([+inf, -inf, nan]) = {direct_inf.tolist()}"
+    assert int(out_posinf.max()) == 255, f"+Inf frame max = {int(out_posinf.max())}, expected 255"
+    # Interior patch is fully in-bounds for the canonical main LUT, so it must be exactly 255
+    interior_posinf = out_posinf[20:28, 28:36]
+    assert int(interior_posinf.min()) == 255, f"+Inf interior patch min = {int(interior_posinf.min())}, expected 255"
+    assert int(out_neginf.max()) == 0, f"-Inf frame max = {int(out_neginf.max())}, expected 0"
+
     # Invalid channel count or spatial mismatch must raise ValueError
     for bad_img in (
         np.zeros((48, 64, 2), dtype=np.uint8),
@@ -658,7 +733,7 @@ def test_scenenet_vram_and_rss_budget() -> None:
 
     # Conservative live fp32 estimate: weights + buffers + 2x activations (fwd+bwd) + optimizer slack
     est_vram_gb = (param_bytes * 4 + buf_bytes + act_bytes[0] * 2) / float(1024 ** 3)
-    rss_gb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / float(1024 * 1024)
+    rss_gb = _peak_rss_gb()
     print(
         f"[budget] params={param_bytes / 1e6:.2f}MB acts={act_bytes[0] / 1e6:.2f}MB "
         f"est_vram={est_vram_gb:.3f}GB (limit {VRAM_BUDGET_GB:.1f}GB) "

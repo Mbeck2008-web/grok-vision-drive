@@ -17,19 +17,20 @@ from typing import Any
 def load_jsonl(path: Path) -> tuple[list[dict[str, Any]], int]:
     rows: list[dict[str, Any]] = []
     bad = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
-        text = line.strip()
-        if not text:
-            continue
-        try:
-            raw = json.loads(text)
-        except json.JSONDecodeError:
-            bad += 1
-            continue
-        if isinstance(raw, dict):
-            rows.append(raw)
-        else:
-            bad += 1
+    with Path(path).open("r", encoding="utf-8") as handle:
+        for line in handle:
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                raw = json.loads(text)
+            except json.JSONDecodeError:
+                bad += 1
+                continue
+            if isinstance(raw, dict):
+                rows.append(raw)
+            else:
+                bad += 1
     return rows, bad
 
 

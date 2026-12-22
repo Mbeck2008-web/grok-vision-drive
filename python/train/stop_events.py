@@ -109,8 +109,34 @@ class StopEventError(ValueError):
 
 
 def bearing_deg(target: Mapping[str, Any]) -> float:
-    """Unsigned bearing of a target from ego heading, degrees (0 = dead ahead)."""
-    return math.degrees(math.atan2(abs(float(target["x"])), float(target["y"])))
+    """Unsigned bearing of a target from ego heading, degrees (0 = dead ahead).
+
+    A missing, non-numeric, or non-finite x/y has no bearing: NaN.
+    """
+    try:
+        x = abs(float(target["x"]))
+        y = float(target["y"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return math.nan
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return math.nan
+    return math.degrees(math.atan2(x, y))
+
+
+def _stops(row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The row's GT targets that are mappings (junk entries are ignored)."""
+    stops = row.get("stops")
+    if not isinstance(stops, (list, tuple)):
+        return []
+    return [s for s in stops if isinstance(s, Mapping)]
+
+
+def _num(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
 
 
 def is_stop_target(target: Mapping[str, Any]) -> bool:
@@ -121,8 +147,8 @@ def is_stop_target(target: Mapping[str, Any]) -> bool:
 
 
 def _in_window(target: Mapping[str, Any]) -> bool:
-    y = float(target["y"])
-    return -LINE_TOL_M <= y <= WINDOW_M
+    y = _num(target.get("y"))
+    return y is not None and -LINE_TOL_M <= y <= WINDOW_M
 
 
 def _check(row: Mapping[str, Any], speed_key: str) -> None:
@@ -131,14 +157,14 @@ def _check(row: Mapping[str, Any], speed_key: str) -> None:
             raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} has no {key!r}")
     try:
         stamp = float(row["t"])
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} 't' is not a number") from exc
     if not math.isfinite(stamp):
         raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} 't' is {stamp!r}")
     for key in dict.fromkeys(("v", speed_key)):
         try:
             speed = float(row[key])
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} {key!r} is not a number") from exc
         if not math.isfinite(speed) or speed < 0.0:
             raise StopEventError(f"row {row.get('source')!r} i={row.get('i')!r} {key!r} is {speed!r}, not a finite speed >= 0")
@@ -154,13 +180,20 @@ def _quantile(values: list[float], q: float) -> float | None:
     return vals[lo] + (vals[hi] - vals[lo]) * (pos - lo)
 
 
+def _bearing_or_none(target: Mapping[str, Any]) -> float | None:
+    """bearing_deg, but JSON-safe: None instead of NaN (module contract: no NaN in the result)."""
+    value = bearing_deg(target)
+    return value if math.isfinite(value) else None
+
+
 def _slice_names(ev: Mapping[str, Any]) -> list[str]:
     names = []
     if ev["cls"] == LIGHT_CLASS:
         names.append(f"{ev['state']}_light")
     else:
         names.append(ev["cls"])
-        if ev["cls"] == "stop_sign" and SIDE_ANGLE_DEG[0] <= ev["first_bearing_deg"] <= SIDE_ANGLE_DEG[1]:
+        bearing = ev["first_bearing_deg"]
+        if ev["cls"] == "stop_sign" and bearing is not None and SIDE_ANGLE_DEG[0] <= bearing <= SIDE_ANGLE_DEG[1]:
             names.append("stop_side_angle")
     return names
 
@@ -168,19 +201,21 @@ def _slice_names(ev: Mapping[str, Any]) -> list[str]:
 def _events_for_source(rows: list[Mapping[str, Any]], speed_key: str = "v") -> list[dict[str, Any]]:
     first_seen: dict[str, Mapping[str, Any]] = {}
     for row in rows:
-        for tgt in row.get("stops") or []:
-            first_seen.setdefault(str(tgt["id"]), tgt)
+        for tgt in _stops(row):
+            if "id" in tgt:
+                first_seen.setdefault(str(tgt["id"]), tgt)
     events = []
     for sid, first in first_seen.items():
         entry = None
         for k, row in enumerate(rows):
-            tgt = next((s for s in row.get("stops") or [] if str(s["id"]) == sid), None)
-            if tgt is not None and is_stop_target(tgt) and 0.0 < float(tgt["y"]) <= WINDOW_M:
+            tgt = next((s for s in _stops(row) if "id" in s and str(s["id"]) == sid), None)
+            y_in = _num(tgt.get("y")) if tgt is not None else None
+            if tgt is not None and is_stop_target(tgt) and y_in is not None and 0.0 < y_in <= WINDOW_M:
                 entry = k
                 break
         if entry is None:
             continue
-        entry_tgt = next(s for s in rows[entry]["stops"] if str(s["id"]) == sid)
+        entry_tgt = next(s for s in _stops(rows[entry]) if "id" in s and str(s["id"]) == sid)
         if float(rows[entry]["v"]) < ENTRY_V_MPS:
             continue
         window: list[tuple[Mapping[str, Any], float]] = []
@@ -188,15 +223,17 @@ def _events_for_source(rows: list[Mapping[str, Any]], speed_key: str = "v") -> l
         pending: list[Mapping[str, Any]] = []
         last_t = float(rows[entry]["t"])
         for row in rows[entry:]:
-            tgt = next((s for s in row.get("stops") or [] if str(s["id"]) == sid), None)
-            if tgt is None:
+            tgt = next((s for s in _stops(row) if "id" in s and str(s["id"]) == sid), None)
+            y_now = _num(tgt.get("y")) if tgt is not None else None
+            if tgt is None or y_now is None:
+                # a target with no finite y is a dropped label, like a missing one
                 if float(row["t"]) - last_t > MAX_DT_S:
                     break  # the target is lost, not just a dropped label
                 pending.append(row)
                 continue
-            if float(tgt["y"]) < -LINE_TOL_M:
+            if y_now < -LINE_TOL_M:
                 break
-            window.append((row, float(tgt["y"])))
+            window.append((row, y_now))
             bridged.extend(pending)
             pending = []
             last_t = float(row["t"])
@@ -228,8 +265,8 @@ def _events_for_source(rows: list[Mapping[str, Any]], speed_key: str = "v") -> l
                 str(s.get("state")) == "green"
                 for r, y in window
                 if y > 0.0
-                for s in (r.get("stops") or [])
-                if str(s["id"]) == sid
+                for s in _stops(r)
+                if "id" in s and str(s["id"]) == sid
             ):
                 continue
         ev = {
@@ -239,7 +276,7 @@ def _events_for_source(rows: list[Mapping[str, Any]], speed_key: str = "v") -> l
             "state": state,
             "t_entry": float(rows[entry]["t"]),
             "v_entry": float(rows[entry]["v"]),
-            "first_bearing_deg": bearing_deg(first),
+            "first_bearing_deg": _bearing_or_none(first),
             "held": held_at is not None,
             "stop_distance_m": None if held_at is None else window[held_at][1],
         }
@@ -257,6 +294,8 @@ def score(rows: Iterable[Mapping[str, Any]], *, brake_key: str = "ctl_brake", sp
     """
     by_source: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
+        if not isinstance(row, Mapping):
+            raise StopEventError(f"row {row!r} is not a mapping")
         _check(row, speed_key)
         by_source.setdefault(str(row.get("source") or ""), []).append(row)
     detail: list[dict[str, Any]] = []
@@ -276,13 +315,13 @@ def score(rows: Iterable[Mapping[str, Any]], *, brake_key: str = "ctl_brake", sp
                 if 0.0 < dt <= MAX_DT_S:
                     metres += max(0.0, float(row["v"])) * dt
             prev_t = t
-            brake = row.get(brake_key)
-            on = brake is not None and float(brake) > BRAKE_ON
+            brake = _num(row.get(brake_key))
+            on = brake is not None and brake > BRAKE_ON
             onset = on and not prev_on
             prev_on = on
             if not (hold and onset):
                 continue
-            stops = row.get("stops") or []
+            stops = _stops(row)
             if any(is_stop_target(s) and _in_window(s) for s in stops):
                 continue
             false_brakes += 1

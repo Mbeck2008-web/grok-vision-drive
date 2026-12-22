@@ -79,7 +79,7 @@ def _num(value: Any) -> float | None:
         return float(value)
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
 
@@ -131,7 +131,10 @@ def cond_from_row(prev: Mapping[str, Any]) -> np.ndarray | None:
         return None
     if any(not (lo <= value <= hi) for value, (lo, hi) in zip(controls, CTL_RANGES)):
         return None
-    return np.asarray([speed / COND_SPEED_NORM_MPS, *controls, yaw], dtype=np.float32)
+    with np.errstate(over="ignore"):
+        vec = np.asarray([speed / COND_SPEED_NORM_MPS, *controls, yaw], dtype=np.float32)
+    # A finite float64 beyond the float32 range would be stored as +-inf.
+    return vec if bool(np.all(np.isfinite(vec))) else None
 
 
 def build_cond(
@@ -185,7 +188,9 @@ def lag_stats(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         main = cams.get("main") if isinstance(cams, Mapping) else None
         cam_t = _num(main.get("t")) if isinstance(main, Mapping) else None
         if t is not None and cam_t is not None:
-            lags.append((t - cam_t) * 1000.0)
+            lag = (t - cam_t) * 1000.0
+            if math.isfinite(lag):
+                lags.append(lag)
     if not lags:
         return {"n": 0, "median_ms": None, "p99_ms": None, "ok": False}
     arr = np.asarray(lags, dtype=np.float64)
@@ -208,7 +213,7 @@ def lag_line(stats: Mapping[str, Any]) -> str:
 def _row_id(row: Mapping[str, Any]) -> int | None:
     try:
         return int(row["i"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -631,6 +636,8 @@ def lane_verdict(rms: float | None, paired_rms: float | None) -> str:
     """Holdout lane rms within 1.05x the paired lane_gt-only run. No paired run: UNPROVEN."""
     if rms is None or paired_rms is None:
         return "UNPROVEN"
+    if not (math.isfinite(float(rms)) and math.isfinite(float(paired_rms))):
+        return "UNPROVEN"  # a NaN/inf rms is not measured, never a FAIL
     return "PASS" if float(rms) <= 1.05 * float(paired_rms) + 1e-12 else "FAIL"
 
 

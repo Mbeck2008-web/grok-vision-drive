@@ -64,7 +64,9 @@ def yaw_pitch_to_dir_up(yaw_deg: float, pitch_deg: float) -> tuple[tuple[float, 
 
 
 def wrap180(a: float) -> float:
-    """Wrap degrees into (-180, 180]."""
+    """Wrap degrees into (-180, 180]. Non-finite input is returned unchanged (never raises)."""
+    if not math.isfinite(a):
+        return a
     w = math.fmod(a + 180.0, 360.0)
     if w <= 0.0:
         w += 360.0
@@ -535,6 +537,8 @@ def check_symmetry(rep: ValidationReport, cams: list[CameraSpec]) -> None:
 
 # --------------------------------------------------------------------------- 3. coverage
 def _norm360(a: float) -> float:
+    if not math.isfinite(a):
+        return a
     x = math.fmod(a, 360.0)
     return x + 360.0 if x < 0 else x
 

@@ -808,6 +808,78 @@ def test_r2_regressions(tmp):
     check("sweep: NUL in camera id with frames -> no crash", p.returncode in (0, 1), (p.returncode, p.stderr[-200:]))
 
 
+def test_r3_regressions(tmp):
+    # ---- R2 minor 1: huge yaw on both sides of a pair overflowed wrap180 -> ValueError
+    for a, b in ((1e308, 1e308), (-1e308, -1e308), (1e308, -1e308), (-1e308, 1e308)):
+        d = rig(); get(d, "pillarL")["yaw_deg"] = a; get(d, "pillarR")["yaw_deg"] = b
+        pth = write(tmp, d, "hugeyaw.json")
+        try:
+            r = V.validate_rig(pth)
+            crashed = None
+        except Exception as e:
+            r = None; crashed = repr(e)
+        check(f"R3-1: pillar yaw {a}/{b} -> no crash", crashed is None, crashed)
+        if a == b and r is not None:
+            sym = [s for s in r.symmetry if s["pair"][0] == "pillarL"]
+            check(f"R3-1: pillar yaw {a}/{b} -> sym_non_finite error, yaw_mirror_deg None, ok=False",
+                  (not r.ok) and "sym_non_finite" in errs(r) and sym and sym[0]["yaw_mirror_deg"] is None, r.codes())
+        p = cli(pth, "--json")
+        try:
+            j = json.loads(p.stdout); ok = p.returncode == 1 and j["ok"] is False
+        except Exception:
+            ok = False
+        check(f"R3-1: CLI --json pillar yaw {a}/{b} -> exit 1, strict JSON report", ok, (p.returncode, p.stderr[-200:]))
+    for f in (V.wrap180, V._norm360):
+        for v in (float("inf"), float("-inf")):
+            try:
+                out = f(v); ok = not math.isfinite(out)
+            except Exception:
+                ok = False
+            check(f"R3-1: {f.__name__}({v}) does not raise", ok)
+    check("R3-1: wrap180 still wraps finite values", V.wrap180(190.0) == -170.0 and V.wrap180(-180.0) == 180.0
+          and V._norm360(-90.0) == 270.0)
+    d = rig(); get(d, "repeatL")["yaw_deg"] = 1e308; get(d, "repeatR")["yaw_deg"] = 1e308
+    get(d, "repeatL")["pitch_deg"] = -1e308
+    p = cli(write(tmp, d, "hugeyaw2.json"), "--json")
+    try:
+        json.loads(p.stdout); ok = p.returncode == 1
+    except Exception:
+        ok = False
+    check("R3-1: CLI --json repeat yaw/pitch 1e308 -> exit 1, strict JSON", ok, (p.returncode, p.stderr[-200:]))
+
+    # ---- R2 minor 4: sym_non_finite severity must be error
+    d = rig(); get(d, "pillarL")["pos_m"][0] = -1e308; get(d, "pillarR")["pos_m"][0] = -1e308
+    r = run(tmp, d)
+    sev = [i.severity for i in r.issues if i.code == "sym_non_finite"]
+    check("R3-4 (R2M14): sym_non_finite reported with severity error", sev and all(x == "error" for x in sev) and not r.ok, sev)
+    d = rig(); get(d, "pillarL")["yaw_deg"] = 1e308; get(d, "pillarR")["yaw_deg"] = 1e308
+    r = run(tmp, d)
+    sev = [i.severity for i in r.issues if i.code == "sym_non_finite"]
+    check("R3-4: yaw-overflow sym_non_finite severity error", sev and all(x == "error" for x in sev), sev)
+
+    # ---- R2 minors 2/3: NPY versions
+    body = b"{'descr': '|u1', 'fortran_order': False, 'shape': (12, 16, 3), }"
+    v1 = b"\x93NUMPY\x01\x00" + len(body).to_bytes(2, "little") + body
+    check("R3-2: valid NPY v1 parsed", V.image_size(_wb(tmp, "v1.npy", v1)) == (16, 12))
+    for major in (2, 3):
+        vn = b"\x93NUMPY" + bytes([major, 0]) + len(body).to_bytes(4, "little") + body
+        check(f"R3-2 (R2M12): valid NPY v{major} parsed", V.image_size(_wb(tmp, f"v{major}.npy", vn)) == (16, 12),
+              V.image_size(tmp / f"v{major}.npy"))
+    big = body + b" " * 70000
+    v2big = b"\x93NUMPY\x02\x00" + len(big).to_bytes(4, "little") + big
+    check("R3-2: NPY v2 with >64 KiB header parsed", V.image_size(_wb(tmp, "v2big.npy", v2big)) == (16, 12))
+    for major in (0, 4, 9, 255):
+        unk = b"\x93NUMPY" + bytes([major, 0]) + len(body).to_bytes(2, "little") + body
+        check(f"R3-3 (R2M13): NPY version {major} with valid v1 body -> None",
+              V.image_size(_wb(tmp, f"u{major}.npy", unk)) is None)
+    base = tmp / "npyv"; (base / "raw" / "narrow").mkdir(parents=True)
+    (base / "raw" / "narrow" / "0000.npy").write_bytes(b"\x93NUMPY\x02\x00" + len(body).to_bytes(4, "little") + body)
+    d = rig(chase=False); get(d, "narrow")["resolution"] = [16, 12]
+    write(base, d)
+    r = V.validate_rig(base / "cameras.json", frames_dir=base)
+    check("R3-2: valid NPY v2 frame not reported unreadable", "frame_unreadable" not in cam_errs(r, "narrow"), cam_errs(r, "narrow"))
+
+
 def test_isolation():
     src = CLI.read_text()
     tree = ast.parse(src)
@@ -863,7 +935,7 @@ def main(argv):
     with tempfile.TemporaryDirectory(prefix="cam_rig_validator_") as td:
         tmp = Path(td)
         test_convention()
-        for fn in (test_canonical, test_schema, test_symmetry, test_coverage, test_state_frames, test_cli, test_r2_regressions):
+        for fn in (test_canonical, test_schema, test_symmetry, test_coverage, test_state_frames, test_cli, test_r2_regressions, test_r3_regressions):
             sub = tmp / fn.__name__
             sub.mkdir()
             fn(sub)

@@ -655,12 +655,14 @@ def export_flagged_segments(
     exported: list[Path] = []
     for ev in rep.events:
         if is_session:
+            ev_pre_s = max(0.0, float(ev.t_start) - float(ev.context_t_start))
+            ev_post_s = max(0.0, float(ev.context_t_end) - float(ev.t_end))
             seg_rows, seg_gt = extract_session_context_with_gt(
                 src,
                 event_t_start=ev.t_start,
                 event_t_end=ev.t_end,
-                pre_s=cfg.context_pre_s,
-                post_s=cfg.context_post_s,
+                pre_s=ev_pre_s if (report is not None and config is None) else cfg.context_pre_s,
+                post_s=ev_post_s if (report is not None and config is None) else cfg.context_post_s,
             )
         else:
             assert clip_rows is not None

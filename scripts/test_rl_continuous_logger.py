@@ -37,6 +37,7 @@ from python.rl.continuous_logger import (  # noqa: E402
     ContinuousLogger,
     ContinuousLoggerConfig,
     extract_session_context,
+    extract_session_context_with_gt,
     iter_session_rows,
     load_session_chunks,
 )
@@ -548,6 +549,180 @@ def test_real_beamng_clips_on_box() -> None:
                 assert any("curvature_overshoot" in e.reasons for e in rep_direct.events)
 
 
+
+
+
+def test_export_uses_report_context_window_and_session_gt() -> None:
+    """Regression: export_flagged_segments with custom-pre_s report and config=None + gt.jsonl."""
+    with tempfile.TemporaryDirectory() as td:
+        sess_dir = Path(td) / "sess"
+        out_dir = Path(td) / "exports"
+        cfg = ContinuousLoggerConfig(
+            root_dir=sess_dir,
+            enabled=True,
+            session_id="custom_pre_s",
+            chunk_duration_s=10.0,
+            fsync_on_finalize=False,
+        )
+        with ContinuousLogger(cfg) as logger:
+            for idx in range(200):  # 40.0 s at dt=0.2
+                t = idx * 0.2
+                row = _make_row(idx, t, speed_mps=15.0, steer=0.0, damage=0.5 if idx == 140 else 0.0)
+                gt = {"i": idx, "t": t, "lane_gt": [[0.0, 0.0]] * 8, "lane_gt_valid": [1] * 8}
+                logger.log_frame(row, gt_row=gt)
+
+        custom_cfg = FlaggerConfig(context_pre_s=20.0, context_post_s=4.0)
+        rep = flag_recording(sess_dir, config=custom_cfg)
+        assert len(rep.events) == 1
+        ev = rep.events[0]
+        assert abs((ev.t_start - ev.context_t_start) - 20.0) < 1e-6
+
+        # Pass report WITHOUT config -> must still export 20s pre + 4s post AND gt.jsonl
+        exported = export_flagged_segments(sess_dir, out_dir, report=rep)
+        assert len(exported) == 1
+        seg_rows = load_jsonl(exported[0] / "state.jsonl")
+        seg_gt = load_jsonl(exported[0] / "gt.jsonl")
+        assert len(seg_rows) > 0
+        assert seg_rows[0]["t"] <= ev.t_start - 20.0 + 1e-6, f"expected <= {ev.t_start - 20.0}, got {seg_rows[0]['t']}"
+        assert seg_rows[-1]["t"] >= ev.t_end + 4.0 - 0.25
+        assert len(seg_gt) == len(seg_rows)
+        assert seg_gt[0]["i"] == seg_rows[0]["i"]
+
+
+def test_non_aligned_cross_chunk_and_row_bracketing_with_gt() -> None:
+    """Verify prev-chunk and row-level bracketing when w0 falls in inter-chunk or intra-chunk gaps."""
+    with tempfile.TemporaryDirectory() as td:
+        sess_dir = Path(td) / "sess"
+        cfg = ContinuousLoggerConfig(
+            root_dir=sess_dir,
+            enabled=True,
+            session_id="non_aligned",
+            chunk_duration_s=10.0,
+            fsync_on_finalize=False,
+        )
+        # dt = 0.3 s -> chunk 0 ends at t=9.9 (i=33), chunk 1 starts at t=10.2 (i=34)
+        with ContinuousLogger(cfg) as logger:
+            for idx in range(100):
+                t = round(idx * 0.3, 6)
+                row = _make_row(idx, t, speed_mps=15.0)
+                gt = {"i": idx, "t": t, "lane_gt": [[0.0, 0.0]] * 8, "lane_gt_valid": [1] * 8}
+                logger.log_frame(row, gt_row=gt)
+
+        # Inter-chunk gap: w0 = 25.0 - 15.0 = 10.0 falls strictly between chunk0(9.9) and chunk1(10.2)
+        rows, gts = extract_session_context_with_gt(
+            sess_dir, event_t_start=25.0, event_t_end=25.3, pre_s=15.0, post_s=0.6
+        )
+        assert rows[0]["t"] <= 10.0, f"expected prev-chunk bracket <= 10.0, got {rows[0]['t']}"
+        assert abs(rows[0]["t"] - 9.9) < 1e-6
+        assert len(gts) == len(rows) and gts[0]["i"] == rows[0]["i"]
+
+        # Intra-chunk gap: w0 = 25.05 - 10.0 = 15.05 falls between 15.0 and 15.3 inside chunk 1
+        rows2, gts2 = extract_session_context_with_gt(
+            sess_dir, event_t_start=25.05, event_t_end=25.35, pre_s=10.0, post_s=0.6
+        )
+        assert rows2[0]["t"] <= 15.05, f"expected row bracket <= 15.05, got {rows2[0]['t']}"
+        assert abs(rows2[0]["t"] - 15.0) < 1e-6
+        assert len(gts2) == len(rows2)
+
+
+def test_retention_never_evicts_sole_chunk() -> None:
+    """Retention cap smaller than a single chunk must keep at least 1 finalized chunk."""
+    with tempfile.TemporaryDirectory() as td:
+        sess_dir = Path(td) / "sess"
+        cfg = ContinuousLoggerConfig(
+            root_dir=sess_dir,
+            enabled=True,
+            session_id="sole_chunk",
+            chunk_duration_s=10.0,
+            max_total_bytes=1,
+            fsync_on_finalize=False,
+        )
+        with ContinuousLogger(cfg) as logger:
+            for idx in range(5):
+                logger.log_frame(_make_row(idx, idx * 0.2, speed_mps=10.0))
+        chunks = load_session_chunks(sess_dir)
+        assert len(chunks) == 1, f"expected sole chunk retained, got {len(chunks)}"
+
+
+def test_flagger_config_and_edge_branches() -> None:
+    """Guard FlaggerConfig monotonicity, dt-bounds reset, disengage bad, slot3, aeb cmd_reason, osc expiry, settle reset."""
+    # M04: FlaggerConfig threshold monotonicity
+    for bad_kwargs in (
+        {"lane_drift_non_ideal_m": 1.5, "lane_drift_bad_m": 1.0},
+        {"ttc_non_ideal_s": 1.5, "ttc_bad_s": 2.0},
+        {"steer_rate_non_ideal": 0.0},
+    ):
+        try:
+            FlaggerConfig(**bad_kwargs)
+            raise AssertionError(f"Expected ValueError for {bad_kwargs}")
+        except ValueError:
+            pass
+
+    # M05: dt > max_dt_s and dt < min_dt_s must reset kinematics (no false harsh_steer/jerk)
+    gap_rows = [
+        _make_row(0, 0.0, speed_mps=15.0, steer=-0.8),
+        _make_row(1, 5.0, speed_mps=15.0, steer=0.8),  # dt=5.0 > max_dt_s=2.0
+    ]
+    rep_gap = flag_rows(gap_rows)
+    assert rep_gap.summary["good"] == 2, f"gap should not flag: {rep_gap.frames}"
+
+    tiny_dt_rows = [
+        _make_row(0, 0.0, speed_mps=15.0, steer=0.0),
+        _make_row(1, 1e-5, speed_mps=15.0, steer=0.05),  # dt=1e-5 < min_dt_s=1e-3
+    ]
+    rep_tiny = flag_rows(tiny_dt_rows)
+    assert rep_tiny.summary["good"] == 2, f"tiny dt should not flag: {rep_tiny.frames}"
+
+    # M06: non-toggle disengage -> bad
+    dis_rows = [
+        _make_row(0, 0.0, speed_mps=15.0, engaged=True),
+        _make_row(1, 0.2, speed_mps=15.0, engaged=False, disengage_reason="safety_fault"),
+    ]
+    rep_dis = flag_rows(dis_rows)
+    assert rep_dis.frames[1].label == "bad"
+    assert "disengage" in rep_dis.frames[1].reasons
+
+    # M07: lane_gt 10 m slot 3 fallback when slot 0 is invalid
+    slot3_rows = [_make_row(0, 0.0, speed_mps=15.0)]
+    slot3_gt = [{
+        "i": 0,
+        "t": 0.0,
+        "tech": {
+            "lane_gt": [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0],
+            "lane_gt_valid": [0, 0, 0, 1, 0, 0, 0, 0],
+        },
+    }]
+    rep_s3 = flag_rows(slot3_rows, gt_rows=slot3_gt)
+    assert rep_s3.frames[0].label == "bad"
+    assert "lane_drift" in rep_s3.frames[0].reasons
+
+    # M08: _is_aeb_active via cmd_reason containing "aeb"
+    aeb_row = _make_row(0, 0.0, speed_mps=15.0, engaged=True, aeb="off")
+    aeb_row["cmd_reason"] = "aeb_override"
+    rep_aeb = flag_rows([aeb_row])
+    assert rep_aeb.frames[0].label == "bad"
+    assert "aeb_active" in rep_aeb.frames[0].reasons
+
+    # M11: steer_oscillation sliding-window expiry (spaced > oscillation_window_s apart -> no flag)
+    osc_rows = []
+    for idx in range(14):
+        steer = 0.25 if (idx % 2 == 0) else -0.25
+        osc_rows.append(_make_row(idx, idx * 1.6, speed_mps=15.0, steer=steer))
+    rep_osc = flag_rows(osc_rows)
+    assert all("steer_oscillation" not in f.reasons for f in rep_osc.frames), (
+        f"expired reversals should not trigger steer_oscillation: {rep_osc.frames}"
+    )
+
+    # M12: settle=True resets kinematics so the immediately following frame does not diff against pre-settle
+    settle_rows = [
+        _make_row(0, 0.0, speed_mps=15.0, steer=-0.5, settle=False),
+        _make_row(1, 0.2, speed_mps=15.0, steer=-0.5, settle=True),
+        _make_row(2, 0.4, speed_mps=15.0, steer=0.5, settle=False),
+    ]
+    rep_set = flag_rows(settle_rows)
+    assert rep_set.frames[2].label == "good", f"post-settle frame should not diff pre-settle: {rep_set.frames}"
+
+
 def main() -> int:
     tests = [
         test_default_off_opt_in_is_noop,
@@ -559,6 +734,10 @@ def main() -> int:
         test_flagger_all_mistake_categories_and_boundaries,
         test_settle_segment_and_nan_guards,
         test_event_grouping_and_15s_cross_chunk_context_extraction,
+        test_export_uses_report_context_window_and_session_gt,
+        test_non_aligned_cross_chunk_and_row_bracketing_with_gt,
+        test_retention_never_evicts_sole_chunk,
+        test_flagger_config_and_edge_branches,
         test_real_beamng_clips_on_box,
     ]
     for fn in tests:

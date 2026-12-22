@@ -349,6 +349,72 @@ def test_r3_span_gap_boundaries_tail_truncation_and_suffix_mutants(tmp_path: Pat
         names = sorted(p.name for p in out_suf.glob("segment_*.json"))
         assert names == ["segment_a_b.json", "segment_a_b_2.json"]
 
+
+def test_r4_kill_remaining_4_mutants(tmp_path: Path) -> None:
+    """Tests-only R4: kills R02, R04, R06, R10."""
+    cfg = RecorderConfig(
+        chunk_max_frames=10,
+        chunk_max_duration_s=100.0,
+        max_gap_s=2.0,
+        min_pre_event_s=0.5,
+        post_event_s=0.5,
+    )
+
+    # R02 + R04: mid-file ts_s:"abc", ts_s:NaN, speed_mps:[1], and invalid UTF-8 bytes survive reopen -> extract -> export.
+    sdir = tmp_path / "sess_r02_r04"
+    with ContinuousSessionRecorder(sdir, session_id="s_r02", config=cfg) as rec:
+        for i in range(25):
+            rec.append_frame(ts_s=i * 0.1, speed_mps=10.0)
+        rec.add_span(ActionSpan("sp_r02", 1.5, 1.7, "bad", "ev"))
+
+    chunk0 = sdir / "chunk_000000.jsonl"
+    raw_lines = chunk0.read_bytes().splitlines()
+    # Insert bad lines mid-file in chunk_000000 (keeps valid frames around them).
+    bad_payloads = [
+        b'{"frame_index": 999, "ts_s": "abc", "speed_mps": 1.0}',
+        b'{"frame_index": 998, "ts_s": NaN, "speed_mps": 1.0}',
+        b'{"frame_index": 997, "ts_s": 0.5, "speed_mps": [1]}',
+        b'\xff\xfe{"frame_index": 996, "ts_s": 0.5}',
+    ]
+    new_lines = raw_lines[:3] + bad_payloads + raw_lines[3:]
+    chunk0.write_bytes(b"\n".join(new_lines) + b"\n")
+
+    with ContinuousSessionRecorder(sdir, session_id="s_r02", config=cfg) as rec2:
+        assert rec2.total_frames == 25
+        seg = rec2.extract_hindsight_segment(rec2.spans[0])
+        assert seg.insufficient_runup is False
+        out_dir = tmp_path / "exp_r02"
+        rec2.export_hindsight_segments(out_dir)
+        assert (out_dir / "segment_sp_r02.json").exists()
+
+    # R06: empty LAST chunk and fully corrupt LAST chunk both reopen without error and allow next append.
+    for label, content in (("empty_last", b""), ("corrupt_last", b"not json\n[1, 2]\n")):
+        sdir_last = tmp_path / f"sess_{label}"
+        with ContinuousSessionRecorder(sdir_last, session_id=f"s_{label}", config=cfg) as rec_l:
+            for i in range(25):
+                rec_l.append_frame(ts_s=i * 0.1, speed_mps=5.0)
+        (sdir_last / "chunk_000002.jsonl").write_bytes(content)
+        with ContinuousSessionRecorder(sdir_last, session_id=f"s_{label}", config=cfg) as rec_l2:
+            assert rec_l2.total_frames == 20
+            nxt = rec_l2.append_frame(ts_s=2.5, speed_mps=5.0)
+            assert nxt.frame_index == 20
+
+    # R10: rewriting the last frame_index on disk to a smaller value (3) still yields next frame_index == 30 (not 4).
+    sdir_r10 = tmp_path / "sess_r10"
+    with ContinuousSessionRecorder(sdir_r10, session_id="s_r10", config=cfg) as rec_10:
+        for i in range(30):
+            rec_10.append_frame(ts_s=i * 0.1, speed_mps=5.0)
+    last_chunk = sdir_r10 / "chunk_000002.jsonl"
+    c_lines = last_chunk.read_text(encoding="utf-8").splitlines()
+    last_obj = json.loads(c_lines[-1])
+    last_obj["frame_index"] = 3
+    c_lines[-1] = json.dumps(last_obj)
+    last_chunk.write_text("\n".join(c_lines) + "\n", encoding="utf-8")
+    with ContinuousSessionRecorder(sdir_r10, session_id="s_r10", config=cfg) as rec_10b:
+        assert rec_10b.total_frames == 30
+        nxt = rec_10b.append_frame(ts_s=3.0, speed_mps=5.0)
+        assert nxt.frame_index == 30
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", "-W", "error"]))
 

@@ -43,6 +43,7 @@ import numpy as np  # noqa: E402
 
 from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
+from python.viz import rv_pose_time as PT  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
     FAR_CHASE_FOV_V_DEG,
     FAR_CHASE_PITCH_DEG,
@@ -84,7 +85,7 @@ def ego_rot(d, u) -> np.ndarray:
 
 
 class Clip:
-    def __init__(self, clip: Path):
+    def __init__(self, clip: Path, pose_table: Path | str | None = None):
         self.dir = Path(clip)
         clip = self.dir
         with (clip / "state.jsonl").open() as fh:
@@ -105,6 +106,14 @@ class Clip:
                 if c in (r.get("cams") or {}) and f"{c}_depth" in r["cams"]:
                     self.avail[c].append(r["i"])
         self.sem = sem_ids(clip)
+        # rv-pose-at-capture: opt-in (--pose-table). None = every frame is placed with its row's pose (output identical to main). With a table (a JSON
+        # from scripts/rv_pose_table.py; {"cams": {}} = stamps only) a frame is placed with the ego pose at its capture time, per camera
+        # (python/viz/rv_pose_time.py); the rows themselves are never shifted.
+        self.pose_table = None if pose_table is None else str(pose_table)
+        self.capture = None
+        if pose_table is not None:
+            self.capture = PT.CapturePoses(self.rows, PT.PoseCorrection.load(pose_table))
+            self.capture.track(PT.CS.CLOCK_SIM)  # fail now, not mid-render, if the rows carry no sim_t pose clock
 
     # origin frame of tick i <-> world
     def to_world(self, pts, i):
@@ -112,6 +121,16 @@ class Clip:
 
     def to_origin(self, pts, i):
         return (pts - self.pos[i]) @ self.rot[i].T + self.ref
+
+    def cam_pose(self, cid: str, j: int):
+        """Ego (rot, pos) at which the frame of camera cid stored at row j was captured: the row's pose unless a pose table says otherwise."""
+        if self.capture is None:
+            return self.rot[j], self.pos[j]
+        return self.capture.pose(cid, j)
+
+    def to_origin_cam(self, pts, cid: str, j: int):
+        rot, pos = self.cam_pose(cid, j)
+        return (pts - pos) @ rot.T + self.ref
 
     def source_pose(self, cid: str) -> CameraPose:
         c = self.cams[cid]
@@ -188,7 +207,8 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
         if mask_mode == "road":
             keep &= np.isin(sem, list(road))
         view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, keep_mask=keep, stride=stride, labels=sem)
-        tf = None if j == i else F.stale_transform(clip.rot[i], clip.pos[i], clip.rot[j], clip.pos[j], clip.ref)
+        rj, pj = clip.cam_pose(cid, j)
+        tf = None if (j == i and clip.capture is None) else F.stale_transform(clip.rot[i], clip.pos[i], rj, pj, clip.ref)
         items.append((cid, view, tf))
         used[cid] = int(i - j)
         if cache is not None:
@@ -270,7 +290,7 @@ def _retex_sample(clip, i, p_i, cache, best, col, src) -> None:
             continue
         j, rgb, sd = cache[cid]
         cam = clip.source_pose(cid)
-        pj = clip.to_origin(pw, j) if j != i else p_i
+        pj = clip.to_origin_cam(pw, cid, j) if (j != i or clip.capture is not None) else p_i
         c = (pj - np.asarray(cam.pos)) @ cam.rotation_matrix().T
         zc = c[:, 2]
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -585,6 +605,7 @@ def ribbon_check_image(clip: Clip, i: int, road: set[int], style: str):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--clip", required=True)
+    ap.add_argument("--pose-table", default=None, help="pose-at-capture table (scripts/rv_pose_table.py): place each frame with the ego pose at its capture time; default off")
     ap.add_argument("--out", required=True)
     ap.add_argument("--start", type=int, required=True)
     ap.add_argument("--frames", type=int, default=100)
@@ -717,7 +738,7 @@ def summarize(a, clip: Clip, metrics: list[dict], load_start: float, load_end: f
 
 def main(argv=None) -> None:
     a = parse_args(argv)
-    clip = Clip(Path(a.clip))
+    clip = Clip(Path(a.clip), pose_table=a.pose_table)
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)

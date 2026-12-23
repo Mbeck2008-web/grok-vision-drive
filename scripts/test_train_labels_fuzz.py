@@ -1020,10 +1020,14 @@ def m_vehicle_boundaries() -> None:
     assert VL._fits_float32(F32_MAX) and VL._fits_float32(-F32_MAX)
     assert not VL._fits_float32(1e39)
     assert VL._speed([F32_MAX, 0.0]) == F32_MAX
-    # A rotated direction with exactly one non-finite component is no heading.
+    # A rotated direction whose component overflows is an unknown pose: world_to_ego
+    # fails closed with None (signal_labels contract), which is no heading.
     c = math.sqrt(0.5)
     turned = VL.world_to_ego((1.5e308, 1.5e308), (0.0, 0.0), [c, c])
-    assert (math.isfinite(turned[0]), math.isfinite(turned[1])).count(False) == 1, turned
+    assert turned is None, turned
+    # ...but a finite rotated direction is still returned, both components finite.
+    finite_turned = VL.world_to_ego((3.0, 1.0), (0.0, 0.0), [c, c])
+    assert finite_turned is not None and all(math.isfinite(v) for v in finite_turned), finite_turned
     assert VL._yaw([1.5e308, 1.5e308], [0.0, 0.0], [c, c]) is None
     # Degenerate direction threshold is strict: length 5e-9 is dropped.
     assert VL._yaw([5e-9, 0.0], [0.0, 0.0], [0.0, 1.0]) is None

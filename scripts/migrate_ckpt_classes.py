@@ -50,7 +50,6 @@ import argparse
 import math
 import errno
 import hashlib
-import io
 import os
 import sys
 import zipfile

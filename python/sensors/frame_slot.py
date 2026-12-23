@@ -47,6 +47,9 @@ import numpy as np
 
 def percentile(values: Iterable[float], p: float) -> float:
     """Linear percentile in ``[0, 1]``. Empty input is 0."""
+    # Same body as before the sensors-nav hardening: samples are converted first (an int too
+    # large for float raises OverflowError), then the empty / 1-item early returns run, so p
+    # is only converted for 2+ samples (a bad p on 0 / 1 samples is ignored).
     data = sorted(float(v) for v in values)
     if not data:
         return 0.0
@@ -92,7 +95,7 @@ def bundle_frame_age_s(bundle: Any, now: float | None = None) -> float:
     raw = getattr(bundle, "captured_at", None)
     try:
         captured = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return math.inf
     if not math.isfinite(captured) or captured <= 0.0:
         return math.inf
@@ -101,7 +104,7 @@ def bundle_frame_age_s(bundle: Any, now: float | None = None) -> float:
     else:
         try:
             clock = float(now)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return math.inf
     if not math.isfinite(clock):
         return math.inf
@@ -209,7 +212,7 @@ def process_rss_mb() -> float:
 def _unique_n(payload: Any) -> int:
     try:
         return int(getattr(payload, "unique_gpu_n", 0) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: inf / NaN count
         return 0
 
 

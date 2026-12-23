@@ -1681,6 +1681,21 @@ def balanced_loss(
     return loss, names
 
 
+def _check_grad_clip(clip: Any) -> float:
+    """``--clip`` is a max gradient norm: it must be a finite number > 0.
+
+    A negative clip flips every gradient (training goes uphill) and 0 zeroes
+    them (no learning); NaN poisons the weights. All three are refused.
+    """
+    try:
+        value = float(clip)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"--clip must be a finite number > 0, got {clip!r}") from exc
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"--clip must be a finite number > 0, got {clip!r}")
+    return value
+
+
 def _backward_and_maybe_step(
     net: Any,
     opt: Any,
@@ -1701,6 +1716,7 @@ def _backward_and_maybe_step(
     When ``balance`` is None this is the existing scale-or-plain backward path.
     ``do_step`` False is gradient accumulation: backward only, no clip / step / zero.
     """
+    _check_grad_clip(clip)
     import torch
 
     norms: dict[str, float] = {}
@@ -2815,6 +2831,7 @@ def train_directory(
 
     from python.train.scene_net import SceneNet
 
+    _check_grad_clip(clip)
     root = Path(root)
     # STRIP_ORDER, as the CLI's parse_cams gives it. The net, its export
     # metadata and the offline eval all use that order; a caller's tuple in

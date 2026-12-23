@@ -624,14 +624,6 @@ class _JsonlAppender:
             os.close(fd)
 
 
-def _append_line(path: Path, line: Mapping[str, Any]) -> None:
-    """One-shot helper for tests and callers that do not keep a handle."""
-    log = _JsonlAppender(Path(path))
-    try:
-        log.append(line)
-    finally:
-        log.close()
-
 
 def encode_cameras(
     frames: Mapping[str, Any] | None,

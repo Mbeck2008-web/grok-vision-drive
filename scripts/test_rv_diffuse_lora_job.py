@@ -438,6 +438,56 @@ TESTS += [test_r2_strict_json_nonfinite_loss, test_r2_write_json_strict_and_atom
           test_r2_ok_false_when_base_changed_or_lora_unchanged, test_r2_cli_rc_and_config,
           test_r2_cond_multipair_shard_refused_and_attach_guards]
 
+
+# ---------------------------------------------------------------- R3 (Skeptic 2cf57ebe): R19 output_dir type, R07 progress finite
+
+def test_r3_output_dir_must_be_path_string():
+    """R19: a truthy non-path output_dir (int, float, list) is refused with ValueError 'output_dir must be a path string'."""
+    from gvd.rv_diffuse.lora_job import LoraTrainConfig, run_lora_job
+    base = _tmp("rvdlm_odt_")
+    try:
+        for v in (5, 3.5, ["x"]):
+            for cfg in (LoraTrainConfig(output_dir=v, tier="tiny"), {"output_dir": v, "tier": "tiny"}):
+                try:
+                    run_lora_job(cfg)
+                except ValueError as e:
+                    assert "output_dir must be a path string" in str(e), f"output_dir {v!r}: wrong ValueError {e}"
+                else:
+                    raise AssertionError(f"R19: output_dir {v!r} accepted")
+        assert not any(base.iterdir())
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_r3_progress_nan_loss_reaches_callback_as_none():
+    """R07: a progress event with loss=nan / +-inf reaches the progress callback as None (not nan)."""
+    import math
+    from gvd.rv_diffuse import train as T
+    from gvd.rv_diffuse.lora_job import run_lora_job
+    out = _tmp("rvdlm_pgnan_")
+    real = T.train
+    seen = []
+    try:
+        def fake(**kw):
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                kw["progress"]({"step": 0, "steps": 1, "loss": bad})
+            return real(**kw)
+        T.train = fake
+        res = run_lora_job({"output_dir": str(out), "tier": "tiny", "steps": 1}, progress=lambda st: seen.append(dict(st)))
+        assert res["ok"] is True, res
+        assert len(seen) >= 4, seen
+        for ev in seen[:3]:
+            assert ev["loss"] is None, f"R07: callback got non-finite loss {ev['loss']!r}"
+        last = seen[-1]["loss"]
+        assert isinstance(last, float) and math.isfinite(last), last
+        json.dumps(seen, allow_nan=False)
+    finally:
+        T.train = real
+        shutil.rmtree(out, ignore_errors=True)
+
+
+TESTS += [test_r3_output_dir_must_be_path_string, test_r3_progress_nan_loss_reaches_callback_as_none]
+
 if __name__ == "__main__":
     raise SystemExit(main())
 

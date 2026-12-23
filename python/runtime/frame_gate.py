@@ -20,7 +20,7 @@ def require_max_frame_age_ms(value: float) -> float:
     """Accept a finite cap above 0. ``nan`` and ``inf`` would disable the gate."""
     try:
         age = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise SystemExit(2) from exc
     if not math.isfinite(age) or age <= 0.0:
         print(
@@ -41,7 +41,7 @@ def frame_is_stale(age_s: float, max_age_ms: float) -> bool:
     try:
         age = float(age_s)
         cap = float(max_age_ms)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return True
     if not math.isfinite(age) or age < 0.0:
         return True
@@ -68,5 +68,8 @@ def gate_drive_command(
     steering_hold = bool(holding) and reason == "preview_blocked"
     if reason != "ok" and not steering_hold:
         return cmd, False
-    seq = int(getattr(cmd, "seq", 0) or 0)
+    try:
+        seq = int(getattr(cmd, "seq", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        seq = 0
     return stop_command(seq=seq, reason="frame_stale"), True

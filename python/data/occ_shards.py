@@ -26,7 +26,7 @@ import json
 import os
 import tarfile
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -238,22 +238,29 @@ class OccShardDataset:
     def __getitem__(self, i: int) -> dict[str, Any]:
         import cv2
 
-        blobs = self.raw(i)
-        meta = json.loads(blobs["meta.json"].decode("utf-8"))
+        si, s = self.items[i]
+        members = s["members"]
+
+        def read_member(name: str) -> bytes:
+            off, size = members[name]
+            return self._read(si, off, size)
+
+        meta = json.loads(read_member("meta.json").decode("utf-8"))
         cams = self.cams or tuple(meta["cams"])
         images = {}
         for cam in cams:
-            b = blobs.get(f"{cam}.png")
-            if b is None:
-                raise KeyError(f"sample {self.items[i][1]['key']} has no {cam} frame")
+            cname = f"{cam}.png"
+            if cname not in members:
+                raise KeyError(f"sample {s['key']} has no {cam} frame")
+            b = read_member(cname)
             img = cv2.imdecode(np.frombuffer(b, dtype=np.uint8), cv2.IMREAD_COLOR)
             if img is None:
-                raise ValueError(f"undecodable {cam} frame in {self.items[i][1]['key']}")
+                raise ValueError(f"undecodable {cam} frame in {s['key']}")
             images[cam] = img
-        load = lambda n: np.load(io.BytesIO(blobs[n]), allow_pickle=False)  # noqa: E731
+        load = lambda n: np.load(io.BytesIO(read_member(n)), allow_pickle=False)  # noqa: E731
         out = {"images": images, "keys": load("keys.npy"), "cls": load("cls.npy"),
                "free": load("free.npy").astype(np.float32), "meta": meta}
-        if "vis.npy" in blobs:
+        if "vis.npy" in members:
             out["vis"] = load("vis.npy")
         return out
 
@@ -347,8 +354,25 @@ def recording_to_shards(
     return w.paths
 
 
+def _shard_sample_count(path: Path) -> int:
+    """Sample count from the sibling ``.idx.json`` sidecar, falling back to a tar scan."""
+    idx_path = Path(str(path) + INDEX_SUFFIX)
+    if idx_path.is_file():
+        try:
+            payload = json.loads(idx_path.read_text(encoding="utf-8"))
+            if isinstance(payload, Mapping) and payload.get("kind") == INDEX_KIND and isinstance(payload.get("samples"), list):
+                return len(payload["samples"])
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return len(_scan_index(path))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """``python -m python.data.occ_shards <recording> <out_dir>``: offline shard build."""
+    """``python -m python.data.occ_shards <recording> <out_dir>``: offline shard build.
+
+    Prints JSON ``{"shards", "samples"}`` using each shard's freshly written
+    ``.idx.json`` sidecar (falling back to a tar scan if missing or unreadable).
+    """
     import argparse
 
     import yaml
@@ -370,7 +394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
              if a.support_mask_ref else {})
     paths = recording_to_shards(a.recording, a.out_dir, cfg, rgb_cams=rgb, max_bytes=a.max_mb * 2 ** 20, limit=a.limit,
                                 **extra)
-    n = sum(len(_scan_index(p)) for p in paths) if paths else 0
+    n = sum(_shard_sample_count(p) for p in paths) if paths else 0
     print(json.dumps({"shards": [str(p) for p in paths], "samples": n}))
     return 0 if paths else 1
 

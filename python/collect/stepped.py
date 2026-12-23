@@ -20,7 +20,6 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-import numpy as np
 
 from python.data.frame_signature import SIGNATURE_NAME, frame_signature
 

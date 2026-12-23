@@ -68,8 +68,15 @@ def _same_shape(name: str, a: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
 def valid_depth_mask(depth: Any, *, zero_is_invalid: bool = True) -> tuple[np.ndarray, np.ndarray]:
     """(valid, nonfinite): valid = finite and > 0 (zero_is_invalid False: >= 0)."""
     d = _as_depth(depth)
+    kind = d.dtype.kind
+    if kind in ("i", "u", "b"):
+        if not zero_is_invalid and kind in ("u", "b"):
+            valid = np.ones(d.shape, dtype=bool)
+        else:
+            valid = np.asarray((d > 0) if zero_is_invalid else (d >= 0), dtype=bool)
+        return valid, np.zeros(d.shape, dtype=bool)
     with np.errstate(invalid="ignore"):
-        f = d.astype(np.float64)
+        f = d if kind == "f" else d.astype(np.float64)
         finite = np.isfinite(f)
         valid = finite & ((f > 0.0) if zero_is_invalid else (f >= 0.0))
     return valid, ~finite

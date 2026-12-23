@@ -35,6 +35,7 @@ the recorder made it:
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any, Mapping
 
 import numpy as np
@@ -168,14 +169,17 @@ def _body_speed(vdata: Any) -> float | None:
     vel = getattr(vdata, "vel", None)
     if vel is not None:
         try:
-            return float(math.sqrt(sum(float(v) * float(v) for v in vel[:3])))
-        except (TypeError, ValueError, IndexError):
+            speed = float(math.hypot(*(float(v) for v in vel[:3])))  # no overflow for finite |v| > 1e154
+            if math.isfinite(speed):
+                return speed
+        except (TypeError, ValueError, IndexError, OverflowError):
             pass
     spd = getattr(vdata, "speed_mps", None)
     try:
-        return None if spd is None else abs(float(spd))
-    except (TypeError, ValueError):
+        speed = None if spd is None else abs(float(spd))
+    except (TypeError, ValueError, OverflowError):
         return None
+    return speed if speed is None or math.isfinite(speed) else None  # NaN / inf speed is unknown
 
 
 class RespawnWatch:
@@ -214,21 +218,53 @@ class RespawnWatch:
         vid = getattr(vdata, "vid", None)
         pos = getattr(vdata, "pos", None)
         speed = _body_speed(vdata)
-        if mono is not None and self.mono is not None:
-            dt = max(0.0, float(mono) - self.mono)
-        else:
-            dt = 0.0 if dt_s is None else max(0.0, float(dt_s))
+        try:
+            mono_f = None if mono is None else float(mono)
+        except (TypeError, ValueError, OverflowError):
+            mono_f = None
+        if mono_f is not None and not math.isfinite(mono_f):
+            mono_f = None  # NaN / inf clock: fall back to dt_s, never poison self.mono
+        try:
+            if mono_f is not None and self.mono is not None:
+                dt = max(0.0, mono_f - self.mono)
+            else:
+                dt = 0.0 if dt_s is None else max(0.0, float(dt_s))
+            if not math.isfinite(dt):
+                dt = 0.0
+        except (TypeError, ValueError, OverflowError):
+            dt = 0.0
+        pos_f: tuple[float, float, float] | None = None
+        if pos is not None:
+            try:
+                cand = (float(pos[0]), float(pos[1]), float(pos[2]))
+                if all(math.isfinite(c) for c in cand):
+                    pos_f = cand
+            except (TypeError, ValueError, IndexError, OverflowError):
+                pos_f = None
         if self.connected is False and connected:
             reason = "reconnect"
         elif vid is not None and self.vid is not None and vid != self.vid:
             reason = "vehicle"
-        elif pos is not None and self.pos is not None:
+        elif pos_f is not None and self.pos is not None:
             try:
-                jump = float(np.linalg.norm(np.asarray(pos[:3], dtype=np.float64) - np.asarray(self.pos, dtype=np.float64)))
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)  # overflow handled by the scaled fallback
+                    jump = float(
+                        np.linalg.norm(np.asarray(pos_f, dtype=np.float64) - np.asarray(self.pos, dtype=np.float64))
+                    )
+                if not math.isfinite(jump):
+                    # Subtraction of finite coords beyond ~1e308 overflowed: scale by the largest magnitude.
+                    m = max(max(abs(c) for c in pos_f), max(abs(c) for c in self.pos))
+                    jump = float(math.hypot(*((a / m - b / m) for a, b in zip(pos_f, self.pos)))) * m
                 # Wheelspeed, else body speed (|vel|). With neither, the speed is
                 # unknown, not 0 m/s: the speed-scaled jump test is skipped.
                 wheel = getattr(vdata, "speed_mps", None)
-                v_ref = abs(float(wheel)) if wheel is not None else speed
+                try:
+                    v_ref = abs(float(wheel)) if wheel is not None else speed
+                except (TypeError, ValueError, OverflowError):
+                    v_ref = speed
+                if v_ref is not None and not math.isfinite(v_ref):
+                    v_ref = speed
                 if v_ref is not None and jump > max(
                     RESPAWN_JUMP_M, RESPAWN_SPEED_MARGIN * v_ref * dt + RESPAWN_JUMP_M / 2.0
                 ):
@@ -239,20 +275,17 @@ class RespawnWatch:
                         reason = f"reset dv {self.speed:.2f}->{speed:.2f} m/s in {dt * 1000.0:.0f} ms moved {jump:.2f} m"
                     elif jump > max(speed, self.speed) * dt + RESET_POS_MARGIN_M:
                         reason = f"reset moved {jump:.2f} m at {max(speed, self.speed):.2f} m/s in {dt * 1000.0:.0f} ms"
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
         self.connected = connected
         if vid is not None:
             self.vid = vid
-        if pos is not None:
-            try:
-                self.pos = (float(pos[0]), float(pos[1]), float(pos[2]))
-            except (TypeError, ValueError, IndexError):
-                pass
+        if pos_f is not None:
+            self.pos = pos_f  # a NaN / inf / malformed sample keeps the last good position
         if speed is not None:
             self.speed = speed
-        if mono is not None:
-            self.mono = float(mono)
+        if mono_f is not None:
+            self.mono = mono_f
         if reason is not None:
             self.count += 1
         return reason

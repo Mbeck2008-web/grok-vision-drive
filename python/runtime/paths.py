@@ -32,6 +32,7 @@ is ``link=MISMATCH`` — no OneDrive / USERPROFILE Documents fallback.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -287,7 +288,7 @@ def _read_lua_bus_field(path: Path, now: float) -> tuple[str | None, float | Non
             age = now - path.stat().st_mtime
             data = json.loads(path.read_text(encoding="utf-8"))
             break
-        except (json.JSONDecodeError, UnicodeError, ValueError):
+        except (json.JSONDecodeError, UnicodeError, ValueError, RecursionError):
             if attempt + 1 >= LUA_BUS_READ_ATTEMPTS:
                 return None, None
             time.sleep(LUA_BUS_READ_RETRY_S)
@@ -322,6 +323,13 @@ def youngest_lua_handshake(*, now: float | None = None) -> tuple[str | None, flo
 def read_live_lua_bus(*, now: float | None = None) -> tuple[Path | None, str]:
     """Fresh ``lua_bus`` from ``gvd_link.json`` / ``gvd_ego.json``, or ``(None, why)``."""
     t = time.time() if now is None else now
+    try:
+        clock_ok = math.isfinite(float(t))
+    except (TypeError, ValueError, OverflowError):
+        clock_ok = False
+    if not clock_ok:
+        # A non-finite clock cannot prove the handshake is fresh: fail closed.
+        return None, "lua_bus missing or stale"
     saw_file = False
     saw_stale = False
     saw_bad = False

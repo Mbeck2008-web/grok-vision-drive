@@ -3,7 +3,7 @@
 
 Rebuilds the holdout the way ``train_scene`` does (same label file via
 ``GVD_GT_FILE``, same ``--cams`` / ``--mask-files`` / ``--mask-events`` /
-``--holdout-blocks`` / holdout cells file), runs the ONNX row by row with the
+``--holdout-blocks`` / holdout cells file / ``--holdout-clips`` whole-clip split), runs the ONNX row by row with the
 GRU cleared every ``--eval-chunk`` rows (the trainer's primary val stream),
 and prints one line in the trainer's val-line format:
 
@@ -40,6 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mask-events", action="store_true", help="Same as train_scene --mask-events.")
     parser.add_argument("--holdout-blocks", type=int, default=None, help="Same as train_scene (default 1 or GVD_HOLDOUT_BLOCKS).")
     parser.add_argument("--holdout-cells-file", type=Path, default=None, help="Load this cell list (never chooses one).")
+    add_clip_split_args(parser)
     parser.add_argument("--eval-chunk", type=int, default=16, help="GRU reset period, as train_scene --eval-chunk (> 0).")
     parser.add_argument("--cache", default="", help="Frame cache folder, as train_scene --cache.")
     parser.add_argument("--json", type=Path, default=None, help="Also write the result as JSON (create-only).")
@@ -57,6 +58,68 @@ def build_parser() -> argparse.ArgumentParser:
         help="The ONNX gvd_ckpt_epoch must equal this. Another value or none: ctl run and lane bar UNPROVEN.",
     )
     return parser
+
+
+def add_clip_split_args(parser: argparse.ArgumentParser) -> None:
+    """The train_scene ``--holdout-clips`` / ``--holdout-buffer-m`` flags (same names and defaults)."""
+    from python.train.holdout_split import DEFAULT_BUFFER_M
+
+    parser.add_argument(
+        "--holdout-clips",
+        default="",
+        help="Same as train_scene: comma-separated clip names held out WHOLE with a --holdout-buffer-m spatial buffer "
+        "(python/train/holdout_split.py, #326). Default empty: the old #187 tail-block split.",
+    )
+    parser.add_argument(
+        "--holdout-buffer-m",
+        type=float,
+        default=DEFAULT_BUFFER_M,
+        help="With --holdout-clips: train rows within this many metres of a holdout row (same map) are dropped from train.",
+    )
+
+
+def parse_holdout_clips(value: str | None) -> tuple[str, ...]:
+    """``--holdout-clips`` as a tuple of clip names (empty: the #187 split), as train_scene.holdout_clips_from_args."""
+    return tuple(c.strip() for c in str(value or "").split(",") if c.strip())
+
+
+def clip_split_plan(
+    rows: list[dict],
+    holdout_clips: tuple[str, ...],
+    buffer_m: float,
+    root: Path,
+) -> list[dict[str, Any]]:
+    """pass_plan-shaped plan of the #326 whole-clip split on one strip root (``rows`` is labelled in place).
+
+    ``split_by_clip`` decides membership (the call train_directory makes). One train item and, per eval run,
+    one holdout item (``incoming="reset"``), in row order. Unlike ``clip_holdout_plan`` a split with no train
+    row is allowed: an eval script may score only the holdout clip. Buffer-dropped and excluded rows are in no item.
+    """
+    from python.train.holdout_split import clip_label, ensure_clip_ids, split_by_clip
+
+    rows[:] = list(ensure_clip_ids(rows, [root]))  # same dict objects in the caller's list and in the plan items
+    res = split_by_clip(rows, holdout_clips, float(buffer_m))
+    plan: list[dict[str, Any]] = [{"kind": "train", "rows": [rows[k] for k in res.train]}] if res.train else []
+    eval_set = set(res.eval)
+    run: list[dict] = []
+    run_clip: str | None = None
+    # Runs as #326 clip_holdout_plan cuts them: on the key (label, clip), so a clip change or a non-eval row
+    # (buffer-dropped / excluded) ends the run.
+    for k, row in enumerate(rows):
+        if k not in eval_set:
+            if run:
+                plan.append({"kind": "holdout", "rows": run, "incoming": "reset", "stride": 0, "grad_frames": 0})
+                run, run_clip = [], None
+            continue
+        clip = clip_label(row)
+        if run and clip != run_clip:
+            plan.append({"kind": "holdout", "rows": run, "incoming": "reset", "stride": 0, "grad_frames": 0})
+            run = []
+        run.append(row)
+        run_clip = clip
+    if run:
+        plan.append({"kind": "holdout", "rows": run, "incoming": "reset", "stride": 0, "grad_frames": 0})
+    return plan
 
 
 def _meta(session: Any) -> dict[str, str]:
@@ -136,6 +199,9 @@ def holdout_rows(
     holdout_cells_file: Path | None = None,
     cam_age: bool = False,
     ctl_info: dict | None = None,
+    holdout_clips: tuple[str, ...] = (),
+    holdout_buffer_m: float = 10.0,
+    plan_out: dict | None = None,
 ) -> tuple[list[list[dict]], str]:
     """The trainer's holdout slices, in order, and its selection line.
 
@@ -145,6 +211,11 @@ def holdout_rows(
     ``ctl_info`` (a dict): the rows also get the trainer's ctl targets
     (``ctl_targets.attach_ctl`` on the same plan) and the dict gets the
     train-split B1 constants (``b1``) and the steer lock (``lock_deg``).
+    ``holdout_clips`` (non-empty): the #326 whole-clip split with the
+    ``holdout_buffer_m`` spatial buffer replaces the #187 plan.
+    ``plan_out`` (a dict): gets ``plan``, the selected ``rows`` and the
+    ``state_rows``, so a caller (cam_hold_report) reads the train side of the
+    same plan instead of rebuilding the selection and the split.
     """
     from python.data.raw_frames import load_scene_rows, refuse_lossy
     from python.train.continual import CHUNK_MAX, pass_plan
@@ -163,12 +234,19 @@ def holdout_rows(
     if sources:
         rows = drop_masked(rows, set().union(*(source["ids"] for source in sources)))
     text, _meta_sel = selection_line(state_rows, before, rows, sources)
+    if holdout_clips and holdout_cells_file is not None:
+        raise ValueError("--holdout-clips and --holdout-cells-file are separate modes; pick one")
     cells = None
     if holdout_cells_file is not None:
         from python.train.continual import load_holdout_cells
 
         cells = load_holdout_cells(Path(holdout_cells_file), rows)
-    plan = pass_plan(rows, CHUNK_MAX, CHUNK_MAX // 2, blocks=int(holdout_blocks), cells=cells)
+    if holdout_clips:
+        plan = clip_split_plan(rows, tuple(holdout_clips), holdout_buffer_m, root)
+    else:
+        plan = pass_plan(rows, CHUNK_MAX, CHUNK_MAX // 2, blocks=int(holdout_blocks), cells=cells)
+    if plan_out is not None:
+        plan_out.update(plan=plan, rows=rows)
     if cam_age:
         from python.data.cam_hold import annotate_hold
 
@@ -197,6 +275,8 @@ def evaluate(
     holdout_cells_file: Path | None = None,
     eval_chunk: int = 16,
     cache: Any = None,
+    holdout_clips: tuple[str, ...] = (),
+    holdout_buffer_m: float = 10.0,
     lane_ref: Path | str | None = None,
     expect_epoch: int | None = None,
 ) -> dict[str, Any]:
@@ -244,6 +324,8 @@ def evaluate(
         holdout_cells_file=holdout_cells_file,
         cam_age=cam_age,
         ctl_info=ctl_info,
+        holdout_clips=tuple(holdout_clips),
+        holdout_buffer_m=holdout_buffer_m,
     )
     if cache is not None and getattr(cache, "stale", False):
         cache.require_fresh()
@@ -327,6 +409,18 @@ def main(argv: list[str] | None = None) -> int:
     from python.train.cam_strip import parse_cams
     from python.train.train_scene import resolve_holdout_blocks
 
+    clips = parse_holdout_clips(args.holdout_clips)
+    if clips:
+        from python.train.holdout_split import root_clip_names
+
+        # Unlike train_scene.check_holdout_roots, a root that is itself the holdout clip is fine: nothing is trained here.
+        names = root_clip_names(args.strips)
+        missing = sorted(c for c in clips if c not in names)
+        if missing or args.holdout_cells_file is not None:
+            why = (f"holdout clip(s) not in --strips: {', '.join(missing)}" if missing
+                   else "--holdout-clips and --holdout-cells-file are separate modes; pick one")
+            print(f"eval: {why}", file=sys.stderr)
+            return 2
     cache = None
     if args.cache:
         from python.train.frame_cache import FrameCache
@@ -344,6 +438,8 @@ def main(argv: list[str] | None = None) -> int:
             mask_events=bool(args.mask_events),
             holdout_blocks=resolve_holdout_blocks(args.holdout_blocks),
             holdout_cells_file=args.holdout_cells_file,
+            holdout_clips=clips,
+            holdout_buffer_m=float(args.holdout_buffer_m),
             eval_chunk=int(args.eval_chunk),
             cache=cache,
             lane_ref=args.lane_ref,

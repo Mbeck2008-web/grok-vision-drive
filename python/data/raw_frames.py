@@ -887,6 +887,15 @@ def _capture_of(raw: Any) -> dict[str, Any]:
     return {key: raw.get(key) for key in STAMP_KEYS}
 
 
+def _sim_of(raw: Any) -> dict[str, Any]:
+    """--sim-stamp fields (python/data/sim_stamp.py) when the recorder sent them; none otherwise (flag off, old writers)."""
+    if not isinstance(raw, dict) or "sim_how" not in raw:
+        return {}
+    from python.data.sim_stamp import SIM_KEYS
+
+    return {key: raw.get(key) for key in SIM_KEYS}
+
+
 def _call_s_of(raw: Any) -> float | None:
     """perf_counter duration of the camera's BeamNG call, or None (absent in old recordings)."""
     if not isinstance(raw, dict) or raw.get("call_s") is None:
@@ -1037,6 +1046,7 @@ class RawFrameWriter:
                 "mono_after": mono_after,
                 "call_s": _call_s_of(stamp),
                 **_capture_of(stamp),
+                **_sim_of(stamp),
                 "dt_s": cam_dt,
                 "shape": [int(v) for v in shape],
                 "dtype": str(dtype),

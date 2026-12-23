@@ -1,0 +1,247 @@
+{
+  "_doc": "Pretrained FEW-STEP DISTILLED checkpoints for gvd.rv_diffuse (SDXS / LCM / ADD only). scripts/rv_diffuse_fetch.py downloads every listed file from https://huggingface.co/<repo>/resolve/<revision>/<file> into <cache>/<name>/<source.subdir>/ (cache outside the repo) and checks size + sha256. Never commit weights.",
+  "default": "sdxs-512-dreamshaper",
+  "checkpoints": {
+    "sdxs-512-dreamshaper": {
+      "role": "default (Historian pick 2026-12-15)",
+      "family": "SDXS: SD1.5-class UNet (0.3B class) distilled to 1 step (score distillation + feature matching), TAESD VAE (AutoencoderTiny)",
+      "few_step": true,
+      "native_steps": 1,
+      "variant": null,
+      "pad_multiple": 32,
+      "strength": 0.5,
+      "sources": [
+        {
+          "subdir": "",
+          "repo": "IDKiro/sdxs-512-dreamshaper",
+          "revision": "76f720262bb051da75666b22c902a78c8e16c763",
+          "source_url": "https://huggingface.co/IDKiro/sdxs-512-dreamshaper/tree/76f720262bb051da75666b22c902a78c8e16c763",
+          "license": "openrail++",
+          "license_url": "https://huggingface.co/IDKiro/sdxs-512-dreamshaper/blob/76f720262bb051da75666b22c902a78c8e16c763/README.md",
+          "license_note": "CreativeML Open RAIL++-M (use-based restrictions; not MIT). Card front matter; teacher dreamshaper-8-lcm creativeml-openrail-m, TAESD MIT (per Historian).",
+          "files": {
+            "README.md": {
+              "size": 2224,
+              "sha256": "6b38a4c76fcdf184abfa6186e913f7badc5468e9d2ff8b16a909a9e8193bec47"
+            },
+            "model_index.json": {
+              "size": 523,
+              "sha256": "4d18feafb537f185598af080e8894d99a00425e9ab7861d31c832043c68c840c"
+            },
+            "scheduler/scheduler_config.json": {
+              "size": 480,
+              "sha256": "91d57030b1a965f4878c952acaaa84d6956b640697b69fc642a13d3bf83e5e9c"
+            },
+            "text_encoder/config.json": {
+              "size": 724,
+              "sha256": "52e29b35e93261515dc07bf248ec8398a729e54f1886e946f8c095ede26be29b"
+            },
+            "text_encoder/model.safetensors": {
+              "size": 492265168,
+              "sha256": "5cd76eb3ed326974cfd66795384e890742dfdb5a80f5f4e4cb1547d51ec75d86"
+            },
+            "tokenizer/merges.txt": {
+              "size": 524619,
+              "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a"
+            },
+            "tokenizer/special_tokens_map.json": {
+              "size": 472,
+              "sha256": "c4864a9376a8401918425bed71fc14fc0e81f9b59ec45c1cf96cccb2df508eac"
+            },
+            "tokenizer/tokenizer_config.json": {
+              "size": 737,
+              "sha256": "19d7b034cb0cc3ce9766c2231373ab8aa8991fc72e2c8f76558bfaae3de0d563"
+            },
+            "tokenizer/vocab.json": {
+              "size": 1059962,
+              "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349"
+            },
+            "unet/config.json": {
+              "size": 1725,
+              "sha256": "cd3c93365b0b198163761cc39e1949412b96be7cd200bc17ae25fd16a1f976b1"
+            },
+            "unet/diffusion_pytorch_model.safetensors": {
+              "size": 1263018648,
+              "sha256": "a9cb7932239b22d318f20d80c0062be5f06c9e96b620d3719db49b31f23927cf"
+            },
+            "vae/config.json": {
+              "size": 635,
+              "sha256": "ad96f19ac8241278e5a472fe8bfec939bc80addea71c17f2501019b712cda23d"
+            },
+            "vae/diffusion_pytorch_model.safetensors": {
+              "size": 9793292,
+              "sha256": "d7956d561b1efbd861ad9b03fd8f01510f9e87eddc07bdfd20837009433f6ee5"
+            }
+          }
+        }
+      ]
+    },
+    "sd15-inpaint-lcm": {
+      "role": "fallback (Historian): LCM-LoRA on SD1.5-inpainting, 4 steps; 9-ch inpaint UNet takes [z, mask, masked z]",
+      "family": "SD1.5 inpainting UNet (0.86B) + LCM-LoRA (latent consistency distillation adapter)",
+      "few_step": true,
+      "native_steps": 4,
+      "variant": "fp16",
+      "pad_multiple": 64,
+      "strength": 1,
+      "loader_note": "Selectable by id. Not fetched or smoke-tested on the box (disk). Loading the LCM-LoRA adapter via diffusers needs peft (optional extra).",
+      "sources": [
+        {
+          "subdir": "",
+          "repo": "stable-diffusion-v1-5/stable-diffusion-inpainting",
+          "revision": "8a4288a76071f7280aedbdb3253bdb9e9d5d84bb",
+          "source_url": "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-inpainting/tree/8a4288a76071f7280aedbdb3253bdb9e9d5d84bb",
+          "license": "creativeml-openrail-m",
+          "license_url": "https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-inpainting/blob/8a4288a76071f7280aedbdb3253bdb9e9d5d84bb/README.md",
+          "files": {
+            "README.md": {
+              "size": 15107,
+              "sha256": "6f5758cfeabddb509b09399d6f0879056c5fd0002d7d9849bc183a6de9a98ab0"
+            },
+            "model_index.json": {
+              "size": 548,
+              "sha256": "636d700de8970a70f02b91d433ad949dc2ceb750f39ba0cf2cf39ef0b0b9d1e4"
+            },
+            "scheduler/scheduler_config.json": {
+              "size": 313,
+              "sha256": "8b457848b74deeeab2a967b75048dd2cb6f393cfc17751eca1b5ec655cff0183"
+            },
+            "text_encoder/config.json": {
+              "size": 617,
+              "sha256": "845df614cb9327ae7bbea027316246fae917827407da6df13572e41b5f93b4cc"
+            },
+            "text_encoder/model.fp16.safetensors": {
+              "size": 246144864,
+              "sha256": "77795e2023adcf39bc29a884661950380bd093cf0750a966d473d1718dc9ef4e"
+            },
+            "tokenizer/merges.txt": {
+              "size": 524619,
+              "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a"
+            },
+            "tokenizer/special_tokens_map.json": {
+              "size": 472,
+              "sha256": "c4864a9376a8401918425bed71fc14fc0e81f9b59ec45c1cf96cccb2df508eac"
+            },
+            "tokenizer/tokenizer_config.json": {
+              "size": 806,
+              "sha256": "00439066fcba73de57644cf41e4e3b9f2dbb09d7f3fc2005898ba52399045882"
+            },
+            "tokenizer/vocab.json": {
+              "size": 1059962,
+              "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349"
+            },
+            "unet/config.json": {
+              "size": 748,
+              "sha256": "669f6581087fac5b16c44e42c58b359a35eadf2af5691d7945480bd7ceac8e6d"
+            },
+            "unet/diffusion_pytorch_model.fp16.safetensors": {
+              "size": 1719154104,
+              "sha256": "24b788b4a777748377cc20364eea4ae113c8c42f4468c16bc8c02fdae5492af9"
+            },
+            "vae/config.json": {
+              "size": 552,
+              "sha256": "4cd0ce4803567837175fbb8412689fe77d069c1ef8171beb83979db309a8bad5"
+            },
+            "vae/diffusion_pytorch_model.fp16.safetensors": {
+              "size": 167335342,
+              "sha256": "4fbcf0ebe55a0984f5a5e00d8c4521d52359af7229bb4d81890039d2aa16dd7c"
+            }
+          }
+        },
+        {
+          "subdir": "lcm_lora",
+          "repo": "latent-consistency/lcm-lora-sdv1-5",
+          "revision": "cf2fced511dbe7e26c8d1d397e728fbab875db4b",
+          "source_url": "https://huggingface.co/latent-consistency/lcm-lora-sdv1-5/tree/cf2fced511dbe7e26c8d1d397e728fbab875db4b",
+          "license": "openrail++",
+          "license_url": "https://huggingface.co/latent-consistency/lcm-lora-sdv1-5/blob/cf2fced511dbe7e26c8d1d397e728fbab875db4b/README.md",
+          "files": {
+            "README.md": {
+              "size": 7214,
+              "sha256": "cdb9c82b7c7b6f43976b4b274e9eb594f60e6db20f224d2731db5be3ac70d741"
+            },
+            "pytorch_lora_weights.safetensors": {
+              "size": 134621556,
+              "sha256": "8f90d840e075ff588a58e22c6586e2ae9a6f7922996ee6649a7f01072333afe4"
+            }
+          }
+        }
+      ]
+    },
+    "sd-turbo": {
+      "role": "optional reference only, NOT default",
+      "family": "SD 2.1 distilled with Adversarial Diffusion Distillation (ADD); 1-4 step",
+      "few_step": true,
+      "native_steps": 1,
+      "variant": "fp16",
+      "pad_multiple": 64,
+      "strength": 0.5,
+      "non_commercial_flag": true,
+      "sources": [
+        {
+          "subdir": "",
+          "repo": "stabilityai/sd-turbo",
+          "revision": "b261bac6fd2cf515557d5d0707481eafa0485ec2",
+          "source_url": "https://huggingface.co/stabilityai/sd-turbo/tree/b261bac6fd2cf515557d5d0707481eafa0485ec2",
+          "license": "Stability AI Community License Agreement (2024-07-05)",
+          "license_url": "https://huggingface.co/stabilityai/sd-turbo/blob/b261bac6fd2cf515557d5d0707481eafa0485ec2/LICENSE.md",
+          "license_note": "NON-COMMERCIAL / revenue-capped (free < US$1M revenue, else Enterprise). Not MIT-compatible; reference only.",
+          "files": {
+            "LICENSE.md": {
+              "size": 11852,
+              "sha256": "d6f6b1a4dce5c852bd6d7d9482d002baf0ccdb71e662250b73be9eec8764ee8d"
+            },
+            "model_index.json": {
+              "size": 616,
+              "sha256": "679fe7c2a03a419a046f4330bb2e32570d96e7a6da51b7df147d4a87bc7f775c"
+            },
+            "scheduler/scheduler_config.json": {
+              "size": 553,
+              "sha256": "5599066c725fc2747a201fa3165ad7c8c3de3be629ce325451752e8f94c0d1ae"
+            },
+            "text_encoder/config.json": {
+              "size": 618,
+              "sha256": "9f6935d3d41bf8ce49b1d7ed912b29e770649d1aa3f3972215284f9397cd97d2"
+            },
+            "text_encoder/model.fp16.safetensors": {
+              "size": 680820392,
+              "sha256": "bc1827c465450322616f06dea41596eac7d493f4e95904dcb51f0fc745c4e13f"
+            },
+            "tokenizer/merges.txt": {
+              "size": 524619,
+              "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a"
+            },
+            "tokenizer/special_tokens_map.json": {
+              "size": 574,
+              "sha256": "c2d0fb8b86ad86b1f46134d4a5f93fd1e688c932a78efc8d149087c33a53ad06"
+            },
+            "tokenizer/tokenizer_config.json": {
+              "size": 855,
+              "sha256": "516314ccab66918d7cb647480ac27abd3520d14e1e5825aac99f50c851c16071"
+            },
+            "tokenizer/vocab.json": {
+              "size": 1059962,
+              "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349"
+            },
+            "unet/config.json": {
+              "size": 1867,
+              "sha256": "ca09d494527ebe13343006e22b4468d45bf12aa34e76cf03639b6dbba1fb5c6d"
+            },
+            "unet/diffusion_pytorch_model.fp16.safetensors": {
+              "size": 1731904736,
+              "sha256": "40ec400881e27d1376c7c95c5bd495f407b33756e80eb6365e301c33a07af6e5"
+            },
+            "vae/config.json": {
+              "size": 655,
+              "sha256": "699a58ef7ecf3bffa201a507a3eaa3eed7efabab457ac547bf82df798b52a9be"
+            },
+            "vae/diffusion_pytorch_model.fp16.safetensors": {
+              "size": 167335342,
+              "sha256": "3e4c08995484ee61270175e9e7a072b66a6e4eeb5f0c266667fe1f45b90daf9a"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

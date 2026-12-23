@@ -940,6 +940,28 @@ def recover_viewport_tone(bgr: np.ndarray) -> np.ndarray:
     return lut[bgr]
 
 
+def _rgb_to_bgr_fused(arr: np.ndarray) -> np.ndarray | None:
+    """RGB(A) uint8 -> owned contiguous BGR in one cv2 pass (copy + channel swap; releases the GIL).
+
+    Same pixels as ``ascontiguousarray(arr[:, :, :3][:, :, ::-1])`` (scripts/test_cam_fetch_threads.py),
+    ~0.02 vs ~0.9 ms at 640x480 on the box. None (numpy fallback) for anything else.
+    """
+    if arr.dtype != np.uint8 or arr.shape[2] not in (3, 4) or not arr.flags["C_CONTIGUOUS"]:
+        return None
+    try:
+        import cv2
+    except Exception:  # noqa: BLE001 — no cv2: the numpy path
+        return None
+    code = cv2.COLOR_RGBA2BGR if arr.shape[2] == 4 else cv2.COLOR_RGB2BGR
+    try:
+        out = cv2.cvtColor(arr, code)
+    except Exception:  # noqa: BLE001 — empty or odd input: the numpy path decides
+        return None
+    if not isinstance(out, np.ndarray) or out.shape != (arr.shape[0], arr.shape[1], 3) or out.dtype != np.uint8:
+        return None
+    return out
+
+
 def colour_to_bgr(
     colour: Any,
     resolution: tuple[int, int] | None = None,
@@ -982,10 +1004,12 @@ def colour_to_bgr(
                     arr = buf.reshape(side, side, 3)
     if arr is None or arr.ndim != 3 or arr.shape[2] < 3:
         return None
-    rgb = arr[:, :, :3]
-    if rgb.dtype != np.uint8:
-        rgb = rgb.astype(np.uint8)
-    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    bgr = _rgb_to_bgr_fused(arr)
+    if bgr is None:
+        rgb = arr[:, :, :3]
+        if rgb.dtype != np.uint8:
+            rgb = rgb.astype(np.uint8)
+        bgr = np.ascontiguousarray(rgb[:, :, ::-1])
     if not tone:
         return bgr
     return recover_viewport_tone(bgr)

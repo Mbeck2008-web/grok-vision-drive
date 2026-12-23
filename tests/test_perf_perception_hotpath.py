@@ -495,6 +495,78 @@ def test_trim_samples_are_the_numpy_linspace():
     assert all(float(a).hex() == float(b).hex() for a, b in zip(lanes._TRIM_T, ref))
 
 
+
+def test_trim_kept_piece_of_length_exactly_4_is_kept():
+    # origin/main drops a kept piece only when its length is < 4.0, so a kept
+    # piece of length exactly 4.0 is returned (pins < vs <=).
+    cases = [
+        (15.836543469202118, 50.0, -76.16345653079789, 50.0, 160),
+        (147.70823758158983, 50.0, 178.37490424825648, 50.0, 160),
+        (-76.16345653079789, 50.0, 15.836543469202118, 50.0, 160),  # reversed
+        (15.836543469202118, 20.0, -76.16345653079789, 90.0, 160),  # diagonal (length > 4)
+    ]
+    exact = 0
+    for args in cases:
+        a = _call(lanes._trim_to_interior, *args)
+        b = _call(ref__trim_to_interior, *args)
+        assert _same_trim(a, b), (args, a, b)
+        assert b[0] == "ok" and b[1] is not None, (args, b)
+        kept_len = abs(b[1][0] - b[1][2]) + abs(b[1][1] - b[1][3])
+        if kept_len == 4.0:
+            exact += 1
+        assert a[1] is not None, (args, a)
+    assert exact >= 2, exact
+    for args in cases[:2]:
+        b = ref__trim_to_interior(*args)
+        assert abs(b[0] - b[2]) + abs(b[1] - b[3]) == 4.0, (args, b)
+
+
+def _trim_bad_values():
+    return [
+        "a", None, 10**400, -(10**400), 1 + 2j, complex(0, 1), [1.0], (1.0,),
+        {"y": 1.0}, np.array([1.0]), np.array([[1.0]]), "1.5", b"2",
+        np.complex64(1.0), np.complex128(2.0 + 1.0j),
+    ]
+
+
+def test_trim_non_numeric_exception_parity():
+    # Non-numeric / overflow / complex inputs: same exception type (or same
+    # return) as origin/main whether no sample, one sample, several samples are
+    # kept, or both endpoints are inside; also when width itself is bad, which
+    # pins the origin/main evaluation order (x1, width, x2, then y1, y2).
+    bad = _trim_bad_values()
+    geoms = [
+        (200.0, 300.0), (-50.0, -10.0), (170.0, 400.0),  # nothing kept
+        (4.0, 8.3), (155.0, 151.7),  # about one sample kept
+        (2.0, 100.0), (-10.0, 170.0), (100.0, 2.0),  # crossing
+        (50.0, 100.0), (20.0, 20.0),  # both inside
+        (float("nan"), 50.0), (50.0, float("nan")),
+    ]
+    widths = [160, 96, 0, "w", None, 1 + 2j]
+    n = 0
+    for (gx1, gx2) in geoms:
+        for w in widths:
+            for b in bad:
+                variants = [
+                    (gx1, b, gx2, 60.0),
+                    (gx1, 50.0, gx2, b),
+                    (gx1, b, gx2, b),
+                    (b, 50.0, gx2, 60.0),
+                    (gx1, 50.0, b, 60.0),
+                    (b, 50.0, b, 60.0),
+                    (gx1, b, gx2, "a"),
+                    (gx1, "a", gx2, b),
+                    (b, b, gx2, 60.0),
+                    (gx1, 50.0, b, b),
+                ]
+                for v in variants:
+                    args = (v[0], v[1], v[2], v[3], w)
+                    a = _call(lanes._trim_to_interior, *args)
+                    r = _call(ref__trim_to_interior, *args)
+                    n += 1
+                    assert _same_trim(a, r), (args, a, r)
+    assert n == len(geoms) * len(widths) * len(bad) * 10
+
 # ---------------------------------------------------------------- projection
 def _poses():
     poses = [lanes.camera_pose(c) for c in

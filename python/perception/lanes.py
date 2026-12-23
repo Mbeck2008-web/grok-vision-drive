@@ -784,18 +784,25 @@ def _trim_to_interior(
     # Same samples as np.linspace(0.0, 1.0, 24) (_TRIM_T), same order and the
     # same float arithmetic. Only the first and last kept sample are used, so
     # they are tracked directly instead of building the list, and y is only
-    # computed for kept samples.
-    w = float(width)
-    if 0.05 < float(x1) / w < 0.95 and 0.05 < float(x2) / w < 0.95:
-        return float(x1), float(y1), float(x2), float(y2)
+    # computed for kept samples. y1/y2 are converted once, at the same point of
+    # the evaluation order as origin/main (after x1, width and x2), so a
+    # non-numeric y raises the same exception even when no sample is kept.
     fx1 = float(x1)
-    dx = float(x2) - fx1
+    w = float(width)
+    in1 = 0.05 < fx1 / w < 0.95
+    fx2 = float(x2)
+    in2 = 0.05 < fx2 / w < 0.95
+    if in1 and in2:
+        return fx1, float(y1), fx2, float(y2)
+    fy1 = float(y1)
+    dy = float(y2) - fy1
+    dx = fx2 - fx1
     first: tuple[float, float] | None = None
     last: tuple[float, float] | None = None
     for t in _TRIM_T:
         x = fx1 + dx * t
         if 0.05 < x / w < 0.95:
-            pt = (x, float(y1) + (float(y2) - float(y1)) * t)
+            pt = (x, fy1 + dy * t)
             if first is None:
                 first = pt
             last = pt

@@ -107,6 +107,7 @@ def changed_since(ref: str | None) -> list[str]:
 
 
 def _rel(path: str) -> str:
+    path = str(path).replace("\\", "/")  # Windows-style separators, also when quoted on Linux
     p = Path(path)
     if p.is_absolute():
         try:
@@ -117,6 +118,15 @@ def _rel(path: str) -> str:
     while text.startswith("./"):
         text = text[2:]
     return text
+
+
+def _exists(path: str) -> bool:
+    """True if a --files entry exists (repo-relative, absolute, or backslash form)."""
+    norm = str(path).replace("\\", "/")
+    p = Path(norm)
+    if p.is_absolute():
+        return p.exists()
+    return (ROOT / _rel(norm)).exists() or p.exists()
 
 
 def _all_tests() -> list[str]:
@@ -246,6 +256,16 @@ def main(argv: list[str] | None = None) -> int:
                 pass  # not a git checkout: fall back to the always-on checks
     except UsageProblem as exc:
         ap.error(str(exc))
+    missing = [f for f in (args.files or []) if not _exists(f)]
+    if missing:
+        msg = "--files entries do not exist: " + ", ".join(missing)
+        if args.json:
+            sys.stdout.write(json.dumps({"ok": False, "passed": 0, "failed": 0, "duration_s": 0.0,
+                                         "checks": [], "error": msg}, sort_keys=True,
+                                        separators=(",", ":"), ensure_ascii=True) + "\n")
+        else:
+            sys.stderr.write("gvd_verify: error: " + msg + "\n")
+        return 2
     tests, pin = select_tests(files, all_fast=args.all_fast)
     start = time.monotonic()
     checks = [run_check(t, args.timeout) for t in tests]

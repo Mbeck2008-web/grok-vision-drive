@@ -419,6 +419,153 @@ def test_verify_since_lists_changes():
     assert isinstance(files, list)
 
 
+
+
+# ------------------------------------------------------------ R2 regressions
+
+def test_verify_backslash_paths_route_and_pin():
+    bs = "python" + chr(92) + "control" + chr(92) + "actuate.py"
+    assert gv._rel(bs) == "python/control/actuate.py"
+    assert gv.select_tests([bs]) == gv.select_tests(["python/control/actuate.py"])
+    tests, pin = gv.select_tests([bs])
+    assert pin is True and "scripts/test_trainer2_stop_events.py" in tests, (pin, tests)
+    out = _cli("--files", bs, "--json")
+    assert out.returncode == 0, out.stdout[-400:] + out.stderr[-400:]
+    obj = json.loads(out.stdout.decode("cp1252"))
+    assert obj["safety_pin"] is True and obj["files"] == ["python/control/actuate.py"], obj
+
+
+def test_verify_nonexistent_files_refused():
+    for extra in ([], ["--json"]):
+        out = _cli("--files", "does/not/exist_zz.py", *extra)
+        assert out.returncode != 0, out.returncode
+        text = (out.stdout + out.stderr).decode("cp1252")
+        assert "does/not/exist_zz.py" in text and "do not exist" in text, text
+        if extra:
+            obj = json.loads(out.stdout.decode("cp1252"))
+            assert obj["ok"] is False and "does/not/exist_zz.py" in obj["error"], obj
+    out = _cli("--files", "LOCAL_AGENT.md", "nope" + chr(92) + "missing_zz.py", "--json")
+    assert out.returncode != 0
+    assert json.loads(out.stdout.decode("cp1252"))["ok"] is False
+
+
+def test_read_deeply_nested_json_never_crashes():
+    with tempfile.TemporaryDirectory() as d:
+        rd = Path(d)
+        for payload in ("[" * 5000 + "]" * 5000, "[" * 200000 + "]" * 200000,
+                        '{"a":' * 50000 + "1" + "}" * 50000):
+            (rd / "status.json").write_text(payload, encoding="ascii")
+            got = rh.read_handoff(rd)
+            assert got["status"] is None and got["warnings"], got
+        (rd / "status.json").write_text("[" * 200000 + "]" * 200000, encoding="ascii")
+        out = subprocess.run([sys.executable, str(ROOT / "python" / "common" / "run_handoff.py"), "--read", d],
+                             capture_output=True, env=ENV, timeout=60)
+        assert b"Traceback" not in out.stderr, out.stderr[-400:]
+        json.loads(out.stdout.decode("cp1252"))
+
+
+def test_read_rejects_nan_infinity_constants_cli():
+    cli = str(ROOT / "python" / "common" / "run_handoff.py")
+    for const in ("NaN", "Infinity", "-Infinity"):
+        with tempfile.TemporaryDirectory() as d:
+            rd = Path(d)
+            (rd / "status.json").write_text('{"schema": 1, "metrics": {"loss": ' + const + "}}", encoding="ascii")
+            (rd / "run_summary.json").write_text('{"schema": 1, "duration_s": ' + const + "}", encoding="ascii")
+            got = rh.read_handoff(rd)
+            assert got["status"] is None and got["summary"] is None, (const, got)
+            assert sum("corrupt JSON" in w for w in got["warnings"]) == 2, (const, got)
+            out = subprocess.run([sys.executable, cli, "--read", d], capture_output=True, env=ENV, timeout=60)
+            assert out.returncode == 1, (const, out.returncode, out.stderr[-300:])
+            raw = out.stdout.decode("cp1252")
+            assert "NaN" not in raw and "Infinity" not in raw, raw
+            obj = json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(AssertionError(c)))
+            assert obj["status"] is None and obj["summary"] is None
+            assert any("corrupt JSON" in w for w in obj["warnings"]), obj
+
+
+
+def test_cli_read_overflow_float_is_strict_json():
+    # 1e999 parses to inf without parse_constant; the CLI must still print strict JSON (null).
+    cli = str(ROOT / "python" / "common" / "run_handoff.py")
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / "status.json").write_text('{"schema": 1, "metrics": {"x": 1e999, "y": -1e999}}', encoding="ascii")
+        out = subprocess.run([sys.executable, cli, "--read", d], capture_output=True, env=ENV, timeout=60)
+        assert out.returncode == 0, (out.returncode, out.stderr[-300:])
+        raw = out.stdout.decode("cp1252")
+        assert "Infinity" not in raw and "NaN" not in raw, raw
+        obj = json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(AssertionError(c)))
+        assert obj["status"]["metrics"] == {"x": None, "y": None}, obj
+
+def test_atomic_write_uses_os_replace_from_same_dir():
+    calls = []
+    real_replace = os.replace
+    real_mkstemp = tempfile.mkstemp
+    mk_dirs = []
+
+    def spy_replace(src, dst, *a, **kw):
+        src_p, dst_p = Path(src), Path(dst)
+        # before the swap the target must still hold the OLD complete content
+        before = dst_p.read_bytes() if dst_p.exists() else None
+        calls.append((src_p, dst_p, before, src_p.read_bytes()))
+        return real_replace(src, dst, *a, **kw)
+
+    def spy_mkstemp(*a, **kw):
+        mk_dirs.append(kw.get("dir"))
+        return real_mkstemp(*a, **kw)
+
+    import tempfile as _tf
+    with tempfile.TemporaryDirectory() as d:
+        rd = Path(d)
+        rh.write_status(rd, run_id="r", kind="train", state="running", step=1)
+        old = (rd / "status.json").read_bytes()
+        os.replace = spy_replace
+        _tf.mkstemp = spy_mkstemp
+        try:
+            rh.write_status(rd, run_id="r", kind="train", state="running", step=2)
+            rh.write_run_summary(rd, run_id="r", kind="train", state="done")
+        finally:
+            os.replace = real_replace
+            _tf.mkstemp = real_mkstemp
+        assert len(calls) == 2, "os.replace must perform each handoff write: %r" % (calls,)
+        (src1, dst1, before1, new1), (src2, dst2, before2, new2) = calls
+        assert dst1 == rd / "status.json" and dst2 == rd / "run_summary.json"
+        assert before1 == old, "target changed before os.replace (non-atomic write)"
+        assert before2 is None
+        assert json.loads(new1)["step"] == 2 and json.loads(new2)["state"] == "done"
+        for src, dst, _, _ in calls:
+            assert src.parent == dst.parent == rd, (src, dst)
+            assert src != dst
+        assert len(mk_dirs) == 2 and all(m is not None and Path(m) == rd for m in mk_dirs), mk_dirs
+        assert (rd / "status.json").read_bytes() == new1
+
+
+def test_run_dir_that_is_a_file_raises_handoff_error():
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "file.txt"
+        f.write_text("x")
+        for rd in (str(f), str(f / "sub")):
+            for writer, kw in ((rh.write_status, dict(state="running")), (rh.write_run_summary, dict(state="done"))):
+                try:
+                    writer(rd, run_id="r", kind="train", **kw)
+                except rh.HandoffError:
+                    continue
+                except OSError as exc:
+                    raise AssertionError("raw %s leaked for %r" % (exc.__class__.__name__, rd))
+                raise AssertionError("accepted run_dir %r" % (rd,))
+        assert f.read_text() == "x"
+
+
+def test_handoff_files_are_0644_on_posix():
+    if os.name == "nt":
+        return
+    with tempfile.TemporaryDirectory() as d:
+        a = rh.write_status(d, run_id="r", kind="train", state="running")
+        b = rh.write_run_summary(d, run_id="r", kind="train", state="done")
+        for p in (a, b):
+            mode = p.stat().st_mode & 0o777
+            assert mode == 0o644, (p.name, oct(mode))
+
+
 def _all_tests():
     return [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
 

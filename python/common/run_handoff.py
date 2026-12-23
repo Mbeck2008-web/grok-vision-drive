@@ -158,8 +158,16 @@ def atomic_write_json(path: Path, payload: Any, *, pretty: bool = False) -> Path
     """Write strict JSON to ``path`` atomically (same-dir temp file + os.replace)."""
     path = Path(path)
     data = _dumps(sanitize(payload), pretty=pretty).encode("ascii")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except (NotADirectoryError, FileExistsError) as exc:
+        raise HandoffError(f"run_dir is not a usable directory: {path.parent} ({exc.__class__.__name__})") from None
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    if os.name != "nt":  # mkstemp makes 0600; keep normal 0644 so other users/tools can read it
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -336,6 +344,11 @@ def write_run_summary(
 
 # ---------------------------------------------------------------- reader
 
+def _reject_constant(name: str) -> Any:
+    """json.loads hook: NaN / Infinity / -Infinity are not strict JSON."""
+    raise ValueError(f"non-strict JSON constant {name}")
+
+
 def _read_one(path: Path, warnings: list[str]) -> dict[str, Any] | None:
     if not path.exists():
         warnings.append(f"{path.name}: missing")
@@ -346,8 +359,8 @@ def _read_one(path: Path, warnings: list[str]) -> dict[str, Any] | None:
         warnings.append(f"{path.name}: unreadable ({exc.__class__.__name__})")
         return None
     try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+        obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         warnings.append(f"{path.name}: corrupt JSON ({exc.__class__.__name__})")
         return None
     if not isinstance(obj, dict):

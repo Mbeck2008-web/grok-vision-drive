@@ -205,6 +205,9 @@ def _ribbon_roi(
         or img.ndim != 3 or glow.ndim != 3 or img.shape[2] != 3 or glow.shape != img.shape
     ):
         return None
+    # Negative-stride (reversed-view) frames keep the full-frame path (origin/main parity).
+    if any(st < 0 for st in img.strides) or any(st < 0 for st in glow.strides):
+        return None
     pts = [(p[0], p[1]) for run in runs for p in run]
     if not pts:
         return None

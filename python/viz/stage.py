@@ -1400,6 +1400,10 @@ def _painted_roi(
     xs, ys = arr[:, 0], arr[:, 1]
     if xs.size == 0:
         return None
+    # cv2 rejects a negative-stride dst (reversed views) on the full frame but
+    # accepts the ROI slice, so keep origin/main's full-frame path there.
+    if any(st < 0 for st in img.strides) or any(st < 0 for st in overlay.strides):
+        return None
     x0 = max(0, min(xs) - margin)
     y0 = max(0, min(ys) - margin)
     x1 = min(w, max(xs) + margin + 1)
@@ -1546,7 +1550,10 @@ def _draw_underglow(img: np.ndarray, engaged: bool, cam: Cam) -> None:
     # leave those pixels as they were: work only inside the disc's box.
     # An anti-aliased filled circle of radius r reaches at most r + 1 px.
     roi = None
-    if img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 3:
+    if (
+        img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 3
+        and not any(st < 0 for st in img.strides)
+    ):
         h, w = img.shape[:2]
         m = 42 + 2
         x0, x1 = max(0, ex - m), min(w, ex + m + 1)

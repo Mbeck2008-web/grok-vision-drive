@@ -774,6 +774,97 @@ def test_ribbon_zero_width_or_height_box_falls_back():
     assert scene_ribbon._ribbon_roi(img, glow, [[(-16, 10, 0.0), (-16, 30, 0.0)]]) == (slice(0, 47), slice(0, 1))
 
 
+
+def test_negative_stride_reversed_views_match_reference():
+    """Genuine reversed views (negative strides, no .copy()) must match origin/main, including
+    exceptions: cv2 rejects a negative-stride full-frame dst but accepts the ROI slice
+    (Skeptic 2 PR #427 R2 Minor)."""
+    views = (
+        ("rows", lambda x: x[::-1]),
+        ("cols", lambda x: x[:, ::-1]),
+        ("chans", lambda x: x[:, :, ::-1]),
+        ("rows+cols", lambda x: x[::-1, ::-1]),
+        ("all", lambda x: x[::-1, ::-1, ::-1]),
+    )
+    cam = stage.Cam()
+    path = _path()
+    lines = [
+        [{"x": -4.0, "y": float(y)} for y in range(0, 60)],
+        [{"x": 4.2, "y": float(y)} for y in range(0, 60)],
+    ]
+    ribbon = [{"x": 0.1, "y": float(y)} for y in np.linspace(2, 30, 57)]
+    proj = _proj_for(1280, 800)
+    edge_raised = 0
+    corr_raised = 0
+    n = 0
+
+    def pair(seed, view):
+        raw_a = _img(800, 1280, seed)
+        raw_b = raw_a.copy()
+        a, b = view(raw_a), view(raw_b)
+        assert any(s < 0 for s in a.strides) and any(s < 0 for s in b.strides), a.strides
+        return raw_a, raw_b, a, b
+
+    for vi, (vname, view) in enumerate(views):
+        # edge piece
+        for li, pts in enumerate(lines):
+            for solid in (True, False):
+                for alpha in (1.0, 0.3, float("nan"), 1e9):
+                    raw_a, raw_b, a, b = pair(30 + vi * 3 + li, view)
+                    ra = _outcome(ref_draw_edge_piece, a, cam, pts, solid=solid, alpha=alpha)
+                    rb = _outcome(stage._draw_edge_piece, b, cam, pts, solid=solid, alpha=alpha)
+                    assert ra == rb, ("edge", vname, li, solid, alpha, ra, rb)
+                    _same(raw_a, raw_b)
+                    edge_raised += ra[0] == "raise"
+                    n += 1
+        # corridor
+        for kw in (
+            dict(half_w=1.0, intent=1.0, preview=False),
+            dict(half_w=1.6, intent=0.5, preview=True, gain=0.4),
+            dict(half_w=0.9, intent=1.0, preview=False, fill=stage.PATH_BLUE),
+        ):
+            raw_a, raw_b, a, b = pair(50 + vi, view)
+            ra = _outcome(ref_draw_filled_corridor, a, path, 0.8, cam, **kw)
+            rb = _outcome(stage._draw_filled_corridor, b, path, 0.8, cam, **kw)
+            assert ra == rb, ("corridor", vname, kw, ra, rb)
+            _same(raw_a, raw_b)
+            corr_raised += ra[0] == "raise"
+            n += 1
+        # underglow
+        for pt in ((640, 700), (0, 0), (1279, 799)):
+            for engaged in (True, False):
+                raw_a, raw_b, a, b = pair(70 + vi, view)
+                ra = _outcome(ref_draw_underglow, a, engaged, _FixedCam(pt))
+                rb = _outcome(stage._draw_underglow, b, engaged, _FixedCam(pt))
+                assert ra == rb, ("underglow", vname, pt, engaged, ra, rb)
+                _same(raw_a, raw_b)
+                n += 1
+        # scene ribbon
+        for gain in (1.0, 0.4, 0.0):
+            raw_a, raw_b, a, b = pair(90 + vi, view)
+            ra = _outcome(ref_paint_tapered_ribbon, a, ribbon, proj, gain=gain)
+            rb = _outcome(scene_ribbon.paint_tapered_ribbon, b, ribbon, proj, gain=gain)
+            assert ra == rb, ("ribbon", vname, gain, ra, rb)
+            _same(raw_a, raw_b)
+            n += 1
+    # The reversed-view case really reaches cv2 rejection on origin/main for edge + corridor.
+    assert edge_raised > 0 and corr_raised > 0, (edge_raised, corr_raised)
+    assert n == len(views) * (2 * 2 * 4 + 3 + 3 * 2 + 3)
+    # ROI helpers return None on negative-stride frames.
+    raw = _img(100, 200, 1)
+    for view in (lambda x: x[::-1], lambda x: x[:, ::-1], lambda x: x[:, :, ::-1]):
+        v = view(raw)
+        assert stage._painted_roi(v, v.copy(), [(50, 40), (70, 60)]) is None
+        assert stage._painted_roi(raw, v.copy(order="K"), [(50, 40), (70, 60)]) is None or not any(
+            s < 0 for s in v.copy(order="K").strides)
+        assert scene_ribbon._ribbon_roi(v, np.zeros_like(raw), [[(50, 40, 0.0), (70, 60, 1.0)]]) is None
+        g = view(np.zeros_like(raw))
+        if any(s < 0 for s in g.strides):
+            assert scene_ribbon._ribbon_roi(raw, g, [[(50, 40, 0.0), (70, 60, 1.0)]]) is None
+    # Positive-stride frames still get the ROI (guard is not over-broad).
+    assert stage._painted_roi(raw, raw.copy(), [(50, 40), (70, 60)]) == (slice(39, 62), slice(49, 72))
+    assert stage._painted_roi(raw[10:90, 20:180], raw[10:90, 20:180].copy(), [(50, 40), (70, 60)]) is not None
+
 def _run_all():
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

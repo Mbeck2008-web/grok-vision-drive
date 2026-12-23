@@ -993,10 +993,9 @@ def _road_grid(roads: list[RoadPoly]) -> dict[tuple[int, int], list[RoadPoly]]:
     Cached on the list identity. A road is stored in the cells its vertices
     and long segments pass through, plus the neighbouring cell.
     """
-    key = id(roads)
-    cached = _GRID_CACHE.get(key)
-    if cached is not None and cached[0] == len(roads):
-        return cached[1]
+    cached = _GRID_CACHE.get(roads)
+    if cached is not None:
+        return cached
     cell = 40.0
     grid: dict[tuple[int, int], list[RoadPoly]] = {}
     for road in roads:
@@ -1024,12 +1023,54 @@ def _road_grid(roads: list[RoadPoly]) -> dict[tuple[int, int], list[RoadPoly]]:
             for step in range(1, steps + 1):
                 t = step / (steps + 1)
                 add(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-    _GRID_CACHE.clear()
-    _GRID_CACHE[key] = (len(roads), grid)
+    _GRID_CACHE.put(roads, grid)
     return grid
 
 
-_GRID_CACHE: dict[int, tuple[int, dict[tuple[int, int], list[RoadPoly]]]] = {}
+# Both grid caches used to be keyed on id(roads). A freed roads list's address
+# can be reused by a new same-length list, which then got the stale entry.
+# Each entry keeps a strong reference to its roads list, so that list cannot be
+# freed (and its address reused) while cached, and a hit also requires
+# ``entry_roads is roads``. The LRU is bounded, so at most _GRID_CACHE_MAX
+# dropped lists are retained per cache.
+_GRID_CACHE_MAX = 8
+
+
+class _RoadsLRU:
+    """Small LRU mapping a roads list to a value.
+
+    Keyed on id(roads), like the dict it replaces, with the same-length check
+    (a list that grows or shrinks in place is a miss) plus an identity check:
+    the entry holds the list itself, so a hit needs ``entry_roads is roads``.
+    """
+
+    def __init__(self) -> None:
+        self._items: dict[int, tuple[list[RoadPoly], int, object]] = {}
+
+    def get(self, roads: list[RoadPoly]) -> object | None:
+        key = id(roads)
+        entry = self._items.get(key)
+        if entry is None or entry[0] is not roads or entry[1] != len(roads):
+            return None
+        del self._items[key]
+        self._items[key] = entry
+        return entry[2]
+
+    def put(self, roads: list[RoadPoly], value: object) -> None:
+        key = id(roads)
+        self._items.pop(key, None)
+        self._items[key] = (roads, len(roads), value)
+        while len(self._items) > _GRID_CACHE_MAX:
+            del self._items[next(iter(self._items))]
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+_GRID_CACHE = _RoadsLRU()
 
 
 # A road missing from the query's grid cell has every sampled point outside the
@@ -1064,32 +1105,29 @@ def _grid_bag(roads: list[RoadPoly], x: float, y: float) -> list[RoadPoly] | Non
 # seconds to hours. Real map segments are short (longest on the 6 map dumps:
 # ~266 m). Above this span the bag is not built and callers use the full scan.
 _GRID_MAX_SPAN_M = 10000.0
-# Same key as _GRID_CACHE: (id(roads), len(roads)).
-_GRID_BAG_UNSAFE: dict[int, int] = {}
+# Same keying as _GRID_CACHE: the roads list identity and len(roads).
+_GRID_BAG_UNSAFE = _RoadsLRU()
 
 
 def _grid_for_bag(
     roads: list[RoadPoly],
 ) -> dict[tuple[int, int], list[RoadPoly]] | None:
     """The road grid, or None when building it could be unbounded (full scan)."""
-    key = id(roads)
-    if _GRID_BAG_UNSAFE.get(key) == len(roads):
+    if _GRID_BAG_UNSAFE.get(roads) is not None:
         return None
-    cached = _GRID_CACHE.get(key)
-    if cached is not None and cached[0] == len(roads):
-        return cached[1]
+    cached = _GRID_CACHE.get(roads)
+    if cached is not None:
+        return cached
     for road in roads:
         pts = road.xy
         for px, py in pts:
             if not (math.isfinite(px) and math.isfinite(py)):
-                _GRID_BAG_UNSAFE.clear()
-                _GRID_BAG_UNSAFE[key] = len(roads)
+                _GRID_BAG_UNSAFE.put(roads, True)
                 return None
         for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
             span = math.hypot(x1 - x0, y1 - y0)
             if not math.isfinite(span) or span > _GRID_MAX_SPAN_M:
-                _GRID_BAG_UNSAFE.clear()
-                _GRID_BAG_UNSAFE[key] = len(roads)
+                _GRID_BAG_UNSAFE.put(roads, True)
                 return None
     return _road_grid(roads)
 

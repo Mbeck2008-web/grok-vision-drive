@@ -368,7 +368,7 @@ def test_huge_geometry_verdict_is_cached_per_list() -> None:
     roads = _huge_roads(1e12, "end")
     _fresh_grid()
     assert G._grid_for_bag(roads) is None
-    assert G._GRID_BAG_UNSAFE.get(id(roads)) == len(roads)
+    assert G._GRID_BAG_UNSAFE.get(roads) is not None
     assert G._grid_bag(roads, 1.0, 50.0) is None
     ok = _roads("small_island")
     assert G._grid_for_bag(ok) is not None
@@ -450,3 +450,165 @@ def test_grid_rebuilt_when_roads_list_grows() -> None:
     follow = G.RoadFollow()
     hit = G.project_follow(roads, 1.0, 50.0, math.pi / 2, follow, 5.0)
     assert hit is not None and hit.road_id == "b"
+
+
+# Note: label_edge is deliberately not exercised here. It calls _road_grid
+# directly (not _grid_for_bag), so on the huge-vertex "unsafe" lists it builds
+# the unbounded grid (pre-existing on origin/main too) and exhausts memory.
+# --- R3: grid caches must not alias when a freed roads list's address is reused ---
+
+import gc  # noqa: E402
+
+
+def _alias_safe(i: int) -> list:
+    # nearest to (1, 50) is "a" for even i, "b" for odd i
+    if i % 2 == 0:
+        return [G.RoadPoly("a", [(5.0, 0.0), (5.0, 100.0)], 7.0), G.RoadPoly("c", [(900.0, 0.0), (900.0, 100.0)], 7.0)]
+    return [G.RoadPoly("a", [(50.0, 0.0), (50.0, 100.0)], 7.0), G.RoadPoly("b", [(0.0, 0.0), (0.0, 100.0)], 7.0)]
+
+
+def _alias_unsafe(i: int) -> list:
+    # huge finite vertex: the grid bag is refused and the full scan is used
+    roads = _alias_safe(i)
+    roads[1] = G.RoadPoly("h", [(0.0, 0.0), (1e12 + i, 0.0)], 7.0) if i % 2 == 0 else roads[1]
+    if i % 2 == 1:
+        roads[0] = G.RoadPoly("b", [(0.0, 0.0), (0.0, 100.0)], 7.0)
+        roads[1] = G.RoadPoly("h", [(0.0, 0.0), (1e12 + i, 0.0)], 7.0)
+    return roads
+
+
+def _alias_check(roads: list) -> list:
+    """(name, got, full-scan reference) for every lookup that reads a grid cache."""
+    qx = roads[0].xy[0][0]
+    calls = (
+        ("project_road", G.project_road, (roads, 1.0, 50.0, None)),
+        ("_acquire", G._acquire, (roads, 1.0, 50.0, None)),
+        ("_successor", G._successor, (roads, roads[0], qx, 95.0, None)),
+        ("project_follow", G.project_follow, (roads, 1.0, 50.0, None, G.RoadFollow(), 5.0)),
+    )
+    out = []
+    for name, fn, args in calls:
+        got = _call(fn, *args)
+        with _FullScan():
+            ref = _call(fn, *args)
+        out.append((name, got, ref))
+    grid = G._grid_for_bag(roads)
+    if grid is not None:
+        cached_ids = {id(r) for cell in grid.values() for r in cell}
+        out.append(("_grid_for_bag", cached_ids <= {id(r) for r in roads}, True))
+    return out
+
+
+def _alias_run(mka, mkb, n: int) -> tuple[int, list]:
+    """Cache list a, free it, build same-length list b; when b lands on a's
+    freed address, every lookup on b must equal the full scan."""
+    _fresh_grid()
+    reused = 0
+    bad = []
+    for i in range(n):
+        a = mka(i)
+        G._grid_for_bag(a)
+        G.project_road(a, 1.0, 50.0, None)
+        ida = id(a)
+        del a
+        gc.collect()
+        b = mkb(i + 1)
+        if id(b) == ida:
+            reused += 1
+            for name, got, ref in _alias_check(b):
+                if got != ref:
+                    bad.append((i, name, got, ref))
+        del b
+    return reused, bad
+
+
+_ALIAS_CASES = {
+    "safe->safe": (_alias_safe, _alias_safe),
+    "unsafe->safe": (_alias_unsafe, _alias_safe),
+    "safe->unsafe": (_alias_safe, _alias_unsafe),
+    "unsafe->unsafe": (_alias_unsafe, _alias_unsafe),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_ALIAS_CASES))
+def test_freed_roads_address_reuse_never_returns_stale_grid(case: str) -> None:
+    """Natural CPython address reuse: a new same-length roads list allocated
+    where a freed cached list lived must not see the old list's grid or
+    unsafe verdict."""
+    mka, mkb = _ALIAS_CASES[case]
+    reused, bad = _alias_run(mka, mkb, 3000)
+    assert not bad, (case, reused, bad[:3])
+
+
+class _FixedId:
+    """Force every roads list to share one cache key: the deterministic form
+    of a freed address being reused by a new same-length list."""
+
+    def __enter__(self):
+        self._had = "id" in vars(G)
+        self._orig = vars(G).get("id")
+        G.id = lambda obj: 1
+        return self
+
+    def __exit__(self, *exc):
+        if self._had:
+            G.id = self._orig
+        else:
+            del G.id
+        return False
+
+
+@pytest.mark.parametrize("case", sorted(_ALIAS_CASES))
+def test_forced_same_cache_key_never_returns_stale_grid(case: str) -> None:
+    mka, mkb = _ALIAS_CASES[case]
+    _fresh_grid()
+    bad = []
+    with _FixedId():
+        for i in range(6):
+            a = mka(i)
+            G._grid_for_bag(a)
+            del a
+            b = mkb(i + 1)
+            for name, got, ref in _alias_check(b):
+                if got != ref:
+                    bad.append((i, name, got, ref))
+    assert not bad, (case, bad[:3])
+
+
+def test_grid_caches_are_bounded_and_keep_recent_lists() -> None:
+    cap = G._GRID_CACHE_MAX
+    _fresh_grid()
+    keep = [_alias_safe(i) for i in range(3 * cap)]
+    for roads in keep:
+        assert G._grid_for_bag(roads) is not None
+        assert len(G._GRID_CACHE) <= cap
+    assert len(G._GRID_CACHE) == cap
+    unsafe = [_alias_unsafe(2 * i) for i in range(3 * cap)]
+    for roads in unsafe:
+        assert G._grid_for_bag(roads) is None
+        assert len(G._GRID_BAG_UNSAFE) <= cap
+    assert len(G._GRID_BAG_UNSAFE) == cap
+    # the most recent lists are still cached (LRU keeps them)
+    recent = keep[-1]
+    assert G._GRID_CACHE.get(recent) is not None
+    _fresh_grid()
+    assert len(G._GRID_CACHE) == 0 and len(G._GRID_BAG_UNSAFE) == 0
+
+
+def test_dropped_roads_lists_are_released_after_eviction() -> None:
+    """The cache holds its roads lists, but only up to the cap: lists pushed
+    out of the LRU are freed once the caller drops them."""
+    cap = G._GRID_CACHE_MAX
+    _fresh_grid()
+    ids = []
+    for i in range(4 * cap):
+        roads = _alias_safe(i)
+        G._grid_for_bag(roads)
+        ids.append(id(roads))
+        del roads
+    gc.collect()
+    live = {id(o) for o in gc.get_objects() if isinstance(o, list) and len(o) == 2 and all(isinstance(r, G.RoadPoly) for r in o)}
+    # freed addresses get reused, so count each address once
+    retained = {k for k in ids if k in live}
+    assert len(retained) <= cap, len(retained)
+    _fresh_grid()

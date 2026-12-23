@@ -11,6 +11,7 @@ showed up as HOLD because the link went stale.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -97,6 +98,31 @@ def engage_hz_reason(
     return "none"
 
 
+def _below_floor(conf: Any, floor: Any) -> bool:
+    """conf < floor, fail-closed: a non-finite / unreadable confidence or floor is low."""
+    try:
+        c = float(conf)
+        f = float(floor)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if not (math.isfinite(c) and math.isfinite(f)):
+        return True
+    return c < f
+
+
+def _disagrees(modular_steer: Any, e2e_steer: Any, limit: Any) -> bool:
+    """abs(modular - e2e) > limit, fail-closed: a non-finite steer or limit disagrees."""
+    try:
+        m = float(modular_steer)
+        e = float(e2e_steer)
+        lim = float(limit)
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if not (math.isfinite(m) and math.isfinite(e) and math.isfinite(lim)):
+        return True
+    return abs(m - e) > lim
+
+
 def modular_intent(
     *,
     path_ego: list[dict[str, float]] | None,
@@ -134,9 +160,9 @@ def evaluate_veto(
         return "aeb_brake"
     if aeb == "warn":
         return "aeb_warn"
-    if conf_veto_blocks(no_conf_gate=bool(cfg.no_conf_gate), triggered=lane_conf < cfg.lane_conf_min):
+    if conf_veto_blocks(no_conf_gate=bool(cfg.no_conf_gate), triggered=_below_floor(lane_conf, cfg.lane_conf_min)):
         return "low_lane_conf"
-    if conf_veto_blocks(no_conf_gate=bool(cfg.no_conf_gate), triggered=path_conf < cfg.path_conf_min):
+    if conf_veto_blocks(no_conf_gate=bool(cfg.no_conf_gate), triggered=_below_floor(path_conf, cfg.path_conf_min)):
         return "low_path_conf"
     if path_debug_preview and not allow_preview_drive and policy in ("e2e", "shadow"):
         # E2E may still propose; modular preview block applies when applying modular path.
@@ -153,8 +179,7 @@ def evaluate_veto(
     # Untrained weights are not a second driver. Shadow keeps the modular command
     # instead of disengaging on a stub steer that happens to disagree.
     if backend != "stub":
-        disagree = abs(float(modular.steer) - float(e2e.steer))
-        if disagree > cfg.steer_disagree_max:
+        if _disagrees(modular.steer, e2e.steer, cfg.steer_disagree_max):
             return "disagreement"
     return "none"
 
@@ -214,8 +239,8 @@ def shadow_tick(
     veto = evaluate_veto(
         modular=modular,
         e2e=e2e,
-        lane_conf=float(lane_conf),
-        path_conf=float(path_conf),
+        lane_conf=lane_conf,
+        path_conf=path_conf,
         heartbeat_ok=heartbeat_ok,
         path_debug_preview=path_debug_preview,
         allow_preview_drive=allow_preview_drive,
@@ -289,13 +314,13 @@ def shadow_tick(
             applied = stop_command(seq=seq, reason="preview_blocked")
         elif conf_veto_blocks(
             no_conf_gate=bool(cfg.no_conf_gate),
-            triggered=float(lane_conf) < float(cfg.lane_conf_min),
+            triggered=_below_floor(lane_conf, cfg.lane_conf_min),
         ):
             modular_veto = "low_lane_conf"
             applied = stop_command(seq=seq, reason="veto:low_lane_conf")
         elif conf_veto_blocks(
             no_conf_gate=bool(cfg.no_conf_gate),
-            triggered=float(path_conf) < float(cfg.path_conf_min),
+            triggered=_below_floor(path_conf, cfg.path_conf_min),
         ):
             modular_veto = "low_path_conf"
             applied = stop_command(seq=seq, reason="veto:low_path_conf")

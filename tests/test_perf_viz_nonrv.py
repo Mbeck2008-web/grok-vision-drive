@@ -653,6 +653,127 @@ def test_ribbon_roi_int32_cast_matches_cv2():
     # In-range coordinates give the padded box.
     assert scene_ribbon._ribbon_roi(img, glow, [[(50, 40, 0.0), (70, 60, 1.0)]]) == (slice(24, 77), slice(34, 87))
 
+def test_edge_piece_nonfinite_and_huge_alpha_matches_reference():
+    """Outside the quad the full-frame blend is img blended with itself; that is not a no-op
+    for NaN / inf / huge alpha, so those must take the full-frame path (Skeptic 2 PR #427 R1 Minor 1)."""
+    nan, inf = float("nan"), float("inf")
+    alphas = [nan, -nan, inf, -inf, 1e9, -1e9, 1e300, 1e30, 1e6, 1e5, 5e5, 3e5, 1e4, 10.0, 5.0, 1.0,
+              0.3, 0.0201, 0.02, 0.0, -0.5, -3.0, np.float32("nan"), np.float64("inf")]
+    lines = [
+        [{"x": -4.0, "y": float(y)} for y in range(0, 60)],
+        [{"x": 4.2, "y": float(y)} for y in range(0, 60)],
+        [{"x": -4.0, "y": float(y)} for y in range(0, 15)],
+        [{"x": 300.0, "y": float(y)} for y in range(0, 60)],  # off-frame: roi None on both paths
+    ]
+    n = 0
+    for ck in CAM_CASES:
+        cam = stage.Cam(**ck)
+        for li, pts in enumerate(lines):
+            for solid in (True, False):
+                for alpha in alphas:
+                    a = _img(cam.height, cam.width, 17 + li)
+                    b = a.copy()
+                    ra = _outcome(ref_draw_edge_piece, a, cam, pts, solid=solid, alpha=alpha)
+                    rb = _outcome(stage._draw_edge_piece, b, cam, pts, solid=solid, alpha=alpha)
+                    assert ra == rb, (ck, li, solid, alpha, ra, rb)
+                    if ra == ("ok",):
+                        _same(a, b)
+                    n += 1
+    # Non-contiguous / flipped layouts with NaN and huge alpha.
+    cam = stage.Cam()
+    for view in (lambda x: np.asfortranarray(x), lambda x: x[:, ::-1], lambda x: x[::-1]):
+        for alpha in (nan, inf, 1e9):
+            src = view(_img(800, 1280, 5))
+            a, b = src.copy(), src.copy()
+            ra = _outcome(ref_draw_edge_piece, a, cam, lines[0], solid=True, alpha=alpha)
+            rb = _outcome(stage._draw_edge_piece, b, cam, lines[0], solid=True, alpha=alpha)
+            assert ra == rb, (alpha, ra, rb)
+            if ra == ("ok",):
+                _same(a, b)
+            n += 1
+    assert n == len(CAM_CASES) * len(lines) * 2 * len(alphas) + 9
+
+
+def test_self_blend_identity_guard():
+    """Pin the guard to the measured OpenCV behaviour: self-blend identity for every uint8 value."""
+    ramp = np.arange(256, dtype=np.uint8).reshape(16, 16, 1).repeat(3, axis=2)
+
+    def identity(w):
+        out = np.zeros_like(ramp)
+        cv2.addWeighted(ramp, w, ramp, 1.0 - w, 0, out)
+        return bool(np.array_equal(out, ramp))
+
+    for w in (0.0, 0.5, 1.0, 2.2, 10.0, 1024.0, -1024.0, 1e4, -1e4, 6e4, -6e4):
+        assert identity(w), w
+    for w in (0.0, 0.5, 1.0, 2.2, 10.0, 1024.0, -1024.0):
+        assert stage._self_blend_is_identity(w), w
+    # Guard bound sits below the OpenCV identity limit; between them the fallback is still exact.
+    for w in (1024.5, -1024.5, 1e4, -1e4):
+        assert identity(w) and not stage._self_blend_is_identity(w), w
+    for w in (float("nan"), float("inf"), float("-inf"), 1e5, -1e5, 1e6, 1e9, -1e9, 1e300):
+        assert not identity(w), w
+        assert not stage._self_blend_is_identity(w), w
+    assert stage._self_blend_is_identity(np.float32(0.22))
+    assert not stage._self_blend_is_identity("bad")
+    assert not stage._self_blend_is_identity(None)
+
+
+def test_other_blends_nonfinite_weights_match_reference():
+    """Corridor / ribbon use painted masks (unpainted pixels keep img), underglow weights are constants."""
+    vals = [float("nan"), float("inf"), float("-inf"), 1e9, -1e9, 1e6, 10.0, 0.4]
+    for ck in CAM_CASES:
+        cam = stage.Cam(**ck)
+        for g in vals:
+            for conf in (0.8, float("nan")):
+                a, b = _img(cam.height, cam.width, 3), _img(cam.height, cam.width, 3)
+                kw = dict(half_w=1.0, intent=1.0, preview=False, gain=g)
+                ra = _outcome(ref_draw_filled_corridor, a, _path(), conf, cam, **kw)
+                rb = _outcome(stage._draw_filled_corridor, b, _path(), conf, cam, **kw)
+                assert ra == rb, (ck, g, conf, ra, rb)
+                if ra == ("ok",):
+                    _same(a, b)
+    for h, w in ((800, 1280), (240, 320)):
+        proj = _proj_for(w, h)
+        pts = [{"x": 0.1, "y": float(y)} for y in np.linspace(2, 30, 40)]
+        for g in vals:
+            a, b = _img(h, w, 4), _img(h, w, 4)
+            ra = _outcome(ref_paint_tapered_ribbon, a, pts, proj, gain=g)
+            rb = _outcome(scene_ribbon.paint_tapered_ribbon, b, pts, proj, gain=g)
+            assert ra == rb, (h, w, g, ra, rb)
+            if ra == ("ok",):
+                _same(a, b)
+
+
+def test_ribbon_zero_width_or_height_box_falls_back():
+    """Stroke bbox exactly zero wide/tall after clipping (x1 == x0 or y1 == y0) -> full-frame path.
+
+    With margin 16: max x == -17 gives x1 == 0; min x == w + 16 gives x0 == w; likewise y.
+    Kills _ribbon_roi ``<=`` -> ``<`` (an empty ROI makes cv2 raise).
+    """
+    for h, w in ((240, 320), (800, 1280), (400, 640)):
+        cases = []
+        for xx in (-18, -17, -16, w + 15, w + 16, w + 17):
+            cases.append([{"x": float(xx), "y": 100.0}, {"x": float(xx), "y": 150.0}])
+        for yy in (-18, -17, -16, h + 15, h + 16, h + 17):
+            cases.append([{"x": 100.0, "y": float(yy)}, {"x": 150.0, "y": float(yy)}])
+        proj = lambda x, y: (int(x), int(y))  # noqa: E731
+        for pts in cases:
+            for g in (0.4, 1.0):
+                a, b = _img(h, w, 2), _img(h, w, 2)
+                ra = _outcome(ref_paint_tapered_ribbon, a, pts, proj, gain=g)
+                rb = _outcome(scene_ribbon.paint_tapered_ribbon, b, pts, proj, gain=g)
+                assert ra == rb == ("ok",), (h, w, pts, g, ra, rb)
+                _same(a, b)
+    img = np.zeros((100, 200, 3), np.uint8)
+    glow = np.zeros_like(img)
+    assert scene_ribbon._ribbon_roi(img, glow, [[(-17, 10, 0.0), (-17, 30, 0.0)]]) is None
+    assert scene_ribbon._ribbon_roi(img, glow, [[(216, 10, 0.0), (216, 30, 0.0)]]) is None
+    assert scene_ribbon._ribbon_roi(img, glow, [[(10, -17, 0.0), (30, -17, 0.0)]]) is None
+    assert scene_ribbon._ribbon_roi(img, glow, [[(10, 116, 0.0), (30, 116, 0.0)]]) is None
+    # One pixel wide / tall is a valid box.
+    assert scene_ribbon._ribbon_roi(img, glow, [[(-16, 10, 0.0), (-16, 30, 0.0)]]) == (slice(0, 47), slice(0, 1))
+
+
 def _run_all():
     tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     failed = 0

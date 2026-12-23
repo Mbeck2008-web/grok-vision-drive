@@ -1081,8 +1081,12 @@ def _draw_edge_piece(
     overlay = img.copy()
     cv2.fillPoly(overlay, [quad], KERB)
     w = (0.22 if solid else 0.14) * alpha
-    # Outside the quad ``overlay`` equals ``img`` and the blend is a no-op.
+    # Outside the quad ``overlay`` equals ``img``, but blending ``img`` with
+    # itself is a no-op only while ``w`` is finite and not huge (NaN, +-inf and
+    # |w| >~ 6.6e4 rewrite the whole frame), so otherwise blend the full frame.
     roi = _painted_roi(img, overlay, base + top)
+    if roi is not None and not _self_blend_is_identity(w):
+        roi = None
     if roi is None:
         cv2.addWeighted(overlay, w, img, 1.0 - w, 0, img)
     else:
@@ -1362,6 +1366,18 @@ def _cut_ribbon(
         out.append((px + (x - px) * t, py + (y - py) * t, max_dist))
         break
     return out
+
+
+_SELF_BLEND_MAX_W = 1024.0  # well below the ~6.6e4 where float32 rounding breaks identity
+
+
+def _self_blend_is_identity(w: float) -> bool:
+    """True when ``cv2.addWeighted(a, w, a, 1 - w, 0)`` returns ``a`` unchanged for every uint8 pixel."""
+    try:
+        wf = float(w)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(wf) and abs(wf) <= _SELF_BLEND_MAX_W
 
 
 def _painted_roi(

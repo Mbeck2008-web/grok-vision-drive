@@ -448,6 +448,20 @@ def project_road(
     This is the raw nearest polyline. Through a junction it will pick a
     crossing road. ``project_follow`` stays on the one the car is already on.
     """
+    bag = _grid_bag(roads, x, y)
+    if bag is not None and len(bag) < len(roads):
+        best = _nearest_scan(bag, x, y, heading_rad)
+        if best is not None and best.dist_m <= _GRID_SAFE_M:
+            return best
+    return _nearest_scan(roads, x, y, heading_rad)
+
+
+def _nearest_scan(
+    roads: list[RoadPoly],
+    x: float,
+    y: float,
+    heading_rad: float | None,
+) -> RoadHit | None:
     best: RoadHit | None = None
     for road in roads:
         hit = _project_onto(road, x, y, heading_rad)
@@ -470,6 +484,22 @@ def _acquire(
     center. Prefer a centerline the car actually sits inside, aligned with
     its heading, and closest to a lane center.
     """
+    bag = _grid_bag(roads, x, y)
+    if bag is not None and len(bag) < len(roads):
+        got = _acquire_scan(bag, x, y, heading_rad)
+        # An inside pick is within OFF_NETWORK_M; a nearest pick this close
+        # cannot be beaten by a road outside the bag.
+        if got is not None and got.dist_m <= _GRID_SAFE_M:
+            return got
+    return _acquire_scan(roads, x, y, heading_rad)
+
+
+def _acquire_scan(
+    roads: list[RoadPoly],
+    x: float,
+    y: float,
+    heading_rad: float | None,
+) -> RoadHit | None:
     nearest: RoadHit | None = None
     inside: RoadHit | None = None
     inside_key: tuple[float, float, float] | None = None
@@ -572,7 +602,13 @@ def _successor(
         return None
     tip_x, tip_y, tip_h = tip
     best: tuple[float, RoadPoly] | None = None
-    for road in roads:
+    # Only roads with an end within CONNECT_M (18 m) of the tip count, and
+    # those are in the tip's grid cell. Keep map order for equal headings.
+    scan = roads
+    bag = _grid_bag(roads, tip_x, tip_y)
+    if bag is not None and len(bag) < len(roads):
+        scan = bag
+    for road in scan:
         if road.road_id == current.road_id or len(road.xy) < 2:
             continue
         # Either end can be the junction. The neighbour point is the
@@ -957,10 +993,9 @@ def _road_grid(roads: list[RoadPoly]) -> dict[tuple[int, int], list[RoadPoly]]:
     Cached on the list identity. A road is stored in the cells its vertices
     and long segments pass through, plus the neighbouring cell.
     """
-    key = id(roads)
-    cached = _GRID_CACHE.get(key)
-    if cached is not None and cached[0] == len(roads):
-        return cached[1]
+    cached = _GRID_CACHE.get(roads)
+    if cached is not None:
+        return cached
     cell = 40.0
     grid: dict[tuple[int, int], list[RoadPoly]] = {}
     for road in roads:
@@ -988,12 +1023,113 @@ def _road_grid(roads: list[RoadPoly]) -> dict[tuple[int, int], list[RoadPoly]]:
             for step in range(1, steps + 1):
                 t = step / (steps + 1)
                 add(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-    _GRID_CACHE.clear()
-    _GRID_CACHE[key] = (len(roads), grid)
+    _GRID_CACHE.put(roads, grid)
     return grid
 
 
-_GRID_CACHE: dict[int, tuple[int, dict[tuple[int, int], list[RoadPoly]]]] = {}
+# Both grid caches used to be keyed on id(roads). A freed roads list's address
+# can be reused by a new same-length list, which then got the stale entry.
+# Each entry keeps a strong reference to its roads list, so that list cannot be
+# freed (and its address reused) while cached, and a hit also requires
+# ``entry_roads is roads``. The LRU is bounded, so at most _GRID_CACHE_MAX
+# dropped lists are retained per cache.
+_GRID_CACHE_MAX = 8
+
+
+class _RoadsLRU:
+    """Small LRU mapping a roads list to a value.
+
+    Keyed on id(roads), like the dict it replaces, with the same-length check
+    (a list that grows or shrinks in place is a miss) plus an identity check:
+    the entry holds the list itself, so a hit needs ``entry_roads is roads``.
+    """
+
+    def __init__(self) -> None:
+        self._items: dict[int, tuple[list[RoadPoly], int, object]] = {}
+
+    def get(self, roads: list[RoadPoly]) -> object | None:
+        key = id(roads)
+        entry = self._items.get(key)
+        if entry is None or entry[0] is not roads or entry[1] != len(roads):
+            return None
+        del self._items[key]
+        self._items[key] = entry
+        return entry[2]
+
+    def put(self, roads: list[RoadPoly], value: object) -> None:
+        key = id(roads)
+        self._items.pop(key, None)
+        self._items[key] = (roads, len(roads), value)
+        while len(self._items) > _GRID_CACHE_MAX:
+            del self._items[next(iter(self._items))]
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+_GRID_CACHE = _RoadsLRU()
+
+
+# A road missing from the query's grid cell has every sampled point outside the
+# 3x3 cell neighbourhood, so it is more than one 40 m cell away, and its
+# segments stay within half a 40 m sample step of a sampled point: it is more
+# than ~20 m from the query (probed minimum over 6 map dumps: 42 m).
+# _acquire only needs roads within OFF_NETWORK_M (12 m) to decide its
+# "inside" pick, and its nearest pick only when that nearest is close; a bag
+# result farther than this bound falls back to the full scan.
+_GRID_SAFE_M = 20.0
+
+
+def _grid_bag(roads: list[RoadPoly], x: float, y: float) -> list[RoadPoly] | None:
+    """Roads near ``(x, y)`` in map order, or None when the grid cannot be used."""
+    try:
+        px, py = float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(px) and math.isfinite(py)):
+        return None
+    try:
+        grid = _grid_for_bag(roads)
+        if grid is None:
+            return None
+        return _cell_roads(grid, px, py)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+# _road_grid samples a segment longer than one cell once per ~40 m of span,
+# so one finite vertex far away (1e9, 1e12) makes the build loop run for
+# seconds to hours. Real map segments are short (longest on the 6 map dumps:
+# ~266 m). Above this span the bag is not built and callers use the full scan.
+_GRID_MAX_SPAN_M = 10000.0
+# Same keying as _GRID_CACHE: the roads list identity and len(roads).
+_GRID_BAG_UNSAFE = _RoadsLRU()
+
+
+def _grid_for_bag(
+    roads: list[RoadPoly],
+) -> dict[tuple[int, int], list[RoadPoly]] | None:
+    """The road grid, or None when building it could be unbounded (full scan)."""
+    if _GRID_BAG_UNSAFE.get(roads) is not None:
+        return None
+    cached = _GRID_CACHE.get(roads)
+    if cached is not None:
+        return cached
+    for road in roads:
+        pts = road.xy
+        for px, py in pts:
+            if not (math.isfinite(px) and math.isfinite(py)):
+                _GRID_BAG_UNSAFE.put(roads, True)
+                return None
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            span = math.hypot(x1 - x0, y1 - y0)
+            if not math.isfinite(span) or span > _GRID_MAX_SPAN_M:
+                _GRID_BAG_UNSAFE.put(roads, True)
+                return None
+    return _road_grid(roads)
 
 
 def _cell_roads(

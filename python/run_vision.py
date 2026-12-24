@@ -798,10 +798,13 @@ def main(clock=None) -> None:
 
         print(STARTUP_WARNING, flush=True)
     route_graph = load_route_graph(getattr(args, "route_graph", None), getattr(args, "route_level", None))
-    from python.train.model_size import plan_from_namespace
+    from python.train.model_size import PresetBudgetError, plan_from_namespace
 
     try:
         size_plan = plan_from_namespace(args, detect=None)
+    except PresetBudgetError as exc:
+        print(f"[GVD] model-size: {exc}", flush=True)
+        raise SystemExit(2)
     except Exception as exc:
         print(f"[GVD] model-size: {exc}; staying on small", flush=True)
         size_plan = None
@@ -813,7 +816,7 @@ def main(clock=None) -> None:
             for warning in size_plan.warnings:
                 print(f"[GVD] model-size warning: {warning}", flush=True)
         else:
-            print("[GVD] model-size small (default; today's net)", flush=True)
+            print("[GVD] model-size small (default)", flush=True)
         if str(getattr(args, "model_size", "small")) == "auto":
             from python.train.model_size import apply_runtime_knobs, detect_gpu
 
@@ -853,7 +856,7 @@ def main(clock=None) -> None:
         from python.train.scene_ckpt_runtime import SceneCkptRuntime
 
         try:
-            pinned = None if size_plan is None else size_plan.preset
+            pinned = "small" if size_plan is None else size_plan.preset
             scene_ckpt = SceneCkptRuntime(args.scene_ckpt, requested_preset=pinned)
             if str(getattr(args, "model_size", "small")) == "auto" and size_plan is not None:
                 from python.train.model_size import prepare_backend

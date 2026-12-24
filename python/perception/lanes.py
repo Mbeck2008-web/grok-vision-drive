@@ -409,6 +409,62 @@ def camera_pose(cid: str) -> CameraPose | None:
     return camera_poses().get(cid)
 
 
+# Per (pose, width, height) camera basis for project_pose_pixel. The pose is a
+# frozen dataclass, so its value is the key; a pose that is not hashable is
+# computed without caching. Bounded: cleared when it reaches 256 entries.
+_POSE_BASIS: dict[tuple[Any, Any, Any], tuple[float, ...] | None] = {}
+_POSE_BASIS_MAX = 256
+_BASIS_MISS: Any = object()
+
+
+def _pose_basis(
+    pose: CameraPose,
+    width: int | None,
+    height: int | None,
+) -> tuple[float, ...] | None:
+    """Image-size and orientation terms of project_pose_pixel; None when it returns None.
+
+    Same expressions, in the same order, as the original per-call code.
+    """
+    from python.sensors.cameras import yaw_pitch_to_dir_up
+
+    try:
+        key = (pose, width, height)
+        cached = _POSE_BASIS.get(key, _BASIS_MISS)
+    except TypeError:
+        key = None
+        cached = _BASIS_MISS
+    if cached is not _BASIS_MISS:
+        return cached
+    w = float(width or pose.width)
+    h = float(height or pose.height)
+    basis: tuple[float, ...] | None = None
+    if not (w < 2.0 or h < 2.0 or pose.z <= 0.05):
+        fov_v = math.radians(float(pose.fov_v_deg))
+        if not (fov_v <= 1e-3 or fov_v >= math.pi - 1e-3):
+            fov_h = 2.0 * math.atan(math.tan(fov_v * 0.5) * (w / h))
+            forward, up = yaw_pitch_to_dir_up(pose.yaw_deg, pose.pitch_deg)
+            fx, fy, fz = forward
+            ux, uy, uz = up
+            basis = (
+                (w - 1.0) * 0.5,
+                (h - 1.0) * 0.5,
+                w * 0.5,
+                h * 0.5,
+                math.tan(fov_h * 0.5),
+                math.tan(fov_v * 0.5),
+                fx, fy, fz, ux, uy, uz,
+                fy * uz - fz * uy,
+                fz * ux - fx * uz,
+                fx * uy - fy * ux,
+            )
+    if key is not None:
+        if len(_POSE_BASIS) >= _POSE_BASIS_MAX:
+            _POSE_BASIS.clear()
+        _POSE_BASIS[key] = basis
+    return basis
+
+
 def project_pose_pixel(
     pose: CameraPose,
     u: float,
@@ -425,32 +481,21 @@ def project_pose_pixel(
     This is not the forward-camera map: y is not forced to at least 2 m
     and x is not forced into ±3 m.
     """
-    from python.sensors.cameras import yaw_pitch_to_dir_up
-
-    w = float(width or pose.width)
-    h = float(height or pose.height)
-    if w < 2.0 or h < 2.0 or pose.z <= 0.05:
+    basis = _pose_basis(pose, width, height)
+    if basis is None:
         return None
-    fov_v = math.radians(float(pose.fov_v_deg))
-    if fov_v <= 1e-3 or fov_v >= math.pi - 1e-3:
-        return None
-    fov_h = 2.0 * math.atan(math.tan(fov_v * 0.5) * (w / h))
-    nx = (float(u) - (w - 1.0) * 0.5) / (w * 0.5)
-    ny = (float(v) - (h - 1.0) * 0.5) / (h * 0.5)
-    rx = nx * math.tan(fov_h * 0.5)
-    ry = ny * math.tan(fov_v * 0.5)
+    (
+        wc, hc, w_half, h_half, tan_h, tan_v,
+        fx, fy, fz, ux, uy, uz, r0, r1, r2,
+    ) = basis
+    nx = (float(u) - wc) / w_half
+    ny = (float(v) - hc) / h_half
+    rx = nx * tan_h
+    ry = ny * tan_v
     rz = 1.0
-    forward, up = yaw_pitch_to_dir_up(pose.yaw_deg, pose.pitch_deg)
-    fx, fy, fz = forward
-    ux, uy, uz = up
-    right = (
-        fy * uz - fz * uy,
-        fz * ux - fx * uz,
-        fx * uy - fy * ux,
-    )
-    vx = rz * fx + rx * right[0] - ry * ux
-    vy = rz * fy + rx * right[1] - ry * uy
-    vz = rz * fz + rx * right[2] - ry * uz
+    vx = rz * fx + rx * r0 - ry * ux
+    vy = rz * fy + rx * r1 - ry * uy
+    vz = rz * fz + rx * r2 - ry * uz
     if vz >= -1e-5:
         return None
     travel = -float(pose.z) / vz
@@ -641,13 +686,61 @@ def _lane_stripe_mask(bgr: np.ndarray) -> np.ndarray:
     val = hsv[:, :, 2]
     yellow = cv2.inRange(hsv, (8, 28, 80), (42, 255, 255))
     white = cv2.inRange(hsv, (0, 0, 185), (180, 18, 255))
+    out = np.zeros(yellow.shape, dtype=np.uint8)
+    # The stripe test reads the medians only where yellow or white is set, and a
+    # pixel the colour cuts reject stays 0 whatever its median is. A 15x15 median
+    # at (r, c) reads rows r-7..r+7 and cols c-7..c+7 (replicated past the image
+    # edge), so the medians of the candidate box computed on that box grown by 7,
+    # clipped to the image, are the full-image medians there. No candidate at all
+    # means an all-zero mask, and the medians are not needed. Only uint8 HSV with
+    # pixels takes this path: anything else (float32 HSV, an empty image) goes
+    # through the original full-image calls so it fails exactly as before.
+    if (
+        hsv.dtype == np.uint8
+        and yellow.dtype == np.uint8
+        and sat.ndim == 2
+        and sat.shape[0] > 0
+        and sat.shape[1] > 0
+    ):
+        cand = cv2.bitwise_or(yellow, white)
+        rows = cand.any(axis=1)
+        if not rows.any():
+            return out
+        cols = cand.any(axis=0)
+        h, w = sat.shape
+        ri = rows.view(np.uint8)
+        ci = cols.view(np.uint8)
+        top = int(ri.argmax())
+        bot = h - int(ri[::-1].argmax())
+        left = int(ci.argmax())
+        right = w - int(ci[::-1].argmax())
+        y0 = top - _STRIPE_MEDIAN_R if top > _STRIPE_MEDIAN_R else 0
+        x0 = left - _STRIPE_MEDIAN_R if left > _STRIPE_MEDIAN_R else 0
+        y1 = bot + _STRIPE_MEDIAN_R if bot + _STRIPE_MEDIAN_R < h else h
+        x1 = right + _STRIPE_MEDIAN_R if right + _STRIPE_MEDIAN_R < w else w
+        if not (y0 == 0 and x0 == 0 and y1 == h and x1 == w):
+            sat_med = cv2.medianBlur(np.ascontiguousarray(sat[y0:y1, x0:x1]), 15)
+            val_med = cv2.medianBlur(np.ascontiguousarray(val[y0:y1, x0:x1]), 15)
+            box = (slice(top, bot), slice(left, right))
+            mbox = (slice(top - y0, bot - y0), slice(left - x0, right - x0))
+            yel = (yellow[box] > 0) & (
+                sat[box].astype(np.int16) - sat_med[mbox].astype(np.int16) >= 12
+            )
+            wht = (white[box] > 0) & (
+                val[box].astype(np.int16) - val_med[mbox].astype(np.int16) >= 18
+            )
+            out[box][yel | wht] = 255
+            return out
     sat_med = cv2.medianBlur(sat, 15)
     val_med = cv2.medianBlur(val, 15)
     yel = (yellow > 0) & (sat.astype(np.int16) - sat_med.astype(np.int16) >= 12)
     wht = (white > 0) & (val.astype(np.int16) - val_med.astype(np.int16) >= 18)
-    out = np.zeros(yellow.shape, dtype=np.uint8)
     out[yel | wht] = 255
     return out
+
+
+# Half of the 15 px median window in the stripe mask.
+_STRIPE_MEDIAN_R = 7
 
 
 def _sector_roi(height: int, width: int) -> np.ndarray:
@@ -673,6 +766,10 @@ def _sector_roi(height: int, width: int) -> np.ndarray:
     return mask
 
 
+# np.linspace(0.0, 1.0, 24) as plain floats, computed once.
+_TRIM_T: tuple[float, ...] = tuple(float(t) for t in np.linspace(0.0, 1.0, 24))
+
+
 def _trim_to_interior(
     x1: float,
     y1: float,
@@ -684,22 +781,35 @@ def _trim_to_interior(
 
     The kept piece is the measured interior. It is not moved onto the limit.
     """
-    def inside(x: float) -> bool:
-        u = float(x) / float(width)
-        return 0.05 < u < 0.95
-
-    if inside(x1) and inside(x2):
-        return float(x1), float(y1), float(x2), float(y2)
-    kept: list[tuple[float, float]] = []
-    for t in np.linspace(0.0, 1.0, 24):
-        x = float(x1) + (float(x2) - float(x1)) * float(t)
-        y = float(y1) + (float(y2) - float(y1)) * float(t)
-        if inside(x):
-            kept.append((x, y))
-    if len(kept) < 2:
+    # Same samples as np.linspace(0.0, 1.0, 24) (_TRIM_T), same order and the
+    # same float arithmetic. Only the first and last kept sample are used, so
+    # they are tracked directly instead of building the list, and y is only
+    # computed for kept samples. y1/y2 are converted once, at the same point of
+    # the evaluation order as origin/main (after x1, width and x2), so a
+    # non-numeric y raises the same exception even when no sample is kept.
+    fx1 = float(x1)
+    w = float(width)
+    in1 = 0.05 < fx1 / w < 0.95
+    fx2 = float(x2)
+    in2 = 0.05 < fx2 / w < 0.95
+    if in1 and in2:
+        return fx1, float(y1), fx2, float(y2)
+    fy1 = float(y1)
+    dy = float(y2) - fy1
+    dx = fx2 - fx1
+    first: tuple[float, float] | None = None
+    last: tuple[float, float] | None = None
+    for t in _TRIM_T:
+        x = fx1 + dx * t
+        if 0.05 < x / w < 0.95:
+            pt = (x, fy1 + dy * t)
+            if first is None:
+                first = pt
+            last = pt
+    if first is None or last is first:
         return None
-    ax, ay = kept[0]
-    bx, by = kept[-1]
+    ax, ay = first
+    bx, by = last
     if abs(ax - bx) + abs(ay - by) < 4.0:
         return None
     return ax, ay, bx, by

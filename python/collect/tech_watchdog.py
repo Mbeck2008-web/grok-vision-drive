@@ -55,8 +55,10 @@ def clip_tech_fail_reason(clip: Path | str) -> str | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
+    if not isinstance(data, dict):
+        return None
     reason = data.get("stop_reason")
-    if reason in TECH_FAIL_REASONS:
+    if isinstance(reason, str) and reason in TECH_FAIL_REASONS:
         return str(reason)
     return None
 
@@ -229,7 +231,15 @@ def wait_port_closed(
     log: LogFn = print,
 ) -> bool:
     """True when the research port is no longer LISTENING."""
-    deadline = time.monotonic() + float(timeout_s)
+    try:
+        timeout = float(timeout_s)
+    except OverflowError:
+        timeout = float("inf") if timeout_s > 0 else float("-inf")
+    if timeout != timeout:
+        # A NaN timeout can never expire (NaN comparisons are False): fail closed, not cleared.
+        log("collect tech relaunch: port-clear timeout is NaN; treating the research port as still LISTENING")
+        return False
+    deadline = time.monotonic() + timeout
     while True:
         try:
             up = bool(listening_fn())
@@ -238,8 +248,8 @@ def wait_port_closed(
             up = True
         if not up:
             return True
-        if time.monotonic() >= deadline:
-            log(f"collect tech relaunch: research port still LISTENING after {timeout_s:g}s")
+        if timeout == float("inf") or time.monotonic() >= deadline:
+            log(f"collect tech relaunch: research port still LISTENING after {timeout:g}s")
             return False
         remaining = deadline - time.monotonic()
         time.sleep(max(0.01, min(float(poll_s), remaining)))
@@ -258,7 +268,11 @@ def wait_tech_hello(
 
     ``hello_fn`` exceptions are logged and retried until ``timeout_s``.
     """
-    deadline = time.monotonic() + float(timeout_s)
+    try:
+        timeout = float(timeout_s)
+    except OverflowError:
+        timeout = float("inf") if timeout_s > 0 else float("-inf")
+    deadline = time.monotonic() + timeout
     while time.monotonic() <= deadline:
         if listening_fn():
             try:
@@ -266,6 +280,8 @@ def wait_tech_hello(
             except Exception as exc:
                 log(f"collect tech relaunch Hello failed: {type(exc).__name__}: {exc}")
                 remaining = deadline - time.monotonic()
+                if timeout == float("inf"):
+                    break  # an infinite wait never expires: give up on the failed Hello (fail closed)
                 if remaining <= 0:
                     break
                 time.sleep(max(0.01, min(float(poll_s), remaining)))
@@ -276,10 +292,10 @@ def wait_tech_hello(
                 log(f"collect tech relaunch Hello close: {type(exc).__name__}: {exc}")
             return True
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
+        if timeout == float("inf") or remaining <= 0:
+            break  # an infinite wait never expires: not ready (fail closed)
         time.sleep(max(0.01, min(float(poll_s), remaining)))
-    log(f"collect tech relaunch: Hello not ready after {timeout_s:g}s")
+    log(f"collect tech relaunch: Hello not ready after {timeout:g}s")
     return False
 
 

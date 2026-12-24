@@ -46,7 +46,20 @@ MAX_REQUEST_BYTES = 8192
 LIVE_HEARTBEAT_S = 5.0
 PRODUCTS = ("drive", "tech")
 SCRIPTS = {"drive": "play_gvd.bat", "tech": "play_gvd_tech.bat"}
-WINDOW_TITLES = ("GVD supervisor", "GVD VISION")
+WINDOW_TITLES = ("gvd supervisor", "gvd vision")
+# The watcher console (start_gvd_launcher.bat) and the transient spawn wrapper
+# (spawn_script `start "GVD supervisor launch"`) also contain "gvd supervisor".
+WINDOW_TITLE_EXCLUDE = ("gvd supervisor launcher", "gvd supervisor launch")
+
+
+def is_supervisor_window_title(title: str) -> bool:
+    """True for the real supervisor console / GVD VISION window, never the launcher."""
+    if not isinstance(title, str):
+        return False
+    low = title.casefold()
+    if any(x in low for x in WINDOW_TITLE_EXCLUDE):
+        return False
+    return any(t in low for t in WINDOW_TITLES)
 
 
 def _say(msg: str) -> None:
@@ -184,7 +197,7 @@ def focus_supervisor_window() -> bool:
             if n > 0:
                 buf = ctypes.create_unicode_buffer(n + 1)
                 user32.GetWindowTextW(hwnd, buf, n + 1)
-                if any(t in buf.value for t in WINDOW_TITLES):
+                if is_supervisor_window_title(buf.value):
                     hits.append(hwnd)
                     return False
             return True
@@ -228,6 +241,11 @@ class Launcher:
         self.handled: dict[Path, set[tuple[int, float]]] = {}
         self.last_spawn: dict[Path, float] = {}
 
+    def _drop(self, path: Path) -> None:
+        """Consume a handled request. --dry-run never removes anything."""
+        if not self.dry_run:
+            _consume(path)
+
     def poll_bus(self, bus: Path, now: float) -> str:
         req_path = bus / REQUEST_NAME
         if not req_path.exists():
@@ -235,23 +253,23 @@ class Launcher:
         req, why = read_request(req_path)
         if req is None:
             if why != "none":
-                _consume(req_path)
+                self._drop(req_path)
                 _say("rejected request: " + why)
                 return "rejected:" + why
             return "none"
         age = now - req["ts"]
         if age > self.max_age_s or -age > self.max_age_s:
-            _consume(req_path)
+            self._drop(req_path)
             _say("rejected request: stale")
             return "rejected:stale"
         key = (req["seq"], req["ts"])
         seen = self.handled.setdefault(bus, set())
         if key in seen:
-            _consume(req_path)
+            self._drop(req_path)
             return "duplicate"
         if supervisor_live(bus, now):
             seen.add(key)
-            _consume(req_path)
+            self._drop(req_path)
             if not self.dry_run:
                 self.focus()
             _say("supervisor already live; not starting another")
@@ -262,7 +280,7 @@ class Launcher:
         script = launch_script(self.repo_root, req["product"])
         if script is None:
             seen.add(key)
-            _consume(req_path)
+            self._drop(req_path)
             _say("no launcher script found in repo root")
             return "no_script"
         if self.dry_run:
@@ -272,7 +290,7 @@ class Launcher:
             return "spawn_failed"
         seen.add(key)
         self.last_spawn[bus] = now
-        _consume(req_path)
+        self._drop(req_path)
         _say("started " + script.name)
         return "launched"
 

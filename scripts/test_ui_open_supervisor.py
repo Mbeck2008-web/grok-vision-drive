@@ -382,6 +382,104 @@ def test_default_bus_dirs_use_paths_helper() -> None:
             os.environ.update(env_backup)
 
 
+def test_window_title_excludes_launcher() -> None:
+    f = sl.is_supervisor_window_title
+    for bad in ("GVD supervisor launcher", "gvd supervisor launcher", "GVD SUPERVISOR LAUNCHER",
+                "GVD supervisor launch", "gvd supervisor launch", "Administrator: GVD supervisor launcher",
+                "GVD Play", "GVD Tech", "", "BeamNG.drive"):
+        assert f(bad) is False, bad
+    for good in ("GVD supervisor", "gvd supervisor", "Administrator: GVD supervisor",
+                 "GVD VISION", "GVD VISION - REALITY VIEW"):
+        assert f(good) is True, good
+    assert f(None) is False  # type: ignore[arg-type]
+    src = LAUNCHER.read_text(encoding="utf-8")
+    assert "is_supervisor_window_title(buf.value)" in src, "focus must use the title helper"
+    bat = (ROOT / "start_gvd_launcher.bat").read_text(encoding="ascii")
+    assert "title GVD supervisor launcher" in bat and f("GVD supervisor launcher") is False
+
+
+def _same(p: Path, before: bytes) -> bool:
+    return p.exists() and p.read_bytes() == before
+
+
+def test_dry_run_never_removes_any_branch() -> None:
+    def check(name, setup, expect):
+        with tempfile.TemporaryDirectory() as td:
+            bus, repo, spy, ln = _mk(Path(td), dry_run=True)
+            p = setup(bus, repo, ln)
+            before = p.read_bytes()
+            res = ln.poll(NOW)[0]
+            assert res == expect or (expect == "rejected" and res.startswith("rejected")), (name, res)
+            assert _same(p, before), (name, "dry-run removed or changed the request")
+            assert spy.calls == [], (name, "dry-run spawned")
+            assert spy.focus_calls == 0, (name, "dry-run focused")
+
+    def valid(bus, repo, ln):
+        return _req(bus)
+
+    def bad_json(bus, repo, ln):
+        p = bus / sl.REQUEST_NAME
+        p.write_text("{not json", encoding="utf-8")
+        return p
+
+    def unknown(bus, repo, ln):
+        return _req(bus, action="rm_rf")
+
+    def oversized(bus, repo, ln):
+        p = bus / sl.REQUEST_NAME
+        p.write_text('{"action":"open_supervisor","seq":1,"ts":%d,"pad":"%s"}' % (NOW, " " * 9000),
+                     encoding="utf-8")
+        return p
+
+    def stale(bus, repo, ln):
+        return _req(bus, ts=NOW - 31)
+
+    def future(bus, repo, ln):
+        return _req(bus, ts=NOW + 31)
+
+    def duplicate(bus, repo, ln):
+        ln.handled[bus] = {(1, NOW)}
+        return _req(bus)
+
+    def already_live(bus, repo, ln):
+        (bus / sl.STATE_NAME).write_text(json.dumps({"heartbeat_mtime": NOW - 1.0}), encoding="utf-8")
+        return _req(bus)
+
+    def no_script(bus, repo, ln):
+        (repo / "play_gvd.bat").unlink()
+        (repo / "play_gvd_tech.bat").unlink()
+        return _req(bus)
+
+    def cooldown(bus, repo, ln):
+        ln.last_spawn[bus] = NOW - 1.0
+        return _req(bus, seq=9)
+
+    check("valid", valid, "dry_run")
+    check("bad_json", bad_json, "rejected")
+    check("unknown_action", unknown, "rejected")
+    check("oversized", oversized, "rejected")
+    check("stale", stale, "rejected:stale")
+    check("future", future, "rejected:stale")
+    check("duplicate", duplicate, "duplicate")
+    check("already_live", already_live, "already_live")
+    check("no_script", no_script, "no_script")
+    check("cooldown", cooldown, "cooldown")
+    # CLI --dry-run on a rejected request also leaves it on disk.
+    with tempfile.TemporaryDirectory() as td:
+        bus, repo, spy, ln = _mk(Path(td))
+        p = bus / sl.REQUEST_NAME
+        p.write_text("{not json", encoding="utf-8")
+        r = _cli(["--bus-dir", str(bus), "--repo-root", str(repo), "--once", "--dry-run"])
+        assert r.returncode == 0, r.stderr
+        assert p.exists() and p.read_text(encoding="utf-8") == "{not json", "CLI dry-run removed bad JSON"
+    # Non-dry-run still consumes (no regression of consume-once).
+    with tempfile.TemporaryDirectory() as td:
+        bus, repo, spy, ln = _mk(Path(td))
+        p = bus / sl.REQUEST_NAME
+        p.write_text("{not json", encoding="utf-8")
+        assert ln.poll(NOW) == ["rejected:bad_json"] and not p.exists()
+
+
 def test_bat_wrapper() -> None:
     bat = ROOT / "start_gvd_launcher.bat"
     text = bat.read_bytes()

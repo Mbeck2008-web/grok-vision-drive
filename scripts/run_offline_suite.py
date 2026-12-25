@@ -43,6 +43,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,8 @@ def _torch_versions() -> dict[str, str | None]:
     scratch = Path(tempfile.mkdtemp(prefix="gvd-suite-"))
     try:
         env = isolated_env(os.environ, scratch)
+        # This child only reads importlib.metadata and prints JSON; it does
+        # not spawn a grandchild, so a plain subprocess.run timeout is enough.
         proc = subprocess.run(
             [sys.executable, "-c", _VERSIONS_CHILD % (tuple(TORCH_PINS),)],
             cwd=str(ROOT),
@@ -197,6 +200,99 @@ def _lua_exe() -> str | None:
     return None
 
 
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """SIGTERM the child's process group, then SIGKILL if it is still up after ~5 s.
+
+    ``start_new_session=True`` puts the child in its own session/group, so
+    ``killpg`` reaches grandchildren. ``subprocess.run(..., timeout=...)``
+    only kills the direct child. If ``os.killpg`` is missing (Windows), fall
+    back to ``proc.kill()``.
+    """
+    if not hasattr(os, "killpg"):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+
+    def _signal(sig: int) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    _signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except KeyboardInterrupt:
+        _signal(signal.SIGKILL)
+        raise
+    _signal(signal.SIGKILL)
+
+
+def _reap(proc: subprocess.Popen) -> None:
+    """Drain pipes and reap *proc* after a kill. Ignore a second Ctrl-C here."""
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.wait(timeout=1)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    except (KeyboardInterrupt, OSError):
+        try:
+            proc.wait(timeout=1)
+        except (subprocess.TimeoutExpired, OSError, KeyboardInterrupt):
+            pass
+
+
+def run_with_timeout(
+    cmd: list[str],
+    *,
+    timeout_s: float,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    **popen_kwargs,
+) -> subprocess.CompletedProcess:
+    """Run *cmd* in a new session; raise ``TimeoutExpired`` after *timeout_s*.
+
+    On timeout or Ctrl-C the whole process group is signalled, so
+    grandchildren cannot outlive the script. Stdout/stderr default to
+    inheritance, matching the previous ``subprocess.run`` call in ``_run``.
+    """
+    popen_kwargs.pop("start_new_session", None)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+        **popen_kwargs,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        _reap(proc)
+        raise
+    except KeyboardInterrupt:
+        _kill_process_group(proc)
+        _reap(proc)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def _run(cmd: list[str], label: str, data_root: Path | None = None) -> tuple[str, int, list[str]]:
     """Run one script isolated. Returns status, exit code, and the checks it skipped."""
     scratch = Path(tempfile.mkdtemp(prefix="gvd-suite-"))
@@ -212,11 +308,11 @@ def _run(cmd: list[str], label: str, data_root: Path | None = None) -> tuple[str
         env["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
         env.setdefault("PYTHONUNBUFFERED", "1")
         try:
-            proc = subprocess.run(
+            proc = run_with_timeout(
                 cmd,
+                timeout_s=timeout_s,
                 cwd=str(ROOT),
                 env=env,
-                timeout=timeout_s,
             )
         except subprocess.TimeoutExpired:
             print(f"FAIL {label}: timed out after {timeout_s}s", flush=True)

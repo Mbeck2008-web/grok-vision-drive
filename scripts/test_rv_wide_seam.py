@@ -707,6 +707,102 @@ def test_sky_mask_identical_with_smooth_seams_on_real_clips():
             assert not (lost & on["bg_fill"]).any(), name
 
 
+
+def test_cli_extended_memory_preserves_default_sky():
+    """Old remembered ground must not take pixels that the default render fills with sky."""
+    import contextlib
+    import io
+    import json
+
+    w, h, start = 160, 120, 20
+    chase = P.make_chase(w, h)
+    dirs = F.chase_ray_dirs(chase)
+    pos = np.asarray(chase.pos, np.float64)
+
+    def ground_patch(v, u):
+        pts = []
+        for row in range(v, v + 5):
+            for col in range(u, u + 5):
+                d = dirs[row, col]
+                assert d[2] < 0
+                pts.append(pos + d * ((0.0 - pos[2]) / d[2]))
+        return np.asarray(pts, np.float64)
+
+    # The left and right columns are open from the top; the middle column has a live object above.
+    old_open = ground_patch(85, 25)
+    old_shaded = ground_patch(85, 78)
+    recent_shaded = ground_patch(100, 130)
+    live_pts = []
+    for col in list(range(70, 91)) + list(range(122, 143)):
+        d = dirs[20, col]
+        live_pts.append(pos + d * 80.0)
+    live_pts = np.asarray(live_pts, np.float64)
+
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="rv_seam_sky_fixture_") as td:
+        clip_dir = TP.build_clip(Path(td))
+        template = json.loads((clip_dir / "state.jsonl").read_text().splitlines()[-1])
+        rows = []
+        for i in range(start + 1):
+            row = json.loads(json.dumps(template))
+            row["i"] = i
+            row["t"] = 100.0 + 0.4 * i
+            row["ego"]["pos"] = [0.0, 0.0, 0.0]
+            row["ego"]["sim_t"] = 10.0 + 0.4 * i
+            rows.append(row)
+        (clip_dir / "state.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+        def gather(clip, i, *a, **k):
+            if i == start:
+                pts = live_pts
+            elif i == start - 13:
+                # Older than the default 12-tick warmup, but younger than 10 seconds.
+                pts = np.concatenate([old_open, old_shaded])
+            elif i == start - 1:
+                pts = recent_shaded
+            else:
+                pts = np.zeros((0, 3), np.float64)
+            n = len(pts)
+            cloud = F.MergedCloud(pts, np.full((n, 3), (170, 130, 80), np.uint8), np.full(n, 0.2),
+                                  np.full(n, 2, np.int32), np.full(n, 2, np.int32), tuple(P.RIG))
+            return cloud, {}
+
+        for mode, extra in (("off", []), ("on", ["--smooth-seams"])):
+            rec = {}
+            real = P.render_tick
+
+            def wrapped(*a, **k):
+                out = real(*a, **k)
+                enh = k.get("enh", a[8] if len(a) > 8 else None)
+                rec.update({name: value.copy() for name, value in enh.last.items()})
+                return out
+
+            args = ["--clip", str(clip_dir), "--out", str(Path(td) / mode), "--start", str(start),
+                    "--frames", "1", "--stills", "0", "--width", str(w), "--height", str(h),
+                    "--no-retex", "--no-shadow", "--surfel-mode", "legacy", *extra]
+            with mock.patch.object(P, "gather", gather), mock.patch.object(P, "render_tick", wrapped), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                P.main(args)
+            results[mode] = rec
+
+    off, on = results["off"], results["on"]
+    lost = off["sky"] & ~on["sky"]
+    print(f"sky fixture: off={int(off['sky'].sum())} on={int(on['sky'].sum())} "
+          f"lost={int(lost.sum())} to_memory={int((lost & on['memory']).sum())} "
+          f"to_bg_fill={int((lost & on['bg_fill']).sum())}")
+    assert off["sky"][85:90, 25:30].any(), "fixture must contain default sky below the horizon"
+    assert np.array_equal(off["sky"], on["sky"]), (
+        f"sky leak: --smooth-seams replaced {int(lost.sum())} default sky pixels "
+        f"({int((lost & on['memory']).sum())} memory, {int((lost & on['bg_fill']).sum())} bg_fill); "
+        f"sky pixels {int(off['sky'].sum())} -> {int(on['sky'].sum())}"
+    )
+    assert off["memory"][98:107, 127:138].any(), "recent memory must remain"
+    assert on["memory"][98:107, 127:138].any(), "recent memory must remain with --smooth-seams"
+    # The old ground below an observed object is not sky, so the extended memory should still fill it.
+    assert not off["memory"][84:91, 77:84].any()
+    assert on["memory"][84:91, 77:84].any(), "extended memory should still fill non-sky ground"
+
+
 def main() -> int:
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
     for t in tests:

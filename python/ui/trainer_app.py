@@ -634,24 +634,35 @@ def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: flo
     chunks: list[bytes] = []
     state: dict[str, Any] = {"eof": False, "error": None, "size": 0}
 
-    def drain_locked() -> None:
-        while not state["eof"] and state["size"] <= MAX_VALIDATE_PIPE_BYTES:
-            data = read_available()
-            if data is None:
-                break
-            if not data:
-                state["eof"] = True
-                break
-            chunks.append(data)
-            state["size"] += len(data)
-
     def reader() -> None:
         interval = 0.002
         try:
             while not stop.is_set():
+                # Read outside the condition lock. If a Windows pipe read blocks, the
+                # collector can still enforce its deadline.
+                batch = []
+                saw_eof = False
+                while not stop.is_set():
+                    data = read_available()
+                    if data is None:
+                        break
+                    if not data:
+                        saw_eof = True
+                        break
+                    batch.append(data)
+                    if sum(len(item) for item in batch) > MAX_VALIDATE_PIPE_BYTES:
+                        break
+                    with cond:
+                        if state["size"] + sum(len(item) for item in batch) > MAX_VALIDATE_PIPE_BYTES:
+                            break
                 with cond:
                     previous = state["size"]
-                    drain_locked()
+                    if not state["eof"]:
+                        for item in batch:
+                            chunks.append(item)
+                            state["size"] += len(item)
+                        if saw_eof:
+                            state["eof"] = True
                     finished = state["eof"] or state["size"] > MAX_VALIDATE_PIPE_BYTES
                     changed = state["size"] != previous
                     if finished or changed:
@@ -674,7 +685,8 @@ def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: flo
         os.close(owned_fd)
         raise
     expected_ok = (VALIDATE_OK_PREFIX + nonce).encode("ascii")
-    info: dict[str, Any] = {"late_ok": False, "ack_sent": False, "ack_error": None, "decided": False}
+    info: dict[str, Any] = {"late_ok": False, "ack_sent": False, "ack_error": None, "decided": False, "ack_writer": None}
+    ack_writer = None
     completed = False
     exited = False
     try:
@@ -690,9 +702,10 @@ def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: flo
                 # Ordering proof: the OK bytes were read before this liveness check, so if
                 # poll() still reports the process alive, the OK was written before it exited.
                 if proc.poll() is None:
-                    info["ack_error"] = _send_validation_ack(ack_fd, nonce)
+                    info["ack_error"], ack_writer = _send_validation_ack(ack_fd, nonce)
                     ack_fd = -1
                     info["ack_sent"] = info["ack_error"] is None
+                    info["ack_writer"] = ack_writer
                 else:
                     info["late_ok"] = True
             if eof or oversized:
@@ -712,7 +725,23 @@ def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: flo
         return pipe, info
     finally:
         stop.set()
+        writer = info.get("ack_writer")
+        if writer is not None and writer.is_alive():
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(getattr(signal, "SIGKILL", signal.SIGTERM))
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            _cancel_blocked_io(writer)
+            writer.join(timeout=2.0)
         thread.join(timeout=1.0)
+        if thread.is_alive() and os.name == "nt":
+            _cancel_blocked_io(thread)
+            thread.join(timeout=1.0)
         if ack_fd >= 0:
             try:
                 os.close(ack_fd)
@@ -735,35 +764,63 @@ def _complete_ok_seen(data: bytes, expected_ok: bytes, eof: bool) -> bool:
     return data.startswith(expected_ok) and len(data) > len(expected_ok) and not data.startswith(expected_ok + b"\r")
 
 
-def _send_validation_ack(ack_fd: int, nonce: str) -> str | None:
-    """Write the ack line to the child's stdin and close it. Returns an error reason or None."""
-    payload = (VALIDATE_ACK_PREFIX + nonce + "\n").encode("ascii")
-    error = None
+def _cancel_blocked_io(thread: threading.Thread) -> None:
+    """Ask Windows to cancel a synchronous pipe read/write blocked in thread."""
+    if os.name != "nt" or thread is None or not thread.is_alive():
+        return
     try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        tid = getattr(thread, "native_id", None)
+        if not tid:
+            return
+        handle = kernel32.OpenThread(0x0001, False, int(tid))  # THREAD_TERMINATE
+        if not handle:
+            return
         try:
-            os.set_blocking(ack_fd, False)
-        except (OSError, AttributeError, ValueError):
-            pass
-        view = memoryview(payload)
-        limit = time.monotonic() + 2.0
-        while view:
-            try:
+            kernel32.CancelSynchronousIo(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+    except (AttributeError, OSError, ValueError):
+        return
+
+
+def _send_validation_ack(ack_fd: int, nonce: str) -> tuple[str | None, threading.Thread | None]:
+    """Write the ack line from a daemon thread and close the pipe.
+
+    Never changes the pipe to non-blocking: Windows anonymous pipes do not support that.
+    A tiny blocking write fits in the pipe buffer. Returns (error reason or None, writer thread).
+    If the join deadline expires, the caller kills the backend so the blocked write fails,
+    then joins the writer.
+    """
+    payload = (VALIDATE_ACK_PREFIX + nonce + "\n").encode("ascii")
+    result: dict[str, Any] = {"error": None}
+
+    def writer() -> None:
+        error = None
+        try:
+            view = memoryview(payload)
+            while view:
                 written = os.write(ack_fd, view)
-            except BlockingIOError:
-                if time.monotonic() >= limit:
-                    error = "backend validation ack write timed out"
+                if written <= 0:
+                    error = "backend validation could not send the ack: write returned no bytes"
                     break
-                time.sleep(0.005)
-                continue
-            view = view[written:]
-    except OSError as exc:
-        error = f"backend validation could not send the ack: {type(exc).__name__}: {exc}"
-    try:
-        os.close(ack_fd)
-    except OSError as exc:
-        if error is None:
-            error = f"backend validation could not close the ack pipe: {type(exc).__name__}: {exc}"
-    return error
+                view = view[written:]
+        except OSError as exc:
+            error = f"backend validation could not send the ack: {type(exc).__name__}: {exc}"
+        try:
+            os.close(ack_fd)
+        except OSError as exc:
+            if error is None:
+                error = f"backend validation could not close the ack pipe: {type(exc).__name__}: {exc}"
+        result["error"] = error
+
+    thread = threading.Thread(target=writer, name="gvd-validate-ack-writer", daemon=True)
+    thread.start()
+    thread.join(2.0)
+    if thread.is_alive():
+        return "backend validation ack write timed out", thread
+    return result["error"], thread
 
 
 def _run_validate_child(command: list[str], *, env: dict, cwd: str, timeout: float,

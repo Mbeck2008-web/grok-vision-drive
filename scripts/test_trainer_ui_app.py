@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -3416,15 +3417,76 @@ class TestAckHandshakeR43(unittest.TestCase):
                 # failed ack write when the old backend already closed its stdin.
                 self.assertTrue(all(r and ("OK" in r or "ack" in r) for r in reasons), reasons)
 
+
+    def _child_pids(self):
+        me = os.getpid()
+        found = set()
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            TH32CS_SNAPPROCESS = 0x00000002
+            class PROCESSENTRY32(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", wintypes.DWORD),
+                    ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                    ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_char * 260),
+                ]
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            snap = k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            if snap == wintypes.HANDLE(-1).value:
+                return found
+            try:
+                entry = PROCESSENTRY32()
+                entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+                ok = k.Process32First(snap, ctypes.byref(entry))
+                while ok:
+                    if entry.th32ParentProcessID == me:
+                        found.add(int(entry.th32ProcessID))
+                    ok = k.Process32Next(snap, ctypes.byref(entry))
+            finally:
+                k.CloseHandle(snap)
+            return found
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % name) as fh:
+                    stat = fh.read()
+            except OSError:
+                continue
+            rest = stat.rsplit(")", 1)[-1].split()
+            if len(rest) > 1 and int(rest[1]) == me and rest[0] != "Z":
+                found.add(int(name))
+        return found
+
+    def _thread_names(self):
+        return sorted(t.name for t in threading.enumerate() if t.is_alive())
+
     def test_backend_ack_wait_times_out_nonzero_when_no_ack_arrives(self):
         import time
         script = self._script(self.COMPLIANT)
         r, w = os.pipe()
         env = dict(os.environ, GVD_VALIDATE_FD=str(w), GVD_VALIDATE_NONCE="c" * 32)
         started = time.monotonic()
+        kw = {}
+        if os.name == "nt":
+            import msvcrt
+            handle = msvcrt.get_osfhandle(w)
+            os.set_handle_inheritable(handle, True)
+            env["GVD_VALIDATE_FD"] = str(handle)
+            kw["close_fds"] = False
+        else:
+            kw["pass_fds"] = (w,)
         proc = subprocess.Popen([sys.executable, str(script)], cwd=str(self.tmp), env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                pass_fds=(w,) if os.name != "nt" else ())
+                                **kw)
         os.close(w)
         try:
             proc.wait(timeout=15)
@@ -3444,15 +3506,28 @@ class TestAckHandshakeR43(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 4.5)
         self.assertLess(elapsed, 12.0)
         self.assertEqual(pipe, b"GVD_VALIDATE_OK " + b"c" * 32 + b"\n")
+        self.assertIsNotNone(proc.returncode)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(any(name.startswith("gvd-validate-") for name in self._thread_names()))
+        self.assertNotIn(proc.pid, self._child_pids())
 
     def test_backend_exits_nonzero_when_ui_closes_stdin_without_ack(self):
         import time
         script = self._script(self.COMPLIANT)
         r, w = os.pipe()
         env = dict(os.environ, GVD_VALIDATE_FD=str(w), GVD_VALIDATE_NONCE="d" * 32)
+        kw = {}
+        if os.name == "nt":
+            import msvcrt
+            handle = msvcrt.get_osfhandle(w)
+            os.set_handle_inheritable(handle, True)
+            env["GVD_VALIDATE_FD"] = str(handle)
+            kw["close_fds"] = False
+        else:
+            kw["pass_fds"] = (w,)
         proc = subprocess.Popen([sys.executable, str(script)], cwd=str(self.tmp), env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                pass_fds=(w,) if os.name != "nt" else ())
+                                **kw)
         os.close(w)
         started = time.monotonic()
         out, err = proc.communicate(timeout=15)
@@ -3460,6 +3535,10 @@ class TestAckHandshakeR43(unittest.TestCase):
         self.assertIn(b"missing or invalid", err)
         self.assertLess(time.monotonic() - started, 4.5)
         os.close(r)
+        self.assertIsNotNone(proc.returncode)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(any(name.startswith("gvd-validate-") for name in self._thread_names()))
+        self.assertNotIn(proc.pid, self._child_pids())
 
     def test_broken_pipe_on_ack_write_is_not_ready(self):
         script = self._script([
@@ -3634,6 +3713,8 @@ class TestAckHandshakeR43(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertFalse(any(t.name == "gvd-validate-pipe-reader" and t.is_alive()
                              for t in threading.enumerate()))
+        self.assertFalse(any(t.name == "gvd-validate-ack-writer" and t.is_alive()
+                             for t in threading.enumerate()))
 
     def _stuck_reader(self, block_in):
         import time
@@ -3783,19 +3864,64 @@ def mock_popen():
     return patched()
 
 
+class _BoundedResult(unittest.TextTestResult):
+    """Fail the process if one test exceeds the per-test bound. Never skip or pass a hang."""
+
+    def startTest(self, test):
+        super().startTest(test)
+        limit = float(os.environ.get("GVD_TEST_BOUND", "90"))
+        self._bound_timer = threading.Timer(limit, self._bound_expired, args=(test,))
+        self._bound_timer.daemon = True
+        self._bound_timer.start()
+
+    def stopTest(self, test):
+        timer = getattr(self, "_bound_timer", None)
+        if timer is not None:
+            timer.cancel()
+        super().stopTest(test)
+
+    def _bound_expired(self, test):
+        sys.stderr.write("\nFAIL: %s exceeded per-test time bound\n" % test.id())
+        sys.stderr.flush()
+        os._exit(1)
+
+
+class TestPerTestBoundR44(unittest.TestCase):
+    def test_hanging_dummy_is_reported_as_fail(self):
+        if os.environ.get("GVD_TEST_HANG_DUMMY") == "1":
+            time.sleep(3600)
+            self.fail("hang dummy returned")
+        env = dict(os.environ, GVD_TEST_HANG_DUMMY="1", GVD_TEST_BOUND="2")
+        cp = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--hang-dummy"],
+            env=env, capture_output=True, timeout=20)
+        out = (cp.stdout + cp.stderr).decode("utf-8", "replace")
+        self.assertNotEqual(cp.returncode, 0, out)
+        self.assertIn("FAIL:", out)
+        self.assertIn("test_hanging_dummy_is_reported_as_fail", out)
+        self.assertNotIn("skipped", out.lower())
+        self.assertNotRegex(out, r"\nOK")
+
+
 def main() -> int:
+    if "--hang-dummy" in sys.argv[1:]:
+        suite = unittest.defaultTestLoader.loadTestsFromName(
+            "test_hanging_dummy_is_reported_as_fail", TestPerTestBoundR44)
+        res = unittest.TextTestRunner(verbosity=2, resultclass=_BoundedResult).run(suite)
+        return 0 if res.wasSuccessful() else 1
     if "--windows-contract" in sys.argv[1:]:
         suite = unittest.TestSuite()
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestWindowsValidationContract))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestRealWindowsValidationHandle))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestAckHandshakeR43))
-        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestPerTestBoundR44))
+        res = unittest.TextTestRunner(verbosity=2, resultclass=_BoundedResult).run(suite)
         if os.name != "nt" or res.skipped or res.testsRun < 5:
             print("Trainer UI Windows contract tests must run without skipping")
             return 1
         return 0 if res.wasSuccessful() else 1
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    res = unittest.TextTestRunner(verbosity=1).run(suite)
+    res = unittest.TextTestRunner(verbosity=1, resultclass=_BoundedResult).run(suite)
     return 0 if res.wasSuccessful() else 1
 
 

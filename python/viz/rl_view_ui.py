@@ -1561,9 +1561,26 @@ async function fetchJson(url) {{
   return await r.json();
 }}
 
+function makeElement(tag, className, text) {{
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  el.textContent = String(text);
+  return el;
+}}
+
+function renderKeyValues(target, rows) {{
+  target.replaceChildren();
+  rows.forEach(([k, v]) => {{
+    const row = makeElement('div', 'kv', '');
+    row.appendChild(makeElement('span', '', k));
+    row.appendChild(makeElement('strong', '', v));
+    target.appendChild(row);
+  }});
+}}
+
 function renderTicks() {{
   const bar = document.getElementById('tickBar');
-  bar.innerHTML = '';
+  bar.replaceChildren();
   const n = Math.max(1, frames.length - 1);
   frames.forEach((f, i) => {{
     if (f.has_mistake) {{
@@ -1585,23 +1602,27 @@ async function showFrame(pos) {{
   document.getElementById('frameImg').src = '/api/frame/' + fr.index + '/image.png?overlay=' + ov;
   const detail = await fetchJson('/api/frame/' + fr.index);
   const bbox = document.getElementById('badgeBox');
+  bbox.replaceChildren();
   if (!detail.badges.length) {{
-    bbox.innerHTML = '<span class="badge" style="background:#4ba54b">NOMINAL / GOOD</span>';
+    const nominal = makeElement('span', 'badge', 'NOMINAL / GOOD');
+    nominal.style.background = '#4ba54b';
+    bbox.appendChild(nominal);
   }} else {{
-    bbox.innerHTML = detail.badges.map(b =>
-      '<div class="badge" style="background:' + b.category_hex + '">' +
-      b.arrow_ascii + ' ' + b.hud_short + ' &middot; ' + b.name +
-      '</div><div class="muted">' + b.description + '</div>'
-    ).join('');
+    detail.badges.forEach(b => {{
+      const badge = makeElement('div', 'badge', b.arrow_ascii + ' ' + b.hud_short + ' \u00b7 ' + b.name);
+      badge.style.background = b.category_hex;
+      bbox.appendChild(badge);
+      bbox.appendChild(makeElement('div', 'muted', b.description));
+    }});
   }}
-  document.getElementById('deltaBox').innerHTML = [
+  renderKeyValues(document.getElementById('deltaBox'), [
     ['Frame', '#' + detail.index + ' (' + detail.frame_id + ')'],
     ['Time / Speed', detail.timestamp_s + 's / ' + detail.speed_mps + ' m/s'],
     ['Max Lat Divergence', detail.max_lat_div_m + ' m'],
     ['Reward Delta', detail.reward_delta === null ? '--' : detail.reward_delta],
     ['DPO Margin', detail.dpo_margin === null ? '--' : detail.dpo_margin],
     ['Note', detail.note || '--'],
-  ].map(([k, v]) => '<div class="kv"><span>' + k + '</span><strong>' + v + '</strong></div>').join('');
+  ]);
 }}
 
 async function reloadFrames() {{
@@ -1619,9 +1640,10 @@ async function init() {{
   const s = await fetchJson('/api/summary');
   document.getElementById('runStats').textContent =
     s.total_frames + ' frames | ' + s.mistake_frames + ' mistakes';
-  document.getElementById('summaryBox').innerHTML =
-    '<div class="kv"><span>Run ID</span><strong>' + s.run_id + '</strong></div>' +
-    '<div class="kv"><span>Mistake Frames</span><strong>' + s.mistake_frames + ' / ' + s.total_frames + '</strong></div>';
+  renderKeyValues(document.getElementById('summaryBox'), [
+    ['Run ID', s.run_id],
+    ['Mistake Frames', s.mistake_frames + ' / ' + s.total_frames],
+  ]);
   await reloadFrames();
 }}
 

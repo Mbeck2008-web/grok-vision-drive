@@ -479,10 +479,12 @@ def default_launcher(argv: list[str], **kw: Any) -> Any:
 # A backend that implements the contract must:
 #   1. accept --gvd-validate-only,
 #   2. run its full parser and every post-parse argument check,
-#   3. write exactly "GVD_VALIDATE_OK <nonce>" to the fd in GVD_VALIDATE_FD,
-#   4. exit 0 before any side effect (BeamNG, cameras, sockets, GPU, files).
-# The backend is ready only if the pipe carries exactly that line (one trailing
-# newline allowed) AND the exit code is 0. Anything else is 409 backend_missing:
+#   3. write "GVD_VALIDATE_OK <nonce>\n" to the fd in GVD_VALIDATE_FD,
+#   4. read "GVD_VALIDATE_ACK <nonce>" from stdin (bounded wait), then write
+#      "GVD_VALIDATE_ACKED <nonce>\n" to the same fd and exit 0 before any side effect.
+# The UI accepts the OK only if poll() still reports the started process alive right
+# after the OK was read; it then sends the ack. Ready requires OK, a passed alive
+# check, the ack sent, the confirmation line, EOF, and exit code 0. Anything else is 409 backend_missing:
 # nonzero exit, missing/wrong/extra pipe data, OK only on stdout/stderr, timeout,
 # or a backend that does not know the flag (argparse exits 2).
 # A backend runs in-process with the user's rights, so a hostile backend can
@@ -492,6 +494,8 @@ def default_launcher(argv: list[str], **kw: Any) -> Any:
 
 VALIDATE_FLAG = "--gvd-validate-only"
 VALIDATE_OK_PREFIX = "GVD_VALIDATE_OK "
+VALIDATE_ACK_PREFIX = "GVD_VALIDATE_ACK "
+VALIDATE_ACKED_PREFIX = "GVD_VALIDATE_ACKED "
 VALIDATE_FD_ENV = "GVD_VALIDATE_FD"
 VALIDATE_NONCE_ENV = "GVD_VALIDATE_NONCE"
 VALIDATE_TIMEOUT = 20.0
@@ -609,8 +613,15 @@ def _make_pipe_reader(fd: int):
 
 
 def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: float,
-                                      timeout: float) -> tuple[bytes, bytes]:
-    """Read the validation pipe in a thread, recording the arrival time of every chunk."""
+                                      timeout: float, nonce: str, ack_fd: int) -> tuple[bytes, dict]:
+    """Read the validation pipe in a thread and run the OK -> alive check -> ack handshake.
+
+    Returns (pipe_bytes, info). info["late_ok"] is set when a complete valid OK line was
+    read but poll() already reported the started process exited. info["ack_sent"] is set
+    when the process was still alive and the ack was written to its stdin. info["ack_error"]
+    holds a reason if writing or closing the ack failed. Chunks are never classified by an
+    observed-exit flag. Raises TimeoutExpired if EOF or the exit misses the deadline.
+    """
     owned_fd = os.dup(read_fd)
     try:
         read_available = _make_pipe_reader(owned_fd)
@@ -620,11 +631,10 @@ def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: flo
 
     cond = threading.Condition()
     stop = threading.Event()
-    chunks: list[tuple[float, bytes, bool]] = []
-    state: dict[str, Any] = {"eof": False, "exited": False, "error": None, "size": 0}
+    chunks: list[bytes] = []
+    state: dict[str, Any] = {"eof": False, "error": None, "size": 0}
 
     def drain_locked() -> None:
-        # Every byte available when the exit is first observed was already in the pipe.
         while not state["eof"] and state["size"] <= MAX_VALIDATE_PIPE_BYTES:
             data = read_available()
             if data is None:
@@ -632,7 +642,7 @@ def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: flo
             if not data:
                 state["eof"] = True
                 break
-            chunks.append((time.monotonic(), data, bool(state["exited"])))
+            chunks.append(data)
             state["size"] += len(data)
 
     def reader() -> None:
@@ -663,143 +673,179 @@ def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: flo
     except BaseException:
         os.close(owned_fd)
         raise
+    expected_ok = (VALIDATE_OK_PREFIX + nonce).encode("ascii")
+    info: dict[str, Any] = {"late_ok": False, "ack_sent": False, "ack_error": None, "decided": False}
     completed = False
+    exited = False
     try:
         while True:
-            if not state["exited"] and proc.poll() is not None:
-                with cond:
-                    if not state["eof"]:
-                        drain_locked()
-                    state["exited"] = True
             with cond:
                 if state["error"] is not None:
                     raise state["error"]
-                if state["eof"] or state["size"] > MAX_VALIDATE_PIPE_BYTES:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, timeout)
+                data = b"".join(chunks)
+                eof = state["eof"]
+                oversized = state["size"] > MAX_VALIDATE_PIPE_BYTES
+            if not info["decided"] and _complete_ok_seen(data, expected_ok, eof):
+                info["decided"] = True
+                # Ordering proof: the OK bytes were read before this liveness check, so if
+                # poll() still reports the process alive, the OK was written before it exited.
+                if proc.poll() is None:
+                    info["ack_error"] = _send_validation_ack(ack_fd, nonce)
+                    ack_fd = -1
+                    info["ack_sent"] = info["ack_error"] is None
+                else:
+                    info["late_ok"] = True
+            if eof or oversized:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            with cond:
                 cond.wait(min(remaining, 0.02))
-        if not state["exited"]:
+        if not exited:
             remaining = deadline - time.monotonic()
             proc.wait(timeout=max(0.0, remaining))
+            exited = True
         with cond:
-            before = b"".join(data for _, data, late in chunks if not late)
-            after = b"".join(data for _, data, late in chunks if late)
+            pipe = b"".join(chunks)
         completed = True
-        return before, after
+        return pipe, info
     finally:
         stop.set()
         thread.join(timeout=1.0)
+        if ack_fd >= 0:
+            try:
+                os.close(ack_fd)
+            except OSError:
+                pass
         if thread.is_alive() and completed:
             raise subprocess.TimeoutExpired(command, timeout)
 
 
+def _complete_ok_seen(data: bytes, expected_ok: bytes, eof: bool) -> bool:
+    """True once the first pipe line is the exact OK line (terminated, or complete at EOF)."""
+    nl = data.find(b"\n")
+    if nl >= 0:
+        line = data[:nl]
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        return line == expected_ok
+    if eof:
+        return data == expected_ok
+    return data.startswith(expected_ok) and len(data) > len(expected_ok) and not data.startswith(expected_ok + b"\r")
+
+
+def _send_validation_ack(ack_fd: int, nonce: str) -> str | None:
+    """Write the ack line to the child's stdin and close it. Returns an error reason or None."""
+    payload = (VALIDATE_ACK_PREFIX + nonce + "\n").encode("ascii")
+    error = None
+    try:
+        try:
+            os.set_blocking(ack_fd, False)
+        except (OSError, AttributeError, ValueError):
+            pass
+        view = memoryview(payload)
+        limit = time.monotonic() + 2.0
+        while view:
+            try:
+                written = os.write(ack_fd, view)
+            except BlockingIOError:
+                if time.monotonic() >= limit:
+                    error = "backend validation ack write timed out"
+                    break
+                time.sleep(0.005)
+                continue
+            view = view[written:]
+    except OSError as exc:
+        error = f"backend validation could not send the ack: {type(exc).__name__}: {exc}"
+    try:
+        os.close(ack_fd)
+    except OSError as exc:
+        if error is None:
+            error = f"backend validation could not close the ack pipe: {type(exc).__name__}: {exc}"
+    return error
+
+
 def _run_validate_child(command: list[str], *, env: dict, cwd: str, timeout: float,
                         pass_fds: tuple[int, ...], read_fd: int,
-                        release_write_fd) -> tuple[int | None, bytes, bytes, bytes, bytes]:
-    """Run the validation child and split pipe data by when the started process exited.
+                        release_write_fd, nonce: str) -> tuple[int | None, bytes, bytes, bytes, dict]:
+    """Run the validation child with the ack handshake.
 
-    Returns (rc, stdout, stderr, pipe_before_exit, pipe_after_exit). The parent's copy of
-    the write end is closed right after spawn. Pipe bytes are read while the child runs.
-    When the child is first observed to have exited, whatever is readable at that moment
-    counts as written before exit (it was already in the pipe). Bytes that arrive later,
-    before EOF, are pipe_after_exit. Raises TimeoutExpired if the child or EOF misses the
-    deadline.
+    Returns (rc, stdout, stderr, pipe_bytes, info). The child's stdin is a pipe owned by the
+    UI. The parent's copy of the validation write end is closed right after spawn. Raises
+    TimeoutExpired if EOF or the exit misses the deadline.
     """
     deadline = time.monotonic() + float(timeout)
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        windows = _validation_is_windows()
-        spawn: dict[str, Any] = dict(
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-            cwd=cwd,
-            env=env,
-            shell=False,
-            close_fds=True,
-        )
-        if windows:
-            import msvcrt
-            handle = msvcrt.get_osfhandle(pass_fds[0])
-            spawn["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
-            spawn["env"] = dict(env)
-            spawn["env"][VALIDATE_FD_ENV] = str(handle)
+    ack_r, ack_w = os.pipe()
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            windows = _validation_is_windows()
+            spawn: dict[str, Any] = dict(
+                stdin=ack_r,
+                stdout=out,
+                stderr=err,
+                cwd=cwd,
+                env=env,
+                shell=False,
+                close_fds=True,
+            )
             try:
-                os.set_handle_inheritable(handle, True)
-                proc = subprocess.Popen(command, **spawn)
+                if windows:
+                    import msvcrt
+                    handle = msvcrt.get_osfhandle(pass_fds[0])
+                    spawn["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+                    spawn["env"] = dict(env)
+                    spawn["env"][VALIDATE_FD_ENV] = str(handle)
+                    try:
+                        os.set_handle_inheritable(handle, True)
+                        proc = subprocess.Popen(command, **spawn)
+                    finally:
+                        os.set_handle_inheritable(handle, False)
+                else:
+                    spawn["pass_fds"] = pass_fds
+                    proc = subprocess.Popen(command, **spawn)
+            except BaseException:
+                os.close(ack_w)
+                ack_w = -1
+                raise
             finally:
-                os.set_handle_inheritable(handle, False)
-        else:
-            spawn["pass_fds"] = pass_fds
-            proc = subprocess.Popen(command, **spawn)
-        release_write_fd()
-        if not windows:
-            os.set_blocking(read_fd, False)
-        before = b""
-        after = b""
-        exited = False
-        eof = False
-        try:
-            if windows:
-                before, after = _collect_validation_pipe_threaded(proc, command, read_fd, deadline, timeout)
-            else:
-                import select
-                while not eof:
-                    if not exited and proc.poll() is not None:
-                        exited = True
-                        while True:
-                            try:
-                                chunk = os.read(read_fd, 65536)
-                            except BlockingIOError:
-                                break
-                            if not chunk:
-                                eof = True
-                                break
-                            before += chunk
-                            if len(before) > MAX_VALIDATE_PIPE_BYTES:
-                                break
-                        continue
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise subprocess.TimeoutExpired(command, timeout)
-                    ready, _, _ = select.select([read_fd], [], [], min(remaining, 0.02))
-                    if not ready:
-                        continue
-                    try:
-                        chunk = os.read(read_fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        eof = True
-                        break
-                    if exited:
-                        after += chunk
-                    else:
-                        before += chunk
-                    if len(before) + len(after) > MAX_VALIDATE_PIPE_BYTES:
-                        # Oversized pipe data can never be the OK line; stop reading.
-                        break
-                if not exited:
-                    remaining = deadline - time.monotonic()
-                    try:
-                        proc.wait(timeout=max(0.0, remaining))
-                    except subprocess.TimeoutExpired:
-                        raise
-        except BaseException:
-            if proc.poll() is None:
-                proc.send_signal(getattr(signal, "SIGKILL", signal.SIGTERM))
-            proc.wait()
-            raise
-        code = proc.returncode
-        out.seek(0)
-        stdout = out.read(8192)
-        err.seek(0, os.SEEK_END)
-        size = err.tell()
-        err.seek(max(0, size - 8192))
-        stderr = err.read(8192)
-        return code, stdout, stderr, before, after
+                os.close(ack_r)
+                ack_r = -1
+            release_write_fd()
+            try:
+                pipe, info = _collect_validation_pipe_threaded(
+                    proc, command, read_fd, deadline, timeout, nonce, ack_w)
+                ack_w = -1
+            except BaseException:
+                if proc.poll() is None:
+                    proc.send_signal(getattr(signal, "SIGKILL", signal.SIGTERM))
+                proc.wait()
+                raise
+            code = proc.returncode
+            out.seek(0)
+            stdout = out.read(8192)
+            err.seek(0, os.SEEK_END)
+            size = err.tell()
+            err.seek(max(0, size - 8192))
+            stderr = err.read(8192)
+            return code, stdout, stderr, pipe, info
+    finally:
+        for fd in (ack_r, ack_w):
+            if fd is not None and fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
+
+def _validation_pipe_lines(pipe: bytes) -> list[bytes]:
+    """Split pipe data into lines. LF and CRLF terminate a line; a bare CR does not."""
+    if not pipe:
+        return []
+    parts = pipe.split(b"\n")
+    if parts[-1] == b"":
+        parts.pop()
+    return [part[:-1] if part.endswith(b"\r") else part for part in parts]
 
 
 def _unrecognized_arguments(err_text: str) -> list[str] | None:
@@ -874,16 +920,14 @@ def validate_backend_argv(
             if fd is not None:
                 os.close(fd)
 
-        code, stdout, stderr, pipe, late = _run_validate_child(
+        code, stdout, stderr, pipe, info = _run_validate_child(
             command, env=child_env, cwd=directory, timeout=float(timeout), pass_fds=(write_fd,),
-            read_fd=read_fd, release_write_fd=release_write_fd)
+            read_fd=read_fd, release_write_fd=release_write_fd, nonce=nonce)
         after = _script_digest(absolute)
         if after != before:
             return failed("backend script changed during validation")
         expected = (VALIDATE_OK_PREFIX + nonce).encode("ascii")
-        got = pipe[:-1] if pipe.endswith(b"\n") else pipe
-        if got.endswith(b"\r") and pipe.endswith(b"\n"):
-            got = got[:-1]
+        lines = _validation_pipe_lines(pipe)
         err_text = stderr.decode("utf-8", "replace")
         out_text = stdout.decode("utf-8", "replace")
         tail_lines = err_text.strip().splitlines()
@@ -895,17 +939,25 @@ def validate_backend_argv(
             if unknown:
                 return failed(f"backend rejected unknown argument(s) (validation exit {code}){tail}")
             return failed(f"backend validation exited with code {code}{tail}")
-        if not pipe and late:
-            return failed("OK written after backend exit" if late.startswith(VALIDATE_OK_PREFIX.encode("ascii"))
-                          else "validation pipe received data after the started process exited")
+        if info.get("late_ok"):
+            return failed("OK written after backend exit")
+        if info.get("ack_error"):
+            return failed(info["ack_error"])
         if not pipe:
             if VALIDATE_OK_PREFIX in out_text or VALIDATE_OK_PREFIX in err_text:
                 return failed("backend wrote GVD_VALIDATE_OK to stdout/stderr, not to the validation pipe")
             return failed(f"backend exited 0 without writing GVD_VALIDATE_OK to the validation pipe{tail}")
-        if len(pipe) > MAX_VALIDATE_PIPE_BYTES or not hmac.compare_digest(got, expected):
+        if len(pipe) > MAX_VALIDATE_PIPE_BYTES or not lines or not hmac.compare_digest(lines[0], expected):
+            if lines and lines[0].startswith(expected[:len(VALIDATE_OK_PREFIX)]) and info.get("late_ok"):
+                return failed("OK written after backend exit")
             return failed("backend validation pipe did not carry GVD_VALIDATE_OK with the expected nonce")
-        if late:
-            return failed("validation pipe received data after the started process exited")
+        if not info.get("ack_sent"):
+            return failed("backend did not confirm ack (old protocol?)")
+        acked = (VALIDATE_ACKED_PREFIX + nonce).encode("ascii")
+        if len(lines) < 2 or not hmac.compare_digest(lines[1], acked):
+            return failed("backend did not confirm ack (old protocol?)")
+        if len(lines) > 2:
+            return failed("backend validation pipe carried extra data after the ack confirmation")
         _SCRIPT_PIN.value = (str(absolute.resolve()), after)
         return True, None
     except subprocess.TimeoutExpired:

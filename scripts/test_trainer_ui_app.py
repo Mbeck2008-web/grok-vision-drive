@@ -27,7 +27,7 @@ if str(ROOT) not in sys.path:
 
 from python.ui import trainer_app as ta  # noqa: E402
 
-CONTRACT_PREFIX = '\n# Compliant-backend prefix for legacy fixtures: strips --gvd-validate-only before the fixture runs.\nimport sys as _gvd_sys\n_GVD_VALIDATE = "--gvd-validate-only" in _gvd_sys.argv[1:]\nif _GVD_VALIDATE:\n    _gvd_sys.argv.remove("--gvd-validate-only")\n'
+CONTRACT_PREFIX = '\n# Compliant-backend prefix for legacy fixtures: strips --gvd-validate-only before the fixture runs.\nimport sys as _gvd_sys\n_GVD_VALIDATE = "--gvd-validate-only" in _gvd_sys.argv[1:]\nif _GVD_VALIDATE:\n    _gvd_sys.argv.remove("--gvd-validate-only")\ndef _gvd_handshake(_fd, _nonce):\n    import sys as _s, threading as _th\n    _box = []\n    def _rd():\n        try:\n            _box.append(_s.stdin.buffer.readline())\n        except Exception:\n            _box.append(b\'\')\n    _t = _th.Thread(target=_rd, daemon=True)\n    _t.start()\n    _t.join(5.0)\n    if _t.is_alive() or not _box or _box[0].strip() != (\'GVD_VALIDATE_ACK \' + _nonce).encode(\'ascii\'):\n        _s.stderr.write(\'GVD_VALIDATE_ACK missing or invalid\\n\')\n        __import__(\'os\')._exit(4)\n    import os as _o\n    _o.write(_fd, (\'GVD_VALIDATE_ACKED \' + _nonce + \'\\n\').encode(\'ascii\'))\n'
 def with_contract(text: str) -> str:
     """Wrap a legacy fixture as a compliant backend, keeping any __future__ import first."""
     lines = text.split("\n")
@@ -44,7 +44,7 @@ def with_contract(text: str) -> str:
     return (head + "\n" if head else "") + CONTRACT_PREFIX + body + "\n" + CONTRACT_SUFFIX
 
 
-CONTRACT_SUFFIX = '\n# Compliant-backend suffix: reached only when the fixture finished without exiting or raising.\n# In validation mode it writes "GVD_VALIDATE_OK <nonce>" to GVD_VALIDATE_FD and exits 0.\nif globals().get("_GVD_VALIDATE"):\n    import os as _gvd_os\n    _gvd_fd = _gvd_os.environ.get("GVD_VALIDATE_FD")\n    _gvd_nonce = _gvd_os.environ.get("GVD_VALIDATE_NONCE")\n    if _gvd_fd is not None and _gvd_nonce is not None:\n        _gvd_os.write(int(_gvd_fd), ("GVD_VALIDATE_OK " + _gvd_nonce).encode("ascii"))\n    raise SystemExit(0)\n'
+CONTRACT_SUFFIX = '\n# Compliant-backend suffix: reached only when the fixture finished without exiting or raising.\n# In validation mode it writes "GVD_VALIDATE_OK <nonce>" to GVD_VALIDATE_FD and exits 0.\nif globals().get("_GVD_VALIDATE"):\n    import os as _gvd_os\n    _gvd_fd = _gvd_os.environ.get("GVD_VALIDATE_FD")\n    _gvd_nonce = _gvd_os.environ.get("GVD_VALIDATE_NONCE")\n    if _gvd_fd is not None and _gvd_nonce is not None:\n        _gvd_os.write(int(_gvd_fd), ("GVD_VALIDATE_OK " + _gvd_nonce + "\\n").encode("ascii"))\n        _gvd_handshake(int(_gvd_fd), _gvd_nonce)\n    raise SystemExit(0)\n'
 
 
 APP_SRC = (ROOT / "python" / "ui" / "trainer_app.py").read_text(encoding="utf-8")
@@ -2230,8 +2230,8 @@ BREAKER_REPROS = {
     'r15_ok_then_nonzero.py': '# r15 (R4 contract): backend parses, then rejects with exit 2 AFTER it has already been asked to validate,\n# printing a guessed OK token to stdout and stderr. expect: 409 (exit code must be 0 AND pipe nonce must match).\nimport argparse, sys\nprint("GVD_VALIDATE_OK 0"); sys.stderr.write("GVD_VALIDATE_OK 0\\n")\nap = argparse.ArgumentParser(); ap.add_argument("--gvd-validate-only", action="store_true"); ap.add_argument("--need", required=True); ap.parse_args()\n',
 }
 
-POSITIVE_CONTRACT = '\nimport argparse, os, sys\n_validate = "--gvd-validate-only" in sys.argv[1:]\nif _validate:\n    sys.argv.remove("--gvd-validate-only")\nap = argparse.ArgumentParser()\nfor _flag in ("--map", "--scenario", "--host", "--port", "--runup-sec"):\n    ap.add_argument(_flag)\nap.add_argument("--continuous-recording", action="store_true")\nap.add_argument("--auto-labeler", action="store_true")\nargs = ap.parse_args()\nif args.runup_sec is not None and float(args.runup_sec) < 15.0:\n    ap.error("runup-sec must be >= 15")\nif _validate:\n    _fd = os.environ.get("GVD_VALIDATE_FD")\n    _nonce = os.environ.get("GVD_VALIDATE_NONCE")\n    if _fd is not None and _nonce is not None:\n        os.write(int(_fd), ("GVD_VALIDATE_OK " + _nonce).encode("ascii"))\n    sys.exit(0)\nopen(os.path.join(os.getcwd(), "positive-main-ran"), "w").write("ran")\n'
-LORA_POSITIVE_CONTRACT = '\nimport argparse, os, sys\n_validate = "--gvd-validate-only" in sys.argv[1:]\nif _validate:\n    sys.argv.remove("--gvd-validate-only")\nap = argparse.ArgumentParser()\nfor _flag in ("--dataset", "--target", "--rank", "--alpha", "--lr", "--epochs",\n              "--batch-size", "--dtype", "--max-vram-gb", "--output-dir"):\n    ap.add_argument(_flag)\nap.parse_args()\nif _validate:\n    os.write(int(os.environ["GVD_VALIDATE_FD"]),\n             ("GVD_VALIDATE_OK " + os.environ["GVD_VALIDATE_NONCE"]).encode("ascii"))\n    sys.exit(0)\n'
+POSITIVE_CONTRACT = '\nimport argparse, os, sys\ndef _gvd_handshake(_fd, _nonce):\n    import sys as _s, threading as _th\n    _box = []\n    def _rd():\n        try:\n            _box.append(_s.stdin.buffer.readline())\n        except Exception:\n            _box.append(b\'\')\n    _t = _th.Thread(target=_rd, daemon=True)\n    _t.start()\n    _t.join(5.0)\n    if _t.is_alive() or not _box or _box[0].strip() != (\'GVD_VALIDATE_ACK \' + _nonce).encode(\'ascii\'):\n        _s.stderr.write(\'GVD_VALIDATE_ACK missing or invalid\\n\')\n        __import__(\'os\')._exit(4)\n    import os as _o\n    _o.write(_fd, (\'GVD_VALIDATE_ACKED \' + _nonce + \'\\n\').encode(\'ascii\'))\n_validate = "--gvd-validate-only" in sys.argv[1:]\nif _validate:\n    sys.argv.remove("--gvd-validate-only")\nap = argparse.ArgumentParser()\nfor _flag in ("--map", "--scenario", "--host", "--port", "--runup-sec"):\n    ap.add_argument(_flag)\nap.add_argument("--continuous-recording", action="store_true")\nap.add_argument("--auto-labeler", action="store_true")\nargs = ap.parse_args()\nif args.runup_sec is not None and float(args.runup_sec) < 15.0:\n    ap.error("runup-sec must be >= 15")\nif _validate:\n    _fd = os.environ.get("GVD_VALIDATE_FD")\n    _nonce = os.environ.get("GVD_VALIDATE_NONCE")\n    if _fd is not None and _nonce is not None:\n        os.write(int(_fd), ("GVD_VALIDATE_OK " + _nonce + "\\n").encode("ascii"))\n        _gvd_handshake(int(_fd), _nonce)\n    sys.exit(0)\nopen(os.path.join(os.getcwd(), "positive-main-ran"), "w").write("ran")\n'
+LORA_POSITIVE_CONTRACT = '\nimport argparse, os, sys\ndef _gvd_handshake(_fd, _nonce):\n    import sys as _s, threading as _th\n    _box = []\n    def _rd():\n        try:\n            _box.append(_s.stdin.buffer.readline())\n        except Exception:\n            _box.append(b\'\')\n    _t = _th.Thread(target=_rd, daemon=True)\n    _t.start()\n    _t.join(5.0)\n    if _t.is_alive() or not _box or _box[0].strip() != (\'GVD_VALIDATE_ACK \' + _nonce).encode(\'ascii\'):\n        _s.stderr.write(\'GVD_VALIDATE_ACK missing or invalid\\n\')\n        __import__(\'os\')._exit(4)\n    import os as _o\n    _o.write(_fd, (\'GVD_VALIDATE_ACKED \' + _nonce + \'\\n\').encode(\'ascii\'))\n_validate = "--gvd-validate-only" in sys.argv[1:]\nif _validate:\n    sys.argv.remove("--gvd-validate-only")\nap = argparse.ArgumentParser()\nfor _flag in ("--dataset", "--target", "--rank", "--alpha", "--lr", "--epochs",\n              "--batch-size", "--dtype", "--max-vram-gb", "--output-dir"):\n    ap.add_argument(_flag)\nap.parse_args()\nif _validate:\n    os.write(int(os.environ["GVD_VALIDATE_FD"]),\n             ("GVD_VALIDATE_OK " + os.environ["GVD_VALIDATE_NONCE"] + "\\n").encode("ascii"))\n    _gvd_handshake(int(os.environ["GVD_VALIDATE_FD"]), os.environ["GVD_VALIDATE_NONCE"])\n    sys.exit(0)\n'
 
 
 class TestContractR4(ServerBase):
@@ -2487,9 +2487,18 @@ class TestContractR4(ServerBase):
 
     def test_timeout_fails_closed(self):
         path = self.put("python/run_vision.py", "import time\ntime.sleep(30)\n")
-        ok, reason = ta.validate_backend_argv(path, [sys.executable, "-m", "python.run_vision"],
-                                              python=sys.executable, env=dict(os.environ),
-                                              cwd=str(self.backend), timeout=1.0)
+        box = {}
+
+        def run():
+            box["result"] = ta.validate_backend_argv(path, [sys.executable, "-m", "python.run_vision"],
+                                                     python=sys.executable, env=dict(os.environ),
+                                                     cwd=str(self.backend), timeout=1.0)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(10.0)
+        self.assertFalse(worker.is_alive(), "validation hung past its timeout")
+        ok, reason = box["result"]
         self.assertFalse(ok)
         self.assertIn("timed out", reason)
 
@@ -2710,13 +2719,15 @@ class TestContractR4(ServerBase):
         self.addCleanup(os.close, extra_w)
         probe = (
             "import os, sys\n"
+            "def _gvd_handshake(_fd, _nonce):\n    import sys as _s, threading as _th\n    _box = []\n    def _rd():\n        try:\n            _box.append(_s.stdin.buffer.readline())\n        except Exception:\n            _box.append(b'')\n    _t = _th.Thread(target=_rd, daemon=True)\n    _t.start()\n    _t.join(5.0)\n    if _t.is_alive() or not _box or _box[0].strip() != ('GVD_VALIDATE_ACK ' + _nonce).encode('ascii'):\n        _s.stderr.write('GVD_VALIDATE_ACK missing or invalid\\n')\n        __import__('os')._exit(4)\n    import os as _o\n    _o.write(_fd, ('GVD_VALIDATE_ACKED ' + _nonce + '\\n').encode('ascii'))\n"
             "fd = int(os.environ['GVD_VALIDATE_FD'])\n"
             "nonce = os.environ['GVD_VALIDATE_NONCE']\n"
             "extra = int(os.environ['R5_EXTRA_FD'])\n"
             "try:\n"
             "    os.fstat(extra)\n"
             "except OSError:\n"
-            "    os.write(fd, ('GVD_VALIDATE_OK ' + nonce).encode())\n"
+            "    os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode())\n"
+            "    _gvd_handshake(fd, nonce)\n"
             "    sys.exit(0)\n"
             "sys.exit(0)\n"
         )
@@ -2743,7 +2754,7 @@ class TestContractR4(ServerBase):
         ])
         self.put("python/run_vision.py", source)
         body = self.assert_blocked_everywhere("rl")
-        self.assertIn("after the started process exited", body["detail"])
+        self.assertIn("expected nonce", body["detail"])
 
 
     def test_spawn_failure_closes_validation_pipe(self):
@@ -2776,6 +2787,7 @@ class TestWindowsValidationContract(unittest.TestCase):
             "if os.name == 'nt':",
             "    import msvcrt",
             "    fd = msvcrt.open_osfhandle(fd, 0)",
+            self.HANDSHAKE,
             *body,
             "",
         ])
@@ -2783,8 +2795,10 @@ class TestWindowsValidationContract(unittest.TestCase):
         p.write_text(source, encoding="ascii")
         return p
 
+    HANDSHAKE = "def _gvd_handshake(_fd, _nonce):\n    import sys as _s, threading as _th\n    _box = []\n    def _rd():\n        try:\n            _box.append(_s.stdin.buffer.readline())\n        except Exception:\n            _box.append(b'')\n    _t = _th.Thread(target=_rd, daemon=True)\n    _t.start()\n    _t.join(5.0)\n    if _t.is_alive() or not _box or _box[0].strip() != ('GVD_VALIDATE_ACK ' + _nonce).encode('ascii'):\n        _s.stderr.write('GVD_VALIDATE_ACK missing or invalid\\n')\n        __import__('os')._exit(4)\n    import os as _o\n    _o.write(_fd, ('GVD_VALIDATE_ACKED ' + _nonce + '\\n').encode('ascii'))\n"
     OK_BODY = [
-        "os.write(fd, ('GVD_VALIDATE_OK ' + os.environ['GVD_VALIDATE_NONCE']).encode('ascii'))",
+        "os.write(fd, ('GVD_VALIDATE_OK ' + os.environ['GVD_VALIDATE_NONCE'] + chr(10)).encode('ascii'))",
+        "_gvd_handshake(fd, os.environ['GVD_VALIDATE_NONCE'])",
         "sys.exit(0)",
     ]
 
@@ -3009,10 +3023,17 @@ class TestWindowsValidationContract(unittest.TestCase):
 
         result, _ = self._with_held_pipe(self.OK_BODY, lambda nonce: b"extra")
         self.assertIs(result[0], False)
-        self.assertIn("after the started process exited", result[1])
+        self.assertIn("extra data after the ack confirmation", result[1])
 
     def test_nt_reader_thread_times_out_if_pipe_stays_open(self):
-        result, _ = self._with_held_pipe(self.OK_BODY, None, timeout=1.0, delay=1.8)
+        box = {}
+        worker = threading.Thread(
+            target=lambda: box.__setitem__("result", self._with_held_pipe(self.OK_BODY, None, timeout=1.0, delay=1.8)),
+            daemon=True)
+        worker.start()
+        worker.join(15.0)
+        self.assertFalse(worker.is_alive(), "validation hung on a pipe without EOF")
+        result, _ = box["result"]
         self.assertIs(result[0], False)
         self.assertIn("timed out", result[1])
 
@@ -3039,7 +3060,9 @@ class TestWindowsValidationContract(unittest.TestCase):
             "    value = os.environ['GVD_VALIDATE_NONCE']",
             "    with open(saved, 'w') as f:",
             "        f.write(value)",
-            "os.write(fd, ('GVD_VALIDATE_OK ' + value).encode('ascii'))",
+            "os.write(fd, ('GVD_VALIDATE_OK ' + value + chr(10)).encode('ascii'))",
+            "if value == os.environ['GVD_VALIDATE_NONCE']:",
+            "    _gvd_handshake(fd, value)",
             "sys.exit(0)",
         ])
         with self._simulate_windows():
@@ -3091,7 +3114,14 @@ class TestWindowsValidationContract(unittest.TestCase):
                     with self._simulate_windows(), \
                          mock.patch.object(os, "pipe", pipe), \
                          mock.patch.object(threading.Thread, "start", start):
-                        result = self._validate(self._script(body), timeout=1.0)
+                        box = {}
+                        script = self._script(body)
+                        worker = threading.Thread(target=lambda: box.__setitem__("result", self._validate(script, timeout=1.0)),
+                                                  daemon=True)
+                        worker.start()
+                        worker.join(15.0)
+                        self.assertFalse(worker.is_alive(), "validation hung on a pipe without EOF")
+                        result = box["result"]
                     elapsed = time.monotonic() - began
                     self.assertIs(result[0], False, result)
                     self.assertIn("timed out", result[1])
@@ -3129,7 +3159,9 @@ class TestRealWindowsValidationHandle(ServerBase):
         ]
         positive = head + [
             "fd = msvcrt.open_osfhandle(handle, 0)",
-            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce).encode('ascii'))",
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode('ascii'))",
+            "def _gvd_handshake(_fd, _nonce):\n    import sys as _s, threading as _th\n    _box = []\n    def _rd():\n        try:\n            _box.append(_s.stdin.buffer.readline())\n        except Exception:\n            _box.append(b'')\n    _t = _th.Thread(target=_rd, daemon=True)\n    _t.start()\n    _t.join(5.0)\n    if _t.is_alive() or not _box or _box[0].strip() != ('GVD_VALIDATE_ACK ' + _nonce).encode('ascii'):\n        _s.stderr.write('GVD_VALIDATE_ACK missing or invalid\\n')\n        __import__('os')._exit(4)\n    import os as _o\n    _o.write(_fd, ('GVD_VALIDATE_ACKED ' + _nonce + '\\n').encode('ascii'))\n",
+            "_gvd_handshake(fd, nonce)",
             "os.close(fd)",
             "sys.exit(0)",
         ]
@@ -3177,6 +3209,559 @@ class TestRealWindowsValidationHandle(ServerBase):
             self.assertTrue(marker.exists(), "descendant did not write the late OK")
 
 
+
+class TestAckHandshakeR43(unittest.TestCase):
+    """R4.3: OK -> alive check -> ack -> confirmation handshake."""
+
+    HANDSHAKE = (
+        "def _gvd_handshake(_fd, _nonce):\n"
+        "    import sys as _s, threading as _th\n"
+        "    _box = []\n"
+        "    def _rd():\n"
+        "        try:\n"
+        "            _box.append(_s.stdin.buffer.readline())\n"
+        "        except Exception:\n"
+        "            _box.append(b'')\n"
+        "    _t = _th.Thread(target=_rd, daemon=True)\n"
+        "    _t.start()\n"
+        "    _t.join(5.0)\n"
+        "    if _t.is_alive() or not _box or _box[0].strip() != ('GVD_VALIDATE_ACK ' + _nonce).encode('ascii'):\n"
+        "        _s.stderr.write('GVD_VALIDATE_ACK missing or invalid\\n')\n"
+        "        __import__('os')._exit(4)\n"
+        "    import os as _o\n"
+        "    _o.write(_fd, ('GVD_VALIDATE_ACKED ' + _nonce + '\\n').encode('ascii'))\n"
+    )
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gvd_r43_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _script(self, body, handshake=True):
+        source = "\n".join([
+            "import os, sys, time",
+            "fd = int(os.environ['GVD_VALIDATE_FD'])",
+            "if os.name == 'nt':",
+            "    import msvcrt",
+            "    fd = msvcrt.open_osfhandle(fd, 0)",
+            "nonce = os.environ['GVD_VALIDATE_NONCE']",
+            self.HANDSHAKE if handshake else "",
+            *body,
+            "",
+        ])
+        p = self.tmp / ("backend_%d.py" % len(list(self.tmp.iterdir())))
+        p.write_text(source, encoding="ascii")
+        return p
+
+    def _validate(self, p, timeout=10):
+        return ta.validate_backend_argv(
+            p, [sys.executable, str(p)], python=sys.executable,
+            env=dict(os.environ), cwd=str(self.tmp), timeout=timeout)
+
+    def _nt(self):
+        return TestWindowsValidationContract._simulate_windows(self)
+
+    def _modes(self):
+        from contextlib import nullcontext
+        return (("posix", nullcontext), ("nt", self._nt))
+
+    COMPLIANT = [
+        "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode('ascii'))",
+        "_gvd_handshake(fd, nonce)",
+        "sys.exit(0)",
+    ]
+
+    def test_compliant_handshake_is_ready_on_posix_and_nt(self):
+        for name, mode in self._modes():
+            with self.subTest(mode=name), mode():
+                self.assertEqual(self._validate(self._script(self.COMPLIANT)), (True, None))
+
+    DESCENDANT = chr(10).join([
+        "import os, sys, time",
+        "fd = int(sys.argv[1])",
+        "if os.name == 'nt':",
+        "    import msvcrt",
+        "    fd = msvcrt.open_osfhandle(fd, 0)",
+        "pp = int(sys.argv[2])",
+        "nonce = sys.argv[3]",
+        "marker = sys.argv[4]",
+        "end = time.monotonic() + 5",
+        "if os.name == 'nt':",
+        "    import ctypes",
+        "    k = ctypes.WinDLL('kernel32', use_last_error=True)",
+        "    h = k.OpenProcess(0x00100000, False, pp)",
+        "    if h:",
+        "        k.WaitForSingleObject(h, 5000)",
+        "else:",
+        "    while time.monotonic() < end:",
+        "        try:",
+        "            state = open('/proc/%d/stat' % pp).read().rsplit(')', 1)[1].split()[0]",
+        "        except (FileNotFoundError, OSError):",
+        "            break",
+        "        if state == 'Z':",
+        "            break",
+        "        time.sleep(0.001)",
+        "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode('ascii'))",
+        "open(marker, 'w').close()",
+    ])
+
+    def _spawn_lines(self, code, args=''):
+        """Lines that start a descendant inheriting the validation write end."""
+        return [
+            "import subprocess",
+            "child_fd = fd",
+            "if os.name == 'nt':",
+            "    import msvcrt",
+            "    child_fd = msvcrt.get_osfhandle(fd)",
+            "    os.set_handle_inheritable(child_fd, True)",
+            "    startup = subprocess.STARTUPINFO(lpAttributeList={'handle_list': [child_fd]})",
+            "    subprocess.Popen([sys.executable, '-c', " + repr(code) + ", str(child_fd)" + args + "],",
+            "                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,",
+            "                     close_fds=True, startupinfo=startup)",
+            "else:",
+            "    os.set_inheritable(fd, True)",
+            "    subprocess.Popen([sys.executable, '-c', " + repr(code) + ", str(fd)" + args + "],",
+            "                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,",
+            "                     close_fds=False)",
+        ]
+
+    def _race_script(self, marker):
+        body = [
+            "import subprocess",
+            "child_fd = fd",
+            "if os.name == 'nt':",
+            "    import msvcrt",
+            "    child_fd = msvcrt.get_osfhandle(fd)",
+            "    os.set_handle_inheritable(child_fd, True)",
+            "    startup = subprocess.STARTUPINFO(lpAttributeList={'handle_list': [child_fd]})",
+            "    subprocess.Popen([sys.executable, '-c', " + repr(self.DESCENDANT) + ", str(child_fd), str(os.getpid()), nonce, " + repr(str(marker)) + "],",
+            "                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,",
+            "                     close_fds=True, startupinfo=startup)",
+            "else:",
+            "    os.set_inheritable(fd, True)",
+            "    subprocess.Popen([sys.executable, '-c', " + repr(self.DESCENDANT) + ", str(fd), str(os.getpid()), nonce, " + repr(str(marker)) + "],",
+            "                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,",
+            "                     close_fds=False)",
+            "os._exit(0)",
+        ]
+        return self._script(body, handshake=False)
+
+    def _race_once(self, mode, deterministic):
+        import time
+        from unittest import mock
+        marker = self.tmp / "race_marker"
+        marker.unlink(missing_ok=True)
+        script = self._race_script(marker)
+
+        def wait_marker():
+            end = time.monotonic() + 3
+            while not marker.exists() and time.monotonic() < end:
+                time.sleep(0.005)
+
+        with mode():
+            if not deterministic:
+                result = self._validate(script, timeout=5)
+            else:
+                original = ta._make_pipe_reader
+
+                def delayed(fd):
+                    wait_marker()
+                    return original(fd)
+
+                with mock.patch.object(ta, "_make_pipe_reader", delayed):
+                    result = self._validate(script, timeout=5)
+        end = time.monotonic() + 3
+        while not marker.exists() and time.monotonic() < end:
+            time.sleep(0.005)
+        return result, marker.exists()
+
+    @unittest.skipUnless(os.name == "nt" or os.path.isdir("/proc"), "requires /proc on POSIX")
+    def test_breaker_zombie_race_deterministic_is_rejected(self):
+        for name, mode in self._modes():
+            with self.subTest(mode=name):
+                result, wrote = self._race_once(mode, True)
+                self.assertTrue(wrote, "descendant did not write")
+                self.assertIs(result[0], False, result)
+                self.assertEqual(result[1], "OK written after backend exit")
+
+    @unittest.skipUnless(os.name == "nt" or os.path.isdir("/proc"), "requires /proc on POSIX")
+    def test_breaker_zombie_race_30_iterations_rejected(self):
+        for name, mode in self._modes():
+            rejected = 0
+            reasons = {}
+            for _ in range(30):
+                result, _wrote = self._race_once(mode, False)
+                if result[0] is False:
+                    rejected += 1
+                reasons[result[1]] = reasons.get(result[1], 0) + 1
+            with self.subTest(mode=name):
+                self.assertEqual(rejected, 30, reasons)
+
+    def test_old_protocol_backend_is_never_ready_30_of_30(self):
+        old = self._script([
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode('ascii'))",
+            "sys.exit(0)",
+        ], handshake=False)
+        for name, mode in self._modes():
+            reasons = {}
+            rejected = 0
+            for _ in range(30):
+                with mode():
+                    result = self._validate(old)
+                reasons[result[1]] = reasons.get(result[1], 0) + 1
+                if result[0] is False:
+                    rejected += 1
+            with self.subTest(mode=name):
+                self.assertEqual(rejected, 30, reasons)
+                # Never ready. The reason is the late OK, the missing confirmation, or a
+                # failed ack write when the old backend already closed its stdin.
+                self.assertTrue(all(r and ("OK" in r or "ack" in r) for r in reasons), reasons)
+
+    def test_backend_ack_wait_times_out_nonzero_when_no_ack_arrives(self):
+        import time
+        script = self._script(self.COMPLIANT)
+        r, w = os.pipe()
+        env = dict(os.environ, GVD_VALIDATE_FD=str(w), GVD_VALIDATE_NONCE="c" * 32)
+        started = time.monotonic()
+        proc = subprocess.Popen([sys.executable, str(script)], cwd=str(self.tmp), env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                pass_fds=(w,) if os.name != "nt" else ())
+        os.close(w)
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            self.fail("backend hung waiting for ack")
+        err = proc.stderr.read()
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.stderr.close()
+        elapsed = time.monotonic() - started
+        pipe = os.read(r, 4096)
+        os.close(r)
+        self.assertEqual(proc.returncode, 4, err)
+        self.assertIn(b"missing or invalid", err)
+        self.assertGreaterEqual(elapsed, 4.5)
+        self.assertLess(elapsed, 12.0)
+        self.assertEqual(pipe, b"GVD_VALIDATE_OK " + b"c" * 32 + b"\n")
+
+    def test_backend_exits_nonzero_when_ui_closes_stdin_without_ack(self):
+        import time
+        script = self._script(self.COMPLIANT)
+        r, w = os.pipe()
+        env = dict(os.environ, GVD_VALIDATE_FD=str(w), GVD_VALIDATE_NONCE="d" * 32)
+        proc = subprocess.Popen([sys.executable, str(script)], cwd=str(self.tmp), env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                pass_fds=(w,) if os.name != "nt" else ())
+        os.close(w)
+        started = time.monotonic()
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 4, err)
+        self.assertIn(b"missing or invalid", err)
+        self.assertLess(time.monotonic() - started, 4.5)
+        os.close(r)
+
+    def test_broken_pipe_on_ack_write_is_not_ready(self):
+        script = self._script([
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode('ascii'))",
+            "os.close(0)",
+            "time.sleep(1.5)",
+            "sys.exit(0)",
+        ], handshake=False)
+        for name, mode in self._modes():
+            with self.subTest(mode=name), mode():
+                result = self._validate(script)
+                self.assertIs(result[0], False, result)
+                self.assertIn("ack", result[1])
+
+    def test_partial_ok_finished_by_descendant_after_exit_names_late_write(self):
+        child = chr(10).join([
+            "import os, sys, time",
+            "fd = int(sys.argv[1])",
+            "if os.name == 'nt':",
+            "    import msvcrt",
+            "    fd = msvcrt.open_osfhandle(fd, 0)",
+            "time.sleep(0.4)",
+            "token = ('GVD_VALIDATE_OK ' + sys.argv[2] + chr(10)).encode('ascii')",
+            "os.write(fd, token[20:])",
+        ])
+        script = self._script([
+            "token = ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode('ascii')",
+            "os.write(fd, token[:20])",
+        ] + self._spawn_lines(child, ", nonce") + [
+            "sys.exit(0)",
+        ], handshake=False)
+        for name, mode in self._modes():
+            with self.subTest(mode=name), mode():
+                result = self._validate(script)
+                self.assertIs(result[0], False, result)
+                self.assertEqual(result[1], "OK written after backend exit")
+
+    def test_crlf_lines_are_accepted_and_cr_only_is_rejected(self):
+        crlf = self._script([
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(13) + chr(10)).encode('ascii'))",
+            "_gvd_handshake(fd, nonce)",
+            "sys.exit(0)",
+        ])
+        # handshake writes LF confirmation; rewrite confirmation with CRLF instead.
+        crlf_both = self._script([
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(13) + chr(10)).encode('ascii'))",
+            "ack = sys.stdin.buffer.readline()",
+            "if ack.strip() != ('GVD_VALIDATE_ACK ' + nonce).encode('ascii'):",
+            "    sys.exit(4)",
+            "os.write(fd, ('GVD_VALIDATE_ACKED ' + nonce + chr(13) + chr(10)).encode('ascii'))",
+            "sys.exit(0)",
+        ], handshake=False)
+        cr_only = self._script([
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(13)).encode('ascii'))",
+            "sys.exit(0)",
+        ], handshake=False)
+        # CR-only terminated OK from a backend that otherwise completes the handshake.
+        cr_only_alive = self._script([
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(13)).encode('ascii'))",
+            "ack = sys.stdin.buffer.readline()",
+            "if ack.strip() != ('GVD_VALIDATE_ACK ' + nonce).encode('ascii'):",
+            "    sys.exit(4)",
+            "os.write(fd, ('GVD_VALIDATE_ACKED ' + nonce + chr(10)).encode('ascii'))",
+            "sys.exit(0)",
+        ], handshake=False)
+        for name, mode in self._modes():
+            with self.subTest(mode=name), mode():
+                self.assertEqual(self._validate(crlf_both), (True, None))
+                result = self._validate(cr_only)
+                self.assertIs(result[0], False, result)
+                box = {}
+                worker = threading.Thread(
+                    target=lambda: box.__setitem__("result", self._validate(cr_only_alive, timeout=8)),
+                    daemon=True)
+                worker.start()
+                worker.join(20.0)
+                self.assertFalse(worker.is_alive(), "validation hung on a CR-only OK")
+                result = box["result"]
+                self.assertIs(result[0], False, result)
+
+    def test_short_timeout_accepts_eof_before_deadline(self):
+        # Collector level: EOF arrives after the delay but before the configured deadline.
+        import time
+        for timeout, delay in ((0.9, 0.3), (0.09, 0.02)):
+            rfd, wfd = os.pipe()
+            os.write(wfd, b"data")
+            timer = threading.Timer(delay, os.close, args=(wfd,))
+            timer.start()
+
+            class Proc:
+                returncode = 0
+                def poll(self):
+                    return 0
+                def wait(self, timeout=None):
+                    return 0
+
+            try:
+                with self.subTest(timeout=timeout):
+                    pipe, info = self._collector(Proc(), rfd, timeout)
+                    self.assertEqual(pipe, b"data")
+            finally:
+                timer.join()
+                os.close(rfd)
+
+    def test_pipe_closed_before_nonzero_exit_reports_exit_code(self):
+        script = self._script([
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode('ascii'))",
+            "_gvd_handshake(fd, nonce)",
+            "os.close(fd)",
+            "time.sleep(0.3)",
+            "sys.exit(3)",
+        ])
+        for name, mode in self._modes():
+            with self.subTest(mode=name), mode():
+                result = self._validate(script)
+                self.assertIs(result[0], False, result)
+                self.assertIn("code 3", result[1])
+
+    def _collector(self, proc, read_fd, timeout, nonce="e" * 32):
+        ack_r, ack_w = os.pipe()
+        os.close(ack_r)
+        try:
+            return ta._collect_validation_pipe_threaded(
+                proc, [], read_fd, __import__("time").monotonic() + timeout, timeout, nonce, ack_w)
+        except BaseException:
+            try:
+                os.close(ack_w)
+            except OSError:
+                pass
+            raise
+
+    def test_reader_error_is_not_ignored(self):
+        from unittest import mock
+        rfd, wfd = os.pipe()
+        self.addCleanup(os.close, rfd)
+        self.addCleanup(os.close, wfd)
+
+        class Proc:
+            returncode = 0
+            def poll(self):
+                return 0
+            def wait(self, timeout=None):
+                return 0
+
+        def make(fd):
+            def read():
+                raise OSError("synthetic reader error")
+            return read
+
+        with mock.patch.object(ta, "_make_pipe_reader", make):
+            with self.assertRaises(OSError) as caught:
+                self._collector(Proc(), rfd, 0.8)
+        self.assertIn("synthetic reader error", str(caught.exception))
+
+    def test_oversized_pipe_stops_reader_while_write_end_stays_open(self):
+        import time
+        rfd, wfd = os.pipe()
+        self.addCleanup(os.close, rfd)
+        self.addCleanup(os.close, wfd)
+        os.write(wfd, b"x" * 5000)
+
+        class Proc:
+            returncode = 0
+            def poll(self):
+                return 0
+            def wait(self, timeout=None):
+                return 0
+
+        started = time.monotonic()
+        pipe, info = self._collector(Proc(), rfd, 3.0)
+        self.assertGreater(len(pipe), ta.MAX_VALIDATE_PIPE_BYTES)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertFalse(any(t.name == "gvd-validate-pipe-reader" and t.is_alive()
+                             for t in threading.enumerate()))
+
+    def _stuck_reader(self, block_in):
+        import time
+        from unittest import mock
+        rfd, wfd = os.pipe()
+        os.write(wfd, b"data")
+        os.close(wfd)
+        release = threading.Event()
+        owned = []
+        original = ta._make_pipe_reader
+        real_close = os.close
+
+        def make(fd):
+            owned.append(fd)
+            inner = original(fd)
+            def read():
+                if block_in == "read" and threading.current_thread().name == "gvd-validate-pipe-reader":
+                    release.wait(4.0)
+                return inner()
+            return read
+
+        def close(fd):
+            if block_in == "close" and owned and fd == owned[0] \
+                    and threading.current_thread().name == "gvd-validate-pipe-reader":
+                release.wait(2.5)
+            return real_close(fd)
+
+        class Proc:
+            returncode = 0
+            def poll(self):
+                return 0
+            def wait(self, timeout=None):
+                return 0
+
+        started = time.monotonic()
+        outcome = None
+        try:
+            with mock.patch.object(ta, "_make_pipe_reader", make), mock.patch.object(os, "close", close):
+                try:
+                    self._collector(Proc(), rfd, 5.0)
+                    outcome = "returned"
+                except subprocess.TimeoutExpired:
+                    outcome = "timeout"
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            for thread in threading.enumerate():
+                if thread.name == "gvd-validate-pipe-reader":
+                    thread.join(5)
+            real_close(rfd)
+        return outcome, elapsed
+
+    def test_reader_stuck_during_cleanup_fails_closed_within_join_deadline(self):
+        outcome, elapsed = self._stuck_reader("close")
+        self.assertEqual(outcome, "timeout")
+        self.assertLess(elapsed, 2.0)
+
+    def test_hung_pipe_validation_returns_within_bounded_time(self):
+        import time
+        script = self._script(self.COMPLIANT)
+        real_pipe = os.pipe
+        held = []
+
+        def pipe():
+            r, w = real_pipe()
+            if not held:
+                held.append(os.dup(w))
+            return r, w
+
+        from unittest import mock
+        box = {}
+
+        def run():
+            box["result"] = self._validate(script, timeout=0.8)
+
+        try:
+            with mock.patch.object(os, "pipe", pipe):
+                worker = threading.Thread(target=run, daemon=True)
+                started = time.monotonic()
+                worker.start()
+                worker.join(8.0)
+            self.assertFalse(worker.is_alive(), "validation hung")
+            self.assertIs(box["result"][0], False)
+            self.assertIn("timed out", box["result"][1])
+            self.assertLess(time.monotonic() - started, 6.0)
+        finally:
+            for fd in held:
+                os.close(fd)
+
+    def _windows_reader(self, error):
+        import ctypes
+        from unittest import mock
+        import types
+        wt = types.SimpleNamespace(DWORD=ctypes.c_uint32, HANDLE=ctypes.c_void_p,
+                                   BOOL=ctypes.c_int, LPVOID=ctypes.c_void_p)
+
+        class Fn:
+            def __call__(self, *a):
+                return 0
+
+        kernel = types.SimpleNamespace(PeekNamedPipe=Fn())
+        ct = types.SimpleNamespace(**{n: getattr(ctypes, n) for n in ("POINTER", "byref")})
+        ct.WinDLL = lambda *a, **kw: kernel
+        ct.get_last_error = lambda: error
+        ct.WinError = lambda e: OSError(e, "windows error")
+        ct.wintypes = wt
+
+        class OsProxy:
+            def __getattr__(self, name):
+                return "nt" if name == "name" else getattr(os, name)
+
+        with mock.patch.dict(sys.modules, {"ctypes": ct, "ctypes.wintypes": wt,
+                                           "msvcrt": types.SimpleNamespace(get_osfhandle=lambda fd: fd + 1000)}), \
+                mock.patch.object(ta, "os", OsProxy()):
+            return ta._make_pipe_reader(0)
+
+    def test_windows_broken_pipe_peek_errors_are_eof(self):
+        for error in (109, 233):
+            with self.subTest(error=error):
+                self.assertEqual(self._windows_reader(error)(), b"")
+
+    def test_windows_other_peek_errors_raise(self):
+        with self.assertRaises(OSError) as caught:
+            self._windows_reader(5)()
+        self.assertIn("windows error", str(caught.exception))
+
+
+
 def mock_popen():
     """Record launch subprocesses while allowing backend validation children."""
     from unittest import mock
@@ -3203,6 +3788,7 @@ def main() -> int:
         suite = unittest.TestSuite()
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestWindowsValidationContract))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestRealWindowsValidationHandle))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestAckHandshakeR43))
         res = unittest.TextTestRunner(verbosity=2).run(suite)
         if os.name != "nt" or res.skipped or res.testsRun < 5:
             print("Trainer UI Windows contract tests must run without skipping")

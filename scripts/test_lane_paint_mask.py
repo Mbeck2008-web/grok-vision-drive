@@ -6,6 +6,7 @@ as paint, and Canny then followed the trapezoid ROI border.
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from unittest import mock
@@ -80,7 +81,29 @@ def test_bright_bare_road_does_not_saturate_mask() -> None:
         assert res.lanes_bev == [] and res.conf == 0.0, (kind, res)
 
 
+MAIN_STRIPES = ROOT / "tests" / "fixtures" / "lane_unrouted" / "main_20ba050_synthetic_stripes.json"
+
+
+def _assert_close(got, want, where: str, tol: float = 1e-9) -> None:
+    if isinstance(want, dict):
+        assert isinstance(got, dict) and set(got) == set(want), (where, got, want)
+        for key in want:
+            _assert_close(got[key], want[key], f"{where}.{key}", tol)
+    elif isinstance(want, list):
+        assert isinstance(got, (list, tuple)) and len(got) == len(want), (where, got, want)
+        for i, (g, w) in enumerate(zip(got, want)):
+            _assert_close(g, w, f"{where}[{i}]", tol)
+    elif isinstance(want, bool) or not isinstance(want, (int, float)):
+        assert got == want, (where, got, want)
+    else:
+        assert got is not None and abs(float(got) - float(want)) <= tol, (where, got, want)
+
+
 def test_stripes_survive_sun_rain_and_shadow() -> None:
+    from python.planning.path_predictor import predict_path
+
+    frozen = json.loads(MAIN_STRIPES.read_text(encoding="utf-8"))
+    assert frozen["main"] == "20ba0505c7619a6efa468d71e9fb94fa842ed4d8"
     for kind in ("sunlit", "rain", "shadow"):
         img, gt = _road(kind, stripes=True)
         mask = lanes.lane_paint_mask(img)
@@ -96,9 +119,24 @@ def test_stripes_survive_sun_rain_and_shadow() -> None:
         # planner cannot build a route from them. Unrouted adaptive lines with
         # conf > 0 drive a centered path at engage. The safe result is main's
         # legacy fit. The mask assertions above still require the stripes.
-        legacy = lanes._fit_forward_lanes(img, lanes._MAIN_FAR_M, 0.40, legacy=True)
-        assert not lanes._has_lane_route(res), (kind, res)
-        assert res.conf == legacy.conf and res.lanes_bev == legacy.lanes_bev, (kind, res, legacy)
+        # Expected output frozen from main 20ba0505, independent of this code.
+        want = frozen["cases"][kind]
+        plan = predict_path(
+            lanes_bev=res.lanes_bev,
+            lane_conf=res.conf,
+            curvature=res.curvature,
+            tracks=[],
+            ego_speed_mps=8.0,
+        )
+        got = {
+            "conf": float(res.conf),
+            "n_lanes": len(res.lanes_bev),
+            "lanes_bev": res.lanes_bev,
+            "curvature": float(res.curvature),
+            "route": bool(plan.drivable and plan.path_ego),
+            "path_ego": plan.path_ego or [],
+        }
+        _assert_close(got, want, kind)
 
 
 def test_broad_shadow_edge_is_not_paint() -> None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-frame lane fit metrics are opt-in; disabled output matches main."""
+"""Per-frame lane fit metrics are opt-in and offline; disabled output matches main."""
 from __future__ import annotations
 
 import json
@@ -49,44 +49,24 @@ def report(module, **kwargs):
     )).encode("utf-8")
 
 
-def drive_rows(module, results, **kwargs):
-    cmd = SimpleNamespace(steer=0.0, throttle=0.0, brake=0.5, reason="plan")
-    with tempfile.TemporaryDirectory() as d:
-        path = Path(d) / "drive.jsonl"
-        log = module.DriveLog(path)
-        try:
-            for i, result in enumerate(results):
-                obs = {"frame_id": i, "lane_x": 0.25, "steer_cmd": 0.0}
-                extra = {k: v(result) if callable(v) else v for k, v in kwargs.items()}
-                module.record_drive_tick(log, cmd, obs, **extra)
-        finally:
-            log.close()
-        return path.read_bytes()
-
-
 def test_flag_off_metrics_keys_match_main() -> None:
     base_ev = load_base("python/debug/lane_vs_hough_eval.py")
-    base_log = load_base("python/debug/drive_log.py")
     want = report(base_ev)
     results = [lanes.lanes_from_view(img) for img in frames()]
-    want_log = drive_rows(base_log, results)
     for value in (None, "0", "", "false"):
         with mock.patch.dict(os.environ):
             os.environ.pop(ENV, None)
             if value is not None:
                 os.environ[ENV] = value
             got = report(ev)
-            got_log = drive_rows(drive_log, results)
             assert list(json.loads(got)) == list(json.loads(want))
             assert got == want, value
-            assert got_log == want_log, value
             state = {"lane_conf": 0.8}
             out = lanes.add_lane_fit_metrics(state, results[0])
             assert list(out) == ["lane_conf"]
             assert json.dumps(out) == json.dumps({"lane_conf": 0.8})
     with mock.patch.dict(os.environ, {ENV: "1"}):
         assert report(ev, include_lane_fit=False) == want
-        assert drive_rows(drive_log, results, lane_fit=None) == want_log
 
 
 def test_flag_on_metrics_report_each_frame() -> None:
@@ -94,10 +74,6 @@ def test_flag_on_metrics_report_each_frame() -> None:
     expected = ["adaptive", "fallback", "none", "none"]
     with mock.patch.dict(os.environ, {ENV: "1"}):
         enabled = json.loads(report(ev))
-        rows = [json.loads(line) for line in drive_rows(
-            drive_log, results, lane_fit=lanes.lane_fit_path
-        ).splitlines()]
-        assert [r["lane_fit"] for r in rows] == expected, rows
         for result, want in zip(results, expected):
             state = lanes.add_lane_fit_metrics({}, sanitize_result(result))
             assert state == {"lane_fit": want}, (state, want)

@@ -2204,9 +2204,6 @@ def main(clock=None) -> None:
                 "source": getattr(pout, "lane_source", "none"),
             }
             st["lane_head"] = dict(getattr(pout, "lane_head", None) or {})
-            if os.environ.get("GVD_LANE_FIT_METRICS", "") == "1":
-                from python.perception.lanes import add_lane_fit_metrics
-                add_lane_fit_metrics(st, getattr(perc, "_last_lanes", None))
             st["ego_source"] = ego_source
             st["cmd_ack_seq"] = int(ego_fb.applied_seq) if ego_fb is not None else -1
             st["lua_applying"] = bool(ego_fb.applying and ego_fb.fresh) if ego_fb is not None else False
@@ -2506,7 +2503,6 @@ def main(clock=None) -> None:
                     include_gt=drive_gt is not None,
                     gt_lane_x=gt_x,
                     gt_origin=gt_origin,
-                    **({"lane_fit": st["lane_fit"]} if "lane_fit" in st else {}),
                 )
 
             if gt_log is not None:

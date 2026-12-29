@@ -3,9 +3,9 @@
 
 Licensing boundary:
 - ``forma-3d`` is an external GPL-3.0-or-later CLI tool invoked out-of-process via ``npx -y forma-3d``.
-- No GPL source code, npm packages, or WASM binaries are vendored into this MIT repository.
+- No GPL source code, npm packages, or WASM binaries are vendored into this repository.
 - Both ``cpp/viz/tools/gvd_ego_car.forma`` and the resulting mesh ``cpp/viz/assets/gvd_ego_car.glb``
-  are original GVD MIT-licensed assets.
+  are original GVD assets under the repository license.
 
 Output contract (matches ``python/viz/rv_ego_model.py`` and ``cpp/viz/src/renderer.cpp``):
 - Uncompressed glTF 2.0 GLB (no Draco), single mesh, uint32 triangle-list indices.
@@ -202,6 +202,133 @@ def write_ego_glb_bytes(
     return bytes(out)
 
 
+def _is_index(x: Any) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _finite_vec(val: Any, n: int, what: str) -> np.ndarray:
+    if not isinstance(val, (list, tuple)) or len(val) != n:
+        raise ValueError(f"node {what} must be a list of {n} numbers")
+    try:
+        arr = np.asarray(val, dtype=np.float64)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"node {what} must be numeric") from e
+    if arr.shape != (n,) or not np.isfinite(arr).all():
+        raise ValueError(f"node {what} must be {n} finite numbers")
+    return arr
+
+
+def _quat_to_mat3(q: np.ndarray) -> np.ndarray:
+    """Rotation matrix for a glTF quaternion (x, y, z, w); normalized first."""
+    nq = float(np.linalg.norm(q))
+    if not np.isfinite(nq) or nq < 1e-12:
+        raise ValueError("node rotation quaternion has zero length")
+    x, y, z, w = (q / nq).tolist()
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _node_local_matrix(node: dict[str, Any]) -> np.ndarray:
+    """Local 4x4 transform of a glTF node: ``matrix`` (column-major) or T @ R @ S."""
+    if "matrix" in node:
+        m = _finite_vec(node["matrix"], 16, "matrix")
+        return m.reshape(4, 4, order="F").copy()
+    t = _finite_vec(node.get("translation", [0.0, 0.0, 0.0]), 3, "translation")
+    q = _finite_vec(node.get("rotation", [0.0, 0.0, 0.0, 1.0]), 4, "rotation")
+    sc = _finite_vec(node.get("scale", [1.0, 1.0, 1.0]), 3, "scale")
+    local = np.eye(4, dtype=np.float64)
+    local[:3, :3] = _quat_to_mat3(q) @ np.diag(sc)
+    local[:3, 3] = t
+    return local
+
+
+def _scene_mesh_instances(gltf: dict[str, Any], meshes: list[Any]) -> list[tuple[int, np.ndarray]]:
+    """Expand the active glTF scene graph into (mesh_index, world_4x4) instances.
+
+    Walks ``scenes[scene].nodes`` depth-first (``children`` hierarchy, world = parent @ local).
+    Without ``scenes`` the roots are the nodes not referenced as children. Only when ``nodes`` is
+    absent or empty does it fall back to one identity instance per mesh (legacy mesh-list GLBs).
+    Cycles and invalid indices raise ValueError.
+    """
+    nodes = gltf.get("nodes")
+    if nodes is not None and not isinstance(nodes, list):
+        raise ValueError("glTF nodes must be a list")
+    if not nodes:
+        return [(i, np.eye(4, dtype=np.float64)) for i in range(len(meshes))]
+
+    def _children(node: dict[str, Any]) -> list[int]:
+        ch = node.get("children", [])
+        if ch is None:
+            return []
+        if not isinstance(ch, list):
+            raise ValueError("node children must be a list")
+        for c in ch:
+            if not _is_index(c) or c < 0 or c >= len(nodes):
+                raise ValueError(f"node child index out of range: {c!r}")
+        return list(ch)
+
+    scenes = gltf.get("scenes")
+    if isinstance(scenes, list) and scenes:
+        si = gltf.get("scene", 0)
+        if not _is_index(si) or si < 0 or si >= len(scenes) or not isinstance(scenes[si], dict):
+            raise ValueError(f"invalid default scene index: {si!r}")
+        roots = scenes[si].get("nodes", []) or []
+        if not isinstance(roots, list):
+            raise ValueError("scene nodes must be a list")
+        for r in roots:
+            if not _is_index(r) or r < 0 or r >= len(nodes):
+                raise ValueError(f"scene root node index out of range: {r!r}")
+    else:
+        referenced: set[int] = set()
+        for nd in nodes:
+            if isinstance(nd, dict):
+                referenced.update(_children(nd))
+        roots = [i for i in range(len(nodes)) if i not in referenced]
+
+    out: list[tuple[int, np.ndarray]] = []
+    on_path: set[int] = set()
+
+    def _visit(i: int, parent: np.ndarray) -> None:
+        if i in on_path:
+            raise ValueError(f"cycle in glTF node hierarchy at node {i}")
+        node = nodes[i]
+        if not isinstance(node, dict):
+            raise ValueError("glTF node must be an object")
+        world = parent @ _node_local_matrix(node)
+        if not np.isfinite(world).all():
+            raise ValueError("non-finite node world transform")
+        if "mesh" in node and node["mesh"] is not None:
+            mi = node["mesh"]
+            if not _is_index(mi) or mi < 0 or mi >= len(meshes):
+                raise ValueError(f"node mesh index out of range: {mi!r}")
+            out.append((mi, world))
+        on_path.add(i)
+        for c in _children(node):
+            _visit(c, world)
+        on_path.discard(i)
+
+    for r in roots:
+        _visit(r, np.eye(4, dtype=np.float64))
+    return out
+
+
+def _transform_normals(n: np.ndarray, lin: np.ndarray) -> np.ndarray:
+    """Apply the inverse-transpose of a 3x3 linear transform to row normals (singular-safe)."""
+    det = float(np.linalg.det(lin))
+    scale = float(np.abs(lin).max()) if lin.size else 0.0
+    if np.isfinite(det) and abs(det) > 1e-12 * max(scale, 1e-300) ** 3:
+        nmat = np.linalg.inv(lin).T
+    else:
+        nmat = np.linalg.pinv(lin).T
+    return n @ nmat.T
+
+
 def convert_forma_glb_bytes(raw_glb: bytes, *, name: str = "gvd_ego_car") -> bytes:
     """Convert a forma-3d Y-up PBR GLB into GVD's ego-frame Z-up vertex-colored GLB."""
     gltf, blob = parse_glb_bytes(raw_glb)
@@ -218,9 +345,12 @@ def convert_forma_glb_bytes(raw_glb: bytes, *, name: str = "gvd_ego_car") -> byt
     faces_l: list[np.ndarray] = []
     base = 0
 
-    for mesh in meshes:
+    for mesh_index, world in _scene_mesh_instances(gltf, meshes):
+        mesh = meshes[mesh_index]
         if not isinstance(mesh, dict):
             raise ValueError("glTF mesh must be an object")
+        lin = world[:3, :3]
+        flip_winding = bool(np.linalg.det(lin) < 0.0)
         for prim in mesh.get("primitives", []):
             if not isinstance(prim, dict):
                 raise ValueError("glTF primitive must be an object")
@@ -232,6 +362,10 @@ def convert_forma_glb_bytes(raw_glb: bytes, *, name: str = "gvd_ego_car") -> byt
             v = _read_accessor(gltf, blob, attrs["POSITION"]).astype(np.float64)
             if v.shape[1] != 3 or not np.isfinite(v).all():
                 raise ValueError("invalid POSITION attribute")
+            # Scene-graph world transform (identity for legacy mesh-list GLBs).
+            v = v @ lin.T + world[:3, 3]
+            if not np.isfinite(v).all():
+                raise ValueError("non-finite transformed POSITION")
             if is_yup:
                 # Proper +90 deg rotation around +X: (x, y_up, z_back) -> (x, -z_back, y_up); det = +1 preserves CCW winding.
                 v = np.column_stack([v[:, 0], -v[:, 2], v[:, 1]])
@@ -239,6 +373,7 @@ def convert_forma_glb_bytes(raw_glb: bytes, *, name: str = "gvd_ego_car") -> byt
                 n = _read_accessor(gltf, blob, attrs["NORMAL"]).astype(np.float64)
                 if n.shape != v.shape or not np.isfinite(n).all():
                     raise ValueError("invalid NORMAL attribute")
+                n = _transform_normals(n, lin)
                 if is_yup:
                     n = np.column_stack([n[:, 0], -n[:, 2], n[:, 1]])
                 nl = np.linalg.norm(n, axis=1, keepdims=True)
@@ -258,10 +393,14 @@ def convert_forma_glb_bytes(raw_glb: bytes, *, name: str = "gvd_ego_car") -> byt
             idx = _read_accessor(gltf, blob, prim["indices"]).reshape(-1).astype(np.int64)
             if idx.size == 0 or idx.size % 3 != 0 or idx.min() < 0 or idx.max() >= len(v):
                 raise ValueError("invalid primitive indices")
+            tri = idx.reshape(-1, 3)
+            if flip_winding:
+                # Negative-determinant transform mirrors the mesh: swap winding so CCW stays outward.
+                tri = tri[:, [0, 2, 1]]
             verts_l.append(v)
             norms_l.append(n)
             cols_l.append(c)
-            faces_l.append((idx.reshape(-1, 3) + base).astype(np.uint32))
+            faces_l.append((tri + base).astype(np.uint32))
             base += len(v)
 
     if not faces_l:

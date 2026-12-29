@@ -727,6 +727,8 @@ def main(argv=None) -> None:
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)
     ego_sel = getattr(a, "ego_mesh", "forma")
+    if isinstance(ego_sel, str) and not ego_sel.strip():
+        ego_sel = "forma"  # blank selector: same safe chain as the default (forma -> default -> wire box)
     if isinstance(ego_sel, str) and ego_sel.strip().lower() == "box":
         mesh = None
     else:

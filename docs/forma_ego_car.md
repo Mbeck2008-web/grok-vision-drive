@@ -1,11 +1,11 @@
 # Original GVD Ego Car Asset (`gvd_ego_car.glb`)
 
-`cpp/viz/assets/gvd_ego_car.glb` is an original, non-branded MIT-licensed 3D ego-car mesh for Reality View, generated offline from `cpp/viz/tools/gvd_ego_car.forma`.
+`cpp/viz/assets/gvd_ego_car.glb` is an original, non-branded 3D ego-car mesh under the repository license for Reality View, generated offline from `cpp/viz/tools/gvd_ego_car.forma`.
 
 ## License Boundary (No GPL Vendoring)
 - `forma-3d` (renamed `sculta-3d`, GPL-3.0-or-later) is invoked **only** as an external offline CLI build tool (`npx -y forma-3d`).
-- No GPL source code, npm packages, or WASM binaries are vendored into this MIT repository.
-- Both the parametric CAD source (`cpp/viz/tools/gvd_ego_car.forma`) and the exported mesh (`cpp/viz/assets/gvd_ego_car.glb`) are original GVD works under the repository's MIT license.
+- No GPL source code, npm packages, or WASM binaries are vendored into this repository.
+- Both the parametric CAD source (`cpp/viz/tools/gvd_ego_car.forma`) and the exported mesh (`cpp/viz/assets/gvd_ego_car.glb`) are original GVD works under the repository license (PolyForm Noncommercial 1.0.0 for code; files in `cpp/viz/assets/` are CC BY 4.0).
 
 ## Regenerating and Validating Offline
 Regenerate the `.glb` asset (requires Node.js / `npx`):

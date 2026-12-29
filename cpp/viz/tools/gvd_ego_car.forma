@@ -1,4 +1,4 @@
-# Original GVD Ego Car — clean, non-branded modern EV fastback sedan (MIT-licensed source).
+# Original GVD Ego Car -- clean, non-branded modern EV fastback sedan (source under the repository license).
 # Built offline with the external forma-3d CLI (no GPL code is vendored into GVD).
 # Coordinate frame in Forma-Pipe: Z-up, +Y forward, +X right, units in meters, wheels on z = 0.
 # Target bounding footprint (before fit_to_ego): ~1.94m wide incl. mirrors, ~4.72m long, ~1.44m tall.

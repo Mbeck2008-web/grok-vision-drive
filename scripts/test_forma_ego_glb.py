@@ -440,6 +440,581 @@ def test_rv_far_preview_ego_mesh_cli() -> None:
         assert a.ego_mesh == val
 
 
+
+# ---------------------------------------------------------------- R2 additions (Skeptic R1 fix list)
+
+
+def _pack_scene_glb(
+    meshes: list[dict],
+    nodes: list[dict] | None,
+    *,
+    scenes: list[dict] | None = None,
+    scene: int | None = 0,
+    forma_yup: bool = True,
+    materials: list[dict] | None = None,
+) -> bytes:
+    """Pack several meshes (each: verts, normals|None, indices, material|None) plus a node graph."""
+    blob = bytearray()
+    views: list[dict] = []
+    accessors: list[dict] = []
+
+    def _add(arr: np.ndarray, ctype: int, typ: str) -> int:
+        if len(blob) % 4:
+            blob.extend(b"\x00" * (4 - len(blob) % 4))
+        views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": int(arr.nbytes)})
+        blob.extend(arr.tobytes())
+        accessors.append({"bufferView": len(views) - 1, "componentType": ctype, "count": int(len(arr)), "type": typ})
+        return len(accessors) - 1
+
+    out_meshes = []
+    for m in meshes:
+        v = np.asarray(m["verts"], dtype=np.float32)
+        idx = np.asarray(m["indices"], dtype=np.uint16).reshape(-1)
+        attrs = {"POSITION": _add(v, 5126, "VEC3")}
+        if m.get("normals") is not None:
+            attrs["NORMAL"] = _add(np.asarray(m["normals"], dtype=np.float32), 5126, "VEC3")
+        prim: dict = {"attributes": attrs, "indices": _add(idx, 5123, "SCALAR"), "mode": 4}
+        if m.get("material") is not None:
+            prim["material"] = m["material"]
+        out_meshes.append({"primitives": [prim]})
+    if len(blob) % 4:
+        blob.extend(b"\x00" * (4 - len(blob) % 4))
+    gltf: dict = {
+        "asset": {"version": "2.0", "extras": {"forma_yup": forma_yup}},
+        "meshes": out_meshes,
+        "accessors": accessors,
+        "bufferViews": views,
+        "buffers": [{"byteLength": len(blob)}],
+    }
+    if nodes is not None:
+        gltf["nodes"] = nodes
+    if scenes is not None:
+        gltf["scenes"] = scenes
+        if scene is not None:
+            gltf["scene"] = scene
+    if materials is not None:
+        gltf["materials"] = materials
+    return _pack_glb(gltf, bytes(blob))
+
+
+def _decode_ego(data: bytes) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    g, b = B.parse_glb_bytes(data)
+    pr = g["meshes"][0]["primitives"][0]
+    v = B._read_accessor(g, b, pr["attributes"]["POSITION"]).astype(np.float64)
+    n = B._read_accessor(g, b, pr["attributes"]["NORMAL"]).astype(np.float64)
+    c = B._read_accessor(g, b, pr["attributes"]["COLOR_0"]).astype(np.float64)
+    f = B._read_accessor(g, b, pr["indices"]).reshape(-1, 3).astype(np.int64)
+    return v, n, c, f
+
+
+_TRI_YUP = np.array([[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+_TRI_N_YUP = np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float32)
+_TRI_IDX = np.array([0, 1, 2], dtype=np.uint16)
+
+
+def _tri_mesh(**kw) -> dict:
+    d = {"verts": _TRI_YUP, "normals": _TRI_N_YUP, "indices": _TRI_IDX}
+    d.update(kw)
+    return d
+
+
+def _lamp_car_meshes() -> tuple[list[dict], list[dict]]:
+    """Forma-style Y-up multi-part car proxy: body + red tail lamps at +Z_gltf, white head lamps at -Z_gltf."""
+    body = {
+        "verts": np.array(
+            [[-0.9, 0.0, -2.2], [0.9, 0.0, -2.2], [0.9, 0.0, 2.2], [-0.9, 0.0, 2.2],
+             [-0.9, 1.4, -2.2], [0.9, 1.4, -2.2], [0.9, 1.4, 2.2], [-0.9, 1.4, 2.2]],
+            dtype=np.float32,
+        ),
+        "indices": np.array([0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6, 0, 4, 5, 0, 5, 1, 3, 2, 6, 3, 6, 7], dtype=np.uint16),
+        "material": 0,
+    }
+    tail = {"verts": np.array([[-0.6, 0.6, 2.25], [0.6, 0.6, 2.25], [0.0, 0.9, 2.25]], np.float32),
+            "normals": np.array([[0, 0, 1]] * 3, np.float32), "indices": _TRI_IDX, "material": 1}
+    head = {"verts": np.array([[-0.6, 0.6, -2.25], [0.0, 0.9, -2.25], [0.6, 0.6, -2.25]], np.float32),
+            "normals": np.array([[0, 0, -1]] * 3, np.float32), "indices": _TRI_IDX, "material": 2}
+    mats = [
+        {"pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.3, 0.6, 1.0]}},
+        {"emissiveFactor": [0.9, 0.02, 0.02]},
+        {"emissiveFactor": [0.9, 0.9, 0.85]},
+    ]
+    return [body, tail, head], mats
+
+
+def _lamp_car_glb(nodes: list[dict] | None, scenes: list[dict] | None) -> bytes:
+    meshes, mats = _lamp_car_meshes()
+    return _pack_scene_glb(meshes, nodes, scenes=scenes, materials=mats)
+
+
+def _expect_value_error(fn, needle: str = "") -> None:
+    try:
+        fn()
+    except ValueError as e:
+        assert needle.lower() in str(e).lower(), f"expected {needle!r} in {e!r}"
+        return
+    raise AssertionError(f"expected ValueError ({needle})")
+
+
+def test_converter_yup_orientation_validated() -> None:
+    """M09: converter output on a Forma-style multi-part Y-up scene must pass validate_ego_glb."""
+    nodes = [{"mesh": 0}, {"mesh": 1}, {"mesh": 2, "translation": [0.0, 0.0, 0.0]}]
+    raw = _lamp_car_glb(nodes, [{"nodes": [0, 1, 2]}])
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "car.glb"
+        out.write_bytes(B.convert_forma_glb_bytes(raw))
+        stats = B.validate_ego_glb(out)
+        assert stats["tail_y_mean"] < -1.5 < 1.5 < stats["head_y_mean"], stats
+        v, _n, c, _f = _decode_ego(out.read_bytes())
+        lamp = c[:, 3] > 0.5
+        red = lamp & (c[:, 0] > 2.0 * c[:, 1])
+        head = lamp & ~red
+        assert red.sum() == 3 and head.sum() == 3
+        assert float(v[red, 1].max()) < 0.0 < float(v[head, 1].min()), "tail lamps at -Y, head lamps at +Y"
+        # Same scene without a node graph (legacy mesh list) must agree.
+        raw_list = _lamp_car_glb(None, None)
+        out2 = Path(td) / "car_list.glb"
+        out2.write_bytes(B.convert_forma_glb_bytes(raw_list))
+        B.validate_ego_glb(out2)
+        # A flipped Y-up sign is a front/rear mirror and must be rejected by validate_ego_glb.
+        v2 = v.copy()
+        v2[:, 1] = -v2[:, 1]
+        flipped = Path(td) / "flipped.glb"
+        flipped.write_bytes(B.write_ego_glb_bytes(v2.astype(np.float32), _n.astype(np.float32), c.astype(np.float32), _f))
+        _expect_value_error(lambda: B.validate_ego_glb(flipped), "lamp orientation")
+
+
+def test_scene_node_instancing() -> None:
+    """Blocker: every scene-graph instance is expanded with its world transform."""
+    ident_nodes = [{"mesh": 0}]
+    base_raw = _pack_scene_glb([_tri_mesh()], ident_nodes, scenes=[{"nodes": [0]}])
+    v0, n0, _c0, f0 = _decode_ego(B.convert_forma_glb_bytes(base_raw))
+    assert len(v0) == 3 and len(f0) == 1
+
+    # translation: 2 instances of one mesh -> 6 verts; the translated copy is shifted by +dx in ego X.
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0}, {"mesh": 0, "translation": [3.0, 0.0, 0.0]}],
+                          scenes=[{"nodes": [0, 1]}])
+    v, _n, _c, f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert len(v) == 6 and len(f) == 2 and sorted(f.reshape(-1).tolist()) == list(range(6))
+    d = np.sort(v[3:, 0]) - np.sort(v[:3, 0])
+    assert np.allclose(d, 3.0, atol=1e-5), d
+
+    # scale: non-uniform scale stretches the instance (x * 2 -> ego X span doubles).
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "scale": [2.0, 1.0, 1.0]}], scenes=[{"nodes": [0]}])
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert abs(float(np.ptp(v[:, 0])) - 2.0) < 1e-5, np.ptp(v[:, 0])
+
+    # rotation: +90 deg about glTF +Y, quaternion (0, sin45, 0, cos45): (x, y, z) -> (z, y, -x).
+    s2 = float(np.sqrt(0.5))
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "rotation": [0.0, s2, 0.0, s2]}], scenes=[{"nodes": [0]}])
+    v, n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    # triangle spans x in [-0.5, 0.5], z = 0 -> after rotation spans z_gltf in [-0.5, 0.5] -> ego Y span 1.
+    assert abs(float(np.ptp(v[:, 1])) - 1.0) < 1e-5 and float(np.ptp(v[:, 0])) < 1e-5, (np.ptp(v),)
+    # normal +Z_gltf -> +X_gltf -> ego +X
+    assert np.allclose(n, [[1.0, 0.0, 0.0]] * 3, atol=1e-5), n
+    # opposite quaternion sign convention check: -90 deg about +Y maps normal +Z_gltf -> -X.
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "rotation": [0.0, -s2, 0.0, s2]}], scenes=[{"nodes": [0]}])
+    _v, n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert np.allclose(n, [[-1.0, 0.0, 0.0]] * 3, atol=1e-5), n
+
+    # matrix (column-major): scale x by 3 plus translation.
+    m = np.diag([3.0, 1.0, 1.0, 1.0])
+    m[0, 3] = 1.0
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "matrix": m.reshape(-1, order="F").tolist()}],
+                          scenes=[{"nodes": [0]}])
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert abs(float(np.ptp(v[:, 0])) - 3.0) < 1e-5
+    # column-major layout: translation lives in elements 12..14. Two instances, one untransformed and one
+    # with a glTF +Z translation via matrix; the offset must land on ego -Y (recentring keeps the offset).
+    mt = np.eye(4)
+    mt[2, 3] = 1.5
+    raw_a = _pack_scene_glb([_tri_mesh()], [{"mesh": 0}, {"mesh": 0, "matrix": mt.reshape(-1, order="F").tolist()}],
+                            scenes=[{"nodes": [0, 1]}])
+    va, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw_a))
+    assert len(va) == 6
+    assert np.allclose(va[3:, 0] - va[:3, 0], 0.0, atol=1e-5) and np.allclose(va[3:, 2] - va[:3, 2], 0.0, atol=1e-5)
+    assert np.allclose(va[3:, 1] - va[:3, 1], -1.5, atol=1e-5), va[3:, 1] - va[:3, 1]
+    # matrix with rotation (90 deg about glTF Y) must rotate, not transpose-rotate: normal +Z -> +X.
+    mr = np.eye(4)
+    mr[:3, :3] = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]
+    raw_r = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "matrix": mr.reshape(-1, order="F").tolist()}],
+                            scenes=[{"nodes": [0]}])
+    _v, nr, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw_r))
+    assert np.allclose(nr, [[1.0, 0.0, 0.0]] * 3, atol=1e-5), nr
+
+    # negative-determinant scale mirrors the instance: winding must be flipped so CCW stays outward,
+    # and normals follow the inverse-transpose; winding must agree with vertex normals.
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "scale": [-1.0, 1.0, 1.0]}], scenes=[{"nodes": [0]}])
+    v, n, _c, f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    assert float(np.einsum("ij,ij->i", fn, n[f].mean(1)).min()) > 0.0, "negative-det instance has flipped winding"
+    assert np.allclose(n, n0, atol=1e-5), n  # mirror in X leaves a +Z_gltf normal unchanged
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "scale": [1.0, 1.0, -1.0]}], scenes=[{"nodes": [0]}])
+    v, n, _c, f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    assert float(np.einsum("ij,ij->i", fn, n[f].mean(1)).min()) > 0.0
+    assert np.allclose(n, -n0, atol=1e-5), n
+
+    # non-uniform scale: normals use inverse-transpose. Plane tilted in glTF x/y, scaled x by 4.
+    tilt = {"verts": np.array([[0, 0, 0], [1, 1, 0], [0, 0, 1]], np.float32),
+            "normals": np.array([[1, -1, 0]] * 3, np.float32) / np.float32(np.sqrt(2.0)), "indices": _TRI_IDX}
+    raw = _pack_scene_glb([tilt], [{"mesh": 0, "scale": [4.0, 1.0, 1.0]}], scenes=[{"nodes": [0]}])
+    v, n, _c, f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])[0]
+    fn /= np.linalg.norm(fn)
+    assert abs(float(fn @ n[0])) > 1.0 - 1e-5, (fn, n[0])
+    assert np.allclose(np.linalg.norm(n, axis=1), 1.0, atol=1e-5)
+
+    # singular scale (zero axis) must not crash or produce NaN normals.
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "scale": [1.0, 0.0, 1.0]}], scenes=[{"nodes": [0]}])
+    _v, n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert np.isfinite(n).all()
+
+    # child hierarchy: world = parent @ local. Parent translated, child translated + rotated.
+    raw = _pack_scene_glb(
+        [_tri_mesh()],
+        [{"translation": [0.0, 0.0, 5.0], "children": [1]},
+         {"mesh": 0, "translation": [2.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]}],
+        scenes=[{"nodes": [0]}],
+    )
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert len(v) == 3
+    # glTF +Z 5 -> ego -Y 5 (recentred), child +X 2 -> ego X. Compare to parent-less reference.
+    ref = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "translation": [2.0, 0.0, 5.0]}], scenes=[{"nodes": [0]}])
+    vr, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(ref))
+    assert np.allclose(v, vr, atol=1e-5)
+    raw = _pack_scene_glb(
+        [_tri_mesh()],
+        [{"rotation": [0.0, s2, 0.0, s2], "children": [1]}, {"mesh": 0, "translation": [1.0, 0.0, 0.0]}],
+        scenes=[{"nodes": [0]}],
+    )
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    # child offset +X rotated +90 about Y -> -Z_gltf -> ego +Y. Reference: translate [0,0,-1].
+    ref = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "translation": [0.0, 0.0, -1.0],
+                                          "rotation": [0.0, s2, 0.0, s2]}], scenes=[{"nodes": [0]}])
+    vr, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(ref))
+    assert np.allclose(v, vr, atol=1e-5), (v, vr)
+    # composition order parent @ local, checked by RELATIVE offset (recentring removes absolute shifts):
+    # anchor instance at the origin + parent(+90 deg Y) with a child translated +1 X.
+    raw = _pack_scene_glb(
+        [_tri_mesh()],
+        [{"mesh": 0}, {"rotation": [0.0, s2, 0.0, s2], "children": [2]}, {"mesh": 0, "translation": [1.0, 0.0, 0.0]}],
+        scenes=[{"nodes": [0, 1]}],
+    )
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert len(v) == 6
+    off = v[3:].mean(0) - v[:3].mean(0)
+    # correct: child +X rotated by parent -> glTF -Z -> ego +Y by 1. reversed order leaves it at ego +X.
+    assert np.allclose(off, [0.0, 1.0, 0.0], atol=1e-5), off
+    # grandparent chain: root scale, child rotation, grandchild mesh with translation.
+    raw = _pack_scene_glb(
+        [_tri_mesh()],
+        [{"scale": [2.0, 1.0, 1.0], "children": [1]},
+         {"rotation": [0.0, s2, 0.0, s2], "children": [2]},
+         {"mesh": 0, "translation": [0.0, 0.0, 1.0]}],
+        scenes=[{"nodes": [0]}],
+    )
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    # grandchild +Z -> child rotation +90Y: +Z maps to +X -> root scale x2 -> +2X ego.
+    ref = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "translation": [2.0, 0.0, 0.0],
+                                          "rotation": [0.0, s2, 0.0, s2]}], scenes=[{"nodes": [0]}])
+    vr, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(ref))
+    assert np.allclose(v, vr, atol=1e-5), (v, vr)
+
+    # scenes absent: roots are nodes not referenced as children.
+    raw = _pack_scene_glb([_tri_mesh()], [{"children": [1]}, {"mesh": 0}, {"mesh": 0, "translation": [4, 0, 0]}],
+                          scenes=None)
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert len(v) == 6
+
+    # nodes absent/empty: legacy mesh-list fallback.
+    raw = _pack_scene_glb([_tri_mesh(), _tri_mesh()], [], scenes=None)
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert len(v) == 6
+
+    # cycle rejection (self-cycle and 2-cycle), bad indices.
+    _expect_value_error(lambda: B.convert_forma_glb_bytes(_pack_scene_glb(
+        [_tri_mesh()], [{"mesh": 0, "children": [0]}], scenes=[{"nodes": [0]}])), "cycle")
+    _expect_value_error(lambda: B.convert_forma_glb_bytes(_pack_scene_glb(
+        [_tri_mesh()], [{"children": [1]}, {"mesh": 0, "children": [0]}], scenes=[{"nodes": [0]}])), "cycle")
+    for bad_mesh in (7, -1, True, "0", 1.0):
+        _expect_value_error(lambda bm=bad_mesh: B.convert_forma_glb_bytes(_pack_scene_glb(
+            [_tri_mesh()], [{"mesh": bm}], scenes=[{"nodes": [0]}])), "mesh index")
+    _expect_value_error(lambda: B.convert_forma_glb_bytes(_pack_scene_glb(
+        [_tri_mesh()], [{"mesh": 0, "children": [5]}], scenes=[{"nodes": [0]}])), "child index")
+    _expect_value_error(lambda: B.convert_forma_glb_bytes(_pack_scene_glb(
+        [_tri_mesh()], [{"mesh": 0}], scenes=[{"nodes": [3]}])), "root")
+    _expect_value_error(lambda: B.convert_forma_glb_bytes(_pack_scene_glb(
+        [_tri_mesh()], [{"mesh": 0, "rotation": [0.0, 0.0, 0.0, 0.0]}], scenes=[{"nodes": [0]}])), "quaternion")
+
+
+def _ortho_cam(kind: str, w: int = 240, h: int = 240):
+    """Near-orthographic pinhole views (camera far away, narrow fov) built directly as CameraPose."""
+    from python.viz.reality_view_c import CameraPose
+
+    views = {
+        # kind: (pos, right, up, fwd)
+        "right": ((60.0, 0.0, 0.7), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (-1.0, 0.0, 0.0)),
+        "left": ((-60.0, 0.0, 0.7), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+        "top": ((0.0, 0.0, 60.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, -1.0)),
+        "front": ((0.0, 60.0, 0.7), (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+        "rear": ((0.0, -60.0, 0.7), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
+    }
+    pos, right, up, fwd = views[kind]
+    f = 0.5 * h / np.tan(np.deg2rad(3.0))
+    return CameraPose(cam_id="ortho_" + kind, pos=pos, right=right, up=up, fwd=fwd, width=w, height=h,
+                      fx=f, fy=f, cx=w / 2.0, cy=h / 2.0, near_m=0.05, far_m=1000.0)
+
+
+def _committed_arrays():
+    return _decode_ego(E.FORMA_EGO_GLB.read_bytes())
+
+
+def test_committed_scene_instances_and_symmetry() -> None:
+    """Blocker: committed GLB must contain the full expanded Forma scene (both sides complete)."""
+    v, n, c, f = _committed_arrays()
+    assert len(v) >= 2000 and len(f) >= 1800, (len(v), len(f))
+    low = v[:, 2] < 0.68
+    right = int((low & (v[:, 0] > 0.3)).sum())
+    left = int((low & (v[:, 0] < -0.3)).sum())
+    assert right > 500 and left > 500, (right, left)
+    assert abs(right - left) <= 0.05 * max(right, left), (right, left)
+    # wheels at front and rear on BOTH sides: low outer verts in each quadrant
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            q = low & (np.sign(v[:, 0]) == sx) & (np.abs(v[:, 0]) > 0.6) & (np.sign(v[:, 1]) == sy)
+            assert int(q.sum()) > 100, (sx, sy, int(q.sum()))
+    # both mirrors: upper outer verts (|x| > 0.85, 0.8 < z < 1.2) on both sides
+    for sx in (-1, 1):
+        mm = (np.sign(v[:, 0]) == sx) & (np.abs(v[:, 0]) > 0.85) & (v[:, 2] > 0.8) & (v[:, 2] < 1.2)
+        assert int(mm.sum()) > 5, (sx, int(mm.sum()))
+    # winding agrees with vertex normals on (almost) every face
+    fn = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+    agree = float((np.einsum("ij,ij->i", fn, n[f].mean(1)) > 0).mean())
+    assert agree > 0.99, agree
+
+    m = E.load_ego_mesh(asset="forma")
+    assert m is not None
+    masks = {}
+    for kind in ("right", "left", "top", "front", "rear"):
+        _rgb, alpha = E.render_ego_layer(m, _ortho_cam(kind), supersample=1)
+        masks[kind] = alpha > 0.5
+        assert masks[kind].mean() > 0.02, (kind, masks[kind].mean())
+    for a_kind, b_kind in (("right", "left"), ("top", "top"), ("front", "front"), ("rear", "rear")):
+        a = masks[a_kind]
+        b = masks[b_kind][:, ::-1]
+        iou = float((a & b).sum()) / float(max((a | b).sum(), 1))
+        assert iou > 0.97, f"{a_kind}/{b_kind} mirror IoU {iou:.4f}"
+    # side views show two wheel arches/wheels: the silhouette bottom is not a single flat slab.
+    side = masks["right"]
+    cols = np.nonzero(side.any(0))[0]
+    bottoms = np.array([np.nonzero(side[:, x])[0].max() for x in cols])
+    assert bottoms.max() - bottoms.min() >= 3, "side silhouette should dip at the wheels"
+
+
+def test_builder_emissive_linear_to_srgb() -> None:
+    """M19: builder emissive branch converts linear -> sRGB."""
+    lin = [0.5, 0.214041, 0.05]
+    rgba = B._material_rgba({"materials": [{"emissiveFactor": lin}]}, 0)
+    want = B.linear_to_srgb(np.array(lin))
+    assert np.allclose(rgba[:3], want, atol=1e-4), (rgba, want)
+    assert np.allclose(want, [0.7354, 0.5, 0.249], atol=2e-3), want
+    assert not np.allclose(rgba[:3], lin, atol=1e-2)
+    assert float(rgba[3]) == 1.0
+    raw = _pack_scene_glb([_tri_mesh(material=0)], [{"mesh": 0}], scenes=[{"nodes": [0]}],
+                          materials=[{"emissiveFactor": lin}])
+    _v, _n, c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert np.allclose(c[:, :3], want, atol=1e-4), c
+    assert np.allclose(c[:, 3], 1.0)
+
+
+_STUB = r'''
+import sys
+from pathlib import Path
+a = sys.argv[1:]
+out = Path(a[a.index("--out") + 1])
+out.write_bytes(Path(a[-1]).read_bytes())
+'''
+
+
+def test_builder_atomic_write_and_cleanup() -> None:
+    """M12: build_from_forma writes a same-directory temp file, validates it, then os.replace()s it."""
+    import os
+
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        stub = tdp / "stub_forma.py"
+        stub.write_text(_STUB, encoding="utf-8")
+        good_src = tdp / "good.glb"
+        nodes = [{"mesh": 0}, {"mesh": 1}, {"mesh": 2}]
+        good_src.write_bytes(_lamp_car_glb(nodes, [{"nodes": [0, 1, 2]}]))
+        outdir = tdp / "assets"
+        outdir.mkdir()
+        out = outdir / "ego.glb"
+        calls: list[tuple[Path, Path]] = []
+        real_replace = os.replace
+
+        def spy(src, dst, *a, **k):
+            calls.append((Path(src), Path(dst)))
+            return real_replace(src, dst, *a, **k)
+
+        B.os.replace = spy
+        try:
+            stats = B.build_from_forma(good_src, out, forma_cmd=[sys.executable, str(stub)])
+        finally:
+            B.os.replace = real_replace
+        assert stats["verts"] > 0 and out.is_file()
+        assert len(calls) == 1, calls
+        tmp, dst = calls[0]
+        assert tmp.parent == out.parent and tmp != out and dst == out, calls
+        assert not list(outdir.glob(".*.tmp.*"))
+
+        # failure during validation: stub emits a GLB with no lamps -> existing out untouched, no temp left
+        before = out.read_bytes()
+        bad_src = tdp / "nolamps.glb"
+        bad_src.write_bytes(_pack_scene_glb([_tri_mesh()], [{"mesh": 0}], scenes=[{"nodes": [0]}]))
+        try:
+            B.build_from_forma(bad_src, out, forma_cmd=[sys.executable, str(stub)])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("lamp-less build must fail validation")
+        assert out.read_bytes() == before, "failed build must leave existing --out untouched"
+        leftovers = [p.name for p in outdir.iterdir() if p.name != out.name]
+        assert leftovers == [], leftovers
+
+
+def test_validate_rejects_ungrounded_uncentered_lampless() -> None:
+    """M13: validate_ego_glb enforces z=0 grounding, X/Y centering, and lamp presence."""
+    v, n, c, f = _committed_arrays()
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        B.validate_ego_glb(E.FORMA_EGO_GLB)
+        p = tdp / "shift_z.glb"
+        vz = v.copy()
+        vz[:, 2] += 0.05
+        p.write_bytes(B.write_ego_glb_bytes(vz.astype(np.float32), n.astype(np.float32), c.astype(np.float32), f))
+        _expect_value_error(lambda: B.validate_ego_glb(p), "z=0")
+        p = tdp / "shift_x.glb"
+        vx = v.copy()
+        vx[:, 0] += 0.05
+        p.write_bytes(B.write_ego_glb_bytes(vx.astype(np.float32), n.astype(np.float32), c.astype(np.float32), f))
+        _expect_value_error(lambda: B.validate_ego_glb(p), "centered")
+        p = tdp / "shift_y.glb"
+        vy = v.copy()
+        vy[:, 1] -= 0.05
+        p.write_bytes(B.write_ego_glb_bytes(vy.astype(np.float32), n.astype(np.float32), c.astype(np.float32), f))
+        _expect_value_error(lambda: B.validate_ego_glb(p), "centered")
+        p = tdp / "nolamps.glb"
+        cn = c.copy()
+        cn[:, 3] = 0.0
+        p.write_bytes(B.write_ego_glb_bytes(v.astype(np.float32), n.astype(np.float32), cn.astype(np.float32), f))
+        _expect_value_error(lambda: B.validate_ego_glb(p), "lamps")
+
+
+def test_builder_npx_command() -> None:
+    """M15: default forma-3d invocation is npx -y forma-3d eval --scene ... --strict --out ..."""
+    seen: list[list[str]] = []
+
+    class _R:
+        returncode = 3
+        stderr = "stub"
+        stdout = ""
+
+    def fake_run(cmd, *a, **k):
+        seen.append([str(x) for x in cmd])
+        return _R()
+
+    real = B.subprocess.run
+    B.subprocess.run = fake_run
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                B.build_from_forma(B.DEFAULT_SRC, Path(td) / "o.glb")
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("stubbed forma failure must raise")
+    finally:
+        B.subprocess.run = real
+    assert len(seen) == 1, seen
+    cmd = seen[0]
+    assert Path(cmd[0]).name.lower().startswith("npx"), cmd
+    assert "-y" in cmd and "forma-3d" in cmd and cmd.index("-y") < cmd.index("forma-3d"), cmd
+    assert cmd[cmd.index("forma-3d") + 1] == "eval", cmd
+    for flag in ("--scene", "--strict", "--out"):
+        assert flag in cmd, (flag, cmd)
+    assert cmd.index("--out") > cmd.index("--strict") > cmd.index("--scene"), cmd
+
+
+def _wire_px(path: Path) -> int:
+    import cv2
+
+    img = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
+    return int((img == np.array(E.WIRE_RGB, np.uint8)).all(axis=2).sum())
+
+
+def test_preview_ego_fallback_end_to_end() -> None:
+    """M16/M17: rv_far_preview.main draws the wire box when no mesh loads, and forma falls back to default."""
+    import test_rv_far_preview as TF
+    import rv_far_preview as P
+
+    base = ["--start", "2", "--frames", "1", "--width", "640", "--height", "360", "--legacy"]  # 640x360: at 160x90 the HUD covers the ego wire box
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        clip = TF.build_clip(tdp)
+
+        def run(tag: str, sel: str) -> tuple[int, bytes]:
+            out = tdp / tag
+            P.main(["--clip", str(clip), "--out", str(out), *base, "--ego-mesh", sel])
+            fp = out / "frames" / "0000.png"
+            assert fp.is_file(), tag
+            return _wire_px(fp), fp.read_bytes()
+
+        forma_wire, forma_png = run("forma", "forma")
+        default_wire, default_png = run("default", "default")
+        box_wire, _ = run("box", "box")
+        assert forma_wire == 0 and default_wire == 0
+        assert box_wire > 20, f"--ego-mesh box must draw the wire box, got {box_wire} WIRE_RGB px"
+        assert forma_png != default_png, "forma asset should render differently from the default mesh"
+
+        miss = tdp / "missing.glb"
+        old_forma, old_default = E.FORMA_EGO_GLB, E.DEFAULT_GLB
+        try:
+            E.FORMA_EGO_GLB = miss
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                w, png = run("forma_missing", "forma")
+                assert w == 0 and png == default_png, "missing forma asset must fall back to DEFAULT_GLB"
+                w, png = run("blank", "")
+                assert w == 0 and png == default_png, "blank --ego-mesh must follow the forma fallback chain"
+                E.DEFAULT_GLB = tdp / "missing_default.glb"
+                w, _ = run("both_missing", "forma")
+                assert w > 20, f"both assets missing must draw the wire box, got {w}"
+                E.FORMA_EGO_GLB = old_forma
+                w, _ = run("default_missing", "default")
+                assert w > 20, f"missing default asset must draw the wire box, got {w}"
+        finally:
+            E.FORMA_EGO_GLB, E.DEFAULT_GLB = old_forma, old_default
+
+
+def test_text_files_ascii_and_license_wording() -> None:
+    files = [
+        ROOT / "cpp" / "viz" / "tools" / "build_forma_ego_glb.py",
+        ROOT / "cpp" / "viz" / "tools" / "gvd_ego_car.forma",
+        ROOT / "docs" / "forma_ego_car.md",
+        ROOT / "scripts" / "test_forma_ego_glb.py",
+        ROOT / "python" / "viz" / "rv_ego_model.py",
+        ROOT / "scripts" / "rv_far_preview.py",
+    ]
+    for p in files:
+        data = p.read_bytes()
+        bad = [i for i, b in enumerate(data) if b > 127]
+        assert not bad, f"non-ASCII byte in {p} at offsets {bad[:5]}"
+    for p in files[:3]:
+        txt = p.read_text(encoding="ascii")
+        assert not re.search(r"\bMIT\b", txt), f"stale MIT license claim in {p}"
+        assert "repository license" in txt, p
+
 def main() -> None:
     test_forma_asset_contract()
     test_forma_render_check()
@@ -448,6 +1023,15 @@ def main() -> None:
     test_converter_roundtrip_and_fuzz()
     test_license_and_boundaries()
     test_rv_far_preview_ego_mesh_cli()
+    test_converter_yup_orientation_validated()
+    test_scene_node_instancing()
+    test_committed_scene_instances_and_symmetry()
+    test_builder_emissive_linear_to_srgb()
+    test_builder_atomic_write_and_cleanup()
+    test_validate_rejects_ungrounded_uncentered_lampless()
+    test_builder_npx_command()
+    test_preview_ego_fallback_end_to_end()
+    test_text_files_ascii_and_license_wording()
     print("test_forma_ego_glb: OK")
 
 

@@ -47,6 +47,7 @@ from python.sensors.cameras import (
     colour_to_bgr,
     companion_frame_is_flash,
     frame_is_unrendered,
+    frame_signature,
     list_capture_presets,
     load_camera_config,
     preset_pixel_budget,
@@ -200,6 +201,88 @@ def test_flash_oracle_small_exact_and_large_bounded() -> None:
                 int(deltas[0]), int(deltas[1]), int(deltas[2]),
             )
 
+    # 4b. M01: same buffer compared against itself returns False, but in-place overwrite
+    # with pre-overwrite held_stats MUST detect flash (no identity short-circuit bypass).
+    buf = _make_road_frame(64, 64, 70, 70, 70, seed=21)
+    assert companion_frame_is_flash(buf, buf) is False
+    pre_stats = _shadow_luma_blue(buf)
+    assert pre_stats is not None
+    buf[:] = _make_road_frame(64, 64, 160, 115, 80, seed=22)
+    assert companion_frame_is_flash(buf, buf, held_stats=pre_stats) is True
+
+    # 4c. M02: caller-supplied held_stats is actually used (even when it disagrees with held_bgr)
+    flash_f = _make_road_frame(64, 64, 160, 115, 80, seed=23)
+    flash_f2 = flash_f.copy()
+    dark_f = _make_road_frame(64, 64, 70, 70, 70, seed=24)
+    assert companion_frame_is_flash(flash_f, flash_f2) is False
+    assert companion_frame_is_flash(flash_f, flash_f2, held_stats=(50.0, 2.0)) is True
+    flash_stats = _shadow_luma_blue(flash_f)
+    assert flash_stats is not None
+    assert companion_frame_is_flash(flash_f, dark_f) is True
+    assert companion_frame_is_flash(flash_f, dark_f, held_stats=flash_stats) is False
+
+    # 4d. M03: held frame replacement invalidates flash stats cache both via _store_frame
+    # and via direct _cache_frames replacement (proving entry[0] == hid defense-in-depth).
+    be_m03 = _make_stub_backend()
+    try:
+        be_m03._cache_frames["wide"] = dark_f
+        assert be_m03._check_companion_flash("wide", flash_f) is True
+        assert "wide" in be_m03._flash_ref_stats
+        # Direct replacement bypassing _store_frame -> id() check must recompute!
+        be_m03._cache_frames["wide"] = flash_f2
+        assert be_m03._check_companion_flash("wide", flash_f) is False
+        # Via _store_frame -> must pop stale cache entry and recompute
+        be_m03._cache_frames["wide"] = dark_f
+        be_m03._flash_ref_stats.clear()
+        assert be_m03._check_companion_flash("wide", flash_f) is True
+        assert "wide" in be_m03._flash_ref_stats
+        be_m03._store_frame("wide", flash_f2, 2.0, {}, {}, {})
+        assert "wide" not in be_m03._flash_ref_stats
+        assert be_m03._check_companion_flash("wide", flash_f) is False
+    finally:
+        be_m03.close()
+
+    # 4e. M05: non-square crops where only ONE dim >= 64 (or >= 32) must NOT over-stride
+    # Input height=40 -> bottom 55% crop has h_crop=22 (<32), w_crop=80 (>=64).
+    # Put bright stripe on every 4th row/col; unstrided dark mean is ~40, [::4, ::4] would be 200.
+    ns1 = np.full((40, 80, 3), 40, dtype=np.uint8)
+    ns1[18::4, ::4, :] = 200
+    s_ns1 = _shadow_luma_blue(ns1)
+    assert s_ns1 is not None and s_ns1[0] < 60.0, f"M05 wide-short crop over-strided: {s_ns1}"
+    # Tall-narrow: input height=140 -> h_crop=77 (>=64), w_crop=20 (<32).
+    ns2 = np.full((140, 20, 3), 40, dtype=np.uint8)
+    ns2[63::4, ::4, :] = 200
+    s_ns2 = _shadow_luma_blue(ns2)
+    assert s_ns2 is not None and s_ns2[0] < 60.0, f"M05 tall-narrow crop over-strided: {s_ns2}"
+    # Medium-tier elif check: h_crop=22 (<32), w_crop=40 (>=32); stripe on every 2nd row/col.
+    ns3 = np.full((40, 40, 3), 40, dtype=np.uint8)
+    ns3[18::2, ::2, :] = 200
+    s_ns3 = _shadow_luma_blue(ns3)
+    assert s_ns3 is not None and s_ns3[0] < 60.0, f"M05 elif non-square crop over-strided: {s_ns3}"
+
+    # 4f. M06: small array with non-integral 0.45 * (n - 1) matches np.percentile(..., 45)
+    # shape=(4, 5, 3) -> h=4 < 8 (no crop), n=20, pos=0.45*19=8.55, lo=8 (9 dark elems >= 8).
+    # Distinct sorted values ensure lo=8 vs lo=9 (e.g. 0.45*n) produces distinct dark means.
+    vals20 = np.array([10 + i * 10 for i in range(20)], dtype=np.uint8).reshape(4, 5)
+    arr20 = np.stack([vals20, vals20, vals20], axis=2)
+    s20 = _shadow_luma_blue(arr20)
+    ref20 = _oracle_shadow_luma_blue(arr20)
+    assert s20 is not None and ref20 is not None
+    assert abs(s20[0] - ref20[0]) < 1e-4, (s20, ref20)
+    assert abs(s20[0] - 50.0) < 1e-4, f"expected exact 9-elem dark mean 50.0, got {s20[0]}"
+
+    # 4g. M07: non-finite held_stats (NaN, +Inf, -Inf) must safely return False
+    # (-inf is critical because new_blue - (-inf) == +inf >= 18.0 without isfinite guard!)
+    for bad_hs in (
+        (50.0, float("nan")),
+        (50.0, float("inf")),
+        (50.0, float("-inf")),
+        (float("nan"), 0.0),
+        (float("inf"), 0.0),
+        (float("-inf"), 0.0),
+    ):
+        assert companion_frame_is_flash(flash_f, dark_f, held_stats=bad_hs) is False, bad_hs
+
     # 5. Speed invariant: 7 companions @ 640x480 with cached held_stats < 20 ms
     settled640 = _make_road_frame(480, 640, 70, 70, 70, seed=11)
     new640 = _make_road_frame(480, 640, 72, 71, 69, seed=12)
@@ -310,6 +393,89 @@ def test_io_call_persistent_worker_zero_spawn_and_timeout() -> None:
     if worker is not None:
         assert not worker.is_running()
 
+    # After close(), a subsequent _io_call cleanly restarts the worker
+    be._ok = True
+    try:
+        assert be._io_call("main", "stream", lambda: "restarted") == "restarted"
+
+        # Late result from a timed-out call is discarded and never returned to the next caller
+        rel_late = threading.Event()
+        saved_b = cam_mod.CAM_READ_BUDGET_S
+        try:
+            cam_mod.CAM_READ_BUDGET_S = 0.02
+            assert be._io_call("wide", "poll", lambda: (rel_late.wait(1.0), "stale_late")[1]) is _IO_TIMEOUT
+        finally:
+            cam_mod.CAM_READ_BUDGET_S = saved_b
+            rel_late.set()
+        if be._io_thread is not None:
+            be._io_thread.join(1.0)
+        # Next _io_call reaps and discards the late string result; returns only "fresh_val"
+        assert be._io_call("wide", "poll", lambda: "fresh_val") == "fresh_val"
+
+        # Late colour frame from a timed-out stream is reaped by the next _io_call into _cache_frames
+        late_img = _make_road_frame(64, 64, 85, 85, 85, seed=31)
+        rel_late2 = threading.Event()
+        be._cache_frames.pop("wide", None)
+        saved_b2 = cam_mod.CAM_READ_BUDGET_S
+        try:
+            cam_mod.CAM_READ_BUDGET_S = 0.02
+            assert be._io_call("wide", "stream", lambda: (rel_late2.wait(1.0), {"colour": late_img})[1]) is _IO_TIMEOUT
+        finally:
+            cam_mod.CAM_READ_BUDGET_S = saved_b2
+            rel_late2.set()
+        if be._io_thread is not None:
+            be._io_thread.join(1.0)
+        assert be._io_call("main", "stream", lambda: "next_ok") == "next_ok"
+        assert "wide" in be._cache_frames, "next _io_call must reap late finished frame"
+
+        # BaseException kills the worker thread without hanging done.wait; next call restarts it
+        class _FatalProbe(BaseException):
+            pass
+
+        def _fatal() -> Any:
+            raise _FatalProbe("fatal")
+
+        seen_fatal: list[BaseException] = []
+        orig_excepthook = threading.excepthook
+
+        def _capture_hook(args: Any) -> None:
+            if isinstance(args.exc_value, _FatalProbe):
+                seen_fatal.append(args.exc_value)
+                return
+            orig_excepthook(args)
+
+        threading.excepthook = _capture_hook
+        try:
+            old_t = be._io_worker._thread
+            res_fatal = be._io_call("wide", "poll", _fatal)
+            assert res_fatal is None
+            # Worker must detach dying thread BEFORE unblocking caller (no submit race)
+            assert be._io_worker._thread is not old_t
+            assert be._io_call("wide", "poll", lambda: "after_fatal") == "after_fatal"
+            if old_t is not None:
+                old_t.join(1.0)
+            assert len(seen_fatal) == 1
+        finally:
+            threading.excepthook = orig_excepthook
+
+        # External _io_thread compatibility (if a caller sets _io_thread directly)
+        ext_ev = threading.Event()
+        ext_t = threading.Thread(target=lambda: ext_ev.wait(1.0), daemon=True)
+        ext_t.start()
+        be._io_thread = ext_t
+        be._io_job = ("wide", "poll")
+        try:
+            assert be._io_busy() is True
+            assert be._socket_io_busy() is True
+            assert be._io_call("main", "stream", lambda: 1) is _IO_BUSY
+        finally:
+            ext_ev.set()
+            ext_t.join(1.0)
+        be._reap_if_done()
+        assert be._io_busy() is False
+    finally:
+        be.close()
+
 
 def test_zero_alloc_strip_composition_and_reusable_composer() -> None:
     """Zero-alloc compose_strip(..., out=...) and ReusableStripComposer match byte-for-byte."""
@@ -366,6 +532,49 @@ def test_zero_alloc_strip_composition_and_reusable_composer() -> None:
         except ValueError:
             pass
 
+    # 3b. Fortran-order and strided non-contiguous out raise ValueError (never cv2.error)
+    f_out = np.asfortranarray(np.zeros((CANVAS_H, CANVAS_W, 3), dtype=np.uint8))
+    strided_out = np.zeros((CANVAS_H * 2, CANVAS_W, 3), dtype=np.uint8)[::2]
+    assert not f_out.flags.c_contiguous and not strided_out.flags.c_contiguous
+    for bad_nc in (f_out, strided_out):
+        try:
+            compose_strip(frames, out=bad_nc)
+            raise AssertionError("expected ValueError on non-contiguous out")
+        except ValueError:
+            pass
+
+    # 3c. Bare str / bytes dirty_cams rejected with ValueError
+    for bad_dc in ("main", b"main"):
+        for use_out in (None, out):
+            try:
+                compose_strip(frames, out=use_out, dirty_cams=bad_dc)  # type: ignore[arg-type]
+                raise AssertionError(f"expected ValueError for dirty_cams={bad_dc!r}")
+            except ValueError:
+                pass
+        try:
+            ReusableStripComposer().compose(frames, dirty_cams=bad_dc)  # type: ignore[arg-type]
+            raise AssertionError(f"expected ValueError in composer for dirty_cams={bad_dc!r}")
+        except ValueError:
+            pass
+
+    # 3d. Non-dirty sector preserved + cam_main alias works + canonical_warp parity
+    sentinel_out = ref.copy()
+    new_main = rng.integers(1, 255, size=(720, 960, 3), dtype=np.uint8)
+    f_alias = dict(frames)
+    f_alias["cam_main"] = new_main
+    f_alias.pop("main", None)
+    f_alias["wide"] = rng.integers(1, 255, size=(360, 640, 3), dtype=np.uint8)
+    compose_strip(f_alias, out=sentinel_out, dirty_cams=("cam_main",))
+    wide_sec = next(s for s in SECTORS if s.cam_id == "wide")
+    main_sec = next(s for s in SECTORS if s.cam_id == "main")
+    assert np.array_equal(sentinel_out[:, wide_sec.x0 : wide_sec.x1], ref[:, wide_sec.x0 : wide_sec.x1])
+    assert not np.array_equal(sentinel_out[:, main_sec.x0 : main_sec.x1], ref[:, main_sec.x0 : main_sec.x1])
+
+    ref_warp = compose_strip(frames, canonical_warp=True)
+    out_warp = np.full((CANVAS_H, CANVAS_W, 3), 55, dtype=np.uint8)
+    got_warp = compose_strip(frames, canonical_warp=True, out=out_warp)
+    assert got_warp is out_warp and np.array_equal(got_warp, ref_warp)
+
     # 4. ReusableStripComposer byte parity, copy isolation, and steady-state zero-alloc
     composer = ReusableStripComposer()
     c1 = composer.compose(frames)
@@ -374,6 +583,9 @@ def test_zero_alloc_strip_composition_and_reusable_composer() -> None:
     assert c1_copy is not c1 and c1_copy.flags.owndata
     c1_copy[0, 0, 0] ^= 0xFF
     assert np.array_equal(composer.canvas, ref)
+    composer.reset()
+    assert int(composer.canvas.max()) == 0
+    composer.compose(frames)
 
     # Warmup then measure steady-state tracemalloc over 20 ticks
     dirty_even = ("main", "narrow", "wide", "pillarL", "repeatL")
@@ -501,6 +713,39 @@ def test_capture_preset_tiers_c_and_d_invariants() -> None:
         be._publish_read("main", hi, 1.0, frames_out, ts_out, health_out, uniq)
         assert frames_out["main"].shape == (720, 960, 3), frames_out["main"].shape
         assert "main" in uniq
+
+        # 6. _cam_long_side rejects bool (True/False) and <= 0 (0, -5) in BOTH spec and cached dict
+        for bad_mls in (True, False, 0, -5):
+            assert be._cam_long_side("main", {"max_long_side": bad_mls}) == 960
+            be._cam_max_long_side["wide"] = bad_mls  # type: ignore[assignment]
+            assert be._cam_long_side("wide") == 640
+            assert be._cam_long_side("wide", {"max_long_side": bad_mls}) == 640
+            # Verify 960x720 frame is NOT shrunk to 1x1 when max_long_side is True/0/-5
+            f_bad: dict[str, Any] = {}
+            be._publish_read("wide", hi, 2.0, f_bad, {}, {}, [])
+            assert max(f_bad["wide"].shape[:2]) == 640, f_bad["wide"].shape
+
+        # 7. apply_capture_preset rejects invalid max_long_side / live_res with ValueError
+        for bad_mls in (True, False, 0, -5):
+            bad_cfg = copy.deepcopy(base_cfg)
+            bad_cfg["capture_presets"] = {
+                "bad_mls": {"cameras": {"main": {"max_long_side": bad_mls}}}
+            }
+            try:
+                apply_capture_preset(bad_cfg, "bad_mls")
+                raise AssertionError(f"expected ValueError for max_long_side={bad_mls!r}")
+            except ValueError:
+                pass
+        for bad_res in ([0, 720], [-10, 720], [True, 720], [960, False]):
+            bad_cfg2 = copy.deepcopy(base_cfg)
+            bad_cfg2["capture_presets"] = {
+                "bad_res": {"cameras": {"main": {"live_res": bad_res}}}
+            }
+            try:
+                apply_capture_preset(bad_cfg2, "bad_res")
+                raise AssertionError(f"expected ValueError for live_res={bad_res!r}")
+            except ValueError:
+                pass
     finally:
         be.close()
 
@@ -518,12 +763,34 @@ def test_colour_to_bgr_dst_and_frame_is_unrendered_edge_cases() -> None:
     assert got is dst
     assert np.array_equal(got, ref)
 
+    # Explicit RGBA -> BGR channel order check (R=10, G=20, B=30, A=255 -> B=30, G=20, R=10)
+    solid_rgba = np.empty((8, 8, 4), dtype=np.uint8)
+    solid_rgba[:, :, 0] = 10
+    solid_rgba[:, :, 1] = 20
+    solid_rgba[:, :, 2] = 30
+    solid_rgba[:, :, 3] = 255
+    solid_bgr = colour_to_bgr(solid_rgba, (8, 8))
+    assert solid_bgr is not None and tuple(int(x) for x in solid_bgr[0, 0]) == (30, 20, 10)
+
     # 3-channel RGB array with dst
     rgb = rgba[:, :, :3].copy()
     dst2 = np.empty((240, 320, 3), dtype=np.uint8)
     got2 = colour_to_bgr(rgb, (320, 240), dst=dst2)
     assert got2 is dst2
     assert np.array_equal(got2, ref)
+
+    # Fortran-order dst gracefully falls back to allocating C-contiguous BGR (never crashes)
+    f_dst = np.asfortranarray(np.empty((240, 320, 3), dtype=np.uint8))
+    got_f = colour_to_bgr(mv, (320, 240), dst=f_dst)
+    assert got_f is not None and got_f is not f_dst and got_f.flags.c_contiguous
+    assert np.array_equal(got_f, ref)
+
+    # frame_signature detects content changes and is stable for identical frames
+    f_a = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+    f_b = f_a.copy()
+    assert frame_signature(f_a) == frame_signature(f_b)
+    f_b[32, 32, 1] ^= 0x55
+    assert frame_signature(f_a) != frame_signature(f_b)
 
     # frame_is_unrendered edge cases
     assert frame_is_unrendered(None) is True

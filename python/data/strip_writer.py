@@ -201,12 +201,14 @@ def _validate_strip_out(out: np.ndarray) -> None:
         or out.shape != (CANVAS_H, CANVAS_W, 3)
         or out.dtype != np.uint8
         or not out.flags.writeable
+        or not out.flags.c_contiguous
     ):
         raise ValueError(
-            f"out must be a writable uint8 ndarray of shape {(CANVAS_H, CANVAS_W, 3)}, "
+            f"out must be a writable C-contiguous uint8 ndarray of shape {(CANVAS_H, CANVAS_W, 3)}, "
             f"got {type(out).__name__} shape={getattr(out, 'shape', None)} "
             f"dtype={getattr(out, 'dtype', None)} "
-            f"writeable={getattr(getattr(out, 'flags', None), 'writeable', None)}"
+            f"writeable={getattr(getattr(out, 'flags', None), 'writeable', None)} "
+            f"c_contiguous={getattr(getattr(out, 'flags', None), 'c_contiguous', None)}"
         )
 
 
@@ -226,6 +228,10 @@ def compose_strip(
     if ``dirty_cams`` is also given, only those sectors are repainted (or zeroed
     when absent) while untouched sectors remain intact in ``out``.
     """
+    if dirty_cams is not None and isinstance(dirty_cams, (str, bytes)):
+        raise ValueError(
+            "dirty_cams must be a collection of camera id strings, not a bare str/bytes"
+        )
     src = frames or {}
     if out is None:
         canvas = np.zeros((CANVAS_H, CANVAS_W, 3), dtype=np.uint8)

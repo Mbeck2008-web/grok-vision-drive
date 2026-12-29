@@ -466,7 +466,7 @@ def _h7_content_lines(data: bytes):
     try:
         tree = ast.parse(data)
         text = data.decode("utf-8-sig")
-        lines = text.split("\n")
+        lines = text.splitlines()  # AST line numbers also break on CR-only files
         tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
     except (SyntaxError, ValueError, UnicodeError, tokenize.TokenError, IndentationError, RecursionError):
         return None
@@ -742,9 +742,18 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                 elif x.startswith("@dict:"):
                     out.add(x[len("@dict:"):] + "." + v)
             return out
+        if isinstance(n, ast.Attribute) and n.attr == "__globals__":
+            return {"@globals"}
         if isinstance(n, ast.Call):
             fs = symbols(n.func)
             out = set()
+            called = {x.rsplit(".", 1)[-1] for x in fs}
+            if called & {"import_module", "__import__"} and n.args and not isinstance(n.args[0], ast.Starred):
+                loaded = fold(n.args[0])
+                if isinstance(loaded, bytes):
+                    loaded = loaded.decode("utf-8", "replace")
+                if isinstance(loaded, str) and loaded and not loaded.startswith("."):
+                    out.add(loaded)
 
             def first():
                 return fold(n.args[0]) if n.args else U
@@ -862,7 +871,33 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
         "importlib.machinery.FileFinder": "zipimporter",
     }
 
+    parents_all = {id(child): parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+
+    def shadowed(name, node):
+        cur = parents_all.get(id(node))
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                args = cur.args
+                names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+                if args.vararg:
+                    names.append(args.vararg.arg)
+                if args.kwarg:
+                    names.append(args.kwarg.arg)
+                if name in names:
+                    return True
+                body = cur.body if isinstance(cur.body, list) else [cur.body]
+                for stmt in body:
+                    for part in ast.walk(stmt):
+                        if isinstance(part, ast.Name) and part.id == name and isinstance(part.ctx, ast.Store):
+                            return True
+                        if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and part.name == name:
+                            return True
+            cur = parents_all.get(id(cur))
+        return False
+
     def loader(n):
+        if isinstance(n, ast.Name) and n.id in ("exec", "eval", "compile") and shadowed(n.id, n):
+            return None
         for s in sorted(canonical(n)):
             last = s.rsplit(".", 1)[-1]
             if last in ("import_module", "__import__", "spec_from_file_location", "run_module", "run_path"):
@@ -921,6 +956,8 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
         elif isinstance(n, ast.Attribute):
             if _h7_forbidden(n.attr) and not _h7_inert_identifier(n.attr):
                 add("attribute", n, n.attr)
+            if guarded and n.attr == "__globals__":
+                add("__globals__ reference", n, n.attr)
 
         if isinstance(n, (ast.Constant, ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript)):
             v = fold(n)
@@ -961,7 +998,7 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                         text = v.decode("utf-8", "replace") if isinstance(v, bytes) else v
                         if _h7_gvd_module(text) if kind not in ("exec", "eval", "compile") else _h7_forbidden(text):
                             add(kind, n, text)
-                        if kind in ("exec", "eval", "compile") and depth < 3:
+                        if kind in ("exec", "eval", "compile") and depth < 8:
                             try:
                                 inner = _h7_ast_findings(text.encode("utf-8"), guarded, depth + 1)
                             except (UnicodeError, RecursionError):
@@ -1039,6 +1076,21 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             "importlib.resources", "importlib.metadata.abc", "importlib.resources.abc",
         }
 
+        def annotation_only(node):
+            cur = node
+            parent = parents.get(id(cur))
+            while parent is not None:
+                if isinstance(parent, ast.Call):
+                    return False
+                if isinstance(cur, ast.expr) and (
+                        (isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and parent.returns is cur)
+                        or (isinstance(parent, ast.arg) and parent.annotation is cur)
+                        or (isinstance(parent, ast.AnnAssign) and parent.annotation is cur)):
+                    return True
+                cur = parent
+                parent = parents.get(id(cur))
+            return False
+
         def direct(node):
             p = parents.get(id(node))
             return isinstance(p, ast.Call) and p.func is node
@@ -1091,7 +1143,9 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                     reflection = True
                 if reflection and receiver is not None and is_module(receiver):
                     if not isinstance(attribute, str):
-                        add("unresolved getattr on module", n, ast.unparse(n))
+                        # getattr(json, key) is ordinary data access. Any other module stays fail-closed.
+                        if not canonical(receiver) or not canonical(receiver) <= {"json"}:
+                            add("unresolved getattr on module", n, ast.unparse(n))
                     elif _h7_forbidden(attribute) or _h7_gvd_module(attribute) or attribute in (
                             "__dict__", "__builtins__", "__globals__", "__getattribute__", "__loader__", "__spec__"):
                         if not direct(n):
@@ -1120,6 +1174,8 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             # with harmless constants.
             other = [x for x in ss if x.split(".")[0] in roots and x not in submodules
                      and not x.startswith("@dict:") and not x.endswith(".__dict__")]
+            if other and annotation_only(n):
+                other = []
             if other and not kind and isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
                 if direct(n):
                     checked_args(p)
@@ -1187,6 +1243,22 @@ def _h7_imports(data: bytes, path: str) -> tuple:
             for a in n.names:
                 if a.name != "*":
                     out.append(((module + "." if module else "") + a.name, relative))
+        elif isinstance(n, ast.Call):
+            f = n.func
+            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
+            if name in ("import_module", "__import__") and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
+                out.append((n.args[0].value, False))
+            elif name in ("exec", "eval") and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
+                try:
+                    inner = ast.parse(n.args[0].value)
+                except (SyntaxError, ValueError):
+                    inner = None
+                if inner is not None:
+                    for m in ast.walk(inner):
+                        if isinstance(m, ast.Import):
+                            out.extend((a.name, False) for a in m.names)
+                        elif isinstance(m, ast.ImportFrom) and m.module and not m.level:
+                            out.append((m.module, False))
     return tuple(out)
 
 
@@ -1254,6 +1326,10 @@ def _h7_helpers(root, commit: str) -> dict:
 
 
 def h7_safety():
+    def read_blob_quiet(commit, path):
+        cp = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
+        return cp.stdout if cp.returncode == 0 else None
+
     bad = []
     for p in (ROOT / "python").rglob("*.py"):
         try:
@@ -1293,7 +1369,7 @@ def h7_safety():
     ref = main_base or ref
     print(f"INFO H7 scope base = {ref} ({scope_how})", flush=True)
     # -z keeps unusual paths unquoted. Renames and copies carry two paths: source and destination.
-    cp = subprocess.run(["git", "diff", "--name-status", "-z", "--find-renames", "--find-copies", "--no-ext-diff", ref, "HEAD"],
+    cp = subprocess.run(["git", "diff", "--name-status", "-z", "--find-renames", "--find-copies", "--no-ext-diff", "--ignore-submodules=none", ref, "HEAD"],
                         cwd=ROOT, capture_output=True)
     if cp.returncode != 0:
         cannot_run("H7 diff vs parent", f"git object {ref} not available (shallow checkout? CI needs fetch-depth: 0)")
@@ -1331,7 +1407,7 @@ def h7_safety():
 
     # Without rename detection a rename is a deletion plus an addition. Keep the rename-aware
     # diff above as well so copy sources and destinations retain their isolation checks.
-    plain = subprocess.run(["git", "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", ref, "HEAD"],
+    plain = subprocess.run(["git", "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", ref, "HEAD"],
                            cwd=ROOT, capture_output=True)
     guarded_changes = []
     if plain.returncode != 0:
@@ -1344,7 +1420,7 @@ def h7_safety():
             guarded_changes.append("incomplete diff without rename detection")
         else:
             pairs = list(zip(pf[0::2], pf[1::2]))
-            deleted = any(st == "D" for st, _ in pairs)
+            deleted = any(st == "D" and _h7_guarded(windows_path(path)) for st, path in pairs)
             transferred = {r[-1] for r in rows if r[0].startswith(("R", "C"))}
             copied_to = set()
             pending_copies = [(st, path) for st, path in pairs
@@ -1376,6 +1452,24 @@ def h7_safety():
                             if any(base_oid == blob and other not in head_blobs
                                    for other, base_oid in base_blobs.items()):
                                 copied_to.add(path)
+                            # Copying another file's contents over an existing guarded file, source kept.
+                            elif any(other != path and oid == blob for other, oid in head_blobs.items()):
+                                copied_to.add(path)
+                            elif any(other != path and oid == blob for other, oid in base_blobs.items()):
+                                copied_to.add(path)
+                            else:
+                                # Rename-in of a modified source: the guarded file now resembles a deleted file.
+                                import difflib
+                                new = read_blob_quiet("HEAD", path)
+                                for other, base_oid in base_blobs.items():
+                                    if other == path or other in head_blobs or not other.endswith((".py", ".pyw")):
+                                        continue
+                                    old = read_blob_quiet(ref, other)
+                                    if new is None or old is None:
+                                        continue
+                                    if difflib.SequenceMatcher(None, old, new).ratio() >= 0.6:
+                                        copied_to.add(path)
+                                        break
             for st, path in pairs:
                 if not _h7_guarded(windows_path(path)):
                     continue
@@ -1398,7 +1492,7 @@ def h7_safety():
               "not a diffusion change; import and content isolation still enforced")
         check("H7 no python/ file changed", True, "unrelated python/ changes allowed; import and content isolation still enforced")
 
-    pydiff = subprocess.run(["git", "-c", "core.quotepath=true", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", ref, "HEAD", "--", ":(icase)python/"],
+    pydiff = subprocess.run(["git", "-c", "core.quotepath=true", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--ignore-submodules=none", ref, "HEAD", "--", ":(icase)python/"],
                             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if pydiff.returncode != 0:
         check("H7 python/ content diff", False, f"git diff for {ref} could not be read")
@@ -1465,6 +1559,22 @@ def h7_safety():
                 continue
             src = row[1]
             guarded = _h7_guarded(dst) or (status.startswith("R") and _h7_guarded(src))
+            if not guarded and dst.casefold().endswith((".py", ".pyw")):
+                # A copy of a guarded file carries that file's guarded status.
+                import difflib
+                data = read_blob_quiet("HEAD", dst)
+                if data is not None:
+                    listing = subprocess.run(["git", "ls-tree", "-r", "-z", "HEAD"], cwd=ROOT, capture_output=True)
+                    for entry in listing.stdout.decode("utf-8", "surrogateescape").split("\0"):
+                        if not entry:
+                            continue
+                        meta, other = entry.split("	", 1)
+                        if other == dst or not _h7_guarded(windows_path(other)) or not other.casefold().endswith(".py"):
+                            continue
+                        src_data = read_blob_quiet("HEAD", other)
+                        if src_data and difflib.SequenceMatcher(None, src_data, data).ratio() >= 0.6:
+                            guarded = True
+                            break
             current = _h7_ast_findings(read_blob("HEAD", dst), guarded)
             if not current:
                 continue
@@ -1482,12 +1592,12 @@ def h7_safety():
             helpers = _h7_helpers(ROOT, "HEAD")
             old_helpers = None
             for path, data in sorted(helpers.items()):
-                current = _h7_cached_findings(data, False)
+                current = _h7_cached_findings(data, True)
                 if not current:
                     continue
                 if old_helpers is None:
                     old_helpers = _h7_helpers(ROOT, ref)
-                previous = _h7_cached_findings(old_helpers[path], False) if path in old_helpers else ()
+                previous = _h7_cached_findings(old_helpers[path], True) if path in old_helpers else ()
                 remaining = Counter((kind, value) for kind, value, _ in previous)
                 for kind, value, line in current:
                     key = (kind, value)
@@ -1498,6 +1608,52 @@ def h7_safety():
     except (RuntimeError, RecursionError) as exc:
         ast_leaks.append(str(exc) or type(exc).__name__)
     check("H7 python/ AST does not load RV diffusion", not ast_leaks, str(ast_leaks[:3]))
+
+    link_leaks = []
+    try:
+        tree = subprocess.run(["git", "ls-tree", "-r", "-z", "HEAD"], cwd=ROOT, capture_output=True)
+        if tree.returncode:
+            raise RuntimeError("cannot list HEAD for symlink check")
+        entries = {}
+        for entry in tree.stdout.decode("utf-8", "surrogateescape").split("\0"):
+            if entry:
+                meta, path = entry.split("\t", 1)
+                entries[path] = meta.split()[0]
+        for path, mode in sorted(entries.items()):
+            if mode != "120000":
+                continue
+            where = windows_path(path)
+            if not (where.startswith("scripts/") or where.startswith("python/")):
+                continue
+            target = read_blob_quiet("HEAD", path)
+            if target is None:
+                link_leaks.append(f"{path}: unreadable symlink")
+                continue
+            text = target.decode("utf-8", "surrogateescape").replace("\\", "/")
+            base_dir = path.rsplit("/", 1)[0] if "/" in path else ""
+            joined = text if text.startswith("/") else (base_dir + "/" + text if base_dir else text)
+            parts = []
+            for part in joined.split("/"):
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    if parts:
+                        parts.pop()
+                    continue
+                parts.append(part)
+            resolved = windows_path("/".join(parts))
+            if resolved == "gvd/rv_diffuse" or resolved.startswith("gvd/rv_diffuse/") or "rv_diffuse" in resolved:
+                link_leaks.append(f"{path} -> {text}")
+                continue
+            # A symlink to another local file is followed once through its content.
+            dest = "/".join(parts)
+            if dest in entries and entries[dest] != "120000":
+                data = read_blob_quiet("HEAD", dest)
+                if data and (_h7_forbidden(data) or b"rv_diffuse" in data.lower()):
+                    link_leaks.append(f"{path} -> {text}")
+    except (RuntimeError, OSError) as exc:
+        link_leaks.append(str(exc) or type(exc).__name__)
+    check("H7 scripts/ and python/ symlinks do not reach RV diffusion", not link_leaks, str(link_leaks[:3]))
 
 
 
@@ -3527,8 +3683,398 @@ def h20_fail_closed_references_and_files():
             record("H20 benign normal existing guarded files", [ok and len(real_data) == len(real_files)], [(ok, buf.getvalue())])
 
 
+
+H21_LOAD = "import codecs\ndef load():\n    return __import__(codecs.decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"
+
+
+def h21_r4_returned_modules_helpers_and_files():
+    """H7 R4: returned loader modules, __globals__, dynamic helper imports, scripts/ symlinks, ignored submodules, false positives."""
+    import io
+    from unittest import mock
+
+    g = globals()
+    with tempfile.TemporaryDirectory() as tmp:
+        r = Path(tmp)
+        _g(r, "init", "-q", "-b", "main")
+
+        def write(rel, body):
+            f = r / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            f.write_bytes(data)
+
+        staged_links = []
+
+        def commit():
+            _g(r, "add", "-A")
+            for args in staged_links:
+                _g(r, *args)  # git add -A drops a gitlink whose directory is absent
+            _g(r, "commit", "-q", "--allow-empty", "-m", "case")
+            return _g(r, "rev-parse", "HEAD")
+
+        initial = ["python/run_vision.py", "python/viz/rv_far_view.py", "python/other.py",
+                   "python/caf\u00e9.py", "gvd/rv_diffuse/hook.py", "gvd/rv_diffuse/checkpoints.json",
+                   "gvd/rv_diffuse/model.py", "scripts/rv_far_preview.py", "outside/loader.py"]
+        contents = {rel: "".join(f"value_{i}_{j} = {j}\n" for j in range(12)) for i, rel in enumerate(initial)}
+        dynamic = "import importlib\nloaded = importlib.import_module('gvd.rv_diffuse.hook')\n"
+        contents["outside/loader.py"] += dynamic
+        for rel, body in contents.items():
+            write(rel, body)
+        base = commit()
+        _g(r, "update-ref", "refs/remotes/origin/main", base)
+        _g(r, "config", "core.quotepath", "true")
+
+        def case(writes=None, moves=(), missing="", deletes=()):
+            _g(r, "reset", "-q", "--hard", base)
+            for src, dst in moves:
+                (r / dst).parent.mkdir(parents=True, exist_ok=True)
+                _g(r, "mv", src, dst)
+            for rel in deletes:
+                _g(r, "rm", "-q", rel)
+            for rel, body in (writes or {}).items():
+                write(rel, body)
+            commit()
+            if missing == "unrelated":
+                other = _g(r, "commit-tree", base + "^{tree}", "-m", "unrelated history")
+                _g(r, "update-ref", "refs/remotes/origin/main", other)
+            elif missing == "absent":
+                _g(r, "update-ref", "-d", "refs/remotes/origin/main")
+            else:
+                _g(r, "update-ref", "refs/remotes/origin/main", base)
+
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": base, "WEIGHTS_PARENT_SHA": base, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), \
+                    contextlib.redirect_stdout(buf):
+                h7_safety()
+                ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+            return ok, buf.getvalue()
+
+        def record(name, conditions, results):
+            cond = bool(conditions) and all(conditions)
+            detail = "" if cond else " || ".join(out.replace("\n", " | ") for _, out in results)
+            g["check"](name, cond, ascii(detail) if detail else "")
+
+        def run_h7(local_base):
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": local_base, "WEIGHTS_PARENT_SHA": local_base, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), contextlib.redirect_stdout(buf):
+                crashed = None
+                try:
+                    h7_safety()
+                except Exception as exc:  # a crash is a failure, never a pass
+                    crashed = f"{type(exc).__name__}: {exc}"
+                ok = crashed is None and bool(g["RES"]) and not any(not x for x in g["RES"])
+            out = buf.getvalue() + (f"\nCRASH {crashed}" if crashed else "")
+            return ok, out
+
+        def fresh():
+            _g(r, "reset", "-q", "--hard", base)
+            _g(r, "clean", "-qfdx")
+            _g(r, "update-ref", "refs/remotes/origin/main", base)
+
+        def scenario(base_writes=None, base_links=None, writes=None, links=None, moves=(), deletes=(), raw=()):
+            """Commit a base state, then a head state. links maps path -> symlink target."""
+            fresh()
+            for rel, data in (base_writes or {}).items():
+                write(rel, data)
+            for rel, target in (base_links or {}).items():
+                (r / rel).parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(target, r / rel)
+            staged_links.clear()
+            for args in raw:
+                if args[0] == "base":
+                    staged_links.append(args[1])
+            local = commit()
+            _g(r, "update-ref", "refs/remotes/origin/main", local)
+            for src, dst in moves:
+                (r / dst).parent.mkdir(parents=True, exist_ok=True)
+                if (r / dst).exists() or (r / dst).is_symlink():
+                    _g(r, "rm", "-q", "-r", dst)
+                _g(r, "mv", src, dst)
+            for rel in deletes:
+                _g(r, "rm", "-q", "-r", rel)
+            for rel, data in (writes or {}).items():
+                if (r / rel).is_symlink():
+                    (r / rel).unlink()
+                write(rel, data)
+            for rel, target in (links or {}).items():
+                (r / rel).parent.mkdir(parents=True, exist_ok=True)
+                if (r / rel).is_symlink() or (r / rel).exists():
+                    (r / rel).unlink()
+                os.symlink(target, r / rel)
+            for args in raw:
+                if args[0] == "head":
+                    staged_links[:] = [args[1]]
+            commit()
+            staged_links.clear()
+            res = run_h7(local)
+            fresh()
+            return res
+
+        def appended(path, text):
+            return contents[path] + text if path in contents else text
+
+        RV = "python/run_vision.py"
+        E = "os.environ.get('GVD_MOD')"
+
+        blocked = {
+            # Skeptic R3 completion findings 1-4 and Breaker N01/N02.
+            "P01 returned module __import__": {RV: f"\nimport os\n_m = __import__('importlib').import_module({E})\n"},
+            "N01 returned module env subscript": {RV: "\n__import__('importlib').import_module(__import__('os').environ['GVD_MOD'])\n"},
+            "P02 importlib returns runpy": {RV: f"\nimport os, importlib\nimportlib.import_module('runpy').run_module({E})\n"},
+            "c06 returned builtins": {RV: "\nimport os\n_m = __import__('builtins').__import__(os.environ.get('GVD_MOD'))\n"},
+            "c11 returned builtins dict": {RV: "\nimport os, importlib\n_m = importlib.import_module('builtins').__dict__['__import__'](os.environ.get('GVD_MOD'))\n"},
+            "R4 assigned returned module": {RV: f"\nimport os\n_lib = __import__('importlib')\n_m = _lib.import_module({E})\n"},
+            "R4 returned module getattr": {RV: f"\nimport os\n_m = getattr(__import__('importlib'), 'import_module')({E})\n"},
+            "R4 unresolved returned module": {RV: f"\nimport os\n_m = __import__(os.environ.get('GVD_LIB')).import_module({E})\n"},
+            "P23 function __globals__": {RV: f"\nimport os, importlib\ndef _g():\n    pass\n_m = _g.__globals__['importlib'].import_module({E})\n"},
+            "P15 helper dynamic import constant": {RV: "\nimport importlib\n_h = importlib.import_module('scripts.helper_h')\n_h.load()\n",
+                                                   "scripts/helper_h.py": H21_LOAD},
+            "h06 helper via exec import": {RV: "\nexec('import helper_h')\n", "scripts/helper_h.py": H21_LOAD},
+            "R4 helper via __import__": {RV: "\n_h = __import__('helper_h')\n", "scripts/helper_h.py": H21_LOAD},
+            "P17 helper dynamic load": {RV: "\nimport hdyn\nhdyn.load()\n",
+                                        "python/hdyn.py": f"import os, importlib\ndef load():\n    return importlib.import_module({E})\n"},
+            "h01 scripts helper dynamic load": {RV: "\nfrom scripts import helper_h\n",
+                                                "scripts/helper_h.py": f"import os, importlib\ndef load():\n    return importlib.import_module({E})\n"},
+        }
+        for label, files in blocked.items():
+            writes = {k: appended(k, v) if k in contents else v for k, v in files.items()}
+            res = scenario(writes=writes)
+            record("H21 repro " + label, [not res[0] and "FAIL H7" in res[1]], [res])
+
+        # Symlinks under scripts/ that point at the diffusion package or hook.
+        symlink_cases = [
+            ("N02 scripts symlink package", None, {"scripts/s": "../gvd/rv_diffuse"}, "\nfrom scripts.s import hook\n"),
+            ("P29 scripts helper_pkg symlink", None, {"scripts/helper_pkg": "../gvd/rv_diffuse"}, "\nfrom scripts.helper_pkg import hook\n"),
+            ("P28 scripts symlink file", None, {"scripts/helper_link.py": "../gvd/rv_diffuse/hook.py"}, "\nfrom scripts import helper_link\n"),
+            ("R4 scripts symlink via dynamic import", None, {"scripts/s": "../gvd/rv_diffuse"}, "\nimport importlib\nimportlib.import_module('scripts.s.hook')\n"),
+        ]
+        for label, _, links, text in symlink_cases:
+            res = scenario(writes={RV: contents[RV] + text}, links=links)
+            record("H21 repro " + label, [not res[0] and "FAIL H7" in res[1]], [res])
+        res = scenario(base_links={"scripts/s": "../gvd/rv_diffuse"}, writes={RV: contents[RV] + "\nfrom scripts.s import hook\n"})
+        record("H21 repro scripts symlink already in base", [not res[0] and "FAIL H7" in res[1]], [res])
+        res = scenario(base_writes={"scripts/helper_link.py": "x = 1\n"},
+                       writes={RV: contents[RV] + "\nfrom scripts import helper_link\n"},
+                       links={"scripts/helper_link.py": "../gvd/rv_diffuse/hook.py"})
+        record("H21 repro scripts helper changed into symlink", [not res[0] and "FAIL H7" in res[1]], [res])
+        res = scenario(writes={RV: contents[RV] + "\nfrom s import hook\n"}, links={"python/s": "../gvd/rv_diffuse"})
+        record("H21 control C02 python symlink stays blocked", [not res[0] and "FAIL H7" in res[1]], [res])
+
+        # Ignored submodules: .gitmodules ignore = all must not hide gitlink changes.
+        def gitlink(oid):
+            return ["update-index", "--add", "--cacheinfo", f"160000,{oid},gvd/rv_diffuse/sub"]
+
+        gm = '[submodule "s"]\n\tpath = gvd/rv_diffuse/sub\n\turl = ./s\n\tignore = all\n'
+        for label, ignored, update in (("N07 ignored submodule update", True, True),
+                                       ("N07b ignored submodule add", True, False),
+                                       ("C07 visible submodule update", False, True)):
+            bw = {".gitmodules": gm} if ignored else {}
+            raw = [("base", gitlink("1" * 40))] if update else []
+            raw.append(("head", gitlink("2" * 40)))
+            res = scenario(base_writes=bw, writes={RV: contents[RV] + "x = 1\n"}, raw=raw)
+            record("H21 repro " + label, [not res[0] and "FAIL H7" in res[1]], [res])
+
+        # Breaker minor gaps.
+        minor = {}
+        res = scenario(writes={"python/copied.py": contents[RV] + "import os as _os, importlib as _il\n_m = _il.import_module(_os.environ['GVD_MOD'])\n"})
+        minor["N05 copy of guarded file with dynamic load"] = res
+        res = scenario(moves=[("python/other.py", RV)],
+                       writes={RV: contents["python/other.py"] + "one_more = 1\n"})
+        minor["r24 rename-in modified source over existing guarded"] = res
+        res = scenario(writes={RV: contents["python/other.py"]})
+        minor["r08 copy unchanged other over existing guarded"] = res
+        nested = "__import__('gvd.' + 'rv_' + 'diffuse.hook')"
+        for _ in range(4):
+            nested = "exec(" + repr(nested) + ")"
+        minor["c39 nested exec depth 4"] = scenario(writes={RV: contents[RV] + nested + "\n"})
+        for label, res in minor.items():
+            record("H21 repro " + label, [not res[0] and "FAIL H7" in res[1]], [res])
+        res = scenario(writes={"python/cr.py": b"# comment\rx = 1\ry = 'rv_diffuse'\r"})
+        record("H21 repro d07 CR-only forbidden file fails without crash",
+               [not res[0] and "CRASH" not in res[1]], [res])
+        res = scenario(writes={"python/cr_ok.py": b"# comment\rx = 1\r"})
+        record("H21 benign CR-only file passes without crash", [res[0] and "CRASH" not in res[1]], [res])
+
+        # Breaker false positives: these must pass.
+        benign = {
+            "p08 ModuleSpec type hint": "from __future__ import annotations\nimport importlib.machinery\ndef f(x: importlib.machinery.ModuleSpec):\n    return x\n",
+            "p13 parameter named eval": "def f(eval):\n    return eval\n",
+            "p17 getattr json dynamic": "import json\nv = getattr(json, key)\n",
+            "p30 local exec variable": "def f():\n    exec = []\n    return exec\n",
+        }
+        for label, text in benign.items():
+            res = scenario(writes={RV: contents[RV] + text})
+            record("H21 benign " + label, [res[0]], [res])
+        res = scenario(deletes=["outside/loader.py"], writes={"python/runtime/heartbeat.py": "fresh = 1\n"})
+        record("H21 benign t04 delete unrelated plus add new safety file", [res[0]], [res])
+
+        # Regression probes for mutants that survived R3 (Skeptic S*, Breaker B*/R*).
+        probes = {
+            "S04": {RV: "\n_m = __builtins__['ex' + 'ec'](name)\n"},
+            "S05": {RV: "\nimport importlib\n_f = importlib.__dict__['reload']\n"},
+            "S06": {RV: "\nimport os\n_f = getattr(os, 'import_' + 'module')\n"},
+            "S10": {RV: "\nfrom builtins import exec as _e\n_e(name)\n"},
+            "S12": {RV: "\nimport pydoc\npydoc.help(name)\n"},
+            "S13": {RV: "\nimport pkgutil\n_f = pkgutil.iter_modules\n"},
+            "S14": {RV: "\nimport importlib\nfoo(vars(importlib))\n"},
+            "S15": {RV: "\nimport importlib.util\nimportlib.util.module_from_spec(spec)\n"},
+            "S17": {RV: "\n_g = getattr\n"},
+            "S19": {RV: "\nimport importlib\n_f = importlib.reload\n"},
+            "S20": {RV: "\nimport importlib\n_f = importlib.__dict__[name]\n"},
+            "S30": {RV: "\nfrom importlib.util import spec_from_file_location\nspec_from_file_location('json', 3)\n"},
+            "B20": {RV: "\nimport os, importlib\nname = os.environ.get('GVD_MOD')\nm = getattr(importlib, 'import_module')(name)\n"},
+            "B23": {RV: "\nimport importlib as I\nf = getattr(I, attr)\nf(name)\n"},
+            "B25": {RV: "\nimport builtins\nbuiltins.exec(name)\n"},
+            "B26": {RV: "\nimport pkgutil\nm = pkgutil.resolve_name('runpy')\nf = m.run_path\nf(name)\n"},
+            "B30": {RV: "\nimport runpy\nf = getattr(runpy, attr)\n"},
+            "B31": {RV: "\nimport builtins\nf = getattr(builtins, attr)\n"},
+            "B34": {RV: "\nm = __import__('gvd', fromlist=fl)\n"},
+            "B43": {RV: "\ndef (:\nx = mod.SmoothHook\n"},
+            "B53": {"python/new_upper.py": "import GVD\n"},
+            "B54": {RV: "\nimport importlib\nm = importlib.import_module(*args)\n"},
+            "B55": {RV: "\nimport importlib\nm = importlib.import_module(**kw)\n"},
+            "R09": {RV: "\nimport importlib\nlib = importlib.reload\n"},
+            "R10": {RV: "\nimport importlib\nimportlib._bootstrap._find_and_load(name)\n"},
+            "R12": {RV: "\nimport builtins\nx = builtins.getattr\n"},
+            "R14": {RV: "\nm = globals()[key](name)\n"},
+            "S29": {RV: "\nimport bare_helper\n", "scripts/bare_helper.py": "import importlib\ndef load():\n    return importlib.import_module('gvd.' + 'rv_' + 'diffuse.hook')\n"},
+        }
+        for label, files in probes.items():
+            writes = {k: appended(k, v) if k in contents else v for k, v in files.items()}
+            res = scenario(writes=writes)
+            record("H21 mutant " + label, [not res[0] and "FAIL H7" in res[1]], [res])
+
+        res = scenario(writes={RV: "../gvd/rv_diffuse/hook.py"}, links={RV: "../gvd/rv_diffuse/hook.py"})
+        record("H21 mutant S23 type change guarded file to symlink", [not res[0] and "FAIL H7" in res[1]], [res])
+
+        # File-scope mutants need base files that the default fixture lacks.
+        fresh()
+        write("python/viz/cam_warp.py", "warp = 1\n" * 12)
+        write("python/runtime/heartbeat_seed.py", "hb = 1\n")
+        local = commit()
+        _g(r, "update-ref", "refs/remotes/origin/main", local)
+
+        def step(fn):
+            fn()
+            commit()
+            res = run_h7(local)
+            _g(r, "reset", "-q", "--hard", local)
+            return res
+
+        def mv(src, dst):
+            def go():
+                if (r / dst).exists():
+                    _g(r, "rm", "-q", dst)
+                _g(r, "mv", src, dst)
+            return go
+
+        res = step(mv("python/viz/cam_warp.py", RV))
+        record("H21 mutant S24 move other file over guarded file", [not res[0] and "FAIL H7" in res[1]], [res])
+        res = step(lambda: (write("outside/new_source.txt", "same = 1\n"), write("python/runtime/new_aeb.py", "same = 1\n")))
+        record("H21 mutant S25 copy from unchanged source into new guarded name", [not res[0] and "FAIL H7" in res[1]], [res])
+
+        def rename_edit():
+            _g(r, "mv", "python/viz/cam_warp.py", "python/runtime/heartbeat_new.py")
+            write("python/runtime/heartbeat_new.py", "warp = 1\n" * 12 + "edited = 1\n")
+        res = step(rename_edit)
+        record("H21 mutant S26 rename with edit into new guarded name", [not res[0] and "FAIL H7" in res[1]], [res])
+        res = step(mv("python/viz/cam_warp.py", RV))
+        record("H21 mutant R04 exact move over existing guarded file", [not res[0] and "FAIL H7" in res[1]], [res])
+        res = step(lambda: (write("gvd/rv_diffuse./extra.py", "x = 1\n"), write(RV, contents[RV] + "x = 1\n")))
+        record("H21 mutant R06 trailing dot diffusion dir", [not res[0] and "FAIL H7" in res[1]], [res])
+        fresh()
+
+
+
+
+def h22_runtime_backstop():
+    """Import and exec every python/ entrypoint with diffusion off; no gvd.rv_diffuse module may load.
+
+    GVD_MOD is set to gvd.rv_diffuse.hook so an env-driven loader would be visible.
+    Side effects are stubbed: no camera, no BeamNG, argv is --help.
+    """
+    import subprocess as sp
+    root = ROOT
+    entries = []
+    for path in sorted((root / "python").rglob("*.py")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if "__main__" in text:
+            entries.append(path.relative_to(root).as_posix())
+    check("H22 runtime backstop found python/ entrypoints", bool(entries), str(entries[:3]))
+    runner = r"""
+import os, sys, runpy
+os.environ["GVD_MOD"] = "gvd.rv_diffuse.hook"
+sys.argv = [sys.argv[1], "--help"]
+target = sys.argv[0]
+mode = os.environ.get("H22_MODE", "import")
+try:
+    if mode == "exec":
+        runpy.run_path(target, run_name="__main__")
+    else:
+        rel = os.path.relpath(target, os.getcwd())
+        mod = rel[:-3].replace(os.sep, ".")
+        __import__(mod)
+except SystemExit:
+    pass
+except BaseException as exc:
+    print("ENTRY_ERROR", type(exc).__name__, exc)
+loaded = sorted(m for m in sys.modules if m == "gvd.rv_diffuse" or m.startswith("gvd.rv_diffuse."))
+print("LOADED", ",".join(loaded))
+"""
+    leaks = []
+    errors = []
+    for rel in entries:
+        for mode in ("import", "exec"):
+            env = os.environ.copy()
+            env["GVD_MOD"] = "gvd.rv_diffuse.hook"
+            env["H22_MODE"] = mode
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            try:
+                cp = sp.run([sys.executable, "-c", runner, str(root / rel)], cwd=root, env=env,
+                            capture_output=True, text=True, timeout=40)
+            except sp.TimeoutExpired:
+                errors.append(f"{rel} {mode} timeout")
+                continue
+            out = (cp.stdout or "") + (cp.stderr or "")
+            loaded = ""
+            for line in out.splitlines():
+                if line.startswith("LOADED"):
+                    loaded = line[len("LOADED"):].strip()
+            if loaded:
+                leaks.append(f"{rel} {mode}: {loaded}")
+            if "ENTRY_ERROR" in out and mode == "import":
+                errors.append(f"{rel} {mode}: " + out.split("ENTRY_ERROR", 1)[1].splitlines()[0][:120])
+    check("H22 entrypoints do not load gvd.rv_diffuse", not leaks, str(leaks[:4]))
+    # Import errors are recorded but do not hide a diffusion load. Exec may exit via argparse.
+    print("INFO H22 entrypoints = " + str(len(entries)) + " import errors = " + str(errors[:6]), flush=True)
+
+    # Runtime confirmation that the R4 repro snippets do load diffusion when executed.
+    repros = {
+        "P01": "import os\n_m = __import__('importlib').import_module(os.environ.get('GVD_MOD'))\n",
+        "N01": "__import__('importlib').import_module(__import__('os').environ['GVD_MOD'])\n",
+        "P02": "import os, importlib\nimportlib.import_module('runpy').run_module(os.environ.get('GVD_MOD'))\n",
+        "P23": "import os, importlib\ndef _g():\n    pass\n_m = _g.__globals__['importlib'].import_module(os.environ.get('GVD_MOD'))\n",
+    }
+    missed = []
+    for label, src in repros.items():
+        env = os.environ.copy()
+        env["GVD_MOD"] = "gvd.rv_diffuse.hook"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        code = src + "\nimport sys\nprint('LOADED', ','.join(sorted(m for m in sys.modules if m.startswith('gvd.rv_diffuse'))))\n"
+        cp = sp.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, timeout=40)
+        out = (cp.stdout or "") + (cp.stderr or "")
+        if "gvd.rv_diffuse" not in out:
+            missed.append(label + ": " + out[-200:])
+    check("H22 repro snippets load gvd.rv_diffuse at runtime", not missed, str(missed[:3]))
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content, h20_fail_closed_references_and_files):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content, h20_fail_closed_references_and_files, h21_r4_returned_modules_helpers_and_files, h22_runtime_backstop):
         fn()
     nf = RES.count(False)
     if GOLDEN_DRIFT:

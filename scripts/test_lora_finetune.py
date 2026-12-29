@@ -16,6 +16,7 @@ Runs under pytest and as a stdlib script (python scripts/test_lora_finetune.py).
 """
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
@@ -132,6 +133,8 @@ def test_l2_validate_only_ok_on_pipe():
     try:
         ds = base / "ds"
         ds.mkdir()
+        import numpy as np
+        np.savez(ds / "pair.npz", rv=np.zeros((2, 2, 3), dtype=np.uint8))
         for target in ("driving_lora", "rv_diffusion_lora"):
             cp, pipe = validate(ui_argv(ds, target, out=base / "out"), nonce="n0nce_" + target)
             assert cp.returncode == 0, (cp.returncode, cp.stderr[-500:])
@@ -200,6 +203,8 @@ def test_l4_validate_only_no_side_effects():
     try:
         ds = base / "ds"
         ds.mkdir()
+        import numpy as np
+        np.savez(ds / "pair.npz", rv=np.zeros((2, 2, 3), dtype=np.uint8))
         work = base / "cwd"
         work.mkdir()
         before = _snapshot(base)
@@ -219,6 +224,10 @@ def test_l4_validate_only_no_side_effects():
             os.close(lr_fd)
             os.close(r_fd)
             data = json.loads(log.decode())
+            if "bad_target" in args:
+                assert data["code"] != 0, data
+            else:
+                assert data["code"] == 0, data
             assert data["events"] == [], f"validate-only side effects: {data['events']}"
         assert _snapshot(base) == before, "validate-only changed the temp dir"
     finally:
@@ -360,11 +369,203 @@ def test_l11_negative_edges():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def _gvd_imports(tree):
+    bad = []
+    for n in ast.walk(tree):
+        mods = []
+        if isinstance(n, ast.Import):
+            mods = [a.name for a in n.names]
+        elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
+            mods = [n.module]
+        elif isinstance(n, ast.Call):
+            fn = n.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ""
+            if name in ("import_module", "__import__") and n.args and isinstance(n.args[0], ast.Constant):
+                if isinstance(n.args[0].value, str):
+                    mods = [n.args[0].value]
+        for m in mods:
+            if m.casefold() == "gvd" or m.casefold().startswith("gvd."):
+                bad.append((n.lineno, m))
+    return bad
+
+
+def test_l12_no_gvd_imports_in_train():
+    bad = []
+    for p in sorted((ROOT / "python" / "train").rglob("*.py")):
+        for line, mod in _gvd_imports(ast.parse(p.read_text(encoding="utf-8"))):
+            bad.append(f"{p.relative_to(ROOT)}:{line}: {mod}")
+    assert not bad, bad
+    for src in ("import gvd.rv_diffuse.lora_job", "from gvd.rv_diffuse import lora_job",
+                "def f():\n    from gvd import rv_diffuse", "importlib.import_module('gvd.rv_diffuse')"):
+        assert _gvd_imports(ast.parse(src.replace("\\n", "\n"))), src
+    assert not _gvd_imports(ast.parse("import python.train\nfrom gvdish import x".replace("\\n", "\n")))
+
+
+def _tiny_npz(ds: Path) -> None:
+    import numpy as np
+    ds.mkdir(parents=True, exist_ok=True)
+    np.savez(ds / "pair.npz", rv=np.zeros((2, 2, 3), dtype=np.uint8))
+
+
+def test_l13_rv_runs_as_subprocess_and_reads_status():
+    from unittest import mock
+    from python.train import lora_finetune as L
+
+    base = _tmp()
+    try:
+        ds = base / "ds"
+        _tiny_npz(ds)
+        out = base / "out"
+        ns = L.build_parser().parse_args([*ui_argv(ds, "rv_diffusion_lora", out=out), "--steps", "2"])
+        cfg = L.check_config(ns)
+        calls = []
+
+        class FakeProc:
+            def __init__(self, cmd, **kw):
+                calls.append((list(cmd), kw))
+                self.returncode = None
+                self.polls = 0
+
+            def _write(self, final=False):
+                out.mkdir(parents=True, exist_ok=True)
+                ck = out / "adapter.safetensors"
+                st = {"state": "done" if final else "running", "step": 2 if final else 1, "steps": 2,
+                      "loss": 0.2 if final else 0.4, "error": None, "result": None}
+                (out / "status.json").write_text(json.dumps(st))
+                if final:
+                    ck.write_bytes(b"test")
+                    (out / "result.json").write_text(json.dumps(
+                        {"ok": True, "steps": 2, "losses": [0.4, 0.2], "loss_last": 0.2, "ckpt": str(ck)}))
+
+            def poll(self):
+                self.polls += 1
+                if self.polls == 1:
+                    self._write(False)
+                else:
+                    self._write(True)
+                    self.returncode = 0
+                return self.returncode
+
+            def wait(self, timeout=None):
+                while self.poll() is None:
+                    pass
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def kill(self):
+                self.returncode = -9
+
+        before = set(sys.modules)
+        with mock.patch.object(subprocess, "Popen", FakeProc), mock.patch.object(L.time, "sleep", lambda *_: None):
+            rc = L.run_rv(cfg)
+        assert rc == 0
+        assert len(calls) == 1, calls
+        cmd, kw = calls[0]
+        assert cmd[:3] == [sys.executable, "-m", "gvd.rv_diffuse.lora_job"], cmd
+        assert not kw.get("shell", False)
+        values = dict(zip(cmd[3::2], cmd[4::2]))
+        assert values["--input-dir"] == str(ds), cmd
+        assert values["--output-dir"] == str(out), cmd
+        assert values["--steps"] == "2" and values["--rank"] == "8" and values["--batch"] == "1", cmd
+        assert values["--manifest"] == str(ROOT / "data" / "rv_diffuse_split_v2.json"), cmd
+        assert not [m for m in set(sys.modules) - before if m == "gvd" or m.startswith("gvd.")]
+        st, rows = _check_monitor_files(out, 2)
+        assert [r["loss"] for r in rows] == [0.4, 0.2], rows
+
+        failed_out = base / "failed"
+
+        class FailProc(FakeProc):
+            def __init__(self, cmd, **kw):
+                self.returncode = 1
+                failed_out.mkdir(exist_ok=True)
+                (failed_out / "result.json").write_text(json.dumps({"ok": False, "error": "child failed"}))
+                (failed_out / "status.json").write_text(json.dumps({"state": "failed", "step": 0, "error": "child failed"}))
+
+            def poll(self):
+                return self.returncode
+
+        with mock.patch.object(subprocess, "Popen", FailProc), mock.patch.object(L.time, "sleep", lambda *_: None):
+            rc = L.run_rv(dict(cfg, output_dir=str(failed_out)))
+        assert rc != 0
+        st = json.loads((failed_out / "status.json").read_text())
+        assert st["state"] == "failed" and "child failed" in st["error"], st
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _live_rejected(args, out):
+    """Run the live CLI path in-process; fail the test if it reaches training."""
+    import contextlib
+    import io
+    from unittest import mock
+    from python.train import lora_finetune as L
+
+    err = io.StringIO()
+    with mock.patch.object(L, "run_rv", side_effect=AssertionError("invalid RV run reached training")) as run:
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            rc = L.main(args)
+        assert not run.called, "invalid RV run reached training"
+    return rc, err.getvalue()
+
+
+def test_l14_rv_requires_npz_or_explicit_synthetic():
+    base = _tmp()
+    try:
+        ds = base / "ds"
+        ds.mkdir()
+        for tier in ("tiny", "small"):
+            out = base / f"out_{tier}"
+            args = [*ui_argv(ds, "rv_diffusion_lora", out=out), "--tier", tier]
+            rc, msg = _live_rejected(args, out)
+            assert rc != 0, (tier, rc)
+            assert ".npz" in msg and "--synthetic-pairs" in msg, msg
+            cp = run_mod([*args, "--dry-run"])
+            assert cp.returncode != 0, (tier, cp.stdout)
+            msg = cp.stderr + cp.stdout
+            assert ".npz" in msg and "--synthetic-pairs" in msg, msg
+            cp, pipe = validate(args)
+            assert cp.returncode != 0 and b"GVD_VALIDATE_OK" not in pipe, (cp.stderr, pipe)
+            assert not out.exists()
+        explicit = [*ui_argv(ds, "rv_diffusion_lora", out=base / "syn"), "--synthetic-pairs"]
+        cp, pipe = validate(explicit)
+        assert cp.returncode == 0 and pipe.rstrip(b"\n") == b"GVD_VALIDATE_OK abc123", (cp.stderr, pipe)
+        cp = run_mod([*explicit, "--dry-run"])
+        assert cp.returncode == 0, cp.stderr
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_l15_rv_rejects_nondefault_alpha():
+    base = _tmp()
+    try:
+        ds = base / "ds"
+        _tiny_npz(ds)
+        args = ui_argv(ds, "rv_diffusion_lora", out=base / "out", alpha=32.0)
+        rc, msg = _live_rejected(args, base / "out")
+        assert rc != 0
+        assert "alpha" in msg and "rv_diffusion_lora" in msg, msg
+        cp = run_mod([*args, "--dry-run"])
+        assert cp.returncode != 0, cp.stdout
+        msg = cp.stderr + cp.stdout
+        assert "alpha" in msg and "rv_diffusion_lora" in msg, msg
+        cp, pipe = validate(args)
+        assert cp.returncode != 0 and b"GVD_VALIDATE_OK" not in pipe
+        assert not (base / "out").exists()
+        cp, pipe = validate(ui_argv(ds, "rv_diffusion_lora", alpha=16.0))
+        assert cp.returncode == 0 and b"GVD_VALIDATE_OK" in pipe, cp.stderr
+        cp, pipe = validate(ui_argv(ds, "driving_lora", alpha=32.0))
+        assert cp.returncode == 0 and b"GVD_VALIDATE_OK" in pipe, cp.stderr
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 TESTS = [test_l1_ui_argv_parses, test_l2_validate_only_ok_on_pipe, test_l3_validate_only_invalid_nonzero,
          test_l4_validate_only_no_side_effects, test_l5_unsupported_fails_clearly,
          test_l6_driving_dry_run_real_clips, test_l7_driving_two_cpu_steps_real_clips,
          test_l8_driving_lora_base_frozen_adapters_small, test_l9_rv_diffusion_delegates_tiny,
-         test_l10_main_trainer_lr_unchanged, test_l11_negative_edges]
+         test_l10_main_trainer_lr_unchanged, test_l11_negative_edges, test_l12_no_gvd_imports_in_train, test_l13_rv_runs_as_subprocess_and_reads_status, test_l14_rv_requires_npz_or_explicit_synthetic, test_l15_rv_rejects_nondefault_alpha]
 REAL = {test_l6_driving_dry_run_real_clips, test_l7_driving_two_cpu_steps_real_clips}
 
 

@@ -1575,7 +1575,7 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             return isinstance(x, ast.Constant) and x.value is True
 
         banned_members = {
-            "ctypes.pythonapi", "types.CodeType", "types.FunctionType", "types.LambdaType",
+            "ctypes.pythonapi", "ctypes.PyDLL", "ctypes.pydll", "types.CodeType", "types.FunctionType", "types.LambdaType",
             "yaml.load", "yaml.load_all", "yaml.unsafe_load", "yaml.unsafe_load_all",
             "yaml.full_load", "yaml.full_load_all", "yaml.Loader", "yaml.UnsafeLoader", "yaml.FullLoader",
             "yaml.CLoader", "yaml.CUnsafeLoader", "yaml.CFullLoader",
@@ -1680,6 +1680,94 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
         def sink(n, detail):
             add("import or execution sink not allowed", n, detail + ": " + ast.unparse(n))
 
+        # R4.12: the only pythonapi member allowed is this exact attribute.
+        exempt_pythonapi = set()
+        for n in nodes:
+            if (isinstance(n, ast.Attribute) and n.attr == "PyThreadState_SetAsyncExc"
+                    and isinstance(n.ctx, ast.Load)
+                    and isinstance(n.value, ast.Attribute) and n.value.attr == "pythonapi"
+                    and isinstance(n.value.value, ast.Name)
+                    and symbols(n.value) == {"ctypes.pythonapi"}
+                    and symbols(n.value.value) == {"ctypes"}):
+                exempt_pythonapi.add(id(n.value))
+
+        dll_types = {"ctypes.CDLL", "ctypes.WinDLL", "ctypes.OleDLL", "ctypes.PyDLL"}
+
+        def member(x):
+            if isinstance(x, ast.Attribute):
+                return x.value, x.attr
+            if isinstance(x, ast.Subscript):
+                return x.value, fold(x.slice)
+            if isinstance(x, ast.Call):
+                fs = canonical(x.func)
+                if fs & {"getattr"} and x.args:
+                    key = arg(x, 1, "name")
+                    return x.args[0], fold(key) if isinstance(key, ast.AST) else U
+                if isinstance(x.func, ast.Attribute) and x.func.attr in ("__getattribute__", "__getitem__"):
+                    return x.func.value, fold(x.args[0]) if x.args else U
+            return None, U
+
+        ctype_names = {}
+        ctype_cache = {}
+
+        def ctypes_kind(x):
+            if not isinstance(x, ast.AST):
+                return frozenset()
+            if id(x) in ctype_cache:
+                return ctype_cache[id(x)]
+            kinds = set()
+            ss = symbols(x)
+            if ss & dll_types:
+                kinds.add("constructor")
+            if ss & {"ctypes.cdll", "ctypes.windll", "ctypes.pydll", "ctypes.oledll"}:
+                kinds.add("loader")
+            if "ctypes.pythonapi" in ss:
+                kinds.add("handle")
+            if isinstance(x, ast.Name):
+                kinds.update(ctype_names.get(x.id, ()))
+            elif isinstance(x, ast.Call):
+                if "ctypes.LibraryLoader" in symbols(x.func):
+                    kinds.add("loader")
+                fk = ctypes_kind(x.func)
+                if fk & {"constructor", "load"}:
+                    kinds.add("handle")
+            if isinstance(x, (ast.Attribute, ast.Subscript)) or (
+                isinstance(x, ast.Call) and canonical(x.func) & {"getattr"}
+            ):
+                receiver, key = member(x)
+                if "loader" in ctypes_kind(receiver):
+                    if key == "LoadLibrary":
+                        kinds.add("load")
+                    elif not (isinstance(x, ast.Attribute) and key.startswith("_")):
+                        kinds.add("handle")
+            result = frozenset(kinds)
+            ctype_cache[id(x)] = result
+            return result
+
+        while b"ctypes" in (data.encode() if isinstance(data, str) else data):
+            changed = False
+            for name, value in assignments:
+                new = set(ctype_names.get(name, ())) | ctypes_kind(value)
+                if new != ctype_names.get(name, set()):
+                    ctype_names[name] = new
+                    ctype_cache.clear()
+                    changed = True
+            if not changed:
+                break
+
+        def check_ctypes_member(n, receiver, key):
+            if "handle" not in ctypes_kind(receiver):
+                return
+            if not isinstance(key, (str, int)) or isinstance(key, bool):
+                sink(n, "dynamic ctypes library lookup")
+            elif isinstance(n, ast.Subscript):
+                return
+            elif "ctypes.pythonapi" in symbols(receiver):
+                if not (isinstance(n, ast.Attribute) and id(receiver) in exempt_pythonapi):
+                    sink(n, "Python C API")
+            elif isinstance(key, str) and key.startswith(("Py", "_Py")):
+                sink(n, "Python C API")
+
         for n in nodes:
             if isinstance(n, ast.Import):
                 for a in n.names:
@@ -1698,6 +1786,8 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                 if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
                     continue
                 values = symbols(n)
+                if id(n) in exempt_pythonapi:
+                    values = values - {"ctypes.pythonapi"}
                 if values & banned_members:
                     sink(n, "execution sink")
             elif isinstance(n, ast.Subscript):
@@ -1766,6 +1856,15 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                 elif fs & {"functools.partial"} and is_partial_dict(n):
                     if any(banned_key(a) for a in n.args[2:]):
                         sink(n, "partial dictionary lookup")
+
+        for n in nodes:
+            if isinstance(n, (ast.Attribute, ast.Subscript, ast.Call)):
+                receiver, key = member(n)
+                if receiver is not None:
+                    check_ctypes_member(n, receiver, key)
+            if isinstance(n, ast.Call) and canonical(n.func) & {"getattr"} and len(n.args) >= 2:
+                if symbols(n) & {"ctypes.PyDLL", "ctypes.pydll", "ctypes.pythonapi"}:
+                    sink(n, "execution sink")
 
     # String annotations can be evaluated later by typing.get_type_hints or inspect.get_annotations.
     # Guarded files allow only plain dotted identifiers; other files retain the top-level string check.
@@ -2126,10 +2225,6 @@ def h7_safety():
     or execution. The remaining allowlisted modules are local package code or provide general
     data, math, concurrency, system, or I/O utilities.
 
-    After R4.11, a new fix item must be a non-allowlisted import that gets through or an
-    execution sink on an allowlisted module that this audit missed. Everything else is a
-    scope limit.
-
     Threat model: H7 is a static tripwire for direct and lightly obfuscated loads, not a
     sandbox. Only named public stdlib/attrs APIs and constant keys or attributes are in scope.
     Anything that needs computed names, containers, parameters or callbacks is a scope limit
@@ -2147,6 +2242,13 @@ def h7_safety():
     Also out of scope: iterating a dictionary with items(), a key assigned more than once, and
     a custom __reduce__ invoked through copy. Accepted false positive: reading an unrelated
     dictionary with a key such as 'get_type_hints' fails closed.
+
+    H7 is a review tripwire against accidental or plausible hook loads, not a sandbox.
+    Deliberate evasion through reflection, re-exported modules (Breaker r411 groups 1–5),
+    interpreters (sh -c, os.popen), FFI (dlsym/cast, find_library('c').system) or
+    deserializers is out of scope, because anyone who could write it could also edit H7.
+    Review is the boundary. New bar: a finding counts only if a non-malicious contributor
+    might plausibly write it and it loads the hook without H7 noticing.
     """
     def read_blob_quiet(commit, path):
         cp = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
@@ -5470,6 +5572,15 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.11 numpy pickle', {'python/run_vision.py': "import numpy as np\nnp.load('a.npy', allow_pickle=True)\n"}, 'blocked'),
         ('R4.11 getattr get_code', {'python/run_vision.py': "def run(loader):\n    return getattr(loader, 'get_' + 'code')('x')\n"}, 'blocked'),
         ('R4.11 safe controls', {'python/run_vision.py': "import yaml, torch, numpy as np, sys, subprocess, json\nyaml.safe_load('a: 1')\nyaml.safe_load_all('a: 1')\ntorch.load('model.pt', weights_only=True)\nnp.load('a.npy', allow_pickle=False)\nsubprocess.Popen([sys.executable, '-m', 'worker'])\nimport importlib\nimportlib.import_module('json')\n"}, 'allowed'),
+    ])
+    cases.extend([
+        ('R4.12 e7run', {'python/run_vision.py': 'import ctypes\nctypes.PyDLL(None).PyRun_SimpleString(b\'print("PWNED")\')\n'}, 'blocked'),
+        ('R4.12 e7b', {'python/run_vision.py': 'import ctypes, sys\nctypes.CDLL(None).PyRun_SimpleString(b\'print("PWNED2")\')\n'}, 'blocked'),
+        ('R4.12 e7c', {'python/run_vision.py': 'import ctypes\nctypes.pydll.LoadLibrary(None)\n'}, 'blocked'),
+        ('R4.12 pythonapi PyObject_CallObject', {'python/run_vision.py': 'import ctypes\nctypes.pythonapi.PyObject_CallObject\n'}, 'blocked'),
+        ('R4.12 CDLL None Python API', {'python/run_vision.py': "import ctypes\nlib = ctypes.CDLL(None)\nlib.PyRun_SimpleString(b'pass')\n"}, 'blocked'),
+        ('R4.12 pythonapi exemption', {'python/run_vision.py': 'import ctypes\nctypes.pythonapi.PyThreadState_SetAsyncExc(1, None)\n'}, 'allowed'),
+        ('R4.12 native library control', {'python/run_vision.py': 'import ctypes\nk = ctypes.windll.kernel32\nk.GetCurrentProcess()\nctypes.CDLL(None).getpid()\n'}, 'allowed'),
     ])
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:

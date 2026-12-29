@@ -1415,6 +1415,178 @@ def check_fitter_survivor_pins(tmp: Path) -> None:
         raise AssertionError("--out should be required")
 
 
+def check_rework_survivors(tmp: Path) -> None:
+    """Distinguish each survivor that the previous mutation review left unclassified."""
+    import contextlib
+    import io
+    from types import SimpleNamespace
+    import python.perception.detect as det_mod
+
+    # F0_455: one-knot isotonic map is constant; a two-knot map interpolates.
+    one = eh.IsotonicMap(x=np.array([0.4]), y=np.array([0.8]))
+    assert np.array_equal(one(np.array([0.0, 0.4, 1.0])), np.array([0.8, 0.8, 0.8]))
+    two = eh.IsotonicMap(x=np.array([0.2, 0.6]), y=np.array([0.1, 0.9]))
+    assert np.allclose(two(np.array([0.4])), [0.5])
+
+    # F0_715: default isotonic y is empty, like default x.
+    empty = eh.IsotonicMap()
+    assert empty.x.shape == (0,) and empty.y.shape == (0,)
+    assert empty.y.dtype == np.float64
+    assert empty.is_monotone()
+
+    x, y = _data(60, 21)
+    h = eh.fit_head(x, y)
+    d = h.to_dict()
+
+    # F0_735: symmetry tolerance is 1e-9; an asymmetry of 1.5e-9 is rejected.
+    P = np.array(h.precision, dtype=np.float64, copy=True)
+    P[0, 1] += 1.5e-9
+    dd = dict(d)
+    dd["precision"] = [float(v).hex() for v in P.reshape(-1)]
+    try:
+        eh.EpistemicFusedHead.from_dict(dd)
+    except eh.EpistemicInputError as exc:
+        assert str(exc) == "precision not symmetric", exc
+    else:
+        raise AssertionError("precision asymmetry of 1.5e-9 was accepted")
+
+    # F1_107: missing position or direction gives no reference, even with future poses.
+    future = {"ego": {"pos": [0.0, 20.0, 0.0], "dir": [0.0, 1.0, 0.0]}}
+    assert fc.future_ego_x_at([{"ego": {"pos": [0.0, 0.0, 0.0]}}, future], 0) is None
+    assert fc.future_ego_x_at([{"ego": {"dir": [0.0, 1.0, 0.0]}}, future], 0) is None
+
+    # F1_250
+    pr = fc.progress_evaluator([{"ego_speed": 2.0}])
+    assert pr["source"] == "recorded ego speed_mps (independent of the head)", pr
+
+    # F1_274: empty inputs return nan without warnings.
+    assert math.isnan(fc._spearman(np.array([], dtype=float), np.array([], dtype=float)))
+
+    # F1_357: all_finite requires both probability and epistemic std to be finite.
+    class FakeHead:
+        base_rate = 0.5
+
+        def predict(self, xx):
+            return eh.EpistemicOutput(
+                p_consistent=np.array([0.2, 0.8], dtype=np.float32),
+                p_raw=np.array([0.2, 0.8], dtype=np.float32),
+                epistemic_std=np.array([0.1, float("inf")], dtype=np.float32),
+                valid=np.array([True, True]))
+    assert fc.evaluate(FakeHead(), np.zeros((2, F)), np.array([0.0, 1.0]))["all_finite"] is False
+
+    # F1_463: lane confidence above 1 is clipped to 1 before computing ECE.
+    yb = np.array([1.0, 0.0])
+    bl = fc.baseline_lane_conf(
+        [{"lane_conf": 1.8, "x_future_ego_10m": 0.0}, {"lane_conf": 0.5, "x_future_ego_10m": 3.0}], yb)
+    # bins: 1.0 matches, 0.5 matches partially with label 0 -> (0 + 0.5) / 2
+    assert abs(bl["ece_lane_conf_as_prob"] - 0.25) < 1e-12, bl
+
+    # F1_465
+    assert math.isnan(fc.baseline_lane_conf([], np.zeros(0))["frac_lane_conf_zero"])
+
+    # F1_488
+    aud = fc.detection_audit([
+        {"traffic_logged": True, "traffic_ego": [{"x": 0.0, "y": 20.0}], "veh_dets": [[0.0, 20.0 + i, 0.2 + 0.2 * i]]}
+        for i in range(3)])
+    assert abs(aud["spearman_closest_conf_vs_range_err"] - 1.0) < 1e-12, aud
+
+    # F1_293, F1_550, F1_618, F1_619
+    A = _recs(40, 31)
+    B = _recs(35, 32, shift=0.6)
+    rep = fc.cross_validate({"A": A, "B": B})
+    assert rep["protocol"] == "fit on one clip, evaluate on the other, both directions; two-clip result = cross-validation only"
+    for direction in rep["directions"]:
+        _, yy, _ = fc.records_to_xy(A if direction["fit_clip"] == "A" else B)
+        assert abs(direction["fit_base_rate"] - float(yy.mean())) < 1e-12, direction["fit_base_rate"]
+    assert rep["clips"]["A"]["frames_labeled"] == 40
+    assert rep["clips"]["B"]["frames_labeled"] == 35
+
+    # F1_617: report fit_base_rate nan for an evaluation-only stub fit on an empty set.
+    orig_fit = eh.fit_head
+    eh.fit_head = lambda *args, **kw: h
+    try:
+        r_empty = fc.cross_validate({"empty": [], "B": B})
+    finally:
+        eh.fit_head = orig_fit
+    assert r_empty["directions"][0]["fit_clip"] == "empty"
+    assert math.isnan(r_empty["directions"][0]["fit_base_rate"])
+    assert r_empty["directions"][1]["fit_base_rate"] == float(fc.records_to_xy(B)[1].mean())
+
+    # F1_546: any mismatch after loading makes the round-trip check false.
+    orig_load = fc.load_head
+    md = tmp / "rework_models"
+    md.mkdir(exist_ok=True)
+    try:
+        for field_name in ("p_consistent", "epistemic_std", "p_raw"):
+            def changed_load(path, field_name=field_name):
+                loaded = orig_load(path)
+                orig_predict = loaded.predict
+
+                def predict(xx, orig_predict=orig_predict):
+                    o = orig_predict(xx)
+                    arr = getattr(o, field_name).copy()
+                    arr[0] += np.float32(0.125)
+                    setattr(o, field_name, arr)
+                    return o
+                loaded.predict = predict
+                return loaded
+            fc.load_head = changed_load
+            rm = fc.cross_validate({"A": A, "B": B}, model_dir=md)
+            assert all(v["save_load_roundtrip_identical"] is False for v in rm["directions"]), field_name
+    finally:
+        fc.load_head = orig_load
+
+    # CLI: F1_395, F1_503 (= inside paths), F1_507 (reuse existing model dir).
+    pa = tmp / "records=A.json"
+    pb = tmp / "records=B.json"
+    pa.write_text(json.dumps(A), encoding="utf-8")
+    pb.write_text(json.dumps(B), encoding="utf-8")
+    out = tmp / "rework_report.json"
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = fc.main(["--records", "A=" + str(pa), "--records", "B=" + str(pb),
+                      "--model-dir", str(md), "--out", str(out)])
+    assert rc == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["sources"] == {"A": str(pa), "B": str(pb)}
+
+    # F1_499: CLI help shows the first line of the module docstring.
+    help_buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(help_buf):
+            fc.main(["--help"])
+    except SystemExit as exc:
+        assert exc.code == 0
+    else:
+        raise AssertionError("--help did not exit")
+    assert "P11A offline fitter: calibrated epistemic head" in help_buf.getvalue(), help_buf.getvalue()
+
+    # CLI --clip: F1_307, F1_397, F1_398, F1_599, F1_503.
+    made = []
+    seen = []
+    orig_make, orig_extract = det_mod.make_detector, fc.extract_clip
+
+    def fake_make(allow_synthetic=False):
+        det = SimpleNamespace(index=len(made))
+        made.append((det, allow_synthetic))
+        return det, None
+
+    def fake_extract(path, name, detector=None):
+        seen.append((path, name, detector))
+        return A if name == "A" else B
+
+    det_mod.make_detector = fake_make
+    fc.extract_clip = fake_extract
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = fc.main(["--clip", "A=/clips/a=1", "--clip", "B=/clips/b=2", "--out", str(out)])
+    finally:
+        det_mod.make_detector, fc.extract_clip = orig_make, orig_extract
+    assert rc == 0
+    assert len(made) == 1 and made[0][1] is False, made
+    assert [(p, n) for p, n, _ in seen] == [("/clips/a=1", "A"), ("/clips/b=2", "B")], seen
+    assert all(det is made[0][0] for _, _, det in seen), seen
+
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -1439,6 +1611,7 @@ def main() -> None:
             lambda: check_fitter_extract_clip(tmp),
             lambda: check_fitter_cli(tmp),
             lambda: check_fitter_survivor_pins(tmp),
+            lambda: check_rework_survivors(tmp),
             check_metrics,
             check_future_ego_reference,
             check_progress_and_detection_audit,

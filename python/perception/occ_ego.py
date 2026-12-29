@@ -221,6 +221,10 @@ class EgoEstimate:
     ok: bool
 
 
+# Same 1 ms minimum interval as the existing tracker and TechSession yaw-rate gate.
+MIN_EGO_DT = 0.001
+
+
 class EgoMotion:
     """Per-frame ego speed / yaw rate for ``OccTracker``. Default: camera VO."""
 
@@ -253,16 +257,20 @@ class EgoMotion:
         prev, self._prev = self._prev, (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
         prev_src, self._prev_clock_src = self._prev_clock_src, clock_src
         switched = prev is not None and prev_src is not None and prev_src != clock_src
-        if prev is None or (not switched and clock_t <= prev[2]):
+        dt = 0.1 if switched else (0.0 if prev is None else clock_t - prev[2])
+        if prev is None or not (math.isfinite(dt) and dt >= MIN_EGO_DT):
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
-        dt = 0.1 if switched else clock_t - prev[2]
         fwd, dyaw, score = occ_odometry(prev[0], prev[1], keys, cls, grid=self.grid,
                                         prev_obs=prev[3], cur_obs=obs_a, cams=cams, occl=occl)
         if score < VO_MIN_SCORE:
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
         else:
-            self._last = EgoEstimate(fwd / dt, dyaw / dt, self.source, True)
+            speed, yaw_rate = fwd / dt, dyaw / dt
+            if math.isfinite(speed) and math.isfinite(yaw_rate) and -20.0 <= speed <= 100.0 and -5.0 <= yaw_rate <= 5.0:
+                self._last = EgoEstimate(speed, yaw_rate, self.source, True)
+            else:
+                self._last = EgoEstimate(0.0, 0.0, self.source, False)
         return self._last
 
 

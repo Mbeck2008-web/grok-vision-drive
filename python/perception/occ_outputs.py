@@ -214,14 +214,44 @@ class OccTracker:
         from python.sensors.frame_slot import resolve_temporal_t
 
         clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
+        short = False
+        switched_reset = False
         if self._t is not None:
             switched = self._clock_src is not None and self._clock_src != clock_src
-            dt = 0.1 if switched else max(0.0, clock_t - self._t)
+            from python.perception.occ_ego import MIN_EGO_DT
+
+            dt = 0.1 if switched else clock_t - self._t
+            if not (math.isfinite(dt) and dt >= MIN_EGO_DT):
+                short = math.isfinite(dt) and dt >= 0.0
+                if not short:
+                    # Clock reset/rollover: move history to the new timeline without compensating.
+                    switched_reset = True
+                dt = 0.0
+            if dt > 1e6:
+                for tr in self.tracks:
+                    tr.hist = [(clock_t, tr.hist[-1][1], tr.hist[-1][2])]
+                dt = 0.0
+                short = True
             self._compensate(dt, float(ego_speed_mps), float(ego_yaw_rate))
             if switched:
                 # Move velocity-estimation history onto the new clock, preserving relative ages.
                 for tr in self.tracks:
-                    tr.hist = [(clock_t - 0.1 + (ht - self._t), hx, hy) for ht, hx, hy in tr.hist]
+                    moved = []
+                    for ht, hx, hy in tr.hist:
+                        age = self._t - ht
+                        stamp = clock_t - 0.1 - age
+                        if math.isfinite(age) and math.isfinite(stamp) and 0.0 <= age and abs(stamp - clock_t) <= 1e6:
+                            moved.append((stamp, hx, hy))
+                    tr.hist = moved if moved else [(clock_t - 0.1, tr.hist[-1][1], tr.hist[-1][2])]
+            elif switched_reset:
+                for tr in self.tracks:
+                    moved = []
+                    for ht, hx, hy in tr.hist:
+                        age = self._t - ht
+                        stamp = clock_t - age
+                        if math.isfinite(age) and math.isfinite(stamp) and 0.0 <= age and abs(stamp - clock_t) <= 1e6:
+                            moved.append((stamp, hx, hy))
+                    tr.hist = moved if moved else [(clock_t, tr.hist[-1][1], tr.hist[-1][2])]
         self._t = clock_t
         self._clock_src = clock_src
         free = list(range(len(objs)))
@@ -238,7 +268,11 @@ class OccTracker:
                 continue
             used_t.add(ti); used_o.add(oi)
             tr = self.tracks[ti]
-            tr.hist = (tr.hist + [(clock_t, float(objs[oi]["x"]), float(objs[oi]["y"]))])[-10:]
+            if short:
+                # Refresh position without adding a sub-floor interval to velocity history.
+                tr.hist[-1] = (tr.hist[-1][0], float(objs[oi]["x"]), float(objs[oi]["y"]))
+            else:
+                tr.hist = (tr.hist + [(clock_t, float(objs[oi]["x"]), float(objs[oi]["y"]))])[-10:]
             tr.obj = dict(objs[oi]); tr.misses = 0
         for ti, tr in enumerate(self.tracks):
             if ti not in used_t:
@@ -261,7 +295,8 @@ class OccTracker:
             row["motion"] = "unknown"
             if len(tr.hist) >= self.min_frames:
                 h = np.asarray(tr.hist)
-                tt = h[:, 0] - h[:, 0].mean()
+                age = h[:, 0] - h[-1, 0]
+                tt = age - age.mean()
                 den = float((tt ** 2).sum())
                 if den > 0:
                     vx = float((tt * (h[:, 1] - h[:, 1].mean())).sum() / den)

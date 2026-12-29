@@ -659,6 +659,10 @@ class OccRuntime:
         est = self.ego.update(raw.keys, raw.cls, clock_t, vehicle, obs=obs, cams=live, occl=occl, **clock_kw)
         switched = self._prev_t is not None and self._prev_clock_src != clock_src
         dt = None if self._prev_t is None else (0.1 if switched else clock_t - self._prev_t)
+        from python.perception.occ_ego import MIN_EGO_DT
+
+        if dt is not None and not (math.isfinite(dt) and dt >= MIN_EGO_DT):
+            dt = 0.0
         self._next_clock_src = clock_src
         if self.memory is not None:
             keys, cls, prob, obs = self.memory.step(raw.keys, raw.cls, raw.prob, obs, ok=bool(est.ok),
@@ -718,9 +722,13 @@ class OccRuntime:
             if bl:
                 boxes2d[cam.cam_id] = bl
         active = tuple(bool(x > 0) for x in w)
-        dt = None if self._prev_t is None else _r(float(t) - self._prev_t, 6)
+        dt = None if self._prev_t is None else float(t) - self._prev_t
         if self._prev_t is not None and self._prev_clock_src != self._next_clock_src:
             dt = 0.1
+        if dt is not None:
+            from python.perception.occ_ego import MIN_EGO_DT
+
+            dt = _r(dt, 6) if math.isfinite(dt) and dt >= MIN_EGO_DT else 0.0
         self._prev_t = float(t)
         self._prev_clock_src = self._next_clock_src
         msg = {

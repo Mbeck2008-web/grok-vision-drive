@@ -103,8 +103,6 @@ from python.sensors.frame_slot import (
     CapturePump,
     LatestFrameSlot,
     bundle_frame_age_s,
-    bundle_sim_t,
-    extract_sim_t,
     format_latency_line,
     process_rss_mb,
 )
@@ -1502,13 +1500,6 @@ def main(clock=None) -> None:
                 if bool(getattr(args, "canonical_warp", False))
                 else stitch_frames(bundle_tick_frames(bundle))
             )
-            tick_sim_t = bundle_sim_t(bundle)
-            if tick_sim_t is None:
-                tick_sim_t = extract_sim_t(vdata)
-                if tick_sim_t is not None and hasattr(bundle, "sim_t"):
-                    bundle.sim_t = tick_sim_t
-            if hasattr(perc.tracker, "stage_sim_t"):
-                perc.tracker.stage_sim_t(tick_sim_t)
             pout = perc.tick(
                 main,
                 stitch_bgr=rig_view.bgr,
@@ -1594,8 +1585,6 @@ def main(clock=None) -> None:
                 # The tick above may have held a pre-engage one-side center.
                 # Refit with the seed gate so that value cannot steer.
                 perc.arm_lane_seed()
-                if hasattr(perc.tracker, "stage_sim_t"):
-                    perc.tracker.stage_sim_t(tick_sim_t)
                 pout = perc.tick(
                     main,
                     stitch_bgr=rig_view.bgr,

@@ -134,7 +134,9 @@ def stale_transform(rot_i, pos_i, rot_j, pos_j, ref) -> tuple[np.ndarray, np.nda
 
 def merge_cameras(items, budget: int | None = None, *, support_ref: bool = False,
                   moving_masks=None, support_maps=None, dynamic_ids=None,
-                  moving_dilate_px: int = 2, min_support: float = 0.0) -> MergedCloud:
+                  moving_dilate_px: int = 2, min_support: float = 0.0,
+                  filter_edges: bool = False, planar_stretch: bool = False,
+                  planar_curv_max: float = 0.35) -> MergedCloud:
     """Merge (cam_id, SourceFrame, (R, t) | None) from the rig into one cloud.
 
     Every valid pixel of every camera is kept; ego-body points are cut; ``(R, t)`` moves a stale
@@ -156,11 +158,15 @@ def merge_cameras(items, budget: int | None = None, *, support_ref: bool = False
             ref = dict(support_ref=True, moving_mask=None if moving_masks is None else moving_masks.get(cid),
                        support_map=None if support_maps is None else support_maps.get(cid),
                        dynamic_ids=dynamic_ids, moving_dilate_px=moving_dilate_px, min_support=min_support)
-            p, c, f = unproject_unbounded(frame, **ref)
-            lab = unproject_labels(frame, **ref) if frame.labels is not None else np.full(p.shape[0], -1, np.int32)
+            p, c, f = unproject_unbounded(frame, filter_edges=filter_edges, planar_stretch=planar_stretch,
+                                          planar_curv_max=planar_curv_max, **ref)
+            lab = (unproject_labels(frame, filter_edges=filter_edges, **ref)
+                   if frame.labels is not None else np.full(p.shape[0], -1, np.int32))
         else:
-            p, c, f = unproject_unbounded(frame)
-            lab = unproject_labels(frame) if frame.labels is not None else np.full(p.shape[0], -1, np.int32)
+            p, c, f = unproject_unbounded(frame, filter_edges=filter_edges, planar_stretch=planar_stretch,
+                                          planar_curv_max=planar_curv_max)
+            lab = (unproject_labels(frame, filter_edges=filter_edges)
+                   if frame.labels is not None else np.full(p.shape[0], -1, np.int32))
         body = outside_ego_body(p)
         p, c, f, lab = p[body], c[body], f[body], lab[body]
         if tf is not None:
@@ -349,9 +355,45 @@ def ego_body_mask(
         & (ez >= lo[2]) & (ez <= hi[2])
     )
 
+def filter_depth_edges(
+    depth_m: np.ndarray,
+    valid: np.ndarray,
+    *,
+    jump_abs_m: float = 0.55,
+    jump_rel: float = 0.08,
+    agree_abs_m: float = 0.35,
+    agree_rel: float = 0.05,
+    min_agree: int = 2,
+) -> np.ndarray:
+    """Drop isolated flying pixels on steep depth discontinuities (< min_agree depth-consistent 8-neighbors)."""
+    v = np.asarray(valid, bool)
+    d = np.where(v, np.asarray(depth_m, np.float64), np.nan)
+    h, w = d.shape
+    if not v.any() or h < 2 or w < 2:
+        return v.copy()
+    d_safe = np.where(v, d, 0.0)
+    agree_tol = np.maximum(float(agree_abs_m), float(agree_rel) * d_safe)
+    jump_tol = np.maximum(float(jump_abs_m), float(jump_rel) * d_safe)
+    agree = np.zeros((h, w), np.int32)
+    has_jump = np.zeros((h, w), bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            y0, y1 = max(0, -dy), min(h, h - dy)
+            x0, x1 = max(0, -dx), min(w, w - dx)
+            sub_v = v[y0:y1, x0:x1] & v[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+            diff = np.abs(d_safe[y0:y1, x0:x1] - d_safe[y0 + dy:y1 + dy, x0 + dx:x1 + dx])
+            agree[y0:y1, x0:x1] += (sub_v & (diff <= agree_tol[y0:y1, x0:x1])).astype(np.int32)
+            has_jump[y0:y1, x0:x1] |= sub_v & (diff > jump_tol[y0:y1, x0:x1])
+    return v & ~(has_jump & (agree < int(min_agree)))
+
+
 def unproject_unbounded(view: SourceFrame, *, support_ref: bool = False, moving_mask=None, support_map=None,
                         dynamic_ids=None, moving_dilate_px: int = 2,
-                        min_support: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                        min_support: float = 0.0, filter_edges: bool = False,
+                        planar_stretch: bool = False,
+                        planar_curv_max: float = 0.35) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Valid pixels -> ego points (N, 3), colours (N, 3) uint8, splat footprint (N,) metres.
 
     Valid = finite depth > 0 and the keep mask. No near/far range test: distance never drops a
@@ -378,6 +420,8 @@ def unproject_unbounded(view: SourceFrame, *, support_ref: bool = False, moving_
         valid &= km
     if support_ref:
         valid &= ~support_ref_drop(view, moving_mask, support_map, dynamic_ids, moving_dilate_px, min_support)
+    if filter_edges:
+        valid = filter_depth_edges(d, valid)
     if s > 1:
         grid = np.zeros((h, w), bool)
         grid[::s, ::s] = True
@@ -399,24 +443,44 @@ def unproject_unbounded(view: SourceFrame, *, support_ref: bool = False, moving_
     for axis in (0, 1):
         fwd = np.full(dg.shape, np.nan)
         bwd = np.full(dg.shape, np.nan)
-        diff = np.linalg.norm(np.diff(grid_pts, axis=axis), axis=-1)
+        vec = np.diff(grid_pts, axis=axis)
+        diff = np.linalg.norm(vec, axis=-1)
         if axis == 0:
             fwd[:-1] = diff
             bwd[1:] = diff
         else:
             fwd[:, :-1] = diff
             bwd[:, 1:] = diff
-        # The nearer neighbour is the same surface; the far side of an edge is not.
-        with np.errstate(invalid="ignore"):
-            step = np.fmin(fwd, bwd)
-            foot = np.where(np.isfinite(step), np.fmax(foot, step), foot)
+        if planar_stretch:
+            smooth = np.zeros(dg.shape, bool)
+            if axis == 0 and dg.shape[0] >= 3:
+                dot = np.sum(vec[1:] * vec[:-1], axis=-1)
+                denom = diff[1:] * diff[:-1]
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    ang_curv = 1.0 - dot / denom
+                    smooth[1:-1] = np.isfinite(ang_curv) & (denom > 1e-12) & (ang_curv < float(planar_curv_max))
+            elif axis == 1 and dg.shape[1] >= 3:
+                dot = np.sum(vec[:, 1:] * vec[:, :-1], axis=-1)
+                denom = diff[:, 1:] * diff[:, :-1]
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    ang_curv = 1.0 - dot / denom
+                    smooth[:, 1:-1] = np.isfinite(ang_curv) & (denom > 1e-12) & (ang_curv < float(planar_curv_max))
+            with np.errstate(invalid="ignore"):
+                step = np.fmin(fwd, bwd)
+                foot = np.where(smooth & np.isfinite(step), np.fmax(foot, step), foot)
+        else:
+            # The nearer neighbour is the same surface; the far side of an edge is not.
+            with np.errstate(invalid="ignore"):
+                step = np.fmin(fwd, bwd)
+                foot = np.where(np.isfinite(step), np.fmax(foot, step), foot)
     foot = np.fmin(foot, lateral * RV_FAR_FOOT_MAX_STRETCH)
     gys, gxs = ys // s, xs // s
     return grid_pts[gys, gxs], rgb[ys, xs].astype(np.uint8), foot[gys, gxs]
 
 
 def unproject_labels(view: SourceFrame, *, support_ref: bool = False, moving_mask=None, support_map=None,
-                     dynamic_ids=None, moving_dilate_px: int = 2, min_support: float = 0.0) -> np.ndarray:
+                     dynamic_ids=None, moving_dilate_px: int = 2, min_support: float = 0.0,
+                     filter_edges: bool = False) -> np.ndarray:
     """Labels for the same pixels ``unproject_unbounded`` keeps (same order)."""
     if view.labels is None:
         raise ValueError("view has no labels")
@@ -428,6 +492,8 @@ def unproject_labels(view: SourceFrame, *, support_ref: bool = False, moving_mas
         valid &= np.asarray(view.keep_mask, bool)
     if support_ref:
         valid &= ~support_ref_drop(view, moving_mask, support_map, dynamic_ids, moving_dilate_px, min_support)
+    if filter_edges:
+        valid = filter_depth_edges(d, valid)
     s = int(view.stride)
     if s > 1:
         grid = np.zeros((h, w), bool)
@@ -444,6 +510,8 @@ def render_splats(
     *,
     labels: np.ndarray | None = None,
     max_radius_px: int = RV_FAR_MAX_SPLAT_RADIUS_PX,
+    anti_shingle: bool = False,
+    shingle_bias: float = 1.5,
 ) -> SplatRender:
     """Depth-adaptive square splats from ``chase``; nearest wins (deterministic painter's order).
 
@@ -499,13 +567,43 @@ def render_splats(
     win = np.full((h + 2 * pad) * wp, -1, np.int64)
     if tm is not None:
         tm("rank")
-    for m in range(pad + 1):  # ring m = offsets with max(|dy|, |dx|) == m, drawn by every point of radius >= m
-        sel = np.nonzero(rp >= m)[0] if m else np.arange(rp.size)
-        cf = cflat[sel]
-        ring = [(dy, dx) for dy in range(-m, m + 1) for dx in range(-m, m + 1) if max(abs(dy), abs(dx)) == m]
-        for dy, dx in ring:
-            f = cf + (dy * wp + dx)
-            win[f] = np.maximum(win[f], sel)
+    if anti_shingle:
+        zp = zc[po].astype(np.float64)
+        fp = foot[idx][po].astype(np.float64)
+        win_z = np.full((h + 2 * pad) * wp, np.inf, np.float64)
+        # Ring 0: exact projected centers win by nearest zc (no bias).
+        arange0 = np.arange(rp.size, dtype=np.int64)
+        win[cflat] = arange0
+        win_z[cflat] = zp
+        # Rings m >= 1: off-center gap-fill fringes carry a surface-thickness depth bias so coarse
+        # wide-camera splats never shingle over finer narrow/main centers on the same surface.
+        bias_k = float(shingle_bias)
+        for m in range(1, pad + 1):
+            sel = np.nonzero(rp >= m)[0]
+            if sel.size == 0:
+                continue
+            z_eff = zp[sel] + (bias_k * m / rp[sel].astype(np.float64)) * np.maximum(fp[sel], 0.12 * zp[sel])
+            # Sort descending by z_eff (ascending tie-break on sel) so last write wins deterministically
+            ord_m = np.lexsort((sel, -z_eff))
+            sel = sel[ord_m]
+            z_eff = z_eff[ord_m]
+            cf = cflat[sel]
+            ring = [(dy, dx) for dy in range(-m, m + 1) for dx in range(-m, m + 1) if max(abs(dy), abs(dx)) == m]
+            for dy, dx in ring:
+                f = cf + (dy * wp + dx)
+                better = z_eff <= win_z[f]
+                if better.any():
+                    fb = f[better]
+                    win_z[fb] = z_eff[better]
+                    win[fb] = sel[better]
+    else:
+        for m in range(pad + 1):  # ring m = offsets with max(|dy|, |dx|) == m, drawn by every point of radius >= m
+            sel = np.nonzero(rp >= m)[0] if m else np.arange(rp.size)
+            cf = cflat[sel]
+            ring = [(dy, dx) for dy in range(-m, m + 1) for dx in range(-m, m + 1) if max(abs(dy), abs(dx)) == m]
+            for dy, dx in ring:
+                f = cf + (dy * wp + dx)
+                win[f] = np.maximum(win[f], sel)
     if tm is not None:
         tm("splat")
     win = win.reshape(h + 2 * pad, wp)[pad:pad + h, pad:pad + w]
@@ -523,6 +621,75 @@ def render_splats(
     if tm is not None:
         tm("write")
     return SplatRender(out_rgb, out_depth, out_obs, out_lab, int(idx.size), out_hgt)
+
+
+def prune_isolated_splats(render: SplatRender, max_island_px: int = 24) -> SplatRender:
+    """Clear tiny isolated observed islands (<= max_island_px) surrounded by unobserved void.
+
+    Pure NumPy + stdlib: uses an all-observed (2r+1)x(2r+1) core fast-path so only sparse
+    non-core boundary/island pixels are BFS-counted (exact 8-connectivity, < 1 ms).
+    """
+    cap = int(max_island_px)
+    obs = np.asarray(render.observed, bool)
+    if cap < 1 or not obs.any():
+        return render
+    h, w = obs.shape
+    # Any pixel inside an all-True (2r+1)x(2r+1) block with (2r+1)^2 > cap is guaranteed in a large component.
+    r = 1
+    while (2 * r + 1) * (2 * r + 1) <= cap:
+        r += 1
+    k = 2 * r + 1
+    core = np.zeros((h, w), bool)
+    if h >= k and w >= k:
+        ii = np.pad(obs.astype(np.int32), ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+        box = ii[k:, k:] - ii[:-k, k:] - ii[k:, :-k] + ii[:-k, :-k]
+        core[r:h - r, r:w - r] = (box == k * k)
+    cand = obs & ~core
+    if not cand.any():
+        return render
+    visited = np.zeros((h, w), bool)
+    drop = np.zeros((h, w), bool)
+    ys, xs = np.nonzero(cand)
+    obs_list = obs
+    core_list = core
+    for sy, sx in zip(ys.tolist(), xs.tolist()):
+        if visited[sy, sx]:
+            continue
+        stack = [(sy, sx)]
+        visited[sy, sx] = True
+        comp = []
+        touches_core = False
+        while stack:
+            cy, cx = stack.pop()
+            comp.append((cy, cx))
+            y0, y1 = (cy - 1 if cy > 0 else 0), (cy + 2 if cy + 1 < h else h)
+            x0, x1 = (cx - 1 if cx > 0 else 0), (cx + 2 if cx + 1 < w else w)
+            for ny in range(y0, y1):
+                for nx in range(x0, x1):
+                    if not obs_list[ny, nx]:
+                        continue
+                    if core_list[ny, nx]:
+                        touches_core = True
+                        continue
+                    if not visited[ny, nx]:
+                        visited[ny, nx] = True
+                        stack.append((ny, nx))
+        if not touches_core and len(comp) <= cap:
+            for cy, cx in comp:
+                drop[cy, cx] = True
+    if not drop.any():
+        return render
+    rgb = render.rgb.copy()
+    rgb[drop] = np.asarray(UNKNOWN_RGB, np.uint8)
+    depth = render.depth_m.copy()
+    depth[drop] = 0.0
+    nobs = obs & ~drop
+    hgt = render.height_m.copy()
+    hgt[drop] = 0.0
+    lab = render.label.copy() if render.label is not None else None
+    if lab is not None:
+        lab[drop] = -1
+    return SplatRender(rgb, depth, nobs, lab, render.point_count, hgt)
 
 
 def _finite_runs(track: np.ndarray) -> list[np.ndarray]:
@@ -944,6 +1111,8 @@ class WorldMemory:
         z_max_m: float = 3.5,
         margin_m: float = 0.55,
         margin_rel: float = 0.08,
+        carve_occluded_elevated: bool = False,
+        occluded_z_min_m: float = 0.35,
     ) -> int:
         """Evict moved-vehicle ghosts without GT sem: ego swept corridor + current-tick camera free-space rays.
 
@@ -985,6 +1154,16 @@ class WorldMemory:
                     d_obs = d[v[in_img], u[in_img]]
                     margin = np.maximum(float(margin_m), float(margin_rel) * zc[ok_idx])
                     hit = np.isfinite(d_obs) & (zc[ok_idx] < d_obs - margin)
+                    if carve_occluded_elevated:
+                        occ_margin = np.maximum(float(margin_m), float(margin_rel) * d_obs)
+                        behind = (
+                            np.isfinite(d_obs)
+                            & (d_obs > 0.5)
+                            & (d_obs < max_range_m)
+                            & (pe[ok_idx, 2] >= float(occluded_z_min_m))
+                            & (zc[ok_idx] > d_obs + occ_margin)
+                        )
+                        hit = hit | behind
                     carved[ok_idx[hit]] = True
                 keep[idx[carved]] = False
         dropped = int((~keep).sum())

@@ -160,7 +160,7 @@ SKY_SAMPLE_STEP = 3  # every 3rd pixel in x and y is enough to colour a smooth s
 
 def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
            budget: int | None = None, cache: dict | None = None, sky_out: list | None = None,
-           stats: dict | None = None):
+           stats: dict | None = None, *, filter_edges: bool = False, planar_stretch: bool = False):
     """All 8 cameras (latest frame <= tick i) -> (MergedCloud, {cam: lag in ticks}).
 
     ``cache`` receives ``{cam: (frame tick, RGB, planar depth m)}`` for re-texturing; ``sky_out`` receives
@@ -202,7 +202,8 @@ def gather(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | Non
             pick = grid & ((sem == sky) | ~np.isfinite(depth))
             if pick.any():
                 sky_out.append((_sky_rays(cam, pick, tf), rgb[pick]))
-    return F.merge_cameras(items, POINT_BUDGET if budget is None else int(budget)), used
+    return F.merge_cameras(items, POINT_BUDGET if budget is None else int(budget),
+                           filter_edges=filter_edges, planar_stretch=planar_stretch), used
 
 
 def small_hole_fill(rgb: np.ndarray, obs: np.ndarray, k: int = HOLE_FILL_PX):
@@ -310,13 +311,14 @@ class Enhance:
     shadow: bool = True
     memory: F.WorldMemory | None = None
     vehicle_ids: frozenset = frozenset()
+    geom_fix: bool = True
     last: dict = field(default_factory=dict)
 
 
 def make_enhance(clip: Clip, *, retex: bool = True, memory: bool = True, sky: bool = True,
-                 shadow: bool = True) -> Enhance:
+                 shadow: bool = True, geom_fix: bool = True) -> Enhance:
     veh = frozenset(clip.sem[n] for n in VEHICLE_CLASSES if n in clip.sem)
-    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=F.WorldMemory() if memory else None, vehicle_ids=veh)
+    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=F.WorldMemory() if memory else None, vehicle_ids=veh, geom_fix=geom_fix)
 
 
 def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> None:
@@ -332,7 +334,7 @@ def warm_memory(clip: Clip, enh: Enhance, first: int, count: int, mask_mode: str
     if enh.memory is None:
         return
     for k in range(max(0, first), min(len(clip.rows), first + count)):
-        cloud, _ = gather(clip, k, mask_mode, road)
+        cloud, _ = gather(clip, k, mask_mode, road, filter_edges=enh.geom_fix, planar_stretch=enh.geom_fix)
         update_memory(enh, clip, k, cloud)
 
 
@@ -441,9 +443,13 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     cache = {} if enh is not None and (enh.retex or enh.memory is not None) else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
-    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)
+    gfix = bool(enh is not None and enh.geom_fix)
+    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out,
+                         stats=pstats, filter_edges=gfix, planar_stretch=gfix)
     pts = cloud.pts
-    sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+    sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels, anti_shingle=gfix)
+    if gfix:
+        sc = F.prune_isolated_splats(sc)
     img = sc.rgb.copy()
     h, w = sc.observed.shape
     layers: dict = {}
@@ -462,7 +468,9 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         ages = np.empty(0)
         if enh.memory is not None and len(enh.memory) > 0:
             fresh_cams = [(clip.source_pose(cid), sd) for cid, (j, _, sd) in (cache or {}).items() if j == i]
-            enh.memory.carve_dynamic(lambda p: clip.to_origin(p, i), fresh_cams)
+            enh.memory.carve_dynamic(lambda p: clip.to_origin(p, i), fresh_cams,
+                                     max_range_m=80.0 if gfix else 55.0,
+                                     carve_occluded_elevated=gfix)
             pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
             age = float(clip.t[i]) - mt
             layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
@@ -747,7 +755,8 @@ def main(argv=None) -> None:
             # not rendered, but the world memory still ingests this recorded frame
             if enh is not None and enh.memory is not None:
                 t_in = time.time()
-                cloud, _ = gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget)
+                cloud, _ = gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget,
+                                  filter_edges=enh.geom_fix, planar_stretch=enh.geom_fix)
                 update_memory(enh, clip, i, cloud)
                 pending_ingest_s += time.time() - t_in
                 ingested += 1

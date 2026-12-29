@@ -2025,12 +2025,28 @@ class TestDryParseR3(ServerBase):
             ("+", ["--x"], False),
             ("+", ["--x", "a", "b"], True),
         ]
+        # Exercise the default bytecode behavior used by offline CI. Use identical
+        # timestamps to model rewrites within the same second.
+        import importlib.util
+        env = dict(os.environ)
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        fixed_mtime = int(time.time())
         for nargs, args, expected in cases:
             with self.subTest(nargs=nargs, args=args):
                 source = (
                     "import argparse\nap=argparse.ArgumentParser()\n"
                     f"ap.add_argument('--x', nargs={nargs!r})\nap.parse_args()\n")
-                ok, reason = self.validator(source, args)
+                path = self.put("python/run_vision.py", source)
+                os.utime(path, (fixed_mtime, fixed_mtime))
+                # Each subcase is a separate backend. Python reuses timestamp-based
+                # bytecode when the rewritten source has the same size and mtime.
+                caches = set((path.parent / "__pycache__").glob(path.stem + ".*.pyc"))
+                caches.add(Path(importlib.util.cache_from_source(str(path))))
+                for cached in caches:
+                    cached.unlink(missing_ok=True)
+                ok, reason = ta.validate_backend_argv(
+                    path, [sys.executable, "-m", "python.run_vision"] + args,
+                    python=sys.executable, env=env, cwd=str(self.backend), timeout=10)
                 self.assertIs(ok, expected, reason)
 
     def test_type_callable_raises(self):

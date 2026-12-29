@@ -402,6 +402,17 @@ def _raises(fn) -> bool:
     return False
 
 
+def _main_base_from_history() -> str | None:
+    """Newest common ancestor with origin/main when the git merge-base command fails but both histories are still readable."""
+    main = _git("rev-list", "origin/main")
+    head = _git("rev-list", "--topo-order", "HEAD")
+    if main.returncode != 0 or head.returncode != 0:
+        return None
+    on_main = set(main.stdout.split())
+    # Every child precedes its parents in topological order, so the first shared commit is a best common ancestor.
+    return next((c for c in head.stdout.split() if c in on_main), None)
+
+
 def h7_safety():
     bad = []
     for p in (ROOT / "python").rglob("*.py"):
@@ -432,8 +443,15 @@ def h7_safety():
             print(f"NOT CHECKED H7 weights-parent half (model.py/lock.py/fallback.py/data.py untouched): {why}", flush=True)
     # consolidated branch (gvd/rv-diff-lora-main = origin/main + #361/#362/#366/#368 + #369/#370 conditioning): the stacked-branch
     # scope guard is measured against origin/main, the base this PR merges into, not the old #362 weights parent.
-    ref = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], cwd=ROOT, capture_output=True, text=True).stdout.strip() or ref
-    print(f"INFO H7 scope base = {ref} (merge-base with origin/main)", flush=True)
+    main_base = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    scope_how = "merge-base with origin/main"
+    if not main_base:
+        main_base = _main_base_from_history()
+        scope_how = "common ancestor with origin/main from commit history"
+        if not main_base:
+            scope_how = "fallback base; origin/main history unavailable"
+    ref = main_base or ref
+    print(f"INFO H7 scope base = {ref} ({scope_how})", flush=True)
     cp = subprocess.run(["git", "diff", "--name-status", ref, "HEAD"], cwd=ROOT, capture_output=True, text=True)
     if cp.returncode != 0:
         cannot_run("H7 diff vs parent", f"git object {ref} not available (shallow checkout? CI needs fetch-depth: 0)")
@@ -1649,8 +1667,125 @@ def h17_hole_crops():
     check("H17m UNKNOWN px that are locked (sky) are not holes: no crop, no model call", HK.SmoothHook.hole_crops(tri_s, lock_s) == [] and fk6.calls == 0 and np.array_equal(o6, rv), f"calls={fk6.calls}")
 
 
+def h18_scope_base_when_merge_base_fails():
+    """H7 fallback: main may advance past the pinned base; its changes are not this branch's, but every branch change still fails."""
+    import io
+    from unittest import mock
+
+    g = globals()
+
+    def check(name, cond, info=""):
+        globals()["check"](name, cond, "" if cond else info)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        r = Path(tmp)
+        _g(r, "init", "-q", "-b", "main")
+
+        def commit(files, msg, date=None):
+            for rel, body in files.items():
+                f = r / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(body, encoding="utf-8")
+                _g(r, "add", rel)
+            env = None
+            if date is not None:
+                env = dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+            _g(r, "commit", "-q", "--allow-empty", "-m", msg, env=env)
+            return _g(r, "rev-parse", "HEAD")
+
+        old = commit({"python/main_change.py": "x = 0\n", "python/branch_change.py": "x = 0\n",
+                      "python/viz/rv_far_view.py": "x = 0\n"}, "old pinned base", "2026-01-01T00:00:00+00:00")
+        _g(r, "checkout", "-q", "-b", "br")
+        commit({"docs/branch.txt": "branch"}, "branch starts", "2026-01-02T00:00:00+00:00")
+        _g(r, "checkout", "-q", "main")
+        # Clock skew: the newer main commit has an earlier timestamp; topological order still puts it before its parent.
+        mid = commit({"python/main_change.py": "x = 1\n"}, "main modifies python/", "2025-12-31T00:00:00+00:00")
+        _g(r, "checkout", "-q", "br")
+        _g(r, "merge", "-q", "--no-ff", "-m", "merge first main update", mid)
+        _g(r, "checkout", "-q", "main")
+        latest = commit({"docs/main.txt": "main"}, "main advances again", "2026-01-03T00:00:00+00:00")
+        _g(r, "checkout", "-q", "br")
+        _g(r, "merge", "-q", "--no-ff", "-m", "merge second main update", latest)
+        _g(r, "checkout", "-q", "main")
+        ahead = commit({"docs/ahead.txt": "ahead"}, "main ahead of the branch", "2026-01-04T00:00:00+00:00")
+        _g(r, "update-ref", "refs/remotes/origin/main", ahead)
+        _g(r, "checkout", "-q", "br")
+
+        real_run = subprocess.run
+
+        def run(fail=(), live=False):
+            calls = []
+
+            def wrapped(args, *a, **kw):
+                if isinstance(args, (list, tuple)) and args and args[0] == "git":
+                    cmd = tuple(args[1:])
+                    calls.append(cmd)
+                    if ("merge-base" in fail and cmd[0] == "merge-base") or cmd in fail:
+                        return subprocess.CompletedProcess(args, 128, "", "fatal: simulated failure")
+                return real_run(args, *a, **kw)
+
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": old, "WEIGHTS_PARENT_SHA": "f" * 40, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1" if live else "0"}), \
+                    mock.patch.object(subprocess, "run", wrapped), contextlib.redirect_stdout(buf):
+                h7_safety()
+                ok = not any(not x for x in g["RES"])
+            return ok, buf.getvalue(), calls
+
+        ok, out, calls = run()
+        check("H18a working git merge-base uses the current main base without the history fallback",
+              ok and f"INFO H7 scope base = {latest} (merge-base with origin/main)" in out
+              and ("rev-list", "origin/main") not in calls, out.replace("\n", " | "))
+
+        ok, out, _ = run(fail=("merge-base",))
+        check("H18b merge-base fails, main advanced -> scope base is the current common ancestor, loud NOT CHECKED, no false FAIL",
+              ok and f"INFO H7 scope base = {latest} (common ancestor with origin/main from commit history)" in out
+              and "NOT CHECKED H7 weights-parent half" in out
+              and "PASS H7 no python/ file changed" in out, out.replace("\n", " | "))
+
+        ok, out, _ = run(fail=("merge-base",), live=True)
+        check("H18c merge-base fails + REQUIRE_LIVE -> weights-parent guard still fails",
+              not ok and "FAIL H7 weights parent reachable: REQUIRED under GVD_REQUIRE_LIVE=1" in out, out.replace("\n", " | "))
+
+        commit({"python/branch_change.py": "x = 2\n"}, "branch modifies python/")
+        ok, out, _ = run(fail=("merge-base",))
+        check("H18d fallback still fails when the branch modifies an existing python/ file",
+              not ok and "FAIL H7 no python/ file changed modified: ['python/branch_change.py']" in out, out.replace("\n", " | "))
+
+        commit({"python/branch_change.py": "x = 0\n", "python/viz/rv_far_view.py": "x = 2\n"}, "branch modifies forbidden file")
+        ok, out, _ = run(fail=("merge-base",))
+        check("H18e fallback still fails when the branch modifies a forbidden file",
+              not ok and "FAIL H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone ['python/viz/rv_far_view.py']" in out,
+              out.replace("\n", " | "))
+
+        unrelated = _g(r, "commit-tree", "HEAD^{tree}", "-m", "unrelated history")
+        _g(r, "update-ref", "refs/remotes/origin/main", unrelated)
+        with mock.patch.dict(g, {"ROOT": r}):
+            none_unrelated = _main_base_from_history()
+        unrelated_run = run(fail=("merge-base",))
+        _g(r, "update-ref", "refs/remotes/origin/main", ahead)
+
+        results = []
+        for failed in (("rev-list", "origin/main"), ("rev-list", "--topo-order", "HEAD")):
+            results.append(run(fail=("merge-base", failed)))
+        check("H18f no readable common history -> retain the previous conservative base",
+              none_unrelated is None and all(
+                  not ok and f"INFO H7 scope base = {old} (fallback base; origin/main history unavailable)" in out
+                  and "python/main_change.py" in out for ok, out, _ in results + [unrelated_run]),
+              str(none_unrelated) + " | " + " | ".join(out.replace("\n", " | ") for _, out, _ in results + [unrelated_run]))
+
+        # Either failed history command invalidates the fallback, even if it printed partial output.
+        partial = []
+        for bad in (0, 1):
+            seq = [subprocess.CompletedProcess([], 0, latest + "\n", ""), subprocess.CompletedProcess([], 0, latest + "\n", "")]
+            seq[bad] = subprocess.CompletedProcess([], 128, latest + "\n", "fatal")
+            with mock.patch.dict(g, {"_git": lambda *args: seq.pop(0)}):
+                partial.append(_main_base_from_history())
+        check("H18g either history command failing discards partial output", partial == [None, None], str(partial))
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails):
         fn()
     nf = RES.count(False)
     if GOLDEN_DRIFT:

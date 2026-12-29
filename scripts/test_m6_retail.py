@@ -187,7 +187,7 @@ def check_window_backend_one_cam() -> None:
     assert set(bundle.frames) <= {"main", "cam_main"}, list(bundle.frames)
     assert bundle.main_bgr() is not None and max(bundle.main_bgr().shape[:2]) <= 320
 
-    # No capture library at all → honest missing, never synthesized frames.
+    # No capture library at all -> honest missing, never synthesized frames.
     wb2 = WindowBackend(long_side=320)
     wb2._region = {"left": 0, "top": 0, "width": 10, "height": 10}
     empty = wb2.grab()
@@ -331,6 +331,7 @@ _MOD_VERSION = re.search(
 STEP_SLEEP_S = float(os.environ.get("GVD_TEST_STEP_SLEEP_S") or 0.0)
 # check_ffb_override_live_slow_host: the sleep CI's slow runner amounted to (echo_stale on main).
 SLOW_HOST_SLEEP_S = 0.35
+FREEZE_ACK_TIMEOUT_S = 5.0
 FAKE_ECHO_PERIOD_S = 0.1  # gvd_main EGO_POLL_S: the mod echoes at 10 Hz, whatever the loop does
 # Most run_vision may take to write its first gvd_cmd.json (imports, model load). Startup only:
 # the `seconds` a check asks for, and its timed windows, start when that first command lands.
@@ -378,7 +379,7 @@ def _write_ego(
 
 
 def check_cmd_json_drive_bus() -> None:
-    """Retail actuator: engaged → real drive payload; disengaged → idle stop; applied only on Lua ack.
+    """Retail actuator: engaged -> real drive payload; disengaged -> idle stop; applied only on Lua ack.
 
     On the fake clock: every freshness verdict here (ack age, lua_bus handshake, heartbeat
     stamp) is judged at a time the test sets, so a slow runner cannot age a fresh file.
@@ -396,7 +397,7 @@ def _cmd_json_drive_bus(clock: _FakeClock) -> None:
     act = make_actuator(None, prefer_beamngpy=True)
     assert isinstance(act, CmdJsonActuator) and act.name == "cmd_json"
 
-    # Engaged, no Lua yet → payload carries the real command + engaged=true, but nothing is claimed.
+    # Engaged, no Lua yet -> payload carries the real command + engaged=true, but nothing is claimed.
     act.note_engaged(True)
     act.note_ack(read_ego_feedback())
     out = act.apply(DriveCommand(steer=0.3, throttle=0.4, brake=0.0, seq=7, reason="ok"))
@@ -408,7 +409,7 @@ def _cmd_json_drive_bus(clock: _FakeClock) -> None:
     assert payload["heartbeat_mtime"] == clock.now, (payload["heartbeat_mtime"], clock.now)
     assert out.applied is False and out.reason == "cmd_json_pending", out
 
-    # Lua echoes a fresh ack for that seq → applied.
+    # Lua echoes a fresh ack for that seq -> applied.
     _write_ego(7, steer_in=0.3)
     fb = read_ego_feedback()
     assert fb is not None and fb.fresh and fb.applying and fb.applied_seq == 7 and fb.speed_mps == 5.5
@@ -416,7 +417,7 @@ def _cmd_json_drive_bus(clock: _FakeClock) -> None:
     out = act.apply(DriveCommand(steer=0.3, throttle=0.4, brake=0.0, seq=8, reason="ok"))
     assert out.applied is True and out.reason == "cmd_json_applied", out
 
-    # Ack too far behind → not applied.
+    # Ack too far behind -> not applied.
     _write_ego(1)
     act.note_ack(read_ego_feedback())
     out = act.apply(DriveCommand(steer=0.0, throttle=0.1, brake=0.0, seq=9, reason="ok"))
@@ -436,7 +437,7 @@ def _cmd_json_drive_bus(clock: _FakeClock) -> None:
     assert read_ego_feedback().fresh is False
     _touch_lua_bus()
 
-    # Stale ack (Lua stopped echoing) → not applied.
+    # Stale ack (Lua stopped echoing) -> not applied.
     _write_ego(9, age_s=5.0)
     fb = read_ego_feedback()
     assert fb is not None and not fb.fresh
@@ -444,7 +445,7 @@ def _cmd_json_drive_bus(clock: _FakeClock) -> None:
     out = act.apply(DriveCommand(steer=0.0, throttle=0.1, brake=0.0, seq=10, reason="ok"))
     assert out.applied is False and out.reason == "cmd_json_pending", out
 
-    # Disengaged → stop with engaged=false so Lua hands the car back; gate reasons pass through.
+    # Disengaged -> stop with engaged=false so Lua hands the car back; gate reasons pass through.
     act.note_engaged(False)
     _write_ego(10)
     act.note_ack(read_ego_feedback())
@@ -508,6 +509,7 @@ def _run_supervisor(
     engage_heartbeat: bool = True,
     echo_clock: bool = False,
     report: dict | None = None,
+    freeze_clock: bool = False,
 ) -> dict | None:
     """Run run_vision.py headless for `seconds`; optionally play the mod's ack role meanwhile.
 
@@ -564,18 +566,32 @@ def _run_supervisor(
     supervisor's first tick, then written fresh: Alt+G comes after start.
     """
     assert not (echo_clock and freeze_echo_after_s is not None), "echo_clock would hide the frozen echo"
+    assert not (echo_clock and freeze_clock), "choose one echo clock"
+    assert not freeze_clock or (ack and freeze_echo_after_s is not None), "freeze_clock requires a frozen echo"
     step_sleep = STEP_SLEEP_S
     launcher = ROOT / "scripts" / "gvd_echo_clock_child.py" if echo_clock else ROOT / "python" / "run_vision.py"
+    if freeze_clock:
+        launcher = ROOT / "scripts" / "gvd_echo_freeze_child.py"
     args = [sys.executable, "-u", str(launcher), "--backend", "stub", "--hz", "20", "--encode", "cpu", *extra]
     env = dict(os.environ, PYTHONPATH=str(ROOT))
-    clock_dir = tempfile.mkdtemp(prefix="gvd-m6-echo-clock-") if echo_clock else None
+    clock_dir = tempfile.mkdtemp(prefix="gvd-m6-echo-clock-") if (echo_clock or freeze_clock) else None
     clock_file = Path(clock_dir) / "echo_clock.json" if clock_dir else None
     mod_t = 0.0
 
-    def _write_clock(t: float) -> None:
+    def _write_clock(t: float, frozen_mono: float | None = None) -> None:
         tmp = clock_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"t": t}), encoding="utf-8")
-        os.replace(tmp, clock_file)
+        data = {"t": t}
+        if frozen_mono is not None:
+            data["frozen_mono"] = frozen_mono
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        for attempt in range(LINK_REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, clock_file)
+                return
+            except PermissionError:
+                if not freeze_clock or attempt == LINK_REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.001)
 
     if clock_file is not None:
         _write_clock(mod_t)
@@ -624,7 +640,7 @@ def _run_supervisor(
     held_cmd: dict | None = None  # the last command the mod received
 
     def _ack_once() -> None:
-        nonlocal frozen, dropped, next_echo, held_cmd, ready, mod_t
+        nonlocal frozen, dropped, next_echo, held_cmd, ready, mod_t, m_end
         if on_engage_drop is not None and not dropped:
             if _read_json(engage_path()).get("engaged") is False:
                 dropped = True
@@ -678,11 +694,46 @@ def _run_supervisor(
             echo_seq=k,
             mod_version=mod_version,
         )
+        ack_file = clock_file.with_name("echo_ack.json") if freeze_clock else None
+        can_freeze = True
+        if freeze_clock and ready:
+            # Do not freeze until the engaged supervisor has observed the fake mod.
+            # A premature disengage is a failure, not a reason to manufacture a freeze.
+            _check_before_freeze()
+            can_freeze = "gate" in _read_json(ack_file)
         _write_ego(**kw)
-        if ready and freeze_echo_after_s is not None and mnow - m_start >= freeze_echo_after_s:
+        if ready and can_freeze and freeze_echo_after_s is not None and mnow - m_start >= freeze_echo_after_s:
             frozen = kw
-            if clock is not None:
+            if freeze_clock:
+                deadline = time.monotonic() + FREEZE_ACK_TIMEOUT_S
+                while True:
+                    _touch_lua_bus()
+                    _touch_engage_heartbeat()
+                    _check_before_freeze()
+                    seen = _read_json(ack_file)
+                    if seen.get("session") == k and seen.get("gate") == k:
+                        break
+                    if proc.poll() is not None:
+                        raise AssertionError(f"run_vision exited before echo freeze ({proc.returncode})")
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(f"supervisor did not observe final echo {k} within {FREEZE_ACK_TIMEOUT_S:.0f}s: {seen}")
+                    _write_ego(**frozen)
+                    time.sleep(0.01)
+                _check_before_freeze()
+                now = time.time()
+                frozen_mono = time.monotonic()
+                if clock is not None:
+                    clock["t_frozen"] = now
+                _write_clock(mod_t, frozen_mono=frozen_mono)
+                # Give the supervisor its full bounded window even if the host stalled before freeze.
+                m_end = max(m_end, frozen_mono + 2.0)
+            elif clock is not None:
                 clock["t_frozen"] = now
+
+    def _check_before_freeze() -> None:
+        eng = _read_json(engage_path())
+        if ready and eng.get("engaged") is False:
+            raise AssertionError(f"supervisor disengaged before the echo froze: {eng}")
 
     def _refusal_line() -> dict | None:
         """This run's stdout line naming `expect_disengage`: append-only, never overwritten.
@@ -790,7 +841,11 @@ def _run_supervisor(
         if clock is not None:
             clock.update({"t_spawn": t_spawn, "t_ready": t_start})
         m_end = m_start + seconds
-        while time.monotonic() < m_end:
+        freeze_limit = m_end + FREEZE_ACK_TIMEOUT_S
+        while time.monotonic() < m_end or (
+            freeze_clock and clock is not None and "t_frozen" not in clock
+            and time.monotonic() < freeze_limit
+        ):
             if proc.poll() is not None:
                 raise AssertionError(f"run_vision exited early ({proc.returncode})")
             _touch_lua_bus()
@@ -859,7 +914,7 @@ def check_run_vision_e2e() -> None:
     if ego_path().exists():
         ego_path().unlink()
 
-    # Not engaged → every tick is a stop with engaged=false (Lua keeps its hands off).
+    # Not engaged -> every tick is a stop with engaged=false (Lua keeps its hands off).
     _run_supervisor([], seconds=2.0)
     cmd = json.loads(cmd_path().read_text(encoding="utf-8"))
     assert cmd["engaged"] is False and cmd["brake"] == 1.0 and cmd["throttle"] == 0.0 and cmd["seq"] >= 5, cmd
@@ -873,7 +928,7 @@ def check_run_vision_e2e() -> None:
     assert isinstance(st.get("shadow"), dict) and "steer" in st["shadow"]
     assert st.get("detector")
 
-    # Engaged with no lane path (stub) → preview gate holds the brake, still engaged for Lua.
+    # Engaged with no lane path (stub) -> preview gate holds the brake, still engaged for Lua.
     # The fake mod echoes (ack=True): engaging needs a fresh session echo (#125).
     _run_supervisor(["--force-engage"], seconds=2.0, ack=True, echo_clock=True)
     cmd = json.loads(cmd_path().read_text(encoding="utf-8"))
@@ -1014,7 +1069,7 @@ def _ffb_chatter_keeps_driving(step_sleep_s: float = 0.0) -> None:
     write_engage_flag(False)
     mod = ue._Mod()
     mod.echoing = True
-    # Force-feedback chatter — alternating kicks, the sign flipping on every 10 Hz echo.
+    # Force-feedback chatter - alternating kicks, the sign flipping on every 10 Hz echo.
     # Keyed on the echo (one FFB sample each), not on the command seq the echo acks.
     mod.wheel_by_echo = lambda k: 0.9 if k % 2 else -0.9
     started = {"on": False}
@@ -1050,7 +1105,7 @@ def check_ffb_override_live() -> None:
     _ffb_chatter_keeps_driving()
 
     # A driver actually holding the wheel over. Latch on gvd_engage.json / gvd_state.json,
-    # not stdout — Windows PIPE + SIGKILL only kept boot lines through the preview WARNING.
+    # not stdout - Windows PIPE + SIGKILL only kept boot lines through the preview WARNING.
     write_engage_flag(True)
     snap = _run_supervisor(
         ["--allow-preview-drive"],
@@ -1429,6 +1484,7 @@ def check_echo_stale_disengages() -> None:
         expect_disengage="echo_stale",
         on_engage_drop=drop.append,
         clock=clock,
+        freeze_clock=True,
     )
     assert snap is not None, "a frozen echo never disengaged with echo_stale"
     assert snap["engage"].get("disengage_reason") == "echo_stale", snap["engage"]
@@ -1599,7 +1655,7 @@ def check_lua_harness() -> None:
             link = subprocess.run([lua, "scripts/test_gvd_state_link.lua"], cwd=str(ROOT), capture_output=True, text=True, timeout=30)
             assert link.returncode == 0 and "test_gvd_state_link: OK" in link.stdout, link.stdout + link.stderr
             return
-    print("  (lua interpreter not found — scripts/test_m6_lua_cmd.lua skipped)")
+    print("  (lua interpreter not found - scripts/test_m6_lua_cmd.lua skipped)")
 
 
 def check_engage_path_contract() -> None:
@@ -1726,6 +1782,115 @@ def check_player_docs() -> None:
     assert not any(ln.startswith("onnxruntime-gpu") for ln in active), active
 
 
+def check_echo_stale_delayed_test_loop() -> None:
+    """PR #444: descheduling the fake mod before the deliberate freeze must not end the check early."""
+    real_time = time
+    real_run = _run_supervisor
+    state: dict = {"injected": False, "delay": 0.8}
+
+    def run(*args, **kwargs):
+        state["clock"] = kwargs["clock"]
+        return real_run(*args, **kwargs)
+
+    class DelayedTime:
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+        def sleep(self, seconds):
+            real_time.sleep(seconds)
+            c = state.get("clock", {})
+            if (not state["injected"] and "t_ready" in c and "t_frozen" not in c
+                    and real_time.time() - c["t_ready"] >= 0.6
+                    and _read_json(engage_path()).get("engaged") is True):
+                state["injected"] = True
+                real_time.sleep(state["delay"])
+
+    g = globals()
+    g["time"] = DelayedTime()
+    g["_run_supervisor"] = run
+    try:
+        check_echo_stale_disengages()
+    finally:
+        g["time"] = real_time
+        g["_run_supervisor"] = real_run
+    assert state["injected"], "the delayed-loop regression did not inject its stall"
+
+
+def check_echo_freeze_clock_delays() -> None:
+    """Seeded delays: advancing echoes stay live before freeze; frozen echoes expire after 300 ms."""
+    import importlib.util
+    import random
+    from types import SimpleNamespace
+    from python.control import echo_link
+
+    rng = random.Random(444)
+    saved_env = os.environ.get("GVD_TEST_ECHO_CLOCK_FILE")
+    with tempfile.TemporaryDirectory(prefix="gvd-m6-freeze-clock-") as td:
+        path = Path(td) / "echo_clock.json"
+        path.write_text(json.dumps({"t": 0.0}), encoding="utf-8")
+        try:
+            os.environ["GVD_TEST_ECHO_CLOCK_FILE"] = str(path)
+            spec = importlib.util.spec_from_file_location("gvd_echo_freeze_child_test", ROOT / "scripts" / "gvd_echo_freeze_child.py")
+            child = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(child)
+        finally:
+            if saved_env is None:
+                os.environ.pop("GVD_TEST_ECHO_CLOCK_FILE", None)
+            else:
+                os.environ["GVD_TEST_ECHO_CLOCK_FILE"] = saved_env
+        now = [100.0]
+        child.time = SimpleNamespace(monotonic=lambda: now[0])
+
+        def echo(seq):
+            return SimpleNamespace(fresh=True, echo_seq=seq, mod_version=_MOD_VERSION)
+
+        from unittest.mock import patch
+        with patch.object(echo_link.EchoGate, 'observe', child._gate):
+            for case in range(100):
+                gate = echo_link.EchoGate()
+                session = echo_link.SessionEcho()
+                child._clock = {"t": 0.0}
+            child._seen.clear()
+            child._published = None
+            seq = case * 100
+            t = 0.0
+            path.write_text(json.dumps({"t": t}), encoding="utf-8")
+            child._session(session, ego_fb=echo(seq), now=now[0])
+            count = rng.randint(2, 8)
+            for _ in range(count):
+                seq += 1
+                t += FAKE_ECHO_PERIOD_S
+                path.write_text(json.dumps({"t": t}), encoding="utf-8")
+                session_read = child._session(session, ego_fb=echo(seq), now=now[0])
+                gate_read = child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0])
+                assert session_read.status == echo_link.STATUS_FRESH, (case, session_read)
+                assert gate_read.status == echo_link.STATUS_FRESH, (case, gate_read)
+                delay = rng.uniform(0.0, 5.0)
+                now[0] += delay
+                session_read = child._session(session, ego_fb=echo(seq), now=now[0])
+                gate_read = child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0])
+                assert session_read.status == echo_link.STATUS_REPEAT, (case, delay, session_read)
+                assert gate_read.status == echo_link.STATUS_REPEAT, (case, delay, gate_read)
+            assert json.loads(child.ACK.read_text(encoding="utf-8")) == {"session": seq, "gate": seq}
+            frozen_at = now[0]
+            path.write_text(json.dumps({"t": t, "frozen_mono": frozen_at}), encoding="utf-8")
+            threshold = echo_link.ECHO_STALE_MS / 1000.0
+            before = rng.uniform(0.0, threshold - 0.001)
+            now[0] = frozen_at + before
+            assert child._session(session, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_REPEAT, case
+            assert child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_REPEAT, case
+            now[0] = frozen_at + threshold + rng.uniform(0.001, 1.0)
+            assert child._session(session, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_STALE, case
+            assert child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_STALE, case
+        child._seen.clear()
+
+
+def test_echo_stale_disengages() -> None:
+    for fn in (check_echo_stale_disengages, check_echo_stale_delayed_test_loop, check_echo_freeze_clock_delays):
+        with isolated_home(prefix=f"gvd-m6-{fn.__name__}-"):
+            fn()
+
+
 def main() -> None:
     checks = (
         check_release_zip,
@@ -1747,6 +1912,8 @@ def main() -> None:
         check_ffb_stale_engage_heartbeat,
         check_echo_outdated_refuses_engage,
         check_echo_stale_disengages,
+        check_echo_stale_delayed_test_loop,
+        check_echo_freeze_clock_delays,
         check_echo_old_mod_version_refused,
         check_echo_cmd_blind_not_stale,
         check_supervisor_tick_latency_report,

@@ -18,7 +18,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping
 
 import numpy as np
 
@@ -108,19 +108,42 @@ def _picture(img: Any) -> np.ndarray | None:
     return img
 
 
-def _fit(img: np.ndarray, width: int, height: int) -> np.ndarray:
-    """BGR uint8 sector. A copy, so a caller's buffer stays intact."""
-    arr = np.ascontiguousarray(img)
+def _fit(
+    img: np.ndarray,
+    width: int,
+    height: int,
+    *,
+    dst: np.ndarray | None = None,
+) -> np.ndarray:
+    """BGR uint8 sector. Copies into ``dst`` when provided, else returns a fresh copy."""
+    arr = (
+        img
+        if (img.flags.c_contiguous and img.ndim == 3 and img.shape[2] == 3 and img.dtype == np.uint8)
+        else np.ascontiguousarray(img)
+    )
     if arr.ndim == 2:
         arr = np.repeat(arr[:, :, None], 3, axis=2)
     elif arr.shape[-1] > 3:
         arr = np.ascontiguousarray(arr[:, :, :3])
     if arr.dtype != np.uint8:
         arr = np.clip(arr, 0, 255).astype(np.uint8)
+    use_dst = (
+        dst is not None
+        and isinstance(dst, np.ndarray)
+        and dst.shape == (height, width, 3)
+        and dst.dtype == np.uint8
+        and dst.flags.writeable
+    )
     if arr.shape[0] == height and arr.shape[1] == width:
+        if use_dst and dst is not None:
+            np.copyto(dst, arr)
+            return dst
         return np.array(arr, copy=True)
     import cv2
 
+    if use_dst and dst is not None:
+        cv2.resize(arr, (width, height), dst=dst, interpolation=cv2.INTER_AREA)
+        return dst
     return cv2.resize(arr, (width, height), interpolation=cv2.INTER_AREA)
 
 
@@ -143,12 +166,14 @@ def place_sector(
     *,
     canonical_warp: bool = False,
     warp_rig: Any = None,
+    dst: np.ndarray | None = None,
 ) -> np.ndarray:
     """One camera's sector pixels: fit (or canonical warp) to the sector, then ego-edge mask.
 
     The one function the live strip (``compose_strip``) and the training frame
     cache (``frame_cache.build_frame_cache``) both call, so their sectors are
-    byte-equal.
+    byte-equal. When ``dst`` is provided with shape ``(CANVAS_H, width, 3)``
+    uint8, pixels are written directly into ``dst`` without allocating a temp sector.
     """
     width = sector_width(cam_id)
     if canonical_warp:
@@ -156,8 +181,33 @@ def place_sector(
             from python.viz.cam_warp import default_canonical_rig
 
             warp_rig = default_canonical_rig()
-        return _clear_ego(cam_id, warp_rig.warp_frame(cam_id, img, width, CANVAS_H))
-    return _clear_ego(cam_id, _fit(img, width, CANVAS_H))
+        warped = _clear_ego(cam_id, warp_rig.warp_frame(cam_id, img, width, CANVAS_H))
+        if (
+            dst is not None
+            and isinstance(dst, np.ndarray)
+            and dst.shape == (CANVAS_H, width, 3)
+            and dst.dtype == np.uint8
+            and dst.flags.writeable
+        ):
+            np.copyto(dst, warped)
+            return dst
+        return warped
+    return _clear_ego(cam_id, _fit(img, width, CANVAS_H, dst=dst))
+
+
+def _validate_strip_out(out: np.ndarray) -> None:
+    if (
+        not isinstance(out, np.ndarray)
+        or out.shape != (CANVAS_H, CANVAS_W, 3)
+        or out.dtype != np.uint8
+        or not out.flags.writeable
+    ):
+        raise ValueError(
+            f"out must be a writable uint8 ndarray of shape {(CANVAS_H, CANVAS_W, 3)}, "
+            f"got {type(out).__name__} shape={getattr(out, 'shape', None)} "
+            f"dtype={getattr(out, 'dtype', None)} "
+            f"writeable={getattr(getattr(out, 'flags', None), 'writeable', None)}"
+        )
 
 
 def compose_strip(
@@ -165,24 +215,83 @@ def compose_strip(
     *,
     canonical_warp: bool = False,
     warp_rig: Any = None,
+    out: np.ndarray | None = None,
+    dirty_cams: Collection[str] | None = None,
 ) -> np.ndarray:
-    """Paint this call's pictures onto a fresh canvas.
+    """Paint this call's pictures onto a fresh or pre-allocated canvas.
 
-    A missing camera stays black. No sector is filled from a previous call.
+    When ``out`` is None (default), allocates a fresh black canvas so a missing
+    camera stays black and no sector is filled from a previous call.
+    When ``out`` is provided, writes sectors in-place with zero canvas allocation;
+    if ``dirty_cams`` is also given, only those sectors are repainted (or zeroed
+    when absent) while untouched sectors remain intact in ``out``.
     """
     src = frames or {}
-    canvas = np.zeros((CANVAS_H, CANVAS_W, 3), dtype=np.uint8)
+    if out is None:
+        canvas = np.zeros((CANVAS_H, CANVAS_W, 3), dtype=np.uint8)
+        dirty_set: set[str] | None = None
+    else:
+        _validate_strip_out(out)
+        canvas = out
+        if dirty_cams is None:
+            canvas.fill(0)
+            dirty_set = None
+        else:
+            dirty_set = set(dirty_cams)
+            if "cam_main" in dirty_set:
+                dirty_set.add("main")
+
     for sec in SECTORS:
+        if dirty_set is not None and sec.cam_id not in dirty_set:
+            continue
         img = _picture(src.get(sec.cam_id))
         if img is None and sec.cam_id == "main":
             img = _picture(src.get("cam_main"))
+        sector_view = canvas[:, sec.x0 : sec.x1]
         if img is None:
+            if dirty_set is not None:
+                sector_view.fill(0)
             continue
-        canvas[:, sec.x0 : sec.x1] = place_sector(
-            sec.cam_id, img, canonical_warp=canonical_warp, warp_rig=warp_rig
+        place_sector(
+            sec.cam_id,
+            img,
+            canonical_warp=canonical_warp,
+            warp_rig=warp_rig,
+            dst=sector_view,
         )
     return canvas
 
+
+class ReusableStripComposer:
+    """Zero-allocation strip composer holding a single reusable (192, 2272, 3) uint8 canvas."""
+
+    def __init__(self) -> None:
+        self._canvas = np.zeros((CANVAS_H, CANVAS_W, 3), dtype=np.uint8)
+
+    @property
+    def canvas(self) -> np.ndarray:
+        return self._canvas
+
+    def reset(self) -> None:
+        self._canvas.fill(0)
+
+    def compose(
+        self,
+        frames: Mapping[str, Any] | None,
+        *,
+        dirty_cams: Collection[str] | None = None,
+        canonical_warp: bool = False,
+        warp_rig: Any = None,
+        copy: bool = False,
+    ) -> np.ndarray:
+        compose_strip(
+            frames,
+            canonical_warp=canonical_warp,
+            warp_rig=warp_rig,
+            out=self._canvas,
+            dirty_cams=dirty_cams,
+        )
+        return self._canvas.copy() if copy else self._canvas
 
 def encode_jpeg(bgr: np.ndarray, quality: int = JPEG_QUALITY) -> bytes:
     import cv2

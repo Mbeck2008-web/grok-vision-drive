@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import os
+import queue
 import sys
 import threading
 import time
 import weakref
+import zlib
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -243,6 +246,123 @@ def load_camera_config(path: Path | None = None) -> dict[str, Any]:
         return yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     except Exception:
         return {"cameras": [{"id": c} for c in CAM_IDS]}
+
+CAPTURE_PRESETS: dict[str, dict[str, Any]] = {
+    "tier_c_10hz_hires": {
+        "description": "10 Hz Hi-Res asymmetric preset (960x720 priority + right-sized surround)",
+        "cameras": {
+            "main": {"live_res": [960, 720], "requested_update_time": 0.10, "update_priority": 0.0, "far_m": 300, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "narrow": {"live_res": [960, 720], "requested_update_time": 0.10, "update_priority": 0.0, "far_m": 800, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "wide": {"live_res": [640, 360], "requested_update_time": 0.10, "update_priority": 0.25, "far_m": 300, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "pillarL": {"live_res": [384, 288], "requested_update_time": 0.10, "update_priority": 0.5, "far_m": 100, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "pillarR": {"live_res": [384, 288], "requested_update_time": 0.10, "update_priority": 0.5, "far_m": 100, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "repeatL": {"live_res": [320, 240], "requested_update_time": 0.10, "update_priority": 0.75, "far_m": 100, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "repeatR": {"live_res": [320, 240], "requested_update_time": 0.10, "update_priority": 0.75, "far_m": 100, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "rear": {"live_res": [448, 252], "requested_update_time": 0.10, "update_priority": 0.75, "far_m": 100, "stagger_phase": 0, "attach_delay_s": 0.0},
+        },
+    },
+    "tier_d_20hz_stagger": {
+        "description": "20 Hz forward + 10 Hz phase-staggered surround asymmetric preset",
+        "cameras": {
+            "main": {"live_res": [960, 720], "requested_update_time": 0.05, "update_priority": 0.0, "far_m": 300, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "narrow": {"live_res": [960, 720], "requested_update_time": 0.05, "update_priority": 0.0, "far_m": 800, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "wide": {"live_res": [640, 360], "requested_update_time": 0.05, "update_priority": 0.25, "far_m": 300, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "pillarL": {"live_res": [384, 288], "requested_update_time": 0.10, "update_priority": 0.5, "far_m": 100, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "repeatL": {"live_res": [320, 240], "requested_update_time": 0.10, "update_priority": 0.75, "far_m": 100, "stagger_phase": 0, "attach_delay_s": 0.0},
+            "pillarR": {"live_res": [384, 288], "requested_update_time": 0.10, "update_priority": 0.5, "far_m": 100, "stagger_phase": 1, "attach_delay_s": 0.05},
+            "repeatR": {"live_res": [320, 240], "requested_update_time": 0.10, "update_priority": 0.75, "far_m": 100, "stagger_phase": 1, "attach_delay_s": 0.05},
+            "rear": {"live_res": [448, 252], "requested_update_time": 0.10, "update_priority": 0.75, "far_m": 100, "stagger_phase": 1, "attach_delay_s": 0.05},
+        },
+    },
+}
+
+
+def list_capture_presets(config: dict[str, Any] | None = None) -> tuple[str, ...]:
+    """Return sorted available capture preset names from built-ins and optional config."""
+    names = set(CAPTURE_PRESETS.keys())
+    if isinstance(config, dict) and isinstance(config.get("capture_presets"), dict):
+        for k in config["capture_presets"]:
+            if isinstance(k, str) and k.strip():
+                names.add(k.strip())
+    return tuple(sorted(names))
+
+
+def apply_capture_preset(config: dict[str, Any], preset_name: str) -> dict[str, Any]:
+    """Return a deep copy of config with named capture preset applied (never mutates input)."""
+    if not isinstance(preset_name, str) or not preset_name.strip():
+        avail = ", ".join(list_capture_presets(config))
+        raise ValueError(f"invalid capture preset {preset_name!r}; expected one of: {avail}")
+    key = preset_name.strip()
+    preset_map: dict[str, Any] = {}
+    if isinstance(config, dict) and isinstance(config.get("capture_presets"), dict):
+        preset_map.update(config["capture_presets"])
+    for k, v in CAPTURE_PRESETS.items():
+        preset_map.setdefault(k, v)
+    if key not in preset_map or not isinstance(preset_map[key], dict):
+        avail = ", ".join(sorted(preset_map.keys()))
+        raise ValueError(f"unknown capture preset {preset_name!r}; expected one of: {avail}")
+    cam_overrides = preset_map[key].get("cameras")
+    if not isinstance(cam_overrides, dict):
+        raise ValueError(f"capture preset {key!r} has no cameras mapping")
+    out = copy.deepcopy(config)
+    out["active_capture_preset"] = key
+    cams = out.get("cameras")
+    if not isinstance(cams, list):
+        return out
+    for spec in cams:
+        if not isinstance(spec, dict):
+            continue
+        cid = str(spec.get("id") or "")
+        ov = cam_overrides.get(cid)
+        if not isinstance(ov, dict):
+            continue
+        for field_k, field_v in ov.items():
+            spec[field_k] = copy.deepcopy(field_v)
+        res = spec.get("live_res")
+        if isinstance(res, (list, tuple)) and len(res) >= 2:
+            spec["max_long_side"] = max(int(res[0]), int(res[1]))
+    return out
+
+
+def preset_pixel_budget(config: dict[str, Any]) -> dict[str, float]:
+    """Exact analytical pixel/bandwidth/shmem budget for a camera config or preset."""
+    cams = config.get("cameras") if isinstance(config, dict) else None
+    if not isinstance(cams, list):
+        return {"avg_mpx_per_s": 0.0, "peak_tick_mpx": 0.0, "rgba_mb_per_s": 0.0, "shmem_mb": 0.0}
+    avg_px_s = 0.0
+    shmem_bytes = 0
+    phase_px: dict[int, float] = {0: 0.0, 1: 0.0}
+    max_hz = 0.0
+    entries: list[tuple[int, float, int]] = []
+    for spec in cams:
+        if not isinstance(spec, dict):
+            continue
+        cid = str(spec.get("id") or "")
+        if cid not in CAM_IDS:
+            continue
+        res = spec.get("live_res") or [640, 480]
+        w, h = int(res[0]), int(res[1])
+        px = w * h
+        rate_s = sensor_requested_update_s(camera_update_s(spec, cid=cid), cid)
+        hz = (1.0 / rate_s) if rate_s > 0.0 else 0.0
+        phase = int(spec.get("stagger_phase", 0))
+        avg_px_s += px * hz
+        shmem_bytes += px * 4
+        max_hz = max(max_hz, hz)
+        entries.append((px, hz, phase))
+    for px, hz, phase in entries:
+        if max_hz > 0.0 and hz >= max_hz * 0.75:
+            phase_px[0] += px
+            phase_px[1] += px
+        else:
+            phase_px[phase % 2] += px
+    peak_px = max(phase_px.values()) if entries else 0.0
+    return {
+        "avg_mpx_per_s": avg_px_s / 1e6,
+        "peak_tick_mpx": peak_px / 1e6,
+        "rgba_mb_per_s": (avg_px_s * 4.0) / (1024.0 * 1024.0),
+        "shmem_mb": shmem_bytes / (1024.0 * 1024.0),
+    }
 
 
 def load_live_long_side(default: int = 640) -> int:
@@ -828,41 +948,71 @@ def _shadow_luma_blue(bgr: np.ndarray) -> tuple[float, float] | None:
     flash is that same shadow, brighter and much bluer. A red/blue channel
     swap does not do this: a gray pixel stays gray.
     """
-    if bgr.ndim != 3 or bgr.shape[2] < 3 or bgr.size == 0:
+    if not isinstance(bgr, np.ndarray) or bgr.ndim != 3 or bgr.shape[2] < 3 or bgr.size == 0:
         return None
     img = bgr[:, :, :3]
     if int(img.shape[0]) >= 8:
         img = img[int(img.shape[0]) * 45 // 100 :]
+    h_crop, w_crop = int(img.shape[0]), int(img.shape[1])
+    if h_crop >= 64 and w_crop >= 64:
+        img = img[::4, ::4]
+    elif h_crop >= 32 and w_crop >= 32:
+        img = img[::2, ::2]
     sample = img.astype(np.float32, copy=False)
+    if not np.issubdtype(img.dtype, np.integer) and not bool(np.isfinite(sample).all()):
+        return None
     luma = 0.114 * sample[:, :, 0] + 0.587 * sample[:, :, 1] + 0.299 * sample[:, :, 2]
-    blue = sample[:, :, 0] - sample[:, :, 2]
-    if int(luma.size) < 8:
+    flat = luma.ravel()
+    n = int(flat.size)
+    if n < 8:
         return None
     # Darker pixels are the road shadow. A white lane is brighter and stays out.
-    cut = float(np.percentile(luma, 45))
+    # Exact 45th percentile via linear-time np.partition instead of full sort.
+    pos = 0.45 * (n - 1)
+    lo = int(pos)
+    hi = min(n - 1, lo + 1)
+    part = np.partition(flat, (lo, hi))
+    cut = float(part[lo] + (pos - lo) * (part[hi] - part[lo]))
     dark = luma <= cut
     if int(np.count_nonzero(dark)) < 8:
-        dark = np.ones(luma.shape, dtype=bool)
-    return float(luma[dark].mean()), float(blue[dark].mean())
+        return float(luma.mean()), float((sample[:, :, 0] - sample[:, :, 2]).mean())
+    return float(luma[dark].mean()), float((sample[:, :, 0][dark] - sample[:, :, 2][dark]).mean())
 
 
-def companion_frame_is_flash(new_bgr: np.ndarray, held_bgr: np.ndarray | None) -> bool:
+def companion_frame_is_flash(
+    new_bgr: np.ndarray,
+    held_bgr: np.ndarray | None,
+    *,
+    held_stats: tuple[float, float] | None = None,
+) -> bool:
     """True when this companion buffer is the one bright-blue frame.
 
     Brightness and the blue shadow are one frame, not two faults. A channel
-    swap is not it. Main is not passed here. No settled frame yet → False.
+    swap is not it. Main is not passed here. No settled frame yet -> False.
     """
-    if held_bgr is None or frame_is_unrendered(held_bgr) or frame_is_unrendered(new_bgr):
+    if held_bgr is None or new_bgr is held_bgr:
         return False
-    if new_bgr.shape[:2] != held_bgr.shape[:2]:
+    if frame_is_unrendered(held_bgr) or frame_is_unrendered(new_bgr):
+        return False
+    if new_bgr.ndim != 3 or held_bgr.ndim != 3 or new_bgr.shape[:2] != held_bgr.shape[:2]:
         return False
     new_s = _shadow_luma_blue(new_bgr)
-    held_s = _shadow_luma_blue(held_bgr)
+    held_s = held_stats if held_stats is not None else _shadow_luma_blue(held_bgr)
     if new_s is None or held_s is None:
         return False
     new_luma, new_blue = new_s
     held_luma, held_blue = held_s
+    if not (
+        math.isfinite(new_luma)
+        and math.isfinite(new_blue)
+        and math.isfinite(held_luma)
+        and math.isfinite(held_blue)
+    ):
+        return False
     return (new_luma - held_luma) >= 18.0 and (new_blue - held_blue) >= 18.0
+
+
+_DEFAULT_COMPANION_FRAME_IS_FLASH = companion_frame_is_flash
 
 
 def _tone_road_pixels(bgr: np.ndarray) -> np.ndarray:
@@ -945,6 +1095,7 @@ def colour_to_bgr(
     resolution: tuple[int, int] | None = None,
     *,
     tone: bool = False,
+    dst: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """RGB(A) / BGRA bytes / array / PIL → BGR uint8. Empty → None.
 
@@ -982,10 +1133,37 @@ def colour_to_bgr(
                     arr = buf.reshape(side, side, 3)
     if arr is None or arr.ndim != 3 or arr.shape[2] < 3:
         return None
-    rgb = arr[:, :, :3]
-    if rgb.dtype != np.uint8:
-        rgb = rgb.astype(np.uint8)
-    bgr = np.ascontiguousarray(rgb[:, :, ::-1])
+    h_px, w_px = int(arr.shape[0]), int(arr.shape[1])
+    use_dst = (
+        dst is not None
+        and isinstance(dst, np.ndarray)
+        and dst.shape == (h_px, w_px, 3)
+        and dst.dtype == np.uint8
+        and dst.flags.writeable
+        and not tone
+    )
+    bgr: np.ndarray | None = None
+    if arr.dtype == np.uint8 and arr.flags.c_contiguous and arr.shape[2] in (3, 4):
+        try:
+            import cv2
+
+            code = cv2.COLOR_RGBA2BGR if arr.shape[2] == 4 else cv2.COLOR_RGB2BGR
+            if use_dst and dst is not None:
+                cv2.cvtColor(arr, code, dst=dst)
+                bgr = dst
+            else:
+                bgr = cv2.cvtColor(arr, code)
+        except Exception:
+            bgr = None
+    if bgr is None:
+        rgb = arr[:, :, :3]
+        if rgb.dtype != np.uint8:
+            rgb = rgb.astype(np.uint8)
+        if use_dst and dst is not None:
+            np.copyto(dst, rgb[:, :, ::-1])
+            bgr = dst
+        else:
+            bgr = np.ascontiguousarray(rgb[:, :, ::-1])
     if not tone:
         return bgr
     return recover_viewport_tone(bgr)
@@ -1003,6 +1181,76 @@ class _IoMark:
 
 _IO_BUSY = _IoMark("busy")
 _IO_TIMEOUT = _IoMark("timeout")
+
+class _IoHandle:
+    """Thread-compatible handle for an in-flight job on the persistent IO worker."""
+
+    def __init__(self, done: threading.Event) -> None:
+        self._done = done
+
+    def is_alive(self) -> bool:
+        return not self._done.is_set()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._done.wait(timeout)
+
+
+class _BoundedIoWorker:
+    """Single persistent daemon worker thread for bounded camera IO (zero per-tick spawn)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queue: queue.SimpleQueue[tuple[Any, dict[str, Any], threading.Event] | None] = queue.SimpleQueue()
+        self._thread: threading.Thread | None = None
+        self._closed = False
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._closed:
+                self._closed = False
+                self._queue = queue.SimpleQueue()
+            if self._thread is not None and self._thread.is_alive():
+                return
+            t = threading.Thread(target=self._loop, daemon=True, name="gvd-cam-io")
+            self._thread = t
+            t.start()
+
+    def _loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            fn, box, done = item
+            try:
+                box["v"] = fn()
+            except Exception as exc:
+                box["e"] = exc
+            finally:
+                done.set()
+
+    def submit(self, fn: Any, box: dict[str, Any]) -> _IoHandle:
+        self._ensure_started()
+        done = threading.Event()
+        self._queue.put((fn, box, done))
+        return _IoHandle(done)
+
+    def is_running(self) -> bool:
+        t = self._thread
+        return t is not None and t.is_alive()
+
+    def shutdown(self, wait: bool = True) -> None:
+        with self._lock:
+            self._closed = True
+            t = self._thread
+            if t is None:
+                return
+            self._queue.put(None)
+        if wait and t.is_alive():
+            t.join(timeout=2.0)
+        with self._lock:
+            if not t.is_alive():
+                self._thread = None
+
 _camera_backends: weakref.WeakSet = weakref.WeakSet()
 
 
@@ -1105,15 +1353,21 @@ def frame_is_unrendered(bgr: Any) -> bool:
     if bgr is None or not isinstance(bgr, np.ndarray) or getattr(bgr, "size", 0) == 0:
         return True
     try:
+        if np.issubdtype(bgr.dtype, np.integer) or bgr.dtype == np.bool_:
+            return not bool(bgr.any())
+        if np.issubdtype(bgr.dtype, np.floating):
+            if not bool(np.isfinite(bgr).all()):
+                return True
+            return not bool(bgr.any())
         return int(bgr.max()) == 0
     except (TypeError, ValueError):
         return True
 
 
 def frame_signature(bgr: np.ndarray) -> tuple[Any, ...]:
-    """Cheap identity for unique-GPU-frame detection (stream_raw re-shows share bytes)."""
-    arr = np.ascontiguousarray(bgr)
-    return (arr.shape, arr.dtype.str, hash(arr.tobytes()))
+    """Zero-copy identity for unique-GPU-frame detection (stream_raw re-shows share bytes)."""
+    arr = bgr if bgr.flags.c_contiguous else np.ascontiguousarray(bgr)
+    return (arr.shape, arr.dtype.str, zlib.crc32(arr))
 
 
 def note_content_time(
@@ -1464,9 +1718,12 @@ class BeamNGPyBackend:
         long_side: int | None = None,
         config: dict[str, Any] | None = None,
         tech_config: dict[str, Any] | None = None,
+        capture_preset: str | None = None,
     ) -> None:
         self.long_side = long_side or load_live_long_side()
-        self.config = config or load_camera_config()
+        base_cfg = config or load_camera_config()
+        self.capture_preset = capture_preset
+        self.config = apply_capture_preset(base_cfg, capture_preset) if capture_preset is not None else base_cfg
         from python.sensors.tech import TechSession, load_tech_config
 
         self.session = TechSession(tech_config if tech_config is not None else load_tech_config())
@@ -1512,9 +1769,16 @@ class BeamNGPyBackend:
         self._adhoc: tuple[str, int] | None = None
         self._adhoc_ready = False
         self._owed: list[str] = []
-        self._io_thread: threading.Thread | None = None
+        self._io_worker = _BoundedIoWorker()
+        self._io_thread: Any = None
         self._io_box: dict[str, Any] = {}
         self._io_job: tuple[str, str] | None = None
+        self._cam_max_long_side: dict[str, int] = {}
+        self._flash_ref_stats: dict[str, tuple[int, tuple[float, float] | None]] = {}
+        self._stagger_sleep: Any = time.sleep
+        for _spec in (self.config.get("cameras") or []):
+            if isinstance(_spec, dict) and _spec.get("id") and _spec.get("max_long_side") is not None:
+                self._cam_max_long_side[str(_spec["id"])] = int(_spec["max_long_side"])
         self._read_blocked = False
         self._late_unique: list[str] = []
         # Hold-last side cameras (live_hold.LiveStreamHold). None: the grab
@@ -1602,12 +1866,22 @@ class BeamNGPyBackend:
         self._unique_n = 0
         self._open_mono = time.monotonic()
         self._narrow_live_hitched = False
-        for spec in cams:
+        ordered_cams = sorted(
+            enumerate(cams),
+            key=lambda pair: (float(pair[1].get("attach_delay_s", 0.0) or 0.0) if isinstance(pair[1], dict) else 0.0, pair[0]),
+        )
+        elapsed_delay_s = 0.0
+        sleep_fn = getattr(self, "_stagger_sleep", time.sleep)
+        for _idx, spec in ordered_cams:
             cid = str(spec.get("id") or "")
             if not cid or cid not in CAM_IDS:
                 continue
             if self._needed is not None and cid not in self._needed:
                 continue
+            want_delay_s = max(0.0, float(spec.get("attach_delay_s", 0.0) or 0.0))
+            if want_delay_s > elapsed_delay_s:
+                sleep_fn(want_delay_s - elapsed_delay_s)
+                elapsed_delay_s = want_delay_s
             try:
                 pos = list(spec.get("pos_m") or [0.0, 1.2, 1.2])
                 pos = [pos[0] + float(origin[0]), pos[1] + float(origin[1]), pos[2] + float(origin[2])]
@@ -1617,8 +1891,9 @@ class BeamNGPyBackend:
                 pos_bng, dir_bng, up_bng = self.session.camera_mount(pos, direction, up)
                 res = list(spec.get("live_res") or [640, 480])
                 rw, rh = int(res[0]), int(res[1])
-                if max(rw, rh) > self.long_side:
-                    scale = self.long_side / float(max(rw, rh))
+                cam_limit = self._cam_long_side(cid, spec)
+                if max(rw, rh) > cam_limit:
+                    scale = cam_limit / float(max(rw, rh))
                     rw, rh = max(1, int(rw * scale)), max(1, int(rh * scale))
                 fov_v = float(spec.get("fov_v") or 70.0)
                 want_near, want_far = camera_clip_planes(spec, cid=cid, defaults=clip_defaults)
@@ -1786,6 +2061,12 @@ class BeamNGPyBackend:
         if thread is not None and thread.is_alive():
             thread.join()
         self._reap_if_done()
+        worker = getattr(self, "_io_worker", None)
+        if worker is not None:
+            worker.shutdown(wait=True)
+        flash_cache = getattr(self, "_flash_ref_stats", None)
+        if flash_cache is not None:
+            flash_cache.clear()
         for cam in list(self._sensors.values()):
             try:
                 cam.remove()
@@ -1997,14 +2278,46 @@ class BeamNGPyBackend:
             return (cid, kind, None)
         return (cid, kind, box.get("v"))
 
+    def _cam_long_side(self, cid: str, spec: dict[str, Any] | None = None) -> int:
+        if isinstance(spec, dict) and spec.get("max_long_side") is not None:
+            val = int(spec["max_long_side"])
+            if val > 0:
+                return val
+        limits = getattr(self, "_cam_max_long_side", None)
+        if isinstance(limits, dict) and cid in limits:
+            return int(limits[cid])
+        return int(self.long_side)
+
+    def _check_companion_flash(self, cid: str, bgr: np.ndarray) -> bool:
+        held = self._cache_frames.get(cid)
+        if companion_frame_is_flash is not _DEFAULT_COMPANION_FRAME_IS_FLASH:
+            return bool(companion_frame_is_flash(bgr, held))
+        if held is None or bgr is held:
+            return False
+        cache = getattr(self, "_flash_ref_stats", None)
+        if cache is None:
+            cache = {}
+            self._flash_ref_stats = cache
+        hid = id(held)
+        entry = cache.get(cid)
+        if entry is not None and entry[0] == hid:
+            held_stats = entry[1]
+        else:
+            held_stats = _shadow_luma_blue(held)
+            cache[cid] = (hid, held_stats)
+        return companion_frame_is_flash(bgr, held, held_stats=held_stats)
+
     def _cache_late_colour(self, cid: str, bgr: np.ndarray | None) -> None:
         if not cid or bgr is None or frame_is_unrendered(bgr):
             return
-        bgr = resize_long_side(bgr, self.long_side)
-        if cid != "main" and companion_frame_is_flash(bgr, self._cache_frames.get(cid)):
+        bgr = resize_long_side(bgr, self._cam_long_side(cid))
+        if cid != "main" and self._check_companion_flash(cid, bgr):
             return
         # Raw: this is the flash reference, compared raw against raw.
         self._cache_frames[cid] = bgr
+        cache = getattr(self, "_flash_ref_stats", None)
+        if cache is not None:
+            cache.pop(cid, None)
         self._cache_ts[cid] = time.time()
         sig = frame_signature(bgr)
         if sig == self._frame_sig.get(cid):
@@ -2062,19 +2375,16 @@ class BeamNGPyBackend:
         self._reap_if_done()
         box: dict[str, Any] = {}
 
-        def _run() -> None:
-            try:
-                box["v"] = fn()
-            except Exception as exc:
-                box["e"] = exc
-
-        thread = threading.Thread(target=_run, daemon=True, name="gvd-cam-io")
-        self._io_thread = thread
+        worker = getattr(self, "_io_worker", None)
+        if worker is None:
+            worker = _BoundedIoWorker()
+            self._io_worker = worker
+        handle = worker.submit(fn, box)
+        self._io_thread = handle
         self._io_box = box
         self._io_job = (cid, kind)
-        thread.start()
-        thread.join(CAM_READ_BUDGET_S)
-        if thread.is_alive():
+        handle.join(CAM_READ_BUDGET_S)
+        if handle.is_alive():
             self._read_blocked = True
             return _IO_TIMEOUT
         finished = self._take_finished_io()
@@ -2104,8 +2414,8 @@ class BeamNGPyBackend:
             self._last_status = "none" if bgr is None else "zero"
             self._omit_unread(cid, frames, timestamps, health)
             return
-        bgr = resize_long_side(bgr, self.long_side)
-        if cid != "main" and companion_frame_is_flash(bgr, self._cache_frames.get(cid)):
+        bgr = resize_long_side(bgr, self._cam_long_side(cid))
+        if cid != "main" and self._check_companion_flash(cid, bgr):
             # Brighter and blue in the shadows. Not stored, and not replaced
             # by the previous tick. Judged raw against the previous raw buffer.
             self._last_status = "flash_filtered"
@@ -2116,7 +2426,11 @@ class BeamNGPyBackend:
         seen = note_content_time(cid, sig, float(ts), self._content_clock(), self._frame_sig)
         unique = sig != self._frame_sig.get(cid)
         self._store_frame(cid, bgr, seen, frames, timestamps, health)
-        self._cache_frames[cid] = bgr
+        if self._cache_frames.get(cid) is not bgr:
+            self._cache_frames[cid] = bgr
+            cache = getattr(self, "_flash_ref_stats", None)
+            if cache is not None:
+                cache.pop(cid, None)
         if unique:
             self._frame_sig[cid] = sig
             unique_ids.append(cid)

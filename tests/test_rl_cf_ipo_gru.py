@@ -1611,10 +1611,13 @@ def test_r31_missing_clip_fails_closed_and_counts() -> None:
             _r31_record(clip_dir=123),
         ]
         ckpt = root / "out.pt"
+        before = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
         res, calls, messages, changed = _r31_run(records, out_ckpt=ckpt)
         assert res.steps_run == 0 and res.records_used == 0
         assert calls == [] and not changed
         assert not ckpt.exists()
+        after = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+        assert after == before, sorted(set(after) - set(before))  # no checkpoint or sidecar files
         assert res.skipped_no_clip == len(records)
         assert res.to_dict()["skipped_no_clip"] == len(records)
         assert len(messages) == 1, messages
@@ -1834,3 +1837,64 @@ def test_r31_invalid_canvas_and_training_frame_guard() -> None:
         assert res.steps_run == 0 and guarded == [1]
     finally:
         dpo_mod._require_positive_active_frames = orig_guard  # type: ignore[assignment]
+
+
+# R3.2: direct helper defaults and boundary cases.
+def test_r32_record_helper_default_rejects_missing_image() -> None:
+    import inspect
+    import python.rl.dpo_trainer as dpo_mod
+
+    default = inspect.signature(dpo_mod._strip_tensor_from_record).parameters["allow_synthetic_strips"].default
+    assert default is False
+    with pytest.raises(dpo_mod._NoUsableClip):
+        dpo_mod._strip_tensor_from_record({"segment_id": "no_image"}, 8, 16)
+
+
+def test_r32_raw_frames_without_layout_are_skipped() -> None:
+    import tempfile
+    import python.rl.dpo_trainer as dpo_mod
+    from python.train.scene_loader import load_canvas
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = Path(td) / "clip"
+        cdir.mkdir()
+        _write_r31_frames(cdir, range(2, 7))
+        (cdir / "raw_layout.json").unlink()
+        assert load_canvas(cdir, 5) is not None  # frames exist; only the layout file is missing
+        seq = _r31_record(clip_dir=str(cdir))
+        single = _r31_record(clip_dir=str(cdir), frame_index=5)
+        single.pop("active_frame_indices")
+        single.pop("burn_in_frame_indices")
+        assert dpo_mod._load_clip_strip(seq, 5, 192, 2272) is None
+        assert dpo_mod._load_clip_strip(single, 5, 192, 2272) is None
+        ckpt = Path(td) / "out.pt"
+        res, calls, messages, changed = _r31_run([seq, single], out_ckpt=ckpt)
+        assert res.steps_run == 0 and res.records_used == 0
+        assert res.skipped_no_clip == 2
+        assert calls == [] and not changed and not ckpt.exists()
+        assert len(messages) == 1, messages
+
+
+def test_r32_frame_guard_rejects_bool() -> None:
+    from python.rl.dpo_trainer import _require_positive_active_frames
+
+    for value in (True, False):
+        with pytest.raises(ValueError):
+            _require_positive_active_frames(value)
+    assert _require_positive_active_frames(1) == 1
+
+
+def test_r32_vram_estimate_equal_to_budget_is_allowed() -> None:
+    import python.rl.dpo_trainer as dpo_mod
+
+    budget = 1024 ** 3  # 1 GiB, exactly representable
+    orig = dpo_mod.estimate_dpo_vram_bytes
+    try:
+        dpo_mod.estimate_dpo_vram_bytes = lambda *a, **k: budget  # type: ignore[assignment]
+        res, _, _, _ = _r31_run([], max_vram_gb=1.0)
+        assert res.steps_run == 0
+        dpo_mod.estimate_dpo_vram_bytes = lambda *a, **k: budget + 1  # type: ignore[assignment]
+        with pytest.raises(MemoryError):
+            _r31_run([], max_vram_gb=1.0)
+    finally:
+        dpo_mod.estimate_dpo_vram_bytes = orig  # type: ignore[assignment]

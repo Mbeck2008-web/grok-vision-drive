@@ -478,6 +478,52 @@ def test_adapter_enabled_behavior() -> None:
         assert math.isclose(c2.unknown_lane_scale, 0.80, rel_tol=1e-9)
 
 
+def test_adapter_most_severe_aeb_and_ttc() -> None:
+    """Either source braking stops the car; neither output may weaken either input."""
+    states = [None, "off", "warn", "brake"]
+    cfg = ShieldConfig(enabled=True)
+    for plan_aeb in states:
+        for cipv_aeb in states:
+            for ttc_plan, ttc_cipv in ((None, None), (6.0, 6.0), (6.0, 2.0), (2.0, 6.0), (6.0, 1.0), (6.0, float("nan")), (float("nan"), 6.0)):
+                sp = SpeedPlan(target_v=18.0, ttc_lead=ttc_plan, aeb=plan_aeb)
+                cp = CipvResult(track=None, ttc_lead=ttc_cipv, aeb=cipv_aeb)
+                out_sp, out_cp, act = apply_shield_to_plan(
+                    sp, cp, config=cfg, ego_speed_mps=16.0,
+                    sigma_ttc=0.0, q_ttc=0.0, sigma_lane=0.0, q_lane=0.0,
+                    ood_score=0.0, hough_lane_x_m=0.5,
+                )
+                assert out_cp is not None and act is not None
+                assert out_sp.target_v is not None and math.isfinite(out_sp.target_v)
+                assert 0.0 <= out_sp.target_v <= 18.0
+                worst = max(_AEB_RANK[plan_aeb], _AEB_RANK[cipv_aeb])
+                assert _AEB_RANK[out_sp.aeb] >= worst, (plan_aeb, cipv_aeb, out_sp)
+                assert _AEB_RANK[out_cp.aeb] >= worst, (plan_aeb, cipv_aeb, out_cp)
+                if "brake" in (plan_aeb, cipv_aeb):
+                    assert out_sp.aeb == out_cp.aeb == "brake"
+                    assert out_sp.target_v == 0.0
+                elif ttc_plan == 6.0 and ttc_cipv == 1.0:
+                    assert out_sp.target_v == 0.0
+                elif (ttc_plan, ttc_cipv) in ((6.0, 2.0), (2.0, 6.0)):
+                    assert out_sp.target_v <= 16.0 * 0.55
+                    assert out_sp.aeb == "warn"
+                elif any(x is not None and math.isnan(x) for x in (ttc_plan, ttc_cipv)):
+                    assert out_sp.target_v <= 18.0 * 0.85
+
+    bad = CipvResult(track=None, ttc_lead=None, aeb="unexpected")
+    out_sp, out_cp, _ = apply_shield_to_plan(
+        SpeedPlan(target_v=18.0, ttc_lead=None, aeb="off"), bad,
+        config=cfg, ego_speed_mps=16.0, hough_lane_x_m=0.5,
+    )
+    assert out_sp.target_v == 0.0 and out_sp.aeb == "brake"
+    assert out_cp is not None and out_cp.aeb == "brake"
+
+    # Disabled adapter still returns conflicting inputs unchanged.
+    sp = SpeedPlan(target_v=18.0, ttc_lead=None, aeb="off")
+    cp = CipvResult(track=None, ttc_lead=1.0, aeb="brake")
+    off_sp, off_cp, off_act = apply_shield_to_plan(sp, cp, config=ShieldConfig())
+    assert off_sp is sp and off_cp is cp and off_act is None
+
+
 def test_ast_isolation() -> None:
     """New shield modules must not import or reference safety-path or rv_diffuse modules."""
     for rel in ("python/planning/conformal_shield.py", "python/planning/shield_adapter.py"):
@@ -506,6 +552,7 @@ def main() -> int:
         test_calibrator_modes_and_robustness,
         test_fuzz_invariants,
         test_adapter_enabled_behavior,
+        test_adapter_most_severe_aeb_and_ttc,
         test_ast_isolation,
     ]
     for fn in tests:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -160,12 +161,38 @@ def apply_shield_to_plan(
     if config is None or not config.enabled:
         return speed_plan, cipv_result, None
 
-    base_aeb = speed_plan.aeb
-    if base_aeb is None and cipv_result is not None:
-        base_aeb = cipv_result.aeb
-    ttc_pred = speed_plan.ttc_lead
-    if ttc_pred is None and cipv_result is not None:
-        ttc_pred = cipv_result.ttc_lead
+    # Use the most severe AEB state and the earliest TTC from either source.
+    ranks = {None: -1, "off": 0, "warn": 1, "brake": 2}
+    aeb_inputs = [speed_plan.aeb]
+    ttc_inputs = [speed_plan.ttc_lead]
+    if cipv_result is not None:
+        aeb_inputs.append(cipv_result.aeb)
+        ttc_inputs.append(cipv_result.ttc_lead)
+
+    base_aeb: str | None = None
+    for value in aeb_inputs:
+        if not isinstance(value, (str, type(None))) or value not in ranks:
+            base_aeb = "brake"  # unrecognized AEB state: fail closed
+            break
+        if ranks[value] > ranks[base_aeb]:
+            base_aeb = value
+
+    ttc_pred: float | None = None
+    for value_ttc in ttc_inputs:
+        if value_ttc is None:
+            continue
+        if isinstance(value_ttc, bool):
+            ttc_pred = float("nan")
+            break
+        try:
+            t = float(value_ttc)
+        except (TypeError, ValueError, OverflowError):
+            ttc_pred = float("nan")
+            break
+        if not math.isfinite(t) or t < 0.0:
+            ttc_pred = float("nan")  # core applies the fail-safe cap
+            break
+        ttc_pred = t if ttc_pred is None else min(ttc_pred, t)
 
     act = apply_conformal_shield(
         base_target_v=speed_plan.target_v,

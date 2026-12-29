@@ -1744,16 +1744,18 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             ctype_cache[id(x)] = result
             return result
 
-        while b"ctypes" in (data.encode() if isinstance(data, str) else data):
-            changed = False
-            for name, value in assignments:
-                new = set(ctype_names.get(name, ())) | ctypes_kind(value)
-                if new != ctype_names.get(name, set()):
-                    ctype_names[name] = new
-                    ctype_cache.clear()
-                    changed = True
-            if not changed:
-                break
+        raw = data.encode() if isinstance(data, str) else data
+        if b"ctypes" in raw:
+            while True:
+                changed = False
+                for name, value in assignments:
+                    new = set(ctype_names.get(name, ())) | ctypes_kind(value)
+                    if new != ctype_names.get(name, set()):
+                        ctype_names[name] = new
+                        ctype_cache.clear()
+                        changed = True
+                if not changed:
+                    break
 
         def check_ctypes_member(n, receiver, key):
             if "handle" not in ctypes_kind(receiver):
@@ -2226,7 +2228,7 @@ def h7_safety():
     data, math, concurrency, system, or I/O utilities.
 
     Threat model: H7 is a static tripwire for direct and lightly obfuscated loads, not a
-    sandbox. Only named public stdlib/attrs APIs and constant keys or attributes are in scope.
+    sandbox.
     Anything that needs computed names, containers, parameters or callbacks is a scope limit
     by definition. Deliberate reflective evasion is a documented scope limit, the same as for
     python/other.py. This includes operator.attrgetter/itemgetter, modules aliased through

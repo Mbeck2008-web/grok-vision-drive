@@ -16,8 +16,8 @@ pywin32>=306; platform_system=="Windows"  # BeamNG window title match
 
 # --- BeamNG.tech (8-cam rig + BeamNGpy direct control) ---
 # Pin BeamNGpy to the Tech build in use. config/tech.yaml beamngpy_pin must match.
-# Tech 0.39 -> beamngpy 1.36.x.
-beamngpy>=1.36,<1.37
+# Tech 0.41 -> beamngpy 1.38.x.
+beamngpy>=1.38,<1.39
 
 # --- Foxglove live view (optional runtime; not required to drive) ---
 # Enable with foxglove.enabled: true in config/sensors.yaml, GVD_FOXGLOVE=1, or --foxglove.

@@ -3010,7 +3010,7 @@ def _main(argv: list[str] | None, run: RunStop) -> int:
         bngpy_version = _beamngpy_version()
         ctl_pipelined = _beamngpy_pipeline_ok(bngpy_version)
         if not ctl_pipelined:
-            print(f"collect ctl pipeline off: beamngpy __version__={bngpy_version!r} is not 1.36.x; "
+            print(f"collect ctl pipeline off: beamngpy __version__={bngpy_version!r} is not 1.36.x or 1.38.x; "
                   "probe and traffic reads use separate round-trips", flush=True)
         run.ctl_reads = {"pipelined": ctl_pipelined, "probes": 0, "probe_null": 0, "traffic_reads": 0, "traffic_null": 0}
         ctl_meta_for: int | None = None
@@ -4680,8 +4680,13 @@ def _beamngpy_version() -> Any:
 
 
 def _beamngpy_pipeline_ok(version: Any) -> bool:
-    """Send-ahead is only used on BeamNGpy 1.36.x ("1.36" or "1.36.N"): the wire it was built and tested for."""
-    return isinstance(version, str) and re.fullmatch(r"1\.36(?:\.\d+)?", version.strip()) is not None
+    """Send-ahead is only used on BeamNGpy 1.36.x or 1.38.x ("1.38" or "1.38.N").
+
+    1.36.x is the wire it was built and tested for. 1.38 (BeamNG.tech 0.41) keeps the
+    same protocol version (v1.27), ``_send`` and request ``_id`` handling, so the
+    send-ahead replies are matched the same way. 1.37 (Tech 0.40) is not a GVD target.
+    """
+    return isinstance(version, str) and re.fullmatch(r"1\.(?:36|38)(?:\.\d+)?", version.strip()) is not None
 
 
 def _read_vehicle_ctl(
@@ -4695,7 +4700,7 @@ def _read_vehicle_ctl(
     ``_send``, which does not wait), then the sensor poll waits once, and the
     game answers all three on that frame. Replies are matched by request id, so
     the probe's reply is buffered while the poll waits. Same Lua chunks, same
-    replies. With ``pipelined=False`` (BeamNGpy other than 1.36.x), or when
+    replies. With ``pipelined=False`` (BeamNGpy other than 1.36.x or 1.38.x), or when
     this BeamNGpy has no ``_send``, the calls run one after another, as before. Returns ``(sample, probe reply, traffic reply)``;
     a reply is ``None`` when not asked or when it failed.
     """

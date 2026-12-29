@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable
 
 import cv2
@@ -79,8 +80,8 @@ def estimate_lanes(
 ) -> LaneResult:
     """Fit ego-lane paint on one image.
 
-    White and yellow stripes are masked in HSV, so a hazy yellow line that
-    grayscale Canny misses can still clear the engage gate. An empty or
+    White and yellow stripes are masked against the local road, so a hazy
+    yellow line that grayscale Canny misses can still clear the engage gate. An empty or
     undecodable frame is ``lane_conf`` 0. A Hough row-layout ``IndexError``
     (OpenCV 5 ``(N, 4)`` indexed as OpenCV 4 ``(N, 1, 4)``) is logged and
     re-raised so it cannot look like an empty road. Other fit errors
@@ -128,20 +129,80 @@ def _as_bgr(bgr: np.ndarray) -> np.ndarray:
     return bgr
 
 
-def lane_paint_mask(bgr: np.ndarray) -> np.ndarray:
-    """White and yellow road paint. Grayscale Canny misses a hazy yellow stripe.
+# Two-sided ridge filter. A stripe is brighter than the road on both sides
+# across at least one direction; a uniform road or a broad shadow step is not.
+# Offsets are in pixels at 640 px width.
+_PAINT_REF_W = 640
+_PAINT_OFFSETS: tuple[tuple[int, int], ...] = (
+    (8, 0), (0, 8), (6, 6), (6, -6),
+    (18, 0), (0, 18), (13, 13), (13, -13),
+)
+# Contrast scales down on dark roads. On bright roads it stays at 10: wet,
+# overexposed white paint is only slightly brighter than the road.
+_PAINT_CUT = np.clip(
+    np.rint(np.arange(256, dtype=np.float32) * 0.08), 6, 10
+).astype(np.uint8)
 
-    OpenCV HSV: H 0–180. Yellow sits near 15–35. White is low saturation and
-    high value, so a bright gray line still counts. Saturation stops at 18:
-    hazy sky (BGR 175,185,195 → HSV 15,26,195) is not a white stripe. A flat
-    gray frame (V below 185) does not count either.
+
+@lru_cache(maxsize=16)
+def _paint_offsets(width: int) -> tuple[tuple[int, int], ...]:
+    if width == _PAINT_REF_W:
+        return _PAINT_OFFSETS
+    scale = max(0.25, width / float(_PAINT_REF_W))
+    out: list[tuple[int, int]] = []
+    for dx, dy in _PAINT_OFFSETS:
+        x = int(np.sign(dx)) * max(1, int(round(abs(dx) * scale))) if dx else 0
+        y = int(np.sign(dy)) * max(1, int(round(abs(dy) * scale))) if dy else 0
+        if (x, y) not in out:
+            out.append((x, y))
+    return tuple(out)
+
+
+def _local_road(ch: np.ndarray, offsets: tuple[tuple[int, int], ...]) -> np.ndarray:
+    """Lowest across-stripe background. Each pair takes its brighter side, so
+    a step edge (one bright side) is not a ridge."""
+    h, w = ch.shape
+    d = max(max(abs(dx), abs(dy)) for dx, dy in offsets)
+    p = cv2.copyMakeBorder(ch, d, d, d, d, cv2.BORDER_REPLICATE)
+    bg: np.ndarray | None = None
+    for dx, dy in offsets:
+        a = p[d + dy : d + dy + h, d + dx : d + dx + w]
+        b = p[d - dy : d - dy + h, d - dx : d - dx + w]
+        pair = cv2.max(a, b)
+        bg = pair if bg is None else cv2.min(bg, pair, dst=bg)
+    assert bg is not None
+    return bg
+
+
+def lane_paint_mask(bgr: np.ndarray) -> np.ndarray:
+    """White and yellow road paint, relative to the local road brightness.
+
+    OpenCV HSV: H 0–180. Yellow sits near 15–35. A fixed brightness cut marks
+    sunlit concrete and wet, overexposed road as paint. Here a pixel must
+    stand out from the road on both sides of it, which adapts to sun, rain
+    and shadow. A uniform frame is never paint.
     """
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    white = cv2.inRange(hsv, (0, 0, 185), (180, 18, 255))
+    if hsv.dtype != np.uint8 or hsv.shape[0] == 0 or hsv.shape[1] == 0:
+        return np.zeros(hsv.shape[:2], dtype=np.uint8)
+    sat = cv2.extractChannel(hsv, 1)
+    val = cv2.GaussianBlur(cv2.extractChannel(hsv, 2), (3, 3), 0)
+    offsets = _paint_offsets(int(hsv.shape[1]))
+    bg = _local_road(val, offsets)
+    contrast = cv2.subtract(val, bg)
+    bright = cv2.compare(contrast, cv2.LUT(bg, _PAINT_CUT), cv2.CMP_GE)
+    white = cv2.bitwise_and(bright, cv2.compare(sat, 110, cv2.CMP_LE))
     # West-coast center paint in the ecf5d35 frames is hazy yellow, about
     # HSV 19,33–38,210. Saturation 40 dropped it. Sky in the same frames is
     # about HSV 15,24–26, so 28 still leaves the sky out.
-    yellow = cv2.inRange(hsv, (8, 28, 80), (42, 255, 255))
+    yellow_col = cv2.inRange(hsv, (8, 28, 80), (42, 255, 255))
+    if cv2.countNonZero(yellow_col) == 0:
+        return white
+    sat_contrast = cv2.subtract(sat, _local_road(sat, offsets))
+    yellow = cv2.bitwise_and(
+        yellow_col,
+        cv2.bitwise_or(cv2.compare(sat_contrast, 10, cv2.CMP_GE), bright),
+    )
     return cv2.bitwise_or(white, yellow)
 
 
@@ -163,6 +224,23 @@ def lane_roi_mask(height: int, width: int, top_frac: float = 0.40) -> np.ndarray
     )
     cv2.fillPoly(mask, poly, 255)
     return mask
+
+
+@lru_cache(maxsize=16)
+def _lane_roi_interior(height: int, width: int, top_frac: float = 0.40) -> np.ndarray:
+    """ROI eroded by 3 px. Edges are cut with this after they are detected,
+    so the trapezoid border itself never reaches Hough. Do not modify."""
+    roi = lane_roi_mask(height, width, top_frac)
+    if roi.size == 0:
+        return roi
+    inner = cv2.erode(
+        roi,
+        np.ones((7, 7), np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    inner.setflags(write=False)
+    return inner
 
 
 def _span_of(
@@ -989,7 +1067,7 @@ def _estimate_lanes_impl(
     near = cv2.dilate(paint, np.ones((3, 3), np.uint8))
     crop = cv2.bitwise_and(
         cv2.bitwise_or(cv2.bitwise_and(edges, near), grad),
-        lane_roi_mask(h, w, roi_top),
+        _lane_roi_interior(h, w, float(roi_top)),
     )
     lines = cv2.HoughLinesP(crop, 1, np.pi / 180, threshold=40, minLineLength=40, maxLineGap=80)
     left, right = [], []

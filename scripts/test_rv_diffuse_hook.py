@@ -826,6 +826,11 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
         if not changed:
             break
 
+    # Imports can also rebind a builtin; only shadowed() may exempt a function-local use.
+    for name in ("exec", "eval", "compile", "__import__"):
+        if name in aliases:
+            aliases[name].add(name)
+
     findings: list[tuple[str, str, int]] = []
     docs = _h7_docs(tree)
 
@@ -878,182 +883,65 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
 
     parents_all = {id(child): parent for parent in nodes for child in ast.iter_child_nodes(parent)}
 
-    def scope_bindings(fn, name):
-        """Return values bound to name directly in fn, or None if fn does not bind it."""
-        bound = False
-        values = []
-        args = fn.args
-        positional = args.posonlyargs + args.args
-        defaults = {}
-        if args.defaults:
-            for arg_, default in zip(positional[-len(args.defaults):], args.defaults):
-                defaults[arg_.arg] = default
-        for arg_, default in zip(args.kwonlyargs, args.kw_defaults):
-            if default is not None:
-                defaults[arg_.arg] = default
-        params = positional + args.kwonlyargs + [x for x in (args.vararg, args.kwarg) if x is not None]
-        if any(x.arg == name for x in params):
-            bound = True
-            if name in defaults:
-                values.append(defaults[name])
-        body = fn.body if isinstance(fn.body, list) else [fn.body]
-        stack = list(body)
-        declared = False
-        while stack:
-            n = stack.pop()
-            if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
-                declared = True
-            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-                if not isinstance(n, ast.Lambda) and n.name == name:
-                    bound = True
-                # Decorators and defaults run in the enclosing scope.
-                if not isinstance(n, ast.Lambda):
-                    stack.extend(n.decorator_list)
-                if isinstance(n, ast.ClassDef):
-                    stack.extend(n.bases)
-                    stack.extend(k.value for k in n.keywords)
-                else:
-                    stack.extend(n.args.defaults)
-                    stack.extend(d for d in n.args.kw_defaults if d is not None)
-                continue
-            elif isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-                for part in ast.walk(n):
-                    if isinstance(part, ast.NamedExpr) and isinstance(part.target, ast.Name) and part.target.id == name:
-                        bound = True
-                        values.append(part.value)
-                continue
-            elif isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)):
-                bound = True
-                parent = parents_all.get(id(n))
-                if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and parent.value is not None:
-                    values.append(parent.value)
-                elif isinstance(parent, ast.AugAssign):
-                    values.append(parent.value)
-                elif isinstance(n.ctx, ast.Store):
-                    values.append(None)  # loop, with, or unpacking binding: cannot prove it is harmless
-            elif isinstance(n, (ast.Import, ast.ImportFrom)):
-                for al in n.names:
-                    if (al.asname or al.name.split(".")[0]) == name:
-                        bound = True
-                        values.append(None)
-            elif isinstance(n, ast.ExceptHandler) and n.name == name:
-                bound = True
-                values.append(None)
-            stack.extend(ast.iter_child_nodes(n))
-        if declared:
-            return "declared", []
-        return (True if bound else None), values
-
-    def harmless(found):
-        """True if every binding is a known non-loader, False if bound otherwise, None if not bound."""
-        if found is None:
-            return None
-        bound, values = found
-        if bound == "declared":
-            return False
-        if not bound:
-            return None
-        for value in values:
-            if value is None:
-                return False
-            ss = canonical(value)
-            if any(x in _H7_SHADOWABLE or x.endswith((".import_module", ".__import__")) for x in ss):
-                return False
-        return True
-
-    def direct_bindings(statements, name):
-        bound = False
-        values = []
-        stack = list(statements)
-        while stack:
-            n = stack.pop()
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if n.name == name:
-                    bound = True
-                    values.append(None)
-                stack.extend(n.decorator_list)
-                if isinstance(n, ast.ClassDef):
-                    stack.extend(n.bases)
-                    stack.extend(k.value for k in n.keywords)
-                else:
-                    stack.extend(n.args.defaults)
-                    stack.extend(d for d in n.args.kw_defaults if d is not None)
-                    # Annotations of nested defs are evaluated here, but their bodies are not this scope.
-                    for a in n.args.posonlyargs + n.args.args + n.args.kwonlyargs + [x for x in (n.args.vararg, n.args.kwarg) if x]:
-                        if a.annotation is not None:
-                            stack.append(a.annotation)
-                    if n.returns is not None:
-                        stack.append(n.returns)
-                continue
-            if isinstance(n, ast.Lambda):
-                stack.extend(n.args.defaults)
-                stack.extend(d for d in n.args.kw_defaults if d is not None)
-                continue
-            if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)):
-                bound = True
-                parent = parents_all.get(id(n))
-                if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and parent.value is not None:
-                    values.append(parent.value)
-                elif isinstance(parent, ast.AugAssign):
-                    values.append(parent.value)
-                else:
-                    values.append(None)
-            elif isinstance(n, (ast.Import, ast.ImportFrom)):
-                for al in n.names:
-                    if (al.asname or al.name.split(".")[0]) == name:
-                        bound = True
-                        values.append(None)
-            elif isinstance(n, ast.ExceptHandler) and n.name == name:
-                bound = True
-                values.append(None)
-            stack.extend(ast.iter_child_nodes(n))
-        return (True if bound else None), values
-
-    def class_bindings(cls, name):
-        return direct_bindings(cls.body, name)
-
-    def module_bindings(name):
-        return direct_bindings(tree.body, name)
-
     def shadowed(name, node):
+        """Only an unconditional, simple binding local to a function hides a builtin."""
         child = node
-        skip_class = False
         cur = parents_all.get(id(node))
         while cur is not None:
             if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 body = cur.body if isinstance(cur.body, list) else [cur.body]
                 # Defaults, decorators, and annotations are evaluated outside the function.
                 if any(child is stmt for stmt in body):
-                    # Class bodies enclosing this function are not visible from inside it.
-                    skip_class = True
-                    bound, values = scope_bindings(cur, name)
-                    if bound == "declared":
-                        nonlocals = [n for n in ast.walk(cur) if isinstance(n, ast.Nonlocal) and name in n.names]
-                        if not nonlocals:
+                    args = cur.args
+                    positional = args.posonlyargs + args.args
+                    defaults = {}
+                    if args.defaults:
+                        for parameter, default in zip(positional[-len(args.defaults):], args.defaults):
+                            defaults[parameter.arg] = default
+                    for parameter, default in zip(args.kwonlyargs, args.kw_defaults):
+                        if default is not None:
+                            defaults[parameter.arg] = default
+                    params = positional + args.kwonlyargs + [x for x in (args.vararg, args.kwarg) if x is not None]
+                    found = any(parameter.arg == name for parameter in params)
+                    values = []
+                    if found and name in defaults:
+                        values.append(defaults[name])
+                    allowed = set()
+                    for stmt in body:
+                        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                            target = stmt.targets[0]
+                            if isinstance(target, ast.Name) and target.id == name:
+                                allowed.add(id(target))
+                                found = True
+                                values.append(stmt.value)
+                    # Any other binding of this name, anywhere within the function, fails closed.
+                    for part in (x for stmt in body for x in ast.walk(stmt)):
+                        if isinstance(part, (ast.Global, ast.Nonlocal)) and name in part.names:
                             return False
-                    elif bound:
-                        for value in values:
-                            if value is None:
+                        if isinstance(part, ast.Name) and part.id == name and isinstance(part.ctx, (ast.Store, ast.Del)):
+                            if id(part) not in allowed:
                                 return False
+                        elif isinstance(part, (ast.Import, ast.ImportFrom)):
+                            if any(al.name == "*" or (al.asname or al.name.split(".")[0]) == name for al in part.names):
+                                return False
+                        elif isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and part.name == name:
+                            return False
+                        elif isinstance(part, ast.ExceptHandler) and part.name == name:
+                            return False
+                        elif isinstance(part, (ast.MatchAs, ast.MatchStar)) and part.name == name:
+                            return False
+                        elif isinstance(part, ast.MatchMapping) and part.rest == name:
+                            return False
+                    if found:
+                        for value in values:
                             ss = canonical(value)
                             if any(x in ("exec", "eval", "compile", "__import__", "getattr")
                                    or x.endswith((".import_module", ".__import__")) for x in ss):
                                 return False
                         return True
-            elif isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-                for gen in cur.generators:
-                    if any(isinstance(t, ast.Name) and t.id == name for t in ast.walk(gen.target)):
-                        # Comprehension variables are not exempt unless every value is a literal.
-                        return isinstance(gen.iter, (ast.List, ast.Tuple, ast.Set)) and all(
-                            isinstance(x, ast.Constant) for x in gen.iter.elts)
-            elif isinstance(cur, ast.ClassDef) and not skip_class:
-                if any(child is stmt for stmt in cur.body):
-                    verdict = harmless(class_bindings(cur, name))
-                    if verdict is not None:
-                        return verdict
             child = cur
             cur = parents_all.get(id(cur))
-        return harmless(module_bindings(name)) is True
+        return False
 
     def loader(n):
         if isinstance(n, ast.Name) and n.id in ("exec", "eval", "compile") and shadowed(n.id, n):
@@ -1390,6 +1278,55 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             if isinstance(n, ast.Call) and symbols(n) and isinstance(p, ast.Call) and p.func is n:
                 continue
             add("indirect loader module reference", n, ast.unparse(n))
+
+    # Helper discovery follows only these constant forms. Fail closed on anything else.
+    if guarded:
+        def tracked_import(x, seen=frozenset()):
+            if x is None or len(seen) > 30:
+                return False
+            if isinstance(x, ast.Constant):
+                return isinstance(x.value, str)
+            if isinstance(x, ast.Name):
+                vals = bindings.get(x.id, [])
+                return bool(x.id not in seen and vals and stores.get(x.id) == len(vals)
+                            and all(tracked_import(v, seen | {x.id}) for v in vals))
+            if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Add):
+                return tracked_import(x.left, seen) and tracked_import(x.right, seen)
+            if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Mod):
+                right = x.right.elts if isinstance(x.right, ast.Tuple) else [x.right]
+                return tracked_import(x.left, seen) and all(tracked_import(v, seen) for v in right)
+            if isinstance(x, ast.JoinedStr):
+                return all(tracked_import(v.value if isinstance(v, ast.FormattedValue) else v, seen)
+                           and (not isinstance(v, ast.FormattedValue)
+                                or (v.conversion == -1 and v.format_spec is None))
+                           for v in x.values)
+            if isinstance(x, ast.Call) and isinstance(x.func, ast.Attribute) and not x.keywords:
+                if x.func.attr == "join" and len(x.args) == 1 and isinstance(x.args[0], (ast.List, ast.Tuple)):
+                    return tracked_import(x.func.value, seen) and all(tracked_import(v, seen) for v in x.args[0].elts)
+                if x.func.attr == "format":
+                    return tracked_import(x.func.value, seen) and all(tracked_import(v, seen) for v in x.args)
+            return False
+
+        for n in nodes:
+            if not isinstance(n, ast.Call):
+                continue
+            kind = loader(n.func)
+            if kind not in ("import_module", "__import__", "find_spec", "run_module"):
+                continue
+            index, keyword = loaders[kind][0]
+            module_name = arg(n, index, keyword)
+            package = arg(n, 1, "package", optional=True) if kind in ("import_module", "find_spec") else None
+            candidates = [module_name]
+            if isinstance(package, ast.AST):
+                candidates.append(package)
+            elif package is U:
+                candidates.append(None)
+            for candidate in candidates:
+                if isinstance(candidate, ast.Constant) and candidate.value is None and candidate is package:
+                    continue
+                if not isinstance(candidate, ast.AST) or not tracked_import(candidate):
+                    add("untracked " + kind + " module", n, ast.unparse(n))
+                    break
 
     # String annotations are code when typing.get_type_hints or inspect.get_annotations(eval_str=True)
     # evaluates them, in the module's global namespace.
@@ -4720,11 +4657,11 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ("class body annotation", {"python/run_vision.py": "class C:\n    x: " + e + "\n"}, "blocked"),
         ("class body annotated assignment", {"python/run_vision.py": "class C:\n    x: " + e + " = 1\n"}, "blocked"),
         ("module annotated assignment", {"python/run_vision.py": "x: " + e + " = 1\n"}, "blocked"),
-        ("class body annotation with module shadow", {"python/run_vision.py": "eval = len\nclass C:\n    x: " + e + "\n"}, "allowed"),
+        ("class body annotation with module shadow", {"python/run_vision.py": "eval = len\nclass C:\n    x: " + e + "\n"}, "blocked"),
         ("method body does not see class shadow", {"python/run_vision.py": "class C:\n    eval = len\n    def m(self):\n        " + e + "\nC().m()\n"}, "blocked"),
-        ("method annotation sees class shadow", {"python/run_vision.py": "class C:\n    eval = len\n    def m(self, x: " + e + "):\n        pass\n"}, "allowed"),
-        ("module shadow", {"python/run_vision.py": "eval = len\n" + e + "\n"}, "allowed"),
-        ("class body shadow", {"python/run_vision.py": "class C:\n    eval = len\n    " + e + "\n"}, "allowed"),
+        ("method annotation sees class shadow", {"python/run_vision.py": "class C:\n    eval = len\n    def m(self, x: " + e + "):\n        pass\n"}, "blocked"),
+        ("module shadow", {"python/run_vision.py": "eval = len\n" + e + "\n"}, "blocked"),
+        ("class body shadow", {"python/run_vision.py": "class C:\n    eval = len\n    " + e + "\n"}, "blocked"),
         # String annotations evaluated by typing.get_type_hints / inspect.get_annotations.
         ("string annotation get_type_hints", {"python/run_vision.py": "from __future__ import annotations\nimport typing\ndef f(x: " + ann + "):\n    pass\ntyping.get_type_hints(f)\n"}, "blocked"),
         ("string annotation inspect get_annotations", {"python/run_vision.py": "from __future__ import annotations\nimport inspect\ndef f(x: " + ann + "):\n    pass\ninspect.get_annotations(f, eval_str=True)\n"}, "blocked"),
@@ -4739,6 +4676,42 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ("helper literal control", {"python/run_vision.py": "import importlib\nimportlib.import_module('scripts.h')\n", "scripts/h.py": helper}, "blocked"),
         ("helper percent benign", {"python/run_vision.py": "import importlib\nimportlib.import_module('%s' % 'json')\n"}, "allowed"),
         ("helper join benign", {"python/run_vision.py": "import importlib\nimportlib.import_module('.'.join(['os', 'path']))\n"}, "allowed"),
+        # R4.3: only unconditional function-local shadows are honored; unknown helper imports fail closed.
+        ('R4.3 Skeptic shadow_after_use', {'python/run_vision.py': 'eval("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")\neval = len\n'}, 'blocked'),
+        ('R4.3 Skeptic if_false_shadow', {'python/run_vision.py': 'if False:\n    eval = len\neval("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Skeptic class_comprehension', {'python/run_vision.py': 'class C:\n    eval = len\n    y = [eval("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')") for _ in [0]]\n'}, 'blocked'),
+        ('R4.3 Skeptic genexpr_body_after_class_shadow', {'python/run_vision.py': 'class C:\n    eval = len\n    g = list(eval("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')") for _ in [0])\n'}, 'blocked'),
+        ('R4.3 Breaker class_after', {'python/run_vision.py': 'exec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nexec = len\n'}, 'blocked'),
+        ('R4.3 Breaker class_conditional_expr', {'python/run_vision.py': 'w = (eval := len) if False else 0\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker class_default_before_bind', {'python/run_vision.py': 'def m(x=eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")):\n    pass\neval = len\n'}, 'blocked'),
+        ('R4.3 Breaker class_except_handler_call', {'python/run_vision.py': 'try:\n    1 / 0\nexcept ZeroDivisionError:\n    exec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n    exec = len\n'}, 'blocked'),
+        ('R4.3 Breaker class_except_skipped', {'python/run_vision.py': 'try:\n    pass\nexcept Exception:\n    exec = len\nexec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker class_finally_call', {'python/run_vision.py': 'try:\n    pass\nfinally:\n    exec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nexec = len\n'}, 'blocked'),
+        ('R4.3 Breaker class_in_func_nested_nested_class', {'python/run_vision.py': 'class C:\n    exec = len\n    class K:\n        v = exec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker class_in_func_nested_setcomp', {'python/run_vision.py': 'class C:\n    eval = len\n    v = {eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')") for _ in [0]}\n'}, 'blocked'),
+        ('R4.3 Breaker class_in_func_try_before', {'python/run_vision.py': 'try:\n    1 / 0\n    eval = len\nexcept ZeroDivisionError:\n    pass\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker class_match_unmatched', {'python/run_vision.py': 'match 1:\n    case 2:\n        exec = len\nexec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker class_nested_dictcomp__exec', {'python/run_vision.py': 'class C:\n    exec = len\n    v = {0: exec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')") for _ in [0]}\n'}, 'blocked'),
+        ('R4.3 Breaker class_nested_genexpr_filter', {'python/run_vision.py': 'class C:\n    eval = len\n    v = list(0 for _ in [0] if (eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')") or True))\n'}, 'blocked'),
+        ('R4.3 Breaker class_nested_nested_class', {'python/run_vision.py': 'class C:\n    eval = len\n    class K:\n        v = eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker class_nested_nested_class_annotation', {'python/run_vision.py': 'class C:\n    eval = len\n    class K:\n        v: eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker class_nested_walrus_genexpr', {'python/run_vision.py': 'class C:\n    eval = len\n    w = list((eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')") for _ in [0]))\n'}, 'blocked'),
+        ('R4.3 Breaker class_try_before', {'python/run_vision.py': 'try:\n    1 / 0\n    exec = len\nexcept ZeroDivisionError:\n    pass\nexec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker global_deleter', {'python/run_vision.py': 'eval = len\ndef f():\n    global eval\n    del eval\nf()\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker method_called_before_module', {'python/run_vision.py': 'class C:\n        eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\neval = len\n'}, 'blocked'),
+        ('R4.3 Breaker module_else_skipped', {'python/run_vision.py': 'if True:\n    pass\nelse:\n    eval = len\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker module_empty_comp_walrus', {'python/run_vision.py': 'w = [(eval := len) for _ in []]\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker module_except_skipped', {'python/run_vision.py': 'try:\n    pass\nexcept Exception:\n    eval = len\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker module_finally_call', {'python/run_vision.py': 'try:\n    pass\nfinally:\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\neval = len\n'}, 'blocked'),
+        ('R4.3 Breaker module_import_before', {'python/run_vision.py': 'eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nfrom os.path import join as eval\n'}, 'blocked'),
+        ('R4.3 Breaker module_import_deleted', {'python/run_vision.py': 'from os.path import join as eval\ndel eval\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker module_loop_empty', {'python/run_vision.py': 'for _ in []:\n    eval = len\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker module_loop_empty__exec', {'python/run_vision.py': 'for _ in []:\n    exec = len\nexec("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker module_runtime_false', {'python/run_vision.py': 'z = None\nif z:\n    eval = len\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker module_short_circuit', {'python/run_vision.py': 'w = False and (eval := len)\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker module_while_false', {'python/run_vision.py': 'while False:\n    eval = len\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
+        ('R4.3 Breaker M6_helper_format_keyword', {'python/run_vision.py': "import importlib\nimportlib.import_module('{n}'.format(n='scripts.h'))\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'blocked'),
+        ('R4.3 Breaker M7_helper_lower', {'python/run_vision.py': "import importlib\nimportlib.import_module('scripts.h'.lower())\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'blocked'),
     ]
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:

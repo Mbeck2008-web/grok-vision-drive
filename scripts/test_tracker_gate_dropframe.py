@@ -4,9 +4,9 @@
 Evidence: /workspace/swarm/swarm-4/p6-simt-r3-attack-evidence/I1_SPLIT_MAIN.md
 
 The three bug tests assert that the documented bug is present, so they pass on
-main. If AEB brakes in any path, they fail with "#464 fixed, flip this test".
-When #464 is fixed, switch those tests to require braking (fixed=True in
-_check_bug) and assert the invariant holds. Controls always require braking.
+main. If the documented behavior changes, the corresponding test fails and asks to be
+flipped. When a class of bug in #464 is fixed, pass fixed=True to that test's
+helper to require braking. Controls always require braking.
 
 Run: python scripts/test_tracker_gate_dropframe.py
 """
@@ -184,20 +184,26 @@ def _check_control(case: Case) -> None:
         assert _invariant_holds(before, after, case.closing), (path, before, after)
 
 
-def _check_bug(case: Case, previous: str, fixed: bool = False) -> None:
-    for path in PATHS:
-        _, control = _run(case, path, control=True)
-        before, after = _run(case, path)
-        assert control["aeb"] == "brake", ("control did not brake", path, control)
-        assert _truth(after["y"], case.closing) == "brake", after
-        print("  %s: before [%s]; resume [%s]; control [%s]" % (
-            path, _fmt(before), _fmt(after), _fmt(control)))
+def _brakes(s: dict) -> bool:
+    return s["aeb"] == "brake" or s.get("plan_aeb") == "brake"
 
-        spawned = _spawned_in_brake_envelope(before, after, case.closing)
+
+def _respawned_zero(before: dict, after: dict) -> bool:
+    lead = after["lead"]
+    return bool(
+        lead is not None
+        and lead["id"] not in {t["id"] for t in before["tracks"]}
+        and lead["v"] == 0.0
+    )
+
+
+def _check_respawn(case: Case, fixed: bool = False) -> None:
+    for path in PATHS:
+        before, after = _run(case, path)
+        print("  %s: before [%s]; resume [%s]" % (path, _fmt(before), _fmt(after)))
         holds = _invariant_holds(before, after, case.closing)
         print("  %s invariant (new track in brake envelope never lowers AEB): %s" % (
-            path, "violated" if not holds else "holds" if before["aeb"] != "off"
-            else "holds, but previous AEB was already off"))
+            path, "holds" if holds else "violated"))
 
         if fixed:
             assert after["aeb"] == "brake", (path, before, after)
@@ -206,27 +212,41 @@ def _check_bug(case: Case, previous: str, fixed: bool = False) -> None:
             assert holds, (path, before, after)
             continue
 
-        # Any path that brakes means the test must be flipped,
-        # including a fix in only one path.
-        if after["aeb"] == "brake" or (path == "pipeline" and after["plan_aeb"] == "brake"):
-            raise AssertionError("#464 fixed, flip this test (%s): %s" % (path, _fmt(after)))
-
-        assert before["aeb"] == previous, (path, before, after)
-        assert after["aeb"] == "off", (path, before, after)
-        if path == "pipeline":
-            assert before["plan_aeb"] == previous, (path, before, after)
-            assert after["plan_aeb"] == "off", (path, before, after)
-        assert spawned, (path, before, after)
+        message = "#464 fixed (respawn brake->off), flip this test (%s): before [%s]; resume [%s]" % (
+            path, _fmt(before), _fmt(after))
+        assert before["aeb"] == "brake", message
+        assert after["aeb"] == "off", message
         lead = after["lead"]
-        assert lead is not None and lead["id"] not in {t["id"] for t in before["tracks"]}, (path, before, after)
-        assert lead["v"] == 0.0 and after["ttc"] is None, (path, after)
+        assert lead is not None and lead["id"] not in {t["id"] for t in before["tracks"]}, message
+        assert lead["v"] == 0.0 and after["ttc"] is None, message
+        if path == "pipeline":
+            assert before["plan_aeb"] == "brake" and after["plan_aeb"] == "off", message
+        assert not holds, message
 
-        # Characterize the invariant on main. The two cases whose previous AEB
-        # is already off still must not fall below that previous state; their
-        # failure is missing the brake that the control produces.
-        expected_holds = previous == "off"
-        assert holds == expected_holds, (path, before, after)
-        assert RANK[after["aeb"]] < RANK[control["aeb"]], (path, after, control)
+
+def _check_missed_brake(case: Case, fixed: bool = False) -> None:
+    for path in PATHS:
+        _, control = _run(case, path, control=True)
+        before, after = _run(case, path)
+        print("  %s: before [%s]; resume [%s]; control [%s]" % (
+            path, _fmt(before), _fmt(after), _fmt(control)))
+        # Diagnostic only: removing a respawn need not itself restore braking.
+        print("  %s resume lead is a respawned v=0 track: %s" % (
+            path, _respawned_zero(before, after)))
+
+        assert control["t"] == after["t"], (path, after, control)
+        assert control["aeb"] == "brake", ("control did not brake", path, control)
+        if fixed:
+            assert after["aeb"] == "brake", (path, before, after)
+            if path == "pipeline":
+                assert after["plan_aeb"] == "brake", (path, after)
+            continue
+
+        if _brakes(after):
+            raise AssertionError("#464 missed-brake case fixed, flip this test (%s): %s" % (
+                path, _fmt(after)))
+        assert before["aeb"] == "off", (path, before, after)
+        assert after["aeb"] == "off", (path, before, after)
 
 
 def test_control_dropframe_16p75mps() -> None:
@@ -255,37 +275,48 @@ def test_control_nodrop_37mps_jitter() -> None:
     """
     _check_control(FAST)
 
-def test_dropframe_16p75mps_3drops_brake_not_released() -> None:
-    """16.75 m/s at 10 Hz, 3 dropped frames: AEB drops brake -> off at 4.10 m.
 
+def test_dropframe_16p75mps_3drops_brake_not_released() -> None:
+    """RESPAWN: 16.75 m/s at 10 Hz, 3 dropped frames, AEB drops brake -> off at 4.10 m.
+
+    Unlike the missed-brake cases, AEB is already braking before the gap. The
+    resume lead is a new v=0 track with no TTC, and active braking is released.
     Desired behavior: AEB stays brake on the resume tick.
 
     issue: #464
     Evidence: /workspace/swarm/swarm-4/p6-simt-r3-attack-evidence/I1_SPLIT_MAIN.md
     """
-    _check_bug(DROP3, previous="brake")
+    _check_respawn(DROP3)
 
 
-def test_dropframe_8p25mps_5drops_jitter_brakes() -> None:
-    """8.25 m/s at 10 Hz with +/-30% jitter, 5 dropped frames: no brake on resume.
+def test_missed_brake_8p25mps_5drops_jitter() -> None:
+    """MISSED BRAKE: 8.25 m/s at 10 Hz with +/-30% jitter, 5 dropped frames.
 
-    Desired behavior: brake by the resume tick, as the no-drop control does.
-
-    issue: #464
-    Evidence: /workspace/swarm/swarm-4/p6-simt-r3-attack-evidence/I1_SPLIT_MAIN.md
-    """
-    _check_bug(DROP5, previous="off")
-
-
-def test_nodrop_37mps_jitter_brakes() -> None:
-    """37 m/s at jittered 10 Hz, no drops, 40 warmup frames: no brake at frame 40.
-
-    Desired behavior: brake at that tick, as the densely sampled no-drop control does.
+    AEB is off both before the gap and on resume, while the no-drop control
+    brakes at the same time. This is not a brake -> off respawn drop like the
+    16.75 m/s case. The root cause may differ: velocity lag before the gap
+    versus respawning a track at resume. Respawn is recorded, not asserted.
+    Desired behavior: brake by the resume tick.
 
     issue: #464
     Evidence: /workspace/swarm/swarm-4/p6-simt-r3-attack-evidence/I1_SPLIT_MAIN.md
     """
-    _check_bug(FAST, previous="off")
+    _check_missed_brake(DROP5)
+
+
+def test_missed_brake_37mps_nodrop_jitter() -> None:
+    """MISSED BRAKE: 37 m/s at jittered 10 Hz, no drops, 40 warmup frames.
+
+    AEB is off both before and at frame 40, while the densely sampled control
+    brakes at the same time. This is not a brake -> off respawn drop like the
+    16.75 m/s case. The root cause may differ: velocity lag before this tick
+    versus respawning a track at this tick. Respawn is recorded, not asserted.
+    Desired behavior: brake at frame 40.
+
+    issue: #464
+    Evidence: /workspace/swarm/swarm-4/p6-simt-r3-attack-evidence/I1_SPLIT_MAIN.md
+    """
+    _check_missed_brake(FAST)
 
 
 def main() -> int:

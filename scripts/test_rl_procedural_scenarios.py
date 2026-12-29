@@ -170,9 +170,23 @@ class TestFamiliesAndGeneration(unittest.TestCase):
         self.assertEqual(q.stdout.strip(), "False")
 
     def test_init_is_minimal(self) -> None:
-        txt = (ROOT / "python" / "rl" / "__init__.py").read_text(encoding="utf-8")
-        self.assertNotIn("import", txt)
-        self.assertLessEqual(len([l for l in txt.splitlines() if l.strip()]), 1)
+        """python.rl package init must stay torch-free, beamngpy-free, and safety-isolated."""
+        q = subprocess.run(
+            [
+                PY,
+                "-c",
+                "import sys, python.rl; "
+                "bad = [m for m in ('torch', 'cv2', 'beamngpy', 'python.control', "
+                "'python.runtime', 'python.run_vision') if m in sys.modules]; "
+                "assert not bad, bad; print('ok')",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(q.returncode, 0, q.stderr)
+        self.assertEqual(q.stdout.strip(), "ok")
 
 
 class TestRunUpAndDuration(unittest.TestCase):

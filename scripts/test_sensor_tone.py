@@ -37,10 +37,10 @@ def main() -> None:
         sky=(242, 232, 214),
         width=3,
     )
-    # Washed-out behavior: the road itself is white paint, so the stripe is
-    # not a separate region. Identity fails the contract below.
+    # Washed-out behavior: the raw road is near white. The adaptive mask no
+    # longer marks that whole road as paint.
     assert int(blown[360, 320, 0]) > 210
-    assert int(lane_paint_mask(blown)[360, 320]) == 255, "raw road should be white paint"
+    assert int(lane_paint_mask(blown)[360, 320]) == 0, "raw bright road is not lane paint"
     knee = _highlight_knee(blown)
     assert int(knee[360, 320, 0]) > 160, "knee 140 / keep 35% does not reach mid gray"
     assert int(lane_paint_mask(knee)[_stripe_yx(blown, (252, 252, 252))]) == 0

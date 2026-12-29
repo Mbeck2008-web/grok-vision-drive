@@ -81,8 +81,8 @@ def estimate_lanes(
     """Fit ego-lane paint on one image.
 
     White and yellow stripes are masked against the local road, so a hazy
-    yellow line that grayscale Canny misses can still clear the engage gate. An empty or
-    undecodable frame is ``lane_conf`` 0. A Hough row-layout ``IndexError``
+    yellow line that grayscale Canny misses can still clear the engage gate.
+    An empty or undecodable frame is ``lane_conf`` 0. A Hough row-layout ``IndexError``
     (OpenCV 5 ``(N, 4)`` indexed as OpenCV 4 ``(N, 1, 4)``) is logged and
     re-raised so it cannot look like an empty road. Other fit errors
     (``cv2.error``, ``ValueError``, ``TypeError``) log once and return 0.
@@ -752,8 +752,8 @@ def lanes_from_view(
 def _lane_stripe_mask(bgr: np.ndarray) -> np.ndarray:
     """Thin yellow and white stripes. A sunlit sheet is not a lane line.
 
-    ``lane_paint_mask`` still marks a bright gray road, which the tone tests
-    check. On the ecf5d35 main camera that same cut painted the sunlit
+    ``lane_paint_mask`` formerly used a fixed cut that marked bright gray.
+    On the ecf5d35 main camera that same cut painted the sunlit
     asphalt (S under 18, V about 185–210). Hough then followed the edge of
     that sheet into the yellow stripe and the fit never saw the white dash.
     A stripe is paint that is more saturated, or brighter, than the pixels

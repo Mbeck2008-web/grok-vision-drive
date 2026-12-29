@@ -229,6 +229,7 @@ class RelabeledSegment:
     burn_in_frame_indices: list[int] = field(default_factory=list)
     active_frame_indices: list[int] = field(default_factory=list)
     causal_credit_weights: list[float] = field(default_factory=list)
+    clip_dir: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -259,6 +260,7 @@ class RelabeledSegment:
             "burn_in_frame_indices": [int(i) for i in self.burn_in_frame_indices],
             "active_frame_indices": [int(i) for i in self.active_frame_indices],
             "causal_credit_weights": [float(w) for w in self.causal_credit_weights],
+            **({"clip_dir": str(self.clip_dir)} if self.clip_dir is not None else {}),
         }
 
     @classmethod
@@ -287,6 +289,7 @@ class RelabeledSegment:
             burn_in_frame_indices=[int(i) for i in (data.get("burn_in_frame_indices") or [])],
             active_frame_indices=[int(i) for i in (data.get("active_frame_indices") or [])],
             causal_credit_weights=[float(w) for w in (data.get("causal_credit_weights") or [])],
+            clip_dir=None if data.get("clip_dir") is None else str(data.get("clip_dir")),
         )
 
 
@@ -1108,7 +1111,10 @@ def relabel_clip(
 ) -> list[RelabeledSegment]:
     """Relabel all flagged segments for a clip directory and optionally export atomically to JSONL."""
     state_rows, gt_rows = load_clip_rows(clip_dir)
+    clip_dir_str = str(Path(clip_dir))
     results = [relabel_segment(s, state_rows, gt_rows=gt_rows, config=config) for s in segments]
+    for item in results:
+        item.clip_dir = clip_dir_str
     if out_path is not None:
         dst = Path(out_path)
         dst.parent.mkdir(parents=True, exist_ok=True)

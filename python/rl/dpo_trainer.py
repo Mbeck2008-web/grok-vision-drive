@@ -1055,6 +1055,31 @@ def _extract_side(side: Mapping[str, Any], steps: int) -> tuple[np.ndarray, np.n
     return traj, mask, act, act_valid
 
 
+def _strip_tensor_for_frame(
+    rec: Mapping[str, Any],
+    frame_index: int,
+    canvas_h: int,
+    canvas_w: int,
+) -> np.ndarray:
+    """Return float32 (3, H, W) in [0, 1] for a specific frame_index."""
+    clip_dir = rec.get("clip_dir")
+    if clip_dir is not None and (Path(clip_dir) / "raw_layout.json").is_file():
+        try:
+            from python.train.scene_loader import load_canvas
+
+            bgr = load_canvas(Path(clip_dir), int(frame_index))
+            if bgr is not None:
+                rgb = bgr[:, :, ::-1].astype(np.float32) / 255.0
+                return np.transpose(rgb, (2, 0, 1)).copy()
+        except Exception:
+            pass
+    rec_key = str(rec.get("event_id") or rec.get("segment_id") or "0")
+    seed_str = f"{rec_key}:f{int(frame_index)}"
+    seed = zlib.crc32(seed_str.encode("utf-8")) & 0x7FFFFFFF
+    rng = np.random.default_rng(seed)
+    return rng.uniform(0.0, 1.0, size=(3, canvas_h, canvas_w)).astype(np.float32)
+
+
 def _strip_tensor_from_record(rec: Mapping[str, Any], canvas_h: int, canvas_w: int) -> np.ndarray:
     """Return float32 ``(3, H, W)`` in ``[0, 1]`` from preloaded strip or clip canvas."""
     strip = rec.get("strip")
@@ -1093,6 +1118,8 @@ def _normalize_records(
     canvas_h: int,
     canvas_w: int,
     include_sim_rewind: bool,
+    max_burn_in_frames: int = 10,
+    max_active_frames: int = 16,
 ) -> tuple[list[dict[str, Any]], int]:
     """Validate and normalize raw records into tensor-ready dicts."""
     out: list[dict[str, Any]] = []
@@ -1120,15 +1147,46 @@ def _normalize_records(
         src = str(rec.get("source") or ("sim_rewind" if needs_rw else ("seed" if not is_pair else "offline_cf")))
         act_strips_raw = rec.get("active_strips")
         burn_strips_raw = rec.get("burn_in_strips")
-        is_seq = act_strips_raw is not None
-        act_strips_arr = (
-            np.asarray(act_strips_raw, dtype=np.float32) if is_seq else None
-        )
-        burn_strips_arr = (
-            np.asarray(burn_strips_raw, dtype=np.float32)
-            if burn_strips_raw is not None
-            else None
-        )
+        act_strips_arr: np.ndarray | None
+        if act_strips_raw is not None:
+            act_strips_arr = np.asarray(act_strips_raw, dtype=np.float32)
+        else:
+            act_idx_raw = rec.get("active_frame_indices")
+            if (
+                isinstance(act_idx_raw, Sequence)
+                and not isinstance(act_idx_raw, (str, bytes))
+                and len(act_idx_raw) > 0
+            ):
+                act_indices = [int(i) for i in act_idx_raw]
+                if int(max_active_frames) > 0 and len(act_indices) > int(max_active_frames):
+                    act_indices = act_indices[-int(max_active_frames) :]
+                act_strips_arr = np.stack(
+                    [_strip_tensor_for_frame(rec, fi, canvas_h, canvas_w) for fi in act_indices],
+                    axis=0,
+                )
+            else:
+                act_strips_arr = None
+        is_seq = act_strips_arr is not None and act_strips_arr.ndim == 4 and act_strips_arr.shape[0] > 0
+
+        burn_strips_arr: np.ndarray | None
+        if burn_strips_raw is not None:
+            burn_strips_arr = np.asarray(burn_strips_raw, dtype=np.float32)
+        elif is_seq and int(max_burn_in_frames) > 0:
+            burn_idx_raw = rec.get("burn_in_frame_indices")
+            if (
+                isinstance(burn_idx_raw, Sequence)
+                and not isinstance(burn_idx_raw, (str, bytes))
+                and len(burn_idx_raw) > 0
+            ):
+                burn_indices = [int(i) for i in burn_idx_raw][-int(max_burn_in_frames) :]
+                burn_strips_arr = np.stack(
+                    [_strip_tensor_for_frame(rec, fi, canvas_h, canvas_w) for fi in burn_indices],
+                    axis=0,
+                )
+            else:
+                burn_strips_arr = None
+        else:
+            burn_strips_arr = None
         act_dts_raw = rec.get("active_dts")
         burn_dts_raw = rec.get("burn_in_dts")
         cw_raw = rec.get("causal_weights")
@@ -1597,20 +1655,6 @@ def train_dpo(
 
     validate_fp32_precision(model, fp32_only=cfg.fp32_only)
 
-    est_vram_bytes = estimate_dpo_vram_bytes(
-        model,
-        batch_size=cfg.batch_size,
-        use_ref_model=cfg.use_ref_model,
-        plan_head_only=cfg.plan_head_only,
-        frozen_backbone=cfg.frozen_backbone,
-        grad_checkpoint=cfg.grad_checkpoint,
-        active_frames=cfg.active_frames,
-    )
-    est_vram_mb = est_vram_bytes / (1024.0 * 1024.0)
-    if est_vram_bytes > int(cfg.max_vram_gb * (1024.0 ** 3)):
-        raise MemoryError(
-            f"Estimated DPO VRAM {est_vram_mb:.1f} MiB exceeds budget {cfg.max_vram_gb * 1024.0:.1f} MiB"
-        )
     rss_mb = _current_rss_mb()
     if rss_mb > cfg.max_rss_gb * 1024.0:
         raise MemoryError(
@@ -1626,7 +1670,37 @@ def train_dpo(
         canvas_h=canvas_h,
         canvas_w=canvas_w,
         include_sim_rewind=cfg.include_sim_rewind,
+        max_burn_in_frames=cfg.burn_in_frames,
+        max_active_frames=cfg.active_frames,
     )
+
+    seq_act_lens = [
+        int(x["active_strips"].shape[0])
+        for x in items
+        if bool(x.get("is_seq", False))
+        and x.get("active_strips") is not None
+        and x["active_strips"].ndim == 4
+        and x["active_strips"].shape[0] > 0
+    ]
+    effective_active_frames = (
+        max(1, min(int(cfg.active_frames), max(seq_act_lens)))
+        if seq_act_lens
+        else 1
+    )
+    est_vram_bytes = estimate_dpo_vram_bytes(
+        model,
+        batch_size=cfg.batch_size,
+        use_ref_model=cfg.use_ref_model,
+        plan_head_only=cfg.plan_head_only,
+        frozen_backbone=cfg.frozen_backbone,
+        grad_checkpoint=cfg.grad_checkpoint,
+        active_frames=effective_active_frames,
+    )
+    est_vram_mb = est_vram_bytes / (1024.0 * 1024.0)
+    if est_vram_bytes > int(cfg.max_vram_gb * (1024.0 ** 3)):
+        raise MemoryError(
+            f"Estimated DPO VRAM {est_vram_mb:.1f} MiB exceeds budget {cfg.max_vram_gb * 1024.0:.1f} MiB"
+        )
     pair_count = sum(1 for x in items if x["is_pair"])
     clean_count = len(items) - pair_count
 
@@ -1794,6 +1868,8 @@ def build_preference_records_from_clip(
     use_real_canvas: bool = True,
     lateral_perturbation_m: float = 2.0,
     action_perturbation_lat: float = 2.5,
+    burn_in_frames: int = 0,
+    active_frames: int = 0,
 ) -> list[dict[str, Any]]:
     """Build real ``(chosen, rejected)`` trajectory records from a recorded BeamNG clip.
 
@@ -1829,8 +1905,14 @@ def build_preference_records_from_clip(
     if not valid_items:
         return []
 
-    step = max(1, len(valid_items) // max(1, int(max_records)))
-    chosen_items = valid_items[::step][: max(1, int(max_records))]
+    pool = valid_items
+    if int(active_frames) > 0:
+        min_hist = max(0, int(active_frames) + max(0, int(burn_in_frames)) - 1)
+        hist_pool = [it for it in valid_items if it[0] >= min_hist]
+        if hist_pool:
+            pool = hist_pool
+    step = max(1, len(pool) // max(1, int(max_records)))
+    chosen_items = pool[::step][: max(1, int(max_records))]
 
     records: list[dict[str, Any]] = []
     for k, (idx, act_info) in enumerate(chosen_items):
@@ -1889,6 +1971,12 @@ def build_preference_records_from_clip(
         }
         if strip_arr is not None:
             rec["strip"] = strip_arr
+        if int(active_frames) > 0:
+            act_start = max(0, idx - int(active_frames) + 1)
+            rec["active_frame_indices"] = [int(rows[j].get("i", j)) for j in range(act_start, idx + 1)]
+            if int(burn_in_frames) > 0:
+                burn_start = max(0, act_start - int(burn_in_frames))
+                rec["burn_in_frame_indices"] = [int(rows[j].get("i", j)) for j in range(burn_start, act_start)]
         records.append(rec)
     return records
 

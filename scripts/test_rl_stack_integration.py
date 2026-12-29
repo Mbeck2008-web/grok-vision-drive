@@ -110,10 +110,45 @@ def _make_drive_rows(
     return rows
 
 
+EXPECTED_EXPORTS = frozenset({
+    "ALL_LABELS", "Actor", "BeamNGPyRewindTransport", "CATEGORIES", "CHECKPOINT_POS_TOL_M",
+    "CHECKPOINT_YAW_TOL_RAD", "ClipClassification", "Collector", "DEFAULT_ENABLED",
+    "DEFAULT_LOOKAHEADS_M", "DEFAULT_THRESHOLDS", "DIFFICULTIES", "DPOTrainResult",
+    "DPOTrainerConfig", "EVENT_TAGS", "Ego", "FlaggedSegment", "FrameClassification",
+    "FrameObservation", "GENERATOR_NAME", "HARD_MAX_RSS_GB", "HARD_MAX_VRAM_GB",
+    "HARD_MIN_CONTEXT_S", "HAZARD_ROLES", "HUD_SHORT_LABELS", "JOB_KIND", "JOB_SCHEMA_VERSION",
+    "LABELS_BY_CATEGORY", "LabelSpec", "LaneGeometry", "MIN_RUN_UP_S", "MistakeEvent",
+    "MixedReplayBuffer", "PATH_CURV_BASE_M", "PATH_STEP_M", "PlanTarget",
+    "ProceduralScenarioConfig", "REQUIRED_ROLES", "RelabelConfig", "RelabeledSegment",
+    "ReplayEntry", "RetrainTriggerConfig", "RetrainTriggerDecision", "RewindCheckpoint", "Road",
+    "RolloutValidation", "SCENARIO_TYPES", "SCHEMA_VERSION", "SEVERITIES", "SEVERITY_RANK",
+    "SIGN_CONVENTIONS", "SPAWN_KIND", "ScenarioSpec", "SimRewindConfig", "SimRewindResult",
+    "StubSimRewindBackend", "TAXONOMY", "TaxonomyThresholds", "Timing", "ValidationResult",
+    "atomic_write_json", "atomic_write_jsonl", "build_hindsight_record", "build_job_spec",
+    "build_preference_records_from_clip", "carry_forward_sparse_traffic", "classify_clip_dir",
+    "classify_frame", "classify_sequence", "compute_dpo_plan_loss", "compute_rewind_checkpoint",
+    "estimate_dpo_vram_bytes", "export_beamng_spec", "extract_frame_observation",
+    "extract_lane_geometry", "generate_scenario", "generate_suite", "get_label_spec",
+    "hud_short_label", "load_beamng_spec", "load_clip_rows", "load_dpo_checkpoint", "load_job_spec",
+    "load_preference_jsonl", "make_event_id", "max_severity", "orchestrate_clip",
+    "orchestrate_sim_rewind", "parse_state_rows", "path_metrics", "plan_energy", "relabel_clip",
+    "relabel_segment", "run_procedural_scenarios", "save_beamng_spec", "spec_from_dict",
+    "spec_to_json", "train_dpo", "validate_job_spec", "validate_scenario",
+    "validate_teacher_rollout",
+})
+
+
 class TestRLStackExportsAndIsolation(unittest.TestCase):
     def test_all_exports_present_unique_and_match_submodules(self) -> None:
         all_names = list(rl.__all__)
-        self.assertGreaterEqual(len(all_names), 90)
+        self.assertEqual(
+            set(all_names),
+            EXPECTED_EXPORTS,
+            "python.rl.__all__ export mismatch: "
+            f"missing={sorted(EXPECTED_EXPORTS - set(all_names))}, "
+            f"unexpected={sorted(set(all_names) - EXPECTED_EXPORTS)}",
+        )
+        self.assertEqual(len(all_names), 101)
         self.assertEqual(
             len(all_names),
             len(set(all_names)),

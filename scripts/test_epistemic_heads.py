@@ -1256,6 +1256,165 @@ def check_fitter_cli(tmp: Path) -> None:
     assert set(json.loads(dump.read_text(encoding="utf-8"))) == {"A", "B"}
 
 
+
+def check_fitter_survivor_pins(tmp: Path) -> None:
+    """Boundary and CLI cases that fitter mutants survived without."""
+    # accuracy at 0.5 must differ from its complement
+    xa, ya = _data(120, 11)
+    xb, yb = _data(90, 12)
+    h = eh.fit_head(xa, ya)
+    ev = fc.evaluate(h, xb, yb)
+    pc = h.predict(xb).p_consistent.astype(np.float64)
+    acc = float(np.mean((pc >= 0.5) == (yb == 1.0)))
+    comp = float(np.mean((pc < 0.5) == (yb == 1.0)))
+    assert abs(acc - comp) > 1e-9, (acc, comp)
+    assert abs(ev["accuracy_at_0p5"] - acc) < 1e-12, (ev["accuracy_at_0p5"], acc)
+
+    # progress: moving count must not equal the non-moving count
+    pr = fc.progress_evaluator([{"ego_speed": v} for v in (0.0, 1.0, 2.0, 3.0)])
+    assert pr["moving_frames"] == 3, pr
+
+    # nonzero ego origin
+    x, y = fc.world_to_ego_xy([3.0, 1.0], [0.0, 1.0], [5.0, 4.0])
+    assert abs(x - 2.0) < 1e-12 and abs(y - 3.0) < 1e-12, (x, y)
+    # heading norm between 1e-6 and 2e-6 is still a valid heading (+x)
+    x, y = fc.world_to_ego_xy([0.0, 0.0], [1.5e-6, 0.0], [4.0, -1.0])
+    assert abs(x - 1.0) < 1e-9 and abs(y - 4.0) < 1e-9, (x, y)
+    # exactly one of pos/dir missing -> None
+    assert fc.future_ego_x_at([{"ego": {"pos": [0.0, 0.0, 0.0]}}], 0) is None
+    assert fc.future_ego_x_at([{"ego": {"dir": [0.0, 1.0, 0.0]}}], 0) is None
+    # forward gap in (1e-3, 2e-3] still interpolates
+    rows = [{"ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}},
+            {"ego": {"pos": [0.2, 9.999, 0.0]}},
+            {"ego": {"pos": [0.8, 10.0005, 0.0]}}]
+    v = fc.future_ego_x_at(rows, 0)
+    assert abs(v - 0.6) < 1e-9, v
+    # default max_ahead of 60 frames: crossing at frame 60 is found, frame 61 is not
+    base = [{"ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}}]
+    slow = base + [{"ego": {"pos": [0.0, 0.1 * j, 0.0]}} for j in range(1, 59)]
+    got = fc.future_ego_x_at(slow + [{"ego": {"pos": [0.4, 11.0, 0.0]}}], 0)
+    assert got is not None, got
+    far = base + [{"ego": {"pos": [0.0, 0.1 * j, 0.0]}} for j in range(1, 60)]
+    assert fc.future_ego_x_at(far + [{"ego": {"pos": [0.4, 11.0, 0.0]}}], 0) is None
+    # the current frame is never used as its own future pose (lookahead 0)
+    assert fc.future_ego_x_at(base, 0, lookahead_m=0.0) is None
+
+    # empty label set keeps an empty frame-id array
+    _, _, fr = fc.records_to_xy([])
+    assert fr.shape == (0,), fr.shape
+
+    # detection audit with nothing scored reports zero hits and 2 nan bounds
+    d = fc.detection_audit([])
+    assert d["hits"] == 0 and len(d["hit_rate_wilson95"]) == 2, d
+    # lead at 10 m: hit radius is 6 m, so a 9 m miss is a miss
+    rec = {"traffic_logged": True, "traffic_ego": [{"x": 0.0, "y": 10.0}],
+           "veh_dets": [[0.0, 19.0, 0.5]]}
+    assert fc.detection_audit([rec])["hits"] == 0
+    # closest detection uses lateral offset relative to the lead
+    rec = {"traffic_logged": True, "traffic_ego": [{"x": 1.5, "y": 20.0}],
+           "veh_dets": [[-1.0, 20.0, 0.2], [1.5, 21.0, 0.9]]}
+    dd = fc.detection_audit([rec])
+    assert dd["hits"] == 1 and abs(dd["mean_closest_conf_hit"] - 0.9) < 1e-12, dd
+
+    # spearman on exactly two points is defined
+    assert abs(fc._spearman(np.array([1.0, 2.0]), np.array([2.0, 1.0])) + 1.0) < 1e-12
+    assert math.isnan(fc._spearman(np.array([1.0]), np.array([1.0])))
+
+    # extraction with an empty predicted path reports x_path_10m = 0
+    import sys
+    import python.perception.lanes as lanes_mod
+    import python.planning.path_predictor as path_mod
+    import python.perception.detect as det_mod
+    import cv2
+    clip = tmp / "clipe"
+    (clip / "raw").mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(clip / "raw" / "a.png"), np.full((4, 4, 3), 100, dtype=np.uint8))
+    (clip / "state.jsonl").write_text(json.dumps(
+        {"cams": {"main": {"file": "raw/a.png"}},
+         "ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}}) + "\n", encoding="utf-8")
+
+    class LR:
+        conf = 0.5
+        lanes_bev: list = []
+        curvature = 0.0
+
+    class PP:
+        path_ego: list = []
+        path_conf = 0.3
+        drivable = False
+
+    class Det:
+        def detect(self, bgr):
+            return []
+
+    made = {"n": 0, "synthetic": None}
+
+    def fake_make(allow_synthetic=False):
+        made["n"] += 1
+        made["synthetic"] = allow_synthetic
+        return Det(), None
+
+    orig = (lanes_mod.estimate_lanes, path_mod.predict_path, det_mod.make_detector)
+    lanes_mod.estimate_lanes = lambda bgr: LR()
+    path_mod.predict_path = lambda **kw: PP()
+    det_mod.make_detector = fake_make
+    try:
+        out = fc.extract_clip(clip, "clipe")
+        assert made["n"] == 1 and made["synthetic"] is False, made
+        assert len(out) == 1 and out[0]["x_path_10m"] == 0.0, out
+        assert out[0]["path_drivable"] is False and out[0]["n_veh_dets"] == 0
+
+        # CLI --clip path with '=' inside the directory name
+        made["n"] = 0
+        outp = tmp / "cli_clip.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = fc.main(["--clip", "clipe=" + str(clip), "--out", str(outp)])
+        assert rc == 0 and made["n"] == 1, (rc, made)
+        rep = json.loads(outp.read_text(encoding="utf-8"))
+        assert rep["sources"] == {"clipe": str(clip)}, rep.get("sources")
+        assert rep["clips"]["clipe"]["frames_extracted"] == 1
+
+        # CLI with no arguments uses the two default clips
+        seen = []
+        orig_extract = fc.extract_clip
+
+        def fake_extract(path, name, det=None):
+            seen.append((name, str(path)))
+            return _recs(30, 4 if name == "clip015" else 5)
+        fc.extract_clip = fake_extract
+        try:
+            outd = tmp / "cli_default.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = fc.main(["--out", str(outd)])
+        finally:
+            fc.extract_clip = orig_extract
+        assert rc == 0
+        assert seen == [("clip015", fc.DEFAULT_CLIPS["clip015"]),
+                        ("clip000_ctrl", fc.DEFAULT_CLIPS["clip000_ctrl"])], seen
+        assert fc.DEFAULT_CLIPS["clip015"] == "/workspace/rv-preview-run/clips/clip015"
+        assert fc.DEFAULT_CLIPS["clip000_ctrl"].endswith("clip_000_cut_in_west_coast_usa")
+    finally:
+        lanes_mod.estimate_lanes, path_mod.predict_path, det_mod.make_detector = orig
+
+    # nested model dir is created; --out is required
+    a = tmp / "A2.json"
+    b = tmp / "B2.json"
+    a.write_text(json.dumps(_recs(40, 6)), encoding="utf-8")
+    b.write_text(json.dumps(_recs(40, 7, shift=0.5)), encoding="utf-8")
+    md = tmp / "nested" / "models"
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = fc.main(["--records", "A=" + str(a), "--records", "B=" + str(b),
+                      "--model-dir", str(md), "--out", str(tmp / "r3.json")])
+    assert rc == 0 and md.is_dir()
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            fc.main(["--records", "A=" + str(a)])
+    except SystemExit as exc:
+        assert exc.code != 0
+    else:
+        raise AssertionError("--out should be required")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -1279,6 +1438,7 @@ def main() -> None:
             lambda: check_fitter_cross_validate_and_json(tmp),
             lambda: check_fitter_extract_clip(tmp),
             lambda: check_fitter_cli(tmp),
+            lambda: check_fitter_survivor_pins(tmp),
             check_metrics,
             check_future_ego_reference,
             check_progress_and_detection_audit,

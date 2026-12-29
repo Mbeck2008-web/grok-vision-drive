@@ -9,18 +9,31 @@ Three workflows, separate from the Supervisor UI:
 
 Pure Python stdlib. No torch, cv2, numpy, or beamngpy imports. Dry-run is the default for launches.
 Subprocesses are spawned with explicit argv lists and shell=False.
+
+GVD backend validation contract: RL and LoRA backends are ready only if they implement
+--gvd-validate-only. Validation runs the launch command with that one flag inserted after
+the module name or script path (same interpreter, cwd, environment and script), with
+GVD_VALIDATE_FD (an inherited pipe fd) and GVD_VALIDATE_NONCE (fresh random) in the child
+environment. The backend must run its full parser and post-parse checks, write exactly
+"GVD_VALIDATE_OK <nonce>" to that fd, and exit 0 before any side effect. Anything else
+(nonzero exit, missing or wrong nonce, OK only on stdout/stderr, timeout, unknown flag)
+is 409 backend_missing and nothing is spawned. See the section comment below.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import html
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
+import time
 import tempfile
 import threading
 import urllib.parse
@@ -448,154 +461,130 @@ def default_launcher(argv: list[str], **kw: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Backend availability: dry-parse the exact launch argv in a child process.
-# Module initialization before the first parse runs in that child.
+# Backend availability: explicit --gvd-validate-only contract.
+#
+# GVD backend validation contract
+# -------------------------------
+# The UI validates a backend by running the launch command with one extra flag:
+#     launch:   [python, -m, MODULE, *args]        (or [python, script, *args])
+#     validate: [python, -m, MODULE, --gvd-validate-only, *args]
+# The validated and launched argv differ by exactly the token
+# "--gvd-validate-only", inserted right after the module name or script path.
+# Interpreter, cwd, environment and script are the same as the live launch.
+# The child environment also carries GVD_VALIDATE_FD (a pipe fd inherited via
+# pass_fds) and GVD_VALIDATE_NONCE (fresh random hex for this check).
+# A backend that implements the contract must:
+#   1. accept --gvd-validate-only,
+#   2. run its full parser and every post-parse argument check,
+#   3. write exactly "GVD_VALIDATE_OK <nonce>" to the fd in GVD_VALIDATE_FD,
+#   4. exit 0 before any side effect (BeamNG, cameras, sockets, GPU, files).
+# The backend is ready only if the pipe carries exactly that line (one trailing
+# newline allowed) AND the exit code is 0. Anything else is 409 backend_missing:
+# nonzero exit, missing/wrong/extra pipe data, OK only on stdout/stderr, timeout,
+# or a backend that does not know the flag (argparse exits 2).
+# A backend runs in-process with the user's rights, so a hostile backend can
+# always lie. The nonce and private pipe only stop accidental or naive forgery
+# (for example printing an OK line to stdout).
 # ---------------------------------------------------------------------------
 
-DRY_PARSE_TIMEOUT = 20.0
+VALIDATE_FLAG = "--gvd-validate-only"
+VALIDATE_OK_PREFIX = "GVD_VALIDATE_OK "
+VALIDATE_FD_ENV = "GVD_VALIDATE_FD"
+VALIDATE_NONCE_ENV = "GVD_VALIDATE_NONCE"
+VALIDATE_TIMEOUT = 20.0
+DRY_PARSE_TIMEOUT = VALIDATE_TIMEOUT  # kept as an alias for existing callers
+MAX_BACKEND_ARG_BYTES = 8192
+MAX_BACKEND_ARGV_BYTES = 65536
+MAX_VALIDATE_PIPE_BYTES = 4096
 _LOG = logging.getLogger(__name__)
-
-_DRY_PARSE_CHILD = r'''def _dry_parse_child():
-    import argparse
-    import importlib.util
-    import json
-    import os
-    import runpy
-    import sys
-
-    result_fd = os.dup(1)
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr
-
-    def finish(ok, reason=None, code=0):
-        if not ok:
-            reason = str(reason or "dry parse failed")
-            reason = " ".join(reason.split())[:500]
-        data = {"status": "parsed" if ok else "failed", "ok": bool(ok), "reason": None if ok else reason}
-        try:
-            os.write(result_fd, (json.dumps(data, ensure_ascii=True) + "\n").encode("ascii"))
-        finally:
-            os._exit(0 if ok else code)
-
-    class Parsed(BaseException):
-        pass
-
-    try:
-        request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-        script = request["script"]
-        argv = request["argv"]
-        is_module = len(argv) >= 3 and argv[1] == "-m"
-        expected = list(argv[3:] if is_module else argv[2:])
-        sys.argv = [script] + expected
-        sys.dont_write_bytecode = True
-
-        depth = 0
-        captured = []
-
-        original_error = argparse.ArgumentParser.error
-
-        def record_error(self, message):
-            captured.append(str(message))
-            return original_error(self, message)
-
-        argparse.ArgumentParser.error = record_error
-
-        def make_wrapper(original, name):
-            def wrapped(self, *args, **kwargs):
-                nonlocal depth
-                if depth != 0:
-                    return original(self, *args, **kwargs)
-                supplied = args[0] if args else kwargs.get("args")
-                try:
-                    actual = list(sys.argv[1:] if supplied is None else supplied)
-                except BaseException as exc:
-                    finish(False, "cannot read parser arguments: " + type(exc).__name__, 10)
-                if actual != expected:
-                    finish(False, "parser received arguments different from the generated argv", 10)
-                depth += 1
-                del captured[:]
-                try:
-                    result = original(self, *args, **kwargs)
-                except Parsed:
-                    raise
-                except SystemExit as exc:
-                    detail = captured[-1] if captured else "parser exited with code " + str(exc.code)
-                    finish(False, "parse failed: " + detail, 10)
-                except BaseException as exc:
-                    detail = captured[-1] if captured else str(exc)
-                    finish(False, "parse failed: " + type(exc).__name__ + ": " + detail, 10)
-                finally:
-                    depth -= 1
-                if name in ("parse_known_args", "parse_known_intermixed_args"):
-                    if not isinstance(result, tuple) or len(result) != 2:
-                        finish(False, "parser returned an unknown result", 10)
-                    if result[1]:
-                        finish(False, "parse failed: unrecognized arguments: " +
-                               " ".join(str(x) for x in result[1]), 10)
-                finish(True)
-            wrapped._gvd_dry_parse = True
-            return wrapped
-
-        methods = ("parse_args", "parse_known_args", "parse_intermixed_args", "parse_known_intermixed_args")
-
-        def install(cls):
-            for base in reversed(cls.__mro__):
-                for name in methods:
-                    if name in base.__dict__:
-                        fn = base.__dict__[name]
-                        if callable(fn) and not getattr(fn, "_gvd_dry_parse", False):
-                            setattr(base, name, make_wrapper(fn, name))
-
-        install(argparse.ArgumentParser)
-        original_init = argparse.ArgumentParser.__init__
-
-        def init(self, *args, **kwargs):
-            original_init(self, *args, **kwargs)
-            install(type(self))
-
-        argparse.ArgumentParser.__init__ = init
-
-        try:
-            if is_module:
-                module = argv[2]
-                spec = importlib.util.find_spec(module)
-                if spec is None:
-                    raise ModuleNotFoundError("No module named " + module)
-                origin = spec.origin
-                if not origin or os.path.normcase(os.path.realpath(origin)) != os.path.normcase(
-                        os.path.realpath(script)):
-                    finish(False, "launch resolves a different script for " + module + ": " + str(origin), 12)
-                runpy.run_module(module, run_name="__main__", alter_sys=True)
-            else:
-                sys.path[0:1] = [os.path.dirname(os.path.abspath(script))]
-                runpy.run_path(script, run_name="__main__")
-        except Parsed:
-            finish(True)
-        except SystemExit as exc:
-            detail = captured[-1] if captured else "backend exited before parsing with code " + str(exc.code)
-            finish(False, detail, 11)
-        except BaseException as exc:
-            finish(False, type(exc).__name__ + ": " + str(exc), 12)
-        finish(False, "backend ended without parsing the generated argv", 11)
-    except BaseException as exc:
-        finish(False, type(exc).__name__ + ": " + str(exc), 12)
-
-
-_dry_parse_child()
-'''
+_SCRIPT_PIN = threading.local()
 
 
 def _short_reason(value: Any, limit: int = 500) -> str:
     return " ".join(str(value).split())[:limit]
 
 
-def _run_dry_parse(command: list[str], payload: bytes, *, env: dict | None,
-                   cwd: str, timeout: float) -> tuple[int, bytes, bytes]:
+def _script_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def validation_command(argv: list[str]) -> list[str]:
+    """Return the launch argv with VALIDATE_FLAG inserted after the module or script."""
+    cut = 3 if len(argv) >= 2 and argv[1] == "-m" else 2
+    return list(argv[:cut]) + [VALIDATE_FLAG] + list(argv[cut:])
+
+
+def _argv_input_error(argv: Any) -> str | None:
+    if not isinstance(argv, list) or len(argv) < 2:
+        return "invalid launch argv"
+    total = 0
+    for arg in argv:
+        if not isinstance(arg, str):
+            return "invalid launch argv: every argument must be a string"
+        if "\x00" in arg:
+            return "invalid launch argv: argument contains NUL"
+        try:
+            size = len(os.fsencode(arg))
+        except (UnicodeError, ValueError):
+            return "invalid launch argv: argument cannot be encoded"
+        if size > MAX_BACKEND_ARG_BYTES:
+            return f"invalid launch argv: argument longer than {MAX_BACKEND_ARG_BYTES} bytes"
+        total += size + 1
+    if total > MAX_BACKEND_ARGV_BYTES:
+        return f"invalid launch argv: total argv longer than {MAX_BACKEND_ARGV_BYTES} bytes"
+    return None
+
+
+def _module_origin(module: str, cwd: str, env: Mapping[str, str]) -> str | None:
+    import importlib.machinery
+    search: list[str] = []
+    pypath = env.get("PYTHONPATH")
+    if pypath and not env.get("PYTHONSAFEPATH"):
+        search.extend(p for p in pypath.split(os.pathsep))
+    if not env.get("PYTHONSAFEPATH"):
+        search.append(cwd)
+    parts = module.split(".")
+    origin = None
+    for i in range(len(parts)):
+        spec = importlib.machinery.PathFinder.find_spec(".".join(parts[: i + 1]), search)
+        if spec is None:
+            return None
+        if i == len(parts) - 1:
+            origin = spec.origin
+        else:
+            if spec.submodule_search_locations is None:
+                return None
+            search = list(spec.submodule_search_locations)
+    return origin
+
+
+def _read_pipe(fd: int, deadline: float) -> bytes:
+    import select
+    data = b""
+    while len(data) <= MAX_VALIDATE_PIPE_BYTES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("validate pipe", 0)
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise subprocess.TimeoutExpired("validate pipe", 0)
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def _run_validate_child(command: list[str], *, env: dict, cwd: str, timeout: float,
+                        pass_fds: tuple[int, ...]) -> tuple[int | None, bytes, bytes]:
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        # subprocess.run stops only this validation child if it exceeds the timeout.
         cp = subprocess.run(
             command,
-            input=payload,
+            stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=err,
             cwd=cwd,
@@ -603,6 +592,7 @@ def _run_dry_parse(command: list[str], payload: bytes, *, env: dict | None,
             timeout=timeout,
             shell=False,
             close_fds=True,
+            pass_fds=pass_fds,
             check=False,
         )
         out.seek(0)
@@ -621,64 +611,112 @@ def validate_backend_argv(
     python: str = sys.executable,
     env: Mapping[str, str] | None = None,
     cwd: Any = None,
-    timeout: float = DRY_PARSE_TIMEOUT,
+    timeout: float = VALIDATE_TIMEOUT,
 ) -> tuple[bool, str | None]:
-    """Run a backend in a child up to its first argparse parse. Never caches results."""
+    """Check a backend through the --gvd-validate-only contract. Never caches results."""
+    _SCRIPT_PIN.value = None
+
     def failed(reason: Any) -> tuple[bool, str]:
-        detail = _short_reason(reason) or "dry parse failed"
-        _LOG.warning("backend dry parse failed: %s", detail)
+        detail = _short_reason(reason) or "backend validation failed"
+        _LOG.warning("backend validation failed: %s", detail)
         return False, detail
 
+    read_fd = write_fd = None
     try:
-        path = Path(script_path)
-        if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(a, str) for a in argv):
-            return failed("invalid launch argv")
-        if not isinstance(python, str) or not python:
+        problem = _argv_input_error(argv)
+        if problem:
+            return failed(problem)
+        if not isinstance(python, str) or not python or "\x00" in python:
             return failed("invalid Python interpreter")
         if argv[0] != python:
             return failed("launch interpreter differs from validation interpreter")
-        if argv[1] == "-m":
-            if len(argv) < 3 or not argv[2]:
-                return failed("invalid module launch argv")
+        if argv[1] == "-m" and (len(argv) < 3 or not argv[2]):
+            return failed("invalid module launch argv")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+                or not math.isfinite(timeout) or timeout <= 0:
+            return failed("invalid validation timeout")
         directory = os.fspath(cwd) if cwd is not None else os.getcwd()
+        path = Path(script_path)
         absolute = path if path.is_absolute() else Path(directory) / path
         if not absolute.is_file():
             return failed("backend script not found: " + str(path))
-        if argv[1] != "-m":
+        child_env = dict(os.environ) if env is None else dict(env)
+        if argv[1] == "-m":
+            origin = _module_origin(argv[2], directory, child_env)
+            if not origin or os.path.normcase(os.path.realpath(origin)) != os.path.normcase(
+                    os.path.realpath(absolute)):
+                return failed(f"launch resolves a different script for {argv[2]}: {origin}")
+        else:
             invoked = Path(argv[1])
             if not invoked.is_absolute():
                 invoked = Path(directory) / invoked
             if invoked.resolve() != absolute.resolve():
                 return failed("launch argv refers to a different script")
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
-            return failed("invalid dry parse timeout")
-        payload = json.dumps(
-            {"script": str(absolute), "argv": argv}, ensure_ascii=True
-        ).encode("utf-8")
-        child_env = dict(os.environ) if env is None else dict(env)
-        code, stdout, stderr = _run_dry_parse(
-            [python, "-c", _DRY_PARSE_CHILD], payload,
-            env=child_env, cwd=directory, timeout=float(timeout),
-        )
+        before = _script_digest(absolute)
+        command = validation_command(argv)
+        nonce = secrets.token_hex(16)
+        read_fd, write_fd = os.pipe()
+        child_env.pop(VALIDATE_FD_ENV, None)
+        child_env.pop(VALIDATE_NONCE_ENV, None)
+        child_env[VALIDATE_FD_ENV] = str(write_fd)
+        child_env[VALIDATE_NONCE_ENV] = nonce
+        deadline = time.monotonic() + float(timeout)
         try:
-            data = json.loads(stdout.decode("utf-8"))
-        except (UnicodeError, ValueError):
-            data = None
-        if (code == 0 and isinstance(data, dict)
-                and set(data) == {"status", "ok", "reason"}
-                and data.get("status") == "parsed"
-                and data.get("ok") is True
-                and data.get("reason") is None):
-            return True, None
-        if isinstance(data, dict) and data.get("ok") is False and isinstance(data.get("reason"), str):
-            return failed(data["reason"])
-        tail = stderr.decode("utf-8", "replace").strip().splitlines()
-        suffix = (": " + tail[-1]) if tail else ""
-        return failed(f"dry parse child returned no confirmed parse (exit {code}){suffix}")
+            code, stdout, stderr = _run_validate_child(
+                command, env=child_env, cwd=directory, timeout=float(timeout), pass_fds=(write_fd,))
+        finally:
+            os.close(write_fd)
+            write_fd = None
+        pipe = _read_pipe(read_fd, max(deadline, time.monotonic() + 1.0))
+        after = _script_digest(absolute)
+        if after != before:
+            return failed("backend script changed during validation")
+        expected = (VALIDATE_OK_PREFIX + nonce).encode("ascii")
+        got = pipe[:-1] if pipe.endswith(b"\n") else pipe
+        if got.endswith(b"\r") and pipe.endswith(b"\n"):
+            got = got[:-1]
+        err_text = stderr.decode("utf-8", "replace")
+        out_text = stdout.decode("utf-8", "replace")
+        tail_lines = err_text.strip().splitlines()
+        tail = (": " + tail_lines[-1]) if tail_lines else ""
+        if code != 0:
+            if VALIDATE_FLAG in err_text and "unrecognized arguments" in err_text:
+                return failed(f"backend lacks {VALIDATE_FLAG} (validation exit {code}){tail}")
+            return failed(f"backend validation exited with code {code}{tail}")
+        if not pipe:
+            if VALIDATE_OK_PREFIX in out_text or VALIDATE_OK_PREFIX in err_text:
+                return failed("backend wrote GVD_VALIDATE_OK to stdout/stderr, not to the validation pipe")
+            return failed(f"backend exited 0 without writing GVD_VALIDATE_OK to the validation pipe{tail}")
+        if len(pipe) > MAX_VALIDATE_PIPE_BYTES or not hmac.compare_digest(got, expected):
+            return failed("backend validation pipe did not carry GVD_VALIDATE_OK with the expected nonce")
+        _SCRIPT_PIN.value = (str(absolute.resolve()), after)
+        return True, None
     except subprocess.TimeoutExpired:
-        return failed(f"dry parse timed out after {timeout} s")
+        return failed(f"backend validation timed out after {timeout} s")
     except Exception as exc:
-        return failed(f"dry parse failed: {type(exc).__name__}: {exc}")
+        return failed(f"backend validation failed: {type(exc).__name__}: {exc}")
+    finally:
+        for fd in (read_fd, write_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def check_script_pin() -> str | None:
+    """Return a failure detail if the validated script bytes changed since validation."""
+    pin = getattr(_SCRIPT_PIN, "value", None)
+    if pin is None:
+        return None
+    path, digest = pin
+    try:
+        current = _script_digest(Path(path))
+    except OSError as exc:
+        return f"backend script unreadable before launch: {type(exc).__name__}"
+    if current != digest:
+        return "backend script changed after validation"
+    return None
 
 
 def default_backend_checker(kind: str, argv: list[str]) -> str | None:
@@ -702,10 +740,10 @@ def default_backend_checker(kind: str, argv: list[str]) -> str | None:
         python=sys.executable,
         env=dict(os.environ),
         cwd=os.getcwd(),
-        timeout=DRY_PARSE_TIMEOUT,
+        timeout=VALIDATE_TIMEOUT,
     )
     if not ok:
-        return f"{rel}: {reason or 'dry parse failed'}"
+        return f"{rel}: {reason or 'backend validation failed'}"
     return None
 
 
@@ -992,6 +1030,7 @@ class TrainerApp:
         self._lock = threading.Lock()
 
     def _backend_status(self, kind: str, argv: list[str]) -> dict:
+        _SCRIPT_PIN.value = None
         checker = self.backend_checker
         checked = argv if checker is default_backend_checker else list(argv)
         reason = checker(kind, checked)
@@ -1005,6 +1044,12 @@ class TrainerApp:
         if not status["backend_ready"]:
             raise BackendMissingError(status["backend_reason"])
         return status
+
+    def _check_pin(self) -> None:
+        """Re-hash the validated script immediately before spawning; 409 on mismatch."""
+        changed = check_script_pin()
+        if changed:
+            raise BackendMissingError(changed)
 
     def _track(self, kind: str, argv: list[str], proc: Any) -> str:
         job_id = uuid.uuid4().hex[:12]
@@ -1072,6 +1117,7 @@ class TrainerApp:
             res.update(self._backend_status("lora", argv))
             return res
         res.update(self._require_backend("lora", argv))
+        self._check_pin()
         proc = self.launcher(argv)
         res["launched"] = True
         res["job_id"] = self._track("lora", argv, proc)
@@ -1127,6 +1173,7 @@ class TrainerApp:
             res.update(self._backend_status("rl", supervisor))
             return res
         res.update(self._require_backend("rl", supervisor))
+        self._check_pin()
         for cmd in commands:
             proc = self.launcher(cmd["argv"])
             res["job_ids"].append(self._track("rl", cmd["argv"], proc))

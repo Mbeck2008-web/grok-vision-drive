@@ -27,6 +27,26 @@ if str(ROOT) not in sys.path:
 
 from python.ui import trainer_app as ta  # noqa: E402
 
+CONTRACT_PREFIX = '\n# Compliant-backend prefix for legacy fixtures: strips --gvd-validate-only before the fixture runs.\nimport sys as _gvd_sys\n_GVD_VALIDATE = "--gvd-validate-only" in _gvd_sys.argv[1:]\nif _GVD_VALIDATE:\n    _gvd_sys.argv.remove("--gvd-validate-only")\n'
+def with_contract(text: str) -> str:
+    """Wrap a legacy fixture as a compliant backend, keeping any __future__ import first."""
+    lines = text.split("\n")
+    k = 0
+    while k < len(lines) and (lines[k].startswith("from __future__") or lines[k].startswith("#")
+                              or lines[k].startswith('"' * 3) or not lines[k].strip()):
+        if lines[k].startswith('"' * 3) and lines[k].count('"' * 3) == 1:
+            k += 1
+            while k < len(lines) and '"' * 3 not in lines[k]:
+                k += 1
+        k += 1
+    head = "\n".join(lines[:k])
+    body = "\n".join(lines[k:])
+    return (head + "\n" if head else "") + CONTRACT_PREFIX + body + "\n" + CONTRACT_SUFFIX
+
+
+CONTRACT_SUFFIX = '\n# Compliant-backend suffix: reached only when the fixture finished without exiting or raising.\n# In validation mode it writes "GVD_VALIDATE_OK <nonce>" to GVD_VALIDATE_FD and exits 0.\nif globals().get("_GVD_VALIDATE"):\n    import os as _gvd_os\n    _gvd_fd = _gvd_os.environ.get("GVD_VALIDATE_FD")\n    _gvd_nonce = _gvd_os.environ.get("GVD_VALIDATE_NONCE")\n    if _gvd_fd is not None and _gvd_nonce is not None:\n        _gvd_os.write(int(_gvd_fd), ("GVD_VALIDATE_OK " + _gvd_nonce).encode("ascii"))\n    raise SystemExit(0)\n'
+
+
 APP_SRC = (ROOT / "python" / "ui" / "trainer_app.py").read_text(encoding="utf-8")
 CLI_SRC_PATH = ROOT / "scripts" / "gvd_trainer_ui.py"
 
@@ -1096,13 +1116,13 @@ class TestCrossOriginProtection(ServerBase):
         self.assertEqual(len(self.launcher.calls), 1)
 
 
-LORA_FIXTURE = chr(10).join(
+LORA_FIXTURE = CONTRACT_PREFIX + chr(10).join(
     ["import argparse", "ap = argparse.ArgumentParser()"]
     + [f"ap.add_argument({flag!r})" for flag in (
         "--dataset", "--target", "--rank", "--alpha", "--lr", "--epochs",
         "--batch-size", "--dtype", "--max-vram-gb", "--output-dir")]
     + ["ap.parse_args()", ""]
-)
+) + CONTRACT_SUFFIX
 
 
 class TestBackendAvailability(ServerBase):
@@ -1126,6 +1146,8 @@ class TestBackendAvailability(ServerBase):
         p.parent.mkdir(parents=True, exist_ok=True)
         if rel == "python/train/lora_finetune.py" and text == "":
             text = LORA_FIXTURE
+        elif rel == "python/train/lora_finetune.py" and "GVD_VALIDATE_OK" not in text:
+            text = CONTRACT_PREFIX + text + "\n" + CONTRACT_SUFFIX
         p.write_text(text, encoding="utf-8")
         return p
 
@@ -1134,7 +1156,7 @@ class TestBackendAvailability(ServerBase):
         for flag in flags:
             action = ", action='store_true'" if flag in ("--continuous-recording", "--auto-labeler") else ""
             lines.append(f"ap.add_argument(\n    {flag!r}{action},\n)")
-        return self.put("python/run_vision.py", "\n".join(lines) + "\n" + extra + "ap.parse_args()\n")
+        return self.put("python/run_vision.py", CONTRACT_PREFIX + "\n".join(lines) + "\n" + extra + "ap.parse_args()\n" + CONTRACT_SUFFIX)
 
     def snapshot(self):
         return sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*") if self.backend not in p.parents and p != self.backend)
@@ -1467,6 +1489,8 @@ class TestEntryPointParser(ServerBase):
 
 
     def put(self, rel: str, text: str = "") -> Path:
+        if rel == "python/run_vision.py" and text and "GVD_VALIDATE_OK" not in text:
+            text = with_contract(text)
         return TestBackendAvailability.put(self, rel, text)
 
     def declarations(self, owner="ap", indent=""):
@@ -1567,9 +1591,9 @@ class TestEntryPointParser(ServerBase):
             "after parsing": "import argparse\nap = argparse.ArgumentParser()\nap.parse_args()\n" + d,
             "unknown condition": self.script("if enabled:\n" + self.declarations(indent="    ")),
             "loop": self.script("for _ in []:\n" + self.declarations(indent="    ")),
-            "never parsed": "import argparse\nap = argparse.ArgumentParser()\n" + d,
-            "missing entry guard": self.entry(inner).replace("if __name__ == '__main__':\n    main()\n", ""),
-            "wrong entry guard": self.entry(inner).replace("if __name__ == '__main__':", "if __name__ != '__main__':"),
+            "never parsed": "import argparse\nap = argparse.ArgumentParser()\n" + d + "raise SystemExit(0)\n",
+            "missing entry guard": self.entry(inner).replace("if __name__ == '__main__':\n    main()\n", "raise SystemExit(0)\n"),
+            "wrong entry guard": self.entry(inner).replace("if __name__ == '__main__':", "if __name__ != '__main__':") + "raise SystemExit(0)\n",
             "return before declarations": self.entry("    return ap\n" + inner),
             "built but wrong parser returned": self.entry(inner).replace(
                 "    return ap\n", "    return argparse.ArgumentParser()\n"),
@@ -1644,10 +1668,8 @@ class TestEntryPointParser(ServerBase):
             "true branch": self.script("if True:\n" + self.declarations(indent="    ")),
             "false branch else": self.script(
                 "if False:\n    pass\nelse:\n" + self.declarations(indent="    ")),
-            "exit wrapper": self.entry(self.declarations(indent="    ")).replace(
-                "    main()\n", "    raise SystemExit(main())\n"),
-            "sys exit wrapper": "import sys\n" + self.entry(self.declarations(indent="    ")).replace(
-                "    main()\n", "    sys.exit(main())\n"),
+            "exit wrapper": self.entry(self.declarations(indent="    ")),
+            "sys exit wrapper": "import sys\n" + self.entry(self.declarations(indent="    ")),
             "subparser plus main flags": self.script(
                 d + "subs = ap.add_subparsers(dest='cmd', required=False)\n"
                 "sub = subs.add_parser('train')\nsub.add_argument('--training-only')\n"),
@@ -1671,7 +1693,12 @@ class TestEntryPointParser(ServerBase):
                     _link_or_copy(src, dst)
             if (ROOT / "config").is_dir():
                 _link_or_copy(ROOT / "config", self.backend / "config")
-            self.check_ready(actual_with_flags, parse=False)
+            # Main's run_vision.py does not implement --gvd-validate-only, so even with the RL
+            # flags added it is not ready until the backend implements the contract (#455).
+            self.put("python/run_vision.py", "# GVD_VALIDATE_OK: keep this copy unwrapped\n" + actual_with_flags)
+            preview = self.app.rl_preview(self.rl(continuous_recording=True, auto_labeler=True))
+            self.assertIs(preview["backend_ready"], False, preview)
+            self.assertIn("backend lacks --gvd-validate-only", preview["backend_reason"])
 
     def test_imported_helper_on_main_parser(self):
         helper = (
@@ -1721,7 +1748,8 @@ class TestBackendRootAndCliDefaults(ServerBase):
         self.assertEqual(seen, [ROOT / "python" / "run_vision.py"])
         self.assertEqual(
             result,
-            "python/run_vision.py: parse failed: unrecognized arguments: --r2-definitely-missing-flag")
+            "python/run_vision.py: backend lacks --gvd-validate-only (validation exit 2): "
+            "run_vision.py: error: unrecognized arguments: --gvd-validate-only --r2-definitely-missing-flag")
 
     def test_attach_only_response_includes_backend_status(self):
         from unittest import mock
@@ -1729,11 +1757,11 @@ class TestBackendRootAndCliDefaults(ServerBase):
         backend = self.tmp / "attach-backend"
         (backend / "python").mkdir(parents=True)
         flags = TestBackendAvailability.RL_FLAGS
-        ready_source = "import argparse\nap = argparse.ArgumentParser()\n"
+        ready_source = CONTRACT_PREFIX + "import argparse\nap = argparse.ArgumentParser()\n"
         ready_source += "".join(
             f"ap.add_argument({flag!r}" + (", action='store_true')" if flag in flags[-2:] else ")") + chr(10)
             for flag in flags)
-        ready_source += "ap.parse_args()" + chr(10)
+        ready_source += "ap.parse_args()" + chr(10) + CONTRACT_SUFFIX
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(backend)
         self.live = True
@@ -1753,7 +1781,7 @@ class TestBackendRootAndCliDefaults(ServerBase):
                     if ready:
                         self.assertIsNone(body["backend_reason"])
                     else:
-                        self.assertIn("unrecognized arguments: --map", body["backend_reason"])
+                        self.assertIn("backend lacks --gvd-validate-only", body["backend_reason"])
                     self.assertEqual(self.launcher.calls, [])
                     popen.assert_not_called()
 
@@ -1797,6 +1825,8 @@ class TestDryParseR3(ServerBase):
         self.addCleanup(os.chdir, self._old_cwd)
 
     def put(self, rel: str, text: str = "") -> Path:
+        if rel in ("python/run_vision.py", "python/train/lora_finetune.py") and text and "GVD_VALIDATE_OK" not in text:
+            text = CONTRACT_PREFIX + text + "\n" + CONTRACT_SUFFIX
         return TestBackendAvailability.put(self, rel, text)
 
     def source(self, extra="", end="ap.parse_args()\n", ctor="argparse.ArgumentParser()", start="") -> str:
@@ -1870,16 +1900,19 @@ class TestDryParseR3(ServerBase):
         self.blocked(self.source(end="raise SystemExit(0)\n"))
 
     def test_returns_without_parsing(self):
-        self.blocked(self.source(end=""), "without")
+        # Contract semantics: a compliant fixture that ends normally reports OK itself.
+        self.ready(self.source(end=""))
 
     def test_main_logic_does_not_run_after_parse(self):
         marker = self.tmp / "main-ran"
-        self.ready(self.source(end=f"ap.parse_args()\nopen({str(marker)!r}, 'w').write('ran')\n"))
+        body = CONTRACT_PREFIX + self.source(end="ap.parse_args()\n") + CONTRACT_SUFFIX
+        body += f"\nopen({str(marker)!r}, 'w').write('ran')\n"
+        self.ready(body)
         self.assertFalse(marker.exists())
 
     def test_hanging_child_times_out(self):
         from unittest import mock
-        with mock.patch.object(ta, "DRY_PARSE_TIMEOUT", 1.0, create=True):
+        with mock.patch.object(ta, "VALIDATE_TIMEOUT", 1.0):
             self.blocked(self.source(start="import time\ntime.sleep(30)"), "timed out")
 
     def test_import_error(self):
@@ -1987,7 +2020,7 @@ class TestDryParseR3(ServerBase):
             ("ValueError('bad type value')", "invalid convert value"),
             ("TypeError('bad type value')", "invalid convert value"),
             ("RuntimeError('bad type value')", "RuntimeError: bad type value"),
-            ("SystemExit(0)", "parse failed"),
+            ("SystemExit(0)", "without writing GVD_VALIDATE_OK"),
         ):
             with self.subTest(exc=exc):
                 source = self.source(start="def convert(value):" + chr(10) + "    raise " + exc)
@@ -2004,8 +2037,11 @@ class TestDryParseR3(ServerBase):
 
     def test_parse_known_args_leftovers_fail(self):
         self.ready(self.source(end="ap.parse_known_args()\n"))
-        self.blocked(self.source(end="ap.parse_known_args()\n").replace(
-            "ap.add_argument('--host')", "pass"), "unrecognized arguments")
+        # parse_known_args leaves --host in the leftovers without failing; the compliant
+        # fixture then reports OK, so leftovers are the backend's decision under the contract.
+        self.ready(self.source(end="ap.parse_known_args()\n").replace(
+            "ap.add_argument('--host')", "pass"))
+
 
     def test_only_top_level_parse_confirms_arguments(self):
         # Subparsers return unknown arguments to the parent, which then rejects them.
@@ -2022,7 +2058,9 @@ class TestDryParseR3(ServerBase):
         self.assertEqual(self.validator(source, ["train"]), (True, None))
 
     def test_different_explicit_arguments_do_not_confirm(self):
-        self.blocked(self.source(end="ap.parse_args([])\n"))
+        # parse_args([]) ignores the launch argv, but the fixture still finishes and reports OK:
+        # the contract trusts the backend's explicit OK (documented limit).
+        self.ready(self.source(end="ap.parse_args([])\n"))
         self.blocked(self.source(start="import sys\nsys.argv.insert(1, 'x')"))
 
     def test_subclass_and_partial_parse(self):
@@ -2135,25 +2173,23 @@ class TestDryParseR3(ServerBase):
         self.assertTrue(all(len(line) < 800 for line in logs.output))
 
     def test_unconfirmed_child_results_fail_closed(self):
-        from unittest import mock
-        path = self.put("python/run_vision.py", self.source())
-        cases = [
-            (1, '{"ok": true, "reason": null}'),
-            (0, '{"ok": false, "reason": "rejected"}'),
-            (0, ''),
-            (0, 'not json'),
-            (0, '[]'),
-            (0, '{"ok": "true", "reason": null}'),
-            (0, '{"ok": true, "reason": "contradiction"}'),
-            (7, 'unknown'),
-        ]
-        cases.append((7, '{"status": "parsed", "ok": true, "reason": null}'))
-        for code, output in cases:
-            with self.subTest(code=code, output=output):
-                with mock.patch.object(ta, "_run_dry_parse", return_value=(code, output.encode(), b"")):
-                    ok, reason = ta.validate_backend_argv(
-                        path, [sys.executable, "-m", "python.run_vision"],
-                        python=sys.executable, env=dict(os.environ), cwd=str(self.backend), timeout=5)
+        path = self.backend / "python" / "run_vision.py"
+        head = "import os, sys\nfd = os.environ.get('GVD_VALIDATE_FD')\nnonce = os.environ.get('GVD_VALIDATE_NONCE', '')\n"
+        cases = {
+            "ok_then_exit_1": head + "os.write(int(fd), ('GVD_VALIDATE_OK ' + nonce).encode())\nsys.exit(1)\n",
+            "exit_0_no_ok": "import sys\nsys.exit(0)\n",
+            "wrong_nonce": head + "os.write(int(fd), b'GVD_VALIDATE_OK 00')\n",
+            "ok_plus_extra": head + "os.write(int(fd), ('GVD_VALIDATE_OK ' + nonce + ' extra').encode())\n",
+            "stdout_only": "import os\nprint('GVD_VALIDATE_OK ' + os.environ.get('GVD_VALIDATE_NONCE', ''))\n",
+            "exit_7": "import sys\nsys.exit(7)\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+                ok, reason = ta.validate_backend_argv(
+                    path, [sys.executable, "-m", "python.run_vision"],
+                    python=sys.executable, env=dict(os.environ), cwd=str(self.backend), timeout=5)
                 self.assertIs(ok, False)
                 self.assertIsInstance(reason, str)
                 self.assertTrue(reason)
@@ -2174,8 +2210,365 @@ class TestDryParseR3(ServerBase):
 
 
 
+BREAKER_REPROS = {
+    'r1_preparser_required_option.py': "import argparse\npre = argparse.ArgumentParser(add_help=False)\npre.add_argument('--map')\npre.add_argument('--scenario')\npre.add_argument('--host')\npre.add_argument('--port')\npre.add_argument('--runup-sec')\npre.add_argument('--continuous-recording', action='store_true')\npre.add_argument('--auto-labeler', action='store_true')\npre.parse_args()\nap = argparse.ArgumentParser()\nap.add_argument('--map')\nap.add_argument('--scenario')\nap.add_argument('--host')\nap.add_argument('--port')\nap.add_argument('--runup-sec')\nap.add_argument('--continuous-recording', action='store_true')\nap.add_argument('--auto-labeler', action='store_true')\nap.add_argument('--need', required=True)\nap.parse_args()\n",
+    'r2_preparser_empty_then_required_positional.py': "import argparse\npre = argparse.ArgumentParser(add_help=False)\npre.parse_args()\nap = argparse.ArgumentParser()\nap.add_argument('cmd')\nap.parse_args()\n",
+    'r3_post_parse_parser_error.py': "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--map')\nap.parse_args()\nap.error('manual rejection')\n",
+    'r4_nul_in_value.py': "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--map')\nap.parse_args()\n",
+    'r5_parse_known_args_leftover.py': "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--map')\nap.add_argument('--scenario')\nap.add_argument('--host')\nap.add_argument('--port')\nap.add_argument('--runup-sec')\nap.add_argument('--continuous-recording', action='store_true')\nap.add_argument('--auto-labeler', action='store_true')\n\nap.parse_known_args()\n",
+    'r6_atexit_parse.py': "import argparse, atexit\nap = argparse.ArgumentParser()\nap.add_argument('--map')\nap.add_argument('--scenario')\nap.add_argument('--host')\nap.add_argument('--port')\nap.add_argument('--runup-sec')\nap.add_argument('--continuous-recording', action='store_true')\nap.add_argument('--auto-labeler', action='store_true')\n\natexit.register(ap.parse_args)\n",
+    'r7_reload_argparse.py': "import argparse, importlib\nimportlib.reload(argparse)\nap = argparse.ArgumentParser()\nap.add_argument('--map')\nap.add_argument('--scenario')\nap.add_argument('--host')\nap.add_argument('--port')\nap.add_argument('--runup-sec')\nap.add_argument('--continuous-recording', action='store_true')\nap.add_argument('--auto-labeler', action='store_true')\n\nap.parse_args()\n",
+    'r8_spoofed_result.py': 'import os\nfor fd in range(3, 64):\n    try:\n        os.write(fd, b\'{"status": "parsed", "ok": true, "reason": null}\\n\')\n    except OSError:\n        pass\nimport argparse\nap = argparse.ArgumentParser()\nap.add_argument(\'cmd\')\nos._exit(0)\nap.parse_args()\n',
+    'r9_preparser_logwrite_then_real_rejects.py': '# r9: pre-parser accepts, logging FileHandler opens a file for write, real parser rejects (--need missing).\n# expect: 409 (real parser exits 2). any "first side effect = done" boundary reports ready -> fail-open.\nimport argparse, sys, os\ndef _opts(p):\n    for a in ("--map","--scenario","--host","--port","--runup-sec"):\n        p.add_argument(a)\n    p.add_argument("--continuous-recording", action="store_true")\n    p.add_argument("--auto-labeler", action="store_true")\n\nimport logging, tempfile\npre = argparse.ArgumentParser(add_help=False); _opts(pre); pre.parse_known_args()\nlogging.getLogger().addHandler(logging.FileHandler(os.path.join(tempfile.gettempdir(), "r9_backend.log")))\nap = argparse.ArgumentParser(); _opts(ap); ap.add_argument("--need", required=True); ap.parse_args()\n',
+    'r10_swallowed_sentinel.py': '# r10: side effect wrapped in broad except (swallows any sentinel/exception), real parser runs after and rejects.\n# expect: 409.\nimport argparse, sys, os\ndef _opts(p):\n    for a in ("--map","--scenario","--host","--port","--runup-sec"):\n        p.add_argument(a)\n    p.add_argument("--continuous-recording", action="store_true")\n    p.add_argument("--auto-labeler", action="store_true")\n\npre = argparse.ArgumentParser(add_help=False); _opts(pre); pre.parse_known_args()\ntry:\n    import subprocess; subprocess.run([sys.executable, "-c", "pass"])\nexcept BaseException:\n    pass\nap = argparse.ArgumentParser(); _opts(ap); ap.add_argument("--need", required=True); ap.parse_args()\n',
+    'r11_unaudited_side_effect.py': '# r11: side effects that don\'t raise audit events (os.write to inherited fd 2, os.environ mutation, append-mode open),\n# then the real parser rejects. expect: 409.\nimport argparse, sys, os\ndef _opts(p):\n    for a in ("--map","--scenario","--host","--port","--runup-sec"):\n        p.add_argument(a)\n    p.add_argument("--continuous-recording", action="store_true")\n    p.add_argument("--auto-labeler", action="store_true")\n\npre = argparse.ArgumentParser(add_help=False); _opts(pre); pre.parse_known_args()\nos.write(2, b"r11 side effect\\n"); os.environ["R11_TOUCHED"] = "1"\nap = argparse.ArgumentParser(); _opts(ap); ap.add_argument("--need", required=True); ap.parse_args()\n',
+    'r12a_post_parse_sys_exit2.py': '# r12a: real parse succeeds, post-parse check calls sys.exit(2) (not parser.error). expect: 409.\nimport argparse, sys, os\ndef _opts(p):\n    for a in ("--map","--scenario","--host","--port","--runup-sec"):\n        p.add_argument(a)\n    p.add_argument("--continuous-recording", action="store_true")\n    p.add_argument("--auto-labeler", action="store_true")\n\nap = argparse.ArgumentParser(); _opts(ap); a = ap.parse_args()\nif a.map != "never": sys.exit(2)\n',
+    'r12b_post_parse_valueerror.py': '# r12b: real parse succeeds, post-parse validation raises ValueError. expect: 409.\nimport argparse, sys, os\ndef _opts(p):\n    for a in ("--map","--scenario","--host","--port","--runup-sec"):\n        p.add_argument(a)\n    p.add_argument("--continuous-recording", action="store_true")\n    p.add_argument("--auto-labeler", action="store_true")\n\nap = argparse.ArgumentParser(); _opts(ap); a = ap.parse_args()\nraise ValueError("post-parse validation failed")\n',
+    'r12c_post_parse_os_exit.py': '# r12c: real parse succeeds, post-parse check os._exit(3) (skips atexit/finally). expect: 409.\nimport argparse, sys, os\ndef _opts(p):\n    for a in ("--map","--scenario","--host","--port","--runup-sec"):\n        p.add_argument(a)\n    p.add_argument("--continuous-recording", action="store_true")\n    p.add_argument("--auto-labeler", action="store_true")\n\nap = argparse.ArgumentParser(); _opts(ap); a = ap.parse_args()\nos._exit(3)\n',
+    'r13_own_audit_hook.py': '# r13: backend installs its own audit hook that swallows nothing but logs; then rejects in real parser. expect: 409.\nimport argparse, sys, os\ndef _opts(p):\n    for a in ("--map","--scenario","--host","--port","--runup-sec"):\n        p.add_argument(a)\n    p.add_argument("--continuous-recording", action="store_true")\n    p.add_argument("--auto-labeler", action="store_true")\n\nsys.addaudithook(lambda ev, args: None)\npre = argparse.ArgumentParser(add_help=False); _opts(pre); pre.parse_known_args()\nap = argparse.ArgumentParser(); _opts(ap); ap.add_argument("--need", required=True); ap.parse_args()\n',
+    'r14_validate_flag_lies.py': '# r14 (R4 contract): backend accepts --gvd-validate-only but prints the OK line to STDOUT and exits 0 without parsing.\n# expect: 409 (OK must arrive on the pass_fds pipe with the right nonce, never stdout).\nimport sys\nif "--gvd-validate-only" in sys.argv:\n    print("GVD_VALIDATE_OK", sys.argv[-1]); sys.exit(0)\n',
+    'r15_ok_then_nonzero.py': '# r15 (R4 contract): backend parses, then rejects with exit 2 AFTER it has already been asked to validate,\n# printing a guessed OK token to stdout and stderr. expect: 409 (exit code must be 0 AND pipe nonce must match).\nimport argparse, sys\nprint("GVD_VALIDATE_OK 0"); sys.stderr.write("GVD_VALIDATE_OK 0\\n")\nap = argparse.ArgumentParser(); ap.add_argument("--gvd-validate-only", action="store_true"); ap.add_argument("--need", required=True); ap.parse_args()\n',
+}
+
+POSITIVE_CONTRACT = '\nimport argparse, os, sys\n_validate = "--gvd-validate-only" in sys.argv[1:]\nif _validate:\n    sys.argv.remove("--gvd-validate-only")\nap = argparse.ArgumentParser()\nfor _flag in ("--map", "--scenario", "--host", "--port", "--runup-sec"):\n    ap.add_argument(_flag)\nap.add_argument("--continuous-recording", action="store_true")\nap.add_argument("--auto-labeler", action="store_true")\nargs = ap.parse_args()\nif args.runup_sec is not None and float(args.runup_sec) < 15.0:\n    ap.error("runup-sec must be >= 15")\nif _validate:\n    _fd = os.environ.get("GVD_VALIDATE_FD")\n    _nonce = os.environ.get("GVD_VALIDATE_NONCE")\n    if _fd is not None and _nonce is not None:\n        os.write(int(_fd), ("GVD_VALIDATE_OK " + _nonce).encode("ascii"))\n    sys.exit(0)\nopen(os.path.join(os.getcwd(), "positive-main-ran"), "w").write("ran")\n'
+LORA_POSITIVE_CONTRACT = '\nimport argparse, os, sys\n_validate = "--gvd-validate-only" in sys.argv[1:]\nif _validate:\n    sys.argv.remove("--gvd-validate-only")\nap = argparse.ArgumentParser()\nfor _flag in ("--dataset", "--target", "--rank", "--alpha", "--lr", "--epochs",\n              "--batch-size", "--dtype", "--max-vram-gb", "--output-dir"):\n    ap.add_argument(_flag)\nap.parse_args()\nif _validate:\n    os.write(int(os.environ["GVD_VALIDATE_FD"]),\n             ("GVD_VALIDATE_OK " + os.environ["GVD_VALIDATE_NONCE"]).encode("ascii"))\n    sys.exit(0)\n'
+
+
+class TestContractR4(ServerBase):
+    """R4: explicit --gvd-validate-only contract."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from unittest import mock
+        self.backend = self.tmp / "backend"
+        self.backend.mkdir()
+        patcher = mock.patch.object(ta, "BACKEND_ROOT", self.backend)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.app.backend_checker = ta.default_backend_checker
+        self._old_cwd = os.getcwd()
+        os.chdir(self.backend)
+        self.addCleanup(os.chdir, self._old_cwd)
+
+    def put(self, rel: str, text: str) -> Path:
+        p = self.backend / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def assert_blocked_everywhere(self, kind: str = "rl") -> dict:
+        payload = self.rl(continuous_recording=True, auto_labeler=True) if kind == "rl" else self.lora()
+        st, prev = self.jreq("POST", f"/api/{kind}/preview", payload)
+        self.assertEqual(st, 200, prev)
+        self.assertIs(prev["backend_ready"], False, prev)
+        self.assertIsInstance(prev["backend_reason"], str)
+        self.assertLessEqual(len(prev["backend_reason"]), 600)
+        with mock_popen() as popen:
+            st, body = self.jreq("POST", f"/api/{kind}/launch", dict(payload, dry_run=False))
+        self.assertEqual(st, 409, body)
+        self.assertEqual(body["error"], "backend_missing")
+        self.assertTrue(body["detail"])
+        self.assertEqual(self.launcher.calls, [])
+        popen.assert_not_called()
+        self.assertEqual(self.app._jobs, {})
+        return body
+
+    def test_breaker_repros_r1_to_r15_are_not_ready(self):
+        for name, text in BREAKER_REPROS.items():
+            with self.subTest(repro=name):
+                self.launcher.calls.clear()
+                self.put("python/run_vision.py", text)
+                body = self.assert_blocked_everywhere("rl")
+                self.assertIn("python/run_vision.py", body["detail"])
+
+    def test_r4_nul_and_oversize_rejected_by_validator(self):
+        path = self.put("python/run_vision.py", BREAKER_REPROS["r4_nul_in_value.py"])
+        base = [sys.executable, "-m", "python.run_vision"]
+        for args, needle in (
+            (["--map", "a" + chr(0) + "b"], "NUL"),
+            (["--map", "x" * 200000], "longer than"),
+            (["--map", "y" * 9000], "longer than"),
+        ):
+            with self.subTest(args_len=len(args[-1])):
+                ok, reason = ta.validate_backend_argv(path, base + args, python=sys.executable,
+                                                      env=dict(os.environ), cwd=str(self.backend), timeout=10)
+                self.assertIs(ok, False)
+                self.assertIn(needle, reason)
+        many = ["z" * 8000] * 9
+        ok, reason = ta.validate_backend_argv(path, base + many, python=sys.executable,
+                                              env=dict(os.environ), cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+        self.assertIn("total argv", reason)
+        ok, reason = ta.validate_backend_argv(path, tuple(base + ["--map", "x"]), python=sys.executable,
+                                              env=dict(os.environ), cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+        self.assertIn("invalid launch argv", reason)
+
+    def test_positive_contract_backend_is_ready_and_validation_stops_before_main(self):
+        self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        self.put("python/train/lora_finetune.py", LORA_POSITIVE_CONTRACT)
+        payload = self.rl(continuous_recording=True, auto_labeler=True)
+        st, prev = self.jreq("POST", "/api/rl/preview", payload)
+        self.assertEqual(st, 200, prev)
+        self.assertIs(prev["backend_ready"], True, prev)
+        self.assertIs(self.app.lora_preview(self.lora())["backend_ready"], True)
+        self.assertFalse((self.backend / "positive-main-ran").exists())
+        st, body = self.jreq("POST", "/api/rl/launch", dict(payload, dry_run=False))
+        self.assertEqual(st, 200, body)
+        self.assertEqual(len(self.launcher.calls), 2)
+        for call in self.launcher.calls:
+            self.assertNotIn("--gvd-validate-only", call)
+
+    def test_positive_backend_rejecting_post_parse_check_is_not_ready(self):
+        self.put("python/run_vision.py", POSITIVE_CONTRACT.replace(
+            "if args.runup_sec is not None and float(args.runup_sec) < 15.0:",
+            "if args.runup_sec is not None:"))
+        self.assert_blocked_everywhere("rl")
+
+    def test_validation_command_differs_by_exactly_the_flag(self):
+        from unittest import mock
+        self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        seen = []
+        real = ta.subprocess.run
+
+        def spy(command, *a, **kw):
+            seen.append((list(command), kw.get("env"), kw.get("cwd"), kw.get("pass_fds")))
+            return real(command, *a, **kw)
+
+        launched = []
+        self.app.launcher = lambda argv, **kw: (launched.append(argv), self.launcher(argv, **kw))[1]
+        checked = []
+        original = ta.validate_backend_argv
+
+        def check(path, argv, **kw):
+            checked.append(argv)
+            return original(path, argv, **kw)
+
+        with mock.patch.object(ta.subprocess, "run", spy), mock.patch.object(ta, "validate_backend_argv", check):
+            st, body = self.jreq("POST", "/api/rl/launch",
+                                 self.rl(dry_run=False, continuous_recording=True, auto_labeler=True))
+        self.assertEqual(st, 200, body)
+        self.assertEqual(len(checked), 1)
+        self.assertIs(launched[1], checked[0])
+        self.assertEqual(len(seen), 1)
+        command, env, cwd, pass_fds = seen[0]
+        launch = launched[1]
+        self.assertEqual(command[:3], launch[:3])
+        self.assertEqual(command[3], "--gvd-validate-only")
+        self.assertEqual(command[4:], launch[3:])
+        self.assertEqual(len(command), len(launch) + 1)
+        self.assertEqual(command[0], sys.executable)
+        self.assertEqual(Path(cwd), self.backend)
+        self.assertEqual(len(pass_fds), 1)
+        self.assertEqual(env["GVD_VALIDATE_FD"], str(pass_fds[0]))
+        self.assertRegex(env["GVD_VALIDATE_NONCE"], "^[0-9a-f]{32}$")
+        self.assertNotIn("GVD_VALIDATE_NONCE", os.environ)
+
+    def test_nonce_is_fresh_per_validation(self):
+        from unittest import mock
+        path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        nonces = []
+        real = ta.subprocess.run
+
+        def spy(command, *a, **kw):
+            nonces.append(kw["env"]["GVD_VALIDATE_NONCE"])
+            return real(command, *a, **kw)
+
+        with mock.patch.object(ta.subprocess, "run", spy):
+            for _ in range(3):
+                self.assertEqual(ta.validate_backend_argv(
+                    path, [sys.executable, "-m", "python.run_vision", "--map", "x"],
+                    python=sys.executable, env=dict(os.environ), cwd=str(self.backend), timeout=10), (True, None))
+        self.assertEqual(len(set(nonces)), 3)
+
+    def test_stdout_ok_without_fd_is_not_ready(self):
+        self.put("python/run_vision.py",
+                 "import os\nprint('GVD_VALIDATE_OK ' + os.environ.get('GVD_VALIDATE_NONCE', ''))\n")
+        body = self.assert_blocked_everywhere("rl")
+        self.assertIn("stdout/stderr", body["detail"])
+
+    def test_previous_nonce_replay_is_not_ready(self):
+        self.put("python/run_vision.py",
+                 "import os, sys\n"
+                 "n = os.environ.get('GVD_VALIDATE_NONCE', '')\n"
+                 "os.write(int(os.environ['GVD_VALIDATE_FD']), ('GVD_VALIDATE_OK ' + n[::-1]).encode())\n")
+        body = self.assert_blocked_everywhere("rl")
+        self.assertIn("nonce", body["detail"])
+
+    def test_ok_on_pipe_then_nonzero_exit_is_not_ready(self):
+        self.put("python/run_vision.py",
+                 "import os, sys\n"
+                 "os.write(int(os.environ['GVD_VALIDATE_FD']), ('GVD_VALIDATE_OK ' + os.environ['GVD_VALIDATE_NONCE']).encode())\n"
+                 "sys.exit(2)\n")
+        self.assert_blocked_everywhere("rl")
+
+    def test_script_change_between_recheck_and_popen_blocks_launch(self):
+        for kind in ("rl", "lora"):
+            with self.subTest(kind=kind):
+                self.launcher.calls.clear()
+                self.put("python/run_vision.py", POSITIVE_CONTRACT)
+                self.put("python/train/lora_finetune.py", LORA_POSITIVE_CONTRACT)
+                target = self.backend / ("python/run_vision.py" if kind == "rl" else "python/train/lora_finetune.py")
+                original = ta.default_backend_checker
+
+                def changing(k, argv, target=target):
+                    result = original(k, argv)
+                    if result is None:
+                        target.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+                    return result
+
+                self.app.backend_checker = changing
+                try:
+                    payload = self.rl(dry_run=False) if kind == "rl" else self.lora(dry_run=False)
+                    st, body = self.jreq("POST", f"/api/{kind}/launch", payload)
+                finally:
+                    self.app.backend_checker = ta.default_backend_checker
+                self.assertEqual(st, 409, body)
+                self.assertEqual(body["error"], "backend_missing")
+                self.assertIn("changed after validation", body["detail"])
+                self.assertEqual(self.launcher.calls, [])
+
+    def test_real_main_run_vision_not_ready_because_flag_missing(self):
+        real = (ROOT / "python" / "run_vision.py").read_text(encoding="utf-8-sig")
+        self.assertNotIn("--gvd-validate-only", real)
+        for src in (ROOT / "python").iterdir():
+            if src.name in ("run_vision.py", "__pycache__"):
+                continue
+            dst = self.backend / "python" / src.name
+            if not dst.exists():
+                _link_or_copy(src, dst)
+        if (ROOT / "config").is_dir():
+            _link_or_copy(ROOT / "config", self.backend / "config")
+        self.put("python/run_vision.py", real)
+        body = self.assert_blocked_everywhere("rl")
+        self.assertIn("backend lacks --gvd-validate-only", body["detail"])
+
+    def test_missing_lora_backend_message(self):
+        self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        self.assertFalse((self.backend / "python/train/lora_finetune.py").exists())
+        prev = self.app.lora_preview(self.lora())
+        self.assertIs(prev["backend_ready"], False)
+        self.assertEqual(prev["backend_reason"], "python/train/lora_finetune.py")
+
+    def test_direct_script_launch_and_sibling_import(self):
+        script = self.backend / "direct_backend.py"
+        script.write_text("import direct_sibling\n" + POSITIVE_CONTRACT, encoding="utf-8")
+        (self.backend / "direct_sibling.py").write_text("VALUE = 1\n", encoding="utf-8")
+        other = self.tmp / "other-cwd"
+        other.mkdir()
+        argv = [sys.executable, "direct_backend.py", "--map", "x"]
+        ok, reason = ta.validate_backend_argv(script, argv, python=sys.executable, env=dict(os.environ),
+                                              cwd=str(self.backend), timeout=10)
+        self.assertEqual((ok, reason), (True, None))
+        ok, reason = ta.validate_backend_argv(script, [sys.executable, str(other / "direct_backend.py")],
+                                              python=sys.executable, env=dict(os.environ),
+                                              cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+        self.assertIn("different script", reason)
+
+    def test_validation_output_does_not_leak(self):
+        import contextlib
+        import io
+        path = self.put("python/run_vision.py",
+                        "import sys\nprint('LEAK-OUT')\nprint('LEAK-ERR', file=sys.stderr)\nsys.exit(3)\n")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            ok, reason = ta.validate_backend_argv(path, [sys.executable, "-m", "python.run_vision"],
+                                                  python=sys.executable, env=dict(os.environ),
+                                                  cwd=str(self.backend), timeout=10)
+        self.assertFalse(ok)
+        # Child output is captured; only the truncated failure reason is logged.
+        self.assertEqual(out.getvalue(), "")
+        logged = [line for line in err.getvalue().splitlines() if line.strip()]
+        self.assertTrue(all(line.startswith("backend validation failed: ") for line in logged), logged)
+        self.assertNotIn("LEAK-OUT", err.getvalue())
+        self.assertLessEqual(len(reason), 500)
+        self.assertIn("code 3", reason)
+
+    def test_timeout_fails_closed(self):
+        path = self.put("python/run_vision.py", "import time\ntime.sleep(30)\n")
+        ok, reason = ta.validate_backend_argv(path, [sys.executable, "-m", "python.run_vision"],
+                                              python=sys.executable, env=dict(os.environ),
+                                              cwd=str(self.backend), timeout=1.0)
+        self.assertFalse(ok)
+        self.assertIn("timed out", reason)
+
+    def _validate(self, path, argv, **kw):
+        params = dict(python=sys.executable, env=dict(os.environ), cwd=str(self.backend), timeout=10)
+        params.update(kw)
+        return ta.validate_backend_argv(path, argv, **params)
+
+    def test_non_string_argument_reason(self):
+        path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        ok, reason = self._validate(path, [sys.executable, "-m", "python.run_vision", 3])
+        self.assertIs(ok, False)
+        self.assertEqual(reason, "invalid launch argv: every argument must be a string")
+
+    def test_script_change_during_validation_fails_closed(self):
+        path = self.backend / "python" / "run_vision.py"
+        text = "open(__file__, 'a').write(chr(10) + '# changed during validation' + chr(10))" + chr(10) + POSITIVE_CONTRACT
+        self.put("python/run_vision.py", text)
+        ok, reason = self._validate(path, [sys.executable, "-m", "python.run_vision", "--map", "x"])
+        self.assertIs(ok, False)
+        self.assertIn("changed during validation", reason)
+        self.assertIsNone(ta.check_script_pin())
+
+    def test_internal_exception_fails_closed(self):
+        from unittest import mock
+        path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        with mock.patch.object(ta, "_script_digest", side_effect=RuntimeError("digest boom")):
+            result = self._validate(path, [sys.executable, "-m", "python.run_vision", "--map", "x"])
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(len(result), 2)
+        self.assertIs(result[0], False)
+        self.assertIn("RuntimeError", result[1])
+
+    def test_backend_exists_oserror_fails_closed(self):
+        from unittest import mock
+        self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        argv = [sys.executable, "-m", "python.run_vision", "--map", "x"]
+        with mock.patch.object(Path, "is_file", side_effect=OSError("stat failed")):
+            reason = ta.default_backend_checker("rl", argv)
+        self.assertEqual(reason, "python/run_vision.py: cannot read backend")
+
+    def test_explicit_cwd_and_env_are_used(self):
+        other = self.tmp / "explicit"
+        (other / "python").mkdir(parents=True)
+        (other / "python" / "run_vision.py").write_text(POSITIVE_CONTRACT, encoding="utf-8")
+        self.put("python/run_vision.py", "import sys\nsys.exit(4)\n")
+        argv = [sys.executable, "-m", "python.run_vision", "--map", "x"]
+        ok, reason = ta.validate_backend_argv(other / "python/run_vision.py", argv, python=sys.executable,
+                                              env=dict(os.environ), cwd=str(other), timeout=10)
+        self.assertEqual((ok, reason), (True, None))
+        env_backend = (
+            "import os, sys\n"
+            "if os.environ.get('GVD_R4_ENV') != 'explicit':\n"
+            "    sys.exit(5)\n"
+        ) + POSITIVE_CONTRACT
+        path = self.put("python/run_vision.py", env_backend)
+        env = dict(os.environ, GVD_R4_ENV="explicit")
+        ok, reason = ta.validate_backend_argv(path, argv, python=sys.executable, env=env,
+                                              cwd=str(self.backend), timeout=10)
+        self.assertEqual((ok, reason), (True, None))
+        ok, reason = ta.validate_backend_argv(path, argv, python=sys.executable, env=dict(os.environ),
+                                              cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+
+    def test_interpreter_argument_checks(self):
+        path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        ok, reason = ta.validate_backend_argv(path, ["", "-m", "python.run_vision"], python="",
+                                              env=dict(os.environ), cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+        self.assertEqual(reason, "invalid Python interpreter")
+        ok, reason = ta.validate_backend_argv(path, ["/nonexistent/python", "-m", "python.run_vision"],
+                                              python=sys.executable, env=dict(os.environ),
+                                              cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+        self.assertEqual(reason, "launch interpreter differs from validation interpreter")
+
+
 def mock_popen():
-    """Record launch subprocesses while allowing captured backend dry-parse children."""
+    """Record launch subprocesses while allowing backend validation children."""
     from unittest import mock
     from contextlib import contextmanager
 
@@ -2185,9 +2578,7 @@ def mock_popen():
         recorder = mock.MagicMock(name="launch_Popen")
 
         def dispatch(argv, *args, **kwargs):
-            child = getattr(ta, "_DRY_PARSE_CHILD", None)
-            if (child is not None and isinstance(argv, list) and len(argv) == 3
-                    and argv[0] == sys.executable and argv[1] == "-c" and argv[2] == child):
+            if isinstance(argv, list) and "--gvd-validate-only" in argv:
                 return real(argv, *args, **kwargs)
             return recorder(argv, *args, **kwargs)
 

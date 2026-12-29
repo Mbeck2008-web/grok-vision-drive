@@ -423,6 +423,18 @@ def _main_base_from_history() -> str | None:
 
 _H7_UNKNOWN = object()
 _H7_TOKENS = ("rv_diffuse", "smoothhook", "gvd.rv_")
+# Top-level modules imported by guarded files and their helpers. Adding a module requires a reviewed change.
+_H7_IMPORT_ALLOWLIST = frozenset({
+    "__future__", "argparse", "atexit", "beamngpy", "bettercam", "collections", "copy", "ctypes",
+    "cv2", "dataclasses", "decimal", "enum", "errno", "foxglove", "functools", "gzip",
+    "hashlib", "heapq", "importlib", "inspect", "io", "json", "logging", "math",
+    "mss", "numbers", "numpy", "onnx", "onnxruntime", "os", "pathlib", "platform",
+    "psutil", "python", "queue", "random", "re", "resource", "shutil", "signal",
+    "socket", "struct", "subprocess", "sys", "tempfile", "tensorrt", "threading", "time",
+    "tkinter", "torch", "torchvision", "typing", "ultralytics", "warnings", "weakref", "win32gui",
+    "yaml", "zipfile", "zlib",
+})
+
 _H7_GUARDED_FILES = {
     "python/run_vision.py", "python/rv_far_view.py", "python/viz/rv_far_view.py",
     "python/control/actuate.py", "python/control/engage_io.py", "python/runtime/frame_gate.py",
@@ -1545,6 +1557,216 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             if trigger:
                 add("annotation evaluation trigger", n, ast.unparse(n))
 
+    # R4.11: import allowlist and one-time audit of execution sinks in allowed modules.
+    if guarded:
+        def allowed_import(name):
+            if isinstance(name, bytes):
+                name = name.decode("utf-8", "replace")
+            if not isinstance(name, str):
+                return True  # Nonconstant imports remain subject to the existing dynamic-import checks.
+            if name.startswith("."):
+                return True  # Relative imports resolve within the local package; helper discovery follows them.
+            return name.split(".")[0] in _H7_IMPORT_ALLOWLIST
+
+        def kw(call, name):
+            return next((k.value for k in call.keywords if k.arg == name), None)
+
+        def is_true(x):
+            return isinstance(x, ast.Constant) and x.value is True
+
+        banned_members = {
+            "ctypes.pythonapi", "types.CodeType", "types.FunctionType", "types.LambdaType",
+            "yaml.load", "yaml.load_all", "yaml.unsafe_load", "yaml.unsafe_load_all",
+            "yaml.full_load", "yaml.full_load_all", "yaml.Loader", "yaml.UnsafeLoader", "yaml.FullLoader",
+            "yaml.CLoader", "yaml.CUnsafeLoader", "yaml.CFullLoader",
+            "torch.jit.load", "torch.serialization.load", "torch.hub.load",
+        }
+
+        def flatten(x, seen=frozenset()):
+            if x is None or len(seen) > 12:
+                return []
+            if isinstance(x, (ast.List, ast.Tuple)):
+                out = []
+                for el in x.elts:
+                    out.extend(flatten(el.value if isinstance(el, ast.Starred) else el, seen))
+                return out
+            if isinstance(x, ast.BinOp) and isinstance(x.op, ast.Add):
+                v = fold(x)
+                if isinstance(v, (str, bytes)):
+                    return [x]
+                return flatten(x.left, seen) + flatten(x.right, seen)
+            if isinstance(x, ast.Name) and x.id not in seen and len(bindings.get(x.id, [])) == 1:
+                value = bindings[x.id][0]
+                if not symbols(x) & {"sys.executable"}:
+                    return flatten(value, seen | {x.id})
+            return [x]
+
+        def python_program(x):
+            if symbols(x) & {"sys.executable"}:
+                return True
+            v = fold(x)
+            if isinstance(v, bytes):
+                v = v.decode("utf-8", "replace")
+            if isinstance(v, str):
+                base = v.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                return bool(re.match(r"^(python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$", base))
+            return False
+
+        def runs_python_code(call, kind):
+            args = list(call.args)
+            command = args[0] if args else kw(call, "args")
+            if kind.startswith("os.spawn"):
+                path = args[1] if len(args) > 1 else kw(call, "path")
+                rest = args[2] if len(args) > 2 else None
+                parts = ([path] if path is not None else []) + flatten(rest)
+            elif kind.startswith("os.exec"):
+                path = args[0] if args else kw(call, "path")
+                parts = ([path] if path is not None else [])
+                if len(args) > 1 and isinstance(args[1], (ast.List, ast.Tuple, ast.Name)):
+                    parts += flatten(args[1])
+                else:
+                    parts += args[1:]
+            else:
+                parts = flatten(command)
+            if len(parts) == 1:
+                v = fold(parts[0])
+                if isinstance(v, str):
+                    parts_text = v.split()
+                    if parts_text:
+                        first = parts_text[0]
+                        if python_program(ast.Constant(first)):
+                            following = parts_text[1:]
+                            if "-c" in following:
+                                return True
+                            if following and not following[0].startswith("-"):
+                                return True
+                    return False
+            indexes = [i for i, part in enumerate(parts) if python_program(part)]
+            if not indexes:
+                return False
+            following = parts[indexes[0] + 1:]
+            for part in following:
+                v = fold(part)
+                if v in ("-c", b"-c"):
+                    return True
+            for part in following:
+                if python_program(part):
+                    continue
+                v = fold(part)
+                if v in ("-m", b"-m"):
+                    return False
+                if isinstance(v, str) and v.startswith("-"):
+                    continue
+                if isinstance(v, (str, bytes)):
+                    return True
+                return False
+            return False
+
+        partial_dicts = {}
+
+        def is_partial_dict(x):
+            if isinstance(x, ast.Name):
+                return x.id in partial_dicts
+            if isinstance(x, ast.Call) and canonical(x.func) & {"functools.partial"}:
+                return any(dict_reach(a) for a in x.args[1:])
+            return False
+
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Assign) and is_partial_dict(n.value):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        partial_dicts[t.id] = n.value
+
+        def sink(n, detail):
+            add("import or execution sink not allowed", n, detail + ": " + ast.unparse(n))
+
+        for n in nodes:
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    if not allowed_import(a.name):
+                        sink(n, "non-allowlisted import")
+                        break
+            elif isinstance(n, ast.ImportFrom):
+                if not n.level and n.module and not allowed_import(n.module):
+                    sink(n, "non-allowlisted import")
+                if not n.level and n.module:
+                    for a in n.names:
+                        if n.module + "." + a.name in banned_members:
+                            sink(n, "execution sink")
+                            break
+            elif isinstance(n, (ast.Name, ast.Attribute)):
+                if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+                    continue
+                values = symbols(n)
+                if values & banned_members:
+                    sink(n, "execution sink")
+            elif isinstance(n, ast.Subscript):
+                if any(v == b or v.startswith(b + ".") for v in symbols(n) for b in banned_members):
+                    sink(n, "execution sink")
+
+            if isinstance(n, ast.Call):
+                fs = canonical(n.func)
+                if fs & {"__import__", "importlib.import_module", "import_module"}:
+                    name = arg(n, 0, "name")
+                    v = fold(name) if isinstance(name, ast.AST) else U
+                    if isinstance(v, (str, bytes)) and not allowed_import(v):
+                        sink(n, "non-allowlisted import")
+
+                if fs & {"getattr"} and len(n.args) >= 2:
+                    v = fold(n.args[1])
+                    if isinstance(v, str) and v in ("load_module", "exec_module", "get_code"):
+                        sink(n, "loader method")
+
+                lib_calls = {v for v in fs if v in (
+                    "ctypes.CDLL", "ctypes.PyDLL", "ctypes.WinDLL", "ctypes.OleDLL",
+                    "ctypes.cdll.LoadLibrary", "ctypes.pydll.LoadLibrary", "ctypes.windll.LoadLibrary",
+                    "ctypes.LibraryLoader", "ctypes.cdll", "ctypes.pydll", "ctypes.windll")}
+                if lib_calls:
+                    library = n.args[0] if n.args else kw(n, "name")
+                    if library is not None:
+                        texts = []
+                        for part in ast.walk(library):
+                            v = fold(part) if isinstance(part, ast.expr) else U
+                            if isinstance(v, bytes):
+                                v = v.decode("utf-8", "replace")
+                            if isinstance(v, str):
+                                texts.append(v.lower())
+                        if any("python" in t or re.match(r"^py\d", t) for t in texts) or symbols(library) & {"sys.executable"}:
+                            sink(n, "Python DLL")
+
+                process = {v for v in fs if v in (
+                    "subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_call",
+                    "subprocess.check_output", "subprocess.getoutput", "subprocess.getstatusoutput",
+                    "os.system", "os.popen")
+                    or v.startswith(("os.exec", "os.spawn"))}
+                for kind in sorted(process):
+                    if runs_python_code(n, kind):
+                        sink(n, "Python subprocess")
+                        break
+
+                if fs & {"torch.load", "torch.serialization.load"}:
+                    if not is_true(kw(n, "weights_only")):
+                        sink(n, "torch.load without weights_only=True")
+
+                if fs & {"numpy.load", "numpy.lib.npyio.load"}:
+                    pickle_arg = kw(n, "allow_pickle")
+                    if pickle_arg is None and len(n.args) >= 3:
+                        pickle_arg = n.args[2]
+                    if pickle_arg is not None and not (isinstance(pickle_arg, ast.Constant) and pickle_arg.value is False):
+                        if fold(pickle_arg) is not False:
+                            sink(n, "numpy.load with allow_pickle")
+
+                partial = None
+                if isinstance(n.func, ast.Call) and is_partial_dict(n.func):
+                    partial = n.func
+                elif isinstance(n.func, ast.Name) and n.func.id in partial_dicts:
+                    partial = partial_dicts[n.func.id]
+                if partial is not None and any(banned_key(a) for a in n.args[:1]):
+                    sink(n, "partial dictionary lookup")
+                elif fs & {"functools.partial"} and is_partial_dict(n):
+                    if any(banned_key(a) for a in n.args[2:]):
+                        sink(n, "partial dictionary lookup")
+
     # String annotations can be evaluated later by typing.get_type_hints or inspect.get_annotations.
     # Guarded files allow only plain dotted identifiers; other files retain the top-level string check.
     for n in nodes:
@@ -1886,6 +2108,27 @@ def h7_safety():
     Star imports from banned modules or from modules containing banned triggers also fail closed.
     A constant-key lookup on any receiver fails closed when the key names a banned trigger or a
     ForwardRef internal; this includes subscripts and dictionary or mapping lookup methods.
+
+    Import allowlist: guarded files and helpers may import only the top-level modules in
+    _H7_IMPORT_ALLOWLIST, derived by AST from the modules those files import. This applies to
+    plain, from, aliased, star, and constant importlib.import_module/__import__ imports.
+    Relative imports are allowed because they stay within the local package, whose imported
+    modules are scanned as helpers. The python.* package is allowed for the same reason.
+    gvd.* is not on the allowlist and fails closed; existing rules against the RV diffusion
+    hook still apply. An allowlisted module does not exempt anything banned by other rules.
+
+    Execution-sink audit: reviewed the AST imports and member uses across all 59 allowlisted
+    modules. Closely audited ctypes (pythonapi and loading the Python DLL), subprocess and os
+    (running Python with -c or a constant script path), importlib (imports and loaders),
+    inspect and typing (annotation evaluation), types (code and function construction),
+    torch, yaml, and numpy (deserialization). Also reviewed onnx, onnxruntime, ultralytics,
+    torchvision, sys, logging, functools, copy, zipfile, gzip, shutil, and socket for loading
+    or execution. The remaining allowlisted modules are local package code or provide general
+    data, math, concurrency, system, or I/O utilities.
+
+    After R4.11, a new fix item must be a non-allowlisted import that gets through or an
+    execution sink on an allowlisted module that this audit missed. Everything else is a
+    scope limit.
 
     Threat model: H7 is a static tripwire for direct and lightly obfuscated loads, not a
     sandbox. Only named public stdlib/attrs APIs and constant keys or attributes are in scope.
@@ -4314,9 +4557,9 @@ def h20_fail_closed_references_and_files():
          'S a25 docstring containing rv_diffuse token': '"""see rv_diffuse notes"""\nx = 1\n',
          'S a26 harmless importlib.import_module constant': "import importlib\nm = importlib.import_module('json')\n",
          'S a27 harmless exec of constant': "exec('x = 1')\n",
-         'S module constant getattr': 'import subprocess, builtins\n'
+         'S module constant getattr': 'import subprocess\n'
                                       "flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)\n"
-                                      'n = builtins.len([1])\n',
+                                      'n = len([1])\n',
          'multiline docstring and inline comment': 'def f():\n'
                                                    '    """First line.\n'
                                                    '    Does not load rv_diffuse or SmoothHook.\n'
@@ -5010,6 +5253,8 @@ def h25_evaluation_scope_shadowing_and_helpers():
             ("with trigger", "import typing\ntyping.get_type_hints(f)\n", "blocked"),
             ("without trigger", "", "allowed"),
         ):
+            if label == "builtins rebind":
+                expect = "blocked"  # builtins is not on the R4.11 import allowlist.
             writes = {"python/run_vision.py": body + extra}
             if label in ("imported string", "module attribute"):
                 writes["python/other.py"] = "T = " + repr(trigger_payload) + "\n"
@@ -5044,7 +5289,7 @@ def h25_evaluation_scope_shadowing_and_helpers():
             "python/other.py": "import typing\ndef f(): pass\ntyping.get_type_hints(f)\n",
         }, "blocked"),
         ("R4.6 camera get_annotations control", {
-            "python/run_vision.py": "import bng\nbng.camera.get_annotations()\n",
+            "python/run_vision.py": "import beamngpy as bng\nbng.camera.get_annotations()\n",
         }, "allowed"),
         ("R4.6 unbound camera get_annotations control", {
             "python/run_vision.py": "import inspect\nimport typing\ndef capture(camera):\n    return camera.get_annotations(), typing.Optional[int], getattr(camera, 'name', None)\n",
@@ -5137,8 +5382,8 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.9 dict_type_getitem', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ntype(typing.__dict__).__getitem__(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
         ('R4.9 inspect_getmembers', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, inspect\ndict(inspect.getmembers(typing))[\'get_type_hints\'](f)\n'}, 'blocked'),
         ('R4.9 logging_resolve', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport logging.config\nlogging.config._resolve(\'typing.get_type_hints\')(f)\n'}, 'allowed'),
-        ('R4.9 mock_patch_original', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\nfrom unittest.mock import patch\np=patch(\'typing.get_type_hints\')\np.start()\ntry:\n p.temp_original(f)\nfinally:\n p.stop()\n'}, 'allowed'),
-        ('R4.9 operator_methodcaller', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, operator\noperator.methodcaller(\'get_type_hints\', f)(typing)\n'}, 'allowed'),
+        ('R4.9 mock_patch_original', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\nfrom unittest.mock import patch\np=patch(\'typing.get_type_hints\')\np.start()\ntry:\n p.temp_original(f)\nfinally:\n p.stop()\n'}, 'blocked'),
+        ('R4.9 operator_methodcaller', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, operator\noperator.methodcaller(\'get_type_hints\', f)(typing)\n'}, 'blocked'),
         ('R4.9 pickle_unpickler', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport pickle, io\npickle.Unpickler(io.BytesIO(b\'\\x80\\x04\\x95\\x1d\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x8c\\x06typing\\x94\\x8c\\x0eget_type_hints\\x94\\x93\\x94.\')).load()(f)\n'}, 'blocked'),
         ('R4.9 pydoc_safeimport', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport pydoc\npydoc.safeimport(\'typing\').get_type_hints(f)\n'}, 'blocked'),
         ('R4.9 runpy_path_constant', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport runpy\nns=runpy.run_path(\'typing.py\')\nns[\'get_type_hints\'](f)\n'}, 'blocked'),
@@ -5158,8 +5403,8 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.10 _pickle_from', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nfrom _pickle import loads\nloads(b\'ctyping\\nget_type_hints\\np0\\n.\')(f)\n'}, 'blocked'),
         ('R4.10 code_interpreter', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport code\ncode.InteractiveInterpreter({\'f\': f}).runsource(\'import typing; typing.get_type_hints(f)\')\n'}, 'blocked'),
         ('R4.10 code_runsource_assigned', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport code\ni=code.InteractiveInterpreter({\'f\': f})\ni.runsource(\'import typing; typing.get_type_hints(f)\')\n'}, 'blocked'),
-        ('R4.10 copy_getitem', {'python/run_vision.py': 'import copy, operator, typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nclass K:\n    def __reduce__(self):\n        return (operator.getitem, (typing.__dict__, \'get_type_hints\'))\ncopy.copy(K())(f)\n'}, 'allowed'),
-        ('R4.10 copy_reduce_cached', {'python/run_vision.py': 'import copy, typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport operator\nclass K:\n    def __reduce__(self):\n        return (operator.attrgetter(\'get_type_hints\'), (typing,))\ncopy.copy(K())(f)\n'}, 'allowed'),
+        ('R4.10 copy_getitem', {'python/run_vision.py': 'import copy, operator, typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nclass K:\n    def __reduce__(self):\n        return (operator.getitem, (typing.__dict__, \'get_type_hints\'))\ncopy.copy(K())(f)\n'}, 'blocked'),
+        ('R4.10 copy_reduce_cached', {'python/run_vision.py': 'import copy, typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport operator\nclass K:\n    def __reduce__(self):\n        return (operator.attrgetter(\'get_type_hints\'), (typing,))\ncopy.copy(K())(f)\n'}, 'blocked'),
         ('R4.10 getattr_dict_get', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\ngetattr(type(fr).__dict__, \'get\')(\'_evaluate\')(fr, {}, {}, recursive_guard=set())\n'}, 'blocked'),
         ('R4.10 items_compare', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\nfor k,v in typing.__dict__.items():\n    if k == \'get_type_hints\':\n        v(f)\n'}, 'allowed'),
         ('R4.10 local_constant_reassigned', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\nk=\'_evaluate\'\nk=\'_evaluate\'\ntype(fr).__dict__.get(k)(fr, {}, {}, recursive_guard=set())\n'}, 'allowed'),
@@ -5178,6 +5423,53 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.10 SourcelessFileLoader', {'python/run_vision.py': 'import importlib.machinery\nimportlib.machinery.SourcelessFileLoader\n'}, 'blocked'),
         ('R4.10 ExtensionFileLoader', {'python/run_vision.py': 'from importlib.machinery import ExtensionFileLoader as E\n'}, 'blocked'),
         ('R4.10 pkgutil find_loader', {'python/run_vision.py': "import pkgutil\npkgutil.find_loader('typing')\n"}, 'blocked'),
+    ])
+    cases.extend([
+        ('R4.11 bdb', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport bdb\nbdb.Bdb().run(\'import typing; typing.get_type_hints(f)\', {\'f\': f})\n'}, 'blocked'),
+        ('R4.11 bootstrap_getattr', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport types\nimport importlib._bootstrap_external as be\nloader=be.SourceFileLoader(\'x\', \'typing.py\')\nm=types.ModuleType(\'x\')\ngetattr(loader, \'exec_module\')(m)\nm.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.11 cprofile', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport cProfile\nimport __main__\n__main__.f=f\ncProfile.run(\'import typing; typing.get_type_hints(f)\')\n'}, 'blocked'),
+        ('R4.11 cprofile_runctx', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport cProfile\ncProfile.runctx(\'import typing; typing.get_type_hints(f)\', {\'f\': f}, {\'f\': f})\n'}, 'blocked'),
+        ('R4.11 ctypes', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport ctypes, sys\nsys.modules[\'marker_holder\']=sys.modules[__name__] if __name__ in sys.modules else None\nimport __main__\n__main__.marker_f=f\nctypes.pythonapi.PyRun_SimpleString(b\'import typing, __main__\\ntyping.get_type_hints(__main__.marker_f)\')\n'}, 'blocked'),
+        ('R4.11 doctest_examples', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport doctest\ndoctest.run_docstring_examples(\'>>> import typing; typing.get_type_hints(f)\', {\'f\': f})\n'}, 'blocked'),
+        ('R4.11 doctest_runner', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport doctest\nt=doctest.DocTestParser().get_doctest(\'>>> import typing; typing.get_type_hints(f)\', {\'f\': f}, \'t\', None, 0)\ndoctest.DocTestRunner().run(t)\n'}, 'blocked'),
+        ('R4.11 doctest_testmod', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport doctest, types\nm=types.ModuleType(\'docmod\')\nm.__dict__.update(f=f)\nm.__doc__=\'>>> import typing; typing.get_type_hints(f)\'\ndoctest.testmod(m)\n'}, 'blocked'),
+        ('R4.11 getattr_exec_module', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport importlib.util as u, types\ns=u.spec_from_file_location(\'x\', \'typing.py\')\nm=types.ModuleType(\'x\')\nm.__spec__=s\ngetattr(s.loader, \'exec_module\')(m)\nm.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.11 getattr_load_module', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport importlib.util as u\nl=u.find_spec(\'typing\').loader\nm=getattr(l, \'load_module\')(\'typing\')\nm.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.11 itemgetter', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, operator\noperator.itemgetter(\'get_type_hints\')(typing.__dict__)(f)\n'}, 'blocked'),
+        ('R4.11 methodcaller', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\nimport operator\noperator.methodcaller(\'get\', \'_evaluate\')(type(fr).__dict__)(fr, {}, {}, recursive_guard=set())\n'}, 'blocked'),
+        ('R4.11 operator_call', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport operator, timeit\nimport builtins\noperator.call(timeit.timeit, \'import typing; typing.get_type_hints(f)\', globals={\'f\':f}, number=1)\n'}, 'blocked'),
+        ('R4.11 partial_bound', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, functools\nfunctools.partial(dict.get, typing.__dict__, \'get_type_hints\')()(f)\n'}, 'blocked'),
+        ('R4.11 partial_dict_get', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, functools\nfunctools.partial(dict.get, typing.__dict__)(\'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.11 profile_run', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport profile, io\nimport __main__\n__main__.f=f\nprofile.run(\'import typing; typing.get_type_hints(f)\')\n'}, 'blocked'),
+        ('R4.11 timeit', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport timeit\ntimeit.timeit(\'import typing; typing.get_type_hints(f)\', globals={\'f\': f}, number=1)\n'}, 'blocked'),
+        ('R4.11 timeit_timer', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport timeit\ntimeit.Timer(\'import typing; typing.get_type_hints(f)\', globals={\'f\': f}).timeit(number=1)\n'}, 'blocked'),
+        ('R4.11 trace', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport trace\ntrace.Trace(count=0, trace=0).runctx(\'import typing; typing.get_type_hints(f)\', {\'f\': f}, {\'f\': f})\n'}, 'blocked'),
+        ('R4.11 from import', {'python/run_vision.py': 'from timeit import timeit\n'}, 'blocked'),
+        ('R4.11 alias import', {'python/run_vision.py': 'import timeit as tm\n'}, 'blocked'),
+        ('R4.11 star import', {'python/run_vision.py': 'from timeit import *\n'}, 'blocked'),
+        ('R4.11 importlib constant', {'python/run_vision.py': "import importlib\nimportlib.import_module('timeit')\n"}, 'blocked'),
+        ('R4.11 dunder import constant', {'python/run_vision.py': "__import__('timeit')\n"}, 'blocked'),
+        ('R4.11 gvd import', {'python/run_vision.py': 'import gvd.other\n'}, 'blocked'),
+        ('R4.11 relative import', {'python/run_vision.py': 'from . import sibling\n'}, 'allowed'),
+        ('R4.11 python load', {'python/run_vision.py': "import ctypes\nctypes.CDLL('libpython3.so')\n"}, 'blocked'),
+        ('R4.11 python PyDLL', {'python/run_vision.py': "from ctypes import PyDLL\nPyDLL('python311.dll')\n"}, 'blocked'),
+        ('R4.11 ctypes python DLL alias', {'python/run_vision.py': 'import ctypes as ct\nct.CDLL(name=None)\n'}, 'allowed'),
+        ('R4.11 subprocess code', {'python/run_vision.py': "import subprocess, sys\nsubprocess.run([sys.executable, '-c', 'print(1)'])\n"}, 'blocked'),
+        ('R4.11 subprocess path', {'python/run_vision.py': "import subprocess, sys\nsubprocess.Popen([sys.executable, 'worker.py'])\n"}, 'blocked'),
+        ('R4.11 subprocess assigned command', {'python/run_vision.py': "import subprocess as sp, sys\ncmd = [sys.executable, 'worker.py']\nsp.run(cmd)\n"}, 'blocked'),
+        ('R4.11 os system', {'python/run_vision.py': "import os\nos.system('python -c pass')\n"}, 'blocked'),
+        ('R4.11 os exec', {'python/run_vision.py': "import os, sys\nos.execv(sys.executable, [sys.executable, 'worker.py'])\n"}, 'blocked'),
+        ('R4.11 os spawn', {'python/run_vision.py': "import os, sys\nos.spawnv(os.P_WAIT, sys.executable, [sys.executable, '-c', 'pass'])\n"}, 'blocked'),
+        ('R4.11 types function', {'python/run_vision.py': 'import types\ntypes.FunctionType\n'}, 'blocked'),
+        ('R4.11 types code', {'python/run_vision.py': 'from types import CodeType\n'}, 'blocked'),
+        ('R4.11 torch load', {'python/run_vision.py': "import torch\ntorch.load('model.pt')\n"}, 'blocked'),
+        ('R4.11 torch load false', {'python/run_vision.py': "import torch\ntorch.load('model.pt', weights_only=False)\n"}, 'blocked'),
+        ('R4.11 yaml load', {'python/run_vision.py': "import yaml\nyaml.load('a: 1', Loader=yaml.Loader)\n"}, 'blocked'),
+        ('R4.11 yaml unsafe', {'python/run_vision.py': "from yaml import unsafe_load\nunsafe_load('a: 1')\n"}, 'blocked'),
+        ('R4.11 yaml full', {'python/run_vision.py': "import yaml\nyaml.full_load('a: 1')\n"}, 'blocked'),
+        ('R4.11 numpy pickle', {'python/run_vision.py': "import numpy as np\nnp.load('a.npy', allow_pickle=True)\n"}, 'blocked'),
+        ('R4.11 getattr get_code', {'python/run_vision.py': "def run(loader):\n    return getattr(loader, 'get_' + 'code')('x')\n"}, 'blocked'),
+        ('R4.11 safe controls', {'python/run_vision.py': "import yaml, torch, numpy as np, sys, subprocess, json\nyaml.safe_load('a: 1')\nyaml.safe_load_all('a: 1')\ntorch.load('model.pt', weights_only=True)\nnp.load('a.npy', allow_pickle=False)\nsubprocess.Popen([sys.executable, '-m', 'worker'])\nimport importlib\nimportlib.import_module('json')\n"}, 'allowed'),
     ])
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:

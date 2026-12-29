@@ -697,10 +697,202 @@ R2_TESTS = (test_r2_repro_a_orphan_module, test_r2_repro_b_orphan_package, test_
             test_r2_ctrl_c_kills_process_groups, test_r2_posix_timeout_kills_tree, test_r2_windows_process_tree_mocked)
 
 
+
+# ---------------------------------------------------------------- R3
+SK_PRE = "import sys\nfrom pathlib import Path\nROOT = Path(__file__).resolve().parents[1]\nsys.path.insert(0, str(ROOT))\nsys.path.insert(0, str(ROOT/'scripts'))\n"
+
+
+def _r3_probe(label, probe_test, extra, required="test_sk_probe.py"):
+    with tempfile.TemporaryDirectory() as td:
+        tests = {
+            "test_sk_probe.py": SK_PRE + probe_test,
+            "test_sk_anchor.py": SK_PRE + "from python.leaf import VALUE\nassert VALUE == 1\n",
+            "test_sk_other.py": "print('other')\n",
+        }
+        files = {"python/leaf.py": "VALUE = 1\n", "python/other.py": "VALUE = 2\n"}
+        files.update(extra)
+        repo = make_repo(Path(td), tests, files)
+        (repo / ".gitignore").write_text("__pycache__/\n")
+        git(repo, "init", "-q")
+        commit_all(repo)
+        (repo / "python/leaf.py").write_text("VALUE = 9\n")
+        line, names = _cli_select(repo)
+        ok = "fallback to full suite" in line or required in names
+        check(f"R3 {label}: affected test selected or full fallback", ok, f"{line!r} selected={sorted(names)}")
+
+
+def test_r3_p2_constructed_source_path():
+    _r3_probe("P2 constructed source path",
+              "p = ROOT/'python'/('le'+'af'+'.py')\nassert p.read_text().strip() == 'VALUE = 1'\n", {})
+
+
+def test_r3_p3_python_helper_scanner():
+    _r3_probe("P3 scanner in python helper",
+              "from python import scanner\nassert all('VALUE = 1' in s for s in scanner.contents())\n",
+              {"python/scanner.py": "from pathlib import Path\ndef contents():\n    return [p.read_text() for p in (Path(__file__).parent).glob('l*.py')]\n"})
+
+
+def test_r3_p4_python_helper_dynamic_import():
+    _r3_probe("P4 dynamic import in python helper",
+              "from python import loader\nassert loader.load().VALUE == 1\n",
+              {"python/loader.py": "import importlib\ndef load():\n    return importlib.import_module('python.'+'le'+'af')\n"})
+
+
+def test_r3_p16_scripts_helper_dynamic_import():
+    _r3_probe("P16 dynamic import in scripts helper",
+              "import sk_shared\nassert sk_shared.load().VALUE == 1\n",
+              {"scripts/sk_shared.py": "import importlib\ndef load():\n    return importlib.import_module('python.'+'le'+'af')\n"})
+
+
+def test_r3_m02_only_importer_untested():
+    with tempfile.TemporaryDirectory() as td:
+        repo = make_repo(Path(td), {"test_anchor.py": "pass\n"},
+                         {"python/island.py": "X = 1\n", "python/dead.py": "import python.island\n"})
+        git(repo, "init", "-q")
+        commit_all(repo)
+        (repo / "python/island.py").write_text("X = 2\n")
+        sel = par.select_changed(repo, "HEAD")
+        check("R3 M02 module whose only importer is untested falls back", sel.fallback, sel.reason)
+
+
+def test_r3_m31_startup_file_imported_by_test():
+    for name in ("sitecustomize.py", "usercustomize.py"):
+        with tempfile.TemporaryDirectory() as td:
+            mod = name[:-3]
+            repo = make_repo(Path(td), {"test_a.py": f"import {mod}\n", "test_b.py": "pass\n"},
+                             {"python/anchor.py": "X = 1\n"})
+            git(repo, "init", "-q")
+            commit_all(repo)
+            (repo / name).write_text("X = 1\n")
+            line, names = _cli_select(repo)
+            check(f"R3 M31 {name} imported by one test falls back",
+                  "fallback to full suite" in line and "test_b.py" in names, f"{line!r} {sorted(names)}")
+
+
+def _r3_tree_case(label, spawn):
+    import time, signal
+    if os.name != "posix":
+        print(f"SKIP {label} on this platform", flush=True)
+        return
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        mark = d / "pid"
+        script = d / "tree.py"
+        script.write_text("import subprocess, sys, time\n" + spawn + f"\nopen({str(mark)!r}, 'w').write(str(pid))\ntime.sleep(30)\n")
+        proc = subprocess.Popen([PY, str(script)], **par._spawn_options())
+        pid = None
+        try:
+            end = time.time() + 20
+            while not mark.exists() and time.time() < end and proc.poll() is None:
+                time.sleep(0.05)
+            pid = int(mark.read_text()) if mark.exists() else None
+            par._kill_tree(proc)
+            proc.wait(timeout=10)
+            check(label, pid is not None and _wait_dead([pid]), f"pid={pid}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            if pid and _alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_r3_m22_orphaned_grandchild_same_group():
+    _r3_tree_case("R3 M22 orphaned grandchild in original process group killed",
+                  "p = subprocess.Popen([sys.executable, '-c', 'import subprocess,sys; p=subprocess.Popen([sys.executable,\"-c\",\"import time;time.sleep(30)\"]); print(p.pid,flush=True)'], stdout=subprocess.PIPE, text=True)\npid = int(p.stdout.readline())\np.wait()")
+
+
+def test_r3_m23_descendant_own_session():
+    _r3_tree_case("R3 M23 descendant in its own session killed",
+                  "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\npid = p.pid")
+
+
+def test_r3_m28_sigterm():
+    import signal, time
+    if os.name != "posix":
+        print("SKIP R3 SIGTERM test on this platform", flush=True)
+        return
+    with tempfile.TemporaryDirectory() as td:
+        tests = {f"test_sleep{i}.py": TREE_TEST for i in range(2)}
+        repo = make_repo(Path(td), tests)
+        marks = Path(td) / "marks"
+        marks.mkdir()
+        driver = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(repo / 'scripts')!r})\n"
+            "import run_offline_parallel as p\n"
+            "p.worker_count = lambda *a, **k: (2, 'test')\n"
+            "p.main(['--parallel', '--max-workers', '2'])\n"
+        )
+        env = dict(os.environ, MARK_DIR=str(marks))
+        env.pop("PYTHONPATH", None)
+        runner = subprocess.Popen([PY, "-c", driver], cwd=str(repo), env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            end = time.time() + 30
+            while time.time() < end and len(_read_pids(marks)) < 2 and runner.poll() is None:
+                time.sleep(0.1)
+            rows = _read_pids(marks)
+            check("R3 M28 SIGTERM: children started", len(rows) == 2, str(rows))
+            runner.send_signal(signal.SIGTERM)
+            try:
+                rc = runner.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                rc = None
+            check("R3 M28 SIGTERM: runner exits 143", rc == 143, f"rc={rc}")
+            pids = [p for r in _read_pids(marks) for p in r[:2]]
+            check("R3 M28 SIGTERM: children and grandchildren killed", bool(pids) and _wait_dead(pids),
+                  str([p for p in pids if _alive(p)]))
+        finally:
+            _cleanup(marks, runner)
+            if runner.stdout:
+                runner.stdout.close()
+
+
+def test_r3_m33_windows_taskkill_fallback():
+    from unittest import mock
+
+    class FakeOS:
+        def __getattr__(self, name):
+            return "nt" if name == "name" else getattr(os, name)
+
+    for label, behavior in (("fails", "fail"), ("raises", "raise")):
+        calls = []
+
+        class P:
+            pid = 123
+
+            def kill(self):
+                calls.append("direct-kill")
+
+        def fake_run(*a, **k):
+            if behavior == "raise":
+                raise OSError("taskkill missing")
+            return subprocess.CompletedProcess(a, 1)
+
+        with mock.patch.object(par, "os", FakeOS()), mock.patch.object(par.subprocess, "run", fake_run):
+            par._kill_tree(P())
+        check(f"R3 M33 Windows taskkill {label}: direct-kill fallback", calls == ["direct-kill"], str(calls))
+
+
+def test_r3_help_text_accurate():
+    b = subprocess.run([PY, str(RUNNER), "--help"], capture_output=True, timeout=60)
+    text = " ".join(b.stdout.decode(errors="replace").split())
+    check("R3 help does not claim fallback whenever unsure", "whenever unsure" not in text, text)
+    check("R3 help names best-effort limits", "best-effort" in text, text)
+
+
+R3_TESTS = (test_r3_p2_constructed_source_path, test_r3_p3_python_helper_scanner,
+            test_r3_p4_python_helper_dynamic_import, test_r3_p16_scripts_helper_dynamic_import,
+            test_r3_m02_only_importer_untested, test_r3_m31_startup_file_imported_by_test,
+            test_r3_m22_orphaned_grandchild_same_group, test_r3_m23_descendant_own_session,
+            test_r3_m28_sigterm, test_r3_m33_windows_taskkill_fallback, test_r3_help_text_accurate)
+
+
 def main() -> int:
     for fn in (test_worker_cap_ram, test_heavy_detection, test_serial_default_identical, test_serial_runner_untouched,
                test_parallel_same_results_and_order, test_parallel_heavy_exclusive, test_changed_selection_shrinks,
-               test_changed_fallbacks, test_changed_cli_logs_and_runs, test_always_run_real_repo) + R2_TESTS:
+               test_changed_fallbacks, test_changed_cli_logs_and_runs, test_always_run_real_repo) + R2_TESTS + R3_TESTS:
         try:
             fn()
         except Exception as exc:

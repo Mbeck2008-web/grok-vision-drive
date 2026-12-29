@@ -6,9 +6,17 @@ the serial CI path stays byte-identical. Opt-in modes:
 
   --parallel            run tests concurrently, bounded by CPU and free RAM
   --changed-since REF   run only tests whose static import graph reaches a file
-                        changed since REF (plus the always-run safety/hook set
-                        and every test whose own dependencies are unsure);
-                        falls back to the FULL suite whenever unsure
+                        changed since REF, plus the always-run safety/hook set
+                        and tests that scan files, read files by a computed path,
+                        or load modules dynamically (directly or through a helper).
+                        Falls back to the FULL suite for non-.py, deleted, package
+                        __init__, startup, runner, conftest and hook changes, for
+                        changed files that use dynamic imports or subprocesses,
+                        and for changed .py files no test reaches. The selection
+                        is best-effort: a test that reaches changed code only
+                        through a path or module name built at run time in a way
+                        this analysis does not see can be missed. The full serial
+                        suite stays the merge gate.
   --max-workers N       upper bound on workers (RAM cap still applies)
   --ram-budget-mb M     per-test RAM budget for the RAM cap (default 1536)
 
@@ -420,6 +428,29 @@ class FileInfo:
     deps: set[str]
     unsure: bool
     scans: bool = False
+    reads: bool = False
+
+
+READ_ATTRS = {"read_text", "read_bytes", "open"}
+
+
+def _reads_computed_path(tree: ast.AST) -> bool:
+    """True when the file reads a file whose path is not a plain literal."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Name) and f.id == "open":
+            arg = node.args[0] if node.args else None
+        elif isinstance(f, ast.Attribute) and f.attr in READ_ATTRS:
+            arg = f.value if f.attr != "open" or not node.args else node.args[0]
+            if f.attr == "open" and isinstance(f.value, ast.Name) and f.value.id in ("os", "io", "gzip", "codecs"):
+                arg = node.args[0] if node.args else None
+        else:
+            continue
+        if arg is None or not (isinstance(arg, ast.Constant) and isinstance(arg.value, (str, bytes))):
+            return True
+    return False
 
 
 def _scans_repo(tree: ast.AST) -> bool:
@@ -531,11 +562,11 @@ def _analyze(repo: Path, rel: str, idx: dict[str, str]) -> FileInfo:
     )
     if src_has_sub:
         unsure = True
-    return FileInfo(deps, unsure, _scans_repo(tree))
+    return FileInfo(deps, unsure, _scans_repo(tree), _reads_computed_path(tree))
 
 
 def _closure_unsure(rel: str, info) -> bool:
-    """Keep a test when it, or a helper script/test module it loads, scans files."""
+    """Keep a test when it or anything it imports scans files, reads a computed path, or loads code dynamically."""
     seen: set[str] = set()
     stack = [rel]
     while stack:
@@ -544,11 +575,13 @@ def _closure_unsure(rel: str, info) -> bool:
             continue
         seen.add(cur)
         fi = info(cur)
-        if fi.scans:
+        if fi.scans or fi.reads:
             # gvd_test_env only walks each test's isolated torch hub; any change to it runs the full suite.
             if cur == rel or cur != "scripts/gvd_test_env.py":
                 return True
-        stack.extend(d for d in fi.deps if not d.startswith("python/"))
+        if cur != rel and fi.unsure:
+            return True
+        stack.extend(fi.deps)
     return False
 
 
@@ -690,7 +723,7 @@ def _main_optin(args: argparse.Namespace) -> None:
         if sel.fallback:
             print(f"{TAG} changed-since {args.changed_since}: fallback to full suite: {sel.reason}", flush=True)
         else:
-            print(f"{TAG} changed-since {args.changed_since}: selected {len(sel.tests)} of {len(py_tests) + len(lua_tests)} tests ({sel.reason})", flush=True)
+            print(f"{TAG} changed-since {args.changed_since}: selected {len(sel.tests)} of {len(py_tests) + len(lua_tests)} tests ({sel.reason}); best-effort selection, full serial suite is the merge gate", flush=True)
         keep = set(sel.tests)
         py_tests = [p for p in py_tests if p.name in keep]
         lua_tests = [p for p in lua_tests if p.name in keep]

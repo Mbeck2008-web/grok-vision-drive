@@ -544,7 +544,7 @@ class OccMemory:
         self.__init__(self.grid, tau_s=self.tau_s, min_prob=self.min_prob, cap=self.cap)
 
     def step(self, keys, cls, prob, obs, *, ok: bool, fwd: float, dyaw: float, dt: float | None,
-             cams: Sequence[PinholeCam], occl: np.ndarray):
+             cams: Sequence[PinholeCam], occl: np.ndarray, hold: bool = False):
         """-> merged (keys, cls, prob, observed), sorted by key."""
         from python.perception.occ_ego import _warp
         from python.perception.occ_outputs import VEHICLE
@@ -552,8 +552,12 @@ class OccMemory:
         g = self.grid
         keys = np.asarray(keys, np.int64); cls = np.asarray(cls, np.uint8); prob = np.asarray(prob, np.float32)
         obs = np.asarray(obs, bool)
+        saved = (self.keys, self.cls, self.prob, self.seen) if hold else None
+        if hold:
+            # Show the retained memory on a skipped tick without changing the stored anchor.
+            ok = True
         mk = np.zeros(0, np.int64); mc = np.zeros(0, np.uint8); mp = np.zeros(0, np.float32); ms = np.zeros(0, bool)
-        if self.keys.size and ok and dt is not None and dt > 0:
+        if self.keys.size and ok and dt is not None and (dt > 0 or hold):
             c = g.centers_of_keys(self.keys)
             xy = _warp(c[:, :2], float(fwd), float(dyaw))
             nk = g.keys_of(np.concatenate([xy, c[:, 2:3]], 1))
@@ -583,6 +587,8 @@ class OccMemory:
             self.keys, self.cls, self.prob, self.seen = K[st][top], C[st][top], P[st][top], S[st][top]
         else:  # VO lost: no blind carry
             self.reset()
+        if saved is not None:
+            self.keys, self.cls, self.prob, self.seen = saved
         return K, C, P, O
 
 
@@ -661,13 +667,14 @@ class OccRuntime:
         dt = None if self._prev_t is None else (0.1 if switched else clock_t - self._prev_t)
         from python.perception.occ_ego import MIN_EGO_DT
 
-        if dt is not None and not (math.isfinite(dt) and dt >= MIN_EGO_DT):
+        skipped = dt is not None and not (math.isfinite(dt) and dt >= MIN_EGO_DT)
+        if skipped:
             dt = 0.0
         self._next_clock_src = clock_src
         if self.memory is not None:
             keys, cls, prob, obs = self.memory.step(raw.keys, raw.cls, raw.prob, obs, ok=bool(est.ok),
                                                     fwd=est.speed_mps * (dt or 0.0), dyaw=est.yaw_rate * (dt or 0.0),
-                                                    dt=dt, cams=live, occl=occl)
+                                                    dt=dt, cams=live, occl=occl, **({"hold": True} if skipped else {}))
         else:
             keys, cls, prob = np.asarray(raw.keys), np.asarray(raw.cls), np.asarray(raw.prob)
         pred = OccPrediction(keys, prob, cls, raw.n_coarse, raw.n_fine, raw.stage_queries)
@@ -725,12 +732,15 @@ class OccRuntime:
         dt = None if self._prev_t is None else float(t) - self._prev_t
         if self._prev_t is not None and self._prev_clock_src != self._next_clock_src:
             dt = 0.1
+        skipped = False
         if dt is not None:
             from python.perception.occ_ego import MIN_EGO_DT
 
-            dt = _r(dt, 6) if math.isfinite(dt) and dt >= MIN_EGO_DT else 0.0
-        self._prev_t = float(t)
-        self._prev_clock_src = self._next_clock_src
+            skipped = not (math.isfinite(dt) and dt >= MIN_EGO_DT)
+            dt = 0.0 if skipped else _r(dt, 6)
+        if not skipped:
+            self._prev_t = float(t)
+            self._prev_clock_src = self._next_clock_src
         msg = {
             "v": OCC_OUT_VERSION, "type": "occ_out", "seq": self.seq, "t": _r(t, 6),
             "grid": {"voxel_m": float(g.voxel_m), "origin": [float(g.x_min), float(g.y_min), float(g.z_min)],

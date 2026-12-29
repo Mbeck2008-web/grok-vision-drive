@@ -215,18 +215,14 @@ class OccTracker:
 
         clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
         short = False
-        switched_reset = False
         if self._t is not None:
             switched = self._clock_src is not None and self._clock_src != clock_src
             from python.perception.occ_ego import MIN_EGO_DT
 
             dt = 0.1 if switched else clock_t - self._t
             if not (math.isfinite(dt) and dt >= MIN_EGO_DT):
-                short = math.isfinite(dt) and dt >= 0.0
-                if not short:
-                    # Clock reset/rollover: move history to the new timeline without compensating.
-                    switched_reset = True
-                dt = 0.0
+                # Ignore this tick: retain tracks, time and clock of the last accepted frame.
+                return self.report()
             if dt > 1e6:
                 for tr in self.tracks:
                     tr.hist = [(clock_t, tr.hist[-1][1], tr.hist[-1][2])]
@@ -243,15 +239,6 @@ class OccTracker:
                         if math.isfinite(age) and math.isfinite(stamp) and 0.0 <= age and abs(stamp - clock_t) <= 1e6:
                             moved.append((stamp, hx, hy))
                     tr.hist = moved if moved else [(clock_t - 0.1, tr.hist[-1][1], tr.hist[-1][2])]
-            elif switched_reset:
-                for tr in self.tracks:
-                    moved = []
-                    for ht, hx, hy in tr.hist:
-                        age = self._t - ht
-                        stamp = clock_t - age
-                        if math.isfinite(age) and math.isfinite(stamp) and 0.0 <= age and abs(stamp - clock_t) <= 1e6:
-                            moved.append((stamp, hx, hy))
-                    tr.hist = moved if moved else [(clock_t, tr.hist[-1][1], tr.hist[-1][2])]
         self._t = clock_t
         self._clock_src = clock_src
         free = list(range(len(objs)))

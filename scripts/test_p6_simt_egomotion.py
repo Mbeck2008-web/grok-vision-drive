@@ -732,13 +732,17 @@ def test_sim_t_edge_cases_and_survivor_coverage() -> None:
     assert est_inf.ok and abs(est_inf.speed_mps - 12.0) < 2.0, f"M09 failed: {est_inf}"
 
     # M10: duplicate sim_t (and decreasing sim_t) must not raise ZeroDivisionError; returns ok=False then recovers
+    # Skipped frames retain the last accepted anchor (R4.1).
     ego_dup = EgoMotion(grid=G)
     ego_dup.update(k0, c0, 100.0, sim_t=10.0)
     est_dup = ego_dup.update(k1, c1, 100.1, sim_t=10.0)
     assert est_dup.ok is False
     est_dec = ego_dup.update(k1, c1, 100.2, sim_t=9.5)
     assert est_dec.ok is False
-    est_rec = ego_dup.update(k2, c2, 100.3, sim_t=9.6)
+    est_still_back = ego_dup.update(k2, c2, 100.3, sim_t=9.6)
+    assert est_still_back.ok is False
+    assert ego_dup._prev is not None and ego_dup._prev[2] == 10.0
+    est_rec = ego_dup.update(k2, c2, 100.4, sim_t=10.2)
     assert est_rec.ok is True and abs(est_rec.speed_mps - 12.0) < 2.0
 
     # M11 + M16 + M18: runtime_frame & occ_outputs forward sim_t and tr.hist stores clock_t
@@ -1500,13 +1504,17 @@ def test_ego_motion_breaker_i2_i6_clock_fuzz() -> None:
                     "ego": (est.speed_mps, est.yaw_rate, est.ok),
                     "occ": frame["objects"],
                 }
-                assert ego._prev is not None and ego._prev[2] == clock and ego._prev_clock_src == src
+                accepted = previous is None
                 if previous is not None:
                     switched = previous[1] != src
                     delta = 0.1 if switched else clock - previous[0]
                     usable = math.isfinite(delta) and delta >= MIN_EGO_DT
+                    accepted = usable
                     if not usable:
                         assert est.ok is False, ("sub-floor or invalid dt produced ego motion", i, seq[i], est)
+                anchor = (clock, src) if accepted else previous
+                assert anchor is not None
+                assert ego._prev is not None and ego._prev[2] == anchor[0] and ego._prev_clock_src == anchor[1]
                 if rt is not None:
                     msg = rt.step(imgs, wall_now, sim_t=sim)
                     d = msg["ego"]["dt_s"]
@@ -1523,7 +1531,7 @@ def test_ego_motion_breaker_i2_i6_clock_fuzz() -> None:
                         finite(tr.hist, "history")
                 finite(row, "frame %d" % i)
                 out.append(row)
-                previous = (clock, src)
+                previous = anchor
         return out
 
     base = 1800000100.0
@@ -1638,16 +1646,18 @@ def test_ego_motion_output_limits_and_occupancy_clock_resets() -> None:
         trk.update([obj(19.5)], 1800000000.1, sim_t=10.25)
         return trk
 
-    # Forward time shorter than 1 ms refreshes the position and adds no velocity-history sample.
+    # Forward time shorter than 1 ms retains the last accepted tracker state.
     for short_t in (10.25, 10.2505):
         trk = make()
         trk.update([obj(19.4)], 1800000000.2, ego_speed_mps=5.0, sim_t=short_t)
-        assert trk.tracks[0].hist == [(10.0, 0.0, 20.0), (10.25, 0.0, 19.4)], trk.tracks[0].hist
+        assert trk.tracks[0].hist == [(10.0, 0.0, 20.0), (10.25, 0.0, 19.5)], trk.tracks[0].hist
+        assert trk._t == 10.25
 
-    # Backwards clock: preserve positions and relative history ages on the new timeline.
+    # Backwards clock: retain positions and time of the last accepted frame.
     trk = make()
     trk.update([obj(19.2)], 1800000000.2, ego_speed_mps=5.0, sim_t=2.0)
-    assert trk.tracks[0].hist == [(1.75, 0.0, 20.0), (2.0, 0.0, 19.5), (2.0, 0.0, 19.2)], trk.tracks[0].hist
+    assert trk.tracks[0].hist == [(10.0, 0.0, 20.0), (10.25, 0.0, 19.5)], trk.tracks[0].hist
+    assert trk._t == 10.25
 
     # Unrepresentable forward gap discards old history and does not compensate.
     trk = make()

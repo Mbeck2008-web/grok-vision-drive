@@ -254,13 +254,21 @@ class EgoMotion:
 
         clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
         obs_a = None if obs is None else np.asarray(obs, dtype=bool)
-        prev, self._prev = self._prev, (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
-        prev_src, self._prev_clock_src = self._prev_clock_src, clock_src
+        prev = self._prev
+        prev_src = self._prev_clock_src
         switched = prev is not None and prev_src is not None and prev_src != clock_src
         dt = 0.1 if switched else (0.0 if prev is None else clock_t - prev[2])
-        if prev is None or not (math.isfinite(dt) and dt >= MIN_EGO_DT):
+        if prev is None:
+            self._prev = (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
+            self._prev_clock_src = clock_src
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
+        if not (math.isfinite(dt) and dt >= MIN_EGO_DT):
+            # Keep the last accepted frame and clock as the next reference.
+            self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
+            return self._last
+        self._prev = (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
+        self._prev_clock_src = clock_src
         fwd, dyaw, score = occ_odometry(prev[0], prev[1], keys, cls, grid=self.grid,
                                         prev_obs=prev[3], cur_obs=obs_a, cams=cams, occl=occl)
         if score < VO_MIN_SCORE:

@@ -1425,6 +1425,9 @@ def check_rework_survivors(tmp: Path) -> None:
     # F0_455: one-knot isotonic map is constant; a two-knot map interpolates.
     one = eh.IsotonicMap(x=np.array([0.4]), y=np.array([0.8]))
     assert np.array_equal(one(np.array([0.0, 0.4, 1.0])), np.array([0.8, 0.8, 0.8]))
+    # A directly constructed one-knot map returns its knot value exactly.
+    raw_one = eh.IsotonicMap(x=np.array([0.4]), y=np.array([1.5]))
+    assert np.array_equal(raw_one(np.array([0.1, np.nan])), np.array([1.5, 1.5]))
     two = eh.IsotonicMap(x=np.array([0.2, 0.6]), y=np.array([0.1, 0.9]))
     assert np.allclose(two(np.array([0.4])), [0.5])
 

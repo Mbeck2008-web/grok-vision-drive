@@ -562,6 +562,7 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
         tree = ast.parse(data)
     except (SyntaxError, ValueError):
         return []  # The raw added-line scanner still checks files that cannot be parsed.
+    _H7_SHADOWABLE = ("exec", "eval", "compile", "__import__", "getattr")
     U = _H7_UNKNOWN
     nodes = list(ast.walk(tree))
     bindings: dict[str, list] = {}
@@ -816,6 +817,9 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                 isinstance(value, ast.Call) and symbols(value)
             ):
                 new = set(aliases.get(name, set())) | symbols(value)
+                if name in _H7_SHADOWABLE:
+                    # A rebinding only hides the builtin where that binding is in effect; shadowed() decides.
+                    new.add(name)
                 if new != aliases.get(name, set()):
                     aliases[name] = new
                     changed = True
@@ -940,14 +944,88 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             return "declared", []
         return (True if bound else None), values
 
+    def harmless(found):
+        """True if every binding is a known non-loader, False if bound otherwise, None if not bound."""
+        if found is None:
+            return None
+        bound, values = found
+        if bound == "declared":
+            return False
+        if not bound:
+            return None
+        for value in values:
+            if value is None:
+                return False
+            ss = canonical(value)
+            if any(x in _H7_SHADOWABLE or x.endswith((".import_module", ".__import__")) for x in ss):
+                return False
+        return True
+
+    def direct_bindings(statements, name):
+        bound = False
+        values = []
+        stack = list(statements)
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if n.name == name:
+                    bound = True
+                    values.append(None)
+                stack.extend(n.decorator_list)
+                if isinstance(n, ast.ClassDef):
+                    stack.extend(n.bases)
+                    stack.extend(k.value for k in n.keywords)
+                else:
+                    stack.extend(n.args.defaults)
+                    stack.extend(d for d in n.args.kw_defaults if d is not None)
+                    # Annotations of nested defs are evaluated here, but their bodies are not this scope.
+                    for a in n.args.posonlyargs + n.args.args + n.args.kwonlyargs + [x for x in (n.args.vararg, n.args.kwarg) if x]:
+                        if a.annotation is not None:
+                            stack.append(a.annotation)
+                    if n.returns is not None:
+                        stack.append(n.returns)
+                continue
+            if isinstance(n, ast.Lambda):
+                stack.extend(n.args.defaults)
+                stack.extend(d for d in n.args.kw_defaults if d is not None)
+                continue
+            if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)):
+                bound = True
+                parent = parents_all.get(id(n))
+                if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and parent.value is not None:
+                    values.append(parent.value)
+                elif isinstance(parent, ast.AugAssign):
+                    values.append(parent.value)
+                else:
+                    values.append(None)
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                for al in n.names:
+                    if (al.asname or al.name.split(".")[0]) == name:
+                        bound = True
+                        values.append(None)
+            elif isinstance(n, ast.ExceptHandler) and n.name == name:
+                bound = True
+                values.append(None)
+            stack.extend(ast.iter_child_nodes(n))
+        return (True if bound else None), values
+
+    def class_bindings(cls, name):
+        return direct_bindings(cls.body, name)
+
+    def module_bindings(name):
+        return direct_bindings(tree.body, name)
+
     def shadowed(name, node):
         child = node
+        skip_class = False
         cur = parents_all.get(id(node))
         while cur is not None:
             if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 body = cur.body if isinstance(cur.body, list) else [cur.body]
                 # Defaults, decorators, and annotations are evaluated outside the function.
                 if any(child is stmt for stmt in body):
+                    # Class bodies enclosing this function are not visible from inside it.
+                    skip_class = True
                     bound, values = scope_bindings(cur, name)
                     if bound == "declared":
                         nonlocals = [n for n in ast.walk(cur) if isinstance(n, ast.Nonlocal) and name in n.names]
@@ -968,9 +1046,14 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                         # Comprehension variables are not exempt unless every value is a literal.
                         return isinstance(gen.iter, (ast.List, ast.Tuple, ast.Set)) and all(
                             isinstance(x, ast.Constant) for x in gen.iter.elts)
+            elif isinstance(cur, ast.ClassDef) and not skip_class:
+                if any(child is stmt for stmt in cur.body):
+                    verdict = harmless(class_bindings(cur, name))
+                    if verdict is not None:
+                        return verdict
             child = cur
             cur = parents_all.get(id(cur))
-        return False
+        return harmless(module_bindings(name)) is True
 
     def loader(n):
         if isinstance(n, ast.Name) and n.id in ("exec", "eval", "compile") and shadowed(n.id, n):
@@ -1307,7 +1390,45 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             if isinstance(n, ast.Call) and symbols(n) and isinstance(p, ast.Call) and p.func is n:
                 continue
             add("indirect loader module reference", n, ast.unparse(n))
+
+    # String annotations are code when typing.get_type_hints or inspect.get_annotations(eval_str=True)
+    # evaluates them, in the module's global namespace.
+    if depth < 8:
+        for n in nodes:
+            annotations = []
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                annotations = [a.annotation for a in n.args.posonlyargs + n.args.args + n.args.kwonlyargs
+                               + [x for x in (n.args.vararg, n.args.kwarg) if x is not None]]
+                annotations.append(n.returns)
+            elif isinstance(n, ast.AnnAssign):
+                annotations = [n.annotation]
+            for annotation in annotations:
+                if not (isinstance(annotation, ast.Constant) and isinstance(annotation.value, str)):
+                    continue
+                try:
+                    parsed = ast.parse(annotation.value, mode="eval")
+                except (SyntaxError, ValueError, RecursionError):
+                    continue
+                try:
+                    inner = _h7_ast_findings(annotation.value.encode("utf-8"), guarded, depth + 1)
+                except (UnicodeError, RecursionError):
+                    inner = [("unreadable annotation", "", 0)] if guarded else []
+                for ik, iv, _ in inner:
+                    # A bare loader reference in an annotation is a type hint, as for unquoted annotations.
+                    if ik.startswith("indirect loader"):
+                        continue
+                    findings.append(("annotation " + ik, iv, getattr(annotation, "lineno", 0)))
+                del parsed
     return findings
+
+
+def _h7_constant_product(sets):
+    out = [()]
+    for values in sets:
+        out = [prev + (v,) for prev in out for v in sorted(values)]
+        if len(out) > 100:
+            return []
+    return out
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1365,6 +1486,37 @@ def _h7_imports(data: bytes, path: str, depth: int = 0) -> tuple:
             return result
         if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
             return {x + y for x in constants(n.left, seen) for y in constants(n.right, seen)}
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod):
+            result = set()
+            for left in constants(n.left, seen):
+                rights = constants(n.right, seen)
+                if isinstance(n.right, (ast.Tuple, ast.List)):
+                    items = [constants(x, seen) for x in n.right.elts]
+                    rights = {tuple(t) for t in _h7_constant_product(items)}
+                for right in rights:
+                    try:
+                        value = left % right
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                    if isinstance(value, str):
+                        result.add(value)
+            return result
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and not n.keywords:
+            method = n.func.attr
+            if method == "join" and len(n.args) == 1 and isinstance(n.args[0], (ast.List, ast.Tuple)):
+                items = [constants(x, seen) for x in n.args[0].elts]
+                return {sep.join(parts) for sep in constants(n.func.value, seen)
+                        for parts in _h7_constant_product(items)}
+            if method == "format" and all(not isinstance(a, ast.Starred) for a in n.args):
+                items = [constants(a, seen) for a in n.args]
+                result = set()
+                for template in constants(n.func.value, seen):
+                    for args in _h7_constant_product(items):
+                        try:
+                            result.add(template.format(*args))
+                        except (IndexError, KeyError, ValueError, TypeError, AttributeError):
+                            continue
+                return result
         if isinstance(n, ast.JoinedStr):
             result = {""}
             for part in n.values:
@@ -4528,8 +4680,130 @@ def h24_shadowing_symlinks_and_copy_regressions():
         check("H24 mutant " + label, good, "" if good else ascii(got))
 
 
+def h25_evaluation_scope_shadowing_and_helpers():
+    """R4.2: shadowing judged in the scope where each node is evaluated, string annotations, helper constants, S23."""
+    from unittest import mock
+
+    load = "\"__import__('gvd.' + 'rv_' + 'diffuse.hook')\""
+    e = "eval(" + load + ")"
+    ann = repr("eval(" + load + ")")
+    helper = "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"
+    cases = [
+        # Breaker R4.1 minimal annotation repros.
+        ("annotation argument shadowed in body", {"python/run_vision.py": "def f(x: " + e + "):\n    eval = len\n"}, "blocked"),
+        ("annotation return shadowed in body", {"python/run_vision.py": "def f() -> " + e + ":\n    eval = len\n"}, "blocked"),
+        ("annotation kwonly shadowed in body", {"python/run_vision.py": "def f(*, x: " + e + "):\n    eval = len\n"}, "blocked"),
+        ("annotation argument control", {"python/run_vision.py": "def f(x: " + e + "):\n    pass\n"}, "blocked"),
+        ("vararg annotation shadowed in body", {"python/run_vision.py": "def f(*a: " + e + "):\n    eval = len\n"}, "blocked"),
+        ("kwarg annotation shadowed in body", {"python/run_vision.py": "def f(**k: " + e + "):\n    eval = len\n"}, "blocked"),
+        ("positional default shadowed in body", {"python/run_vision.py": "def f(x=" + e + "):\n    eval = len\n"}, "blocked"),
+        ("kwonly default shadowed in body", {"python/run_vision.py": "def f(*, x=" + e + "):\n    eval = len\n"}, "blocked"),
+        ("decorator shadowed in body", {"python/run_vision.py": "@" + e + "\ndef f():\n    eval = len\n"}, "blocked"),
+        ("lambda default shadowed by walrus", {"python/run_vision.py": "g = lambda x=" + e + ": (eval := len)\n"}, "blocked"),
+        ("lambda kwonly default shadowed in body", {"python/run_vision.py": "g = lambda *, x=" + e + ": (eval := len)\n"}, "blocked"),
+        ("class base shadowed in class body", {"python/run_vision.py": "class C(" + e + "):\n    eval = len\n"}, "blocked"),
+        ("class keyword shadowed in class body", {"python/run_vision.py": "class C(metaclass=" + e + "):\n    eval = len\n"}, "blocked"),
+        ("class decorator shadowed in class body", {"python/run_vision.py": "@" + e + "\nclass C:\n    eval = len\n"}, "blocked"),
+        # Nested defs, both ways round.
+        ("nested inner annotation shadowed in inner body", {"python/run_vision.py": "def o():\n    def i(x: " + e + "):\n        eval = len\n    i()\no()\n"}, "blocked"),
+        ("nested inner default shadowed in inner body", {"python/run_vision.py": "def o():\n    def i(x=" + e + "):\n        eval = len\n    i()\no()\n"}, "blocked"),
+        ("nested inner decorator shadowed in inner body", {"python/run_vision.py": "def o():\n    @" + e + "\n    def i():\n        eval = len\no()\n"}, "blocked"),
+        ("nested inner annotation with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i(x: " + e + "):\n        pass\no()\n"}, "allowed"),
+        ("nested inner default with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i(x=" + e + "):\n        pass\no()\n"}, "allowed"),
+        ("nested inner body with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i():\n        " + e + "\n    i()\no()\n"}, "allowed"),
+        ("nested inner body shadowed in inner body", {"python/run_vision.py": "def o():\n    def i():\n        eval = len\n        " + e + "\n    i()\no()\n"}, "allowed"),
+        # Walrus and f-strings inside evaluated-outside expressions.
+        ("f-string in annotation shadowed in body", {"python/run_vision.py": "def f(x: f\"{" + e + "}\"):\n    eval = len\n"}, "blocked"),
+        ("walrus shadow in body of annotated function", {"python/run_vision.py": "def f(x: " + e + "):\n    (eval := len)\n"}, "blocked"),
+        ("f-string in default shadowed in body", {"python/run_vision.py": "def f(x=f\"{" + e + "}\"):\n    eval = len\n"}, "blocked"),
+        # Class-body and module-level variable annotations are evaluated there.
+        ("class body annotation", {"python/run_vision.py": "class C:\n    x: " + e + "\n"}, "blocked"),
+        ("class body annotated assignment", {"python/run_vision.py": "class C:\n    x: " + e + " = 1\n"}, "blocked"),
+        ("module annotated assignment", {"python/run_vision.py": "x: " + e + " = 1\n"}, "blocked"),
+        ("class body annotation with module shadow", {"python/run_vision.py": "eval = len\nclass C:\n    x: " + e + "\n"}, "allowed"),
+        ("method body does not see class shadow", {"python/run_vision.py": "class C:\n    eval = len\n    def m(self):\n        " + e + "\nC().m()\n"}, "blocked"),
+        ("method annotation sees class shadow", {"python/run_vision.py": "class C:\n    eval = len\n    def m(self, x: " + e + "):\n        pass\n"}, "allowed"),
+        ("module shadow", {"python/run_vision.py": "eval = len\n" + e + "\n"}, "allowed"),
+        ("class body shadow", {"python/run_vision.py": "class C:\n    eval = len\n    " + e + "\n"}, "allowed"),
+        # String annotations evaluated by typing.get_type_hints / inspect.get_annotations.
+        ("string annotation get_type_hints", {"python/run_vision.py": "from __future__ import annotations\nimport typing\ndef f(x: " + ann + "):\n    pass\ntyping.get_type_hints(f)\n"}, "blocked"),
+        ("string annotation inspect get_annotations", {"python/run_vision.py": "from __future__ import annotations\nimport inspect\ndef f(x: " + ann + "):\n    pass\ninspect.get_annotations(f, eval_str=True)\n"}, "blocked"),
+        ("quoted string annotation get_type_hints", {"python/run_vision.py": "import typing\ndef f(x: " + ann + "):\n    pass\ntyping.get_type_hints(f)\n"}, "blocked"),
+        ("string return annotation", {"python/run_vision.py": "def f() -> " + ann + ":\n    pass\n"}, "blocked"),
+        ("string class annotation", {"python/run_vision.py": "class C:\n    x: " + ann + "\n"}, "blocked"),
+        ("benign string annotation", {"python/run_vision.py": "from __future__ import annotations\ndef f(x: 'list[int]', y: 'C.D') -> 'None':\n    pass\n"}, "allowed"),
+        # Helper module names built from constants.
+        ("helper percent", {"python/run_vision.py": "import importlib\nimportlib.import_module('%s' % 'scripts.h')\n", "scripts/h.py": helper}, "blocked"),
+        ("helper join", {"python/run_vision.py": "import importlib\nimportlib.import_module('.'.join(['scripts','h']))\n", "scripts/h.py": helper}, "blocked"),
+        ("helper format", {"python/run_vision.py": "import importlib\nimportlib.import_module('{}'.format('scripts.h'))\n", "scripts/h.py": helper}, "blocked"),
+        ("helper literal control", {"python/run_vision.py": "import importlib\nimportlib.import_module('scripts.h')\n", "scripts/h.py": helper}, "blocked"),
+        ("helper percent benign", {"python/run_vision.py": "import importlib\nimportlib.import_module('%s' % 'json')\n"}, "allowed"),
+        ("helper join benign", {"python/run_vision.py": "import importlib\nimportlib.import_module('.'.join(['os', 'path']))\n"}, "allowed"),
+    ]
+    g = globals()
+    with tempfile.TemporaryDirectory() as tmp:
+        r = Path(tmp)
+        _g(r, "init", "-q", "-b", "main")
+
+        def put(path, body):
+            f = r / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            if f.is_symlink() or f.exists():
+                f.unlink()
+            if isinstance(body, tuple) and body[0] == "symlink":
+                os.symlink(body[1], f)
+            else:
+                f.write_text(body, encoding="utf-8")
+
+        base_files = {"python/run_vision.py": "".join(f"initial_{i} = {i}\n" for i in range(10)),
+                      "python/other.py": "".join(f"separate_{i} = {i}\n" for i in range(10)),
+                      "outside/loader.py": "outside = 1\n",
+                      "scripts/__init__.py": "",
+                      "gvd/rv_diffuse/hook.py": "hook = 1\n",
+                      "gvd/rv_diffuse/__init__.py": ""}
+        for path, body in base_files.items():
+            put(path, body)
+        _g(r, "add", "-A")
+        _g(r, "commit", "-q", "--allow-empty", "-m", "base")
+        local = _g(r, "rev-parse", "HEAD")
+        _g(r, "update-ref", "refs/remotes/origin/main", local)
+
+        def reset():
+            _g(r, "reset", "-q", "--hard", local)
+            _g(r, "clean", "-qfdx")
+
+        def run():
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": local, "WEIGHTS_PARENT_SHA": local, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), contextlib.redirect_stdout(buf):
+                h7_safety()
+                ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+            return ok, buf.getvalue()
+
+        for name, writes, expect in cases:
+            reset()
+            for path, body in writes.items():
+                put(path, body)
+            _g(r, "add", "-A")
+            _g(r, "commit", "-q", "--allow-empty", "-m", "case")
+            ok, out = run()
+            good = (not ok and "FAIL H7" in out) if expect == "blocked" else ok
+            check("H25 " + name, good, "" if good else ascii(out))
+
+        # S23: a guarded file that changes type (regular file -> symlink to an unrelated file).
+        reset()
+        (r / "python/run_vision.py").unlink()
+        os.symlink("../outside/loader.py", r / "python/run_vision.py")
+        _g(r, "add", "-A")
+        _g(r, "commit", "-q", "--allow-empty", "-m", "typechange")
+        ok, out = run()
+        good = not ok and "guarded files are not deleted or renamed" in out and "T python/run_vision.py" in out
+        check("H25 mutant S23 guarded file type change", good, "" if good else ascii(out))
+        reset()
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content, h20_fail_closed_references_and_files, h21_r4_returned_modules_helpers_and_files, h22_runtime_backstop, h23_survivor_diagnostics, h24_shadowing_symlinks_and_copy_regressions):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content, h20_fail_closed_references_and_files, h21_r4_returned_modules_helpers_and_files, h22_runtime_backstop, h23_survivor_diagnostics, h24_shadowing_symlinks_and_copy_regressions, h25_evaluation_scope_shadowing_and_helpers):
         fn()
     nf = RES.count(False)
     if GOLDEN_DRIFT:

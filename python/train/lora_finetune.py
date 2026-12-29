@@ -5,7 +5,7 @@ Launch argv built by #448 build_lora_argv:
     --batch-size N --dtype fp32 --max-vram-gb F [--output-dir DIR]
 
 Targets:
-    rv_diffusion_lora  delegates to gvd.rv_diffuse.lora_job.run_lora_job (imported, never edited).
+    rv_diffusion_lora  runs python -m gvd.rv_diffuse.lora_job as a subprocess and reads its status files.
     driving_lora       small FP32 LoRA adapters on the driving model (python.train.driving_lora).
 
 Validation contract (#448 R4): the UI runs the launch command with `--gvd-validate-only` inserted
@@ -27,6 +27,7 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -42,6 +43,7 @@ VALIDATE_NONCE_ENV = "GVD_VALIDATE_NONCE"
 DRIVING_MODELS = ("tiny", "scene")
 RV_TIERS = ("tiny", "small", "medium")
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
+DEFAULT_ALPHA = 16.0  # default of this CLI and of the #448 Trainer UI
 
 
 class ConfigError(ValueError):
@@ -56,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dataset", required=True, help="Dataset directory")
     ap.add_argument("--target", default="driving_lora", help="driving_lora or rv_diffusion_lora")
     ap.add_argument("--rank", type=int, default=8)
-    ap.add_argument("--alpha", type=float, default=16.0)
+    ap.add_argument("--alpha", type=float, default=DEFAULT_ALPHA)
     ap.add_argument("--lr", type=float, default=1e-4, help="LoRA learning rate (main driving trainer stays 1e-3)")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--batch-size", type=int, default=1)
@@ -127,6 +129,12 @@ def check_config(ns: argparse.Namespace) -> dict[str, Any]:
             raise ConfigError(f"tier must be one of {list(RV_TIERS)}, got {ns.tier!r}")
         if ns.manifest is not None and not Path(ns.manifest).is_file():
             raise ConfigError(f"manifest {ns.manifest} is not a file")
+        if float(ns.alpha) != DEFAULT_ALPHA:
+            raise ConfigError(
+                f"rv_diffusion_lora does not support custom --alpha (got {ns.alpha:g}); "
+                f"its LoRA job uses a fixed alpha equal to --rank. Use the default --alpha {DEFAULT_ALPHA:g}")
+        if not ns.synthetic_pairs and not _has_npz(ds):
+            raise ConfigError(_no_npz_message(ns.dataset))
     else:
         if ns.base_ckpt is not None and not Path(ns.base_ckpt).is_file():
             raise ConfigError(f"base-ckpt {ns.base_ckpt} is not a file")
@@ -150,6 +158,11 @@ def check_config(ns: argparse.Namespace) -> dict[str, Any]:
         "manifest": ns.manifest,
         "synthetic_pairs": bool(ns.synthetic_pairs),
     }
+
+
+def _no_npz_message(dataset: str) -> str:
+    return (f"dataset {dataset} has no .npz RV diffusion pairs; "
+            "pass a directory of NPZ pairs or pass --synthetic-pairs explicitly for a smoke run")
 
 
 def _has_npz(d: Path) -> bool:
@@ -308,7 +321,8 @@ def plan(cfg: dict) -> dict:
         p["samples"] = n
         p["planned_steps"] = _steps_for(cfg, n)[0] if n else 0
     else:
-        p["delegate"] = "gvd.rv_diffuse.lora_job.run_lora_job"
+        p["delegate"] = "python -m gvd.rv_diffuse.lora_job"
+        p["rv_effective_alpha"] = float(cfg["rank"])
         p["planned_steps"] = cfg["steps"] if cfg["steps"] is not None else cfg["epochs"]
     return p
 
@@ -375,60 +389,119 @@ def run_driving(cfg: dict) -> int:
     return 0
 
 
-def run_rv(cfg: dict) -> int:
-    from gvd.rv_diffuse import lora_job  # read-only dependency: imported, never edited
+def _read_obj(path: Path) -> dict | None:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return obj if isinstance(obj, dict) else None
 
-    out = Path(cfg["output_dir"])
+
+def rv_command(cfg: dict) -> list[str]:
+    """CLI argv for the existing RV diffusion LoRA job, run as a separate process."""
     steps = cfg["steps"] if cfg["steps"] is not None else cfg["epochs"]
-    real = (not cfg["synthetic_pairs"]) and _has_npz(Path(cfg["dataset"]))
-    job = {
-        "output_dir": str(out),
-        "tier": cfg["tier"],
-        "steps": steps,
-        "lr": cfg["lr"],
-        "rank": cfg["rank"],
-        "batch": cfg["batch_size"],
-        "seed": cfg["seed"],
-        "device": cfg["device"],
-    }
-    if real:
-        job["input_dir"] = cfg["dataset"]
-        manifest = cfg["manifest"] or str(Path(__file__).resolve().parents[2] / "data" / "rv_diffuse_split_v2.json")
-        job["manifest"] = manifest
-    lcfg = lora_job.LoraTrainConfig.from_dict(job)
-    lora_job._validate(lcfg)
-    lora_job.resolve_backbone(lcfg.tier)
+    cmd = [
+        sys.executable, "-m", "gvd.rv_diffuse.lora_job",
+        "--output-dir", str(Path(cfg["output_dir"])),
+        "--tier", str(cfg["tier"]),
+        "--steps", str(steps),
+        "--lr", repr(float(cfg["lr"])),
+        "--rank", str(cfg["rank"]),
+        "--batch", str(cfg["batch_size"]),
+        "--seed", str(cfg["seed"]),
+        "--device", str(cfg["device"]),
+    ]
+    if not cfg["synthetic_pairs"]:
+        if not _has_npz(Path(cfg["dataset"])):
+            raise ConfigError(_no_npz_message(cfg["dataset"]))
+        root = Path(__file__).resolve().parents[2]
+        manifest = cfg["manifest"] or str(root / "data" / "rv_diffuse_split_v2.json")
+        cmd += ["--input-dir", str(cfg["dataset"]), "--manifest", str(manifest)]
+    return cmd
+
+
+def run_rv(cfg: dict) -> int:
+    cmd = rv_command(cfg)
+    out = Path(cfg["output_dir"])
     out.mkdir(parents=True, exist_ok=True)
     mon = Monitor(out, cfg)
+    # Do not reuse a previous run's result if this child fails before writing one.
+    result_path = out / "result.json"
+
+    def result_stamp():
+        try:
+            st = result_path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+    old_result = result_stamp()
     mon.status("starting", 0, 0, None)
     seen = {"step": 0}
 
-    def progress(st: dict) -> None:
+    def poll_status() -> None:
+        st = _read_obj(out / "status.json")
+        if not st:
+            return
         step = st.get("step")
-        if isinstance(step, int) and step > seen["step"]:
+        if isinstance(step, int) and not isinstance(step, bool) and step > seen["step"]:
             seen["step"] = step
             mon.metric(step, 0, st.get("loss"))
-        mon.status("running", seen["step"], 0, st.get("loss"))
 
+    root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env.pop(VALIDATE_FD_ENV, None)
+    env.pop(VALIDATE_NONCE_ENV, None)
+    proc = None
     try:
-        res = lora_job.run_lora_job(lcfg, progress=progress)
+        # Keep this backend's stdout to its final JSON line.
+        proc = subprocess.Popen(cmd, shell=False, env=env, stdout=2)
+        while proc.poll() is None:
+            poll_status()
+            time.sleep(0.2)
+        poll_status()
+        rc = proc.wait()
     except BaseException as e:
-        ck = None
-        mon.status("failed", seen["step"], 0, None, ck, f"{type(e).__name__}: {e}")
-        mon.summary("failed", seen["step"], 0, ck, f"{type(e).__name__}: {e}")
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        err = f"{type(e).__name__}: {e}"
+        mon.status("interrupted" if isinstance(e, KeyboardInterrupt) else "failed", seen["step"], 0, None, None, err)
+        mon.summary("interrupted" if isinstance(e, KeyboardInterrupt) else "failed", seen["step"], 0, None, err)
         raise
-    ok = bool(res.get("ok"))
+
+    fresh = old_result is None or result_stamp() != old_result
+    res = (_read_obj(result_path) or {}) if fresh else {}
+    child = _read_obj(out / "status.json") or {}
+    ok = bool(rc == 0 and res.get("ok") is True)
     done = res.get("steps") if isinstance(res.get("steps"), int) else seen["step"]
-    if mon.rows == 0:
-        for i, lv in enumerate(res.get("losses") or [], start=1):
-            mon.metric(i, 0, lv)
+    losses = res.get("losses") or []
+    if losses:
+        # The child may finish several steps between polls; its final result has every loss.
+        metric_path = out / "metrics.jsonl"
+        rows = []
+        if metric_path.exists():
+            rows = metric_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        previous = rows[:len(rows) - mon.rows]
+        current = [json.dumps({"step": i, "epoch": 0, "loss": _finite(lv)}, allow_nan=False) + "\n"
+                   for i, lv in enumerate(losses, start=1)]
+        tmp = metric_path.with_name(metric_path.name + ".tmp")
+        tmp.write_text("".join(previous + current), encoding="utf-8")
+        os.replace(tmp, metric_path)
+        mon.rows = len(losses)
     ckpt = res.get("ckpt")
     ckpt = str(ckpt) if ckpt else None
     if ckpt and not Path(ckpt).is_absolute():
         ckpt = str(out / ckpt)
     loss_last = res.get("loss_last")
     state = "completed" if ok else "failed"
-    err = None if ok else str(res.get("error") or "rv diffusion lora job failed")
+    err = None if ok else str(res.get("error") or child.get("error") or
+                              f"rv diffusion lora job failed (exit {rc})")
     mon.status(state, done, 0, loss_last, ckpt, err)
     mon.summary(state, done, 0, ckpt, err)
     print(json.dumps(_finite({"ok": ok, "target": "rv_diffusion_lora", "steps": done,

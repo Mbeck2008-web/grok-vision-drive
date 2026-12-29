@@ -42,6 +42,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from python.debug.vehicle_origin import ego_model_from_collect, ref_in_origin_frame_m  # noqa: E402
+from python.viz import rv_ewa_surfel as EWA  # noqa: E402
 from python.viz import rv_far_view as F  # noqa: E402
 from python.viz.reality_view_c import (  # noqa: E402
     FAR_CHASE_FOV_V_DEG,
@@ -329,12 +330,65 @@ def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> Non
     enh.memory.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh)
 
 
-def warm_memory(clip: Clip, enh: Enhance, first: int, count: int, mask_mode: str, road: set[int]) -> None:
+def gather_ewa(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
+               cache: dict | None = None, sky_out: list | None = None,
+               stats: dict | None = None):
+    """All 8 cameras (latest frame <= tick i) -> (SurfelCloud, {cam: lag in ticks}).
+
+    cache receives {cam: (frame tick, RGB, planar depth m, sky_mask, far_m)} for re-texturing
+    and true-SKY free-space carving.
+    """
+    sky = clip.sem.get("SKY", -999)
+    stride = STRIDE if stride is None else int(stride)
+    items, used = [], {}
+    for cid in RIG:
+        js = [j for j in clip.avail[cid] if j <= i]
+        if not js:
+            continue
+        j = js[-1]
+        if clip.t[i] - clip.t[j] > MAX_STALE_S:
+            continue
+        bgr = cv2.imread(str(clip.frame_file(cid, j)), cv2.IMREAD_COLOR)
+        dcm = cv2.imread(str(clip.frame_file(cid, j, "_depth")), cv2.IMREAD_UNCHANGED)
+        sem = cv2.imread(str(clip.frame_file(cid, j, "_sem")), cv2.IMREAD_UNCHANGED)
+        if bgr is None or dcm is None or sem is None:
+            continue
+        far_m = float(clip.cams[cid]["far_m"])
+        depth = F.recorded_depth_to_m(dcm, far_m)
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        cam = clip.source_pose(cid)
+        keep = (sem != sky) & ~F.ego_body_mask(cam, depth)
+        if mask_mode == "road":
+            keep &= np.isin(sem, list(road))
+        view = F.SourceFrame(cam=cam, rgb=rgb, depth_m=depth, keep_mask=keep, stride=stride, labels=sem)
+        tf = None if j == i else F.stale_transform(clip.rot[i], clip.pos[i], clip.rot[j], clip.pos[j], clip.ref)
+        sc = EWA.unproject_surfels(view, drop_flying_pixels=True)
+        items.append((cid, sc, tf))
+        used[cid] = int(i - j)
+        if cache is not None:
+            cache[cid] = (j, rgb, depth, sem == sky, far_m)
+        if stats is not None:
+            ok = keep & np.isfinite(depth) & (depth > 0)
+            stats[cid] = float(depth[ok].max()) if ok.any() else 0.0
+        if sky_out is not None:
+            grid = np.zeros(sem.shape, bool)
+            grid[::SKY_SAMPLE_STEP, ::SKY_SAMPLE_STEP] = True
+            pick = grid & ((sem == sky) | ~np.isfinite(depth))
+            if pick.any():
+                sky_out.append((_sky_rays(cam, pick, tf), rgb[pick]))
+    return EWA.merge_surfel_clouds(items), used
+
+
+def warm_memory(clip: Clip, enh: Enhance, first: int, count: int, mask_mode: str, road: set[int],
+                surfel_mode: str = "legacy") -> None:
     """Prime the memory with ticks first..first+count-1 (earlier frames, nothing rendered)."""
     if enh.memory is None:
         return
     for k in range(max(0, first), min(len(clip.rows), first + count)):
-        cloud, _ = gather(clip, k, mask_mode, road)
+        if surfel_mode == "ewa":
+            cloud, _ = gather_ewa(clip, k, mask_mode, road)
+        else:
+            cloud, _ = gather(clip, k, mask_mode, road)
         update_memory(enh, clip, k, cloud)
 
 
@@ -433,7 +487,8 @@ def _peak_rss_mb() -> float:
 
 def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str, road: set[int],
                 ribbon_style: str, playback: float, enh: Enhance | None = None,
-                stride: int | None = None, budget: int | None = None, smoother=None):
+                stride: int | None = None, budget: int | None = None,
+                surfel_mode: str = "legacy", smoother=None):
     """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow.
 
     ``smoother`` (default None = exactly the old code path) is a gvd.rv_diffuse.hook.SmoothHook: it gets the final scene
@@ -442,13 +497,22 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     stage_t = F.RENDER_STAGE_TIMER  # rv-render-speed: per-stage render_splats seconds of this tick (opt-in, report only)
     if stage_t is not None:
         stage_t.reset()
+    use_ewa = surfel_mode == "ewa"
     # Depth cache feeds retexture AND free-space carving, so --no-retex must still fill it while memory is on.
     cache = {} if enh is not None and (enh.retex or enh.memory is not None) else None
     sky_out: list | None = [] if enh is not None and enh.sky else None
     pstats: dict = {}
-    cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)
-    pts = cloud.pts
-    sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+    if use_ewa:
+        cloud, used = gather_ewa(clip, i, mask_mode, road, stride=stride, cache=cache, sky_out=sky_out, stats=pstats)
+        cloud, _ = EWA.regularize_ground_plane(cloud)
+        pts = cloud.pts
+        sc = EWA.render_ewa_surfels(cloud, chase)
+        is_por_obs = EWA.project_porous_mask(cloud, chase)
+    else:
+        cloud, used = gather(clip, i, mask_mode, road, stride=stride, budget=budget, cache=cache, sky_out=sky_out, stats=pstats)
+        pts = cloud.pts
+        sc = F.render_splats(pts, cloud.cols, cloud.foot, chase, labels=cloud.labels)
+        is_por_obs = None
     img = sc.rgb.copy()
     h, w = sc.observed.shape
     layers: dict = {}
@@ -457,20 +521,44 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         n_retex = 0
         hole = np.zeros_like(obs)
         if enh.retex and obs.any():
-            vs, us, col, src = retexture(clip, i, chase, sc.depth_m, obs, sc.height_m, cache)
+            retex_cache = {cid: (v[0], v[1], v[2]) for cid, v in (cache or {}).items()} if use_ewa else cache
+            vs, us, col, src = retexture(clip, i, chase, sc.depth_m, obs, sc.height_m, retex_cache)
             got = src >= 0
-            img[vs[got], us[got]] = np.clip(np.rint(col[got]), 0, 255).astype(np.uint8)
+            if use_ewa and is_por_obs is not None:
+                por_at = is_por_obs[vs, us]
+                solid = got & (~por_at)
+                img[vs[solid], us[solid]] = np.clip(np.rint(col[solid]), 0, 255).astype(np.uint8)
+                pf = got & por_at
+                if pf.any():
+                    img[vs[pf], us[pf]] = np.clip(
+                        np.rint(0.65 * img[vs[pf], us[pf]].astype(np.float32) + 0.35 * col[pf]), 0, 255
+                    ).astype(np.uint8)
+            else:
+                img[vs[got], us[got]] = np.clip(np.rint(col[got]), 0, 255).astype(np.uint8)
             n_retex = int(got.sum())
             img, hole = small_hole_fill(img, obs)
         taken = obs | hole
         mem = np.zeros_like(obs)
         ages = np.empty(0)
         if enh.memory is not None and len(enh.memory) > 0:
-            fresh_cams = [(clip.source_pose(cid), sd) for cid, (j, _, sd) in (cache or {}).items() if j == i]
-            enh.memory.carve_dynamic(lambda p: clip.to_origin(p, i), fresh_cams)
-            pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
-            age = float(clip.t[i]) - mt
-            layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
+            if use_ewa:
+                fresh_cams = [
+                    (clip.source_pose(cid), sd, sk, fm)
+                    for cid, (j, _, sd, sk, fm) in (cache or {}).items()
+                    if j == i
+                ]
+                EWA.carve_memory_strict_v2(enh.memory, lambda p: clip.to_origin(p, i), fresh_cams)
+                pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
+                age = float(clip.t[i]) - mt
+                layer = EWA.render_memory_clean(
+                    clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, sc.depth_m
+                )
+            else:
+                fresh_cams = [(clip.source_pose(cid), sd) for cid, (j, _, sd) in (cache or {}).items() if j == i]
+                enh.memory.carve_dynamic(lambda p: clip.to_origin(p, i), fresh_cams)
+                pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
+                age = float(clip.t[i]) - mt
+                layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
             img, mem = F.fill_unobserved(img, taken, layer)
             if mem.any():
                 sm = cv2.bilateralFilter(img, d=9, sigmaColor=40, sigmaSpace=9)
@@ -494,12 +582,16 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             sky_source = model.source
             img, skym = F.sky_fill(img, taken, chase, model)
         taken = taken | skym
+        bgf = np.zeros_like(obs)
+        if use_ewa:
+            img, bgf = EWA.bg_occlusion_fill(img, taken, obs, sc.depth_m)
+            taken = taken | bgf
         shm = np.zeros_like(obs)
         if enh.shadow:
             g = obs & (sc.height_m < 0.3) & (sc.depth_m > 0) & (sc.depth_m < 40.0)
             ground = np.median(sc.rgb[g], axis=0) if g.sum() > 20 else np.array([70, 70, 72])
             img, shm = F.shadow_fill(img, taken, chase, ground)
-        layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "shadow": shm}
+        layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "bg_fill": bgf, "shadow": shm}
         enh.last = layers
         update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames
     smooth_m = None
@@ -537,16 +629,16 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         "ribbon_on_road_frac_of_observed": round(float(on_road.sum()) / max(int(on_obs.sum()), 1), 4),
         "ribbon_len_m": round(float(np.sum(np.linalg.norm(np.diff(tr[:, :2], axis=0), axis=1))) if len(tr) > 1 else 0.0, 1),
         "rgb_finite": bool(np.isfinite(sc.depth_m).all()), "speed_mps": round(spd, 2),
-        "style": STYLE, "ribbon_style": ribbon_style, "render_s": None,
+        "style": STYLE, "ribbon_style": ribbon_style, **({"surfel_mode": surfel_mode} if surfel_mode != "legacy" else {}), "render_s": None,
     }
     fill_line = ""
     if enh is not None:
-        touched = layers["hole"] | layers["memory"] | layers["sky"] | layers["shadow"]
+        touched = layers["hole"] | layers["memory"] | layers["sky"] | layers["bg_fill"] | layers["shadow"]
         n_obs = int(layers["observed"].sum())
         n_mem = int(layers["memory"].sum())
         m.update({
             "px_total": h * w, "px_observed": n_obs, "px_retex": n_retex, "px_hole": int(layers["hole"].sum()),
-            "px_memory": n_mem, "px_sky": int(layers["sky"].sum()), "px_shadow": int(layers["shadow"].sum()),
+            "px_memory": n_mem, "px_sky": int(layers["sky"].sum()), **({"px_bg_fill": int(layers["bg_fill"].sum())} if surfel_mode != "legacy" else {}), "px_shadow": int(layers["shadow"].sum()),
             "px_unfilled": int((~(layers["observed"] | touched)).sum()),
             "memory_pct_of_pixels": round(100.0 * n_mem / (h * w), 3),
             "memory_pct_of_unobserved": round(100.0 * n_mem / max(h * w - n_obs, 1), 3),
@@ -631,6 +723,7 @@ def parse_args(argv=None):
     ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
     ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
+    ap.add_argument("--surfel-mode", choices=("legacy", "ewa"), default="legacy", help="splat/surfel pipeline: legacy (default) or ewa (anisotropic 2D Gaussian surfels)")
     ap.add_argument("--rv-smooth", choices=("off", "sdxs", "lcm"), default="off",
                     help="diffusion smoother on the RV scene before the overlays (default off = byte-identical output). sdxs = "
                          "sdxs-512-dreamshaper, lcm = sd15-inpaint-lcm fallback; needs the optional diffusers extra and weights "
@@ -761,7 +854,7 @@ def main(argv=None) -> None:
         smoother.warm()  # loads now; a failure is logged once and every frame is then raw
     load_start = os.getloadavg()[0]
     if enh is not None and enh.memory is not None:
-        warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road)
+        warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road, surfel_mode=a.surfel_mode)
     if a.fps is None:
         a.fps = a.target_fps
     stills = {int(s) for s in a.stills.split(",") if s.strip()}
@@ -780,7 +873,7 @@ def main(argv=None) -> None:
             # not rendered, but the world memory still ingests this recorded frame
             if enh is not None and enh.memory is not None:
                 t_in = time.time()
-                cloud, _ = gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget)
+                cloud, _ = gather_ewa(clip, i, a.mask, road, stride=a.stride) if a.surfel_mode == "ewa" else gather(clip, i, a.mask, road, stride=a.stride, budget=a.point_budget)
                 update_memory(enh, clip, i, cloud)
                 pending_ingest_s += time.time() - t_in
                 ingested += 1
@@ -788,7 +881,7 @@ def main(argv=None) -> None:
         n = len(metrics)
         t_f = time.time()
         img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback, enh=enh,
-                             stride=a.stride, budget=a.point_budget, smoother=smoother)
+                             stride=a.stride, budget=a.point_budget, surfel_mode=a.surfel_mode, smoother=smoother)
         if enh is not None and enh.memory is not None:
             ingested += 1
         m["ingest_s_before"] = round(pending_ingest_s, 2)
@@ -817,7 +910,7 @@ def main(argv=None) -> None:
     (out / "metrics.json").write_text(json.dumps({**extra,
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
-        "width": a.width, "height": a.height, "legacy": bool(a.legacy),
+        "width": a.width, "height": a.height, "legacy": bool(a.legacy), **({"surfel_mode": a.surfel_mode} if a.surfel_mode != "legacy" else {}),
         "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
                                             "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),

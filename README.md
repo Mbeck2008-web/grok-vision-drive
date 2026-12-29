@@ -52,7 +52,7 @@ Windows. You do not need an administrator account. The full agent procedure (Tec
 
 1. Run `install.bat`, then enable **Grok Vision Drive** in the BeamNG Mod Manager.
 2. BeamNG.tech (eight cameras): start one game with `BeamNG.tech.exe -tcom -console -gfx vk` (Vulkan, port 25252; see [Renderer](#renderer-vulkan--gfx-vk)), then run `play_gvd_tech.bat`.
-   The Tech path requires beamngpy 1.36+ (BeamNG.tech 0.39); install `requirements.txt`.
+   The Tech path requires beamngpy 1.38.x (BeamNG.tech 0.41); install `requirements.txt`.
    BeamNG.drive (one window capture): run `play_gvd.bat`.
 3. The **GVD VISION** window opens. Add the **GVD** app in BeamNG's UI Apps.
 4. Press **Alt+G** in the game (or **Ctrl+Alt+G**, or the app's ENGAGE button) to engage. Press Alt+G again, steer, or press a pedal to take over.
@@ -513,7 +513,7 @@ Combined main-only cache estimate ≈ 19.15 GiB aggregate on E: (many ≤ 3.5 GB
 
 The default collect pool is still `west_coast_usa`, `italy`, and `east_coast_usa`. These extra maps are unofficial community mods from the [official BeamNG Repository](https://www.beamng.com/resources/). They are not shipped with this repo. Install them yourself in BeamNG (in-game Repository, or the zip in the BeamNG mods folder). Install them locally, follow each author's terms, and do not add map files or assets to this repository.
 
-GVD is pinned to BeamNG.tech 0.39. Confirm a map loads on that version, and that DecalRoads, the AI navgraph (`map.nodes`), and any signals you care about are present, before a long collect.
+GVD is pinned to BeamNG.tech 0.41. Confirm a map loads on that version, and that DecalRoads, the AI navgraph (`map.nodes`), and any signals you care about are present, before a long collect.
 
 - **[Autobahn 57k](https://www.beamng.com/resources/autobahn-57k.33295/)** by Grille. About 57 km of looping German Autobahn with fast AI traffic, ramps, and rest stops. Best first install for long-highway data; version 1.6 targets 0.39.
 - **[MBWR City](https://www.beamng.com/resources/mbwr-city.34330/)** by Grille, a port from Mercedes-Benz World Racing (2003, Unique Games). Dense New York–style downtown with wide roads, highway bridges, tunnels, and traffic support. Last updated 2025-06-23, so confirm it loads on Tech 0.39 before a long collect. Traffic lights are not advertised on the resource page.

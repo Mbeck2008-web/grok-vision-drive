@@ -315,13 +315,13 @@ def check_probe_round_trips() -> None:
 
 
 def check_pipeline_version_gate() -> None:
-    """Only BeamNGpy 1.36.x (what the fake wire models) sends ahead; anything else is sequential, logged once."""
-    for good in ("1.36", "1.36.0", "1.36.7"):
+    """Only BeamNGpy 1.36.x or 1.38.x (Tech 0.41; same v1.27 wire) sends ahead; anything else is sequential, logged once."""
+    for good in ("1.36", "1.36.0", "1.36.7", "1.38", "1.38.0", "1.38.3"):
         assert collect._beamngpy_pipeline_ok(good), good
-    bad_versions = ("1.37.0", "1.35.2", "1.360", "1.3", "2.36.0", "1.36rc1", "", "unknown", None, 1.36)
+    bad_versions = ("1.37.0", "1.39.0", "1.35.2", "1.360", "1.380", "1.3", "2.36.0", "1.36rc1", "1.38rc1", "", "unknown", None, 1.36)
     for bad in bad_versions:
         assert not collect._beamngpy_pipeline_ok(bad), bad
-    for good in ("1.36.0", "1.36.7"):
+    for good in ("1.36.0", "1.36.7", "1.38", "1.38.0"):
         r = _wire_run(1, False, good)
         assert r["own_waits"] == 0 and r["tick_waits"] == r["ticks"], (good, r["kinds"])
         assert "collect ctl pipeline off" not in r["text"], good

@@ -1108,6 +1108,13 @@ def _estimate_lanes_impl(
     result = _fit_forward_lanes(bgr, far_m, roi_top, legacy=False)
     _mark_lane_fit(result, "adaptive" if result.lanes_bev else "none")
     if len(result.lanes_bev) >= 2 and _has_lane_route(result):
+        # The adaptive fit can still form a pair whose route leaves the lane
+        # center. If the previous fit also has a route, the two disagree by
+        # at least 0.35 m at 10 m, and the adaptive route is farther from the
+        # vehicle center, keep the previous fit.
+        fallback = _fit_forward_lanes(bgr, far_m, roi_top, legacy=True)
+        if _prefer_legacy_center(result, fallback):
+            return _mark_lane_fit(fallback, "fallback")
         return result
     # Overexposed rain or sun can leave no contrast between paint and road.
     # Retry with the previous fit, including when the adaptive fit found
@@ -1118,6 +1125,37 @@ def _estimate_lanes_impl(
     if not result.lanes_bev and fallback.lanes_bev:
         return _mark_lane_fit(fallback, "fallback")
     return result
+
+
+
+def _route_x_at(result: LaneResult, y_m: float = 10.0) -> float | None:
+    from python.planning.path_predictor import predict_path
+
+    plan = predict_path(
+        lanes_bev=result.lanes_bev,
+        lane_conf=result.conf,
+        curvature=result.curvature,
+        tracks=[],
+        ego_speed_mps=8.0,
+    )
+    if not (plan.drivable and plan.path_ego):
+        return None
+    pts = sorted((float(p["y"]), float(p["x"])) for p in plan.path_ego)
+    if not pts or y_m < pts[0][0] - 1e-6 or y_m > pts[-1][0] + 1e-6:
+        return None
+    ys = np.array([p[0] for p in pts])
+    xs = np.array([p[1] for p in pts])
+    return float(np.interp(y_m, ys, xs))
+
+
+def _prefer_legacy_center(adaptive: LaneResult, legacy: LaneResult) -> bool:
+    if not _has_lane_route(legacy):
+        return False
+    adaptive_x = _route_x_at(adaptive)
+    legacy_x = _route_x_at(legacy)
+    if adaptive_x is None or legacy_x is None:
+        return False
+    return abs(adaptive_x - legacy_x) >= 0.35 and abs(adaptive_x) > abs(legacy_x)
 
 
 def _has_lane_route(result: LaneResult) -> bool:

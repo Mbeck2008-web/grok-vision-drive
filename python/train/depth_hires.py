@@ -47,6 +47,7 @@ __all__ = [
     "HEAD_PREFIX",
     "MIN_DEPTH_M",
     "build_depth_hires_head",
+    "ground_plane_prior",
     "depth_hires_loss",
     "depth_hires_targets",
     "empty_targets",
@@ -108,8 +109,112 @@ def stem_pyramid(stem: Any, x: Any) -> list[Any]:
     return maps
 
 
-def build_depth_hires_head(stem_channels: tuple[int, ...], width: int = DECODER_WIDTH) -> Any:
-    """Top-down FPN over the last three stem maps -> (metres, far logit) at 48x64."""
+# P18 PR1 (B24): ground-plane log-residual depth. Buffers come from the clip's
+# cameras.json main camera; when uncalibrated, the nominal main camera is used.
+NOMINAL_H_CAM_M = 1.26
+NOMINAL_F_PX = 785.0
+NOMINAL_PITCH_DEG = -6.0
+NOMINAL_SIZE = (640, 480)  # (width, height)
+GROUND_MIN_DOWN = 0.015  # rays closer to the horizon than this get the far value
+GROUND_FAR_M = 80.0
+GROUND_CLIP_M = (1.5, 80.0)
+LOG_DG_CLIP_M = (0.5, 240.0)
+GEOM_LOG_SCALE = 4.5
+LOG_RESIDUAL_BOUND = 2.5
+MAX_DEPTH_M = 245.0
+
+
+def _nominal_main_camera() -> tuple[np.ndarray, np.ndarray, float, int, int]:
+    """(K, R_cam_from_ego, h_cam, width, height) of the nominal main camera (pitch -6 deg, yaw 0)."""
+    pitch = np.deg2rad(NOMINAL_PITCH_DEG)
+    fwd = np.array([0.0, np.cos(pitch), np.sin(pitch)])
+    up = np.array([0.0, -np.sin(pitch), np.cos(pitch)])
+    right = np.cross(fwd, up)
+    rot = np.stack([right, -up, fwd], axis=0)
+    w, h = NOMINAL_SIZE
+    k = np.array([[NOMINAL_F_PX, 0.0, w / 2.0], [0.0, NOMINAL_F_PX, h / 2.0], [0.0, 0.0, 1.0]])
+    return k, rot, NOMINAL_H_CAM_M, w, h
+
+
+def _main_camera_model(cameras: Any) -> tuple[np.ndarray, np.ndarray, float, int, int] | None:
+    """Parse the main camera of a cameras.json (path, clip dir, or parsed dict); None if unusable."""
+    import json
+    from pathlib import Path
+
+    try:
+        if isinstance(cameras, (str, Path)):
+            path = Path(cameras)
+            if path.is_dir():
+                path = path / "cameras.json"
+            cameras = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(cameras, dict):
+            return None
+        main = next((c for c in cameras.get("cameras", []) if isinstance(c, dict) and c.get("id") == "main"), None)
+        if main is None:
+            return None
+        k = np.asarray(main["intrinsics"]["K"], dtype=np.float64)
+        pos = np.asarray(main["pos_m"], dtype=np.float64)
+        fwd = np.asarray(main["direction"], dtype=np.float64)
+        up = np.asarray(main["up"], dtype=np.float64)
+        w, h = int(main["resolution"][0]), int(main["resolution"][1])
+        if k.shape != (3, 3) or pos.shape != (3,) or fwd.shape != (3,) or up.shape != (3,) or w <= 0 or h <= 0:
+            return None
+        if not (np.isfinite(k).all() and np.isfinite(pos).all() and np.isfinite(fwd).all() and np.isfinite(up).all()):
+            return None
+        if k[0, 0] <= 0.0 or k[1, 1] <= 0.0 or np.linalg.norm(fwd) < 1e-9:
+            return None
+        fwd = fwd / np.linalg.norm(fwd)
+        right = np.cross(fwd, up)
+        if np.linalg.norm(right) < 1e-9:
+            return None
+        right = right / np.linalg.norm(right)
+        up = np.cross(right, fwd)
+        rot = np.stack([right, -up, fwd], axis=0)  # rows: camera +x right, +y down, +z forward
+        h_cam = float(pos[2])
+        if not h_cam > 0.0:
+            return None
+        return k, rot, h_cam, w, h
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def ground_plane_prior(cameras: Any = None) -> np.ndarray:
+    """Analytical pinhole ground-plane planar depth (48x64, float32) from cameras.json only (no GT).
+
+    ``cameras`` is a cameras.json path, a clip directory, or the parsed dict. ``None`` or an
+    unusable calibration falls back to the nominal main camera (h=1.26 m, f=785 px, pitch -6 deg).
+    """
+    model = _main_camera_model(cameras) if cameras is not None else None
+    if model is None:
+        model = _nominal_main_camera()
+    k, rot, h_cam, w, h = model
+    u = (np.arange(DEPTH_HI_W, dtype=np.float64) + 0.5) * (w / DEPTH_HI_W)
+    v = (np.arange(DEPTH_HI_H, dtype=np.float64) + 0.5) * (h / DEPTH_HI_H)
+    uu, vv = np.meshgrid(u, v)
+    rays_c = np.einsum("ij,hwj->hwi", np.linalg.inv(k), np.stack([uu, vv, np.ones_like(uu)], axis=-1))
+    rays_e = np.einsum("ij,hwj->hwi", rot.T, rays_c)
+    down = -rays_e[..., 2]
+    d_ground = np.where(down > GROUND_MIN_DOWN, h_cam / np.maximum(down, GROUND_MIN_DOWN), GROUND_FAR_M)
+    return np.clip(d_ground, GROUND_CLIP_M[0], GROUND_CLIP_M[1]).astype(np.float32)
+
+
+def build_depth_hires_head(
+    stem_channels: tuple[int, ...],
+    width: int = DECODER_WIDTH,
+    *,
+    cameras: Any = None,
+    detach_stem: bool = True,
+) -> Any:
+    """Top-down FPN over the last three stem maps -> (metres, far logit) at 48x64.
+
+    P18 PR1: the decoder sees 3 geometry channels ``(u_norm, v_norm, log(d_ground)/4.5)``
+    and predicts a bounded log-residual around the ground-plane prior:
+    ``depth_m = exp(clamp(log(d_ground) + 2.5 * tanh(delta), log(0.1), log(245)))``.
+    ``self.out`` is zero-initialised, so an untrained head outputs the prior.
+    ``detach_stem=True`` (default) stops depth gradients at the stem maps.
+    """
+    import math
+
     import torch
     import torch.nn as nn
     import torch.nn.functional as functional
@@ -117,25 +222,65 @@ def build_depth_hires_head(stem_channels: tuple[int, ...], width: int = DECODER_
     chans = tuple(int(c) for c in stem_channels)
     if len(chans) < 3:
         raise ValueError(f"depth_hires needs >= 3 stem stages, got {chans}")
+    d_ground = ground_plane_prior(cameras)
 
     class DepthHiresHead(nn.Module):
         def __init__(self) -> None:
             super().__init__()
             self.lat = nn.ModuleList([nn.Conv2d(c, int(width), kernel_size=1) for c in chans[-3:]])
-            self.smooth = nn.Conv2d(int(width), int(width), kernel_size=3, padding=1)
+            self.smooth = nn.Conv2d(int(width) + 3, int(width), kernel_size=3, padding=1)
             self.norm = nn.GroupNorm(4 if int(width) % 4 == 0 else 1, int(width))
             self.out = nn.Conv2d(int(width), 2, kernel_size=1)
+            nn.init.zeros_(self.out.weight)
+            nn.init.zeros_(self.out.bias)
+            self.detach_stem = bool(detach_stem)
+            log_dg = np.log(np.clip(d_ground, LOG_DG_CLIP_M[0], LOG_DG_CLIP_M[1])).astype(np.float32)
+            u_n = np.linspace(-1.0, 1.0, DEPTH_HI_W, dtype=np.float32)[None, :].repeat(DEPTH_HI_H, axis=0)
+            v_n = np.linspace(-1.0, 1.0, DEPTH_HI_H, dtype=np.float32)[:, None].repeat(DEPTH_HI_W, axis=1)
+            geom = np.stack([u_n, v_n, log_dg / GEOM_LOG_SCALE], axis=0)[None, ...]
+            self.register_buffer("geom_full", torch.from_numpy(geom))  # (1, 3, 48, 64)
+            self.register_buffer("log_dg_full", torch.from_numpy(log_dg[None, None, ...]))  # (1, 1, 48, 64)
+
+        def check_checkpoint(self, state_dict: Any, prefix: str = "") -> None:
+            # Reject a legacy softplus head before copying any tensor.
+            present = [k for k in state_dict if isinstance(k, str) and k.startswith(prefix)]
+            if not present:
+                return  # an absent head is left to load_state_dict(strict=...)
+            missing = [n for n in ("geom_full", "log_dg_full") if prefix + n not in state_dict]
+            smooth = state_dict.get(prefix + "smooth.weight")
+            want = tuple(self.smooth.weight.shape)
+            got = tuple(smooth.shape) if smooth is not None and hasattr(smooth, "shape") else None
+            if missing or (got is not None and got != want):
+                raise RuntimeError(
+                    f"incompatible depth_hires checkpoint at '{prefix or '<head>'}': "
+                    "expected the ground-plane log-residual DepthHiresHead, found an old or incomplete head "
+                    f"(missing={missing}, smooth.weight shape={got}, expected={want}); "
+                    "retrain the depth_hires head, the old softplus weights cannot be loaded"
+                )
+
+        def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+            self.check_checkpoint(state_dict, prefix)
+            super()._load_from_state_dict(
+                state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+            )
 
         def forward(self, pyramid: list[Any]) -> tuple[Any, Any]:
             c2, c3, c4 = pyramid[-3:]
+            if self.detach_stem:
+                c2, c3, c4 = c2.detach(), c3.detach(), c4.detach()
             p = self.lat[2](c4)
             p = functional.interpolate(p, size=c3.shape[-2:], mode="bilinear", align_corners=False) + self.lat[1](c3)
             p = functional.interpolate(p, size=c2.shape[-2:], mode="bilinear", align_corners=False) + self.lat[0](c2)
-            p = torch.relu(self.norm(self.smooth(p)))
+            geom = functional.interpolate(self.geom_full, size=p.shape[-2:], mode="bilinear", align_corners=False)
+            geom = geom.expand(p.shape[0], -1, -1, -1)
+            p = torch.relu(self.norm(self.smooth(torch.cat([p, geom], dim=1))))
             out = self.out(p)
             if tuple(out.shape[-2:]) != (DEPTH_HI_H, DEPTH_HI_W):
                 out = functional.interpolate(out, size=(DEPTH_HI_H, DEPTH_HI_W), mode="bilinear", align_corners=False)
-            depth_m = functional.softplus(out[:, :1]) + MIN_DEPTH_M
+            log_d = (self.log_dg_full + LOG_RESIDUAL_BOUND * torch.tanh(out[:, :1])).clamp(
+                math.log(MIN_DEPTH_M), math.log(MAX_DEPTH_M)
+            )
+            depth_m = torch.exp(log_d)
             return depth_m, out[:, 1:2]
 
     return DepthHiresHead()

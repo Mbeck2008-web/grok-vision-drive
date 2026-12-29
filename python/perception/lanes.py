@@ -174,6 +174,13 @@ def _local_road(ch: np.ndarray, offsets: tuple[tuple[int, int], ...]) -> np.ndar
     return bg
 
 
+def _drop_speckles(mask: np.ndarray) -> np.ndarray:
+    """Drop isolated texture responses. Road grain is often a few pixels;
+    a painted stripe covers most of a small neighbourhood along its length."""
+    support = cv2.blur(mask, (5, 5))
+    return cv2.bitwise_and(mask, cv2.compare(support, 127, cv2.CMP_GE))
+
+
 def lane_paint_mask(bgr: np.ndarray) -> np.ndarray:
     """White and yellow road paint, relative to the local road brightness.
 
@@ -197,13 +204,13 @@ def lane_paint_mask(bgr: np.ndarray) -> np.ndarray:
     # about HSV 15,24–26, so 28 still leaves the sky out.
     yellow_col = cv2.inRange(hsv, (8, 28, 80), (42, 255, 255))
     if cv2.countNonZero(yellow_col) == 0:
-        return white
+        return _drop_speckles(white)
     sat_contrast = cv2.subtract(sat, _local_road(sat, offsets))
     yellow = cv2.bitwise_and(
         yellow_col,
         cv2.bitwise_or(cv2.compare(sat_contrast, 10, cv2.CMP_GE), bright),
     )
-    return cv2.bitwise_or(white, yellow)
+    return _drop_speckles(cv2.bitwise_or(white, yellow))
 
 
 def lane_roi_mask(height: int, width: int, top_frac: float = 0.40) -> np.ndarray:

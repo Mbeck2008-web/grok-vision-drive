@@ -1119,7 +1119,7 @@ class TestBackendAvailability(ServerBase):
     def supervisor(self, flags, extra: str = "") -> Path:
         lines = ["import argparse", "ap = argparse.ArgumentParser()"]
         lines += [f"ap.add_argument(\n    {flag!r},\n)" for flag in flags]
-        return self.put("python/run_vision.py", "\n".join(lines) + "\n" + extra)
+        return self.put("python/run_vision.py", "\n".join(lines) + "\n" + extra + "ap.parse_args()\n")
 
     def snapshot(self):
         return sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*") if self.backend not in p.parents and p != self.backend)
@@ -1210,11 +1210,12 @@ class TestBackendAvailability(ServerBase):
             'ap.add_argument("--scenario")',
             '"""',
             'ap.add_argument("-H", help="--host")',
-            'ap.other("--runup-sec")',
+            'other.other("--runup-sec")',
             'ap.add_argument("-p", "--port")',
             'ap.add_argument("--continuous-recording-extra")',
         ])
-        self.put("python/run_vision.py", decoys + "\n")
+        self.put("python/run_vision.py",
+                 "import argparse\nap = argparse.ArgumentParser()\n" + decoys + "\nap.parse_args()\n")
         js = self.assert_blocked("rl", self.rl(continuous_recording=True, auto_labeler=False))
         self.assertEqual(
             re.findall(r"--[a-z][a-z-]*", js["detail"]),
@@ -1424,6 +1425,301 @@ global.fetch = (url, opts) => {
             self.assertIn(evil, res["out"][kind + "_backend"]["text"])
             self.assertIn(evil, res["out"][kind + "_out"]["text"])
 
+
+
+class TestEntryPointParser(ServerBase):
+    RL_FLAGS = TestBackendAvailability.RL_FLAGS
+
+    def setUp(self) -> None:
+        super().setUp()
+        from unittest import mock
+        self.backend = self.tmp / "backend"
+        self.backend.mkdir()
+        patcher = mock.patch.object(ta, "BACKEND_ROOT", self.backend)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.app.backend_checker = ta.default_backend_checker
+
+
+    def put(self, rel: str, text: str = "") -> Path:
+        return TestBackendAvailability.put(self, rel, text)
+
+    def declarations(self, owner="ap", indent=""):
+        lines = []
+        for flag in self.RL_FLAGS:
+            action = ", action='store_true'" if flag in ("--continuous-recording", "--auto-labeler") else ""
+            lines.append(indent + f"{owner}.add_argument({flag!r}{action})")
+        return "\n".join(lines) + "\n"
+
+    def script(self, body: str) -> str:
+        return "import argparse\nap = argparse.ArgumentParser()\n" + body + "ap.parse_args()\n"
+
+    def entry(self, body: str, main_body: str = "    args = build_parser().parse_args()\n") -> str:
+        return (
+            "import argparse\n"
+            "def build_parser():\n"
+            "    ap = argparse.ArgumentParser()\n"
+            + body
+            + "    return ap\n"
+            "def main():\n"
+            + main_body
+            + "if __name__ == '__main__':\n"
+            "    main()\n"
+        )
+
+    def check_blocked(self, source: str) -> None:
+        self.put("python/run_vision.py", source)
+        payload = self.rl(continuous_recording=True, auto_labeler=True)
+        st, preview = self.jreq("POST", "/api/rl/preview", payload)
+        self.assertEqual(st, 200, preview)
+        self.assertIs(preview["backend_ready"], False, source)
+        self.assertIn("python/run_vision.py", preview["backend_reason"])
+        with mock_popen() as popen:
+            st, body = self.jreq("POST", "/api/rl/launch", dict(payload, dry_run=False))
+        self.assertEqual(st, 409, (source, body))
+        self.assertIs(body["ok"], False)
+        self.assertEqual(body["error"], "backend_missing")
+        self.assertEqual(self.launcher.calls, [])
+        popen.assert_not_called()
+        self.assertEqual(self.app._jobs, {})
+
+    def check_ready(self, source: str, parse: bool = True) -> None:
+        path = self.put("python/run_vision.py", source)
+        payload = self.rl(continuous_recording=True, auto_labeler=True)
+        st, preview = self.jreq("POST", "/api/rl/preview", payload)
+        self.assertEqual(st, 200, preview)
+        self.assertIs(preview["backend_ready"], True, (source, preview))
+        self.assertIsNone(preview["backend_reason"])
+        if parse:
+            argv = _supervisor_args(preview)
+            cp = subprocess.run([sys.executable, str(path)] + argv, capture_output=True, timeout=30)
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertEqual(self.launcher.calls, [])
+
+    def test_subparser_only_flags_block_launch(self):
+        self.check_blocked(self.script(
+            "subs = ap.add_subparsers(dest='cmd')\n"
+            "sub = subs.add_parser('train')\n"
+            + self.declarations("sub")
+        ))
+
+    def test_subparser_only_flags_in_entry_function_block_launch(self):
+        self.check_blocked(self.entry(
+            "    subs = ap.add_subparsers(dest='cmd')\n"
+            "    sub = subs.add_parser('train')\n"
+            + self.declarations("sub", "    ")
+        ))
+
+    def test_dead_if_false_flags_block_launch(self):
+        self.check_blocked(self.script("if False:\n" + self.declarations(indent="    ")))
+
+    def test_dead_else_flags_block_launch(self):
+        self.check_blocked(self.entry(
+            "    if True:\n"
+            "        pass\n"
+            "    else:\n"
+            + self.declarations(indent="        ")
+        ))
+
+    def test_uncalled_function_flags_block_launch(self):
+        self.check_blocked(self.script(
+            "def unused():\n" + self.declarations(indent="    ")
+        ))
+
+    def test_uncalled_parser_builder_blocks_launch(self):
+        self.check_blocked(self.script(
+            "def unused():\n"
+            "    other = argparse.ArgumentParser()\n"
+            + self.declarations("other", "    ")
+            + "    return other\n"
+        ))
+
+    def test_ambiguous_or_unused_parser_flags_block_launch(self):
+        d = self.declarations()
+        inner = self.declarations(indent="    ")
+        cases = {
+            "different parser": self.script("other = argparse.ArgumentParser()\n" + self.declarations("other")),
+            "after parsing": "import argparse\nap = argparse.ArgumentParser()\nap.parse_args()\n" + d,
+            "unknown condition": self.script("if enabled:\n" + self.declarations(indent="    ")),
+            "loop": self.script("for _ in []:\n" + self.declarations(indent="    ")),
+            "never parsed": "import argparse\nap = argparse.ArgumentParser()\n" + d,
+            "missing entry guard": self.entry(inner).replace("if __name__ == '__main__':\n    main()\n", ""),
+            "wrong entry guard": self.entry(inner).replace("if __name__ == '__main__':", "if __name__ != '__main__':"),
+            "return before declarations": self.entry("    return ap\n" + inner),
+            "built but wrong parser returned": self.entry(inner).replace(
+                "    return ap\n", "    return argparse.ArgumentParser()\n"),
+            "entry function replaced": self.entry(inner).replace(
+                "if __name__ == '__main__':", "main = other\nif __name__ == '__main__':"),
+            "builder replaced": self.entry(inner).replace(
+                "def main():", "build_parser = other\ndef main():"),
+            "decorated builder": self.entry(inner).replace("def build_parser():", "@decorate\ndef build_parser():"),
+            "fake argparse": self.script(d).replace("import argparse", "import fake as argparse"),
+            "parser rebound conditionally": self.entry("    if enabled:\n        ap = other\n" + inner),
+            "unknown mutation": self.script(d + "mutate(ap)\n"),
+            "removed actions": self.script(d + "ap._actions.clear()\n"),
+            "explicit different arguments": (
+                "import argparse\nap = argparse.ArgumentParser()\n" + d + "ap.parse_args(['-other'])\n"),
+            "module exits first": "import argparse\nraise SystemExit(0)\nap = argparse.ArgumentParser()\n" + d + "ap.parse_args()\n",
+            "module sys exit first": "import sys, argparse\nsys.exit(0)\nap = argparse.ArgumentParser()\n" + d + "ap.parse_args()\n",
+            "recursive builder": self.entry(inner, "    args = build_parser().parse_args()\n").replace(
+                "    ap = argparse.ArgumentParser()\n",
+                "    return build_parser()\n"),
+            "argument unpacking": self.script("ap.add_argument(**{'x': 1})\n"),
+            "custom prefix": self.script(d).replace("ArgumentParser()", "ArgumentParser(prefix_chars='+')"),
+            "dynamic constructor": self.script(d).replace("ArgumentParser()", "ArgumentParser(**options)"),
+        }
+        for name, source in cases.items():
+            with self.subTest(name=name):
+                try:
+                    self.check_blocked(source)
+                finally:
+                    self.launcher.calls.clear()
+                    self.app._jobs.clear()
+
+    def test_main_parser_flags_are_ready_and_launch(self):
+        source = self.entry(self.declarations(indent="    "))
+        self.check_ready(source)
+        st, body = self.jreq("POST", "/api/rl/launch",
+                             self.rl(dry_run=False, continuous_recording=True, auto_labeler=True))
+        self.assertEqual(st, 200, body)
+        self.assertIs(body["launched"], True)
+        self.assertEqual(len(self.launcher.calls), 2)
+        self.assertIn("python.run_vision", self.launcher.calls[1])
+
+    def test_supported_parser_layouts_are_ready(self):
+        d = self.declarations()
+        actual = (ROOT / "python" / "run_vision.py").read_text(encoding="utf-8-sig")
+        marker = "    return ap\n"
+        tree = ast.parse(actual)
+        builder = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_parser")
+        lines = actual.splitlines(keepends=True)
+        ret = builder.body[-1]
+        self.assertIsInstance(ret, ast.Return)
+        lines.insert(ret.lineno - 1, self.declarations(indent="    "))
+        actual_with_flags = "".join(lines)
+        self.assertIn(marker, actual_with_flags)
+        cases = {
+            "module level": self.script(d),
+            "direct main": (
+                "import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n"
+                + self.declarations(indent="    ") + "    return ap.parse_args()\n"
+                "if __name__ == '__main__':\n    main()\n"),
+            "alias imports": self.script(d).replace("import argparse", "import argparse as cli")
+                .replace("argparse.ArgumentParser", "cli.ArgumentParser"),
+            "from import": self.script(d).replace("import argparse", "from argparse import ArgumentParser")
+                .replace("argparse.ArgumentParser", "ArgumentParser"),
+            "parser alias": self.entry("    alias = ap\n" + self.declarations("alias", "    ")),
+            "argument group": self.entry(
+                "    group = ap.add_argument_group('rl')\n" + self.declarations("group", "    ")),
+            "passed to helper": (
+                "import argparse\n"
+                "def add_rl(parser):\n" + self.declarations("parser", "    ")
+                + "def main():\n    ap = argparse.ArgumentParser()\n    add_rl(ap)\n    ap.parse_args()\n"
+                "if __name__ == '__main__':\n    main()\n"),
+            "true branch": self.script("if True:\n" + self.declarations(indent="    ")),
+            "false branch else": self.script(
+                "if False:\n    pass\nelse:\n" + self.declarations(indent="    ")),
+            "exit wrapper": self.entry(self.declarations(indent="    ")).replace(
+                "    main()\n", "    raise SystemExit(main())\n"),
+            "sys exit wrapper": "import sys\n" + self.entry(self.declarations(indent="    ")).replace(
+                "    main()\n", "    sys.exit(main())\n"),
+            "subparser plus main flags": self.script(
+                d + "subs = ap.add_subparsers(dest='cmd', required=False)\n"
+                "sub = subs.add_parser('train')\nsub.add_argument('--training-only')\n"),
+        }
+        for name, source in cases.items():
+            with self.subTest(name=name):
+                self.check_ready(source)
+        with self.subTest(name="actual supervisor with flags"):
+            self.put("python/train/model_size.py",
+                     (ROOT / "python/train/model_size.py").read_text(encoding="utf-8-sig"))
+            self.check_ready(actual_with_flags, parse=False)
+
+    def test_imported_helper_on_main_parser(self):
+        helper = (
+            "def add_rl(parser):\n" + self.declarations("parser", "    ")
+        )
+        source = self.entry(
+            "    from python.train.rl_args import add_rl\n    add_rl(ap)\n")
+        self.put("python/train/rl_args.py", helper)
+        self.check_ready(source, parse=False)
+        self.put("python/train/rl_args.py",
+                 "def add_rl(parser):\n    if False:\n" + self.declarations("parser", "        "))
+        self.assertIs(self.app.rl_preview(self.rl())["backend_ready"], False)
+
+
+def _supervisor_args(preview):
+    argv = next(c["argv"] for c in preview["commands"] if c["name"] == "supervisor")
+    return argv[3:]
+
+
+class TestBackendRootAndCliDefaults(ServerBase):
+    def test_unpatched_backend_root_is_repository_root(self):
+        from unittest import mock
+        self.assertEqual(ta.BACKEND_ROOT, ROOT)
+        self.assertTrue((ta.BACKEND_ROOT / "python" / "run_vision.py").is_file())
+        argv = [sys.executable, "-m", "python.run_vision", "--viz", "x", "--r2-definitely-missing-flag", "x"]
+        seen = []
+        original = Path.read_text
+
+        def record(path, *args, **kwargs):
+            seen.append(path)
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", record):
+            result = ta.default_backend_checker("rl", argv)
+        self.assertEqual(seen, [ROOT / "python" / "run_vision.py",
+                                ROOT / "python" / "train" / "model_size.py"])
+        self.assertEqual(result, "python/run_vision.py: missing flags: --r2-definitely-missing-flag")
+
+    def test_attach_only_response_includes_backend_status(self):
+        from unittest import mock
+        self.app.backend_checker = ta.default_backend_checker
+        backend = self.tmp / "attach-backend"
+        (backend / "python").mkdir(parents=True)
+        flags = TestBackendAvailability.RL_FLAGS
+        ready_source = "import argparse\nap = argparse.ArgumentParser()\n"
+        ready_source += "".join(f"ap.add_argument({flag!r})\n" for flag in flags)
+        ready_source += "ap.parse_args()\n"
+        self.live = True
+        with mock.patch.object(ta, "BACKEND_ROOT", backend):
+            for ready in (False, True):
+                (backend / "python" / "run_vision.py").write_text(
+                    ready_source if ready else "import argparse\nap = argparse.ArgumentParser()\nap.parse_args()\n",
+                    encoding="utf-8")
+                with self.subTest(ready=ready), mock_popen() as popen:
+                    st, body = self.jreq("POST", "/api/rl/launch", self.rl(dry_run=False))
+                    self.assertEqual(st, 200, body)
+                    self.assertIs(body["attach_only"], True)
+                    self.assertIs(body["launched"], False)
+                    self.assertIn("backend_ready", body)
+                    self.assertIn("backend_reason", body)
+                    self.assertIs(body["backend_ready"], ready)
+                    if ready:
+                        self.assertIsNone(body["backend_reason"])
+                    else:
+                        self.assertIn("missing flags: --map", body["backend_reason"])
+                    self.assertEqual(self.launcher.calls, [])
+                    popen.assert_not_called()
+
+
+class TestCliDefaultHost(unittest.TestCase):
+    def test_cli_default_host_is_loopback(self):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("gvd_trainer_ui_defaults", CLI_SRC_PATH)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        args = cli.build_parser().parse_args([])
+        self.assertEqual(args.host, "127.0.0.1")
+        self.assertEqual(ta.validate_bind_host(args.host), "127.0.0.1")
+        with tempfile.TemporaryDirectory(prefix="gvd_trainer_cli_") as tmp:
+            with mock.patch.object(ta, "TrainerServer") as server, mock.patch("builtins.print"):
+                server.return_value.base_url = "http://127.0.0.1:8770"
+                rc = cli.main(["--port", "0", "--workspace-root", tmp, "--runs-root", tmp])
+        self.assertEqual(rc, 0)
+        server.assert_called_once()
+        self.assertEqual(server.call_args.kwargs["host"], "127.0.0.1")
 
 def mock_popen():
     from unittest import mock

@@ -450,6 +450,689 @@ def default_launcher(argv: list[str], **kw: Any) -> Any:
 # Static backend availability checks (never imports or executes backends)
 # ---------------------------------------------------------------------------
 
+class _ScanStop(Exception):
+    def __init__(self, flags: set[str] | None = None) -> None:
+        self.flags = set(flags or ())
+
+
+class _ScanReturn(Exception):
+    def __init__(self, value: Any) -> None:
+        self.value = value
+
+
+class _ScanObject:
+    def __init__(self, kind: str, value: Any = None, env: dict | None = None) -> None:
+        self.kind = kind
+        self.value = value
+        self.env = env
+
+    def __repr__(self) -> str:
+        return f"<static {self.kind}>"
+
+
+_SCAN_UNKNOWN = _ScanObject("unknown")
+
+
+def _scan_contains(value: Any) -> bool:
+    if isinstance(value, _ScanObject):
+        return value.kind in ("parser", "group", "subparsers", "subparser")
+    if isinstance(value, (list, tuple)):
+        return any(_scan_contains(v) for v in value)
+    if isinstance(value, dict):
+        return any(_scan_contains(v) for v in value.values())
+    return False
+
+
+def _scan_bindings(nodes: list[ast.AST]) -> set[str]:
+    """Names bound directly in one scope, excluding nested function/class bodies."""
+    names: set[str] = set()
+
+    def visit(n: ast.AST) -> None:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(n.name)
+            return
+        if isinstance(n, ast.Lambda):
+            return
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for child in ast.walk(n):
+                if isinstance(child, ast.NamedExpr):
+                    names.add(child.target.id)
+            return
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            names.add(n.id)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            names.add(n.name)
+        elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+            names.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            names.add(n.rest)
+        for child in ast.iter_child_nodes(n):
+            visit(child)
+
+    for node in nodes:
+        visit(node)
+    return names
+
+
+class _ScanFrame:
+    def __init__(self, module: dict, local: dict | None = None) -> None:
+        self.module = module
+        self.local = local
+
+    def get(self, name: str) -> Any:
+        if self.local is not None and name in self.local:
+            return self.local[name]
+        if name in self.module:
+            return self.module[name]
+        if name in ("SystemExit", "exit", "quit"):
+            return _ScanObject("exit")
+        return _SCAN_UNKNOWN
+
+    def set(self, name: str, value: Any) -> None:
+        if self.local is None:
+            self.module[name] = value
+        else:
+            self.local[name] = value
+
+
+class _ParserScan:
+    """Conservative interpretation of argparse setup up to the first parse_args()."""
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.active: set[int] = set()
+        self.modules: dict[str, dict] = {}
+        self.steps = 0
+
+    def fail(self) -> None:
+        raise _ScanStop()
+
+    def run(self, tree: ast.Module) -> set[str]:
+        module: dict = {"__name__": _ScanObject("main_name")}
+        try:
+            self.block(tree.body, _ScanFrame(module))
+        except _ScanStop as stop:
+            return stop.flags
+        except _ScanReturn:
+            return set()
+        return set()
+
+    def block(self, body: list[ast.stmt], f: _ScanFrame) -> None:
+        for stmt in body:
+            self.steps += 1
+            if self.steps > 20000:
+                self.fail()
+            self.stmt(stmt, f)
+
+    def bind(self, target: ast.AST, value: Any, f: _ScanFrame) -> None:
+        if isinstance(target, ast.Name):
+            if isinstance(value, _ScanObject) and value.kind == "method":
+                self.fail()
+            f.set(target.id, value)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, list) and len(value) == len(target.elts) and not any(
+                    isinstance(t, ast.Starred) for t in target.elts):
+                for t, v in zip(target.elts, value):
+                    self.bind(t, v, f)
+            else:
+                if _scan_contains(value):
+                    self.fail()
+                for n in ast.walk(target):
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+                        f.set(n.id, _SCAN_UNKNOWN)
+                    elif isinstance(n, (ast.Attribute, ast.Subscript)):
+                        self.fail()
+        elif isinstance(target, (ast.Attribute, ast.Subscript)):
+            base = self.expr(target.value, f)
+            if _scan_contains(base) or _scan_contains(value):
+                self.fail()
+            if isinstance(base, _ScanObject) and base.kind in ("argparse", "sys", "constructor"):
+                self.fail()
+        else:
+            self.fail()
+
+    def import_module(self, name: str) -> dict:
+        if name in self.modules:
+            return self.modules[name]
+        parts = name.split(".")
+        if not parts or parts[0] != "python" or not all(p.isidentifier() for p in parts):
+            self.fail()
+        root = BACKEND_ROOT.resolve()
+        path = root.joinpath(*parts).with_suffix(".py")
+        try:
+            resolved = path.resolve()
+            if root not in resolved.parents or not resolved.is_file():
+                self.fail()
+            tree = ast.parse(resolved.read_text(encoding="utf-8-sig"), filename=str(resolved))
+        except (OSError, SyntaxError, ValueError):
+            self.fail()
+        # Only extract helper definitions; imported module initialization is not executed.
+        module: dict = {"__name__": _ScanObject("imported_name")}
+        self.modules[name] = module
+        frame = _ScanFrame(module)
+        for n in tree.body:
+            if isinstance(n, ast.FunctionDef):
+                self.stmt(n, frame) if not n.decorator_list else module.update({n.name: _SCAN_UNKNOWN})
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                self.do_import(n, frame)
+        # A later top-level rebinding makes the exported name ambiguous.
+        counts: dict[str, int] = {}
+        for n in tree.body:
+            for bound in _scan_bindings([n]):
+                counts[bound] = counts.get(bound, 0) + 1
+        for bound, count in counts.items():
+            if count > 1:
+                module[bound] = _SCAN_UNKNOWN
+        for n in tree.body:
+            if isinstance(n, (ast.FunctionDef, ast.Import, ast.ImportFrom)):
+                continue
+            for bound in _scan_bindings([n]):
+                module[bound] = _SCAN_UNKNOWN
+        return module
+
+    def do_import(self, n: ast.Import | ast.ImportFrom, f: _ScanFrame) -> None:
+        if isinstance(n, ast.Import):
+            for alias in n.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if alias.name == "argparse":
+                    f.set(bound, _ScanObject("argparse"))
+                elif alias.name == "sys":
+                    f.set(bound, _ScanObject("sys"))
+                else:
+                    f.set(bound, _SCAN_UNKNOWN)
+            return
+        for alias in n.names:
+            if alias.name == "*":
+                self.fail()
+            bound = alias.asname or alias.name
+            if n.level == 0 and n.module == "argparse" and alias.name == "ArgumentParser":
+                f.set(bound, _ScanObject("constructor"))
+            elif n.level == 0 and n.module and n.module.startswith("python."):
+                f.set(bound, _ScanObject("import", (n.module, alias.name)))
+            else:
+                f.set(bound, _SCAN_UNKNOWN)
+
+    def uncertain(self, n: ast.AST, f: _ScanFrame) -> None:
+        """Skip an unresolved branch only if it cannot invalidate already known parsers."""
+        nodes: list[ast.AST] = []
+
+        def collect(x: ast.AST, top: bool = False) -> None:
+            if not top and isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                return
+            nodes.append(x)
+            for child in ast.iter_child_nodes(x):
+                collect(child)
+
+        collect(n, top=True)
+        ignored: set[int] = set()
+        for x in nodes:
+            if isinstance(x, (ast.Return, ast.Raise, ast.Break, ast.Continue, ast.Global, ast.Nonlocal,
+                              ast.Yield, ast.YieldFrom, ast.Await)):
+                self.fail()
+            if isinstance(x, (ast.Import, ast.ImportFrom)) and any(a.name == "*" for a in x.names):
+                self.fail()
+            if isinstance(x, ast.Call):
+                fn = x.func
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                    receiver = f.get(fn.value.id)
+                    if isinstance(receiver, _ScanObject):
+                        if fn.attr == "add_argument" and receiver.kind in (
+                                "parser", "group", "subparser"):
+                            # Conditional declarations are not guaranteed, so do not count them.
+                            ignored.add(id(fn.value))
+                        elif receiver.kind == "sys" and fn.attr == "exit":
+                            self.fail()
+                elif isinstance(fn, ast.Name):
+                    callee = f.get(fn.id)
+                    if isinstance(callee, _ScanObject) and callee.kind in ("function", "import", "exit"):
+                        self.fail()
+                    elif fn.id in ("exec", "eval", "globals", "setattr", "delattr"):
+                        self.fail()
+        for x in nodes:
+            if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and id(x) not in ignored:
+                value = f.get(x.id)
+                if _scan_contains(value):
+                    self.fail()
+            if isinstance(x, (ast.Attribute, ast.Subscript)) and isinstance(x.ctx, (ast.Store, ast.Del)):
+                base = x.value
+                if isinstance(base, ast.Name):
+                    value = f.get(base.id)
+                    if isinstance(value, _ScanObject) and value.kind in ("argparse", "sys", "constructor"):
+                        self.fail()
+        # Deleted parser objects and writes to aliases are handled through the bindings below.
+        if isinstance(n, ast.If):
+            changed = _scan_bindings(n.body + n.orelse)
+        else:
+            changed = _scan_bindings([n])
+        for name in changed:
+            f.set(name, _SCAN_UNKNOWN)
+
+    def stmt(self, n: ast.stmt, f: _ScanFrame) -> None:
+        if isinstance(n, ast.Pass):
+            return
+        if isinstance(n, ast.Expr):
+            self.expr(n.value, f)
+            return
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            self.do_import(n, f)
+            return
+        if isinstance(n, ast.Assign):
+            value = self.expr(n.value, f)
+            for target in n.targets:
+                self.bind(target, value, f)
+            return
+        if isinstance(n, ast.AnnAssign):
+            if f.local is None or n.value is not None:
+                value = self.expr(n.value, f) if n.value is not None else None
+                if n.value is not None:
+                    self.bind(n.target, value, f)
+            return
+        if isinstance(n, ast.AugAssign):
+            value = self.expr(n.value, f)
+            if _scan_contains(value):
+                self.fail()
+            self.bind(n.target, _SCAN_UNKNOWN, f)
+            return
+        if isinstance(n, ast.Delete):
+            for target in n.targets:
+                if isinstance(target, ast.Name):
+                    f.set(target.id, _SCAN_UNKNOWN)
+                else:
+                    self.fail()
+            return
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for d in n.decorator_list:
+                self.expr(d, f)
+            defaults = [self.expr(d, f) for d in n.args.defaults]
+            kwdefaults = {
+                arg.arg: self.expr(d, f)
+                for arg, d in zip(n.args.kwonlyargs, n.args.kw_defaults) if d is not None
+            }
+            if n.decorator_list or isinstance(n, ast.AsyncFunctionDef) or f.local is not None:
+                # Decorators and closures are not resolved statically.
+                f.set(n.name, _SCAN_UNKNOWN)
+            else:
+                f.set(n.name, _ScanObject("function", (n, defaults, kwdefaults), f.module))
+            return
+        if isinstance(n, ast.ClassDef):
+            # Class bodies execute immediately. Refuse classes that touch parser-related objects.
+            for part in list(n.decorator_list) + list(n.bases) + [k.value for k in n.keywords] + list(n.body):
+                for x in ast.walk(part):
+                    if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load):
+                        value = f.get(x.id)
+                        if _scan_contains(value) or (
+                                isinstance(value, _ScanObject) and value.kind in ("function", "argparse", "constructor")):
+                            self.fail()
+            f.set(n.name, _SCAN_UNKNOWN)
+            return
+        if isinstance(n, ast.If):
+            test = self.expr(n.test, f)
+            if test is None or isinstance(test, (bool, int, float, str, bytes)):
+                if test:
+                    self.block(n.body, f)
+                else:
+                    self.block(n.orelse, f)
+                return
+            self.uncertain(n, f)
+            return
+        if isinstance(n, ast.Return):
+            raise _ScanReturn(self.expr(n.value, f) if n.value is not None else None)
+        if isinstance(n, ast.Raise):
+            if n.exc is not None:
+                value = self.expr(n.exc, f)
+                if _scan_contains(value):
+                    self.fail()
+            self.fail()
+        if isinstance(n, (ast.Global, ast.Nonlocal)):
+            self.fail()
+        if isinstance(n, ast.Assert):
+            test = self.expr(n.test, f)
+            if isinstance(test, (bool, int, str)) and test:
+                return
+            self.fail()
+        self.uncertain(n, f)
+
+    def expr(self, n: ast.AST, f: _ScanFrame) -> Any:
+        if isinstance(n, ast.Constant):
+            return n.value
+        if isinstance(n, ast.Name):
+            return f.get(n.id)
+        if isinstance(n, ast.Attribute):
+            base = self.expr(n.value, f)
+            if isinstance(base, _ScanObject):
+                if base.kind == "argparse" and n.attr == "ArgumentParser":
+                    return _ScanObject("constructor")
+                if base.kind == "sys":
+                    if n.attr == "exit":
+                        return _ScanObject("exit")
+                    if n.attr == "argv":
+                        return _ScanObject("argv")
+                if base.kind in ("parser", "group", "subparsers", "subparser"):
+                    return _ScanObject("method", (base, n.attr))
+                if base.kind in ("argparse", "sys"):
+                    return _SCAN_UNKNOWN
+                if base.kind == "method":
+                    self.fail()
+            return _SCAN_UNKNOWN
+        if isinstance(n, (ast.List, ast.Tuple, ast.Set)):
+            values = [self.expr(e.value if isinstance(e, ast.Starred) else e, f) for e in n.elts]
+            if isinstance(n, ast.Set):
+                return tuple(values) if not _scan_contains(values) else self._escaped()
+            return values
+        if isinstance(n, ast.Dict):
+            for key, value in zip(n.keys, n.values):
+                k = self.expr(key, f) if key is not None else None
+                v = self.expr(value, f)
+                if _scan_contains(k) or _scan_contains(v):
+                    self.fail()
+            return _SCAN_UNKNOWN
+        if isinstance(n, ast.Call):
+            return self.call(n, f)
+        if isinstance(n, ast.Compare):
+            left = self.expr(n.left, f)
+            if len(n.ops) == 1:
+                right = self.expr(n.comparators[0], f)
+                op = n.ops[0]
+                if isinstance(left, _ScanObject) and left.kind == "main_name":
+                    left = "__main__"
+                if isinstance(right, _ScanObject) and right.kind == "main_name":
+                    right = "__main__"
+                literal = (str, int, float, bool, type(None))
+                if isinstance(left, literal) and isinstance(right, literal):
+                    try:
+                        if isinstance(op, ast.Eq):
+                            return left == right
+                        if isinstance(op, ast.NotEq):
+                            return left != right
+                    except Exception:
+                        pass
+                if (isinstance(op, (ast.In, ast.NotIn)) and isinstance(left, literal)
+                        and isinstance(right, list)
+                        and all(isinstance(v, literal) for v in right)):
+                    return (left in right) if isinstance(op, ast.In) else (left not in right)
+                if _scan_contains(left) or _scan_contains(right):
+                    self.fail()
+                return _SCAN_UNKNOWN
+            for comp in n.comparators:
+                self.expr(comp, f)
+            return _SCAN_UNKNOWN
+        if isinstance(n, ast.UnaryOp):
+            value = self.expr(n.operand, f)
+            if isinstance(n.op, ast.Not):
+                if value is None or isinstance(value, (bool, int, float, str, bytes)):
+                    return not value
+                return _SCAN_UNKNOWN
+            if isinstance(value, (int, float)) and isinstance(n.op, (ast.USub, ast.UAdd)):
+                return -value if isinstance(n.op, ast.USub) else +value
+            return _SCAN_UNKNOWN
+        if isinstance(n, ast.BoolOp):
+            value: Any = _SCAN_UNKNOWN
+            for i, part in enumerate(n.values):
+                value = self.expr(part, f)
+                known = value is None or isinstance(value, (bool, int, float, str, bytes))
+                if known:
+                    if isinstance(n.op, ast.And) and not value:
+                        return value
+                    if isinstance(n.op, ast.Or) and value:
+                        return value
+                    continue
+                remaining = n.values[i + 1:]
+                if remaining:
+                    self.uncertain_expressions(remaining, f)
+                return _SCAN_UNKNOWN
+            return value
+        if isinstance(n, ast.IfExp):
+            test = self.expr(n.test, f)
+            if test is None or isinstance(test, (bool, int, float, str, bytes)):
+                return self.expr(n.body if test else n.orelse, f)
+            self.uncertain_expressions([n.body, n.orelse], f)
+            return _SCAN_UNKNOWN
+        if isinstance(n, ast.NamedExpr):
+            value = self.expr(n.value, f)
+            self.bind(n.target, value, f)
+            return value
+        if isinstance(n, ast.Subscript):
+            base = self.expr(n.value, f)
+            index = self.expr(n.slice, f)
+            if isinstance(base, _ScanObject) and base.kind == "argv":
+                if (isinstance(n.slice, ast.Slice) and isinstance(n.slice.lower, ast.Constant)
+                        and n.slice.lower.value == 1 and n.slice.upper is None and n.slice.step is None):
+                    return _ScanObject("command_args")
+                return _SCAN_UNKNOWN
+            if _scan_contains(base) or _scan_contains(index):
+                self.fail()
+            return _SCAN_UNKNOWN
+        if isinstance(n, ast.Slice):
+            for part in (n.lower, n.upper, n.step):
+                if part is not None:
+                    self.expr(part, f)
+            return _SCAN_UNKNOWN
+        if isinstance(n, ast.Lambda):
+            defaults = list(n.args.defaults) + [d for d in n.args.kw_defaults if d is not None]
+            for d in defaults:
+                self.expr(d, f)
+            return _SCAN_UNKNOWN
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            self.uncertain_expressions([n], f)
+            return _SCAN_UNKNOWN
+
+        # Other expressions: evaluate children in order and forget the resulting value.
+        if isinstance(n, (ast.Yield, ast.YieldFrom, ast.Await, ast.Starred)):
+            self.fail()
+        for child in ast.iter_child_nodes(n):
+            if isinstance(child, ast.expr):
+                value = self.expr(child, f)
+                if _scan_contains(value):
+                    self.fail()
+        return _SCAN_UNKNOWN
+
+    def _escaped(self) -> Any:
+        self.fail()
+
+    def uncertain_expressions(self, nodes: list[ast.AST], f: _ScanFrame) -> None:
+        wrapper = ast.If(test=ast.Constant(value=None),
+                         body=[ast.Expr(value=n) for n in nodes], orelse=[])
+        self.uncertain(wrapper, f)
+
+    def call(self, n: ast.Call, f: _ScanFrame) -> Any:
+        fn = self.expr(n.func, f)
+        args: list[Any] = []
+        unpacked = False
+        for arg in n.args:
+            if isinstance(arg, ast.Starred):
+                unpacked = True
+                args.append(self.expr(arg.value, f))
+            else:
+                args.append(self.expr(arg, f))
+        kwargs: dict[str, Any] = {}
+        for kw in n.keywords:
+            value = self.expr(kw.value, f)
+            if kw.arg is None:
+                unpacked = True
+                kwargs[f"**{len(kwargs)}"] = value
+            else:
+                kwargs[kw.arg] = value
+
+        kind = fn.kind if isinstance(fn, _ScanObject) else ""
+        values = args + list(kwargs.values())
+
+        if kind == "constructor":
+            if unpacked or args:
+                self.fail()
+            if "prefix_chars" in kwargs and kwargs["prefix_chars"] != "-":
+                self.fail()
+            if "parents" in kwargs:
+                self.fail()
+            return _ScanObject("parser", set())
+
+        if kind == "method":
+            receiver, method = fn.value
+            owner = receiver.value if receiver.kind == "group" else receiver
+            if method == "add_argument" and receiver.kind in ("parser", "group", "subparser"):
+                if unpacked:
+                    self.fail()
+                options = [a for a in args if isinstance(a, str)]
+                if (options and len(options) == len(args) and options[0].startswith("-")):
+                    flags = {a for a in options if a.startswith("--") and len(a) > 2}
+                    if receiver.kind in ("parser", "group"):
+                        owner.value.update(flags)
+                return _SCAN_UNKNOWN
+            if method in ("add_argument_group", "add_mutually_exclusive_group") and receiver.kind in (
+                    "parser", "group", "subparser"):
+                if any(_scan_contains(v) for v in values):
+                    self.fail()
+                return _ScanObject("group", owner) if receiver.kind != "subparser" else receiver
+            if method == "add_subparsers" and receiver.kind in ("parser", "subparser"):
+                if any(_scan_contains(v) for v in values):
+                    self.fail()
+                return _ScanObject("subparsers")
+            if method == "add_parser" and receiver.kind == "subparsers":
+                if any(_scan_contains(v) for v in values):
+                    self.fail()
+                return _ScanObject("subparser", set())
+            if method == "set_defaults" and receiver.kind in ("parser", "group"):
+                if any(_scan_contains(v) for v in values):
+                    self.fail()
+                return None
+            if method == "parse_args" and receiver.kind == "parser":
+                if unpacked or len(args) > 1 or set(kwargs) - {"args"} or (args and kwargs):
+                    self.fail()
+                supplied = args[0] if args else kwargs.get("args")
+                if supplied is not None and not (
+                        isinstance(supplied, _ScanObject) and supplied.kind == "command_args"):
+                    self.fail()
+                raise _ScanStop(set(receiver.value))
+            self.fail()
+
+        imported = False
+        if kind == "import":
+            imported = True
+            module_name, attr = fn.value
+            module = self.import_module(module_name)
+            fn = module.get(attr, _SCAN_UNKNOWN)
+            kind = fn.kind if isinstance(fn, _ScanObject) else ""
+
+        if kind == "function":
+            if unpacked:
+                self.fail()
+            if not imported and not any(_scan_contains(v) for v in values) and self.is_auxiliary(fn):
+                return _SCAN_UNKNOWN
+            return self.invoke(fn, args, kwargs)
+
+        if kind == "exit":
+            self.fail()
+
+        if any(_scan_contains(v) for v in values):
+            self.fail()
+        if isinstance(n.func, ast.Name) and n.func.id in ("exec", "eval", "globals", "setattr", "delattr", "locals", "vars"):
+            self.fail()
+        return _SCAN_UNKNOWN
+
+    def is_auxiliary(self, fn: _ScanObject) -> bool:
+        # A helper that cannot reach argparse or an existing parser only supplies values.
+        seen: set[int] = set()
+
+        def check(obj: _ScanObject) -> bool:
+            node = obj.value[0]
+            if id(node) in seen:
+                return True
+            seen.add(id(node))
+            env = obj.env or {}
+            for x in ast.walk(node):
+                if isinstance(x, (ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom)):
+                    if isinstance(x, (ast.Global, ast.Nonlocal)):
+                        return False
+                    if isinstance(x, ast.Import) and any(a.name in ("argparse", "sys") for a in x.names):
+                        return False
+                    if isinstance(x, ast.ImportFrom) and (
+                            x.module in ("argparse", "sys") or any(a.name == "*" for a in x.names)):
+                        return False
+                if isinstance(x, ast.Attribute) and x.attr in (
+                        "add_argument", "parse_args", "parse_known_args", "ArgumentParser", "_actions"):
+                    return False
+                if isinstance(x, ast.Name):
+                    if x.id in ("exec", "eval", "globals", "setattr", "delattr", "locals", "vars", "exit", "quit"):
+                        return False
+                    value = env.get(x.id, _SCAN_UNKNOWN)
+                    if _scan_contains(value):
+                        return False
+                    if isinstance(value, _ScanObject):
+                        if value.kind in ("argparse", "constructor", "exit", "import", "method"):
+                            return False
+                        if value.kind == "function" and not check(value):
+                            return False
+            return True
+
+        return check(fn)
+
+    def invoke(self, fn: _ScanObject, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        node, defaults, kwdefaults = fn.value
+        if self.depth >= 20 or id(node) in self.active:
+            self.fail()
+        a = node.args
+        if a.vararg or a.kwarg:
+            self.fail()
+        positional = list(a.posonlyargs) + list(a.args)
+        if len(args) > len(positional):
+            self.fail()
+
+        local_names = _scan_bindings(node.body)
+        for arg in positional + list(a.kwonlyargs):
+            local_names.add(arg.arg)
+        local = {name: _SCAN_UNKNOWN for name in local_names}
+        bound: dict[str, Any] = {}
+        if defaults:
+            for arg, default in zip(positional[-len(defaults):], defaults):
+                bound[arg.arg] = default
+        bound.update(kwdefaults)
+        for arg, value in zip(positional, args):
+            bound[arg.arg] = value
+        positional_only = {arg.arg for arg in a.posonlyargs}
+        allowed = {arg.arg for arg in list(a.args) + list(a.kwonlyargs)}
+        for name, value in kwargs.items():
+            if name not in allowed or name in positional_only:
+                self.fail()
+            if name in [arg.arg for arg in positional[:len(args)]]:
+                self.fail()
+            bound[name] = value
+        for name in [arg.arg for arg in positional + list(a.kwonlyargs)]:
+            if name not in bound:
+                self.fail()
+        local.update(bound)
+
+        # Generators do not execute when called. Closures over other functions are not modeled.
+        stack: list[ast.AST] = list(node.body)
+        while stack:
+            x = stack.pop()
+            if isinstance(x, (ast.Yield, ast.YieldFrom, ast.Await)):
+                self.fail()
+            if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            stack.extend(ast.iter_child_nodes(x))
+
+        frame = _ScanFrame(fn.env if fn.env is not None else {}, local)
+        self.depth += 1
+        self.active.add(id(node))
+        try:
+            self.block(node.body, frame)
+        except _ScanReturn as ret:
+            return ret.value
+        finally:
+            self.depth -= 1
+            self.active.remove(id(node))
+        return None
+
+
+def _entrypoint_parser_flags(tree: ast.Module) -> set[str]:
+    try:
+        return _ParserScan().run(tree)
+    except (RecursionError, SyntaxError, ValueError, TypeError, AttributeError):
+        return set()
+
+
 def default_backend_checker(kind: str, argv: list[str]) -> str | None:
     """Return a failure detail, or None when the backend is available."""
     paths = {
@@ -468,17 +1151,7 @@ def default_backend_checker(kind: str, argv: list[str]) -> str | None:
     except (OSError, SyntaxError, ValueError, RecursionError):
         return f"{rel}: cannot read or parse backend"
 
-    supported: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
-        name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else None
-        if name != "add_argument":
-            continue
-        for arg in node.args:
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
-                supported.add(arg.value)
+    supported = _entrypoint_parser_flags(tree)
 
     # The generated supervisor command alternates option/value pairs, followed by
     # boolean flags. Skip values so a user-supplied name cannot be treated as a flag.

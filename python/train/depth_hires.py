@@ -241,6 +241,29 @@ def build_depth_hires_head(
             self.register_buffer("geom_full", torch.from_numpy(geom))  # (1, 3, 48, 64)
             self.register_buffer("log_dg_full", torch.from_numpy(log_dg[None, None, ...]))  # (1, 1, 48, 64)
 
+        def check_checkpoint(self, state_dict: Any, prefix: str = "") -> None:
+            # Reject a legacy softplus head before copying any tensor.
+            present = [k for k in state_dict if isinstance(k, str) and k.startswith(prefix)]
+            if not present:
+                return  # an absent head is left to load_state_dict(strict=...)
+            missing = [n for n in ("geom_full", "log_dg_full") if prefix + n not in state_dict]
+            smooth = state_dict.get(prefix + "smooth.weight")
+            want = tuple(self.smooth.weight.shape)
+            got = tuple(smooth.shape) if smooth is not None and hasattr(smooth, "shape") else None
+            if missing or (got is not None and got != want):
+                raise RuntimeError(
+                    f"incompatible depth_hires checkpoint at '{prefix or '<head>'}': "
+                    "expected the ground-plane log-residual DepthHiresHead, found an old or incomplete head "
+                    f"(missing={missing}, smooth.weight shape={got}, expected={want}); "
+                    "retrain the depth_hires head, the old softplus weights cannot be loaded"
+                )
+
+        def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+            self.check_checkpoint(state_dict, prefix)
+            super()._load_from_state_dict(
+                state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+            )
+
         def forward(self, pyramid: list[Any]) -> tuple[Any, Any]:
             c2, c3, c4 = pyramid[-3:]
             if self.detach_stem:

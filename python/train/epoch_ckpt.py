@@ -359,6 +359,9 @@ def load_into_net(net: Any, weights: Mapping[str, Any]) -> None:
     """Copy every weight; a missing or extra key raises (no silent partial load)."""
     import torch
 
+    head = getattr(net, "depth_hires_head", None)
+    if head is not None:
+        head.check_checkpoint(weights, "depth_hires_head.")
     current = net.state_dict()
     extra = [key for key in weights if key not in current]
     missing = [key for key in current if key not in weights]

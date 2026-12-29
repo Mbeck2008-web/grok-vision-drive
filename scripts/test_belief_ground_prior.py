@@ -2,8 +2,8 @@
 """B24 / P18 PR1: ground-plane log-residual DepthHiresHead (python/train/depth_hires.py).
 
 Checks:
-  test_collapsed_range_clip015      depth p90-p10 over valid cells, mean over the 64 clip015 GT
-                                    frames, must be > 20 m (P16 baseline: ~3.5 m pancake)
+  test_collapsed_range_clip015      depth p90-p10 over valid cells on a clip015 GT slice must be > 20 m
+                                    and within a ratio of the GT spread; abs-rel and RMSE vs GT bounded
   test_detach_stem_zero_grad        detach_stem=True (default): exactly zero grad into stem params;
                                     detach_stem=False: nonzero stem grad
   test_ground_prior_from_cameras    prior from clip015 cameras.json == P18 d_ground; nominal fallback
@@ -16,6 +16,7 @@ Torch checks skip visibly without torch.
 # gvd-ci: requires torch
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
@@ -27,26 +28,35 @@ for p in (str(ROOT), str(ROOT / "scripts")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import numpy as np  # noqa: E402
+from gvd_test_env import skip_check  # noqa: E402
 
-try:
-    from gvd_test_env import skip_check  # noqa: E402
-except ImportError:  # stdlib fallback: still print the skip
-    def skip_check(name: str, reason: str) -> None:
-        print(f"SKIP-CHECK {Path(sys.argv[0]).name} {name}: {reason}", flush=True)
+_MISSING = []
+for _name in ("numpy", "torch"):
+    try:
+        __import__(_name)
+    except ImportError:
+        _MISSING.append(_name)
+np = sys.modules["numpy"] if "numpy" not in _MISSING else None
 
-FIXTURE = ROOT / "tests" / "fixtures" / "belief_ground_prior" / "clip015_gt_main_crops_48x64.npz"
+FIXTURE = ROOT / "tests" / "fixtures" / "belief_ground_prior" / "clip015_gt_slice.npz"
 CLIP015_CAMERAS = Path(os.environ.get("GVD_CLIP015_DIR", "/workspace/rv-preview-run/clips/clip015")) / "cameras.json"
 STEM_CHANNELS = (16, 24, 32, 48)  # P16 / P18 belief model at scale 0.25
 RANGE_MIN_M = 20.0
 
+# The untrained head starts at the P18 prior, including its 80 m far band above the horizon.
+# Measured on this slice: spread / GT spread = 1.863, mean abs-rel = 0.519, mean RMSE = 24.34 m.
+# Upper spread bound adds about 10%; error bounds add about 15%. The old fresh head measured
+# abs-rel 0.88 and RMSE 32.3 m on the same slice, so it fails both error bounds.
+SPREAD_GT_MAX_RATIO = 2.05
+ABSREL_MAX = 0.60
+RMSE_MAX_M = 28.0
 
 def _torch():
     try:
         import torch
     except ImportError:
         return None
-    torch.set_num_threads(int(os.environ.get("GVD_TEST_THREADS", "2")))
+    torch.set_num_threads(1)
     return torch
 
 
@@ -63,8 +73,15 @@ def _belief_net(torch, seed: int = 0):
 def _fixture():
     if not FIXTURE.is_file():
         return None
-    z = np.load(FIXTURE)
-    return z["crops"], z["valid"].astype(bool)
+    with np.load(FIXTURE, allow_pickle=False) as z:
+        gt = z["gt_cm"].astype(np.float32) / 100.0
+        valid = gt > 0.0
+        cameras = json.loads(z["cameras"].tobytes().decode("ascii"))
+        step = int(z["step"][0])
+        frames = z["frame_idx"].astype(int)
+    # Seeded stand-in input: the zero-initialised head outputs the prior for any image.
+    crops = np.random.default_rng(0).integers(0, 256, (len(gt), 3, 48, 64), dtype=np.uint8)
+    return crops, valid, gt, cameras, step, frames
 
 
 def _head_depth_on_crops(torch, net, head, crops):
@@ -82,7 +99,7 @@ def _head_depth_on_crops(torch, net, head, crops):
     return np.concatenate(out, axis=0)
 
 
-def _mean_range(depth: np.ndarray, valid: np.ndarray) -> tuple[float, float, float, float]:
+def _mean_range(depth, valid):
     rows = []
     for d, v in zip(depth, valid):
         vals = d[v] if v.any() else d.ravel()
@@ -96,18 +113,39 @@ def test_collapsed_range_clip015() -> None:
     if torch is None:
         skip_check("test_collapsed_range_clip015", "torch not installed")
         return
+    from python.train.depth_hires import build_depth_hires_head
+
     fx = _fixture()
     if fx is None:
         raise AssertionError(f"missing fixture {FIXTURE}")
-    crops, valid = fx
-    assert crops.shape == (64, 3, 48, 64) and valid.shape == (64, 48, 64), (crops.shape, valid.shape)
+    crops, valid, gt, cameras, step, frames = fx
+    assert valid.any() and len(valid) == len(frames) and len(frames) >= 4
+    assert gt.shape == (len(frames), len(range(0, 48, step)), len(range(0, 64, step))), gt.shape
     net = _belief_net(torch)
-    head = net.depth_hires_head
-    depth = _head_depth_on_crops(torch, net, head, crops)
-    p10, p50, p90, rng = _mean_range(depth, valid)
-    print(f"collapsed-range: clip015 64 GT frames valid-cell mean p10={p10:.3f} p50={p50:.3f} p90={p90:.3f} "
-          f"p90-p10={rng:.3f} m (bar > {RANGE_MIN_M} m)")
-    assert rng > RANGE_MIN_M, f"depth collapsed: p90-p10={rng:.3f} m <= {RANGE_MIN_M} m"
+    depth = _head_depth_on_crops(torch, net, net.depth_hires_head, crops)[:, ::step, ::step]
+    calibrated = build_depth_hires_head(STEM_CHANNELS, cameras=cameras)
+    depth_cal = _head_depth_on_crops(torch, net, calibrated, crops)[:, ::step, ::step]
+    gt_rng = _mean_range(gt, valid)[3]
+    for name, d in (("default", depth), ("calibrated", depth_cal)):
+        p10, p50, p90, rng = _mean_range(d, valid)
+        ar = float(np.mean([np.mean(np.abs(x[v] - g[v]) / np.maximum(g[v], 0.1))
+                            for x, g, v in zip(d, gt, valid)]))
+        rm = float(np.mean([np.sqrt(np.mean((x[v] - g[v]) ** 2)) for x, g, v in zip(d, gt, valid)]))
+        print(f"collapsed-range ({name}): clip015 {len(frames)} GT frames valid-cell mean p10={p10:.3f} "
+              f"p50={p50:.3f} p90={p90:.3f} p90-p10={rng:.3f} m; GT p90-p10={gt_rng:.3f} m "
+              f"ratio={rng / gt_rng:.3f}; abs-rel={ar:.4f} RMSE={rm:.3f} m")
+    assert _mean_range(depth, valid)[3] > RANGE_MIN_M, (
+        f"depth collapsed: p90-p10={_mean_range(depth, valid)[3]:.3f} m <= {RANGE_MIN_M} m")
+    assert _mean_range(depth_cal, valid)[3] > RANGE_MIN_M, "calibrated depth collapsed"
+    for name, d in (("default", depth), ("calibrated", depth_cal)):
+        rng = _mean_range(d, valid)[3]
+        ar = float(np.mean([np.mean(np.abs(x[v] - g[v]) / np.maximum(g[v], 0.1))
+                            for x, g, v in zip(d, gt, valid)]))
+        rm = float(np.mean([np.sqrt(np.mean((x[v] - g[v]) ** 2)) for x, g, v in zip(d, gt, valid)]))
+        assert rng <= SPREAD_GT_MAX_RATIO * gt_rng, (
+            f"{name}: depth spread {rng:.3f} m > {SPREAD_GT_MAX_RATIO} x GT spread {gt_rng:.3f} m")
+        assert ar <= ABSREL_MAX, f"{name}: mean abs-rel {ar:.4f} > {ABSREL_MAX}"
+        assert rm <= RMSE_MAX_M, f"{name}: mean RMSE {rm:.3f} m > {RMSE_MAX_M}"
 
 
 def _stem_grad_sum(torch, detach: bool | None) -> tuple[float, bool]:
@@ -342,6 +380,128 @@ def test_geom_channels_and_params() -> None:
     print(f"geom: smooth in_channels 35, geom_full (1,3,48,64), head params {n} = 12802 + 864 OK")
 
 
+def _old_shape_head(torch, new_head):
+    """State dict of the pre-B24 softplus head: width -> width smooth, no geometry buffers."""
+    sd = {k: v.detach().clone() for k, v in new_head.state_dict().items()
+          if k not in ("geom_full", "log_dg_full")}
+    width = int(sd["smooth.weight"].shape[0])
+    sd["smooth.weight"] = sd["smooth.weight"][:, :width].clone()
+    for v in sd.values():
+        v.fill_(0.25)
+    return sd
+
+
+def test_old_checkpoint_rejected() -> None:
+    torch = _torch()
+    if torch is None:
+        skip_check("test_old_checkpoint_rejected", "torch not installed")
+        return
+    from python.train.depth_hires import build_depth_hires_head
+    from python.train.epoch_ckpt import load_into_net
+
+    net = _belief_net(torch, seed=2)
+    head = net.depth_hires_head
+    old = _old_shape_head(torch, head)
+    assert tuple(old["smooth.weight"].shape) == (32, 32, 3, 3)
+
+    full_new = {k: v.detach().clone() for k, v in net.state_dict().items()}
+    full_old = {k: v.clone() for k, v in full_new.items() if not k.startswith("depth_hires_head.")}
+    for k in full_old:
+        if k.startswith("stem.") and full_old[k].is_floating_point():
+            full_old[k].add_(1.0)  # makes any partial copy into the stem visible
+            break
+    full_old.update({"depth_hires_head." + k: v.clone() for k, v in old.items()})
+    before = {k: v.detach().clone() for k, v in net.state_dict().items()}
+
+    attempts = [
+        ("head strict", lambda: head.load_state_dict(old)),
+        ("head strict=False", lambda: head.load_state_dict(old, strict=False)),
+        ("SceneNet strict", lambda: net.load_state_dict(full_old)),
+        ("SceneNet strict=False", lambda: net.load_state_dict(full_old, strict=False)),
+        ("epoch checkpoint", lambda: load_into_net(net, {k: v.numpy() for k, v in full_old.items()})),
+    ]
+    # Matching smooth shape alone must not allow a checkpoint without the geometry buffers.
+    missing_buf = {k: v.clone() for k, v in head.state_dict().items() if k != "log_dg_full"}
+    attempts.append(("missing geometry", lambda: head.load_state_dict(missing_buf, strict=False)))
+    wrong_shape = {k: v.clone() for k, v in head.state_dict().items()}
+    wrong_shape["smooth.weight"] = old["smooth.weight"].clone()
+    attempts.append(("wrong smooth shape", lambda: head.load_state_dict(wrong_shape, strict=False)))
+
+    for name, attempt in attempts:
+        try:
+            attempt()
+        except RuntimeError as exc:
+            msg = str(exc)
+            assert "incompatible depth_hires checkpoint" in msg and "retrain the depth_hires head" in msg, (name, msg)
+            print(f"old checkpoint ({name}): {msg}")
+        else:
+            raise AssertionError(f"{name}: old or incomplete depth_hires checkpoint loaded without an error")
+        now = net.state_dict()
+        changed = [k for k in before if not torch.equal(before[k], now[k])]
+        assert not changed, f"{name}: rejected load changed tensors: {changed[:5]}"
+
+    # A current checkpoint still round-trips, and an unrelated non-strict load keeps old behavior.
+    clone = build_depth_hires_head(STEM_CHANNELS)
+    clone.load_state_dict(head.state_dict())
+    assert all(torch.equal(clone.state_dict()[k], v) for k, v in head.state_dict().items())
+    net.load_state_dict(full_new)
+    stem_only = {k: v for k, v in full_new.items() if k.startswith("stem.")}
+    result = net.load_state_dict(stem_only, strict=False)
+    assert any(k.startswith("depth_hires_head.") for k in result.missing_keys)
+    print("old checkpoint: rejected before copying; current checkpoint round-trips OK")
+
+
+def test_depth_hires_default_off() -> None:
+    torch = _torch()
+    if torch is None:
+        skip_check("test_depth_hires_default_off", "torch not installed")
+        return
+    import inspect
+
+    from python.train import trainer2_recipe
+    from python.train.cam_strip import HEAD_NAMES, parse_heads
+    from python.train.epoch_ckpt import build_net
+    from python.train.scene_net import SceneNet
+    from python.train.train_scene import build_parser
+
+    assert inspect.signature(SceneNet.__init__).parameters["depth_hires"].default is False
+    for net in (SceneNet(cams=("main",), scale=0.25), SceneNet(cams=("main",), scale=0.25, aux_sensors=True)):
+        assert net.depth_hires is False
+        assert not hasattr(net, "depth_hires_head")
+        assert not any(k.startswith("depth_hires_head.") for k in net.state_dict())
+        assert ":depth_hi=" not in str(getattr(net, "pause_arch", ""))
+    assert "depth_hires" not in HEAD_NAMES
+    assert "depth_hires" not in parse_heads("") and "depth_hires" not in parse_heads("lane_gt")
+    assert "depth_hires" not in build_parser().parse_args([]).heads.split(",")
+    assert parse_heads("lane_gt,depth_hires") == ("lane_gt", "depth_hires")
+    for stage in trainer2_recipe.STAGES:
+        cfg = trainer2_recipe.stage_train_kwargs(stage)
+        assert "depth_hires" not in (cfg.get("heads") or ()), (stage, cfg)
+    rebuilt = build_net({"cams": ["main"], "scale": 0.25, "backbone": "scratch"}, {})
+    assert rebuilt.depth_hires is False and not hasattr(rebuilt, "depth_hires_head")
+    on = SceneNet(cams=("main",), scale=0.25, aux_sensors=True, depth_hires=True)
+    assert on.depth_hires is True and hasattr(on, "depth_hires_head")
+    print("default off: SceneNet, CLI --heads, head parser, recipe stages and metadata rebuild; explicit opt-in enables it OK")
+
+
+def _skip_without_deps(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapped():
+        if _MISSING:
+            skip_check(fn.__name__, " and ".join(_MISSING) + " not installed")
+            return
+        return fn()
+
+    return wrapped
+
+
+for _test_name, _test_fn in list(globals().items()):
+    if _test_name.startswith("test_") and callable(_test_fn):
+        globals()[_test_name] = _skip_without_deps(_test_fn)
+
+
 TESTS = (
     test_collapsed_range_clip015,
     test_detach_stem_zero_grad,
@@ -349,6 +509,8 @@ TESTS = (
     test_zero_init_outputs_prior,
     test_bounded_log_residual,
     test_geom_channels_and_params,
+    test_old_checkpoint_rejected,
+    test_depth_hires_default_off,
 )
 
 
@@ -361,7 +523,11 @@ def main() -> int:
             failed += 1
             print(f"FAIL {fn.__name__}: {type(exc).__name__}: {exc}")
         else:
-            print(f"PASS {fn.__name__}")
+            if not _MISSING:
+                print(f"PASS {fn.__name__}")
+    if _MISSING:
+        print(f"{len(TESTS)} checks skipped")
+        return 1 if failed else 0
     print(f"{len(TESTS) - failed}/{len(TESTS)} checks passed")
     return 1 if failed else 0
 

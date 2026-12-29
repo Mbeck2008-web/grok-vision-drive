@@ -18,6 +18,7 @@ Checks (python/train/depth_hires.py, opt-in ``--aux-depth --heads ...,depth_hire
   check_fpn_norm_relu_bilinear        GroupNorm(num_groups=4) + post-smooth ReLU + bilinear upsample at scale 1 and 0.5: types/order, every interpolate is bilinear with align_corners False/None, 2x not 2x2-constant, non-neg pre-head
 Torch checks skip visibly without torch.
 """
+# gvd-ci: requires torch
 from __future__ import annotations
 
 import os
@@ -31,7 +32,10 @@ for p in (str(ROOT), str(ROOT / "scripts")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import numpy as np  # noqa: E402
+try:
+    import numpy as np  # noqa: E402
+except ImportError:
+    np = None
 
 from gvd_test_env import skip_check  # noqa: E402
 
@@ -806,6 +810,11 @@ def main() -> int:
         check_depth_floor_on_negative_logits,
         check_fpn_norm_relu_bilinear,
     )
+    if np is None:
+        for check in checks:
+            skip_check(check.__name__, "numpy not installed (this suite also needs torch)")
+        print(f"{len(checks)} checks skipped")
+        return 0
     failed = 0
     for check in checks:
         try:
@@ -815,6 +824,11 @@ def main() -> int:
             print(f"FAIL {check.__name__}: {type(exc).__name__}: {exc}")
     print(f"{len(checks) - failed}/{len(checks)} checks passed")
     return 1 if failed else 0
+
+
+def test_trainer2_depth_hires() -> None:
+    """pytest entry point: the script's checks are named check_* for the offline runner."""
+    assert main() == 0
 
 
 if __name__ == "__main__":

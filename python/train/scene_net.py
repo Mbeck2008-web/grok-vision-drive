@@ -2438,6 +2438,14 @@ if torch is not None:
                 return checkpoint(self._token, image, use_reentrant=False)
             return self._token(image)
 
+        def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+            head = getattr(self, "depth_hires_head", None)
+            if head is not None:
+                head.check_checkpoint(state_dict, prefix + "depth_hires_head.")
+            super()._load_from_state_dict(
+                state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+            )
+
         def _token(self, image: Any) -> tuple[Any, Any]:
             parts = []
             main_feat = None

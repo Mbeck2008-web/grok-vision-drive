@@ -1,6 +1,9 @@
-clip015_gt_main_crops_48x64.npz: the main-camera sector of the P16 belief
-input strip (SceneNet scale 0.25, 48x64 RGB uint8, crops[i, 3, 48, 64]) for the
-64 clip015 GT frames f = 11, 14, ..., 200 (P18 schedule), plus the 48x64
-depth_hires valid mask of each frame (valid[i, 48, 64] bool). Derived from
-/workspace/rv-preview-run/clips/clip015 with the P16 exp1 load_clip strip
-builder. Used by scripts/test_belief_ground_prior.py (B24, P18 PR1).
+clip015_gt_slice.npz: depth ground truth for 16 evenly spaced frames of the
+64-frame P18 schedule (frames f = 11, 14, ..., 200), using every row and column
+of the 48x64 depth_hires grid. gt_cm is uint16 centimetres; 0 means invalid.
+cameras holds the main camera from clip015/cameras.json.
+The depth test feeds a seeded synthetic RGB input, because a zero-initialised
+head predicts the ground prior for any image.
+Used by scripts/test_belief_ground_prior.py (B24, P18 PR1).
+The full 64-frame RGB and validity fixture used for the original before/after
+trace remains in git history: git show cf8f961e:tests/fixtures/belief_ground_prior/clip015_gt_main_crops_48x64.npz

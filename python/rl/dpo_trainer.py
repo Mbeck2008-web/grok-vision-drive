@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import math
 import os
 import sys
@@ -44,6 +45,8 @@ from python.train.plan_labels import (
     extract_lookahead_action,
     extract_plan_labels,
 )
+
+_LOG = logging.getLogger(__name__)
 
 HARD_MAX_VRAM_GB = 4.0
 BURST_MAX_VRAM_GB = 1.5
@@ -166,8 +169,11 @@ class DPOTrainerConfig:
     max_vram_gb: float | None = None
     max_rss_gb: float = HARD_MAX_RSS_GB
     out_ckpt: Path | str | None = None
+    allow_synthetic_strips: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.allow_synthetic_strips, bool):
+            raise ValueError("allow_synthetic_strips must be a bool")
         self.enabled = bool(self.enabled)
         self.beta = _finite_pos(self.beta, "beta")
         self.lr = _finite_pos(self.lr, "lr")
@@ -288,6 +294,7 @@ class DPOTrainResult:
     estimated_vram_mb: float
     peak_rss_mb: float
     ckpt_path: str | None = None
+    skipped_no_clip: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1055,24 +1062,49 @@ def _extract_side(side: Mapping[str, Any], steps: int) -> tuple[np.ndarray, np.n
     return traj, mask, act, act_valid
 
 
+class _NoUsableClip(Exception):
+    """A record has no usable image and synthetic strips are disabled."""
+
+
+def _load_clip_strip(
+    rec: Mapping[str, Any], frame_index: Any, canvas_h: int, canvas_w: int
+) -> np.ndarray | None:
+    clip_dir = rec.get("clip_dir")
+    if clip_dir is None or frame_index is None:
+        return None
+    try:
+        if not (Path(clip_dir) / "raw_layout.json").is_file():
+            return None
+        from python.train.scene_loader import load_canvas
+
+        bgr = load_canvas(Path(clip_dir), int(frame_index))
+        if bgr is None:
+            return None
+        arr = np.asarray(bgr)
+        if arr.shape != (canvas_h, canvas_w, 3):
+            return None
+        rgb = arr[:, :, ::-1].astype(np.float32) / 255.0
+        if not np.isfinite(rgb).all():
+            return None
+        return np.transpose(rgb, (2, 0, 1)).copy()
+    except Exception:
+        return None
+
+
 def _strip_tensor_for_frame(
     rec: Mapping[str, Any],
     frame_index: int,
     canvas_h: int,
     canvas_w: int,
+    *,
+    allow_synthetic_strips: bool = False,
 ) -> np.ndarray:
     """Return float32 (3, H, W) in [0, 1] for a specific frame_index."""
-    clip_dir = rec.get("clip_dir")
-    if clip_dir is not None and (Path(clip_dir) / "raw_layout.json").is_file():
-        try:
-            from python.train.scene_loader import load_canvas
-
-            bgr = load_canvas(Path(clip_dir), int(frame_index))
-            if bgr is not None:
-                rgb = bgr[:, :, ::-1].astype(np.float32) / 255.0
-                return np.transpose(rgb, (2, 0, 1)).copy()
-        except Exception:
-            pass
+    loaded = _load_clip_strip(rec, frame_index, canvas_h, canvas_w)
+    if loaded is not None:
+        return loaded
+    if not allow_synthetic_strips:
+        raise _NoUsableClip()
     rec_key = str(rec.get("event_id") or rec.get("segment_id") or "0")
     seed_str = f"{rec_key}:f{int(frame_index)}"
     seed = zlib.crc32(seed_str.encode("utf-8")) & 0x7FFFFFFF
@@ -1080,7 +1112,13 @@ def _strip_tensor_for_frame(
     return rng.uniform(0.0, 1.0, size=(3, canvas_h, canvas_w)).astype(np.float32)
 
 
-def _strip_tensor_from_record(rec: Mapping[str, Any], canvas_h: int, canvas_w: int) -> np.ndarray:
+def _strip_tensor_from_record(
+    rec: Mapping[str, Any],
+    canvas_h: int,
+    canvas_w: int,
+    *,
+    allow_synthetic_strips: bool = False,
+) -> np.ndarray:
     """Return float32 ``(3, H, W)`` in ``[0, 1]`` from preloaded strip or clip canvas."""
     strip = rec.get("strip")
     if strip is not None:
@@ -1092,24 +1130,22 @@ def _strip_tensor_from_record(rec: Mapping[str, Any], canvas_h: int, canvas_w: i
             if arr.max() > 1.5:
                 arr = arr / 255.0
             return np.transpose(arr, (2, 0, 1)).astype(np.float32)
-    clip_dir = rec.get("clip_dir")
-    frame_index = rec.get("frame_index")
-    if clip_dir is not None and frame_index is not None and (Path(clip_dir) / "raw_layout.json").is_file():
-        try:
-            from python.train.scene_loader import load_canvas
-
-            bgr = load_canvas(Path(clip_dir), int(frame_index))
-            if bgr is not None:
-                rgb = bgr[:, :, ::-1].astype(np.float32) / 255.0
-                return np.transpose(rgb, (2, 0, 1)).copy()
-        except Exception:
-            pass
-    # Deterministic fallback feature canvas derived from record id when no image exists
+    loaded = _load_clip_strip(rec, rec.get("frame_index"), canvas_h, canvas_w)
+    if loaded is not None:
+        return loaded
+    if not allow_synthetic_strips:
+        raise _NoUsableClip()
+    # Opt-in deterministic fallback feature canvas derived from record id when no image exists
     seed_str = str(rec.get("segment_id") or rec.get("frame_index") or "0")
     seed = zlib.crc32(seed_str.encode("utf-8")) & 0x7FFFFFFF
     rng = np.random.default_rng(seed)
     return rng.uniform(0.0, 1.0, size=(3, canvas_h, canvas_w)).astype(np.float32)
 
+
+def _require_positive_active_frames(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"effective_active_frames must be a positive integer, got {value!r}")
+    return value
 
 def _normalize_records(
     records: Sequence[Mapping[str, Any]],
@@ -1120,10 +1156,13 @@ def _normalize_records(
     include_sim_rewind: bool,
     max_burn_in_frames: int = 10,
     max_active_frames: int = 16,
+    allow_synthetic_strips: bool = False,
+    no_clip_count: list[int] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Validate and normalize raw records into tensor-ready dicts."""
     out: list[dict[str, Any]] = []
     skipped_rewind = 0
+    skipped_no_clip = 0
     for rec in records:
         if bool(rec.get("needs_sim_rewind", False)) and not include_sim_rewind:
             skipped_rewind += 1
@@ -1145,60 +1184,76 @@ def _normalize_records(
         sev = str(rec.get("severity") or ("good" if not is_pair else "non_ideal"))
         lbl = str(rec.get("label") or rec.get("reason") or ("clean" if not is_pair else "unknown"))
         src = str(rec.get("source") or ("sim_rewind" if needs_rw else ("seed" if not is_pair else "offline_cf")))
-        act_strips_raw = rec.get("active_strips")
-        burn_strips_raw = rec.get("burn_in_strips")
-        act_strips_arr: np.ndarray | None
-        if act_strips_raw is not None:
-            act_strips_arr = np.asarray(act_strips_raw, dtype=np.float32)
-        else:
-            act_idx_raw = rec.get("active_frame_indices")
-            if (
-                isinstance(act_idx_raw, Sequence)
-                and not isinstance(act_idx_raw, (str, bytes))
-                and len(act_idx_raw) > 0
-            ):
-                act_indices = [int(i) for i in act_idx_raw]
-                if int(max_active_frames) > 0 and len(act_indices) > int(max_active_frames):
-                    act_indices = act_indices[-int(max_active_frames) :]
-                act_strips_arr = np.stack(
-                    [_strip_tensor_for_frame(rec, fi, canvas_h, canvas_w) for fi in act_indices],
-                    axis=0,
-                )
+        try:
+            act_strips_raw = rec.get("active_strips")
+            burn_strips_raw = rec.get("burn_in_strips")
+            act_strips_arr: np.ndarray | None
+            if act_strips_raw is not None:
+                act_strips_arr = np.asarray(act_strips_raw, dtype=np.float32)
             else:
-                act_strips_arr = None
-        is_seq = act_strips_arr is not None and act_strips_arr.ndim == 4 and act_strips_arr.shape[0] > 0
+                act_idx_raw = rec.get("active_frame_indices")
+                if (
+                    isinstance(act_idx_raw, Sequence)
+                    and not isinstance(act_idx_raw, (str, bytes))
+                    and len(act_idx_raw) > 0
+                ):
+                    act_indices = [int(i) for i in act_idx_raw]
+                    if int(max_active_frames) > 0 and len(act_indices) > int(max_active_frames):
+                        act_indices = act_indices[-int(max_active_frames) :]
+                    act_strips_arr = np.stack(
+                        [_strip_tensor_for_frame(
+                            rec,
+                            fi,
+                            canvas_h,
+                            canvas_w,
+                            allow_synthetic_strips=allow_synthetic_strips,
+                        ) for fi in act_indices],
+                        axis=0,
+                    )
+                else:
+                    act_strips_arr = None
+            is_seq = act_strips_arr is not None and act_strips_arr.ndim == 4 and act_strips_arr.shape[0] > 0
 
-        burn_strips_arr: np.ndarray | None
-        if burn_strips_raw is not None:
-            burn_strips_arr = np.asarray(burn_strips_raw, dtype=np.float32)
-        elif is_seq and int(max_burn_in_frames) > 0:
-            burn_idx_raw = rec.get("burn_in_frame_indices")
-            if (
-                isinstance(burn_idx_raw, Sequence)
-                and not isinstance(burn_idx_raw, (str, bytes))
-                and len(burn_idx_raw) > 0
-            ):
-                burn_indices = [int(i) for i in burn_idx_raw][-int(max_burn_in_frames) :]
-                burn_strips_arr = np.stack(
-                    [_strip_tensor_for_frame(rec, fi, canvas_h, canvas_w) for fi in burn_indices],
-                    axis=0,
-                )
+            burn_strips_arr: np.ndarray | None
+            if burn_strips_raw is not None:
+                burn_strips_arr = np.asarray(burn_strips_raw, dtype=np.float32)
+            elif is_seq and int(max_burn_in_frames) > 0:
+                burn_idx_raw = rec.get("burn_in_frame_indices")
+                if (
+                    isinstance(burn_idx_raw, Sequence)
+                    and not isinstance(burn_idx_raw, (str, bytes))
+                    and len(burn_idx_raw) > 0
+                ):
+                    burn_indices = [int(i) for i in burn_idx_raw][-int(max_burn_in_frames) :]
+                    burn_strips_arr = np.stack(
+                        [_strip_tensor_for_frame(
+                            rec,
+                            fi,
+                            canvas_h,
+                            canvas_w,
+                            allow_synthetic_strips=allow_synthetic_strips,
+                        ) for fi in burn_indices],
+                        axis=0,
+                    )
+                else:
+                    burn_strips_arr = None
             else:
                 burn_strips_arr = None
-        else:
-            burn_strips_arr = None
-        act_dts_raw = rec.get("active_dts")
-        burn_dts_raw = rec.get("burn_in_dts")
-        cw_raw = rec.get("causal_weights")
-        if cw_raw is None:
-            cw_raw = rec.get("causal_credit_weights")
-        cw_arr = np.asarray(cw_raw, dtype=np.float32) if cw_raw is not None else None
+            act_dts_raw = rec.get("active_dts")
+            burn_dts_raw = rec.get("burn_in_dts")
+            cw_raw = rec.get("causal_weights")
+            if cw_raw is None:
+                cw_raw = rec.get("causal_credit_weights")
+            cw_arr = np.asarray(cw_raw, dtype=np.float32) if cw_raw is not None else None
 
-        strip_single = (
-            act_strips_arr[-1]
-            if (is_seq and act_strips_arr is not None and act_strips_arr.ndim == 4 and act_strips_arr.shape[0] > 0)
-            else _strip_tensor_from_record(rec, canvas_h, canvas_w)
-        )
+            strip_single = (
+                act_strips_arr[-1]
+                if (is_seq and act_strips_arr is not None and act_strips_arr.ndim == 4 and act_strips_arr.shape[0] > 0)
+                else _strip_tensor_from_record(rec, canvas_h, canvas_w, allow_synthetic_strips=allow_synthetic_strips)
+            )
+        except _NoUsableClip:
+            skipped_no_clip += 1
+            continue
         out.append(
             {
                 "item_id": str(rec.get("event_id") or rec.get("item_id") or f"rec_{len(out)}"),
@@ -1237,6 +1292,14 @@ def _normalize_records(
                 "margin_gap": float(rec.get("margin_gap", 0.5)),
             }
         )
+    if skipped_no_clip:
+        _LOG.warning(
+            "Skipped %d DPO record(s) with no usable clip canvas or preloaded image; "
+            "set allow_synthetic_strips=True only for tests that need synthetic strips.",
+            skipped_no_clip,
+        )
+    if no_clip_count is not None:
+        no_clip_count[:] = [skipped_no_clip]
     return out, skipped_rewind
 
 
@@ -1664,6 +1727,7 @@ def train_dpo(
     plan_steps = int(getattr(model, "plan_steps", PLAN_STEPS))
     canvas_h = int(getattr(model, "canvas_h", 192))
     canvas_w = int(getattr(model, "canvas_w", 2272))
+    no_clip_count = [0]
     items, skipped_rewind = _normalize_records(
         records,
         plan_steps=plan_steps,
@@ -1672,6 +1736,8 @@ def train_dpo(
         include_sim_rewind=cfg.include_sim_rewind,
         max_burn_in_frames=cfg.burn_in_frames,
         max_active_frames=cfg.active_frames,
+        allow_synthetic_strips=cfg.allow_synthetic_strips is True,
+        no_clip_count=no_clip_count,
     )
 
     seq_act_lens = [
@@ -1687,6 +1753,7 @@ def train_dpo(
         if seq_act_lens
         else 1
     )
+    effective_active_frames = _require_positive_active_frames(effective_active_frames)
     est_vram_bytes = estimate_dpo_vram_bytes(
         model,
         batch_size=cfg.batch_size,
@@ -1712,6 +1779,7 @@ def train_dpo(
             pair_records=0,
             clean_records=0,
             records_skipped_rewind=skipped_rewind,
+            skipped_no_clip=no_clip_count[0],
             initial_loss=0.0,
             final_loss=0.0,
             initial_dpo_loss=0.0,
@@ -1845,6 +1913,7 @@ def train_dpo(
         pair_records=pair_count,
         clean_records=clean_count,
         records_skipped_rewind=skipped_rewind,
+        skipped_no_clip=no_clip_count[0],
         initial_loss=initial_metrics["loss"],
         final_loss=final_metrics["loss"],
         initial_dpo_loss=initial_metrics["dpo_loss"],

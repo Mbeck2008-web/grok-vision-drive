@@ -658,8 +658,8 @@ def test_short_traj_mask_eval_weighting_rss_fallback_and_deterministic_canvas() 
         dpo_mod._resource = orig_res
 
     # Nit #8: deterministic fallback canvas via zlib.crc32 (matches across calls)
-    c1 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16)
-    c2 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16)
+    c1 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16, allow_synthetic_strips=True)
+    c2 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16, allow_synthetic_strips=True)
     assert np.array_equal(c1, c2)
 
     # Minor #6: _eval_dataset does not dilute dpo_loss with clean-only batches
@@ -680,7 +680,12 @@ def test_short_traj_mask_eval_weighting_rss_fallback_and_deterministic_canvas() 
         pair_recs, plan_steps=PLAN_STEPS, canvas_h=192, canvas_w=2272, include_sim_rewind=False
     )
     items_mixed, _ = dpo_mod._normalize_records(
-        pair_recs + clean_recs, plan_steps=PLAN_STEPS, canvas_h=192, canvas_w=2272, include_sim_rewind=False
+        pair_recs + clean_recs,
+        plan_steps=PLAN_STEPS,
+        canvas_h=192,
+        canvas_w=2272,
+        include_sim_rewind=False,
+        allow_synthetic_strips=True,
     )
     m_pairs = dpo_mod._eval_dataset(net, None, items_pairs, cfg, torch.device("cpu"))
     m_mixed = dpo_mod._eval_dataset(net, None, items_mixed, cfg, torch.device("cpu"))

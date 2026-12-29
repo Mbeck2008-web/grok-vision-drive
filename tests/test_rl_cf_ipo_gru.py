@@ -953,6 +953,7 @@ def test_cli_include_sim_rewind_matches_api_default() -> None:
         },
     }
 
+    rec["strip"] = np.full((3, 192, 2272), 0.25, dtype=np.float32).tolist()
     net = SceneNet(plan_head=True)
     res_api = train_dpo(net, [rec], config=DPOTrainerConfig(enabled=True, epochs=1, plan_head_only=True))
     assert res_api.records_used == 1 and res_api.records_skipped_rewind == 0
@@ -1169,6 +1170,7 @@ def test_real_relabeler_jsonl_and_clip_builder_burnin_0_vs_3() -> None:
             "\n".join(json.dumps(r) for r in rows) + "\n",
             encoding="utf-8",
         )
+        _write_r31_frames(cdir)
         out_jsonl = Path(td) / "relabel_prefs.jsonl"
         seg = FlaggedSegment(
             event_id="ev_r3_001",
@@ -1492,3 +1494,343 @@ def test_r3_kill_surviving_mutants_s03_s07_s11_s12_s13_s14_s16_s17() -> None:
     assert len(s17_calls) > 0 and all(s17_calls), (
         f"S17: active_strips without burn_in_strips must still call rollout_gru_burnin_tbptt, got {s17_calls}"
     )
+
+
+# R3.1: missing images must fail closed.
+def _write_r31_frames(cdir: Path, indices: Any = range(120)) -> None:
+    (cdir / "raw_layout.json").write_text(json.dumps({"raw_frames_per_dir": 1000}), encoding="utf-8")
+    folder = cdir / "raw" / "main"
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in indices:
+        img = np.zeros((4, 4, 3), dtype=np.uint8)
+        img[:, :, 0] = 20 + (int(i) % 100)
+        img[:, :, 1] = 220 - (int(i) % 100)
+        img[:, :, 2] = 30 + 2 * (int(i) % 100)
+        np.save(folder / f"{int(i):06d}.npy", img)
+
+
+def _r31_record(**extra: Any) -> dict[str, Any]:
+    rec = _make_seq_record(seed=81, t_burn=3, t_act=2)
+    for key in ("active_strips", "burn_in_strips", "active_dts", "burn_in_dts", "causal_weights"):
+        rec.pop(key, None)
+    rec.update(
+        {
+            "active_frame_indices": [5, 6],
+            "burn_in_frame_indices": [2, 3, 4],
+        }
+    )
+    rec.update(extra)
+    return rec
+
+
+def _r31_run(records: list[dict[str, Any]], **cfg_kw: Any) -> tuple[Any, list[dict[str, Any]], list[str], bool]:
+    import logging
+    import torch
+    import python.rl.dpo_trainer as dpo_mod
+    from python.train.scene_net import SceneNet
+
+    torch.manual_seed(83)
+    net = SceneNet(plan_head=True)
+    before = {k: v.detach().clone() for k, v in net.state_dict().items()}
+    calls: list[dict[str, Any]] = []
+    messages: list[str] = []
+    orig_rollout = dpo_mod.rollout_gru_burnin_tbptt
+    orig_forward = dpo_mod._forward_batch_loss
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                messages.append(record.getMessage())
+
+    def _forward(*a: Any, **k: Any) -> Any:
+        batch = a[2] if len(a) > 2 else k["batch"]
+        for x in batch:
+            calls.append(
+                {
+                    "strip": np.array(x["strip"], copy=True),
+                    "active": None if x.get("active_strips") is None else np.array(x["active_strips"], copy=True),
+                    "burn": None if x.get("burn_in_strips") is None else np.array(x["burn_in_strips"], copy=True),
+                }
+            )
+        return orig_forward(*a, **k)
+
+    handler = _Capture()
+    logger = logging.getLogger("python.rl.dpo_trainer")
+    logger.addHandler(handler)
+    dpo_mod._forward_batch_loss = _forward  # type: ignore[assignment]
+    try:
+        kw: dict[str, Any] = dict(
+            enabled=True,
+            epochs=1,
+            batch_size=4,
+            plan_head_only=True,
+            use_ref_model=False,
+            burn_in_frames=3,
+            active_frames=2,
+            seed=83,
+        )
+        kw.update(cfg_kw)
+        res = dpo_mod.train_dpo(net, records, config=dpo_mod.DPOTrainerConfig(**kw))
+    finally:
+        dpo_mod._forward_batch_loss = orig_forward  # type: ignore[assignment]
+        dpo_mod.rollout_gru_burnin_tbptt = orig_rollout  # type: ignore[assignment]
+        logger.removeHandler(handler)
+    changed = any(not torch.equal(before[k], v.detach()) for k, v in net.state_dict().items())
+    return res, calls, messages, changed
+
+
+def test_r31_missing_clip_fails_closed_and_counts() -> None:
+    import tempfile
+    from python.rl.dpo_trainer import DPOTrainerConfig
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        no_canvas = root / "no_canvas"
+        no_canvas.mkdir()
+        partial = root / "partial"
+        partial.mkdir()
+        _write_r31_frames(partial, [3, 4, 5, 6])  # burn-in frame 2 is missing
+        missing_active = root / "missing_active"
+        missing_active.mkdir()
+        _write_r31_frames(missing_active, [2, 3, 4, 5])  # active frame 6 is missing
+        single = _r31_record()
+        single.pop("active_frame_indices")
+        single.pop("burn_in_frame_indices")
+        single["strip"] = []  # unusable preloaded image
+        plain_single = _r31_record()
+        plain_single.pop("active_frame_indices")
+        plain_single.pop("burn_in_frame_indices")
+        records = [
+            _r31_record(),
+            _r31_record(clip_dir=str(root / "does_not_exist")),
+            _r31_record(clip_dir=str(no_canvas)),
+            _r31_record(clip_dir=str(partial)),
+            _r31_record(clip_dir=str(missing_active)),
+            single,
+            plain_single,
+            _r31_record(clip_dir=123),
+        ]
+        ckpt = root / "out.pt"
+        res, calls, messages, changed = _r31_run(records, out_ckpt=ckpt)
+        assert res.steps_run == 0 and res.records_used == 0
+        assert calls == [] and not changed
+        assert not ckpt.exists()
+        assert res.skipped_no_clip == len(records)
+        assert res.to_dict()["skipped_no_clip"] == len(records)
+        assert len(messages) == 1, messages
+        assert str(len(records)) in messages[0]
+
+        single_res, _, single_msgs, _ = _r31_run([records[0], records[1]])
+        assert single_res.skipped_no_clip == 2 and len(single_msgs) == 1
+    assert DPOTrainerConfig().allow_synthetic_strips is False
+
+
+def test_r31_synthetic_fallback_requires_explicit_opt_in() -> None:
+    rec = _r31_record()
+    single = _r31_record(segment_id="legacy_single")
+    single.pop("active_frame_indices")
+    single.pop("burn_in_frame_indices")
+
+    res, calls, messages, changed = _r31_run([rec, single], allow_synthetic_strips=True)
+    assert res.steps_run == 1 and res.records_used == 2
+    assert res.skipped_no_clip == 0 and messages == []
+    assert changed and calls
+    seq = [c for c in calls if c["active"] is not None]
+    assert seq and seq[0]["active"].shape == (2, 3, 192, 2272)
+    assert seq[0]["burn"].shape == (3, 3, 192, 2272)
+
+    from python.rl.dpo_trainer import DPOTrainerConfig
+
+    for bad in ("yes", 1):
+        with pytest.raises(ValueError):
+            DPOTrainerConfig(allow_synthetic_strips=bad)  # type: ignore[arg-type]
+
+
+def test_r31_real_clip_and_preloaded_images_train_in_mixed_batch() -> None:
+    import tempfile
+    from python.train.scene_loader import load_canvas
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = Path(td) / "clip"
+        cdir.mkdir()
+        _write_r31_frames(cdir, range(2, 7))
+
+        def expected(i: int) -> np.ndarray:
+            return np.transpose(load_canvas(cdir, i)[:, :, ::-1].astype(np.float32) / 255.0, (2, 0, 1))
+
+        real = _r31_record(clip_dir=str(cdir))
+        res, calls, messages, changed = _r31_run([real])
+        assert res.steps_run == 1 and res.records_used == 1 and res.skipped_no_clip == 0
+        assert messages == [] and changed
+        assert calls and np.allclose(calls[0]["active"], np.stack([expected(5), expected(6)]))
+        assert np.allclose(calls[0]["burn"], np.stack([expected(2), expected(3), expected(4)]))
+
+        single_clip = _r31_record(clip_dir=str(cdir), frame_index=6)
+        single_disc = dict(single_clip)
+        single_clip.pop("active_frame_indices")
+        single_clip.pop("burn_in_frame_indices")
+        preloaded = dict(single_clip)
+        preloaded.pop("clip_dir")
+        preloaded["strip"] = np.full((3, 192, 2272), 0.25, dtype=np.float32)
+        hwc = dict(preloaded)
+        hwc["strip"] = np.full((192, 2272, 3), 128, dtype=np.uint8)
+        missing = _r31_record()
+        mixed, mixed_calls, mixed_msgs, mixed_changed = _r31_run([real, single_clip, preloaded, missing])
+        assert mixed.records_used == 3 and mixed.skipped_no_clip == 1 and mixed.steps_run == 1
+        assert len(mixed_msgs) == 1 and mixed_changed
+        assert len(mixed_calls) > 0
+        assert np.allclose(mixed_calls[1]["strip"], expected(6))
+        assert np.allclose(mixed_calls[2]["strip"], 0.25)
+
+        empty_idx = dict(single_disc, active_frame_indices=[], burn_in_frame_indices=[])
+        legacy, legacy_calls, legacy_msgs, _ = _r31_run([preloaded, hwc, empty_idx])
+        assert legacy.records_used == 3 and legacy.skipped_no_clip == 0 and legacy_msgs == []
+        assert all(c["active"] is None for c in legacy_calls)
+        assert np.allclose(legacy_calls[1]["strip"], 128.0 / 255.0)
+
+
+def test_r31_effective_active_frames_is_always_positive() -> None:
+    import python.rl.dpo_trainer as dpo_mod
+
+    seen: list[Any] = []
+    orig = dpo_mod.estimate_dpo_vram_bytes
+
+    def _spy(*a: Any, **k: Any) -> Any:
+        seen.append(k.get("active_frames"))
+        return orig(*a, **k)
+
+    seq = _make_seq_record(seed=84, t_burn=0, t_act=2)
+    single = _r31_record(strip=np.full((3, 192, 2272), 0.5, dtype=np.float32))
+    single.pop("active_frame_indices")
+    single.pop("burn_in_frame_indices")
+    rewind = dict(seq, needs_sim_rewind=True)
+    dpo_mod.estimate_dpo_vram_bytes = _spy  # type: ignore[assignment]
+    try:
+        for records, kw, expected_frames in (
+            ([], {}, 1),
+            ([_r31_record(), _r31_record()], {}, 1),
+            ([rewind], {"include_sim_rewind": False}, 1),
+            ([single], {}, 1),
+            ([seq], {}, 2),
+            ([seq], {"active_frames": 1}, 1),
+        ):
+            seen.clear()
+            res, _, _, _ = _r31_run(records, **kw)
+            assert seen == [expected_frames], (seen, expected_frames)
+            if not records or records[0] is rewind or records[0].get("active_frame_indices"):
+                assert res.steps_run == 0 and res.records_used == 0
+            else:
+                assert res.steps_run == 1
+    finally:
+        dpo_mod.estimate_dpo_vram_bytes = orig  # type: ignore[assignment]
+
+    for bad in (0, None, -1, False, 1.5):
+        with pytest.raises(ValueError):
+            dpo_mod._require_positive_active_frames(bad)
+    assert dpo_mod._require_positive_active_frames(3) == 3
+
+
+def test_r31_old_relabeler_jsonl_without_clip_dir_fails_closed() -> None:
+    import tempfile
+    from python.rl.dpo_trainer import load_preference_jsonl
+    from python.rl.hindsight_relabeler import FlaggedSegment, RelabelConfig, RelabeledSegment, relabel_clip
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = Path(td) / "clip_old"
+        cdir.mkdir()
+        rows = []
+        for i in range(120):
+            t = i * 0.1
+            rows.append(
+                {
+                    "i": i,
+                    "sim_t": t,
+                    "pos": [0.0 if i < 60 else min(2.5, (i - 60) * 0.12), 10.0 * t, 0.0],
+                    "yaw": 0.0,
+                    "speed_mps": 10.0,
+                    "yaw_rate": 0.0,
+                    "damage": 0.0,
+                    "steer": 0.0,
+                    "throttle": 0.2,
+                    "brake": 0.0,
+                }
+            )
+        (cdir / "state.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        out = Path(td) / "new.jsonl"
+        seg = FlaggedSegment(
+            event_id="ev_old_001",
+            clip_id="clip_old",
+            severity="non_ideal",
+            reason="lane_drift",
+            frame_index=60,
+            t_event=6.0,
+        )
+        relabel_clip(cdir, [seg], config=RelabelConfig(), out_path=out)
+        old = json.loads(out.read_text(encoding="utf-8").splitlines()[0])
+        old.pop("clip_dir", None)  # R2 schema
+        old_path = Path(td) / "old.jsonl"
+        old_path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+
+        loaded = load_preference_jsonl(old_path)
+        assert len(loaded) == 1 and "clip_dir" not in loaded[0]
+        assert loaded[0]["active_frame_indices"] and loaded[0]["burn_in_frame_indices"]
+        restored = RelabeledSegment.from_dict(loaded[0])
+        assert restored.clip_dir is None
+        assert "clip_dir" not in restored.to_dict()
+
+        res, calls, messages, changed = _r31_run(loaded)
+        assert res.steps_run == 0 and res.records_used == 0
+        assert res.skipped_no_clip == 1
+        assert calls == [] and not changed and len(messages) == 1
+
+        _write_r31_frames(cdir, list(loaded[0]["burn_in_frame_indices"][-3:]) + list(loaded[0]["active_frame_indices"][-2:]))
+        repaired, repaired_calls, repaired_msgs, _ = _r31_run([dict(loaded[0], clip_dir=str(cdir))])
+        assert repaired.steps_run == 1 and repaired.records_used == 1
+        assert repaired.skipped_no_clip == 0 and repaired_msgs == [] and repaired_calls
+
+
+def test_r31_invalid_canvas_and_training_frame_guard() -> None:
+    import tempfile
+    import python.rl.dpo_trainer as dpo_mod
+    import python.train.scene_loader as loader
+
+    orig_canvas = loader.load_canvas
+    orig_guard = dpo_mod._require_positive_active_frames
+    guarded: list[int] = []
+
+    def _guard(value: Any) -> int:
+        guarded.append(orig_guard(value))
+        return guarded[-1]
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = Path(td)
+        (cdir / "raw_layout.json").write_text(json.dumps({"raw_frames_per_dir": 1000}), encoding="utf-8")
+        bad_values = [
+            None,
+            np.zeros((8, 8, 3), dtype=np.uint8),
+            np.full((192, 2272, 3), np.nan, dtype=np.float32),
+            np.full((192, 2272, 3), np.inf, dtype=np.float32),
+        ]
+        try:
+            for value in bad_values:
+                loader.load_canvas = lambda *a, _v=value, **k: _v  # type: ignore[assignment]
+                single = _r31_record(clip_dir=str(cdir), frame_index=1)
+                single.pop("active_frame_indices")
+                single.pop("burn_in_frame_indices")
+                items, _ = dpo_mod._normalize_records(
+                    [_r31_record(clip_dir=str(cdir)), single],
+                    plan_steps=33,
+                    canvas_h=192,
+                    canvas_w=2272,
+                    include_sim_rewind=True,
+                )
+                assert items == []
+        finally:
+            loader.load_canvas = orig_canvas  # type: ignore[assignment]
+
+    dpo_mod._require_positive_active_frames = _guard  # type: ignore[assignment]
+    try:
+        res, _, _, _ = _r31_run([])
+        assert res.steps_run == 0 and guarded == [1]
+    finally:
+        dpo_mod._require_positive_active_frames = orig_guard  # type: ignore[assignment]

@@ -100,6 +100,12 @@ class Clip:
         self.ref, self.ref_src = ref_in_origin_frame_m(model, jbeam=jb)
         self.ref = np.asarray(self.ref, np.float64)
         self.t = np.array([r["t"] for r in self.rows])
+        # Simulation time avoids wall-clock jitter for the opt-in extended memory window.
+        sim = [r.get("ego", {}).get("sim_t") for r in self.rows]
+        if all(v is not None and np.isfinite(float(v)) for v in sim):
+            self.sim_t = np.array([float(v) for v in sim], np.float64)
+        else:
+            self.sim_t = self.t.astype(np.float64)
         self.pos = np.array([r["ego"]["pos"] for r in self.rows], np.float64)
         self.rot = np.stack([ego_rot(r["ego"]["dir"], r["ego"]["up"]) for r in self.rows])
         self.avail = {c: [] for c in RIG}
@@ -314,20 +320,241 @@ class Enhance:
     memory: F.WorldMemory | None = None
     vehicle_ids: frozenset = frozenset()
     last: dict = field(default_factory=dict)
+    smooth_seams: bool = False
+    # First tick the flag-OFF renderer would have stored. Set by main() before warmup.
+    default_memory_first: int | None = None
 
 
 def make_enhance(clip: Clip, *, retex: bool = True, memory: bool = True, sky: bool = True,
-                 shadow: bool = True) -> Enhance:
+                 shadow: bool = True, smooth_seams: bool = False) -> Enhance:
     veh = frozenset(clip.sem[n] for n in VEHICLE_CLASSES if n in clip.sem)
-    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=F.WorldMemory() if memory else None, vehicle_ids=veh)
+    mem = None
+    if memory:
+        mem = F.WorldMemory(max_age_s=15.0) if smooth_seams else F.WorldMemory()
+    return Enhance(retex=retex, sky=sky, shadow=shadow, memory=mem, vehicle_ids=veh, smooth_seams=smooth_seams)
 
 
-def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud) -> None:
+def _masked_blur(img: np.ndarray, mask: np.ndarray, sigma: float):
+    """Average only valid pixels so unfilled black areas cannot darken their neighbours."""
+    w = np.asarray(mask, np.float32)
+    den = cv2.GaussianBlur(w, (0, 0), float(sigma))
+    num = cv2.GaussianBlur(np.asarray(img, np.float32) * w[..., None], (0, 0), float(sigma))
+    return num / np.maximum(den, 1e-5)[..., None], den
+
+
+def _rgb8(img: np.ndarray) -> np.ndarray:
+    return np.clip(np.rint(img), 0, 255).astype(np.uint8)
+
+
+def feather_sky_boundary(img_rgb: np.ndarray, sky: np.ndarray, *, valid: np.ndarray | None = None) -> np.ndarray:
+    """Basic narrow anti-aliasing of the sky boundary; the sky mask is unchanged.
+
+    Interim colour-only pass, to be replaced by the later sky-first coverage compositor.
+    """
+    sky_b = np.asarray(sky, bool)
+    if not sky_b.any() or sky_b.all():
+        return np.asarray(img_rgb, np.uint8)
+    imgf = np.asarray(img_rgb, np.float32)
+    geo = ~sky_b if valid is None else (~sky_b & np.asarray(valid, bool))
+    alpha = cv2.GaussianBlur(sky_b.astype(np.float32), (0, 0), 0.8)
+    skycol, den = _masked_blur(imgf, sky_b, 1.0)
+    geocol, deng = _masked_blur(imgf, geo, 1.0)
+    mixed = alpha[..., None] * skycol + (1.0 - alpha[..., None]) * geocol
+    dist_out = cv2.distanceTransform((~sky_b).astype(np.uint8), cv2.DIST_L2, 3)
+    dist_in = cv2.distanceTransform(sky_b.astype(np.uint8), cv2.DIST_L2, 3)
+    near = (sky_b & (dist_in <= 2.0)) | (geo & (dist_out <= 1.0))
+    near[:45] = False
+    near[max(0, sky_b.shape[0] - 50):] = False
+    near &= (den > 0.02) & (deng > 0.02)
+    out = np.array(img_rgb, dtype=np.uint8, copy=True)
+    out[near] = _rgb8(mixed[near])
+    return out
+
+
+def level_wide_seam(img_rgb: np.ndarray, src: np.ndarray, observed: np.ndarray, *,
+                    wide_index: int = 2, radius_px: float = 18.0,
+                    min_row_frac: float = 0.50, max_step: float = 180.0) -> np.ndarray:
+    """Soften the near-ground cut where the wide camera's retexture ownership ends."""
+    obs = np.asarray(observed, bool)
+    wide = (np.asarray(src) == int(wide_index)) & obs
+    other = obs & ~wide
+    if not wide.any() or not other.any():
+        return np.asarray(img_rgb, np.uint8)
+    imgf = np.asarray(img_rgb, np.float32)
+    dw = cv2.distanceTransform((~wide).astype(np.uint8), cv2.DIST_L2, 5)
+    do = cv2.distanceTransform((~other).astype(np.uint8), cv2.DIST_L2, 5)
+    dist = np.where(wide, do, dw) - 0.5
+    cw, _ = _masked_blur(imgf, wide, 5.0)
+    co, _ = _masked_blur(imgf, other, 5.0)
+    diff = cw - co
+    step = np.linalg.norm(diff, axis=2)
+    h = obs.shape[0]
+    radius = max(float(radius_px), 1.0)
+    gate = np.ones((h, 1), np.float32)
+    if min_row_frac > 0:
+        gate = np.clip((np.arange(h)[:, None] - h * float(min_row_frac)) / max(1.0, h * 0.08), 0.0, 1.0)
+    gate = gate * np.clip((float(max_step) - step) / 40.0, 0.0, 1.0)
+    use = obs & (dist < radius) & (gate > 0)
+    fall = np.clip(1.0 - dist / radius, 0.0, 1.0)
+    sign = np.where(wide, -1.0, 1.0).astype(np.float32)
+    levelled = imgf + (sign * 0.5 * fall * gate)[..., None] * diff
+    cross, _ = _masked_blur(levelled, obs, 1.5)
+    bw = (np.clip(1.0 - dist / 6.0, 0.0, 1.0) * gate)[..., None]
+    blended = levelled * (1.0 - bw) + cross * bw
+    out = np.array(img_rgb, dtype=np.uint8, copy=True)
+    out[use] = _rgb8(blended[use])
+    return out
+
+
+def fill_near_memory_gaps(img_rgb: np.ndarray, taken: np.ndarray, memory: np.ndarray):
+    """Fill small gaps in the near blind zone from surrounding remembered ground only."""
+    mem = np.asarray(memory, bool)
+    out = np.array(img_rgb, dtype=np.uint8, copy=True)
+    if not mem.any():
+        return out, mem.copy()
+    col, support = _masked_blur(out, mem, 2.5)
+    closed = cv2.morphologyEx(mem.astype(np.uint8), cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))).astype(bool)
+    gap = closed & ~np.asarray(taken, bool) & ~mem & (support >= 0.35)
+    gap[: int(mem.shape[0] * 0.52)] = False
+    out[gap] = _rgb8(col[gap])
+    return out, gap
+
+
+def smooth_memory_ground(img_rgb: np.ndarray, memory: np.ndarray, filled: np.ndarray | None = None) -> np.ndarray:
+    """Smooth voxel stair-steps in remembered near ground, excluding unfilled pixels as donors."""
+    mem = np.asarray(memory, bool).copy()
+    mem[: int(mem.shape[0] * 0.52)] = False
+    src = np.asarray(img_rgb, np.uint8)
+    if not mem.any():
+        return src
+    valid = np.ones_like(mem) if filled is None else (np.asarray(filled, bool) | mem)
+    prepared = src.copy()
+    if not valid.all():
+        fill, den = _masked_blur(src, valid, 2.5)
+        missing = ~valid & (den > 1e-4)
+        prepared[missing] = _rgb8(fill[missing])
+    med = cv2.medianBlur(prepared, 5)
+    avg, den = _masked_blur(med, valid, 1.6)
+    mixed = 0.35 * med.astype(np.float32) + 0.65 * avg
+    out = src.copy()
+    use = mem & (den > 1e-4)
+    out[use] = _rgb8(mixed[use])
+    return out
+
+
+def smooth_near_ground_stairs(img_rgb: np.ndarray, observed: np.ndarray, height_m: np.ndarray, *,
+                             memory: np.ndarray, min_row_frac: float = 0.52,
+                             max_height_m: float = 0.6) -> np.ndarray:
+    """Anti-alias a narrow band between live near ground and remembered ground."""
+    obs = np.asarray(observed, bool)
+    mem = np.asarray(memory, bool)
+    img = np.asarray(img_rgb, np.uint8)
+    if not mem.any() or not obs.any():
+        return img
+    ht = np.asarray(height_m)
+    ground = (obs & (ht < float(max_height_m)) & (ht > -1.0)) | mem
+    ground[: int(obs.shape[0] * float(min_row_frac))] = False
+    dm = cv2.distanceTransform((~mem).astype(np.uint8), cv2.DIST_L2, 5)
+    dl = cv2.distanceTransform((~obs).astype(np.uint8), cv2.DIST_L2, 5)
+    dist = np.where(mem, dl, dm)
+    weight = np.clip(1.0 - (dist - 0.5) / 8.0, 0.0, 1.0)
+    rgb = img.astype(np.int16)
+    yellow = (rgb[..., 0] > 150) & (rgb[..., 1] > 120) & (rgb[..., 2] < 120) & (rgb[..., 0] > rgb[..., 2] + 40)
+    use = ground & ~yellow & (weight > 0)
+    if not use.any():
+        return img
+    smooth, den = _masked_blur(img, ground, 2.2)
+    weight *= den > 1e-4
+    blended = img.astype(np.float32) * (1.0 - weight[..., None]) + smooth * weight[..., None]
+    out = img.copy()
+    out[use] = _rgb8(blended[use])
+    return out
+
+
+def memory_clock(enh: Enhance | None, clip: Clip) -> np.ndarray:
+    """Simulation time for the extended memory window; default keeps the original clock."""
+    return clip.sim_t if enh is not None and enh.smooth_seams else clip.t
+
+
+def seam_memory_warmup_ticks(clip: Clip, enh: Enhance, start: int) -> int:
+    """Number of earlier recorded ticks covering the memory window before start."""
+    if enh.memory is None or start <= 0:
+        return 0
+    start = min(int(start), len(clip.rows) - 1)
+    clock = memory_clock(enh, clip)
+    first = start
+    while first > 0 and float(clock[start] - clock[first - 1]) <= enh.memory.max_age_s:
+        first -= 1
+    return start - first
+
+
+def sky_owned_mask(taken: np.ndarray, chase: CameraPose) -> np.ndarray:
+    """Pixels ``sky_fill`` would claim given ``taken`` (same rule, no colours written)."""
+    obs = np.asarray(taken, bool)
+    dirs = F.chase_ray_dirs(chase)
+    open_top = np.cumsum(obs, axis=0) == 0
+    return ~obs & ((dirs[..., 2] >= 0.0) | open_top)
+
+
+def default_window_memory_points(enh: Enhance, clip: Clip, i: int):
+    """Memory points the flag-OFF renderer would use: wall-clock age <= MEMORY_MAX_AGE_S.
+
+    With ``smooth_seams`` the store keeps timestamps on the simulation clock, so each stored
+    time is mapped back to the recorded wall clock before the default age limit is applied.
+    """
+    pos_w, rgb, foot, mt = enh.memory.points(None)
+    if len(mt) == 0:
+        return clip.to_origin(pos_w, i), rgb, foot, np.zeros(0)
+    if enh.smooth_seams:
+        idx = np.searchsorted(clip.sim_t, mt)
+        idx = np.clip(idx, 0, len(clip.sim_t) - 1)
+        left = np.clip(idx - 1, 0, len(clip.sim_t) - 1)
+        use_left = np.abs(clip.sim_t[left] - mt) < np.abs(clip.sim_t[idx] - mt)
+        idx = np.where(use_left, left, idx)
+        wall = clip.t[idx]
+    else:
+        idx = np.searchsorted(clip.t, mt)
+        idx = np.clip(idx, 0, len(clip.t) - 1)
+        wall = mt
+    age = float(clip.t[i]) - wall
+    keep = age <= F.MEMORY_MAX_AGE_S
+    # Default warmup is 12 ticks (or an explicit --memory-warmup), which can be shorter
+    # than the 10 s age limit. Points stored only by the 15 s extension are before that tick.
+    first = enh.default_memory_first
+    if first is None:
+        first = max(0, int(i) - MEMORY_WARMUP_TICKS)
+    keep &= idx >= int(first)
+    return clip.to_origin(pos_w[keep], i), rgb[keep], foot[keep], age[keep]
+
+
+def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud, *, ground_only: bool = False) -> None:
     """Store this tick's points in world coordinates; GT vehicle-labelled points (and their margin) are not."""
     if enh.memory is None or cloud.pts.shape[0] == 0:
         return
+    pts, cols, foot = cloud.pts, cloud.cols, cloud.foot
     veh = np.isin(cloud.labels, list(enh.vehicle_ids)) if enh.vehicle_ids else None
-    enh.memory.add(clip.to_world(cloud.pts, i), cloud.cols, cloud.foot, float(clip.t[i]), vehicle=veh)
+    if ground_only:
+        # Retain vehicle points in the input so WorldMemory still excludes their surrounding margin.
+        keep = (pts[:, 2] > -1.0) & (pts[:, 2] < 0.6)
+        if veh is not None:
+            keep |= veh
+            veh = veh[keep]
+        pts, cols, foot = pts[keep], cols[keep], foot[keep]
+    enh.memory.add(clip.to_world(pts, i), cols, foot, float(memory_clock(enh, clip)[i]), vehicle=veh)
+
+
+def memory_render_points(enh: Enhance, clip: Clip, i: int):
+    """Ego-frame memory for rendering. Only ground uses the extension from 10 to 15 seconds."""
+    now = float(memory_clock(enh, clip)[i])
+    pos_w, rgb, foot, mt = enh.memory.points(now)
+    age = now - mt
+    pts = clip.to_origin(pos_w, i)
+    if enh.smooth_seams and len(pts):
+        ground = (pts[:, 2] > -1.0) & (pts[:, 2] < 0.6)
+        keep = ground | (age <= F.MEMORY_MAX_AGE_S)
+        pts, rgb, foot, age = pts[keep], rgb[keep], foot[keep], age[keep]
+    return pts, rgb, foot, age
 
 
 def gather_ewa(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int | None = None,
@@ -380,16 +607,20 @@ def gather_ewa(clip: Clip, i: int, mask_mode: str, road: set[int], stride: int |
 
 
 def warm_memory(clip: Clip, enh: Enhance, first: int, count: int, mask_mode: str, road: set[int],
-                surfel_mode: str = "legacy") -> None:
+                surfel_mode: str = "legacy", *, extended: bool = False) -> None:
     """Prime the memory with ticks first..first+count-1 (earlier frames, nothing rendered)."""
     if enh.memory is None:
         return
-    for k in range(max(0, first), min(len(clip.rows), first + count)):
+    end = first + count
+    for k in range(max(0, first), min(len(clip.rows), end)):
         if surfel_mode == "ewa":
             cloud, _ = gather_ewa(clip, k, mask_mode, road)
         else:
             cloud, _ = gather(clip, k, mask_mode, road)
-        update_memory(enh, clip, k, cloud)
+        if extended and k < end - MEMORY_WARMUP_TICKS:
+            update_memory(enh, clip, k, cloud, ground_only=True)
+        else:
+            update_memory(enh, clip, k, cloud)
 
 
 def future_track(clip: Clip, i: int) -> np.ndarray:
@@ -536,8 +767,15 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             else:
                 img[vs[got], us[got]] = np.clip(np.rint(col[got]), 0, 255).astype(np.uint8)
             n_retex = int(got.sum())
+            if enh.smooth_seams:
+                src_map = np.full(obs.shape, -1, np.int8)
+                src_map[vs, us] = src
+                ground = obs & (sc.height_m < 0.6) & (sc.height_m > -1.0)
+                img = level_wide_seam(img, src_map, ground, wide_index=RIG.index("wide"))
             img, hole = small_hole_fill(img, obs)
         taken = obs | hole
+        taken_before_memory = taken.copy()
+        pre_memory_img = img.copy()
         mem = np.zeros_like(obs)
         ages = np.empty(0)
         if enh.memory is not None and len(enh.memory) > 0:
@@ -548,17 +786,15 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
                     if j == i
                 ]
                 EWA.carve_memory_strict_v2(enh.memory, lambda p: clip.to_origin(p, i), fresh_cams)
-                pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
-                age = float(clip.t[i]) - mt
+                mem_pts, mrgb, mfoot, age = memory_render_points(enh, clip, i)
                 layer = EWA.render_memory_clean(
-                    clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken, sc.depth_m
+                    mem_pts, mrgb, mfoot, age, chase, taken, sc.depth_m
                 )
             else:
                 fresh_cams = [(clip.source_pose(cid), sd) for cid, (j, _, sd) in (cache or {}).items() if j == i]
                 enh.memory.carve_dynamic(lambda p: clip.to_origin(p, i), fresh_cams)
-                pos_w, mrgb, mfoot, mt = enh.memory.points(float(clip.t[i]))
-                age = float(clip.t[i]) - mt
-                layer = F.render_memory(clip.to_origin(pos_w, i), mrgb, mfoot, age, chase, taken)
+                mem_pts, mrgb, mfoot, age = memory_render_points(enh, clip, i)
+                layer = F.render_memory(mem_pts, mrgb, mfoot, age, chase, taken)
             img, mem = F.fill_unobserved(img, taken, layer)
             if mem.any():
                 sm = cv2.bilateralFilter(img, d=9, sigmaColor=40, sigmaSpace=9)
@@ -570,6 +806,33 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
                     blend_w = np.clip(1.0 - dist[seam] / 6.0, 0.0, 1.0) * 0.65
                     img[seam] = np.clip(np.rint(img[seam] * (1.0 - blend_w[:, None]) + blur[seam] * blend_w[:, None]), 0, 255).astype(np.uint8)
             ages = layer.label[mem].astype(np.float64) / 1000.0
+            if enh.smooth_seams and mem.any():
+                mem_ground = mem.copy()
+                if layer.height_m is not None:
+                    mem_ground &= (layer.height_m < 0.6) & (layer.height_m > -1.0)
+                img, gaps = fill_near_memory_gaps(img, taken, mem_ground)
+                mem = mem | gaps
+                mem_ground |= gaps
+                img = smooth_memory_ground(img, mem_ground, taken | mem_ground)
+                img = smooth_near_ground_stairs(img, obs, sc.height_m, memory=mem_ground)
+        if enh.smooth_seams and enh.sky:
+            # Sky ownership follows the default (flag-OFF) memory, so the 15 s extension,
+            # gap fill, and later bg_fill cannot replace pixels the default sky fill owns.
+            mem_default = np.zeros_like(obs)
+            if enh.memory is not None and len(enh.memory) > 0:
+                d_pts, d_rgb, d_foot, d_age = default_window_memory_points(enh, clip, i)
+                if use_ewa:
+                    d_layer = EWA.render_memory_clean(
+                        d_pts, d_rgb, d_foot, d_age, chase, taken_before_memory, sc.depth_m
+                    )
+                else:
+                    d_layer = F.render_memory(d_pts, d_rgb, d_foot, d_age, chase, taken_before_memory)
+                _, mem_default = F.fill_unobserved(pre_memory_img, taken_before_memory, d_layer)
+            sky_ref = sky_owned_mask(taken_before_memory | mem_default, chase)
+            steal = mem & sky_ref
+            if steal.any():
+                img[steal] = pre_memory_img[steal]
+                mem = mem & ~steal
         taken = taken | mem
         skym = np.zeros_like(obs)
         sky_source = "off"
@@ -591,6 +854,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
             g = obs & (sc.height_m < 0.3) & (sc.depth_m > 0) & (sc.depth_m < 40.0)
             ground = np.median(sc.rgb[g], axis=0) if g.sum() > 20 else np.array([70, 70, 72])
             img, shm = F.shadow_fill(img, taken, chase, ground)
+        if enh.smooth_seams and skym.any():
+            img = feather_sky_boundary(img, skym, valid=taken | shm)
         layers = {"observed": obs.copy(), "hole": hole, "memory": mem, "sky": skym, "bg_fill": bgf, "shadow": shm}
         enh.last = layers
         update_memory(enh, clip, i, cloud)  # after rendering: memory only ever holds earlier frames
@@ -717,7 +982,10 @@ def parse_args(argv=None):
                     help="OPT-IN level-of-detail cut: uniform per-point thinning above this many merged points "
                          "(never by distance). Default: off, every valid pixel is kept")
     ap.add_argument("--memory-warmup", type=int, default=MEMORY_WARMUP_TICKS,
-                    help="earlier ticks that prime the world memory before --start")
+                    help="earlier ticks that prime the world memory before --start (default: 12, or the previous "
+                         "15 s with --smooth-seams)")
+    ap.add_argument("--smooth-seams", action="store_true",
+                    help="OPT-IN: soften near-car wide-camera, 15 s memory, and sky boundaries")
     ap.add_argument("--no-retex", action="store_true", help="skip pass A (re-texture + <= 9 px hole fill)")
     ap.add_argument("--no-memory", action="store_true", help="skip the world-anchored memory fill")
     ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
@@ -733,7 +1001,14 @@ def parse_args(argv=None):
                     help="per-frame time budget in s: skip smoothing when elapsed + predicted cost exceeds it (0 = no budget)")
     ap.add_argument("--rv-smooth-weights", default=None,
                     help="weights root (default: gvd-data/rv_diffuse/weights via GVD_RV_DIFFUSE_WEIGHTS / the model default)")
-    return ap.parse_args(argv)
+    a = ap.parse_args(argv)
+    raw = sys.argv[1:] if argv is None else list(argv)
+    # argparse accepts unambiguous long-option prefixes.
+    a.memory_warmup_explicit = any(
+        len(x.split("=", 1)[0]) >= len("--memory-w") and "--memory-warmup".startswith(x.split("=", 1)[0])
+        for x in raw
+    )
+    return a
 
 
 def select_ticks(t, start: int, end: int, target_fps: float = DEFAULT_TARGET_FPS,
@@ -845,7 +1120,12 @@ def main(argv=None) -> None:
     ego_layer = render_ego_layer(mesh, chase) if mesh is not None else None
     road = road_classes(clip.sem)
     enh = None if a.legacy else make_enhance(clip, retex=not a.no_retex, memory=not a.no_memory, sky=not a.no_sky,
-                                             shadow=not a.no_shadow)
+                                             shadow=not a.no_shadow, smooth_seams=a.smooth_seams)
+    if enh is not None and enh.smooth_seams:
+        ref_warmup = int(a.memory_warmup)
+        enh.default_memory_first = max(0, int(a.start) - ref_warmup)
+    if enh is not None and enh.smooth_seams and enh.memory is not None and not a.memory_warmup_explicit:
+        a.memory_warmup = seam_memory_warmup_ticks(clip, enh, a.start)
     smoother = None
     if a.rv_smooth != "off":
         from gvd.rv_diffuse.hook import make_hook  # lazy: only when the flag is on
@@ -854,7 +1134,8 @@ def main(argv=None) -> None:
         smoother.warm()  # loads now; a failure is logged once and every frame is then raw
     load_start = os.getloadavg()[0]
     if enh is not None and enh.memory is not None:
-        warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road, surfel_mode=a.surfel_mode)
+        warm_memory(clip, enh, a.start - a.memory_warmup, a.memory_warmup, a.mask, road, surfel_mode=a.surfel_mode,
+                    extended=enh.smooth_seams)
     if a.fps is None:
         a.fps = a.target_fps
     stills = {int(s) for s in a.stills.split(",") if s.strip()}

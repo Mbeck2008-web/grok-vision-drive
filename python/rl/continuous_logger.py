@@ -8,6 +8,8 @@ fixed 30 s clip stops:
   - Atomic chunk finalization (``fsync`` + atomic ``chunk_meta.json`` + directory rename
     into ``chunks/chunk_XXXXXX`` + atomic ``session_manifest.json`` update).
   - Strict RFC 8259 JSONL (non-finite floats sanitized to ``null``, ``allow_nan=False``).
+  - Reusing a root creates a separate session under ``sessions/`` and recovers
+    interrupted sessions left by exited processes. Existing chunks are never overwritten.
   - Optional rolling retention (``max_total_bytes``) and free-space guard (``min_free_bytes``).
   - Graceful ``STOP`` file handling matching ``python/collect/clip_mode.py``: finalizes
     all buffered frames atomically and sets ``stop_reason="stop_file"``.
@@ -16,12 +18,15 @@ Torch-free, offline-safe, never touches the live safety path (heartbeat/AEB/enga
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -30,6 +35,9 @@ SCHEMA_VERSION = 1
 STOP_FILE_REASON = "stop_file"
 LOW_DISK_REASON = "low_disk"
 CLOSED_REASON = "closed"
+RECOVERED_REASON = "recovered"
+_SESSION_LOCK = ".continuous_logger.lock"
+_INIT_LOCK = ".continuous_logger_init.lock"
 
 
 def _sanitize_json(obj: Any) -> Any:
@@ -119,6 +127,283 @@ def _row_sim_time(row: Mapping[str, Any]) -> float | None:
     return _finite_float(row.get("sim_t"))
 
 
+def _exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _acquire_lock(path: Path, *, blocking: bool = True) -> Any:
+    """Acquire an OS lock, which the OS releases even if the process crashes."""
+    fh = path.open("a+b")
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fh
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EDEADLK):
+                    raise
+                if not blocking:
+                    fh.close()
+                    return None
+                time.sleep(0.02)
+    except BaseException:
+        fh.close()
+        raise
+
+
+def _release_lock(fh: Any) -> None:
+    if fh is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+def _move_chunk(src: Path, dest: Path) -> None:
+    if _exists(dest):
+        raise FileExistsError(f"refusing to overwrite existing continuous logger chunk: {dest}")
+    os.rename(src, dest)
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _root_used(root: Path) -> bool:
+    if _exists(root / "session_manifest.json"):
+        return True
+    for name in ("chunks", ".staging"):
+        p = root / name
+        if _exists(p) and (not p.is_dir() or any(p.iterdir())):
+            return True
+    return False
+
+
+def list_session_dirs(root_dir: Path | str) -> list[Path]:
+    """List sessions under a root; each has the original readable session layout."""
+    root = Path(root_dir)
+    out = [root] if _root_used(root) else []
+    sessions = root / "sessions"
+    if sessions.is_dir() and not sessions.is_symlink():
+        for child in sorted(sessions.iterdir(), key=lambda p: p.name):
+            if (re.fullmatch(r"session_[0-9]{6,}", child.name) and child.is_dir()
+                    and not child.is_symlink() and _root_used(child)):
+                out.extend(list_session_dirs(child))
+    return out
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {value}")
+
+
+def _parse_stored_row(line: bytes) -> dict[str, Any] | None:
+    try:
+        row = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
+    except ValueError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def _save_backup(path: Path, data: bytes, *, fsync: bool) -> None:
+    if path.exists():
+        path = path.with_name(f"{path.name}.{time.time_ns()}")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        with tmp.open("xb") as fh:
+            fh.write(data)
+            fh.flush()
+            if fsync:
+                os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _pending_stages(session: Path) -> list[Path]:
+    staging = session / ".staging"
+    if not staging.is_dir() or staging.is_symlink():
+        return []
+    out = []
+    for p in sorted(staging.iterdir(), key=lambda x: x.name):
+        if re.fullmatch(r"chunk_[0-9]+", p.name) and p.is_dir() and not p.is_symlink():
+            state = p / "state.jsonl"
+            if state.is_file() and state.stat().st_size:
+                out.append(p)
+    return out
+
+
+def _recover_jsonl(path: Path, *, fsync: bool) -> dict[str, Any]:
+    """Keep every complete row, saving torn fragments beside the recovered chunk."""
+    stats: dict[str, Any] = {
+        "n": 0, "first": 0, "last": 0, "t_start": 0.0, "t_end": 0.0,
+        "sim_start": None, "sim_end": None,
+    }
+    if not path.is_file():
+        return stats
+    if path.is_symlink():
+        raise OSError(f"refusing to recover symlinked logger file: {path}")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+    damaged: list[bytes] = []
+    changed = False
+    try:
+        with path.open("rb") as src, tmp.open("xb") as out:
+            for line in src:
+                row = _parse_stored_row(line) if line.strip() else None
+                if row is None:
+                    if line.strip():
+                        damaged.append(line)
+                        changed = True
+                    else:
+                        out.write(line)
+                    continue
+                n = stats["n"]
+                idx = row.get("i", n)
+                if not isinstance(idx, int) or isinstance(idx, bool):
+                    idx = n
+                t = _row_time(row)
+                if n == 0:
+                    stats["first"] = idx
+                    stats["t_start"] = t
+                stats.update(n=n + 1, last=idx, t_end=t)
+                sim_t = _row_sim_time(row)
+                if sim_t is not None:
+                    if stats["sim_start"] is None:
+                        stats["sim_start"] = sim_t
+                    stats["sim_end"] = sim_t
+                if not line.endswith(b"\n"):
+                    line += b"\n"
+                    changed = True
+                out.write(line)
+            out.flush()
+            if fsync:
+                os.fsync(out.fileno())
+        if damaged:
+            _save_backup(path.with_name(path.name + ".unrecovered"), b"".join(damaged), fsync=fsync)
+        if changed:
+            os.replace(tmp, path)
+        return stats
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _has_recoverable_rows(stage: Path) -> bool:
+    path = stage / "state.jsonl"
+    if path.is_symlink():
+        return False
+    with path.open("rb") as fh:
+        return any(_parse_stored_row(line) is not None for line in fh if line.strip())
+
+
+def _session_needs_recovery(session: Path) -> bool:
+    manifest = _read_json_dict(session / "session_manifest.json")
+    if (manifest is None or manifest.get("active") is not False
+            or manifest.get("chunks") != load_session_chunks(session)):
+        return True
+    return any(_has_recoverable_rows(p) for p in _pending_stages(session))
+
+
+def recover_interrupted_session(session_dir: Path | str, *, fsync: bool = True) -> list[dict[str, Any]]:
+    """Finalize complete rows from an interrupted session; skip live loggers."""
+    session = Path(session_dir)
+    if not session.is_dir() or not _root_used(session) or not _session_needs_recovery(session):
+        return []
+    lock = _acquire_lock(session / _SESSION_LOCK, blocking=False)
+    if lock is None:
+        return []
+    try:
+        if not _session_needs_recovery(session):
+            return []
+        manifest_path = session / "session_manifest.json"
+        manifest = _read_json_dict(manifest_path)
+        old_chunks = load_session_chunks(session)
+        sid = manifest.get("session_id") if manifest is not None else None
+        if sid is None:
+            sid = next((c.get("session_id") for c in old_chunks if c.get("session_id") is not None), None)
+        recovered: list[dict[str, Any]] = []
+        for stage in _pending_stages(session):
+            if not _has_recoverable_rows(stage):
+                continue
+            state_path, gt_path = stage / "state.jsonl", stage / "gt.jsonl"
+            state = _recover_jsonl(state_path, fsync=fsync)
+            gt = _recover_jsonl(gt_path, fsync=fsync)
+            cid = stage.name
+            dest = session / "chunks" / cid
+            suffix = 0
+            while _exists(dest):
+                suffix += 1
+                cid = f"{stage.name}_recovered{suffix:03d}"
+                dest = session / "chunks" / cid
+            has_gt = gt["n"] > 0
+            t0, t1 = float(state["t_start"]), float(state["t_end"])
+            meta = {
+                "schema_version": SCHEMA_VERSION,
+                "session_id": sid,
+                "chunk_id": cid,
+                "status": "finalized",
+                "first_i": int(state["first"]),
+                "last_i": int(state["last"]),
+                "n_rows": int(state["n"]),
+                "t_start": t0,
+                "t_end": t1,
+                "span_s": max(0.0, t1 - t0),
+                "sim_t_start": state["sim_start"],
+                "sim_t_end": state["sim_end"],
+                "state_file": "state.jsonl",
+                "state_sha256": _sha256_file(state_path),
+                "gt_file": "gt.jsonl" if has_gt else None,
+                "gt_sha256": _sha256_file(gt_path) if has_gt else None,
+                "bytes": int(state_path.stat().st_size + (gt_path.stat().st_size if has_gt else 0)),
+                "finalized_wall": time.time(),
+                "recovered": True,
+            }
+            _atomic_write_json(stage / "chunk_meta.json", meta, fsync=fsync)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            _move_chunk(stage, dest)
+            recovered.append(meta)
+        if manifest is None and manifest_path.is_file():
+            _save_backup(session / "session_manifest.json.unrecovered", manifest_path.read_bytes(), fsync=fsync)
+        chunks = load_session_chunks(session)
+        updated = dict(manifest or {})
+        was_active = manifest is None or manifest.get("active") is not False
+        updated.update({
+            "schema_version": updated.get("schema_version", SCHEMA_VERSION),
+            "session_id": sid,
+            "started_wall": updated.get("started_wall", time.time()),
+            "updated_wall": time.time(),
+            "active": False,
+            "stop_reason": RECOVERED_REASON if was_active else updated.get("stop_reason"),
+            "total_rows": sum(int(c["n_rows"]) for c in chunks),
+            "total_bytes": sum(int(c.get("bytes", 0)) for c in chunks),
+            "n_chunks": len(chunks),
+            "chunks": chunks,
+        })
+        _atomic_write_json(manifest_path, updated, fsync=fsync)
+        return recovered
+    finally:
+        _release_lock(lock)
+
+
 @dataclass(frozen=True)
 class ContinuousLoggerConfig:
     """Configuration for ``ContinuousLogger`` (default OFF / opt-in)."""
@@ -162,6 +447,7 @@ class ContinuousLogger:
         )
         self.session_id = config.session_id or f"session_{time.strftime('%Y%m%d_%H%M%S')}"
         self.started_wall = time.time()
+        self._session_lock: Any = None
 
         self.stopped: bool = False
         self.stop_reason: str | None = None
@@ -185,10 +471,54 @@ class ContinuousLogger:
         self._active_sim_t_end: float | None = None
 
         if self.config.enabled:
-            self.root_dir.mkdir(parents=True, exist_ok=True)
-            self.chunks_dir.mkdir(parents=True, exist_ok=True)
-            self.staging_dir.mkdir(parents=True, exist_ok=True)
-            self._write_manifest(active=True)
+            base = self.root_dir
+            base.mkdir(parents=True, exist_ok=True)
+            init_lock = _acquire_lock(base / _INIT_LOCK)
+            try:
+                previous_sessions = list_session_dirs(base)
+                if previous_sessions:
+                    for previous in previous_sessions:
+                        try:
+                            recover_interrupted_session(previous, fsync=self.config.fsync_on_finalize)
+                        except OSError as exc:
+                            warnings.warn(
+                                f"Could not recover continuous logger session {previous}: {exc}",
+                                RuntimeWarning, stacklevel=2,
+                            )
+                    sessions = base / "sessions"
+                    if sessions.is_symlink():
+                        raise OSError(f"refusing symlinked continuous logger sessions directory: {sessions}")
+                    sessions.mkdir(exist_ok=True)
+                    existing = [
+                        int(m.group(1)) for p in sessions.iterdir()
+                        if (m := re.fullmatch(r"session_([0-9]{6,})", p.name))
+                    ]
+                    n = max(existing, default=0) + 1
+                    while True:
+                        candidate = sessions / f"session_{n:06d}"
+                        try:
+                            candidate.mkdir(exist_ok=False)
+                            break
+                        except FileExistsError:
+                            n += 1
+                    self.root_dir = candidate
+                    self.chunks_dir = candidate / "chunks"
+                    self.staging_dir = candidate / ".staging"
+                    self.manifest_path = candidate / "session_manifest.json"
+                self._session_lock = _acquire_lock(self.root_dir / _SESSION_LOCK, blocking=False)
+                if self._session_lock is None:
+                    raise OSError(f"continuous logger session is already locked: {self.root_dir}")
+                if _exists(self.manifest_path):
+                    raise FileExistsError(f"refusing to overwrite existing session manifest: {self.manifest_path}")
+                self.chunks_dir.mkdir(parents=True, exist_ok=True)
+                self.staging_dir.mkdir(parents=True, exist_ok=True)
+                self._write_manifest(active=True)
+            except BaseException:
+                _release_lock(self._session_lock)
+                self._session_lock = None
+                raise
+            finally:
+                _release_lock(init_lock)
 
     @property
     def enabled(self) -> bool:
@@ -221,12 +551,14 @@ class ContinuousLogger:
         cid = f"chunk_{self._chunk_seq:06d}"
         self._chunk_seq += 1
         stage = self.staging_dir / cid
-        if stage.exists():
-            shutil.rmtree(stage, ignore_errors=True)
-        stage.mkdir(parents=True, exist_ok=True)
+        dest = self.chunks_dir / cid
+        if _exists(dest):
+            raise FileExistsError(f"refusing to overwrite existing continuous logger chunk: {dest}")
+        stage.mkdir(parents=True, exist_ok=False)
         self._active_dir = stage
         self._active_id = cid
-        self._state_fh = (stage / "state.jsonl").open("w", encoding="utf-8")
+        # Line buffering sends each row to the OS so a process crash can recover it.
+        self._state_fh = (stage / "state.jsonl").open("x", encoding="utf-8", buffering=1)
         self._gt_fh = None
         self._active_rows = 0
         self._active_bytes = 0
@@ -292,6 +624,9 @@ class ContinuousLogger:
         self._active_id = None
 
         if n_rows <= 0:
+            # Preserve partial writes for later inspection or recovery.
+            if any(x.is_file() and x.stat().st_size for x in (stage / "state.jsonl", stage / "gt.jsonl")):
+                return None
             shutil.rmtree(stage, ignore_errors=True)
             return None
 
@@ -327,9 +662,7 @@ class ContinuousLogger:
         _atomic_write_json(stage / "chunk_meta.json", meta, fsync=self.config.fsync_on_finalize)
 
         dest = self.chunks_dir / cid
-        if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
-        os.replace(stage, dest)
+        _move_chunk(stage, dest)
 
         self._finalized_chunks.append(meta)
         self._enforce_retention()
@@ -410,7 +743,7 @@ class ContinuousLogger:
         if gt_row is not None:
             if self._gt_fh is None:
                 assert self._active_dir is not None
-                self._gt_fh = (self._active_dir / "gt.jsonl").open("w", encoding="utf-8")
+                self._gt_fh = (self._active_dir / "gt.jsonl").open("x", encoding="utf-8", buffering=1)
             out_gt = dict(gt_row)
             out_gt["i"] = idx
             out_gt.setdefault("t", t)
@@ -436,10 +769,57 @@ class ContinuousLogger:
         if not self.config.enabled or self._closed:
             return
         self._closed = True
-        if self.stop_reason is None:
-            self.stop_reason = CLOSED_REASON
-        self._finalize_active_chunk()
-        self._write_manifest(active=False)
+        try:
+            if self.stop_reason is None:
+                self.stop_reason = CLOSED_REASON
+            self._finalize_active_chunk()
+            self._write_manifest(active=False)
+        finally:
+            _release_lock(self._session_lock)
+            self._session_lock = None
+
+
+def plan_protected_retention(session_dir: Path | str, max_total_bytes: int) -> dict[str, Any]:
+    """Explicit read-only retention dry run; never deletes chunks or source clips.
+
+    Protects flagged events and their surrounding context (including 15 s run-up).
+    Unreadable chunks are also protected.
+    """
+    if isinstance(max_total_bytes, bool) or int(max_total_bytes) <= 0:
+        raise ValueError("max_total_bytes must be > 0")
+    from python.rl.mistake_flagger import flag_rows
+
+    root = Path(session_dir)
+    chunks = load_session_chunks(root)
+    rows = [row for _, row in iter_session_rows(root)]
+    gt = [row for _, row in iter_session_gt_rows(root)]
+    protected: set[str] = set()
+    for c in chunks:
+        if _finite_float(c.get("t_start")) is None or _finite_float(c.get("t_end")) is None:
+            protected.add(str(c["chunk_id"]))
+    if rows:
+        report = flag_rows(rows, gt_rows=gt or None)
+        for event in report.events:
+            for c in chunks:
+                t0, t1 = _finite_float(c.get("t_start")), _finite_float(c.get("t_end"))
+                if t0 is not None and t1 is not None and t0 <= event.context_t_end and t1 >= event.context_t_start:
+                    protected.add(str(c["chunk_id"]))
+    total = sum(int(c.get("bytes", 0)) for c in chunks)
+    candidates: list[str] = []
+    for c in chunks[:-1]:
+        if total <= int(max_total_bytes):
+            break
+        cid = str(c["chunk_id"])
+        if cid in protected:
+            continue
+        candidates.append(cid)
+        total -= int(c.get("bytes", 0))
+    return {
+        "dry_run": True,
+        "protected": [str(c["chunk_id"]) for c in chunks if str(c["chunk_id"]) in protected],
+        "candidates": candidates,
+        "remaining_bytes": total,
+    }
 
 
 def load_session_chunks(session_dir: Path | str) -> list[dict[str, Any]]:

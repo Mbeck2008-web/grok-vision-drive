@@ -2858,13 +2858,20 @@ class TestWindowsValidationContract(unittest.TestCase):
                     return real_make_reader(fd)
             return real_make_reader(fd)
 
+        class TrainerSubprocess:
+            # Replace STARTUPINFO only for the UI; Windows subprocess uses its own internally.
+            STARTUPINFO = FakeStartupInfo
+
+            def __getattr__(self, name):
+                return getattr(subprocess, name)
+
         @contextmanager
         def ctx():
             with ExitStack() as stack:
                 stack.enter_context(mock.patch.object(ta, "_make_pipe_reader", make_reader))
                 stack.enter_context(mock.patch.object(ta, "_validation_is_windows", lambda: True, create=True))
                 stack.enter_context(mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}))
-                stack.enter_context(mock.patch.object(subprocess, "STARTUPINFO", FakeStartupInfo, create=True))
+                stack.enter_context(mock.patch.object(ta, "subprocess", TrainerSubprocess()))
                 stack.enter_context(mock.patch.object(os, "set_handle_inheritable", set_inheritable, create=True))
                 stack.enter_context(mock.patch.object(subprocess, "Popen", popen))
                 stack.enter_context(mock.patch.object(
@@ -3020,6 +3027,7 @@ class TestWindowsValidationContract(unittest.TestCase):
             with self.subTest(name=name), self._simulate_windows():
                 result = self._validate(self._script(body))
                 self.assertIs(result[0], False, result)
+                self.assertIn("expected nonce", result[1])
 
         saved = self.tmp / "nonce.txt"
         replay = self._script([

@@ -12,13 +12,19 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import cv2
-import numpy as np
+MISSING_DEP = None
+try:
+    import cv2
+    import numpy as np
 
-from python.data import raw_frames as RF
-from python.train import train_scene as ts
-from python.train.cam_strip import extract_cams
-from python.viz import rv_far_view as F
+    from python.data import raw_frames as RF
+    from python.train import train_scene as ts
+    from python.train.cam_strip import extract_cams
+    from python.viz import rv_far_view as F
+except ModuleNotFoundError as exc:
+    if (exc.name or "").split(".")[0] not in ("cv2", "numpy", "torch"):
+        raise
+    MISSING_DEP = exc.name
 
 
 def _write(root: Path, cam: str, value: int, repaired: bool = False) -> None:
@@ -218,6 +224,13 @@ def check_rv_memory_and_ego() -> None:
 
 
 def main() -> int:
+    if MISSING_DEP is not None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from gvd_test_env import skip_check
+
+        skip_check("backend_perf_exact", f"{MISSING_DEP} not installed")
+        print(f"test_backend_perf_exact: SKIPPED ({MISSING_DEP} not installed)")
+        return 0
     checks = (check_training_reads_requested_cameras, check_rv_merge_budgets, check_rv_memory_and_ego)
     failed = 0
     for check in checks:

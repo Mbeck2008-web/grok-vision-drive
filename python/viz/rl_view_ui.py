@@ -1619,7 +1619,7 @@ let frameRequest = 0;
 function showRLTag(tag) {{
   const el = document.getElementById('rlTag');
   if (!tag) {{
-    if (liveTags && shownTag !== null) {{
+    if (shownTag !== null) {{
       el.hidden = true;
       shownTag = null;
     }}

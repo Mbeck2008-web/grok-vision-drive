@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, replace
@@ -405,6 +406,89 @@ def _x_at(pts: Sequence[tuple[float, float]], y: float) -> float | None:
     return None
 
 
+class _SidecarWriter:
+    """Background writer with one waiting slot; a newer payload replaces an unwritten one."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._cond = threading.Condition()
+        self._slot: Mapping[str, Any] | None = None
+        self._busy = False
+        self._closed = False
+        self._retry_at = 0.0
+        self._retrying = False
+        self.errors = 0
+        self._thread = threading.Thread(target=self._run, name="gvd-rl-tags-writer", daemon=True)
+        self._thread.start()
+
+    def submit(self, payload: Mapping[str, Any]) -> None:
+        # The lock protects only in-memory state; file I/O happens outside it.
+        with self._cond:
+            if self._closed:
+                return
+            self._slot = payload
+            self._retrying = False
+            self._cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while True:
+                    if self._slot is None:
+                        if self._closed:
+                            return
+                        self._cond.wait()
+                        continue
+                    if self._retrying:
+                        delay = self._retry_at - time.monotonic()
+                        if delay > 0.0:
+                            self._cond.wait(delay)
+                            continue
+                    break
+                payload = self._slot
+                self._slot = None
+                self._busy = True
+                self._retrying = False
+                final = self._closed
+            ok = False
+            failed = False
+            try:
+                ok = _write_sidecar(self.path, payload)
+            except Exception:  # noqa: BLE001 - display writer must survive and never stop the supervisor
+                failed = True
+            with self._cond:
+                self._busy = False
+                if failed:
+                    self.errors += 1
+                if not ok and not final and not self._closed and self._slot is None:
+                    self._slot = payload
+                    self._retry_at = time.monotonic() + 0.5
+                    self._retrying = True
+                self._cond.notify_all()
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until submitted writes finish; a failed write waiting for retry counts as settled."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._busy or (self._slot is not None and not self._retrying):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._cond.wait(remaining)
+            return True
+
+    def close(self, payload: Mapping[str, Any], timeout: float = 1.0) -> None:
+        with self._cond:
+            if not self._closed:
+                self._closed = True
+                self._slot = payload
+                self._retrying = False
+                self._cond.notify_all()
+        # Bounded shutdown; a stuck filesystem must not hang the supervisor.
+        if threading.current_thread() is not self._thread:
+            self._thread.join(timeout)
+
+
 class SupervisorRLTags:
     """Read-only consumer of supervisor vision/ego state; publishes a separate display file."""
 
@@ -420,24 +504,21 @@ class SupervisorRLTags:
         self._index = 0
         self._signs: dict[str, float] = {}
         self._pending = self.path is not None
-        self._last_write_try = -math.inf
         self.errors = 0
-        self._publish(force=True)
+        self._writer = _SidecarWriter(self.path) if self.path is not None else None
+        self._publish()
 
-    def _publish(self, *, force: bool = False) -> None:
-        if self.path is None or not self._pending:
+    def _publish(self) -> None:
+        if self._writer is None or not self._pending:
             return
-        now = time.monotonic()
-        if not force and now - self._last_write_try < 0.5:
-            return
-        self._last_write_try = now
         cur = self.display.current
         payload = {
             "active": True,
             "session": self.stream.session_id,
             "tag": None if cur is None else cur.to_dict(),
         }
-        self._pending = not _write_sidecar(self.path, payload)
+        self._writer.submit(payload)
+        self._pending = False
 
     def tick_and_render(
         self,
@@ -555,7 +636,7 @@ class SupervisorRLTags:
         event = self.stream.observe(o)
         if event is not None and self.display.update(event):
             self._pending = self.path is not None
-            self._publish(force=True)
+            self._publish()
 
     def _track_signals(self, signs: Any, speed: float | None, dt: float | None) -> dict[str, Any]:
         """Carry detected signs past the bumper using ego motion; cameras lose them when passed."""
@@ -597,9 +678,12 @@ class SupervisorRLTags:
             out["red_light_active"] = True
         return out
 
+    def flush(self, timeout: float = 5.0) -> bool:
+        return True if self._writer is None else self._writer.flush(timeout)
+
     def close(self) -> None:
-        if self.path is not None:
-            _write_sidecar(self.path, {"active": False, "session": self.stream.session_id, "tag": None})
+        if self._writer is not None:
+            self._writer.close({"active": False, "session": self.stream.session_id, "tag": None})
 
 
 def _write_sidecar(path: Path, payload: Mapping[str, Any]) -> bool:

@@ -24,3 +24,7 @@ critical mistakes appear immediately. A positive tag requires one second of
 consistent good driving (half a second after a smooth stop). The current tag
 remains until another event arrives. Recorded RL View timelines show the most
 recent tag up to the selected frame.
+
+The sidecar is written atomically by a background thread. If the disk is slow,
+only the latest unwritten tag is kept, so publishing does not block the supervisor
+loop. Failed writes are retried every half second.

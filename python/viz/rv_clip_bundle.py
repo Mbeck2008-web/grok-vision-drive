@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import json
 import math
 import re
@@ -210,9 +211,68 @@ class BevMemorySnapshot:
     age_s: np.ndarray       # (M,) float32
     visible: np.ndarray     # (M,) bool
     confidence: np.ndarray  # (M,) float32
+    # P7 V2 optional fields (present only when the opt-in GVD_P7_BEV_MEMORY flag wrote them).
+    cov_xy: np.ndarray | None = None      # (M, 2, 2) float32
+    p_exist: np.ndarray | None = None     # (M,) float32
+    vis_state: np.ndarray | None = None   # (M,) int8
+    mode_probs: np.ndarray | None = None  # (M, 2) float32
+    schema_version: int = 1
 
     def __len__(self) -> int:
         return int(self.track_id.shape[0])
+
+
+BEV_MEMORY_V2_SCHEMA_VERSION = 2
+_BEV_V2_KEYS = ("cov_xy", "p_exist", "vis_state", "mode_probs")
+ENV_BEV_MEMORY_V2 = "GVD_P7_BEV_MEMORY"
+_FLAG_TRUE = frozenset({"1", "true", "yes", "on"})
+_FLAG_FALSE = frozenset({"", "0", "false", "no", "off"})
+
+
+def _bev_memory_v2_enabled(flag: bool | None) -> bool:
+    """Opt-in P7 BEV memory V2 flag. Explicit bool wins; else env GVD_P7_BEV_MEMORY; default off."""
+    if flag is not None:
+        if not isinstance(flag, bool):
+            raise RvBundleError(f"bev_memory_v2 must be bool or None, got {flag!r}")
+        return flag
+    raw = os.environ.get(ENV_BEV_MEMORY_V2)
+    if raw is None:
+        return False
+    val = raw.strip().lower()
+    if val in _FLAG_TRUE:
+        return True
+    if val in _FLAG_FALSE:
+        return False
+    raise RvBundleError(f"{ENV_BEV_MEMORY_V2} must be one of 1/0/true/false/yes/no/on/off, got {raw!r}")
+
+
+def _bev_v2_arrays(bm: "BevMemorySnapshot") -> dict[str, np.ndarray] | None:
+    """Validated V2 arrays of a snapshot, or None when it carries no V2 fields."""
+    present = [getattr(bm, k, None) is not None for k in _BEV_V2_KEYS]
+    if not any(present):
+        return None
+    if not all(present):
+        raise RvBundleError("BEV memory V2 snapshot must carry all of cov_xy, p_exist, vis_state, mode_probs")
+    m = int(np.asarray(bm.track_id).shape[0])
+    cov = np.asarray(bm.cov_xy, dtype=np.float32)
+    pe = np.asarray(bm.p_exist, dtype=np.float32)
+    vs = np.asarray(bm.vis_state)
+    mp = np.asarray(bm.mode_probs, dtype=np.float32)
+    if cov.shape != (m, 2, 2) or pe.shape != (m,) or vs.shape != (m,) or mp.shape != (m, 2):
+        raise RvBundleError("BEV memory V2 field shapes do not match track count")
+    if vs.dtype.kind not in "iu":
+        raise RvBundleError("BEV memory vis_state must be integer")
+    if not (np.all(np.isfinite(cov)) and np.all(np.isfinite(pe)) and np.all(np.isfinite(mp))):
+        raise RvBundleError("BEV memory V2 fields must be finite")
+    if np.any((vs < 0) | (vs > 2)):
+        raise RvBundleError("BEV memory vis_state must be 0, 1 or 2")
+    return {
+        "bev_memory_schema_version": np.array(BEV_MEMORY_V2_SCHEMA_VERSION, dtype=np.int32),
+        "cov_xy": cov,
+        "p_exist": pe,
+        "vis_state": vs.astype(np.int8),
+        "mode_probs": mp,
+    }
 
 
 @dataclass
@@ -706,6 +766,7 @@ def export_clip_bundle(
     # 3. Per-frame splats, 15s BEV memory, conditioning frames, and pose/validity table
     all_cams: set[str] = set()
     pose_rows: list[dict[str, Any]] = []
+    bev_v2_written = False
     for pos_idx, fr in enumerate(frames):
         tag = f"f{pos_idx:06d}"
 
@@ -725,9 +786,7 @@ def export_clip_bundle(
         # 15 s BEV memory snapshot
         bm = fr.bev_memory
         bev_rel = f"frames/{tag}_bev_memory.npz"
-        _write_deterministic_npz(
-            root / bev_rel,
-            {
+        bev_arrays: dict[str, np.ndarray] = {
                 "t_s": np.array(float(bm.t_s), dtype=np.float64),
                 "horizon_s": np.array(float(bm.horizon_s), dtype=np.float64),
                 "track_id": np.asarray(bm.track_id, dtype=np.int64),
@@ -739,8 +798,12 @@ def export_clip_bundle(
                 "age_s": np.asarray(bm.age_s, dtype=np.float32),
                 "visible": np.asarray(bm.visible, dtype=bool),
                 "confidence": np.asarray(bm.confidence, dtype=np.float32),
-            },
-        )
+        }
+        v2 = _bev_v2_arrays(bm)
+        if v2 is not None:
+            bev_arrays.update(v2)
+            bev_v2_written = True
+        _write_deterministic_npz(root / bev_rel, bev_arrays)
         written.append(bev_rel)
 
         # Per-camera conditioning aligned with #385
@@ -790,6 +853,10 @@ def export_clip_bundle(
         "target_tier": str(target_tier),
         "bev_memory_horizon_s": float(bev_memory_horizon_s),
         "has_world_memory": bool(has_world_memory),
+    }
+    if bev_v2_written:
+        manifest["bev_memory_v2_schema_version"] = BEV_MEMORY_V2_SCHEMA_VERSION
+    manifest.update({
         "support_ref_schema": {
             "measured": SUPPORT_MEASURED,
             "filled_max": SUPPORT_FILLED_MAX,
@@ -797,7 +864,7 @@ def export_clip_bundle(
             "moving": MOVING_VALUE,
         },
         "files": files_sha256,
-    }
+    })
     (root / "manifest.json").write_bytes(_canonical_json_bytes(manifest))
     return manifest
 
@@ -924,6 +991,7 @@ def load_clip_bundle(
             )
 
         with np.load(_load_artifact(root, row["bev_memory_file"], files_map, verify_checksums), allow_pickle=False) as zb:
+            v2_kw = _read_bev_v2(zb, row["bev_memory_file"])
             bev = BevMemorySnapshot(
                 t_s=float(zb["t_s"].item()),
                 horizon_s=float(zb["horizon_s"].item()),
@@ -936,6 +1004,7 @@ def load_clip_bundle(
                 age_s=np.array(zb["age_s"], dtype=np.float32),
                 visible=np.array(zb["visible"], dtype=bool),
                 confidence=np.array(zb["confidence"], dtype=np.float32),
+                **v2_kw,
             )
 
         cond_map: dict[str, ConditioningFrame] = {}
@@ -977,6 +1046,59 @@ def load_clip_bundle(
 # ---------------------------------------------------------------------------
 # Real BeamNG clip exporter (e.g. /workspace/rv-preview/v2src/clip015)
 # ---------------------------------------------------------------------------
+
+
+def _read_bev_v2(zb: Any, rel: str) -> dict[str, Any]:
+    keys = set(zb.files)
+    have = [k for k in _BEV_V2_KEYS if k in keys]
+    if not have and "bev_memory_schema_version" not in keys:
+        return {}
+    if len(have) != len(_BEV_V2_KEYS) or "bev_memory_schema_version" not in keys:
+        raise RvBundleError(f"{rel}: incomplete BEV memory V2 field set")
+    ver = zb["bev_memory_schema_version"]
+    if ver.dtype.kind not in "iu" or int(ver.item()) != BEV_MEMORY_V2_SCHEMA_VERSION:
+        raise RvBundleError(f"{rel}: unsupported bev_memory_schema_version")
+    vs = np.array(zb["vis_state"])
+    if vs.dtype != np.int8:
+        raise RvBundleError(f"{rel}: vis_state must be int8")
+    out = {
+        "cov_xy": np.array(zb["cov_xy"], dtype=np.float32),
+        "p_exist": np.array(zb["p_exist"], dtype=np.float32),
+        "vis_state": vs,
+        "mode_probs": np.array(zb["mode_probs"], dtype=np.float32),
+        "schema_version": BEV_MEMORY_V2_SCHEMA_VERSION,
+    }
+    m = int(np.asarray(zb["track_id"]).shape[0])
+    if (out["cov_xy"].shape != (m, 2, 2) or out["p_exist"].shape != (m,) or vs.shape != (m,)
+            or out["mode_probs"].shape != (m, 2)):
+        raise RvBundleError(f"{rel}: BEV memory V2 field shapes do not match track count")
+    for k in ("cov_xy", "p_exist", "mode_probs"):
+        if np.asarray(zb[k]).dtype != np.float32 or not np.all(np.isfinite(out[k])):
+            raise RvBundleError(f"{rel}: {k} must be finite float32")
+    if np.any((vs < 0) | (vs > 2)):
+        raise RvBundleError(f"{rel}: vis_state must be 0, 1 or 2")
+    return out
+
+
+def load_clip_bundle_bev_memory_v2(bundle_dir: str | Path, *, verify_checksums: bool = True):
+    """Return per-frame BevMemorySnapshotV2 list, or None when the bundle has no V2 fields (old bundle)."""
+    from python.perception.bev_memory import BevMemorySnapshotV2
+
+    loaded = load_clip_bundle(bundle_dir, verify_checksums=verify_checksums)
+    if not any(fr.bev_memory.schema_version == BEV_MEMORY_V2_SCHEMA_VERSION for fr in loaded.frames):
+        return None
+    out = []
+    for fr in loaded.frames:
+        bm = fr.bev_memory
+        if bm.schema_version != BEV_MEMORY_V2_SCHEMA_VERSION:
+            raise RvBundleError("bundle mixes V1 and V2 BEV memory frames")
+        out.append(BevMemorySnapshotV2(
+            t_s=float(bm.t_s), horizon_s=float(bm.horizon_s), track_id=bm.track_id, pos_xyz=bm.pos_xyz,
+            vel_xy=bm.vel_xy, size_lwh=bm.size_lwh, yaw_rad=bm.yaw_rad, class_id=bm.class_id,
+            age_s=bm.age_s, visible=bm.visible, confidence=bm.confidence, cov_xy=bm.cov_xy,
+            p_exist=bm.p_exist, vis_state=bm.vis_state, mode_probs=bm.mode_probs,
+        ))
+    return out
 
 
 def _read_rgb_png(path: Path) -> np.ndarray:
@@ -1082,6 +1204,7 @@ def export_beamng_clip_bundle(
     stride: int = 4,
     target_tier: str = "large",
     bev_memory_horizon_s: float = BEV_MEMORY_HORIZON_S,
+    bev_memory_v2: bool | None = None,
 ) -> dict[str, Any]:
     """Export a deterministic Reality View clip bundle directly from a recorded BeamNG clip directory."""
     cdir = Path(clip_dir)
@@ -1094,7 +1217,13 @@ def export_beamng_clip_bundle(
         raise RvBundleError("no frames selected from state.jsonl")
 
     ddir = Path(depth_dir) if depth_dir is not None else None
+    use_v2 = _bev_memory_v2_enabled(bev_memory_v2)
     mem = BevObjectMemory(horizon_s=bev_memory_horizon_s)
+    if use_v2:
+        from python.perception.bev_mem_wire import row_to_bev_inputs
+        from python.perception.bev_memory import GvdBevMem
+
+        mem_v2 = GvdBevMem(horizon_s=bev_memory_horizon_s)
     chase = chase_pose_default(width=320, height=180)
     sky_dirs_all: list[np.ndarray] = []
     sky_rgb_all: list[np.ndarray] = []
@@ -1160,7 +1289,33 @@ def export_beamng_clip_bundle(
                 sky_rgb_all.append(rgb[py, px])
 
         cond = ConditioningFrame.from_arrays(cam_id=cam_id, rgb=rgb, depth_m=depth_m)
-        bev_snap = mem.update(t_s=t_s, detections=_detections_from_traffic(row.get("traffic")))
+        if use_v2:
+            # P7 V2 memory: sim clock (ego.sim_t), world-frame traffic, V1 fields kept for old readers.
+            try:
+                t_sim, ego_xy, dets_v2 = row_to_bev_inputs(row)
+                s2 = mem_v2.update(t_sim, ego_xy, dets_v2)
+            except ValueError as exc:
+                raise RvBundleError(f"BEV memory V2 rejected frame {idx}: {exc}") from exc
+            bev_snap = BevMemorySnapshot(
+                t_s=float(s2.t_s),
+                horizon_s=float(s2.horizon_s),
+                track_id=s2.track_id,
+                pos_xyz=s2.pos_xyz,
+                vel_xy=s2.vel_xy,
+                size_lwh=s2.size_lwh,
+                yaw_rad=s2.yaw_rad,
+                class_id=s2.class_id,
+                age_s=s2.age_s,
+                visible=s2.visible,
+                confidence=s2.confidence,
+                cov_xy=s2.cov_xy,
+                p_exist=s2.p_exist,
+                vis_state=s2.vis_state,
+                mode_probs=s2.mode_probs,
+                schema_version=BEV_MEMORY_V2_SCHEMA_VERSION,
+            )
+        else:
+            bev_snap = mem.update(t_s=t_s, detections=_detections_from_traffic(row.get("traffic")))
         bundle_frames.append(
             BundleFrame(
                 frame_index=idx,

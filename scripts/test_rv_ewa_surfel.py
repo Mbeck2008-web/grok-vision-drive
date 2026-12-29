@@ -617,6 +617,77 @@ def test_rv_far_preview_surfel_mode_cli_and_render():
         assert m_ewa["rgb_finite"] is True
 
 
+def test_render_tick_default_pixels_match_legacy_not_ewa():
+    import cv2
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+
+    h, w = TP.H, TP.W
+    yy, xx = np.mgrid[0:h, 0:w]
+    # Sloped depth patch with a porous lower band and some isolated flying pixels.
+    depth = (2000.0 * (1.02 ** yy)).astype(np.float64)
+    depth[9:, :] += np.where(xx[9:, :] % 3 == 0, 1200.0, 0.0)
+    depth = depth.astype(np.uint16)
+    depth[:2, :] = int(TP.FAR_M * 100)
+    sem = np.zeros((h, w), np.uint8)
+    sem[:2, :] = TP.SKY
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = TP.build_clip(Path(td))
+        for cid in TP.CAMS:
+            for kind, arr in (("_depth", depth), ("_sem", sem)):
+                for fp in (cdir / "raw" / (cid + kind) / "000").glob("*.png"):
+                    assert cv2.imwrite(str(fp), arr)
+        clip = P.Clip(cdir)
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        tick = 4
+
+        def scene(sc):
+            img = sc.rgb.copy()
+            tr = P.future_track(clip, tick)
+            rrgb, ralpha, _ = F.render_ribbon_layer(
+                tr, chase, sc.depth_m, sc.observed, scene_height_m=sc.height_m, style="green"
+            )
+            F.composite_ribbon(img, rrgb, ralpha)
+            return img
+
+        leg_cloud, _ = P.gather(clip, tick, "all", road)
+        ref_legacy = scene(F.render_splats(leg_cloud.pts, leg_cloud.cols, leg_cloud.foot, chase, labels=leg_cloud.labels))
+        ewa_cloud, _ = P.gather_ewa(clip, tick, "all", road)
+        ewa_cloud, _ = EWA.regularize_ground_plane(ewa_cloud)
+        ref_ewa = scene(EWA.render_ewa_surfels(ewa_cloud, chase))
+
+        # Capture the rendered scene before the HUD (which covers this small frame almost entirely).
+        captured = []
+        orig_hud = P.hud
+
+        def capture_hud(img, *args, **kwargs):
+            captured.append(img.copy())
+            return orig_hud(img, *args, **kwargs)
+
+        P.hud = capture_hud
+        try:
+            args = (clip, tick, chase, None, "all", road, "green", 1.0)
+            img_default, m_default = P.render_tick(*args)
+            img_legacy, _ = P.render_tick(*args, surfel_mode="legacy")
+            img_ewa, _ = P.render_tick(*args, surfel_mode="ewa")
+        finally:
+            P.hud = orig_hud
+
+        assert np.array_equal(img_default, img_legacy), "default render must be pixel-identical to legacy"
+        assert not np.array_equal(img_default, img_ewa), "EWA render must differ from default legacy render"
+        assert m_default["surfel_mode"] == "legacy"
+        distinct = np.any(np.abs(img_default.astype(np.int16) - img_ewa.astype(np.int16)) > 20, axis=-1)
+        assert int(distinct.sum()) >= 100, f"expected visibly distinct renders, got {int(distinct.sum())} px"
+
+        # Swapping both modes would preserve relative equality/inequality; pin each mode to its renderer.
+        assert len(captured) == 3
+        assert np.array_equal(captured[0], ref_legacy), "default render_tick must use the legacy splat renderer"
+        assert np.array_equal(captured[1], ref_legacy), "explicit legacy render_tick must use the legacy splat renderer"
+        assert np.array_equal(captured[2], ref_ewa), "explicit ewa render_tick must use the EWA surfel renderer"
+
+
 def main() -> int:
     tests = [
         test_unproject_smooth_surface_invariants,
@@ -633,6 +704,7 @@ def main() -> int:
         test_bg_occlusion_fill_zero_fg_bleed,
         test_property_fuzz_pipeline,
         test_rv_far_preview_surfel_mode_cli_and_render,
+        test_render_tick_default_pixels_match_legacy_not_ewa,
     ]
     failed = 0
     for fn in tests:

@@ -742,6 +742,121 @@ def check_real_clips_cross_validation(tmp: Path) -> None:
             e["brier_calibrated"], e["auroc_calibrated"]))
 
 
+def check_survivor_pins() -> None:
+    """Pin defaults, exact Laplace precision, metric bin edges and error types
+    that mutation survivors showed were unguarded."""
+    rng = np.random.default_rng(7)
+    x = rng.normal(size=(70, F))
+    y = (x[:, 1] + 0.2 * x[:, 0] > 0).astype(float)
+    # public defaults of fit_logistic / laplace_precision are l2=1.0
+    w_def, b_def = eh.fit_logistic(x, y)
+    w_one, b_one = eh.fit_logistic(x, y, l2=1.0)
+    assert np.array_equal(w_def, w_one) and b_def == b_one
+    w_two, b_two = eh.fit_logistic(x, y, l2=2.0)
+    assert not np.allclose(w_def, w_two, rtol=0, atol=1e-6), "default l2 must be 1"
+    p_def = eh.laplace_precision(x, w_def, b_def)
+    p_one = eh.laplace_precision(x, w_def, b_def, l2=1.0)
+    assert np.array_equal(p_def, p_one)
+    p_two = eh.laplace_precision(x, w_def, b_def, l2=2.0)
+    assert not np.allclose(p_def, p_two, rtol=0, atol=1e-6)
+    # exact GGN precision: intercept prior 1e-6 and jitter 1e-10
+    z = x  # already roughly standardized; formula does not require it
+    phi = np.concatenate([z, np.ones((len(z), 1))], axis=1)
+    pr = eh.sigmoid(phi @ np.concatenate([w_def, [b_def]]))
+    s = pr * (1.0 - pr)
+    reg = np.ones(F + 1)
+    reg[-1] = 1e-6
+    ref = (phi * s[:, None]).T @ phi + np.diag(reg) + 1e-10 * np.eye(F + 1)
+    assert np.allclose(p_def, ref, rtol=0, atol=1e-12), np.max(np.abs(p_def - ref))
+    # ECE bin edges: a shift of the bin index changes this value
+    e1 = eh.binary_ece([0.05, 0.95], [1.0, 0.0])
+    assert abs(e1 - 0.95) < 1e-12, e1
+    e2 = eh.binary_ece([0.0, 0.1, 0.2, 0.9, 1.0], [0.0, 1.0, 0.0, 1.0, 1.0])
+    assert abs(e2 - 0.24) < 1e-12, e2
+    e3 = eh.binary_ece([0.19, 0.21, 0.81, 0.99], [1.0, 0.0, 0.0, 1.0])
+    # bins: 0.19 -> bin 1, 0.21 -> bin 2, 0.81 -> bin 8, 0.99 -> bin 9
+    exp3 = (abs(0.19 - 1.0) + abs(0.21 - 0.0) + abs(0.81 - 0.0) + abs(0.99 - 1.0)) / 4.0
+    assert abs(e3 - exp3) < 1e-12, (e3, exp3)
+    # error paths raise EpistemicInputError, not TypeError
+    h = eh.fit_head(x, y, fit_clips=("clipA", "clipB"))
+    d = h.to_dict()
+    for bad in (dict(d, mean="zz"), dict(d, mean=["zz"] * F), dict(d, bias="nope"),
+                dict(d, scale=["zz"] * F)):
+        try:
+            eh.EpistemicFusedHead.from_dict(bad)
+        except eh.EpistemicInputError:
+            pass
+        else:
+            raise AssertionError("corrupt field accepted")
+    dd = dict(d)
+    dd["bias"] = float("inf").hex()
+    try:
+        eh.EpistemicFusedHead.from_dict(dd)
+    except eh.EpistemicInputError:
+        pass
+    else:
+        raise AssertionError("inf bias accepted")
+    back = eh.EpistemicFusedHead.from_dict(d)
+    assert tuple(back.fit_clips) == ("clipA", "clipB"), back.fit_clips
+    dd = dict(d)
+    dd.pop("n_fit")
+    assert eh.EpistemicFusedHead.from_dict(dd).n_fit == 0
+    # predict never raises when array conversion fails
+    class Bad:
+        def __array__(self, *a, **k):
+            raise RuntimeError("no array")
+    o = h.predict(Bad())
+    assert len(o) == 1 and not bool(o.valid[0]) and float(o.p_raw[0]) == 0.5
+    # weighted PAVA with small positive weights uses the weighted mean
+    got = eh.pava([1.0, 0.0], [0.5, 0.25])
+    assert np.allclose(got, [2.0 / 3.0, 2.0 / 3.0]), got
+    got0 = eh.pava([1.0, 0.0], [0.0, 0.0])
+    assert np.allclose(got0, [0.5, 0.5]), got0
+    # symmetry tolerance is absolute 1e-9
+    P = np.array(h.precision, dtype=np.float64, copy=True)
+    Q = P.copy()
+    Q[0, 1] = P[0, 1] + 5e-10
+    dd = dict(d)
+    dd["precision"] = [float(v).hex() for v in Q.reshape(-1)]
+    eh.EpistemicFusedHead.from_dict(dd)  # within atol: accepted
+    Q[0, 1] = P[0, 1] + 1e-6
+    dd["precision"] = [float(v).hex() for v in Q.reshape(-1)]
+    try:
+        eh.EpistemicFusedHead.from_dict(dd)
+    except eh.EpistemicInputError:
+        pass
+    else:
+        raise AssertionError("asymmetric precision accepted")
+
+
+def check_survivor_pins_2() -> None:
+    """Newton solve on near-separable data, non-finite load errors, and
+    predict() on length-1 object arrays must keep the documented behavior."""
+    rng = np.random.default_rng(5)
+    xs = rng.normal(size=(40, F))
+    ys = (xs[:, 0] > 0).astype(float)
+    w, b = eh.fit_logistic(xs, ys, l2=1e-8)
+    ref_w = np.array([43.34759804, -6.3757618, -0.52942128])
+    assert np.allclose(w[:3], ref_w, rtol=0, atol=5e-9), w[:3]
+    assert abs(b - (-8.145640156322786)) < 5e-9, b
+    h = eh.fit_head(xs, ys)
+    d = h.to_dict()
+    dd = dict(d)
+    dd["mean"] = [float("nan").hex()] + list(d["mean"][1:])
+    try:
+        eh.EpistemicFusedHead.from_dict(dd)
+    except eh.EpistemicInputError:
+        pass
+    else:
+        raise AssertionError("nan mean accepted")
+    a1 = np.empty(1, dtype=object)
+    a1[0] = [0.0] * F
+    for a in (a1, np.array(["x"], dtype=object), np.array(["x", "y"], dtype=object)):
+        o = h.predict(a)
+        assert len(o) == 1 and not bool(o.valid[0]), (len(o), o.valid)
+        assert float(o.p_raw[0]) == 0.5 and float(o.p_consistent[0]) == 0.5
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -756,6 +871,8 @@ def main() -> None:
             check_small_contract_details,
             check_contract_pins_and_metrics,
             check_feature_vector_exact_and_invalid_praw,
+            check_survivor_pins,
+            check_survivor_pins_2,
             check_metrics,
             check_future_ego_reference,
             check_progress_and_detection_audit,

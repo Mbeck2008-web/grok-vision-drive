@@ -374,8 +374,21 @@ def _write_ego(
     if stamp_echo:
         payload["echo_seq"] = _next_echo_seq() if echo_seq is None else int(echo_seq)
         payload["mod_version"] = _MOD_VERSION if mod_version is None else mod_version
-    ego_path().write_text(json.dumps(payload), encoding="utf-8")
-    _stamp_file(ego_path(), age_s)
+    # Publish like current gvd_main (#123): write a temp file and rename it over the target.
+    # An in-place write truncates gvd_ego.json first; a supervisor reading in that window sees
+    # no echo and can refuse or drop engagement (ego_unknown / echo_stale) on a slow runner.
+    target = ego_path()
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    _stamp_file(tmp, age_s)
+    for attempt in range(LINK_REPLACE_ATTEMPTS):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if attempt == LINK_REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(0.001)
 
 
 def check_cmd_json_drive_bus() -> None:
@@ -510,6 +523,7 @@ def _run_supervisor(
     echo_clock: bool = False,
     report: dict | None = None,
     freeze_clock: bool = False,
+    paced_echo: bool = False,
 ) -> dict | None:
     """Run run_vision.py headless for `seconds`; optionally play the mod's ack role meanwhile.
 
@@ -638,9 +652,10 @@ def _run_supervisor(
     dropped = False
     next_echo = 0.0
     held_cmd: dict | None = None  # the last command the mod received
+    paced_seq: int | None = None
 
     def _ack_once() -> None:
-        nonlocal frozen, dropped, next_echo, held_cmd, ready, mod_t, m_end
+        nonlocal frozen, dropped, next_echo, held_cmd, ready, mod_t, m_end, paced_seq
         if on_engage_drop is not None and not dropped:
             if _read_json(engage_path()).get("engaged") is False:
                 dropped = True
@@ -655,6 +670,16 @@ def _run_supervisor(
             return
         if mnow < next_echo:
             return
+        if paced_echo and ready and paced_seq is not None:
+            # Let an engaged supervisor consume each echo before replacing it. A slow host
+            # must not turn a driver's continuous steering into a run of missed-echo gaps.
+            st = _read_json(state_path())
+            if st.get("engaged") is True and _read_json(engage_path()).get("engaged") is True:
+                main_echo = st.get("echo") or {}
+                session_echo = st.get("ego_echo") or {}
+                if main_echo.get("seq") != paced_seq or session_echo.get("seq") != paced_seq:
+                    _touch_lua_bus()
+                    return
         blind = ready and cmd_blind is not None and cmd_blind[0] <= mnow - m_start < cmd_blind[1]
         if not blind or held_cmd is None:
             try:
@@ -671,8 +696,11 @@ def _run_supervisor(
             # The mod echoes at 10 Hz whether or not a command has arrived yet: the car's
             # speed with nothing applied (applied_seq 0, not applying). The old harness only
             # echoed once *a* gvd_cmd.json existed, so a previous run's file started it.
-            _write_ego(0, applying=False, speed=5.5, stamp_echo=stamp_echo, echo_seq=_next_echo_seq(),
+            initial_seq = _next_echo_seq()
+            _write_ego(0, applying=False, speed=5.5, stamp_echo=stamp_echo, echo_seq=initial_seq,
                        mod_version=mod_version)
+            if paced_echo:
+                paced_seq = initial_seq
             return
         cmd = held_cmd
         seq = int(cmd.get("seq", -1))
@@ -702,6 +730,8 @@ def _run_supervisor(
             _check_before_freeze()
             can_freeze = "gate" in _read_json(ack_file)
         _write_ego(**kw)
+        if paced_echo:
+            paced_seq = k
         if ready and can_freeze and freeze_echo_after_s is not None and mnow - m_start >= freeze_echo_after_s:
             frozen = kw
             if freeze_clock:
@@ -1114,6 +1144,7 @@ def check_ffb_override_live() -> None:
         steer_echo=lambda _seq: 0.25,
         expect_disengage="player_steer",
         echo_clock=True,
+        paced_echo=True,
     )
     assert snap is not None, "player_steer never appeared on gvd_engage.json / gvd_state.json"
     eng = snap["engage"]
@@ -1885,8 +1916,228 @@ def check_echo_freeze_clock_delays() -> None:
         child._seen.clear()
 
 
+def _echo_realtime_stale_before_freeze(test_loop_stall_s: float = 0.0) -> None:
+    """Real supervisor clock: stop advancing echoes before the usual 1.2 s freeze point."""
+    import threading
+    from python.control.echo_link import ECHO_STALE_MS
+
+    _touch_lua_bus()
+    for path in (cmd_path(), state_path(), ego_path(), engage_path()):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    env.pop("GVD_TEST_ECHO_CLOCK_FILE", None)
+    env.pop("GVD_TEST_SIM_CLOCK", None)
+    # Deliberately launch production run_vision.py itself, never a test-clock launcher.
+    args = [sys.executable, "-u", str(ROOT / "python" / "run_vision.py"),
+            "--backend", "stub", "--hz", "20", "--encode", "cpu", "--allow-preview-drive"]
+    lock = threading.RLock()
+    quit_pump = threading.Event()
+    pump = {"stopped": False, "last": None, "seq": None, "last_payload": None}
+    errors: list[BaseException] = []
+    drop: list[float] = []
+    clock: dict = {}
+    snap = None
+    t_spawn = time.time()
+
+    def publish() -> None:
+        try:
+            while not quit_pump.is_set():
+                with lock:
+                    _touch_lua_bus()
+                    if not pump["stopped"]:
+                        cmd = _read_json(cmd_path())
+                        seq = int(cmd.get("seq", 0) or 0)
+                        applying = bool(cmd) and float(cmd.get("heartbeat_mtime") or 0.0) >= t_spawn - 0.5
+                        k = _next_echo_seq()
+                        payload = dict(seq=seq if applying else 0, applying=applying, echo_seq=k)
+                        pump["last"] = time.time()
+                        pump["seq"] = k
+                        pump["last_payload"] = payload
+                        _write_ego(**payload)
+                    else:
+                        # No counter advance: keep the file itself fresh, as a frozen mod does.
+                        _write_ego(**pump["last_payload"])
+                quit_pump.wait(FAKE_ECHO_PERIOD_S)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def healthy() -> None:
+        if errors:
+            raise AssertionError(f"fake echo publisher failed: {errors[0]!r}") from errors[0]
+        if proc.poll() is not None:
+            raise AssertionError(f"run_vision exited early ({proc.returncode})")
+
+    with tempfile.TemporaryFile() as out_fh:
+        proc = subprocess.Popen(args, cwd=str(ROOT), env=env, stdout=out_fh, stderr=subprocess.DEVNULL)
+        thread = threading.Thread(target=publish, name="gvd-m6-realtime-echo", daemon=True)
+        try:
+            thread.start()
+            deadline = time.monotonic() + SUPERVISOR_STARTUP_S
+            while not (cmd_path().exists() and state_path().exists()):
+                healthy()
+                assert time.monotonic() < deadline, "run_vision wrote no first tick within startup timeout"
+                time.sleep(0.01)
+
+            clock["t_ready"] = time.time()
+            write_engage_flag(True)
+            engaged = False
+            deadline = time.monotonic() + FREEZE_ACK_TIMEOUT_S
+            while True:
+                healthy()
+                eng = _read_json(engage_path())
+                st = _read_json(state_path())
+                with lock:
+                    advancing = pump["last_payload"] is not None and pump["last_payload"]["applying"]
+                if eng.get("engaged") is True and st.get("engaged") is True and advancing:
+                    if (st.get("echo") or {}).get("status") in ("fresh", "repeat"):
+                        engaged = True
+                        break
+                assert eng.get("engaged") is not False, f"supervisor disengaged before echoes stopped: {eng}"
+                assert time.monotonic() < deadline, f"supervisor never engaged on live echoes: {eng}, {st.get('disengage_reason')}"
+                time.sleep(0.01)
+
+            if test_loop_stall_s > 0.0:
+                # The test loop stalls; the independent fake mod keeps sending real echoes.
+                time.sleep(test_loop_stall_s)
+            healthy()
+
+            with lock:
+                eng = _read_json(engage_path())
+                assert eng.get("engaged") is True, f"supervisor disengaged before echoes stopped: {eng}"
+                # One final advancing echo, then only repeats of its counter.
+                k = _next_echo_seq()
+                payload = dict(pump["last_payload"], echo_seq=k)
+                pump["stopped"] = True
+                pump["last"] = time.time()
+                pump["seq"] = k
+                pump["last_payload"] = payload
+                _write_ego(**payload)
+                clock["t_frozen"] = float(pump["last"])
+                stopped_seq = k
+            stopped_mono = time.monotonic()
+
+            ack_deadline = time.monotonic() + FREEZE_ACK_TIMEOUT_S
+            while True:
+                healthy()
+                if _read_json(engage_path()).get("engaged") is False:
+                    break  # collect the snapshot below; an early disengage fails the lower bound
+                st = _read_json(state_path())
+                if ((st.get("echo") or {}).get("seq") == stopped_seq
+                        and (st.get("ego_echo") or {}).get("seq") == stopped_seq):
+                    break
+                assert time.monotonic() < ack_deadline, f"supervisor did not observe final real-clock echo {stopped_seq}"
+                time.sleep(0.01)
+
+            # This run never requests a deliberate freeze; only the stopped counter makes it stale.
+            outage_s = ECHO_STALE_MS / 1000.0 + 0.20
+            loose = None
+            while True:
+                healthy()
+                eng = _read_json(engage_path())
+                cmd = _read_json(cmd_path())
+                st = _read_json(state_path())
+                if eng.get("engaged") is False and not drop:
+                    drop.append(time.time())
+                if (eng.get("engaged") is False and eng.get("disengage_reason") == "echo_stale"
+                        and cmd.get("engaged") is False and st.get("engaged") is False
+                        and float(eng.get("mtime") or 0.0) >= t_spawn):
+                    candidate = {"engage": eng, "cmd": cmd, "state": st}
+                    ovr = st.get("override") if isinstance(st.get("override"), dict) else {}
+                    if st.get("disengage_reason") == "echo_stale" or ovr.get("reason") == "echo_stale":
+                        snap = candidate
+                    else:
+                        out_fh.flush()
+                        out_fh.seek(0)
+                        text = out_fh.read().decode("utf-8", errors="replace")
+                        out_fh.seek(0, os.SEEK_END)
+                        if "[GVD] DISENGAGED: echo_stale" in text or "[GVD] REFUSE ENGAGE: echo_stale" in text:
+                            snap = candidate
+                        loose = candidate
+                elapsed = time.monotonic() - stopped_mono
+                if snap is not None and elapsed >= outage_s:
+                    break
+                if elapsed >= 3.5:
+                    break
+                time.sleep(0.01)
+            if snap is None:
+                snap = loose
+            with lock:
+                quit_pump.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive(), "fake echo publisher did not stop"
+            assert errors == [], errors
+            final_ego = _read_json(ego_path())
+            assert final_ego.get("echo_seq") == stopped_seq, (final_ego, stopped_seq)
+        finally:
+            quit_pump.set()
+            if thread.ident is not None:
+                thread.join(timeout=5)
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+    assert snap is not None, "a frozen echo never disengaged with echo_stale"
+    assert snap["engage"].get("disengage_reason") == "echo_stale", snap["engage"]
+    assert snap["cmd"].get("engaged") is False, snap["cmd"]
+    assert read_engage_flag(default=True) is False
+    assert "t_frozen" in clock, clock
+    after = float(snap["engage"]["mtime"]) - clock["t_frozen"]
+    seen = f", the test saw it {(drop[0] - clock['t_frozen']) * 1000.0:.0f} ms after" if drop else ""
+    print(f"  real-clock echo_stale {after * 1000.0:.0f} ms after the last advancing echo{seen}")
+    assert 0.0 < after < 1.5, f"echo_stale took {after:.2f}s after the echo froze"
+    assert after >= ECHO_STALE_MS / 1000.0, f"echo_stale fired after only {after:.3f}s; threshold is {ECHO_STALE_MS:.0f} ms"
+    write_engage_flag(False)
+    ego_path().unlink()
+
+
+def check_echo_realtime_stale_before_freeze() -> None:
+    """Separate real-clock check: advancing echoes stop before any deliberate freeze and GVD disengages."""
+    _echo_realtime_stale_before_freeze()
+
+
+def check_fake_ego_write_atomic() -> None:
+    """Every visible gvd_ego.json is complete while the fake mod replaces it."""
+    from unittest import mock
+
+    _touch_lua_bus()
+    target = ego_path()
+    _write_ego(1, echo_seq=100)
+    observed: list[int] = []
+    real_open = Path.open
+
+    def observe_open(self, *args, **kwargs):
+        fh = real_open(self, *args, **kwargs)
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if self in (target, target.with_name(target.name + ".tmp")) and "w" in mode:
+            visible = target.read_text(encoding="utf-8")
+            try:
+                data = json.loads(visible)
+            except ValueError:
+                fh.close()
+                raise AssertionError(f"fake mod exposed an incomplete gvd_ego.json: {visible!r}") from None
+            observed.append(int(data["echo_seq"]))
+        return fh
+
+    try:
+        with mock.patch.object(Path, "open", observe_open):
+            _write_ego(2, steer_in=0.25, echo_seq=101)
+        assert observed == [100], observed
+        got = json.loads(target.read_text(encoding="utf-8"))
+        assert got["echo_seq"] == 101 and got["steering_input"] == 0.25, got
+        assert not target.with_name(target.name + ".tmp").exists()
+    finally:
+        if target.exists():
+            target.unlink()
+
+
 def test_echo_stale_disengages() -> None:
-    for fn in (check_echo_stale_disengages, check_echo_stale_delayed_test_loop, check_echo_freeze_clock_delays):
+    for fn in (check_echo_stale_disengages, check_echo_stale_delayed_test_loop, check_echo_realtime_stale_before_freeze, check_echo_freeze_clock_delays, check_fake_ego_write_atomic):
         with isolated_home(prefix=f"gvd-m6-{fn.__name__}-"):
             fn()
 
@@ -1913,6 +2164,8 @@ def main() -> None:
         check_echo_outdated_refuses_engage,
         check_echo_stale_disengages,
         check_echo_stale_delayed_test_loop,
+        check_echo_realtime_stale_before_freeze,
+        check_fake_ego_write_atomic,
         check_echo_freeze_clock_delays,
         check_echo_old_mod_version_refused,
         check_echo_cmd_blind_not_stale,

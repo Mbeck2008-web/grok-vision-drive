@@ -205,7 +205,7 @@ def test_repeated_and_invalid_skips_accumulate_from_accepted_anchor():
     saved_hist = [list(tr.hist) for tr in trk.tracks]
     anchor_prev = rt.ego._prev
 
-    skips = [10.2002, 10.2004, 10.2006, 10.2, 10.1]
+    skips = [10.2002, 10.2004, 10.2006, 10.2]
     for k, sim in enumerate(skips + [float("nan"), float("inf")]):
         wall = 1000.3 + k * 0.01
         if not math.isfinite(sim):

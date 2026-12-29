@@ -223,10 +223,48 @@ class EgoEstimate:
 
 # Same 1 ms minimum interval as the existing tracker and TechSession yaw-rate gate.
 MIN_EGO_DT = 0.001
+# Clear occupancy memory and tracks only for a backward step larger than this.
+# Real clip frame dt is at least 0.091 s (clip015) and 0.1395 s (clip_000), so
+# 0.5 s is more than 3 frames backward: far above any clock jitter (around
+# 1 ms), and well below a scenario restart (seconds).
+OCC_RESET_BACKSTEP_S = 0.5
+# Minimum interval for a trusted speed sample after clock jitter.
+# Real clip dt is at least 0.091 s (clip015) and 0.1395 s (clip_000).
+# Typical clock jitter is about 1 ms; the larger 5 ms jitter case changes the
+# difference of two timestamps by up to 10 ms. 20 ms is twice that 10 ms
+# envelope (and 20 times typical jitter), while remaining below one quarter of
+# the shortest real interval. MIN_EGO_DT still defines acceptance on a
+# monotonic clock.
+OCC_JITTER_MIN_CONFIDENCE_DT_S = 0.020
+# Consecutive reliable forward intervals that end the clock-jitter state.
+OCC_JITTER_RECOVERY_INTERVALS = 2
+# Epoch wall-clock stamps (about 1.8e9) have an ulp of about 2.4e-7 s, so a
+# nominal 20 ms difference can come out near 0.0199998. 1 us covers that and is
+# far below the 0.1 ms gap between the 19.9 ms and 20.0 ms boundary tests.
+OCC_BACKSTEP_TOLERANCE_EPS_S = 1e-6
+
+
+def backstep_within_tolerance(dt: float) -> bool:
+    # True for a finite backward dt smaller than OCC_JITTER_MIN_CONFIDENCE_DT_S.
+    # Such a backstep is a skip: the kept anchor stays. A nominal 20 ms backstep
+    # counts as >= the tolerance even when floating point puts it a fraction below 0.020.
+    return math.isfinite(dt) and dt < 0.0 and -dt < OCC_JITTER_MIN_CONFIDENCE_DT_S - OCC_BACKSTEP_TOLERANCE_EPS_S
 
 
 class EgoMotion:
-    """Per-frame ego speed / yaw rate for ``OccTracker``. Default: camera VO."""
+    """Per-frame ego speed / yaw rate for ``OccTracker``. Default: camera VO.
+
+    OCC_JITTER_MIN_CONFIDENCE_DT_S is both the confidence floor and the
+    backstep tolerance. A finite backward dt whose size, measured from the kept
+    anchor, is below that tolerance is a skip: the anchor is kept and the frame
+    reports ok=False, like a forward sub-1 ms frame. A backward dt at or beyond
+    the tolerance re-anchors on that frame, so the next frame measures both
+    time and displacement from it. A step backward larger than
+    OCC_RESET_BACKSTEP_S also clears the previous estimate. A forward dt below
+    MIN_EGO_DT (including zero), or a non-finite dt (NaN, +inf, -inf, including
+    overflow between finite clocks), is skipped: the last accepted anchor and
+    occupancy memory are retained. Non-finite dt never counts as a reset.
+    """
 
     def __init__(self, *, from_vehicle: bool = False, grid: OccGrid = DEFAULT_GRID) -> None:
         self.from_vehicle = bool(from_vehicle)
@@ -235,6 +273,9 @@ class EgoMotion:
         self._prev: tuple[np.ndarray, np.ndarray, float, np.ndarray | None] | None = None
         self._prev_clock_src: str | None = None
         self._last = EgoEstimate(0.0, 0.0, self.source, False)
+        self._clock_jitter = False
+        self._jitter_good = 0
+        self._jitter_motion = False
 
     @classmethod
     def from_args(cls, a: argparse.Namespace, **kw: Any) -> "EgoMotion":
@@ -263,8 +304,32 @@ class EgoMotion:
             self._prev_clock_src = clock_src
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
+        self._jitter_motion = False
+        if switched:
+            self._clock_jitter = False
+            self._jitter_good = 0
+        if backstep_within_tolerance(dt):
+            # Jitter-scale backstep: skip it and keep the anchor, so the next
+            # frame measures from the kept anchor. The backward stamp marks
+            # clock jitter for the short-interval confidence guard.
+            self._clock_jitter = True
+            self._jitter_good = 0
+            self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
+            return self._last
+        if math.isfinite(dt) and dt < 0.0:
+            # Backward clock beyond the tolerance: this frame becomes the anchor.
+            self._prev = (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
+            self._prev_clock_src = clock_src
+            if dt < -OCC_RESET_BACKSTEP_S:
+                self._clock_jitter = False
+                self._last = EgoEstimate(0.0, 0.0, self.source, False)
+            else:
+                self._clock_jitter = True
+                self._jitter_good = 0
+                self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
+            return self._last
         if not (math.isfinite(dt) and dt >= MIN_EGO_DT):
-            # Keep the last accepted frame and clock as the next reference.
+            # Forward sub-1 ms or non-finite dt: keep the last accepted frame and clock.
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
         self._prev = (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
@@ -277,6 +342,16 @@ class EgoMotion:
             speed, yaw_rate = fwd / dt, dyaw / dt
             if math.isfinite(speed) and math.isfinite(yaw_rate) and -20.0 <= speed <= 100.0 and -5.0 <= yaw_rate <= 5.0:
                 self._last = EgoEstimate(speed, yaw_rate, self.source, True)
+                if self._clock_jitter:
+                    if dt < OCC_JITTER_MIN_CONFIDENCE_DT_S:
+                        # The anchor advances, but timestamp jitter dominates this interval.
+                        self._jitter_motion = True
+                        self._jitter_good = 0
+                        self._last = EgoEstimate(speed, yaw_rate, self.source, False)
+                    else:
+                        self._jitter_good += 1
+                        if self._jitter_good >= OCC_JITTER_RECOVERY_INTERVALS:
+                            self._clock_jitter = False
             else:
                 self._last = EgoEstimate(0.0, 0.0, self.source, False)
         return self._last

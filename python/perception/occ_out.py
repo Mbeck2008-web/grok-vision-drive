@@ -665,19 +665,32 @@ class OccRuntime:
         est = self.ego.update(raw.keys, raw.cls, clock_t, vehicle, obs=obs, cams=live, occl=occl, **clock_kw)
         switched = self._prev_t is not None and self._prev_clock_src != clock_src
         dt = None if self._prev_t is None else (0.1 if switched else clock_t - self._prev_t)
-        from python.perception.occ_ego import MIN_EGO_DT
+        from python.perception.occ_ego import MIN_EGO_DT, OCC_RESET_BACKSTEP_S
 
         skipped = dt is not None and not (math.isfinite(dt) and dt >= MIN_EGO_DT)
+        # Only a finite large backward dt clears memory; smaller steps, forward short and non-finite deltas retain it.
+        reset = dt is not None and math.isfinite(dt) and dt < -OCC_RESET_BACKSTEP_S
+        hold = skipped and not reset
         if skipped:
             dt = 0.0
         self._next_clock_src = clock_src
+        # An untrusted speed from a short jittered interval still has a measured
+        # displacement; integrate that displacement without clearing memory.
+        uncertain = self.ego._jitter_motion
         if self.memory is not None:
-            keys, cls, prob, obs = self.memory.step(raw.keys, raw.cls, raw.prob, obs, ok=bool(est.ok),
+            keys, cls, prob, obs = self.memory.step(raw.keys, raw.cls, raw.prob, obs, ok=bool(est.ok) or uncertain,
                                                     fwd=est.speed_mps * (dt or 0.0), dyaw=est.yaw_rate * (dt or 0.0),
-                                                    dt=dt, cams=live, occl=occl, **({"hold": True} if skipped else {}))
+                                                    dt=dt, cams=live, occl=occl, **({"hold": True} if hold else {}))
         else:
             keys, cls, prob = np.asarray(raw.keys), np.asarray(raw.cls), np.asarray(raw.prob)
         pred = OccPrediction(keys, prob, cls, raw.n_coarse, raw.n_fine, raw.stage_queries)
+        if hold:
+            # Skipped tick: re-emit the last emitted state, including vehicles, without this frame's observation.
+            keys, cls, prob, obs = self.last_cells
+            pred = self._retained_pred
+            _, live, occl = self._obs_ctx
+        else:
+            self._retained_pred = pred
         out = occ_outputs(pred, self.tracker, clock_t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=g, **clock_kw)
         out["ego"].update({"source": est.source, "motion_ok": bool(est.ok), "yaw_rate": float(est.yaw_rate)})
         self._obs_ctx = (obs, live, occl)
@@ -734,10 +747,13 @@ class OccRuntime:
             dt = 0.1
         skipped = False
         if dt is not None:
-            from python.perception.occ_ego import MIN_EGO_DT
+            from python.perception.occ_ego import MIN_EGO_DT, backstep_within_tolerance
 
-            skipped = not (math.isfinite(dt) and dt >= MIN_EGO_DT)
-            dt = 0.0 if skipped else _r(dt, 6)
+            valid = math.isfinite(dt) and dt >= MIN_EGO_DT
+            # Re-anchor the occupancy clock only for a backstep at or beyond the tolerance.
+            reset = math.isfinite(dt) and dt < 0.0 and not backstep_within_tolerance(dt)
+            skipped = not (valid or reset)
+            dt = _r(dt, 6) if valid else 0.0
         if not skipped:
             self._prev_t = float(t)
             self._prev_clock_src = self._next_clock_src

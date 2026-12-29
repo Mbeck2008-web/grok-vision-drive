@@ -220,8 +220,27 @@ class OccTracker:
             from python.perception.occ_ego import MIN_EGO_DT
 
             dt = 0.1 if switched else clock_t - self._t
-            if not (math.isfinite(dt) and dt >= MIN_EGO_DT):
-                # Ignore this tick: retain tracks, time and clock of the last accepted frame.
+            from python.perception.occ_ego import backstep_within_tolerance
+
+            if backstep_within_tolerance(dt):
+                # Jitter-scale backstep: skip it and keep tracks, time and clock.
+                return self.report()
+            if math.isfinite(dt) and dt < 0.0:
+                from python.perception.occ_ego import OCC_RESET_BACKSTEP_S
+
+                if dt < -OCC_RESET_BACKSTEP_S:
+                    # Real clock reset: discard old tracks and register this frame's objects below.
+                    self.tracks = []
+                    dt = 0.0
+                else:
+                    # Small backward step: keep tracks and move their history onto the new anchor.
+                    for tr in self.tracks:
+                        tr.hist = [(ht + dt, hx, hy) for ht, hx, hy in tr.hist]
+                    self._t = clock_t
+                    self._clock_src = clock_src
+                    return self.report()
+            elif not (math.isfinite(dt) and dt >= MIN_EGO_DT):
+                # Forward short or non-finite dt: retain tracks, time and clock of the last accepted frame.
                 return self.report()
             if dt > 1e6:
                 for tr in self.tracks:

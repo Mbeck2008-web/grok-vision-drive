@@ -28,7 +28,7 @@ grab the supervisor had not taken, so the unique label and ``camera_hz``
 the newer bundle. The carry does not copy or refresh ``captured_at`` or
 timestamps; ``grab`` / ``note_content_time`` own stamping. BeamNGpy itself
 is unchanged: ``stream_raw`` is already the latest shared-memory read.
-The pin stays 1.36.
+The pin is 1.38.
 """
 
 from __future__ import annotations

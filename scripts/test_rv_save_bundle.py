@@ -272,12 +272,22 @@ class TestProducer(Base):
         self.assertEqual(len(mem), 3)
         mem.expire(25.0001)
         self.assertEqual(len(mem), 1)
+
         # Newest observation of the same voxel wins.
         mem.add(np.array([[3.1, 1, 1]]), np.zeros((1, 3), np.uint8), np.array([9], np.int32), 26.0)
         data = mem.arrays()
         self.assertEqual(len(data[0]), 1)
         self.assertEqual(int(data[2][0]), 9)
         self.assertEqual(float(data[3][0]), 26.0)
+
+    def test_memory_keeps_exact_boundary_while_expiring_older(self):
+        mem = P.StaticWorldMemory(voxel_m=0.5, max_points=100)
+        for t in (10.0, 11.0, 12.0):
+            mem.add(np.array([[t, 1.0, 1.0]]), np.zeros((1, 3), np.uint8),
+                    np.array([2], np.int32), t)
+            mem.arrays()
+        mem.expire(26.0)
+        np.testing.assert_array_equal(mem.arrays()[3], [11.0, 12.0])
 
     def test_hidden_objects_only_in_bev(self):
         b = self.load()
@@ -416,7 +426,7 @@ class TestFailClosed(Base):
         self.edit_rows(lambda rows: rows.__delitem__(slice(15, None)))
         for r in range(15):
             pass
-        self.assert_closed("15")
+        self.assert_closed("clip is shorter than 15 s")
 
     def test_too_early_and_invalid_spot(self):
         self.assert_closed("15", at_s=14.0)
@@ -458,6 +468,15 @@ class TestFailClosed(Base):
     def test_unpaired_stream(self):
         self.edit_rows(lambda rows: rows[4]["cams"].pop("main_sem"))
         self.assert_closed("main_sem")
+
+    def test_png_checksum_corruption(self):
+        rows = read_rows(self.clip)
+        p = self.clip / rows[6]["cams"]["main"]["file"]
+        data = bytearray(p.read_bytes())
+        # Flip the CRC of the IHDR chunk; the remainder is a complete PNG.
+        data[29] ^= 0x01
+        p.write_bytes(bytes(data))
+        self.assert_closed("PNG checksum")
 
     def test_side_camera_without_depth(self):
         def change(rows):
@@ -507,6 +526,10 @@ class TestFailClosed(Base):
                 (self.clip / "state.jsonl").write_bytes(original)
                 self.edit_rows(fn)
                 self.assert_closed()
+        (self.clip / "state.jsonl").write_bytes(original)
+        # A backwards timestamp outside the selected window still invalidates the recording.
+        self.edit_rows(lambda rs: rs[0]["ego"].update(sim_t=101.5))
+        self.assert_closed("strictly increasing", at_s=17.0)
         (self.clip / "state.jsonl").write_bytes(original + b"{broken\n")
         self.assert_closed()
 

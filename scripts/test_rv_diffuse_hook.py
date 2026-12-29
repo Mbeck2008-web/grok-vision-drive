@@ -1337,6 +1337,8 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             "attrs.resolve_types", "attr.resolve_types", "pkgutil.resolve_name",
             "typing.evaluate_forward_ref", "typing_extensions.evaluate_forward_ref",
             "attr._funcs.resolve_types", "attrs._funcs.resolve_types", "pydoc.locate",
+            "importlib.machinery.SourceFileLoader", "importlib.machinery.SourcelessFileLoader",
+            "importlib.machinery.ExtensionFileLoader", "pkgutil.get_loader", "pkgutil.find_loader",
         }
         annotation_dunders = {"__annotations__", "__annotate__"}
         lookup_names = annotation_dunders | {"_evaluate", "__forward_code__", "__forward_arg__"}
@@ -1354,7 +1356,16 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                         return True
             return False
 
-        banned_modules = {"pydoc", "runpy", "pickle", "marshal", "copyreg", "zipimport", "shelve", "attr._funcs"}
+        banned_modules = {"pydoc", "runpy", "pickle", "_pickle", "marshal", "copyreg", "zipimport", "shelve",
+                          "attr._funcs", "code", "codeop", "importlib.machinery"}
+        # "code" is also a common local variable name; only resolve it to the module if the module is imported.
+        code_imported = any(
+            (isinstance(n, ast.Import) and any(a.name == "code" for a in n.names))
+            or (isinstance(n, ast.Call) and any(
+                isinstance(a, ast.Constant) and a.value == "code" for a in n.args[:1]
+            ))
+            for n in nodes
+        )
         star_banned_modules = {t.rsplit(".", 1)[0] for t in trigger_names} | banned_modules | {"annotationlib"}
         generic_lookup_names = lookup_names | {t.rsplit(".", 1)[1] for t in trigger_names}
 
@@ -1491,12 +1502,24 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                                or any(banned_module(module + "." + a.name) for a in n.names)
                                or (module in star_banned_modules and any(a.name == "*" for a in n.names)))
                 elif isinstance(n, (ast.Name, ast.Attribute)) and isinstance(n.ctx, ast.Load):
-                    trigger = any(banned_module(v) for v in symbols(n))
+                    trigger = any(
+                        banned_module(v) and (code_imported or not (v == "code" or v.startswith("code.")))
+                        for v in symbols(n)
+                    )
                 elif isinstance(n, ast.Subscript):
                     trigger = banned_key(n.slice)
                 elif isinstance(n, ast.Call):
                     fs = canonical(n.func)
                     trigger = any(banned_module(v) for v in symbols(n))
+                    if isinstance(n.func, ast.Attribute) and n.func.attr in ("load_module", "exec_module", "get_code"):
+                        trigger = True
+                    if fs & {"operator.getitem"} and len(n.args) >= 2:
+                        trigger = trigger or (dict_reach(n.args[0]) and banned_key(n.args[1]))
+                    if (isinstance(n.func, ast.Call) and canonical(n.func.func) & {"getattr"}
+                            and len(n.func.args) >= 2 and dict_reach(n.func.args[0])):
+                        method = fold(n.func.args[1])
+                        if isinstance(method, str):
+                            trigger = trigger or any(banned_key(a) for a in n.args[:1])
                     if fs & {"__import__", "importlib.import_module", "import_module"}:
                         name = arg(n, 0, "name")
                         if isinstance(name, ast.AST) and banned_module(fold(name)):
@@ -1854,7 +1877,12 @@ def h7_safety():
     """Check that guarded files and their helpers cannot load the RV diffusion hook.
 
     In guarded files and helpers, H7 bans the modules pydoc, runpy, pickle, marshal, copyreg,
-    zipimport, shelve, and attr._funcs in every import form, including constant dynamic imports.
+    zipimport, shelve, attr._funcs, code, codeop, and importlib.machinery in every import form,
+    including constant dynamic imports. _pickle is banned in every import form as well; it is not
+    a scope limit. Calls to load_module, exec_module, and get_code on any receiver, the
+    importlib.machinery loader classes, and pkgutil.get_loader/find_loader are also banned.
+    Dictionary lookups through operator.getitem or a constant getattr of a dictionary method
+    are covered by the constant-key lookup rule.
     Star imports from banned modules or from modules containing banned triggers also fail closed.
     A constant-key lookup on any receiver fails closed when the key names a banned trigger or a
     ForwardRef internal; this includes subscripts and dictionary or mapping lookup methods.
@@ -1873,6 +1901,9 @@ def h7_safety():
     subclasses, or functools.partial(inspect.signature, ...).
     Further scope limits: logging.config._resolve, mock.patch .temp_original,
     operator.methodcaller, inspect.getmembers, and zips built at runtime.
+    Also out of scope: iterating a dictionary with items(), a key assigned more than once, and
+    a custom __reduce__ invoked through copy. Accepted false positive: reading an unrelated
+    dictionary with a key such as 'get_type_hints' fails closed.
     """
     def read_blob_quiet(commit, path):
         cp = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
@@ -4537,7 +4568,6 @@ def h21_r4_returned_modules_helpers_and_files():
 
         # Breaker false positives: these must pass.
         benign = {
-            "p08 ModuleSpec type hint": "from __future__ import annotations\nimport importlib.machinery\ndef f(x: importlib.machinery.ModuleSpec):\n    return x\n",
             "p13 parameter named eval": "def f(eval):\n    return eval\n",
             "p17 getattr json dynamic": "import json\nv = getattr(json, key)\n",
             "p30 local exec variable": "def f():\n    exec = []\n    return exec\n",
@@ -4545,6 +4575,11 @@ def h21_r4_returned_modules_helpers_and_files():
         for label, text in benign.items():
             res = scenario(writes={RV: contents[RV] + text})
             record("H21 benign " + label, [res[0]], [res])
+        p08 = "from __future__ import annotations\nimport importlib.machinery\ndef f(x: importlib.machinery.ModuleSpec):\n    return x\n"
+        res = scenario(writes={RV: contents[RV] + p08})
+        record("H21 guarded p08 ModuleSpec type hint blocked", [not res[0] and "annotation evaluation trigger" in res[1]], [res])
+        res = scenario(writes={"python/independent_hint.py": p08})
+        record("H21 benign unguarded p08 ModuleSpec type hint", [res[0]], [res])
         res = scenario(deletes=["outside/loader.py"], writes={"python/runtime/heartbeat.py": "fresh = 1\n"})
         record("H21 benign t04 delete unrelated plus add new safety file", [res[0]], [res])
 
@@ -5117,6 +5152,32 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.9 importlib attr funcs', {'python/run_vision.py': "import importlib\nimportlib.import_module('attr._funcs')\n"}, 'blocked'),
         ('R4.9 dunder import constant module', {'python/run_vision.py': "__import__('shelve')\n"}, 'blocked'),
         ('R4.9 ordinary lookup control', {'python/run_vision.py': "def read(x):\n    return x.get('name'), x['value'], vars(x).copy().get('other'), x.evaluate()\n"}, 'allowed'),
+    ])
+    cases.extend([
+        ('R4.10 _pickle', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport _pickle\n_pickle.loads(b\'ctyping\\nget_type_hints\\np0\\n.\')(f)\n'}, 'blocked'),
+        ('R4.10 _pickle_from', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nfrom _pickle import loads\nloads(b\'ctyping\\nget_type_hints\\np0\\n.\')(f)\n'}, 'blocked'),
+        ('R4.10 code_interpreter', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport code\ncode.InteractiveInterpreter({\'f\': f}).runsource(\'import typing; typing.get_type_hints(f)\')\n'}, 'blocked'),
+        ('R4.10 code_runsource_assigned', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport code\ni=code.InteractiveInterpreter({\'f\': f})\ni.runsource(\'import typing; typing.get_type_hints(f)\')\n'}, 'blocked'),
+        ('R4.10 copy_getitem', {'python/run_vision.py': 'import copy, operator, typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nclass K:\n    def __reduce__(self):\n        return (operator.getitem, (typing.__dict__, \'get_type_hints\'))\ncopy.copy(K())(f)\n'}, 'allowed'),
+        ('R4.10 copy_reduce_cached', {'python/run_vision.py': 'import copy, typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport operator\nclass K:\n    def __reduce__(self):\n        return (operator.attrgetter(\'get_type_hints\'), (typing,))\ncopy.copy(K())(f)\n'}, 'allowed'),
+        ('R4.10 getattr_dict_get', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\ngetattr(type(fr).__dict__, \'get\')(\'_evaluate\')(fr, {}, {}, recursive_guard=set())\n'}, 'blocked'),
+        ('R4.10 items_compare', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\nfor k,v in typing.__dict__.items():\n    if k == \'get_type_hints\':\n        v(f)\n'}, 'allowed'),
+        ('R4.10 local_constant_reassigned', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\nk=\'_evaluate\'\nk=\'_evaluate\'\ntype(fr).__dict__.get(k)(fr, {}, {}, recursive_guard=set())\n'}, 'allowed'),
+        ('R4.10 operator_getitem', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, operator\noperator.getitem(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.10 operator_getitem_fr', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\nimport operator\noperator.getitem(type(fr).__dict__, \'_evaluate\')(fr, {}, {}, recursive_guard=set())\n'}, 'blocked'),
+        ('R4.10 operator_getitem_local', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, operator\nk=\'get_type_hints\'\noperator.getitem(typing.__dict__, k)(f)\n'}, 'blocked'),
+        ('R4.10 pkgutil_get_loader', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport pkgutil\nm=pkgutil.get_loader(\'typing\').load_module(\'typing\')\ngetattr(m, \'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.10 source_loader_exec', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nfrom importlib.machinery import SourceFileLoader\nm=SourceFileLoader(\'x\', \'typing.py\').load_module(\'x\')\nm.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.10 _pickle alias', {'python/run_vision.py': 'import _pickle as pk\n'}, 'blocked'),
+        ('R4.10 _pickle star', {'python/run_vision.py': 'from _pickle import *\n'}, 'blocked'),
+        ('R4.10 _pickle importlib', {'python/run_vision.py': "import importlib\nimportlib.import_module('_pickle')\n"}, 'blocked'),
+        ('R4.10 _pickle dunder import', {'python/run_vision.py': "__import__('_pickle')\n"}, 'blocked'),
+        ('R4.10 codeop', {'python/run_vision.py': 'import codeop\n'}, 'blocked'),
+        ('R4.10 exec_module', {'python/run_vision.py': 'def run(loader, module):\n    loader.exec_module(module)\n'}, 'blocked'),
+        ('R4.10 get_code', {'python/run_vision.py': "def run(loader):\n    return loader.get_code('x')\n"}, 'blocked'),
+        ('R4.10 SourcelessFileLoader', {'python/run_vision.py': 'import importlib.machinery\nimportlib.machinery.SourcelessFileLoader\n'}, 'blocked'),
+        ('R4.10 ExtensionFileLoader', {'python/run_vision.py': 'from importlib.machinery import ExtensionFileLoader as E\n'}, 'blocked'),
+        ('R4.10 pkgutil find_loader', {'python/run_vision.py': "import pkgutil\npkgutil.find_loader('typing')\n"}, 'blocked'),
     ])
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:

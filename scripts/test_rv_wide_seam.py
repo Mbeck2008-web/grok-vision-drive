@@ -2,12 +2,15 @@
 """Opt-in Reality View seam, remembered near-ground, and sky-boundary checks."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -801,6 +804,280 @@ def test_cli_extended_memory_preserves_default_sky():
     # The old ground below an observed object is not sky, so the extended memory should still fill it.
     assert not off["memory"][84:91, 77:84].any()
     assert on["memory"][84:91, 77:84].any(), "extended memory should still fill non-sky ground"
+
+
+_MEMORY_SKY_EGO = {}
+
+
+@contextmanager
+def _memory_sky_fixture():
+    """Small deterministic clip; each tick supplies either remembered or live points."""
+    w, h = 160, 120
+    chase = P.make_chase(w, h)
+    dirs = F.chase_ray_dirs(chase)
+    pos = np.asarray(chase.pos, np.float64)
+    horizon = int(np.argmin(np.abs(dirs[:, 80, 2])))
+    below = max(horizon + 20, 80)
+    above = max(5, horizon - 18)
+
+    def patch(v, u, ground=True):
+        pts = []
+        for row in range(v, v + 5):
+            for col in range(u, u + 5):
+                d = dirs[row, col]
+                pts.append(pos + d * ((0.0 - pos[2]) / d[2] if ground else 20.0))
+        return np.asarray(pts, np.float64)
+
+    def region(v, u):
+        return (slice(v - 2, v + 7), slice(u - 2, u + 7))
+
+    with tempfile.TemporaryDirectory(prefix="rv_seam_memory_sky_") as td:
+        root = Path(td)
+        clip_dir = TP.build_clip(root)
+        template = json.loads((clip_dir / "state.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        count = 0
+
+        def render(start, memories, *, enabled=True, clocks=None, live=None, extra=(),
+                   frames=1, mode="legacy", direct=False):
+            nonlocal count
+            rows = []
+            for i in range(start + frames):
+                row = json.loads(json.dumps(template))
+                row["i"] = i
+                wall, sim = (100.0 + 0.4 * i, 10.0 + 0.4 * i) if clocks is None else clocks(i)
+                row["t"] = float(wall)
+                row["ego"]["sim_t"] = float(sim)
+                row["ego"]["pos"] = [0.0, 0.0, 0.0]
+                rows.append(row)
+            (clip_dir / "state.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            def gather(c, i, *a, **k):
+                p = live if i >= start else memories.get(i)
+                p = np.zeros((0, 3), np.float64) if p is None else np.asarray(p, np.float64).reshape(-1, 3)
+                n = len(p)
+                cloud = F.MergedCloud(p, np.full((n, 3), (170, 130, 80), np.uint8), np.full(n, 0.2),
+                                      np.full(n, 2, np.int32), np.full(n, 2, np.int32), tuple(P.RIG))
+                return cloud, {}
+
+            rec = []
+            real = P.render_tick
+
+            def wrapped(*a, **k):
+                out = real(*a, **k)
+                enh = k["enh"]
+                rec.append({"image": out[0].copy(),
+                            **{name: value.copy() for name, value in enh.last.items()}})
+                return out
+
+            real_ego = P.render_ego_layer
+
+            def ego_layer(mesh, camera):
+                # The chase camera is the same for every render in these fixtures.
+                key = (w, h)
+                if key not in _MEMORY_SKY_EGO:
+                    _MEMORY_SKY_EGO[key] = real_ego(mesh, camera)
+                return _MEMORY_SKY_EGO[key]
+
+            real_which = P.shutil.which
+
+            def which(name, *a, **k):
+                # These tests inspect rendered arrays and layers, not the encoded video.
+                return None if name == "ffmpeg" else real_which(name, *a, **k)
+
+            with ExitStack() as st, contextlib.redirect_stdout(io.StringIO()):
+                st.enter_context(mock.patch.object(P, "render_ego_layer", ego_layer))
+                st.enter_context(mock.patch.object(P, "shutil", SimpleNamespace(which=which)))
+                st.enter_context(mock.patch.object(P, "gather", gather))
+                st.enter_context(mock.patch.object(P, "gather_ewa", gather))
+                if direct:
+                    c = P.Clip(clip_dir)
+                    enh = P.make_enhance(c, retex=False, shadow=False, smooth_seams=enabled)
+                    assert enh.default_memory_first is None
+                    for i in sorted(memories):
+                        P.update_memory(enh, c, i, gather(c, i)[0])
+                    wrapped(c, start, chase, None, "all", P.road_classes(c.sem), F.DEFAULT_RIBBON_STYLE,
+                            1.0, enh=enh, surfel_mode=mode)
+                else:
+                    st.enter_context(mock.patch.object(P, "render_tick", wrapped))
+                    args = ["--clip", str(clip_dir), "--out", str(root / f"out{count}"),
+                            "--start", str(start), "--frames", str(frames),
+                            "--stills", ",".join(str(j) for j in range(frames)), "--width", str(w), "--height", str(h),
+                            "--no-retex", "--no-shadow", "--surfel-mode", mode, *extra]
+                    count += 1
+                    if enabled:
+                        args.append("--smooth-seams")
+                    P.main(args)
+            assert len(rec) == frames, (len(rec), frames)
+            return rec
+
+        yield SimpleNamespace(render=render, patch=patch, region=region, below=below, above=above,
+                              pos=pos, dirs=dirs)
+
+
+def _assert_same_sky(off, on, label):
+    assert len(off) == len(on)
+    for j, (a, b) in enumerate(zip(off, on)):
+        assert a["sky"].any(), label
+        diff = a["sky"] ^ b["sky"]
+        assert not diff.any(), (
+            f"{label}, frame {j}: sky differs at {int(diff.sum())} pixels "
+            f"({int(a['sky'].sum())} off -> {int(b['sky'].sum())} on)"
+        )
+        assert not (b["memory"] & b["sky"]).any(), label
+        assert not (b["bg_fill"] & b["sky"]).any(), label
+
+
+def _live_bar(f, row, first, last):
+    return np.concatenate([f.pos + f.dirs[row, col].reshape(1, 3) * 80.0 for col in range(first, last)])
+
+
+def test_no_sky_keeps_extended_memory():
+    with _memory_sky_fixture() as f:
+        old = np.concatenate([f.patch(f.below, 25), f.patch(f.below, 78)])
+        memories = {7: old, 19: f.patch(f.below + 12, 130)}
+        live = _live_bar(f, 20, 60, 135)
+        out = f.render(20, memories, live=live, extra=("--no-sky",))[0]
+        sky_on = f.render(20, memories, live=live)[0]
+    open_patch = f.region(f.below, 25)
+    assert not out["sky"].any()
+    assert out["memory"][open_patch].sum() >= 20, "--no-sky must keep extended memory in open columns"
+    assert out["memory"][f.region(f.below, 78)].any()
+    assert out["image"][open_patch][out["memory"][open_patch]].max() > 0
+    assert not sky_on["memory"][open_patch].any()
+    assert sky_on["sky"][open_patch].all()
+
+
+def test_recent_memory_in_open_columns_stays():
+    with _memory_sky_fixture() as f:
+        memories = {19: np.concatenate([f.patch(f.below, 25), f.patch(f.below + 12, 78)])}
+        for mode in ("legacy", "ewa"):
+            off = f.render(20, memories, enabled=False, mode=mode)
+            on = f.render(20, memories, mode=mode)
+            for v, u in ((f.below, 25), (f.below + 12, 78)):
+                r = f.region(v, u)
+                assert off[0]["memory"][r].any(), (mode, v, u)
+                np.testing.assert_array_equal(on[0]["memory"][r], off[0]["memory"][r],
+                                              err_msg=f"{mode}: recent remembered ground was removed")
+            if mode == "ewa":
+                assert off[0]["bg_fill"].any(), "EWA fixture must exercise background fill"
+                np.testing.assert_array_equal(on[0]["bg_fill"], off[0]["bg_fill"])
+            _assert_same_sky(off, on, f"recent memory {mode}")
+
+
+def test_default_window_stays_fixed_across_frames():
+    with _memory_sky_fixture() as f:
+        # Tick 8 is exactly the first tick of the initial 12-tick default warmup.
+        memories = {8: f.patch(f.below, 25), 19: f.patch(f.below + 12, 100)}
+        off = f.render(20, memories, enabled=False, frames=3)
+        on = f.render(20, memories, frames=3)
+    r = f.region(f.below, 25)
+    for j in range(3):
+        assert off[j]["memory"][r].any(), j
+        np.testing.assert_array_equal(on[j]["memory"][r], off[j]["memory"][r],
+                                      err_msg=f"frame {j}: initial default window was not preserved")
+    _assert_same_sky(off, on, "successive frames")
+
+
+def test_explicit_warmup_extends_default_sky_reference():
+    with _memory_sky_fixture() as f:
+        memories = {14: f.patch(f.below, 25), 29: f.patch(f.below + 12, 100)}
+        extra = ("--memory-warmup", "18")
+        off = f.render(30, memories, enabled=False, extra=extra)
+        on = f.render(30, memories, extra=extra)
+    r = f.region(f.below, 25)
+    assert off[0]["memory"][r].any()
+    np.testing.assert_array_equal(on[0]["memory"][r], off[0]["memory"][r])
+    _assert_same_sky(off, on, "explicit warmup")
+
+
+def test_default_sky_reference_uses_inclusive_wall_clock_limit():
+    # At tick 30 the older point was recorded at tick 10. Wall age decides whether the
+    # default renderer would still draw it, even when simulation time is younger.
+    cases = (
+        ("just under", 9.5, lambda i: (100.0 + (i - 10) * 0.475, 10.0 + (i - 10) * 0.4)),
+        ("exactly 10 s", 10.0, lambda i: (100.0 + (i - 10) * 0.5, 10.0 + (i - 10) * 0.5)),
+        ("just over", 10.5, lambda i: (100.0 + (i - 10) * 0.525, 10.0 + (i - 10) * 0.4)),
+        ("overlapping clocks", 11.0, lambda i: (100.0 + (i - 10) * 0.55, 102.0 + (i - 10) * 0.4)),
+    )
+    with _memory_sky_fixture() as f:
+        memories = {10: f.patch(f.below, 25), 29: f.patch(f.below + 12, 100)}
+        r = f.region(f.below, 25)
+        for label, wall_age, clocks in cases:
+            off = f.render(30, memories, enabled=False, clocks=clocks, extra=("--memory-warmup", "25"))
+            on = f.render(30, memories, clocks=clocks, extra=("--memory-warmup", "25"))
+            if wall_age <= 10.0:
+                assert off[0]["memory"][r].any(), label
+                np.testing.assert_array_equal(on[0]["memory"][r], off[0]["memory"][r], err_msg=label)
+            else:
+                assert off[0]["sky"][r].all(), label
+                assert not on[0]["memory"][r].any(), f"{label}: expired memory replaced default sky"
+            recent = f.region(f.below + 12, 100)
+            assert off[0]["memory"][recent].any(), label
+            np.testing.assert_array_equal(on[0]["memory"][recent], off[0]["memory"][recent], err_msg=label)
+            _assert_same_sky(off, on, label)
+
+
+def test_memory_above_horizon_below_live_object_yields_to_sky():
+    def clocks(i):
+        if i <= 19:
+            return (100.0 + (i - 19) * 0.1, 10.0 + (i - 19) * 0.1)
+        # 11 s of wall time but only 5 s of simulation time.
+        return (100.0 + (i - 19) * 1.0, 10.0 + (i - 19) * 5.0 / 11.0)
+
+    with _memory_sky_fixture() as f:
+        memories = {19: f.patch(f.above, 78, ground=False)}
+        live = _live_bar(f, max(1, f.above - 5), 60, 100)
+        off = f.render(30, memories, enabled=False, clocks=clocks, live=live)
+        on = f.render(30, memories, clocks=clocks, live=live)
+        no_sky = f.render(30, memories, clocks=clocks, live=live, extra=("--no-sky",))
+        r = f.region(f.above, 78)
+        assert (f.dirs[r][..., 2] >= 0.0).all()
+    assert off[0]["observed"][:f.above, 78:83].any(), "a live object must cut the column off from the top"
+    assert no_sky[0]["memory"][r].any(), "fixture must draw the elevated memory when sky is disabled"
+    assert not on[0]["memory"][r].any(), "memory above the horizon must yield to default sky"
+    assert on[0]["sky"][r].any()
+    _assert_same_sky(off, on, "above horizon")
+
+
+def test_recent_memory_above_horizon_is_preserved():
+    with _memory_sky_fixture() as f:
+        memories = {29: f.patch(f.above, 78, ground=False)}
+        off = f.render(30, memories, enabled=False)
+        on = f.render(30, memories)
+        r = f.region(f.above, 78)
+        assert (f.dirs[r][..., 2] >= 0.0).all()
+    assert off[0]["memory"][r].any()
+    np.testing.assert_array_equal(on[0]["memory"][r], off[0]["memory"][r])
+    _assert_same_sky(off, on, "recent above horizon")
+
+
+def test_direct_render_uses_default_twelve_tick_window():
+    with _memory_sky_fixture() as f:
+        # Ticks 7 and 8 straddle the fallback boundary for tick 20.
+        memories = {7: f.patch(f.below, 25), 8: f.patch(f.below, 55),
+                    19: f.patch(f.below + 12, 100)}
+        on = f.render(20, memories, direct=True)[0]
+    older, boundary = f.region(f.below, 25), f.region(f.below, 55)
+    assert not on["memory"][older].any(), "memory before the fallback window must yield to sky"
+    assert on["sky"][older].all()
+    assert on["memory"][boundary].any(), "the first tick of the fallback window must remain"
+
+
+def test_live_memory_seam_preserves_default_sky():
+    with _memory_sky_fixture() as f:
+        # A live road patch next to older remembered ground, plus an open column.
+        live_ground = np.concatenate([f.patch(f.below, 60 + 5 * k) for k in range(3)])
+        live = np.concatenate([live_ground, _live_bar(f, 20, 55, 100)])
+        memories = {7: np.concatenate([f.patch(f.below, 25), f.patch(f.below, 75)]),
+                    19: f.patch(f.below + 12, 120)}
+        off = f.render(20, memories, enabled=False, live=live)
+        on = f.render(20, memories, live=live)
+        seam = f.region(f.below, 75)
+        assert on[0]["observed"][f.region(f.below, 65)].any()
+        assert on[0]["memory"][seam].any(), "remembered ground beside live road was lost"
+        assert on[0]["sky"][f.region(f.below, 25)].all()
+        _assert_same_sky(off, on, "near-car seam")
 
 
 def main() -> int:

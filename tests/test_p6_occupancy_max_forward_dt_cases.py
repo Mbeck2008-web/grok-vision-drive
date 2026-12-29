@@ -69,15 +69,20 @@ def test_forward_step_beyond_max_dt_is_not_confident():
             assert [x["prev"] for x in n["calls"]] == [prev["frame"], prev["frame"]], n["calls"]
             prev = n
 
-        # Same strict boundary as OccTracker's large-gap reset: exactly 1e6 s is allowed.
+        # Exactly the 0.45 s forward limit is allowed.
         # Adjacent representable time steps on each clock.
         probe = Controlled(wall_clock)
         anchor = probe.stamp(0.0)
-        below = math.nextafter(anchor + 1e6, -math.inf) - anchor
-        above = math.nextafter(anchor + 1e6, math.inf) - anchor
-        assert probe.stamp(below) - anchor < 1e6 < probe.stamp(above) - anchor
+        upper = anchor + 0.45
+        while upper - anchor > 0.45:
+            upper = math.nextafter(upper, -math.inf)
+        while math.nextafter(upper, math.inf) - anchor <= 0.45:
+            upper = math.nextafter(upper, math.inf)
+        below = math.nextafter(upper, -math.inf) - anchor
+        above = math.nextafter(upper, math.inf) - anchor
+        assert probe.stamp(below) - anchor < 0.45 < probe.stamp(above) - anchor
         _case(wall_clock, below, valid=True)
-        _case(wall_clock, 1e6, valid=True)
+        _case(wall_clock, upper - anchor, valid=True)
         _case(wall_clock, above, valid=False)
 
 def test_about_one_million_second_jump_from_nonzero_anchor():

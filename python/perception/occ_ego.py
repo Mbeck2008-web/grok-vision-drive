@@ -244,11 +244,14 @@ OCC_JITTER_RECOVERY_INTERVALS = 2
 OCC_BACKSTEP_TOLERANCE_EPS_S = 1e-6
 
 
-# Forward steps above this are the same large gap at which OccTracker resets
-# track history (K27). It is far above the real clip frame dt: the largest
-# recorded intervals are 0.400 s (clip015) and 0.358 s (clip_000). Across such
-# a gap the odometry average is not a current speed.
-OCC_MAX_FORWARD_DT_S = 1e6
+# Largest forward interval for a trusted ego/occupancy speed sample.
+# Recorded sim_t intervals start at 0.091 s (clip015) and 0.1395 s (clip_000);
+# the longest are 0.400 s (clip015) and 0.358 s (clip_000). 0.45 s leaves
+# 50 ms above the longest recorded interval, five times the 10 ms difference
+# possible between two timestamps with +/-5 ms jitter, and stays below 0.5 s.
+# Beyond this, a forward clock jump can publish a much too low speed.
+# OccTracker's separate K27 history reset is independent of this limit.
+OCC_MAX_FORWARD_DT_S = 0.45
 
 
 def backstep_within_tolerance(dt: float) -> bool:
@@ -272,7 +275,8 @@ class EgoMotion:
     overflow between finite clocks), is skipped: the last accepted anchor and
     occupancy memory are retained. Non-finite dt never counts as a reset.
     A forward dt above OCC_MAX_FORWARD_DT_S re-anchors on that frame and reports
-    ok=False for ego and occupancy; the following frame measures from it.
+    ok=False for ego and occupancy, clearing occupancy memory as for lost visual
+    odometry; the following frame measures from it.
 
     In jitter mode, a forward interval counts as reaching the confidence floor
     at OCC_JITTER_MIN_CONFIDENCE_DT_S - OCC_BACKSTEP_TOLERANCE_EPS_S, the same

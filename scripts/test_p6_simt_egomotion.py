@@ -1568,7 +1568,9 @@ def test_ego_motion_breaker_i2_i6_clock_fuzz() -> None:
         fuzz.append((base + 0.1 * i, v))
 
     result = run(fixed_seq, runtime=True)
-    assert result[1]["ego"][2] is True and abs(result[1]["ego"][0] - 2.4) < 0.5, result[1]
+    # 1.2 m across a 0.5 s timestamp jump previously reported 2.4 m/s as valid.
+    # Intervals above OCC_MAX_FORWARD_DT_S now give no confident speed.
+    assert result[1]["ego"][2] is False and result[1]["runtime"]["ok"] is False, result[1]
     run(fuzz, runtime=False)
     run(fuzz[:30], runtime=True)
     # Metamorphic check: wall offsets on sim frames do not affect sim-clock consumers.
@@ -1625,8 +1627,9 @@ def test_ego_motion_output_limits_and_occupancy_clock_resets() -> None:
     def estimate(speed: float, yaw: float) -> Any:
         ego = occ_ego.EgoMotion()
         ego.update(keys, cls, 100.0, sim_t=0.0)
-        with mock.patch.object(occ_ego, "occ_odometry", lambda *_a, **_k: (speed, yaw, 1.0)):
-            return ego.update(keys, cls, 101.0, sim_t=1.0)
+        # Use a normal 0.25 s interval so the speed and yaw limits themselves are tested.
+        with mock.patch.object(occ_ego, "occ_odometry", lambda *_a, **_k: (speed * 0.25, yaw * 0.25, 1.0)):
+            return ego.update(keys, cls, 100.25, sim_t=0.25)
 
     for speed, yaw in ((0.0, 0.0), (-20.0, 0.0), (100.0, 0.0), (0.0, -5.0), (0.0, 5.0)):
         est = estimate(speed, yaw)

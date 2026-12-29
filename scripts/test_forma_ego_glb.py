@@ -747,6 +747,81 @@ def test_scene_node_instancing() -> None:
         [_tri_mesh()], [{"mesh": 0, "rotation": [0.0, 0.0, 0.0, 0.0]}], scenes=[{"nodes": [0]}])), "quaternion")
 
 
+def test_scene_vertical_translation() -> None:
+    """A09: glTF +Y node translation becomes ego +Z."""
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0}, {"mesh": 0, "translation": [0.0, 3.0, 0.0]}],
+                          scenes=[{"nodes": [0, 1]}])
+    v, _n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert len(v) == 6
+    offset = v[3:] - v[:3]
+    assert np.allclose(offset, [[0.0, 0.0, 3.0]] * 3, atol=1e-5), offset
+    assert abs(float(v[:, 2].min())) < 1e-5
+
+
+def test_scene_rotation_with_nonuniform_scale() -> None:
+    """A02: one node applies scale first, then rotation (T @ R @ S)."""
+    s2 = float(np.sqrt(0.5))
+    node = {"mesh": 0, "translation": [1.0, 2.0, 3.0], "rotation": [0.0, s2, 0.0, s2],
+            "scale": [2.0, 1.0, 1.0]}
+    raw = _pack_scene_glb([_tri_mesh()], [node], scenes=[{"nodes": [0]}])
+    v, n, _c, _f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    # _TRI_YUP half-width in glTF X is 0.5; scaled by 2 then rotated onto ego Y -> half-width 1.0.
+    # T @ S @ R would leave the ego-Y half-width at 0.5.
+    half = 0.5 * float(np.ptp(v[:, 1]))
+    assert abs(half - 1.0) < 1e-5, v
+    assert float(np.ptp(v[:, 0])) < 1e-5, v
+    assert abs(float(np.ptp(v[:, 2])) - 1.0) < 1e-5, v
+    assert np.allclose(n, [[1.0, 0.0, 0.0]] * 3, atol=1e-5), n
+
+
+def test_scene_rejects_negative_indices() -> None:
+    """A04/A05: -1 would wrap to a different valid node in Python; it must still be rejected."""
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "children": [-1]}, {"mesh": 0}],
+                          scenes=[{"nodes": [0]}])
+    _expect_value_error(lambda: B.convert_forma_glb_bytes(raw), "child index out of range")
+    raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0}, {"mesh": 0}], scenes=[{"nodes": [-1]}])
+    _expect_value_error(lambda: B.convert_forma_glb_bytes(raw), "root node index out of range")
+
+
+def test_scene_nonzero_default_scene() -> None:
+    """A06: only the scene named by glTF "scene" is converted."""
+    nodes = [
+        {"mesh": 0, "scale": [5.0, 1.0, 1.0]},
+        {"mesh": 0, "translation": [0.0, 0.0, 0.0]},
+        {"mesh": 0, "translation": [3.0, 0.0, 0.0]},
+    ]
+    scenes = [{"nodes": [0]}, {"nodes": [1, 2]}]
+    raw = _pack_scene_glb([_tri_mesh()], nodes, scenes=scenes, scene=1)
+    v, _n, _c, f = _decode_ego(B.convert_forma_glb_bytes(raw))
+    assert len(v) == 6 and len(f) == 2, (len(v), len(f))
+    assert np.allclose(np.ptp(v[:3, 0]), 1.0, atol=1e-5), v
+    assert np.allclose(np.ptp(v[3:, 0]), 1.0, atol=1e-5), v
+    assert np.allclose(v[3:, 0] - v[:3, 0], 3.0, atol=1e-5), v
+    assert abs(float(np.ptp(v[:, 0])) - 4.0) < 1e-5, v
+    # scene 0 of the same asset converts to its own single wide triangle
+    raw0 = _pack_scene_glb([_tri_mesh()], nodes, scenes=scenes, scene=0)
+    v0, _n, _c, f0 = _decode_ego(B.convert_forma_glb_bytes(raw0))
+    assert len(v0) == 3 and len(f0) == 1
+    assert abs(float(np.ptp(v0[:, 0])) - 5.0) < 1e-5, v0
+
+
+def test_scene_nonunit_quaternion_normalized() -> None:
+    """A01: a nonzero quaternion of length 2 behaves like the equivalent unit quaternion."""
+    s2 = float(np.sqrt(0.5))
+    unit = [0.0, s2, 0.0, s2]
+    outs = []
+    for q in (unit, [2.0 * x for x in unit]):
+        raw = _pack_scene_glb([_tri_mesh()], [{"mesh": 0, "rotation": q}], scenes=[{"nodes": [0]}])
+        outs.append(_decode_ego(B.convert_forma_glb_bytes(raw)))
+    (vu, nu, _cu, fu), (vq, nq, _cq, fq) = outs
+    assert np.allclose(vq, vu, atol=1e-5), (vq, vu)
+    assert np.allclose(nq, nu, atol=1e-5), (nq, nu)
+    assert np.array_equal(fq, fu)
+    assert abs(float(np.ptp(vq[:, 1])) - 1.0) < 1e-5, vq
+    assert not np.isclose(float(np.ptp(vq[:, 1])), 3.0)
+    assert float(np.ptp(vq[:, 0])) < 1e-5, vq
+
+
 def _ortho_cam(kind: str, w: int = 240, h: int = 240):
     """Near-orthographic pinhole views (camera far away, narrow fov) built directly as CameraPose."""
     from python.viz.reality_view_c import CameraPose
@@ -1025,6 +1100,11 @@ def main() -> None:
     test_rv_far_preview_ego_mesh_cli()
     test_converter_yup_orientation_validated()
     test_scene_node_instancing()
+    test_scene_vertical_translation()
+    test_scene_rotation_with_nonuniform_scale()
+    test_scene_rejects_negative_indices()
+    test_scene_nonzero_default_scene()
+    test_scene_nonunit_quaternion_normalized()
     test_committed_scene_instances_and_symmetry()
     test_builder_emissive_linear_to_srgb()
     test_builder_atomic_write_and_cleanup()

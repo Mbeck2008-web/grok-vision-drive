@@ -738,9 +738,19 @@ def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: flo
                     pass
             _cancel_blocked_io(writer)
             writer.join(timeout=2.0)
-        thread.join(timeout=1.0)
-        if thread.is_alive() and os.name == "nt":
-            _cancel_blocked_io(thread)
+        if os.name == "nt":
+            # One 1 s cleanup budget in total: cancel blocked Windows I/O halfway through.
+            cleanup_end = time.monotonic() + 1.0
+            thread.join(timeout=0.5)
+            if thread.is_alive():
+                if proc.poll() is None:
+                    try:
+                        proc.send_signal(getattr(signal, "SIGKILL", signal.SIGTERM))
+                    except OSError:
+                        pass
+                _cancel_blocked_io(thread)
+                thread.join(timeout=max(0.0, cleanup_end - time.monotonic()))
+        else:
             thread.join(timeout=1.0)
         if ack_fd >= 0:
             try:
@@ -771,9 +781,16 @@ def _cancel_blocked_io(thread: threading.Thread) -> None:
     try:
         import ctypes
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        from ctypes import wintypes
         tid = getattr(thread, "native_id", None)
         if not tid:
             return
+        kernel32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenThread.restype = wintypes.HANDLE
+        kernel32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
+        kernel32.CancelSynchronousIo.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
         handle = kernel32.OpenThread(0x0001, False, int(tid))  # THREAD_TERMINATE
         if not handle:
             return

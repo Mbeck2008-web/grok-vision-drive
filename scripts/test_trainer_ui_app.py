@@ -3211,6 +3211,49 @@ class TestRealWindowsValidationHandle(ServerBase):
 
 
 
+def _assert_no_validation_leaks(fn):
+    """Compare threads and child processes before and after a validation test."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        before_threads = set(threading.enumerate())
+        before_count = threading.active_count()
+        before_children = self._child_pids()
+        created = []
+        real_init = subprocess.Popen.__init__
+
+        def tracking_init(proc, *a, **kw):
+            created.append(proc)
+            return real_init(proc, *a, **kw)
+
+        subprocess.Popen.__init__ = tracking_init
+        try:
+            result = fn(self, *args, **kwargs)
+        finally:
+            subprocess.Popen.__init__ = real_init
+        end = time.monotonic() + 2.0
+        while True:
+            leftover_threads = [t for t in threading.enumerate() if t not in before_threads and t.is_alive()]
+            leftover_children = self._child_pids() - before_children
+            alive = [proc.pid for proc in created if proc.poll() is None]
+            count = threading.active_count()
+            if not leftover_threads and not leftover_children and not alive and count <= before_count:
+                break
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.05)
+        self.assertEqual([t.name for t in leftover_threads], [], "leftover threads")
+        self.assertLessEqual(count, before_count, "thread count increased")
+        self.assertEqual(leftover_children, set(), "leftover child processes")
+        self.assertEqual(alive, [], "spawned child processes still running")
+        sys.stderr.write("leak check %s: threads %d -> %d, children %d -> %d, spawned %d\n" % (
+            fn.__name__, before_count, count, len(before_children), len(self._child_pids()), len(created)))
+        sys.stderr.flush()
+        return result
+    return wrapper
+
+
 class TestAckHandshakeR43(unittest.TestCase):
     """R4.3: OK -> alive check -> ack -> confirmation handshake."""
 
@@ -3397,6 +3440,7 @@ class TestAckHandshakeR43(unittest.TestCase):
             with self.subTest(mode=name):
                 self.assertEqual(rejected, 30, reasons)
 
+    @_assert_no_validation_leaks
     def test_old_protocol_backend_is_never_ready_30_of_30(self):
         old = self._script([
             "os.write(fd, ('GVD_VALIDATE_OK ' + nonce + chr(10)).encode('ascii'))",
@@ -3439,6 +3483,14 @@ class TestAckHandshakeR43(unittest.TestCase):
                     ("szExeFile", ctypes.c_char * 260),
                 ]
             k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+            k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+            k.Process32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+            k.Process32First.restype = wintypes.BOOL
+            k.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+            k.Process32Next.restype = wintypes.BOOL
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle.restype = wintypes.BOOL
             snap = k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
             if snap == wintypes.HANDLE(-1).value:
                 return found
@@ -3469,6 +3521,7 @@ class TestAckHandshakeR43(unittest.TestCase):
     def _thread_names(self):
         return sorted(t.name for t in threading.enumerate() if t.is_alive())
 
+    @_assert_no_validation_leaks
     def test_backend_ack_wait_times_out_nonzero_when_no_ack_arrives(self):
         import time
         script = self._script(self.COMPLIANT)
@@ -3511,6 +3564,7 @@ class TestAckHandshakeR43(unittest.TestCase):
         self.assertFalse(any(name.startswith("gvd-validate-") for name in self._thread_names()))
         self.assertNotIn(proc.pid, self._child_pids())
 
+    @_assert_no_validation_leaks
     def test_backend_exits_nonzero_when_ui_closes_stdin_without_ack(self):
         import time
         script = self._script(self.COMPLIANT)
@@ -3693,6 +3747,7 @@ class TestAckHandshakeR43(unittest.TestCase):
                 self._collector(Proc(), rfd, 0.8)
         self.assertIn("synthetic reader error", str(caught.exception))
 
+    @_assert_no_validation_leaks
     def test_oversized_pipe_stops_reader_while_write_end_stays_open(self):
         import time
         rfd, wfd = os.pipe()
@@ -3777,6 +3832,7 @@ class TestAckHandshakeR43(unittest.TestCase):
         self.assertEqual(outcome, "timeout")
         self.assertLess(elapsed, 2.0)
 
+    @_assert_no_validation_leaks
     def test_hung_pipe_validation_returns_within_bounded_time(self):
         import time
         script = self._script(self.COMPLIANT)

@@ -328,7 +328,9 @@ def l11_bad_rows() -> None:
     rows = [{"i": i, "dt_s": None, "ego": {"speed_mps": 0.0, "dir": [1, 0, 0]}} for i in range(30)]
     assert L.bad_row_reasons(rows) == {}  # missing dt still counts 0, as main
     rows = [{"i": i, "dt_s": 1.0, "ego": {"speed_mps": NAN, "dir": [1, 0, 0]}} for i in range(30)]
-    assert L.bad_row_reasons(rows) == {}  # validator contract: missing/NaN speed is not a stall
+    assert L.bad_row_reasons(rows) == {i: "stationary" for i in range(30)}  # present but unknown speed: stall
+    rows = [{"i": i, "dt_s": 1.0, "ego": {"dir": [1, 0, 0]}} for i in range(30)]
+    assert L.bad_row_reasons(rows) == {}  # legacy rows without speed are exempt
     ok("l11_bad_rows")
 
 
@@ -868,6 +870,312 @@ def budgets_and_imports(started: float) -> None:
     ok("budgets_and_imports", "peak RSS %.3f GB, %.2fs, beamngpy not imported" % (rss, elapsed))
 
 
+# ---------------------------------------------------------------- R2 review regressions
+def r2_unknown_road_geometry() -> None:
+    import decimal
+    bad: list[Any] = [NAN, INF, -INF, BIG, -BIG, "nan", "inf", "-inf", decimal.Decimal("NaN"),
+                      decimal.Decimal("Infinity")]
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        bad += [np.float16("nan"), np.float32("nan"), np.float64("nan"), np.float32("inf")]
+    for ph in ("weave", "lane_change", "recover"):
+        for v in bad:
+            for road in (dict(road_offset_m=v, road_width_m=7.0),
+                         dict(road_offset_m=0.0, road_width_m=v),
+                         dict(road_offset_m=50.0, road_width_m=v)):
+                got = _unsafe(phase=ph, **road)
+                assert got == "road_edge", (ph, road, got)
+        for v in (NAN, INF, -INF):
+            c = E.ExcursionClock()
+            c.phase = ph
+            e = _clock_update(c, 0.1, road_offset_m=v, road_width_m=7.0)
+            assert e.phase == "abort" and e.reason == "road_edge", (ph, v, e)
+        # Known geometry keeps the paved-edge threshold; absent road info keeps the fallback.
+        assert _unsafe(phase=ph, road_offset_m=4.5, road_width_m=7.0) == ""
+        assert _unsafe(phase=ph, road_offset_m=4.6, road_width_m=7.0) == "road_edge"
+        for width in (0.0, -1.0):
+            assert _unsafe(phase=ph, road_offset_m=50.0, road_width_m=width) == ""
+        assert _unsafe(phase=ph, road_offset_m="x", road_width_m=7.0) == ""
+        assert _unsafe(phase=ph, road_offset_m=0.0, road_width_m="x") == ""
+        assert _unsafe(phase=ph, road_offset_m=None, road_width_m=NAN) == ""
+        assert _unsafe(phase=ph, road_offset_m=NAN, road_width_m=None) == ""
+        assert _unsafe(phase=ph, offset_m=3.0, road_offset_m=0.0, road_width_m=7.0, lane_width_m=None) == ""
+    for ph in ("cruise", "weave", "lane_change", "recover"):
+        for v in bad:
+            for off in (0.0, 5.0, -5.0):
+                assert _unsafe(phase=ph, offset_m=off, lane_width_m=v) == "road_edge", (ph, off, v)
+            missing_off = "road_edge" if type(v) is int else ""  # bigint widths already failed closed at conversion
+            assert _unsafe(phase=ph, offset_m=None, lane_width_m=v) == missing_off, (ph, type(v))
+        assert _unsafe(phase=ph, offset_m=5.0, lane_width_m=None) == ""
+        assert _unsafe(phase=ph, offset_m=5.0, lane_width_m=0.0) == ""
+        assert _unsafe(phase=ph, offset_m=5.0, lane_width_m=-1.0) == ""
+        assert _unsafe(phase=ph, offset_m=1.0, lane_width_m=3.5) == ""
+        assert _unsafe(phase=ph, offset_m=5.0, lane_width_m=3.5) == "road_edge"
+    ok("r2_unknown_road_geometry")
+
+
+def r2_remaining_bigint_overflow() -> None:
+    for v in (BIG, -BIG, INF, -INF):
+        c = E.ExcursionClock()
+        c.phase = "recover"
+        c.phase_t = 1.0
+        e = _clock_update(c, 0.1, offset_m=v, road_offset_m=0.0, road_width_m=7.0)
+        assert e.phase == "recover" and c._saw_offset is True and abs(c.phase_t - 1.1) < 1e-12, c.__dict__
+        e = _clock_update(c, 0.1, offset_m=0.0, road_offset_m=0.0, road_width_m=7.0)
+        assert e.phase == "cruise", e
+        c = E.ExcursionClock()
+        c.phase = "recover"
+        c.phase_t = E.RECOVER_S
+        e = _clock_update(c, 0.1, offset_m=v, road_offset_m=0.0, road_width_m=7.0)
+        assert e.phase == "cruise", e
+    c = E.ExcursionClock()
+    c.phase = "recover"
+    _clock_update(c, 0.1, offset_m=None, road_offset_m=0.0, road_width_m=7.0)
+    assert c.phase == "recover" and c._saw_offset is False
+    for off in (-0.5, 0.5):
+        c = E.ExcursionClock()
+        c.phase = "recover"
+        _clock_update(c, 0.1, offset_m=off, road_offset_m=0.0, road_width_m=7.0)
+        assert c.phase == "recover" and c._saw_offset is True
+        _clock_update(c, 0.1, offset_m=-0.1, road_offset_m=0.0, road_width_m=7.0)
+        assert c.phase == "cruise"
+
+    for closed in (False, True):
+        for fallback in (False, True):
+            for clock, expected in ((-BIG, -INF), (-INF, -INF), (1.23456, 1.235)):
+                w = L.SettleWindow()
+                w.start(0.0)
+                if closed:
+                    w.close()
+                if fallback:
+                    w.done_s0 = None
+                row: dict[str, Any] = {}
+                assert w.stamp(row, clock, 1.0, 0) is True
+                assert row["settle"] is True
+                assert row["settle_window"]["done_s1"] == expected, row
+                assert row["settle_window"]["done_s0"] == (expected if fallback else 0.0), row
+                assert w.summary()[0]["done_s1"] == (0.0 if closed else expected), w.summary()
+                assert w.active(1.0) is True
+
+    for at in (1, 2, 3, 4, 5):
+        for v in (BIG, -BIG, NAN, INF, -INF):
+            calls = [0]
+            sleeps: list[float] = []
+
+            def now() -> float:
+                calls[0] += 1
+                assert calls[0] <= 10, "broken clock kept polling"
+                return v if calls[0] == at else (calls[0] - 1) * 0.1
+
+            with time_limit(5.0):
+                r = L.wait_for_stable_rate(lambda: True, now=now, sleep=sleeps.append, hold_s=0.0)
+            polls = 0 if at <= 2 else 1
+            assert calls[0] == at, (at, calls, r)
+            assert r[0] is False and r[1:3] == (0.0, 0.0) and r[4:] == (polls, polls == 1), (at, r)
+            if at == 1:
+                assert not L._is_finite(r[3]), r
+            else:
+                assert r[3] == 0.0, r
+            if at <= 3:
+                assert sleeps == [], (at, sleeps)
+
+    for at in (3, 4, 5):
+        calls2 = [0]
+        step_args: list[float] = []
+
+        def now2() -> float:
+            calls2[0] += 1
+            assert calls2[0] <= 10
+            return BIG if calls2[0] == at else (calls2[0] - 1) * 0.1
+
+        def step(elapsed: float) -> float:
+            step_args.append(elapsed)
+            return 0.0
+
+        r = L.wait_for_stable_rate(lambda: False, now=now2, sleep=NOLOG, step_sleep=step)
+        assert r == (False, 0.0, 0.0, 0.0, 1, False), (at, r)
+        assert calls2[0] == at
+        assert len(step_args) == (0 if at == 3 else 1), (at, step_args)
+
+    c0 = _StepClk()
+    r = L.wait_for_stable_rate(lambda: True, now=c0.now, sleep=c0.sleep)
+    assert r[0] is True and all(math.isfinite(x) for x in r[1:4]), r
+    c = E.ExcursionClock()
+    c.phase = "recover"
+    _clock_update(c, 0.1, offset_m=0.5, road_offset_m=0.0, road_width_m=7.0)
+    _clock_update(c, 0.1, offset_m=None, road_offset_m=0.0, road_width_m=7.0)
+    assert c.phase == "recover" and c._saw_offset is True
+    ok("r2_remaining_bigint_overflow")
+
+
+def r2_bad_rows_nonfinite_speed() -> None:
+    def rows(speed: Any, n: int = 12) -> list[dict[str, Any]]:
+        return [{"i": i, "dt_s": 1.0, "ego": {"speed_mps": speed, "dir": [1, 0, 0]}} for i in range(n)]
+
+    for v in (NAN, INF, -INF, BIG, -BIG, "nan", "inf", "-inf", 0.0, -1.0):
+        assert L.bad_row_reasons(rows(v)) == {i: "stationary" for i in range(12)}, repr(v)[:40]
+        assert L.bad_row_reasons(rows(v, 10)) == {}, repr(v)[:40]
+    for v in (1.0, 5.0, "5.0", None, False, "x"):
+        assert L.bad_row_reasons(rows(v)) == {}, v
+    legacy = [{"i": i, "dt_s": 1.0, "ego": {"dir": [1, 0, 0]}} for i in range(12)]
+    assert L.bad_row_reasons(legacy) == {}
+    interrupted = rows(0.0, 10) + [{"i": 10, "dt_s": 1.0, "ego": {"speed_mps": 5.0}}] + rows(0.0, 10)
+    assert L.bad_row_reasons(interrupted) == {}
+    lines = L.motion_issue_lines(rows(NAN))
+    assert lines == ["stationary i=0-11 12.0s"], lines
+    ok("r2_bad_rows_nonfinite_speed")
+
+
+def r2_wait_initial_nonfinite_clock() -> None:
+    for v in (NAN, INF, -INF):
+        calls = [0]
+        probes = [0]
+
+        def now() -> float:
+            calls[0] += 1
+            assert calls[0] <= 200, "clock kept polling"
+            return v if calls[0] == 1 else calls[0] * 0.1
+
+        def probe() -> bool:
+            probes[0] += 1
+            return True
+
+        with time_limit(5.0):
+            r = L.wait_for_stable_rate(probe, now=now, sleep=NOLOG)
+        assert r == (False, 0.0, 0.0, v, 0, False), r
+        assert calls[0] == 1 and probes[0] == 0, (calls, probes)
+
+        calls[0] = 0
+        def now_tick() -> float:
+            calls[0] += 1
+            assert calls[0] <= 200, "clock kept polling"
+            return v if calls[0] == 2 else calls[0] * 0.1
+
+        r = L.wait_for_stable_rate(probe, now=now_tick, sleep=NOLOG, hold_s=0.0)
+        assert r == (False, 0.0, 0.0, 0.1, 0, False), r
+        assert calls[0] == 2 and probes[0] == 0
+    ok("r2_wait_initial_nonfinite_clock")
+
+
+def r2_boundary_initial_nan_clock() -> None:
+    d = B.BoundaryDefer("segment")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert d.hold(NAN, "weave") is True
+        for t in (1.0, 31.0, 100.0):
+            assert d.hold(t, "weave") is True and d.pending(), t
+            assert d.hold(t, "") is True and d.pending(), t
+    assert buf.getvalue() == "collect boundary_defer segment:weave 0.0\n", buf.getvalue()
+    assert d.waited_s == 0.0
+    d.clear()
+    assert d.pending() is False
+    assert quiet(d.hold, 100.0, "weave") is True
+    assert quiet(d.hold, 101.0, "") is False and d.waited_s == 1.0
+    ok("r2_boundary_initial_nan_clock")
+
+
+def r2_paint_unknown_half_width() -> None:
+    import decimal
+    for hw in (NAN, decimal.Decimal("NaN")):
+        assert E.body_past_paint_edge((-1.5, 1.5), hw) is True
+        assert _unsafe(phase="weave", half_width_m=hw, paint_lane=(-1.5, 1.5)) == "lane_edge"
+    assert E.body_past_paint_edge((-1.5, 1.5), 0.9) is False
+    assert _unsafe(phase="weave", half_width_m=0.9, paint_lane=(-1.5, 1.5)) == ""
+    ok("r2_paint_unknown_half_width")
+
+
+def r2_active_negative_bigint_dt() -> None:
+    for ph in ("weave", "lane_change", "recover"):
+        for dt in (-BIG, -1.0, 0.0):
+            c = E.ExcursionClock()
+            c.phase = ph
+            c.phase_t = 1.0
+            e = _clock_update(c, dt)
+            assert e.phase == ph and c.phase == ph and c.phase_t == 1.0, (ph, dt if abs(dt) < 2 else "-BIG", e)
+        c = E.ExcursionClock()
+        c.phase = ph
+        c.phase_t = 1.0
+        _clock_update(c, 0.5)
+        assert c.phase == ph and c.phase_t == 1.5
+        c = E.ExcursionClock()
+        c.phase = ph
+        c.phase_t = 1.0
+        _clock_update(c, BIG)
+        assert c.phase != ph, (ph, c.phase)
+    ok("r2_active_negative_bigint_dt")
+
+
+def r2_yield_nonfinite_numeric_strings() -> None:
+    for v in ("nan", "NaN", "inf", "+inf", "-inf", " Infinity ", "1e999", " -1e999 ",
+              b"nan", b"inf", b"-inf", bytearray(b"nan")):
+        assert L._bad_num(v) is True, v
+        g = L.YieldGuard(min_yield=0.5)
+        for _ in range(200):
+            assert g.update(0.5, v, False, False) is False, v
+        assert len(g.rows) == 0 and g.moving_s == 0.0 and g.valid_s == 0.0, v
+    for v in ("5.0", "1.0", b"5.0", b"1.0"):
+        assert L._bad_num(v) is False, v
+        g = L.YieldGuard(min_yield=0.5)
+        result = False
+        for _ in range(200):
+            result = g.update(0.5, v, False, False)
+        assert result is True and g.moving_s == 60.0, (v, result, g.moving_s)
+    for v in ("0.2", b"0.2"):
+        assert L._bad_num(v) is False
+        g = L.YieldGuard(min_yield=0.5)
+        assert g.update(0.5, v, False, False) is False and g.moving_s == 0.0
+    for v in ("x", b"x", b"\xff"):
+        assert L._bad_num(v) is False
+        assert raises(ValueError, L.YieldGuard(min_yield=0.5).update, 0.1, v, True, False)
+    ok("r2_yield_nonfinite_numeric_strings")
+
+
+def r2_finite_boundaries_preserved() -> None:
+    # Small positive widths are still known widths.
+    assert _unsafe(phase="weave", road_offset_m=50.0, road_width_m=0.5) == "road_edge"
+    assert _unsafe(phase="cruise", offset_m=0.5, lane_width_m=0.5) == "road_edge"
+    assert _unsafe(phase="cruise", offset_m=-5.0, lane_width_m=3.5) == "road_edge"
+    assert _unsafe(phase="cruise", offset_m=-0.5, lane_width_m=0.5) == "road_edge"
+
+    c = E.ExcursionClock()
+    c.phase = "recover"
+    _clock_update(c, 0.1, offset_m=E.RECOVER_SEEN_M, road_offset_m=0.0, road_width_m=7.0)
+    assert c.phase == "recover" and c._saw_offset is True
+    _clock_update(c, 0.1, offset_m=0.3, road_offset_m=0.0, road_width_m=7.0)
+    assert c.phase == "recover"
+    _clock_update(c, 0.1, offset_m=-0.29, road_offset_m=0.0, road_width_m=7.0)
+    assert c.phase == "cruise"
+
+    # A clock that goes backwards clamps elapsed time to zero; absolute clock origin is irrelevant.
+    cases = [
+        ([100.0, 100.5, 101.0, 101.25, 101.5], 0.25, 0.5, 1.0 / 0.75, 1.5),
+        ([100.0, 100.5, 100.0, 100.25, 99.0], 0.25, 0.0, 1000000.0, 0.0),
+        ([100.0, 100.5, 99.0, 99.0, 99.0], 0.25, 0.0, 1000000.0, 0.0),
+    ]
+    for values, period, elapsed, hz, total in cases:
+        it = iter(values)
+        steps: list[float] = []
+
+        def step(e: float) -> float:
+            steps.append(e)
+            return 0.0
+
+        r = L.wait_for_stable_rate(lambda: True, now=lambda: next(it), sleep=NOLOG,
+                                   step_sleep=step, hold_s=0.0, min_hz=0.0, period_s=period)
+        assert r == (True, total, hz, 100.0, 1, True), (values, r)
+        assert steps == [elapsed], (values, steps)
+        it = iter(values)
+        sleeps: list[float] = []
+        r = L.wait_for_stable_rate(lambda: True, now=lambda: next(it), sleep=sleeps.append,
+                                   hold_s=0.0, min_hz=0.0, period_s=period)
+        assert r == (True, total, hz, 100.0, 1, True), (values, r)
+        assert sleeps == ([period - elapsed] if elapsed < period else []), (values, sleeps)
+    ok("r2_finite_boundaries_preserved")
+
+
 TESTS = [
     l1_tipped_unknown_orientation,
     l2_bigint_no_overflow,
@@ -892,6 +1200,15 @@ TESTS = [
     t1_port_closed_bad_timeout,
     t2_hello_bad_timeout,
     t3_clip_reason_malformed,
+    r2_unknown_road_geometry,
+    r2_remaining_bigint_overflow,
+    r2_bad_rows_nonfinite_speed,
+    r2_wait_initial_nonfinite_clock,
+    r2_boundary_initial_nan_clock,
+    r2_paint_unknown_half_width,
+    r2_active_negative_bigint_dt,
+    r2_yield_nonfinite_numeric_strings,
+    r2_finite_boundaries_preserved,
     boundary_values_and_contracts,
     seeded_fuzz,
 ]

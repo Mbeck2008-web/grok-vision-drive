@@ -130,7 +130,9 @@ def _past_paved_edge(road_offset_m: float | None, road_width_m: float | None) ->
         width = float(road_width_m)
     except (TypeError, ValueError):
         return False
-    if not math.isfinite(offset) or not math.isfinite(width) or width <= 0.0:
+    if not math.isfinite(offset) or not math.isfinite(width):
+        return True  # unknown road geometry: unsafe (fail closed)
+    if width <= 0.0:
         return False
     return offset > width * 0.5 + PAVED_PAST_M
 
@@ -495,9 +497,9 @@ def unsafe_reason(
             return "road_edge"
         if off is not None and off != off:
             return "road_edge"  # unknown offset (NaN): unsafe (fail closed)
-        if off is not None and width is not None and width > 0.0:
-            if abs(off) > width * 0.5 + EDGE_M:
-                return "road_edge"
+        if off is not None and width is not None:
+            if not math.isfinite(width) or (width > 0.0 and abs(off) > width * 0.5 + EDGE_M):
+                return "road_edge"  # outside the lane, or unknown lane width: unsafe (fail closed)
     if phase != "cruise" and heading_rad is not None:
         try:
             h = abs(float(heading_rad))
@@ -704,9 +706,13 @@ class ExcursionClock:
             self.reason = ""
             self._saw_offset = False
         elif self.phase == "recover":
-            if offset_m is not None and abs(float(offset_m)) >= RECOVER_SEEN_M:
+            try:
+                off = None if offset_m is None else abs(float(offset_m))
+            except OverflowError:
+                off = float("inf")  # too large: not centered, like an infinite offset
+            if off is not None and off >= RECOVER_SEEN_M:
                 self._saw_offset = True
-            centered = self._saw_offset and offset_m is not None and abs(float(offset_m)) < 0.3
+            centered = self._saw_offset and off is not None and off < 0.3
             straight = heading_rad is None or abs(float(heading_rad)) < _deg(3.0)
             if (centered and straight) or self.phase_t >= RECOVER_S:
                 self._to_cruise()

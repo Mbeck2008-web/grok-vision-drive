@@ -67,8 +67,8 @@ def _is_finite(value: float) -> bool:
 
 
 def _bad_num(value: Any) -> bool:
-    """True for a present numeric value that is NaN, +-inf or a too-large int."""
-    if value is None or isinstance(value, (str, bytes)):
+    """True for a present convertible value (including numeric strings) that is NaN, +-inf or a too-large int."""
+    if value is None:
         return False
     try:
         return not _is_finite(_fin(value))
@@ -227,7 +227,7 @@ class SettleWindow:
             if entry["t0"] is None:
                 entry["t0"] = t_now
             entry["t1"] = t_now
-            entry["done_s1"] = round(float(clock_s), 3)
+            entry["done_s1"] = round(_fin(clock_s), 3)
             if row_index is not None:
                 if entry["i0"] is None:
                     entry["i0"] = int(row_index)
@@ -243,8 +243,8 @@ class SettleWindow:
             "wait_s": round(self.wait_s, 3),
             "settled_hz": self.settled_hz,
             "t0": self.t0,
-            "done_s0": round(float(self.done_s0 if self.done_s0 is not None else clock_s), 3),
-            "done_s1": round(float(clock_s), 3),
+            "done_s0": round(_fin(self.done_s0 if self.done_s0 is not None else clock_s), 3),
+            "done_s1": round(_fin(clock_s), 3),
         }
         return True
 
@@ -269,7 +269,7 @@ def wait_for_stable_rate(
 
     Returns ``(ok, elapsed_s, last_hz, t0, polls, ready_ever)``.
     """
-    t0 = float(now())
+    t0 = _fin(now())
     if not _is_finite(t0):
         # A broken clock can never settle: not stable (fail closed).
         return False, 0.0, 0.0, t0, 0, False
@@ -281,23 +281,32 @@ def wait_for_stable_rate(
     target_wait = max(0.0, _fin(min_wait_s))
     limit = max(target_wait, _fin(timeout_s))
     while True:
-        tick_t0 = float(now())
+        tick_t0 = _fin(now())
         if not _is_finite(tick_t0):
             return False, 0.0, 0.0, t0, polls, ready_ever
         ok = bool(probe())
         polls += 1
         if ok:
             ready_ever = True
-        elapsed = max(0.0, float(now()) - tick_t0)
+        probe_t = _fin(now())
+        if not _is_finite(probe_t):
+            return False, 0.0, 0.0, t0, polls, ready_ever
+        elapsed = max(0.0, probe_t - tick_t0)
         if step_sleep is not None:
             extra = max(0.0, float(step_sleep(elapsed) or 0.0))
             if extra > 0.0:
                 sleep(extra)
         elif elapsed < period_s:
             sleep(period_s - elapsed)
-        tick_dt = max(1e-6, float(now()) - tick_t0)
+        tick_end = _fin(now())
+        if not _is_finite(tick_end):
+            return False, 0.0, 0.0, t0, polls, ready_ever
+        tick_dt = max(1e-6, tick_end - tick_t0)
         last_hz = 1.0 / tick_dt
-        total_elapsed = max(0.0, float(now()) - t0)
+        total_t = _fin(now())
+        if not _is_finite(total_t):
+            return False, 0.0, 0.0, t0, polls, ready_ever
+        total_elapsed = max(0.0, total_t - t0)
         if ok and last_hz >= float(min_hz):
             steady_s += tick_dt
         else:
@@ -618,8 +627,8 @@ def bad_row_reasons(rows: list[Mapping[str, Any]]) -> dict[int, str]:
             slow_ids = []
             slow_s = 0.0
         # Missing speed is not a stall. Rows written before this field
-        # existed would otherwise be thrown out.
-        stalled = speed is not None and speed < STALL_SPEED_MPS
+        # existed would otherwise be thrown out. A present unknown speed is a stall.
+        stalled = speed is not None and (not _is_finite(speed) or speed < STALL_SPEED_MPS)
         if stalled:
             slow_ids.append(index)
             step = _num(row.get("dt_s"))

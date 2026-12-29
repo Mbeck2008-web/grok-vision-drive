@@ -1335,8 +1335,11 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             "typing.ForwardRef", "typing_extensions.ForwardRef", "typing._eval_type", "typing_extensions._eval_type",
             "functools.singledispatch", "functools.singledispatchmethod",
             "attrs.resolve_types", "attr.resolve_types", "pkgutil.resolve_name",
+            "typing.evaluate_forward_ref", "typing_extensions.evaluate_forward_ref",
+            "attr._funcs.resolve_types", "attrs._funcs.resolve_types", "pydoc.locate",
         }
         annotation_dunders = {"__annotations__", "__annotate__"}
+        lookup_names = annotation_dunders | {"_evaluate", "__forward_code__", "__forward_arg__"}
 
         def is_annotation_trigger(values):
             for value in values:
@@ -1346,6 +1349,8 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                     if part == "annotationlib" and (i == 0 or i == len(parts) - 1):
                         return True
                     if i + 1 < len(parts) and part + "." + parts[i + 1] in trigger_names:
+                        return True
+                    if i + 2 < len(parts) and ".".join(parts[i:i + 3]) in trigger_names:
                         return True
             return False
 
@@ -1382,7 +1387,7 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                                n.id in star_triggers or is_annotation_trigger(symbols(n)))))
             elif isinstance(n, ast.Subscript):
                 key = fold(n.slice)
-                trigger = (isinstance(key, str) and key in annotation_dunders) or is_annotation_trigger(symbols(n))
+                trigger = (isinstance(key, str) and key in lookup_names) or is_annotation_trigger(symbols(n))
             elif isinstance(n, ast.Call):
                 trigger = is_annotation_trigger(symbols(n))
                 fs = canonical(n.func)
@@ -1411,7 +1416,21 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                     reflected = n.args[:1]
                 for a in reflected:
                     v = fold(a)
-                    if isinstance(v, str) and v in annotation_dunders:
+                    if isinstance(v, str) and v in lookup_names:
+                        trigger = True
+                lookups = []
+                if fs & {"dict.__getitem__", "dict.get"}:
+                    if len(n.args) >= 2:
+                        lookups.append((n.args[0], n.args[1]))
+                for f in fs:
+                    if (f.startswith("@dict:") or f.endswith(".__dict__.get") or f.endswith(".__dict__.__getitem__")) and f.endswith((".get", ".__getitem__")):
+                        if n.args and isinstance(n.func, ast.Attribute):
+                            lookups.append((n.func.value, n.args[0]))
+                        break
+                for mapping, key_node in lookups:
+                    lookup = ast.Subscript(value=mapping, slice=key_node, ctx=ast.Load())
+                    key = fold(key_node)
+                    if (isinstance(key, str) and key in lookup_names) or is_annotation_trigger(symbols(lookup)):
                         trigger = True
                 if fs & {"getattr"} and n.args:
                     receiver = n.args[0]
@@ -1759,14 +1778,17 @@ def h7_safety():
     """Check that guarded files and their helpers cannot load the RV diffusion hook.
 
     Threat model: H7 is a static tripwire for direct and lightly obfuscated loads, not a
-    sandbox. Deliberate reflective evasion is a documented scope limit, the same as for
+    sandbox. Only named public stdlib/attrs APIs and constant keys or attributes are in scope.
+    Anything that needs computed names, containers, parameters or callbacks is a scope limit
+    by definition. Deliberate reflective evasion is a documented scope limit, the same as for
     python/other.py. This includes operator.attrgetter/itemgetter, modules aliased through
     containers or function parameters, dynamic dict keys or sys.modules lookups, getattr
     through a container, computed-name annotation reads, and callbacks from unguarded
     modules. It also includes ForwardRef objects taken out of a union or another container
-    and evaluated with the public .evaluate() method or typing_extensions.evaluate_forward_ref,
-    as in Breaker's evaluate_forward_ref_extracted repro. Generic .evaluate() is not banned.
+    and evaluated with the public .evaluate() method. Generic .evaluate() is not banned.
     Breaker's forwardref_extracted_union repro is still blocked because it uses ._evaluate.
+    Also out of scope: **kwargs passed to private inspect signature helpers, inspect.Signature
+    subclasses, or functools.partial(inspect.signature, ...).
     """
     def read_blob_quiet(commit, path):
         cp = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
@@ -4938,6 +4960,24 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.7 pkgutil resolve_name from import', {'python/run_vision.py': "from pkgutil import resolve_name as rn\nrn('typing:get_type_hints')\n"}, 'blocked'),
         ('R4.7 evaluate control', {'python/run_vision.py': 'def run(ev):\n    return ev.evaluate()\n'}, 'allowed'),
         ('R4.7 camera control', {'python/run_vision.py': 'def run(camera):\n    return camera.get_annotations()\n'}, 'allowed'),
+    ])
+    cases.extend([
+        ('R4.8 Breaker evaluate_forward_ref_extracted', {'python/run_vision.py': 'import typing, typing_extensions\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nr = typing.get_args(typing.Union[T, int])[0]\ntyping_extensions.evaluate_forward_ref(r, globals={})\n'}, 'blocked'),
+        ('R4.8 typing_extensions evaluate_forward_ref alias', {'python/run_vision.py': 'import typing\nfrom typing_extensions import evaluate_forward_ref as evref\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nr = typing.get_args(typing.Union[T, int])[0]\nevref(r, globals={})\n'}, 'blocked'),
+        ('R4.8 typing evaluate_forward_ref', {'python/run_vision.py': 'import typing, typing_extensions\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nr = typing.get_args(typing.Union[T, int])[0]\ntyping.evaluate_forward_ref(r, globals={})\n'}, 'blocked'),
+    ])
+    cases.extend([
+        ('R4.8 attrs_internal', {'python/run_vision.py': 'from __future__ import annotations\nimport attrs\nfrom attr._funcs import resolve_types as rt\nT=\'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\n@attrs.define\nclass C:\n    x: T\nrt(C, {\'T\': T})\n'}, 'blocked'),
+        ('R4.8 pydoc_locate', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport pydoc\npydoc.locate(\'typing.get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.8 fr_getattr_evaluate', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\ngetattr(fr, \'_evaluate\')({}, {}, recursive_guard=set())\n'}, 'blocked'),
+        ('R4.8 fr_getattr_concat', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\ngetattr(fr, \'_eval\' + \'uate\')({}, {}, recursive_guard=set())\n'}, 'blocked'),
+        ('R4.8 fr_getattr_forward_arg', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\nprint(getattr(fr, \'__forward_arg__\'))\n'}, 'blocked'),
+        ('R4.8 fr_getattr_forward_code', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\nprint(getattr(fr, \'__forward_code__\'))\n'}, 'blocked'),
+        ('R4.8 fr_type_lookup', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\ntype(fr).__dict__[\'_evaluate\'](fr, {}, {}, recursive_guard=set())\n'}, 'blocked'),
+        ('R4.8 attrs_internal module alias', {'python/run_vision.py': 'from __future__ import annotations\nimport attrs\nimport attr._funcs as af\nT=\'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\n@attrs.define\nclass C:\n    x: T\naf.resolve_types(C, {\'T\': T})\n'}, 'blocked'),
+        ('R4.8 dict_getitem', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\ndict.__getitem__(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.8 dict get', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\ntyping.__dict__.get(\'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.8 dict unbound get', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\ndict.get(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
     ])
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:

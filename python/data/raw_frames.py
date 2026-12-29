@@ -11,7 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 import numpy as np
 
@@ -1467,6 +1467,33 @@ def load_training_bgr(root: Path | str, index: int, *, allow_lossy: bool = False
     if int(bgr.shape[0]) != CANVAS_H or int(bgr.shape[1]) != CANVAS_W:
         raise ValueError(f"{path} is {bgr.shape[1]}x{bgr.shape[0]}, expected {CANVAS_W}x{CANVAS_H}")
     return bgr
+
+
+def load_training_subset_bgr(root: Path | str, index: int, cams: Iterable[str]) -> np.ndarray | None:
+    """Full training canvas with only ``cams`` decoded; other sectors stay black.
+
+    For callers that cut the result down to ``cams`` right away. Returns None when
+    the caller must use ``load_training_bgr``: no raw folder, an unknown camera,
+    or none of the requested cameras decoded.
+    """
+    root = Path(root)
+    raw = root / "raw"
+    if not raw.is_dir():
+        return None
+    wanted = {str(c) for c in cams}
+    if not wanted or any(c not in STRIP_ORDER for c in wanted):
+        return None
+    if "main" in wanted:
+        wanted.add("cam_main")
+    frames: dict[str, np.ndarray] = {}
+    for folder in raw.iterdir():
+        if folder.name in wanted and folder.is_dir():
+            image = load_raw_camera(root, folder.name, index)
+            if image is not None:
+                frames[folder.name] = image
+    if not frames:
+        return None
+    return compose_strip(frames)
 
 
 def _finite(value: Any) -> float | None:

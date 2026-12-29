@@ -177,7 +177,13 @@ def merge_cameras(items, budget: int | None = None, *, support_ref: bool = False
         return MergedCloud(np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty((0,)), np.empty((0,), np.int32),
                            np.empty((0,), np.int8), ())
     pts = np.concatenate(pts_l)
-    keep = np.arange(pts.shape[0]) if budget is None else budget_indices(pts.shape[0], int(budget))
+    # Concatenation already made fresh arrays; an identity index would only copy them again.
+    if budget is None or (int(budget) >= 1 and pts.shape[0] <= int(budget)):
+        return MergedCloud(
+            pts, np.concatenate(col_l), np.concatenate(foot_l),
+            np.concatenate(lab_l), np.concatenate(idx_l), tuple(used),
+        )
+    keep = budget_indices(pts.shape[0], int(budget))
     return MergedCloud(
         pts[keep], np.concatenate(col_l)[keep], np.concatenate(foot_l)[keep],
         np.concatenate(lab_l)[keep], np.concatenate(idx_l)[keep], tuple(used),
@@ -332,7 +338,7 @@ def ego_body_mask(
         ok = np.isfinite(d) & (d > 0.0)
     if not ok.any():
         return np.zeros((h, w), bool)
-    yy, xx = np.mgrid[0:h, 0:w]
+    yy, xx = np.arange(h)[:, None], np.arange(w)[None, :]
     xg = (xx + 0.5 - cam.cx) / cam.fx * np.where(ok, d, 0.0)
     yg = -(yy + 0.5 - cam.cy) / cam.fy * np.where(ok, d, 0.0)
     dd = np.where(ok, d, 0.0)
@@ -854,8 +860,18 @@ class WorldMemory:
 
     @staticmethod
     def _cells(p: np.ndarray, size: float) -> tuple[np.ndarray, np.ndarray]:
-        q = np.floor(p / size).astype(np.int64) + _VOX_OFFSET
-        ok = np.all((q >= 0) & (q < (1 << _VOX_BITS)), axis=1)
+        lim = 1 << _VOX_BITS
+        q = np.empty(p.shape, np.int64)
+        ok = np.empty(p.shape[0], bool)
+        for k in range(3):
+            col = np.floor(p[:, k] / size).astype(np.int64)
+            col += _VOX_OFFSET
+            q[:, k] = col
+            inside = (col >= 0) & (col < lim)
+            if k == 0:
+                ok = inside
+            else:
+                ok &= inside
         return q, ok
 
     @staticmethod
@@ -895,7 +911,8 @@ class WorldMemory:
         _, first = np.unique(rev, return_index=True)
         sel = (keys.shape[0] - 1 - first)
         new_keys = keys[sel]
-        pw, cw, fw = p[good][sel], c[good][sel], f[good][sel]
+        ix = np.flatnonzero(good)[sel]
+        pw, cw, fw = p[ix], c[ix], f[ix]
         all_keys = np.concatenate([self._keys, new_keys])
         order_rev = all_keys[::-1]
         _, first = np.unique(order_rev, return_index=True)

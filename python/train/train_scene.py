@@ -1468,7 +1468,13 @@ def _frame_row(
         frame = cache.canvas(index, **cache_kwargs)
     if frame is None:
         try:
-            frame = np.ascontiguousarray(_load_bgr(row_root, index))
+            subset = None
+            if cams and tuple(cams) != tuple(STRIP_ORDER):
+                # Only these sectors survive extract_cams below; skip decoding the other cameras.
+                from python.data.raw_frames import load_training_subset_bgr
+
+                subset = load_training_subset_bgr(row_root, index, cams)
+            frame = np.ascontiguousarray(_load_bgr(row_root, index) if subset is None else subset)
         except FileNotFoundError as exc:
             print(f"[GVD] scene load skip i={row.get('i')}: {exc}", flush=True)
             return None
@@ -1512,21 +1518,6 @@ def _print_step_shapes(image: Any, pred: Any, step: Mapping[str, Any], state: Sc
     for key, value in step.items():
         if hasattr(value, "shape"):
             print(f"[GVD] dry loss.{key}={tuple(value.shape)}", flush=True)
-
-
-def _grad_bad_counts(net: Any) -> tuple[int, int]:
-    import torch
-
-    nan_n = 0
-    inf_n = 0
-    for param in net.parameters():
-        grad = param.grad
-        if grad is None:
-            continue
-        detached = grad.detach()
-        nan_n += int(torch.isnan(detached).sum().item())
-        inf_n += int(torch.isinf(detached).sum().item())
-    return nan_n, inf_n
 
 
 def _with_ages(row: Mapping[str, Any], frame_ages: list[Any] | None, tick: int) -> Mapping[str, Any]:

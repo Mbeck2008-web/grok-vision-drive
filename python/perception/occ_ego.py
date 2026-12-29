@@ -245,6 +245,7 @@ OCC_BACKSTEP_TOLERANCE_EPS_S = 1e-6
 
 
 # Largest forward interval for a trusted ego/occupancy speed sample.
+# Fitted guard, not a spec value: recorded max interval 0.400 s + 50 ms margin.
 # Recorded sim_t intervals start at 0.091 s (clip015) and 0.1395 s (clip_000);
 # the longest are 0.400 s (clip015) and 0.358 s (clip_000). 0.45 s leaves
 # 50 ms above the longest recorded interval, five times the 10 ms difference
@@ -285,6 +286,10 @@ class EgoMotion:
     Input envelope: sim_t is monotonic BeamNG time with stamp jitter within
     +/-5 ms. Backsteps under OCC_JITTER_MIN_CONFIDENCE_DT_S (20 ms) are treated
     as jitter skips. Alternating +/-20 ms swings are out of scope.
+    Known limit: the pose must be sampled from the same state poll as its
+    stamp. A pose that stalls while sim_t advances (forward dt up to
+    OCC_MAX_FORWARD_DT_S) reads a low speed with ok=True; detecting that
+    needs a pose-staleness signal and is out of scope here.
     """
 
     def __init__(self, *, from_vehicle: bool = False, grid: OccGrid = DEFAULT_GRID) -> None:

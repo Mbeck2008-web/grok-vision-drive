@@ -868,6 +868,10 @@ def _build(clip: Path, at_s, cameras, stride, voxel_m, max_points, vehicle_jbeam
     static = StaticWorldMemory(voxel_m=voxel_m, max_points=max_points)
     dynamic = StaticWorldMemory(voxel_m=voxel_m, max_points=max_points)
     depth_maps, supports, camera_times = {}, {}, {}
+    latest_camera_frame = {
+        name: j for j, r in enumerate(window) for name in selected
+        if name + "_depth" in r["cams"]
+    }
     grids, bev_times, bev_poses = [], [], []
     final_visible = _join([])
     semantic_seen: set[int] = set()
@@ -916,16 +920,17 @@ def _build(clip: Path, at_s, cameras, stride, voxel_m, max_points, vehicle_jbeam
                 parts.append((dp, colors[di].copy(), labels[di].copy(),
                               np.full(len(dp), t, dtype=np.float64)))
 
-            if stride == 1:
-                full_body = body.reshape(depth.shape)
-            else:
-                full_body = _full_body_mask(cam, depth)
-            cond_support = support & ~full_body
-            if j != len(window) - 1:
-                # A stale side-camera object must not reappear as geometry at the spot.
-                cond_support &= ~moving
-            depth_maps[name] = np.where(cond_support, depth, np.float32(0.0)).astype(np.float32)
-            supports[name] = cond_support
+            if latest_camera_frame[name] == j:
+                if stride == 1:
+                    full_body = body.reshape(depth.shape)
+                else:
+                    full_body = _full_body_mask(cam, depth)
+                cond_support = support & ~full_body
+                if j != len(window) - 1:
+                    # A stale side-camera object must not reappear as geometry at the spot.
+                    cond_support &= ~moving
+                depth_maps[name] = np.where(cond_support, depth, np.float32(0.0)).astype(np.float32)
+                supports[name] = cond_support
             camera_times[name] = t
             del rgb, depth, sem, ego_pts
 

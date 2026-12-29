@@ -568,6 +568,348 @@ class TestFailClosed(Base):
                 self.assert_closed(**kw)
 
 
+class TestFailClosedBranches(Base):
+    def test_metadata_rejection_branches(self):
+        def edit_json(name, fn):
+            p = self.clip / name
+            d = json.loads(p.read_text(encoding="utf-8"))
+            fn(d)
+            write_json(p, d)
+
+        cases = [
+            ("cameras.json", lambda d: d.update(depth_kind="radial"), "unsupported depth_kind"),
+            ("cameras.json", lambda d: d["cameras"].append(dict(d["cameras"][0])), "duplicate camera"),
+            ("cameras.json", lambda d: d["cameras"][0].pop("intrinsics"), "only pinhole"),
+            ("cameras.json", lambda d: d["cameras"][0]["intrinsics"].update(distortion=[0.1]), "distorted"),
+            ("sem_classes.json", lambda d: d.update(classes={}), "missing classes"),
+            ("collect.json", lambda d: d["ego"].update(model="../sbr"), "invalid ego model"),
+        ]
+        for name, fn, pattern in cases:
+            with self.subTest(pattern=pattern):
+                p = self.clip / name
+                original = p.read_bytes()
+                try:
+                    edit_json(name, fn)
+                    self.assert_closed(pattern)
+                finally:
+                    p.write_bytes(original)
+
+        state = self.clip / "state.jsonl"
+        original = state.read_bytes()
+        try:
+            self.edit_rows(lambda rs: rs[4].update(i=40))
+            self.assert_closed("non-contiguous frame index")
+            self.state_restore(original)
+            self.edit_rows(lambda rs: [r.update(segment="other") for r in rs[7:]])
+            self.assert_closed("crosses a recording segment")
+            self.state_restore(original)
+            state.write_text("", encoding="utf-8")
+            self.assert_closed("contains no frames")
+        finally:
+            state.write_bytes(original)
+
+    def state_restore(self, data):
+        (self.clip / "state.jsonl").write_bytes(data)
+
+    def test_frame_specific_rejection_branches(self):
+        original = (self.clip / "state.jsonl").read_bytes()
+        try:
+            self.edit_rows(lambda rs: rs[5]["cams"]["main"].update(pos_m=[0.5, 0.0, 1.0]))
+            self.assert_closed("calibration pos_m changed")
+            (self.clip / "state.jsonl").write_bytes(original)
+
+            self.edit_rows(lambda rs: rs[5]["cams"].pop("main_depth"))
+            self.assert_closed("frame 5: missing required stream main_depth")
+            (self.clip / "state.jsonl").write_bytes(original)
+
+            def stale(rs):
+                for i in range(11, 18):
+                    for suffix in ("", "_depth", "_sem"):
+                        rs[i]["cams"].pop("rear" + suffix, None)
+            self.edit_rows(stale)
+            self.assert_closed("camera rear: latest depth is stale")
+        finally:
+            (self.clip / "state.jsonl").write_bytes(original)
+
+        p = self.clip / "raw/main_sem/000006.png"
+        arr = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+        arr[5, 5] = 99
+        cv2.imwrite(str(p), arr)
+        self.assert_closed("unknown semantic class ids")
+
+    def test_entire_stream_absent_is_reported(self):
+        for suffix, label in (("_depth", "depth"), ("_sem", "semantic")):
+            d = self.clip / ("raw/rear" + suffix)
+            moved = self.tmp / ("moved" + suffix)
+            d.rename(moved)
+            try:
+                self.assert_closed(f"missing required {label} stream for camera rear")
+            finally:
+                moved.rename(d)
+
+    def test_loaded_bundle_semantic_checks(self):
+        from dataclasses import replace
+        b = self.load()
+
+        def changed_meta(**kw):
+            m = dict(b.extra_meta)
+            m.update(kw)
+            return replace(b, extra_meta=m)
+
+        def bad_points(delta_index, value):
+            ts = b.points.timestamps_s.copy()
+            ts[delta_index] = value
+            return replace(b, points=replace(b.points, timestamps_s=ts))
+
+        depth = dict(b.conditioning.depth_maps)
+        depth.pop("rear")
+        support = dict(b.conditioning.support_masks)
+        support.pop("rear")
+        cases = [
+            (changed_meta(producer="other"), "not created by"),
+            (changed_meta(window_start_s=99.0), "does not describe a 15 s window"),
+            (changed_meta(point_count=len(b.points.xyz) + 1), "point count does not match"),
+            (replace(b, conditioning=replace(b.conditioning, depth_maps=depth)), "missing camera depth"),
+            (replace(b, conditioning=replace(b.conditioning, support_masks=support)), "missing camera depth"),
+            (bad_points(0, 99.5), "point timestamps are outside"),
+            (bad_points(-1, 115.5), "point timestamps are outside"),
+            (replace(b, points=replace(b.points, rgb=None)), "point attributes are incomplete"),
+        ]
+        P.check_complete(b)
+        for bundle, pattern in cases:
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(P.ProducerError, pattern):
+                    P.check_complete(bundle)
+
+
+class TestAtomicPublish(Base):
+    def test_destination_appears_only_after_verification(self):
+        real_save = P.save_rv_bundle
+        real_load = P.load_produced_bundle
+        real_rename = os.rename
+        seen = []
+
+        def save(bundle, dest, **kw):
+            dest = Path(dest)
+            self.assertFalse(self.out.exists())
+            self.assertNotEqual(dest, self.out)
+            self.assertEqual(dest.parent.parent, self.out.parent)
+            seen.append("save")
+            return real_save(bundle, dest, **kw)
+
+        def load(dest):
+            self.assertFalse(self.out.exists())
+            seen.append("verify")
+            return real_load(dest)
+
+        def rename(src, dst):
+            self.assertEqual(seen, ["save", "verify"])
+            self.assertEqual(sorted(p.name for p in Path(src).iterdir()), ["manifest.json", "payload.npz"])
+            seen.append("rename")
+            return real_rename(src, dst)
+
+        with mock.patch.object(P, "save_rv_bundle", side_effect=save), \
+             mock.patch.object(P, "load_produced_bundle", side_effect=load), \
+             mock.patch.object(P.os, "rename", side_effect=rename):
+            self.produce()
+        self.assertEqual(seen, ["save", "verify", "rename"])
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(".rv-save-")], [])
+
+    def test_publish_failures_leave_nothing(self):
+        from dataclasses import replace
+        real_save = P.save_rv_bundle
+        real_load = P.load_produced_bundle
+
+        def partial_save(bundle, dest, **kw):
+            dest = Path(dest)
+            dest.mkdir(parents=True)
+            (dest / "payload.npz").write_bytes(b"partial")
+            raise OSError("partial write")
+
+        def corrupt_after_save(bundle, dest, **kw):
+            result = real_save(bundle, dest, **kw)
+            (Path(dest) / "payload.npz").write_bytes(b"corrupt")
+            return result
+
+        def fewer_points(dest):
+            b = real_load(dest)
+            p = b.points
+            return replace(b, points=replace(p, xyz=p.xyz[:-1]))
+
+        def interrupted(*args, **kw):
+            raise KeyboardInterrupt()
+
+        cases = [
+            ("save_rv_bundle", partial_save, P.ProducerError, "partial write"),
+            ("save_rv_bundle", corrupt_after_save, P.ProducerError, "cannot load bundle"),
+            ("load_produced_bundle", fewer_points, P.ProducerError, "point count changed on reload"),
+            ("rename", interrupted, KeyboardInterrupt, None),
+        ]
+        for target, fn, exc, pattern in cases:
+            with self.subTest(target=target, fn=fn.__name__):
+                obj = P.os if target == "rename" else P
+                with mock.patch.object(obj, target, side_effect=fn):
+                    with self.assertRaises(exc) as cm:
+                        self.produce()
+                if pattern:
+                    self.assertIn(pattern, str(cm.exception))
+                self.assertFalse(os.path.lexists(self.out))
+                self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(".rv-save-")], [])
+
+    def test_nested_output_cleanup_and_concurrent_destination(self):
+        nested = self.tmp / "new_parent" / "deeper" / "bundle"
+        with mock.patch.object(P.os, "rename", side_effect=OSError("rename failed")):
+            with self.assertRaisesRegex(P.ProducerError, "rename failed"):
+                P.produce_bundle(self.clip, nested, enabled=True, stride=2,
+                                 vehicle_jbeam=self.tmp / "vehicle.jbeam")
+        self.assertFalse((self.tmp / "new_parent").exists())
+
+        real_load = P.load_produced_bundle
+        def race(dest):
+            b = real_load(dest)
+            self.out.mkdir()
+            (self.out / "keep.txt").write_text("existing", encoding="utf-8")
+            return b
+        with mock.patch.object(P, "load_produced_bundle", side_effect=race):
+            with self.assertRaisesRegex(P.ProducerError, "already exists"):
+                self.produce()
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["keep.txt"])
+        self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(".rv-save-")], [])
+
+
+class TestWindowAndCapBoundaries(Base):
+    def test_exact_inclusive_window_at_both_ends(self):
+        # Request exactly 16 s: [1, 16]. The shortest complete clip is 16 frames at 1 Hz.
+        b = self.load(at_s=16.0, cameras=("main",))
+        np.testing.assert_array_equal(b.conditioning.pose_timestamps_s, [101.0 + i for i in range(16)])
+        self.assertEqual(b.extra_meta["first_frame_index"], 1)
+        self.assertEqual(b.extra_meta["spot_frame_index"], 16)
+        np.testing.assert_array_equal(b.bev_memory.timestamps_s[[0, -1]], [101.0, 116.0])
+        shutil.rmtree(self.out)
+
+        self.edit_rows(lambda rows: rows.__delitem__(slice(16, None)))
+        b = self.load(cameras=("main",), at_s=15.0)
+        self.assertEqual(b.spot_timestamp_s, 115.0)
+        self.assertEqual(b.extra_meta["first_frame_index"], 0)
+        self.assertEqual(b.extra_meta["state_frame_count"], 16)
+        self.assertIn(100.0, b.points.timestamps_s.tolist())
+        self.assertIn(115.0, b.points.timestamps_s.tolist())
+        shutil.rmtree(self.out)
+
+        # A clip one millisecond shorter than 15 s is rejected.
+        def shorten(rows):
+            rows[-1]["ego"]["sim_t"] = 114.999
+        self.edit_rows(shorten)
+        self.assert_closed("clip is shorter than 15 s")
+
+    def test_explicit_spot_just_before_fifteen_seconds(self):
+        self.assert_closed("less than 15 s", at_s=14.999)
+        self.edit_rows(lambda rows: rows[15]["ego"].update(sim_t=115.0))
+        b = self.load(at_s=15.0, cameras=("main",))
+        self.assertEqual(b.spot_timestamp_s, 115.0)
+
+    def test_default_cap_is_200000(self):
+        import inspect
+        self.assertEqual(inspect.signature(P.produce_bundle).parameters["max_points"].default, 200_000)
+        seen = []
+        real_init = P.StaticWorldMemory.__init__
+
+        def init(mem, *args, **kw):
+            real_init(mem, *args, **kw)
+            seen.append(mem.max_points)
+
+        with mock.patch.object(P.StaticWorldMemory, "__init__", init):
+            result = P.produce_bundle(self.clip, self.out, enabled=True, stride=2,
+                                      vehicle_jbeam=self.tmp / "vehicle.jbeam")
+        self.assertEqual(seen, [200_000, 200_000])
+        self.assertEqual(P.load_produced_bundle(self.out).extra_meta["max_points"], 200_000)
+        self.assertGreater(result["point_count"], 0)
+
+        # Drive the default-size memory beyond 200,000 points without decoding a large clip.
+        mem = P.StaticWorldMemory(voxel_m=1.0)
+        count = 0
+        for batch in range(6):
+            idx = np.arange(count, count + 60_000)
+            count += 60_000
+            xyz = np.stack([idx % 1000, idx // 1000, np.zeros(len(idx))], axis=1).astype(np.float64)
+            mem.add(xyz, np.zeros((len(idx), 3), np.uint8), np.full(len(idx), 2, np.int32), float(batch))
+            self.assertLessEqual(len(mem), 250_000)
+        data = mem.arrays()
+        self.assertLessEqual(len(data[0]), 250_000)
+        self.assertGreater(mem.thinning_events, 0)
+        self.assertEqual(float(data[3].min()), 0.0)
+        self.assertEqual(float(data[3].max()), 5.0)
+
+    def test_thinning_is_uniform_and_preserves_exact_cap(self):
+        np.testing.assert_array_equal(P._thin(10, 10), np.arange(10))
+        np.testing.assert_array_equal(P._thin(1001, 11), np.arange(0, 1001, 100))
+        np.testing.assert_array_equal(P._thin(101, 1), [100])
+
+        b = self.load(cameras=("main",))
+        n = len(b.points.xyz)
+        self.assertEqual(b.extra_meta["thinning_events"], 0)
+        shutil.rmtree(self.out)
+        exact = self.load(cameras=("main",), max_points=n)
+        np.testing.assert_array_equal(exact.points.xyz, b.points.xyz)
+        self.assertEqual(exact.extra_meta["thinning_events"], 0)
+        shutil.rmtree(self.out)
+
+        # These caps trigger only the final thinning pass. Expected indices are evenly spaced.
+        for cap in (n - 1, 160):
+            with self.subTest(cap=cap):
+                thinned = self.load(cameras=("main",), max_points=cap)
+                self.assertEqual(thinned.extra_meta["thinning_events"], 1)
+                idx = [int(i * (n - 1) / (cap - 1)) for i in range(cap)]
+                self.assertEqual(len(thinned.points.xyz), cap)
+                np.testing.assert_array_equal(thinned.points.xyz, b.points.xyz[idx])
+                np.testing.assert_array_equal(thinned.points.timestamps_s, b.points.timestamps_s[idx])
+                np.testing.assert_array_equal(thinned.points.semantics, b.points.semantics[idx])
+                shutil.rmtree(self.out)
+
+        for cap in (1, 2, 40, 100):
+            with self.subTest(cap=cap):
+                thinned = self.load(max_points=cap)
+                self.assertGreater(len(thinned.points.xyz), 0)
+                self.assertLessEqual(len(thinned.points.xyz), cap)
+                shutil.rmtree(self.out)
+
+
+class TestConditioningWork(Base):
+    def test_full_resolution_body_mask_only_for_latest_camera_frames(self):
+        expected = {}
+        for name, frame in (("main", 17), ("rear", 16)):
+            dp = self.clip / f"raw/{name}_depth/{frame:06d}.png"
+            sp = self.clip / f"raw/{name}_sem/{frame:06d}.png"
+            depth = cv2.imread(str(dp), cv2.IMREAD_UNCHANGED)
+            sem = cv2.imread(str(sp), cv2.IMREAD_UNCHANGED)
+            depth[6, 8] = 100   # inside the ego body
+            depth[6, 15] = 200  # nearby point outside the ego body
+            depth[8, 8] = 600
+            sem[8, 8] = 5
+            cv2.imwrite(str(dp), depth)
+            cv2.imwrite(str(sp), sem)
+
+            def remove(rows):
+                for suffix in ("", "_depth", "_sem"):
+                    rows[17]["cams"].pop("rear" + suffix, None)
+            self.edit_rows(remove)
+
+            z = depth.astype(np.float32) / np.float32(100)
+            z[(depth == 0) | (depth >= 30000)] = 0
+            support = (z > 0) & (sem != 21)
+            support[6, 8] = False
+            if frame != 17:
+                support[8, 8] = False
+            expected[name] = (np.where(support, z, np.float32(0)).astype(np.float32), support)
+
+        with mock.patch.object(P, "_full_body_mask", wraps=P._full_body_mask) as full:
+            b = self.load(at_s=17.0, stride=2)
+        self.assertEqual([c.args[0].name for c in full.call_args_list], ["rear", "main"])
+        for name, (depth, support) in expected.items():
+            np.testing.assert_array_equal(b.conditioning.support_masks[name], support)
+            np.testing.assert_array_equal(b.conditioning.depth_maps[name], depth)
+
+
 class TestCliAndIsolation(Base):
     def run_cli(self, *args):
         env = dict(os.environ)
@@ -668,7 +1010,7 @@ def run_real(name: str) -> dict:
         env.pop("PYTHONPATH", None)
         r = subprocess.run(
             [sys.executable, "-c", _REAL_WORKER, str(ROOT), str(REAL[name]), str(Path(td) / "bundle")],
-            cwd=td, env=env, capture_output=True, text=True, timeout=1200,  # heavy shared-machine load
+            cwd=td, env=env, capture_output=True, text=True, timeout=600,  # >3x the measured clip015 wall time under heavy shared-machine load
         )
         if r.returncode != 0:
             raise AssertionError(f"{name} worker failed ({r.returncode}): {r.stdout}\n{r.stderr}")

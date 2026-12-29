@@ -219,7 +219,7 @@ def lane_paint_mask(bgr: np.ndarray) -> np.ndarray:
     and shadow. A uniform frame is never paint.
     """
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    if hsv.dtype != np.uint8 or hsv.shape[0] == 0 or hsv.shape[1] == 0:
+    if hsv.dtype != np.uint8 or hsv.shape[0] < 3 or hsv.shape[1] < 3:
         return np.zeros(hsv.shape[:2], dtype=np.uint8)
     sat = cv2.extractChannel(hsv, 1)
     val = cv2.GaussianBlur(cv2.extractChannel(hsv, 2), (3, 3), 0)

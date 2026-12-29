@@ -59,7 +59,41 @@ def test_gained_offset_matches_main() -> None:
     print(f"gained offset matches main or GT: {len(base)} frames")
 
 
+
+
+def test_offset_threshold_boundary() -> None:
+    """Pin the 0.54 m cutoff and the rejection direction.
+
+    clip015 95 is a gained adaptive route at 0.5418 m and must fall back to main.
+    clip_000 265 is a gained adaptive route at 0.5295 m and must stay adaptive.
+    clip015 152 is a gained adaptive route at 0.247 m and must stay adaptive.
+    Raising the cutoff above 0.5418 m, lowering it to 0.5295 m or below, or
+    reversing the comparison, fails one of these checks.
+    """
+    from python.perception import lanes
+
+    cases = {
+        "clip015_000095.png": ("fallback", 0.5417875),
+        "clip_000_000265.png": ("adaptive", 0.5295039799999999),
+        "clip015_000152.png": ("adaptive", 0.24741659),
+    }
+    for name, (want_src, want_x) in cases.items():
+        img = cv2.imread(str(FIXTURES / name))
+        assert img is not None, name
+        adaptive = lanes._fit_forward_lanes(img, lanes._MAIN_FAR_M, 0.40, legacy=False)
+        legacy = lanes._fit_forward_lanes(img, lanes._MAIN_FAR_M, 0.40, legacy=True)
+        assert lanes._has_lane_route(adaptive), name
+        assert not lanes._has_lane_route(legacy), name
+        got_x = lanes._route_x_at(adaptive)
+        assert got_x is not None and abs(abs(got_x) - abs(want_x)) <= 0.002, (name, got_x, want_x)
+        out = lanes.estimate_lanes(img)
+        src = lanes.lane_fit_path(out)
+        print(f"{name}: adaptive_x={got_x:.4f} src={src} want={want_src}")
+        assert src == want_src, (name, src, want_src)
+    print("offset threshold boundary: OK")
+
 if __name__ == "__main__":
     cv2.setNumThreads(1)
     test_gained_offset_matches_main()
+    test_offset_threshold_boundary()
     print("test_lane_gained_offset: OK")

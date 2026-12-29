@@ -910,6 +910,189 @@ class TestConditioningWork(Base):
             np.testing.assert_array_equal(b.conditioning.depth_maps[name], depth)
 
 
+class TestReviewRegressions(Base):
+    def test_s06_reload_rejects_mismatched_manifest_checksum(self):
+        self.produce()
+        path = self.out / "manifest.json"
+        original = path.read_bytes()
+        payload = (self.out / "payload.npz").read_bytes()
+        m = json.loads(original.decode("utf-8"))
+        actual = hashlib.sha256(payload).hexdigest()
+        self.assertEqual(m["npz_sha256"], actual)
+        P.load_produced_bundle(self.out)
+        m["npz_sha256"] = ("0" if actual[0] != "0" else "1") + actual[1:]
+        write_json(path, m)
+        with self.assertRaisesRegex(P.ProducerError, "payload SHA-256 mismatch"):
+            P.load_produced_bundle(self.out)
+        self.assertEqual((self.out / "payload.npz").read_bytes(), payload)
+        path.write_bytes(original)
+        P.load_produced_bundle(self.out)
+
+    def test_s07_map_change_within_one_segment_is_rejected(self):
+        def change(rows):
+            for r in rows:
+                r["map"] = "map_a" if r["i"] < 8 else "map_b"
+        self.edit_rows(change)
+        self.assertEqual({r["segment"] for r in read_rows(self.clip)}, {"s0"})
+        self.assert_closed("crosses a recording segment or map boundary")
+        # The same map throughout the window is valid and is recorded.
+        self.edit_rows(lambda rows: [r.update(map="map_a") for r in rows])
+        b = self.load()
+        self.assertEqual(b.extra_meta["map"], "map_a")
+
+    def test_s23_cli_default_point_cap_is_200000(self):
+        import contextlib
+        import importlib.util
+        import io
+        spec = importlib.util.spec_from_file_location("rv_save_bundle_cli_under_test", CLI)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        args = ["--enable", "--clip", str(self.clip), "--out", str(self.out),
+                "--stride", "2", "--vehicle-jbeam", str(self.tmp / "vehicle.jbeam")]
+        real = P.produce_bundle
+        with mock.patch.object(P, "produce_bundle", wraps=real) as produce, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(args), 0)
+        self.assertEqual(produce.call_count, 1)
+        self.assertEqual(produce.call_args.kwargs["max_points"], 200000)
+        self.assertEqual(P.load_produced_bundle(self.out).extra_meta["max_points"], 200000)
+
+    def test_s31_camera_with_exactly_one_observation_is_saved(self):
+        def single(rows):
+            for r in rows:
+                if r["i"] != 14:
+                    for suffix in ("", "_depth", "_sem"):
+                        r["cams"].pop("rear" + suffix, None)
+        self.edit_rows(single)
+        depth_path = self.clip / "raw/rear_depth/000014.png"
+        sem_path = self.clip / "raw/rear_sem/000014.png"
+        depth = cv2.imread(str(depth_path), cv2.IMREAD_UNCHANGED)
+        sem = cv2.imread(str(sem_path), cv2.IMREAD_UNCHANGED)
+        depth[6, 8] = 900
+        sem[6, 8] = 2
+        depth[7, 8] = 700
+        sem[7, 8] = 5  # stale dynamic object is omitted from the saved conditioning map
+        self.assertTrue(cv2.imwrite(str(depth_path), depth))
+        self.assertTrue(cv2.imwrite(str(sem_path), sem))
+
+        for stride in (1, 2):
+            with self.subTest(stride=stride):
+                b = self.load(at_s=15.0, stride=stride)
+                self.assertIn("rear", [c.name for c in b.cameras])
+                self.assertEqual(b.extra_meta["camera_frame_counts"]["rear"], 1)
+                self.assertEqual(b.extra_meta["camera_timestamps_s"]["rear"], 114.0)
+                support = (depth > 0) & (depth < 30000) & (sem != 21) & (sem != 5)
+                expected = np.where(support, depth.astype(np.float32) / np.float32(100),
+                                    np.float32(0)).astype(np.float32)
+                self.assertTrue(support.any())
+                np.testing.assert_array_equal(b.conditioning.support_masks["rear"], support)
+                np.testing.assert_array_equal(b.conditioning.depth_maps["rear"], expected)
+                shutil.rmtree(self.out)
+
+    def test_s03_nonfinite_literals_in_unused_input_fields_are_rejected(self):
+        # One literal per subtest; insert text directly so each is a JSON literal.
+        for name in ("cameras.json", "sem_classes.json", "collect.json", "state.jsonl"):
+            path = self.clip / name
+            original = path.read_bytes()
+            for literal in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(file=name, literal=literal):
+                    try:
+                        lines = original.decode("utf-8").splitlines()
+                        index = 5 if name == "state.jsonl" else 0
+                        self.assertTrue(lines[index].startswith("{"))
+                        lines[index] = '{"unused_field": ' + literal + ", " + lines[index][1:]
+                        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                        self.assert_closed("non-finite JSON value " + literal)
+                    finally:
+                        path.write_bytes(original)
+
+    def test_mask_selection_matches_computing_every_observation(self):
+        import types
+
+        # Include near pixels inside and outside the ego body, plus stale and current cars.
+        for name, frame in (("rear", 14), ("rear", 16), ("main", 16), ("main", 17)):
+            dp = self.clip / f"raw/{name}_depth/{frame:06d}.png"
+            sp = self.clip / f"raw/{name}_sem/{frame:06d}.png"
+            depth = cv2.imread(str(dp), cv2.IMREAD_UNCHANGED)
+            sem = cv2.imread(str(sp), cv2.IMREAD_UNCHANGED)
+            depth[6, 8] = 100
+            depth[6, 15] = 200
+            depth[8, 8] = 600
+            sem[8, 8] = 5
+            depth[9, 8] = 1000 + frame
+            self.assertTrue(cv2.imwrite(str(dp), depth))
+            self.assertTrue(cv2.imwrite(str(sp), sem))
+
+        def remove(rows):
+            for suffix in ("", "_depth", "_sem"):
+                rows[17]["cams"].pop("rear" + suffix, None)
+        self.edit_rows(remove)
+
+        # Reference implementation: the same producer, computing conditioning for every frame.
+        source_path = Path(P.__file__)
+        source = source_path.read_text(encoding="utf-8")
+        condition = "if latest_camera_frame[name] == j:"
+        self.assertEqual(source.count(condition), 1)
+        reference = types.ModuleType("rv_bundle_producer_all_masks")
+        reference.__file__ = str(source_path)
+        exec(compile(source.replace(condition, "if True:"), str(source_path), "exec"),
+             reference.__dict__)
+        sys.modules[reference.__name__] = reference
+        self.addCleanup(sys.modules.pop, reference.__name__, None)
+
+        rows = read_rows(self.clip)
+        for stride in (2, 1):
+            with self.subTest(stride=stride):
+                opt_out = self.tmp / f"optimized_{stride}"
+                ref_out = self.tmp / f"reference_{stride}"
+                decoded = []
+                built = []
+                real_read = P._read_camera
+                real_mask = P._full_body_mask
+
+                def read(clip, entries, cam, row):
+                    decoded.append((cam.name, row))
+                    return real_read(clip, entries, cam, row)
+
+                def mask(cam, depth):
+                    built.append((cam.name, decoded[-1][1]))
+                    self.assertEqual(cam.name, decoded[-1][0])
+                    return real_mask(cam, depth)
+
+                opts = dict(enabled=True, at_s=17.0, stride=stride, voxel_m=0.1,
+                            vehicle_jbeam=self.tmp / "vehicle.jbeam")
+                with mock.patch.object(P, "_read_camera", side_effect=read), \
+                     mock.patch.object(P, "_full_body_mask", side_effect=mask):
+                    optimized = P.produce_bundle(self.clip, opt_out, **opts)
+                with mock.patch.object(reference, "_full_body_mask",
+                                       wraps=reference._full_body_mask) as all_masks:
+                    full = reference.produce_bundle(self.clip, ref_out, **opts)
+
+                observations = [
+                    (name, r["i"]) for r in rows if 2 <= r["i"] <= 17
+                    for name in P.RIG if name + "_depth" in r["cams"]
+                ]
+                self.assertEqual(decoded, observations)
+                if stride == 1:
+                    self.assertEqual(built, [])
+                    self.assertEqual(all_masks.call_count, 0)
+                else:
+                    # Only the final observation of each camera is saved.
+                    self.assertEqual(built, [("rear", 16), ("main", 17)])
+                    self.assertEqual(all_masks.call_count, len(observations))
+                    self.assertGreater(all_masks.call_count, len(built))
+
+                a = (opt_out / "payload.npz").read_bytes()
+                b = (ref_out / "payload.npz").read_bytes()
+                self.assertEqual(hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest())
+                self.assertEqual(optimized["payload_sha256"], full["payload_sha256"])
+                ma = json.loads((opt_out / "manifest.json").read_text(encoding="utf-8"))
+                mb = json.loads((ref_out / "manifest.json").read_text(encoding="utf-8"))
+                ma.pop("created_utc", None)
+                mb.pop("created_utc", None)
+                self.assertEqual(ma, mb)
+
+
 class TestCliAndIsolation(Base):
     def run_cli(self, *args):
         env = dict(os.environ)

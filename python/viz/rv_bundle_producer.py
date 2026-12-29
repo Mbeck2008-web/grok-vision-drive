@@ -798,6 +798,31 @@ def _build(clip: Path, at_s, cameras, stride, voxel_m, max_points, vehicle_jbeam
         cams[name] = _Cam(cam_cfgs[name])
         counts[name] = 0
 
+    # Report a stream that is absent throughout the window before reporting individual files.
+    for name in selected:
+        recorded = [r for r in window if name + "_depth" in r["cams"] or name + "_sem" in r["cams"]]
+        for suffix, label in (("_depth", "depth"), ("_sem", "semantic")):
+            key = name + suffix
+            if not recorded:
+                break
+            available = False
+            for r in recorded:
+                e = r["cams"].get(key)
+                if not isinstance(e, dict) or not isinstance(e.get("file"), str):
+                    continue
+                rel = e["file"]
+                if ".." in PurePosixPath(rel.replace("\\", "/")).parts or PurePosixPath(rel).is_absolute():
+                    available = True  # the per-file validation below rejects unsafe paths
+                    break
+                if (clip / rel).is_file():
+                    available = True
+                    break
+            if not available:
+                raise ProducerError(
+                    f"missing required {label} stream for camera {name}: "
+                    f"no {key} files exist in the selected 15 s window"
+                )
+
     # Validate the complete window's stream inventory before decoding images.
     active_counts = 0
     for r in window:
@@ -868,7 +893,7 @@ def _build(clip: Path, at_s, cameras, stride, voxel_m, max_points, vehicle_jbeam
 
             if len(dynamic):
                 old = dynamic.arrays()
-                keep = _retain_hidden(old[0], to_ego, cam, depth, sem)
+                keep = _retain_hidden(old[0], to_ego, cam, depth)
                 if not bool(np.all(keep)):
                     dynamic.filter(keep)
 

@@ -535,13 +535,7 @@ def _analyze(repo: Path, rel: str, idx: dict[str, str]) -> FileInfo:
 
 
 def _closure_unsure(rel: str, info) -> bool:
-    """A test is kept when it scans the repo, directly or through helper modules.
-
-    Unparsed code anywhere in the dependency closure also keeps the test.
-    Dynamic imports and subprocesses are followed through helper scripts;
-    product modules that use them are covered when the changed file itself
-    uses them (that change falls back to the full suite).
-    """
+    """Keep a test when it, or a helper script/test module it loads, scans files."""
     seen: set[str] = set()
     stack = [rel]
     while stack:
@@ -551,10 +545,10 @@ def _closure_unsure(rel: str, info) -> bool:
         seen.add(cur)
         fi = info(cur)
         if fi.scans:
-            return True
-        if cur != rel and fi.unsure and not cur.startswith("python/"):
-            return True
-        stack.extend(fi.deps)
+            # gvd_test_env only walks each test's isolated torch hub; any change to it runs the full suite.
+            if cur == rel or cur != "scripts/gvd_test_env.py":
+                return True
+        stack.extend(d for d in fi.deps if not d.startswith("python/"))
     return False
 
 

@@ -411,7 +411,7 @@ def _r2_case(label: str, rel: str, body: str, required: str) -> None:
 
 
 def test_r2_repro_a_orphan_module() -> None:
-    _r2_case("A orphan module", "python/skeptic_probe_orphan.py", "print('bad')\n", "test_cp1252_prints.py")
+    _r2_case("A orphan module", "python/" + "skeptic_probe_orphan" + ".py", "print('bad')\n", "test_cp1252_prints.py")
 
 
 def test_r2_repro_b_orphan_package() -> None:

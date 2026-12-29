@@ -50,7 +50,7 @@ from python.viz.reality_view_c import (  # noqa: E402
     CameraPose,
     chase_pose_preset,
 )
-from python.viz.rv_ego_model import composite, load_ego_mesh, render_ego_layer  # noqa: E402
+from python.viz.rv_ego_model import composite, draw_ego, load_ego_mesh, render_ego_layer  # noqa: E402
 
 RIG = F.RV_FAR_RIG
 STYLE = "photo"
@@ -431,7 +431,8 @@ def _peak_rss_mb() -> float:
 
 def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str, road: set[int],
                 ribbon_style: str, playback: float, enh: Enhance | None = None,
-                stride: int | None = None, budget: int | None = None):
+                stride: int | None = None, budget: int | None = None,
+                ego_fallback_box: bool = False):
     """One preview frame: (RGB uint8 image, metrics dict). ``enh`` adds pass A, memory, sky and shadow."""
     t0 = time.time()
     stage_t = F.RENDER_STAGE_TIMER  # rv-render-speed: per-stage render_splats seconds of this tick (opt-in, report only)
@@ -503,6 +504,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
     F.composite_ribbon(img, rrgb, ralpha)
     if ego_layer is not None:
         composite(img, ego_layer)
+    elif ego_fallback_box:
+        draw_ego(img, chase, None)
     core = rdepth > 0
     on_obs = core & sc.observed
     on_road = on_obs & np.isin(sc.label, list(road))
@@ -613,6 +616,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-sky", action="store_true", help="skip the sky fill")
     ap.add_argument("--no-shadow", action="store_true", help="skip the plain shadow fallback")
     ap.add_argument("--legacy", action="store_true", help="plain splats only (the 723a440-era look), for before/after")
+    ap.add_argument("--ego-mesh", default="forma",
+                    help="ego car asset: forma|gvd|default|box|<path.glb> (falls back safely to default then wire box)")
     return ap.parse_args(argv)
 
 
@@ -721,7 +726,12 @@ def main(argv=None) -> None:
     out = Path(a.out)
     (out / "frames").mkdir(parents=True, exist_ok=True)
     chase = make_chase(a.width, a.height)
-    mesh = load_ego_mesh()
+    ego_sel = getattr(a, "ego_mesh", "forma")
+    if isinstance(ego_sel, str) and ego_sel.strip().lower() == "box":
+        mesh = None
+    else:
+        fb = "default" if isinstance(ego_sel, str) and ego_sel.strip().lower() in ("forma", "gvd") else None
+        mesh = load_ego_mesh(ego_sel, fallback=fb)
     ego_layer = render_ego_layer(mesh, chase) if mesh is not None else None
     road = road_classes(clip.sem)
     enh = None if a.legacy else make_enhance(clip, retex=not a.no_retex, memory=not a.no_memory, sky=not a.no_sky,
@@ -755,7 +765,7 @@ def main(argv=None) -> None:
         n = len(metrics)
         t_f = time.time()
         img, m = render_tick(clip, i, chase, ego_layer, a.mask, road, a.ribbon, playback, enh=enh,
-                             stride=a.stride, budget=a.point_budget)
+                             stride=a.stride, budget=a.point_budget, ego_fallback_box=(ego_layer is None))
         if enh is not None and enh.memory is not None:
             ingested += 1
         m["ingest_s_before"] = round(pending_ingest_s, 2)

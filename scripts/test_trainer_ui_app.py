@@ -2774,7 +2774,12 @@ class TestContractR4(ServerBase):
         ])
         self.put("python/run_vision.py", source)
         body = self.assert_blocked_everywhere("rl")
-        self.assertIn("expected nonce", body["detail"])
+        # Both are fail-closed rejections. Which one is reported depends on whether
+        # the reader sees the complete OK before or after the parent has exited.
+        self.assertIn(body['detail'], [
+            'python/run_vision.py: backend validation pipe did not carry GVD_VALIDATE_OK with the expected nonce',
+            'python/run_vision.py: OK written after backend exit',
+        ])
 
 
     def test_spawn_failure_closes_validation_pipe(self):
@@ -3990,7 +3995,13 @@ class TestModuleResolutionPythonPath(unittest.TestCase):
                                         python=sys.executable, env=env, cwd=str(self.cwd), timeout=10)
 
     def test_working_directory_package_precedes_pythonpath(self):
-        script = self._package(self.cwd, POSITIVE_CONTRACT)
+        prefix = [
+            "import os",
+            "if os.name == 'nt' and os.environ.get('GVD_VALIDATE_FD'):",
+            "    import msvcrt",
+            "    os.environ['GVD_VALIDATE_FD'] = str(msvcrt.open_osfhandle(int(os.environ['GVD_VALIDATE_FD']), 0))",
+        ]
+        script = self._package(self.cwd, chr(10).join(prefix) + chr(10) + POSITIVE_CONTRACT)
         other = self.tmp / "other"
         self._package(other, "raise SystemExit(9)" + chr(10))
         for path in (other, ROOT):

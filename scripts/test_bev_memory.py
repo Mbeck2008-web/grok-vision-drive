@@ -2140,6 +2140,73 @@ def test_mut_hungarian_tie_break_is_deterministic():
     assert got == [(0, 0), (2, 1)], got
 
 
+def _stage2_two_candidates(dv1, dv2, off1, off2):
+    m = GvdBevMem()
+    for k in range(3):
+        m.update(0.1 * k, EGO, pack([det([20.0 + 1.0 * k, 0.0], [10.0, 0.0])]))
+    for k in range(15):
+        m.update(0.3 + 0.1 * k, EGO, pack([]))
+    pred = m.X[0, :2].copy()
+    s = m.update(1.8, EGO, pack([det(pred + off1, dv1), det(pred + off2, dv2)]))
+    i = np.flatnonzero(s.track_id == 1)
+    return len(s), (s.pos_xyz[i[0], :2] - pred) if len(i) else None, bool(s.visible[i[0]]) if len(i) else None
+
+
+def test_mut_heading_cost_uses_normalised_dot_and_product_speed():
+    # case where the heading penalty decides which candidate the hidden track takes
+    n, off, vis = _stage2_two_candidates([-1.2, 7.1], [-6.5, -10.8], [-0.38, -1.21], [-1.64, 0.32])
+    assert n == 2, n
+    np.testing.assert_allclose(off, [-0.38, -1.21], atol=1e-3)
+    assert vis
+    n, off, vis = _stage2_two_candidates([-5.6, 0.9], [-1.4, 10.3], [-1.84, 0.93], [0.46, -1.89])
+    assert n == 2, n
+    np.testing.assert_allclose(off, [0.46, -1.89], atol=1e-3)
+
+
+def test_mut_duplicate_nms_uses_signed_y_difference():
+    a, b = unit(5), unit(6)
+    b = b - a * np.dot(a, b)
+    b /= np.linalg.norm(b)
+
+    def run(yh, xv, yv):
+        m = GvdBevMem()
+        for k in range(3):
+            m.update(0.1 * k, EGO, pack([det([20.0, yh], [0.0, 0.0], emb=a)]))
+        for k in range(1, 11):
+            m.update(0.2 + 0.1 * k, EGO, pack([]))
+        m.update(1.3, EGO, pack([det([xv, yv], [0.0, 0.0], emb=b)]))
+        s = m.update(1.4, EGO, pack([det([xv, yv], [0.0, 0.0], emb=b)]))
+        return s.track_id.tolist()
+
+    # hidden at y=+5.38, visible at y=-2.26: dy ~ 7.6 m -> farther than 5.5 m, both kept
+    assert run(5.38, 19.39, -2.26) == [1, 2]
+    # hidden at y=-5.67, visible at y=+3.04: far apart in y, both kept
+    assert run(-5.67, 20.31, 3.04) == [1, 2]
+    # opposite case: hidden and visible close in y -> hidden duplicate suppressed
+    assert run(-3.56, 22.0, -2.85) == [2]
+
+
+def test_mut_stage2_mahalanobis_offdiagonal_sign():
+    v = [6.0, 6.0]
+
+    def run(off):
+        m = GvdBevMem()
+        for k in range(4):
+            m.update(0.1 * k, EGO, pack([det([20.0 + 0.6 * k, 20.0 + 0.6 * k], v)]))
+        for k in range(1, 16):
+            m.update(0.3 + 0.1 * k, EGO, pack([]))
+        assert m.P[0, 0, 1] > 0.1, m.P[0, :2, :2]  # correlated covariance
+        pred = m.X[0, :2].copy()
+        s = m.update(1.9, EGO, pack([det(pred + off, v)]))
+        return s.track_id.tolist()
+
+    # offsets across the correlation direction are far in Mahalanobis distance: no re-ID
+    assert run([5.71, -5.03]) == [1, 2]
+    assert run([-3.34, 5.55]) == [1, 2]
+    # offset along the correlation direction is close: re-ID
+    assert run([1.29, -1.48]) == [1]
+
+
 def _main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = skipped = 0

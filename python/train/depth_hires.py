@@ -234,6 +234,7 @@ def build_depth_hires_head(
             nn.init.zeros_(self.out.weight)
             nn.init.zeros_(self.out.bias)
             self.detach_stem = bool(detach_stem)
+            self.last_delta = None
             log_dg = np.log(np.clip(d_ground, LOG_DG_CLIP_M[0], LOG_DG_CLIP_M[1])).astype(np.float32)
             u_n = np.linspace(-1.0, 1.0, DEPTH_HI_W, dtype=np.float32)[None, :].repeat(DEPTH_HI_H, axis=0)
             v_n = np.linspace(-1.0, 1.0, DEPTH_HI_H, dtype=np.float32)[:, None].repeat(DEPTH_HI_W, axis=1)
@@ -277,7 +278,10 @@ def build_depth_hires_head(
             out = self.out(p)
             if tuple(out.shape[-2:]) != (DEPTH_HI_H, DEPTH_HI_W):
                 out = functional.interpolate(out, size=(DEPTH_HI_H, DEPTH_HI_W), mode="bilinear", align_corners=False)
-            log_d = (self.log_dg_full + LOG_RESIDUAL_BOUND * torch.tanh(out[:, :1])).clamp(
+            delta = LOG_RESIDUAL_BOUND * torch.tanh(out[:, :1])
+            # P18 PR2 prior regularization reads the log-residual of the last forward.
+            self.last_delta = delta
+            log_d = (self.log_dg_full + delta).clamp(
                 math.log(MIN_DEPTH_M), math.log(MAX_DEPTH_M)
             )
             depth_m = torch.exp(log_d)
@@ -294,8 +298,30 @@ def _nhw(t: Any) -> Any:
     return t
 
 
-def depth_hires_loss(depth_m: Any, far_logit: Any, target: dict[str, Any]) -> tuple[Any, Any]:
-    """(depth term, far term). Masked means; a mask with no cells gives a zero term."""
+def depth_hires_loss(
+    depth_m: Any,
+    far_logit: Any,
+    target: dict[str, Any],
+    *,
+    edge_near: bool = False,
+    delta: Any = None,
+) -> tuple[Any, Any]:
+    """(depth term, far term). Masked means; a mask with no cells gives a zero term.
+
+    ``edge_near=False`` (default) is the original loss: smooth-L1 on log metres
+    (beta 1.0) over valid cells, every valid cell weighted equally.
+
+    ``edge_near=True`` (P18 PR2, opt-in) returns the edge-aware, near-field-weighted
+    depth term instead:
+    * smooth-L1 on log metres with ``beta=0.15``, each valid cell weighted by
+      ``1.0 + 1.5 * (gt <= 20 m)``, normalised by the sum of weights;
+    * plus ``0.45 * grad_loss``: valid-pair log-depth gradient matching in x and y
+      at full resolution, plus 0.5x the same at 2x average-pooled resolution
+      (a pooled cell is valid when > 0.75 of its mask is valid);
+    * plus ``0.03 * mean(delta**2)``, where ``delta`` is the head's bounded
+      log-residual (``head.last_delta``), keeping unlabelled regions near the prior.
+    The far term is unchanged.
+    """
     import torch
     import torch.nn.functional as functional
 
@@ -306,12 +332,75 @@ def depth_hires_loss(depth_m: Any, far_logit: Any, target: dict[str, Any]) -> tu
         if tuple(t.shape) != tuple(pd.shape):
             raise ValueError(f"depth_hires {name} shape {tuple(t.shape)} != pred {tuple(pd.shape)}")
     zero = pd.sum() * 0.0
+    if edge_near:
+        depth_term, far_term = _edge_near_terms(pd, pf, gd, md, gf, mf, delta, zero)
+        return depth_term, far_term
     depth_term = zero
     if bool((md > 0.5).any()):
         err = functional.smooth_l1_loss(
             torch.log(pd.clamp(min=MIN_DEPTH_M)), torch.log(gd.clamp(min=MIN_DEPTH_M)), reduction="none"
         )
         depth_term = (err * md).sum() / md.sum().clamp(min=1.0)
+    far_term = zero
+    if bool((mf > 0.5).any()):
+        bce = functional.binary_cross_entropy_with_logits(pf, gf, reduction="none")
+        far_term = FAR_LOSS_WEIGHT * (bce * mf).sum() / mf.sum().clamp(min=1.0)
+    return depth_term, far_term
+
+
+# P18 PR2 (B25): edge-aware, near-field-weighted depth loss. Opt-in via edge_near=True.
+NEAR_FIELD_M = 20.0
+NEAR_FIELD_EXTRA_WEIGHT = 1.5
+EDGE_NEAR_BETA = 0.15
+EDGE_GRAD_WEIGHT = 0.45
+EDGE_GRAD_SCALE2_WEIGHT = 0.5
+EDGE_GRAD_POOL_VALID = 0.75
+PRIOR_REG_WEIGHT = 0.03
+
+
+def _pair_grad_term(log_p: Any, log_g: Any, mask: Any, dim: int) -> Any:
+    """Mean |diff of adjacent log-depth gradients| over pairs valid at both ends (0 if none)."""
+    if dim == -1:
+        gp = log_p[:, :, 1:] - log_p[:, :, :-1]
+        gg = log_g[:, :, 1:] - log_g[:, :, :-1]
+        m = mask[:, :, 1:] * mask[:, :, :-1]
+    else:
+        gp = log_p[:, 1:, :] - log_p[:, :-1, :]
+        gg = log_g[:, 1:, :] - log_g[:, :-1, :]
+        m = mask[:, 1:, :] * mask[:, :-1, :]
+    if not bool((m > 0).any()):
+        return log_p.sum() * 0.0
+    return (abs(gp - gg) * m).sum() / m.sum().clamp(min=1.0)
+
+
+def _edge_near_terms(
+    pd: Any, pf: Any, gd: Any, md: Any, gf: Any, mf: Any, delta: Any, zero: Any
+) -> tuple[Any, Any]:
+    import torch
+    import torch.nn.functional as functional
+
+    if delta is None:
+        raise ValueError("depth_hires edge_near loss needs delta (the head log-residual, head.last_delta)")
+    log_p = torch.log(pd.clamp(min=MIN_DEPTH_M))
+    log_g = torch.log(gd.clamp(min=MIN_DEPTH_M))
+    w = md * (1.0 + NEAR_FIELD_EXTRA_WEIGHT * (gd <= NEAR_FIELD_M).to(md.dtype))
+    depth_term = zero
+    if bool((w > 0).any()):
+        err = functional.smooth_l1_loss(log_p, log_g, reduction="none", beta=EDGE_NEAR_BETA)
+        depth_term = (err * w).sum() / w.sum().clamp(min=1.0)
+
+    grad_loss = _pair_grad_term(log_p, log_g, md, -1) + _pair_grad_term(log_p, log_g, md, -2)
+    if bool((md > 0).any()):
+        lp2 = functional.avg_pool2d(log_p.unsqueeze(1), 2).squeeze(1)
+        lg2 = functional.avg_pool2d(log_g.unsqueeze(1), 2).squeeze(1)
+        m2 = (functional.avg_pool2d(md.unsqueeze(1), 2).squeeze(1) > EDGE_GRAD_POOL_VALID).to(md.dtype)
+        grad_loss = grad_loss + EDGE_GRAD_SCALE2_WEIGHT * (
+            _pair_grad_term(lp2, lg2, m2, -1) + _pair_grad_term(lp2, lg2, m2, -2)
+        )
+
+    reg = PRIOR_REG_WEIGHT * (delta ** 2).mean()
+    depth_term = depth_term + EDGE_GRAD_WEIGHT * grad_loss + reg
+
     far_term = zero
     if bool((mf > 0.5).any()):
         bce = functional.binary_cross_entropy_with_logits(pf, gf, reduction="none")

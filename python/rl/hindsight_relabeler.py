@@ -57,9 +57,12 @@ def _xy(value: Any) -> tuple[float, float] | None:
     return None
 
 
+VALID_SEVERITIES: tuple[str, ...] = ("non_ideal", "bad", "critical")
+
+
 @dataclass(frozen=True)
 class FlaggedSegment:
-    """Schema-flexible description of a flagged bad/non_ideal driving segment."""
+    """Schema-flexible description of a flagged driving segment (non_ideal/bad/critical)."""
 
     event_id: str
     severity: str
@@ -72,8 +75,8 @@ class FlaggedSegment:
     def __post_init__(self) -> None:
         if not self.event_id:
             raise ValueError("event_id must be non-empty")
-        if self.severity not in ("bad", "non_ideal"):
-            raise ValueError(f"severity must be 'bad' or 'non_ideal', got {self.severity!r}")
+        if self.severity not in VALID_SEVERITIES:
+            raise ValueError(f"severity must be one of {VALID_SEVERITIES}, got {self.severity!r}")
         if self.t_event is None and self.frame_index is None:
             raise ValueError("either t_event or frame_index must be provided")
         if self.t_event is not None and not math.isfinite(float(self.t_event)):
@@ -133,6 +136,11 @@ class RelabelConfig:
     hard_ttc_s: float = 0.8
     recovery_time_s: float = 3.5
     target_speed_cap_mps: float | None = None
+    lookback_s: float = 2.0
+    post_event_s: float = 0.5
+    burn_in_s: float = 3.0
+    credit_peak_offset_s: float = 1.0
+    credit_sigma_s: float = 0.6
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.min_context_s) or self.min_context_s < 0.0:
@@ -154,10 +162,14 @@ class RelabelConfig:
                 f"a_lon_hard_min_mps2 must be finite and <= a_lon_min_mps2 ({self.a_lon_min_mps2}), "
                 f"got {self.a_lon_hard_min_mps2}"
             )
-        for _name in ("max_gap_s", "horizon_s", "min_ttc_s", "hard_ttc_s"):
+        for _name in ("max_gap_s", "horizon_s", "min_ttc_s", "hard_ttc_s", "credit_sigma_s"):
             _val = float(getattr(self, _name))
             if not math.isfinite(_val) or _val <= 0.0:
                 raise ValueError(f"{_name} must be finite > 0, got {_val}")
+        for _name in ("lookback_s", "post_event_s", "burn_in_s", "credit_peak_offset_s"):
+            _val = float(getattr(self, _name))
+            if not math.isfinite(_val) or _val < 0.0:
+                raise ValueError(f"{_name} must be finite >= 0, got {_val}")
 
 
 @dataclass
@@ -211,6 +223,12 @@ class RelabeledSegment:
     feasibility_ok: bool
     relabel_source: str
     metrics: dict[str, float]
+    causal_window_start_s: float | None = None
+    causal_window_end_s: float | None = None
+    burn_in_start_s: float | None = None
+    burn_in_frame_indices: list[int] = field(default_factory=list)
+    active_frame_indices: list[int] = field(default_factory=list)
+    causal_credit_weights: list[float] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -231,6 +249,16 @@ class RelabeledSegment:
             "feasibility_ok": bool(self.feasibility_ok),
             "relabel_source": self.relabel_source,
             "metrics": {k: float(v) for k, v in self.metrics.items()},
+            "causal_window_start_s": (
+                None if self.causal_window_start_s is None else float(self.causal_window_start_s)
+            ),
+            "causal_window_end_s": (
+                None if self.causal_window_end_s is None else float(self.causal_window_end_s)
+            ),
+            "burn_in_start_s": None if self.burn_in_start_s is None else float(self.burn_in_start_s),
+            "burn_in_frame_indices": [int(i) for i in self.burn_in_frame_indices],
+            "active_frame_indices": [int(i) for i in self.active_frame_indices],
+            "causal_credit_weights": [float(w) for w in self.causal_credit_weights],
         }
 
     @classmethod
@@ -253,6 +281,12 @@ class RelabeledSegment:
             feasibility_ok=bool(data["feasibility_ok"]),
             relabel_source=str(data["relabel_source"]),
             metrics={k: float(v) for k, v in (data.get("metrics") or {}).items()},
+            causal_window_start_s=_finite_float(data.get("causal_window_start_s")),
+            causal_window_end_s=_finite_float(data.get("causal_window_end_s")),
+            burn_in_start_s=_finite_float(data.get("burn_in_start_s")),
+            burn_in_frame_indices=[int(i) for i in (data.get("burn_in_frame_indices") or [])],
+            active_frame_indices=[int(i) for i in (data.get("active_frame_indices") or [])],
+            causal_credit_weights=[float(w) for w in (data.get("causal_credit_weights") or [])],
         )
 
 
@@ -686,6 +720,95 @@ def _build_chosen_trajectory(
     return out_traj, chosen_mask, source
 
 
+def compute_causal_credit_weights(
+    sim_t: np.ndarray | Sequence[float],
+    t_event: float,
+    *,
+    lookback_s: float = 2.0,
+    post_event_s: float = 0.5,
+    peak_offset_s: float = 1.0,
+    sigma_s: float = 0.6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute strictly causal pre-mistake window mask and normalized Gaussian credit weights.
+
+    Active frames lie in [t_event - lookback_s, t_event + post_event_s].
+    Frames strictly after t_event + post_event_s or with non-finite timestamps
+    receive weight 0.0 (zero future leakage, zero NaN/Inf).
+    """
+    t_ev = float(t_event)
+    if not math.isfinite(t_ev):
+        raise ValueError(f"t_event must be finite, got {t_event!r}")
+    if not math.isfinite(float(lookback_s)) or float(lookback_s) < 0.0:
+        raise ValueError(f"lookback_s must be finite >= 0, got {lookback_s!r}")
+    if not math.isfinite(float(post_event_s)) or float(post_event_s) < 0.0:
+        raise ValueError(f"post_event_s must be finite >= 0, got {post_event_s!r}")
+    if not math.isfinite(float(peak_offset_s)) or float(peak_offset_s) < 0.0:
+        raise ValueError(f"peak_offset_s must be finite >= 0, got {peak_offset_s!r}")
+    if not math.isfinite(float(sigma_s)) or float(sigma_s) <= 0.0:
+        raise ValueError(f"sigma_s must be finite > 0, got {sigma_s!r}")
+
+    t_arr = np.asarray(sim_t, dtype=np.float64)
+    finite = np.isfinite(t_arr)
+    t_lo = t_ev - float(lookback_s) - 1e-9
+    t_hi = t_ev + float(post_event_s) + 1e-9
+    mask = finite & (t_arr >= t_lo) & (t_arr <= t_hi)
+    weights = np.zeros_like(t_arr, dtype=np.float64)
+    if np.any(mask):
+        t_peak = t_ev - float(peak_offset_s)
+        z = (t_arr[mask] - t_peak) / float(sigma_s)
+        raw = 0.5 + 1.5 * np.exp(-0.5 * z * z)
+        total = float(np.sum(raw))
+        if total > 0.0 and math.isfinite(total):
+            weights[mask] = raw / total
+    return mask, weights
+
+
+def extract_causal_window_indices(
+    sim_t: np.ndarray | Sequence[float],
+    anchor_idx: int,
+    *,
+    lookback_s: float = 2.0,
+    post_event_s: float = 0.5,
+    burn_in_s: float = 3.0,
+    peak_offset_s: float = 1.0,
+    sigma_s: float = 0.6,
+    seg_start: int = 0,
+    seg_end: int | None = None,
+) -> tuple[list[int], list[int], np.ndarray]:
+    """Return (burn_in_indices, active_indices, active_credit_weights) for a segment.
+
+    Burn-in covers [t_event - lookback_s - burn_in_s, t_event - lookback_s) and
+    active TBPTT covers [t_event - lookback_s, t_event + post_event_s].
+    """
+    t_arr = np.asarray(sim_t, dtype=np.float64)
+    n = int(t_arr.shape[0])
+    lo = max(0, int(seg_start))
+    hi = n - 1 if seg_end is None else min(n - 1, int(seg_end))
+    if n == 0 or anchor_idx < lo or anchor_idx > hi or not math.isfinite(float(t_arr[anchor_idx])):
+        return [], [], np.zeros((0,), dtype=np.float64)
+
+    t_ev = float(t_arr[anchor_idx])
+    sub_t = t_arr[lo : hi + 1]
+    act_mask, all_w = compute_causal_credit_weights(
+        sub_t,
+        t_ev,
+        lookback_s=lookback_s,
+        post_event_s=post_event_s,
+        peak_offset_s=peak_offset_s,
+        sigma_s=sigma_s,
+    )
+    finite = np.isfinite(sub_t)
+    t_act_lo = t_ev - float(lookback_s) - 1e-9
+    t_burn_lo = t_ev - float(lookback_s) - float(burn_in_s) - 1e-9
+    burn_mask = finite & (sub_t >= t_burn_lo) & (sub_t < t_act_lo)
+
+    burn_indices = [int(lo + i) for i in np.flatnonzero(burn_mask)]
+    active_local = np.flatnonzero(act_mask)
+    active_indices = [int(lo + i) for i in active_local]
+    active_weights = np.asarray(all_w[active_local], dtype=np.float64)
+    return burn_indices, active_indices, active_weights
+
+
 def _hermite_blend(t_arr: np.ndarray, t_rec: float) -> np.ndarray:
     u = np.clip(t_arr / max(float(t_rec), 1e-3), 0.0, 1.0)
     return 3.0 * (u * u) - 2.0 * (u * u * u)
@@ -772,6 +895,8 @@ def relabel_segment(
 
     # Hard-failure detection -> needs_sim_rewind
     sim_rewind_reasons: list[str] = []
+    if seg.severity == "critical":
+        sim_rewind_reasons.append("critical_severity")
     if not anchor_valid:
         sim_rewind_reasons.append("corrupt_window")
     if future_s < cfg.min_future_s - 1e-6:
@@ -910,6 +1035,21 @@ def relabel_segment(
         "damage_delta": float(damage_delta),
     }
 
+    burn_indices, active_indices, active_weights = extract_causal_window_indices(
+        sim_t,
+        anchor,
+        lookback_s=cfg.lookback_s,
+        post_event_s=cfg.post_event_s,
+        burn_in_s=cfg.burn_in_s,
+        peak_offset_s=cfg.credit_peak_offset_s,
+        sigma_s=cfg.credit_sigma_s,
+        seg_start=seg_lo,
+        seg_end=seg_hi,
+    )
+    cw_start = float(sim_t[active_indices[0]]) if active_indices else float(t_ev - cfg.lookback_s)
+    cw_end = float(sim_t[active_indices[-1]]) if active_indices else float(t_ev + cfg.post_event_s)
+    bi_start = float(sim_t[burn_indices[0]]) if burn_indices else float(t_ev - cfg.lookback_s - cfg.burn_in_s)
+
     return RelabeledSegment(
         event_id=seg.event_id,
         clip_id=seg.clip_id,
@@ -928,6 +1068,12 @@ def relabel_segment(
         feasibility_ok=feasibility_ok,
         relabel_source=relabel_source,
         metrics=metrics,
+        causal_window_start_s=cw_start,
+        causal_window_end_s=cw_end,
+        burn_in_start_s=bi_start,
+        burn_in_frame_indices=burn_indices,
+        active_frame_indices=active_indices,
+        causal_credit_weights=[float(w) for w in active_weights.tolist()],
     )
 
 

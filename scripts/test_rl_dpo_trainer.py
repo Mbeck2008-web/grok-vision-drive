@@ -287,10 +287,14 @@ def test_requires_plan_head_and_sim_rewind_filtering() -> None:
     else:
         raise AssertionError("expected ValueError when SceneNet.plan_head is False")
 
-    # needs_sim_rewind=True excluded by default, included when include_sim_rewind=True
+    # needs_sim_rewind=True included by default (Breakthrough P5), excluded when include_sim_rewind=False
     net = SceneNet(plan_head=True)
     rewind_only = [_make_synthetic_record(kind="mistake", seed=2, needs_sim_rewind=True)]
-    res_skip = train_dpo(net, rewind_only, config=DPOTrainerConfig(enabled=True, epochs=1, plan_head_only=True))
+    res_skip = train_dpo(
+        net,
+        rewind_only,
+        config=DPOTrainerConfig(enabled=True, epochs=1, include_sim_rewind=False, plan_head_only=True),
+    )
     assert res_skip.steps_run == 0
     assert res_skip.records_skipped_rewind == 1
     assert res_skip.records_used == 0
@@ -298,7 +302,7 @@ def test_requires_plan_head_and_sim_rewind_filtering() -> None:
     res_inc = train_dpo(
         net,
         rewind_only,
-        config=DPOTrainerConfig(enabled=True, epochs=1, include_sim_rewind=True, plan_head_only=True),
+        config=DPOTrainerConfig(enabled=True, epochs=1, plan_head_only=True),
     )
     assert res_inc.steps_run == 1
     assert res_inc.records_skipped_rewind == 0

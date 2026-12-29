@@ -30,7 +30,7 @@ try:
     import resource as _resource
 except ImportError:  # Windows (Desktop-IQU45)
     _resource = None  # type: ignore[assignment]
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -46,7 +46,17 @@ from python.train.plan_labels import (
 )
 
 HARD_MAX_VRAM_GB = 4.0
+BURST_MAX_VRAM_GB = 1.5
+OFFLINE_FULL_MAX_VRAM_GB = 6.5
+OFFLINE_MAX_VRAM_GB = 10.0
 HARD_MAX_RSS_GB = 12.0
+VRAM_TIERS: tuple[str, ...] = ("co_resident", "burst", "offline_full")
+DEFAULT_CF_SEVERITY_WEIGHTS: dict[str, float] = {
+    "good": 0.25,
+    "non_ideal": 1.0,
+    "bad": 2.0,
+    "critical": 4.0,
+}
 
 
 def _current_rss_mb() -> float:
@@ -124,10 +134,37 @@ class DPOTrainerConfig:
     grad_clip_norm: float = 5.0
     use_ref_model: bool = True
     plan_head_only: bool = False
-    include_sim_rewind: bool = False
+    include_sim_rewind: bool = True
     seed: int = 42
     device: str = "cpu"
-    max_vram_gb: float = HARD_MAX_VRAM_GB
+    vram_tier: str = "co_resident"
+    frozen_backbone: bool = False
+    use_cached_embeddings: bool = False
+    grad_checkpoint: bool = False
+    fp32_only: bool = True
+    burn_in_frames: int = 30
+    active_frames: int = 16
+    tbptt_chunk_frames: int = 0
+    loss_mode: str = "cf_ipo"
+    ipo_weight: float = 0.35
+    ipo_target_margin: float = 0.5
+    dpop_weight: float = 0.50
+    ema_anchor_weight: float = 0.12
+    ema_decay: float = 0.985
+    jerk_weight: float = 1.0
+    jerk_vel_coeff: float = 0.08
+    jerk_acc_coeff: float = 0.06
+    lead_safety_weight: float = 0.25
+    plan_weight: float = 0.5
+    round_index: int = 0
+    round_lr_decay: float = 0.82
+    use_prioritized_replay: bool = True
+    seed_ratio: float = 0.35
+    offline_cf_ratio: float = 0.45
+    sim_rewind_ratio: float = 0.20
+    label_balance_alpha: float = 0.6
+    severity_weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_CF_SEVERITY_WEIGHTS))
+    max_vram_gb: float | None = None
     max_rss_gb: float = HARD_MAX_RSS_GB
     out_ckpt: Path | str | None = None
 
@@ -152,9 +189,78 @@ class DPOTrainerConfig:
         self.plan_head_only = bool(self.plan_head_only)
         self.include_sim_rewind = bool(self.include_sim_rewind)
         self.seed = int(self.seed)
-        self.max_vram_gb = _finite_pos(self.max_vram_gb, "max_vram_gb")
-        if self.max_vram_gb > HARD_MAX_VRAM_GB + 1e-9:
-            raise ValueError(f"max_vram_gb={self.max_vram_gb} exceeds GTX 1080 Ti hard cap {HARD_MAX_VRAM_GB} GB")
+
+        if self.vram_tier not in VRAM_TIERS:
+            raise ValueError(f"vram_tier must be one of {VRAM_TIERS}, got {self.vram_tier!r}")
+        if self.vram_tier == "burst":
+            self.frozen_backbone = True
+            self.use_cached_embeddings = True
+        else:
+            self.frozen_backbone = bool(self.frozen_backbone)
+            self.use_cached_embeddings = bool(self.use_cached_embeddings)
+        self.grad_checkpoint = bool(self.grad_checkpoint)
+        self.fp32_only = bool(self.fp32_only)
+
+        if isinstance(self.burn_in_frames, bool) or int(self.burn_in_frames) < 0:
+            raise ValueError(f"burn_in_frames must be >= 0, got {self.burn_in_frames}")
+        self.burn_in_frames = int(self.burn_in_frames)
+        if isinstance(self.active_frames, bool) or int(self.active_frames) < 1:
+            raise ValueError(f"active_frames must be >= 1, got {self.active_frames}")
+        self.active_frames = int(self.active_frames)
+        if isinstance(self.tbptt_chunk_frames, bool) or int(self.tbptt_chunk_frames) < 0:
+            raise ValueError(f"tbptt_chunk_frames must be >= 0, got {self.tbptt_chunk_frames}")
+        self.tbptt_chunk_frames = int(self.tbptt_chunk_frames)
+
+        if self.loss_mode not in ("cf_ipo", "softplus"):
+            raise ValueError(f"loss_mode must be 'cf_ipo' or 'softplus', got {self.loss_mode!r}")
+        self.ipo_weight = _finite_nonneg(self.ipo_weight, "ipo_weight")
+        self.ipo_target_margin = _finite_nonneg(self.ipo_target_margin, "ipo_target_margin")
+        self.dpop_weight = _finite_nonneg(self.dpop_weight, "dpop_weight")
+        self.ema_anchor_weight = _finite_nonneg(self.ema_anchor_weight, "ema_anchor_weight")
+        self.ema_decay = _finite_nonneg(self.ema_decay, "ema_decay")
+        if self.ema_decay > 1.0:
+            raise ValueError(f"ema_decay must be within [0, 1], got {self.ema_decay}")
+        self.jerk_weight = _finite_nonneg(self.jerk_weight, "jerk_weight")
+        self.jerk_vel_coeff = _finite_nonneg(self.jerk_vel_coeff, "jerk_vel_coeff")
+        self.jerk_acc_coeff = _finite_nonneg(self.jerk_acc_coeff, "jerk_acc_coeff")
+        self.lead_safety_weight = _finite_nonneg(self.lead_safety_weight, "lead_safety_weight")
+        self.plan_weight = _finite_nonneg(self.plan_weight, "plan_weight")
+        if isinstance(self.round_index, bool) or int(self.round_index) < 0:
+            raise ValueError(f"round_index must be >= 0, got {self.round_index}")
+        self.round_index = int(self.round_index)
+        self.round_lr_decay = _finite_pos(self.round_lr_decay, "round_lr_decay")
+        if self.round_lr_decay > 1.0:
+            raise ValueError(f"round_lr_decay must be in (0, 1], got {self.round_lr_decay}")
+
+        self.use_prioritized_replay = bool(self.use_prioritized_replay)
+        self.seed_ratio = _finite_nonneg(self.seed_ratio, "seed_ratio")
+        self.offline_cf_ratio = _finite_nonneg(self.offline_cf_ratio, "offline_cf_ratio")
+        self.sim_rewind_ratio = _finite_nonneg(self.sim_rewind_ratio, "sim_rewind_ratio")
+        if self.seed_ratio + self.offline_cf_ratio + self.sim_rewind_ratio <= 0.0:
+            raise ValueError("replay source ratios must sum to > 0")
+        self.label_balance_alpha = _finite_nonneg(self.label_balance_alpha, "label_balance_alpha")
+        sw = dict(DEFAULT_CF_SEVERITY_WEIGHTS)
+        for k, v in dict(self.severity_weights).items():
+            sw[str(k)] = _finite_pos(v, f"severity_weights[{k!r}]")
+        self.severity_weights = sw
+
+        tier_default = {
+            "co_resident": HARD_MAX_VRAM_GB,
+            "burst": BURST_MAX_VRAM_GB,
+            "offline_full": OFFLINE_FULL_MAX_VRAM_GB,
+        }[self.vram_tier]
+        tier_cap = {
+            "co_resident": HARD_MAX_VRAM_GB,
+            "burst": BURST_MAX_VRAM_GB,
+            "offline_full": OFFLINE_MAX_VRAM_GB,
+        }[self.vram_tier]
+        vram_val = tier_default if self.max_vram_gb is None else _finite_pos(self.max_vram_gb, "max_vram_gb")
+        if vram_val > tier_cap + 1e-9:
+            raise ValueError(
+                f"max_vram_gb={vram_val} exceeds GTX 1080 Ti {self.vram_tier} hard cap {tier_cap} GB"
+            )
+        self.max_vram_gb = float(vram_val)
+
         self.max_rss_gb = _finite_pos(self.max_rss_gb, "max_rss_gb")
         if self.max_rss_gb > HARD_MAX_RSS_GB + 1e-9:
             raise ValueError(f"max_rss_gb={self.max_rss_gb} exceeds supervisor hard cap {HARD_MAX_RSS_GB} GB")
@@ -190,21 +296,47 @@ class DPOTrainResult:
         return asdict(self)
 
 
+def validate_fp32_precision(
+    model: Any,
+    *,
+    fp32_only: bool = True,
+    dtype: Any = None,
+) -> None:
+    """Enforce Pascal SM 6.1 (GTX 1080 Ti) pure-FP32 training invariant."""
+    if not fp32_only:
+        return
+    import torch
+
+    if dtype is not None and dtype != torch.float32:
+        raise ValueError(f"GTX 1080 Ti Pascal SM 6.1 requires pure float32, got dtype={dtype}")
+    for name, p in model.named_parameters():
+        if p.is_floating_point() and p.dtype != torch.float32:
+            raise ValueError(
+                f"GTX 1080 Ti Pascal SM 6.1 requires float32 params; {name} has dtype={p.dtype}"
+            )
+
+
 def estimate_dpo_vram_bytes(
     model: Any,
     *,
     batch_size: int = 4,
     use_ref_model: bool = True,
     plan_head_only: bool = False,
+    frozen_backbone: bool = False,
+    use_cached_embeddings: bool = False,
+    grad_checkpoint: bool = False,
+    active_frames: int = 1,
+    burn_in_frames: int = 0,
+    embed_dim: int = 512,
 ) -> int:
-    """Conservative FP32 VRAM estimate for SceneNet DPO training (bytes).
+    """Conservative FP32 VRAM estimate for SceneNet/RepViT DPO/CF-IPO-GRU training (bytes).
 
-    Accounts for:
-      - policy parameters (FP32 = 4 B/param)
-      - gradients + AdamW first/second moments (3 * 4 B per trainable param)
-      - frozen reference model parameters (4 B/param when use_ref_model=True)
-      - input canvas + stem/GRU activation workspace (~16x input float32 bytes)
+    Supports:
+      - Tier A burst (frozen_backbone + use_cached_embeddings): <= 1.5 GB FP32
+      - Co-resident live cap: <= 4.0 GB FP32
+      - Tier B alternating full-unfreeze + grad_checkpoint: <= 6.5 GB FP32
     """
+    del burn_in_frames  # burn-in runs under torch.no_grad() and does not retain autograd graph
     total_params = sum(int(p.numel()) for p in model.parameters())
     if plan_head_only:
         trainable_params = sum(
@@ -212,19 +344,35 @@ def estimate_dpo_vram_bytes(
             for name, p in model.named_parameters()
             if name.startswith("plan_traj_head") or name.startswith("plan_action_head")
         )
+    elif frozen_backbone:
+        trainable_params = sum(
+            int(p.numel())
+            for name, p in model.named_parameters()
+            if not name.startswith("stem.") and p.requires_grad
+        )
     else:
         trainable_params = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
 
     param_bytes = total_params * 4
-    opt_and_grad_bytes = trainable_params * 12  # grad + m + v
+    opt_and_grad_bytes = trainable_params * 12  # grad + m + v (FP32 AdamW)
     ref_bytes = (total_params * 4) if use_ref_model else 0
 
-    canvas_h = int(getattr(model, "canvas_h", 192))
-    canvas_w = int(getattr(model, "canvas_w", 2272))
-    input_bytes = max(1, int(batch_size)) * 3 * canvas_h * canvas_w * 4
-    # Forward + backward intermediate activations (conservative 16x factor; 4x if plan_head_only)
-    act_mult = 4 if plan_head_only else 16
-    act_bytes = input_bytes * act_mult
+    b = max(1, int(batch_size))
+    t_act = max(1, int(active_frames))
+    if use_cached_embeddings:
+        # Compact cached backbone embeddings (B, T_act, D) + GRU/head activations only
+        act_bytes = b * t_act * max(64, int(embed_dim)) * 4 * 16
+    else:
+        canvas_h = int(getattr(model, "canvas_h", 192))
+        canvas_w = int(getattr(model, "canvas_w", 2272))
+        input_bytes = b * 3 * canvas_h * canvas_w * 4
+        if plan_head_only or frozen_backbone:
+            act_mult = 4
+        elif grad_checkpoint:
+            act_mult = 4
+        else:
+            act_mult = 16
+        act_bytes = input_bytes * act_mult * t_act
     return int(param_bytes + opt_and_grad_bytes + ref_bytes + act_bytes)
 
 
@@ -358,6 +506,469 @@ def compute_dpo_plan_loss(
     }
 
 
+def ema_update_reference(ref_model: Any, policy_model: Any, *, decay: float = 0.985) -> None:
+    """Update EMA reference model weights: theta_ref <- decay * theta_ref + (1 - decay) * theta."""
+    import torch
+
+    d = float(decay)
+    if not math.isfinite(d) or d < 0.0 or d > 1.0:
+        raise ValueError(f"ema decay must be finite within [0, 1], got {decay!r}")
+    with torch.no_grad():
+        for p_ref, p_pol in zip(ref_model.parameters(), policy_model.parameters()):
+            p_ref.mul_(d).add_(p_pol.detach(), alpha=1.0 - d)
+
+
+def rollout_gru_burnin_tbptt(
+    model: Any,
+    *,
+    burn_in_strips: Any | None,
+    active_strips: Any,
+    burn_in_dts: Any | None = None,
+    active_dts: Any | None = None,
+    reset_mask: Any | None = None,
+    tbptt_chunk_frames: int = 0,
+    steer_lookahead_s: Any = None,
+    accel_lookahead_s: Any = None,
+) -> tuple[Any, Any, Any]:
+    """Run R2D2-style GRU burn-in (no_grad + detach) followed by active TBPTT chunks.
+
+    - Burn-in strips (B, T_burn, ...) run under torch.no_grad() to warm the GRU hidden state.
+    - Hidden state and ring buffers are detached before the active window (zero gradient leak).
+    - Optional reset_mask (B,) bool zeroes burned-in state for masked batch lanes.
+    - Optional tbptt_chunk_frames > 0 detaches recurrent state between active chunks.
+    """
+    import torch
+
+    act = active_strips if torch.is_tensor(active_strips) else torch.from_numpy(np.ascontiguousarray(active_strips))
+    if act.dim() != 5:
+        raise ValueError(f"active_strips must be 5D (B, T, ...), got {tuple(act.shape)}")
+    bsz, t_act = int(act.shape[0]), int(act.shape[1])
+    if t_act < 1:
+        raise ValueError(f"active_strips must have T >= 1, got {t_act}")
+    device = act.device
+
+    def _detach_state(st: Any) -> Any:
+        from python.train.scene_net import SceneState
+
+        return SceneState(
+            h=st.h.detach().clone(),
+            tokens=st.tokens.detach().clone(),
+            mask=st.mask.detach().clone(),
+        )
+
+    state = model.initial_state(batch=bsz)
+    if hasattr(state, "h") and state.h is not None:
+        state.h = state.h.to(device=device)
+    if hasattr(state, "tokens") and state.tokens is not None:
+        state.tokens = state.tokens.to(device=device)
+    if hasattr(state, "mask") and state.mask is not None:
+        state.mask = state.mask.to(device=device)
+
+    if burn_in_strips is not None:
+        burn = burn_in_strips if torch.is_tensor(burn_in_strips) else torch.from_numpy(np.ascontiguousarray(burn_in_strips))
+        if burn.dim() != 5:
+            raise ValueError(f"burn_in_strips must be 5D (B, T_burn, ...), got {tuple(burn.shape)}")
+        t_burn = int(burn.shape[1])
+        if t_burn > 0:
+            b_dts = burn_in_dts if burn_in_dts is not None else torch.full((bsz, t_burn), 0.1, device=device, dtype=torch.float32)
+            with torch.no_grad():
+                _, state, _ = model.forward_window(
+                    burn,
+                    b_dts,
+                    state,
+                    steer_lookahead_s=steer_lookahead_s,
+                    accel_lookahead_s=accel_lookahead_s,
+                )
+            state = _detach_state(state)
+
+    if reset_mask is not None:
+        rm = torch.as_tensor(reset_mask, device=device, dtype=torch.bool).reshape(bsz)
+        if bool(rm.any()):
+            fresh = model.initial_state(batch=bsz)
+            state.h[:, rm, :] = fresh.h.to(device=device)[:, rm, :]
+            state.tokens[rm] = fresh.tokens.to(device=device)[rm]
+            state.mask[rm] = fresh.mask.to(device=device)[rm]
+
+    a_dts = active_dts if active_dts is not None else torch.full((bsz, t_act), 0.1, device=device, dtype=torch.float32)
+    chunk = t_act if int(tbptt_chunk_frames) <= 0 else int(tbptt_chunk_frames)
+
+    traj_chunks: list[Any] = []
+    act_chunks: list[Any] = []
+    plan_steps = int(getattr(model, "plan_steps", PLAN_STEPS))
+    for start in range(0, t_act, chunk):
+        end = min(t_act, start + chunk)
+        c_len = end - start
+        if start > 0:
+            state = _detach_state(state)
+        pred_c, state, _ = model.forward_window(
+            act[:, start:end],
+            a_dts[:, start:end],
+            state,
+            steer_lookahead_s=steer_lookahead_s,
+            accel_lookahead_s=accel_lookahead_s,
+        )
+        traj_chunks.append(pred_c.plan_traj.reshape(bsz, c_len, plan_steps, PLAN_FEAT))
+        act_chunks.append(pred_c.plan_action.reshape(bsz, c_len, 2))
+
+    pred_traj = torch.cat(traj_chunks, dim=1)
+    pred_action = torch.cat(act_chunks, dim=1)
+    return pred_traj, pred_action, state
+
+
+def compute_cf_ipo_gru_loss(
+    *,
+    pred_traj: Any,
+    pred_action: Any,
+    chosen_traj: Any,
+    chosen_mask: Any,
+    chosen_action: Any,
+    chosen_action_valid: Any,
+    rejected_traj: Any,
+    rejected_mask: Any,
+    rejected_action: Any,
+    rejected_action_valid: Any,
+    is_pair: Any,
+    ref_traj: Any | None = None,
+    ref_action: Any | None = None,
+    causal_weights: Any | None = None,
+    severity_weights: Any | None = None,
+    ipo_weight: float = 0.35,
+    ipo_target_margin: float = 0.5,
+    dpop_weight: float = 0.50,
+    ema_anchor_weight: float = 0.12,
+    jerk_weight: float = 1.0,
+    jerk_vel_coeff: float = 0.08,
+    jerk_acc_coeff: float = 0.06,
+    lead_safety_weight: float = 0.25,
+    plan_weight: float = 0.5,
+    action_weight: float = 1.0,
+    lead_lon: Any | None = None,
+    lead_speed: Any | None = None,
+    lead_lat: Any | None = None,
+    lead_valid: Any | None = None,
+) -> dict[str, Any]:
+    """GVD-CF-IPO-GRU critic-free preference + counterfactual loss.
+
+    Computes:
+      L_total = L_CF + ipo_weight * L_IPO + dpop_weight * L_DPOP
+              + ema_anchor_weight * L_EMA_TR + jerk_weight * L_jerk
+              + lead_safety_weight * L_lead_safety
+
+    Accepts either single-step tensors (B, K, 4) / (B, 2) or sequence tensors
+    (B, T, K, 4) / (B, T, 2). Non-finite values are masked out safely.
+    """
+    import torch
+    import torch.nn.functional as F
+    from python.rl.safety_weighted_loss import lead_car_safety_loss, temporal_action_jerk_loss
+
+    is_seq = pred_traj.ndim == 4
+    if is_seq:
+        bsz, t_len = int(pred_traj.shape[0]), int(pred_traj.shape[1])
+        pt_flat = pred_traj.reshape(bsz * t_len, pred_traj.shape[2], PLAN_FEAT)
+        pa_flat = pred_action.reshape(bsz * t_len, -1)[:, :2]
+        ct_flat = chosen_traj.reshape(bsz * t_len, chosen_traj.shape[2], PLAN_FEAT)
+        cm_flat = chosen_mask.reshape(bsz * t_len, -1)
+        ca_flat = chosen_action.reshape(bsz * t_len, -1)[:, :2]
+        cav_flat = chosen_action_valid.reshape(bsz * t_len, -1)[:, :2]
+        rt_flat = rejected_traj.reshape(bsz * t_len, rejected_traj.shape[2], PLAN_FEAT)
+        rm_flat = rejected_mask.reshape(bsz * t_len, -1)
+        ra_flat = rejected_action.reshape(bsz * t_len, -1)[:, :2]
+        rav_flat = rejected_action_valid.reshape(bsz * t_len, -1)[:, :2]
+        reft_flat = None if ref_traj is None else ref_traj.reshape(bsz * t_len, ref_traj.shape[2], PLAN_FEAT)
+        refa_flat = None if ref_action is None else ref_action.reshape(bsz * t_len, -1)[:, :2]
+    else:
+        bsz, t_len = int(pred_traj.shape[0]), 1
+        pt_flat = pred_traj.reshape(bsz, -1, PLAN_FEAT)
+        pa_flat = pred_action.reshape(bsz, -1)[:, :2]
+        ct_flat = chosen_traj.reshape(bsz, -1, PLAN_FEAT)
+        cm_flat = chosen_mask.reshape(bsz, -1)
+        ca_flat = chosen_action.reshape(bsz, -1)[:, :2]
+        cav_flat = chosen_action_valid.reshape(bsz, -1)[:, :2]
+        rt_flat = rejected_traj.reshape(bsz, -1, PLAN_FEAT)
+        rm_flat = rejected_mask.reshape(bsz, -1)
+        ra_flat = rejected_action.reshape(bsz, -1)[:, :2]
+        rav_flat = rejected_action_valid.reshape(bsz, -1)[:, :2]
+        reft_flat = None if ref_traj is None else ref_traj.reshape(bsz, -1, PLAN_FEAT)
+        refa_flat = None if ref_action is None else ref_action.reshape(bsz, -1)[:, :2]
+
+    device = pt_flat.device
+    dtype = pt_flat.dtype
+
+    def _step_energy(p_t: Any, p_a: Any, g_t: Any, g_m: Any, g_a: Any, g_av: Any) -> Any:
+        # Action + plan_weight * traj Huber energy per (B*T)
+        g_t = g_t.to(device=device, dtype=dtype)
+        g_m = g_m.to(device=device, dtype=dtype)
+        g_a = g_a.to(device=device, dtype=dtype)
+        g_av = g_av.to(device=device, dtype=dtype)
+        steps = min(int(p_t.shape[1]), int(g_t.shape[1]), int(g_m.shape[1]))
+        pt_s, gt_s, gm_s = p_t[:, :steps, :], g_t[:, :steps, :], g_m[:, :steps]
+        fin_t = torch.isfinite(pt_s).all(dim=-1) & torch.isfinite(gt_s).all(dim=-1) & torch.isfinite(gm_s)
+        m_t = torch.where(fin_t & (gm_s > 0.5), torch.ones_like(gm_s), torch.zeros_like(gm_s))
+        pt_safe = torch.where(torch.isfinite(pt_s), pt_s, torch.zeros_like(pt_s))
+        gt_safe = torch.where(torch.isfinite(gt_s), gt_s, torch.zeros_like(gt_s))
+        traj_e = (F.smooth_l1_loss(pt_safe, gt_safe, reduction="none").mean(dim=-1) * m_t).sum(dim=-1) / m_t.sum(dim=-1).clamp(min=1.0)
+
+        fin_a = torch.isfinite(p_a) & torch.isfinite(g_a) & torch.isfinite(g_av) & (g_av > 0.5)
+        pa_safe = torch.where(fin_a, p_a, torch.zeros_like(p_a))
+        ga_safe = torch.where(fin_a, g_a, torch.zeros_like(g_a))
+        va_f = fin_a.to(dtype=dtype)
+        act_e = (F.smooth_l1_loss(pa_safe, ga_safe, reduction="none") * va_f).sum(dim=-1) / va_f.sum(dim=-1).clamp(min=1.0)
+        return float(action_weight) * act_e + float(plan_weight) * traj_e
+
+    e_pi_c_step = _step_energy(pt_flat, pa_flat, ct_flat, cm_flat, ca_flat, cav_flat).reshape(bsz, t_len)
+    e_pi_r_step = _step_energy(pt_flat, pa_flat, rt_flat, rm_flat, ra_flat, rav_flat).reshape(bsz, t_len)
+
+    if causal_weights is not None:
+        cw = torch.as_tensor(causal_weights, device=device, dtype=dtype).reshape(bsz, t_len)
+        cw = torch.where(torch.isfinite(cw) & (cw > 0.0), cw, torch.zeros_like(cw))
+        cw_sum = cw.sum(dim=1, keepdim=True)
+        cw = torch.where(cw_sum > 0.0, cw / cw_sum.clamp(min=1e-8), torch.full_like(cw, 1.0 / float(t_len)))
+    else:
+        cw = torch.full((bsz, t_len), 1.0 / float(t_len), device=device, dtype=dtype)
+
+    e_pi_c = (e_pi_c_step * cw).sum(dim=1)
+    e_pi_r = (e_pi_r_step * cw).sum(dim=1)
+    raw_margin_vec = e_pi_r - e_pi_c
+
+    if reft_flat is not None and refa_flat is not None:
+        with torch.no_grad():
+            e_ref_c_step = _step_energy(reft_flat, refa_flat, ct_flat, cm_flat, ca_flat, cav_flat).reshape(bsz, t_len)
+            e_ref_r_step = _step_energy(reft_flat, refa_flat, rt_flat, rm_flat, ra_flat, rav_flat).reshape(bsz, t_len)
+            e_ref_c = (e_ref_c_step * cw).sum(dim=1)
+            e_ref_r = (e_ref_r_step * cw).sum(dim=1)
+            ref_margin_vec = e_ref_r - e_ref_c
+    else:
+        e_ref_c = e_pi_c.detach()
+        ref_margin_vec = torch.zeros_like(raw_margin_vec)
+
+    dpo_margin_vec = raw_margin_vec - ref_margin_vec
+
+    # Bounded severity-advantage weight: clip(1.0 + 0.35 * (sev_w - 1.0), 1.0, 2.5)
+    if severity_weights is not None:
+        sw = torch.as_tensor(severity_weights, device=device, dtype=dtype).reshape(bsz)
+        sw = torch.where(torch.isfinite(sw), sw, torch.ones_like(sw))
+        w_adv = torch.clamp(1.0 + 0.35 * (sw - 1.0), min=1.0, max=2.5)
+    else:
+        w_adv = torch.ones((bsz,), device=device, dtype=dtype)
+
+    pair_mask = torch.as_tensor(is_pair, device=device, dtype=dtype).reshape(bsz)
+    pair_count = pair_mask.sum()
+    zero = e_pi_c.sum() * 0.0
+
+    # 1. Advantage-weighted counterfactual anchor L_CF
+    cf_loss = (w_adv * e_pi_c).mean()
+
+    # 2. IPO quadratic margin + 3. DPOP positive-likelihood clamp
+    if float(pair_count.item()) > 0.5:
+        per_ipo = w_adv * (dpo_margin_vec - float(ipo_target_margin)).pow(2)
+        ipo_loss = (per_ipo * pair_mask).sum() / pair_count.clamp(min=1.0)
+        per_dpop = w_adv * torch.clamp(e_pi_c - e_ref_c, min=0.0)
+        dpop_loss = (per_dpop * pair_mask).sum() / pair_count.clamp(min=1.0)
+        raw_margin = (raw_margin_vec * pair_mask).sum() / pair_count.clamp(min=1.0)
+        dpo_margin = (dpo_margin_vec * pair_mask).sum() / pair_count.clamp(min=1.0)
+    else:
+        ipo_loss = zero
+        dpop_loss = zero
+        raw_margin = zero
+        dpo_margin = zero
+
+    # 4. EMA reference trust-region anchor L_EMA_TR
+    if reft_flat is not None and refa_flat is not None and float(ema_anchor_weight) > 0.0:
+        fin_pa = torch.isfinite(pa_flat) & torch.isfinite(refa_flat)
+        pa_s = torch.where(fin_pa, pa_flat, torch.zeros_like(pa_flat))
+        ra_s = torch.where(fin_pa, refa_flat.detach(), torch.zeros_like(refa_flat))
+        mse_a = ((pa_s - ra_s).pow(2) * fin_pa.to(dtype)).sum() / fin_pa.to(dtype).sum().clamp(min=1.0)
+
+        fin_pt = torch.isfinite(pt_flat) & torch.isfinite(reft_flat)
+        pt_s = torch.where(fin_pt, pt_flat, torch.zeros_like(pt_flat))
+        rt_s = torch.where(fin_pt, reft_flat.detach(), torch.zeros_like(reft_flat))
+        mse_t = ((pt_s - rt_s).pow(2) * fin_pt.to(dtype)).sum() / fin_pt.to(dtype).sum().clamp(min=1.0)
+        ema_tr_loss = mse_a + float(plan_weight) * mse_t
+    else:
+        ema_tr_loss = zero
+
+    # 5. Inter-step temporal steering-jerk regularizer L_jerk
+    if is_seq and t_len >= 2 and float(jerk_weight) > 0.0:
+        jerk_loss = temporal_action_jerk_loss(
+            pred_action,
+            velocity_weight=float(jerk_vel_coeff),
+            jerk_weight=float(jerk_acc_coeff),
+        )
+    else:
+        jerk_loss = zero
+
+    # 6. Lead-car corridor safety loss L_lead_safety (wired to safety_weighted_loss.py)
+    if lead_lon is not None and float(lead_safety_weight) > 0.0:
+        lead_loss, _ = lead_car_safety_loss(
+            pt_flat,
+            lead_lon,
+            lead_speed=lead_speed,
+            lead_lat=lead_lat,
+            lead_valid=lead_valid,
+            plan_mask=cm_flat,
+        )
+    else:
+        lead_loss = zero
+
+    total_loss = (
+        cf_loss
+        + float(ipo_weight) * ipo_loss
+        + float(dpop_weight) * dpop_loss
+        + float(ema_anchor_weight) * ema_tr_loss
+        + float(jerk_weight) * jerk_loss
+        + float(lead_safety_weight) * lead_loss
+    )
+    return {
+        "loss": total_loss,
+        "dpo_loss": ipo_loss,
+        "sft_loss": cf_loss,
+        "cf_loss": cf_loss,
+        "ipo_loss": ipo_loss,
+        "dpop_loss": dpop_loss,
+        "ema_tr_loss": ema_tr_loss,
+        "jerk_loss": jerk_loss,
+        "lead_safety_loss": lead_loss,
+        "raw_margin": raw_margin,
+        "dpo_margin": dpo_margin,
+    }
+
+
+class StratifiedRLSampler:
+    """39-label stratified prioritized replay sampler wiring PrioritizedReplayBuffer.
+
+    Maintains three source pools (seed 35%, offline_cf 45%, sim_rewind 20%) with
+    inverse-frequency label balancing p_k ~ n_k^(-0.6) and severity weights
+    {good: 0.25, non_ideal: 1.0, bad: 2.0, critical: 4.0}. Gracefully redistributes
+    slots if any source pool is empty (zero empty-bucket crashes).
+    """
+
+    def __init__(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        seed_ratio: float = 0.35,
+        offline_cf_ratio: float = 0.45,
+        sim_rewind_ratio: float = 0.20,
+        label_balance_alpha: float = 0.6,
+        severity_weights: Mapping[str, float] | None = None,
+        seed: int = 42,
+    ) -> None:
+        from python.rl.prioritized_replay import PrioritizedReplayBuffer, ReplayConfig, ReplayItem
+
+        self._ratios = {
+            "seed": _finite_nonneg(seed_ratio, "seed_ratio"),
+            "offline_cf": _finite_nonneg(offline_cf_ratio, "offline_cf_ratio"),
+            "sim_rewind": _finite_nonneg(sim_rewind_ratio, "sim_rewind_ratio"),
+        }
+        if sum(self._ratios.values()) <= 0.0:
+            raise ValueError("source ratios must sum to > 0")
+        sw = dict(DEFAULT_CF_SEVERITY_WEIGHTS)
+        if severity_weights is not None:
+            for k, v in severity_weights.items():
+                sw[str(k)] = _finite_pos(v, f"severity_weights[{k!r}]")
+
+        self._rng = np.random.default_rng(int(seed))
+        self._by_id: dict[str, dict[str, Any]] = {}
+        self._pool_of_id: dict[str, str] = {}
+        self._buffers: dict[str, PrioritizedReplayBuffer] = {}
+
+        grouped: dict[str, list[dict[str, Any]]] = {"seed": [], "offline_cf": [], "sim_rewind": []}
+        for idx, rec in enumerate(items):
+            item_id = str(rec.get("item_id") or f"item_{idx}")
+            src = str(rec.get("source") or "")
+            if src not in grouped:
+                if bool(rec.get("needs_sim_rewind", False)):
+                    src = "sim_rewind"
+                elif not bool(rec.get("is_pair", False)):
+                    src = "seed"
+                else:
+                    src = "offline_cf"
+            rec_ref = dict(rec)
+            rec_ref["item_id"] = item_id
+            rec_ref["source"] = src
+            grouped[src].append(rec_ref)
+            self._by_id[item_id] = rec_ref
+            self._pool_of_id[item_id] = src
+
+        for pool_idx, (pool_name, pool_items) in enumerate(grouped.items()):
+            cap = max(16, len(pool_items) + 4)
+            rcfg = ReplayConfig(
+                capacity=cap,
+                seed_ratio=0.0,
+                alpha=0.5,
+                eps=0.05,
+                severity_weights=sw,
+                label_balance_alpha=float(label_balance_alpha),
+                recency_half_life=4.0,
+                seed=int(seed) + pool_idx * 97 + 1,
+            )
+            buf = PrioritizedReplayBuffer(rcfg)
+            for rec in pool_items:
+                sev = str(rec.get("severity") or ("good" if pool_name == "seed" else "non_ideal"))
+                if sev not in ("good", "non_ideal", "bad", "critical"):
+                    sev = "non_ideal"
+                lbl = str(rec.get("label") or rec.get("reason") or ("clean" if pool_name == "seed" else "unknown"))
+                gap = float(rec.get("margin_gap", 0.5))
+                if not math.isfinite(gap):
+                    gap = 0.5
+                buf.add(
+                    ReplayItem(
+                        item_id=str(rec["item_id"]),
+                        source="seed" if pool_name == "seed" else "rl_failure",
+                        severity=sev,
+                        label=lbl,
+                        margin_gap=gap,
+                    )
+                )
+            self._buffers[pool_name] = buf
+
+    def _allocate_counts(self, batch_size: int) -> dict[str, int]:
+        active = [k for k, buf in self._buffers.items() if len(buf) > 0]
+        if not active:
+            return {"seed": 0, "offline_cf": 0, "sim_rewind": 0}
+        weights = np.array([max(1e-9, self._ratios[k]) for k in active], dtype=np.float64)
+        weights /= float(np.sum(weights))
+        raw = weights * float(batch_size)
+        counts = np.floor(raw).astype(int)
+        rem = int(batch_size) - int(np.sum(counts))
+        if rem > 0:
+            frac = raw - counts
+            order = np.argsort(-frac)
+            for idx in order[:rem]:
+                counts[int(idx)] += 1
+        out = {"seed": 0, "offline_cf": 0, "sim_rewind": 0}
+        for k, c in zip(active, counts.tolist()):
+            out[k] = int(c)
+        return out
+
+    def sample_batch(self, batch_size: int) -> list[dict[str, Any]]:
+        bsz = max(1, int(batch_size))
+        alloc = self._allocate_counts(bsz)
+        out: list[dict[str, Any]] = []
+        for pool_name, k in alloc.items():
+            if k <= 0:
+                continue
+            buf = self._buffers[pool_name]
+            sb = buf.sample(k, replace=(k > len(buf)))
+            for it in sb.items:
+                out.append(self._by_id[it.item_id])
+        self._rng.shuffle(out)
+        return out
+
+    def update_priorities(self, item_ids: Sequence[str], margin_gaps: Sequence[float]) -> None:
+        by_pool: dict[str, tuple[list[str], list[float]]] = {}
+        for iid, gap in zip(item_ids, margin_gaps):
+            pool = self._pool_of_id.get(str(iid))
+            if pool is None:
+                continue
+            g = float(gap) if math.isfinite(float(gap)) else 0.5
+            ids_l, gaps_l = by_pool.setdefault(pool, ([], []))
+            ids_l.append(str(iid))
+            gaps_l.append(g)
+        for pool, (ids_l, gaps_l) in by_pool.items():
+            self._buffers[pool].update_priorities(ids_l, gaps_l)
+
+
 def _extract_side(side: Mapping[str, Any], steps: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Parse one trajectory/action side (compatible with Phase 2 + #381 plan_labels schemas)."""
     raw_traj = side.get("plan_traj")
@@ -473,8 +1084,13 @@ def _normalize_records(
             r_act = np.zeros_like(c_act)
             r_av = np.zeros_like(c_av)
 
+        needs_rw = bool(rec.get("needs_sim_rewind", False))
+        sev = str(rec.get("severity") or ("good" if not is_pair else "non_ideal"))
+        lbl = str(rec.get("label") or rec.get("reason") or ("clean" if not is_pair else "unknown"))
+        src = str(rec.get("source") or ("sim_rewind" if needs_rw else ("seed" if not is_pair else "offline_cf")))
         out.append(
             {
+                "item_id": str(rec.get("event_id") or rec.get("item_id") or f"rec_{len(out)}"),
                 "strip": _strip_tensor_from_record(rec, canvas_h, canvas_w),
                 "dt": float(rec.get("dt", 0.2)),
                 "steer_lookahead_s": float(rec.get("steer_lookahead_s", DEFAULT_STEER_LOOKAHEAD_S)),
@@ -488,6 +1104,11 @@ def _normalize_records(
                 "rejected_action": r_act,
                 "rejected_action_valid": r_av,
                 "is_pair": bool(is_pair),
+                "needs_sim_rewind": needs_rw,
+                "severity": sev,
+                "label": lbl,
+                "source": src,
+                "margin_gap": float(rec.get("margin_gap", 0.5)),
             }
         )
     return out, skipped_rewind
@@ -594,7 +1215,7 @@ def _forward_batch_loss(
             ref_traj = r_pred.plan_traj
             ref_action = r_pred.plan_action
 
-    return compute_dpo_plan_loss(
+    common_kw = dict(
         pred_traj=pred.plan_traj,
         pred_action=pred.plan_action,
         chosen_traj=torch.from_numpy(np.stack([x["chosen_traj"] for x in batch], axis=0)).to(device),
@@ -608,10 +1229,32 @@ def _forward_batch_loss(
         is_pair=torch.tensor([1.0 if x["is_pair"] else 0.0 for x in batch], device=device, dtype=torch.float32),
         ref_traj=ref_traj,
         ref_action=ref_action,
-        beta=cfg.beta,
-        dpo_weight=cfg.dpo_weight,
-        supervised_weight=cfg.supervised_weight,
         action_weight=cfg.action_weight,
+    )
+    if cfg.loss_mode == "softplus":
+        return compute_dpo_plan_loss(
+            **common_kw,
+            beta=cfg.beta,
+            dpo_weight=cfg.dpo_weight,
+            supervised_weight=cfg.supervised_weight,
+        )
+    sev_w = torch.tensor(
+        [float(cfg.severity_weights.get(str(x.get("severity", "non_ideal")), 1.0)) for x in batch],
+        device=device,
+        dtype=torch.float32,
+    )
+    return compute_cf_ipo_gru_loss(
+        **common_kw,
+        severity_weights=sev_w,
+        ipo_weight=cfg.ipo_weight,
+        ipo_target_margin=cfg.ipo_target_margin,
+        dpop_weight=cfg.dpop_weight,
+        ema_anchor_weight=cfg.ema_anchor_weight,
+        jerk_weight=cfg.jerk_weight,
+        jerk_vel_coeff=cfg.jerk_vel_coeff,
+        jerk_acc_coeff=cfg.jerk_acc_coeff,
+        lead_safety_weight=cfg.lead_safety_weight,
+        plan_weight=cfg.plan_weight,
     )
 
 
@@ -654,11 +1297,17 @@ def train_dpo(
 
     import torch
 
+    validate_fp32_precision(model, fp32_only=cfg.fp32_only)
+
     est_vram_bytes = estimate_dpo_vram_bytes(
         model,
         batch_size=cfg.batch_size,
         use_ref_model=cfg.use_ref_model,
         plan_head_only=cfg.plan_head_only,
+        frozen_backbone=cfg.frozen_backbone,
+        use_cached_embeddings=cfg.use_cached_embeddings,
+        grad_checkpoint=cfg.grad_checkpoint,
+        active_frames=1,
     )
     est_vram_mb = est_vram_bytes / (1024.0 * 1024.0)
     if est_vram_bytes > int(cfg.max_vram_gb * (1024.0 ** 3)):
@@ -726,6 +1375,13 @@ def train_dpo(
             p.requires_grad_(is_head)
             if is_head:
                 trainable.append(p)
+    elif cfg.frozen_backbone:
+        trainable = []
+        for name, p in model.named_parameters():
+            is_unfrozen = not name.startswith("stem.")
+            p.requires_grad_(is_unfrozen)
+            if is_unfrozen:
+                trainable.append(p)
     else:
         trainable = [p for p in model.parameters() if p.requires_grad]
 
@@ -738,15 +1394,36 @@ def train_dpo(
     try:
         initial_metrics = _eval_dataset(model, ref_model, items, cfg, device)
 
-        optimizer = torch.optim.AdamW(trainable, lr=cfg.lr, weight_decay=cfg.weight_decay)
+        eff_lr = float(cfg.lr) * (float(cfg.round_lr_decay) ** int(cfg.round_index))
+        optimizer = torch.optim.AdamW(trainable, lr=eff_lr, weight_decay=cfg.weight_decay)
         model.train()
         order = np.arange(len(items))
+        sampler = (
+            StratifiedRLSampler(
+                items,
+                seed_ratio=cfg.seed_ratio,
+                offline_cf_ratio=cfg.offline_cf_ratio,
+                sim_rewind_ratio=cfg.sim_rewind_ratio,
+                label_balance_alpha=cfg.label_balance_alpha,
+                severity_weights=cfg.severity_weights,
+                seed=cfg.seed,
+            )
+            if cfg.use_prioritized_replay
+            else None
+        )
+        steps_per_epoch = max(1, math.ceil(len(items) / cfg.batch_size))
 
         for _epoch in range(cfg.epochs):
-            rng.shuffle(order)
-            for start in range(0, len(items), cfg.batch_size):
-                batch_idx = order[start : start + cfg.batch_size]
-                batch = [items[int(i)] for i in batch_idx]
+            if sampler is None:
+                rng.shuffle(order)
+            for step_i in range(steps_per_epoch):
+                if sampler is not None:
+                    cur_bsz = min(cfg.batch_size, len(items))
+                    batch = sampler.sample_batch(cur_bsz)
+                else:
+                    start = step_i * cfg.batch_size
+                    batch_idx = order[start : start + cfg.batch_size]
+                    batch = [items[int(i)] for i in batch_idx]
                 optimizer.zero_grad(set_to_none=True)
                 out = _forward_batch_loss(model, ref_model, batch, cfg, device)
                 loss = out["loss"]
@@ -756,6 +1433,11 @@ def train_dpo(
                 if cfg.grad_clip_norm > 0.0:
                     torch.nn.utils.clip_grad_norm_(trainable, max_norm=cfg.grad_clip_norm)
                 optimizer.step()
+                if ref_model is not None and cfg.loss_mode == "cf_ipo":
+                    ema_update_reference(ref_model, model, decay=cfg.ema_decay)
+                if sampler is not None:
+                    gap_val = abs(float(out["dpo_margin"].detach().item()) - float(cfg.ipo_target_margin))
+                    sampler.update_priorities([str(x["item_id"]) for x in batch], [gap_val] * len(batch))
                 steps_run += 1
     finally:
         for name, p in model.named_parameters():

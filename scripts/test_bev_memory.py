@@ -6,6 +6,7 @@ CPU-only, numpy-only, deterministic. Real clip015 slice runs only when the clip 
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import math
 import os
@@ -54,12 +55,17 @@ class _Skipped(Exception):
     pass
 
 
+NO_VEL = "__no_vel__"
+
+
 def det(pos, vel=(0.0, 0.0), lwh=(4.5, 1.9, 1.5), yaw=None, cls=0, emb=None, z=0.0):
+    """One detection. vel=NO_VEL marks it as carrying no velocity (pack then omits vel_xy)."""
     pos = np.asarray(pos, dtype=np.float64)
-    vel = np.asarray(vel, dtype=np.float64)
+    no_vel = isinstance(vel, str) and vel == NO_VEL
+    vel = np.zeros(2) if no_vel else np.asarray(vel, dtype=np.float64)
     if yaw is None:
         yaw = math.atan2(vel[1], vel[0]) if np.hypot(*vel) > 1e-9 else 0.0
-    d = {"pos_xy": pos, "vel_xy": vel, "lwh": np.asarray(lwh, dtype=np.float64), "yaw": float(yaw),
+    d = {"pos_xy": pos, "vel_xy": None if no_vel else vel, "lwh": np.asarray(lwh, dtype=np.float64), "yaw": float(yaw),
          "cls": int(cls), "z": float(z)}
     if emb is not None:
         d["emb"] = np.asarray(emb, dtype=np.float64)
@@ -72,12 +78,15 @@ def pack(dets):
                 "yaw_rad": np.zeros(0), "class_id": np.zeros(0, dtype=np.int64)}
     out = {
         "pos_xy": np.stack([d["pos_xy"] for d in dets]),
-        "vel_xy": np.stack([d["vel_xy"] for d in dets]),
+    }
+    if all(d["vel_xy"] is not None for d in dets):
+        out["vel_xy"] = np.stack([d["vel_xy"] for d in dets])
+    out.update({
         "lwh": np.stack([d["lwh"] for d in dets]),
         "yaw_rad": np.array([d["yaw"] for d in dets]),
         "class_id": np.array([d["cls"] for d in dets], dtype=np.int64),
         "pos_z": np.array([d["z"] for d in dets]),
-    }
+    })
     if all("emb" in d for d in dets):
         out["emb"] = np.stack([d["emb"] for d in dets])
     return out
@@ -1562,6 +1571,983 @@ def test_capacity_holds_when_births_exceed_limit_by_many():
     for k in range(2):
         s = m.update(0.1 * k, EGO, pack([det(p) for p in pts]))
         assert m.n_tracks <= 2 and len(s) <= 2, (m.n_tracks, len(s))
+
+# ---------------------------------------------------------------- R2: optional vel_xy is unknown, not 0 m/s
+def _novel_run(n=10, dt=0.1, v=10.0, x0=10.0):
+    m = GvdBevMem()
+    for k in range(n):
+        t = dt * k
+        d = pack([det([x0 + v * t, 0.0], NO_VEL)])
+        assert "vel_xy" not in d
+        s = m.update(t, EGO, d)
+    return m, s
+
+
+def test_missing_vel_xy_keeps_velocity_estimate():
+    _, s = _novel_run()
+    assert s.track_id.tolist() == [1]
+    assert abs(float(s.vel_xy[0, 0]) - 10.0) < 1.0, s.vel_xy  # R1 gave 0.275
+    assert abs(float(s.vel_xy[0, 1])) < 0.5, s.vel_xy
+
+
+def test_missing_vel_xy_hidden_prediction_follows_motion():
+    m, _ = _novel_run()
+    sh = m.update(0.9 + 3.0, EGO, None)
+    assert sh.track_id.tolist() == [1]
+    assert abs(float(sh.age_s[0]) - 3.0) < 1e-6
+    # true position at t=3.9 is 49.0; R1 predicted 17.8
+    assert abs(float(sh.pos_xyz[0, 0]) - 49.0) < 3.0, sh.pos_xyz
+
+
+def test_missing_vel_xy_reappearance_keeps_id_and_velocity():
+    m, _ = _novel_run()
+    m.update(3.9, EGO, None)
+    sr = m.update(4.0, EGO, pack([det([50.0, 0.0], NO_VEL)]))
+    assert sr.track_id.tolist() == [1], sr.track_id  # R1 split into [2, 3]
+    assert sr.visible.tolist() == [True]
+    # Rule-3 snap without a velocity measurement must not blend in 0 m/s
+    assert abs(float(sr.vel_xy[0, 0]) - 10.0) < 1.5, sr.vel_xy
+
+
+def test_missing_vel_xy_snap_does_not_reset_velocity_covariance():
+    m, _ = _novel_run()
+    m.update(3.9, EGO, None)
+    sr = m.update(4.0, EGO, pack([det([50.0, 0.0], NO_VEL)]))
+    assert sr.track_id.tolist() == [1] and m.n_tracks == 1, sr.track_id  # the snapped track is this one
+    # the unknown-velocity birth prior is wide (6^2); a reset to the 0.85^2 snap value would show here
+    assert float(m.P[0, 2, 2]) > 2.0, m.P[0, 2, 2]
+    # with velocity given, the snap resets it to 0.85^2
+    m2 = GvdBevMem()
+    for k in range(10):
+        m2.update(0.1 * k, EGO, pack([det([10.0 + k, 0.0], [10.0, 0.0])]))
+    m2.update(3.9, EGO, None)
+    m2.update(4.0, EGO, pack([det([50.0, 0.0], [10.0, 0.0])]))
+    assert abs(float(m2.P[0, 2, 2]) - 0.85**2) < 1e-12
+
+
+def test_explicit_zero_vel_xy_is_still_a_measurement():
+    m = GvdBevMem()
+    for k in range(10):
+        s = m.update(0.1 * k, EGO, pack([det([10.0 + k, 0.0], [0.0, 0.0])]))
+    assert float(s.vel_xy[0, 0]) < 1.0, s.vel_xy
+
+
+def test_missing_vel_xy_stationary_object_stays_put():
+    m = GvdBevMem()
+    for k in range(10):
+        s = m.update(0.1 * k, EGO, pack([det([25.0, 4.0], NO_VEL)]))
+    assert np.hypot(*s.vel_xy[0]) < 0.5, s.vel_xy
+    sh = m.update(3.9, EGO, None)
+    assert np.hypot(sh.pos_xyz[0, 0] - 25.0, sh.pos_xyz[0, 1] - 4.0) < 1.5, sh.pos_xyz
+
+
+# ---------------------------------------------------------------- R2: float32 overflow rejected atomically
+def test_float32_overflow_inputs_rejected_atomically():
+    m = GvdBevMem()
+    m.update(0.0, EGO, pack([det([20.0, 0.0], [5.0, 0.0])]))
+    before = m.snapshot().to_json()
+    bad = [
+        {"pos_xy": [[1e39, 0.0]]},
+        {"pos_xy": [[1e300, 0.0]]},
+        {"pos_xy": [[0.0, -1e300]]},
+        {"pos_xy": [[20.5, 0.0]], "vel_xy": [[1e200, 0.0]]},
+        {"pos_xy": [[20.5, 0.0]], "vel_xy": [[0.0, -3.5e38]]},
+        {"pos_xy": [[20.5, 0.0]], "pos_z": [1e39]},
+        {"pos_xy": [[20.5, 0.0]], "lwh": [[1e39, 1.9, 1.5]]},
+        {"pos_xy": [[20.5, 0.0]], "yaw_rad": [1e40]},
+    ]
+    for d in bad:
+        expect_error(m.update, 0.1, EGO, d)
+        assert m.snapshot().to_json() == before, d
+        assert m.last_t == 0.0
+    expect_error(m.update, 0.1, [1e39, 0.0, 0.0], None)
+    assert m.snapshot().to_json() == before and m.last_t == 0.0
+    # largest finite float32 and ordinary large values are still accepted
+    # inside float32 range, but the range-based covariance overflows float32: rejected, atomically
+    f32max = float(np.finfo(np.float32).max)
+    for pos in ([[f32max, -f32max]], [[1e21, 0.0]], [[f32max, -f32max], [1e6, 0.0]]):
+        expect_error(m.update, 0.1, EGO, {"pos_xy": pos})
+        assert m.snapshot().to_json() == before, pos
+        assert m.last_t == 0.0 and m.n_tracks == 1
+    s = GvdBevMem().update(0.0, EGO, {"pos_xy": [[1e6, -1e6], [1e6, 0.0]]})
+    assert len(s) == 2 and np.all(np.isfinite(s.pos_xyz))
+    s.to_json()
+    # the next normal update after a rejected overflow stays finite and serialisable
+    s = m.update(0.1, EGO, pack([det([20.5, 0.0], [5.0, 0.0])]))
+    assert np.all(np.isfinite(s.pos_xyz)) and np.all(np.isfinite(s.vel_xy))
+    s.to_json()
+
+
+def test_to_json_raises_bev_memory_error_not_bare_value_error():
+    import dataclasses
+    s = _rich_snapshot()
+    for field, val in (("pos_xyz", float("inf")), ("vel_xy", float("nan")), ("cov_xy", float("-inf"))):
+        arr = getattr(s, field).copy()
+        arr.flat[0] = val
+        bad = dataclasses.replace(s, **{field: arr})
+        try:
+            bad.to_json()
+        except BevMemoryError:
+            pass
+        except ValueError as e:
+            raise AssertionError(f"bare ValueError from to_json: {e}")
+        else:
+            raise AssertionError("to_json accepted non-finite values")
+    assert s.to_json() == BevMemorySnapshotV2.from_json(s.to_json()).to_json()
+
+
+# ---------------------------------------------------------------- R2: bounded per-source grid history
+def test_grid_last_history_bounded_under_churn():
+    m = GvdBevMem()
+    rng = np.random.default_rng(3)
+    peak = 0
+    for k in range(20000):
+        t = 0.05 * k
+        ego = np.array([15.0 * t, 0.0, 0.0])
+        phase = k % 40
+        base = 15.0 * t
+        pts = np.stack([base + 20 + np.arange(8) * 7.0 + phase * 0.3, np.full(8, 3.5)], axis=1)
+        m.update(t, ego, {"pos_xy": pts, "vel_xy": np.tile([12.0, 0.0], (8, 1))})
+        peak = max(peak, len(m.road_grid._last))
+    # live sources = tracks + ego; R1 grew to 2009 entries
+    assert peak <= m.n_tracks + 1 + 1, peak
+    assert len(m.road_grid._last) <= m.n_tracks + 2
+    m2 = GvdBevMem()
+    for k in range(3000):
+        m2.update(0.1 * k, EGO, {"pos_xy": rng.uniform(-50, 50, (20, 2))})
+    assert len(m2.road_grid._last) <= m2.n_tracks + 2, len(m2.road_grid._last)
+
+
+def test_grid_last_history_hard_cap_for_direct_users():
+    g = FastRoadTangentGrid(max_cells=8)
+    for i in range(500):
+        g.add_observation(i, 2.0 * i, 0.0, 0.01 * i)
+        assert len(g._last) <= g._last_cap
+    assert len(g._last) == g._last_cap == 32
+    # most recent sources are the ones kept
+    assert 499 in g._last and 0 not in g._last
+
+
+def test_grid_retain_keeps_live_source_history():
+    g = FastRoadTangentGrid()
+    for k in range(4):
+        g.add_observation(7, 3.0 * k, 0.0, 0.1 * k)
+        g.add_observation(8, 3.0 * k, 10.0, 0.1 * k)
+    g.retain([7, -1])
+    assert set(g._last) == {7}
+    assert g._last[7][4] is True  # tangent history of the live source survived
+
+
+# ---------------------------------------------------------------- R2: birth cap is exact (L627 >= vs >)
+def test_birth_cap_does_not_allocate_id_when_full():
+    m = GvdBevMem(max_tracks=2)
+    for k in range(3):
+        m.update(0.1 * k, EGO, pack([det([0.0, 0.0]), det([100.0, 0.0])]))
+    assert m._next_id == 3
+    s = m.update(0.3, EGO, pack([det([0.0, 0.0]), det([100.0, 0.0]), det([300.0, 0.0])]))
+    assert s.track_id.tolist() == [1, 2]
+    assert m._next_id == 3, m._next_id  # a refused birth must not consume an id
+    ids = []
+    for k in range(3):
+        s = m.update(16.0 + 0.1 * k, EGO, pack([det([300.0, 0.0])]))
+        ids.append(s.track_id.tolist())
+    assert ids[-1] == [3], ids
+
+
+# ---------------------------------------------------------------- R2: mutation hardening (Skeptic's 58 behaviour-changing sites)
+def _cells(g):
+    return {k: [float(v) for v in c] for k, c in g.cells.items()}
+
+
+def test_mut_grid_cell_update_exact_straight_revisit():
+    g = FastRoadTangentGrid()
+    for k in range(6):
+        g.add_observation(1, 3.0 * k, 0.0, 0.1 * k)
+    c = _cells(g)
+    # cell (3,0) was created at x=12 (t=0.4) and revisited at x=15 (t=0.5): a = 0.25 blend
+    np.testing.assert_allclose(c[(3, 0)][:6], [0.75 * 12.0 + 0.25 * 15.0, 0.0, 1.0, 0.0, 0.0, 2.0], atol=1e-12)
+    assert c[(3, 0)][6] == 0.5
+    np.testing.assert_allclose(c[(2, 0)][:6], [9.0, 0.0, 1.0, 0.0, 0.0, 1.0], atol=1e-12)
+
+
+def test_mut_grid_cell_update_exact_curve_blend():
+    g = FastRoadTangentGrid()
+    ang = 0.0
+    x = y = 0.0
+    pts = []
+    for k in range(12):
+        pts.append((x, y))
+        g.add_observation(1, x, y, 0.1 * k)
+        ang += 0.15
+        x += 3 * math.cos(ang)
+        y += 3 * math.sin(ang)
+    c = _cells(g)
+    # revisit of cell (4,5): created by point index 9, revisited by point index 11
+    cell = lambda p: (int(math.floor(p[0] / 4.0)), int(math.floor(p[1] / 4.0)))
+    key = cell(pts[10])
+    assert key == cell(pts[11]) and key != cell(pts[9])
+    p_prev, p_new = pts[10], pts[11]
+
+    def seg_curv(i):
+        # curvature recorded for the segment pts[i-1] -> pts[i]
+        a_ = np.subtract(pts[i - 1], pts[i - 2])
+        b_ = np.subtract(pts[i], pts[i - 1])
+        ta = a_ / np.linalg.norm(a_)
+        tb = b_ / np.linalg.norm(b_)
+        cross = ta[0] * tb[1] - ta[1] * tb[0]
+        dot = max(-1.0, min(1.0, float(ta @ tb)))
+        return max(-0.10, min(0.10, math.atan2(cross, dot) / max(float(np.linalg.norm(b_)), 1.0))), tb
+
+    curv_prev, t_prev = seg_curv(10)
+    curv_new, t_new = seg_curv(11)
+    a = 0.25
+    ex_p = (1 - a) * np.asarray(p_prev) + a * np.asarray(p_new)
+    nt = (1 - a) * t_prev + a * t_new
+    nt = nt / (np.linalg.norm(nt) + 1e-12)
+    ex_c = (1 - a) * curv_prev + a * curv_new
+    got = c[key]
+    assert got[5] == 2.0
+    np.testing.assert_allclose(got[:2], ex_p, atol=1e-12)
+    np.testing.assert_allclose(got[2:4], nt, atol=1e-12)
+    assert abs(got[4] - ex_c) < 1e-12, (got[4], ex_c)
+    assert abs(got[4]) > 0.01 and abs(curv_prev) > 0.01
+
+
+def test_mut_grid_opposite_direction_does_not_blend():
+    g = FastRoadTangentGrid()
+    for k in range(4):
+        g.add_observation(1, 3.0 * k, 0.0, 0.1 * k)
+    before = _cells(g)
+    # a second source drives the opposite way through an existing cell
+    g.add_observation(2, 8.0, 0.5, 1.0)
+    g.add_observation(2, 5.0, 0.5, 1.1)  # heading -x, lands in cell (1, 0)
+    after = _cells(g)
+    key = (1, 0)
+    assert key in before
+    assert after[key][:6] == before[key][:6], (before[key], after[key])
+    assert after[key][6] == 1.1  # timestamp refreshed even when not blended
+
+
+def test_mut_grid_curvature_clamp_and_divisor():
+    # sharp turn: curvature clamps at 0.10
+    g = FastRoadTangentGrid()
+    g.add_observation(1, 0.0, 0.0, 0.0)
+    g.add_observation(1, 5.0, 0.0, 0.1)
+    g.add_observation(1, 5.0, 5.0, 0.2)  # 90 degree turn over 5 m -> 0.31 rad/m -> clamp 0.10
+    key = (int(math.floor(5.0 / 4.0)), int(math.floor(5.0 / 4.0)))
+    assert g.cells[key][5] == 1.0
+    assert abs(g.cells[key][4] - 0.10) < 1e-12, g.cells[key]
+    # step shorter than 1 m is impossible (min step 1.8), so divisor is ds: 30 degree turn over 3 m
+    g2 = FastRoadTangentGrid()
+    g2.add_observation(1, 0.0, 0.0, 0.0)
+    g2.add_observation(1, 3.0, 0.0, 0.1)
+    a = math.radians(12.0)
+    px, py = 3.0 + 3.0 * math.cos(a), 3.0 * math.sin(a)
+    g2.add_observation(1, px, py, 0.2)
+    key2 = (int(math.floor(px / 4.0)), int(math.floor(py / 4.0)))
+    assert abs(g2.cells[key2][4] - a / 3.0) < 1e-12, (g2.cells[key2][4], a / 3.0)
+
+
+def test_mut_grid_history_expiry_boundary():
+    g = FastRoadTangentGrid()
+    for k in range(3):
+        g.add_observation(1, 3.0 * k, 0.0, 0.0)
+    n0 = g.n_cells
+    assert n0 >= 1
+    # exactly 60 s later: kept (strict >)
+    g.add_observation(2, 500.0, 500.0, 60.0)
+    assert (0, 0) in g.cells
+    # just over 60 s: expired at the next sweep (>= 1 s since last sweep)
+    g.add_observation(2, 503.0, 500.0, 61.5)
+    assert (0, 0) not in g.cells, sorted(g.cells)
+
+
+def test_mut_grid_first_observation_has_no_tangent():
+    g = FastRoadTangentGrid()
+    g.add_observation(4, 0.0, 0.0, 0.0)
+    assert g._last[4] == (0.0, 0.0, 0.0, 0.0, False)
+    assert g.n_cells == 0
+
+
+def test_mut_grid_query_neighbourhood_radius_and_direction_penalty():
+    g = FastRoadTangentGrid()
+    for k in range(8):
+        g.add_observation(-1, 3.0 * k, 0.0, 0.1 * k)
+    # cell two away in x (dx = 2) is outside the 3x3 neighbourhood even if within 9 m
+    stored = {k: c[:2] for k, c in g.cells.items()}
+    # query near a stored point
+    key, c = sorted(g.cells.items())[1]
+    ok, tan, curv, lat = g.query(np.array([[c[0], c[1] + 1.0]]), np.array([[1.0, 0.0]]))
+    assert ok[0]
+    # opposite direction: still matched (|dot| > 0.65) but tangent flipped
+    ok2, tan2, _, _ = g.query(np.array([[c[0], c[1] + 1.0]]), np.array([[-1.0, 0.0]]))
+    assert ok2[0] and tan2[0, 0] < -0.99
+    # heading at 60 degrees: |dot| = 0.5 < 0.65 -> no match
+    h = np.array([[0.5, math.sqrt(0.75)]])
+    ok3, _, _, _ = g.query(np.array([[c[0], c[1] + 1.0]]), h)
+    assert not ok3[0]
+    # heading at 45 deg: |dot| = 0.707 > 0.65 -> match
+    h = np.array([[math.sqrt(0.5), math.sqrt(0.5)]])
+    ok4, _, _, _ = g.query(np.array([[c[0], c[1] + 1.0]]), h)
+    assert ok4[0]
+    del stored
+
+
+def test_mut_grid_query_no_cells_returns_heading():
+    g = FastRoadTangentGrid()
+    hd = np.array([[0.0, 1.0], [1.0, 0.0]])
+    ok, tan, curv, lat = g.query(np.array([[0.0, 0.0], [5.0, 5.0]]), hd)
+    assert not ok.any()
+    np.testing.assert_array_equal(tan, hd)
+    assert np.all(curv == 0.0) and np.all(lat == 0.0)
+    # some queries match, some do not: unmatched rows fall back to heading, curvature 0
+    for k in range(6):
+        g.add_observation(-1, 3.0 * k, 0.0, 0.1 * k)
+    hd2 = np.array([[1.0, 0.0], [0.0, 1.0]])
+    ok, tan, curv, lat = g.query(np.array([[7.0, 1.0], [500.0, 500.0]]), hd2)
+    assert ok.tolist() == [True, False], ok
+    np.testing.assert_array_equal(tan[1], hd2[1])
+    assert curv[1] == 0.0 and lat[1] == 0.0
+
+
+def test_mut_grid_direction_penalty_prefers_aligned_cell():
+    # two parallel lanes 3 m apart driven in opposite directions; query on the aligned lane
+    g = FastRoadTangentGrid()
+    for k in range(8):
+        g.add_observation(1, 3.0 * k, 0.0, 0.1 * k)
+    for k in range(8):
+        g.add_observation(2, 21.0 - 3.0 * k, 3.0, 0.1 * k)
+    q = np.array([[10.0, 1.8]])  # closer to the opposite lane at y=3
+    ok, tan, _, _ = g.query(q, np.array([[1.0, 0.0]]))
+    assert ok[0]
+    assert tan[0, 0] > 0.99, tan  # +12 penalty keeps the aligned lane
+
+
+def test_mut_snapshot_json_sorted_keys_and_compact():
+    s = _rich_snapshot()
+    txt = s.to_json()
+    keys = list(json.loads(txt).keys())
+    assert keys == sorted(keys), keys
+    assert txt.startswith('{"age_s":'), txt[:20]
+    assert ", " not in txt and '": ' not in txt
+
+
+def test_mut_snapshot_probability_bounds_inclusive():
+    s = _rich_snapshot()
+    for field in ("p_exist", "confidence"):
+        for v in (0.0, 1.0):
+            d = s.to_dict()
+            d[field] = [v] * len(d[field])
+            out = BevMemorySnapshotV2.from_dict(d)
+            assert np.all(getattr(out, field) == v)
+        for v in (-1e-3, 1.0 + 1e-3):
+            d = s.to_dict()
+            d[field] = [v] * len(d[field])
+            expect_error(BevMemorySnapshotV2.from_dict, d)
+
+
+def test_mut_empty_snapshot_vector_fields_roundtrip():
+    s = GvdBevMem().update(0.0, EGO, None)
+    assert len(s) == 0
+    d = s.to_dict()
+    assert d["pos_xyz"] == [] and d["cov_xy"] == [] and d["mode_probs"] == []
+    s2 = BevMemorySnapshotV2.from_dict(d)
+    assert s2.pos_xyz.shape == (0, 3) and s2.cov_xy.shape == (0, 2, 2) and s2.mode_probs.shape == (0, 2)
+    assert s2.to_json() == s.to_json()
+
+
+def test_mut_constructor_bounds():
+    assert GvdBevMem(max_tracks=1).max_tracks == 1
+    assert GvdBevMem(max_tracks=64).max_tracks == 64
+    expect_error(GvdBevMem, max_tracks=0)
+    expect_error(GvdBevMem, max_tracks=65)
+    assert GvdBevMem(horizon_s=0.005).horizon_s == 0.005
+    expect_error(GvdBevMem, horizon_s=0.0)
+    expect_error(GvdBevMem, horizon_s=-1.0)
+
+
+def test_mut_snapshot_before_update_has_t_zero():
+    s = GvdBevMem().snapshot()
+    assert s.t_s == 0.0 and len(s) == 0
+
+
+def test_mut_empty_pos_with_other_keys_is_empty():
+    m = GvdBevMem()
+    s = m.update(0.0, EGO, {"pos_xy": np.zeros((0, 2))})
+    assert len(s) == 0
+    s = m.update(0.1, EGO, {"pos_xy": np.zeros((0, 2)), "vel_xy": np.zeros((0, 2))})
+    assert len(s) == 0
+
+
+def test_mut_lwh_must_be_strictly_positive_and_defaults_exact():
+    expect_error(GvdBevMem().update, 0.0, EGO, {"pos_xy": [[1.0, 0.0]], "lwh": [[0.0, 1.0, 1.0]]})
+    s = GvdBevMem().update(0.0, EGO, {"pos_xy": [[1.0, 0.0]], "lwh": [[1e-6, 1.0, 1.0]]})
+    assert len(s) == 1
+    s = GvdBevMem().update(0.0, EGO, {"pos_xy": [[1.0, 0.0], [9.0, 0.0]]})
+    np.testing.assert_array_equal(s.size_lwh, np.array([[4.5, 1.9, 1.5]] * 2, dtype=np.float32))
+    # default yaw comes from velocity heading
+    s = GvdBevMem().update(0.0, EGO, {"pos_xy": [[1.0, 0.0]], "vel_xy": [[0.0, -3.0]]})
+    assert abs(float(s.yaw_rad[0]) + math.pi / 2) < 1e-6, s.yaw_rad
+    s = GvdBevMem().update(0.0, EGO, {"pos_xy": [[1.0, 0.0]], "vel_xy": [[-3.0, 3.0]]})
+    assert abs(float(s.yaw_rad[0]) - 3 * math.pi / 4) < 1e-6, s.yaw_rad
+
+
+def test_mut_missing_vel_placeholder_shape():
+    m = GvdBevMem()
+    d = m._parse_dets({"pos_xy": [[1.0, 0.0], [2.0, 3.0], [4.0, 5.0]]})
+    assert d["vel_xy"].shape == (3, 2) and not d["has_vel"]
+    d = m._parse_dets(None)
+    assert d["vel_xy"].shape == (0, 2)
+
+
+def test_mut_lwh_blend_exact_and_birth_values():
+    m = GvdBevMem()
+    m.update(0.0, EGO, pack([det([20.0, 0.0], [0.0, 0.0], lwh=(4.0, 2.0, 1.0))]))
+    np.testing.assert_allclose(m.lwh[0], [4.0, 2.0, 1.0], atol=1e-12)
+    assert m.p_exist[0] == 0.88 and m.has_lat[0] == np.False_ and m.has_emb[0] == np.False_
+    np.testing.assert_allclose(np.diag(m.P[0])[2:], [1.2**2, 1.2**2], rtol=1e-12)
+    m.update(0.1, EGO, pack([det([20.0, 0.0], [0.0, 0.0], lwh=(5.0, 1.0, 2.0))]))
+    np.testing.assert_allclose(m.lwh[0], 0.8 * np.array([4.0, 2.0, 1.0]) + 0.2 * np.array([5.0, 1.0, 2.0]), atol=1e-12)
+    s = m.snapshot()
+    np.testing.assert_allclose(s.size_lwh[0], [4.2, 1.8, 1.2], atol=1e-6)
+
+
+def test_mut_birth_with_embedding_sets_has_emb():
+    e = unit(4)
+    m = GvdBevMem()
+    m.update(0.0, EGO, pack([det([20.0, 0.0], emb=e), det([60.0, 0.0], emb=np.zeros(32))]))
+    order = np.argsort(m.id)
+    flags = m.has_emb[order].tolist()
+    assert flags == [True, False], flags
+    np.testing.assert_allclose(m.emb[order][0], e, atol=1e-12)
+
+
+def test_mut_birth_unknown_velocity_prior():
+    m = GvdBevMem()
+    m.update(0.0, EGO, pack([det([20.0, 0.0], NO_VEL)]))
+    np.testing.assert_allclose(np.diag(m.P[0])[2:], [6.0**2, 6.0**2], rtol=1e-12)
+
+
+def _manual_predict_cv(X, P, dt):
+    F = np.array([[1.0, 0.0, dt, 0.0], [0.0, 1.0, 0.0, dt], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    return F @ X, F @ P @ F.T, F
+
+
+def test_mut_kf_velocity_measurement_noise_exact():
+    # stationary-road-free case: object far from any mapped road tangent -> pure CV prediction.
+    m = GvdBevMem()
+    ego = np.array([0.0, 0.0, 0.0])
+    m.update(0.0, ego, pack([det([300.0, 200.0], [4.0, 3.0])]))
+    m.update(0.1, ego, pack([det([300.4, 200.3], [4.0, 3.0])]))
+    Xp = m.X[0].copy()
+    Pp = m.P[0].copy()
+    lane_before = bool(m.lane_locked[0])
+    z_pos = np.array([300.9, 200.55])
+    z_vel = np.array([4.3, 2.6])
+    m.update(0.2, ego, pack([det(z_pos, z_vel)]))
+    assert not m.lane_locked[0] and not lane_before
+    # CV predict
+    dt = 0.1
+    F = np.array([[1.0, 0.0, dt, 0.0], [0.0, 1.0, 0.0, dt], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+    X1 = F @ Xp
+    P1 = F @ Pp @ F.T
+    spd = float(np.hypot(Xp[2], Xp[3]))
+    h = Xp[2:4] / spd
+    q_lon, q_lat = 1.95**2, 1.35**2
+    hx, hy = h
+    qa = np.array([[q_lon * hx * hx + q_lat * hy * hy, (q_lon - q_lat) * hx * hy],
+                   [(q_lon - q_lat) * hx * hy, q_lon * hy * hy + q_lat * hx * hx]])
+    Q = np.zeros((4, 4))
+    Q[:2, :2] = 0.25 * dt**4 * qa + np.eye(2) * 0.08 * dt
+    Q[:2, 2:] = 0.5 * dt**3 * qa
+    Q[2:, :2] = Q[:2, 2:].T
+    Q[2:, 2:] = dt**2 * qa
+    P1 = P1 + Q
+    P1 = 0.5 * (P1 + P1.T)
+    Rm = np.zeros((4, 4))
+    Rm[:2, :2] = range_aware_R_xy(z_pos[None, :], ego[:2])[0]
+    Rm[2, 2] = Rm[3, 3] = 0.85**2
+    K = P1 @ np.linalg.inv(P1 + Rm)
+    X2 = X1 + K @ (np.concatenate([z_pos, z_vel]) - X1)
+    P2 = (np.eye(4) - K) @ P1
+    P2 = 0.5 * (P2 + P2.T)
+    np.testing.assert_allclose(m.X[0], X2, atol=1e-9)
+    np.testing.assert_allclose(m.P[0], P2, atol=1e-9)
+
+
+def test_mut_snap_velocity_blend_and_covariance_exact():
+    import copy
+    m = GvdBevMem()
+    for k in range(4):
+        m.update(0.1 * k, EGO, pack([det([20.0 + 1.0 * k, 0.0], [10.0, 0.0])]))
+    for k in range(12):
+        m.update(0.4 + 0.1 * k, EGO, pack([]))
+    assert not m.visible[0]
+    ref = copy.deepcopy(m)
+    ref.update(1.6, EGO, pack([]))  # same prediction, no snap
+    v_pred = ref.X[0, 2:4].copy()
+    p_pred = ref.P[0].copy()
+    s = m.update(1.6, EGO, pack([det([36.0, 0.5], [6.0, 1.0])]))
+    assert s.track_id.tolist() == [1] and s.visible.tolist() == [True]
+    np.testing.assert_allclose(m.X[0, :2], [36.0, 0.5], atol=1e-12)
+    np.testing.assert_allclose(m.X[0, 2:4], 0.80 * np.array([6.0, 1.0]) + 0.20 * v_pred, atol=1e-12)
+    np.testing.assert_allclose(np.diag(m.P[0])[2:], [0.85**2, 0.85**2], rtol=1e-12)
+    R = range_aware_R_xy(np.array([[36.0, 0.5]]), EGO[:2])[0]
+    np.testing.assert_allclose(m.P[0][:2, :2], R, rtol=1e-12)
+    assert abs(m.P[0, 0, 2]) < 1e-15 and abs(m.P[0, 1, 3]) < 1e-15
+    del p_pred
+
+
+def test_mut_snap_without_velocity_keeps_predicted_velocity_exact():
+    import copy
+    m, _ = _novel_run()
+    m.update(3.9, EGO, None)
+    ref = copy.deepcopy(m)
+    ref.update(4.0, EGO, None)
+    m.update(4.0, EGO, pack([det([50.0, 0.0], NO_VEL)]))
+    np.testing.assert_allclose(m.X[0, 2:4], ref.X[0, 2:4], atol=1e-12)
+    np.testing.assert_allclose(m.P[0][2:, 2:], ref.P[0][2:, 2:], atol=1e-12)
+
+
+def test_mut_embedding_update_exact():
+    a = unit(5)
+    b = unit(6)
+    m = GvdBevMem()
+    m.update(0.0, EGO, pack([det([20.0, 0.0], emb=a)]))
+    m.update(0.1, EGO, pack([det([20.0, 0.0], emb=b)]))
+    exp = 0.85 * a + 0.15 * b
+    exp = exp / np.linalg.norm(exp)
+    np.testing.assert_allclose(m.emb[0], exp, atol=1e-12)
+    assert abs(float(np.linalg.norm(m.emb[0])) - 1.0) < 1e-12
+
+
+def test_mut_hungarian_tie_break_is_deterministic():
+    from python.perception.bev_memory import linear_sum_assignment
+    cases = [
+        (np.array([[3.0, 3.0], [0.0, 0.0]]), [0, 1]),
+        (np.array([[0.0, 0.0, 0.0], [2.0, 2.0, 2.0], [1.0, 2.0, 3.0]]), [2, 1, 0]),
+        (np.array([[1.0, 1.0, 1.0], [1.0, 1.0, 3.0], [2.0, 3.0, 0.0]]), [0, 1, 2]),
+    ]
+    for C, cols in cases:
+        r, c = linear_sum_assignment(C)
+        assert r.tolist() == list(range(len(cols)))
+        assert c.tolist() == cols, (C.tolist(), c.tolist())
+    # transposed case (more rows than columns)
+    C = np.array([[0.0, 1.0], [0.0, 1.0], [1.0, 0.0]])
+    r, c = linear_sum_assignment(C)
+    got = sorted(zip(r.tolist(), c.tolist()))
+    assert len(got) == 2 and sum(C[i, j] for i, j in got) == 0.0
+    assert got == [(0, 0), (2, 1)], got
+
+
+def _stage2_two_candidates(dv1, dv2, off1, off2):
+    m = GvdBevMem()
+    for k in range(3):
+        m.update(0.1 * k, EGO, pack([det([20.0 + 1.0 * k, 0.0], [10.0, 0.0])]))
+    for k in range(15):
+        m.update(0.3 + 0.1 * k, EGO, pack([]))
+    pred = m.X[0, :2].copy()
+    s = m.update(1.8, EGO, pack([det(pred + off1, dv1), det(pred + off2, dv2)]))
+    i = np.flatnonzero(s.track_id == 1)
+    return len(s), (s.pos_xyz[i[0], :2] - pred) if len(i) else None, bool(s.visible[i[0]]) if len(i) else None
+
+
+def test_mut_heading_cost_uses_normalised_dot_and_product_speed():
+    # case where the heading penalty decides which candidate the hidden track takes
+    n, off, vis = _stage2_two_candidates([-1.2, 7.1], [-6.5, -10.8], [-0.38, -1.21], [-1.64, 0.32])
+    assert n == 2, n
+    np.testing.assert_allclose(off, [-0.38, -1.21], atol=1e-3)
+    assert vis
+    n, off, vis = _stage2_two_candidates([-5.6, 0.9], [-1.4, 10.3], [-1.84, 0.93], [0.46, -1.89])
+    assert n == 2, n
+    np.testing.assert_allclose(off, [0.46, -1.89], atol=1e-3)
+
+
+def test_mut_duplicate_nms_uses_signed_y_difference():
+    a, b = unit(5), unit(6)
+    b = b - a * np.dot(a, b)
+    b /= np.linalg.norm(b)
+
+    def run(yh, xv, yv):
+        m = GvdBevMem()
+        for k in range(3):
+            m.update(0.1 * k, EGO, pack([det([20.0, yh], [0.0, 0.0], emb=a)]))
+        for k in range(1, 11):
+            m.update(0.2 + 0.1 * k, EGO, pack([]))
+        m.update(1.3, EGO, pack([det([xv, yv], [0.0, 0.0], emb=b)]))
+        s = m.update(1.4, EGO, pack([det([xv, yv], [0.0, 0.0], emb=b)]))
+        return s.track_id.tolist()
+
+    # hidden at y=+5.38, visible at y=-2.26: dy ~ 7.6 m -> farther than 5.5 m, both kept
+    assert run(5.38, 19.39, -2.26) == [1, 2]
+    # hidden at y=-5.67, visible at y=+3.04: far apart in y, both kept
+    assert run(-5.67, 20.31, 3.04) == [1, 2]
+    # opposite case: hidden and visible close in y -> hidden duplicate suppressed
+    assert run(-3.56, 22.0, -2.85) == [2]
+
+
+def test_mut_stage2_mahalanobis_offdiagonal_sign():
+    v = [6.0, 6.0]
+
+    def run(off):
+        m = GvdBevMem()
+        for k in range(4):
+            m.update(0.1 * k, EGO, pack([det([20.0 + 0.6 * k, 20.0 + 0.6 * k], v)]))
+        for k in range(1, 16):
+            m.update(0.3 + 0.1 * k, EGO, pack([]))
+        assert m.P[0, 0, 1] > 0.1, m.P[0, :2, :2]  # correlated covariance
+        pred = m.X[0, :2].copy()
+        s = m.update(1.9, EGO, pack([det(pred + off, v)]))
+        return s.track_id.tolist()
+
+    # offsets across the correlation direction are far in Mahalanobis distance: no re-ID
+    assert run([5.71, -5.03]) == [1, 2]
+    assert run([-3.34, 5.55]) == [1, 2]
+    # offset along the correlation direction is close: re-ID
+    assert run([1.29, -1.48]) == [1]
+
+
+# ---------------------------------------------------------------- R2: exact checks for remaining survivors
+def _exact_grid(entries):
+    g = FastRoadTangentGrid()
+    for seq, (key, x, y, tx, ty) in enumerate(entries):
+        g.cells[key] = [float(x), float(y), float(tx), float(ty), 0.0, 1.0, 0.0, float(seq)]
+    g._dirty = True
+    return g
+
+
+def test_exact_grid_orthogonal_and_near_orthogonal_blend():
+    for dx_end in (0.0, 0.012):
+        g = _exact_grid([((1, 0), 5.0 + dx_end, 1.0, 1.0, 0.0)])
+        g.add_observation(9, 5.0, -2.0, 0.0)
+        g.add_observation(9, 5.0 + dx_end, 1.0, 0.1)
+        c = g.cells[(1, 0)]
+        assert c[5] == 2.0, (dx_end, c)  # dot >= 0 blends, even for a nearly orthogonal heading
+        assert c[3] > 0.2, c
+
+
+def test_exact_grid_normalisation_uses_positive_epsilon():
+    g = _exact_grid([((1, 0), 5.0, 1.0, 1.0, 0.0)])
+    g.add_observation(9, 2.6, -0.8, 0.0)
+    g.add_observation(9, 5.0, 1.0, 0.1)
+    dx, dy = 5.0 - 2.6, 1.0 - (-0.8)
+    ds = math.hypot(dx, dy)
+    ntx = 0.75 * 1.0 + 0.25 * (dx / ds)
+    nty = 0.75 * 0.0 + 0.25 * (dy / ds)
+    nrm = math.hypot(ntx, nty) + 1e-12
+    c = g.cells[(1, 0)]
+    assert c[2] == ntx / nrm and c[3] == nty / nrm, (c, ntx / nrm, nty / nrm)
+
+
+def test_exact_grid_jump_resets_tangent_state():
+    g = FastRoadTangentGrid()
+    g.add_observation(3, 0.0, 0.0, 0.0)
+    g.add_observation(3, 3.0, 0.0, 0.1)
+    g.add_observation(3, 100.0, 20.0, 0.2)
+    assert g._last[3] == (100.0, 20.0, 0.0, 0.0, False), g._last[3]
+    assert g.n_cells == 1
+    g.add_observation(3, 100.0, 23.0, 0.3)
+    assert g.cells[(25, 5)][4] == 0.0  # first segment after a jump has no previous tangent
+
+
+def test_exact_grid_negative_curvature_clamp():
+    g = FastRoadTangentGrid()
+    g.add_observation(1, 0.0, 0.0, 0.0)
+    g.add_observation(1, 5.0, 0.0, 0.1)
+    g.add_observation(1, 5.0, -5.0, 0.2)
+    assert abs(g.cells[(1, -2)][4] - (-0.10)) < 1e-12, g.cells
+
+
+def test_exact_grid_recent_cell_survives_at_large_clock():
+    g = FastRoadTangentGrid()
+    g.add_observation(1, 0.0, 0.0, 40.0)
+    g.add_observation(1, 3.0, 0.0, 40.0)
+    g.add_observation(2, 500.0, 500.0, 42.0)
+    assert (0, 0) in g.cells, sorted(g.cells)  # age 2 s, not expired
+    g.add_observation(2, 500.0, 500.0, 101.0)
+    assert (0, 0) not in g.cells
+
+
+def test_exact_grid_query_is_strictly_three_by_three():
+    for dx in (-2, -1, 0, 1, 2):
+        for dy in (-2, -1, 0, 1, 2):
+            g = _exact_grid([((dx, dy), 4.0 * dx + 2.0, 4.0 * dy + 2.0, 1.0, 0.0)])
+            ok, tan, _, _ = g.query(np.array([[2.0, 2.0]]), np.array([[1.0, 0.0]]), max_dist=30.0)
+            expected = abs(dx) <= 1 and abs(dy) <= 1
+            assert bool(ok[0]) == expected, (dx, dy, ok)
+
+
+def test_exact_grid_query_y_distance_and_inclusive_radius():
+    g = _exact_grid([((0, 0), 2.0, 2.0, 1.0, 0.0)])
+    h = np.array([[1.0, 0.0]])
+    ok, _, _, _ = g.query(np.array([[2.0, 5.0]]), h, max_dist=3.0)
+    assert ok.tolist() == [True]  # exactly 3 m is inside
+    ok, _, _, _ = g.query(np.array([[2.0, 5.0]]), h, max_dist=2.9)
+    assert ok.tolist() == [False]
+    ok, _, _, _ = g.query(np.array([[2.0, -1.0]]), h, max_dist=2.9)
+    assert ok.tolist() == [False]
+
+
+def test_exact_grid_query_many_points_keeps_matched_tangents():
+    g = _exact_grid([((0, 0), 2.0, 2.0, 0.6, 0.8)])
+    g.cells[(0, 0)][4] = 0.05
+    pos = np.tile(np.array([[2.0, 3.0]]), (10, 1))
+    hd = np.tile(np.array([[0.0, 1.0]]), (10, 1))
+    ok, tan, curv, lat = g.query(pos, hd)
+    assert ok.all()
+    np.testing.assert_allclose(tan, np.tile([[0.6, 0.8]], (10, 1)), atol=1e-12)
+    np.testing.assert_allclose(curv, np.full(10, 0.05), atol=1e-12)
+
+
+def test_exact_grid_aligned_cell_beats_farther_opposite_cell():
+    g = _exact_grid([
+        ((1, 2), 5.0, 8.0, 1.0, 0.0),    # aligned, d^2 = 9
+        ((1, 0), 5.0, 1.0, -1.0, 0.0),   # opposite, d^2 = 16
+    ])
+    g.cells[(1, 2)][4] = 0.03
+    g.cells[(1, 0)][4] = 0.07
+    ok, tan, curv, _ = g.query(np.array([[5.0, 5.0]]), np.array([[1.0, 0.0]]))
+    assert ok.tolist() == [True]
+    assert abs(curv[0] - 0.03) < 1e-12, (tan, curv)
+
+
+def _exact_track(vel=(3.0, 4.0), pos=(20.0, 20.0)):
+    m = GvdBevMem()
+    for k in range(2):
+        m.update(0.1 * k, EGO, pack([det(pos, vel)]))
+    assert m.n_tracks == 1
+    m.X[0] = [pos[0], pos[1], vel[0], vel[1]]
+    m.road_grid = FastRoadTangentGrid()
+    return m
+
+
+def test_exact_prediction_covariance_caps_in_heading_frame():
+    for lane in (False, True):
+        m = _exact_track(vel=(3.0, 4.0))
+        if lane:
+            m.road_grid = _exact_grid([((5, 5), 20.0, 20.0, 0.6, 0.8)])
+        m.P[0] = np.zeros((4, 4))
+        m.P[0, 0, 0] = m.P[0, 1, 1] = 10000.0
+        m._predict(0.1)
+        assert bool(m.lane_locked[0]) == lane
+        lon = np.array([0.6, 0.8])
+        lat = np.array([-0.8, 0.6])
+        P = m.P[0, :2, :2]
+        np.testing.assert_allclose(lon @ P @ lon, 42.0**2, atol=1e-8)
+        np.testing.assert_allclose(lat @ P @ lat, (6.5 if lane else 18.0)**2, atol=1e-8)
+        np.testing.assert_allclose(lon @ P @ lat, 0.0, atol=1e-8)
+        if lane:
+            np.testing.assert_allclose(m.yaw[0], math.atan2(4.0, 3.0), atol=1e-12)
+
+
+def _exact_association_track():
+    m = _exact_track(vel=(3.0, 4.0), pos=(0.0, 0.0))
+    m.P[0] = np.eye(4)
+    m.P[0, :2, :2] = [[4.0, 1.2], [1.2, 2.0]]
+    return m
+
+
+def test_exact_stage1_and_stage2_mahalanobis_inverse():
+    m = _exact_association_track()
+    offs = np.array([[0.7, 1.9], [-1.1, 1.3], [1.5, -0.8], [0.0, 1.0]])
+    for off in offs:
+        pos = m.X[0, :2] + off
+        ego = pos.copy()  # ego at the detection: axis-aligned measurement noise
+        d = m._parse_dets(pack([det(pos, [3.0, 4.0])]))
+        R = range_aware_R_xy(d["pos_xy"], ego)[0]
+        S1 = m.P[0, :2, :2] + R
+        S2 = S1 + 1.5 * np.eye(2)
+        e1 = float(off @ np.linalg.solve(S1, off))
+        e2 = float(off @ np.linalg.solve(S2, off))
+        d2, eu2, _ = m._pair_terms(d, ego)
+        np.testing.assert_allclose(d2, [[e1]], atol=1e-10)
+        np.testing.assert_allclose(eu2, [[float(off @ off)]], atol=1e-10)
+        cost, valid = m._cost_matrix(d, ego)
+        np.testing.assert_allclose(cost, [[0.45 * e2]], atol=1e-10)
+        assert valid.tolist() == [[True]]
+
+
+def test_exact_stage2_cost_heading_appearance_and_size():
+    m = _exact_association_track()
+    a = np.zeros(32); a[0] = 1.0
+    b = np.zeros(32); b[1] = 1.0
+    off = np.array([0.4, -0.6])
+    pos = m.X[0, :2] + off
+    cases = [
+        (a, None, 0.0),
+        (a, a, 0.0),
+        (None, a, 0.0),
+        (a, 0.8 * a + 0.6 * b, 0.2),
+    ]
+    for track_emb, det_emb, app in cases:
+        m.emb[0] = 0.0 if track_emb is None else track_emb
+        m.has_emb[0] = track_emb is not None
+        for vel in ([3.0, 4.0], [10.0, 2.0], [-2.0, 9.0]):
+            lwh = (5.4, 1.9, 1.5)
+            # the zero embedding means "no appearance" for this detection
+            raw = det(pos, vel, lwh=lwh, emb=np.zeros(32) if det_emb is None else det_emb)
+            d = m._parse_dets(pack([raw]))
+            expected_app = app
+            got, valid = m._cost_matrix(d, pos)
+            S2 = m.P[0, :2, :2] + range_aware_R_xy(d["pos_xy"], pos)[0] + 1.5 * np.eye(2)
+            e2 = float(off @ np.linalg.solve(S2, off))
+            vt = np.array([3.0, 4.0]); vd = np.array(vel)
+            hdot = float(vt @ vd) / (np.linalg.norm(vt) * np.linalg.norm(vd))
+            size_err = abs(math.log((5.4 + 1e-3) / (4.5 + 1e-3))) / 3.0
+            exp = 0.45 * e2 + 7.5 * expected_app + 2.5 * size_err + 1.8 * (1.0 - hdot)
+            np.testing.assert_allclose(got, [[exp]], atol=1e-10)
+            assert valid.tolist() == [[True]], (vel, hdot)
+            # same detection without any embedding channel
+            raw2 = det(pos, vel, lwh=lwh)
+            got2, _ = m._cost_matrix(m._parse_dets(pack([raw2])), pos)
+            np.testing.assert_allclose(got2, [[exp - 7.5 * expected_app]], atol=1e-10)
+
+
+def test_exact_empty_detection_shortcut_boundaries():
+    m = GvdBevMem()
+    p = m._parse_dets({"pos_xy": []})
+    assert p["pos_xy"].shape == (0, 2) and p["has_vel"] is True
+    # a single scalar is not an empty detection list
+    expect_error(m._parse_dets, {"pos_xy": [1.0]})
+    # with additional keys, those keys are still validated
+    expect_error(m._parse_dets, {"pos_xy": np.zeros((0, 2)), "vel_xy": [[1.0, 2.0]]})
+    p2 = m._parse_dets({"pos_xy": np.zeros((0, 2)), "vel_xy": np.zeros((0, 2)), "lwh": np.zeros((0, 3))})
+    assert p2["has_vel"] is True and p2["pos_xy"].shape == (0, 2)
+
+
+def test_exact_single_track_snapshot_vector_fields_roundtrip():
+    m = GvdBevMem()
+    s = m.update(1.0, EGO, pack([det([20.0, 3.0], [5.0, 1.0])]))
+    s2 = BevMemorySnapshotV2.from_dict(s.to_dict())
+    np.testing.assert_array_equal(s2.pos_xyz, s.pos_xyz)
+    np.testing.assert_array_equal(s2.cov_xy, s.cov_xy)
+    assert s2.to_json() == s.to_json()
+    e = GvdBevMem().update(0.0, EGO, None)
+    assert BevMemorySnapshotV2.from_dict(e.to_dict()).to_json() == e.to_json()
+
+
+def test_exact_z_float32_and_snapshot_guard_boundaries():
+    import dataclasses
+    from python.perception import bev_memory as bm
+    f32max = float(np.finfo(np.float32).max)
+    a = bm._float_array([[f32max, -f32max]], (2,), "pos_xy")
+    assert a.tolist() == [[f32max, -f32max]]  # inclusive boundary
+    expect_error(bm._float_array, [[float(np.nextafter(f32max, np.inf)), 0.0]], (2,), "pos_xy")
+    s = GvdBevMem().update(0.0, EGO, None)
+    assert bm._nonfinite_snapshot_field(s) is None
+    for field in ("t_s", "horizon_s"):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            altered = dataclasses.replace(s, **{field: bad})
+            assert bm._nonfinite_snapshot_field(altered) == "t_s", (field, bad)
+
+
+
+def test_exact_z_rollback_invalidates_rebuilt_road_grid_cache():
+    import dataclasses
+    m = GvdBevMem()
+    for k in range(3):
+        m.update(0.1 * k, np.array([3.0 * k, 1.0, 0.0]), None)
+    q = np.array([[9.0, 1.0]])
+    h = np.array([[1.0, 0.0]])
+    assert not m.road_grid.query(q, h, max_dist=1.0)[0][0]
+    before = _cells(m.road_grid)
+    build = m._build_snapshot
+
+    def bad_snapshot(t):
+        assert m.road_grid.query(q, h, max_dist=1.0)[0][0]  # rebuild cache from the soon-to-be rejected state
+        return dataclasses.replace(build(t), t_s=float("nan"))
+
+    m._build_snapshot = bad_snapshot
+    expect_error(m.update, 0.3, np.array([9.0, 1.0, 0.0]), None)
+    del m._build_snapshot
+    assert _cells(m.road_grid) == before
+    assert m.last_t == 0.1 * 2
+    assert not m.road_grid.query(q, h, max_dist=1.0)[0][0]
+
+
+def test_exact_z_position_only_kalman_update_state_and_covariance():
+    m = GvdBevMem()
+    for k in range(3):
+        m.update(0.1 * k, EGO, pack([det([300.0 + 0.4 * k, 200.0 + 0.3 * k], NO_VEL)]))
+    captured = {}
+    predict = m._predict
+
+    def capture(dt):
+        predict(dt)
+        captured["X"] = m.X[0].copy()
+        captured["P"] = m.P[0].copy()
+
+    m._predict = capture
+    z = np.array([301.4, 201.1])
+    s = m.update(0.3, EGO, pack([det(z, NO_VEL)]))
+    assert s.track_id.tolist() == [1]
+    X1, P1 = captured["X"], captured["P"]
+    H = np.zeros((2, 4)); H[0, 0] = H[1, 1] = 1.0
+    R = range_aware_R_xy(z[None, :], EGO[:2])[0]
+    K = P1 @ H.T @ np.linalg.solve(H @ P1 @ H.T + R, np.eye(2))
+    X2 = X1 + K @ (z - H @ X1)
+    P2 = (np.eye(4) - K @ H) @ P1
+    P2 = 0.5 * (P2 + P2.T)
+    np.testing.assert_allclose(m.X[0], X2, atol=1e-9)
+    np.testing.assert_allclose(m.P[0], P2, atol=1e-9)
+
+
+def test_exact_z_grid_expiry_uses_time_not_sequence():
+    g = FastRoadTangentGrid()
+    g.add_observation(1, 0.0, 0.0, 100.0)
+    g.add_observation(1, 3.0, 0.0, 100.0)
+    assert (0, 0) in g.cells
+    g.add_observation(2, 500.0, 500.0, 120.0)
+    assert (0, 0) in g.cells  # 20 s old, although its sequence number is small
+    g.add_observation(2, 500.0, 500.0, 162.0)
+    assert (0, 0) not in g.cells
+
+
+def test_exact_z_grid_blend_direction_uses_y_tangent_not_curvature():
+    g = _exact_grid([((1, 0), 5.0, 1.0, 0.0, 1.0)])
+    g.cells[(1, 0)][4] = -0.1
+    g.add_observation(9, 5.0, -2.0, 0.0)
+    g.add_observation(9, 5.0, 1.0, 0.1)
+    c = g.cells[(1, 0)]
+    assert c[5] == 2.0, c
+    np.testing.assert_allclose(c[2:4], [0.0, 1.0], atol=1e-11)
+
+
+def test_exact_z_grid_query_x_distance_and_strict_direction_threshold():
+    g = _exact_grid([((0, 0), 2.0, 2.0, 1.0, 0.0)])
+    ok, _, _, _ = g.query(np.array([[6.0, 2.0], [-2.0, 2.0]]), np.array([[1.0, 0.0], [1.0, 0.0]]), max_dist=4.0)
+    assert ok.tolist() == [True, True]
+    ok, _, _, _ = g.query(np.array([[6.0, 2.0], [-2.0, 2.0]]), np.array([[1.0, 0.0], [1.0, 0.0]]), max_dist=3.9)
+    assert ok.tolist() == [False, False]
+    # |dot| must be strictly greater than 0.65
+    hd = np.array([[0.65, math.sqrt(1.0 - 0.65**2)], [-0.65, math.sqrt(1.0 - 0.65**2)], [0.650001, math.sqrt(1.0 - 0.650001**2)]])
+    ok, _, _, _ = g.query(np.tile([[2.0, 2.0]], (3, 1)), hd)
+    assert ok.tolist() == [False, False, True], ok
+
+
+def test_exact_z_grid_aligned_cell_has_zero_direction_penalty():
+    g = _exact_grid([
+        ((1, 1), 6.0, 6.0, -1.0, 0.0),                    # opposite: score 0 + 12
+        ((2, 1), 6.0 + math.sqrt(11.995), 6.0, 1.0, 0.0), # aligned: score 11.995
+    ])
+    g.cells[(1, 1)][4] = 0.07
+    g.cells[(2, 1)][4] = 0.03
+    ok, _, curv, _ = g.query(np.array([[6.0, 6.0]]), np.array([[1.0, 0.0]]))
+    assert ok.tolist() == [True]
+    assert abs(curv[0] - 0.03) < 1e-12, curv
+
+
+def test_exact_z_grid_opposite_direction_penalty_is_twelve():
+    g = _exact_grid([
+        ((1, 1), 6.0, 6.0, -1.0, 0.0),                  # opposite: score 12
+        ((2, 1), 6.0 + math.sqrt(12.5), 6.0, 1.0, 0.0), # aligned: score 12.5
+    ])
+    g.cells[(1, 1)][4] = 0.07
+    g.cells[(2, 1)][4] = 0.03
+    ok, _, curv, _ = g.query(np.array([[6.0, 6.0]]), np.array([[1.0, 0.0]]))
+    assert ok.tolist() == [True]
+    assert abs(curv[0] - (-0.07)) < 1e-12, curv
+
 
 def _main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

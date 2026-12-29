@@ -34,6 +34,8 @@ VIS_VISIBLE = 0
 VIS_HIDDEN = 1
 VIS_TENTATIVE = 2
 
+_F32_MAX = float(np.finfo(np.float32).max)
+
 _V1_FIELDS = ("t_s", "horizon_s", "track_id", "pos_xyz", "vel_xy", "size_lwh", "yaw_rad", "class_id",
               "age_s", "visible", "confidence")
 _V2_ARRAYS = {
@@ -95,6 +97,8 @@ def _float_array(v: Any, shape_tail: tuple[int, ...], name: str, m: int | None =
         raise BevMemoryError(f"{name} length {arr.shape[0]} != detection count {m}")
     if not np.all(np.isfinite(arr)):
         raise BevMemoryError(f"{name} must be finite")
+    if arr.size and float(np.max(np.abs(arr))) > _F32_MAX:
+        raise BevMemoryError(f"{name} out of float32 range")
     return arr
 
 
@@ -231,7 +235,10 @@ class FastRoadTangentGrid:
         self.history_s = float(history_s)
         # key -> [px, py, tx, ty, curv, count, t_last, seq]
         self.cells: dict[tuple[int, int], list[float]] = {}
+        # src id -> last (px, py, tx, ty, has_t). LRU-ordered; entries of dead tracks are dropped by
+        # retain() after each update, and the size cap bounds direct users of the grid.
         self._last: dict[int, tuple[float, float, float, float, bool]] = {}
+        self._last_cap = 4 * int(max_cells)
         self._seq = 0
         self._dirty = True
         self._keys = np.zeros(0, dtype=np.uint64)
@@ -263,15 +270,16 @@ class FastRoadTangentGrid:
         self._prune(t)
         prev = self._last.get(src_id)
         if prev is None:
-            self._last[src_id] = (px, py, 0.0, 0.0, False)
+            self._touch_last(src_id, (px, py, 0.0, 0.0, False))
             return
         x0, y0, tx0, ty0, has_t = prev
         dx, dy = px - x0, py - y0
         ds = math.hypot(dx, dy)
         if ds < 1.8:
+            self._touch_last(src_id, prev)
             return
         if ds > 60.0:
-            self._last[src_id] = (px, py, 0.0, 0.0, False)
+            self._touch_last(src_id, (px, py, 0.0, 0.0, False))
             return
         tx, ty = dx / ds, dy / ds
         curv = 0.0
@@ -279,7 +287,7 @@ class FastRoadTangentGrid:
             cross = tx0 * ty - ty0 * tx
             dot = max(-1.0, min(1.0, tx0 * tx + ty0 * ty))
             curv = max(-0.10, min(0.10, math.atan2(cross, dot) / max(ds, 1.0)))
-        self._last[src_id] = (px, py, tx, ty, True)
+        self._touch_last(src_id, (px, py, tx, ty, True))
         key = (int(math.floor(px / self.cell_m)), int(math.floor(py / self.cell_m)))
         c = self.cells.get(key)
         self._seq += 1
@@ -302,6 +310,18 @@ class FastRoadTangentGrid:
                 c[4] = (1 - a) * c[4] + a * curv
                 c[5] += 1.0
         self._dirty = True
+
+    def _touch_last(self, src_id: int, val: tuple[float, float, float, float, bool]) -> None:
+        self._last.pop(src_id, None)
+        self._last[src_id] = val  # dicts keep insertion order, so the first key is the least recent
+        while len(self._last) > self._last_cap:
+            del self._last[next(iter(self._last))]
+
+    def retain(self, live_ids: Any) -> None:
+        """Drop per-source history for sources that no longer exist (dead tracks)."""
+        live = {int(i) for i in live_ids}
+        for k in [k for k in self._last if k not in live]:
+            del self._last[k]
 
     def _rebuild(self) -> None:
         n = len(self.cells)
@@ -406,7 +426,10 @@ class BevMemorySnapshotV2:
         return {k: d[k] for k in _V1_FIELDS}
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), allow_nan=False, sort_keys=True, separators=(",", ":"))
+        try:
+            return json.dumps(self.to_dict(), allow_nan=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise BevMemoryError(f"snapshot is not strict JSON: {exc}") from exc
 
     @classmethod
     def from_json(cls, text: str) -> "BevMemorySnapshotV2":
@@ -479,6 +502,15 @@ class BevMemorySnapshotV2:
         if m and not np.allclose(cov[:, 0, 1], cov[:, 1, 0], atol=1e-5):
             raise BevMemoryError("cov_xy must be symmetric")
         return cls(t_s=t_s, horizon_s=horizon, schema_version=SNAPSHOT_V2_VERSION, **arrays)
+
+
+def _nonfinite_snapshot_field(s: BevMemorySnapshotV2) -> str | None:
+    for name in ("pos_xyz", "vel_xy", "size_lwh", "yaw_rad", "age_s", "cov_xy", "p_exist", "mode_probs"):
+        if not np.all(np.isfinite(getattr(s, name))):
+            return name
+    if not (math.isfinite(s.t_s) and math.isfinite(s.horizon_s)):
+        return "t_s"
+    return None
 
 
 def _copy_snapshot(s: BevMemorySnapshotV2) -> BevMemorySnapshotV2:
@@ -561,13 +593,16 @@ class GvdBevMem:
         if len(dets) == 0 or ("pos_xy" in dets and np.asarray(dets["pos_xy"]).size == 0 and len(dets) <= 1):
             return {"pos_xy": np.zeros((0, 2)), "vel_xy": np.zeros((0, 2)), "lwh": np.zeros((0, 3)),
                     "yaw_rad": np.zeros(0), "class_id": np.zeros(0, dtype=np.int64), "pos_z": np.zeros(0),
-                    "emb": None}
+                    "emb": None, "has_vel": True}
         if "pos_xy" not in dets:
             raise BevMemoryError("detections missing pos_xy")
         pos = _float_array(dets["pos_xy"], (2,), "pos_xy")
         m = pos.shape[0]
         out: dict[str, Any] = {"pos_xy": pos}
-        out["vel_xy"] = _float_array(dets["vel_xy"], (2,), "vel_xy", m) if "vel_xy" in dets else np.zeros((m, 2))
+        # A missing vel_xy is "unknown", not a measured 0 m/s: zeros are only a placeholder for
+        # heading/cost code, and has_vel=False makes the update position-only.
+        out["has_vel"] = "vel_xy" in dets
+        out["vel_xy"] = _float_array(dets["vel_xy"], (2,), "vel_xy", m) if out["has_vel"] else np.zeros((m, 2))
         if "lwh" in dets or "size_lwh" in dets:
             lwh = _float_array(dets["lwh"] if "lwh" in dets else dets["size_lwh"], (3,), "lwh", m)
             if np.any(lwh <= 0.0):
@@ -598,6 +633,8 @@ class GvdBevMem:
         if self._last_t is not None and t < self._last_t:
             raise BevMemoryError(f"non-monotonic sim_t: {t} < previous {self._last_t}")
         dt = 0.0 if self._last_t is None else t - self._last_t
+        backup = self._state_copy()
+        prev_t = self._last_t
         self._last_t = t
 
         self.road_grid.add_observation(-1, float(ego_xy[0]), float(ego_xy[1]), t)
@@ -630,8 +667,42 @@ class GvdBevMem:
 
         self._manage_unmatched(t, dt)
         self._enforce_capacity()
-        self._snap = self._build_snapshot(t)
+        self.road_grid.retain([-1, *self.id.tolist()])
+        with np.errstate(over="ignore"):
+            snap = self._build_snapshot(t)
+        bad = _nonfinite_snapshot_field(snap)
+        if bad is not None:
+            # e.g. a position ~1e21 m is inside float32 range but its range-based covariance is not.
+            # Reject atomically instead of leaving a poisoned state behind.
+            self._state_restore(backup)
+            self._last_t = prev_t
+            raise BevMemoryError(f"update produced a non-finite {bad} (input out of representable range)")
+        self._snap = snap
         return _copy_snapshot(self._snap)
+
+    def _state_copy(self) -> dict[str, Any]:
+        g = self.road_grid
+        return {
+            "fields": {name: getattr(self, name).copy() for name in self._FIELDS},
+            "n": self._n, "next_id": self._next_id, "snap": self._snap, "map": self._map.copy(),
+            "cells": {k: list(c) for k, c in g.cells.items()}, "last": dict(g._last),
+            "seq": g._seq, "prune_t": g._prune_t, "t_max": g._t_max,
+        }
+
+    def _state_restore(self, b: dict[str, Any]) -> None:
+        for name, arr in b["fields"].items():
+            setattr(self, name, arr)
+        self._n = b["n"]
+        self._next_id = b["next_id"]
+        self._snap = b["snap"]
+        self._map = b["map"]
+        g = self.road_grid
+        g.cells = b["cells"]
+        g._last = b["last"]
+        g._seq = b["seq"]
+        g._dirty = True  # cached key/value arrays are rebuilt on the next query
+        g._prune_t = b["prune_t"]
+        g._t_max = b["t_max"]
 
     def _predict(self, dt: float) -> None:
         X = self.X
@@ -787,22 +858,35 @@ class GvdBevMem:
         if for_snap.size:
             js = self._map[for_snap]
             self.X[for_snap, :2] = dets["pos_xy"][js]
-            self.X[for_snap, 2:4] = 0.80 * dets["vel_xy"][js] + 0.20 * self.X[for_snap, 2:4]
             Pn = np.zeros((for_snap.size, 4, 4))
             Pn[:, :2, :2] = R[js]
-            Pn[:, 2, 2] = Pn[:, 3, 3] = 0.85**2
+            if dets["has_vel"]:
+                self.X[for_snap, 2:4] = 0.80 * dets["vel_xy"][js] + 0.20 * self.X[for_snap, 2:4]
+                Pn[:, 2, 2] = Pn[:, 3, 3] = 0.85**2
+            else:
+                # no velocity measurement: keep the predicted velocity and its covariance
+                Pn[:, 2:4, 2:4] = self.P[for_snap][:, 2:4, 2:4]
             self.P[for_snap] = Pn
         kf = idx[~snap]
         if kf.size:
             jj = self._map[kf]
-            Rm = np.zeros((kf.size, 4, 4))
-            Rm[:, :2, :2] = R[jj]
-            Rm[:, 2, 2] = Rm[:, 3, 3] = 0.85**2
-            S = self.P[kf] + Rm
-            K = self.P[kf] @ np.linalg.inv(S)
-            z = np.concatenate([dets["pos_xy"][jj], dets["vel_xy"][jj]], axis=1)
-            self.X[kf] = self.X[kf] + np.einsum("nij,nj->ni", K, z - self.X[kf])
-            Pn = (np.eye(4)[None] - K) @ self.P[kf]
+            if dets["has_vel"]:
+                Rm = np.zeros((kf.size, 4, 4))
+                Rm[:, :2, :2] = R[jj]
+                Rm[:, 2, 2] = Rm[:, 3, 3] = 0.85**2
+                S = self.P[kf] + Rm
+                K = self.P[kf] @ np.linalg.inv(S)
+                z = np.concatenate([dets["pos_xy"][jj], dets["vel_xy"][jj]], axis=1)
+                self.X[kf] = self.X[kf] + np.einsum("nij,nj->ni", K, z - self.X[kf])
+                Pn = (np.eye(4)[None] - K) @ self.P[kf]
+            else:
+                # position-only update: H = [I2 0], velocity is corrected through the pos-vel covariance
+                Pk = self.P[kf]
+                S = Pk[:, :2, :2] + R[jj]
+                K = Pk[:, :, :2] @ np.linalg.inv(S)
+                innov = dets["pos_xy"][jj] - self.X[kf, :2]
+                self.X[kf] = self.X[kf] + np.einsum("nij,nj->ni", K, innov)
+                Pn = Pk - K @ Pk[:, :2, :]
             self.P[kf] = 0.5 * (Pn + np.transpose(Pn, (0, 2, 1)))
         j = self._map[idx]
         self.lwh[idx] = 0.8 * self.lwh[idx] + 0.2 * dets["lwh"][j]
@@ -828,7 +912,8 @@ class GvdBevMem:
         R0 = range_aware_R_xy(dets["pos_xy"][j:j + 1], ego_xy)[0]
         P0 = np.zeros((4, 4))
         P0[:2, :2] = R0
-        P0[2, 2] = P0[3, 3] = 1.2**2
+        # unknown velocity at birth gets a wide prior so position deltas can inform it
+        P0[2, 2] = P0[3, 3] = (1.2 if dets["has_vel"] else 6.0)**2
         emb = np.zeros(EMB_DIM)
         has = False
         if dets["emb"] is not None and bool(dets["emb_ok"][j]):

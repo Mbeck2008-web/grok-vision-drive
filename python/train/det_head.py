@@ -62,6 +62,29 @@ __all__ = [
 ]
 
 
+_FLAG_OFF = frozenset({"", "0", "false", "off", "no"})
+_FLAG_ON = frozenset({"1", "true", "on", "yes"})
+
+
+def parse_det_head_flag(value: Any) -> bool:
+    """Opt-in flag. None (unset), False, and '', '0', 'false', 'off', 'no' are OFF.
+
+    True and '1', 'true', 'on', 'yes' are ON. Strings are case-insensitive and
+    stripped. Anything else raises ValueError.
+    """
+    if value is None or value is False:
+        return False
+    if value is True:
+        return True
+    if isinstance(value, str):
+        key = value.strip().casefold()
+        if key in _FLAG_OFF:
+            return False
+        if key in _FLAG_ON:
+            return True
+    raise ValueError(f"det head flag must be a bool or a known on/off string, got {value!r}")
+
+
 def _vec3(value: Any) -> np.ndarray | None:
     if not isinstance(value, (list, tuple)) or len(value) < 3:
         return None
@@ -389,7 +412,7 @@ class DetHeadModel:
 
     def __init__(self, scene: Any, enabled: bool = DET_HEAD_DEFAULT, main_cam: str = "main") -> None:
         self.scene = scene
-        self.enabled = bool(enabled)
+        self.enabled = parse_det_head_flag(enabled)
         self.main_cam = str(main_cam)
         self.det_head = None
         if self.enabled:

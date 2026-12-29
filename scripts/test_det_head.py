@@ -701,6 +701,131 @@ def test_decode_itself_rejects_bad_output() -> None:
     print("decode_detections alone returns no detections for a bad output OK")
 
 
+
+def test_flag_parsing() -> None:
+    from python.train.det_head import DetHeadModel, parse_det_head_flag
+
+    for off in (None, False, "", "  ", "false", "FALSE", "0", "off", "OFF", "Off"):
+        assert parse_det_head_flag(off) is False, off
+        m = DetHeadModel(_scene(), enabled=off)
+        assert m.enabled is False and m.det_head is None, off
+    assert DetHeadModel(_scene()).enabled is False, "unset default is OFF"
+    for on in (True, "1", "on", "ON", "TRUE", "true", "True"):
+        assert parse_det_head_flag(on) is True, on
+        m = DetHeadModel(_scene(), enabled=on)
+        assert m.enabled is True and m.det_head is not None, on
+    for bad in ("maybe", "2", "enabled", 1, 0, 0.0, [], {}):
+        try:
+            parse_det_head_flag(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"unknown flag {bad!r} must raise ValueError")
+        try:
+            DetHeadModel(_scene(), enabled=bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"constructor accepted unknown flag {bad!r}")
+    print("flag parsing: false/0/off/''/unset OFF; 1/on/TRUE ON; unknown raises OK")
+
+
+def test_loss_pinned_values() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    h, w = 4, 4
+    heat_t = torch.zeros(1, 1, h, w)
+    heat_t[0, 0, 1, 2] = 1.0
+    tgt = {
+        "heatmap": heat_t,
+        "size": torch.tensor([[[3.0, 5.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]]),
+        "offset": torch.tensor([[[0.25, 0.75], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]]),
+        "range": torch.tensor([[10.0, 0.0, 0.0, 0.0]]),
+        "index": torch.tensor([[1 * w + 2, 0, 0, 0]]),
+        "reg_mask": torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
+        "frame_mask": torch.tensor([1.0]),
+    }
+    pred = {
+        "heatmap": torch.zeros(1, 1, h, w),
+        "size": torch.zeros(1, 2, h, w),
+        "offset": torch.zeros(1, 2, h, w),
+        "range": torch.zeros(1, 1, h, w),
+    }
+    pred["size"][0, :, 1, 2] = torch.tensor([4.0, 5.5])
+    pred["offset"][0, :, 1, 2] = torch.tensor([0.5, 0.25])
+    pred["range"][0, 0, 1, 2] = 12.0
+    out = D.det_head_loss(pred, tgt)
+    # Hand values: logits 0 -> p 0.5. Positive cell: -log(0.5)*0.25 = 0.1732868.
+    # 15 negative cells at target 0: each -log(0.5)*0.25 = 0.1732868. Sum / 1 positive = 16 * 0.1732868.
+    expect = {
+        "heatmap": 2.772588722239781,
+        "size": 0.75,      # (|4-3| + |5.5-5|) / 2
+        "offset": 0.375,   # (|0.5-0.25| + |0.25-0.75|) / 2
+        "range": 1.5,      # smooth-L1, beta 1, err 2 -> 2 - 0.5
+        "total": 2.772588722239781 + 0.1 * 0.75 + 0.375 + 1.5,
+    }
+    for k, v in expect.items():
+        got = float(out[k])
+        assert abs(got - v) < 1e-5, (k, got, v)
+    print("pinned loss:", {k: round(float(out[k]), 6) for k in expect}, "OK")
+
+
+def test_threshold_exact_boundaries() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    logit = math.log(0.3 / 0.7)
+    p = _good_pred(logit)
+    score = float(torch.sigmoid(p["heatmap"][0, 0, 9, 15]))
+    assert score == 0.3 or abs(score - 0.3) < 1e-7, score
+    assert len(D.decode_detections(p, thresh=score)[0]) == 1, "score == min_conf must be kept"
+    below = _good_pred(logit - 1e-3)
+    assert len(D.decode_detections(below, thresh=score)[0]) == 0
+    # peak threshold is the same min_conf on the heatmap peak
+    res = D.detect_with_fallback(_flag_on_model(p), None, lambda: ["old"], min_conf=score)
+    assert res["source"] == "det_head" and len(res["detections"][0]) == 1, res
+    print("threshold boundary: score == min_conf kept, just below dropped OK")
+
+
+def test_no_pretrained_or_download() -> None:
+    import socket
+    import tempfile
+
+    from python.train import det_head as D
+
+    src = Path(D.__file__).read_text(encoding="utf-8")
+    for word in ("pretrained", "torch.hub", "load_state_dict_from_url", "urlopen", "download"):
+        assert word not in src, word
+    calls = []
+
+    def boom(*_a, **_k):
+        calls.append(1)
+        raise RuntimeError("network disabled")
+
+    saved = (socket.socket.connect, socket.create_connection)
+    socket.socket.connect = boom
+    socket.create_connection = boom
+    old_home = os.environ.get("TORCH_HOME")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["TORCH_HOME"] = td
+            m = D.DetHeadModel(_scene(), enabled=True)
+            x = _torch().rand(1, 3, 192, 256)
+            with _torch().no_grad():
+                out = m.detect_features(x)
+            assert tuple(out["heatmap"].shape) == (1, 1, 24, 32)
+            assert os.listdir(td) == [], "something was written to TORCH_HOME"
+    finally:
+        socket.socket.connect, socket.create_connection = saved
+        if old_home is None:
+            os.environ.pop("TORCH_HOME", None)
+        else:
+            os.environ["TORCH_HOME"] = old_home
+    assert not calls
+    print("no pretrained backbone: no download hooks, TORCH_HOME untouched, sockets unused OK")
+
+
 def _skip_without_deps(fn):
     import functools
 
@@ -744,6 +869,10 @@ TESTS = (
     test_cli_subprocess_rejected_rc,
     test_loss_nan_target_with_all_zero_mask_raises,
     test_decode_itself_rejects_bad_output,
+    test_flag_parsing,
+    test_loss_pinned_values,
+    test_threshold_exact_boundaries,
+    test_no_pretrained_or_download,
 )
 
 

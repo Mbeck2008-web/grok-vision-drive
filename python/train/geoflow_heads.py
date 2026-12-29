@@ -1034,6 +1034,795 @@ def estimate_geoflow_pr2_vram_mb(
     }
 
 
+# ---------------------------------------------------------------------------
+# Breakthrough P6 PR 3: Adaptive Temporal Stereo + 4-Slot FP32 Ring Buffer
+# + Dynamic-Masked Depth Fusion (GVD-GeoFlow-FP32)
+# ---------------------------------------------------------------------------
+
+PASCAL_PEAK_TFLOPS = 11.34
+PASCAL_PEAK_BW_GBS = 484.0
+BEAMNG_GPU_SHARE = 0.35
+CORESIDENT_SCALE = 1.0 / (1.0 - BEAMNG_GPU_SHARE)
+KERNEL_LAUNCH_MS = 0.008
+GEOFLOW_BYPASS_SPEED_MPS = 0.8
+
+
+def build_inverse_depth_planes(
+    n_planes: int = 32,
+    z_min: float = 2.5,
+    z_max: float = 120.0,
+    *,
+    f_cam_px: float | None = None,
+    f_canon_px: float = 1177.5,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Build D monotonically increasing metric depth planes spaced uniformly in 1/Z.
+
+    When f_cam_px is provided, planes are canonicalized by f_cam_px / f_canon_px
+    so narrow/main/wide cameras share one intrinsics-canonical cost volume.
+    """
+    if isinstance(n_planes, bool) or int(n_planes) < 2:
+        raise ValueError(f"n_planes must be an int >= 2, got {n_planes!r}")
+    z_lo = _check_finite_positive("z_min", z_min)
+    z_hi = _check_finite_positive("z_max", z_max)
+    if z_lo >= z_hi:
+        raise ValueError(f"z_min ({z_lo}) must be < z_max ({z_hi})")
+    f0 = _check_finite_positive("f_canon_px", f_canon_px)
+    scale = 1.0
+    if f_cam_px is not None:
+        fc = _check_finite_positive("f_cam_px", f_cam_px)
+        scale = fc / f0
+    inv_z = torch.linspace(1.0 / z_lo, 1.0 / z_hi, int(n_planes), dtype=torch.float32, device=device)
+    return (1.0 / inv_z) * scale
+
+
+def build_plane_sweep_grids(
+    h: int,
+    w: int,
+    K: torch.Tensor,
+    R_rel: torch.Tensor,
+    t_rel: torch.Tensor,
+    depth_planes: torch.Tensor,
+) -> torch.Tensor:
+    """Build F.grid_sample sampling grids (B, D, H, W, 2) warping reference
+    descriptors into the current view across D inverse-depth planes.
+
+    Transforms current-camera 3D points X_curr into reference camera frame via
+    X_ref = R_rel @ X_curr + t_rel and projects with K. Behind-camera pixels
+    (z_ref <= 1e-4) are mapped out-of-bounds (2.0) so padding_mode='zeros'
+    zeros them without NaN/inf.
+    """
+    if isinstance(h, bool) or int(h) <= 0 or isinstance(w, bool) or int(w) <= 0:
+        raise ValueError(f"h and w must be positive ints, got h={h!r}, w={w!r}")
+    _require_fp32(K, "K")
+    _require_fp32(R_rel, "R_rel")
+    _require_fp32(t_rel, "t_rel")
+    _require_fp32(depth_planes, "depth_planes")
+    if K.ndim != 3 or K.shape[-2:] != (3, 3):
+        raise ValueError(f"K must be (B, 3, 3), got {tuple(K.shape)}")
+    b = int(K.shape[0])
+    if R_rel.shape != (b, 3, 3):
+        raise ValueError(f"R_rel must be {(b, 3, 3)}, got {tuple(R_rel.shape)}")
+    if t_rel.shape != (b, 3):
+        raise ValueError(f"t_rel must be {(b, 3)}, got {tuple(t_rel.shape)}")
+    if depth_planes.ndim == 1:
+        planes = depth_planes.unsqueeze(0).expand(b, -1)
+    elif depth_planes.ndim == 2 and depth_planes.shape[0] == b:
+        planes = depth_planes
+    else:
+        raise ValueError(f"depth_planes must be (D,) or (B, D), got {tuple(depth_planes.shape)}")
+    d = int(planes.shape[1])
+    if d < 1:
+        raise ValueError("depth_planes must have D >= 1")
+
+    hi, wi = int(h), int(w)
+    dev = K.device
+    ys = torch.arange(hi, dtype=torch.float32, device=dev) + 0.5
+    xs = torch.arange(wi, dtype=torch.float32, device=dev) + 0.5
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    ones = torch.ones_like(gx)
+    pix = torch.stack([gx, gy, ones], dim=0).reshape(3, hi * wi)
+
+    k_inv = torch.linalg.inv(K)
+    rays = torch.matmul(k_inv, pix.unsqueeze(0))
+    rot_rays = torch.matmul(R_rel, rays)
+    x_ref = rot_rays.unsqueeze(1) * planes.view(b, d, 1, 1) + t_rel.view(b, 1, 3, 1)
+    proj = torch.matmul(K.unsqueeze(1), x_ref)
+    z_ref = proj[:, :, 2, :]
+    valid = z_ref > 1e-4
+    z_safe = torch.where(valid, z_ref, torch.ones_like(z_ref))
+    u_ref = proj[:, :, 0, :] / z_safe
+    v_ref = proj[:, :, 1, :] / z_safe
+    nx = (2.0 * u_ref / float(wi)) - 1.0
+    ny = (2.0 * v_ref / float(hi)) - 1.0
+    oob = torch.full_like(nx, 2.0)
+    nx = torch.where(valid, nx, oob)
+    ny = torch.where(valid, ny, oob)
+    return torch.stack([nx, ny], dim=-1).reshape(b, d, hi, wi, 2)
+
+
+def compute_foe_radius_map(
+    h: int,
+    w: int,
+    K: torch.Tensor,
+    t_rel: torch.Tensor,
+    *,
+    inner_deg: float = 2.0,
+    outer_deg: float = 8.0,
+) -> torch.Tensor:
+    """Compute smooth FOE (Focus of Expansion) weight r_foe in [0, 1] of shape
+    (B, 1, H, W). Returns 0.0 inside the <= inner_deg epipole singularity cone
+    (or when ||t_rel|| < 1e-6), ramping smoothly to 1.0 outside outer_deg.
+    """
+    if isinstance(h, bool) or int(h) <= 0 or isinstance(w, bool) or int(w) <= 0:
+        raise ValueError(f"h and w must be positive ints, got h={h!r}, w={w!r}")
+    _require_fp32(K, "K")
+    _require_fp32(t_rel, "t_rel")
+    in_deg = _check_finite_positive("inner_deg", inner_deg, allow_zero=True)
+    out_deg = _check_finite_positive("outer_deg", outer_deg)
+    if out_deg <= in_deg:
+        raise ValueError(f"outer_deg ({out_deg}) must be > inner_deg ({in_deg})")
+    if K.ndim != 3 or K.shape[-2:] != (3, 3):
+        raise ValueError(f"K must be (B, 3, 3), got {tuple(K.shape)}")
+    b = int(K.shape[0])
+    if t_rel.shape != (b, 3):
+        raise ValueError(f"t_rel must be {(b, 3)}, got {tuple(t_rel.shape)}")
+
+    hi, wi = int(h), int(w)
+    dev = K.device
+    ys = torch.arange(hi, dtype=torch.float32, device=dev) + 0.5
+    xs = torch.arange(wi, dtype=torch.float32, device=dev) + 0.5
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    pix = torch.stack([gx, gy, torch.ones_like(gx)], dim=0).reshape(3, hi * wi)
+    rays = torch.matmul(torch.linalg.inv(K), pix.unsqueeze(0))
+    rays_u = F.normalize(rays, dim=1, eps=1e-8)
+
+    t_norm = t_rel.norm(dim=1, keepdim=True)
+    has_motion = (t_norm > 1e-6).view(b, 1, 1, 1)
+    t_u = F.normalize(t_rel, dim=1, eps=1e-8).unsqueeze(-1)
+    cos_theta = (rays_u * t_u).sum(dim=1).abs().clamp(0.0, 1.0)
+    theta_deg = torch.acos(cos_theta) * (180.0 / math.pi)
+    weight = ((theta_deg - in_deg) / (out_deg - in_deg)).clamp(0.0, 1.0)
+    weight = weight.reshape(b, 1, hi, wi)
+    return torch.where(has_motion, weight, torch.zeros_like(weight))
+
+
+class PlaneSweepCostVolume(nn.Module):
+    """Explicit D-plane inverse-depth temporal stereo cost volume at stride-8.
+
+    Uses bilinear F.grid_sample warp + dot-product similarity in a per-plane loop
+    so peak VRAM stays O(B*C*H*W) instead of O(B*D*C*H*W) (pure FP32).
+    """
+
+    def __init__(self, n_planes: int = 32) -> None:
+        super().__init__()
+        if isinstance(n_planes, bool) or int(n_planes) < 2:
+            raise ValueError(f"n_planes must be an int >= 2, got {n_planes!r}")
+        self.n_planes = int(n_planes)
+
+    def forward(
+        self,
+        f_curr: torch.Tensor,
+        f_ref: torch.Tensor,
+        grids: torch.Tensor,
+    ) -> torch.Tensor:
+        _require_fp32(f_curr, "f_curr")
+        _require_fp32(f_ref, "f_ref")
+        _require_fp32(grids, "grids")
+        if f_curr.ndim != 4 or f_ref.ndim != 4:
+            raise ValueError(
+                f"f_curr and f_ref must be 4D (B, C, H, W), got {tuple(f_curr.shape)} and {tuple(f_ref.shape)}"
+            )
+        if f_curr.shape != f_ref.shape:
+            raise ValueError(f"f_ref shape {tuple(f_ref.shape)} must match f_curr {tuple(f_curr.shape)}")
+        b, _c, h, w = f_curr.shape
+        if grids.shape != (b, self.n_planes, h, w, 2):
+            raise ValueError(f"grids shape {tuple(grids.shape)} != {(b, self.n_planes, h, w, 2)}")
+        vols: list[torch.Tensor] = []
+        for d in range(self.n_planes):
+            warped = F.grid_sample(
+                f_ref,
+                grids[:, d],
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=False,
+            )
+            vols.append((f_curr * warped).sum(dim=1, keepdim=True))
+        return torch.cat(vols, dim=1)
+
+
+@dataclass
+class RingBufferSlot:
+    """One FP32 keyframe slot stored in DescriptorRingBuffer."""
+
+    desc: torch.Tensor
+    pose_t: torch.Tensor
+    pose_R: torch.Tensor | None
+    sim_t: float
+    v_ego: float
+    frame_idx: int
+
+
+class DescriptorRingBuffer:
+    """4-slot FP32 stride-8 descriptor ring buffer with adaptive baseline keyframe
+    selection k = argmin |B_k - target_baseline_m| (preferring B_k >= min_baseline_m)
+    and automatic bypass when v_ego < 0.8 m/s.
+    """
+
+    def __init__(self, capacity: int = 4) -> None:
+        if isinstance(capacity, bool) or int(capacity) < 1:
+            raise ValueError(f"capacity must be a positive int, got {capacity!r}")
+        self.capacity = int(capacity)
+        self._slots: list[RingBufferSlot] = []
+        self._frame_counter = 0
+
+    @property
+    def slots(self) -> tuple[RingBufferSlot, ...]:
+        return tuple(self._slots)
+
+    def __len__(self) -> int:
+        return len(self._slots)
+
+    def clear(self) -> None:
+        self._slots.clear()
+
+    def memory_bytes(self) -> int:
+        return sum(s.desc.numel() * s.desc.element_size() for s in self._slots)
+
+    def memory_mb(self) -> float:
+        return self.memory_bytes() / (1024.0 * 1024.0)
+
+    def push(
+        self,
+        desc: torch.Tensor,
+        pose_t: torch.Tensor,
+        *,
+        pose_R: torch.Tensor | None = None,
+        sim_t: float = 0.0,
+        v_ego: float = 0.0,
+    ) -> None:
+        _require_fp32(desc, "desc")
+        _require_fp32(pose_t, "pose_t")
+        if desc.ndim != 4:
+            raise ValueError(f"desc must be 4D (B, C, H, W), got {tuple(desc.shape)}")
+        if pose_t.ndim not in (1, 2) or pose_t.shape[-1] != 3:
+            raise ValueError(f"pose_t must be (3,) or (B, 3), got {tuple(pose_t.shape)}")
+        r_store: torch.Tensor | None = None
+        if pose_R is not None:
+            _require_fp32(pose_R, "pose_R")
+            if pose_R.ndim not in (2, 3) or pose_R.shape[-2:] != (3, 3):
+                raise ValueError(f"pose_R must be (3, 3) or (B, 3, 3), got {tuple(pose_R.shape)}")
+            r_store = pose_R.detach().clone()
+        if isinstance(sim_t, bool) or not math.isfinite(float(sim_t)):
+            raise ValueError(f"sim_t must be a finite float, got {sim_t!r}")
+        if isinstance(v_ego, bool) or not math.isfinite(float(v_ego)):
+            raise ValueError(f"v_ego must be a finite float, got {v_ego!r}")
+
+        slot = RingBufferSlot(
+            desc=desc.detach().clone(),
+            pose_t=pose_t.detach().clone(),
+            pose_R=r_store,
+            sim_t=float(sim_t),
+            v_ego=float(v_ego),
+            frame_idx=self._frame_counter,
+        )
+        self._frame_counter += 1
+        if len(self._slots) >= self.capacity:
+            self._slots.pop(0)
+        self._slots.append(slot)
+
+    def select_keyframe(
+        self,
+        curr_pose_t: torch.Tensor,
+        *,
+        target_baseline_m: float = 2.5,
+        min_baseline_m: float = 1.5,
+        v_ego: float | None = None,
+        min_speed_mps: float = GEOFLOW_BYPASS_SPEED_MPS,
+    ) -> tuple[RingBufferSlot | None, int, float]:
+        """Select optimal past keyframe slot.
+
+        Returns (slot, k_ago, baseline_m) where k_ago is 1-based from newest slot
+        (1..len(buf)), or (None, -1, 0.0) when bypassed or buffer is empty.
+        """
+        _require_fp32(curr_pose_t, "curr_pose_t")
+        if curr_pose_t.ndim not in (1, 2) or curr_pose_t.shape[-1] != 3:
+            raise ValueError(f"curr_pose_t must be (3,) or (B, 3), got {tuple(curr_pose_t.shape)}")
+        target_b = _check_finite_positive("target_baseline_m", target_baseline_m)
+        min_b = _check_finite_positive("min_baseline_m", min_baseline_m, allow_zero=True)
+        min_v = _check_finite_positive("min_speed_mps", min_speed_mps, allow_zero=True)
+
+        if v_ego is not None:
+            if isinstance(v_ego, bool) or not math.isfinite(float(v_ego)) or float(v_ego) < min_v:
+                return None, -1, 0.0
+        if not self._slots:
+            return None, -1, 0.0
+
+        candidates: list[tuple[RingBufferSlot, int, float]] = []
+        for k_ago, slot in enumerate(reversed(self._slots), start=1):
+            delta = curr_pose_t.detach() - slot.pose_t.to(device=curr_pose_t.device)
+            b_val = float(delta.norm(dim=-1).mean().item())
+            if math.isfinite(b_val):
+                candidates.append((slot, k_ago, b_val))
+
+        if not candidates:
+            return None, -1, 0.0
+
+        eligible = [c for c in candidates if c[2] >= min_b]
+        if eligible:
+            return min(eligible, key=lambda c: (abs(c[2] - target_b), c[1]))
+
+        best_pos = max(candidates, key=lambda c: (c[2], -c[1]))
+        if best_pos[2] <= 1e-4:
+            return None, -1, 0.0
+        return best_pos
+
+
+@dataclass
+class TemporalStereoOutput:
+    """Outputs of AdaptiveTemporalStereoHead at stride-8 (pure FP32)."""
+
+    d_curr: torch.Tensor
+    depth_logits: torch.Tensor
+    z_cv: torch.Tensor
+    conf_logit: torch.Tensor
+    conf_cv: torch.Tensor
+    cv_inconsistency: torch.Tensor
+    bypassed: bool = False
+
+
+class AdaptiveTemporalStereoHead(nn.Module):
+    """Module [B]: Adaptive-baseline D=32 inverse-depth plane-sweep cost volume +
+    2D depthwise-separable hourglass regularizer (pure FP32, ~0.021M params).
+    """
+
+    def __init__(
+        self,
+        fpn_ch: int = 96,
+        desc_ch: int = 24,
+        n_planes: int = 32,
+        *,
+        z_min: float = 2.5,
+        z_max: float = 120.0,
+        f_canon_px: float = 1177.5,
+    ) -> None:
+        super().__init__()
+        if isinstance(fpn_ch, bool) or int(fpn_ch) <= 0:
+            raise ValueError(f"fpn_ch must be a positive int, got {fpn_ch!r}")
+        if isinstance(desc_ch, bool) or int(desc_ch) <= 0:
+            raise ValueError(f"desc_ch must be a positive int, got {desc_ch!r}")
+        if isinstance(n_planes, bool) or int(n_planes) < 2:
+            raise ValueError(f"n_planes must be an int >= 2, got {n_planes!r}")
+        self.fpn_ch = int(fpn_ch)
+        self.desc_ch = int(desc_ch)
+        self.n_planes = int(n_planes)
+        self.z_min = _check_finite_positive("z_min", z_min)
+        self.z_max = _check_finite_positive("z_max", z_max)
+        if self.z_min >= self.z_max:
+            raise ValueError(f"z_min ({self.z_min}) must be < z_max ({self.z_max})")
+        self.f_canon_px = _check_finite_positive("f_canon_px", f_canon_px)
+
+        self.desc = nn.Sequential(
+            nn.Conv2d(self.fpn_ch, self.desc_ch, 1, bias=False),
+            nn.BatchNorm2d(self.desc_ch),
+        )
+        self.ps = PlaneSweepCostVolume(n_planes=self.n_planes)
+        self.reg_enc1 = DWConvBlock(self.n_planes, 48, stride=1)
+        self.reg_enc2 = DWConvBlock(48, 64, stride=2)
+        self.reg_bot = DWConvBlock(64, 64, stride=1)
+        self.reg_dec1 = DWConvBlock(64 + 48, 48, stride=1)
+        self.out_logits = nn.Conv2d(48, self.n_planes + 2, 1)
+
+    def extract_descriptor(self, p3: torch.Tensor) -> torch.Tensor:
+        _require_fp32(p3, "p3")
+        if p3.ndim != 4 or p3.shape[1] != self.fpn_ch:
+            raise ValueError(f"p3 must be (B, {self.fpn_ch}, H, W), got {tuple(p3.shape)}")
+        return F.normalize(self.desc(p3), dim=1, eps=1e-6)
+
+    def bypass(
+        self,
+        p3_curr: torch.Tensor,
+        z_mono_s8: torch.Tensor | None = None,
+    ) -> TemporalStereoOutput:
+        """Stopped-ego bypass (v_ego < 0.8 m/s): still extracts shared 24-ch descriptor
+        for Module [C] cross-traffic scene flow while skipping plane-sweep & hourglass.
+        """
+        d_curr = self.extract_descriptor(p3_curr)
+        b, _c, h8, w8 = d_curr.shape
+        dev = d_curr.device
+        if z_mono_s8 is not None:
+            _require_fp32(z_mono_s8, "z_mono_s8")
+            if z_mono_s8.shape != (b, 1, h8, w8):
+                raise ValueError(f"z_mono_s8 shape {tuple(z_mono_s8.shape)} != {(b, 1, h8, w8)}")
+            z_cv = z_mono_s8
+        else:
+            z_cv = torch.zeros(b, 1, h8, w8, dtype=torch.float32, device=dev)
+        zeros_1 = torch.zeros(b, 1, h8, w8, dtype=torch.float32, device=dev)
+        zeros_d = torch.zeros(b, self.n_planes, h8, w8, dtype=torch.float32, device=dev)
+        return TemporalStereoOutput(
+            d_curr=d_curr,
+            depth_logits=zeros_d,
+            z_cv=z_cv,
+            conf_logit=torch.full_like(zeros_1, -20.0),
+            conf_cv=zeros_1,
+            cv_inconsistency=zeros_1,
+            bypassed=True,
+        )
+
+    def forward(
+        self,
+        p3_curr: torch.Tensor,
+        desc_ref: torch.Tensor,
+        grids: torch.Tensor,
+        *,
+        depth_planes: torch.Tensor | None = None,
+        f_cam_px: float | None = None,
+    ) -> TemporalStereoOutput:
+        d_curr = self.extract_descriptor(p3_curr)
+        _require_fp32(desc_ref, "desc_ref")
+        _require_fp32(grids, "grids")
+        if desc_ref.shape != d_curr.shape:
+            raise ValueError(f"desc_ref shape {tuple(desc_ref.shape)} != d_curr {tuple(d_curr.shape)}")
+
+        cv = self.ps(d_curr, desc_ref, grids)
+        e1 = self.reg_enc1(cv)
+        e2 = self.reg_bot(self.reg_enc2(e1))
+        u1 = F.interpolate(e2, size=e1.shape[-2:], mode="bilinear", align_corners=False)
+        dec = self.reg_dec1(torch.cat([u1, e1], dim=1))
+        out = self.out_logits(dec)
+
+        depth_logits = out[:, : self.n_planes]
+        conf_logit = out[:, self.n_planes : self.n_planes + 1]
+        cv_incons = out[:, self.n_planes + 1 : self.n_planes + 2]
+
+        if depth_planes is not None:
+            _require_fp32(depth_planes, "depth_planes")
+            if depth_planes.shape != (self.n_planes,):
+                raise ValueError(f"depth_planes shape {tuple(depth_planes.shape)} != {(self.n_planes,)}")
+            planes = depth_planes.to(device=d_curr.device)
+        else:
+            planes = build_inverse_depth_planes(
+                self.n_planes,
+                self.z_min,
+                self.z_max,
+                f_cam_px=f_cam_px,
+                f_canon_px=self.f_canon_px,
+                device=d_curr.device,
+            )
+        probs = F.softmax(depth_logits, dim=1)
+        z_cv = (probs * planes.view(1, self.n_planes, 1, 1)).sum(dim=1, keepdim=True)
+        return TemporalStereoOutput(
+            d_curr=d_curr,
+            depth_logits=depth_logits,
+            z_cv=z_cv,
+            conf_logit=conf_logit,
+            conf_cv=torch.sigmoid(conf_logit),
+            cv_inconsistency=cv_incons,
+            bypassed=False,
+        )
+
+
+@dataclass
+class DepthFusionOutput:
+    """Outputs of DynamicMaskedDepthFusion at stride-4 (pure FP32)."""
+
+    z_final: torch.Tensor
+    alpha: torch.Tensor
+    delta_z: torch.Tensor
+
+
+class DynamicMaskedDepthFusion(nn.Module):
+    """Module [D]: Fuses stride-4 anchored Z_mono + upsampled Z_cv with dynamic
+    mask (1 - p_dyn) and FOE gate r_foe (pure FP32, ~0.004M params).
+
+    Non-finite p_dyn values are conservatively treated as dynamic (1.0) so
+    moving-object cost-volume blowup never corrupts Z_final.
+    """
+
+    def __init__(self, fpn_ch: int = 96) -> None:
+        super().__init__()
+        if isinstance(fpn_ch, bool) or int(fpn_ch) <= 0:
+            raise ValueError(f"fpn_ch must be a positive int, got {fpn_ch!r}")
+        self.fpn_ch = int(fpn_ch)
+        self.p2_proj = nn.Conv2d(self.fpn_ch, 16, 1, bias=False)
+        self.fuse = nn.Sequential(
+            DWConvBlock(21, 32, stride=1),
+            DWConvBlock(32, 24, stride=1),
+            nn.Conv2d(24, 2, 1),
+        )
+
+    def forward(
+        self,
+        p2_curr: torch.Tensor,
+        z_mono: torch.Tensor,
+        z_cv: torch.Tensor,
+        conf_cv: torch.Tensor,
+        p_dyn: torch.Tensor,
+        foe_r: torch.Tensor,
+        *,
+        residual_scale: float = 0.1,
+        z_min: float = 0.1,
+    ) -> DepthFusionOutput:
+        for name, t in (
+            ("p2_curr", p2_curr),
+            ("z_mono", z_mono),
+            ("z_cv", z_cv),
+            ("conf_cv", conf_cv),
+            ("p_dyn", p_dyn),
+            ("foe_r", foe_r),
+        ):
+            _require_fp32(t, name)
+            if t.ndim != 4:
+                raise ValueError(f"{name} must be 4D (B, C, H, W), got {tuple(t.shape)}")
+        b, c, h4, w4 = p2_curr.shape
+        if c != self.fpn_ch:
+            raise ValueError(f"p2_curr channels {c} != fpn_ch {self.fpn_ch}")
+        for name, t in (("z_mono", z_mono), ("z_cv", z_cv), ("conf_cv", conf_cv), ("p_dyn", p_dyn), ("foe_r", foe_r)):
+            if t.shape != (b, 1, h4, w4):
+                raise ValueError(f"{name} shape {tuple(t.shape)} != {(b, 1, h4, w4)}")
+        res_s = _check_finite_positive("residual_scale", residual_scale, allow_zero=True)
+        z_lo = _check_finite_positive("z_min", z_min)
+
+        p_dyn_safe = torch.nan_to_num(p_dyn, nan=1.0, posinf=1.0, neginf=1.0).clamp(0.0, 1.0)
+        foe_r_safe = torch.nan_to_num(foe_r, nan=0.0, posinf=0.0, neginf=0.0).clamp(0.0, 1.0)
+        conf_safe = torch.nan_to_num(conf_cv, nan=0.0, posinf=0.0, neginf=0.0).clamp(0.0, 1.0)
+
+        x = torch.cat([self.p2_proj(p2_curr), z_mono, z_cv, conf_safe, p_dyn_safe, foe_r_safe], dim=1)
+        out = self.fuse(x)
+        delta_z = out[:, 0:1]
+        alpha = torch.sigmoid(out[:, 1:2]) * (1.0 - p_dyn_safe) * foe_r_safe
+        z_final = (alpha * z_cv + (1.0 - alpha) * z_mono + res_s * delta_z).clamp(min=z_lo)
+        return DepthFusionOutput(z_final=z_final, alpha=alpha, delta_z=delta_z)
+
+
+def temporal_stereo_fusion_loss(
+    z_cv: torch.Tensor,
+    z_final: torch.Tensor,
+    z_gt: torch.Tensor,
+    dyn_mask_gt: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    w_cv: float = 0.5,
+    w_final: float = 1.0,
+    eps: float = 1e-4,
+) -> torch.Tensor:
+    """PR 3 depth supervision loss: static-only log-L1 on z_cv (masked by
+    1 - dyn_mask_gt so moving cars never corrupt stereo supervision) plus
+    full-pixel log-L1 on z_final.
+    """
+    for name, t in (("z_cv", z_cv), ("z_final", z_final), ("z_gt", z_gt), ("dyn_mask_gt", dyn_mask_gt)):
+        _require_fp32(t, name)
+    if not (z_cv.shape == z_final.shape == z_gt.shape == dyn_mask_gt.shape):
+        raise ValueError("z_cv, z_final, z_gt, dyn_mask_gt must have identical shapes")
+
+    w_cv_f = _check_finite_positive("w_cv", w_cv, allow_zero=True)
+    w_fin_f = _check_finite_positive("w_final", w_final, allow_zero=True)
+    gt_valid = (z_gt > eps) & torch.isfinite(z_gt)
+    if valid_mask is not None:
+        gt_valid = gt_valid & (valid_mask > 0.5)
+    valid_f = gt_valid.to(torch.float32)
+    static_f = valid_f * (1.0 - dyn_mask_gt.clamp(0.0, 1.0))
+
+    log_gt = torch.log(z_gt.clamp(min=eps))
+    err_cv = (torch.log(z_cv.clamp(min=eps)) - log_gt).abs()
+    err_fin = (torch.log(z_final.clamp(min=eps)) - log_gt).abs()
+
+    l_cv = (err_cv * static_f).sum() / static_f.sum().clamp(min=1.0)
+    l_fin = (err_fin * valid_f).sum() / valid_f.sum().clamp(min=1.0)
+    return w_cv_f * l_cv + w_fin_f * l_fin
+
+
+class GVDGeoFlowFP32(nn.Module):
+    """Complete P6 add-on (Modules [A]+[B]+[C]+[D]) sitting directly on P4 RepViT-M1.1 + FPN96."""
+
+    def __init__(self, fpn_ch: int = 96, desc_ch: int = 24, n_planes: int = 32) -> None:
+        super().__init__()
+        self.vo = VisionEgomotionHead(GeoFlowConfig(fpn_ch=fpn_ch))
+        self.stereo = AdaptiveTemporalStereoHead(fpn_ch=fpn_ch, desc_ch=desc_ch, n_planes=n_planes)
+        self.sceneflow = SharedFPNSceneFlowHead(fpn_ch=fpn_ch, desc_ch=desc_ch)
+        self.depth_fuse = DynamicMaskedDepthFusion(fpn_ch=fpn_ch)
+
+    def forward(
+        self,
+        p3_curr: torch.Tensor,
+        p3_prev: torch.Tensor,
+        p2_curr: torch.Tensor,
+        desc_ref: torch.Tensor,
+        grids: torch.Tensor,
+        f_ego: torch.Tensor,
+        z_mono: torch.Tensor,
+        foe_r: torch.Tensor,
+        *,
+        bypass_stereo: bool = False,
+    ) -> tuple[torch.Tensor, DepthFusionOutput, SceneFlowOutput, TemporalStereoOutput]:
+        vo_b = min(2, int(p3_curr.shape[0]))
+        pose_raw = self.vo(p3_curr[:vo_b], p3_prev[:vo_b])
+        if bypass_stereo:
+            z_mono_s8 = F.interpolate(z_mono, size=p3_curr.shape[-2:], mode="bilinear", align_corners=False)
+            st_out = self.stereo.bypass(p3_curr, z_mono_s8=z_mono_s8)
+        else:
+            st_out = self.stereo(p3_curr, desc_ref, grids)
+        sf_out = self.sceneflow(st_out.d_curr, desc_ref, p3_curr, p2_curr, f_ego, st_out.cv_inconsistency)
+        z_cv_s4 = F.interpolate(st_out.z_cv, size=p2_curr.shape[-2:], mode="bilinear", align_corners=False)
+        conf_s4 = F.interpolate(st_out.conf_cv, size=p2_curr.shape[-2:], mode="bilinear", align_corners=False)
+        df_out = self.depth_fuse(p2_curr, z_mono, z_cv_s4, conf_s4, sf_out.p_dyn, foe_r)
+        return pose_raw, df_out, sf_out, st_out
+
+
+def _profile_geoflow_pascal(
+    model: nn.Module,
+    inputs: tuple[torch.Tensor, ...],
+) -> dict[str, float]:
+    """Exact PyTorch forward-hook Pascal SM 6.1 FP32 roofline profiler (matches Spec Sec 6)."""
+    def _tbytes(obj: Any) -> int:
+        if isinstance(obj, torch.Tensor):
+            return obj.numel() * 4
+        if isinstance(obj, (tuple, list)):
+            return sum(_tbytes(x) for x in obj)
+        return 0
+
+    was_train = model.training
+    model.eval()
+    params = sum(p.numel() for p in model.parameters())
+    weight_mb = params * 4.0 / (1024.0 ** 2)
+    total_flops = 0.0
+    total_bw = 0.0
+    compute_ms = 0.0
+    bw_ms = 0.0
+    n_ops = 0
+    peak_act_bytes = sum(_tbytes(t) for t in inputs)
+
+    def add_op(flops: float, rw: float, eta_c: float, eta_b: float) -> None:
+        nonlocal total_flops, total_bw, compute_ms, bw_ms, n_ops
+        n_ops += 1
+        total_flops += flops
+        total_bw += rw
+        if flops > 0.0:
+            compute_ms += (flops / (PASCAL_PEAK_TFLOPS * 1e12 * eta_c)) * 1000.0
+        if rw > 0.0:
+            bw_ms += (rw / (PASCAL_PEAK_BW_GBS * 1e9 * eta_b)) * 1000.0
+
+    def _hook(mod: nn.Module, inp: Any, out: Any) -> None:
+        nonlocal peak_act_bytes
+        in_b, out_b = _tbytes(inp), _tbytes(out)
+        if in_b + out_b > peak_act_bytes:
+            peak_act_bytes = in_b + out_b
+        if isinstance(mod, nn.Conv2d):
+            x0, y0 = inp[0], out
+            b_sz, c_out, h_out, w_out = y0.shape
+            c_in = x0.shape[1]
+            kh, kw = mod.kernel_size
+            flops = 2.0 * b_sz * c_out * h_out * w_out * (c_in // mod.groups) * kh * kw
+            wb = mod.weight.numel() * 4 + (mod.bias.numel() * 4 if mod.bias is not None else 0)
+            is_dw = mod.groups == c_in and c_in > 1
+            add_op(flops, in_b + out_b + wb, 0.18 if is_dw else 0.60, 0.50 if is_dw else 0.72)
+        elif isinstance(mod, nn.Linear):
+            x0 = inp[0]
+            toks = x0.numel() // mod.in_features
+            flops = 2.0 * toks * mod.in_features * mod.out_features
+            wb = mod.weight.numel() * 4 + (mod.bias.numel() * 4 if mod.bias is not None else 0)
+            add_op(flops, in_b + out_b + wb, 0.62, 0.72)
+        elif isinstance(mod, LocalCorr2D):
+            f1 = inp[0]
+            b_sz, c_ch, h_sz, w_sz = f1.shape
+            k2 = (2 * mod.radius + 1) ** 2
+            flops = 2.0 * b_sz * k2 * c_ch * h_sz * w_sz
+            rw = b_sz * c_ch * h_sz * w_sz * 4 * (1.0 + 0.25 * k2) + out_b
+            add_op(flops, rw, 0.35, 0.62)
+        elif isinstance(mod, PlaneSweepCostVolume):
+            f1 = inp[0]
+            b_sz, c_ch, h_sz, w_sz = f1.shape
+            d_pl = mod.n_planes
+            flops = b_sz * d_pl * h_sz * w_sz * (6.0 * c_ch)
+            rw = b_sz * c_ch * h_sz * w_sz * 4 * (1.0 + 0.35 * d_pl) + b_sz * d_pl * h_sz * w_sz * 8 + out_b
+            add_op(flops, rw, 0.30, 0.60)
+        elif isinstance(mod, (nn.BatchNorm2d, nn.ReLU)):
+            add_op(4.0 * (in_b // 4), in_b + out_b, 0.22, 0.58)
+
+    hooks = [
+        m.register_forward_hook(_hook)
+        for m in model.modules()
+        if isinstance(m, (nn.Conv2d, nn.Linear, LocalCorr2D, PlaneSweepCostVolume, nn.BatchNorm2d, nn.ReLU))
+    ]
+    try:
+        with torch.no_grad():
+            _ = model(*inputs)
+    finally:
+        for h_ref in hooks:
+            h_ref.remove()
+        model.train(was_train)
+
+    ded_ms = max(compute_ms, bw_ms) + 0.35 * min(compute_ms, bw_ms) + n_ops * KERNEL_LAUNCH_MS
+    cores_ms = ded_ms * CORESIDENT_SCALE
+    peak_act_mb = (peak_act_bytes * 2.2) / (1024.0 ** 2)
+    return {
+        "params": float(params),
+        "weight_mb": round(weight_mb, 3),
+        "gflops": round(total_flops / 1e9, 3),
+        "bw_mb": round(total_bw / (1024.0 ** 2), 2),
+        "peak_act_mb": round(peak_act_mb, 2),
+        "pascal_ded_ms": round(ded_ms, 2),
+        "pascal_cores_ms": round(cores_ms, 2),
+    }
+
+
+def estimate_geoflow_pr3_profile(
+    model: GVDGeoFlowFP32 | None = None,
+    *,
+    vram_budget_gb: float = 1.45,
+    tier_c_front5_budget_ms: float = 13.5,
+    tier_d_front3_budget_ms: float = 7.5,
+) -> dict[str, Any]:
+    """Estimate full P3+P4+P6 FP32 VRAM and Pascal SM 6.1 co-resident tick latency
+    for Tier C 10 Hz Front-5 and Tier D 20 Hz Front-3 via exact PyTorch forward hooks.
+    """
+    m = model if model is not None else GVDGeoFlowFP32(fpn_ch=96)
+    desc_ch = m.stereo.desc_ch
+    n_planes = m.stereo.n_planes
+    fpn_ch = m.stereo.fpn_ch
+
+    def _mk(b_sz: int, h_img: int, w_img: int) -> tuple[torch.Tensor, ...]:
+        h8, w8 = h_img // 8, w_img // 8
+        h4, w4 = h_img // 4, w_img // 4
+        return (
+            torch.zeros(b_sz, fpn_ch, h8, w8, dtype=torch.float32),
+            torch.zeros(b_sz, fpn_ch, h8, w8, dtype=torch.float32),
+            torch.zeros(b_sz, fpn_ch, h4, w4, dtype=torch.float32),
+            torch.zeros(b_sz, desc_ch, h8, w8, dtype=torch.float32),
+            torch.zeros(b_sz, n_planes, h8, w8, 2, dtype=torch.float32),
+            torch.zeros(b_sz, 2, h8, w8, dtype=torch.float32),
+            torch.ones(b_sz, 1, h4, w4, dtype=torch.float32) * 20.0,
+            torch.ones(b_sz, 1, h4, w4, dtype=torch.float32),
+        )
+
+    def _combine(groups: list[dict[str, float]], ring_mb: float) -> dict[str, Any]:
+        w_mb = groups[0]["weight_mb"]
+        peak_act = max(g["peak_act_mb"] for g in groups)
+        add_mb = w_mb + peak_act + ring_mb
+        total_gb = (P3_RV_VRAM_MB + P4_REPVIT_VRAM_MB + add_mb) / 1024.0
+        return {
+            "params": int(groups[0]["params"]),
+            "gflops": round(sum(g["gflops"] for g in groups), 2),
+            "bw_mb": round(sum(g["bw_mb"] for g in groups), 1),
+            "peak_act_mb": round(peak_act, 1),
+            "ring_buf_mb": round(ring_mb, 2),
+            "added_vram_mb": round(add_mb, 1),
+            "added_vram_gb": round(add_mb / 1024.0, 4),
+            "total_live_vram_gb": round(total_gb, 4),
+            "pascal_ded_ms": round(sum(g["pascal_ded_ms"] for g in groups), 2),
+            "pascal_cores_ms": round(sum(g["pascal_cores_ms"] for g in groups), 2),
+        }
+
+    p_mn960 = _profile_geoflow_pascal(m, _mk(2, 720, 960))
+    p_w360 = _profile_geoflow_pascal(m, _mk(1, 360, 640))
+    p_pil480 = _profile_geoflow_pascal(m, _mk(2, 480, 640))
+    p_mn768 = _profile_geoflow_pascal(m, _mk(2, 576, 768))
+    p_mn640 = _profile_geoflow_pascal(m, _mk(2, 480, 640))
+
+    rb_f3_960 = 4 * (2 * desc_ch * 90 * 120 + desc_ch * 45 * 80) * 4 / (1024.0 ** 2)
+    rb_f5_960 = rb_f3_960 + 4 * (2 * desc_ch * 60 * 80) * 4 / (1024.0 ** 2)
+    rb_f3_768 = 4 * (2 * desc_ch * 72 * 96 + desc_ch * 45 * 80) * 4 / (1024.0 ** 2)
+    rb_f3_640 = 4 * (2 * desc_ch * 60 * 80 + desc_ch * 45 * 80) * 4 / (1024.0 ** 2)
+
+    tier_c_f3 = _combine([p_mn960, p_w360], rb_f3_960)
+    tier_c_f5 = _combine([p_mn960, p_w360, p_pil480], rb_f5_960)
+    tier_d_f3_768 = _combine([p_mn768, p_w360], rb_f3_768)
+    tier_d_f3_640 = _combine([p_mn640, p_w360], rb_f3_640)
+
+    within = bool(
+        tier_c_f5["total_live_vram_gb"] <= float(vram_budget_gb)
+        and tier_d_f3_768["total_live_vram_gb"] <= float(vram_budget_gb)
+        and tier_c_f5["pascal_cores_ms"] <= float(tier_c_front5_budget_ms)
+        and tier_d_f3_768["pascal_cores_ms"] <= float(tier_d_front3_budget_ms)
+    )
+    return {
+        "tier_c_10hz_front3": tier_c_f3,
+        "tier_c_10hz_front5": tier_c_f5,
+        "tier_d_20hz_front3_768p": tier_d_f3_768,
+        "tier_d_20hz_front3_640p": tier_d_f3_640,
+        "within_pr3_gates": within,
+    }
+
 __all__ = [
     "CanonicalDepthPrior",
     "DWConvBlock",
@@ -1060,4 +1849,23 @@ __all__ = [
     "mixture_laplace_vel_loss",
     "rot6d_to_matrix",
     "side_overlap_scale_loss",
+    "AdaptiveTemporalStereoHead",
+    "BEAMNG_GPU_SHARE",
+    "CORESIDENT_SCALE",
+    "DepthFusionOutput",
+    "DescriptorRingBuffer",
+    "DynamicMaskedDepthFusion",
+    "GEOFLOW_BYPASS_SPEED_MPS",
+    "GVDGeoFlowFP32",
+    "KERNEL_LAUNCH_MS",
+    "PASCAL_PEAK_BW_GBS",
+    "PASCAL_PEAK_TFLOPS",
+    "PlaneSweepCostVolume",
+    "RingBufferSlot",
+    "TemporalStereoOutput",
+    "build_inverse_depth_planes",
+    "build_plane_sweep_grids",
+    "compute_foe_radius_map",
+    "estimate_geoflow_pr3_profile",
+    "temporal_stereo_fusion_loss",
 ]

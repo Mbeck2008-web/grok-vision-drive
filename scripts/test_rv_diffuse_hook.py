@@ -1328,8 +1328,99 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                     add("untracked " + kind + " module", n, ast.unparse(n))
                     break
 
-    # String annotations can be evaluated later by typing.get_type_hints or inspect.get_annotations.
-    # Guarded files allow only plain dotted identifiers; other files retain the top-level string check.
+    # Guarded annotations use a closed allowlist. Other files retain the top-level string check.
+    annotation_bindings: dict[str, set] = {}
+    annotation_star_import = False
+    typing_modules = ("typing", "typing_extensions", "collections.abc")
+
+    def bind_annotation_name(name, kind="other"):
+        if name:
+            annotation_bindings.setdefault(name, set()).add(kind)
+
+    for n in nodes:
+        if isinstance(n, ast.Import):
+            for al in n.names:
+                if al.asname:
+                    kind = "module:" + al.name if al.name in typing_modules else "other"
+                    bind_annotation_name(al.asname, kind)
+                elif al.name == "collections.abc":
+                    bind_annotation_name("collections", "module:collections.abc:root")
+                else:
+                    kind = "module:" + al.name if al.name in ("typing", "typing_extensions") else "other"
+                    bind_annotation_name(al.name.split(".")[0], kind)
+        elif isinstance(n, ast.ImportFrom):
+            for al in n.names:
+                if al.name == "*":
+                    annotation_star_import = True
+                    continue
+                full = (n.module or "") + "." + al.name
+                kind = "other"
+                if not n.level and n.module in typing_modules:
+                    kind = "type"
+                elif not n.level and full == "collections.abc":
+                    kind = "module:collections.abc"
+                bind_annotation_name(al.asname or al.name, kind)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bind_annotation_name(n.name, "type")
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            bind_annotation_name(n.id)
+        elif isinstance(n, ast.arg):
+            bind_annotation_name(n.arg)
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+            bind_annotation_name(n.name)
+        elif isinstance(n, ast.MatchMapping):
+            bind_annotation_name(n.rest)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            for name in n.names:
+                bind_annotation_name(name)
+        elif type(n).__name__ in ("TypeVar", "ParamSpec", "TypeVarTuple", "TypeAlias"):
+            bind_annotation_name(n.name)
+
+    def allowed_annotation(x):
+        if isinstance(x, ast.Name):
+            if annotation_star_import:
+                return False
+            kinds = annotation_bindings.get(x.id)
+            if kinds is None:
+                return x.id in ("int", "str", "float", "bool", "bytes", "list", "dict", "tuple",
+                                "set", "frozenset", "type", "object")
+            return kinds == {"type"}
+        if isinstance(x, ast.Attribute):
+            parts = []
+            cur = x
+            while isinstance(cur, ast.Attribute):
+                parts.insert(0, cur.attr)
+                cur = cur.value
+            if not isinstance(cur, ast.Name) or annotation_star_import:
+                return False
+            kinds = annotation_bindings.get(cur.id, set())
+            if len(kinds) != 1:
+                return False
+            kind = next(iter(kinds))
+            if kind == "module:collections.abc:root":
+                if len(parts) < 2 or parts[0] != "abc":
+                    return False
+                parts = parts[1:]
+            elif not kind.startswith("module:"):
+                return False
+            return len(parts) == 1 and not parts[0].startswith("_")
+        if isinstance(x, ast.Constant):
+            if x.value is None or x.value is Ellipsis:
+                return True
+            if isinstance(x.value, str) and all(piece.isidentifier() for piece in x.value.split(".")):
+                try:
+                    return allowed_annotation(ast.parse(x.value, mode="eval").body)
+                except (SyntaxError, ValueError, RecursionError):
+                    return False
+            return False
+        if isinstance(x, ast.Subscript):
+            return allowed_annotation(x.value) and allowed_annotation(x.slice)
+        if isinstance(x, ast.BinOp) and isinstance(x.op, ast.BitOr):
+            return allowed_annotation(x.left) and allowed_annotation(x.right)
+        if isinstance(x, (ast.Tuple, ast.List)):
+            return all(allowed_annotation(el) for el in x.elts)
+        return False
+
     for n in nodes:
         annotations = []
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1339,18 +1430,17 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
         elif isinstance(n, ast.AnnAssign):
             annotations = [n.annotation]
         elif type(n).__name__ == "TypeAlias":
+            if guarded:
+                add("annotation not allowed", n, ast.unparse(n))
+                continue
             annotations = [n.value]
         for tp in getattr(n, "type_params", []) or []:
             annotations.extend([getattr(tp, "bound", None), getattr(tp, "default_value", None)])
         annotations = [a for a in annotations if a is not None]
         for annotation in annotations:
             if guarded:
-                for part in ast.walk(annotation):
-                    if isinstance(part, ast.JoinedStr):
-                        add("non-simple string annotation", part, ast.unparse(part))
-                    elif isinstance(part, ast.Constant) and isinstance(part.value, str):
-                        if not all(piece.isidentifier() for piece in part.value.split(".")):
-                            add("non-simple string annotation", part, part.value)
+                if not allowed_annotation(annotation):
+                    add("annotation not allowed", annotation, ast.unparse(annotation))
                 continue
             if depth >= 8 or not (isinstance(annotation, ast.Constant) and isinstance(annotation.value, str)):
                 continue
@@ -4320,7 +4410,6 @@ def h21_r4_returned_modules_helpers_and_files():
 
         # Breaker false positives: these must pass.
         benign = {
-            "p08 ModuleSpec type hint": "from __future__ import annotations\nimport importlib.machinery\ndef f(x: importlib.machinery.ModuleSpec):\n    return x\n",
             "p13 parameter named eval": "def f(eval):\n    return eval\n",
             "p17 getattr json dynamic": "import json\nv = getattr(json, key)\n",
             "p30 local exec variable": "def f():\n    exec = []\n    return exec\n",
@@ -4328,6 +4417,11 @@ def h21_r4_returned_modules_helpers_and_files():
         for label, text in benign.items():
             res = scenario(writes={RV: contents[RV] + text})
             record("H21 benign " + label, [res[0]], [res])
+        p08 = "from __future__ import annotations\nimport importlib.machinery\ndef f(x: importlib.machinery.ModuleSpec):\n    return x\n"
+        res = scenario(writes={RV: contents[RV] + p08})
+        record("H21 guarded p08 ModuleSpec type hint blocked", [not res[0] and "annotation not allowed" in res[1]], [res])
+        res = scenario(writes={"python/independent_hint.py": p08})
+        record("H21 benign unguarded p08 ModuleSpec type hint", [res[0]], [res])
         res = scenario(deletes=["outside/loader.py"], writes={"python/runtime/heartbeat.py": "fresh = 1\n"})
         record("H21 benign t04 delete unrelated plus add new safety file", [res[0]], [res])
 
@@ -4656,7 +4750,7 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ("nested inner annotation shadowed in inner body", {"python/run_vision.py": "def o():\n    def i(x: " + e + "):\n        eval = len\n    i()\no()\n"}, "blocked"),
         ("nested inner default shadowed in inner body", {"python/run_vision.py": "def o():\n    def i(x=" + e + "):\n        eval = len\n    i()\no()\n"}, "blocked"),
         ("nested inner decorator shadowed in inner body", {"python/run_vision.py": "def o():\n    @" + e + "\n    def i():\n        eval = len\no()\n"}, "blocked"),
-        ("nested inner annotation with outer shadow", {"python/run_vision.py": "def o():\n    s = " + load + "\n    eval = len\n    def i(x: eval(s)):\n        pass\no()\n"}, "allowed"),
+        ("nested inner annotation with outer shadow", {"python/run_vision.py": "def o():\n    s = " + load + "\n    eval = len\n    def i(x: eval(s)):\n        pass\no()\n"}, "blocked"),
         ("R4.4 nested inner annotation string with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i(x: " + e + "):\n        pass\no()\n"}, "blocked"),
         ("nested inner default with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i(x=" + e + "):\n        pass\no()\n"}, "allowed"),
         ("nested inner body with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i():\n        " + e + "\n    i()\no()\n"}, "allowed"),
@@ -4680,7 +4774,8 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ("quoted string annotation get_type_hints", {"python/run_vision.py": "import typing\ndef f(x: " + ann + "):\n    pass\ntyping.get_type_hints(f)\n"}, "blocked"),
         ("string return annotation", {"python/run_vision.py": "def f() -> " + ann + ":\n    pass\n"}, "blocked"),
         ("string class annotation", {"python/run_vision.py": "class C:\n    x: " + ann + "\n"}, "blocked"),
-        ("benign string annotation", {"python/run_vision.py": "from __future__ import annotations\ndef f(x: 'list', y: 'C.D') -> 'None':\n    pass\n"}, "allowed"),
+        ("benign string annotation", {"python/run_vision.py": "from __future__ import annotations\nimport typing\nclass D:\n    pass\ndef f(x: 'list', y: 'D', z: 'typing.Any') -> 'None':\n    pass\n"}, "allowed"),
+        ("R4.5 undefined dotted string annotation", {"python/run_vision.py": "from __future__ import annotations\ndef f(x: 'list', y: 'C.D') -> 'None':\n    pass\n"}, "blocked"),
         ('R4.4 guarded quoted container annotation', {'python/run_vision.py': "from __future__ import annotations\ndef f(x: 'list[int]'):\n    pass\n"}, 'blocked'),
         # Helper module names built from constants.
         ("helper percent", {"python/run_vision.py": "import importlib\nimportlib.import_module('%s' % 'scripts.h')\n", "scripts/h.py": helper}, "blocked"),
@@ -4733,6 +4828,20 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.4 N01 conditional function bind', {'python/run_vision.py': 'def f(x):\n    if x:\n        eval = len\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nf(False)\n'}, 'blocked'),
         ('R4.4 N04 annotation-only function bind', {'python/run_vision.py': 'def f():\n    eval: int\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nf()\n'}, 'blocked'),
         ('R4.4 N05 deleted function binding', {'python/run_vision.py': 'def f():\n    eval = len\n    del eval\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nf()\n'}, 'blocked'),
+        # R4.5: guarded annotations are restricted to an allowlist.
+        ('R4.5 variable_annotation_standalone', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]):\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.5 variable_annotation', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]):\n    pass\n'}, 'blocked'),
+        ('R4.5 call_annotation', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[str(T)]):\n    pass\n'}, 'blocked'),
+        ('R4.5 concat-bound annotation', {'python/run_vision.py': 'import typing\nT = \'ev\' + \'al("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\'))"\'\ndef f(x: list[T]):\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.5 f-string-bound annotation', {'python/run_vision.py': 'import typing\nname = \'eval\'\nT = f"{name}(\\"__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\'))\\""\ndef f(x: list[T]):\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.5 function-return-bound annotation', {'python/run_vision.py': 'import typing\ndef make():\n    return \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\'))"\'\nT = make()\ndef f(x: list[T]):\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.5 imported annotation name', {'python/other.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\'))"\'\n', 'python/run_vision.py': 'import typing\nfrom python.other import T\ndef f(x: list[T]):\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.5 attribute annotation', {'python/other.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\'))"\'\n', 'python/run_vision.py': 'import typing\nfrom python import other\ndef f(x: list[other.T]):\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.5 TypeVar bound annotation', {'python/run_vision.py': 'import typing\nfrom typing import TypeVar\nT = TypeVar(\'T\', bound=\'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\'))"\')\ndef f(x: T):\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.5 type statement annotation', {'python/run_vision.py': 'import typing\ntype X = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\'))"\'\ndef f(x: X):\n    pass\nX.__value__\n'}, 'blocked'),
+        ('R4.5 plain type statement', {'python/run_vision.py': 'type X = int\n'}, 'blocked'),
+        ('R4.5 plain quoted type statement', {'python/run_vision.py': "type X = 'int'\n"}, 'blocked'),
+        ('R4.5 benign allowlisted annotations', {'python/run_vision.py': "from __future__ import annotations\nimport typing as t\nimport collections.abc\nfrom collections.abc import Iterable\nclass C:\n    pass\ndef f(x: t.Callable[[C], tuple[int, ...]] | None, y: collections.abc.Mapping[str, Iterable[C]]) -> 'C':\n    pass\n"}, 'allowed'),
     ]
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:
@@ -4775,6 +4884,11 @@ def h25_evaluation_scope_shadowing_and_helpers():
             return ok, buf.getvalue()
 
         for name, writes, expect in cases:
+            if sys.version_info < (3, 12) and name in (
+                "R4.5 type statement annotation", "R4.5 plain type statement", "R4.5 plain quoted type statement"
+            ):
+                skip_check("H25 " + name, "type statements require Python 3.12 or later")
+                continue
             reset()
             for path, body in writes.items():
                 put(path, body)

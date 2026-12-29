@@ -2426,6 +2426,129 @@ def test_exact_single_track_snapshot_vector_fields_roundtrip():
     assert BevMemorySnapshotV2.from_dict(e.to_dict()).to_json() == e.to_json()
 
 
+def test_exact_z_float32_and_snapshot_guard_boundaries():
+    import dataclasses
+    from python.perception import bev_memory as bm
+    f32max = float(np.finfo(np.float32).max)
+    a = bm._float_array([[f32max, -f32max]], (2,), "pos_xy")
+    assert a.tolist() == [[f32max, -f32max]]  # inclusive boundary
+    expect_error(bm._float_array, [[float(np.nextafter(f32max, np.inf)), 0.0]], (2,), "pos_xy")
+    s = GvdBevMem().update(0.0, EGO, None)
+    assert bm._nonfinite_snapshot_field(s) is None
+    for field in ("t_s", "horizon_s"):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            altered = dataclasses.replace(s, **{field: bad})
+            assert bm._nonfinite_snapshot_field(altered) == "t_s", (field, bad)
+
+
+
+def test_exact_z_rollback_invalidates_rebuilt_road_grid_cache():
+    import dataclasses
+    m = GvdBevMem()
+    for k in range(3):
+        m.update(0.1 * k, np.array([3.0 * k, 1.0, 0.0]), None)
+    q = np.array([[9.0, 1.0]])
+    h = np.array([[1.0, 0.0]])
+    assert not m.road_grid.query(q, h, max_dist=1.0)[0][0]
+    before = _cells(m.road_grid)
+    build = m._build_snapshot
+
+    def bad_snapshot(t):
+        assert m.road_grid.query(q, h, max_dist=1.0)[0][0]  # rebuild cache from the soon-to-be rejected state
+        return dataclasses.replace(build(t), t_s=float("nan"))
+
+    m._build_snapshot = bad_snapshot
+    expect_error(m.update, 0.3, np.array([9.0, 1.0, 0.0]), None)
+    del m._build_snapshot
+    assert _cells(m.road_grid) == before
+    assert m.last_t == 0.1 * 2
+    assert not m.road_grid.query(q, h, max_dist=1.0)[0][0]
+
+
+def test_exact_z_position_only_kalman_update_state_and_covariance():
+    m = GvdBevMem()
+    for k in range(3):
+        m.update(0.1 * k, EGO, pack([det([300.0 + 0.4 * k, 200.0 + 0.3 * k], NO_VEL)]))
+    captured = {}
+    predict = m._predict
+
+    def capture(dt):
+        predict(dt)
+        captured["X"] = m.X[0].copy()
+        captured["P"] = m.P[0].copy()
+
+    m._predict = capture
+    z = np.array([301.4, 201.1])
+    s = m.update(0.3, EGO, pack([det(z, NO_VEL)]))
+    assert s.track_id.tolist() == [1]
+    X1, P1 = captured["X"], captured["P"]
+    H = np.zeros((2, 4)); H[0, 0] = H[1, 1] = 1.0
+    R = range_aware_R_xy(z[None, :], EGO[:2])[0]
+    K = P1 @ H.T @ np.linalg.solve(H @ P1 @ H.T + R, np.eye(2))
+    X2 = X1 + K @ (z - H @ X1)
+    P2 = (np.eye(4) - K @ H) @ P1
+    P2 = 0.5 * (P2 + P2.T)
+    np.testing.assert_allclose(m.X[0], X2, atol=1e-9)
+    np.testing.assert_allclose(m.P[0], P2, atol=1e-9)
+
+
+def test_exact_z_grid_expiry_uses_time_not_sequence():
+    g = FastRoadTangentGrid()
+    g.add_observation(1, 0.0, 0.0, 100.0)
+    g.add_observation(1, 3.0, 0.0, 100.0)
+    assert (0, 0) in g.cells
+    g.add_observation(2, 500.0, 500.0, 120.0)
+    assert (0, 0) in g.cells  # 20 s old, although its sequence number is small
+    g.add_observation(2, 500.0, 500.0, 162.0)
+    assert (0, 0) not in g.cells
+
+
+def test_exact_z_grid_blend_direction_uses_y_tangent_not_curvature():
+    g = _exact_grid([((1, 0), 5.0, 1.0, 0.0, 1.0)])
+    g.cells[(1, 0)][4] = -0.1
+    g.add_observation(9, 5.0, -2.0, 0.0)
+    g.add_observation(9, 5.0, 1.0, 0.1)
+    c = g.cells[(1, 0)]
+    assert c[5] == 2.0, c
+    np.testing.assert_allclose(c[2:4], [0.0, 1.0], atol=1e-11)
+
+
+def test_exact_z_grid_query_x_distance_and_strict_direction_threshold():
+    g = _exact_grid([((0, 0), 2.0, 2.0, 1.0, 0.0)])
+    ok, _, _, _ = g.query(np.array([[6.0, 2.0], [-2.0, 2.0]]), np.array([[1.0, 0.0], [1.0, 0.0]]), max_dist=4.0)
+    assert ok.tolist() == [True, True]
+    ok, _, _, _ = g.query(np.array([[6.0, 2.0], [-2.0, 2.0]]), np.array([[1.0, 0.0], [1.0, 0.0]]), max_dist=3.9)
+    assert ok.tolist() == [False, False]
+    # |dot| must be strictly greater than 0.65
+    hd = np.array([[0.65, math.sqrt(1.0 - 0.65**2)], [-0.65, math.sqrt(1.0 - 0.65**2)], [0.650001, math.sqrt(1.0 - 0.650001**2)]])
+    ok, _, _, _ = g.query(np.tile([[2.0, 2.0]], (3, 1)), hd)
+    assert ok.tolist() == [False, False, True], ok
+
+
+def test_exact_z_grid_aligned_cell_has_zero_direction_penalty():
+    g = _exact_grid([
+        ((1, 1), 6.0, 6.0, -1.0, 0.0),                    # opposite: score 0 + 12
+        ((2, 1), 6.0 + math.sqrt(11.995), 6.0, 1.0, 0.0), # aligned: score 11.995
+    ])
+    g.cells[(1, 1)][4] = 0.07
+    g.cells[(2, 1)][4] = 0.03
+    ok, _, curv, _ = g.query(np.array([[6.0, 6.0]]), np.array([[1.0, 0.0]]))
+    assert ok.tolist() == [True]
+    assert abs(curv[0] - 0.03) < 1e-12, curv
+
+
+def test_exact_z_grid_opposite_direction_penalty_is_twelve():
+    g = _exact_grid([
+        ((1, 1), 6.0, 6.0, -1.0, 0.0),                  # opposite: score 12
+        ((2, 1), 6.0 + math.sqrt(12.5), 6.0, 1.0, 0.0), # aligned: score 12.5
+    ])
+    g.cells[(1, 1)][4] = 0.07
+    g.cells[(2, 1)][4] = 0.03
+    ok, _, curv, _ = g.query(np.array([[6.0, 6.0]]), np.array([[1.0, 0.0]]))
+    assert ok.tolist() == [True]
+    assert abs(curv[0] - (-0.07)) < 1e-12, curv
+
+
 def _main() -> int:
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = skipped = 0

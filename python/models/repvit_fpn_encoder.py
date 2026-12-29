@@ -77,8 +77,13 @@ class RepViTFPNConfig:
             )
         if self.token_dim <= 0 or self.gru_hidden_dim <= 0:
             raise ValueError("token_dim and gru_hidden_dim must be positive.")
-        if self.live_vram_budget_gb <= 0.0 or self.hard_vram_cap_gb <= 0.0:
-            raise ValueError("VRAM budgets must be positive.")
+        if not (
+            math.isfinite(self.live_vram_budget_gb)
+            and math.isfinite(self.hard_vram_cap_gb)
+            and self.live_vram_budget_gb > 0.0
+            and self.hard_vram_cap_gb > 0.0
+        ):
+            raise ValueError("VRAM budgets must be finite and positive.")
         if self.live_vram_budget_gb > self.hard_vram_cap_gb:
             raise ValueError("live_vram_budget_gb cannot exceed hard_vram_cap_gb.")
 
@@ -125,7 +130,7 @@ def assert_pascal_fp32(
     """Validate input tensor for strict Pascal SM 6.1 pure-FP32 execution.
 
     Rejects non-tensors, non-float32 dtypes, non-4D shapes, H/W < 32 or not
-    divisible by 32, and non-finite (NaN/Inf) entries unless sanitize_nonfinite=True.
+    divisible by 16, and non-finite (NaN/Inf) entries unless sanitize_nonfinite=True.
     """
     if not isinstance(x, torch.Tensor):
         raise TypeError(f"Expected torch.Tensor input, got {type(x).__name__}.")

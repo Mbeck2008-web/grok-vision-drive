@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# gvd-ci: requires torch
 """Adversarial & property-based test suite for RepViT-M1.1 + FPN96 + Stride-4 Depth + Temporal GRU.
 
 Run standalone or via pytest:
@@ -12,6 +13,7 @@ import math
 import random
 import sys
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -19,7 +21,9 @@ if str(_REPO_ROOT) not in sys.path:
 
 import torch
 
+from python.models import repvit_fpn_encoder as encoder_module
 from python.models.repvit_fpn_encoder import (
+    PYTORCH_CTX_AND_ALLOC_MB,
     ConvBN,
     FPN96Neck,
     RepViTBlock,
@@ -464,6 +468,174 @@ def test_timm_loader_missing_dependency_clean_error() -> None:
             sys.modules["timm"] = saved
 
 
+def test_config_rejects_nonfinite_vram_budgets() -> None:
+    """Both VRAM budget fields must reject NaN, +Inf, and -Inf."""
+    for field_name in ("live_vram_budget_gb", "hard_vram_cap_gb"):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            try:
+                RepViTFPNConfig(**{field_name: bad})
+            except ValueError:
+                continue
+            raise AssertionError(f"Expected ValueError for {field_name}={bad}")
+    # Finite positive budgets remain valid.
+    cfg = RepViTFPNConfig(live_vram_budget_gb=0.60, hard_vram_cap_gb=4.00)
+    assert cfg.live_vram_budget_gb == 0.60 and cfg.hard_vram_cap_gb == 4.00
+
+
+def test_repvit_block_preserves_ffn_residual() -> None:
+    """S10: a zero FFN output must leave the token-mixer output unchanged."""
+    with torch.random.fork_rng():
+        torch.manual_seed(1010)
+        block = RepViTBlock(16, use_se=False).eval()
+        x = torch.randn(1, 16, 8, 8, dtype=torch.float32)
+    with torch.no_grad():
+        block.fc2.conv.weight.zero_()
+        if block.fc2.conv.bias is not None:
+            block.fc2.conv.bias.zero_()
+        assert block.fc2.bn is not None
+        block.fc2.bn.running_mean.zero_()
+        block.fc2.bn.bias.zero_()
+        expected = block.token_mixer(x)
+        actual = block(x)
+        assert torch.equal(block.fc2(block.act(block.fc1(expected))), torch.zeros_like(expected))
+        assert expected.abs().max().item() > 1e-4
+        assert torch.equal(actual, expected), f"FFN residual dropped: max diff {(actual - expected).abs().max().item()}"
+
+        block.fuse()
+        assert block.fc2.conv.bias is not None
+        assert torch.count_nonzero(block.fc2.conv.weight).item() == 0
+        assert torch.count_nonzero(block.fc2.conv.bias).item() == 0
+        fused_expected = block.token_mixer(x)
+        assert torch.equal(block(x), fused_expected)
+        assert (fused_expected - expected).abs().max().item() < 1e-4
+
+
+def test_fpn_rejects_wrong_feature_count() -> None:
+    """S12: FPN96Neck requires exactly four feature maps."""
+    fpn = FPN96Neck(in_dims=(8, 8, 8, 8), fpn_channels=8).eval()
+    feats = [torch.zeros(1, 8, 16 // (2 ** i), 16 // (2 ** i), dtype=torch.float32) for i in range(4)]
+    with torch.no_grad():
+        assert set(fpn(feats)) == {"p2", "p3", "p4", "p5"}
+        for bad in (feats[:3], feats + [torch.zeros(1, 8, 1, 1, dtype=torch.float32)]):
+            try:
+                fpn(bad)
+            except ValueError as exc:
+                assert "Expected 4 backbone feature maps" in str(exc)
+                continue
+            raise AssertionError(f"Expected ValueError for {len(bad)} feature maps")
+
+
+def test_depth_and_sky_channels_are_independent() -> None:
+    """S13: channel 0 drives metric depth and channel 1 drives the sky logit."""
+    with torch.random.fork_rng():
+        torch.manual_seed(1013)
+        head = Stride4MetricDepthHead(fpn_channels=8, hidden_channels=8).eval()
+        x = torch.randn(1, 8, 4, 6, dtype=torch.float32)
+        features = torch.randn(8, dtype=torch.float32)
+
+    out_conv = head.head[2]
+    with torch.no_grad():
+        base_depth, base_sky = head(x)
+        original_weight = out_conv.weight.detach().clone()
+        original_bias = out_conv.bias.detach().clone()
+
+        out_conv.weight[1, :, 0, 0].add_(features)
+        out_conv.bias[1] += 2.0
+        depth_1, sky_1 = head(x)
+        assert torch.equal(depth_1, base_depth)
+        assert (sky_1 - base_sky).abs().max().item() > 1e-3
+        assert torch.equal(sky_1, head.head(x)[:, 1:2])
+
+        out_conv.weight.copy_(original_weight)
+        out_conv.bias.copy_(original_bias)
+        out_conv.weight[0, :, 0, 0].add_(features)
+        out_conv.bias[0] += 2.0
+        depth_0, sky_0 = head(x)
+        assert (depth_0 - base_depth).abs().max().item() > 1e-3
+        assert torch.equal(sky_0, base_sky)
+
+
+def test_depth_extreme_logits_respect_exact_bounds() -> None:
+    """S14: FP32 rounding at saturated depth logits must not escape the depth bounds."""
+    default = Stride4MetricDepthHead(fpn_channels=8, hidden_channels=8).eval()
+    assert (default.min_depth_m, default.max_depth_m) == (0.5, 120.0)
+
+    for bounds in (None, (0.3, 80.0)):
+        if bounds is None:
+            head = default
+            lo, hi = 0.5, 120.0
+        else:
+            lo, hi = bounds
+            head = Stride4MetricDepthHead(fpn_channels=8, hidden_channels=8, min_depth_m=lo, max_depth_m=hi).eval()
+        x = torch.zeros(1, 8, 4, 4, dtype=torch.float32)
+        for logit, boundary in ((100.0, hi), (-100.0, lo)):
+            with torch.no_grad():
+                for p in head.parameters():
+                    p.zero_()
+                head.head[2].bias[0] = logit
+                assert float(head.head(x)[:, 0:1].flatten()[0]) == logit
+                depth, _ = head(x)
+            assert torch.isfinite(depth).all()
+            assert (depth >= lo).all(), f"depth {depth.min().item()!r} below {lo} at logit {logit}"
+            assert (depth <= hi).all(), f"depth {depth.max().item()!r} above {hi} at logit {logit}"
+            assert torch.equal(depth, torch.full_like(depth, boundary))
+
+
+def test_temporal_gru_uses_every_pyramid_level() -> None:
+    """S17: every FPN level, including stride-4 p2, must affect temporal GRU outputs."""
+    with torch.random.fork_rng():
+        torch.manual_seed(1017)
+        gru = SpatialTokenTemporalGRU(fpn_channels=8, grid_h=4, grid_w=6, token_dim=16, hidden_dim=24).eval()
+        pyramid = {
+            key: torch.randn(1, 8, 16 // (2 ** i), 24 // (2 ** i), dtype=torch.float32)
+            for i, key in enumerate(("p2", "p3", "p4", "p5"))
+        }
+    with torch.no_grad():
+        base = gru(pyramid)
+        for key in ("p2", "p3", "p4", "p5"):
+            changed = dict(pyramid)
+            changed[key] = pyramid[key].clone()
+            # Perturb the upper-left spatial region so multi-scale structure is preserved.
+            region = changed[key][:, :, : max(1, changed[key].shape[2] // 2), : max(1, changed[key].shape[3] // 2)]
+            region.add_(3.0)
+            out = gru(changed)
+            for idx, name in enumerate(("spatial_tokens", "temporal_tokens", "hidden_state")):
+                diff = (out[idx] - base[idx]).abs().max().item()
+                assert diff > 1e-6, f"Perturbing {key} did not change {name} (diff={diff})"
+
+
+def test_vram_budget_includes_context_overhead() -> None:
+    """S18: estimated VRAM includes exactly 280 MB of CUDA context and allocator overhead."""
+    assert PYTORCH_CTX_AND_ALLOC_MB == 280.0
+    model = RepViTFPNEncoder(_make_small_config()).eval()
+    for h, w, b in ((480, 640, 1), (720, 960, 1), (720, 960, 2)):
+        rep = model.estimate_vram_budget(h, w, batch_size=b)
+        assert rep.estimated_vram_gb > PYTORCH_CTX_AND_ALLOC_MB / 1024.0
+
+        param_mb = sum(p.numel() for p in model.parameters()) * 4.0 / (1024.0 ** 2)
+        act_mb = max(
+            b * 8 * (h // 2) * (w // 2),
+            b * 32 * (h // 4) * (w // 4),
+            b * 64 * (h // 8) * (w // 8),
+            b * 128 * (h // 16) * (w // 16),
+            b * 256 * math.ceil(h / 32) * math.ceil(w / 32),
+        ) * 4.0 / (1024.0 ** 2)
+        assert abs(rep.param_mb - param_mb) <= 0.0005
+        assert abs(rep.peak_activation_mb - act_mb) <= 0.0005
+        expected_gb = (param_mb + act_mb * 2.5 + 280.0) / 1024.0
+        assert rep.estimated_vram_gb == round(expected_gb, 4)
+        context_mb = rep.estimated_vram_gb * 1024.0 - param_mb - act_mb * 2.5
+        assert abs(context_mb - 280.0) <= 0.00005 * 1024.0 + 1e-9
+
+        with mock.patch.object(encoder_module, "PYTORCH_CTX_AND_ALLOC_MB", 0.0):
+            without_context = estimate_vram_budget(model, h, w, batch_size=b)
+        assert without_context.estimated_vram_gb == round((param_mb + act_mb * 2.5) / 1024.0, 4)
+        delta_mb = (rep.estimated_vram_gb - without_context.estimated_vram_gb) * 1024.0
+        assert abs(delta_mb - 280.0) <= 0.0001 * 1024.0 + 1e-9
+        assert without_context.param_mb == rep.param_mb
+        assert without_context.peak_activation_mb == rep.peak_activation_mb
+
+
 def _check_property_case(h_mult: int, w_mult: int, min_d: float, max_d: float, r0: bool, r1: bool) -> None:
     h = h_mult * 32
     w = w_mult * 32
@@ -524,6 +696,13 @@ def main() -> int:
         test_metric_depth_invariants_and_gradient_flow,
         test_temporal_gru_state_carry_reset_and_validation,
         test_fpn_top_down_fusion_propagates_deep_context,
+        test_config_rejects_nonfinite_vram_budgets,
+        test_repvit_block_preserves_ffn_residual,
+        test_fpn_rejects_wrong_feature_count,
+        test_depth_and_sky_channels_are_independent,
+        test_depth_extreme_logits_respect_exact_bounds,
+        test_temporal_gru_uses_every_pyramid_level,
+        test_vram_budget_includes_context_overhead,
         test_timm_loader_missing_dependency_clean_error,
         test_property_shapes_depth_and_reset,
     ]

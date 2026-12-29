@@ -24,12 +24,13 @@ import ast
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -111,7 +112,101 @@ def is_heavy(path: Path, timeouts: dict[str, int] | None = None) -> bool:
     return HEAVY_SRC_RE.search(src) is not None
 
 
+ALWAYS_RUN = {
+    "test_rv_diffuse_hook.py",
+    "test_rv_safety_isolation.py",
+    "test_planning_safety_fuzz.py",
+    "test_cp1252_prints.py",
+    "test_rv_contract.py",
+    "test_offline_suite.py",
+}
+SCAN_NAMES = {"walk", "fwalk", "glob", "rglob", "iglob", "listdir", "scandir", "iterdir",
+              "walk_packages", "iter_modules"}
+
 # ------------------------------------------------------------------ execution
+_PROC_LOCK = threading.RLock()
+_ACTIVE: set = set()
+_CANCELLED = False
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _spawn_options() -> dict:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
+    return {"start_new_session": True}
+
+
+def _posix_descendants(pid: int) -> list[tuple[int, int]]:
+    """(pid, process group) of descendants, including those in their own sessions (Linux /proc)."""
+    children: dict[int, list[tuple[int, int]]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for e in entries:
+        if not e.isdigit():
+            continue
+        try:
+            with open("/proc/" + e + "/stat", "rb") as fh:
+                text = fh.read().decode("ascii", "replace")
+            rest = text[text.rfind(")") + 2:].split()
+            children.setdefault(int(rest[1]), []).append((int(e), int(rest[2])))
+        except (OSError, ValueError, IndexError):
+            continue
+    out: list[tuple[int, int]] = []
+    stack = [pid]
+    seen = {pid}
+    while stack:
+        for child, group in children.get(stack.pop(), ()):
+            if child not in seen:
+                seen.add(child)
+                out.append((child, group))
+                stack.append(child)
+    return out
+
+
+def _kill_tree(proc) -> None:
+    """Kill a test process and every process it started."""
+    if os.name == "nt":
+        try:
+            killed = subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            if killed.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    descendants = _posix_descendants(proc.pid)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    own = os.getpgrp()
+    for child, group in descendants:
+        try:
+            if group not in (own, proc.pid) and group > 1:
+                os.killpg(group, signal.SIGKILL)
+            else:
+                os.kill(child, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _cancel_all() -> None:
+    global _CANCELLED
+    with _PROC_LOCK:
+        _CANCELLED = True
+        active = list(_ACTIVE)
+        for proc in active:
+            _kill_tree(proc)
+
 @dataclass
 class Result:
     label: str
@@ -139,22 +234,25 @@ def run_captured(cmd: list[str], label: str, data_root: Path | None) -> Result:
             env[TEST_DATA_ENV] = str(data_dir)
         env["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
         env.setdefault("PYTHONUNBUFFERED", "1")
-        proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                start_new_session=(os.name == "posix"))
+        with _PROC_LOCK:
+            if _CANCELLED:
+                raise _Cancelled()
+            proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    **_spawn_options())
+            _ACTIVE.add(proc)
         try:
             out, _ = proc.communicate(timeout=timeout_s)
             rc = proc.returncode
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                if os.name == "posix":
-                    import signal
-                    os.killpg(proc.pid, signal.SIGKILL)
-                else:
-                    proc.kill()
-            except OSError:
-                pass
+            _kill_tree(proc)
             out, _ = proc.communicate()
+        except BaseException:
+            _kill_tree(proc)
+            raise
+        finally:
+            with _PROC_LOCK:
+                _ACTIVE.discard(proc)
         downloaded = torch_hub_files(env)
         skips = read_skips(skip_log)
     finally:
@@ -196,30 +294,60 @@ class Gate:
             self.cv.notify_all()
 
 
+def _shutdown_workers() -> None:
+    """After cancelling: give workers a short time to remove their temp folders."""
+    deadline = time.time() + 5
+    for t in threading.enumerate():
+        if t.name.startswith("gvd-suite"):
+            t.join(max(0.0, deadline - time.time()))
+
+
 def execute(jobs: list[tuple[Path, list[str]]], data_root: Path | None, workers: int, parallel: bool) -> dict[str, Result]:
+    global _CANCELLED
     results: dict[str, Result] = {}
-    if not parallel or workers <= 1:
-        for path, cmd in jobs:
-            results[path.name] = run_captured(cmd, path.name, data_root)
-        return results
-    gate = Gate(workers)
-    heavy = {p.name: is_heavy(p) for p, _ in jobs}
-    # longest first: heavy (long timeouts / training) ahead, then larger sources first
-    order = sorted(jobs, key=lambda j: (not heavy[j[0].name], -suite.SCRIPT_TIMEOUT_S.get(j[0].name, 0), -_size(j[0])))
+    try:
+        if not parallel or workers <= 1:
+            for path, cmd in jobs:
+                results[path.name] = run_captured(cmd, path.name, data_root)
+            return results
+        gate = Gate(workers)
+        heavy = {p.name: is_heavy(p) for p, _ in jobs}
+        # longest first: heavy (long timeouts / training) ahead, then larger sources first
+        order = sorted(jobs, key=lambda j: (not heavy[j[0].name], -suite.SCRIPT_TIMEOUT_S.get(j[0].name, 0), -_size(j[0])))
 
-    def work(path: Path, cmd: list[str]) -> None:
-        ex = heavy[path.name]
-        gate.acquire(ex)
+        def work(path: Path, cmd: list[str]) -> None:
+            ex = heavy[path.name]
+            gate.acquire(ex)
+            try:
+                if _CANCELLED:
+                    return
+                results[path.name] = run_captured(cmd, path.name, data_root)
+            except _Cancelled:
+                return
+            finally:
+                gate.release(ex)
+
+        pool = ThreadPoolExecutor(max_workers=workers + 1, thread_name_prefix="gvd-suite")
         try:
-            results[path.name] = run_captured(cmd, path.name, data_root)
-        finally:
-            gate.release(ex)
-
-    with ThreadPoolExecutor(max_workers=workers + 1) as pool:
-        futs = [pool.submit(work, p, c) for p, c in order]
-        for f in futs:
-            f.result()
-    return results
+            futs = [pool.submit(work, p, c) for p, c in order]
+            pending = set(futs)
+            while pending:
+                done, pending = wait(pending, timeout=0.2, return_when=FIRST_EXCEPTION)
+                for f in done:
+                    f.result()
+        except BaseException:
+            _cancel_all()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        return results
+    except BaseException as exc:
+        _cancel_all()
+        _shutdown_workers()
+        if isinstance(exc, KeyboardInterrupt):
+            print(f"{TAG} interrupted; stopped all test process groups", flush=True)
+            raise SystemExit(130)
+        raise
 
 
 def _size(p: Path) -> int:
@@ -238,7 +366,7 @@ class Selection:
 
 
 def always_run(names: list[str]) -> list[str]:
-    return [n for n in names if ALWAYS_RE.search(n)]
+    return [n for n in names if n in ALWAYS_RUN or ALWAYS_RE.search(n)]
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -291,6 +419,32 @@ def _module_index(repo: Path) -> dict[str, str]:
 class FileInfo:
     deps: set[str]
     unsure: bool
+    scans: bool = False
+
+
+def _scans_repo(tree: ast.AST) -> bool:
+    """True when the file lists or walks directories or asks git for the file list."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr == "walk" and isinstance(node.value, ast.Name) and node.value.id == "ast":
+                continue
+            if node.attr in SCAN_NAMES:
+                return True
+        elif isinstance(node, ast.Name):
+            if node.id in SCAN_NAMES:
+                return True
+        elif isinstance(node, ast.Import):
+            if any(a.name.split(".")[0] in ("glob", "pkgutil") for a in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] in ("glob", "pkgutil"):
+                return True
+            if any(a.name in SCAN_NAMES for a in node.names):
+                return True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if any(k in node.value for k in ("ls-files", "ls-tree", "git grep", "git diff", "git status")):
+                return True
+    return False
 
 
 def _analyze(repo: Path, rel: str, idx: dict[str, str]) -> FileInfo:
@@ -302,9 +456,25 @@ def _analyze(repo: Path, rel: str, idx: dict[str, str]) -> FileInfo:
     unsure = False
     pkg = rel[:-3].split("/")[:-1]
 
+    seen_parent: dict[str, list[str]] = {}
+
     def add(mod: str | None) -> None:
-        if mod and mod in idx:
-            deps.add(idx[mod])
+        if not mod:
+            return
+        bits = mod.split(".")
+        for i in range(1, len(bits) + 1):
+            prefix = ".".join(bits[:i])
+            hit = idx.get(prefix)
+            if hit:
+                deps.add(hit)
+                if hit not in seen_parent:
+                    parts = hit.split("/")
+                    seen_parent[hit] = [
+                        "/".join(parts[:j]) + "/__init__.py"
+                        for j in range(1, len(parts))
+                        if (repo / ("/".join(parts[:j]) + "/__init__.py")).is_file()
+                    ]
+                deps.update(seen_parent[hit])
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -361,7 +531,31 @@ def _analyze(repo: Path, rel: str, idx: dict[str, str]) -> FileInfo:
     )
     if src_has_sub:
         unsure = True
-    return FileInfo(deps, unsure)
+    return FileInfo(deps, unsure, _scans_repo(tree))
+
+
+def _closure_unsure(rel: str, info) -> bool:
+    """A test is kept when it scans the repo, directly or through helper modules.
+
+    Unparsed code anywhere in the dependency closure also keeps the test.
+    Dynamic imports and subprocesses are followed through helper scripts;
+    product modules that use them are covered when the changed file itself
+    uses them (that change falls back to the full suite).
+    """
+    seen: set[str] = set()
+    stack = [rel]
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        fi = info(cur)
+        if fi.scans:
+            return True
+        if cur != rel and fi.unsure and not cur.startswith("python/"):
+            return True
+        stack.extend(fi.deps)
+    return False
 
 
 RUNNER_FILES = {"scripts/run_offline_suite.py", "scripts/run_offline_parallel.py", "scripts/gvd_test_env.py"}
@@ -397,6 +591,10 @@ def select_changed(repo: Path, ref: str) -> Selection:
             return full(f"runner file changed: {path}")
         if name == "conftest.py":
             return full(f"conftest changed: {path}")
+        if name == "__init__.py":
+            return full(f"package init changed: {path}")
+        if name in ("sitecustomize.py", "usercustomize.py"):
+            return full(f"python startup file changed: {path}")
         if name == "test_rv_diffuse_hook.py":
             return full(f"hook test changed: {path}")
         if not path.endswith(".py"):
@@ -415,25 +613,30 @@ def select_changed(repo: Path, ref: str) -> Selection:
             rev.setdefault(d, set()).add(rel)
 
     affected: set[str] = set()
+    test_files = {"scripts/" + t for t in py_tests}
     for path in changed_py:
         fi = info(path)
         if fi.unsure:
             return full(f"changed file has dynamic import / subprocess / unparsed code: {path}")
         if path.startswith("scripts/") and not Path(path).name.startswith("test_") and path not in rev:
             return full(f"scripts/ file not imported by anything resolvable: {path}")
+        reached: set[str] = set()
         stack = [path]
         while stack:
             cur = stack.pop()
-            if cur in affected:
+            if cur in reached:
                 continue
-            affected.add(cur)
+            reached.add(cur)
             stack.extend(rev.get(cur, ()))
+        if not (reached & test_files):
+            return full(f"no test reaches changed file in the import graph: {path}")
+        affected.update(reached)
 
     always = set(always_run(py_tests)) | set(lua_tests)
     selected: list[str] = []
     for t in py_tests:
         rel = "scripts/" + t
-        if t in always or rel in affected or info(rel).unsure:
+        if t in always or rel in affected or info(rel).unsure or _closure_unsure(rel, info):
             selected.append(t)
     selected.extend(lua_tests)
     return Selection(selected, False, f"{len(changed_py)} .py file(s) changed")
@@ -461,6 +664,27 @@ def main(argv: list[str] | None = None) -> None:
     if not args.parallel and not args.changed_since:
         suite.main()
         return
+
+    if threading.current_thread() is not threading.main_thread():
+        _main_optin(args)
+        return
+
+    def on_term(signum, frame):
+        _cancel_all()
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, on_term)
+    try:
+        _main_optin(args)
+    except KeyboardInterrupt:
+        _cancel_all()
+        print(f"{TAG} interrupted; stopped all test process groups", flush=True)
+        raise SystemExit(130)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _main_optin(args: argparse.Namespace) -> None:
 
     py_tests = sorted(p for p in SCRIPTS.glob("test_*.py") if p.is_file())
     lua_tests = sorted(p for p in SCRIPTS.glob("test_*.lua") if p.is_file())

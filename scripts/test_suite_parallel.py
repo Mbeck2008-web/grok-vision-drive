@@ -370,10 +370,334 @@ def test_always_run_real_repo() -> None:
     check("always-run includes every safety/aeb/heartbeat/engage/deadman test", safety <= always, str(sorted(safety - always)))
 
 
+
+# ---------------------------------------------------------------- R2 regressions
+def _cli_select(repo: Path):
+    b = run(repo, "run_offline_parallel.py", "--changed-since", "HEAD", "--list-selected")
+    lines = b.stdout.decode(errors="replace").splitlines()
+    return (lines[0] if lines else ""), set(lines[1:])
+
+
+def _r2_repo(td: Path) -> Path:
+    tests = {
+        "test_cipv_signed.py": "from python.perception.cipv import select_cipv\n",
+        "test_cp1252_prints.py": "from pathlib import Path\nfor p in Path('python').rglob('*.py'):\n    print(p.read_text())\n",
+        "test_unrelated.py": "print('unrelated')\n",
+    }
+    extra = {
+        "python/tools/__init__.py": "",
+        "python/perception/__init__.py": "",
+        "python/perception/cipv.py": "select_cipv = 1\n",
+    }
+    repo = make_repo(td, tests, extra)
+    (repo / ".gitignore").write_text("__pycache__/\n")
+    git(repo, "init", "-q")
+    commit_all(repo, "base")
+    return repo
+
+
+def _r2_case(label: str, rel: str, body: str, required: str) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        repo = _r2_repo(Path(td))
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        old = p.read_text() if p.exists() else ""
+        p.write_text(old + body)
+        line, names = _cli_select(repo)
+        all_tests = {q.name for q in (repo / "scripts").glob("test_*.py")}
+        check(f"R2 repro {label}: fallback to full suite",
+              "fallback to full suite" in line and names == all_tests and required in names,
+              f"{line!r} selected={sorted(names)}")
+
+
+def test_r2_repro_a_orphan_module() -> None:
+    _r2_case("A orphan module", "python/skeptic_probe_orphan.py", "print('bad')\n", "test_cp1252_prints.py")
+
+
+def test_r2_repro_b_orphan_package() -> None:
+    _r2_case("B orphan package init", "python/tools/__init__.py", "print('bad')\n", "test_cp1252_prints.py")
+
+
+def test_r2_repro_c_root_package() -> None:
+    _r2_case("C root package init", "python/__init__.py", "raise RuntimeError('skeptic probe')\n", "test_cipv_signed.py")
+
+
+def test_r2_repro_d_nested_package() -> None:
+    _r2_case("D nested package init", "python/perception/__init__.py", "raise RuntimeError('skeptic probe')\n", "test_cipv_signed.py")
+
+
+def test_r2_parent_edges_and_unreached() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        extra = {
+            "python/pkg/__init__.py": "",
+            "python/pkg/sub/__init__.py": "",
+            "python/pkg/sub/leaf.py": "X = 1\n",
+            "python/pkg/sub/rel.py": "from .leaf import X\n",
+            "python/pkg/up.py": "from .sub.leaf import X\n",
+            "python/pkg/deep.py": "",
+        }
+        tests = {
+            "test_from.py": "from python.pkg.sub.leaf import X\n",
+            "test_from_bare.py": "from pkg.sub import leaf\n",
+            "test_island.py": "print(1)\n",
+        }
+        repo = make_repo(Path(td), tests, extra)
+        (repo / ".gitignore").write_text("__pycache__/\n")
+        git(repo, "init", "-q")
+        commit_all(repo)
+        idx = par._module_index(repo)
+        want = {"python/__init__.py", "python/pkg/__init__.py", "python/pkg/sub/__init__.py"}
+        for f in ("scripts/test_from.py", "python/pkg/sub/rel.py", "python/pkg/up.py"):
+            got = par._analyze(repo, f, idx).deps
+            need = want if f != "python/pkg/sub/rel.py" else {"python/pkg/sub/__init__.py"}
+            check(f"R2 parent package edges: {f}", need <= got, f"missing={sorted(need - got)} got={sorted(got)}")
+        got = par._analyze(repo, "scripts/test_from_bare.py", idx).deps
+        check("R2 parent package edges: bare package import", want <= got, str(sorted(got)))
+        for rel in ("python/pkg/deep.py", "tools/outside.py", "root_module.py"):
+            p = repo / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("Y = 2\n")
+        # a module imported only by another unreachable module is still reached by no test
+        (repo / "python/pkg/deep.py").write_text("from python.pkg import unused_child\n")
+        sel = par.select_changed(repo, "HEAD")
+        check("R2 unreached python/other files fall back", sel.fallback, sel.reason)
+    with tempfile.TemporaryDirectory() as td:
+        repo = deps_repo(Path(td))
+        (repo / "python/lonely.py").write_text("Y = 4\n")
+        sel = par.select_changed(repo, "HEAD")
+        check("R2 modified unreached module falls back", sel.fallback and "python/lonely.py" in sel.reason, sel.reason)
+        git(repo, "checkout", "-q", "--", ".")
+        (repo / "python/island_helper.py").write_text("Z = 1\n")
+        (repo / "python/lonely.py").write_text("import python.island_helper\n")
+        sel = par.select_changed(repo, "HEAD")
+        check("R2 module reached only by untested module falls back", sel.fallback, sel.reason)
+
+
+def test_r2_repo_scanners_always_run() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        repo = deps_repo(Path(td))
+        scans = {
+            "test_scan_walk.py": "import os\nfor x in os.walk('.'):\n    pass\n",
+            "test_scan_rglob.py": "from pathlib import Path\nlist(Path('.').rglob('*.py'))\n",
+            "test_scan_glob.py": "from glob import glob as g\ng('**/*.py', recursive=True)\n",
+            "test_scan_listdir.py": "from os import listdir as ls\nls('.')\n",
+            "test_scan_scandir.py": "import os\nlist(os.scandir('.'))\n",
+            "test_scan_iterdir.py": "from pathlib import Path\nlist(Path('.').iterdir())\n",
+            "test_scan_git.py": "ARGS = ['git', 'ls-files']\n",
+            "test_scan_indirect.py": "import helper_scan\n",
+            "test_scan_read.py": "from pathlib import Path\nPath('python/pkg/leaf.py').read_text()\n",
+        }
+        for n, b in scans.items():
+            (repo / "scripts" / n).write_text(b)
+        (repo / "scripts/helper_scan.py").write_text("import os\nFILES = os.listdir('.')\n")
+        (repo / "scripts/test_rv_contract.py").write_text("print('explicit')\n")
+        commit_all(repo, "scanners")
+        (repo / "python/pkg/leaf.py").write_text("VALUE = 9\n")
+        sel = par.select_changed(repo, "HEAD")
+        need = set(scans) | {"test_rv_contract.py"}
+        check("R2 repo scanners always selected", not sel.fallback and need <= set(sel.tests),
+              f"fallback={sel.fallback} {sel.reason} missing={sorted(need - set(sel.tests))}")
+        check("R2 unrelated test still deselected with scanners", "test_other.py" not in sel.tests, str(sorted(sel.tests)))
+    names = [p.name for p in (ROOT / "scripts").glob("test_*.py")]
+    need = {"test_rv_diffuse_hook.py", "test_cp1252_prints.py", "test_rv_contract.py"} & set(names)
+    got = set(par.always_run(names))
+    check("R2 explicit always-run list includes hook, cp1252, contract", need <= got, str(sorted(need - got)))
+
+
+TREE_TEST = r'''import os, sys, time, subprocess
+d = os.environ["MARK_DIR"]
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+name = os.path.basename(__file__)
+with open(os.path.join(d, name + ".tmp"), "w") as fh:
+    fh.write(str(os.getpid()) + " " + str(child.pid) + " " + str(os.getpgid(0)))
+os.replace(os.path.join(d, name + ".tmp"), os.path.join(d, name + ".pid"))
+time.sleep(60)
+'''
+
+
+def _alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return stat[stat.rfind(")") + 2:].split()[0] not in ("Z", "X")
+    except FileNotFoundError:
+        if sys.platform.startswith("linux"):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _wait_dead(pids, seconds=5.0) -> bool:
+    import time
+    end = time.time() + seconds
+    while time.time() < end:
+        if not any(_alive(p) for p in pids):
+            return True
+        time.sleep(0.1)
+    return not any(_alive(p) for p in pids)
+
+
+def _read_pids(marks: Path):
+    out = []
+    for p in sorted(marks.glob("*.pid")):
+        out.append([int(x) for x in p.read_text().split()])
+    return out
+
+
+def _cleanup(marks: Path, runner=None) -> None:
+    import signal
+    if runner is not None and runner.poll() is None:
+        runner.kill()
+        runner.wait()
+    for row in _read_pids(marks):
+        for pid in row[:2]:
+            if _alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+
+def test_r2_ctrl_c_kills_process_groups() -> None:
+    import signal, time
+    if os.name != "posix":
+        print("SKIP R2 POSIX Ctrl-C test on this platform", flush=True)
+        return
+    for label, args, count in (("parallel", ("--parallel", "--max-workers", "2"), 2),):
+        with tempfile.TemporaryDirectory() as td:
+            tests = {f"test_sleep{i}.py": TREE_TEST for i in range(count)}
+            tests["test_sleep_later.py"] = TREE_TEST
+            repo = make_repo(Path(td), tests)
+            marks = Path(td) / "marks"
+            marks.mkdir()
+            # force two workers even when the shared box is low on memory (test-only patch)
+            driver = (
+                "import sys, signal\n"
+                "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                f"sys.path.insert(0, {str(repo / 'scripts')!r})\n"
+                "import run_offline_parallel as p\n"
+                "p.worker_count = lambda *a, **k: (2, 'test')\n"
+                f"p.main({list(args)!r})\n"
+            )
+            env = dict(os.environ, MARK_DIR=str(marks))
+            env.pop("PYTHONPATH", None)
+            runner = subprocess.Popen([PY, "-c", driver], cwd=str(repo), env=env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                end = time.time() + 30
+                while time.time() < end and len(_read_pids(marks)) < count and runner.poll() is None:
+                    time.sleep(0.1)
+                rows = _read_pids(marks)
+                check("R2 Ctrl-C: children started", len(rows) == count, str(rows))
+                check("R2 Ctrl-C: each child leads its own process group",
+                      bool(rows) and all(r[0] == r[2] and r[2] != os.getpgid(0) for r in rows), str(rows))
+                runner.send_signal(signal.SIGINT)
+                try:
+                    rc = runner.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    rc = None
+                check("R2 Ctrl-C: runner exits 130", rc == 130, f"rc={rc}")
+                rows = _read_pids(marks)
+                pids = [p for r in rows for p in r[:2]]
+                check("R2 Ctrl-C: all children and grandchildren killed", bool(pids) and _wait_dead(pids),
+                      str([p for p in pids if _alive(p)]))
+                check("R2 Ctrl-C: queued tests not started", len(rows) == count, str(rows))
+            finally:
+                _cleanup(marks, runner)
+                if runner.stdout:
+                    runner.stdout.close()
+
+
+def test_r2_posix_timeout_kills_tree() -> None:
+    import time
+    if os.name != "posix":
+        print("SKIP R2 POSIX timeout test on this platform", flush=True)
+        return
+    with tempfile.TemporaryDirectory() as td:
+        marks = Path(td)
+        script = marks / "hang.py"
+        # the timeout must outlast interpreter startup; enough time under load
+        script.write_text(TREE_TEST)
+        old_timeout = par.suite.TIMEOUT_S
+        old_env = os.environ.get("MARK_DIR")
+        try:
+            os.environ["MARK_DIR"] = str(marks)
+            par.suite.TIMEOUT_S = 4
+            res = par.run_captured([PY, str(script)], "test_r2_hang.py", None)
+            rows = _read_pids(marks)
+            check("R2 POSIX timeout reported", res.status == "fail" and "timed out after 4s" in res.line,
+                  f"{res.status} {res.line}")
+            pids = [p for r in rows for p in r[:2]]
+            check("R2 POSIX timeout kills child and grandchild", len(pids) == 2 and _wait_dead(pids),
+                  f"pids={pids} alive={[p for p in pids if _alive(p)]}")
+        finally:
+            par.suite.TIMEOUT_S = old_timeout
+            if old_env is None:
+                os.environ.pop("MARK_DIR", None)
+            else:
+                os.environ["MARK_DIR"] = old_env
+            _cleanup(marks)
+
+
+def test_r2_windows_process_tree_mocked() -> None:
+    from unittest import mock
+    calls = []
+    spawn = {}
+
+    class FakeProc:
+        pid = 4321
+        returncode = None
+
+        def __init__(self, cmd, **kw):
+            spawn.update(kw)
+
+        def communicate(self, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("fake", timeout)
+            return b"", None
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            calls.append(["direct-kill"])
+
+        def wait(self, timeout=None):
+            return 1
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    class FakeOS:
+        def __getattr__(self, name):
+            if name == "name":
+                return "nt"
+            return getattr(os, name)
+
+    with mock.patch.object(par, "os", FakeOS()), \
+         mock.patch.object(par.subprocess, "Popen", FakeProc), \
+         mock.patch.object(par.subprocess, "run", fake_run), \
+         mock.patch.object(par, "torch_hub_files", lambda env: []):
+        res = par.run_captured(["fake"], "test_r2_win.py", None)
+    check("R2 Windows: child starts in a new process group",
+          int(spawn.get("creationflags", 0)) & 0x00000200 != 0 and not spawn.get("start_new_session", False), str({k: v for k, v in spawn.items() if k != "env"}))
+    check("R2 Windows timeout: taskkill kills whole tree",
+          ["taskkill", "/T", "/F", "/PID", "4321"] in calls, str(calls))
+    check("R2 Windows timeout reported", res.status == "fail" and "timed out" in res.line, res.line)
+
+
+R2_TESTS = (test_r2_repro_a_orphan_module, test_r2_repro_b_orphan_package, test_r2_repro_c_root_package,
+            test_r2_repro_d_nested_package, test_r2_parent_edges_and_unreached, test_r2_repo_scanners_always_run,
+            test_r2_ctrl_c_kills_process_groups, test_r2_posix_timeout_kills_tree, test_r2_windows_process_tree_mocked)
+
+
 def main() -> int:
     for fn in (test_worker_cap_ram, test_heavy_detection, test_serial_default_identical, test_serial_runner_untouched,
                test_parallel_same_results_and_order, test_parallel_heavy_exclusive, test_changed_selection_shrinks,
-               test_changed_fallbacks, test_changed_cli_logs_and_runs, test_always_run_real_repo):
+               test_changed_fallbacks, test_changed_cli_logs_and_runs, test_always_run_real_repo) + R2_TESTS:
         try:
             fn()
         except Exception as exc:

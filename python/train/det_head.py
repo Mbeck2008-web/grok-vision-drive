@@ -925,7 +925,7 @@ def write_json_atomic(path: Any, obj: Any) -> Path:
 # Eval clip allowlist
 # --------------------------------------------------------------------------
 
-EVAL_CLIP_ALLOWLIST: tuple[str, ...] = ("clip015", "clip_003", "clip_005_rain")
+EVAL_CLIP_ALLOWLIST: tuple[str, ...] = ("clip015", "clip_003", "clip_005_rain_italy")
 
 
 def eval_clip_allowed(clip: Any) -> bool:

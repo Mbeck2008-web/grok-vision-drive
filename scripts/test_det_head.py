@@ -553,7 +553,8 @@ def test_eval_clip_allowlist() -> None:
 
     from python.train.det_head import eval_clip_allowed
 
-    for ok in ("clip015", "clip_003", "clip_005_rain", "CLIP015", "Clip_003", "/some/where/clip015", "clip015/"):
+    assert not eval_clip_allowed("clip_005_rain"), "truncated rain name is not a real clip"
+    for ok in ("clip015", "clip_003", "clip_005_rain_italy", "CLIP015", "Clip_003", "/some/where/clip015", "clip015/"):
         assert eval_clip_allowed(ok), ok
     for bad in ("clip_000", "CLIP_000", "raw", "raw/", "raw/main", "clip015/raw", "clip015/raw/main",
                 "clip_000_copy", "renamed_clip", "clip_008", "clip_028", "", "..", "../clip015",
@@ -570,7 +571,7 @@ def test_eval_clip_allowlist() -> None:
         assert not eval_clip_allowed(link), "symlink named clip015 -> clip_000 must be rejected"
         (root / "real" / "clip_003").mkdir(parents=True)
         assert eval_clip_allowed(root / "real" / "clip_003")
-    print("allowlist: clip015/clip_003/clip_005_rain only, case-insensitive; clip_000, raw, raw/main, renamed copy, symlink rejected OK")
+    print("allowlist: clip015/clip_003/clip_005_rain_italy only, case-insensitive; clip_000, raw, raw/main, renamed copy, symlink rejected OK")
 
 
 def test_cli_exit_codes() -> None:

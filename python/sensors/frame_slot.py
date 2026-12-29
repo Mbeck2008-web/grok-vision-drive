@@ -111,6 +111,76 @@ def bundle_frame_age_s(bundle: Any, now: float | None = None) -> float:
     return clock - captured
 
 
+def _finite_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def extract_sim_t(row_or_ego: Any) -> float | None:
+    """Extract finite simulation time ``ego.sim_t`` from a state row, ego dict, or object."""
+    if row_or_ego is None:
+        return None
+    if isinstance(row_or_ego, dict):
+        ego = row_or_ego.get("ego")
+        if isinstance(ego, dict):
+            val = _finite_float(ego.get("sim_t"))
+            if val is not None:
+                return val
+        return _finite_float(row_or_ego.get("sim_t"))
+    ego_attr = getattr(row_or_ego, "ego", None)
+    if ego_attr is not None:
+        val = extract_sim_t(ego_attr)
+        if val is not None:
+            return val
+    return _finite_float(getattr(row_or_ego, "sim_t", None))
+
+
+def bundle_sim_t(bundle: Any) -> float | None:
+    """Return finite ``bundle.sim_t`` when present, else ``None``."""
+    return _finite_float(getattr(bundle, "sim_t", None))
+
+
+def resolve_temporal_t(row_or_bundle: Any, wall_t: float | None = None) -> tuple[float, str]:
+    """Prefer ``ego.sim_t`` (or ``bundle.sim_t``) over wall-clock ``t`` with safe fallback."""
+    sim_val = extract_sim_t(row_or_bundle)
+    if sim_val is not None:
+        return sim_val, "sim_t"
+    fb = _finite_float(wall_t)
+    if fb is None and isinstance(row_or_bundle, dict):
+        fb = _finite_float(row_or_bundle.get("t"))
+        if fb is None:
+            fb = _finite_float(row_or_bundle.get("time"))
+    if fb is None:
+        fb = _finite_float(getattr(row_or_bundle, "captured_at", None))
+    if fb is None:
+        raise ValueError("no finite sim_t or wall-clock timestamp available")
+    return fb, "wall_t"
+
+
+def compute_temporal_dt(
+    prev_t: float | None,
+    curr_t: float,
+    *,
+    max_dt_s: float | None = None,
+) -> float | None:
+    """Return positive finite temporal delta ``curr_t - prev_t``, or ``None`` on reset/gap."""
+    p = _finite_float(prev_t)
+    c = _finite_float(curr_t)
+    if p is None or c is None or c <= p:
+        return None
+    dt = c - p
+    if max_dt_s is not None:
+        lim = _finite_float(max_dt_s)
+        if lim is not None and dt > lim:
+            return None
+    return dt
+
+
 def format_latency_line(
     *,
     capture_ms: float,
@@ -269,6 +339,7 @@ def carry_untaken_unique(previous: Any, new: Any) -> Any:
 class HeldFrame:
     seq: int
     payload: Any
+    sim_t: float | None = None
 
 
 class LatestFrameSlot:
@@ -291,7 +362,7 @@ class LatestFrameSlot:
                 self.dropped += 1
                 payload = carry_untaken_unique(self._item.payload, payload)
             self.published += 1
-            self._item = HeldFrame(seq=self.published, payload=payload)
+            self._item = HeldFrame(seq=self.published, payload=payload, sim_t=bundle_sim_t(payload))
             self._cond.notify_all()
             return self.published
 

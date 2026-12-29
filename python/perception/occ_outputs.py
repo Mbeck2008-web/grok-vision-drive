@@ -209,10 +209,11 @@ class OccTracker:
                 new.append((t, c * x + s * y2, -s * x + c * y2))
             tr.hist = new
 
-    def update(self, objs: Sequence[Mapping[str, Any]], t: float, *, ego_speed_mps: float = 0.0, ego_yaw_rate: float = 0.0) -> list[dict[str, Any]]:
+    def update(self, objs: Sequence[Mapping[str, Any]], t: float, *, ego_speed_mps: float = 0.0, ego_yaw_rate: float = 0.0, sim_t: float | None = None) -> list[dict[str, Any]]:
+        clock_t = float(sim_t) if (sim_t is not None and not isinstance(sim_t, bool) and math.isfinite(float(sim_t))) else float(t)
         if self._t is not None:
-            self._compensate(max(0.0, float(t) - self._t), float(ego_speed_mps), float(ego_yaw_rate))
-        self._t = float(t)
+            self._compensate(max(0.0, clock_t - self._t), float(ego_speed_mps), float(ego_yaw_rate))
+        self._t = clock_t
         free = list(range(len(objs)))
         pairs = []
         for ti, tr in enumerate(self.tracks):
@@ -227,7 +228,7 @@ class OccTracker:
                 continue
             used_t.add(ti); used_o.add(oi)
             tr = self.tracks[ti]
-            tr.hist = (tr.hist + [(float(t), float(objs[oi]["x"]), float(objs[oi]["y"]))])[-10:]
+            tr.hist = (tr.hist + [(clock_t, float(objs[oi]["x"]), float(objs[oi]["y"]))])[-10:]
             tr.obj = dict(objs[oi]); tr.misses = 0
         for ti, tr in enumerate(self.tracks):
             if ti not in used_t:
@@ -235,7 +236,7 @@ class OccTracker:
         self.tracks = [tr for tr in self.tracks if tr.misses <= MAX_MISSES]
         for oi in free:
             if oi not in used_o:
-                self.tracks.append(_Track(self._next, [(float(t), float(objs[oi]["x"]), float(objs[oi]["y"]))], dict(objs[oi])))
+                self.tracks.append(_Track(self._next, [(clock_t, float(objs[oi]["x"]), float(objs[oi]["y"]))], dict(objs[oi])))
                 self._next += 1
         return self.report()
 
@@ -266,7 +267,7 @@ class OccTracker:
 
 
 def occ_outputs(pred: Any, tracker: OccTracker, t: float, *, ego_speed_mps: float = 0.0, ego_yaw_rate: float = 0.0,
-                grid: OccGrid = DEFAULT_GRID) -> dict[str, Any]:
+                grid: OccGrid = DEFAULT_GRID, sim_t: float | None = None) -> dict[str, Any]:
     """Everything the viz adapter needs from one ``OccPrediction``."""
     objs = objects(pred.keys, pred.cls, grid=grid)
     return {
@@ -274,6 +275,6 @@ def occ_outputs(pred: Any, tracker: OccTracker, t: float, *, ego_speed_mps: floa
         "grid": grid,
         "cells": {"keys": np.asarray(pred.keys), "cls": np.asarray(pred.cls)},
         "edges": road_edges(pred.keys, pred.cls, grid=grid),
-        "objects": tracker.update(objs, t, ego_speed_mps=ego_speed_mps, ego_yaw_rate=ego_yaw_rate),
+        "objects": tracker.update(objs, t, ego_speed_mps=ego_speed_mps, ego_yaw_rate=ego_yaw_rate, sim_t=sim_t),
         "ego": {"speed_mps": float(ego_speed_mps)},
     }

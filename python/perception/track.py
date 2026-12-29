@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from python.perception.detect import Detection
@@ -36,9 +37,10 @@ class IoUTracker:
         self.tracks: list[Track] = []
         self._last_t: float | None = None
 
-    def update(self, dets: list[Detection], now: float) -> list[Track]:
-        dt = 0.1 if self._last_t is None else max(1e-3, now - self._last_t)
-        self._last_t = now
+    def update(self, dets: list[Detection], now: float, *, sim_t: float | None = None) -> list[Track]:
+        clock_t = float(sim_t) if (sim_t is not None and not isinstance(sim_t, bool) and math.isfinite(float(sim_t))) else float(now)
+        dt = 0.1 if self._last_t is None else max(1e-3, clock_t - self._last_t)
+        self._last_t = clock_t
         # predict
         for tr in self.tracks:
             # constant-velocity predict (#151)

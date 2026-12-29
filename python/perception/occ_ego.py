@@ -235,9 +235,17 @@ class EgoMotion:
     def from_args(cls, a: argparse.Namespace, **kw: Any) -> "EgoMotion":
         return cls(from_vehicle=bool(getattr(a, "ego_from_vehicle", False)), **kw)
 
+    @staticmethod
+    def _clock_t(t: float, sim_t: float | None) -> float:
+        if sim_t is not None and not isinstance(sim_t, bool):
+            val = float(sim_t)
+            if math.isfinite(val):
+                return val
+        return float(t)
+
     def update(self, keys: np.ndarray, cls: np.ndarray, t: float, vehicle: Mapping[str, Any] | None = None,
                obs: np.ndarray | None = None, cams: Sequence[Any] | None = None,
-               occl: np.ndarray | None = None) -> EgoEstimate:
+               occl: np.ndarray | None = None, *, sim_t: float | None = None) -> EgoEstimate:
         if self.from_vehicle:
             sig = {k: vehicle[k] for k in VEHICLE_SIGNAL_KEYS if vehicle is not None and k in vehicle}
             if len(sig) == len(VEHICLE_SIGNAL_KEYS):
@@ -245,12 +253,13 @@ class EgoMotion:
             else:
                 self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
+        clock_t = self._clock_t(t, sim_t)
         obs_a = None if obs is None else np.asarray(obs, dtype=bool)
-        prev, self._prev = self._prev, (np.asarray(keys), np.asarray(cls), float(t), obs_a)
-        if prev is None or float(t) <= prev[2]:
+        prev, self._prev = self._prev, (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
+        if prev is None or clock_t <= prev[2]:
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
-        dt = float(t) - prev[2]
+        dt = clock_t - prev[2]
         fwd, dyaw, score = occ_odometry(prev[0], prev[1], keys, cls, grid=self.grid,
                                         prev_obs=prev[3], cur_obs=obs_a, cams=cams, occl=occl)
         if score < VO_MIN_SCORE:
@@ -260,7 +269,7 @@ class EgoMotion:
         return self._last
 
 
-def runtime_frame(pred: Any, tracker: Any, ego: EgoMotion, t: float, vehicle: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def runtime_frame(pred: Any, tracker: Any, ego: EgoMotion, t: float, vehicle: Mapping[str, Any] | None = None, *, sim_t: float | None = None) -> dict[str, Any]:
     """One live frame downstream of the net: ego motion -> tracker -> outputs.
 
     Reads ``pred.keys`` / ``pred.cls`` and (only with ``--ego-from-vehicle``)
@@ -268,7 +277,7 @@ def runtime_frame(pred: Any, tracker: Any, ego: EgoMotion, t: float, vehicle: Ma
     """
     from python.perception.occ_outputs import occ_outputs
 
-    est = ego.update(pred.keys, pred.cls, t, vehicle)
-    out = occ_outputs(pred, tracker, t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=ego.grid)
+    est = ego.update(pred.keys, pred.cls, t, vehicle, sim_t=sim_t)
+    out = occ_outputs(pred, tracker, t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=ego.grid, sim_t=sim_t)
     out["ego"].update({"source": est.source, "motion_ok": bool(est.ok), "yaw_rate": float(est.yaw_rate)})
     return out

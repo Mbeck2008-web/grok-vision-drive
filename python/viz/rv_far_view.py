@@ -862,8 +862,17 @@ class WorldMemory:
     def _pack(q: np.ndarray) -> np.ndarray:
         return (q[:, 0] << (2 * _VOX_BITS)) | (q[:, 1] << _VOX_BITS) | q[:, 2]
 
-    def add(self, world_pts, rgb, foot, t_s: float, vehicle=None) -> int:
-        """Store points seen at time ``t_s``; returns how many were kept (before voxel de-duplication)."""
+    @staticmethod
+    def _clock_t(t_s: float, sim_t: float | None) -> float:
+        if sim_t is not None and not isinstance(sim_t, bool):
+            val = float(sim_t)
+            if math.isfinite(val):
+                return val
+        return float(t_s)
+
+    def add(self, world_pts, rgb, foot, t_s: float, vehicle=None, *, sim_t: float | None = None) -> int:
+        """Store points seen at time ``t_s`` (preferring ``sim_t`` when finite); returns how many were kept."""
+        clock_t = self._clock_t(t_s, sim_t)
         p = np.asarray(world_pts, np.float64).reshape(-1, 3)
         c = np.asarray(rgb, np.uint8).reshape(-1, 3)
         f = np.asarray(foot, np.float64).reshape(-1)
@@ -887,7 +896,7 @@ class WorldMemory:
         good &= ~veh
         n_keep = int(good.sum())
         if n_keep == 0:
-            self.prune(t_s)
+            self.prune(clock_t)
             return 0
         keys = self._pack(q[good])
         # newest write per voxel inside the batch, then newest overall
@@ -904,12 +913,13 @@ class WorldMemory:
         self._pos = np.concatenate([self._pos, pw.astype(np.float32)])[pick]
         self._rgb = np.concatenate([self._rgb, cw])[pick]
         self._foot = np.concatenate([self._foot, fw.astype(np.float32)])[pick]
-        self._t = np.concatenate([self._t, np.full(new_keys.shape[0], float(t_s))])[pick]
-        self.prune(t_s)
+        self._t = np.concatenate([self._t, np.full(new_keys.shape[0], clock_t)])[pick]
+        self.prune(clock_t)
         return n_keep
 
-    def prune(self, t_now: float) -> None:
-        keep = (float(t_now) - self._t) <= self.max_age_s
+    def prune(self, t_now: float, *, sim_t: float | None = None) -> None:
+        clock_t = self._clock_t(t_now, sim_t)
+        keep = (clock_t - self._t) <= self.max_age_s
         if self._t.shape[0] - int(keep.sum()) > 0 or self._t.shape[0] > self.max_voxels:
             if int(keep.sum()) > self.max_voxels:
                 idx = np.nonzero(keep)[0]
@@ -919,14 +929,15 @@ class WorldMemory:
             self._keys, self._pos, self._rgb, self._foot, self._t = (
                 self._keys[keep], self._pos[keep], self._rgb[keep], self._foot[keep], self._t[keep])
 
-    def points(self, t_now: float | None = None):
+    def points(self, t_now: float | None = None, *, sim_t: float | None = None):
         """``(world positions (N, 3) float64, rgb uint8, footprint m, time seen s)``.
 
-        With ``t_now`` only entries no older than ``max_age_s`` at that time are returned.
+        With ``t_now`` (or ``sim_t``) only entries no older than ``max_age_s`` at that time are returned.
         """
-        if t_now is None:
+        if t_now is None and sim_t is None:
             return self._pos.astype(np.float64), self._rgb, self._foot, self._t
-        k = (float(t_now) - self._t) <= self.max_age_s
+        clock_t = self._clock_t(0.0 if t_now is None else t_now, sim_t)
+        k = (clock_t - self._t) <= self.max_age_s
         return self._pos[k].astype(np.float64), self._rgb[k], self._foot[k], self._t[k]
 
 

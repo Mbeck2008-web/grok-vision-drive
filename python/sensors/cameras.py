@@ -178,6 +178,8 @@ class CameraFrameBundle:
     # Wall time the main pixels were first seen. 0 when this grab has no main
     # picture. A repeated shared-memory buffer keeps the previous stamp.
     captured_at: float = 0.0
+    # Simulation clock (ego.sim_t, seconds) paired with this grab when available.
+    sim_t: float | None = None
 
     def tick_frames(self) -> dict[str, np.ndarray]:
         """Pictures whose timestamps are this grab. An older stamp is left out."""

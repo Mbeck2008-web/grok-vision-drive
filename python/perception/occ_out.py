@@ -631,7 +631,7 @@ class OccRuntime:
         return self._frustum[active]
 
     def step(self, images: Sequence[Any], t: float, *, ages_s: Mapping[str, float] | None = None,
-             vehicle: Mapping[str, Any] | None = None) -> dict[str, Any]:
+             vehicle: Mapping[str, Any] | None = None, sim_t: float | None = None) -> dict[str, Any]:
         from python.perception.occ_outputs import occ_outputs
         from python.perception.occ_sparse import OccPrediction, cam_weights
 
@@ -649,8 +649,9 @@ class OccRuntime:
         occl = occluders(raw.keys, raw.cls, g)
         obs = observed_mask(g.centers_of_keys(np.asarray(raw.keys, np.int64)), live, occl, g) if len(raw.keys) else np.zeros(0, bool)
         # VO on observed cells only, so unobserved decode_unseen clutter cannot vote.
-        est = self.ego.update(raw.keys, raw.cls, t, vehicle, obs=obs, cams=live, occl=occl)
-        dt = None if self._prev_t is None else float(t) - self._prev_t
+        clock_t = float(sim_t) if (sim_t is not None and not isinstance(sim_t, bool) and math.isfinite(float(sim_t))) else float(t)
+        est = self.ego.update(raw.keys, raw.cls, clock_t, vehicle, obs=obs, cams=live, occl=occl)
+        dt = None if self._prev_t is None else clock_t - self._prev_t
         if self.memory is not None:
             keys, cls, prob, obs = self.memory.step(raw.keys, raw.cls, raw.prob, obs, ok=bool(est.ok),
                                                     fwd=est.speed_mps * (dt or 0.0), dyaw=est.yaw_rate * (dt or 0.0),
@@ -658,12 +659,12 @@ class OccRuntime:
         else:
             keys, cls, prob = np.asarray(raw.keys), np.asarray(raw.cls), np.asarray(raw.prob)
         pred = OccPrediction(keys, prob, cls, raw.n_coarse, raw.n_fine, raw.stage_queries)
-        out = occ_outputs(pred, self.tracker, t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=g)
+        out = occ_outputs(pred, self.tracker, clock_t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=g)
         out["ego"].update({"source": est.source, "motion_ok": bool(est.ok), "yaw_rate": float(est.yaw_rate)})
         self._obs_ctx = (obs, live, occl)
         self.last_cells = (np.asarray(keys, np.int64), np.asarray(cls), np.asarray(prob), np.asarray(obs, bool))  # pre-cap, for eval
         t2 = clk()
-        msg = self._build(pred, out, t, w, ages_s, present, (t1 - t0) * 1e3, (t2 - t1) * 1e3)
+        msg = self._build(pred, out, clock_t, w, ages_s, present, (t1 - t0) * 1e3, (t2 - t1) * 1e3)
         msg["timing_ms"]["total"] = _r((clk() - t0) * 1e3, 2)
         return validate_occ_out(msg)
 

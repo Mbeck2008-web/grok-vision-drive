@@ -92,7 +92,13 @@ def test_stripes_survive_sun_rain_and_shadow() -> None:
         fp = float(np.mean(mask[far] > 0))
         assert fp < 0.05, (kind, fp)
         res = lanes.estimate_lanes(img)
-        assert len(res.lanes_bev) >= 2 and res.conf >= 0.8, (kind, res)
+        # These synthetic stripes are detected by the adaptive mask, but the
+        # planner cannot build a route from them. Unrouted adaptive lines with
+        # conf > 0 drive a centered path at engage. The safe result is main's
+        # legacy fit. The mask assertions above still require the stripes.
+        legacy = lanes._fit_forward_lanes(img, lanes._MAIN_FAR_M, 0.40, legacy=True)
+        assert not lanes._has_lane_route(res), (kind, res)
+        assert res.conf == legacy.conf and res.lanes_bev == legacy.lanes_bev, (kind, res, legacy)
 
 
 def test_broad_shadow_edge_is_not_paint() -> None:
@@ -154,6 +160,58 @@ def test_real_recorded_frames_when_available() -> None:
         assert frac < 0.30, (str(p), frac)
 
 
+
+def _stripe(h: int, w: int, yellow: bool = True) -> np.ndarray:
+    img = np.full((h, w, 3), 60, np.uint8)
+    if yellow:
+        img[:, w // 2] = (20, 180, 220)
+    else:
+        x0 = max(0, w // 2 - 1)
+        img[:, x0:min(w, x0 + 2)] = (250, 250, 250)
+    return img
+
+
+def _paint_count(h: int, w: int) -> int:
+    yellow = int(np.count_nonzero(lanes.lane_paint_mask(_stripe(h, w, True))))
+    white = int(np.count_nonzero(lanes.lane_paint_mask(_stripe(h, w, False))))
+    return max(yellow, white)
+
+
+def test_small_image_guard_boundaries() -> None:
+    """Images with a side below 3 px return an empty mask. Sides of 3 and 4 px are processed.
+
+    A yellow stripe on width 3 is paint once the guard lets the frame through,
+    so a guard that rejects height or width 3, or that zeros every mask, fails.
+    A side of 1 or 2 must stay empty even when the other side is large.
+    """
+    for h in (1, 2, 3, 4):
+        for w in (1, 2, 3, 4):
+            img = _stripe(h, w)
+            mask = lanes.lane_paint_mask(img)
+            assert mask.shape == (h, w) and mask.dtype == np.uint8, (h, w, mask.shape, mask.dtype)
+            if h < 3 or w < 3:
+                assert int(np.count_nonzero(mask)) == 0, (h, w, int(np.count_nonzero(mask)))
+    for h, w in ((2, 16), (16, 2), (1, 16), (16, 1)):
+        mask = lanes.lane_paint_mask(_stripe(h, w))
+        assert mask.shape == (h, w)
+        assert int(np.count_nonzero(mask)) == 0, (h, w, int(np.count_nonzero(mask)))
+    for h, w in ((3, 3), (3, 4), (4, 3), (4, 4), (3, 8), (8, 3)):
+        assert _paint_count(h, w) > 0, (h, w, _paint_count(h, w))
+    # Width 1 and 2 can produce paint if the width guard is relaxed.
+    # These frames are empty only because a side is below 3 px.
+    narrow = [
+        np.array([[[157, 88, 128]], [[85, 187, 145]], [[185, 193, 142]]], np.uint8),
+        np.array([[[19, 96, 237], [229, 54, 218]], [[6, 171, 237], [9, 240, 226]], [[177, 112, 18], [50, 227, 39]]], np.uint8),
+    ]
+    for img in narrow:
+        mask = lanes.lane_paint_mask(img)
+        assert mask.shape == img.shape[:2]
+        assert int(np.count_nonzero(mask)) == 0, (img.shape, int(np.count_nonzero(mask)))
+    flt = np.full((8, 8, 3), 0.3, np.float32)
+    out = lanes.lane_paint_mask(flt)
+    assert out.dtype == np.uint8 and int(np.count_nonzero(out)) == 0
+    print("small image guard boundaries: OK")
+
 def main() -> None:
     for fn in (
         test_bright_bare_road_does_not_saturate_mask,
@@ -162,6 +220,7 @@ def main() -> None:
         test_roi_border_never_produces_lines,
         test_stripe_crossing_roi_is_kept,
         test_real_recorded_frames_when_available,
+        test_small_image_guard_boundaries,
     ):
         fn()
     print("test_lane_paint_mask: OK")

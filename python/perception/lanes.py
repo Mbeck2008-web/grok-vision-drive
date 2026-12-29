@@ -1125,9 +1125,10 @@ def _estimate_lanes_impl(
     fallback = _fit_forward_lanes(bgr, far_m, roi_top, legacy=True)
     if _has_lane_route(fallback):
         return _mark_lane_fit(fallback, "fallback")
-    if not result.lanes_bev and fallback.lanes_bev:
-        return _mark_lane_fit(fallback, "fallback")
-    return result
+    # Adaptive lines that do not form a planner route are not a route.
+    # Returning them with conf > 0 lets engage drive a centered path.
+    # Fail closed to the legacy fit, which is main 20ba050 on this frame.
+    return _mark_lane_fit(fallback, "fallback" if fallback.lanes_bev else "none")
 
 
 
@@ -1152,8 +1153,6 @@ def _route_x_at(result: LaneResult, y_m: float = 10.0) -> float | None:
 
 
 def _prefer_legacy_center(adaptive: LaneResult, legacy: LaneResult) -> bool:
-    if not _has_lane_route(legacy):
-        return False
     adaptive_x = _route_x_at(adaptive)
     legacy_x = _route_x_at(legacy)
     if adaptive_x is None or legacy_x is None:

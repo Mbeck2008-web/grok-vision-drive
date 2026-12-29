@@ -12,6 +12,8 @@ Subprocesses are spawned with explicit argv lists and shell=False.
 """
 from __future__ import annotations
 
+import ast
+import html
 import json
 import math
 import os
@@ -27,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 SCHEMA_VERSION = 1
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_BODY_BYTES = 64 * 1024
 MAX_FILE_BYTES = 16 * 1024 * 1024
@@ -47,6 +50,14 @@ class TrainerAppError(ValueError):
     def __init__(self, message: str, status: int = 400) -> None:
         super().__init__(message)
         self.status = int(status)
+
+
+class BackendMissingError(TrainerAppError):
+    """A required backend is absent or incompatible with the generated command."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__("backend_missing", status=409)
+        self.detail = detail
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +447,58 @@ def default_launcher(argv: list[str], **kw: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Static backend availability checks (never imports or executes backends)
+# ---------------------------------------------------------------------------
+
+def default_backend_checker(kind: str, argv: list[str]) -> str | None:
+    """Return a failure detail, or None when the backend is available."""
+    paths = {
+        "lora": "python/train/lora_finetune.py",
+        "rl": "python/run_vision.py",
+        "resume": "scripts/unattended_train_runner.py",
+    }
+    rel = paths[kind]
+    path = BACKEND_ROOT / rel
+    try:
+        if not path.is_file():
+            return rel
+        if kind != "rl":
+            return None
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=rel)
+    except (OSError, SyntaxError, ValueError, RecursionError):
+        return f"{rel}: cannot read or parse backend"
+
+    supported: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else None
+        if name != "add_argument":
+            continue
+        for arg in node.args:
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.startswith("--"):
+                supported.add(arg.value)
+
+    # The generated supervisor command alternates option/value pairs, followed by
+    # boolean flags. Skip values so a user-supplied name cannot be treated as a flag.
+    flags: list[str] = []
+    i = 3
+    while i < len(argv):
+        flag = argv[i]
+        flags.append(flag)
+        i += 1 if flag in ("--continuous-recording", "--auto-labeler") else 2
+    missing = [flag for flag in flags if flag not in supported]
+    if missing:
+        return f"{rel}: missing flags: {', '.join(missing)}"
+    return None
+
+
+def _supervisor_argv(commands: list[dict]) -> list[str]:
+    return next(cmd["argv"] for cmd in commands if cmd["name"] == "supervisor")
+
+
+# ---------------------------------------------------------------------------
 # Monitor
 # ---------------------------------------------------------------------------
 
@@ -571,7 +634,12 @@ def _state_of(d: Mapping[str, Any] | None) -> str | None:
     return s if isinstance(s, str) and s in VALID_STATES else None
 
 
-def monitor_run_dir(runs_root: str | Path, run: Any) -> dict:
+def monitor_run_dir(
+    runs_root: str | Path,
+    run: Any,
+    *,
+    backend_checker: Callable[[str, list[str]], str | None] | None = None,
+) -> dict:
     root = Path(runs_root).resolve()
     run_dir = resolve_under_root(root, run)
     if not run_dir.exists():
@@ -634,6 +702,8 @@ def monitor_run_dir(runs_root: str | Path, run: Any) -> dict:
         sys.executable, "scripts/unattended_train_runner.py", "launch",
         "--run-dir", str(run_dir), "--resume",
     ]
+    checker = backend_checker if backend_checker is not None else default_backend_checker
+    resume_reason = checker("resume", list(resume))
     return {
         "ok": True,
         "run": run_dir.name,
@@ -651,6 +721,8 @@ def monitor_run_dir(runs_root: str | Path, run: Any) -> dict:
         "skipped_mistakes_lines": skipped_k,
         "warnings": warnings,
         "resume_command": resume,
+        "resume_available": resume_reason is None,
+        "resume_unavailable_reason": resume_reason,
     }
 
 
@@ -694,13 +766,25 @@ class TrainerApp:
         *,
         launcher: Callable[..., Any] | None = None,
         beamng_detector: Callable[[], bool] | None = None,
+        backend_checker: Callable[[str, list[str]], str | None] | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.runs_root = Path(runs_root).resolve()
         self.launcher = launcher if launcher is not None else default_launcher
         self.beamng_detector = beamng_detector if beamng_detector is not None else detect_live_beamng
+        self.backend_checker = backend_checker if backend_checker is not None else default_backend_checker
         self._jobs: dict[str, dict] = {}
         self._lock = threading.Lock()
+
+    def _backend_status(self, kind: str, argv: list[str]) -> dict:
+        reason = self.backend_checker(kind, list(argv))
+        return {"backend_ready": reason is None, "backend_reason": reason}
+
+    def _require_backend(self, kind: str, argv: list[str]) -> dict:
+        status = self._backend_status(kind, argv)
+        if not status["backend_ready"]:
+            raise BackendMissingError(status["backend_reason"])
+        return status
 
     def _track(self, kind: str, argv: list[str], proc: Any) -> str:
         job_id = uuid.uuid4().hex[:12]
@@ -740,11 +824,13 @@ class TrainerApp:
 
     def lora_preview(self, payload: Any) -> dict:
         cfg = validate_lora_config(payload, self.workspace_root)
+        argv = build_lora_argv(cfg)
         return {
+            **self._backend_status("lora", argv),
             "ok": True,
             "dry_run": True,
             "launched": False,
-            "argv": build_lora_argv(cfg),
+            "argv": argv,
             "estimated_vram_gb": cfg["estimated_vram_gb"],
             "max_vram_gb": cfg["max_vram_gb"],
             "config": cfg,
@@ -763,7 +849,9 @@ class TrainerApp:
             "job_id": None,
         }
         if cfg["dry_run"]:
+            res.update(self._backend_status("lora", argv))
             return res
+        res.update(self._require_backend("lora", argv))
         proc = self.launcher(list(argv))
         res["launched"] = True
         res["job_id"] = self._track("lora", argv, proc)
@@ -781,11 +869,13 @@ class TrainerApp:
     def rl_preview(self, payload: Any) -> dict:
         cfg = validate_rl_config(payload)
         live, note = self._live_beamng()
+        commands = build_rl_commands(cfg)
         return {
+            **self._backend_status("rl", _supervisor_argv(commands)),
             "ok": True,
             "dry_run": True,
             "launched": False,
-            "commands": build_rl_commands(cfg),
+            "commands": commands,
             "config": cfg,
             "live_beamng_detected": live,
             "warning": note or ("live BeamNG session detected; launch will be attach-only" if live else None),
@@ -805,14 +895,18 @@ class TrainerApp:
             "warning": None,
             "job_ids": [],
         }
+        supervisor = _supervisor_argv(commands)
         if live:
             res["attach_only"] = True
             res["warning"] = note or (
                 "live BeamNG session detected; not killed and not relaunched (attach-only)"
             )
+            res.update(self._backend_status("rl", supervisor))
             return res
         if cfg["dry_run"]:
+            res.update(self._backend_status("rl", supervisor))
             return res
+        res.update(self._require_backend("rl", supervisor))
         for cmd in commands:
             proc = self.launcher(list(cmd["argv"]))
             res["job_ids"].append(self._track("rl", cmd["argv"], proc))
@@ -833,7 +927,7 @@ class TrainerApp:
         payload = _require_dict(payload)
         if "run" not in payload:
             raise TrainerAppError("run is required")
-        return monitor_run_dir(self.runs_root, payload["run"])
+        return monitor_run_dir(self.runs_root, payload["run"], backend_checker=self.backend_checker)
 
     def monitor_runs(self) -> dict:
         return list_runs(self.runs_root)
@@ -860,6 +954,7 @@ input, select { background:#0b1018; color:#cfe8f5; border:1px solid #2a4a5e; pad
 button { background:#16323c; color:#66d9ff; border:1px solid #66d9ff; padding:4px 10px; margin:6px 4px 0 0; cursor:pointer; }
 .out { white-space:pre-wrap; border-top:1px dashed #2a4a5e; margin-top:8px; padding-top:6px; font-size:12px; min-height:20px; }
 .live { color:#ffcc55; }
+button:disabled { opacity:0.45; cursor:not-allowed; }
 </style>
 </head>
 <body>
@@ -878,6 +973,7 @@ button { background:#16323c; color:#66d9ff; border:1px solid #66d9ff; padding:4p
     <label>max VRAM GB <input id="lora_vram" value="11.0"></label>
     <button id="lora_preview">Preview (dry-run)</button>
     <button id="lora_launch">Launch</button>
+    <div class="live" id="lora_backend"></div>
     <div class="out" id="lora_out"></div>
   </div>
   <div class="panel">
@@ -890,6 +986,7 @@ button { background:#16323c; color:#66d9ff; border:1px solid #66d9ff; padding:4p
     <label>BeamNG.tech version <input id="rl_ver" value="0.41" readonly></label>
     <button id="rl_preview">Preview (dry-run)</button>
     <button id="rl_launch">Launch</button>
+    <div class="live" id="rl_backend"></div>
     <button id="rl_status">Status</button>
     <div class="out" id="rl_out"></div>
   </div>
@@ -928,7 +1025,19 @@ button { background:#16323c; color:#66d9ff; border:1px solid #66d9ff; padding:4p
   }
   function get(url) { return fetch(url).then(function (r) { return r.json(); }); }
   function fail(id) { return function () { show(id, [{text: 'error: request failed'}]); }; }
-  function errLines(j) { return [{text: 'error: ' + fmt(j && j.error)}]; }
+  function errLines(j) {
+    var text = 'error: ' + fmt(j && j.error);
+    if (j && j.detail) { text += ': ' + fmt(j.detail); }
+    return [{text: text}];
+  }
+  function backendState(kind, j) {
+    if (!j) { return; }
+    var missing = j.backend_ready === false || j.error === 'backend_missing';
+    if (!missing && j.backend_ready !== true) { return; }
+    $(kind + '_launch').disabled = missing;
+    var reason = j.error === 'backend_missing' ? j.detail : j.backend_reason;
+    $(kind + '_backend').textContent = missing ? 'Launch unavailable: backend missing or incompatible: ' + fmt(reason) : '';
+  }
   function loraBody(dry) {
     return {dataset_path: $('lora_dataset').value, target: $('lora_target').value,
       rank: num('lora_rank'), alpha: num('lora_alpha'), lr: num('lora_lr'),
@@ -944,10 +1053,11 @@ button { background:#16323c; color:#66d9ff; border:1px solid #66d9ff; padding:4p
     return lines;
   }
   $('lora_preview').addEventListener('click', function () {
-    post('/api/lora/preview', loraBody(true)).then(function (j) { show('lora_out', loraLines(j)); }, fail('lora_out'));
+    post('/api/lora/preview', loraBody(true)).then(function (j) { backendState('lora', j); show('lora_out', loraLines(j)); }, fail('lora_out'));
   });
   $('lora_launch').addEventListener('click', function () {
-    post('/api/lora/launch', loraBody(false)).then(function (j) { show('lora_out', loraLines(j)); }, fail('lora_out'));
+    if ($('lora_launch').disabled) { return; }
+    post('/api/lora/launch', loraBody(false)).then(function (j) { backendState('lora', j); show('lora_out', loraLines(j)); }, fail('lora_out'));
   });
   function rlBody(dry) {
     return {map_name: $('rl_map').value, scenario: $('rl_scenario').value, runup_sec: num('rl_runup'),
@@ -967,10 +1077,11 @@ button { background:#16323c; color:#66d9ff; border:1px solid #66d9ff; padding:4p
     return lines;
   }
   $('rl_preview').addEventListener('click', function () {
-    post('/api/rl/preview', rlBody(true)).then(function (j) { show('rl_out', rlLines(j)); }, fail('rl_out'));
+    post('/api/rl/preview', rlBody(true)).then(function (j) { backendState('rl', j); show('rl_out', rlLines(j)); }, fail('rl_out'));
   });
   $('rl_launch').addEventListener('click', function () {
-    post('/api/rl/launch', rlBody(false)).then(function (j) { show('rl_out', rlLines(j)); }, fail('rl_out'));
+    if ($('rl_launch').disabled) { return; }
+    post('/api/rl/launch', rlBody(false)).then(function (j) { backendState('rl', j); show('rl_out', rlLines(j)); }, fail('rl_out'));
   });
   $('rl_status').addEventListener('click', function () {
     get('/api/rl/status').then(function (j) { show('rl_out', rlLines(j)); }, fail('rl_out'));
@@ -993,7 +1104,11 @@ button { background:#16323c; color:#66d9ff; border:1px solid #66d9ff; padding:4p
     for (var t = 0; t < top.length; t++) { lines.push({text: '  ' + fmt(top[t].label) + ' x' + fmt(top[t].count)}); }
     var ws = Array.isArray(j.warnings) ? j.warnings : [];
     for (var w = 0; w < ws.length; w++) { lines.push({text: 'warning: ' + fmt(ws[w])}); }
-    lines.push({text: 'resume: ' + argvLine(j.resume_command)});
+    if (j.resume_available === false) {
+      lines.push({text: 'resume: unavailable: ' + fmt(j.resume_unavailable_reason), cls: 'live'});
+    } else {
+      lines.push({text: 'resume: ' + argvLine(j.resume_command)});
+    }
     return lines;
   }
   $('mon_load').addEventListener('click', function () {
@@ -1009,8 +1124,23 @@ button { background:#16323c; color:#66d9ff; border:1px solid #66d9ff; padding:4p
 """
 
 
-def build_trainer_html() -> str:
-    return _HTML
+def build_trainer_html(app: "TrainerApp | None" = None) -> str:
+    page = _HTML
+    if app is None:
+        return page
+    rl_cfg = validate_rl_config({"map_name": "west_coast_usa"})
+    statuses = {
+        "lora": app._backend_status("lora", [sys.executable, "-m", "python.train.lora_finetune"]),
+        "rl": app._backend_status("rl", _supervisor_argv(build_rl_commands(rl_cfg))),
+    }
+    for kind, status in statuses.items():
+        if not status["backend_ready"]:
+            message = "Launch unavailable: backend missing or incompatible: " + str(status["backend_reason"])
+            safe = html.escape(message, quote=True).encode("ascii", "xmlcharrefreplace").decode("ascii")
+            page = page.replace(f'<button id="{kind}_launch">', f'<button id="{kind}_launch" disabled>')
+            page = page.replace(f'<div class="live" id="{kind}_backend"></div>',
+                                f'<div class="live" id="{kind}_backend">{safe}</div>')
+    return page
 
 
 # ---------------------------------------------------------------------------
@@ -1088,6 +1218,9 @@ class TrainerServer:
                 self._send(status, "application/json; charset=utf-8", dumps_strict_json(payload).encode("utf-8"))
 
             def _error(self, exc: TrainerAppError) -> None:
+                if isinstance(exc, BackendMissingError):
+                    self._json(exc.status, {"ok": False, "error": "backend_missing", "detail": exc.detail})
+                    return
                 self._json(exc.status, {"ok": False, "error": str(exc)})
 
             def _guard(self) -> tuple[str, dict] | None:
@@ -1138,7 +1271,7 @@ class TrainerServer:
                 path, qs = g
                 try:
                     if path in ("/", "/index.html"):
-                        self._send(200, "text/html; charset=utf-8", build_trainer_html().encode("utf-8"))
+                        self._send(200, "text/html; charset=utf-8", build_trainer_html(app).encode("utf-8"))
                         return
                     if path == "/api/health":
                         self._json(200, {"ok": True, "app": "gvd_trainer_ui", "schema_version": SCHEMA_VERSION})

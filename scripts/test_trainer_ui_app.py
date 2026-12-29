@@ -69,6 +69,7 @@ class Base(unittest.TestCase):
             runs_root=self.runs,
             launcher=self.launcher,
             beamng_detector=lambda: self.live,
+            backend_checker=lambda kind, argv: None,
         )
 
     def tearDown(self) -> None:
@@ -1093,6 +1094,340 @@ class TestCrossOriginProtection(ServerBase):
         self.assertEqual(st, 200)
         self.assertIs(js["launched"], True)
         self.assertEqual(len(self.launcher.calls), 1)
+
+
+class TestBackendAvailability(ServerBase):
+    RL_FLAGS = ["--map", "--scenario", "--host", "--port", "--runup-sec",
+                "--continuous-recording", "--auto-labeler"]
+
+    def setUp(self) -> None:
+        super().setUp()
+        from unittest import mock
+        self.backend = self.tmp / "backend"
+        self.backend.mkdir()
+        patcher = mock.patch.object(ta, "BACKEND_ROOT", self.backend, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.app.backend_checker = getattr(ta, "default_backend_checker", None)
+
+    def put(self, rel: str, text: str = "") -> Path:
+        p = self.backend / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def supervisor(self, flags, extra: str = "") -> Path:
+        lines = ["import argparse", "ap = argparse.ArgumentParser()"]
+        lines += [f"ap.add_argument(\n    {flag!r},\n)" for flag in flags]
+        return self.put("python/run_vision.py", "\n".join(lines) + "\n" + extra)
+
+    def snapshot(self):
+        return sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*") if self.backend not in p.parents and p != self.backend)
+
+    def assert_blocked(self, kind: str, payload: dict) -> dict:
+        before = self.snapshot()
+        with mock_popen() as popen:
+            st, js = self.jreq("POST", f"/api/{kind}/launch", dict(payload, dry_run=False))
+        self.assertEqual(st, 409, js)
+        self.assertEqual(set(js), {"ok", "error", "detail"})
+        self.assertIs(js["ok"], False)
+        self.assertEqual(js["error"], "backend_missing")
+        self.assertIsInstance(js["detail"], str)
+        self.assertTrue(js["detail"])
+        self.assertEqual(self.launcher.calls, [])
+        popen.assert_not_called()
+        self.assertEqual(self.app._jobs, {})
+        self.assertEqual(self.snapshot(), before)
+        launch = getattr(self.app, kind + "_launch")
+        with self.assertRaises(ta.TrainerAppError) as cm:
+            launch(dict(payload, dry_run=False))
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(self.launcher.calls, [])
+        self.assertEqual(self.app._jobs, {})
+        return js
+
+    def test_missing_lora_blocks_live_launch(self):
+        js = self.assert_blocked("lora", self.lora(output_dir="new_output"))
+        self.assertEqual(js["detail"], "python/train/lora_finetune.py")
+        (self.backend / "python/train/lora_finetune.py").mkdir(parents=True)
+        self.assert_blocked("lora", self.lora())
+
+    def test_missing_rl_flags_block_before_beamng(self):
+        self.supervisor(["--map", "--host", "--port", "--runup-sec", "--continuous-recording"])
+        js = self.assert_blocked("rl", self.rl(continuous_recording=True, auto_labeler=True))
+        self.assertIn("python/run_vision.py", js["detail"])
+        self.assertEqual(re.findall(r"--[a-z][a-z-]*", js["detail"]), ["--scenario", "--auto-labeler"])
+
+    def test_missing_supervisor_blocks_rl(self):
+        js = self.assert_blocked("rl", self.rl())
+        self.assertEqual(js["detail"], "python/run_vision.py")
+
+    def test_present_backends_launch(self):
+        marker = self.tmp / "executed"
+        code = f"open({str(marker)!r}, 'w').write('executed')\n"
+        self.put("python/train/lora_finetune.py", code)
+        self.supervisor(self.RL_FLAGS, code)
+        for kind, payload in (("lora", self.lora()), ("rl", self.rl(continuous_recording=True, auto_labeler=True))):
+            with self.subTest(kind=kind):
+                prev = getattr(self.app, kind + "_preview")(payload)
+                self.assertIs(prev["backend_ready"], True)
+                self.assertIsNone(prev["backend_reason"])
+        self.assertFalse(marker.exists())
+        st, js = self.jreq("POST", "/api/lora/launch", self.lora(dry_run=False))
+        self.assertEqual(st, 200, js)
+        self.assertTrue(js["launched"])
+        st, js = self.jreq("POST", "/api/rl/launch", self.rl(dry_run=False, continuous_recording=True, auto_labeler=True))
+        self.assertEqual(st, 200, js)
+        self.assertTrue(js["launched"])
+        self.assertEqual(len(self.launcher.calls), 3)
+        self.assertEqual(len(self.app._jobs), 3)
+        self.assertFalse(marker.exists())
+
+    def test_preview_and_dry_run_report_backend_status(self):
+        for ready in (False, True):
+            if ready:
+                self.put("python/train/lora_finetune.py")
+                self.supervisor(self.RL_FLAGS)
+            for kind, payload in (("lora", self.lora()), ("rl", self.rl())):
+                for action in ("preview", "launch"):
+                    with self.subTest(ready=ready, kind=kind, action=action):
+                        st, js = self.jreq("POST", f"/api/{kind}/{action}", dict(payload, dry_run=True))
+                        self.assertEqual(st, 200, js)
+                        self.assertTrue(js["ok"])
+                        self.assertFalse(js["launched"])
+                        self.assertIs(js["backend_ready"], ready)
+                        if ready:
+                            self.assertIsNone(js["backend_reason"])
+                        else:
+                            self.assertIn("lora_finetune.py" if kind == "lora" else "run_vision.py", js["backend_reason"])
+        self.assertEqual(self.launcher.calls, [])
+        self.assertEqual(self.app._jobs, {})
+
+    def test_only_real_argument_declarations_count(self):
+        decoys = "\n".join([
+            '# ap.add_argument("--map")',
+            '"""',
+            'ap.add_argument("--scenario")',
+            '"""',
+            'ap.add_argument("-H", help="--host")',
+            'ap.other("--runup-sec")',
+            'ap.add_argument("-p", "--port")',
+            'ap.add_argument("--continuous-recording-extra")',
+        ])
+        self.put("python/run_vision.py", decoys + "\n")
+        js = self.assert_blocked("rl", self.rl(continuous_recording=True, auto_labeler=False))
+        self.assertEqual(
+            re.findall(r"--[a-z][a-z-]*", js["detail"]),
+            ["--map", "--scenario", "--host", "--runup-sec", "--continuous-recording"],
+        )
+
+    def test_only_flags_actually_passed_are_required(self):
+        self.supervisor(["--map", "--scenario", "--host", "--port", "--runup-sec"])
+        off = self.rl(continuous_recording=False, auto_labeler=False, map_name="--custom")
+        self.assertTrue(self.app.rl_preview(off)["backend_ready"])
+        res = self.app.rl_launch(dict(off, dry_run=False))
+        self.assertTrue(res["launched"])
+        self.assertEqual(len(self.launcher.calls), 2)
+
+    def test_unreadable_supervisor_fails_closed(self):
+        self.put("python/run_vision.py", "def broken(:\n")
+        self.assert_blocked("rl", self.rl())
+        (self.backend / "python/run_vision.py").write_bytes(b"\xff\xfe\x00")
+        self.assert_blocked("rl", self.rl())
+
+    def test_http_409_preserves_existing_jobs(self):
+        self.put("python/train/lora_finetune.py")
+        first = self.app.lora_launch(self.lora(dry_run=False))
+        jobs = dict(self.app._jobs)
+        (self.backend / "python/train/lora_finetune.py").unlink()
+        self.launcher.calls.clear()
+        server = ta.TrainerServer(
+            ta.TrainerApp(self.ws, self.runs, launcher=self.launcher, beamng_detector=lambda: False),
+            host="127.0.0.1", port=0,
+        )
+        with server:
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+            try:
+                conn.request("POST", "/api/lora/launch", body=json.dumps(self.lora(dry_run=False)),
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 409)
+                self.assertIn("application/json", resp.getheader("Content-Type"))
+                self.assertEqual(body, {"ok": False, "error": "backend_missing",
+                                        "detail": "python/train/lora_finetune.py"})
+                conn.request("GET", "/api/rl/status")
+                status = json.loads(conn.getresponse().read().decode("utf-8"))
+                self.assertEqual(status["lora_jobs"], [])
+                self.assertEqual(status["jobs"], [])
+            finally:
+                conn.close()
+        st, _ = self.jreq("POST", "/api/lora/launch", self.lora(dry_run=False))
+        self.assertEqual(st, 409)
+        self.assertEqual(self.app._jobs, jobs)
+        self.assertIn(first["job_id"], self.app._jobs)
+        self.assertEqual(self.launcher.calls, [])
+
+    def test_injected_backend_checker(self):
+        seen = []
+        state = {"missing": True}
+
+        def checker(kind, argv):
+            seen.append((kind, list(argv)))
+            return "injected backend unavailable" if state["missing"] else None
+
+        app = ta.TrainerApp(self.ws, self.runs, launcher=self.launcher,
+                            beamng_detector=lambda: False, backend_checker=checker)
+        (self.runs / "r").mkdir()
+        self.assertFalse(app.lora_preview(self.lora())["backend_ready"])
+        self.assertEqual(app.rl_preview(self.rl())["backend_reason"], "injected backend unavailable")
+        with self.assertRaises(ta.TrainerAppError):
+            app.lora_launch(self.lora(dry_run=False))
+        self.assertFalse(app.monitor_run({"run": "r"})["resume_available"])
+        state["missing"] = False
+        self.assertTrue(app.lora_launch(self.lora(dry_run=False))["launched"])
+        self.assertTrue(app.rl_launch(self.rl(dry_run=False))["launched"])
+        self.assertTrue(app.monitor_run({"run": "r"})["resume_available"])
+        self.assertEqual({k for k, _ in seen}, {"lora", "rl", "resume"})
+
+    def test_monitor_resume_availability(self):
+        (self.runs / "r").mkdir()
+        res = self.app.monitor_run({"run": "r"})
+        self.assertIs(res["resume_available"], False)
+        self.assertEqual(res["resume_unavailable_reason"], "scripts/unattended_train_runner.py")
+        self.put("scripts/unattended_train_runner.py")
+        for load in (
+            lambda: self.app.monitor_run({"run": "r"}),
+            lambda: ta.monitor_run_dir(self.runs, "r"),
+        ):
+            res = load()
+            self.assertIs(res["resume_available"], True)
+            self.assertIsNone(res["resume_unavailable_reason"])
+        (self.backend / "scripts/unattended_train_runner.py").unlink()
+        st, js = self.jreq("GET", "/api/monitor/run?run=r")
+        self.assertEqual(st, 200)
+        self.assertIs(js["resume_available"], False)
+
+    def run_page(self, page: str, payload: dict, actions: list[str]) -> dict:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = "\n".join(re.findall(r"<script>(.*?)<\/script>", page, flags=re.S))
+        harness = r"""
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+let violations = [];
+class El {
+  constructor() { this.children = []; this._text = ''; this.listeners = {}; this.value = ''; this.checked = false; this.disabled = false; }
+  set innerHTML(v) { violations.push('innerHTML'); }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+  replaceChildren(...c) { this.children = c; this._text = ''; }
+  setAttribute(k, v) {}
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+}
+const ids = {};
+const root = input.html;
+global.document = {
+  createElement: () => new El(),
+  getElementById: id => {
+    if (!ids[id]) {
+      ids[id] = new El();
+      const m = root.match(new RegExp('<button id="' + id + '"([^>]*)>'));
+      if (m && /\bdisabled\b/.test(m[1])) ids[id].disabled = true;
+      const d = root.match(new RegExp('<div class="live" id="' + id + '">([^<]*)</div>'));
+      if (d) ids[id].textContent = d[1];
+    }
+    return ids[id];
+  }
+};
+let requests = [];
+global.fetch = (url, opts) => {
+  requests.push(url);
+  return Promise.resolve({json: () => Promise.resolve(input.payload)});
+};
+(async () => {
+  eval(input.script);
+  for (const id of input.actions) {
+    for (const fn of (document.getElementById(id).listeners.click || [])) fn({});
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const out = {};
+  for (const id of ['lora_launch','rl_launch','lora_backend','rl_backend','lora_out','rl_out','mon_out']) {
+    const e = document.getElementById(id);
+    out[id] = {disabled: e.disabled, text: e.textContent};
+  }
+  console.log(JSON.stringify({out, requests, violations}));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        out = subprocess.run([node, "-e", harness],
+                             input=json.dumps({"html": page, "script": script, "payload": payload, "actions": actions}),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        res = json.loads(out.stdout)
+        self.assertEqual(res["violations"], [])
+        return res
+
+    def test_initial_page_disables_missing_backends(self):
+        st, _, body = self.req("GET", "/")
+        self.assertEqual(st, 200)
+        page = body.decode("ascii")
+        self.assertIn('<button id="lora_launch" disabled>', page)
+        self.assertIn('<button id="rl_launch" disabled>', page)
+        self.assertIn("python/train/lora_finetune.py", page)
+        evil = '<img src=x onerror=alert(1)>'
+        app = ta.TrainerApp(self.ws, self.runs, launcher=self.launcher,
+                            beamng_detector=lambda: False, backend_checker=lambda k, a: evil)
+        page = ta.build_trainer_html(app)
+        self.assertNotIn(evil, page)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
+        self.put("python/train/lora_finetune.py")
+        self.supervisor(self.RL_FLAGS)
+        _, _, body = self.req("GET", "/")
+        self.assertNotIn('<button id="lora_launch" disabled>', body.decode("ascii"))
+        self.assertNotIn('<button id="rl_launch" disabled>', body.decode("ascii"))
+
+    def test_browser_updates_launch_buttons_and_resume(self):
+        evil = "<img src=x onerror=alert(1)>"
+        missing = dict(self.app.lora_preview(self.lora()), backend_ready=False, backend_reason=evil,
+                       resume_available=False, resume_unavailable_reason=evil, resume_command=["python", "runner"])
+        page = ta.build_trainer_html()
+        res = self.run_page(page, missing, ["lora_preview", "rl_preview", "mon_load", "lora_launch", "rl_launch"])
+        for kind in ("lora", "rl"):
+            self.assertTrue(res["out"][kind + "_launch"]["disabled"])
+            self.assertIn(evil, res["out"][kind + "_backend"]["text"])
+        self.assertNotIn("/api/lora/launch", res["requests"])
+        self.assertNotIn("/api/rl/launch", res["requests"])
+        self.assertIn("resume: unavailable", res["out"]["mon_out"]["text"])
+        self.assertIn(evil, res["out"]["mon_out"]["text"])
+
+        self.put("python/train/lora_finetune.py")
+        self.put("scripts/unattended_train_runner.py")
+        self.supervisor(self.RL_FLAGS)
+        # Start from a server-rendered disabled page, then preview a ready backend.
+        (self.backend / "python/train/lora_finetune.py").unlink()
+        _, _, body = self.req("GET", "/")
+        ready = dict(self.app.rl_preview(self.rl()))
+        (self.runs / "r").mkdir()
+        ready.update(self.app.monitor_run({"run": "r"}))
+        self.assertTrue(ready["backend_ready"])
+        res = self.run_page(body.decode("ascii"), ready, ["lora_preview", "rl_preview", "mon_load"])
+        for kind in ("lora", "rl"):
+            self.assertFalse(res["out"][kind + "_launch"]["disabled"])
+            self.assertEqual(res["out"][kind + "_backend"]["text"], "")
+        self.assertIn("resume: ", res["out"]["mon_out"]["text"])
+        self.assertNotIn("unavailable", res["out"]["mon_out"]["text"])
+
+        error = {"ok": False, "error": "backend_missing", "detail": evil}
+        res = self.run_page(page, error, ["lora_launch", "rl_launch"])
+        for kind in ("lora", "rl"):
+            self.assertTrue(res["out"][kind + "_launch"]["disabled"])
+            self.assertIn(evil, res["out"][kind + "_backend"]["text"])
+            self.assertIn(evil, res["out"][kind + "_out"]["text"])
+
+
+def mock_popen():
+    from unittest import mock
+    return mock.patch.object(ta.subprocess, "Popen")
 
 
 def main() -> int:

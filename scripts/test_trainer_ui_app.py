@@ -2586,6 +2586,7 @@ class TestContractR4(ServerBase):
         self.put("python/run_vision.py", source)
         body = self.assert_blocked_everywhere("rl")
         self.assertIn("python/run_vision.py", body["detail"])
+        self.assertIn("OK written after backend exit", body["detail"])
 
     def test_ok_written_before_exit_then_pipe_eof_is_ready(self):
         self.put("python/run_vision.py", POSITIVE_CONTRACT)
@@ -2761,6 +2762,413 @@ class TestContractR4(ServerBase):
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
 
+class TestWindowsValidationContract(unittest.TestCase):
+    """Windows handle passing and reader thread; runs on both Linux and Windows."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gvd_nt_validate_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _script(self, body):
+        source = "\n".join([
+            "import os, sys",
+            "fd = int(os.environ['GVD_VALIDATE_FD'])",
+            "if os.name == 'nt':",
+            "    import msvcrt",
+            "    fd = msvcrt.open_osfhandle(fd, 0)",
+            *body,
+            "",
+        ])
+        p = self.tmp / "backend.py"
+        p.write_text(source, encoding="ascii")
+        return p
+
+    OK_BODY = [
+        "os.write(fd, ('GVD_VALIDATE_OK ' + os.environ['GVD_VALIDATE_NONCE']).encode('ascii'))",
+        "sys.exit(0)",
+    ]
+
+    def _validate(self, p, timeout=10):
+        return ta.validate_backend_argv(
+            p, [sys.executable, str(p)], python=sys.executable,
+            env=dict(os.environ), cwd=str(self.tmp), timeout=timeout)
+
+    def _simulate_windows(self):
+        """Pretend to be Windows inside the UI; adapt the fake handle back for the real OS."""
+        from contextlib import ExitStack, contextmanager
+        from unittest import mock
+        import select
+        import types
+
+        real_popen = subprocess.Popen
+        real_startup = getattr(subprocess, "STARTUPINFO", None)
+        real_set = getattr(os, "set_handle_inheritable", None)
+        real_msvcrt = sys.modules.get("msvcrt")
+        if os.name == "nt" and real_msvcrt is None:
+            import msvcrt
+            real_msvcrt = msvcrt
+        offset = 1000000
+        calls = []
+        inheritable = []
+        events = []
+
+        class FakeStartupInfo:
+            def __init__(self, lpAttributeList=None):
+                self.lpAttributeList = lpAttributeList
+
+        fake_msvcrt = types.SimpleNamespace(get_osfhandle=lambda fd: fd + offset)
+
+        def popen(command, *args, **kw):
+            si = kw.get("startupinfo")
+            env = dict(kw.get("env") or {})
+            handle = write_fd = None
+            if isinstance(si, FakeStartupInfo):
+                handles = si.lpAttributeList.get("handle_list", [])
+                if len(handles) == 1:
+                    handle = handles[0]
+                    write_fd = handle - offset
+            calls.append({"kwargs": dict(kw), "env": env, "handle": handle, "write_fd": write_fd})
+            events.append(("popen", handle))
+            new = dict(kw)
+            if handle is not None:
+                child_env = dict(env)
+                if os.name == "nt":
+                    actual = real_msvcrt.get_osfhandle(write_fd)
+                    new["startupinfo"] = real_startup(lpAttributeList={"handle_list": [actual]})
+                    child_env["GVD_VALIDATE_FD"] = str(actual)
+                else:
+                    new.pop("startupinfo", None)
+                    new["pass_fds"] = (write_fd,)
+                    child_env["GVD_VALIDATE_FD"] = str(write_fd)
+                new["env"] = child_env
+            return real_popen(command, *args, **new)
+
+        def set_inheritable(handle, value):
+            inheritable.append((handle, value))
+            events.append(("inheritable", handle, value))
+            if os.name == "nt":
+                real_set(real_msvcrt.get_osfhandle(handle - offset), value)
+
+        real_make_reader = ta._make_pipe_reader
+
+        def make_reader(fd):
+            # The reader inspects the read end, which uses real OS handles on Windows.
+            if os.name == "nt":
+                with mock.patch.dict(sys.modules, {"msvcrt": real_msvcrt}):
+                    return real_make_reader(fd)
+            return real_make_reader(fd)
+
+        @contextmanager
+        def ctx():
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(ta, "_make_pipe_reader", make_reader))
+                stack.enter_context(mock.patch.object(ta, "_validation_is_windows", lambda: True, create=True))
+                stack.enter_context(mock.patch.dict(sys.modules, {"msvcrt": fake_msvcrt}))
+                stack.enter_context(mock.patch.object(subprocess, "STARTUPINFO", FakeStartupInfo, create=True))
+                stack.enter_context(mock.patch.object(os, "set_handle_inheritable", set_inheritable, create=True))
+                stack.enter_context(mock.patch.object(subprocess, "Popen", popen))
+                stack.enter_context(mock.patch.object(
+                    select, "select", side_effect=AssertionError("select used on Windows")))
+                yield types.SimpleNamespace(calls=calls, inheritable=inheritable, events=events)
+        return ctx()
+
+    def test_nt_simulated_validation_passes_inheritable_handle_without_select(self):
+        p = self._script(self.OK_BODY)
+        with self._simulate_windows() as sim:
+            result = self._validate(p)
+        self.assertEqual(result, (True, None))
+        self.assertEqual(len(sim.calls), 1)
+        call = sim.calls[0]
+        kw = call["kwargs"]
+        self.assertNotIn("pass_fds", kw)
+        self.assertIs(kw["close_fds"], True)
+        self.assertIsNotNone(call["handle"])
+        self.assertEqual(kw["startupinfo"].lpAttributeList, {"handle_list": [call["handle"]]})
+        self.assertEqual(call["env"]["GVD_VALIDATE_FD"], str(call["handle"]))
+        self.assertEqual(sim.inheritable, [(call["handle"], True), (call["handle"], False)])
+        self.assertEqual(sim.events, [
+            ("inheritable", call["handle"], True),
+            ("popen", call["handle"]),
+            ("inheritable", call["handle"], False),
+        ])
+        with self.assertRaises(OSError):
+            os.fstat(call["write_fd"])
+
+    def test_nt_simulated_spawn_failure_clears_handle_inheritability(self):
+        from unittest import mock
+        p = self._script(self.OK_BODY)
+        with self._simulate_windows() as sim:
+            def fail(*args, **kw):
+                si = kw.get("startupinfo")
+                handle = si.lpAttributeList["handle_list"][0]
+                sim.events.append(("popen", handle))
+                raise OSError("spawn failed")
+
+            with mock.patch.object(subprocess, "Popen", fail):
+                result = self._validate(p)
+        self.assertIs(result[0], False)
+        self.assertIn("spawn failed", result[1])
+        self.assertEqual(len(sim.inheritable), 2)
+        handle = sim.inheritable[0][0]
+        self.assertEqual(sim.events, [
+            ("inheritable", handle, True),
+            ("popen", handle),
+            ("inheritable", handle, False),
+        ])
+        with self.assertRaises(OSError):
+            os.fstat(handle - 1000000)
+
+    def test_real_platform_validation_round_trip(self):
+        self.assertEqual(self._validate(self._script(self.OK_BODY)), (True, None))
+        bad = self._script(["os.write(fd, b'GVD_VALIDATE_OK wrong')", "sys.exit(0)"])
+        ok, reason = self._validate(bad)
+        self.assertIs(ok, False)
+        self.assertIn("expected nonce", reason)
+        nonzero = self._script(self.OK_BODY[:-1] + ["sys.exit(3)"])
+        ok, reason = self._validate(nonzero)
+        self.assertIs(ok, False)
+        self.assertIn("3", reason)
+
+    def _with_held_pipe(self, body, late, timeout=10, delay=0.4):
+        """Keep the pipe open after the child exits; optionally write late data."""
+        from unittest import mock
+        import time
+        real_pipe = os.pipe
+        state = {}
+        started = []
+        threads = []
+
+        def pipe():
+            r, w = real_pipe()
+            if "extra" not in state:
+                state["extra"] = os.dup(w)
+            return r, w
+
+        def writer(proc, nonce):
+            try:
+                proc.wait(10)
+                time.sleep(delay)
+                if late is not None:
+                    os.write(state["extra"], late(nonce))
+            finally:
+                if "extra" in state:
+                    os.close(state.pop("extra"))
+
+        real_start = threading.Thread.start
+
+        def start(thread, *a, **kw):
+            started.append(thread.name)
+            return real_start(thread, *a, **kw)
+
+        try:
+            with self._simulate_windows():
+                adapted = subprocess.Popen
+
+                def popen(*a, **kw):
+                    proc = adapted(*a, **kw)
+                    nonce = (kw.get("env") or {}).get("GVD_VALIDATE_NONCE", "")
+                    t = threading.Thread(target=writer, args=(proc, nonce), daemon=True,
+                                         name="test-late-writer")
+                    threads.append(t)
+                    t.start()
+                    return proc
+
+                with mock.patch.object(os, "pipe", pipe), \
+                     mock.patch.object(subprocess, "Popen", popen), \
+                     mock.patch.object(threading.Thread, "start", start):
+                    result = self._validate(self._script(body), timeout=timeout)
+            return result, started
+        finally:
+            for t in threads:
+                t.join(10)
+            if "extra" in state:
+                os.close(state.pop("extra"))
+
+    def test_nt_reader_thread_splits_before_and_after_exit(self):
+        early = self._script(self.OK_BODY)
+        with self._simulate_windows():
+            self.assertEqual(self._validate(early), (True, None))
+
+        result, started = self._with_held_pipe(self.OK_BODY, None)
+        self.assertEqual(result, (True, None))
+        self.assertIn("gvd-validate-pipe-reader", started)
+
+        result, started = self._with_held_pipe(
+            ["sys.exit(0)"],
+            lambda nonce: ("GVD_VALIDATE_OK " + nonce).encode("ascii"))
+        self.assertIs(result[0], False)
+        self.assertEqual(result[1], "OK written after backend exit")
+        self.assertIn("gvd-validate-pipe-reader", started)
+
+        result, _ = self._with_held_pipe(self.OK_BODY, lambda nonce: b"extra")
+        self.assertIs(result[0], False)
+        self.assertIn("after the started process exited", result[1])
+
+    def test_nt_reader_thread_times_out_if_pipe_stays_open(self):
+        result, _ = self._with_held_pipe(self.OK_BODY, None, timeout=1.0, delay=1.8)
+        self.assertIs(result[0], False)
+        self.assertIn("timed out", result[1])
+
+
+    def test_nt_protocol_edge_cases_fail_closed(self):
+        prefix = "token = ('GVD_VALIDATE_OK ' + os.environ['GVD_VALIDATE_NONCE']).encode('ascii')"
+        cases = {
+            "partial": [prefix, "os.write(fd, token[:-1])", "sys.exit(0)"],
+            "stale": [prefix, "os.write(fd, b'GVD_VALIDATE_OK ' + b'0' * 32)", "sys.exit(0)"],
+        }
+        for name, body in cases.items():
+            with self.subTest(name=name), self._simulate_windows():
+                result = self._validate(self._script(body))
+                self.assertIs(result[0], False, result)
+
+        saved = self.tmp / "nonce.txt"
+        replay = self._script([
+            "saved = " + repr(str(saved)),
+            "if os.path.exists(saved):",
+            "    with open(saved) as f:",
+            "        value = f.read()",
+            "else:",
+            "    value = os.environ['GVD_VALIDATE_NONCE']",
+            "    with open(saved, 'w') as f:",
+            "        f.write(value)",
+            "os.write(fd, ('GVD_VALIDATE_OK ' + value).encode('ascii'))",
+            "sys.exit(0)",
+        ])
+        with self._simulate_windows():
+            self.assertEqual(self._validate(replay), (True, None))
+            result = self._validate(replay)
+            self.assertIs(result[0], False, result)
+            self.assertIn("expected nonce", result[1])
+
+        # The second half of the nonce arrives only after the started process exits.
+        result, _ = self._with_held_pipe(
+            [prefix, "os.write(fd, token[:20])", "sys.exit(0)"],
+            lambda nonce: ("GVD_VALIDATE_OK " + nonce).encode("ascii")[20:])
+        self.assertIs(result[0], False, result)
+
+        result, _ = self._with_held_pipe(
+            ["sys.exit(0)"],
+            lambda nonce: ("GVD_VALIDATE_OK " + nonce).encode("ascii"))
+        self.assertIs(result[0], False, result)
+        self.assertEqual(result[1], "OK written after backend exit")
+
+    def test_nt_hung_pipe_without_eof_fails_closed_and_joins_reader(self):
+        from unittest import mock
+        import time
+        # Hold the write end until validation returns, so the pipe never reaches EOF.
+        real_pipe = os.pipe
+        held = []
+
+        def pipe():
+            r, w = real_pipe()
+            if not held:
+                held.append(os.dup(w))
+            return r, w
+
+        threads = []
+        real_start = threading.Thread.start
+
+        def start(thread, *args, **kw):
+            if thread.name == "gvd-validate-pipe-reader":
+                threads.append(thread)
+            return real_start(thread, *args, **kw)
+
+        try:
+            for name, body in (
+                ("parent exits", self.OK_BODY),
+                ("parent hangs", self.OK_BODY[:-1] + ["__import__('time').sleep(30)"]),
+            ):
+                with self.subTest(name=name):
+                    began = time.monotonic()
+                    with self._simulate_windows(), \
+                         mock.patch.object(os, "pipe", pipe), \
+                         mock.patch.object(threading.Thread, "start", start):
+                        result = self._validate(self._script(body), timeout=1.0)
+                    elapsed = time.monotonic() - began
+                    self.assertIs(result[0], False, result)
+                    self.assertIn("timed out", result[1])
+                    self.assertLess(elapsed, 10.0)
+                    self.assertTrue(threads)
+                    self.assertTrue(all(thread.daemon for thread in threads))
+                    self.assertFalse(any(thread.is_alive() for thread in threads))
+                    threads.clear()
+                    os.close(held.pop())
+        finally:
+            while held:
+                os.close(held.pop())
+
+
+class TestRealWindowsValidationHandle(ServerBase):
+    """Unmocked Windows run: real child processes and a real inherited pipe handle."""
+
+    @unittest.skipUnless(os.name == "nt", "requires a real Windows handle")
+    def test_real_windows_handle_ok_before_exit_and_late_write_409(self):
+        from unittest import mock
+        import time
+        backend = self.tmp / "real-windows-backend"
+        (backend / "python").mkdir(parents=True)
+        script = backend / "python" / "run_vision.py"
+        marker = self.tmp / "late-writer-done"
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(backend)
+        self.app.backend_checker = ta.default_backend_checker
+
+        head = [
+            "import os, sys, subprocess, time",
+            "import msvcrt",
+            "handle = int(os.environ['GVD_VALIDATE_FD'])",
+            "nonce = os.environ['GVD_VALIDATE_NONCE']",
+        ]
+        positive = head + [
+            "fd = msvcrt.open_osfhandle(handle, 0)",
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce).encode('ascii'))",
+            "os.close(fd)",
+            "sys.exit(0)",
+        ]
+        grandchild = "\n".join([
+            "import os, sys, time, msvcrt",
+            "handle = int(sys.argv[1])",
+            "time.sleep(1.0)",
+            "fd = msvcrt.open_osfhandle(handle, 0)",
+            "os.write(fd, ('GVD_VALIDATE_OK ' + os.environ['GVD_VALIDATE_NONCE']).encode('ascii'))",
+            "os.close(fd)",
+            "open(sys.argv[2], 'w').close()",
+        ])
+        negative = head + [
+            "os.set_handle_inheritable(handle, True)",
+            "startup = subprocess.STARTUPINFO(lpAttributeList={'handle_list': [handle]})",
+            "subprocess.Popen([sys.executable, '-c', " + repr(grandchild) + ", str(handle), " + repr(str(marker)) + "],",
+            "                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,",
+            "                 close_fds=True, startupinfo=startup)",
+            "os.close(msvcrt.open_osfhandle(handle, 0))",
+            "sys.exit(0)",
+        ]
+        argv = [sys.executable, "-m", "python.run_vision"]
+        payload = self.rl(continuous_recording=True, auto_labeler=True)
+
+        with mock.patch.object(ta, "BACKEND_ROOT", backend):
+            self.assertEqual(os.name, "nt")
+            script.write_text("\n".join(positive + [""]), encoding="ascii")
+            self.assertEqual(
+                ta.validate_backend_argv(script, argv, python=sys.executable,
+                                         env=dict(os.environ), cwd=str(backend), timeout=20),
+                (True, None))
+            st, prev = self.jreq("POST", "/api/rl/preview", payload)
+            self.assertEqual(st, 200, prev)
+            self.assertIs(prev["backend_ready"], True, prev)
+
+            script.write_text("\n".join(negative + [""]), encoding="ascii")
+            st, body = self.jreq("POST", "/api/rl/launch", dict(payload, dry_run=False))
+            self.assertEqual(st, 409, body)
+            self.assertEqual(body["error"], "backend_missing")
+            self.assertIn("OK written after backend exit", body["detail"])
+            self.assertEqual(self.launcher.calls, [])
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "descendant did not write the late OK")
+
+
 def mock_popen():
     """Record launch subprocesses while allowing backend validation children."""
     from unittest import mock
@@ -2783,6 +3191,15 @@ def mock_popen():
 
 
 def main() -> int:
+    if "--windows-contract" in sys.argv[1:]:
+        suite = unittest.TestSuite()
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestWindowsValidationContract))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestRealWindowsValidationHandle))
+        res = unittest.TextTestRunner(verbosity=2).run(suite)
+        if os.name != "nt" or res.skipped or res.testsRun < 5:
+            print("Trainer UI Windows contract tests must run without skipping")
+            return 1
+        return 0 if res.wasSuccessful() else 1
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     res = unittest.TextTestRunner(verbosity=1).run(suite)
     return 0 if res.wasSuccessful() else 1

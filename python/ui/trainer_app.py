@@ -472,8 +472,10 @@ def default_launcher(argv: list[str], **kw: Any) -> Any:
 # The validated and launched argv differ by exactly the token
 # "--gvd-validate-only", inserted right after the module name or script path.
 # Interpreter, cwd, environment and script are the same as the live launch.
-# The child environment also carries GVD_VALIDATE_FD (a pipe fd inherited via
-# pass_fds) and GVD_VALIDATE_NONCE (fresh random hex for this check).
+# The child environment also carries GVD_VALIDATE_FD and GVD_VALIDATE_NONCE (fresh
+# random hex for this check). On POSIX, GVD_VALIDATE_FD is a pipe fd inherited via
+# pass_fds. On Windows it is a pipe handle inherited through STARTUPINFO handle_list;
+# the backend converts it with msvcrt.open_osfhandle(handle, 0).
 # A backend that implements the contract must:
 #   1. accept --gvd-validate-only,
 #   2. run its full parser and every post-parse argument check,
@@ -563,6 +565,136 @@ def _module_origin(module: str, cwd: str, env: Mapping[str, str]) -> str | None:
     return origin
 
 
+def _validation_is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _make_pipe_reader(fd: int):
+    """Return a nonblocking read function: bytes, b"" at EOF, or None if nothing is available."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        peek = kernel32.PeekNamedPipe
+        peek.argtypes = [
+            wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        peek.restype = wintypes.BOOL
+        handle = msvcrt.get_osfhandle(fd)
+
+        def read_windows():
+            available = wintypes.DWORD(0)
+            if not peek(handle, None, 0, None, ctypes.byref(available), None):
+                error = ctypes.get_last_error()
+                if error in (109, 233):  # ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+                    return b""
+                raise ctypes.WinError(error)
+            if available.value:
+                return os.read(fd, min(65536, available.value))
+            return None
+        return read_windows
+
+    os.set_blocking(fd, False)
+
+    def read_posix():
+        try:
+            return os.read(fd, 65536)
+        except BlockingIOError:
+            return None
+    return read_posix
+
+
+def _collect_validation_pipe_threaded(proc, command, read_fd: int, deadline: float,
+                                      timeout: float) -> tuple[bytes, bytes]:
+    """Read the validation pipe in a thread, recording the arrival time of every chunk."""
+    owned_fd = os.dup(read_fd)
+    try:
+        read_available = _make_pipe_reader(owned_fd)
+    except BaseException:
+        os.close(owned_fd)
+        raise
+
+    cond = threading.Condition()
+    stop = threading.Event()
+    chunks: list[tuple[float, bytes, bool]] = []
+    state: dict[str, Any] = {"eof": False, "exited": False, "error": None, "size": 0}
+
+    def drain_locked() -> None:
+        # Every byte available when the exit is first observed was already in the pipe.
+        while not state["eof"] and state["size"] <= MAX_VALIDATE_PIPE_BYTES:
+            data = read_available()
+            if data is None:
+                break
+            if not data:
+                state["eof"] = True
+                break
+            chunks.append((time.monotonic(), data, bool(state["exited"])))
+            state["size"] += len(data)
+
+    def reader() -> None:
+        interval = 0.002
+        try:
+            while not stop.is_set():
+                with cond:
+                    previous = state["size"]
+                    drain_locked()
+                    finished = state["eof"] or state["size"] > MAX_VALIDATE_PIPE_BYTES
+                    changed = state["size"] != previous
+                    if finished or changed:
+                        cond.notify_all()
+                if finished:
+                    return
+                interval = 0.002 if changed else min(interval * 2, 0.01)
+                stop.wait(interval)
+        except BaseException as exc:
+            with cond:
+                state["error"] = exc
+                cond.notify_all()
+        finally:
+            os.close(owned_fd)
+
+    thread = threading.Thread(target=reader, name="gvd-validate-pipe-reader", daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        os.close(owned_fd)
+        raise
+    completed = False
+    try:
+        while True:
+            if not state["exited"] and proc.poll() is not None:
+                with cond:
+                    if not state["eof"]:
+                        drain_locked()
+                    state["exited"] = True
+            with cond:
+                if state["error"] is not None:
+                    raise state["error"]
+                if state["eof"] or state["size"] > MAX_VALIDATE_PIPE_BYTES:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                cond.wait(min(remaining, 0.02))
+        if not state["exited"]:
+            remaining = deadline - time.monotonic()
+            proc.wait(timeout=max(0.0, remaining))
+        with cond:
+            before = b"".join(data for _, data, late in chunks if not late)
+            after = b"".join(data for _, data, late in chunks if late)
+        completed = True
+        return before, after
+    finally:
+        stop.set()
+        thread.join(timeout=1.0)
+        if thread.is_alive() and completed:
+            raise subprocess.TimeoutExpired(command, timeout)
+
+
 def _run_validate_child(command: list[str], *, env: dict, cwd: str, timeout: float,
                         pass_fds: tuple[int, ...], read_fd: int,
                         release_write_fd) -> tuple[int | None, bytes, bytes, bytes, bytes]:
@@ -575,11 +707,10 @@ def _run_validate_child(command: list[str], *, env: dict, cwd: str, timeout: flo
     before EOF, are pipe_after_exit. Raises TimeoutExpired if the child or EOF misses the
     deadline.
     """
-    import select
     deadline = time.monotonic() + float(timeout)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(
-            command,
+        windows = _validation_is_windows()
+        spawn: dict[str, Any] = dict(
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=err,
@@ -587,56 +718,74 @@ def _run_validate_child(command: list[str], *, env: dict, cwd: str, timeout: flo
             env=env,
             shell=False,
             close_fds=True,
-            pass_fds=pass_fds,
         )
+        if windows:
+            import msvcrt
+            handle = msvcrt.get_osfhandle(pass_fds[0])
+            spawn["startupinfo"] = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+            spawn["env"] = dict(env)
+            spawn["env"][VALIDATE_FD_ENV] = str(handle)
+            try:
+                os.set_handle_inheritable(handle, True)
+                proc = subprocess.Popen(command, **spawn)
+            finally:
+                os.set_handle_inheritable(handle, False)
+        else:
+            spawn["pass_fds"] = pass_fds
+            proc = subprocess.Popen(command, **spawn)
         release_write_fd()
-        os.set_blocking(read_fd, False)
+        if not windows:
+            os.set_blocking(read_fd, False)
         before = b""
         after = b""
         exited = False
         eof = False
         try:
-            while not eof:
-                if not exited and proc.poll() is not None:
-                    exited = True
-                    while True:
-                        try:
-                            chunk = os.read(read_fd, 65536)
-                        except BlockingIOError:
-                            break
-                        if not chunk:
-                            eof = True
-                            break
+            if windows:
+                before, after = _collect_validation_pipe_threaded(proc, command, read_fd, deadline, timeout)
+            else:
+                import select
+                while not eof:
+                    if not exited and proc.poll() is not None:
+                        exited = True
+                        while True:
+                            try:
+                                chunk = os.read(read_fd, 65536)
+                            except BlockingIOError:
+                                break
+                            if not chunk:
+                                eof = True
+                                break
+                            before += chunk
+                            if len(before) > MAX_VALIDATE_PIPE_BYTES:
+                                break
+                        continue
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    ready, _, _ = select.select([read_fd], [], [], min(remaining, 0.02))
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(read_fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        eof = True
+                        break
+                    if exited:
+                        after += chunk
+                    else:
                         before += chunk
-                        if len(before) > MAX_VALIDATE_PIPE_BYTES:
-                            break
-                    continue
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(command, timeout)
-                ready, _, _ = select.select([read_fd], [], [], min(remaining, 0.02))
-                if not ready:
-                    continue
-                try:
-                    chunk = os.read(read_fd, 65536)
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    eof = True
-                    break
-                if exited:
-                    after += chunk
-                else:
-                    before += chunk
-                if len(before) + len(after) > MAX_VALIDATE_PIPE_BYTES:
-                    # Oversized pipe data can never be the OK line; stop reading.
-                    break
-            if not exited:
-                remaining = deadline - time.monotonic()
-                try:
-                    proc.wait(timeout=max(0.0, remaining))
-                except subprocess.TimeoutExpired:
-                    raise
+                    if len(before) + len(after) > MAX_VALIDATE_PIPE_BYTES:
+                        # Oversized pipe data can never be the OK line; stop reading.
+                        break
+                if not exited:
+                    remaining = deadline - time.monotonic()
+                    try:
+                        proc.wait(timeout=max(0.0, remaining))
+                    except subprocess.TimeoutExpired:
+                        raise
         except BaseException:
             if proc.poll() is None:
                 proc.send_signal(getattr(signal, "SIGKILL", signal.SIGTERM))
@@ -746,6 +895,9 @@ def validate_backend_argv(
             if unknown:
                 return failed(f"backend rejected unknown argument(s) (validation exit {code}){tail}")
             return failed(f"backend validation exited with code {code}{tail}")
+        if not pipe and late:
+            return failed("OK written after backend exit" if late.startswith(VALIDATE_OK_PREFIX.encode("ascii"))
+                          else "validation pipe received data after the started process exited")
         if not pipe:
             if VALIDATE_OK_PREFIX in out_text or VALIDATE_OK_PREFIX in err_text:
                 return failed("backend wrote GVD_VALIDATE_OK to stdout/stderr, not to the validation pipe")

@@ -35,6 +35,8 @@ import math
 import os
 import unittest
 import sys
+import contextlib
+import io
 import tempfile
 from pathlib import Path
 
@@ -857,6 +859,403 @@ def check_survivor_pins_2() -> None:
         assert float(o.p_raw[0]) == 0.5 and float(o.p_consistent[0]) == 0.5
 
 
+def _sig2(**kw):
+    d = dict(lane_conf=0.5, path_conf=0.7, path_drivable=True, n_lane_polys=2, lane_curv=0.0,
+             max_det_conf=0.3, n_veh_dets=1, ego_speed=10.0, ego_yaw_rate=0.0,
+             luma_mean=0.4, bright_frac=0.1, luma_std=0.2)
+    d.update(kw)
+    return d
+
+
+def _recs(n, seed, shift=0.0):
+    rng = np.random.default_rng(seed)
+    out = []
+    for i in range(n):
+        lc = float(rng.uniform(0, 1))
+        fut = float(rng.normal(scale=1.2)) + shift
+        xp = 0.0 if rng.uniform() < 0.7 else float(rng.normal())
+        out.append(dict(_sig2(lane_conf=lc, ego_speed=float(rng.uniform(0, 15)),
+                              n_lane_polys=int(rng.integers(0, 4))),
+                        frame=i, x_path_10m=xp, x_future_ego_10m=fut,
+                        traffic_logged=False, traffic_ego=[], veh_dets=[]))
+    return out
+
+
+def check_fitter_geometry_and_labels() -> None:
+    # ego frame: heading +y, point ahead and to the right (+x)
+    x, y = fc.world_to_ego_xy([0.0, 0.0], [0.0, 1.0], [2.0, 5.0])
+    assert abs(x - 2.0) < 1e-12 and abs(y - 5.0) < 1e-12, (x, y)
+    # heading +x: right is -y
+    x, y = fc.world_to_ego_xy([1.0, 1.0], [1.0, 0.0], [4.0, -1.0])
+    assert abs(x - 2.0) < 1e-12 and abs(y - 3.0) < 1e-12, (x, y)
+    # heading -y: right is -x
+    x, y = fc.world_to_ego_xy([0.0, 0.0], [0.0, -2.0], [-1.5, -4.0])
+    assert abs(x - 1.5) < 1e-12 and abs(y - 4.0) < 1e-12, (x, y)
+    # degenerate heading falls back to +y
+    x, y = fc.world_to_ego_xy([0.0, 0.0], [0.0, 0.0], [1.0, 3.0])
+    assert abs(x - 1.0) < 1e-12 and abs(y - 3.0) < 1e-12, (x, y)
+    x, y = fc.world_to_ego_xy([0.0, 0.0], [1e-7, 0.0], [1.0, 3.0])
+    assert abs(x - 1.0) < 1e-12 and abs(y - 3.0) < 1e-12, (x, y)
+
+    # interpolation between y=8 (x=0.8) and y=12 (x=1.2): crossing at 10 -> 1.0
+    rows = [{"ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}},
+            {"ego": {"pos": [0.8, 8.0, 0.0]}},
+            {"ego": {}},
+            {"ego": {"pos": [1.2, 12.0, 0.0]}}]
+    v = fc.future_ego_x_at(rows, 0)
+    assert abs(v - 1.0) < 1e-12, v
+    # exactly at lookahead returns that x
+    rows = [{"ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}},
+            {"ego": {"pos": [0.3, 4.0, 0.0]}},
+            {"ego": {"pos": [-0.7, 10.0, 0.0]}}]
+    assert abs(fc.future_ego_x_at(rows, 0) - (-0.7)) < 1e-12
+    # current frame itself is not a future pose
+    rows = [{"ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}},
+            {"ego": {"pos": [0.0, 3.0, 0.0]}}]
+    assert fc.future_ego_x_at(rows, 0) is None
+    # missing start pose / dir
+    assert fc.future_ego_x_at([{"ego": {"pos": [0, 0, 0]}}], 0) is None
+    assert fc.future_ego_x_at([{}], 0) is None
+    # max_ahead limits the search
+    rows = [{"ego": {"pos": [0.0, float(i), 0.0], "dir": [0.0, 1.0, 0.0]}} for i in range(30)]
+    assert fc.future_ego_x_at(rows, 0, max_ahead=5) is None
+    assert abs(fc.future_ego_x_at(rows, 0, max_ahead=12)) < 1e-12
+    # near-duplicate forward positions (dy <= 1e-3) return the crossing x directly
+    rows = [{"ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0]}},
+            {"ego": {"pos": [0.5, 9.9995, 0.0]}},
+            {"ego": {"pos": [0.9, 10.0002, 0.0]}}]
+    assert abs(fc.future_ego_x_at(rows, 0) - 0.9) < 1e-12, fc.future_ego_x_at(rows, 0)
+
+    # label boundary: residual exactly tol is consistent; frames and order kept
+    recs = [dict(_sig2(), frame=7, x_path_10m=0.0, x_future_ego_10m=1.0),
+            dict(_sig2(), frame=8, x_path_10m=0.0, x_future_ego_10m=-1.0001),
+            dict(_sig2(), frame=9, x_path_10m=2.0, x_future_ego_10m=None),
+            dict(_sig2(), frame=10, x_path_10m=3.0, x_future_ego_10m=2.0)]
+    x, y, fr = fc.records_to_xy(recs)
+    assert y.tolist() == [1.0, 0.0, 1.0], y
+    assert fr.tolist() == [7, 8, 10], fr
+    assert x.shape == (3, eh.N_FEATURES) and x.dtype == np.float32
+    _, y2, _ = fc.records_to_xy(recs, tol_m=0.5)
+    assert y2.tolist() == [0.0, 0.0, 0.0], y2
+    # a dropped frame in the middle does not stop the scan
+    recs2 = [dict(_sig2(), frame=0, x_path_10m=0.0, x_future_ego_10m=None),
+             dict(_sig2(), frame=1, x_path_10m=0.0, x_future_ego_10m=0.2)]
+    _, y3, fr3 = fc.records_to_xy(recs2)
+    assert y3.tolist() == [1.0] and fr3.tolist() == [1]
+
+
+def check_fitter_read_state_and_io(tmp: Path) -> None:
+    d = tmp / "clipx"
+    d.mkdir()
+    (d / "state.jsonl").write_text('{"a": 1}\n\n   \n{"a": 2}\n', encoding="utf-8")
+    rows = fc.read_state(d)
+    assert rows == [{"a": 1}, {"a": 2}], rows
+    x, y = _data_small()
+    h = eh.fit_head(x, y, fit_clips=("c",))
+    p = tmp / "head.json"
+    fc.save_head(h, p)
+    assert not (tmp / "head.json.tmp").exists()
+    h2 = fc.load_head(p)
+    assert h2.to_dict() == h.to_dict()
+    raw = p.read_text(encoding="ascii")
+    assert raw.endswith("\n}") or raw.endswith("}")
+
+
+def _data_small():
+    rng = np.random.default_rng(3)
+    x = rng.normal(size=(50, eh.N_FEATURES)).astype(np.float32)
+    y = (x[:, 0] > 0).astype(np.float64)
+    return x, y
+
+
+def check_fitter_metrics_report() -> None:
+    # reliability bins: known layout
+    p = np.array([0.05, 0.05, 0.15, 0.95, 1.0])
+    y = np.array([0.0, 1.0, 0.0, 1.0, 1.0])
+    bins = fc.reliability_bins(p, y)
+    assert [b["n"] for b in bins] == [2, 1, 2], bins
+    assert abs(bins[0]["obs_rate"] - 0.5) < 1e-12
+    assert abs(bins[0]["mean_p"] - 0.05) < 1e-12
+    assert bins[0]["bin"] == [0.0, 0.1], bins[0]["bin"]
+    assert bins[2]["bin"] == [0.9, 1.0], bins[2]["bin"]
+    assert bins[0]["obs_wilson95"] == list(eh.wilson_ci(1, 2))
+    b5 = fc.reliability_bins(p, y, n_bins=5)
+    assert [b["n"] for b in b5] == [3, 2] and b5[0]["bin"] == [0.0, 0.2], b5
+
+    recs_a = _recs(60, 1)
+    recs_b = _recs(50, 2, shift=0.8)
+    xa, ya, _ = fc.records_to_xy(recs_a)
+    xb, yb, _ = fc.records_to_xy(recs_b)
+    h = eh.fit_head(xa, ya, fit_clips=("A",))
+    ev = fc.evaluate(h, xb, yb)
+    o = h.predict(xb)
+    pc = o.p_consistent.astype(np.float64)
+    n = len(yb)
+    assert ev["n_eval"] == n and ev["n_valid"] == n
+    assert ev["label_kind"] == "ego_path_consistency"
+    assert abs(ev["eval_base_rate"] - yb.mean()) < 1e-12
+    assert ev["eval_base_rate_wilson95"] == list(eh.wilson_ci(int(yb.sum()), n))
+    assert abs(ev["ece_calibrated"] - eh.binary_ece(pc, yb)) < 1e-12
+    assert abs(ev["ece_raw"] - eh.binary_ece(o.p_raw.astype(np.float64), yb)) < 1e-12
+    assert abs(ev["ece_fit_base_rate"] - eh.binary_ece(np.full(n, h.base_rate), yb)) < 1e-12
+    assert abs(ev["brier_calibrated"] - eh.brier(pc, yb)) < 1e-12
+    assert abs(ev["brier_raw"] - eh.brier(o.p_raw.astype(np.float64), yb)) < 1e-12
+    assert abs(ev["brier_fit_base_rate"] - eh.brier(np.full(n, h.base_rate), yb)) < 1e-12
+    assert abs(ev["auroc_calibrated"] - eh.auroc(yb, pc)) < 1e-12
+    assert abs(ev["auroc_inconsistency_vs_epistemic_std"] -
+               eh.auroc(1.0 - yb, o.epistemic_std.astype(np.float64))) < 1e-12
+    acc = float(np.mean((pc >= 0.5) == (yb == 1.0)))
+    assert abs(ev["accuracy_at_0p5"] - acc) < 1e-12, (ev["accuracy_at_0p5"], acc)
+    assert ev["accuracy_at_0p5_wilson95"] == list(eh.wilson_ci(int(round(acc * n)), n))
+    assert abs(ev["mean_p_calibrated"] - pc.mean()) < 1e-12
+    assert ev["reliability_bins"] == fc.reliability_bins(pc, yb)
+    assert ev["dtypes"] == {"p_consistent": "float32", "epistemic_std": "float32"}
+    assert ev["all_finite"] is True
+    ev0 = fc.evaluate(h, np.zeros((0, eh.N_FEATURES)), np.zeros(0))
+    assert ev0["n_eval"] == 0 and math.isnan(ev0["eval_base_rate"])
+
+    bl = fc.baseline_lane_conf(recs_b, yb)
+    lc = np.array([r["lane_conf"] for r in recs_b])
+    assert abs(bl["auroc_lane_conf"] - eh.auroc(yb, lc)) < 1e-12
+    assert abs(bl["ece_lane_conf_as_prob"] - eh.binary_ece(lc, yb)) < 1e-12
+    assert bl["frac_lane_conf_zero"] == float(np.mean(lc == 0.0))
+    rb = [dict(r) for r in recs_b]
+    rb[0]["lane_conf"] = 0.0
+    rb.append(dict(rb[1], x_future_ego_10m=None, lane_conf=0.0))
+    bl2 = fc.baseline_lane_conf(rb, yb)
+    assert abs(bl2["frac_lane_conf_zero"] - 1.0 / len(recs_b)) < 1e-12, bl2
+
+    pr = fc.progress_evaluator([{"ego_speed": v} for v in (0.0, 0.4, 0.5, 3.0, float("nan"))])
+    assert pr["n_frames"] == 4 and pr["moving_frames"] == 2, pr
+    assert abs(pr["mean_speed_mps"] - (0.0 + 0.4 + 0.5 + 3.0) / 4) < 1e-12
+    assert abs(pr["moving_fraction"] - 0.5) < 1e-12
+    assert pr["moving_fraction_wilson95"] == list(eh.wilson_ci(2, 4))
+    assert pr["moving_threshold_mps"] == 0.5
+    pe = fc.progress_evaluator([])
+    assert pe["n_frames"] == 0 and math.isnan(pe["moving_fraction"])
+
+
+def check_fitter_detection_audit_and_spearman() -> None:
+    def rec(traffic, dets, logged=True):
+        return {"traffic_logged": logged, "traffic_ego": traffic, "veh_dets": dets}
+    recs = [
+        rec([], [], logged=False),                                   # not logged: ignored
+        rec([{"x": 0.0, "y": 3.0}], [[0.0, 3.0, 0.5]]),               # lead too close (<4)
+        rec([{"x": 0.0, "y": 130.0}], [[0.0, 130.0, 0.5]]),           # lead too far (>120)
+        rec([{"x": 3.0, "y": 20.0}], [[3.0, 20.0, 0.5]]),             # lateral > 2.2
+        rec([{"x": 0.0, "y": 20.0}], []),                             # lead, no detection
+        rec([{"x": 0.0, "y": 10.0}, {"x": 0.5, "y": 30.0}],
+            [[0.0, 12.0, 0.4], [0.0, 40.0, 0.9]]),                    # hit, closest conf 0.4
+        rec([{"x": 0.0, "y": 40.0}], [[0.0, 60.0, 0.8]]),             # miss: dist 20 > 14
+        rec([{"x": 2.2, "y": 4.0}], [[2.2, 9.0, 0.7]]),               # boundary lead; dist 5 < 6 hit
+        rec([{"x": -2.2, "y": 120.0}], [[-2.2, 150.0, 0.6]]),         # boundary; dist 30 < 42 hit
+    ]
+    d = fc.detection_audit(recs)
+    assert d["n_lead_frames"] == 5, d
+    assert d["n_lead_frames_no_vehicle_det"] == 1, d
+    assert d["n_scored"] == 4 and d["hits"] == 3, d
+    assert d["hit_rate_wilson95"] == list(eh.wilson_ci(3, 4))
+    assert abs(d["mean_closest_conf_hit"] - (0.4 + 0.7 + 0.6) / 3) < 1e-12, d
+    assert abs(d["mean_closest_conf_miss"] - 0.8) < 1e-12, d
+    assert abs(d["median_range_err_hit_m"] - 5.0) < 1e-12, d
+    assert abs(d["median_range_err_miss_m"] - 20.0) < 1e-12, d
+    assert abs(d["auroc_closest_det_conf_for_hit"] - eh.auroc([1, 0, 1, 1], [0.4, 0.8, 0.7, 0.6])) < 1e-12
+    assert abs(d["auroc_max_det_conf_for_hit"] - eh.auroc([1, 0, 1, 1], [0.9, 0.8, 0.7, 0.6])) < 1e-12
+    # unlogged frame with a lead is ignored even if traffic present
+    d2 = fc.detection_audit([rec([{"x": 0.0, "y": 20.0}], [[0.0, 20.0, 0.5]], logged=False)])
+    assert d2["n_lead_frames"] == 0
+    # all hits -> miss stats nan; all misses -> hit stats nan
+    da = fc.detection_audit([rec([{"x": 0.0, "y": 20.0}], [[0.0, 21.0, 0.6]])])
+    assert da["hits"] == 1 and math.isnan(da["mean_closest_conf_miss"]) and math.isnan(da["median_range_err_miss_m"])
+    dm = fc.detection_audit([rec([{"x": 0.0, "y": 40.0}], [[0.0, 60.0, 0.8]])])
+    assert dm["hits"] == 0 and math.isnan(dm["mean_closest_conf_hit"]) and math.isnan(dm["median_range_err_hit_m"])
+    # a skipped frame between leads does not stop the scan
+    ds = fc.detection_audit([rec([], [], logged=False), rec([{"x": 0.0, "y": 20.0}], [[0.0, 21.0, 0.6]])])
+    assert ds["n_lead_frames"] == 1
+    # 0.35 * lead_y threshold: lead at 40 m, dist 13 -> hit (0.35*40=14); dist 15 -> miss
+    assert fc.detection_audit([rec([{"x": 0.0, "y": 40.0}], [[0.0, 53.0, 0.5]])])["hits"] == 1
+    assert fc.detection_audit([rec([{"x": 0.0, "y": 40.0}], [[0.0, 55.0, 0.5]])])["hits"] == 0
+    # closest detection chosen by distance, not order
+    dc = fc.detection_audit([rec([{"x": 0.0, "y": 20.0}], [[5.0, 20.0, 0.1], [0.0, 22.0, 0.9]])])
+    assert abs(dc["mean_closest_conf_hit"] - 0.9) < 1e-12, dc
+
+    # spearman
+    assert math.isnan(fc._spearman(np.array([1.0]), np.array([2.0])))
+    assert math.isnan(fc._spearman(np.array([1.0, 1.0, 1.0]), np.array([1.0, 2.0, 3.0])))
+    assert math.isnan(fc._spearman(np.array([1.0, 2.0, 3.0]), np.array([2.0, 2.0, 2.0])))
+    assert abs(fc._spearman(np.array([1.0, 2.0, 3.0, 4.0]), np.array([10.0, 20.0, 35.0, 40.0])) - 1.0) < 1e-12
+    assert abs(fc._spearman(np.array([1.0, 2.0, 3.0, 4.0]), np.array([4.0, 3.0, 2.0, 1.0])) + 1.0) < 1e-12
+    s = fc._spearman(np.array([1.0, 2.0, 2.0, 3.0]), np.array([1.0, 3.0, 2.0, 4.0]))
+    assert abs(s - 0.9486832980505138) < 1e-9, s
+    assert fc._rank(np.array([5.0, 1.0, 5.0])).tolist() == [1.5, 0.0, 1.5]
+
+
+def check_fitter_cross_validate_and_json(tmp: Path) -> None:
+    clips = {"A": _recs(60, 1), "B": _recs(50, 2, shift=0.8), "C": _recs(40, 3)}
+    md = tmp / "models"
+    md.mkdir()
+    rep = fc.cross_validate(clips, model_dir=md)
+    pairs = [(d["fit_clip"], d["eval_clip"]) for d in rep["directions"]]
+    assert pairs == [("A", "B"), ("A", "C"), ("B", "A"), ("B", "C"), ("C", "A"), ("C", "B")], pairs
+    assert rep["label_kind"] == "ego_path_consistency"
+    assert "NOT lane accuracy" in rep["label_note"]
+    assert rep["tol_m"] == eh.CONSISTENCY_TOL_M
+    for c, n in (("A", 60), ("B", 50), ("C", 40)):
+        info = rep["clips"][c]
+        assert info["frames_extracted"] == n and info["frames_labeled"] == n
+        _, yy, _ = fc.records_to_xy(clips[c])
+        assert info["ego_path_consistent"] == int(yy.sum())
+        assert info["progress"] == fc.progress_evaluator(clips[c])
+        assert info["detection_audit"]["n_lead_frames"] == 0
+    for d in rep["directions"]:
+        assert d["save_load_roundtrip_identical"] is True
+        assert (md / ("epistemic_head_fit_" + d["fit_clip"] + ".json")).is_file()
+        _, yb, _ = fc.records_to_xy(clips[d["eval_clip"]])
+        assert d["n_fit"] == len(fc.records_to_xy(clips[d["fit_clip"]])[1])
+        assert d["eval"]["n_eval"] == len(yb)
+        assert "auroc_lane_conf" in d["eval"]
+    rep2 = fc.cross_validate({"A": clips["A"], "B": clips["B"]})
+    assert all(d["save_load_roundtrip_identical"] is None for d in rep2["directions"])
+    # tol changes labels
+    rep3 = fc.cross_validate({"A": clips["A"], "B": clips["B"]}, tol_m=0.1)
+    assert rep3["tol_m"] == 0.1
+    assert rep3["clips"]["A"]["ego_path_consistent"] <= rep2["clips"]["A"]["ego_path_consistent"]
+
+    safe = fc._json_safe({"a": float("nan"), "b": [np.float64("inf"), np.int64(3), (1.5, -np.inf)],
+                          "c": np.float32(2.5), "d": "x", "e": None})
+    assert safe == {"a": None, "b": [None, 3, [1.5, None]], "c": 2.5, "d": "x", "e": None}, safe
+    assert isinstance(safe["b"][1], int) and not isinstance(safe["b"][1], np.integer)
+    json.dumps(safe)
+
+
+def _fake_extract_env(monkey: dict):
+    """Install fake cv2 / lanes / path / detector modules for extract_clip."""
+    import sys
+    saved = {}
+
+    def put(name, mod):
+        saved[name] = sys.modules.get(name)
+        sys.modules[name] = mod
+    return saved, put
+
+
+def check_fitter_extract_clip(tmp: Path) -> None:
+    import sys
+    clip = tmp / "clipf"
+    (clip / "raw" / "main").mkdir(parents=True)
+    import cv2
+    img = np.zeros((8, 8, 3), dtype=np.uint8)
+    img[..., :] = 128
+    img[0, 0, :] = 255
+    cv2.imwrite(str(clip / "raw" / "main" / "000.png"), img)
+    cv2.imwrite(str(clip / "raw" / "main" / "002.png"), img)
+    rows = [
+        {"cams": {"main": {"file": "raw/main/000.png"}},
+         "ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0], "speed_mps": 7.5, "yaw_rate": 0.2},
+         "traffic": [{"pos": [1.0, 20.0, 0.0], "id": 5}, {"id": 6}]},
+        {"cams": {"main": {"file": "raw/main/001_missing.png"}}, "ego": {}},
+        {"cams": {"main": {"file": "raw/main/002.png"}},
+         "ego": {"pos": [0.5, 12.0, 0.0], "dir": [0.0, 1.0, 0.0]}},
+        {"ego": {"pos": [0.5, 30.0, 0.0]}},
+    ]
+    (clip / "state.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    lanes_mod = sys.modules.get("python.perception.lanes")
+    path_mod = sys.modules.get("python.planning.path_predictor")
+    det_mod = sys.modules.get("python.perception.detect")
+    import python.perception.lanes as lanes_real
+    import python.planning.path_predictor as path_real
+    import python.perception.detect as det_real
+    lanes_mod, path_mod, det_mod = lanes_real, path_real, det_real
+
+    class LR:
+        conf = 0.6
+        lanes_bev = [[], [], []]
+        curvature = 0.05
+
+    class PP:
+        path_ego = [{"x": 9.0, "y": 2.0}, {"x": -1.25, "y": 10.5}, {"x": 4.0, "y": 30.0}]
+        path_conf = 0.8
+        drivable = True
+
+    class D:
+        def __init__(self, cls, x, y, conf):
+            self.cls, self.x, self.y, self.conf = cls, x, y, conf
+
+    class Det:
+        def detect(self, bgr):
+            return [D("vehicle", 0.5, 15.0, 0.7), D("stop_sign", 1.0, 9.0, 0.99), D("vehicle", 2.0, 25.0, 0.4)]
+
+    calls = {"lanes": 0, "path": []}
+    orig = (lanes_mod.estimate_lanes, path_mod.predict_path)
+
+    def fake_lanes(bgr):
+        calls["lanes"] += 1
+        return LR()
+
+    def fake_path(**kw):
+        calls["path"].append(kw)
+        return PP()
+
+    lanes_mod.estimate_lanes = fake_lanes
+    path_mod.predict_path = fake_path
+    try:
+        out = fc.extract_clip(clip, "clipf", Det())
+    finally:
+        lanes_mod.estimate_lanes, path_mod.predict_path = orig
+    assert [r["frame"] for r in out] == [0, 2], [r["frame"] for r in out]
+    r0 = out[0]
+    assert r0["clip"] == "clipf"
+    assert r0["lane_conf"] == 0.6 and r0["path_conf"] == 0.8 and r0["path_drivable"] is True
+    assert r0["n_lane_polys"] == 3 and abs(r0["lane_curv"] - 0.05) < 1e-12
+    assert r0["x_path_10m"] == -1.25, r0["x_path_10m"]
+    assert r0["max_det_conf"] == 0.7 and r0["n_veh_dets"] == 2, r0
+    assert r0["veh_dets"] == [[0.5, 15.0, 0.7], [2.0, 25.0, 0.4]], r0["veh_dets"]
+    assert r0["ego_speed"] == 7.5 and abs(r0["ego_yaw_rate"] - 0.2) < 1e-12
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    assert abs(r0["luma_mean"] - float(g.mean())) < 1e-6
+    assert abs(r0["bright_frac"] - float((g > 0.9).mean())) < 1e-6 and r0["bright_frac"] > 0
+    assert abs(r0["luma_std"] - float(g.std())) < 1e-6
+    assert abs(r0["x_future_ego_10m"] - (0.5 * (10.0 / 12.0))) < 1e-9, r0["x_future_ego_10m"]
+    assert r0["traffic_logged"] is True
+    assert r0["traffic_ego"] == [{"x": 1.0, "y": 20.0, "id": 5}], r0["traffic_ego"]
+    kw = calls["path"][0]
+    assert kw["ego_speed_mps"] == 7.5 and kw["lane_conf"] == 0.6 and kw["tracks"] == []
+    r2 = out[1]
+    assert r2["ego_speed"] == 0.0 and r2["ego_yaw_rate"] == 0.0
+    assert r2["traffic_logged"] is False and r2["traffic_ego"] == []
+    # feature vector builds from extracted record
+    eh.feature_vector(r0)
+
+
+def check_fitter_cli(tmp: Path) -> None:
+    a = tmp / "A.json"
+    b = tmp / "B.json"
+    a.write_text(json.dumps(_recs(60, 1)), encoding="utf-8")
+    b.write_text(json.dumps(_recs(50, 2, shift=0.8)), encoding="utf-8")
+    out = tmp / "rep.json"
+    md = tmp / "md"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = fc.main(["--records", "A=" + str(a), "--records", "B=" + str(b),
+                      "--model-dir", str(md), "--out", str(out)])
+    assert rc == 0, rc
+    rep = json.loads(out.read_text(encoding="utf-8"))
+    assert rep["sources"] == {"A": str(a), "B": str(b)}, rep["sources"]
+    assert len(rep["directions"]) == 2
+    assert all(d["save_load_roundtrip_identical"] is True for d in rep["directions"])
+    lines = [l for l in buf.getvalue().splitlines() if l.startswith("fit=")]
+    assert len(lines) == 2 and "ECE_cal=" in lines[0], buf.getvalue()
+    # dump records round trip
+    dump = tmp / "dump.json"
+    out2 = tmp / "rep2.json"
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = fc.main(["--records", "A=" + str(a), "--records", "B=" + str(b),
+                      "--dump-records", str(dump), "--out", str(out2)])
+    assert rc == 0 and dump.is_file()
+    assert set(json.loads(dump.read_text(encoding="utf-8"))) == {"A", "B"}
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -873,6 +1272,13 @@ def main() -> None:
             check_feature_vector_exact_and_invalid_praw,
             check_survivor_pins,
             check_survivor_pins_2,
+            check_fitter_geometry_and_labels,
+            lambda: check_fitter_read_state_and_io(tmp),
+            check_fitter_metrics_report,
+            check_fitter_detection_audit_and_spearman,
+            lambda: check_fitter_cross_validate_and_json(tmp),
+            lambda: check_fitter_extract_clip(tmp),
+            lambda: check_fitter_cli(tmp),
             check_metrics,
             check_future_ego_reference,
             check_progress_and_detection_audit,

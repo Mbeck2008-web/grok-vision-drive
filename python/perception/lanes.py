@@ -1118,6 +1118,8 @@ def _estimate_lanes_impl(
         # 10 m and the adaptive route is farther from center, keep legacy.
         if _prefer_legacy_center(result, fallback):
             return _mark_lane_fit(fallback, "fallback")
+        if _same_paint_but_adaptive_bends_more(bgr, result, fallback, roi_top):
+            return _mark_lane_fit(fallback, "fallback")
         return result
     # Overexposed rain or sun can leave no contrast between paint and road.
     # Retry with the previous fit, including when the adaptive fit found
@@ -1158,6 +1160,35 @@ def _prefer_legacy_center(adaptive: LaneResult, legacy: LaneResult) -> bool:
     if adaptive_x is None or legacy_x is None:
         return False
     return abs(adaptive_x - legacy_x) >= 0.35 and abs(adaptive_x) > abs(legacy_x)
+
+
+def _same_paint_but_adaptive_bends_more(bgr: np.ndarray, adaptive: LaneResult, legacy: LaneResult, roi_top: float) -> bool:
+    """Keep main's route when the adaptive fit mostly retraces the same paint but bends more.
+
+    The adaptive mask helps by removing broad false paint or finding paint the
+    legacy mask misses. When both masks cover mostly the same pixels, changing
+    the detected stripe edges can add curvature to a straight lane.
+    """
+    from python.planning.path_predictor import predict_path
+
+    def curvature(res: LaneResult) -> float:
+        return float(predict_path(
+            lanes_bev=res.lanes_bev, lane_conf=res.conf, curvature=res.curvature,
+            tracks=[], ego_speed_mps=8.0,
+        ).curvature)
+
+    if abs(curvature(adaptive)) <= abs(curvature(legacy)):
+        return False
+    a = lane_paint_mask(bgr)
+    b = _side_rear_paint_mask(bgr)
+    h, w = a.shape[:2]
+    roi = lane_roi_mask(h, w, float(roi_top))
+    a = cv2.bitwise_and(a, roi)
+    b = cv2.bitwise_and(b, roi)
+    shared = cv2.countNonZero(cv2.bitwise_and(a, b))
+    different = cv2.countNonZero(cv2.bitwise_xor(a, b))
+    # Shared paint is at least half of the union.
+    return shared > 0 and shared >= different
 
 
 def _has_lane_route(result: LaneResult) -> bool:

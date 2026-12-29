@@ -62,10 +62,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--npz-dir", required=True)
     ap.add_argument("--onnx", default="")
     ap.add_argument("--out", required=True, help="output prefix: writes <out>.json and <out>.md")
+    ap.add_argument("--lane-fit-metrics", action="store_true", default=None,
+                    help="include the per-frame lane fit (adaptive/fallback/none) in JSON; also enabled by GVD_LANE_FIT_METRICS=1")
     args = ap.parse_args(argv)
     samples = load_samples(Path(args.npz_dir))
     predictors, model = default_predictors(args.onnx)
-    report = evaluate(samples, predictors, model=model)
+    report = evaluate(samples, predictors, model=model, include_lane_fit=args.lane_fit_metrics)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     Path(str(out) + ".json").write_text(to_json(report), encoding="utf-8", newline="\n")

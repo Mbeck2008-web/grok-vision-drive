@@ -221,7 +221,11 @@ def sanitize_result(res: LaneResult) -> LaneResult:
     conf = min(1.0, max(0.0, conf)) if polys else 0.0
     curv = float(res.curvature) if math.isfinite(float(res.curvature)) else 0.0
     curv = float(np.clip(curv, -CURVATURE_MAX, CURVATURE_MAX))
-    return LaneResult(conf=conf, lanes_bev=polys, curvature=curv)
+    clean = LaneResult(conf=conf, lanes_bev=polys, curvature=curv)
+    source = getattr(res, "_lane_fit", None)
+    if source is not None:
+        clean._lane_fit = source if polys else "none"
+    return clean
 
 
 def _poly_dicts(points: np.ndarray) -> list[dict[str, float]]:

@@ -37,10 +37,18 @@ def main() -> None:
     band = forward_lane_view(frame)
     spans = windshield_x_spans(band)
     assert spans is not None, band.shape
-    # Hazy west-coast yellow (S about 33) stays paint. Sky (S about 25) does not.
-    haze = np_bgr(214, 236, 246)
+    # Hazy west-coast yellow (S about 33) stripe stays paint. Sky (S about 25) does not.
+    import numpy as np
+
+    haze = np.concatenate([np_bgr(170, 170, 170)] * 64, axis=1)
+    haze = np.concatenate([haze] * 48, axis=0)
+    haze[:, 31:35] = np_bgr(214, 236, 246)
     sky = np_bgr(190, 200, 210)
-    assert int(lane_paint_mask(haze)[0, 0]) == 255
+    sky_area = np.tile(sky, (48, 64, 1))
+    sky_area[:, 31:35] = sky + np.array([0, 3, 3], dtype=np.uint8)
+    assert int(lane_paint_mask(haze)[24, 32]) == 255
+    assert int(lane_paint_mask(haze)[24, 8]) == 0
+    assert not lane_paint_mask(sky_area).any()
     assert int(lane_paint_mask(sky)[0, 0]) == 0
 
     fit = estimate_lanes(band, far_m=STITCH_LANE_FAR_M, x_spans=spans)

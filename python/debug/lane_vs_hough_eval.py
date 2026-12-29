@@ -470,7 +470,7 @@ def _call_predictor(pred: Callable[[Mapping[str, Any]], Any], sample: Mapping[st
 
 
 def evaluate(samples: list[Mapping[str, Any]], predictors: Mapping[str, Callable[[Mapping[str, Any]], Any]],
-             *, model: str = "") -> dict[str, Any]:
+             *, model: str = "", include_lane_fit: bool | None = None) -> dict[str, Any]:
     """``predictors[name](sample)`` -> LaneResult-like, None, or ``(result, reason)``."""
     built = build_frames(samples)
     frames = built["frames"]
@@ -492,6 +492,10 @@ def evaluate(samples: list[Mapping[str, Any]], predictors: Mapping[str, Callable
     methods = {name: score_method(frames, outputs[name]) for name in sorted(outputs)}
     for name in methods:
         methods[name]["conf_kind"] = CONF_KIND.get(name, "unknown")
+    from python.perception.lanes import lane_fit_metrics_enabled, lane_fit_path
+    if lane_fit_metrics_enabled(include_lane_fit):
+        for name in methods:
+            methods[name]["lane_fit"] = [lane_fit_path(result) for result, _ in outputs[name]]
     splits: dict[str, Any] = {}
     for key in ("curve", "tunnel", "paint"):
         splits[key] = {}

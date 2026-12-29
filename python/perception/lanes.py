@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable
 
 import cv2
@@ -28,6 +30,34 @@ class LaneResult:
     conf: float
     lanes_bev: list[list[dict[str, float]]]  # polylines in ego frame
     curvature: float  # 1/m approx
+
+
+LANE_FIT_METRICS_ENV = "GVD_LANE_FIT_METRICS"
+
+
+def _mark_lane_fit(result: LaneResult, source: str) -> LaneResult:
+    # A private attribute keeps the public dataclass and its serialized form unchanged.
+    result._lane_fit = source
+    return result
+
+
+def lane_fit_path(result: Any) -> str:
+    """Forward Hough fit: adaptive, fallback, or none (including non-Hough results)."""
+    if result is None or not getattr(result, "lanes_bev", None):
+        return "none"
+    return getattr(result, "_lane_fit", "none")
+
+
+def lane_fit_metrics_enabled(enabled: bool | None = None) -> bool:
+    if enabled is not None:
+        return bool(enabled)
+    return os.environ.get(LANE_FIT_METRICS_ENV, "") == "1"
+
+
+def add_lane_fit_metrics(metrics: dict, result: Any, enabled: bool | None = None) -> dict:
+    if lane_fit_metrics_enabled(enabled):
+        metrics["lane_fit"] = lane_fit_path(result)
+    return metrics
 
 
 def hough_segments(lines: Any) -> list[tuple[int, int, int, int]]:
@@ -79,9 +109,9 @@ def estimate_lanes(
 ) -> LaneResult:
     """Fit ego-lane paint on one image.
 
-    White and yellow stripes are masked in HSV, so a hazy yellow line that
-    grayscale Canny misses can still clear the engage gate. An empty or
-    undecodable frame is ``lane_conf`` 0. A Hough row-layout ``IndexError``
+    White and yellow stripes are masked against the local road, so a hazy
+    yellow line that grayscale Canny misses can still clear the engage gate.
+    An empty or undecodable frame is ``lane_conf`` 0. A Hough row-layout ``IndexError``
     (OpenCV 5 ``(N, 4)`` indexed as OpenCV 4 ``(N, 1, 4)``) is logged and
     re-raised so it cannot look like an empty road. Other fit errors
     (``cv2.error``, ``ValueError``, ``TypeError``) log once and return 0.
@@ -128,21 +158,88 @@ def _as_bgr(bgr: np.ndarray) -> np.ndarray:
     return bgr
 
 
-def lane_paint_mask(bgr: np.ndarray) -> np.ndarray:
-    """White and yellow road paint. Grayscale Canny misses a hazy yellow stripe.
+# Two-sided ridge filter. A stripe is brighter than the road on both sides
+# across at least one direction; a uniform road or a broad shadow step is not.
+# Offsets are in pixels at 640 px width.
+_PAINT_REF_W = 640
+_PAINT_OFFSETS: tuple[tuple[int, int], ...] = (
+    (8, 0), (0, 8), (6, 6), (6, -6),
+    (18, 0), (0, 18), (13, 13), (13, -13),
+)
+# Contrast scales down on dark roads. On bright roads it stays at 10: wet,
+# overexposed white paint is only slightly brighter than the road.
+_PAINT_CUT = np.clip(
+    np.rint(np.arange(256, dtype=np.float32) * 0.08), 6, 10
+).astype(np.uint8)
 
-    OpenCV HSV: H 0–180. Yellow sits near 15–35. White is low saturation and
-    high value, so a bright gray line still counts. Saturation stops at 18:
-    hazy sky (BGR 175,185,195 → HSV 15,26,195) is not a white stripe. A flat
-    gray frame (V below 185) does not count either.
+
+@lru_cache(maxsize=16)
+def _paint_offsets(width: int) -> tuple[tuple[int, int], ...]:
+    if width == _PAINT_REF_W:
+        return _PAINT_OFFSETS
+    scale = max(0.25, width / float(_PAINT_REF_W))
+    out: list[tuple[int, int]] = []
+    for dx, dy in _PAINT_OFFSETS:
+        x = int(np.sign(dx)) * max(1, int(round(abs(dx) * scale))) if dx else 0
+        y = int(np.sign(dy)) * max(1, int(round(abs(dy) * scale))) if dy else 0
+        if (x, y) not in out:
+            out.append((x, y))
+    return tuple(out)
+
+
+def _local_road(ch: np.ndarray, offsets: tuple[tuple[int, int], ...]) -> np.ndarray:
+    """Lowest across-stripe background. Each pair takes its brighter side, so
+    a step edge (one bright side) is not a ridge."""
+    h, w = ch.shape
+    d = max(max(abs(dx), abs(dy)) for dx, dy in offsets)
+    p = cv2.copyMakeBorder(ch, d, d, d, d, cv2.BORDER_REPLICATE)
+    bg: np.ndarray | None = None
+    for dx, dy in offsets:
+        a = p[d + dy : d + dy + h, d + dx : d + dx + w]
+        b = p[d - dy : d - dy + h, d - dx : d - dx + w]
+        pair = cv2.max(a, b)
+        bg = pair if bg is None else cv2.min(bg, pair, dst=bg)
+    assert bg is not None
+    return bg
+
+
+def _drop_speckles(mask: np.ndarray) -> np.ndarray:
+    """Drop isolated texture responses. Road grain is often a few pixels;
+    a painted stripe covers most of a small neighbourhood along its length."""
+    support = cv2.blur(mask, (5, 5))
+    return cv2.bitwise_and(mask, cv2.compare(support, 127, cv2.CMP_GE))
+
+
+def lane_paint_mask(bgr: np.ndarray) -> np.ndarray:
+    """White and yellow road paint, relative to the local road brightness.
+
+    OpenCV HSV: H 0–180. Yellow sits near 15–35. A fixed brightness cut marks
+    sunlit concrete and wet, overexposed road as paint. Here a pixel must
+    stand out from the road on both sides of it, which adapts to sun, rain
+    and shadow. A uniform frame is never paint.
     """
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    white = cv2.inRange(hsv, (0, 0, 185), (180, 18, 255))
+    if hsv.dtype != np.uint8 or hsv.shape[0] < 3 or hsv.shape[1] < 3:
+        return np.zeros(hsv.shape[:2], dtype=np.uint8)
+    sat = cv2.extractChannel(hsv, 1)
+    val = cv2.GaussianBlur(cv2.extractChannel(hsv, 2), (3, 3), 0)
+    offsets = _paint_offsets(int(hsv.shape[1]))
+    bg = _local_road(val, offsets)
+    contrast = cv2.subtract(val, bg)
+    bright = cv2.compare(contrast, cv2.LUT(bg, _PAINT_CUT), cv2.CMP_GE)
+    white = cv2.bitwise_and(bright, cv2.compare(sat, 110, cv2.CMP_LE))
     # West-coast center paint in the ecf5d35 frames is hazy yellow, about
     # HSV 19,33–38,210. Saturation 40 dropped it. Sky in the same frames is
     # about HSV 15,24–26, so 28 still leaves the sky out.
-    yellow = cv2.inRange(hsv, (8, 28, 80), (42, 255, 255))
-    return cv2.bitwise_or(white, yellow)
+    yellow_col = cv2.inRange(hsv, (8, 28, 80), (42, 255, 255))
+    if cv2.countNonZero(yellow_col) == 0:
+        return _drop_speckles(white)
+    sat_contrast = cv2.subtract(sat, _local_road(sat, offsets))
+    yellow = cv2.bitwise_and(
+        yellow_col,
+        cv2.bitwise_or(cv2.compare(sat_contrast, 10, cv2.CMP_GE), bright),
+    )
+    return _drop_speckles(cv2.bitwise_or(white, yellow))
 
 
 def lane_roi_mask(height: int, width: int, top_frac: float = 0.40) -> np.ndarray:
@@ -163,6 +260,23 @@ def lane_roi_mask(height: int, width: int, top_frac: float = 0.40) -> np.ndarray
     )
     cv2.fillPoly(mask, poly, 255)
     return mask
+
+
+@lru_cache(maxsize=16)
+def _lane_roi_interior(height: int, width: int, top_frac: float = 0.40) -> np.ndarray:
+    """ROI eroded by 3 px. Edges are cut with this after they are detected,
+    so the trapezoid border itself never reaches Hough. Do not modify."""
+    roi = lane_roi_mask(height, width, top_frac)
+    if roi.size == 0:
+        return roi
+    inner = cv2.erode(
+        roi,
+        np.ones((7, 7), np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    inner.setflags(write=False)
+    return inner
 
 
 def _span_of(
@@ -564,6 +678,19 @@ def _stitch_sector(bgr: np.ndarray, cam_id: str) -> np.ndarray | None:
     return np.ascontiguousarray(bgr[:, x0 : x0 + SECTOR_W])
 
 
+def _side_rear_paint_mask(bgr: np.ndarray) -> np.ndarray:
+    """Paint on side and rear cameras.
+
+    Keep the previous colour cut here. Side and rear lines can complete the
+    lane pair the planner needs, and without a route the planner drops even
+    a detected stop sign. The adaptive filter fixes the forward-camera view.
+    """
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    white = cv2.inRange(hsv, (0, 0, 185), (180, 18, 255))
+    yellow = cv2.inRange(hsv, (8, 28, 80), (42, 255, 255))
+    return cv2.bitwise_or(white, yellow)
+
+
 def posed_lanes_from_image(bgr: np.ndarray, cam_id: str) -> list[list[dict[str, float]]]:
     """Lane pieces on one side or rear camera, in ego meters.
 
@@ -581,7 +708,7 @@ def posed_lanes_from_image(bgr: np.ndarray, cam_id: str) -> list[list[dict[str, 
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 60, 160)
-    paint = lane_paint_mask(image)
+    paint = _side_rear_paint_mask(image)
     grad = cv2.morphologyEx(paint, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
     near = cv2.dilate(paint, np.ones((3, 3), np.uint8))
     roi = np.zeros((height, width), dtype=np.uint8)
@@ -664,18 +791,18 @@ def lanes_from_view(
         conf = min(1.0, conf + 0.15)
     else:
         conf = max(conf, 0.4)
-    return LaneResult(
+    return _mark_lane_fit(LaneResult(
         conf=conf,
         lanes_bev=[*forward.lanes_bev, *posed],
         curvature=forward.curvature,
-    )
+    ), lane_fit_path(forward))
 
 
 def _lane_stripe_mask(bgr: np.ndarray) -> np.ndarray:
     """Thin yellow and white stripes. A sunlit sheet is not a lane line.
 
-    ``lane_paint_mask`` still marks a bright gray road, which the tone tests
-    check. On the ecf5d35 main camera that same cut painted the sunlit
+    ``lane_paint_mask`` formerly used a fixed cut that marked bright gray.
+    On the ecf5d35 main camera that same cut painted the sunlit
     asphalt (S under 18, V about 185–210). Hough then followed the edge of
     that sheet into the yellow stripe and the fit never saw the white dash.
     A stripe is paint that is more saturated, or brighter, than the pixels
@@ -976,12 +1103,122 @@ def _estimate_lanes_impl(
 ) -> LaneResult:
     bgr = _as_bgr(bgr)
     if x_spans:
-        return _estimate_span_lanes(bgr, far_m, x_spans)
+        span = _estimate_span_lanes(bgr, far_m, x_spans)
+        return _mark_lane_fit(span, "adaptive" if span.lanes_bev else "none")
+    result = _fit_forward_lanes(bgr, far_m, roi_top, legacy=False)
+    _mark_lane_fit(result, "adaptive" if result.lanes_bev else "none")
+    if len(result.lanes_bev) >= 2 and _has_lane_route(result):
+        # Fail closed on gained routes: only trust an adaptive route when the
+        # high-recall legacy fit also corroborates a planner route. Otherwise
+        # fall back to the legacy fit (main 20ba050 behavior).
+        fallback = _fit_forward_lanes(bgr, far_m, roi_top, legacy=True)
+        if not _has_lane_route(fallback):
+            return _mark_lane_fit(fallback, "fallback")
+        # When both fits have a route, if they disagree by at least 0.35 m at
+        # 10 m and the adaptive route is farther from center, keep legacy.
+        if _prefer_legacy_center(result, fallback):
+            return _mark_lane_fit(fallback, "fallback")
+        if _same_paint_but_adaptive_bends_more(bgr, result, fallback, roi_top):
+            return _mark_lane_fit(fallback, "fallback")
+        return result
+    # Overexposed rain or sun can leave no contrast between paint and road.
+    # Retry with the previous fit, including when the adaptive fit found
+    # lines but the planner cannot build a lane pair from them.
+    fallback = _fit_forward_lanes(bgr, far_m, roi_top, legacy=True)
+    if _has_lane_route(fallback):
+        return _mark_lane_fit(fallback, "fallback")
+    # Adaptive lines that do not form a planner route are not a route.
+    # Returning them with conf > 0 lets engage drive a centered path.
+    # Fail closed to the legacy fit, which is main 20ba050 on this frame.
+    return _mark_lane_fit(fallback, "fallback" if fallback.lanes_bev else "none")
+
+
+
+def _route_x_at(result: LaneResult, y_m: float = 10.0) -> float | None:
+    from python.planning.path_predictor import predict_path
+
+    plan = predict_path(
+        lanes_bev=result.lanes_bev,
+        lane_conf=result.conf,
+        curvature=result.curvature,
+        tracks=[],
+        ego_speed_mps=8.0,
+    )
+    if not (plan.drivable and plan.path_ego):
+        return None
+    pts = sorted((float(p["y"]), float(p["x"])) for p in plan.path_ego)
+    if not pts or y_m < pts[0][0] - 1e-6 or y_m > pts[-1][0] + 1e-6:
+        return None
+    ys = np.array([p[0] for p in pts])
+    xs = np.array([p[1] for p in pts])
+    return float(np.interp(y_m, ys, xs))
+
+
+def _prefer_legacy_center(adaptive: LaneResult, legacy: LaneResult) -> bool:
+    adaptive_x = _route_x_at(adaptive)
+    legacy_x = _route_x_at(legacy)
+    if adaptive_x is None or legacy_x is None:
+        return False
+    return abs(adaptive_x - legacy_x) >= 0.35 and abs(adaptive_x) > abs(legacy_x)
+
+
+def _same_paint_but_adaptive_bends_more(bgr: np.ndarray, adaptive: LaneResult, legacy: LaneResult, roi_top: float) -> bool:
+    """Keep main's route when the adaptive fit mostly retraces the same paint but bends more.
+
+    The adaptive mask helps by removing broad false paint or finding paint the
+    legacy mask misses. When both masks cover mostly the same pixels, changing
+    the detected stripe edges can add curvature to a straight lane.
+    """
+    from python.planning.path_predictor import predict_path
+
+    def curvature(res: LaneResult) -> float:
+        return float(predict_path(
+            lanes_bev=res.lanes_bev, lane_conf=res.conf, curvature=res.curvature,
+            tracks=[], ego_speed_mps=8.0,
+        ).curvature)
+
+    if abs(curvature(adaptive)) <= abs(curvature(legacy)):
+        return False
+    a = lane_paint_mask(bgr)
+    b = _side_rear_paint_mask(bgr)
+    h, w = a.shape[:2]
+    roi = lane_roi_mask(h, w, float(roi_top))
+    a = cv2.bitwise_and(a, roi)
+    b = cv2.bitwise_and(b, roi)
+    shared = cv2.countNonZero(cv2.bitwise_and(a, b))
+    different = cv2.countNonZero(cv2.bitwise_xor(a, b))
+    # Shared paint is at least half of the union.
+    return shared > 0 and shared >= different
+
+
+def _has_lane_route(result: LaneResult) -> bool:
+    if not result.lanes_bev or result.conf <= 0.0:
+        return False
+    from python.planning.path_predictor import predict_path
+
+    plan = predict_path(
+        lanes_bev=result.lanes_bev,
+        lane_conf=result.conf,
+        curvature=result.curvature,
+        tracks=[],
+        ego_speed_mps=8.0,
+    )
+    return bool(plan.drivable and plan.path_ego)
+
+
+def _fit_forward_lanes(
+    bgr: np.ndarray,
+    far_m: float,
+    roi_top: float,
+    *,
+    legacy: bool,
+) -> LaneResult:
+    bgr = _as_bgr(bgr)
     h, w = bgr.shape[:2]
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 60, 160)
-    paint = lane_paint_mask(bgr)
+    paint = _side_rear_paint_mask(bgr) if legacy else lane_paint_mask(bgr)
     # Boundary of a solid stripe. A low-gradient yellow line has almost no Canny edge.
     grad = cv2.morphologyEx(paint, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
     # Canny only on the paint. A sky/road wedge is not a stripe, so that
@@ -989,7 +1226,7 @@ def _estimate_lanes_impl(
     near = cv2.dilate(paint, np.ones((3, 3), np.uint8))
     crop = cv2.bitwise_and(
         cv2.bitwise_or(cv2.bitwise_and(edges, near), grad),
-        lane_roi_mask(h, w, roi_top),
+        lane_roi_mask(h, w, float(roi_top)) if legacy else _lane_roi_interior(h, w, float(roi_top)),
     )
     lines = cv2.HoughLinesP(crop, 1, np.pi / 180, threshold=40, minLineLength=40, maxLineGap=80)
     left, right = [], []
@@ -1004,10 +1241,10 @@ def _estimate_lanes_impl(
     lanes_bev: list[list[dict[str, float]]] = []
     curv = 0.0
     if left:
-        lanes_bev.extend(chain_lane_segments(left, w, h, far_m, x_spans))
+        lanes_bev.extend(chain_lane_segments(left, w, h, far_m))
         conf += 0.4
     if right:
-        lanes_bev.extend(chain_lane_segments(right, w, h, far_m, x_spans))
+        lanes_bev.extend(chain_lane_segments(right, w, h, far_m))
         conf += 0.4
     if left and right:
         # crude curvature from mean slope asymmetry

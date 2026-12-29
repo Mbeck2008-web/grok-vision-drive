@@ -1,0 +1,65 @@
+{
+ "clip_000_000060.png": {
+  "clip": "clip_000",
+  "frame": 60,
+  "main_x10m": -0.2068,
+  "head_x10m": 0.9324,
+  "main_route": 1
+ },
+ "clip_000_000072.png": {
+  "clip": "clip_000",
+  "frame": 72,
+  "main_x10m": -0.1225,
+  "head_x10m": -0.6867,
+  "main_route": 1
+ },
+ "clip_000_000074.png": {
+  "clip": "clip_000",
+  "frame": 74,
+  "main_x10m": -0.2664,
+  "head_x10m": 0.7657,
+  "main_route": 1
+ },
+ "clip_000_000075.png": {
+  "clip": "clip_000",
+  "frame": 75,
+  "main_x10m": 0.361,
+  "head_x10m": -1.0572,
+  "main_route": 1
+ },
+ "clip015_000177.png": {
+  "clip": "clip015",
+  "frame": 177,
+  "main_x10m": 0.7349,
+  "head_x10m": -1.2119,
+  "main_route": 1
+ },
+ "clip015_000180.png": {
+  "clip": "clip015",
+  "frame": 180,
+  "main_x10m": 0.2731,
+  "head_x10m": 1.0106,
+  "main_route": 1
+ },
+ "clip015_000191.png": {
+  "clip": "clip015",
+  "frame": 191,
+  "main_x10m": 0.2005,
+  "head_x10m": -0.8056,
+  "main_route": 1
+ },
+ "clip015_000195.png": {
+  "clip": "clip015",
+  "frame": 195,
+  "main_x10m": 0.1378,
+  "head_x10m": -1.1266,
+  "main_route": 1
+ },
+ "clip015_000203.png": {
+  "clip": "clip015",
+  "frame": 203,
+  "main_x10m": 0.0149,
+  "head_x10m": 1.0319,
+  "main_route": 1
+ }
+}

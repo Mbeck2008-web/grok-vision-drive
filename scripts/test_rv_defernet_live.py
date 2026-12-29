@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# gvd-ci: requires torch
 """Fail-first offline test suite for RV-DeferNet-Live-v2 (Breakthrough P3 PR 3, Tier-1 live shader).
 
 Spec: /workspace/shared-cache/breakthrough-p3-rv-model-arch.md (Sections 1, 4.1, 4.3) and
@@ -187,6 +188,30 @@ def test_sky_lock_bit_exact() -> None:
     out3 = s3.shade(raw, g)
     assert np.array_equal(out3, np.clip(raw, 0.0, 1.0))
     print("sky lock bit-exact OK")
+
+
+def test_sky_lock_threshold_boundary_negative_zero() -> None:
+    s = _shader()
+    g = _gbuf(h=32, w=32, seed=3)
+    sky = np.zeros((32, 32), dtype=bool)
+    sky[:16, :] = True
+    g[..., 9] = 0.0
+    g[sky, 9] = np.float32(0.5)
+    raw = g[..., 0:3].copy()
+    raw[0, 0] = np.float32(-0.0)
+    raw[1, 1, 0] = np.float32(-0.0)
+    assert np.signbit(raw[0, 0]).all()
+    out = s.shade(raw, g)
+    assert out[sky].tobytes() == raw[sky].tobytes(), "sky_mask == 0.5 must lock raw sky bits"
+    assert np.signbit(out[0, 0]).all(), "-0.0 sky sign bit lost at sky_mask == 0.5"
+
+    s2 = _shader()
+    gc = np.ascontiguousarray(g.transpose(2, 0, 1))
+    rc = np.ascontiguousarray(raw.transpose(2, 0, 1))
+    oc = s2.shade(rc, gc)
+    for c in range(3):
+        assert oc[c][sky].tobytes() == rc[c][sky].tobytes(), "CHW sky_mask == 0.5 must lock raw sky bits"
+    print("sky lock threshold boundary negative zero OK")
 
 
 def test_tunnel_gate_and_blend_formula() -> None:
@@ -506,6 +531,7 @@ def test_hook_and_diffusion_toggle_compat() -> None:
 TESTS = [
     test_lazy_import_and_architecture_parity,
     test_sky_lock_bit_exact,
+    test_sky_lock_threshold_boundary_negative_zero,
     test_tunnel_gate_and_blend_formula,
     test_toggle_off_zero_copy,
     test_recurrent_state_and_resets,

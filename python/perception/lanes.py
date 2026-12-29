@@ -649,6 +649,19 @@ def _stitch_sector(bgr: np.ndarray, cam_id: str) -> np.ndarray | None:
     return np.ascontiguousarray(bgr[:, x0 : x0 + SECTOR_W])
 
 
+def _side_rear_paint_mask(bgr: np.ndarray) -> np.ndarray:
+    """Paint on side and rear cameras.
+
+    Keep the previous colour cut here. Side and rear lines can complete the
+    lane pair the planner needs, and without a route the planner drops even
+    a detected stop sign. The adaptive filter fixes the forward-camera view.
+    """
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    white = cv2.inRange(hsv, (0, 0, 185), (180, 18, 255))
+    yellow = cv2.inRange(hsv, (8, 28, 80), (42, 255, 255))
+    return cv2.bitwise_or(white, yellow)
+
+
 def posed_lanes_from_image(bgr: np.ndarray, cam_id: str) -> list[list[dict[str, float]]]:
     """Lane pieces on one side or rear camera, in ego meters.
 
@@ -666,7 +679,7 @@ def posed_lanes_from_image(bgr: np.ndarray, cam_id: str) -> list[list[dict[str, 
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 60, 160)
-    paint = lane_paint_mask(image)
+    paint = _side_rear_paint_mask(image)
     grad = cv2.morphologyEx(paint, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
     near = cv2.dilate(paint, np.ones((3, 3), np.uint8))
     roi = np.zeros((height, width), dtype=np.uint8)

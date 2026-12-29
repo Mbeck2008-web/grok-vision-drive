@@ -2329,7 +2329,7 @@ class TestContractR4(ServerBase):
         from unittest import mock
         self.put("python/run_vision.py", POSITIVE_CONTRACT)
         seen = []
-        real = ta.subprocess.run
+        real = ta.subprocess.Popen
 
         def spy(command, *a, **kw):
             seen.append((list(command), kw.get("env"), kw.get("cwd"), kw.get("pass_fds")))
@@ -2344,7 +2344,7 @@ class TestContractR4(ServerBase):
             checked.append(argv)
             return original(path, argv, **kw)
 
-        with mock.patch.object(ta.subprocess, "run", spy), mock.patch.object(ta, "validate_backend_argv", check):
+        with mock.patch.object(ta.subprocess, "Popen", spy), mock.patch.object(ta, "validate_backend_argv", check):
             st, body = self.jreq("POST", "/api/rl/launch",
                                  self.rl(dry_run=False, continuous_recording=True, auto_labeler=True))
         self.assertEqual(st, 200, body)
@@ -2368,13 +2368,13 @@ class TestContractR4(ServerBase):
         from unittest import mock
         path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
         nonces = []
-        real = ta.subprocess.run
+        real = ta.subprocess.Popen
 
         def spy(command, *a, **kw):
             nonces.append(kw["env"]["GVD_VALIDATE_NONCE"])
             return real(command, *a, **kw)
 
-        with mock.patch.object(ta.subprocess, "run", spy):
+        with mock.patch.object(ta.subprocess, "Popen", spy):
             for _ in range(3):
                 self.assertEqual(ta.validate_backend_argv(
                     path, [sys.executable, "-m", "python.run_vision", "--map", "x"],
@@ -2565,6 +2565,200 @@ class TestContractR4(ServerBase):
                                               cwd=str(self.backend), timeout=10)
         self.assertIs(ok, False)
         self.assertEqual(reason, "launch interpreter differs from validation interpreter")
+
+
+
+    def test_descendant_writing_ok_after_parent_exit_is_not_ready(self):
+        # Breaker f2 shape: parent exits 0 without writing OK; a forked child writes the
+        # correct OK 0.3 s later. The OK is not from the started process before it exited.
+        source = (
+            "import os, sys\n"
+            "fd = os.environ.get('GVD_VALIDATE_FD')\n"
+            "nonce = os.environ.get('GVD_VALIDATE_NONCE', '')\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    import time\n"
+            "    time.sleep(0.3)\n"
+            "    os.write(int(fd), ('GVD_VALIDATE_OK ' + nonce).encode())\n"
+            "    os._exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        self.put("python/run_vision.py", source)
+        body = self.assert_blocked_everywhere("rl")
+        self.assertIn("python/run_vision.py", body["detail"])
+
+    def test_ok_written_before_exit_then_pipe_eof_is_ready(self):
+        self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        st, prev = self.jreq("POST", "/api/rl/preview", self.rl(continuous_recording=True, auto_labeler=True))
+        self.assertEqual(st, 200, prev)
+        self.assertIs(prev["backend_ready"], True, prev)
+
+
+
+    def test_unknown_flag_reason_is_distinct_from_missing_validate_flag(self):
+        # Backend implements the contract but rejects a different unknown flag.
+        knows_flag = POSITIVE_CONTRACT
+        self.put("python/run_vision.py", knows_flag)
+        argv = [sys.executable, "-m", "python.run_vision", "--map", "x", "--r5-unknown-flag"]
+        ok, reason = ta.validate_backend_argv(
+            self.backend / "python/run_vision.py", argv, python=sys.executable,
+            env=dict(os.environ), cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+        self.assertNotIn("backend lacks --gvd-validate-only", reason)
+        self.assertIn("unknown argument", reason)
+        self.assertIn("--r5-unknown-flag", reason)
+        # Backend does not implement the flag.
+        self.put("python/run_vision.py", knows_flag.replace(
+            '_validate = "--gvd-validate-only" in sys.argv[1:]\n'
+            'if _validate:\n'
+            '    sys.argv.remove("--gvd-validate-only")\n', ""))
+        ok, reason = ta.validate_backend_argv(
+            self.backend / "python/run_vision.py",
+            [sys.executable, "-m", "python.run_vision", "--map", "x"],
+            python=sys.executable, env=dict(os.environ), cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+        self.assertIn("backend lacks --gvd-validate-only", reason)
+        # Invalid value is neither of those.
+        bad_value = (
+            "import argparse, sys\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--gvd-validate-only', action='store_true')\n"
+            "ap.add_argument('--runup-sec', type=float)\n"
+            "ap.parse_args()\n"
+        )
+        self.put("python/run_vision.py", bad_value)
+        ok, reason = ta.validate_backend_argv(
+            self.backend / "python/run_vision.py",
+            [sys.executable, "-m", "python.run_vision", "--runup-sec", "notanumber"],
+            python=sys.executable, env=dict(os.environ), cwd=str(self.backend), timeout=10)
+        self.assertIs(ok, False)
+        self.assertNotIn("backend lacks --gvd-validate-only", reason)
+        self.assertNotIn("unknown argument", reason)
+        self.assertIn("invalid float value", reason)
+
+    def test_unreadable_script_at_pin_check_fails_closed(self):
+        for kind in ("rl", "lora"):
+            with self.subTest(kind=kind):
+                self.launcher.calls.clear()
+                self.put("python/run_vision.py", POSITIVE_CONTRACT)
+                self.put("python/train/lora_finetune.py", LORA_POSITIVE_CONTRACT)
+                target = self.backend / ("python/run_vision.py" if kind == "rl" else "python/train/lora_finetune.py")
+                original = ta.default_backend_checker
+
+                def deleting(k, argv, target=target):
+                    result = original(k, argv)
+                    if result is None:
+                        target.unlink()
+                    return result
+
+                self.app.backend_checker = deleting
+                try:
+                    payload = self.rl(dry_run=False) if kind == "rl" else self.lora(dry_run=False)
+                    st, body = self.jreq("POST", f"/api/{kind}/launch", payload)
+                finally:
+                    self.app.backend_checker = ta.default_backend_checker
+                self.assertEqual(st, 409, body)
+                self.assertEqual(body["error"], "backend_missing")
+                self.assertIn("unreadable before launch", body["detail"])
+                self.assertEqual(self.launcher.calls, [])
+
+    def test_check_script_pin_unreadable_returns_failure(self):
+        path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        ok, reason = ta.validate_backend_argv(
+            path, [sys.executable, "-m", "python.run_vision", "--map", "x"],
+            python=sys.executable, env=dict(os.environ), cwd=str(self.backend), timeout=10)
+        self.assertEqual((ok, reason), (True, None))
+        self.assertIsNone(ta.check_script_pin())
+        path.unlink()
+        detail = ta.check_script_pin()
+        self.assertIsInstance(detail, str)
+        self.assertIn("unreadable before launch", detail)
+
+    def test_invalid_timeout_and_module_argv_return_failure_tuples(self):
+        path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        base = dict(python=sys.executable, env=dict(os.environ), cwd=str(self.backend))
+        for timeout in (True, False, "5", float("inf"), float("-inf"), float("nan"), 0, -1):
+            with self.subTest(timeout=timeout):
+                result = ta.validate_backend_argv(
+                    path, [sys.executable, "-m", "python.run_vision", "--map", "x"],
+                    timeout=timeout, **base)
+                self.assertEqual(result, (False, "invalid validation timeout"))
+        for argv in ([sys.executable, "-m"], [sys.executable, "-m", ""]):
+            with self.subTest(argv=argv):
+                result = ta.validate_backend_argv(path, argv, timeout=5, **base)
+                self.assertEqual(result, (False, "invalid module launch argv"))
+
+    def test_validation_does_not_leak_or_inherit_extra_fds(self):
+        path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        argv = [sys.executable, "-m", "python.run_vision", "--map", "x"]
+        kw = dict(python=sys.executable, cwd=str(self.backend), timeout=10)
+
+        def fd_count():
+            return len(os.listdir("/proc/self/fd"))
+
+        ta.validate_backend_argv(path, argv, env=dict(os.environ), **kw)
+        before = fd_count()
+        for _ in range(6):
+            self.assertEqual(ta.validate_backend_argv(path, argv, env=dict(os.environ), **kw), (True, None))
+        self.assertEqual(fd_count(), before)
+        # An inheritable descriptor opened by the UI must not reach the validation child.
+        extra_r, extra_w = os.pipe()
+        os.set_inheritable(extra_r, True)
+        os.set_inheritable(extra_w, True)
+        self.addCleanup(os.close, extra_r)
+        self.addCleanup(os.close, extra_w)
+        probe = (
+            "import os, sys\n"
+            "fd = int(os.environ['GVD_VALIDATE_FD'])\n"
+            "nonce = os.environ['GVD_VALIDATE_NONCE']\n"
+            "extra = int(os.environ['R5_EXTRA_FD'])\n"
+            "try:\n"
+            "    os.fstat(extra)\n"
+            "except OSError:\n"
+            "    os.write(fd, ('GVD_VALIDATE_OK ' + nonce).encode())\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        self.put("python/run_vision.py", probe)
+        env = dict(os.environ, R5_EXTRA_FD=str(extra_w))
+        self.assertEqual(ta.validate_backend_argv(path, argv, env=env, **kw), (True, None))
+
+
+    def test_pipe_data_after_started_process_exits_is_not_ready(self):
+        # Parent writes the correct OK and exits 0; a forked child writes extra bytes later.
+        source = chr(10).join([
+            "import os, sys",
+            "fd = int(os.environ['GVD_VALIDATE_FD'])",
+            "nonce = os.environ['GVD_VALIDATE_NONCE']",
+            "os.write(fd, ('GVD_VALIDATE_OK ' + nonce).encode())",
+            "pid = os.fork()",
+            "if pid == 0:",
+            "    import time",
+            "    time.sleep(0.3)",
+            "    os.write(fd, b'extra')",
+            "    os._exit(0)",
+            "sys.exit(0)",
+            "",
+        ])
+        self.put("python/run_vision.py", source)
+        body = self.assert_blocked_everywhere("rl")
+        self.assertIn("after the started process exited", body["detail"])
+
+
+    def test_spawn_failure_closes_validation_pipe(self):
+        from unittest import mock
+        path = self.put("python/run_vision.py", POSITIVE_CONTRACT)
+        argv = [sys.executable, "-m", "python.run_vision", "--map", "x"]
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("requires /proc/self/fd")
+        before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(ta.subprocess, "Popen", side_effect=OSError("spawn failed")):
+            for _ in range(3):
+                ok, reason = ta.validate_backend_argv(path, argv, python=sys.executable,
+                                                      env=dict(os.environ), cwd=str(self.backend), timeout=5)
+                self.assertIs(ok, False)
+                self.assertIn("spawn failed", reason)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
 
 def mock_popen():

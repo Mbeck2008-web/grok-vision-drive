@@ -30,6 +30,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -562,46 +563,103 @@ def _module_origin(module: str, cwd: str, env: Mapping[str, str]) -> str | None:
     return origin
 
 
-def _read_pipe(fd: int, deadline: float) -> bytes:
-    import select
-    data = b""
-    while len(data) <= MAX_VALIDATE_PIPE_BYTES:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired("validate pipe", 0)
-        ready, _, _ = select.select([fd], [], [], remaining)
-        if not ready:
-            raise subprocess.TimeoutExpired("validate pipe", 0)
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            break
-        data += chunk
-    return data
-
-
 def _run_validate_child(command: list[str], *, env: dict, cwd: str, timeout: float,
-                        pass_fds: tuple[int, ...]) -> tuple[int | None, bytes, bytes]:
+                        pass_fds: tuple[int, ...], read_fd: int,
+                        release_write_fd) -> tuple[int | None, bytes, bytes, bytes, bytes]:
+    """Run the validation child and split pipe data by when the started process exited.
+
+    Returns (rc, stdout, stderr, pipe_before_exit, pipe_after_exit). The parent's copy of
+    the write end is closed right after spawn. Pipe bytes are read while the child runs.
+    When the child is first observed to have exited, whatever is readable at that moment
+    counts as written before exit (it was already in the pipe). Bytes that arrive later,
+    before EOF, are pipe_after_exit. Raises TimeoutExpired if the child or EOF misses the
+    deadline.
+    """
+    import select
+    deadline = time.monotonic() + float(timeout)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        cp = subprocess.run(
+        proc = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=err,
             cwd=cwd,
             env=env,
-            timeout=timeout,
             shell=False,
             close_fds=True,
             pass_fds=pass_fds,
-            check=False,
         )
+        release_write_fd()
+        os.set_blocking(read_fd, False)
+        before = b""
+        after = b""
+        exited = False
+        eof = False
+        try:
+            while not eof:
+                if not exited and proc.poll() is not None:
+                    exited = True
+                    while True:
+                        try:
+                            chunk = os.read(read_fd, 65536)
+                        except BlockingIOError:
+                            break
+                        if not chunk:
+                            eof = True
+                            break
+                        before += chunk
+                        if len(before) > MAX_VALIDATE_PIPE_BYTES:
+                            break
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                ready, _, _ = select.select([read_fd], [], [], min(remaining, 0.02))
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(read_fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    eof = True
+                    break
+                if exited:
+                    after += chunk
+                else:
+                    before += chunk
+                if len(before) + len(after) > MAX_VALIDATE_PIPE_BYTES:
+                    # Oversized pipe data can never be the OK line; stop reading.
+                    break
+            if not exited:
+                remaining = deadline - time.monotonic()
+                try:
+                    proc.wait(timeout=max(0.0, remaining))
+                except subprocess.TimeoutExpired:
+                    raise
+        except BaseException:
+            if proc.poll() is None:
+                proc.send_signal(getattr(signal, "SIGKILL", signal.SIGTERM))
+            proc.wait()
+            raise
+        code = proc.returncode
         out.seek(0)
         stdout = out.read(8192)
         err.seek(0, os.SEEK_END)
         size = err.tell()
         err.seek(max(0, size - 8192))
         stderr = err.read(8192)
-        return cp.returncode, stdout, stderr
+        return code, stdout, stderr, before, after
+
+
+
+def _unrecognized_arguments(err_text: str) -> list[str] | None:
+    """Tokens listed after argparse's 'unrecognized arguments:' on that line, or None."""
+    marker = "unrecognized arguments:"
+    if marker not in err_text:
+        return None
+    rest = err_text.rsplit(marker, 1)[1].splitlines()
+    return rest[0].split() if rest else []
 
 
 def validate_backend_argv(
@@ -661,13 +719,15 @@ def validate_backend_argv(
         child_env[VALIDATE_FD_ENV] = str(write_fd)
         child_env[VALIDATE_NONCE_ENV] = nonce
         deadline = time.monotonic() + float(timeout)
-        try:
-            code, stdout, stderr = _run_validate_child(
-                command, env=child_env, cwd=directory, timeout=float(timeout), pass_fds=(write_fd,))
-        finally:
-            os.close(write_fd)
-            write_fd = None
-        pipe = _read_pipe(read_fd, max(deadline, time.monotonic() + 1.0))
+        def release_write_fd():
+            nonlocal write_fd
+            fd, write_fd = write_fd, None
+            if fd is not None:
+                os.close(fd)
+
+        code, stdout, stderr, pipe, late = _run_validate_child(
+            command, env=child_env, cwd=directory, timeout=float(timeout), pass_fds=(write_fd,),
+            read_fd=read_fd, release_write_fd=release_write_fd)
         after = _script_digest(absolute)
         if after != before:
             return failed("backend script changed during validation")
@@ -680,8 +740,11 @@ def validate_backend_argv(
         tail_lines = err_text.strip().splitlines()
         tail = (": " + tail_lines[-1]) if tail_lines else ""
         if code != 0:
-            if VALIDATE_FLAG in err_text and "unrecognized arguments" in err_text:
+            unknown = _unrecognized_arguments(err_text)
+            if unknown is not None and VALIDATE_FLAG in unknown:
                 return failed(f"backend lacks {VALIDATE_FLAG} (validation exit {code}){tail}")
+            if unknown:
+                return failed(f"backend rejected unknown argument(s) (validation exit {code}){tail}")
             return failed(f"backend validation exited with code {code}{tail}")
         if not pipe:
             if VALIDATE_OK_PREFIX in out_text or VALIDATE_OK_PREFIX in err_text:
@@ -689,6 +752,8 @@ def validate_backend_argv(
             return failed(f"backend exited 0 without writing GVD_VALIDATE_OK to the validation pipe{tail}")
         if len(pipe) > MAX_VALIDATE_PIPE_BYTES or not hmac.compare_digest(got, expected):
             return failed("backend validation pipe did not carry GVD_VALIDATE_OK with the expected nonce")
+        if late:
+            return failed("validation pipe received data after the started process exited")
         _SCRIPT_PIN.value = (str(absolute.resolve()), after)
         return True, None
     except subprocess.TimeoutExpired:
@@ -1117,6 +1182,7 @@ class TrainerApp:
             res.update(self._backend_status("lora", argv))
             return res
         res.update(self._require_backend("lora", argv))
+        # The script can still change between this hash check and Popen; that window is not closed.
         self._check_pin()
         proc = self.launcher(argv)
         res["launched"] = True
@@ -1173,6 +1239,7 @@ class TrainerApp:
             res.update(self._backend_status("rl", supervisor))
             return res
         res.update(self._require_backend("rl", supervisor))
+        # The script can still change between this hash check and Popen; that window is not closed.
         self._check_pin()
         for cmd in commands:
             proc = self.launcher(cmd["argv"])

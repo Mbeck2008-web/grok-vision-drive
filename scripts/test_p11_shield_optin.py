@@ -876,6 +876,81 @@ def test_insufficient_calibration_fails_safe() -> None:
     assert math.isclose(strict.target_v, 18.0 * 0.72, rel_tol=1e-9)
 
 
+def test_yaml_hash_without_space_stays_off() -> None:
+    """A '#' starts a YAML comment only after whitespace; both parsers enforce this."""
+    import logging
+
+    from python.planning import shield_adapter
+
+    logger = logging.getLogger(shield_adapter.__name__)
+    was_disabled = logger.disabled
+    logger.disabled = True
+    had_yaml = "yaml" in sys.modules
+    previous = sys.modules.get("yaml")
+    yaml_mod = None
+    try:
+        import yaml as yaml_mod  # type: ignore[no-redef]
+    except ImportError:
+        pass
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "shield.yaml"
+            modes = ("pyyaml", "fallback") if yaml_mod is not None else ("fallback",)
+            for value in ("true#x", "true# comment"):
+                for nested in (True, False):
+                    lines = ["p11_shield:", "  enabled: " + value, ""] if nested else ["enabled: " + value, ""]
+                    path.write_text(chr(10).join(lines), encoding="utf-8")
+                    got = {}
+                    for mode in modes:
+                        sys.modules["yaml"] = yaml_mod if mode == "pyyaml" else None
+                        cfg = load_shield_config(path)
+                        got[mode] = cfg.enabled
+                        assert cfg.enabled is False, (mode, value, nested, cfg.enabled)
+                        sp = SpeedPlan(target_v=18.0, ttc_lead=None, aeb="off")
+                        out, _, act = apply_shield_to_plan(sp, None, config=cfg, hough_lane_x_m=0.0)
+                        assert out is sp and act is None
+                    assert len(set(got.values())) == 1, (value, nested, got)
+
+            # A '#' preceded by a space is an ordinary YAML comment in both parsers.
+            for nested in (True, False):
+                value = "true #x"
+                lines = ["p11_shield:", "  enabled: " + value, ""] if nested else ["enabled: " + value, ""]
+                path.write_text(chr(10).join(lines), encoding="utf-8")
+                for mode in modes:
+                    sys.modules["yaml"] = yaml_mod if mode == "pyyaml" else None
+                    assert load_shield_config(path).enabled is True, (mode, value, nested)
+    finally:
+        if had_yaml:
+            sys.modules["yaml"] = previous
+        else:
+            sys.modules.pop("yaml", None)
+        logger.disabled = was_disabled
+
+
+def test_weighted_quantile_without_valid_scores() -> None:
+    """No usable calibration data gives +inf, never a finite default."""
+    inf = float("inf")
+    nan = float("nan")
+    assert weighted_quantile([], [], 0.9) == inf
+    cases = (
+        ([nan, nan], [1.0, 1.0]),
+        ([inf, -inf], [1.0, 1.0]),
+        ([nan, inf, -inf, -1.0], [1.0, 2.0, 3.0, 4.0]),
+        ([nan, inf], [0.0, 0.0]),
+        ([nan, -inf], [-1.0, -2.0]),
+        ([1.0, 2.0], [0.0, 0.0]),
+        ([1.0, 2.0], [-1.0, -2.0]),
+        ([1.0], []),
+        ([], [1.0]),
+    )
+    for scores, weights in cases:
+        q = weighted_quantile(scores, weights, 0.9)
+        assert q == inf, (scores, weights, q)
+        act = _r3_shield(sigma_lane=0.1, q_lane=q)
+        assert act.lane_status == LANE_STATUS_UNKNOWN
+        assert math.isclose(act.target_v, 15.3, rel_tol=1e-9)
+
+
 def test_ast_isolation() -> None:
     """New shield modules must not import or reference safety-path or rv_diffuse modules."""
     for rel in ("python/planning/conformal_shield.py", "python/planning/shield_adapter.py"):
@@ -913,6 +988,8 @@ def main() -> int:
         test_weighted_quantile_exact_boundary,
         test_tier_margins_widen,
         test_insufficient_calibration_fails_safe,
+        test_yaml_hash_without_space_stays_off,
+        test_weighted_quantile_without_valid_scores,
         test_ast_isolation,
     ]
     for fn in tests:

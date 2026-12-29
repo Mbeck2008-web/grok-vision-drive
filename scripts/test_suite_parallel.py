@@ -215,7 +215,10 @@ def test_parallel_heavy_exclusive() -> None:
         repo = make_repo(Path(td), tests)
         marks = Path(td) / "marks"
         marks.mkdir()
-        b = run(repo, "run_offline_parallel.py", "--parallel", "--max-workers", "3", env_extra={"MARK_DIR": str(marks)})
+        # Small per-test budget for these tiny sleepers, so low free RAM on a shared box
+        # does not reduce this run to one worker. The real RAM cap is still applied.
+        b = run(repo, "run_offline_parallel.py", "--parallel", "--max-workers", "3", "--ram-budget-mb", "64",
+                env_extra={"MARK_DIR": str(marks)})
         check("heavy exclusive: run ok", b.returncode == 0, b.stdout.decode()[-400:] + b.stderr.decode()[-400:])
         try:
             iv = {}
@@ -227,7 +230,7 @@ def test_parallel_heavy_exclusive() -> None:
             check("heavy test ran exclusively", not overlap and len(iv) == 4, f"overlap={overlap} iv={iv}")
             light = [n for n in iv if n != "heavy"]
             par_overlap = any(iv[x][0] < iv[y][1] and iv[y][0] < iv[x][1] for i, x in enumerate(light) for y in light[i + 1:])
-            check("light tests did run in parallel", par_overlap, str(iv))
+            check("light tests did run in parallel", par_overlap, str(iv) + " " + " ".join(l for l in b.stdout.decode(errors="replace").splitlines() if "workers" in l))
         except (OSError, KeyError, ValueError) as exc:
             check("heavy test ran exclusively", False, repr(exc))
 

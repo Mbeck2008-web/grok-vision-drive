@@ -1018,6 +1018,35 @@ def test_chase_cam_nested_metadata() -> None:
         assert check_chase_cam_clip(dash)["rejected"] is False
 
 
+def test_loss_rejects_nonfinite_with_all_zero_boundary_mask() -> None:
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_loss_rejects_nonfinite_with_all_zero_boundary_mask", "torch not installed")
+        return
+    from python.train.lane_drivable import lane_drivable_loss
+
+    failures = []
+    for key in ("lane_left", "lane_right", "lane_boundary_valid"):
+        z = lambda: torch.zeros((1, 4, 4))
+        target = {
+            "lane_drivable": z(),
+            "lane_drivable_valid": z(),
+            "lane_left": z(),
+            "lane_right": z(),
+            "lane_boundary_valid": z(),
+        }
+        target[key][0, 1, 1] = float("nan")
+        try:
+            out = lane_drivable_loss(torch.zeros((1, 3, 4, 4)), target)
+        except ValueError as exc:
+            assert key in str(exc), f"unexpected ValueError for {key}: {exc}"
+            continue
+        failures.append(
+            f"{key}=nan with all-zero boundary mask: expected ValueError, total={float(out['total'].detach())}"
+        )
+    assert not failures, "; ".join(failures)
+
+
 ALL_TESTS = (
     test_head_architecture_and_budget,
     test_loss_learns_masks_and_kendall,
@@ -1044,6 +1073,7 @@ ALL_TESTS = (
     test_loss_rejects_nonfinite_masked_boundaries_and_masks,
     test_eval_cli_subprocess_rejected_exit_code,
     test_chase_cam_nested_metadata,
+    test_loss_rejects_nonfinite_with_all_zero_boundary_mask,
 )
 
 

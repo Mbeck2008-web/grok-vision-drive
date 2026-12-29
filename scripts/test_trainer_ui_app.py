@@ -2758,28 +2758,78 @@ class TestContractR4(ServerBase):
 
     def test_pipe_data_after_started_process_exits_is_not_ready(self):
         # Parent writes the correct OK and exits 0; a forked child writes extra bytes later.
+        from unittest import mock
         source = chr(10).join([
             "import os, sys",
             "fd = int(os.environ['GVD_VALIDATE_FD'])",
             "nonce = os.environ['GVD_VALIDATE_NONCE']",
+            "sync_r, sync_w = os.pipe()",
             "os.write(fd, ('GVD_VALIDATE_OK ' + nonce).encode())",
             "pid = os.fork()",
             "if pid == 0:",
-            "    import time",
-            "    time.sleep(0.3)",
+            "    os.close(sync_w)",
+            "    # EOF means the started process exited and closed its write end.",
+            "    os.read(sync_r, 1)",
+            "    os.close(sync_r)",
             "    os.write(fd, b'extra')",
             "    os._exit(0)",
+            "os.close(sync_r)",
             "sys.exit(0)",
             "",
         ])
         self.put("python/run_vision.py", source)
-        body = self.assert_blocked_everywhere("rl")
-        # Both are fail-closed rejections. Which one is reported depends on whether
-        # the reader sees the complete OK before or after the parent has exited.
-        self.assertIn(body['detail'], [
-            'python/run_vision.py: backend validation pipe did not carry GVD_VALIDATE_OK with the expected nonce',
-            'python/run_vision.py: OK written after backend exit',
-        ])
+        real_collect = ta._collect_validation_pipe_threaded
+        real_make = ta._make_pipe_reader
+        real_complete = ta._complete_ok_seen
+        observed = []
+        gate = {"event": threading.Event()}
+
+        def collect(proc, *args, **kwargs):
+            # The started process has exited before the collector starts reading.
+            proc.wait(timeout=10)
+            gate["event"] = threading.Event()
+            return real_collect(proc, *args, **kwargs)
+
+        def complete(data, expected, eof):
+            result = real_complete(data, expected, eof)
+            if result:
+                observed.append((data, eof))
+                gate["event"].set()
+            return result
+
+        def make_reader(fd):
+            read = real_make(fd)
+            event = gate["event"]
+            state = {"data": b"", "split": False}
+
+            def gated():
+                # Hold EOF until the collector has seen the extra bytes.
+                if state["split"]:
+                    if not state.get('published'):
+                        # End this batch so the reader publishes the extra bytes first.
+                        state['published'] = True
+                        return None
+                    if not event.wait(10):
+                        raise AssertionError("collector did not observe the extra bytes")
+                    return read()
+                data = read()
+                if data:
+                    state["data"] += data
+                    if state["data"].endswith(b"extra"):
+                        state["split"] = True
+                return data
+            return gated
+
+        with mock.patch.object(ta, "_collect_validation_pipe_threaded", collect):
+            with mock.patch.object(ta, "_make_pipe_reader", make_reader):
+                with mock.patch.object(ta, "_complete_ok_seen", complete):
+                    body = self.assert_blocked_everywhere("rl")
+        self.assertEqual(2, len(observed))
+        for data, eof in observed:
+            self.assertTrue(data.startswith(b"GVD_VALIDATE_OK "), data)
+            self.assertTrue(data.endswith(b"extra"), data)
+            self.assertFalse(eof)
+        self.assertEqual(body["detail"], "python/run_vision.py: OK written after backend exit")
 
 
     def test_spawn_failure_closes_validation_pipe(self):

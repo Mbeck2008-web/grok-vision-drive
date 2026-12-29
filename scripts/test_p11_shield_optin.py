@@ -314,11 +314,11 @@ def test_invalid_inputs_fail_safe() -> None:
 
 def test_calibrator_modes_and_robustness() -> None:
     """OnlineConformalCalibrator works across all 4 modes and handles bad values."""
-    scores = [0.2, 0.5, 0.8, 1.1, 1.4, 2.0, float("nan"), -1.0]
-    oods = [0.1, 0.2, 0.4, 0.8, 1.2, 2.0, 0.5, 0.5]
+    scores = [0.2, 0.3, 0.4, 0.5, 0.8, 1.0, 1.1, 1.4, 1.7, 2.0, float("nan"), -1.0]
+    oods = [0.1, 0.1, 0.2, 0.2, 0.4, 0.6, 0.8, 1.2, 1.6, 2.0, 0.5, 0.5]
     q_sc = split_conformal_quantile(scores, 0.10)
     assert math.isfinite(q_sc) and q_sc > 0.0
-    q_w = weighted_quantile([0.2, 0.8, 1.5], [1.0, 2.0, 3.0], 0.90)
+    q_w = weighted_quantile([0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0, 1.5], [1.0] * 9, 0.90)
     assert math.isfinite(q_w) and q_w > 0.0
 
     for mode in ("sc", "wcp", "aci_pid", "hybrid_wcp_aci"):
@@ -641,6 +641,241 @@ def test_missing_uncertainty_is_unknown() -> None:
     assert run(brake, {})[0].target_v == 0.0
 
 
+def test_yaml_enable_spellings_agree() -> None:
+    """PyYAML and the stdlib fallback enable only on a plain literal true."""
+    import io
+    import logging
+    from contextlib import contextmanager
+
+    from python.planning import shield_adapter
+
+    @contextmanager
+    def logs():
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        logger = logging.getLogger(shield_adapter.__name__)
+        old = logger.propagate
+        logger.addHandler(handler)
+        logger.propagate = False
+        shield_adapter._invalid_enabled_logged = False
+        try:
+            yield stream
+        finally:
+            logger.removeHandler(handler)
+            logger.propagate = old
+
+    table = (
+        ("true", True), ("True", False), ("TRUE", False), ("tRuE", False),
+        ("yes", False), ("on", False), ("1", False), ('"true"', False),
+        ("'true'", False), ("!!bool true", False), ("!!str true", False),
+        ("false", False), ("no", False), ("off", False),
+    )
+    have_yaml = True
+    try:
+        import yaml  # noqa: F401
+    except ImportError:
+        have_yaml = False
+
+    mismatches = []
+    results = {}
+    previous = sys.modules.get("yaml")
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "shield.yaml"
+            for mode in (("pyyaml", "fallback") if have_yaml else ("fallback",)):
+                if mode == "fallback":
+                    sys.modules["yaml"] = None
+                else:
+                    sys.modules["yaml"] = yaml
+                for spelling, expected in table:
+                    for nested in (True, False):
+                        lines = ["p11_shield:", "  enabled: " + spelling] if nested else ["enabled: " + spelling]
+                        path.write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+                        with logs() as stream:
+                            first = load_shield_config(path).enabled
+                            second = load_shield_config(path).enabled
+                        got_logs = stream.getvalue().splitlines()
+                        want_logs = 0 if spelling in ("true", "false") else 1
+                        if first is not expected or second is not expected or len(got_logs) != want_logs:
+                            mismatches.append((mode, spelling, nested, first, len(got_logs)))
+                        results.setdefault((spelling, nested), {})[mode] = (first, len(got_logs))
+                        assert all(line.isascii() for line in got_logs)
+
+                # The shipped default and trailing comments.
+                path.write_text(chr(10).join(["p11_shield:", "  enabled: true  # enable", ""]), encoding="utf-8")
+                assert load_shield_config(path).enabled is True
+    finally:
+        if previous is None:
+            sys.modules.pop("yaml", None)
+        else:
+            sys.modules["yaml"] = previous
+    for (spelling, nested), by_mode in results.items():
+        if have_yaml:
+            assert by_mode["pyyaml"] == by_mode["fallback"], (spelling, nested, by_mode)
+    for spelling, _ in table:
+        cols = []
+        for mode in ("pyyaml", "fallback"):
+            got = results.get((spelling, True), {}).get(mode)
+            cols.append(mode + "=" + ("n/a" if got is None else "enabled:" + str(got[0]) + ",logs:" + str(got[1])))
+        print("YAML " + spelling + " " + " ".join(cols))
+    assert not mismatches, mismatches
+
+    # PyYAML-only syntax must follow the same raw-text rule.
+    if have_yaml:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "flow.yaml"
+            for body, expected in (
+                ("p11_shield: {enabled: true}", True),
+                ("p11_shield: {enabled: yes}", False),
+                ('p11_shield: {enabled: "true"}', False),
+                (chr(10).join(["base: &b {enabled: yes}", "p11_shield:", "  <<: *b"]), False),
+                (chr(10).join(["base: &b {enabled: 'true'}", "p11_shield:", "  enabled: true"]), True),
+            ):
+                path.write_text(body + chr(10), encoding="utf-8")
+                with logs():
+                    assert load_shield_config(path).enabled is expected, body
+
+    cfg_text = (ROOT / "config" / "p11_shield.yaml").read_text(encoding="utf-8")
+    assert "exact lowercase" in cfg_text
+    assert 'exact unquoted, untagged plain scalar "true" (lowercase)' in (shield_adapter.__doc__ or "")
+
+
+def _r3_shield(**kw: Any) -> ShieldAction:
+    args: dict[str, Any] = dict(
+        base_target_v=18.0, base_margin_m=0.4, base_aeb="off", ego_speed_mps=16.0,
+        ttc_pred=None, sigma_ttc=0.0, q_ttc=0.0, sigma_lane=0.0, q_lane=1.0,
+        ood_score=0.0, hough_lane_x_m=0.5,
+    )
+    args.update(kw)
+    return apply_conformal_shield(**args)
+
+
+def test_bool_uncertainty_is_unknown() -> None:
+    """Boolean uncertainty and OOD inputs are invalid, not 0 or 1."""
+    for field in ("sigma_lane", "q_lane", "ood_score", "sigma_ttc", "q_ttc"):
+        for value in (False, True):
+            act = _r3_shield(**{field: value})
+            assert act.lane_status == LANE_STATUS_UNKNOWN, (field, value, act)
+            assert math.isclose(act.target_v, 15.3, rel_tol=1e-9), (field, value, act)
+            sp = SpeedPlan(target_v=18.0, ttc_lead=None, aeb="off")
+            inputs: dict[str, Any] = dict(sigma_ttc=0.0, q_ttc=0.0, sigma_lane=0.0, q_lane=1.0, ood_score=0.0)
+            inputs[field] = value
+            out, _, adapted = apply_shield_to_plan(
+                sp, None, config=ShieldConfig(enabled=True), ego_speed_mps=16.0,
+                hough_lane_x_m=0.5, **inputs,
+            )
+            assert adapted is not None and adapted.lane_status == LANE_STATUS_UNKNOWN
+            assert math.isclose(out.target_v, 15.3, rel_tol=1e-9)
+    assert math.isclose(_r3_shield(sigma_lane=False).target_v, 15.3, rel_tol=1e-9)
+
+
+def test_split_conformal_exact_values() -> None:
+    """Hand-computed finite-sample order statistics: k = ceil((n + 1) * (1 - alpha))."""
+    inf = float("inf")
+    # n=0: no calibration data.
+    assert split_conformal_quantile([], 0.10) == inf
+    assert split_conformal_quantile([float("nan"), -1.0], 0.10) == inf
+
+    # n=1: ceil(2 * 0.5) = 1 -> only score. ceil(2 * 0.9) = 2 > 1 -> +inf.
+    assert split_conformal_quantile([0.7], 0.5) == 0.7
+    assert split_conformal_quantile([0.7], 0.1) == inf
+
+    # n=9: ceil(10 * 0.9) = 9 -> largest. n=8: ceil(9 * 0.9) = 9 -> +inf.
+    nine = [9.0, 1.0, 5.0, 3.0, 8.0, 2.0, 7.0, 4.0, 6.0]
+    assert split_conformal_quantile(nine, 0.1) == 9.0
+    assert split_conformal_quantile([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], 0.1) == inf
+
+    # n=19, alpha=0.25: k=ceil(20 * 0.75)=15 -> 15th value.
+    scores = [float(x) for x in range(19, 0, -1)]
+    assert split_conformal_quantile(scores, 0.25) == 15.0
+
+    ten = [7.0, 3.0, 10.0, 1.0, 6.0, 9.0, 2.0, 8.0, 5.0, 4.0]
+    # n=10, alpha=0.5: k=ceil(11 * 0.5)=ceil(5.5)=6 -> 6.0.
+    # Without the finite-sample correction: ceil(10 * 0.5)=5 -> 5.0.
+    assert split_conformal_quantile(ten, 0.5) == 6.0
+    # n=10, alpha=0.2: k=ceil(11 * 0.8)=ceil(8.8)=9 -> 9.0.
+    # Without correction: ceil(8.0)=8 -> 8.0. Using alpha: ceil(2.2)=3 -> 3.0.
+    assert split_conformal_quantile(ten, 0.2) == 9.0
+    # n=10, alpha=0.4: k=ceil(11 * 0.6)=ceil(6.6)=7 -> 7.0.
+    assert split_conformal_quantile(ten, 0.4) == 7.0
+
+    # Ties: [1, 2, 2, 2, 5, 5, 9], n=7.
+    ties = [5.0, 2.0, 9.0, 1.0, 2.0, 5.0, 2.0]
+    # alpha=0.5 -> k=ceil(4)=4 -> 2.0
+    assert split_conformal_quantile(ties, 0.5) == 2.0
+    # alpha=0.25 -> k=ceil(6)=6 -> 5.0
+    assert split_conformal_quantile(ties, 0.25) == 5.0
+    # alpha=0.125 -> k=ceil(7)=7 -> 9.0
+    assert split_conformal_quantile(ties, 0.125) == 9.0
+
+
+def test_weighted_quantile_exact_boundary() -> None:
+    """Cumulative weight exactly on q selects the current score (left side)."""
+    # Equal weights: total = 1+1+1 + test weight 1 = 4. CDF = .25, .50, .75.
+    scores = [30.0, 10.0, 20.0]
+    weights = [1.0, 1.0, 1.0]
+    assert weighted_quantile(scores, weights, 0.25) == 10.0
+    assert weighted_quantile(scores, weights, 0.50) == 20.0
+    assert weighted_quantile(scores, weights, 0.75) == 30.0
+    assert weighted_quantile(scores, weights, 0.51) == 30.0
+    # Weights [1, 1, 2], median test weight 1, total 5 -> .2, .4, .8.
+    assert weighted_quantile([1.0, 2.0, 3.0], [1.0, 1.0, 2.0], 0.4) == 2.0
+
+
+def test_tier_margins_widen() -> None:
+    """T2 and T3 strictly widen the base margin."""
+    t2 = _r3_shield(sigma_lane=2.0, q_lane=1.0)
+    assert t2.tier == 2
+    assert t2.margin_m > 0.4
+    assert math.isclose(t2.margin_m, 1.4, rel_tol=1e-9)
+
+    t3 = _r3_shield(sigma_lane=1.5, q_lane=1.0, ood_score=4.0)
+    assert t3.tier == 3
+    assert t3.margin_m > 0.4
+    assert math.isclose(t3.margin_m, 1.3, rel_tol=1e-9)
+
+    t3_unknown = _r3_shield(hough_lane_x_m=0.0, ood_score=4.0)
+    assert t3_unknown.tier == 3 and t3_unknown.margin_m > 0.4
+    t2_ood = _r3_shield(hough_lane_x_m=0.0, ood_score=2.3)
+    assert t2_ood.tier == 2 and t2_ood.margin_m > 0.4
+
+
+def test_insufficient_calibration_fails_safe() -> None:
+    """Too few calibration scores give +inf, which the shield treats as UNKNOWN."""
+    inf = float("inf")
+    assert weighted_quantile([0.1, 0.2], [1.0, 1.0], 0.9) == inf
+    for mode in ("sc", "wcp", "aci_pid", "hybrid_wcp_aci"):
+        for scores in ([], [0.1], [0.1] * 8):
+            cal = OnlineConformalCalibrator(scores, [0.0] * len(scores), alpha=0.10, mode=mode)
+            q = cal.predict_quantile(0.0)
+            assert q == inf, (mode, scores, q)
+
+            act = _r3_shield(sigma_lane=0.1, q_lane=q)
+            assert act.lane_status == LANE_STATUS_UNKNOWN, (mode, scores, act)
+            assert math.isclose(act.target_v, 15.3, rel_tol=1e-9)
+
+            sp = SpeedPlan(target_v=18.0, ttc_lead=None, aeb="off")
+            out, _, adapted = apply_shield_to_plan(
+                sp, None, config=ShieldConfig(enabled=True), ego_speed_mps=16.0,
+                hough_lane_x_m=0.5, sigma_lane=0.1, q_lane=q,
+                sigma_ttc=0.0, q_ttc=0.0, ood_score=0.0,
+            )
+            assert adapted is not None and adapted.lane_status == LANE_STATUS_UNKNOWN
+            assert out.target_v is not None and math.isfinite(out.target_v)
+            assert math.isclose(out.target_v, 15.3, rel_tol=1e-9)
+
+        enough = OnlineConformalCalibrator([0.1] * 9, [0.0] * 9, alpha=0.10, mode=mode)
+        assert math.isfinite(enough.predict_quantile(0.0))
+
+    # Insufficient TTC calibration also takes the mild cap.
+    act = _r3_shield(ttc_pred=10.0, sigma_ttc=0.5, q_ttc=inf)
+    assert act.lane_status == LANE_STATUS_UNKNOWN
+    assert math.isclose(act.target_v, 15.3, rel_tol=1e-9)
+    # Stricter applicable caps remain in force.
+    strict = _r3_shield(sigma_lane=0.1, q_lane=inf, ood_score=2.5)
+    assert math.isclose(strict.target_v, 18.0 * 0.72, rel_tol=1e-9)
+
+
 def test_ast_isolation() -> None:
     """New shield modules must not import or reference safety-path or rv_diffuse modules."""
     for rel in ("python/planning/conformal_shield.py", "python/planning/shield_adapter.py"):
@@ -672,6 +907,12 @@ def main() -> int:
         test_adapter_most_severe_aeb_and_ttc,
         test_enabled_requires_literal_true,
         test_missing_uncertainty_is_unknown,
+        test_yaml_enable_spellings_agree,
+        test_bool_uncertainty_is_unknown,
+        test_split_conformal_exact_values,
+        test_weighted_quantile_exact_boundary,
+        test_tier_margins_widen,
+        test_insufficient_calibration_fails_safe,
         test_ast_isolation,
     ]
     for fn in tests:

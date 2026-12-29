@@ -1,4 +1,8 @@
 # Opt-in P11 conformal safety shield configuration (default: off).
+# enabled: only the exact lowercase unquoted, untagged scalar true enables the shield.
+# A plain false disables it silently.
+# Any other value (True, TRUE, yes, on, 1, "true", !!bool true, no, off, ...) leaves it off and
+# logs one warning per process. Same rule with and without PyYAML.
 p11_shield:
   enabled: false
   unknown_lane_scale: 0.85

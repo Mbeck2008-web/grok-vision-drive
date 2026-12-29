@@ -2,6 +2,12 @@
 
 Off by default (ShieldConfig.enabled == False). When disabled, returns the original
 SpeedPlan and CipvResult untouched (identity pass-through).
+
+YAML files: only the exact unquoted, untagged plain scalar "true" (lowercase) enables
+the shield, with or without PyYAML.
+A plain "false" disables it silently. Anything else (True, TRUE, yes, on, 1,
+"true", !!bool true, no, off, ...) disables it and logs one warning per process.
+JSON files and Python mappings enable it only with boolean true.
 """
 from __future__ import annotations
 
@@ -9,6 +15,7 @@ import argparse
 import json
 import logging
 import math
+import re
 import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -58,6 +65,22 @@ class ShieldConfig:
 DEFAULT_SHIELD_CONFIG = ShieldConfig()
 
 
+class _RejectedEnable:
+    """A YAML enable value whose raw text is not a plain literal true."""
+
+
+_REJECTED_ENABLE = _RejectedEnable()
+
+
+def _plain_enable(raw: str) -> Any:
+    """Only the exact plain scalar true enables; exact false disables silently."""
+    if raw == "true":
+        return True
+    if raw == "false":
+        return False
+    return _REJECTED_ENABLE
+
+
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
     """Minimal stdlib YAML subset parser (handles flat/one-level p11_shield mappings)."""
     root: dict[str, Any] = {}
@@ -73,24 +96,59 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
         key = key.strip()
         val = val.strip()
         if not val:
+            if key == "enabled":
+                # Empty value: no enable flag.
+                if indent == 0:
+                    cur = root
+                cur[key] = _REJECTED_ENABLE
+                continue
             sub: dict[str, Any] = {}
             root[key] = sub
             cur = sub
             continue
         if indent == 0:
             cur = root
-        low = val.lower()
-        if low == "true":
-            parsed: Any = True
-        elif low == "false":
-            parsed = False
+        if key == "enabled":
+            # YAML starts an inline comment only after whitespace: true#x is not true.
+            exact = re.split(r"[ \t]+#", raw, maxsplit=1)[0].partition(":")[2].strip()
+            parsed: Any = _plain_enable(exact)
         else:
-            try:
-                parsed = float(val)
-            except ValueError:
-                parsed = val.strip("'\"")
+            low = val.lower()
+            if low == "true":
+                parsed = True
+            elif low == "false":
+                parsed = False
+            else:
+                try:
+                    parsed = float(val)
+                except ValueError:
+                    parsed = val.strip("'\"")
         cur[key] = parsed
     return root
+
+
+def _pyyaml_enable(node: Any, yaml: Any) -> Any:
+    """Read the raw scalar for the enable key selected by load_shield_config."""
+    def lookup(mapping: Any, key: str) -> tuple[bool, Any]:
+        found = False
+        result = None
+        if isinstance(mapping, yaml.MappingNode):
+            for k, v in mapping.value:
+                if isinstance(k, yaml.ScalarNode) and k.tag == "tag:yaml.org,2002:str" and k.value == key:
+                    found, result = True, v
+        return found, result
+
+    has_section, section = lookup(node, "p11_shield")
+    selected = section if has_section else node
+    found, value = lookup(selected, "enabled")
+    if not found:
+        # Missing here: merged (<<) values are not accepted as an explicit enable flag.
+        return _REJECTED_ENABLE
+    if not isinstance(value, yaml.ScalarNode) or value.style is not None:
+        return _REJECTED_ENABLE
+    if getattr(value, "_p11_explicit_tag", False):
+        return _REJECTED_ENABLE
+    return _plain_enable(value.value)
 
 
 def _read_config_mapping(path: Path) -> Mapping[str, Any]:
@@ -101,8 +159,31 @@ def _read_config_mapping(path: Path) -> Mapping[str, Any]:
     try:
         import yaml  # type: ignore[import-untyped]
 
-        obj = yaml.safe_load(text)
-        return obj if isinstance(obj, Mapping) else {}
+        class _Loader(yaml.SafeLoader):
+            def compose_scalar_node(self, anchor: Any) -> Any:
+                explicit = self.peek_event().tag is not None
+                node = super().compose_scalar_node(anchor)
+                node._p11_explicit_tag = explicit
+                return node
+
+        loader = _Loader(text)
+        try:
+            node = loader.get_single_node()
+            obj = loader.construct_document(node) if node is not None else None
+        finally:
+            loader.dispose()
+        if not isinstance(obj, Mapping):
+            return {}
+        out = dict(obj)
+        if "p11_shield" in out:
+            sec = out["p11_shield"]
+            if isinstance(sec, Mapping) and "enabled" in sec:
+                sec = dict(sec)
+                sec["enabled"] = _pyyaml_enable(node, yaml)
+                out["p11_shield"] = sec
+        elif "enabled" in out:
+            out["enabled"] = _pyyaml_enable(node, yaml)
+        return out
     except Exception:
         return _parse_simple_yaml(text)
 

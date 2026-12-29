@@ -95,15 +95,20 @@ def _clean_scores(scores: Sequence[float]) -> list[float]:
 
 
 def split_conformal_quantile(scores: Sequence[float], alpha: float) -> float:
-    """Finite-sample split conformal quantile ceil((n+1)(1-alpha))/n."""
+    """Finite-sample split conformal quantile ceil((n+1)(1-alpha))/n.
+
+    Returns +inf when there are too few scores: n < ceil((n+1)(1-alpha)).
+    """
     clean = sorted(_clean_scores(scores))
     n = len(clean)
     if n == 0:
-        return 3.0
+        return float("inf")
     a = float(alpha) if (isinstance(alpha, (int, float)) and not isinstance(alpha, bool) and math.isfinite(alpha)) else 0.10
     a = max(0.0, min(1.0, a))
     k = math.ceil((n + 1) * (1.0 - a))
-    idx = max(0, min(n - 1, k - 1))
+    if k > n:
+        return float("inf")
+    idx = max(0, k - 1)
     return float(clean[idx])
 
 
@@ -119,7 +124,7 @@ def weighted_quantile(
             wf = float(w) if _is_valid_nonneg(w) else 1e-6
             pairs.append((float(s), max(wf, 1e-6)))
     if not pairs:
-        return 3.0
+        return float("inf")
     pairs.sort(key=lambda item: item[0])
     s_sorted = [p[0] for p in pairs]
     w_sorted = [p[1] for p in pairs]
@@ -139,7 +144,7 @@ def weighted_quantile(
     qf = max(0.0, min(1.0, qf))
     idx = bisect.bisect_left(cdf, qf)
     if idx >= len(s_sorted):
-        return float(s_sorted[-1])
+        return float("inf")
     return float(s_sorted[idx])
 
 
@@ -198,12 +203,12 @@ class OnlineConformalCalibrator:
         self.alpha_t = self.alpha
         self.err_integral = 0.0
         q_raw = split_conformal_quantile(self.cal_scores, self.alpha)
-        self.q_sc = max(self.q_min, min(self.q_max, q_raw))
+        self.q_sc = float("inf") if q_raw == float("inf") else max(self.q_min, min(self.q_max, q_raw))
         self.q_t = self.q_sc
 
     def _wcp_quantile(self, ood_t: float | None, alpha_eff: float) -> float:
         if not self.cal_scores:
-            return self.q_max
+            return float("inf")
         ood_f = float(ood_t) if _is_valid_nonneg(ood_t) else 3.0
         shift = max(0.0, ood_f - self._ood_med)
         shift_c = min(shift, 4.0)
@@ -214,6 +219,8 @@ class OnlineConformalCalibrator:
         max_l = max(logits)
         weights = [math.exp(l - max_l) for l in logits]
         q = weighted_quantile(self.cal_scores, weights, 1.0 - alpha_eff)
+        if q == float("inf"):
+            return float("inf")
         excess = max(0.0, ood_f - self._ood_p95)
         q = q * (1.0 + 0.25 * min(excess, 4.0))
         return max(self.q_min, min(self.q_max, q))
@@ -237,7 +244,8 @@ class OnlineConformalCalibrator:
             a_eff = max(0.005, min(0.50, self.alpha_t))
             q_wcp = self._wcp_quantile(ood_eval, a_eff)
             q = q_wcp * (1.0 + max(0.0, self.err_integral))
-        self.q_t = max(self.q_min, min(self.q_max, q))
+        # Preserve +inf so apply_conformal_shield treats it as UNKNOWN.
+        self.q_t = float("inf") if q == float("inf") else max(self.q_min, min(self.q_max, q))
         return self.q_t
 
     def update(self, missed: bool) -> None:

@@ -8,6 +8,8 @@ import numbers
 from dataclasses import dataclass
 from typing import Any
 
+_AEB_SEVERITY = {"off": 0, "warn": 1, "brake": 2}
+
 
 @dataclass
 class SpeedPlan:
@@ -62,6 +64,26 @@ def _negative_number(x: Any) -> bool:
     return False
 
 
+def _valid_ttc(x: Any) -> bool:
+    if isinstance(x, bool) or not _is_numeric(x):
+        return False
+    try:
+        return math.isfinite(float(x)) and bool(x >= 0)
+    except OverflowError:
+        return False
+
+
+def _merge_conservative_ttc(base_ttc: float | None, sf_ttc: float | None) -> float | None:
+    # Ignore invalid scene-flow values; never replace an invalid existing base.
+    if not isinstance(sf_ttc, numbers.Real) or not _valid_ttc(sf_ttc):
+        return base_ttc
+    if base_ttc is None:
+        return sf_ttc
+    if _valid_ttc(base_ttc) and sf_ttc < base_ttc:
+        return sf_ttc
+    return base_ttc
+
+
 def plan_speed(
     *,
     ego_speed_mps: float | None,
@@ -69,6 +91,9 @@ def plan_speed(
     ttc_lead: float | None,
     aeb: str,
     v_cap: float = 18.0,
+    sf_ttc_lead: float | None = None,
+    sf_aeb: str | None = None,
+    use_sceneflow_ttc: bool = False,
 ) -> SpeedPlan:
     if ego_speed_mps is None:
         # The warn/TTC caps scale with the ego speed: unknown speed, no target at all.
@@ -81,7 +106,7 @@ def plan_speed(
     cap_bad = _bad_number(v_cap) or _negative_number(v_cap)
     if cap_bad:
         # A bad cap is never compared: a decimal NaN cap raises decimal.InvalidOperation in min().
-        target = 0.0
+        base_target = 0.0
     else:
         # curvature speed limit
         v_curve = v_cap
@@ -89,15 +114,31 @@ def plan_speed(
             v_curve = min(v_cap, 4.0)
         elif abs(curvature) > 1e-4:
             v_curve = min(v_cap, max(4.0, math_safe_sqrt(1.5 / abs(curvature))))
-        target = min(v_cap, v_curve)
-    if ego_bad or cap_bad or aeb == "brake":
-        target = 0.0
-    elif aeb == "warn" and ttc_lead is not None:
-        target = min(target, max(2.0, ego_speed_mps * 0.6))
-    elif ttc_lead is not None and (_below(ttc_lead, 4.0) or _is_nan(ttc_lead)):
-        # A NaN TTC is not a far lead.
-        target = min(target, max(3.0, ego_speed_mps * 0.85))
-    return SpeedPlan(target_v=float(target), ttc_lead=ttc_lead, aeb=aeb)
+        base_target = min(v_cap, v_curve)
+
+    def _apply_ttc_aeb(cur_target: float, cur_ttc: float | None, cur_aeb: str) -> float:
+        if ego_bad or cap_bad or cur_aeb == "brake":
+            return 0.0
+        if cur_aeb == "warn" and cur_ttc is not None:
+            return min(cur_target, max(2.0, ego_speed_mps * 0.6))
+        if cur_ttc is not None and (_below(cur_ttc, 4.0) or _is_nan(cur_ttc)):
+            # A NaN TTC is not a far lead.
+            return min(cur_target, max(3.0, ego_speed_mps * 0.85))
+        return cur_target
+
+    target = _apply_ttc_aeb(base_target, ttc_lead, aeb)
+    eff_ttc = ttc_lead
+    eff_aeb = aeb
+
+    if use_sceneflow_ttc:
+        # Strictly conservative opt-in fusion: can only lower target_v / TTC or escalate AEB.
+        if isinstance(sf_aeb, str) and sf_aeb in _AEB_SEVERITY and _AEB_SEVERITY[sf_aeb] > _AEB_SEVERITY.get(eff_aeb, 0):
+            eff_aeb = sf_aeb
+        eff_ttc = _merge_conservative_ttc(eff_ttc, sf_ttc_lead)
+        sf_target = _apply_ttc_aeb(base_target, eff_ttc, eff_aeb)
+        target = min(target, sf_target)
+
+    return SpeedPlan(target_v=float(target), ttc_lead=eff_ttc, aeb=eff_aeb)
 
 
 def math_safe_sqrt(x: float) -> float:

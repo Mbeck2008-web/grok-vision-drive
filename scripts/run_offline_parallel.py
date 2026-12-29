@@ -17,6 +17,10 @@ the serial CI path stays byte-identical. Opt-in modes:
                         through a path or module name built at run time in a way
                         this analysis does not see can be missed. The full serial
                         suite stays the merge gate.
+                        Changed-deps mode rarely shrinks real changes on this
+                        repo: each of the last 10 first-parent merges on main
+                        ran the full suite. This runner's main value is the
+                        parallel full run (--parallel).
   --max-workers N       upper bound on workers (RAM cap still applies)
   --ram-budget-mb M     per-test RAM budget for the RAM cap (default 1536)
 
@@ -682,7 +686,9 @@ def _emit(data: bytes) -> None:
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--parallel", action="store_true")
-    ap.add_argument("--changed-since", metavar="REF")
+    ap.add_argument("--changed-since", metavar="REF",
+                    help="best-effort subset; rarely shrinks real changes on this repo. "
+                         "Main value is the parallel full run (--parallel)")
     ap.add_argument("--max-workers", type=int)
     ap.add_argument("--ram-budget-mb", type=float, default=DEFAULT_RAM_BUDGET_MB)
     ap.add_argument("--list-selected", action="store_true", help="with --changed-since: print the selection and exit")

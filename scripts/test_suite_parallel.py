@@ -889,10 +889,84 @@ R3_TESTS = (test_r3_p2_constructed_source_path, test_r3_p3_python_helper_scanner
             test_r3_m28_sigterm, test_r3_m33_windows_taskkill_fallback, test_r3_help_text_accurate)
 
 
+# ---------------------------------------------------------------- R4
+def _r4_select(probe_test, extra):
+    with tempfile.TemporaryDirectory() as td:
+        tests = {
+            "test_sk_probe.py": SK_PRE + probe_test,
+            "test_sk_anchor.py": SK_PRE + "import python.leaf\n",
+            "test_sk_other.py": "print('other')\n",
+        }
+        files = {"python/leaf.py": "VALUE = 1\n"}
+        files.update(extra)
+        repo = make_repo(Path(td), tests, files)
+        (repo / ".gitignore").write_text("__pycache__/\n")
+        git(repo, "init", "-q")
+        commit_all(repo)
+        (repo / "python/leaf.py").write_text("VALUE = 9\n")
+        return run(repo, "run_offline_parallel.py", "--changed-since", "HEAD", "--list-selected")
+
+
+def _r4_selected(label, probe_test, extra):
+    b = _r4_select(probe_test, extra)
+    lines = b.stdout.decode(errors="replace").splitlines()
+    first = lines[0] if lines else ""
+    names = set(lines[1:])
+    ok = (b.returncode == 0 and "selected " in first and "fallback" not in first
+          and "test_sk_probe.py" in names and "test_sk_other.py" not in names)
+    check(label, ok, f"rc={b.returncode} {first!r} selected={sorted(names)}")
+
+
+def test_r4_m42_builtin_open_computed_path():
+    _r4_selected("R4 M42 builtin open() with computed path selected",
+                 "p = ROOT/'python'/('le'+'af'+'.py')\nwith open(p) as fh:\n    assert fh.read().strip() == 'VALUE = 1'\n", {})
+
+
+def test_r4_m45_python_helper_two_levels():
+    _r4_selected("R4 M45 computed read in python helper two levels deep selected",
+                 "from python import a\nassert a.get().strip() == 'VALUE = 1'\n",
+                 {"python/a.py": "from python import b\ndef get():\n    return b.rd()\n",
+                  "python/b.py": "from pathlib import Path\ndef rd():\n    p = Path(__file__).resolve().parent / ('le' + 'af' + '.py')\n    return p.read_text()\n"})
+
+
+def test_r4_m38_partial_selection_suffix():
+    suffix = "; best-effort selection, full serial suite is the merge gate"
+    with tempfile.TemporaryDirectory() as td:
+        repo = deps_repo(Path(td))
+        cases = [
+            ("leaf change", "python/pkg/leaf.py", ("--changed-since", "HEAD", "--list-selected")),
+            ("test change", "scripts/test_other.py", ("--changed-since", "HEAD", "--list-selected")),
+            ("executed selection", "python/other.py", ("--changed-since", "HEAD")),
+            ("parallel selection", "python/pkg/leaf.py", ("--parallel", "--changed-since", "HEAD")),
+        ]
+        for label, rel, args in cases:
+            git(repo, "reset", "-q", "--hard", "HEAD")
+            git(repo, "clean", "-q", "-fd")
+            with open(repo / rel, "a") as fh:
+                fh.write("\n# r4 change\n")
+            b = run(repo, "run_offline_parallel.py", *args)
+            lines = [l for l in b.stdout.decode(errors="replace").splitlines()
+                     if l.startswith("[suite-parallel] changed-since") and " selected " in l]
+            ok = b.returncode == 0 and len(lines) == 1 and all(l.endswith(suffix) for l in lines)
+            check(f"R4 M38 partial selection line ends with best-effort suffix ({label})", ok,
+                  f"rc={b.returncode} lines={lines!r} err={b.stderr.decode(errors='replace')[-300:]!r}")
+
+
+def test_r4_help_explains_usefulness():
+    b = subprocess.run([PY, str(RUNNER), "--help"], capture_output=True, timeout=60)
+    text = " ".join(b.stdout.decode(errors="replace").split())
+    check("R4 help says changed-deps rarely shrinks and parallel full run is main value",
+          b.returncode == 0 and "rarely shrinks real changes" in text and "parallel full run" in text, text)
+
+
+R4_TESTS = (test_r4_m42_builtin_open_computed_path, test_r4_m45_python_helper_two_levels,
+            test_r4_m38_partial_selection_suffix, test_r4_help_explains_usefulness)
+
+
 def main() -> int:
     for fn in (test_worker_cap_ram, test_heavy_detection, test_serial_default_identical, test_serial_runner_untouched,
                test_parallel_same_results_and_order, test_parallel_heavy_exclusive, test_changed_selection_shrinks,
-               test_changed_fallbacks, test_changed_cli_logs_and_runs, test_always_run_real_repo) + R2_TESTS + R3_TESTS:
+               test_changed_fallbacks, test_changed_cli_logs_and_runs, test_always_run_real_repo) + R2_TESTS + R3_TESTS + R4_TESTS:
         try:
             fn()
         except Exception as exc:

@@ -827,14 +827,48 @@ def _dilate(mask: np.ndarray, r: int) -> np.ndarray:
     return out
 
 
+def compensate_surfel_motion(
+    world_pts,
+    vel_3d,
+    dt_s: float | np.ndarray,
+    *,
+    max_dt_s: float = 0.5,
+) -> np.ndarray:
+    """Shift world-frame surfels by vel_3d * clamp(dt_s, 0, max_dt_s).
+
+    Non-finite velocities or dt entries are sanitized to zero so bad inputs never
+    corrupt surfel positions.
+    """
+    p = np.asarray(world_pts, np.float64).reshape(-1, 3)
+    if p.shape[0] == 0:
+        return p.copy()
+    v = np.asarray(vel_3d, np.float64).reshape(-1, 3)
+    if v.shape != p.shape:
+        raise ValueError(f"world_pts shape {p.shape} disagrees with vel_3d shape {v.shape}")
+    if isinstance(max_dt_s, bool) or not math.isfinite(float(max_dt_s)) or float(max_dt_s) < 0.0:
+        raise ValueError(f"max_dt_s must be finite and >= 0, got {max_dt_s!r}")
+    v_safe = np.where(np.all(np.isfinite(v), axis=1, keepdims=True), v, 0.0)
+    dt_arr = np.asarray(dt_s, np.float64)
+    if dt_arr.ndim == 0:
+        dt_val = float(dt_arr)
+        dt_safe = np.full((p.shape[0], 1), max(0.0, min(dt_val, float(max_dt_s))) if math.isfinite(dt_val) else 0.0, np.float64)
+    else:
+        dt_flat = dt_arr.reshape(-1)
+        if dt_flat.shape[0] != p.shape[0]:
+            raise ValueError(f"dt_s length {dt_flat.shape[0]} disagrees with world_pts length {p.shape[0]}")
+        dt_safe = np.where(np.isfinite(dt_flat), np.clip(dt_flat, 0.0, float(max_dt_s)), 0.0)[:, None]
+    return p + v_safe * dt_safe
+
+
 class WorldMemory:
     """Rolling world-anchored voxel memory of what earlier frames saw (one coloured point per voxel).
 
     Points are stored in WORLD coordinates (the caller maps ego/origin frame -> world with the recorded
     pose and back), so they stay put while the car moves. The newest observation of a voxel wins;
     entries older than ``max_age_s`` are dropped; ``max_voxels`` bounds RAM (oldest dropped first).
-    Vehicles are moving or movable: points the caller labels as vehicle, and every point within
-    ``veh_margin_m`` of one, are never stored, so a moved car leaves no ghost.
+    Vehicles are moving or movable: points the caller labels as vehicle (boolean mask or floating-point
+    live ``p_dyn`` probabilities > ``p_dyn_thresh``), and every point within ``veh_margin_m`` of one,
+    are never stored, so a moved car leaves no ghost.
     """
 
     def __init__(self, voxel_m: float = MEMORY_VOXEL_M, max_age_s: float = MEMORY_MAX_AGE_S,
@@ -848,6 +882,7 @@ class WorldMemory:
         self._rgb = np.empty((0, 3), np.uint8)
         self._foot = np.empty(0, np.float32)
         self._t = np.empty(0, np.float64)
+        self._vel = np.empty((0, 3), np.float32)
 
     def __len__(self) -> int:
         return int(self._keys.shape[0])
@@ -870,7 +905,34 @@ class WorldMemory:
                 return val
         return float(t_s)
 
-    def add(self, world_pts, rgb, foot, t_s: float, vehicle=None, *, sim_t: float | None = None) -> int:
+    @staticmethod
+    def _vehicle_mask(vehicle, n: int, p_dyn_thresh: float = 0.5) -> np.ndarray:
+        if isinstance(p_dyn_thresh, bool):
+            raise ValueError("p_dyn_thresh must be a finite float in (0, 1), got bool")
+        thr = float(p_dyn_thresh)
+        if not math.isfinite(thr) or not (0.0 < thr < 1.0):
+            raise ValueError(f"p_dyn_thresh must be in (0, 1), got {p_dyn_thresh!r}")
+        if vehicle is None:
+            return np.zeros(n, bool)
+        arr = np.asarray(vehicle).reshape(-1)
+        if arr.shape[0] != n:
+            raise ValueError(f"vehicle mask length {arr.shape[0]} disagrees with points length {n}")
+        if np.issubdtype(arr.dtype, np.floating):
+            return np.isfinite(arr) & (arr > thr)
+        return arr.astype(bool)
+
+    def add(
+        self,
+        world_pts,
+        rgb,
+        foot,
+        t_s: float,
+        vehicle=None,
+        *,
+        sim_t: float | None = None,
+        p_dyn_thresh: float = 0.5,
+        vel_3d=None,
+    ) -> int:
         """Store points seen at time ``t_s`` (preferring ``sim_t`` when finite); returns how many were kept."""
         clock_t = self._clock_t(t_s, sim_t)
         p = np.asarray(world_pts, np.float64).reshape(-1, 3)
@@ -878,7 +940,14 @@ class WorldMemory:
         f = np.asarray(foot, np.float64).reshape(-1)
         if not (p.shape[0] == c.shape[0] == f.shape[0]):
             raise ValueError("points / colours / footprints disagree")
-        veh = np.zeros(p.shape[0], bool) if vehicle is None else np.asarray(vehicle, bool).reshape(-1)
+        if vel_3d is None:
+            v = np.zeros((p.shape[0], 3), np.float32)
+        else:
+            v_raw = np.asarray(vel_3d, np.float64).reshape(-1, 3)
+            if v_raw.shape != p.shape:
+                raise ValueError(f"vel_3d shape {v_raw.shape} disagrees with points shape {p.shape}")
+            v = np.where(np.all(np.isfinite(v_raw), axis=1, keepdims=True), v_raw, 0.0).astype(np.float32)
+        veh = self._vehicle_mask(vehicle, p.shape[0], p_dyn_thresh=p_dyn_thresh)
         good = np.all(np.isfinite(p), axis=1)
         pp = np.where(good[:, None], p, 0.0)
         q, ok = self._cells(pp, self.voxel_m)
@@ -904,7 +973,7 @@ class WorldMemory:
         _, first = np.unique(rev, return_index=True)
         sel = (keys.shape[0] - 1 - first)
         new_keys = keys[sel]
-        pw, cw, fw = p[good][sel], c[good][sel], f[good][sel]
+        pw, cw, fw, vw = p[good][sel], c[good][sel], f[good][sel], v[good][sel]
         all_keys = np.concatenate([self._keys, new_keys])
         order_rev = all_keys[::-1]
         _, first = np.unique(order_rev, return_index=True)
@@ -914,6 +983,7 @@ class WorldMemory:
         self._rgb = np.concatenate([self._rgb, cw])[pick]
         self._foot = np.concatenate([self._foot, fw.astype(np.float32)])[pick]
         self._t = np.concatenate([self._t, np.full(new_keys.shape[0], clock_t)])[pick]
+        self._vel = np.concatenate([self._vel, vw])[pick]
         self.prune(clock_t)
         return n_keep
 
@@ -926,19 +996,32 @@ class WorldMemory:
                 newest = idx[np.argpartition(-self._t[idx], self.max_voxels - 1)[: self.max_voxels]]
                 keep = np.zeros_like(keep)
                 keep[newest] = True
-            self._keys, self._pos, self._rgb, self._foot, self._t = (
-                self._keys[keep], self._pos[keep], self._rgb[keep], self._foot[keep], self._t[keep])
+            self._keys, self._pos, self._rgb, self._foot, self._t, self._vel = (
+                self._keys[keep], self._pos[keep], self._rgb[keep],
+                self._foot[keep], self._t[keep], self._vel[keep])
 
-    def points(self, t_now: float | None = None, *, sim_t: float | None = None):
+    def points(
+        self,
+        t_now: float | None = None,
+        *,
+        sim_t: float | None = None,
+        motion_compensate: bool = False,
+        max_comp_dt_s: float = 0.5,
+    ):
         """``(world positions (N, 3) float64, rgb uint8, footprint m, time seen s)``.
 
         With ``t_now`` (or ``sim_t``) only entries no older than ``max_age_s`` at that time are returned.
+        When ``motion_compensate=True`` (default False) and a clock is provided, stored surfels are
+        shifted by ``vel_3d * clamp(clock_t - t_seen, 0, max_comp_dt_s)``.
         """
         if t_now is None and sim_t is None:
             return self._pos.astype(np.float64), self._rgb, self._foot, self._t
         clock_t = self._clock_t(0.0 if t_now is None else t_now, sim_t)
         k = (clock_t - self._t) <= self.max_age_s
-        return self._pos[k].astype(np.float64), self._rgb[k], self._foot[k], self._t[k]
+        pos = self._pos[k].astype(np.float64)
+        if motion_compensate and pos.shape[0] > 0:
+            pos = compensate_surfel_motion(pos, self._vel[k], clock_t - self._t[k], max_dt_s=max_comp_dt_s)
+        return pos, self._rgb[k], self._foot[k], self._t[k]
 
 
     def carve_dynamic(
@@ -1000,8 +1083,9 @@ class WorldMemory:
                 keep[idx[carved]] = False
         dropped = int((~keep).sum())
         if dropped > 0:
-            self._keys, self._pos, self._rgb, self._foot, self._t = (
-                self._keys[keep], self._pos[keep], self._rgb[keep], self._foot[keep], self._t[keep]
+            self._keys, self._pos, self._rgb, self._foot, self._t, self._vel = (
+                self._keys[keep], self._pos[keep], self._rgb[keep],
+                self._foot[keep], self._t[keep], self._vel[keep]
             )
         return dropped
 

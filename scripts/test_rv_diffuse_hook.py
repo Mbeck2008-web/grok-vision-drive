@@ -1333,6 +1333,8 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
         trigger_names = {
             "typing.get_type_hints", "typing_extensions.get_type_hints", "inspect.get_annotations",
             "typing.ForwardRef", "typing_extensions.ForwardRef", "typing._eval_type", "typing_extensions._eval_type",
+            "functools.singledispatch", "functools.singledispatchmethod",
+            "attrs.resolve_types", "attr.resolve_types", "pkgutil.resolve_name",
         }
         annotation_dunders = {"__annotations__", "__annotate__"}
 
@@ -1353,6 +1355,11 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                 star_triggers.update(t.split(".", 1)[1] for t in trigger_names
                                      if t.split(".", 1)[0] == n.module and not t.endswith("._eval_type"))
 
+        star_inspect = set()
+        for n in nodes:
+            if isinstance(n, ast.ImportFrom) and not n.level and n.module == "inspect" and any(a.name == "*" for a in n.names):
+                star_inspect.update(("signature", "Signature"))
+
         for n in nodes:
             trigger = False
             if isinstance(n, ast.Import):
@@ -1365,10 +1372,8 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             elif isinstance(n, ast.Attribute):
                 if n.attr in annotation_dunders:
                     trigger = True
-                elif n.attr in ("_evaluate", "evaluate"):
-                    receiver = n.value.func if isinstance(n.value, ast.Call) else n.value
-                    trigger = any(v.endswith(("typing.ForwardRef", "typing_extensions.ForwardRef"))
-                                  for v in symbols(receiver))
+                elif n.attr in ("_evaluate", "__forward_code__", "__forward_arg__"):
+                    trigger = True
                 if not trigger:
                     trigger = is_annotation_trigger(symbols(n))
             elif isinstance(n, ast.Name):
@@ -1381,6 +1386,20 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             elif isinstance(n, ast.Call):
                 trigger = is_annotation_trigger(symbols(n))
                 fs = canonical(n.func)
+                for k in n.keywords:
+                    if k.arg == "eval_str" and not (isinstance(k.value, ast.Constant) and k.value.value is False):
+                        trigger = True
+                    elif k.arg is None:
+                        if any(("." + f).endswith((".inspect.signature", ".inspect.Signature.from_callable")) for f in fs):
+                            trigger = True
+                        if isinstance(n.func, (ast.Name, ast.Attribute)):
+                            root = n.func
+                            while isinstance(root, ast.Attribute):
+                                root = root.value
+                            if isinstance(root, ast.Name) and root.id in star_inspect and ast.unparse(n.func) in (
+                                "signature", "Signature.from_callable"
+                            ):
+                                trigger = True
                 reflected = []
                 if fs & {"getattr", "hasattr"}:
                     reflected = n.args[1:2]
@@ -1737,6 +1756,18 @@ def _h7_containment(source: bytes, candidate: bytes) -> float:
 
 
 def h7_safety():
+    """Check that guarded files and their helpers cannot load the RV diffusion hook.
+
+    Threat model: H7 is a static tripwire for direct and lightly obfuscated loads, not a
+    sandbox. Deliberate reflective evasion is a documented scope limit, the same as for
+    python/other.py. This includes operator.attrgetter/itemgetter, modules aliased through
+    containers or function parameters, dynamic dict keys or sys.modules lookups, getattr
+    through a container, computed-name annotation reads, and callbacks from unguarded
+    modules. It also includes ForwardRef objects taken out of a union or another container
+    and evaluated with the public .evaluate() method or typing_extensions.evaluate_forward_ref,
+    as in Breaker's evaluate_forward_ref_extracted repro. Generic .evaluate() is not banned.
+    Breaker's forwardref_extracted_union repro is still blocked because it uses ._evaluate.
+    """
     def read_blob_quiet(commit, path):
         cp = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
         return cp.stdout if cp.returncode == 0 else None
@@ -4877,6 +4908,36 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ("R4.6 unbound camera get_annotations control", {
             "python/run_vision.py": "import inspect\nimport typing\ndef capture(camera):\n    return camera.get_annotations(), typing.Optional[int], getattr(camera, 'name', None)\n",
         }, "allowed"),
+    ])
+    # R4.7: standard-library entry points that evaluate annotations internally.
+    cases.extend([
+        ('R4.7 singledispatch_register', {'python/run_vision.py': 'import functools\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\n@functools.singledispatch\ndef g(x): pass\n@g.register\ndef _(x: T): pass\n'}, 'blocked'),
+        ('R4.7 singledispatchmethod', {'python/run_vision.py': 'import functools\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nclass K:\n    @functools.singledispatchmethod\n    def g(self, x): pass\n    @g.register\n    def _(self, x: T): pass\n'}, 'blocked'),
+        ('R4.7 signature_eval_str', {'python/run_vision.py': 'import inspect\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: T): pass\ninspect.signature(f, eval_str=True)\n'}, 'blocked'),
+        ('R4.7 singledispatch from import', {'python/run_vision.py': 'from functools import singledispatch as sd\n'}, 'blocked'),
+        ('R4.7 singledispatch module alias', {'python/run_vision.py': 'import functools as ft\nuse = ft.singledispatchmethod\n'}, 'blocked'),
+        ('R4.7 singledispatch assigned alias', {'python/run_vision.py': 'import functools\nft = functools\nft.singledispatch(f)\n'}, 'blocked'),
+        ('R4.7 signature from_callable', {'python/run_vision.py': 'import inspect\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: T): pass\ninspect.Signature.from_callable(f, eval_str=True)\n'}, 'blocked'),
+        ('R4.7 signature dynamic eval_str', {'python/run_vision.py': 'import inspect\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: T): pass\ninspect.signature(f, eval_str=flag)\n'}, 'blocked'),
+        ('R4.7 signature kwargs', {'python/run_vision.py': 'import inspect\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: T): pass\ninspect.signature(f, **options)\n'}, 'blocked'),
+        ('R4.7 signature from_callable kwargs', {'python/run_vision.py': 'from inspect import Signature as S\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: T): pass\nS.from_callable(f, **{\'eval_str\': True})\n'}, 'blocked'),
+        ('R4.7 arbitrary call eval_str', {'python/run_vision.py': 'other(f, eval_str=True)\n'}, 'blocked'),
+        ('R4.7 eval_str False control', {'python/run_vision.py': 'import inspect\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: T): pass\ninspect.signature(f, eval_str=False)\ninspect.Signature.from_callable(f, eval_str=False)\n'}, 'allowed'),
+    ])
+    cases.extend([
+        ('R4.7 Breaker singledispatch', {'python/run_vision.py': 'import functools\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\ng = functools.singledispatch(lambda x: None)\ng.register(f)\n'}, 'blocked'),
+        ('R4.7 Breaker sig_replaced', {'python/run_vision.py': 'import inspect\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: int): pass\nk = \'__ann\'\nk += \'otations__\'\nsetattr(f, k, {\'x\': T})\ninspect.signature(f, eval_str=True)\n'}, 'blocked'),
+        ('R4.7 Breaker sig_from_callable_replaced', {'python/run_vision.py': 'import inspect\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: int): pass\nk = \'__ann\'\nk += \'otations__\'\nsetattr(f, k, {\'x\': T})\ninspect.Signature.from_callable(f, eval_str=True)\n'}, 'blocked'),
+        ('R4.7 Breaker attrs_resolve', {'python/run_vision.py': 'from __future__ import annotations\nimport attrs\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\n@attrs.define\nclass C:\n    x: T\nattrs.resolve_types(C, {\'T\': T})\n'}, 'blocked'),
+        ('R4.7 Breaker forwardref_extracted_union', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nr = typing.get_args(typing.Union[T, int])[0]\nr._evaluate({}, {}, recursive_guard=set())\n'}, 'blocked'),
+        ('R4.7 Breaker pkgutil_resolve', {'python/run_vision.py': 'import pkgutil\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\npkgutil.resolve_name(\'typing:get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.7 attr resolve_types', {'python/run_vision.py': 'from __future__ import annotations\nimport attr\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\n@attr.s\nclass C:\n    x: T\nattr.resolve_types(C, {\'T\': T})\n'}, 'blocked'),
+        ('R4.7 attrs resolve_types from import', {'python/run_vision.py': 'from attrs import resolve_types as rt\nrt(C, {})\n'}, 'blocked'),
+        ('R4.7 forward code', {'python/run_vision.py': 'def read(r):\n    return r.__forward_code__\n'}, 'blocked'),
+        ('R4.7 forward arg', {'python/run_vision.py': 'def read(r):\n    return r.__forward_arg__\n'}, 'blocked'),
+        ('R4.7 pkgutil resolve_name from import', {'python/run_vision.py': "from pkgutil import resolve_name as rn\nrn('typing:get_type_hints')\n"}, 'blocked'),
+        ('R4.7 evaluate control', {'python/run_vision.py': 'def run(ev):\n    return ev.evaluate()\n'}, 'allowed'),
+        ('R4.7 camera control', {'python/run_vision.py': 'def run(camera):\n    return camera.get_annotations()\n'}, 'allowed'),
     ])
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:

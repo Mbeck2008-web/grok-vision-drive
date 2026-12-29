@@ -287,10 +287,14 @@ def test_requires_plan_head_and_sim_rewind_filtering() -> None:
     else:
         raise AssertionError("expected ValueError when SceneNet.plan_head is False")
 
-    # needs_sim_rewind=True excluded by default, included when include_sim_rewind=True
+    # needs_sim_rewind=True included by default (Breakthrough P5), excluded when include_sim_rewind=False
     net = SceneNet(plan_head=True)
     rewind_only = [_make_synthetic_record(kind="mistake", seed=2, needs_sim_rewind=True)]
-    res_skip = train_dpo(net, rewind_only, config=DPOTrainerConfig(enabled=True, epochs=1, plan_head_only=True))
+    res_skip = train_dpo(
+        net,
+        rewind_only,
+        config=DPOTrainerConfig(enabled=True, epochs=1, include_sim_rewind=False, plan_head_only=True),
+    )
     assert res_skip.steps_run == 0
     assert res_skip.records_skipped_rewind == 1
     assert res_skip.records_used == 0
@@ -298,7 +302,7 @@ def test_requires_plan_head_and_sim_rewind_filtering() -> None:
     res_inc = train_dpo(
         net,
         rewind_only,
-        config=DPOTrainerConfig(enabled=True, epochs=1, include_sim_rewind=True, plan_head_only=True),
+        config=DPOTrainerConfig(enabled=True, epochs=1, plan_head_only=True),
     )
     assert res_inc.steps_run == 1
     assert res_inc.records_skipped_rewind == 0
@@ -654,8 +658,8 @@ def test_short_traj_mask_eval_weighting_rss_fallback_and_deterministic_canvas() 
         dpo_mod._resource = orig_res
 
     # Nit #8: deterministic fallback canvas via zlib.crc32 (matches across calls)
-    c1 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16)
-    c2 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16)
+    c1 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16, allow_synthetic_strips=True)
+    c2 = dpo_mod._strip_tensor_from_record({"segment_id": "seg_det_42"}, 8, 16, allow_synthetic_strips=True)
     assert np.array_equal(c1, c2)
 
     # Minor #6: _eval_dataset does not dilute dpo_loss with clean-only batches
@@ -676,7 +680,12 @@ def test_short_traj_mask_eval_weighting_rss_fallback_and_deterministic_canvas() 
         pair_recs, plan_steps=PLAN_STEPS, canvas_h=192, canvas_w=2272, include_sim_rewind=False
     )
     items_mixed, _ = dpo_mod._normalize_records(
-        pair_recs + clean_recs, plan_steps=PLAN_STEPS, canvas_h=192, canvas_w=2272, include_sim_rewind=False
+        pair_recs + clean_recs,
+        plan_steps=PLAN_STEPS,
+        canvas_h=192,
+        canvas_w=2272,
+        include_sim_rewind=False,
+        allow_synthetic_strips=True,
     )
     m_pairs = dpo_mod._eval_dataset(net, None, items_pairs, cfg, torch.device("cpu"))
     m_mixed = dpo_mod._eval_dataset(net, None, items_mixed, cfg, torch.device("cpu"))

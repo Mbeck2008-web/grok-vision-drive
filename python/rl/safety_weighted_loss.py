@@ -899,6 +899,63 @@ class SafetyWeightedDPOLoss(nn.Module):
         )
 
 
+def temporal_action_jerk_loss(
+    actions: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    *,
+    velocity_weight: float = 0.08,
+    jerk_weight: float = 0.06,
+) -> torch.Tensor:
+    """Inter-step temporal action-smoothness and steering-jerk regularizer.
+
+    Penalizes consecutive active GRU control outputs across time:
+      du_t = a_t - a_{t-1}
+      d2u_t = du_t - du_{t-1}
+      L_jerk = velocity_weight * mean(du_t^2) + jerk_weight * mean(d2u_t^2)
+
+    Accepts actions of shape (B, T, D) or (T, D). Non-finite values are masked
+    out safely so gradients stay finite.
+    """
+    _check_finite_float("velocity_weight", velocity_weight, min_value=0.0)
+    _check_finite_float("jerk_weight", jerk_weight, min_value=0.0)
+    if actions.ndim == 2:
+        act = actions.unsqueeze(0)
+        m_in = None if mask is None else mask.unsqueeze(0)
+    elif actions.ndim == 3:
+        act = actions
+        m_in = mask
+    else:
+        raise ValueError(f"actions must have shape (B, T, D) or (T, D), got {tuple(actions.shape)}")
+
+    bsz, steps, _dim = act.shape
+    zero = _zero_like_scalar(act)
+    if steps < 2:
+        return zero
+
+    finite_step = torch.isfinite(act).all(dim=-1)
+    if m_in is not None:
+        m_t = m_in.to(device=act.device, dtype=act.dtype).reshape(bsz, steps)
+        step_valid = finite_step & torch.isfinite(m_t) & (m_t > 0.5)
+    else:
+        step_valid = finite_step
+
+    act_safe = torch.where(torch.isfinite(act), act, torch.zeros_like(act))
+    du = act_safe[:, 1:, :] - act_safe[:, :-1, :]
+    du_valid = (step_valid[:, 1:] & step_valid[:, :-1]).to(dtype=act.dtype)
+    du_sq = du.pow(2).mean(dim=-1)
+    vel_loss = _masked_mean(du_sq, du_valid, act)
+
+    if steps >= 3:
+        d2u = du[:, 1:, :] - du[:, :-1, :]
+        d2u_valid = (step_valid[:, 2:] & step_valid[:, 1:-1] & step_valid[:, :-2]).to(dtype=act.dtype)
+        d2u_sq = d2u.pow(2).mean(dim=-1)
+        acc_loss = _masked_mean(d2u_sq, d2u_valid, act)
+    else:
+        acc_loss = zero
+
+    return float(velocity_weight) * vel_loss + float(jerk_weight) * acc_loss
+
+
 __all__ = [
     "SafetyWeightedLossConfig",
     "SafetyWeightedLossOutput",
@@ -907,4 +964,5 @@ __all__ = [
     "lead_car_safety_loss",
     "comfort_jerk_loss",
     "dpo_preference_loss",
+    "temporal_action_jerk_loss",
 ]

@@ -14,7 +14,7 @@ Checks (python/train/depth_hires.py, opt-in ``--aux-depth --heads ...,depth_hire
   check_prediction_at_copies_keep_far per-row scene_loss through BOTH _prediction_at copies (train_scene, scene_net) is depth + far
   check_train_directory_trains_hires  train_directory on a main_depth fixture: 48x64 labels, far head wired, ckpt carries the head
   check_fpn_laterals_and_smooth      every FPN lateral (lat[0..2] on c2/c3/c4) and the 3x3 smooth conv change the 48x64 output / get a nonzero grad
-  check_depth_floor_on_negative_logits  aux_depth >= 0.1 (MIN_DEPTH_M) even for large negative logits
+  check_depth_floor_on_negative_logits  aux_depth within [0.1, 245] m at logits -80 / +80 and equals the bounded ground residual
   check_fpn_norm_relu_bilinear        GroupNorm(num_groups=4) + post-smooth ReLU + bilinear upsample at scale 1 and 0.5: types/order, every interpolate is bilinear with align_corners False/None, 2x not 2x2-constant, non-neg pre-head
 Torch checks skip visibly without torch.
 """
@@ -55,6 +55,18 @@ def _scene_depth_cm() -> np.ndarray:
     cm[H // 2 :, : W // 2] = 4000
     cm[H - 16 :, W - 32 :] = 0
     return cm
+
+
+def _nonzero_out(torch, head, seed: int = 7) -> None:
+    """P18 PR1 zero-inits ``out`` (untrained depth == ground prior, independent of the stem).
+
+    Checks that the stem maps / FPN layers / GroupNorm drive the output give ``out``
+    seeded nonzero weights first, as a trained head has.
+    """
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        head.out.weight.copy_(torch.randn(head.out.weight.shape, generator=g) * 0.5)
+        head.out.bias.copy_(torch.randn(head.out.bias.shape, generator=g) * 0.5)
 
 
 def check_hires_targets_far_and_masks() -> None:
@@ -445,6 +457,7 @@ def check_prediction_at_copies_keep_far() -> None:
     from python.train.scene_net import scene_loss
 
     net = _net(torch, True, 0.5).train()
+    _nonzero_out(torch, net.depth_hires_head)  # zero-init out would give both rows the same far logit
     img = _scene_image(torch, net)
     img[1] = img[1].flip(-1)  # the two batch rows see different pictures
     pred, _ = _run(net, img)
@@ -575,6 +588,7 @@ def check_fpn_laterals_and_smooth() -> None:
 
     net = _net(torch, True, 1.0).train()
     head = net.depth_hires_head
+    _nonzero_out(torch, head)  # zero-init out would make the output independent of every lateral
     img = _image(torch, net)
     with torch.no_grad():
         pyr = [m.detach().clone() for m in stem_pyramid(net.stem, img[:, :, :, net.sectors[0].x0 : net.sectors[0].x1])]
@@ -612,25 +626,46 @@ def check_fpn_laterals_and_smooth() -> None:
 
 
 def check_depth_floor_on_negative_logits() -> None:
-    """Metres stay at least MIN_DEPTH_M (0.1) when the depth logit is a large negative (softplus ~ 0)."""
+    """Metres stay within [MIN_DEPTH_M, MAX_DEPTH_M] for extreme depth logits.
+
+    P18 PR1: ``depth = exp(clamp(log(d_ground) + 2.5 * tanh(delta), log(0.1), log(245)))``.
+    A large negative logit (-80) drives the residual to its lower bound, so every cell is
+    ``max(0.1, d_ground * exp(-2.5))``; a large positive logit (+80) gives
+    ``min(245, d_ground * exp(+2.5))``. Both must match the closed form, stay inside the
+    bounds. (The prior is >= 1.5 m, so the 0.1 m clamp itself is only reachable
+    for a smaller prior; the closed form pins the bound.)
+    """
     torch = _torch()
     if torch is None:
         skip_check("check_depth_floor_on_negative_logits", "torch not installed")
         return
-    from python.train.depth_hires import MIN_DEPTH_M
+    import math
+
+    from python.train.depth_hires import MAX_DEPTH_M, MIN_DEPTH_M
 
     assert MIN_DEPTH_M == 0.1
     net = _net(torch, True, 1.0).eval()
-    with torch.no_grad():
-        net.depth_hires_head.out.weight.zero_()
-        net.depth_hires_head.out.bias.zero_()
-        net.depth_hires_head.out.bias[0] = -80.0
-        pred, _ = _run(net, _image(torch, net))
-    lo, hi = float(pred.aux_depth.min()), float(pred.aux_depth.max())
-    assert lo >= MIN_DEPTH_M - 1e-6, lo
-    assert hi <= MIN_DEPTH_M + 1e-5, hi
-    print(f"depth floor: aux_depth in [{lo:.6f}, {hi:.6f}] at logit -80 (>= {MIN_DEPTH_M}) OK")
-
+    head = net.depth_hires_head
+    dg = torch.exp(head.log_dg_full)[0, 0]
+    results = {}
+    for logit in (-80.0, 80.0):
+        with torch.no_grad():
+            head.out.weight.zero_()
+            head.out.bias.zero_()
+            head.out.bias[0] = logit
+            pred, _ = _run(net, _image(torch, net))
+        d = pred.aux_depth.detach()
+        lo, hi = float(d.min()), float(d.max())
+        assert lo >= MIN_DEPTH_M - 1e-6, (logit, lo)
+        assert hi <= MAX_DEPTH_M + 1e-3, (logit, hi)
+        bound = -2.5 if logit < 0 else 2.5
+        want = (dg * math.exp(bound)).clamp(MIN_DEPTH_M, MAX_DEPTH_M)
+        err = float((d[:, 0] - want[None]).abs().max())
+        assert err < 1e-4, f"logit {logit}: depth differs from the bounded ground residual by {err}"
+        results[logit] = (lo, hi)
+    lo, hi = results[-80.0]
+    print(f"depth floor: aux_depth in [{lo:.6f}, {hi:.6f}] at logit -80 (>= {MIN_DEPTH_M}); "
+          f"logit +80 in [{results[80.0][0]:.3f}, {results[80.0][1]:.3f}] (<= {MAX_DEPTH_M}); closed form matches OK")
 
 
 def check_fpn_norm_relu_bilinear() -> None:
@@ -692,6 +727,7 @@ def check_fpn_norm_relu_bilinear() -> None:
     for scale in (1.0, 0.5):
         net_s = _net(torch, True, scale).train()
         head_s = net_s.depth_hires_head
+        _nonzero_out(torch, head_s)  # zero-init out would leave GroupNorm with a zero gradient
         assert int(head_s.norm.num_groups) == 4, head_s.norm.num_groups
         img = _image(torch, net_s)
         with torch.no_grad():

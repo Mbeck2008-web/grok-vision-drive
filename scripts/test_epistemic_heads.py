@@ -442,8 +442,181 @@ def check_small_contract_details() -> None:
     hh = eh.fit_head(xx, yy)
     assert hh.scale[5] == 1.0, hh.scale[5]
     xx[:, 6] = 1.0
+    # std just above 1e-6 is NOT treated as constant
+    xx[:, 7] = 1.0 + np.random.default_rng(2).normal(scale=1.5e-6, size=60)
+    assert 1e-6 < xx[:, 7].std() < 2e-6, xx[:, 7].std()
+    hh = eh.fit_head(xx, yy)
+    assert abs(hh.scale[7] - xx[:, 7].std()) < 1e-18, hh.scale[7]
+    # pava accepts plain lists
+    assert np.allclose(eh.pava([3.0, 1.0, 2.0], [1.0, 1.0, 1.0]), [2.0, 2.0, 2.0])
     hh = eh.fit_head(xx, yy)
     assert hh.scale[6] == 1.0
+
+
+def check_contract_pins_and_metrics() -> None:
+    """Pin documented constants, invalid-input output lengths, and metric values."""
+    assert eh.FEATURE_NAMES == (
+        "lane_conf", "path_conf", "path_drivable", "n_lane_polys_div4",
+        "lane_curv_x20_clipped", "max_det_conf", "n_veh_dets_div5", "ego_speed_div20",
+        "ego_yaw_rate_x3_clipped", "luma_mean", "bright_frac", "luma_std")
+    assert eh.LABEL_KIND == "ego_path_consistency"
+    assert eh.CONSISTENCY_TOL_M == 1.0 and eh.LOOKAHEAD_M == 10.0
+    h, x, y = _head()
+    # invalid shapes: one output row per input row
+    assert len(h.predict(None)) == 0
+    assert len(h.predict("abc")) == 1
+    assert len(h.predict([[0.0] * (F + 1)] * 3)) == 3
+    assert len(h.predict(np.zeros((4, F + 2)))) == 4
+    assert len(h.predict([["a"] * F, ["b"] * F])) == 2
+    assert len(h.predict(np.zeros((2, 3, F)))) == 2
+    bad_obj = np.empty(3, dtype=object)
+    for i in range(3):
+        bad_obj[i] = [0.0] * F
+    assert len(h.predict(bad_obj)) == 3
+    assert len(h.predict([])) == 0, len(h.predict([]))
+    # flat lists / 1-D arrays of scalars are one bad row
+    assert len(h.predict([1.0, 2.0, 3.0])) == 1
+    assert len(h.predict(["a", "b"])) == 1
+    assert len(h.predict(np.array(["a", "b"], dtype=object))) == 1
+    assert len(h.predict(np.zeros(3))) == 1
+    assert len(h.predict(np.zeros((0, F + 1)))) == 0
+    # default ECE bin count is 10 (seeded sample; 11 bins gives 0.2447)
+    pe = [0.40455184, 0.19851304, 0.09075305, 0.58033239, 0.29869613,
+          0.67199488, 0.19951544, 0.94211311, 0.36511017, 0.10549528,
+          0.62910815, 0.92715455, 0.44037715, 0.95459049, 0.49989581,
+          0.42522862, 0.62021345, 0.99509651, 0.94894367, 0.46004514,
+          0.75772885, 0.4974227, 0.52931216, 0.7857857, 0.41465585,
+          0.73448357, 0.71114288, 0.93205969, 0.11493263, 0.72901512]
+    ye = [0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 1., 0., 1., 1., 0., 1.,
+          1., 1., 0., 1., 1., 0., 1., 0., 1., 0., 1., 0., 1.]
+    assert abs(eh.binary_ece(pe, ye) - 0.17556346466666667) < 1e-12, eh.binary_ece(pe, ye)
+    # corrupt saved heads: iso values outside [0, 1] on either side rejected
+    d0 = h.to_dict()
+    for bad in (1.5, -0.5):
+        dd = json.loads(json.dumps(d0))
+        dd["iso_y"] = list(dd["iso_y"])
+        dd["iso_y"][-1] = float(bad).hex()
+        dd["iso_y"] = sorted(dd["iso_y"], key=float.fromhex)
+        try:
+            eh.EpistemicFusedHead.from_dict(dd)
+        except eh.EpistemicInputError:
+            pass
+        else:
+            raise AssertionError("iso value %r accepted" % bad)
+    # column-vector inputs are flattened like 1-D inputs
+    col_p = np.array([[0.1], [0.9], [0.5]])
+    col_y = np.array([[0.0], [1.0], [1.0]])
+    a = eh.fit_isotonic(col_p, col_y)
+    b = eh.fit_isotonic(col_p.ravel(), col_y.ravel())
+    assert np.array_equal(a.x, b.x) and np.array_equal(a.y, b.y)
+    assert eh.brier(col_p, col_y) == eh.brier(col_p.ravel(), col_y.ravel())
+    assert eh.binary_ece(col_p, col_y) == eh.binary_ece(col_p.ravel(), col_y.ravel())
+    zc = np.random.default_rng(3).normal(size=(20, F))
+    yc = (zc[:, 0] > 0).astype(float)
+    w_a, b_a = eh.fit_logistic(zc, yc.reshape(-1, 1))
+    w_b, b_b = eh.fit_logistic(zc, yc)
+    assert np.allclose(w_a, w_b) and abs(b_a - b_b) < 1e-12
+    # single-sample isotonic map is constant at that label
+    one = eh.fit_isotonic([0.3], [1.0])
+    assert len(one.x) == 1 and np.allclose(one([0.0, 0.3, 1.0]), [1.0, 1.0, 1.0]), (one.x, one.y)
+    one0 = eh.fit_isotonic([0.7], [0.0])
+    assert np.allclose(one0([0.2, 0.9]), [0.0, 0.0])
+    # a single 1-D feature row is a valid fit set
+    h1d = eh.fit_head([0.1] * F, [1.0])
+    assert h1d.n_fit == 1
+    h1d = eh.fit_head(np.zeros(F), [0.0])
+    assert h1d.n_fit == 1
+    # 1-D fit input must have exactly N_FEATURES entries
+    for bad_x in (np.zeros(F - 1), np.zeros(F + 1), np.zeros(0)):
+        try:
+            eh.fit_head(bad_x, [1.0])
+        except eh.EpistemicInputError:
+            pass
+        else:
+            raise AssertionError("1-D fit input accepted")
+    # column input (F, 1) is not a valid (n, F) matrix unless n == F
+    try:
+        eh.fit_head(np.zeros((F, 1)), [1.0] * F)
+    except eh.EpistemicInputError:
+        pass
+    else:
+        raise AssertionError("column fit input accepted")
+    # metrics with known values
+    assert abs(eh.binary_ece([0.05, 0.15, 0.95, 0.85], [0, 1, 1, 1]) - 0.275) < 1e-12, eh.binary_ece([0.05, 0.15, 0.95, 0.85], [0, 1, 1, 1])
+    assert abs(eh.binary_ece([1.0, 0.0], [1, 0])) < 1e-12
+    assert abs(eh.binary_ece([0.0, 1.0], [1, 0]) - 1.0) < 1e-12
+    assert abs(eh.binary_ece([0.3, 0.3, 0.3], [1, 0, 0]) - abs(0.3 - 1.0 / 3.0)) < 1e-12
+    assert math.isnan(eh.binary_ece([], []))
+    assert abs(eh.brier([0.5, 0.5], [1, 0]) - 0.25) < 1e-12
+    assert abs(eh.auroc([1, 0, 1, 0], [0.5, 0.5, 0.7, 0.1]) - 0.875) < 1e-12
+    assert eh.auroc([1, 1, 0], [0.2, 0.3, 0.1]) == 1.0
+    lo, hi = eh.wilson_ci(1, 2)
+    assert abs(lo - 0.0945312) < 1e-6 and abs(hi - 0.9054688) < 1e-6, (lo, hi)
+    lo, hi = eh.wilson_ci(np.int64(3), np.int64(10))
+    assert 0.0 < lo < 0.3 < hi < 0.7
+    # empty isotonic map is identity
+    iso = eh.fit_isotonic([], [])
+    assert len(iso.x) == 0 and np.allclose(iso([0.2, 0.8]), [0.2, 0.8])
+    # list inputs to fit helpers
+    z = np.random.default_rng(3).normal(size=(20, F))
+    yy = (z[:, 0] > 0).astype(float)
+    w1, b1 = eh.fit_logistic(z, yy)
+    w2, b2 = eh.fit_logistic(z.tolist(), yy.tolist())
+    assert np.allclose(w1, w2) and abs(b1 - b2) < 1e-12
+    assert np.allclose(eh.laplace_precision(z, w1, b1), eh.laplace_precision(z.tolist(), w1, b1))
+    # FP32 reporting: calibrated output is a function of the reported FP32 raw value
+    rows = [[0.0] * F, [0.0] * F, [0.0] * F]
+    rows[2][10] = 1.1920928955078125e-07
+    hh = eh.fit_head(np.array(rows), np.array([0.0, 1.0, 0.0]))
+    oo = hh.predict(np.array(rows))
+    for i in range(3):
+        for j in range(3):
+            if oo.p_raw[i] == oo.p_raw[j]:
+                assert oo.p_consistent[i] == oo.p_consistent[j]
+    # huge finite input: epistemic std saturates finite in FP32
+    for v in (3.4e38, 1e39, 1e100):
+        big = np.zeros((1, F))
+        big[0, [0, 1, 4, 11]] = v
+        with np.errstate(all="ignore"):
+            ob = h.predict(big)
+        assert np.all(np.isfinite(ob.epistemic_std)), (v, ob.epistemic_std)
+        assert ob.epistemic_std[0] > 1e30, (v, ob.epistemic_std)
+    # invalid rows report the fit-time maximum epistemic std, which is > 0
+    assert h.max_epi_std > 1e-3, h.max_epi_std
+    oi = h.predict(np.full((2, F), np.nan))
+    assert np.all(oi.epistemic_std == np.float32(h.max_epi_std)) and np.all(oi.epistemic_std > 0)
+
+
+def check_feature_vector_exact_and_invalid_praw() -> None:
+    base = dict(lane_conf=0.5, path_conf=0.7, path_drivable=True, n_lane_polys=2, lane_curv=0.1,
+                max_det_conf=0.3, n_veh_dets=10, ego_speed=10.0, ego_yaw_rate=0.5,
+                luma_mean=0.4, bright_frac=0.1, luma_std=0.2)
+    v = eh.feature_vector(base)
+    exp = np.array([0.5, 0.7, 1.0, 0.5, 2.0, 0.3, 2.0, 0.5, 1.5, 0.4, 0.1, 0.2], dtype=np.float32)
+    assert np.allclose(v, exp, rtol=0, atol=1e-6), v
+    v0 = eh.feature_vector(dict(base, path_drivable=False))
+    assert v0[2] == 0.0
+    vn = eh.feature_vector(dict(base, lane_curv=-0.1, ego_yaw_rate=-0.5))
+    assert abs(vn[4] + 2.0) < 1e-6 and abs(vn[8] + 1.5) < 1e-6, vn
+    vc = eh.feature_vector(dict(base, lane_curv=-1.0, ego_yaw_rate=-5.0))
+    assert vc[4] == -3.0 and vc[8] == -3.0, vc
+    vp = eh.feature_vector(dict(base, lane_curv=1.0, ego_yaw_rate=5.0))
+    assert vp[4] == 3.0 and vp[8] == 3.0, vp
+    h, x, _ = _head()
+    for weird in ("abc", [[0.0] * (F + 1)] * 2, np.zeros((3, F + 1))):
+        ow = h.predict(weird)
+        assert not ow.valid.any()
+        assert np.all(ow.p_consistent == 0.5) and np.all(ow.p_raw == 0.5), (ow.p_consistent, ow.p_raw)
+        assert np.all(ow.epistemic_std == np.float32(h.max_epi_std))
+    # two-knot isotonic map interpolates
+    iso = eh.fit_isotonic([0.2, 0.8], [0.0, 1.0])
+    assert len(iso.x) == 2
+    assert np.allclose(iso([0.2, 0.5, 0.8]), [0.0, 0.5, 1.0]), iso([0.2, 0.5, 0.8])
+    # weighted PAVA with unequal weights: [1, 0] with weights 3 and 1 -> 0.75
+    assert np.allclose(eh.pava([1.0, 0.0], [3.0, 1.0]), [0.75, 0.75]), eh.pava([1.0, 0.0], [3.0, 1.0])
+    # isotonic tie pooling uses means: score 0.5 twice with labels 1 and 0 -> 0.5
+    t = eh.fit_isotonic([0.5, 0.5, 0.9], [1.0, 0.0, 1.0])
+    assert np.allclose(t.y, [0.5, 1.0]), t.y
 
 # ---- hypothesis properties ----------------------------------------------
 
@@ -581,6 +754,8 @@ def main() -> None:
             check_determinism,
             check_golden_fit_reference,
             check_small_contract_details,
+            check_contract_pins_and_metrics,
+            check_feature_vector_exact_and_invalid_praw,
             check_metrics,
             check_future_ego_reference,
             check_progress_and_detection_audit,

@@ -928,6 +928,96 @@ def test_eval_cli_atomic_output() -> None:
         assert sorted(p.name for p in output.parent.iterdir()) == ["report.json"], "temporary report left behind"
 
 
+def test_loss_rejects_nonfinite_masked_boundaries_and_masks() -> None:
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_loss_rejects_nonfinite_masked_boundaries_and_masks", "torch not installed")
+        return
+    from python.train.lane_drivable import lane_drivable_loss
+
+    def target():
+        boundary_valid = torch.ones((1, 4, 4))
+        boundary_valid[0, 1, 1] = 0.0
+        return {
+            "lane_drivable": torch.zeros((1, 4, 4)),
+            "lane_drivable_valid": torch.ones((1, 4, 4)),
+            "lane_left": torch.zeros((1, 4, 4)),
+            "lane_right": torch.zeros((1, 4, 4)),
+            "lane_boundary_valid": boundary_valid,
+        }
+
+    failures = []
+    for key in ("lane_left", "lane_right", "lane_boundary_valid", "lane_drivable_valid"):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            t = target()
+            t[key][0, 1, 1] = value
+            logits = torch.zeros((1, 3, 4, 4), requires_grad=True)
+            try:
+                out = lane_drivable_loss(logits, t)
+            except ValueError as exc:
+                assert key in str(exc), f"unexpected ValueError for {key}: {exc}"
+                continue
+            out["total"].backward()
+            failures.append(
+                f"{key}={value} at (1, 1): expected ValueError, "
+                f"total={float(out['total'].detach())}, finite grads={bool(torch.isfinite(logits.grad).all())}"
+            )
+    assert not failures, "; ".join(failures)
+
+    logits = torch.zeros((1, 3, 4, 4), requires_grad=True)
+    loss = lane_drivable_loss(logits, target())["total"]
+    loss.backward()
+    assert bool(torch.isfinite(loss)) and bool(torch.isfinite(logits.grad).all())
+
+
+def test_eval_cli_subprocess_rejected_exit_code() -> None:
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as td:
+        chase = Path(td) / "clip_000"
+        chase.mkdir()
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        env["PYTHONIOENCODING"] = "cp1252"
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "eval_lane_drivable.py"), "--clip-dir", str(chase)],
+            cwd=td,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="cp1252",
+            errors="replace",
+            timeout=60,
+        )
+        assert result.returncode == 2, (
+            f"rejected clip subprocess exit {result.returncode}, expected 2; stderr={result.stderr}"
+        )
+        assert json.loads(result.stdout)["rejected_clips"] == ["clip_000"]
+
+
+def test_chase_cam_nested_metadata() -> None:
+    from python.train.lane_drivable import check_chase_cam_clip
+
+    with tempfile.TemporaryDirectory() as td:
+        paths_bad = []
+        cases = (
+            ("nested_dict", {"nested": {"clip_id": "clip_000"}}),
+            ("nested_list", {"nested": [{"source": [{"clip_id": "clip_000"}]}]}),
+            ("top_list", [{"clip_id": "clip_000"}]),
+        )
+        for name, data in cases:
+            root = Path(td) / name
+            _make_clip_dirs(root)
+            _write_json(root / "meta.json", data)
+            paths_bad.extend([root, root / "raw" / "main"])
+        _assert_chase_rejected(paths_bad)
+
+        dash = Path(td) / "nested_dashcam"
+        _make_clip_dirs(dash)
+        _write_json(dash / "meta.json", {"nested": [{"clip_id": "clip015"}]})
+        assert check_chase_cam_clip(dash)["rejected"] is False
+
+
 ALL_TESTS = (
     test_head_architecture_and_budget,
     test_loss_learns_masks_and_kendall,
@@ -951,6 +1041,9 @@ ALL_TESTS = (
     test_loss_rejects_invalid_targets_and_weights,
     test_eval_cli_exit_codes,
     test_eval_cli_atomic_output,
+    test_loss_rejects_nonfinite_masked_boundaries_and_masks,
+    test_eval_cli_subprocess_rejected_exit_code,
+    test_chase_cam_nested_metadata,
 )
 
 

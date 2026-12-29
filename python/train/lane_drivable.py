@@ -169,6 +169,8 @@ def lane_drivable_loss(
 
     if not bool(torch.isfinite(g_driv).all()):
         raise ValueError("lane_drivable target contains non-finite values")
+    if not bool(torch.isfinite(m_driv).all()):
+        raise ValueError("lane_drivable_valid mask contains non-finite values")
 
     zero = pred.sum() * 0.0
     driv_bce = zero
@@ -190,10 +192,9 @@ def lane_drivable_loss(
         for name, t in (("lane_left", g_left), ("lane_right", g_right), ("lane_boundary_valid", m_bnd)):
             if tuple(t.shape) != (b, h, w):
                 raise ValueError(f"lane_drivable {name} shape {tuple(t.shape)} != pred {(b, h, w)}")
-        supervised = m_bnd > 0
-        for name, t in (("lane_left", g_left), ("lane_right", g_right)):
-            if not bool(torch.isfinite(t[supervised]).all()):
-                raise ValueError(f"lane_drivable {name} target contains non-finite values where boundary is valid")
+        for name, t in (("lane_left", g_left), ("lane_right", g_right), ("lane_boundary_valid", m_bnd)):
+            if not bool(torch.isfinite(t).all()):
+                raise ValueError(f"lane_drivable {name} contains non-finite values")
         if bool((m_bnd > 0.5).any()):
             pw = torch.tensor(float(pos_weight), device=pred.device, dtype=pred.dtype)
             l_bce = functional.binary_cross_entropy_with_logits(pred[:, 1], g_left, pos_weight=pw, reduction="none")

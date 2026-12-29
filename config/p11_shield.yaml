@@ -1,0 +1,9 @@
+# Opt-in P11 conformal safety shield configuration (default: off).
+p11_shield:
+  enabled: false
+  unknown_lane_scale: 0.85
+  v_floor_unknown: 4.0
+  v_floor_tier1: 4.0
+  v_floor_tier2: 3.0
+  v_floor_tier3: 2.0
+  zero_lane_eps: 0.000001

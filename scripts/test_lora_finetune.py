@@ -209,7 +209,7 @@ def test_l4_validate_only_no_side_effects():
             lr_fd, lw_fd = os.pipe()
             env = dict(os.environ, GVD_VALIDATE_FD=str(w_fd), GVD_VALIDATE_NONCE="zz", PYTHONDONTWRITEBYTECODE="1")
             cp = subprocess.run([PY, "-c", _AUDIT_CHILD, str(lw_fd), "--gvd-validate-only", *args],
-                                cwd=str(work), env=env, capture_output=True, timeout=300,
+                                cwd=str(ROOT), env=env, capture_output=True, timeout=300,
                                 pass_fds=(w_fd, lw_fd))
             os.close(w_fd)
             os.close(lw_fd)

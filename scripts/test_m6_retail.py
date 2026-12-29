@@ -1877,42 +1877,45 @@ def check_echo_freeze_clock_delays() -> None:
 
         from unittest.mock import patch
         with patch.object(echo_link.EchoGate, 'observe', child._gate):
+            completed_cases: list[int] = []
             for case in range(100):
                 gate = echo_link.EchoGate()
                 session = echo_link.SessionEcho()
                 child._clock = {"t": 0.0}
-            child._seen.clear()
-            child._published = None
-            seq = case * 100
-            t = 0.0
-            path.write_text(json.dumps({"t": t}), encoding="utf-8")
-            child._session(session, ego_fb=echo(seq), now=now[0])
-            count = rng.randint(2, 8)
-            for _ in range(count):
-                seq += 1
-                t += FAKE_ECHO_PERIOD_S
+                child._seen.clear()
+                child._published = None
+                seq = case * 100
+                t = 0.0
                 path.write_text(json.dumps({"t": t}), encoding="utf-8")
-                session_read = child._session(session, ego_fb=echo(seq), now=now[0])
-                gate_read = child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0])
-                assert session_read.status == echo_link.STATUS_FRESH, (case, session_read)
-                assert gate_read.status == echo_link.STATUS_FRESH, (case, gate_read)
-                delay = rng.uniform(0.0, 5.0)
-                now[0] += delay
-                session_read = child._session(session, ego_fb=echo(seq), now=now[0])
-                gate_read = child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0])
-                assert session_read.status == echo_link.STATUS_REPEAT, (case, delay, session_read)
-                assert gate_read.status == echo_link.STATUS_REPEAT, (case, delay, gate_read)
-            assert json.loads(child.ACK.read_text(encoding="utf-8")) == {"session": seq, "gate": seq}
-            frozen_at = now[0]
-            path.write_text(json.dumps({"t": t, "frozen_mono": frozen_at}), encoding="utf-8")
-            threshold = echo_link.ECHO_STALE_MS / 1000.0
-            before = rng.uniform(0.0, threshold - 0.001)
-            now[0] = frozen_at + before
-            assert child._session(session, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_REPEAT, case
-            assert child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_REPEAT, case
-            now[0] = frozen_at + threshold + rng.uniform(0.001, 1.0)
-            assert child._session(session, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_STALE, case
-            assert child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_STALE, case
+                child._session(session, ego_fb=echo(seq), now=now[0])
+                count = rng.randint(2, 8)
+                for _ in range(count):
+                    seq += 1
+                    t += FAKE_ECHO_PERIOD_S
+                    path.write_text(json.dumps({"t": t}), encoding="utf-8")
+                    session_read = child._session(session, ego_fb=echo(seq), now=now[0])
+                    gate_read = child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0])
+                    assert session_read.status == echo_link.STATUS_FRESH, (case, session_read)
+                    assert gate_read.status == echo_link.STATUS_FRESH, (case, gate_read)
+                    delay = rng.uniform(0.0, 5.0)
+                    now[0] += delay
+                    session_read = child._session(session, ego_fb=echo(seq), now=now[0])
+                    gate_read = child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0])
+                    assert session_read.status == echo_link.STATUS_REPEAT, (case, delay, session_read)
+                    assert gate_read.status == echo_link.STATUS_REPEAT, (case, delay, gate_read)
+                assert json.loads(child.ACK.read_text(encoding="utf-8")) == {"session": seq, "gate": seq}, (case, seq, child.ACK.read_text(encoding="utf-8"))
+                frozen_at = now[0]
+                path.write_text(json.dumps({"t": t, "frozen_mono": frozen_at}), encoding="utf-8")
+                threshold = echo_link.ECHO_STALE_MS / 1000.0
+                before = rng.uniform(0.0, threshold - 0.001)
+                now[0] = frozen_at + before
+                assert child._session(session, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_REPEAT, case
+                assert child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_REPEAT, case
+                now[0] = frozen_at + threshold + rng.uniform(0.001, 1.0)
+                assert child._session(session, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_STALE, case
+                assert child._gate(gate, engaged=True, ego_fb=echo(seq), now=now[0]).status == echo_link.STATUS_STALE, case
+                completed_cases.append(case)
+            assert completed_cases == list(range(100)), (len(completed_cases), completed_cases)
         child._seen.clear()
 
 

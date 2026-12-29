@@ -842,19 +842,18 @@ def _load_eval_cli():
 
 
 def _run_eval_cli(args: list[str]):
-    import subprocess
+    import contextlib
+    import io
+    from types import SimpleNamespace
 
-    env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
-    return subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "eval_lane_drivable.py"), *args],
-        capture_output=True,
-        text=True,
-        encoding=sys.stdout.encoding or "utf-8",
-        errors="replace",
-        env=env,
-        timeout=60,
-    )
+    cli = _load_eval_cli()
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try:
+            rc = cli.main(args)
+        except SystemExit as exc:
+            rc = exc.code
+    return SimpleNamespace(returncode=rc, stdout=stdout.getvalue(), stderr=stderr.getvalue())
 
 
 def test_eval_cli_exit_codes() -> None:

@@ -1354,6 +1354,45 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                         return True
             return False
 
+        banned_modules = {"pydoc", "runpy", "pickle", "marshal", "copyreg", "zipimport", "shelve", "attr._funcs"}
+        star_banned_modules = {t.rsplit(".", 1)[0] for t in trigger_names} | banned_modules | {"annotationlib"}
+        generic_lookup_names = lookup_names | {t.rsplit(".", 1)[1] for t in trigger_names}
+
+        def banned_module(name):
+            if isinstance(name, bytes):
+                name = name.decode("utf-8", "replace")
+            if not isinstance(name, str):
+                return False
+            if name.startswith("@dict:"):
+                name = name[len("@dict:"):]
+            return any(name == m or name.startswith(m + ".") for m in banned_modules)
+
+        def dict_reach(x):
+            while isinstance(x, (ast.Call, ast.Attribute)):
+                if isinstance(x, ast.Attribute):
+                    if x.attr == "__dict__":
+                        return True
+                    x = x.value
+                    continue
+                fs = canonical(x.func)
+                if fs & {"vars", "dict", "type"}:
+                    if fs & {"vars"}:
+                        return True
+                    x = x.args[0] if x.args else None
+                    continue
+                if isinstance(x.func, ast.Attribute) and x.func.attr == "copy":
+                    if fs & {"dict.copy"} and x.args:
+                        x = x.args[0]
+                    else:
+                        x = x.func.value
+                    continue
+                return False
+            return False
+
+        def banned_key(x):
+            v = fold(x)
+            return isinstance(v, str) and v in generic_lookup_names
+
         star_triggers = set()
         for n in nodes:
             if isinstance(n, ast.ImportFrom) and not n.level and any(a.name == "*" for a in n.names):
@@ -1443,6 +1482,43 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                         trigger = True
             elif isinstance(n, ast.Constant) and isinstance(n.value, str):
                 trigger = id(n) not in docs and n.value in annotation_dunders
+            if not trigger:
+                if isinstance(n, ast.Import):
+                    trigger = any(banned_module(a.name) for a in n.names)
+                elif isinstance(n, ast.ImportFrom) and not n.level:
+                    module = n.module or ""
+                    trigger = (banned_module(module)
+                               or any(banned_module(module + "." + a.name) for a in n.names)
+                               or (module in star_banned_modules and any(a.name == "*" for a in n.names)))
+                elif isinstance(n, (ast.Name, ast.Attribute)) and isinstance(n.ctx, ast.Load):
+                    trigger = any(banned_module(v) for v in symbols(n))
+                elif isinstance(n, ast.Subscript):
+                    trigger = banned_key(n.slice)
+                elif isinstance(n, ast.Call):
+                    fs = canonical(n.func)
+                    trigger = any(banned_module(v) for v in symbols(n))
+                    if fs & {"__import__", "importlib.import_module", "import_module"}:
+                        name = arg(n, 0, "name")
+                        if isinstance(name, ast.AST) and banned_module(fold(name)):
+                            trigger = True
+                    if isinstance(n.func, ast.Attribute):
+                        method = n.func.attr
+                        receiver = n.func.value
+                        reach = dict_reach(receiver) or (
+                            method in ("get", "__getitem__", "setdefault", "pop")
+                            and n.args and dict_reach(n.args[0])
+                        )
+                        if method in ("get", "__getitem__", "setdefault", "pop"):
+                            candidates = n.args[:1]
+                            # Unbound forms: dict.get(X, key), type(X.__dict__).__getitem__(X, key).
+                            unbound = (receiver.attr if isinstance(receiver, ast.Attribute) else
+                                       receiver.id if isinstance(receiver, ast.Name) else "") in ("dict", "MappingProxyType", "mappingproxy")
+                            unbound = unbound or (isinstance(receiver, ast.Call) and canonical(receiver.func) & {"type"})
+                            if unbound:
+                                candidates = n.args[1:2]
+                            trigger = trigger or any(banned_key(a) for a in candidates)
+                        elif reach:
+                            trigger = trigger or any(banned_key(a) for a in n.args)
             if trigger:
                 add("annotation evaluation trigger", n, ast.unparse(n))
 
@@ -1777,6 +1853,12 @@ def _h7_containment(source: bytes, candidate: bytes) -> float:
 def h7_safety():
     """Check that guarded files and their helpers cannot load the RV diffusion hook.
 
+    In guarded files and helpers, H7 bans the modules pydoc, runpy, pickle, marshal, copyreg,
+    zipimport, shelve, and attr._funcs in every import form, including constant dynamic imports.
+    Star imports from banned modules or from modules containing banned triggers also fail closed.
+    A constant-key lookup on any receiver fails closed when the key names a banned trigger or a
+    ForwardRef internal; this includes subscripts and dictionary or mapping lookup methods.
+
     Threat model: H7 is a static tripwire for direct and lightly obfuscated loads, not a
     sandbox. Only named public stdlib/attrs APIs and constant keys or attributes are in scope.
     Anything that needs computed names, containers, parameters or callbacks is a scope limit
@@ -1789,6 +1871,8 @@ def h7_safety():
     Breaker's forwardref_extracted_union repro is still blocked because it uses ._evaluate.
     Also out of scope: **kwargs passed to private inspect signature helpers, inspect.Signature
     subclasses, or functools.partial(inspect.signature, ...).
+    Further scope limits: logging.config._resolve, mock.patch .temp_original,
+    operator.methodcaller, inspect.getmembers, and zips built at runtime.
     """
     def read_blob_quiet(commit, path):
         cp = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
@@ -4978,6 +5062,61 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.8 dict_getitem', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\ndict.__getitem__(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
         ('R4.8 dict get', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\ntyping.__dict__.get(\'get_type_hints\')(f)\n'}, 'blocked'),
         ('R4.8 dict unbound get', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\ndict.get(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
+    ])
+    cases.extend([
+        ('R4.9 Skeptic b1run', {'python/run_vision.py': 'import typing\nfr = typing.get_args(typing.List[\'__import__("builtins").print("PWNED")\'])[0]\nev = type(fr).__dict__.get(\'_evaluate\')\ntry:\n    ev(fr, {}, {}, type_params=(), recursive_guard=frozenset())\nexcept TypeError:\n    ev(fr, {}, {}, frozenset())\n'}, 'blocked'),
+        ('R4.9 Skeptic b3', {'python/run_vision.py': "import typing\nfr = typing.get_args(typing.List['x'])[0]\nvars(type(fr)).get('_evaluate')\n"}, 'blocked'),
+        ('R4.9 Breaker 1 pydoc_resolve', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport pydoc\nh, name = pydoc.resolve(\'typing.get_type_hints\')\nh(f)\n'}, 'blocked'),
+        ('R4.9 Breaker 2 runpy_run_module', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport runpy\nrunpy.run_module(\'typing\')[\'get_type_hints\'](f)\n'}, 'blocked'),
+        ('R4.9 Breaker 3 attr__funcs_star', {'python/run_vision.py': 'from __future__ import annotations\nimport attrs\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\n@attrs.define\nclass C:\n x: T\nfrom attr._funcs import *\nresolve_types(C, {\'T\': T})\n'}, 'blocked'),
+        ('R4.9 Breaker 4 dict_setdefault', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ntyping.__dict__.setdefault(\'get_type_hints\', None)(f)\n'}, 'blocked'),
+        ('R4.9 Breaker 5 get_type_dict', {'python/run_vision.py': 'import typing\nT = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\nfr = typing.get_args(typing.Union[T, int])[0]\ntype(fr).__dict__.get(\'_evaluate\')(fr, {}, {}, recursive_guard=set())\n'}, 'blocked'),
+        ('R4.9 Breaker 6 pickle_loads', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport pickle\npickle.loads(b\'\\x80\\x04\\x95\\x1d\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x8c\\x06typing\\x94\\x8c\\x0eget_type_hints\\x94\\x93\\x94.\')(f)\n'}, 'blocked'),
+        ('R4.9 import pydoc', {'python/run_vision.py': 'import pydoc as banned\n'}, 'blocked'),
+        ('R4.9 from import pydoc', {'python/run_vision.py': 'from pydoc import something as banned\n'}, 'blocked'),
+        ('R4.9 import runpy', {'python/run_vision.py': 'import runpy as banned\n'}, 'blocked'),
+        ('R4.9 from import runpy', {'python/run_vision.py': 'from runpy import something as banned\n'}, 'blocked'),
+        ('R4.9 import pickle', {'python/run_vision.py': 'import pickle as banned\n'}, 'blocked'),
+        ('R4.9 from import pickle', {'python/run_vision.py': 'from pickle import something as banned\n'}, 'blocked'),
+        ('R4.9 import marshal', {'python/run_vision.py': 'import marshal as banned\n'}, 'blocked'),
+        ('R4.9 from import marshal', {'python/run_vision.py': 'from marshal import something as banned\n'}, 'blocked'),
+        ('R4.9 import copyreg', {'python/run_vision.py': 'import copyreg as banned\n'}, 'blocked'),
+        ('R4.9 from import copyreg', {'python/run_vision.py': 'from copyreg import something as banned\n'}, 'blocked'),
+        ('R4.9 import zipimport', {'python/run_vision.py': 'import zipimport as banned\n'}, 'blocked'),
+        ('R4.9 from import zipimport', {'python/run_vision.py': 'from zipimport import something as banned\n'}, 'blocked'),
+        ('R4.9 import shelve', {'python/run_vision.py': 'import shelve as banned\n'}, 'blocked'),
+        ('R4.9 from import shelve', {'python/run_vision.py': 'from shelve import something as banned\n'}, 'blocked'),
+        ('R4.9 marshal star', {'python/run_vision.py': 'from marshal import *\n'}, 'blocked'),
+        ('R4.9 typing star', {'python/run_vision.py': 'from typing import *\n'}, 'blocked'),
+        ('R4.9 constant subscript any receiver', {'python/run_vision.py': "def read(x):\n    return x['get_type_hints']\n"}, 'blocked'),
+        ('R4.9 concatenated lookup', {'python/run_vision.py': "def read(x):\n    return x.pop('_eval' + 'uate')\n"}, 'blocked'),
+    ])
+    cases.extend([
+        ('R4.9 copyreg_reduce', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport copy, copyreg, pickle\nclass K: pass\ndef red(k):\n return (pickle.loads, (b\'ctyping\\nget_type_hints\\n.\',))\ncopyreg.pickle(K, red)\ncopy.copy(K())(f)\n'}, 'blocked'),
+        ('R4.9 dict_copy', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ntyping.__dict__.copy()[\'get_type_hints\'](f)\n'}, 'blocked'),
+        ('R4.9 dict_copy_unbound', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ndict.copy(typing.__dict__)[\'get_type_hints\'](f)\n'}, 'blocked'),
+        ('R4.9 dict_ctor', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ndict(typing.__dict__)[\'get_type_hints\'](f)\n'}, 'blocked'),
+        ('R4.9 dict_pop', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ntyping.__dict__.pop(\'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.9 dict_pop_unbound', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ndict.pop(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.9 dict_setdefault_unbound', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ndict.setdefault(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.9 dict_type_getitem', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\ntype(typing.__dict__).__getitem__(typing.__dict__, \'get_type_hints\')(f)\n'}, 'blocked'),
+        ('R4.9 inspect_getmembers', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, inspect\ndict(inspect.getmembers(typing))[\'get_type_hints\'](f)\n'}, 'blocked'),
+        ('R4.9 logging_resolve', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport logging.config\nlogging.config._resolve(\'typing.get_type_hints\')(f)\n'}, 'allowed'),
+        ('R4.9 mock_patch_original', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\nfrom unittest.mock import patch\np=patch(\'typing.get_type_hints\')\np.start()\ntry:\n p.temp_original(f)\nfinally:\n p.stop()\n'}, 'allowed'),
+        ('R4.9 operator_methodcaller', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing, operator\noperator.methodcaller(\'get_type_hints\', f)(typing)\n'}, 'allowed'),
+        ('R4.9 pickle_unpickler', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport pickle, io\npickle.Unpickler(io.BytesIO(b\'\\x80\\x04\\x95\\x1d\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x8c\\x06typing\\x94\\x8c\\x0eget_type_hints\\x94\\x93\\x94.\')).load()(f)\n'}, 'blocked'),
+        ('R4.9 pydoc_safeimport', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport pydoc\npydoc.safeimport(\'typing\').get_type_hints(f)\n'}, 'blocked'),
+        ('R4.9 runpy_path_constant', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport runpy\nns=runpy.run_path(\'/home/box/.local/share/uv/python/cpython-3.12.15-linux-x86_64-gnu/lib/python3.12/typing.py\')\nns[\'get_type_hints\'](f)\n'}, 'blocked'),
+        ('R4.9 runpy_return_assign', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport runpy\nns = runpy.run_module(\'typing\')\nns[\'get_type_hints\'](f)\n'}, 'blocked'),
+        ('R4.9 vars_copy', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport typing\nvars(typing).copy()[\'get_type_hints\'](f)\n'}, 'blocked'),
+        ('R4.9 zipimport', {'python/run_vision.py': 'T = \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\'\ndef f(x: list[T]): pass\nimport zipimport, os, zipfile, typing\nwith zipfile.ZipFile(\'z.zip\', \'w\') as z:\n z.write(typing.__file__, \'ty.py\')\nm = zipimport.zipimporter(\'z.zip\').load_module(\'ty\')\nm.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.9 attr._funcs import', {'python/run_vision.py': 'import attr._funcs\n'}, 'blocked'),
+        ('R4.9 attr._funcs alias', {'python/run_vision.py': 'import attr._funcs as af\n'}, 'blocked'),
+        ('R4.9 attr._funcs from parent', {'python/run_vision.py': 'from attr import _funcs as af\n'}, 'blocked'),
+        ('R4.9 importlib constant module', {'python/run_vision.py': "import importlib\nimportlib.import_module('pickle')\n"}, 'blocked'),
+        ('R4.9 importlib attr funcs', {'python/run_vision.py': "import importlib\nimportlib.import_module('attr._funcs')\n"}, 'blocked'),
+        ('R4.9 dunder import constant module', {'python/run_vision.py': "__import__('shelve')\n"}, 'blocked'),
+        ('R4.9 ordinary lookup control', {'python/run_vision.py': "def read(x):\n    return x.get('name'), x['value'], vars(x).copy().get('other'), x.evaluate()\n"}, 'allowed'),
     ])
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:

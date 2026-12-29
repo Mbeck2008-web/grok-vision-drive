@@ -116,3 +116,6 @@ jobs:
 
       - name: Reality View contract tests
         run: python scripts/test_rv_contract.py
+
+      - name: Trainer UI validation contract (Windows)
+        run: python scripts/test_trainer_ui_app.py --windows-contract

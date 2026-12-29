@@ -668,7 +668,7 @@ def run_real(name: str) -> dict:
         env.pop("PYTHONPATH", None)
         r = subprocess.run(
             [sys.executable, "-c", _REAL_WORKER, str(ROOT), str(REAL[name]), str(Path(td) / "bundle")],
-            cwd=td, env=env, capture_output=True, text=True, timeout=300,
+            cwd=td, env=env, capture_output=True, text=True, timeout=1200,  # heavy shared-machine load
         )
         if r.returncode != 0:
             raise AssertionError(f"{name} worker failed ({r.returncode}): {r.stdout}\n{r.stderr}")

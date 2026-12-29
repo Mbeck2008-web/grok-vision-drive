@@ -137,6 +137,9 @@ def test_stripes_survive_sun_rain_and_shadow() -> None:
             "path_ego": plan.path_ego or [],
         }
         _assert_close(got, want, kind)
+        # Sunlit and rain have no legacy lines; shadow has one legacy line.
+        want_tag = "fallback" if kind == "shadow" else "none"
+        assert lanes.lane_fit_path(res) == want_tag, (kind, lanes.lane_fit_path(res), want_tag)
 
 
 def test_broad_shadow_edge_is_not_paint() -> None:

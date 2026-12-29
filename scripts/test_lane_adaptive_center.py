@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -60,7 +61,30 @@ def test_adaptive_center_matches_main() -> None:
     print(f"adaptive center matches main: {len(base)} frames")
 
 
+def test_prefer_legacy_center_threshold() -> None:
+    from types import SimpleNamespace
+
+    from python.perception import lanes
+
+    failures = []
+    cases = ((0.34, False), (0.35, True), (0.40, True))
+    for sign in (1.0, -1.0):
+        for delta, want in cases:
+            adaptive = SimpleNamespace(x=sign * delta)
+            legacy = SimpleNamespace(x=0.0)
+            assert abs(adaptive.x - legacy.x) == delta
+            assert abs(adaptive.x) > abs(legacy.x)
+            with mock.patch.object(lanes, "_route_x_at", side_effect=lambda res: res.x):
+                got = lanes._prefer_legacy_center(adaptive, legacy)
+            print(f"center delta={sign * delta:+.2f}: got={got} want={want}")
+            if got is not want:
+                failures.append((sign * delta, got, want))
+    assert not failures, failures
+    print("prefer legacy center threshold: OK")
+
+
 if __name__ == "__main__":
     cv2.setNumThreads(1)
     test_adaptive_center_matches_main()
+    test_prefer_legacy_center_threshold()
     print("test_lane_adaptive_center: OK")

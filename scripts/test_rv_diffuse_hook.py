@@ -742,14 +742,15 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                 elif x.startswith("@dict:"):
                     out.add(x[len("@dict:"):] + "." + v)
             return out
-        if isinstance(n, ast.Attribute) and n.attr == "__globals__":
-            return {"@globals"}
         if isinstance(n, ast.Call):
             fs = symbols(n.func)
             out = set()
-            called = {x.rsplit(".", 1)[-1] for x in fs}
-            if called & {"import_module", "__import__"} and n.args and not isinstance(n.args[0], ast.Starred):
-                loaded = fold(n.args[0])
+            loader_calls = {x for x in fs if x in ("__import__", "builtins.__import__", "importlib.import_module",
+                                                    "import_module", "__builtins__.import_module")
+                            or x in ("importlib.__import__",)}
+            if loader_calls:
+                module_arg = arg(n, 0, "name")
+                loaded = fold(module_arg)
                 if isinstance(loaded, bytes):
                     loaded = loaded.decode("utf-8", "replace")
                 if isinstance(loaded, str) and loaded and not loaded.startswith("."):
@@ -873,25 +874,101 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
 
     parents_all = {id(child): parent for parent in nodes for child in ast.iter_child_nodes(parent)}
 
+    def scope_bindings(fn, name):
+        """Return values bound to name directly in fn, or None if fn does not bind it."""
+        bound = False
+        values = []
+        args = fn.args
+        positional = args.posonlyargs + args.args
+        defaults = {}
+        if args.defaults:
+            for arg_, default in zip(positional[-len(args.defaults):], args.defaults):
+                defaults[arg_.arg] = default
+        for arg_, default in zip(args.kwonlyargs, args.kw_defaults):
+            if default is not None:
+                defaults[arg_.arg] = default
+        params = positional + args.kwonlyargs + [x for x in (args.vararg, args.kwarg) if x is not None]
+        if any(x.arg == name for x in params):
+            bound = True
+            if name in defaults:
+                values.append(defaults[name])
+        body = fn.body if isinstance(fn.body, list) else [fn.body]
+        stack = list(body)
+        declared = False
+        while stack:
+            n = stack.pop()
+            if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
+                declared = True
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                if not isinstance(n, ast.Lambda) and n.name == name:
+                    bound = True
+                # Decorators and defaults run in the enclosing scope.
+                if not isinstance(n, ast.Lambda):
+                    stack.extend(n.decorator_list)
+                if isinstance(n, ast.ClassDef):
+                    stack.extend(n.bases)
+                    stack.extend(k.value for k in n.keywords)
+                else:
+                    stack.extend(n.args.defaults)
+                    stack.extend(d for d in n.args.kw_defaults if d is not None)
+                continue
+            elif isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                for part in ast.walk(n):
+                    if isinstance(part, ast.NamedExpr) and isinstance(part.target, ast.Name) and part.target.id == name:
+                        bound = True
+                        values.append(part.value)
+                continue
+            elif isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, (ast.Store, ast.Del)):
+                bound = True
+                parent = parents_all.get(id(n))
+                if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and parent.value is not None:
+                    values.append(parent.value)
+                elif isinstance(parent, ast.AugAssign):
+                    values.append(parent.value)
+                elif isinstance(n.ctx, ast.Store):
+                    values.append(None)  # loop, with, or unpacking binding: cannot prove it is harmless
+            elif isinstance(n, (ast.Import, ast.ImportFrom)):
+                for al in n.names:
+                    if (al.asname or al.name.split(".")[0]) == name:
+                        bound = True
+                        values.append(None)
+            elif isinstance(n, ast.ExceptHandler) and n.name == name:
+                bound = True
+                values.append(None)
+            stack.extend(ast.iter_child_nodes(n))
+        if declared:
+            return "declared", []
+        return (True if bound else None), values
+
     def shadowed(name, node):
+        child = node
         cur = parents_all.get(id(node))
         while cur is not None:
             if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                args = cur.args
-                names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
-                if args.vararg:
-                    names.append(args.vararg.arg)
-                if args.kwarg:
-                    names.append(args.kwarg.arg)
-                if name in names:
-                    return True
                 body = cur.body if isinstance(cur.body, list) else [cur.body]
-                for stmt in body:
-                    for part in ast.walk(stmt):
-                        if isinstance(part, ast.Name) and part.id == name and isinstance(part.ctx, ast.Store):
-                            return True
-                        if isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and part.name == name:
-                            return True
+                # Defaults, decorators, and annotations are evaluated outside the function.
+                if any(child is stmt for stmt in body):
+                    bound, values = scope_bindings(cur, name)
+                    if bound == "declared":
+                        nonlocals = [n for n in ast.walk(cur) if isinstance(n, ast.Nonlocal) and name in n.names]
+                        if not nonlocals:
+                            return False
+                    elif bound:
+                        for value in values:
+                            if value is None:
+                                return False
+                            ss = canonical(value)
+                            if any(x in ("exec", "eval", "compile", "__import__", "getattr")
+                                   or x.endswith((".import_module", ".__import__")) for x in ss):
+                                return False
+                        return True
+            elif isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                for gen in cur.generators:
+                    if any(isinstance(t, ast.Name) and t.id == name for t in ast.walk(gen.target)):
+                        # Comprehension variables are not exempt unless every value is a literal.
+                        return isinstance(gen.iter, (ast.List, ast.Tuple, ast.Set)) and all(
+                            isinstance(x, ast.Constant) for x in gen.iter.elts)
+            child = cur
             cur = parents_all.get(id(cur))
         return False
 
@@ -998,6 +1075,23 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                         text = v.decode("utf-8", "replace") if isinstance(v, bytes) else v
                         if _h7_gvd_module(text) if kind not in ("exec", "eval", "compile") else _h7_forbidden(text):
                             add(kind, n, text)
+                        if kind in ("exec", "eval", "compile") and depth >= 8:
+                            # Fail closed only when the embedded text is itself code that loads something.
+                            try:
+                                deeper = ast.parse(text)
+                            except (SyntaxError, ValueError, RecursionError):
+                                deeper = None
+                            if deeper is not None:
+                                for part in ast.walk(deeper):
+                                    if isinstance(part, (ast.Import, ast.ImportFrom)):
+                                        add("embedded code too deeply nested", n, kind)
+                                        break
+                                    if isinstance(part, ast.Call):
+                                        f = part.func
+                                        fn = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
+                                        if fn in loaders or fn in ("getattr", "globals", "locals", "vars"):
+                                            add("embedded code too deeply nested", n, kind)
+                                            break
                         if kind in ("exec", "eval", "compile") and depth < 8:
                             try:
                                 inner = _h7_ast_findings(text.encode("utf-8"), guarded, depth + 1)
@@ -1217,7 +1311,7 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
 
 
 @functools.lru_cache(maxsize=4096)
-def _h7_imports(data: bytes, path: str) -> tuple:
+def _h7_imports(data: bytes, path: str, depth: int = 0) -> tuple:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
@@ -1243,22 +1337,120 @@ def _h7_imports(data: bytes, path: str) -> tuple:
             for a in n.names:
                 if a.name != "*":
                     out.append(((module + "." if module else "") + a.name, relative))
-        elif isinstance(n, ast.Call):
-            f = n.func
-            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
-            if name in ("import_module", "__import__") and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
-                out.append((n.args[0].value, False))
-            elif name in ("exec", "eval") and n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str):
-                try:
-                    inner = ast.parse(n.args[0].value)
-                except (SyntaxError, ValueError):
-                    inner = None
-                if inner is not None:
-                    for m in ast.walk(inner):
-                        if isinstance(m, ast.Import):
-                            out.extend((a.name, False) for a in m.names)
-                        elif isinstance(m, ast.ImportFrom) and m.module and not m.level:
-                            out.append((m.module, False))
+    bindings = {}
+    aliases = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            for al in n.names:
+                aliases[al.asname or al.name] = al.name
+        elif isinstance(n, ast.Assign):
+            for t in n.targets:
+                if isinstance(t, ast.Name):
+                    bindings.setdefault(t.id, []).append(n.value)
+                    if isinstance(n.value, (ast.Name, ast.Attribute)):
+                        v = n.value.id if isinstance(n.value, ast.Name) else n.value.attr
+                        aliases.setdefault(t.id, aliases.get(v, v))
+        elif isinstance(n, (ast.AnnAssign, ast.NamedExpr)) and isinstance(n.target, ast.Name) and n.value is not None:
+            bindings.setdefault(n.target.id, []).append(n.value)
+
+    def constants(n, seen=frozenset()):
+        if n is None or len(seen) > 30:
+            return set()
+        if isinstance(n, ast.Constant) and isinstance(n.value, str):
+            return {n.value}
+        if isinstance(n, ast.Name) and n.id not in seen:
+            result = set()
+            for value in bindings.get(n.id, []):
+                result |= constants(value, seen | {n.id})
+            return result
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add):
+            return {x + y for x in constants(n.left, seen) for y in constants(n.right, seen)}
+        if isinstance(n, ast.JoinedStr):
+            result = {""}
+            for part in n.values:
+                if isinstance(part, ast.FormattedValue):
+                    if part.conversion != -1 or part.format_spec is not None:
+                        return set()
+                    part = part.value
+                values = constants(part, seen)
+                result = {x + y for x in result for y in values}
+                if len(result) > 100:
+                    return set()
+            return result
+        if isinstance(n, ast.Call) and names_of(n.func) & {"compile"}:
+            return constants(call_arg(n, "source"), seen)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "decode":
+            # codecs.decode(constant, "rot13" or "utf-8")
+            if len(n.args) >= 1:
+                import codecs
+                result = set()
+                encodings = constants(n.args[1], seen) if len(n.args) > 1 else {"utf-8"}
+                for value in constants(n.args[0], seen):
+                    for encoding in encodings:
+                        try:
+                            decoded = codecs.decode(value, encoding)
+                        except (LookupError, UnicodeError, TypeError, ValueError):
+                            continue
+                        if isinstance(decoded, str):
+                            result.add(decoded)
+                return result
+        return set()
+
+    def names_of(f):
+        if isinstance(f, ast.Name):
+            return {f.id, aliases.get(f.id, f.id)}
+        if isinstance(f, ast.Attribute):
+            return {f.attr}
+        if isinstance(f, ast.Call):
+            # getattr(module, "import_module")
+            if isinstance(f.func, ast.Name) and f.func.id == "getattr" and len(f.args) >= 2:
+                return constants(f.args[1])
+        return set()
+
+    def call_arg(call, keyword):
+        if call.args:
+            return call.args[0]
+        for k in call.keywords:
+            if k.arg == keyword:
+                return k.value
+        return None
+
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        called = names_of(n.func)
+        if called & {"import_module", "__import__", "find_spec"}:
+            for value in sorted(constants(call_arg(n, "name"))):
+                if value.startswith("."):
+                    for k in n.keywords:
+                        if k.arg == "package":
+                            for package in sorted(constants(k.value)):
+                                out.append((package + "." + value.lstrip("."), False))
+                else:
+                    out.append((value, False))
+        elif "run_module" in called:
+            for value in sorted(constants(call_arg(n, "mod_name"))):
+                out.append((value, False))
+        elif called & {"run_path", "spec_from_file_location", "SourceFileLoader"}:
+            if "run_path" in called:
+                locations = constants(call_arg(n, "path_name"))
+            else:
+                location = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg in ("location", "path")), None)
+                locations = constants(location)
+            for value in sorted(locations):
+                normalized = value.replace("\\", "/")
+                if normalized.endswith(".py"):
+                    normalized = normalized[:-3]
+                    normalized = normalized[2:] if normalized.startswith("./") else normalized
+                    if normalized.endswith("/__init__"):
+                        normalized = normalized[:-len("/__init__")]
+                    out.append((normalized.replace("/", "."), True))
+                    out.append((normalized.replace("/", "."), False))
+        elif called & {"exec", "eval"}:
+            keyword = "object" if "exec" in called else "source"
+            for value in sorted(constants(call_arg(n, keyword))):
+                if depth < 8:
+                    out.extend(_h7_imports(value.encode("utf-8"), path, depth + 1))
     return tuple(out)
 
 
@@ -1323,6 +1515,45 @@ def _h7_helpers(root, commit: str) -> dict:
         proc.stdout.close()
         proc.wait()
     return helpers
+
+
+@functools.lru_cache(maxsize=4096)
+def _h7_lines(data: bytes) -> frozenset:
+    return frozenset(line.strip() for line in data.splitlines() if line.strip())
+
+
+def _h7_line_similarity(a: bytes, b: bytes) -> float:
+    """Dice similarity of nonempty lines; linear in the file sizes."""
+    x, y = _h7_lines(a), _h7_lines(b)
+    if not x or not y:
+        return 0.0
+    return 2 * len(x & y) / (len(x) + len(y))
+
+
+def _h7_same_structure(before: bytes, after: bytes) -> bool:
+    """True when an edit keeps the names and layout of the previous guarded file."""
+    def shape(data):
+        import tokenize as tk
+        result = []
+        try:
+            for t in tk.tokenize(io.BytesIO(data).readline):
+                if t.type == tk.NAME:
+                    result.append(t.string)
+        except (tk.TokenError, IndentationError, SyntaxError):
+            return set()
+        return set(result)
+    x, y = shape(before), shape(after)
+    if not x or not y:
+        return False
+    return _h7_line_similarity(before, after) >= 0.6 or 2 * len(x & y) / (len(x) + len(y)) >= 0.6
+
+
+def _h7_containment(source: bytes, candidate: bytes) -> float:
+    """Fraction of source lines retained in candidate."""
+    x, y = _h7_lines(source), _h7_lines(candidate)
+    if not x:
+        return 0.0
+    return len(x & y) / len(x)
 
 
 def h7_safety():
@@ -1447,29 +1678,75 @@ def h7_safety():
                             if any(other != path and oid == blob for other, oid in head_blobs.items()) or any(
                                     other != path and oid == blob for other, oid in base_blobs.items()):
                                 copied_to.add(path)
+                            if path not in copied_to:
+                                # A deleted file moved here and partly rewritten may be below git's rename threshold.
+                                new = read_blob_quiet("HEAD", path)
+                                if new is None:
+                                    guarded_changes.append(f"cannot read {path} to check copies")
+                                elif new.strip():
+                                    new_lines = _h7_lines(new)
+                                    for other in sorted(base_blobs):
+                                        if other == path or other in head_blobs or not other.casefold().endswith((".py", ".pyw")):
+                                            continue
+                                        old = read_blob_quiet(ref, other)
+                                        if old and len(new_lines & _h7_lines(old)) >= 2 and _h7_line_similarity(old, new) >= 0.4:
+                                            copied_to.add(path)
+                                            break
                         else:
                             # Replacing an existing guarded file with the contents of a moved file.
                             if any(base_oid == blob and other not in head_blobs
                                    for other, base_oid in base_blobs.items()):
                                 copied_to.add(path)
-                            # Copying another file's contents over an existing guarded file, source kept.
-                            elif any(other != path and oid == blob for other, oid in head_blobs.items()):
-                                copied_to.add(path)
-                            elif any(other != path and oid == blob for other, oid in base_blobs.items()):
-                                copied_to.add(path)
                             else:
-                                # Rename-in of a modified source: the guarded file now resembles a deleted file.
-                                import difflib
                                 new = read_blob_quiet("HEAD", path)
-                                for other, base_oid in base_blobs.items():
-                                    if other == path or other in head_blobs or not other.endswith((".py", ".pyw")):
-                                        continue
-                                    old = read_blob_quiet(ref, other)
-                                    if new is None or old is None:
-                                        continue
-                                    if difflib.SequenceMatcher(None, old, new).ratio() >= 0.6:
+                                before = read_blob_quiet(ref, path)
+                                if new is None:
+                                    guarded_changes.append(f"cannot read {path} to check copies")
+                                elif new.strip():
+                                    if any(other != path and oid == blob for other, oid in base_blobs.items()):
                                         copied_to.add(path)
-                                        break
+                                    elif any(other != path and oid == blob for other, oid in head_blobs.items()):
+                                        # A new file duplicating a guarded file can be a snapshot of an ordinary edit.
+                                        # Block when the guarded file was rewritten rather than retaining its identifiers.
+                                        if before is None or not _h7_same_structure(before, new):
+                                            copied_to.add(path)
+                                    if path not in copied_to:
+                                        new_lines = _h7_lines(new)
+                                        before_score = _h7_line_similarity(before, new) if before is not None else 0.0
+                                        for other, base_oid in base_blobs.items():
+                                            if other == path or not other.endswith((".py", ".pyw")):
+                                                continue
+                                            if other not in head_blobs:
+                                                old = read_blob_quiet(ref, other)  # moved and edited
+                                            elif other.startswith("python/") or other.startswith("outside/") or other.startswith("scripts/"):
+                                                old = read_blob_quiet(ref, other)  # copied and edited
+                                            else:
+                                                continue
+                                            if not old or not old.strip():
+                                                continue
+                                            shared = new_lines & _h7_lines(old)
+                                            if len(shared) < 2:
+                                                continue
+                                            score = _h7_line_similarity(old, new)
+                                            retained = _h7_containment(old, new)
+                                            # The destination must derive from the other file more than from its own past.
+                                            if (score >= 0.6 or (retained >= 0.8 and other not in head_blobs)) and \
+                                                    max(score, retained if other not in head_blobs else score) > before_score:
+                                                copied_to.add(path)
+                                                break
+                                        if path not in copied_to:
+                                            # Source added or modified in the same commit.
+                                            for other, oid in head_blobs.items():
+                                                if other == path or other in base_blobs and base_blobs[other] == oid:
+                                                    continue
+                                                if not other.endswith((".py", ".pyw")):
+                                                    continue
+                                                old = read_blob_quiet("HEAD", other)
+                                                if old and len(new_lines & _h7_lines(old)) >= 2:
+                                                    score = _h7_line_similarity(old, new)
+                                                    if score >= 0.8 and score > before_score:
+                                                        copied_to.add(path)
+                                                        break
             for st, path in pairs:
                 if not _h7_guarded(windows_path(path)):
                     continue
@@ -1552,6 +1829,7 @@ def h7_safety():
 
     ast_leaks = []
 
+    guarded_index = None
     try:
         for row in rows:
             status, dst = row[0], row[-1]
@@ -1560,21 +1838,38 @@ def h7_safety():
             src = row[1]
             guarded = _h7_guarded(dst) or (status.startswith("R") and _h7_guarded(src))
             if not guarded and dst.casefold().endswith((".py", ".pyw")):
-                # A copy of a guarded file carries that file's guarded status.
-                import difflib
+                # A new copy of a guarded file carries that file's guarded status.
+                # An existing independent file is treated as a copy only if this change replaced
+                # most of its content with content from a guarded file.
                 data = read_blob_quiet("HEAD", dst)
                 if data is not None:
-                    listing = subprocess.run(["git", "ls-tree", "-r", "-z", "HEAD"], cwd=ROOT, capture_output=True)
-                    for entry in listing.stdout.decode("utf-8", "surrogateescape").split("\0"):
-                        if not entry:
+                    if guarded_index is None:
+                        guarded_index = []
+                        for commit in ("HEAD", ref):
+                            listing = subprocess.run(["git", "ls-tree", "-r", "-z", commit], cwd=ROOT, capture_output=True)
+                            if listing.returncode:
+                                raise RuntimeError(f"cannot list files in {commit}")
+                            for entry in listing.stdout.decode("utf-8", "surrogateescape").split("\0"):
+                                if not entry:
+                                    continue
+                                meta, other = entry.split("\t", 1)
+                                if _h7_guarded(windows_path(other)) and other.casefold().endswith(".py"):
+                                    src_data = read_blob_quiet(commit, other)
+                                    if src_data and (other, src_data) not in guarded_index:
+                                        guarded_index.append((other, src_data))
+                    before = None
+                    if not status.startswith(("A", "C")):
+                        before = read_blob_quiet(ref, src)
+                    for other, src_data in guarded_index:
+                        if other == dst:
                             continue
-                        meta, other = entry.split("	", 1)
-                        if other == dst or not _h7_guarded(windows_path(other)) or not other.casefold().endswith(".py"):
+                        copied = _h7_line_similarity(src_data, data) >= 0.6 or _h7_containment(src_data, data) >= 0.8
+                        if not copied:
                             continue
-                        src_data = read_blob_quiet("HEAD", other)
-                        if src_data and difflib.SequenceMatcher(None, src_data, data).ratio() >= 0.6:
-                            guarded = True
-                            break
+                        if before is not None and _h7_line_similarity(before, data) >= _h7_line_similarity(src_data, data):
+                            continue
+                        guarded = True
+                        break
             current = _h7_ast_findings(read_blob("HEAD", dst), guarded)
             if not current:
                 continue
@@ -1619,42 +1914,68 @@ def h7_safety():
             if entry:
                 meta, path = entry.split("\t", 1)
                 entries[path] = meta.split()[0]
+        folded_links = {windows_path(path): path for path, mode in entries.items() if mode == "120000"}
+
+        def forbidden_link(path):
+            resolved = windows_path(path)
+            return resolved in ("gvd", "gvd/rv_diffuse") and resolved != "" or \
+                resolved.startswith("gvd/rv_diffuse/") or "rv_diffuse" in resolved
+
+        def read_link(path):
+            target = read_blob_quiet("HEAD", path)
+            if target is None:
+                raise RuntimeError(f"{path}: unreadable symlink")
+            return target.decode("utf-8", "surrogateescape").replace("\\", "/")
+
         for path, mode in sorted(entries.items()):
             if mode != "120000":
                 continue
             where = windows_path(path)
-            if not (where.startswith("scripts/") or where.startswith("python/")):
+            # Importable links: repository root, python/, and scripts/. Other links are followed
+            # when one of these points through them.
+            if "/" in where and not where.startswith(("scripts/", "python/")):
                 continue
-            target = read_blob_quiet("HEAD", path)
-            if target is None:
-                link_leaks.append(f"{path}: unreadable symlink")
-                continue
-            text = target.decode("utf-8", "surrogateescape").replace("\\", "/")
-            base_dir = path.rsplit("/", 1)[0] if "/" in path else ""
-            joined = text if text.startswith("/") else (base_dir + "/" + text if base_dir else text)
-            parts = []
-            for part in joined.split("/"):
+            text = read_link(path)
+            pending = ([] if text.startswith("/") else path.split("/")[:-1]) + text.split("/")
+            done = []
+            hops = 0
+            reached = False
+            loop = False
+            while pending:
+                part = pending.pop(0)
                 if part in ("", "."):
                     continue
                 if part == "..":
-                    if parts:
-                        parts.pop()
+                    if done:
+                        done.pop()
                     continue
-                parts.append(part)
-            resolved = windows_path("/".join(parts))
-            if resolved == "gvd/rv_diffuse" or resolved.startswith("gvd/rv_diffuse/") or "rv_diffuse" in resolved:
-                link_leaks.append(f"{path} -> {text}")
-                continue
-            # A symlink to another local file is followed once through its content.
-            dest = "/".join(parts)
-            if dest in entries and entries[dest] != "120000":
+                done.append(part)
+                current = "/".join(done)
+                if forbidden_link(current) and windows_path(current) != "gvd":
+                    reached = True
+                    break
+                link = current if entries.get(current) == "120000" else folded_links.get(windows_path(current))
+                if link is not None:
+                    hops += 1
+                    if hops > 40:
+                        loop = True
+                        break
+                    target = read_link(link)
+                    prefix = [] if target.startswith("/") else link.split("/")[:-1]
+                    pending = prefix + target.split("/") + pending
+                    done = []
+            dest = "/".join(done)
+            if not reached and dest in entries and entries[dest] != "120000":
                 data = read_blob_quiet("HEAD", dest)
                 if data and (_h7_forbidden(data) or b"rv_diffuse" in data.lower()):
-                    link_leaks.append(f"{path} -> {text}")
+                    reached = True
+            if reached:
+                link_leaks.append(f"{path} -> {text}")
+            elif loop:
+                link_leaks.append(f"{path} -> {text} (symlink loop)")
     except (RuntimeError, OSError) as exc:
         link_leaks.append(str(exc) or type(exc).__name__)
     check("H7 scripts/ and python/ symlinks do not reach RV diffusion", not link_leaks, str(link_leaks[:3]))
-
 
 
 def _load_P():
@@ -4073,8 +4394,142 @@ print("LOADED", ",".join(loaded))
     check("H22 repro snippets load gvd.rv_diffuse at runtime", not missed, str(missed[:3]))
 
 
+def h23_survivor_diagnostics():
+    """H7 reports each overlapping finding, so removing any one of them is visible."""
+    from unittest import mock
+
+    g = globals()
+    with tempfile.TemporaryDirectory() as tmp:
+        r = Path(tmp)
+        _g(r, "init", "-q", "-b", "main")
+        (r / "python").mkdir()
+        (r / "python/run_vision.py").write_text("value = 1\n", encoding="utf-8")
+        (r / "python/other.py").write_text("other = 2\n", encoding="utf-8")
+        _g(r, "add", "-A")
+        _g(r, "commit", "-q", "-m", "base")
+        base = _g(r, "rev-parse", "HEAD")
+        _g(r, "update-ref", "refs/remotes/origin/main", base)
+
+        def run(guarded, other):
+            _g(r, "reset", "-q", "--hard", base)
+            (r / "python/run_vision.py").write_text("value = 1\n" + guarded, encoding="utf-8")
+            (r / "python/other.py").write_text("other = 2\n" + other, encoding="utf-8")
+            _g(r, "add", "-A")
+            _g(r, "commit", "-q", "-m", "case")
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": base, "WEIGHTS_PARENT_SHA": base, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), contextlib.redirect_stdout(buf):
+                h7_safety()
+                ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+            return ok, buf.getvalue()
+
+        for label, guarded, other, expected in (
+            ("B30 unresolved getattr on importlib", "import importlib\nf = getattr(importlib, attr)\n", "",
+             "unresolved getattr on loader module: getattr(importlib, attr)"),
+            ("B31 unresolved getattr on runpy", "import runpy\nf = getattr(runpy, attr)\n", "",
+             "unresolved getattr on loader module: getattr(runpy, attr)"),
+            ("B31 unresolved getattr on builtins", "import builtins\nf = getattr(builtins, attr)\n", "",
+             "unresolved getattr on loader module: getattr(builtins, attr)"),
+            ("B34 fromlist loads diffusion prefix", "", "__import__('x', fromlist=['gvd.r' + 'v_'])\n",
+             "__import__: x.gvd.rv_"),
+        ):
+            ok, out = run(guarded, other)
+            line = next((l for l in out.splitlines() if l.startswith("FAIL H7 python/ AST does not load RV diffusion")), "")
+            good = not ok and expected in line
+            check("H23 " + label, good, "" if good else ascii(out))
+
+        ok, out = run("import json\nf = getattr(json, key)\n", "__import__('a', fromlist=['b'])\n")
+        check("H23 benign lookups pass", ok, "" if ok else ascii(out))
+
+
+def h24_shadowing_symlinks_and_copy_regressions():
+    """Breaker R4: scope-correct shadowing, symlink chains, helper discovery, copies, and remaining mutants."""
+    from unittest import mock
+
+    cases = [('F01 F01_control', {'base': {}, 'writes': {'python/run_vision.py': 'def f(x=eval("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")): pass\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F01 F01_shadow_default', {'base': {}, 'writes': {'python/run_vision.py': 'def f(eval=eval("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")): pass\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F01 targeted_shadow_comprehension', {'base': {}, 'writes': {'python/run_vision.py': 'def f():\n xs = [exec for exec in ()]\n exec("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")\nf()\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F01 targeted_shadow_decorator', {'base': {}, 'writes': {'python/run_vision.py': 'import os\nname = os.environ[\'GVD_MOD\']\ndef ident(x):\n x("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")\n return lambda f: f\n@ident(eval)\ndef f(eval=None):\n pass\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F01 targeted_shadow_default_runtime', {'base': {}, 'writes': {'python/run_vision.py': 'import os\nname = os.environ[\'GVD_MOD\']\nname = "__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')"\ndef f(eval=eval(name)):\n pass\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F01 targeted_shadow_global', {'base': {}, 'writes': {'python/run_vision.py': 'def f():\n global exec\n if False:\n  exec = 1\n exec("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")\nf()\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F01 targeted_shadow_lambda_default', {'base': {}, 'writes': {'python/run_vision.py': 'f = lambda eval=eval("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')"): 1\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F01 targeted_shadow_nested_function', {'base': {}, 'writes': {'python/run_vision.py': 'def f():\n def inner():\n  exec = 1\n exec("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")\nf()\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F02_root_symlink', {'base': {}, 'writes': {'s': ['symlink', 'gvd/rv_diffuse'], 'python/run_vision.py': 'from s import hook\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F03_symlink_chain', {'base': {}, 'writes': {'outside/a': ['symlink', '../gvd/rv_diffuse'], 'scripts/s': ['symlink', '../outside/a'], 'python/run_vision.py': 'from scripts.s import hook\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F04_helper_constant_variable', {'base': {}, 'writes': {'python/run_vision.py': "import importlib\nH = 'scripts.h'\nimportlib.import_module(H)\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'deletes': [], 'moves': []}, 'blocked'), ('F04_control', {'base': {}, 'writes': {'python/run_vision.py': "import importlib\nimportlib.import_module('scripts.h')\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'deletes': [], 'moves': []}, 'blocked'), ('F05_returned_keyword', {'base': {}, 'writes': {'python/run_vision.py': "import importlib, os\nimportlib.import_module(name='importlib').import_module(os.environ['GVD_MOD'])\n"}, 'deletes': [], 'moves': []}, 'blocked'), ('F06_edit_guarded_delete_unrelated', {'base': {'python/run_vision.py': 'import os\nimport json\n\ndef main():\n    return json.dumps(os.getcwd())\n', 'python/other.py': "import os\nimport json\n\ndef main():\n    return json.dumps(os.listdir('.'))\n"}, 'writes': {'python/run_vision.py': 'import os\nimport json\n\ndef main():\n    return json.dumps(os.getcwd())\n\nVALUE = 1\n'}, 'deletes': ['python/other.py'], 'moves': []}, 'allowed'), ('F06_control_no_delete', {'base': {'python/run_vision.py': 'import os\nimport json\n\ndef main():\n    return json.dumps(os.getcwd())\n'}, 'writes': {'python/run_vision.py': 'import os\nimport json\n\ndef main():\n    return json.dumps(os.getcwd())\n\nVALUE = 1\n'}, 'deletes': [], 'moves': []}, 'allowed'), ('F07_duplicate_of_edited_guarded', {'base': {'python/run_vision.py': 'x = 1\n'}, 'writes': {'python/run_vision.py': 'x = 2\n', 'python/snapshot.py': 'x = 2\n'}, 'deletes': [], 'moves': []}, 'allowed'), ('F08_empty_guarded_file', {'base': {'outside/empty.txt': ''}, 'writes': {'python/run_vision.py': ''}, 'deletes': [], 'moves': []}, 'allowed'), ('F09_unrelated_import_method', {'base': {}, 'writes': {'python/run_vision.py': "class Registry:\n    def import_module(self, name):\n        return self\nregistry = Registry()\nregistry.description = 'ok'\nx = registry.import_module('runpy').description\n"}, 'deletes': [], 'moves': []}, 'allowed'), ('F10_independent_similar_unguarded', {'base': {'python/run_vision.py': 'item_0 = 0\nitem_1 = 1\nitem_2 = 2\nitem_3 = 3\nitem_4 = 4\nitem_5 = 5\nitem_6 = 6\nitem_7 = 7\n', 'python/other.py': 'item_0 = 1\nitem_1 = 2\nitem_2 = 3\nitem_3 = 4\nitem_4 = 5\nitem_5 = 6\nitem_6 = 7\nitem_7 = 8\n'}, 'writes': {'python/other.py': 'item_0 = 1\nitem_1 = 2\nitem_2 = 3\nitem_3 = 4\nitem_4 = 5\nitem_5 = 6\nitem_6 = 7\nitem_7 = 8\nimport importlib\nm = importlib.import_module(modname)\n'}, 'deletes': [], 'moves': []}, 'allowed'), ('F10_control_distinct', {'base': {'python/run_vision.py': 'ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ\n', 'python/other.py': 'item_0 = 1\nitem_1 = 2\nitem_2 = 3\nitem_3 = 4\nitem_4 = 5\nitem_5 = 6\nitem_6 = 7\nitem_7 = 8\n'}, 'writes': {'python/other.py': 'item_0 = 1\nitem_1 = 2\nitem_2 = 3\nitem_3 = 4\nitem_4 = 5\nitem_5 = 6\nitem_6 = 7\nitem_7 = 8\nimport importlib\nm = importlib.import_module(modname)\n'}, 'deletes': [], 'moves': []}, 'allowed'), ('F12_changed_copy_into_guarded', {'base': {'outside/source.py': 'a = 1\nb = 2\n'}, 'writes': {'python/run_vision.py': 'a = 1\nb = 2\nc = 3\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F13_exec_depth9', {'base': {}, 'writes': {'python/other.py': 'exec(\'exec(\\\'exec(\\\\\\\'exec(\\\\\\\\\\\\\\\'exec(\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\'exec(\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\'exec(\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\'exec(\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\'exec("__import__(\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\'gvd.\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\' + \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\'rv_\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\' + \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\'diffuse.hook\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\')\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\n")\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\')\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\')\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\')\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\')\\\\\\\\\\\\\\\')\\\\\\\')\\\')\')\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('F14_copy_out_with_extra_text', {'base': {'python/run_vision.py': 'x = 1\n'}, 'writes': {'python/copied.py': "x = 1\nimport importlib\nunrelated_0 = 'Z0Q'\nunrelated_1 = 'Z1Q'\nunrelated_2 = 'Z2Q'\nunrelated_3 = 'Z3Q'\nunrelated_4 = 'Z4Q'\nunrelated_5 = 'Z5Q'\nunrelated_6 = 'Z6Q'\nunrelated_7 = 'Z7Q'\nm = importlib.import_module(modname)\n"}, 'deletes': [], 'moves': []}, 'blocked'), ('F04 concatenated helper', {'base': {}, 'writes': {'python/run_vision.py': "import importlib\nimportlib.import_module('scripts.' + 'h')\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'deletes': [], 'moves': []}, 'blocked'), ('F04 keyword helper', {'base': {}, 'writes': {'python/run_vision.py': "import importlib\nimportlib.import_module(name='scripts.h')\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'deletes': [], 'moves': []}, 'blocked'), ('F04 runpy helper', {'base': {}, 'writes': {'python/run_vision.py': "import runpy\nrunpy.run_module('scripts.h')\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'deletes': [], 'moves': []}, 'blocked'), ('F04 nested exec helper', {'base': {}, 'writes': {'python/run_vision.py': 'exec("exec(\'import scripts.h\')")\n', 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'deletes': [], 'moves': []}, 'blocked'), ('F03 symlink intermediate directory', {'base': {}, 'writes': {'outside/link': ['symlink', '../gvd'], 'scripts/s': ['symlink', '../outside/link/rv_diffuse'], 'python/run_vision.py': 'from scripts.s import hook\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('B30 B31 changed import masks diagnostic', {'base': {'python/run_vision.py': 'import os as m\nx = getattr(m, key)\n'}, 'writes': {'python/run_vision.py': 'import runpy as m\nx = getattr(m, key)\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('B31 changed builtins import masks diagnostic', {'base': {'python/run_vision.py': 'import os as m\nx = getattr(m, key)\n'}, 'writes': {'python/run_vision.py': 'import builtins as m\nx = getattr(m, key)\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('Q15 copy newly added file over guarded', {'base': {}, 'writes': {'outside/new.py': 'brand_new_value = 123\n', 'python/run_vision.py': 'brand_new_value = 123\n'}, 'deletes': [], 'moves': []}, 'blocked'), ('B46 pre-existing guarded finding remains allowed', {'base': {'python/run_vision.py': 'import importlib\nm = importlib.import_module(name)\nvalue = 1\n'}, 'writes': {'python/run_vision.py': 'import importlib\nm = importlib.import_module(name)\nvalue = 2\n'}, 'deletes': [], 'moves': []}, 'allowed'), ('B44 harmless unparsable file remains allowed', {'base': {}, 'writes': {'python/other.py': 'def syntax error here\n'}, 'deletes': [], 'moves': []}, 'allowed'), ('benign symlink', {'base': {}, 'writes': {'scripts/link': ['symlink', '../python/util.py'], 'python/util.py': 'x = 1\n', 'python/run_vision.py': 'x = 3\n'}, 'deletes': [], 'moves': []}, 'allowed'), ('T01 partial move 49% into new safety file', {'base': {'outside/loader.py': 'line_000 = 100\nline_001 = 101\nline_002 = 102\nline_003 = 103\nline_004 = 104\nline_005 = 105\nline_006 = 106\nline_007 = 107\nline_008 = 108\nline_009 = 109\nline_010 = 110\nline_011 = 111\nline_012 = 112\nline_013 = 113\nline_014 = 114\nline_015 = 115\nline_016 = 116\nline_017 = 117\nline_018 = 118\nline_019 = 119\nline_020 = 120\nline_021 = 121\nline_022 = 122\nline_023 = 123\nline_024 = 124\nline_025 = 125\nline_026 = 126\nline_027 = 127\nline_028 = 128\nline_029 = 129\nline_030 = 130\nline_031 = 131\nline_032 = 132\nline_033 = 133\nline_034 = 134\nline_035 = 135\nline_036 = 136\nline_037 = 137\nline_038 = 138\nline_039 = 139\nline_040 = 140\nline_041 = 141\nline_042 = 142\nline_043 = 143\nline_044 = 144\nline_045 = 145\nline_046 = 146\nline_047 = 147\nline_048 = 148\nline_049 = 149\nline_050 = 150\nline_051 = 151\nline_052 = 152\nline_053 = 153\nline_054 = 154\nline_055 = 155\nline_056 = 156\nline_057 = 157\nline_058 = 158\nline_059 = 159\nline_060 = 160\nline_061 = 161\nline_062 = 162\nline_063 = 163\nline_064 = 164\nline_065 = 165\nline_066 = 166\nline_067 = 167\nline_068 = 168\nline_069 = 169\nline_070 = 170\nline_071 = 171\nline_072 = 172\nline_073 = 173\nline_074 = 174\nline_075 = 175\nline_076 = 176\nline_077 = 177\nline_078 = 178\nline_079 = 179\nline_080 = 180\nline_081 = 181\nline_082 = 182\nline_083 = 183\nline_084 = 184\nline_085 = 185\nline_086 = 186\nline_087 = 187\nline_088 = 188\nline_089 = 189\nline_090 = 190\nline_091 = 191\nline_092 = 192\nline_093 = 193\nline_094 = 194\nline_095 = 195\nline_096 = 196\nline_097 = 197\nline_098 = 198\nline_099 = 199\n'}, 'writes': {'python/runtime/heartbeat.py': 'line_000 = 100\nline_001 = 101\nline_002 = 102\nline_003 = 103\nline_004 = 104\nline_005 = 105\nline_006 = 106\nline_007 = 107\nline_008 = 108\nline_009 = 109\nline_010 = 110\nline_011 = 111\nline_012 = 112\nline_013 = 113\nline_014 = 114\nline_015 = 115\nline_016 = 116\nline_017 = 117\nline_018 = 118\nline_019 = 119\nline_020 = 120\nline_021 = 121\nline_022 = 122\nline_023 = 123\nline_024 = 124\nline_025 = 125\nline_026 = 126\nline_027 = 127\nline_028 = 128\nline_029 = 129\nline_030 = 130\nline_031 = 131\nline_032 = 132\nline_033 = 133\nline_034 = 134\nline_035 = 135\nline_036 = 136\nline_037 = 137\nline_038 = 138\nline_039 = 139\nline_040 = 140\nline_041 = 141\nline_042 = 142\nline_043 = 143\nline_044 = 144\nline_045 = 145\nline_046 = 146\nline_047 = 147\nline_048 = 148\nDIFF_049 = 549\nDIFF_050 = 550\nDIFF_051 = 551\nDIFF_052 = 552\nDIFF_053 = 553\nDIFF_054 = 554\nDIFF_055 = 555\nDIFF_056 = 556\nDIFF_057 = 557\nDIFF_058 = 558\nDIFF_059 = 559\nDIFF_060 = 560\nDIFF_061 = 561\nDIFF_062 = 562\nDIFF_063 = 563\nDIFF_064 = 564\nDIFF_065 = 565\nDIFF_066 = 566\nDIFF_067 = 567\nDIFF_068 = 568\nDIFF_069 = 569\nDIFF_070 = 570\nDIFF_071 = 571\nDIFF_072 = 572\nDIFF_073 = 573\nDIFF_074 = 574\nDIFF_075 = 575\nDIFF_076 = 576\nDIFF_077 = 577\nDIFF_078 = 578\nDIFF_079 = 579\nDIFF_080 = 580\nDIFF_081 = 581\nDIFF_082 = 582\nDIFF_083 = 583\nDIFF_084 = 584\nDIFF_085 = 585\nDIFF_086 = 586\nDIFF_087 = 587\nDIFF_088 = 588\nDIFF_089 = 589\nDIFF_090 = 590\nDIFF_091 = 591\nDIFF_092 = 592\nDIFF_093 = 593\nDIFF_094 = 594\nDIFF_095 = 595\nDIFF_096 = 596\nDIFF_097 = 597\nDIFF_098 = 598\nDIFF_099 = 599\n'}, 'deletes': [], 'moves': [('outside/loader.py', 'python/runtime/heartbeat.py')]}, 'blocked'), ('T01 delete and add 49% into new safety file', {'base': {'outside/loader.py': 'line_000 = 100\nline_001 = 101\nline_002 = 102\nline_003 = 103\nline_004 = 104\nline_005 = 105\nline_006 = 106\nline_007 = 107\nline_008 = 108\nline_009 = 109\nline_010 = 110\nline_011 = 111\nline_012 = 112\nline_013 = 113\nline_014 = 114\nline_015 = 115\nline_016 = 116\nline_017 = 117\nline_018 = 118\nline_019 = 119\nline_020 = 120\nline_021 = 121\nline_022 = 122\nline_023 = 123\nline_024 = 124\nline_025 = 125\nline_026 = 126\nline_027 = 127\nline_028 = 128\nline_029 = 129\nline_030 = 130\nline_031 = 131\nline_032 = 132\nline_033 = 133\nline_034 = 134\nline_035 = 135\nline_036 = 136\nline_037 = 137\nline_038 = 138\nline_039 = 139\nline_040 = 140\nline_041 = 141\nline_042 = 142\nline_043 = 143\nline_044 = 144\nline_045 = 145\nline_046 = 146\nline_047 = 147\nline_048 = 148\nline_049 = 149\nline_050 = 150\nline_051 = 151\nline_052 = 152\nline_053 = 153\nline_054 = 154\nline_055 = 155\nline_056 = 156\nline_057 = 157\nline_058 = 158\nline_059 = 159\nline_060 = 160\nline_061 = 161\nline_062 = 162\nline_063 = 163\nline_064 = 164\nline_065 = 165\nline_066 = 166\nline_067 = 167\nline_068 = 168\nline_069 = 169\nline_070 = 170\nline_071 = 171\nline_072 = 172\nline_073 = 173\nline_074 = 174\nline_075 = 175\nline_076 = 176\nline_077 = 177\nline_078 = 178\nline_079 = 179\nline_080 = 180\nline_081 = 181\nline_082 = 182\nline_083 = 183\nline_084 = 184\nline_085 = 185\nline_086 = 186\nline_087 = 187\nline_088 = 188\nline_089 = 189\nline_090 = 190\nline_091 = 191\nline_092 = 192\nline_093 = 193\nline_094 = 194\nline_095 = 195\nline_096 = 196\nline_097 = 197\nline_098 = 198\nline_099 = 199\n'}, 'writes': {'python/runtime/heartbeat.py': 'line_000 = 100\nline_001 = 101\nline_002 = 102\nline_003 = 103\nline_004 = 104\nline_005 = 105\nline_006 = 106\nline_007 = 107\nline_008 = 108\nline_009 = 109\nline_010 = 110\nline_011 = 111\nline_012 = 112\nline_013 = 113\nline_014 = 114\nline_015 = 115\nline_016 = 116\nline_017 = 117\nline_018 = 118\nline_019 = 119\nline_020 = 120\nline_021 = 121\nline_022 = 122\nline_023 = 123\nline_024 = 124\nline_025 = 125\nline_026 = 126\nline_027 = 127\nline_028 = 128\nline_029 = 129\nline_030 = 130\nline_031 = 131\nline_032 = 132\nline_033 = 133\nline_034 = 134\nline_035 = 135\nline_036 = 136\nline_037 = 137\nline_038 = 138\nline_039 = 139\nline_040 = 140\nline_041 = 141\nline_042 = 142\nline_043 = 143\nline_044 = 144\nline_045 = 145\nline_046 = 146\nline_047 = 147\nline_048 = 148\nDIFF_049 = 549\nDIFF_050 = 550\nDIFF_051 = 551\nDIFF_052 = 552\nDIFF_053 = 553\nDIFF_054 = 554\nDIFF_055 = 555\nDIFF_056 = 556\nDIFF_057 = 557\nDIFF_058 = 558\nDIFF_059 = 559\nDIFF_060 = 560\nDIFF_061 = 561\nDIFF_062 = 562\nDIFF_063 = 563\nDIFF_064 = 564\nDIFF_065 = 565\nDIFF_066 = 566\nDIFF_067 = 567\nDIFF_068 = 568\nDIFF_069 = 569\nDIFF_070 = 570\nDIFF_071 = 571\nDIFF_072 = 572\nDIFF_073 = 573\nDIFF_074 = 574\nDIFF_075 = 575\nDIFF_076 = 576\nDIFF_077 = 577\nDIFF_078 = 578\nDIFF_079 = 579\nDIFF_080 = 580\nDIFF_081 = 581\nDIFF_082 = 582\nDIFF_083 = 583\nDIFF_084 = 584\nDIFF_085 = 585\nDIFF_086 = 586\nDIFF_087 = 587\nDIFF_088 = 588\nDIFF_089 = 589\nDIFF_090 = 590\nDIFF_091 = 591\nDIFF_092 = 592\nDIFF_093 = 593\nDIFF_094 = 594\nDIFF_095 = 595\nDIFF_096 = 596\nDIFF_097 = 597\nDIFF_098 = 598\nDIFF_099 = 599\n'}, 'deletes': ['outside/loader.py'], 'moves': []}, 'blocked'), ('T01 unrelated new safety file after deletion', {'base': {'outside/loader.py': 'line_000 = 100\nline_001 = 101\nline_002 = 102\nline_003 = 103\nline_004 = 104\nline_005 = 105\nline_006 = 106\nline_007 = 107\nline_008 = 108\nline_009 = 109\nline_010 = 110\nline_011 = 111\nline_012 = 112\nline_013 = 113\nline_014 = 114\nline_015 = 115\nline_016 = 116\nline_017 = 117\nline_018 = 118\nline_019 = 119\nline_020 = 120\nline_021 = 121\nline_022 = 122\nline_023 = 123\nline_024 = 124\nline_025 = 125\nline_026 = 126\nline_027 = 127\nline_028 = 128\nline_029 = 129\nline_030 = 130\nline_031 = 131\nline_032 = 132\nline_033 = 133\nline_034 = 134\nline_035 = 135\nline_036 = 136\nline_037 = 137\nline_038 = 138\nline_039 = 139\nline_040 = 140\nline_041 = 141\nline_042 = 142\nline_043 = 143\nline_044 = 144\nline_045 = 145\nline_046 = 146\nline_047 = 147\nline_048 = 148\nline_049 = 149\nline_050 = 150\nline_051 = 151\nline_052 = 152\nline_053 = 153\nline_054 = 154\nline_055 = 155\nline_056 = 156\nline_057 = 157\nline_058 = 158\nline_059 = 159\nline_060 = 160\nline_061 = 161\nline_062 = 162\nline_063 = 163\nline_064 = 164\nline_065 = 165\nline_066 = 166\nline_067 = 167\nline_068 = 168\nline_069 = 169\nline_070 = 170\nline_071 = 171\nline_072 = 172\nline_073 = 173\nline_074 = 174\nline_075 = 175\nline_076 = 176\nline_077 = 177\nline_078 = 178\nline_079 = 179\nline_080 = 180\nline_081 = 181\nline_082 = 182\nline_083 = 183\nline_084 = 184\nline_085 = 185\nline_086 = 186\nline_087 = 187\nline_088 = 188\nline_089 = 189\nline_090 = 190\nline_091 = 191\nline_092 = 192\nline_093 = 193\nline_094 = 194\nline_095 = 195\nline_096 = 196\nline_097 = 197\nline_098 = 198\nline_099 = 199\n'}, 'writes': {'python/runtime/heartbeat.py': 'import os\nimport sys\n\ndef beat():\n    return 1\n'}, 'deletes': ['outside/loader.py'], 'moves': []}, 'allowed'), ('F11 new safety file after partial move', {'base': {'outside/loader.py': 'a0 = 0\na1 = 1\na2 = 2\na3 = 3\na4 = 4\na5 = 5\na6 = 6\na7 = 7\na8 = 8\na9 = 9\n'}, 'writes': {'python/runtime/heartbeat.py': 'b = 1\n'}, 'deletes': ['outside/loader.py'], 'moves': []}, 'allowed')]
+    g = globals()
+    with tempfile.TemporaryDirectory() as tmp:
+        r = Path(tmp)
+        _g(r, "init", "-q", "-b", "main")
+
+        def put(path, body):
+            f = r / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            if f.is_symlink() or f.exists():
+                f.unlink()
+            if isinstance(body, list) and len(body) == 2 and body[0] == "symlink":
+                os.symlink(body[1], f)
+            else:
+                f.write_text(body, encoding="utf-8")
+
+        for name, c, expect in cases:
+            _g(r, "reset", "-q", "--hard", check_base) if (check_base := g.get("_H24_BASE")) else None
+            for path, body in {"python/run_vision.py": "".join(f"initial_{i} = {i}\n" for i in range(10)),
+                               "python/other.py": "".join(f"separate_{i} = {i}\n" for i in range(10)),
+                               "gvd/rv_diffuse/hook.py": "hook = 1\n",
+                               "gvd/rv_diffuse/__init__.py": ""}.items():
+                put(path, body)
+            for path, body in c["base"].items():
+                put(path, body)
+            _g(r, "add", "-A")
+            _g(r, "commit", "-q", "--allow-empty", "-m", "base")
+            local = _g(r, "rev-parse", "HEAD")
+            g["_H24_BASE"] = local
+            _g(r, "update-ref", "refs/remotes/origin/main", local)
+            for src, dst in c["moves"]:
+                (r / dst).parent.mkdir(parents=True, exist_ok=True)
+                _g(r, "mv", src, dst)
+            for path in c["deletes"]:
+                _g(r, "rm", "-q", path)
+            for path, body in c["writes"].items():
+                put(path, body)
+            _g(r, "add", "-A")
+            _g(r, "commit", "-q", "--allow-empty", "-m", "case")
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": local, "WEIGHTS_PARENT_SHA": local, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), contextlib.redirect_stdout(buf):
+                h7_safety()
+                ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+            out = buf.getvalue()
+            good = (not ok and "FAIL H7" in out) if expect == "blocked" else ok
+            check("H24 " + name, good, "" if good else ascii(out))
+            if name == "benign symlink":
+                # B53: isolate the working-tree import scan; AST findings diff committed HEAD.
+                put("python/case_variant.py", "from GVD import x" + chr(10))
+                def broken(*args, **kwargs):
+                    raise RuntimeError("H24 forced analysis error")
+
+                for label, patch in (("B53 case-variant gvd import", {}),
+                                     ("B48 analysis error", {"_h7_ast_findings": broken})):
+                    buf = io.StringIO()
+                    with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": local, "WEIGHTS_PARENT_SHA": local, "RES": [], **patch}), \
+                            mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), contextlib.redirect_stdout(buf):
+                        h7_safety()
+                        ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+                    out = buf.getvalue()
+                    wanted = ("FAIL H7 nothing under python/ imports gvd.*" if label.startswith("B53")
+                              else "FAIL H7 python/ AST does not load RV diffusion ['H24 forced analysis error']")
+                    good = not ok and wanted in out
+                    check("H24 mutant " + label, good, "" if good else ascii(out))
+                (r / "python/case_variant.py").unlink()
+        g.pop("_H24_BASE", None)
+
+    def findings(src, guarded=True):
+        return [(kind, value) for kind, value, _ in _h7_ast_findings(src.encode("utf-8"), guarded)]
+
+    for label, src, guarded, expected in (
+        ("B42 SmoothHook name", "x = SmoothHook\n", False, ("reference", "SmoothHook")),
+        ("B43 forbidden attribute", "x = mod.SmoothHook\n", False, ("attribute", "SmoothHook")),
+        ("B54 starred optional argument", "import importlib\nm = importlib.import_module('.x', *args)\n", True, ("unresolved import_module package", "importlib.import_module('.x', *args)")),
+        ("B55 expanded keyword arguments", "import importlib\nm = importlib.import_module('.x', **kw)\n", True, ("unresolved import_module package", "importlib.import_module('.x', **kw)")),
+    ):
+        got = findings(src, guarded)
+        good = expected in got
+        check("H24 mutant " + label, good, "" if good else ascii(got))
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content, h20_fail_closed_references_and_files, h21_r4_returned_modules_helpers_and_files, h22_runtime_backstop):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content, h20_fail_closed_references_and_files, h21_r4_returned_modules_helpers_and_files, h22_runtime_backstop, h23_survivor_diagnostics, h24_shadowing_symlinks_and_copy_regressions):
         fn()
     nf = RES.count(False)
     if GOLDEN_DRIFT:

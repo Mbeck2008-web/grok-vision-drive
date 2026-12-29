@@ -110,6 +110,72 @@ def check_camera_kwargs_invariants() -> None:
     print("camera kwargs invariants ok: attached, vehicle-space dir (1.38 defaults)")
 
 
+def check_collector_camera_vehicle_space() -> None:
+    import types
+    from unittest.mock import patch
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import collect_scene_lanes as collect
+
+    made: dict[str, dict] = {}
+    bng = types.SimpleNamespace()
+    vehicle = object()
+
+    class _Cam:
+        def __init__(self, name, got_bng, got_vehicle, **kwargs):
+            assert got_bng is bng and got_vehicle is vehicle
+            made[name] = kwargs
+
+    sensors = types.ModuleType("beamngpy.sensors")
+    sensors.Camera = _Cam
+    beamngpy = types.ModuleType("beamngpy")
+    beamngpy.sensors = sensors
+
+    # Independent expected vectors in BeamNG vehicle space:
+    # GVD (+X right, +Y forward, +Z up) -> (+X left, +Y back, +Z up).
+    cams = [
+        ("main", 90.0, 0.0, (-1.0, 0.0, 0.0), (0.0, 0.0, 1.0)),
+        ("narrow", 0.0, 0.0, (0.0, -1.0, 0.0), (0.0, 0.0, 1.0)),
+        ("rear", 180.0, 0.0, (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        ("pillarL", -90.0, -30.0, (0.8660254037844386, 0.0, -0.5), (0.5, 0.0, 0.8660254037844386)),
+    ]
+    cfg = {
+        "origin_offset": [0.1, 0.2, 0.3],
+        "cameras": [
+            {"id": cid, "pos_m": [0.3, 1.2, 1.4], "yaw_deg": yaw, "pitch_deg": pitch}
+            for cid, yaw, pitch, _, _ in cams
+        ],
+        "chase_camera": {
+            "enabled": True,
+            "pos_m": [-0.4, -8.0, 4.0],
+            "yaw_deg": 0.0,
+            "pitch_deg": -30.0,
+        },
+    }
+    with patch.dict(sys.modules, {"beamngpy": beamngpy, "beamngpy.sensors": sensors}):
+        attached = collect._attach_cameras(bng, vehicle, cfg)
+
+    expected = {
+        cid: ((-0.4, -1.4, 1.7), direction, up)
+        for cid, _, _, direction, up in cams
+    }
+    expected["chase"] = (
+        (0.4, 8.0, 4.0),
+        (0.0, -0.8660254037844386, -0.5),
+        (0.0, -0.5, 0.8660254037844386),
+    )
+    assert set(attached) == set(expected), attached
+    for cid, (pos, direction, up) in expected.items():
+        kw = made[f"gvd_collect_{cid}"]
+        for key, want in (("pos", pos), ("dir", direction), ("up", up)):
+            got = tuple(kw[key])
+            assert len(got) == 3 and all(abs(a - b) < 1e-9 for a, b in zip(got, want)), (
+                cid, key, got, want
+            )
+        assert "is_static" not in kw and "is_dir_world_space" not in kw, (cid, kw)
+    print("collector camera attachment ok: pos, dir and up in BeamNG vehicle space")
+
+
 def check_camera_signature_138() -> None:
     v = _installed_beamngpy_138()
     if v is None:
@@ -173,6 +239,7 @@ def main() -> int:
     check_hold_gate_pin()
     check_pipeline_gate()
     check_camera_kwargs_invariants()
+    check_collector_camera_vehicle_space()
     check_camera_signature_138()
     check_sensor_signatures_138()
     check_set_line_signature_138()

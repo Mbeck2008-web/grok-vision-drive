@@ -1758,6 +1758,246 @@ def check_rework2(tmp: Path) -> None:
 
 
 
+def check_rework3(tmp: Path) -> None:
+    """Safe model saves, flush ordering, unique temp names, and preserved permissions."""
+    import contextlib
+    import io
+    from unittest import mock
+
+    root = tmp / "rework3"
+    root.mkdir(exist_ok=True)
+    h, _, _ = _head()
+    A = _recs(30, 41)
+    B = _recs(30, 42, shift=0.5)
+    pa, pb = root / "A.json", root / "B.json"
+    pa.write_text(json.dumps(A), encoding="utf-8")
+    pb.write_text(json.dumps(B), encoding="utf-8")
+    args = ["--records", "A=" + str(pa), "--records", "B=" + str(pb)]
+
+    def folder(name: str) -> Path:
+        p = root / name
+        p.mkdir()
+        return p
+
+    def names(d: Path) -> list:
+        # Include dangling symlinks.
+        return sorted(os.listdir(d))
+
+    def run_cli(extra: list) -> None:
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = fc.main([*args, *extra])
+        assert rc == 0, rc
+
+    # Each writer writes to an arbitrary destination through its public entry point.
+    def save(p: Path) -> None:
+        fc.save_head(h, p)
+
+    def report(p: Path) -> None:
+        run_cli(["--out", str(p)])
+
+    def dump(p: Path) -> None:
+        run_cli(["--dump-records", str(p), "--out", str(root / "separate_report.json")])
+
+    writers = [("save_head", save), ("out", report), ("dump_records", dump)]
+    expected_model = json.dumps(h.to_dict(), indent=1, sort_keys=True)
+
+    def content_ok(kind: str, p: Path, previous: bytes = b"previous") -> None:
+        assert p.read_bytes() != previous, kind
+        got = json.loads(p.read_text(encoding="utf-8"))
+        if kind == "save_head":
+            assert fc.load_head(p).to_dict() == h.to_dict()
+            assert p.read_text(encoding="ascii") == expected_model
+        elif kind == "out":
+            assert len(got["directions"]) == 2
+        else:
+            assert set(got) == {"A", "B"}
+
+    # --model-dir leaves an unrelated pre-existing <model>.tmp file untouched.
+    d = folder("unrelated")
+    models = d / "models"
+    models.mkdir()
+    for a in ("A", "B"):
+        (models / ("epistemic_head_fit_" + a + ".json.tmp")).write_bytes(b"UNRELATED " + a.encode())
+    run_cli(["--model-dir", str(models), "--out", str(d / "report.json")])
+    for a in ("A", "B"):
+        m = models / ("epistemic_head_fit_" + a + ".json")
+        assert (models / (m.name + ".tmp")).exists(), "pre-existing temp-named file was consumed"
+        assert (models / (m.name + ".tmp")).read_bytes() == b"UNRELATED " + a.encode()
+        fc.load_head(m)
+    assert len(names(models)) == 4, names(models)
+
+    for i, (kind, write) in enumerate(writers):
+        d = folder("symlink_%d" % i)
+        dest = d / "target.json"
+        other = d / "target.json.tmp"
+        victim = d / "victim.txt"
+        victim.write_bytes(b"VICTIM")
+        dest.write_bytes(b"previous")
+        try:
+            other.symlink_to(victim)
+        except (OSError, NotImplementedError) as exc:
+            if os.name == "nt":
+                skip_check("rework3_symlinks", "symlinks unavailable on this Windows host: %s" % exc)
+            else:
+                raise
+        else:
+            write(dest)
+            assert victim.read_bytes() == b"VICTIM", "%s wrote through a symlink at the temp name" % kind
+            assert other.is_symlink() and other.read_bytes() == b"VICTIM"
+            content_ok(kind, dest)
+            assert names(d) == ["target.json", "target.json.tmp", "victim.txt"], names(d)
+
+            # A symlink at the destination is replaced; its target is not written through.
+            dest.unlink()
+            dest.symlink_to(victim)
+            write(dest)
+            assert victim.read_bytes() == b"VICTIM", "%s wrote through a symlink at the destination" % kind
+            assert not dest.is_symlink() and dest.is_file()
+            content_ok(kind, dest)
+            assert names(d) == ["target.json", "target.json.tmp", "victim.txt"], names(d)
+
+    # Failures during serialization, fsync, and replacement clean up and preserve the model.
+    def bad_dump(obj, fh, **kw):
+        fh.write('{"partial":')
+        raise OSError("simulated failure")
+
+    def bad_io(*a, **kw):
+        raise OSError("simulated failure")
+
+    for stage, owner, attr, fail in (
+        ("dump", fc.json, "dump", bad_dump),
+        ("fsync", fc.os, "fsync", bad_io),
+        ("replace", fc.os, "replace", bad_io),
+    ):
+        for existing in (True, False):
+            d = folder("fail_%s_%d" % (stage, int(existing)))
+            m = d / "head.json"
+            if existing:
+                m.write_bytes(b"previous")
+            other = d / "head.json.tmp"
+            other.write_bytes(b"UNRELATED")
+            with mock.patch.object(owner, attr, fail):
+                try:
+                    fc.save_head(h, m)
+                except OSError as exc:
+                    assert str(exc) == "simulated failure", exc
+                else:
+                    raise AssertionError("save_head ignored %s failure" % stage)
+            expected = ["head.json", "head.json.tmp"] if existing else ["head.json.tmp"]
+            assert names(d) == expected, (stage, names(d))
+            assert other.read_bytes() == b"UNRELATED"
+            if existing:
+                assert m.read_bytes() == b"previous"
+
+    # Flush must happen before fsync, and fsync must happen before close and replace.
+    for i, (kind, write) in enumerate(writers):
+        d = folder("flush_%d" % i)
+        dest = d / "target.json"
+        events = []
+        real_fdopen, real_fsync, real_replace = os.fdopen, os.fsync, os.replace
+
+        class Wrapped:
+            def __init__(self, fh):
+                self._fh = fh
+
+            def __enter__(self):
+                self._fh.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                events.append(("close", None, None))
+                return self._fh.__exit__(*exc)
+
+            def write(self, s):
+                return self._fh.write(s)
+
+            def flush(self):
+                self._fh.flush()
+                events.append(("flush", None, None))
+
+            def fileno(self):
+                return self._fh.fileno()
+
+            def __getattr__(self, name):
+                return getattr(self._fh, name)
+
+        def fdopen(fd, *a, **kw):
+            return Wrapped(real_fdopen(fd, *a, **kw))
+
+        def fsync(fd):
+            data = None
+            st = os.fstat(fd)
+            for p in list(d.iterdir()) + list(root.iterdir()):
+                ps = p.stat()
+                if p.is_file() and (ps.st_dev, ps.st_ino) == (st.st_dev, st.st_ino):
+                    data = p.read_bytes()
+                    break
+            events.append(("fsync", None, data))
+            return real_fsync(fd)
+
+        def replace(src, dst):
+            events.append(("replace", str(dst), None))
+            return real_replace(src, dst)
+
+        with mock.patch.object(fc.os, "fdopen", fdopen), mock.patch.object(fc.os, "fsync", fsync), \
+                mock.patch.object(fc.os, "replace", replace):
+            write(dest)
+
+        seq = [e[0] for e in events]
+        writes = 2 if kind == "dump_records" else 1
+        assert seq == ["flush", "fsync", "close", "replace"] * writes, (kind, "flush must precede fsync", seq)
+        outputs = [dest] + ([root / "separate_report.json"] if kind == "dump_records" else [])
+        for j, output in enumerate(outputs):
+            synced = events[4 * j + 1][2]
+            assert synced == output.read_bytes() and synced, (kind, "fsync occurred before buffered data was flushed")
+
+    # Stale temp-looking files neither block the write nor get consumed or removed.
+    for i, (kind, write) in enumerate(writers):
+        d = folder("stale_%d" % i)
+        dest = d / "r.json"
+        stale = [
+            d / "r.json.tmp",
+            d / ".r.json.fixed.tmp",
+            d / ".r.json.tmp",
+            d / ".r.json.0.tmp",
+            d / (".r.json." + "0" * 32 + ".tmp"),
+        ]
+        for j, p in enumerate(stale):
+            p.write_bytes(("stale %d" % j).encode("ascii"))
+        dest.write_bytes(b"previous")
+        real_open = os.open
+        attempts = []
+
+        def bounded_open(path, flags, *a, **kw):
+            if flags & os.O_CREAT:
+                attempts.append(str(path))
+                if len(attempts) > 20:
+                    raise AssertionError("temp-file creation did not finish within 20 attempts: %r" % attempts[:3])
+            return real_open(path, flags, *a, **kw)
+
+        with mock.patch.object(fc.os, "open", bounded_open):
+            write(dest)
+        assert 1 <= len(attempts) <= 20, (kind, attempts)
+        content_ok(kind, dest)
+        for j, p in enumerate(stale):
+            assert p.is_file() and p.read_bytes() == ("stale %d" % j).encode("ascii"), (kind, p.name)
+        assert names(d) == sorted(["r.json"] + [p.name for p in stale]), names(d)
+
+    # Windows chmod semantics differ (only the read-only flag), so check POSIX modes elsewhere.
+    if sys.platform == "win32":
+        skip_check("rework3_file_mode", "Windows chmod semantics differ from POSIX")
+    else:
+        for i, (kind, write) in enumerate(writers):
+            d = folder("mode_%d" % i)
+            dest = d / "private.json"
+            dest.write_bytes(b"previous")
+            os.chmod(dest, 0o600)
+            write(dest)
+            content_ok(kind, dest)
+            assert (dest.stat().st_mode & 0o777) == 0o600, (kind, oct(dest.stat().st_mode & 0o777))
+
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -1784,6 +2024,7 @@ def main() -> None:
             lambda: check_fitter_survivor_pins(tmp),
             lambda: check_rework_survivors(tmp),
             lambda: check_rework2(tmp),
+            lambda: check_rework3(tmp),
             check_metrics,
             check_future_ego_reference,
             check_progress_and_detection_audit,

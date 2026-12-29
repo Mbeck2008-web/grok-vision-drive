@@ -167,13 +167,10 @@ def records_to_xy(recs: list[dict], tol_m: float = eh.CONSISTENCY_TOL_M) -> tupl
 
 
 def save_head(head: eh.EpistemicFusedHead, path: str | Path) -> None:
-    tmp = str(path) + ".tmp"
-    with open(tmp, "w", encoding="ascii") as fh:
-        json.dump(head.to_dict(), fh, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    _write_json_atomic(path, head.to_dict(), encoding="ascii", indent=1, sort_keys=True)
 
 
-def _write_json_atomic(path: str | Path, obj: Any, **kw: Any) -> None:
+def _write_json_atomic(path: str | Path, obj: Any, *, encoding: str = "utf-8", **kw: Any) -> None:
     """Write strict JSON to a unique temp file beside path, fsync, then replace."""
     path = Path(path)
     # os.open applies the process umask, so a new file gets the same mode as a normal open().
@@ -185,7 +182,7 @@ def _write_json_atomic(path: str | Path, obj: Any, **kw: Any) -> None:
         except FileExistsError:
             continue
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
             json.dump(obj, fh, allow_nan=False, **kw)
             fh.flush()
             os.fsync(fh.fileno())

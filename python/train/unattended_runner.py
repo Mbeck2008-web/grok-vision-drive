@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import datetime
 import json
@@ -257,6 +258,18 @@ def append_jsonl(path: str | os.PathLike[str], record: dict[str, Any]) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     clean = sanitize_json_value(record)
     line = json.dumps(clean, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n"
+    # Repair a crash-truncated tail: if the file is non-empty and does not end with a
+    # newline, terminate the partial line first so the new record starts on its own line
+    # (the partial tail is then counted as one corrupt line by read_jsonl_tolerant).
+    if target.exists() and target.is_file() and target.stat().st_size > 0:
+        with open(target, "rb+") as rfh:
+            rfh.seek(-1, os.SEEK_END)
+            last = rfh.read(1)
+            if last != b"\n":
+                rfh.seek(0, os.SEEK_END)
+                rfh.write(b"\n")
+                rfh.flush()
+                os.fsync(rfh.fileno())
     with open(target, "a", encoding="utf-8") as fh:
         fh.write(line)
         fh.flush()
@@ -308,8 +321,93 @@ def is_pid_alive(pid: Any) -> bool:
     return True
 
 
+_LOCK_THREAD_REGISTRY: dict[str, threading.Lock] = {}
+_LOCK_THREAD_REGISTRY_GUARD = threading.Lock()
+
+
+def _resolved_lock_key(lock_path: Path) -> str:
+    try:
+        return os.path.normcase(str(lock_path.resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(lock_path)))
+
+
+def _thread_lock_for(key: str) -> threading.Lock:
+    with _LOCK_THREAD_REGISTRY_GUARD:
+        lk = _LOCK_THREAD_REGISTRY.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _LOCK_THREAD_REGISTRY[key] = lk
+        return lk
+
+
+def _guard_path_for(lock_path: Path) -> Path:
+    return lock_path.with_name(lock_path.name + ".guard")
+
+
+@contextlib.contextmanager
+def _lock_critical_section(lock_path: Path):
+    """Serialize lock state transitions across threads and processes.
+
+    Takes the per-resolved-path in-process threading.Lock, then an OS advisory
+    exclusive lock on the companion guard file `<lock_path>.guard` (opened fresh
+    per operation, released and closed in `finally`). The guard file itself is
+    never unlinked, so every participant locks the same inode.
+    """
+    key = _resolved_lock_key(lock_path)
+    tlock = _thread_lock_for(key)
+    tlock.acquire()
+    fd: int | None = None
+    locked = False
+    try:
+        guard = _guard_path_for(lock_path)
+        guard.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(guard), os.O_CREAT | os.O_RDWR, 0o644)
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(fd).st_size < 1:
+                os.write(fd, b"\0")
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.01)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
+        yield
+    finally:
+        if fd is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tlock.release()
+
+
 class GpuJobLock:
-    """Single-GPU atomic lockfile with live-PID rejection and stale lock takeover."""
+    """Single-GPU lockfile with live-PID rejection and serialized stale takeover.
+
+    Every state transition (acquire, stale takeover, release, transfer_pid) runs
+    inside `_lock_critical_section` (in-process threading.Lock + OS advisory lock
+    on `<lock_path>.guard`), re-reads the lockfile payload inside that section,
+    and only then unlinks / creates, so there is no unlink-by-path TOCTOU window
+    between cooperating processes.
+    """
 
     def __init__(
         self,
@@ -326,6 +424,8 @@ class GpuJobLock:
         self.stale_corrupt_grace_s = float(stale_corrupt_grace_s)
         self._pid_alive = pid_alive_fn or is_pid_alive
         self.token = uuid.uuid4().hex
+        self._token = self.token
+        self._pid: int | None = None
         self._acquired = False
 
     def _read_lock_payload(self) -> dict[str, Any] | None:
@@ -335,6 +435,37 @@ class GpuJobLock:
             return data if isinstance(data, dict) else None
         except Exception:
             return None
+
+    def _create_locked(self, encoded: bytes, owner_pid: int) -> None:
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            view = memoryview(encoded)
+            total = 0
+            while total < len(encoded):
+                written = os.write(fd, view[total:])
+                if written <= 0:
+                    raise OSError("short write while writing GPU lock file")
+                total += written
+            os.fsync(fd)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.unlink(str(self.lock_path))
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        self._pid = owner_pid
+        self._acquired = True
+
+    def _unlink_lock(self) -> None:
+        try:
+            os.unlink(str(self.lock_path))
+        except FileNotFoundError:
+            pass
 
     def acquire(self, *, pid: int | None = None, max_attempts: int = 8) -> "GpuJobLock":
         owner_pid = os.getpid() if pid is None else _validate_positive_int(pid, "pid")
@@ -351,16 +482,18 @@ class GpuJobLock:
         encoded = (json.dumps(sanitize_json_value(payload), allow_nan=False, sort_keys=True) + "\n").encode("utf-8")
 
         for _ in range(max(1, max_attempts)):
-            fd: int | None = None
-            try:
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-                os.write(fd, encoded)
-                os.fsync(fd)
-                os.close(fd)
-                fd = None
-                self._acquired = True
-                return self
-            except FileExistsError:
+            wait = False
+            with _lock_critical_section(self.lock_path):
+                try:
+                    self._create_locked(encoded, owner_pid)
+                    return self
+                except FileExistsError:
+                    pass
+                # Lock exists: inspect the exact file present, inside the critical section.
+                try:
+                    st = self.lock_path.stat()
+                except FileNotFoundError:
+                    continue
                 data = self._read_lock_payload()
                 if data is not None and "pid" in data:
                     holder_pid = data.get("pid")
@@ -369,60 +502,79 @@ class GpuJobLock:
                             f"GPU lock {self.lock_path} held by live PID {holder_pid} "
                             f"(job={data.get('job_name')!r}, run_id={data.get('run_id')!r})"
                         )
-                    # Dead PID -> stale lock, remove and retry atomically
+                    # Dead PID -> stale. Re-verify identity, then unlink + create while
+                    # still inside the critical section.
+                    if self._read_lock_payload() != data:
+                        continue
+                    self._unlink_lock()
                     try:
-                        os.unlink(str(self.lock_path))
-                    except FileNotFoundError:
-                        pass
-                    continue
+                        self._create_locked(encoded, owner_pid)
+                    except FileExistsError:
+                        continue
+                    return self
 
-                # Corrupt or empty lock file: remove if older than grace period
-                try:
-                    age_s = time.time() - self.lock_path.stat().st_mtime
-                except FileNotFoundError:
-                    continue
+                # Corrupt or empty lock file: remove only if older than grace period.
+                age_s = time.time() - st.st_mtime
                 if age_s >= self.stale_corrupt_grace_s:
                     try:
-                        os.unlink(str(self.lock_path))
+                        st2 = self.lock_path.stat()
                     except FileNotFoundError:
-                        pass
-                    continue
-                time.sleep(0.05)
-            except BaseException:
-                if fd is not None:
+                        continue
+                    if (st2.st_ino, st2.st_mtime_ns, st2.st_size) != (st.st_ino, st.st_mtime_ns, st.st_size):
+                        continue
+                    if self._read_lock_payload() is not None:
+                        continue
+                    self._unlink_lock()
                     try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                raise
+                        self._create_locked(encoded, owner_pid)
+                    except FileExistsError:
+                        continue
+                    return self
+                wait = True
+            if wait:
+                time.sleep(0.05)
 
         raise GpuLockError(f"failed to acquire GPU lock {self.lock_path} after {max_attempts} attempts")
 
+    def _owned_by_self(self, data: dict[str, Any] | None) -> bool:
+        if data is None or self._pid is None:
+            return False
+        return data.get("pid") == self._pid and data.get("token") == self._token
+
     def transfer_pid(self, new_pid: int) -> None:
-        """Atomically update the lockfile PID after spawning a detached child process."""
+        """Update the lockfile PID after spawning a detached child process.
+
+        Only the instance that acquired the lock (same pid + token recorded in the
+        lockfile) may transfer it; any other instance raises GpuLockError.
+        """
         valid_pid = _validate_positive_int(new_pid, "new_pid")
-        data = self._read_lock_payload()
-        if data is None or data.get("token") != self.token:
-            raise GpuLockError(f"cannot transfer GPU lock {self.lock_path}: not owned by caller")
-        data["pid"] = valid_pid
-        atomic_write_json(self.lock_path, data)
-        self._acquired = False
+        with _lock_critical_section(self.lock_path):
+            data = self._read_lock_payload()
+            if not self._acquired or not self._owned_by_self(data):
+                raise GpuLockError(f"cannot transfer GPU lock {self.lock_path}: not owned by caller")
+            assert data is not None
+            data["pid"] = valid_pid
+            atomic_write_json(self.lock_path, data)
+            self._acquired = False
 
     def release(self) -> bool:
-        """Release lock only if still owned by this PID and token."""
+        """Release lock only if the lockfile still records this instance's pid and token."""
         if not self._acquired:
             return False
-        self._acquired = False
-        data = self._read_lock_payload()
-        if data is None:
-            return False
-        if data.get("pid") != os.getpid() or data.get("token") != self.token:
-            return False
-        try:
-            os.unlink(str(self.lock_path))
-            return True
-        except FileNotFoundError:
-            return False
+        with _lock_critical_section(self.lock_path):
+            if not self._acquired:
+                return False
+            self._acquired = False
+            data = self._read_lock_payload()
+            if data is None:
+                return False
+            if data.get("pid") != self._pid or data.get("token") != self._token:
+                return False
+            try:
+                os.unlink(str(self.lock_path))
+                return True
+            except FileNotFoundError:
+                return False
 
     def __enter__(self) -> "GpuJobLock":
         return self.acquire()
@@ -629,6 +781,27 @@ def load_run_state(
 
 # ---------------------------------------------------------------- Runner
 
+class ResumeConflictError(RuntimeError):
+    """Raised when resume=True would take over a run whose recorded PID is still alive."""
+
+
+def live_run_owner_pid(run_dir: str | os.PathLike[str]) -> int | None:
+    """Return the recorded PID if run_dir is starting/running under a live *other* PID."""
+    rdir = Path(run_dir)
+    if not rdir.is_dir():
+        return None
+    warnings: list[str] = []
+    status = _read_json_dict(rdir / STATUS_FILENAME, warnings, STATUS_FILENAME)
+    if status is None:
+        return None
+    if status.get("state") not in ("starting", "running"):
+        return None
+    pid = status.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid == os.getpid():
+        return None
+    return pid if is_pid_alive(pid) else None
+
+
 class UnattendedTrainRunner:
     """Crash-safe unattended training job runner with periodic auto-save and signal flush."""
 
@@ -700,9 +873,15 @@ class UnattendedTrainRunner:
 
         self._prev_sig_handlers: dict[int, Any] = {}
         self._signals_installed: bool = False
+        self._resume_requested: bool = bool(resume)
 
         if resume and self.run_dir.exists():
-            recovered = load_run_state(self.run_dir, cleanup_tmp=True)
+            live_pid = live_run_owner_pid(self.run_dir)
+            if live_pid is not None and lock_path is None:
+                raise ResumeConflictError(
+                    f"cannot resume {self.run_dir}: run is still active under live PID {live_pid}"
+                )
+            recovered = load_run_state(self.run_dir, cleanup_tmp=(live_pid is None))  # never delete a live run's temp files
             prior_status = recovered.get("status") or {}
             prior_summary = recovered.get("summary") or {}
             prior_run_id = prior_status.get("run_id") or prior_summary.get("run_id")
@@ -885,6 +1064,14 @@ class UnattendedTrainRunner:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         if self._lock is not None:
             self._lock.acquire()
+        if self._resume_requested:
+            live_pid = live_run_owner_pid(self.run_dir)
+            if live_pid is not None:
+                if self._lock is not None:
+                    self._lock.release()
+                raise ResumeConflictError(
+                    f"cannot resume {self.run_dir}: run is still active under live PID {live_pid}"
+                )
         if self._install_signals_opt:
             self.install_signal_handlers()
         self._start_mono = float(self._clock())
@@ -1043,6 +1230,10 @@ def _cmd_launch(args: argparse.Namespace) -> int:
     latest_checkpoint = None
     run_id = _make_run_id(args.job_name)
     if args.resume:
+        live_pid = live_run_owner_pid(run_dir)
+        if live_pid is not None:
+            print(json.dumps({"error": f"cannot resume: run is still active under live PID {live_pid}"}), file=sys.stderr)
+            return 4
         rec = load_run_state(run_dir, cleanup_tmp=True)
         prior_status = rec.get("status") or {}
         if isinstance(prior_status.get("run_id"), str) and prior_status["run_id"]:

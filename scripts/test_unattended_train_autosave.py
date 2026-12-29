@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -37,6 +38,7 @@ from python.train.unattended_runner import (
     load_run_state,
     main as cli_main,
     read_jsonl_tolerant,
+    ResumeConflictError,
     sanitize_json_value,
 )
 
@@ -636,6 +638,412 @@ class TestSubprocessSigtermAndCLI(unittest.TestCase):
             self.assertEqual(proc.returncode, 2)
             out = json.loads(proc.stdout)
             self.assertFalse(out["exists"])
+
+
+class TestR2Fixes(unittest.TestCase):
+    def test_dict_self_cycle_sanitized_to_none(self):
+        d = {}
+        d["self"] = d
+        self.assertEqual(sanitize_json_value(d), {"self": None})
+        outer = {"a": 1}
+        outer["b"] = {"c": outer}
+        self.assertEqual(sanitize_json_value(outer), {"a": 1, "b": {"c": None}})
+
+    def test_append_jsonl_repairs_truncated_tail(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "metrics.jsonl"
+            path.write_bytes(b'{"step":1}\n{"step": 2, "metr')
+            append_jsonl(path, {"step": 3})
+            recs, corrupt = read_jsonl_tolerant(path)
+            steps = [r.get("step") for r in recs]
+            self.assertIn(1, steps)
+            self.assertIn(3, steps)
+            self.assertEqual(corrupt, 1)
+            self.assertTrue(path.read_bytes().endswith(b"\n"))
+            # Appending again to a newline-terminated file adds no extra blank/corrupt line
+            append_jsonl(path, {"step": 4})
+            recs2, corrupt2 = read_jsonl_tolerant(path)
+            self.assertEqual([r.get("step") for r in recs2], [1, 3, 4])
+            self.assertEqual(corrupt2, 1)
+
+    def test_concurrent_three_thread_stale_takeover_exactly_one_winner(self):
+        multi = 0
+        zero = 0
+        trials = 60
+        for _trial in range(trials):
+            with tempfile.TemporaryDirectory() as td:
+                lock_path = Path(td) / "gpu.lock"
+                lock_path.write_text(
+                    json.dumps({"pid": 99999999, "token": "dead", "run_id": "dead"}),
+                    encoding="utf-8",
+                )
+                self.assertFalse(is_pid_alive(99999999))
+                barrier = threading.Barrier(3)
+                winners = []
+                held = []
+                wlock = threading.Lock()
+
+                def worker(idx):
+                    lk = GpuJobLock(lock_path, run_id=f"t{idx}", job_name=f"t{idx}")
+                    barrier.wait()
+                    try:
+                        lk.acquire()
+                    except GpuLockError:
+                        return
+                    with wlock:
+                        winners.append(idx)
+                        held.append(lk)
+
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=30)
+                if len(winners) > 1:
+                    multi += 1
+                if len(winners) == 0:
+                    zero += 1
+                for lk in held:
+                    lk.release()
+        self.assertEqual(multi, 0, f"{multi}/{trials} trials had more than one winner")
+        self.assertEqual(zero, 0, f"{zero}/{trials} trials had no winner")
+
+    def test_concurrent_process_stale_takeover_exactly_one_winner(self):
+        if os.name == "nt":
+            self.skipTest("POSIX process race test")
+        child_code = (
+            "import sys, json, time\n"
+            f"sys.path.insert(0, {str(_REPO_ROOT)!r})\n"
+            "from python.train.unattended_runner import GpuJobLock, GpuLockError\n"
+            "lock_path, go_path, out_path = sys.argv[1:4]\n"
+            "lk = GpuJobLock(lock_path)\n"
+            "while not __import__('os').path.exists(go_path):\n"
+            "    time.sleep(0.001)\n"
+            "try:\n"
+            "    lk.acquire()\n"
+            "    won = True\n"
+            "except GpuLockError:\n"
+            "    won = False\n"
+            "open(out_path, 'w').write(json.dumps({'won': won}))\n"
+            "time.sleep(1.0)\n"
+        )
+        multi = 0
+        trials = 25
+        for trial in range(trials):
+            with tempfile.TemporaryDirectory() as td:
+                lock_path = Path(td) / "gpu.lock"
+                lock_path.write_text(json.dumps({"pid": 99999999, "token": "dead"}), encoding="utf-8")
+                script = Path(td) / "contender.py"
+                script.write_text(child_code, encoding="utf-8")
+                go = Path(td) / "go"
+                procs = []
+                outs = []
+                for i in range(3):
+                    out = Path(td) / f"out{i}.json"
+                    outs.append(out)
+                    procs.append(subprocess.Popen(
+                        [sys.executable, str(script), str(lock_path), str(go), str(out)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    ))
+                time.sleep(0.3)
+                go.write_text("go", encoding="utf-8")
+                deadline = time.monotonic() + 20
+                while not all(o.exists() for o in outs) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                wins = sum(1 for o in outs if o.exists() and json.loads(o.read_text())["won"])
+                for p in procs:
+                    p.wait(timeout=20)
+                if wins != 1:
+                    multi += 1
+        self.assertEqual(multi, 0, f"{multi}/{trials} process trials did not have exactly one winner")
+
+    def test_release_does_not_delete_replacement_owner(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            # Case 1: replaced by a new owner with a different token
+            lk = GpuJobLock(lock_path, run_id="a")
+            lk.acquire()
+            replacement = {"pid": os.getpid(), "token": "someone-else", "run_id": "b"}
+            lock_path.write_text(json.dumps(replacement), encoding="utf-8")
+            self.assertFalse(lk.release())
+            self.assertTrue(lock_path.exists())
+            self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8")), replacement)
+            lock_path.unlink()
+
+            # Case 2 (S20): same token but a different PID
+            lk2 = GpuJobLock(lock_path, run_id="c")
+            lk2.acquire()
+            data = json.loads(lock_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["token"], lk2.token)
+            data["pid"] = os.getpid() + 1
+            lock_path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertFalse(lk2.release())
+            self.assertTrue(lock_path.exists())
+            self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["pid"], os.getpid() + 1)
+            lock_path.unlink()
+
+            # Case 3: release between check and unlink cannot hit a replacement planted
+            # by another thread, because transitions are serialized by the guard.
+            lk3 = GpuJobLock(lock_path, run_id="d")
+            lk3.acquire()
+            self.assertTrue(lk3.release())
+            self.assertFalse(lock_path.exists())
+
+    def test_transfer_pid_rejects_other_instance(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            holder = GpuJobLock(lock_path, run_id="holder")
+            holder.acquire()
+            before = lock_path.read_text(encoding="utf-8")
+            other = GpuJobLock(lock_path, run_id="other")
+            with self.assertRaises(GpuLockError):
+                other.transfer_pid(4242)
+            self.assertEqual(lock_path.read_text(encoding="utf-8"), before)
+            # Same token forged onto an unacquired instance is still rejected (pid differs / not acquired)
+            forged = GpuJobLock(lock_path, run_id="forged")
+            forged.token = holder.token
+            forged._token = holder.token
+            with self.assertRaises(GpuLockError):
+                forged.transfer_pid(4243)
+            self.assertEqual(lock_path.read_text(encoding="utf-8"), before)
+            # Rightful owner can transfer
+            holder.transfer_pid(os.getpid())
+            self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["pid"], os.getpid())
+            holder._acquired = True
+            holder.release()
+
+    def test_is_pid_alive_zombie_child_is_dead(self):
+        if not Path("/proc/self/stat").exists():
+            self.skipTest("needs /proc")
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        try:
+            deadline = time.monotonic() + 10
+            state = ""
+            while time.monotonic() < deadline:
+                try:
+                    txt = Path(f"/proc/{proc.pid}/stat").read_text(encoding="utf-8")
+                except OSError:
+                    break
+                state = txt[txt.rfind(")") + 1:].strip().split()[0]
+                if state == "Z":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(state, "Z")
+            self.assertFalse(is_pid_alive(proc.pid))
+        finally:
+            proc.wait(timeout=10)
+        self.assertFalse(is_pid_alive(proc.pid))
+
+    def test_signal_handlers_restored_exactly(self):
+        if os.name == "nt":
+            self.skipTest("POSIX signals")
+        orig_int = signal.getsignal(signal.SIGINT)
+        orig_term = signal.getsignal(signal.SIGTERM)
+        with tempfile.TemporaryDirectory() as td:
+            r = UnattendedTrainRunner(Path(td) / "sig", install_signals=True)
+            r.start()
+            self.assertIsNot(signal.getsignal(signal.SIGINT), orig_int)
+            self.assertIsNot(signal.getsignal(signal.SIGTERM), orig_term)
+            r.finish("completed")
+            self.assertIs(signal.getsignal(signal.SIGINT), orig_int)
+            self.assertIs(signal.getsignal(signal.SIGTERM), orig_term)
+
+            r2 = UnattendedTrainRunner(Path(td) / "sig2", install_signals=True)
+            r2.start()
+            r2.restore_signal_handlers()
+            self.assertIs(signal.getsignal(signal.SIGINT), orig_int)
+            self.assertIs(signal.getsignal(signal.SIGTERM), orig_term)
+            r2.finish("completed")
+
+    def test_non_context_manager_finish_releases_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            r = UnattendedTrainRunner(Path(td) / "run", lock_path=lock_path)
+            r.start()
+            self.assertTrue(lock_path.exists())
+            r.record_step(1, metrics={"loss": 0.5})
+            r.finish("completed")
+            self.assertFalse(lock_path.exists())
+
+    def test_resume_refuses_live_run_then_succeeds_after_exit(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "live_run"
+            ready = Path(td) / "ready"
+            child_script = Path(td) / "live_child.py"
+            child_script.write_text(
+                "import sys, time\n"
+                f"sys.path.insert(0, {str(_REPO_ROOT)!r})\n"
+                "from pathlib import Path\n"
+                "from python.train.unattended_runner import UnattendedTrainRunner\n"
+                f"r = UnattendedTrainRunner({str(run_dir)!r}, job_name='live', save_every_steps=1)\n"
+                "r.start()\n"
+                "r.record_step(4, epoch=0, metrics={'loss': 0.9}, checkpoint='ckpt_4.pt')\n"
+                f"Path({str(ready)!r}).write_text('ready', encoding='utf-8')\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen(
+                [sys.executable, str(child_script)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                before = (run_dir / STATUS_FILENAME).read_text(encoding="utf-8")
+                info = load_run_state(run_dir)
+                self.assertEqual(info["state"], "running")
+                self.assertFalse(info["recoverable"])
+                with self.assertRaises(ResumeConflictError):
+                    UnattendedTrainRunner(run_dir, job_name="live", resume=True)
+                with self.assertRaises(RuntimeError):
+                    UnattendedTrainRunner(run_dir, job_name="live", resume=True, lock_path=Path(td) / "gpu.lock").start()
+                self.assertFalse((Path(td) / "gpu.lock").exists())
+                self.assertEqual((run_dir / STATUS_FILENAME).read_text(encoding="utf-8"), before)
+                err = io.StringIO()
+                with mock.patch("sys.stderr", err):
+                    rc = cli_main([
+                        "launch", "--run-dir", str(run_dir), "--job-name", "live", "--resume",
+                        "--", sys.executable, "-c", "pass",
+                    ])
+                self.assertEqual(rc, 4)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=10)
+
+            with UnattendedTrainRunner(run_dir, job_name="live", resume=True) as r2:
+                self.assertEqual(r2.resume_count, 1)
+                self.assertEqual(r2.step, 4)
+                self.assertEqual(r2.latest_checkpoint, "ckpt_4.pt")
+
+
+    def test_guard_file_os_lock_blocks_other_process(self):
+        if os.name == "nt":
+            self.skipTest("POSIX flock test")
+        import fcntl
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            guard = Path(str(lock_path) + ".guard")
+            gfd = os.open(str(guard), os.O_CREAT | os.O_RDWR, 0o644)
+            fcntl.flock(gfd, fcntl.LOCK_EX)
+            marker = Path(td) / "acquired.flag"
+            child = Path(td) / "child_acquire.py"
+            child.write_text(
+                "import sys\n"
+                f"sys.path.insert(0, {str(_REPO_ROOT)!r})\n"
+                "from pathlib import Path\n"
+                "from python.train.unattended_runner import GpuJobLock\n"
+                f"GpuJobLock({str(lock_path)!r}).acquire()\n"
+                f"Path({str(marker)!r}).write_text('ok', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen([sys.executable, str(child)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                time.sleep(1.0)
+                self.assertIsNone(proc.poll(), "child exited while guard held")
+                self.assertFalse(marker.exists(), "acquire proceeded while another process held the guard lock")
+                self.assertFalse(lock_path.exists())
+                fcntl.flock(gfd, fcntl.LOCK_UN)
+                os.close(gfd)
+                gfd = None
+                self.assertEqual(proc.wait(timeout=15), 0)
+                self.assertTrue(marker.exists())
+                self.assertTrue(lock_path.exists())
+            finally:
+                if gfd is not None:
+                    os.close(gfd)
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def test_resume_allowed_when_prior_terminal_state_pid_still_alive(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "done_run"
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                run_dir.mkdir()
+                atomic_write_json(run_dir / STATUS_FILENAME, {
+                    "schema_version": SCHEMA_VERSION, "run_id": "done1", "job_name": "j",
+                    "state": "completed", "pid": proc.pid, "step": 9, "epoch": 1,
+                    "resume_count": 0,
+                })
+                r = UnattendedTrainRunner(run_dir, job_name="j", resume=True)
+                r.start()
+                self.assertEqual(r.resume_count, 1)
+                self.assertEqual(r.step, 9)
+                r.finish("completed")
+            finally:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+    def test_every_lock_transition_holds_both_guards(self):
+        if os.name == "nt":
+            self.skipTest("POSIX flock test")
+        import fcntl
+        from python.train import unattended_runner as ur
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            guard = Path(str(lock_path) + ".guard")
+            seen = []
+
+            def check(op, fn):
+                def wrapper(*args, **kwargs):
+                    target = args[1] if op == "replace" else args[0]
+                    if str(target) == str(lock_path):
+                        tlock = ur._thread_lock_for(ur._resolved_lock_key(lock_path))
+                        self.assertTrue(tlock.locked(), f"{phase}: {op} without thread lock")
+                        fd = os.open(str(guard), os.O_RDWR)
+                        try:
+                            with self.assertRaises(BlockingIOError, msg=f"{phase}: {op} without OS guard"):
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        finally:
+                            os.close(fd)
+                        seen.append((phase, op))
+                    return fn(*args, **kwargs)
+                return wrapper
+
+            phase = "stale_takeover"
+            lock_path.write_text(json.dumps({"pid": 99999999, "token": "dead"}), encoding="utf-8")
+            with mock.patch("os.unlink", side_effect=check("unlink", os.unlink)), \
+                 mock.patch("os.open", side_effect=check("open", os.open)):
+                lk = GpuJobLock(lock_path, run_id="a", stale_corrupt_grace_s=0.0).acquire()
+                phase = "release"
+                self.assertTrue(lk.release())
+                phase = "corrupt_takeover"
+                lock_path.write_text("", encoding="utf-8")
+                lk2 = GpuJobLock(lock_path, run_id="b", stale_corrupt_grace_s=0.0).acquire()
+                phase = "transfer"
+                with mock.patch("os.replace", side_effect=check("replace", os.replace)):
+                    lk2.transfer_pid(os.getppid())
+            for expected in [
+                ("stale_takeover", "unlink"), ("stale_takeover", "open"),
+                ("release", "unlink"),
+                ("corrupt_takeover", "unlink"),
+                ("transfer", "replace"),
+            ]:
+                self.assertIn(expected, seen)
+
+    def test_refused_resume_with_lock_keeps_live_temp_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "run"
+            run_dir.mkdir()
+            atomic_write_json(run_dir / STATUS_FILENAME, {
+                "schema_version": SCHEMA_VERSION, "run_id": "live", "job_name": "j",
+                "state": "starting", "pid": os.getppid(), "step": 0,
+            })
+            tmp = run_dir / f".status.json.tmp.{os.getppid()}.abc"
+            tmp.write_text("partial", encoding="utf-8")
+            lock_path = Path(td) / "gpu.lock"
+            with self.assertRaises(ResumeConflictError):
+                UnattendedTrainRunner(run_dir, job_name="j", resume=True, lock_path=lock_path).start()
+            self.assertTrue(tmp.exists())
+            self.assertFalse(lock_path.exists())
 
 
 class TestPropertyAndFuzzInvariants(unittest.TestCase):

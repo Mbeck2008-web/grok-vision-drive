@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+"""B37 PR1: SharedStemDetHead scaffold (python/train/det_head.py), opt-in and off by default.
+
+Checks:
+  test_default_off_scene_identical   flag off: SceneNet outputs and state dict equal a plain SceneNet
+  test_head_shapes_ranges            heatmap / size / offset / range shapes, dtypes and value ranges
+  test_one_shared_stem               the head reads the SceneNet's own SharedStem, no second encoder
+  test_targets_centernet             gaussian peak 1 at the centre cell, size, offset, contact range
+  test_losses_terms                  focal heatmap, L1 size/offset, smooth-L1 range; unlabeled frames masked
+  test_decode_recovers_planted_peak  decode returns the planted centre, size and range
+  test_contact_point_geometry        clip015 f166 lead car contact-point GT is the #474 9.45 m bumper gap
+  test_null_traffic_is_unlabeled     traffic null is unlabeled, never an empty frame
+  test_eval_metrics                  recall, empty-frame FA, range MAE; FA None without empty frames
+  test_train_step_reduces_loss       tiny CPU training lowers the loss; flag off refuses to train
+  test_metadata_strict_json          metadata serialises with allow_nan=False and names yolox_nano live
+Torch checks skip visibly without torch or numpy.
+"""
+# gvd-ci: requires torch
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+ROOT = Path(__file__).resolve().parents[1]
+for p in (str(ROOT), str(ROOT / "scripts")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from gvd_test_env import skip_check  # noqa: E402
+
+_MISSING = []
+for _name in ("numpy", "torch"):
+    try:
+        __import__(_name)
+    except ImportError:
+        _MISSING.append(_name)
+np = sys.modules["numpy"] if "numpy" not in _MISSING else None
+
+CLIP015 = Path(os.environ.get("GVD_B37_CLIP015", "/workspace/rv-preview-run/clips/clip015"))
+
+
+def _torch():
+    import torch
+
+    torch.set_num_threads(1)
+    return torch
+
+
+def _scene():
+    torch = _torch()
+    from python.train.scene_net import SceneNet
+
+    torch.manual_seed(0)
+    return SceneNet(cams=("main",))
+
+
+def test_default_off_scene_identical() -> None:
+    torch = _torch()
+    from python.train.det_head import DET_HEAD_DEFAULT, DetHeadModel
+
+    assert DET_HEAD_DEFAULT is False
+    a = _scene()
+    b = _scene()
+    off = DetHeadModel(b)
+    assert off.enabled is False and off.det_head is None
+    sa, sb = a.state_dict(), off.state_dict()
+    assert list(sa.keys()) == list(sb.keys()), "state dict keys differ with the flag off"
+    for k in sa:
+        assert torch.equal(sa[k], sb[k]), k
+    assert not any(k.startswith("det_head.") for k in sb)
+    x = torch.rand(1, 3, a.canvas_h, a.canvas_w)
+    dt = torch.zeros(1, 1)
+    a.eval()
+    b.eval()
+    with torch.no_grad():
+        pa, _ = a(x, dt, a.initial_state())
+        pb, _ = off(x, dt, b.initial_state())
+    for name in vars(pa):
+        va, vb = getattr(pa, name), getattr(pb, name)
+        if torch.is_tensor(va):
+            assert torch.equal(va, vb), name
+    try:
+        off.detect_features(x)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("detect_features must refuse when the flag is off")
+    on = DetHeadModel(_scene(), enabled=True)
+    assert any(k.startswith("det_head.") for k in on.state_dict())
+    print("default off: state dict keys/values and SceneNet outputs identical OK")
+
+
+def test_head_shapes_ranges() -> None:
+    torch = _torch()
+    from python.train.det_head import DetHeadModel
+
+    m = DetHeadModel(_scene(), enabled=True)
+    x = torch.rand(2, 3, 192, 256)
+    with torch.no_grad():
+        out = m.detect_features(x)
+    assert set(out) == {"heatmap", "size", "offset", "range"}, sorted(out)
+    want = {"heatmap": (2, 1, 24, 32), "size": (2, 2, 24, 32), "offset": (2, 2, 24, 32), "range": (2, 1, 24, 32)}
+    for k, shape in want.items():
+        assert tuple(out[k].shape) == shape, (k, tuple(out[k].shape))
+        assert out[k].dtype == torch.float32
+    assert float(out["size"].min()) >= 0.0 and float(out["range"].min()) >= 0.0
+    assert float(out["offset"].min()) >= 0.0 and float(out["offset"].max()) <= 1.0
+    assert float(torch.sigmoid(out["heatmap"]).max()) < 0.2, "heatmap bias prior ~0.1"
+    print("head shapes", {k: tuple(v.shape) for k, v in out.items()}, "ranges OK")
+
+
+def test_one_shared_stem() -> None:
+    torch = _torch()
+    from python.train.det_head import DetHeadModel
+
+    scene = _scene()
+    m = DetHeadModel(scene, enabled=True)
+    assert m.scene is scene and m.scene.stem is scene.stem
+    names = [n for n, _ in m.det_head.named_modules()]
+    assert not any("stem" in n for n in names), names
+    convs = [mod for mod in m.det_head.modules() if mod.__class__.__name__ == "Conv2d"]
+    assert all(c.stride == (1, 1) for c in convs), "head must not downsample like a backbone"
+    x = torch.rand(1, 3, 192, 256)
+    maps = m.stem_pyramid_main(x)
+    with torch.no_grad():
+        ref = scene.stem.features(x)
+    assert torch.equal(maps[-1], ref), "pyramid last map differs from stem.features"
+    assert [tuple(t.shape[-2:]) for t in maps] == [(96, 128), (48, 64), (24, 32), (12, 16)]
+    print("one shared stem: pyramid strides 2/4/8/16, last map == stem.features OK")
+
+
+def test_targets_centernet() -> None:
+    from python.train.det_head import encode_targets
+
+    lab = {"cls": 0, "box": (100.0, 60.0, 140.0, 90.0), "range_m": 9.45}
+    t = encode_targets([lab], 192, 256)
+    cx, cy = 120.0 / 8, 75.0 / 8
+    ix, iy = int(cx), int(cy)
+    assert t["heatmap"].shape == (1, 24, 32)
+    assert t["heatmap"][0, iy, ix] == 1.0 and int((t["heatmap"] == 1.0).sum()) == 1
+    assert t["heatmap"].max() == 1.0 and t["heatmap"].min() >= 0.0
+    assert t["index"][0] == iy * 32 + ix and t["reg_mask"][0] == 1.0 and t["reg_mask"][1:].sum() == 0
+    assert np.allclose(t["size"][0], (40.0, 30.0))
+    assert np.allclose(t["offset"][0], (cx - ix, cy - iy))
+    assert abs(float(t["range"][0]) - 9.45) < 1e-6
+    assert float(t["frame_mask"]) == 1.0
+    u = encode_targets(None, 192, 256)
+    assert float(u["frame_mask"]) == 0.0 and u["reg_mask"].sum() == 0
+    e = encode_targets([], 192, 256)
+    assert float(e["frame_mask"]) == 1.0 and e["heatmap"].sum() == 0
+    print("targets: peak at centre cell, size/offset/range stored OK")
+
+
+def test_losses_terms() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    lab = {"cls": 0, "box": (100.0, 60.0, 140.0, 90.0), "range_m": 9.45}
+    tgt = D._collate([D.encode_targets([lab], 192, 256)])
+    h, w = 24, 32
+    idx = int(tgt["index"][0, 0])
+    iy, ix = divmod(idx, w)
+    perfect = {
+        "heatmap": torch.where(tgt["heatmap"] == 1, torch.full((1, 1, h, w), 12.0), torch.full((1, 1, h, w), -12.0)),
+        "size": torch.zeros(1, 2, h, w),
+        "offset": torch.zeros(1, 2, h, w),
+        "range": torch.zeros(1, 1, h, w),
+    }
+    perfect["size"][0, :, iy, ix] = tgt["size"][0, 0]
+    perfect["offset"][0, :, iy, ix] = tgt["offset"][0, 0]
+    perfect["range"][0, 0, iy, ix] = tgt["range"][0, 0]
+    parts = D.det_head_loss(perfect, tgt)
+    for k in ("heatmap", "size", "offset", "range"):
+        assert float(parts[k]) < 1e-3, (k, float(parts[k]))
+    wrong = {k: v.clone() for k, v in perfect.items()}
+    wrong["range"][0, 0, iy, ix] += 5.0
+    p2 = D.det_head_loss(wrong, tgt)
+    assert abs(float(p2["range"]) - 4.5) < 1e-4, float(p2["range"])  # smooth-L1, beta 1, err 5 -> 4.5
+    wrong["size"][0, 0, iy, ix] += 3.0
+    p3 = D.det_head_loss(wrong, tgt)
+    assert abs(float(p3["size"]) - 1.5) < 1e-4, float(p3["size"])  # L1 over 2 channels: 3/2
+    wrong["offset"][0, 1, iy, ix] += 0.25
+    p4 = D.det_head_loss(wrong, tgt)
+    assert abs(float(p4["offset"]) - 0.125) < 1e-4, float(p4["offset"])
+    flat = {k: torch.zeros_like(v) for k, v in perfect.items()}
+    assert float(D.det_head_loss(flat, tgt)["heatmap"]) > 0.1
+    # Unlabeled frame: every term is zero whatever the prediction.
+    unl = D._collate([D.encode_targets(None, 192, 256)])
+    pu = D.det_head_loss(flat, unl)
+    assert all(float(pu[k]) == 0.0 for k in ("total", "heatmap", "size", "offset", "range")), pu
+    # Empty labeled frame: negatives still count.
+    emp = D._collate([D.encode_targets([], 192, 256)])
+    assert float(D.det_head_loss(flat, emp)["heatmap"]) >= 0.0
+    print("losses: perfect ~0, range smooth-L1 4.5, size L1 1.5, offset L1 0.125, unlabeled masked OK")
+
+
+def test_decode_recovers_planted_peak() -> None:
+    torch = _torch()
+    from python.train.det_head import decode_detections
+
+    h, w = 24, 32
+    pred = {
+        "heatmap": torch.full((1, 1, h, w), -10.0),
+        "size": torch.zeros(1, 2, h, w),
+        "offset": torch.zeros(1, 2, h, w),
+        "range": torch.zeros(1, 1, h, w),
+    }
+    pred["heatmap"][0, 0, 9, 15] = 10.0
+    pred["offset"][0, 0, 9, 15] = 0.25
+    pred["offset"][0, 1, 9, 15] = 0.5
+    pred["size"][0, 0, 9, 15] = 40.0
+    pred["size"][0, 1, 9, 15] = 30.0
+    pred["range"][0, 0, 9, 15] = 9.45
+    dets = decode_detections(pred, thresh=0.3)[0]
+    assert len(dets) == 1, dets
+    d = dets[0]
+    cx, cy = (15 + 0.25) * 8, (9 + 0.5) * 8
+    assert np.allclose(d["box"], (cx - 20, cy - 15, cx + 20, cy + 15)), d
+    assert abs(d["range_m"] - 9.45) < 1e-5 and d["score"] > 0.99
+    print("decode: planted peak ->", tuple(round(v, 2) for v in d["box"]), "range", round(d["range_m"], 2), "OK")
+
+
+def _clip015_rows():
+    p = CLIP015 / "state.jsonl"
+    if not p.exists():
+        return None, None
+    with open(p, encoding="utf-8") as fh:
+        rows = [json.loads(l) for l in fh]
+    with open(CLIP015 / "cameras.json", encoding="utf-8") as fh:
+        rig = {c["id"]: c for c in json.load(fh)["cameras"]}["main"]
+    return rows, rig
+
+
+def test_contact_point_geometry() -> None:
+    from python.train.det_head import traffic_box_labels
+
+    rows, rig = _clip015_rows()
+    if rows is None:
+        skip_check("test_contact_point_geometry", "clip015 not present on this host")
+        return
+    labs = traffic_box_labels(rows[166], out_w=640, out_h=480, rig_main=rig)
+    assert labs, "no visible traffic label at clip015 f166"
+    lead = min(labs, key=lambda l: l["range_m"])
+    assert abs(lead["range_m"] - 9.45) < 0.1, lead
+    x1, y1, x2, y2 = lead["box"]
+    assert 250 < x1 < 280 and 400 < x2 < 430 and 115 < y1 < 135 and 220 < y2 < 240, lead["box"]
+    print("clip015 f166 lead contact-point GT", round(lead["range_m"], 2), "m (issue #474: 9.45 m), box",
+          tuple(round(v, 1) for v in lead["box"]), "OK")
+
+
+def test_null_traffic_is_unlabeled() -> None:
+    from python.train.det_head import frame_label_status, traffic_box_labels
+
+    assert frame_label_status({"traffic": None}) == "unlabeled"
+    assert frame_label_status({}) == "unlabeled"
+    assert frame_label_status({"traffic": []}) == "empty"
+    assert frame_label_status({"traffic": [{"id": 1}]}) == "labeled"
+    assert traffic_box_labels({"traffic": None}, out_w=256, out_h=192) is None
+    rows, _ = _clip015_rows()
+    if rows is not None:
+        st = [frame_label_status(r) for r in rows]
+        assert st.count("empty") == 0 and st.count("labeled") > 0
+        print("clip015 status", {s: st.count(s) for s in ("labeled", "empty", "unlabeled")})
+    print("null traffic is unlabeled OK")
+
+
+def test_eval_metrics() -> None:
+    from python.train.det_head import evaluate_detections
+
+    gt = [{"cls": 0, "box": (10.0, 10.0, 50.0, 50.0), "range_m": 12.0},
+          {"cls": 0, "box": (60.0, 10.0, 80.0, 30.0), "range_m": 45.0}]
+    det = [{"cls": 0, "box": (11.0, 10.0, 50.0, 49.0), "range_m": 13.5, "score": 0.9}]
+    frames = [
+        ("labeled", gt, det),
+        ("unlabeled", None, [{"cls": 0, "box": (0, 0, 5, 5), "range_m": 1.0}]),
+    ]
+    r = evaluate_detections(frames)
+    assert r["gt"] == 2 and r["matched"] == 1 and abs(r["recall"] - 0.5) < 1e-9
+    assert r["near_gt"] == 1 and r["near_matched"] == 1 and r["near_recall"] == 1.0
+    assert abs(r["range_mae_m"] - 1.5) < 1e-9
+    assert r["empty_frame_fa"] is None and r["unlabeled_skipped"] == 1
+    r2 = evaluate_detections([("empty", [], det), ("empty", [], []), ("labeled", gt, det)])
+    assert r2["empty_frames"] == 2 and abs(r2["empty_frame_fa"] - 0.5) < 1e-9
+    print("eval metrics: recall 0.5, near 1.0, range MAE 1.5, FA None/0.5 OK")
+
+
+def test_train_step_reduces_loss() -> None:
+    torch = _torch()
+    from python.train.det_head import DetHeadModel, train_det_head
+
+    torch.manual_seed(0)
+    img = np.random.default_rng(0).random((3, 192, 256)).astype(np.float32)
+    img[:, 60:100, 100:150] = 1.0
+    lab = [{"cls": 0, "box": (100.0, 60.0, 150.0, 100.0), "range_m": 12.0}]
+    m = DetHeadModel(_scene(), enabled=True)
+    hist = train_det_head(m, [(img, lab)], steps=30, lr=2e-3, batch=1)
+    assert len(hist) == 30 and all(math.isfinite(v) for v in hist)
+    assert np.mean(hist[-5:]) < np.mean(hist[:5]), (hist[:5], hist[-5:])
+    try:
+        train_det_head(DetHeadModel(_scene()), [(img, lab)], steps=1)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("training must refuse when the flag is off")
+    print("train: loss", round(float(np.mean(hist[:5])), 4), "->", round(float(np.mean(hist[-5:])), 4), "OK")
+
+
+def test_metadata_strict_json() -> None:
+    from python.train.det_head import DetHeadModel, det_head_metadata
+
+    meta = det_head_metadata(DetHeadModel(_scene(), enabled=True))
+    s = json.dumps(meta, allow_nan=False)
+    back = json.loads(s)
+    assert back["enabled_default"] is False and back["live_detector"] == "yolox_nano"
+    assert back["outputs"] == ["heatmap", "size", "offset", "range"]
+    assert back["head_params"] > 0 and back["head_params"] * 4 <= 50 * 1024 * 1024
+    print("metadata strict JSON OK, head params", back["head_params"])
+
+
+
+def _good_pred(score_logit=10.0):
+    torch = _torch()
+    h, w = 24, 32
+    pred = {
+        "heatmap": torch.full((1, 1, h, w), -10.0),
+        "size": torch.full((1, 2, h, w), 20.0),
+        "offset": torch.full((1, 2, h, w), 0.5),
+        "range": torch.full((1, 1, h, w), 12.0),
+    }
+    pred["heatmap"][0, 0, 9, 15] = score_logit
+    return pred
+
+
+def _flag_on_model(pred_override=None, raises=False):
+    from python.train.det_head import DetHeadModel
+
+    m = DetHeadModel(_scene(), enabled=True)
+    if raises:
+        def boom(_x):
+            raise RuntimeError("head failed")
+        m.detect_features = boom
+    elif pred_override is not None:
+        m.detect_features = lambda _x: pred_override
+    return m
+
+
+def test_runtime_rejects_bad_outputs_flag_on() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    old = [{"cls": "vehicle", "src": "old"}]
+    calls = []
+
+    def fallback():
+        calls.append(1)
+        return old
+
+    res = D.detect_with_fallback(_flag_on_model(_good_pred()), None, fallback)
+    assert res["source"] == "det_head" and len(res["detections"][0]) == 1, res
+    assert not calls
+
+    cases = {}
+    p = _good_pred(); p["heatmap"] = p["heatmap"][:, :, :0, :]; cases["empty"] = p
+    p = _good_pred(); p["range"] = p["range"][:, :, :0, :]; cases["empty_range"] = p
+    p = _good_pred(); p["heatmap"][0, 0, 0, 0] = float("nan"); cases["nan"] = p
+    p = _good_pred(); p["size"][0, 0, 0, 0] = float("inf"); cases["inf"] = p
+    p = _good_pred(); p["offset"][0, 1, 3, 3] = float("-inf"); cases["neg_inf"] = p
+    p = _good_pred(); p["range"] = p["range"].to(torch.int32); cases["non_float_int"] = p
+    p = _good_pred(); p["size"] = p["size"].to(torch.bool); cases["non_float_bool"] = p
+    p = _good_pred(); p["heatmap"] = p["heatmap"].to(torch.complex64); cases["complex"] = p
+    p = _good_pred(); p["size"][0, 1, 2, 2] = -0.5; cases["negative_size"] = p
+    p = _good_pred(); p["range"][0, 0, 2, 2] = -1.0; cases["negative_range"] = p
+    p = _good_pred(); p["offset"][0, 0, 2, 2] = 1.5; cases["offset_above_1"] = p
+    p = _good_pred(); del p["range"]; cases["missing_key"] = p
+    p = _good_pred(); p["size"] = p["size"][:, :, :12, :]; cases["shape_mismatch"] = p
+    cases["not_mapping"] = None
+    cases["empty_mapping"] = {}
+    for name, bad in cases.items():
+        n0 = len(calls)
+        res = D.detect_with_fallback(_flag_on_model(bad), None, fallback)
+        assert res["source"] == D.OLD_PATH, (name, res)
+        assert res["detections"] is old and len(calls) == n0 + 1, (name, res)
+    res = D.detect_with_fallback(_flag_on_model(raises=True), None, fallback)
+    assert res["source"] == D.OLD_PATH and res["detections"] is old, res
+    from python.train.det_head import DetHeadModel
+    res = D.detect_with_fallback(DetHeadModel(_scene()), None, fallback)
+    assert res["source"] == D.OLD_PATH and res["reason"] == "flag off"
+    print("runtime rejects (flag on, fallback to yolox_nano):", ", ".join(cases), "+ head raised OK")
+
+
+def test_heatmap_probability_range_guard() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    p = _good_pred()
+    assert D.head_output_problem(p) is None
+    orig = torch.sigmoid
+    try:
+        torch.sigmoid = lambda t: orig(t) * 0 + 1.5  # a probability outside [0, 1]
+        why = D.head_output_problem(p)
+    finally:
+        torch.sigmoid = orig
+    assert why == "heatmap outside [0, 1]", why
+    print("heatmap probability outside [0, 1] rejected OK")
+
+
+def test_min_conf_term_alone() -> None:
+    from python.train import det_head as D
+
+    # sigmoid(0) = 0.5, sigmoid(-1) ~ 0.269, sigmoid(-2) ~ 0.119
+    hi = _good_pred(0.0)
+    lo = _good_pred(-2.0)
+    mid = _good_pred(-1.0)
+    assert len(D.decode_detections(hi, thresh=0.3)[0]) == 1
+    assert len(D.decode_detections(mid, thresh=0.3)[0]) == 0, "score ~0.269 < 0.3 must be dropped"
+    assert len(D.decode_detections(mid, thresh=0.2)[0]) == 1, "same peak passes a lower min_conf"
+    assert len(D.decode_detections(lo, thresh=0.3)[0]) == 0
+    logit = math.log(0.3 / 0.7)
+    assert len(D.decode_detections(_good_pred(logit), thresh=0.3)[0]) == 1, "score == min_conf is kept"
+    old = ["old"]
+    res = D.detect_with_fallback(_flag_on_model(lo), None, lambda: old, min_conf=0.3)
+    assert res["source"] == "det_head" and res["detections"] == [[]], res
+    res = D.detect_with_fallback(_flag_on_model(mid), None, lambda: old, min_conf=0.2)
+    assert res["source"] == "det_head" and len(res["detections"][0]) == 1
+    print("min_conf: 0.269 dropped at 0.3, kept at 0.2, == 0.3 kept, valid empty stays on head OK")
+
+
+def test_loss_rejects_nonfinite_and_bad_weights() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    lab = {"cls": 0, "box": (100.0, 60.0, 140.0, 90.0), "range_m": 9.45}
+    tgt = D._collate([D.encode_targets([lab], 192, 256)])
+    pred = _good_pred()
+    assert math.isfinite(float(D.det_head_loss(pred, tgt)["total"]))
+
+    def raises(fn):
+        try:
+            fn()
+        except ValueError:
+            return True
+        return False
+
+    for key in ("heatmap", "size", "offset", "range", "reg_mask"):
+        for bad_v in (float("nan"), float("inf")):
+            bad = {k: v.clone() for k, v in tgt.items()}
+            bad[key].view(-1)[0] = bad_v
+            assert raises(lambda: D.det_head_loss(pred, bad)), ("target", key, bad_v)
+    for key in ("heatmap", "size", "offset", "range"):
+        bad = {k: v.clone() for k, v in pred.items()}
+        bad[key].view(-1)[5] = float("nan")
+        assert raises(lambda: D.det_head_loss(bad, tgt)), ("pred nan", key)
+    for wname in ("heatmap_weight", "size_weight", "offset_weight", "range_weight"):
+        for bad_w in (-0.1, float("nan"), float("inf"), float("-inf")):
+            assert raises(lambda: D.det_head_loss(pred, tgt, **{wname: bad_w})), (wname, bad_w)
+        assert math.isfinite(float(D.det_head_loss(pred, tgt, **{wname: 0.0})["total"]))
+    emp = D._collate([D.encode_targets([], 192, 256)])
+    pe = D.det_head_loss(pred, emp)
+    assert all(math.isfinite(float(pe[k])) for k in pe), pe
+    assert float(pe["size"]) == 0.0 and float(pe["offset"]) == 0.0 and float(pe["range"]) == 0.0
+    unl = D._collate([D.encode_targets(None, 192, 256)])
+    pu = D.det_head_loss(pred, unl)
+    assert all(float(pu[k]) == 0.0 for k in pu), pu
+    for v in (1e4, -1e4, 1e30, -1e30):
+        ex = {k: t.clone() for k, t in pred.items()}
+        ex["heatmap"] = torch.full_like(ex["heatmap"], v)
+        assert math.isfinite(float(D.det_head_loss(ex, tgt)["total"])), v
+        assert math.isfinite(float(D.det_head_loss(ex, emp)["total"])), (v, "empty")
+    print("loss: non-finite targets/preds and negative/non-finite weights raise; empty finite; extreme logits finite OK")
+
+
+def test_warm_start_checkpoint() -> None:
+    torch = _torch()
+    from python.train.det_head import HEAD_PREFIX, DetHeadModel, warm_start_det_head
+
+    old = _scene().state_dict()
+    m = DetHeadModel(_scene(), enabled=True)
+    head_before = {k: v.clone() for k, v in m.det_head.state_dict().items()}
+    info = warm_start_det_head(m, old)
+    non_head = [k for k in m.state_dict() if not k.startswith(HEAD_PREFIX)]
+    assert info["copied"] == len(non_head) == info["expected"], (info, len(non_head))
+    assert len(info["missing_optional"]) == len(head_before)
+    after = m.scene.state_dict()
+    for k in old:
+        assert torch.equal(after[k], old[k]), k
+    for k, v in head_before.items():
+        assert torch.equal(m.det_head.state_dict()[k], v), "head changed on warm start"
+    victim = next(k for k in old if k.startswith("stem."))
+    partial = {k: v for k, v in old.items() if k != victim}
+    try:
+        warm_start_det_head(DetHeadModel(_scene(), enabled=True), partial)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("missing required key must raise KeyError")
+    off = DetHeadModel(_scene())
+    info2 = warm_start_det_head(off, old)
+    assert info2["copied"] == len(old) and not info2["missing_optional"]
+    for k in old:
+        assert torch.equal(off.state_dict()[k], old[k])
+    src = DetHeadModel(_scene(), enabled=True)
+    dst = DetHeadModel(_scene(), enabled=True)
+    info3 = warm_start_det_head(dst, src.state_dict())
+    assert info3["copied"] == len(src.state_dict())
+    for k, v in src.state_dict().items():
+        assert torch.equal(dst.state_dict()[k], v), k
+    print(f"warm start: copied {info['copied']}/{len(non_head)} non-head keys, head kept init, missing key -> KeyError OK")
+
+
+def test_strict_json_and_atomic_write() -> None:
+    import os
+    import tempfile
+
+    from python.train import det_head as D
+
+    obj = {"a": float("nan"), "b": float("inf"), "c": [1.0, float("-inf")], "d": np.float32("nan"), "e": 2}
+    s = D.strict_json_dumps(obj)
+    back = json.loads(s)
+    assert back == {"a": None, "b": None, "c": [1.0, None], "d": None, "e": 2}, back
+    assert "NaN" not in s and "Infinity" not in s
+    src = Path(D.__file__).read_text(encoding="utf-8")
+    assert "allow_nan=True" not in src.replace(" ", ""), "allow_nan=True is forbidden"
+    assert src.count("allow_nan=False") >= 2
+    with tempfile.TemporaryDirectory() as td:
+        out = Path(td) / "sub" / "meta.json"
+        D.write_json_atomic(out, obj)
+        assert json.loads(out.read_text(encoding="ascii")) == back
+        assert [p.name for p in out.parent.iterdir()] == ["meta.json"], "temp file left behind"
+        real_replace = os.replace
+
+        def fail_replace(*_a, **_k):
+            raise OSError("replace failed")
+        os.replace = fail_replace
+        try:
+            D.write_json_atomic(out, {"x": 1})
+        except OSError:
+            pass
+        finally:
+            os.replace = real_replace
+        assert json.loads(out.read_text(encoding="ascii")) == back, "failed write changed the old file"
+        assert [p.name for p in out.parent.iterdir()] == ["meta.json"]
+    print("strict JSON: non-finite -> null, allow_nan=False, atomic replace OK")
+
+
+def test_eval_clip_allowlist() -> None:
+    import os
+    import shutil
+    import tempfile
+
+    from python.train.det_head import eval_clip_allowed
+
+    for ok in ("clip015", "clip_003", "clip_005_rain", "CLIP015", "Clip_003", "/some/where/clip015", "clip015/"):
+        assert eval_clip_allowed(ok), ok
+    for bad in ("clip_000", "CLIP_000", "raw", "raw/", "raw/main", "clip015/raw", "clip015/raw/main",
+                "clip_000_copy", "renamed_clip", "clip_008", "clip_028", "", "..", "../clip015",
+                "clip015/../clip_000", None, "clip015x"):
+        assert not eval_clip_allowed(bad), bad
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "clip_000").mkdir()
+        renamed = root / "my_copy"
+        shutil.copytree(root / "clip_000", renamed)
+        assert not eval_clip_allowed(renamed)
+        link = root / "clip015"
+        os.symlink(root / "clip_000", link)
+        assert not eval_clip_allowed(link), "symlink named clip015 -> clip_000 must be rejected"
+        (root / "real" / "clip_003").mkdir(parents=True)
+        assert eval_clip_allowed(root / "real" / "clip_003")
+    print("allowlist: clip015/clip_003/clip_005_rain only, case-insensitive; clip_000, raw, raw/main, renamed copy, symlink rejected OK")
+
+
+def test_cli_exit_codes() -> None:
+    import subprocess
+
+    from python.train.det_head import main
+
+    assert main([]) == 2
+    assert main(["clip015"]) == 0
+    assert main(["clip015", "clip_003"]) == 0
+    assert main(["clip_000"]) == 1
+    assert main(["clip015", "clip_000"]) == 1, "any rejected clip -> non-zero"
+    assert main(["clip_000", "raw/main"]) == 1
+    mod = str(ROOT / "python" / "train" / "det_head.py")
+    for args, want in (([], 2), (["clip_000"], 1), (["clip015", "raw/main"], 1), (["CLIP015"], 0)):
+        rc = subprocess.run([sys.executable, "-B", mod, *args], capture_output=True, text=True, cwd=str(ROOT)).returncode
+        assert rc == want, (args, rc, want)
+    print("CLI: no args 2, any/all rejected 1, all allowed 0 OK")
+
+
+def test_ascii_only() -> None:
+    for rel in ("python/train/det_head.py", "scripts/test_det_head.py"):
+        data = (ROOT / rel).read_bytes()
+        assert all(b < 128 for b in data), rel
+    print("ASCII only OK")
+
+
+
+def test_loss_checks_full_target_and_masks() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    lab = {"cls": 0, "box": (100.0, 60.0, 140.0, 90.0), "range_m": 9.45}
+    base_t = D.encode_targets([lab], 192, 256)
+    pred = _good_pred()
+
+    def raises(tgt):
+        try:
+            D.det_head_loss(pred, tgt)
+        except ValueError:
+            return True
+        return False
+
+    # NaN / inf in a regression slot whose reg_mask is 0 (masked out)
+    for key in ("size", "offset", "range"):
+        for bad_v in (float("nan"), float("inf")):
+            t = {k: np.array(v, copy=True) for k, v in base_t.items()}
+            slot = 5
+            assert t["reg_mask"][slot] == 0.0
+            t[key].reshape(t[key].shape[0], -1)[slot, 0] = bad_v
+            assert raises(D._collate([t])), (key, bad_v, "masked-out cell")
+    # NaN in a heatmap cell that is not a peak, and in an unlabeled frame
+    t = {k: np.array(v, copy=True) for k, v in base_t.items()}
+    t["heatmap"][0, 0, 0] = float("nan")
+    assert raises(D._collate([t])), "heatmap non-peak cell"
+    u = D.encode_targets(None, 192, 256)
+    u["range"][3] = float("inf")
+    assert raises(D._collate([u])), "unlabeled frame target"
+    # non-finite masks
+    for key in ("reg_mask", "frame_mask"):
+        for bad_v in (float("nan"), float("inf")):
+            t = {k: np.array(v, copy=True) for k, v in base_t.items()}
+            if key == "frame_mask":
+                t[key] = np.float32(bad_v)
+            else:
+                t[key][2] = bad_v
+            assert raises(D._collate([t])), (key, bad_v)
+    # finite full targets still pass
+    assert math.isfinite(float(D.det_head_loss(pred, D._collate([base_t]))["total"]))
+    print("loss checks full target, masked-out cells, unlabeled frames and masks for NaN/inf OK")
+
+
+def test_cli_subprocess_rejected_rc() -> None:
+    import subprocess
+
+    mod = str(ROOT / "python" / "train" / "det_head.py")
+    rc_bad = subprocess.run([sys.executable, "-B", mod, "clip_000"], capture_output=True, text=True, cwd=str(ROOT)).returncode
+    rc_none = subprocess.run([sys.executable, "-B", mod], capture_output=True, text=True, cwd=str(ROOT)).returncode
+    rc_ok = subprocess.run([sys.executable, "-B", mod, "clip015"], capture_output=True, text=True, cwd=str(ROOT)).returncode
+    assert rc_bad == 1, rc_bad
+    assert rc_none == 2, rc_none
+    assert rc_ok == 0, rc_ok
+    print(f"CLI subprocess rc: clip_000 -> {rc_bad}, no args -> {rc_none}, clip015 -> {rc_ok} OK")
+
+
+
+def test_loss_nan_target_with_all_zero_mask_raises() -> None:
+    from python.train import det_head as D
+
+    pred = _good_pred()
+    # unlabeled frame: frame_mask 0, reg_mask all zero, no supervised cell
+    u = D.encode_targets(None, 192, 256)
+    assert float(u["frame_mask"]) == 0.0 and float(u["reg_mask"].sum()) == 0.0
+    assert float(D.det_head_loss(pred, D._collate([u]))["total"]) == 0.0
+    for key in ("heatmap", "size", "offset", "range"):
+        for bad_v in (float("nan"), float("inf")):
+            t = {k: np.array(v, copy=True) for k, v in u.items()}
+            t[key].reshape(-1)[0] = bad_v
+            try:
+                D.det_head_loss(pred, D._collate([t]))
+            except ValueError:
+                continue
+            raise AssertionError(f"{key}={bad_v} with an all-zero mask must raise ValueError")
+    # labeled frame whose only object is masked out (reg_mask all zero)
+    z = D.encode_targets([{"cls": 0, "box": (100.0, 60.0, 140.0, 90.0), "range_m": 9.45}], 192, 256)
+    z["reg_mask"][:] = 0.0
+    z["size"][0, 0] = float("nan")
+    try:
+        D.det_head_loss(pred, D._collate([z]))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("NaN size with reg_mask all zero must raise ValueError")
+    print("NaN/inf target with zero supervised cells raises ValueError OK")
+
+
+def test_decode_itself_rejects_bad_output() -> None:
+    from python.train import det_head as D
+
+    assert len(D.decode_detections(_good_pred())[0]) == 1
+    for name, bad in (("nan", None), ("neg_size", None)):
+        p = _good_pred()
+        if name == "nan":
+            p["heatmap"][0, 0, 0, 0] = float("nan")
+        else:
+            p["size"][0, 0, 1, 1] = -1.0
+        assert D.decode_detections(p) == [[]], name
+    print("decode_detections alone returns no detections for a bad output OK")
+
+
+def _skip_without_deps(fn):
+    import functools
+
+    @functools.wraps(fn)
+    def wrapped():
+        if _MISSING:
+            skip_check(fn.__name__, " and ".join(_MISSING) + " not installed")
+            return
+        return fn()
+
+    return wrapped
+
+
+for _test_name, _test_fn in list(globals().items()):
+    if _test_name.startswith("test_") and callable(_test_fn):
+        globals()[_test_name] = _skip_without_deps(_test_fn)
+
+
+TESTS = (
+    test_default_off_scene_identical,
+    test_head_shapes_ranges,
+    test_one_shared_stem,
+    test_targets_centernet,
+    test_losses_terms,
+    test_decode_recovers_planted_peak,
+    test_contact_point_geometry,
+    test_null_traffic_is_unlabeled,
+    test_eval_metrics,
+    test_train_step_reduces_loss,
+    test_metadata_strict_json,
+    test_runtime_rejects_bad_outputs_flag_on,
+    test_heatmap_probability_range_guard,
+    test_min_conf_term_alone,
+    test_loss_rejects_nonfinite_and_bad_weights,
+    test_warm_start_checkpoint,
+    test_strict_json_and_atomic_write,
+    test_eval_clip_allowlist,
+    test_cli_exit_codes,
+    test_ascii_only,
+    test_loss_checks_full_target_and_masks,
+    test_cli_subprocess_rejected_rc,
+    test_loss_nan_target_with_all_zero_mask_raises,
+    test_decode_itself_rejects_bad_output,
+)
+
+
+def main() -> int:
+    failed = 0
+    for fn in TESTS:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"FAIL {fn.__name__}: {type(exc).__name__}: {exc}")
+        else:
+            if not _MISSING:
+                print(f"PASS {fn.__name__}")
+    if _MISSING:
+        print(f"{len(TESTS)} checks skipped")
+        return 1 if failed else 0
+    print(f"{len(TESTS) - failed}/{len(TESTS)} checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

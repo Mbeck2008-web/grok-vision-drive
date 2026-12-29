@@ -456,21 +456,66 @@ def h7_safety():
             scope_how = "fallback base; origin/main history unavailable"
     ref = main_base or ref
     print(f"INFO H7 scope base = {ref} ({scope_how})", flush=True)
-    cp = subprocess.run(["git", "diff", "--name-status", ref, "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    # -z keeps unusual paths unquoted. Renames and copies carry two paths: source and destination.
+    cp = subprocess.run(["git", "diff", "--name-status", "-z", "--find-renames", "--find-copies", "--no-ext-diff", ref, "HEAD"],
+                        cwd=ROOT, capture_output=True)
     if cp.returncode != 0:
         cannot_run("H7 diff vs parent", f"git object {ref} not available (shallow checkout? CI needs fetch-depth: 0)")
         return
-    rows = [ln.split("\t") for ln in cp.stdout.splitlines() if ln.strip()]
-    names = {r[-1] for r in rows}
-    modified = {r[-1] for r in rows if not r[0].startswith("A")}
+    fields = cp.stdout.decode("utf-8", "surrogateescape").split("\0")
+    rows = []
+    i = 0
+    while i < len(fields) and fields[i]:
+        status = fields[i]
+        count = 2 if status.startswith(("R", "C")) else 1
+        paths = fields[i + 1:i + 1 + count]
+        if len(paths) != count or not all(paths):
+            check("H7 diff vs parent", False, "incomplete git diff --name-status output")
+            return
+        rows.append([status, *paths])
+        i += 1 + count
+    names = {n for r in rows for n in r[1:]}
+    modified = {n for r in rows if not r[0].startswith("A") for n in r[1:]}
     # vs the weights parent (#362, merge-base) when it is reachable: this branch must not touch the model / lock / fallback / data modules either
     forbidden = {"python/viz/rv_far_view.py", "gvd/rv_diffuse/checkpoints.json", "python/run_vision.py"}
     if parent_ok:
         forbidden |= {"gvd/rv_diffuse/model.py", "gvd/rv_diffuse/lock.py", "gvd/rv_diffuse/fallback.py", "gvd/rv_diffuse/data.py"}
-    check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not (modified & forbidden), str(sorted(modified & forbidden)))
-    check("H7 no python/ file changed", not [n for n in modified if n.startswith("python/")],
-          "modified: " + str([n for n in modified if n.startswith("python/")]) + " (added, opt-in modules allowed: "
-          + str(sorted(n for n in names - modified if n.startswith("python/"))) + ")")
+    # The file-scope freeze came from the RV smoother hook PR (#429). Enforce it on branches
+    # that change the diffusion implementation or its preview call site. Every branch still
+    # has to pass the python/ -> gvd.* import guard above and the content guard below.
+    # Without a readable common history, fail closed and enforce the original freeze.
+    diffusion_branch = not main_base or any(
+        n.startswith("gvd/rv_diffuse/") or n == "scripts/rv_far_preview.py"
+        for n in names
+    )
+    if diffusion_branch:
+        check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not (modified & forbidden), str(sorted(modified & forbidden)))
+        check("H7 no python/ file changed", not [n for n in modified if n.startswith("python/")],
+              "modified: " + str([n for n in modified if n.startswith("python/")]) + " (added, opt-in modules allowed: "
+              + str(sorted(n for n in names - modified if n.startswith("python/"))) + ")")
+    else:
+        check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", True,
+              "not a diffusion change; import and content isolation still enforced")
+        check("H7 no python/ file changed", True, "unrelated python/ changes allowed; import and content isolation still enforced")
+
+    pydiff = subprocess.run(["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--find-renames", "--unified=0", ref, "HEAD", "--", "python/"],
+                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if pydiff.returncode != 0:
+        check("H7 python/ content diff", False, f"git diff for {ref} could not be read")
+        return
+    leaked = []
+    current_file = ""
+    in_hunk = False
+    for line in pydiff.stdout.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif not in_hunk and line.startswith("+++ "):
+            current_file = line[4:]
+        elif line.startswith("@@ "):
+            in_hunk = True
+        elif in_hunk and line.startswith("+") and any(token in line for token in ("rv_diffuse", "SmoothHook", "gvd.rv_")):
+            leaked.append(f"{current_file}: {line[1:].strip()}")
+    check("H7 python/ changes do not reference RV diffusion", not leaked, str(leaked[:3]))
 
 
 def _load_P():
@@ -1748,7 +1793,7 @@ def h18_scope_base_when_merge_base_fails():
         check("H18c merge-base fails + REQUIRE_LIVE -> weights-parent guard still fails",
               not ok and "FAIL H7 weights parent reachable: REQUIRED under GVD_REQUIRE_LIVE=1" in out, out.replace("\n", " | "))
 
-        commit({"python/branch_change.py": "x = 2\n"}, "branch modifies python/")
+        commit({"gvd/rv_diffuse/hook.py": "x = 1\n", "python/branch_change.py": "x = 2\n"}, "diffusion branch modifies python/")
         ok, out, _ = run(fail=("merge-base",))
         check("H18d fallback still fails when the branch modifies an existing python/ file",
               not ok and "FAIL H7 no python/ file changed modified: ['python/branch_change.py']" in out, out.replace("\n", " | "))
@@ -1785,8 +1830,172 @@ def h18_scope_base_when_merge_base_fails():
         check("H18g either history command failing discards partial output", partial == [None, None], str(partial))
 
 
+def h19_scoped_freeze_and_content():
+    """H7 freezes files on diffusion branches; every branch keeps the supervisor isolated from RV diffusion."""
+    import io
+    from unittest import mock
+
+    g = globals()
+    with tempfile.TemporaryDirectory() as tmp:
+        r = Path(tmp)
+        _g(r, "init", "-q", "-b", "main")
+
+        def write(rel, body):
+            f = r / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            f.write_bytes(data)
+
+        def commit():
+            _g(r, "add", "-A")
+            _g(r, "commit", "-q", "--allow-empty", "-m", "case")
+            return _g(r, "rev-parse", "HEAD")
+
+        initial = ["python/run_vision.py", "python/viz/rv_far_view.py", "python/other.py",
+                   "python/caf\u00e9.py", "gvd/rv_diffuse/hook.py", "gvd/rv_diffuse/checkpoints.json",
+                   "gvd/rv_diffuse/model.py", "scripts/rv_far_preview.py", "outside/loader.py"]
+        contents = {rel: "".join(f"value_{i}_{j} = {j}\n" for j in range(12)) for i, rel in enumerate(initial)}
+        dynamic = "import importlib\nloaded = importlib.import_module('gvd.rv_diffuse.hook')\n"
+        contents["outside/loader.py"] += dynamic
+        for rel, body in contents.items():
+            write(rel, body)
+        base = commit()
+        _g(r, "update-ref", "refs/remotes/origin/main", base)
+        _g(r, "config", "core.quotepath", "true")
+
+        def case(writes=None, moves=(), missing=""):
+            _g(r, "reset", "-q", "--hard", base)
+            for src, dst in moves:
+                (r / dst).parent.mkdir(parents=True, exist_ok=True)
+                _g(r, "mv", src, dst)
+            for rel, body in (writes or {}).items():
+                write(rel, body)
+            commit()
+            if missing == "unrelated":
+                other = _g(r, "commit-tree", base + "^{tree}", "-m", "unrelated history")
+                _g(r, "update-ref", "refs/remotes/origin/main", other)
+            elif missing == "absent":
+                _g(r, "update-ref", "-d", "refs/remotes/origin/main")
+            else:
+                _g(r, "update-ref", "refs/remotes/origin/main", base)
+
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": base, "WEIGHTS_PARENT_SHA": base, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), \
+                    contextlib.redirect_stdout(buf):
+                h7_safety()
+                ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+            return ok, buf.getvalue()
+
+        def record(name, conditions, results):
+            cond = bool(conditions) and all(conditions)
+            detail = "" if cond else " || ".join(out.replace("\n", " | ") for _, out in results)
+            g["check"](name, cond, ascii(detail) if detail else "")
+
+        def failed(res, marker, path=None):
+            ok, out = res
+            return not ok and any(line.startswith("FAIL " + marker) and (path is None or (path + ':' in line if marker == content else repr(path) in line))
+                                  for line in out.splitlines())
+
+        diff = {"gvd/rv_diffuse/hook.py": contents["gvd/rv_diffuse/hook.py"] + "# diffusion change\n"}
+        forbidden = "H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone"
+        frozen = "H7 no python/ file changed"
+        content = "H7 python/ changes do not reference RV diffusion"
+        imports = "H7 nothing under python/ imports gvd.*"
+
+        rs, cs = [], []
+        for src, dst, marker in (
+            ("python/run_vision.py", "moved_vision.py", forbidden),
+            ("python/viz/rv_far_view.py", "python/viz/moved_far.py", forbidden),
+            ("python/other.py", "moved_other.py", frozen),
+            ("gvd/rv_diffuse/model.py", "moved_model.py", forbidden),
+        ):
+            res = case(moves=[(src, dst)], writes=diff if src != "gvd/rv_diffuse/model.py" else {})
+            status = _g(r, "diff", "--name-status", "-M", base, "HEAD")
+            rs.append(res)
+            cs.append(any(line.startswith("R") and line.split("\t")[1:] == [src, dst] for line in status.splitlines()))
+            cs.append(failed(res, marker, src))
+            if dst.startswith("python/"):
+                cs.append(failed(res, frozen, dst))
+        for src, dst in (("gvd/rv_diffuse/hook.py", "moved_hook.py"),
+                         ("scripts/rv_far_preview.py", "scripts/moved_preview.py")):
+            res = case({"python/other.py": "x = 1\n"}, [(src, dst)])
+            rs.append(res)
+            cs.append(failed(res, frozen, "python/other.py"))
+        record("H19a rename of a protected file is caught, including the old path", cs, rs)
+
+        rs, cs = [], []
+        src = "gvd/rv_diffuse/model.py"
+        for dst in ("copied_model.py", "python/copied_model.py"):
+            res = case({src: contents[src] + "# changed\n", dst: contents[src]})
+            status = _g(r, "diff", "--name-status", "-M", "-C", base, "HEAD")
+            rs.append(res)
+            cs.append(any(line.startswith("C") and line.split("\t")[1:] == [src, dst] for line in status.splitlines()))
+            cs.append(failed(res, forbidden, src))
+            if dst.startswith("python/"):
+                cs.append(failed(res, frozen, dst))
+        record("H19b copies record both the source and destination paths", cs, rs)
+
+        rs = [case({"python/run_vision.py": contents["python/run_vision.py"] + "extra = 1\n"}),
+              case({"python/new_module.py": "extra = 1\n"})]
+        record("H19c non-diffusion branch may edit python/run_vision.py and add opt-in modules", [x[0] for x in rs], rs)
+
+        rs, cs = [], []
+        # Moving the diffusion implementation out of its directory must still freeze python/.
+        res = case({"python/run_vision.py": "x = 1\n"}, [("gvd/rv_diffuse/hook.py", "moved_hook.py")])
+        rs.append(res)
+        cs.append(failed(res, forbidden, "python/run_vision.py") and failed(res, frozen, "python/run_vision.py"))
+        for path in ("gvd/rv_diffuse/hook.py", "gvd/rv_diffuse/new.py", "scripts/rv_far_preview.py"):
+            body = contents.get(path, "") + "# diffusion change\n"
+            res = case({path: body, "python/run_vision.py": "x = 1\n"})
+            rs.append(res)
+            cs.append(failed(res, forbidden, "python/run_vision.py") and failed(res, frozen, "python/run_vision.py"))
+        record("H19d diffusion branch editing python/ fails", cs, rs)
+
+        rs, cs = [], []
+        for body in ("import gvd.rv_diffuse.hook\n", "from gvd.rv_diffuse import hook\n", "import gvd\n"):
+            res = case({"python/new_module.py": body})
+            rs.append(res)
+            cs.append(failed(res, imports, str(Path("python/new_module.py"))))
+
+        for path in ("python/run_vision.py", "python/new_module.py"):
+            for body in (dynamic,
+                         "loaded = __import__('rv_diffuse')\n",
+                         "loaded = getattr(module, 'SmoothHook')\n",
+                         "loaded = importlib.import_module('gvd.rv_far_view')\n",
+                         "++ rv_diffuse\n"):
+                prefix = contents.get(path, "")
+                res = case({path: prefix + body})
+                rs.append(res)
+                cs.append(failed(res, content, path))
+        for moves, writes in (([("outside/loader.py", "python/loader.py")], {}),
+                              ((), {"python/binary_loader.py": b"\x00\n" + dynamic.encode("utf-8")})):
+            res = case(writes, moves)
+            rs.append(res)
+            cs.append(failed(res, content, "python/loader.py" if moves else "python/binary_loader.py"))
+        res = case({**diff, "python/new_module.py": dynamic})
+        rs.append(res)
+        cs.append(failed(res, content, "python/new_module.py"))
+        record("H19e added python/ line importing or dynamically loading rv_diffuse fails", cs, rs)
+
+        rs, cs = [], []
+        for missing in ("unrelated", "absent"):
+            res = case({"python/run_vision.py": "x = 1\n"}, missing=missing)
+            rs.append(res)
+            cs.append("fallback base; origin/main history unavailable" in res[1]
+                      and failed(res, forbidden, "python/run_vision.py") and failed(res, frozen, "python/run_vision.py"))
+            res = case(moves=[("python/run_vision.py", "moved_vision.py")], missing=missing)
+            rs.append(res)
+            cs.append(failed(res, forbidden, "python/run_vision.py"))
+        record("H19f missing merge-base fails closed", cs, rs)
+
+        if os.name != "nt":
+            res = case({**diff, "python/caf\u00e9.py": "x = 1\n"})
+            record("H19g quoted non-ASCII path is still seen under python/", [failed(res, frozen, "python/caf\u00e9.py")], [res])
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content):
         fn()
     nf = RES.count(False)
     if GOLDEN_DRIFT:

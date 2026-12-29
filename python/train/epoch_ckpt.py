@@ -310,6 +310,7 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
     stop_line_on = _arch_flag(meta, weights, "stop_line", ("stop_line_head.",), ":stop_line=")
     route = _arch_flag(meta, weights, "route_cond", ("route_proj.",), ":route_cond=")
     depth_hi = _arch_flag(meta, weights, "depth_hires", ("depth_hires_head.",), ":depth_hi=")
+    lane_driv = _arch_flag(meta, weights, "lane_drivable", ("lane_drivable_head.",), ":lane_drivable=")
     from python.train.sector_tokens import parse_arch_token
 
     sector_tok = meta.get("sector_tokens")
@@ -340,6 +341,7 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
             stop_line=stop_line_on,
             route_cond=route,
             depth_hires=depth_hi,
+            lane_drivable=lane_driv,
             sector_tokens=sector_tok,
             laplace_uncert=laplace,
             lead_forecast=lead,
@@ -348,7 +350,7 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
             **checkpoint_scene_net_kwargs(meta),
         )
     if (meta.get("cam_age") or meta.get("ctl") or aux or road or route or stop_line_on or laplace or lead
-            or sector_tok or plan):
+            or sector_tok or plan or lane_driv):
         raise ValueError("a --cam-age, ctl, aux, road_edge, route_cond, laplace_uncert, lead_forecast, sector_tokens, or plan_head checkpoint is a scratch-net checkpoint; this one names a backbone")
     from python.train.pretrained_net import build_scene_net
 

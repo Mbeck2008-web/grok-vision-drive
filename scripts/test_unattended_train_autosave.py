@@ -711,22 +711,27 @@ class TestR2Fixes(unittest.TestCase):
     def test_concurrent_process_stale_takeover_exactly_one_winner(self):
         if os.name == "nt":
             self.skipTest("POSIX process race test")
-        child_code = (
-            "import sys, json, time\n"
-            f"sys.path.insert(0, {str(_REPO_ROOT)!r})\n"
-            "from python.train.unattended_runner import GpuJobLock, GpuLockError\n"
-            "lock_path, go_path, out_path = sys.argv[1:4]\n"
-            "lk = GpuJobLock(lock_path)\n"
-            "while not __import__('os').path.exists(go_path):\n"
-            "    time.sleep(0.001)\n"
-            "try:\n"
-            "    lk.acquire()\n"
-            "    won = True\n"
-            "except GpuLockError:\n"
-            "    won = False\n"
-            "open(out_path, 'w').write(json.dumps({'won': won}))\n"
-            "time.sleep(1.0)\n"
-        )
+        child_code = chr(10).join([
+            "import os, sys, json, time",
+            f"sys.path.insert(0, {str(_REPO_ROOT)!r})",
+            "from python.train.unattended_runner import GpuJobLock, GpuLockError",
+            "lock_path, go_path, out_path = sys.argv[1:4]",
+            "lk = GpuJobLock(lock_path)",
+            "while not os.path.exists(go_path):",
+            "    time.sleep(0.001)",
+            "try:",
+            "    lk.acquire()",
+            "    won = True",
+            "except GpuLockError:",
+            "    won = False",
+            "with open(out_path + '.tmp', 'w', encoding='utf-8') as fh:",
+            "    json.dump({'won': won}, fh)",
+            "os.replace(out_path + '.tmp', out_path)",
+            "deadline = time.monotonic() + 20",
+            "while not os.path.exists(go_path + '.done') and time.monotonic() < deadline:",
+            "    time.sleep(0.005)",
+            "",
+        ])
         multi = 0
         trials = 25
         for trial in range(trials):
@@ -738,21 +743,27 @@ class TestR2Fixes(unittest.TestCase):
                 go = Path(td) / "go"
                 procs = []
                 outs = []
-                for i in range(3):
-                    out = Path(td) / f"out{i}.json"
-                    outs.append(out)
-                    procs.append(subprocess.Popen(
-                        [sys.executable, str(script), str(lock_path), str(go), str(out)],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    ))
-                time.sleep(0.3)
-                go.write_text("go", encoding="utf-8")
-                deadline = time.monotonic() + 20
-                while not all(o.exists() for o in outs) and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                wins = sum(1 for o in outs if o.exists() and json.loads(o.read_text())["won"])
-                for p in procs:
-                    p.wait(timeout=20)
+                try:
+                    for i in range(3):
+                        out = Path(td) / f"out{i}.json"
+                        outs.append(out)
+                        procs.append(subprocess.Popen(
+                            [sys.executable, str(script), str(lock_path), str(go), str(out)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        ))
+                    go.write_text("go", encoding="utf-8")
+                    deadline = time.monotonic() + 20
+                    while not all(o.exists() for o in outs) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    wins = sum(1 for o in outs if o.exists() and json.loads(o.read_text())["won"])
+                    Path(str(go) + ".done").write_text("done", encoding="utf-8")
+                    for proc in procs:
+                        self.assertEqual(proc.wait(timeout=20), 0)
+                finally:
+                    for proc in procs:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=10)
                 if wins != 1:
                     multi += 1
         self.assertEqual(multi, 0, f"{multi}/{trials} process trials did not have exactly one winner")
@@ -1044,6 +1055,168 @@ class TestR2Fixes(unittest.TestCase):
                 UnattendedTrainRunner(run_dir, job_name="j", resume=True, lock_path=lock_path).start()
             self.assertTrue(tmp.exists())
             self.assertFalse(lock_path.exists())
+
+
+def _r2b_spawn_worker(idx, lock_name, disable_fcntl, trials, barrier, results, calls):
+    """Persistent spawned contender; on Linux, optionally emulate the Windows guard."""
+    import ctypes
+    import types
+    from python.train import unattended_runner as ur
+
+    if disable_fcntl:
+        sys.modules["fcntl"] = None
+        if os.name != "nt":
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.flock.argtypes = [ctypes.c_int, ctypes.c_int]
+            libc.flock.restype = ctypes.c_int
+            fake = types.ModuleType("msvcrt")
+            fake.LK_LOCK = 1
+            fake.LK_UNLCK = 0
+
+            def locking(fd, mode, nbytes):
+                if nbytes != 1 or os.lseek(fd, 0, os.SEEK_CUR) != 0:
+                    raise RuntimeError("unexpected msvcrt locking range")
+                op = 2 if mode == fake.LK_LOCK else 8  # Linux LOCK_EX / LOCK_UN
+                if mode == fake.LK_LOCK:
+                    with calls.get_lock():
+                        calls.value += 1
+                if libc.flock(fd, op) != 0:
+                    err = ctypes.get_errno()
+                    raise OSError(err, os.strerror(err))
+
+            fake.locking = locking
+            sys.modules["msvcrt"] = fake
+
+            class WindowsGuardOS:
+                def __getattr__(self, name):
+                    if name == "name":
+                        return "nt" if sys._getframe(1).f_code.co_name == "_lock_critical_section" else os.name
+                    return getattr(os, name)
+
+            ur.os = WindowsGuardOS()
+
+        # Fail the test if fcntl is still importable in this child.
+        try:
+            __import__("fcntl")
+        except ImportError:
+            pass
+        else:
+            os._exit(91)
+
+    # Durability is covered elsewhere; avoid fsync cost in the race test.
+    os.fsync = lambda fd: None
+    real_unlink = ur.GpuJobLock._unlink_lock
+
+    def slow_unlink(self):
+        # Widen the window between deciding a lock is stale and removing it.
+        time.sleep(0.005)
+        real_unlink(self)
+
+    ur.GpuJobLock._unlink_lock = slow_unlink
+
+    for _trial in range(trials):
+        lock = ur.GpuJobLock(lock_name, run_id=f"worker-{idx}", stale_corrupt_grace_s=0.0)
+        barrier.wait(timeout=20)
+        try:
+            lock.acquire()
+            results[idx] = 1
+        except ur.GpuLockError:
+            results[idx] = 0
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+            results[idx] = -1
+        barrier.wait(timeout=20)
+        barrier.wait(timeout=20)
+        if lock._acquired:
+            # Also verify that a non-owner cannot release this lock.
+            other = ur.GpuJobLock(lock_name, run_id="nonowner")
+            other._acquired = True
+            if other.release():
+                results[idx] = -1
+            lock.release()
+        barrier.wait(timeout=20)
+
+
+class TestR2bCrossProcessTakeover(unittest.TestCase):
+    def _run_spawn_race(self, disable_fcntl):
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        n = 4
+        per_scenario = 20
+        trials = per_scenario * 2
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            barrier = ctx.Barrier(n + 1)
+            results = ctx.Array("i", n, lock=False)
+            calls = ctx.Value("i", 0)
+            procs = [
+                ctx.Process(
+                    target=_r2b_spawn_worker,
+                    args=(i, str(lock_path), disable_fcntl, trials, barrier, results, calls),
+                )
+                for i in range(n)
+            ]
+            counts = {"dead": [], "corrupt": []}
+            try:
+                for p in procs:
+                    p.start()
+                for trial in range(trials):
+                    scenario = "dead" if trial < per_scenario else "corrupt"
+                    if lock_path.exists():
+                        lock_path.unlink()
+                    if scenario == "dead":
+                        lock_path.write_text(json.dumps({"pid": 99999999, "token": "dead"}), encoding="utf-8")
+                    else:
+                        lock_path.write_text("{corrupt", encoding="utf-8")
+                    for i in range(n):
+                        results[i] = -2
+                    barrier.wait(timeout=20)
+                    barrier.wait(timeout=20)
+                    got = list(results)
+                    counts[scenario].append(sum(1 for x in got if x == 1))
+                    self.assertTrue(all(x in (0, 1) for x in got), f"worker error: {got}; counts={counts}")
+                    winners = [i for i, x in enumerate(got) if x == 1]
+                    if len(winners) == 1:
+                        data = json.loads(lock_path.read_text(encoding="utf-8"))
+                        self.assertEqual(data.get("run_id"), f"worker-{winners[0]}")
+                        self.assertEqual(data.get("pid"), procs[winners[0]].pid)
+                    barrier.wait(timeout=20)
+                    barrier.wait(timeout=20)
+                for p in procs:
+                    p.join(timeout=10)
+                    self.assertEqual(p.exitcode, 0)
+                summary = "; ".join(
+                    f"{scenario}: trials={len(values)} exactly_one={values.count(1)} "
+                    f"multi={sum(v > 1 for v in values)} zero={values.count(0)} winners={values}"
+                    for scenario, values in counts.items()
+                )
+                summary = f"R2b fcntl_disabled={disable_fcntl}; {summary}"
+                report = os.environ.get("GVD_R2B_REPORT")
+                if report:
+                    with open(report, "a", encoding="utf-8") as fh:
+                        fh.write(summary + chr(10))
+                for scenario, values in counts.items():
+                    self.assertEqual(values, [1] * per_scenario, summary)
+                if disable_fcntl and os.name != "nt":
+                    self.assertGreater(calls.value, 0)
+            finally:
+                for p in procs:
+                    if p.pid is not None:
+                        if p.is_alive():
+                            p.terminate()
+                        p.join(timeout=10)
+                        if p.is_alive():
+                            p.kill()
+                            p.join(timeout=10)
+                        p.close()
+
+    def test_spawned_processes_stale_takeover_fcntl_enabled(self):
+        self._run_spawn_race(disable_fcntl=False)
+
+    def test_spawned_processes_stale_takeover_fcntl_disabled(self):
+        self._run_spawn_race(disable_fcntl=True)
 
 
 class TestPropertyAndFuzzInvariants(unittest.TestCase):

@@ -199,15 +199,6 @@ def _flag(value: Any) -> bool:
     return str(value or "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _middles(road: dict[str, Any]) -> list[tuple[float, float, float]]:
-    points: list[tuple[float, float, float]] = []
-    for edge in road.get("edges") or []:
-        if not isinstance(edge, dict):
-            continue
-        middle = edge.get("middle")
-        if isinstance(middle, (list, tuple)) and len(middle) >= 3:
-            points.append((float(middle[0]), float(middle[1]), float(middle[2])))
-    return points
 
 
 def _tail_from(
@@ -536,28 +527,6 @@ def _median_width(widths: list[float | None]) -> float | None:
     return spans[len(spans) // 2]
 
 
-def _width_of_edges(edges: Any) -> float | None:
-    spans: list[float] = []
-    if not isinstance(edges, list):
-        return None
-    for edge in edges:
-        if not isinstance(edge, dict):
-            continue
-        left, right = edge.get("left"), edge.get("right")
-        if not (
-            isinstance(left, (list, tuple))
-            and isinstance(right, (list, tuple))
-            and len(left) >= 2
-            and len(right) >= 2
-        ):
-            continue
-        span = math.hypot(float(right[0]) - float(left[0]), float(right[1]) - float(left[1]))
-        if span >= 0.5:
-            spans.append(span)
-    if not spans:
-        return None
-    spans.sort()
-    return spans[len(spans) // 2]
 
 
 def _explicit_lanes(road: Mapping[str, Any] | dict[str, Any]) -> tuple[int, int] | None:

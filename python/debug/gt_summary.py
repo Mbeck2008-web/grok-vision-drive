@@ -18,13 +18,14 @@ MIN_MEAN_SPEED_MPS = 4.0
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        raw = json.loads(line)
-        if isinstance(raw, dict):
-            rows.append(raw)
+    with Path(path).open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            raw = json.loads(line)
+            if isinstance(raw, dict):
+                rows.append(raw)
     return rows
 
 

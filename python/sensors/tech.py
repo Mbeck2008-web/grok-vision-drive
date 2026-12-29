@@ -51,7 +51,7 @@ SOFT_ESC_SENSOR_POLL_S = 0.2
 def _num(v: Any) -> float | None:
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: int too large for float
         return None
     if f != f or f in (float("inf"), float("-inf")):
         return None
@@ -74,6 +74,11 @@ def _vec3(v: Any) -> tuple[float, float, float] | None:
 
 def _norm(x: float, y: float, z: float) -> tuple[float, float, float]:
     L = math.sqrt(x * x + y * y + z * z) + 1e-9
+    if L == math.inf and all(math.isfinite(c) for c in (x, y, z)):
+        # x*x overflowed although every component is finite: scale first (same direction).
+        m = max(abs(x), abs(y), abs(z))
+        x, y, z = x / m, y / m, z / m
+        L = math.sqrt(x * x + y * y + z * z) + 1e-9
     return x / L, y / L, z / L
 
 
@@ -95,9 +100,13 @@ def wrap180(deg: float) -> float:
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     p1, p2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlmb = math.radians(lon2 - lon1)
+    # Differences of the inputs, not of the radian values: radians(+-1e308) is inf and
+    # inf - inf is NaN, which the clamp below would turn into a silent 0 m.
+    dphi = math.radians(lat2 - lat1) if math.isfinite(lat2 - lat1) else math.radians(lat2) - math.radians(lat1)
+    dlmb = math.radians(lon2 - lon1) if math.isfinite(lon2 - lon1) else math.radians(lon2) - math.radians(lon1)
     a = math.sin(dphi / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dlmb / 2.0) ** 2
+    if a != a:
+        return a  # NaN input stays NaN (unknown), not a silent 0 m
     a = min(1.0, max(0.0, a))
     return 2.0 * EARTH_R_M * math.asin(math.sqrt(a))
 
@@ -115,7 +124,12 @@ def heading_from_world_dir(direction: tuple[float, float, float] | None) -> floa
     """Heading clockwise from north, assuming world +X east / +Y north (GPS map origin)."""
     if direction is None:
         return None
-    dx, dy = float(direction[0]), float(direction[1])
+    try:
+        dx, dy = float(direction[0]), float(direction[1])
+    except (TypeError, ValueError, OverflowError, IndexError):  # non-numeric / short / huge int
+        return None
+    if not (math.isfinite(dx) and math.isfinite(dy)):
+        return None  # NaN / inf direction: heading unknown, never NaN or a bogus 90 deg
     if abs(dx) < 1e-9 and abs(dy) < 1e-9:
         return None
     return (math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0
@@ -134,9 +148,11 @@ def nav_heading_from_sources(
         heading = getattr(vdata, "gps_heading_deg", None)
         if heading is not None:
             try:
-                return float(heading)
-            except (TypeError, ValueError):
-                pass
+                h = float(heading)
+            except (TypeError, ValueError, OverflowError):
+                h = None
+            if h is not None and math.isfinite(h):
+                return h
         heading = heading_from_world_dir(getattr(vdata, "dir", None))
         if heading is not None:
             return heading
@@ -338,6 +354,8 @@ def path_ego_to_world(
                     "z": pz + rz * ex + fz * ey + uz * ez,
                 }
             )
+        if not all(math.isfinite(c) for q in out for c in q.values()):
+            return None  # NaN / inf pose or point: no world path rather than a NaN one
         return out
     except Exception:
         return None

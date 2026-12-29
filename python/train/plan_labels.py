@@ -30,15 +30,24 @@ DEFAULT_STEER_LOOKAHEAD_S = 0.3
 DEFAULT_ACCEL_LOOKAHEAD_S = 0.5
 DEFAULT_MAX_GAP_S = 1.0
 DEFAULT_MIN_SPEED_MPS = 1.0
+_F32_MAX = float(np.finfo(np.float32).max)
+
+
+def _f32_finite(*vals: float) -> bool:
+    return all(math.isfinite(v) and abs(v) <= _F32_MAX for v in vals)
 
 
 def wrap_yaw(angle: Any) -> Any:
     """Wrap angle(s) in radians to (-pi, pi]."""
     if isinstance(angle, (int, float, np.floating)):
-        a = math.atan2(math.sin(float(angle)), math.cos(float(angle)))
+        f = float(angle)
+        if not math.isfinite(f):
+            return float("nan")
+        a = math.atan2(math.sin(f), math.cos(f))
         return math.pi if a <= -math.pi else a
     arr = np.asarray(angle, dtype=np.float64)
-    wrapped = np.arctan2(np.sin(arr), np.cos(arr))
+    with np.errstate(invalid="ignore"):
+        wrapped = np.arctan2(np.sin(arr), np.cos(arr))
     return np.where(wrapped <= -math.pi, math.pi, wrapped)
 
 
@@ -58,8 +67,8 @@ def lat_accel_to_curvature(
     floats, numpy arrays, and PyTorch tensors (preserving autograd).
     """
     floor = float(min_speed_mps)
-    if floor <= 0.0:
-        raise ValueError(f"min_speed_mps must be > 0, got {min_speed_mps}")
+    if not math.isfinite(floor) or floor <= 0.0:
+        raise ValueError(f"min_speed_mps must be finite and > 0, got {min_speed_mps}")
     if hasattr(speed, "clamp") and hasattr(speed, "abs"):
         v_eff = speed.abs().clamp(min=floor)
         return a_lat / (v_eff * v_eff)
@@ -176,9 +185,8 @@ def extract_plan_labels(
     )
 
 
-def _check_plan_grid(t_grid: np.ndarray, max_gap_s: Any) -> None:
-    """Reject malformed label grids: non-finite / negative / not strictly increasing ``t_idxs``,
-    and non-finite or <= 0 ``max_gap_s`` (which would otherwise silently mask or bridge frames)."""
+def _check_t_grid(t_grid: np.ndarray) -> None:
+    """Reject non-finite / negative / non-strictly-increasing ``t_idxs``."""
     g = np.asarray(t_grid, dtype=np.float64).reshape(-1)
     if not np.all(np.isfinite(g)):
         raise ValueError("t_idxs must be finite")
@@ -186,6 +194,12 @@ def _check_plan_grid(t_grid: np.ndarray, max_gap_s: Any) -> None:
         raise ValueError("t_idxs must be >= 0")
     if g.size > 1 and not np.all(np.diff(g) > 0.0):
         raise ValueError("t_idxs must be strictly increasing (no duplicates)")
+
+
+def _check_plan_grid(t_grid: np.ndarray, max_gap_s: Any) -> None:
+    """Reject malformed label grids: non-finite / negative / not strictly increasing ``t_idxs``,
+    and non-finite or <= 0 ``max_gap_s`` (which would otherwise silently mask or bridge frames)."""
+    _check_t_grid(t_grid)
     try:
         gap = float(max_gap_s)
     except (TypeError, ValueError):
@@ -298,10 +312,13 @@ def extract_plan_labels_from_arrays(
                 if t_target > t_last + 1e-12:
                     break
                 if dt_h == 0.0:
+                    sp0 = float(sp_arr[idx])
+                    if not _f32_finite(sp0):
+                        continue
                     plan[idx, step_k, 0] = 0.0
                     plan[idx, step_k, 1] = 0.0
                     plan[idx, step_k, 2] = 0.0
-                    plan[idx, step_k, 3] = float(sp_arr[idx])
+                    plan[idx, step_k, 3] = sp0
                     mask[idx, step_k] = 1.0
                     continue
 
@@ -326,8 +343,11 @@ def extract_plan_labels_from_arrays(
                 yaw_rel = float(wrap_yaw(th_interp - th0))
                 sp_interp = (1.0 - alpha) * float(sp_arr[lo]) + alpha * float(sp_arr[hi])
 
-                plan[idx, step_k, 0] = float(ego_xy[0])
-                plan[idx, step_k, 1] = float(ego_xy[1])
+                ex, ey = float(ego_xy[0]), float(ego_xy[1])
+                if not _f32_finite(ex, ey, yaw_rel, sp_interp):
+                    continue
+                plan[idx, step_k, 0] = ex
+                plan[idx, step_k, 1] = ey
                 plan[idx, step_k, 2] = yaw_rel
                 plan[idx, step_k, 3] = sp_interp
                 mask[idx, step_k] = 1.0
@@ -359,6 +379,7 @@ def extract_lookahead_action(
     plan = np.asarray(plan_xyys, dtype=np.float64)
     mask = np.asarray(plan_mask, dtype=np.float64).reshape(-1)
     t_grid = np.asarray(t_idxs, dtype=np.float64).reshape(-1)
+    _check_t_grid(t_grid)
     if plan.ndim != 2 or plan.shape[0] != t_grid.shape[0] or plan.shape[1] < PLAN_FEAT:
         raise ValueError(f"plan_xyys must have shape ({t_grid.shape[0]}, >=4), got {plan.shape}")
     if mask.shape[0] != t_grid.shape[0]:
@@ -384,9 +405,12 @@ def extract_lookahead_action(
             yaw_rate = dyaw / dt
             alpha = max(0.0, min(1.0, (float(steer_lookahead_s) - float(t_grid[lo])) / dt))
             v_at = (1.0 - alpha) * float(plan[lo, 3]) + alpha * float(plan[hi, 3])
-            a_lat = v_at * yaw_rate
-            curvature = float(lat_accel_to_curvature(a_lat, v_at, min_speed_mps=min_speed_mps))
-            valid_lat = 1.0
+            a_lat_c = v_at * yaw_rate
+            curv_c = float(lat_accel_to_curvature(a_lat_c, v_at, min_speed_mps=min_speed_mps))
+            if math.isfinite(a_lat_c) and math.isfinite(curv_c):
+                a_lat = a_lat_c
+                curvature = curv_c
+                valid_lat = 1.0
 
     a_lon = 0.0
     valid_lon = 0.0
@@ -401,8 +425,10 @@ def extract_lookahead_action(
             and np.isfinite(plan[lo, 3])
             and np.isfinite(plan[hi, 3])
         ):
-            a_lon = (float(plan[hi, 3]) - float(plan[lo, 3])) / dt
-            valid_lon = 1.0
+            a_lon_c = (float(plan[hi, 3]) - float(plan[lo, 3])) / dt
+            if math.isfinite(a_lon_c):
+                a_lon = a_lon_c
+                valid_lon = 1.0
 
     return {
         "a_lat": float(a_lat),

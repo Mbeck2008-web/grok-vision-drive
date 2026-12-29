@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -16,12 +17,24 @@ import numpy as np
 from python.collect.signal_labels import SIGN_CLASSES
 
 STOP_LINE_DIM = 2
+_F32_MAX = float(np.finfo(np.float32).max)
+
+
+def _flat_float32(value: Any) -> np.ndarray | None:
+    """1-D float32 copy, or None when the value is not numeric."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            arr = np.asarray(value, dtype=np.float32)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return arr.reshape(-1)
 
 
 def _tkey(stamp: Any) -> str:
     try:
         return f"{float(stamp):.4f}"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return str(stamp)
 
 
@@ -32,7 +45,10 @@ def _index_jsonl(path: Path) -> dict[str, dict[str, Any]]:
             line = line.strip()
             if not line:
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue  # a torn sidecar line joins nothing (mask), it does not abort training
             if isinstance(row, dict) and "t" in row:
                 out.setdefault(_tkey(row.get("t")), row)
     return out
@@ -47,17 +63,19 @@ def stop_line_target(bars: Any) -> tuple[np.ndarray, np.ndarray]:
     values = np.zeros((STOP_LINE_DIM,), dtype=np.float32)
     mask = np.zeros((STOP_LINE_DIM,), dtype=np.float32)
     nearest: float | None = None
-    for bar in bars or []:
+    if not isinstance(bars, (list, tuple)):
+        return values, mask
+    for bar in bars:
         if not isinstance(bar, dict):
             continue
         if str(bar.get("src") or "") != "stop_line" or bar.get("valid") is not True:
             continue
         try:
             y_m = float(bar["y_m"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-        if not math.isfinite(y_m):
-            continue
+        if not math.isfinite(y_m) or abs(y_m) > _F32_MAX:
+            continue  # a distance the float32 label cannot hold is not a label
         if nearest is None or y_m < nearest:
             nearest = y_m
     if nearest is None:
@@ -72,13 +90,20 @@ def stop_line_arrays(row: Mapping[str, Any] | None) -> tuple[np.ndarray, np.ndar
     """Arrays already joined onto ``row``, else zeros (loss weight 0)."""
     row = row or {}
     if "stop_line" in row and "stop_line_valid" in row:
-        values = np.asarray(row["stop_line"], dtype=np.float32).reshape(-1)
-        valid = np.asarray(row["stop_line_valid"], dtype=np.float32).reshape(-1)
         out_v = np.zeros((STOP_LINE_DIM,), dtype=np.float32)
         out_m = np.zeros((STOP_LINE_DIM,), dtype=np.float32)
+        values = _flat_float32(row["stop_line"])
+        valid = _flat_float32(row["stop_line_valid"])
+        if values is None or valid is None:
+            return out_v, out_m
         n = min(STOP_LINE_DIM, int(values.size), int(valid.size))
         out_v[:n] = values[:n]
         out_m[:n] = valid[:n]
+        # A non-finite distance or mask is no label: clear that channel's mask.
+        for c in range(STOP_LINE_DIM):
+            if not (np.isfinite(out_v[c]) and np.isfinite(out_m[c])):
+                out_v[c] = 0.0
+                out_m[c] = 0.0
         return out_v, out_m
     if isinstance(row.get("bars"), list):
         return stop_line_target(row.get("bars"))
@@ -112,6 +137,9 @@ def attach_sign_labels(rows: list[dict[str, Any]], *, default_root: Path | str |
     for name in SIGN_CLASSES:
         counts[name] = 0
     for row in rows:
+        if not isinstance(row, dict):
+            counts["absent"] += 1
+            continue
         # A single-root run has no ``source_root`` on its rows; ``default_root`` (the recipe passes its strip root) is the
         # recording the sidecar lives in. Without either there is nothing to join.
         root = str(row.get("source_root") or default_root or "")
@@ -151,6 +179,8 @@ def attach_stop_lines(rows: list[dict[str, Any]], *, default_root: Path | str | 
     caches: dict[str, dict[str, dict[str, Any]] | None] = {}
     counts = {"valid": 0, "masked": 0, "absent": 0}
     for row in rows:
+        if not isinstance(row, dict):
+            continue
         # A single-root run has no ``source_root`` on its rows; ``default_root`` (the recipe passes its strip root) is the
         # recording the sidecar lives in. Without either there is nothing to join.
         root = str(row.get("source_root") or default_root or "")

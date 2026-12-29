@@ -69,6 +69,24 @@ angular.module('beamng.apps')
         ui.policyReq = p;
         gvdLua("requestPolicy('" + p + "')");
       };
+      // Open Supervisor: ask gvd_main to drop a launch request for the host watcher.
+      // Client debounce ~2 s so double clicks write one request.
+      scope.launchNote = '';
+      var launchAt = 0;
+      var launchTimer = null;
+      scope.openSupervisor = function () {
+        var now = Date.now();
+        if (launchAt && (now - launchAt) < 2000) return;
+        launchAt = now;
+        var sent = gvdLua('requestOpenSupervisor()');
+        scope.launchNote = sent ? 'Launching...' : 'Lua bridge unavailable';
+        if (launchTimer) window.clearTimeout(launchTimer);
+        launchTimer = window.setTimeout(function () {
+          launchTimer = null;
+          scope.$evalAsync(function () { scope.launchNote = ''; });
+        }, 2000);
+      };
+
       scope.setVizScreen = function (s) {
         s = String(s);
         if (['auto', '1', '2', '3'].indexOf(s) < 0) return;
@@ -281,6 +299,7 @@ angular.module('beamng.apps')
 
       scope.$on('$destroy', function () {
         if (poke) window.clearInterval(poke);
+        if (launchTimer) window.clearTimeout(launchTimer);
       });
     }
   };

@@ -49,7 +49,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, PinholeCam, observed_mask, project
+from python.perception.occ_geometry import OccGrid, PinholeCam, observed_mask, project
 
 OCC_OUT_VERSION = 2          # v2 = v1 + ``observed`` per cell and per polyline point
 OCC_OUT_VERSIONS = (1, 2)

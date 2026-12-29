@@ -116,6 +116,20 @@
     }
     .gvd-mid { position:absolute; left:50%; top:0; width:1px; height:100%; background:#2a333b; }
 
+    .gvd-launch {
+      display:flex; align-items:center; justify-content:center; gap:8px; width:100%;
+      padding:5px 8px; border-radius:5px; cursor:pointer;
+      border:1px solid #4b7686; background:#16323c; color:var(--ice-hi);
+      font-family:inherit; font-size:11px; font-weight:700; letter-spacing:0.14em;
+    }
+    .gvd-launch:hover { background:#1b3d49; border-color:var(--ice); }
+    .gvd-launch.is-live {
+      padding:3px 8px; border-color:var(--line); background:var(--panel); color:var(--dim);
+      font-size:9.5px; font-weight:400; letter-spacing:0.10em;
+    }
+    .gvd-launch.is-live:hover { border-color:#33454f; color:var(--ice); }
+    .gvd-launch-note { font-size:9px; letter-spacing:0.04em; color:var(--amber); font-weight:400; }
+
     .gvd-nerdbtn {
       align-self:flex-start; padding:2px 0; border:0; background:none; cursor:pointer;
       font-family:inherit; font-size:9px; letter-spacing:0.16em; text-transform:uppercase; color:var(--faint);
@@ -144,6 +158,10 @@
 
   <button type="button" class="gvd-engage" ng-class="{'is-on': ui.engaged}" ng-click="toggleEngage()">
     <span>{{ ui.engaged ? 'DISENGAGE' : 'ENGAGE' }}</span><i>ALT+G</i>
+  </button>
+
+  <button type="button" class="gvd-launch" ng-class="{'is-live': ui.link === 'live'}" ng-click="openSupervisor()">
+    <span>{{ ui.link === 'live' ? 'SUPERVISOR LIVE' : 'OPEN SUPERVISOR' }}</span><i class="gvd-launch-note">{{ launchNote }}</i>
   </button>
 
   <div class="gvd-sec">

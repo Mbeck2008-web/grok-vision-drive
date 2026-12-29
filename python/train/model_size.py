@@ -1,9 +1,10 @@
 """GPU-aware SceneNet sizes.
 
-``small`` is today's net: the stem widths and the GRU width stay the module
-constants, and ``scene_net_kwargs("small")`` is empty. ``auto`` picks the
-largest preset whose frame time fits the latency budget. VRAM, system RAM,
-and CPU threads are a sanity check after that, with BeamNG reserved first.
+``small`` is the default scaled FP32 preset (stem (96, 192, 384, 384), GRU 1280);
+bare ``SceneNet()`` stays the legacy 512-GRU net for untagged checkpoints.
+``auto`` picks the largest live preset whose frame time fits the latency budget.
+VRAM, system RAM, and CPU threads are a sanity check after that, with BeamNG
+reserved first. ``big_boy`` (~1B params) is offline/big-GPU only.
 
 Per-frame times are estimates unless a startup micro-benchmark is cached for
 this GPU and driver. A measured BeamNG VRAM reading wins over the per-tier
@@ -13,15 +14,19 @@ default when ``--game-vram-reserve-gb`` is not set. The flag wins over both.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
-PRESET_ORDER = ("tiny", "small", "medium", "large", "xl")
+PRESET_ORDER = ("micro", "tiny", "small", "medium", "large", "xl", "big_boy")
+LIVE_PRESET_ORDER = ("tiny", "small", "medium", "large", "xl")
 
 # Host RAM left for BeamNG, the OS, and the rest of the supervisor.
 GAME_RAM_HEADROOM_GB = 8.0
@@ -43,7 +48,7 @@ LIVE_LONG_SIDE = 640
 
 @dataclass(frozen=True)
 class Preset:
-    """One architecture. ``stem`` / ``gru`` of None means today's constants."""
+    """One architecture. ``stem`` / ``gru`` of None means legacy ``SceneNet()`` defaults."""
 
     name: str
     stem: tuple[int, ...] | None
@@ -51,14 +56,19 @@ class Preset:
     long_side: int
     est_vram_gb: float
     est_host_gb: float
+    offline_only: bool = False
 
 
 PRESETS: dict[str, Preset] = {
-    "tiny": Preset("tiny", (16, 32, 64, 64), 256, 512, 1.0, 0.4),
-    "small": Preset("small", None, None, 640, 2.2, 0.6),
-    "medium": Preset("medium", (48, 96, 160, 160), 512, 640, 4.8, 1.2),
-    "large": Preset("large", (64, 128, 192, 192), 768, 768, 7.5, 2.0),
-    "xl": Preset("xl", (96, 160, 256, 256), 1024, 768, 12.0, 3.5),
+    "micro": Preset("micro", (16, 32, 48, 48), 128, 512, 0.4, 0.3),
+    "tiny": Preset("tiny", (32, 64, 128, 128), 512, 512, 0.8, 0.5),
+    "small": Preset("small", (96, 192, 384, 384), 1280, 640, 1.4, 0.8),
+    "medium": Preset("medium", (192, 384, 640, 640), 2048, 640, 2.0, 1.2),
+    "large": Preset("large", (256, 512, 896, 896), 3200, 640, 2.8, 1.8),
+    "xl": Preset("xl", (384, 768, 1280, 1280), 4608, 640, 3.8, 2.5),
+    "big_boy": Preset(
+        "big_boy", (1024, 2048, 4096, 4096), 15616, 640, 12.0, 8.0, offline_only=True
+    ),
 }
 
 
@@ -98,7 +108,7 @@ class SizePlan:
 
     @property
     def net_kwargs(self) -> dict:
-        """Keyword args for ``SceneNet``. Empty for ``small``."""
+        """Keyword args for ``SceneNet`` for the chosen preset."""
         return scene_net_kwargs(self.preset)
 
     @property
@@ -119,14 +129,16 @@ class PresetMismatch(ValueError):
     """The checkpoint was built for a different preset than this run asked for."""
 
 
+class PresetBudgetError(ValueError):
+    """An offline/big-GPU preset was refused by the live vision VRAM budget guard."""
+
+
 def scene_net_kwargs(name: str) -> dict:
-    """Constructor kwargs. ``small`` returns ``{}`` so the default call is unchanged."""
+    """Constructor kwargs for a named preset."""
     preset = PRESETS.get(str(name or "small"))
     if preset is None:
         known = ", ".join(PRESET_ORDER)
         raise ValueError(f"unknown model size {name!r}; expected one of {known}")
-    if preset.name == "small":
-        return {}
     kwargs: dict = {"preset": preset.name}
     if preset.stem is not None:
         kwargs["stem_channels"] = preset.stem
@@ -135,20 +147,103 @@ def scene_net_kwargs(name: str) -> dict:
     return kwargs
 
 
-def checkpoint_preset(meta: dict | None) -> str:
-    """A checkpoint with no preset field is ``small``."""
-    if not isinstance(meta, dict):
+_ARCH_PRESET_TOKEN_RE = re.compile(r"(?:^|:)preset=([^:]*)")
+_ARCH_STEM_TOKEN_RE = re.compile(r"(?:^|:)stem=([^:]*)")
+_ARCH_GRU_TOKEN_RE = re.compile(r"(?:^|:)gru=([^:]*)")
+_POS_INT_RE = re.compile(r"[0-9]+")
+_STEM_VAL_RE = re.compile(r"[0-9]+(?:x[0-9]+)*")
+_STEM_GROUPS = 8
+
+
+def _single_arch_token(arch: str, pattern: re.Pattern[str], label: str) -> str | None:
+    matches = pattern.findall(arch)
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise PresetMismatch(f"checkpoint arch has duplicate {label} tags: {matches!r}")
+    return matches[0]
+
+
+def _arch_preset_tag(meta: Mapping) -> str | None:
+    arch = str(meta.get("arch") or "")
+    return _single_arch_token(arch, _ARCH_PRESET_TOKEN_RE, ":preset=")
+
+
+def checkpoint_preset(meta: Mapping | None) -> str:
+    """Resolve the checkpoint's preset from ``meta['preset']`` or ``:preset=`` in ``meta['arch']``.
+
+    A checkpoint with neither is ``small``. Unknown, malformed, duplicate, or conflicting
+    preset tags raise ``PresetMismatch``.
+    """
+    if not isinstance(meta, Mapping):
         return "small"
     raw = meta.get("preset")
+    arch_tag = _arch_preset_tag(meta)
+    if arch_tag is not None and arch_tag not in PRESETS:
+        raise PresetMismatch(
+            f"checkpoint arch preset {arch_tag!r} is not a GVD size "
+            f"({', '.join(PRESET_ORDER)}); a file with no preset field is small"
+        )
     if raw in (None, ""):
-        return "small"
+        return arch_tag if arch_tag is not None else "small"
     name = str(raw)
     if name not in PRESETS:
         raise PresetMismatch(
             f"checkpoint preset {name!r} is not a GVD size "
             f"({', '.join(PRESET_ORDER)}); a file with no preset field is small"
         )
+    if arch_tag is not None and arch_tag != name:
+        raise PresetMismatch(
+            f"checkpoint preset {name!r} conflicts with arch tag :preset={arch_tag!r}"
+        )
     return name
+
+
+def checkpoint_scene_net_kwargs(meta: Mapping | None) -> dict:
+    """Resolve ``SceneNet`` size kwargs from checkpoint metadata, including custom ``:stem=``/``:gru=`` tags.
+
+    Legacy checkpoints with neither an explicit ``preset`` field nor a ``:preset=``
+    arch tag rebuild with bare ``SceneNet()`` defaults (``{}``) so pre-preset
+    512-GRU checkpoints continue to load cleanly.
+    """
+    preset_name = checkpoint_preset(meta)
+    if not isinstance(meta, Mapping):
+        return {}
+    arch = str(meta.get("arch") or "")
+    arch_tag = _arch_preset_tag(meta)
+    has_explicit_preset = meta.get("preset") not in (None, "") or arch_tag is not None
+    stem_raw = _single_arch_token(arch, _ARCH_STEM_TOKEN_RE, ":stem=")
+    gru_raw = _single_arch_token(arch, _ARCH_GRU_TOKEN_RE, ":gru=")
+    legacy_small_arch = (
+        preset_name == "small"
+        and bool(arch)
+        and arch_tag is None
+        and stem_raw is None
+        and gru_raw is None
+    )
+    kwargs = scene_net_kwargs(preset_name) if (has_explicit_preset and not legacy_small_arch) else {}
+    if stem_raw is not None:
+        if not _STEM_VAL_RE.fullmatch(stem_raw):
+            raise PresetMismatch(f"checkpoint arch has invalid :stem= tag {stem_raw!r}")
+        widths = tuple(int(part) for part in stem_raw.split("x"))
+        if any(w <= 0 or (w % _STEM_GROUPS) != 0 for w in widths):
+            raise PresetMismatch(
+                f"checkpoint arch :stem={stem_raw!r} widths must be positive multiples of {_STEM_GROUPS}"
+            )
+        kwargs["stem_channels"] = widths
+    if gru_raw is not None:
+        if not _POS_INT_RE.fullmatch(gru_raw) or int(gru_raw) <= 0:
+            raise PresetMismatch(f"checkpoint arch has invalid :gru= tag {gru_raw!r}")
+        kwargs["gru_hidden"] = int(gru_raw)
+    return kwargs
+
+
+def _validate_long_side(long_side: Any) -> int:
+    if isinstance(long_side, bool) or not isinstance(long_side, int):
+        raise ValueError(f"long_side must be a positive integer, got {long_side!r}")
+    if long_side <= 0:
+        raise ValueError(f"long_side must be positive, got {long_side!r}")
+    return long_side
 
 
 def refuse_preset_mismatch(requested: str | None, meta: dict | None) -> None:
@@ -246,7 +341,7 @@ def estimate_ms(
     else:
         factor = _capability_factor(capability)
     relative = float(preset.est_vram_gb) / PRESETS["small"].est_vram_gb
-    side = LIVE_LONG_SIDE if not long_side else int(long_side)
+    side = _validate_long_side(long_side) if long_side is not None else LIVE_LONG_SIDE
     spatial = (float(side) / float(preset.long_side)) ** 2
     ms = SMALL_FP32_MS * relative * spatial / max(factor, 1e-6)
     tensor = precision in ("fp16", "bf16", "tf32") and capability is not None and capability >= (7, 0)
@@ -257,7 +352,7 @@ def estimate_ms(
 
 
 def vram_cost(preset: Preset, *, batch: int, long_side: int | None) -> float:
-    side = int(long_side) if long_side else int(preset.long_side)
+    side = _validate_long_side(long_side) if long_side is not None else int(preset.long_side)
     scale = (float(side) / float(preset.long_side)) ** 2
     copies = 1 if batch is None or int(batch) < 1 else int(batch)
     return float(preset.est_vram_gb) * scale * copies
@@ -265,9 +360,14 @@ def vram_cost(preset: Preset, *, batch: int, long_side: int | None) -> float:
 
 def _reserve(facts: GpuFacts, game_reserve_gb: float | None, measured: float | None) -> tuple[float, str]:
     if game_reserve_gb is not None:
-        return max(0.0, float(game_reserve_gb)), "flag"
+        val = float(game_reserve_gb)
+        if not math.isfinite(val):
+            raise ValueError(f"game_reserve_gb must be finite, got {game_reserve_gb!r}")
+        return max(0.0, val), "flag"
     if measured is not None:
-        return max(0.0, float(measured)), "measured"
+        val = float(measured)
+        if math.isfinite(val):
+            return max(0.0, val), "measured"
     return default_game_reserve_gb(facts.vram_gb), "tier default"
 
 
@@ -277,14 +377,22 @@ def _budget(
     vram_budget_gb: float | None,
     free_vram_gb: float | None,
 ) -> float:
-    if float(facts.vram_gb or 0.0) <= 0.0:
+    vram = float(facts.vram_gb or 0.0)
+    if not math.isfinite(vram) or vram <= 0.0:
         room = 0.0
     else:
-        room = max(0.0, float(facts.vram_gb) - float(reserve_gb))
-    cap = float(vram_budget_gb) if vram_budget_gb is not None else default_vision_cap_gb(facts.vram_gb)
+        room = max(0.0, vram - float(reserve_gb))
+    if vram_budget_gb is not None:
+        cap = float(vram_budget_gb)
+        if not math.isfinite(cap):
+            raise ValueError(f"vram_budget_gb must be finite, got {vram_budget_gb!r}")
+    else:
+        cap = default_vision_cap_gb(vram if math.isfinite(vram) else 0.0)
     budget = min(room, max(0.0, cap))
     if free_vram_gb is not None:
-        budget = min(budget, max(0.0, float(free_vram_gb) - FREE_VRAM_MARGIN_GB))
+        free_val = float(free_vram_gb)
+        if math.isfinite(free_val):
+            budget = min(budget, max(0.0, free_val - FREE_VRAM_MARGIN_GB))
     return budget
 
 
@@ -337,6 +445,7 @@ def select_model(
     max_infer_ms: float | None = None,
     bench_ms: dict[str, float] | None = None,
     tflops: float | None = None,
+    allow_offline: bool = False,
 ) -> SizePlan:
     """Pick a preset. ``small`` (the default) does not resize the net.
 
@@ -366,8 +475,10 @@ def select_model(
     free = facts.free_vram_gb if free_vram_gb is None else free_vram_gb
     budget = _budget(facts, reserve, vram_budget_gb, free)
     warnings = list(prec_warnings)
-    if long_side is not None and int(long_side) > 1920:
-        warnings.append(f"live input long side {int(long_side)} is above 1920")
+    if long_side is not None:
+        validated_side = _validate_long_side(long_side)
+        if validated_side > 1920:
+            warnings.append(f"live input long side {validated_side} is above 1920")
     if max_infer_ms is not None and float(max_infer_ms) > 0:
         limit_ms = float(max_infer_ms)
     elif target_hz and float(target_hz) > 0:
@@ -394,8 +505,9 @@ def select_model(
 
     fitting = [
         name
-        for name in PRESET_ORDER
-        if _fits(
+        for name in LIVE_PRESET_ORDER
+        if not PRESETS[name].offline_only
+        and _fits(
             PRESETS[name],
             facts,
             budget,
@@ -421,8 +533,21 @@ def select_model(
             f"({bench_source}); VRAM sanity {budget:.2f} GB after {reserve:.2f} GB for BeamNG"
         )
     else:
+        if PRESETS[want].offline_only:
+            need = cost_of(want)
+            if not allow_offline:
+                raise PresetBudgetError(
+                    f"preset {want!r} is offline/big-GPU only (est {need:.2f} GB VRAM) and is "
+                    f"refused by the live {budget:.2f} GB vision budget guard; "
+                    f"use one of {', '.join(LIVE_PRESET_ORDER)} for live driving"
+                )
+            if need > budget + 1e-6:
+                raise PresetBudgetError(
+                    f"preset {want!r} is offline/big-GPU only and requires ~{need:.2f} GB VRAM, "
+                    f"exceeding the {budget:.2f} GB vision budget"
+                )
         chosen = want
-        reason = "default small; today's net" if want == "small" else "manual"
+        reason = "default small" if want == "small" else "manual"
         if want != "small" and limit_ms is not None and frame_ms(want) > limit_ms + 1e-6:
             warnings.append(
                 f"{want} estimates {frame_ms(want):.0f} ms and the latency budget is {limit_ms:.0f} ms"
@@ -732,10 +857,14 @@ def step_down_for_pressure(
             reasons.append(f"BeamNG fps {float(game_fps):.1f} is under {float(fps_floor):.1f}")
         if not reasons:
             return current, False, "headroom ok"
-        index = PRESET_ORDER.index(current)
+        if current == "micro":
+            return current, False, "; ".join(reasons) + "; already on micro"
+        if current == "big_boy":
+            return "xl", True, "; ".join(reasons)
+        index = LIVE_PRESET_ORDER.index(current)
         if index <= 0:
             return current, False, "; ".join(reasons) + "; already on tiny"
-        nxt = PRESET_ORDER[index - 1]
+        nxt = LIVE_PRESET_ORDER[index - 1]
         return nxt, True, "; ".join(reasons)
     except Exception as exc:
         return current, False, f"pressure check skipped ({exc})"
@@ -912,12 +1041,12 @@ def _nvidia_smi_facts() -> tuple[str, float, float | None] | None:
 
 
 def add_model_size_args(parser: argparse.ArgumentParser) -> None:
-    """Shared flags. The default size is ``small`` so today's net stays today's net."""
+    """Shared flags. The default size is ``small`` (scaled FP32 preset)."""
     parser.add_argument(
         "--model-size",
         default="small",
         choices=["auto", *PRESET_ORDER],
-        help="SceneNet preset. small is today's net. auto picks the largest preset inside the latency budget, then checks VRAM.",
+        help="SceneNet preset (default small; big_boy is offline-only). auto picks the largest live preset inside the latency budget, then checks VRAM.",
     )
     parser.add_argument(
         "--vram-budget-gb",
@@ -1059,7 +1188,7 @@ def lookup_benchmark(facts: GpuFacts) -> dict[str, float] | None:
                 tflops=tflops,
                 name=facts.name,
             )
-            for name in PRESET_ORDER
+            for name in LIVE_PRESET_ORDER
         }
         try:
             _write_bench_cache(facts, presets)
@@ -1071,7 +1200,7 @@ def lookup_benchmark(facts: GpuFacts) -> dict[str, float] | None:
 
 
 def _sizing_requested(ns: argparse.Namespace) -> bool:
-    """True when this process asked for something other than today's net."""
+    """True when this process asked for non-default sizing flags."""
     if str(getattr(ns, "model_size", "small") or "small") != "small":
         return True
     if str(getattr(ns, "precision", "auto") or "auto") != "auto":

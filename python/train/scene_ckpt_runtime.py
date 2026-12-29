@@ -534,9 +534,15 @@ class SceneCkptRuntime:
                 "needs the t-dt controls; this shadow runtime does not feed them"
             )
         self.meta = meta
-        if requested_preset not in (None, "", "auto"):
-            from python.train.model_size import refuse_preset_mismatch
+        from python.train.model_size import PRESETS, PresetBudgetError, checkpoint_preset, refuse_preset_mismatch
 
+        ckpt_preset = checkpoint_preset(meta)
+        if PRESETS[ckpt_preset].offline_only:
+            raise PresetBudgetError(
+                f"{self.path.name}: checkpoint preset {ckpt_preset!r} is offline/big-GPU only "
+                "and is refused by live SceneCkptRuntime"
+            )
+        if requested_preset not in (None, "", "auto"):
             refuse_preset_mismatch(requested_preset, meta)
         self.net = build_net(meta, weights)
         load_into_net(self.net, weights)

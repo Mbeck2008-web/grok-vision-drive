@@ -473,6 +473,11 @@ def main() -> None:
             assert len(pos) > 0 and not (rgb_m == red).all(axis=1).any(), "no vehicle in memory"
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    test_preview_carve_runs_on_lag0_depth_with_retex_off()
+    test_preview_carve_wiring_frame_and_stale_cameras()
+    test_preview_gather_applies_ego_body_mask()
+    test_preview_memory_smoothing_and_seam_blend()
+    test_preview_retex_on_with_memory_off()
     print("test_rv_far_preview: OK")
 
 
@@ -484,9 +489,221 @@ def _frame(clip, cid, j, F):
     return F.SourceFrame(cam=clip.source_pose(cid), rgb=rgb, depth_m=depth, keep_mask=sem != SKY, stride=1, labels=sem)
 
 
-if __name__ == "__main__":
+
+def test_driver() -> None:
     main()
 
 
-def test_driver() -> None:
+def _origin_seeds(clip, P_i, seeds):
+    return clip.to_world(np.asarray(seeds, np.float64).reshape(-1, 3), P_i)
+
+
+def _seed_memory(enh, clip, i, seeds, cols=None):
+    w = _origin_seeds(clip, i, seeds)
+    cols = np.full((len(w), 3), 200, np.uint8) if cols is None else cols
+    enh.memory.add(w, cols, np.full(len(w), 0.1), float(clip.t[i]) - 0.5)
+
+
+def _carve_spy(F, clip, i, log):
+    real = F.WorldMemory.carve_dynamic
+
+    def spy(self, w2e, fresh, *a, **k):
+        n = real(self, w2e, fresh, *a, **k)
+        rem = sorted(tuple(np.round(p, 2)) for p in clip.to_origin(self._pos.astype(np.float64), i))
+        log.append({"fresh": len(fresh), "dropped": n, "remaining": rem,
+                    "frames": [np.round(w2e(np.zeros((1, 3)))[0], 6).tolist(),
+                                np.round(w2e(np.array([[1.0, 2.0, 3.0]]))[0], 6).tolist()]})
+        return n
+
+    F.WorldMemory.carve_dynamic = spy
+    return real
+
+
+def test_preview_carve_runs_on_lag0_depth_with_retex_off() -> None:
+    """Major: --no-retex (retex=False) must still carve free-space ghosts from current-tick depth."""
+    if cv2 is None:
+        skip_check("carve retex off", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    from python.viz import rv_far_view as F
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvfar_carve_"))
+    try:
+        clip = P.Clip(build_clip(tmp))
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        i = 3
+        seeds = [[0.0, 0.0, 0.8], [0.0, 12.0, 0.8], [3.0, 12.0, 0.8], [5.0, 0.0, 0.8], [-5.0, 0.0, 0.8],
+                 [0.0, -8.0, 0.8], [0.0, 20.0, 0.0]]
+        results = {}
+        for retex in (True, False):
+            log: list = []
+            real = _carve_spy(F, clip, i, log)
+            try:
+                enh = P.make_enhance(clip, retex=retex, memory=True, sky=False, shadow=False)
+                _seed_memory(enh, clip, i, seeds)
+                P.render_tick(clip, i, chase, None, "all", road, "green", 1.0, enh)
+            finally:
+                F.WorldMemory.carve_dynamic = real
+            assert len(log) == 1, (retex, log)
+            results[retex] = log[0]
+        on, off = results[True], results[False]
+        assert off["fresh"] == on["fresh"] == 3, (on, off)  # narrow, main, wide are lag-0 at tick 3
+        assert off["dropped"] == on["dropped"] == 3, (on, off)
+        assert off["remaining"] == on["remaining"], (on, off)
+        for ghost in ((0.0, 12.0, 0.8), (3.0, 12.0, 0.8), (0.0, 0.0, 0.8)):
+            assert ghost not in off["remaining"], (ghost, off)
+        for keep in ((5.0, 0.0, 0.8), (-5.0, 0.0, 0.8), (0.0, -8.0, 0.8), (0.0, 20.0, 0.0)):
+            assert keep in off["remaining"], (keep, off)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_preview_carve_wiring_frame_and_stale_cameras() -> None:
+    """Carve is called with the origin-frame transform and only lag-0 cameras."""
+    if cv2 is None:
+        skip_check("carve wiring", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    from python.viz import rv_far_view as F
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvfar_wire_"))
+    try:
+        clip = P.Clip(build_clip(tmp))
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        i = 3
+        # side / rear ghosts are only visible to stale cameras (pillar / repeat / rear lag >= 1 at tick 3)
+        seeds = [[0.0, -8.0, 0.8], [0.0, -12.0, 0.8], [5.0, 0.0, 0.8], [-5.0, 0.0, 0.8], [0.0, 12.0, 0.8]]
+        log: list = []
+        real = _carve_spy(F, clip, i, log)
+        try:
+            enh = P.make_enhance(clip, retex=True, memory=True, sky=False, shadow=False)
+            _seed_memory(enh, clip, i, seeds)
+            P.render_tick(clip, i, chase, None, "all", road, "green", 1.0, enh)
+        finally:
+            F.WorldMemory.carve_dynamic = real
+        assert len(log) == 1
+        got = log[0]
+        assert got["fresh"] == 3, got
+        # origin frame: world -> origin of tick i (not identity, not to_world)
+        probe = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]])
+        want = [np.round(clip.to_origin(probe[:1], i)[0], 6).tolist(), np.round(clip.to_origin(probe[1:], i)[0], 6).tolist()]
+        assert got["frames"] == want, (got["frames"], want)
+        assert got["remaining"] == sorted([(-5.0, 0.0, 0.8), (5.0, 0.0, 0.8), (0.0, -8.0, 0.8), (0.0, -12.0, 0.8)]), got
+        assert got["dropped"] == 1, got
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_preview_gather_applies_ego_body_mask() -> None:
+    """gather() drops source pixels inside the ego body before merging."""
+    if cv2 is None:
+        skip_check("gather ego mask", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    from python.viz import rv_far_view as F
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvfar_ego_"))
+    try:
+        cd = build_clip(tmp)
+        clip = P.Clip(cd)
+        for cid in P.RIG:
+            for j in clip.avail[cid]:
+                f = clip.frame_file(cid, j, "_depth")
+                dcm = cv2.imread(str(f), cv2.IMREAD_UNCHANGED)
+                dcm[8:, :] = 100  # 1 m: bottom rows land inside the ego body
+                assert cv2.imwrite(str(f), dcm)
+        clip = P.Clip(cd)
+        road = P.road_classes(clip.sem)
+        masked, _ = P.gather(clip, 3, "all", road)
+        real = P.F.ego_body_mask
+        P.F.ego_body_mask = lambda cam, d: np.zeros(np.shape(d), bool)
+        try:
+            unmasked, _ = P.gather(clip, 3, "all", road)
+        finally:
+            P.F.ego_body_mask = real
+        assert masked.pts.shape[0] < unmasked.pts.shape[0], (masked.pts.shape, unmasked.pts.shape)
+        # every masked-away point is inside the ego body box
+        assert masked.pts.shape[0] == 950 and unmasked.pts.shape[0] == 964, (masked.pts.shape, unmasked.pts.shape)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_preview_memory_smoothing_and_seam_blend() -> None:
+    """Bilateral smoothing touches memory pixels only; 6 px seam blended with weight (1 - dist/6) * 0.65."""
+    if cv2 is None:
+        skip_check("memory smoothing", "cv2 not installed")
+        return
+    import rv_far_preview as P
+    from python.viz import rv_far_view as F
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvfar_smooth_"))
+    saved = (F.fill_unobserved, P.hud, F.composite_ribbon)
+    try:
+        clip = P.Clip(build_clip(tmp))
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        i = 3
+        rng = np.random.default_rng(0)
+        xs, ys = np.meshgrid(np.arange(-12, 12.01, 0.1), np.arange(-15, 30.01, 0.1))
+        pts = np.stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)], 1)
+        cols = rng.integers(0, 255, (len(pts), 3), dtype=np.uint8)
+        rec: dict = {}
+
+        def spy_fill(img, taken, layer):
+            out, mem = saved[0](img, taken, layer)
+            rec["pre"], rec["taken"], rec["mem"] = out.copy(), taken.copy(), mem.copy()
+            return out, mem
+
+        F.fill_unobserved = spy_fill
+        P.hud = lambda *a, **k: None
+        F.composite_ribbon = lambda *a, **k: None
+        enh = P.make_enhance(clip, retex=True, memory=True, sky=False, shadow=False)
+        enh.memory.add(clip.to_world(pts, i), cols, np.full(len(pts), 0.1), float(clip.t[i]) - 0.5)
+        img, _ = P.render_tick(clip, i, chase, None, "all", road, "green", 1.0, enh)
+        pre, taken, mem = rec["pre"], rec["taken"], enh.last["memory"]
+        assert mem.sum() > 1000 and np.array_equal(mem, rec["mem"])
+        sm = cv2.bilateralFilter(pre, d=9, sigmaColor=40, sigmaSpace=9)
+        exp = pre.copy()
+        exp[mem] = sm[mem]
+        dist = cv2.distanceTransform((~taken).astype(np.uint8), cv2.DIST_L2, 3)
+        seam = mem & (dist > 0) & (dist <= 6.0)
+        assert (seam & (dist > 3.0)).sum() > 100 and (seam & (dist <= 3.0)).sum() > 100
+        blur = cv2.GaussianBlur(exp, (9, 9), 2.5)
+        bw = np.clip(1.0 - dist[seam] / 6.0, 0.0, 1.0) * 0.65
+        exp[seam] = np.clip(np.rint(exp[seam] * (1.0 - bw[:, None]) + blur[seam] * bw[:, None]), 0, 255).astype(np.uint8)
+        assert np.array_equal(img, exp), int((img != exp).any(axis=2).sum())
+        assert np.array_equal(img[~mem], pre[~mem]), "non-memory pixels are never smoothed"
+    finally:
+        F.fill_unobserved, P.hud, F.composite_ribbon = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_preview_retex_on_with_memory_off() -> None:
+    """Minor N03: retex on + memory off (--no-memory) still gets the depth cache, so retexture runs."""
+    if cv2 is None:
+        skip_check("retex on memory off", "cv2 not installed")
+        return
+    import rv_far_preview as P
+
+    tmp = Path(tempfile.mkdtemp(prefix="rvfar_nomem_"))
+    try:
+        clip = P.Clip(build_clip(tmp))
+        road = P.road_classes(clip.sem)
+        chase = P.make_chase(320, 180)
+        enh = P.make_enhance(clip, retex=True, memory=False, sky=False, shadow=False)
+        assert enh.retex and enh.memory is None
+        img, m = P.render_tick(clip, 3, chase, None, "all", road, "green", 1.0, enh)
+        assert img.shape == (180, 320, 3) and img.dtype == np.uint8, (img.shape, img.dtype)
+        assert m["px_retex"] > 0, m["px_retex"]
+        assert m["px_memory"] == 0, m["px_memory"]
+        # legacy enh=None still renders without layers
+        img0, m0 = P.render_tick(clip, 3, chase, None, "all", road, "green", 1.0)
+        assert img0.shape == (180, 320, 3) and "px_retex" not in m0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
     main()

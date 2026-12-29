@@ -16,19 +16,21 @@ System RAM keeps 8 GB for BeamNG and the OS before a larger preset is eligible. 
 
 ## Presets
 
-`small` is today's SceneNet: stem `(32, 64, 128, 128)`, GRU 512, long side 640, about 2.2 million weights. `--model-size` defaults to `small`, and that path does not pass new constructor arguments. `auto` is the opt-in.
+The ladder was scaled up for the FP32 live budget (PR #424). `--model-size` defaults to `small`, now the scaled net: stem `(96, 192, 384, 384)`, GRU 1280, long side 640, 8,390,942 weights (main camera). `auto` is the opt-in. `micro` is for fast CI and smoke tests. `big_boy` is offline / big-GPU training only: live `SceneCkptRuntime` and `run_vision` refuse it.
 
-| Preset | Stem | GRU | Long side | Vision estimate | Process RAM estimate |
-| --- | --- | --- | --- | --- | --- |
-| tiny | 16, 32, 64, 64 | 256 | 512 | 1.0 GB | 0.4 GB |
-| small | today's net | 512 | 640 | 2.2 GB | 0.6 GB |
-| medium | 48, 96, 160, 160 | 512 | 640 | 4.8 GB | 1.2 GB |
-| large | 64, 128, 192, 192 | 768 | 768 | 7.5 GB | 2.0 GB |
-| xl | 96, 160, 256, 256 | 1024 | 768 | 12.0 GB | 3.5 GB |
+| Preset | Stem | GRU | Long side | Params (1-cam) | FP32 weights (1-cam) | Vision estimate | Process RAM estimate |
+| --- | --- | --- | --- | ---: | ---: | --- | --- |
+| micro | 16, 32, 48, 48 | 128 | 512 | 226,046 | 0.9 MB | 0.4 GB | 0.3 GB |
+| tiny | 32, 64, 128, 128 | 512 | 512 | 1,540,638 | 5.9 MB | 0.8 GB | 0.5 GB |
+| small | 96, 192, 384, 384 | 1280 | 640 | 8,390,942 | 32.0 MB | 1.4 GB | 0.8 GB |
+| medium | 192, 384, 640, 640 | 2048 | 640 | 21,269,662 | 81.1 MB | 2.0 GB | 1.2 GB |
+| large | 256, 512, 896, 896 | 3200 | 640 | 46,518,174 | 177.5 MB | 2.8 GB | 1.8 GB |
+| xl | 384, 768, 1280, 1280 | 4608 | 640 | 94,643,870 | 361.0 MB | 3.8 GB | 2.5 GB |
+| big_boy (offline only) | 1024, 2048, 4096, 4096 | 15616 | 640 | 992,721,566 | 3786.9 MB | 12.0 GB | 8.0 GB |
 
-The vision estimates are weights plus a rough activation bill at batch 1. They are not a profile.
+Param counts are exact meta-device counts of `SceneNet` with the main camera only (`scripts/test_model_size_presets.py` checks them). The vision estimates are weights plus a rough activation bill at batch 1. They are not a profile.
 
-`--model-size auto` (and a manual `medium` / `large` / `xl`) can exceed 4 GB for **training**. The paper vision estimates are medium 4.8 GB, large 7.5 GB, and xl 12.0 GB. An independent training-side estimate for xl at batch 1, eight cameras, T=16 is about 4.64 GB (weights plus activations; larger `--batch 0` auto-fit can fill the card, as the trainer already does). Live `SceneCkptRuntime` inference stays on CPU. The same independent estimate puts live inference at about 5.5–37 MB (main-only) and 34–170 MB (eight-camera canvas) from tiny through xl, so the 4 GB deploy gate still holds. Default `--model-size small` stays under that cap on paper and in that estimate.
+Every live preset (`tiny` through `xl`) has a vision estimate at or under 3.8 GB, so the scaled ladder fits the 4 GB vision cap on the 11 GB GTX 1080 Ti. `big_boy` estimates 12.0 GB and is refused by the live budget guard. Live `SceneCkptRuntime` inference stays on CPU.
 
 Pascal (compute 6.1) never runs fp16. The fast path on that card is INT8 via DP4A, and this tree has no calibrated INT8 engine, so the run stays fp32. Volta and Turing tensor-core boards auto-apply fp16. Ampere and newer auto-apply bf16, and TF32 matmul is turned on when CUDA is present and `--model-size auto`. Ada (8.9) adds FP8. Blackwell (10.0 / 12.0) adds FP4. FP8 and FP4 are recorded and not executed. GTX 16-series boards are compute 7.5 and have no tensor cores, so a 16-series name stays fp32. A Quadro / NVIDIA T1000 (TU117, compute 7.5, no tensor cores) and a nameless compute 7.5 record are not name-matched, so they follow the generic 7.5 path rather than the 16-series fp32 rule.
 
@@ -54,27 +56,27 @@ Same function as the tests, with no free-VRAM reading and no cached benchmark, s
 
 | Card | BeamNG reserve | Auto preset | Precision | Est. ms | Est. Hz |
 | --- | ---: | --- | --- | ---: | ---: |
-| GTX 1060 6 GB | 3.5 | tiny | fp32 | 27 | 37 |
-| GTX 1080 Ti 11 GB | 6.0 | small | fp32 | 38 | 26 |
-| GTX 1660 Ti 6 GB | 3.5 | tiny | fp32 | 15 | 67 |
-| RTX 2060 6 GB | 3.5 | tiny | fp16 | 9 | 111 |
-| RTX 2080 Ti 11 GB | 6.0 | small | fp16 | 13 | 77 |
-| Tesla T4 16 GB | 7.5 | medium | fp16 | 28 | 36 |
-| Tesla V100 16 GB | 7.5 | medium | fp16 | 34 | 29 |
-| RTX 3060 12 GB | 6.0 | small | bf16 | 6 | 167 |
-| RTX 3090 24 GB | 8.5 | large | bf16 | 14 | 71 |
-| RTX A4000 16 GB | 7.5 | medium | bf16 | 13 | 77 |
-| RTX A5000 24 GB | 8.5 | large | bf16 | 14 | 71 |
-| A100 40 or 80 GB | 10.0 | xl | bf16 | 29 | 34 |
-| RTX 4070 12 GB | 6.0 | small | bf16 | 4 | 250 |
-| RTX 4090 24 GB | 8.5 | large | bf16 | 9 | 111 |
-| L4 24 GB | 8.5 | large | bf16 | 9 | 111 |
-| RTX 5070 12 GB | 6.0 | small | bf16 | 1 | 1000 |
-| RTX 5090 32 GB | 10.0 | xl | bf16 | 3 | 333 |
-| Tesla P40 24 GB | 8.5 | large | fp32 | 91 | 11 |
-| CPU only | 2.5 floor, no VRAM | tiny | fp32 | 27 | — |
+| GTX 1060 6 GB | 3.5 | small | fp32 | 38 | 26 |
+| GTX 1080 Ti 11 GB | 6.0 | large | fp32 | 77 | 13 |
+| GTX 1660 Ti 6 GB | 3.5 | small | fp32 | 21 | 47 |
+| RTX 2060 6 GB | 3.5 | small | fp16 | 13 | 78 |
+| RTX 2080 Ti 11 GB | 6.0 | xl | fp16 | 35 | 29 |
+| Tesla T4 16 GB | 7.5 | xl | fp16 | 35 | 29 |
+| Tesla V100 16 GB | 7.5 | xl | fp16 | 42 | 24 |
+| RTX 3060 12 GB | 6.0 | xl | bf16 | 16 | 64 |
+| RTX 3090 24 GB | 8.5 | xl | bf16 | 16 | 64 |
+| RTX A4000 16 GB | 7.5 | xl | bf16 | 16 | 64 |
+| RTX A5000 24 GB | 8.5 | xl | bf16 | 16 | 64 |
+| A100 40 or 80 GB | 10.0 | xl | bf16 | 21 | 48 |
+| RTX 4070 12 GB | 6.0 | xl | bf16 | 10 | 96 |
+| RTX 4090 24 GB | 8.5 | xl | bf16 | 10 | 96 |
+| L4 24 GB | 8.5 | xl | bf16 | 10 | 96 |
+| RTX 5070 12 GB | 6.0 | xl | bf16 | 4 | 255 |
+| RTX 5090 32 GB | 10.0 | xl | bf16 | 4 | 255 |
+| Tesla P40 24 GB | 8.5 | large | fp32 | 77 | 13 |
+| CPU only | 2.5 floor, no VRAM | tiny | fp32 | 34 | — |
 
-Hertz above the live camera rate (about 10–15) is the factor running ahead of the loop. BeamNG and the grab still set the frame rate. On a 3090, xl estimates 22 ms and still loses: its 12 GB vision estimate is over the 8 GB sanity cap. P40 large sits just under the 100 ms line. A mocked A100 whose benchmark says xl takes 140 ms picks `large` at a 10 Hz budget and `medium` at `--max-infer-ms 30`. That is `check_benchmark_latency_budget`.
+Hertz above the live camera rate (about 10–15) is the factor running ahead of the loop. BeamNG and the grab still set the frame rate. On a 3090, xl estimates 16 ms and its 3.8 GB vision estimate fits the 8 GB sanity cap, so auto picks `xl`. P40 large estimates 77 ms, under the 100 ms line. A mocked A100 whose benchmark says xl takes 140 ms picks `large` at a 10 Hz budget and `medium` at `--max-infer-ms 30`. That is `check_benchmark_latency_budget`.
 
 ## Compute
 
@@ -93,14 +95,14 @@ Estimated milliseconds at long side 640 with BeamNG holding 35% of the GPU. Same
 
 | Card | tiny | small | medium | large | xl |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| GTX 1060 / 1080 Ti / P40 (fp32, sm 6.1) | 27 | 38 | 84 | 91 | 146 |
-| GTX 1660 Ti (fp32, sm 7.5, no tensor cores) | 15 | 21 | 47 | 51 | 81 |
-| RTX 2060 / 2080 Ti / T4 (fp16, sm 7.5) | 9 | 13 | 28 | 30 | 49 |
-| V100 (fp16, sm 7.0) | 11 | 15 | 34 | 36 | 58 |
-| RTX 3090 / A5000 (bf16, sm 8.6) | 4 | 6 | 13 | 14 | 22 |
-| A100 (bf16, sm 8.0) | 5 | 8 | 17 | 18 | 29 |
-| RTX 4090 / L4 (bf16, sm 8.9) | 3 | 4 | 8 | 9 | 15 |
-| RTX 5090 (bf16, sm 12.0) | 1 | 1 | 3 | 3 | 5 |
+| GTX 1060 / 1080 Ti / P40 (fp32, sm 6.1) | 34 | 38 | 55 | 77 |  |
+| GTX 1660 Ti (fp32, sm 7.5, no tensor cores) | 19 | 21 | 31 | 43 | 58 |
+| RTX 2060 / 2080 Ti / T4 (fp16, sm 7.5) | 11 | 13 | 18 | 26 | 35 |
+| V100 (fp16, sm 7.0) | 14 | 15 | 22 | 31 | 42 |
+| RTX 3090 / A5000 (bf16, sm 8.6) | 5 | 6 | 8 | 12 | 16 |
+| A100 (bf16, sm 8.0) | 7 | 8 | 11 | 15 | 21 |
+| RTX 4090 / L4 (bf16, sm 8.9) | 3 | 4 | 5 | 8 | 10 |
+| RTX 5090 (bf16, sm 12.0) | 1 | 1 | 2 | 3 | 4 |
 
 Per-SKU fp32 and bandwidth below use the desktop rows whose cells survived the page extract. A dash is an empty cell in that extract, not a guess. FP32 is the boost figure, in TFLOPS. INT8 peak TOPS are not filled in.
 
@@ -193,7 +195,7 @@ FP32 TFLOPS for the 50-series were not in the extract used here.
 | RTX A5000 | 8.6 | 24 GB GDDR6 | 768 GB/s | 27.8 | Ampere tensor cores, 256 of them |
 | L4 | 8.9 | 24 GB GDDR6 | 300 GB/s | 30.3 | Ada, including FP8 |
 
-A mocked 3090 with 2.0 GB free picks `tiny` instead of `large`. That is `check_low_free_vram_picks_smaller`.
+A mocked 3090 with 1.8 GB free picks `tiny` instead of `xl`. That is `check_low_free_vram_picks_smaller`.
 
 ## Cards
 
@@ -219,7 +221,7 @@ fp16 / tensor / INT8, in short:
 | GTX 1070 | 8 GB | 6463 |
 | GTX 1080 Ti | 11 GB | 11340 |
 
-The GTX 1080 and GTX 1070 Ti memory cells were empty in the extract. The 1080 row does list 320 / 352 GB/s. BeamNG reserve for the 11 GB 1080 Ti is 6 GB, and the vision cap is 4 GB, so auto stays on `small`.
+The GTX 1080 and GTX 1070 Ti memory cells were empty in the extract. The 1080 row does list 320 / 352 GB/s. BeamNG reserve for the 11 GB 1080 Ti is 6 GB, and the vision cap is 4 GB, so auto stays on `large` (xl estimates 104 ms, over the 100 ms budget).
 
 ### GeForce 16 (compute 7.5, no tensor cores)
 

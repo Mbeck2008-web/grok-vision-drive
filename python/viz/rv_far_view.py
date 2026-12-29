@@ -311,6 +311,44 @@ def support_ref_drop(view: SourceFrame, moving_mask=None, support_map=None, dyna
     return drop
 
 
+
+# Default ego-vehicle body exclusion box in ego/origin frame ((x_min, y_min, z_min), (x_max, y_max, z_max)).
+# z_min = 0.12 m keeps the road surface (z ~ 0) intact while excluding the ego's own hood, fenders, and body.
+EGO_BODY_BOUNDS_M: tuple[tuple[float, float, float], tuple[float, float, float]] = (
+    (-1.15, -2.65, 0.12),
+    (1.15, 2.65, 2.00),
+)
+
+
+def ego_body_mask(
+    cam: CameraPose,
+    depth_m: np.ndarray,
+    bounds: tuple[tuple[float, float, float], tuple[float, float, float]] = EGO_BODY_BOUNDS_M,
+) -> np.ndarray:
+    """Boolean (H, W) mask of source-camera pixels whose 3D ego-frame point lies inside the ego body."""
+    d = np.asarray(depth_m, np.float64)
+    h, w = d.shape
+    with np.errstate(invalid="ignore"):
+        ok = np.isfinite(d) & (d > 0.0)
+    if not ok.any():
+        return np.zeros((h, w), bool)
+    yy, xx = np.mgrid[0:h, 0:w]
+    xg = (xx + 0.5 - cam.cx) / cam.fx * np.where(ok, d, 0.0)
+    yg = -(yy + 0.5 - cam.cy) / cam.fy * np.where(ok, d, 0.0)
+    dd = np.where(ok, d, 0.0)
+    rot = np.asarray(cam.rotation_matrix(), np.float64)
+    pos = np.asarray(cam.pos, np.float64)
+    ex = pos[0] + xg * rot[0, 0] + yg * rot[1, 0] + dd * rot[2, 0]
+    ey = pos[1] + xg * rot[0, 1] + yg * rot[1, 1] + dd * rot[2, 1]
+    ez = pos[2] + xg * rot[0, 2] + yg * rot[1, 2] + dd * rot[2, 2]
+    lo, hi = bounds
+    return (
+        ok
+        & (ex >= lo[0]) & (ex <= hi[0])
+        & (ey >= lo[1]) & (ey <= hi[1])
+        & (ez >= lo[2]) & (ez <= hi[2])
+    )
+
 def unproject_unbounded(view: SourceFrame, *, support_ref: bool = False, moving_mask=None, support_map=None,
                         dynamic_ids=None, moving_dilate_px: int = 2,
                         min_support: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -890,6 +928,71 @@ class WorldMemory:
             return self._pos.astype(np.float64), self._rgb, self._foot, self._t
         k = (float(t_now) - self._t) <= self.max_age_s
         return self._pos[k].astype(np.float64), self._rgb[k], self._foot[k], self._t[k]
+
+
+    def carve_dynamic(
+        self,
+        world_to_ego,
+        fresh_cams: list[tuple[CameraPose, np.ndarray]] | tuple[tuple[CameraPose, np.ndarray], ...] = (),
+        *,
+        ego_corridor: tuple[tuple[float, float, float], tuple[float, float, float]] = (
+            (-1.6, -3.5, 0.15),
+            (1.6, 3.5, 2.8),
+        ),
+        max_range_m: float = 55.0,
+        z_min_m: float = 0.15,
+        z_max_m: float = 3.5,
+        margin_m: float = 0.55,
+        margin_rel: float = 0.08,
+    ) -> int:
+        """Evict moved-vehicle ghosts without GT sem: ego swept corridor + current-tick camera free-space rays.
+
+        Static ground (z < z_min_m) and static structures (zc ~ d_obs) are preserved.
+        Returns the number of evicted voxels.
+        """
+        n = self._keys.shape[0]
+        if n == 0:
+            return 0
+        pts_ego = np.asarray(world_to_ego(self._pos.astype(np.float64)), np.float64)
+        lo, hi = ego_corridor
+        in_corr = (
+            (pts_ego[:, 0] >= lo[0]) & (pts_ego[:, 0] <= hi[0])
+            & (pts_ego[:, 1] >= lo[1]) & (pts_ego[:, 1] <= hi[1])
+            & (pts_ego[:, 2] >= lo[2]) & (pts_ego[:, 2] <= hi[2])
+        )
+        keep = ~in_corr
+        if fresh_cams:
+            r2 = pts_ego[:, 0] ** 2 + pts_ego[:, 1] ** 2
+            cand = keep & (pts_ego[:, 2] >= z_min_m) & (pts_ego[:, 2] <= z_max_m) & (r2 <= max_range_m ** 2)
+            idx = np.nonzero(cand)[0]
+            if idx.size > 0:
+                pe = pts_ego[idx]
+                carved = np.zeros(idx.size, bool)
+                for cam, depth_m in fresh_cams:
+                    d = np.asarray(depth_m, np.float64)
+                    c = (pe - np.asarray(cam.pos, np.float64)) @ np.asarray(cam.rotation_matrix(), np.float64).T
+                    zc = c[:, 2]
+                    ok = (zc > 0.5) & (zc < max_range_m)
+                    if not ok.any():
+                        continue
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        u = np.rint(cam.cx + cam.fx * c[ok, 0] / zc[ok] - 0.5).astype(np.int64)
+                        v = np.rint(cam.cy - cam.fy * c[ok, 1] / zc[ok] - 0.5).astype(np.int64)
+                    in_img = (u >= 0) & (u < cam.width) & (v >= 0) & (v < cam.height)
+                    ok_idx = np.nonzero(ok)[0][in_img]
+                    if ok_idx.size == 0:
+                        continue
+                    d_obs = d[v[in_img], u[in_img]]
+                    margin = np.maximum(float(margin_m), float(margin_rel) * zc[ok_idx])
+                    hit = np.isfinite(d_obs) & (zc[ok_idx] < d_obs - margin)
+                    carved[ok_idx[hit]] = True
+                keep[idx[carved]] = False
+        dropped = int((~keep).sum())
+        if dropped > 0:
+            self._keys, self._pos, self._rgb, self._foot, self._t = (
+                self._keys[keep], self._pos[keep], self._rgb[keep], self._foot[keep], self._t[keep]
+            )
+        return dropped
 
     @staticmethod
     def age_s(t_seen, t_now: float) -> np.ndarray:

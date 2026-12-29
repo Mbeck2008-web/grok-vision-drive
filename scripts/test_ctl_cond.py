@@ -402,6 +402,7 @@ def check_c5_cli_and_tiny_run() -> bool:
             "--strips", str(root), "--cams", "main", "--heads", "lane_gt,ctl", "--ctl-cond", "--seed", "73",
             "--exact-epochs", "1", "--no-panel", "--autostart", "--workers", "0", "--min-valid", "0",
             "--holdout-blocks", "1", "--ckpt-dir", str(ckpts), "--pause-dir", str(tmp / "run" / "pause"),
+            "--model-size", "micro",  # C5 checks ctl-cond plumbing, not model size; micro keeps the CPU run fast
         ])
         assert code == 0, (code, text[-3000:])
         mask = [line for line in text.splitlines() if line.startswith("[GVD] ctl mask:")]
@@ -415,7 +416,11 @@ def check_c5_cli_and_tiny_run() -> bool:
         ep0 = sorted(ckpts.glob("*.ckpt_ep0_step*.npz"))
         assert len(ep0) == 1
         meta = load_epoch_ckpt(ep0[0])["meta"]
-        assert meta["ctl"] is True and meta["ctl_cond_dim"] == 5 and meta["arch"].endswith(":ctl=3x6:cond=5"), meta
+        # scaled presets append :stem=/:gru= (and :preset=) after the ctl tags, so match :ctl=3x6:cond=5 as
+        # whole colon-delimited tokens rather than requiring it at the end of the arch string.
+        arch_tokens = str(meta["arch"]).split(":")
+        ctl_cond_tokens = any(arch_tokens[i:i + 2] == ["ctl=3x6", "cond=5"] for i in range(len(arch_tokens) - 1))
+        assert meta["ctl"] is True and meta["ctl_cond_dim"] == 5 and ctl_cond_tokens, meta
         assert "ctl_loss" not in meta, "the default --ctl-loss huber writes no ctl_loss key"
         out = tmp / "ep0.onnx"
         assert export_epoch_onnx.main(["--ckpt-dir", str(ckpts), "--epoch", "0", "--out", str(out)]) == 0

@@ -10,9 +10,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from python.train.model_size import (  # noqa: E402
+    LIVE_PRESET_ORDER,
     PRESET_ORDER,
     GpuFacts,
     GpuPressureMonitor,
+    PresetBudgetError,
     PresetMismatch,
     checkpoint_preset,
     drive_loop_pressure_tick,
@@ -36,35 +38,41 @@ def check_mocked_gpus() -> None:
     big = select_model("auto", _gpu("GeForce RTX 3090", 24, 8, 6))
     ada = select_model("auto", _gpu("GeForce RTX 4090", 24, 8, 9))
     cpu = select_model("auto", GpuFacts())
-    assert ti.preset == "small", ti
-    assert ti.net_kwargs == {}
+    assert ti.preset == "large", ti
+    assert ti.vision_budget_gb <= 4.0 + 1e-6
     assert ti.reserve_source == "tier default"
     assert ti.game_reserve_gb == 6.0
-    assert low.preset == "tiny", low
-    assert big.preset == "large", big
-    assert ada.preset == "large", ada
+    assert low.preset == "small", low
+    assert big.preset == "xl", big
+    assert ada.preset == "xl", ada
     assert cpu.preset == "tiny", cpu
+    assert ti.preset in LIVE_PRESET_ORDER and big.preset in LIVE_PRESET_ORDER
     assert PRESET_ORDER.index(low.preset) < PRESET_ORDER.index(ti.preset) <= PRESET_ORDER.index(big.preset)
 
 
 def check_default_stays_small() -> None:
     plan = select_model("small", _gpu("GeForce RTX 3090", 24, 8, 6))
     assert plan.preset == "small"
-    assert plan.net_kwargs == {}
-    assert scene_net_kwargs("small") == {}
-    assert plan.auto_preset == "large"
+    assert plan.net_kwargs == scene_net_kwargs("small")
+    assert plan.net_kwargs["preset"] == "small"
+    assert plan.net_kwargs["gru_hidden"] == 1280
+    assert plan.auto_preset == "xl"
     assert plan.warnings == []
 
 
 def check_game_reserve_knob() -> None:
     card = _gpu("GeForce GTX 1080 Ti", 11, 6, 1)
-    held = select_model("auto", card, game_reserve_gb=9.5)
-    assert held.reserve_source == "flag"
-    assert held.game_reserve_gb == 9.5
-    assert held.preset == "tiny", held
+    held_small = select_model("auto", card, game_reserve_gb=9.5)
+    assert held_small.reserve_source == "flag"
+    assert held_small.game_reserve_gb == 9.5
+    assert held_small.preset == "small", held_small
+    held_tiny = select_model("auto", card, game_reserve_gb=10.0)
+    assert held_tiny.reserve_source == "flag"
+    assert held_tiny.game_reserve_gb == 10.0
+    assert held_tiny.preset == "tiny", held_tiny
     measured = select_model("auto", _gpu("GeForce RTX 3090", 24, 8, 6), measured_beamng_vram_gb=20)
     assert measured.reserve_source == "measured"
-    assert measured.preset == "small", measured
+    assert measured.preset == "xl", measured
     flag_wins = select_model(
         "auto",
         _gpu("GeForce GTX 1060", 6, 6, 1),
@@ -84,17 +92,23 @@ def check_ram_and_cpu_headroom() -> None:
 def check_low_free_vram_picks_smaller() -> None:
     card = _gpu("GeForce RTX 3090", 24, 8, 6)
     roomy = select_model("auto", card, free_vram_gb=20.0)
-    tight = select_model("auto", card, free_vram_gb=2.0)
-    assert roomy.preset == "large", roomy
+    tight = select_model("auto", card, free_vram_gb=1.8)
+    assert roomy.preset == "xl", roomy
     assert tight.preset == "tiny", tight
     assert PRESET_ORDER.index(tight.preset) < PRESET_ORDER.index(roomy.preset)
 
 
 def check_manual_over_budget_warns() -> None:
-    plan = select_model("xl", _gpu("GeForce GTX 1080 Ti", 11, 6, 1))
+    plan = select_model("xl", _gpu("GeForce GTX 1060", 6, 6, 1))
     assert plan.preset == "xl"
     assert plan.warnings
     assert any("xl" in note and "BeamNG" in note for note in plan.warnings)
+    try:
+        select_model("big_boy", _gpu("GeForce GTX 1080 Ti", 11, 6, 1))
+    except PresetBudgetError as exc:
+        assert "big_boy" in str(exc) and "offline" in str(exc).lower()
+    else:
+        raise AssertionError("big_boy must be refused on GTX 1080 Ti live budget")
 
 
 def check_pascal_precision() -> None:

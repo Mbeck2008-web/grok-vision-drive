@@ -8,6 +8,7 @@ Toy VRAM footprint ~0.15–0.4 GB — no transformers / ViT / BEV / AutoSteer-HD
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -86,7 +87,11 @@ def _path_from_onnx(outputs: Any, values: Any) -> list[dict[str, float]] | None:
 
 
 def _accel_to_pedals(accel: float) -> tuple[float, float]:
-    a = float(max(-1.0, min(1.0, accel)))
+    a = float(accel)
+    if a != a:
+        # min/max pass NaN through as the bound: a NaN model output is not full throttle.
+        return 0.0, 0.0
+    a = float(max(-1.0, min(1.0, a)))
     if a >= 0.0:
         return a, 0.0
     return 0.0, -a
@@ -221,6 +226,15 @@ class E2EPolicy:
         if speed_mps is None:
             # The policy takes speed as an input: unknown speed, no forward pass.
             return E2EIntent(ok=False, backend=self.backend, reason="ego_unknown")
+        try:
+            speed_f = float(speed_mps)
+            steer_f = float(steer_deg)
+        except (TypeError, ValueError, OverflowError):
+            speed_f = steer_f = float("nan")
+        if speed_f != speed_f or steer_f != steer_f:
+            # A NaN kinematic input poisons the net: NaN steer, and NaN accel used to
+            # clip to throttle 1.0. Same refusal as an unknown speed.
+            return E2EIntent(ok=False, backend=self.backend, reason="ego_unknown")
         feats = self.preprocess(
             main_bgr,
             wide_bgr,
@@ -274,6 +288,8 @@ class E2EPolicy:
         steer = float(np.clip(vec[0], -1.0, 1.0)) if vec.size > 0 else 0.0
         accel = float(np.clip(vec[1], -1.0, 1.0)) if vec.size > 1 else 0.0
         thr, brk = _accel_to_pedals(accel)
+        if not (math.isfinite(steer) and math.isfinite(accel)):
+            return E2EIntent(ok=False, backend="onnx", reason="nonfinite_output")
         return E2EIntent(
             steer=steer,
             accel=accel,
@@ -297,6 +313,8 @@ class E2EPolicy:
         y = np.tanh(h @ self._w2 + self._b2)
         steer = float(np.clip(y[0], -1.0, 1.0))
         accel = float(np.clip(y[1], -1.0, 1.0))
+        if not (math.isfinite(steer) and math.isfinite(accel)):
+            return E2EIntent(ok=False, backend="stub", reason="nonfinite_output")
         thr, brk = _accel_to_pedals(accel)
         return E2EIntent(
             steer=steer,

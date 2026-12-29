@@ -46,6 +46,9 @@ def _cli(strips: Path, *roots: Path, ckpt: Path, pause: Path, holdout: str = "",
         "--strips", all_roots, "--cams", "main", "--heads", "lane_gt", "--lr", str(E.FLAT_LR),
         "--no-panel", "--autostart", "--workers", "0", "--min-valid", "0", "--holdout-blocks", "1",
         "--exact-epochs", "2", "--no-ssl-pretrain", "--ckpt-dir", str(ckpt), "--pause-dir", str(pause),
+        # split provenance does not depend on model size; micro keeps the 4+ CPU training runs fast
+        # (the default small preset is 8.39M params since the preset scale-up and blew the 300 s CI timeout).
+        "--model-size", "micro",
         *_args(None, holdout, buffer_m),
     ]
 

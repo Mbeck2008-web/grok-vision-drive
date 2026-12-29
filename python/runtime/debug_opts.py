@@ -6,6 +6,8 @@ They do not invent cameras or feed LiDAR into the planner. Sim toy only.
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -235,6 +237,13 @@ MODEL_CONTROL_ROWS = tuple(r for r in MODEL_ROWS if r.get("kind") != "header")
 # Key 1–5 ↔ overlay attrs. Dense overlay turns the annotation stack on together.
 LAYER_ATTR = {1: "viz_occ", 2: "viz_boxes", 3: "viz_lane_poly", 4: "viz_frustums", 5: "viz_cost"}
 DENSE_ATTRS = ("viz_occ", "viz_boxes", "viz_ids", "viz_vel", "viz_frustums", "viz_cost")
+
+
+def _finite(v: Any) -> bool:
+    try:
+        return math.isfinite(float(v))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _clip(v: float, lo: float, hi: float) -> float:
@@ -493,7 +502,16 @@ def apply_to_perception(opts: DebugOpts, pout: Any) -> Any:
         except (TypeError, ValueError):
             ttc_f = None
         if ttc_f is not None:
-            if ttc_f < opts.aeb_ttc:
+            try:
+                thr = float(opts.aeb_ttc)
+            except (TypeError, ValueError, OverflowError):
+                thr = math.nan
+            if math.isnan(ttc_f) or not math.isfinite(thr):
+                # Unknown TTC or unusable threshold: never downgrade a planner brake,
+                # and never report "off" from a comparison that NaN makes False.
+                if pl.get("aeb") != "brake":
+                    pl["aeb"] = "brake"
+            elif ttc_f < opts.aeb_ttc:
                 pl["aeb"] = "brake"
             elif ttc_f < opts.aeb_ttc + 1.3:
                 pl["aeb"] = "warn"
@@ -528,6 +546,13 @@ def apply_to_command(opts: DebugOpts, cmd: DriveCommand) -> DriveCommand:
             seq=cmd.seq,
             applied=False,
             reason=cmd.reason if cmd.reason != "ok" else "ok",
+        )
+    if not (_finite(cmd.steer) and _finite(cmd.throttle) and _finite(cmd.brake)
+            and _finite(opts.steer_gain) and _finite(opts.max_steer)):
+        # A non-finite / unreadable channel or knob must not reach the wire: the actuator
+        # clip turns NaN into full steer / full throttle (min(1.0, nan) == 1.0). Hold instead.
+        return DriveCommand(
+            steer=0.0, throttle=0.0, brake=1.0, seq=cmd.seq, applied=cmd.applied, reason=cmd.reason
         )
     steer = float(cmd.steer)
     throttle = float(cmd.throttle)

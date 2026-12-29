@@ -125,6 +125,33 @@ def _min_dist(points: np.ndarray, others: np.ndarray) -> np.ndarray:
     out = np.full(len(points), np.inf)
     if len(points) == 0 or len(others) == 0:
         return out
+    if (
+        points.ndim == 2
+        and others.ndim == 2
+        and points.shape[1] == 2
+        and others.shape[1] == 2
+        # Integer/bool differences stay integer, and the in-place ``dx *= dx`` would
+        # overflow in that dtype, while ``(...) ** 2`` below promotes. Only a floating
+        # difference dtype keeps the in-place squares the same as the original.
+        and np.result_type(points.dtype, others.dtype).kind == "f"
+    ):
+        # Same expression per axis, without the (chunk, m, 2) broadcast temporary:
+        # dx*dx + dy*dy is the same two squares summed in the same order as
+        # ``(...) ** 2).sum(-1)``. The sqrt is taken once on the row minimum of the
+        # squared distances; sqrt is monotone and correctly rounded, so this equals
+        # ``sqrt(d2).min()``. Only the first path is used for the 2-D (x, y) inputs.
+        px = points[:, 0]
+        py = points[:, 1]
+        ox = others[None, :, 0]
+        oy = others[None, :, 1]
+        for lo in range(0, len(points), _CHUNK):
+            dx = px[lo : lo + _CHUNK, None] - ox
+            dy = py[lo : lo + _CHUNK, None] - oy
+            dx *= dx
+            dy *= dy
+            dx += dy
+            out[lo : lo + _CHUNK] = np.sqrt(dx.min(axis=1))
+        return out
     for lo in range(0, len(points), _CHUNK):
         blk = points[lo : lo + _CHUNK]
         d = np.sqrt(((blk[:, None, :] - others[None, :, :]) ** 2).sum(-1))

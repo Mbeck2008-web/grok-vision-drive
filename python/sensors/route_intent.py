@@ -55,7 +55,13 @@ def classify_turn(delta_rad: float) -> str:
     ``none`` so a wrapped π → −π U-turn is not classified as ``right``.
     Shared with ``route_hindsight``.
     """
-    deg = math.degrees(_wrap(delta_rad))
+    try:
+        delta = float(delta_rad)
+    except (TypeError, ValueError, OverflowError):
+        return "none"
+    if not math.isfinite(delta):  # NaN / inf heading change is not a turn (NaN compares False below)
+        return "none"
+    deg = math.degrees(_wrap(delta))
     ad = abs(deg)
     if ad < AMBIGUOUS_LO:
         return "straight"
@@ -77,7 +83,16 @@ class Graph:
         return cls(nodes=nodes, edges=edges)
 
     def degree(self, node: str) -> int:
-        return sum(1 for a, b, _oneway in self.edges if a == node or b == node)
+        """Distinct neighbouring nodes (a duplicate edge or a self-loop is not a new branch)."""
+        nbrs: set[str] = set()
+        for a, b, _oneway in self.edges:
+            if a == b or a not in self.nodes or b not in self.nodes:
+                continue
+            if a == node:
+                nbrs.add(b)
+            elif b == node:
+                nbrs.add(a)
+        return len(nbrs)
 
     def junctions(self) -> frozenset[str]:
         return frozenset(n for n in self.nodes if self.degree(n) >= 3)
@@ -88,6 +103,8 @@ def _shortest_path(graph: Graph, src: str, dst: str) -> list[str] | None:
         return None
     adj: dict[str, list[tuple[str, float]]] = {n: [] for n in graph.nodes}
     for a, b, oneway in graph.edges:
+        if a not in graph.nodes or b not in graph.nodes:
+            continue  # dangling edge
         ax, ay = graph.nodes[a]
         bx, by = graph.nodes[b]
         length = math.hypot(bx - ax, by - ay)
@@ -146,7 +163,7 @@ def _finite_xy(ego_xy: Any) -> tuple[float, float] | None:
     try:
         px = float(ego_xy[0])
         py = float(ego_xy[1])
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):  # OverflowError: huge int
         return None
     if not (math.isfinite(px) and math.isfinite(py)):
         return None
@@ -175,9 +192,15 @@ def _snap_edge(
     """
     scored: list[tuple[float, bool, str, str, bool, float, float, float]] = []
     for a, b, oneway in graph.edges:
+        if a not in graph.nodes or b not in graph.nodes:
+            continue  # dangling edge: no geometry to snap to
         ax, ay = graph.nodes[a]
         bx, by = graph.nodes[b]
+        if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(bx) and math.isfinite(by)):
+            continue  # non-finite node coords: never snappable
         (qx, qy), t, off = _project(px, py, ax, ay, bx, by)
+        if not math.isfinite(off):
+            continue
         interior = 0.0 < t < 1.0
         scored.append((off, interior, a, b, oneway, t, qx, qy))
     if not scored:

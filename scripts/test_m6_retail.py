@@ -806,10 +806,16 @@ def _run_supervisor(
             time.sleep(0.01)
             if step_sleep > 0.0:
                 time.sleep(step_sleep)
-        # Hold SIGKILL until write_state has seen the echo. Killing mid-tick left
-        # cmd_applied=False / cmd_json_pending for check_run_vision_e2e.
+        # Hold SIGKILL until write_state has seen the echo. Killing mid-tick (or after a brief
+        # CI scheduling stall that pushed cmd_seq > CMD_ACK_SLACK ahead of applied_seq) left
+        # cmd_applied=False for check_run_vision_e2e. Modular lane_conf_min=0.25 sets
+        # cmd_reason="veto:low_lane_conf" (not "cmd_json_applied"), so wait on cmd_applied=True
+        # rather than a single cmd_reason string.
         # Override runs must not stop on cmd_applied: that flips true before the dwell.
-        grace = 1.5 if expect_disengage and latched is None else (0.5 if ack and expect_disengage is None else 0.0)
+        grace = (
+            1.5 if expect_disengage and latched is None
+            else (2.0 if ack and expect_disengage is None and engage_heartbeat else 0.0)
+        )
         until = time.monotonic() + grace
         while time.monotonic() < until:
             if proc.poll() is not None:
@@ -819,10 +825,14 @@ def _run_supervisor(
             _ack_once()
             if _try_latch():
                 break
-            if expect_disengage is None and ack:
+            if expect_disengage is None and ack and engage_heartbeat:
                 try:
                     st = read_state() or {}
-                    if st.get("cmd_applied") is True and st.get("cmd_reason") == "cmd_json_applied":
+                    if (
+                        st.get("cmd_applied") is True
+                        and st.get("engaged") is True
+                        and st.get("cmd_reason") not in ("cmd_json_pending", "cmd_json_idle", "")
+                    ):
                         break
                 except Exception:
                     pass
@@ -865,7 +875,7 @@ def check_run_vision_e2e() -> None:
 
     # Engaged with no lane path (stub) → preview gate holds the brake, still engaged for Lua.
     # The fake mod echoes (ack=True): engaging needs a fresh session echo (#125).
-    _run_supervisor(["--force-engage"], seconds=2.0, ack=True)
+    _run_supervisor(["--force-engage"], seconds=2.0, ack=True, echo_clock=True)
     cmd = json.loads(cmd_path().read_text(encoding="utf-8"))
     assert cmd["engaged"] is True and cmd["brake"] == 1.0 and cmd["throttle"] == 0.0 and cmd["reason"] == "preview_blocked", cmd
 
@@ -882,7 +892,7 @@ def check_run_vision_e2e() -> None:
     # lane_conf_min=0.25: empty view is veto:low_lane_conf (stop, stay engaged).
     # allow-preview-drive only bypasses the preview gate, not the conf veto.
     echo_speed = 5.5
-    _run_supervisor(["--force-engage", "--allow-preview-drive"], seconds=2.5, ack=True)
+    _run_supervisor(["--force-engage", "--allow-preview-drive"], seconds=2.5, ack=True, echo_clock=True)
     cmd = json.loads(cmd_path().read_text(encoding="utf-8"))
     assert cmd["engaged"] is True and cmd["reason"] == "veto:low_lane_conf" and cmd["seq"] >= 10, cmd
     assert cmd["throttle"] == 0.0 and float(cmd["brake"]) == 1.0, cmd

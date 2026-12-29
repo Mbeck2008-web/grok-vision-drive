@@ -37,7 +37,7 @@ MAX_RADAR_RETURNS = 64
 def _num(v: Any) -> float | None:
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: int too large for float
         return None
     if f != f or f in (float("inf"), float("-inf")):
         return None
@@ -211,13 +211,18 @@ class SensorBundle:
         }
 
 
-def parse_lidar_points(raw: Any, *, limit: int = MAX_LIDAR_POINTS) -> list[tuple[float, float, float]]:
+def parse_lidar_points(
+    raw: Any, *, limit: int = MAX_LIDAR_POINTS, _seen: frozenset[int] = frozenset()
+) -> list[tuple[float, float, float]]:
     if raw is None:
         return []
     if isinstance(raw, dict):
+        if id(raw) in _seen:
+            return []  # self-referencing payload: no points rather than RecursionError
+        _seen = _seen | {id(raw)}
         for key in ("pointCloud", "points", "pos", "xyz"):
             if raw.get(key) is not None:
-                return parse_lidar_points(raw.get(key), limit=limit)
+                return parse_lidar_points(raw.get(key), limit=limit, _seen=_seen)
         return []
     try:
         import numpy as np
@@ -233,7 +238,9 @@ def parse_lidar_points(raw: Any, *, limit: int = MAX_LIDAR_POINTS) -> list[tuple
             arr = arr.reshape(-1, arr.shape[-1])[:, :3]
         out: list[tuple[float, float, float]] = []
         for row in arr[:limit]:
-            out.append((float(row[0]), float(row[1]), float(row[2])))
+            pt = (float(row[0]), float(row[1]), float(row[2]))
+            if all(math.isfinite(c) for c in pt):
+                out.append(pt)
         return out
     except Exception:
         pass
@@ -247,14 +254,23 @@ def parse_lidar_points(raw: Any, *, limit: int = MAX_LIDAR_POINTS) -> list[tuple
             elif isinstance(item, (list, tuple)) and len(item) >= 3:
                 try:
                     v = (float(item[0]), float(item[1]), float(item[2]))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     v = None
             else:
                 v = None
-            if v is not None:
+            if v is not None and all(math.isfinite(c) for c in v):
                 out.append(v)
         return out
     return []
+
+
+def _first_present(d: dict[str, Any], *keys: str) -> Any:
+    """First key whose value is present. Unlike ``a or b`` a real 0.0 (0 m, 0 deg, 0 m/s) is kept."""
+    for key in keys:
+        v = d.get(key)
+        if v is not None:
+            return v
+    return None
 
 
 def parse_radar_returns(raw: Any, *, limit: int = MAX_RADAR_RETURNS) -> list[dict[str, Any]]:
@@ -264,9 +280,15 @@ def parse_radar_returns(raw: Any, *, limit: int = MAX_RADAR_RETURNS) -> list[dic
         for key in ("returns", "detections", "tracks", "data"):
             if isinstance(raw.get(key), (list, tuple)):
                 return parse_radar_returns(raw.get(key), limit=limit)
-        dist = _num(raw.get("distance") or raw.get("range") or raw.get("dist"))
+        dist = _num(_first_present(raw, "distance", "range", "dist"))
         if dist is not None:
-            return [{"distance": dist, "az": _num(raw.get("az") or raw.get("azimuth")), "doppler": _num(raw.get("doppler") or raw.get("velocity"))}]
+            return [
+                {
+                    "distance": dist,
+                    "az": _num(_first_present(raw, "az", "azimuth")),
+                    "doppler": _num(_first_present(raw, "doppler", "velocity")),
+                }
+            ]
         return []
     if isinstance(raw, (list, tuple)):
         out: list[dict[str, Any]] = []
@@ -276,9 +298,9 @@ def parse_radar_returns(raw: Any, *, limit: int = MAX_RADAR_RETURNS) -> list[dic
             if isinstance(item, dict):
                 out.append(
                     {
-                        "distance": _num(item.get("distance") or item.get("range") or item.get("dist")),
-                        "az": _num(item.get("az") or item.get("azimuth")),
-                        "doppler": _num(item.get("doppler") or item.get("velocity")),
+                        "distance": _num(_first_present(item, "distance", "range", "dist")),
+                        "az": _num(_first_present(item, "az", "azimuth")),
+                        "doppler": _num(_first_present(item, "doppler", "velocity")),
                     }
                 )
         return out
@@ -323,13 +345,20 @@ def gps_from_world(
 ) -> GpsFix:
     if pos is None:
         return GpsFix(source="missing")
-    x, y = float(pos[0]), float(pos[1])
-    lat, lon = world_xy_to_ll(x, y, ref_lat=ref_lat, ref_lon=ref_lon)
+    try:
+        x, y = float(pos[0]), float(pos[1])
+        lat, lon = world_xy_to_ll(x, y, ref_lat=ref_lat, ref_lon=ref_lon)
+    except (TypeError, ValueError, OverflowError, IndexError):
+        return GpsFix(source="missing")
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return GpsFix(source="missing")  # NaN / inf pose is not a fix
     return GpsFix(lat=lat, lon=lon, x=x, y=y, source=source, ok=True)
 
 
 def ref_ll(cfg: dict[str, Any] | None = None) -> tuple[float, float]:
     tech = cfg if cfg is not None else load_tech_config()
+    if not isinstance(tech, dict):
+        tech = {}
     gps = tech.get("gps") if isinstance(tech.get("gps"), dict) else {}
     lat = _num(gps.get("ref_lat"))
     lon = _num(gps.get("ref_lon"))
@@ -406,7 +435,11 @@ class ExtraSensors:
         return GpsFix()
 
     def _lidar(self, session: Any) -> LidarScan:
-        limit = int((self.config.get("lidar_mount") or {}).get("max_points") or MAX_LIDAR_POINTS)
+        mount = self.config.get("lidar_mount")
+        try:
+            limit = int((mount.get("max_points") if isinstance(mount, dict) else None) or MAX_LIDAR_POINTS)
+        except (TypeError, ValueError, OverflowError):
+            limit = MAX_LIDAR_POINTS
         if self.config.get("lidar") and session is not None and getattr(session, "poll_lidar", None):
             pts = parse_lidar_points(session.poll_lidar(), limit=limit)
             if pts:
@@ -457,6 +490,8 @@ def nav_hint_from_bundle(
     """Fill gvd_state `nav` from extras GPS (Tech GPS or retail lua_pose). Pin is not a route."""
     if not bundle.gps.ok or bundle.gps.lat is None or bundle.gps.lon is None:
         return empty_nav(note="no GPS fix")
+    if _num(bundle.gps.lat) is None or _num(bundle.gps.lon) is None:
+        return empty_nav(note="no GPS fix")  # NaN / inf lat/lon is not a fix
     cfg = apply_env_overrides(tech_cfg if tech_cfg is not None else load_tech_config())
     nav_cfg = cfg.get("nav") if isinstance(cfg.get("nav"), dict) else {}
     gps_cfg = cfg.get("gps") if isinstance(cfg.get("gps"), dict) else {}

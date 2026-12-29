@@ -188,6 +188,41 @@ def scene_ckpt_display_gain(
     return 1.0
 
 
+def _ribbon_roi(
+    img: Any, glow: Any, runs: list[list[tuple[int, int, float]]],
+) -> tuple[slice, slice] | None:
+    """Box around every ribbon stroke, or None to keep the full-frame blend.
+
+    The widest stroke is the glow at 13 px; an anti-aliased stroke stays
+    within its thickness of the segment, so 16 px of margin is enough.
+    """
+    import numpy as np
+
+    if not isinstance(img, np.ndarray) or not isinstance(glow, np.ndarray):
+        return None
+    if (
+        img.dtype != np.uint8 or glow.dtype != np.uint8
+        or img.ndim != 3 or glow.ndim != 3 or img.shape[2] != 3 or glow.shape != img.shape
+    ):
+        return None
+    # Negative-stride (reversed-view) frames keep the full-frame path (origin/main parity).
+    if any(st < 0 for st in img.strides) or any(st < 0 for st in glow.strides):
+        return None
+    pts = [(p[0], p[1]) for run in runs for p in run]
+    if not pts:
+        return None
+    # Same int32 cast cv2.line applies to the endpoints.
+    arr = np.asarray(pts, dtype=np.int32).reshape(-1, 2)
+    h, w = img.shape[:2]
+    m = 16
+    xs, ys = arr[:, 0], arr[:, 1]
+    x0, y0 = max(0, min(xs) - m), max(0, min(ys) - m)
+    x1, y1 = min(w, max(xs) + m + 1), min(h, max(ys) + m + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None  # off-frame: keep the full-frame path (empty ROI makes cv2 raise)
+    return (slice(y0, y1), slice(x0, x1))
+
+
 def paint_tapered_ribbon(
     img: Any,
     points: list[dict[str, float]],
@@ -237,11 +272,13 @@ def paint_tapered_ribbon(
         for a, b in zip(run, run[1:]):
             y_m = 0.5 * (a[2] + b[2])
             cv2.line(glow, (a[0], a[1]), (b[0], b[1]), color, _width(y_m, False), cv2.LINE_AA)
-    blended = img.copy()
     glow_a = 0.35 * g
-    cv2.addWeighted(glow, glow_a, img, 1.0 - glow_a, 0, blended)
-    painted = np.any(glow != 0, axis=2)
-    img[painted] = blended[painted]
+    roi = _ribbon_roi(img, glow, runs)
+    g_img, g_glow = (img, glow) if roi is None else (img[roi], glow[roi])
+    blended = g_img.copy()
+    cv2.addWeighted(g_glow, glow_a, g_img, 1.0 - glow_a, 0, blended)
+    painted = np.any(g_glow != 0, axis=2)
+    g_img[painted] = blended[painted]
     if g >= 0.999:
         for run in runs:
             for a, b in zip(run, run[1:]):
@@ -253,10 +290,11 @@ def paint_tapered_ribbon(
         for a, b in zip(run, run[1:]):
             y_m = 0.5 * (a[2] + b[2])
             cv2.line(core, (a[0], a[1]), (b[0], b[1]), color, _width(y_m, True), cv2.LINE_AA)
-    blended_core = img.copy()
-    cv2.addWeighted(core, g, img, 1.0 - g, 0, blended_core)
-    painted_core = np.any(core != 0, axis=2)
-    img[painted_core] = blended_core[painted_core]
+    c_img, c_core = (img, core) if roi is None else (img[roi], core[roi])
+    blended_core = c_img.copy()
+    cv2.addWeighted(c_core, g, c_img, 1.0 - g, 0, blended_core)
+    painted_core = np.any(c_core != 0, axis=2)
+    c_img[painted_core] = blended_core[painted_core]
 
 
 def scene_ckpt_ribbon_polyline(

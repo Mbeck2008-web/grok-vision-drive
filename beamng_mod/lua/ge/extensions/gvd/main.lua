@@ -2156,6 +2156,30 @@ function M.requestVizScreen(s)
   pushUi()
 end
 
+-- Open Supervisor button (GVD app): GELua cannot spawn processes, so write a small request
+-- file into the bus folder; the host watcher (python/runtime/supervisor_launcher.py) opens
+-- the supervisor, or focuses it when it is already live. Fixed action + product allowlist.
+-- State lives on M (the main chunk is at Lua 5.1's 200-local limit). 2 s cooldown.
+function M.requestOpenSupervisor()
+  local now = os.time()
+  local last = tonumber(M._launchSupervisorAt)
+  if last and (now - last) >= 0 and (now - last) < 2 then
+    return false
+  end
+  local seq = (tonumber(M._launchSupervisorSeq) or 0) + 1
+  local product = gvdProduct()
+  if product ~= 'tech' then product = 'drive' end
+  local body = string.format(
+    '{"action":"open_supervisor","seq":%d,"ts":%d,"product":"%s"}', seq, now, product)
+  if not writeText(gvdFile('gvd_launch_supervisor.json'), body, true) then
+    return false
+  end
+  M._launchSupervisorSeq = seq
+  M._launchSupervisorAt = now
+  log('I', 'GVD', '[GVD] open supervisor request seq=' .. tostring(seq) .. ' product=' .. product)
+  return true
+end
+
 function M.pushUiState()
   -- CEF poke: read disk now so LINKED does not depend on pollState ticks.
   pollStateFile()

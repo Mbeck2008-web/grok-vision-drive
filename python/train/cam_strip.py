@@ -218,6 +218,26 @@ def photometric_jitter(image: np.ndarray, rng: np.random.RandomState | None = No
     """
     rng = rng or np.random.RandomState()
     src = np.asarray(image)
+    if src.dtype == np.uint8 and src.size > 0:
+        # Every step below is elementwise and a uint8 pixel has only 256 possible
+        # values, so apply the same float32 ops once to 0..255 and look the frame
+        # up. Draw order and values are unchanged; no full-frame float copies.
+        bright = float(rng.uniform(-0.08, 0.08))
+        contrast = float(rng.uniform(0.85, 1.15))
+        gamma = float(rng.uniform(0.8, 1.2))
+        lut = np.arange(256, dtype=np.float32) / 255.0
+        lut = lut + bright
+        lut = (lut - 0.5) * contrast + 0.5
+        lut = np.clip(lut, 0.0, 1.0) ** gamma
+        lut = np.clip(lut * 255.0, 0.0, 255.0)
+        lut = np.rint(lut).astype(np.uint8)
+        # cv2.LUT applies the table in one pass. It needs a real >= 2-D array, and a
+        # 3-D array with one channel would lose that axis, so those use plain indexing.
+        if isinstance(src, np.ndarray) and src.ndim >= 2 and not (src.ndim == 3 and src.shape[2] == 1):
+            import cv2
+
+            return np.ascontiguousarray(cv2.LUT(src, lut))
+        return np.ascontiguousarray(lut[src])
     # A uint8 frame is 0..255 whatever its content (a near-black frame with max 1 is not a [0, 1] float).
     # Only a float frame guesses its scale.
     scale = 255.0 if src.dtype == np.uint8 or float(src.max()) > 1.5 else 1.0

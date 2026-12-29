@@ -326,7 +326,7 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
     plan = _arch_flag(meta, weights, "plan_head", ("plan_traj_head.", "plan_action_head."), ":plan=")
     plan_steps = _plan_steps(meta, weights) if plan else None
     if backbone in ("", "scratch"):
-        from python.train.model_size import checkpoint_preset, scene_net_kwargs
+        from python.train.model_size import checkpoint_scene_net_kwargs
         from python.train.scene_net import SceneNet
 
         return SceneNet(
@@ -345,7 +345,7 @@ def build_net(meta: Mapping[str, Any], weights: Mapping[str, Any] | None = None)
             lead_forecast=lead,
             plan_head=plan,
             **({"plan_steps": plan_steps} if plan_steps else {}),
-            **scene_net_kwargs(checkpoint_preset(meta)),
+            **checkpoint_scene_net_kwargs(meta),
         )
     if (meta.get("cam_age") or meta.get("ctl") or aux or road or route or stop_line_on or laplace or lead
             or sector_tok or plan):

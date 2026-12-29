@@ -347,7 +347,7 @@ def load_paint_state(path: Path | None = None) -> dict[str, Any]:
         return mismatch_paint_state(reason, ident)
     try:
         st = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeError):
+    except (OSError, json.JSONDecodeError, UnicodeError, RecursionError):
         return mismatch_paint_state("gvd_state.json unreadable", ident)
     if not isinstance(st, dict):
         return mismatch_paint_state("gvd_state.json unreadable", ident)

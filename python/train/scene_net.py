@@ -280,6 +280,21 @@ def groupnorm_parameter_count(num_channels: int) -> int:
     return 2 * int(num_channels)
 
 
+def _validate_stem_channels(channels: Any) -> tuple[int, ...]:
+    widths: list[int] = []
+    for cout in channels:
+        if isinstance(cout, bool) or not isinstance(cout, int):
+            raise ValueError(f"stem width must be a positive integer, got {cout!r}")
+        if cout <= 0:
+            raise ValueError(f"stem width {cout} must be positive")
+        if cout % STEM_GROUPS != 0:
+            raise ValueError(f"stem width {cout} is not divisible by {STEM_GROUPS} groups")
+        widths.append(cout)
+    if not widths:
+        raise ValueError("stem_channels must not be empty")
+    return tuple(widths)
+
+
 def stem_spec(channels: tuple[int, ...] | None = None) -> tuple[tuple[str, int, int], ...]:
     """Shared stem as Conv, GroupNorm, ReLU for each width.
 
@@ -288,11 +303,8 @@ def stem_spec(channels: tuple[int, ...] | None = None) -> tuple[tuple[str, int, 
     """
     rows: list[tuple[str, int, int]] = []
     cin = 3
-    widths = STEM_CHANNELS if channels is None else tuple(int(width) for width in channels)
-    for cout in widths:
-        width = int(cout)
-        if width % STEM_GROUPS != 0:
-            raise ValueError(f"stem width {width} is not divisible by {STEM_GROUPS} groups")
+    widths = STEM_CHANNELS if channels is None else _validate_stem_channels(channels)
+    for width in widths:
         rows.append(("conv", cin, width))
         rows.append(("groupnorm", STEM_GROUPS, width))
         rows.append(("relu", 0, width))
@@ -1496,6 +1508,9 @@ def _ctl_loss(pred: Any, goal: Any, valid: Any, kind: str = "huber") -> Any:
 
     goal = goal.to(device=pred.device, dtype=pred.dtype).reshape(pred.shape)
     on = valid.to(device=pred.device).reshape(pred.shape) > 0.5
+    # A valid slot whose target is NaN / +-inf is treated as masked (as _plan_loss does),
+    # so one corrupt ctl label cannot poison the loss or the gradients.
+    on = on & torch.isfinite(goal)
     safe = torch.where(on, goal, pred.detach())
     if kind not in CTL_LOSSES:
         raise ValueError(f"ctl loss {kind!r} is not one of {CTL_LOSSES}")
@@ -1575,6 +1590,13 @@ def _scene_loss_body(
 ) -> dict[str, Any]:
     if torch is None:
         raise ImportError("PyTorch is not installed")
+    try:
+        plan_weight_value = float(plan_weight)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"plan_weight must be a finite number >= 0, got {plan_weight!r}") from exc
+    if not math.isfinite(plan_weight_value) or plan_weight_value < 0.0:
+        raise ValueError(f"plan_weight must be a finite number >= 0, got {plan_weight!r}")
+    plan_weight = plan_weight_value
     import torch.nn.functional as functional
 
     device = pred.lanes.device
@@ -2056,7 +2078,13 @@ if torch is not None:
             from python.train.cam_strip import parse_cams, scaled_layout
 
             self.cams = parse_cams(",".join(cams) if cams else "")
-            self.scale = 1.0 if float(scale) >= 0.999 else float(scale)
+            try:
+                scale_value = float(scale)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"scale must be a finite number in (0, 1], got {scale!r}") from exc
+            if not math.isfinite(scale_value) or not 0.0 < scale_value <= 1.0:
+                raise ValueError(f"scale must be a finite number in (0, 1], got {scale!r}")
+            self.scale = 1.0 if scale_value >= 0.999 else scale_value
             self.sectors, self.canvas_h, self.canvas_w = scaled_layout(self.cams, self.scale)
             from python.train.sector_tokens import SectorTokenProjector, parse_sector_tokens
 
@@ -2086,11 +2114,19 @@ if torch is not None:
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams)) + f":ctl=3x{CTL_K}"
                 self.pause_arch = arch + (f":cond={self.cond_dim}" if self.cond_dim else "")
             self.preset = str(preset or "small")
-            self.gru_hidden = GRU_HIDDEN if gru_hidden is None else int(gru_hidden)
+            if gru_hidden is None:
+                self.gru_hidden = GRU_HIDDEN
+            else:
+                if isinstance(gru_hidden, bool) or not isinstance(gru_hidden, int):
+                    raise ValueError(f"gru_hidden must be a positive integer, got {gru_hidden!r}")
+                if gru_hidden <= 0:
+                    raise ValueError(f"gru_hidden must be positive, got {gru_hidden}")
+                self.gru_hidden = gru_hidden
+            resolved_stem = None if stem_channels is None else _validate_stem_channels(stem_channels)
             self.stem = (
                 SharedStem(with_fc=not self.sector_tokens)
-                if stem_channels is None
-                else SharedStem(tuple(int(c) for c in stem_channels), with_fc=not self.sector_tokens)
+                if resolved_stem is None
+                else SharedStem(resolved_stem, with_fc=not self.sector_tokens)
             )
             if self.sector_tokens:
                 self.sector_token_proj = SectorTokenProjector(self.stem.out_channels, self.sector_tokens_cfg)
@@ -2174,9 +2210,22 @@ if torch is not None:
                 )
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":plan={self.plan_steps}x{PLAN_FEAT}"
+            expected_stem = STEM_CHANNELS
+            expected_gru = GRU_HIDDEN
             if self.preset not in ("", "small"):
+                from python.train.model_size import PRESETS
+
+                preset_cfg = PRESETS.get(self.preset)
+                if preset_cfg is not None:
+                    expected_stem = preset_cfg.stem or STEM_CHANNELS
+                    expected_gru = preset_cfg.gru or GRU_HIDDEN
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
                 self.pause_arch = arch + f":preset={self.preset}"
+            actual_stem = STEM_CHANNELS if resolved_stem is None else resolved_stem
+            if actual_stem != expected_stem or self.gru_hidden != expected_gru:
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                stem_tag = "x".join(str(c) for c in actual_stem)
+                self.pause_arch = arch + f":stem={stem_tag}:gru={self.gru_hidden}"
             # Opt-in Laplace uncertainty scale heads (default OFF).
             self.laplace_uncert = bool(laplace_uncert)
             if self.laplace_uncert:
@@ -2297,8 +2346,13 @@ if torch is not None:
             elif ages is not None:
                 raise ValueError("this scene net has no cam-age input; ages were given")
             if not torch.is_tensor(dts):
-                dts = torch.as_tensor(np.asarray(dts, dtype=np.float32))
+                try:
+                    dts = torch.as_tensor(np.asarray(dts, dtype=np.float32))
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"dt must be a finite number >= 0, got {dts!r}") from exc
             dts = dts.to(device=image.device, dtype=image.dtype).reshape(batch, ticks)
+            if not bool((torch.isfinite(dts) & (dts >= 0.0)).all()):
+                raise ValueError("dt must be a finite number >= 0")
             dropped = torch.stack(
                 [self.gru_in_drop(token[:, tick]) for tick in range(ticks)],
                 dim=1,
@@ -2701,6 +2755,8 @@ if torch is not None:
             strip = strip.float()
             if float(strip.detach().max()) > 1.5:
                 strip = strip / 255.0
+        if not bool(torch.isfinite(strip).all()):
+            raise ValueError("strip pixels must be finite")
         return strip
 
     def _window_ages(net: SceneNet, ages: Any, image: Any, batch: int, ticks: int) -> Any:
@@ -2752,10 +2808,19 @@ if torch is not None:
         width = int(image.shape[0])
         if not torch.is_tensor(dt):
             if isinstance(dt, (list, tuple)):
-                dt = torch.tensor(list(dt), device=image.device, dtype=image.dtype)
+                try:
+                    dt = torch.tensor(list(dt), device=image.device, dtype=image.dtype)
+                except (RuntimeError, TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"dt must be a finite number >= 0, got {dt!r}") from exc
             else:
-                value = 0.0 if dt is None else float(dt)
-                dt = torch.full((width,), value, device=image.device, dtype=image.dtype)
+                try:
+                    value = 0.0 if dt is None else float(dt)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"dt must be a finite number >= 0, got {dt!r}") from exc
+                try:
+                    dt = torch.full((width,), value, device=image.device, dtype=image.dtype)
+                except RuntimeError as exc:  # e.g. a finite double too large for float32
+                    raise ValueError(f"dt must be a finite number >= 0, got {dt!r}") from exc
         else:
             dt = dt.to(device=image.device, dtype=image.dtype)
         dt = dt.reshape(-1)
@@ -2763,6 +2828,8 @@ if torch is not None:
             dt = dt.expand(width)
         if int(dt.numel()) != width:
             raise ValueError(f"dt length {int(dt.numel())} does not match batch {width}")
+        if not bool((torch.isfinite(dt) & (dt >= 0.0)).all()):
+            raise ValueError("dt must be a finite number >= 0")
         return dt.reshape(width, 1, 1)
 
     def _state_on(state: SceneState, image: Any) -> SceneState:
@@ -2931,9 +2998,10 @@ def export_scene_onnx(
     from python.train.cam_strip import gt_frame_props, metadata_dict, stamp_onnx_metadata
 
     used = tuple(getattr(net, "cams", ()) or ())
+    height = int(getattr(net, "canvas_h", CANVAS_H))
     width = int(getattr(net, "canvas_w", CANVAS_W))
     props = (
-        metadata_dict(used, heads, height=CANVAS_H, width=width, cam_age=bool(getattr(net, "cam_age", False)),
+        metadata_dict(used, heads, height=height, width=width, cam_age=bool(getattr(net, "cam_age", False)),
                       cond_dim=int(getattr(net, "cond_dim", 0) or 0))
         if used
         else {}

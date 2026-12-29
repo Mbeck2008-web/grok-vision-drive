@@ -318,10 +318,6 @@ def _polyline_length(pts: list[tuple[float, float]]) -> float:
     return total
 
 
-def _yaw_quat(dx: float, dy: float) -> tuple[float, float, float, float]:
-    half = math.atan2(float(dy), float(dx)) * 0.5
-    return (0.0, 0.0, math.sin(half), math.cos(half))
-
 
 def road_spawn(roads: list[Any]) -> tuple[tuple[float, float, float], tuple[float, float, float, float]] | None:
     """A point about 40% along a long centerline, in the legal right-hand lane.

@@ -965,7 +965,6 @@ def measure_route(route: Route, samples: Iterable[tuple[float, float]]) -> dict[
     max_d = 0.0
     sum_d = 0.0
     dirt_reach = 0.0
-    last_good = None
     for x, y in samples:
         n += 1
         i, s, d = project_forward(route, float(x), float(y), idx)
@@ -977,7 +976,6 @@ def measure_route(route: Route, samples: Iterable[tuple[float, float]]) -> dict[
         idx = i
         if s > progress:
             progress = s
-        last_good = (i, s)
     hw = max(route.highway_m, 1e-9)
     ret = max(route.return_m, 1e-9)
     far_reached = progress >= route.far_end_m - FAR_END_TOL_M

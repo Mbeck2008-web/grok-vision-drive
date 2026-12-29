@@ -12,6 +12,8 @@ E4  Render: deterministic, alpha in 0..1, painted only inside the projected boun
 E5  Fallback: a missing or unreadable mesh file gives None, and draw_ego then draws exactly the old
     12-edge wire box; a Draco / non-GLB file is refused by load_glb.
 E6  No new dependency: the module imports only numpy, the stdlib and reality_view_c.
+E7  Pixel-centre grids built by broadcasting equal np.meshgrid exactly, and the ego renders are
+    byte-identical to origin/main 95254d6 (which used np.meshgrid) for far/near x 3 sizes x ss 1..4.
 """
 from __future__ import annotations
 
@@ -30,7 +32,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import numpy as np  # noqa: E402
 
 from python.viz import rv_ego_model as E  # noqa: E402
-from python.viz.reality_view_c import camera_from_angles  # noqa: E402
+from python.viz.reality_view_c import camera_from_angles, chase_pose_preset  # noqa: E402
 
 POSE_A = dict(cam_id="chase", pos_m=(0.0, -4.0, 2.6), yaw_deg=0.0, pitch_deg=-12.0, fov_v_deg=60.0, width=320, height=180, near_m=0.05, far_m=100.0)
 
@@ -455,21 +457,60 @@ def check_no_new_deps() -> None:
     assert mods <= allowed, mods - allowed
 
 
-def main() -> None:
-    check_load()
-    check_scale_and_placement()
-    check_render()
-    check_zbuffer_and_culling()
-    check_fallback()
-    check_perspective_correct_depth()
-    check_shading()
-    check_triangle_cap()
-    check_no_new_deps()
-    print("test_rv_ego_model: OK")
+# E7: render_ego_layer builds each triangle's pixel-centre grid by broadcasting instead of np.meshgrid.
+# Golden SHA-256 of (rgb bytes + alpha bytes + shape/dtype) rendered by origin/main @ 95254d6 (np.meshgrid).
+_E7_GOLDEN_MAIN_95254D6 = {
+ "far_320x180_ss1": "d173fc7826065924fc51e224c93f1b277262d04c76811ebde4595819eee4e950",
+ "far_320x180_ss2": "3fc49afbee2a40672ccd4639aebd3d95510cf157c719fdf1d9bb05e476aa086e",
+ "far_320x180_ss3": "8ff0c4a95e6b25768782d6e3fae6285f9812638b1a95d0edc9b548462cbc566a",
+ "far_320x180_ss4": "8e6d0cbb1aac221a3d20e843330e53c4abeb4e8ff4b29738aed7bc3f1841fdb0",
+ "far_640x360_ss1": "a267c11224088314278323adf367bad08bee4b1dc8ca7d24fcbd08e6f9367cc8",
+ "far_640x360_ss2": "3491666f52a51a09a12d9ec43e495c306dd57dd2a08604e08e87af6412128975",
+ "far_640x360_ss3": "f8ce006eb4121000236bca6d14798164320a572702bd3ca37f1bc56fd7033f05",
+ "far_640x360_ss4": "6831e82732a9ce13bb0951ec43d75a332f80aa68256d33b985e6e7dbf36cdb1a",
+ "far_960x540_ss1": "08fda892d730b10123f3325d35591409e2da277bf7400833c8359c411c2229e8",
+ "far_960x540_ss2": "296a0a0e046f79035cc00458b9bb2ac8137a30320d776d9a5ccad891720a4807",
+ "far_960x540_ss3": "b5f2244c50b4d6a4bc81b90d2e1389e31724fc1a973dc1dcf5f02a12dca95cd7",
+ "far_960x540_ss4": "66d0cd071cf05c4f06af2c23f7495b48daac01629b9822ca08e2c3c2522c1544",
+ "near_320x180_ss1": "120c011871408e1a439d1c89f5d7fee057b70e777602cd7dced3dad3ab85c356",
+ "near_320x180_ss2": "224f77a9569ecb663f235864e5ecd45e4b4e49421d7e32400141f4a193304759",
+ "near_320x180_ss3": "fb7fecd5df1288c1a738a74e83fd724fd73c49d8dca47d0823659f813ac91908",
+ "near_320x180_ss4": "d652ae1baec8fefa5b2062970e78ce19970a81ed992291e852adb4f17f10424e",
+ "near_640x360_ss1": "ae8296ddeae235ab616f17f706e34ee560bbc44dc33eb2d690ffcd4845e99d80",
+ "near_640x360_ss2": "874c880dfe91ba3ce8571a3041981aee82403dc588cf35125c0e17bd41322531",
+ "near_640x360_ss3": "fac271d7206417ef24d5daee0b7ebe96e39fd6759f4390bfc13bdd2939bf28b3",
+ "near_640x360_ss4": "7c0345020ec65d4ce67da0abee23c2849aefa45376afd574853090879b55a5dd",
+ "near_960x540_ss1": "6cbbd98eb80bbf5e3f84d8946d08986dba4d10d20d624159d8e80c572815f442",
+ "near_960x540_ss2": "63c96099589fb1fe4cedad7354a9dafced89f71329e2eeeeb2d3ebdb91cee328",
+ "near_960x540_ss3": "81731491c67d1c319b511116221f4ab2ee2cba90e02096c93bf13a35825da5b5",
+ "near_960x540_ss4": "1f81025adf216df1cce97d52a41159f9a6a567f8d8a4daac9b0d193bd8b167db"
+}
 
 
-if __name__ == "__main__":
-    main()
+def check_pixel_grid_equivalence() -> None:
+    import hashlib
+
+    # the broadcast grids equal np.meshgrid(indexing="xy") exactly, including empty / single-pixel boxes
+    for xmin, xmax in ((0, 0), (0, 1), (3, 17), (5, 4), (100, 640)):
+        for ymin, ymax in ((0, 0), (0, 1), (2, 9), (7, 6), (50, 360)):
+            gx_m, gy_m = np.meshgrid(np.arange(xmin, xmax + 1) + 0.5, np.arange(ymin, ymax + 1) + 0.5)
+            gx = np.arange(xmin, xmax + 1) + 0.5
+            gy = (np.arange(ymin, ymax + 1) + 0.5)[:, None]
+            bx, by = np.broadcast_arrays(gx, gy)
+            assert bx.shape == gx_m.shape and by.shape == gy_m.shape
+            assert bx.dtype == gx_m.dtype == np.float64 and by.dtype == gy_m.dtype
+            assert np.array_equal(bx, gx_m) and np.array_equal(by, gy_m)
+    mesh = E.load_ego_mesh()
+    assert mesh is not None
+    for nm in ("far", "near"):
+        for w, h in ((960, 540), (640, 360), (320, 180)):
+            chase = chase_pose_preset(nm, w, h)
+            for ss in (1, 2, 3, 4):
+                rgb, a = E.render_ego_layer(mesh, chase, supersample=ss)
+                got = hashlib.sha256(rgb.tobytes() + a.tobytes() + str((rgb.shape, a.dtype)).encode()).hexdigest()
+                want = _E7_GOLDEN_MAIN_95254D6[f"{nm}_{w}x{h}_ss{ss}"]
+                assert got == want, f"ego render changed vs main 95254d6: {nm} {w}x{h} ss={ss}"
+    print("E7 pixel-grid broadcast == np.meshgrid; 24 ego renders byte-identical to main 95254d6: ok")
 
 
 def test_load() -> None:
@@ -506,3 +547,26 @@ def test_triangle_cap() -> None:
 
 def test_no_new_deps() -> None:
     check_no_new_deps()
+
+
+def test_pixel_grid_equivalence() -> None:
+    check_pixel_grid_equivalence()
+
+
+def main() -> None:
+    check_load()
+    check_scale_and_placement()
+    check_render()
+    check_zbuffer_and_culling()
+    check_fallback()
+    check_perspective_correct_depth()
+    check_shading()
+    check_triangle_cap()
+    check_no_new_deps()
+    check_pixel_grid_equivalence()
+    print("test_rv_ego_model: OK")
+
+
+if __name__ == "__main__":
+    main()
+

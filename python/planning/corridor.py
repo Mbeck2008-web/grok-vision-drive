@@ -6,6 +6,7 @@ bend the path with it.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +20,23 @@ class CorridorResult:
     path_conf: float
     curvature: float
     from_planner: bool
+
+
+def _finite(v: Any) -> bool:
+    try:
+        return math.isfinite(float(v))
+    except OverflowError:
+        # An int too large for a float is not a usable coordinate.
+        return False
+
+
+def _path_finite(path: list[dict[str, float]]) -> bool:
+    for pt in path:
+        for key in ("x", "y", "z"):
+            v = pt.get(key)
+            if v is not None and not _finite(v):
+                return False
+    return True
 
 
 def build_path_ego(
@@ -39,18 +57,44 @@ def build_path_ego(
     """
     del steer_deg
     tracks = [cipv] if isinstance(cipv, dict) else []
-    plan = predict_path(
-        lanes_bev=lanes_bev,
-        lane_conf=lane_conf,
-        curvature=curvature,
-        tracks=tracks,
-        ego_speed_mps=ego_speed_mps,
-        length_m=length_m,
-        step_m=step,
-    )
+    try:
+        width = float(path_width)
+    except OverflowError:
+        width = 0.0
+    if not math.isfinite(width) or width < 0.0:
+        # Not a width: report none rather than NaN / inf / a negative corridor.
+        width = 0.0
+    try:
+        plan = predict_path(
+            lanes_bev=lanes_bev,
+            lane_conf=lane_conf,
+            curvature=curvature,
+            tracks=tracks,
+            ego_speed_mps=ego_speed_mps,
+            length_m=length_m,
+            step_m=step,
+        )
+    except OverflowError:
+        # A numeric input too large for a float: no route, not drivable.
+        plan = None
+    # Non-finite lane points can make the route NaN / inf while it is still
+    # marked drivable. Such a route is not one: answer as for no route.
+    if (
+        plan is None
+        or not _path_finite(plan.path_ego)
+        or not _finite(plan.path_conf)
+        or not _finite(plan.curvature)
+    ):
+        return CorridorResult(
+            path_ego=[],
+            path_width=width,
+            path_conf=0.35,
+            curvature=0.0,
+            from_planner=False,
+        )
     return CorridorResult(
         path_ego=plan.path_ego,
-        path_width=float(path_width),
+        path_width=width,
         path_conf=plan.path_conf,
         curvature=plan.curvature,
         from_planner=plan.drivable,

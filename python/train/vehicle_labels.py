@@ -43,11 +43,19 @@ def _pair(value: Any) -> tuple[float, float] | None:
         return None
     try:
         x, y = float(value[0]), float(value[1])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(x) or not math.isfinite(y):
         return None
     return x, y
+
+
+def _fits_float32(value: float) -> bool:
+    """False when a finite float64 would overflow to +-inf in the float32 label."""
+    return math.isfinite(value) and abs(value) <= _F32_MAX
+
+
+_F32_MAX = float(np.finfo(np.float32).max)
 
 
 def _traffic_field(row: Mapping[str, Any]) -> Any:
@@ -98,13 +106,17 @@ def _yaw(direction: Any, ego_pos: Any, ego_dir: Any) -> float | None:
     base = _pair(ego_pos)
     if delta is None or base is None:
         return None
-    origin = world_to_ego(base, ego_pos, ego_dir)
-    tip = world_to_ego((base[0] + delta[0], base[1] + delta[1]), ego_pos, ego_dir)
-    if origin is None or tip is None:
+    # ``dir`` is a vector: rotate it by the ego heading about the origin. Adding it
+    # to the ego position first loses the heading once |ego pos| passes ~1e16.
+    turned = world_to_ego(delta, (0.0, 0.0), ego_dir)
+    if turned is None:
         return None
-    right = tip[0] - origin[0]
-    forward = tip[1] - origin[1]
-    if math.hypot(right, forward) < 1e-8:
+    right, forward = turned
+    if not math.isfinite(right) or not math.isfinite(forward):
+        return None
+    # Scale before hypot: a huge but finite dir (1e308, 1e308) must not overflow.
+    scale = max(abs(right), abs(forward))
+    if scale == 0.0 or math.hypot(right / scale, forward / scale) * scale < 1e-8:
         return None
     yaw = math.atan2(forward, right)
     # atan2's negative branch is -pi. +pi is the same heading and stays in (-pi, pi].
@@ -118,7 +130,12 @@ def _speed(vel: Any) -> float | None:
     flat = _pair(vel)
     if flat is None:
         return None
-    return math.hypot(flat[0], flat[1])
+    # Scale before hypot so a huge finite velocity (1e308, 1e308) does not overflow.
+    scale = max(abs(flat[0]), abs(flat[1]))
+    if scale == 0.0:
+        return 0.0
+    speed = math.hypot(flat[0] / scale, flat[1] / scale) * scale
+    return speed if _fits_float32(speed) else None
 
 
 def _brake(obj: Mapping[str, Any]) -> tuple[float, bool]:
@@ -143,7 +160,7 @@ def _brake(obj: Mapping[str, Any]) -> tuple[float, bool]:
                 return math.nan, False
             try:
                 out = float(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return math.nan, False
             if out != 0.0 and out != 1.0:
                 return math.nan, False
@@ -164,6 +181,9 @@ def _empty() -> dict[str, np.ndarray]:
 def _boxes(row: Mapping[str, Any], traffic: list[Any]) -> list[dict[str, Any]]:
     ego_pos, ego_dir = _ego_pose(row)
     boxes: list[dict[str, Any]] = []
+    if _pair(ego_pos) is None or _pair(ego_dir) is None:
+        # No finite ego pose: world_to_ego would raise on a non-numeric pose.
+        return boxes
     for item in traffic:
         if len(boxes) >= N_OBJECTS:
             break
@@ -176,6 +196,9 @@ def _boxes(row: Mapping[str, Any], traffic: list[Any]) -> list[dict[str, Any]]:
         yaw = _yaw(item.get("dir"), ego_pos, ego_dir)
         speed = _speed(item.get("vel"))
         if xy is None or yaw is None or speed is None:
+            continue
+        if not _fits_float32(xy[0]) or not _fits_float32(xy[1]):
+            # Opposite-extreme world coordinates overflow the ego-frame delta.
             continue
         lamp, seen = _brake(item)
         # No length/width: the 4.5 m x 1.8 m fill is not a measurement.

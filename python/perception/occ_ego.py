@@ -31,7 +31,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, observed_mask, project
+from python.perception.occ_geometry import DEFAULT_GRID, OccGrid, observed_mask
 
 VEHICLE = 2
 DRIVABLE = 1

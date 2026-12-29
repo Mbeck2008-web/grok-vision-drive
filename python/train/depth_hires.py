@@ -34,6 +34,8 @@ FAR_LOSS_WEIGHT = 0.5
 DECODER_WIDTH = 32
 ARCH_TOKEN = f":depth_hi={DEPTH_HI_H}x{DEPTH_HI_W}"
 HEAD_PREFIX = "depth_hires_head."
+# Full-HD main depth and larger take the in-place target path (see depth_hires_targets).
+_INPLACE_MIN_PIXELS = 1920 * 1080
 
 __all__ = [
     "ARCH_TOKEN",
@@ -64,10 +66,25 @@ def depth_hires_targets(depth_cm: np.ndarray) -> dict[str, np.ndarray]:
 
     if depth_cm.ndim != 2 or depth_cm.dtype != np.uint16:
         raise ValueError(f"depth must be uint16 HxW cm, got {depth_cm.dtype} {getattr(depth_cm, 'shape', None)}")
-    cm = depth_cm.astype(np.float32)
-    far_px = (cm >= FAR_CLASS_M * 100.0).astype(np.float32)
-    near_px = ((cm > 0.0) & (far_px < 0.5)).astype(np.float32)
-    metres = np.where(near_px > 0.5, cm / 100.0, 0.0).astype(np.float32)
+    if depth_cm.size >= _INPLACE_MIN_PIXELS:
+        # Same values as ``cm = depth_cm.astype(np.float32)`` followed by the float
+        # compares: every uint16 value is exact in float32, so comparing the uint16
+        # cm directly gives the same masks. ``metres`` reuses the one float32 copy
+        # in place (scale, then zero the invalid pixels) instead of building
+        # ``cm / 100.0`` and ``np.where`` temporaries. Below the threshold the
+        # in-place form measured slower, so smaller maps keep the original path.
+        far_b = depth_cm >= FAR_CLASS_M * 100.0
+        near_b = (depth_cm > 0) & ~far_b
+        far_px = far_b.astype(np.float32)
+        near_px = near_b.astype(np.float32)
+        metres = depth_cm.astype(np.float32)
+        metres /= 100.0
+        metres[~near_b] = 0.0
+    else:
+        cm = depth_cm.astype(np.float32)
+        far_px = (cm >= FAR_CLASS_M * 100.0).astype(np.float32)
+        near_px = ((cm > 0.0) & (far_px < 0.5)).astype(np.float32)
+        metres = np.where(near_px > 0.5, cm / 100.0, 0.0).astype(np.float32)
     size = (DEPTH_HI_W, DEPTH_HI_H)
     d = cv2.resize(metres, size, interpolation=cv2.INTER_AREA)
     v = cv2.resize(near_px, size, interpolation=cv2.INTER_AREA)

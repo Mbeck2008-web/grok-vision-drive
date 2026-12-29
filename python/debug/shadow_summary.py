@@ -53,20 +53,21 @@ def load_log(path: Path | str) -> tuple[list[dict], list[int], int]:
     last = 0
     import json
 
-    for n, line in enumerate(Path(path).read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
-        text = line.strip()
-        if not text:
-            continue
-        last = n
-        try:
-            raw = json.loads(text)
-        except json.JSONDecodeError:
-            bad.append(n)
-            continue
-        if isinstance(raw, dict):
-            rows.append(raw)
-        else:
-            bad.append(n)
+    with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
+        for n, line in enumerate(handle, start=1):
+            text = line.strip()
+            if not text:
+                continue
+            last = n
+            try:
+                raw = json.loads(text)
+            except json.JSONDecodeError:
+                bad.append(n)
+                continue
+            if isinstance(raw, dict):
+                rows.append(raw)
+            else:
+                bad.append(n)
     return rows, bad, last
 CMD_KEYS = ("steer_cmd", "throttle", "brake")
 

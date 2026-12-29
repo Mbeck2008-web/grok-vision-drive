@@ -1721,7 +1721,7 @@ def check_player_docs() -> None:
     active = [ln.split("#", 1)[0].strip() for ln in reqs.splitlines()]
     active = [ln for ln in active if ln]
     assert any(ln.startswith("mss") for ln in active), active
-    assert "beamngpy>=1.36,<1.37" in active, active
+    assert "beamngpy>=1.38,<1.39" in active, active
     assert not any(ln.startswith("ultralytics") for ln in active), active
     assert not any(ln.startswith("onnxruntime-gpu") for ln in active), active
 

@@ -68,7 +68,7 @@ echo [GVD] Tech path: 8 RGB cameras + electrics/damage/pose + GPS nav hint (not 
 echo [GVD] bus: %GVD_DOCS_DIR%
 echo [GVD] product=tech. Supervisor and GELua must print the same python_bus/lua_bus folder.
 echo [GVD] link=MISMATCH means Drive vs Tech, a stale lua_bus, or leftover GVD_DOCS_DIR. Live lua_bus wins. Live Tech 8-cam UNPROVEN.
-echo [GVD] Match BeamNGpy to the Tech build in use (0.38 -^> 1.35.x, 0.39 -^> 1.36). config\tech.yaml beamngpy_pin.
+echo [GVD] Match BeamNGpy to the Tech build in use (0.38 -^> 1.35.x, 0.39 -^> 1.36, 0.41 -^> 1.38). config\tech.yaml beamngpy_pin.
 echo [GVD] GVD_TECH_LAUNCH=0 attach. This bat does not start BeamNG.tech.
 echo [GVD] One starter only. Already running: "%BNG_HOME%\BeamNG.tech.exe" -tcom -console -gfx vk
 echo [GVD] Always pass -gfx vk. Without -gfx, Tech picks its own renderer, and that start hit the D3D12 Basic Render crash. A bare Bin64 start is not this starter either.

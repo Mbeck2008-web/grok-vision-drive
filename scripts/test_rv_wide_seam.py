@@ -404,9 +404,10 @@ def test_gap_fill_support_and_upper_half():
     img2 = np.zeros((h, w, 3), np.uint8)
     mem2 = np.zeros((h, w), bool)
     mem2[20:70, 40:100] = True
-    img2[mem2] = 150
     gap2 = np.zeros((h, w), bool)
     gap2[40:43, 68:71] = True
+    mem2[gap2] = False
+    img2[mem2] = 150
     out2, filled2 = P.fill_near_memory_gaps(img2, mem2, mem2)
     assert not filled2[gap2].any()
     assert np.array_equal(out2[gap2], img2[gap2])
@@ -521,7 +522,6 @@ def _long_clip(root: Path, rows: int = 40) -> Path:
 
 
 def test_cli_smooth_seams_wiring_and_warmup():
-    import json
     with tempfile.TemporaryDirectory(prefix="rv_seam_cli_") as td:
         clip = _long_clip(Path(td), 40)
         calls = []
@@ -573,7 +573,6 @@ def test_render_call_sites_wide_index_ground_and_stairs():
         seen["stairs_memory"] = np.asarray(kw.get("memory")).copy()
         return real_stairs(img, obs, height, **kw)
 
-    (b, lb, s), (a, la, _) = pair("legacy")
     with mock.patch.object(P, "level_wide_seam", spy_level), \
             mock.patch.object(P, "smooth_near_ground_stairs", spy_stairs):
         _scene(True, "legacy")

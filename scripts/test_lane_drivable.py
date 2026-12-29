@@ -1486,6 +1486,140 @@ def test_eval_cli_replaces_existing_output() -> None:  # M81
         assert sorted(p.name for p in base.iterdir()) == ["clip015", "report.json"]
 
 
+def test_runtime_environment_flag_values() -> None:  # M01, M03, M04
+    from unittest.mock import patch
+
+    from python.perception.lane_drivable_runtime import (
+        LANE_DRIVABLE_ENV,
+        LaneDrivableRuntime,
+        lane_drivable_head_enabled,
+    )
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop(LANE_DRIVABLE_ENV, None)
+        assert lane_drivable_head_enabled() is False
+        for value, expected in (
+            ("", False), ("0", False), ("false", False), ("FALSE", False),
+            ("off", False), ("no", False),
+            ("1", True), ("true", True), ("yes", True), ("on", True),
+            (" ON ", True), ("TRUE", True), ("Yes", True),
+        ):
+            os.environ[LANE_DRIVABLE_ENV] = value
+            actual = lane_drivable_head_enabled()
+            assert actual is expected, f"{LANE_DRIVABLE_ENV}={value!r} -> {actual}, expected {expected}"
+            if not expected:
+                rt = LaneDrivableRuntime(hough=lambda frame: frame)
+                assert rt.enabled is False
+
+
+def test_runtime_confidence_threshold_inclusive() -> None:  # M10
+    if _need_numpy() is None or _need_cv2() is None:
+        _skip("test_runtime_confidence_threshold_inclusive", "numpy/cv2 not installed")
+        return
+    res, telem, sentinel = _runtime_probe(_road_prob(0.75), min_conf=0.75)
+    assert res is not sentinel, telem
+    assert res.conf == 0.75, res.conf
+    assert telem["source"] == "lane_drivable_head" and telem["fallback"] is False, telem
+
+
+def test_decoder_probability_threshold_inclusive() -> None:  # M18
+    if _need_numpy() is None or _need_cv2() is None:
+        _skip("test_decoder_probability_threshold_inclusive", "numpy/cv2 not installed")
+        return
+    from python.train.lane_drivable import decode_lane_drivable_to_result
+
+    road = _road_prob(0.5)
+    res = decode_lane_drivable_to_result(road, prob_thresh=0.5)
+    assert len(res.lanes_bev) == 2, f"pixels exactly at threshold were dropped: {res}"
+    assert res.conf == 0.5, res.conf
+
+    lower = _road_prob(0.75)
+    lower[22:46, 20:22] = 0.625
+    res = decode_lane_drivable_to_result(lower, prob_thresh=0.625)
+    wider = decode_lane_drivable_to_result(_road_prob(0.75), prob_thresh=0.625)
+    assert res.lanes_bev == wider.lanes_bev and len(res.lanes_bev) == 2
+
+
+def test_loss_rejects_nonfinite_logits() -> None:  # M19
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_loss_rejects_nonfinite_logits", "torch not installed")
+        return
+    from python.train.lane_drivable import lane_drivable_loss
+
+    target = {
+        "lane_drivable": torch.zeros((1, 1, 2)),
+        "lane_drivable_valid": torch.ones((1, 1, 2)),
+    }
+    for value in (float("nan"), float("inf"), float("-inf")):
+        logits = torch.zeros((1, 3, 1, 2))
+        logits[0, 0, 0, 0] = value
+        try:
+            out = lane_drivable_loss(logits, target)
+        except ValueError as exc:
+            assert "logits contain non-finite values" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"logits containing {value} were accepted: total={float(out['total'])}")
+
+
+def test_loss_fixed_hand_computed_values() -> None:  # M25, M26, M27, M29
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_loss_fixed_hand_computed_values", "torch not installed")
+        return
+    from python.train.lane_drivable import lane_drivable_loss
+
+    # All logits are 0, so every probability is 1/2 and every unweighted BCE is ln(2).
+    logits = torch.zeros((2, 3, 1, 2), dtype=torch.float64)
+    target = {
+        "lane_drivable": [[1.0, 0.0], [1.0, 1.0]],
+        "lane_drivable_valid": [[1.0, 1.0], [1.0, 0.0]],
+        "lane_left": [[1.0, 1.0], [0.0, 0.0]],
+        "lane_right": [[0.0, 0.0], [0.0, 0.0]],
+        "lane_boundary_valid": [[1.0, 1.0], [0.0, 0.0]],
+    }
+    target = {k: torch.tensor(v, dtype=torch.float64).reshape(2, 1, 2) for k, v in target.items()}
+    out = lane_drivable_loss(logits, target, pos_weight=2.0, boundary_weight=0.5)
+
+    ln2 = math.log(2.0)
+    bce = (3.0 * ln2) / 3.0
+    # Sample 0: 1 - (2*0.5 + 1) / (1 + 1 + 1) = 1/3
+    # Sample 1: 1 - (2*0.5 + 1) / (0.5 + 1 + 1) = 1/5
+    dice = ((1.0 / 3.0) + (1.0 / 5.0)) / 2.0
+    # Left: 4*ln(2); right: 2*ln(2); two valid cells.
+    boundary = 0.5 * 0.5 * (4.0 * ln2 + 2.0 * ln2) / 2.0
+    expected = {
+        "drivable_bce": bce,
+        "drivable_dice": dice,
+        "boundary_bce": boundary,
+        "total": bce + dice + boundary,
+    }
+    failures = [
+        f"{k}={float(out[k])}, expected {v}"
+        for k, v in expected.items()
+        if not math.isclose(float(out[k]), v, rel_tol=1e-9, abs_tol=1e-9)
+    ]
+    assert not failures, "; ".join(failures)
+
+
+def test_build_net_detects_lane_drivable_from_weights() -> None:  # M51
+    if _need_torch() is None:
+        _skip("test_build_net_detects_lane_drivable_from_weights", "torch not installed")
+        return
+    from python.train.epoch_ckpt import build_net
+
+    calls = []
+    meta = {"cams": ["main"], "scale": 0.5}
+    with _no_weight_fetch(calls):
+        detected = build_net(dict(meta), {"lane_drivable_head.lat4.weight": [0.0]})
+        absent = build_net(dict(meta), {"stem.conv.0.weight": [0.0]})
+    assert bool(getattr(detected, "lane_drivable", False)) is True
+    assert hasattr(detected, "lane_drivable_head")
+    assert bool(getattr(absent, "lane_drivable", False)) is False
+    assert not hasattr(absent, "lane_drivable_head")
+    assert not calls
+
+
 ALL_TESTS = (
     test_head_architecture_and_budget,
     test_loss_learns_masks_and_kendall,
@@ -1532,6 +1666,12 @@ ALL_TESTS = (
     test_train_directory_enables_lane_drivable,
     test_chase_cam_unreadable_metadata_fails_closed,
     test_eval_cli_replaces_existing_output,
+    test_runtime_environment_flag_values,
+    test_runtime_confidence_threshold_inclusive,
+    test_decoder_probability_threshold_inclusive,
+    test_loss_rejects_nonfinite_logits,
+    test_loss_fixed_hand_computed_values,
+    test_build_net_detects_lane_drivable_from_weights,
 )
 
 

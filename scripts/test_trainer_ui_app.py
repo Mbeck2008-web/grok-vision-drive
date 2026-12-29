@@ -3698,7 +3698,10 @@ class TestAckHandshakeR43(unittest.TestCase):
         rfd, wfd = os.pipe()
         self.addCleanup(os.close, rfd)
         self.addCleanup(os.close, wfd)
-        os.write(wfd, b"x" * 5000)
+        # Windows anonymous pipes can have a 4096-byte buffer, so a 5000-byte write
+        # blocks until the reader starts. Write from a thread so the test cannot deadlock.
+        writer = threading.Thread(target=lambda: os.write(wfd, b"x" * 5000), daemon=True)
+        writer.start()
 
         class Proc:
             returncode = 0
@@ -3715,6 +3718,8 @@ class TestAckHandshakeR43(unittest.TestCase):
                              for t in threading.enumerate()))
         self.assertFalse(any(t.name == "gvd-validate-ack-writer" and t.is_alive()
                              for t in threading.enumerate()))
+        writer.join(2.0)
+        self.assertFalse(writer.is_alive())
 
     def _stuck_reader(self, block_in):
         import time

@@ -2,8 +2,10 @@
 """B24 / P18 PR1: ground-plane log-residual DepthHiresHead (python/train/depth_hires.py).
 
 Checks:
-  test_collapsed_range_clip015      depth p90-p10 over valid cells on a clip015 GT slice must be > 20 m
-                                    and within a ratio of the GT spread; abs-rel and RMSE vs GT bounded
+  test_collapsed_range_clip015      depth p90-p10 over valid cells on a clip015 GT slice:
+                                      real collapse bound: spread > 20 m
+                                      regression guard, fitted to b1badbfa: measured 1.863x / 0.519 / 24.34 m + 10% / 15% / 15%
+                                      (limits: spread <= 2.05x GT spread, abs-rel <= 0.60, RMSE <= 28 m)
   test_detach_stem_zero_grad        detach_stem=True (default): exactly zero grad into stem params;
                                     detach_stem=False: nonzero stem grad
   test_ground_prior_from_cameras    prior from clip015 cameras.json == P18 d_ground; nominal fallback
@@ -41,12 +43,12 @@ np = sys.modules["numpy"] if "numpy" not in _MISSING else None
 FIXTURE = ROOT / "tests" / "fixtures" / "belief_ground_prior" / "clip015_gt_slice.npz"
 CLIP015_CAMERAS = Path(os.environ.get("GVD_CLIP015_DIR", "/workspace/rv-preview-run/clips/clip015")) / "cameras.json"
 STEM_CHANNELS = (16, 24, 32, 48)  # P16 / P18 belief model at scale 0.25
+# Real collapse bound: depth spread > 20 m.
 RANGE_MIN_M = 20.0
 
+# 2.05x / 0.60 / 28 m: regression guard, fitted to b1badbfa: measured 1.863x / 0.519 / 24.34 m + 10% / 15% / 15%
 # The untrained head starts at the P18 prior, including its 80 m far band above the horizon.
-# Measured on this slice: spread / GT spread = 1.863, mean abs-rel = 0.519, mean RMSE = 24.34 m.
-# Upper spread bound adds about 10%; error bounds add about 15%. The old fresh head measured
-# abs-rel 0.88 and RMSE 32.3 m on the same slice, so it fails both error bounds.
+# These are not spec accuracy bounds; PR1 claims no accuracy gain.
 SPREAD_GT_MAX_RATIO = 2.05
 ABSREL_MAX = 0.60
 RMSE_MAX_M = 28.0
@@ -240,6 +242,20 @@ def test_ground_prior_from_cameras() -> None:
     p_h2 = dh.ground_plane_prior(cam_h2)
     assert float(np.abs(p_h2 - fb).max()) > 1.0, "cameras.json calibration ignored"
     assert abs(float(p_h2[47, 32]) - 3.1324 * 2.0 / 1.26) < 5e-3, float(p_h2[47, 32])
+    # A camera at or below the ground is unusable: fall back to the nominal prior.
+    # Check both heights before failing so each case is reported.
+    bad_heights = []
+    for height in (0.0, -1.0):
+        cam_bad = {"cameras": [dict(cam_h2["cameras"][0], pos_m=[0.0, 1.2, height])]}
+        p_bad = dh.ground_plane_prior(cam_bad)
+        ok = bool(np.array_equal(p_bad, fb))
+        below = p_bad[17:, :]
+        detail = (f"pos_m[2]={height}: nominal fallback={ok}, min={float(p_bad.min()):.3f} m, "
+                  f"bottom={float(p_bad[47, 32]):.3f} m, rows 17-47 at 1.5 m={int((below == 1.5).sum())}")
+        print(detail)
+        if not ok:
+            bad_heights.append(detail)
+    assert not bad_heights, "non-positive camera height must use the nominal prior: " + "; ".join(bad_heights)
     # Low mount h=0.4 m: the near rows hit the 1.5 m lower clip of the prior.
     cam_low = {"cameras": [dict(cam_h2["cameras"][0], pos_m=[0.0, 1.2, 0.4])]}
     p_low = dh.ground_plane_prior(cam_low)

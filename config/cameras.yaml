@@ -186,3 +186,30 @@ vehicle_overrides:
       pos_m: [-1.10, 0.00, 0.90]
     repeatR:
       pos_m: [1.10, 0.00, 0.90]
+
+# Named 8-camera capture presets (opt-in; default cameras: above stay unchanged).
+# Tier C: 10 Hz Hi-Res (960x720 main/narrow + right-sized surround; -8.8% GPU Mpx/s vs uniform 640@10Hz).
+# Tier D: 20 Hz Staggered (960x720 main/narrow + wide @ 20 Hz; surround @ 10 Hz with 50 ms phase stagger).
+capture_presets:
+  tier_c_10hz_hires:
+    description: "10 Hz Hi-Res asymmetric preset (960x720 priority + right-sized surround)"
+    cameras:
+      main:    { live_res: [960, 720], requested_update_time: 0.10, update_priority: 0.0,  far_m: 300, stagger_phase: 0, attach_delay_s: 0.0 }
+      narrow:  { live_res: [960, 720], requested_update_time: 0.10, update_priority: 0.0,  far_m: 800, stagger_phase: 0, attach_delay_s: 0.0 }
+      wide:    { live_res: [640, 360], requested_update_time: 0.10, update_priority: 0.25, far_m: 300, stagger_phase: 0, attach_delay_s: 0.0 }
+      pillarL: { live_res: [384, 288], requested_update_time: 0.10, update_priority: 0.5,  far_m: 100, stagger_phase: 0, attach_delay_s: 0.0 }
+      pillarR: { live_res: [384, 288], requested_update_time: 0.10, update_priority: 0.5,  far_m: 100, stagger_phase: 0, attach_delay_s: 0.0 }
+      repeatL: { live_res: [320, 240], requested_update_time: 0.10, update_priority: 0.75, far_m: 100, stagger_phase: 0, attach_delay_s: 0.0 }
+      repeatR: { live_res: [320, 240], requested_update_time: 0.10, update_priority: 0.75, far_m: 100, stagger_phase: 0, attach_delay_s: 0.0 }
+      rear:    { live_res: [448, 252], requested_update_time: 0.10, update_priority: 0.75, far_m: 100, stagger_phase: 0, attach_delay_s: 0.0 }
+  tier_d_20hz_stagger:
+    description: "20 Hz forward + 10 Hz phase-staggered surround asymmetric preset"
+    cameras:
+      main:    { live_res: [960, 720], requested_update_time: 0.05, update_priority: 0.0,  far_m: 300, stagger_phase: 0, attach_delay_s: 0.0 }
+      narrow:  { live_res: [960, 720], requested_update_time: 0.05, update_priority: 0.0,  far_m: 800, stagger_phase: 0, attach_delay_s: 0.0 }
+      wide:    { live_res: [640, 360], requested_update_time: 0.05, update_priority: 0.25, far_m: 300, stagger_phase: 0, attach_delay_s: 0.0 }
+      pillarL: { live_res: [384, 288], requested_update_time: 0.10, update_priority: 0.5,  far_m: 100, stagger_phase: 0, attach_delay_s: 0.0 }
+      repeatL: { live_res: [320, 240], requested_update_time: 0.10, update_priority: 0.75, far_m: 100, stagger_phase: 0, attach_delay_s: 0.0 }
+      pillarR: { live_res: [384, 288], requested_update_time: 0.10, update_priority: 0.5,  far_m: 100, stagger_phase: 1, attach_delay_s: 0.05 }
+      repeatR: { live_res: [320, 240], requested_update_time: 0.10, update_priority: 0.75, far_m: 100, stagger_phase: 1, attach_delay_s: 0.05 }
+      rear:    { live_res: [448, 252], requested_update_time: 0.10, update_priority: 0.75, far_m: 100, stagger_phase: 1, attach_delay_s: 0.05 }

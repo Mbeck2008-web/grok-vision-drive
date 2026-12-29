@@ -524,6 +524,123 @@ def test_adapter_most_severe_aeb_and_ttc() -> None:
     assert off_sp is sp and off_cp is cp and off_act is None
 
 
+def test_enabled_requires_literal_true() -> None:
+    """Only boolean True enables the shield; other truthy values warn once."""
+    import io
+    import json
+    import logging
+    from types import SimpleNamespace
+
+    from python.planning import shield_adapter
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    logger = logging.getLogger(shield_adapter.__name__)
+    old_propagate = logger.propagate
+    logger.addHandler(handler)
+    logger.propagate = False
+    shield_adapter._invalid_enabled_logged = False
+    try:
+        sp = SpeedPlan(target_v=18.0, ttc_lead=None, aeb="off")
+        cp = CipvResult(track=None, ttc_lead=None, aeb="off")
+        bad_values = ["true", "yes", 1, 1.0, [True], {"on": True}]
+        for bad in bad_values:
+            for _ in range(3):
+                loaded = load_shield_config({"p11_shield": {"enabled": bad}})
+                assert loaded.enabled is False, f"config enabled for {bad!r}"
+                direct = ShieldConfig(enabled=bad)
+                a, b, act = apply_shield_to_plan(sp, cp, config=direct, hough_lane_x_m=0.0)
+                assert a is sp and b is cp and act is None, f"adapter enabled for {bad!r}"
+                cli = shield_config_from_args(SimpleNamespace(enable_p11_shield=bad))
+                assert cli.enabled is False, f"CLI enabled for {bad!r}"
+                normalized = shield_config_from_args(SimpleNamespace(enable_p11_shield=False), direct)
+                assert normalized.enabled is False
+
+        with tempfile.TemporaryDirectory() as td:
+            for name, body, expected in [
+                ("a%d.yaml" % i, chr(10).join(["p11_shield:", "  enabled: " + t, ""]), e)
+                for i, (t, e) in enumerate((("true", True), ("false", False), ('"true"', False), ("1", False)))
+            ] + [("on.json", json.dumps({"p11_shield": {"enabled": True}}), True)]:
+                path = Path(td) / name
+                path.write_text(body, encoding="utf-8")
+                assert load_shield_config(path).enabled is expected, name
+
+        with_pyyaml = sys.modules.get("yaml")
+        try:
+            sys.modules["yaml"] = None
+            with tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "fallback.yaml"
+                for text, expected in (("true", True), ('"true"', False), ("1", False)):
+                    path.write_text(chr(10).join(["p11_shield:", "  enabled: " + text, ""]), encoding="utf-8")
+                    assert load_shield_config(path).enabled is expected
+        finally:
+            if with_pyyaml is None:
+                sys.modules.pop("yaml", None)
+            else:
+                sys.modules["yaml"] = with_pyyaml
+
+        lines = stream.getvalue().splitlines()
+        assert len(lines) == 1, lines
+        assert lines[0].isascii() and "p11" in lines[0].lower(), lines
+        lines[0].encode("cp1252")
+
+        on = load_shield_config({"p11_shield": {"enabled": True}})
+        assert on.enabled is True
+        out, _, act = apply_shield_to_plan(sp, cp, config=on, hough_lane_x_m=0.0)
+        assert act is not None and out.target_v is not None and out.target_v <= 18.0
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = old_propagate
+
+
+def test_missing_uncertainty_is_unknown() -> None:
+    """Omitted, None, NaN and infinite uncertainty inputs use the UNKNOWN mild cap."""
+    cfg = ShieldConfig(enabled=True)
+    fields = ("sigma_lane", "q_lane", "ood_score", "sigma_ttc", "q_ttc")
+    valid = dict(sigma_lane=0.0, q_lane=0.0, ood_score=0.0, sigma_ttc=0.0, q_ttc=0.0)
+    sp = SpeedPlan(target_v=18.0, ttc_lead=None, aeb="off")
+
+    def run(plan, inputs, hough=0.5):
+        out, _, act = apply_shield_to_plan(plan, None, config=cfg, ego_speed_mps=16.0,
+                                           hough_lane_x_m=hough, **inputs)
+        assert act is not None
+        return out, act
+
+    _, unknown = run(sp, valid, hough=0.0)
+    assert unknown.target_v == 18.0 * 0.85
+
+    def check(plan, inputs):
+        out, act = run(plan, inputs)
+        assert out.target_v is not None and math.isfinite(out.target_v), inputs
+        assert 0.0 <= out.target_v <= plan.target_v, (inputs, out)
+        assert act.lane_status == LANE_STATUS_UNKNOWN, (inputs, act)
+        expected = min(plan.target_v, max(4.0, plan.target_v * 0.85))
+        assert math.isclose(out.target_v, expected, rel_tol=1e-9), (inputs, out.target_v, expected)
+
+    for base in (18.0, 2.0, 0.0):
+        plan = SpeedPlan(target_v=base, ttc_lead=None, aeb="off")
+        check(plan, {})
+        for field in fields:
+            omitted = {k: v for k, v in valid.items() if k != field}
+            check(plan, omitted)
+            for bad in (None, float("nan"), float("inf"), float("-inf")):
+                check(plan, dict(valid, **{field: bad}))
+
+                direct = apply_conformal_shield(
+                    base_target_v=base, base_margin_m=0.4, base_aeb="off",
+                    ego_speed_mps=16.0, ttc_pred=None, hough_lane_x_m=0.5,
+                    **dict(valid, **{field: bad}),
+                )
+                assert direct == run(plan, dict(valid, **{field: bad}))[1]
+
+    # Missing OOD must not discard a stricter cap from a known uncertain lane.
+    out, _ = run(sp, dict(valid, sigma_lane=1.5, q_lane=1.0, ood_score=None))
+    assert out.target_v == 18.0 * 0.72
+
+    brake = SpeedPlan(target_v=18.0, ttc_lead=None, aeb="brake")
+    assert run(brake, {})[0].target_v == 0.0
+
+
 def test_ast_isolation() -> None:
     """New shield modules must not import or reference safety-path or rv_diffuse modules."""
     for rel in ("python/planning/conformal_shield.py", "python/planning/shield_adapter.py"):
@@ -553,6 +670,8 @@ def main() -> int:
         test_fuzz_invariants,
         test_adapter_enabled_behavior,
         test_adapter_most_severe_aeb_and_ttc,
+        test_enabled_requires_literal_true,
+        test_missing_uncertainty_is_unknown,
         test_ast_isolation,
     ]
     for fn in tests:

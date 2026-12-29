@@ -417,6 +417,9 @@ def apply_conformal_shield(
         aeb_out = "warn"
 
     margin_out = max(m0, margin_out)
+    # Report missing or invalid uncertainty as UNKNOWN, after keeping every stricter cap.
+    if fail_safe:
+        lane_status = LANE_STATUS_UNKNOWN
     cap_binding = v_base is not None and v_out is not None and v_out < v_base - 1e-6
 
     return ShieldAction(

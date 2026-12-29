@@ -69,9 +69,10 @@ def check(name: str, cond: bool, info: str = "") -> None:
     RES.append(bool(cond))
 
 
-# N12: the weights parent (#362) is found from the branch ref while it exists, else from the pinned sha recorded here (the object stays
-# reachable through this branch's own merge commit after the branch is deleted), else from origin/main once #362 is merged into it.
-WEIGHTS_PARENT_SHA = "afbccadc77f6c1b8e840407cb74d4549ec8409f4"
+# N12: the weights parent is the #429 squash commit on main, which first brought the weights modules to main (the pre-squash #362 commit
+# afbccad is not an ancestor of main). Found from the weights branch only if that branch's merge-base descends from this pin,
+# else from the pinned sha itself, else from origin/main.
+WEIGHTS_PARENT_SHA = "fe4759b4b69726dfedcf360d046590b6be24d8fb"
 
 
 def _git(*args) -> subprocess.CompletedProcess:
@@ -94,13 +95,16 @@ def weights_parent() -> tuple:
     """(sha, how) of the weights parent to diff H7 against, or (None, why) when it is genuinely unreachable."""
     mb = _git("merge-base", "HEAD", "origin/gvd/rv-diff-weights")
     if mb.returncode == 0 and mb.stdout.strip():
-        return mb.stdout.strip(), "merge-base with origin/gvd/rv-diff-weights"
+        base = mb.stdout.strip()
+        # The old weights branch shares only pre-squash history with main; ignore that ancestor and use the pinned fallbacks.
+        if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, base).returncode == 0:
+            return base, "merge-base with origin/gvd/rv-diff-weights"
     # Merge HEAD (parents = [p1, p2]): which side is the base? Only two cases are provable; anything else falls through to the pinned sha (which can only be older, so it errs toward a false FAIL).
     par = _git("rev-list", "--parents", "-n", "1", "HEAD").stdout.split()
     if len(par) == 3:
         if _is_ci_pr_merge(par):  # GitHub's pull_request merge commit: p1 = PR base tip (may be newer than the pinned sha), p2 = the PR head
             if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, par[1]).returncode == 0:
-                return par[1], f"first parent {par[1][:7]} of the CI pull_request merge commit (branch ref absent; GITHUB_SHA == HEAD, event head == 2nd parent)"
+                return par[1], f"first parent {par[1][:7]} of the CI pull_request merge commit (no usable weights branch merge-base; GITHUB_SHA == HEAD, event head == 2nd parent)"
         else:  # F1 / H16f: a local merge is not CI's. Its parents are the branch tip and main in EITHER order (git merge main on the branch, or the branch merged into main),
             # and after the merge is on origin/main BOTH parents are ancestors of origin/main, so "the parent on origin/main" cannot tell the sides apart.
             # The merge-base of the two parents is side-independent, but it is the point where the branch left the base ONLY if it is on main's history. F5: when the two parents share branch-owned history
@@ -109,14 +113,14 @@ def weights_parent() -> tuple:
             mbp = _git("merge-base", par[1], par[2]).stdout.strip()
             if (mbp and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, mbp).returncode == 0
                     and _git("merge-base", "--is-ancestor", mbp, "origin/main").returncode == 0):
-                return mbp, f"merge-base {mbp[:7]} of the two parents of the local merge HEAD (branch ref absent)"
+                return mbp, f"merge-base {mbp[:7]} of the two parents of the local merge HEAD (no usable weights branch merge-base)"
     if _git("cat-file", "-e", WEIGHTS_PARENT_SHA + "^{commit}").returncode == 0 and _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "HEAD").returncode == 0:
-        return WEIGHTS_PARENT_SHA, f"pinned sha {WEIGHTS_PARENT_SHA[:7]} (branch ref absent)"
+        return WEIGHTS_PARENT_SHA, f"pinned sha {WEIGHTS_PARENT_SHA[:7]} (no usable weights branch merge-base)"
     if _git("merge-base", "--is-ancestor", WEIGHTS_PARENT_SHA, "origin/main").returncode == 0:
         mb2 = _git("merge-base", "HEAD", "origin/main")
         if mb2.returncode == 0 and mb2.stdout.strip():
             return mb2.stdout.strip(), "merge-base with origin/main (pinned sha is in main)"
-    return None, "branch ref absent, pinned sha not reachable, not in origin/main"
+    return None, "no usable weights branch merge-base, pinned sha not reachable, not in origin/main"
 
 
 def require_live() -> bool:
@@ -1229,13 +1233,10 @@ def h14_weights_parent_resolution():
         rc, out = _run_self({}, d)
         check("H14d parent genuinely unreachable, REQUIRE_LIVE unset -> NOT CHECKED, exit 0", rc == 0 and "NOT CHECKED H7 weights-parent half" in out, f"rc={rc}")
     ref, how = weights_parent()
-    # consolidated branch: HEAD merges #368 (lora) too, so merge-base(HEAD, weights) is the older common #361 commit
-    # 1856e78. Lineage: the resolved ref is on HEAD's history (upper bound) and is 1856e78 or a descendant of it,
-    # or a descendant of the pinned weights sha afbccad (lower bound; nothing older than 1856e78 is accepted).
+    # Lineage: the resolved ref is on HEAD's history (upper bound) and is the #429 squash commit or a descendant of it (lower bound).
     anc = lambda a, b: subprocess.run(["git", "merge-base", "--is-ancestor", a, b], cwd=ROOT).returncode == 0
-    lineage_base = "1856e78d7e3f77484e26e6210e4853e12b78e954"
     check("H14e the weights parent resolves on this checkout and descends from the pinned sha",
-          ref is not None and anc(ref, "HEAD") and (anc(WEIGHTS_PARENT_SHA, ref) or anc(lineage_base, ref)),
+          ref is not None and anc(ref, "HEAD") and anc(WEIGHTS_PARENT_SHA, ref),
           f"{ref} via {how}")
 
 

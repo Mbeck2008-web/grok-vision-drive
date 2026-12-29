@@ -1328,34 +1328,45 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                     add("untracked " + kind + " module", n, ast.unparse(n))
                     break
 
-    # String annotations are code when typing.get_type_hints or inspect.get_annotations(eval_str=True)
-    # evaluates them, in the module's global namespace.
-    if depth < 8:
-        for n in nodes:
-            annotations = []
-            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                annotations = [a.annotation for a in n.args.posonlyargs + n.args.args + n.args.kwonlyargs
-                               + [x for x in (n.args.vararg, n.args.kwarg) if x is not None]]
-                annotations.append(n.returns)
-            elif isinstance(n, ast.AnnAssign):
-                annotations = [n.annotation]
-            for annotation in annotations:
-                if not (isinstance(annotation, ast.Constant) and isinstance(annotation.value, str)):
+    # String annotations can be evaluated later by typing.get_type_hints or inspect.get_annotations.
+    # Guarded files allow only plain dotted identifiers; other files retain the top-level string check.
+    for n in nodes:
+        annotations = []
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            annotations = [a.annotation for a in n.args.posonlyargs + n.args.args + n.args.kwonlyargs
+                           + [x for x in (n.args.vararg, n.args.kwarg) if x is not None]]
+            annotations.append(n.returns)
+        elif isinstance(n, ast.AnnAssign):
+            annotations = [n.annotation]
+        elif type(n).__name__ == "TypeAlias":
+            annotations = [n.value]
+        for tp in getattr(n, "type_params", []) or []:
+            annotations.extend([getattr(tp, "bound", None), getattr(tp, "default_value", None)])
+        annotations = [a for a in annotations if a is not None]
+        for annotation in annotations:
+            if guarded:
+                for part in ast.walk(annotation):
+                    if isinstance(part, ast.JoinedStr):
+                        add("non-simple string annotation", part, ast.unparse(part))
+                    elif isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        if not all(piece.isidentifier() for piece in part.value.split(".")):
+                            add("non-simple string annotation", part, part.value)
+                continue
+            if depth >= 8 or not (isinstance(annotation, ast.Constant) and isinstance(annotation.value, str)):
+                continue
+            try:
+                ast.parse(annotation.value, mode="eval")
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+            try:
+                inner = _h7_ast_findings(annotation.value.encode("utf-8"), guarded, depth + 1)
+            except (UnicodeError, RecursionError):
+                inner = []
+            for ik, iv, _ in inner:
+                # A bare loader reference in an annotation is a type hint, as for unquoted annotations.
+                if ik.startswith("indirect loader"):
                     continue
-                try:
-                    parsed = ast.parse(annotation.value, mode="eval")
-                except (SyntaxError, ValueError, RecursionError):
-                    continue
-                try:
-                    inner = _h7_ast_findings(annotation.value.encode("utf-8"), guarded, depth + 1)
-                except (UnicodeError, RecursionError):
-                    inner = [("unreadable annotation", "", 0)] if guarded else []
-                for ik, iv, _ in inner:
-                    # A bare loader reference in an annotation is a type hint, as for unquoted annotations.
-                    if ik.startswith("indirect loader"):
-                        continue
-                    findings.append(("annotation " + ik, iv, getattr(annotation, "lineno", 0)))
-                del parsed
+                findings.append(("annotation " + ik, iv, getattr(annotation, "lineno", 0)))
     return findings
 
 
@@ -4645,7 +4656,8 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ("nested inner annotation shadowed in inner body", {"python/run_vision.py": "def o():\n    def i(x: " + e + "):\n        eval = len\n    i()\no()\n"}, "blocked"),
         ("nested inner default shadowed in inner body", {"python/run_vision.py": "def o():\n    def i(x=" + e + "):\n        eval = len\n    i()\no()\n"}, "blocked"),
         ("nested inner decorator shadowed in inner body", {"python/run_vision.py": "def o():\n    @" + e + "\n    def i():\n        eval = len\no()\n"}, "blocked"),
-        ("nested inner annotation with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i(x: " + e + "):\n        pass\no()\n"}, "allowed"),
+        ("nested inner annotation with outer shadow", {"python/run_vision.py": "def o():\n    s = " + load + "\n    eval = len\n    def i(x: eval(s)):\n        pass\no()\n"}, "allowed"),
+        ("R4.4 nested inner annotation string with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i(x: " + e + "):\n        pass\no()\n"}, "blocked"),
         ("nested inner default with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i(x=" + e + "):\n        pass\no()\n"}, "allowed"),
         ("nested inner body with outer shadow", {"python/run_vision.py": "def o():\n    eval = len\n    def i():\n        " + e + "\n    i()\no()\n"}, "allowed"),
         ("nested inner body shadowed in inner body", {"python/run_vision.py": "def o():\n    def i():\n        eval = len\n        " + e + "\n    i()\no()\n"}, "allowed"),
@@ -4668,7 +4680,8 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ("quoted string annotation get_type_hints", {"python/run_vision.py": "import typing\ndef f(x: " + ann + "):\n    pass\ntyping.get_type_hints(f)\n"}, "blocked"),
         ("string return annotation", {"python/run_vision.py": "def f() -> " + ann + ":\n    pass\n"}, "blocked"),
         ("string class annotation", {"python/run_vision.py": "class C:\n    x: " + ann + "\n"}, "blocked"),
-        ("benign string annotation", {"python/run_vision.py": "from __future__ import annotations\ndef f(x: 'list[int]', y: 'C.D') -> 'None':\n    pass\n"}, "allowed"),
+        ("benign string annotation", {"python/run_vision.py": "from __future__ import annotations\ndef f(x: 'list', y: 'C.D') -> 'None':\n    pass\n"}, "allowed"),
+        ('R4.4 guarded quoted container annotation', {'python/run_vision.py': "from __future__ import annotations\ndef f(x: 'list[int]'):\n    pass\n"}, 'blocked'),
         # Helper module names built from constants.
         ("helper percent", {"python/run_vision.py": "import importlib\nimportlib.import_module('%s' % 'scripts.h')\n", "scripts/h.py": helper}, "blocked"),
         ("helper join", {"python/run_vision.py": "import importlib\nimportlib.import_module('.'.join(['scripts','h']))\n", "scripts/h.py": helper}, "blocked"),
@@ -4712,6 +4725,14 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.3 Breaker module_while_false', {'python/run_vision.py': 'while False:\n    eval = len\neval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\n'}, 'blocked'),
         ('R4.3 Breaker M6_helper_format_keyword', {'python/run_vision.py': "import importlib\nimportlib.import_module('{n}'.format(n='scripts.h'))\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'blocked'),
         ('R4.3 Breaker M7_helper_lower', {'python/run_vision.py': "import importlib\nimportlib.import_module('scripts.h'.lower())\n", 'scripts/h.py': "__import__(__import__('codecs').decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"}, 'blocked'),
+        # R4.4: nested annotation strings and tests pinning shadowing verdicts.
+        ('R4.4 M5 nested quoted annotation', {'python/run_vision.py': 'import typing\ndef f(x: list[\'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\']):\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.4 M5 without hint lookup', {'python/run_vision.py': 'def f(x: list[\'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\']):\n    pass\n'}, 'blocked'),
+        ('R4.4 nested quoted annotation union get_type_hints', {'python/run_vision.py': 'import typing\ndef f() -> int | dict[str, \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\']:\n    pass\ntyping.get_type_hints(f)\n'}, 'blocked'),
+        ('R4.4 future variable annotation get_type_hints', {'python/run_vision.py': 'from __future__ import annotations\nimport typing\nclass C:\n    x: tuple[int, \'eval("__import__(\\\'gvd.\\\' + \\\'rv_\\\' + \\\'diffuse.hook\\\')")\']\ntyping.get_type_hints(C)\n'}, 'blocked'),
+        ('R4.4 N01 conditional function bind', {'python/run_vision.py': 'def f(x):\n    if x:\n        eval = len\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nf(False)\n'}, 'blocked'),
+        ('R4.4 N04 annotation-only function bind', {'python/run_vision.py': 'def f():\n    eval: int\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nf()\n'}, 'blocked'),
+        ('R4.4 N05 deleted function binding', {'python/run_vision.py': 'def f():\n    eval = len\n    del eval\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nf()\n'}, 'blocked'),
     ]
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:

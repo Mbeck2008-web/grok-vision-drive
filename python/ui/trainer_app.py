@@ -550,10 +550,11 @@ def _module_origin(module: str, cwd: str, env: Mapping[str, str]) -> str | None:
     import importlib.machinery
     search: list[str] = []
     pypath = env.get("PYTHONPATH")
-    if pypath and not env.get("PYTHONSAFEPATH"):
-        search.extend(p for p in pypath.split(os.pathsep))
+    # python -m puts the working directory first, then the PYTHONPATH entries.
     if not env.get("PYTHONSAFEPATH"):
         search.append(cwd)
+    if pypath and not env.get("PYTHONSAFEPATH"):
+        search.extend(p for p in pypath.split(os.pathsep))
     parts = module.split(".")
     origin = None
     for i in range(len(parts)):

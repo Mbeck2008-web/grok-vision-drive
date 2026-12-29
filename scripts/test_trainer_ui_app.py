@@ -75,6 +75,21 @@ class Recorder:
         return FakeProc()
 
 
+def _mark_package(base: Path, rel: str) -> None:
+    """Make a fixture backend a regular package, like the repository's python package."""
+    parts = rel.split("/")
+    if len(parts) < 2 or parts[0] != "python":
+        return
+    for depth in range(1, len(parts)):
+        pkg = base.joinpath(*parts[:depth])
+        pkg.mkdir(parents=True, exist_ok=True)
+        init = pkg / "__init__.py"
+        if depth == len(parts) - 1 and parts[-1] == "__init__.py":
+            continue
+        if not init.exists() and not init.is_symlink():
+            init.write_text("", encoding="ascii")
+
+
 class Base(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="gvd_trainer_ui_"))
@@ -1145,6 +1160,7 @@ class TestBackendAvailability(ServerBase):
     def put(self, rel: str, text: str = "") -> Path:
         p = self.backend / rel
         p.parent.mkdir(parents=True, exist_ok=True)
+        _mark_package(self.backend, rel)
         if rel == "python/train/lora_finetune.py" and text == "":
             text = LORA_FIXTURE
         elif rel == "python/train/lora_finetune.py" and "GVD_VALIDATE_OK" not in text:
@@ -1757,6 +1773,7 @@ class TestBackendRootAndCliDefaults(ServerBase):
         self.app.backend_checker = ta.default_backend_checker
         backend = self.tmp / "attach-backend"
         (backend / "python").mkdir(parents=True)
+        (backend / "python" / "__init__.py").write_text("", encoding="ascii")
         flags = TestBackendAvailability.RL_FLAGS
         ready_source = CONTRACT_PREFIX + "import argparse\nap = argparse.ArgumentParser()\n"
         ready_source += "".join(
@@ -2254,6 +2271,7 @@ class TestContractR4(ServerBase):
     def put(self, rel: str, text: str) -> Path:
         p = self.backend / rel
         p.parent.mkdir(parents=True, exist_ok=True)
+        _mark_package(self.backend, rel)
         p.write_text(text, encoding="utf-8")
         return p
 
@@ -2544,6 +2562,7 @@ class TestContractR4(ServerBase):
     def test_explicit_cwd_and_env_are_used(self):
         other = self.tmp / "explicit"
         (other / "python").mkdir(parents=True)
+        (other / "python" / "__init__.py").write_text("", encoding="ascii")
         (other / "python" / "run_vision.py").write_text(POSITIVE_CONTRACT, encoding="utf-8")
         self.put("python/run_vision.py", "import sys\nsys.exit(4)\n")
         argv = [sys.executable, "-m", "python.run_vision", "--map", "x"]
@@ -3146,6 +3165,7 @@ class TestRealWindowsValidationHandle(ServerBase):
         import time
         backend = self.tmp / "real-windows-backend"
         (backend / "python").mkdir(parents=True)
+        (backend / "python" / "__init__.py").write_text("", encoding="ascii")
         script = backend / "python" / "run_vision.py"
         marker = self.tmp / "late-writer-done"
         self.addCleanup(os.chdir, os.getcwd())
@@ -3947,6 +3967,71 @@ class _BoundedResult(unittest.TextTestResult):
         os._exit(1)
 
 
+class TestModuleResolutionPythonPath(unittest.TestCase):
+    """python -m searches the child's working directory before PYTHONPATH."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="gvd_resolve_"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cwd = self.tmp / "cwd"
+        self.cwd.mkdir()
+
+    def _package(self, root, source, init=True):
+        pkg = root / "python"
+        pkg.mkdir(parents=True, exist_ok=True)
+        if init:
+            (pkg / "__init__.py").write_text("", encoding="ascii")
+        script = pkg / "run_vision.py"
+        script.write_text(source, encoding="ascii")
+        return script
+
+    def _validate(self, script, env):
+        return ta.validate_backend_argv(script, [sys.executable, "-m", "python.run_vision"],
+                                        python=sys.executable, env=env, cwd=str(self.cwd), timeout=10)
+
+    def test_working_directory_package_precedes_pythonpath(self):
+        script = self._package(self.cwd, POSITIVE_CONTRACT)
+        other = self.tmp / "other"
+        self._package(other, "raise SystemExit(9)" + chr(10))
+        for path in (other, ROOT):
+            with self.subTest(path=path.name):
+                env = dict(os.environ, PYTHONPATH=str(path) + os.pathsep)
+                origin = ta._module_origin("python.run_vision", str(self.cwd), env)
+                self.assertEqual(os.path.realpath(origin), os.path.realpath(script))
+                self.assertEqual(self._validate(script, env), (True, None))
+
+    def test_different_resolved_script_still_fails_closed(self):
+        other = self.tmp / "other"
+        marker = self.tmp / "other-ran"
+        other_script = self._package(other, "open(" + repr(str(marker)) + ", 'w').close()" + chr(10))
+        env = dict(os.environ, PYTHONPATH=str(other))
+
+        # The working directory launches its own module, not the PYTHONPATH script named here.
+        local = self._package(self.cwd, POSITIVE_CONTRACT)
+        ok, reason = self._validate(other_script, env)
+        self.assertIs(ok, False, reason)
+        self.assertIn("different script", reason)
+
+        # No local package: PYTHONPATH resolves to a different script.
+        shutil.rmtree(self.cwd / "python")
+        ok, reason = self._validate(local, env)
+        self.assertIs(ok, False)
+
+        # A namespace directory in the working directory loses to a regular package on PYTHONPATH.
+        local = self._package(self.cwd, POSITIVE_CONTRACT, init=False)
+        ok, reason = self._validate(local, env)
+        self.assertIs(ok, False, reason)
+        self.assertIn("different script", reason)
+
+        # The expected script exists only in the backend; another working directory holds a different one.
+        ok, reason = ta.validate_backend_argv(
+            other_script, [sys.executable, "-m", "python.run_vision"],
+            python=sys.executable, env=dict(env, PYTHONPATH=""), cwd=str(self.cwd), timeout=10)
+        self.assertIs(ok, False, reason)
+        self.assertIn("different script", reason)
+        self.assertFalse(marker.exists())
+
+
 class TestPerTestBoundR44(unittest.TestCase):
     def test_hanging_dummy_is_reported_as_fail(self):
         if os.environ.get("GVD_TEST_HANG_DUMMY") == "1":
@@ -3976,6 +4061,7 @@ def main() -> int:
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestRealWindowsValidationHandle))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestAckHandshakeR43))
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestPerTestBoundR44))
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(TestModuleResolutionPythonPath))
         res = unittest.TextTestRunner(verbosity=2, resultclass=_BoundedResult).run(suite)
         if os.name != "nt" or res.skipped or res.testsRun < 5:
             print("Trainer UI Windows contract tests must run without skipping")

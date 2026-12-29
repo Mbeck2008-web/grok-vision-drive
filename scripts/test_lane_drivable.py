@@ -23,6 +23,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 ROOT = Path(__file__).resolve().parents[1]
@@ -325,7 +326,7 @@ def test_checkpoint_compatibility() -> None:
     except KeyError:
         pass
 
-    # 3. Warm-start helper copies stem + existing weights cleanly and reports skipped head keys
+    # 3. Warm-start helper copies stem + existing heads cleanly and reports skipped head keys
     report = load_stem_warm_start(new_net, old_weights)
     assert report["loaded"] == len(old_weights)
     assert len(report["missing_optional"]) > 0
@@ -492,6 +493,442 @@ def test_non_scratch_backbone_refused() -> None:
         pass
 
 
+def _runtime_probe(prob: Any, *, min_conf: float = 0.50):
+    from python.perception.lane_drivable_runtime import LANE_DRIVABLE_ENV, LaneDrivableRuntime
+    from python.perception.lanes import LaneResult
+
+    sentinel = LaneResult(conf=0.77, lanes_bev=[[{"x": -1.8, "y": 5.0}, {"x": -1.8, "y": 15.0}]], curvature=0.01)
+    rt = LaneDrivableRuntime(
+        env={LANE_DRIVABLE_ENV: "1"},
+        predictor=lambda _bgr: {"drivable_prob": prob},
+        hough=lambda _bgr: sentinel,
+        min_conf=min_conf,
+    )
+    res, telem = rt.select(None)
+    return res, telem, sentinel
+
+
+def _assert_hough_fallback(prob: Any, label: str, *, min_conf: float = 0.50) -> None:
+    res, telem, sentinel = _runtime_probe(prob, min_conf=min_conf)
+    assert res is sentinel and telem["source"] == "hough" and telem["fallback"] is True, (
+        f"{label}: expected Hough fallback, got telemetry={telem}, conf={getattr(res, 'conf', None)}"
+    )
+
+
+def _road_prob(value: float = 0.9):
+    import numpy as np
+
+    road = np.zeros((48, 64), dtype=np.float32)
+    road[22:46, 20:44] = value
+    return road
+
+
+def test_runtime_empty_nan_zero_conf_fallback() -> None:
+    np = _need_numpy()
+    if np is None or _need_cv2() is None:
+        _skip("test_runtime_empty_nan_zero_conf_fallback", "numpy/cv2 not installed")
+        return
+    from unittest.mock import patch
+
+    from python.perception import lane_drivable_runtime as runtime
+    from python.perception.lanes import LaneResult
+    from python.train.lane_drivable import decode_lane_drivable_to_result
+
+    road = _road_prob()
+    partial_nan = road.copy()
+    partial_nan[30, 32] = np.nan
+    cases = {
+        "empty all-zero map": np.zeros((48, 64), dtype=np.float32),
+        "empty zero-size map": np.zeros((0, 0), dtype=np.float32),
+        "partial NaN map": partial_nan,
+        "all-NaN map": np.full((48, 64), np.nan, dtype=np.float32),
+    }
+    for label, prob in cases.items():
+        decoded = decode_lane_drivable_to_result(prob)
+        assert decoded.conf == 0.0, label
+        _assert_hough_fallback(prob, label)
+
+    # Pin each rejection term independently of the decoder's own empty output.
+    good = decode_lane_drivable_to_result(road)
+    zero_conf = LaneResult(conf=0.0, lanes_bev=good.lanes_bev, curvature=0.0)
+    no_lanes = LaneResult(conf=0.9, lanes_bev=[], curvature=0.0)
+    for label, decoded in (("conf 0.0", zero_conf), ("no lanes", no_lanes)):
+        with patch.object(runtime, "decode_lane_drivable_to_result", return_value=decoded):
+            _assert_hough_fallback(road, label)
+
+
+def test_runtime_low_confidence_fallback() -> None:
+    if _need_numpy() is None or _need_cv2() is None:
+        _skip("test_runtime_low_confidence_fallback", "numpy/cv2 not installed")
+        return
+    road = _road_prob(0.9)
+    res, telem, _ = _runtime_probe(road, min_conf=0.85)
+    assert telem["source"] == "lane_drivable_head" and telem["fallback"] is False
+    assert abs(res.conf - 0.9) < 1e-5 and len(res.lanes_bev) == 2
+    _assert_hough_fallback(road, "conf 0.9 below min_conf 0.95", min_conf=0.95)
+
+
+def test_warm_start_missing_required_key() -> None:
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_warm_start_missing_required_key", "torch not installed")
+        return
+    from python.train.lane_drivable import load_stem_warm_start
+    from python.train.scene_net import SceneNet
+
+    old = SceneNet(cams=("main",), scale=0.5).state_dict()
+    new = SceneNet(cams=("main",), scale=0.5, lane_drivable=True)
+    for key in ("gru.weight_ih_l0", "stem.conv.0.weight"):
+        weights = dict(old)
+        del weights[key]
+        try:
+            load_stem_warm_start(new, weights)
+        except KeyError as exc:
+            assert key in str(exc), str(exc)
+        else:
+            raise AssertionError(f"warm start accepted checkpoint missing required key {key}")
+
+
+def test_warm_start_copies_stem_and_existing_heads() -> None:
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_warm_start_copies_stem_and_existing_heads", "torch not installed")
+        return
+    from python.train.lane_drivable import load_stem_warm_start
+    from python.train.scene_net import SceneNet
+
+    torch.manual_seed(21)
+    old_net = SceneNet(cams=("main",), scale=0.5)
+    torch.manual_seed(22)
+    new_net = SceneNet(cams=("main",), scale=0.5, lane_drivable=True)
+    old = {k: v.detach().clone() for k, v in old_net.state_dict().items()}
+    stem = [k for k in old if k.startswith("stem.")]
+    existing = [k for k in old if not k.startswith("stem.")]
+    assert len(stem) == 18, f"expected 18 stem keys, got {len(stem)}"
+    assert len(existing) == 30, f"expected 30 existing non-stem keys, got {len(existing)}"
+    before = {k: v.detach().clone() for k, v in new_net.state_dict().items()}
+    report = load_stem_warm_start(new_net, old)
+    assert report["loaded"] == 48
+    after = new_net.state_dict()
+    for k in stem + existing:
+        assert torch.equal(after[k], old[k]), f"warm start did not copy {k}"
+    for k in report["missing_optional"]:
+        assert torch.equal(after[k], before[k]), f"warm start changed new head key {k}"
+
+
+def test_format_report_json_rejects_nonfinite() -> None:
+    from python.debug.eval_lane_drivable import format_report_json
+
+    for value in (float("nan"), float("inf"), float("-inf")):
+        for report in ({"x": value}, {"nested": [value]}):
+            try:
+                raw = format_report_json(report)
+            except ValueError:
+                continue
+            raise AssertionError(f"format_report_json emitted non-finite value: {raw}")
+    assert json.loads(format_report_json({"x": None, "y": 1.0})) == {"x": None, "y": 1.0}
+
+
+def _make_clip_dirs(root: Path) -> Path:
+    frames = root / "raw" / "main" / "000"
+    frames.mkdir(parents=True, exist_ok=True)
+    cv2 = _need_cv2()
+    np = _need_numpy()
+    if cv2 is not None and np is not None:
+        assert cv2.imwrite(str(frames / "000000.png"), np.full((48, 64, 3), 90, dtype=np.uint8))
+    return frames
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _assert_chase_rejected(paths: list[Path]) -> None:
+    from python.train.lane_drivable import check_chase_cam_clip
+
+    failures = []
+    for path in paths:
+        res = check_chase_cam_clip(path)
+        if not (res["rejected"] is True and res["meta_reject"] is True and res["visual_reject"] is False):
+            failures.append((str(path), res))
+    assert not failures, f"chase-cam clips not rejected by identity/metadata: {failures}"
+
+
+def test_chase_cam_identity_subdirectories() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        for name in ("clip_000", "clip_000_cut_in_west_coast_usa", "CLIP_000_main_only"):
+            root = Path(td) / name
+            frames = _make_clip_dirs(root)
+            _assert_chase_rejected([root, root / "raw", root / "raw" / "main", frames])
+
+        alias = Path(td) / "alias"
+        try:
+            alias.symlink_to(Path(td) / "clip_000_cut_in_west_coast_usa", target_is_directory=True)
+        except OSError:
+            pass  # Creating symlinks may require privileges on Windows.
+        else:
+            _assert_chase_rejected([alias, alias / "raw" / "main"])
+
+
+def test_chase_cam_collector_metadata() -> None:
+    from python.train.lane_drivable import check_chase_cam_clip
+
+    metadata = [
+        ("collect.json", {"argv": ["--out", "clips/clip_000_cut_in_west_coast_usa", "--chase-cam"]}),
+        ("clip_tags.json", {"argv": ["--out", "clips\\clip_000_cut_in_west_coast_usa", "--chase-cam"]}),
+        ("collect.json", {"argv": ["--out=clips/clip_000_cut_in_west_coast_usa"]}),
+        ("meta.json", {"clip_id": "clip_000"}),
+        ("metadata.json", {"camera_view": "chase"}),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        for i, (filename, data) in enumerate(metadata):
+            root = Path(td) / f"renamed_{i}"
+            frames = _make_clip_dirs(root)
+            _write_json(root / filename, data)
+            _assert_chase_rejected([root, root / "raw", root / "raw" / "main", frames])
+
+        # Dashboard recordings may also record a separate chase camera; that flag alone is allowed.
+        dash = Path(td) / "clip015"
+        frames = _make_clip_dirs(dash)
+        _write_json(dash / "clip_tags.json", {"index": 15, "argv": ["--out", "clips/clip015", "--chase-cam"]})
+        _write_json(dash / "cameras.json", {"cameras": [{"id": "main"}, {"id": "chase"}]})
+        renamed_dash = Path(td) / "clip_0001_other"
+        _make_clip_dirs(renamed_dash)
+        for path in (dash, dash / "raw", dash / "raw" / "main", frames, renamed_dash):
+            res = check_chase_cam_clip(path)
+            assert res["rejected"] is False and res["meta_reject"] is False, f"dashcam rejected: {path}: {res}"
+
+
+def test_chase_cam_marker_case_and_file_types() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        paths = []
+        for i, (raw_name, marker, kind) in enumerate((
+            ("raw", "Chase", "dir"),
+            ("RAW", "CHASE_DEPTH", "dir"),
+            ("raw", "chase", "file"),
+            ("raw", "Chase_Sem", "file"),
+            ("raw", "CHASE", "symlink"),
+            ("raw", "chase_depth", "dangling"),
+        )):
+            root = base / f"renamed_{i}"
+            _make_clip_dirs(root) if raw_name == "raw" else (root / raw_name).mkdir(parents=True)
+            entry = root / raw_name / marker
+            if kind == "dir":
+                entry.mkdir()
+            elif kind == "file":
+                entry.write_text("", encoding="utf-8")
+            else:
+                target = base / f"target_{i}"
+                if kind == "symlink":
+                    target.mkdir()
+                try:
+                    entry.symlink_to(target, target_is_directory=True)
+                except OSError:
+                    continue
+            paths.extend([root, root / raw_name])
+        _assert_chase_rejected(paths)
+
+
+def test_runtime_invalid_probability_fallback() -> None:
+    np = _need_numpy()
+    if np is None or _need_cv2() is None:
+        _skip("test_runtime_invalid_probability_fallback", "numpy/cv2 not installed")
+        return
+    road = _road_prob(0.9)
+    negative = road.copy()
+    negative[0, 0] = -0.01
+    above = road.copy()
+    above[0, 0] = 1.01
+    above64 = road.astype(np.float64)
+    above64[0, 0] = 1.0 + 1e-9
+    binary = (road > 0).astype(np.int64)
+    cases = {
+        "bool": road > 0,
+        "uint8 0/255": ((road > 0).astype(np.uint8) * np.uint8(255)),
+        "uint8 0/1": (road > 0).astype(np.uint8),
+        "int64": binary,
+        "complex": road.astype(np.complex64),
+        "above 1": above,
+        "all above 1": np.full((48, 64), 5.0, dtype=np.float32),
+        "slightly above 1": above64,
+        "negative corner": negative,
+        "integer list": binary.tolist(),
+        "bool list": (road > 0).tolist(),
+    }
+    failures = []
+    for label, prob in cases.items():
+        try:
+            _assert_hough_fallback(prob, label)
+        except AssertionError as exc:
+            failures.append(str(exc))
+    assert not failures, "; ".join(failures)
+
+    for dtype in (np.float16, np.float32, np.float64):
+        prob = _road_prob(1.0).astype(dtype)
+        _, telem, _ = _runtime_probe(prob)
+        assert telem["source"] == "lane_drivable_head", f"valid {dtype} probabilities rejected: {telem}"
+    _, telem, _ = _runtime_probe(road.tolist())
+    assert telem["source"] == "lane_drivable_head"
+
+    # Flag OFF remains byte-identical even when the predictor would return an invalid map.
+    import pickle
+
+    from python.perception.lane_drivable_runtime import LaneDrivableRuntime
+    from python.perception.lanes import estimate_lanes
+
+    frame = np.full((192, 256, 3), 60, dtype=np.uint8)
+    off = LaneDrivableRuntime(env={}, predictor=lambda _f: {"drivable_prob": above})
+    got, telem = off.select(frame)
+    assert pickle.dumps(got) == pickle.dumps(estimate_lanes(frame))
+    assert telem["reason"] == "flag_off"
+
+
+def test_loss_rejects_invalid_targets_and_weights() -> None:
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_loss_rejects_invalid_targets_and_weights", "torch not installed")
+        return
+    from python.train.lane_drivable import lane_drivable_loss
+
+    logits = torch.zeros((1, 3, 4, 4))
+
+    def target():
+        return {
+            "lane_drivable": torch.zeros((1, 4, 4)),
+            "lane_drivable_valid": torch.ones((1, 4, 4)),
+            "lane_left": torch.zeros((1, 4, 4)),
+            "lane_right": torch.zeros((1, 4, 4)),
+            "lane_boundary_valid": torch.ones((1, 4, 4)),
+        }
+
+    cases = []
+    for key in ("lane_drivable", "lane_left", "lane_right"):
+        for value in (float("inf"), float("-inf"), float("nan")):
+            t = target()
+            t[key][0, 1, 1] = value
+            cases.append((f"{key}={value}", t, {}))
+    for key in ("boundary_weight", "pos_weight"):
+        for value in (-1.0, float("nan"), float("inf"), float("-inf")):
+            cases.append((f"{key}={value}", target(), {key: value}))
+    empty = target()
+    for k in empty:
+        empty[k].zero_()
+    cases.append(("empty target with negative pos_weight", empty, {"pos_weight": -1.0}))
+
+    failures = []
+    for label, t, kwargs in cases:
+        try:
+            out = lane_drivable_loss(logits, t, **kwargs)
+        except ValueError:
+            continue
+        failures.append(f"{label}: expected ValueError, got total={float(out['total'].detach())}")
+    assert not failures, "; ".join(failures)
+
+    # Zero weights are valid; ignored boundary cells are not supervised.
+    assert bool(torch.isfinite(lane_drivable_loss(logits, target(), pos_weight=0.0, boundary_weight=0.0)["total"]))
+    masked = target()
+    masked["lane_boundary_valid"][0, 1, 1] = 0.0
+    lane_drivable_loss(logits, masked)
+
+
+def _load_eval_cli():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("gvd_eval_lane_drivable_cli", ROOT / "scripts" / "eval_lane_drivable.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_eval_cli(args: list[str]):
+    import subprocess
+
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "eval_lane_drivable.py"), *args],
+        capture_output=True,
+        text=True,
+        encoding=sys.stdout.encoding or "utf-8",
+        errors="replace",
+        env=env,
+        timeout=60,
+    )
+
+
+def test_eval_cli_exit_codes() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        chase = Path(td) / "clip_000"
+        dash = Path(td) / "clip015"
+        _make_clip_dirs(chase)
+        (chase / "raw" / "chase").mkdir()
+        _make_clip_dirs(dash)
+
+        ok = _run_eval_cli(["--clip-dir", str(dash)])
+        assert ok.returncode == 0, f"accepted dashcam exit {ok.returncode}: {ok.stderr}"
+        assert json.loads(ok.stdout)["accepted_clips"] == ["clip015"]
+
+        failures = []
+        for label, args in (
+            ("all rejected", ["--clip-dir", str(chase)]),
+            ("mixed", ["--clip-dir", str(chase), "--clip-dir", str(dash)]),
+        ):
+            report_path = Path(td) / "reports" / "report.json"
+            result = _run_eval_cli([*args, "--out-json", str(report_path)])
+            if result.returncode != 2:
+                failures.append(f"{label}: exit {result.returncode}, expected 2")
+            assert report_path.is_file(), result.stderr
+            assert json.loads(report_path.read_text(encoding="utf-8"))["rejected_clips"] == ["clip_000"]
+        for label, args in (("no args", []), ("no clip dir", ["--prob-thresh", "0.5"])):
+            result = _run_eval_cli(args)
+            if result.returncode != 2:
+                failures.append(f"{label}: exit {result.returncode}, expected 2")
+        help_result = _run_eval_cli(["--help"])
+        assert help_result.returncode == 0
+        help_text = " ".join(help_result.stdout.split()).lower()
+        if "exit" not in help_text or "rejected" not in help_text:
+            failures.append("CLI help does not document rejected-clip exit code")
+        assert not failures, "; ".join(failures)
+
+
+def test_eval_cli_atomic_output() -> None:
+    import contextlib
+    import io
+    from unittest.mock import patch
+
+    cli = _load_eval_cli()
+    with tempfile.TemporaryDirectory() as td:
+        dash = Path(td) / "clip015"
+        _make_clip_dirs(dash)
+        output = Path(td) / "reports" / "report.json"
+        args = ["--clip-dir", str(dash), "--out-json", str(output)]
+        replacements = []
+        real_replace = os.replace
+
+        def tracked_replace(src, dst):
+            src_p, dst_p = Path(src), Path(dst)
+            assert src_p.parent == dst_p.parent and src_p != dst_p
+            json.loads(src_p.read_text(encoding="utf-8"))
+            replacements.append((src_p, dst_p))
+            real_replace(src, dst)
+
+        with patch.object(os, "replace", side_effect=tracked_replace), contextlib.redirect_stdout(io.StringIO()):
+            assert cli.main(args) == 0
+        assert len(replacements) == 1 and replacements[0][1] == output, "report was not written with os.replace"
+        previous = output.read_bytes()
+
+        with patch.object(os, "replace", side_effect=OSError("replace failed")), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                cli.main(args)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("expected replacement failure")
+        assert output.read_bytes() == previous
+        assert sorted(p.name for p in output.parent.iterdir()) == ["report.json"], "temporary report left behind"
+
+
 ALL_TESTS = (
     test_head_architecture_and_budget,
     test_loss_learns_masks_and_kendall,
@@ -503,6 +940,18 @@ ALL_TESTS = (
     test_eval_harness_strict_json,
     test_chase_cam_filter,
     test_non_scratch_backbone_refused,
+    test_runtime_empty_nan_zero_conf_fallback,
+    test_runtime_low_confidence_fallback,
+    test_warm_start_missing_required_key,
+    test_warm_start_copies_stem_and_existing_heads,
+    test_format_report_json_rejects_nonfinite,
+    test_chase_cam_identity_subdirectories,
+    test_chase_cam_collector_metadata,
+    test_chase_cam_marker_case_and_file_types,
+    test_runtime_invalid_probability_fallback,
+    test_loss_rejects_invalid_targets_and_weights,
+    test_eval_cli_exit_codes,
+    test_eval_cli_atomic_output,
 )
 
 

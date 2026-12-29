@@ -13,7 +13,9 @@ Opt-in only (default OFF). Not exported to default ONNX outputs in PR1.
 """
 from __future__ import annotations
 
+import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -146,6 +148,11 @@ def lane_drivable_loss(
     import torch
     import torch.nn.functional as functional
 
+    for name, value in (("pos_weight", pos_weight), ("boundary_weight", boundary_weight)):
+        weight = float(value)
+        if not math.isfinite(weight) or weight < 0.0:
+            raise ValueError(f"lane_drivable {name} must be finite and >= 0, got {value}")
+
     pred = _as_nchw(logits)
     if pred.shape[1] < 1:
         raise ValueError(f"lane_drivable logits need >= 1 channel, got {tuple(pred.shape)}")
@@ -159,6 +166,9 @@ def lane_drivable_loss(
     for name, t in (("lane_drivable", g_driv), ("lane_drivable_valid", m_driv)):
         if tuple(t.shape) != (b, h, w):
             raise ValueError(f"lane_drivable {name} shape {tuple(t.shape)} != pred {(b, h, w)}")
+
+    if not bool(torch.isfinite(g_driv).all()):
+        raise ValueError("lane_drivable target contains non-finite values")
 
     zero = pred.sum() * 0.0
     driv_bce = zero
@@ -180,6 +190,10 @@ def lane_drivable_loss(
         for name, t in (("lane_left", g_left), ("lane_right", g_right), ("lane_boundary_valid", m_bnd)):
             if tuple(t.shape) != (b, h, w):
                 raise ValueError(f"lane_drivable {name} shape {tuple(t.shape)} != pred {(b, h, w)}")
+        supervised = m_bnd > 0
+        for name, t in (("lane_left", g_left), ("lane_right", g_right)):
+            if not bool(torch.isfinite(t[supervised]).all()):
+                raise ValueError(f"lane_drivable {name} target contains non-finite values where boundary is valid")
         if bool((m_bnd > 0.5).any()):
             pw = torch.tensor(float(pos_weight), device=pred.device, dtype=pred.dtype)
             l_bce = functional.binary_cross_entropy_with_logits(pred[:, 1], g_left, pos_weight=pw, reduction="none")
@@ -314,10 +328,113 @@ def nontraj_lane_drivable_targets(
     }
 
 
+CHASE_CAM_META_FILES = (
+    "clip_tags.json", "collect.json", "meta.json", "metadata.json",
+    "clip.json", "clip_meta.json", "clip_metadata.json",
+)
+_CHASE_CLIP_ID = re.compile(r"clip_?000(?:$|[^0-9].*)", re.IGNORECASE)
+_CLIP_ID_KEYS = {
+    "clip", "clip_id", "clip_name", "clip_dir", "clip_path",
+    "source_clip", "source_clip_id", "source_clip_name", "source_dir", "source_path",
+    "original_clip", "original_clip_id", "original_clip_name", "original_dir", "original_path",
+}
+_CAMERA_VIEW_KEYS = {
+    "camera", "camera_type", "camera_mode", "camera_view",
+    "view", "view_type", "main_camera", "main_camera_type", "primary_camera",
+}
+_CHASE_VIEWS = {"chase", "chase_cam", "chase-cam", "chase_camera", "chasecam", "third_person", "third-person"}
+
+
+def _is_known_chase_id(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    return any(_CHASE_CLIP_ID.fullmatch(part) is not None for part in re.split(r"[/\\]+", value))
+
+
+def _dir_entries(path: Path) -> list[Path]:
+    try:
+        return list(path.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+
+
+def _metadata_is_chase(data: Any) -> bool:
+    if isinstance(data, list):
+        return any(_metadata_is_chase(item) for item in data)
+    if not isinstance(data, dict):
+        return False
+    for key, value in data.items():
+        k = str(key).casefold()
+        if k in _CLIP_ID_KEYS and _is_known_chase_id(value):
+            return True
+        if k in _CAMERA_VIEW_KEYS and isinstance(value, str) and value.strip().casefold() in _CHASE_VIEWS:
+            return True
+        if k in {"is_chase_cam", "main_is_chase_cam"} and value is True:
+            return True
+        if k == "argv" and isinstance(value, list):
+            # --chase-cam only records an additional camera and is also used by dashcam clips.
+            for i, arg in enumerate(value):
+                if not isinstance(arg, str):
+                    continue
+                if arg == "--out" and i + 1 < len(value) and _is_known_chase_id(value[i + 1]):
+                    return True
+                if arg.startswith("--out=") and _is_known_chase_id(arg[len("--out="):]):
+                    return True
+        if isinstance(value, (dict, list)) and _metadata_is_chase(value):
+            return True
+    return False
+
+
+def _chase_identity_or_metadata(cdir: Path) -> bool:
+    lexical = cdir.absolute()
+    resolved = cdir.resolve()
+    if any(_is_known_chase_id(part) for path in (lexical, resolved) for part in path.parts):
+        return True
+
+    roots: list[Path] = []
+    for path in (cdir, lexical, resolved):
+        cur = path
+        while True:
+            if cur not in roots:
+                roots.append(cur)
+            name = cur.name.casefold()
+            parent = cur.parent.name.casefold()
+            internal = (
+                name == "raw"
+                or parent == "raw"
+                or name in {"main", "chase", "chase_depth", "chase_sem"}
+                or (name.isdigit() and cur.parent.parent.name.casefold() == "raw")
+            )
+            if not internal or cur.parent == cur:
+                break
+            cur = cur.parent
+
+    markers = {d.split("/", 1)[1].casefold() for d in CHASE_CAM_META_DIRS}
+    for base in roots:
+        entries = _dir_entries(base)
+        raw_dirs = [e for e in entries if e.name.casefold() == "raw"]
+        if base.name.casefold() == "raw":
+            raw_dirs.append(base)
+        for raw in raw_dirs:
+            # Any filesystem entry with a chase-camera marker is enough to reject.
+            if any(e.name.casefold() in markers for e in _dir_entries(raw)):
+                return True
+        for entry in entries:
+            if entry.name.casefold() in CHASE_CAM_META_FILES:
+                try:
+                    data = json.loads(entry.read_text(encoding="utf-8-sig"))
+                except (OSError, UnicodeError, ValueError):
+                    # Unreadable collector metadata cannot establish that this is dashcam data.
+                    return True
+                if _metadata_is_chase(data):
+                    return True
+    return False
+
+
 def check_chase_cam_clip(clip_dir: Path | str) -> dict[str, Any]:
-    """Reject third-person chase-cam clips (e.g. clip_000) via metadata + visual ROI."""
+    """Reject third-person chase-cam clips (e.g. clip_000) via clip identity, metadata + visual ROI."""
     cdir = Path(clip_dir)
-    meta_hit = any((cdir / d).is_dir() for d in CHASE_CAM_META_DIRS)
+    meta_hit = _chase_identity_or_metadata(cdir)
     vis_hit = False
     vis_frac = 0.0
     med_chroma = 0.0
@@ -376,11 +493,15 @@ def decode_lane_drivable_to_result(
 
     from python.perception.lanes import LaneResult
 
-    arr = np.asarray(driv_prob, dtype=np.float32)
-    if arr.ndim != 2 or arr.shape != (LANE_DRIV_H, LANE_DRIV_W):
+    original = np.asarray(driv_prob)
+    if original.ndim != 2 or original.shape != (LANE_DRIV_H, LANE_DRIV_W):
         return LaneResult(conf=0.0, lanes_bev=[], curvature=0.0)
-    if not bool(np.isfinite(arr).all()):
+    # Probabilities must be real floating-point values in [0, 1]; check before casting.
+    if original.dtype.kind != "f":
         return LaneResult(conf=0.0, lanes_bev=[], curvature=0.0)
+    if not bool(np.isfinite(original).all()) or bool(((original < 0.0) | (original > 1.0)).any()):
+        return LaneResult(conf=0.0, lanes_bev=[], curvature=0.0)
+    arr = np.asarray(original, dtype=np.float32)
 
     dg = default_d_ground() if d_ground is None else np.asarray(d_ground, dtype=np.float32)
     if dg.shape != (LANE_DRIV_H, LANE_DRIV_W) or not bool(np.isfinite(dg).all()):

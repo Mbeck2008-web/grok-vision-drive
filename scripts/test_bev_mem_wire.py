@@ -496,7 +496,7 @@ def test_row_conversion_values_and_rejections():
     assert t == 5.0
     assert ego.tolist() == [1.0, 2.0]
     assert d["pos_xy"].tolist() == [[10.0, 20.0], [30.0, 40.0]]
-    assert d["vel_xy"].tolist() == [[3.0, 4.0], [0.0, 0.0]]
+    assert "vel_xy" not in d, "a detection without vel makes the frame velocity-unknown (core R2)"
     assert d["pos_z"].tolist() == [1.5, 2.5]
     assert abs(d["yaw_rad"][0] - math.pi / 2) < 1e-12 and d["yaw_rad"][1] == 0.25
     assert d["lwh"][0].tolist() == [0.5, 2.0, 1.5]
@@ -654,6 +654,30 @@ def test_clip_bundle_export_rejects_partial_v2_snapshot():
         assert CB.load_clip_bundle_bev_memory_v2(tmp / "full") is not None
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_row_conversion_missing_vel_is_unknown_not_zero():
+    base = {"ego": {"sim_t": 1.0, "pos": [0.0, 0.0]}}
+    _, _, d = W.row_to_bev_inputs(dict(base, traffic=[{"pos": [5.0, 6.0, 0.0], "vel": [1.5, -2.5]},
+                                                     {"pos": [8.0, 6.0, 0.0], "vel": [0.0, 0.0]}]))
+    assert d["vel_xy"].tolist() == [[1.5, -2.5], [0.0, 0.0]], "explicit zero velocity stays a measurement"
+    for bad in (None, [1.0], "12"):
+        tr = [{"pos": [5.0, 6.0, 0.0], "vel": [1.5, -2.5]}, {"pos": [8.0, 6.0, 0.0]}]
+        if bad is not None:
+            tr[1]["vel"] = bad
+        _, _, d = W.row_to_bev_inputs(dict(base, traffic=tr))
+        assert "vel_xy" not in d, bad
+    # through the core: unknown velocity keeps the motion estimate instead of braking to 0
+    tap_known = W.BevMemTrackerTap(object())
+    tap_unknown = W.BevMemTrackerTap(object())
+    for k in range(8):
+        x = 10.0 + 1.0 * k  # 10 m/s at 0.1 s steps
+        known = {"ego": {"sim_t": 0.1 * k, "pos": [0.0, 0.0]}, "traffic": [{"pos": [x, 3.0, 0.0], "vel": [10.0, 0.0]}]}
+        unknown = {"ego": {"sim_t": 0.1 * k, "pos": [0.0, 0.0]}, "traffic": [{"pos": [x, 3.0, 0.0]}]}
+        sk = tap_known.observe_row(known)
+        su = tap_unknown.observe_row(unknown)
+    assert sk.vel_xy[0, 0] > 8.0
+    assert su.vel_xy[0, 0] > 5.0, f"missing vel was treated as a 0 m/s measurement: {su.vel_xy}"
 
 
 def _main() -> int:

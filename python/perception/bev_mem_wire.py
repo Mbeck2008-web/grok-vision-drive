@@ -74,25 +74,30 @@ def row_to_bev_inputs(row: Mapping[str, Any]) -> tuple[float, np.ndarray, dict[s
     traffic = row.get('traffic')
     items = [o for o in traffic if isinstance(o, Mapping)] if isinstance(traffic, list) else []
     P, V, L, Y, Z = ([], [], [], [], [])
+    all_vel = True
     for o in items:
         p = o.get('pos')
         if not isinstance(p, (list, tuple)) or len(p) < 3:
             continue
-        v = o.get('vel', [0.0, 0.0])
-        if not (isinstance(v, (list, tuple)) and len(v) >= 2):
-            v = [0.0, 0.0]
+        v = o.get('vel')
+        if isinstance(v, (list, tuple)) and len(v) >= 2:
+            V.append([_finite(v[0], 'traffic.vel[0]'), _finite(v[1], 'traffic.vel[1]')])
+        else:
+            all_vel = False  # core R2: a missing vel_xy is unknown, not a measured 0 m/s
         d = o.get('dir')
         if isinstance(d, (list, tuple)) and len(d) >= 2:
             yaw = math.atan2(_finite(d[1], 'traffic.dir[1]'), _finite(d[0], 'traffic.dir[0]'))
         else:
             yaw = _finite(o.get('heading_rad', 0.0), 'traffic.heading_rad')
         P.append([_finite(p[0], 'traffic.pos[0]'), _finite(p[1], 'traffic.pos[1]')])
-        V.append([_finite(v[0], 'traffic.vel[0]'), _finite(v[1], 'traffic.vel[1]')])
         L.append([max(0.5, _finite(o.get('length_m', 4.5), 'length_m')), max(0.5, _finite(o.get('width_m', 1.9), 'width_m')), max(0.5, _finite(o.get('height_m', 1.5), 'height_m'))])
         Y.append(yaw)
         Z.append(_finite(p[2], 'traffic.pos[2]'))
     m = len(P)
-    dets = {'pos_xy': np.asarray(P, dtype=np.float64).reshape(m, 2), 'vel_xy': np.asarray(V, dtype=np.float64).reshape(m, 2), 'lwh': np.asarray(L, dtype=np.float64).reshape(m, 3), 'yaw_rad': np.asarray(Y, dtype=np.float64).reshape(m), 'pos_z': np.asarray(Z, dtype=np.float64).reshape(m), 'class_id': np.full(m, 5, dtype=np.int64)}
+    dets = {'pos_xy': np.asarray(P, dtype=np.float64).reshape(m, 2)}
+    if all_vel:
+        dets['vel_xy'] = np.asarray(V, dtype=np.float64).reshape(m, 2)
+    dets.update({'lwh': np.asarray(L, dtype=np.float64).reshape(m, 3), 'yaw_rad': np.asarray(Y, dtype=np.float64).reshape(m), 'pos_z': np.asarray(Z, dtype=np.float64).reshape(m), 'class_id': np.full(m, 5, dtype=np.int64)})
     return (t, ego_pos, dets)
 
 class BevMemTrackerTap:
@@ -140,7 +145,7 @@ def _check_snapshots(snaps: Any) -> list[BevMemorySnapshotV2]:
     out = []
     for i, s in enumerate(snaps):
         if not isinstance(s, BevMemorySnapshotV2):
-            raise BevMemWireError(f'snapshots[{i}] must be BevMemorySnapshotV2, got {type(s).__name__}')
+            raise BevMemWireError(f'snapshots[{i})] must be BevMemorySnapshotV2, got {type(s).__name__}')
         out.append(BevMemorySnapshotV2.from_json(s.to_json()))
     return out
 

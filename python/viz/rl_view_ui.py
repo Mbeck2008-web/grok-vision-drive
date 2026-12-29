@@ -803,6 +803,7 @@ class RLTimelineFrame:
     max_lat_div_m: float = 0.0
     image_path: str | None = None
     note: str = ""
+    good_label: str | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -942,6 +943,15 @@ def _record_to_frame(rec: Mapping[str, Any], fallback_idx: int) -> RLTimelineFra
     raw_lbls = rec.get("labels", rec.get("mistake_labels"))
     if raw_lbls is None and rec.get("label"):
         raw_lbls = [rec["label"]]
+    from python.viz.rl_live_tags import GOOD_LABELS
+
+    good_label = rec.get("good_label")
+    raw_list = [raw_lbls] if isinstance(raw_lbls, str) else raw_lbls
+    if isinstance(raw_list, (list, tuple)) and any(isinstance(v, str) and v.strip() in GOOD_LABELS for v in raw_list):
+        good_label = next(v.strip() for v in raw_list if isinstance(v, str) and v.strip() in GOOD_LABELS)
+        raw_lbls = [v for v in raw_list if not (isinstance(v, str) and v.strip() in GOOD_LABELS)]
+    if good_label is not None and (not isinstance(good_label, str) or good_label not in GOOD_LABELS):
+        raise RLViewUIError(f"Unknown RL positive label: {good_label!r}")
     labels = _normalize_labels(raw_lbls)
     severity = _resolve_severity(rec.get("severity"), labels)
 
@@ -982,6 +992,7 @@ def _record_to_frame(rec: Mapping[str, Any], fallback_idx: int) -> RLTimelineFra
         max_lat_div_m=round(div_m, 4),
         image_path=img_path,
         note=str(rec.get("note", "")),
+        good_label=good_label,
     )
 
 
@@ -1045,6 +1056,7 @@ def load_rl_run_artifacts(
                 max_lat_div_m=max(prev.max_lat_div_m, frame.max_lat_div_m),
                 image_path=frame.image_path or prev.image_path,
                 note=frame.note or prev.note,
+                good_label=frame.good_label or prev.good_label,
             )
         else:
             by_idx[frame.index] = frame
@@ -1173,6 +1185,7 @@ def build_demo_artifacts_from_clip(
                 max_lat_div_m=round(div_m, 3),
                 image_path=str(pngs[src_i]),
                 note=note,
+                good_label=_clip_good_label(cdir, src_i, st) if not lbls else None,
             )
         )
 
@@ -1195,11 +1208,29 @@ def build_demo_artifacts_from_clip(
     )
 
 
+def _clip_good_label(cdir: Path, src_i: int, st: Mapping[str, Any]) -> str | None:
+    """Derive a display label for a nominal demo frame from that recorded frame's telemetry."""
+    from python.rl.label_taxonomy import extract_frame_observation
+    from python.viz.rl_live_tags import positive_label
+
+    if not isinstance(st, Mapping) or not st:
+        return None
+    return positive_label(extract_frame_observation(st)[0])
+
+
 class RLTimelineIndex:
     """Timeline scrubber index supporting filtering and mistake-to-mistake jumps."""
 
     def __init__(self, frames: Sequence[RLTimelineFrame]) -> None:
         self._frames: list[RLTimelineFrame] = list(frames)
+        self._tags: list[Any] | None = None
+
+    def tag_at(self, idx: int) -> Any:
+        if self._tags is None:
+            from python.viz.rl_live_tags import timeline_tags
+
+            self._tags = timeline_tags(self._frames)
+        return self._tags[idx]
 
     @property
     def total_frames(self) -> int:
@@ -1356,6 +1387,7 @@ def render_rl_view_frame(
     timeline: RLTimelineIndex | None = None,
     ribbon_width_m: float = 1.6,
     show_overlay: bool = True,
+    tag_display: Any = None,
 ) -> np.ndarray:
     """Render 3D road-plane actual vs ideal ribbons, 39-label badges, and timeline scrubber."""
     if not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3:
@@ -1465,6 +1497,21 @@ def render_rl_view_frame(
     cv2.circle(canvas, (px, track_y), 4, sev_bgr, -1, cv2.LINE_AA)
     lbl_bar = f"TIMELINE  {item.index + 1}/{total}"
     cv2.putText(canvas, lbl_bar, (track_x0, y0 + 12), font, 0.37, _COL_MUTED, 1, cv2.LINE_AA)
+    # Sticky tag: explicit live display, otherwise the recorded timeline up to this frame.
+    if tag_display is not None:
+        tag_display.render(canvas, inplace=True)
+    elif timeline is not None:
+        from python.viz.rl_live_tags import StickyTagDisplay
+
+        pos = next((i for i, fr in enumerate(timeline._frames) if fr is item), None)
+        if pos is None:
+            pos = item.index if 0 <= item.index < timeline.total_frames else None
+        if pos is not None:
+            tag = timeline.tag_at(pos)
+            if tag is not None:
+                single = StickyTagDisplay(position="bottom")
+                single.update(tag)
+                single.render(canvas, inplace=True)
     return canvas
 
 
@@ -1489,9 +1536,10 @@ def validate_safe_subpath(raw_path: str) -> str:
     return decoded
 
 
-def build_rl_view_html(run_id: str) -> str:
+def build_rl_view_html(run_id: str, *, live_tags: bool = False) -> str:
     """Return a self-contained dark-mode HTML5/JS interactive RL View page."""
     safe_title = html.escape(run_id, quote=True)
+    live_js = "true" if live_tags else "false"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1513,6 +1561,12 @@ def build_rl_view_html(run_id: str) -> str:
   .badge {{ display:inline-block; padding:4px 8px; border-radius:5px; font-size:12px; font-weight:600; margin:3px 4px 3px 0; }}
   .kv {{ display:flex; justify-content:space-between; font-size:13px; padding:4px 0; border-bottom:1px solid #252c38; }}
   .muted {{ color:#9aa6b8; font-size:12px; }}
+  .frameWrap {{ position:relative; }}
+  #rlTag {{ position:absolute; left:50%; bottom:15%; transform:translateX(-50%); padding:8px 16px;
+            border:1px solid #fff; border-radius:6px; color:#fff; font:700 18px ui-monospace, monospace;
+            white-space:nowrap; pointer-events:none; }}
+  #rlTag[hidden] {{ display:none; }}
+  #rlTag.standalone {{ position:static; transform:none; display:block; text-align:center; padding:24px; font-size:26px; }}
 </style>
 </head>
 <body>
@@ -1522,7 +1576,10 @@ def build_rl_view_html(run_id: str) -> str:
 </header>
 <div class="wrap">
   <div class="card">
-    <img id="frameImg" alt="RL View Frame" />
+    <div class="frameWrap">
+      <img id="frameImg" alt="RL View Frame" />
+      <div id="rlTag" role="status" aria-live="polite" hidden></div>
+    </div>
     <input id="scrubber" type="range" min="0" max="0" value="0" />
     <div id="tickBar" class="ticks"></div>
     <div class="controls">
@@ -1554,6 +1611,37 @@ def build_rl_view_html(run_id: str) -> str:
 let frames = [];
 let curPos = 0;
 let timer = null;
+const liveTags = {live_js};
+
+let shownTag = null;
+let frameRequest = 0;
+
+function showRLTag(tag) {{
+  const el = document.getElementById('rlTag');
+  if (!tag) {{
+    if (liveTags && shownTag !== null) {{
+      el.hidden = true;
+      shownTag = null;
+    }}
+    return;
+  }}
+  if (shownTag !== null && shownTag.event_id === tag.event_id) return;
+  shownTag = tag;
+  el.textContent = tag.label;
+  el.style.background = tag.color_hex;
+  el.hidden = false;
+}}
+
+async function pollLiveTag() {{
+  try {{
+    const data = await fetchJson('/api/live-tags');
+    showRLTag(data.tag);
+  }} catch (e) {{
+    // Keep the last tag through a transient request failure.
+  }} finally {{
+    setTimeout(pollLiveTag, 250);
+  }}
+}}
 
 async function fetchJson(url) {{
   const r = await fetch(url);
@@ -1597,10 +1685,12 @@ async function showFrame(pos) {{
   if (!frames.length) return;
   curPos = Math.max(0, Math.min(frames.length - 1, pos));
   const fr = frames[curPos];
+  const request = ++frameRequest;
   document.getElementById('scrubber').value = curPos;
   const ov = document.getElementById('chkOverlay').checked ? '1' : '0';
-  document.getElementById('frameImg').src = '/api/frame/' + fr.index + '/image.png?overlay=' + ov;
+  document.getElementById('frameImg').src = '/api/frame/' + fr.index + '/image.png?overlay=' + ov + '&tag=0';
   const detail = await fetchJson('/api/frame/' + fr.index);
+  if (!liveTags && request === frameRequest) showRLTag(detail.tag);
   const bbox = document.getElementById('badgeBox');
   bbox.replaceChildren();
   if (!detail.badges.length) {{
@@ -1637,7 +1727,13 @@ async function reloadFrames() {{
 }}
 
 async function init() {{
+  if (liveTags) pollLiveTag();
   const s = await fetchJson('/api/summary');
+  if (liveTags && s.total_frames === 0) {{
+    document.getElementById('frameImg').hidden = true;
+    document.getElementById('rlTag').classList.add('standalone');
+    document.querySelectorAll('#scrubber, #tickBar, .controls').forEach(el => el.hidden = true);
+  }}
   document.getElementById('runStats').textContent =
     s.total_frames + ' frames | ' + s.mistake_frames + ' mistakes';
   renderKeyValues(document.getElementById('summaryBox'), [
@@ -1648,6 +1744,9 @@ async function init() {{
 }}
 
 document.getElementById('scrubber').addEventListener('input', e => showFrame(parseInt(e.target.value, 10)));
+document.getElementById('chkOverlay').addEventListener('change', e => {{
+  document.getElementById('rlTag').style.visibility = e.target.checked ? 'visible' : 'hidden';
+}});
 document.getElementById('btnPrev').addEventListener('click', () => showFrame(curPos - 1));
 document.getElementById('btnNext').addEventListener('click', () => showFrame(curPos + 1));
 document.getElementById('btnPrevM').addEventListener('click', () => {{
@@ -1694,11 +1793,17 @@ class RLViewServer:
         host: str = "127.0.0.1",
         port: int = 8765,
         ribbon_width_m: float = 1.6,
+        live_tags_path: str | Path | None = None,
     ) -> None:
+        from python.viz.rl_live_tags import StickyTagDisplay, TagFileReader
+
         self.artifacts = artifacts
         self.timeline = RLTimelineIndex(artifacts.frames)
         self.ribbon_width_m = _require_pos_float(ribbon_width_m, "ribbon_width_m")
-        self._html = build_rl_view_html(artifacts.run_id).encode("utf-8")
+        self.live_tags = TagFileReader(live_tags_path) if live_tags_path is not None else None
+        self.tag_display = StickyTagDisplay(position="bottom")
+        self._tag_lock = threading.Lock()
+        self._html = build_rl_view_html(artifacts.run_id, live_tags=self.live_tags is not None).encode("utf-8")
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._requested_host = str(host)
@@ -1764,6 +1869,12 @@ class RLViewServer:
                     self._send_json(HTTPStatus.OK, payload)
                     return
 
+                if clean_path == "/api/live-tags":
+                    with srv._tag_lock:
+                        tag = srv.live_tags.read() if srv.live_tags is not None else None
+                    self._send_json(HTTPStatus.OK, {"enabled": srv.live_tags is not None, "tag": tag})
+                    return
+
                 if clean_path == "/api/taxonomy":
                     self._send_json(HTTPStatus.OK, {"labels": list_taxonomy_badges()})
                     return
@@ -1809,19 +1920,36 @@ class RLViewServer:
                             "actual_ribbon": actual_rib,
                             "ideal_ribbon": ideal_rib,
                         }
+                        frame_tag = srv.timeline.tag_at(f_idx)
+                        detail["tag"] = None if frame_tag is None else frame_tag.to_dict()
                         self._send_json(HTTPStatus.OK, detail)
                         return
                     if len(parts) == 2 and parts[1] == "image.png":
                         show_ov = qs.get("overlay", ["1"])[0] not in ("0", "false", "no")
                         raw = _load_or_blank_frame(item, srv.artifacts.camera)
-                        rendered = render_rl_view_frame(
-                            raw,
-                            item,
-                            srv.artifacts.camera,
-                            timeline=srv.timeline,
-                            ribbon_width_m=srv.ribbon_width_m,
-                            show_overlay=show_ov,
-                        )
+                        with srv._tag_lock:
+                            from python.viz.rl_live_tags import StickyTagDisplay
+
+                            tag = srv.live_tags.read() if srv.live_tags is not None else srv.timeline.tag_at(f_idx)
+                            ev = None if tag is None else (tag.event_id if hasattr(tag, "event_id") else tag["event_id"])
+                            cur = srv.tag_display.current
+                            if ev is None and cur is not None:
+                                srv.tag_display = StickyTagDisplay(position="bottom")
+                            elif cur is None or cur.event_id != ev:
+                                if not srv.tag_display.update(tag):
+                                    # Scrubbing back to an earlier recorded event restores that point in the timeline.
+                                    srv.tag_display = StickyTagDisplay(position="bottom")
+                                    srv.tag_display.update(tag)
+                            display_tags = StickyTagDisplay(position="bottom") if qs.get("tag", ["1"])[0] == "0" else srv.tag_display
+                            rendered = render_rl_view_frame(
+                                raw,
+                                item,
+                                srv.artifacts.camera,
+                                timeline=srv.timeline,
+                                ribbon_width_m=srv.ribbon_width_m,
+                                show_overlay=show_ov,
+                                tag_display=display_tags,
+                            )
                         ok, buf = cv2.imencode(".png", rendered)
                         if not ok:
                             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "PNG encode failed"})

@@ -523,6 +523,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="GVD supervisor + M2/M3/M4/M5")
     ap.add_argument("--viz", action="store_true")
     ap.add_argument(
+        "--rl-live-tags",
+        action="store_true",
+        help="RL driving display: sticky red/green good/bad action tags (display only, default OFF).",
+    )
+    ap.add_argument(
+        "--rl-tags-file",
+        default=None,
+        help="Optional output file for --rl-live-tags, read by scripts/rl_view.py --live-tags.",
+    )
+    ap.add_argument(
         "--view",
         default=None,
         choices=["reality", "classic"],
@@ -1104,6 +1114,20 @@ def main(clock=None) -> None:
 
     cpp_viz = start_cpp_viz(args)
     rv_client = start_reality_view(args)
+    rl_tags = None
+    if getattr(args, "rl_live_tags", False) is True:
+        try:
+            from python.viz.rl_live_tags import SIDECAR_NAME, SupervisorRLTags
+
+            tag_path = getattr(args, "rl_tags_file", None)
+            if not tag_path:
+                from python.runtime.paths import gvd_docs_path
+
+                tag_path = str(gvd_docs_path() / SIDECAR_NAME)
+            rl_tags = SupervisorRLTags(tag_path)
+            print("[GVD] rl tags: enabled", flush=True)
+        except Exception as exc:  # noqa: BLE001 - viz never stops the supervisor
+            print(f"[GVD] rl tags: off ({type(exc).__name__})", flush=True)
     win = "GVD VISION" if args.viz else None
     view_choice = resolve_main_view(args)
     if win is not None:
@@ -2537,6 +2561,10 @@ def main(clock=None) -> None:
                 cmd_reason=str(st.get("cmd_reason") or ""),
             )
 
+            if rl_tags is not None:
+                # Display only, after this tick's actuation and state/heartbeat write.
+                stage_frame = rl_tags.tick_and_render(stage_frame, st, steer=steer_in)
+
             if win is not None and stage_frame is not None:
                 import cv2
 
@@ -2613,6 +2641,8 @@ def main(clock=None) -> None:
             cpp_viz.close()
         if rv_client is not None:
             rv_client.close()
+        if locals().get("rl_tags") is not None:
+            rl_tags.close()
         if win is not None:
             import cv2
 

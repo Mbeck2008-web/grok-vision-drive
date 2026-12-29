@@ -20,6 +20,8 @@ The nerd MODEL tab cycles *available* ids only. Missing files do not appear.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -176,6 +178,8 @@ def e2e_choices() -> list[ModelChoice]:
 def choices_for(role: str) -> list[ModelChoice]:
     if role == "e2e":
         return e2e_choices()
+    if role == "geoflow":
+        return geoflow_choices()
     return detector_choices()
 
 
@@ -248,6 +252,7 @@ class ModelRuntime:
 
     detector_id: str = "auto"
     e2e_id: str = "auto"
+    geoflow_id: str = "off"
     last_note: str = ""
 
     def sync(self, opts: Any, perc: Any, e2e_policy: Any, *, allow_synthetic: bool = True) -> tuple[Any, Any, list[str]]:
@@ -278,3 +283,201 @@ class ModelRuntime:
         if notes:
             self.last_note = notes[-1]
         return perc, e2e_policy, notes
+
+
+GEOFLOW_BYPASS_SPEED_MPS: float = 0.8
+
+
+@dataclass(frozen=True)
+class GeoFlowTierSpec:
+    """P6 PR 3 runtime camera/rate schedule for GVD-GeoFlow-FP32 (pure metadata, zero torch)."""
+
+    id: str
+    tier: str
+    hz: float
+    cameras: tuple[str, ...]
+    resolutions: tuple[tuple[str, int, int], ...]
+    ring_slots: int = 4
+    bypass_speed_mps: float = GEOFLOW_BYPASS_SPEED_MPS
+    co_res_budget_ms: float = 13.5
+    vram_budget_gb: float = 1.45
+    hint: str = ""
+
+
+GEOFLOW_TIER_SPECS: dict[str, GeoFlowTierSpec] = {
+    "off": GeoFlowTierSpec(
+        id="off",
+        tier="off",
+        hz=0.0,
+        cameras=(),
+        resolutions=(),
+        ring_slots=0,
+        bypass_speed_mps=GEOFLOW_BYPASS_SPEED_MPS,
+        co_res_budget_ms=0.0,
+        vram_budget_gb=0.0,
+        hint="GeoFlow disabled (opt-in default)",
+    ),
+    "tier-d-front3-20hz": GeoFlowTierSpec(
+        id="tier-d-front3-20hz",
+        tier="D",
+        hz=20.0,
+        cameras=("main", "narrow", "wide"),
+        resolutions=(("main", 576, 768), ("narrow", 576, 768), ("wide", 360, 640)),
+        ring_slots=4,
+        bypass_speed_mps=GEOFLOW_BYPASS_SPEED_MPS,
+        co_res_budget_ms=7.5,
+        vram_budget_gb=1.45,
+        hint="20 Hz staggered Tier D Front-3 (main/narrow 768p + wide 360p)",
+    ),
+    "tier-c-front5-10hz": GeoFlowTierSpec(
+        id="tier-c-front5-10hz",
+        tier="C",
+        hz=10.0,
+        cameras=("main", "narrow", "wide", "pillarL", "pillarR"),
+        resolutions=(
+            ("main", 720, 960),
+            ("narrow", 720, 960),
+            ("wide", 360, 640),
+            ("pillarL", 480, 640),
+            ("pillarR", 480, 640),
+        ),
+        ring_slots=4,
+        bypass_speed_mps=GEOFLOW_BYPASS_SPEED_MPS,
+        co_res_budget_ms=13.5,
+        vram_budget_gb=1.45,
+        hint="10 Hz all-8 Tier C Front-5 (+ pillarL/R 480p cross-traffic)",
+    ),
+    "tier-c-front3-10hz": GeoFlowTierSpec(
+        id="tier-c-front3-10hz",
+        tier="C",
+        hz=10.0,
+        cameras=("main", "narrow", "wide"),
+        resolutions=(("main", 720, 960), ("narrow", 720, 960), ("wide", 360, 640)),
+        ring_slots=4,
+        bypass_speed_mps=GEOFLOW_BYPASS_SPEED_MPS,
+        co_res_budget_ms=10.0,
+        vram_budget_gb=1.45,
+        hint="10 Hz all-8 Tier C Front-3 (main/narrow 960p + wide 360p)",
+    ),
+}
+
+_GEOFLOW_TIER_ALIASES: dict[str, str] = {
+    "off": "off",
+    "none": "off",
+    "tier_d": "tier-d-front3-20hz",
+    "tier-d": "tier-d-front3-20hz",
+    "front3": "tier-d-front3-20hz",
+    "front-3": "tier-d-front3-20hz",
+    "tier_c": "tier-c-front5-10hz",
+    "tier-c": "tier-c-front5-10hz",
+    "front5": "tier-c-front5-10hz",
+    "front-5": "tier-c-front5-10hz",
+}
+
+
+def geoflow_tier_spec(spec: str = "tier-d-front3-20hz") -> GeoFlowTierSpec:
+    """Resolve a P6 GeoFlow runtime tier specification by canonical id or alias."""
+    key = str(spec or "off").strip().lower()
+    canon = _GEOFLOW_TIER_ALIASES.get(key, key)
+    resolved = GEOFLOW_TIER_SPECS.get(canon)
+    if resolved is None:
+        raise ValueError(f"unknown geoflow tier {spec!r}")
+    return resolved
+
+
+def geoflow_choices() -> list[ModelChoice]:
+    """Catalog choices for P6 GeoFlow runtime tiers."""
+    return [
+        ModelChoice(
+            spec.id,
+            "geoflow",
+            spec.id,
+            f"geoflow-tier-{spec.tier.lower()}",
+            hint=spec.hint,
+        )
+        for spec in GEOFLOW_TIER_SPECS.values()
+    ]
+
+
+def should_bypass_temporal_stereo(
+    v_ego_mps: float | None,
+    *,
+    min_speed_mps: float = GEOFLOW_BYPASS_SPEED_MPS,
+) -> bool:
+    """Return True when ego speed is below min_speed_mps (default 0.8 m/s) or invalid.
+
+    Bypassing Module [B] at stopped/near-stopped ego saves temporal-stereo latency while
+    avoiding degenerate zero-baseline triangulation.
+    """
+    if isinstance(min_speed_mps, bool) or not math.isfinite(float(min_speed_mps)) or float(min_speed_mps) < 0.0:
+        raise ValueError(f"min_speed_mps must be a finite float >= 0, got {min_speed_mps!r}")
+    if v_ego_mps is None or isinstance(v_ego_mps, bool):
+        return True
+    try:
+        v = float(v_ego_mps)
+    except (TypeError, ValueError):
+        return True
+    if not math.isfinite(v):
+        return True
+    return v < float(min_speed_mps)
+
+
+@dataclass
+class GeoFlowRuntime:
+    """Lightweight P6 PR 3 runtime scheduler (Tier D Front-3 @ 20 Hz / Tier C Front-5 @ 10 Hz)."""
+
+    tier_id: str = "off"
+
+    def spec(self) -> GeoFlowTierSpec:
+        return geoflow_tier_spec(self.tier_id)
+
+    def should_bypass(self, v_ego_mps: float | None) -> bool:
+        sp = self.spec()
+        if sp.tier == "off":
+            return True
+        return should_bypass_temporal_stereo(v_ego_mps, min_speed_mps=sp.bypass_speed_mps)
+
+    def plan_tick(
+        self,
+        v_ego_mps: float | None,
+        *,
+        available_cameras: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Compute active cameras and bypass flags for one live tick.
+
+        When v_ego < 0.8 m/s, temporal stereo is bypassed (stereo_bypassed=True)
+        while Module [C] scene flow stays active (sceneflow_active=True) to detect
+        moving cross-traffic.
+        """
+        sp = self.spec()
+        if sp.tier == "off":
+            return {
+                "enabled": False,
+                "tier_id": sp.id,
+                "tier": sp.tier,
+                "hz": 0.0,
+                "cameras": (),
+                "ring_slots": 0,
+                "stereo_bypassed": True,
+                "sceneflow_active": False,
+                "co_res_budget_ms": 0.0,
+                "vram_budget_gb": 0.0,
+            }
+        if available_cameras is not None:
+            avail = set(available_cameras)
+            cams = tuple(c for c in sp.cameras if c in avail)
+        else:
+            cams = sp.cameras
+        bypassed = should_bypass_temporal_stereo(v_ego_mps, min_speed_mps=sp.bypass_speed_mps)
+        return {
+            "enabled": True,
+            "tier_id": sp.id,
+            "tier": sp.tier,
+            "hz": sp.hz,
+            "cameras": cams,
+            "ring_slots": sp.ring_slots,
+            "stereo_bypassed": bypassed,
+            "sceneflow_active": len(cams) > 0,
+            "co_res_budget_ms": sp.co_res_budget_ms,
+            "vram_budget_gb": sp.vram_budget_gb,
+        }

@@ -237,11 +237,10 @@ class EgoMotion:
 
     @staticmethod
     def _clock_t(t: float, sim_t: float | None) -> float:
-        if sim_t is not None and not isinstance(sim_t, bool):
-            val = float(sim_t)
-            if math.isfinite(val):
-                return val
-        return float(t)
+        from python.sensors.frame_slot import resolve_temporal_t
+
+        clock_t, _ = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
+        return clock_t
 
     def update(self, keys: np.ndarray, cls: np.ndarray, t: float, vehicle: Mapping[str, Any] | None = None,
                obs: np.ndarray | None = None, cams: Sequence[Any] | None = None,

@@ -176,8 +176,8 @@ def test_offline_losses_and_vram_budget() -> None:
 
     torch.manual_seed(2)
     cfg = GeoFlowConfig()
-    vo = VisionEgomotionHead(cfg)
-    dp = CanonicalDepthPrior(cfg)
+    vo = VisionEgomotionHead(cfg).eval().eval()
+    dp = CanonicalDepthPrior(cfg).eval()
 
     # Geodesic SO(3) loss is 0 on identity and positive on rotated
     R_id = torch.eye(3, dtype=torch.float32).unsqueeze(0)
@@ -214,7 +214,93 @@ def test_offline_losses_and_vram_budget() -> None:
     assert est["within_budget"] is True
 
 
+
+
+def test_geoflow_edge_cases_and_survivor_coverage() -> None:
+    """Explicitly exercises M32, M33, M34, M36, M37, M39, M41, M43, M44, M45."""
+    from python.train.geoflow_heads import (
+        CanonicalDepthPrior,
+        GeoFlowConfig,
+        LocalCorr2D,
+        VisionEgomotionHead,
+        anchor_depth_to_ground_plane,
+        canonical_depth_loss,
+        estimate_geoflow_pr1_vram_mb,
+        fuse_vo_translation_with_wheelspeed,
+    )
+
+    # M32: reverse / negative wheelspeed still scales by abs(v_avg) * dt (positive magnitude)
+    t_rev = fuse_vo_translation_with_wheelspeed([0.0, 0.0, 1.0], -5.0, -5.0, 0.1)
+    assert math.isclose(float(t_rev[2]), 0.5, abs_tol=1e-6), f"M32: {t_rev}"
+
+    # M33: stopped ego below min_speed_mps returns zero
+    t_stop = fuse_vo_translation_with_wheelspeed([0.0, 0.0, 1.0], 0.05, 0.05, 0.1, min_speed_mps=0.25)
+    assert float(np.linalg.norm(t_stop)) == 0.0, f"M33: {t_stop}"
+
+    # M34: negative dt returns zero
+    t_neg = fuse_vo_translation_with_wheelspeed([0.0, 0.0, 1.0], 5.0, 5.0, -0.1)
+    assert float(np.linalg.norm(t_neg)) == 0.0, f"M34: {t_neg}"
+
+    # M36: LocalCorr2D applies 1/sqrt(c) normalization
+    corr = LocalCorr2D(radius=1)
+    ones = torch.ones(1, 16, 4, 4, dtype=torch.float32)
+    cv = corr(ones, ones)
+    # Center offset (dy=0, dx=0) is channel 4 of 9; dot product of 16 ones / sqrt(16) == 4.0 (without scale: 16.0)
+    center_val = float(cv[0, 4, 2, 2].item())
+    assert math.isclose(center_val, 4.0, abs_tol=1e-5), f"M36: expected 4.0, got {center_val}"
+
+    # M37: dt_sim > max_dt_sim_s yields invalid_clock and zero translation
+    cfg = GeoFlowConfig()
+    vo = VisionEgomotionHead(cfg).eval()
+    p3 = torch.randn(1, cfg.fpn_ch, 8, 10, dtype=torch.float32)
+    out_gap = vo.predict(p3, p3, wheelspeed_mps=torch.tensor([18.0]), dt_sim_s=torch.tensor([0.9]))
+    assert out_gap.scale_source == "invalid_clock", f"M37: {out_gap.scale_source}"
+    assert float(out_gap.t_fused.abs().max().item()) == 0.0
+
+    # M39: CanonicalDepthPrior clamps scaled depth to [z_min_m, z_max_m]
+    dp = CanonicalDepthPrior(cfg).eval()
+    p2 = torch.zeros(1, cfg.fpn_ch, 8, 10, dtype=torch.float32)
+    z_hi = dp(p2, f_cam=1e5)
+    z_lo = dp(p2, f_cam=1.0)
+    assert float(z_hi.max().item()) <= cfg.z_max_m + 1e-6, f"M39 hi: {float(z_hi.max().item())}"
+    assert float(z_lo.min().item()) >= cfg.z_min_m - 1e-6, f"M39 lo: {float(z_lo.min().item())}"
+
+    # M44: CanonicalDepthPrior applies sigmoid so extreme log_z stays in [z_min_m, z_max_m]
+    dp_ext = CanonicalDepthPrior(cfg).eval()
+    with torch.no_grad():
+        dp_ext.decoder[-1].weight.zero_()
+        dp_ext.decoder[-1].bias.zero_()
+    z_mid = dp_ext(p2, f_cam=cfg.f_canon)
+    expected_mid = 0.5 * (cfg.z_min_m + cfg.z_max_m)
+    assert math.isclose(float(z_mid.mean().item()), expected_mid, abs_tol=1.0), (
+        f"M44: expected sigmoid(0)=0.5 -> {expected_mid}, got {float(z_mid.mean().item())}"
+    )
+
+    # M41: anchor_depth_to_ground_plane clamps scale to scale_bounds=(0.5, 2.0)
+    road = torch.ones(1, 1, 24, 32, dtype=torch.bool)
+    z_huge = torch.full((1, 1, 24, 32), 200.0, dtype=torch.float32)
+    _, sc_lo = anchor_depth_to_ground_plane(z_huge, road, fy=130.0, cy=12.0, h_cam_m=1.26, pitch_rad=math.radians(-6.0))
+    assert math.isclose(float(sc_lo[0].item()), 0.5, abs_tol=1e-5), f"M41 lo: {sc_lo}"
+    z_tiny = torch.full((1, 1, 24, 32), 0.5, dtype=torch.float32)
+    _, sc_hi = anchor_depth_to_ground_plane(z_tiny, road, fy=130.0, cy=12.0, h_cam_m=1.26, pitch_rad=math.radians(-6.0))
+    assert math.isclose(float(sc_hi[0].item()), 2.0, abs_tol=1e-5), f"M41 hi: {sc_hi}"
+
+    # M43: estimate_geoflow_pr1_vram_mb includes 2.2x Pascal allocator headroom
+    est = estimate_geoflow_pr1_vram_mb(vo, dp, p3_hw=(90, 120), p2_hw=(180, 240), batch_size=2)
+    assert est["activation_mb"] > 70.0, f"M43: expected 2.2x headroom (>70 MB), got {est['activation_mb']}"
+
+    # M45: canonical_depth_loss includes spatial gradient smoothness term
+    target = torch.full((1, 1, 8, 8), 10.0, dtype=torch.float32)
+    pred = target.clone()
+    pred[:, :, :, ::2] += 1.0
+    pred[:, :, :, 1::2] -= 1.0
+    l_no_grad = float(canonical_depth_loss(pred, target, grad_weight=0.0).item())
+    l_with_grad = float(canonical_depth_loss(pred, target, grad_weight=0.5).item())
+    assert l_with_grad > l_no_grad + 0.05, f"M45: grad term missing ({l_with_grad} vs {l_no_grad})"
+
+
 ALL_TESTS = [
+    test_geoflow_edge_cases_and_survivor_coverage,
     test_geoflow_config_validation,
     test_vision_egomotion_head_fp32_params_and_wheelspeed_fusion,
     test_canonical_depth_prior_scaling_and_ground_anchor,

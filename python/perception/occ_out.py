@@ -649,7 +649,9 @@ class OccRuntime:
         occl = occluders(raw.keys, raw.cls, g)
         obs = observed_mask(g.centers_of_keys(np.asarray(raw.keys, np.int64)), live, occl, g) if len(raw.keys) else np.zeros(0, bool)
         # VO on observed cells only, so unobserved decode_unseen clutter cannot vote.
-        clock_t = float(sim_t) if (sim_t is not None and not isinstance(sim_t, bool) and math.isfinite(float(sim_t))) else float(t)
+        from python.sensors.frame_slot import resolve_temporal_t
+
+        clock_t, _ = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
         est = self.ego.update(raw.keys, raw.cls, clock_t, vehicle, obs=obs, cams=live, occl=occl)
         dt = None if self._prev_t is None else clock_t - self._prev_t
         if self.memory is not None:

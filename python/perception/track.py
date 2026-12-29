@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 
 from python.perception.detect import Detection
+from python.sensors.frame_slot import extract_sim_t, resolve_temporal_t
 
 
 @dataclass
@@ -36,9 +37,17 @@ class IoUTracker:
         self._next_id = 1
         self.tracks: list[Track] = []
         self._last_t: float | None = None
+        self._staged_sim_t: float | None = None
+
+    def stage_sim_t(self, sim_t: float | None) -> None:
+        """Stage sim_t for the next update() call (consumed once; falls back to wall time if unset)."""
+        self._staged_sim_t = extract_sim_t({"sim_t": sim_t})
 
     def update(self, dets: list[Detection], now: float, *, sim_t: float | None = None) -> list[Track]:
-        clock_t = float(sim_t) if (sim_t is not None and not isinstance(sim_t, bool) and math.isfinite(float(sim_t))) else float(now)
+        staged = self._staged_sim_t
+        self._staged_sim_t = None
+        eff_sim_t = sim_t if sim_t is not None else staged
+        clock_t, _ = resolve_temporal_t({"sim_t": eff_sim_t}, wall_t=float(now))
         dt = 0.1 if self._last_t is None else max(1e-3, clock_t - self._last_t)
         self._last_t = clock_t
         # predict

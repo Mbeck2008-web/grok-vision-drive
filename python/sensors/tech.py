@@ -1277,6 +1277,7 @@ class VehicleData:
     vid: str | None = None
     model: str | None = None
     connected: bool = False
+    sim_t: float | None = None
     speed_mps: float | None = None
     steering_input: float | None = None
     throttle_input: float | None = None
@@ -1894,11 +1895,17 @@ class TechSession:
                 data.accel = math.sqrt(data.gx * data.gx + data.gy * data.gy)
         st = self._state(vehicle, sensors)
         if st:
+            st_sim_t = _num(st.get("time"))
+            if st_sim_t is None:
+                st_sim_t = _num(st.get("sim_t"))
+            data.sim_t = st_sim_t
             data.pos = _vec3(st.get("pos"))
             data.dir = _vec3(st.get("dir") or st.get("forward"))
             data.up = _vec3(st.get("up"))
             data.vel = _vec3(st.get("vel") or st.get("velocity"))
-        now = time.time()
+        from python.sensors.frame_slot import resolve_temporal_t
+
+        now, _ = resolve_temporal_t(data, wall_t=time.time())
         if data.dir is not None and self._last_dir is not None and self._last_t is not None:
             dt = now - self._last_t
             if 0.001 < dt < 1.0:

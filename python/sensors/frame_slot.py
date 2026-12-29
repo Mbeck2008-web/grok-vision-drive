@@ -437,11 +437,12 @@ class LatencyStubBackend:
 
     name = "stub"
 
-    def __init__(self, latency_s: float = 0.02, *, cams: Sequence[str] = ("main",)) -> None:
+    def __init__(self, latency_s: float = 0.02, *, cams: Sequence[str] = ("main",), sim_clock: Any = None) -> None:
         self.latency_s = max(0.0, float(latency_s))
         self.cams = tuple(cams)
         self.grabs = 0
         self._closed = False
+        self._sim_clock = sim_clock
 
     def open(self) -> None:
         self._closed = False
@@ -473,4 +474,5 @@ class LatencyStubBackend:
             captured_at=stamp,
             unique_gpu_n=1,
             unique_gpu_ids=tuple(self.cams),
+            sim_t=_finite_float(self._sim_clock()) if callable(self._sim_clock) else None,
         )

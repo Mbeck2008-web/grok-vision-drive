@@ -202,7 +202,7 @@ def test_perception_occ_ego_and_tracker_use_sim_t_with_wall_fallback() -> None:
 
 def test_rv_world_memory_bev_memory_and_clip_bundle_use_sim_t() -> None:
     from python.viz.clip_render import timestamps_of
-    from python.viz.rv_bev_densify import BevMemory, densify
+    from python.viz.rv_bev_densify import SRC_MEMFILL, BevMemory, densify
     from python.viz.rv_clip_bundle import resolve_bundle_row_t
     from python.viz.rv_far_view import WorldMemory
 
@@ -252,7 +252,395 @@ def test_rv_world_memory_bev_memory_and_clip_bundle_use_sim_t() -> None:
     assert ts_fb == [100.0, 100.3]
 
 
+
+
+def test_live_path_end_to_end_sim_t_propagation() -> None:
+    """Fail-first live-path test: stub/Tech producers -> CameraFrameBundle -> FrameSlot -> real consumers."""
+    from python.perception.detect import Detection
+    from python.perception.pipeline import ModularPerception
+    from python.sensors.cameras import BeamNGPyBackend, CamHealth, CameraFrameBundle, StubBackend
+    from python.sensors.frame_slot import (
+        LatencyStubBackend,
+        LatestFrameSlot,
+        bundle_sim_t,
+        extract_sim_t,
+    )
+    from python.sensors.tech import TechSession, VehicleData
+
+    # 1. StubBackend with sim_clock stamps CameraFrameBundle.sim_t -> LatestFrameSlot -> HeldFrame.sim_t
+    sim_ticks = iter([500.1, 500.2])
+    stub = StubBackend(sim_clock=lambda: next(sim_ticks))
+    slot = LatestFrameSlot()
+    b0 = stub.grab()
+    slot.put(b0)
+    h0 = slot.take()
+    assert h0 is not None and math.isclose(h0.sim_t or 0.0, 500.1)
+    assert math.isclose(bundle_sim_t(h0.payload) or 0.0, 500.1)
+
+    b1 = stub.grab()
+    slot.put(b1)
+    h1 = slot.take()
+    assert h1 is not None and math.isclose(h1.sim_t or 0.0, 500.2)
+
+    # 2. LatencyStubBackend with sim_clock stamps CameraFrameBundle.sim_t
+    lat_ticks = iter([600.1, 600.2])
+    lat = LatencyStubBackend(latency_s=0.0, sim_clock=lambda: next(lat_ticks))
+    lb = lat.grab()
+    assert math.isclose(bundle_sim_t(lb) or 0.0, 600.1)
+
+    # 3. TechSession.poll() extracts BeamNG State sensor time into VehicleData.sim_t
+    #    and computes yaw_rate using sim_t dt (not wall-clock time.time()).
+    sess = TechSession(config={})
+    class _FakeVehicle:
+        vid = "ego0"
+        model = "etk800"
+        def __init__(self) -> None:
+            self.state_seq = [
+                {"time": 11417.1, "pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0], "vel": [0.0, 10.0, 0.0]},
+                {"time": 11417.2, "pos": [0.0, 1.0, 0.0], "dir": [-math.sin(0.1), math.cos(0.1), 0.0], "up": [0.0, 0.0, 1.0], "vel": [0.0, 10.0, 0.0]},
+            ]
+            self.idx = 0
+            self.sensors = self
+        def poll(self) -> None:
+            return None
+        def __getitem__(self, k: str) -> dict[str, Any]:
+            if k == "state":
+                return self.state_seq[min(self.idx, len(self.state_seq) - 1)]
+            return {}
+        def get(self, k: str, default: Any = None) -> Any:
+            return self[k] if k == "state" else default
+
+    fv = _FakeVehicle()
+    sess.vehicle = fv
+    sess._poll_sensors = lambda _v: {"state": fv.state_seq[fv.idx]}  # type: ignore[assignment]
+    sess._state = lambda _v, s: s["state"]  # type: ignore[assignment]
+    sess._fill_nav = lambda _d: None  # type: ignore[assignment]
+    sess._soft_esc_hold = lambda _v: False  # type: ignore[assignment]
+    sess._sensors_poll_ok = True
+    vd0 = sess.poll()
+    assert isinstance(vd0, VehicleData) and math.isclose(vd0.sim_t or 0.0, 11417.1)
+    assert math.isclose(extract_sim_t(vd0) or 0.0, 11417.1)
+    fv.idx = 1
+    vd1 = sess.poll()
+    assert math.isclose(vd1.sim_t or 0.0, 11417.2)
+    # 0.1 rad yaw over dt_sim = 0.1 s -> yaw_rate ~ 1.0 rad/s (wall dt is < 1ms)
+    assert vd1.yaw_rate is not None and math.isclose(vd1.yaw_rate, 1.0, abs_tol=1e-3), f"got yaw_rate={vd1.yaw_rate}"
+
+    # BeamNGPyBackend.grab() stamps CameraFrameBundle.sim_t from session._last_vehicle_data
+    bng_be = BeamNGPyBackend()
+    bng_be.session = sess
+    bng_bundle = bng_be.grab()
+    assert math.isclose(bundle_sim_t(bng_bundle) or 0.0, 11417.2)
+
+    # 4. Live ModularPerception.tick (untouched pinned pipeline.py:174) receives sim_t
+    #    via IoUTracker.stage_sim_t(bundle_sim_t(bundle)) from unpinned caller.
+    class _TwoStepDetector:
+        name = "stub_det"
+        def __init__(self) -> None:
+            self.step = 0
+        def detect(self, _bgr: Any) -> list[Detection]:
+            y = 20.0 if self.step == 0 else 19.0
+            self.step += 1
+            return [Detection(cls="car", x=0.0, y=y, yaw=0.0, conf=0.9, xyxy=(0.0, 0.0, 10.0, 10.0))]
+
+    perc = ModularPerception(allow_synthetic=True, detector_id="synthetic")
+    perc.set_detector(_TwoStepDetector())
+    img = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    import time as _time
+    orig_time = _time.time
+    sentinel_calls = iter([1800000100.0, 1800000600.0, 1800001200.0])
+    try:
+        _time.time = lambda: next(sentinel_calls)  # type: ignore[assignment]
+        perc.tracker.stage_sim_t(bundle_sim_t(h0.payload))
+        perc.tick(img, ego_speed_mps=10.0, dt_s=0.1)
+        assert math.isclose(perc.tracker._last_t or 0.0, 500.1)
+
+        perc.tracker.stage_sim_t(bundle_sim_t(h1.payload))
+        pout = perc.tick(img, ego_speed_mps=10.0, dt_s=0.1)
+        assert math.isclose(perc.tracker._last_t or 0.0, 500.2)
+        # Innovation ry = -1.0, BETA=0.05, dt_sim=0.1 -> speed_mps = -0.5 (sentinel +500s wall jump ignored!)
+        assert len(pout.tracks) == 1
+        assert math.isclose(pout.tracks[0]["speed_mps"], -0.5, abs_tol=1e-6), f"got {pout.tracks[0]['speed_mps']}"
+
+        # One-shot safety: a direct tick WITHOUT stage_sim_t falls back to pipeline.py:174 time.time() sentinel
+        perc.tick(img, ego_speed_mps=10.0, dt_s=0.1)
+        assert math.isclose(perc.tracker._last_t or 0.0, 1800001200.0)
+    finally:
+        _time.time = orig_time
+
+    # 5. run_vision.py wires stage_sim_t before perc.tick
+    rv_src = (ROOT / "python" / "run_vision.py").read_text(encoding="utf-8")
+    assert "stage_sim_t(" in rv_src and "bundle_sim_t" in rv_src
+
+
+def test_occ_runtime_step_with_sim_t_and_mutants() -> None:
+    """Tests OccRuntime.step with sim_t across VO, OccMemory, OccTracker, and output msg['t'] (kills M12-M15)."""
+    from python.perception.occ_geometry import DEFAULT_GRID, rig_cams
+    from python.perception.occ_out import OccRuntime
+    from python.perception.occ_sparse import OccPrediction
+
+    G = DEFAULT_GRID
+    from python.sensors.cameras import load_camera_config
+    cams = rig_cams(load_camera_config())
+    rng = np.random.default_rng(11)
+    # Static posts visible to front camera + one cell behind ego that drops out of view on step 1
+    posts = np.stack([rng.uniform(-16, 16, 100), rng.uniform(4, 45, 100)], 1)
+    posts = posts[np.abs(posts[:, 0]) > 3.5]
+
+    def make_pred(step_i: int) -> OccPrediction:
+        shift = 1.2 * step_i  # 12.0 m/s over dt_sim = 0.1 s
+        pts = posts.copy()
+        pts[:, 1] -= shift
+        keys, cls, prob = [], [], []
+        for z in (0.4, 0.8, 1.2):
+            xyz = np.concatenate([pts, np.full((len(pts), 1), z)], 1)
+            ins = G.inside(xyz)
+            keys.append(G.keys_of(xyz[ins]))
+            cls.append(np.zeros(int(ins.sum()), np.uint8))
+            prob.append(np.full(int(ins.sum()), 0.9, np.float32))
+        # Add an unseen static cell on step 0 only (to test OccMemory retention & exp(-dt/tau) decay on step 1)
+        if step_i == 0:
+            mem_xyz = np.array([[0.0, 8.0, 1.2]], dtype=np.float64)
+            # Behind/outside or occluded: put at y=-12.0 where front cam cannot see it, or inside grid behind cameras
+            mem_xyz = np.array([[10.0, -6.0, 2.0]], dtype=np.float64)
+            if G.inside(mem_xyz)[0]:
+                keys.append(G.keys_of(mem_xyz))
+                cls.append(np.array([0], np.uint8))
+                prob.append(np.array([0.85], np.float32))
+        # Moving vehicle cluster (cls == 2 == VEHICLE) advancing by +0.8 m relative to ego per step
+        car_y = 20.0 - 0.8 * step_i
+        xs = np.linspace(2.5, 4.1, 4)
+        ys = np.linspace(car_y - 1.6, car_y + 1.6, 6)
+        zs = np.array([0.4, 0.8, 1.2])
+        gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+        car_xyz = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], 1)
+        ins = G.inside(car_xyz)
+        keys.append(G.keys_of(car_xyz[ins]))
+        cls.append(np.full(int(ins.sum()), 2, np.uint8))
+        prob.append(np.full(int(ins.sum()), 0.92, np.float32))
+
+        k = np.concatenate(keys)
+        c = np.concatenate(cls)
+        p = np.concatenate(prob)
+        k, idx = np.unique(k, return_index=True)
+        return OccPrediction(k, p[idx], c[idx], 0, int(k.size), (0, 0, int(k.size)))
+
+    class _StubNet:
+        def __init__(self, preds: list[OccPrediction]) -> None:
+            self.cams = cams
+            self.cam_ids = tuple(c.cam_id for c in cams)
+            self.grid = G
+            self._preds = list(preds)
+        def predict(self, _images: Any, *, max_points: int, max_coarse: int, cam_w: Any) -> OccPrediction:
+            return self._preds.pop(0)
+
+    rt = OccRuntime(_StubNet([make_pred(0), make_pred(1), make_pred(2)]), memory=True)
+    imgs = [object() for _ in cams]
+    wall_ts = [100.0, 100.3, 100.6]
+    sim_ts = [10.0, 10.1, 10.2]
+    msgs = [rt.step(imgs, tw, sim_t=ts) for tw, ts in zip(wall_ts, sim_ts)]
+
+    # M14: msg["t"] uses sim_t, not wall t
+    for msg, ts in zip(msgs, sim_ts):
+        assert math.isclose(msg["t"], ts, abs_tol=1e-6), f"msg['t']={msg['t']} != sim_t={ts}"
+
+    # M12: ego VO speed uses dt_sim=0.1 -> ~12 m/s (wall dt=0.3 would give ~4 m/s)
+    assert msgs[1]["ego"]["ok"] is True
+    assert abs(msgs[1]["ego"]["speed_mps"] - 12.0) < 2.0, f"got speed={msgs[1]['ego']['speed_mps']}"
+
+    # M15: tracker uses sim_t -> track hist timestamps are sim_ts and object speed uses dt_sim=0.1
+    assert len(rt.tracker.tracks) >= 1
+    hist_ts = [h[0] for h in rt.tracker.tracks[0].hist]
+    assert all(math.isclose(a, b, abs_tol=1e-6) for a, b in zip(hist_ts, sim_ts)), f"hist_ts={hist_ts}"
+    assert msgs[2]["objects"], "expected tracked vehicle in msg['objects']"
+    # With dt_sim=0.1 vs dt_wall=0.3, speed differs by ~3x
+    assert msgs[2]["objects"][0]["speed_mps"] > 2.0, f"got obj speed={msgs[2]['objects'][0]['speed_mps']}"
+
+    # M13: OccMemory uses dt = clock_t - prev_t (0.1 s), NOT float(t) - prev_t (90.3 s which wipes memory)
+    assert rt.memory is not None
+    # On step 1, if dt were 90.3 s, exp(-90.3/2.0) == 0 -> no remembered cells survive; with dt=0.1, cells survive.
+    # Verify explicitly on a fresh 2-step run where step 1 drops the extra static cell from raw prediction:
+    rt2 = OccRuntime(_StubNet([make_pred(0), make_pred(1)]), memory=True)
+    rt2.step(imgs, 100.0, sim_t=10.0)
+    # Keep only front cam live on step 1 so side/rear remembered cells are not overwritten by live cams
+    imgs_front_only = [object() if c.cam_id == "main" else None for c in cams]
+    rt2.step(imgs_front_only, 100.3, sim_t=10.1)
+    assert rt2.last_cells is not None
+    k_out, _c, p_out, obs_mask = rt2.last_cells
+    # Step 0 had an extra static cell at (10.0, -6.0, 2.0) absent from step 1 raw pred.
+    # Warped forward by ~1.2 m (dt=0.1s), it must survive in memory with prob ~ 0.85 * exp(-0.1/2.0) ~= 0.81.
+    # Under M13 (dt=90.3s), exp(-90.3/2.0) == 0 wipes all remembered cells.
+    unseen_probs = p_out[~obs_mask]
+    assert unseen_probs.size > 0
+    # Remembered cell has decayed prob < 0.85 (step-1 raw cells all have prob 0.90 or 0.92)
+    mem_only = unseen_probs[(unseen_probs > 0.5) & (unseen_probs < 0.88)]
+    assert mem_only.size >= 1, f"OccMemory lost decayed remembered cell (M13 dt bug); unseen_probs={unseen_probs[:10]}"
+
+
+def test_sim_t_edge_cases_and_survivor_coverage() -> None:
+    """Explicitly exercises M09, M10, M11, M16, M18, M22, M24, M25, M27, M31."""
+    from python.perception.occ_ego import EgoMotion, runtime_frame
+    from python.perception.occ_geometry import DEFAULT_GRID
+    from python.perception.occ_outputs import OccTracker, occ_outputs
+    from python.perception.occ_sparse import OccPrediction
+    from python.viz.clip_render import timestamps_of
+    from python.viz.rv_bev_densify import SRC_MEMFILL, BevMemory, densify
+    from python.viz.rv_clip_bundle import export_beamng_clip_bundle, load_clip_bundle
+    from python.viz.rv_far_view import WorldMemory
+
+    G = DEFAULT_GRID
+    rng = np.random.default_rng(13)
+    posts = np.stack([rng.uniform(-16, 16, 100), rng.uniform(-4, 48, 100)], 1)
+    posts = posts[np.abs(posts[:, 0]) > 4.0]
+
+    def make_cells(fwd_shift: float) -> tuple[np.ndarray, np.ndarray]:
+        pts = posts.copy()
+        pts[:, 1] -= fwd_shift
+        keys, cls = [], []
+        for z in (0.2, 0.6, 1.0, 1.4):
+            xyz = np.concatenate([pts, np.full((len(pts), 1), z)], 1)
+            ins = G.inside(xyz)
+            keys.append(G.keys_of(xyz[ins]))
+            cls.append(np.zeros(int(ins.sum()), np.uint8))
+        k = np.concatenate(keys)
+        c = np.concatenate(cls)
+        k, idx = np.unique(k, return_index=True)
+        return k, c[idx]
+
+    k0, c0 = make_cells(0.0)
+    k1, c1 = make_cells(1.2)
+    k2, c2 = make_cells(2.4)
+
+    # M09: inf/nan sim_t falls back to wall t (must produce finite non-zero speed, not 0.0 / inf)
+    ego_inf = EgoMotion(grid=G)
+    ego_inf.update(k0, c0, 100.0, sim_t=float("inf"))
+    est_inf = ego_inf.update(k1, c1, 100.1, sim_t=float("inf"))
+    assert est_inf.ok and abs(est_inf.speed_mps - 12.0) < 2.0, f"M09 failed: {est_inf}"
+
+    # M10: duplicate sim_t (and decreasing sim_t) must not raise ZeroDivisionError; returns ok=False then recovers
+    ego_dup = EgoMotion(grid=G)
+    ego_dup.update(k0, c0, 100.0, sim_t=10.0)
+    est_dup = ego_dup.update(k1, c1, 100.1, sim_t=10.0)
+    assert est_dup.ok is False
+    est_dec = ego_dup.update(k1, c1, 100.2, sim_t=9.5)
+    assert est_dec.ok is False
+    est_rec = ego_dup.update(k2, c2, 100.3, sim_t=9.6)
+    assert est_rec.ok is True and abs(est_rec.speed_mps - 12.0) < 2.0
+
+    # M11 + M16 + M18: runtime_frame & occ_outputs forward sim_t and tr.hist stores clock_t
+    def make_car_pred(shift: float, car_y: float) -> OccPrediction:
+        ks, cs = make_cells(shift)
+        xs = np.linspace(2.5, 4.1, 4)
+        ys = np.linspace(car_y - 1.5, car_y + 1.5, 5)
+        zs = np.array([0.4, 0.8, 1.2])
+        gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+        cxyz = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], 1)
+        ins = G.inside(cxyz)
+        ck = G.keys_of(cxyz[ins])
+        k = np.concatenate([ks, ck])
+        c = np.concatenate([cs, np.full(len(ck), 2, np.uint8)])
+        k, idx = np.unique(k, return_index=True)
+        return OccPrediction(k, np.full(len(k), 0.9, np.float32), c[idx], 0, len(k), (0, 0, len(k)))
+
+    p0 = make_car_pred(0.0, 20.0)
+    p1 = make_car_pred(1.2, 19.2)
+    tr_rf = OccTracker()
+    ego_rf = EgoMotion(grid=G)
+    runtime_frame(p0, tr_rf, ego_rf, 100.0, sim_t=10.0)
+    runtime_frame(p1, tr_rf, ego_rf, 100.3, sim_t=10.1)
+    assert len(tr_rf.tracks) >= 1
+    assert [round(h[0], 4) for h in tr_rf.tracks[0].hist] == [10.0, 10.1], f"M11/M18: {tr_rf.tracks[0].hist}"
+
+    tr_oo = OccTracker()
+    occ_outputs(p0, tr_oo, 100.0, ego_speed_mps=12.0, grid=G, sim_t=10.0)
+    occ_outputs(p1, tr_oo, 100.3, ego_speed_mps=12.0, grid=G, sim_t=10.1)
+    assert len(tr_oo.tracks) >= 1
+    assert [round(h[0], 4) for h in tr_oo.tracks[0].hist] == [10.0, 10.1], f"M16/M18: {tr_oo.tracks[0].hist}"
+
+    # M22: clip_render.timestamps_of rejects NaN/inf sim_t and falls back to row["t"]
+    ts_bad = timestamps_of([
+        {"t": 100.0, "ego": {"sim_t": float("nan")}},
+        {"t": 100.5, "ego": {"sim_t": float("inf")}},
+    ])
+    assert ts_bad == [100.0, 100.5], f"M22: {ts_bad}"
+
+    # M24 + M25: densify forwards sim_t to memory.query AND accepts t_now=None when sim_t is given
+    bm = BevMemory(max_age_s=2.0)
+    mem_pts = np.array([[4.0, 12.0, 0.2]], dtype=np.float64)
+    mem_rgb = np.array([[80, 90, 100]], dtype=np.uint8)
+    bm.ingest(mem_pts, mem_rgb, np.array([1], np.uint8), np.array([0], np.uint8), t=100.0, dynamic_ids=(), sim_t=10.0)
+    live_pts = np.array([[0.0, 6.0, 0.2]], dtype=np.float64)
+    live_rgb = np.array([[50, 60, 70]], dtype=np.uint8)
+    res_m24 = densify(
+        live_pts, live_rgb, np.array([0.2]), np.array([1], np.uint8), np.array([0], np.uint8),
+        ground_ids=(1,), dynamic_ids=(), memory=bm, t_now=1000.0, sim_t=10.5,
+    )
+    assert res_m24.stats["mem_points"] >= 1, f"M24: expected memory point, got {res_m24.stats}"
+    res_m25 = densify(
+        live_pts, live_rgb, np.array([0.2]), np.array([1], np.uint8), np.array([0], np.uint8),
+        ground_ids=(1,), dynamic_ids=(), memory=bm, t_now=None, sim_t=10.5,
+    )
+    assert res_m25.stats["mem_points"] >= 1, f"M25: expected memory point with t_now=None, sim_t=10.5, got {res_m25.stats}"
+    raised = False
+    try:
+        densify(
+            live_pts, live_rgb, np.array([0.2]), np.array([1], np.uint8), np.array([0], np.uint8),
+            ground_ids=(1,), dynamic_ids=(), memory=bm, t_now=None, sim_t=None,
+        )
+    except ValueError:
+        raised = True
+    assert raised, "densify with memory and t_now=None, sim_t=None must raise ValueError"
+
+    # M31: WorldMemory.add with empty pts prunes using clock_t (sim_t), NOT wall t_s
+    wm = WorldMemory(max_age_s=2.0)
+    wm.add(np.array([[1.0, 10.0, 0.5]]), np.array([[10, 20, 30]], np.uint8), np.array([0.2]), t_s=100.0, sim_t=10.0)
+    wm.add(np.zeros((0, 3)), np.zeros((0, 3), np.uint8), np.zeros(0), t_s=1000.0, sim_t=10.5)
+    assert len(wm) == 1, f"M31: empty add pruned using wall t_s instead of sim_t (len={len(wm)})"
+
+    # M27: export_beamng_clip_bundle uses ego.sim_t from state.jsonl, NOT wall row["t"]
+    import cv2
+    with tempfile.TemporaryDirectory() as td:
+        cdir = Path(td) / "clip"
+        odir = Path(td) / "out"
+        (cdir / "raw" / "main").mkdir(parents=True)
+        dummy = np.full((16, 24, 3), 120, dtype=np.uint8)
+        rows = []
+        for idx, (tw, ts) in enumerate([(1795583942.0, 10.0), (1795583942.3, 10.1)]):
+            rel = f"raw/main/{idx:06d}.png"
+            cv2.imwrite(str(cdir / rel), dummy)
+            rows.append({
+                "i": idx,
+                "t": tw,
+                "ego": {
+                    "sim_t": ts,
+                    "pos": [0.0, float(idx), 0.0],
+                    "dir": [0.0, 1.0, 0.0],
+                    "up": [0.0, 0.0, 1.0],
+                    "speed_mps": 10.0,
+                    "yaw_rate": 0.0,
+                },
+                "cams": {
+                    "main": {
+                        "file": rel,
+                        "resolution": [24, 16],
+                        "K": [20.0, 20.0, 12.0, 8.0],
+                        "pos_m": [0.0, 1.0, 1.3],
+                        "fov_v": 60.0,
+                    }
+                },
+            })
+        (cdir / "state.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        export_beamng_clip_bundle(cdir, odir, max_frames=2, stride=4)
+        loaded = load_clip_bundle(odir)
+        exported_ts = [float(f.ego_pose.t_s) for f in loaded.frames]
+        assert exported_ts == [10.0, 10.1], f"M27: expected [10.0, 10.1], got {exported_ts}"
+
+
 ALL_TESTS = [
+    test_live_path_end_to_end_sim_t_propagation,
+    test_occ_runtime_step_with_sim_t_and_mutants,
+    test_sim_t_edge_cases_and_survivor_coverage,
     test_frame_slot_sim_t_helpers_and_bundle_propagation,
     test_wall_clock_jitter_vs_sim_t_vo_wheelspeed_error,
     test_perception_occ_ego_and_tracker_use_sim_t_with_wall_fallback,

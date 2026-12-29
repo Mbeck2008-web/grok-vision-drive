@@ -210,7 +210,9 @@ class OccTracker:
             tr.hist = new
 
     def update(self, objs: Sequence[Mapping[str, Any]], t: float, *, ego_speed_mps: float = 0.0, ego_yaw_rate: float = 0.0, sim_t: float | None = None) -> list[dict[str, Any]]:
-        clock_t = float(sim_t) if (sim_t is not None and not isinstance(sim_t, bool) and math.isfinite(float(sim_t))) else float(t)
+        from python.sensors.frame_slot import resolve_temporal_t
+
+        clock_t, _ = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
         if self._t is not None:
             self._compensate(max(0.0, clock_t - self._t), float(ego_speed_mps), float(ego_yaw_rate))
         self._t = clock_t

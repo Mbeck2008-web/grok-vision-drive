@@ -1247,6 +1247,8 @@ class ScenePrediction:
     # depth_hires only: (B, 1, 48, 64) far/sky logit beside the 48x64 aux_depth.
     aux_depth_far: Any = None
     aux_sem_logits: Any = None
+    # Opt-in B36 LaneDrivableHead logits: (B, 3, 48, 64) off SharedStem pyramid (default OFF).
+    lane_drivable_logits: Any = None
     road_edge: Any = None
     # Training-only stop-line scalar (y_m, valid). Not an ONNX output.
     stop_line: Any = None
@@ -1587,6 +1589,7 @@ def _scene_loss_body(
     laplace_uncert: bool = False,
     lead_weight: float = 1.0,
     plan_weight: float = 1.0,
+    lane_drivable_weight: float = 1.0,
 ) -> dict[str, Any]:
     if torch is None:
         raise ImportError("PyTorch is not installed")
@@ -1858,6 +1861,20 @@ def _scene_loss_body(
             )
             aux_sem_term = ce
         total = total + float(aux_sem_weight) * aux_sem_term
+    lane_drivable_term = zero.clone()
+    if (
+        float(lane_drivable_weight) > 0.0
+        and getattr(pred, "lane_drivable_logits", None) is not None
+        and "lane_drivable" in target
+        and "lane_drivable_valid" in target
+    ):
+        from python.train.lane_drivable import lane_drivable_loss
+
+        ld_parts = lane_drivable_loss(
+            pred.lane_drivable_logits.to(device=device, dtype=dtype), target
+        )
+        lane_drivable_term = ld_parts["total"]
+        total = total + float(lane_drivable_weight) * lane_drivable_term
     out = {
         "points": points,
         "class": classes,
@@ -1870,6 +1887,7 @@ def _scene_loss_body(
         "stop_line": stop_line_term,
         "aux_depth": aux_depth_term,
         "aux_sem": aux_sem_term,
+        "lane_drivable": lane_drivable_term,
         "total": total,
         # Unweighted parts of lane_gt, for the val line. Not in LOSS_TERMS.
         "lane_reg": lane_reg,
@@ -1977,6 +1995,7 @@ def scene_loss(
     laplace_uncert: bool = False,
     lead_weight: float = 1.0,
     plan_weight: float = 1.0,
+    lane_drivable_weight: float = 1.0,
 ) -> dict[str, Any]:
     """Smooth-L1 on points, cross-entropy on class and lamps, match on objects and signs.
 
@@ -2002,6 +2021,7 @@ def scene_loss(
         laplace_uncert=laplace_uncert,
         lead_weight=lead_weight,
         plan_weight=plan_weight,
+        lane_drivable_weight=lane_drivable_weight,
     )
 
 
@@ -2064,6 +2084,7 @@ if torch is not None:
             route_cond: bool = False,
             *,
             depth_hires: bool = False,
+            lane_drivable: bool = False,
             sector_tokens: Any = None,
             plan_head: bool = False,
             plan_steps: int = PLAN_STEPS,
@@ -2171,6 +2192,15 @@ if torch is not None:
                 self.pause_arch = arch + f":aux={self.aux_h}x{self.aux_w}"
                 if self.depth_hires:
                     self.pause_arch += ARCH_TOKEN
+            # Opt-in B36 LaneDrivableHead on SharedStem pyramid (default OFF).
+            self.lane_drivable = bool(lane_drivable)
+            if self.lane_drivable:
+                from python.train.lane_drivable import ARCH_TOKEN as LD_ARCH_TOKEN, build_lane_drivable_head
+
+                ld_stage_channels = tuple(int(m.out_channels) for m in self.stem.conv if isinstance(m, nn.Conv2d))
+                self.lane_drivable_head = build_lane_drivable_head(ld_stage_channels)
+                arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
+                self.pause_arch = arch + LD_ARCH_TOKEN
             if self.road_edge:
                 self.road_edge_head = nn.Linear(hidden, int(ROAD_EDGE_DIM))
                 arch = getattr(self, "pause_arch", checkpoint_arch(self.cams))
@@ -2379,6 +2409,8 @@ if torch is not None:
             pred = _heads_batch(self, feat, cond, lookahead)
             if bool(getattr(self, "aux_sensors", False)) and main_feat is not None:
                 _aux_dense(self, main_feat, pred)
+            if bool(getattr(self, "lane_drivable", False)) and main_feat is not None:
+                pred.lane_drivable_logits = self.lane_drivable_head(main_feat)
             end_state = SceneState(h=h_new, tokens=tokens_ring, mask=mask_ring)
             return pred, end_state, end_state
 
@@ -2423,6 +2455,8 @@ if torch is not None:
             pred = _heads_batch(self, feat, cond, lookahead)
             if bool(getattr(self, "aux_sensors", False)) and main_feat is not None:
                 _aux_dense(self, main_feat, pred)
+            if bool(getattr(self, "lane_drivable", False)) and main_feat is not None:
+                pred.lane_drivable_logits = self.lane_drivable_head(main_feat)
             return pred, SceneState(h=h_new, tokens=new_tokens, mask=new_mask)
 
         def _encode(self, image: Any) -> Any:
@@ -2446,11 +2480,11 @@ if torch is not None:
                 if sec.wide:
                     narrow = 256 if self.scale >= 0.999 else max(1, int(round(256 * self.scale)))
                     crop = _letterbox_wide(crop, self.canvas_h, narrow)
-                if bool(getattr(self, "aux_sensors", False)) and str(sec.cam_id) == "main":
-                    if bool(getattr(self, "depth_hires", False)):
+                if (bool(getattr(self, "aux_sensors", False)) or bool(getattr(self, "lane_drivable", False))) and str(sec.cam_id) == "main":
+                    if bool(getattr(self, "depth_hires", False)) or bool(getattr(self, "lane_drivable", False)):
                         from python.train.depth_hires import stem_pyramid
 
-                        # Same ops as stem.features; every stage kept for the decoder.
+                        # Same ops as stem.features; every stage kept for shared FPN decoders.
                         main_feat = stem_pyramid(self.stem, crop)
                         feat_map = main_feat[-1]
                     else:
@@ -2477,7 +2511,7 @@ if torch is not None:
             pred.aux_depth_far = far
             top = main_feat[-1]
         else:
-            top = main_feat
+            top = main_feat[-1] if isinstance(main_feat, (list, tuple)) else main_feat
             pred.aux_depth = functional.adaptive_avg_pool2d(net.aux_depth_head(top), (net.aux_h, net.aux_w))
         pred.aux_sem_logits = functional.adaptive_avg_pool2d(net.aux_sem_head(top), (net.aux_h, net.aux_w))
 
@@ -2701,6 +2735,7 @@ if torch is not None:
             "aux_depth",
             "aux_depth_far",
             "aux_sem_logits",
+            "lane_drivable_logits",
             "road_edge",
             "stop_line",
             "lanes_scale",

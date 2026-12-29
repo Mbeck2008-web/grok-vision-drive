@@ -969,6 +969,7 @@ def _prediction_at(pred: ScenePrediction, index: int) -> ScenePrediction:
         "aux_depth",
         "aux_depth_far",
         "aux_sem_logits",
+        "lane_drivable_logits",
         "road_edge",
         "stop_line",
         "lanes_scale",
@@ -1000,6 +1001,8 @@ def _loss_terms(net: Any) -> tuple[str, ...]:
         extra.append("lead_forecast")
     if bool(getattr(net, "aux_sensors", False)):
         extra.extend(("aux_depth", "aux_sem"))
+    if bool(getattr(net, "lane_drivable", False)):
+        extra.append("lane_drivable")
     return tuple(LOSS_TERMS) + tuple(extra)
 
 
@@ -2845,6 +2848,7 @@ def train_directory(
     use_road_edge = bool(train_heads) and "road_edge" in train_heads
     use_stop_line = bool(train_heads) and "stop_line" in train_heads
     use_depth_hires = bool(train_heads) and "depth_hires" in train_heads
+    use_lane_drivable = bool(train_heads) and "lane_drivable" in train_heads
     use_aux_sensors = bool(aux_depth) or bool(aux_sem) or bool(aux_measure)
     # Stage 2b scores missed / false brakes on the holdout every pass (python/train/stop_pred.py); stage 7 re-measures
     # them for the non-regression gate when it can. Needs the ctl head (its h=0 throttle / brake) and the sign GT.
@@ -2866,6 +2870,8 @@ def train_directory(
         raise SystemExit("--heads ...,depth_hires needs --aux-depth (it replaces the 12x16 aux_depth grid)")
     if use_stop_line and backbone not in ("", "scratch"):
         raise SystemExit("stop_line is wired into the scratch net only (--backbone scratch)")
+    if use_lane_drivable and backbone not in ("", "scratch"):
+        raise SystemExit("lane_drivable is wired into the scratch SharedStem only (--backbone scratch)")
     if (laplace_uncert or lead_forecast) and backbone not in ("", "scratch"):
         raise SystemExit("--laplace-uncert / --lead-forecast are wired into the scratch net only (--backbone scratch)")
     if plan_head and backbone not in ("", "scratch"):
@@ -3294,6 +3300,7 @@ def train_directory(
                     stop_line=use_stop_line,
                     route_cond=bool(route_cond),
                     depth_hires=use_depth_hires,
+                    lane_drivable=use_lane_drivable,
                     sector_tokens=sector_tokens,
                     laplace_uncert=bool(laplace_uncert),
                     lead_forecast=bool(lead_forecast),
@@ -3588,6 +3595,7 @@ def train_directory(
             **({"ctl_loss": ctl_kind} if ctl_kind != "huber" else {}),
             **({"route_cond": True} if route_cond else {}),
             **({"sector_tokens": net.sector_tokens_cfg.to_dict()} if getattr(net, "sector_tokens_cfg", None) is not None else {}),
+            **({"lane_drivable": True} if use_lane_drivable else {}),
             **({"laplace_uncert": True} if laplace_uncert else {}),
             **({"lead_forecast": True} if lead_forecast else {}),
             **({"plan_head": True, "plan_steps": int(getattr(net, "plan_steps", 0) or 0)} if plan_head else {}),

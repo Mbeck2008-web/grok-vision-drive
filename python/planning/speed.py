@@ -64,16 +64,24 @@ def _negative_number(x: Any) -> bool:
     return False
 
 
+def _valid_ttc(x: Any) -> bool:
+    if isinstance(x, bool) or not _is_numeric(x):
+        return False
+    try:
+        return math.isfinite(float(x)) and bool(x >= 0)
+    except OverflowError:
+        return False
+
+
 def _merge_conservative_ttc(base_ttc: float | None, sf_ttc: float | None) -> float | None:
-    if sf_ttc is None:
+    # Ignore invalid scene-flow values; never replace an invalid existing base.
+    if not isinstance(sf_ttc, numbers.Real) or not _valid_ttc(sf_ttc):
         return base_ttc
     if base_ttc is None:
         return sf_ttc
-    if _bad_number(base_ttc) or _negative_number(base_ttc):
-        return base_ttc
-    if _bad_number(sf_ttc) or _negative_number(sf_ttc):
+    if _valid_ttc(base_ttc) and sf_ttc < base_ttc:
         return sf_ttc
-    return sf_ttc if _below(sf_ttc, float(base_ttc)) else base_ttc
+    return base_ttc
 
 
 def plan_speed(
@@ -124,7 +132,7 @@ def plan_speed(
 
     if use_sceneflow_ttc:
         # Strictly conservative opt-in fusion: can only lower target_v / TTC or escalate AEB.
-        if sf_aeb in _AEB_SEVERITY and _AEB_SEVERITY[sf_aeb] > _AEB_SEVERITY.get(eff_aeb, 0):
+        if isinstance(sf_aeb, str) and sf_aeb in _AEB_SEVERITY and _AEB_SEVERITY[sf_aeb] > _AEB_SEVERITY.get(eff_aeb, 0):
             eff_aeb = sf_aeb
         eff_ttc = _merge_conservative_ttc(eff_ttc, sf_ttc_lead)
         sf_target = _apply_ttc_aeb(base_target, eff_ttc, eff_aeb)

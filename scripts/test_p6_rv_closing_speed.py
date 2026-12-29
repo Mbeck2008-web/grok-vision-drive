@@ -225,12 +225,146 @@ def test_plan_speed_opt_in_sceneflow_strictly_conservative() -> None:
     assert nan_sf.target_v is not None and nan_sf.target_v <= base.target_v
 
 
+def _same_value(a, b) -> bool:
+    return type(a) is type(b) and repr(a) == repr(b)
+
+
+def test_plan_speed_sceneflow_grid() -> None:
+    import decimal
+    from python.planning.speed import plan_speed
+
+    values = [
+        None, float("nan"), float("inf"), float("-inf"), 0, -0.0, -1, 0.5,
+        3.9, 4, 10, 1e300, True, decimal.Decimal("NaN"), np.float32("nan"), np.float64(2.0),
+    ]
+    severity = {"off": 0, "warn": 1, "brake": 2}
+
+    def numeric_ttc(x) -> bool:
+        return x is not None and math.isfinite(float(x)) and float(x) >= 0.0
+
+    count = 0
+    for ego in (0, 10, 30):
+        for curvature in (0, 0.01):
+            for base_ttc in values:
+                for aeb in ("off", "warn", "brake"):
+                    kw = dict(ego_speed_mps=ego, curvature=curvature, ttc_lead=base_ttc, aeb=aeb)
+                    plain = plan_speed(**kw)
+                    base_ok = numeric_ttc(base_ttc) and base_ttc is not True
+                    for sf in values:
+                        sf_ok = numeric_ttc(sf) and sf is not True
+                        if not sf_ok:
+                            expected = base_ttc
+                        elif base_ttc is None:
+                            expected = sf
+                        elif base_ok and sf < base_ttc:
+                            expected = sf
+                        else:
+                            expected = base_ttc
+                        for sf_aeb in ("off", "warn", "brake", "bogus", None, True):
+                            count += 1
+                            off = plan_speed(**kw, sf_ttc_lead=sf, sf_aeb=sf_aeb, use_sceneflow_ttc=False)
+                            on = plan_speed(**kw, sf_ttc_lead=sf, sf_aeb=sf_aeb, use_sceneflow_ttc=True)
+                            ctx = (ego, curvature, base_ttc, aeb, sf, sf_aeb, on, off)
+                            assert on.target_v is not None and not math.isnan(on.target_v), ctx
+                            assert on.target_v <= plain.target_v, ctx
+                            assert all(
+                                _same_value(getattr(off, k), getattr(plain, k))
+                                for k in ("target_v", "ttc_lead", "aeb")
+                            ), ctx
+                            if numeric_ttc(base_ttc):
+                                assert numeric_ttc(on.ttc_lead) and on.ttc_lead <= base_ttc, ctx
+                            assert _same_value(on.ttc_lead, expected), ctx
+                            expected_aeb = aeb
+                            if isinstance(sf_aeb, str) and sf_aeb in severity and severity[sf_aeb] > severity[aeb]:
+                                expected_aeb = sf_aeb
+                            assert on.aeb == expected_aeb, ctx
+                            assert severity[on.aeb] >= severity[plain.aeb], ctx
+    assert count == 27648
+
+
+def test_plan_speed_sceneflow_invalid_types() -> None:
+    import decimal
+    from python.planning.speed import _AEB_SEVERITY, plan_speed
+
+    kw = dict(ego_speed_mps=10.0, curvature=0.0, aeb="off")
+    for bad in ("1", b"1", 1j, [], {}, decimal.Decimal("2"), 10 ** 400, False, np.bool_(True), np.bool_(False)):
+        for base_ttc in (None, 5.0):
+            out = plan_speed(**kw, ttc_lead=base_ttc, sf_ttc_lead=bad, use_sceneflow_ttc=True)  # type: ignore[arg-type]
+            assert _same_value(out.ttc_lead, base_ttc), (bad, base_ttc, out)
+            assert out.target_v == 18.0
+
+    # Hashing: True == 1, but all AEB dictionary keys are strings.
+    assert hash(True) == hash(1)
+    assert all(isinstance(k, str) for k in _AEB_SEVERITY)
+    assert True not in _AEB_SEVERITY and 1 not in _AEB_SEVERITY
+    base = plan_speed(**kw, ttc_lead=10.0)
+    for bad_aeb in (True, False, np.bool_(True), 1, 2, "bogus", "", None, b"brake", ["brake"], {"brake": 1}):
+        out = plan_speed(**kw, ttc_lead=10.0, sf_aeb=bad_aeb, use_sceneflow_ttc=True)  # type: ignore[arg-type]
+        assert out == base, (bad_aeb, out)
+    assert plan_speed(**kw, ttc_lead=10.0, sf_aeb="warn", use_sceneflow_ttc=True).aeb == "warn"
+
+    # A valid Decimal base is still numeric and may only be tightened.
+    out = plan_speed(**kw, ttc_lead=decimal.Decimal("5"), sf_ttc_lead=2, use_sceneflow_ttc=True)  # type: ignore[arg-type]
+    assert out.ttc_lead == 2
+    out = plan_speed(**kw, ttc_lead=decimal.Decimal("1"), sf_ttc_lead=2, use_sceneflow_ttc=True)  # type: ignore[arg-type]
+    assert out.ttc_lead == decimal.Decimal("1")
+
+
+def test_merge_conservative_ttc_preserves_nonnumeric_base() -> None:
+    from python.planning.speed import _merge_conservative_ttc
+
+    for bad_base in ("5", "unknown", [5], object()):
+        assert _merge_conservative_ttc(bad_base, 2.0) is bad_base  # type: ignore[arg-type]
+
+
+def test_world_memory_invalid_pdyn_is_excluded() -> None:
+    from python.viz.rv_far_view import WorldMemory
+
+    probs = [float("nan"), float("inf"), float("-inf"), -0.1, -1.0, 0.0, 0.2, 0.5, 0.51, 1.0, 1.01]
+    expected = [True, True, True, True, True, False, False, False, True, True, True]
+    n = len(probs)
+    pts = np.array([[5.0 * i, 10.0, 1.0] for i in range(n)], dtype=np.float64)
+    rgb = np.zeros((n, 3), np.uint8)
+    foot = np.full(n, 0.1)
+    for dtype in (np.float32, np.float64):
+        arr = np.asarray(probs, dtype=dtype)
+        assert WorldMemory._vehicle_mask(arr, n).tolist() == expected
+        wm = WorldMemory(voxel_m=0.25, veh_margin_m=1.0)
+        assert wm.add(pts, rgb, foot, 1.0, vehicle=arr) == 3
+        assert sorted(wm.points()[0][:, 0].tolist()) == [25.0, 30.0, 35.0]
+
+    bool_mask = np.array([i % 2 == 0 for i in range(n)], dtype=bool)
+    assert WorldMemory._vehicle_mask(bool_mask, n).tolist() == bool_mask.tolist()
+    wm = WorldMemory(voxel_m=0.25, veh_margin_m=1.0)
+    assert wm.add(pts, rgb, foot, 1.0, vehicle=bool_mask) == 5
+
+    # Scalar masks broadcast, as they did before PR 2.
+    for scalar, excluded in (
+        (True, True), (False, False), (np.bool_(True), True), (np.bool_(False), False),
+        (np.array(True), True), (0.9, True), (0.1, False), (float("nan"), True),
+    ):
+        assert WorldMemory._vehicle_mask(scalar, n).tolist() == [excluded] * n
+        wm = WorldMemory(voxel_m=0.25, veh_margin_m=1.0)
+        assert wm.add(pts, rgb, foot, 1.0, vehicle=scalar) == (0 if excluded else n)
+
+    # A mixed list is converted to floats and uses the same probability rules.
+    mixed = [False, float("nan"), -1.0, 2.0, 0.2, True]
+    assert WorldMemory._vehicle_mask(mixed, 6).tolist() == [False, True, True, True, False, True]
+    wm = WorldMemory(voxel_m=0.25, veh_margin_m=1.0)
+    assert wm.add(pts[:6], rgb[:6], foot[:6], 1.0, vehicle=mixed) == 2
+    assert wm.points()[0][:, 0].tolist() == [0.0, 20.0]
+
+
 def _run_all() -> int:
     tests = [
         test_world_memory_float_pdyn_gating_and_backward_compat,
         test_world_memory_vel3d_motion_compensation,
         test_corridor_closing_speed_and_ttc,
         test_plan_speed_opt_in_sceneflow_strictly_conservative,
+        test_plan_speed_sceneflow_grid,
+        test_plan_speed_sceneflow_invalid_types,
+        test_merge_conservative_ttc_preserves_nonnumeric_base,
+        test_world_memory_invalid_pdyn_is_excluded,
     ]
     for fn in tests:
         fn()

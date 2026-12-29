@@ -914,11 +914,16 @@ class WorldMemory:
             raise ValueError(f"p_dyn_thresh must be in (0, 1), got {p_dyn_thresh!r}")
         if vehicle is None:
             return np.zeros(n, bool)
-        arr = np.asarray(vehicle).reshape(-1)
+        arr = np.asarray(vehicle)
+        if arr.ndim == 0:
+            arr = np.broadcast_to(arr, (n,))
+        else:
+            arr = arr.reshape(-1)
         if arr.shape[0] != n:
             raise ValueError(f"vehicle mask length {arr.shape[0]} disagrees with points length {n}")
         if np.issubdtype(arr.dtype, np.floating):
-            return np.isfinite(arr) & (arr > thr)
+            # Unknown or out-of-range probabilities are excluded rather than stored as static.
+            return ~(arr >= 0.0) | (arr > thr)
         return arr.astype(bool)
 
     def add(

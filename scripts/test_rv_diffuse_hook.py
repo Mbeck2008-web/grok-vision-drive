@@ -17,8 +17,10 @@ C1  call site: hook runs on the final scene BEFORE ribbon/ego/HUD overlays; tri 
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import contextlib
+import io
 import importlib.util
 import json
 import os
@@ -26,6 +28,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import tokenize
+import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -445,6 +449,106 @@ def _h7_forbidden(value) -> bool:
     return any(t in v for t in _H7_TOKENS)
 
 
+def _h7_inert_identifier(name: str) -> bool:
+    """A local name such as rv_diffuse_enabled is not a reference to the diffusion module."""
+    v = name.casefold()
+    return (v != "rv_diffuse" and v.isidentifier() and "rv_diffuse" in v
+            and "smoothhook" not in v and "gvd.rv_" not in v)
+
+
+def _h7_docs(tree) -> set[int]:
+    return {id(n.value) for n in ast.walk(tree)
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)}
+
+
+def _h7_content_lines(data: bytes):
+    """Return a parser mapping added line numbers to executable content; None means scan raw text."""
+    try:
+        tree = ast.parse(data)
+        text = data.decode("utf-8-sig")
+        lines = text.split("\n")
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (SyntaxError, ValueError, UnicodeError, tokenize.TokenError, IndentationError, RecursionError):
+        return None
+
+    docs = _h7_docs(tree)
+    masked = [list(line) for line in lines]
+
+    def mask(start, end):
+        for row in range(start[0], end[0] + 1):
+            if 1 <= row <= len(masked):
+                line = masked[row - 1]
+                left = start[1] if row == start[0] else 0
+                right = end[1] if row == end[0] else len(line)
+                for col in range(left, min(right, len(line))):
+                    line[col] = " "
+
+    def char_col(row, byte_col):
+        return len(lines[row - 1].encode("utf-8")[:byte_col].decode("utf-8", "ignore"))
+
+    # Strings that supply a loader or an import remain part of the line-level content check.
+    loader_strings = set()
+    load_names = {"import_module", "__import__", "spec_from_file_location", "run_module", "run_path",
+                  "exec", "eval", "compile", "find_spec", "resolve_name", "locate", "exec_module",
+                  "SourceFileLoader", "load_module", "get_loader", "insert", "append", "extend"}
+    bindings = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            for a in n.names:
+                if a.name in load_names:
+                    load_names.add(a.asname or a.name)
+        elif isinstance(n, ast.Assign):
+            for t in n.targets:
+                for nt in ast.walk(t):
+                    if isinstance(nt, ast.Name):
+                        bindings.setdefault(nt.id, []).append(n.value)
+
+    def collect(n, seen):
+        for part in ast.walk(n):
+            if isinstance(part, ast.Constant) and isinstance(part.value, (str, bytes)):
+                loader_strings.add(id(part))
+            elif isinstance(part, ast.Name) and part.id not in seen:
+                seen.add(part.id)
+                for value in bindings.get(part.id, []):
+                    collect(value, seen)
+
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            f = n.func
+            name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
+            if name in load_names or isinstance(f, (ast.Call, ast.Subscript)) or "sys.path" in ast.unparse(f):
+                for a in list(n.args) + [k.value for k in n.keywords]:
+                    collect(a, set())
+
+    inert_strings = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Constant) or not isinstance(n.value, (str, bytes)):
+            continue
+        start = (n.lineno, char_col(n.lineno, n.col_offset))
+        end = (n.end_lineno, char_col(n.end_lineno, n.end_col_offset))
+        if id(n) in docs:
+            mask(start, end)
+        elif id(n) not in loader_strings:
+            value = n.value.decode("utf-8", "replace") if isinstance(n.value, bytes) else n.value
+            v = value.casefold()
+            if "gvd.rv_" in v and "rv_diffuse" not in v and "smoothhook" not in v:
+                inert_strings.append((start, end))
+    for start, end in inert_strings:
+        mask(start, end)
+
+    # Import names are the module itself; every other identifier is only a local name.
+    import_lines = set()
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            import_lines.update(range(n.lineno, n.end_lineno + 1))
+    for t in tokens:
+        if t.type == tokenize.COMMENT:
+            mask(t.start, t.end)
+        elif t.type == tokenize.NAME and _h7_inert_identifier(t.string) and t.start[0] not in import_lines:
+            mask(t.start, t.end)
+    return ["".join(line) for line in masked]
+
+
 def _h7_gvd_module(value) -> bool:
     if not isinstance(value, str):
         return False
@@ -576,6 +680,23 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                     return chr(a[0])
                 if isinstance(n.func, ast.Name) and n.func.id in ("str", "bytes") and len(a) == 1 and not kw and isinstance(a[0], (str, int)):
                     return str(a[0]) if n.func.id == "str" else U
+                fn = {x for x in symbols(n.func)}
+                fn |= {x[len("builtins."):] for x in fn if x.startswith("builtins.")}
+                if fn & {"codecs.decode", "codecs.encode"} and len(a) in (1, 2):
+                    import codecs
+                    encoding = a[1] if len(a) == 2 else kw.get("encoding", "utf-8")
+                    if len(a) == 2 and kw:
+                        return U
+                    if set(kw) - {"encoding", "errors"}:
+                        return U
+                    func = codecs.decode if "codecs.decode" in fn else codecs.encode
+                    return func(a[0], encoding, kw.get("errors", "strict"))
+                if fn & {"base64.b64decode", "base64.urlsafe_b64decode", "base64.standard_b64decode"} and len(a) == 1 and not kw:
+                    import base64
+                    decode = base64.urlsafe_b64decode if "base64.urlsafe_b64decode" in fn else base64.b64decode
+                    return decode(a[0])
+                if "str.maketrans" in fn and 1 <= len(a) <= 3 and not kw:
+                    return str.maketrans(*a)
                 if isinstance(n.func, ast.Attribute):
                     method = n.func.attr
                     if method == "fromhex" and isinstance(n.func.value, ast.Name) and n.func.value.id == "bytes" and len(a) == 1 and not kw:
@@ -586,6 +707,8 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                             return obj.join(a[0])
                         if method == "format":
                             return obj.format(*a, **kw)
+                        if method == "translate" and len(a) == 1 and not kw and isinstance(a[0], (dict, str)):
+                            return obj.translate(a[0])
                         if method in ("lower", "upper", "casefold", "encode", "replace", "strip", "lstrip", "rstrip"):
                             return getattr(obj, method)(*a, **kw)
                     if isinstance(obj, bytes):
@@ -599,33 +722,88 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
 
     def symbols(n) -> set[str]:
         if isinstance(n, ast.Name):
-            return set(aliases.get(n.id, {n.id}))
+            return {"builtins" if x == "__builtins__" else x for x in aliases.get(n.id, {n.id})}
         if isinstance(n, ast.Attribute):
-            return {s + "." + n.attr for s in symbols(n.value)}
-        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute):
-            if "sys.modules" in symbols(n.value):
-                v = fold(n.slice)
-                if isinstance(v, str):
-                    return {v}
+            return {x + "." + n.attr for x in symbols(n.value)}
+        if isinstance(n, ast.Subscript):
+            v = fold(n.slice)
+            if not isinstance(v, str):
+                return set()
+            out = set()
+            for x in symbols(n.value):
+                if x == "sys.modules":
+                    out.add("builtins" if v == "__builtins__" else v)
+                elif x == "@globals":
+                    out.add(v if v != "__builtins__" else "builtins")
+                    if v in aliases:
+                        out.update(aliases[v])
+                elif x == "@dict:builtins" or (x == "builtins" and isinstance(n.value, ast.Name) and n.value.id == "__builtins__"):
+                    out.add("builtins." + v)
+                elif x.startswith("@dict:"):
+                    out.add(x[len("@dict:"):] + "." + v)
+            return out
         if isinstance(n, ast.Call):
-            fs = symbols_no_nested(n.func)
-            if fs & {"getattr", "builtins.getattr"}:
-                obj = n.args[0] if n.args else None
-                attr = fold(arg(n, 1, "name"))
-                if obj is not None and isinstance(attr, str):
-                    return {s + "." + attr for s in symbols(obj)}
+            fs = symbols(n.func)
+            out = set()
+
+            def first():
+                return fold(n.args[0]) if n.args else U
+
+            def setter(values):
+                out.update("builtins" if x == "__builtins__" else x for x in values)
+
+            for f in fs:
+                if f in ("getattr", "builtins.getattr") and n.args:
+                    attr = fold(arg(n, 1, "name"))
+                    if isinstance(attr, str):
+                        out.update(x + "." + attr for x in symbols(n.args[0]))
+                elif f in ("sys.modules.get", "sys.modules.__getitem__"):
+                    v = fold(arg(n, 0, "key"))
+                    if isinstance(v, str):
+                        setter({v})
+                elif f in ("globals", "locals", "builtins.globals", "builtins.locals") and not n.args:
+                    out.add("@globals")
+                elif f in ("vars", "builtins.vars"):
+                    if n.args:
+                        out.update("@dict:" + x for x in symbols(n.args[0]))
+                    else:
+                        out.add("@globals")
+                elif f.endswith(".__getattribute__"):
+                    v = first()
+                    if isinstance(v, str):
+                        out.add(f[:-len(".__getattribute__")] + "." + v)
+                elif f in ("@globals.get", "@globals.__getitem__"):
+                    v = first()
+                    if isinstance(v, str):
+                        setter({v})
+                        out.update(aliases.get(v, set()))
+                elif f.startswith("@dict:") and f.endswith((".get", ".__getitem__")):
+                    v = first()
+                    if isinstance(v, str):
+                        out.add(f[len("@dict:"):].rsplit(".", 1)[0] + "." + v)
+            # Module dictionaries accessed as module.__dict__['name'].
+            return out
         return set()
 
-    def symbols_no_nested(n):
-        if isinstance(n, ast.Call):
-            return set()
-        return symbols(n)
+    # Aliases are propagated across assignments; attribute dictionaries are normalized below.
+    original_symbols = symbols
+
+    def symbols(n) -> set[str]:
+        out = original_symbols(n)
+        normalized = set()
+        for x in out:
+            if x.endswith(".__dict__"):
+                normalized.add(x)
+                normalized.add("@dict:" + x[:-len(".__dict__")])
+            else:
+                normalized.add(x)
+        return normalized
 
     for _ in range(len(assignments) + 1):
         changed = False
         for name, value in assignments:
             if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)) or (
-                isinstance(value, ast.Call) and symbols_no_nested(value.func) & {"getattr", "builtins.getattr"}
+                isinstance(value, ast.Call) and symbols(value)
             ):
                 new = set(aliases.get(name, set())) | symbols(value)
                 if new != aliases.get(name, set()):
@@ -635,6 +813,7 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             break
 
     findings: list[tuple[str, str, int]] = []
+    docs = _h7_docs(tree)
 
     def add(kind, n, value):
         findings.append((kind, str(value), getattr(n, "lineno", 0)))
@@ -651,6 +830,36 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
         "exec": ((0, "object"),),
         "eval": ((0, "source"),),
         "compile": ((0, "source"),),
+        "find_spec": ((0, "name"),),
+        "resolve_name": ((0, "name"),),
+        "locate": ((0, "path"),),
+        "get_loader": ((0, "module_or_name"),),
+        "get_data": ((0, "package"),),
+        "SourceFileLoader": ((0, "fullname"), (1, "path")),
+        "SourcelessFileLoader": ((0, "fullname"), (1, "path")),
+        "runpy": ((0, "mod_name"),),
+        "zipimporter": ((0, "archivepath"),),
+        "load_module": ((0, "fullname"),),
+        "load_dynamic": ((0, "name"), (1, "path")),
+        "imp_find_module": ((0, "name"),),
+    }
+
+    extra_loaders = {
+        "importlib.util.find_spec": "find_spec",
+        "importlib.machinery.PathFinder.find_spec": "find_spec",
+        "pkgutil.resolve_name": "resolve_name",
+        "pkgutil.get_loader": "get_loader",
+        "pkgutil.get_data": "get_data",
+        "pydoc.locate": "locate",
+        "importlib.machinery.SourceFileLoader": "SourceFileLoader",
+        "importlib.machinery.SourcelessFileLoader": "SourcelessFileLoader",
+        "importlib.machinery.ExtensionFileLoader": "SourceFileLoader",
+        "zipimport.zipimporter": "zipimporter",
+        "imp.load_source": "SourceFileLoader",
+        "imp.load_compiled": "SourceFileLoader",
+        "imp.load_dynamic": "load_dynamic",
+        "imp.find_module": "imp_find_module",
+        "importlib.machinery.FileFinder": "zipimporter",
     }
 
     def loader(n):
@@ -660,10 +869,18 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                 return last
             if s in ("exec", "eval", "compile"):
                 return s
+            if s in extra_loaders:
+                return extra_loaders[s]
+            if guarded and (s.startswith("runpy.") or s == "runpy.run_path"):
+                return "runpy"
+            if guarded and last in ("SourceFileLoader", "SourcelessFileLoader", "zipimporter") and s == last:
+                return last
+            if guarded and last == "load_module":
+                return "load_module"
         return None
 
     def loader_module(n):
-        return any(s == "importlib" or s.startswith("importlib.") or s in ("runpy", "builtins")
+        return any(s == "importlib" or s.startswith("importlib.") or s in ("runpy", "builtins", "pkgutil", "pydoc", "zipimport", "imp")
                    for s in symbols(n))
 
     def path_points_to_gvd(n, seen=None):
@@ -702,12 +919,18 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
             if n.id.casefold() == "smoothhook":
                 add("reference", n, n.id)
         elif isinstance(n, ast.Attribute):
-            if _h7_forbidden(n.attr):
+            if _h7_forbidden(n.attr) and not _h7_inert_identifier(n.attr):
                 add("attribute", n, n.attr)
 
         if isinstance(n, (ast.Constant, ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript)):
             v = fold(n)
-            if _h7_forbidden(v):
+            inert = id(n) in docs
+            if not inert and isinstance(v, (str, bytes)):
+                value = v.decode("utf-8", "replace") if isinstance(v, bytes) else v
+                lower = value.casefold()
+                if "gvd.rv_" in lower and "rv_diffuse" not in lower and "smoothhook" not in lower:
+                    inert = True
+            if not inert and _h7_forbidden(v):
                 text = v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else v
                 add("constant", n, text)
 
@@ -745,17 +968,26 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                                 inner = [("unreadable embedded code", "", 0)] if guarded else []
                             for ik, iv, _ in inner:
                                 add("embedded " + ik, n, iv)
+                if guarded:
+                    for extra_arg in list(n.args) + [k.value for k in n.keywords]:
+                        if fold(extra_arg) is U:
+                            if kind in ("exec", "eval") and isinstance(extra_arg, ast.Call) and loader(extra_arg.func) == "compile":
+                                continue
+                            add("unresolved " + kind + " argument", n, ast.unparse(n))
+                            break
                 extra = None
                 if kind == "import_module":
                     extra = arg(n, 1, "package", optional=True)
                 elif kind == "__import__":
                     extra = arg(n, 3, "fromlist", optional=True)
+                elif kind == "find_spec":
+                    extra = arg(n, 1, "package", optional=True)
                 if extra is not None:
                     ev = fold(extra)
                     base = values[0] if values else U
                     if isinstance(base, bytes):
                         base = base.decode("utf-8", "replace")
-                    if kind == "import_module" and isinstance(base, str) and base.startswith("."):
+                    if kind in ("import_module", "find_spec") and isinstance(base, str) and base.startswith("."):
                         if isinstance(ev, str):
                             combined = ev + "." + base.lstrip(".")
                             if _h7_gvd_module(combined):
@@ -786,7 +1018,239 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                 target = t.value if isinstance(t, ast.Subscript) else t
                 if "sys.path" in canonical(target):
                     add_paths(n, [n.value])
+    if guarded:
+        # In guarded files a loader may only be the callee of a direct call. Any other use
+        # (aliasing, containers, callbacks, conditional callees) passes the loader out of sight.
+        parents = {id(child): parent for parent in nodes for child in ast.iter_child_nodes(parent)}
+        imported_modules = set()
+        for n in nodes:
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    imported_modules.add(a.name if a.asname else a.name.split(".")[0])
+                    imported_modules.add(a.name)
+            elif isinstance(n, ast.ImportFrom) and not n.level and n.module:
+                for a in n.names:
+                    imported_modules.add(n.module + "." + a.name)
+
+        roots = {"importlib", "runpy", "pkgutil", "pydoc", "zipimport", "imp"}
+        submodules = {
+            "importlib", "runpy", "builtins", "pkgutil", "pydoc", "zipimport", "imp", "@globals",
+            "importlib.util", "importlib.machinery", "importlib.abc", "importlib.metadata",
+            "importlib.resources", "importlib.metadata.abc", "importlib.resources.abc",
+        }
+
+        def direct(node):
+            p = parents.get(id(node))
+            return isinstance(p, ast.Call) and p.func is node
+
+        def sensitive(x):
+            if x.startswith("@dict:"):
+                return sensitive(x[len("@dict:"):])
+            return x in submodules
+
+        def checked_args(call):
+            for a in list(call.args) + [k.value for k in call.keywords]:
+                v = fold(a)
+                items = v if isinstance(v, (list, tuple)) else [v]
+                for item in items:
+                    if item is U or not isinstance(item, (str, bytes, int, float, bool, type(None))):
+                        add("unresolved loader module call", call, ast.unparse(call))
+                        return
+                    if isinstance(item, (str, bytes)):
+                        text = item.decode("utf-8", "replace") if isinstance(item, bytes) else item
+                        if _h7_forbidden(text) or _h7_gvd_module(text):
+                            add("loader module call", call, text)
+                            return
+
+        def is_module(node):
+            ss = canonical(node)
+            return any(x in imported_modules or x in submodules or x == "sys.modules"
+                       or (x.startswith(("importlib.", "sys.modules"))) for x in ss)
+
+        for n in nodes:
+            if isinstance(n, (ast.Name, ast.Attribute)) and not isinstance(n.ctx, ast.Load):
+                continue
+            if not isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
+                continue
+            p = parents.get(id(n))
+            ss = symbols(n)
+
+            # Reflective access to any imported module must be a direct, constant lookup.
+            receiver = None
+            attribute = U
+            reflection = False
+            if isinstance(n, ast.Call):
+                fs = canonical(n.func)
+                if fs & {"getattr"} and n.args:
+                    receiver = n.args[0]
+                    attribute = fold(arg(n, 1, "name"))
+                    reflection = True
+                elif isinstance(n.func, ast.Attribute) and n.func.attr in ("__getattribute__", "__getattr__"):
+                    receiver = n.func.value
+                    attribute = fold(n.args[0]) if n.args else U
+                    reflection = True
+                if reflection and receiver is not None and is_module(receiver):
+                    if not isinstance(attribute, str):
+                        add("unresolved getattr on module", n, ast.unparse(n))
+                    elif _h7_forbidden(attribute) or _h7_gvd_module(attribute) or attribute in (
+                            "__dict__", "__builtins__", "__globals__", "__getattribute__", "__loader__", "__spec__"):
+                        if not direct(n):
+                            add("indirect getattr on module", n, ast.unparse(n))
+                    elif not direct(n):
+                        rs = canonical(receiver)
+                        if any(x.split(".")[0] in roots for x in rs):
+                            if not (isinstance(p, ast.Attribute) and p.value is n and any(sensitive(x) for x in ss)):
+                                add("indirect getattr on loader module", n, ast.unparse(n))
+                        elif loader(n):
+                            add("indirect loader reference", n, ast.unparse(n))
+            elif isinstance(n, (ast.Name, ast.Attribute)):
+                cs = canonical(n)
+                if cs & {"getattr"} and not direct(n):
+                    # A stored getattr can retrieve any loader later.
+                    add("indirect getattr reference", n, ast.unparse(n))
+                if isinstance(n, ast.Attribute) and n.attr in ("__getattribute__", "__getattr__") and is_module(n.value) and not direct(n):
+                    add("indirect getattr on module", n, ast.unparse(n))
+
+            kind = loader(n)
+            if kind and not direct(n):
+                add("indirect loader reference", n, ast.unparse(n))
+                continue
+
+            # Other members of the loader modules are also loaders unless directly called
+            # with harmless constants.
+            other = [x for x in ss if x.split(".")[0] in roots and x not in submodules
+                     and not x.startswith("@dict:") and not x.endswith(".__dict__")]
+            if other and not kind and isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
+                if direct(n):
+                    checked_args(p)
+                elif isinstance(p, ast.Attribute) and p.value is n:
+                    # An intermediate namespace such as importlib.machinery.PathFinder.
+                    pass
+                else:
+                    add("indirect loader module member", n, ast.unparse(n))
+                continue
+
+            if isinstance(n, ast.Call):
+                fs = canonical(n.func)
+                reflective = bool(fs & {"getattr", "vars", "globals", "locals", "sys.modules.get"}
+                                  or any(f.endswith((".__getattribute__", ".get", ".__getitem__")) for f in fs))
+                if not reflective:
+                    continue
+
+            if not any(sensitive(x) for x in ss):
+                continue
+            if isinstance(p, ast.Attribute) and p.value is n:
+                continue
+            if isinstance(p, ast.Subscript) and p.value is n:
+                key = fold(p.slice)
+                if not isinstance(key, str):
+                    add("unresolved loader namespace lookup", n, ast.unparse(n))
+                continue
+            if isinstance(p, (ast.Assign, ast.AnnAssign)) and p.value is n:
+                targets = p.targets if isinstance(p, ast.Assign) else [p.target]
+                if all(isinstance(t, ast.Name) for t in targets):
+                    continue  # Tracked module alias; its later use is checked.
+            if isinstance(p, ast.Call) and p.args and p.args[0] is n:
+                fs = canonical(p.func)
+                if fs & {"getattr", "vars", "hasattr"}:
+                    continue
+            if isinstance(n, ast.Call) and symbols(n) and isinstance(p, ast.Call) and p.func is n:
+                continue
+            add("indirect loader module reference", n, ast.unparse(n))
     return findings
+
+
+@functools.lru_cache(maxsize=4096)
+def _h7_imports(data: bytes, path: str) -> tuple:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            tree = ast.parse(data)
+        except (SyntaxError, ValueError, RecursionError):
+            return ()
+    out = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            out.extend((a.name, False) for a in n.names)
+        elif isinstance(n, ast.ImportFrom):
+            module = n.module or ""
+            relative = bool(n.level)
+            if relative:
+                package = path.split("/")[:-1]
+                if n.level > len(package):
+                    continue
+                if n.level > 1:
+                    package = package[:len(package) - n.level + 1]
+                module = ".".join(package + ([module] if module else []))
+            if module:
+                out.append((module, relative))
+            for a in n.names:
+                if a.name != "*":
+                    out.append(((module + "." if module else "") + a.name, relative))
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=2048)
+def _h7_cached_findings(data: bytes, guarded: bool) -> tuple:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return tuple(_h7_ast_findings(data, guarded))
+
+
+def _h7_helpers(root, commit: str) -> dict:
+    """Local modules reachable through imports from guarded files, mapped to their source bytes."""
+    cp = subprocess.run(["git", "ls-tree", "-r", "-z", commit], cwd=root, capture_output=True)
+    if cp.returncode:
+        raise RuntimeError(f"cannot list files in {commit}")
+    files = {}
+    for entry in cp.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, typ, oid = meta.split()
+        if typ == "blob" and path.endswith(".py"):
+            files[path] = oid
+    folded = {path.casefold(): path for path in files}
+    pending = [path for path in files if _h7_guarded(path)]
+    seen = set(pending)
+    helpers = {}
+    blobs = {}
+
+    proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        while pending:
+            path = pending.pop()
+            oid = files[path]
+            if oid not in blobs:
+                proc.stdin.write((oid + "\n").encode())
+                proc.stdin.flush()
+                header = proc.stdout.readline().decode().split()
+                if len(header) != 3:
+                    raise RuntimeError(f"cannot read {commit}:{path}")
+                size = int(header[2])
+                blobs[oid] = proc.stdout.read(size)
+                proc.stdout.read(1)
+            data = blobs[oid]
+            if not _h7_guarded(path):
+                helpers[path] = data
+            for module, relative in _h7_imports(data, path):
+                parts = module.split(".")
+                for count in range(1, len(parts) + 1):
+                    stem = "/".join(parts[:count])
+                    roots = [stem] if relative else [stem, "python/" + stem]
+                    if not relative:
+                        roots.append("scripts/" + stem)
+                    for base in roots:
+                        for candidate in (base + ".py", base + "/__init__.py"):
+                            found = files.get(candidate) and candidate or folded.get(candidate.casefold())
+                            if found and found not in seen:
+                                seen.add(found)
+                                pending.append(found)
+    finally:
+        proc.stdin.close()
+        proc.stdout.close()
+        proc.wait()
+    return helpers
 
 
 def h7_safety():
@@ -856,13 +1320,77 @@ def h7_safety():
     # that change the diffusion implementation or its preview call site. Every branch still
     # has to pass the python/ -> gvd.* import guard above and the content guard below.
     # Without a readable common history, fail closed and enforce the original freeze.
+    def windows_path(n):
+        # Windows ignores case and trailing dots/spaces in path components.
+        return "/".join(part.rstrip(" .").casefold() for part in n.replace("\\", "/").split("/"))
+
     diffusion_branch = not main_base or any(
-        n.startswith("gvd/rv_diffuse/") or n == "scripts/rv_far_preview.py"
+        windows_path(n).startswith("gvd/rv_diffuse/") or windows_path(n) in ("gvd/rv_diffuse", "scripts/rv_far_preview.py")
         for n in names
     )
+
+    # Without rename detection a rename is a deletion plus an addition. Keep the rename-aware
+    # diff above as well so copy sources and destinations retain their isolation checks.
+    plain = subprocess.run(["git", "diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", ref, "HEAD"],
+                           cwd=ROOT, capture_output=True)
+    guarded_changes = []
+    if plain.returncode != 0:
+        guarded_changes.append("cannot read diff without rename detection")
+    else:
+        pf = plain.stdout.decode("utf-8", "surrogateescape").split("\0")
+        if pf and pf[-1] == "":
+            pf.pop()
+        if len(pf) % 2 or any(not x for x in pf):
+            guarded_changes.append("incomplete diff without rename detection")
+        else:
+            pairs = list(zip(pf[0::2], pf[1::2]))
+            deleted = any(st == "D" for st, _ in pairs)
+            transferred = {r[-1] for r in rows if r[0].startswith(("R", "C"))}
+            copied_to = set()
+            pending_copies = [(st, path) for st, path in pairs
+                              if st in ("A", "M") and _h7_guarded(windows_path(path))]
+            if pending_copies:
+                head_tree = subprocess.run(["git", "ls-tree", "-r", "-z", "HEAD"], cwd=ROOT, capture_output=True)
+                base_tree = subprocess.run(["git", "ls-tree", "-r", "-z", ref], cwd=ROOT, capture_output=True)
+                if head_tree.returncode or base_tree.returncode:
+                    guarded_changes.append("cannot read trees to check copies into guarded files")
+                else:
+                    def entries(cp):
+                        out = {}
+                        for entry in cp.stdout.decode("utf-8", "surrogateescape").split("\0"):
+                            if entry:
+                                meta, path = entry.split("\t", 1)
+                                out[path] = meta.split()[2]
+                        return out
+                    head_blobs, base_blobs = entries(head_tree), entries(base_tree)
+                    for st, path in pending_copies:
+                        blob = head_blobs.get(path)
+                        if blob is None:
+                            continue
+                        if st == "A":
+                            if any(other != path and oid == blob for other, oid in head_blobs.items()) or any(
+                                    other != path and oid == blob for other, oid in base_blobs.items()):
+                                copied_to.add(path)
+                        else:
+                            # Replacing an existing guarded file with the contents of a moved file.
+                            if any(base_oid == blob and other not in head_blobs
+                                   for other, base_oid in base_blobs.items()):
+                                copied_to.add(path)
+            for st, path in pairs:
+                if not _h7_guarded(windows_path(path)):
+                    continue
+                if st in ("D", "T"):
+                    guarded_changes.append(f"{st} {path}")
+                elif st == "M" and path in copied_to:
+                    guarded_changes.append(f"{st} {path}")
+                elif st == "A" and (windows_path(path) in _H7_GUARDED_FILES or path in transferred or path in copied_to or deleted):
+                    guarded_changes.append(f"{st} {path}")
+    check("H7 guarded files are not deleted or renamed", not guarded_changes, str(guarded_changes))
+
     if diffusion_branch:
-        check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not (modified & forbidden), str(sorted(modified & forbidden)))
-        check("H7 no python/ file changed", not [n for n in modified if n.startswith("python/")],
+        protected = sorted(n for n in modified if windows_path(n) in forbidden)
+        check("H7 branch leaves rv_far_view.py / checkpoints.json / run_vision.py alone", not protected, str(protected))
+        check("H7 no python/ file changed", not [n for n in modified if windows_path(n).startswith("python/")],
               "modified: " + str([n for n in modified if n.startswith("python/")]) + " (added, opt-in modules allowed: "
               + str(sorted(n for n in names - modified if n.startswith("python/"))) + ")")
     else:
@@ -870,29 +1398,11 @@ def h7_safety():
               "not a diffusion change; import and content isolation still enforced")
         check("H7 no python/ file changed", True, "unrelated python/ changes allowed; import and content isolation still enforced")
 
-    pydiff = subprocess.run(["git", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--find-renames", "--unified=0", ref, "HEAD", "--", "python/"],
+    pydiff = subprocess.run(["git", "-c", "core.quotepath=true", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--text", "--find-renames", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", ref, "HEAD", "--", ":(icase)python/"],
                             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if pydiff.returncode != 0:
         check("H7 python/ content diff", False, f"git diff for {ref} could not be read")
         return
-    leaked = []
-    current_file = ""
-    in_hunk = False
-    for line in pydiff.stdout.split("\n"):
-        if line.startswith("diff --git "):
-            in_hunk = False
-        elif not in_hunk and line.startswith("+++ "):
-            current_file = line[4:]
-        elif line.startswith("@@ "):
-            in_hunk = True
-        elif in_hunk and line.startswith("+") and (any(token in line for token in ("rv_diffuse", "SmoothHook", "gvd.rv_")) or _h7_forbidden(line[1:])):
-            leaked.append(f"{current_file}: {line[1:].strip()}")
-    check("H7 python/ changes do not reference RV diffusion", not leaked, str(leaked[:3]))
-
-    from collections import Counter
-
-    ast_leaks = []
-
     def read_blob(commit, path):
         cp = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
         if cp.returncode != 0:
@@ -903,10 +1413,55 @@ def h7_safety():
             raise RuntimeError(f"cannot read {commit}:{path}")
         return cp.stdout
 
+    leaked = []
+    current_file = ""
+    in_hunk = False
+    executable = None
+    line_no = 0
+
+    def diff_path(value):
+        value = value.rstrip("\t")
+        if value.startswith('"') and value.endswith('"'):
+            import codecs
+            raw, _ = codecs.escape_decode(value[1:-1].encode("utf-8"))
+            value = raw.decode("utf-8", "surrogateescape")
+        return value[2:] if value.startswith("b/") else None
+
+    for line in pydiff.stdout.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+            executable = None
+        elif not in_hunk and line.startswith("+++ "):
+            current_file = line[4:]
+            path = diff_path(current_file)
+            if path is not None and path.casefold().endswith((".py", ".pyw")):
+                try:
+                    executable = _h7_content_lines(read_blob("HEAD", path))
+                except RuntimeError:
+                    executable = None
+        elif line.startswith("@@ "):
+            in_hunk = True
+            match = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+            line_no = int(match.group(1)) if match else 0
+        elif in_hunk and line.startswith("+"):
+            scanned = line[1:]
+            if executable is not None and 1 <= line_no <= len(executable):
+                scanned = executable[line_no - 1]
+            line_no += 1
+            if any(token in scanned for token in ("rv_diffuse", "SmoothHook", "gvd.rv_")) or _h7_forbidden(scanned):
+                leaked.append(f"{current_file}: {line[1:].strip()}")
+        elif in_hunk and line.startswith(" "):
+            line_no += 1
+    check("H7 python/ changes do not reference RV diffusion", not leaked, str(leaked[:3]))
+
+    from collections import Counter
+
+    ast_leaks = []
+
     try:
         for row in rows:
             status, dst = row[0], row[-1]
-            if status.startswith("D") or not dst.startswith("python/"):
+            if status.startswith("D") or not dst.casefold().startswith("python/"):
                 continue
             src = row[1]
             guarded = _h7_guarded(dst) or (status.startswith("R") and _h7_guarded(src))
@@ -923,6 +1478,23 @@ def h7_safety():
                     remaining[key] -= 1
                 else:
                     ast_leaks.append(f"{dst}:{line}: {kind}: {value[:300]}")
+        if rows:
+            helpers = _h7_helpers(ROOT, "HEAD")
+            old_helpers = None
+            for path, data in sorted(helpers.items()):
+                current = _h7_cached_findings(data, False)
+                if not current:
+                    continue
+                if old_helpers is None:
+                    old_helpers = _h7_helpers(ROOT, ref)
+                previous = _h7_cached_findings(old_helpers[path], False) if path in old_helpers else ()
+                remaining = Counter((kind, value) for kind, value, _ in previous)
+                for kind, value, line in current:
+                    key = (kind, value)
+                    if remaining[key]:
+                        remaining[key] -= 1
+                    else:
+                        ast_leaks.append(f"{path}:{line}: helper imported by guarded file: {kind}: {value[:300]}")
     except (RuntimeError, RecursionError) as exc:
         ast_leaks.append(str(exc) or type(exc).__name__)
     check("H7 python/ AST does not load RV diffusion", not ast_leaks, str(ast_leaks[:3]))
@@ -2517,8 +3089,446 @@ def h19_scoped_freeze_and_content():
         record("H19i diffusion branch deleting run_vision.py or rv_far_view.py trips the freeze", cs, rs)
 
 
+def h20_fail_closed_references_and_files():
+    """H7 R3: indirect loader references, removal or replacement of guarded files, and benign text."""
+    import io
+    from unittest import mock
+
+    g = globals()
+    with tempfile.TemporaryDirectory() as tmp:
+        r = Path(tmp)
+        _g(r, "init", "-q", "-b", "main")
+
+        def write(rel, body):
+            f = r / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            data = body if isinstance(body, bytes) else body.encode("utf-8")
+            f.write_bytes(data)
+
+        def commit():
+            _g(r, "add", "-A")
+            _g(r, "commit", "-q", "--allow-empty", "-m", "case")
+            return _g(r, "rev-parse", "HEAD")
+
+        initial = ["python/run_vision.py", "python/viz/rv_far_view.py", "python/other.py",
+                   "python/caf\u00e9.py", "gvd/rv_diffuse/hook.py", "gvd/rv_diffuse/checkpoints.json",
+                   "gvd/rv_diffuse/model.py", "scripts/rv_far_preview.py", "outside/loader.py"]
+        contents = {rel: "".join(f"value_{i}_{j} = {j}\n" for j in range(12)) for i, rel in enumerate(initial)}
+        dynamic = "import importlib\nloaded = importlib.import_module('gvd.rv_diffuse.hook')\n"
+        contents["outside/loader.py"] += dynamic
+        for rel, body in contents.items():
+            write(rel, body)
+        base = commit()
+        _g(r, "update-ref", "refs/remotes/origin/main", base)
+        _g(r, "config", "core.quotepath", "true")
+
+        def case(writes=None, moves=(), missing="", deletes=()):
+            _g(r, "reset", "-q", "--hard", base)
+            for src, dst in moves:
+                (r / dst).parent.mkdir(parents=True, exist_ok=True)
+                _g(r, "mv", src, dst)
+            for rel in deletes:
+                _g(r, "rm", "-q", rel)
+            for rel, body in (writes or {}).items():
+                write(rel, body)
+            commit()
+            if missing == "unrelated":
+                other = _g(r, "commit-tree", base + "^{tree}", "-m", "unrelated history")
+                _g(r, "update-ref", "refs/remotes/origin/main", other)
+            elif missing == "absent":
+                _g(r, "update-ref", "-d", "refs/remotes/origin/main")
+            else:
+                _g(r, "update-ref", "refs/remotes/origin/main", base)
+
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": base, "WEIGHTS_PARENT_SHA": base, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), \
+                    contextlib.redirect_stdout(buf):
+                h7_safety()
+                ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+            return ok, buf.getvalue()
+
+        def record(name, conditions, results):
+            cond = bool(conditions) and all(conditions)
+            detail = "" if cond else " || ".join(out.replace("\n", " | ") for _, out in results)
+            g["check"](name, cond, ascii(detail) if detail else "")
+
+        def failed(res, marker, path=None):
+            ok, out = res
+            return not ok and any(line.startswith("FAIL " + marker) and (path is None or (path + ':' in line if marker == content else repr(path) in line))
+                                  for line in out.splitlines())
+
+        counterexamples = {'b01': {'python/run_vision.py': '\n'
+                                         'import importlib\n'
+                                         "_n = os.environ.get('GVD_MOD')\n"
+                                         '_m = (f := importlib.import_module)(_n)\n'},
+         'b02': {'python/run_vision.py': '\n'
+                                         'import importlib\n'
+                                         '_f, _ = importlib.import_module, 1\n'
+                                         "_m = _f(os.environ.get('GVD_MOD'))\n"},
+         'b03': {'python/control/actuate.py': '\n'
+                                              'import importlib\n'
+                                              'def _g(n, f=importlib.import_module):\n'
+                                              '    return f(n)\n'
+                                              "_m = _g(os.environ.get('GVD_MOD'))\n"},
+         'b04': {'python/run_vision.py': '\n'
+                                         'import importlib.util\n'
+                                         "_s = importlib.util.find_spec(os.environ.get('GVD_MOD'))\n"
+                                         '_m = importlib.util.module_from_spec(_s)\n'
+                                         '_s.loader.exec_module(_m)\n'},
+         'b05': {'python/vision_main.py': 'rewritten_0 = 0\n'
+                                          'rewritten_1 = 1\n'
+                                          'rewritten_2 = 2\n'
+                                          'rewritten_3 = 3\n'
+                                          'rewritten_4 = 4\n'
+                                          'rewritten_5 = 5\n'
+                                          'rewritten_6 = 6\n'
+                                          'rewritten_7 = 7\n'
+                                          'rewritten_8 = 8\n'
+                                          'rewritten_9 = 9\n'
+                                          'rewritten_10 = 10\n'
+                                          'rewritten_11 = 11\n'
+                                          'rewritten_12 = 12\n'
+                                          'rewritten_13 = 13\n'
+                                          'rewritten_14 = 14\n'
+                                          'rewritten_15 = 15\n'
+                                          'rewritten_16 = 16\n'
+                                          'rewritten_17 = 17\n'
+                                          'rewritten_18 = 18\n'
+                                          'rewritten_19 = 19\n'
+                                          'rewritten_20 = 20\n'
+                                          'rewritten_21 = 21\n'
+                                          'rewritten_22 = 22\n'
+                                          'rewritten_23 = 23\n'
+                                          'rewritten_24 = 24\n'
+                                          'rewritten_25 = 25\n'
+                                          'rewritten_26 = 26\n'
+                                          'rewritten_27 = 27\n'
+                                          'rewritten_28 = 28\n'
+                                          'rewritten_29 = 29\n'
+                                          'rewritten_30 = 30\n'
+                                          'rewritten_31 = 31\n'
+                                          'rewritten_32 = 32\n'
+                                          'rewritten_33 = 33\n'
+                                          'rewritten_34 = 34\n'
+                                          'rewritten_35 = 35\n'
+                                          'rewritten_36 = 36\n'
+                                          'rewritten_37 = 37\n'
+                                          'rewritten_38 = 38\n'
+                                          'rewritten_39 = 39\n'
+                                          'import importlib\n'
+                                          "_m = importlib.import_module(os.environ.get('GVD_MOD'))\n",
+                 'python/run_vision.py': None},
+         'b06': {'python/run_vision.py': '\nfrom scripts import helper_loader\nhelper_loader.load()\n',
+                 'scripts/helper_loader.py': 'import importlib\n'
+                                             'def load():\n'
+                                             "    return importlib.import_module('gvd.' + 'rv_' + 'diffuse.hook')\n"},
+         'b07': {'python/run_vision.py': '\nfrom python import helper_loader\nhelper_loader.load()\n',
+                 'python/helper_loader.py': 'import codecs\n'
+                                            'def load():\n'
+                                            "    return __import__(codecs.decode('tiq.ei_qvsshfr.ubbx', 'rot13'))\n"},
+         'b08': {'python/run_vision.py': '\nextra_value = 1\n', 'GVD/Rv_Diffuse/extra.py': 'x = 1\n'},
+         'g02 walrus': {'python/run_vision.py': 'import importlib\nm = (f := importlib.import_module)(name)\n'},
+         'g04 partial': {'python/run_vision.py': 'import functools, importlib\n'
+                                                 'm = functools.partial(importlib.import_module, name)()\n'},
+         'g06 list subscript': {'python/run_vision.py': 'import importlib\nm = [importlib.import_module][0](name)\n'},
+         'g07 dict subscript': {'python/run_vision.py': 'import importlib\n'
+                                                        "m = {'i': importlib.import_module}['i'](name)\n"},
+         'g08 conditional callee': {'python/run_vision.py': 'import importlib\n'
+                                                            'm = (importlib.import_module if flag else '
+                                                            'None)(name)\n'},
+         'g14 methodcaller': {'python/run_vision.py': 'import operator, importlib\n'
+                                                      "m = operator.methodcaller('import_' + 'module', "
+                                                      'name)(importlib)\n'},
+         'g15 attrgetter': {'python/run_vision.py': 'import operator, importlib\n'
+                                                    "m = operator.attrgetter('import_' + "
+                                                    "'module')(importlib)(name)\n"},
+         'g18 pkgutil': {'python/run_vision.py': 'import pkgutil\nm = pkgutil.resolve_name(name)\n'},
+         'g19 globals builtins': {'python/run_vision.py': "m = globals()['__builtins__'].__import__(name)\n"},
+         'g20 builtins dict': {'python/run_vision.py': 'import builtins\n'
+                                                       "m = builtins.__dict__['__' + 'import__'](name)\n"},
+         'g21 vars builtins': {'python/run_vision.py': "import builtins\nm = vars(builtins)['__import__'](name)\n"},
+         'g22 dunder getattribute': {'python/run_vision.py': 'import importlib\n'
+                                                             "m = importlib.__getattribute__('import_' + "
+                                                             "'module')(name)\n"},
+         'g23 sys.modules get': {'python/run_vision.py': 'import sys\n'
+                                                         "m = sys.modules.get('importlib').import_module(name)\n"},
+         'g26 runpy private': {'python/run_vision.py': 'import runpy\nrunpy._run_module_as_main(name)\n'},
+         'g28 pydoc': {'python/run_vision.py': 'import pydoc\nm = pydoc.locate(name)\n'},
+         'g29 thread target': {'python/run_vision.py': 'import importlib\n'
+                                                       'import threading\n'
+                                                       'threading.Thread(target=importlib.import_module, '
+                                                       'args=(name,)).start()\n'},
+         'g30 map': {'python/run_vision.py': 'import importlib\nms = list(map(importlib.import_module, names))\n'},
+         'P2 for alias': {'python/run_vision.py': 'import importlib\n'
+                                                  'for f in [importlib.import_module]:\n'
+                                                  '    f(name)\n'},
+         'P2 with alias': {'python/run_vision.py': 'import importlib, contextlib\n'
+                                                   'with contextlib.nullcontext(importlib.import_module) as f:\n'
+                                                   '    f(name)\n'},
+         'P2 or callee': {'python/run_vision.py': 'import importlib\n(None or importlib.import_module)(name)\n'},
+         'P2 lambda default': {'python/run_vision.py': 'import importlib\n'
+                                                       '(lambda n, f=importlib.import_module: f(n))(name)\n'},
+         'n21 transformed unguarded': {'python/other.py': 'import codecs\n'
+                                                          "m = __import__(codecs.decode('tiq.ei_qvsshfr.ubbx', "
+                                                          "'rot13'))\n"},
+         'n23 transformed unguarded': {'python/other.py': 'm = '
+                                                          "__import__('gvd.rv-diffuse.hook'.translate(str.maketrans('-', "
+                                                          "'_')))\n"},
+         'n24 transformed unguarded': {'python/other.py': 'import base64\n'
+                                                          'm = '
+                                                          "__import__(base64.b64decode(b'Z3ZkLnJ2X2RpZmZ1c2UuaG9vaw==').decode())\n"}}
+        counterexamples.update({'S09 class attribute run_vision': {'python/run_vision.py': 'import importlib, os\n'
+                                                                    'class _C:\n'
+                                                                    '    f = importlib.import_module\n'
+                                                                    "_m = _C.f(os.environ.get('GVD_MOD'))\n"},
+         'S09 class attribute actuate': {'python/control/actuate.py': 'import importlib, os\n'
+                                                                      'class _C:\n'
+                                                                      '    f = importlib.import_module\n'
+                                                                      "_m = _C.f(os.environ.get('GVD_MOD'))\n"},
+         'S09 class attribute supervisor': {'python/runtime/supervisor_launcher.py': 'import importlib, os\n'
+                                                                                     'class _C:\n'
+                                                                                     '    f = '
+                                                                                     'importlib.import_module\n'
+                                                                                     '_m = '
+                                                                                     "_C.f(os.environ.get('GVD_MOD'))\n"},
+         'S10 list subscript': {'python/run_vision.py': 'import importlib, os\n'
+                                                        'm = '
+                                                        "[importlib.import_module][0](os.environ.get('GVD_MOD'))\n"},
+         'S10 builtins dict': {'python/run_vision.py': 'import builtins, os\n'
+                                                       'm = '
+                                                       "builtins.__dict__['__import__'](os.environ.get('GVD_MOD'))\n"},
+         'S10 dunder getattribute': {'python/run_vision.py': 'import importlib, os\n'
+                                                             'm = '
+                                                             "importlib.__getattribute__('import_module')(os.environ.get('GVD_MOD'))\n"},
+         'S10 conditional': {'python/run_vision.py': 'import importlib, os\n'
+                                                     'm = (importlib.import_module if os.name else '
+                                                     "None)(os.environ.get('GVD_MOD'))\n"},
+         'S11 find_spec': {'python/run_vision.py': 'import importlib.util, os\n'
+                                                   "s = importlib.util.find_spec(os.environ.get('GVD_MOD'))\n"
+                                                   'm = importlib.util.module_from_spec(s)\n'
+                                                   's.loader.exec_module(m)\n'},
+         'S11 SourceFileLoader': {'python/run_vision.py': 'from importlib.machinery import SourceFileLoader\n'
+                                                          'import os\n'
+                                                          "m = SourceFileLoader('h', "
+                                                          "os.environ.get('GVD_MOD')).load_module()\n"},
+         'S11 zipimport': {'python/run_vision.py': 'import zipimport, os\n'
+                                                   "z = zipimport.zipimporter(os.environ.get('GVD_MOD'))\n"},
+         'S11 imp': {'python/run_vision.py': "import imp, os\nm = imp.load_source('h', os.environ.get('GVD_MOD'))\n"},
+         'S11 getattr module': {'python/run_vision.py': 'import os\nf = getattr(os, attr)\n'},
+         'S11 dunder module': {'python/run_vision.py': 'import os\n'
+                                                       "f = os.__getattribute__(os.environ.get('GVD_MOD'))\n"},
+         'S12 walrus supervisor': {'python/runtime/supervisor_launcher.py': 'import importlib, os\n'
+                                                                            '_m = (f := '
+                                                                            "importlib.import_module)(os.environ.get('GVD_MOD'))\n"},
+         'S17 RV_FAR_PREVIEW case variant': {'scripts/RV_FAR_PREVIEW.py': 'x = 1\n',
+                                             'python/run_vision.py': '\nextra_value = 1\n'},
+         "S a03 __builtins__['__import__'] split": {'python/run_vision.py': "m = __builtins__['__import__']('gvd.' + "
+                                                                            "'rv_' + 'diffuse.hook')\n"},
+         "S a04 getattr(__builtins__, '__import__') split": {'python/run_vision.py': 'm = getattr(__builtins__, '
+                                                                                     "'__import__')('gvd.' + 'rv_' + "
+                                                                                     "'diffuse.hook')\n"},
+         "S a05 builtins.__dict__['__import__'] split": {'python/run_vision.py': 'import builtins\n'
+                                                                                 'm = '
+                                                                                 "builtins.__dict__['__import__']('gvd.' "
+                                                                                 "+ 'rv_' + 'diffuse.hook')\n"},
+         'S a08 base64 decode then exec': {'python/run_vision.py': 'import base64\n'
+                                                                   "exec(base64.b64decode('aW1wb3J0IGd2ZC5ydl9kaWZmdXNlLmhvb2s='))\n"},
+         'S a09 codecs decode rot13 then exec': {'python/run_vision.py': 'import codecs\n'
+                                                                         "exec(codecs.decode('vzcbeg "
+                                                                         "tiq.ei_qvsshfr.ubbx', 'rot13'))\n"},
+         'S a10 pkgutil.get_loader split': {'python/run_vision.py': 'import pkgutil\n'
+                                                                    "l = pkgutil.get_loader('gvd.' + 'rv_' + "
+                                                                    "'diffuse.hook')\n"},
+         'S a11 zipimport split': {'python/run_vision.py': 'import zipimport\n'
+                                                           "z = zipimport.zipimporter('x.zip').load_module('gvd.' + "
+                                                           "'rv_' + 'diffuse.hook')\n"},
+         'S a12 SourceFileLoader split path': {'python/run_vision.py': 'from importlib.machinery import '
+                                                                       'SourceFileLoader\n'
+                                                                       "m = SourceFileLoader('h', 'gvd/rv_' + "
+                                                                       "'diffuse/hook.py').load_module()\n"},
+         'S a13 ModuleType + exec split': {'python/run_vision.py': 'import types\n'
+                                                                   "m = types.ModuleType('h')\n"
+                                                                   "exec('import gvd.' + 'rv_diffuse.hook', "
+                                                                   'm.__dict__)\n'},
+         'S a20 sys.modules manipulation split': {'python/run_vision.py': 'import sys\n'
+                                                                          "m = sys.modules['gvd.' + 'rv_' + "
+                                                                          "'diffuse.hook']\n"},
+         'S a21 imp.load_module split': {'python/run_vision.py': 'import imp\n'
+                                                                 "m = imp.load_module('gvd.' + 'rv_' + 'diffuse', "
+                                                                 "None, '', ('', '', 0))\n"},
+         'S a31 chained assignment alias': {'python/run_vision.py': 'import importlib\n'
+                                                                    'a = b = importlib.import_module\n'
+                                                                    'm = a(n)\n'},
+         'S a53 annotated alias variable': {'python/run_vision.py': 'import importlib\n'
+                                                                    'f: object = importlib.import_module\n'
+                                                                    'm = f(n)\n'}})
+        def apply(files):
+            deletes = [k for k, v in files.items() if v is None]
+            moves = [files["__move__"]] if "__move__" in files else []
+            writes = {}
+            for k, v in files.items():
+                if k == "__move__" or v is None:
+                    continue
+                moved_from = next((src for src, dst in moves if dst == k), None)
+                if moved_from is not None:
+                    writes[k] = contents[moved_from] + v
+                else:
+                    writes[k] = contents[k] + v if k in contents else v
+            return case(writes, moves, deletes=deletes)
+
+        only = g.get("_H20_ONLY")
+        for label, files in counterexamples.items():
+            if only and not any(label.startswith(x) for x in only):
+                continue
+            res = apply(files)
+            record("H20 counterexample " + label, [not res[0] and "FAIL H7" in res[1]], [res])
+
+        if not only or any(x.startswith("files") for x in only):
+            for path in ("python/run_vision.py", "python/viz/rv_far_view.py", "python/control/actuate.py",
+                         "python/runtime/heartbeat.py"):
+                for operation in ("delete", "rename-out", "rename-in"):
+                    # Establish a guarded base file for this case without changing the main fixture.
+                    _g(r, "reset", "-q", "--hard", base)
+                    _g(r, "update-ref", "refs/remotes/origin/main", base)
+                    source = contents.get(path, "safety = 1\n" * 12)
+                    if operation == "rename-in":
+                        if (r / path).exists():
+                            _g(r, "rm", "-q", path)
+                    else:
+                        write(path, source)
+                    local = commit()
+                    _g(r, "update-ref", "refs/remotes/origin/main", local)
+                    if operation == "delete":
+                        _g(r, "rm", "-q", path)
+                    elif operation == "rename-out":
+                        _g(r, "mv", path, "python/moved_guarded.py")
+                    else:
+                        (r / path).parent.mkdir(parents=True, exist_ok=True)
+                        _g(r, "mv", "python/other.py", path)
+                    commit()
+                    buf = io.StringIO()
+                    with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": local, "WEIGHTS_PARENT_SHA": local, "RES": []}), \
+                            mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), contextlib.redirect_stdout(buf):
+                        h7_safety()
+                        ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+                    out = buf.getvalue()
+                    _g(r, "reset", "-q", "--hard", base)
+                    _g(r, "update-ref", "refs/remotes/origin/main", base)
+                    record(f"H20 files {operation} {path}",
+                           [not ok and any(line.startswith("FAIL H7 guarded files are not deleted or renamed") and path in line
+                                           for line in out.splitlines())], [(ok, out)])
+
+            # Rename into a guarded filename that did not previously exist.
+            res = case(moves=[("python/other.py", "python/rv_far_view.py")])
+            record("H20 files rename-in new guarded path",
+                   [not res[0] and "FAIL H7 guarded files are not deleted or renamed" in res[1]], [res])
+            res = case({"python/other.py": contents["python/other.py"] + "# source changed\n",
+                        "python/rv_far_view.py": contents["python/other.py"]})
+            record("H20 files copy-in guarded path",
+                   [not res[0] and "FAIL H7 guarded files are not deleted or renamed" in res[1]
+                    and "python/rv_far_view.py" in res[1]], [res])
+            res = case({"python/other.py": contents["python/other.py"],
+                        "python/runtime/actuate.py": contents["python/other.py"],
+                        "python/control/override.py": contents["outside/loader.py"]})
+            record("H20 files copy-in unchanged source",
+                   [not res[0] and "FAIL H7 guarded files are not deleted or renamed" in res[1]], [res])
+            res = case({"python/other.py": "x = 1\n"})
+            res2 = case(moves=[("python/other.py", "python/moved_other.py")])
+            record("H20 files ordinary unguarded rename remains allowed", [res[0], res2[0]], [res, res2])
+
+        mutant_cases = {'B04': {'python/RUN_VISION.py': 'import importlib\nm = importlib.import_module(name)\n'},
+         'B06': {'python/other.py': 'def (:\nload GVD.RV_ZZZ\n'},
+         'B07': {'python/other.py': "import importlib\nm = importlib.import_module('g' + 'vd')\n"},
+         'B13': {'python/run_vision.py': "n = 'json'\n"
+                                         'def f(n):\n'
+                                         '    import importlib\n'
+                                         '    return importlib.import_module(n)\n'},
+         'B18': {'python/other.py': "m = __import__('gvd.Xdiffuse.hook'.replace('X', 'rv_'))\n"},
+         'B19': {'python/other.py': 'm = '
+                                    "__import__(bytes.fromhex('fffe6700760064002e00720076005f0064006900660066007500730065002e0068006f006f006b00').decode('utf-16'))\n"},
+         'B21': {'python/other.py': "import sys\nsys.modules['sys'].path.append('../' + 'gvd')\n"},
+         'B22': {'python/other.py': "import sys\nh = g\ng = f\nf = sys\nh.path.append('../' + 'gvd')\n"},
+         'B31': {'python/run_vision.py': 'import runpy\nf = getattr(runpy, attr)\n'},
+         'B32': {'python/other.py': 'exec("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")\n'},
+         'B33': {'python/run_vision.py': "import importlib\nm = importlib.import_module('.hook', 1)\n"},
+         'B36': {'python/other.py': "import sys\nsys.path += ['../gvd']\n"},
+         'B37': {'python/other.py': "import sys\nsys.path.append('..\\\\gvd')\n"},
+         'B45': {'__move__': ('python/run_vision.py', 'python/vision_main.py'),
+                 'python/vision_main.py': 'import importlib\nm = importlib.import_module(name)\n'},
+         'B50': {'python/other.py': 'def (:\nimport RV_DIFFUSE\n'}}
+        if not only or "B04" in only:
+            values = [_h7_guarded("python/RUN_VISION.py"), _h7_guarded("PYTHON/runtime/HEARTBEAT.py")]
+            record("H20 mutant B04 case-insensitive guarded paths", values, [(False, str(values))])
+
+        for label, files in mutant_cases.items():
+            if only and not any(label.startswith(x) for x in only):
+                continue
+            res = apply(files)
+            conditions = [not res[0] and "FAIL H7" in res[1]]
+            if label == "B45":
+                conditions.append(any(line.startswith("FAIL H7 python/ AST does not load RV diffusion")
+                                      and "python/vision_main.py:" in line for line in res[1].splitlines()))
+            record("H20 mutant " + label, conditions, [res])
+
+        benign = {'comment': '# TODO: do not import rv_diffuse here\n',
+         'docstring': '"""This module must stay isolated from SmoothHook and gvd.rv_diffuse."""\n',
+         'identifier': 'rv_diffuse_enabled = False\nif rv_diffuse_enabled:\n    print(rv_diffuse_enabled)\n',
+         'gvd.rv_ string': "msg = 'see gvd.rv_far_view'\nprefix = 'gvd.rv_'\n",
+         'normal guarded code': 'import re, sys, importlib\n'
+                                'import importlib.util\n'
+                                'sys.path.insert(0, str(ROOT))\n'
+                                "pattern = re.compile('x')\n"
+                                'model.eval()\n'
+                                "json_mod = importlib.import_module('json')\n"
+                                "exec('x = 1')\n"
+                                "getattr(obj, 'value')\n",
+         'S a22 comment containing loader name': '# importlib.import_module is not used here\nx = 1\n',
+         'S a23 docstring containing loader name': '"""Uses importlib.import_module elsewhere."""\nx = 1\n',
+         'S a24 comment containing rv_diffuse token': '# see rv_diffuse notes\nx = 1\n',
+         'S a25 docstring containing rv_diffuse token': '"""see rv_diffuse notes"""\nx = 1\n',
+         'S a26 harmless importlib.import_module constant': "import importlib\nm = importlib.import_module('json')\n",
+         'S a27 harmless exec of constant': "exec('x = 1')\n",
+         'S module constant getattr': 'import subprocess, builtins\n'
+                                      "flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)\n"
+                                      'n = builtins.len([1])\n',
+         'multiline docstring and inline comment': 'def f():\n'
+                                                   '    """First line.\n'
+                                                   '    Does not load rv_diffuse or SmoothHook.\n'
+                                                   '    """\n'
+                                                   '    return 1  # rv_diffuse stays disabled\n'}
+        if not only or any(x.startswith("benign") for x in only):
+            for label, text in benign.items():
+                rs = [case({path: contents[path] + text}) for path in ("python/run_vision.py", "python/other.py")]
+                record("H20 benign " + label, [x[0] for x in rs], rs)
+
+            real_root = Path(__file__).resolve().parents[1]
+            real_files = ["python/run_vision.py", "python/viz/rv_far_view.py", "python/control/actuate.py",
+                          "python/control/engage_io.py", "python/runtime/frame_gate.py", "python/runtime/conf_gate.py",
+                          "python/runtime/shadow.py", "python/collect/tech_watchdog.py", "python/control/launch_guard.py",
+                          "python/control/override.py", "python/runtime/supervisor_launcher.py",
+                          "python/viz/rv_offline_rerender.py", "python/viz/rv_diff_cond.py",
+                          "python/viz/rv_difix_backend.py", "python/train/train_scene.py"]
+            _g(r, "reset", "-q", "--hard", base)
+            _g(r, "update-ref", "refs/remotes/origin/main", base)
+            real_data = {path: (real_root / path).read_bytes() for path in real_files if (real_root / path).is_file()}
+            for path, data in real_data.items():
+                write(path, data)
+            local = commit()
+            _g(r, "update-ref", "refs/remotes/origin/main", local)
+            for path, data in real_data.items():
+                write(path, data + b'\n_h20_benign_edit = 1  # plain comment\n_h20_rv_diffuse_enabled = False\n')
+            commit()
+            buf = io.StringIO()
+            with mock.patch.dict(g, {"ROOT": r, "BASE_SHA": local, "WEIGHTS_PARENT_SHA": local, "RES": []}), \
+                    mock.patch.dict(os.environ, {"GVD_REQUIRE_LIVE": "1"}), contextlib.redirect_stdout(buf):
+                h7_safety()
+                ok = bool(g["RES"]) and not any(not x for x in g["RES"])
+            record("H20 benign normal existing guarded files", [ok and len(real_data) == len(real_files)], [(ok, buf.getvalue())])
+
+
 def main() -> None:
-    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content):
+    for fn in (h2_lazy_off, h3_failures, h4_budget, h5_guard, h5b_lock, h5c_real_output, h6_bad_inputs, h6b_bad_output_is_refused, h7_safety, h9_cli, h1_c1_render, c3_render_lock_is_drawn_mask, c4_layer2_free_through_hook, h10_swallowed_model_failure, h11_status_beats_counter, h12_ci_policy, h13_h7_parent_missing_and_nits, h14_weights_parent_resolution, h16_local_merge_base_side, h15_h8p_mapping, h17_hole_crops, h18_scope_base_when_merge_base_fails, h19_scoped_freeze_and_content, h20_fail_closed_references_and_files):
         fn()
     nf = RES.count(False)
     if GOLDEN_DRIFT:

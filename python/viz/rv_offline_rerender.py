@@ -46,6 +46,8 @@ from python.data.rv_support_mask import (
 )
 
 BUNDLE_FORMAT = "gvd.rv_clip_bundle"
+# Accept both the standalone rerenderer format and the format written by rv_clip_bundle (#389).
+ACCEPTED_BUNDLE_FORMATS: tuple[str, ...] = (BUNDLE_FORMAT, "gvd_rv_clip_bundle")
 BUNDLE_SCHEMA_VERSION = 1
 BUNDLE_SCHEMA_VERSION_V2 = 2
 SUPPORTED_BUNDLE_SCHEMA_VERSIONS: tuple[int, ...] = (
@@ -589,7 +591,7 @@ def _load_v2_gbuffer(
         st = gbuffer["sky_tunnel_mask"]
         if st.dtype != np.uint8:
             raise RvRerenderError(f"gbuffer {gb_rel!r} sky_tunnel_mask must be uint8, got {st.dtype}")
-        sky_mask = (st[:, :, 0] >= 128).astype(np.bool_)
+        sky_mask = (st[:, :, 0] > 0).astype(np.bool_)
         tunnel_alpha = (st[:, :, 1].astype(np.float32) / 255.0).clip(0.0, 1.0)
     return sky_mask, tunnel_alpha, gbuffer
 
@@ -615,8 +617,9 @@ def load_bundle_frames(
     if not isinstance(manifest, dict):
         raise RvRerenderError(f"manifest.json must be a JSON object, got {type(manifest).__name__}")
 
-    if manifest.get("format") != BUNDLE_FORMAT:
-        raise RvRerenderError(f"unexpected bundle format: {manifest.get('format')!r}")
+    bundle_format = manifest.get("format")
+    if not isinstance(bundle_format, str) or bundle_format not in ACCEPTED_BUNDLE_FORMATS:
+        raise RvRerenderError(f"unexpected bundle format: {bundle_format!r}")
     sv = manifest.get("schema_version")
     if isinstance(sv, bool) or not isinstance(sv, int) or sv not in SUPPORTED_BUNDLE_SCHEMA_VERSIONS:
         raise RvRerenderError(
@@ -915,8 +918,9 @@ def resolve_sky_mask(
         return (frame.sky_mask != 0).astype(np.bool_)
     if frame.depth_m is not None:
         d = frame.depth_m.astype(np.float32, copy=False)
-        # Positive +inf or far-depth sentinel (>= far_depth_m) is sky; 0.0 / NaN is no-depth hole, not sky.
-        return np.isposinf(d) | (np.isfinite(d) & (d >= far_d))
+        # #389 bundles store sky / no-return depth as NaN. Lock all non-finite and far depths.
+        # Finite zero depth remains a refillable no-depth hole, not sky.
+        return ~np.isfinite(d) | (d >= far_d)
     return np.zeros((h, w), dtype=np.bool_)
 
 

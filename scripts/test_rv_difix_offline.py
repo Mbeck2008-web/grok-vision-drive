@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,7 @@ from python.viz.rv_offline_rerender import (
     _write_json_atomic,
     apply_tunnel_fade_lock,
     build_difix_backend,
+    difix_rerender_frame,
     enforce_sky_lock,
     estimate_difix_vram_gb,
     load_bundle_frames,
@@ -532,6 +535,425 @@ def test_end_to_end_stub_cli_and_lazy_import_isolation() -> None:
     print("end_to_end_stub_cli_and_lazy_import_isolation OK")
 
 
+class _AdversarialBackend:
+    def rerender_frame(self, frame: RerenderInputFrame, ref_rgb: np.ndarray | None = None) -> np.ndarray:
+        return (255 - frame.rgb).astype(np.uint8)
+
+
+def _invert(frame: RerenderInputFrame, prev, config) -> np.ndarray:
+    return (255 - frame.rgb).astype(np.uint8)
+
+
+def _assert_exact(a: np.ndarray, b: np.ndarray, what: str) -> None:
+    assert a.shape == b.shape and a.dtype == b.dtype, what
+    assert a.tobytes() == b.tobytes(), what
+
+
+def _read_png_rgb(path: str | Path) -> np.ndarray:
+    import cv2
+
+    bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    assert bgr is not None, f"failed to read {path}"
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def _replace_bundle_array(bundle: Path, rel: str, key: str, value: np.ndarray) -> None:
+    path = bundle / rel
+    with np.load(path, allow_pickle=False) as npz:
+        arrays = {k: np.array(npz[k], copy=True) for k in npz.files}
+    arrays[key] = value
+    np.savez_compressed(path, **arrays)
+    mpath = bundle / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["files"][rel] = _sha256(path)
+    mpath.write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_nonfinite_depth_sky_lock_under_adversarial_backend() -> None:
+    fr = _make_frame(48, 64, with_sky=False)
+    h, w = fr.rgb.shape[:2]
+    depth = np.full((h, w), 25.0, dtype=np.float32)
+    depth[0:4, :] = np.nan
+    depth[4:8, :] = np.inf
+    depth[8:12, :] = -np.inf
+    depth[12:16, :] = 290.0
+    fr.depth_m = depth
+    fr.support[:, :] = SUPPORT_NO_DEPTH
+    fr.support[-8:, :8] = SUPPORT_MEASURED
+    depth[-8:, -8:] = 0.0  # finite zero remains a refillable hole, not sky
+    original = fr.rgb.copy()
+    sky = ~np.isfinite(depth) | (depth >= 290.0)
+
+    resolved = resolve_sky_mask(fr)
+    assert np.array_equal(resolved, sky)
+    assert int(np.count_nonzero(resolved)) == 16 * w
+
+    for lock_seen in (False, True):
+        cfg = RerenderConfig(enabled=True, backend="difix_stub", lock_seen_pixels=lock_seen)
+        outputs = [
+            difix_rerender_frame(fr, None, cfg, backend=_AdversarialBackend()),
+            rerender_frame_if_enabled(fr, config=cfg, tier_fn=_invert),
+            rerender_frame_if_enabled(fr, config=cfg),
+        ]
+        for out in outputs:
+            for start in (0, 4, 8, 12):
+                region = slice(start, start + 4)
+                _assert_exact(out[region], original[region], f"sky drift in rows {start}:{start + 4}, lock_seen={lock_seen}")
+            drift = np.abs(out[sky].astype(np.int16) - original[sky].astype(np.int16))
+            assert float(drift.max()) == 0.0
+        _assert_exact(outputs[0][~sky & (fr.support != SUPPORT_MEASURED)], (255 - original)[~sky & (fr.support != SUPPORT_MEASURED)], "non-sky holes must remain refinable")
+
+    fr.tunnel_alpha = np.full((h, w), 0.5, dtype=np.float32)
+    out_tunnel = difix_rerender_frame(
+        fr, None, RerenderConfig(enabled=True, backend="difix_stub", lock_seen_pixels=False), backend=_AdversarialBackend()
+    )
+    _assert_exact(out_tunnel[sky], original[sky], "non-finite depth sky changed with tunnel fade")
+    _assert_exact(fr.rgb, original, "input RGB mutated")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bundle = _write_bundle(root / "bundle", num_frames=1, h=h, w=w)
+        _replace_bundle_array(bundle, "frames/f000000_cond_main.npz", "rgb", fr.rgb)
+        _replace_bundle_array(bundle, "frames/f000000_cond_main.npz", "depth_m", depth)
+        _replace_bundle_array(bundle, "frames/f000000_cond_main.npz", "support", fr.support)
+        for lock_seen in (False, True):
+            rep = run_offline_rerender(
+                bundle,
+                root / f"out_{lock_seen}",
+                RerenderConfig(enabled=True, backend="difix_stub", lock_seen_pixels=lock_seen),
+                tier_fn=_invert,
+            )
+            rendered = _read_png_rgb(root / f"out_{lock_seen}" / rep.output_pngs[0])
+            _assert_exact(rendered[sky], original[sky], "offline run changed non-finite depth sky")
+            assert rep.per_frame[0].sky_pixels == int(np.count_nonzero(sky))
+            assert rep.per_frame[0].sky_max_drift == 0.0
+            assert rep.sky_pixel_max_drift == 0.0
+    print("nonfinite_depth_sky_lock_under_adversarial_backend OK")
+
+
+def _default_real_bundle() -> Path:
+    return Path(os.environ.get("GVD_RV_REAL_BUNDLE", "/workspace/rv-preview-run/work/bundle_all"))
+
+
+def test_real_389_bundle_nan_sky_lock() -> None:
+    bundle = _default_real_bundle()
+    if not bundle.is_dir():
+        reason = f"real #389 bundle not present on runner ({bundle}); skipped"
+        pytest = sys.modules.get("pytest")
+        if pytest is not None and os.environ.get("PYTEST_CURRENT_TEST"):
+            pytest.skip(reason)
+        print(reason)
+        return
+
+    # Load the unmodified real bundle directly. clip015b frame 0 has no NaN sky,
+    # so include enough frames to cover real NaN sky.
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["format"] == "gvd_rv_clip_bundle"
+    seq = load_bundle_frames(bundle)
+    assert seq.clip_id == manifest.get("clip_id", bundle.name)
+    assert len(seq.frames) == manifest["frame_count"]
+
+    adversarial = RerenderConfig(enabled=True, backend="difix_stub", lock_seen_pixels=False)
+    total_nan = 0
+    with_nan = []
+    for idx, fr in enumerate(seq.frames):
+        assert fr.depth_m is not None and fr.sky_mask is None
+        nan_sky = np.isnan(fr.depth_m)
+        if not bool(np.any(nan_sky)):
+            continue
+        with_nan.append(idx)
+        total_nan += int(np.count_nonzero(nan_sky))
+        assert bool(np.all(resolve_sky_mask(fr)[nan_sky])), f"real frame {fr.frame_index}: NaN depth not resolved as sky"
+    assert total_nan > 0, "real bundle contains no NaN sky pixels"
+
+    selected = sorted({with_nan[len(with_nan) * k // 4] for k in range(4)} | {with_nan[-1]})
+    for idx in selected:
+        fr = seq.frames[idx]
+        assert fr.depth_m is not None
+        nan_sky = np.isnan(fr.depth_m)
+        outs = [
+            difix_rerender_frame(fr, None, adversarial, backend=_AdversarialBackend()),
+        ]
+        if idx == selected[len(selected) // 2] or idx == selected[-1]:
+            outs.extend([
+                rerender_frame_if_enabled(fr, config=RerenderConfig(enabled=True, backend="difix_stub")),
+                rerender_frame_if_enabled(fr, config=adversarial),
+            ])
+        for out in outs:
+            _assert_exact(out[nan_sky], fr.rgb[nan_sky], f"real frame {fr.frame_index}: NaN sky changed")
+            drift = np.abs(out[nan_sky].astype(np.int16) - fr.rgb[nan_sky].astype(np.int16))
+            assert float(drift.max()) == 0.0
+        assert not np.array_equal(outs[0][~resolve_sky_mask(fr)], fr.rgb[~resolve_sky_mask(fr)])
+
+    # End-to-end run on the original bundle through the first frame with substantial NaN sky.
+    limit = next((idx + 1 for idx in with_nan if int(np.count_nonzero(np.isnan(seq.frames[idx].depth_m))) >= 1000), with_nan[0] + 1)
+    with tempfile.TemporaryDirectory() as td:
+        out_dir = Path(td) / "out"
+        rep = run_offline_rerender(
+            bundle,
+            out_dir,
+            RerenderConfig(enabled=True, backend="difix_stub", lock_seen_pixels=False, max_frames=limit),
+            tier_fn=_invert,
+        )
+        assert rep.frame_count == limit and len(rep.output_pngs) == limit
+        end_to_end_nan = 0
+        for fr, png, metrics in zip(seq.frames[:limit], rep.output_pngs, rep.per_frame):
+            assert fr.depth_m is not None
+            nan_sky = np.isnan(fr.depth_m)
+            if bool(np.any(nan_sky)):
+                rendered = _read_png_rgb(out_dir / png)
+                _assert_exact(rendered[nan_sky], fr.rgb[nan_sky], f"real frame {fr.frame_index}: output NaN sky changed")
+                end_to_end_nan += int(np.count_nonzero(nan_sky))
+                assert metrics.sky_pixels >= int(np.count_nonzero(nan_sky))
+                assert metrics.sky_max_drift == 0.0
+        assert end_to_end_nan > 0
+        assert rep.sky_pixel_max_drift == 0.0
+    print(f"real_389_bundle_nan_sky_lock OK ({len(seq.frames)} frames, {total_nan} NaN sky pixels, zero drift)")
+
+
+def test_loads_bundle_written_by_rv_clip_bundle() -> None:
+    from python.viz import rv_clip_bundle as writer
+    from python.viz.reality_view_c import chase_pose_default
+    from python.viz.rv_far_view import SkyModel
+
+    h, w = 24, 32
+    fr = _make_frame(h, w, with_sky=False)
+    depth = np.full((h, w), 12.0, dtype=np.float32)
+    depth[:6, :] = np.nan
+    support = np.full((h, w), SUPPORT_NO_DEPTH, dtype=np.uint8)
+    cond = writer.ConditioningFrame.from_arrays(cam_id="main", rgb=fr.rgb, depth_m=depth, support=support)
+    sky_dirs = np.array([[0.0, 1.0, 0.4], [0.2, 0.9, 0.5], [-0.2, 0.9, 0.6]], dtype=np.float64)
+    sky = SkyModel.from_samples(sky_dirs, np.tile(np.array([[130, 190, 245]], dtype=np.uint8), (3, 1)))
+    splats = writer.RawSplats(
+        xyz=np.array([[0.0, 5.0, 0.2]], dtype=np.float32),
+        rgb=np.array([[200, 100, 50]], dtype=np.uint8),
+        footprint_m=np.array([0.15], dtype=np.float32),
+        labels=np.array([2], dtype=np.int32),
+    )
+    ego = writer.EgoPose(t_s=0.0, pos_m=(0.0, 0.0, 0.0), direction=(0.0, 1.0, 0.0), up=(0.0, 0.0, 1.0))
+    frame = writer.BundleFrame(
+        frame_index=0,
+        ego_pose=ego,
+        chase_cam=chase_pose_default(width=w, height=h),
+        splats=splats,
+        conditioning={"main": cond},
+        bev_memory=writer.BevObjectMemory(horizon_s=15.0).update(t_s=0.0, detections=[]),
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bundle = root / "written"
+        writer.export_clip_bundle(bundle, clip_id="writer_clip", frames=[frame], sky=sky)
+        mpath = bundle / "manifest.json"
+        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        assert manifest["format"] == writer.BUNDLE_FORMAT == "gvd_rv_clip_bundle"
+
+        for fmt in ("gvd_rv_clip_bundle", "gvd.rv_clip_bundle"):
+            manifest["format"] = fmt
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            seq = load_bundle_frames(bundle)
+            assert seq.clip_id == "writer_clip" and len(seq.frames) == 1
+            _assert_exact(seq.frames[0].rgb, fr.rgb, f"{fmt}: RGB mismatch")
+            assert seq.frames[0].depth_m is not None
+            assert np.array_equal(seq.frames[0].depth_m, depth, equal_nan=True)
+
+        manifest["format"] = "gvd_rv_clip_bundle"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        rep = run_offline_rerender(
+            bundle,
+            root / "out",
+            RerenderConfig(enabled=True, backend="difix_stub", lock_seen_pixels=False),
+            tier_fn=_invert,
+        )
+        rendered = _read_png_rgb(root / "out" / rep.output_pngs[0])
+        _assert_exact(rendered[:6], fr.rgb[:6], "writer bundle NaN sky changed")
+        assert not np.array_equal(rendered[6:], fr.rgb[6:])
+
+        for schema_version in (1, 2):
+            synth = _write_bundle(
+                root / f"v{schema_version}", schema_version=schema_version, num_frames=1,
+                include_gbuffer=(schema_version == 2),
+            )
+            spath = synth / "manifest.json"
+            smanifest = json.loads(spath.read_text(encoding="utf-8"))
+            smanifest["format"] = "gvd_rv_clip_bundle"
+            spath.write_text(json.dumps(smanifest), encoding="utf-8")
+            assert load_bundle_frames(synth).schema_version == schema_version
+
+        for bad in ("unknown", "gvd_rv_clip_bundle_v3", "", None, 1, ["gvd_rv_clip_bundle"]):
+            manifest["format"] = bad
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            err = _expect_err(lambda: load_bundle_frames(bundle), f"unknown bundle format {bad!r}")
+            assert "unexpected bundle format" in str(err)
+        manifest["format"] = "gvd_rv_clip_bundle"
+        mpath.write_text(json.dumps(manifest), encoding="utf-8")
+        cond_rel = next(rel for rel in manifest["files"] if rel.endswith("_cond_main.npz"))
+        with open(bundle / cond_rel, "ab") as fh:
+            fh.write(b"tampered")
+        err = _expect_err(lambda: load_bundle_frames(bundle), "tampered writer bundle")
+        assert "checksum mismatch" in str(err)
+    print("loads_bundle_written_by_rv_clip_bundle OK")
+
+
+def test_default_config_locks_seen_pixels() -> None:
+    assert RerenderConfig().lock_seen_pixels is True
+    cfg = RerenderConfig(enabled=True, backend="difix_stub")
+    assert cfg.lock_seen_pixels is True
+    assert cfg.to_difix_config().lock_seen_pixels is True
+
+    fr = _make_frame(32, 48, with_sky=False, with_depth_sky=True)
+    assert fr.depth_m is not None
+    seen = (fr.support == SUPPORT_MEASURED) & (fr.depth_m < 290.0)
+    holes = fr.support == SUPPORT_NO_DEPTH
+    assert bool(np.any(seen)) and bool(np.any(holes))
+    inverted = (255 - fr.rgb).astype(np.uint8)
+
+    for out in (
+        difix_rerender_frame(fr, None, cfg, backend=_AdversarialBackend()),
+        rerender_frame_if_enabled(fr, config=cfg, tier_fn=_invert),
+    ):
+        _assert_exact(out[seen], fr.rgb[seen], "default config must lock seen pixels")
+        _assert_exact(out[holes], inverted[holes], "unseen pixels must remain refinable")
+    stub = rerender_frame_if_enabled(fr, config=cfg)
+    _assert_exact(stub[seen], fr.rgb[seen], "default stub must lock seen pixels")
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bundle = _write_bundle(root / "bundle", num_frames=1)
+        loaded = load_bundle_frames(bundle).frames[0]
+        assert loaded.depth_m is not None
+        loaded_seen = loaded.support == SUPPORT_MEASURED
+        loaded_holes = loaded.support == SUPPORT_NO_DEPTH
+        rep = run_offline_rerender(bundle, root / "default", cfg, tier_fn=_invert)
+        out = _read_png_rgb(root / "default" / rep.output_pngs[0])
+        _assert_exact(out[loaded_seen], loaded.rgb[loaded_seen], "default offline run must lock seen pixels")
+        _assert_exact(out[loaded_holes], (255 - loaded.rgb)[loaded_holes], "default offline run must refine holes")
+        assert rep.seen_pixel_max_drift == 0.0
+
+        stub_rep = run_offline_rerender(bundle, root / "stub", cfg)
+        stub_image = _read_png_rgb(root / "stub" / stub_rep.output_pngs[0])
+        _assert_exact(stub_image[loaded_seen], loaded.rgb[loaded_seen], "default stub run must lock seen pixels")
+
+        unlocked = run_offline_rerender(
+            bundle,
+            root / "unlocked",
+            RerenderConfig(enabled=True, backend="difix_stub", lock_seen_pixels=False),
+            tier_fn=_invert,
+        )
+        unlocked_out = _read_png_rgb(root / "unlocked" / unlocked.output_pngs[0])
+        active_seen = loaded_seen & (loaded.depth_m < 290.0)
+        assert bool(np.any(active_seen))
+        _assert_exact(unlocked_out[active_seen], (255 - loaded.rgb)[active_seen], "explicit unlock must refine seen pixels")
+    print("default_config_locks_seen_pixels OK")
+
+
+def test_live_loader_requests_and_enforces_pure_fp32() -> None:
+    from contextlib import nullcontext
+    from types import ModuleType, SimpleNamespace
+    from unittest import mock
+    from python.viz import rv_difix_backend as live
+
+    for model_id in DIFIX_MODEL_IDS:
+        for pipeline_name in ("DifixPipeline", "DiffusionPipeline"):
+            loads: list = []
+            moves: list = []
+            fake_torch = ModuleType("torch")
+            fake_torch.float32 = object()
+            fake_torch.float16 = object()
+            fake_torch.bfloat16 = object()
+            fake_torch.cuda = SimpleNamespace(
+                is_available=lambda: True,
+                get_device_properties=lambda idx: SimpleNamespace(total_memory=11 * 1024 ** 3),
+            )
+            fake_torch.no_grad = nullcontext
+
+            class FakePipe:
+                def __init__(self, dtype):
+                    self.dtype = dtype
+
+                def to(self, *args, **kwargs):
+                    moves.append((args, kwargs))
+                    return self
+
+                def __call__(self, **kwargs):
+                    return SimpleNamespace(images=[kwargs["image"]])
+
+            class FakePipelineCls:
+                @staticmethod
+                def from_pretrained(name, **kwargs):
+                    loads.append((name, kwargs))
+                    return FakePipe(kwargs.get("torch_dtype"))
+
+            fake_diffusers = ModuleType("diffusers")
+            setattr(fake_diffusers, pipeline_name, FakePipelineCls)
+            fakes = {"torch": fake_torch, "diffusers": fake_diffusers}
+            real_import = importlib.import_module
+
+            def fake_import(name, package=None):
+                if name in fakes:
+                    return fakes[name]
+                return real_import(name, package)
+
+            fake_importlib = SimpleNamespace(import_module=fake_import)
+            fr = _make_frame(32, 48, with_sky=False, with_ref=True)
+            with mock.patch.object(live, "importlib", fake_importlib):
+                backend = live.DifixLiveBackend(DifixConfig(model_id=model_id))
+                out = backend.rerender_frame(fr, ref_rgb=fr.ref_rgb)
+                backend.rerender_frame(fr, ref_rgb=fr.ref_rgb)
+
+            assert len(loads) == 1
+            assert loads[0][0] == model_id
+            assert loads[0][1].get("torch_dtype") is fake_torch.float32, f"live load requested {loads[0][1]!r}"
+            assert len(moves) == 1
+            args, kwargs = moves[0]
+            assert args == ("cuda:0",)
+            assert kwargs.get("dtype") is fake_torch.float32, f"live pipeline cast requested {kwargs!r}"
+            assert backend._torch is fake_torch and backend._pipe is not None
+            _assert_exact(out, fr.rgb, "mocked live output mismatch")
+    print("live_loader_requests_and_enforces_pure_fp32 OK")
+
+
+def test_v2_gbuffer_binary_sky_encodings() -> None:
+    h, w = 32, 48
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for encoding in (1, 255):
+            bundle = _write_bundle(root / f"v2_{encoding}", schema_version=2, num_frames=1, h=h, w=w, include_gbuffer=True)
+            expected = np.zeros((h, w), dtype=bool)
+            # Mark lower-half pixels as sky only through the G-buffer, independently of depth.
+            expected[24:28, 4:40] = True
+            expected[2:4, 2:8] = True
+            depth = np.full((h, w), 25.0, dtype=np.float32)
+            _replace_bundle_array(bundle, "frames/f000000_cond_main.npz", "depth_m", depth)
+            st = np.zeros((h, w, 2), dtype=np.uint8)
+            st[expected, 0] = encoding
+            st[:, :, 1] = 255
+            st[30:, :, 1] = 128
+            _replace_bundle_array(bundle, "frames/f000000_gbuffer.npz", "sky_tunnel_mask", st)
+
+            seq = load_bundle_frames(bundle)
+            fr = seq.frames[0]
+            assert fr.sky_mask is not None and fr.sky_mask.dtype == np.bool_
+            assert np.array_equal(fr.sky_mask, expected), f"sky encoding 0/{encoding} decoded incorrectly"
+            assert np.array_equal(resolve_sky_mask(fr), expected)
+            assert fr.tunnel_alpha is not None
+            assert bool(np.all(fr.tunnel_alpha[:30] == 1.0))
+            assert np.allclose(fr.tunnel_alpha[30:], 128.0 / 255.0)
+
+            rep = run_offline_rerender(
+                bundle,
+                root / f"out_{encoding}",
+                RerenderConfig(enabled=True, backend="difix_stub", lock_seen_pixels=False),
+                tier_fn=_invert,
+            )
+            out = _read_png_rgb(root / f"out_{encoding}" / rep.output_pngs[0])
+            _assert_exact(out[expected], fr.rgb[expected], f"sky encoding 0/{encoding} changed")
+            _assert_exact(out[:30][~expected[:30]], (255 - fr.rgb[:30])[~expected[:30]], "zero G-buffer pixels must remain refinable")
+            assert rep.per_frame[0].sky_pixels == int(np.count_nonzero(expected))
+            assert rep.sky_pixel_max_drift == 0.0
+    print("v2_gbuffer_binary_sky_encodings OK")
+
+
 def _run_all() -> int:
     tests = [
         test_model_registry_and_ref_requirement,
@@ -540,6 +962,12 @@ def _run_all() -> int:
         test_toggle_off_raw_geometry_preservation,
         test_clip_bundle_v1_and_v2_compatibility,
         test_end_to_end_stub_cli_and_lazy_import_isolation,
+        test_nonfinite_depth_sky_lock_under_adversarial_backend,
+        test_real_389_bundle_nan_sky_lock,
+        test_loads_bundle_written_by_rv_clip_bundle,
+        test_default_config_locks_seen_pixels,
+        test_live_loader_requests_and_enforces_pure_fp32,
+        test_v2_gbuffer_binary_sky_encodings,
     ]
     for fn in tests:
         fn()

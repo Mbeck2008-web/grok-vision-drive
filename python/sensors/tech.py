@@ -489,8 +489,8 @@ class TechHelloTimeout(TimeoutError):
     """Hello did not return before socket_timeout. Not a missing vehicle."""
 # Human one-starter and the BeamNGpy gfx switch. BeamNGpy also adds -nosteam/-tport.
 TECH_HUMAN_TAIL = ("-tcom", "-console", "-gfx", TECH_GFX)
-# BeamNGpy minor line for the Tech build in use. 0.39 → 1.36.
-BEAMNGPY_FOR_TECH = {"1.36": "0.39"}
+# BeamNGpy minor line for the Tech build in use. 0.41 → 1.38.
+BEAMNGPY_FOR_TECH = {"1.38": "0.41"}
 
 
 def wants_tech_attach() -> bool:

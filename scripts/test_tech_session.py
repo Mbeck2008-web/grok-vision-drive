@@ -109,7 +109,7 @@ def check_tech_yaml() -> None:
     assert int(cfg.get("port") or 0) == 25252
     assert cfg.get("launch") is False
     assert float(cfg.get("socket_timeout")) == 10.0
-    assert str(cfg.get("beamngpy_pin")) == "1.36"
+    assert str(cfg.get("beamngpy_pin")) == "1.38"
     sensors = cfg.get("sensors") or {}
     assert sensors.get("electrics") is True
     assert sensors.get("damage") is True
@@ -2295,7 +2295,8 @@ def check_tech_hold_gate() -> None:
     assert "--tech-hold" in bat
     assert "quit BeamNG" not in bat
     req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "beamngpy>=1.36,<1.37" in req
+    assert "beamngpy>=1.38,<1.39" in req
+    assert "beamngpy>=1.36" not in req
     assert "beamngpy>=1.35" not in req
     assert "beamngpy>=1.26" not in req
     rv = (ROOT / "python" / "run_vision.py").read_text(encoding="utf-8")

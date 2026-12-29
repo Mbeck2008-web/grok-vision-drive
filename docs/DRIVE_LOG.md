@@ -4,7 +4,7 @@ Opt-in supervisor log for a live scene-ckpt drive. It does not change steering, 
 
 ## Record (Desktop-IQU45)
 
-BeamNG.tech 0.39 is already up (`BeamNG.tech.exe -tcom -console -gfx vk`, port 25252). One process. The Grok Vision Drive mod is enabled. Spawn the car, then from the repo:
+BeamNG.tech 0.41 is already up (`BeamNG.tech.exe -tcom -console -gfx vk`, port 25252). One process. The Grok Vision Drive mod is enabled. Spawn the car, then from the repo:
 
 ```
 py -3 -m python.run_vision --backend beamngpy --scene-ckpt E:\GVD_data\models\<run>.ckpt_ep11_step<S>.npz --scene-ckpt-drive --live-long-side 640 --hz 10 --drive-log E:\GVD_data\logs\drive.jsonl --drive-log-gt

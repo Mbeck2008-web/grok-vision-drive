@@ -8,7 +8,7 @@ Grok Vision Drive (GVD) is a PolyForm-Noncommercial-1.0.0 **camera-only** toy fo
 
 Record OS, CPU, RAM, dGPU name, VRAM, and whether an iGPU is present. Patch `config/hardware.yaml` to that GPU, VRAM, and RAM. `max_inference_vram_gb` is a cap, not a brag. Do not invent `--profile unlimited`. Live start refuses a dGPU under 10 GB while BeamNG is up unless `--vision-only`.
 
-This path is **BeamNG.tech 0.39 on Windows**, beamngpy backend. Retail window capture is a different product. Do not pick Tech only because `beamngpy` imports. Do not mix Drive and Tech userfolders.
+This path is **BeamNG.tech 0.41 on Windows**, beamngpy backend. Retail window capture is a different product. Do not pick Tech only because `beamngpy` imports. Do not mix Drive and Tech userfolders.
 
 ## 2. Python, then PyTorch
 
@@ -22,7 +22,7 @@ py -3 -m pip install torch --index-url https://download.pytorch.org/whl/cu126
 
 Then `onnx` and `onnxruntime`. Confirm `torch.cuda.get_device_capability()`. **Pascal (6.1) stays FP32. Compute 7.0 and newer use mixed precision.** The exported ONNX graph is FP32 either way. Do not lower the trainer learning rate. The default is `1e-3`.
 
-Match BeamNGpy to Tech: 0.39 uses beamngpy 1.36 (`config/tech.yaml` `beamngpy_pin`). Install `requirements.txt` (one file for core, retail, Tech, Foxglove, and dev deps).
+Match BeamNGpy to Tech: 0.41 uses beamngpy 1.38 (`config/tech.yaml` `beamngpy_pin`). Install `requirements.txt` (one file for core, retail, Tech, Foxglove, and dev deps).
 
 ## 3. Data disk
 
@@ -32,7 +32,7 @@ Set `GVD_DATA_DIR` to `<data dir>` on a large drive. C: and D: are refused. The 
 
 ## 4. Start Tech, then the supervisor
 
-Launch **one** BeamNG.tech 0.39 process:
+Launch **one** BeamNG.tech 0.41 process:
 
 ```
 BeamNG.tech.exe -tcom -console -gfx vk

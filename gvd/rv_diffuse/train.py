@@ -134,27 +134,8 @@ def loss_breakdown(smoother: RVSmoother, pairs: list[dict], x0: torch.Tensor, z_
     Real = loss px that are not synthetic holes. Pairs without layer count as real."""
     dev = x0.device
 
-    def m_of(fn):
-        ms = []
-        for p in pairs:
-            h, w = p["rv"].shape[:2]
-            ms.append(smoother.tri_tensor(fn(p, h, w).astype(np.uint8)))
-        m = torch.cat(ms)
-        ph, pw = x0.shape[-2] * 1 - m.shape[-2], 0
-        return m
-
-    def parts(p, h, w):
-        lm = np.asarray(p["loss_mask"], bool) if "loss_mask" in p else np.ones((h, w), bool)
-        sh = np.asarray(p["synth_hole"], bool) if "synth_hole" in p else np.zeros((h, w), bool)
-        return lm, sh
-
-    def pad(m):
-        return F.pad(m, (0, z_tgt.shape[-1] * 0, 0, 0))
-
     out = {}
-    groups = {}
-    for p in pairs:
-        pass
+
     def group(name, fn):
         ms = []
         for p in pairs:
@@ -165,7 +146,6 @@ def loss_breakdown(smoother: RVSmoother, pairs: list[dict], x0: torch.Tensor, z_
         out[name] = float(masked_latent_loss(x0, z_tgt, m)) if m.sum() > 0 else None
         out[name + "_cov"] = round(cov, 6)
 
-    x_pad_shape = tuple(x0.shape[-2:])
     for lay in (0, 2, 5):
         group(f"layer{lay}", lambda p, lay=lay: (np.asarray(p["loss_mask"], bool) & (np.asarray(p["layer"]) == lay)
                                                & ~np.asarray(p["synth_hole"] if "synth_hole" in p else np.zeros(p["rv"].shape[:2], bool), bool))

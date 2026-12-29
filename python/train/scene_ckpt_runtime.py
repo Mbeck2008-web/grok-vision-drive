@@ -494,24 +494,6 @@ def project_main_ground(x_m: float, y_m: float, width: int, height: int) -> tupl
     return int(round(uv[0])), int(round(uv[1]))
 
 
-def _project_ego(x_m: float, y_m: float, width: int, height: int) -> tuple[int, int]:
-    """Back-compat wrapper: the windshield model, or (0, 0) if the point is behind the lens."""
-    uv = project_main_ground(x_m, y_m, width, height)
-    return (0, 0) if uv is None else uv
-
-
-def _infer_flag(meta: Any, weights: Any, key: str, prefixes: tuple[str, ...], arch_token: str) -> bool:
-    if isinstance(meta, dict) and meta.get(key) is True:
-        return True
-    if weights:
-        for name in weights:
-            text = str(name)
-            if any(text.startswith(prefix) for prefix in prefixes):
-                return True
-    arch = str((meta or {}).get("arch") or "")
-    return bool(arch_token) and arch_token in arch
-
-
 class SceneCkptRuntime:
     """One CPU SceneNet loaded from an epoch ``.npz``, GRU state kept across ticks."""
 

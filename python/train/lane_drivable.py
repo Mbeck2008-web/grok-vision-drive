@@ -171,6 +171,8 @@ def lane_drivable_loss(
         raise ValueError("lane_drivable target contains non-finite values")
     if not bool(torch.isfinite(m_driv).all()):
         raise ValueError("lane_drivable_valid mask contains non-finite values")
+    if not bool(((g_driv >= 0.0) & (g_driv <= 1.0)).all()):
+        raise ValueError("lane_drivable target values must be in [0, 1]")
 
     zero = pred.sum() * 0.0
     driv_bce = zero
@@ -195,6 +197,10 @@ def lane_drivable_loss(
         for name, t in (("lane_left", g_left), ("lane_right", g_right), ("lane_boundary_valid", m_bnd)):
             if not bool(torch.isfinite(t).all()):
                 raise ValueError(f"lane_drivable {name} contains non-finite values")
+        # Left and right boundary targets are binary/probability masks for BCE.
+        for name, t in (("lane_left", g_left), ("lane_right", g_right)):
+            if not bool(((t >= 0.0) & (t <= 1.0)).all()):
+                raise ValueError(f"lane_drivable {name} target values must be in [0, 1]")
         if bool((m_bnd > 0.5).any()):
             pw = torch.tensor(float(pos_weight), device=pred.device, dtype=pred.dtype)
             l_bce = functional.binary_cross_entropy_with_logits(pred[:, 1], g_left, pos_weight=pw, reduction="none")
@@ -370,8 +376,12 @@ def _metadata_is_chase(data: Any) -> bool:
             return True
         if k in _CAMERA_VIEW_KEYS and isinstance(value, str) and value.strip().casefold() in _CHASE_VIEWS:
             return True
-        if k in {"is_chase_cam", "main_is_chase_cam"} and value is True:
-            return True
+        if k in {"is_chase_cam", "main_is_chase_cam"}:
+            if isinstance(value, str):
+                if value.strip().casefold() not in {"", "false", "0", "no", "off"}:
+                    return True
+            elif value:
+                return True
         if k == "argv" and isinstance(value, list):
             # --chase-cam only records an additional camera and is also used by dashcam clips.
             for i, arg in enumerate(value):

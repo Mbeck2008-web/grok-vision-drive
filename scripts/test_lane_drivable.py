@@ -1047,6 +1047,413 @@ def test_loss_rejects_nonfinite_with_all_zero_boundary_mask() -> None:
     assert not failures, "; ".join(failures)
 
 
+def test_eval_cli_rejects_missing_or_file_clip_dir() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        dash = base / "clip015"
+        dash.mkdir()
+        plain = base / "plain.txt"
+        plain.write_text("not a clip", encoding="utf-8")
+        failures = []
+        for bad in (base / "missing", plain):
+            for prefix in ([], ["--clip-dir", str(dash)]):
+                result = _run_eval_cli([*prefix, "--clip-dir", str(bad)])
+                if result.returncode != 2:
+                    failures.append(f"{bad.name}: exit {result.returncode}, expected 2")
+        assert not failures, "; ".join(failures)
+
+
+def test_loss_rejects_out_of_range_targets() -> None:
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_loss_rejects_out_of_range_targets", "torch not installed")
+        return
+    from python.train.lane_drivable import lane_drivable_loss
+
+    logits = torch.zeros((1, 3, 2, 2))
+
+    def target():
+        return {
+            "lane_drivable": torch.tensor([[[0.0, 1.0], [0.5, 1.0]]]),
+            "lane_drivable_valid": torch.ones((1, 2, 2)),
+            "lane_left": torch.zeros((1, 2, 2)),
+            "lane_right": torch.ones((1, 2, 2)),
+            "lane_boundary_valid": torch.ones((1, 2, 2)),
+        }
+
+    assert bool(torch.isfinite(lane_drivable_loss(logits, target())["total"]))
+    failures = []
+    for key in ("lane_drivable", "lane_left", "lane_right"):
+        for value in (-0.5, 1.5):
+            t = target()
+            t[key][0, 0, 0] = value
+            try:
+                out = lane_drivable_loss(logits, t)
+            except ValueError as exc:
+                assert key in str(exc), str(exc)
+                continue
+            failures.append(f"{key}={value}: expected ValueError, total={float(out['total'])}")
+    assert not failures, "; ".join(failures)
+
+
+def test_runtime_explicit_enabled_parsing() -> None:
+    import pickle
+
+    from python.perception.lane_drivable_runtime import LANE_DRIVABLE_ENV, LaneDrivableRuntime
+
+    def hough(frame):
+        return ("hough", frame)
+
+    failures = []
+    for value in ("false", "0", "off", " FALSE ", "no", ""):
+        rt = LaneDrivableRuntime(enabled=value, env={LANE_DRIVABLE_ENV: "1"}, hough=hough)
+        if rt.enabled is not False:
+            failures.append(f"enabled={value!r} -> {rt.enabled}, expected False")
+        else:
+            got, telem = rt.select([1, 2, 3])
+            assert pickle.dumps(got) == pickle.dumps(hough([1, 2, 3]))
+            assert telem["reason"] == "flag_off"
+    for value in ("maybe", "junk", 1, 0, 1.0, [], object()):
+        try:
+            rt = LaneDrivableRuntime(enabled=value, env={}, hough=hough)
+        except ValueError:
+            continue
+        failures.append(f"enabled={value!r}: expected ValueError, got {rt.enabled}")
+    assert not failures, "; ".join(failures)
+
+    for value in (True, "1", " TRUE ", "yes", "on"):
+        assert LaneDrivableRuntime(enabled=value, env={}, hough=hough).enabled is True
+    assert LaneDrivableRuntime(enabled=False, env={}, hough=hough).enabled is False
+    assert LaneDrivableRuntime(env={}, hough=hough).enabled is False
+    assert LaneDrivableRuntime(enabled=None, env={LANE_DRIVABLE_ENV: "junk"}, hough=hough).enabled is False
+
+
+def test_chase_cam_truthy_metadata_flags() -> None:
+    from python.train.lane_drivable import check_chase_cam_clip
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "renamed_dash"
+        root.mkdir()
+        failures = []
+        for key in ("is_chase_cam", "main_is_chase_cam"):
+            for value in (True, "true", "TRUE", 1, "1", "yes", "YeS"):
+                _write_json(root / "meta.json", {key: value})
+                res = check_chase_cam_clip(root)
+                if not (res["rejected"] and res["meta_reject"]):
+                    failures.append(f"{key}={value!r} was accepted")
+        assert not failures, "; ".join(failures)
+        for value in (False, "false", "FALSE", 0, "0", "no", "off", "", None):
+            _write_json(root / "meta.json", {"is_chase_cam": value})
+            assert check_chase_cam_clip(root)["rejected"] is False, f"false chase flag {value!r} rejected"
+
+
+def test_runtime_nonmapping_prediction_fallback() -> None:  # M14
+    if _need_numpy() is None or _need_cv2() is None:
+        _skip("test_runtime_nonmapping_prediction_fallback", "numpy/cv2 not installed")
+        return
+    from python.perception.lane_drivable_runtime import LaneDrivableRuntime
+
+    road = _road_prob(0.9)
+    sentinel = object()
+    for bare in (road, road.tolist()):
+        rt = LaneDrivableRuntime(enabled=True, predictor=lambda _f, b=bare: b, hough=lambda _f: sentinel)
+        res, telem = rt.select(None)
+        assert res is sentinel and telem["source"] == "hough" and telem["fallback"] is True, telem
+
+
+def test_loss_total_adds_boundary_term() -> None:  # M28
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_loss_total_adds_boundary_term", "torch not installed")
+        return
+    from python.train.lane_drivable import lane_drivable_loss
+
+    zeros = torch.zeros((1, 2, 2))
+    ones = torch.ones((1, 2, 2))
+    target = {
+        "lane_drivable": zeros,
+        "lane_drivable_valid": ones,
+        "lane_left": ones,
+        "lane_right": zeros,
+        "lane_boundary_valid": ones,
+    }
+    out = lane_drivable_loss(torch.zeros((1, 3, 2, 2)), target)
+    assert float(out["boundary_bce"]) > 0.0
+    expected = out["drivable_bce"] + out["drivable_dice"] + out["boundary_bce"]
+    assert torch.allclose(out["total"], expected), f"total={float(out['total'])}, expected={float(expected)}"
+
+
+def _tiny_warm_start_net():
+    import torch
+
+    class Tiny(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stem = torch.nn.Linear(2, 2, bias=False)
+            self.lane_drivable_head = torch.nn.Linear(2, 1, bias=False)
+
+    return Tiny()
+
+
+def test_warm_start_refuses_unexpected_key() -> None:  # M37
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_warm_start_refuses_unexpected_key", "torch not installed")
+        return
+    from python.train.lane_drivable import load_stem_warm_start
+
+    net = _tiny_warm_start_net()
+    weights = {"stem.weight": torch.ones((2, 2)), "bogus.weight": torch.zeros(1)}
+    try:
+        load_stem_warm_start(net, weights)
+    except KeyError as exc:
+        assert "bogus.weight" in str(exc), str(exc)
+    else:
+        raise AssertionError("warm start accepted an unexpected key")
+
+
+def test_warm_start_refuses_shape_mismatch() -> None:  # M38
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_warm_start_refuses_shape_mismatch", "torch not installed")
+        return
+    from python.train.lane_drivable import load_stem_warm_start
+
+    net = _tiny_warm_start_net()
+    try:
+        load_stem_warm_start(net, {"stem.weight": torch.zeros(1)})
+    except ValueError as exc:
+        assert "shape mismatch" in str(exc), str(exc)
+    else:
+        raise AssertionError("warm start accepted a mismatched shape")
+
+
+def test_chase_cam_visual_threshold_inclusive() -> None:  # M42
+    np = _need_numpy()
+    cv2 = _need_cv2()
+    if np is None or cv2 is None:
+        _skip("test_chase_cam_visual_threshold_inclusive", "numpy/cv2 not installed")
+        return
+    from python.train.lane_drivable import check_chase_cam_clip
+
+    with tempfile.TemporaryDirectory() as td:
+        main = Path(td) / "visual_clip" / "main"
+        main.mkdir(parents=True)
+        for i in range(2):
+            im = np.full((120, 160, 3), 90, dtype=np.uint8)
+            if i == 0:
+                im[62:102, 58:102] = (0, 0, 220)
+            assert cv2.imwrite(str(main / f"{i:06d}.png"), im)
+        res = check_chase_cam_clip(main.parent)
+        assert res["visual_hit_frame_frac"] == 0.5, res
+        assert res["visual_reject"] is True and res["rejected"] is True, res
+
+
+def test_eval_cleans_nonfinite_parameters() -> None:  # M44
+    if _need_numpy() is None:
+        _skip("test_eval_cleans_nonfinite_parameters", "numpy not installed")
+        return
+    from python.debug.eval_lane_drivable import evaluate_predictions, format_report_json
+
+    road = _road_prob()
+    sample = {"driv_prob": road, "driv_gt": (road > 0).astype("float32"), "ref_center_x_m": 0.0}
+    for value in (float("nan"), float("inf"), float("-inf")):
+        rep = evaluate_predictions([sample], lateral_tol_m=value)
+        assert rep["lateral_tol_m"] is None, f"lateral_tol_m={rep['lateral_tol_m']}"
+        assert json.loads(format_report_json(rep))["lateral_tol_m"] is None
+    rep = evaluate_predictions([sample], prob_thresh=float("nan"))
+    assert rep["prob_thresh"] is None
+    assert json.loads(format_report_json(rep))["prob_thresh"] is None
+
+
+def test_iou_nonfinite_returns_none() -> None:  # M45
+    if _need_numpy() is None:
+        _skip("test_iou_nonfinite_returns_none", "numpy not installed")
+        return
+    from python.debug.eval_lane_drivable import binary_iou
+
+    for value in (float("nan"), float("inf"), float("-inf")):
+        assert binary_iou([0.9, value], [1.0, 1.0]) is None
+        assert binary_iou([0.9, 0.9], [1.0, value]) is None
+
+
+def test_iou_threshold_inclusive() -> None:  # M46
+    if _need_numpy() is None:
+        _skip("test_iou_threshold_inclusive", "numpy not installed")
+        return
+    from python.debug.eval_lane_drivable import binary_iou
+
+    assert binary_iou([0.5, 0.49], [1.0, 0.0], thresh=0.5) == 1.0
+
+
+def test_build_net_refuses_supported_nonscratch_without_download() -> None:  # M50
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_build_net_refuses_supported_nonscratch_without_download", "torch not installed")
+        return
+    import socket
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from python.train import pretrained_net
+    from python.train.epoch_ckpt import build_net
+
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        calls.append("called")
+        raise AssertionError("non-scratch builder or network access occurred")
+
+    meta = {"cams": ["main"], "scale": 0.5, "backbone": "imagenet-resnet18", "lane_drivable": True}
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(pretrained_net, "build_scene_net", side_effect=forbidden))
+        stack.enter_context(patch.object(torch.hub, "load_state_dict_from_url", side_effect=forbidden))
+        stack.enter_context(patch.object(socket.socket, "connect", side_effect=forbidden))
+        try:
+            build_net(meta)
+        except ValueError as exc:
+            assert "scratch-net checkpoint" in str(exc), str(exc)
+        else:
+            raise AssertionError("build_net accepted lane_drivable with imagenet-resnet18")
+    assert not calls, f"refusal happened after builder/network access: {calls}"
+
+
+def test_scene_loss_zero_weight_skips_lane_drivable() -> None:  # M54
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_scene_loss_zero_weight_skips_lane_drivable", "torch not installed")
+        return
+    from python.train.scene_net import SceneNet, labels_from_tech, scene_loss
+
+    net = SceneNet(cams=("main",), scale=0.5, lane_drivable=True)
+    net.eval()
+    with torch.no_grad():
+        pred, _ = net.forward(torch.zeros(1, 3, net.canvas_h, net.canvas_w), torch.tensor([0.05]), net.initial_state(batch=1))
+    target = {k: torch.as_tensor(v) for k, v in labels_from_tech({}).items()}
+    z = torch.zeros((48, 64))
+    bad = z.clone()
+    bad[3, 3] = float("nan")
+    target.update({
+        "lane_drivable": z,
+        "lane_drivable_valid": z,
+        "lane_left": bad,
+        "lane_right": z,
+        "lane_boundary_valid": torch.ones((48, 64)),
+    })
+    out = scene_loss(pred, target, heads=("lane_drivable",), lane_drivable_weight=0.0)
+    assert float(out["lane_drivable"].detach()) == 0.0
+    assert bool(torch.isfinite(out["total"]))
+    try:
+        scene_loss(pred, target, heads=("lane_drivable",), lane_drivable_weight=1.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("positive lane_drivable weight did not evaluate the invalid target")
+
+
+def test_forward_window_produces_lane_drivable_logits() -> None:  # M55
+    torch = _need_torch()
+    if torch is None:
+        _skip("test_forward_window_produces_lane_drivable_logits", "torch not installed")
+        return
+    from python.train.scene_net import SceneNet
+
+    torch.manual_seed(3)
+    net = SceneNet(cams=("main",), scale=0.5, lane_drivable=True)
+    net.eval()
+    strips = torch.randn(1, 2, 3, net.canvas_h, net.canvas_w)
+    dt = torch.full((1, 2), 0.05)
+    with torch.no_grad():
+        window = net.forward_window(strips, dt, net.initial_state(batch=1))[0].lane_drivable_logits
+        step = net.forward(strips[:, 0], dt[:, 0], net.initial_state(batch=1))[0].lane_drivable_logits
+        assert window is not None and tuple(window.shape) == (2, 3, 48, 64), (
+            None if window is None else tuple(window.shape)
+        )
+        assert step is not None and tuple(step.shape[-3:]) == (3, 48, 64)
+        assert bool(torch.isfinite(window).all()) and bool(torch.isfinite(step).all())
+
+
+def _stop_train_directory_after_guards(heads, backbone="scratch"):
+    from unittest.mock import patch
+
+    from python.train import train_scene
+
+    class StopTraining(BaseException):
+        pass
+
+    captured = {}
+
+    def stop(*args, **kwargs):
+        frame = sys._getframe(1)
+        while frame is not None:
+            if frame.f_code is train_scene.train_directory.__code__:
+                captured["use_lane_drivable"] = frame.f_locals.get("use_lane_drivable")
+                break
+            frame = frame.f_back
+        raise StopTraining()
+
+    with tempfile.TemporaryDirectory() as td:
+        with patch.object(train_scene, "run_rng_seeds", side_effect=stop):
+            try:
+                train_scene.train_directory(
+                    Path(td), epochs=1, lr=0.001, capability=None, export_path=None,
+                    heads=heads, backbone=backbone, open_panel=False,
+                )
+            except StopTraining:
+                assert captured, "trainer stopped outside train_directory"
+                return captured
+    raise AssertionError("train_directory did not stop at the guard checkpoint")
+
+
+def test_train_directory_refuses_nonscratch_lane_drivable() -> None:  # M57
+    if _need_torch() is None:
+        _skip("test_train_directory_refuses_nonscratch_lane_drivable", "torch not installed")
+        return
+    try:
+        captured = _stop_train_directory_after_guards(("lane_drivable",), backbone="imagenet-resnet18")
+    except SystemExit as exc:
+        assert "lane_drivable is wired into the scratch SharedStem only" in str(exc), str(exc)
+    else:
+        raise AssertionError(f"train_directory accepted non-scratch lane_drivable: {captured}")
+
+
+def test_train_directory_enables_lane_drivable() -> None:  # M58
+    if _need_torch() is None:
+        _skip("test_train_directory_enables_lane_drivable", "torch not installed")
+        return
+    on = _stop_train_directory_after_guards(("lane_drivable",))
+    assert on["use_lane_drivable"] is True, f"trainer did not enable lane_drivable: {on}"
+    off = _stop_train_directory_after_guards(None)
+    assert off["use_lane_drivable"] is False, off
+
+
+def test_chase_cam_unreadable_metadata_fails_closed() -> None:  # M75
+    from python.train.lane_drivable import check_chase_cam_clip
+
+    with tempfile.TemporaryDirectory() as td:
+        for i, content in enumerate((b"{not json", b"", b"\xff")):
+            root = Path(td) / f"clip_{i + 20}"
+            (root / "main").mkdir(parents=True)
+            (root / "collect.json").write_bytes(content)
+            res = check_chase_cam_clip(root)
+            assert res["rejected"] is True and res["meta_reject"] is True, res
+
+
+def test_eval_cli_replaces_existing_output() -> None:  # M81
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        dash = base / "clip015"
+        dash.mkdir()
+        output = base / "report.json"
+        output.write_text("OLD", encoding="utf-8")
+        result = _run_eval_cli(["--clip-dir", str(dash), "--out-json", str(output)])
+        assert result.returncode == 0, result.stderr
+        content = output.read_text(encoding="utf-8")
+        assert content == result.stdout, f"existing output was not replaced: {content!r}"
+        assert json.loads(content)["accepted_clips"] == ["clip015"]
+        assert sorted(p.name for p in base.iterdir()) == ["clip015", "report.json"]
+
+
 ALL_TESTS = (
     test_head_architecture_and_budget,
     test_loss_learns_masks_and_kendall,
@@ -1074,6 +1481,25 @@ ALL_TESTS = (
     test_eval_cli_subprocess_rejected_exit_code,
     test_chase_cam_nested_metadata,
     test_loss_rejects_nonfinite_with_all_zero_boundary_mask,
+    test_eval_cli_rejects_missing_or_file_clip_dir,
+    test_loss_rejects_out_of_range_targets,
+    test_runtime_explicit_enabled_parsing,
+    test_chase_cam_truthy_metadata_flags,
+    test_runtime_nonmapping_prediction_fallback,
+    test_loss_total_adds_boundary_term,
+    test_warm_start_refuses_unexpected_key,
+    test_warm_start_refuses_shape_mismatch,
+    test_chase_cam_visual_threshold_inclusive,
+    test_eval_cleans_nonfinite_parameters,
+    test_iou_nonfinite_returns_none,
+    test_iou_threshold_inclusive,
+    test_build_net_refuses_supported_nonscratch_without_download,
+    test_scene_loss_zero_weight_skips_lane_drivable,
+    test_forward_window_produces_lane_drivable_logits,
+    test_train_directory_refuses_nonscratch_lane_drivable,
+    test_train_directory_enables_lane_drivable,
+    test_chase_cam_unreadable_metadata_fails_closed,
+    test_eval_cli_replaces_existing_output,
 )
 
 

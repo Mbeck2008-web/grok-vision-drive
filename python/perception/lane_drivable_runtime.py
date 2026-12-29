@@ -31,7 +31,16 @@ def lane_drivable_head_enabled(
 ) -> bool:
     """Explicit bool wins; else GVD_LANE_DRIVABLE_HEAD env var; default OFF."""
     if value is not None:
-        return bool(value)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            raw = value.strip().lower()
+            if raw in ("1", "true", "yes", "on"):
+                return True
+            if raw in ("", "0", "false", "no", "off"):
+                return False
+            raise ValueError(f"unknown explicit lane-drivable enabled value: {value!r}")
+        raise ValueError(f"enabled must be a bool or a recognized string, got {type(value).__name__}")
     src = os.environ if env is None else env
     raw = str(src.get(LANE_DRIVABLE_ENV, "")).strip().lower()
     return raw in ("1", "true", "yes", "on")

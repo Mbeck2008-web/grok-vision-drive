@@ -39,7 +39,7 @@ def _write_report_atomic(path: Path, payload: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Offline eval harness for B36 LaneDrivableHead (strict JSON).",
-        epilog="Exit codes: 0 when all clips are accepted; 2 when any clip is rejected or no --clip-dir is given.",
+        epilog="Exit codes: 0 when all clips are accepted; 2 when any clip is rejected, a --clip-dir is not an existing directory, or no --clip-dir is given.",
     )
     ap.add_argument(
         "--clip-dir", type=Path, action="append", required=True,
@@ -48,6 +48,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prob-thresh", type=float, default=0.50, help="Drivable probability threshold.")
     ap.add_argument("--out-json", type=Path, default=None, help="Optional path to write strict JSON report.")
     args = ap.parse_args(argv)
+    for cdir in args.clip_dir:
+        if not cdir.is_dir():
+            ap.error(f"--clip-dir is not an existing directory: {cdir}")
 
     rejected = []
     accepted = []

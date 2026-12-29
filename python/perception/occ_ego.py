@@ -221,15 +221,87 @@ class EgoEstimate:
     ok: bool
 
 
+# Same 1 ms minimum interval as the existing tracker and TechSession yaw-rate gate.
+MIN_EGO_DT = 0.001
+# Clear occupancy memory and tracks only for a backward step larger than this.
+# Real clip frame dt is at least 0.091 s (clip015) and 0.1395 s (clip_000), so
+# 0.5 s is more than 3 frames backward: far above any clock jitter (around
+# 1 ms), and well below a scenario restart (seconds).
+OCC_RESET_BACKSTEP_S = 0.5
+# Minimum interval for a trusted speed sample after clock jitter.
+# Real clip dt is at least 0.091 s (clip015) and 0.1395 s (clip_000).
+# Typical clock jitter is about 1 ms; the larger 5 ms jitter case changes the
+# difference of two timestamps by up to 10 ms. 20 ms is twice that 10 ms
+# envelope (and 20 times typical jitter), while remaining below one quarter of
+# the shortest real interval. MIN_EGO_DT still defines acceptance on a
+# monotonic clock.
+OCC_JITTER_MIN_CONFIDENCE_DT_S = 0.020
+# Consecutive reliable forward intervals that end the clock-jitter state.
+OCC_JITTER_RECOVERY_INTERVALS = 2
+# Epoch wall-clock stamps (about 1.8e9) have an ulp of about 2.4e-7 s, so a
+# nominal 20 ms difference can come out near 0.0199998. 1 us covers that and is
+# far below the 0.1 ms gap between the 19.9 ms and 20.0 ms boundary tests.
+OCC_BACKSTEP_TOLERANCE_EPS_S = 1e-6
+
+
+# Largest forward interval for a trusted ego/occupancy speed sample.
+# Fitted guard, not a spec value: recorded max interval 0.400 s + 50 ms margin.
+# Recorded sim_t intervals start at 0.091 s (clip015) and 0.1395 s (clip_000);
+# the longest are 0.400 s (clip015) and 0.358 s (clip_000). 0.45 s leaves
+# 50 ms above the longest recorded interval, five times the 10 ms difference
+# possible between two timestamps with +/-5 ms jitter, and stays below 0.5 s.
+# Beyond this, a forward clock jump can publish a much too low speed.
+# OccTracker's separate K27 history reset is independent of this limit.
+OCC_MAX_FORWARD_DT_S = 0.45
+
+
+def backstep_within_tolerance(dt: float) -> bool:
+    # True for a finite backward dt smaller than OCC_JITTER_MIN_CONFIDENCE_DT_S.
+    # Such a backstep is a skip: the kept anchor stays. A nominal 20 ms backstep
+    # counts as >= the tolerance even when floating point puts it a fraction below 0.020.
+    return math.isfinite(dt) and dt < 0.0 and -dt < OCC_JITTER_MIN_CONFIDENCE_DT_S - OCC_BACKSTEP_TOLERANCE_EPS_S
+
+
 class EgoMotion:
-    """Per-frame ego speed / yaw rate for ``OccTracker``. Default: camera VO."""
+    """Per-frame ego speed / yaw rate for ``OccTracker``. Default: camera VO.
+
+    OCC_JITTER_MIN_CONFIDENCE_DT_S is both the confidence floor and the
+    backstep tolerance. A finite backward dt whose size, measured from the kept
+    anchor, is below that tolerance is a skip: the anchor is kept and the frame
+    reports ok=False, like a forward sub-1 ms frame. A backward dt at or beyond
+    the tolerance re-anchors on that frame, so the next frame measures both
+    time and displacement from it. A step backward larger than
+    OCC_RESET_BACKSTEP_S also clears the previous estimate. A forward dt below
+    MIN_EGO_DT (including zero), or a non-finite dt (NaN, +inf, -inf, including
+    overflow between finite clocks), is skipped: the last accepted anchor and
+    occupancy memory are retained. Non-finite dt never counts as a reset.
+    A forward dt above OCC_MAX_FORWARD_DT_S re-anchors on that frame and reports
+    ok=False for ego and occupancy, clearing occupancy memory as for lost visual
+    odometry; the following frame measures from it.
+
+    In jitter mode, a forward interval counts as reaching the confidence floor
+    at OCC_JITTER_MIN_CONFIDENCE_DT_S - OCC_BACKSTEP_TOLERANCE_EPS_S, the same
+    1 microsecond slack used for backward steps.
+
+    Input envelope: sim_t is monotonic BeamNG time with stamp jitter within
+    +/-5 ms. Backsteps under OCC_JITTER_MIN_CONFIDENCE_DT_S (20 ms) are treated
+    as jitter skips. Alternating +/-20 ms swings are out of scope.
+    Known limit: the pose must be sampled from the same state poll as its
+    stamp. A pose that stalls while sim_t advances (forward dt up to
+    OCC_MAX_FORWARD_DT_S) reads a low speed with ok=True; detecting that
+    needs a pose-staleness signal and is out of scope here.
+    """
 
     def __init__(self, *, from_vehicle: bool = False, grid: OccGrid = DEFAULT_GRID) -> None:
         self.from_vehicle = bool(from_vehicle)
         self.source = "vehicle_signals" if self.from_vehicle else "camera_vo"
         self.grid = grid
         self._prev: tuple[np.ndarray, np.ndarray, float, np.ndarray | None] | None = None
+        self._prev_clock_src: str | None = None
         self._last = EgoEstimate(0.0, 0.0, self.source, False)
+        self._clock_jitter = False
+        self._jitter_good = 0
+        self._jitter_motion = False
 
     @classmethod
     def from_args(cls, a: argparse.Namespace, **kw: Any) -> "EgoMotion":
@@ -237,7 +309,7 @@ class EgoMotion:
 
     def update(self, keys: np.ndarray, cls: np.ndarray, t: float, vehicle: Mapping[str, Any] | None = None,
                obs: np.ndarray | None = None, cams: Sequence[Any] | None = None,
-               occl: np.ndarray | None = None) -> EgoEstimate:
+               occl: np.ndarray | None = None, *, sim_t: float | None = None) -> EgoEstimate:
         if self.from_vehicle:
             sig = {k: vehicle[k] for k in VEHICLE_SIGNAL_KEYS if vehicle is not None and k in vehicle}
             if len(sig) == len(VEHICLE_SIGNAL_KEYS):
@@ -245,22 +317,78 @@ class EgoMotion:
             else:
                 self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
+        from python.sensors.frame_slot import resolve_temporal_t
+
+        clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
         obs_a = None if obs is None else np.asarray(obs, dtype=bool)
-        prev, self._prev = self._prev, (np.asarray(keys), np.asarray(cls), float(t), obs_a)
-        if prev is None or float(t) <= prev[2]:
+        prev = self._prev
+        prev_src = self._prev_clock_src
+        switched = prev is not None and prev_src is not None and prev_src != clock_src
+        dt = 0.1 if switched else (0.0 if prev is None else clock_t - prev[2])
+        if prev is None:
+            self._prev = (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
+            self._prev_clock_src = clock_src
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
-        dt = float(t) - prev[2]
+        self._jitter_motion = False
+        if switched:
+            self._clock_jitter = False
+            self._jitter_good = 0
+        if backstep_within_tolerance(dt):
+            # Jitter-scale backstep: skip it and keep the anchor, so the next
+            # frame measures from the kept anchor. The backward stamp marks
+            # clock jitter for the short-interval confidence guard.
+            self._clock_jitter = True
+            self._jitter_good = 0
+            self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
+            return self._last
+        if math.isfinite(dt) and dt < 0.0:
+            # Backward clock beyond the tolerance: this frame becomes the anchor.
+            self._prev = (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
+            self._prev_clock_src = clock_src
+            if dt < -OCC_RESET_BACKSTEP_S:
+                self._clock_jitter = False
+                self._last = EgoEstimate(0.0, 0.0, self.source, False)
+            else:
+                self._clock_jitter = True
+                self._jitter_good = 0
+                self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
+            return self._last
+        if not (math.isfinite(dt) and dt >= MIN_EGO_DT):
+            # Forward sub-1 ms or non-finite dt: keep the last accepted frame and clock.
+            self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
+            return self._last
+        self._prev = (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
+        self._prev_clock_src = clock_src
+        if dt > OCC_MAX_FORWARD_DT_S:
+            # Large forward gap: this frame is the new anchor, but dividing by the
+            # gap would publish a near-zero speed as valid.
+            self._last = EgoEstimate(0.0, 0.0, self.source, False)
+            return self._last
         fwd, dyaw, score = occ_odometry(prev[0], prev[1], keys, cls, grid=self.grid,
                                         prev_obs=prev[3], cur_obs=obs_a, cams=cams, occl=occl)
         if score < VO_MIN_SCORE:
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
         else:
-            self._last = EgoEstimate(fwd / dt, dyaw / dt, self.source, True)
+            speed, yaw_rate = fwd / dt, dyaw / dt
+            if math.isfinite(speed) and math.isfinite(yaw_rate) and -20.0 <= speed <= 100.0 and -5.0 <= yaw_rate <= 5.0:
+                self._last = EgoEstimate(speed, yaw_rate, self.source, True)
+                if self._clock_jitter:
+                    if dt < OCC_JITTER_MIN_CONFIDENCE_DT_S - OCC_BACKSTEP_TOLERANCE_EPS_S:
+                        # The anchor advances, but timestamp jitter dominates this interval.
+                        self._jitter_motion = True
+                        self._jitter_good = 0
+                        self._last = EgoEstimate(speed, yaw_rate, self.source, False)
+                    else:
+                        self._jitter_good += 1
+                        if self._jitter_good >= OCC_JITTER_RECOVERY_INTERVALS:
+                            self._clock_jitter = False
+            else:
+                self._last = EgoEstimate(0.0, 0.0, self.source, False)
         return self._last
 
 
-def runtime_frame(pred: Any, tracker: Any, ego: EgoMotion, t: float, vehicle: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def runtime_frame(pred: Any, tracker: Any, ego: EgoMotion, t: float, vehicle: Mapping[str, Any] | None = None, *, sim_t: float | None = None) -> dict[str, Any]:
     """One live frame downstream of the net: ego motion -> tracker -> outputs.
 
     Reads ``pred.keys`` / ``pred.cls`` and (only with ``--ego-from-vehicle``)
@@ -268,7 +396,7 @@ def runtime_frame(pred: Any, tracker: Any, ego: EgoMotion, t: float, vehicle: Ma
     """
     from python.perception.occ_outputs import occ_outputs
 
-    est = ego.update(pred.keys, pred.cls, t, vehicle)
-    out = occ_outputs(pred, tracker, t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=ego.grid)
+    est = ego.update(pred.keys, pred.cls, t, vehicle, sim_t=sim_t)
+    out = occ_outputs(pred, tracker, t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=ego.grid, sim_t=sim_t)
     out["ego"].update({"source": est.source, "motion_ok": bool(est.ok), "yaw_rate": float(est.yaw_rate)})
     return out

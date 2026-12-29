@@ -334,9 +334,12 @@ class BevMemory:
         self._ck, self._iz, self._pos, self._rgb, self._lab, self._t = (
             self._ck[idx], self._iz[idx], self._pos[idx], self._rgb[idx], self._lab[idx], self._t[idx])
 
-    def ingest(self, pts, cols, labels, source, t, *, dynamic_ids, held_out_source=None) -> None:
-        """Add one tick of CAMERA points (source >= 0) seen at time t (s). pts are world-frame metres."""
-        t = float(t)
+    def ingest(self, pts, cols, labels, source, t, *, dynamic_ids, held_out_source=None, sim_t: float | None = None) -> None:
+        """Add one tick of CAMERA points (source >= 0) seen at time t (s), preferring sim_t when finite."""
+        if sim_t is not None and not isinstance(sim_t, bool) and math.isfinite(float(sim_t)):
+            t = float(sim_t)
+        else:
+            t = float(t)
         if not math.isfinite(t):
             raise ValueError(f"t must be finite, got {t!r}")
         p, c, lab, src = _validate(pts, cols, labels, source)
@@ -383,9 +386,12 @@ class BevMemory:
             newest = np.argsort(self._t, kind="stable")[-self.max_voxels:]
             self._select(np.sort(newest))
 
-    def query(self, t_now):
+    def query(self, t_now, *, sim_t: float | None = None):
         """(pts, rgb, labels, age_s) of every voxel with 0 <= t_now - t_seen <= max_age_s."""
-        t_now = float(t_now)
+        if sim_t is not None and not isinstance(sim_t, bool) and math.isfinite(float(sim_t)):
+            t_now = float(sim_t)
+        else:
+            t_now = float(t_now)
         if not math.isfinite(t_now):
             raise ValueError(f"t_now must be finite, got {t_now!r}")
         age = t_now - self._t
@@ -416,7 +422,7 @@ class DensifyResult:
 
 
 def densify(pts, cols, foot, labels, source, *, ground_ids, dynamic_ids, memory=None, t_now=None, held_out_source=None,
-            cell_m: float = BEV_CELL_M, cap_foot: bool = True, agreement: bool = True) -> DensifyResult:
+            cell_m: float = BEV_CELL_M, cap_foot: bool = True, agreement: bool = True, sim_t: float | None = None) -> DensifyResult:
     """Fuse the cameras (+ BevMemory) in the BEV and close small ground holes. pts in a z-up world frame.
 
     Order: camera points (kept as given) -> cells no camera sees now are drawn from memory (static, <= age cap, not next to a
@@ -431,10 +437,10 @@ def densify(pts, cols, foot, labels, source, *, ground_ids, dynamic_ids, memory=
     p, c, lab, src, f = p[keep], c[keep], lab[keep], src[keep], f[keep]
     if memory is None:
         mp, mc, ml, mage = np.empty((0, 3)), np.empty((0, 3), np.uint8), np.empty(0, np.int32), np.empty(0)
-    elif t_now is None:
+    elif t_now is None and sim_t is None:
         raise ValueError("memory needs t_now")
     else:
-        mp, mc, ml, mage = memory.query(t_now)
+        mp, mc, ml, mage = memory.query(0.0 if t_now is None else t_now, sim_t=sim_t)
     nm = mp.shape[0]
     allp = np.concatenate([p, mp])
     allc = np.concatenate([c, mc])

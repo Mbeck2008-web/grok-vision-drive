@@ -641,6 +641,18 @@ def _safe_bundle_path(bundle_root: Path, rel_posix: str) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def resolve_bundle_row_t(row: Mapping[str, Any]) -> float:
+    """Prefer finite ``ego.sim_t`` for clip bundle temporal clocks, with wall-clock ``row['t']`` fallback."""
+    ego = row.get("ego")
+    if isinstance(ego, Mapping):
+        raw_sim = ego.get("sim_t")
+        if raw_sim is not None and not isinstance(raw_sim, bool):
+            val = float(raw_sim)
+            if math.isfinite(val):
+                return val
+    return float(row["t"])
+
+
 def export_clip_bundle(
     out_dir: str | Path,
     *,
@@ -1102,7 +1114,7 @@ def export_beamng_clip_bundle(
 
     for row in selected:
         idx = int(row["i"])
-        t_s = float(row["t"])
+        t_s = resolve_bundle_row_t(row)
         ego_raw = row["ego"]
         ego = EgoPose(
             t_s=t_s,

@@ -77,6 +77,13 @@ def load_clip_ticks(folder: Path) -> tuple[list[dict[str, Any]], list[Path]]:
 def timestamps_of(rows: list[dict[str, Any]]) -> list[float]:
     ts: list[float] = []
     for i, row in enumerate(rows):
+        ego = row.get("ego")
+        raw = ego.get("sim_t") if isinstance(ego, dict) else None
+        if raw is not None and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val):
+                ts.append(val)
+                continue
         raw = row.get("t")
         if raw is None:
             raw = row.get("time")

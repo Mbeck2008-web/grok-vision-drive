@@ -181,6 +181,8 @@ class CameraFrameBundle:
     # Wall time the main pixels were first seen. 0 when this grab has no main
     # picture. A repeated shared-memory buffer keeps the previous stamp.
     captured_at: float = 0.0
+    # Simulation clock (ego.sim_t, seconds) paired with this grab when available.
+    sim_t: float | None = None
 
     def tick_frames(self) -> dict[str, np.ndarray]:
         """Pictures whose timestamps are this grab. An older stamp is left out."""
@@ -1433,8 +1435,9 @@ class CameraBackend(Protocol):
 class StubBackend:
     name = "stub"
 
-    def __init__(self, long_side: int | None = None) -> None:
+    def __init__(self, long_side: int | None = None, *, sim_clock: Any = None) -> None:
         self.long_side = long_side or load_live_long_side()
+        self._sim_clock = sim_clock
 
     def open(self) -> None:
         return None
@@ -1447,6 +1450,9 @@ class StubBackend:
         # This look happened now. A bundle that was never grabbed stays at
         # captured_at 0, and the gate treats that as stale.
         seen = time.monotonic()
+        from python.sensors.frame_slot import extract_sim_t
+
+        sim_t = extract_sim_t({"sim_t": self._sim_clock()}) if callable(self._sim_clock) else None
         return CameraFrameBundle(
             frames={},
             timestamps={},
@@ -1455,6 +1461,7 @@ class StubBackend:
             note="stub: no cameras",
             unique_gpu_n=0,
             captured_at=seen,
+            sim_t=sim_t,
         )
 
 
@@ -2600,6 +2607,9 @@ class BeamNGPyBackend:
 
         t0 = time.perf_counter()
         health = {cid: CamHealth.MISSING for cid in CAM_IDS}
+        from python.sensors.frame_slot import extract_sim_t
+
+        sess_sim_t = extract_sim_t(getattr(self.session, "_last_vehicle_data", None))
         if not self._ok or not self._sensors:
             return CameraFrameBundle(
                 frames={},
@@ -2609,6 +2619,7 @@ class BeamNGPyBackend:
                 note="beamngpy: no live Camera session",
                 grab_ms=(time.perf_counter() - t0) * 1000.0,
                 unique_gpu_n=0,
+                sim_t=sess_sim_t,
             )
         frames: dict[str, np.ndarray] = {}
         timestamps: dict[str, float] = {}
@@ -2777,6 +2788,7 @@ class BeamNGPyBackend:
             held_frames=held_frames,
             read_log=read_log,
             captured_at=captured_at,
+            sim_t=extract_sim_t(getattr(self.session, "_last_vehicle_data", None)),
         )
 
 

@@ -195,6 +195,7 @@ class OccTracker:
         self.tracks: list[_Track] = []
         self._next = 1
         self._t: float | None = None
+        self._clock_src: str | None = None
 
     def _compensate(self, dt: float, speed: float, yaw_rate: float) -> None:
         """Re-express stored positions in the new ego frame after the ego moved."""
@@ -209,10 +210,56 @@ class OccTracker:
                 new.append((t, c * x + s * y2, -s * x + c * y2))
             tr.hist = new
 
-    def update(self, objs: Sequence[Mapping[str, Any]], t: float, *, ego_speed_mps: float = 0.0, ego_yaw_rate: float = 0.0) -> list[dict[str, Any]]:
+    def update(self, objs: Sequence[Mapping[str, Any]], t: float, *, ego_speed_mps: float = 0.0, ego_yaw_rate: float = 0.0, sim_t: float | None = None) -> list[dict[str, Any]]:
+        from python.sensors.frame_slot import resolve_temporal_t
+
+        clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
+        short = False
         if self._t is not None:
-            self._compensate(max(0.0, float(t) - self._t), float(ego_speed_mps), float(ego_yaw_rate))
-        self._t = float(t)
+            switched = self._clock_src is not None and self._clock_src != clock_src
+            from python.perception.occ_ego import MIN_EGO_DT
+
+            dt = 0.1 if switched else clock_t - self._t
+            from python.perception.occ_ego import backstep_within_tolerance
+
+            if backstep_within_tolerance(dt):
+                # Jitter-scale backstep: skip it and keep tracks, time and clock.
+                return self.report()
+            if math.isfinite(dt) and dt < 0.0:
+                from python.perception.occ_ego import OCC_RESET_BACKSTEP_S
+
+                if dt < -OCC_RESET_BACKSTEP_S:
+                    # Real clock reset: discard old tracks and register this frame's objects below.
+                    self.tracks = []
+                    dt = 0.0
+                else:
+                    # Small backward step: keep tracks and move their history onto the new anchor.
+                    for tr in self.tracks:
+                        tr.hist = [(ht + dt, hx, hy) for ht, hx, hy in tr.hist]
+                    self._t = clock_t
+                    self._clock_src = clock_src
+                    return self.report()
+            elif not (math.isfinite(dt) and dt >= MIN_EGO_DT):
+                # Forward short or non-finite dt: retain tracks, time and clock of the last accepted frame.
+                return self.report()
+            if dt > 1e6:
+                for tr in self.tracks:
+                    tr.hist = [(clock_t, tr.hist[-1][1], tr.hist[-1][2])]
+                dt = 0.0
+                short = True
+            self._compensate(dt, float(ego_speed_mps), float(ego_yaw_rate))
+            if switched:
+                # Move velocity-estimation history onto the new clock, preserving relative ages.
+                for tr in self.tracks:
+                    moved = []
+                    for ht, hx, hy in tr.hist:
+                        age = self._t - ht
+                        stamp = clock_t - 0.1 - age
+                        if math.isfinite(age) and math.isfinite(stamp) and 0.0 <= age and abs(stamp - clock_t) <= 1e6:
+                            moved.append((stamp, hx, hy))
+                    tr.hist = moved if moved else [(clock_t - 0.1, tr.hist[-1][1], tr.hist[-1][2])]
+        self._t = clock_t
+        self._clock_src = clock_src
         free = list(range(len(objs)))
         pairs = []
         for ti, tr in enumerate(self.tracks):
@@ -227,7 +274,11 @@ class OccTracker:
                 continue
             used_t.add(ti); used_o.add(oi)
             tr = self.tracks[ti]
-            tr.hist = (tr.hist + [(float(t), float(objs[oi]["x"]), float(objs[oi]["y"]))])[-10:]
+            if short:
+                # Refresh position without adding a sub-floor interval to velocity history.
+                tr.hist[-1] = (tr.hist[-1][0], float(objs[oi]["x"]), float(objs[oi]["y"]))
+            else:
+                tr.hist = (tr.hist + [(clock_t, float(objs[oi]["x"]), float(objs[oi]["y"]))])[-10:]
             tr.obj = dict(objs[oi]); tr.misses = 0
         for ti, tr in enumerate(self.tracks):
             if ti not in used_t:
@@ -235,7 +286,7 @@ class OccTracker:
         self.tracks = [tr for tr in self.tracks if tr.misses <= MAX_MISSES]
         for oi in free:
             if oi not in used_o:
-                self.tracks.append(_Track(self._next, [(float(t), float(objs[oi]["x"]), float(objs[oi]["y"]))], dict(objs[oi])))
+                self.tracks.append(_Track(self._next, [(clock_t, float(objs[oi]["x"]), float(objs[oi]["y"]))], dict(objs[oi])))
                 self._next += 1
         return self.report()
 
@@ -250,7 +301,8 @@ class OccTracker:
             row["motion"] = "unknown"
             if len(tr.hist) >= self.min_frames:
                 h = np.asarray(tr.hist)
-                tt = h[:, 0] - h[:, 0].mean()
+                age = h[:, 0] - h[-1, 0]
+                tt = age - age.mean()
                 den = float((tt ** 2).sum())
                 if den > 0:
                     vx = float((tt * (h[:, 1] - h[:, 1].mean())).sum() / den)
@@ -266,7 +318,7 @@ class OccTracker:
 
 
 def occ_outputs(pred: Any, tracker: OccTracker, t: float, *, ego_speed_mps: float = 0.0, ego_yaw_rate: float = 0.0,
-                grid: OccGrid = DEFAULT_GRID) -> dict[str, Any]:
+                grid: OccGrid = DEFAULT_GRID, sim_t: float | None = None) -> dict[str, Any]:
     """Everything the viz adapter needs from one ``OccPrediction``."""
     objs = objects(pred.keys, pred.cls, grid=grid)
     return {
@@ -274,6 +326,6 @@ def occ_outputs(pred: Any, tracker: OccTracker, t: float, *, ego_speed_mps: floa
         "grid": grid,
         "cells": {"keys": np.asarray(pred.keys), "cls": np.asarray(pred.cls)},
         "edges": road_edges(pred.keys, pred.cls, grid=grid),
-        "objects": tracker.update(objs, t, ego_speed_mps=ego_speed_mps, ego_yaw_rate=ego_yaw_rate),
+        "objects": tracker.update(objs, t, ego_speed_mps=ego_speed_mps, ego_yaw_rate=ego_yaw_rate, sim_t=sim_t),
         "ego": {"speed_mps": float(ego_speed_mps)},
     }

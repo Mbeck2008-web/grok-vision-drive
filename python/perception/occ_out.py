@@ -544,7 +544,7 @@ class OccMemory:
         self.__init__(self.grid, tau_s=self.tau_s, min_prob=self.min_prob, cap=self.cap)
 
     def step(self, keys, cls, prob, obs, *, ok: bool, fwd: float, dyaw: float, dt: float | None,
-             cams: Sequence[PinholeCam], occl: np.ndarray):
+             cams: Sequence[PinholeCam], occl: np.ndarray, hold: bool = False):
         """-> merged (keys, cls, prob, observed), sorted by key."""
         from python.perception.occ_ego import _warp
         from python.perception.occ_outputs import VEHICLE
@@ -552,8 +552,12 @@ class OccMemory:
         g = self.grid
         keys = np.asarray(keys, np.int64); cls = np.asarray(cls, np.uint8); prob = np.asarray(prob, np.float32)
         obs = np.asarray(obs, bool)
+        saved = (self.keys, self.cls, self.prob, self.seen) if hold else None
+        if hold:
+            # Show the retained memory on a skipped tick without changing the stored anchor.
+            ok = True
         mk = np.zeros(0, np.int64); mc = np.zeros(0, np.uint8); mp = np.zeros(0, np.float32); ms = np.zeros(0, bool)
-        if self.keys.size and ok and dt is not None and dt > 0:
+        if self.keys.size and ok and dt is not None and (dt > 0 or hold):
             c = g.centers_of_keys(self.keys)
             xy = _warp(c[:, :2], float(fwd), float(dyaw))
             nk = g.keys_of(np.concatenate([xy, c[:, 2:3]], 1))
@@ -583,6 +587,8 @@ class OccMemory:
             self.keys, self.cls, self.prob, self.seen = K[st][top], C[st][top], P[st][top], S[st][top]
         else:  # VO lost: no blind carry
             self.reset()
+        if saved is not None:
+            self.keys, self.cls, self.prob, self.seen = saved
         return K, C, P, O
 
 
@@ -610,6 +616,8 @@ class OccRuntime:
         self.vram_est_mb_cpu = vram_est_mb_cpu
         self.seq = 0
         self._prev_t: float | None = None
+        self._prev_clock_src: str | None = None
+        self._next_clock_src: str | None = None
         self._frustum: dict[tuple, int] = {}
         self._frustum_fixed = frustum_cells  # precomputed (e.g. by bench_occ_sparse) for huge grids
         self.memory = OccMemory(net.grid) if memory else None
@@ -631,7 +639,7 @@ class OccRuntime:
         return self._frustum[active]
 
     def step(self, images: Sequence[Any], t: float, *, ages_s: Mapping[str, float] | None = None,
-             vehicle: Mapping[str, Any] | None = None) -> dict[str, Any]:
+             vehicle: Mapping[str, Any] | None = None, sim_t: float | None = None) -> dict[str, Any]:
         from python.perception.occ_outputs import occ_outputs
         from python.perception.occ_sparse import OccPrediction, cam_weights
 
@@ -649,21 +657,46 @@ class OccRuntime:
         occl = occluders(raw.keys, raw.cls, g)
         obs = observed_mask(g.centers_of_keys(np.asarray(raw.keys, np.int64)), live, occl, g) if len(raw.keys) else np.zeros(0, bool)
         # VO on observed cells only, so unobserved decode_unseen clutter cannot vote.
-        est = self.ego.update(raw.keys, raw.cls, t, vehicle, obs=obs, cams=live, occl=occl)
-        dt = None if self._prev_t is None else float(t) - self._prev_t
+        from python.sensors.frame_slot import resolve_temporal_t
+
+        clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
+        # Carry the source downstream while keeping the existing positional calls for wall-clock frames.
+        clock_kw: dict[str, Any] = {"sim_t": clock_t} if clock_src == "sim_t" else {}
+        est = self.ego.update(raw.keys, raw.cls, clock_t, vehicle, obs=obs, cams=live, occl=occl, **clock_kw)
+        switched = self._prev_t is not None and self._prev_clock_src != clock_src
+        dt = None if self._prev_t is None else (0.1 if switched else clock_t - self._prev_t)
+        from python.perception.occ_ego import MIN_EGO_DT, OCC_RESET_BACKSTEP_S
+
+        skipped = dt is not None and not (math.isfinite(dt) and dt >= MIN_EGO_DT)
+        # Only a finite large backward dt clears memory; smaller steps, forward short and non-finite deltas retain it.
+        reset = dt is not None and math.isfinite(dt) and dt < -OCC_RESET_BACKSTEP_S
+        hold = skipped and not reset
+        if skipped:
+            dt = 0.0
+        self._next_clock_src = clock_src
+        # An untrusted speed from a short jittered interval still has a measured
+        # displacement; integrate that displacement without clearing memory.
+        uncertain = self.ego._jitter_motion
         if self.memory is not None:
-            keys, cls, prob, obs = self.memory.step(raw.keys, raw.cls, raw.prob, obs, ok=bool(est.ok),
+            keys, cls, prob, obs = self.memory.step(raw.keys, raw.cls, raw.prob, obs, ok=bool(est.ok) or uncertain,
                                                     fwd=est.speed_mps * (dt or 0.0), dyaw=est.yaw_rate * (dt or 0.0),
-                                                    dt=dt, cams=live, occl=occl)
+                                                    dt=dt, cams=live, occl=occl, **({"hold": True} if hold else {}))
         else:
             keys, cls, prob = np.asarray(raw.keys), np.asarray(raw.cls), np.asarray(raw.prob)
         pred = OccPrediction(keys, prob, cls, raw.n_coarse, raw.n_fine, raw.stage_queries)
-        out = occ_outputs(pred, self.tracker, t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=g)
+        if hold:
+            # Skipped tick: re-emit the last emitted state, including vehicles, without this frame's observation.
+            keys, cls, prob, obs = self.last_cells
+            pred = self._retained_pred
+            _, live, occl = self._obs_ctx
+        else:
+            self._retained_pred = pred
+        out = occ_outputs(pred, self.tracker, clock_t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=g, **clock_kw)
         out["ego"].update({"source": est.source, "motion_ok": bool(est.ok), "yaw_rate": float(est.yaw_rate)})
         self._obs_ctx = (obs, live, occl)
         self.last_cells = (np.asarray(keys, np.int64), np.asarray(cls), np.asarray(prob), np.asarray(obs, bool))  # pre-cap, for eval
         t2 = clk()
-        msg = self._build(pred, out, t, w, ages_s, present, (t1 - t0) * 1e3, (t2 - t1) * 1e3)
+        msg = self._build(pred, out, clock_t, w, ages_s, present, (t1 - t0) * 1e3, (t2 - t1) * 1e3)
         msg["timing_ms"]["total"] = _r((clk() - t0) * 1e3, 2)
         return validate_occ_out(msg)
 
@@ -709,8 +742,21 @@ class OccRuntime:
             if bl:
                 boxes2d[cam.cam_id] = bl
         active = tuple(bool(x > 0) for x in w)
-        dt = None if self._prev_t is None else _r(float(t) - self._prev_t, 6)
-        self._prev_t = float(t)
+        dt = None if self._prev_t is None else float(t) - self._prev_t
+        if self._prev_t is not None and self._prev_clock_src != self._next_clock_src:
+            dt = 0.1
+        skipped = False
+        if dt is not None:
+            from python.perception.occ_ego import MIN_EGO_DT, backstep_within_tolerance
+
+            valid = math.isfinite(dt) and dt >= MIN_EGO_DT
+            # Re-anchor the occupancy clock only for a backstep at or beyond the tolerance.
+            reset = math.isfinite(dt) and dt < 0.0 and not backstep_within_tolerance(dt)
+            skipped = not (valid or reset)
+            dt = _r(dt, 6) if valid else 0.0
+        if not skipped:
+            self._prev_t = float(t)
+            self._prev_clock_src = self._next_clock_src
         msg = {
             "v": OCC_OUT_VERSION, "type": "occ_out", "seq": self.seq, "t": _r(t, 6),
             "grid": {"voxel_m": float(g.voxel_m), "origin": [float(g.x_min), float(g.y_min), float(g.z_min)],

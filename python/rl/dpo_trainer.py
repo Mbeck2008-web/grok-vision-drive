@@ -139,7 +139,6 @@ class DPOTrainerConfig:
     device: str = "cpu"
     vram_tier: str = "co_resident"
     frozen_backbone: bool = False
-    use_cached_embeddings: bool = False
     grad_checkpoint: bool = False
     fp32_only: bool = True
     burn_in_frames: int = 30
@@ -194,10 +193,8 @@ class DPOTrainerConfig:
             raise ValueError(f"vram_tier must be one of {VRAM_TIERS}, got {self.vram_tier!r}")
         if self.vram_tier == "burst":
             self.frozen_backbone = True
-            self.use_cached_embeddings = True
         else:
             self.frozen_backbone = bool(self.frozen_backbone)
-            self.use_cached_embeddings = bool(self.use_cached_embeddings)
         self.grad_checkpoint = bool(self.grad_checkpoint)
         self.fp32_only = bool(self.fp32_only)
 
@@ -323,16 +320,14 @@ def estimate_dpo_vram_bytes(
     use_ref_model: bool = True,
     plan_head_only: bool = False,
     frozen_backbone: bool = False,
-    use_cached_embeddings: bool = False,
     grad_checkpoint: bool = False,
     active_frames: int = 1,
     burn_in_frames: int = 0,
-    embed_dim: int = 512,
 ) -> int:
     """Conservative FP32 VRAM estimate for SceneNet/RepViT DPO/CF-IPO-GRU training (bytes).
 
     Supports:
-      - Tier A burst (frozen_backbone + use_cached_embeddings): <= 1.5 GB FP32
+      - Tier A burst (frozen_backbone): <= 1.5 GB FP32
       - Co-resident live cap: <= 4.0 GB FP32
       - Tier B alternating full-unfreeze + grad_checkpoint: <= 6.5 GB FP32
     """
@@ -359,20 +354,17 @@ def estimate_dpo_vram_bytes(
 
     b = max(1, int(batch_size))
     t_act = max(1, int(active_frames))
-    if use_cached_embeddings:
-        # Compact cached backbone embeddings (B, T_act, D) + GRU/head activations only
-        act_bytes = b * t_act * max(64, int(embed_dim)) * 4 * 16
+    canvas_h = int(getattr(model, "canvas_h", 192))
+    canvas_w = int(getattr(model, "canvas_w", 2272))
+    input_bytes = b * 3 * canvas_h * canvas_w * 4
+    if frozen_backbone:
+        # Stem has zero backward activation graph; only input buffer + GRU/head activations
+        act_mult = 2
+    elif plan_head_only or grad_checkpoint:
+        act_mult = 4
     else:
-        canvas_h = int(getattr(model, "canvas_h", 192))
-        canvas_w = int(getattr(model, "canvas_w", 2272))
-        input_bytes = b * 3 * canvas_h * canvas_w * 4
-        if plan_head_only or frozen_backbone:
-            act_mult = 4
-        elif grad_checkpoint:
-            act_mult = 4
-        else:
-            act_mult = 16
-        act_bytes = input_bytes * act_mult * t_act
+        act_mult = 16
+    act_bytes = input_bytes * act_mult * t_act
     return int(param_bytes + opt_and_grad_bytes + ref_bytes + act_bytes)
 
 
@@ -527,6 +519,7 @@ def rollout_gru_burnin_tbptt(
     active_dts: Any | None = None,
     reset_mask: Any | None = None,
     tbptt_chunk_frames: int = 0,
+    grad_checkpoint: bool = False,
     steer_lookahead_s: Any = None,
     accel_lookahead_s: Any = None,
 ) -> tuple[Any, Any, Any]:
@@ -595,20 +588,57 @@ def rollout_gru_burnin_tbptt(
     traj_chunks: list[Any] = []
     act_chunks: list[Any] = []
     plan_steps = int(getattr(model, "plan_steps", PLAN_STEPS))
+    from python.train.scene_net import SceneState
+    from torch.utils.checkpoint import checkpoint as _torch_checkpoint
+
+    use_ckpt = bool(grad_checkpoint) and bool(torch.is_grad_enabled())
     for start in range(0, t_act, chunk):
         end = min(t_act, start + chunk)
         c_len = end - start
         if start > 0:
             state = _detach_state(state)
-        pred_c, state, _ = model.forward_window(
-            act[:, start:end],
-            a_dts[:, start:end],
-            state,
-            steer_lookahead_s=steer_lookahead_s,
-            accel_lookahead_s=accel_lookahead_s,
-        )
-        traj_chunks.append(pred_c.plan_traj.reshape(bsz, c_len, plan_steps, PLAN_FEAT))
-        act_chunks.append(pred_c.plan_action.reshape(bsz, c_len, 2))
+        act_slice = act[:, start:end]
+        dt_slice = a_dts[:, start:end]
+        if use_ckpt:
+            def _ckpt_chunk(
+                x_in: Any,
+                dt_in: Any,
+                h_in: Any,
+                tok_in: Any,
+                msk_in: Any,
+            ) -> tuple[Any, Any, Any, Any, Any]:
+                st_in = SceneState(h=h_in, tokens=tok_in, mask=msk_in)
+                p_out, st_out, _ = model.forward_window(
+                    x_in,
+                    dt_in,
+                    st_in,
+                    steer_lookahead_s=steer_lookahead_s,
+                    accel_lookahead_s=accel_lookahead_s,
+                )
+                return p_out.plan_traj, p_out.plan_action, st_out.h, st_out.tokens, st_out.mask
+
+            pt_c, pa_c, h_new, tok_new, msk_new = _torch_checkpoint(
+                _ckpt_chunk,
+                act_slice,
+                dt_slice,
+                state.h,
+                state.tokens,
+                state.mask,
+                use_reentrant=False,
+            )
+            state = SceneState(h=h_new, tokens=tok_new, mask=msk_new)
+            traj_chunks.append(pt_c.reshape(bsz, c_len, plan_steps, PLAN_FEAT))
+            act_chunks.append(pa_c.reshape(bsz, c_len, 2))
+        else:
+            pred_c, state, _ = model.forward_window(
+                act_slice,
+                dt_slice,
+                state,
+                steer_lookahead_s=steer_lookahead_s,
+                accel_lookahead_s=accel_lookahead_s,
+            )
+            traj_chunks.append(pred_c.plan_traj.reshape(bsz, c_len, plan_steps, PLAN_FEAT))
+            act_chunks.append(pred_c.plan_action.reshape(bsz, c_len, 2))
 
     pred_traj = torch.cat(traj_chunks, dim=1)
     pred_action = torch.cat(act_chunks, dim=1)
@@ -1088,10 +1118,48 @@ def _normalize_records(
         sev = str(rec.get("severity") or ("good" if not is_pair else "non_ideal"))
         lbl = str(rec.get("label") or rec.get("reason") or ("clean" if not is_pair else "unknown"))
         src = str(rec.get("source") or ("sim_rewind" if needs_rw else ("seed" if not is_pair else "offline_cf")))
+        act_strips_raw = rec.get("active_strips")
+        burn_strips_raw = rec.get("burn_in_strips")
+        is_seq = act_strips_raw is not None
+        act_strips_arr = (
+            np.asarray(act_strips_raw, dtype=np.float32) if is_seq else None
+        )
+        burn_strips_arr = (
+            np.asarray(burn_strips_raw, dtype=np.float32)
+            if burn_strips_raw is not None
+            else None
+        )
+        act_dts_raw = rec.get("active_dts")
+        burn_dts_raw = rec.get("burn_in_dts")
+        cw_raw = rec.get("causal_weights")
+        if cw_raw is None:
+            cw_raw = rec.get("causal_credit_weights")
+        cw_arr = np.asarray(cw_raw, dtype=np.float32) if cw_raw is not None else None
+
+        strip_single = (
+            act_strips_arr[-1]
+            if (is_seq and act_strips_arr is not None and act_strips_arr.ndim == 4 and act_strips_arr.shape[0] > 0)
+            else _strip_tensor_from_record(rec, canvas_h, canvas_w)
+        )
         out.append(
             {
                 "item_id": str(rec.get("event_id") or rec.get("item_id") or f"rec_{len(out)}"),
-                "strip": _strip_tensor_from_record(rec, canvas_h, canvas_w),
+                "strip": strip_single,
+                "is_seq": bool(is_seq),
+                "active_strips": act_strips_arr,
+                "burn_in_strips": burn_strips_arr,
+                "active_dts": (
+                    np.asarray(act_dts_raw, dtype=np.float32) if act_dts_raw is not None else None
+                ),
+                "burn_in_dts": (
+                    np.asarray(burn_dts_raw, dtype=np.float32) if burn_dts_raw is not None else None
+                ),
+                "causal_weights": cw_arr,
+                "reset_mask": bool(rec.get("reset_mask", False)),
+                "lead_lon": rec.get("lead_lon"),
+                "lead_speed": rec.get("lead_speed"),
+                "lead_lat": rec.get("lead_lat"),
+                "lead_valid": rec.get("lead_valid"),
                 "dt": float(rec.get("dt", 0.2)),
                 "steer_lookahead_s": float(rec.get("steer_lookahead_s", DEFAULT_STEER_LOOKAHEAD_S)),
                 "accel_lookahead_s": float(rec.get("accel_lookahead_s", DEFAULT_ACCEL_LOOKAHEAD_S)),
@@ -1184,6 +1252,59 @@ def _eval_dataset(
     }
 
 
+def _collect_lead_tensors(
+    batch: Sequence[dict[str, Any]],
+    *,
+    t_len: int,
+    device: Any,
+) -> dict[str, Any]:
+    import torch
+
+    if not any(x.get("lead_lon") is not None for x in batch):
+        return {}
+    bsz = len(batch)
+    n_total = bsz * t_len
+    lon_vals: list[float] = []
+    spd_vals: list[float] = []
+    lat_vals: list[float] = []
+    val_vals: list[float] = []
+    has_spd = any(x.get("lead_speed") is not None for x in batch)
+    has_lat = any(x.get("lead_lat") is not None for x in batch)
+    has_val = any(x.get("lead_valid") is not None for x in batch)
+
+    def _expand_per_t(raw: Any, default: float) -> list[float]:
+        if raw is None:
+            return [default] * t_len
+        arr = np.asarray(raw, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return [default] * t_len
+        if arr.size >= t_len:
+            return [float(v) for v in arr[:t_len]]
+        return [float(v) for v in arr] + [float(arr[-1])] * (t_len - arr.size)
+
+    for x in batch:
+        l_lon = x.get("lead_lon")
+        lon_vals.extend(_expand_per_t(l_lon, 0.0))
+        if has_spd:
+            spd_vals.extend(_expand_per_t(x.get("lead_speed"), 0.0))
+        if has_lat:
+            lat_vals.extend(_expand_per_t(x.get("lead_lat"), 0.0))
+        if has_val:
+            val_vals.extend(_expand_per_t(x.get("lead_valid"), 1.0 if l_lon is not None else 0.0))
+        else:
+            val_vals.extend([1.0 if l_lon is not None else 0.0] * t_len)
+
+    out: dict[str, Any] = {
+        "lead_lon": torch.tensor(lon_vals, device=device, dtype=torch.float32).reshape(n_total),
+        "lead_valid": torch.tensor(val_vals, device=device, dtype=torch.float32).reshape(n_total),
+    }
+    if has_spd:
+        out["lead_speed"] = torch.tensor(spd_vals, device=device, dtype=torch.float32).reshape(n_total)
+    if has_lat:
+        out["lead_lat"] = torch.tensor(lat_vals, device=device, dtype=torch.float32).reshape(n_total)
+    return out
+
+
 def _forward_batch_loss(
     model: Any,
     ref_model: Any | None,
@@ -1194,10 +1315,185 @@ def _forward_batch_loss(
     import torch
 
     b = len(batch)
-    strips = torch.from_numpy(np.stack([x["strip"] for x in batch], axis=0)).to(device=device, dtype=torch.float32)
-    dts = [float(x["dt"]) for x in batch]
     s_la = torch.tensor([x["steer_lookahead_s"] for x in batch], device=device, dtype=torch.float32)
     a_la = torch.tensor([x["accel_lookahead_s"] for x in batch], device=device, dtype=torch.float32)
+    has_seq = any(bool(x.get("is_seq", False)) for x in batch)
+
+    if has_seq:
+        act_lens = [
+            int(x["active_strips"].shape[0])
+            for x in batch
+            if x.get("active_strips") is not None and x["active_strips"].ndim == 4
+        ]
+        t_act = max(1, min(int(cfg.active_frames), max(act_lens) if act_lens else 1))
+
+        def _fit_seq(arr: np.ndarray | None, fallback_strip: np.ndarray, target_t: int) -> np.ndarray:
+            if arr is None or arr.ndim != 4 or arr.shape[0] == 0:
+                return np.repeat(fallback_strip[None, ...], target_t, axis=0)
+            if arr.shape[0] >= target_t:
+                return arr[-target_t:]
+            pad = np.repeat(arr[:1], target_t - arr.shape[0], axis=0)
+            return np.concatenate([pad, arr], axis=0)
+
+        def _fit_dts(arr: np.ndarray | None, default_dt: float, target_t: int) -> np.ndarray:
+            if arr is None or arr.size == 0:
+                return np.full((target_t,), float(default_dt), dtype=np.float32)
+            flat = arr.reshape(-1)
+            if flat.size >= target_t:
+                return flat[-target_t:].astype(np.float32)
+            pad = np.full((target_t - flat.size,), float(flat[0]), dtype=np.float32)
+            return np.concatenate([pad, flat.astype(np.float32)], axis=0)
+
+        act_strips_np = np.stack(
+            [_fit_seq(x.get("active_strips"), x["strip"], t_act) for x in batch],
+            axis=0,
+        )
+        act_dts_np = np.stack(
+            [_fit_dts(x.get("active_dts"), float(x["dt"]), t_act) for x in batch],
+            axis=0,
+        )
+        act_strips_t = torch.from_numpy(act_strips_np).to(device=device, dtype=torch.float32)
+        act_dts_t = torch.from_numpy(act_dts_np).to(device=device, dtype=torch.float32)
+
+        burn_lens = [
+            int(x["burn_in_strips"].shape[0])
+            for x in batch
+            if x.get("burn_in_strips") is not None and x["burn_in_strips"].ndim == 4 and x["burn_in_strips"].shape[0] > 0
+        ]
+        t_burn = min(int(cfg.burn_in_frames), max(burn_lens)) if (int(cfg.burn_in_frames) > 0 and burn_lens) else 0
+        if t_burn > 0:
+            burn_strips_np = np.stack(
+                [_fit_seq(x.get("burn_in_strips"), x["strip"], t_burn) for x in batch],
+                axis=0,
+            )
+            burn_dts_np = np.stack(
+                [_fit_dts(x.get("burn_in_dts"), float(x["dt"]), t_burn) for x in batch],
+                axis=0,
+            )
+            burn_strips_t: Any = torch.from_numpy(burn_strips_np).to(device=device, dtype=torch.float32)
+            burn_dts_t: Any = torch.from_numpy(burn_dts_np).to(device=device, dtype=torch.float32)
+        else:
+            burn_strips_t = None
+            burn_dts_t = None
+
+        reset_mask_t = (
+            torch.tensor([bool(x.get("reset_mask", False)) for x in batch], device=device, dtype=torch.bool)
+            if any(bool(x.get("reset_mask", False)) for x in batch)
+            else None
+        )
+
+        pred_traj, pred_action, _ = rollout_gru_burnin_tbptt(
+            model,
+            burn_in_strips=burn_strips_t,
+            active_strips=act_strips_t,
+            burn_in_dts=burn_dts_t,
+            active_dts=act_dts_t,
+            reset_mask=reset_mask_t,
+            tbptt_chunk_frames=cfg.tbptt_chunk_frames,
+            grad_checkpoint=cfg.grad_checkpoint,
+            steer_lookahead_s=s_la,
+            accel_lookahead_s=a_la,
+        )
+
+        ref_traj = None
+        ref_action = None
+        if ref_model is not None:
+            with torch.no_grad():
+                ref_traj, ref_action, _ = rollout_gru_burnin_tbptt(
+                    ref_model,
+                    burn_in_strips=burn_strips_t,
+                    active_strips=act_strips_t,
+                    burn_in_dts=burn_dts_t,
+                    active_dts=act_dts_t,
+                    reset_mask=reset_mask_t,
+                    tbptt_chunk_frames=cfg.tbptt_chunk_frames,
+                    grad_checkpoint=False,
+                    steer_lookahead_s=s_la,
+                    accel_lookahead_s=a_la,
+                )
+
+        def _expand_t(arr: np.ndarray) -> Any:
+            t_in = torch.from_numpy(arr).to(device=device, dtype=torch.float32)
+            return t_in.unsqueeze(1).expand(b, t_act, *t_in.shape[1:]).contiguous()
+
+        cw_list: list[np.ndarray] = []
+        has_cw = any(x.get("causal_weights") is not None for x in batch)
+        if has_cw:
+            for x in batch:
+                cw_raw = x.get("causal_weights")
+                if cw_raw is None or cw_raw.size == 0:
+                    cw_list.append(np.full((t_act,), 1.0 / float(t_act), dtype=np.float32))
+                else:
+                    flat = cw_raw.reshape(-1).astype(np.float32)
+                    if flat.size >= t_act:
+                        cw_list.append(flat[-t_act:])
+                    else:
+                        pad = np.zeros((t_act - flat.size,), dtype=np.float32)
+                        cw_list.append(np.concatenate([pad, flat], axis=0))
+            causal_w_t: Any = torch.from_numpy(np.stack(cw_list, axis=0)).to(device=device, dtype=torch.float32)
+        else:
+            causal_w_t = None
+
+        lead_kw = _collect_lead_tensors(batch, t_len=t_act, device=device)
+        common_kw = dict(
+            pred_traj=pred_traj,
+            pred_action=pred_action,
+            chosen_traj=_expand_t(np.stack([x["chosen_traj"] for x in batch], axis=0)),
+            chosen_mask=_expand_t(np.stack([x["chosen_mask"] for x in batch], axis=0)),
+            chosen_action=_expand_t(np.stack([x["chosen_action"] for x in batch], axis=0)),
+            chosen_action_valid=_expand_t(np.stack([x["chosen_action_valid"] for x in batch], axis=0)),
+            rejected_traj=_expand_t(np.stack([x["rejected_traj"] for x in batch], axis=0)),
+            rejected_mask=_expand_t(np.stack([x["rejected_mask"] for x in batch], axis=0)),
+            rejected_action=_expand_t(np.stack([x["rejected_action"] for x in batch], axis=0)),
+            rejected_action_valid=_expand_t(np.stack([x["rejected_action_valid"] for x in batch], axis=0)),
+            is_pair=torch.tensor([1.0 if x["is_pair"] else 0.0 for x in batch], device=device, dtype=torch.float32),
+            ref_traj=ref_traj,
+            ref_action=ref_action,
+            action_weight=cfg.action_weight,
+        )
+        if cfg.loss_mode == "softplus":
+            return compute_dpo_plan_loss(
+                pred_traj=pred_traj[:, -1],
+                pred_action=pred_action[:, -1],
+                chosen_traj=torch.from_numpy(np.stack([x["chosen_traj"] for x in batch], axis=0)).to(device),
+                chosen_mask=torch.from_numpy(np.stack([x["chosen_mask"] for x in batch], axis=0)).to(device),
+                chosen_action=torch.from_numpy(np.stack([x["chosen_action"] for x in batch], axis=0)).to(device),
+                chosen_action_valid=torch.from_numpy(np.stack([x["chosen_action_valid"] for x in batch], axis=0)).to(device),
+                rejected_traj=torch.from_numpy(np.stack([x["rejected_traj"] for x in batch], axis=0)).to(device),
+                rejected_mask=torch.from_numpy(np.stack([x["rejected_mask"] for x in batch], axis=0)).to(device),
+                rejected_action=torch.from_numpy(np.stack([x["rejected_action"] for x in batch], axis=0)).to(device),
+                rejected_action_valid=torch.from_numpy(np.stack([x["rejected_action_valid"] for x in batch], axis=0)).to(device),
+                is_pair=common_kw["is_pair"],
+                ref_traj=(None if ref_traj is None else ref_traj[:, -1]),
+                ref_action=(None if ref_action is None else ref_action[:, -1]),
+                beta=cfg.beta,
+                dpo_weight=cfg.dpo_weight,
+                supervised_weight=cfg.supervised_weight,
+                action_weight=cfg.action_weight,
+            )
+        sev_w = torch.tensor(
+            [float(cfg.severity_weights.get(str(x.get("severity", "non_ideal")), 1.0)) for x in batch],
+            device=device,
+            dtype=torch.float32,
+        )
+        return compute_cf_ipo_gru_loss(
+            **common_kw,
+            causal_weights=causal_w_t,
+            severity_weights=sev_w,
+            ipo_weight=cfg.ipo_weight,
+            ipo_target_margin=cfg.ipo_target_margin,
+            dpop_weight=cfg.dpop_weight,
+            ema_anchor_weight=cfg.ema_anchor_weight,
+            jerk_weight=cfg.jerk_weight,
+            jerk_vel_coeff=cfg.jerk_vel_coeff,
+            jerk_acc_coeff=cfg.jerk_acc_coeff,
+            lead_safety_weight=cfg.lead_safety_weight,
+            plan_weight=cfg.plan_weight,
+            **lead_kw,
+        )
+
+    strips = torch.from_numpy(np.stack([x["strip"] for x in batch], axis=0)).to(device=device, dtype=torch.float32)
+    dts = [float(x["dt"]) for x in batch]
 
     state = model.initial_state(batch=b)
     if hasattr(state, "h") and state.h is not None:
@@ -1215,6 +1511,7 @@ def _forward_batch_loss(
             ref_traj = r_pred.plan_traj
             ref_action = r_pred.plan_action
 
+    lead_kw = _collect_lead_tensors(batch, t_len=1, device=device)
     common_kw = dict(
         pred_traj=pred.plan_traj,
         pred_action=pred.plan_action,
@@ -1255,6 +1552,7 @@ def _forward_batch_loss(
         jerk_acc_coeff=cfg.jerk_acc_coeff,
         lead_safety_weight=cfg.lead_safety_weight,
         plan_weight=cfg.plan_weight,
+        **lead_kw,
     )
 
 
@@ -1305,9 +1603,8 @@ def train_dpo(
         use_ref_model=cfg.use_ref_model,
         plan_head_only=cfg.plan_head_only,
         frozen_backbone=cfg.frozen_backbone,
-        use_cached_embeddings=cfg.use_cached_embeddings,
         grad_checkpoint=cfg.grad_checkpoint,
-        active_frames=1,
+        active_frames=cfg.active_frames,
     )
     est_vram_mb = est_vram_bytes / (1024.0 * 1024.0)
     if est_vram_bytes > int(cfg.max_vram_gb * (1024.0 ** 3)):
@@ -1623,7 +1920,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dpo-weight", type=float, default=1.0)
     p.add_argument("--supervised-weight", type=float, default=1.0)
     p.add_argument("--plan-head-only", action="store_true")
-    p.add_argument("--include-sim-rewind", action="store_true")
+    p.add_argument(
+        "--include-sim-rewind",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include needs_sim_rewind records (default: DPOTrainerConfig.include_sim_rewind=True).",
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="cpu")
     return p
@@ -1631,7 +1933,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
-    cfg = DPOTrainerConfig(
+    cfg_kwargs: dict[str, Any] = dict(
         enabled=bool(args.enable),
         epochs=args.epochs,
         batch_size=args.batch_size,
@@ -1640,11 +1942,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         dpo_weight=args.dpo_weight,
         supervised_weight=args.supervised_weight,
         plan_head_only=bool(args.plan_head_only),
-        include_sim_rewind=bool(args.include_sim_rewind),
         seed=args.seed,
         device=args.device,
         out_ckpt=args.out_ckpt,
     )
+    if args.include_sim_rewind is not None:
+        cfg_kwargs["include_sim_rewind"] = bool(args.include_sim_rewind)
+    cfg = DPOTrainerConfig(**cfg_kwargs)
     if not cfg.enabled:
         print(json.dumps({"enabled": False, "steps_run": 0}))
         return 0

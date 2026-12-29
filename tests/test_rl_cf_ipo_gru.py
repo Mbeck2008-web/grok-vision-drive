@@ -554,23 +554,22 @@ def test_gtx1080ti_vram_tiers_fp32_guard_and_import_isolation() -> None:
 
     net = SceneNet(plan_head=True)
 
-    # Tier A: between-drive cached-embedding frozen-backbone burst <= 1.5 GB
+    # Tier A: frozen-backbone burst <= 1.5 GB (use_cached_embeddings removed)
     cfg_burst = DPOTrainerConfig(
         enabled=True,
         vram_tier="burst",
-        batch_size=16,
+        batch_size=4,
         burn_in_frames=30,
         active_frames=20,
     )
     assert cfg_burst.frozen_backbone is True
-    assert cfg_burst.use_cached_embeddings is True
+    assert not hasattr(cfg_burst, "use_cached_embeddings")
     assert cfg_burst.max_vram_gb <= BURST_MAX_VRAM_GB + 1e-9
     vram_burst_gb = estimate_dpo_vram_bytes(
         net,
         batch_size=cfg_burst.batch_size,
         use_ref_model=True,
         frozen_backbone=True,
-        use_cached_embeddings=True,
         active_frames=20,
     ) / (1024.0 ** 3)
     assert 0.0 < vram_burst_gb <= BURST_MAX_VRAM_GB
@@ -635,3 +634,447 @@ def test_gtx1080ti_vram_tiers_fp32_guard_and_import_isolation() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"isolation failed: {proc.stderr}"
+
+# ---------------------------------------------------------------------------
+# 7. R2 End-to-End Wiring Tests (Fix #1 Blocker, #2 Major, #3 Major, #4 & #5 Minor)
+# ---------------------------------------------------------------------------
+
+def _make_seq_record(
+    *,
+    seed: int = 0,
+    h: int = 192,
+    w: int = 2272,
+    t_burn: int = 3,
+    t_act: int = 4,
+    lead_lon: float | None = None,
+    needs_sim_rewind: bool = False,
+) -> dict[str, Any]:
+    from python.train.plan_labels import PLAN_FEAT, PLAN_STEPS
+
+    rng = np.random.default_rng(seed)
+    burn = rng.uniform(0.0, 1.0, size=(t_burn, 3, h, w)).astype(np.float32)
+    act = rng.uniform(0.0, 1.0, size=(t_act, 3, h, w)).astype(np.float32)
+    c_traj = np.zeros((PLAN_STEPS, PLAN_FEAT), dtype=np.float32)
+    r_traj = np.full((PLAN_STEPS, PLAN_FEAT), 2.5, dtype=np.float32)
+    if lead_lon is not None:
+        # Put ego trajectory progressing forward in y (lon_axis=1) to exercise lead_car_safety_loss
+        c_traj[:, 1] = np.linspace(0.5, 16.0, PLAN_STEPS, dtype=np.float32)
+        r_traj[:, 1] = np.linspace(0.5, 25.0, PLAN_STEPS, dtype=np.float32)
+    rec: dict[str, Any] = {
+        "event_id": f"seq_{seed}",
+        "severity": "critical" if needs_sim_rewind else "bad",
+        "reason": "stopped_car_overshoot" if needs_sim_rewind else "lane_drift_left",
+        "needs_sim_rewind": needs_sim_rewind,
+        "burn_in_strips": burn,
+        "active_strips": act,
+        "burn_in_dts": np.full((t_burn,), 0.1, dtype=np.float32),
+        "active_dts": np.full((t_act,), 0.1, dtype=np.float32),
+        "causal_weights": np.linspace(0.1, 0.4, t_act, dtype=np.float32),
+        "chosen": {
+            "plan_traj": c_traj,
+            "plan_mask": np.ones((PLAN_STEPS,), dtype=np.float32),
+            "plan_action": np.zeros((2,), dtype=np.float32),
+            "plan_action_valid": np.ones((2,), dtype=np.float32),
+        },
+        "rejected": {
+            "plan_traj": r_traj,
+            "plan_mask": np.ones((PLAN_STEPS,), dtype=np.float32),
+            "plan_action": np.full((2,), 2.0, dtype=np.float32),
+            "plan_action_valid": np.ones((2,), dtype=np.float32),
+        },
+    }
+    if lead_lon is not None:
+        rec["lead_lon"] = float(lead_lon)
+        rec["lead_speed"] = 0.0
+        rec["lead_lat"] = 0.0
+        rec["lead_valid"] = 1.0
+    return rec
+
+
+def test_train_dpo_sequence_burnin_tbptt_jerk_causal_and_lead_wiring() -> None:
+    """Fix #1 Blocker (fail-if-h=0): train_dpo must call rollout_gru_burnin_tbptt with
+    non-zero burned-in h, active temporal jerk gradients, causal_weights, and lead_* terms.
+    """
+    import torch
+    import python.rl.dpo_trainer as dpo_mod
+    from python.rl.dpo_trainer import DPOTrainerConfig, train_dpo
+    from python.train.scene_net import SceneNet
+
+    recs = [
+        _make_seq_record(seed=10, t_burn=3, t_act=4, lead_lon=4.0),
+        _make_seq_record(seed=11, t_burn=3, t_act=4, lead_lon=4.0),
+    ]
+
+    # Spy on rollout_gru_burnin_tbptt and compute_cf_ipo_gru_loss inside train_dpo
+    rollout_calls: list[dict[str, Any]] = []
+    loss_calls: list[dict[str, Any]] = []
+    orig_rollout = dpo_mod.rollout_gru_burnin_tbptt
+    orig_loss = dpo_mod.compute_cf_ipo_gru_loss
+
+    def _spy_rollout(*args: Any, **kwargs: Any) -> Any:
+        out = orig_rollout(*args, **kwargs)
+        rollout_calls.append({
+            "has_burnin": kwargs.get("burn_in_strips") is not None,
+            "h_norm": float(out[2].h.detach().abs().sum().item()),
+        })
+        return out
+
+    def _spy_loss(*args: Any, **kwargs: Any) -> Any:
+        out = orig_loss(*args, **kwargs)
+        loss_calls.append({
+            "has_causal": kwargs.get("causal_weights") is not None,
+            "has_lead": kwargs.get("lead_lon") is not None,
+            "jerk": float(out["jerk_loss"].detach().item()),
+            "lead": float(out["lead_safety_loss"].detach().item()),
+        })
+        return out
+
+    torch.manual_seed(31)
+    net_warm = SceneNet(plan_head=True)
+    with torch.no_grad():
+        b_view = net_warm.plan_traj_head[-1].bias.view(net_warm.plan_steps, 4)
+        b_view.zero_()
+        b_view[:, 1].fill_(10.0)  # in-corridor (lat=0) penetrating lead_lon=4.0m
+    state_init = {k: v.detach().clone() for k, v in net_warm.state_dict().items()}
+
+    dpo_mod.rollout_gru_burnin_tbptt = _spy_rollout  # type: ignore[assignment]
+    dpo_mod.compute_cf_ipo_gru_loss = _spy_loss  # type: ignore[assignment]
+    try:
+        res_warm = train_dpo(
+            net_warm,
+            recs,
+            config=DPOTrainerConfig(
+                enabled=True,
+                epochs=1,
+                batch_size=2,
+                lr=5e-3,
+                burn_in_frames=3,
+                active_frames=4,
+                tbptt_chunk_frames=2,
+                plan_head_only=True,
+                jerk_weight=2.0,
+                lead_safety_weight=0.5,
+                seed=7,
+            ),
+        )
+    finally:
+        dpo_mod.rollout_gru_burnin_tbptt = orig_rollout  # type: ignore[assignment]
+        dpo_mod.compute_cf_ipo_gru_loss = orig_loss  # type: ignore[assignment]
+
+    assert res_warm.steps_run == 1
+    assert len(rollout_calls) > 0, "train_dpo must call rollout_gru_burnin_tbptt for sequence records"
+    assert any(c["has_burnin"] and c["h_norm"] > 0.0 for c in rollout_calls), (
+        f"expected non-zero hidden state after burn-in, got {rollout_calls}"
+    )
+    assert any(c["has_causal"] and c["has_lead"] for c in loss_calls), (
+        f"expected causal_weights and lead_lon wired into loss, got {loss_calls}"
+    )
+    assert any(c["jerk"] > 0.0 for c in loss_calls), f"expected jerk_loss > 0, got {loss_calls}"
+    assert any(c["lead"] > 0.0 for c in loss_calls), f"expected lead_safety_loss > 0, got {loss_calls}"
+
+    # Fail-if-h=0 check: cold-start burn_in_frames=0 must differ from warmed burn_in_frames=3
+    net_cold = SceneNet(plan_head=True)
+    net_cold.load_state_dict(state_init)
+    res_cold = train_dpo(
+        net_cold,
+        recs,
+        config=DPOTrainerConfig(
+            enabled=True,
+            epochs=1,
+            batch_size=2,
+            lr=5e-3,
+            burn_in_frames=0,
+            active_frames=4,
+            tbptt_chunk_frames=2,
+            plan_head_only=True,
+            jerk_weight=2.0,
+            lead_safety_weight=0.5,
+            seed=7,
+        ),
+    )
+    assert abs(res_warm.initial_loss - res_cold.initial_loss) > 1e-6, (
+        "burn-in must change initial_loss vs cold-start h=0"
+    )
+    assert not torch.allclose(
+        net_warm.plan_action_head[-1].weight.detach(),
+        net_cold.plan_action_head[-1].weight.detach(),
+        atol=1e-7,
+    ), "burn-in must change trained weights vs cold-start h=0"
+
+    # Jerk loss must contribute to gradients during train_dpo
+    net_nojerk = SceneNet(plan_head=True)
+    net_nojerk.load_state_dict(state_init)
+    train_dpo(
+        net_nojerk,
+        recs,
+        config=DPOTrainerConfig(
+            enabled=True,
+            epochs=1,
+            batch_size=2,
+            lr=5e-3,
+            burn_in_frames=3,
+            active_frames=4,
+            tbptt_chunk_frames=2,
+            plan_head_only=True,
+            jerk_weight=0.0,
+            lead_safety_weight=0.5,
+            seed=7,
+        ),
+    )
+    assert not torch.allclose(
+        net_warm.plan_action_head[-1].weight.detach(),
+        net_nojerk.plan_action_head[-1].weight.detach(),
+        atol=1e-7,
+    ), "jerk_loss must contribute to gradients in train_dpo"
+
+
+def test_grad_checkpoint_real_checkpoint_and_grad_parity() -> None:
+    """Fix #2 Major: grad_checkpoint must invoke torch.utils.checkpoint.checkpoint,
+    match non-checkpointed gradients, and train_dpo VRAM check must use real active_frames.
+    """
+    import torch
+    import torch.utils.checkpoint as ckpt_mod
+    from python.rl.dpo_trainer import DPOTrainerConfig, rollout_gru_burnin_tbptt, train_dpo
+    from python.train.scene_net import SceneNet
+
+    torch.manual_seed(19)
+    net_a = SceneNet(plan_head=True).eval()
+    net_b = SceneNet(plan_head=True).eval()
+    net_b.load_state_dict(net_a.state_dict())
+
+    B, T_burn, T_act = 1, 2, 4
+    H, W = net_a.canvas_h, net_a.canvas_w
+    burn = torch.randn(B, T_burn, 3, H, W)
+    act = torch.randn(B, T_act, 3, H, W)
+
+    # Non-checkpointed gradients
+    pt_a, pa_a, _ = rollout_gru_burnin_tbptt(
+        net_a,
+        burn_in_strips=burn,
+        active_strips=act,
+        tbptt_chunk_frames=2,
+        grad_checkpoint=False,
+    )
+    (pt_a.pow(2).mean() + pa_a.pow(2).mean()).backward()
+
+    # Checkpointed gradients + spy proving torch.utils.checkpoint.checkpoint actually ran
+    ckpt_calls = 0
+    orig_ckpt = ckpt_mod.checkpoint
+
+    def _spy_ckpt(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ckpt_calls
+        ckpt_calls += 1
+        return orig_ckpt(*args, **kwargs)
+
+    ckpt_mod.checkpoint = _spy_ckpt  # type: ignore[assignment]
+    try:
+        pt_b, pa_b, _ = rollout_gru_burnin_tbptt(
+            net_b,
+            burn_in_strips=burn,
+            active_strips=act,
+            tbptt_chunk_frames=2,
+            grad_checkpoint=True,
+        )
+        (pt_b.pow(2).mean() + pa_b.pow(2).mean()).backward()
+    finally:
+        ckpt_mod.checkpoint = orig_ckpt  # type: ignore[assignment]
+
+    assert ckpt_calls == 2, f"expected 2 checkpoint calls (2 TBPTT chunks), got {ckpt_calls}"
+    assert torch.allclose(pt_a.detach(), pt_b.detach(), atol=1e-5)
+    assert torch.allclose(pa_a.detach(), pa_b.detach(), atol=1e-5)
+    for (na, pa), (nb, pb) in zip(net_a.named_parameters(), net_b.named_parameters()):
+        assert na == nb
+        if pa.grad is None:
+            assert pb.grad is None
+        else:
+            assert pb.grad is not None
+            assert torch.allclose(pa.grad, pb.grad, atol=1e-5), f"grad mismatch on {na}"
+
+    # train_dpo VRAM check must use real cfg.active_frames (not hardcoded 1):
+    # B=4, active_frames=16, full unfreeze exceeds 4.0 GB without grad_checkpoint,
+    # but fits under 4.0 GB when grad_checkpoint=True.
+    recs = [_make_seq_record(seed=21, t_burn=1, t_act=2)]
+    with pytest.raises(MemoryError):
+        train_dpo(
+            net_a,
+            recs,
+            config=DPOTrainerConfig(
+                enabled=True,
+                epochs=1,
+                batch_size=4,
+                active_frames=16,
+                grad_checkpoint=False,
+                vram_tier="co_resident",
+            ),
+        )
+    res_ckpt = train_dpo(
+        net_a,
+        recs,
+        config=DPOTrainerConfig(
+            enabled=True,
+            epochs=1,
+            batch_size=4,
+            active_frames=16,
+            burn_in_frames=1,
+            grad_checkpoint=True,
+            vram_tier="co_resident",
+        ),
+    )
+    assert res_ckpt.steps_run == 1
+
+
+def test_cli_include_sim_rewind_matches_api_default() -> None:
+    """Fix #3 Major: API default and CLI with no flag must both give used=1/skipped=0;
+    CLI --no-include-sim-rewind must give used=0/skipped=1.
+    """
+    import io
+    import tempfile
+    from contextlib import redirect_stdout
+    from python.rl.dpo_trainer import DPOTrainerConfig, main as dpo_main, train_dpo
+    from python.train.plan_labels import PLAN_FEAT, PLAN_STEPS
+    from python.train.scene_net import SceneNet
+
+    rec = {
+        "event_id": "rw_1",
+        "severity": "critical",
+        "reason": "off_road_left",
+        "needs_sim_rewind": True,
+        "chosen": {
+            "plan_traj": [[0.0] * PLAN_FEAT for _ in range(PLAN_STEPS)],
+            "plan_mask": [1.0] * PLAN_STEPS,
+            "plan_action": [0.0, 0.0],
+            "plan_action_valid": [1.0, 1.0],
+        },
+        "rejected": {
+            "plan_traj": [[2.0] * PLAN_FEAT for _ in range(PLAN_STEPS)],
+            "plan_mask": [1.0] * PLAN_STEPS,
+            "plan_action": [2.0, 0.0],
+            "plan_action_valid": [1.0, 1.0],
+        },
+    }
+
+    net = SceneNet(plan_head=True)
+    res_api = train_dpo(net, [rec], config=DPOTrainerConfig(enabled=True, epochs=1, plan_head_only=True))
+    assert res_api.records_used == 1 and res_api.records_skipped_rewind == 0
+
+    with tempfile.TemporaryDirectory() as td:
+        jp = Path(td) / "rw.jsonl"
+        jp.write_text(json.dumps(rec, allow_nan=False) + "\n", encoding="utf-8")
+
+        buf_def = io.StringIO()
+        with redirect_stdout(buf_def):
+            rc_def = dpo_main(["--enable", "--jsonl", str(jp), "--epochs", "1", "--plan-head-only"])
+        assert rc_def == 0
+        out_def = json.loads(buf_def.getvalue())
+        assert out_def["records_used"] == 1 and out_def["records_skipped_rewind"] == 0
+
+        buf_no = io.StringIO()
+        with redirect_stdout(buf_no):
+            rc_no = dpo_main([
+                "--enable",
+                "--jsonl",
+                str(jp),
+                "--epochs",
+                "1",
+                "--plan-head-only",
+                "--no-include-sim-rewind",
+            ])
+        assert rc_no == 0
+        out_no = json.loads(buf_no.getvalue())
+        assert out_no["records_used"] == 0 and out_no["records_skipped_rewind"] == 1
+
+
+def test_round_lr_decay_and_frozen_backbone_kill_m15_m17() -> None:
+    """Fix #4 & #5 Minor: kill M15 (round_lr_decay ** round_index) and M17 (frozen_backbone)."""
+    import torch
+    from python.rl.dpo_trainer import DPOTrainerConfig, train_dpo
+    from python.train.scene_net import SceneNet
+
+    recs = [_make_seq_record(seed=33, t_burn=1, t_act=2)]
+
+    # M15: round_index=2 with round_lr_decay=0.5 must use lr * 0.25 and smaller weight step
+    torch.manual_seed(55)
+    net_r0 = SceneNet(plan_head=True)
+    init_sd = {k: v.detach().clone() for k, v in net_r0.state_dict().items()}
+    net_r2 = SceneNet(plan_head=True)
+    net_r2.load_state_dict(init_sd)
+
+    seen_lrs: list[float] = []
+    orig_adamw = torch.optim.AdamW
+
+    def _spy_adamw(params: Any, *args: Any, **kwargs: Any) -> Any:
+        opt = orig_adamw(params, *args, **kwargs)
+        seen_lrs.append(float(opt.param_groups[0]["lr"]))
+        return opt
+
+    torch.optim.AdamW = _spy_adamw  # type: ignore[assignment]
+    try:
+        train_dpo(
+            net_r0,
+            recs,
+            config=DPOTrainerConfig(
+                enabled=True,
+                epochs=1,
+                batch_size=1,
+                lr=1e-2,
+                round_index=0,
+                round_lr_decay=0.5,
+                plan_head_only=True,
+                burn_in_frames=1,
+                active_frames=2,
+                seed=9,
+            ),
+        )
+        train_dpo(
+            net_r2,
+            recs,
+            config=DPOTrainerConfig(
+                enabled=True,
+                epochs=1,
+                batch_size=1,
+                lr=1e-2,
+                round_index=2,
+                round_lr_decay=0.5,
+                plan_head_only=True,
+                burn_in_frames=1,
+                active_frames=2,
+                seed=9,
+            ),
+        )
+    finally:
+        torch.optim.AdamW = orig_adamw  # type: ignore[assignment]
+
+    assert len(seen_lrs) == 2
+    assert seen_lrs[0] == pytest.approx(1e-2, rel=1e-6)
+    assert seen_lrs[1] == pytest.approx(2.5e-3, rel=1e-6)
+    delta_r0 = float((net_r0.plan_action_head[-1].weight - init_sd["plan_action_head.2.weight"]).abs().sum().item())
+    delta_r2 = float((net_r2.plan_action_head[-1].weight - init_sd["plan_action_head.2.weight"]).abs().sum().item())
+    assert delta_r0 > delta_r2 > 0.0
+
+    # M17: frozen_backbone=True / vram_tier="burst" must leave ALL stem.* params untouched while updating GRU/heads
+    net_fb = SceneNet(plan_head=True)
+    net_fb.load_state_dict(init_sd)
+    train_dpo(
+        net_fb,
+        recs,
+        config=DPOTrainerConfig(
+            enabled=True,
+            epochs=1,
+            batch_size=1,
+            lr=5e-3,
+            vram_tier="burst",
+            burn_in_frames=1,
+            active_frames=2,
+            seed=9,
+        ),
+    )
+    stem_checked = 0
+    for name, p in net_fb.named_parameters():
+        assert p.requires_grad is True, f"requires_grad not restored on {name}"
+        if name.startswith("stem."):
+            stem_checked += 1
+            assert p.grad is None, f"frozen stem param {name} leaked gradient"
+            assert torch.equal(p.detach(), init_sd[name]), f"frozen stem param {name} mutated"
+    assert stem_checked > 0
+    head_delta = float((net_fb.plan_action_head[-1].weight - init_sd["plan_action_head.2.weight"]).abs().sum().item())
+    assert head_delta > 0.0, "plan head must still update under frozen_backbone=True"

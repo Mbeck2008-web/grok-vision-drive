@@ -1115,6 +1115,13 @@ def _estimate_lanes_impl(
         fallback = _fit_forward_lanes(bgr, far_m, roi_top, legacy=True)
         if _prefer_legacy_center(result, fallback):
             return _mark_lane_fit(fallback, "fallback")
+        # A gained adaptive route, where the previous fit has no route, can
+        # still sit far off the vehicle path. If that offset at 10 m is at
+        # least 0.54 m, keep the previous fit, which is main's behavior.
+        if not _has_lane_route(fallback):
+            adaptive_x = _route_x_at(result)
+            if adaptive_x is not None and abs(adaptive_x) >= 0.54:
+                return _mark_lane_fit(fallback, "fallback")
         return result
     # Overexposed rain or sun can leave no contrast between paint and road.
     # Retry with the previous fit, including when the adaptive fit found

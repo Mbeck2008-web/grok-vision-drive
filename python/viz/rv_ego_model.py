@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 ASSET_DIR = ROOT / "cpp" / "viz" / "assets"
 # Found by glob, not by a literal name: test_m6_retail keeps product names out of runtime strings in python/viz.
 DEFAULT_GLB = next(iter(sorted(ASSET_DIR.glob("*model3_ego.glb"))), ASSET_DIR / "model3_ego.glb")
+FORMA_EGO_GLB = ASSET_DIR / "gvd_ego_car.glb"
+EGO_MESH_ASSETS = ("default", "forma", "gvd")
 
 # Tesla Model 3 (metres). Width excludes nothing the mesh has: the bounding box is fitted to this.
 MODEL3_LENGTH_M = 4.72
@@ -121,7 +123,7 @@ def load_glb(path: str | Path) -> EgoMesh:
                 if c.shape[1] == 3:
                     c = np.concatenate([c, np.zeros((len(c), 1), np.float32)], 1)
             else:
-                c = np.tile(np.array([[0.8, 0.8, 0.82, 0.0]], np.float32), (len(v), 1))
+                c = np.tile(_material_rgba(gltf, prim.get("material"))[None, :], (len(v), 1))
             idx = _accessor(gltf, blob, prim["indices"]).reshape(-1).astype(np.int64)
             if idx.size % 3 or (idx.size and (idx.min() < 0 or idx.max() >= len(v))) or c.shape[0] != len(v):
                 raise ValueError("bad indices or colour count")
@@ -161,16 +163,86 @@ def fit_to_ego(
     return EgoMesh(out.astype(np.float32), mesh.colors, mesh.faces)
 
 
-def load_ego_mesh(path: str | Path | None = None) -> EgoMesh | None:
-    """The fitted Model 3, or None (caller falls back to the wire box) when the file is missing or unreadable."""
-    p = Path(path) if path is not None else DEFAULT_GLB
+def _linear_to_srgb(rgb: np.ndarray) -> np.ndarray:
+    c = np.clip(np.asarray(rgb, dtype=np.float64), 0.0, 1.0)
+    out = np.where(c <= 0.0031308, 12.92 * c, 1.055 * np.power(np.maximum(c, 0.0031308), 1.0 / 2.4) - 0.055)
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def _material_rgba(gltf: dict, mat_idx: object) -> np.ndarray:
+    """Resolve a glTF PBR material into sRGB (r, g, b, lamp_alpha) when COLOR_0 is absent."""
+    default = np.array([0.8, 0.8, 0.82, 0.0], np.float32)
+    mats = gltf.get("materials")
+    if not isinstance(mats, list) or not isinstance(mat_idx, int) or isinstance(mat_idx, bool):
+        return default
+    if mat_idx < 0 or mat_idx >= len(mats) or not isinstance(mats[mat_idx], dict):
+        return default
+    mat = mats[mat_idx]
+    em = mat.get("emissiveFactor")
+    if isinstance(em, list) and len(em) >= 3:
+        try:
+            em_arr = np.asarray(em[:3], dtype=np.float64)
+        except (TypeError, ValueError):
+            em_arr = None
+        if em_arr is not None and np.all(np.isfinite(em_arr)) and float(em_arr.max()) > 0.2:
+            rgb = _linear_to_srgb(em_arr)
+            return np.array([rgb[0], rgb[1], rgb[2], 1.0], np.float32)
+    pbr = mat.get("pbrMetallicRoughness") if isinstance(mat.get("pbrMetallicRoughness"), dict) else {}
+    bcf = pbr.get("baseColorFactor")
+    if isinstance(bcf, list) and len(bcf) >= 3:
+        try:
+            bc_arr = np.asarray(bcf[:3], dtype=np.float64)
+        except (TypeError, ValueError):
+            bc_arr = None
+        if bc_arr is not None and np.all(np.isfinite(bc_arr)):
+            rgb = _linear_to_srgb(bc_arr)
+            return np.array([rgb[0], rgb[1], rgb[2], 0.0], np.float32)
+    return default
+
+
+def resolve_ego_glb(asset: str | Path | None = None) -> Path:
+    """Resolve an ego-mesh selector ('default', 'forma', 'gvd', or a Path) to a GLB file path."""
+    if asset is None:
+        return DEFAULT_GLB
+    if isinstance(asset, Path):
+        return asset
+    if not isinstance(asset, str) or not asset.strip():
+        raise ValueError(f"invalid ego mesh selector: {asset!r}")
+    key = asset.strip().lower()
+    if key == "default":
+        return DEFAULT_GLB
+    if key in ("forma", "gvd"):
+        return FORMA_EGO_GLB
+    return Path(asset)
+
+
+def _try_load_fitted(p: Path) -> EgoMesh | None:
     if not p.is_file():
         return None
     try:
         return fit_to_ego(load_glb(p))
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError, struct.error) as e:
-        warnings.warn(f"ego mesh {p.name} unusable ({e}); drawing the wire box", RuntimeWarning, stacklevel=2)
+        warnings.warn(f"ego mesh {p.name} unusable ({e}); drawing the wire box", RuntimeWarning, stacklevel=3)
         return None
+
+
+def load_ego_mesh(
+    path: str | Path | None = None,
+    *,
+    asset: str | None = None,
+    fallback: str | Path | None = None,
+) -> EgoMesh | None:
+    """The fitted ego mesh, or None (caller falls back to the wire box) when missing or unreadable."""
+    if path is not None and asset is not None:
+        raise ValueError("pass either path or asset, not both")
+    p = resolve_ego_glb(path if path is not None else asset)
+    mesh = _try_load_fitted(p)
+    if mesh is not None or fallback is None:
+        return mesh
+    fb = resolve_ego_glb(fallback)
+    if fb == p:
+        return None
+    return _try_load_fitted(fb)
 
 
 # ---------------------------------------------------------------- render

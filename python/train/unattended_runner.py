@@ -365,8 +365,9 @@ def _lock_critical_section(lock_path: Path):
         fd = os.open(str(guard), os.O_CREAT | os.O_RDWR, 0o644)
         if os.name == "nt":
             import msvcrt
-            if os.fstat(fd).st_size < 1:
-                os.write(fd, b"\0")
+            # Windows byte-range locks are mandatory and may extend beyond EOF.
+            # Lock byte 0 before initializing a new guard file, so concurrent
+            # first-time creators cannot collide on an unlocked write.
             while True:
                 os.lseek(fd, 0, os.SEEK_SET)
                 try:
@@ -374,6 +375,12 @@ def _lock_critical_section(lock_path: Path):
                     break
                 except OSError:
                     time.sleep(0.01)
+            # Mark locked now so the finally block releases it if sizing fails.
+            locked = True
+            if os.fstat(fd).st_size < 1:
+                os.lseek(fd, 0, os.SEEK_SET)
+                if os.write(fd, b"\0") != 1:
+                    raise OSError("short write while initializing GPU lock guard")
         else:
             import fcntl
             fcntl.flock(fd, fcntl.LOCK_EX)

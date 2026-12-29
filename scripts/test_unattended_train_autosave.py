@@ -84,7 +84,7 @@ class TestSanitizeAndAtomicIO(unittest.TestCase):
         self.assertEqual(decoded["ok"], 1.25)
         self.assertIs(decoded["flag"], True)
         self.assertEqual(decoded["int_val"], 42)
-        self.assertEqual(decoded["path"], "/tmp/ckpt.pt")
+        self.assertEqual(decoded["path"], os.fspath(Path("/tmp/ckpt.pt")))
         self.assertEqual(decoded["bytes"], "abc")
         self.assertEqual(decoded["tuple"], [1, None, 3.5, None])
         self.assertEqual(decoded["set"], [1, 2])
@@ -460,7 +460,7 @@ class TestGpuJobLock(unittest.TestCase):
 class TestSubprocessSigtermAndCLI(unittest.TestCase):
     def test_real_subprocess_sigterm_flushes_interrupted_and_releases_lock(self):
         if os.name == "nt":
-            self.skipTest("POSIX SIGTERM test")
+            self.skipTest("POSIX-only: Windows cannot send POSIX SIGTERM to a child process")
         with tempfile.TemporaryDirectory() as td:
             run_dir = Path(td) / "sigterm_run"
             lock_path = Path(td) / "gpu.lock"
@@ -566,7 +566,7 @@ class TestSubprocessSigtermAndCLI(unittest.TestCase):
 
     def test_sigterm_non_context_manager_flushes_directly(self):
         if os.name == "nt":
-            self.skipTest("POSIX SIGTERM test")
+            self.skipTest("POSIX-only: Windows cannot send POSIX SIGTERM to a child process")
         with tempfile.TemporaryDirectory() as td:
             run_dir = Path(td) / "sigterm_direct"
             ready_file = Path(td) / "ready_direct.flag"
@@ -710,7 +710,7 @@ class TestR2Fixes(unittest.TestCase):
 
     def test_concurrent_process_stale_takeover_exactly_one_winner(self):
         if os.name == "nt":
-            self.skipTest("POSIX process race test")
+            self.skipTest("POSIX-only subprocess harness; Windows runs the spawn-based msvcrt race tests")
         child_code = chr(10).join([
             "import os, sys, json, time",
             f"sys.path.insert(0, {str(_REPO_ROOT)!r})",
@@ -825,7 +825,7 @@ class TestR2Fixes(unittest.TestCase):
 
     def test_is_pid_alive_zombie_child_is_dead(self):
         if not Path("/proc/self/stat").exists():
-            self.skipTest("needs /proc")
+            self.skipTest("Linux-only: zombie detection reads /proc")
         proc = subprocess.Popen([sys.executable, "-c", "pass"])
         try:
             deadline = time.monotonic() + 10
@@ -847,7 +847,7 @@ class TestR2Fixes(unittest.TestCase):
 
     def test_signal_handlers_restored_exactly(self):
         if os.name == "nt":
-            self.skipTest("POSIX signals")
+            self.skipTest("POSIX-only: checks SIGINT and SIGTERM handler restoration together")
         orig_int = signal.getsignal(signal.SIGINT)
         orig_term = signal.getsignal(signal.SIGTERM)
         with tempfile.TemporaryDirectory() as td:
@@ -934,7 +934,7 @@ class TestR2Fixes(unittest.TestCase):
 
     def test_guard_file_os_lock_blocks_other_process(self):
         if os.name == "nt":
-            self.skipTest("POSIX flock test")
+            self.skipTest("POSIX-only: inspects fcntl flock directly; Windows uses msvcrt locking")
         import fcntl
         with tempfile.TemporaryDirectory() as td:
             lock_path = Path(td) / "gpu.lock"
@@ -995,7 +995,7 @@ class TestR2Fixes(unittest.TestCase):
 
     def test_every_lock_transition_holds_both_guards(self):
         if os.name == "nt":
-            self.skipTest("POSIX flock test")
+            self.skipTest("POSIX-only: inspects fcntl flock directly; Windows uses msvcrt locking")
         import fcntl
         from python.train import unattended_runner as ur
         with tempfile.TemporaryDirectory() as td:
@@ -1217,6 +1217,263 @@ class TestR2bCrossProcessTakeover(unittest.TestCase):
 
     def test_spawned_processes_stale_takeover_fcntl_disabled(self):
         self._run_spawn_race(disable_fcntl=True)
+
+
+def _r3_first_guard_worker(idx, lock_name, barrier, peer_ready, holder_ready, results, unlocked_writes):
+    """Contender for a brand-new zero-byte guard; Linux emulates mandatory Windows locks."""
+    import ctypes
+    import errno
+    import types
+    from python.train import unattended_runner as ur
+
+    guard_name = lock_name + ".guard"
+    lock = ur.GpuJobLock(lock_name, run_id=f"first-{idx}")
+
+    if os.name != "nt":
+        sys.modules["fcntl"] = None
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.flock.argtypes = [ctypes.c_int, ctypes.c_int]
+        libc.flock.restype = ctypes.c_int
+        fake = types.ModuleType("msvcrt")
+        fake.LK_LOCK = 1
+        fake.LK_UNLCK = 0
+        state = {"held": False, "first": True}
+
+        def is_guard(fd):
+            try:
+                a = os.fstat(fd)
+                b = os.stat(guard_name)
+                return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+            except OSError:
+                return False
+
+        def locking(fd, mode, nbytes):
+            if nbytes != 1 or os.lseek(fd, 0, os.SEEK_CUR) != 0:
+                raise RuntimeError("unexpected msvcrt locking range")
+            first = state["first"]
+            if mode == fake.LK_LOCK and first:
+                state["first"] = False
+                if idx == 1:
+                    peer_ready.set()
+                    # Give process 0 the guard first in the deterministic scenario.
+                    holder_ready.wait(timeout=10)
+                else:
+                    peer_ready.wait(timeout=10)
+            op = 2 if mode == fake.LK_LOCK else 8
+            if libc.flock(fd, op) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err))
+            state["held"] = mode == fake.LK_LOCK
+            if mode == fake.LK_LOCK and first and idx == 0:
+                holder_ready.set()
+                time.sleep(0.1)
+
+        class WindowsGuardOS:
+            def __getattr__(self, name):
+                if name == "name":
+                    return "nt" if sys._getframe(1).f_code.co_name == "_lock_critical_section" else os.name
+                return getattr(os, name)
+
+            @staticmethod
+            def fstat(fd):
+                st = os.fstat(fd)
+                if is_guard(fd) and state["first"] and not state["held"]:
+                    # Old implementation checks the size before locking.
+                    state["first"] = False
+                    if idx == 1:
+                        peer_ready.set()
+                        holder_ready.wait(timeout=10)
+                    else:
+                        peer_ready.wait(timeout=10)
+                return st
+
+            @staticmethod
+            def write(fd, data):
+                if is_guard(fd) and not state["held"]:
+                    with unlocked_writes.get_lock():
+                        unlocked_writes.value += 1
+                    probe = os.open(guard_name, os.O_RDWR)
+                    try:
+                        if libc.flock(probe, 2 | 4) != 0:
+                            raise PermissionError(errno.EACCES, "simulated Windows mandatory lock violation")
+                        libc.flock(probe, 8)
+                    finally:
+                        os.close(probe)
+                    if idx == 1:
+                        raise PermissionError(errno.EACCES, "simulated Windows mandatory lock violation")
+                return os.write(fd, data)
+
+        fake.locking = locking
+        sys.modules["msvcrt"] = fake
+        ur.os = WindowsGuardOS()
+
+    # Both processes begin on the same zero-byte guard.
+    barrier.wait(timeout=20)
+    try:
+        lock.acquire()
+        results[idx] = 1
+    except ur.GpuLockError:
+        results[idx] = 0
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        results[idx] = -1
+    barrier.wait(timeout=20)
+    barrier.wait(timeout=20)
+    if lock._acquired:
+        lock.release()
+
+
+class TestR3Fixes(unittest.TestCase):
+    def test_acquired_transfer_refuses_replaced_owner(self):
+        for change in ("token", "pid", "both"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as td:
+                lock_path = Path(td) / "gpu.lock"
+                lock = GpuJobLock(lock_path, run_id="original").acquire()
+                self.assertTrue(lock._acquired)
+                data = json.loads(lock_path.read_text(encoding="utf-8"))
+                if change in ("token", "both"):
+                    data["token"] = "replacement-token"
+                if change in ("pid", "both"):
+                    data["pid"] = os.getppid()
+                data["run_id"] = "replacement"
+                atomic_write_json(lock_path, data)
+                before = lock_path.read_bytes()
+                with self.assertRaises(GpuLockError):
+                    lock.transfer_pid(4242)
+                self.assertEqual(lock_path.read_bytes(), before)
+                self.assertFalse(lock.release())
+                self.assertEqual(lock_path.read_bytes(), before)
+
+    def test_resume_allows_status_recorded_by_same_pid(self):
+        from python.train.unattended_runner import live_run_owner_pid
+
+        for state in ("starting", "running"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as td:
+                run_dir = Path(td) / "run"
+                atomic_write_json(run_dir / STATUS_FILENAME, {
+                    "schema_version": SCHEMA_VERSION,
+                    "run_id": "same-pid",
+                    "job_name": "j",
+                    "state": state,
+                    "pid": os.getpid(),
+                    "step": 3,
+                    "epoch": 0,
+                    "resume_count": 0,
+                })
+                self.assertIsNone(live_run_owner_pid(run_dir))
+                runner = UnattendedTrainRunner(run_dir, job_name="j", resume=True)
+                runner.start()
+                try:
+                    self.assertEqual(runner.resume_count, 1)
+                    self.assertEqual(runner.step, 3)
+                finally:
+                    runner.finish("completed")
+
+    def test_two_processes_first_create_zero_byte_windows_guard(self):
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            guard = Path(str(lock_path) + ".guard")
+            procs = []
+            barrier = ctx.Barrier(3)
+            for trial in range(3):
+                if lock_path.exists():
+                    lock_path.unlink()
+                guard.write_bytes(b"")
+                self.assertEqual(guard.stat().st_size, 0)
+                barrier = ctx.Barrier(3)
+                peer_ready = ctx.Event()
+                holder_ready = ctx.Event()
+                results = ctx.Array("i", [-2, -2], lock=False)
+                unlocked_writes = ctx.Value("i", 0)
+                procs = [
+                    ctx.Process(
+                        target=_r3_first_guard_worker,
+                        args=(i, str(lock_path), barrier, peer_ready, holder_ready, results, unlocked_writes),
+                    )
+                    for i in range(2)
+                ]
+                try:
+                    for p in procs:
+                        p.start()
+                    barrier.wait(timeout=20)
+                    barrier.wait(timeout=20)
+                    got = list(results)
+                    self.assertEqual(sorted(got), [0, 1], f"trial {trial}: results={got}")
+                    winner = got.index(1)
+                    data = json.loads(lock_path.read_text(encoding="utf-8"))
+                    self.assertEqual(data["pid"], procs[winner].pid)
+                    self.assertEqual(guard.read_bytes(), bytes([0]))
+                    self.assertEqual(unlocked_writes.value, 0)
+                    barrier.wait(timeout=20)
+                    for p in procs:
+                        p.join(timeout=10)
+                        self.assertEqual(p.exitcode, 0)
+                    self.assertFalse(lock_path.exists())
+                finally:
+                    for p in procs:
+                        if p.pid is not None:
+                            if p.is_alive():
+                                p.terminate()
+                            p.join(timeout=10)
+                            if p.is_alive():
+                                p.kill()
+                                p.join(timeout=10)
+                            p.close()
+                    procs = []
+
+
+    def test_windows_guard_initialization_failure_fails_closed(self):
+        import errno
+        import types
+        from python.train import unattended_runner as ur
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            guard = Path(str(lock_path) + ".guard")
+            events = []
+
+            class FakeMsvcrt:
+                LK_LOCK = 1
+                LK_UNLCK = 0
+
+                @staticmethod
+                def locking(fd, mode, nbytes):
+                    events.append("lock" if mode == 1 else "unlock")
+
+            failure = [True]
+
+            class WindowsGuardOS:
+                def __getattr__(self, name):
+                    if name == "name":
+                        return "nt" if sys._getframe(1).f_code.co_name == "_lock_critical_section" else os.name
+                    return getattr(os, name)
+
+                @staticmethod
+                def write(fd, data):
+                    if data == bytes([0]) and failure[0]:
+                        events.append("failed-write")
+                        raise OSError(errno.EIO, "injected guard initialization failure")
+                    return os.write(fd, data)
+
+            fake = types.ModuleType("msvcrt")
+            fake.LK_LOCK = FakeMsvcrt.LK_LOCK
+            fake.LK_UNLCK = FakeMsvcrt.LK_UNLCK
+            fake.locking = FakeMsvcrt.locking
+            lock = GpuJobLock(lock_path)
+            with mock.patch.dict(sys.modules, {"msvcrt": fake}), mock.patch.object(ur, "os", WindowsGuardOS()):
+                with self.assertRaises(OSError):
+                    lock.acquire()
+                self.assertFalse(lock._acquired)
+                self.assertFalse(lock_path.exists())
+                self.assertEqual(events, ["lock", "failed-write", "unlock"])
+                failure[0] = False
+                lock.acquire()
+                self.assertEqual(guard.read_bytes(), bytes([0]))
+                self.assertTrue(lock.release())
 
 
 class TestPropertyAndFuzzInvariants(unittest.TestCase):

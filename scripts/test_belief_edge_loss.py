@@ -11,6 +11,8 @@ Checks:
                                     and both per-row slicers carry aux_depth_delta
   test_clip015_band_gradient_share  on a clip015 GT slice the new loss puts more gradient share on near-field
                                     and depth-edge cells than the default loss
+  test_scene_loss_prior_gradient_reaches_head  opt-in scene_loss backpropagates the prior term into the head
+  test_prior_regularization_no_valid_depth  prior regularization applies when no depth cell is valid
 Torch checks skip visibly without torch.
 """
 # gvd-ci: requires torch
@@ -353,6 +355,90 @@ def test_scene_loss_opt_in() -> None:
     print("scene_loss: default == old depth loss; depth_edge_near=True == edge_near loss incl. per-row slices OK")
 
 
+def test_scene_loss_prior_gradient_reaches_head() -> None:
+    torch = _torch()
+    if torch is None:
+        skip_check("test_scene_loss_prior_gradient_reaches_head", "torch not installed")
+        return
+    import dataclasses
+
+    from python.train.scene_net import scene_loss
+
+    net = _depth_net(torch)
+    x = torch.rand(2, 3, net.canvas_h, net.canvas_w, generator=torch.Generator().manual_seed(5))
+    out = net.forward_batch(x, 0.1, net.initial_state(batch=2), cond=torch.zeros(2, 1), ages=torch.zeros(2, 8))
+    pred = out[0] if isinstance(out, tuple) else out
+    _, _, tgt, _ = _scene(torch, 8)
+    assert bool((tgt["aux_depth_valid"] > 0).any())
+    # Only the prior term remains connected to the head.
+    # Independent leaves keep the loss differentiable without sending their gradients to the head.
+    isolated = dataclasses.replace(
+        pred,
+        aux_depth=pred.aux_depth.detach().clone().requires_grad_(True),
+        aux_depth_far=pred.aux_depth_far.detach().clone().requires_grad_(True),
+    )
+    control = dataclasses.replace(isolated, aux_depth_delta=pred.aux_depth_delta.detach())
+    head = net.depth_hires_head
+    params = [head.out.weight, head.out.bias]
+
+    def run(prediction):
+        losses = scene_loss(prediction, tgt, heads=("lane_gt",), aux_depth_weight=1.0, depth_edge_near=True)
+        def grad(loss):
+            if not loss.requires_grad:
+                return [None for _ in params]
+            return torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+
+        grads = grad(losses["aux_depth"])
+        total_grads = grad(losses["total"])
+        zero = lambda gs: [torch.zeros_like(p) if g is None else g.detach() for p, g in zip(params, gs)]
+        return float(losses["aux_depth"].detach()), zero(grads), zero(total_grads)
+
+    loss, grads, total_grads = run(isolated)
+    c_loss, c_grads, c_total = run(control)
+    want = torch.autograd.grad(0.03 * (pred.aux_depth_delta ** 2).mean(), params)
+    assert abs(loss - c_loss) < 1e-7, (loss, c_loss)
+    for name, g, tg, cg, ctg, w in zip(("weight", "bias"), grads, total_grads, c_grads, c_total, want):
+        assert float(g.abs().sum()) > 1e-6, f"prior regularization gave no gradient to head.out.{name}"
+        assert not torch.allclose(g, cg, atol=1e-6, rtol=0.0), f"head.out.{name} gradient equals the detached control"
+        assert torch.allclose(cg, torch.zeros_like(cg), atol=1e-8, rtol=0.0), name
+        assert torch.allclose(g, w.detach(), atol=1e-7, rtol=1e-4), name
+        assert torch.allclose(tg - ctg, g, atol=1e-6, rtol=1e-4), f"total loss does not carry the prior gradient to head.out.{name}"
+    print(f"scene_loss prior gradient reaches head: |d/d weight| {float(grads[0].abs().sum()):.6f}, "
+          f"|d/d bias| {float(grads[1].abs().sum()):.6f}; detached control 0 OK")
+
+
+def test_prior_regularization_no_valid_depth() -> None:
+    torch = _torch()
+    if torch is None:
+        skip_check("test_prior_regularization_no_valid_depth", "torch not installed")
+        return
+    from python.train.depth_hires import depth_hires_loss
+
+    for dims in (3, 4):
+        pd, pf, tgt, _ = _scene(torch, 9)
+        z = torch.zeros_like(pd)
+        tgt = dict(tgt, aux_depth_valid=z.clone(), aux_depth_far_valid=z.clone())
+        if dims == 4:
+            pd, pf = pd.unsqueeze(1), pf.unsqueeze(1)
+            tgt = {k: v.unsqueeze(1) for k, v in tgt.items()}
+        assert not bool((tgt["aux_depth_valid"] > 0).any())
+        gen = torch.Generator().manual_seed(10)
+        for delta in (torch.ones(2, 1, 48, 64), torch.randn(2, 1, 48, 64, generator=gen)):
+            d_in = delta.clone().requires_grad_(True)
+            p_in = pd.clone().requires_grad_(True)
+            d, f = depth_hires_loss(p_in, pf, tgt, edge_near=True, delta=d_in)
+            value = float(d.detach())
+            want = 0.03 * float((delta ** 2).mean())
+            assert math.isfinite(value) and value > 0.0, f"unlabelled frame lost prior regularization: {value}"
+            assert abs(value - want) < 1e-6, (dims, value, want)
+            assert float(f.detach()) == 0.0
+            gd, gp = torch.autograd.grad(d, [d_in, p_in], allow_unused=True)
+            assert gd is not None and float(gd.abs().sum()) > 0.0, "unlabelled frame: prior gradient is missing"
+            assert torch.allclose(gd, 2.0 * 0.03 * delta / delta.numel(), atol=1e-9, rtol=1e-5)
+            assert gp is None or float(gp.abs().sum()) == 0.0
+    print("no valid depth cells: prior regularization loss and gradient are non-zero OK")
+
+
 def _edge_mask(gt, valid):
     import cv2
 
@@ -453,6 +539,8 @@ TESTS = (
     test_edge_gradient_matching,
     test_prior_regularization,
     test_scene_loss_opt_in,
+    test_scene_loss_prior_gradient_reaches_head,
+    test_prior_regularization_no_valid_depth,
     test_clip015_band_gradient_share,
 )
 

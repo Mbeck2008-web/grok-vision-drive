@@ -17,6 +17,7 @@ Pure stdlib-runnable; skips torch/numpy/cv2 checks cleanly when those packages a
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -1286,12 +1287,41 @@ def test_iou_threshold_inclusive() -> None:  # M46
     assert binary_iou([0.5, 0.49], [1.0, 0.0], thresh=0.5) == 1.0
 
 
+@contextlib.contextmanager
+def _no_weight_fetch(calls):
+    """Block pretrained-weight fetches: empty TORCH_HOME, patched hub download, no sockets."""
+    import socket
+    from unittest.mock import patch
+
+    import torch
+
+    def forbidden(*args, **kwargs):
+        calls.append("fetch")
+        raise AssertionError("pretrained weight fetch or network access attempted")
+
+    old_home = os.environ.get("TORCH_HOME")
+    with tempfile.TemporaryDirectory() as home:
+        os.environ["TORCH_HOME"] = home
+        try:
+            with patch.object(torch.hub, "load_state_dict_from_url", side_effect=forbidden), \
+                    patch.object(torch.hub, "download_url_to_file", side_effect=forbidden), \
+                    patch.object(socket.socket, "connect", side_effect=forbidden):
+                yield
+        finally:
+            if old_home is None:
+                os.environ.pop("TORCH_HOME", None)
+            else:
+                os.environ["TORCH_HOME"] = old_home
+            leftovers = [str(q) for q in Path(home).rglob("*") if q.is_file()]
+            if leftovers:
+                calls.append(f"files in TORCH_HOME: {leftovers}")
+
+
 def test_build_net_refuses_supported_nonscratch_without_download() -> None:  # M50
     torch = _need_torch()
     if torch is None:
         _skip("test_build_net_refuses_supported_nonscratch_without_download", "torch not installed")
         return
-    import socket
     from contextlib import ExitStack
     from unittest.mock import patch
 
@@ -1307,8 +1337,7 @@ def test_build_net_refuses_supported_nonscratch_without_download() -> None:  # M
     meta = {"cams": ["main"], "scale": 0.5, "backbone": "imagenet-resnet18", "lane_drivable": True}
     with ExitStack() as stack:
         stack.enter_context(patch.object(pretrained_net, "build_scene_net", side_effect=forbidden))
-        stack.enter_context(patch.object(torch.hub, "load_state_dict_from_url", side_effect=forbidden))
-        stack.enter_context(patch.object(socket.socket, "connect", side_effect=forbidden))
+        stack.enter_context(_no_weight_fetch(calls))
         try:
             build_net(meta)
         except ValueError as exc:
@@ -1409,12 +1438,15 @@ def test_train_directory_refuses_nonscratch_lane_drivable() -> None:  # M57
     if _need_torch() is None:
         _skip("test_train_directory_refuses_nonscratch_lane_drivable", "torch not installed")
         return
+    calls = []
     try:
-        captured = _stop_train_directory_after_guards(("lane_drivable",), backbone="imagenet-resnet18")
+        with _no_weight_fetch(calls):
+            captured = _stop_train_directory_after_guards(("lane_drivable",), backbone="imagenet-resnet18")
     except SystemExit as exc:
         assert "lane_drivable is wired into the scratch SharedStem only" in str(exc), str(exc)
     else:
         raise AssertionError(f"train_directory accepted non-scratch lane_drivable: {captured}")
+    assert not calls, f"refusal happened after a weight fetch attempt: {calls}"
 
 
 def test_train_directory_enables_lane_drivable() -> None:  # M58

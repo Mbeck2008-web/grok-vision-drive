@@ -611,7 +611,7 @@ def test_rv_far_preview_surfel_mode_cli_and_render():
 
         assert img_leg.shape == (48, 64, 3) and img_leg.dtype == np.uint8
         assert img_ewa.shape == (48, 64, 3) and img_ewa.dtype == np.uint8
-        assert m_leg["surfel_mode"] == "legacy"
+        assert "surfel_mode" not in m_leg and "px_bg_fill" not in m_leg
         assert m_ewa["surfel_mode"] == "ewa"
         assert "px_bg_fill" in m_ewa
         assert m_ewa["rgb_finite"] is True
@@ -677,7 +677,7 @@ def test_render_tick_default_pixels_match_legacy_not_ewa():
 
         assert np.array_equal(img_default, img_legacy), "default render must be pixel-identical to legacy"
         assert not np.array_equal(img_default, img_ewa), "EWA render must differ from default legacy render"
-        assert m_default["surfel_mode"] == "legacy"
+        assert "surfel_mode" not in m_default and "px_bg_fill" not in m_default
         distinct = np.any(np.abs(img_default.astype(np.int16) - img_ewa.astype(np.int16)) > 20, axis=-1)
         assert int(distinct.sum()) >= 100, f"expected visibly distinct renders, got {int(distinct.sum())} px"
 
@@ -686,6 +686,132 @@ def test_render_tick_default_pixels_match_legacy_not_ewa():
         assert np.array_equal(captured[0], ref_legacy), "default render_tick must use the legacy splat renderer"
         assert np.array_equal(captured[1], ref_legacy), "explicit legacy render_tick must use the legacy splat renderer"
         assert np.array_equal(captured[2], ref_ewa), "explicit ewa render_tick must use the EWA surfel renderer"
+
+
+MAIN_METRICS_SHA = "abd7543ccf86ba87967895a7f848c3107833bdfa"  # origin/main merged into #442 before the flag-OFF fix
+
+
+def _load_main_preview():
+    import subprocess
+    import types
+
+    cp = subprocess.run(["git", "show", f"{MAIN_METRICS_SHA}:scripts/rv_far_preview.py"], cwd=ROOT, capture_output=True)
+    assert cp.returncode == 0, f"git object {MAIN_METRICS_SHA} not available (CI needs fetch-depth: 0): {cp.stderr.decode('utf-8', 'replace')}"
+    mod = types.ModuleType("rv_far_preview_main_metrics")
+    mod.__file__ = str(ROOT / "scripts" / "rv_far_preview.py")
+    sys.modules[mod.__name__] = mod
+    try:
+        exec(compile(cp.stdout.decode("utf-8"), mod.__file__, "exec"), mod.__dict__)
+    finally:
+        sys.modules.pop(mod.__name__, None)
+    return mod
+
+
+def _run_preview_cli(mod, cdir: Path, out: Path, extra: list[str]) -> dict:
+    import contextlib
+    import io
+    import json
+    from unittest import mock
+
+    real_which = mod.shutil.which
+
+    def which(name, *args, **kwargs):
+        return None if name == "ffmpeg" else real_which(name, *args, **kwargs)
+
+    with mock.patch.object(mod.shutil, "which", which), contextlib.redirect_stdout(io.StringIO()):
+        mod.main(["--clip", str(cdir), "--out", str(out), "--start", "3", "--frames", "3",
+                  "--width", "64", "--height", "48", "--target-fps", "30"] + extra)
+    return json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+
+
+def test_flag_off_metrics_keys_match_main():
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+
+    B = _load_main_preview()
+    failures = []
+
+    def same_keys(label, got, expected):
+        if set(got) != set(expected):
+            failures.append(f"{label}: extra={sorted(set(got) - set(expected))} missing={sorted(set(expected) - set(got))}")
+
+    def render_sequence(mod, cdir, enhanced, kwargs):
+        clip = mod.Clip(cdir)
+        road = mod.road_classes(clip.sem)
+        chase = mod.make_chase(64, 48)
+        enh = None
+        if enhanced:
+            enh = mod.make_enhance(clip)
+            mod.warm_memory(clip, enh, 0, 2, "all", road)
+        return [mod.render_tick(clip, k, chase, None, "all", road, "green", 1.0, enh=enh, **kwargs)[1] for k in (3, 4, 5)]
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cdir = TP.build_clip(root)
+        checked = 0
+        for enhanced in (False, True):
+            kind = "enhanced" if enhanced else "plain"
+            base = render_sequence(B, cdir, enhanced, {})
+            variants = (("default", {}), ("legacy", {"surfel_mode": "legacy"}))
+            for name, kwargs in variants:
+                got = render_sequence(P, cdir, enhanced, kwargs)
+                assert len(got) == len(base) == 3
+                for g, b in zip(got, base):
+                    assert g["i"] == b["i"]
+                    same_keys(f"render_tick {kind} {name} tick {g['i']}", g, b)
+                    checked += 1
+
+            plain_arg = [] if enhanced else ["--legacy"]
+            base_cli = _run_preview_cli(B, cdir, root / f"{kind}_main", plain_arg)
+            assert len(base_cli["frames"]) > 0
+            for name, kwargs in variants:
+                flags = list(plain_arg) + ([] if not kwargs else ["--surfel-mode", "legacy"])
+                cli = _run_preview_cli(P, cdir, root / f"{kind}_{name}", flags)
+                same_keys(f"metrics.json {kind} {name}", cli, base_cli)
+                assert len(cli["frames"]) == len(base_cli["frames"])
+                for g, b in zip(cli["frames"], base_cli["frames"]):
+                    assert g["i"] == b["i"]
+                    same_keys(f"metrics.json frame {kind} {name} tick {g['i']}", g, b)
+                    checked += 1
+        assert checked >= 12 + 8
+    assert not failures, "flag-OFF metrics keys differ from main:\n" + "\n".join(failures)
+
+
+def test_flag_on_metrics_emit_surfel_keys():
+    import rv_far_preview as P
+    import test_rv_far_preview as TP
+
+    B = _load_main_preview()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cdir = TP.build_clip(root)
+        for enhanced in (False, True):
+            kind = "enhanced" if enhanced else "plain"
+            clip = P.Clip(cdir)
+            road = P.road_classes(clip.sem)
+            chase = P.make_chase(64, 48)
+            base_clip = B.Clip(cdir)
+            enh = P.make_enhance(clip) if enhanced else None
+            base_enh = B.make_enhance(base_clip) if enhanced else None
+            _, m = P.render_tick(clip, 4, chase, None, "all", road, "green", 1.0, enh=enh, surfel_mode="ewa")
+            _, b = B.render_tick(base_clip, 4, chase, None, "all", road, "green", 1.0, enh=base_enh)
+            added = {"surfel_mode", "px_bg_fill"} if enhanced else {"surfel_mode"}
+            assert set(m) == set(b) | added, (kind, sorted(set(m) ^ (set(b) | added)))
+            assert m["surfel_mode"] == "ewa"
+            if enhanced:
+                assert isinstance(m["px_bg_fill"], int) and 0 <= m["px_bg_fill"] <= 64 * 48
+
+            plain_arg = [] if enhanced else ["--legacy"]
+            cli = _run_preview_cli(P, cdir, root / f"{kind}_ewa", plain_arg + ["--surfel-mode", "ewa"])
+            base_cli = _run_preview_cli(B, cdir, root / f"{kind}_main", plain_arg)
+            assert cli["surfel_mode"] == "ewa"
+            assert set(cli) == set(base_cli) | {"surfel_mode"}
+            assert cli["frames"] and len(cli["frames"]) == len(base_cli["frames"])
+            for g, bg in zip(cli["frames"], base_cli["frames"]):
+                assert set(g) == set(bg) | added
+                assert g["surfel_mode"] == "ewa"
+                if enhanced:
+                    assert isinstance(g["px_bg_fill"], int) and 0 <= g["px_bg_fill"] <= 64 * 48
 
 
 def main() -> int:
@@ -705,6 +831,8 @@ def main() -> int:
         test_property_fuzz_pipeline,
         test_rv_far_preview_surfel_mode_cli_and_render,
         test_render_tick_default_pixels_match_legacy_not_ewa,
+        test_flag_off_metrics_keys_match_main,
+        test_flag_on_metrics_emit_surfel_keys,
     ]
     failed = 0
     for fn in tests:

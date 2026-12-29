@@ -629,7 +629,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         "ribbon_on_road_frac_of_observed": round(float(on_road.sum()) / max(int(on_obs.sum()), 1), 4),
         "ribbon_len_m": round(float(np.sum(np.linalg.norm(np.diff(tr[:, :2], axis=0), axis=1))) if len(tr) > 1 else 0.0, 1),
         "rgb_finite": bool(np.isfinite(sc.depth_m).all()), "speed_mps": round(spd, 2),
-        "style": STYLE, "ribbon_style": ribbon_style, "surfel_mode": surfel_mode, "render_s": None,
+        "style": STYLE, "ribbon_style": ribbon_style, **({"surfel_mode": surfel_mode} if surfel_mode != "legacy" else {}), "render_s": None,
     }
     fill_line = ""
     if enh is not None:
@@ -638,7 +638,7 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
         n_mem = int(layers["memory"].sum())
         m.update({
             "px_total": h * w, "px_observed": n_obs, "px_retex": n_retex, "px_hole": int(layers["hole"].sum()),
-            "px_memory": n_mem, "px_sky": int(layers["sky"].sum()), "px_bg_fill": int(layers["bg_fill"].sum()), "px_shadow": int(layers["shadow"].sum()),
+            "px_memory": n_mem, "px_sky": int(layers["sky"].sum()), **({"px_bg_fill": int(layers["bg_fill"].sum())} if surfel_mode != "legacy" else {}), "px_shadow": int(layers["shadow"].sum()),
             "px_unfilled": int((~(layers["observed"] | touched)).sum()),
             "memory_pct_of_pixels": round(100.0 * n_mem / (h * w), 3),
             "memory_pct_of_unobserved": round(100.0 * n_mem / max(h * w - n_obs, 1), 3),
@@ -910,7 +910,7 @@ def main(argv=None) -> None:
     (out / "metrics.json").write_text(json.dumps({**extra,
         "clip": str(clip.dir), "start": a.start, "end": end - 1, "mask": a.mask, "style": STYLE,
         "ribbon_style": a.ribbon, "fps": a.fps, "target_fps": a.target_fps, "cadence": cadence, "stride": a.stride, "point_budget": a.point_budget,
-        "width": a.width, "height": a.height, "legacy": bool(a.legacy), "surfel_mode": a.surfel_mode,
+        "width": a.width, "height": a.height, "legacy": bool(a.legacy), **({"surfel_mode": a.surfel_mode} if a.surfel_mode != "legacy" else {}),
         "layers": None if enh is None else {"retex": enh.retex, "memory": enh.memory is not None, "sky": enh.sky,
                                             "shadow": enh.shadow, "memory_warmup_ticks": a.memory_warmup},
         "drive_s": round(float(drive_s), 2), "playback_x": round(playback, 2), "ref_in_origin_m": clip.ref.tolist(),

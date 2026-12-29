@@ -1476,6 +1476,158 @@ class TestR3Fixes(unittest.TestCase):
                 self.assertTrue(lock.release())
 
 
+class TestR4LockLifecycle(unittest.TestCase):
+    def _assert_relinquished_transfer_refused(self, lock, lock_path):
+        before = lock_path.read_bytes()
+        data = json.loads(before)
+        self.assertFalse(lock._acquired)
+        self.assertEqual(data["pid"], os.getpid())
+        self.assertEqual(data["token"], lock.token)
+        with mock.patch.object(
+            sys.modules[GpuJobLock.__module__], "atomic_write_json", wraps=atomic_write_json
+        ) as writer:
+            with self.assertRaises(GpuLockError):
+                lock.transfer_pid(4343)
+            writer.assert_not_called()
+        self.assertEqual(lock_path.read_bytes(), before)
+        self.assertFalse(lock._acquired)
+
+    def test_transfer_refused_after_previous_transfer_to_same_pid(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            lock = GpuJobLock(lock_path).acquire()
+            lock.transfer_pid(os.getpid())
+            self._assert_relinquished_transfer_refused(lock, lock_path)
+
+    def test_transfer_refused_after_failed_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            lock = GpuJobLock(lock_path).acquire()
+            real_unlink = os.unlink
+
+            def fail_unlink(path, *args, **kwargs):
+                if os.fspath(path) == os.fspath(lock_path):
+                    raise PermissionError("injected unlink failure")
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch("os.unlink", side_effect=fail_unlink):
+                with self.assertRaises(PermissionError):
+                    lock.release()
+            self.assertTrue(lock_path.exists())
+            self._assert_relinquished_transfer_refused(lock, lock_path)
+
+    def test_repeated_lock_cycles_do_not_leak_file_descriptors(self):
+        import gc
+        from python.train import unattended_runner as ur
+
+        real_open = os.open
+        real_close = os.close
+        opened = set()
+        guard_opens = [0]
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            guard = str(lock_path) + ".guard"
+
+            def track_open(path, *args, **kwargs):
+                fd = real_open(path, *args, **kwargs)
+                opened.add(fd)
+                if os.fspath(path) == guard:
+                    guard_opens[0] += 1
+                return fd
+
+            def track_close(fd):
+                real_close(fd)
+                opened.discard(fd)
+
+            gc.collect()
+            linux_fds = Path("/proc/self/fd")
+            before = len(os.listdir(linux_fds)) if sys.platform.startswith("linux") and linux_fds.is_dir() else None
+            leaked = []
+            try:
+                with mock.patch("os.open", side_effect=track_open), \
+                     mock.patch("os.close", side_effect=track_close), \
+                     mock.patch("os.fsync", return_value=None):
+                    for _ in range(200):
+                        lock = GpuJobLock(lock_path).acquire()
+                        self.assertTrue(lock.release())
+                    with self.assertRaises(RuntimeError):
+                        with ur._lock_critical_section(lock_path):
+                            raise RuntimeError("body failed")
+                    contender = GpuJobLock(lock_path).acquire()
+                    try:
+                        with self.assertRaises(GpuLockError):
+                            GpuJobLock(lock_path).acquire()
+                    finally:
+                        contender.release()
+                    leaked = sorted(opened)
+                self.assertEqual(guard_opens[0], 404)
+                self.assertEqual(leaked, [], f"unclosed descriptors after repeated lock cycles: {len(leaked)}")
+                if before is not None:
+                    gc.collect()
+                    after = len(os.listdir(linux_fds))
+                    self.assertLessEqual(after, before + 2, f"open fds before={before}, after={after}")
+            finally:
+                for fd in leaked:
+                    try:
+                        real_close(fd)
+                    except OSError:
+                        pass
+
+    def test_windows_guard_retries_when_byte_zero_lock_fails(self):
+        import errno
+        import types
+        from python.train import unattended_runner as ur
+
+        events = []
+        guard_fds = []
+        failures = [2]
+
+        class WindowsGuardOS:
+            def __getattr__(self, name):
+                if name == "name":
+                    return "nt" if sys._getframe(1).f_code.co_name == "_lock_critical_section" else os.name
+                return getattr(os, name)
+
+        def locking(fd, mode, nbytes):
+            self.assertEqual(nbytes, 1)
+            self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 0)
+            if mode == fake.LK_LOCK:
+                if failures[0] > 0:
+                    failures[0] -= 1
+                    events.append("failed")
+                    self.assertFalse(lock_path.exists())
+                    self.assertEqual(Path(str(lock_path) + ".guard").read_bytes(), b"")
+                    raise PermissionError(errno.EACCES, "simulated Windows lock contention")
+                events.append("lock")
+                guard_fds.append(fd)
+            else:
+                self.assertEqual(mode, fake.LK_UNLCK)
+                events.append("unlock")
+
+        fake = types.ModuleType("msvcrt")
+        fake.LK_LOCK = 1
+        fake.LK_UNLCK = 0
+        fake.locking = locking
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_path = Path(td) / "gpu.lock"
+            lock = GpuJobLock(lock_path)
+            sleeps = []
+            with mock.patch.dict(sys.modules, {"msvcrt": fake}), \
+                 mock.patch.object(ur, "os", WindowsGuardOS()), \
+                 mock.patch.object(ur.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+                self.assertIs(lock.acquire(), lock)
+                self.assertEqual(events, ["failed", "failed", "lock", "unlock"])
+                self.assertEqual(sleeps, [0.01, 0.01])
+                self.assertTrue(lock._acquired)
+                self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["token"], lock.token)
+                with self.assertRaises(OSError):
+                    os.fstat(guard_fds[0])
+                self.assertTrue(lock.release())
+            self.assertFalse(lock_path.exists())
+
+
 class TestPropertyAndFuzzInvariants(unittest.TestCase):
     def _check_sanitize_invariants(self, obj):
         clean = sanitize_json_value(obj)

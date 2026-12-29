@@ -84,9 +84,6 @@ def test_jitter_confidence_threshold_just_below_and_above():
             c.step(0.0, 0.25)
             dt = limit + delta
             r = c.step(dt, 0.25 + dt)
-            if wall_clock and delta == 0.0:
-                # Epoch-based wall time cannot represent every decimal boundary exactly.
-                want = r["mem"]["dt"] >= limit
             _flags(r, want, (wall_clock, delta, r["mem"]["dt"]))
             assert r["anchors"] == [r["t"]] * 5
             assert c.clears == 0

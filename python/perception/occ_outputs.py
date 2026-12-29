@@ -242,7 +242,9 @@ class OccTracker:
             elif not (math.isfinite(dt) and dt >= MIN_EGO_DT):
                 # Forward short or non-finite dt: retain tracks, time and clock of the last accepted frame.
                 return self.report()
-            if dt > 1e6:
+            from python.perception.occ_ego import OCC_MAX_FORWARD_DT_S
+
+            if dt > OCC_MAX_FORWARD_DT_S:
                 for tr in self.tracks:
                     tr.hist = [(clock_t, tr.hist[-1][1], tr.hist[-1][2])]
                 dt = 0.0

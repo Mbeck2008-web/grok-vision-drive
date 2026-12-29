@@ -244,6 +244,13 @@ OCC_JITTER_RECOVERY_INTERVALS = 2
 OCC_BACKSTEP_TOLERANCE_EPS_S = 1e-6
 
 
+# Forward steps above this are the same large gap at which OccTracker resets
+# track history (K27). It is far above the real clip frame dt: the largest
+# recorded intervals are 0.400 s (clip015) and 0.358 s (clip_000). Across such
+# a gap the odometry average is not a current speed.
+OCC_MAX_FORWARD_DT_S = 1e6
+
+
 def backstep_within_tolerance(dt: float) -> bool:
     # True for a finite backward dt smaller than OCC_JITTER_MIN_CONFIDENCE_DT_S.
     # Such a backstep is a skip: the kept anchor stays. A nominal 20 ms backstep
@@ -264,6 +271,16 @@ class EgoMotion:
     MIN_EGO_DT (including zero), or a non-finite dt (NaN, +inf, -inf, including
     overflow between finite clocks), is skipped: the last accepted anchor and
     occupancy memory are retained. Non-finite dt never counts as a reset.
+    A forward dt above OCC_MAX_FORWARD_DT_S re-anchors on that frame and reports
+    ok=False for ego and occupancy; the following frame measures from it.
+
+    In jitter mode, a forward interval counts as reaching the confidence floor
+    at OCC_JITTER_MIN_CONFIDENCE_DT_S - OCC_BACKSTEP_TOLERANCE_EPS_S, the same
+    1 microsecond slack used for backward steps.
+
+    Input envelope: sim_t is monotonic BeamNG time with stamp jitter within
+    +/-5 ms. Backsteps under OCC_JITTER_MIN_CONFIDENCE_DT_S (20 ms) are treated
+    as jitter skips. Alternating +/-20 ms swings are out of scope.
     """
 
     def __init__(self, *, from_vehicle: bool = False, grid: OccGrid = DEFAULT_GRID) -> None:
@@ -334,6 +351,11 @@ class EgoMotion:
             return self._last
         self._prev = (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
         self._prev_clock_src = clock_src
+        if dt > OCC_MAX_FORWARD_DT_S:
+            # Large forward gap: this frame is the new anchor, but dividing by the
+            # gap would publish a near-zero speed as valid.
+            self._last = EgoEstimate(0.0, 0.0, self.source, False)
+            return self._last
         fwd, dyaw, score = occ_odometry(prev[0], prev[1], keys, cls, grid=self.grid,
                                         prev_obs=prev[3], cur_obs=obs_a, cams=cams, occl=occl)
         if score < VO_MIN_SCORE:
@@ -343,7 +365,7 @@ class EgoMotion:
             if math.isfinite(speed) and math.isfinite(yaw_rate) and -20.0 <= speed <= 100.0 and -5.0 <= yaw_rate <= 5.0:
                 self._last = EgoEstimate(speed, yaw_rate, self.source, True)
                 if self._clock_jitter:
-                    if dt < OCC_JITTER_MIN_CONFIDENCE_DT_S:
+                    if dt < OCC_JITTER_MIN_CONFIDENCE_DT_S - OCC_BACKSTEP_TOLERANCE_EPS_S:
                         # The anchor advances, but timestamp jitter dominates this interval.
                         self._jitter_motion = True
                         self._jitter_good = 0

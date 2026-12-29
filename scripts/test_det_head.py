@@ -827,6 +827,362 @@ def test_no_pretrained_or_download() -> None:
     print("no pretrained backbone: no download hooks, TORCH_HOME untouched, sockets unused OK")
 
 
+
+def _synth_row():
+    """One labeled row: ego at origin facing +Y, main camera from clip015 if present, else the clip015 rig values."""
+    rows, rig = _clip015_rows()
+    if rows is not None:
+        import copy
+        row = copy.deepcopy(rows[166])
+        return row, rig
+    rig = {"pos_m": [0.0, 1.2, 1.26], "direction": [0.0, 0.9945218953682733, -0.10452846326765347],
+           "up": [0.0, 0.10452846326765347, 0.9945218953682733], "resolution": [640, 480],
+           "intrinsics": {"fx": 785.004628, "fy": 785.004628, "cx": 320.0, "cy": 240.0}}
+    veh = {"id": 1, "pos": [0.38, 14.08, 0.0], "dir": [0.0, 1.0, 0.0], "length_m": 4.67, "width_m": 2.02, "height_m": 1.39}
+    row = {"ego": {"pos": [0.0, 0.0, 0.0], "dir": [0.0, 1.0, 0.0], "up": [0.0, 0.0, 1.0]},
+           "cams": {"main": dict(rig)}, "traffic": [veh]}
+    return row, rig
+
+
+def _labels(row, rig):
+    from python.train.det_head import traffic_box_labels
+    return traffic_box_labels(row, out_w=640, out_h=480, rig_main=rig)
+
+
+def test_geometry_label_validation() -> None:
+    import copy
+
+    from python.train import det_head as D
+
+    row, rig = _synth_row()
+    base = _labels(row, rig)
+    assert base, "baseline row must yield labels"
+    n_base = len(base)
+
+    # _vec3: non-sequence, short, non-numeric, non-finite
+    assert D._vec3("abc") is None and D._vec3([1.0, 2.0]) is None
+    assert D._vec3([1.0, "x", 2.0]) is None and D._vec3([1.0, float("nan"), 2.0]) is None
+    assert D._vec3([1.0, 2.0, 3.0]) is not None
+
+    # ego basis failures -> None (no labels invented)
+    for bad_ego in ({"dir": [0, 1, 0], "up": [0, 0, 1]},
+                    {"pos": [0, 0, 0], "dir": [0, 0, 0], "up": [0, 0, 1]},
+                    {"pos": [0, 0, 0], "dir": [0, 1, 0], "up": [0, 2, 0]},
+                    {"pos": [0, 0, 0], "dir": [0, 1, 0]}):
+        r = copy.deepcopy(row); r["ego"] = bad_ego
+        assert _labels(r, rig) is None, bad_ego
+    assert D.frame_label_status(None) == "unlabeled" and D.frame_label_status(["traffic"]) == "unlabeled"
+
+    # camera model: K list of 4 (clip_003 layout) equals intrinsics mapping
+    r = copy.deepcopy(row)
+    cam = dict(rig)
+    intr = cam.pop("intrinsics", None)
+    if intr is None:
+        intr = {"fx": cam["K"][0], "fy": cam["K"][1], "cx": cam["K"][2], "cy": cam["K"][3]}
+    cam.pop("K", None)
+    cam["K"] = [intr["fx"], intr["fy"], intr["cx"], intr["cy"]]
+    r["cams"] = {"main": cam}
+    r_ref = copy.deepcopy(row); rc = dict(rig); rc.pop("K", None); rc["intrinsics"] = dict(intr); r_ref["cams"] = {"main": rc}
+    got_k, got_i = _labels(r, None), _labels(r_ref, None)
+    assert got_k and got_i and len(got_k) == len(got_i), (got_k, got_i)
+    for a, b in zip(got_k, got_i):
+        assert np.allclose(a["box"], b["box"]) and abs(a["range_m"] - b["range_m"]) < 1e-9
+    # bad K shapes / missing camera fields / non-positive focal -> None
+    for bad_cam in ({**cam, "K": [1.0, 2.0, 3.0]}, {**cam, "K": "x"},
+                    {k: v for k, v in cam.items() if k != "direction"},
+                    {**cam, "K": [0.0, intr["fy"], intr["cx"], intr["cy"]]},
+                    {**cam, "K": [intr["fx"], -1.0, intr["cx"], intr["cy"]]},
+                    {**cam, "K": ["a", intr["fy"], intr["cx"], intr["cy"]]}):
+        r = copy.deepcopy(row); r["cams"] = {"main": bad_cam}
+        assert _labels(r, None) is None, bad_cam
+
+    # vehicle validation: non-mapping skipped, bad pos/dir/dims/heading skipped, others kept
+    good = copy.deepcopy(row["traffic"][0])
+    bads = ["junk",
+            {**good, "pos": None},
+            {**good, "dir": [float(v) for v in D._ego_basis(row["ego"])[1][:, 2]]},
+            {**good, "length_m": 0.0},
+            {**good, "width_m": float("nan")},
+            {**good, "height_m": "tall"},
+            {k: v for k, v in good.items() if k != "dir"}]
+    for bad in bads:
+        r = copy.deepcopy(row); r["traffic"] = [bad] + list(row["traffic"])
+        got = _labels(r, rig)
+        assert got is not None and len(got) == n_base, (bad, got)
+
+    # behind the camera: dropped
+    r = copy.deepcopy(row)
+    behind = copy.deepcopy(good); behind["pos"] = [0.0, -20.0, 0.0]
+    r["traffic"] = [behind]
+    assert _labels(r, rig) == []
+
+    # visibility: fully outside dropped; less than half inside dropped; more than half kept and clipped
+    r = copy.deepcopy(row)
+    far_side = copy.deepcopy(good); far_side["pos"] = [60.0, 12.0, 0.0]
+    r["traffic"] = [far_side]
+    assert _labels(r, rig) == [], "vehicle far outside the image must be dropped"
+    # tiny box: area <= 1 px, fully inside the image, dropped
+    origin, basis = D._ego_basis(row["ego"])
+    def _place(fwd, lat=0.0):
+        t = copy.deepcopy(good)
+        t["pos"] = (np.asarray(origin) + np.asarray(basis) @ np.array([lat, fwd, 0.0])).tolist()
+        return t
+    r = copy.deepcopy(row)
+    r["traffic"] = [_place(2500.0)]
+    assert _labels(r, rig) == [], "sub-pixel box inside the image must be dropped"
+    # partial visibility: under half inside dropped, over half inside kept
+    r = copy.deepcopy(row); r["traffic"] = [_place(12.0, -4.0)]
+    assert _labels(r, rig) == [], "less than half inside must be dropped"
+    r = copy.deepcopy(row); r["traffic"] = [_place(12.0, -3.5)]
+    assert len(_labels(r, rig) or []) == 1, "more than half inside must be kept"
+
+    # unlabeled row -> None
+    r = copy.deepcopy(row); r["traffic"] = None
+    assert _labels(r, rig) is None
+    print("geometry/label validation branches OK")
+
+
+def test_encode_targets_edges() -> None:
+    from python.train import det_head as D
+
+    labs = [{"cls": 0, "box": (10.0 + 3 * i, 20.0, 20.0 + 3 * i, 30.0), "range_m": 5.0} for i in range(5)]
+    t = D.encode_targets(labs, 192, 256, max_objects=3)
+    assert int(t["reg_mask"].sum()) == 3, "max_objects caps the stored objects"
+    bad = [{"cls": 0, "box": (50.0, 20.0, 40.0, 30.0), "range_m": 5.0},
+           {"cls": 0, "box": (50.0, 30.0, 60.0, 30.0), "range_m": 5.0},
+           {"cls": 0, "box": (300.0, 20.0, 320.0, 30.0), "range_m": 5.0},
+           {"cls": 0, "box": (100.0, 60.0, 140.0, 90.0), "range_m": 5.0}]
+    t = D.encode_targets(bad, 192, 256)
+    assert int(t["reg_mask"].sum()) == 1 and int((t["heatmap"] == 1).sum()) == 1
+    # gaussian drawing at the grid edge and direct out-of-range guard
+    h = np.zeros((6, 6), np.float32)
+    D._draw_gaussian(h, 0, 0, 2)
+    assert h[0, 0] > 0.9
+    h2 = np.zeros((6, 6), np.float32)
+    D._draw_gaussian(h2, 9, 2, 1)
+    D._draw_gaussian(h2, 2, -3, 1)
+    assert float(h2.sum()) == 0.0, "centres outside the grid draw nothing"
+    print("encode_targets: max_objects, degenerate boxes, off-grid centres, edge gaussian OK")
+
+
+def test_numpy_output_validation() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    good = _good_pred()
+    npd = {k: v.numpy().copy() for k, v in good.items()}
+    assert D.head_output_problem(npd) is None, D.head_output_problem(npd)
+    assert len(D.decode_detections(npd)[0]) == 1
+    cases = {}
+    p = dict(npd); p["range"] = None; cases["none"] = (p, "range is None")
+    p = dict(npd); p["heatmap"] = npd["heatmap"].astype(np.complex64); cases["complex"] = (p, "heatmap is complex")
+    p = dict(npd); p["size"] = npd["size"].astype(np.int32); cases["int"] = (p, "size is not floating point")
+    p = dict(npd); p["offset"] = npd["offset"].astype(bool); cases["bool"] = (p, "offset is not floating point")
+    p = dict(npd); p["range"] = npd["range"][:, :, :0, :]; cases["empty"] = (p, "range is empty")
+    p = dict(npd); p["size"] = npd["size"].copy(); p["size"][0, 0, 0, 0] = np.nan; cases["nan"] = (p, "size has NaN or inf")
+    p = dict(npd); p["range"] = npd["range"].copy(); p["range"][0, 0, 1, 1] = np.inf; cases["inf"] = (p, "range has NaN or inf")
+    p = dict(npd); p["size"] = "not an array"; cases["string"] = (p, None)
+    for name, (bad, why) in cases.items():
+        got = D.head_output_problem(bad)
+        assert got is not None, name
+        if why is not None:
+            assert got == why, (name, got, why)
+        assert D.decode_detections(bad) == [[]], name
+    # tensor branches: None and complex tensor reasons
+    p = dict(good); p["offset"] = None
+    assert D.head_output_problem(p) == "offset is None"
+    p = dict(good); p["heatmap"] = good["heatmap"].to(torch.complex64)
+    assert D.head_output_problem(p) == "heatmap is complex"
+    p = {k: v[:, :, :0, :] for k, v in good.items()}
+    assert D.head_output_problem(p) == "heatmap is empty", D.head_output_problem(p)
+    assert D.head_output_problem(None) == "output is not a mapping"
+    bf = {k: v.to(torch.bfloat16) for k, v in good.items()}
+    assert D.head_output_problem(bf) is None, D.head_output_problem(bf)
+    assert D.head_output_problem([good]) == "output is not a mapping"
+    print("numpy output validation:", ", ".join(cases), "OK")
+
+
+def test_output_shape_validation() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    good = _good_pred()
+    p = dict(good); p["range"] = good["range"][0]
+    assert D.head_output_problem(p) == "outputs must be (B, C, H, W)"
+    p = dict(good); p["heatmap"] = torch.cat([good["heatmap"], good["heatmap"]], dim=1)
+    assert D.head_output_problem(p) == "heatmap class count"
+    p = dict(good); p["offset"] = torch.zeros(1, 1, 24, 32)
+    assert D.head_output_problem(p) == "output shapes disagree"
+    p = dict(good); p["offset"] = good["offset"].clone(); p["offset"][0, 0, 0, 0] = -0.1
+    assert D.head_output_problem(p) == "offset outside [0, 1]"
+    print("shape/class/offset validation reasons OK")
+
+
+def test_warm_start_rejects_extra_and_mismatch() -> None:
+    torch = _torch()
+    from python.train.det_head import HEAD_PREFIX, DetHeadModel, warm_start_det_head
+
+    old = dict(_scene().state_dict())
+    extra = dict(old); extra["not_a_key.weight"] = torch.zeros(1)
+    m = DetHeadModel(_scene(), enabled=True)
+    before = {k: v.clone() for k, v in m.state_dict().items()}
+    try:
+        warm_start_det_head(m, extra)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("unexpected checkpoint key must raise KeyError")
+    victim = next(k for k in old if k.startswith("stem.") and old[k].dim() >= 1)
+    mism = dict(old); mism[victim] = torch.zeros(tuple(old[victim].shape[:-1]) + (old[victim].shape[-1] + 1,))
+    try:
+        warm_start_det_head(m, mism)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("shape mismatch must raise ValueError")
+    # numpy weights are accepted
+    npw = {k: v.numpy() for k, v in old.items()}
+    info = warm_start_det_head(m, npw)
+    assert info["copied"] == len(old)
+    # head weights from a full checkpoint are copied into the head
+    src = DetHeadModel(_scene(), enabled=True)
+    with torch.no_grad():
+        for p in src.det_head.parameters():
+            p.add_(1.0)
+    dst = DetHeadModel(_scene(), enabled=True)
+    warm_start_det_head(dst, src.state_dict())
+    for k, v in src.det_head.state_dict().items():
+        assert torch.equal(dst.det_head.state_dict()[k], v), k
+    # flag off: a checkpoint carrying head keys is unexpected
+    off = DetHeadModel(_scene())
+    try:
+        warm_start_det_head(off, src.state_dict())
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("head keys into a flag-off model must raise KeyError")
+    print("warm start: unexpected key KeyError, shape mismatch ValueError, numpy ok, head copied OK")
+
+
+def test_loss_optional_masks_and_missing_keys() -> None:
+    torch = _torch()
+    from python.train import det_head as D
+
+    lab = {"cls": 0, "box": (100.0, 60.0, 140.0, 90.0), "range_m": 9.45}
+    tgt = D._collate([D.encode_targets([lab], 192, 256)])
+    pred = _good_pred()
+    full = float(D.det_head_loss(pred, tgt)["total"])
+    no_fm = {k: v for k, v in tgt.items() if k != "frame_mask"}
+    assert abs(float(D.det_head_loss(pred, no_fm)["total"]) - full) < 1e-6, "missing frame_mask == frame_mask 1"
+    zero_fm = dict(tgt); zero_fm["frame_mask"] = torch.zeros_like(tgt["frame_mask"])
+    z = D.det_head_loss(pred, zero_fm)
+    assert float(z["size"]) == 0.0 and float(z["offset"]) == 0.0 and float(z["range"]) == 0.0, "frame_mask 0 must drop regression"
+    assert float(tgt["reg_mask"].sum()) > 0
+    assert abs(float(D.focal_heatmap_loss(pred["heatmap"], tgt["heatmap"], None))
+               - float(D.focal_heatmap_loss(pred["heatmap"], tgt["heatmap"], tgt["frame_mask"]))) < 1e-6
+    partial = {k: v for k, v in tgt.items() if k != "reg_mask"}
+    try:
+        D.det_head_loss(pred, partial)
+    except KeyError:
+        pass
+    else:
+        raise AssertionError("missing reg_mask should surface as KeyError, not be skipped")
+    print("optional frame_mask paths and missing reg_mask OK")
+
+
+def test_eval_matching_rules() -> None:
+    from python.train.det_head import evaluate_detections
+
+    gt = [{"cls": 0, "box": (10.0, 10.0, 50.0, 50.0), "range_m": 12.0}]
+    used_twice = [{"cls": 0, "box": (10.0, 10.0, 50.0, 50.0), "range_m": 12.0}]
+    r = evaluate_detections([("labeled", gt + gt, used_twice)])
+    assert r["matched"] == 1, "one detection cannot match two GT boxes"
+    wrong_cls = [{"cls": 1, "box": (10.0, 10.0, 50.0, 50.0), "range_m": 12.0}]
+    assert evaluate_detections([("labeled", gt, wrong_cls)])["matched"] == 0
+    # IoU exactly 0.5 counts (>=): GT 40x40, det shifted so inter/union = 0.5 -> shift 40/3
+    # GT (10,10)-(50,50); det (30,10)-(70,30): inter 20*20=400, union 1600+800-400=2000, IoU 0.2 exactly
+    half = [{"cls": 0, "box": (30.0, 10.0, 70.0, 30.0), "range_m": 12.0}]
+    iou = 0.2
+    r_half = evaluate_detections([("labeled", gt, half)], iou_thr=iou)
+    assert r_half["matched"] == 1, "IoU == thr matches"
+    assert evaluate_detections([("labeled", gt, half)], iou_thr=iou + 1e-6)["matched"] == 0
+    print("eval matching: used detections, class mismatch, IoU boundary OK")
+
+
+def test_train_guards_and_stem_option() -> None:
+    torch = _torch()
+    from python.train.det_head import DetHeadModel, train_det_head
+
+    img = np.random.default_rng(1).random((3, 192, 256)).astype(np.float32)
+    lab = [{"cls": 0, "box": (100.0, 60.0, 150.0, 100.0), "range_m": 12.0}]
+    try:
+        train_det_head(DetHeadModel(_scene(), enabled=True), [], steps=1)
+    except ValueError as exc:
+        assert "no training samples" in str(exc), exc
+    else:
+        raise AssertionError("empty samples must raise ValueError")
+    m = DetHeadModel(_scene(), enabled=True)
+    stem_before = {k: v.clone() for k, v in m.scene.stem.state_dict().items()}
+    head_before = {k: v.clone() for k, v in m.det_head.state_dict().items()}
+    hist = train_det_head(m, [(img, lab)], steps=3, batch=1, train_stem=False)
+    assert len(hist) == 3
+    for k, v in stem_before.items():
+        assert torch.equal(m.scene.stem.state_dict()[k], v), "train_stem=False must leave the stem unchanged"
+    assert any(not torch.equal(m.det_head.state_dict()[k], v) for k, v in head_before.items())
+    m2 = DetHeadModel(_scene(), enabled=True)
+    train_det_head(m2, [(img, lab)], steps=3, batch=1, train_stem=True)
+    assert any(not torch.equal(m2.scene.stem.state_dict()[k], v) for k, v in stem_before.items())
+    print("train guards: empty samples raise; train_stem False/True OK")
+
+
+def test_metadata_and_json_edges() -> None:
+    from python.train import det_head as D
+
+    assert "head_params" not in D.det_head_metadata(None)
+    assert "head_params" not in D.det_head_metadata(D.DetHeadModel(_scene()))
+    assert "head_params" in D.det_head_metadata(D.DetHeadModel(_scene(), enabled=True))
+    s = D.strict_json_dumps({"z": complex(1, 2), "n": np.float64("inf"), "l": (1, None)})
+    assert json.loads(s) == {"l": [1, None], "n": None, "z": None}, s
+    print("metadata head_params only when flag on; complex -> null OK")
+
+
+def test_clip_allowlist_edges() -> None:
+    from python.train.det_head import EVAL_CLIP_ALLOWLIST, eval_clip_allowed
+
+    assert "clip_005_rain_italy" in EVAL_CLIP_ALLOWLIST and "clip_005_rain" not in EVAL_CLIP_ALLOWLIST
+    assert eval_clip_allowed("clip_005_rain_italy") and eval_clip_allowed("CLIP_005_RAIN_ITALY")
+    assert not eval_clip_allowed("clip_005_rain")
+    for bad in (None, "", "   ", 5, "/", "./", "clip015/.."):
+        assert not eval_clip_allowed(bad), bad
+    import os, tempfile
+    with tempfile.TemporaryDirectory() as td:
+        os.symlink(os.path.join(td, "clip015"), os.path.join(td, "clip_000"))
+        assert not eval_clip_allowed(os.path.join(td, "clip_000")), "name outside the allowlist stays rejected even if it resolves to an allowed clip"
+    print("allowlist edges: rain dir name kept, truncated rejected, None/blank/non-str rejected OK")
+
+
+def test_stem_stage_guard() -> None:
+    torch = _torch()
+    import torch.nn as nn
+    from python.train.det_head import DetHeadModel
+
+    scene = _scene()
+    m = DetHeadModel(scene, enabled=False)
+    short = nn.Sequential(nn.Conv2d(3, 8, 3), nn.ReLU(), nn.Conv2d(8, 8, 3), nn.ReLU())
+    orig = scene.stem.conv
+    scene.stem.conv = short
+    try:
+        m.enabled = True
+        DetHeadModel.__init__(m, scene, enabled=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a stem with fewer than 4 stages must raise ValueError")
+    finally:
+        scene.stem.conv = orig
+    print("stem stage guard OK")
+
+
 def _skip_without_deps(fn):
     import functools
 
@@ -874,6 +1230,17 @@ TESTS = (
     test_loss_pinned_values,
     test_threshold_exact_boundaries,
     test_no_pretrained_or_download,
+    test_geometry_label_validation,
+    test_encode_targets_edges,
+    test_numpy_output_validation,
+    test_output_shape_validation,
+    test_warm_start_rejects_extra_and_mismatch,
+    test_loss_optional_masks_and_missing_keys,
+    test_eval_matching_rules,
+    test_train_guards_and_stem_option,
+    test_metadata_and_json_edges,
+    test_clip_allowlist_edges,
+    test_stem_stage_guard,
 )
 
 

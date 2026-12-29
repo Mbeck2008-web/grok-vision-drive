@@ -555,6 +555,7 @@ def decode_detections(
 
     if head_output_problem(pred) is not None:
         return [[] for _ in range(_batch_of(pred))]
+    pred = {k: (pred[k] if torch.is_tensor(pred[k]) else torch.as_tensor(np.asarray(pred[k]))) for k in OUTPUT_KEYS}
     heat = torch.sigmoid(pred["heatmap"].float())
     keep = (functional.max_pool2d(heat, 3, stride=1, padding=1) == heat).to(heat.dtype)
     heat = heat * keep

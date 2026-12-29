@@ -968,6 +968,7 @@ def _prediction_at(pred: ScenePrediction, index: int) -> ScenePrediction:
     for name in (
         "aux_depth",
         "aux_depth_far",
+        "aux_depth_delta",
         "aux_sem_logits",
         "road_edge",
         "stop_line",

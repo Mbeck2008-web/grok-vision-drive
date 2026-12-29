@@ -1246,6 +1246,8 @@ class ScenePrediction:
     aux_depth: Any = None
     # depth_hires only: (B, 1, 48, 64) far/sky logit beside the 48x64 aux_depth.
     aux_depth_far: Any = None
+    # depth_hires only: (B, 1, 48, 64) bounded log-residual, read by the opt-in edge_near loss.
+    aux_depth_delta: Any = None
     aux_sem_logits: Any = None
     road_edge: Any = None
     # Training-only stop-line scalar (y_m, valid). Not an ONNX output.
@@ -1587,6 +1589,7 @@ def _scene_loss_body(
     laplace_uncert: bool = False,
     lead_weight: float = 1.0,
     plan_weight: float = 1.0,
+    depth_edge_near: bool = False,
 ) -> dict[str, Any]:
     if torch is None:
         raise ImportError("PyTorch is not installed")
@@ -1801,8 +1804,18 @@ def _scene_loss_body(
             if "aux_depth_far" not in target or "aux_depth_far_valid" not in target:
                 raise AuxTargetError("depth_hires prediction needs aux_depth_far / aux_depth_far_valid targets")
             try:
+                edge_kw: dict[str, Any] = {}
+                if depth_edge_near:
+                    delta = getattr(pred, "aux_depth_delta", None)
+                    edge_kw = {
+                        "edge_near": True,
+                        "delta": None if delta is None else delta.to(device=device, dtype=dtype),
+                    }
                 depth_part, far_part = depth_hires_loss(
-                    pred.aux_depth.to(device=device, dtype=dtype), pred.aux_depth_far.to(device=device, dtype=dtype), target
+                    pred.aux_depth.to(device=device, dtype=dtype),
+                    pred.aux_depth_far.to(device=device, dtype=dtype),
+                    target,
+                    **edge_kw,
                 )
             except ValueError as exc:
                 raise AuxTargetError(str(exc)) from exc
@@ -1977,6 +1990,7 @@ def scene_loss(
     laplace_uncert: bool = False,
     lead_weight: float = 1.0,
     plan_weight: float = 1.0,
+    depth_edge_near: bool = False,
 ) -> dict[str, Any]:
     """Smooth-L1 on points, cross-entropy on class and lamps, match on objects and signs.
 
@@ -2002,6 +2016,7 @@ def scene_loss(
         laplace_uncert=laplace_uncert,
         lead_weight=lead_weight,
         plan_weight=plan_weight,
+        depth_edge_near=depth_edge_near,
     )
 
 
@@ -2483,6 +2498,7 @@ if torch is not None:
             depth, far = net.depth_hires_head(main_feat)
             pred.aux_depth = depth
             pred.aux_depth_far = far
+            pred.aux_depth_delta = getattr(net.depth_hires_head, "last_delta", None)
             top = main_feat[-1]
         else:
             top = main_feat
@@ -2708,6 +2724,7 @@ if torch is not None:
         for name in (
             "aux_depth",
             "aux_depth_far",
+            "aux_depth_delta",
             "aux_sem_logits",
             "road_edge",
             "stop_line",

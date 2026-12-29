@@ -1075,11 +1075,48 @@ def _estimate_lanes_impl(
     bgr = _as_bgr(bgr)
     if x_spans:
         return _estimate_span_lanes(bgr, far_m, x_spans)
+    result = _fit_forward_lanes(bgr, far_m, roi_top, legacy=False)
+    if len(result.lanes_bev) >= 2 and _has_lane_route(result):
+        return result
+    # Overexposed rain or sun can leave no contrast between paint and road.
+    # Retry with the previous fit, including when the adaptive fit found
+    # lines but the planner cannot build a lane pair from them.
+    fallback = _fit_forward_lanes(bgr, far_m, roi_top, legacy=True)
+    if _has_lane_route(fallback):
+        return fallback
+    if not result.lanes_bev and fallback.lanes_bev:
+        return fallback
+    return result
+
+
+def _has_lane_route(result: LaneResult) -> bool:
+    if not result.lanes_bev or result.conf <= 0.0:
+        return False
+    from python.planning.path_predictor import predict_path
+
+    plan = predict_path(
+        lanes_bev=result.lanes_bev,
+        lane_conf=result.conf,
+        curvature=result.curvature,
+        tracks=[],
+        ego_speed_mps=8.0,
+    )
+    return bool(plan.drivable and plan.path_ego)
+
+
+def _fit_forward_lanes(
+    bgr: np.ndarray,
+    far_m: float,
+    roi_top: float,
+    *,
+    legacy: bool,
+) -> LaneResult:
+    bgr = _as_bgr(bgr)
     h, w = bgr.shape[:2]
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     edges = cv2.Canny(blur, 60, 160)
-    paint = lane_paint_mask(bgr)
+    paint = _side_rear_paint_mask(bgr) if legacy else lane_paint_mask(bgr)
     # Boundary of a solid stripe. A low-gradient yellow line has almost no Canny edge.
     grad = cv2.morphologyEx(paint, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
     # Canny only on the paint. A sky/road wedge is not a stripe, so that
@@ -1087,7 +1124,7 @@ def _estimate_lanes_impl(
     near = cv2.dilate(paint, np.ones((3, 3), np.uint8))
     crop = cv2.bitwise_and(
         cv2.bitwise_or(cv2.bitwise_and(edges, near), grad),
-        _lane_roi_interior(h, w, float(roi_top)),
+        lane_roi_mask(h, w, float(roi_top)) if legacy else _lane_roi_interior(h, w, float(roi_top)),
     )
     lines = cv2.HoughLinesP(crop, 1, np.pi / 180, threshold=40, minLineLength=40, maxLineGap=80)
     left, right = [], []
@@ -1102,10 +1139,10 @@ def _estimate_lanes_impl(
     lanes_bev: list[list[dict[str, float]]] = []
     curv = 0.0
     if left:
-        lanes_bev.extend(chain_lane_segments(left, w, h, far_m, x_spans))
+        lanes_bev.extend(chain_lane_segments(left, w, h, far_m))
         conf += 0.4
     if right:
-        lanes_bev.extend(chain_lane_segments(right, w, h, far_m, x_spans))
+        lanes_bev.extend(chain_lane_segments(right, w, h, far_m))
         conf += 0.4
     if left and right:
         # crude curvature from mean slope asymmetry

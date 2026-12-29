@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable
@@ -29,6 +30,34 @@ class LaneResult:
     conf: float
     lanes_bev: list[list[dict[str, float]]]  # polylines in ego frame
     curvature: float  # 1/m approx
+
+
+LANE_FIT_METRICS_ENV = "GVD_LANE_FIT_METRICS"
+
+
+def _mark_lane_fit(result: LaneResult, source: str) -> LaneResult:
+    # A private attribute keeps the public dataclass and its serialized form unchanged.
+    result._lane_fit = source
+    return result
+
+
+def lane_fit_path(result: Any) -> str:
+    """Forward Hough fit: adaptive, fallback, or none (including non-Hough results)."""
+    if result is None or not getattr(result, "lanes_bev", None):
+        return "none"
+    return getattr(result, "_lane_fit", "none")
+
+
+def lane_fit_metrics_enabled(enabled: bool | None = None) -> bool:
+    if enabled is not None:
+        return bool(enabled)
+    return os.environ.get(LANE_FIT_METRICS_ENV, "") == "1"
+
+
+def add_lane_fit_metrics(metrics: dict, result: Any, enabled: bool | None = None) -> dict:
+    if lane_fit_metrics_enabled(enabled):
+        metrics["lane_fit"] = lane_fit_path(result)
+    return metrics
 
 
 def hough_segments(lines: Any) -> list[tuple[int, int, int, int]]:
@@ -762,11 +791,11 @@ def lanes_from_view(
         conf = min(1.0, conf + 0.15)
     else:
         conf = max(conf, 0.4)
-    return LaneResult(
+    return _mark_lane_fit(LaneResult(
         conf=conf,
         lanes_bev=[*forward.lanes_bev, *posed],
         curvature=forward.curvature,
-    )
+    ), lane_fit_path(forward))
 
 
 def _lane_stripe_mask(bgr: np.ndarray) -> np.ndarray:
@@ -1074,8 +1103,10 @@ def _estimate_lanes_impl(
 ) -> LaneResult:
     bgr = _as_bgr(bgr)
     if x_spans:
-        return _estimate_span_lanes(bgr, far_m, x_spans)
+        span = _estimate_span_lanes(bgr, far_m, x_spans)
+        return _mark_lane_fit(span, "adaptive" if span.lanes_bev else "none")
     result = _fit_forward_lanes(bgr, far_m, roi_top, legacy=False)
+    _mark_lane_fit(result, "adaptive" if result.lanes_bev else "none")
     if len(result.lanes_bev) >= 2 and _has_lane_route(result):
         return result
     # Overexposed rain or sun can leave no contrast between paint and road.
@@ -1083,9 +1114,9 @@ def _estimate_lanes_impl(
     # lines but the planner cannot build a lane pair from them.
     fallback = _fit_forward_lanes(bgr, far_m, roi_top, legacy=True)
     if _has_lane_route(fallback):
-        return fallback
+        return _mark_lane_fit(fallback, "fallback")
     if not result.lanes_bev and fallback.lanes_bev:
-        return fallback
+        return _mark_lane_fit(fallback, "fallback")
     return result
 
 

@@ -383,10 +383,15 @@ def record_drive_tick(
     include_gt: bool = False,
     gt_lane_x: float | None = None,
     gt_origin: str | None = None,
+    lane_fit: str | None = None,
 ) -> dict[str, Any]:
     """Append one row. ``cmd`` is read to prove it was not rewritten, then left as it was."""
     before = (float(cmd.steer), float(cmd.throttle), float(cmd.brake), str(cmd.reason))
     row = build_drive_row(obs, include_gt=include_gt, gt_lane_x=gt_lane_x, gt_origin=gt_origin)
+    if lane_fit is not None:
+        from python.perception.lanes import lane_fit_metrics_enabled
+        if lane_fit_metrics_enabled():
+            row["lane_fit"] = lane_fit
     log.write(row)
     after = (float(cmd.steer), float(cmd.throttle), float(cmd.brake), str(cmd.reason))
     if after != before:

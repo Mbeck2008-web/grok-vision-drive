@@ -25,6 +25,7 @@ import json
 import math
 import os
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -170,6 +171,33 @@ def save_head(head: eh.EpistemicFusedHead, path: str | Path) -> None:
     with open(tmp, "w", encoding="ascii") as fh:
         json.dump(head.to_dict(), fh, indent=1, sort_keys=True)
     os.replace(tmp, path)
+
+
+def _write_json_atomic(path: str | Path, obj: Any, **kw: Any) -> None:
+    """Write strict JSON to a unique temp file beside path, fsync, then replace."""
+    path = Path(path)
+    # os.open applies the process umask, so a new file gets the same mode as a normal open().
+    while True:
+        tmp = str(path.parent / ("." + path.name + "." + uuid.uuid4().hex + ".tmp"))
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+            break
+        except FileExistsError:
+            continue
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, allow_nan=False, **kw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.is_file():
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def load_head(path: str | Path) -> eh.EpistemicFusedHead:
@@ -362,6 +390,10 @@ def cross_validate(clips: dict[str, list[dict]], tol_m: float = eh.CONSISTENCY_T
             })
     return {
         "label_kind": eh.LABEL_KIND,
+        "calibration_note": ("Isotonic calibration is fitted on the same clip as the model. In the two-clip "
+                             "cross-validation, cross-clip ECE worsened versus raw probabilities: clip015 -> "
+                             "clip000_ctrl ECE 0.4024 (raw 0.3942); clip000_ctrl -> clip015 ECE 0.1923 "
+                             "(raw 0.1833). Advisory only."),
         "label_note": ("ego-path consistency: lane-path x at 10 m vs the ego's own future path "
                        "at 10 m (future ego poses). NOT lane accuracy (P12 section 0b)."),
         "tol_m": tol_m,
@@ -415,14 +447,17 @@ def main(argv: list[str] | None = None) -> int:
             clips[name] = extract_clip(path, name, det)
             sources[name] = path
     if a.dump_records:
-        with open(a.dump_records, "w", encoding="utf-8") as fh:
-            json.dump(clips, fh)
+        try:
+            _write_json_atomic(a.dump_records, clips)
+        except ValueError as exc:
+            print("--dump-records: cannot write %s as strict JSON (non-finite or unsupported value): %s"
+                  % (a.dump_records, exc), file=sys.stderr)
+            return 2
     if a.model_dir:
         Path(a.model_dir).mkdir(parents=True, exist_ok=True)
     rep = cross_validate(clips, tol_m=a.tol_m, model_dir=a.model_dir)
     rep["sources"] = sources
-    with open(a.out, "w", encoding="utf-8") as fh:
-        json.dump(_json_safe(rep), fh, indent=1)
+    _write_json_atomic(a.out, _json_safe(rep), indent=1)
     for d in rep["directions"]:
         e = d["eval"]
         print("fit=%s eval=%s n=%d ECE_cal=%.4f ECE_raw=%.4f Brier_cal=%.4f AUROC=%.4f acc=%.4f" % (

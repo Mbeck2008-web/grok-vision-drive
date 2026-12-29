@@ -1590,6 +1590,174 @@ def check_rework_survivors(tmp: Path) -> None:
 
 
 
+def check_rework2(tmp: Path) -> None:
+    """Atomic strict JSON outputs, subprocess CLI, and previously surviving mutants."""
+    import contextlib
+    import io
+    import subprocess
+    import sys
+    from unittest import mock
+
+    d = tmp / "rework2"
+    d.mkdir(exist_ok=True)
+    h, x, _ = _head()
+
+    # Overflowing finite input falls back to the fit-time maximum uncertainty.
+    big = np.zeros((1, F), dtype=np.float64)
+    big[0, 0] = 1e200
+    assert not np.isfinite(h.epistemic_std_logit(big)[0])
+    o = h.predict(big)
+    assert bool(o.valid[0])
+    assert float(o.epistemic_std[0]) == float(np.float32(h.max_epi_std)) > 0.0, o.epistemic_std
+
+    # Loaded isotonic knots must be strictly increasing.
+    base = h.to_dict()
+    for knots in ([0.8, 0.2], [0.4, 0.4], [0.1, 0.6, 0.5]):
+        dd = dict(base)
+        dd["iso_x"] = [float(v).hex() for v in knots]
+        dd["iso_y"] = [float(v).hex() for v in np.linspace(0.2, 0.8, len(knots))]
+        try:
+            eh.EpistemicFusedHead.from_dict(dd)
+        except eh.EpistemicInputError as exc:
+            assert str(exc) == "calibration map is not monotone", exc
+        else:
+            raise AssertionError("accepted non-increasing knots: %r" % (knots,))
+    dd = dict(base)
+    dd["iso_x"] = [float(0.2).hex(), float(0.8).hex()]
+    dd["iso_y"] = [float(0.2).hex(), float(0.8).hex()]
+    eh.EpistemicFusedHead.from_dict(dd)
+
+    # Single-class fits: pin the saved bias and epistemic uncertainty.
+    sx, _ = _data(40, 4)
+    refs = {
+        0.0: ("-0x1.eb82492b9ab3ep+4",
+              [999.955322265625, 999.9573974609375, 999.955078125, 999.9517211914062, 999.9539794921875],
+              999.9602209052993),
+        1.0: ("0x1.eb82e7f2ecc9ep+4",
+              [999.955322265625, 999.9573974609375, 999.955078125, 999.9517211914062, 999.9539794921875],
+              999.96022212159),
+    }
+    for label, (bias_hex, std_ref, max_ref) in refs.items():
+        single = eh.fit_head(sx, np.full(len(sx), label))
+        mp = d / ("single_%d.json" % int(label))
+        fc.save_head(single, mp)
+        saved = json.loads(mp.read_text(encoding="ascii"))
+        assert abs(float.fromhex(saved["bias"]) - float.fromhex(bias_hex)) < 1e-6, (label, float.fromhex(saved["bias"]))
+        loaded = fc.load_head(mp)
+        so = loaded.predict(sx[:5])
+        assert np.allclose(so.epistemic_std, std_ref, rtol=0, atol=6e-5), (label, so.epistemic_std)
+        assert abs(loaded.max_epi_std - max_ref) < 6e-5, (label, loaded.max_epi_std)
+
+    A = _recs(30, 41)
+    B = _recs(30, 42, shift=0.5)
+    pa, pb = d / "A.json", d / "B.json"
+    pa.write_text(json.dumps(A), encoding="utf-8")
+    pb.write_text(json.dumps(B), encoding="utf-8")
+    args = ["--records", "A=" + str(pa), "--records", "B=" + str(pb)]
+
+    rep = fc.cross_validate({"A": A, "B": B})
+    assert rep["label_kind"] == "ego_path_consistency"
+    assert rep["label_note"].startswith("ego-path consistency: lane-path x at 10 m"), rep["label_note"]
+    assert "NOT lane accuracy" in rep["label_note"]
+    assert "0.4024" in rep["calibration_note"] and "0.1923" in rep["calibration_note"]
+    assert "Advisory only" in rep["calibration_note"]
+
+    # The documented module entry point actually writes a report and dump.
+    out, dump = d / "cli_report.json", d / "cli_dump.json"
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    env.pop("PYTHONPATH", None)
+    cp = subprocess.run([sys.executable, "-B", "-m", "python.train.fit_epistemic_cal",
+                         *args, "--dump-records", str(dump), "--out", str(out)],
+                        cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120)
+    assert cp.returncode == 0, (cp.returncode, cp.stdout, cp.stderr)
+    assert out.is_file() and dump.is_file(), (cp.stdout, cp.stderr)
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert [(v["fit_clip"], v["eval_clip"]) for v in report["directions"]] == [("A", "B"), ("B", "A")]
+    assert json.loads(dump.read_text(encoding="utf-8")) == json.loads(json.dumps({"A": A, "B": B}))
+    assert cp.stdout.count("fit=") == 2, cp.stdout
+
+    direct = d / "direct_report.json"
+    cp2 = subprocess.run([sys.executable, "-B", str(ROOT / "python/train/fit_epistemic_cal.py"),
+                          *args, "--out", str(direct)],
+                         cwd=str(d), env=env, capture_output=True, text=True, timeout=120)
+    assert cp2.returncode == 0, (cp2.returncode, cp2.stdout, cp2.stderr)
+    assert direct.is_file() and len(json.loads(direct.read_text(encoding="utf-8"))["directions"]) == 2
+
+    # Successful writes fsync a temp file in the destination directory before replacing it.
+    events = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def track_fsync(fd):
+        events.append(("fsync", None))
+        return real_fsync(fd)
+
+    def track_replace(src, dst):
+        events.append(("replace", (Path(src), Path(dst))))
+        return real_replace(src, dst)
+
+    with mock.patch.object(fc.os, "fsync", track_fsync), mock.patch.object(fc.os, "replace", track_replace):
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = fc.main([*args, "--dump-records", str(dump), "--out", str(out)])
+    assert rc == 0
+    assert [e[0] for e in events] == ["fsync", "replace", "fsync", "replace"], events
+    assert [e[1][1] for e in events if e[0] == "replace"] == [dump, out]
+    for e in events:
+        if e[0] == "replace":
+            src, dst = e[1]
+            assert src.parent == dst.parent and src != dst
+
+    # An interrupted write keeps the previous file and removes the temporary file.
+    real_dump = json.dump
+
+    def interrupted(obj, fh, **kw):
+        fh.write('{"partial":')
+        fh.flush()
+        raise OSError("simulated interrupted write")
+
+    for target, extra in ((out, []), (dump, ["--dump-records", str(dump)])):
+        prev_out, prev_dump = out.read_bytes(), dump.read_bytes()
+        before = sorted(p.name for p in d.iterdir())
+
+        def fail_target(obj, fh, _extra=extra, **kw):
+            is_dump = isinstance(obj, dict) and set(obj) == {"A", "B"}
+            if bool(_extra) == is_dump:
+                return interrupted(obj, fh, **kw)
+            return real_dump(obj, fh, **kw)
+
+        with mock.patch.object(fc.json, "dump", fail_target):
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    fc.main([*args, *extra, "--out", str(out)])
+            except OSError as exc:
+                assert "simulated interrupted write" in str(exc)
+            else:
+                raise AssertionError("interrupted write did not raise for %s" % target.name)
+        assert out.read_bytes() == prev_out
+        if target == dump:
+            assert dump.read_bytes() == prev_dump
+        assert sorted(p.name for p in d.iterdir()) == before, sorted(p.name for p in d.iterdir())
+
+    # Non-finite records are rejected, leave the previous dump intact, and give a clear error.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        bad_recs = [dict(r) for r in A]
+        unlabeled = dict(A[0])
+        unlabeled["x_future_ego_10m"] = None
+        unlabeled["ego_speed"] = bad
+        bad_recs.append(unlabeled)
+        pa.write_text(json.dumps(bad_recs), encoding="utf-8")
+        prev_out, prev_dump = out.read_bytes(), dump.read_bytes()
+        before = sorted(p.name for p in d.iterdir())
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = fc.main([*args, "--dump-records", str(dump), "--out", str(out)])
+        assert rc != 0, bad
+        assert "--dump-records" in err.getvalue() and "non-finite" in err.getvalue(), err.getvalue()
+        assert str(dump) in err.getvalue(), err.getvalue()
+        assert dump.read_bytes() == prev_dump and out.read_bytes() == prev_out
+        assert sorted(p.name for p in d.iterdir()) == before
+
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -1615,6 +1783,7 @@ def main() -> None:
             lambda: check_fitter_cli(tmp),
             lambda: check_fitter_survivor_pins(tmp),
             lambda: check_rework_survivors(tmp),
+            lambda: check_rework2(tmp),
             check_metrics,
             check_future_ego_reference,
             check_progress_and_detection_audit,

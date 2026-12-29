@@ -1,12 +1,18 @@
 """P11A: small calibrated epistemic uncertainty head (FP32, numpy only, advisory).
 
 The head is a tiny L2 logistic model on causal perception/kinematic signals.
-It outputs a calibrated probability that the current lane path is
+It outputs a probability, isotonic-calibrated on the same clip used to fit the
+model, that the current lane path is
 EGO-PATH CONSISTENT: the lane-path lateral position at y = 10 m is within
 CONSISTENCY_TOL_M of where the ego vehicle's own future path crosses
 y = 10 m. Per P12 section 0b that reference comes from future ego poses, so
 it measures ego-path consistency, NOT lane accuracy. Nothing here is a lane
 detector score.
+
+This isotonic map did not transfer across clips: cross-clip ECE worsened
+compared with the raw probability, to 0.4024 (fit clip015, eval clip000_ctrl)
+and 0.1923 (fit clip000_ctrl, eval clip015). Use the output as advisory only,
+not as a calibrated confidence.
 
 Outputs are advisory only. This module has no control output and does not
 import or reference heartbeat, AEB, engage or actuation code.

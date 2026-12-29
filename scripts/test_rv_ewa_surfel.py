@@ -782,6 +782,7 @@ def test_flag_on_metrics_emit_surfel_keys():
     import test_rv_far_preview as TP
 
     B = _load_main_preview()
+    fill_errors = []
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         cdir = TP.build_clip(root)
@@ -800,6 +801,9 @@ def test_flag_on_metrics_emit_surfel_keys():
             assert m["surfel_mode"] == "ewa"
             if enhanced:
                 assert isinstance(m["px_bg_fill"], int) and 0 <= m["px_bg_fill"] <= 64 * 48
+                # 64x48 synthetic fixture: EWA fills exactly 38 background pixels per enhanced frame.
+                if m["px_bg_fill"] != 38:
+                    fill_errors.append(f"render_tick enhanced tick 4: px_bg_fill={m['px_bg_fill']!r}, expected 38")
 
             plain_arg = [] if enhanced else ["--legacy"]
             cli = _run_preview_cli(P, cdir, root / f"{kind}_ewa", plain_arg + ["--surfel-mode", "ewa"])
@@ -807,11 +811,15 @@ def test_flag_on_metrics_emit_surfel_keys():
             assert cli["surfel_mode"] == "ewa"
             assert set(cli) == set(base_cli) | {"surfel_mode"}
             assert cli["frames"] and len(cli["frames"]) == len(base_cli["frames"])
+            assert [g["i"] for g in cli["frames"]] == [3, 4, 5]
             for g, bg in zip(cli["frames"], base_cli["frames"]):
                 assert set(g) == set(bg) | added
                 assert g["surfel_mode"] == "ewa"
                 if enhanced:
                     assert isinstance(g["px_bg_fill"], int) and 0 <= g["px_bg_fill"] <= 64 * 48
+                    if g["px_bg_fill"] != 38:
+                        fill_errors.append(f"metrics.json enhanced tick {g['i']}: px_bg_fill={g['px_bg_fill']!r}, expected 38")
+    assert not fill_errors, "; ".join(fill_errors)
 
 
 def main() -> int:

@@ -466,7 +466,8 @@ def check_cli_real_hough_deterministic() -> None:
 
 
 def check_not_in_live_path() -> None:
-    own = {"python/debug/lane_vs_hough_eval.py", "scripts/eval_lane_vs_hough.py", "scripts/test_lane_vs_hough_eval.py"}
+    own = {"python/debug/lane_vs_hough_eval.py", "scripts/eval_lane_vs_hough.py", "scripts/test_lane_vs_hough_eval.py",
+           "scripts/test_lane_fit_metrics.py"}
     hits = []
     for base in ("python", "scripts", "tools"):
         for path in sorted((ROOT / base).rglob("*.py")):

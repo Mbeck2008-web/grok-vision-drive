@@ -417,6 +417,378 @@ def _main_base_from_history() -> str | None:
     return next((c for c in head.stdout.split() if c in on_main), None)
 
 
+_H7_UNKNOWN = object()
+_H7_TOKENS = ("rv_diffuse", "smoothhook", "gvd.rv_")
+_H7_GUARDED_FILES = {
+    "python/run_vision.py", "python/rv_far_view.py", "python/viz/rv_far_view.py",
+    "python/control/actuate.py", "python/control/engage_io.py", "python/runtime/frame_gate.py",
+    "python/runtime/conf_gate.py", "python/runtime/shadow.py", "python/collect/tech_watchdog.py",
+    "python/control/launch_guard.py", "python/control/override.py",
+}
+# Same safety-root names as scripts/test_rv_safety_isolation.py.
+_H7_SAFETY_KEYS = ("heartbeat", "aeb", "engage", "actuat", "supervis", "deadman", "watchdog")
+
+
+def _h7_guarded(path: str) -> bool:
+    p = path.casefold()
+    name = p.rsplit("/", 1)[-1]
+    return p in _H7_GUARDED_FILES or (p.startswith("python/") and not name.startswith("test_")
+                                     and any(k in name for k in _H7_SAFETY_KEYS))
+
+
+def _h7_forbidden(value) -> bool:
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "replace")
+    if not isinstance(value, str):
+        return False
+    v = value.casefold()
+    return any(t in v for t in _H7_TOKENS)
+
+
+def _h7_gvd_module(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    v = value.casefold()
+    return v == "gvd" or v.startswith("gvd.") or _h7_forbidden(v)
+
+
+def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[str, str, int]]:
+    """Static findings (kind, value, line). Never executes the inspected source."""
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError):
+        return []  # The raw added-line scanner still checks files that cannot be parsed.
+    U = _H7_UNKNOWN
+    nodes = list(ast.walk(tree))
+    bindings: dict[str, list] = {}
+    stores: dict[str, int] = {}
+
+    def stored(name):
+        stores[name] = stores.get(name, 0) + 1
+
+    assignments = []
+    for n in nodes:
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            stored(n.id)
+        elif isinstance(n, ast.arg):
+            stored(n.arg)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            stored(n.name)
+        elif isinstance(n, ast.alias):
+            stored(n.asname or n.name.split(".")[0])
+        if isinstance(n, ast.Assign):
+            assignments.extend((t.id, n.value) for t in n.targets if isinstance(t, ast.Name))
+        elif isinstance(n, (ast.AnnAssign, ast.NamedExpr)) and isinstance(n.target, ast.Name) and n.value is not None:
+            assignments.append((n.target.id, n.value))
+    for name, value in assignments:
+        bindings.setdefault(name, []).append(value)
+
+    aliases: dict[str, set[str]] = {}
+    for n in nodes:
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.asname:
+                    aliases.setdefault(a.asname, set()).add(a.name)
+                else:
+                    first = a.name.split(".")[0]
+                    aliases.setdefault(first, set()).add(first)
+        elif isinstance(n, ast.ImportFrom) and n.module and n.level == 0:
+            for a in n.names:
+                aliases.setdefault(a.asname or a.name, set()).add(n.module + "." + a.name)
+
+    def arg(call, index, keyword, optional=False):
+        for i, a in enumerate(call.args):
+            if isinstance(a, ast.Starred):
+                return None if not optional else U
+            if i == index:
+                return a
+        for k in call.keywords:
+            if k.arg == keyword:
+                return k.value
+        if any(k.arg is None for k in call.keywords):
+            return U
+        return None if optional else U
+
+    def fold(n, seen=frozenset()):
+        if n is None or n is U or len(seen) > 80:
+            return U
+        try:
+            if isinstance(n, ast.Constant):
+                return n.value
+            if isinstance(n, ast.Name):
+                values = bindings.get(n.id, [])
+                if n.id not in seen and len(values) == 1 and stores.get(n.id) == 1:
+                    return fold(values[0], seen | {n.id})
+                return U
+            if isinstance(n, (ast.List, ast.Tuple)):
+                values = [fold(x, seen) for x in n.elts]
+                if any(v is U for v in values):
+                    return U
+                return values if isinstance(n, ast.List) else tuple(values)
+            if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.USub, ast.UAdd)):
+                v = fold(n.operand, seen)
+                if type(v) is int:
+                    return -v if isinstance(n.op, ast.USub) else v
+            if isinstance(n, ast.BinOp):
+                a, b = fold(n.left, seen), fold(n.right, seen)
+                if a is U or b is U:
+                    return U
+                if isinstance(n.op, ast.Add) and type(a) is type(b) and isinstance(a, (str, bytes)):
+                    return a + b
+                if isinstance(n.op, ast.Mod) and isinstance(a, (str, bytes)):
+                    return a % b
+                return U
+            if isinstance(n, ast.JoinedStr):
+                parts = []
+                for part in n.values:
+                    if isinstance(part, ast.FormattedValue):
+                        v = fold(part.value, seen)
+                        spec = fold(part.format_spec, seen) if part.format_spec is not None else ""
+                        if v is U or not isinstance(spec, str):
+                            return U
+                        if part.conversion == ord("r"):
+                            v = repr(v)
+                        elif part.conversion == ord("a"):
+                            v = ascii(v)
+                        elif part.conversion == ord("s"):
+                            v = str(v)
+                        parts.append(format(v, spec))
+                    else:
+                        v = fold(part, seen)
+                        if not isinstance(v, str):
+                            return U
+                        parts.append(v)
+                return "".join(parts)
+            if isinstance(n, ast.Subscript):
+                v = fold(n.value, seen)
+                if not isinstance(v, (str, bytes, list, tuple)):
+                    return U
+                if isinstance(n.slice, ast.Slice):
+                    bounds = [None if x is None else fold(x, seen) for x in (n.slice.lower, n.slice.upper, n.slice.step)]
+                    return v[slice(*bounds)]
+                return v[fold(n.slice, seen)]
+            if isinstance(n, ast.Call):
+                a = [fold(x, seen) for x in n.args]
+                kw = {k.arg: fold(k.value, seen) for k in n.keywords}
+                if None in kw or any(isinstance(x, ast.Starred) for x in n.args) or any(v is U for v in a + list(kw.values())):
+                    return U
+                if isinstance(n.func, ast.Name) and n.func.id == "chr" and len(a) == 1 and not kw:
+                    return chr(a[0])
+                if isinstance(n.func, ast.Name) and n.func.id in ("str", "bytes") and len(a) == 1 and not kw and isinstance(a[0], (str, int)):
+                    return str(a[0]) if n.func.id == "str" else U
+                if isinstance(n.func, ast.Attribute):
+                    method = n.func.attr
+                    if method == "fromhex" and isinstance(n.func.value, ast.Name) and n.func.value.id == "bytes" and len(a) == 1 and not kw:
+                        return bytes.fromhex(a[0])
+                    obj = fold(n.func.value, seen)
+                    if isinstance(obj, str):
+                        if method == "join" and len(a) == 1 and not kw and isinstance(a[0], (list, tuple)):
+                            return obj.join(a[0])
+                        if method == "format":
+                            return obj.format(*a, **kw)
+                        if method in ("lower", "upper", "casefold", "encode", "replace", "strip", "lstrip", "rstrip"):
+                            return getattr(obj, method)(*a, **kw)
+                    if isinstance(obj, bytes):
+                        if method == "join" and len(a) == 1 and not kw and isinstance(a[0], (list, tuple)):
+                            return obj.join(a[0])
+                        if method == "decode":
+                            return obj.decode(*a, **kw)
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError, OverflowError, LookupError):
+            return U
+        return U
+
+    def symbols(n) -> set[str]:
+        if isinstance(n, ast.Name):
+            return set(aliases.get(n.id, {n.id}))
+        if isinstance(n, ast.Attribute):
+            return {s + "." + n.attr for s in symbols(n.value)}
+        if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute):
+            if "sys.modules" in symbols(n.value):
+                v = fold(n.slice)
+                if isinstance(v, str):
+                    return {v}
+        if isinstance(n, ast.Call):
+            fs = symbols_no_nested(n.func)
+            if fs & {"getattr", "builtins.getattr"}:
+                obj = n.args[0] if n.args else None
+                attr = fold(arg(n, 1, "name"))
+                if obj is not None and isinstance(attr, str):
+                    return {s + "." + attr for s in symbols(obj)}
+        return set()
+
+    def symbols_no_nested(n):
+        if isinstance(n, ast.Call):
+            return set()
+        return symbols(n)
+
+    for _ in range(len(assignments) + 1):
+        changed = False
+        for name, value in assignments:
+            if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)) or (
+                isinstance(value, ast.Call) and symbols_no_nested(value.func) & {"getattr", "builtins.getattr"}
+            ):
+                new = set(aliases.get(name, set())) | symbols(value)
+                if new != aliases.get(name, set()):
+                    aliases[name] = new
+                    changed = True
+        if not changed:
+            break
+
+    findings: list[tuple[str, str, int]] = []
+
+    def add(kind, n, value):
+        findings.append((kind, str(value), getattr(n, "lineno", 0)))
+
+    def canonical(n):
+        return {s[len("builtins."):] if s.startswith("builtins.") else s for s in symbols(n)}
+
+    loaders = {
+        "import_module": ((0, "name"),),
+        "__import__": ((0, "name"),),
+        "spec_from_file_location": ((0, "name"), (1, "location")),
+        "run_module": ((0, "mod_name"),),
+        "run_path": ((0, "path_name"),),
+        "exec": ((0, "object"),),
+        "eval": ((0, "source"),),
+        "compile": ((0, "source"),),
+    }
+
+    def loader(n):
+        for s in sorted(canonical(n)):
+            last = s.rsplit(".", 1)[-1]
+            if last in ("import_module", "__import__", "spec_from_file_location", "run_module", "run_path"):
+                return last
+            if s in ("exec", "eval", "compile"):
+                return s
+        return None
+
+    def loader_module(n):
+        return any(s == "importlib" or s.startswith("importlib.") or s in ("runpy", "builtins")
+                   for s in symbols(n))
+
+    def path_points_to_gvd(n, seen=None):
+        seen = set() if seen is None else seen
+        for part in ast.walk(n):
+            v = fold(part) if isinstance(part, (ast.Constant, ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript, ast.Name)) else U
+            if isinstance(v, bytes):
+                v = v.decode("utf-8", "replace")
+            if isinstance(v, str):
+                normalized = v.casefold().replace("\\", "/")
+                if "rv_diffuse" in normalized or any(seg == "gvd" for seg in normalized.split("/")):
+                    return True
+            if isinstance(part, ast.Name) and part.id not in seen:
+                seen.add(part.id)
+                if any(path_points_to_gvd(x, seen) for x in bindings.get(part.id, [])):
+                    return True
+        return False
+
+    def add_paths(n, values):
+        for value in values:
+            if value is not None and value is not U and path_points_to_gvd(value):
+                add("sys.path points to gvd/ or rv_diffuse", n, ast.unparse(value))
+
+    for n in nodes:
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if _h7_gvd_module(a.name):
+                    add("import", n, a.name)
+        elif isinstance(n, ast.ImportFrom):
+            module = n.module or ""
+            for a in n.names:
+                full = module + "." + a.name if module else a.name
+                if _h7_gvd_module(module) or _h7_forbidden(full):
+                    add("from import", n, full)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+            if n.id.casefold() == "smoothhook":
+                add("reference", n, n.id)
+        elif isinstance(n, ast.Attribute):
+            if _h7_forbidden(n.attr):
+                add("attribute", n, n.attr)
+
+        if isinstance(n, (ast.Constant, ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript)):
+            v = fold(n)
+            if _h7_forbidden(v):
+                text = v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else v
+                add("constant", n, text)
+
+        if isinstance(n, ast.Call):
+            kind = loader(n.func)
+            fs = canonical(n.func)
+            if "getattr" in fs and n.args and loader_module(n.args[0]):
+                a = arg(n, 1, "name")
+                if fold(a) is U and guarded:
+                    add("unresolved getattr on loader module", n, ast.unparse(n))
+            if kind:
+                values = []
+                for index, keyword in loaders[kind]:
+                    a = arg(n, index, keyword)
+                    v = fold(a)
+                    # exec(compile('...', ...)): the inner compile is checked independently.
+                    if kind in ("exec", "eval") and isinstance(a, ast.Call) and loader(a.func) == "compile":
+                        v = fold(arg(a, 0, "source"))
+                    values.append(v)
+                    if not isinstance(v, (str, bytes)):
+                        # spec_from_file_location permits a None location; it does not load a file.
+                        if kind == "spec_from_file_location" and index == 1 and v is None:
+                            continue
+                        if guarded:
+                            add("unresolved " + kind, n, ast.unparse(n))
+                        continue
+                    if v:
+                        text = v.decode("utf-8", "replace") if isinstance(v, bytes) else v
+                        if _h7_gvd_module(text) if kind not in ("exec", "eval", "compile") else _h7_forbidden(text):
+                            add(kind, n, text)
+                        if kind in ("exec", "eval", "compile") and depth < 3:
+                            try:
+                                inner = _h7_ast_findings(text.encode("utf-8"), guarded, depth + 1)
+                            except (UnicodeError, RecursionError):
+                                inner = [("unreadable embedded code", "", 0)] if guarded else []
+                            for ik, iv, _ in inner:
+                                add("embedded " + ik, n, iv)
+                extra = None
+                if kind == "import_module":
+                    extra = arg(n, 1, "package", optional=True)
+                elif kind == "__import__":
+                    extra = arg(n, 3, "fromlist", optional=True)
+                if extra is not None:
+                    ev = fold(extra)
+                    base = values[0] if values else U
+                    if isinstance(base, bytes):
+                        base = base.decode("utf-8", "replace")
+                    if kind == "import_module" and isinstance(base, str) and base.startswith("."):
+                        if isinstance(ev, str):
+                            combined = ev + "." + base.lstrip(".")
+                            if _h7_gvd_module(combined):
+                                add(kind, n, combined)
+                        elif guarded:
+                            add("unresolved import_module package", n, ast.unparse(n))
+                    elif kind == "__import__" and isinstance(base, str):
+                        if isinstance(ev, (list, tuple)):
+                            for item in ev:
+                                if isinstance(item, str) and _h7_gvd_module(base + "." + item):
+                                    add(kind, n, base + "." + item)
+                        elif guarded and base.casefold() == "gvd":
+                            add("unresolved __import__ fromlist", n, ast.unparse(n))
+
+            for s in sorted(fs):
+                if s in ("sys.path.insert", "sys.path.append", "sys.path.extend"):
+                    index = 1 if s == "sys.path.insert" else 0
+                    value = arg(n, index, "path" if s != "sys.path.extend" else "iterable")
+                    if value is U:
+                        add_paths(n, list(n.args) + [k.value for k in n.keywords])
+                    else:
+                        add_paths(n, [value])
+                    break
+
+        elif isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and n.value is not None:
+            targets = n.targets if isinstance(n, ast.Assign) else [n.target]
+            for t in targets:
+                target = t.value if isinstance(t, ast.Subscript) else t
+                if "sys.path" in canonical(target):
+                    add_paths(n, [n.value])
+    return findings
+
+
 def h7_safety():
     bad = []
     for p in (ROOT / "python").rglob("*.py"):
@@ -430,7 +802,7 @@ def h7_safety():
                 mods = [a.name for a in n.names]
             elif isinstance(n, ast.ImportFrom) and n.module:
                 mods = [n.module]
-            if any(m == "gvd" or m.startswith("gvd.") for m in mods):
+            if any(m.casefold() == "gvd" or m.casefold().startswith("gvd.") for m in mods):
                 bad.append(str(p.relative_to(ROOT)))
     check("H7 nothing under python/ imports gvd.*", not bad, str(bad[:3]))
     ref, how = weights_parent()
@@ -513,9 +885,48 @@ def h7_safety():
             current_file = line[4:]
         elif line.startswith("@@ "):
             in_hunk = True
-        elif in_hunk and line.startswith("+") and any(token in line for token in ("rv_diffuse", "SmoothHook", "gvd.rv_")):
+        elif in_hunk and line.startswith("+") and (any(token in line for token in ("rv_diffuse", "SmoothHook", "gvd.rv_")) or _h7_forbidden(line[1:])):
             leaked.append(f"{current_file}: {line[1:].strip()}")
     check("H7 python/ changes do not reference RV diffusion", not leaked, str(leaked[:3]))
+
+    from collections import Counter
+
+    ast_leaks = []
+
+    def read_blob(commit, path):
+        cp = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True)
+        if cp.returncode != 0:
+            # A gitlink records another repository's commit, not a local blob.
+            entry = subprocess.run(["git", "ls-tree", commit, "--", path], cwd=ROOT, capture_output=True)
+            if entry.returncode == 0 and entry.stdout.startswith(b"160000 "):
+                return b""
+            raise RuntimeError(f"cannot read {commit}:{path}")
+        return cp.stdout
+
+    try:
+        for row in rows:
+            status, dst = row[0], row[-1]
+            if status.startswith("D") or not dst.startswith("python/"):
+                continue
+            src = row[1]
+            guarded = _h7_guarded(dst) or (status.startswith("R") and _h7_guarded(src))
+            current = _h7_ast_findings(read_blob("HEAD", dst), guarded)
+            if not current:
+                continue
+            previous = []
+            if not status.startswith(("A", "C")) and src.startswith("python/"):
+                previous = _h7_ast_findings(read_blob(ref, src), _h7_guarded(src))
+            remaining = Counter((kind, value) for kind, value, _ in previous)
+            for kind, value, line in current:
+                key = (kind, value)
+                if remaining[key]:
+                    remaining[key] -= 1
+                else:
+                    ast_leaks.append(f"{dst}:{line}: {kind}: {value[:300]}")
+    except (RuntimeError, RecursionError) as exc:
+        ast_leaks.append(str(exc) or type(exc).__name__)
+    check("H7 python/ AST does not load RV diffusion", not ast_leaks, str(ast_leaks[:3]))
+
 
 
 def _load_P():
@@ -1863,11 +2274,13 @@ def h19_scoped_freeze_and_content():
         _g(r, "update-ref", "refs/remotes/origin/main", base)
         _g(r, "config", "core.quotepath", "true")
 
-        def case(writes=None, moves=(), missing=""):
+        def case(writes=None, moves=(), missing="", deletes=()):
             _g(r, "reset", "-q", "--hard", base)
             for src, dst in moves:
                 (r / dst).parent.mkdir(parents=True, exist_ok=True)
                 _g(r, "mv", src, dst)
+            for rel in deletes:
+                _g(r, "rm", "-q", rel)
             for rel, body in (writes or {}).items():
                 write(rel, body)
             commit()
@@ -1992,6 +2405,116 @@ def h19_scoped_freeze_and_content():
         if os.name != "nt":
             res = case({**diff, "python/caf\u00e9.py": "x = 1\n"})
             record("H19g quoted non-ASCII path is still seen under python/", [failed(res, frozen, "python/caf\u00e9.py")], [res])
+
+
+        def ast_case(label, path, body):
+            res = case({path: contents.get(path, "") + body if path in contents else body})
+            marker = ast_content
+            out = res[1]
+            hit = any(line.startswith("FAIL " + marker) and path in line for line in out.splitlines())
+            record(label, [not res[0], hit], [res])
+
+        ast_content = "H7 python/ AST does not load RV diffusion"
+        split_cases = [
+            ("concat", "import importlib\nm = importlib.import_module('gvd.' + 'rv_' + 'diffuse.hook')\n"),
+            ("multiline concat", "import importlib\nm = importlib.import_module('gvd.' +\n    'rv_' +\n    'diffuse.hook')\n"),
+            ("adjacent literals", "import importlib\nm = importlib.import_module('gvd.' 'rv_' 'diffuse.hook')\n"),
+            ("constant f-string", "import importlib\nm = importlib.import_module(f\"gvd.{'rv_'}diffuse.hook\")\n"),
+            ("f-string with constant variable", "import importlib\na = 'rv_'\nm = importlib.import_module(f'gvd.{a}diffuse.hook')\n"),
+            ("spec_from_file_location split", "import importlib.util\ns = importlib.util.spec_from_file_location('h', '../gvd/' + 'rv_' + 'diffuse/hook.py')\n"),
+            ("runpy.run_module split", "import runpy\nrunpy.run_module(mod_name='gvd.' + 'rv_' + 'diffuse.hook')\n"),
+            ("runpy.run_path split", "import runpy\nrunpy.run_path('../gvd/' 'rv_' 'diffuse/hook.py')\n"),
+            ("uppercase import", "import GVD.RV_DIFFUSE.hook\n"),
+            ("mixed-case from-import", "from GvD import Rv_DiFfUsE\n"),
+            ("__import__ concat", "m = __import__('gvd.' + 'rv_' + 'diffuse.hook')\n"),
+            ("empty join", "import importlib\nm = importlib.import_module(''.join(['gvd.', 'rv_', 'diffuse.hook']))\n"),
+            ("dot join", "import importlib\nm = importlib.import_module('.'.join(['gvd', 'rv_' + 'diffuse', 'hook']))\n"),
+            ("format", "m = __import__('gvd.{}{}'.format('rv_', 'diffuse'))\n"),
+            ("percent format", "m = __import__('gvd.%s%s' % ('rv_', 'diffuse'))\n"),
+            ("constant SmoothHook", "x = getattr(m, 'SMOOTH' + 'HOOK')\n"),
+        ]
+        for label, body in split_cases:
+            ast_case("H19 AST split/constant: " + label, "python/other.py", body)
+
+        guarded = ["python/run_vision.py", "python/rv_far_view.py", "python/viz/rv_far_view.py",
+                   "python/control/actuate.py", "python/runtime/heartbeat.py"]
+        unresolved = [
+            ("getattr importlib", "import importlib\nf = getattr(importlib, attr)\nf(name)\n"),
+            ("f-string with variable", "import importlib\nm = importlib.import_module(f'gvd.{name}')\n"),
+            ("bytes.fromhex decode", "m = __import__(bytes.fromhex(data).decode())\n"),
+            ("chr concat", "m = __import__('gvd.' + chr(code) + rest)\n"),
+            ("reverse slice", "m = __import__(value[::-1])\n"),
+            ("environment", "import os, importlib\nm = importlib.import_module(os.environ.get('MODULE'))\n"),
+            ("exec", "exec(source)\n"),
+            ("compile", "c = compile(source, '<s>', 'exec')\n"),
+            ("eval", "eval(source)\n"),
+            ("runpy.run_module", "import runpy\nrunpy.run_module(name)\n"),
+            ("runpy.run_path", "import runpy\nrunpy.run_path(path_name=name)\n"),
+            ("spec_from_file_location", "import importlib.util\ns = importlib.util.spec_from_file_location('h', location=name)\n"),
+            ("starred arguments", "import importlib\nm = importlib.import_module(*args)\n"),
+            ("keyword arguments", "import importlib\nm = importlib.import_module(**kwargs)\n"),
+            ("module alias", "import importlib as lib\nim = lib\nim.import_module(name)\n"),
+            ("module assignment alias", "import importlib\nim = importlib\nim.import_module(name)\n"),
+            ("function alias", "from importlib import import_module as x\ny = x\ny(name)\n"),
+            ("getattr loader alias", "import importlib\nf = getattr(importlib, 'import_' + 'module')\nf(name)\n"),
+        ]
+        for label, body in unresolved:
+            ast_case("H19 guarded unresolved load: " + label, "python/run_vision.py", body)
+
+        rs, cs = [], []
+        for path in guarded:
+            res = case({path: "import importlib\nm = importlib.import_module(name)\n"})
+            rs.append(res)
+            cs.append(not res[0] and any(line.startswith("FAIL " + ast_content) and path in line for line in res[1].splitlines()))
+        record("H19 every guarded file rejects unresolved dynamic loads", cs, rs)
+
+        path_cases = [
+            ("literal gvd", "import sys\nsys.path.insert(0, '../gvd')\n"),
+            ("appended diffusion", "import sys\nsys.path.append('../gvd/' + 'RV_' + 'DIFFUSE')\n"),
+            ("pathlib", "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).parents[1] / 'gvd'))\n"),
+            ("os.path", "import os, sys\np = os.path.join(ROOT, 'gvd', 'rv_' + 'diffuse')\nsys.path.append(p)\n"),
+            ("alias", "from sys import path as search\nsearch.extend(['../GVD'])\n"),
+            ("relative import", "import sys\nsys.path.insert(0, '../gvd')\nfrom rv_ import x\n"),
+        ]
+        for label, body in path_cases:
+            ast_case("H19 sys.path: " + label, "python/other.py", body)
+
+        encoded = [
+            ("bytes", "x = bytes.fromhex('" + b"rv_diffuse".hex() + "').decode()\n"),
+            ("chr", "x = " + " + ".join(f"chr({ord(c)})" for c in "rv_diffuse") + "\n"),
+            ("reverse", "x = '" + "rv_diffuse"[::-1] + "'[::-1]\n"),
+            ("exec", "exec('import gvd.' + 'rv_' + 'diffuse.hook')\n"),
+            ("compile", "compile('import gvd.' + 'rv_' + 'diffuse.hook', '<s>', 'exec')\n"),
+            ("alias", "import importlib\nim = importlib\nim.import_module('GVD.' + 'RV_' + 'DIFFUSE')\n"),
+            ("function alias", "from importlib import import_module as x\nx('gvd.' + 'rv_' + 'diffuse')\n"),
+            ("getattr importlib", "import importlib\ngetattr(importlib, 'import_' + 'module')('gvd.' + 'rv_' + 'diffuse')\n"),
+        ]
+        for label, body in encoded:
+            ast_case("H19 AST constructed load: " + label, "python/new_loader.py", body)
+
+        allowed = [
+            {"python/run_vision.py": contents["python/run_vision.py"] +
+             "import sys, importlib\nsys.path.insert(0, str(ROOT))\n"
+             "importlib.import_module('json')\nexec('x = 1')\ngetattr(obj, 'value')\n"},
+            {"python/other.py": contents["python/other.py"] +
+             "import importlib\nimportlib.import_module(name)\n"},
+        ]
+        rs = [case(w) for w in allowed]
+        record("H19 AST allows harmless loads and repository-root sys.path", [r[0] for r in rs], rs)
+
+        res = case({"python/other.py": "x = 1\n"}, [("outside/loader.py", "gvd/rv_diffuse/moved_in.py")])
+        status = _g(r, "diff", "--name-status", "-M", base, "HEAD")
+        record("H19h rename into gvd/rv_diffuse plus python/ edit trips the freeze",
+               [any(line.startswith("R") and line.split("\t")[1:] == ["outside/loader.py", "gvd/rv_diffuse/moved_in.py"]
+                    for line in status.splitlines()),
+                failed(res, frozen, "python/other.py")], [res])
+
+        rs, cs = [], []
+        for path in ("python/run_vision.py", "python/viz/rv_far_view.py"):
+            res = case(diff, deletes=[path])
+            rs.append(res)
+            cs.extend([failed(res, forbidden, path), failed(res, frozen, path)])
+        record("H19i diffusion branch deleting run_vision.py or rv_far_view.py trips the freeze", cs, rs)
 
 
 def main() -> None:

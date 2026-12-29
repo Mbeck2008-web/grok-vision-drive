@@ -229,18 +229,12 @@ class EgoMotion:
         self.source = "vehicle_signals" if self.from_vehicle else "camera_vo"
         self.grid = grid
         self._prev: tuple[np.ndarray, np.ndarray, float, np.ndarray | None] | None = None
+        self._prev_clock_src: str | None = None
         self._last = EgoEstimate(0.0, 0.0, self.source, False)
 
     @classmethod
     def from_args(cls, a: argparse.Namespace, **kw: Any) -> "EgoMotion":
         return cls(from_vehicle=bool(getattr(a, "ego_from_vehicle", False)), **kw)
-
-    @staticmethod
-    def _clock_t(t: float, sim_t: float | None) -> float:
-        from python.sensors.frame_slot import resolve_temporal_t
-
-        clock_t, _ = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
-        return clock_t
 
     def update(self, keys: np.ndarray, cls: np.ndarray, t: float, vehicle: Mapping[str, Any] | None = None,
                obs: np.ndarray | None = None, cams: Sequence[Any] | None = None,
@@ -252,13 +246,17 @@ class EgoMotion:
             else:
                 self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
-        clock_t = self._clock_t(t, sim_t)
+        from python.sensors.frame_slot import resolve_temporal_t
+
+        clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
         obs_a = None if obs is None else np.asarray(obs, dtype=bool)
         prev, self._prev = self._prev, (np.asarray(keys), np.asarray(cls), clock_t, obs_a)
-        if prev is None or clock_t <= prev[2]:
+        prev_src, self._prev_clock_src = self._prev_clock_src, clock_src
+        switched = prev is not None and prev_src is not None and prev_src != clock_src
+        if prev is None or (not switched and clock_t <= prev[2]):
             self._last = EgoEstimate(self._last.speed_mps, self._last.yaw_rate, self.source, False)
             return self._last
-        dt = clock_t - prev[2]
+        dt = 0.1 if switched else clock_t - prev[2]
         fwd, dyaw, score = occ_odometry(prev[0], prev[1], keys, cls, grid=self.grid,
                                         prev_obs=prev[3], cur_obs=obs_a, cams=cams, occl=occl)
         if score < VO_MIN_SCORE:

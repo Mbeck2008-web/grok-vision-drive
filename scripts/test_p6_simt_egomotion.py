@@ -15,10 +15,13 @@ Covers:
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -254,6 +257,150 @@ def test_rv_world_memory_bev_memory_and_clip_bundle_use_sim_t() -> None:
 
 
 
+def _drive_supervisor(sequence: Any) -> list[dict[str, Any]]:
+    """Run the real run_vision.main loop offline with a stub camera clock."""
+    from unittest import mock
+    scripts = str(ROOT / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from gvd_test_env import isolated_home
+    import python.run_vision as rv
+    from python.perception.detect import Detection
+    from python.perception.pipeline import ModularPerception
+    from python.perception.track import IoUTracker
+    from python.sensors.cameras import StubBackend
+
+    values = [500.0 + 0.1 * i if use else None for i, use in enumerate(sequence)]
+    state = {"grab": -1, "wall": 1800000100.0}
+    records = []
+    orig_update = IoUTracker.update
+    orig_tick = ModularPerception.tick
+
+    class Det:
+        name = "stub_det"
+        def __init__(self):
+            self.n = 0
+        def detect(self, _bgr):
+            y = 20.0 - 0.2 * self.n
+            self.n += 1
+            return [Detection(cls="car", x=0.0, y=y, yaw=0.0, conf=0.9, xyxy=(0.0, 0.0, 10.0, 10.0))]
+
+    det = Det()
+
+    def make(_name=None, long_side=None):
+        be = StubBackend(long_side=long_side, sim_clock=lambda: values[state["grab"]])
+        grab = be.grab
+        def counted():
+            state["grab"] += 1
+            return grab()
+        be.grab = counted
+        return be
+
+    def tick(self, *args, **kw):
+        if not isinstance(self.detector, Det) and getattr(self.detector, "name", None) != "stub_det":
+            self.detector = det
+        start = len(records)
+        result = orig_tick(self, *args, **kw)
+        for rec in records[start:]:
+            rec["after"] = self.tracker._last_t
+            rec["tracks"] = [dict(x) for x in result.tracks]
+        return result
+
+    def update(self, dets, now, **kw):
+        wall = state["wall"]
+        result = orig_update(self, dets, now, **kw)
+        records.append({"frame": state["grab"], "last": self._last_t, "wall": now})
+        state["wall"] += 500.0
+        return result
+
+    class Clock:
+        def __init__(self):
+            self.t = 1000.0
+        def mono(self):
+            return self.t
+        def perf(self):
+            return self.t
+        def wall(self):
+            return state["wall"]
+        def sleep(self, _s):
+            self.t += 0.1
+            if state["grab"] + 1 >= len(values):
+                raise SystemExit(0)
+
+    argv = [str(ROOT / "python" / "run_vision.py"), "--backend", "stub", "--hz", "20", "--encode", "cpu",
+            "--allow-synthetic-detect"]
+    argv.append("--no-engage")
+    out = io.StringIO()
+    with isolated_home(prefix="gvd-simt-live-"):
+        with mock.patch.object(rv, "make_backend", make), mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(ModularPerception, "tick", tick), mock.patch.object(IoUTracker, "update", update), \
+             mock.patch.object(time, "time", lambda: state["wall"]), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                rv.main(clock=Clock())
+            except SystemExit as e:
+                if e.code not in (None, 0):
+                    raise AssertionError("supervisor exited: %r\n%s" % (e.code, out.getvalue()[-2500:]))
+    assert records, "supervisor produced no tracker updates:\n" + out.getvalue()[-2500:]
+    return records
+
+
+def _check_supervisor_sim_t() -> None:
+    import ast
+    import time as _time
+    from types import SimpleNamespace
+    from unittest import mock
+
+    sequence = (True, True, False, True, False)
+    records = _drive_supervisor(sequence)
+    assert [r["frame"] for r in records] == [0, 1, 2, 3, 4], records
+    for i, r in enumerate(records):
+        expected = 500.0 + 0.1 * i if sequence[i] else r["wall"]
+        assert math.isclose(r["last"], expected, abs_tol=1e-6), (
+            "run_vision.main tracker clock", i, r["last"], "expected", expected, "wall sentinel", r["wall"])
+        assert all(abs(tr["y"]) < 100.0 for tr in r["tracks"]), ("tracker jumped", i, r)
+    assert [tr["id"] for tr in records[-1]["tracks"]] == [1], records[-1]
+    assert math.isclose(records[1]["tracks"][0]["speed_mps"], -0.1, abs_tol=1e-6), records[1]
+
+    # Execute the actual engage-refit branch of run_vision.main, without engaging any actuator.
+    import python.run_vision as rv
+    from python.perception.detect import Detection
+    from python.perception.pipeline import ModularPerception
+
+    tree = ast.parse((ROOT / "python" / "run_vision.py").read_text(encoding="utf-8"))
+    branches = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.If) and ast.dump(n.test) == ast.dump(ast.parse("engaged and not prev_engaged", mode="eval").body)
+        and any(isinstance(x, ast.Call) and ast.unparse(x.func) == "perc.tick" for x in ast.walk(n))
+    ]
+    assert len(branches) == 1, len(branches)
+    code = compile(ast.fix_missing_locations(ast.Module(body=branches, type_ignores=[])), str(ROOT / "python" / "run_vision.py"), "exec")
+
+    class Det:
+        name = "stub_det"
+        def detect(self, _bgr: Any) -> list[Detection]:
+            return [Detection(cls="car", x=0.0, y=20.0, yaw=0.0, conf=0.9, xyxy=(0, 0, 10, 10))]
+
+    perc = ModularPerception(allow_synthetic=True, detector_id="synthetic")
+    perc.set_detector(Det())
+    env = dict(vars(rv))
+    env.update({
+        "engaged": True, "prev_engaged": False, "perc": perc, "main": np.zeros((32, 32, 3), np.uint8),
+        "rig_view": SimpleNamespace(bgr=None), "ego_v": 10.0, "steer": 0.0, "yaw_rate": 0.0,
+        "tick_dt": 0.1, "bundle": None, "lane_strip_for": lambda *_a: None,
+        "apply_to_perception": lambda _d, out: out, "ui": SimpleNamespace(debug=None),
+    })
+    for i, use_sim in enumerate(sequence):
+        wall = 1800000100.0 + 500.0 * i
+        sim = 500.0 + 0.1 * i if use_sim else None
+        env["tick_sim_t"] = sim
+        with mock.patch.object(_time, "time", lambda wall=wall: wall):
+            exec(code, env)
+        expected = sim if sim is not None else wall
+        assert perc.tracker._last_t == expected, (
+            "run_vision engage-refit tracker clock", i, perc.tracker._last_t, "expected", expected, "wall sentinel", wall)
+
+
 def test_live_path_end_to_end_sim_t_propagation() -> None:
     """Fail-first live-path test: stub/Tech producers -> CameraFrameBundle -> FrameSlot -> real consumers."""
     from python.perception.detect import Detection
@@ -369,9 +516,8 @@ def test_live_path_end_to_end_sim_t_propagation() -> None:
     finally:
         _time.time = orig_time
 
-    # 5. run_vision.py wires stage_sim_t before perc.tick
-    rv_src = (ROOT / "python" / "run_vision.py").read_text(encoding="utf-8")
-    assert "stage_sim_t(" in rv_src and "bundle_sim_t" in rv_src
+    # 5. Execute the real run_vision.py caller: both perc.tick sites must pass sim_t.
+    _check_supervisor_sim_t()
 
 
 def test_occ_runtime_step_with_sim_t_and_mutants() -> None:
@@ -637,7 +783,319 @@ def test_sim_t_edge_cases_and_survivor_coverage() -> None:
         assert exported_ts == [10.0, 10.1], f"M27: expected [10.0, 10.1], got {exported_ts}"
 
 
+
+def _r21_occ_net(n: int):
+    """Tests OccRuntime.step with sim_t across VO, OccMemory, OccTracker, and output msg['t'] (kills M12-M15)."""
+    from python.perception.occ_geometry import DEFAULT_GRID, rig_cams
+    from python.perception.occ_out import OccRuntime
+    from python.perception.occ_sparse import OccPrediction
+
+    G = DEFAULT_GRID
+    from python.sensors.cameras import load_camera_config
+    cams = rig_cams(load_camera_config())
+    rng = np.random.default_rng(11)
+    # Static posts visible to front camera + one cell behind ego that drops out of view on step 1
+    posts = np.stack([rng.uniform(-16, 16, 100), rng.uniform(4, 45, 100)], 1)
+    posts = posts[np.abs(posts[:, 0]) > 3.5]
+
+    def make_pred(step_i: int) -> OccPrediction:
+        shift = 1.2 * step_i  # 12.0 m/s over dt_sim = 0.1 s
+        pts = posts.copy()
+        pts[:, 1] -= shift
+        keys, cls, prob = [], [], []
+        for z in (0.4, 0.8, 1.2):
+            xyz = np.concatenate([pts, np.full((len(pts), 1), z)], 1)
+            ins = G.inside(xyz)
+            keys.append(G.keys_of(xyz[ins]))
+            cls.append(np.zeros(int(ins.sum()), np.uint8))
+            prob.append(np.full(int(ins.sum()), 0.9, np.float32))
+        # Add an unseen static cell on step 0 only (to test OccMemory retention & exp(-dt/tau) decay on step 1)
+        if step_i == 0:
+            mem_xyz = np.array([[0.0, 8.0, 1.2]], dtype=np.float64)
+            # Behind/outside or occluded: put at y=-12.0 where front cam cannot see it, or inside grid behind cameras
+            mem_xyz = np.array([[10.0, -6.0, 2.0]], dtype=np.float64)
+            if G.inside(mem_xyz)[0]:
+                keys.append(G.keys_of(mem_xyz))
+                cls.append(np.array([0], np.uint8))
+                prob.append(np.array([0.85], np.float32))
+        # Moving vehicle cluster (cls == 2 == VEHICLE) advancing by +0.8 m relative to ego per step
+        car_y = 20.0 - 0.8 * step_i
+        xs = np.linspace(2.5, 4.1, 4)
+        ys = np.linspace(car_y - 1.6, car_y + 1.6, 6)
+        zs = np.array([0.4, 0.8, 1.2])
+        gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+        car_xyz = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], 1)
+        ins = G.inside(car_xyz)
+        keys.append(G.keys_of(car_xyz[ins]))
+        cls.append(np.full(int(ins.sum()), 2, np.uint8))
+        prob.append(np.full(int(ins.sum()), 0.92, np.float32))
+
+        k = np.concatenate(keys)
+        c = np.concatenate(cls)
+        p = np.concatenate(prob)
+        k, idx = np.unique(k, return_index=True)
+        return OccPrediction(k, p[idx], c[idx], 0, int(k.size), (0, 0, int(k.size)))
+
+    class _StubNet:
+        def __init__(self, preds: list[OccPrediction]) -> None:
+            self.cams = cams
+            self.cam_ids = tuple(c.cam_id for c in cams)
+            self.grid = G
+            self._preds = list(preds)
+        def predict(self, _images: Any, *, max_points: int, max_coarse: int, cam_w: Any) -> OccPrediction:
+            return self._preds.pop(0)
+    return _StubNet([make_pred(i) for i in range(n)]), [object() for _ in cams]
+
+
+_R21_SEQUENCE = (True, True, False, True, False)
+
+
+def _r21_clock(i: int, use_sim: bool | None = None) -> tuple[float, float | None, float]:
+    sim = 10.0 + 0.1 * i
+    wall = 1800000000.0 + 500.0 * i
+    if use_sim is None:
+        use_sim = _R21_SEQUENCE[i]
+    return wall, (sim if use_sim else None), (sim if use_sim else wall)
+
+
+def test_iou_tracker_reanchors_on_clock_source_switch() -> None:
+    from python.perception.detect import Detection
+    from python.perception.track import IoUTracker
+
+    for mode in ("staged", "keyword"):
+        trk = IoUTracker()
+        trk.update([Detection(cls="car", x=0.0, y=20.0, yaw=0.0, conf=0.9, xyxy=(0, 0, 10, 10))],
+                   now=1800000000.0, sim_t=10.0)
+        for i, use_sim in enumerate(_R21_SEQUENCE):
+            if i == 0:
+                continue
+            wall, sim, expected = _r21_clock(i, use_sim)
+            tr = trk.tracks[0]
+            tr.vx, tr.speed_mps = 2.0, 4.0
+            x0, y0 = tr.x, tr.y
+            tr.misses = 0
+            if mode == "staged":
+                trk.stage_sim_t(sim)
+                trk.update([], now=wall)
+            else:
+                trk.update([], now=wall, sim_t=sim)
+            assert trk._last_t == expected, (mode, i, trk._last_t, expected)
+            assert math.isclose(tr.x - x0, 0.2, abs_tol=1e-6), (mode, i, "x moved", tr.x - x0)
+            assert math.isclose(tr.y - y0, 0.4, abs_tol=1e-6), (mode, i, "y moved", tr.y - y0)
+
+
+def test_iou_tracker_frame_without_sim_t_never_reuses_staged_value() -> None:
+    from python.perception.track import IoUTracker
+
+    for missing in (None, float("nan"), float("inf"), True):
+        trk = IoUTracker()
+        trk.stage_sim_t(10.0)
+        trk.update([], now=1800000000.0)
+        assert trk._last_t == 10.0
+        # Consumed one-shot value: the next unstaged update uses its own wall time.
+        trk.update([], now=1800000500.0)
+        assert trk._last_t == 1800000500.0, trk._last_t
+        # Explicitly staging a missing/invalid value replaces any earlier staged value.
+        trk.stage_sim_t(10.2)
+        trk.update([], now=1800001000.0)
+        assert trk._last_t == 10.2
+        trk.stage_sim_t(10.3)
+        trk.stage_sim_t(missing)  # type: ignore[arg-type]
+        trk.update([], now=1800001500.0)
+        assert trk._last_t == 1800001500.0, (missing, trk._last_t)
+
+
+def test_tech_yaw_rate_reanchors_on_clock_source_switch() -> None:
+    from unittest import mock
+    import time as _time
+    from python.sensors.tech import TechSession
+
+    sess = TechSession(config={})
+    vehicle = type("V", (), {"vid": "ego0", "model": "etk800"})()
+    sess.vehicle = vehicle
+    cur: dict[str, Any] = {}
+    sess._poll_sensors = lambda _v: {"state": cur["st"]}  # type: ignore[assignment]
+    sess._state = lambda _v, s: s["state"]  # type: ignore[assignment]
+    sess._fill_nav = lambda _d: None  # type: ignore[assignment]
+    sess._soft_esc_hold = lambda _v: False  # type: ignore[assignment]
+    sess._sensors_poll_ok = True
+    seq = (True, True, False, False, True, True, False)
+    with mock.patch.object(_time, "time", lambda: cur["wall"]):
+        for i, use_sim in enumerate(seq):
+            wall, sim, _expected = _r21_clock(i, use_sim)
+            ang = 0.05 * i
+            cur["wall"] = wall
+            cur["st"] = {"pos": [0.0, float(i), 0.0], "dir": [-math.sin(ang), math.cos(ang), 0.0],
+                         "up": [0.0, 0.0, 1.0], "vel": [0.0, 10.0, 0.0]}
+            if sim is not None:
+                cur["st"]["time"] = sim
+            data = sess.poll()
+            assert data.sim_t == sim, (i, data.sim_t, sim)
+            if i > 0 and (not seq[i - 1] and not use_sim):
+                # Constant wall source keeps the existing dt gate (500 s is outside it).
+                assert data.yaw_rate is None, (i, data.yaw_rate)
+            elif i > 0:
+                assert data.yaw_rate is not None and math.isclose(data.yaw_rate, 0.5, abs_tol=1e-3), (i, data.yaw_rate)
+
+
+def test_ego_motion_reanchors_on_clock_source_switch() -> None:
+    from python.perception.occ_ego import EgoMotion
+
+    net, _ = _r21_occ_net(5)
+    ego = EgoMotion(grid=net.grid)
+    for i, pred in enumerate(net._preds):
+        wall, sim, expected = _r21_clock(i)
+        est = ego.update(pred.keys, pred.cls, wall, sim_t=sim)
+        assert ego._prev is not None and ego._prev[2] == expected
+        if i == 0:
+            assert not est.ok
+        else:
+            assert est.ok, ("ego", i, est)
+            assert abs(est.speed_mps - 12.0) < 2.0, ("ego", i, est)
+
+
+def test_occ_tracker_reanchors_on_clock_source_switch() -> None:
+    from python.perception.occ_outputs import OccTracker
+
+    obj = {"x": 0.0, "y": 20.0, "length": 4.0, "width": 1.8, "height": 1.4, "yaw": 0.0}
+    # Probe the ego compensation at every position of the switch sequence.
+    for probe in range(1, len(_R21_SEQUENCE)):
+        trk = OccTracker(min_frames=2)
+        for i in range(probe):
+            wall, sim, _ = _r21_clock(i)
+            trk.update([dict(obj)], wall, ego_speed_mps=0.0, sim_t=sim)
+        wall, sim, expected = _r21_clock(probe)
+        trk.update([], wall, ego_speed_mps=2.0, ego_yaw_rate=0.0, sim_t=sim)
+        tr = trk.tracks[0]
+        assert math.isclose(20.0 - tr.hist[-1][2], 0.2, abs_tol=1e-5), ("compensation", probe, tr.hist)
+        assert math.isclose(expected - tr.hist[-1][0], 0.1, abs_tol=1e-5), ("history", probe, tr.hist, expected)
+
+    trk = OccTracker(min_frames=2)
+    for i in range(len(_R21_SEQUENCE)):
+        wall, sim, expected = _r21_clock(i)
+        out = trk.update([dict(obj, y=20.0 - 0.5 * i)], wall, ego_speed_mps=0.0, sim_t=sim)
+        assert len(trk.tracks) == 1, (i, trk.tracks)
+        ts = [h[0] for h in trk.tracks[0].hist]
+        assert ts[-1] == expected, (i, ts, expected)
+        for a, b in zip(ts, ts[1:]):
+            assert math.isclose(b - a, 0.1, abs_tol=1e-5), ("history", i, ts)
+        if i > 0:
+            assert math.isclose(out[0]["vy"], -5.0, abs_tol=0.01), (i, out)
+
+
+def test_occ_runtime_reanchors_on_clock_source_switch() -> None:
+    from python.perception.occ_ego import runtime_frame, EgoMotion
+    from python.perception.occ_out import OccRuntime
+    from python.perception.occ_outputs import OccTracker
+
+    seq = (True, True, False, True, False, False)
+    net, imgs = _r21_occ_net(len(seq))
+    rt = OccRuntime(net, memory=True)
+    mem_dts: list[float | None] = []
+    assert rt.memory is not None
+    orig_step = rt.memory.step
+
+    def record(*args: Any, **kw: Any) -> Any:
+        mem_dts.append(kw["dt"])
+        return orig_step(*args, **kw)
+
+    rt.memory.step = record  # type: ignore[method-assign]
+    built_ts: list[float] = []
+    orig_build = rt._build
+
+    def record_build(pred: Any, out: Any, *args: Any, **kw: Any) -> Any:
+        built_ts.append(out["t"])
+        return orig_build(pred, out, *args, **kw)
+
+    rt._build = record_build  # type: ignore[method-assign]
+    for i, use_sim in enumerate(seq):
+        wall, sim, expected = _r21_clock(i, use_sim)
+        msg = rt.step(imgs, wall, sim_t=sim)
+        assert math.isclose(msg["t"], expected, abs_tol=1e-5), (i, msg["t"], expected)
+        assert math.isclose(built_ts[-1], expected, abs_tol=1e-5), (i, built_ts[-1], expected)
+        if i == 0:
+            assert msg["ego"]["dt_s"] is None and mem_dts[-1] is None
+            continue
+        want = 500.0 if (not seq[i - 1] and not use_sim) else 0.1
+        assert msg["ego"]["dt_s"] is not None and math.isclose(msg["ego"]["dt_s"], want, abs_tol=1e-5), (i, msg["ego"])
+        assert mem_dts[-1] is not None and math.isclose(float(mem_dts[-1]), want, abs_tol=1e-5), (i, mem_dts)
+        if want == 0.1:
+            assert msg["ego"]["ok"] is True and abs(msg["ego"]["speed_mps"] - 12.0) < 2.0, (i, msg["ego"])
+        assert rt.tracker.tracks, i
+        for tr in rt.tracker.tracks:
+            ts = [h[0] for h in tr.hist]
+            assert ts[-1] == expected or tr.misses, (i, ts, expected)
+            for a, b in zip(ts, ts[1:]):
+                assert 0.0 < b - a <= 501.0, (i, ts)  # a missed track can span more than one frame
+
+    # runtime_frame is the other downstream entry point.
+    net2, _ = _r21_occ_net(5)
+    ego2 = EgoMotion(grid=net2.grid)
+    tr2 = OccTracker(min_frames=2)
+    for i, pred in enumerate(net2._preds):
+        wall, sim, expected = _r21_clock(i)
+        out = runtime_frame(pred, tr2, ego2, wall, sim_t=sim)
+        if i > 0:
+            assert out["ego"]["motion_ok"] is True, (i, out["ego"])
+            assert abs(out["ego"]["speed_mps"] - 12.0) < 2.0, (i, out["ego"])
+        assert any(tr.misses == 0 and tr.hist[-1][0] == expected for tr in tr2.tracks), (i, tr2.tracks)
+        for tr in tr2.tracks:
+            ts = [h[0] for h in tr.hist]
+            for a, b in zip(ts, ts[1:]):
+                k = (b - a) / 0.1
+                assert k > 0.99 and k < 4.01 and abs(k - round(k)) < 0.01, (i, ts)
+
+
+def test_constant_clock_sources_keep_measured_dt() -> None:
+    from python.perception.occ_ego import EgoMotion
+    from python.perception.occ_outputs import OccTracker
+    from python.perception.occ_out import OccRuntime
+    from python.perception.track import IoUTracker, Track
+
+    for use_sim in (False, True):
+        base = 1800000000.0
+        iou = IoUTracker()
+        iou.update([], now=base, sim_t=10.0 if use_sim else None)
+        iou.tracks.append(Track(id=1, cls="car", x=0.0, y=20.0, yaw=0.0, speed_mps=4.0, vx=2.0))
+        iou.update([], now=base + 0.25, sim_t=10.25 if use_sim else None)
+        assert math.isclose(iou.tracks[0].x, 0.5, abs_tol=1e-5), (use_sim, iou.tracks[0])
+        assert math.isclose(iou.tracks[0].y, 21.0, abs_tol=1e-5), (use_sim, iou.tracks[0])
+
+        net, imgs = _r21_occ_net(4)
+        rt = OccRuntime(_copy_net(net), memory=False)
+        ego = EgoMotion(grid=net.grid)
+        occ = OccTracker()
+        for i in range(2):
+            pred = net._preds[i]
+            wall = base + 0.25 * i
+            sim = 10.0 + 0.25 * i if use_sim else None
+            est = ego.update(pred.keys, pred.cls, wall, sim_t=sim)
+            occ.update([{"x": 0.0, "y": 20.0 - 0.5 * i, "length": 4.0, "width": 1.8, "height": 1.4, "yaw": 0.0}],
+                       wall, ego_speed_mps=2.0, sim_t=sim)
+            msg = rt.step(imgs, wall, sim_t=sim)
+            if i == 1:
+                assert est.ok and abs(est.speed_mps - 12.0 / 2.5) < 1.0, (use_sim, est)
+                assert math.isclose(msg["ego"]["dt_s"], 0.25, abs_tol=1e-5), (use_sim, msg["ego"])
+                assert math.isclose(occ.tracks[0].hist[-1][0] - occ.tracks[0].hist[0][0], 0.25, abs_tol=1e-5)
+
+
+def _copy_net(net: Any) -> Any:
+    import copy
+
+    c = copy.copy(net)
+    c._preds = list(net._preds)
+    return c
+
+
+
 ALL_TESTS = [
+    test_iou_tracker_reanchors_on_clock_source_switch,
+    test_iou_tracker_frame_without_sim_t_never_reuses_staged_value,
+    test_tech_yaw_rate_reanchors_on_clock_source_switch,
+    test_ego_motion_reanchors_on_clock_source_switch,
+    test_occ_tracker_reanchors_on_clock_source_switch,
+    test_occ_runtime_reanchors_on_clock_source_switch,
+    test_constant_clock_sources_keep_measured_dt,
     test_live_path_end_to_end_sim_t_propagation,
     test_occ_runtime_step_with_sim_t_and_mutants,
     test_sim_t_edge_cases_and_survivor_coverage,

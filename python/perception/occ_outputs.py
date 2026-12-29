@@ -195,6 +195,7 @@ class OccTracker:
         self.tracks: list[_Track] = []
         self._next = 1
         self._t: float | None = None
+        self._clock_src: str | None = None
 
     def _compensate(self, dt: float, speed: float, yaw_rate: float) -> None:
         """Re-express stored positions in the new ego frame after the ego moved."""
@@ -212,10 +213,17 @@ class OccTracker:
     def update(self, objs: Sequence[Mapping[str, Any]], t: float, *, ego_speed_mps: float = 0.0, ego_yaw_rate: float = 0.0, sim_t: float | None = None) -> list[dict[str, Any]]:
         from python.sensors.frame_slot import resolve_temporal_t
 
-        clock_t, _ = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
+        clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
         if self._t is not None:
-            self._compensate(max(0.0, clock_t - self._t), float(ego_speed_mps), float(ego_yaw_rate))
+            switched = self._clock_src is not None and self._clock_src != clock_src
+            dt = 0.1 if switched else max(0.0, clock_t - self._t)
+            self._compensate(dt, float(ego_speed_mps), float(ego_yaw_rate))
+            if switched:
+                # Move velocity-estimation history onto the new clock, preserving relative ages.
+                for tr in self.tracks:
+                    tr.hist = [(clock_t - 0.1 + (ht - self._t), hx, hy) for ht, hx, hy in tr.hist]
         self._t = clock_t
+        self._clock_src = clock_src
         free = list(range(len(objs)))
         pairs = []
         for ti, tr in enumerate(self.tracks):

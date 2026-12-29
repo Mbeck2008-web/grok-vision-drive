@@ -38,6 +38,7 @@ class IoUTracker:
         self.tracks: list[Track] = []
         self._last_t: float | None = None
         self._staged_sim_t: float | None = None
+        self._last_clock_src: str | None = None
 
     def stage_sim_t(self, sim_t: float | None) -> None:
         """Stage sim_t for the next update() call (consumed once; falls back to wall time if unset)."""
@@ -47,9 +48,11 @@ class IoUTracker:
         staged = self._staged_sim_t
         self._staged_sim_t = None
         eff_sim_t = sim_t if sim_t is not None else staged
-        clock_t, _ = resolve_temporal_t({"sim_t": eff_sim_t}, wall_t=float(now))
-        dt = 0.1 if self._last_t is None else max(1e-3, clock_t - self._last_t)
+        clock_t, clock_src = resolve_temporal_t({"sim_t": eff_sim_t}, wall_t=float(now))
+        switched = self._last_clock_src is not None and self._last_clock_src != clock_src
+        dt = 0.1 if self._last_t is None or switched else max(1e-3, clock_t - self._last_t)
         self._last_t = clock_t
+        self._last_clock_src = clock_src
         # predict
         for tr in self.tracks:
             # constant-velocity predict (#151)

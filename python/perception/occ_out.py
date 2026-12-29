@@ -610,6 +610,8 @@ class OccRuntime:
         self.vram_est_mb_cpu = vram_est_mb_cpu
         self.seq = 0
         self._prev_t: float | None = None
+        self._prev_clock_src: str | None = None
+        self._next_clock_src: str | None = None
         self._frustum: dict[tuple, int] = {}
         self._frustum_fixed = frustum_cells  # precomputed (e.g. by bench_occ_sparse) for huge grids
         self.memory = OccMemory(net.grid) if memory else None
@@ -651,9 +653,13 @@ class OccRuntime:
         # VO on observed cells only, so unobserved decode_unseen clutter cannot vote.
         from python.sensors.frame_slot import resolve_temporal_t
 
-        clock_t, _ = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
-        est = self.ego.update(raw.keys, raw.cls, clock_t, vehicle, obs=obs, cams=live, occl=occl)
-        dt = None if self._prev_t is None else clock_t - self._prev_t
+        clock_t, clock_src = resolve_temporal_t({"sim_t": sim_t}, wall_t=float(t))
+        # Carry the source downstream while keeping the existing positional calls for wall-clock frames.
+        clock_kw: dict[str, Any] = {"sim_t": clock_t} if clock_src == "sim_t" else {}
+        est = self.ego.update(raw.keys, raw.cls, clock_t, vehicle, obs=obs, cams=live, occl=occl, **clock_kw)
+        switched = self._prev_t is not None and self._prev_clock_src != clock_src
+        dt = None if self._prev_t is None else (0.1 if switched else clock_t - self._prev_t)
+        self._next_clock_src = clock_src
         if self.memory is not None:
             keys, cls, prob, obs = self.memory.step(raw.keys, raw.cls, raw.prob, obs, ok=bool(est.ok),
                                                     fwd=est.speed_mps * (dt or 0.0), dyaw=est.yaw_rate * (dt or 0.0),
@@ -661,7 +667,7 @@ class OccRuntime:
         else:
             keys, cls, prob = np.asarray(raw.keys), np.asarray(raw.cls), np.asarray(raw.prob)
         pred = OccPrediction(keys, prob, cls, raw.n_coarse, raw.n_fine, raw.stage_queries)
-        out = occ_outputs(pred, self.tracker, clock_t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=g)
+        out = occ_outputs(pred, self.tracker, clock_t, ego_speed_mps=est.speed_mps, ego_yaw_rate=est.yaw_rate, grid=g, **clock_kw)
         out["ego"].update({"source": est.source, "motion_ok": bool(est.ok), "yaw_rate": float(est.yaw_rate)})
         self._obs_ctx = (obs, live, occl)
         self.last_cells = (np.asarray(keys, np.int64), np.asarray(cls), np.asarray(prob), np.asarray(obs, bool))  # pre-cap, for eval
@@ -713,7 +719,10 @@ class OccRuntime:
                 boxes2d[cam.cam_id] = bl
         active = tuple(bool(x > 0) for x in w)
         dt = None if self._prev_t is None else _r(float(t) - self._prev_t, 6)
+        if self._prev_t is not None and self._prev_clock_src != self._next_clock_src:
+            dt = 0.1
         self._prev_t = float(t)
+        self._prev_clock_src = self._next_clock_src
         msg = {
             "v": OCC_OUT_VERSION, "type": "occ_out", "seq": self.seq, "t": _r(t, 6),
             "grid": {"voxel_m": float(g.voxel_m), "origin": [float(g.x_min), float(g.y_min), float(g.z_min)],

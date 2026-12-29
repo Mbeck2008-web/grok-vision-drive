@@ -249,7 +249,8 @@ def process_rss_mb() -> float:
     Windows uses ``GetProcessMemoryInfo``. psutil, then ``resource``, are fallbacks.
     """
     try:
-        text = open("/proc/self/statm", encoding="ascii").read()
+        with open("/proc/self/statm", encoding="ascii") as f:
+            text = f.read()
         page = int(os.sysconf("SC_PAGE_SIZE"))
         mb = rss_mb_from_statm(text, page)
         if mb > 0.0:

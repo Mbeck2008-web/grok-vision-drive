@@ -1330,6 +1330,7 @@ class TechSession:
         self._logged = False
         self._last_dir: tuple[float, float, float] | None = None
         self._last_t: float | None = None
+        self._last_clock_src: str | None = None
         self._gps: Any = None
         self._lidar: Any = None
         self._radar: Any = None
@@ -1905,9 +1906,10 @@ class TechSession:
             data.vel = _vec3(st.get("vel") or st.get("velocity"))
         from python.sensors.frame_slot import resolve_temporal_t
 
-        now, _ = resolve_temporal_t(data, wall_t=time.time())
+        now, clock_src = resolve_temporal_t(data, wall_t=time.time())
         if data.dir is not None and self._last_dir is not None and self._last_t is not None:
-            dt = now - self._last_t
+            switched = self._last_clock_src is not None and self._last_clock_src != clock_src
+            dt = 0.1 if switched else now - self._last_t
             if 0.001 < dt < 1.0:
                 ax, ay, az = self._last_dir
                 bx, by, bz = _norm(*data.dir)
@@ -1918,6 +1920,7 @@ class TechSession:
         if data.dir is not None:
             self._last_dir = _norm(*data.dir)
             self._last_t = now
+            self._last_clock_src = clock_src
         if data.speed_mps is None and data.vel is not None:
             vx, vy, vz = data.vel
             data.speed_mps = math.sqrt(vx * vx + vy * vy + vz * vz)

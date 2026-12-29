@@ -1328,6 +1328,86 @@ def _h7_ast_findings(data: bytes, guarded: bool, depth: int = 0) -> list[tuple[s
                     add("untracked " + kind + " module", n, ast.unparse(n))
                     break
 
+    # Runtime evaluation triggers. Match imports so unrelated methods such as camera.get_annotations() stay allowed.
+    if guarded:
+        trigger_names = {
+            "typing.get_type_hints", "typing_extensions.get_type_hints", "inspect.get_annotations",
+            "typing.ForwardRef", "typing_extensions.ForwardRef", "typing._eval_type", "typing_extensions._eval_type",
+        }
+        annotation_dunders = {"__annotations__", "__annotate__"}
+
+        def is_annotation_trigger(values):
+            for value in values:
+                value = value[len("@dict:"):] if value.startswith("@dict:") else value
+                parts = value.split(".")
+                for i, part in enumerate(parts):
+                    if part == "annotationlib" and (i == 0 or i == len(parts) - 1):
+                        return True
+                    if i + 1 < len(parts) and part + "." + parts[i + 1] in trigger_names:
+                        return True
+            return False
+
+        star_triggers = set()
+        for n in nodes:
+            if isinstance(n, ast.ImportFrom) and not n.level and any(a.name == "*" for a in n.names):
+                star_triggers.update(t.split(".", 1)[1] for t in trigger_names
+                                     if t.split(".", 1)[0] == n.module and not t.endswith("._eval_type"))
+
+        for n in nodes:
+            trigger = False
+            if isinstance(n, ast.Import):
+                trigger = any(a.name == "annotationlib" or a.name.startswith("annotationlib.") for a in n.names)
+            elif isinstance(n, ast.ImportFrom):
+                trigger = not n.level and (
+                    n.module == "annotationlib" or (n.module or "").startswith("annotationlib.")
+                    or any((n.module or "") + "." + a.name in trigger_names or a.name == "annotationlib" for a in n.names)
+                )
+            elif isinstance(n, ast.Attribute):
+                if n.attr in annotation_dunders:
+                    trigger = True
+                elif n.attr in ("_evaluate", "evaluate"):
+                    receiver = n.value.func if isinstance(n.value, ast.Call) else n.value
+                    trigger = any(v.endswith(("typing.ForwardRef", "typing_extensions.ForwardRef"))
+                                  for v in symbols(receiver))
+                if not trigger:
+                    trigger = is_annotation_trigger(symbols(n))
+            elif isinstance(n, ast.Name):
+                trigger = (n.id in annotation_dunders
+                           or (isinstance(n.ctx, ast.Load) and (
+                               n.id in star_triggers or is_annotation_trigger(symbols(n)))))
+            elif isinstance(n, ast.Subscript):
+                key = fold(n.slice)
+                trigger = (isinstance(key, str) and key in annotation_dunders) or is_annotation_trigger(symbols(n))
+            elif isinstance(n, ast.Call):
+                trigger = is_annotation_trigger(symbols(n))
+                fs = canonical(n.func)
+                reflected = []
+                if fs & {"getattr", "hasattr"}:
+                    reflected = n.args[1:2]
+                elif fs & {"object.__getattribute__"}:
+                    reflected = n.args[1:2]
+                elif fs & {"operator.attrgetter", "attrgetter"}:
+                    reflected = n.args
+                elif any(f.endswith((".__getattribute__", ".__getattr__")) for f in fs):
+                    reflected = n.args[:1]
+                for a in reflected:
+                    v = fold(a)
+                    if isinstance(v, str) and v in annotation_dunders:
+                        trigger = True
+                if fs & {"getattr"} and n.args:
+                    receiver = n.args[0]
+                    a = arg(n, 1, "name")
+                    v = fold(a) if isinstance(a, ast.AST) else U
+                    if not isinstance(v, str) and any(
+                        part in ("typing", "typing_extensions", "inspect", "annotationlib")
+                        for value in symbols(receiver) for part in value.split(".")
+                    ):
+                        trigger = True
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                trigger = id(n) not in docs and n.value in annotation_dunders
+            if trigger:
+                add("annotation evaluation trigger", n, ast.unparse(n))
+
     # String annotations can be evaluated later by typing.get_type_hints or inspect.get_annotations.
     # Guarded files allow only plain dotted identifiers; other files retain the top-level string check.
     for n in nodes:
@@ -4734,6 +4814,70 @@ def h25_evaluation_scope_shadowing_and_helpers():
         ('R4.4 N04 annotation-only function bind', {'python/run_vision.py': 'def f():\n    eval: int\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nf()\n'}, 'blocked'),
         ('R4.4 N05 deleted function binding', {'python/run_vision.py': 'def f():\n    eval = len\n    del eval\n    eval("__import__(\'gvd.\'+\'rv_\'+\'diffuse.hook\')")\nf()\n'}, 'blocked'),
     ]
+    # R4.6: annotations are inert in this guard unless an evaluation trigger is present.
+    trigger_payload = 'eval("__import__(\'gvd.\' + \'rv_\' + \'diffuse.hook\')")'
+    trigger_shapes = {
+        "variable_annotation": "T = {P}\ndef f(x: list[T]):\n    pass\n",
+        "variable_annotation_standalone": "import typing\nT = {P}\ndef f(x: list[T]):\n    pass\n",
+        "call_annotation": "T = {P}\ndef f(x: list[str(T)]):\n    pass\n",
+        "imported string": "from python.other import T\ndef f(x: list[T]):\n    pass\n",
+        "module attribute": "from python import other\ndef f(x: list[other.T]):\n    pass\n",
+        "TypeVar bound": "from typing import TypeVar\nT = TypeVar('T', bound={P})\ndef f(x: T):\n    pass\n",
+        "type alias": "T = {P}\ntype X = T\ndef f(x: X):\n    pass\n",
+        "globals rebind": "class C: pass\nglobals()['C'] = {P}\ndef f(x: list[C]): pass\n",
+        "builtins rebind": "import builtins\nbuiltins.int = {P}\ndef f(x: list[int]): pass\n",
+        "typing rebind": "import typing\ntyping.Any = {P}\ndef f(x: list[typing.Any]): pass\n",
+        "setattr rebind": "import sys\nclass C: pass\nsetattr(sys.modules[__name__], 'C', {P})\ndef f(x: list[C]): pass\n",
+    }
+    for label, shape in trigger_shapes.items():
+        if label == "type alias" and sys.version_info < (3, 12):
+            skip_check("H25 R4.6 shape type alias", "type statements require Python 3.12 or later")
+            continue
+        body = shape.replace("{P}", repr(trigger_payload))
+        for suffix, extra, expect in (
+            ("with trigger", "import typing\ntyping.get_type_hints(f)\n", "blocked"),
+            ("without trigger", "", "allowed"),
+        ):
+            writes = {"python/run_vision.py": body + extra}
+            if label in ("imported string", "module attribute"):
+                writes["python/other.py"] = "T = " + repr(trigger_payload) + "\n"
+            cases.append(("R4.6 shape " + label + " " + suffix, writes, expect))
+
+    trigger_forms = {
+        "typing get_type_hints": "import typing\ntyping.get_type_hints(f)\n",
+        "typing_extensions get_type_hints": "import typing_extensions\ntyping_extensions.get_type_hints(f)\n",
+        "inspect get_annotations": "import inspect\ninspect.get_annotations(f)\n",
+        "module alias": "import typing as ty\nty.get_type_hints(f)\n",
+        "from import alias": "from inspect import get_annotations as ga\nga(f)\n",
+        "typing_extensions from import": "from typing_extensions import get_type_hints\nget_type_hints(f)\n",
+        "assigned alias": "import typing\nhints = typing.get_type_hints\nhints(f)\n",
+        "attribute chain": "import dataclasses\ndataclasses.inspect.get_annotations(f)\n",
+        "annotationlib import": "import annotationlib\nannotationlib.get_annotations(f)\n",
+        "annotationlib from import": "from annotationlib import Format\n",
+        "ForwardRef construction": "from typing import ForwardRef\nForwardRef('int')\n",
+        "ForwardRef evaluate": "import typing\nr = typing.ForwardRef('int')\nr._evaluate({}, {}, recursive_guard=set())\n",
+        "ForwardRef class evaluate": "import typing_extensions\ntyping_extensions.ForwardRef._evaluate(f, {}, {})\n",
+        "annotations attribute": "f.__annotations__\n",
+        "annotate attribute": "f.__annotate__\n",
+        "getattr annotations": "getattr(f, '__annotations__')\n",
+        "getattr annotate": "getattr(f, '__anno' + 'tate__', None)\n",
+        "getattr typing trigger": "import typing\ngetattr(typing, 'get_type_hints')(f)\n",
+        "dynamic getattr typing": "import typing\ngetattr(typing, name)(f)\n",
+    }
+    for label, form in trigger_forms.items():
+        cases.append(("R4.6 trigger " + label, {"python/run_vision.py": "def f(x: int):\n    pass\n" + form}, "blocked"))
+    cases.extend([
+        ("R4.6 helper trigger", {
+            "python/run_vision.py": "import python.other\n",
+            "python/other.py": "import typing\ndef f(): pass\ntyping.get_type_hints(f)\n",
+        }, "blocked"),
+        ("R4.6 camera get_annotations control", {
+            "python/run_vision.py": "import bng\nbng.camera.get_annotations()\n",
+        }, "allowed"),
+        ("R4.6 unbound camera get_annotations control", {
+            "python/run_vision.py": "import inspect\nimport typing\ndef capture(camera):\n    return camera.get_annotations(), typing.Optional[int], getattr(camera, 'name', None)\n",
+        }, "allowed"),
+    ])
     g = globals()
     with tempfile.TemporaryDirectory() as tmp:
         r = Path(tmp)

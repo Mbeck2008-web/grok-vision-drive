@@ -116,3 +116,6 @@ jobs:
 
       - name: Reality View contract tests
         run: python scripts/test_rv_contract.py
+
+      - name: Unattended training autosave tests (real Windows msvcrt locking)
+        run: python scripts/test_unattended_train_autosave.py

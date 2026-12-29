@@ -1,0 +1,8 @@
+# OPTIONAL extra for gvd/rv_diffuse (Reality View smoother: pretrained few-step diffusion + LoRA).
+# Not part of the base install; the offline suite skips the pretrained checks without it.
+# torch comes from the perception stack (scripts/run_offline_suite.py TORCH_PINS: torch 2.14.1).
+# Weights are NOT pip packages: fetch them with scripts/rv_diffuse_fetch.py (pinned commit + sha256).
+diffusers==0.43.0
+transformers==5.27.1
+safetensors==0.8.0
+# peft: only for the sd15-inpaint-lcm fallback (LCM-LoRA adapter load); not pinned here.

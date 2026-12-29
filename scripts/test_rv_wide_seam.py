@@ -2,6 +2,8 @@
 """Opt-in Reality View seam, remembered near-ground, and sky-boundary checks."""
 from __future__ import annotations
 
+import json
+import os
 import sys
 import tempfile
 from contextlib import ExitStack
@@ -328,6 +330,382 @@ def test_extended_warmup_stores_older_ground_only():
         rendered = P.memory_render_points(enh, clip, 15)
         assert len(rendered[0]) == 1 and rendered[0][0, 2] < 0.6
         assert abs(rendered[3][0] - 12.0) < 1e-5
+
+
+
+
+def _seam_image(h=200, w=240, split=120, left=80, right=140):
+    img = np.zeros((h, w, 3), np.uint8)
+    img[:, :split] = left
+    img[:, split:] = right
+    obs = np.ones((h, w), bool)
+    src = np.full((h, w), 4, np.int8)
+    src[:, :split] = 2
+    return img, obs, src
+
+
+def test_level_strength_radius_row_gate_and_cross_blur():
+    img, obs, src = _seam_image()
+    out = P.level_wide_seam(img, src, obs, wide_index=2)
+    # Halfway tone levelling: each side moves halfway toward the other, not all the way.
+    # Near the boundary, falloff is close to 1, so a 60-level step becomes about 30 before the cross blur.
+    step_before = abs(int(img[160, 116, 0]) - int(img[160, 124, 0]))
+    step_after = abs(int(out[160, 116, 0]) - int(out[160, 124, 0]))
+    assert step_after < step_before * 0.75, (step_before, step_after)
+    assert step_after > step_before * 0.15, (step_before, step_after)
+    # Radius 18 reaches about 10 px from the seam; radius 6 would not.
+    assert not np.array_equal(out[160, 108], img[160, 108]), (out[160, 108], img[160, 108])
+    # Halfway strength moves this pixel to about 91; full strength moves it to about 102.
+    assert int(out[160, 108, 0]) <= 96, int(out[160, 108, 0])
+    # Upper rows are outside the near-field gate.
+    assert np.array_equal(out[:80], img[:80])
+    # Cross-seam blur changes the boundary pixel relative to tone levelling alone.
+    # A pure tone shift keeps the two sides' textures; the cross blur mixes them.
+    assert int(out[160, 119, 0]) != int(img[160, 119, 0])
+    assert abs(int(out[160, 119, 0]) - int(out[160, 120, 0])) < abs(int(img[160, 119, 0]) - int(img[160, 120, 0]))
+    # Cross-seam blur is visible where the row gate is still rising (row 108), not on the flat lower rows.
+    assert int(out[108, 119, 0]) >= 98, int(out[108, 119, 0])
+
+
+def test_level_uses_wide_camera_index_not_another_camera():
+    img, obs, src = _seam_image()
+    right = P.level_wide_seam(img, src, obs, wide_index=2)
+    wrong = P.level_wide_seam(img, src, obs, wide_index=3)
+    assert not np.array_equal(right, img)
+    assert np.array_equal(wrong, img)
+
+
+def test_gap_fill_support_and_upper_half():
+    h, w = 200, 160
+    img = np.zeros((h, w, 3), np.uint8)
+    mem = np.zeros((h, w), bool)
+    mem[120:180, 40:100] = True
+    # Strongly supported small gap: a hole inside remembered ground.
+    gap = np.zeros((h, w), bool)
+    gap[148:151, 68:71] = True
+    mem[gap] = False
+    img[mem] = 150
+    taken = mem.copy()
+    out, filled = P.fill_near_memory_gaps(img, taken, mem)
+    assert filled[gap].all(), int(filled[gap].sum())
+    assert out[gap].min() > 100
+
+    # Sparse remembered dots: closing connects them, but support stays below 0.35.
+    sparse = np.zeros((h, w), bool)
+    for y in range(130, 180, 6):
+        for x in range(30, 130, 6):
+            sparse[y, x] = True
+    sparse_img = np.zeros((h, w, 3), np.uint8)
+    sparse_img[sparse] = 150
+    _, sparse_filled = P.fill_near_memory_gaps(sparse_img, sparse, sparse)
+    assert not sparse_filled.any(), int(sparse_filled.sum())
+
+    # Upper-half gaps are not filled.
+    img2 = np.zeros((h, w, 3), np.uint8)
+    mem2 = np.zeros((h, w), bool)
+    mem2[20:70, 40:100] = True
+    img2[mem2] = 150
+    gap2 = np.zeros((h, w), bool)
+    gap2[40:43, 68:71] = True
+    out2, filled2 = P.fill_near_memory_gaps(img2, mem2, mem2)
+    assert not filled2[gap2].any()
+    assert np.array_equal(out2[gap2], img2[gap2])
+
+
+def test_memory_smoothing_mix_weights():
+    h, w = 160, 160
+    yy, xx = np.mgrid[0:h, 0:w]
+    img = np.full((h, w, 3), 120, np.uint8)
+    img[(yy + xx) % 2 == 0] = 180
+    mem = np.zeros((h, w), bool)
+    mem[100:140, 40:120] = True
+    out = P.smooth_memory_ground(img, mem, np.ones((h, w), bool))
+    med = cv2.medianBlur(img, 5)
+    avg, _ = P._masked_blur(med, np.ones((h, w), bool), 1.6)
+    expect = P._rgb8(0.35 * med.astype(np.float32) + 0.65 * avg)
+    swapped = P._rgb8(0.65 * med.astype(np.float32) + 0.35 * avg)
+    assert np.array_equal(out[mem], expect[mem])
+    assert not np.array_equal(expect[mem], swapped[mem])
+
+
+def test_stairs_protect_yellow_and_elevated():
+    h, w = 200, 240
+    img = np.full((h, w, 3), 90, np.uint8)
+    obs = np.zeros((h, w), bool)
+    mem = np.zeros((h, w), bool)
+    obs[120:180, 20:110] = True
+    mem[120:180, 110:200] = True
+    img[obs] = 70
+    img[mem] = 160
+    height = np.zeros((h, w), np.float32)
+    yellow = np.zeros((h, w), bool)
+    yellow[140:150, 104:116] = True
+    img[yellow] = (200, 180, 40)
+    elevated = np.zeros((h, w), bool)
+    elevated[150:170, 100:110] = True
+    height[elevated] = 2.0
+    out = P.smooth_near_ground_stairs(img, obs, height, memory=mem)
+    assert np.array_equal(out[yellow], img[yellow])
+    assert np.array_equal(out[elevated], img[elevated])
+    band = np.zeros((h, w), bool)
+    band[130:175, 100:120] = True
+    band &= ~yellow
+    assert not np.array_equal(out[band], img[band])
+
+
+def test_sky_feather_hud_bands_width_and_valid():
+    h, w = 220, 260
+    yy, _xx = np.mgrid[0:h, 0:w]
+    img = np.zeros((h, w, 3), np.uint8)
+    sky = np.zeros((h, w), bool)
+    sky[:70] = True
+    img[sky] = (190, 215, 240)
+    img[~sky] = (40, 70, 40)
+    out = P.feather_sky_boundary(img, sky)
+    assert np.array_equal(out[:45], img[:45])
+    assert np.array_equal(out[h - 50:], img[h - 50:])
+    # Boundary itself changes.
+    assert not np.array_equal(out[68:72, 20:240], img[68:72, 20:240])
+
+    # HUD bands: a sky boundary inside the top 45 rows or the bottom 50 rows is left alone.
+    for boundary, band in ((20, slice(0, 45)), (190, slice(h - 50, h))):
+        band_img = np.zeros((h, w, 3), np.uint8)
+        band_sky = np.zeros((h, w), bool)
+        band_sky[:boundary] = True
+        band_img[band_sky] = (190, 215, 240)
+        band_img[~band_sky] = (40, 70, 40)
+        band_out = P.feather_sky_boundary(band_img, band_sky)
+        assert np.array_equal(band_out[band], band_img[band]), boundary
+        assert np.array_equal(band_out, band_img), boundary
+
+    # Textured boundary: the feather stays within about 2 px. A wider band changes row 71.
+    tex = img.copy()
+    tex[yy % 2 == 0] = np.clip(tex[yy % 2 == 0].astype(np.int16) + 18, 0, 255).astype(np.uint8)
+    tex_out = P.feather_sky_boundary(tex, sky)
+    assert not np.array_equal(tex_out[68:71], tex[68:71])
+    assert np.array_equal(tex_out[71], tex[71])
+    assert np.array_equal(tex_out[64:67], tex[64:67])
+
+    # Unfilled black geometry must not donate when valid excludes it.
+    img2 = img.copy()
+    valid = np.ones((h, w), bool)
+    img2[70:74, 30:80] = 0
+    valid[70:74, 30:80] = False
+    kept = P.feather_sky_boundary(img2, sky, valid=valid)
+    ignored = P.feather_sky_boundary(img2, sky, valid=None)
+    assert not np.array_equal(kept[68:72, 30:80], ignored[68:72, 30:80])
+
+
+def _long_clip(root: Path, rows: int = 40) -> Path:
+    clip = TP.build_clip(root)
+    state = [json.loads(line) for line in (clip / "state.jsonl").read_text().splitlines()]
+    base = state[-1]
+    extra = []
+    for i in range(len(state), rows):
+        row = json.loads(json.dumps(base))
+        row["i"] = i
+        row["t"] = 100.0 + 0.5 * i
+        row["ego"]["pos"] = [0.0, float(i), 0.0]
+        cams = {}
+        for key, ent in base["cams"].items():
+            src = clip / (ent["file"] if isinstance(ent, dict) else ent)
+            rel = f"raw/{key}/000/{i:06d}.png"
+            dst = clip / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+            cams[key] = {"file": rel}
+        row["cams"] = cams
+        extra.append(row)
+    (clip / "state.jsonl").write_text("\n".join(json.dumps(r) for r in state + extra) + "\n")
+    return clip
+
+
+def test_cli_smooth_seams_wiring_and_warmup():
+    import json
+    with tempfile.TemporaryDirectory(prefix="rv_seam_cli_") as td:
+        clip = _long_clip(Path(td), 40)
+        calls = []
+        real_warm = P.warm_memory
+        real_make = P.make_enhance
+        made = []
+
+        def spy_warm(clip_, enh_, first, count, *a, **k):
+            calls.append({"first": first, "count": count, "extended": k.get("extended", False),
+                           "smooth": bool(enh_.smooth_seams)})
+            return real_warm(clip_, enh_, first, count, *a, **k)
+
+        def spy_make(*a, **k):
+            enh = real_make(*a, **k)
+            made.append(bool(enh.smooth_seams))
+            return enh
+
+        common = ["--clip", str(clip), "--start", "30", "--frames", "1", "--stills", "0",
+                  "--width", "160", "--height", "90", "--target-fps", "1", "--fps", "1"]
+        with mock.patch.object(P, "warm_memory", spy_warm), mock.patch.object(P, "make_enhance", spy_make):
+            P.main(common + ["--out", str(Path(td) / "off")])
+            off_calls = list(calls)
+            calls.clear()
+            P.main(common + ["--out", str(Path(td) / "on"), "--smooth-seams"])
+            on_calls = list(calls)
+            calls.clear()
+            P.main(common + ["--out", str(Path(td) / "explicit"), "--smooth-seams", "--memory-warmup", "12"])
+            explicit_calls = list(calls)
+        assert made[0] is False and made[1] is True and made[2] is True, made
+        assert off_calls and off_calls[0]["count"] == 12 and off_calls[0]["extended"] is False, off_calls
+        assert on_calls and on_calls[0]["extended"] is True, on_calls
+        assert on_calls[0]["count"] > 12, on_calls
+        assert explicit_calls and explicit_calls[0]["count"] == 12, explicit_calls
+        assert explicit_calls[0]["extended"] is True, explicit_calls
+
+
+def test_render_call_sites_wide_index_ground_and_stairs():
+    seen = {}
+    real_level = P.level_wide_seam
+    real_stairs = P.smooth_near_ground_stairs
+
+    def spy_level(img, src, observed, **kw):
+        seen["wide_index"] = kw.get("wide_index")
+        seen["level_mask"] = np.asarray(observed).copy()
+        return real_level(img, src, observed, **kw)
+
+    def spy_stairs(img, obs, height, **kw):
+        seen["stairs"] = True
+        seen["stairs_memory"] = np.asarray(kw.get("memory")).copy()
+        return real_stairs(img, obs, height, **kw)
+
+    (b, lb, s), (a, la, _) = pair("legacy")
+    with mock.patch.object(P, "level_wide_seam", spy_level), \
+            mock.patch.object(P, "smooth_near_ground_stairs", spy_stairs):
+        _scene(True, "legacy")
+    assert seen.get("wide_index") == P.RIG.index("wide")
+    assert seen.get("stairs") is True
+    mask = seen.get("level_mask")
+    assert mask is not None
+    # The synthetic scene height is near zero, so the ground mask equals the observed mask there.
+    assert mask.any()
+
+
+def test_recent_elevated_memory_is_kept():
+    with tempfile.TemporaryDirectory(prefix="rv_seam_age_") as td:
+        clip = P.Clip(TP.build_clip(Path(td)))
+        clip.sim_t = clip.t.copy()
+        enh = P.make_enhance(clip, smooth_seams=True)
+        pts = np.array([[0.0, 8.0, 0.0], [2.0, 8.0, 2.5]])
+        cloud = F.MergedCloud(pts, np.full((2, 3), 120, np.uint8), np.ones(2),
+                              np.array([2, 12]), np.array([2, 2]), tuple(P.RIG))
+        P.update_memory(enh, clip, 2, cloud)
+        rendered = P.memory_render_points(enh, clip, 4)
+        z = rendered[0][:, 2]
+        assert len(z) == 2, z
+        assert (z > 1.0).any() and (z < 0.6).any()
+
+
+def _raise_height(render, box, value=2.0):
+    if render.height_m is None:
+        return
+    y0, y1, x0, x1 = box
+    render.height_m[y0:y1, x0:x1] = value
+
+
+def test_level_call_site_uses_ground_only():
+    seen = {}
+    real_level = P.level_wide_seam
+    real_ctor = F.SplatRender
+
+    def ctor(*a, **k):
+        obj = real_ctor(*a, **k)
+        _raise_height(obj, (160, 200, 150, 190))
+        return obj
+
+    def spy_level(img, src, observed, **kw):
+        seen["mask"] = np.asarray(observed).copy()
+        return real_level(img, src, observed, **kw)
+
+    with mock.patch.object(F, "SplatRender", ctor), mock.patch.object(P, "level_wide_seam", spy_level):
+        _scene(True, "legacy")
+    mask = seen["mask"]
+    assert not mask[170:190, 160:180].any(), int(mask[170:190, 160:180].sum())
+    assert mask[170:190, 40:80].any()
+
+
+def test_memory_ground_height_filter_at_call_site():
+    seen = []
+    real = P.smooth_memory_ground
+    real_ctor = F.SplatRender
+    made = {"n": 0}
+
+    def ctor(*a, **k):
+        obj = real_ctor(*a, **k)
+        made["n"] += 1
+        # Second splat render in the synthetic scene is the memory layer.
+        if made["n"] == 2:
+            _raise_height(obj, (230, 260, 40, 90))
+        return obj
+
+    def spy(img, memory, filled=None):
+        seen.append(np.asarray(memory).copy())
+        return real(img, memory, filled)
+
+    with mock.patch.object(F, "SplatRender", ctor), mock.patch.object(P, "smooth_memory_ground", spy):
+        _, layers, info = _scene(True, "legacy")
+    assert seen, "memory smoothing was not called"
+    mem = seen[0]
+    elevated = np.zeros_like(mem)
+    elevated[236:254, 48:82] = True
+    elevated &= np.asarray(layers["memory"], bool)
+    assert elevated.any(), "elevated memory patch did not land on remembered pixels"
+    assert not mem[elevated].any(), int(mem[elevated].sum())
+    assert mem[np.asarray(layers["memory"], bool) & ~elevated].any()
+
+
+
+def _cli_layers(clip: Path, start: int, out: Path, extra: list[str]):
+    rec = {}
+    real = P.render_tick
+
+    def wrapped(*a, **k):
+        result = real(*a, **k)
+        enh = k.get("enh", a[8] if len(a) > 8 else None)
+        if enh is not None and getattr(enh, "last", None):
+            for key, value in enh.last.items():
+                if isinstance(value, np.ndarray):
+                    rec[key] = value.copy()
+        return result
+
+    args = ["--clip", str(clip), "--out", str(out), "--start", str(start), "--frames", "1",
+            "--stills", "0", "--surfel-mode", "ewa", *extra]
+    with mock.patch.object(P, "render_tick", wrapped):
+        P.main(args)
+    assert "sky" in rec, "CLI render did not record layer masks"
+    return rec
+
+
+def test_sky_mask_identical_with_smooth_seams_on_real_clips():
+    """With --smooth-seams, memory and bg_fill must not take pixels the default sky fill owns."""
+    if os.environ.get("RV_SKIP_REAL_CLIPS") == "1":
+        print("SKIP real-clip sky mask test")
+        return
+    clips = [
+        ("clip015", Path("/workspace/rv-preview-run/clips/clip015"), 100),
+        ("clip_000", Path("/workspace/rv-preview/sgt_slice/clip_000_cut_in_west_coast_usa"), 120),
+    ]
+    missing = [name for name, path, _ in clips if not (path / "state.jsonl").is_file()]
+    if missing:
+        print("SKIP real-clip sky mask test; missing", ",".join(missing))
+        return
+    with tempfile.TemporaryDirectory(prefix="rv_seam_sky_") as td:
+        for name, path, start in clips:
+            off = _cli_layers(path, start, Path(td) / f"{name}_off", [])
+            on = _cli_layers(path, start, Path(td) / f"{name}_on", ["--smooth-seams"])
+            assert np.array_equal(off["sky"], on["sky"]), (
+                name,
+                int(off["sky"].sum()),
+                int(on["sky"].sum()),
+                int((off["sky"] & ~on["sky"]).sum()),
+            )
+            lost = off["sky"] & ~on["sky"]
+            assert not (lost & on["memory"]).any(), name
+            assert not (lost & on["bg_fill"]).any(), name
 
 
 def main() -> int:

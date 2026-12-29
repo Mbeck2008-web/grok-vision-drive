@@ -321,6 +321,8 @@ class Enhance:
     vehicle_ids: frozenset = frozenset()
     last: dict = field(default_factory=dict)
     smooth_seams: bool = False
+    # First tick the flag-OFF renderer would have stored. Set by main() before warmup.
+    default_memory_first: int | None = None
 
 
 def make_enhance(clip: Clip, *, retex: bool = True, memory: bool = True, sky: bool = True,
@@ -485,6 +487,45 @@ def seam_memory_warmup_ticks(clip: Clip, enh: Enhance, start: int) -> int:
     while first > 0 and float(clock[start] - clock[first - 1]) <= enh.memory.max_age_s:
         first -= 1
     return start - first
+
+
+def sky_owned_mask(taken: np.ndarray, chase: CameraPose) -> np.ndarray:
+    """Pixels ``sky_fill`` would claim given ``taken`` (same rule, no colours written)."""
+    obs = np.asarray(taken, bool)
+    dirs = F.chase_ray_dirs(chase)
+    open_top = np.cumsum(obs, axis=0) == 0
+    return ~obs & ((dirs[..., 2] >= 0.0) | open_top)
+
+
+def default_window_memory_points(enh: Enhance, clip: Clip, i: int):
+    """Memory points the flag-OFF renderer would use: wall-clock age <= MEMORY_MAX_AGE_S.
+
+    With ``smooth_seams`` the store keeps timestamps on the simulation clock, so each stored
+    time is mapped back to the recorded wall clock before the default age limit is applied.
+    """
+    pos_w, rgb, foot, mt = enh.memory.points(None)
+    if len(mt) == 0:
+        return clip.to_origin(pos_w, i), rgb, foot, np.zeros(0)
+    if enh.smooth_seams:
+        idx = np.searchsorted(clip.sim_t, mt)
+        idx = np.clip(idx, 0, len(clip.sim_t) - 1)
+        left = np.clip(idx - 1, 0, len(clip.sim_t) - 1)
+        use_left = np.abs(clip.sim_t[left] - mt) < np.abs(clip.sim_t[idx] - mt)
+        idx = np.where(use_left, left, idx)
+        wall = clip.t[idx]
+    else:
+        idx = np.searchsorted(clip.t, mt)
+        idx = np.clip(idx, 0, len(clip.t) - 1)
+        wall = mt
+    age = float(clip.t[i]) - wall
+    keep = age <= F.MEMORY_MAX_AGE_S
+    # Default warmup is 12 ticks (or an explicit --memory-warmup), which can be shorter
+    # than the 10 s age limit. Points stored only by the 15 s extension are before that tick.
+    first = enh.default_memory_first
+    if first is None:
+        first = max(0, int(i) - MEMORY_WARMUP_TICKS)
+    keep &= idx >= int(first)
+    return clip.to_origin(pos_w[keep], i), rgb[keep], foot[keep], age[keep]
 
 
 def update_memory(enh: Enhance, clip: Clip, i: int, cloud: F.MergedCloud, *, ground_only: bool = False) -> None:
@@ -733,6 +774,8 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
                 img = level_wide_seam(img, src_map, ground, wide_index=RIG.index("wide"))
             img, hole = small_hole_fill(img, obs)
         taken = obs | hole
+        taken_before_memory = taken.copy()
+        pre_memory_img = img.copy()
         mem = np.zeros_like(obs)
         ages = np.empty(0)
         if enh.memory is not None and len(enh.memory) > 0:
@@ -772,6 +815,24 @@ def render_tick(clip: Clip, i: int, chase: CameraPose, ego_layer, mask_mode: str
                 mem_ground |= gaps
                 img = smooth_memory_ground(img, mem_ground, taken | mem_ground)
                 img = smooth_near_ground_stairs(img, obs, sc.height_m, memory=mem_ground)
+        if enh.smooth_seams and enh.sky:
+            # Sky ownership follows the default (flag-OFF) memory, so the 15 s extension,
+            # gap fill, and later bg_fill cannot replace pixels the default sky fill owns.
+            mem_default = np.zeros_like(obs)
+            if enh.memory is not None and len(enh.memory) > 0:
+                d_pts, d_rgb, d_foot, d_age = default_window_memory_points(enh, clip, i)
+                if use_ewa:
+                    d_layer = EWA.render_memory_clean(
+                        d_pts, d_rgb, d_foot, d_age, chase, taken_before_memory, sc.depth_m
+                    )
+                else:
+                    d_layer = F.render_memory(d_pts, d_rgb, d_foot, d_age, chase, taken_before_memory)
+                _, mem_default = F.fill_unobserved(pre_memory_img, taken_before_memory, d_layer)
+            sky_ref = sky_owned_mask(taken_before_memory | mem_default, chase)
+            steal = mem & sky_ref
+            if steal.any():
+                img[steal] = pre_memory_img[steal]
+                mem = mem & ~steal
         taken = taken | mem
         skym = np.zeros_like(obs)
         sky_source = "off"
@@ -1060,6 +1121,9 @@ def main(argv=None) -> None:
     road = road_classes(clip.sem)
     enh = None if a.legacy else make_enhance(clip, retex=not a.no_retex, memory=not a.no_memory, sky=not a.no_sky,
                                              shadow=not a.no_shadow, smooth_seams=a.smooth_seams)
+    if enh is not None and enh.smooth_seams:
+        ref_warmup = int(a.memory_warmup)
+        enh.default_memory_first = max(0, int(a.start) - ref_warmup)
     if enh is not None and enh.smooth_seams and enh.memory is not None and not a.memory_warmup_explicit:
         a.memory_warmup = seam_memory_warmup_ticks(clip, enh, a.start)
     smoother = None
